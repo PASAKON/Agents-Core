@@ -1,0 +1,23 @@
+{
+  "name": "bl-basket-remotion",
+  "private": true,
+  "version": "0.1.0",
+  "description": "BLACK LIQUIDITY basket pilot 1 - 9:16 TikTok edit, arms A and B differ only in the voice track",
+  "scripts": {
+    "timings": "node scripts/build-timings.mjs",
+    "studio": "remotion studio src/index.ts --public-dir=$BL_MEDIA",
+    "render:A": "remotion render src/index.ts ArmA $BL_MEDIA/A.mp4 --public-dir=$BL_MEDIA --codec=h264 --audio-codec=aac --concurrency=2",
+    "render:B": "remotion render src/index.ts ArmB $BL_MEDIA/B.mp4 --public-dir=$BL_MEDIA --codec=h264 --audio-codec=aac --concurrency=2"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.539",
+    "@remotion/google-fonts": "^4.0.539",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.539"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.31",
+    "typescript": "^7.0.2"
+  }
+}
