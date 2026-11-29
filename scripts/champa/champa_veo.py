@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -333,12 +334,41 @@ def disconnect(adapter, controller):
         controller.stop()
 
 
-def harvest(adapter, ledger, shots, out):
+def valid_mypasakon_clip(path):
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height,nb_frames,nb_read_frames,duration",
+             "-of", "json", str(path)],
+            capture_output=True, check=False, timeout=25,
+        )
+        if result.returncode or result.stderr:
+            return False
+        streams = json.loads(result.stdout)["streams"]
+        if len(streams) != 1:
+            return False
+        stream = streams[0]
+        return (
+            (stream["width"], stream["height"]) == (720, 1280)
+            and 5.85 <= float(stream["duration"]) <= 6.15
+            and int(stream["nb_read_frames"]) == int(stream["nb_frames"]) >= 140
+        )
+    except (OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def harvest(adapter, ledger, shots, out, *, verify_mypasakon=False):
     adapter.show_history()
     for name, (_, state) in ledger.jobs().items():
         if state == "done":
             continue
-        if adapter.save_result(shots[name], out / f"{name}.mp4"):
+        dest = out / f"{name}.mp4"
+        if adapter.save_result(shots[name], dest):
+            if verify_mypasakon and not valid_mypasakon_clip(dest):
+                print(f"Downloaded {name} did not decode; only its download may be retried", flush=True)
+                continue
             ledger.update(name, "done")
             print(f"DONE {name}", flush=True)
 
@@ -346,16 +376,19 @@ def harvest(adapter, ledger, shots, out):
 def run_batch(args, adapter, shots, settings, ledger):
     if args.finish_approved:
         pilot = args.out / "01_Cash_In_Hand.mp4"
-        if ledger.jobs().get("01_Cash_In_Hand") != (7, "done") or not pilot.is_file():
+        if ledger.jobs().get("01_Cash_In_Hand") != (7, "done") or not valid_mypasakon_clip(pilot):
             raise Refused("the first pilot must be downloaded and verified before finishing the batch")
     shots = {name: ledger.identify(shot) for name, shot in shots.items()}
     submit_batch = args.fire or args.finish_approved
+    verify_clips = args.finish_approved or (
+        args.harvest and len(shots) == 10 and next(iter(shots)) == "01_Cash_In_Hand"
+    )
     batch_cap = args.max_credits + 7 if args.finish_approved else args.max_credits
     deadline = time.monotonic() + args.wait_seconds
     while True:
         jobs = ledger.jobs()
         if args.harvest or (jobs and args.wait_seconds):
-            harvest(adapter, ledger, shots, args.out)
+            harvest(adapter, ledger, shots, args.out, verify_mypasakon=verify_clips)
             jobs = ledger.jobs()
         if submit_batch:
             uncertain = [name for name, (_, state) in jobs.items() if state == "reserved"]

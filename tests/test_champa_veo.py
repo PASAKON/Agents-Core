@@ -273,7 +273,7 @@ def test_frame_pilot_refuses_changed_price_and_does_not_retry_unknown_charge(fra
         assert uncertain.submits == [7]
 
 
-def test_finish_waits_for_pilot_and_reserves_once(frame_batch, tmp_path):
+def test_finish_waits_for_pilot_and_reserves_once(frame_batch, tmp_path, monkeypatch):
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -295,8 +295,14 @@ def test_finish_waits_for_pilot_and_reserves_once(frame_batch, tmp_path):
             veo.run_batch(args, fake, shots, settings, ledger)
         assert fake.submits == []
 
-        (tmp_path / "01_Cash_In_Hand.mp4").write_bytes(b"test video")
+        pilot = tmp_path / "01_Cash_In_Hand.mp4"
+        pilot.touch()
         ledger.update("01_Cash_In_Hand", "done")
+        with pytest.raises(veo.Refused, match="first pilot must be downloaded"):
+            veo.run_batch(args, fake, shots, settings, ledger)
+        assert fake.submits == []
+        pilot.write_bytes(b"test video")
+        monkeypatch.setattr(veo, "valid_mypasakon_clip", lambda path: path.stat().st_size > 0)
         fake.read_quote = lambda: 14
         with pytest.raises(veo.Refused, match="price is not exactly 7"):
             veo.run_batch(args, fake, shots, settings, ledger)
