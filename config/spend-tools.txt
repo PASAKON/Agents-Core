@@ -51,3 +51,7 @@ tools/flow_shoot_card.py --max-credits
 # Image runner checks the exact button price and reserves each attempt before clicking.
 # Stops at the per-run cap or an unexpected balance drop; no automatic retries.
 scripts/champa/champa_image.py --max-credits
+
+# Single-frame pilot. Stop before clicking unless the current button price is exactly 7.
+# Reconcile the first debit and stop, including on an unknown outcome.
+scripts/champa/champa_veo_winbox_quote.py --max-credits
