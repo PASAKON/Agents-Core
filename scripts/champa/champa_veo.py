@@ -153,9 +153,17 @@ class VeoPage:
         return self.page.get_by_role("button", name=name, exact=True)
 
     def balance(self):
-        text = self.button("จำปาและการใช้งาน").inner_text(timeout=5000).strip()
-        if not re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)", text):
-            raise ValueError("unreadable credit balance in the authenticated composer")
+        from playwright.sync_api import expect
+
+        balance_button = self.button("จำปาและการใช้งาน")
+        number = re.compile(r"^\s*(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\s*$")
+        try:
+            expect(balance_button).to_have_text(number, timeout=8000, use_inner_text=True)
+        except AssertionError as error:
+            raise ValueError("unreadable credit balance in the authenticated composer") from error
+        text = balance_button.inner_text(timeout=2000).strip()
+        if not number.fullmatch(text):
+            raise ValueError("credit balance changed while reading it")
         return int(text.replace(",", ""))
 
     def select(self, pattern, value):
@@ -238,7 +246,10 @@ class VeoPage:
     def charge_received(self, before, price):
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
-            after = self.balance()
+            try:
+                after = self.balance()
+            except ValueError:
+                continue
             if after == before - price:
                 return True
             if after != before:
