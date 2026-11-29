@@ -51,6 +51,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("/opt/MoonieXHQ/Work")
 ENDPOINT = "fal-ai/sync-lipsync"
 V1, V2 = "lipsync-1.9.0-beta", "lipsync-2"
+ENDPOINTS = {V1: ENDPOINT, V2: f"{ENDPOINT}/v2"}
 # USD per second of input audio, read off fal-ai/sync-lipsync model page ($0.70/min = $0.0117/s; $3.00/min = $0.05/s).
 PRICES = {V1: 0.0117, V2: 0.05}
 # cut_off only: it ends the output at the shorter of video and audio, so the audio seconds priced above are an
@@ -396,7 +397,7 @@ def video_ext(video: object) -> str:
 
 
 def one_call(key: str, body: dict) -> tuple[str | None, dict]:
-    sub = http_json(QUEUE + ENDPOINT, key, body)
+    sub = http_json(QUEUE + ENDPOINTS[body["model"]], key, body)
     for _ in range(POLL_N):
         if http_json(sub["status_url"], key).get("status") == "COMPLETED":
             break
@@ -446,7 +447,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"bad ledger: {e}", file=sys.stderr)
             lf.close()
             return EXIT_BAD
-    print(f"{ENDPOINT} ({model}): {len(job['calls'])} calls, ${price:g} per second; "
+    print(f"{ENDPOINTS[model]} ({model}): {len(job['calls'])} calls, ${price:g} per second; "
           f"ledger ${spent:.4f}; cap ${a.max_usd:g}", flush=True)
     key = None
     if not a.dry_run:
