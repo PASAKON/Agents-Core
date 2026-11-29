@@ -7,7 +7,7 @@ Architecture:
     or an inbound Telegram/LINE event in `/var/lib/sompong-inbox/inbox.db` waits unanswered
     past `FALLBACK_AFTER_S`), this bridge forwards the unanswered `<channel source="sompong">`
     event(s) over the Org Mesh (`send_to_agy.send`) to the live **COO (SomPong) Mac AGY
-    Desktop App session** (`project_head-agy-0a537a88`, UUID `0a537a88-e534-4d9e-972e-f422137717ab`).
+    Desktop App session** (`coo-agy-0a537a88`, UUID `0a537a88-e534-4d9e-972e-f422137717ab`).
   - Zero Secrets Exposed: Mac AGY COO answers straight back to Telegram (`@SSomPongBot`) or
     LINE (`สมพงษ์`) by calling `tools/sompong_agy_fallback.py reply|skip|send|history|media`,
     which proxies over SSH to Contabo `/var/lib/sompong-inbox/inbox.sock` (`LocalApi`).
@@ -44,7 +44,7 @@ DEFAULT_INBOX_SOCK = "/var/lib/sompong-inbox/inbox.sock"
 DEFAULT_STATE_FILE = Path("/var/lib/sompong-inbox/agy_fallback_state.json")
 
 DEFAULT_MAC_COO_UUID = "0a537a88-e534-4d9e-972e-f422137717ab"
-DEFAULT_MAC_COO_BOX = "project_head-agy-0a537a88"
+DEFAULT_MAC_COO_BOX = "coo-agy-0a537a88"
 SENDER_BOX = "cto-fresh"
 
 QUOTA_IMM_GRACE_S = 5.0
@@ -483,7 +483,7 @@ def _execute_local_rpc(payload: dict[str, Any]) -> dict[str, Any]:
         uuid_val = str(payload.get("uuid") or "").strip().lower()
         box_val = str(payload.get("box") or "").strip()
         if uuid_val and _UUID_RE.fullmatch(uuid_val) and not box_val:
-            box_val = f"project_head-agy-{uuid_val[:8]}"
+            box_val = f"coo-agy-{uuid_val[:8]}"
         if box_val:
             state["target_box"] = box_val
         if uuid_val:

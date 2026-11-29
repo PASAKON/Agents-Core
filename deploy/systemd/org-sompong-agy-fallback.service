@@ -1,6 +1,6 @@
 # SomPong Automatic Fallback Relay -> Mac AGY COO Session (CEO 2026-11-29).
 # Keeps Primary Claude COO (`tmux sompong`) primary when healthy; forwards unanswered
-# SomPong Telegram/LINE events over the Org Mesh to Mac AGY COO (`project_head-agy-0a537a88`)
+# SomPong Telegram/LINE events over the Org Mesh to Mac AGY COO (`coo-agy-0a537a88`)
 # whenever Claude COO hits weekly quota, stops, or leaves an event unanswered > 75s.
 [Unit]
 Description=SomPong Fallback Relay to Mac AGY COO Session
