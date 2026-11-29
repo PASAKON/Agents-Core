@@ -271,3 +271,40 @@ def test_frame_pilot_refuses_changed_price_and_does_not_retry_unknown_charge(fra
         with pytest.raises(veo.Refused, match="already attempted"):
             veo.run_frame_pilot(uncertain, ledger, shots, settings)
         assert uncertain.submits == [7]
+
+
+def test_finish_waits_for_pilot_and_reserves_once(frame_batch, tmp_path):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    _, _, digest, original = frame_batch
+    shots = {
+        "01_Cash_In_Hand": replace(original["phone"], clip_id="01_Cash_In_Hand"),
+        "02_Next": replace(original["laptop"], clip_id="02_Next"),
+    }
+    settings = dict(tier="Lite", ratio="9:16", duration="6s", resolution="720p")
+    args = SimpleNamespace(out=tmp_path, finish_approved=True, fire=False, harvest=False,
+                           wait_seconds=0, max_jobs=1, max_credits=63)
+    fake = Composer(prices=(7, 7))
+    fake.read_quote = lambda: 7
+    with sqlite3.connect(tmp_path / "continuation.sqlite3") as db:
+        ledger = veo.BatchLedger(db, digest)
+        ledger.reserve("01_Cash_In_Hand", 7)
+        ledger.update("01_Cash_In_Hand", "accepted")
+        with pytest.raises(veo.Refused, match="first pilot must be downloaded"):
+            veo.run_batch(args, fake, shots, settings, ledger)
+        assert fake.submits == []
+
+        (tmp_path / "01_Cash_In_Hand.mp4").write_bytes(b"test video")
+        ledger.update("01_Cash_In_Hand", "done")
+        fake.read_quote = lambda: 14
+        with pytest.raises(veo.Refused, match="price is not exactly 7"):
+            veo.run_batch(args, fake, shots, settings, ledger)
+        assert fake.submits == []
+
+        fake.read_quote = lambda: 7
+        assert veo.run_batch(args, fake, shots, settings, ledger) == 5
+        assert fake.submits == [7]
+        assert ledger.jobs()["02_Next"] == (7, "accepted")
+        assert veo.run_batch(args, fake, shots, settings, ledger) == 5
+        assert fake.submits == [7]

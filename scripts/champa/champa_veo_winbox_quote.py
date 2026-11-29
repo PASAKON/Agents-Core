@@ -1,4 +1,4 @@
-"""Read Frame prices or run one explicitly approved Champa pilot on Winbox."""
+"""Read Frame prices or run the explicitly approved MYPASAKON Winbox batch."""
 from __future__ import annotations
 
 import argparse
@@ -63,6 +63,11 @@ with home_lock.open("a+b") as lock:
             if request["cap"] != 7:
                 sys.exit("The single-shot pilot requires a cap of exactly 7")
             args += ["--pilot", "--max-credits", "7"]
+        elif request["mode"] == "finish":
+            if request["cap"] != 63:
+                sys.exit("The remainder requires a cap of exactly 63")
+            args += ["--finish-approved", "--max-credits", "63", "--max-jobs", "1",
+                     "--wait-seconds", "570"]
         else:
             args += ["--quote"]
         status = runner.main(args)
@@ -73,18 +78,21 @@ sys.exit(status)
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--manifest-sha256", required=True)
-    parser.add_argument("--pilot", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pilot", action="store_true")
+    mode.add_argument("--finish-approved", action="store_true")
     parser.add_argument("--max-credits", type=int)
     args = parser.parse_args(argv)
-    if (args.pilot and args.max_credits != 7) or (not args.pilot and args.max_credits is not None):
-        parser.error("--pilot requires exactly --max-credits 7; quote takes no cap")
+    expected_cap = 63 if args.finish_approved else 7 if args.pilot else None
+    if args.max_credits != expected_cap:
+        parser.error("use an exact cap of 7 for the pilot or 63 for the remainder; quote takes no cap")
     if not re.fullmatch(r"[0-9a-f]{64}", args.manifest_sha256):
         parser.error("--manifest-sha256 must be a SHA-256 digest")
 
     source = RUNNER.read_bytes()
     request = {
         "manifest": args.manifest_sha256,
-        "mode": "pilot" if args.pilot else "quote",
+        "mode": "finish" if args.finish_approved else "pilot" if args.pilot else "quote",
         "cap": args.max_credits,
         "sha256": hashlib.sha256(source).hexdigest(),
         "source": base64.b64encode(source).decode("ascii"),
@@ -93,7 +101,7 @@ def main(argv=None):
     command = f'{WINBOX_PYTHON} -X utf8 -u -c "{WINBOX_ENTRY}"'
     return subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "winbox", command],
-        input=payload, text=True, timeout=240, check=False,
+        input=payload, text=True, timeout=660 if args.finish_approved else 240, check=False,
     ).returncode
 
 

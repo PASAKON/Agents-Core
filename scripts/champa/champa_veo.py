@@ -247,7 +247,10 @@ class VeoPage:
         return False
 
     def show_history(self):
-        self.button("ประวัติการสร้าง").click()
+        # The live Create feed includes the newest jobs and their exact submitted
+        # prompts. The separate History view can hide the result while populating.
+        self.page.goto(COMPOSER_URL, wait_until="domcontentloaded")
+        self.button("วิดีโอ").wait_for(timeout=10000)
 
     def save_result(self, shot, destination):
         prompt = self.page.get_by_text(shot.prompt, exact=True)
@@ -324,23 +327,34 @@ def harvest(adapter, ledger, shots, out):
 
 
 def run_batch(args, adapter, shots, settings, ledger):
+    if args.finish_approved:
+        pilot = args.out / "01_Cash_In_Hand.mp4"
+        if ledger.jobs().get("01_Cash_In_Hand") != (7, "done") or not pilot.is_file():
+            raise Refused("the first pilot must be downloaded and verified before finishing the batch")
     shots = {name: ledger.identify(shot) for name, shot in shots.items()}
+    submit_batch = args.fire or args.finish_approved
+    batch_cap = args.max_credits + 7 if args.finish_approved else args.max_credits
     deadline = time.monotonic() + args.wait_seconds
     while True:
         jobs = ledger.jobs()
         if args.harvest or (jobs and args.wait_seconds):
             harvest(adapter, ledger, shots, args.out)
             jobs = ledger.jobs()
-        if args.fire:
+        if submit_batch:
             uncertain = [name for name, (_, state) in jobs.items() if state == "reserved"]
             if uncertain:
                 raise Refused(f"unconfirmed submission, check Champa history: {', '.join(uncertain)}")
             spent = sum(price for price, _ in jobs.values())
             slots = args.max_jobs - sum(state != "done" for _, state in jobs.values())
             for shot in [s for s in shots.values() if s.clip_id not in jobs][:max(0, slots)]:
-                price = adapter.prepare(shot, settings)
+                if args.finish_approved:
+                    price = adapter.prepare(shot, settings, frame_quote=True)
+                    if price != 7 or adapter.read_quote() != 7:
+                        raise Refused(f"{shot.clip_id}: current Frame price is not exactly 7")
+                else:
+                    price = adapter.prepare(shot, settings)
                 before = adapter.balance()
-                if spent + price > args.max_credits or price > before:
+                if spent + price > batch_cap or price > before:
                     raise Refused(f"{shot.clip_id}: price {price} exceeds remaining cap or balance")
                 ledger.reserve(shot.clip_id, price)
                 adapter.submit(price)
@@ -351,7 +365,7 @@ def run_batch(args, adapter, shots, settings, ledger):
                 print(f"QUEUED {shot.clip_id} at {price} credits; batch reserved {spent}", flush=True)
         jobs = ledger.jobs()
         remaining = sum(state != "done" for _, state in jobs.values())
-        if args.fire:
+        if submit_batch:
             remaining += len(shots) - len(jobs)
         if not remaining:
             return 0
@@ -395,7 +409,7 @@ def main(argv=None, adapter=None):
     parser.add_argument("--duration", choices=("4s", "6s", "8s"), default="6s")
     parser.add_argument("--resolution", choices=("720p", "1080p"), default="720p")
     mode = parser.add_mutually_exclusive_group()
-    for flag in ("--dry-run", "--quote", "--fire", "--harvest", "--pilot"):
+    for flag in ("--dry-run", "--quote", "--fire", "--harvest", "--pilot", "--finish-approved"):
         mode.add_argument(flag, action="store_true")
     resources = None
     try:
@@ -407,13 +421,13 @@ def main(argv=None, adapter=None):
         if args.quote and (args.manifest_sha256 or any(shot.reference for shot in shots.values())):
             if args.manifest_sha256 != digest:
                 raise ValueError("Frame quote needs the exact approved --manifest-sha256")
-        if args.pilot and (
-            args.max_credits != 7 or args.manifest_sha256 != digest
+        if (args.pilot or args.finish_approved) and (
+            args.max_credits != (63 if args.finish_approved else 7) or args.manifest_sha256 != digest
             or len(shots) != 10 or not all(s.reference for s in shots.values())
             or next(iter(shots)) != "01_Cash_In_Hand"
             or settings != dict(tier="Lite", ratio="9:16", duration="6s", resolution="720p")
         ):
-            raise ValueError("pilot requires the approved 10-frame manifest and exact 7-credit setup")
+            raise ValueError("MYPASAKON paid run requires the approved manifest and exact cap")
         if args.fire and (args.max_credits is None or args.manifest_sha256 != digest):
             raise ValueError("--fire needs --max-credits and the exact --manifest-sha256 from --quote")
     except SystemExit as error:
@@ -422,7 +436,7 @@ def main(argv=None, adapter=None):
         print(error, file=sys.stderr)
         return 2
     print(f"MANIFEST {digest}; {len(shots)} shots", flush=True)
-    if not (args.quote or args.fire or args.harvest or args.pilot):
+    if not (args.quote or args.fire or args.harvest or args.pilot or args.finish_approved):
         for shot in shots.values():
             print(f"PLAN {shot.clip_id} {'Frame' if shot.reference else 'text'}")
         return 0
@@ -473,7 +487,7 @@ if __name__ == "__main__":
     # for Playwright without changing the entrypoint or depending on a checkout import.
     venv = Path.home() / "MoonieXHQ/Agents/Core/.venv"
     python = venv / "bin/python"
-    if (set(sys.argv[1:]) & {"--quote", "--fire", "--harvest", "--pilot"}
+    if (set(sys.argv[1:]) & {"--quote", "--fire", "--harvest", "--pilot", "--finish-approved"}
             and find_spec("playwright") is None and python.is_file()
             and Path(sys.prefix) != venv):
         os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])
