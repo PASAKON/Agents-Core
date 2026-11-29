@@ -114,6 +114,7 @@ def test_v1_prices_per_second_of_input_audio_and_stops_before_cap(work, fal):
     assert fal_lipsync.main(["--job", str(job), "--max-usd", "0.15"]) == fal_lipsync.EXIT_CAP
     assert len(fal.submits) == 2 and len(attempts(work)) == 2
     assert attempts(work)[0]["usd"] == round(6.0 * 0.0117, 6)
+    assert fal.keyed_urls[0] == fal_lipsync.QUEUE + "fal-ai/sync-lipsync"
     assert fal.uploads == [work / "avatar.mp4", work / "part1.mp3", work / "part2.mp3"]
     assert sorted(p.name for p in (work / "parts").glob("*.mp4")) == ["p1.mp4", "p2.mp4"]
 
@@ -126,7 +127,7 @@ def test_lipsync2_prices_at_five_cents_per_second_and_sends_model_to_queue(work,
     assert fal.submits[0] == {"model": "lipsync-2", "sync_mode": "cut_off",
                               "video_url": "https://v3.fal.media/files/avatar.mp4",
                               "audio_url": "https://v3.fal.media/files/part1.wav"}
-    assert fal.keyed_urls[0] == fal_lipsync.QUEUE + "fal-ai/sync-lipsync"
+    assert fal.keyed_urls[0] == fal_lipsync.QUEUE + "fal-ai/sync-lipsync/v2"
     assert attempts(work)[0]["usd"] == 0.2
 
 
