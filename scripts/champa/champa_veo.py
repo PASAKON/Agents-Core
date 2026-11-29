@@ -166,7 +166,19 @@ class VeoPage:
         if control.inner_text().strip() != value:
             raise ValueError(f"setting did not read back: {value}")
 
-    def prepare(self, shot, settings):
+    def select_option(self, attribute, value):
+        from playwright.sync_api import expect
+
+        button = self.page.locator(f'button[{attribute}="true"]:visible')
+        if button.inner_text().strip() != value:
+            button.click()
+            choices = self.page.locator(f"button:not([{attribute}]):visible")
+            choices.filter(has_text=re.compile(rf"^\s*{re.escape(value)}\s*$")).click()
+            expect(button).to_have_text(value, timeout=5000)
+            self.page.keyboard.press("Escape")
+        expect(button).to_have_text(value, timeout=5000)
+
+    def prepare(self, shot, settings, *, frame_quote=False):
         # A fresh composer for each shot prevents stale Frame attachments and settings.
         self.page.goto(COMPOSER_URL, wait_until="domcontentloaded")
         self.button("วิดีโอ").wait_for(timeout=10000)
@@ -176,12 +188,14 @@ class VeoPage:
             tab.click()
             tab.locator("span.absolute").wait_for(state="attached", timeout=5000)
         self.select(re.compile(r"(Veo|Seedance|Grok|Kling|Luma|Hailuo|MiniMax|Wan)", re.I), MODEL)
-        tier = self.button(settings["tier"])
-        tier.click()
+        tier = self.page.locator("button:visible").filter(
+            has_text=re.compile(rf'^\s*{re.escape(settings["tier"])}\s*$', re.I))
+        if "shadow-sm" not in (tier.get_attribute("class") or "").split():
+            tier.click()
         if "shadow-sm" not in (tier.get_attribute("class") or "").split():
             raise ValueError("Veo quality tier did not read back")
-        self.select(re.compile(r"^\d+:\d+$"), settings["ratio"])
-        self.select(re.compile(r"^\d+s$"), settings["duration"])
+        self.select_option("data-ratio-button", settings["ratio"])
+        self.select_option("data-duration-button", settings["duration"])
         self.select(re.compile(r"^\d+p$"), settings["resolution"])
         if shot.reference:
             content = shot.reference.read_bytes()
@@ -193,9 +207,14 @@ class VeoPage:
             pending.value.set_files({"name": shot.reference.name, "buffer": content,
                                      "mimeType": mime_types[shot.reference.suffix.lower()]})
             self.page.locator('img[src^="blob:"]:visible, img[src^="data:image/"]:visible').first.wait_for(timeout=10000)
-            # A local preview only proves file selection. The enabled price may still
-            # belong to text-only generation, even if it is temporarily stable.
-            raise Refused(FRAME_PRICE_UNVERIFIED)
+            # The displayed quote can be reported without spending. It does not
+            # establish that a Frame's actual charge is fixed at that amount.
+            if not frame_quote:
+                raise Refused(FRAME_PRICE_UNVERIFIED)
+            self.page.wait_for_function("""() => Array.from(document.images).some(
+                img => /^(blob|data):/.test(img.src) && img.complete && img.naturalWidth > 0
+            )""", timeout=8000)
+            self.button("Remove image").wait_for(timeout=8000)
         from playwright.sync_api import expect
 
         self.page.locator("textarea:visible").fill(shot.prompt)
@@ -269,6 +288,10 @@ def connect(endpoint):
     try:
         browser = controller.chromium.connect_over_cdp(endpoint, timeout=5000)
         contexts = [c for c in browser.contexts if any(urlparse(p.url).hostname == "champa.io" for p in c.pages)]
+        if not contexts and len(browser.contexts) == 1:
+            context = browser.contexts[0]
+            if all(not urlparse(page.url).hostname for page in context.pages):
+                contexts = [context]
         if len(contexts) != 1:
             raise ValueError("one authorized Chrome context with a Champa tab is required")
         adapter = VeoPage(contexts[0].new_page())
@@ -380,7 +403,10 @@ def main(argv=None, adapter=None):
         if args.quote:
             total = 0
             for shot in shots.values():
-                price = adapter.prepare(shot, settings)
+                if shot.reference:
+                    price = adapter.prepare(shot, settings, frame_quote=True)
+                else:
+                    price = adapter.prepare(shot, settings)
                 total += price
                 print(f"QUOTE {shot.clip_id} {price}", flush=True)
             print(f"TOTAL {total}; available {adapter.balance()}", flush=True)

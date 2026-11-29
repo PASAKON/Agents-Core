@@ -48,7 +48,7 @@ class Composer:
         self.submits = []
         self.lookups = []
 
-    def prepare(self, shot, settings):
+    def prepare(self, shot, settings, *, frame_quote=False):
         self.prepared.append(shot)
         return next(self.prices)
 
@@ -88,6 +88,16 @@ def test_text_quote_never_submits(batch, capsys):
     assert veo.main([*args, "--quote"], adapter=fake) == 0
     assert len(fake.prepared) == 2
     assert all(shot.reference is None for shot in fake.prepared)
+    assert fake.submits == [] and not out.exists()
+    assert "TOTAL 15; available 100" in capsys.readouterr().out
+
+
+
+def test_frame_quote_never_submits(frame_batch, capsys):
+    args, out, _, _ = frame_batch
+    fake = Composer()
+    assert veo.main([*args, "--quote"], adapter=fake) == 0
+    assert fake.prepared[0].reference is not None
     assert fake.submits == [] and not out.exists()
     assert "TOTAL 15; available 100" in capsys.readouterr().out
 
@@ -202,8 +212,8 @@ def test_browser_composer_preview_does_not_authorize_delayed_frame_price(frame_b
     _, _, _, shots = frame_batch
     html = '''<button aria-label="จำปาและการใช้งาน">839</button>
     <button>วิดีโอ<span class="absolute"></span></button><button>Frame<span class="absolute"></span></button>
-    <button>Google Veo 3.1</button><button class="shadow-sm">Lite</button>
-    <button>9:16</button><button id="duration" onclick="options.hidden=false">4s</button>
+    <button>Google Veo 3.1</button><button class="shadow-sm" style="text-transform:capitalize">lite</button>
+    <button data-ratio-button="true">9:16</button><button data-duration-button="true" id="duration" onclick="options.hidden=false">4s</button>
     <div id="options" hidden><button onclick="duration.textContent='6s';options.hidden=true">6s</button></div>
     <button>720p</button><button title="Attach image" onclick="document.querySelector('input[type=file]').click()">📎</button>
     <input type="file" id="frame" hidden onchange="const reader=new FileReader();reader.onload=()=>{document.querySelector('#preview').src=reader.result;document.querySelector('#preview').hidden=false;setTimeout(()=>{document.querySelector('#price').textContent='9'},1500)};reader.readAsDataURL(this.files[0])">
