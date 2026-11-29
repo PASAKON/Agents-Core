@@ -217,13 +217,19 @@ def fetch_unanswered_events(
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
+        # Normal path: sompong-inbox coalesces queued bursts at 60s/180s (both via next_batch and its 2s _buffer_flusher
+        # when tmux sompong has no live owner) into state='delivered'.
+        # Safety net (COO review 2026-11-29): if sompong-inbox's flusher itself ever stalls >190s (>180s burst window),
+        # also rescue stale state='queued' rows >=190s old so zero messages can ever hang forever.
+        orphan_queued_cutoff = now_ts - 190.0
         rows = conn.execute(
             "SELECT seq, event_id, platform, chat_type, target, sender_id, sender_name, "
             "role, message_id, quoted_message_id, text, media, ts, received_at, state "
             "FROM events "
-            "WHERE state = 'delivered' AND received_at >= ? "
+            "WHERE ((state = 'delivered') OR (state = 'queued' AND received_at <= ?)) "
+            "AND received_at >= ? "
             "ORDER BY seq ASC",
-            (cutoff,),
+            (orphan_queued_cutoff, cutoff),
         ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
