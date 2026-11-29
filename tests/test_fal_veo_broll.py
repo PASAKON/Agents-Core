@@ -1,5 +1,7 @@
 import csv
 import hashlib
+import shutil
+import subprocess
 from decimal import Decimal
 from uuid import UUID
 
@@ -101,3 +103,22 @@ def test_updated_manifest_cannot_change_approved_batch(batch, monkeypatch):
     with pytest.raises(ValueError, match="differs from the approved fingerprint"):
         runner.run(batch, Decimal("1.80"), True, fingerprint)
     assert not (batch.parent / "renders").exists()
+
+
+def test_validator_rejects_truncated_faststart_mp4(tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not runner.FFPROBE:
+        pytest.skip("real-media regression requires ffmpeg and ffprobe")
+    complete = tmp_path / "complete.mp4"
+    subprocess.run(
+        [ffmpeg, "-v", "error", "-f", "lavfi",
+         "-i", "color=c=black:s=720x1280:r=24:d=6", "-c:v", "mpeg4",
+         "-threads", "1", "-movflags", "faststart", str(complete)],
+        check=True, timeout=20,
+    )
+    truncated = tmp_path / "truncated.mp4"
+    content = complete.read_bytes()
+    truncated.write_bytes(content[:len(content) // 2])
+
+    assert runner.valid_video(complete)
+    assert not runner.valid_video(truncated)

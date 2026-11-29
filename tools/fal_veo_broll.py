@@ -74,12 +74,12 @@ def valid_video(path):
     if not path.is_file() or not path.stat().st_size:
         return False
     result = subprocess.run(
-        [FFPROBE, "-v", "error", "-show_entries",
-         "stream=codec_type,width,height,nb_frames,duration:format=format_name",
+        [FFPROBE, "-v", "error", "-count_frames", "-show_entries",
+         "stream=codec_type,width,height,nb_frames,nb_read_frames,duration:format=format_name",
          "-of", "json", str(path)],
         capture_output=True, timeout=20, check=False,
     )
-    if result.returncode:
+    if result.returncode or result.stderr:
         return False
     try:
         info = json.loads(result.stdout)
@@ -87,7 +87,7 @@ def valid_video(path):
         return (len(streams) == 1
                 and streams[0]["codec_type"] == "video"
                 and [streams[0]["width"], streams[0]["height"]] == [720, 1280]
-                and int(streams[0]["nb_frames"]) >= 100
+                and int(streams[0]["nb_read_frames"]) == int(streams[0]["nb_frames"]) >= 100
                 and 5.8 <= float(streams[0]["duration"]) <= 6.2
                 and "mp4" in info["format"]["format_name"].split(","))
     except (KeyError, IndexError, TypeError, ValueError):
