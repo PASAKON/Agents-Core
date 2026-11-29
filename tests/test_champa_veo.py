@@ -10,8 +10,7 @@ import pytest
 from scripts.champa import champa_veo as veo
 
 
-@pytest.fixture
-def batch(tmp_path):
+def make_batch(tmp_path, with_frame):
     reference = tmp_path / "reference.png"
     reference.write_bytes(base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPecAAAAASUVORK5CYII="
@@ -20,13 +19,23 @@ def batch(tmp_path):
     with path.open("w", newline="") as stream:
         csv.writer(stream).writerows([
             ("clip_id", "prompt", "reference"),
-            ("phone", "Move phone over walnut desk", reference.name),
+            ("phone", "Move phone over walnut desk", reference.name if with_frame else ""),
             ("laptop", "Move hand away from laptop", ""),
         ])
     out = tmp_path / "out"
     settings = {"tier": "Lite", "ratio": "9:16", "duration": "6s", "resolution": "720p"}
     shots, digest = veo.load_batch(path, settings)
     return ["--prompts", str(path), "--out", str(out)], out, digest, shots
+
+
+@pytest.fixture
+def batch(tmp_path):
+    return make_batch(tmp_path, with_frame=False)
+
+
+@pytest.fixture
+def frame_batch(tmp_path):
+    return make_batch(tmp_path, with_frame=True)
 
 
 class Composer:
@@ -37,6 +46,7 @@ class Composer:
         self.finished = set(finished)
         self.prepared = []
         self.submits = []
+        self.lookups = []
 
     def prepare(self, shot, settings):
         self.prepared.append(shot)
@@ -56,7 +66,8 @@ class Composer:
         pass
 
     def save_result(self, shot, destination):
-        if shot.clip_id not in self.finished:
+        self.lookups.append(shot.prompt)
+        if shot.prompt not in self.finished:
             return False
         destination.write_bytes(b"test video")
         return True
@@ -71,11 +82,12 @@ def states(out):
         return db.execute("SELECT clip_id, price, state FROM jobs ORDER BY rowid").fetchall()
 
 
-def test_quote_reads_price_after_reference_and_never_submits(batch, capsys):
+def test_text_quote_never_submits(batch, capsys):
     args, out, _, _ = batch
     fake = Composer()
     assert veo.main([*args, "--quote"], adapter=fake) == 0
-    assert [shot.reference is not None for shot in fake.prepared] == [True, False]
+    assert len(fake.prepared) == 2
+    assert all(shot.reference is None for shot in fake.prepared)
     assert fake.submits == [] and not out.exists()
     assert "TOTAL 15; available 100" in capsys.readouterr().out
 
@@ -94,12 +106,18 @@ def test_batch_cap_survives_resume(batch):
 
 def test_unconfirmed_submit_is_never_retried_and_can_be_harvested(batch):
     args, out, digest, _ = batch
-    assert veo.main(fire(args, digest), adapter=Composer(catch_charge=False)) == 3
+    first = Composer(catch_charge=False)
+    assert veo.main(fire(args, digest), adapter=first) == 3
     assert states(out) == [("phone", 7, "reserved")]
     resume = Composer()
     assert veo.main(fire(args, digest), adapter=resume) == 3
     assert not resume.prepared and not resume.submits
-    harvest = Composer(finished=("phone",))
+    sent_prompt = first.prepared[0].prompt
+    old = Composer(finished=(sent_prompt.split("\n")[0],))
+    assert veo.main([*args, "--harvest"], adapter=old) == 5
+    assert old.lookups == [sent_prompt]
+    assert states(out) == [("phone", 7, "reserved")]
+    harvest = Composer(finished=(sent_prompt,))
     assert veo.main([*args, "--harvest"], adapter=harvest) == 0
     assert not harvest.submits
     assert (out / "phone.mp4").exists()
@@ -111,15 +129,15 @@ def test_second_wave_reuses_ledger_and_queue_limit(batch):
     first = Composer()
     assert veo.main(fire(args, digest, 15, "--max-jobs", "1"), adapter=first) == 5
     assert first.submits == [7]
-    assert veo.main([*args, "--harvest"], adapter=Composer(finished=("phone",))) == 0
+    assert veo.main([*args, "--harvest"], adapter=Composer(finished=(first.prepared[0].prompt,))) == 0
     second = Composer(prices=(8,))
     assert veo.main(fire(args, digest, 15, "--max-jobs", "1"), adapter=second) == 5
     assert second.submits == [8]
     assert states(out) == [("phone", 7, "done"), ("laptop", 8, "accepted")]
 
 
-def test_modified_frame_rejected_before_any_browser_action(batch):
-    args, out, digest, shots = batch
+def test_modified_frame_rejected_before_any_browser_action(frame_batch):
+    args, out, digest, shots = frame_batch
     shots["phone"].reference.write_bytes(b"changed")
     fake = Composer()
     assert veo.main(fire(args, digest), adapter=fake) == 2
@@ -131,6 +149,37 @@ def test_insufficient_balance_prevents_reservation(batch):
     fake = Composer(balance=6)
     assert veo.main(fire(args, digest), adapter=fake) == 3
     assert not fake.submits and states(out) == []
+
+
+def test_frame_batch_has_no_paid_path_without_verified_quote(frame_batch):
+    args, out, digest, _ = frame_batch
+    fake = Composer()
+    assert veo.main(fire(args, digest), adapter=fake) == 3
+    assert not fake.prepared and not fake.submits and not out.exists()
+
+
+def test_history_id_is_stable_on_resume_and_unique_per_batch(batch, tmp_path):
+    args, out, digest, shots = batch
+    first = Composer(prices=(7,))
+    assert veo.main(fire(args, digest, 15, "--max-jobs", "1"), adapter=first) == 5
+    with sqlite3.connect(out / "veo_queue.sqlite3") as db:
+        resume = veo.BatchLedger(db, digest)
+        assert resume.identify(shots["phone"]).prompt == first.prepared[0].prompt
+        assert resume.identify(shots["laptop"]).prompt != first.prepared[0].prompt
+    with sqlite3.connect(tmp_path / "independent.sqlite3") as db:
+        independent = veo.BatchLedger(db, digest)
+        assert independent.identify(shots["phone"]).prompt != first.prepared[0].prompt
+
+
+def test_legacy_ledger_without_history_markers_requires_review(batch):
+    _, _, digest, _ = batch
+    with sqlite3.connect(":memory:") as db:
+        ledger = veo.BatchLedger(db, digest)
+        ledger.reserve("phone", 7)
+        with db:
+            db.execute("DROP TABLE history_identity")
+        with pytest.raises(veo.Refused, match="predate history IDs"):
+            veo.BatchLedger(db, digest)
 
 
 @pytest.mark.parametrize("bad", ["สร้าง", "สร้าง 0", "สร้าง 7.5", "ส่งเข้าคิว Unlimited 0", "สร้าง 7 12"])
@@ -147,17 +196,17 @@ def test_batch_lock_refuses_second_writer(tmp_path):
 
 
 @pytest.mark.skipif(not os.environ.get("CHAMPA_TEST_CHROME"), reason="requires local Chrome")
-def test_browser_composer_fixture_attaches_frame_and_quotes_without_submit(batch):
+def test_browser_composer_preview_does_not_authorize_delayed_frame_price(frame_batch):
     from playwright.sync_api import sync_playwright
 
-    _, _, _, shots = batch
+    _, _, _, shots = frame_batch
     html = '''<button aria-label="จำปาและการใช้งาน">839</button>
     <button>วิดีโอ<span class="absolute"></span></button><button>Frame<span class="absolute"></span></button>
     <button>Google Veo 3.1</button><button class="shadow-sm">Lite</button>
     <button>9:16</button><button id="duration" onclick="options.hidden=false">4s</button>
     <div id="options" hidden><button onclick="duration.textContent='6s';options.hidden=true">6s</button></div>
     <button>720p</button><button title="Attach image" onclick="document.querySelector('input[type=file]').click()">📎</button>
-    <input type="file" id="frame" hidden onchange="const reader=new FileReader();reader.onload=()=>{document.querySelector('#preview').src=reader.result;document.querySelector('#preview').hidden=false;document.querySelector('#price').textContent='9'};reader.readAsDataURL(this.files[0])">
+    <input type="file" id="frame" hidden onchange="const reader=new FileReader();reader.onload=()=>{document.querySelector('#preview').src=reader.result;document.querySelector('#preview').hidden=false;setTimeout(()=>{document.querySelector('#price').textContent='9'},1500)};reader.readAsDataURL(this.files[0])">
     <img id="preview" width="12" height="12" hidden><textarea oninput="document.querySelector('#create').disabled=!this.value"></textarea>
     <button aria-label="สร้าง" id="create" disabled onclick="this.dataset.clicked='yes'">สร้าง<span id="price">7</span></button>'''
     with sync_playwright() as playwright:
@@ -166,13 +215,11 @@ def test_browser_composer_fixture_attaches_frame_and_quotes_without_submit(batch
         page.route(veo.COMPOSER_URL, lambda route: route.fulfill(body=html, content_type="text/html; charset=utf-8"))
         adapter = veo.VeoPage(page)
         settings = {"tier": "Lite", "ratio": "9:16", "duration": "6s", "resolution": "720p"}
-        page_errors = []
-        page.on("pageerror", lambda error: page_errors.append(str(error)))
-        try:
-            assert adapter.prepare(shots["phone"], settings) == 9
-        except Exception as error:
-            raise AssertionError(page_errors) from error
+        with pytest.raises(veo.Refused, match="verified post-attachment Frame price"):
+            adapter.prepare(shots["phone"], settings)
+        assert page.locator("#preview").is_visible()
         assert adapter.submit_button.get_attribute("data-clicked") is None
+        page.locator("#price:text-is('9')").wait_for(timeout=3000)
         assert adapter.prepare(shots["laptop"], settings) == 7
         with pytest.raises(Exception):
             adapter.submit(9)

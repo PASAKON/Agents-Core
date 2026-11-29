@@ -2,9 +2,9 @@
 """Batch Veo 3.1 video on Champa using an authorized local Chrome CDP session.
 
 CSV columns: clip_id,prompt,reference (optional image, relative to the CSV).
-Default dry-run is offline. --quote checks the enabled price after any Frame
-attachment without submitting. --fire requires the manifest hash and credit
-cap. Reuse the output directory when resuming or harvesting a batch.
+Default dry-run is offline. --quote reads the enabled price without submitting.
+Frame batches cannot fire until the live composer exposes a verifiable price
+for the attached Frame. Reuse the same output directory to resume a batch.
 """
 from __future__ import annotations
 
@@ -15,11 +15,12 @@ import json
 import math
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -53,6 +54,9 @@ def spend_cap(text):
 
 
 MODEL = "Google Veo 3.1"
+FRAME_PRICE_UNVERIFIED = "Champa does not expose a verified post-attachment Frame price"
+MARKER_PREFIX = "Production ID (metadata only; never render): "
+MARKER_LENGTH = 32
 OUTPUT_SIGNATURES = (b"ftyp", b"moov", b"mdat")
 
 
@@ -76,8 +80,9 @@ def load_batch(path, settings):
             prompt = (row["prompt"] or "").strip()
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", clip_id) or clip_id in shots:
                 raise ValueError("clip_id must be unique and safe for a filename")
-            if not prompt or len(prompt) > 2000 or prompt in prompts:
-                raise ValueError("prompts must be unique and 1–2000 characters")
+            max_prompt_length = 2000 - len(MARKER_PREFIX) - MARKER_LENGTH - 1
+            if not prompt or len(prompt) > max_prompt_length or prompt in prompts:
+                raise ValueError(f"prompts must be unique and 1–{max_prompt_length} characters")
             relative = (row.get("reference") or "").strip()
             reference = (path.parent / relative).resolve(strict=True) if relative else None
             if reference and (not reference.is_file() or reference.suffix.lower() not in
@@ -110,6 +115,19 @@ class BatchLedger:
             db.execute("INSERT OR IGNORE INTO batch VALUES (1, ?)", (digest,))
         if db.execute("SELECT hash FROM batch").fetchone() != (digest,):
             raise Refused("output directory belongs to a different manifest")
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS history_identity (id INTEGER PRIMARY KEY CHECK (id = 1), nonce TEXT NOT NULL)")
+            identity = db.execute("SELECT nonce FROM history_identity").fetchone()
+            if identity is None:
+                if db.execute("SELECT 1 FROM jobs LIMIT 1").fetchone():
+                    raise Refused("existing jobs predate history IDs; reconcile their results in Champa")
+                identity = (secrets.token_hex(16),)
+                db.execute("INSERT INTO history_identity VALUES (1, ?)", identity)
+        self.nonce = identity[0]
+
+    def identify(self, shot):
+        marker = hashlib.sha256(f"{self.nonce}:{shot.clip_id}".encode()).hexdigest()[:MARKER_LENGTH]
+        return replace(shot, prompt=f"{shot.prompt}\n{MARKER_PREFIX}{marker}")
 
     def jobs(self):
         return {name: (price, state) for name, price, state in self.db.execute("SELECT * FROM jobs")}
@@ -174,8 +192,10 @@ class VeoPage:
                 self.page.locator('button[title="Attach image"]:visible').click()
             pending.value.set_files({"name": shot.reference.name, "buffer": content,
                                      "mimeType": mime_types[shot.reference.suffix.lower()]})
-            # A local browser image preview only appears after the chooser accepts the Frame.
             self.page.locator('img[src^="blob:"]:visible, img[src^="data:image/"]:visible').first.wait_for(timeout=10000)
+            # A local preview only proves file selection. The enabled price may still
+            # belong to text-only generation, even if it is temporarily stable.
+            raise Refused(FRAME_PRICE_UNVERIFIED)
         from playwright.sync_api import expect
 
         self.page.locator("textarea:visible").fill(shot.prompt)
@@ -280,6 +300,7 @@ def harvest(adapter, ledger, shots, out):
 
 
 def run_batch(args, adapter, shots, settings, ledger):
+    shots = {name: ledger.identify(shot) for name, shot in shots.items()}
     deadline = time.monotonic() + args.wait_seconds
     while True:
         jobs = ledger.jobs()
@@ -352,6 +373,8 @@ def main(argv=None, adapter=None):
             print(f"PLAN {shot.clip_id} {'Frame' if shot.reference else 'text'}")
         return 0
     try:
+        if args.fire and any(shot.reference for shot in shots.values()):
+            raise Refused(FRAME_PRICE_UNVERIFIED)
         if adapter is None:
             adapter, resources = connect(args.cdp)
         if args.quote:
