@@ -118,6 +118,18 @@ def test_v1_prices_per_second_of_input_audio_and_stops_before_cap(work, fal):
     assert sorted(p.name for p in (work / "parts").glob("*.mp4")) == ["p1.mp4", "p2.mp4"]
 
 
+def test_sync3_uses_v3_endpoint_and_caps_wav_seconds(work, fal):
+    job = make_job(work, n=2, seconds=6.55, model=fal_lipsync.V3, wav=True)
+    assert fal_lipsync.main(["--job", str(job), "--max-usd", "0.88"]) == fal_lipsync.EXIT_CAP
+    assert fal.keyed_urls[0] == fal_lipsync.QUEUE + "fal-ai/sync-lipsync/v3"
+    assert fal.submits == [{
+        "video_url": "https://v3.fal.media/files/avatar.mp4",
+        "audio_url": "https://v3.fal.media/files/part1.wav",
+        "sync_mode": "cut_off",
+    }]
+    assert attempts(work)[0]["usd"] == pytest.approx(0.873333)
+
+
 def test_lipsync2_prices_at_five_cents_per_second_and_sends_model_to_queue(work, fal):
     # 4.0 s WAV * $0.05/s = $0.20 per call
     job = make_job(work, n=2, seconds=4.0, model=fal_lipsync.V2, wav=True)

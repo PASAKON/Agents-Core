@@ -1,4 +1,4 @@
-"""Lipsync on fal (fal-ai/sync-lipsync: lipsync-1.9.0-beta and lipsync-2) that stops at its own spend cap:
+"""Lipsync on fal (lipsync-1.9.0-beta, lipsync-2 and sync-3) that stops at its own spend cap:
 a declared spend tool for Run Inbox script cards (Console docs/run.md §Spend label, config/spend-tools.txt).
 CMO Ging, 2026-11-05.
 
@@ -17,7 +17,7 @@ are uploaded to fal storage only. A key holding anything but printable ASCII is 
 are read up to MAX_ANSWER bytes and the video up to MAX_VIDEO, and a video file shorter than its
 Content-Length is refused. Standard library only: a script card runs this file with the system python3.
 
-Job file (JSON). Every path is absolute and under /opt/MoonieXHQ/Work/:
+Job file (JSON). Every path is absolute and under the current host’s MoonieXHQ/Work/:
   {"model": "lipsync-1.9.0-beta", "reference_video": "/opt/MoonieXHQ/Work/<job>/avatar.mp4",
    "out_dir": "/opt/MoonieXHQ/Work/<job>/parts",
    "calls": [{"name": "part_01", "audio_file": "/opt/MoonieXHQ/Work/<job>/takes/part_01.mp3",
@@ -38,6 +38,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 import time
@@ -48,11 +49,11 @@ import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-WORK = Path("/opt/MoonieXHQ/Work")
+WORK = Path.home() / "MoonieXHQ/Work" if sys.platform == "darwin" else Path("/opt/MoonieXHQ/Work")
 ENDPOINT = "fal-ai/sync-lipsync"
-V1, V2 = "lipsync-1.9.0-beta", "lipsync-2"
-# USD per second of input audio, read off fal-ai/sync-lipsync model page ($0.70/min = $0.0117/s; $3.00/min = $0.05/s).
-PRICES = {V1: 0.0117, V2: 0.05}
+V1, V2, V3 = "lipsync-1.9.0-beta", "lipsync-2", "sync-3"
+# Published fal prices per minute: legacy $0.70, v2 $3.00, and /v3 $8.00.
+PRICES = {V1: 0.0117, V2: 0.05, V3: 8 / 60}
 # cut_off only: it ends the output at the shorter of video and audio, so the audio seconds priced above are an
 # upper bound. loop/bounce/silence/remap can run the output to the video's length, which this tool does not price
 # (CTO review of PR #664, 5 Nov 2026).
@@ -66,6 +67,7 @@ KEY_PROJECT, KEY_ENV, KEY_PATH = "Agents-Core", "prod", "/cmo-media"
 # Printable ASCII only: http.client puts a header value holding CR or LF in its error text, which redact misses.
 KEY_RE = re.compile(r"^[!-~]{8,1024}$")
 MAX_ANSWER, MAX_AUDIO, MAX_VIDEO = 1 << 20, 64 << 20, 128 << 20
+MIN_FREE_AFTER = 5 * 1024**3
 MAX_CALLS = 60
 MAX_SECONDS = 600.0
 POLL_S, POLL_N = 4, 225
@@ -396,7 +398,11 @@ def video_ext(video: object) -> str:
 
 
 def one_call(key: str, body: dict) -> tuple[str | None, dict]:
-    sub = http_json(QUEUE + ENDPOINT, key, body)
+    endpoint = ENDPOINT
+    if body.get("model") == V3:
+        endpoint += "/v3"
+        body = {name: value for name, value in body.items() if name != "model"}
+    sub = http_json(QUEUE + endpoint, key, body)
     for _ in range(POLL_N):
         if http_json(sub["status_url"], key).get("status") == "COMPLETED":
             break
@@ -415,7 +421,7 @@ def cap_number(s: str) -> float:
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
-    ap.add_argument("--job", required=True, help="the job file, an absolute path under /opt/MoonieXHQ/Work/")
+    ap.add_argument("--job", required=True, help=f"the job file, an absolute path under {WORK}/")
     ap.add_argument("--max-usd", required=True, type=cap_number, help="never spend more than this, in USD")
     ap.add_argument("--dry-run", action="store_true", help="price the job; call nothing, write nothing")
     a = ap.parse_args(raw_argv)
@@ -450,6 +456,13 @@ def main(argv: list[str] | None = None) -> int:
           f"ledger ${spent:.4f}; cap ${a.max_usd:g}", flush=True)
     key = None
     if not a.dry_run:
+        if sys.platform == "darwin" and model == V3:
+            output_volume = next(path for path in (out_dir, *out_dir.parents) if path.is_dir())
+            if shutil.disk_usage(output_volume).free < MIN_FREE_AFTER + MAX_VIDEO * len(job["calls"]):
+                print("not enough space to keep 5 GiB free after the planned outputs", file=sys.stderr)
+                if lf:
+                    lf.close()
+                return EXIT_BAD
         key = fetch_key()
         if not key:
             return EXIT_KEY
