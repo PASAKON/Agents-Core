@@ -1,4 +1,4 @@
-"""Read Frame prices using the pinned Champa runner on Winbox, without submitting."""
+"""Read Frame prices or run one explicitly approved Champa pilot on Winbox."""
 from __future__ import annotations
 
 import argparse
@@ -57,9 +57,15 @@ with home_lock.open("a+b") as lock:
         print("Verified pinned runner and approved Frame manifest on Winbox", flush=True)
         subprocess.run(["node.exe", "scripts/relay-home.mjs", "launch", "champa"],
                        cwd=console, check=True, timeout=30)
-        status = runner.main(["--prompts", str(batch), "--out", str(work / "renders"),
-                              "--cdp", "http://127.0.0.1:9287", "--quote",
-                              "--manifest-sha256", digest])
+        args = ["--prompts", str(batch), "--out", str(work / "renders"),
+                "--cdp", "http://127.0.0.1:9287", "--manifest-sha256", digest]
+        if request["mode"] == "pilot":
+            if request["cap"] != 7:
+                sys.exit("The single-shot pilot requires a cap of exactly 7")
+            args += ["--pilot", "--max-credits", "7"]
+        else:
+            args += ["--quote"]
+        status = runner.main(args)
 sys.exit(status)
 '''
 
@@ -67,13 +73,19 @@ sys.exit(status)
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--pilot", action="store_true")
+    parser.add_argument("--max-credits", type=int)
     args = parser.parse_args(argv)
+    if (args.pilot and args.max_credits != 7) or (not args.pilot and args.max_credits is not None):
+        parser.error("--pilot requires exactly --max-credits 7; quote takes no cap")
     if not re.fullmatch(r"[0-9a-f]{64}", args.manifest_sha256):
         parser.error("--manifest-sha256 must be a SHA-256 digest")
 
     source = RUNNER.read_bytes()
     request = {
         "manifest": args.manifest_sha256,
+        "mode": "pilot" if args.pilot else "quote",
+        "cap": args.max_credits,
         "sha256": hashlib.sha256(source).hexdigest(),
         "source": base64.b64encode(source).decode("ascii"),
     }

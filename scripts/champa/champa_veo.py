@@ -361,6 +361,26 @@ def run_batch(args, adapter, shots, settings, ledger):
         time.sleep(min(10, max(0, deadline - time.monotonic())))
 
 
+def run_frame_pilot(adapter, ledger, shots, settings):
+    """Submit the approved first frame once, and verify its actual debit."""
+    if ledger.jobs():
+        raise Refused("pilot already attempted; verify Champa history before any further work")
+    shot = ledger.identify(next(iter(shots.values())))
+    price = adapter.prepare(shot, settings, frame_quote=True)
+    if price != 7:
+        raise Refused(f"pilot quote is {price}; expected exactly 7")
+    before = adapter.balance()
+    if before < price or adapter.read_quote() != price:
+        raise Refused("pilot price changed or balance is insufficient")
+    ledger.reserve(shot.clip_id, price)
+    adapter.submit(price)
+    if not adapter.charge_received(before, price):
+        raise Refused("pilot charge did not match 7; reconcile before any further work")
+    ledger.update(shot.clip_id, "accepted")
+    print(f"PILOT {shot.clip_id}: charge {price}; balance {before} -> {before - price}", flush=True)
+    return 0
+
+
 def main(argv=None, adapter=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--prompts", required=True, type=Path)
@@ -375,7 +395,7 @@ def main(argv=None, adapter=None):
     parser.add_argument("--duration", choices=("4s", "6s", "8s"), default="6s")
     parser.add_argument("--resolution", choices=("720p", "1080p"), default="720p")
     mode = parser.add_mutually_exclusive_group()
-    for flag in ("--dry-run", "--quote", "--fire", "--harvest"):
+    for flag in ("--dry-run", "--quote", "--fire", "--harvest", "--pilot"):
         mode.add_argument(flag, action="store_true")
     resources = None
     try:
@@ -387,6 +407,13 @@ def main(argv=None, adapter=None):
         if args.quote and (args.manifest_sha256 or any(shot.reference for shot in shots.values())):
             if args.manifest_sha256 != digest:
                 raise ValueError("Frame quote needs the exact approved --manifest-sha256")
+        if args.pilot and (
+            args.max_credits != 7 or args.manifest_sha256 != digest
+            or len(shots) != 10 or not all(s.reference for s in shots.values())
+            or next(iter(shots)) != "01_Cash_In_Hand"
+            or settings != dict(tier="Lite", ratio="9:16", duration="6s", resolution="720p")
+        ):
+            raise ValueError("pilot requires the approved 10-frame manifest and exact 7-credit setup")
         if args.fire and (args.max_credits is None or args.manifest_sha256 != digest):
             raise ValueError("--fire needs --max-credits and the exact --manifest-sha256 from --quote")
     except SystemExit as error:
@@ -395,7 +422,7 @@ def main(argv=None, adapter=None):
         print(error, file=sys.stderr)
         return 2
     print(f"MANIFEST {digest}; {len(shots)} shots", flush=True)
-    if not (args.quote or args.fire or args.harvest):
+    if not (args.quote or args.fire or args.harvest or args.pilot):
         for shot in shots.values():
             print(f"PLAN {shot.clip_id} {'Frame' if shot.reference else 'text'}")
         return 0
@@ -419,6 +446,8 @@ def main(argv=None, adapter=None):
             db = sqlite3.connect(args.out / "veo_queue.sqlite3")
             try:
                 ledger = BatchLedger(db, digest)
+                if args.pilot:
+                    return run_frame_pilot(adapter, ledger, shots, settings)
                 return run_batch(args, adapter, shots, settings, ledger)
             finally:
                 db.close()
@@ -444,7 +473,7 @@ if __name__ == "__main__":
     # for Playwright without changing the entrypoint or depending on a checkout import.
     venv = Path.home() / "MoonieXHQ/Agents/Core/.venv"
     python = venv / "bin/python"
-    if (set(sys.argv[1:]) & {"--quote", "--fire", "--harvest"}
+    if (set(sys.argv[1:]) & {"--quote", "--fire", "--harvest", "--pilot"}
             and find_spec("playwright") is None and python.is_file()
             and Path(sys.prefix) != venv):
         os.execv(python, [str(python), str(Path(__file__).resolve()), *sys.argv[1:]])

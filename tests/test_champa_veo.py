@@ -248,3 +248,26 @@ def test_browser_composer_preview_does_not_authorize_delayed_frame_price(frame_b
             adapter.submit(9)
         assert adapter.submit_button.get_attribute("data-clicked") is None
         browser.close()
+
+
+def test_frame_pilot_refuses_changed_price_and_does_not_retry_unknown_charge(frame_batch, tmp_path):
+    _, _, digest, shots = frame_batch
+    settings = dict(tier="Lite", ratio="9:16", duration="6s", resolution="720p")
+    with sqlite3.connect(tmp_path / "pilot.sqlite3") as db:
+        ledger = veo.BatchLedger(db, digest)
+        repriced = Composer(prices=(7,))
+        repriced.read_quote = lambda: 14
+        with pytest.raises(veo.Refused, match="price changed"):
+            veo.run_frame_pilot(repriced, ledger, shots, settings)
+        assert repriced.submits == [] and not ledger.jobs()
+
+        uncertain = Composer(prices=(7,), catch_charge=False)
+        uncertain.read_quote = lambda: 7
+        with pytest.raises(veo.Refused, match="charge did not match"):
+            veo.run_frame_pilot(uncertain, ledger, shots, settings)
+        assert uncertain.submits == [7]
+        assert ledger.jobs() == {"phone": (7, "reserved")}
+
+        with pytest.raises(veo.Refused, match="already attempted"):
+            veo.run_frame_pilot(uncertain, ledger, shots, settings)
+        assert uncertain.submits == [7]
