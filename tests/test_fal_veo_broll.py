@@ -40,15 +40,23 @@ def test_prices_before_network_and_resumes_without_duplicate_requests(batch, mon
         path.write_bytes(b"\x00\x00\x00\x18ftyp")
 
     monkeypatch.setattr(runner, "DISK_MIN", 0)
+    monkeypatch.setattr(runner, "FFPROBE", "ffprobe")
+    fingerprint = runner.batch_fingerprint(runner.read_batch(batch))
     monkeypatch.setattr(runner.fal, "fetch_key", lambda: "test-key")
     monkeypatch.setattr(runner.fal, "http_json", queue)
     monkeypatch.setattr(runner.fal, "download", download)
+    monkeypatch.setattr(runner, "valid_video", lambda path: path.is_file() and path.stat().st_size == 8)
     assert runner.run(batch, Decimal("1.79"), True) == 3
     assert submitted == []
-    assert runner.run(batch, Decimal("1.80"), True) == 0
+    assert runner.run(batch, Decimal("1.80"), True, fingerprint) == 0
     assert len(set(submitted)) == len(submitted) == 10
     assert len(list((batch.parent / "renders").glob("*.mp4"))) == 10
-    assert runner.run(batch, Decimal("1.80"), True) == 0
+    assert runner.run(batch, Decimal("1.80"), True, fingerprint) == 0
+    assert len(submitted) == 10
+    damaged = batch.parent / "renders" / "shot-3.mp4"
+    damaged.write_bytes(b"")
+    assert runner.run(batch, Decimal("1.80"), True, fingerprint) == 0
+    assert damaged.stat().st_size == 8
     assert len(submitted) == 10
 
 
@@ -57,19 +65,39 @@ def test_unknown_submission_stays_reserved(batch, monkeypatch):
         raise OSError("connection dropped after submission")
 
     monkeypatch.setattr(runner, "DISK_MIN", 0)
+    monkeypatch.setattr(runner, "FFPROBE", "ffprobe")
+    fingerprint = runner.batch_fingerprint(runner.read_batch(batch))
     monkeypatch.setattr(runner.fal, "fetch_key", lambda: "test-key")
     monkeypatch.setattr(runner.fal, "http_json", disconnect)
     with pytest.raises(OSError):
-        runner.run(batch, Decimal("1.80"), True)
+        runner.run(batch, Decimal("1.80"), True, fingerprint)
     with pytest.raises(ValueError, match="unresolved paid request"):
-        runner.run(batch, Decimal("1.80"), True)
+        runner.run(batch, Decimal("1.80"), True, fingerprint)
 
 
 def test_altered_frame_is_rejected_before_network(batch, monkeypatch):
     def network_unexpected():
         pytest.fail("must validate the frame before looking up credentials")
 
+    fingerprint = runner.batch_fingerprint(runner.read_batch(batch))
     (batch.parent / "shot-3.png").write_bytes(runner.PNG_SIGNATURE + b"oops")
     monkeypatch.setattr(runner.fal, "fetch_key", network_unexpected)
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
-        runner.run(batch, Decimal("1.80"), True)
+        runner.run(batch, Decimal("1.80"), True, fingerprint)
+
+def test_updated_manifest_cannot_change_approved_batch(batch, monkeypatch):
+    fingerprint = runner.batch_fingerprint(runner.read_batch(batch))
+    frame = batch.parent / "shot-3.png"
+    old_hash = hashlib.sha256(frame.read_bytes()).hexdigest()
+    frame.write_bytes(runner.PNG_SIGNATURE + b"replaced")
+    new_hash = hashlib.sha256(frame.read_bytes()).hexdigest()
+    batch.write_text(batch.read_text().replace(old_hash, new_hash)
+                     .replace("Animate shot-3", "Different prompt"))
+
+    def network_unexpected():
+        pytest.fail("must validate the fingerprint before looking up credentials")
+
+    monkeypatch.setattr(runner.fal, "fetch_key", network_unexpected)
+    with pytest.raises(ValueError, match="differs from the approved fingerprint"):
+        runner.run(batch, Decimal("1.80"), True, fingerprint)
+    assert not (batch.parent / "renders").exists()

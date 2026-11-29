@@ -13,6 +13,7 @@ import json
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from decimal import Decimal
@@ -33,6 +34,7 @@ SHOT_USD = Decimal("0.03") * 6
 DISK_MIN = 6 * 1024**3
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 FRAME_MAX = 3 * 1024**2
+FFPROBE = shutil.which("ffprobe", path="/usr/bin:/opt/homebrew/bin")
 
 
 def parse_cap(value):
@@ -63,18 +65,53 @@ def read_batch(path):
     return rows
 
 
-def run(batch, cap, fire):
+def batch_fingerprint(rows):
+    manifest = [ENDPOINT, SETTINGS, str(SHOT_USD), [row[:3] for row in rows]]
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+
+
+def valid_video(path):
+    if not path.is_file() or not path.stat().st_size:
+        return False
+    result = subprocess.run(
+        [FFPROBE, "-v", "error", "-show_entries",
+         "stream=codec_type,width,height,nb_frames,duration:format=format_name",
+         "-of", "json", str(path)],
+        capture_output=True, timeout=20, check=False,
+    )
+    if result.returncode:
+        return False
+    try:
+        info = json.loads(result.stdout)
+        streams = info["streams"]
+        return (len(streams) == 1
+                and streams[0]["codec_type"] == "video"
+                and [streams[0]["width"], streams[0]["height"]] == [720, 1280]
+                and int(streams[0]["nb_frames"]) >= 100
+                and 5.8 <= float(streams[0]["duration"]) <= 6.2
+                and "mp4" in info["format"]["format_name"].split(","))
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+
+
+def run(batch, cap, fire, expected_fingerprint=None):
     rows = read_batch(batch)
+    fingerprint = batch_fingerprint(rows)
     estimate = SHOT_USD * len(rows)
     print(f"{len(rows)} verified PNG frames | 6s each | 9:16 | 720p | no audio | USD {estimate}", flush=True)
+    print(f"Batch SHA-256: {fingerprint}", flush=True)
     if estimate > cap:
         print("Batch exceeds the spending cap before any paid request.", file=sys.stderr)
         return 3
     if not fire:
         return 0
+    if expected_fingerprint != fingerprint:
+        raise ValueError("batch SHA-256 differs from the approved fingerprint")
     if shutil.disk_usage(batch.parent).free < DISK_MIN:
         print("Less than 6 GiB available at the Contabo output location.", file=sys.stderr)
         return 3
+    if not FFPROBE:
+        raise ValueError("ffprobe is required before rendering")
     key = fal.fetch_key()
     if not key:
         return 4
@@ -82,9 +119,6 @@ def run(batch, cap, fire):
     out.mkdir(exist_ok=True)
     if out.resolve() != out:
         raise ValueError("output directory must not be a symlink")
-    fingerprint = hashlib.sha256(json.dumps(
-        [ENDPOINT, SETTINGS, str(SHOT_USD), [row[:3] for row in rows]], sort_keys=True
-    ).encode()).hexdigest()
     with (out / ".runner.lock").open("a") as lock:
         fal.fcntl.flock(lock.fileno(), fal.fcntl.LOCK_EX | fal.fcntl.LOCK_NB)
         with sqlite3.connect(out / "requests.sqlite3") as db:
@@ -129,7 +163,7 @@ def render(db, rows, out, key, fingerprint, cap):
     while remaining and time.monotonic() < deadline:
         for name in sorted(remaining):
             destination = out / f"{name}.mp4"
-            if destination.is_file():
+            if valid_video(destination):
                 remaining.remove(name)
                 continue
             route = f"{QUEUE_APP}/requests/{UUID(started[name])}"
@@ -139,9 +173,9 @@ def render(db, rows, out, key, fingerprint, cap):
             video = fal.http_json(route, key)["video"]
             temp = destination.with_suffix(".download")
             fal.download(video["url"], temp)
-            with temp.open("rb") as stream:
-                if stream.read(8)[4:8] != b"ftyp":
-                    raise ValueError(f"{name}: downloaded result is not an MP4")
+            if not valid_video(temp):
+                temp.unlink()
+                raise ValueError(f"{name}: result is not a usable 6s portrait MP4")
             temp.replace(destination)
             remaining.remove(name)
             print(f"{name} downloaded", flush=True)
@@ -156,17 +190,18 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
     parser.add_argument("--batch", type=Path, required=True)
     parser.add_argument("--max-usd", type=parse_cap, required=True)
+    parser.add_argument("--fingerprint", help="approved batch SHA-256, required with --fire")
     parser.add_argument("--fire", action="store_true")
     args = parser.parse_args()
     try:
         batch = args.batch.resolve(strict=True)
         if args.fire:
             batch = fal.under_work(str(batch), "batch")
-        return run(batch, args.max_usd, args.fire)
+        return run(batch, args.max_usd, args.fire, args.fingerprint)
     except fal.FalError as exc:
         print(f"fal request failed (HTTP {exc.code}). Inspect the request ledger before resuming.", file=sys.stderr)
         return 1
-    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
         print(f"Stopped: {exc.__class__.__name__}.", file=sys.stderr)
         return 2
 
