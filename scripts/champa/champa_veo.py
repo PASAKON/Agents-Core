@@ -264,7 +264,13 @@ class VeoPage:
         self.button("วิดีโอ").wait_for(timeout=10000)
 
     def save_result(self, shot, destination):
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
         prompt = self.page.get_by_text(shot.prompt, exact=True)
+        try:
+            prompt.first.wait_for(state="visible", timeout=7000)
+        except PlaywrightTimeout:
+            return False
         if prompt.count() != 1:
             return False
         card = prompt.locator('xpath=./ancestor::*[.//button[@aria-label="Play"]][1]')
