@@ -143,3 +143,26 @@ def test_buffering_queued_rows_wait_in_sompong_inbox_before_mac_agy_wake(tmp_pat
     )
     assert res["relayed_count"] == 0
     assert sent == []
+
+
+
+def test_orphan_queued_rows_past_190s_rescued_if_inbox_flusher_stalls(tmp_path):
+    db_file = tmp_path / "inbox.db"
+    st_file = tmp_path / "state.json"
+    now = 1_800_000_000.0
+    _make_inbox_db(
+        db_file,
+        [
+            ("tg-302", "telegram", "dm", "1521", "1521", "PASAKON", "ceo", "12", "ค้าง queued เกิน 190 วิ", "[]", int(now - 200), now - 200.0, "queued"),
+        ],
+    )
+    sent = []
+    res = fb.run_once(
+        db_path=db_file,
+        state_path=st_file,
+        now=now,
+        primary_fn=lambda: {"in_fallback": True, "reason": "tmux_session_missing"},
+        send_fn=lambda box, msg, **kw: sent.append((box, msg)) or {"ok": True},
+    )
+    assert res["relayed_count"] == 1
+    assert res["relayed_event_ids"] == ["tg-302"]
