@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-78 org skills by kind — Rules 11 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 8 · Gate 6 · Protocol 11 · commands the CEO types 11 · imported 9 · redirect stubs 38
+79 org skills by kind — Rules 11 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 9 · Gate 6 · Protocol 11 · commands the CEO types 11 · imported 9 · redirect stubs 38
 
 ## Rules
 
@@ -95,6 +95,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Standard_Story_ThaiMoralDrama` | CMO | cmo, cto, script_writer | Story format for the ILAG page "ละครสั้นคุณธรรม": Thai moral short films (ฟ้ามีตา), one complete story per EP: beat structure, who the… |
 | `CMO_Standard_TheOldTelling_Script` | CMO | cmo, cto, script_writer | The road map for writing the script of a The Old Telling episode (the mythology and folklore series on the ILAG Studio YouTube channel) in… |
 | `CTO_Standard_Bedrock_WorkLayout` | CTO | cto | How to lay out Minecraft Bedrock add-on work for workers: split, brief, runner, evidence, review. |
+| `CTO_Standard_SomPongChannelGateway` | CTO | cxo, developer, devops_engineer | Connect any external chat platform to SomPong via the Omni-Channel Gateway API with Adaptive Buffer (60s/180s) and all-format file support. |
 
 ## Gate
 

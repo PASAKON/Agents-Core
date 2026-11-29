@@ -28,6 +28,10 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=SOMPONG_STATE_DIR=/var/lib/sompong-inbox
 Environment=SOMPONG_SOCKET_OWNER=sompong
+Environment=SOMPONG_BUFFER_SINGLE_S=60
+Environment=SOMPONG_BUFFER_BURST_S=180
+Environment=SOMPONG_BUFFER_MAX_S=600
+Environment=SOMPONG_IN_FLIGHT_LOCK_S=900
 # Same pattern as mooniex-line-queue.service's Infisical drop-in (PLAN section 5): the keys are read
 # with this machine's identity, exec'd into the inbox's environment, and never touch disk.
 # Required in Infisical project MoonieX-SomPong / prod: SOMPONG_EA_WAKE_KEY, SOMPONG_INTERNAL_KEY.
