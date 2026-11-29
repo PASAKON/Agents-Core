@@ -1,0 +1,24 @@
+# SomPong Automatic Fallback Relay -> Mac AGY COO Session (CEO 2026-11-29).
+# Keeps Primary Claude COO (`tmux sompong`) primary when healthy; forwards unanswered
+# SomPong Telegram/LINE events over the Org Mesh to Mac AGY COO (`project_head-agy-0a537a88`)
+# whenever Claude COO hits weekly quota, stops, or leaves an event unanswered > 75s.
+[Unit]
+Description=SomPong Fallback Relay to Mac AGY COO Session
+After=network-online.target sompong-inbox.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/sompong_agy_fallback.py daemon
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
