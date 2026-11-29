@@ -51,3 +51,7 @@ tools/flow_shoot_card.py --max-credits
 # Image runner checks the exact button price and reserves each attempt before clicking.
 # Stops at the per-run cap or an unexpected balance drop; no automatic retries.
 scripts/champa/champa_image.py --max-credits
+
+# Veo 3.1 Lite B-roll reserves USD 0.18 per fixed 6s 720p silent request
+# before submission and resumes only known request IDs from the same batch.
+tools/fal_veo_broll.py --max-usd
