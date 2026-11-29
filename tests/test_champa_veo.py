@@ -94,12 +94,25 @@ def test_text_quote_never_submits(batch, capsys):
 
 
 def test_frame_quote_never_submits(frame_batch, capsys):
-    args, out, _, _ = frame_batch
+    args, out, digest, _ = frame_batch
     fake = Composer()
-    assert veo.main([*args, "--quote"], adapter=fake) == 0
+    assert veo.main([*args, "--quote", "--manifest-sha256", digest], adapter=fake) == 0
     assert fake.prepared[0].reference is not None
     assert fake.submits == [] and not out.exists()
     assert "TOTAL 15; available 100" in capsys.readouterr().out
+
+
+def test_changed_frame_manifest_stops_quote_before_browser_open(frame_batch, monkeypatch):
+    args, out, digest, _ = frame_batch
+    path = Path(args[1])
+    path.write_text(path.read_text().replace("Move phone", "Move tablet"), encoding="utf-8")
+
+    def connect_unexpected(endpoint):
+        pytest.fail("changed manifest must not reach the browser or attach files")
+
+    monkeypatch.setattr(veo, "connect", connect_unexpected)
+    assert veo.main([*args, "--quote", "--manifest-sha256", digest]) == 2
+    assert not out.exists()
 
 
 def test_batch_cap_survives_resume(batch):

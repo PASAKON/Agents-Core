@@ -3,6 +3,7 @@
 
 CSV columns: clip_id,prompt,reference (optional image, relative to the CSV).
 Default dry-run is offline. --quote reads the enabled price without submitting.
+Frame quotes require the approved --manifest-sha256.
 Frame batches cannot fire until the live composer exposes a verifiable price
 for the attached Frame. Reuse the same output directory to resume a batch.
 """
@@ -383,6 +384,9 @@ def main(argv=None, adapter=None):
             raise ValueError("--wait-seconds must be nonnegative")
         settings = {name: getattr(args, name) for name in ("tier", "ratio", "duration", "resolution")}
         shots, digest = load_batch(args.prompts, settings)
+        if args.quote and (args.manifest_sha256 or any(shot.reference for shot in shots.values())):
+            if args.manifest_sha256 != digest:
+                raise ValueError("Frame quote needs the exact approved --manifest-sha256")
         if args.fire and (args.max_credits is None or args.manifest_sha256 != digest):
             raise ValueError("--fire needs --max-credits and the exact --manifest-sha256 from --quote")
     except SystemExit as error:

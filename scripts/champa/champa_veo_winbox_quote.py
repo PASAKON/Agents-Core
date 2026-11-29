@@ -36,9 +36,14 @@ if hashlib.sha256(source).hexdigest() != request["sha256"]:
     sys.exit("Champa runner SHA-256 mismatch on Winbox")
 if shutil.disk_usage(work).free < 30_000_000_000:
     sys.exit("Winbox has less than 30 GB free")
-with (work / ".champa-quote.lock").open("a+b") as lock:
+# Quote and any future render entrypoint use the same Home-level lock.
+home_lock = Path(console) / "data" / "browser-homes" / "champa" / ".champa-work.lock"
+with home_lock.open("a+b") as lock:
     lock.seek(0)
-    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    try:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        sys.exit("Champa Browser Home lock is busy or unavailable")
     with tempfile.TemporaryDirectory(prefix="mypasakon-champa-quote-") as folder:
         pinned = Path(folder) / "champa_veo.py"
         pinned.write_bytes(source)
@@ -53,7 +58,8 @@ with (work / ".champa-quote.lock").open("a+b") as lock:
         subprocess.run(["node.exe", "scripts/relay-home.mjs", "launch", "champa"],
                        cwd=console, check=True, timeout=30)
         status = runner.main(["--prompts", str(batch), "--out", str(work / "renders"),
-                              "--cdp", "http://127.0.0.1:9287", "--quote"])
+                              "--cdp", "http://127.0.0.1:9287", "--quote",
+                              "--manifest-sha256", digest])
 sys.exit(status)
 '''
 
