@@ -52,10 +52,6 @@ tools/flow_shoot_card.py --max-credits
 # Stops at the per-run cap or an unexpected balance drop; no automatic retries.
 scripts/champa/champa_image.py --max-credits
 
-# Veo video runner binds Frame bytes and settings to the approved manifest.
-# The cumulative cap survives resume, including unconfirmed reservations.
-scripts/champa/champa_veo.py --max-credits
-
 # Single-frame pilot. Stop before clicking unless the current button price is exactly 7.
 # Reconcile the first debit and stop, including on an unknown outcome.
 scripts/champa/champa_veo_winbox_quote.py --max-credits
