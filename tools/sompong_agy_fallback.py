@@ -221,7 +221,7 @@ def fetch_unanswered_events(
             "SELECT seq, event_id, platform, chat_type, target, sender_id, sender_name, "
             "role, message_id, quoted_message_id, text, media, ts, received_at, state "
             "FROM events "
-            "WHERE state IN ('queued', 'delivered') AND received_at >= ? "
+            "WHERE state = 'delivered' AND received_at >= ? "
             "ORDER BY seq ASC",
             (cutoff,),
         ).fetchall()
@@ -543,7 +543,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--reason", default="skipped_by_mac_agy_coo")
 
     p_sd = sub.add_parser("send", help="Send a new message to an allowlisted SomPong Telegram/LINE target")
-    p_sd.add_argument("--platform", choices=["telegram", "line"], required=True)
+    p_sd.add_argument("--platform", required=True, help="Platform slug (telegram, line, instagram, facebook, tiktok, ...)")
     p_sd.add_argument("--target", required=True)
     p_sd.add_argument("--text", default="")
     p_sd.add_argument("--media", action="append", default=[])

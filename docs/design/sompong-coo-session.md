@@ -150,3 +150,18 @@ through `/proc`. Deploy needs: the user, its own `claude` and one CEO login, its
 (`~/.config/mooniex/run-inbox.token`, 0600; it can create cards, never approve them) and LungNote access.
 Org tools that write `state/tasks.db` do not work for it, so DEV work goes to a C-level through
 `send_to_cxo`.
+
+
+## (A'') Omni-Channel Gateway v2, Adaptive Sliding Buffer & Mac AGY Fallback (CEO 2026-11-29, `Q-20261129-0433-f818`)
+
+- **No message-by-message wakes:** `sompong-inbox.service` holds incoming events in `state='queued'` inside a durable SQLite **Adaptive Sliding Buffer**:
+  - Single plain-text message: waits **`60s`** (`SOMPONG_BUFFER_SINGLE_S=60`) of silence before waking COO.
+  - Burst (`2+` messages) or any attachment/link (`image`, `video`, `audio`, `file`, `http(s)://`): extends sliding silence window to **`180s` (3 minutes, `SOMPONG_BUFFER_BURST_S=180`)** from the last item, capped at **`600s` (10 minutes)**.
+  - Ending a message with `/now` (or `!now`) flushes that chat's buffer immediately; permission replies (`yes <id>` / `no <id>`) and reminders bypass buffering (`0s`).
+  - While `(platform, target)` has an active `in_flight` (`state='delivered'`) turn within `900s`, newly arriving messages wait for the current turn to finish (`mark_answered` / `mark_skipped`) and coalesce into the next single batch.
+  - When ready, multi-item bursts coalesce into **one** lead event (`earlier` rows marked `state='coalesced'`), carrying chronological text + combined `media[]`.
+- **Universal Platform Gateway (`POST /v2/sompong/events` + `POST /webhook/sompong-gateway`):**
+  - Accepts any valid lowercase platform slug (`line`, `telegram`, `instagram`, `facebook`, `tiktok`, `whatsapp`, `discord`, `web`, …) and stages all file formats (`JPEG/PNG/WEBP/GIF`, `MP4/MOV`, `M4A/MP3/OGG/WAV` + STT, `PDF/ZIP/XLSX/DOCX/CSV/TXT/JSON`) inbound and outbound.
+  - Binding integration standard: `.claude/skills/CTO_Standard_SomPongChannelGateway/SKILL.md`.
+- **Automatic Mac AGY COO Fallback (`tools/sompong_agy_fallback.py`, `deploy/systemd/org-sompong-agy-fallback.service`):**
+  - Primary remains Contabo Claude COO (`tmux sompong`). Whenever Claude COO hits weekly quota, stops, or leaves a coalesced `state='delivered'` bundle unanswered past `75s`, `org-sompong-agy-fallback.service` forwards the single coalesced bundle over the Org Mesh to `coo-agy-0a537a88` on Mac, which replies straight back through `sompong-inbox` (`inbox.sock`).

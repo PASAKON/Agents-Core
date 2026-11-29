@@ -119,3 +119,27 @@ def test_quota_limit_triggers_immediate_fallback_and_deduplicates(tmp_path):
     )
     assert res2["relayed_count"] == 0
     assert len(sent) == 1
+
+
+
+def test_buffering_queued_rows_wait_in_sompong_inbox_before_mac_agy_wake(tmp_path):
+    db_file = tmp_path / "inbox.db"
+    st_file = tmp_path / "state.json"
+    now = 1_800_000_000.0
+    _make_inbox_db(
+        db_file,
+        [
+            # Still inside Adaptive Sliding Buffer (state='queued') -> must NOT wake Mac AGY yet!
+            ("tg-301", "telegram", "dm", "1521", "1521", "PASAKON", "ceo", "11", "ข้อความที่ 1 กำลังพิมพ์ต่อ", "[]", int(now - 30), now - 30.0, "queued"),
+        ],
+    )
+    sent = []
+    res = fb.run_once(
+        db_path=db_file,
+        state_path=st_file,
+        now=now,
+        primary_fn=lambda: {"in_fallback": True, "reason": "claude_coo_blocked:hit your weekly limit"},
+        send_fn=lambda box, msg, **kw: sent.append((box, msg)) or {"ok": True},
+    )
+    assert res["relayed_count"] == 0
+    assert sent == []
