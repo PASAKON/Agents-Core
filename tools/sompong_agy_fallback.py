@@ -315,11 +315,27 @@ def deliver_to_mac_coo(
     target_box: str = DEFAULT_MAC_COO_BOX,
     send_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    if send_fn is None:
-        from tools import send_to_agy
+    if send_fn is not None:
+        return send_fn(target_box, message, from_box=SENDER_BOX, host="mac")
+    from tools import send_to_agy
 
-        send_fn = send_to_agy.send
-    return send_fn(target_box, message, from_box=SENDER_BOX, host="mac")
+    to_role, sep, to_sid = target_box.partition("-")
+    if not sep or not to_sid:
+        to_role, to_sid = "project_head", target_box
+    if is_contabo():
+        # Deliver directly via Org Mesh (`deliver_letter`) so worker brain churn (>25 sessions on Mac)
+        # never hides the persistent Mac COO window from `scan_host(limit=25)`.
+        return send_to_agy._deliver_mesh_letter(
+            target_host="mac",
+            to_role=to_role,
+            to_sid=to_sid,
+            from_role="cto",
+            from_sid="fresh",
+            from_host="contabo",
+            message=message,
+            require_agy_box=True,
+        )
+    return send_to_agy.send(target_box, message, from_box=SENDER_BOX, host="mac")
 
 
 def run_once(
