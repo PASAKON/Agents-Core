@@ -7,19 +7,22 @@ Implements CEO ruling Q-20261128-0926-a657:
     (`history`, `media`, `reply`, `escalate`, `skip`) against `care_runtime.db`
     and never touches `winbox:9285` directly.
   - `drain`: backend worker drains queued/deferred `care_outbox` rows over
-    `127.0.0.1:19285 -> winbox:9285` (`WinboxPlaywrightDriver` + `home_lock`),
+    `a private SSH tunnel to the registered Winbox LINE browser` (`WinboxPlaywrightDriver` + `home_lock`),
     verifying `MoonieX Officials` (`@587kfqpt`) + exact recipient display name
     before sending, and halting via kill-switch (`care_sender_enabled='false'`)
-    with an alert to COO if `winbox:9285` logs out or hits a captcha.
+    with an alert to COO if the Winbox browser logs out or hits a captcha.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import re
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 from typing import Any
 
@@ -28,7 +31,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.care.browser_sender import (  # noqa: E402
-     KILL_ALERT_FLAG,
+    ATTACHMENT_TYPES,
+    CEO_RECIPIENT_ID,
+    CEO_RECIPIENT_NAME,
+    CHAT_ID,
+    WINBOX_LINE_PORT,
+    KILL_ALERT_FLAG,
     KILL_REASON_FLAG,
     SENDER_ENABLED_FLAG,
     BrowserSender,
@@ -36,6 +44,8 @@ from lib.care.browser_sender import (  # noqa: E402
     WinboxPlaywrightDriver,
     load_care_config,
     manual_reenable_sender,
+    inspect_oa_dom,
+    verify_channel,
 )
 from lib.care.outbox import DEFAULT_BASIC_ID, Outbox, make_idempotency_key  # noqa: E402
 from lib.care.pipeline import CareGate, CarePipeline, TH  # noqa: E402
@@ -133,7 +143,7 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
     from tools.care_inbox import validate_reply_bubbles
 
     ok, errs = validate_reply_bubbles(args.text or [], ceo_approved_amount=args.ceo_approved_amount)
-    if not ok and not args.slip_image:
+    if not ok and not args.slip_image and not getattr(args, "attachments", None):
         print(json.dumps({"ok": False, "errors": errs}, ensure_ascii=False), file=sys.stderr)
         return 2
     if args.text and not ok:
@@ -147,11 +157,19 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
             print(json.dumps({"ok": False, "error": f"slip_image_not_found:{p}"}), file=sys.stderr)
             return 2
         payload.append({"type": "image", "file_path": str(p.resolve())})
+    for kind, value in getattr(args, "attachments", None) or []:
+        path = Path(value).resolve()
+        if not path.is_file():
+            print(json.dumps({"ok": False, "error": f"{kind}_file_missing"}), file=sys.stderr)
+            return 2
+        with path.open("rb") as source:
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        payload.append({"type": kind, "file_path": str(path), "sha256": digest})
     for t in args.text or []:
         if t.strip():
             payload.append({"type": "text", "text": t.strip()})
-    if not payload:
-        print(json.dumps({"ok": False, "error": "empty_payload"}), file=sys.stderr)
+    if not 1 <= len(payload) <= 6:
+        print(json.dumps({"ok": False, "error": "outbox_requires_1_to_6_items"}), file=sys.stderr)
         return 2
 
     conn, outbox, _ = open_runtime(Path(args.db))
@@ -176,18 +194,112 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
         conn.close()
 
 
+def load_recipient_routes(db_path: Path) -> dict[str, str]:
+    """Private, owner-managed mapping of webhook users to verified OA chat IDs."""
+    path = db_path.parent / "oa-recipient-routes.json"
+    if not path.exists():
+        return {}
+    meta = path.lstat()
+    if path.is_symlink() or not path.is_file() or meta.st_uid != os.geteuid() or meta.st_mode & 0o077:
+        raise PermissionError("OA routes must be a private file owned by the sender")
+    routes = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(routes, dict)
+            or any(not isinstance(key, str) or not isinstance(value, str) or not CHAT_ID.fullmatch(value)
+                   for key, value in routes.items())
+            or len(set(routes.values())) != len(routes)):
+        raise ValueError("invalid or ambiguous OA recipient routes")
+    return routes
+
+
+def ceo_caller() -> str:
+    """Resolve the caller from the current MoonieX launcher context."""
+    from uuid import UUID
+
+    from tools.agent_transport import current_identity
+
+    codex = os.environ.get("CODEX_THREAD_ID")
+    if codex:
+        return f"codex:{UUID(codex)}"
+    identity = current_identity()
+    if os.environ.get("AGY_BOX"):
+        return f"agy:{identity.label()}"
+    return identity.label()
+
+
+def cmd_send_to_ceo(args: argparse.Namespace) -> int:
+    """Enqueue a CEO-only delivery; optional live dispatch claims just this row."""
+    try:
+        caller = getattr(args, "transport_caller", None) or ceo_caller()
+        items = []
+        for kind, value in args.items or []:
+            if kind == "text":
+                text = value.strip()
+                if not text:
+                    raise ValueError("empty LINE text")
+                items.append({"type": kind, "text": text})
+            else:
+                path = Path(value).resolve(strict=True)
+                if not path.is_file():
+                    raise ValueError("LINE attachment must be a regular file")
+                with path.open("rb") as source:
+                    digest = hashlib.file_digest(source, "sha256").hexdigest()
+                items.append({"type": kind, "file_path": str(path), "sha256": digest})
+        if not items or len(items) > 6:
+            raise ValueError("provide one to six LINE items")
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", args.request_id):
+            raise ValueError("invalid LINE request ID")
+        db_path = Path(args.db)
+        key = make_idempotency_key(DEFAULT_BASIC_ID, CEO_RECIPIENT_ID, args.request_id, "v1")
+        conn, outbox, _ = open_runtime(db_path)
+        try:
+            row_id, created = outbox.enqueue(
+                idempotency_key=key, recipient_id=CEO_RECIPIENT_ID, recipient_display_name=CEO_RECIPIENT_NAME,
+                message_kind="important_announcement", payload=items,
+            )
+            row = outbox.get(row_id)
+            if json.loads(row["payload_json"]) != items:
+                raise ValueError("LINE request ID already binds a different payload")
+        finally:
+            conn.close()
+        if args.live and row["state"] in ("queued", "deferred"):
+            result = drain_outbox_winbox(db_path=db_path, live=True, row_id=row_id, coo_box=args.coo_box)
+        else:
+            result = {}
+        conn, outbox, _ = open_runtime(db_path)
+        try:
+            row = outbox.get(row_id)
+            print(json.dumps({"outbox_id": row_id, "created": created, "caller": caller, "state": row["state"],
+                              "error": row["last_error"] or result.get("error"),
+                              "receipts": outbox.browser_receipts(row_id)}, ensure_ascii=False))
+            return 0 if row["state"] == "sent" or not args.live else 1
+        finally:
+            conn.close()
+    except (OSError, ValueError) as error:
+        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+
+class AppendLineItem(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        items = getattr(namespace, self.dest, None) or []
+        setattr(namespace, self.dest, [*items, (option_string.removeprefix("--"), values)])
+
+
 def drain_outbox_winbox(
     *,
     db_path: Path = DEFAULT_DB_PATH,
     live: bool = False,
-    local_cdp_port: int = 19285,
-    winbox_cdp_port: int = 9285,
+    local_cdp_port: int | None = None,
+    winbox_cdp_port: int = WINBOX_LINE_PORT,
+    row_id: int | None = None,
     coo_box: str = DEFAULT_COO_BOX,
 ) -> dict[str, Any]:
     """Drain queued/deferred `care_outbox` rows strictly through Winbox OA Manager (0 LINE API quota)."""
     conn, outbox, _ = open_runtime(db_path)
     try:
         pending_ids = outbox.pending()
+        if row_id is not None:
+            pending_ids = [rid for rid in pending_ids if rid == row_id]
         enabled_flag = outbox.get_flag(SENDER_ENABLED_FLAG)
         if not pending_ids:
             return {"ok": True, "pending_count": 0, "outcomes": {}, "sender_enabled": enabled_flag != "false"}
@@ -204,7 +316,8 @@ def drain_outbox_winbox(
         outcomes: dict[int, str] = {}
         with WinboxPlaywrightDriver(
             local_cdp_port=local_cdp_port,
-            winbox_cdp_port=winbox_cdp_port,
+            winbox_cdp_port=cfg.cdp_port or winbox_cdp_port,
+            routes=load_recipient_routes(db_path),
             channel_basic_id=cfg.channel_basic_id,
             channel_display_name=cfg.channel_display_name,
             channel_account_name=cfg.channel_name,
@@ -220,6 +333,7 @@ def drain_outbox_winbox(
                 winbox_only=True,
             )
             for rid in pending_ids:
+                driver.renew_lock()
                 out = bs.process(rid)
                 outcomes[rid] = out
                 if out.startswith("kill_switch_"):
@@ -233,9 +347,49 @@ def drain_outbox_winbox(
             "kill_reason": outbox.get_flag(KILL_REASON_FLAG),
         }
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)[:200]}
+        return {"ok": False, "error": classify_winbox_transport(str(exc)[:200])}
     finally:
         conn.close()
+
+
+def classify_winbox_transport(reason: str) -> str:
+    if reason not in ("winbox_ssh_unreachable", "winbox_browser_unreachable"):
+        return reason
+    try:
+        status = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=3)
+        data = json.loads(status.stdout)
+        if data.get("BackendState") in ("Stopped", "NeedsLogin", "NeedsMachineAuth"):
+            return "tailscale_unavailable"
+        config = subprocess.run(["ssh", "-G", "winbox"], capture_output=True, text=True, timeout=3)
+        address = next(line.split(maxsplit=1)[1] for line in config.stdout.splitlines()
+                       if line.startswith("hostname ")).lower().rstrip(".")
+        peers = [peer for peer in (data.get("Peer") or {}).values()
+                 if address in (str(peer.get("DNSName", "")).lower().rstrip("."),
+                                str(peer.get("HostName", "")).lower(), *peer.get("TailscaleIPs", []))]
+        if (data.get("BackendState") == "Running" and data.get("Self", {}).get("Online") is True
+                and len(peers) == 1 and peers[0].get("Online") is False):
+            return "winbox_offline"
+    except (OSError, ValueError, StopIteration, subprocess.SubprocessError):
+        pass
+    return reason
+
+
+def cmd_health(args: argparse.Namespace) -> int:
+    config = BrowserSenderConfig.from_dict(load_care_config())
+    try:
+        with WinboxPlaywrightDriver(winbox_cdp_port=config.cdp_port or WINBOX_LINE_PORT) as driver:
+            snap = driver.get_page()
+            inspection = inspect_oa_dom(snap.html, snap.url)
+            if verify_channel(inspection, config)[0]:
+                state = "ready" if inspection.page_state == "normal_chat" else inspection.page_state
+            elif inspection.page_state in ("logout", "captcha", "warning"):
+                state = inspection.page_state
+            else:
+                state = "oa_account_unverified"
+    except (RuntimeError, OSError, ValueError) as error:
+        state = classify_winbox_transport(str(error).splitlines()[0])
+    print(json.dumps({"state": state, "transport": "winbox_oa_browser"}))
+    return int(state != "ready")
 
 
 def cmd_drain(args: argparse.Namespace) -> int:
@@ -316,14 +470,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_op.add_argument("--display-name", required=True)
     p_op.add_argument("--text", action="append", default=[])
     p_op.add_argument("--slip-image", default=None)
+    for kind in sorted(ATTACHMENT_TYPES):
+        p_op.add_argument(f"--{kind}", dest="attachments", action=AppendLineItem)
     p_op.add_argument("--ceo-approved-amount", action="store_true")
     p_op.add_argument("--idempotency-key", default=None)
     p_op.set_defaults(func=cmd_enqueue_operator)
 
+    p_ceo = sub.add_parser("send-to-ceo", help="Queue items for the fixed, verified CEO LINE chat")
+    p_ceo.add_argument("--request-id", required=True)
+    for kind in ("text", *sorted(ATTACHMENT_TYPES)):
+        p_ceo.add_argument(f"--{kind}", dest="items", action=AppendLineItem)
+    p_ceo.add_argument("--live", action="store_true", help="Process only this request through Winbox")
+    p_ceo.set_defaults(func=cmd_send_to_ceo)
+
     p_dr = sub.add_parser("drain")
-    p_dr.add_argument("--live", action="store_true", help="Send via winbox:9285 (default: dry-run check)")
-    p_dr.add_argument("--cdp-port", type=int, default=19285)
+    p_dr.add_argument("--live", action="store_true", help="Send via the registered Winbox browser (default: dry-run check)")
+    p_dr.add_argument("--cdp-port", type=int, help=argparse.SUPPRESS)
     p_dr.set_defaults(func=cmd_drain)
+
+    sub.add_parser("health", help="Check the registered Winbox LINE account without sending").set_defaults(func=cmd_health)
 
     p_st = sub.add_parser("status")
     p_st.set_defaults(func=cmd_status)

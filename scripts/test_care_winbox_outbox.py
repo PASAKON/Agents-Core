@@ -281,19 +281,35 @@ def test_winbox_playwright_driver_send_items_streams_buffer_and_clicks_modal(tmp
         def count(self):
             return self._count
 
-        def set_input_files(self, payload):
+        def set_input_files(self, payload, timeout=None):
             uploaded_payloads.append(payload)
 
         def click(self, timeout=None):
             modal_clicks.append(self.kind)
 
         def inner_text(self, timeout=None):
-            return "MoonieX Officials"
+            return "SynthUser" if "h4" in self.kind else "MoonieX Officials"
+
+        def all_inner_texts(self):
+            return []
+
+        def wait_for(self, state, timeout):
+            assert state == "visible" and self.kind == "modal_confirm"
+
+        def evaluate_all(self, _js):
+            bubbles = [{"id": "previous-image", "texts": [], "files": [], "images": 1, "audio": 0}]
+            if modal_clicks:
+                bubbles.append({"id": "new-image", "texts": [], "files": [], "images": 1, "audio": 0})
+            return bubbles
+
+    chat_id = "U" + "9" * 32
 
     class FakePage:
-        url = "https://chat.line.biz/U1434/chat/U9999"
+        url = f"{WinboxPlaywrightDriver.OA_CHAT_URL}/chat/{chat_id}"
 
         def locator(self, sel):
+            if "captcha" in sel:
+                return FakeLocator("hidden_captcha", count_val=0)
             if "type='file'" in sel:
                 return FakeLocator("file_input")
             if ".modal.d-block" in sel:
@@ -303,10 +319,7 @@ def test_winbox_playwright_driver_send_items_streams_buffer_and_clicks_modal(tmp
         def wait_for_timeout(self, _ms):
             pass
 
-        def evaluate(self, _js):
-            return "SynthUser"
-
-    drv = WinboxPlaywrightDriver()
+    drv = WinboxPlaywrightDriver(routes={"U_SYNTH_01": chat_id})
     drv._page = FakePage()
     drv.bind_expected_recipient("U_SYNTH_01", "SynthUser")
     ok, _snap, reason = drv.send_items([{"type": "image", "file_path": str(slip)}], JitterPacer())
@@ -318,3 +331,4 @@ def test_winbox_playwright_driver_send_items_streams_buffer_and_clicks_modal(tmp
     assert uploaded_payloads[0]["mimeType"] == "image/png"
     assert uploaded_payloads[0]["buffer"] == raw_bytes
     assert modal_clicks == ["modal_confirm"]
+    assert drv.receipts == [{"item": 1, "kind": "image", "mode": "image", "receipt": "new-image"}]
