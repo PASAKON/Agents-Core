@@ -27,3 +27,13 @@ CREATE TABLE IF NOT EXISTS care_state (
   value TEXT NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+
+CREATE TABLE IF NOT EXISTS care_delivery_receipt (
+  outbox_id BIGINT NOT NULL REFERENCES care_outbox(id),
+  item INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  receipt TEXT NOT NULL,
+  PRIMARY KEY (outbox_id, item)
+);

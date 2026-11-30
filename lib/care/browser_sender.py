@@ -13,14 +13,18 @@ Strictly offline implementation:
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import random
+import re
+import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Optional, Protocol
+from urllib.parse import urlsplit
 
 from .outbox import DEFAULT_BASIC_ID, Outbox
 from .quota import Http
@@ -28,6 +32,13 @@ from .sender import ReplyBackend
 
 DEFAULT_DISPLAY_NAME = "MoonieX Officials"
 DEFAULT_ACCOUNT_NAME = "@mooniex"
+WINBOX_LINE_PORT = 9227
+CEO_RECIPIENT_ID = "ceo:mooniex"
+CEO_RECIPIENT_NAME = "G."
+# Verified in the OA manager against the private chat's previous delivery.
+CEO_CHAT_SHA256 = "cac9da4ce645261bd7288f11c59b58241b76be8816788f40be28c830dd31193e"
+CHAT_ID = re.compile(r"U[0-9a-f]{32}")
+ATTACHMENT_TYPES = frozenset(("image", "audio", "file"))
 
 SENDER_ENABLED_FLAG = "care_sender_enabled"
 KILL_REASON_FLAG = "care_sender_kill_reason"
@@ -646,7 +657,7 @@ def _extract_texts_from_payload(payload_json: str) -> Optional[list[str]]:
 
 
 def _extract_outbox_items(payload_json: str) -> Optional[list[dict]]:
-    """Extract 1..6 outbound items (`text` bubbles and optional `image` transfer slips)."""
+    """Extract one to six text or attachment items from the outbox payload."""
     try:
         data = json.loads(payload_json)
     except Exception:
@@ -665,22 +676,27 @@ def _extract_outbox_items(payload_json: str) -> Optional[list[dict]]:
             if not isinstance(txt, str) or not txt.strip():
                 return None
             items.append({"type": "text", "text": txt.strip()})
-        elif kind == "image":
+        elif kind in ATTACHMENT_TYPES:
             fp = item.get("file_path")
             if not isinstance(fp, str) or not fp.strip():
                 return None
-            items.append({"type": "image", "file_path": fp.strip()})
+            entry = {"type": kind, "file_path": fp.strip()}
+            if item.get("sha256"):
+                if not re.fullmatch(r"[a-f0-9]{64}", str(item["sha256"])):
+                    return None
+                entry["sha256"] = item["sha256"]
+            items.append(entry)
         else:
             return None
     return items
 
 
 class WinboxPlaywrightDriver:
-    """Live Playwright CDP driver for `winbox:9285` (`line-oa-win` via `127.0.0.1:19285`).
+    """Live Playwright CDP driver for the configured Winbox LINE account tab.
 
     Hard rules (CEO Q-20261128-0926-a657 & design §4):
     - Zero LINE OA API calls: 100% browser delivery on `chat.line.biz`.
-    - Wraps session in `home_lock('home:winbox:9285')` when available.
+    - Requires the registered Winbox browser-home lock.
     - Never attempts automated login, never solves or clicks CAPTCHAs, never touches `terminal64`.
     - Verifies `MoonieX Officials` header + exact active recipient display name before sending.
     """
@@ -690,14 +706,19 @@ class WinboxPlaywrightDriver:
     def __init__(
         self,
         *,
-        local_cdp_port: int = 19285,
-        winbox_cdp_port: int = 9285,
+        local_cdp_port: int | None = None,
+        winbox_cdp_port: int = WINBOX_LINE_PORT,
+        routes: Optional[dict[str, str]] = None,
         channel_basic_id: str = DEFAULT_BASIC_ID,
         channel_display_name: str = DEFAULT_DISPLAY_NAME,
         channel_account_name: str = DEFAULT_ACCOUNT_NAME,
     ):
         self.local_cdp_port = local_cdp_port
         self.winbox_cdp_port = winbox_cdp_port
+        self.routes = routes or {}
+        self._tunnel = None
+        self.receipts: list[dict] = []
+        self.on_receipt: Callable[[dict], None] = lambda _receipt: None
         self.channel_basic_id = channel_basic_id
         self.channel_display_name = channel_display_name
         self.channel_account_name = channel_account_name
@@ -707,105 +728,77 @@ class WinboxPlaywrightDriver:
         self._lock_cm = None
         self._expected_recipient_id: str = ""
         self._expected_recipient_name: str = ""
-        self._confirmed_bubbles: list[str] = []
 
-    def _ensure_tunnel(self) -> bool:
+    def _ensure_tunnel(self) -> None:
+        import socket
         import subprocess
+        import time
         import urllib.request
 
-        try:
-            urllib.request.urlopen(f"http://127.0.0.1:{self.local_cdp_port}/json/version", timeout=2).read()
-            return True
-        except Exception:
-            pass
-        subprocess.run(
-            [
-                "ssh",
-                "-n",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "ConnectTimeout=5",
-                "-o",
-                "ExitOnForwardFailure=yes",
-                "-f",
-                "-N",
-                "-L",
-                f"127.0.0.1:{self.local_cdp_port}:127.0.0.1:{self.winbox_cdp_port}",
-                "winbox",
-            ],
-            capture_output=True,
-            text=True,
+        # Use only this invocation's SSH connection, never an unrelated local CDP port.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", self.local_cdp_port or 0))
+            self.local_cdp_port = listener.getsockname()[1]
+        self._tunnel = subprocess.Popen(
+            ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+             "-o", "ControlMaster=no", "-o", "ControlPath=none",
+             "-o", "ExitOnForwardFailure=yes", "-N", "-L",
+             f"127.0.0.1:{self.local_cdp_port}:127.0.0.1:{self.winbox_cdp_port}", "winbox"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        try:
-            urllib.request.urlopen(f"http://127.0.0.1:{self.local_cdp_port}/json/version", timeout=3).read()
-            return True
-        except Exception:
-            return False
+        for _ in range(30):
+            if self._tunnel.poll() is not None:
+                raise RuntimeError("winbox_ssh_unreachable")
+            try:
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{self.local_cdp_port}/json/version", timeout=0.4
+                ) as response:
+                    if json.load(response).get("webSocketDebuggerUrl"):
+                        return
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.2)
+        raise RuntimeError("winbox_browser_unreachable")
 
     def open(self) -> "WinboxPlaywrightDriver":
-        if not self._ensure_tunnel():
-            raise RuntimeError("winbox_9285_tunnel_unreachable")
-        try:
-            from tools.home_lock import home_lock
-
-            self._lock_cm = home_lock(
-                f"home:winbox:{self.winbox_cdp_port}",
-                purpose="mooniex_care_outbox",
-                wait_s=120,
-            )
-            self._lock_cm.__enter__()
-        except Exception:
-            self._lock_cm = None
+        from uuid import uuid4
 
         from playwright.sync_api import sync_playwright
+        from tools.home_lock import home_lock
 
-        self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.local_cdp_port}")
-        ctx = self._browser.contexts[0]
-        if ctx.pages:
-            self._page = ctx.pages[0]
-            self._owns_page = False
-            if "chat.line.biz" not in (self._page.url or ""):
-                self._page.goto(self.OA_CHAT_URL, timeout=45000)
-                self._page.wait_for_timeout(4500)
-        else:
-            self._page = ctx.new_page()
-            self._owns_page = True
-            self._page.goto(self.OA_CHAT_URL, timeout=45000)
-            self._page.wait_for_timeout(5500)
-        self._try_auto_sso_login()
-        return self
+        try:
+            lock = home_lock(f"home:winbox:{self.winbox_cdp_port}", owner=f"care-send-{uuid4().hex[:12]}",
+                             purpose="mooniex_care_outbox", ttl=600, wait_s=30)
+            self._held_lock = lock.__enter__()
+            self._lock_cm = lock
+            self._ensure_tunnel()
+            self._pw = sync_playwright().start()
+            self._browser = self._pw.chromium.connect_over_cdp(
+                f"http://127.0.0.1:{self.local_cdp_port}", timeout=6000
+            )
+            pages = [p for ctx in self._browser.contexts for p in ctx.pages
+                     if urlsplit(p.url).hostname in ("chat.line.biz", "account.line.biz", "access.line.me")]
+            active = [p for p in pages if self._route(p.url)[0] == self._route(self.OA_CHAT_URL)[0]]
+            if len(active) == 1:
+                self._page = active[0]
+            elif not active and len(pages) == 1:
+                self._page = pages[0]
+            else:
+                raise RuntimeError("winbox_oa_tab_missing_or_ambiguous")
+            return self
+        except Exception:
+            self.close()
+            raise
 
-    def _try_auto_sso_login(self) -> None:
-        """Resume existing LINE SSO session automatically when OAuth bounces to account.line.biz/login."""
-        pg = self._page
-        if pg is None:
-            return
-        cur_url = (pg.url or "").lower()
-        if "account.line.biz/login" not in cur_url:
-            return
-        if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
-            return
-        for sel in (
-            "button:has-text('LINE account')",
-            "a[href*='/login/line']",
-            "button:has-text('บัญชี LINE')",
-            "a:has-text('บัญชี LINE')",
-        ):
-            loc = pg.locator(sel)
-            if loc.count() > 0:
-                loc.first.click(timeout=5000)
-                pg.wait_for_timeout(3500)
-                break
-        if "access.line.me" in (pg.url or "").lower():
-            if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
-                return
-            if pg.locator("input[type='password']:visible").count() == 0:
-                sub = pg.locator("button[type='submit']").first
-                if sub.count() > 0 and sub.is_visible():
-                    sub.click(timeout=5000)
-                    pg.wait_for_timeout(5500)
+    @staticmethod
+    def _route(url: str) -> tuple[str, str]:
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.netloc != "chat.line.biz":
+            return "", ""
+        parts = parsed.path.strip("/").split("/")
+        account = parts[0] if CHAT_ID.fullmatch(parts[0]) else ""
+        chat = parts[2] if len(parts) == 3 and parts[1] == "chat" and CHAT_ID.fullmatch(parts[2]) else ""
+        return account, chat
 
     def close(self) -> None:
         try:
@@ -818,6 +811,14 @@ class WinboxPlaywrightDriver:
                 self._pw.stop()
         except Exception:
             pass
+        if self._tunnel is not None:
+            self._tunnel.terminate()
+            try:
+                self._tunnel.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self._tunnel.kill()
+                self._tunnel.wait()
+            self._tunnel = None
         if self._lock_cm is not None:
             try:
                 self._lock_cm.__exit__(None, None, None)
@@ -834,173 +835,155 @@ class WinboxPlaywrightDriver:
     def bind_expected_recipient(self, recipient_id: str, recipient_display_name: str) -> None:
         self._expected_recipient_id = recipient_id.strip()
         self._expected_recipient_name = recipient_display_name.strip()
-        self._confirmed_bubbles = []
+        self.receipts = []
+
+    def renew_lock(self) -> None:
+        self._held_lock.renew()
+
+    def _recipient_matches(self, chat: str) -> bool:
+        if not chat:
+            return False
+        is_ceo = hashlib.sha256(chat.encode()).hexdigest() == CEO_CHAT_SHA256
+        if self._expected_recipient_id == CEO_RECIPIENT_ID:
+            return is_ceo
+        # A customer route has a different ID namespace and cannot target the CEO.
+        return not is_ceo and self.routes.get(self._expected_recipient_id) == chat
 
     def _build_snapshot(self, *, require_thread: bool = False) -> PageSnapshot:
         pg = self._page
-        if pg is None:
-            return PageSnapshot(html='<div data-page-state="logout"></div>', url="https://account.line.biz/login")
-        cur_url = pg.url or ""
-        url_low = cur_url.lower()
-        body_txt = ""
-        try:
-            body_txt = pg.locator("body").inner_text(timeout=5000)
-        except Exception:
-            body_txt = ""
-        body_low = body_txt.lower()
+        url = pg.url
+        parsed = urlsplit(url)
+        captcha = "iframe[src*='captcha']:visible, .g-recaptcha:visible, .h-captcha:visible"
+        if pg.locator(captcha).count() or "/captcha" in parsed.path.lower():
+            return PageSnapshot('<div data-page-state="captcha"></div>', url)
+        if parsed.hostname in ("account.line.biz", "access.line.me") or "/login" in parsed.path.lower():
+            return PageSnapshot('<div data-page-state="logout"></div>', url)
+        warnings = pg.locator("[role='alert']:visible, .alert:visible, .modal.show:visible").all_inner_texts()
+        if any(phrase in warning.lower() for warning in warnings
+               for phrase in ("automated activity warning", "policy warning", "account restriction warning")):
+            return PageSnapshot('<div data-page-state="warning"></div>', url)
 
-        if pg.locator("iframe[src*='captcha'], iframe[src*='recaptcha'], iframe[src*='hcaptcha'], .g-recaptcha, .h-captcha").count() > 0 or "/captcha" in url_low:
-            return PageSnapshot(html='<div data-page-state="captcha"></div>', url=cur_url)
-
-        if "account.line.biz" in url_low or "/login" in url_low or "line business id" in body_low:
-            return PageSnapshot(html='<div data-page-state="logout"></div>', url=cur_url)
-
-        if any(w in body_low for w in ("automated activity warning", "policy warning", "account restriction warning")):
-            return PageSnapshot(html='<div data-page-state="warning"></div>', url=cur_url)
-
-        has_oa = self.channel_display_name in body_txt
-        disp_attr = html.escape(self.channel_display_name if has_oa else "WRONG_OA")
-        basic_attr = html.escape(self.channel_basic_id if has_oa else "")
-        acct_attr = html.escape(self.channel_account_name if has_oa else "")
-
-        if not require_thread:
-            # Pre-navigation check before a specific customer thread is clicked
-            rec_name = html.escape(self._expected_recipient_name or "IDLE")
-            rec_id = html.escape(self._expected_recipient_id or "IDLE")
-            synth = (
-                f'<header data-oa-header="1" data-basic-id="{basic_attr}" '
-                f'data-display-name="{disp_attr}" data-account-name="{acct_attr}"></header>'
-                f'<div data-chat-header="1" data-recipient-id="{rec_id}" data-recipient-display-name="{rec_name}"></div>'
-                '<textarea data-composer-input="1"></textarea>'
-                '<button data-send-button="1">Send</button>'
-            )
-            return PageSnapshot(html=synth, url=cur_url)
-
-        active_name = pg.evaluate(
-            """(() => {
-                const h4 = document.querySelector('#content-secondary h4');
-                if (h4 && h4.innerText.trim()) return h4.innerText.trim();
-                const a = document.querySelector('.list-group-item.active');
-                return a ? a.innerText.split('\\n')[0].trim() : '';
-            })()"""
-        ) or ""
-        ta_count = pg.locator("textarea-ex#editor textarea, textarea:not([disabled])").count()
-        send_count = pg.locator(".send-group input.btn-primary:not([disabled]), input.btn-primary:not([disabled]), button[type='submit']:not([disabled])").count()
-        rec_id_out = self._expected_recipient_id if active_name == self._expected_recipient_name else "MISMATCH"
-        bubbles_html = "".join(
-            f'<div class="chat-bubble-outbound" data-outbound-bubble="true">{html.escape(b)}</div>'
-            for b in self._confirmed_bubbles
-        )
-        ta_html = '<textarea data-composer-input="1"></textarea>' if ta_count >= 1 else ""
-        btn_html = '<button data-send-button="1">Send</button>' if send_count >= 1 else ""
-        synth = (
-            f'<header data-oa-header="1" data-basic-id="{basic_attr}" '
-            f'data-display-name="{disp_attr}" data-account-name="{acct_attr}"></header>'
-            f'<div data-chat-header="1" data-recipient-id="{html.escape(rec_id_out)}" '
-            f'data-recipient-display-name="{html.escape(active_name)}"></div>'
-            f"{ta_html}{btn_html}{bubbles_html}"
-        )
-        return PageSnapshot(html=synth, url=cur_url)
+        account, chat = self._route(url)
+        header = pg.locator("#header-user .account-name:visible")
+        oa_ok = (account == self._route(self.OA_CHAT_URL)[0] and header.count() == 1
+                 and header.inner_text(timeout=3000).strip() == self.channel_display_name)
+        oa = (f'<header data-oa-header="1" data-basic-id="{html.escape(self.channel_basic_id)}" '
+              f'data-display-name="{html.escape(self.channel_display_name)}" '
+              f'data-account-name="{html.escape(self.channel_account_name)}"></header>') if oa_ok else ""
+        active = pg.locator("#content-secondary h4:visible")
+        name = active.inner_text(timeout=3000).strip() if active.count() == 1 else ""
+        rec = self._expected_recipient_id if self._recipient_matches(chat) else ""
+        chat_header = (f'<div data-chat-header="1" data-recipient-id="{html.escape(rec)}" '
+                       f'data-recipient-display-name="{html.escape(name)}"></div>')
+        composer = '<textarea data-composer-input="1"></textarea>'
+        button = '<button data-send-button="1">Send</button>'
+        return PageSnapshot(oa + chat_header
+                            + (composer if not require_thread or self._composer().count() == 1 else "")
+                            + (button if not require_thread or self._send_button().count() == 1 else ""), url)
 
     def _composer(self):
-        assert self._page is not None
-        return self._page.locator("textarea-ex#editor textarea, textarea:not([disabled])").first
+        return self._page.locator("#content-secondary textarea-ex#editor textarea:visible")
 
     def _send_button(self):
-        assert self._page is not None
-        return self._page.locator(".send-group input.btn-primary, input.btn-primary[type='submit'], button[type='submit']").first
+        return self._page.locator("#content-secondary .send-group input.btn-primary:visible")
 
     def get_page(self) -> PageSnapshot:
-        return self._build_snapshot(require_thread=False)
+        return self._build_snapshot()
 
     def select_thread(self, recipient_id: str) -> PageSnapshot:
         pg = self._page
-        assert pg is not None
-        target_name = self._expected_recipient_name or recipient_id
-        cur_h4 = pg.evaluate("() => document.querySelector('#content-secondary h4')?.innerText?.trim() || ''") or ""
-        if cur_h4 != target_name:
-            item = pg.locator(".list-group-item-chat").filter(has_text=target_name)
-            if item.count() > 0:
-                pg.get_by_text(target_name, exact=True).first.click(timeout=10000)
-                pg.wait_for_timeout(2500)
-            else:
-                search_inp = pg.locator("#chatListSearchInput, input.chatlist-search").first
-                if search_inp.count() > 0:
-                    search_inp.fill(target_name)
-                    pg.wait_for_timeout(1800)
-                    pg.get_by_text(target_name, exact=True).first.click(timeout=10000)
-                    pg.wait_for_timeout(2500)
-                    search_inp.fill("")
-                    pg.wait_for_timeout(400)
-                else:
-                    pg.get_by_text(target_name, exact=True).first.click(timeout=10000)
-                    pg.wait_for_timeout(2500)
+        _, chat = self._route(pg.url)
+        if not self._recipient_matches(chat):
+            target = self.routes.get(recipient_id, "")
+            if CHAT_ID.fullmatch(target) and self._recipient_matches(target):
+                pg.goto(f"{self.OA_CHAT_URL}/chat/{target}", wait_until="domcontentloaded", timeout=15000)
+                pg.locator("#content-secondary h4:visible").first.wait_for(timeout=10000)
         return self._build_snapshot(require_thread=True)
 
-    def stage_text(self, text: str) -> PageSnapshot:
-        pg = self._page
-        assert pg is not None
-        self._composer().fill(text)
-        pg.wait_for_timeout(400)
-        return self._build_snapshot(require_thread=True)
+    def _verified_thread(self) -> PageSnapshot:
+        snap = self._build_snapshot(require_thread=True)
+        inspection = inspect_oa_dom(snap.html, snap.url)
+        cfg = BrowserSenderConfig(channel_basic_id=self.channel_basic_id,
+                                  channel_display_name=self.channel_display_name,
+                                  channel_name=self.channel_account_name)
+        if (inspection.page_state != "normal_chat" or not verify_channel(inspection, cfg)[0]
+                or not verify_recipient(inspection, {"recipient_id": self._expected_recipient_id,
+                                                     "recipient_display_name": self._expected_recipient_name})[0]):
+            raise RuntimeError("winbox_recipient_or_account_changed")
+        return snap
 
-    def click_send(self) -> PageSnapshot:
-        pg = self._page
-        assert pg is not None
-        comp = self._composer()
-        staged = comp.input_value()
-        self._send_button().click(timeout=8000)
-        pg.wait_for_timeout(3200)
-        body_now = pg.locator("body").inner_text(timeout=5000)
-        probe = staged.strip()[:24]
-        if probe and probe in body_now and comp.input_value() == "":
-            self._confirmed_bubbles.append(staged.strip())
-        return self._build_snapshot(require_thread=True)
+    def _outbound(self) -> list[dict]:
+        return self._page.locator("#content-secondary .chat-reverse .chat-body[data-id]").evaluate_all(
+            r"""nodes => nodes.map(b => ({
+                id: b.getAttribute('data-id'),
+                texts: Array.from(b.querySelectorAll('.chat-item-text')).map(x => x.innerText.trim()),
+                files: Array.from(b.querySelectorAll('a.chat-item-data')).flatMap(x =>
+                    [x.getAttribute('download'), x.getAttribute('title'), ...x.innerText.split('\n').map(t => t.trim())]),
+                images: Array.from(b.querySelectorAll('.chat-item .chat-media-link img')).filter(
+                    x => x.complete && x.naturalWidth > 0).length,
+                audio: b.querySelectorAll('.chat-main audio, .chat-item-voice .chat-item-voice-control').length
+            }))"""
+        )
 
     def send_items(self, items: list[dict], pacer: JitterPacer) -> tuple[bool, PageSnapshot, str]:
-        """Send multi-bubble text items and optional slip images one by one with human jitter."""
+        """Confirm a new outbound receipt after each item, before considering another click."""
         import mimetypes
+        import time
 
         pg = self._page
-        assert pg is not None
-        comp = self._composer()
         for idx, item in enumerate(items):
-            if item["type"] == "text":
-                txt = item["text"]
-                pacer.pause_stage_typing(len(txt))
-                comp.fill(txt)
-                pg.wait_for_timeout(500)
-                snap_mid = self._build_snapshot(require_thread=True)
-                if inspect_oa_dom(snap_mid.html, snap_mid.url).page_state in KILL_TRIGGERS:
-                    return False, snap_mid, "kill_switch_mid_send"
+            self._verified_thread()
+            kind = item["type"]
+            prior = {bubble["id"] for bubble in self._outbound()}
+            if kind == "text":
+                pacer.pause_stage_typing(len(item["text"]))
+                self._composer().fill(item["text"])
+                self._verified_thread()
                 self._send_button().click(timeout=8000)
-                pg.wait_for_timeout(3200)
-                pacer.pause_cooldown()
-                body_now = pg.locator("body").inner_text(timeout=5000)
-                probe = txt[:24]
-                if not (probe in body_now and comp.input_value() == ""):
-                    return False, self._build_snapshot(require_thread=True), f"bubble_{idx+1}_unconfirmed"
-                self._confirmed_bubbles.append(txt)
-            elif item["type"] == "image":
-                fpath = Path(item["file_path"])
-                if not fpath.is_file():
-                    return False, self._build_snapshot(require_thread=True), "slip_file_missing"
-                mime_type = mimetypes.guess_type(fpath.name)[0] or "image/jpeg"
-                file_inp = pg.locator("input[type='file']").first
-                file_inp.set_input_files(
-                    {
-                        "name": fpath.name,
-                        "mimeType": mime_type,
-                        "buffer": fpath.read_bytes(),
-                    }
-                )
-                pg.wait_for_timeout(1800)
-                modal_send = pg.locator(".modal.d-block button.btn-primary, .modal.show button.btn-primary").first
-                if modal_send.count() == 0:
-                    return False, self._build_snapshot(require_thread=True), "file_confirm_modal_missing"
+                filename = None
+            else:
+                path = Path(item["file_path"])
+                filename = path.name
+                data = path.read_bytes()
+                if item.get("sha256") and hashlib.sha256(data).hexdigest() != item["sha256"]:
+                    return False, self._build_snapshot(require_thread=True), f"item_{idx + 1}_digest_changed"
+                file_input = pg.locator("#content-secondary input[type='file']:not([disabled])")
+                self._verified_thread()
+                file_input.set_input_files({"name": filename,
+                                            "mimeType": mimetypes.guess_type(filename)[0] or "application/octet-stream",
+                                            "buffer": data}, timeout=8000)
+                modal_send = pg.locator(".modal.d-block button.btn-primary:visible, .modal.show button.btn-primary:visible")
+                modal_send.wait_for(state="visible", timeout=5000)
+                self._verified_thread()
                 modal_send.click(timeout=8000)
-                pg.wait_for_timeout(4500)
-                pacer.pause_cooldown()
+            end = time.monotonic() + 14
+            while time.monotonic() < end:
+                snap = self._verified_thread()
+                matches = []
+                for bubble in self._outbound():
+                    if not bubble["id"] or bubble["id"] in prior:
+                        continue
+                    mode = None
+                    if kind == "text" and item["text"] in bubble["texts"]:
+                        mode = "text"
+                    elif kind == "image" and bubble["images"] and not bubble["files"]:
+                        mode = "image"
+                    elif kind == "audio" and bubble["audio"]:
+                        mode = "audio_player"
+                    elif filename and filename in bubble["files"]:
+                        mode = "file_attachment"
+                    if mode:
+                        matches.append((bubble["id"], mode))
+                if len(matches) == 1:
+                    receipt, mode = matches[0]
+                    confirmed = {"item": idx + 1, "kind": kind, "mode": mode, "receipt": receipt}
+                    self.on_receipt(confirmed)
+                    self.receipts.append(confirmed)
+                    break
+                pg.wait_for_timeout(350)
+            else:
+                return False, snap, f"item_{idx + 1}_unconfirmed"
+            pacer.pause_cooldown()
         return True, self._build_snapshot(require_thread=True), "ok"
 
 
@@ -1151,6 +1134,13 @@ class BrowserSender:
             self._fallback_when_off(row, f"kill_switch_{pre_insp.page_state}")
             return f"kill_switch_{pre_insp.page_state}"
 
+        if isinstance(self.driver, WinboxPlaywrightDriver):
+            self.driver.receipts = []
+            if row["recipient_id"] != CEO_RECIPIENT_ID and row["recipient_id"] not in self.driver.routes:
+                if not self.dry_run:
+                    self.outbox.mark_deferred(row_id, "winbox_recipient_mapping_required")
+                return "deferred_recipient_mapping"
+
         # 5. Human-like jittered pause before selecting/opening thread.
         self.pacer.pause_pre_open()
         snap = self.driver.select_thread(row["recipient_id"])
@@ -1182,11 +1172,13 @@ class BrowserSender:
         if use_multi_items and items is not None:
             if not self.outbox.claim_sending(row_id, "oa_browser"):
                 return "skip_claimed"
+            if isinstance(self.driver, WinboxPlaywrightDriver):
+                self.driver.on_receipt = lambda receipt: self.outbox.record_browser_receipt(row_id, receipt)
             try:
                 ok_multi, post_snap, err_reason = self.driver.send_items(items, self.pacer)
             except Exception:
-                self.outbox.mark_failed(row_id, "browser_click_exception")
-                return "failed"
+                self.outbox.mark_failed(row_id, "browser_delivery_unconfirmed_manual_reconcile")
+                return "failed_unconfirmed"
             post_insp = inspect_oa_dom(post_snap.html, post_snap.url)
             if post_insp.page_state in KILL_TRIGGERS:
                 self._trip_kill_switch(post_insp.page_state)

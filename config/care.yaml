@@ -15,7 +15,7 @@ quota_reset:
   timezone: null                   # TBD: reset boundary unverified; month key uses this tz or UTC
 browser_sender:                    # S2 OA Manager browser sender (docs/design/mooniex-care.md §4)
   enabled: true                    # runtime kill switch in care_state ('care_sender_enabled') overrides when 'false'
-  cdp_port: null                   # TBD (design §4.2, §5): null placeholder; no live browser in offline S2
+  cdp_port: 9227                   # verified Winbox @mooniex profile; callers do not set a port
   channel_display_name: "MoonieX Officials"
   channel_name: "@mooniex"
   channel_basic_id: "@587kfqpt"

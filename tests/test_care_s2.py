@@ -100,7 +100,7 @@ def enqueue_row(
     return rid
 
 
-def test_config_placeholders_remain_null():
+def test_config_uses_verified_winbox_home_and_retains_throttle_placeholders():
     raw_cfg = load_care_config()
     cfg = BrowserSenderConfig.from_dict(raw_cfg)
     assert cfg.channel_basic_id == "@587kfqpt"
@@ -108,7 +108,7 @@ def test_config_placeholders_remain_null():
     assert cfg.channel_name == "@mooniex"
     assert cfg.hourly_ceiling is None
     assert cfg.daily_ceiling is None
-    assert cfg.cdp_port is None
+    assert cfg.cdp_port == 9227
 
     dec = decide_browser_throttle(cfg, hourly_used=50, daily_used=200)
     assert dec.allowed is True

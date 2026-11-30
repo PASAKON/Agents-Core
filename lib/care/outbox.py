@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS care_outbox (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS care_delivery_receipt (
+  outbox_id INTEGER NOT NULL REFERENCES care_outbox(id),
+  item INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  receipt TEXT NOT NULL,
+  PRIMARY KEY (outbox_id, item)
+);
 CREATE TABLE IF NOT EXISTS care_state (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -109,6 +117,20 @@ class Outbox:
         if r is None:
             raise KeyError(row_id)
         return dict(zip(cols, r))
+
+    def record_browser_receipt(self, row_id: int, receipt: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO care_delivery_receipt(outbox_id,item,kind,mode,receipt) VALUES (?,?,?,?,?)",
+            (row_id, receipt["item"], receipt["kind"], receipt["mode"], receipt["receipt"]),
+        )
+        self.conn.commit()
+
+    def browser_receipts(self, row_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT item,kind,mode,receipt FROM care_delivery_receipt WHERE outbox_id=? ORDER BY item",
+            (row_id,),
+        )
+        return [dict(zip(("item", "kind", "mode", "receipt"), row)) for row in rows]
 
     def claim_sending(self, row_id: int, via: str) -> bool:
         """Atomic queued/deferred/fallback -> sending. MUST run before any send."""

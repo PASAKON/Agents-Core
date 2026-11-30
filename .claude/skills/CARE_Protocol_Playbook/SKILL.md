@@ -29,7 +29,7 @@ This protocol lets **น้องมูน (`role=care`, defined in `policies/ag
 
 - **`care` (น้องมูน — Dedicated Contabo Session):** Runs in her own isolated session on Contabo (separate from COO `SomPong`; uses `agy-gemini` while Claude subscription quota is at `0%` and switches to Claude `Sonnet 5.5` on reset). Reads full thread + all images/videos/transcripts, answers in-scope questions turn-by-turn, collects required info (MT4/MT5 ID, QR image, trade screenshots), and escalates money/account-fix cases with complete structured facts. Calls only `CareGate` tools (`history`, `media`, `reply`, `escalate`, `skip`) — never touches the Winbox browser directly; `reply`/`escalate` enqueue into `care_outbox` for **100% Winbox OA Script delivery (`0` LINE OA quota)**.
 - **`COO` (SomPong):** Receives escalations, verifies partner data / calculates back-pay, raises 3-option CEO cards for money/policy rulings, and folds new rulings back into `CARE_Rules_MoonieX`.
-- **`CTO`:** Owns webhook/queue (`docs/design/mooniex-care.md`), `care_outbox` → `winbox:9285` (`line-oa-win`) OA Browser Sender service & Relay Login, and XM Partner read/write execution.
+- **`CTO`:** Owns webhook/queue (`docs/design/mooniex-care.md`), `care_outbox` → registered Winbox LINE OA Browser Sender service & Relay Login, and XM Partner read/write execution.
 
 ## Step-by-Step Procedure (Every Customer Thread)
 
@@ -81,7 +81,8 @@ Whenever a customer reports missing XM rebates, execute this exact 7-step flow w
 - **Hourly Care Batch Timer (`08:00–22:00 TH`):** `systemctl status org-care-mooniex.timer org-care-mooniex.service` (runs `tools/care_runner.py --live-send`; zero tokens spent when `care_queue` has `0` `ready` rows).
 - **Inspect Inbound Queue / Reconcile Dual-Path:** `python3 tools/care_inbox.py list --mode both --limit 20` and `python3 tools/care_inbox.py read --chat <sender_id> --mode auto`.
 - **Inspect Outbox / Drain via Winbox (`0` LINE OA Quota):** `python3 tools/care_outbox.py status` and `python3 tools/care_outbox.py drain --live`.
-- **COO/CTO Approved Payout & Slip Enqueue (`winbox:9285`):** `python3 tools/care_outbox.py enqueue-operator --customer-id <U...> --display-name "<Name>" --slip-image <path.jpg> --text "<message>" --ceo-approved-amount`.
+- **Message the CEO's fixed private LINE chat:** use `python3 -m tools.send_to_ceo` with a stable request ID. See the [Winbox LINE operator guide](../../../docs/ops/mooniex-winbox-line.md) for media, caller checks and receipts. Customer replies continue through CareGate.
+- **COO/CTO Approved Payout & Slip Enqueue:** `python3 tools/care_outbox.py enqueue-operator --customer-id <U...> --display-name "<Name>" --slip-image <path.jpg> --text "<message>" --ceo-approved-amount`.
 
 ## What This Protocol Never Does
 
