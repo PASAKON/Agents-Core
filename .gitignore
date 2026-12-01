@@ -98,6 +98,8 @@ state/fomo-scanner.db-shm
 .agents/skills/*
 !.agents/skills/takeover/
 !.agents/skills/takeover/**
+!.agents/skills/mooniex-run-inbox/
+!.agents/skills/mooniex-run-inbox/**
 worktrees/
 # Per-machine tool installs a worker's launch.sh may prepend onto PATH
 # (task-378523bb: Node 22 for workers on Contabo, system Node untouched).

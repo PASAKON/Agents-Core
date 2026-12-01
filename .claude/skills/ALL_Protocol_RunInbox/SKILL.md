@@ -69,6 +69,10 @@ winbox goes one of these ways, and never as a `!` line:
 [SUPERSEDED 2026-09-26 by CEO ruling, kept as history] ~~Until P2, those steps go the old way (the CEO
 at that machine; browser logins via the login relay).~~
 
+## Codex on Mac
+
+Use [mooniex-run-inbox](../../../.agents/skills/mooniex-run-inbox/SKILL.md) for the Codex workflow. Cards from a Codex Project Head carry `--role project_head`, the assigned `--project` and `--lane`, and `--session project_head-codex-<thread-uuid>` from the current chat. The Mac relay uses that UUID to verify the local destination and queue the result. On multi-select cards, `answer.picks` contains zero-based indexes, `answer.picked` contains labels, and `answer.text` contains the CEO's note. When handing work off, record the owning chat and host, the completion evidence, and the next go/no-go. Return the verified result or blocker directly to that chat with the CEO's authorization.
+
 ## Before the first card (facts you cannot derive)
 
 - **Token.** A C-level session on Contabo reads `~/.config/mooniex/run-inbox.token` (0600, written by
