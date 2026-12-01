@@ -24,7 +24,7 @@ LIMITS = {
     "agy-gemini": {"plan_usd": 100, "reserve_pct": 10, "min_5h_pct": 10},
     "codex": {"plan_usd": 20, "reserve_pct": 20, "min_5h_pct": 0},
 }
-ARGON, CODEX, SONNET = "agy:gemini-4-argon-high", "codex:", "claude:claude-sonnet-5-5"
+ARGON, CODEX, SONNET = "agy:gemini-4-neon-high", "codex:", "claude:claude-sonnet-5-5"
 
 
 @pytest.fixture
@@ -86,5 +86,5 @@ def test_live_plans_yaml_runs_argon_codex_claude():
     assert cfg["router"]["order"] == "budget"  # CEO order + daily target (UsageBudget, 22 Oct)
     for cls in ("tests_edit", "analysis", "doc_text"):
         cands = cfg["roles"][cls]
-        assert cands[0].startswith("agy:gemini-4-argon-"), cls  # tests_edit: Argon Medium (CEO 15 Nov)
+        assert cands[0].startswith("agy:gemini-4-neon-"), cls  # tests_edit: Argon Medium (CEO 15 Nov)
         assert cands.index(CODEX) < cands.index(SONNET) == len(cands) - 1, cls

@@ -638,7 +638,7 @@ elif mode in ("send", "resume"):
     message = payload["message"]
     prompt = payload["prompt"]
     conv_id = payload["conversation_id"]
-    model = payload.get("model") or "gemini-4-argon-high"
+    model = payload.get("model") or "gemini-4-neon-high"
     agy_mode = payload.get("mode") or "accept-edits"
     cwd = payload.get("cwd") or str(agents_root)
     surface = payload.get("app_vs_cli") or "CLI"

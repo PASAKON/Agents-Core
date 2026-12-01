@@ -123,10 +123,10 @@ def _write_snapshot(tmp_path: Path, agy_claude_weekly: float, agy_gemini_weekly:
     return snap
 
 
-def test_select_model_chain_prefers_argon_when_agy_gemini_available(tmp_path):
+def test_select_model_chain_prefers_neon_when_agy_gemini_available(tmp_path):
     snap = _write_snapshot(tmp_path, agy_claude_weekly=0.94, agy_gemini_weekly=0.96)
     chain = ph_brain.select_model_chain(snapshot_path=snap)
-    assert chain[0] == "gemini-4-argon-high"
+    assert chain[0] == "gemini-4-neon-high"
     assert chain[1] == "claude-sonnet-5-5-high"
 
 
@@ -154,7 +154,7 @@ def test_run_turn_persists_conversation_and_auto_falls_back_on_limit(monkeypatch
                 "raw_stdout": "",
                 "raw_stderr": "",
             }
-        if len(calls) == 2 and model == "gemini-4-argon-high":
+        if len(calls) == 2 and model == "gemini-4-neon-high":
             # Simulate mid-flight quota exhaustion on Sonnet 5.5 High
             return {
                 "ok": False,
@@ -179,7 +179,7 @@ def test_run_turn_persists_conversation_and_auto_falls_back_on_limit(monkeypatch
 
     monkeypatch.setattr(ph_brain, "invoke_agy", fake_invoke)
 
-    # Turn 1: starts with gemini-4-argon-high
+    # Turn 1: starts with gemini-4-neon-high
     r1 = ph_brain.run_turn(
         ph_id="7cf12345",
         project="VideoPipeline",
@@ -190,7 +190,7 @@ def test_run_turn_persists_conversation_and_auto_falls_back_on_limit(monkeypatch
         snapshot_path=snap,
     )
     assert r1["ok"] is True
-    assert r1["model_used"] == "gemini-4-argon-high"
+    assert r1["model_used"] == "gemini-4-neon-high"
     assert r1["conversation_id"] == "11111111-2222-3333-4444-555555555555"
     assert r1.get("fallback_triggered") is False
     assert r1["claude_code_tokens_used"] == 0
@@ -217,7 +217,7 @@ def test_run_turn_persists_conversation_and_auto_falls_back_on_limit(monkeypatch
     saved = ph_brain.load_brain_state("7cf12345", brains_dir=brains_dir)
     assert saved["active_model"] == "claude-sonnet-5-5-high"
     assert len(saved["fallback_events"]) == 1
-    assert saved["fallback_events"][0]["from_model"] == "gemini-4-argon-high"
+    assert saved["fallback_events"][0]["from_model"] == "gemini-4-neon-high"
     assert saved["fallback_events"][0]["to_model"] == "claude-sonnet-5-5-high"
 
     # Turn 3: since Turn 2 already swapped to claude-sonnet-5-5-high, Turn 3 stays on claude-sonnet-5-5-high directly
@@ -264,7 +264,7 @@ def test_invoke_agy_runs_in_plan_mode_and_returns_on_timeout(monkeypatch):
         raise ph_brain.subprocess.TimeoutExpired(cmd, kw.get("timeout"))
 
     monkeypatch.setattr(ph_brain.subprocess, "run", fake_run)
-    res = ph_brain.invoke_agy("plan it", model="gemini-4-argon-high", add_dirs=[], agy_bin="agy")
+    res = ph_brain.invoke_agy("plan it", model="gemini-4-neon-high", add_dirs=[], agy_bin="agy")
     cmd = seen["cmd"]
     assert cmd[cmd.index("--mode") + 1] == "plan"
     assert res["ok"] is False and res["timed_out"] is True
@@ -344,7 +344,7 @@ def test_timeout_result_includes_fallback_metadata(monkeypatch, tmp_path, retry_
 
 
 def test_invoke_agy_ignores_sticky_conversation_error_when_fallback_succeeds(monkeypatch):
-    """When claude-opus-5-5-medium hits 429 on a conversation_id and gemini-4-argon-high
+    """When claude-opus-5-5-medium hits 429 on a conversation_id and gemini-4-neon-high
     resumes that same conversation_id, agy --output-format json still includes the earlier
     turn's `"error": "Individual quota reached..."` in stdout even though returncode==0
     and response is non-empty. invoke_agy must mark that fallback turn ok=True."""
@@ -374,7 +374,7 @@ def test_invoke_agy_ignores_sticky_conversation_error_when_fallback_succeeds(mon
 
     r_argon = ph_brain.invoke_agy(
         "plan",
-        model="gemini-4-argon-high",
+        model="gemini-4-neon-high",
         conversation_id=r_opus["conversation_id"],
         add_dirs=[],
         agy_bin="agy",
@@ -445,16 +445,16 @@ def test_wake_lane_clevel_letters_the_lane_owner(monkeypatch):
 
 
 def test_ph_brain_chain_is_one_model_per_agy_lane_then_luna():
-    assert [m for m, _ in ph_brain.MODEL_CHAIN] == ['gemini-4-argon-high', 'claude-sonnet-5-5-high']  # CEO 15 Nov Q-20261115-1304-7ee7
+    assert [m for m, _ in ph_brain.MODEL_CHAIN] == ['gemini-4-neon-high', 'claude-sonnet-5-5-high']  # CEO 15 Nov Q-20261115-1304-7ee7
     assert ph_brain.codex_config() == ('gpt-6-luna', 'high')
 
 
 @pytest.mark.parametrize("runner,model,want", [
-    ("codex", None, None),                          # task-c3dcc1ab: was gemini-4-argon-high
-    ("codex", "gemini-4-argon-high", None),
+    ("codex", None, None),                          # task-c3dcc1ab: was gemini-4-neon-high
+    ("codex", "gemini-4-neon-high", None),
     ("codex", "gpt-6-luna:high", "gpt-6-luna:high"),
-    ("agy", None, "gemini-4-argon-high"),
-    ("agy", "gpt-6-sol", "gemini-4-argon-high"),
+    ("agy", None, "gemini-4-neon-high"),
+    ("agy", "gpt-6-sol", "gemini-4-neon-high"),
 ])
 def test_delegate_from_ph_gives_each_runner_its_own_model(runner, model, want):
     res = ph_brain.delegate_from_ph(ph_id="7cf12345", project="VideoPipeline", role="developer",

@@ -47,13 +47,13 @@ QUOTA_SNAPSHOT = ROOT / "state" / "quota-snapshot.json"
 # then Codex Luna high (c_level_openai), then Claude Code Sonnet 5.5 high (invoke_claude). Opus/Flash share a lane with Sonnet/Argon, so
 # trying them after a limit only repeats the same 429.
 # CEO 15 Nov Q-20261115-1304-7ee7: Argon High first, AGY Sonnet High second.
-PRIMARY_MODEL = "gemini-4-argon-high"
+PRIMARY_MODEL = "gemini-4-neon-high"
 FALLBACK_MODEL = "claude-sonnet-5-5-high"
 # A worker a PH sends to agy with no model: Argon High (the Gemini bucket), whatever the brain runs on.
-WORKER_AGY_MODEL = "gemini-4-argon-high"
+WORKER_AGY_MODEL = "gemini-4-neon-high"
 
 MODEL_CHAIN: tuple[tuple[str, str], ...] = (
-    ("gemini-4-argon-high", "agy-gemini"),
+    ("gemini-4-neon-high", "agy-gemini"),
     ("claude-sonnet-5-5-high", "agy-claude"),
 )
 
@@ -65,8 +65,8 @@ MODEL_TO_BUCKET: dict[str, str] = {
     "claude-opus-5-5-low": "agy-claude",
     "claude-sonnet-5-5-medium": "agy-claude",
     "claude-sonnet-5-5-low": "agy-claude",
-    "gemini-4-argon-medium": "agy-gemini",
-    "gemini-4-argon-low": "agy-gemini",
+    "gemini-4-neon-medium": "agy-gemini",
+    "gemini-4-neon-low": "agy-gemini",
     "gemini-3.8-flash-medium": "agy-gemini",
     "gemini-3.8-flash-low": "agy-gemini",
     **{f"gemini-4-{m}-{e}": "agy-gemini" for m in ("hydrogen", "carbon") for e in ("low", "medium", "high")},
