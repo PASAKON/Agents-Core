@@ -1500,9 +1500,10 @@ def _agy_record(box: str, sid: str) -> dict:
             f"no registered, unparked AGY session {box} on this host: register it here "
             f"(tools/agy_card_run.py register --session {box} --conversation <uuid>); "
             "its own AGY hook does it on the conversation's next prompt")
-    # The box name is derived from the conversation uuid; a record whose uuid
-    # does not start with it is not the conversation the sender named.
-    if not str(rec.get("conversation_id") or "").lower().startswith(sid[len("agy-"):]):
+    # An `agy-<8 hex>` box name is derived from the conversation uuid; a record
+    # whose uuid does not start with it is not the conversation the sender named.
+    # A named PH box (`project_head-bl-autoqueue`) has only its record to go by.
+    if AGY_SID_RE.fullmatch(sid) and not str(rec.get("conversation_id") or "").lower().startswith(sid[len("agy-"):]):
         raise ValueError(f"AGY record {box} names a conversation that does not match the box")
     return rec
 
@@ -1528,8 +1529,25 @@ def _write_agy_letter(letter: dict, role: str, sid: str) -> dict:
     return {"to": box, "woke": False, "why": _redact(str(res.get("reason") or "not woken"))[:MAX_ERROR_CHARS]}
 
 
+def _is_ph_agy_box(role: object, sid: object) -> bool:
+    """A Project Head living in an AGY conversation on this host (CMO bug, 1 Dec 2026:
+    `project_head-agy-5e00df47` fell through to the worker branch and was refused as
+    "not a task id"). `agy-<8 hex>` boxes always route here; a named box
+    (`project_head-bl-autoqueue`) only when its AGY record exists."""
+    if role != "project_head" or not isinstance(sid, str) or not _SAFE_TOKEN_RE.fullmatch(sid):
+        return False
+    if AGY_SID_RE.fullmatch(sid):
+        return True
+    if TASK_ID_RE.fullmatch(sid):
+        return False
+    from tools import agy_card_run, mail_wake
+    return agy_card_run.load_session(f"{role}-{sid}", sessions_dir=mail_wake._agy_sessions_dir()) is not None
+
+
 def _write_letter(letter: dict) -> dict:
     role = letter.get("to_role")
+    if _is_ph_agy_box(role, letter.get("to_session")):
+        return _write_agy_letter(letter, role, letter["to_session"])
     if role in config.live_c_level_roles():
         sid = letter.get("to_session")
         if isinstance(sid, str) and AGY_SID_RE.fullmatch(sid):

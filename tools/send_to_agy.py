@@ -1390,7 +1390,8 @@ def _deliver_mesh_letter(
     """Create a hub `letters` row and deliver it via `lib.mesh.dispatch(target_host, 'deliver_letter', str(lid))`."""
     if require_agy_box and (
         (to_role != "project_head" and to_role not in org_config.live_c_level_roles())
-        or not _MESH_AGY_SID_RE.fullmatch(to_sid)
+        or not (_MESH_AGY_SID_RE.fullmatch(to_sid)
+                or (to_role == "project_head" and _MESH_SAFE_TOKEN_RE.fullmatch(to_sid)))
     ):
         return {
             "ok": False,
