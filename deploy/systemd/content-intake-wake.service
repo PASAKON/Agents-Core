@@ -1,0 +1,10 @@
+[Unit]
+Description=Send the CMO one letter per #content folder (tools/content_intake_wake.py)
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+ExecStart=/opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/content_intake_wake.py
+TimeoutStartSec=300
+Nice=10
