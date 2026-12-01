@@ -11,15 +11,13 @@ Discovers, ranks, inspects, and prepares immediate continuation briefs across:
   - `contabo` (`ssh mooniex-vps`, `/opt/MoonieXHQ/Agents/Core`)
   - `winbox`  (`ssh winbox`, `C:\\Users\\passg\\mooniex\\repo\\MoonieX-Agents`)
 
-Key behaviors:
-- Automatically detects which App (`claude` | `agy` | `codex`), host, and session title/project
-  the caller is currently running inside.
-- Searches the OTHER apps (or an explicitly named app) across all hosts, compares `last_ts`
-  across apps, and picks whichever session was genuinely active most recently while showing the
-  full cross-app timeline chain.
-- Supports both **Full Session Takeover** and **Scoped Sub-Task Slice Takeover** (when the CEO
-  asks to pick up only a specific sub-task from another session).
-- Redacts bearer tokens / API keys before printing or saving handoff bundles.
+Hardened safety features:
+1. Live `/run` pending/running card lookup + unread `state/inbox/<box>/` peek + AGY card-watcher re-attachment.
+2. Active takeover lease (`state/takeover/active-claims.json`) with concurrent split-brain warning.
+3. Shared git checkout dirty-tree classification (`own` vs `foreign` dirty files) + worktree guardrail.
+4. Anti-"false latest" substantive turn timestamping + automatic cross-app Runner-Up context preview.
+5. Brand-new tab empty-title guard (refuses blind hijack when neither prompt nor tab title names a topic).
+6. SSH auto-retry + offline-host banner + referenced media extraction + Thai/English sub-task synonym expansion.
 """
 from __future__ import annotations
 
@@ -35,6 +33,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +43,9 @@ if str(ROOT) not in sys.path:
 SKILLS_DIR = ROOT / ".claude" / "skills"
 AGENTS_SKILLS_DIR = ROOT / ".agents" / "skills"
 TAKEOVER_DIR = ROOT / "state" / "takeover"
+ACTIVE_CLAIMS_FILE = TAKEOVER_DIR / "active-claims.json"
+SPLIT_BRAIN_WINDOW_S = 2700  # 45 minutes
+RUNNER_UP_WINDOW_S = 259200  # 72 hours
 
 APPS = ("claude", "agy", "codex")
 HOSTS = ("mac", "contabo", "winbox")
@@ -54,8 +56,6 @@ APP_LABELS = {
     "codex": "Codex App / CLI",
 }
 
-# Canonical role & brand alias groups so e.g. "CTO" <-> "CTO (Kavin)" <-> "cto-fresh",
-# "BlackLiquidity" <-> "Blackliquidty" <-> "Black Liquidity" <-> "BL", "COO" <-> "SomPong".
 ALIAS_GROUPS: dict[str, set[str]] = {
     "cto": {"cto", "ctokavin", "ctofresh", "ctomain", "kavin"},
     "cmo": {"cmo", "cmofresh", "cmomain"},
@@ -68,6 +68,24 @@ ALIAS_GROUPS: dict[str, set[str]] = {
     "mooniexcare": {"mooniexcare", "care", "น้องมูน"},
     "ghostrules": {"ghostrules", "redsealarchive", "ช่องผี"},
     "dungeonrunner": {"dungeonrunner"},
+}
+
+# Bilingual Thai <-> English expansion for sub-task slice matching (`เฉพาะส่วน...`)
+SUBTASK_SYNONYMS: list[set[str]] = [
+    {"อัดหน้าจอ", "จับภาพหน้าจอ", "บันทึกหน้าจอ", "screencast", "capture", "record", "footage"},
+    {"ตัดต่อ", "เรนเดอร์", "cut", "edit", "render", "hyperframes", "ffmpeg"},
+    {"คิวโพสต์", "คิว", "โพสต์", "ลงคลิป", "poster", "mooniex_poster", "queue", "publish", "tiktok"},
+    {"เสียง", "พากย์", "ลิปซิงค์", "tts", "audio", "voice", "lipsync", "bgm"},
+    {"สคริปต์", "บท", "บทพูด", "script", "tsv", "prompt"},
+    {"ปก", "หน้าปก", "รูป", "ภาพ", "cover", "image", "thumbnail"},
+    {"การ์ด", "อนุมัติ", "ask_run", "card", "inbox"},
+    {"แปล", "หลายภาษา", "multilang", "translate", "subtitle", "caption"},
+    {"cta", "กดติดตาม", "คอมเม้น", "tiktok_cta_motion"},
+]
+
+_GENERIC_SELF_TITLES = {
+    "", "new chat", "new conversation", "untitled", "chat", "conversation",
+    "cli project", "default", "agent", "claude", "codex", "antigravity",
 }
 
 _SECRET_PATTERNS = [
@@ -94,8 +112,25 @@ def redact_secrets(text: str) -> str:
     return out
 
 
+def expand_subtask_keywords(keywords: list[str]) -> list[str]:
+    """Expand Thai/English sub-task keywords with bilingual domain synonyms."""
+    out: list[str] = []
+    for kw in keywords:
+        low = kw.lower().strip()
+        if not low:
+            continue
+        if low not in out:
+            out.append(low)
+        for grp in SUBTASK_SYNONYMS:
+            if any(low == g or (len(low) >= 3 and (low in g or g in low)) for g in grp):
+                for syn in sorted(grp):
+                    if syn not in out:
+                        out.append(syn)
+    return out
+
+
 # Self-contained cross-platform Python probe executed locally on `mac` or via SSH stdin on
-# `contabo` and `winbox` (uses stdlib only).
+# `contabo` and `winbox` (stdlib only).
 _UNIVERSAL_PROBE_PY = r'''
 import ast, base64, json, os, re, sqlite3, subprocess, sys
 from datetime import datetime, timezone
@@ -130,6 +165,7 @@ locks_dir = agents_root / "state" / "locks"
 briefs_dir = agents_root / "state" / "ph-briefs"
 agy_sess_dir = agents_root / "state" / "agy-sessions"
 handoff_dir = agents_root / "state" / "handoff"
+inbox_dir = agents_root / "state" / "inbox"
 
 SKILL_RE = re.compile(
     r"\b(?:(?:ALL|CTO|CMO|CFO|CGO|COO|CXO|CARE|VIDEO_EDITOR|BROWSER_OPERATOR)_[A-Za-z0-9_.-]+"
@@ -137,6 +173,14 @@ SKILL_RE = re.compile(
     r"|mooniex-run-inbox|relay-login|takeover)\b"
 )
 CARD_RE = re.compile(r"\b(?:RUN-[0-9]{8}-[0-9]{4}-[0-9a-f]{4}|Q(?:G)?-[0-9]{8}-[0-9]{4}-[0-9a-f]{4})\b")
+MEDIA_RE = re.compile(
+    r"(?:file://)?((?:/Users/[^\s\"'`<>()]+|/opt/[^\s\"'`<>()]+|/root/[^\s\"'`<>()]+|[A-Za-z]:\\[^\s\"'`<>()]+)"
+    r"\.(?:png|jpg|jpeg|webp|gif|mp4|mov|pdf))\b",
+    re.IGNORECASE,
+)
+TAKEOVER_PROBE_RE = re.compile(
+    r"(?i)(?:^\s*[/\$]?(?:prompts:)?takeover\b|tools/(?:agy_)?takeover\.py\b)"
+)
 SECRET_RES = [
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"),
@@ -158,11 +202,11 @@ def _iso_from_any(val, fallback_mtime: float = 0.0) -> tuple[str, float]:
     if val is not None and val != "":
         if isinstance(val, (int, float)) or (isinstance(val, str) and val.isdigit()):
             num = float(val)
-            if num > 1e16:      # nanoseconds
+            if num > 1e16:
                 num = num / 1e9
-            elif num > 1e12:    # milliseconds
+            elif num > 1e12:
                 num = num / 1e3
-            if num > 946684800: # > year 2000
+            if num > 946684800:
                 return datetime.fromtimestamp(num, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), num
         if isinstance(val, str):
             s = val.strip()
@@ -208,7 +252,16 @@ def _match_subtask(text: str) -> bool:
     low = text.lower()
     return any(k in low for k in subtask_keywords)
 
-def _git_summary(cwd_str: str) -> dict:
+def _is_probe_noise(text: str) -> bool:
+    """Ignore `/takeover` or `tools/takeover.py` invocations when computing substantive activity."""
+    if not text:
+        return True
+    s = text.strip()
+    if len(s) < 260 and TAKEOVER_PROBE_RE.search(s):
+        return True
+    return False
+
+def _git_summary(cwd_str: str, edited_files: list[str] | None = None) -> dict:
     if not cwd_str:
         return {}
     p = Path(cwd_str)
@@ -226,21 +279,77 @@ def _git_summary(cwd_str: str) -> dict:
             capture_output=True, text=True, timeout=3
         )
         status_lines = [ln for ln in (st.stdout or "").splitlines() if ln.strip()]
+        dirty_entries = status_lines[1:]
+        edited_basenames = {Path(ef.replace("\\", "/")).name for ef in (edited_files or []) if ef}
+        own_dirty, foreign_dirty = [], []
+        for entry in dirty_entries:
+            rel = entry[3:].strip().strip('"')
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[1].strip()
+            bname = Path(rel.replace("\\", "/")).name
+            if edited_basenames and (bname in edited_basenames or any(rel in ef for ef in (edited_files or []))):
+                own_dirty.append(entry)
+            else:
+                foreign_dirty.append(entry)
+        norm_cwd = cwd_str.replace("\\", "/")
+        is_worktree = "/worktrees/" in norm_cwd
         return {
             "branch_line": status_lines[0] if status_lines else "",
-            "modified_count": max(0, len(status_lines) - 1),
-            "status_sample": status_lines[1:21],
+            "modified_count": len(dirty_entries),
+            "own_dirty_count": len(own_dirty),
+            "foreign_dirty_count": len(foreign_dirty),
+            "is_shared_checkout": not is_worktree,
+            "shared_dirty_risk": (not is_worktree) and len(foreign_dirty) > 0,
+            "status_sample": dirty_entries[:20],
             "recent_commits": [ln for ln in (lg.stdout or "").splitlines() if ln.strip()][:3],
         }
     except Exception:
         return {}
+
+def _peek_unread_inbox(role_label: str, short_id: str, uuid_str: str) -> list[dict]:
+    """Read-only peek into `state/inbox/<box>/` so pending worker/card letters aren't stranded."""
+    if not inbox_dir.is_dir():
+        return []
+    candidate_boxes = []
+    for b in (
+        role_label,
+        f"project_head-{short_id}",
+        f"project_head-codex-{uuid_str}",
+        f"cto-agy-{short_id}",
+        f"cmo-agy-{short_id}",
+        f"coo-agy-{short_id}",
+    ):
+        if b and b not in candidate_boxes:
+            candidate_boxes.append(b)
+    found = []
+    for box in candidate_boxes:
+        bdir = inbox_dir / box
+        if not bdir.is_dir():
+            continue
+        files = sorted(
+            [f for f in bdir.iterdir() if f.is_file() and not f.name.startswith(".")],
+            key=lambda x: x.stat().st_mtime,
+            reverse=True,
+        )
+        for mf in files[:5]:
+            try:
+                raw = mf.read_text(encoding="utf-8", errors="replace")[:1800]
+                iso, _ = _iso_from_any(None, mf.stat().st_mtime)
+                found.append({
+                    "box": box,
+                    "name": mf.name,
+                    "mtime": iso,
+                    "preview": _redact(raw.strip()),
+                })
+            except OSError:
+                continue
+    return found[:6]
 
 def _find_matching_handoffs(uuid_str: str, short_id: str, project: str, title: str) -> list[dict]:
     if not handoff_dir.is_dir():
         return []
     out = []
     needles = [x.lower() for x in (uuid_str, short_id, project, title) if x and len(x) >= 3]
-    # Expand e.g. "CTO (Kavin)" -> "cto"
     for tok in re.findall(r"[A-Za-z0-9]{3,}", f"{project} {title}"):
         needles.append(tok.lower())
     files = sorted(handoff_dir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:15]
@@ -283,7 +392,6 @@ if locks_dir.exists():
         except OSError: pass
 
 claude_desktop_titles = {}
-claude_desktop_standalone = []
 ccs_dirs = [
     home / "Library" / "Application Support" / "Claude" / "claude-code-sessions",
     home / "AppData" / "Roaming" / "Claude" / "claude-code-sessions",
@@ -294,7 +402,6 @@ for ccs in ccs_dirs:
         for jf in sorted(ccs.rglob("local_*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:40]:
             try:
                 raw = jf.read_bytes()[:65536].decode("utf-8", errors="replace")
-                # Fast regex or full parse if small
                 if jf.stat().st_size <= 65536:
                     d = json.loads(raw)
                 else:
@@ -307,8 +414,6 @@ for ccs in ccs_dirs:
                 title_v = str(d.get("title") or "").strip()
                 if cli_id and cli_id != "None" and title_v:
                     claude_desktop_titles[cli_id] = title_v
-                elif d.get("sessionId") and title_v:
-                    claude_desktop_standalone.append((jf, d))
             except Exception:
                 continue
 
@@ -376,9 +481,11 @@ def _parse_claude_jsonl(f: Path, detailed: bool = False) -> dict:
     drained_mail = []
     skills_seen = set()
     cards_seen = set()
+    media_seen = []
     edited_files = []
     quota_stopped = False
-    last_ts_raw = None
+    substantive_ts_raw = None
+    any_ts_raw = None
     cwd = None
     git_branch = None
     seen_line_hashes = set()
@@ -388,6 +495,14 @@ def _parse_claude_jsonl(f: Path, detailed: bool = False) -> dict:
         if h in seen_line_hashes:
             continue
         seen_line_hashes.add(h)
+        for sm in SKILL_RE.findall(ln):
+            skills_seen.add(sm)
+        for cm in CARD_RE.findall(ln):
+            cards_seen.add(cm)
+        if detailed:
+            for mm in MEDIA_RE.findall(ln):
+                if mm not in media_seen:
+                    media_seen.append(mm)
         try:
             obj = json.loads(ln)
         except ValueError:
@@ -399,16 +514,11 @@ def _parse_claude_jsonl(f: Path, detailed: bool = False) -> dict:
         if not git_branch and obj.get("gitBranch"):
             git_branch = obj.get("gitBranch")
         if obj.get("timestamp"):
-            last_ts_raw = obj.get("timestamp")
+            any_ts_raw = obj.get("timestamp")
         t = obj.get("type")
         msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
         role = msg.get("role")
         txt = _extract_claude_text(msg.get("content"), edited_files)
-
-        for sm in SKILL_RE.findall(ln):
-            skills_seen.add(sm)
-        for cm in CARD_RE.findall(ln):
-            cards_seen.add(cm)
 
         if t == "api-request-blob" and "Mailbox —" in txt:
             drained_mail.append(_redact(txt.strip()))
@@ -417,14 +527,18 @@ def _parse_claude_jsonl(f: Path, detailed: bool = False) -> dict:
             low_t = clean_txt.lower()
             if "hit your weekly limit" in low_t or "hit your usage limit" in low_t or "hit your 5-hour limit" in low_t:
                 quota_stopped = True
-            turn_obj = {"role": role or t, "text": clean_txt, "ts": obj.get("timestamp") or ""}
+            ts_val = obj.get("timestamp") or ""
+            if ts_val and not _is_probe_noise(clean_txt):
+                substantive_ts_raw = ts_val
+            turn_obj = {"role": role or t, "text": clean_txt, "ts": ts_val}
             turns.append(turn_obj)
             if detailed and _match_subtask(clean_txt):
                 subtask_turns.append(turn_obj)
 
     st_mtime = f.stat().st_mtime
     mtime_iso, mtime_ep = _iso_from_any(None, st_mtime)
-    last_iso, last_ep = _iso_from_any(last_ts_raw, st_mtime)
+    # Prefer substantive turn timestamp over background hook/file touch mtime!
+    last_iso, last_ep = _iso_from_any(substantive_ts_raw or any_ts_raw, st_mtime)
 
     last_non_limit = ""
     for tr in reversed(turns):
@@ -435,6 +549,7 @@ def _parse_claude_jsonl(f: Path, detailed: bool = False) -> dict:
 
     title = custom_title or desktop_title or project or role_label or parent_name[-36:]
     eff_project = project or custom_title or desktop_title or role_label or parent_name[-36:]
+    eff_role = role_label or f"claude-{short8}"
 
     brief_text = ""
     brief_file = briefs_dir / f"project_head-{short8}.md"
@@ -452,7 +567,7 @@ def _parse_claude_jsonl(f: Path, detailed: bool = False) -> dict:
         "short_id": short8,
         "title": title,
         "kind": kind,
-        "role_label": role_label or f"claude-{short8}",
+        "role_label": eff_role,
         "project": eff_project,
         "owner": owner,
         "transcript_path": str(f),
@@ -473,9 +588,11 @@ def _parse_claude_jsonl(f: Path, detailed: bool = False) -> dict:
         info["recent_turns"] = turns[-max_turns:]
         info["subtask_turns"] = subtask_turns[-10:]
         info["drained_mailbox"] = drained_mail[-3:]
+        info["unread_inbox"] = _peek_unread_inbox(eff_role, short8, stem)
         info["brief"] = brief_text
         info["edited_files"] = edited_files[-20:]
-        info["git_state"] = _git_summary(info["cwd"])
+        info["referenced_media"] = media_seen[-12:]
+        info["git_state"] = _git_summary(info["cwd"], edited_files)
         info["handoff_docs"] = _find_matching_handoffs(stem, short8, eff_project, title)
     return info
 
@@ -484,7 +601,6 @@ def _scan_claude(limit: int) -> list[dict]:
     if not claude_projects.is_dir():
         return []
     all_jsonl = sorted(claude_projects.rglob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
-    # Prioritize locked C-level / PH UUIDs + recent jsonl files so cto-fresh/cmo-fresh never age out behind worker tasks
     pinned = [f for f in all_jsonl if f.stem in uuid_map or f.stem[-8:] in projects_map]
     candidates = pinned + [f for f in all_jsonl[:50] if f.stem not in uuid_map and f.stem[-8:] not in projects_map]
     out = []
@@ -513,7 +629,6 @@ if agy_sess_dir.is_dir():
             d = json.loads(sf.read_text(encoding="utf-8", errors="replace"))
             cid = str(d.get("conversation_id") or "").strip()
             if cid:
-                # Prefer project_head-* or most recently updated binding
                 prev = agy_reg_by_conv.get(cid)
                 if not prev or str(d.get("updated_at") or "") >= str(prev.get("updated_at") or ""):
                     agy_reg_by_conv[cid] = d
@@ -592,16 +707,17 @@ def _parse_agy_conversation(cid: str, meta: dict, detailed: bool = False) -> dic
     cwd = meta.get("cwd") or reg.get("cwd") or str(agents_root)
 
     st_mtime = tr_path.stat().st_mtime if (tr_path and tr_path.is_file()) else 0.0
-    last_iso, last_ep = _iso_from_any(meta.get("last_modified_time") or reg.get("updated_at"), st_mtime)
+    fallback_iso, fallback_ep = _iso_from_any(meta.get("last_modified_time") or reg.get("updated_at"), st_mtime)
+    substantive_iso, substantive_ep = "", 0.0
 
     turns = []
     subtask_turns = []
     skills_seen = set()
     cards_seen = set()
+    media_seen = []
     edited_files = []
     quota_stopped = False
 
-    # Build map of non-truncated content from transcript_full.jsonl tail when detailed
     full_by_step = {}
     if detailed and full_tr_path and full_tr_path.is_file():
         for fln in _tail_lines(full_tr_path, max_bytes=900000):
@@ -619,19 +735,23 @@ def _parse_agy_conversation(cid: str, meta: dict, detailed: bool = False) -> dic
                 skills_seen.add(sm)
             for cm in CARD_RE.findall(ln):
                 cards_seen.add(cm)
+            if detailed:
+                for mm in MEDIA_RE.findall(ln):
+                    if mm not in media_seen:
+                        media_seen.append(mm)
             try:
                 obj = json.loads(ln)
             except ValueError:
                 continue
             ts = obj.get("created_at") or ""
-            if ts:
-                cand_iso, cand_ep = _iso_from_any(ts, st_mtime)
-                if cand_ep > last_ep:
-                    last_iso, last_ep = cand_iso, cand_ep
             t = obj.get("type")
             if t == "USER_INPUT":
                 utxt = _redact(_clean_agy_user_text(str(obj.get("content") or "")))
                 if utxt:
+                    if ts and not _is_probe_noise(utxt):
+                        c_iso, c_ep = _iso_from_any(ts, st_mtime)
+                        if c_ep >= substantive_ep:
+                            substantive_iso, substantive_ep = c_iso, c_ep
                     tr_item = {"role": "user", "text": utxt, "ts": ts}
                     turns.append(tr_item)
                     if detailed and _match_subtask(utxt):
@@ -662,6 +782,10 @@ def _parse_agy_conversation(cid: str, meta: dict, detailed: bool = False) -> dic
                 combined = "\n".join(x for x in [raw_c.strip(), "\n".join(tc_summary)] if x).strip()
                 if combined:
                     clean_c = _redact(combined)
+                    if ts and not _is_probe_noise(clean_c):
+                        c_iso, c_ep = _iso_from_any(ts, st_mtime)
+                        if c_ep >= substantive_ep:
+                            substantive_iso, substantive_ep = c_iso, c_ep
                     tr_item = {"role": "assistant", "text": clean_c, "ts": ts}
                     turns.append(tr_item)
                     if detailed and _match_subtask(clean_c):
@@ -671,10 +795,19 @@ def _parse_agy_conversation(cid: str, meta: dict, detailed: bool = False) -> dic
                 if "resource_exhausted" in err_s or "quota" in err_s or "429" in err_s:
                     quota_stopped = True
 
+    last_iso = substantive_iso or fallback_iso
+    last_ep = substantive_ep if substantive_ep > 0 else fallback_ep
+
     artifacts = []
     if brain_dir and brain_dir.is_dir():
         for af in sorted(brain_dir.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True)[:8]:
             artifacts.append(str(af))
+        if detailed:
+            for vf in sorted(brain_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+                if vf.is_file() and vf.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".pdf"):
+                    sp = str(vf)
+                    if sp not in media_seen:
+                        media_seen.append(sp)
 
     last_summary = ""
     for tr in reversed(turns):
@@ -713,9 +846,11 @@ def _parse_agy_conversation(cid: str, meta: dict, detailed: bool = False) -> dic
         info["recent_turns"] = turns[-max_turns:]
         info["subtask_turns"] = subtask_turns[-10:]
         info["drained_mailbox"] = []
+        info["unread_inbox"] = _peek_unread_inbox(role_label, short8, cid)
         info["brief"] = ""
         info["edited_files"] = edited_files[-20:]
-        info["git_state"] = _git_summary(info["cwd"])
+        info["referenced_media"] = media_seen[-12:]
+        info["git_state"] = _git_summary(info["cwd"], edited_files)
         info["handoff_docs"] = _find_matching_handoffs(cid, short8, project, title)
     return info
 
@@ -730,7 +865,6 @@ def _scan_agy(limit: int) -> list[dict]:
             out.append(info)
         if len(out) >= limit:
             break
-    # Fallback scan brain dirs if conversation_summaries.db was absent (e.g. headless CLI)
     if len(out) < limit:
         for base_name in ("antigravity", "antigravity-cli"):
             bdir = home / ".gemini" / base_name / "brain"
@@ -761,7 +895,6 @@ def _load_codex_index() -> dict[str, dict]:
     idx = {}
     if not codex_dir.is_dir():
         return idx
-    # 1) session_index.jsonl
     sidx = codex_dir / "session_index.jsonl"
     if sidx.is_file():
         for ln in _tail_lines(sidx, max_bytes=262144):
@@ -773,7 +906,6 @@ def _load_codex_index() -> dict[str, dict]:
                     idx[tid]["updated_at"] = d.get("updated_at")
             except Exception:
                 continue
-    # 2) state_*.sqlite threads table (richest metadata: name, title, cwd, git_branch, rollout_path)
     dbs = sorted(codex_dir.glob("state_*.sqlite"), key=lambda x: x.stat().st_mtime, reverse=True)
     for db_path in dbs[:2]:
         try:
@@ -818,7 +950,6 @@ def _extract_codex_msg_text(content) -> str:
                 t = item.get("type")
                 if t in ("input_text", "output_text", "text"):
                     txt = str(item.get("text") or "")
-                    # Skip giant system/developer prompt injections (<INSTRUCTIONS>, <environment_context>)
                     if txt.lstrip().startswith(("<INSTRUCTIONS>", "<environment_context>", "<permissions instructions>")):
                         continue
                     parts.append(txt)
@@ -839,12 +970,14 @@ def _parse_codex_rollout(tid: str, meta: dict, rpath: Path | None, detailed: boo
     git_branch = meta.get("git_branch") or ""
 
     st_mtime = rpath.stat().st_mtime if (rpath and rpath.is_file()) else 0.0
-    last_iso, last_ep = _iso_from_any(meta.get("updated_at"), st_mtime)
+    fallback_iso, fallback_ep = _iso_from_any(meta.get("updated_at"), st_mtime)
+    substantive_iso, substantive_ep = "", 0.0
 
     turns = []
     subtask_turns = []
     skills_seen = set()
     cards_seen = set()
+    media_seen = []
     edited_files = []
     quota_stopped = False
 
@@ -861,15 +994,15 @@ def _parse_codex_rollout(tid: str, meta: dict, rpath: Path | None, detailed: boo
                 skills_seen.add(sm)
             for cm in CARD_RE.findall(ln):
                 cards_seen.add(cm)
+            if detailed:
+                for mm in MEDIA_RE.findall(ln):
+                    if mm not in media_seen:
+                        media_seen.append(mm)
             try:
                 obj = json.loads(ln)
             except ValueError:
                 continue
             ts = obj.get("timestamp") or ""
-            if ts:
-                c_iso, c_ep = _iso_from_any(ts, st_mtime)
-                if c_ep > last_ep:
-                    last_iso, last_ep = c_iso, c_ep
             t = obj.get("type")
             p = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
             pt = p.get("type")
@@ -881,6 +1014,10 @@ def _parse_codex_rollout(tid: str, meta: dict, rpath: Path | None, detailed: boo
                 if pt == "message" and p.get("role") in ("user", "assistant"):
                     mtxt = _redact(_extract_codex_msg_text(p.get("content")).strip())
                     if mtxt:
+                        if ts and not _is_probe_noise(mtxt):
+                            c_iso, c_ep = _iso_from_any(ts, st_mtime)
+                            if c_ep >= substantive_ep:
+                                substantive_iso, substantive_ep = c_iso, c_ep
                         tr_item = {"role": p.get("role"), "text": mtxt, "ts": ts}
                         turns.append(tr_item)
                         if detailed and _match_subtask(mtxt):
@@ -901,6 +1038,9 @@ def _parse_codex_rollout(tid: str, meta: dict, rpath: Path | None, detailed: boo
                 if "usage_limit" in es or "quota" in es or "rate_limit" in es:
                     quota_stopped = True
 
+    last_iso = substantive_iso or fallback_iso
+    last_ep = substantive_ep if substantive_ep > 0 else fallback_ep
+
     last_summary = ""
     for tr in reversed(turns):
         if tr["text"]:
@@ -911,13 +1051,14 @@ def _parse_codex_rollout(tid: str, meta: dict, rpath: Path | None, detailed: boo
         return None
 
     project = custom_name or auto_title[:40] or f"codex-{short8}"
+    eff_role = f"codex-{short8}"
     info = {
         "app": "codex",
         "uuid": tid,
         "short_id": short8,
         "title": title,
         "kind": "session",
-        "role_label": f"codex-{short8}",
+        "role_label": eff_role,
         "project": project,
         "owner": "",
         "transcript_path": str(rpath) if rpath else "",
@@ -938,9 +1079,11 @@ def _parse_codex_rollout(tid: str, meta: dict, rpath: Path | None, detailed: boo
         info["recent_turns"] = turns[-max_turns:]
         info["subtask_turns"] = subtask_turns[-10:]
         info["drained_mailbox"] = []
+        info["unread_inbox"] = _peek_unread_inbox(eff_role, short8, tid)
         info["brief"] = ""
         info["edited_files"] = edited_files[-20:]
-        info["git_state"] = _git_summary(info["cwd"])
+        info["referenced_media"] = media_seen[-12:]
+        info["git_state"] = _git_summary(info["cwd"], edited_files)
         info["handoff_docs"] = _find_matching_handoffs(tid, short8, project, title)
     return info
 
@@ -1030,12 +1173,10 @@ def _norm_alnum(text: str) -> str:
 
 
 def expand_alias_keys(raw: str) -> set[str]:
-    """Return normalized token + any matching canonical alias group tokens."""
     n = _norm_alnum(raw)
     if not n:
         return set()
     out = {n}
-    # Also split words before normalizing so e.g. "CTO (Kavin)" -> {"cto", "kavin", "ctokavin"}
     words = [_norm_alnum(w) for w in re.findall(r"[A-Za-z0-9]+|[ก-๙]+", raw or "")]
     for w in words:
         if len(w) >= 2:
@@ -1062,10 +1203,22 @@ def detect_host(env: dict[str, str] | None = None) -> str:
 
 
 def _lookup_local_codex_title(thread_id: str) -> tuple[str, str]:
-    """Return `(title, cwd)` for a local Codex `thread_id` if present."""
+    """Return `(title, cwd)` for a local Codex `thread_id` (checking `session_index.jsonl` tail first
+    so brand-new tab renames are caught immediately even before SQLite WAL checkpoints)."""
     if not thread_id:
         return "", ""
     codex_dir = Path.home() / ".codex"
+    idx_title = ""
+    sidx = codex_dir / "session_index.jsonl"
+    if sidx.is_file():
+        try:
+            for ln in reversed(sidx.read_text(encoding="utf-8", errors="replace").splitlines()[-100:]):
+                d = json.loads(ln)
+                if d.get("id") == thread_id and d.get("thread_name"):
+                    idx_title = str(d["thread_name"]).strip()
+                    break
+        except Exception:
+            pass
     for db_path in sorted(codex_dir.glob("state_*.sqlite"), key=lambda x: x.stat().st_mtime, reverse=True)[:2]:
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
@@ -1076,19 +1229,10 @@ def _lookup_local_codex_title(thread_id: str) -> tuple[str, str]:
             con.close()
             if row:
                 name, title, cwd = row
-                return str(name or title or "").strip(), str(cwd or "").strip()
+                return str(name or idx_title or title or "").strip(), str(cwd or "").strip()
         except Exception:
             continue
-    sidx = codex_dir / "session_index.jsonl"
-    if sidx.is_file():
-        try:
-            for ln in reversed(sidx.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]):
-                d = json.loads(ln)
-                if d.get("id") == thread_id and d.get("thread_name"):
-                    return str(d["thread_name"]).strip(), ""
-        except Exception:
-            pass
-    return "", ""
+    return idx_title, ""
 
 
 def _lookup_local_agy_title(conv_id: str) -> tuple[str, str, str]:
@@ -1097,29 +1241,41 @@ def _lookup_local_agy_title(conv_id: str) -> tuple[str, str, str]:
         return "", "", ""
     title = ""
     for base_name in ("antigravity", "antigravity-cli"):
-        db_path = Path.home() / ".gemini" / base_name / "conversation_summaries.db"
-        if not db_path.is_file():
-            continue
-        try:
-            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
-            row = con.execute(
-                """
-                SELECT cs.title, fts.title
-                FROM conversation_summaries cs
-                LEFT JOIN conversations_fts fts
-                  ON fts.conversation_id = cs.conversation_id AND fts.chunk_index = -1
-                WHERE cs.conversation_id = ?
-                LIMIT 1
-                """,
-                (conv_id,),
-            ).fetchone()
-            con.close()
-            if row:
-                title = str(row[0] or row[1] or "").strip()
-                if title:
-                    break
-        except Exception:
-            continue
+        base = Path.home() / ".gemini" / base_name
+        db_path = base / "conversation_summaries.db"
+        if db_path.is_file():
+            try:
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+                row = con.execute(
+                    """
+                    SELECT cs.title, fts.title
+                    FROM conversation_summaries cs
+                    LEFT JOIN conversations_fts fts
+                      ON fts.conversation_id = cs.conversation_id AND fts.chunk_index = -1
+                    WHERE cs.conversation_id = ?
+                    LIMIT 1
+                    """,
+                    (conv_id,),
+                ).fetchone()
+                con.close()
+                if row:
+                    title = str(row[0] or row[1] or "").strip()
+                    if title:
+                        break
+            except Exception:
+                pass
+        # Fallback: chapter_titles/<conv_id>* if SQLite hasn't flushed a brand-new conversation yet
+        if not title:
+            chap_dir = base / "chapter_titles"
+            if chap_dir.is_dir():
+                for cf in chap_dir.glob(f"{conv_id}*"):
+                    try:
+                        ct = cf.read_text(encoding="utf-8", errors="replace").strip()
+                        if ct and len(ct) < 120:
+                            title = ct.splitlines()[0].strip()
+                            break
+                    except OSError:
+                        continue
 
     proj, lane = "", ""
     sess_dir = ROOT / "state" / "agy-sessions"
@@ -1138,7 +1294,6 @@ def _lookup_local_agy_title(conv_id: str) -> tuple[str, str, str]:
 
 
 def _detect_app_from_proc_tree() -> str:
-    """Walk parent PIDs (up to 5 levels) to identify `codex`, `agy`, or `claude`."""
     if sys.platform == "win32":
         return ""
     pid = os.getppid()
@@ -1177,8 +1332,6 @@ def detect_self_context(
     explicit_app: str | None = None,
     explicit_session: str | None = None,
 ) -> dict[str, str]:
-    """Detect which App (`claude` | `agy` | `codex`), host, session ID, and session title
-    this command is currently running inside."""
     env = dict(os.environ) if env is None else dict(env)
     cwd_path = Path(cwd or os.getcwd()).resolve()
     host = detect_host(env)
@@ -1187,7 +1340,6 @@ def detect_self_context(
     if app not in APPS:
         app = ""
 
-    # Check Codex env BEFORE AGY filesystem fallback so Codex shells on Mac are never misread as AGY!
     if not app:
         if any(env.get(k) for k in ("CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX", "CODEX_MANAGED_BY_NPM")):
             app = "codex"
@@ -1254,7 +1406,6 @@ def detect_self_context(
         title = cxo_sid or (env.get("CXO_ROLE") or "").upper()
         lane = (env.get("CXO_ROLE") or "").lower()
 
-    # Fallback project clue from cwd if inside Projects/<Brand>/<Suffix>
     cwd_str = str(cwd_path)
     m_proj = re.search(r"/Projects/([^/]+)(?:/([^/]+))?", cwd_str.replace("\\", "/"))
     if m_proj and not project:
@@ -1296,7 +1447,6 @@ _STOPWORDS = {
     "ตำแหน่ง", "หน่อย", "ให้หน่อย", "ช่วย", "อยากให้", "เอา", "มาทำต่อ", "เลย", "ครับ", "ค่ะ", "นะ", "ด่วน",
 }
 
-
 _THAI_FILLER_RE = re.compile(
     r"(?:อยากให้|ช่วย|กรุณา|ขอให้|รับช่วงต่องาน|รับช่วงต่อ|รับงานต่อ|ทำงานต่อ|ทำต่อ|ลุยต่อ|ดึงงาน|ย้ายงาน"
     r"|ตำแหน่ง|เซสชัน|เซสชั่น|โปรเจค|โปรเจกต์|ห้อง|ให้หน่อย|หน่อย|มาทำต่อ|ต่อจาก|จาก|บน|ใน|ของ|เลย|ครับ|ค่ะ|นะ|ด่วน)"
@@ -1323,16 +1473,13 @@ def parse_takeover_request(
     explicit_from_app: str | None = None,
     explicit_focus: str | None = None,
 ) -> dict[str, Any]:
-    """Parse freeform `/takeover <anything>` into target session clues, source-app filter,
-    and optional sub-task slice focus."""
-    prompt = re.sub(r"^\s*/?takeover\b\s*", "", (raw_prompt or "").strip(), flags=re.IGNORECASE).strip()
+    prompt = re.sub(r"^\s*[/\$]?(?:prompts:)?takeover\b\s*", "", (raw_prompt or "").strip(), flags=re.IGNORECASE).strip()
 
     from_app = (explicit_from_app or "").strip().lower()
     if from_app in ("auto", "all", ""):
         from_app = ""
     if not from_app:
         matched_apps = [app_name for app_name, pat in _SOURCE_APP_PATTERNS if pat.search(prompt)]
-        # Only lock to a single app if user explicitly named ONE source app (not "ดูทั้ง Claude และ Codex")
         if len(set(matched_apps)) == 1:
             from_app = matched_apps[0]
 
@@ -1350,7 +1497,6 @@ def parse_takeover_request(
             subtask_focus = m_sub.group(1).strip()
             head_part = prompt[: m_sub.start()].strip()
 
-    # Strip explicit source-app / host phrases from head_part before extracting target session clue
     cleaned_head = head_part
     for _, pat in _SOURCE_APP_PATTERNS:
         cleaned_head = pat.sub(" ", cleaned_head)
@@ -1359,13 +1505,18 @@ def parse_takeover_request(
 
     target_tokens = _extract_meaningful_keywords(cleaned_head)
     inferred_from_self = False
+    ambiguous_empty_target = False
 
     if not target_tokens:
-        # Infer target from THIS session's own title / project (e.g. "CTO (Kavin)" -> ["cto", "kavin"])
-        self_clue = " ".join(x for x in (self_ctx.get("title"), self_ctx.get("project"), self_ctx.get("lane")) if x)
+        raw_self_title = (self_ctx.get("title") or "").strip()
+        clean_self_title = "" if raw_self_title.lower() in _GENERIC_SELF_TITLES else raw_self_title
+        self_clue = " ".join(x for x in (clean_self_title, self_ctx.get("project"), self_ctx.get("lane")) if x)
         target_tokens = _extract_meaningful_keywords(self_clue)
         if target_tokens:
             inferred_from_self = True
+        else:
+            # Brand-new tab whose title hasn't been set or flushed yet + bare `/takeover`
+            ambiguous_empty_target = True
 
     self_app = self_ctx.get("app") or "unknown"
     if from_app in APPS:
@@ -1375,7 +1526,8 @@ def parse_takeover_request(
     else:
         preferred_apps = list(APPS)
 
-    subtask_keywords = _extract_meaningful_keywords(subtask_focus) if subtask_focus else []
+    raw_subtask_kws = _extract_meaningful_keywords(subtask_focus) if subtask_focus else []
+    subtask_keywords = expand_subtask_keywords(raw_subtask_kws)
 
     return {
         "raw_prompt": raw_prompt or "",
@@ -1383,6 +1535,7 @@ def parse_takeover_request(
         "target_query": " ".join(target_tokens),
         "target_tokens": target_tokens,
         "inferred_from_self": inferred_from_self,
+        "ambiguous_empty_target": ambiguous_empty_target,
         "from_app": from_app,
         "preferred_apps": preferred_apps,
         "host_hint": host_hint,
@@ -1398,51 +1551,49 @@ def _run_probe_on_host(
     *,
     timeout_s: int = 22,
 ) -> dict[str, Any]:
-    """Execute `_UNIVERSAL_PROBE_PY` on `mac`, `contabo`, or `winbox` and parse JSON."""
+    """Execute `_UNIVERSAL_PROBE_PY` on `mac`, `contabo`, or `winbox` with automatic 1x SSH retry."""
     host = host.lower().strip()
     arg_b64 = base64.urlsafe_b64encode(json.dumps(payload, ensure_ascii=True).encode("utf-8")).decode("ascii")
-    try:
-        if host == "mac":
-            cmd = [sys.executable, "-c", _UNIVERSAL_PROBE_PY, arg_b64]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
-        elif host == "contabo":
-            cmd = [
-                "ssh",
-                "-o",
-                "ConnectTimeout=10",
-                "-o",
-                "BatchMode=yes",
-                "mooniex-vps",
-                "python3",
-                "-",
-                arg_b64,
-            ]
-            proc = subprocess.run(cmd, input=_UNIVERSAL_PROBE_PY, capture_output=True, text=True, timeout=timeout_s)
-        elif host == "winbox":
-            cmd = [
-                "ssh",
-                "-o",
-                "ConnectTimeout=8",
-                "-o",
-                "BatchMode=yes",
-                "winbox",
-                r"C:\Users\passg\AppData\Local\Programs\Python\Python311\python.exe",
-                "-",
-                arg_b64,
-            ]
-            proc = subprocess.run(cmd, input=_UNIVERSAL_PROBE_PY, capture_output=True, text=True, timeout=timeout_s)
-        else:
-            return {"host": host, "ok": False, "error": f"unknown host {host!r}"}
+    max_attempts = 1 if host == "mac" else 2
+    last_err = ""
 
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:300]
-            return {"host": host, "ok": False, "error": err}
-        data = json.loads((proc.stdout or "").strip())
-        data["host"] = host
-        data["ok"] = "error" not in data
-        return data
-    except Exception as exc:  # noqa: BLE001
-        return {"host": host, "ok": False, "error": str(exc)[:300]}
+    for attempt in range(1, max_attempts + 1):
+        try:
+            if host == "mac":
+                cmd = [sys.executable, "-c", _UNIVERSAL_PROBE_PY, arg_b64]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+            elif host == "contabo":
+                cmd = [
+                    "ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+                    "mooniex-vps", "python3", "-", arg_b64,
+                ]
+                proc = subprocess.run(cmd, input=_UNIVERSAL_PROBE_PY, capture_output=True, text=True, timeout=timeout_s)
+            elif host == "winbox":
+                cmd = [
+                    "ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes",
+                    "winbox", r"C:\Users\passg\AppData\Local\Programs\Python\Python311\python.exe", "-", arg_b64,
+                ]
+                proc = subprocess.run(cmd, input=_UNIVERSAL_PROBE_PY, capture_output=True, text=True, timeout=timeout_s)
+            else:
+                return {"host": host, "ok": False, "error": f"unknown host {host!r}"}
+
+            if proc.returncode == 0:
+                data = json.loads((proc.stdout or "").strip())
+                data["host"] = host
+                data["ok"] = "error" not in data
+                return data
+
+            last_err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:300]
+            if proc.returncode != 255 or attempt >= max_attempts:
+                break
+            time.sleep(0.6)
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)[:300]
+            if attempt >= max_attempts:
+                break
+            time.sleep(0.6)
+
+    return {"host": host, "ok": False, "error": last_err}
 
 
 def scan_all(
@@ -1451,13 +1602,15 @@ def scan_all(
     apps: tuple[str, ...] = APPS,
     limit_per_app: int = 12,
 ) -> dict[str, Any]:
-    """Scan `claude`, `agy`, and `codex` across `mac`, `contabo`, and `winbox` in parallel."""
     payload = {"mode": "scan", "apps": list(apps), "limit_per_app": limit_per_app}
     with ThreadPoolExecutor(max_workers=max(1, len(hosts))) as pool:
         futs = {h: pool.submit(_run_probe_on_host, h, payload) for h in hosts}
     host_results = {h: futs[h].result() for h in hosts}
     flat: list[dict[str, Any]] = []
+    offline_hosts: dict[str, str] = {}
     for h, res in host_results.items():
+        if not res.get("ok"):
+            offline_hosts[h] = str(res.get("error") or "unreachable")
         for s in res.get("sessions") or []:
             s["host"] = h
             flat.append(s)
@@ -1465,6 +1618,7 @@ def scan_all(
     return {
         "scanned_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hosts": host_results,
+        "offline_hosts": offline_hosts,
         "sessions": flat,
     }
 
@@ -1473,14 +1627,6 @@ def score_session_match(
     cand: dict[str, Any],
     target_tokens: list[str],
 ) -> tuple[int, float]:
-    """Return `(match_tier, detail_score)` for a session against `target_tokens`.
-
-    Tiers:
-      3 = Exact UUID / short_id / task-id match
-      2 = Strong Title / Project / Role / Alias identity match (e.g. `CTO`, `Black Liquidity`, `Jade Tally`)
-      1 = Mentioned in summary / cwd / skills only
-      0 = No match (or all sessions get tier=1 if `target_tokens` is empty)
-    """
     if not target_tokens:
         return (1, 1.0)
 
@@ -1495,18 +1641,15 @@ def score_session_match(
     short_low = str(cand.get("short_id") or "").lower()
     role_low = str(cand.get("role_label") or "").lower()
 
-    # Tier 3: direct ID match
     for tok in target_tokens:
         tl = tok.lower()
         if len(tl) >= 6 and (tl == short_low or tl in uuid_low or tl == role_low):
             return (3, 3.0)
 
-    # Tier 2: Title / Project / Role identity match (never `owner`/`lane`, which would match every PH under CTO!)
     raw_role_lbl = str(cand.get("role_label") or "")
     raw_title = str(cand.get("title") or "")
     if re.match(r"^cto-agy-[0-9a-f]{8}$", raw_role_lbl, re.IGNORECASE) and "cto" not in raw_title.lower():
         raw_role_lbl = ""
-    # Strip parent lane badge `(CTO)` from `PH#xxx (CTO) - Project` so PH sessions don't masquerade as the C-level CTO session
     clean_identity_title = re.sub(r"\((?:CTO|CMO|COO|CFO|CGO)\)", " ", raw_title, flags=re.IGNORECASE) if "PH#" in raw_title else raw_title
     identity_fields = [
         clean_identity_title,
@@ -1535,7 +1678,6 @@ def score_session_match(
                 if ratio >= 0.82:
                     return (2, 2.0 + ratio * 0.2)
 
-    # Tier 1: Summary / CWD / Skills match
     secondary_hay = " ".join([
         str(cand.get("last_summary") or ""),
         str(cand.get("cwd") or ""),
@@ -1553,8 +1695,6 @@ def rank_candidates(
     parsed: dict[str, Any],
     self_ctx: dict[str, str],
 ) -> list[dict[str, Any]]:
-    """Filter out `self`, score against `parsed`, and sort so that among matching sessions
-    in the target apps, **the most recently active session (`last_epoch`) ALWAYS wins**."""
     self_app = self_ctx.get("app") or ""
     self_sid = (self_ctx.get("session_id") or "").lower()
     preferred_apps = set(parsed.get("preferred_apps") or APPS)
@@ -1567,7 +1707,6 @@ def rank_candidates(
         s_app = str(s.get("app") or "")
         s_uuid = str(s.get("uuid") or "").lower()
         s_short = str(s.get("short_id") or "").lower()
-        # Never pick the caller's own active session
         if self_sid and s_app == self_app and (s_uuid == self_sid or s_short == self_sid[:8] or s_short == self_sid[-8:]):
             continue
 
@@ -1598,7 +1737,6 @@ def rank_candidates(
 
 
 def resolve_local_skill_paths(skill_names: list[str]) -> list[dict[str, str]]:
-    """Map referenced skill names to local `.claude/skills/` or `.agents/skills/` paths."""
     resolved = []
     seen = set()
     for name in skill_names:
@@ -1621,7 +1759,6 @@ def inspect_exact_session(
     max_turns: int = 15,
     subtask_keywords: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Fetch full detailed context for an exact `(host, app, uuid)` session."""
     payload = {
         "mode": "inspect_exact",
         "app": app,
@@ -1637,7 +1774,6 @@ def inspect_exact_session(
 
 
 def infer_takeover_lane(info: dict[str, Any]) -> str:
-    """Infer C-level lane (`cto|cmo|coo|cfo|cgo`) for CardRun v2 registration."""
     hay = " ".join([
         str(info.get("owner") or ""),
         str(info.get("role_label") or ""),
@@ -1657,13 +1793,158 @@ def infer_takeover_lane(info: dict[str, Any]) -> str:
     return "cto"
 
 
+def fetch_live_pending_cards(
+    info: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Query Run Inbox hub for live `pending`/`running` cards matching the taken-over session."""
+    env = os.environ if env is None else env
+    if "PYTEST_CURRENT_TEST" in env and not env.get("TAKEOVER_QUERY_HUB_IN_TEST"):
+        return []
+    try:
+        from tools import ask_run
+    except Exception:
+        return []
+
+    known_ids = set(info.get("cards") or [])
+    match_tokens = {
+        x.lower()
+        for x in (
+            str(info.get("short_id") or ""),
+            str(info.get("role_label") or ""),
+            _norm_alnum(str(info.get("project") or "")),
+            _norm_alnum(str(info.get("title") or "")),
+        )
+        if x and len(x) >= 3
+    }
+
+    live_cards: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _matches_card(c: dict[str, Any]) -> bool:
+        cid = str(c.get("id") or "")
+        if cid in known_ids:
+            return True
+        req = c.get("requester") if isinstance(c.get("requester"), dict) else {}
+        hay = _norm_alnum(
+            f"{req.get('session') or ''} {c.get('project') or ''} {c.get('what') or ''} {c.get('question') or ''}"
+        )
+        return any(tok in hay for tok in match_tokens if len(tok) >= 4)
+
+    for path, key, statuses in (
+        ("/api/run/asks", "asks", ("pending", "running")),
+        ("/api/run/questions", "questions", ("pending",)),
+    ):
+        for st in statuses:
+            try:
+                resp = ask_run._call("GET", path, query={"status": st, "limit": "25"})
+                items = resp.get(key) if isinstance(resp, dict) else resp
+                for item in items or []:
+                    if not isinstance(item, dict):
+                        continue
+                    cid = str(item.get("id") or "")
+                    if not cid or cid in seen_ids:
+                        continue
+                    if _matches_card(item):
+                        seen_ids.add(cid)
+                        req = item.get("requester") if isinstance(item.get("requester"), dict) else {}
+                        live_cards.append({
+                            "id": cid,
+                            "status": str(item.get("status") or st),
+                            "requester_session": str(req.get("session") or ""),
+                            "summary": str(item.get("what") or item.get("question") or item.get("command") or "")[:90],
+                            "expires_at": str(item.get("expires_at") or ""),
+                        })
+            except Exception:
+                continue
+    return live_cards
+
+
+def record_and_check_takeover_claim(
+    info: dict[str, Any],
+    self_ctx: dict[str, str],
+    parsed: dict[str, Any],
+    *,
+    claims_file: Path | None = None,
+    now_epoch: float | None = None,
+) -> dict[str, Any] | None:
+    """Record active takeover lease in `state/takeover/active-claims.json` (`0600`) and return
+    a warning dict if a DIFFERENT app/session claimed the same source session within 45 min."""
+    cfile = Path(claims_file or ACTIVE_CLAIMS_FILE)
+    now_ep = time.time() if now_epoch is None else float(now_epoch)
+    now_iso = datetime.fromtimestamp(now_ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    claims: dict[str, Any] = {}
+    if cfile.is_file():
+        try:
+            claims = json.loads(cfile.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(claims, dict):
+                claims = {}
+        except Exception:
+            claims = {}
+
+    src_uuid = str(info.get("uuid") or "")
+    self_app = str(self_ctx.get("app") or "unknown")
+    self_sid = str(self_ctx.get("session_id") or "")
+    scope = str(parsed.get("mode") or "full")
+
+    conflict: dict[str, Any] | None = None
+    prev = claims.get(src_uuid)
+    if isinstance(prev, dict) and scope == "full" and prev.get("scope") == "full":
+        age = now_ep - float(prev.get("claimed_epoch") or 0.0)
+        same_actor = (
+            prev.get("receiver_app") == self_app
+            and (not self_sid or not prev.get("receiver_session") or prev.get("receiver_session") == self_sid)
+        )
+        if 0 <= age <= SPLIT_BRAIN_WINDOW_S and not same_actor:
+            conflict = {
+                "previous_app": prev.get("receiver_app"),
+                "previous_host": prev.get("receiver_host"),
+                "previous_session": prev.get("receiver_session"),
+                "previous_title": prev.get("receiver_title"),
+                "claimed_at": prev.get("claimed_at"),
+                "age_seconds": int(age),
+            }
+
+    # Prune claims older than 7 days and write updated claim with 0600 permissions
+    claims = {
+        k: v
+        for k, v in claims.items()
+        if isinstance(v, dict) and (now_ep - float(v.get("claimed_epoch") or 0.0)) < 604800
+    }
+    claims[src_uuid] = {
+        "source_app": info.get("app"),
+        "source_host": info.get("host"),
+        "source_uuid": src_uuid,
+        "source_title": info.get("title"),
+        "receiver_app": self_app,
+        "receiver_host": self_ctx.get("host"),
+        "receiver_session": self_sid,
+        "receiver_title": self_ctx.get("title"),
+        "scope": scope,
+        "claimed_at": now_iso,
+        "claimed_epoch": now_ep,
+    }
+    try:
+        cfile.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(cfile), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(claims, fh, indent=2, ensure_ascii=False)
+    except OSError:
+        pass
+    return conflict
+
+
 def auto_bind_for_self_app(
     info: dict[str, Any],
     self_ctx: dict[str, str],
     *,
+    live_pending_cards: list[dict[str, Any]] | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """When running inside AGY, auto-register `state/agy-sessions/project_head-<short_id>.json`."""
+    """When running inside AGY, auto-register `state/agy-sessions/project_head-<short_id>.json`
+    and spawn detached watchers for any live pending `/run` cards so callbacks wake THIS AGY window."""
     if self_ctx.get("app") != "agy":
         return None
     env = os.environ if env is None else env
@@ -1678,14 +1959,25 @@ def auto_bind_for_self_app(
         raw_proj = str(info.get("project") or info.get("title") or short_id).strip()
         project = agy_card_run.sanitize_project_name(raw_proj) or short_id
         lane = infer_takeover_lane(info)
-        return agy_card_run.register_session(
-            box=f"project_head-{short_id}",
+        box = f"project_head-{short_id}"
+        rec = agy_card_run.register_session(
+            box=box,
             role="project_head",
             project=project,
             lane=lane,
             conversation_id=conv_id,
             env=env,
         )
+        # Re-attach background watcher for any live pending cards if on Mac/Winbox
+        if live_pending_cards and hasattr(agy_card_run, "spawn_detached_watcher"):
+            for card in live_pending_cards[:3]:
+                cid = str(card.get("id") or "")
+                if cid:
+                    try:
+                        agy_card_run.spawn_detached_watcher(cid, box)
+                    except Exception:
+                        pass
+        return rec
     except Exception:
         return None
 
@@ -1696,8 +1988,12 @@ def format_universal_brief(
     self_ctx: dict[str, str] | None = None,
     parsed: dict[str, Any] | None = None,
     chain: list[dict[str, Any]] | None = None,
+    runner_up_detail: dict[str, Any] | None = None,
+    live_pending_cards: list[dict[str, Any]] | None = None,
+    split_brain_warning: dict[str, Any] | None = None,
+    offline_hosts: dict[str, str] | None = None,
 ) -> str:
-    """Format a rich, cross-app continuation brief ready for Claude, AGY, or Codex."""
+    """Format a rich, safety-hardened cross-app continuation brief ready for Claude, AGY, or Codex."""
     self_ctx = self_ctx or {"app": "unknown", "host": detect_host()}
     parsed = parsed or {}
     src_app = str(info.get("app") or "claude")
@@ -1710,23 +2006,63 @@ def format_universal_brief(
     lines = [
         f"# Universal Session Takeover Brief: {info.get('title') or info.get('project')} (`{src_app.upper()}` -> `{dst_app.upper()}`)",
         "",
+    ]
+
+    if offline_hosts:
+        lines.append("## ⚠️ UNREACHABLE HOSTS DURING SCAN (อาจมีเซสชันใหม่กว่าบนเครื่องที่ออฟไลน์)")
+        for oh, oerr in offline_hosts.items():
+            lines.append(f"- **`{oh}`**: `{oerr}`")
+        lines.append("")
+
+    if split_brain_warning:
+        lines.extend([
+            "## 🛑 SPLIT-BRAIN WARNING: Concurrent Full Takeover Detected",
+            f"- Another session (`{str(split_brain_warning.get('previous_app') or '').upper()}` on `{split_brain_warning.get('previous_host')}`, "
+            f"title `{split_brain_warning.get('previous_title') or split_brain_warning.get('previous_session')}`) "
+            f"already claimed this exact session `{split_brain_warning.get('age_seconds')}s` ago (`{split_brain_warning.get('claimed_at')}`).",
+            "- Coordinate before executing duplicate deploys, messages, or Run Cards.",
+            "",
+        ])
+
+    lines.extend([
         f"- **Current App (Receiver):** `{APP_LABELS.get(dst_app, dst_app)}` on `{self_ctx.get('host')}`"
         + (f" (Session: `{self_ctx.get('title') or self_ctx.get('session_id')}`)" if (self_ctx.get("title") or self_ctx.get("session_id")) else ""),
-        f"- **Selected Source App (Latest Active):** `{APP_LABELS.get(src_app, src_app)}` on `{info.get('host')}`",
+        f"- **Selected Source App (Latest Substantive Activity):** `{APP_LABELS.get(src_app, src_app)}` on `{info.get('host')}`",
         f"- **Source Session ID:** `{info.get('uuid')}` (`#{short_id}`)",
         f"- **Session Title / Project:** `{info.get('title')}` / `{info.get('project')}` (Lane: `{lane}`)",
         f"- **Working Directory:** `{info.get('cwd')}`",
-        f"- **Last Activity (UTC):** `{info.get('last_ts')}`",
+        f"- **Last Substantive Activity (UTC):** `{info.get('last_ts')}`",
         f"- **Quota / Rate-Limit Stopped:** `{info.get('quota_stopped')}`",
         f"- **Takeover Scope:** `{'SUBTASK SLICE (เฉพาะงานย่อย — ห้ามไปรบกวนงานส่วนอื่นของเซสชันต้นทาง)' if mode == 'subtask' else 'FULL SESSION CONTINUATION (รับช่วงงานต่อเต็มรูปแบบ)'}`",
-    ]
+    ])
     if parsed.get("inferred_from_self"):
         lines.append(f"- **Target Inference:** Inferred `{parsed.get('target_query')}` automatically from this session's own title (`{self_ctx.get('title')}`)")
     if parsed.get("user_instruction"):
         lines.append(f"- **CEO Request Now:** `{parsed.get('user_instruction')}`")
     if parsed.get("subtask_focus"):
-        lines.append(f"- **Sub-Task Focus Filter:** `{parsed.get('subtask_focus')}`")
+        lines.append(f"- **Sub-Task Focus Filter:** `{parsed.get('subtask_focus')}` (Keywords: `{', '.join(parsed.get('subtask_keywords') or [])}`)")
     lines.append("")
+
+    if live_pending_cards:
+        lines.append("## 🚨 Live Pending / Running Cards on `/run` (Callback Guard)")
+        for pc in live_pending_cards:
+            lines.append(
+                f"- **`{pc['id']}`** (`{pc['status']}`, requester `{pc['requester_session']}`) — {pc['summary']}"
+                + (f" [expires `{pc['expires_at']}`]" if pc.get("expires_at") else "")
+            )
+            lines.append(f"  - Poll/Wait from this session: `python3 tools/ask_run.py wait {pc['id']} --json`")
+        lines.append("")
+
+    if info.get("unread_inbox"):
+        lines.append("## 📬 Unread Letters Waiting in Source Mailbox (`state/inbox/`)")
+        for ul in info["unread_inbox"]:
+            lines.extend([
+                f"### `{ul['box']}/{ul['name']}` (`{ul['mtime']}`)",
+                "```text",
+                ul["preview"][:1500],
+                "```",
+            ])
+        lines.append("")
 
     if chain and len(chain) > 1:
         lines.append("## Cross-App Activity Timeline (Why This Source Won)")
@@ -1740,7 +2076,35 @@ def format_universal_brief(
             )
         lines.append("")
 
+    if runner_up_detail and runner_up_detail.get("recent_turns"):
+        ru_app = str(runner_up_detail.get("app") or "").upper()
+        ru_title = " ".join(str(runner_up_detail.get("title") or "").split())[:60]
+        lines.extend([
+            f"## 🔄 Secondary Recent Session Across Apps (`{ru_app} @ {runner_up_detail.get('host')}` — `{ru_title}`)",
+            f"- **Why shown:** Active at `{runner_up_detail.get('last_ts')}` in `{ru_app}`; included automatically so a brief touch on `{src_app.upper()}` never hides deeper work from `{ru_app}`.",
+        ])
+        for idx, rtr in enumerate((runner_up_detail.get("recent_turns") or [])[-3:], 1):
+            rtxt = (rtr.get("text") or "").strip()
+            if len(rtxt) > 650:
+                rtxt = rtxt[:650] + "\n...[truncated]..."
+            lines.extend([
+                f"### Runner-Up Turn {idx} — `{str(rtr.get('role') or '').upper()}` ({rtr.get('ts') or ''})",
+                "```text",
+                rtxt,
+                "```",
+            ])
+        lines.append("")
+
     git_state = info.get("git_state") or {}
+    if git_state.get("shared_dirty_risk"):
+        lines.extend([
+            "## ⚠️ SHARED CHECKOUT SAFETY GUARD (ห้าม `git reset` / `git stash` / `git commit -a` บนโฟลเดอร์หลัก)",
+            f"- `{info.get('cwd')}` is a **shared checkout** holding `{git_state.get('foreign_dirty_count', 0)}` modified/untracked files from OTHER concurrent sessions (`own={git_state.get('own_dirty_count', 0)}`).",
+            "- **Always isolate code edits in a dedicated sparse worktree:**",
+            f"  `git -C {info.get('cwd')} worktree add --no-checkout -b feat/{proj_slug.lower()}-slice {info.get('cwd')}/worktrees/{proj_slug.lower()}-{short_id[:6]} origin/main`",
+            "",
+        ])
+
     if git_state.get("branch_line") or git_state.get("recent_commits"):
         lines.append("## Live Workspace Git State")
         if git_state.get("branch_line"):
@@ -1757,6 +2121,12 @@ def format_universal_brief(
         lines.append("## Recently Touched Files in Source Session")
         for fp in info["edited_files"][-12:]:
             lines.append(f"- `{fp}`")
+        lines.append("")
+
+    if info.get("referenced_media"):
+        lines.append("## 🖼️ Referenced Media & Visual Assets")
+        for mp in info["referenced_media"][-10:]:
+            lines.append(f"- `{mp}`")
         lines.append("")
 
     if info.get("cards"):
@@ -1885,12 +2255,6 @@ def auto_takeover(
     env: dict[str, str] | None = None,
     cwd: Path | str | None = None,
 ) -> dict[str, Any]:
-    """End-to-end universal takeover:
-    1. Detect self app + session title/project.
-    2. Parse CEO freeform request (or infer from self session title).
-    3. Scan all 3 apps across hosts in parallel.
-    4. Pick the most recently active matching session across the other apps.
-    5. Deep-inspect the winner + format continuation brief + bind CardRun session."""
     self_ctx = detect_self_context(env=env, cwd=cwd, explicit_app=explicit_self_app)
     parsed = parse_takeover_request(
         raw_prompt,
@@ -1905,8 +2269,19 @@ def auto_takeover(
         hosts_to_scan = HOSTS
 
     scan_data = scan_all(hosts=hosts_to_scan, apps=APPS, limit_per_app=15)
-    ranked = rank_candidates(scan_data["sessions"], parsed, self_ctx)
 
+    # Safety Guard 5: If brand-new untitled tab + bare `/takeover` with zero target clues,
+    # refuse blind hijack of an unrelated project and return active candidates instead!
+    if parsed.get("ambiguous_empty_target"):
+        return {
+            "ok": False,
+            "mode": "ambiguous_empty_target",
+            "self": self_ctx,
+            "parsed": parsed,
+            "scanned": scan_data,
+        }
+
+    ranked = rank_candidates(scan_data["sessions"], parsed, self_ctx)
     if not ranked:
         return {
             "ok": False,
@@ -1916,8 +2291,6 @@ def auto_takeover(
             "scanned": scan_data,
         }
 
-    # If user gave zero clues AND self session had no specific title/project, still pick latest
-    # across the other apps OR return top candidates clearly
     winner_summary = ranked[0]
     detailed = inspect_exact_session(
         host=winner_summary["host"],
@@ -1926,20 +2299,53 @@ def auto_takeover(
         max_turns=max_turns,
         subtask_keywords=parsed.get("subtask_keywords") or [],
     )
-    # Build cross-app chain for the same topic (tier >= 2 if winner is tier >= 2)
     min_chain_tier = 2 if winner_summary.get("match_tier", 0) >= 2 else 1
     chain = [c for c in ranked if c.get("match_tier", 0) >= min_chain_tier][:6]
 
-    brief_md = format_universal_brief(detailed, self_ctx=self_ctx, parsed=parsed, chain=chain)
+    # Safety Guard 4: Fetch compact 3-turn Runner-Up preview if another app also worked on this topic recently
+    runner_up_detail: dict[str, Any] | None = None
+    winner_ep = float(winner_summary.get("last_epoch") or 0.0)
+    for cand in chain[1:]:
+        if cand.get("app") != winner_summary.get("app"):
+            cand_ep = float(cand.get("last_epoch") or 0.0)
+            if winner_ep <= 0 or (winner_ep - cand_ep) <= RUNNER_UP_WINDOW_S:
+                try:
+                    runner_up_detail = inspect_exact_session(
+                        host=cand["host"],
+                        app=cand["app"],
+                        uuid=cand["uuid"],
+                        max_turns=3,
+                    )
+                except Exception:
+                    runner_up_detail = None
+                break
+
+    live_cards = fetch_live_pending_cards(detailed, env=env)
+    split_conflict = record_and_check_takeover_claim(detailed, self_ctx, parsed) if save else None
+    bound_rec = auto_bind_for_self_app(detailed, self_ctx, live_pending_cards=live_cards, env=env)
+
+    brief_md = format_universal_brief(
+        detailed,
+        self_ctx=self_ctx,
+        parsed=parsed,
+        chain=chain,
+        runner_up_detail=runner_up_detail,
+        live_pending_cards=live_cards,
+        split_brain_warning=split_conflict,
+        offline_hosts=scan_data.get("offline_hosts") or None,
+    )
     saved_path = save_universal_bundle(brief_md, detailed) if save else None
-    bound_rec = auto_bind_for_self_app(detailed, self_ctx, env=env)
 
     return {
         "ok": True,
         "self": self_ctx,
         "parsed": parsed,
         "winner": detailed,
+        "runner_up": runner_up_detail,
         "chain": chain,
+        "live_pending_cards": live_cards,
+        "split_brain_warning": split_conflict,
+        "offline_hosts": scan_data.get("offline_hosts") or {},
         "brief_markdown": brief_md,
         "saved_bundle": str(saved_path) if saved_path else None,
         "bound_session": bound_rec,
@@ -2033,10 +2439,17 @@ def main(argv: list[str] | None = None) -> int:
                 save=save_flag,
             )
             if not res.get("ok"):
-                print(
-                    f"No matching session found for {raw!r} (self={res['self'].get('app')} title={res['self'].get('title')!r}). Showing recent sessions:",
-                    file=sys.stderr,
-                )
+                if res.get("mode") == "ambiguous_empty_target":
+                    print(
+                        "⚠️ Brand-new/untitled session detected with no target specified in prompt. "
+                        "Refusing blind takeover — specify a role/project (e.g. `takeover CTO` or `takeover MYPASAKON`) from recent sessions below:",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"No matching session found for {raw!r} (self={res['self'].get('app')} title={res['self'].get('title')!r}). Showing recent sessions:",
+                        file=sys.stderr,
+                    )
                 print_universal_scan_table(res["scanned"], self_ctx=res["self"])
                 return 1
             if args.json:
