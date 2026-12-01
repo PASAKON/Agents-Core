@@ -166,3 +166,13 @@ def test_orphan_queued_rows_past_190s_rescued_if_inbox_flusher_stalls(tmp_path):
     )
     assert res["relayed_count"] == 1
     assert res["relayed_event_ids"] == ["tg-302"]
+
+
+def test_append_fallback_log_writes_one_line(tmp_path):
+    from tools import sompong_agy_fallback as fb
+
+    log = tmp_path / "work" / "fallback-log.md"
+    fb.append_fallback_log(log, now=1764604800.0, event="2 unanswered (e1, e2)", did="relayed to coo-agy", open_items="2 unanswered")
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("- 2025-12-01 23:00 TH | 2 unanswered (e1, e2) | relayed to coo-agy | open: 2 unanswered")

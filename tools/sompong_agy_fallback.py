@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 import mimetypes
@@ -42,6 +42,7 @@ if str(ROOT) not in sys.path:
 DEFAULT_INBOX_DB = Path("/var/lib/sompong-inbox/inbox.db")
 DEFAULT_INBOX_SOCK = "/var/lib/sompong-inbox/inbox.sock"
 DEFAULT_STATE_FILE = Path("/var/lib/sompong-inbox/agy_fallback_state.json")
+DEFAULT_FALLBACK_LOG = Path("/opt/MoonieXHQ/Projects/MoonieX/SomPong/work/fallback-log.md")
 
 DEFAULT_MAC_COO_UUID = "0a537a88-e534-4d9e-972e-f422137717ab"
 DEFAULT_MAC_COO_BOX = "coo-agy-0a537a88"
@@ -344,6 +345,18 @@ def deliver_to_mac_coo(
     return send_to_agy.send(target_box, message, from_box=SENDER_BOX, host="mac")
 
 
+def append_fallback_log(log_path: Path, *, now: float, event: str, did: str, open_items: str) -> None:
+    """One line per relay attempt: time (TH), event, what it did, what is still open. Best effort."""
+    th = datetime.fromtimestamp(now, tz=timezone.utc).astimezone(timezone(timedelta(hours=7)))
+    line = f"- {th:%Y-%m-%d %H:%M} TH | {event} | {did} | open: {open_items}\n"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError as err:
+        print(f"fallback-log append failed: {err}", file=sys.stderr)
+
+
 def run_once(
     *,
     db_path: Path = DEFAULT_INBOX_DB,
@@ -351,8 +364,11 @@ def run_once(
     now: float | None = None,
     primary_fn: Callable[[], dict[str, Any]] = check_primary_claude_coo,
     send_fn: Callable[..., dict[str, Any]] | None = None,
+    log_path: Path | None = None,
 ) -> dict[str, Any]:
     now_ts = time.time() if now is None else now
+    if log_path is None:
+        log_path = DEFAULT_FALLBACK_LOG if state_path == DEFAULT_STATE_FILE else state_path.parent / "fallback-log.md"
     state = load_state(state_path)
     primary = primary_fn()
     unanswered = fetch_unanswered_events(db_path, now=now_ts)
@@ -396,6 +412,13 @@ def run_once(
                 "target_box": target_box,
             }
         save_state(state, state_path)
+    append_fallback_log(
+        log_path,
+        now=now_ts,
+        event=f"{len(due)} unanswered ({', '.join(str(e['event_id']) for e in due)}); primary {primary.get('reason')}",
+        did=f"relayed to {target_box}" if send_res.get("ok") else f"relay to {target_box} FAILED: {str(send_res.get('error') or '')[:80]}",
+        open_items=f"{len(unanswered)} unanswered",
+    )
     return {
         "ok": bool(send_res.get("ok")),
         "relayed_count": len(due) if send_res.get("ok") else 0,
