@@ -167,6 +167,14 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     raise ValueError(f"could not parse care decision JSON from output (len={len(text)})")
 
 
+_QUOTA_MARKERS = ("quota reached", "resource_exhausted", "code 429", "rate limit", "usage limit")
+
+
+def _is_quota_error(text: str | None) -> bool:
+    low = (text or "").lower()
+    return any(m in low for m in _QUOTA_MARKERS)
+
+
 def invoke_care_agy_turn(
     *,
     customer_id: str,
@@ -182,8 +190,9 @@ def invoke_care_agy_turn(
 
     rules_md = (ROOT / ".claude/skills/CARE_Rules_MoonieX/SKILL.md").read_text(encoding="utf-8")
     proto_md = (ROOT / ".claude/skills/CARE_Protocol_Playbook/SKILL.md").read_text(encoding="utf-8")
-    models = ph_brain.select_model_chain("claude-sonnet-5-5")
-    chosen_model = models[0] if models else "gemini-4-argon-high"
+    models = ph_brain.select_model_chain("claude-sonnet-5-5") or []
+    if "gemini-4-argon-high" not in models:
+        models = [*models, "gemini-4-argon-high"]
 
     media_note = (
         f"Staged attachment files for this customer (inspect EVERY image/frame with read_file before deciding):\n"
@@ -218,34 +227,40 @@ def invoke_care_agy_turn(
             }
         }
     )
-    cmd = [
-        _find_agy_bin(),
-        "--output-format",
-        "json",
-        "--model",
-        chosen_model,
-        "--disable-slash-commands",
-        "--settings",
-        agy_settings,
-        "--json-schema",
-        CARE_TURN_SCHEMA,
-        "--add-dir",
-        str(resolved_media_dir),
-        "-p",
-        prompt,
-    ]
-    proc = subprocess.run(
-        cmd,
-        cwd=str(ISOLATED_CARE_CWD),
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"agy_care_turn_failed_rc_{proc.returncode}:{(proc.stderr or proc.stdout)[:200]}")
-    decision = _extract_json_object(proc.stdout)
-    decision["_model_used"] = chosen_model
-    return decision
+    last_err = ""
+    for chosen_model in models:
+        cmd = [
+            _find_agy_bin(),
+            "--output-format",
+            "json",
+            "--model",
+            chosen_model,
+            "--disable-slash-commands",
+            "--settings",
+            agy_settings,
+            "--json-schema",
+            CARE_TURN_SCHEMA,
+            "--add-dir",
+            str(resolved_media_dir),
+            "-p",
+            prompt,
+        ]
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ISOLATED_CARE_CWD),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if proc.returncode != 0:
+            last_err = f"agy_care_turn_failed_rc_{proc.returncode}:{(proc.stderr or proc.stdout)[:200]}"
+            if _is_quota_error(proc.stderr or proc.stdout):
+                continue  # this model's quota is spent: try the next one in the chain
+            raise RuntimeError(last_err)
+        decision = _extract_json_object(proc.stdout)
+        decision["_model_used"] = chosen_model
+        return decision
+    raise RuntimeError(last_err or "agy_care_turn_failed_no_model")
 
 
 def run_hourly_batch(
@@ -326,6 +341,14 @@ def run_hourly_batch(
         with conn:
             conn.execute("INSERT OR IGNORE INTO care_rounds(round_id, state) VALUES (?, 'woken')", (round_id,))
             conn.execute("UPDATE care_queue SET round_id=? WHERE round_id IS NULL", (round_id,))
+            # Rows still 'ready' upstream were not answered: a crashed earlier round left them
+            # bound to its round_id, and CareGate then refuses them as an inactive thread forever.
+            ready_ids = [f"cq-{r['id']}" for r in rows_chron if r.get("sender_id")]
+            if ready_ids:
+                conn.execute(
+                    f"UPDATE care_queue SET round_id=? WHERE event_id IN ({','.join('?' * len(ready_ids))})",
+                    (round_id, *ready_ids),
+                )
 
         staged_root = STAGED_MEDIA_ROOT if db_path == care_outbox.DEFAULT_DB_PATH else (db_path.parent / "round-media")
         for cid, crows in grouped_rows.items():
