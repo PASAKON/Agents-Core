@@ -8,7 +8,7 @@ Architecture:
     `status='ready'`) in pure Python HTTP; if 0 rows exist (and 0 deferred outbox rows
     need draining), exits in <0.2s with ZERO model tokens spent.
   - **Free Subscription Quota Only (`agy` CLI)**: uses `ph_brain.select_model_chain('claude-sonnet-5-5')`
-    (picks `gemini-4-argon-high` from `agy-gemini` ~49% free bucket while Claude weekly
+    (picks `gemini-4-neon-high` from `agy-gemini` ~49% free bucket while Claude weekly
     quota is 0%, and switches automatically to `claude-sonnet-5-5` on reset — zero
     OpenRouter paid API spend).
   - **Strict `CareGate` Boundary**: `agy` runs in an empty isolated cwd with `--add-dir`
@@ -167,7 +167,12 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     raise ValueError(f"could not parse care decision JSON from output (len={len(text)})")
 
 
-_QUOTA_MARKERS = ("quota reached", "resource_exhausted", "code 429", "rate limit", "usage limit")
+_QUOTA_MARKERS = (
+    "quota reached", "resource_exhausted", "code 429", "rate limit", "usage limit", "your limits", "resets in",
+    # a model agy no longer offers is skipped the same way, so a renamed model never stops a round
+    "not recognized as a known model",
+)
+CARE_FALLBACK_MODELS = ("gemini-4-neon-high", "gemini-4-carbon-high")
 
 
 def _is_quota_error(text: str | None) -> bool:
@@ -191,8 +196,10 @@ def invoke_care_agy_turn(
     rules_md = (ROOT / ".claude/skills/CARE_Rules_MoonieX/SKILL.md").read_text(encoding="utf-8")
     proto_md = (ROOT / ".claude/skills/CARE_Protocol_Playbook/SKILL.md").read_text(encoding="utf-8")
     models = ph_brain.select_model_chain("claude-sonnet-5-5") or []
-    if "gemini-4-argon-high" not in models:
-        models = [*models, "gemini-4-argon-high"]
+    # Argon left the agy model list on 1 Dec 2026 (the 22:00 TH round died on it): Neon, then Carbon.
+    for fallback in CARE_FALLBACK_MODELS:
+        if fallback not in models:
+            models = [*models, fallback]
 
     media_note = (
         f"Staged attachment files for this customer (inspect EVERY image/frame with read_file before deciding):\n"
