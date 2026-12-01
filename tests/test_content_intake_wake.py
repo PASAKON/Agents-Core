@@ -30,10 +30,20 @@ def test_one_letter_per_folder_then_marker_removed(tmp_path):
     assert not list((tmp_path / ".queue").iterdir())
 
 
-def test_failed_letter_keeps_marker(tmp_path):
+def test_failed_letter_moves_marker_to_retry_then_next_run_sends_it(tmp_path):
     _folder(tmp_path, "a", "x")
     assert ciw.run(tmp_path, sender=lambda s, b: False) == 1
-    assert len(list((tmp_path / ".queue").iterdir())) == 1
+    assert not list((tmp_path / ".queue").iterdir())  # the watched dir empties: no re-fire loop
+    assert len(list((tmp_path / ".retry").iterdir())) == 1
+    sent = []
+    assert ciw.run(tmp_path, sender=lambda s, b: sent.append(s) or True) == 0
+    assert sent == ["#content: x"] and not list((tmp_path / ".retry").iterdir())
+
+
+def test_letter_kind_is_message_not_order():
+    import inspect
+    src = inspect.getsource(ciw.send)
+    assert 'kind="message"' in src and "order" not in src and '"system", "content-intake"' in src
 
 
 def test_marker_outside_root_is_refused(tmp_path):

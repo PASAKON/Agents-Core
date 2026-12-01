@@ -5,13 +5,16 @@ The SomPong inbox saves `#content <text>` (+0-2 images) to
 `/var/lib/sompong-inbox/content-intake/<ts>-<event_id>/` and drops a marker in `.queue/`.
 `content-intake-wake.path` starts this tool when a marker appears: one `order` letter to the
 CMO per folder (text, image names, the path), then the marker is removed. A failed letter
-keeps its marker for the next run. Prints folder names only.
+moves its marker to `.retry/` (not watched, so a failure cannot re-fire the path unit in a loop);
+every run retries `.retry/` too. Prints folder names only.
+
+Kind is `message`: `order` is the CEO's, only relay_to_session makes one (send_to_cxo refuses it;
+both CEO #content tests on 1-2 Dec failed that way).
 """
 from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 
@@ -40,20 +43,32 @@ def letter_for(folder: Path) -> tuple[str, str]:
 
 
 def send(subject: str, body: str) -> bool:
-    out = subprocess.run(
-        ["bash", str(ROOT / "scripts/hub/org-python.sh"), "tools/send_to_cxo.py", "--from", "cto",
-         "--kind", "order", "--subject", subject, "cmo", body],
-        cwd=str(ROOT), capture_output=True, text=True, timeout=120,
-    )
-    return out.returncode == 0
+    """One `message` letter to the live CMO session, then a pane wake. Sent as
+    `system/content-intake` like disk_steward and portfolio_watch: a systemd unit has no
+    org identity, so send_to_cxo refuses it (CEO album test, 2 Dec 01:26 TH)."""
+    sys.path.insert(0, str(ROOT))
+    from lib import mailbox
+    from tools import agent_transport, mail_wake
+    sid = agent_transport._active_session_id("cmo")
+    if not sid:
+        print("no live CMO session")
+        return False
+    try:
+        mailbox.send("cmo", sid, body, "system", "content-intake", kind="message", subject=subject)
+    except Exception as err:  # noqa: BLE001
+        print(f"letter not written: {type(err).__name__}")
+        return False
+    mail_wake.wake(f"cmo-{sid}", "CONTENT-INTAKE")
+    return True
 
 
 def run(root: Path = QUEUE_ROOT, sender=send, dry: bool = False) -> int:
-    queue = root / ".queue"
-    if not queue.is_dir():
+    queue, retry = root / ".queue", root / ".retry"
+    markers = sorted([*queue.glob("*.json"), *retry.glob("*.json")])
+    if not markers:
         return 0
     rc = 0
-    for marker in sorted(queue.glob("*.json")):
+    for marker in markers:
         try:
             folder = Path(json.loads(marker.read_text(encoding="utf-8"))["folder"])
         except (OSError, ValueError, KeyError):
@@ -72,7 +87,10 @@ def run(root: Path = QUEUE_ROOT, sender=send, dry: bool = False) -> int:
             marker.unlink()
             print(f"cmo woken for {folder.name}")
         else:
-            print(f"letter failed for {folder.name}; marker kept")
+            if marker.parent != retry:
+                retry.mkdir(exist_ok=True)
+                marker.replace(retry / marker.name)
+            print(f"letter failed for {folder.name}; marker in .retry")
             rc = 1
     return rc
 
