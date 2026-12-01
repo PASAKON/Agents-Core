@@ -318,3 +318,59 @@ def test_winbox_playwright_driver_send_items_streams_buffer_and_clicks_modal(tmp
     assert uploaded_payloads[0]["mimeType"] == "image/png"
     assert uploaded_payloads[0]["buffer"] == raw_bytes
     assert modal_clicks == ["modal_confirm"]
+
+
+def test_care_turn_falls_back_to_next_model_on_quota_error(tmp_path, monkeypatch):
+    import subprocess as sp
+
+    media_dir = tmp_path / "m"
+    media_dir.mkdir()
+    monkeypatch.setattr(care_runner, "ISOLATED_CARE_CWD", tmp_path / "cwd")
+    monkeypatch.setattr(care_runner, "_find_agy_bin", lambda: "/usr/bin/false-agy")
+    monkeypatch.setattr(care_runner.ph_brain, "select_model_chain", lambda _m: ["claude-sonnet-5-5"])
+    tried = []
+
+    def fake_run(cmd, **kwargs):
+        model = cmd[cmd.index("--model") + 1]
+        tried.append(model)
+        if model == "claude-sonnet-5-5":
+            return sp.CompletedProcess(cmd, 3, stdout="", stderr="error: Third-party quota reached. RESOURCE_EXHAUSTED (code 429)")
+        out = json.dumps({"status": "SUCCESS", "structured_output": {"action": "skip", "bubbles": []}})
+        return sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(care_runner.subprocess, "run", fake_run)
+    dec = care_runner.invoke_care_agy_turn(
+        customer_id="U_Q", display_name="Q", history_data={}, events_data=[],
+        media_dir=media_dir, media_files=[],
+    )
+    assert tried == ["claude-sonnet-5-5", "gemini-4-argon-high"]
+    assert dec["_model_used"] == "gemini-4-argon-high"
+
+
+def test_care_runner_requeues_ready_rows_left_by_a_crashed_round(tmp_path, monkeypatch):
+    import pytest
+
+    db_file = tmp_path / "care_runtime.db"
+    monkeypatch.setattr(care_inbox, "_load_claudeflow_supabase_creds", lambda *_a, **_kw: (None, None))
+    monkeypatch.setattr(care_inbox, "_load_line_access_token", lambda **_kw: None)
+    rows = [{"id": 22, "sender_id": "U_CRASH", "message_type": "text", "status": "ready",
+             "payload": {"text": "วันนี้รีเบตเข้าแล้ว"}, "created_at": "2026-12-01T02:44:24Z"}]
+
+    def boom(**_kw):
+        raise RuntimeError("agy_care_turn_failed_rc_3:quota")
+
+    with pytest.raises(RuntimeError):
+        care_runner.run_hourly_batch(db_path=db_file, force_outside_hours=True,
+                                     fetch_ready_fn=lambda **_kw: {"ok": True, "rows": rows}, turn_fn=boom)
+    import time
+    time.sleep(1.1)  # round ids are second-resolution
+    marked = []
+    res = care_runner.run_hourly_batch(
+        db_path=db_file, force_outside_hours=True,
+        fetch_ready_fn=lambda **_kw: {"ok": True, "rows": rows},
+        turn_fn=lambda **_kw: {"action": "skip", "bubbles": [], "_model_used": "gemini-4-argon-high"},
+        mark_done_fn=lambda ids: marked.extend(ids),
+        drain_fn=lambda **_kw: {"ok": True},
+    )
+    assert res["status"] == "processed"
+    assert marked == [22]
