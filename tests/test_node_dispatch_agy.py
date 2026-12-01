@@ -352,3 +352,27 @@ def test_write_agy_letter_refuses_unsafe_sender_tokens(
     assert out["ok"] is False
     assert "unsafe from_" in out["error"]
     assert mailbox.peek("cto", f"agy-{UUID_MAC_APP[:8]}") == []
+
+
+@pytest.mark.parametrize("sid", [f"agy-{UUID_MAC_APP[:8]}", "bl-autoqueue"])
+def test_project_head_agy_box_gets_the_agy_branch(
+    sid: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CMO bug 1 Dec 2026: project_head-agy-5e00df47 was refused as 'not a task id'."""
+    box = f"project_head-{sid}"
+    agy_card_run.register_session(
+        box=box, role="project_head", conversation_id=UUID_MAC_APP,
+        cwd="/Users/gob/MoonieXHQ", sessions_dir=tmp_path / "agy-sessions", env={"ORG_HOST": "mac"},
+    )
+    monkeypatch.setattr(mail_wake, "wake", lambda b, label="X": {"box": b, "woke": True})
+    lid = _make_agy_letter(to_role="project_head", to_session=sid)
+    out, code = nd.run_command(f"deliver_letter {lid}")
+    assert code == 0, out
+    assert out["result"]["to"] == box and out["result"]["woke"] is True
+    assert len(mailbox.peek("project_head", sid)) == 1
+
+
+def test_named_project_head_box_without_record_stays_refused() -> None:
+    assert nd._is_ph_agy_box("project_head", "bl-autoqueue") is False
+    assert nd._is_ph_agy_box("project_head", "task-1234abcd") is False
+    assert nd._is_ph_agy_box("cto", "agy-1234abcd") is False
