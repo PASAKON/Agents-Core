@@ -1,0 +1,10 @@
+# Installed at /etc/systemd/system/relay-keepalive.timer. Every 30 min, 07:00-22:30 Asia/Bangkok.
+[Unit]
+Description=Relay keepalive every 30 min, 07:00-22:30 Asia/Bangkok
+
+[Timer]
+OnCalendar=*-*-* 07..22:07,37:00 Asia/Bangkok
+Unit=relay-keepalive.service
+
+[Install]
+WantedBy=timers.target

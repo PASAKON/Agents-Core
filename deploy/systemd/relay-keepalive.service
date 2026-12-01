@@ -1,0 +1,13 @@
+# Installed at /etc/systemd/system/relay-keepalive.service. Keeps the winbox XM Partner (9286) and
+# LINE OA (9285) relay Chromes signed in (CEO 1 Dec 2026, plan A-D; tools/relay_keepalive.py).
+[Unit]
+Description=Relay keepalive for winbox XM + LINE OA Chromes
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+ExecStart=/opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/relay_keepalive.py
+TimeoutStartSec=300
+Nice=10
