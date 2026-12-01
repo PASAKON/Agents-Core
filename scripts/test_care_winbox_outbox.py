@@ -343,8 +343,8 @@ def test_care_turn_falls_back_to_next_model_on_quota_error(tmp_path, monkeypatch
         customer_id="U_Q", display_name="Q", history_data={}, events_data=[],
         media_dir=media_dir, media_files=[],
     )
-    assert tried == ["claude-sonnet-5-5", "gemini-4-argon-high"]
-    assert dec["_model_used"] == "gemini-4-argon-high"
+    assert tried == ["claude-sonnet-5-5", "gemini-4-neon-high"]
+    assert dec["_model_used"] == "gemini-4-neon-high"
 
 
 def test_care_runner_requeues_ready_rows_left_by_a_crashed_round(tmp_path, monkeypatch):
@@ -374,3 +374,32 @@ def test_care_runner_requeues_ready_rows_left_by_a_crashed_round(tmp_path, monke
     )
     assert res["status"] == "processed"
     assert marked == [22]
+
+
+def test_care_turn_skips_a_model_agy_no_longer_offers(tmp_path, monkeypatch):
+    import subprocess as sp
+
+    media_dir = tmp_path / "m"
+    media_dir.mkdir()
+    monkeypatch.setattr(care_runner, "ISOLATED_CARE_CWD", tmp_path / "cwd")
+    monkeypatch.setattr(care_runner, "_find_agy_bin", lambda: "/usr/bin/false-agy")
+    monkeypatch.setattr(care_runner.ph_brain, "select_model_chain", lambda _m: ["claude-sonnet-5-5", "gemini-4-argon-high"])
+    tried = []
+
+    def fake_run(cmd, **kwargs):
+        model = cmd[cmd.index("--model") + 1]
+        tried.append(model)
+        if model == "claude-sonnet-5-5":
+            return sp.CompletedProcess(cmd, 1, stdout="You have reached your limits. Resets in 122h", stderr="")
+        if model == "gemini-4-argon-high":
+            return sp.CompletedProcess(cmd, 1, stdout="", stderr="error: invalid model selection: model gemini-4-argon-high is not recognized as a known model")
+        out = json.dumps({"status": "SUCCESS", "structured_output": {"action": "skip", "bubbles": []}})
+        return sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(care_runner.subprocess, "run", fake_run)
+    dec = care_runner.invoke_care_agy_turn(
+        customer_id="U_R", display_name="R", history_data={}, events_data=[],
+        media_dir=media_dir, media_files=[],
+    )
+    assert tried == ["claude-sonnet-5-5", "gemini-4-argon-high", "gemini-4-neon-high"]
+    assert dec["_model_used"] == "gemini-4-neon-high"
