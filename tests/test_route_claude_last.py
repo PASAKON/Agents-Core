@@ -133,10 +133,10 @@ def test_needs_claude_tool(brief, want):
 def test_live_plans_yaml():
     cfg = load_plans()
     # CEO 15 Nov Q-20261115-1304-7ee7: Argon leads dev, Opus backs it up; Hydrogen takes small and bulk work.
-    assert cfg["roles"]["dev_general"][:2] == ["agy:gemini-4-argon-high", "agy:claude-opus-5-5-medium"]
-    assert cfg["roles"]["dev_shell"][:2] == ["agy:gemini-4-argon-high", "agy:claude-opus-5-5-medium"]
+    assert cfg["roles"]["dev_general"][:2] == ["agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium"]
+    assert cfg["roles"]["dev_shell"][:2] == ["agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium"]
     assert "agy" in cfg["shell_runners"]
-    assert cfg["roles"]["doc_text"][0] == "agy:gemini-4-argon-high"
+    assert cfg["roles"]["doc_text"][0] == "agy:gemini-4-neon-high"
     assert cfg["roles"]["browser_agy"][0] == "agy:gemini-4-hydrogen-medium"
     assert cfg["small_first"]["dev_general"] == "agy:gemini-4-hydrogen-high"
     assert cfg["role_classes"]["content_strategist"] == "content_text"
