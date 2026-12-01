@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 
@@ -44,12 +43,23 @@ def letter_for(folder: Path) -> tuple[str, str]:
 
 
 def send(subject: str, body: str) -> bool:
-    out = subprocess.run(
-        ["bash", str(ROOT / "scripts/hub/org-python.sh"), "tools/send_to_cxo.py", "--from", "cto",
-         "--kind", "message", "--subject", subject, "cmo", body],
-        cwd=str(ROOT), capture_output=True, text=True, timeout=120,
-    )
-    return out.returncode == 0
+    """One `message` letter to the live CMO session, then a pane wake. Sent as
+    `system/content-intake` like disk_steward and portfolio_watch: a systemd unit has no
+    org identity, so send_to_cxo refuses it (CEO album test, 2 Dec 01:26 TH)."""
+    sys.path.insert(0, str(ROOT))
+    from lib import mailbox
+    from tools import agent_transport, mail_wake
+    sid = agent_transport._active_session_id("cmo")
+    if not sid:
+        print("no live CMO session")
+        return False
+    try:
+        mailbox.send("cmo", sid, body, "system", "content-intake", kind="message", subject=subject)
+    except Exception as err:  # noqa: BLE001
+        print(f"letter not written: {type(err).__name__}")
+        return False
+    mail_wake.wake(f"cmo-{sid}", "CONTENT-INTAKE")
+    return True
 
 
 def run(root: Path = QUEUE_ROOT, sender=send, dry: bool = False) -> int:

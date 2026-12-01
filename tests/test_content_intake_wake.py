@@ -43,7 +43,7 @@ def test_failed_letter_moves_marker_to_retry_then_next_run_sends_it(tmp_path):
 def test_letter_kind_is_message_not_order():
     import inspect
     src = inspect.getsource(ciw.send)
-    assert '"--kind", "message"' in src and '"order"' not in src
+    assert 'kind="message"' in src and "order" not in src and '"system", "content-intake"' in src
 
 
 def test_marker_outside_root_is_refused(tmp_path):
