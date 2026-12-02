@@ -1055,6 +1055,29 @@ def resolve_sender(
         raise
 
 
+def _has_local_brain_or_conv(
+    cid: str,
+    *,
+    home_dir: Path | None = None,
+    brains_dir: Path | None = None,
+) -> bool:
+    """Return True if `cid` has a real trajectory/brain file on the current host."""
+    if not cid:
+        return False
+    hdir = Path(home_dir) if home_dir else Path.home()
+    for sub in ("antigravity", "antigravity-cli"):
+        base = hdir / ".gemini" / sub
+        if (base / "brain" / cid).is_dir() or (base / "conversations" / f"{cid}.pb").is_file():
+            return True
+    bdir = Path(brains_dir) if brains_dir else (ROOT / "state" / "ph-brains")
+    if bdir.is_dir():
+        for pf in bdir.glob("*.json"):
+            with contextlib.suppress(OSError, ValueError):
+                if cid in pf.read_text(encoding="utf-8", errors="replace").lower():
+                    return True
+    return False
+
+
 def resolve_target(
     target: str,
     *,
@@ -1070,16 +1093,31 @@ def resolve_target(
         raise TargetNotFoundError("target box or conversation UUID cannot be empty")
     needle_low = needle.lower()
 
+    here = current_host(env)
     sdir = Path(sessions_dir or agy_card_run.AGY_SESSIONS_DIR)
+
+    def _valid_local_session_record(data: dict[str, Any]) -> bool:
+        if not isinstance(data, dict) or data.get("parked") is True:
+            return False
+        cid_v = str(data.get("conversation_id") or "").strip().lower()
+        if not cid_v:
+            return False
+        rec_host = str(host or data.get("host") or here).lower()
+        # In live runtime (`sessions_dir is None`), ignore ghost local records whose UUID
+        # does not exist on this host so Step 2 (`scan_host`) finds the real host (e.g. Mac App).
+        if sessions_dir is None and rec_host == here and not _has_local_brain_or_conv(cid_v, home_dir=home_dir, brains_dir=brains_dir):
+            return False
+        return True
+
     # 1. Check local state/agy-sessions/<box>.json directly
     if sdir.is_dir() and not sdir.is_symlink():
         direct = sdir / f"{needle}.json"
         if direct.is_file() and not direct.is_symlink():
             with contextlib.suppress(OSError, ValueError):
                 data = json.loads(direct.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("conversation_id"):
+                if _valid_local_session_record(data):
                     cid = str(data["conversation_id"]).strip().lower()
-                    thost = (host or data.get("host") or current_host(env)).lower()
+                    thost = (host or data.get("host") or here).lower()
                     surf = _detect_surface(False, False, data)
                     return {
                         **data,
@@ -1096,7 +1134,7 @@ def resolve_target(
                 continue
             with contextlib.suppress(OSError, ValueError):
                 data = json.loads(f.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
+                if not _valid_local_session_record(data):
                     continue
                 cid = str(data.get("conversation_id") or "").strip().lower()
                 box_name = str(data.get("box") or f.stem).strip()
@@ -1105,7 +1143,7 @@ def resolve_target(
                     or cid == needle_low
                     or (len(needle_low) >= 8 and cid.startswith(needle_low))
                 ):
-                    thost = (host or data.get("host") or current_host(env)).lower()
+                    thost = (host or data.get("host") or here).lower()
                     surf = _detect_surface(False, False, data)
                     return {
                         **data,
@@ -1118,7 +1156,6 @@ def resolve_target(
                     }
 
     # 2. Scan hosts (local host first, then remote hosts)
-    here = current_host(env)
     search_hosts: tuple[str, ...]
     if host and host.lower() in HOSTS:
         search_hosts = (host.lower(),)
@@ -1255,6 +1292,7 @@ def _spawn_detached_local_agy(
             cmd.extend(["--add-dir", str(d)])
 
     child_env = dict(os.environ if env is None else env)
+    child_env.setdefault("HOME", os.path.expanduser("~"))
     child_env["AGY_CONVERSATION_ID"] = conversation_id
     child_env["AGY_BOX"] = box
     child_env["CXO_ROLE"] = "cto" if to_role == "project_head" else (to_role if to_role in c_level_roles() else "cto")
