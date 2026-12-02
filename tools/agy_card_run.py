@@ -652,6 +652,7 @@ def _call_agy_cli(
 
     run_cwd = str(cwd) if cwd and Path(cwd).is_dir() else str(ROOT)
     run_env = dict(os.environ if env is None else env)
+    run_env.setdefault("HOME", os.path.expanduser("~"))
     run_env["AGY_CONVERSATION_ID"] = conversation_id
     if app_data_dir:
         run_env["ANTIGRAVITY_APP_DATA_DIR"] = str(app_data_dir)
@@ -849,7 +850,8 @@ def record_to_letter(card_id: str, rec: dict[str, Any], box: str, *, inbox_root:
     status = str(rec.get("status") or "done")
     if card_id.startswith("Q-"):
         ans = rec.get("answer") if isinstance(rec.get("answer"), dict) else {}
-        label = ans.get("label") or f"option {(ans.get('choice') or 0) + 1}"
+        ch = ans.get("choice")
+        label = ans.get("label") or (f"option {int(ch) + 1}" if ch is not None else "(comment only — no option selected)")
         note = ans.get("text") or ""
         body = f"{card_id} {status}: {label}" + (f" — \"{note[:120]}\"" if note else "")
         extra = {"kind": "question", "question": rec.get("question"), "answer": ans}
