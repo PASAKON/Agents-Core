@@ -14,7 +14,7 @@ aka: []
 
 Every external messaging surface outside the COO session itself (Telegram, LINE, Instagram DM, Facebook Messenger, TikTok DM, Discord, WhatsApp, email, or custom web/API clients) connects to SomPong through **one** durable gateway contract (`POST /v2/sompong/events` on `sompong-inbox.service` + `POST /internal/sompong/send` on ClaudeFlow `:3011`). By targeting this contract, every platform automatically inherits the CEO-mandated **Adaptive Sliding Buffer (`60s` single text / `180s` multi-message or media burst, `600s` max cap, `/now` instant flush)**, per-chat `in_flight` turn locking, universal file staging/delivery, and automatic fallback from Contabo Claude COO to Mac AGY COO (`tools/sompong_agy_fallback.py`).
 
-When NOT to invoke: customer-support LINE OA `@mooniex` (`role=care`), which is governed by `CARE_Rules_MoonieX` and `CARE_Protocol_Playbook`, never by SomPong's personal/COO gateway.
+When NOT to invoke: customer-support LINE OA `@mooniex` (`role=care`), which is governed by `CARE_Rules_MoonieX`, never by SomPong's personal/COO gateway.
 
 ## The spec
 

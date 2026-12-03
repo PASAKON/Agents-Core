@@ -16,7 +16,7 @@ Implements CEO ruling Q-20261128-0625-e55d (2026-11-28) + COO SomPong headless D
     (`claudeflow_user_images` `imgref_*`).
   - `reconcile`: compares `care_queue` (`auto`) against live OA Manager (`oa`) or `db`
     threads and flags `MISSING_IN_API`.
-  - `stage-reply`: enforces `CARE_Rules_MoonieX` + `CARE_Protocol_Playbook` hard gates
+  - `stage-reply`: enforces `CARE_Rules_MoonieX` hard gates
     (<= 5 bubbles, blocks unapproved % or money amounts unless `--ceo-approved-amount`
     is set), writes a sha256-pinned send plan (`0600`, `O_NOFOLLOW`), and prints or
     raises the exact `ask_run` card.
@@ -115,7 +115,7 @@ def validate_reply_bubbles(
     *,
     ceo_approved_amount: bool = False,
 ) -> tuple[bool, list[str]]:
-    """Enforce CARE_Rules_MoonieX §1 & CARE_Protocol_Playbook Step 3 before staging any customer reply."""
+    """Enforce CARE_Rules_MoonieX §0-§1 before staging any customer reply."""
     clean = [b.strip() for b in bubbles if b and b.strip()]
     errors: list[str] = []
     if not clean:
