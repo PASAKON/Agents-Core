@@ -168,7 +168,18 @@ def _has_unread(box_path: Path) -> bool:
 def wake(box: str, label: str = DEFAULT_LABEL) -> dict:
     """Wake `box`'s session if it has an unread letter. Never raises."""
     try:
-        return _wake(box, label)
+        result = _wake(box, label)
+        if not result["woke"] and result["reason"] not in {
+            "invalid box name", "box is a symlink, refused", "no unread letter",
+        }:
+            from tools import card_answer_fallback
+
+            with mailbox._BoxView(mailbox.INBOX_ROOT / box) as view:
+                letters = [letter for _, letter in view.letters()]
+            routes = card_answer_fallback.deliver(box, letters)
+            if routes:
+                result["fallback"] = routes
+        return result
     except Exception as e:  # best effort: a broken wake must never fail the Console's call
         return _result(box, False, f"error: {type(e).__name__}")
 

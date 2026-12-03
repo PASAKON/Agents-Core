@@ -872,6 +872,9 @@ def record_to_letter(card_id: str, rec: dict[str, Any], box: str, *, inbox_root:
         payload = json.loads(letter_path.read_text(encoding="utf-8"))
         payload.update(extra)
         payload["card_id"] = card_id
+        for key in ("requester", "lane", "role", "agy_conversation_id", "conversation_id"):
+            if key in rec:
+                payload[key] = rec[key]
         letter_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except (OSError, ValueError):
         pass
@@ -900,13 +903,21 @@ def watch_card(
             return {"ok": False, "card_id": card_id, "box": box, "reason": f"wait_error: {e}"}
         last_rec = res
         if res.get("terminal"):
-            record_to_letter(card_id, res, box, inbox_root=inbox_root)
+            letter_path = record_to_letter(card_id, res, box, inbox_root=inbox_root)
+            try:
+                letter = json.loads(letter_path.read_text(encoding="utf-8")) if letter_path else None
+            except (OSError, ValueError):  # another inbox consumer may already have read it
+                letter = None
             wake_res = wake_session(
                 box,
                 sessions_dir=sessions_dir,
                 inbox_root=inbox_root,
                 agy_bin=agy_bin,
             )
+            if not wake_res.get("woke") and letter:
+                from tools import card_answer_fallback
+
+                wake_res["fallback"] = card_answer_fallback.deliver(box, [letter])
             return {
                 "ok": bool(wake_res.get("ok")),
                 "card_id": card_id,
