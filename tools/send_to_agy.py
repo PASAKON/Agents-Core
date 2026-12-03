@@ -1326,6 +1326,61 @@ def _spawn_detached_local_agy(
         os.close(fd)
 
 
+def _agy_turn_marker(conversation_id: str, surface: str) -> tuple:
+    """Observe transcript activity, not merely a successfully allocated PID."""
+    store = "antigravity" if surface == "App" else "antigravity-cli"
+    brain = Path.home() / ".gemini" / store / "brain" / conversation_id
+    paths = [brain / ".system_generated" / "logs" / name
+             for name in ("transcript.jsonl", "transcript_full.jsonl")]
+    paths.append(brain / "transcript.jsonl")
+    markers = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            markers.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            pass
+    return tuple(markers)
+
+
+def _resume_registered_agy(letter: dict, rec: dict) -> dict[str, Any]:
+    """Resume on the receiving Mac using trusted local registration metadata."""
+    import time
+
+    role, sid = letter["to_role"], letter["to_session"]
+    box = f"{role}-{sid}"
+    conv_id = str(rec["conversation_id"])
+    if not _UUID_RE.fullmatch(conv_id):
+        raise ValueError("invalid registered conversation UUID")
+    surface = rec.get("app_vs_cli") or rec.get("surface")
+    if not surface:
+        app_store = Path.home() / ".gemini" / "antigravity"
+        is_app = ((app_store / "brain" / conv_id).exists()
+                  or (app_store / "conversations" / f"{conv_id}.pb").exists())
+        surface = "App" if is_app else "CLI"
+    model = rec.get("model") or agy_card_run.DEFAULT_MODEL
+    chain = ph_brain.select_model_chain(model)
+    chosen = chain[0] if chain else model
+    before = _agy_turn_marker(conv_id, surface)
+    pid = _spawn_detached_local_agy(
+        format_send_prompt(box=box,
+                           from_box=f"{letter['from_role']}-{letter['from_session']}",
+                           message=letter["body"], from_host=letter.get("from_host") or "unknown",
+                           target_host="mac"),
+        box=box, to_role=role, to_sid=sid, conversation_id=conv_id,
+        model=chosen, mode=rec.get("mode") or agy_card_run.DEFAULT_MODE,
+        cwd=rec.get("cwd") or ROOT, add_dirs=rec.get("add_dirs"),
+        surface=surface, app_data_dir=rec.get("app_data_dir"),
+    )
+    # A detached runner may exit immediately (quota/auth/trajectory errors).
+    # Report only observed activity; a slow start remains explicitly unconfirmed.
+    for _ in range(8 if pid else 0):
+        time.sleep(0.25)
+        if _agy_turn_marker(conv_id, surface) != before:
+            return {"woke": True, "pid": pid, "model": chosen}
+    return {"woke": False, "pid": pid, "model": chosen, "why": "room_idle"}
+
+
 def _resume_remote_agy(
     *,
     target_host: str,
@@ -1424,8 +1479,9 @@ def _deliver_mesh_letter(
     from_host: str,
     message: str,
     require_agy_box: bool = True,
+    resume_agy: bool = False,
 ) -> dict[str, Any]:
-    """Create a hub `letters` row and deliver it via `lib.mesh.dispatch(target_host, 'deliver_letter', str(lid))`."""
+    """Create a hub letter and dispatch delivery, or explicit AGY resume."""
     if require_agy_box and (
         (to_role != "project_head" and to_role not in org_config.live_c_level_roles())
         or not (_MESH_AGY_SID_RE.fullmatch(to_sid)
@@ -1457,7 +1513,7 @@ def _deliver_mesh_letter(
         from_host=from_host,
     )
     try:
-        reply = mesh.dispatch(target_host, "deliver_letter", str(lid))
+        reply = mesh.dispatch(target_host, "agy_resume" if resume_agy else "deliver_letter", str(lid))
     except Exception as exc:  # noqa: BLE001 — includes mesh.MeshUnreachable
         return {
             "ok": False,
@@ -1477,7 +1533,8 @@ def _deliver_mesh_letter(
     return {
         "ok": True,
         "letter_id": lid,
-        "woke": bool(res_payload.get("woke", True)),
+        "woke": res_payload.get("woke") is True,
+        "delivered": bool(res_payload.get("delivered") or res_payload.get("already_delivered")),
         "why": res_payload.get("why"),
         "result": res_payload,
     }
@@ -1553,9 +1610,12 @@ def send(
             from_host=here,
             message=message,
             require_agy_box=True,
+            resume_agy=True,
         )
         out: dict[str, Any] = {
-            "ok": bool(mesh_res.get("ok")),
+            "ok": bool(mesh_res.get("ok") and mesh_res.get("woke")),
+            "delivered": bool(mesh_res.get("delivered")),
+            "status": "woke" if mesh_res.get("woke") else "room_idle",
             "box": box,
             "to_role": to_role,
             "to_sid": to_sid,
@@ -1569,11 +1629,11 @@ def send(
             "letter_path": None,
             "woke": mesh_res.get("woke"),
             "prompt": prompt,
-            "pid": None,
+            "pid": mesh_res.get("result", {}).get("pid"),
             "remote": True,
         }
         if not out["ok"]:
-            out["error"] = mesh_res.get("error") or "deliver_letter refused"
+            out["error"] = mesh_res.get("error") or mesh_res.get("why") or "room_idle"
         elif mesh_res.get("why"):
             out["why"] = mesh_res["why"]
         return out
