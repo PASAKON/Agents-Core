@@ -194,7 +194,6 @@ def invoke_care_agy_turn(
     os.chmod(ISOLATED_CARE_CWD, 0o700)
 
     rules_md = (ROOT / ".claude/skills/CARE_Rules_MoonieX/SKILL.md").read_text(encoding="utf-8")
-    proto_md = (ROOT / ".claude/skills/CARE_Protocol_Playbook/SKILL.md").read_text(encoding="utf-8")
     models = ph_brain.select_model_chain("claude-sonnet-5-5") or []
     # Argon left the agy model list on 1 Dec 2026 (the 22:00 TH round died on it): Neon, then Carbon.
     for fallback in CARE_FALLBACK_MODELS:
@@ -213,7 +212,6 @@ def invoke_care_agy_turn(
         "You are น้องมูน (`role=care`), dedicated Customer Care session for `@mooniex` (`MoonieX Officials`).\n"
         "Partner Code Fact: Existing XM clients opening an additional account under MoonieX use Partner Code `MNFUNDS`.\n\n"
         f"=== CARE_Rules_MoonieX ===\n{rules_md}\n\n"
-        f"=== CARE_Protocol_Playbook ===\n{proto_md}\n\n"
         f"=== CURRENT CUSTOMER THREAD ===\n"
         f"Customer Display Name: {display_name}\n"
         f"Customer ID: {customer_id}\n"
