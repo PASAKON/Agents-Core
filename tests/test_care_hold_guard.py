@@ -7,6 +7,8 @@ from tools import care_outbox, care_runner
 
 
 def _run(tmp_path, monkeypatch, decision):
+    monkeypatch.setattr(care_runner.care_inbox, "_load_claudeflow_supabase_creds", lambda: (None, None))
+    monkeypatch.setattr(care_runner.care_inbox, "_load_line_access_token", lambda: None)
     letters = []
     monkeypatch.setattr(care_outbox, "notify_coo_escalation", lambda **k: letters.append(k) or True)
     monkeypatch.setattr(care_runner, "_stage_customer_media", lambda *a, **k: (str(tmp_path), []))
