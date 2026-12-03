@@ -1261,8 +1261,14 @@ def _spawn_detached_local_agy(
     sessions_dir: Path | None = None,
     agy_bin: str | None = None,
     env: dict[str, str] | None = None,
+    skip_permissions: bool = False,
 ) -> int | None:
-    """Start `agy -p <prompt> --conversation <uuid>` detached on the local host."""
+    """Start `agy -p <prompt> --conversation <uuid>` detached on the local host.
+
+    skip_permissions: the Mac App rooms only (CEO Q-20261203-1758-c9f2, 4 Dec
+    2026 01:07 TH: "สิทธิ์เต็มที่ แบบที่ AGY APP ทำได้"). In print mode agy
+    otherwise refuses every unsandboxed command, so a room cannot cut or raise a card.
+    """
     sdir = Path(sessions_dir or agy_card_run.AGY_SESSIONS_DIR)
     sdir.mkdir(parents=True, exist_ok=True)
     log_path = sdir / f"send-{box}.log"
@@ -1284,6 +1290,8 @@ def _spawn_detached_local_agy(
         "--output-format",
         "json",
     ]
+    if skip_permissions:
+        cmd.append("--dangerously-skip-permissions")
     dirs = list(add_dirs or [run_cwd, str(ROOT)])
     seen_dirs: list[str] = []
     for d in dirs:
