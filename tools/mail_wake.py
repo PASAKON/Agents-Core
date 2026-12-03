@@ -177,8 +177,10 @@ def wake(box: str, label: str = DEFAULT_LABEL) -> dict:
             with mailbox._BoxView(mailbox.INBOX_ROOT / box) as view:
                 letters = [letter for _, letter in view.letters()]
             routes = card_answer_fallback.deliver(box, letters)
-            if routes:
-                result["fallback"] = routes
+            # Report only routes that delivered; failed lookups stay out of the wake result.
+            delivered = [r for r in routes if "error" not in r]
+            if delivered:
+                result["fallback"] = delivered
         return result
     except Exception as e:  # best effort: a broken wake must never fail the Console's call
         return _result(box, False, f"error: {type(e).__name__}")
