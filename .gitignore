@@ -57,6 +57,7 @@ state/locks/*.project
 # Org mailbox (lib/mailbox.py) — one box per live session, drained by
 # scripts/hook-inbox.py. Letters are in-flight runtime state, never content.
 state/inbox/
+state/card-fallback/
 state/backups/
 state/skill-curator-backups/
 # Decision ledger (lib/decision_ledger.py, tools/decide.py) — append-only
