@@ -1,10 +1,12 @@
 ---
 name: COO_Rules_MoonieXCare
-description: RETIRED 2026-12-03 — merged into CARE_Rules_MoonieX (the one care skill, plan P0). Read CARE_Rules_MoonieX instead.
+kind: rules
+owner: COO
+description: MOVED to CARE_Rules_MoonieX on 2026-12-03 (one care skill, plan P0). Read that skill; this stub is removed after 2027-01-02.
+disable-model-invocation: true
+created_by: agent
+lifecycle: active
 ---
 
-# Retired: read `CARE_Rules_MoonieX`
-
-Merged on 3 Dec 2026 into `CARE_Rules_MoonieX`, the one rule set for anyone who answers @mooniex customers
-(plan `docs/plans/2026-12-02-care-customer-memory.md` P0, COO wrote it, CTO landed it).
-This stub stays 30 days, then `scripts/skill-curator.py archive COO_Rules_MoonieXCare` (ALL_Protocol_SkillAuthor §7).
+MOVED: merged into `CARE_Rules_MoonieX` on 2026-12-03, the one rule set for anyone who answers @mooniex customers
+(plan `docs/plans/2026-12-02-care-customer-memory.md` P0; COO wrote it, CTO landed it). Remove after 2027-01-02 or once no live file names it.

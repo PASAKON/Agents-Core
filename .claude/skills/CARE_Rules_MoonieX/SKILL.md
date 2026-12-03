@@ -2,7 +2,7 @@
 name: CARE_Rules_MoonieX
 kind: rules
 description: >-
-  RULES + PROCEDURE — the one skill for anyone who answers @mooniex ("MoonieX Officials", @587kfqpt) customers on
+  RULES — the one skill (rules + procedure) for anyone who answers @mooniex ("MoonieX Officials", @587kfqpt) customers on
   LINE OA: น้องมูน (role=care), COO (Claude, AGY, Codex), CTO scripts and cards. Read the customer's full history
   first, then CEO rulings on rebates, back-pay, amounts, service time, escalation, broker restrictions, one send
   path, and the admin voice. Trigger on role=care, "น้องมูน", "ตอบแชท @mooniex", "ตอบลูกค้า MoonieX", "รีเบต",
@@ -173,4 +173,4 @@ outside git), typos fixed:
 
 - 2026-11-27 [MISSING] the `care` role has no row in policies/agents.yaml; set audience to care when P1 adds it · evidence: PH MoonieXCare brief 27 Nov · status: pending
 - 2026-11-28 [MISSING] multi-account customers: a reply about a second MT ID must also handle the first · evidence: Work/MoonieXCare/check-2026-11-28 · status: pending
-- 2026-12-02 [WRONG] the 2 Dec 12:28 follow-up was built from 27 Nov case notes and re-asked 4 paid customers for a QR and one customer for screenshots · evidence: Work/MoonieXCare/history-2026-12-02, followup-2026-12-02/send_plan_rest.json.log · status: promoted (§0, CEO ruling 2 Dec)
+- 2026-12-02 [WRONG] the 2 Dec 12:28 follow-up was built from 27 Nov case notes and re-asked 4 paid customers for a QR and one customer for screenshots · evidence: Work/MoonieXCare/history-2026-12-02, followup-2026-12-02/send_plan_rest.json.log → §0, CEO ruling 2 Dec · status: promoted

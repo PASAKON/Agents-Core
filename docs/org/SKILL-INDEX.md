@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-78 org skills by kind — Rules 10 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 9 · Gate 6 · Protocol 11 · commands the CEO types 11 · imported 9 · redirect stubs 38
+78 org skills by kind — Rules 10 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 9 · Gate 6 · Protocol 11 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -19,7 +19,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `ALL_Rules_HQ_Filing` | COO | all | Filing rules for MoonieX HQ — read before creating/moving/cloning/renaming/deleting any project folder on the Mac, before `git clone`… |
 | `ALL_Rules_Secrets` | CTO | all | One rule set for every credential: where it lives, its name, scope and expiry, how it is read, and what a leak sets off. |
 | `ALL_Rules_Winbox_PCLease` | CTO | cto, cmo, cgo, cfo, browser_operator, developer | Borrow the winbox screen from the job that farms it all night, and give it back. winbox runs an unattended workload around the clock; any… |
-| `CARE_Rules_MoonieX` | COO | care, coo, cto | RULES + PROCEDURE — the one skill for anyone who answers @mooniex ("MoonieX Officials", @587kfqpt) customers on LINE OA: น้องมูน… |
+| `CARE_Rules_MoonieX` | COO | care, coo, cto | the one skill (rules + procedure) for anyone who answers @mooniex ("MoonieX Officials", @587kfqpt) customers on LINE OA: น้องมูน… |
 | `CFO_Rules_Finance` | CFO | cfo | The org's finance authority — budget, runway, burn, subscriptions, /admin/finance, and the webapp_cfo_* tables. |
 | `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 5-hashtag rule for every TikTok clip, script, and client brief: max 5 #tags, Slot #1 is always our channel/brand tag… |
 | `CTO_Rules_Bedrock_References` | CTO | cto, worker | Every link, picture, video, pack or data file handed over as a reference for Minecraft Bedrock work is recorded with its URL and our… |
@@ -163,6 +163,8 @@ Delete through `scripts/skill-curator.py archive <old>` once the date has passed
 
 | old name | new name | remove after |
 |---|---|---|
+| `CARE_Protocol_Playbook` | `CARE_Rules_MoonieX` | 2027-01-02 |
+| `COO_Rules_MoonieXCare` | `CARE_Rules_MoonieX` | 2027-01-02 |
 | `CTO_ChatGPT-Image_LakornCover` | `CMO_Procedure_ChatGPTImage_LakornCover` | 2026-10-27 |
 | `CTO_Film_Production` | `CMO_Knowledge_Film_Production` | 2026-10-27 |
 | `CTO_Film_PromptFormat` | `CMO_Standard_Film_PromptFormat` | 2026-10-27 |
@@ -206,7 +208,5 @@ Delete through `scripts/skill-curator.py archive <old>` once the date has passed
 
 | name | owner | audience | what it is |
 |---|---|---|---|
-| `CARE_Protocol_Playbook` | - | - | RETIRED 2026-12-03 — merged into CARE_Rules_MoonieX (the one care skill, plan P0). Read CARE_Rules_MoonieX instead. |
-| `COO_Rules_MoonieXCare` | - | - | RETIRED 2026-12-03 — merged into CARE_Rules_MoonieX (the one care skill, plan P0). Read CARE_Rules_MoonieX instead. |
 | `CTO_ILAG_LakornTheme` | - | cto, browser_operator, developer | ILAG ละครสั้นคุณธรรม theme: gold, white, black (CEO 2026-10-26); tools/ilag_theme.py still draws old navy. Daily 'รู้หรือไม่?' poster… |
 | `humanizer` | - | - | Rewrite AI-sounding text so it reads like the writer without changing what it says. Use when editing or reviewing prose for AI tells… |
