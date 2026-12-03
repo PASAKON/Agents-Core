@@ -833,6 +833,8 @@ def fetch_oa_list_local(*, limit: int = 20, cdp_port: int = 19285) -> dict[str, 
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
         page = browser.contexts[0].new_page()
+        # The winbox OA window is ~500px: the list collapses to avatars and every thread reads blank (3 Dec).
+        page.set_viewport_size({"width": 1400, "height": 900})
         try:
             page.goto(OA_CHAT_URL, timeout=45000)
             page.wait_for_timeout(5500)
@@ -882,6 +884,8 @@ def read_oa_chat_local(
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
         page = browser.contexts[0].new_page()
+        # The winbox OA window is ~500px: the list collapses to avatars and every thread reads blank (3 Dec).
+        page.set_viewport_size({"width": 1400, "height": 900})
         try:
             page.goto(OA_CHAT_URL, timeout=45000)
             page.wait_for_timeout(5500)
