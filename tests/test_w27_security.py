@@ -158,6 +158,7 @@ _GRAMMAR = {
     "kill_worker": (rf"task-{_HEX8}",),
     "publish_branch": (rf"task-{_HEX8}",),
     "deliver_letter": (r"[0-9]{1,12}",),
+    "agy_resume": (r"[0-9]{1,12}",),
 }
 _TOKEN_OK = re.compile(r"[a-z0-9_-]{1,64}", re.ASCII)
 # The maintenance verbs (C4/C5) take one payload: lowercase hex of a JSON
