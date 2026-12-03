@@ -5,8 +5,7 @@ Architecture:
   - Completely isolated from COO `sompong` and Mac COO `0a537a88`.
   - Runs hourly `08:00–22:00 Asia/Bangkok` via systemd timer (`org-care-mooniex.timer`).
   - **Zero-Token Idle Precheck**: queries `public.care_queue` (`account_slug='mooniex'`,
-    `status='ready'`) in pure Python HTTP; if 0 rows exist (and 0 deferred outbox rows
-    need draining), exits in <0.2s with ZERO model tokens spent.
+    `status='ready'`); when empty, checks unread/today OA threads before exiting idle.
   - **Free Subscription Quota Only (`agy` CLI)**: uses `ph_brain.select_model_chain('claude-sonnet-5-5')`
     (picks `gemini-4-neon-high` from `agy-gemini` ~49% free bucket while Claude weekly
     quota is 0%, and switches automatically to `claude-sonnet-5-5` on reset — zero
@@ -14,8 +13,7 @@ Architecture:
   - **Strict `CareGate` Boundary**: `agy` runs in an empty isolated cwd with `--add-dir`
     limited strictly to that single customer's staged media folder and outputs structured
     JSON `{action, bubbles, reason}` validated through `CareGate` into `care_outbox`.
-  - **100% Winbox Outbound (`0` LINE OA Quota)**: drains `care_outbox` strictly via
-    `WinboxPlaywrightDriver` (`winbox:9285`), deferring safely if `winbox:9285` is logged out.
+  - **Sender OFF**: drafts only until COO/CEO release the new care rules.
 """
 from __future__ import annotations
 
@@ -201,6 +199,51 @@ _QUOTA_MARKERS = (
 CARE_FALLBACK_MODELS = ("gemini-4-neon-high", "gemini-4-carbon-high")
 
 
+def _oa_rows(conn, now_th, fetch_fn, read_fn):
+    """Adapt OA snapshots to the queue path; never acknowledge synthetic rows upstream."""
+    result = fetch_fn(limit=100)
+    if not result.get("ok"):
+        raise RuntimeError(f"oa_fallback_list_failed:{result.get('error')}")
+    rows = []
+    seen = set()
+    for thread in result.get("threads") or []:
+        name = str(thread.get("name") or "").strip()
+        stamp = str(thread.get("time") or "").strip()
+        today = bool(re.fullmatch(r"\d{1,2}:\d{2}", stamp)) or stamp.lower() in {"today", "วันนี้"}
+        today = today or stamp.startswith(now_th.date().isoformat())
+        if not name or not (int(thread.get("unread") or 0) > 0 or today):
+            continue
+        chat = read_fn(name)
+        if not chat.get("ok"):
+            raise RuntimeError(f"oa_fallback_read_failed:{chat.get('error')}")
+        text = str(chat.get("text") or "").strip()
+        if not text:
+            continue
+        key = str(thread.get("sender_id") or thread.get("thread_id") or name)
+        # The current OA reader exposes a text snapshot, not LINE message IDs.
+        # Prefer a real ID when supplied; otherwise persist a deterministic snapshot ID.
+        mid = str(chat.get("last_message_id") or thread.get("last_message_id") or
+                  "snapshot:" + hashlib.sha256(text.encode()).hexdigest())
+        if conn.execute(
+            "SELECT 1 FROM care_processed_threads WHERE thread_key IN (?, ?) AND last_message_id=?",
+            (key, name, mid),
+        ).fetchone():
+            continue
+        eid = "oa-" + hashlib.sha256(f"{key}\0{mid}".encode()).hexdigest()
+        if eid in seen:
+            continue
+        seen.add(eid)
+        rows.append({"id": eid, "sender_id": key, "display_name": name,
+                     "message_type": "text", "payload": {"text": text},
+                     "created_at": now_th.isoformat(), "status": "ready",
+                     "oa_thread_key": key, "last_message_id": mid})
+    return rows
+
+
+def _event_id(row):
+    return str(row["id"]) if row.get("oa_thread_key") else f"cq-{row['id']}"
+
+
 def _is_quota_error(text: str | None) -> bool:
     low = (text or "").lower()
     return any(m in low for m in _QUOTA_MARKERS)
@@ -304,7 +347,11 @@ def run_hourly_batch(
     turn_fn: Callable[..., dict[str, Any]] = invoke_care_agy_turn,
     mark_done_fn: Callable[[list[int]], None] = _mark_care_queue_done,
     drain_fn: Callable[..., dict[str, Any]] = care_outbox.drain_outbox_winbox,
+    fetch_oa_fn: Callable[..., dict[str, Any]] = care_inbox.fetch_oa_list_local,
+    read_oa_fn: Callable[..., dict[str, Any]] = care_inbox.read_oa_chat_local,
 ) -> dict[str, Any]:
+    # CEO 3 Dec: sender remains OFF until COO/CEO release the new care rules.
+    live_send = False
     now_th = datetime.now(timezone.utc).astimezone(TH)
     if not force_outside_hours and not (8 <= now_th.hour <= 22):
         return {"ok": True, "status": "outside_operating_hours", "tokens_spent": 0}
@@ -313,10 +360,18 @@ def run_hourly_batch(
     rows = [r for r in (q_res.get("rows") or []) if r.get("status") == "ready"]
 
     conn, outbox, pipeline = care_outbox.open_runtime(db_path)
-    pending_outbox = outbox.pending()
-    conn.close()
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS care_processed_threads (
+            thread_key TEXT NOT NULL, last_message_id TEXT NOT NULL,
+            PRIMARY KEY (thread_key, last_message_id))""")
+        conn.commit()
+        pending_outbox = outbox.pending()
+        if not rows:
+            rows = _oa_rows(conn, now_th, fetch_oa_fn, read_oa_fn)
+    finally:
+        conn.close()
 
-    # Zero-Token Idle Precheck: if 0 ready rows in care_queue, never invoke any model!
+    # Neither source has unprocessed work: never invoke a model.
     if not rows:
         drain_res = None
         if pending_outbox and live_send:
@@ -330,17 +385,22 @@ def run_hourly_batch(
         }
 
     # Chronological order per customer
-    rows_chron = sorted(rows, key=lambda r: (str(r.get("created_at") or ""), int(r.get("id") or 0)))
-    sender_ids = [str(r.get("sender_id") or "").strip() for r in rows_chron if r.get("sender_id")]
-    sb_url, sb_key = care_inbox._load_claudeflow_supabase_creds()
-    line_tok = care_inbox._load_line_access_token()
+    rows_chron = sorted(rows, key=lambda r: (
+        str(r.get("created_at") or ""),
+        (1, str(r["id"])) if r.get("oa_thread_key") else (0, int(r.get("id") or 0)),
+    ))
+    sender_ids = [str(r["sender_id"]).strip() for r in rows_chron
+                  if r.get("sender_id") and not r.get("oa_thread_key")]
+    sb_url, sb_key = care_inbox._load_claudeflow_supabase_creds() if sender_ids else (None, None)
+    line_tok = care_inbox._load_line_access_token() if sender_ids else None
     name_map = (
         care_inbox._resolve_sender_display_names(sender_ids, sb_url=sb_url, sb_key=sb_key, line_token=line_tok)
         if (sb_url and sb_key)
         else {}
     )
+    name_map.update({r["sender_id"]: r["display_name"] for r in rows if r.get("display_name")})
 
-    round_id = now_th.strftime("%Y-%m-%dT%H:%M:%S+07:00")
+    round_id = now_th.isoformat()
     round_slug = now_th.strftime("%Y%m%dT%H%M%S")
 
     conn, outbox, pipeline = care_outbox.open_runtime(db_path)
@@ -352,7 +412,7 @@ def run_hourly_batch(
             if not cid:
                 continue
             grouped_rows.setdefault(cid, []).append(r)
-            eid = f"cq-{r['id']}"
+            eid = _event_id(r)
             mtype = str(r.get("message_type") or "text")
             payload = r.get("payload") or {}
             txt = payload.get("text") if isinstance(payload, dict) else ""
@@ -374,7 +434,7 @@ def run_hourly_batch(
             conn.execute("UPDATE care_queue SET round_id=? WHERE round_id IS NULL", (round_id,))
             # Rows still 'ready' upstream were not answered: a crashed earlier round left them
             # bound to its round_id, and CareGate then refuses them as an inactive thread forever.
-            ready_ids = [f"cq-{r['id']}" for r in rows_chron if r.get("sender_id")]
+            ready_ids = [_event_id(r) for r in rows_chron if r.get("sender_id")]
             if ready_ids:
                 conn.execute(
                     f"UPDATE care_queue SET round_id=? WHERE event_id IN ({','.join('?' * len(ready_ids))})",
@@ -386,7 +446,12 @@ def run_hourly_batch(
             dname = name_map.get(cid) or cid
             gate = CareGate(pipeline, round_id, cid)
             hist = gate.call("history")
-            mdir, mfiles = _stage_customer_media(crows, round_slug=round_slug, customer_id=cid, staged_root=staged_root)
+            if crows[0].get("oa_thread_key"):
+                mdir = staged_root / round_slug / hashlib.sha256(cid.encode()).hexdigest()[:12]
+                mdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                mfiles = []
+            else:
+                mdir, mfiles = _stage_customer_media(crows, round_slug=round_slug, customer_id=cid, staged_root=staged_root)
             evs_payload = [
                 {
                     "care_queue_id": r["id"],
@@ -443,7 +508,7 @@ def run_hourly_batch(
                     coo_box=coo_box,
                 )
 
-            # CEO 3 Dec (Q-20261203-0741-4815): sending is on, but a draft that touches money/back-pay/QR/amount/%
+            # CEO 3 Dec (Q-20261203-0741-4815): a draft that touches money/back-pay/QR/amount/%
             # or any escalation is held (never drained) and goes to the COO for the CEO.
             out_id = applied.get("outbox_id")
             if out_id:
@@ -461,7 +526,16 @@ def run_hourly_batch(
                             coo_box=coo_box,
                         )
                     applied = {**applied, "status": f"held:{applied.get('status')}"}
-            mark_done_fn([int(r["id"]) for r in crows])
+            with conn:
+                for r in crows:
+                    mid = r.get("last_message_id") or r.get("line_content_id")
+                    if mid:
+                        for key in {cid, dname}:
+                            conn.execute("INSERT OR IGNORE INTO care_processed_threads VALUES (?, ?)",
+                                         (key, str(mid)))
+            upstream_ids = [int(r["id"]) for r in crows if not r.get("oa_thread_key")]
+            if upstream_ids:
+                mark_done_fn(upstream_ids)
             processed_threads.append(
                 {
                     "customer_id": cid,
@@ -488,7 +562,7 @@ def run_hourly_batch(
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="MoonieX Dedicated Contabo Care Runner (role=care)")
     p.add_argument("--db", default=str(care_outbox.DEFAULT_DB_PATH))
-    p.add_argument("--live-send", action="store_true", help="Drain outbox live over winbox:9285")
+    p.add_argument("--live-send", action="store_true", help="Ignored: sender held OFF pending COO/CEO release")
     p.add_argument("--force-hours", action="store_true", help="Run even outside 08:00-22:00 TH")
     p.add_argument("--coo-box", default=care_outbox.DEFAULT_COO_BOX)
     args = p.parse_args(argv)

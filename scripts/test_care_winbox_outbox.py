@@ -119,12 +119,13 @@ def test_care_runner_idle_spends_zero_tokens_and_processes_ready_rows(tmp_path, 
     db_file = tmp_path / "care_runtime.db"
     model_invocations = []
 
-    # 1. Idle: 0 ready rows -> 0 model invocations
+    # 1. Idle: neither the queue nor OA has work -> 0 model invocations
     idle_res = care_runner.run_hourly_batch(
         db_path=db_file,
         live_send=False,
         force_outside_hours=True,
         fetch_ready_fn=lambda **_kw: {"ok": True, "rows": []},
+        fetch_oa_fn=lambda **_kw: {"ok": True, "threads": []},
         turn_fn=lambda **kw: model_invocations.append(kw) or {"action": "skip", "bubbles": []},
     )
     assert idle_res["status"] == "idle_zero_tokens"
@@ -163,7 +164,7 @@ def test_care_runner_idle_spends_zero_tokens_and_processes_ready_rows(tmp_path, 
             model_invocations.append(kw)
             or {
                 "action": "reply",
-                "bubbles": ["สวัสดีครับ รบกวนขอเลขบัญชี MT4/MT5 และวันที่เริ่มไม่เข้าด้วยนะครับ"],
+                "bubbles": ["สวัสดีครับ แอดมินกำลังตรวจสอบให้ครับ"],
                 "_model_used": "gemini-4-argon-high",
             }
         ),
@@ -181,7 +182,7 @@ def test_care_runner_idle_spends_zero_tokens_and_processes_ready_rows(tmp_path, 
         assert len(pending) == 1
         row = outbox.get(pending[0])
         assert json.loads(row["payload_json"]) == [
-            {"type": "text", "text": "สวัสดีครับ รบกวนขอเลขบัญชี MT4/MT5 และวันที่เริ่มไม่เข้าด้วยนะครับ"}
+            {"type": "text", "text": "สวัสดีครับ แอดมินกำลังตรวจสอบให้ครับ"}
         ]
     finally:
         conn.close()
