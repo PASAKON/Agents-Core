@@ -43,7 +43,9 @@ from lib.care.quota import QuotaConfig  # noqa: E402
 from lib.care.sender import CareSender  # noqa: E402
 
 DEFAULT_DB_PATH = Path("/opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db")
-DEFAULT_COO_BOX = "project_head-fe7a78a0"
+# "" = the live COO session (state/locks/coo-active). The old "project_head-fe7a78a0" made send_to_agy route
+# escalations to a Mac AGY App conversation, so the COO never saw them (CTO check 3 Dec 2026, outbox 19).
+DEFAULT_COO_BOX = ""
 
 
 def _forbidden_api_http(method: str, url: str, headers: dict, body: Any):
@@ -67,23 +69,37 @@ def open_runtime(db_path: Path = DEFAULT_DB_PATH) -> tuple[sqlite3.Connection, O
 def notify_coo_escalation(*, customer_id: str, display_name: str, round_id: str, reason: str, coo_box: str = DEFAULT_COO_BOX) -> bool:
     """Deliver escalation letter from `role=care` directly to COO SomPong's mailbox."""
     try:
-        from tools import send_to_agy
-
         msg = (
             f"[น้องมูน Care Escalation · {display_name} ({customer_id}) · round {round_id}]\n"
             f"{reason.strip()}"
         )
-        res = send_to_agy.send(coo_box, msg, from_box="care-mooniex")
-        return bool(res.get("ok"))
+        return _letter_to_coo(f"care escalation: {display_name}", msg, "blocker", coo_box)
     except Exception:  # noqa: BLE001
         return False
 
 
-def notify_coo_alert(message: str, *, coo_box: str = DEFAULT_COO_BOX) -> None:
-    try:
+def _letter_to_coo(subject: str, body: str, kind: str, coo_box: str = DEFAULT_COO_BOX) -> bool:
+    """A mailbox letter to the live COO session plus a pane wake, sent as `system/care-mooniex`
+    (a systemd unit has no org identity, like content_intake_wake). An explicit `coo_box` keeps the
+    old send_to_agy route for an AGY takeover."""
+    if coo_box:
         from tools import send_to_agy
 
-        send_to_agy.send(coo_box, f"[CARE WINBOX SENDER ALERT] {message}", from_box="care-mooniex")
+        return bool(send_to_agy.send(coo_box, body, from_box="care-mooniex").get("ok"))
+    from lib import mailbox
+    from tools import agent_transport, mail_wake
+
+    sid = agent_transport._active_session_id("coo")
+    if not sid:
+        return False
+    mailbox.send("coo", sid, body, "system", "care-mooniex", kind=kind, subject=subject)
+    mail_wake.wake(f"coo-{sid}", "CARE")
+    return True
+
+
+def notify_coo_alert(message: str, *, coo_box: str = DEFAULT_COO_BOX) -> None:
+    try:
+        _letter_to_coo("care sender alert", f"[CARE WINBOX SENDER ALERT] {message}", "blocker", coo_box)
     except Exception:  # noqa: BLE001
         pass
 
