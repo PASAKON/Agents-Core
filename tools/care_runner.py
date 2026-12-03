@@ -209,7 +209,7 @@ def _oa_rows(conn, now_th, fetch_fn, read_fn):
     for thread in result.get("threads") or []:
         name = str(thread.get("name") or "").strip()
         stamp = str(thread.get("time") or "").strip()
-        today = bool(re.fullmatch(r"\d{1,2}:\d{2}", stamp)) or stamp.lower() in {"today", "วันนี้"}
+        today = bool(re.fullmatch(r"\d{1,2}[:.]\d{2}(?:\s*น\.)?", stamp)) or stamp.lower() in {"today", "วันนี้"}
         today = today or stamp.startswith(now_th.date().isoformat())
         if not name or not (int(thread.get("unread") or 0) > 0 or today):
             continue
@@ -350,8 +350,6 @@ def run_hourly_batch(
     fetch_oa_fn: Callable[..., dict[str, Any]] = care_inbox.fetch_oa_list_local,
     read_oa_fn: Callable[..., dict[str, Any]] = care_inbox.read_oa_chat_local,
 ) -> dict[str, Any]:
-    # CEO 3 Dec: sender remains OFF until COO/CEO release the new care rules.
-    live_send = False
     now_th = datetime.now(timezone.utc).astimezone(TH)
     if not force_outside_hours and not (8 <= now_th.hour <= 22):
         return {"ok": True, "status": "outside_operating_hours", "tokens_spent": 0}
@@ -361,6 +359,25 @@ def run_hourly_batch(
 
     conn, outbox, pipeline = care_outbox.open_runtime(db_path)
     try:
+        # Move the CEO's 3 Dec hold to persistent state exactly once, including
+        # databases previously enabled. Commit the hold and marker atomically;
+        # subsequent manual re-enables must survive future hourly rounds.
+        with conn:
+            migrated = conn.execute(
+                "INSERT OR IGNORE INTO care_state(key,value,updated_at) VALUES (?,?,?)",
+                ("care_sender_hold_20261203", "applied", now_th.isoformat()),
+            ).rowcount
+            if migrated:
+                for key, value in (
+                    (care_outbox.SENDER_ENABLED_FLAG, "false"),
+                    (care_outbox.KILL_REASON_FLAG, "awaiting_coo_ceo_care_rules_release"),
+                ):
+                    conn.execute(
+                        "INSERT INTO care_state(key,value,updated_at) VALUES (?,?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        (key, value, now_th.isoformat()),
+                    )
+        live_send = live_send and outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) == "true"
         conn.execute("""CREATE TABLE IF NOT EXISTS care_processed_threads (
             thread_key TEXT NOT NULL, last_message_id TEXT NOT NULL,
             PRIMARY KEY (thread_key, last_message_id))""")
