@@ -47,13 +47,44 @@ def test_unread_processed_once_across_runs(replay, tmp_path):
     assert len(calls) == 2
 
 
-def test_today_without_unread_and_old_thread_ignored(replay):
+@pytest.mark.parametrize("stamp", ["10:42", "14.45 น.", "14.45", "9.05 น."])
+def test_today_without_unread_and_old_thread_ignored(replay, stamp):
     run, thread, _, _, calls, _, _ = replay
     thread.update(unread=0, time="Yesterday")
     assert run()["status"] == "idle_zero_tokens"
     assert not calls
-    thread["time"] = "10:42"
+    thread["time"] = stamp
     assert len(run()["threads"]) == 1
+
+
+@pytest.mark.parametrize("previous_enabled", [None, "true", "false"])
+def test_sender_hold_migrates_once_and_manual_reenable_persists(replay, tmp_path, previous_enabled):
+    from lib.care.browser_sender import manual_reenable_sender
+
+    run, _, chat, _, _, drains, _ = replay
+    conn, outbox, _ = care_outbox.open_runtime(tmp_path / "care.db")
+    if previous_enabled is not None:
+        outbox.set_flag(care_outbox.SENDER_ENABLED_FLAG, previous_enabled)
+    try:
+        run()
+        assert drains[-1]["live"] is False
+        assert outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) == "false"
+        manual_reenable_sender(outbox, operator_id="offline-test")
+        # Idle pending-outbox path honors the persisted re-enable.
+        assert run()["status"] == "idle_zero_tokens"
+        assert drains[-1]["live"] is True
+        chat["text"] = "New question"
+        run()
+        assert drains[-1]["live"] is True
+        chat["text"] = "Draft only"
+        run(live_send=False)
+        assert drains[-1]["live"] is False
+        outbox.set_flag(care_outbox.SENDER_ENABLED_FLAG, "false")
+        chat["text"] = "After kill switch"
+        run()
+        assert drains[-1]["live"] is False
+    finally:
+        conn.close()
 
 
 def test_queue_preferred_and_message_id_dedupes_oa(replay):
