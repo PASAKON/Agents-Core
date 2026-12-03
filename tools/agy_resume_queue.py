@@ -93,7 +93,8 @@ def drain(*, queue_dir: Path | None = None, spawn=None) -> list[dict]:
         try:
             job = _check(json.loads(claimed.read_text()))
             prompt = job.pop("prompt")
-            pid = spawn(prompt, **job)
+            # Mac App rooms run with the App's full rights (CEO Q-20261203-1758-c9f2).
+            pid = spawn(prompt, **job, skip_permissions=True)
             results.append({"job": path.name, "box": job["box"], "pid": pid})
             claimed.unlink(missing_ok=True)
         except Exception as exc:  # keep the evidence, do not loop on it

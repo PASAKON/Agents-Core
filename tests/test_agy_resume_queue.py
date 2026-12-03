@@ -25,6 +25,7 @@ def test_enqueue_then_drain_spawns_once(tmp_path):
     res = q.drain(queue_dir=tmp_path, spawn=lambda prompt, **kw: calls.append((prompt, kw)) or 4242)
     assert res[0]["pid"] == 4242 and len(calls) == 1
     assert calls[0][0] == "hello" and calls[0][1]["conversation_id"] == CONV
+    assert calls[0][1]["skip_permissions"] is True
     assert list(tmp_path.iterdir()) == []
     assert q.drain(queue_dir=tmp_path, spawn=lambda *a, **k: 1) == []
 
@@ -88,3 +89,22 @@ def test_resume_without_agent_spawns_directly(monkeypatch):
     monkeypatch.setattr("time.sleep", lambda s: None)
     res = send_to_agy._resume_registered_agy(_letter(), _rec())
     assert res["pid"] == 77 and res["why"] == "room_idle"
+
+
+def test_skip_permissions_flag_reaches_agy_argv(tmp_path, monkeypatch):
+    seen = {}
+
+    class P:
+        pid = 9
+
+    def fake_popen(cmd, **kw):
+        seen["cmd"] = cmd
+        return P()
+
+    monkeypatch.setattr(send_to_agy.subprocess, "Popen", fake_popen)
+    for flag in (False, True):
+        send_to_agy._spawn_detached_local_agy(
+            "p", box="project_head-x", to_role="project_head", to_sid="x",
+            conversation_id=CONV, model="m", mode="accept-edits", cwd=str(tmp_path),
+            sessions_dir=tmp_path, agy_bin="/bin/true", skip_permissions=flag)
+        assert ("--dangerously-skip-permissions" in seen["cmd"]) is flag
