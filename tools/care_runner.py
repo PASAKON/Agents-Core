@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -61,6 +62,31 @@ CARE_TURN_SCHEMA = json.dumps(
     }
 )
 
+
+
+HOLD_RE = re.compile(
+    r"โอน|เงิน|ยอด|บาท|ดอลลาร์|\$|฿|รีเบต|rebate|back.?pay|ย้อนหลัง|\bQR\b|คิวอาร์|เลขบัญชี|บัญชีธนาคาร|สลิป"
+    r"|คอมมิชชั่น|commission|%|เปอร์เซ็นต์|ถอน|ฝาก|usd|thb",
+    re.IGNORECASE,
+)
+
+
+def _hold_reason(status: str | None, texts: list[str]) -> str | None:
+    """Why a draft must be held for the COO, or None when it may be sent (CEO 3 Dec, Q-20261203-0741-4815)."""
+    if status == "escalate":
+        return "escalation"
+    for t in texts:
+        m = HOLD_RE.search(t or "")
+        if m:
+            return f"money_word:{m.group(0)}"
+    return None
+
+
+def _outbox_texts(conn, out_id: int) -> list[str]:
+    row = conn.execute("SELECT payload_json FROM care_outbox WHERE id=?", (out_id,)).fetchone()
+    if not row:
+        return []
+    return [str(m.get("text", "")) for m in json.loads(row[0]) if isinstance(m, dict)]
 
 def _find_agy_bin() -> str:
     for cand in ("/root/.local/bin/agy", shutil.which("agy") or ""):
@@ -417,6 +443,24 @@ def run_hourly_batch(
                     coo_box=coo_box,
                 )
 
+            # CEO 3 Dec (Q-20261203-0741-4815): sending is on, but a draft that touches money/back-pay/QR/amount/%
+            # or any escalation is held (never drained) and goes to the COO for the CEO.
+            out_id = applied.get("outbox_id")
+            if out_id:
+                texts = _outbox_texts(conn, out_id)
+                hold = _hold_reason(applied.get("status"), texts)
+                if hold:
+                    outbox.mark_dropped(out_id, f"held_for_coo:{hold}")
+                    conn.commit()
+                    if applied.get("status") != "escalate":
+                        care_outbox.notify_coo_escalation(
+                            customer_id=cid,
+                            display_name=dname,
+                            round_id=round_id,
+                            reason=f"HELD draft (outbox {out_id}, {hold}); send by card after CEO OK:\n" + "\n".join(texts),
+                            coo_box=coo_box,
+                        )
+                    applied = {**applied, "status": f"held:{applied.get('status')}"}
             mark_done_fn([int(r["id"]) for r in crows])
             processed_threads.append(
                 {
