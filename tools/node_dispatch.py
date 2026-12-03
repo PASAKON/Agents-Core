@@ -1508,7 +1508,7 @@ def _agy_record(box: str, sid: str) -> dict:
     return rec
 
 
-def _write_agy_letter(letter: dict, role: str, sid: str) -> dict:
+def _write_agy_letter(letter: dict, role: str, sid: str, *, resume: bool = False) -> dict:
     """A letter for a standalone AGY box on this host: write the inbox, then let
     `mail_wake.wake` start the box's detached runner (`handle_agy`), which drains
     the inbox into one `agy -p --conversation <uuid>` turn. POSIX only: on
@@ -1518,10 +1518,17 @@ def _write_agy_letter(letter: dict, role: str, sid: str) -> dict:
         raise ValueError("AGY letters are not delivered on Windows hosts")
     box = f"{role}-{sid}"
     from_role, from_sid = _letter_sender(letter)
-    _agy_record(box, sid)
+    rec = _agy_record(box, sid)
     path = mailbox.send(role, sid, letter["body"], from_role, from_sid, kind="message")
     if not path.is_file():
         raise ValueError(f"letter not on disk after write: {path}")
+    if resume:
+        from tools import send_to_agy
+        try:
+            return {"to": box, **send_to_agy._resume_registered_agy(letter, rec)}
+        except Exception as exc:
+            # Delivery succeeded even if the runner could not start.
+            return {"to": box, "woke": False, "why": _redact(str(exc))[:MAX_ERROR_CHARS]}
     from tools import mail_wake
     res = mail_wake.wake(box, label=from_role.upper())   # never raises
     if res.get("woke") is True:
@@ -1640,7 +1647,14 @@ def _release_letter(lid: int, token: str) -> None:
     _release(_letter_claim_key(lid), token)
 
 
-def verb_deliver_letter(letter_id: str) -> dict:
+def verb_agy_resume(letter_id: str) -> dict:
+    """Deliver and resume one registered Mac AGY room, naming only a hub letter."""
+    if _self_host() != "mac":
+        raise Refusal("agy_resume is only available on mac")
+    return verb_deliver_letter(letter_id, resume_agy=True)
+
+
+def verb_deliver_letter(letter_id: str, *, resume_agy: bool = False) -> dict:
     lid = int(letter_id)
     letter = db.get_letter(lid)
     if not letter:
@@ -1659,7 +1673,13 @@ def verb_deliver_letter(letter_id: str) -> dict:
         if (db.get_letter(lid) or {}).get("status") == "delivered":
             return {"letter_id": lid, "already_delivered": True}
         try:
-            where = _write_letter(letter)
+            if resume_agy:
+                role, sid = letter.get("to_role"), letter.get("to_session")
+                if not (role in config.live_c_level_roles() or role == "project_head") or not isinstance(sid, str) or not _SAFE_TOKEN_RE.fullmatch(sid):
+                    raise Refusal("agy_resume requires a registered AGY box")
+                where = _write_agy_letter(letter, role, sid, resume=True)
+            else:
+                where = _write_letter(letter)
             if not db.mark_letter_delivered(lid):
                 return {"letter_id": lid, "already_delivered": True}
         except Exception as e:
@@ -1703,6 +1723,7 @@ HANDLERS = {
     "stop_clevel": verb_stop_clevel,
     "deliver_letter": verb_deliver_letter,
     "agy_list": verb_agy_list,
+    "agy_resume": verb_agy_resume,
     "publish_branch": verb_publish_branch,
 }
 
@@ -1720,6 +1741,7 @@ _ARGSPEC = {
     "spawn_ph": (_SAFE_TOKEN_RE, SESSION_ID_RE, roles.PH_PROJECT_RE),
     "deliver_letter": (LETTER_ID_RE,),
     "agy_list": (),
+    "agy_resume": (LETTER_ID_RE,),
     "publish_branch": (TASK_ID_RE,),
 }
 _TASK_VERBS = frozenset({"pid_alive", "spawn_worker", "kill_worker", "publish_branch"})

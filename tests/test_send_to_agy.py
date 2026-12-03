@@ -333,7 +333,7 @@ def test_send_remote_mac_and_winbox_resumes_over_ssh_with_host_map(
 
     def fake_dispatch(host: str, verb: str, *args: str, **kwargs: Any) -> dict[str, Any]:
         mesh_calls.append((host, verb, tuple(args)))
-        assert (host, verb) == ("mac", "deliver_letter")
+        assert (host, verb) == ("mac", "agy_resume")
         assert len(args) == 1 and args[0].isdigit()
         if not mesh_ok:
             return {
@@ -374,7 +374,7 @@ def test_send_remote_mac_and_winbox_resumes_over_ssh_with_host_map(
     monkeypatch.setattr(mesh, "dispatch", fake_dispatch)
     monkeypatch.setattr(send_to_agy.subprocess, "run", fake_run)
 
-    # 1. Send from Contabo to Mac App conversation by UUID -> routed through mesh.dispatch("mac", "deliver_letter")
+    # 1. Send from Contabo to Mac App conversation by UUID -> remote resume.
     res_mac = send_to_agy.send(
         UUID_MAC_APP,
         "Please inspect the Mac Console layout",
@@ -391,7 +391,7 @@ def test_send_remote_mac_and_winbox_resumes_over_ssh_with_host_map(
     assert res_mac["woke"] is True
     assert res_mac["letter_path"] is None
     assert isinstance(res_mac["letter_id"], int)
-    assert mesh_calls == [("mac", "deliver_letter", (str(res_mac["letter_id"]),))]
+    assert mesh_calls == [("mac", "agy_resume", (str(res_mac["letter_id"]),))]
     assert ssh_calls == []
 
     letter_row = db.get_letter(res_mac["letter_id"])
