@@ -60,7 +60,7 @@ from lib import config as org_config  # noqa: E402
 from lib import db, mailbox, mesh, notify  # noqa: E402
 from lib.config import display_for, is_c_level  # noqa: E402
 from lib.roles import PH_ROLE, c_level_roles  # noqa: E402
-from tools import agent_transport, agy_card_run, live_sessions, mail_wake, ph_brain, send_to_cxo  # noqa: E402
+from tools import agent_transport, agy_card_run, agy_resume_queue, live_sessions, mail_wake, ph_brain, send_to_cxo  # noqa: E402
 
 HOSTS: tuple[str, ...] = ("contabo", "mac", "winbox")
 
@@ -1362,6 +1362,24 @@ def _resume_registered_agy(letter: dict, rec: dict) -> dict[str, Any]:
     chain = ph_brain.select_model_chain(model)
     chosen = chain[0] if chain else model
     before = _agy_turn_marker(conv_id, surface)
+    # Under sshd (the forced command) agy cannot read its macOS login and exits
+    # with "Authentication required"; the GUI LaunchAgent starts it instead.
+    if os.environ.get("SSH_CONNECTION") and agy_resume_queue.agent_installed():
+        job = agy_resume_queue.enqueue({
+            "prompt": format_send_prompt(
+                box=box, from_box=f"{letter['from_role']}-{letter['from_session']}",
+                message=letter["body"], from_host=letter.get("from_host") or "unknown",
+                target_host="mac"),
+            "box": box, "to_role": role, "to_sid": sid, "conversation_id": conv_id,
+            "model": chosen, "mode": rec.get("mode") or agy_card_run.DEFAULT_MODE,
+            "cwd": str(rec.get("cwd") or ROOT), "add_dirs": rec.get("add_dirs"),
+            "surface": surface, "app_data_dir": rec.get("app_data_dir"),
+        })
+        for _ in range(16):
+            time.sleep(0.25)
+            if _agy_turn_marker(conv_id, surface) != before:
+                return {"woke": True, "queued": True, "model": chosen}
+        return {"woke": False, "queued": True, "job": job.name, "model": chosen, "why": "queued_gui"}
     pid = _spawn_detached_local_agy(
         format_send_prompt(box=box,
                            from_box=f"{letter['from_role']}-{letter['from_session']}",
@@ -1612,10 +1630,11 @@ def send(
             require_agy_box=True,
             resume_agy=True,
         )
+        queued = (mesh_res.get("result") or {}).get("queued") is True
         out: dict[str, Any] = {
-            "ok": bool(mesh_res.get("ok") and mesh_res.get("woke")),
+            "ok": bool(mesh_res.get("ok") and (mesh_res.get("woke") or queued)),
             "delivered": bool(mesh_res.get("delivered")),
-            "status": "woke" if mesh_res.get("woke") else "room_idle",
+            "status": "woke" if mesh_res.get("woke") else ("queued_gui" if queued else "room_idle"),
             "box": box,
             "to_role": to_role,
             "to_sid": to_sid,

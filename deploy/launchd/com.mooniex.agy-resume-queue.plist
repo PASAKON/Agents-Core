@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.mooniex.agy-resume-queue</string>
+
+  <!-- Starts Mac AGY rooms inside the GUI login session (CTO Main, 3 Dec 2026).
+       `send_to_agy` reaches the Mac through the node_dispatch ssh forced command,
+       where agy cannot read its login ("Authentication required", letter 162).
+       That path now writes a job to state/agy-resume-queue/; this LaunchAgent
+       (gui domain, not a daemon: the login is only readable there) watches the
+       folder and runs tools/agy_resume_queue.py drain. No secrets in this file.
+
+       Install: ~/Library/LaunchAgents/ + launchctl bootstrap gui/$(id -u). -->
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python</string>
+    <string>/Users/gob/MoonieXHQ/Agents/Core/tools/agy_resume_queue.py</string>
+    <string>drain</string>
+  </array>
+
+  <key>WatchPaths</key>
+  <array>
+    <string>/Users/gob/MoonieXHQ/Agents/Core/state/agy-resume-queue</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/gob</string>
+    <key>ORG_HOST</key>
+    <string>mac</string>
+    <key>PYTHONDONTWRITEBYTECODE</key>
+    <string>1</string>
+    <key>PATH</key>
+    <string>/Users/gob/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/gob/MoonieXHQ/Agents/Core</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/gob/MoonieXHQ/Agents/Core/state/agy-sessions/agy-resume-queue.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/gob/MoonieXHQ/Agents/Core/state/agy-sessions/agy-resume-queue.log</string>
+</dict>
+</plist>
