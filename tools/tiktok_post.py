@@ -11,6 +11,7 @@ Run via org-python so Infisical Agents-Core/prod injects TIKTOK_CLIENT_KEY and T
     bash scripts/hub/org-python.sh tools/tiktok_post.py refresh --account black_liquidity
     bash scripts/hub/org-python.sh tools/tiktok_post.py creator-info --account black_liquidity
     bash scripts/hub/org-python.sh tools/tiktok_post.py post --account black_liquidity --file clip.mp4 --caption "..." [--draft]
+    bash scripts/hub/org-python.sh tools/tiktok_post.py post-photo --account mypasakon --draft --images 01.png 02.png --title "..." --description-file desc.txt
 
 Official documentation references & exact field names quoted from developers.tiktok.com:
 - Login Kit for Web (`doc/login-kit-web`):
@@ -46,6 +47,15 @@ Official documentation references & exact field names quoted from developers.tik
   - Request `source_info` fields: `source` ("FILE_UPLOAD"), `video_size`, `chunk_size`,
     `total_chunk_count`.
   - Response `data` fields: `publish_id`, `upload_url`.
+- Content Posting API — Photo Post (`doc/content-posting-api-reference-photo-post`):
+  - Endpoint: `POST https://open.tiktokapis.com/v2/post/publish/content/init/`
+  - Request top-level fields: `media_type` ("PHOTO"), `post_mode` ("MEDIA_UPLOAD" for
+    inbox/draft or "DIRECT_POST"), `post_info`, `source_info`.
+  - Request `post_info` fields: `title`, `description` (plus `privacy_level`,
+    `disable_comment` for "DIRECT_POST").
+  - Request `source_info` fields: `source` ("PULL_FROM_URL"), `photo_cover_index`,
+    `photo_images` (1 to 35 HTTPS URLs under a verified URL prefix).
+  - Response `data` fields: `publish_id`.
 - Content Posting API — Media Transfer Guide (`doc/content-posting-api-media-transfer-guide`):
   - Chunk upload: `PUT <upload_url>` with headers `Content-Type: video/mp4`,
     `Content-Length: <chunk_bytes>`, `Content-Range: bytes <start>-<end>/<video_size>`.
@@ -69,6 +79,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import stat
 import sys
 import time
@@ -83,18 +94,33 @@ from typing import Any, Callable, Iterable
 ROOT = Path(__file__).resolve().parent.parent
 CANONICAL_CALLBACK_DIR = Path("/opt/MoonieXHQ/Agents/Core/state/tiktok")
 STATE_DIR = Path(os.environ.get("TIKTOK_STATE_DIR", str(ROOT / "state" / "tiktok")))
+MEDIA_STAGE_DIR = Path(os.environ.get("TIKTOK_MEDIA_DIR", str(ROOT / "state" / "tiktok-media")))
 
 AUTHORIZE_URL = "https://www.tiktok.com/v2/auth/authorize/"
 TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
 CREATOR_INFO_URL = "https://open.tiktokapis.com/v2/post/publish/creator_info/query/"
 DIRECT_POST_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/video/init/"
 INBOX_VIDEO_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/"
+CONTENT_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/content/init/"
 STATUS_FETCH_URL = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
 
 DEFAULT_ACCOUNT = "black_liquidity"
 DEFAULT_SCOPES = "user.info.basic,video.upload,video.publish"
 DEFAULT_REDIRECT_URI = "https://terminal.mooniex.com/tiktok/callback"
 DEFAULT_PRIVACY_LEVEL = "SELF_ONLY"
+DEFAULT_MEDIA_BASE_URL = "https://terminal.mooniex.com/tiktok-media"
+
+MAX_PHOTO_IMAGES = 35
+ALLOWED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+URL_OWNERSHIP_EXIT_CODE = 3
+URL_OWNERSHIP_ERROR_CODES = frozenset({
+    "url_ownership_unverified",
+    "url_prefix_unverified",
+    "domain_ownership_unverified",
+    "domain_unverified",
+    "unverified_url",
+    "url_not_verified",
+})
 
 MIN_CHUNK_SIZE = 5 * 1024 * 1024          # 5 MiB (5,242,880 bytes)
 MAX_CHUNK_SIZE = 64 * 1024 * 1024         # 64 MiB (67,108,864 bytes)
@@ -135,6 +161,10 @@ class TikTokAPIError(TikTokError):
         self.status_code = status_code
         self.error_code = error_code
         self.log_id = log_id
+
+
+class TikTokUrlOwnershipError(TikTokAPIError):
+    """TikTok rejected PULL_FROM_URL because the URL prefix is not verified."""
 
 
 @dataclass(frozen=True)
@@ -226,6 +256,34 @@ def _resolve_state_dir(state_dir: Path | None = None) -> Path:
     if env_override:
         return Path(env_override)
     return STATE_DIR
+
+
+def _resolve_media_dir(media_dir: Path | None = None) -> Path:
+    if media_dir is not None:
+        return Path(media_dir)
+    env_override = os.environ.get("TIKTOK_MEDIA_DIR")
+    if env_override:
+        return Path(env_override)
+    return MEDIA_STAGE_DIR
+
+
+def _is_url_ownership_error(error_code: str | None, message: str = "") -> bool:
+    """Return True when TikTok indicates the PULL_FROM_URL prefix/domain is unverified."""
+    code = (error_code or "").strip().lower()
+    if code in URL_OWNERSHIP_ERROR_CODES:
+        return True
+    if "url_ownership" in code or (
+        "unverified" in code and any(tok in code for tok in ("url", "domain", "prefix"))
+    ):
+        return True
+    msg = (message or "").lower()
+    if "url_ownership_unverified" in msg:
+        return True
+    if "ownership" in msg and ("unverified" in msg or "not verified" in msg):
+        return True
+    if ("url prefix" in msg or "domain" in msg) and ("unverified" in msg or "not verified" in msg):
+        return True
+    return False
 
 
 def pending_state_path(state: str, state_dir: Path | None = None) -> Path:
@@ -942,6 +1000,285 @@ def post_video(
     return publish_id, final_data
 
 
+# ── 5. post-photo (Photo Post via PULL_FROM_URL staging) ─────────────────────
+
+def validate_base_url(base_url: str) -> str:
+    """Validate that `base_url` is a clean `https://` URL prefix for TikTok PULL_FROM_URL."""
+    url = (base_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"base_url must be an https:// URL (got {base_url!r})")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"base_url must not contain query or fragment (got {base_url!r})")
+    return url
+
+
+def validate_image_paths(images: Iterable[Path | str]) -> list[Path]:
+    """Validate photo carousel input paths and enforce TikTok's 35-image cap."""
+    raw_list = list(images)
+    if not raw_list:
+        raise ValueError("At least 1 image is required")
+    if len(raw_list) > MAX_PHOTO_IMAGES:
+        raise ValueError(
+            f"Too many images ({len(raw_list)}); TikTok allows at most {MAX_PHOTO_IMAGES}"
+        )
+    validated: list[Path] = []
+    for item in raw_list:
+        if isinstance(item, str) and (not item.strip() or "\x00" in item):
+            raise ValueError(f"Invalid image path: {item!r}")
+        p = Path(item)
+        if "\x00" in str(p):
+            raise ValueError(f"Invalid image path containing NUL byte: {p!r}")
+        if not p.exists():
+            raise FileNotFoundError(f"Image file not found: {p}")
+        if p.is_dir():
+            raise ValueError(f"Image path is a directory, not a file: {p}")
+        if not p.is_file():
+            raise ValueError(f"Image path is not a regular file: {p}")
+        suffix = p.suffix.lower()
+        if suffix not in ALLOWED_IMAGE_SUFFIXES:
+            raise ValueError(
+                f"Unsupported image extension '{p.suffix}' for {p.name}; "
+                f"allowed: {', '.join(sorted(ALLOWED_IMAGE_SUFFIXES))}"
+            )
+        if p.stat().st_size <= 0:
+            raise ValueError(f"Image file is empty (0 bytes): {p}")
+        validated.append(p)
+    return validated
+
+
+def stage_photo_images(
+    images: Iterable[Path | str],
+    *,
+    base_url: str = DEFAULT_MEDIA_BASE_URL,
+    media_dir: Path | None = None,
+    token: str | None = None,
+) -> tuple[Path, list[str]]:
+    """Stage images into `state/tiktok-media/<token>/NN.<ext>` by copying (never symlinking).
+
+    Sets directory permissions to `0755` and each staged file to `0644`.
+    Returns `(token_dir, staged_urls)`.
+    """
+    validated = validate_image_paths(images)
+    clean_base = validate_base_url(base_url)
+    tok = validate_state(token) if token is not None else validate_state(secrets.token_urlsafe(24))
+
+    media_root = _resolve_media_dir(media_dir)
+    media_root.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(media_root, 0o755)
+    except OSError:
+        pass
+
+    token_dir = media_root / tok
+    token_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        os.chmod(token_dir, 0o755)
+        urls: list[str] = []
+        for idx, src in enumerate(validated, start=1):
+            ext = src.suffix.lower()
+            name = f"{idx:02d}{ext}"
+            dst = token_dir / name
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o644)
+            urls.append(f"{clean_base}/{tok}/{name}")
+    except Exception:
+        shutil.rmtree(token_dir, ignore_errors=True)
+        raise
+    return token_dir, urls
+
+
+def build_photo_init_payload(
+    photo_images: list[str],
+    *,
+    title: str = "",
+    description: str = "",
+    cover_index: int = 0,
+    draft: bool = True,
+    privacy_level: str = DEFAULT_PRIVACY_LEVEL,
+) -> dict[str, Any]:
+    """Build JSON request body for `POST /v2/post/publish/content/init/` (Photo Post).
+
+    Exact field names from TikTok's Content Posting API Photo Post docs
+    (`developers.tiktok.com/doc/content-posting-api-reference-photo-post`):
+    - `media_type`: `"PHOTO"`
+    - `post_mode`: `"MEDIA_UPLOAD"` (draft/inbox) or `"DIRECT_POST"`
+    - `post_info`: `title`, `description` (plus `privacy_level`, `disable_comment` for `DIRECT_POST`)
+    - `source_info`: `source` (`"PULL_FROM_URL"`), `photo_cover_index`, `photo_images`
+    """
+    if not photo_images:
+        raise ValueError("photo_images must contain at least one image URL")
+    if len(photo_images) > MAX_PHOTO_IMAGES:
+        raise ValueError(
+            f"Too many images ({len(photo_images)}); TikTok allows at most {MAX_PHOTO_IMAGES}"
+        )
+    if (
+        not isinstance(cover_index, int)
+        or isinstance(cover_index, bool)
+        or cover_index < 0
+        or cover_index >= len(photo_images)
+    ):
+        raise ValueError(
+            f"photo_cover_index ({cover_index}) must be between 0 and {len(photo_images) - 1}"
+        )
+    source_info: dict[str, Any] = {
+        "source": "PULL_FROM_URL",
+        "photo_cover_index": cover_index,
+        "photo_images": list(photo_images),
+    }
+    post_info: dict[str, Any] = {
+        "title": title,
+        "description": description,
+    }
+    if draft:
+        post_mode = "MEDIA_UPLOAD"
+    else:
+        post_mode = "DIRECT_POST"
+        post_info["privacy_level"] = privacy_level
+        post_info["disable_comment"] = False
+    return {
+        "post_info": post_info,
+        "source_info": source_info,
+        "post_mode": post_mode,
+        "media_type": "PHOTO",
+    }
+
+
+def _read_description(description: str | None, description_file: Path | None) -> str:
+    if description is not None and description_file is not None:
+        raise ValueError("Specify either --description or --description-file, not both")
+    if description_file is not None:
+        path = Path(description_file)
+        if not path.exists():
+            raise FileNotFoundError(f"Description file not found: {path}")
+        if not path.is_file():
+            raise ValueError(f"Description path is not a regular file: {path}")
+        return path.read_text(encoding="utf-8").strip()
+    return description or ""
+
+
+def post_photo(
+    account: str,
+    images: Iterable[Path | str],
+    *,
+    title: str = "",
+    description: str = "",
+    cover_index: int = 0,
+    draft: bool = True,
+    privacy_level: str = DEFAULT_PRIVACY_LEVEL,
+    base_url: str = DEFAULT_MEDIA_BASE_URL,
+    keep: bool = False,
+    poll_interval_s: float = DEFAULT_STATUS_POLL_S,
+    poll_timeout_s: float = DEFAULT_STATUS_TIMEOUT_S,
+    state_dir: Path | None = None,
+    media_dir: Path | None = None,
+    http_fn: HttpFunc | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    clock_fn: Callable[[], float] | None = None,
+) -> tuple[str, dict[str, Any], int]:
+    """Stage images, POST `/v2/post/publish/content/init/`, poll status, and clean up.
+
+    Returns `(publish_id, final_status_data, n_images)`.
+    Raises `TikTokUrlOwnershipError` (exit 3 in CLI) without retrying if TikTok
+    reports `url_ownership_unverified` (or similar prefix verification error).
+    """
+    if http_fn is None:
+        http_fn = _http_request
+    validate_account(account)
+    validated_images = validate_image_paths(images)
+    n_images = len(validated_images)
+    if (
+        not isinstance(cover_index, int)
+        or isinstance(cover_index, bool)
+        or cover_index < 0
+        or cover_index >= n_images
+    ):
+        raise ValueError(
+            f"cover_index ({cover_index}) must be between 0 and {n_images - 1}"
+        )
+    clean_base = validate_base_url(base_url)
+
+    tokens = load_tokens(account, state_dir=state_dir)
+    access_token = str(tokens.get("access_token") or "").strip()
+    refresh_token = str(tokens.get("refresh_token") or "").strip()
+    if not access_token:
+        raise TikTokConfigError(f"Stored token file for '{account}' has no access_token")
+
+    token_dir, photo_urls = stage_photo_images(
+        validated_images,
+        base_url=clean_base,
+        media_dir=media_dir,
+    )
+    try:
+        init_body_dict = build_photo_init_payload(
+            photo_urls,
+            title=title,
+            description=description,
+            cover_index=cover_index,
+            draft=draft,
+            privacy_level=privacy_level,
+        )
+        init_headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=UTF-8",
+        }
+        init_body = json.dumps(init_body_dict, ensure_ascii=False).encode("utf-8")
+
+        status_code, _, raw = http_fn("POST", CONTENT_INIT_URL, init_headers, init_body)
+        init_payload = _parse_json_response(
+            status_code, raw, "content/init", extra_secrets=(access_token, refresh_token)
+        )
+        try:
+            init_data = _check_v2_api_error(
+                status_code, init_payload, "content/init", extra_secrets=(access_token, refresh_token)
+            )
+        except TikTokAPIError as exc:
+            if _is_url_ownership_error(exc.error_code, str(exc)):
+                raise TikTokUrlOwnershipError(
+                    _redact(
+                        f"TikTok rejected PULL_FROM_URL because URL prefix {clean_base!r} "
+                        f"is not verified (code={exc.error_code}): verify the URL prefix in "
+                        f"the TikTok Developer Portal before retrying. ({exc})",
+                        (access_token, refresh_token),
+                    ),
+                    status_code=exc.status_code,
+                    error_code=exc.error_code,
+                    log_id=exc.log_id,
+                ) from exc
+            raise
+
+        publish_id = str(init_data.get("publish_id") or "").strip()
+        if not publish_id:
+            raise TikTokAPIError("content/init response missing 'publish_id'")
+
+        final_data = poll_publish_status(
+            publish_id,
+            access_token,
+            draft=draft,
+            poll_interval_s=poll_interval_s,
+            timeout_s=poll_timeout_s,
+            http_fn=http_fn,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+        )
+        if str(final_data.get("status") or "").strip() == "FAILED":
+            fail_reason = str(final_data.get("fail_reason") or "").strip()
+            if _is_url_ownership_error(fail_reason, fail_reason):
+                raise TikTokUrlOwnershipError(
+                    _redact(
+                        f"TikTok rejected PULL_FROM_URL because URL prefix {clean_base!r} "
+                        f"is not verified (fail_reason={fail_reason}): verify the URL prefix in "
+                        f"the TikTok Developer Portal before retrying.",
+                        (access_token, refresh_token),
+                    ),
+                    error_code=fail_reason or "url_ownership_unverified",
+                )
+        return publish_id, final_data, n_images
+    finally:
+        if not keep:
+            shutil.rmtree(token_dir, ignore_errors=True)
+
+
 # ── CLI commands ─────────────────────────────────────────────────────────────
 
 def cmd_auth_url(args: argparse.Namespace) -> int:
@@ -1023,6 +1360,38 @@ def cmd_post(args: argparse.Namespace) -> int:
     return 0 if final_status in terminal_ok else 1
 
 
+def cmd_post_photo(args: argparse.Namespace) -> int:
+    description = _read_description(args.description, args.description_file)
+    publish_id, final_data, n_images = post_photo(
+        account=args.account,
+        images=args.images,
+        title=args.title,
+        description=description,
+        cover_index=args.cover_index,
+        draft=args.draft,
+        privacy_level=args.privacy_level,
+        base_url=args.base_url,
+        keep=args.keep,
+        poll_interval_s=args.poll_interval,
+        poll_timeout_s=args.poll_timeout,
+        state_dir=args.state_dir,
+        media_dir=args.media_dir,
+    )
+    final_status = str(final_data.get("status") or "")
+    print(
+        json.dumps(
+            {
+                "publish_id": publish_id,
+                "status": final_status,
+                "n_images": n_images,
+            },
+            ensure_ascii=False,
+        )
+    )
+    terminal_ok = {"PUBLISH_COMPLETE", "SEND_TO_USER_INBOX"} if args.draft else {"PUBLISH_COMPLETE"}
+    return 0 if final_status in terminal_ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="TikTok Content Posting API v2 CLI (Login Kit + Direct Post / Draft)"
@@ -1080,6 +1449,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_post.add_argument("--state-dir", type=Path, default=None)
     p_post.set_defaults(func=cmd_post)
 
+    p_photo = sub.add_parser(
+        "post-photo",
+        help="Stage photos and post carousel via /v2/post/publish/content/init/ (PULL_FROM_URL)",
+    )
+    p_photo.add_argument("--account", default=DEFAULT_ACCOUNT)
+    p_photo.add_argument("--draft", action="store_true")
+    p_photo.add_argument("--images", nargs="+", action="extend", type=Path, required=True)
+    p_photo.add_argument("--title", default="")
+    p_photo.add_argument("--description", default=None)
+    p_photo.add_argument("--description-file", type=Path, default=None)
+    p_photo.add_argument("--cover-index", type=int, default=0)
+    p_photo.add_argument("--base-url", default=DEFAULT_MEDIA_BASE_URL)
+    p_photo.add_argument("--privacy-level", default=DEFAULT_PRIVACY_LEVEL)
+    p_photo.add_argument("--keep", action="store_true")
+    p_photo.add_argument("--poll-interval", type=float, default=DEFAULT_STATUS_POLL_S)
+    p_photo.add_argument("--poll-timeout", type=float, default=DEFAULT_STATUS_TIMEOUT_S)
+    p_photo.add_argument("--state-dir", type=Path, default=None)
+    p_photo.add_argument("--media-dir", type=Path, default=None)
+    p_photo.set_defaults(func=cmd_post_photo)
+
     return ap
 
 
@@ -1087,6 +1476,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return int(args.func(args))
+    except TikTokUrlOwnershipError as exc:
+        print(_redact(f"ERROR: {exc}"), file=sys.stderr)
+        return URL_OWNERSHIP_EXIT_CODE
     except Exception as exc:
         print(_redact(f"ERROR: {exc}"), file=sys.stderr)
         return 1

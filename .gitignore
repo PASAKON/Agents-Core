@@ -184,6 +184,8 @@ state/bl-tiktok/
 # TikTok Content Posting API OAuth pending state, callback codes and user tokens (tools/tiktok_post.py)
 state/tiktok/
 state/tiktok/tokens-*.json
+# Temporary staged carousel images served over HTTPS for TikTok PULL_FROM_URL (tools/tiktok_post.py post-photo)
+state/tiktok-media/
 
 # run logs of the Drive leg / doctor on this box (never committed; the ledger is ~/.claude/logs/drive-archive.log)
 state/*.log
