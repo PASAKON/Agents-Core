@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from lib import mailbox
@@ -10,6 +11,21 @@ from lib.roles import c_level_roles
 from tools import agent_transport, ask_run, send_to_agy
 
 DONE_DIR = Path(__file__).resolve().parent.parent / "state" / "card-fallback"
+# An answer older than this is history, not news: forwarding it makes a live room
+# redo month-old work (4 Dec: four 9 Nov MYPASAKON answers replayed into the Mac room).
+MAX_AGE = timedelta(hours=48)
+
+
+def _stale(letter: dict, now: datetime | None = None) -> bool:
+    """True when the letter's sent_at is older than MAX_AGE. No or bad timestamp = fresh."""
+    raw = str(letter.get("sent_at") or "")
+    try:
+        sent = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if sent.tzinfo is None:
+        sent = sent.replace(tzinfo=timezone.utc)
+    return (now or datetime.now(timezone.utc)) - sent > MAX_AGE
 
 
 def _done(box: str) -> set[str]:
@@ -60,6 +76,8 @@ def deliver(box: str, letters: list[dict]) -> list[dict]:
         if card_id in _done(box):
             continue
         _mark(box, card_id)
+        if _stale(letter):
+            continue
         rec = letter
         requester = rec.get("requester") or {}
         if not _lane(rec):

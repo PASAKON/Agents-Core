@@ -169,3 +169,29 @@ import pytest
 def _isolated_done_dir(monkeypatch, tmp_path):
     from tools import card_answer_fallback as caf
     monkeypatch.setattr(caf, "DONE_DIR", tmp_path / "card-fallback")
+
+
+def test_stale_answer_not_forwarded(monkeypatch):
+    """4 Dec: 9 Nov answers were replayed into a live Mac room; >48 h old = skip, mark done."""
+    from tools import card_answer_fallback as caf
+    sent, agy = [], []
+    monkeypatch.setattr(caf.agent_transport, "_active_session_id", lambda role: "abcd1234")
+    monkeypatch.setattr(caf.mailbox, "send", lambda *a, **k: sent.append(a))
+    monkeypatch.setattr(caf.send_to_agy, "send", lambda *a, **k: agy.append(a))
+    monkeypatch.setattr(caf.send_to_agy, "list_conversations", lambda **k: {"conversations": []})
+    letter = {"from": {"role": "run-inbox"}, "card_id": "Q-20261109-0447-822a",
+              "sent_at": "2026-11-09T04:50:43Z",
+              "requester": {"role": "cto", "conversation_id": "5e00df47-82c6-4268-a12f-3377d70c2d23"}}
+    assert caf.deliver("cto-agy-5e00df47", [letter]) == []
+    assert sent == [] and agy == []
+    assert "Q-20261109-0447-822a" in caf._done("cto-agy-5e00df47")
+
+
+def test_stale_cutoff():
+    from datetime import datetime, timezone
+    from tools import card_answer_fallback as caf
+    now = datetime(2026, 12, 4, 18, 0, tzinfo=timezone.utc)
+    assert caf._stale({"sent_at": "2026-12-01T00:00:00Z"}, now)
+    assert not caf._stale({"sent_at": "2026-12-04T10:00:00Z"}, now)
+    assert not caf._stale({}, now)
+    assert not caf._stale({"sent_at": "garbage"}, now)
