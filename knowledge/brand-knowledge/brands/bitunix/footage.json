@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "task_id": "task-3e1e9487",
+  "date": "2026-12-05",
+  "status": "blocked",
+  "complete": false,
+  "inventory_complete": false,
+  "files_inspected": 0,
+  "source_file_count": null,
+  "best_shots_per_message": {
+    "Proof of Reserves 100%": [],
+    "Negative Balance Protection": [],
+    "CFD platform": [],
+    "Better Liquidity Better Trading": [],
+    "LINE @bitunixth": [],
+    "other": []
+  },
+  "source_folders": [
+    {"supplied_path": "ALL DRAFT/MYPASAKON", "id": "10L6KFHfi-rOnTqh9F1PRJDTGYh603Ajg", "verified": false},
+    {"supplied_path": "ALL DRAFT/MYPASAKON/BITUNIX [1]", "id": "1xQZaxGKmqeFufVUt7-rCdaW1fSDLlfC4", "verified": false},
+    {"supplied_path": "ALL DRAFT/MYPASAKON/BITUNIX [2]", "id": "1crEcdmZo75oC1c6tYWWZAnM9gTmURSCO", "verified": false},
+    {"supplied_path": "ALL DRAFT/MYPASAKON/BITUNIX [3]", "id": "1o9QaAXNyq40BLgdB1Wdk4KgxU-grDwFH", "verified": false},
+    {"supplied_path": "ALL DRAFT/MYPASAKON/BITUNIX [4]", "id": "1bFLMvkFVpzseXXIgCv5G5inzriPC1pY1", "verified": false}
+  ],
+  "client_asset_folder": {"status": "discovery_pending", "id": null},
+  "files": [],
+  "blockers": ["Existing Drive helper cannot read its OAuth source: PermissionError at /opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow/.env. No Drive listing succeeded."],
+  "skill_learning": ["Host tool availability does not guarantee sandbox access to Drive OAuth.", "drive_get size verification must be supplemented with local-versus-Drive MD5 before source deletion."]
+}
