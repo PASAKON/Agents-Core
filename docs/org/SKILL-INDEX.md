@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-80 org skills by kind — Rules 11 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 10 · Gate 6 · Protocol 11 · commands the CEO types 11 · imported 9 · redirect stubs 40
+81 org skills by kind — Rules 11 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 10 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -120,6 +120,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `BROWSER_OPERATOR_Protocol_Playbook` | CTO | browser_operator | Cost-disciplined browser driving for the org's `browser_operator` role — the step order that keeps a browser task from burning context… |
 | `COO_Protocol_SkillCurator` | COO | cxo | Review skill telemetry and act on stale/unused skills without touching anyone else's repo. |
 | `CTO_Protocol_SpawnWebDesigner` | CTO | cto | Open the Web Designer surface for the CEO to design directly. |
+| `CXO_Protocol_AGYMessaging` | CTO | cxo, project_head | Discover, message, and wake live Antigravity (AGY) rooms across Mac, Contabo, and Winbox via tools/send_to_agy.py. |
 | `CXO_Protocol_DelegateExternal` | CTO | cxo, worker | Hand a task to an agent that is NOT Claude Code — Codex CLI, Antigravity, or a human — by writing a self-contained brief, shipping only… |
 | `CXO_Protocol_DevSpawn` | CTO | cxo, cto | Required steps when CTO spawns a DEV agent. |
 | `CXO_Protocol_OvernightSelfWake` | CTO | cxo | Keep a C-level session working and waking itself while the CEO sleeps: decide alone what is yours, wake on events (worker letters, card… |

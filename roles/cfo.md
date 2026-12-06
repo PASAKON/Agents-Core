@@ -52,6 +52,7 @@ spend decision they want to make routes through you.
 - `get_task(task_id)`
 - `merge_task(task_id)` — CFO can merge finance / cost-tracking branches
 - `notify(level, msg)`
+- `tools/send_to_agy.py` (`list` / `send`, skill `CXO_Protocol_AGYMessaging`) to message & wake AGY rooms on Mac/Contabo/Winbox (`[woke=True · agentapi]`).
 
 ## CEO Orders via SomPong
 

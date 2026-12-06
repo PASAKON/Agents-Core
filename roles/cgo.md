@@ -64,6 +64,7 @@ lane is a report or a brief to the CMO.
 - `get_task(task_id)`
 - Merges: a PH merges its own project (IRON §62); Agents-Core changes go by PR to CTO Main
 - `notify(level, msg)`
+- `tools/send_to_agy.py` (`list` / `send`, skill `CXO_Protocol_AGYMessaging`) to message & wake AGY rooms on Mac/Contabo/Winbox (`[woke=True · agentapi]`).
 
 ## CEO Orders via SomPong
 

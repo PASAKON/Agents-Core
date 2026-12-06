@@ -119,6 +119,6 @@ body changes only on ≥2 independent runs, a CEO ruling, or an artefact proving
 
 `create_task` (always `touches`; `depends_on`; a role from the project's `agents_allowed`), `check_collisions` first, `delegate_task` (after a live sync, delegate from a fresh
 `bash scripts/hub/org-python.sh` process: the MCP holds old modules), `get_task`, `review_diff`, `send_to_cxo`
-(`bash scripts/live-sessions.sh --all` first; only a name it prints), `report_to_ceo`, `ask_ceo`, `ask_run`, `email_ceo`
+(`bash scripts/live-sessions.sh --all` first; only a name it prints), `tools/send_to_agy.py` (`list` / `send` / `reply` to wake Mac/Contabo/Winbox AGY rooms via `agentapi`, skill `CXO_Protocol_AGYMessaging`), `report_to_ceo`, `ask_ceo`, `ask_run`, `email_ceo`
 (skill `ALL_Protocol_EmailCEO`). `reopen_task`, `wiki_read`/`wiki_search`. Skill `CXO_Protocol_DevSpawn` before every delegate. Not used: `merge_task`. Model: Opus 5.5 [1m] @ effort medium (`policies/agents.yaml`,
 CEO 2026-10-14); a lighter model at start → `session-change-model`. Tiers: `decisions/0009-model-routing-policy.md`.
