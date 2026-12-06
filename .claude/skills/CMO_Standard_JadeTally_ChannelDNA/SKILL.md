@@ -1,13 +1,13 @@
 ---
 name: CMO_Standard_JadeTally_ChannelDNA
 kind: standard
-description: 'STANDARD — Global Low-Text Emerald-Jade UI/UX, Chinese-first floating brush nameplates, English-primary emerald time-jump screens, full-frame prologue/recap borders, 6-language covers (with A/B test), and 6-language Viral-Hook Topics (Titles) for Jade Tally (@JadeTally). Trigger on /CMO_Standard_JadeTally_ChannelDNA, "ธีมช่อง Jade Tally", "กรอบ UIUX Jade Tally", "ป้ายชื่อตัวละคร Jade Tally", "ปกคลิป Jade Tally", "ตั้งชื่อคลิป Jade Tally", "Topic Jade Tally".'
+description: 'STANDARD — Global Low-Text Emerald-Jade UI/UX, Chinese-first floating brush nameplates, English-primary emerald time-jump screens, full-frame prologue/recap borders, 6-language covers (with A/B test), 6-language Viral-Hook Topics, 10-voice cast dubbing, and zero-drift 24fps assembly for Jade Tally (@JadeTally). Trigger on /CMO_Standard_JadeTally_ChannelDNA, "ธีมช่อง Jade Tally", "กรอบ UIUX Jade Tally", "ป้ายชื่อตัวละคร Jade Tally", "ปกคลิป Jade Tally", "ตั้งชื่อคลิป Jade Tally", "Topic Jade Tally", "พากย์แยกเสียง Jade Tally".'
 owner: CMO
 audience: [cmo, cto, project_head, video_editor, script_writer, developer]
 created_by: agent
 author: {role: project_head, date: "2026-12-06"}
 improved_by:
-  - {role: project_head, date: "2026-12-06", what: "§3 6-language Cover deliverable matrix + Thumbnail A/B Test spec + 6-language Viral-Hook Topic (Title) templates modeled on Series 1 EP01 & F_JwTxYMXZA (CEO rulings 2026-12-06)"}
+  - {role: project_head, date: "2026-12-06", what: "§2.5 rotating endscreen backgrounds (Q-20261109-0459-262f), §3 6-language Cover + A/B test + Viral-Hook Topic matrix, §4 10-voice 6-language cast dubbing (Q-20261128-1754-bb24), zero-drift 24fps tpad+trim formula, and YouTube Studio publish checklist (F_JwTxYMXZA)"}
 aka: []
 ---
 
@@ -52,8 +52,9 @@ Defines the unified **Global Low-Text Imperial Emerald-Jade & Burnished Gold** v
    - Full `1920×1080` picture (no black letterbox bars cropping the image), framed by a `2.5px` `#00C875` + inner `#D4A237` border at `22px` inset with `4px` `#FFE082` corner brackets + top-center crest **`[JT] PROLOGUE ◆ 序幕 · บทนำ · MỞ ĐẦU`**. Retracts cleanly when chronological Act 1 begins.
 4. **`EP02+` "Previously On" Recap Frame — `Style 4B` Rounded Jade Window `16:9` (`Q-20261206-1251-52c1`):**
    - Full `1920×1080` picture framed by a `26px`-radius `#FFE082` / `#00C875` memory vignette window + top-center crest **`[JT] PREVIOUSLY ON ◆ 前情提要 · ความเดิม · TẬP TRƯỚC`**.
-5. **Top-Right Corner Bug & `8.0s` Universal Icon-Only Endscreen:**
-   - Subtle `[JT] JADE TALLY` emerald capsule (`top=30, right=38`) during main story, and `8.0s` zero-text icon-driven Emerald Abacus Endscreen (`⏭`, `☰▶`, `🔔+`, `🎧 ⚙ 🔊` + flags).
+5. **Top-Right Corner Bug & `8.0s` Universal Icon-Only Endscreen (`Q-20261109-0459-262f`):**
+   - Subtle `[JT] JADE TALLY` emerald capsule (`top=30, right=38`) during main story, and `8.0s` zero-text icon-driven Emerald Endscreen (`⏭` Next EP card slot, `☰▶` Series Playlist slot, `🔔+` Subscribe emblem, `🎧 ⚙ 🔊` + 6 language flags).
+   - **Rotating Background Plates (`Q-20261109-0459-262f`):** Keep the icon-only Emerald-Gold HUD layout identical, while rotating dark-emerald tinted 3D story plates (palace, celestial abacus, sky-bridge, cliffhanger vista) across episodes so endscreens stay visually fresh (*CEO ruling: "end screen สามารถใส่พื้นหลังได้หลายๆ แบบ สลับๆ ไปได้ ไม่ต้องเจาะจงว่าต้องใช้อันนี้เท่านั้น"*).
 
 ### 3. Mandatory 6-Language Cover Matrix, Thumbnail A/B Spec, & 6-Language Viral-Hook `Topic` (`Title`) System (`Q-20261206-1251-52c1`, `Q-20261206-1354-906f` & CEO rulings `2026-12-06`)
 
@@ -89,6 +90,23 @@ Binding release gate lives in `CMO_Rules_JadeTally_Production` rule 5; this sect
 3. **Channel Banner (`2560×1440`) & 6-Language Concise Descriptions:**
    - Safe-zone (`1546×423`) centered `JT` Emerald-Gold Emblem + **`JADE TALLY 玉算天機`** + **`ORIGINAL 3D DONGHUA · MULTI-AUDIO: 中文 · EN · VI · TH · ES`**.
    - Every language's episode description stays concise Low-Text: `2-line` localized cliffhanger hook + `🎧 Audio Track` switch instruction + `00:00` Chapter timestamps (`00:00 Prologue / Previously On` -> acts) + `5` targeted tags (`#JadeTally #Donghua #3DAnimation` + 2 localized genre tags).
+
+### 4. Multi-Voice Cast Architecture, Zero-Drift `24fps` Assembly, & YouTube Studio Publish Mechanics (`Q-20261128-1754-bb24` & `Q-20261206-1354-906f`)
+
+1. **10-Voice Theatrical Cast Mapping Across All 6 Languages (`Q-20261128-1722-5cce` & `Q-20261128-1754-bb24`):**
+   - Assign distinct persona-matched TTS voices across all 6 languages (`TH, VI, EN, ZH-TW, ZH-CN, ES`) for: **(1) Epic Narrator**, **(2) Male Protagonist** (steady baritone), **(3) Female Lead / Wife** (warm emotional soprano), **(4) Youth / Son**, **(5) Main Villain / Emperor** (resonant bass), **(6) Rival / Sorceress**, **(7) Loyal General**, and **(8–10) Elders / Guards / Messengers**.
+   - Render and pad/time-fit every beat (`B01`..`B<N>`) so all 6 language `.m4a` tracks (`AAC 192kbps 48kHz`) have **identical beat boundaries and identical total duration** at `1.0x` natural pacing (`9–11` Thai chars/s), mixed over subtle cinematic donghua BGM (`-22 dB` under speech) and sword/magic SFX.
+
+2. **Exact Frame-Locked `24fps` Beat Assembly Formula (Prevents Cumulative Sync Drift):**
+   - Raw AI clips often differ slightly from `beat_duration` (`e.g. 4.83s vs 5.12s`), which causes severe audio-video desync over a `30-minute` (`43,000+` frame) episode if concatenated naively.
+   - Always compute `target_frames = round(beat_duration_sec * 24)` per beat (adjusting final beat by `±1` frame so `sum(target_frames) == round(master_audio_sec * 24)`) and encode each beat with:
+     `fps=24,scale=1920:1080,tpad=stop_mode=clone:stop_duration=3.0,trim=end_frame={target_frames},setpts=PTS-STARTPTS`
+   - Assert `ffprobe -count_frames` `nb_read_frames == expected_total_frames` (`< 0.02s` drift, `S2 EP01 V6`: `43,595 / 43,595` frames = `0.002s` delta) before muxing.
+
+3. **YouTube Studio Draft-Completion & Multi-Audio Upload Mechanics (`F_JwTxYMXZA` Verified):**
+   - **Complete the 3-step upload wizard first:** A newly uploaded video sits in `ฉบับร่าง` (`Draft`), where `/edit` disables Thumbnail `Test & Compare` (`"ไม่มีสิทธิ์"`) and hides the visibility selector. Always advance through `แก้ไขฉบับร่าง -> ถัดไป ×3 -> บันทึก/เผยแพร่` first.
+   - **13-Second `.m4a` Upload Settle on `/translations`:** After attaching a foreign `.m4a` audio track in the `/video/<id>/translations` dialog, wait `>= 13s` and verify `"%"` and `"กำลังอัปโหลด"` are no longer in the dialog text before clicking `เผยแพร่` (clicking early drops the audio track and saves `audio: "–"`).
+   - **Clean Channel Drafts:** Whenever a revised master (`e.g. V6`) replaces an earlier upload, lock all superseded uploads to `ส่วนตัว` (`Private`) in the same turn.
 
 ## The check
 
