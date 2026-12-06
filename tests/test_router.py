@@ -74,7 +74,11 @@ def test_caps_unknown_partial_offline(name, cap):
 def test_pins_paths_needs_and_exclusion(monkeypatch):
     rows = [reading("contabo"), reading("mac", 40), reading("winbox", 30)]
     assert choose(*rows, host="mac").host == "mac"
-    assert choose(*rows, host="winbox", project="mooniex-expertadvisor").host is None
+    assert choose(*rows, host="winbox", project="mooniex-expertadvisor").host == "winbox"
+    orig_settings = router.settings
+    monkeypatch.setattr(router, "settings", lambda: {**orig_settings(), "never_on": {"demo": ["winbox"]}})
+    assert choose(*rows, host="winbox", project="demo").host is None
+    monkeypatch.setattr(router, "settings", orig_settings)
     assert choose(*rows, description="needs: gpu").host is None
     monkeypatch.setattr(router.config, "project_path_for_host", Mock(side_effect=ValueError()))
     assert choose(*rows).host is None

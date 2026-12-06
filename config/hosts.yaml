@@ -31,8 +31,8 @@ router:
   probe_timeout_s: 10
   # CEO 2026-11-11 (Q-20261111-0524-640c): winbox has no fixed RAM reserve; the 90% fill limit governs.
   min_free_ram_gb: {}
-  never_on:
-    mooniex-expertadvisor: [winbox]
+  # [SUPERSEDED 2026-12-07] mooniex-expertadvisor: [winbox] — CEO chat 2026-12-07 ~00:20 TH moved EA work & backtests onto winbox
+  never_on: {}
   # CEO 2026-11-10 (Q-20261110-1300-f6ba): a spillover or relocation (AGY's #687) may not move a task
   # onto these hosts until that code is reviewed. A task routed or pinned there directly is unchanged.
   move_exclude: [winbox]
