@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-78 org skills by kind — Rules 10 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 9 · Gate 6 · Protocol 11 · commands the CEO types 11 · imported 9 · redirect stubs 40
+80 org skills by kind — Rules 11 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 10 · Gate 6 · Protocol 11 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -21,6 +21,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `ALL_Rules_Winbox_PCLease` | CTO | cto, cmo, cgo, cfo, browser_operator, developer | Borrow the winbox screen from the job that farms it all night, and give it back. winbox runs an unattended workload around the clock; any… |
 | `CARE_Rules_MoonieX` | COO | care, coo, cto | the one skill (rules + procedure) for anyone who answers @mooniex ("MoonieX Officials", @587kfqpt) customers on LINE OA: น้องมูน… |
 | `CFO_Rules_Finance` | CFO | cfo | The org's finance authority — budget, runway, burn, subscriptions, /admin/finance, and the webapp_cfo_* tables. |
+| `CMO_Rules_JadeTally_Production` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Binding Jade Tally (@JadeTally) rules: back up every rendered shot to Drive with MD5 and clear local disk, EP01 prologue mode, EP02+ recap… |
 | `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 5-hashtag rule for every TikTok clip, script, and client brief: max 5 #tags, Slot #1 is always our channel/brand tag… |
 | `CTO_Rules_Bedrock_References` | CTO | cto, worker | Every link, picture, video, pack or data file handed over as a reference for Minecraft Bedrock work is recorded with its URL and our… |
 | `CXO_Rules_GDrive_Filing` | COO | cxo | Filing rules for the CEO's Google Drive — read before ANY Drive action (create/upload/move/rename/delete, rclone, the gdrive-bridge, the… |
@@ -89,6 +90,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Standard_BlackLiquidity_Script` | CMO | cmo, cto, script_writer, developer | Write the Thai script for a BLACK LIQUIDITY episode — the AI-avatar TikTok channel that exposes Forex and Ponzi scams. Use this whenever… |
 | `CMO_Standard_Film_PromptFormat` | CMO | cmo, cto, script_writer, prompt_engineer, browser_operator | How a shot prompt file is written, for every video engine: two zones (notes / paste block), the order of the paste block, one name per… |
 | `CMO_Standard_HumanVoice_TH` | CMO | cmo, content_strategist, script_writer, browser_operator | Final pass on Thai text we publish for outsiders (captions, first comments, comment replies, LINE groups, chatbot templates): Thai AI… |
+| `CMO_Standard_JadeTally_ChannelDNA` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Emerald-Jade (@iQIYIAnimeThailand-modeled) UI/UX and thumbnail system for Jade Tally (@JadeTally): green dub pill, JT bug, EP01 prologue… |
 | `CMO_Standard_MYPASAKON_NeonDNA` | CMO | cmo, video_editor, script_writer, developer | Minimalist luxury Neon Green DNA for MYPASAKON (@mypasakon) 9:16 videos: Style A Razor Chamfer frame (12px-4px-1px), @keanu.visuals… |
 | `CMO_Standard_Story_FamilyDogSeries` | CMO | cmo, script_writer, content_strategist, browser_operator | The story bible and writing rules for the real-family dog series on the FB page 'บ้านนี้มีมีมี่' — who Mimi the black dog is, the CEO's… |
 | `CMO_Standard_Story_ThaiMoralDrama` | CMO | cmo, cto, script_writer | Story format for the ILAG page "ละครสั้นคุณธรรม": Thai moral short films (ฟ้ามีตา), one complete story per EP: beat structure, who the… |
