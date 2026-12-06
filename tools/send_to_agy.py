@@ -717,9 +717,11 @@ elif mode == "reply":
     from_box = payload["from_box"]
     message = payload["message"]
     from lib import mailbox
-    from tools import mail_wake, send_to_cxo
+    from tools import mail_wake, send_to_cto, send_to_cxo
     if to_sid == "active" or not to_sid:
         to_sid = send_to_cxo._active_session_id(to_role) or "fresh"
+    else:
+        to_sid = send_to_cto.resolve_owner(to_role, to_sid)
     to_box = f"{to_role}-{to_sid}"
     letter_path = mailbox.send(
         to_role, to_sid, message, from_role, from_sid,
@@ -1616,6 +1618,7 @@ def _deliver_mesh_letter(
         "ok": True,
         "letter_id": lid,
         "woke": res_payload.get("woke") is True,
+        "method": res_payload.get("method"),
         "delivered": bool(res_payload.get("delivered") or res_payload.get("already_delivered")),
         "why": res_payload.get("why"),
         "result": res_payload,
@@ -1695,10 +1698,12 @@ def send(
             resume_agy=True,
         )
         queued = (mesh_res.get("result") or {}).get("queued") is True
+        method = mesh_res.get("method") or (mesh_res.get("result") or {}).get("method")
         out: dict[str, Any] = {
             "ok": bool(mesh_res.get("ok") and (mesh_res.get("woke") or queued)),
             "delivered": bool(mesh_res.get("delivered")),
             "status": "woke" if mesh_res.get("woke") else ("queued_gui" if queued else "room_idle"),
+            "method": method or ("queued_gui" if queued else None),
             "box": box,
             "to_role": to_role,
             "to_sid": to_sid,
@@ -1817,8 +1822,13 @@ def send(
         )
         pid = remote_res.get("pid") if isinstance(remote_res, dict) else None
 
+    local_woke = bool(woke_via_app or pid or (isinstance(remote_res, dict) and remote_res.get("ok")))
+    local_method = "agentapi" if woke_via_app else ("ssh" if route != "local" else "cli")
     return {
         "ok": True,
+        "status": "woke" if local_woke else "room_idle",
+        "woke": local_woke,
+        "method": local_method,
         "box": box,
         "to_role": to_role,
         "to_sid": to_sid,
@@ -1962,6 +1972,12 @@ def reply_to_claude(
 
     route = route_for(target_host, here=here, env=env_map)
     if route == "local":
+        if not _claude_box_live_locally(to_role, to_sid, locks_dir=locks_dir):
+            ldir = Path(locks_dir or send_to_cxo.LOCKS_DIR)
+            active_sid = agent_transport._active_session_id(to_role, ldir)
+            if active_sid and active_sid != to_sid and _claude_box_live_locally(to_role, active_sid, locks_dir=ldir):
+                to_sid = active_sid
+                to_box = f"{to_role}-{to_sid}"
         chain = [f"{from_role}:{from_sid}", f"{to_role}:{to_sid}"]
         letter_path = mailbox.send(
             to_role,
@@ -1995,10 +2011,11 @@ def reply_to_claude(
             message=message,
             require_agy_box=False,
         )
+        delivered_to = str((mesh_res.get("result") or {}).get("to") or to_box)
         out: dict[str, Any] = {
             "ok": bool(mesh_res.get("ok")),
             "from_box": resolved_from_box,
-            "to_box": to_box,
+            "to_box": delivered_to,
             "host": target_host,
             "remote": True,
             "letter_id": mesh_res.get("letter_id"),
@@ -2049,17 +2066,20 @@ def reply_to_claude(
         raise RuntimeError(f"remote reply to {to_box} on {target_host} ({cfg['ssh']}) failed: {detail}")
 
     wake_res = {}
+    delivered_box = to_box
     out_lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
     if out_lines:
         with contextlib.suppress(ValueError):
             parsed = json.loads(out_lines[-1])
             if isinstance(parsed, dict):
                 wake_res = parsed.get("wake") or {}
+                if isinstance(parsed.get("to_box"), str) and parsed["to_box"].strip():
+                    delivered_box = parsed["to_box"].strip()
 
     return {
         "ok": True,
         "from_box": resolved_from_box,
-        "to_box": to_box,
+        "to_box": delivered_box,
         "host": target_host,
         "remote": True,
         "wake": wake_res,
@@ -2267,9 +2287,11 @@ def main(argv: list[str] | None = None) -> int:
             if not res.get("ok", True):
                 print(f"send_to_agy error: {res.get('error') or 'delivery failed'}", file=sys.stderr)
                 return 1
+            woke_flag = bool(res.get("woke"))
+            via = res.get("method") or res.get("status") or ("ok" if woke_flag else "unconfirmed")
             print(
                 f"sent to AGY {res['box']} ({res['conversation_id']}) on {res['host']} "
-                f"[{res['app_vs_cli']}]: [{res['from_box']}] : {args.message}"
+                f"[{res['app_vs_cli']}] [woke={woke_flag} · {via}]: [{res['from_box']}] : {args.message}"
             )
             return 0
 
@@ -2286,8 +2308,16 @@ def main(argv: list[str] | None = None) -> int:
             if not res.get("ok", True):
                 print(f"send_to_agy error: {res.get('error') or 'reply delivery failed'}", file=sys.stderr)
                 return 1
+            wake_info = res.get("wake") if isinstance(res.get("wake"), dict) else {}
+            woke_val = wake_info.get("woke")
+            why = wake_info.get("reason") or wake_info.get("why") or ""
+            wake_badge = (
+                f" [woke={bool(woke_val)}{f' · {why}' if why and not woke_val else ''}]"
+                if woke_val is not None
+                else ""
+            )
             print(
-                f"replied to {res['to_box']} on {res['host']}: [{res['from_box']}] : {args.message}"
+                f"replied to {res['to_box']} on {res['host']}{wake_badge}: [{res['from_box']}] : {args.message}"
             )
             return 0
     except PermissionError as exc:

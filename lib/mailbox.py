@@ -98,6 +98,7 @@ def _ts() -> str:
 
 
 LETTER_MODE = 0o640   # owner rw, group/ACL-named reader r, other nothing
+_TO_ROLE_RE = re.compile(r"[a-z][a-z_]*")
 
 
 def send(
@@ -126,6 +127,13 @@ def send(
     module docstring); off, they are ignored and the letter is unchanged.
     An unknown `kind` or `prio` raises ValueError before anything is written.
     """
+    if not isinstance(to_role, str) or not _TO_ROLE_RE.fullmatch(to_role):
+        raise ValueError(
+            f"invalid to_role {to_role!r}; expected lowercase role name (e.g. 'cto', 'project_head'), "
+            f"not a session id or box name (to_session_id={to_session_id!r})"
+        )
+    if not isinstance(to_session_id, str) or not to_session_id.strip():
+        raise ValueError(f"invalid to_session_id {to_session_id!r}")
     envelope = None
     if envelope_on():
         kind = kind or "message"

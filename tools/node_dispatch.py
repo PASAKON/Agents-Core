@@ -1348,10 +1348,22 @@ _QUIET_WHY = "a fyi or report letter does not wake a C-level box (its next promp
 def _write_clevel_letter(letter: dict, role: str) -> dict:
     from tools import send_to_cxo
     sid = letter.get("to_session") or send_to_cxo._active_session_id(role)
+    if sid and not _SAFE_TOKEN_RE.fullmatch(str(sid)):
+        raise ValueError(f"unsafe to_session {_show(sid)}")
+    # Gap C + Contabo #2: when a sender addresses `<role>-fresh` (or a C-level
+    # session that ended), fall back to the hub's `<role>-active` session id so
+    # delivery, wake, and escalation_watch's `from_sid == hub_sid` all align.
+    if not sid or not _clevel_session_live(role, sid):
+        active_sid = send_to_cxo._active_session_id(role)
+        if (
+            active_sid
+            and active_sid != sid
+            and _SAFE_TOKEN_RE.fullmatch(str(active_sid))
+            and _clevel_session_live(role, active_sid)
+        ):
+            sid = active_sid
     if not sid:
         raise ValueError(f"no active {role} session on this host")
-    if not _SAFE_TOKEN_RE.fullmatch(str(sid)):
-        raise ValueError(f"unsafe to_session {_show(sid)}")
     from_role, from_sid = _letter_sender(letter)
     # A letter in a box nobody reads is lost while the hub says delivered.
     # runners/mac_agent.do_relay refuses the same way.

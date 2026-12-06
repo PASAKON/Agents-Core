@@ -1,6 +1,7 @@
-"""Best-effort routing for CEO answers whose requester could not be woken."""
+"""Best-effort routing for CEO card results whose local requester could not be woken."""
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,11 @@ DONE_DIR = Path(__file__).resolve().parent.parent / "state" / "card-fallback"
 # An answer older than this is history, not news: forwarding it makes a live room
 # redo month-old work (4 Dec: four 9 Nov MYPASAKON answers replayed into the Mac room).
 MAX_AGE = timedelta(hours=48)
+
+_CARD_ID_RE = re.compile(
+    r"\b(?:Q(?:G)?-\d{8}-\d{4}-[0-9a-f]{4}|RUN-[A-Za-z0-9][A-Za-z0-9-]{3,63})\b"
+)
+_BOX_HEX8_RE = re.compile(r"(?:^|-)(?:agy-)?([0-9a-f]{8})$")
 
 
 def _stale(letter: dict, now: datetime | None = None) -> bool:
@@ -52,24 +58,109 @@ def _lane(rec: dict) -> str | None:
                  if value in c_level_roles()), None)
 
 
-def deliver(box: str, letters: list[dict]) -> list[dict]:
-    """Keep originals unread; forward full answers and report each route's result.
+def _resolve_agy_target(box: str, requester: dict, rec: dict) -> tuple[str | None, str]:
+    """Resolve `(target_box_or_uuid, host)` for an AGY room across `mac`/`contabo`/`winbox`."""
+    conv_id = (
+        requester.get("agy_conversation_id")
+        or rec.get("agy_conversation_id")
+        or requester.get("conversation_id")
+        or rec.get("conversation_id")
+    )
+    if conv_id:
+        host = str(requester.get("host") or rec.get("host") or "mac").lower()
+        if host not in {"mac", "winbox", "contabo"}:
+            host = "mac"
+        return str(conv_id), host
 
-    Console letters may omit requester metadata, in which case read the card
-    from the hub. Forwarded letters use a distinct sender to prevent recursion.
-    Failure of one route must not prevent the other from receiving the answer.
-    """
+    rooms = send_to_agy.list_conversations(hosts=("mac",)).get("conversations", [])
+    for room in rooms:
+        if room.get("box") == box:
+            rhost = str(room.get("host") or "mac").lower()
+            return str(room["box"]), (rhost if rhost in {"mac", "winbox", "contabo"} else "mac")
+
+    # Match `<role>-agy-<8hex>` or `project_head-<8hex>` against live unparked Mac AGY UUID prefix
+    m = _BOX_HEX8_RE.search(box or "")
+    if m:
+        hex8 = m.group(1).lower()
+        for room in rooms:
+            if room.get("parked"):
+                continue
+            cid = str(room.get("conversation_id") or room.get("uuid") or "").lower()
+            if cid.startswith(hex8):
+                rhost = str(room.get("host") or "mac").lower()
+                return str(room.get("box") or cid), (rhost if rhost in {"mac", "winbox", "contabo"} else "mac")
+
+    return None, "mac"
+
+
+def _answer_summary(card_id: str, letter: dict, rec: dict, *, max_note: int = 200) -> str:
+    """Compact single-line summary of a Q- or RUN- card outcome (never raw JSON)."""
+    ans = rec.get("answer") if isinstance(rec.get("answer"), dict) else (
+        letter.get("answer") if isinstance(letter.get("answer"), dict) else {}
+    )
+    if ans:
+        label = " ".join(str(ans.get("label") or "").split())
+        choice = ans.get("choice")
+        note = " ".join(str(ans.get("text") or "").split())
+        if note and len(note) > max_note:
+            note = note[: max_note - 1] + "…"
+        head = f"choice={choice} ({label})" if (choice is not None and label) else (
+            label or (f"choice={choice}" if choice is not None else "comment")
+        )
+        return f"{head} — {note}" if note else head
+
+    status = " ".join(str(rec.get("status") or letter.get("status") or "completed").split())
+    exit_code = rec.get("exit_code") if "exit_code" in rec else letter.get("exit_code")
+    if exit_code is not None:
+        return f"{status} (exit={exit_code})"
+    body_line = " ".join(str(letter.get("body") or "").split())
+    if body_line:
+        return body_line[:max_note]
+    return status
+
+
+def _format_agy_message(card_id: str, box: str, letter: dict, rec: dict) -> str:
+    """Full human-readable card result delivered directly to the target AGY room."""
+    ans = rec.get("answer") if isinstance(rec.get("answer"), dict) else (
+        letter.get("answer") if isinstance(letter.get("answer"), dict) else {}
+    )
+    lines = [f"[RUN-INBOX CARD RESULT] {card_id} (requester `{box}`)"]
+    status = str(rec.get("status") or letter.get("status") or "").strip()
+    if status:
+        lines.append(f"Status: {status}")
+    if ans:
+        if ans.get("choice") is not None or ans.get("label"):
+            lines.append(f"Choice: {ans.get('choice')} — {ans.get('label') or ''}".rstrip(" —"))
+        if ans.get("text"):
+            lines.append(f"CEO Notes: {ans['text']}")
+    else:
+        if "exit_code" in rec or "exit_code" in letter:
+            ec = rec.get("exit_code") if "exit_code" in rec else letter.get("exit_code")
+            lines.append(f"Exit code: {ec}")
+        out = str(rec.get("stdout") or letter.get("stdout") or letter.get("body") or "").strip()
+        if out:
+            lines.append(f"Output:\n{out[:2000]}")
+    return "\n".join(lines)
+
+
+def _format_lane_one_liner(card_id: str, box: str, letter: dict, rec: dict, room_status: str) -> str:
+    """Single-line C-level fallback summary: card id + answer label + room delivery status."""
+    summary = _answer_summary(card_id, letter, rec, max_note=200)
+    line = f"[CARD-FALLBACK] {card_id} (requester {box}) | answer: {summary} | room_delivered: {room_status}"
+    return " ".join(line.splitlines())
+
+
+def deliver(box: str, letters: list[dict]) -> list[dict]:
+    """Route card results directly to remote AGY rooms first; escalate a 1-line summary to C-level only if unreachable."""
     from tools import mail_wake
 
     results = []
     for letter in letters:
         if letter.get("from", {}).get("role") != "run-inbox":
             continue
-        match = re.search(r"\bQ(?:G)?-\d{8}-\d{4}-[0-9a-f]{4}\b",
-                          str(letter.get("card_id") or letter.get("id") or ""))
+        match = _CARD_ID_RE.search(str(letter.get("card_id") or letter.get("id") or ""))
         if not match:
-            match = re.search(r"\bQ(?:G)?-\d{8}-\d{4}-[0-9a-f]{4}\b",
-                              str(letter.get("body") or ""))
+            match = _CARD_ID_RE.search(str(letter.get("body") or ""))
         if not match:
             continue
         card_id = match.group()
@@ -87,32 +178,45 @@ def deliver(box: str, letters: list[dict]) -> list[dict]:
             except Exception as exc:
                 results.append({"card_id": card_id, "route": "metadata", "error": str(exc)})
         lane = _lane(rec)
-        message = (f"CEO card answer for unreachable requester {box}: {card_id}\n"
-                   + json.dumps({"letter": letter, "card": rec}, ensure_ascii=False))
-        if lane in c_level_roles():
+
+        # 1. Primary cross-host path: deliver straight to the AGY room first (`agentapi` <0.2s).
+        agy_woke = False
+        room_status = "no (no matching AGY room)"
+        try:
+            target, host = _resolve_agy_target(box, requester, rec)
+            if target:
+                agy_msg = _format_agy_message(card_id, box, letter, rec)
+                agy_res = send_to_agy.send(target, agy_msg, from_box="run-inbox-hub", host=host)
+                results.append({"card_id": card_id, "route": "agy", "result": agy_res})
+                if isinstance(agy_res, dict):
+                    agy_woke = agy_res.get("woke") is True or (
+                        agy_res.get("ok") is True and "woke" not in agy_res
+                    )
+                    via = agy_res.get("method") or agy_res.get("status") or "ok"
+                    if agy_woke:
+                        room_status = f"yes ({target} on {host}, woke=True · {via})"
+                        if agy_res.get("woke") is True:
+                            r_part, sep, s_part = box.partition("-")
+                            if sep and r_part and s_part:
+                                with contextlib.suppress(Exception):
+                                    mailbox.drain(r_part, s_part)
+                    else:
+                        why = agy_res.get("error") or agy_res.get("status") or "room_idle"
+                        room_status = f"queued_unconfirmed ({target} on {host}: {why})"
+        except Exception as exc:
+            room_status = f"no (error: {type(exc).__name__})"
+            results.append({"card_id": card_id, "route": "agy", "error": str(exc)})
+
+        # 2. Escalate to C-level Claude ONLY when the AGY room could not be woken directly.
+        if not agy_woke and lane in c_level_roles():
             try:
                 sid = agent_transport._active_session_id(lane)
-                target = f"{lane}-{sid}" if sid else None
-                if target and target != box:
-                    mailbox.send(lane, sid, message, "card-fallback", "hub")
+                target_lane = f"{lane}-{sid}" if sid else None
+                if target_lane and target_lane != box:
+                    one_line = _format_lane_one_liner(card_id, box, letter, rec, room_status)
+                    mailbox.send(lane, sid, one_line, "card-fallback", "hub")
                     results.append({"card_id": card_id, "route": "lane",
-                                    **mail_wake.wake(target)})
+                                    **mail_wake.wake(target_lane)})
             except Exception as exc:
                 results.append({"card_id": card_id, "route": "lane", "error": str(exc)})
-        try:
-            conv_id = (requester.get("agy_conversation_id") or rec.get("agy_conversation_id")
-                       or requester.get("conversation_id") or rec.get("conversation_id"))
-            target = conv_id
-            if not target:
-                rooms = send_to_agy.list_conversations(hosts=("mac",))
-                target = next((room["box"] for room in rooms.get("conversations", [])
-                               if room.get("box") == box), None)
-            if target:
-                host = requester.get("host") if conv_id else "mac"
-                if host not in {"mac", "winbox", "contabo"}:
-                    host = "mac"
-                result = send_to_agy.send(target, message, from_box="run-inbox-hub", host=host)
-                results.append({"card_id": card_id, "route": "agy", "result": result})
-        except Exception as exc:
-            results.append({"card_id": card_id, "route": "agy", "error": str(exc)})
     return results
