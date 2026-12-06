@@ -1494,7 +1494,19 @@ def _agy_record(box: str, sid: str) -> dict:
     with text of its choosing. A parked record (a live Claude pane took the box
     over) counts as none, exactly as `mail_wake.handle_agy` reads it."""
     from tools import agy_card_run, mail_wake
-    rec = agy_card_run.load_session(box, sessions_dir=mail_wake._agy_sessions_dir())
+    sdir = mail_wake._agy_sessions_dir()
+    rec = agy_card_run.load_session(box, sessions_dir=sdir)
+    if rec is None and AGY_SID_RE.fullmatch(sid) and sdir.is_dir() and not sdir.is_symlink():
+        # Allow addressing an already opted-in unparked conversation via `<role>-agy-<8hex>`
+        # even if its registration file was saved under `project_head-<name>.json` (or vice versa).
+        prefix8 = sid[len("agy-"):].lower()
+        for sf in sorted(sdir.glob("*.json")):
+            if sf.is_symlink():
+                continue
+            cand = agy_card_run.load_session(sf.stem, sessions_dir=sdir)
+            if cand and str(cand.get("conversation_id") or "").lower().startswith(prefix8):
+                rec = cand
+                break
     if rec is None:
         raise ValueError(
             f"no registered, unparked AGY session {box} on this host: register it here "

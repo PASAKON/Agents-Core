@@ -1366,6 +1366,62 @@ def _resume_registered_agy(letter: dict, rec: dict) -> dict[str, Any]:
         is_app = ((app_store / "brain" / conv_id).exists()
                   or (app_store / "conversations" / f"{conv_id}.pb").exists())
         surface = "App" if is_app else "CLI"
+
+    # Primary instant path for Desktop App conversations: deliver straight into the running
+    # Antigravity Hub via `language_server agentapi send-message` over localhost HTTP!
+    # Works even inside sshd (`SSH_CONNECTION`) with zero Keychain prompt, zero zombie CLI
+    # processes, and triggers the open Desktop App window immediately in <0.1s.
+    if surface == "App":
+        live_ls = str(rec.get("ls_address") or "").strip()
+        live_csrf = str(rec.get("csrf_token") or "").strip()
+        if not (live_ls and live_csrf and agy_card_run._is_ls_address_listening(live_ls)):
+            hub = agy_card_run.discover_live_app_hub()
+            if hub:
+                live_ls = str(hub["ls_address"])
+                live_csrf = str(hub["csrf_token"])
+            else:
+                live_ls, live_csrf = "", ""
+        if live_ls and live_csrf:
+            drained = mailbox._drain_envelope(role, sid, None)
+            api_prompt = (
+                agy_card_run.format_wake_prompt(box, drained)
+                if drained
+                else format_send_prompt(
+                    box=box,
+                    from_box=f"{letter['from_role']}-{letter['from_session']}",
+                    message=letter["body"],
+                    from_host=letter.get("from_host") or "unknown",
+                    target_host="mac",
+                )
+            )
+            api_res = agy_card_run._call_agentapi_send_message(
+                api_prompt,
+                conversation_id=conv_id,
+                ls_address=live_ls,
+                csrf_token=live_csrf,
+                agentapi_exe=rec.get("agentapi_exe"),
+                project_id=rec.get("project_id"),
+                app_data_dir=rec.get("app_data_dir") or str(Path.home() / ".gemini" / "antigravity"),
+                title=f"Message from {letter['from_role']}-{letter['from_session']}",
+                timeout_s=20,
+            )
+            if api_res.get("ok"):
+                rec["ls_address"] = live_ls
+                rec["csrf_token"] = live_csrf
+                rec["last_wake_at"] = _now_iso()
+                rec["last_wake_ok"] = True
+                rec["last_wake_method"] = "agentapi"
+                rec["last_response_preview"] = (api_res.get("response") or "")[:500]
+                with contextlib.suppress(OSError):
+                    spath = agy_card_run.session_path(box)
+                    if spath.is_file():
+                        spath.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                return {"woke": True, "method": "agentapi", "ls_address": live_ls}
+            # Restore drained letters before falling through to CLI queue if HTTP call failed
+            if drained:
+                with contextlib.suppress(Exception):
+                    mailbox.send(role, sid, letter["body"], letter["from_role"], letter["from_session"], kind="message")
+
     model = rec.get("model") or agy_card_run.DEFAULT_MODEL
     chain = ph_brain.select_model_chain(model)
     chosen = chain[0] if chain else model

@@ -42,6 +42,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -548,6 +549,80 @@ def format_wake_prompt(box: str, letters: list[dict[str, Any]]) -> str:
 
 
 DEFAULT_AGENTAPI_EXE_MAC = "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
+DEFAULT_DAEMON_DIR = Path.home() / ".gemini" / "antigravity" / "daemon"
+
+
+def _is_ls_address_listening(ls_address: str, timeout_s: float = 0.25) -> bool:
+    """Return True if `ls_address` (`localhost:<port>` or `127.0.0.1:<port>`) accepts TCP connections."""
+    raw = (ls_address or "").strip()
+    if ":" not in raw:
+        return False
+    host_part, _, port_part = raw.rpartition(":")
+    host = "127.0.0.1" if host_part in ("", "localhost", "127.0.0.1") else host_part
+    try:
+        port = int(port_part)
+    except ValueError:
+        return False
+    if port <= 0 or port > 65535:
+        return False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout_s)
+            return sock.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+
+
+def discover_live_app_hub(
+    *,
+    daemon_dir: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Auto-discover the currently running Antigravity Desktop App Hub (`hub_<port>.json`),
+    verifying both PID liveness (`os.kill(pid, 0)`) and TCP port readiness so App restarts
+    never leave `state/agy-sessions/*.json` stranded on dead ports."""
+    env_map = os.environ if env is None else env
+    if daemon_dir is None and "PYTEST_CURRENT_TEST" in env_map and not env_map.get("AGY_DISCOVER_HUB_IN_TEST"):
+        return None
+    ddir = Path(daemon_dir or DEFAULT_DAEMON_DIR)
+    if not ddir.is_dir() or ddir.is_symlink():
+        return None
+    try:
+        hub_files = sorted(ddir.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return None
+
+    for hf in hub_files:
+        if hf.is_symlink():
+            continue
+        try:
+            data = json.loads(hf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid = int(data.get("pid") or 0)
+        http_port = int(data.get("httpPort") or 0)
+        csrf = str(data.get("csrfToken") or "").strip()
+        if pid <= 0 or http_port <= 0 or not csrf:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            pass
+        ls_addr = f"localhost:{http_port}"
+        if not _is_ls_address_listening(ls_addr):
+            continue
+        return {
+            "ls_address": ls_addr,
+            "csrf_token": csrf,
+            "pid": pid,
+            "ls_version": str(data.get("lsVersion") or ""),
+            "app_data_dir": str(ddir.parent),
+        }
+    return None
 
 
 def _call_agentapi_send_message(
@@ -739,39 +814,55 @@ def wake_session(
     prompt = format_wake_prompt(box, letters)
     last_res: dict[str, Any] = {}
 
-    if agy_bin is None and rec.get("ls_address") and rec.get("csrf_token"):
-        api_res = _call_agentapi_send_message(
-            prompt,
-            conversation_id=rec["conversation_id"],
-            ls_address=str(rec["ls_address"]),
-            csrf_token=str(rec["csrf_token"]),
-            agentapi_exe=rec.get("agentapi_exe"),
-            project_id=rec.get("project_id"),
-            app_data_dir=rec.get("app_data_dir"),
-            title=f"CardRun Wake ({box})",
-            timeout_s=min(timeout_s, 30),
-        )
-        last_res = api_res
-        if api_res.get("ok"):
-            rec["last_wake_at"] = _now_iso()
-            rec["last_wake_ok"] = True
-            rec["last_wake_method"] = "agentapi"
-            rec["last_response_preview"] = (api_res.get("response") or "")[:500]
-            try:
-                path = session_path(box, sessions_dir=sessions_dir)
-                path.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            except OSError:
-                pass
-            return {
-                "ok": True,
-                "woke": True,
-                "box": box,
-                "reason": "ok",
-                "method": "agentapi",
-                "model": rec.get("model") or DEFAULT_MODEL,
-                "conversation_id": rec["conversation_id"],
-                "response": api_res.get("response") or "",
-            }
+    if agy_bin is None:
+        candidate_endpoints: list[tuple[str, str]] = []
+        if rec.get("ls_address") and rec.get("csrf_token"):
+            candidate_endpoints.append((str(rec["ls_address"]), str(rec["csrf_token"])))
+        live_hub = discover_live_app_hub()
+        if live_hub:
+            hub_pair = (str(live_hub["ls_address"]), str(live_hub["csrf_token"]))
+            if hub_pair not in candidate_endpoints:
+                # Prefer the verified live Hub first if the saved port is dead!
+                if candidate_endpoints and not _is_ls_address_listening(candidate_endpoints[0][0]):
+                    candidate_endpoints.insert(0, hub_pair)
+                else:
+                    candidate_endpoints.append(hub_pair)
+
+        for cand_ls, cand_csrf in candidate_endpoints:
+            api_res = _call_agentapi_send_message(
+                prompt,
+                conversation_id=rec["conversation_id"],
+                ls_address=cand_ls,
+                csrf_token=cand_csrf,
+                agentapi_exe=rec.get("agentapi_exe"),
+                project_id=rec.get("project_id"),
+                app_data_dir=rec.get("app_data_dir"),
+                title=f"CardRun Wake ({box})",
+                timeout_s=min(timeout_s, 30),
+            )
+            last_res = api_res
+            if api_res.get("ok"):
+                rec["ls_address"] = cand_ls
+                rec["csrf_token"] = cand_csrf
+                rec["last_wake_at"] = _now_iso()
+                rec["last_wake_ok"] = True
+                rec["last_wake_method"] = "agentapi"
+                rec["last_response_preview"] = (api_res.get("response") or "")[:500]
+                try:
+                    path = session_path(box, sessions_dir=sessions_dir)
+                    path.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                except OSError:
+                    pass
+                return {
+                    "ok": True,
+                    "woke": True,
+                    "box": box,
+                    "reason": "ok",
+                    "method": "agentapi",
+                    "model": rec.get("model") or DEFAULT_MODEL,
+                    "conversation_id": rec["conversation_id"],
+                    "response": api_res.get("response") or "",
+                }
 
     models = ph_brain.select_model_chain(
         rec.get("model") or DEFAULT_MODEL,
