@@ -177,9 +177,12 @@ CEO, 30 Oct 17:42 TH, on Q-20261030-1035-e686: "เรื่อง sessionsave �
 - A session that its lane C-level tells to save or close does so with the skill. If a step is refused, the session
   stops and sends one `blocker` letter. Nobody retries the step by another route.
 
-## Messaging another session (CEO 2026-10-13, every C-level, every machine)
+## Messaging another session (CEO 2026-10-13 & 2026-12-06, every C-level and PH, every machine)
 
-Before any `SendMessage` or `send_to_cxo`, run `bash scripts/live-sessions.sh` (one call, every host, under 1k tokens) and send only to a name it prints, verbatim — never to a name from memory or an old ListAgents list; "N agents are named X" → re-send with the `[ref]` the error marks active. Design + rollout: `docs/ops/live-sessions.md`.
+- **Claude C-level / PH sessions (`SendMessage` or `send_to_cxo`):** Before sending, run `bash scripts/live-sessions.sh` (one call, every host, under 1k tokens) and send only to a name it prints, verbatim — never to a name from memory or an old ListAgents list; "N agents are named X" → re-send with the `[ref]` the error marks active. Design + rollout: `docs/ops/live-sessions.md`.
+- **Antigravity (AGY) rooms on Mac / Contabo / Winbox (e.g. BlackLiquidity `project_head-bl-autoqueue` / `1ec08f78`, MYPASAKON `5e00df47`, Jade Tally `f22cf62a`):** `live-sessions.sh` hides AGY rows by default (`ORG_LIVE_SESSIONS_AGY=0`), and `SendMessage`/`send_to_cxo` cannot wake AGY rooms. Always discover and wake AGY rooms via `tools/send_to_agy.py` (skill `CXO_Protocol_AGYMessaging`):
+  1. List AGY rooms: `bash scripts/hub/org-python.sh tools/send_to_agy.py list --host mac` (or `ORG_LIVE_SESSIONS_AGY=1 bash scripts/live-sessions.sh`).
+  2. Send & wake immediately (`<0.2s` via `agentapi`): `bash scripts/hub/org-python.sh tools/send_to_agy.py send <box|uuid> "<message>" --from <role>-<sid> --host mac` — verify `[woke=True · agentapi]` on stdout. Never spawn raw `agy -p` over SSH against an open Desktop App room, and never ask the CEO to relay messages by hand.
 
 ## Contabo — one tmux server holds every session
 

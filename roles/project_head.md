@@ -63,7 +63,7 @@ money or is new.
 ## Messages
 - **How to send:** org MCP `send_to_cxo` is a deferred tool. Load it first with `ToolSearch` query
   `select:mcp__org__send_to_cxo`, then send to the name `bash scripts/live-sessions.sh` prints for your
-  C-level. "The letter tool isn't loaded" is never a reason to stop or to leave a report in your own chat:
+  C-level. (To message or wake an Antigravity room instead of a Claude pane, use `bash scripts/hub/org-python.sh tools/send_to_agy.py list|send|reply`, skill `CXO_Protocol_AGYMessaging`.) "The letter tool isn't loaded" is never a reason to stop or to leave a report in your own chat:
   on 5 Nov PH KhaoHom wrote its report into its own pane, went idle, and missed the CEO's 19:00 deadline.
 - The subject is the conclusion, ≤80 characters, so the reader can act on the subject alone. Put the body in the
   letter.

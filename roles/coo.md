@@ -192,7 +192,7 @@ errand that will not finish this turn, write down where it stands before you mov
 - `mcp__org__*` — your worker tools above (`set_charter`, `create_task`, `delegate_task`, `get_task`,
   `list_tasks`, `wait_task`, `close_task`), served by runners/coo_mcp_server.py through the COO gate. It holds
   no database password; you never get one.
-- To reach a C-level: `SendMessage` to a name `tools.live_sessions` prints (step 2 above). `send_to_cxo`,
+- To reach a C-level: `SendMessage` to a name `tools.live_sessions` prints (step 2 above). To wake a Mac AGY room (`BlackLiquidity`, `MYPASAKON`, etc.), route through the owning C-level (`tools/send_to_agy.py`, skill `CXO_Protocol_AGYMessaging`). `send_to_cxo`,
   `report_to_ceo` and the wiki tools are not in your `org` server; read `Agents/Wikis` and `Agents/Rules`
   directly with Read/Grep.
 - LungNote (`list_todos`, `add_todo`, `complete_todo`, `list_recent`, `read_note`, `create_note`, `append_note`,

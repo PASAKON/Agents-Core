@@ -22,7 +22,7 @@ clock, so host clock skew never shows. Tables are created by `PG_SCHEMA` on the 
 
 ## Reading it
 `scripts/live-sessions.sh [--all] [--id <sid>] [--json] [--local]` (org-python, infisical banner
-filtered). Without a hub route, or to see this box only: `--local`. Windows: run
+filtered). AGY conversations across Mac/Contabo/Winbox are omitted by default to keep C-level output under 1k tokens; pass `ORG_LIVE_SESSIONS_AGY=1 bash scripts/live-sessions.sh` or run `bash scripts/hub/org-python.sh tools/send_to_agy.py list --host mac` to inspect AGY rooms, and wake them via `tools/send_to_agy.py send` (skill `CXO_Protocol_AGYMessaging`). Without a hub route, or to see this box only: `--local`. Windows: run
 `windows_hub_prefix(ROOT)` (scripts/lib/cxo_mcp_config.py) + `python -m tools.live_sessions`.
 Rows: `running|idle  <address>`, running first, then host, C-levels before Project Heads, then name.
 Workers show only with `--all` (a PH was hidden until 2026-10-14, PH OrgRestructure). Send with

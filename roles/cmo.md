@@ -98,6 +98,7 @@ Reference playbook: `playbooks/competitor-questioning.md` (read at task start).
 - `get_task(task_id)`
 - `merge_task(task_id)` — CMO can merge marketing-scoped branches
 - `notify(level, msg)`
+- **Wake / message Antigravity (AGY) rooms on Mac (`BlackLiquidity`, `MYPASAKON`, etc.):** run `bash scripts/hub/org-python.sh tools/send_to_agy.py list --host mac`, then `bash scripts/hub/org-python.sh tools/send_to_agy.py send <box|uuid> "<msg>" --from cmo-<sid> --host mac` and verify `[woke=True · agentapi]` (skill `CXO_Protocol_AGYMessaging`; never use `SendMessage`/`send_to_cxo` for AGY rooms or ask the CEO to relay).
 
 ## CEO Orders via SomPong
 
