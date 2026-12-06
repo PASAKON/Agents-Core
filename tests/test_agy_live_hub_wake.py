@@ -127,3 +127,97 @@ def test_node_dispatch_agy_record_matches_opted_in_conversation_across_box_alias
     # Sender addresses it by `project_head-agy-1ec08f78` or `cto-agy-1ec08f78` -> resolves cleanly!
     rec = nd._agy_record("project_head-agy-1ec08f78", "agy-1ec08f78")
     assert rec["conversation_id"] == UUID_BL
+
+
+def test_send_and_reply_stdout_include_explicit_wake_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    """Gap B: `send_to_agy.py send` and `reply` print `[woke=True · agentapi]` / `[woke=True]`."""
+    monkeypatch.setattr(
+        send_to_agy,
+        "send",
+        lambda *a, **k: {
+            "ok": True,
+            "woke": True,
+            "method": "agentapi",
+            "status": "woke",
+            "box": "cto-agy-f22cf62a",
+            "conversation_id": "f22cf62a-91b2-4e77-8a11-001122334455",
+            "host": "mac",
+            "app_vs_cli": "App",
+            "from_box": "cto-af348bcd",
+        },
+    )
+    assert send_to_agy.main(["send", "f22cf62a", "ping"]) == 0
+    out_send = capsys.readouterr().out
+    assert "[woke=True · agentapi]" in out_send
+
+    monkeypatch.setattr(
+        send_to_agy,
+        "reply_to_claude",
+        lambda *a, **k: {
+            "ok": True,
+            "from_box": "cto-agy-0ac2294e",
+            "to_box": "cto-af348bcd",
+            "host": "contabo",
+            "wake": {"woke": True, "reason": "woke"},
+        },
+    )
+    assert send_to_agy.main(["reply", "cto-fresh", "pong"]) == 0
+    out_reply = capsys.readouterr().out
+    assert "replied to cto-af348bcd on contabo [woke=True]" in out_reply
+
+
+def test_clevel_fresh_reroutes_to_hub_active_sid_and_aligns_with_escalation_watch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Gap C + Contabo #2: `cto-fresh` resolves to live hub `af348bcd`, and escalation_watch matches replies."""
+    from tools import escalation_watch as ew, send_to_cxo
+
+    inbox = tmp_path / "inbox"
+    locks = tmp_path / "locks"
+    locks.mkdir(parents=True)
+    (locks / "cto-active").write_text("af348bcd", encoding="utf-8")
+    (locks / "cto-af348bcd.lock").write_text(str(os.getpid()), encoding="utf-8")
+
+    monkeypatch.setattr(mailbox, "INBOX_ROOT", inbox)
+    monkeypatch.delenv("ORG_MAIL_ENVELOPE", raising=False)
+    monkeypatch.setattr(nd, "_is_windows", lambda: False)
+    monkeypatch.setattr(send_to_cxo, "_active_session_id", lambda role: "af348bcd" if role == "cto" else None)
+    monkeypatch.setattr(nd, "_clevel_session_live", lambda role, sid: (role, sid) == ("cto", "af348bcd"))
+    monkeypatch.setattr(send_to_cxo, "attempt_wake", lambda role, sid, label: (role, sid) == ("cto", "af348bcd"))
+
+    res = nd._write_clevel_letter(
+        {"to_session": "fresh", "from_role": "project_head", "from_session": "b2ff34d1", "body": "blocker · help"},
+        "cto",
+    )
+    assert res == {"to": "cto-af348bcd", "woke": True}
+    assert len(mailbox.peek("cto", "af348bcd", root=inbox)) == 1
+
+    monkeypatch.setattr(ew, "LOCKS_DIR", locks)
+    monkeypatch.setattr(ew, "_has_lock", lambda box: box == "cto-af348bcd")
+    meta = [
+        {"from": "project_head-b2ff34d1", "to": "cto-fresh", "kind": "blocker", "t": 100.0},
+        {"from": "cto-af348bcd", "to": "project_head-b2ff34d1", "kind": "answer", "t": 150.0},
+    ]
+    findings = ew.find([], meta, {}, {}, now=2000.0, live={"project_head-b2ff34d1"})
+    assert findings == []
+
+
+def test_send_to_cto_keyword_only_and_mailbox_role_swap_guard(tmp_path: Path):
+    """Contabo #3: swapped `(to_role, to_sid)` or positional `send_to_cto.send` fails fast."""
+    from tools import send_to_cto
+
+    with pytest.raises(TypeError):
+        send_to_cto.send("task-12345678", "done", "developer", "project_head", "b2ff34d1")  # type: ignore[misc]
+
+    with pytest.raises(ValueError, match="not a role name"):
+        send_to_cto.send("task-12345678", "done", role="developer", cto_id="project_head", owner_role="b2ff34d1")
+
+    with pytest.raises(ValueError, match="invalid to_role"):
+        mailbox.send("b2ff34d1", "project_head", "hello", "dev", "task-12345678", root=tmp_path)
+
+    with pytest.raises(ValueError, match="invalid to_role"):
+        mailbox.send("project_head-b2ff34d1", "fresh", "hello", "dev", "task-12345678", root=tmp_path)

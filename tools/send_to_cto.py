@@ -171,40 +171,26 @@ def _envelope_kw(subject: str | None, kind: str | None, prio: str | None) -> dic
     return {"subject": subject, "kind": kind, "prio": prio}
 
 
-def send(from_id: str, message: str, role: str | None = None,
-         cto_id: str | None = None, owner_role: str = "cto", *,
+_ROLE_NAME_RE = re.compile(r"[a-z][a-z_]*")
+
+
+def send(from_id: str, message: str, *, role: str | None = None,
+         cto_id: str | None = None, owner_role: str = "cto",
          subject: str | None = None, kind: str | None = None,
          prio: str | None = None, wake: bool = True) -> bool:
     """Queue `message` into the owning C-level's mailbox, then attempt a
     wake. Returns `True` once the letter is queued.
 
-    `role` is the DEV's role key (e.g. `web_designer`); its display label
-    (e.g. `Web Designer`) names the sender in the wake marker. Falls back
-    to `Dev` when role is missing or unknown.
-
-    `wake=False` queues the letter without sending any pane keys.
-
-    `cto_id` + `owner_role`: retain a live owner; a fresh or gone C-level
-    owner resolves to the role's live active pointer or tmux session. If none
-    is live, queue to the recorded mailbox and print that fact. A known
-    owner always queues; this call either returns `True` or raises
-    whatever `lib.mailbox.send()` raises (disk full, permission denied --
-    no silent partial failure).
-
-    `cto_id=None` (ownerless task): unchanged from before this task -- the
-    message is dropped to `state/orphan-dev-replies-unowned.log` and
-    `False` is returned, no broadcast, unless `SEND_TO_CTO_BROADCAST=1` is
-    set, in which case it queues+wakes every live C-level session instead
-    of the old broadcast-by-typing.
-
-    `subject` / `kind` / `prio`: envelope mail only (ORG_MAIL_ENVELOPE on);
-    stored on the letter, and the letter's prio drives the debounced wake
-    (`_wake`): an ask or blocker with no prio is urgent, as it is stored
-    (`mailbox.letter_prio`). Off, they are ignored, except that a fyi or
-    report letter (the `kind`, else the body's first word, as in
-    `report · normal · …`) never wakes a C-level box, flag on or off: it waits
-    for the session's next prompt (`mailbox.quiet_for`).
+    `role`, `cto_id`, and `owner_role` are keyword-only so callers can never
+    accidentally swap `(cto_id, owner_role)` with `(to_role, to_sid)`.
     """
+    bad = [f"{n}={v!r}" for n, v in (("owner_role", owner_role), ("role", role))
+           if v and not _ROLE_NAME_RE.fullmatch(v)]
+    if bad:
+        raise ValueError(
+            f"refused: {', '.join(bad)} is not a role name (lowercase, no '-' or id). "
+            f"Pass keyword args owner_role='<role>', cto_id='<sid>'."
+        )
     label = display_for(role) if role else "Dev"
     from_role = role or "dev"
     wake_label = f"{label} {from_id}"

@@ -338,11 +338,14 @@ def find(sessions, meta, questions, hosts, now: float, *, panes=capture,
               and _BOX_RE.fullmatch(m["to"]) and not m["to"].startswith("project_head-")]:
         if now - b["t"] < BLOCKER_S or (live is not None and b["from"] not in live):
             continue
-        if any(m["from"] == b["to"] and m["to"] == b["from"] and m["t"] >= b["t"] for m in meta):
+        holders = {b["to"]}
+        if (lb := live_box(b["to"])):
+            holders.add(lb)
+        if any(m["from"] in holders and m["to"] == b["from"] and m["t"] >= b["t"] for m in meta):
             continue
         if questions is None:
             card = "Run Inbox unreadable: card unknown"
-        elif any(t >= b["t"] for t in questions.get(b["to"], [])):
+        elif any(t >= b["t"] for h in holders for t in questions.get(h, [])):
             continue
         else:
             card = "no question card since"
