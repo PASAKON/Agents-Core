@@ -229,31 +229,38 @@ class WakeHeld(RuntimeError):
 _WAKE_CAPTURE_TIMEOUT_S = 5
 
 
+_STACKED_WAKE_MARKERS_RE = re.compile(r"(?:\[Newmessagefrom[^\[\]]{1,80}\])+")
+
+
+def _only_wake_markers(shown: str | None) -> bool:
+    """True when `shown` consists solely of one or more unsubmitted `[New message from ...]`
+    wake markers (e.g. when two concurrent wakes both typed before either pressed Enter)."""
+    return bool(shown and _STACKED_WAKE_MARKERS_RE.fullmatch(shown))
+
+
 def _why_not_type(screen: str) -> str | None:
     """None when the wake may type: no choice prompt is up and the whole input
-    box is empty. A busy pane (a turn running) passes: typed text queues as a
-    mid-turn message."""
+    box is empty (or holds only stranded wake markers). A busy pane passes."""
     if pane_waiting(screen):
         return "choice prompt on screen"
-    if typed_text(screen) is None:
+    shown = typed_text(screen)
+    if shown is None:
         return "no input box on screen"
-    if not box_empty(screen):
+    if not box_empty(screen) and not _only_wake_markers(shown):
         return "draft in the input box"
     return None
 
 
 def _why_not_enter(screen: str, typed: str) -> str | None:
     """None when Enter may be pressed: no choice prompt is up and the input box
-    holds nothing but (the start of) what this wake typed, or nothing at all
-    (the first Enter already submitted it; the rescue Enter then lands on an
-    empty box). Anything else in the box is somebody's keys, which Enter would
-    submit."""
+    holds nothing but (the start of) what this wake typed, stacked wake markers,
+    or nothing at all. Anything else in the box is somebody's keys."""
     if pane_waiting(screen):
         return "choice prompt on screen"
     shown = typed_text(screen)
     if shown is None:
         return "no input box on screen"
-    if not box_empty(screen) and not _squash(typed).startswith(shown):
+    if not box_empty(screen) and not _squash(typed).startswith(shown) and not _only_wake_markers(shown):
         return "draft in the input box"
     return None
 
