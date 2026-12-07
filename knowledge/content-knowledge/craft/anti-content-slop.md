@@ -1,7 +1,7 @@
 # Anti-content-slop rules
 
-Concrete, checkable rules for MoonieX content work. Every rule traces to a
-real incident or a documented brand decision — no abstract theory.
+Concrete, checkable rules for MoonieX content work across all channels and products. Every rule traces to a
+real incident or a documented brand decision — no abstract theory. Org-wide binding rules and the bilingual brand matrix live in `.claude/skills/ALL_Rules_HumanVoice/SKILL.md` and `.claude/skills/CMO_Standard_HumanVoice_BrandMatrix/SKILL.md`.
 
 ## P0 — Auto-reject (must fix before shipping)
 
@@ -13,10 +13,9 @@ real incident or a documented brand decision — no abstract theory.
    *Incident: 2026-05 auto-generated rebate posts read like SaaS landing
    pages; user trust dropped.*
 
-2. **Em-dash in Thai copy** — Thai text uses no em-dash (—). Use period
-   or middle-dot (·) instead. English-only sections may use em-dash
-   sparingly (max 1 per 200 words).
-   *Checkable: `grep '—' <file>` on Thai-language files.*
+2. **Em-dash and non-keyboard glyphs in public copy** — Neither Thai nor English public social copy uses em-dash (`—`), guillemets (`« »`), middle-dot (`·`), single-char ellipsis (`…`), or curly quotes (`“ ”`). In Thai, use a space or a line break (never a sentence-ending period); in English, use a comma, period, or colon. Enforced mechanically by `scripts/check-post-text.sh` (`--mode social` default; `--mode formal` for contracts/quotations).
+   `[SUPERSEDED 2026-12-07]` "Use period or middle-dot (·) instead. English-only sections may use em-dash sparingly (max 1 per 200 words)." — `·` is banned by `check-post-text.sh` in social posts, Thai statements do not end with `.`, and `—` is banned across both TH and EN public copy (CEO rulings 2026-09-17, 2026-10-26, 2026-12-07).
+   *Checkable: `bash scripts/check-post-text.sh <file>`.*
 
 3. **Percentage-based rebate claim** — MoonieX rebates are stated as
    $/lot (XM $15/lot, Exness $8/lot). Never convert to a percentage.
@@ -25,8 +24,8 @@ real incident or a documented brand decision — no abstract theory.
    crackdown).*
 
 4. **Crude Thai pronouns** — มึง, กู, มั้ย (as มึง+อะ) in any published
-   copy. Casual register is fine (ครับ, ค่ะ, นะ, เนอะ); crude is not.
-   *Checkable: `grep -E 'มึง|กู' <file>`.*
+   social caption, chatbot reply, MYPASAKON script, MoonieX post, or product copy. Casual register is fine (ครับ, ค่ะ, นะ, เนอะ); crude is not. *(Sole channel exception: spoken avatar audio lines inside `BLACK LIQUIDITY` video scripts only — never in BL captions or bots; see `ALL_Rules_HumanVoice` rule 2.)*
+   *Checkable: `grep -E 'มึง|กู' <file>` on all non-BL-spoken files.*
 
 ## P1 — Should fix
 

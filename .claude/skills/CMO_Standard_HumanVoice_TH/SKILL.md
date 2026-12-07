@@ -5,7 +5,10 @@ description: "STANDARD — Final pass on Thai text we publish for outsiders (cap
 owner: CMO
 created_by: agent
 author: {role: cmo, date: "2026-10-13"}
-audience: [cmo, content_strategist, script_writer, browser_operator]
+improved_by:
+  - {role: cmo, date: "2026-12-07", what: "Link org-wide binding rules (ALL_Rules_HumanVoice) and bilingual/formal/cross-brand matrix (CMO_Standard_HumanVoice_BrandMatrix); promote soft Thai AI-phrase lints into check-post-text.sh"}
+aka: []
+audience: [all]
 ---
 
 # What human-sounding Thai looks like when we publish it
@@ -26,9 +29,8 @@ lines that must never be touched. It is a **last pass on final text**, never a d
 - **A writing sample beats this list.** If the page or the CEO already has real posts in the voice, match them
   (Mimi: the posts live in the `mimi-*` caption and comment files under `docs/scripts/`; the CEO: `docs/promo/REPLY-VOICE.md` and `Wikis/voice-samples/`).
   When a rule below fights the sample, the sample wins and you say so in one line.
-- Humanizer is not vendored into Agents-Core yet (the CTO's job, COO briefs it). Until then read the copy at
-  `/opt/MoonieXHQ/Projects/MoonieX/SomPong/.claude/skills/humanizer/SKILL.md`, in its **embedded mode**: final text only,
-  no commentary, no "audit" section in the output.
+- Humanizer lives in `.claude/skills/humanizer/SKILL.md` (run in **embedded mode**: final text only, no commentary, no "audit" section in the output). Org-wide binding rules (including `--mode social` vs `--mode formal` and retroactive enforcement across every project and product) live in `ALL_Rules_HumanVoice`, and the cross-brand TH/EN matrix lives in `CMO_Standard_HumanVoice_BrandMatrix`.
+  `[SUPERSEDED 2026-12-07]` "Humanizer is not vendored into Agents-Core yet ... read `/opt/MoonieXHQ/Projects/MoonieX/SomPong/.claude/skills/humanizer/SKILL.md`" — vendored directly at `.claude/skills/humanizer/SKILL.md`.
 
 ## The pass (4 steps, in this order)
 
@@ -144,5 +146,6 @@ the text goes out unchanged and you say "no change" (a pass that rewrites everyt
 
 ## Field notes
 - 2026-10-13 [MISSING] §the pass, field test 1 (3 unpublished Mimi drafts, before vs after in the examples above): (a) the Thai tell phrases "ไม่ใช่แค่ / ในยุคที่ / มาดูกัน / สรุปง่ายๆ / ที่สำคัญคือ / อย่างไรก็ตาม / นอกจากนี้" have 0 hits in every `mimi-*` caption and comment file and in `docs/promo`, so tells 5 to 10 are CONSTRUCTED only; the real faults in our Mimi text were banned characters (`check-post-text.sh` fails 17 of 24 caption/comment files, 15 still fail after this pass: the Tue and Wed captions carry "—", every caption carries "·"; those posts are published or scheduled and were NOT edited), a repeated first-comment template, one run-on comment, and three invitations in the Mon caption; (b) the pass fixed the two reels captions and the EP6 first comment (gate clean, facts and disclosure lines identical); (c) a multi-line comment was NOT used because Enter sends in the Facebook comment box and Shift+Enter through `tools/fb_cdp_do.py` is untested; (d) the planned run on the next live recap comment is still to do. · evidence: this commit, `bash scripts/check-post-text.sh` over `docs/scripts/mimi-*` · status: pending
-- 2026-10-26 [MISSING] §checks — the CEO's aim is that people understand, not that text passes as human ("ไม่ใช่ว่าคุณต้องปลอมเป็นมนุษย์ แต่ อยากให้ มนุษย์ด้วยกันอ่านแล้ว เข้าใจ"). Research found no Thai "sounds human" checker on GitHub (PyThaiNLP and TLTK do Thai only as tokenisers and a school-text difficulty level) and no evidence that AI-text detectors work on Thai or on short text: never a gate. Candidates for this skill: soft Thai phrase warnings (นอกจากนี้, ยิ่งไปกว่านั้น, ปฏิเสธไม่ได้ว่า, ในยุคปัจจุบัน, เป็นกุญแจสำคัญ, หวังว่าจะเป็นประโยชน์), the frame "ไม่ใช่แค่ ... แต่", and a fresh-reader test (another session restates the text in one line; a mismatch means rewrite). External claims are R (search summaries, pages not opened); pilot on 10 past posts before any becomes a rule. WRITING-RULES rule 3 already moved off "typos are fine" · evidence: task-aeb9af11, Agents/Wikis research/2026-10-26-human-writing-checkers-th.md, CEO chat 2026-10-26 17:49 TH · status: pending
-- 2026-10-26 [MISSING] §checks — `de-ai-ify`'s 0-10 human score and its Flesch targets are English-based and unsourced: never use them on Thai text or as a gate. The Thai checks are this skill's tells plus `scripts/check-post-text.sh` · evidence: task-aeb9af11 REPORT Skill learning line 4 · status: pending
+- 2026-10-26 [MISSING] §checks — the CEO's aim is that people understand, not that text passes as human ("ไม่ใช่ว่าคุณต้องปลอมเป็นมนุษย์ แต่ อยากให้ มนุษย์ด้วยกันอ่านแล้ว เข้าใจ"). Research found no Thai "sounds human" checker on GitHub (PyThaiNLP and TLTK do Thai only as tokenisers and a school-text difficulty level) and no evidence that AI-text detectors work on Thai or on short text: never a gate. Candidates for this skill: soft Thai phrase warnings (นอกจากนี้, ยิ่งไปกว่านั้น, ปฏิเสธไม่ได้ว่า, ในยุคปัจจุบัน, เป็นกุญแจสำคัญ, หวังว่าจะเป็นประโยชน์), the frame "ไม่ใช่แค่ ... แต่", and a fresh-reader test (another session restates the text in one line; a mismatch means rewrite). External claims are R (search summaries, pages not opened); pilot on 10 past posts before any becomes a rule. WRITING-RULES rule 3 already moved off "typos are fine" · evidence: task-aeb9af11, Agents/Wikis research/2026-10-26-human-writing-checkers-th.md, CEO chat 2026-10-26 17:49 TH → promoted to soft warnings in `scripts/check-post-text.sh` and `CMO_Standard_HumanVoice_BrandMatrix` §2 on CEO order 2026-12-07 · status: promoted
+- 2026-10-26 [MISSING] §checks — `de-ai-ify`'s 0-10 human score and its Flesch targets are English-based and unsourced: never use them on Thai text or as a gate. The Thai checks are this skill's tells plus `scripts/check-post-text.sh` · evidence: task-aeb9af11 REPORT Skill learning line 4 → `ALL_Rules_HumanVoice` rule 1 · status: promoted
+- 2026-12-07 [MISSING] §The spec 1 — retroactive scan cleaned all 15 remaining `docs/scripts/mimi-*` and 7 `banchi/ep*/taachang` caption/comment files so 100% of `docs/scripts/*caption*.txt` and `*comment*.txt` pass `scripts/check-post-text.sh` · evidence: CEO ruling 2026-12-07 ("เริ่มบังคับใช้ ทุกช่องย้อนหลัง และต่อจากนี้เป็นต้นไป") · status: promoted

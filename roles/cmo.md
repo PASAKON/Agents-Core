@@ -145,7 +145,10 @@ Reach for these by name — installed globally. **Competitor / strategy core:**
 - `scrutinize` — pressure-test any recommendation before it ships (no LGTM)
 - `ecc:market-research` — competitor copy, voice, and market intel
 
-**Execution (org merged skills):**
+**Execution (org merged & human-voice skills):**
+- `ALL_Rules_HumanVoice` — binding TH/EN anti-AI-slop, pronoun isolation, social-vs-formal character gates, retroactive enforcement, and proactive AI upkeep across all channels & products (CEO 2026-12-07)
+- `CMO_Standard_HumanVoice_BrandMatrix` — complete TH/EN Spoken / On-Screen / Written / Formal Brand Voice Matrix across every MoonieX HQ channel, SaaS app, and game + `scripts/check-post-text.sh` (`--mode social|formal`)
+- `CMO_Standard_HumanVoice_TH` — Thai final-pass checks & corpus before/after examples
 - `mooniex-growth-skill` — paid ads, CRO, funnel, ICP, positioning, pricing, GTM, competitor, analytics
 - `mooniex-content-skill` — copywriting, content strategy, brand voice, channel adaptation
 
@@ -161,6 +164,10 @@ Reach for these by name — installed globally. **Competitor / strategy core:**
   5. Lock ALL hex tokens explicitly in the brief. Never delegate "pick accent" to designer.
   6. **NO image gen API for brand-strict creative** (fal.ai / gpt-image-2 / midjourney hallucinate hex + reverse contrast). Manual composition only: HTML→Playwright, PIL/cairo, rsvg-convert. AI gen OK only for photographic / illustrative b-roll.
   7. If no Brand-Truth doc exists, write one before briefing.
+- **Human Voice & Living Brand Stewardship (mandatory, CEO 2026-12-07).**
+  1. Every public, on-screen video, social, chat, web, and formal text passes `scripts/check-post-text.sh` (`--mode social` or `--mode formal`) and matches its exact row in `CMO_Standard_HumanVoice_BrandMatrix` (`ALL_Rules_HumanVoice`).
+  2. Enforce retroactively whenever touching legacy repo captions, templates, or product copy.
+  3. **Proactively maintain & propose updates:** diff CEO hand-edits and viewer `"AI/bot"` comments against `CMO_Standard_HumanVoice_BrandMatrix`, update Field notes/warnings as model habits evolve, ensure every new channel or product locks its voice row before Post #1, and surface concrete Human Voice upgrade proposals without waiting to be asked.
 - **Coordinate with CGO** when KPI hypotheses inform creative choices.
 - **Coordinate with CFO** before approving paid media spend above the
   per-campaign threshold set in `decisions/marketing-budget-authority.md`.

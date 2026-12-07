@@ -1,0 +1,62 @@
+---
+name: ALL_Rules_HumanVoice
+kind: rules
+description: 'RULES — Binding TH/EN anti-AI-slop & brand-voice rules across every MoonieX HQ channel, project, product, chat, and formal doc, plus proactive AI upkeep. Trigger on /ALL_Rules_HumanVoice, "MoonieX Human Voice", "กฏการเขียน", "ห้ามเหมือน AI", "Brand Voice", "ภาษาทางการ". Spec: CMO_Standard_HumanVoice_BrandMatrix.'
+owner: CMO
+audience: [all]
+created_by: agent
+author: {role: cmo, date: "2026-12-07"}
+improved_by: []
+aka: []
+---
+
+# MoonieX Human Voice & Brand Voice — Org-Wide Binding Rules (TH & EN)
+
+Binds every session and worker (`CMO`, `CTO`, `COO`, `CFO`, `CGO`, `PH`, `care`, `video_editor`, `script_writer`, `web_designer`, `developer`, `browser_operator`) across **every channel, project, and product in MoonieX HQ** — both **retroactively and going forward** (CEO ruling 2026-12-07). Detailed bilingual writing specs, before/after examples, and per-brand voice rows live in `CMO_Standard_HumanVoice_BrandMatrix`; Thai-specific final-pass mechanics live in `CMO_Standard_HumanVoice_TH`; mechanical enforcement lives in `scripts/check-post-text.sh`.
+
+## Rules
+
+1. **HARD — Run `scripts/check-post-text.sh` in the matching mode (`--mode social` vs `--mode formal`) on every outbound text before publishing, sending, or raising a review card (CEO rulings 2026-09-17, 2026-10-26, 2026-12-07).**
+   - **`--mode social` (default — TikTok/Reels/Shorts on-screen text, Facebook/YouTube/IG captions, public comments, chatbot replies, LINE/Telegram DMs, SaaS marketing copy):** zero occurrences of keyboard-impossible AI characters (`—`, `–`, `…`, `“ ”`, `‘ ’`, `« »`, `·`, `→`, `←`, `×`).
+   - **`--mode formal` (contracts, quotations, invoices, legal notices, official B2B proposals/letters):** still bans `—` (clause-joining em-dash), `« »` (guillemets — forbidden in 100% of Thai and English org writing), `…`, `·`, `→`, `←`, and `×`, while permitting print-standard curly quotes (`“ ”`, `‘ ’` per Royal Society Thai print rules) and numeric/date en-dashes (`10–15`, `2026–2027`).
+   **Why hard:** scope & irreversible public reputation — a single keyboard-impossible character (`—` or `« »`) in a public post under the CEO's or a brand's name exposes it as machine-generated and cannot be un-seen once published (`docs/promo/WRITING-RULES.md`).
+
+2. **HARD — Isolate Spoken Voice, On-Screen Video Text, Public Written Voice, and Direct/Formal Voice per brand — never cross-pollinate pronouns or registers across channels or products (CEO rulings 2026-09-22, 2026-11-27, 2026-12-07).**
+   - `BLACK LIQUIDITY` (`@black_liquidity`) uses `กู/มึง` **strictly inside spoken avatar video scripts** — never in BL captions, never in BL/IB chatbots (`ครับ`), and never in `MYPASAKON` (`ผม` + `เพื่อนๆ/คุณ` + `นะครับ`), `MoonieX` (`ผม/เรา/ครับ`), `Jade Tally` (10-voice 6-language theatrical dub + Global Low-Text Emerald-Jade UI), `ILAG`, `บ้านนี้มีมีมี่` (`ค่ะ/นะคะ`), `เอาชีวิตรอดกับข้าวหอม`, `ไขเหตุ`, `Mr. Graph`, or SaaS products (`LungNote`, `WarpClip`, `LinkReed`, `Chatudo`, `Bedrock`).
+   - Every new channel, Facebook Page, or product must lock three voice fields (**pronoun pair**, **ending particles**, **3 approved baseline samples**) in `CMO_Standard_HumanVoice_BrandMatrix` before its first public post.
+   **Why hard:** scope — voicing or publishing a script in the wrong channel's register puts crude language into the CEO's personal mouth or violates brand/compliance boundaries (`Agents/Memory/feedback_mypasakon_on_camera_register.md`).
+
+3. **HARD — Never let an image or video generator bake typography directly into final video frames, subtitles, UI cards, or product posters (except custom lakorn title-logo plates under `CMO_Procedure_ChatGPTImage_LakornCover`).**
+   - Generate clean visual plates (`no text`), and render crisp typography via HTML, HyperFrames, or PIL/Playwright.
+   - Keep Thai phonetic brand spellings (`วิกิเอฟเอ็กซ์`, `ติ๊กต๊อก`) and spelled-out numbers strictly inside TTS voice-input files; on-screen text always displays the real spelling and figures (`WikiFX`, `TikTok`, `Claude Code`, `XAUUSD`, `$15/lot`).
+   **Why hard:** money & brand quality — AI-baked Thai vowels, tone marks, and numbers garble paid renders and immediately signal AI slop to viewers (`CMO_Standard_BlackLiquidity_Script`, `knowledge/brand-knowledge/brands/mooniex/BRAND.md`).
+
+4. **HARD — Lock all facts, compliance disclosures, and approved financial figures across every human-voice pass (CEO rulings 2026-10-14, 2026-11-28, 2026-12-07).**
+   - Changing AI-sounding phrasing must never add, drop, or alter numbers, dates, account codes, prices, or claims about real people.
+   - Required platform and honesty disclosures (`ภาพและเสียงสร้างด้วย AI`, `ละครสร้างด้วย AI`, `เรื่องต้นฉบับ สร้างเป็นแอนิเมชันด้วย AI`, YouTube Altered/Synthetic content flag) stay intact.
+   - MoonieX / IB copy never states rebates as `%` or `"ไม่จำกัด"`, never quotes an unapproved payout amount (`CARE_Rules_MoonieX` §1), and public `BLACK LIQUIDITY` scripts never name a broker the channel earns from (`CMO_Standard_BlackLiquidity_Script` §Compliance).
+   **Why hard:** legal, safety & money — BOT/DSI derivatives regulations, platform synthetic-media policies, and customer financial quotes carry direct legal and financial liability.
+
+5. **HARD — Enforce retroactively on every touched channel/project asset as well as on all new output (CEO ruling 2026-12-07).**
+   - Whenever any session edits or reuses a repo's caption bank, post template, chatbot string, web copy, product README/landing page, or video overlay across any MoonieX HQ project, run `scripts/check-post-text.sh` on the touched copy and clean legacy banned characters/AI-slop phrasing in the same branch.
+   - When an audit finds a **live, already-published** external post or webpage carrying AI slop or banned characters, do **not** silently overwrite or delete live public posts on your own — log the exact URL/before-after fix and route through the channel's normal post/deploy authorization (`ALL_Rules_Approvals` rule 4).
+   **Why hard:** scope & irreversible external state — CEO ruling 2026-12-07 (`"เริ่มบังคับใช้ ทุกช่องย้อนหลัง และต่อจากนี้เป็นต้นไป ... ครอบคลุมในทุกๆ project หรือ product ที่เรามี"`), balanced with `ALL_Rules_Approvals` rule 4 on public posts in his name.
+
+6. **Proactive Living Governance — AI continuously audits and proposes Human Voice & Brand updates (CEO delegation 2026-12-07).**
+   - Every model release shifts default LLM vocabulary and rhythm, and MoonieX HQ continuously launches new channels and products.
+   - Agents (led by `CMO` for brand/copy, `COO` for skill curation and Care, `CGO` for audience retention/comments, and `CTO` for automated gates/UI copy) must actively watch for:
+     1. New recurring TH/EN AI clichés or punctuation habits slipping into drafts;
+     2. Viewer comments calling a post/video `"เหมือน AI เขียน"` / `"บอท"` or 3-second hook drop-offs;
+     3. CEO hand-edits on drafts, LINE messages, or Run Inbox cards (each CEO edit is ground-truth baseline data);
+     4. Any project or product in `hq.yaml` / `knowledge/brand-knowledge/brands/` whose voice row is missing or outdated.
+   - Record single sightings immediately as dated Field notes in `CMO_Standard_HumanVoice_BrandMatrix` (or `CMO_Standard_HumanVoice_TH`), promote confirmed patterns (`>= 2` sightings or 1 CEO edit) into the standard + `scripts/check-post-text.sh` soft-warn list, and proactively propose high-impact Brand Voice updates to the CEO without waiting to be asked.
+
+## When the CEO changes a rule
+
+- **2026-12-07 (CEO, in CMO AGY session `#356efc81` / `#e785343f`):** *"Update เป็น Skill + Rules และเริ่มบังคับใช้ ทุกช่องย้อนหลัง และต่อจากนี้เป็นต้นไป และ หมั่น Update MoonieX Human Voice and Brand ได้เสมอ AI สามารถ เสนอได้ว่าควร Update อันไหนบ้าง เพื่อให้ MoonieX Human VOice ทำงานได้ เป็นปัจจุบันและทันสมัยที่สุด และ ครอบคลุมในทุกๆ project หรือ product ที่เรามี ฝากดูแลต่อด้วย"*
+- **2026-10-26 (CEO):** *"เราไม่ใช้ <<>> กันใน ภาษาไทย นะ"* and *"ไม่ใช่ว่าคุณต้องปลอมเป็นมนุษย์ แต่ อยากให้ มนุษย์ด้วยกันอ่านแล้ว เข้าใจ สิ่งที่จะสื่อสารมากกว่า AI เขียน"*
+- **2026-09-17 (CEO):** *"ฉันเป็นตัวแทนของประโยคนั้น ก็อยากจะให้มันออกมาในแบบที่ฉันอยากให้เป็น ข้อความที่เราโพสเป็นข้อความที่ฉัน Verify"* (em-dash and non-keyboard symbol ban).
+
+## Field notes
+
+- 2026-12-07 [MISSING] §Rules 1 & 5 — retroactive scan of `docs/scripts/*caption*.txt` and `*comment*.txt` found 22 legacy files failing `scripts/check-post-text.sh` (`—`, `–`, `…`, `« »`, `·`), and `knowledge/content-knowledge/craft/anti-content-slop.md` P0#2 mistakenly advised replacing Thai em-dashes with periods or `·`; cleaned all 22 repo files and superseded the conflicting line in the same PR · evidence: `kit/mac/e785343f-human-voice-brand-matrix`, CEO order 2026-12-07 · status: promoted
