@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-83 org skills by kind — Rules 12 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 11 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
+84 org skills by kind — Rules 12 · Knowledge 19 · Workflow 7 · Procedure 17 · Standard 11 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -69,6 +69,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 |---|---|---|---|
 | `ALL_Procedure_UseALease` | CTO | all | Acquire, check and release an org resource lease. |
 | `CMO_Procedure_BlackLiquidity_Cut` | CMO | cmo, video_editor | Cut a BLACK LIQUIDITY episode — an AI-avatar talking-head video for the channel's TikTok — from a delivered Drive project folder into a… |
+| `CMO_Procedure_BlackLiquidity_HookCover` | CMO | cmo, cto, video_editor, developer | Make a BLACK LIQUIDITY 1080x1920 opening Hook Cover in the Hollywood theatrical movie-poster style (world cityscape, teal-and-gold… |
 | `CMO_Procedure_BlackLiquidity_JevEditor` | CMO | cmo, video_editor, cto | Run Jev (ALL_Knowledge_Jev) per BLACK LIQUIDITY script line for the editorial calls an editor made by eye: beat, plate entry, focus… |
 | `CMO_Procedure_Blender_Previz` | CMO | cmo, cto | Drive Blender (on winbox) from a Claude session to build free camera-previz for AI film scenes — the proven camera rigs (retreat-lead… |
 | `CMO_Procedure_CharacterSheet` | CMO | cmo, worker | Generate a neutral, reusable AI character reference sheet (white-background emotion grid + one full-body panel) for any film/video project… |
