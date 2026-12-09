@@ -31,7 +31,7 @@ Mapped the XM Partner Area report pages read-only for the care agent's A/B rebat
 - Outside git, on winbox `C:\Users\passg\mooniex\Work\MoonieXCare\check-2026-12-03\`: `xm-page-map.md` (copy) and `xm-ina-420794379.md` (test-account values). `/opt/MoonieXHQ/Work/...` and `/home/sompong/private/` do not exist on winbox; copy to Contabo and chmod 0600 there. Windows has no 0600.
 
 ## Commits
-- see `git log` on branch agent/browser_operator-task-f7d2815a (one commit: xm: page map + replay script)
+- 82cb833e — xm: page map + read-only account rebate replay script
 
 ## Issues / Blockers
 - Not answered: what TH hour a day's auto-rebate appears; how a non-MNVIP30 account looks; whether an account with trades after the add date shows a non-zero rebate. All need a second account (outside the one-account brief) — COO/CEO to decide.
