@@ -31,6 +31,16 @@ into a relay Chrome was refused by the auto-mode classifier as a bypass
 (cto-3156a56c, 2026-09-27). Those go through `ALL_Protocol_RunInbox`
 (`--expects-input`); on the Mac or winbox before its P2, its §Hosts route.
 
+## HARD rule — click first; a relay only for a password, OTP or QR (CEO 2026-12-10, via COO)
+
+The CEO is tired of relays that only needed a click. When a Browser Home whose profile keeps the password shows its
+login page (XM Partner `winbox:9286`, LINE on winbox), the session clicks the site's Login / LINE Login button itself:
+`python scripts/browser/relogin_click.py xm|line [--port N]` on that host (never types, reads or prints a credential).
+1. Exit 0: signed in. Carry on; no request, no card.
+2. Cannot run it from where you are: ONE Run card (`ask_run`, `--host contabo`, line runs the script over `ssh winbox`).
+3. Exit 3, or a real password / OTP / QR / captcha screen: only then open a relay-login request (below).
+LINE logins stay on winbox only.
+
 ## HARD rule — reuse the signed-in browser; never ask for a new login while one exists (CEO 2026-11-26)
 
 CEO, 26 Nov 2026 (O-20261126-1955-9b90): "ใช้เป็นมาตรฐานสำหรับทุก การใช้งาน Relay ใช้งาน ใน Broser ที่มีการ Login
