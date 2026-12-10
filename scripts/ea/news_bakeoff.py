@@ -65,8 +65,10 @@ def launch():
     """Card entry: re-run this file as --worker under the ClaudeFlow Infisical env, in the background."""
     import subprocess
     cap = sys.argv[sys.argv.index("--max-usd") + 1]
+    # Which Infisical project holds OPENROUTER_API_KEY at its root (PLAN.md row 2: ClaudeFlow = Option).
+    project = sys.argv[sys.argv.index("--project") + 1] if "--project" in sys.argv else "MoonieX-Option"
     core = "/opt/MoonieXHQ/Agents/Core"
-    cmd = ["bash", core + "/scripts/hub/org-python.sh", core + "/tools/infisical_setup.py", "run", "MoonieX-ClaudeFlow",
+    cmd = ["bash", core + "/scripts/hub/org-python.sh", core + "/tools/infisical_setup.py", "run", project,
            "prod", "--", core + "/.venv/bin/python", "-I", os.path.abspath(__file__), "--worker", "--max-usd", cap]
     subprocess.Popen(cmd, stdout=open(HERE + "/run.log", "w"), stderr=subprocess.STDOUT, start_new_session=True, cwd=HERE)
     time.sleep(25)
