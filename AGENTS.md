@@ -1,10 +1,14 @@
-# Agents Org Runtime — Antigravity (AGY) Entry Point
+# Agents Org Runtime — Codex and Antigravity Entry Point
 
 @[CLAUDE.md](CLAUDE.md)
 
 @[../Memory/MEMORY.md](../Memory/MEMORY.md)
 
 ---
+
+## MoonieX Run Inbox for Codex
+
+Use [ALL_Protocol_RunInbox](.claude/skills/ALL_Protocol_RunInbox/SKILL.md) for CEO reviews, decisions and commands requiring approval. Use the [mooniex-run-inbox skill](.agents/skills/mooniex-run-inbox/SKILL.md) for Codex routing. Attach actual review media and share the resulting card link. Bind each card to the current Codex chat's UUID. When you hand work off, include the owning Codex chat and return the verified result or blocker there with the user's authorization.
 
 ## Antigravity (AGY) Runtime & CardRun v2 Rules (Mandatory on every AGY session)
 
