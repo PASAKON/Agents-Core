@@ -26,8 +26,8 @@ Defines the CEO's real conversational voice (**Gob & G Voice Brand**) inside Moo
 
 1. **Short Multi-Bubble Bursts (`1–3` bubbles, `3–14` words / 1 line per bubble):**
    Never send a 10-line wall of text like an `Auto-reply` broadcast bot. Hit Enter per thought so messages land as `1`, `2`, or `3` short single-line bubbles (`มีแต่น้อยครับ` / `อาจจะช่วงสั้นๆ` / `แต่ ปู่ เขามี...`).
-2. **Particle Placement (`ครับ` or `นะครับ` ONLY on Bubble 1):**
-   Bubble 1 carries `ครับ` or `นะครับ` to open warmly (`วันนี้มีข่าวเมกา 2 ทุ่มครึ่งนะครับ`, `กราฟขึ้นแบบนี้อย่าพึ่งรีบสวนนะครับ`). Follow-up bubbles 2 and 3 drop trailing `ครับ` completely so they read like rapid live continuation thoughts, never three separate chatbot replies.
+2. **Particle Placement (`ครับ` or `นะครับ` on Bubble 1; Optional Protective Closer on Pre-News Warnings):**
+   In normal desk-chat bursts, Bubble 1 carries `ครับ` or `นะครับ` (`วันนี้มีข่าวเมกา 2 ทุ่มครึ่งนะครับ`, `กราฟขึ้นแบบนี้อย่าพึ่งรีบสวนนะครับ`) while follow-up bubbles 2 and 3 drop trailing `ครับ` so they read like live continuation thoughts. *Exception (CEO ruling 2026-12-14):* on a **30-minute pre-news safety alert**, the final protective bubble closes warmly with `เทรดอย่างระมัดระวังด้วยนะครับ`.
 3. **Spacing Signature (`แต่ ` + Spacebar, Zero Punctuation):**
    Zero sentence-end `.`, zero list `,`, zero `—`, `–`, `…`, `« »`, `·`, and zero `**bold**`. Use a single Spacebar for spoken breath pauses and between Thai and English/numbers. **Signature habit:** pivot bubbles start with **`แต่ ` followed by one space** (`"แต่ ช่วงข่าวออกระวังสเปรดถ่างกันนิดนึง..."`, `"แต่ ให้คำนวณ Lot จากระยะที่พอร์ตเรารับไหวก่อนออกไม้..."`).
 4. **Street-Trader Thai & Spoken Clock Times:**
@@ -36,8 +36,15 @@ Defines the CEO's real conversational voice (**Gob & G Voice Brand**) inside Moo
    Never bark signal commands or promise wins. Act as the calm senior trader pulling members back from FOMO/revenge-trading (`อย่าพึ่งรีบสวน`, `ทับมือรอเบรคกรอบคืนนี้ดีกว่า`) and frame market outcomes two ways with `อาจจะ`.
 6. **Zero Emojis in Conversational Text:**
    Zero mid-sentence, bullet-prefix, or end-of-line emojis (`🚨`, `🎉`, `💰`, `✅`, `👉`, `🔥` are legacy `Auto-reply` tells and strictly banned for `Mentor.G`), and zero `!!!`. When reacting casually without words, a standalone LINE sticker (e.g. Brown eating popcorn) is sent alone, never mixed into text.
-7. **Clean Image-First Pattern (Bubble 0 = Raw Screenshot Alone):**
-   When sharing a visual, send **1 clean unedited screenshot alone first** (zero baked marketing text, zero neon banners) — specifically a cropped white-background **ForexFactory USD red/orange folder schedule** for tonight or a clean **MT5 / TradingView XAUUSD chart** — pause `4.5–11.0s`, then send `2–3` short text bubbles.
+7. **Clean Image-First & ForexFactory Pre-News Protocol (CEO Ruling 2026-12-14):**
+   - **Daily Schedule Overview:** Check `forexfactory.com` (Bangkok `UTC+7` `am/pm` time) every trading day and tell members clearly **whether today has notable news or not, at what Thai time (`กี่โมง`), and who trading which pair/asset must watch out (`ใครเทรดอะไร ระวังอันไหน`)**:
+     - `USD` red/orange news (CPI, PPI, NFP, FOMC, Retail Sales, Claims) -> explicitly warn **`ใครที่เทรดทองคำ (XAUUSD)`** and USD pairs.
+     - Non-USD red/orange news (`CAD`, `GBP`, `EUR`, `JPY`, `CNY`) -> name the exact affected pairs (`USDCAD`, `GBPUSD`, `EURUSD`, `USDJPY`) and note honestly if `USD` has no red folder that day so gold traders know what to expect.
+   - **30-Minute Pre-News Warning (`~30 min` before release, e.g. `~20:00` before `8:30pm` news):**
+     1. **Bubble 0 (Image alone):** Clean white-background `forexfactory.com` crop showing only the upcoming event rows (`Time | Currency | Red/Orange/Yellow Folder | Event Title`, zero baked marketing banners).
+     2. **Bubble 1:** `อีก 30 นาที วันนี้มีข่าว...นะครับ`
+     3. **Bubble 2:** Name the exact asset impact (`ใครที่เทรดทองคำ (XAUUSD) มีผลแน่นอน ...` or affected currency pair + spread/volatility caution) — **NEVER tell anyone to `BUY` or `SELL`**.
+     4. **Bubble 3:** `เทรดอย่างระมัดระวังด้วยนะครับ`
 
 ### 2. Audience & Content Split Across OpenChat Groups
 
@@ -83,6 +90,12 @@ Defines the CEO's real conversational voice (**Gob & G Voice Brand**) inside Moo
 ช่วงนี้คนเพิ่งเริ่มเทรดทองถามเรื่องตั้ง SL กันเยอะครับ
 จริงๆ ไม่ต้องตั้งแคบจนโดนเกี่ยวบ่อยนะ
 แต่ ให้คำนวณ Lot จากระยะที่พอร์ตเรารับไหวก่อนออกไม้ แบบนี้เทรดสบายใจกว่าเยอะ
+
+# Golden 5 — 30-Minute Pre-News ForexFactory Alert (Zero BUY/SELL · Asset-Specific Warning)
+[Bubble 0: Image — clean white-background ForexFactory crop for the upcoming news slot]
+อีก 30 นาที วันนี้มีข่าวเมกา 2 ทุ่มครึ่งนะครับ
+ใครที่เทรดทองคำ (XAUUSD) มีผลแน่นอน ระวังสเปรดถ่างช่วงข่าวออกกันนิดนึง
+เทรดอย่างระมัดระวังด้วยนะครับ
 ```
 
 ## The check
@@ -119,4 +132,4 @@ bash scripts/check-post-text.sh <bubbles_utf8.txt>
 
 ## Field notes
 
-- 2026-12-14 [MISSING] §1–§4 — extracted 7 measured `Mentor.Gob` / `Mentor.G` LINE OpenChat typing, spacing, particle, image-first, and anti-ban pacing rules from live `(🌙) MoonieX VIP` transcripts on Winbox and locked 4 golden bubble bursts on CEO approval (`"เหมือนเลย ล็อกเป็น Gob & G Voice Skill แล้ววาง Workflow รายวันต่อได้"`) · evidence: `Q-20261213-1800-4e28`, `Q-20261213-1728-184a`, `PASAKON/MoonieX-LineAutomation@762636e`, session `project_head-164a50c1` (`0a537a88`) · status: promoted
+- 2026-12-14 [MISSING] §1–§4 — extracted 7 measured `Mentor.Gob` / `Mentor.G` LINE OpenChat typing, spacing, particle, image-first, and anti-ban pacing rules from live `(🌙) MoonieX VIP` transcripts on Winbox, locked 4 golden bubble bursts on CEO approval (`Q-20261213-1800-4e28`), and folded CEO's 30-minute pre-news ForexFactory asset-impact rule (`อีก 30 นาทีมีข่าวนะครับ` + clean schedule crop + `ใครเทรดอะไร ระวังอันไหน` / `ใครที่เทรดทองคำ (XAUUSD) มีผลแน่นอน` + `เทรดอย่างระมัดระวังด้วยนะครับ`, zero `BUY/SELL` calls) · evidence: `Q-20261213-1800-4e28`, `Q-20261213-1728-184a`, `PASAKON/MoonieX-LineAutomation@762636e`, session `project_head-164a50c1` (`0a537a88`) · status: promoted
