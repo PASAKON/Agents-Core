@@ -33,7 +33,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 |---|---|---|---|
 | `ALL_Knowledge_Jev` | CTO | all | How to get the most out of Jev for the least money — the decisions it fits, the choice/score/noul question types, the cost formula… |
 | `ALL_Knowledge_RunnerPicks` | CTO | all | Which runner:model:effort to send each job kind to (code, fix, review, research, docs, decision …), read from reviewers' verdicts on real… |
-| `BROWSER_OPERATOR_Knowledge_XmPartners` | COO | cxo, worker | How to navigate the XM Partner Area (mypartners.xm.com) on winbox port 9224 in read-only mode: entry URLs, hash routes, exact CSS… |
+| `BROWSER_OPERATOR_Knowledge_XmPartners` | COO | cxo, worker | How to navigate the XM Partner Area (mypartners.xm.com) on winbox port 9286 (Browser Home xm-partners) in read-only mode: entry URLs, hash… |
 | `CMO_Knowledge_CinematicPrompts` | CMO | cmo, cto, script_writer, prompt_engineer, browser_operator | Pick ready cinematic video prompts: job -> style -> model -> prompt across 66 verified entries with free weekly source updates. |
 | `CMO_Knowledge_Cinematography_ShortMovie` | CMO | cmo, cto, cxo, script_writer, browser_operator | Sourced cinematography for an AI SHORT MOVIE: lighting setups, contrast, colour temperature, shot sizes, angles, camera movement, lens and… |
 | `CMO_Knowledge_Film_Production` | CMO | cmo, cto, cxo, script_writer | Running a multi-shot AI film on any engine so it stays one film: story gate, CAST.md, reference plates, what to re-shoot after a change… |

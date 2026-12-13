@@ -1,13 +1,14 @@
 ---
 name: CMO_Standard_JadeTally_ChannelDNA
 kind: standard
-description: 'STANDARD — Global Low-Text Emerald-Jade UI/UX, Chinese-first floating brush nameplates, English-primary emerald time-jump screens, full-frame prologue/recap borders, 6-language covers (with A/B test), 6-language Viral-Hook Topics, 10-voice cast dubbing, and zero-drift 24fps assembly for Jade Tally (@JadeTally). Trigger on /CMO_Standard_JadeTally_ChannelDNA, "ธีมช่อง Jade Tally", "กรอบ UIUX Jade Tally", "ป้ายชื่อตัวละคร Jade Tally", "ปกคลิป Jade Tally", "ตั้งชื่อคลิป Jade Tally", "Topic Jade Tally", "พากย์แยกเสียง Jade Tally".'
+description: 'STANDARD — Global Low-Text Emerald-Jade UI/UX, Chinese-first floating brush nameplates, English-primary emerald time-jump screens, full-frame prologue/recap borders, 6-language covers (full S1 Thai scale + Global Low-Text), 6-language Viral-Hook Topics, 10-voice cast dubbing, and 100% native 1.0x zero-slow/zero-freeze 24fps assembly (<=1s trim) for Jade Tally (@JadeTally). Trigger on /CMO_Standard_JadeTally_ChannelDNA, "ธีมช่อง Jade Tally", "กรอบ UIUX Jade Tally", "ป้ายชื่อตัวละคร Jade Tally", "ปกคลิป Jade Tally", "ตั้งชื่อคลิป Jade Tally", "Topic Jade Tally", "พากย์แยกเสียง Jade Tally".'
 owner: CMO
 audience: [cmo, cto, project_head, video_editor, script_writer, developer]
 created_by: agent
 author: {role: project_head, date: "2026-12-06"}
 improved_by:
   - {role: project_head, date: "2026-12-06", what: "§2.5 rotating endscreen backgrounds (Q-20261109-0459-262f), §3 6-language Cover + A/B test + Viral-Hook Topic matrix, §4 10-voice 6-language cast dubbing (Q-20261128-1754-bb24), zero-drift 24fps tpad+trim formula, and YouTube Studio publish checklist (F_JwTxYMXZA)"}
+  - {role: project_head, date: "2026-12-13", what: "§4.2 [SUPERSEDED 2026-12-13] replaced tpad/slow-stretch with 100% native 1.0x animation continuity formula (Video >= Voice, 0 slow/fast-forward/freeze, <=1.0s head/tail trim, post-voice 1.0x visual follow-through); §3.1 recorded measured 6-day S2 EP01 A/B tie (#1 Full-Scale S1 Big Thai 74px/84px 35.8% = #1 Global Low-Text 35.8% > iQIYI Poster 28.5%)"}
 aka: []
 ---
 
@@ -23,7 +24,8 @@ Defines the unified **Global Low-Text Imperial Emerald-Jade & Burnished Gold** v
   1. Any channel UI element uses **blue/navy** (`#1E2D52`, `#1D54C4`) instead of the **Jade Tally Emerald-Green & Imperial Gold palette**;
   2. Any video overlay or nameplate is Thai-centric or cluttered with long role sentences instead of **Global Low-Text**;
   3. `EP01` lacks the **Full-Frame `16:9` Jade-Gold Prologue Border (`[3B]`)** or `EP02+` lacks the **Rounded `16:9` Jade Memory Window (`[4B]`)**;
-  4. Any episode is missing **any of the 6 localized Covers (`TH, VI, EN, ZH-TW, ZH-CN, ES`)** or **any of the 6 Viral Story-Hook `Topics` (`Titles`)**, or uses a flat series-name-only title with no dramatic story hook (`CMO_Rules_JadeTally_Production` rule 5).
+  4. Any episode is missing **any of the 6 localized Covers (`TH, VI, EN, ZH-TW, ZH-CN, ES`)** or **any of the 6 Viral Story-Hook `Topics` (`Titles`)**, or uses a flat series-name-only title with no dramatic story hook (`CMO_Rules_JadeTally_Production` rule 5);
+  5. Any video beat uses **fast-forwarding (`กอ`), slow-motion stretching (`Slow` / `setpts != 1.0`), or end-frame freezing (`หยุดช่วงท้าย` / `tpad=stop_mode=clone`)**, or trims more than `1.0s` (`24` frames) off a rendered clip (`CMO_Rules_JadeTally_Production` rule 8).
 
 ## The spec
 
@@ -69,9 +71,9 @@ Binding release gate lives in `CMO_Rules_JadeTally_Production` rule 5; this sect
        - `ZH-TW`: `[JT] 多語配音 · 國語原聲` + Traditional subtitle
        - `ZH-CN`: `[JT] 多语配音 · 国语原声` + Simplified subtitle
        - `ES`: `[JT] MULTI-AUDIO · ESPAÑOL` + Spanish series subtitle (`LA ODISEA CELESTIAL`)
-   - **Primary `TH` Slot Thumbnail A/B Testing (`Test & Compare`):**
-     - On `EP01` of a new series (or whenever testing cover evolution, e.g. `F_JwTxYMXZA`), run YouTube's native **3-Way `Test & Compare`** on the primary `TH` slot comparing: **(A)** Global Low-Text Chinese-Calligraphy Cover (`cover_EN.jpg`), **(B)** Series-1 High-Drama Thai Hook Cover (`พากย์ไทย` emerald ribbon + `EP.<NN>` + circular zoom inset + `4–6` word shock hook in gold/white), and **(C)** `@iQIYIAnimeThailand` Clean Poster Cover (`cover_TH.jpg`).
-     - Once YouTube declares a Watch-Time Share winner on `EP01`, lock the winning layout as the primary `TH` cover template for `EP02+` of that series while keeping localized covers on all 5 foreign `/translations` rows.
+   - **Primary `TH` Slot Full-Scale Typography & Measured A/B Benchmark (`F_JwTxYMXZA`, `2026-12-07..13`):**
+     - On `S2 EP01` (`1,400+` views, 6-day YouTube `Test & Compare` completed `2026-12-10`), **Full-Scale Series-1 Big Thai Hook (`35.8%` Watch-Time Share)** and **Global Low-Text (`35.8%` Watch-Time Share)** tied for **`#1`**, outperforming `@iQIYIAnimeThailand` Poster (`28.5%`) by `+7.3 pp`.
+     - Whenever rendering the Series-1 Big Thai Hook cover (`TH` primary / 2-way tiebreaker), lock typography & badges 1:1 to Series 1 (`EP06`/`EPFULL`): `74px` white Line 1 + `84px` `#FFC400` gold Line 2 (`Kanit Black`, `15px/16px` `#050807` stroke), `41px` `พากย์ไทย` crimson ribbon, `37px` top emerald pill, `96×96px` `JT` logo + `28px` `EP.<NN>` pill, `238×238px` circular zoom inset, and `11px` `#00E085` emerald rim — while serving localized Global Low-Text covers across all 5 foreign `/translations` rows (`EN, VI, ZH-TW, ZH-CN, ES`).
 
 2. **6-Language Viral Story-Hook `Topic` (`Title`) Formula (Preserving Series 1's Proven CTR Engine):**
    - **Core principle:** In-video visuals stay **Global Low-Text**, while YouTube `Titles` (`Topics`) do the heavy storytelling click-work per language! Because YouTube automatically serves localized `/translations` titles to `VI, EN, ZH-TW, ZH-CN, ES` viewers and serves the primary `TH` title to `73.8%` Thai viewers, **every single language row MUST carry a dramatic 1-sentence story hook + dub tag + series/episode identifier** (never a bare series name alone):
@@ -97,11 +99,14 @@ Binding release gate lives in `CMO_Rules_JadeTally_Production` rule 5; this sect
    - Assign distinct persona-matched TTS voices across all 6 languages (`TH, VI, EN, ZH-TW, ZH-CN, ES`) for: **(1) Epic Narrator**, **(2) Male Protagonist** (steady baritone), **(3) Female Lead / Wife** (warm emotional soprano), **(4) Youth / Son**, **(5) Main Villain / Emperor** (resonant bass), **(6) Rival / Sorceress**, **(7) Loyal General**, and **(8–10) Elders / Guards / Messengers**.
    - Render and pad/time-fit every beat (`B01`..`B<N>`) so all 6 language `.m4a` tracks (`AAC 192kbps 48kHz`) have **identical beat boundaries and identical total duration** at `1.0x` natural pacing (`9–11` Thai chars/s), mixed over subtle cinematic donghua BGM (`-22 dB` under speech) and sword/magic SFX.
 
-2. **Exact Frame-Locked `24fps` Beat Assembly Formula (Prevents Cumulative Sync Drift):**
-   - Raw AI clips often differ slightly from `beat_duration` (`e.g. 4.83s vs 5.12s`), which causes severe audio-video desync over a `30-minute` (`43,000+` frame) episode if concatenated naively.
-   - Always compute `target_frames = round(beat_duration_sec * 24)` per beat (adjusting final beat by `±1` frame so `sum(target_frames) == round(master_audio_sec * 24)`) and encode each beat with:
-     `fps=24,scale=1920:1080,tpad=stop_mode=clone:stop_duration=3.0,trim=end_frame={target_frames},setpts=PTS-STARTPTS`
-   - Assert `ffprobe -count_frames` `nb_read_frames == expected_total_frames` (`< 0.02s` drift, `S2 EP01 V6`: `43,595 / 43,595` frames = `0.002s` delta) before muxing.
+2. **100% Native `1.0x` Animation Continuity & Zero-Drift `24fps` Beat Assembly (`CMO_Rules_JadeTally_Production` Rule 8, CEO Rulings `2026-12-13`):**
+   - **`[SUPERSEDED 2026-12-13]`** Former `tpad=stop_mode=clone` / `setpts` stretch formula is retired per CEO ruling (*"คลิปที่ Render ต้องไม่มีการ กอ หรือ Slow หรือ หยุดช่วงท้ายเลย ... Video คลิปต้องยาวเพียงพอ ให้เสียงบรรยาย ได้ ถ้า Video คลิปยาวเกินไป Diff ได้ไม่เกิน 1 วิ เพื่อตัดช่วงท้าย หรือช่วงต้นออกได้ เสียงสามารถ เล่าจบแล้ว ภาพค่อยบรรยาย จนจบได้"*).
+   - **Step A — Size Native `1.0x` Footage to Cover Every Beat (`F_native >= F_beat`, `0 <= Diff <= 24` frames = `1.0s`):**
+     - On MiniMax H3 (`24fps`, `5 + 17k` trained frame grid: `107, 124, 141, 158, 175, 192, 209, 226, 243, 260, 277, 294, 311, 328, 345, 362` frames = `4.46s..15.08s`, grid step `17` frames = `0.708s < 1.0s`), choose `1–3` consecutive camera angles (`Shot 1` primary character action + `Shot 2/3` reverse reaction / wide follow-through in the same scene, passing explicit character + location plates and avoiding loose substring ref matches like `"RAM"` inside `"FRAMING"`) whose native `1.0x` frame sum `F_native` satisfies `0 <= F_native - F_beat <= 24` frames (`<= 1.0s`).
+   - **Step B — Assemble Strictly at `1.0x` (`setpts=PTS-STARTPTS`, Zero `tpad`, Trim `<= 24` Frames):**
+     - Assert `avail_24fps_frames >= target_frames` and `avail_24fps_frames - target_frames <= 24` (`<= 1.0s`) on every clip; encode with pure `1.0x` trim only:
+       `fps=24,scale=1920:1080:flags=lanczos,trim=start_frame={head_trim}:end_frame={head_trim + target_frames},setpts=PTS-STARTPTS,format=yuv420p`
+     - Place each language's `1.0x` voiceover at the beat's exact `start_frame / 24.0` boundary: when a shorter language track finishes speaking early, the continuous `1.0x` 3D animation + BGM/SFX score carries the remaining seconds smoothly until the next beat cut. Assert `ffprobe` `nb_frames == expected_total_frames` (`< 0.02s` drift) before muxing.
 
 3. **YouTube Studio Draft-Completion & Multi-Audio Upload Mechanics (`F_JwTxYMXZA` Verified):**
    - **Complete the 3-step upload wizard first:** A newly uploaded video sits in `ฉบับร่าง` (`Draft`), where `/edit` disables Thumbnail `Test & Compare` (`"ไม่มีสิทธิ์"`) and hides the visibility selector. Always advance through `แก้ไขฉบับร่าง -> ถัดไป ×3 -> บันทึก/เผยแพร่` first.
@@ -113,7 +118,7 @@ Binding release gate lives in `CMO_Rules_JadeTally_Production` rule 5; this sect
 Before publishing any episode — and again **before starting production on the next episode** (`CMO_Rules_JadeTally_Production` rule 5) — verify all 4 gates:
 1. **Zero Blue UI & Zero Rectangular Glow Clipping:** Every UI element is Emerald-Jade & Gold; `Style C` floating brush nameplates feather to `0%` alpha with no visible box edge.
 2. **Language Priority Inside Video:** Character nameplates lead with **Chinese** (`Style C`); green time-jump divider screens lead with **English** (`Style 2B`); `[3B]` (`EP01` Prologue) or `[4B]` (`EP02+` Recap) frames the opening segment cleanly.
-3. **Frame & Audio Lock:** `ffprobe` video `nb_frames` matches all 6 `1.0x` audio tracks (`TH, VI, EN, ZH-TW, ZH-CN, ES`) to within `< 0.02s`.
+3. **100% Native `1.0x` Animation & Audio Lock (`0` Slow, `0` Speed-Up, `0` Tail-Freeze):** Every beat has `F_native >= F_beat` with `<= 1.0s` (`<= 24` frames) head/tail trim, `0` `tpad` freeze frames, `0` `setpts` speed changes, and `ffprobe` video `nb_frames` matches all 6 `1.0x` audio tracks (`TH, VI, EN, ZH-TW, ZH-CN, ES`) to within `< 0.02s`.
 4. **Live 6-Language YouTube Studio `/translations` Readback (`6/6` Complete):** Capture a live screenshot of `/video/<id>/translations` confirming all **6 rows (`TH, VI, EN, ZH-TW, ZH-CN, ES`)** have:
    - Published **Viral-Hook `Topic` (`Title`)** + concise **Description** (`เผยแพร่แล้ว`);
    - Uploaded **Localized `Cover`** (`mqdefault_<lang>.jpg` on all 5 foreign rows + active A/B Test or winning cover on `TH`);
@@ -128,3 +133,5 @@ Before publishing any episode — and again **before starting production on the 
   - Blue UI elements (`#1D54C4`); Thai-heavy opaque nameplate boxes with 10-word Thai role descriptions; bare flat YouTube Title `太陽神殿 · EP01 | THE CELESTIAL ODYSSEY` on the primary `TH` slot with zero story hook; missing foreign covers or `audio: "–"` from clicking publish before `.m4a` upload finishes.
 
 ## Field notes
+
+- `2026-12-13` · `project_head-agy-f22cf62a` (`CnDrama` `S2 EP02`) · **Evidence (§4.2 & §3.1):** Retired `tpad=stop_mode=clone` / `setpts` speed-stretch per CEO ruling (`2026-12-13`, *"คลิปที่ Render ต้องไม่มีการ กอ หรือ Slow หรือ หยุดช่วงท้ายเลย ... Diff ได้ไม่เกิน 1 วิ"*). Also caught a substring trap where `"RAM" in vis_prompt.upper()` matched `"IMAX FRAMING"` on `_P2` cutaways; documented explicit character/location ref pairing + `5 + 17k` H3 native `1.0x` sizing (`max diff 0.686s <= 1.0s`) and `S2 EP01` 6-day A/B test winner (`35.8%` vs `35.8%` vs `28.5%`).
