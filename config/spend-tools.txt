@@ -33,6 +33,12 @@ tools/fal_image.py --max-usd
 # included, would pass --max-usd (or after 2 HTTP 5xx server errors in a row).
 tools/fal_lipsync.py --max-usd
 
+# topaz/upscale/video/generative ($0.26/s Starlight Precise 2.6/HQ/Mini/Sharp, $0.13/s Starlight Fast 2) and
+# topaz/upscale/video/precision ($0.06/s Iris/Proteus/Artemis/Gaia/Rhea, $0.05/s Proteus Natural, $0.03/s Gaia 2):
+# prices each call at its conservative 4K per-second ceiling (doubled for 30.5 < fps <= 60.5; target_fps omitted)
+# from the local MP4/MOV ISO BMFF headers before sending, uploads to fal storage only, and stops before --max-usd.
+tools/fal_upscale.py --max-usd
+
 # PR #476 (CTO review 27 Oct 2026): admits a Colab take only when spent-or-reserved + its max_cu
 # + 0.5 CU fits the cap, and reserves that sum (retries too). The pinned guard runs in its own
 # process group and stops the VM at max_cu (30 s polls). If every Contabo process dies mid-take,
