@@ -6,6 +6,8 @@ owner: CMO
 created_by: agent
 author: {role: cto, date: "2026-10-02"}
 audience: [cmo, cto, video_editor, browser_operator, developer]
+improved_by:
+  - {role: project_head, date: "2026-12-13", what: "Point Step 15 Editor to CMO_Procedure_BlackLiquidity_Cut §5a.3 (Module M12 / tools/bl_evidence_v5.py) and Step 17 Publish to CMO_Procedure_MoonieXPoster_Queue (EP69 V5 approval)"}
 ---
 
 # BLACK LIQUIDITY episode — end to end
@@ -133,7 +135,7 @@ failure by name.
 Gate: exit 0, or the failures are listed for Step 15.
 
 ### Step 15 · Editor [node: editor]
-Do: a `video_editor` works the cut under `CMO_Procedure_BlackLiquidity_Cut`. It fixes what the checker and
+Do: a `video_editor` works the cut under `CMO_Procedure_BlackLiquidity_Cut` (including `§5a.3` Module `M12_hybrid_evidence_motion` and `tools/bl_evidence_v5.py`: frameless transparent logo, `0` repeated footage, `9:16` full-screen phone-zoomed docs with `Range.getClientRects()` per-line DOM highlights interleaved with `16:9` real moving subject videos, and varied human camera modes). It fixes what the checker and
 the CEO's taste flag, re-renders from `compose`, and merges with `tools/bl_merge.py` (KIN-entry grace via
 `--beats`). It reads 8 spread frames and writes `REPORT.md`. The stage is `agent`: a candidate and a scorer
 exist (`tools/bl_scripter.py`, `tools/bl_score.py`), but the candidate failed the checker, so it does not
@@ -147,7 +149,7 @@ A fix sends the run back to `compose` or `editor`, never to an earlier paid stag
 Gate: the CEO's approval, quoted in `STATUS.md`.
 
 ### Step 17 · Publish [node: publish]
-Do: no tool in the repo posts to TikTok. `tools/bl_tiktok_watch.py` only reads, and `tools/bl_tiktok_cta.py`
+Do: deliver the approved cut to `@black_liquidity` TikTok Draft (`SEND_TO_USER_INBOX`) and send the Cover + pure 5-hashtag Description to Telegram via `CMO_Procedure_MoonieXPoster_Queue` (`tools/mooniex_poster.py` / `tools/tiktok_post.py`). `tools/bl_tiktok_watch.py` reads post metrics, and `tools/bl_tiktok_cta.py`
 decides the replies to comments and DMs after the post. The post is made by hand with the cart link, and its URL goes into
 `STATUS.md`. File the final on Drive under `CXO_Rules_GDrive_Filing`. TODO(cmo): who posts and from which
 device and account session.
