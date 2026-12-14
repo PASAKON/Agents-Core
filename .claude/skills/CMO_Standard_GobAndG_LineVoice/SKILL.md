@@ -85,6 +85,9 @@ Defines the CEO's real conversational voice (**Gob & G Voice Brand**) inside Moo
    - **`/แอดมิน` Shortcut Bubble:** Both OpenChat rooms have a pre-configured keyword bot where sending **`/แอดมิน`** alone as its own bubble triggers the clickable `@mooniex` Official Account support card (where Care agent `น้องมูน` awaits). On campaign/promo announcements, close with:
      - Bubble `N-1`: `ใครติดปัญหาไม่ได้รับ Rebate หรือสนใจกิจกรรมแล้วหาปุ่มไม่เจอ แจ้งที่นี่ได้นะครับ`
      - Bubble `N`: `/แอดมิน`
+   - **Direct `@G.` / `@Mentor.G` Tag Auto-Reply (via Quote-Reply):** When a member tags `@G.` or `@Mentor.G` in either room:
+     1. **In-group answerable topic** (general trading mechanics, news time, chart discipline, how a public XM promo works): Quote-Reply directly in-group in `Gob & G Voice` (`1–3` short bubbles, zero `BUY/SELL`, zero `https://`).
+     2. **1-on-1 account/support topic** (missing Rebate, opening an account, verifying MT5 ID, payout/bonus trouble): Quote-Reply briefly (`เดี๋ยวให้ทีมแอดมินช่วยเช็กพอร์ตให้นะครับ กดทักลิงก์ด้านล่างได้เลย`) followed immediately by a standalone **`/แอดมิน`** bubble.
 8. **Native LINE Quote-Reply (`ฟังก์ชัน Reply กล่องข้อความ`) & Pre-Post Community Check-In (CEO Ruling 2026-12-14):**
    - **When to Use LINE Quote-Reply (Right-click target bubble -> `Reply`):**
      1. **Replying to a User's Bubble:** Always use Quote-Reply when answering a specific member's question, `@G.` tag, profit screenshot, or chart setup so they immediately know `Mentor.G` is responding to them.
