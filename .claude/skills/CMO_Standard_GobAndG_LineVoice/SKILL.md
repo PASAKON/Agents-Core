@@ -41,7 +41,9 @@ Defines the CEO's real conversational voice (**Gob & G Voice Brand**) inside Moo
      - `USD` red/orange news (CPI, PPI, NFP, FOMC, Retail Sales, Claims) -> explicitly warn **`ใครที่เทรดทองคำ (XAUUSD)`** and USD pairs.
      - Non-USD red/orange news (`CAD`, `GBP`, `EUR`, `JPY`, `CNY`) -> name the exact affected pairs (`USDCAD`, `GBPUSD`, `EURUSD`, `USDJPY`) and note honestly if `USD` has no red folder that day so gold traders know what to expect.
    - **30-Minute Pre-News Warning (`~30 min` before release, e.g. `~20:00` before `8:30pm` news):**
-     1. **Bubble 0 (Image alone):** Clean white-background `forexfactory.com` crop showing only the upcoming event rows (`Time | Currency | Red/Orange/Yellow Folder | Event Title`, zero baked marketing banners).
+     1. **Bubble 0 (Image alone with DOM-Exact Spotlight Callout Frame):** Clean white-background `forexfactory.com` crop (`Time | Currency | Red/Orange/Yellow Folder | Event Title`, zero baked marketing text) framed with our video-editing spotlight callout geometry (`CMO_Procedure_BlackLiquidity_Cut` §6i & `CMO_Procedure_MYPASAKON_Cut` Archetype 4):
+        - Keep `20–30%` surrounding non-target rows softly dimmed (`~22%` peripheral dim) for schedule context while preserving `100%` crisp white inside the target box.
+        - Measure the exact target glyph bounding box via Chromium DOM `getBoundingClientRect()` (never eyeballed), expand by **equal padding on all 4 sides** (`18–20px` @2x -> `dx = 0.0px, dy = 0.0px`) inside a `>= 32px` CSS outer image matte, and draw the rounded callout keyline **outside** the padding (crimson `#DC2626` around High/Medium red/orange rows; warm amber-gold `#DA8A12` around secondary spoken rows such as `USD FOMC Speaks`) so members immediately see which row `Mentor.G` is discussing.
      2. **Bubble 1:** `อีก 30 นาที วันนี้มีข่าว...นะครับ`
      3. **Bubble 2:** Name the exact asset impact (`ใครที่เทรดทองคำ (XAUUSD) มีผลแน่นอน ...` or affected currency pair + spread/volatility caution) — **NEVER tell anyone to `BUY` or `SELL`**.
      4. **Bubble 3:** `เทรดอย่างระมัดระวังด้วยนะครับ`
