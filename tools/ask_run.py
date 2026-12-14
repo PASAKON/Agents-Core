@@ -1054,6 +1054,8 @@ _MONEY_SHAPES = (
 # and format characters (zero-width, bidi overrides), line / paragraph
 # separators. A newline is the one allowed exception, and only inside `why`.
 _HIDDEN_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
+_AMOUNT_THB_RE = re.compile(r"^(?:0|[1-9]\d{0,6})\.\d{2}\Z")
+PAYOUT_DEFAULT_OPTIONS = ("โอนแล้ว", "ยังไม่โอนตอนนี้")
 
 
 def _ascii_spaces(text: str) -> str:
@@ -1167,7 +1169,115 @@ def build_question(args: argparse.Namespace, env: dict | None = None) -> dict:
             body["pick"] = args.pick
     elif captions or getattr(args, "pick", None) is not None:
         raise Refused("invalid_media: --caption and --pick go with --media")
+    if getattr(args, "payout", None) is not None:
+        body["payout"] = args.payout
     return body
+
+
+def _opt_payout_str(raw: Any, max_len: int, field: str) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw)
+    if not s.strip():
+        return None
+    if "\n" in s or "\r" in s or _has_hidden_char(s):
+        raise Refused(f"invalid_payout: {field} is one line with no hidden characters")
+    s = s.strip()
+    if len(s) > max_len:
+        raise Refused(f"invalid_payout: {field} is at most {max_len} characters (got {len(s)})")
+    rule = command_shaped(s)
+    if rule:
+        raise Refused(f"command_shaped: {field} looks like a command ({rule}); a payout card carries "
+                      "only transfer metadata, never a command")
+    return s
+
+
+def build_payout_namespace(args: argparse.Namespace) -> argparse.Namespace:
+    """Validate `payout` CLI/MCP flags and return a Namespace ready for `prepare_question()`."""
+    raw_payee = getattr(args, "payee", None)
+    if raw_payee is None or not str(raw_payee).strip():
+        raise Refused("invalid_payout: --payee is required")
+    payee = _opt_payout_str(raw_payee, 120, "payout.payee")
+    assert payee is not None
+
+    amt = str(getattr(args, "amount_thb", None) or "").strip()
+    if not _AMOUNT_THB_RE.match(amt) or not (float(amt) > 0):
+        raise Refused('invalid_payout: --amount-thb must be a positive decimal string with 2 decimals like "37.64"')
+
+    bank = _opt_payout_str(getattr(args, "bank", None), 100, "payout.bank")
+    account_name = _opt_payout_str(getattr(args, "account_name", None), 120, "payout.account_name")
+    account_no = _opt_payout_str(getattr(args, "account_no", None), 64, "payout.account_no")
+    ref = _opt_payout_str(getattr(args, "ref", None), 180, "payout.ref")
+
+    qr_path = getattr(args, "qr", None)
+    img_path = getattr(args, "image", None)
+    if qr_path and img_path:
+        raise Refused("invalid_payout: pass at most one of --qr or --image (1 Payee = 1 Payout RunCard)")
+
+    payout: dict[str, Any] = {
+        "payee": payee,
+        "amount_thb": amt,
+        "qr_mode": bool(qr_path),
+    }
+    for key, val in (("bank", bank), ("account_name", account_name), ("account_no", account_no), ("ref", ref)):
+        if val is not None:
+            payout[key] = val
+
+    raw_q = (getattr(args, "question", None) or "").strip()
+    question = raw_q or f"โอนเงิน {amt} บาท ให้ {payee}"[:QUESTION_MAX]
+
+    raw_why = (getattr(args, "why", None) or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    why = raw_why or ref or f"รายการโอนเงินลูกค้า {payee} ยอด {amt} บาท"
+
+    given_opts = getattr(args, "option", None)
+    options = list(given_opts) if given_opts else list(PAYOUT_DEFAULT_OPTIONS)
+    recommended = args.recommended if getattr(args, "recommended", None) is not None else (
+        1 if not given_opts else None
+    )
+
+    what = getattr(args, "what", None) or f"โอนเงิน {amt} บาท · {payee}"[:40]
+    if qr_path:
+        does_default = f"สแกน QR โอน {amt} บาท ({bank})" if bank else f"สแกน QR โอน {amt} บาท"
+    else:
+        dest = " ".join(x for x in (bank, account_no) if x).strip()
+        does_default = f"โอน {amt} บาท เข้า {dest}" if dest else f"โอน {amt} บาท ให้ {payee}"
+    does = getattr(args, "does", None) or does_default[:70]
+    impact = getattr(args, "impact", None) or "แนบสลิปในใบนี้แล้วกดโอนแล้ว ส่งสลิปต่อให้ลูกค้าได้ทันที"[:70]
+
+    media_path = qr_path or img_path
+    media = [media_path] if media_path else None
+    raw_cap = getattr(args, "caption", None)
+    if isinstance(raw_cap, list):
+        captions = raw_cap if media else None
+    elif isinstance(raw_cap, str) and raw_cap.strip() and media:
+        captions = [raw_cap.strip()]
+    else:
+        captions = None
+
+    return argparse.Namespace(
+        question=question,
+        option=options,
+        recommended=recommended,
+        why=why,
+        no_free_text=False,
+        what=what,
+        does=does,
+        impact=impact,
+        expires_h=getattr(args, "expires_h", EXPIRES_DEFAULT_H),
+        session=getattr(args, "session", None),
+        role=getattr(args, "role", None),
+        project=getattr(args, "project", None),
+        lane=getattr(args, "lane", None),
+        host=getattr(args, "host", None),
+        task=getattr(args, "task", None),
+        job=getattr(args, "job", None),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        json=bool(getattr(args, "json", False)),
+        media=media,
+        caption=captions,
+        pick=None,
+        payout=payout,
+    )
 
 
 def check_question_role_gate(body: dict) -> None:
@@ -1234,11 +1344,12 @@ def check_question(body: dict, args: argparse.Namespace) -> None:
             raise Refused(f"command_shaped: {field} looks like a command ({rule}); a question is not a "
                           "command. Anything that runs a command, spends money or touches a secret "
                           "goes on a command card (ask_run create, Face ID).")
-    for field, text in fields:
-        rule = money_shaped(text)
-        if rule:
-            raise Refused(f"money_needs_command_card: {field} names an amount ({rule}); a question never "
-                          "approves spend. Money goes on a command card (ask_run create, Face ID).")
+    if not body.get("payout"):
+        for field, text in fields:
+            rule = money_shaped(text)
+            if rule:
+                raise Refused(f"money_needs_command_card: {field} names an amount ({rule}); a question never "
+                              "approves spend. Money goes on a command card (ask_run create, Face ID).")
 
 
 def check_ceo_text(fields: Any) -> None:
@@ -1575,9 +1686,26 @@ def _stage_source(fd: int, size: int, copy: Path, kind: str, refuse: Callable[[s
     return copied
 
 
-def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str]) -> Staged:
-    """One file -> a Staged item in `work_dir`, or a Refused naming the item and the rule."""
-    ffmpeg, ffprobe = tools
+def _png_dimensions(path: Path) -> tuple[int, int] | None:
+    """Pure-stdlib IHDR width/height reader for lossless PNG staging when ffprobe is optional."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+    except OSError:
+        return None
+    if len(head) == 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        w = int.from_bytes(head[16:20], "big")
+        h = int.from_bytes(head[20:24], "big")
+        return (w, h) if w > 0 and h > 0 else None
+    return None
+
+
+def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str] | None,
+              *, lossless_image: bool = False) -> Staged:
+    """One file -> a Staged item in `work_dir`, or a Refused naming the item and the rule.
+    When `lossless_image=True` (Payout RunCard QR / account image), only images are accepted and
+    they are NEVER re-encoded to lossy JPEG so QR edges stay razor-sharp."""
+    ffmpeg, ffprobe = tools if tools is not None else (None, None)
     path = os.path.abspath(src)
     name = media_name(src) or f"item {index + 1}"
 
@@ -1593,39 +1721,59 @@ def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str]) -> S
                                               "WebM) or audio (MP3, M4A, AAC, WAV, OGG): its first bytes "
                                               "say something else (the file name is not looked at)")
         kind, ext, _demux = MEDIA_FORMATS[fmt]
+        if lossless_image and kind != "image":
+            raise refuse("invalid_media", "must be an image (PNG, JPEG, WebP, GIF) on a Payout RunCard")
         size = _stage_source(fd, size, src_copy, kind, refuse)
         if _sniff_file(src_copy) != fmt:
             raise refuse("invalid_media", "changed while it was being read; try again")
-        info = _probe(ffprobe, str(src_copy), fmt, refuse)
         how: str | None = None           # None = upload the file as it is
         out_fmt, note = fmt, ""
-        if kind == "image":
-            v = _media_stream(info, "video")
-            w, h = (_int(v.get("width")), _int(v.get("height"))) if v else (0, 0)
-            if w <= 0 or h <= 0:
-                raise refuse("invalid_media", "is a picture ffprobe cannot measure")
-            if w * h > MAX_PIXELS:
-                raise refuse("invalid_media", f"is {w}x{h} px, over {MAX_PIXELS // 1_000_000} megapixels; "
-                                              "cut it down first")
-            if max(w, h) > IMAGE_EDGE:
-                how, out_fmt = "image", "webp" if fmt == "webp" else "jpeg"
-                note = f"{w}x{h} shrunk to {IMAGE_EDGE} px"
-        elif kind == "video":
-            v, a = _media_stream(info, "video"), _media_stream(info, "audio")
-            if v is None:
-                raise refuse("invalid_media", "has no picture track")
-            if _int(v.get("width")) * _int(v.get("height")) > MAX_PIXELS:
-                raise refuse("invalid_media", f"has a frame over {MAX_PIXELS // 1_000_000} megapixels")
-            copy = (fmt in ("mp4", "mov") and v.get("codec_name") == "h264" and v.get("pix_fmt") == "yuv420p"
-                    and 0 < _int(v.get("height")) <= VIDEO_HEIGHT
-                    and (a is None or a.get("codec_name") == "aac"))
-            how, out_fmt = ("copy" if copy else "video"), "mp4"
-            note = "re-wrapped as MP4" if copy else f"shrunk to {VIDEO_HEIGHT}p H.264"
+        if lossless_image:
+            dims = None
+            if ffprobe:
+                info = _probe(ffprobe, str(src_copy), fmt, refuse)
+                v = _media_stream(info, "video")
+                dims = (_int(v.get("width")), _int(v.get("height"))) if v else (0, 0)
+            elif fmt == "png":
+                dims = _png_dimensions(src_copy)
+            if dims is not None:
+                w, h = dims
+                if w <= 0 or h <= 0:
+                    raise refuse("invalid_media", "is a picture whose dimensions could not be measured")
+                if w * h > MAX_PIXELS:
+                    raise refuse("invalid_media", f"is {w}x{h} px, over {MAX_PIXELS // 1_000_000} megapixels; "
+                                                  "cut it down first")
+            note = "lossless raw upload"
         else:
-            if _media_stream(info, "audio") is None:
-                raise refuse("invalid_media", "has no sound track")
-            if fmt not in ("mp3", "aac", "m4a"):
-                how, out_fmt, note = "audio", "m4a", "converted to M4A AAC 128k"
+            assert ffmpeg is not None and ffprobe is not None
+            info = _probe(ffprobe, str(src_copy), fmt, refuse)
+            if kind == "image":
+                v = _media_stream(info, "video")
+                w, h = (_int(v.get("width")), _int(v.get("height"))) if v else (0, 0)
+                if w <= 0 or h <= 0:
+                    raise refuse("invalid_media", "is a picture ffprobe cannot measure")
+                if w * h > MAX_PIXELS:
+                    raise refuse("invalid_media", f"is {w}x{h} px, over {MAX_PIXELS // 1_000_000} megapixels; "
+                                                  "cut it down first")
+                if max(w, h) > IMAGE_EDGE:
+                    how, out_fmt = "image", "webp" if fmt == "webp" else "jpeg"
+                    note = f"{w}x{h} shrunk to {IMAGE_EDGE} px"
+            elif kind == "video":
+                v, a = _media_stream(info, "video"), _media_stream(info, "audio")
+                if v is None:
+                    raise refuse("invalid_media", "has no picture track")
+                if _int(v.get("width")) * _int(v.get("height")) > MAX_PIXELS:
+                    raise refuse("invalid_media", f"has a frame over {MAX_PIXELS // 1_000_000} megapixels")
+                copy = (fmt in ("mp4", "mov") and v.get("codec_name") == "h264" and v.get("pix_fmt") == "yuv420p"
+                        and 0 < _int(v.get("height")) <= VIDEO_HEIGHT
+                        and (a is None or a.get("codec_name") == "aac"))
+                how, out_fmt = ("copy" if copy else "video"), "mp4"
+                note = "re-wrapped as MP4" if copy else f"shrunk to {VIDEO_HEIGHT}p H.264"
+            else:
+                if _media_stream(info, "audio") is None:
+                    raise refuse("invalid_media", "has no sound track")
+                if fmt not in ("mp3", "aac", "m4a"):
+                    how, out_fmt, note = "audio", "m4a", "converted to M4A AAC 128k"
         dst = work_dir / f"{index}{MEDIA_FORMATS[out_fmt][1]}"
         if how is None:
             if size > MEDIA_CAPS[kind]:
@@ -1633,23 +1781,29 @@ def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str]) -> S
             os.replace(src_copy, dst)        # the bytes that were probed are the bytes that go out
             out_size = dst.stat().st_size
         else:
+            assert ffmpeg is not None
             out_size = _convert(ffmpeg, _convert_args(how, str(src_copy), fmt, out_fmt), dst, kind, out_fmt, refuse)
     finally:
         os.close(fd)
         src_copy.unlink(missing_ok=True)
     staged = Staged(index, name, kind, dst, out_size, _sha256_file(dst), size, note)
     if kind == "video":
+        assert ffmpeg is not None
         poster = work_dir / f"{index}.poster.jpg"
         staged.poster_size = _poster(ffmpeg, dst, poster, refuse)
         staged.poster, staged.poster_sha256 = poster, _sha256_file(poster)
     return staged
 
 
-def stage_media(paths: list[str], work_dir: Path) -> list[Staged]:
+def stage_media(paths: list[str], work_dir: Path, *, lossless_image: bool = False) -> list[Staged]:
     """Stage every file in order, or raise on the first that cannot go. The tools are looked for
-    once, first: no ffmpeg is the refusal whatever the files are."""
-    tools = find_ffmpeg()
-    return [stage_one(p, work_dir, i, tools) for i, p in enumerate(paths)]
+    once, first (for lossless_image, ffprobe is used if installed and optional for valid PNGs)."""
+    if lossless_image:
+        ffprobe = shutil.which("ffprobe")
+        tools = (shutil.which("ffmpeg") or "", ffprobe) if ffprobe else None
+    else:
+        tools = find_ffmpeg()
+    return [stage_one(p, work_dir, i, tools, lossless_image=lossless_image) for i, p in enumerate(paths)]
 
 
 def _name_header(name: str) -> str:
@@ -1687,12 +1841,13 @@ def _staged_line(s: Staged) -> str:
     return out + (" + poster" if s.poster else "")
 
 
-def send_media_question(payload: dict, paths: list[str], *, dry_run: bool) -> tuple[dict, dict | None, list[str]]:
+def send_media_question(payload: dict, paths: list[str], *, dry_run: bool,
+                        lossless_image: bool = False) -> tuple[dict, dict | None, list[str]]:
     """Stage every file, upload them (and the video posters), then POST the question with the
     media ids in (QUESTIONS.md §11). (body, hub's answer or None for a dry run, one line per item).
     The temp dir is gone before this returns; the hub drops an upload nobody attaches within 1 h."""
     with tempfile.TemporaryDirectory(prefix="ask-run-media-") as tmp:
-        staged = stage_media(paths, Path(tmp))
+        staged = stage_media(paths, Path(tmp), lossless_image=lossless_image)
         lines = [_staged_line(s) for s in staged]
         entries = []
         for s, m in zip(staged, payload["media"]):
@@ -1752,11 +1907,12 @@ def check_media(body: dict, args: argparse.Namespace) -> None:
             what = "rename the file" if "file name" in field else "reword it"
             raise Refused(f"command_shaped: {field} looks like a command ({rule}); {what}. Anything that "
                           "runs a command, spends money or touches a secret goes on a command card.")
-    for field, text in texts:
-        rule = money_shaped(text)
-        if rule:
-            raise Refused(f"money_needs_command_card: {field} names an amount ({rule}); a question never "
-                          "approves spend. Money goes on a command card (ask_run create, Face ID).")
+    if not body.get("payout"):
+        for field, text in texts:
+            rule = money_shaped(text)
+            if rule:
+                raise Refused(f"money_needs_command_card: {field} names an amount ({rule}); a question never "
+                              "approves spend. Money goes on a command card (ask_run create, Face ID).")
     hits = find_secret_shapes({f"media[{i}] file name": media_name(p) for i, p in enumerate(paths)})
     if hits:
         raise Refused("secret_shaped_value; nothing was sent: " + "; ".join(hits)
@@ -2668,6 +2824,97 @@ def cmd_ask_batch(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_payout(args: argparse.Namespace) -> int:
+    """Create a Dedicated 1-Payee Payout RunCard (`POST /api/run/questions` with `payout` + lossless QR/image)."""
+    ns = build_payout_namespace(args)
+    payload = prepare_question(ns)
+    base = question_base_url()
+    if payload.get("media"):
+        body, resp, lines = send_media_question(payload, list(ns.media), dry_run=ns.dry_run, lossless_image=True)
+        for line in lines:
+            _say(line)
+        if resp is None:
+            if not ns.dry_run:
+                raise HubError("payout card submission returned no result")
+            print(json.dumps(body, indent=2, ensure_ascii=False))
+            sys.stdout.flush()
+            _say(f"dry run: nothing sent (would upload {len(lines)} lossless image to {base}{MEDIA_PATH}, "
+                 f"then POST {base}{QUESTIONS_PATH})")
+            return EXIT_OK
+    elif ns.dry_run:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        sys.stdout.flush()
+        _say(f"dry run: nothing sent (would POST {base}{QUESTIONS_PATH})")
+        return EXIT_OK
+    else:
+        resp = submit_question(payload)
+    question_id = resp["id"]
+    _auto_bind_agy_session(payload, question_id)
+    if ns.json:
+        print(json.dumps(resp, indent=2, ensure_ascii=False))
+    else:
+        print(question_id)
+        print(resp["url"])
+    _say(f"{resp.get('status', 'pending')} · payout {payload['payout']['amount_thb']} THB -> "
+         f"{payload['payout']['payee']} · expires {resp.get('expires_at', '?')}. "
+         f"Next: python3 tools/ask_run.py wait {question_id} "
+         f"(slip: python3 tools/ask_run.py slip {question_id} --out <path>)")
+    return EXIT_OK
+
+
+def download_question_slip(question_id: str, out_path: str | Path) -> dict[str, Any]:
+    """Download the operator-attached transfer slip from `GET /api/run/questions/<Q-id>/slip`."""
+    qid = normalize_id(question_id)
+    if not is_question_id(qid):
+        raise Refused(f"invalid_id: slip requires a question card id (Q-...), got {qid!r}")
+    dest = Path(out_path)
+    if dest.exists() and dest.is_symlink():
+        raise Refused(f"invalid_out: refusing to write slip through symlink {dest}")
+    resp = _request("GET", _question_path(qid, "/slip"), accept="image/*, application/json",
+                    timeout=UPLOAD_TIMEOUT_S)
+    cap = MEDIA_CAPS["image"]
+    try:
+        content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() if resp.headers else ""
+        with resp:
+            raw = resp.read(cap + 1)
+    except OSError as e:
+        raise HubError(f"hub connection dropped while downloading slip: {e}", transient=True) from None
+    if not raw:
+        raise HubError(f"{qid}: hub returned an empty transfer slip")
+    if len(raw) > cap:
+        raise HubError(f"{qid}: transfer slip exceeds {_mb(cap)} cap")
+    fmt = sniff_media(raw[:64])
+    if fmt is None or MEDIA_FORMATS[fmt][0] != "image":
+        raise HubError(f"{qid}: downloaded slip is not a recognized image (JPEG/PNG/GIF/WebP)")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.part-{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        with os.fdopen(os.open(tmp, flags, 0o600), "wb") as f:
+            f.write(raw)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    sha = hashlib.sha256(raw).hexdigest()
+    return {
+        "id": qid,
+        "path": str(dest),
+        "bytes": len(raw),
+        "format": fmt,
+        "mime": content_type or f"image/{fmt}",
+        "sha256": sha,
+    }
+
+
+def cmd_slip(args: argparse.Namespace) -> int:
+    info = download_question_slip(args.id, args.out)
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print(f"{info['path']} ({info['bytes']} bytes, sha256 {info['sha256'][:16]}...)")
+    return EXIT_OK
+
+
 def cmd_ask(args: argparse.Namespace) -> int:
     if args.batch:
         return cmd_ask_batch(args)
@@ -2757,6 +3004,12 @@ def print_question_result(rec: dict, *, as_json: bool = False) -> None:
         print(f"question: {rec['question']}")
     if answer and picked_line(rec, answer):
         print(picked_line(rec, answer))
+        slip = answer.get("slip")
+        if isinstance(slip, dict) and slip.get("url"):
+            sname = _plain(slip.get("display_name") or "")
+            sbytes = slip.get("bytes")
+            meta = ", ".join(x for x in (sname, f"{sbytes} bytes" if isinstance(sbytes, int) else "") if x)
+            print(f"slip: {slip['url']}" + (f" ({meta})" if meta else ""))
         if rec.get("sha256"):
             print(f"sha256: {rec['sha256']}")
     elif answer:
@@ -2765,6 +3018,12 @@ def print_question_result(rec: dict, *, as_json: bool = False) -> None:
             print(f"answer: option {choice + 1} \"{answer.get('label')}\"")
         if answer.get("text"):
             print(f"note: {answer['text']}")
+        slip = answer.get("slip")
+        if isinstance(slip, dict) and slip.get("url"):
+            sname = _plain(slip.get("display_name") or "")
+            sbytes = slip.get("bytes")
+            meta = ", ".join(x for x in (sname, f"{sbytes} bytes" if isinstance(sbytes, int) else "") if x)
+            print(f"slip: {slip['url']}" + (f" ({meta})" if meta else ""))
         if rec.get("sha256"):
             print(f"sha256: {rec['sha256']}")
     elif rec.get("status") == "expired":
@@ -3054,6 +3313,42 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("id")
     t.add_argument("--idle-timeout", type=float, default=None, metavar="SECONDS",
                    help="give up when nothing arrives for this long (default: never)")
+
+    po = sub.add_parser("payout", help="create a Dedicated 1-Payee Payout RunCard (1-tap raw THB copy, "
+                                       "1-tap raw account digits copy, lossless QR PNG save, inline slip upload)")
+    po.add_argument("--payee", required=True, help="payee label (e.g. 'PxÚś · MT5 322033891', at most 120 chars)")
+    po.add_argument("--amount-thb", required=True, metavar="THB",
+                    help="exact positive THB decimal string with 2 decimals, e.g. '37.64'")
+    po.add_argument("--bank", help="bank or PromptPay channel name (at most 100 chars)")
+    po.add_argument("--account-name", help="beneficiary account holder name (at most 120 chars)")
+    po.add_argument("--account-no", help="bank account number or masked PromptPay ref (at most 64 chars)")
+    po.add_argument("--ref", help="approved payout reason / reference card ID (at most 180 chars)")
+    po_img = po.add_mutually_exclusive_group()
+    po_img.add_argument("--qr", metavar="PATH", help="lossless QR image (uploaded raw with zero JPEG re-encoding)")
+    po_img.add_argument("--image", metavar="PATH", help="lossless account/reference image (uploaded raw)")
+    po.add_argument("--caption", metavar="TEXT", help=f"optional caption under QR/image (at most {CAPTION_MAX} chars)")
+    po.add_argument("--question", help=f"override header question line (at most {QUESTION_MAX} chars)")
+    po.add_argument("--why", help=f"override context line (at most {WHY_MAX} chars)")
+    po.add_argument("--option", action="append", metavar="LABEL",
+                    help="override options (default: 'โอนแล้ว' [recommended], 'ยังไม่โอนตอนนี้')")
+    po.add_argument("--recommended", type=int, metavar="N", help="1-based recommended option index")
+    po.add_argument("--job", help="stable job key; replaces this requester's pending payout card for that job")
+    for key in BRIEF_LIMITS:
+        po.add_argument(f"--{key}", help="short CEO brief (auto-filled if omitted)")
+    po.add_argument("--expires-h", type=float, default=EXPIRES_DEFAULT_H, metavar="HOURS",
+                    help="how long the payout card waits (default 24, up to 168)")
+    po.add_argument("--host", help="the machine this session runs on: contabo | mac | winbox")
+    po.add_argument("--session", help="target mailbox <role>-<id> to wake when answered")
+    po.add_argument("--role", help="requester role (default: project_head on AGY, or CXO_ROLE)")
+    po.add_argument("--project", help="project name shown on the sender pill (e.g. SomPong)")
+    po.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo)")
+    po.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
+    po.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
+
+    sl = sub.add_parser("slip", help="download the transfer slip image attached by the CEO on a Payout RunCard")
+    sl.add_argument("id", help="payout card id (Q-YYYYMMDD-HHMM-xxxx or its /run#Q-... URL)")
+    sl.add_argument("--out", required=True, metavar="PATH", help="destination file path to save the slip image")
+    sl.add_argument("--json", action="store_true", help="print saved slip metadata as JSON")
     return p
 
 
@@ -3088,6 +3383,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_create(args, script_args)
         if args.verb == "ask":
             return cmd_ask(args)
+        if args.verb == "payout":
+            return cmd_payout(args)
+        if args.verb == "slip":
+            return cmd_slip(args)
         if args.verb == "wait":
             return cmd_wait(args)
         if args.verb == "list":

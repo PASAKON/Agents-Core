@@ -89,8 +89,12 @@ def _ceo_notes(letter: dict) -> list[tuple[str, str, str]]:
     if not isinstance(frm, dict) or frm.get("role") != NOTE_SENDER:
         return []
     found: list[tuple[str, object, str | None]] = []
+    card_ref = letter.get("card_id") or letter.get("id")
     if isinstance(letter.get("answer"), dict):          # one question (Console kind "question")
-        found.append(("note", letter.get("id"), _answer_text(letter)))
+        found.append(("note", card_ref, _answer_text(letter)))
+        slip = letter["answer"].get("slip")
+        if isinstance(slip, dict) and isinstance(slip.get("url"), str) and slip["url"].strip():
+            found.append(("transfer slip", card_ref, slip["url"].strip()))
     questions = letter.get("questions")
     for q in questions if isinstance(questions, list) else []:   # "question_batch"
         found.append(("note", q.get("id") if isinstance(q, dict) else None, _answer_text(q)))

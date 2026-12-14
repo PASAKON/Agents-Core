@@ -951,8 +951,12 @@ def record_to_letter(card_id: str, rec: dict[str, Any], box: str, *, inbox_root:
             ch = ans.get("choice")
             label = ans.get("label") or (f"option {int(ch) + 1}" if ch is not None else "(comment only — no option selected)")
             note = ans.get("text") or ""
-            body = f"{card_id} {status}: {label}" + (f" — \"{note[:120]}\"" if note else "")
+            slip = ans.get("slip") if isinstance(ans.get("slip"), dict) else None
+            slip_bit = f" [slip: {slip['url']}]" if slip and slip.get("url") else ""
+            body = f"{card_id} {status}: {label}" + (f" — \"{note[:120]}\"" if note else "") + slip_bit
         extra = {"kind": "question", "status": status, "question": rec.get("question"), "answer": ans}
+        if isinstance(rec.get("payout"), dict):
+            extra["payout"] = rec["payout"]
     elif card_id.startswith("QG-"):
         qs = rec.get("questions") if isinstance(rec.get("questions"), list) else []
         answered = sum(1 for q in qs if isinstance(q, dict) and q.get("status") == "answered")
