@@ -72,6 +72,11 @@ Defines the CEO's real conversational voice (**Gob & G Voice Brand**) inside Moo
    - Text Bubble `k` -> Text Bubble `k+1`: `0.18–0.34s/char` + non-repeating jitter (or `3.2–7.8s` paste-and-read glance), with occasional `25–55s` natural second-thought pauses.
    - Cross-group offset (`VIP` vs `TradeTech`): stagger posts by **`12–35` minutes** on non-round timestamps (never `:00` or `:30` sharp).
    - Dispatch via `MoonieX-LineAutomation/scripts/winbox-line-group-post.sh` (file-based UTF-8 + MD5 check + `pc-lease` + `CEO_HOLD.json` exit-9 guard).
+5. **Mid-Day Ad-Hoc Queue Insertion (`แทรกคิวข่าวด่วน / ประกาศกิจกรรมระหว่างวัน` — Zero Disruption to Existing Queue):**
+   - Whenever the CEO asks mid-day to announce breaking news, an event, or an extra reminder (`"โพสต์ตอนนี้เลย"` or `"ให้โพสต์เวลาประมาณ HH:MM"`):
+     1. Register the ad-hoc burst under its own independent task/slot ID (`MooniexLine_<YYYYMMDD>_Adhoc_<HHMM>_<Group>`, unique `post_id`) — **never** cancel, overwrite, or reset the day's existing scheduled tasks.
+     2. Check existing `Get-ScheduledTask -TaskName 'MooniexLine_*'` `NextRunTime` values first and nudge the ad-hoc timestamp by human jitter (`±3–8 min`, keeping `>= 10–12 min` separation from any existing queued slot and between `VIP` and `TradeTech`); if two tasks ever overlap at runtime, `pc-lease` + `180s` retry-defer serializes them cleanly without mouse contention.
+     3. CEO-ordered ad-hoc posts run with `--adhoc` (exempt from the routine daily auto-post cap while still enforcing `Mentor.G` account sentinel, `check-post-text.sh`, and cross-group distinct wording when posting to both rooms).
 
 ### 4. Four CEO-Approved Golden Bubble Bursts (`Q-20261213-1800-4e28`)
 
