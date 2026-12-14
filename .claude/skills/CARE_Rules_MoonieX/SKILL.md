@@ -13,6 +13,8 @@ created_by: agent
 author: {role: coo, date: "2026-11-28"}
 improved_by:
   - {role: coo, date: "2026-12-03", what: "P0 merge (plan docs/plans/2026-12-02-care-customer-memory.md): CARE_Rules_MoonieX + CARE_Protocol_Playbook + COO_Rules_MoonieXCare + SomPong docs/care/CARE_Playbook_MoonieX into one skill; new §0 read-history-first (CEO 2 Dec)"}
+  - {role: coo, date: "2026-12-07", what: "CEO Card Q-20261207-0844-4b0a: 100% Winbox Script outbound (no LINE Reply Token, no Push API) + live น้องมูน send + 2-Gear SLA (<=1h first reply + 20-min Active Standby live turns)"}
+  - {role: coo, date: "2026-12-14", what: "CEO Payout Cards Q-20261214-0123-af76 & Q-20261214-0123-3e9e: use dedicated Payout RunCard (tools/ask_run.py payout / slip) and attach a customer-only redacted XM trade/lot breakdown screenshot + 1-sentence lot-based explanation with every back-pay transfer slip"}
 aka: [CARE_Playbook_MoonieX, CARE_Protocol_Playbook, COO_Rules_MoonieXCare]
 ---
 
@@ -68,23 +70,23 @@ the history first.
 2. **Fix first:** CTO moves the in-network account onto MNVIP30 (write-gated by a CEO card).
 3. **Count:** per the back-pay rule. **Large (>$30):** ask for MT history screenshots first and reconcile day by day
    before any number or QR ask.
-4. **CEO card:** verified USD per customer + THB at XM's local-bank withdrawal rate (spot −2.0% to −2.5%; −2.5%
-   weekends) + each customer's QR. Nothing reaches the customer before he taps.
+4. **CEO card:** raise a dedicated Payout RunCard (`tools/ask_run.py payout --project "SomPong" --lane "coo" ...`) with verified USD + THB at XM's local-bank withdrawal rate (spot −2.0% to −2.5%; −2.5% weekends) + recipient bank/holder/account + QR image if on file. Nothing reaches the customer before the CEO pays and attaches the transfer slip (`tools/ask_run.py slip <Q-id> --out <path>`).
 5. **After the fix, to the customer:** plan fixed, ask for a PromptPay/bank QR **only if none is on file** (§0), and
    "ถ้าเทรดวันจันทร์ รีเบตจะเข้า MyWallet วันอังคารนะครับ".
-6. **Payout:**
-   - Small (≤$30): when the CEO hands over the slip, check name + masked number against that customer's QR, then send
-     the slip image, the exact MT account(s) now on the plan, an apology for the delay, the Monday→Tuesday line.
-   - Large (>$30): once approved and the QR is in: transfer within 3–7 days, slip when done, exact MT account already
-     fixed ("ไม่ต้องเปลี่ยนรหัสพันธมิตร"), apology; add a dated LungNote payout to-do.
+6. **Payout & Customer-Only Redacted Breakdown Screenshot (CEO 14 Dec 2026, `Q-20261214-0123-af76` & `Q-20261214-0123-3e9e`):**
+   - **HARD — attach a redacted customer-only trade/lot breakdown screenshot + short lot-based explanation alongside every back-pay slip.** Why hard: customers often remember placing many orders without realising each order was `0.01–0.02 Lot` (or that earlier/later dates already auto-credited into MyWallet); showing their own closed trade rows and total `Lots` prevents follow-up doubts about why the amount is small.
+   - **HARD — strict redaction on the breakdown screenshot:** crop strictly to the report card below the partner header and hide all partner-internal columns so the image NEVER exposes other customers' rows, partner ID / balances, campaign codes, affiliate IB commission (`แอฟฟิลิเอตคอมฯ`), or any rebate percentage (`30%` / `50%`). Show ONLY that customer's `MT4/MT5 ID`, ticket `#`, account type/currency, open/close timestamps, Buy/Sell, symbol, `Lots` closed + total `Lots`, and the net payout (`USD` / `บาท`). Visually inspect every pixel before sending.
+   - Small (≤$30): check the slip's recipient name + masked account against the customer's QR/bank on file, then send via `winbox:9285` (`chat.line.biz`): (a) the transfer slip image, (b) the redacted customer-only breakdown screenshot, (c) a polite confirmation + apology for the delay, and (d) 1–2 plain sentences explaining the exact unpaid date window, order count / total `Lots` closed, and confirming that the MT account is now on automatic daily MyWallet rebates.
+   - Large (>$30): once approved and the QR is in: transfer within 3–7 days, slip + redacted customer-only breakdown screenshot when done, exact MT account already fixed ("ไม่ต้องเปลี่ยนรหัสพันธมิตร"), apology; add a dated LungNote payout to-do.
 7. **Tuesday check:** 10:30 TH CTO checks XM read-only that Monday's trades credited; fix first if not.
    ~11:00 TH ask each customer "รีเบตเมื่อวานเข้า MyWallet แล้วไหมครับ". After a customer confirms "เข้าปกติ", the case
    is solved: no more asks (§0).
 
-## 2 · Service time & escalation (CEO 26–27 Nov 2026)
+## 2 · Service time, 2-Gear Active Standby & escalation (CEO 26–27 Nov & 7 Dec 2026, `Q-20261207-0844-4b0a`)
 
-- **HARD — solve or give a verified holding update within 1–2 h; never over 6 h** on working days, 08:00–22:00 TH.
-  Never push to "พรุ่งนี้" what can be checked today.
+- **HARD — Two-Gear response cadence (`08:00–22:00 TH`):**
+  1. **Quiet-thread Instant Ack + Gear 1 Hourly Patrol (`≤1 h`):** When a quiet thread (`≥4 h` silent) messages in, enqueue the 1-hour acknowledgment via Winbox (`"ได้รับข้อความแล้วครับ แอดมินจะเข้ามาตอบภายในไม่เกิน 1 ชั่วโมงนะครับ (เวลาทำการ 08:00–22:00 น.)"`, or the `08:00 น.` line overnight, once per quiet window), and answer on the next `:00` hourly round (**within 1 h**). Solve or give a verified holding update within **1–2 h**; never over **6 h** on working days, and never push to `"พรุ่งนี้"` what can be checked today.
+  2. **Gear 2 — Active Standby Live Mode (`20 min` window after any outbound reply):** Every outbound reply sets `standby_until = now + 20 min` for that customer (zero model tokens spent while waiting). If the customer replies within that 20-minute window during `08:00–22:00 TH`, coalesce consecutive lines/media for **45 s** (max 180 s) and wake `น้องมูน` immediately to reply via Winbox within **~1–2 min**, extending `standby_until` by another 20 min on each active reply until `skip` or 20 min of silence.
 - **HARD — escalate to COO at once:** money, amounts, plan changes, complaints, promises, anything not covered here.
   Holding line: "ขอเช็คให้ก่อนนะครับ" (or "ได้รับรูปเรียบร้อยครับ เดี๋ยวแอดมินตรวจสอบยอดให้ครับ"), escalation in the same turn.
   COO brings 3 ranked answers to the CEO; his answer becomes a goal for that customer and a rule here.
@@ -97,14 +99,12 @@ the history first.
   If they then want another account: an XM account under MoonieX (own-name Thai QR, automatic rebate).
 - Deposit/withdrawal problems at XM: "อาจจะต้องให้แอดมินของ XM ช่วยดูให้ครับ (Line: @xmsupport)".
 
-## 4 · One send path, zero OA quota (CEO cards Q-20261128-0625-e55d, Q-20261128-0926-a657)
+## 4 · One send path — 100% Winbox Script, zero LINE API outbound (CEO cards `Q-20261128-0625-e55d`, `Q-20261128-0926-a657`, `Q-20261207-0844-4b0a`)
 
-- **HARD — every outbound text and slip goes through `care_outbox` → the winbox OA Manager script** (`chat.line.biz`,
-  `line-oa-win`, `winbox:9285`). Never LINE push (`/v2/bot/message/push`), never OA quota.
+- **HARD — every outbound text, instant ack, standby reply, and slip goes 100% through `care_outbox` → the winbox OA Manager script** (`chat.line.biz`, `line-oa-win`, `winbox:9285` over Raw CDP with desktop viewport `1280x900`). Never call LINE Push API (`/v2/bot/message/push`) **and never call LINE Reply Token API (`/v2/bot/message/reply`)**.
 - The bot calls only CareGate tools (`history`, `media`, `reply`, `escalate`, `skip`) and never drives the browser.
   The sender checks "MoonieX Officials" + the exact recipient header before Send; kill switch `care_sender_enabled`.
-- While the CEO's draft-only hold is on (2 Dec, until plan P2), nothing drains by itself: COO checks each draft
-  against the full chat (§0) and it goes out by a CEO-tapped card.
+- **Live send scope (`Q-20261207-0844-4b0a`):** Safe triage, account-number collection, verified holding acks, and Playbook FAQ replies drain automatically via Winbox after checking full OA history (§0). Any bubble containing `%`, money amounts (`$`, `บาท`, `USD`, `THB`), or payout promises is hard-blocked by `CareGate` and held/escalated for COO → CEO card approval.
 - From plan P1, `care_send` is the only path for every sender; it loads the customer brief and refuses a send that
   breaks §0 or §1 (QR on file, money already paid, a re-ask, an amount or % without a CEO ref, the same text to
   another customer within 24 h, within 2 min of a CEO manual reply).
