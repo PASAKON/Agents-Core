@@ -96,6 +96,8 @@ def _ceo_notes(letter: dict) -> list[tuple[str, str, str]]:
         found.append(("note", q.get("id") if isinstance(q, dict) else None, _answer_text(q)))
     if isinstance(letter.get("question"), str):         # an ask-back, the card still pending
         found.append(("question", letter.get("id"), letter.get("question")))
+    if isinstance(letter.get("cancel_reason"), str):    # silent cancel reason on RUN-... or Q-...
+        found.append(("cancel reason", letter.get("card_id") or letter.get("id"), letter.get("cancel_reason")))
     return [(what, _one_line(card or "?", 96), text) for what, card, text in found
             if text and text.strip()]
 

@@ -483,6 +483,8 @@ def extract_letter_extras(letter: dict[str, Any], shown_body: str = "") -> str:
             # For an ask-back letter, `question` is the CEO's question; for a Q- card, `body` already holds it
             if letter.get("kind") == "ask_back" or " asks on " in shown_body:
                 notes.append(("question", str(letter.get("id") or "?"), letter["question"]))
+        if isinstance(letter.get("cancel_reason"), str) and letter["cancel_reason"].strip():
+            notes.append(("cancel reason", str(letter.get("id") or letter.get("card_id") or "?"), letter["cancel_reason"]))
 
         for what, card, text in notes:
             if text in shown_body:
@@ -939,24 +941,34 @@ def record_to_letter(card_id: str, rec: dict[str, Any], box: str, *, inbox_root:
                 continue
 
     status = str(rec.get("status") or "done")
+    cancel_reason = rec.get("cancel_reason").strip() if isinstance(rec.get("cancel_reason"), str) else ""
     if card_id.startswith("Q-"):
         ans = rec.get("answer") if isinstance(rec.get("answer"), dict) else {}
-        ch = ans.get("choice")
-        label = ans.get("label") or (f"option {int(ch) + 1}" if ch is not None else "(comment only — no option selected)")
-        note = ans.get("text") or ""
-        body = f"{card_id} {status}: {label}" + (f" — \"{note[:120]}\"" if note else "")
-        extra = {"kind": "question", "question": rec.get("question"), "answer": ans}
+        if status == "cancelled":
+            reason_bit = f" — reason: \"{cancel_reason[:120]}\"" if cancel_reason else ""
+            body = f"{card_id} cancelled by the CEO on /run{reason_bit} — {rec.get('question') or ''}".strip()
+        else:
+            ch = ans.get("choice")
+            label = ans.get("label") or (f"option {int(ch) + 1}" if ch is not None else "(comment only — no option selected)")
+            note = ans.get("text") or ""
+            body = f"{card_id} {status}: {label}" + (f" — \"{note[:120]}\"" if note else "")
+        extra = {"kind": "question", "status": status, "question": rec.get("question"), "answer": ans}
     elif card_id.startswith("QG-"):
         qs = rec.get("questions") if isinstance(rec.get("questions"), list) else []
         answered = sum(1 for q in qs if isinstance(q, dict) and q.get("status") == "answered")
         body = f"{card_id} {status}: {answered}/{len(qs)} answered"
-        extra = {"kind": "question_batch", "questions": qs}
+        extra = {"kind": "question_batch", "status": status, "questions": qs}
     else:
         exit_code = rec.get("exit_code")
         tail = rec.get("output_tail") or ""
         code_str = f" (exit {exit_code})" if exit_code is not None else ""
-        body = f"{card_id} {status}{code_str}: {rec.get('why') or rec.get('command') or ''}".strip()
+        reason_bit = f" — reason: \"{cancel_reason[:120]}\"" if status == "cancelled" and cancel_reason else ""
+        body = f"{card_id} {status}{code_str}{reason_bit}: {rec.get('why') or rec.get('command') or ''}".strip()
         extra = {"kind": "result", "status": status, "exit_code": exit_code, "tail": tail}
+    if cancel_reason:
+        extra["cancel_reason"] = cancel_reason
+    if status == "cancelled":
+        extra["silent_cancel"] = True
 
     letter_path = mailbox.send(role, sid, body, "run-inbox", "hub", root=root)
     try:
@@ -995,6 +1007,16 @@ def watch_card(
         last_rec = res
         if res.get("terminal"):
             letter_path = record_to_letter(card_id, res, box, inbox_root=inbox_root)
+            if str(res.get("status") or "") == "cancelled":
+                # Silent cancel: deposit letter for next user prompt/wake without waking the AI immediately
+                return {
+                    "ok": True,
+                    "card_id": card_id,
+                    "box": box,
+                    "status": "cancelled",
+                    "silent_cancel": True,
+                    "wake": {"ok": True, "woke": False, "box": box, "reason": "silent-cancel"},
+                }
             try:
                 letter = json.loads(letter_path.read_text(encoding="utf-8")) if letter_path else None
             except (OSError, ValueError):  # another inbox consumer may already have read it
