@@ -55,8 +55,8 @@ Defines the CEO's real conversational voice (**Gob & G Voice Brand**) inside Moo
 
 | Group (Canonical Name) | Audience Reality | What `Mentor.G` Talks About | Hard Content Guardrails |
 |---|---|---|---|
-| **`(🌙) MoonieX VIP`** (~854 members) | Verified active traders who already opened XM/Exness accounts via `@mooniex` | Live XAUUSD session rhythm (sideway vs breakout), tonight's USD red-folder news window, spread/whipsaw caution, patience before NY open, casual evening class reminders | Zero hard-sell signup CTAs (they are already VIPs); focus on trade discipline and surviving volatility |
-| **`(🌙) MoonieX TradeTech`** (~1,874 members) | General prospects interested in gold/forex/tech who have **not** opened an XM/Exness IB port yet | Practical beginner mindset & mechanics: how to size `Lot` from `SL` distance, why small ports blow on news candles, how USD news moves gold, soft organic value of low-cost trading setups | **Zero clickable `https://` URLs** (OpenChat spam filter); zero pushy `"สมัครด่วน"` sales copy; 100% distinct topic & wording from `VIP` |
+| **`(🌙) MoonieX VIP`** (~854 members) | Verified active traders who already opened XM/Exness accounts via `@mooniex` | Live XAUUSD session rhythm (sideway vs breakout), tonight's USD red-folder news window, spread/whipsaw caution, broker XMC/loyalty updates, casual evening class reminders | **Zero `https://` or `http://` schemes** (write bare `mooniex.com` / `forexfactory.com/...`); zero hard-sell signup CTAs |
+| **`(🌙) MoonieX TradeTech`** (~1,874 members) | General prospects interested in gold/forex/tech who have **not** opened an XM/Exness IB port yet | Practical beginner mindset & mechanics (`Lot` sizing, `SL`), new-account broker promotions, soft organic value of low-cost trading setups | **Zero `https://` or `http://` schemes** (strip protocol prefix in BOTH groups); 100% distinct topic & wording from `VIP` |
 | **`TTTM`** (~50 members · **Parked Phase 3**) | Followers from `Trade To The Moon` TikTok | **Parked by CEO order (2026-12-14)** until `VIP` and `TradeTech` daily workflows run smoothly | `GroupParkedError` enforced in `MoonieX-LineAutomation` until Phase 3 activation |
 
 ### 3. Platform Safety, Pacing & `MoonieX-LineAutomation` Dispatch Rules
@@ -65,18 +65,27 @@ Defines the CEO's real conversational voice (**Gob & G Voice Brand**) inside Moo
    **Why hard:** safety and irreversible scope — `Mentor.Gob` holds the blue crown owner badge of the OpenChat rooms; if LINE flags automated activity on Account 2 (`G.` / `Mentor.G`), the groups and owner account remain 100% untouched.
 2. **HARD — Never send identical or near-duplicate (`>= 85%`) text across groups or within 14 days.**
    **Why hard:** irreversible anti-ban — LINE OpenChat spam heuristics ban accounts that paste matching text across multiple rooms. Each room gets its own topic, angle, and wording (`agent/state.py` enforces 14-day cross-group dedup).
-3. **HARD — Always pass `--raw` (never legacy `post_envelope.py` default wrappers) when posting `Mentor.G` bubbles.**
+3. **HARD — Never include `https://` or `http://` URL prefixes in ANY MoonieX OpenChat group (`VIP`, `TradeTech`, or `TTTM`).**
+   **Why hard:** platform block — CEO ruling 2026-12-14 (`08:16 TH`: *"ในกลุ่ม MoonieX ทั้ง 2 กลุ่มเราไม่สามารถพิมพ์ https:// ได้นะ ถ้าจะใส่ลิงก์ให้ตัดออก เช่น https://mooniex.com -> เหลือ mooniex.com ได้เลย"*). LINE OpenChat blocks/flags protocol-prefixed links in both rooms; always strip `https://`, `http://`, and `www.` down to bare domains/paths (`mooniex.com`, `google.com`, `forexfactory.com/calendar`).
+4. **HARD — Always pass `--raw` (never legacy `post_envelope.py` default wrappers) when posting `Mentor.G` bubbles.**
    **Why hard:** scope — omitting `--raw` on image posts wraps the message in legacy `DEFAULT_INTROS` / `DEFAULT_RISK_WARNINGS` / `DEFAULT_LINKS` where every line ends in `ครับ/นะครับ` and appends calendar URLs, breaking the CEO-locked `Gob & G Voice` spec.
-4. **Human Typing & Cross-Group Timing Jitter:**
+5. **Human Typing & Cross-Group Timing Jitter:**
    - Image Bubble 0 -> Text Bubble 1: `4.5–11.0s` non-uniform pause.
    - Text Bubble `k` -> Text Bubble `k+1`: `0.18–0.34s/char` + non-repeating jitter (or `3.2–7.8s` paste-and-read glance), with occasional `25–55s` natural second-thought pauses.
    - Cross-group offset (`VIP` vs `TradeTech`): stagger posts by **`12–35` minutes** on non-round timestamps (never `:00` or `:30` sharp).
    - Dispatch via `MoonieX-LineAutomation/scripts/winbox-line-group-post.sh` (file-based UTF-8 + MD5 check + `pc-lease` + `CEO_HOLD.json` exit-9 guard).
-5. **Mid-Day Ad-Hoc Queue Insertion (`แทรกคิวข่าวด่วน / ประกาศกิจกรรมระหว่างวัน` — Zero Disruption to Existing Queue):**
+6. **Mid-Day Ad-Hoc Queue Insertion (`แทรกคิวข่าวด่วน / ประกาศกิจกรรมระหว่างวัน` — Zero Disruption to Existing Queue):**
    - Whenever the CEO asks mid-day to announce breaking news, an event, or an extra reminder (`"โพสต์ตอนนี้เลย"` or `"ให้โพสต์เวลาประมาณ HH:MM"`):
      1. Register the ad-hoc burst under its own independent task/slot ID (`MooniexLine_<YYYYMMDD>_Adhoc_<HHMM>_<Group>`, unique `post_id`) — **never** cancel, overwrite, or reset the day's existing scheduled tasks.
      2. Check existing `Get-ScheduledTask -TaskName 'MooniexLine_*'` `NextRunTime` values first and nudge the ad-hoc timestamp by human jitter (`±3–8 min`, keeping `>= 10–12 min` separation from any existing queued slot and between `VIP` and `TradeTech`); if two tasks ever overlap at runtime, `pc-lease` + `180s` retry-defer serializes them cleanly without mouse contention.
      3. CEO-ordered ad-hoc posts run with `--adhoc` (exempt from the routine daily auto-post cap while still enforcing `Mentor.G` account sentinel, `check-post-text.sh`, and cross-group distinct wording when posting to both rooms).
+7. **`/แอดมิน` OpenChat Bot Shortcut & `@G.` / `@Mentor.G` Mention Auto-Reply Workflow (CEO Ruling 2026-12-14):**
+   - **`/แอดมิน` Shortcut Bubble:** Both OpenChat rooms have a pre-configured keyword bot where sending **`/แอดมิน`** alone as its own bubble triggers the clickable `@mooniex` Official Account support card (where Care agent `น้องมูน` awaits). On campaign/promo announcements, close with:
+     - Bubble `N-1`: `ใครติดปัญหาไม่ได้รับ Rebate หรือสนใจกิจกรรมแล้วหาปุ่มไม่เจอ แจ้งที่นี่ได้นะครับ`
+     - Bubble `N`: `/แอดมิน`
+   - **Direct `@G.` / `@Mentor.G` Tag Auto-Reply:** When a member tags `@G.` or `@Mentor.G` in either room:
+     1. **In-group answerable topic** (general trading mechanics, news time, chart discipline, how a public XM promo works): reply directly in-group in `Gob & G Voice` (`1–3` short bubbles, zero `BUY/SELL`, zero `https://`).
+     2. **1-on-1 account/support topic** (missing Rebate, opening an account, verifying MT5 ID, payout/bonus trouble): reply briefly (`เดี๋ยวให้ทีมแอดมินช่วยเช็กพอร์ตให้นะครับ กดทักลิงก์ด้านล่างได้เลย`) followed immediately by a standalone **`/แอดมิน`** bubble.
 
 ### 4. Four CEO-Approved Golden Bubble Bursts (`Q-20261213-1800-4e28`)
 
