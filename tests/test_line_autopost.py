@@ -6,8 +6,10 @@ FakeNet; urlopen and sockets refuse. The character gate is the repo's real scrip
 from __future__ import annotations
 
 import json
+import re
 import socket
 import sqlite3
+import subprocess
 import urllib.request
 from datetime import date, datetime
 from pathlib import Path
@@ -15,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from scripts.line_autopost import gen_week as gw
+from scripts.line_autopost import pull_examples as pe
 
 REPO = Path(__file__).resolve().parent.parent
 CHECKER = REPO / "scripts" / "check-post-text.sh"
@@ -38,8 +41,8 @@ ENDPOINTS = {"data": {"id": "deepseek/deepseek-v4.1-flash", "architecture": {"in
 POOL = [  # distinct on purpose: two posts at >= 85% similarity are rejected
     ["วันนี้มีข่าวเมกา 2 ทุ่มครึ่งนะครับ", "คืนนี้อาจจะไม่รถไฟเหาะเท่าเมื่อวาน"],
     ["อีกครึ่งชั่วโมงอังกฤษประกาศเงินเฟ้อนะครับ", "คนเทรด GBPUSD ระวังสเปรดถ่างหน่อย"],
-    ["ทองลากแรงแบบนี้อย่าพึ่งรีบสวนนะครับ", "รอให้กราฟเลือกทางก่อนค่อยตามก็ได้"],
-    ["เพิ่งเริ่มเทรดทองถามเรื่อง SL กันเยอะครับ", "แต่ ให้คำนวณ Lot จากระยะที่พอร์ตรับไหวก่อน"],
+    ["ทองลากแรงแบบนี้อย่าเพิ่งรีบสวนนะครับ", "รอให้กราฟเลือกทางก่อนค่อยตามก็ได้"],
+    ["เพิ่งเริ่มเทรดทองถามเรื่อง SL กันเยอะครับ", "แต่ให้คำนวณ Lot จากระยะที่พอร์ตรับไหวก่อน"],
     ["บ่ายนี้ตลาดเงียบๆ นะครับ", "ไม่ต้องรีบออกไม้ รอจังหวะสวยๆ ช่วงค่ำ"],
     ["เย็นนี้ค่าขายปลีกเมกาออกนะครับ", "ใครถือทองข้ามข่าวระวังกราฟสะบัดสองทาง"],
     ["พักผ่อนให้เต็มที่นะครับ", "สัปดาห์หน้าค่อยว่ากันใหม่"],
@@ -62,13 +65,17 @@ class FakeNet:
         self.chat_calls: list[dict] = []
         self.meta_calls: list[tuple] = []
         self.calendar = CAL
+        self.calendar_next: list = []  # ff_calendar_nextweek.json
         self.endpoints = ENDPOINTS
         self.chat = lambda payload, n: ok_reply(POOL[(n - 1) % len(POOL)])
 
     def __call__(self, url, payload=None, key=None, timeout=120):
-        if url == gw.CALENDAR_URL:
+        if url in (gw.CALENDAR_URL, gw.CALENDAR_NEXT_URL):
             self.meta_calls.append((url, key))
-            return self.calendar
+            r = self.calendar if url == gw.CALENDAR_URL else self.calendar_next
+            if isinstance(r, Exception):
+                raise r
+            return r
         if url.endswith("/endpoints"):
             self.meta_calls.append((url, key))
             return self.endpoints
@@ -87,6 +94,12 @@ def _no_network(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", refuse)
     monkeypatch.setattr(socket, "create_connection", refuse)
     monkeypatch.setattr(gw, "_secret", "")
+
+
+@pytest.fixture(autouse=True)
+def _clock(monkeypatch):
+    monkeypatch.setattr(gw, "today_th", lambda: date(2026, 12, 15))  # a Tuesday: 16-18 Dec are this week, 21 Dec next
+    monkeypatch.setattr(pe, "today_th", lambda: date(2026, 12, 15))
 
 
 @pytest.fixture
@@ -111,10 +124,13 @@ def make_queue(path: Path, rows=()):
     return path
 
 
-def args(tmp_path, *, start="2026-12-16", end="2026-12-16", rooms="VIP,TradeTech", cap="1", extra=(), out="out", queue=None):
+def args(tmp_path, *, start="2026-12-16", end="2026-12-16", rooms="VIP,TradeTech", cap="1", extra=(), out="out", queue=None,
+         examples=None):
     q = queue or (tmp_path / "queue.db" if (tmp_path / "queue.db").exists() else make_queue(tmp_path / "queue.db"))
+    ex = examples or tmp_path / "no-examples"  # never the real folder: it holds approved post text
     return ["--start", start, "--end", end, "--rooms", rooms, "--model", "deepseek/deepseek-v4.1-flash",
-            "--max-usd", cap, "--out", str(tmp_path / out), "--dry-run", "--queue-db", str(q), *extra]
+            "--max-usd", cap, "--out", str(tmp_path / out), "--dry-run", "--queue-db", str(q),
+            "--examples-dir", str(ex), *extra]
 
 
 def week(tmp_path, out="out"):
@@ -628,3 +644,405 @@ def test_the_script_never_imports_a_posting_or_queue_writer():
     src = (REPO / "scripts" / "line_autopost" / "gen_week.py").read_text(encoding="utf-8")
     for needle in ("winbox", "INSERT INTO", "UPDATE posts", "DELETE FROM", "post_envelope", "scp "):
         assert needle not in src, needle
+
+
+# ------------------------------------------------------------------ COO review 2026-12-16 (task-14ef9234)
+# Every text below is invented. The real approved posts are never read by a test and never committed.
+
+P = "ระวังสเปรดถ่างช่วงข่าวออกกันนะ"  # a made-up phrase of well over 16 Thai characters
+NEAR = ["วันนี้ข่าวเมกาออก 2 ทุ่มครึ่งนะครับ", "คืนนี้น่าจะเงียบกว่าเมื่อวานนี้"]  # a near copy of POOL[0] (0.78): over 0.6, under the 0.85 duplicate line
+
+
+def scripted(*replies):
+    seq = list(replies)
+    return lambda p, n: seq[n - 1] if n <= len(seq) else ok_reply(POOL[n % len(POOL)])
+
+
+def write_files(root: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        f = root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text, encoding="utf-8")
+    return root
+
+
+def summary(tmp_path, out="out"):
+    return json.loads((tmp_path / out / "summary.json").read_text(encoding="utf-8"))
+
+
+# ---- item 2: a bare "แต่ " opener is refused, and the prompt no longer teaches it
+
+def test_a_bubble_that_opens_with_a_bare_pivot_is_flagged():
+    assert gw.policy_flags(["วันนี้เงียบนะครับ", "แต่ ช่วงข่าวออกระวังหน่อย"]) == ["pivot_space"]
+    assert gw.policy_flags(["แต่   ช่วงข่าวออก"]) == ["pivot_space"]
+    assert gw.policy_flags(["แต่ช่วงข่าวออกระวังหน่อย"]) == []  # joined to the next word
+    assert gw.policy_flags(["ข่าวออกแล้ว แต่ ยังไม่ต้องรีบ"]) == []  # only an opener is refused, a mid-line pause is not
+
+
+def test_sanitize_voice_repairs_the_examples_and_the_sentences_that_teach_the_artifacts():
+    raw = ("3. **Spacing Signature (`แต่ ` + Spacebar, Zero Punctuation):**\n"
+           "**Signature habit:** pivot bubbles start with **`แต่ ` followed by one space**.\n"
+           "Write `อย่าพึ่ง` (spoken spelling, not stiff *อย่าเพิ่ง*), `ทับมือ`.\n"
+           "(`มีแต่น้อยครับ` / `แต่ ปู่ เขามี...`)\n"
+           "```\nแต่ ช่วงข่าวออกระวัง\n  แต่ ถ้าจะเข้า รอก่อน\nทองอย่าพึ่งรีบสวน ทับมือรอ\n```\n"
+           "4. any `แต่` pivot bubble starts with `แต่ ` (followed by a space).\n")
+    clean = gw.sanitize_voice(raw)
+    assert not re.search(r"แต่ +[ก-๙A-Za-z0-9(]", clean) and not re.search("อย่าพึ่ง|ทับมือ", clean), clean
+    assert "แต่ช่วงข่าวออกระวัง" in clean and "  แต่ถ้าจะเข้า รอก่อน" in clean and "`แต่ปู่ เขามี...`" in clean
+    assert "ทองอย่าเพิ่งรีบสวน พักมือรอ" in clean and "`อย่าเพิ่ง`" in clean and "มีแต่น้อยครับ" in clean  # nothing else touched
+    assert "no space" in clean and "never `แต่` and a space" in clean
+
+
+def test_the_real_gob_g_skill_teaches_none_of_the_artifacts_once_sanitized():
+    skill = (REPO / ".claude" / "skills" / "CMO_Standard_GobAndG_LineVoice" / "SKILL.md").read_text(encoding="utf-8")
+    clean = gw.sanitize_voice(gw.drop_sections(skill, ("## When to invoke", "### 3.", "## Field notes")))
+    assert not re.search(r"แต่ +[ก-๙A-Za-z0-9(]", clean), re.findall(r".*แต่ +[ก-๙A-Za-z0-9(].*", clean)[:3]
+    assert not re.search("อย่าพึ่ง|ทับมือ", clean)
+    assert "ครับ" in clean and "สเปรดถ่าง" in clean  # the rest of the voice is still there
+
+
+def test_the_prompt_carries_the_spelling_rules_and_one_angle_per_room(net, tmp_path):
+    assert gw.main(args(tmp_path)) == 0
+    system = net.chat_calls[0]["payload"]["messages"][0]["content"]
+    assert "never อย่าพึ่ง" in system and "never ทับมือ" in system and "Never open a bubble with แต่ followed by a space" in system
+    vip, tt = (net.chat_calls[i]["payload"]["messages"][1]["content"] for i in (0, 1))
+    assert gw.ROOM_ANGLE["VIP"] in vip and gw.ROOM_ANGLE["TradeTech"] not in vip
+    assert gw.ROOM_ANGLE["TradeTech"] in tt and gw.ROOM_ANGLE["VIP"] not in tt
+    assert "no bubble opens with แต่ and a space" in vip
+
+
+def test_a_pivot_opener_is_written_again_once_and_the_fixed_post_is_kept(net, tmp_path):
+    bad = ["ข่าวคืนนี้ระวังสเปรดนะครับ", "แต่ ช่วงข่าวออกรอก่อนก็ได้"]
+    net.chat = scripted(ok_reply(bad), ok_reply(POOL[0]))
+    assert gw.main(args(tmp_path, rooms="VIP")) == 0
+    first = week(tmp_path)[0]
+    assert (first["status"], first["bubbles"], first["flags"]) == ("ok", POOL[0], [])
+    assert first["rewrite"]["reasons"] == ["pivot_space"] and first["rewrite"]["first_bubbles"] == bad
+    ask = net.chat_calls[1]["payload"]["messages"]
+    assert ask[-1]["role"] == "user" and "Write this post again, once" in ask[-1]["content"] and "แต่ and a space" in ask[-1]["content"]
+    assert ask[-2]["role"] == "assistant" and "ข่าวคืนนี้" in ask[-2]["content"]
+    assert first["cost_usd"] == pytest.approx(0.002) and summary(tmp_path)["rewrite"]["by_reason"] == {"pivot_space": 1}
+
+
+def test_a_pivot_opener_that_survives_the_rewrite_is_rejected(net, tmp_path):
+    bad = ["ข่าวคืนนี้ระวังสเปรดนะครับ", "แต่ ช่วงข่าวออกรอก่อนก็ได้"]
+    net.chat = scripted(ok_reply(bad), ok_reply(bad))
+    gw.main(args(tmp_path, rooms="VIP"))
+    r = week(tmp_path)[0]
+    assert r["status"] == "rejected" and r["flags"] == ["pivot_space"] and len(net.chat_calls) >= 2
+    assert summary(tmp_path)["rewrite"]["left_after"]["pivot_space"] == 1
+
+
+# ---- item 4: the two misspellings
+
+@pytest.mark.parametrize("text,bad", [
+    ("ทองลากแรงแบบนี้อย่าพึ่งรีบสวนนะครับ", True), ("ช่วงนี้ตลาดเงียบ ทับมือรอจังหวะก่อนนะครับ", True),
+    ("ทองลากแรงแบบนี้อย่าเพิ่งรีบสวนนะครับ", False), ("ช่วงนี้ตลาดเงียบ พักมือรอจังหวะก่อนนะครับ", False),
+    ("อย่าพึ่งพาคำแนะนำคนอื่นอย่างเดียว", False), ("วางมือทับมือแล้วนั่งรอ", False),
+])
+def test_the_misspelling_rule_lives_in_gen_week_only(text, bad):
+    # CEO Q-20261215-2034-a3fc: correct spelling for the LINE autopost only; the shared gate keeps both spellings.
+    flagged = any(f.startswith("misspelling:") for f in gw.policy_flags([text]))
+    gate = gw.run_gate([text], CHECKER)
+    assert flagged is bad and gate["ran"] and gate["exit"] == 0, (text, gate)
+
+
+def test_a_misspelling_is_written_again_with_the_fix_named(net, tmp_path):
+    net.chat = scripted(ok_reply(["ทองลากแรงนะครับ", "อย่าพึ่งรีบสวนช่วงนี้"]), ok_reply(POOL[0]))
+    gw.main(args(tmp_path, rooms="VIP"))
+    r = week(tmp_path)[0]
+    assert r["status"] == "ok" and r["rewrite"]["reasons"] == ["misspelling"]
+    assert "อย่าพึ่ง must be อย่าเพิ่ง" in net.chat_calls[1]["payload"]["messages"][-1]["content"]
+
+
+def test_two_reasons_still_cost_one_rewrite_and_name_both(net, tmp_path):
+    net.chat = scripted(ok_reply(["ทองลากแรงนะครับ", "แต่ อย่าพึ่งรีบสวนช่วงนี้"]), ok_reply(POOL[0]))
+    gw.main(args(tmp_path, rooms="VIP"))
+    r = week(tmp_path)[0]
+    assert r["rewrite"]["reasons"] == ["pivot_space", "misspelling"]
+    note = net.chat_calls[1]["payload"]["messages"][-1]["content"]
+    assert "แต่ and a space" in note and "อย่าพึ่ง must be" in note
+    assert len([c for c in net.chat_calls[:2]]) == 2 and r["attempts"] == 1
+
+
+# ---- item 3: a phrase of 4+ Thai words used twice already
+
+def test_repeated_phrases_need_16_thai_characters_and_a_third_use():
+    assert len("ระวังสเปรดถ่าง") == 14 < gw.PHRASE_MIN_CHARS <= len(P)
+    hist = [["เช้านี้เงียบ", "ใครถือไม้ " + P], ["บ่ายนี้ข่าวออก", P + " ด้วยนะครับ"]]
+    assert gw.repeated_phrases(hist, ["คืนนี้อีกที", "อย่าลืม " + P]) == [P]
+    assert gw.repeated_phrases(hist[:1], ["อย่าลืม " + P]) == []  # one earlier use: this would be the second, allowed
+    assert gw.repeated_phrases(hist, ["ระวังสเปรดถ่าง"]) == []  # 14 characters is under 4 words
+    assert gw.repeated_phrases(hist, ["อย่าลืม ระวังสเปรดถ่าง ช่วงข่าวออก กันนะ"]) == [P]  # a breath pause changes nothing
+    fixed = [["อีก 30 นาที"]] * 3
+    assert gw.repeated_phrases(fixed, ["อีก 30 นาที"]) == []  # digits end a run: a fixed opener never counts
+
+
+def test_a_phrase_used_twice_is_written_again_with_a_do_not_reuse_list(net, tmp_path):
+    net.chat = scripted(ok_reply(["เช้านี้ตลาดเงียบนะครับ", "ช่วงบ่ายค่อยดูอีกที " + P]),
+                        ok_reply(["บ่ายนี้ข่าวอังกฤษออกนะครับ", "ใครถือคู่ปอนด์ " + P]),
+                        ok_reply(["คืนนี้ข่าวเมกานะครับ", "ทองคำก็ขยับได้ " + P]),
+                        ok_reply(["คืนนี้ข่าวเมกานะครับ", "ทองคำขยับแรงได้เหมือนกัน"]))
+    assert gw.main(args(tmp_path, rooms="VIP")) == 0
+    rows = week(tmp_path)
+    assert [r["rewrite"]["reasons"] for r in rows[:3]] == [[], [], ["repeat_phrase"]]
+    ask = net.chat_calls[3]["payload"]["messages"][-1]["content"]
+    assert "Do not reuse these phrases" in ask and P in ask and rows[2]["bubbles"][1] == "ทองคำขยับแรงได้เหมือนกัน"
+    s = summary(tmp_path)["rewrite"]
+    assert s["by_reason"] == {"repeat_phrase": 1} and s["slots_rewritten"] == 1 and s["left_after"]["repeat_phrase"] == 0
+    assert s["limits"]["phrase_min_chars"] == 16 and s["limits"]["phrase_max_uses"] == 2
+
+
+def test_last_weeks_approved_posts_count_toward_the_repeat_limit(net, tmp_path):
+    ex = write_files(tmp_path / "examples", {
+        "2026-12-10/assets/vip_1_morning.txt": "เช้านี้เงียบนะครับ\nใครถือไม้ " + P + "\n",
+        "2026-12-11/assets/tt_1_midday.txt": "บ่ายนี้ข่าวออกนะครับ\n" + P + " ด้วยนะครับ\n",
+        "2026-12-01/assets/vip_1_morning.txt": "นานเกินไปแล้ว " + P + "\n",  # older than 7 days: not history
+    })
+    net.chat = scripted(ok_reply(["เช้านี้ตลาดเงียบนะครับ", "ช่วงบ่ายค่อยดูอีกที " + P]), ok_reply(POOL[1]))
+    gw.main(args(tmp_path, rooms="VIP", examples=ex))
+    assert summary(tmp_path)["history_posts"] == 2
+    assert week(tmp_path)[0]["rewrite"]["reasons"] == ["repeat_phrase"] and P in net.chat_calls[1]["payload"]["messages"][-1]["content"]
+
+
+# ---- item 5: the two rooms must read differently for one slot
+
+def test_the_two_rooms_near_copies_are_written_again_once(net, tmp_path):
+    assert 0.6 < gw.similarity(POOL[0], NEAR) < gw.DUP_THRESHOLD
+    net.chat = scripted(ok_reply(POOL[0]), ok_reply(NEAR), ok_reply(POOL[3]))
+    gw.main(args(tmp_path))
+    vip, tt = week(tmp_path)[:2]
+    assert tt["rewrite"]["reasons"] == ["too_similar"] and tt["rewrite"]["done"] and tt["bubbles"] == POOL[3]
+    assert tt["similarity_to_other"] < gw.SIMILAR_RETRY and tt["status"] == "ok" and vip["rewrite"]["reasons"] == []
+    assert "Too close to the other room's post" in net.chat_calls[2]["payload"]["messages"][-1]["content"]
+    r = summary(tmp_path)["rewrite"]
+    assert r["by_reason"] == {"too_similar": 1} and r["left_after"]["too_similar"] == 0
+
+
+def test_a_pair_under_the_limit_is_not_written_again(net, tmp_path):
+    gw.main(args(tmp_path))
+    assert all(r["rewrite"]["reasons"] == [] for r in week(tmp_path)) and summary(tmp_path)["rewrite"]["slots_flagged"] == 0
+
+
+def test_a_rewrite_that_breaks_a_hard_rule_loses_to_the_first_post(net, tmp_path):
+    net.chat = scripted(ok_reply(POOL[0]), ok_reply(NEAR), ok_reply(["ข่าวคืนนี้ — ระวังสเปรดนะครับ"]))
+    gw.main(args(tmp_path))
+    tt = week(tmp_path)[1]
+    assert tt["bubbles"] == NEAR and tt["status"] == "ok" and tt["rewrite"]["result"].startswith("kept_first: the rewrite broke")
+    assert summary(tmp_path)["rewrite"]["left_after"]["too_similar"] == 1  # still counted, never hidden
+
+
+def test_a_rewrite_that_does_not_fit_the_cap_keeps_the_first_post_and_stops_the_run(net, tmp_path, monkeypatch):
+    monkeypatch.setattr(gw.Run, "reserve", lambda self, m: 0.004)
+    net.chat = scripted(ok_reply(["ข่าวคืนนี้ระวังสเปรดนะครับ", "แต่ ช่วงข่าวออกรอก่อนก็ได้"]))
+    assert gw.main(args(tmp_path, rooms="VIP", cap="0.0045")) == gw.EXIT_CAP
+    r = week(tmp_path)[0]
+    assert r["rewrite"]["result"] == "kept_first: CapReached" and r["bubbles"] and len(net.chat_calls) == 1
+    assert summary(tmp_path)["spent_usd"] <= 0.0045
+
+
+def test_the_worst_case_line_counts_the_rewrite(net, tmp_path, capsys):
+    gw.main(args(tmp_path, extra=["--plan-only"]))
+    assert "worst case if every slot needs both attempts and a rewrite" in capsys.readouterr().out
+
+
+# ---- item 1: voice examples from the pulled folder
+
+EX_FILES = {
+    "2026-12-14/assets/vip_1_morning.txt": "เช้านี้ตลาดเงียบๆ นะครับ\nแต่ ช่วงบ่ายค่อยดูอีกที อย่าพึ่งรีบ\n",  # artifacts to repair
+    "2026-12-14/assets/vip_xm.txt": "โปรสมมติ https://example.com\n",  # ad-hoc promo: not a slot asset
+    "2026-12-14/assets/tt_1_midday.txt": "ตั้ง SL ให้พอดีก่อนนะครับ\n",
+    "2026-12-10/assets/tt_2_prenews.txt": "อีก 30 นาทีข่าวนะครับ\nพักมือรอก่อนก็ได้\n",
+    "2026-12-15/notes.txt": "ไม่ใช่ assets\n",
+    "junk/assets/vip_1_x.txt": "ไม่ใช่โฟลเดอร์วันที่\n",
+}
+
+
+def test_the_example_folder_reader_takes_the_slot_assets_newest_first(tmp_path):
+    root = write_files(tmp_path / "ex", EX_FILES)
+    (root / "2026-12-12" / "assets").mkdir(parents=True)
+    (root / "2026-12-12" / "assets" / "vip_2_afternoon.txt").write_bytes("\ufeffบ่ายวันศุกร์นะครับ\n\n".encode("utf-8"))  # BOM, blank line
+    posts = gw.load_example_dir(root)
+    assert [(p["room"], str(p["date"]), p["slot"]) for p in posts] == [
+        ("TradeTech", "2026-12-14", 1), ("VIP", "2026-12-14", 1), ("VIP", "2026-12-12", 2), ("TradeTech", "2026-12-10", 2)]
+    assert posts[2]["lines"] == ["บ่ายวันศุกร์นะครับ"]
+    assert gw.load_example_dir(tmp_path / "missing") == []
+
+
+def test_dir_examples_are_repaired_before_they_reach_the_prompt(tmp_path):
+    posts = gw.load_example_dir(write_files(tmp_path / "ex", EX_FILES))
+    vip = next(p for p in posts if p["room"] == "VIP")
+    assert gw.usable_example("\n".join(vip["lines"])) is None  # as approved it carries both artifacts
+    ex = gw.pick_dir_examples(posts, ["VIP", "TradeTech"], 4)
+    assert ex["VIP"] == ["เช้านี้ตลาดเงียบๆ นะครับ\nแต่ช่วงบ่ายค่อยดูอีกที อย่าเพิ่งรีบ"]
+    assert ex["TradeTech"] == ["ตั้ง SL ให้พอดีก่อนนะครับ", "อีก 30 นาทีข่าวนะครับ\nพักมือรอก่อนก็ได้"]
+    assert gw.pick_dir_examples(posts, ["TradeTech"], 1)["TradeTech"] == ["ตั้ง SL ให้พอดีก่อนนะครับ"]  # up to N per room
+
+
+def test_examples_reach_the_model_and_the_summary(net, tmp_path):
+    ex = write_files(tmp_path / "ex", EX_FILES)
+    gw.main(args(tmp_path, examples=ex))
+    system = net.chat_calls[0]["payload"]["messages"][0]["content"]
+    assert "PAST POSTED MESSAGES" in system and "แต่ช่วงบ่ายค่อยดูอีกที อย่าเพิ่งรีบ" in system and "อย่าพึ่งรีบ" not in system
+    assert "https://example.com" not in system
+    s = summary(tmp_path)
+    assert s["examples_used"] == {"VIP": 1, "TradeTech": 2} and s["examples_source"] == {"VIP": "examples-dir", "TradeTech": "examples-dir"}
+    assert s["history_posts"] == 3 and s["examples_dir"] == str(ex)
+
+
+def test_queue_db_only_fills_a_room_the_folder_gave_nothing_for(net, tmp_path, capsys):
+    q = make_queue(tmp_path / "queue.db", [("MoonieX TradeTech", "ตั้ง SL ให้พอดีนะครับ", "2026-12-10T02:00:00Z", "posted")])
+    ex = write_files(tmp_path / "ex", {"2026-12-14/assets/vip_1_morning.txt": "เช้านี้ตลาดเงียบๆ นะครับ\n"})
+    gw.main(args(tmp_path, examples=ex, queue=q))
+    assert summary(tmp_path)["examples_source"] == {"VIP": "examples-dir", "TradeTech": "queue.db"}
+    gw.main(args(tmp_path, out="o2", examples=tmp_path / "none", queue=make_queue(tmp_path / "empty.db")))
+    assert summary(tmp_path, "o2")["examples_source"] == {"VIP": "none", "TradeTech": "none"}
+    assert "WARNING: no voice examples for VIP: run scripts/line_autopost/pull_examples.py first" in capsys.readouterr().out
+
+
+# ---- item 6: the calendar feeds
+
+def feed(day_et: str, title="CPI m/m", cur="USD"):
+    return {"title": title, "country": cur, "date": f"{day_et}T08:30:00-05:00", "impact": "High"}
+
+
+def sunday(monkeypatch, d=date(2026, 12, 20)):
+    monkeypatch.setattr(gw, "today_th", lambda: d)
+
+
+def feeds_read(net):
+    return [u.rsplit("/", 1)[1] for u, _ in net.meta_calls if "ff_calendar" in u]
+
+
+def test_feed_weeks_follow_the_monday_to_sunday_week_of_today():
+    d = date.fromisoformat
+    assert gw.feed_weeks([d("2026-12-16"), d("2026-12-18")], d("2026-12-15")) == [0]
+    assert gw.feed_weeks([d("2026-12-21"), d("2026-12-27")], d("2026-12-20")) == [1]  # a Sunday run: the week after it is next week
+    assert gw.feed_weeks([d("2026-12-16"), d("2026-12-21")], d("2026-12-15")) == [0, 1]
+    ev, _ = gw.parse_calendar([feed("2026-12-16")])
+    assert gw.missing_days([d("2026-12-16"), d("2026-12-19"), d("2026-12-20"), d("2026-12-21")], ev) == [d("2026-12-21")]  # weekend needs no feed
+
+
+def test_a_run_that_starts_next_week_reads_the_nextweek_feed_only(net, tmp_path, monkeypatch):
+    sunday(monkeypatch)
+    net.calendar = RuntimeError("the this-week feed must not be read")
+    net.calendar_next = [feed("2026-12-21", "Retail Sales m/m"), feed("2026-12-22")]
+    assert gw.main(args(tmp_path, start="2026-12-21", end="2026-12-22")) == 0
+    assert feeds_read(net) == ["ff_calendar_nextweek.json"]
+    assert summary(tmp_path)["calendar_feeds"] == ["ff_calendar_nextweek.json"]
+    assert any(r["events"] for r in week(tmp_path))  # the Monday and Tuesday slots saw real events
+
+
+def test_a_request_across_two_weeks_reads_both_feeds_and_gets_monday(net, tmp_path):
+    net.calendar_next = [feed("2026-12-21")]
+    assert gw.main(args(tmp_path, start="2026-12-16", end="2026-12-21", rooms="VIP")) == 0
+    assert feeds_read(net) == ["ff_calendar_thisweek.json", "ff_calendar_nextweek.json"]
+    monday = [r for r in week(tmp_path) if r["date"] == "2026-12-21"]
+    assert monday and any(r["events"] for r in monday)  # the day that came out empty in the dry run
+    assert not [n for n in summary(tmp_path)["notes"] if "no data" in n]  # the weekend gave no false alarm either
+
+
+def test_a_weekday_with_no_feed_stops_the_run_before_any_call(net, tmp_path, capsys):
+    net.calendar_next = []  # the 2026-12-16 dry run: the feed ended on Friday and Mon 21 Dec came out empty
+    assert gw.main(args(tmp_path, start="2026-12-16", end="2026-12-21")) == gw.EXIT_BAD
+    err = capsys.readouterr().err
+    assert "no data for 2026-12-21" in err and "2026-12-19" not in err and "2026-12-20" not in err  # weekend days need none
+    assert "ff_calendar_thisweek.json" in err and "ff_calendar_nextweek.json" in err and "Nothing was generated" in err
+    assert net.chat_calls == [] and not (tmp_path / "out").exists()
+    assert gw.main(args(tmp_path, start="2026-12-16", end="2026-12-21", extra=["--plan-only"])) == gw.EXIT_BAD
+
+
+def test_the_other_feed_is_tried_when_the_week_rolled_over_on_the_sites_own_clock(net, tmp_path, monkeypatch):
+    sunday(monkeypatch)
+    net.calendar_next = [feed("2026-12-28")]  # already the week after: the site rolled before this Sunday run
+    net.calendar = [feed("2026-12-21"), feed("2026-12-22")]
+    assert gw.main(args(tmp_path, start="2026-12-21", end="2026-12-22")) == 0
+    assert feeds_read(net) == ["ff_calendar_nextweek.json", "ff_calendar_thisweek.json"]
+
+
+def test_a_feed_that_cannot_be_read_stops_the_run_and_names_it(net, tmp_path, capsys):
+    net.calendar = gw.ApiError(429, "slow down")
+    assert gw.main(args(tmp_path)) == gw.EXIT_BAD
+    assert "ff_calendar_thisweek.json" in capsys.readouterr().err and net.chat_calls == []
+
+
+def test_a_weekend_only_request_needs_no_calendar_data(net, tmp_path):
+    net.calendar = []
+    assert gw.main(args(tmp_path, start="2026-12-19", end="2026-12-20")) == 0
+    assert {r["kind"] for r in week(tmp_path)} == {"weekend"}
+
+
+def test_a_calendar_file_is_held_to_the_same_coverage_rule(net, tmp_path, capsys):
+    f = tmp_path / "cal.json"
+    f.write_text(json.dumps(CAL), encoding="utf-8")
+    assert gw.main(args(tmp_path, end="2026-12-18", extra=["--calendar-file", str(f)])) == 0
+    assert feeds_read(net) == [] and summary(tmp_path)["calendar_feeds"] == [str(f)]
+    assert gw.main(args(tmp_path, out="o2", end="2026-12-21", extra=["--calendar-file", str(f)])) == gw.EXIT_BAD
+    assert "no data for 2026-12-21" in capsys.readouterr().err
+
+
+# ---- item 1: pull_examples (read-only on the box, nothing in the repo)
+
+class FakeBox:
+    """Stands in for ssh and scp. Real git answers the repo question; the box is a list of day folders."""
+
+    def __init__(self, days, fail_ssh=False):
+        self.days, self.fail_ssh, self.calls = days, fail_ssh, []
+
+    def __call__(self, cmd, timeout=120):
+        self.calls.append(cmd)
+        if cmd[0] == "git":
+            return subprocess.run(cmd, capture_output=True, text=True)
+        if cmd[0] == "ssh":
+            return subprocess.CompletedProcess(cmd, 255 if self.fail_ssh else 0, "\n".join(self.days) + "\n", "")
+        day = re.search(r"/(\d{4}-\d{2}-\d{2})/assets/", cmd[-2]).group(1)
+        if day not in self.days:
+            return subprocess.CompletedProcess(cmd, 1, "", "no match")
+        Path(cmd[-1], "vip_1_morning.txt").write_text(f"ข้อความสมมติของวัน {day}\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+def test_pull_examples_copies_the_last_28_days_and_only_reads_the_box(tmp_path, monkeypatch, capsys):
+    box = FakeBox(["2026-11-10", "2026-11-17", "2026-12-14", "2026-12-15", "junk", "2026-13-45"])
+    monkeypatch.setattr(pe, "run", box)
+    dest = tmp_path / "pulled"
+    assert pe.main(["--dest", str(dest)]) == 0
+    assert sorted(p.name for p in dest.iterdir()) == ["2026-11-17", "2026-12-14", "2026-12-15"]  # 28 days back, none older
+    assert (dest / "2026-12-15" / "assets" / "vip_1_morning.txt").is_file()
+    ssh = [c for c in box.calls if c[0] == "ssh"]
+    assert len(ssh) == 1 and "Get-ChildItem -Directory -Name" in ssh[0][-1]
+    assert not any(w in ssh[0][-1] for w in ("Remove-", "Set-", "Out-File", "Move-", "Copy-", "New-", "del ", "rm ", ">"))
+    scp = [c for c in box.calls if c[0] == "scp"]
+    assert len(scp) == 3 and all(c[-2].startswith("winbox:C:/Users/") and c[-2].endswith("/assets/*.txt") for c in scp)
+    assert all(str(dest) in c[-1] for c in scp)  # every copy goes from the box to the local folder, never the other way
+    out = capsys.readouterr().out
+    assert "3 day folders" in out and "ข้อความสมมติ" not in out  # counts only, never the text
+
+
+def test_pull_examples_refuses_a_folder_that_git_would_track(tmp_path, monkeypatch, capsys):
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    box = FakeBox(["2026-12-15"])
+    monkeypatch.setattr(pe, "run", box)
+    assert pe.main(["--dest", str(repo / "posts")]) == 2
+    assert "git would track it" in capsys.readouterr().err and not (repo / "posts").exists()
+    assert not [c for c in box.calls if c[0] in ("ssh", "scp")]  # refused before the box was touched
+    (repo / ".gitignore").write_text("/posts/\n", encoding="utf-8")  # the HQ repo ignores /Work/* the same way
+    assert pe.main(["--dest", str(repo / "posts")]) == 0 and (repo / "posts" / "2026-12-15").is_dir()
+
+
+def test_pull_examples_exit_codes_and_argument_guards(tmp_path, monkeypatch):
+    monkeypatch.setattr(pe, "run", FakeBox([], fail_ssh=True))
+    assert pe.main(["--dest", str(tmp_path / "a")]) == 3  # the box did not answer
+    monkeypatch.setattr(pe, "run", FakeBox(["2026-12-15"]))
+    monkeypatch.setattr(pe, "pull_day", lambda *a, **k: 0)
+    assert pe.main(["--dest", str(tmp_path / "b")]) == 1  # answered, but nothing came back
+    for bad in (["--days", "0"], ["--days", "91"], ["--remote-dir", "C:/x'; Remove-Item -r /"], ["--host", "a b"]):
+        with pytest.raises(SystemExit) as e:
+            pe.main(["--dest", str(tmp_path / "c"), *bad])
+        assert e.value.code == 2
+
+
+def test_the_pull_step_lives_outside_the_generator():
+    src = (REPO / "scripts" / "line_autopost" / "gen_week.py").read_text(encoding="utf-8")
+    assert "pull_examples" in src and "import pull_examples" not in src  # a spend card runs gen_week.py's bytes alone
