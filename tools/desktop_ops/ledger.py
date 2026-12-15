@@ -277,36 +277,55 @@ class Ledger:
         kind: str = "reply",
         threshold: float = NEAR_DUPLICATE_RATIO,
         window_h: int = DEDUP_WINDOW_H,
+        near_window_h: int | None = None,
         extra_recent: list[str] | None = None,
     ) -> None:
         """Raise DuplicateTextError if `text` equals or nearly equals a recent reply of ours.
-        `extra_recent` lets the caller add texts seen live on the page (hand replies too)."""
+
+        `window_h` is how far back an IDENTICAL text counts. `near_window_h` is how far back a NEAR
+        duplicate (similarity >= threshold) counts; None means the same as `window_h`. A consumer
+        that answers many people with a short, same-shaped invite sets it short: copy-paste across
+        users is a burst, not a thing that repeats a week later (CTO iter 1b, 2026-12-15).
+        `extra_recent` lets the caller add texts seen live on the page (hand replies too); those are
+        always compared, window or not."""
         norm, sha = fingerprint(text)
         if not norm:
             return
-        cutoff = _iso(self._clock() - timedelta(hours=max(1, window_h)))
+        now = self._clock()
+        cutoff = _iso(now - timedelta(hours=max(1, window_h)))
+        near_cutoff = _iso(now - timedelta(hours=max(1, near_window_h if near_window_h is not None else window_h)))
         with self._conn() as c:
             rows = c.execute(
-                "SELECT text_sha, text_norm FROM actions WHERE account=? AND kind=? AND text_norm!=''"
+                "SELECT text_sha, text_norm, updated_at FROM actions WHERE account=? AND kind=? AND text_norm!=''"
                 " AND status IN ('sending','sent','unsure') AND updated_at>=?"
                 " ORDER BY updated_at DESC LIMIT 400",
                 (account, kind, cutoff),
             ).fetchall()
-        prior = [(r[0], r[1]) for r in rows]
+        prior = [(r[0], r[1], r[2] >= near_cutoff) for r in rows]
         for t in extra_recent or []:
             n2, s2 = fingerprint(t)
             if n2:
-                prior.append((s2, n2))
-        for p_sha, p_norm in prior:
+                prior.append((s2, n2, True))
+        for p_sha, p_norm, near_ok in prior:
             if p_sha == sha:
                 raise DuplicateTextError(f"identical to a recent reply (sha {sha[:10]})")
-            if len(norm) >= MIN_NEAR_DUP_CHARS and len(p_norm) >= MIN_NEAR_DUP_CHARS:
+            if near_ok and len(norm) >= MIN_NEAR_DUP_CHARS and len(p_norm) >= MIN_NEAR_DUP_CHARS:
                 shorter, longer = sorted((len(norm), len(p_norm)))
                 if shorter / longer < threshold * 0.75:
                     continue
                 ratio = similarity(norm, p_norm)
                 if ratio >= threshold:
                     raise DuplicateTextError(f"near-duplicate {ratio:.0%} of a recent reply")
+
+    def recent_texts(self, account: str, *, kind: str = "reply", since_h: int = DEDUP_WINDOW_H) -> list[str]:
+        """Texts of our sending/sent/unsure actions of `kind` in the last `since_h` hours, newest first.
+        A writer uses it to steer away from what was just said; assert_text_unique is still the guard."""
+        cutoff = _iso(self._clock() - timedelta(hours=max(1, since_h)))
+        with self._conn() as c:
+            return [r[0] for r in c.execute(
+                "SELECT text FROM actions WHERE account=? AND kind=? AND text!=''"
+                " AND status IN ('sending','sent','unsure') AND updated_at>=? ORDER BY updated_at DESC LIMIT 400",
+                (account, kind, cutoff)).fetchall()]
 
     # -- crash recovery -------------------------------------------------------------------
     def stuck_sending(self, account: str) -> list[dict]:

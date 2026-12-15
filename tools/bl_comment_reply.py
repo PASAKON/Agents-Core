@@ -8,6 +8,7 @@ official TikTok API only. Plan: SomPong docs/plans/2026-12-15-tiktok-comment-rep
 evidence: docs/design/bl-comment-reply.md and docs/design/desktop-ops.md.
 
     python3 tools/bl_comment_reply.py --dry-run --clip-title "โบรกสายมืด กินเงิน 2 ต่อ" [--no-model]
+    python3 tools/bl_comment_reply.py --dry-run --item-id <TikTok itemId> [--no-model]       # exact clip
     python3 tools/bl_comment_reply.py --dry-run --from-json comments.json --no-model
     python3 tools/bl_comment_reply.py --live ...        # OFF: needs three keys, see check_live_gate()
 
@@ -82,9 +83,13 @@ DEFAULT_MAX_USD = 0.05
 EST_USD_PER_M_IN, EST_USD_PER_M_OUT = 0.30, 1.20
 EST_CALL_USD = 0.002  # reserved before every call, so the cap can never be crossed by one call
 
-EXIT_OK, EXIT_ERROR, EXIT_LOCK, EXIT_CAPTCHA, EXIT_SIGNED_OUT, EXIT_LIVE_REFUSED = 0, 1, 2, 3, 4, 5
+EXIT_OK, EXIT_ERROR, EXIT_LOCK, EXIT_CAPTCHA, EXIT_SIGNED_OUT, EXIT_LIVE_REFUSED, EXIT_SELECTORS_STALE = 0, 1, 2, 3, 4, 5, 6
 
 PUBLIC_MAX_CHARS = 140       # TikTok caps a comment at 150; keep a margin
+# Duplicate-text windows (CTO iter 1b, 2026-12-15): the guard is for cross-user copy-paste, which is a burst, so a
+# near duplicate counts for 6 hours; an identical text for 3 days. The kit's own default stays 14 days for both.
+EXACT_DUP_WINDOW_H = 72
+NEAR_DUP_WINDOW_H = 6
 TH_TZ = pacing.TH_TZ
 
 
@@ -361,6 +366,8 @@ class Comment:
     status: str = ""                   # PUBLIC / HIDDEN
     created_at: str = ""
     dm_thread: str = ""                # offline fixtures only: the DM thread state to use in a dry run
+    item_id: str = ""                  # the clip (TikTok itemId) the comment sits under; "" when the source has none
+    item_desc: str = ""                # that clip's caption as TikTok returns it
 
     @property
     def creator_replied(self) -> bool:
@@ -376,10 +383,11 @@ def _first(d: dict, keys: tuple[str, ...]) -> Any:
 
 def _handle_of(raw: dict) -> str:
     user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
-    h = _first(raw, ("handle", "unique_id", "username", "user_name", "author"))
+    h = _first(raw, ("handle", "unique_id", "uniqueId", "username", "user_name", "author"))
     if isinstance(h, dict):
-        h = _first(h, ("unique_id", "handle", "username"))
-    return str(h or user.get("unique_id") or user.get("handle") or user.get("username") or "").lstrip("@")
+        h = _first(h, ("unique_id", "uniqueId", "handle", "username"))
+    return str(h or user.get("unique_id") or user.get("uniqueId") or user.get("handle")
+               or user.get("username") or "").lstrip("@")
 
 
 def _is_ours_raw(raw: dict, our_handles: frozenset[str]) -> bool:
@@ -392,18 +400,19 @@ def _is_ours_raw(raw: dict, our_handles: frozenset[str]) -> bool:
 
 def _parent_id(raw: dict) -> str:
     """TikTok writes "0" (or nothing) for a top-level comment."""
-    p = str(_first(raw, ("parent_comment_id", "parent_id", "reply_id")) or "").strip()
+    p = str(_first(raw, ("parent_comment_id", "parentCommentId", "parent_id", "reply_id")) or "").strip()
     return "" if p in ("", "0") else p
 
 
 def _comment_from_raw(raw: dict, our_handles: frozenset[str]) -> Comment:
-    cid = _first(raw, ("comment_id", "cid", "id"))
+    cid = _first(raw, ("comment_id", "commentId", "cid", "id"))
     if cid is None:
         raise ValueError(f"comment without an id; keys={list(raw)[:12]}")
-    liked = _first(raw, ("liked", "liked_by_creator", "is_author_digged", "author_digged", "is_liked"))
+    liked = _first(raw, ("liked", "hasCreatorLiked", "liked_by_creator", "is_author_digged", "author_digged", "is_liked"))
     reply_list = _first(raw, ("replies", "reply_comment", "reply_list", "children"))
     replies = [_comment_from_raw(r, our_handles) for r in reply_list] if isinstance(reply_list, list) else []
-    count = _first(raw, ("reply_count", "reply_comment_total", "reply_total", "children_count"))
+    item = raw.get("item") if isinstance(raw.get("item"), dict) else {}
+    count = _first(raw, ("reply_count", "replyCount", "reply_comment_total", "reply_total", "children_count"))
     return Comment(
         comment_id=str(cid),
         author=_handle_of(raw),
@@ -415,8 +424,10 @@ def _comment_from_raw(raw: dict, our_handles: frozenset[str]) -> Comment:
         replies=replies,
         replies_loaded=bool(replies) or raw.get("replies_loaded", True) is not False,
         status=str(raw.get("status") or ""),
-        created_at=str(_first(raw, ("create_time", "created_at", "posted_at", "time")) or ""),
+        created_at=str(_first(raw, ("create_time", "createTime", "created_at", "posted_at", "time")) or ""),
         dm_thread=str(raw.get("dm_thread") or ""),
+        item_id=str(item.get("itemId") or item.get("item_id") or raw.get("item_id") or ""),
+        item_desc=str(item.get("desc") or raw.get("item_desc") or ""),
     )
 
 
@@ -477,13 +488,46 @@ INTEREST_RE = re.compile(r"สนใจ|ขอรายละเอียด|ข
 NEG_INTEREST_RE = re.compile(r"(?:ไม่|ม่าย|ไม่ค่อย|เลิก|หมด)\s*(?:สนใจ|อยาก)|ไม่ได้สนใจ|not interested|ไม่เอา", re.I)
 
 
+# A QUESTION about the rebate, the spread or a broker is interest too (CTO iter 1b, 2026-12-15: "Exness มีคืน space
+# ด้วยหรอครับ" was classed general). Topic AND question marker are both required, so a bare statement or a bare
+# broker name never becomes a DM. Short on purpose; the COO registry stays the place for keywords.
+TOPIC_RE = re.compile(
+    r"rebate|รีเบต|รีเบท|คืน\s*(?:space|spread|สเปรด|สเปรต|เสปรด|สเปด|ส่วนต่าง)|spread|สเปรด|เสปรด|สเปรต|"
+    r"โบรก|broker|\bxm\b|exness|ic\s?markets|pepperstone|\bfbs\b|tickmill|\bhfm\b|vantage|octafx|\baxi\b|fxtm", re.I)
+QUESTION_RE = re.compile(
+    r"[?？]|ไหม|มั้ย|หรอ(?![ก-๙])|เหรอ|หรือเปล่า|หรือไม่|ป่าว|ปะ(?![ก-๙])|ยังไง|อย่างไร|เท่าไหร่|เท่าไร|กี่|ไหน|"
+    r"ได้หรือ|มีด้วย|ด้วยหรอ|ด้วยเหรอ|ใช่ไหม", re.I)
+
+# A comment that argues with us or criticises is never DMed (CTO iter 1b: "…จะกินค่าต๋งตรงไหน…" got would_dm).
+# Wrong in the safe direction costs one missed DM (the public reply still invites to the Inbox); wrong the other
+# way is a private message to someone who just attacked the channel. So the list errs wide.
+ARGUE_RE = re.compile(
+    r"ค่าต๋ง|กินค่า|กินส่วนต่าง|หัวคิว|ค่าแอบแฝง|ค่าธรรมเนียมแอบแฝง|แอบแฝง|"
+    r"เถียง|แย้ง|ไม่เห็นด้วย|ไม่จริง|ไม่เชื่อ|ใครจะไปเชื่อ|เชื่อไม่ได้|เชื่อได้ไง|มั่ว|โม้|ขายฝัน|ตอแหล|ไร้สาระ|เพ้อเจ้อ|"
+    r"พูดเกินจริง|เกินจริง|ฟังไม่ขึ้น|แล้วไง|ไม่ได้เรื่อง|ห่วย|ขยะ|เสียเวลา|ไร้ประโยชน์|น่าเบื่อ|ไม่ชอบ|"
+    r"ฟรีจริงเหรอ|ฟรีจริงหรอ|ของฟรีไม่มี|ไม่มีอะไรฟรี|ใครได้ประโยชน์|ได้อะไรจาก|หากิน|เอาเปรียบ|bullshit|nonsense|rubbish",
+    re.I)
+
+
+def is_argumentative(text: str) -> str | None:
+    """The phrase that makes the comment an argument or a criticism; None when it is not one."""
+    m = ARGUE_RE.search(unicodedata.normalize("NFKC", text or ""))
+    return m.group(0) if m else None
+
+
 def shows_interest(text: str) -> str | None:
-    """The interest phrase when the comment clearly asks for more; None otherwise."""
+    """The interest phrase when the comment clearly asks for more; None otherwise.
+    A comment that argues or criticises never shows interest, whatever else it says."""
     t = unicodedata.normalize("NFKC", text or "")
-    if NEG_INTEREST_RE.search(t):
+    if NEG_INTEREST_RE.search(t) or ARGUE_RE.search(t):
         return None
     m = INTEREST_RE.search(t)
-    return m.group(0) if m else None
+    if m:
+        return m.group(0)
+    topic = TOPIC_RE.search(t)
+    if topic and QUESTION_RE.search(t):
+        return f"question:{topic.group(0).strip()}"
+    return None
 
 
 @dataclass
@@ -496,7 +540,7 @@ class Decision:
     edits: int = 0
     unsure: bool = False          # skipped because a human should look: goes on the daily card
     would_dm: bool = False        # a first DM would be sent to this user (keyword or clear interest)
-    dm_reason: str = ""           # why: keyword:<term> | interest:<phrase>
+    dm_reason: str = ""           # why: keyword:<term> | interest:<phrase> | no_dm_argumentative:<phrase>
 
 
 def match_keywords(text: str, intents: list[Intent]) -> tuple[Intent, str, int] | None:
@@ -583,8 +627,10 @@ def classify(
         it, term, edits = hit
         if live and not it.live and it.short not in approved and it.name not in approved:
             return skip(f"intent_not_approved:{it.short}")
-        return Decision(c, "keyword", f"matched {term!r} (edits={edits})", intent=it.name, term=term, edits=edits,
-                        would_dm=True, dm_reason=f"keyword:{term}")
+        argues = is_argumentative(c.text)
+        return Decision(c, "keyword", f"matched {term!r} (edits={edits})" + (f"; argues:{argues}" if argues else ""),
+                        intent=it.name, term=term, edits=edits, would_dm=not argues,
+                        dm_reason=f"no_dm_argumentative:{argues}" if argues else f"keyword:{term}")
     phrase = shows_interest(c.text)
     if phrase:
         return Decision(c, "general", "no keyword; clear interest", would_dm=True, dm_reason=f"interest:{phrase}")
@@ -660,40 +706,105 @@ class Written:
     cost_usd: float = 0.0
 
 
-_OPEN = ("ยินดีครับ", "ได้เลยครับ", "ขอบคุณที่สนใจครับ", "ครับผม", "สนใจเรื่องนี้ใช่ไหมครับ")
-_END = ("🙏", "😊", "✅", "")
+# The pools are wide on purpose (CTO iter 1b, 2026-12-15): eight people who each write the bare keyword
+# must each get a different reply, and the near-duplicate guard (0.85) judges whole sentences, so the
+# BODIES differ in wording, not by one word. tests/test_bl_comment_reply.py proves the pool holds a
+# crowd and that every combination passes public_text_problems.
+_OPEN = ("ยินดีครับ", "ได้เลยครับ", "ขอบคุณที่สนใจครับ", "ครับผม", "สนใจเรื่องนี้ใช่ไหมครับ", "สวัสดีครับ",
+         "ขอบคุณที่ติดตามครับ", "รับทราบครับ", "ยินดีให้ข้อมูลครับ", "เรียบร้อยครับ", "ขอบคุณที่ทักมาครับ", "")
+_END = ("🙏", "😊", "✅", "", "", "")
 _BODY_BY_INTENT: dict[str, tuple[str, ...]] = {
-    "rebate": ("ทัก inbox มาแจ้งโบรกเกอร์ที่เทรดอยู่ได้เลยนะครับ", "ใช้โบรกไหนอยู่ ทัก inbox แจ้งได้เลยครับ",
-               "ทัก inbox มาบอกโบรกที่ใช้อยู่ แล้วทีมงานจะดูให้ครับ", "ส่งข้อความมาที่ inbox แจ้งโบรกที่ใช้ได้เลยครับ"),
-    "checklist": ("ทัก inbox มา เดี๋ยวส่งเช็กลิสต์ให้ครับ", "ทักมาที่ inbox ได้เลย ส่งให้ในนั้นครับ",
-                  "ส่งข้อความมาที่ inbox แล้วเดี๋ยวส่งให้ครับ"),
-    "explainer": ("ทัก inbox มา เดี๋ยวสรุปให้แบบสั้นๆ ครับ", "ทักมาที่ inbox ได้เลย เดี๋ยวอธิบายให้ครับ"),
+    "rebate": (
+        "ทัก inbox มาแจ้งโบรกเกอร์ที่เทรดอยู่ได้เลยนะครับ",
+        "ใช้โบรกไหนอยู่ ทัก inbox แจ้งได้เลยครับ",
+        "ทัก inbox มาบอกโบรกที่ใช้อยู่ แล้วทีมงานจะดูให้ครับ",
+        "ส่งข้อความมาที่ inbox แจ้งโบรกที่ใช้ได้เลยครับ",
+        "เทรดกับโบรกไหนอยู่ ส่งชื่อมาทาง inbox ได้เลยครับ",
+        "รบกวนทัก inbox มาก่อนนะครับ เดี๋ยวทีมงานเช็กให้",
+        "ขอรายละเอียดโบรกที่ใช้ทาง inbox หน่อยครับ จะได้ดูให้ถูกต้อง",
+        "แอดมินรออยู่ใน inbox ครับ บอกโบรกที่ใช้มาได้เลย",
+        "คุยต่อใน inbox ได้เลยครับ แจ้งโบรกที่เทรดอยู่มาด้วยนะ",
+        "เดี๋ยวแอดมินตอบใน inbox ให้ครับ ทักมาพร้อมชื่อโบรกได้เลย",
+        "ทักมาทาง inbox ได้เลยครับ บอกว่าเทรดกับโบรกไหน",
+        "inbox เปิดอยู่ครับ ส่งโบรกที่ใช้มา เดี๋ยวดูให้",
+    ),
+    "checklist": (
+        "ทัก inbox มา เดี๋ยวส่งเช็กลิสต์ให้ครับ",
+        "ทักมาที่ inbox ได้เลย ส่งให้ในนั้นครับ",
+        "ส่งข้อความมาที่ inbox แล้วเดี๋ยวส่งให้ครับ",
+        "ขอเช็กลิสต์ได้ทาง inbox เลยครับ เดี๋ยวแอดมินส่งให้",
+        "แอดมินส่งให้ใน inbox ครับ ทักมาได้เลย",
+        "ทักมาทาง inbox นะครับ จะส่งรายการให้ในนั้น",
+        "inbox เปิดรออยู่ครับ ทักมาแล้วเดี๋ยวส่งให้",
+        "รบกวนทัก inbox มาก่อนนะครับ แล้วจะส่งให้ทันที",
+    ),
+    "explainer": (
+        "ทัก inbox มา เดี๋ยวสรุปให้แบบสั้นๆ ครับ",
+        "ทักมาที่ inbox ได้เลย เดี๋ยวอธิบายให้ครับ",
+        "แอดมินอธิบายให้ใน inbox ครับ ทักมาได้เลย",
+        "ส่งข้อความมาที่ inbox แล้วเดี๋ยวเล่าให้ฟังแบบเข้าใจง่ายครับ",
+        "อยากให้อธิบายเพิ่ม ทักมาทาง inbox ได้เลยครับ",
+        "inbox เปิดอยู่ครับ ทักมาแล้วเดี๋ยวสรุปให้",
+        "รบกวนทัก inbox มานะครับ เดี๋ยวแอดมินตอบให้ละเอียด",
+        "ทักมาคุยใน inbox ได้เลยครับ เดี๋ยวอธิบายให้ฟัง",
+    ),
 }
-_BODY_DEFAULT = ("ทัก inbox มาได้เลยนะครับ", "ส่งข้อความมาที่ inbox ได้เลยครับ")
-_GENERAL = ("ขอบคุณที่แชร์มุมมองนะครับ", "ขอบคุณที่ติดตามและคอมเมนต์ครับ", "ขอบคุณที่เข้ามาแลกเปลี่ยนครับ",
-            "รับทราบครับ ขอบคุณที่บอกนะครับ", "ขอบคุณที่ดูคลิปครับ ถ้ามีคำถามเพิ่ม คอมเมนต์ไว้ได้เลยครับ")
+_BODY_DEFAULT = (
+    "ทัก inbox มาได้เลยนะครับ", "ส่งข้อความมาที่ inbox ได้เลยครับ", "แอดมินรออยู่ใน inbox ครับ ทักมาได้เลย",
+    "ทักมาทาง inbox ได้เลยครับ เดี๋ยวแอดมินตอบให้", "inbox เปิดอยู่ครับ ทักมาคุยกันได้เลย",
+    "รบกวนทัก inbox มาก่อนนะครับ เดี๋ยวดูให้", "อยากคุยต่อ ทักมาที่ inbox ได้เลยครับ", "คุยกันต่อใน inbox ได้เลยนะครับ",
+)
+_GENERAL = (
+    "ขอบคุณที่แชร์มุมมองนะครับ", "ขอบคุณที่ติดตามและคอมเมนต์ครับ", "ขอบคุณที่เข้ามาแลกเปลี่ยนครับ",
+    "รับทราบครับ ขอบคุณที่บอกนะครับ", "ขอบคุณที่ดูคลิปครับ ถ้ามีคำถามเพิ่ม คอมเมนต์ไว้ได้เลยครับ",
+    "ขอบคุณที่แวะมาคุยกันครับ", "เห็นด้วยว่าเรื่องนี้น่าคิดครับ ขอบคุณที่แชร์นะครับ",
+    "ขอบคุณสำหรับความเห็นครับ เดี๋ยวแอดมินจะนำไปคิดต่อนะครับ", "ขอบคุณที่ติดตามช่องนี้ครับ แวะมาคุยกันบ่อยๆ นะครับ",
+    "ได้ยินแล้วครับ ขอบคุณที่ช่วยบอกนะครับ", "ขอบคุณที่ให้ความสนใจคลิปนี้ครับ", "ขอบคุณที่มาแลกเปลี่ยนความเห็นกันครับ",
+    "รับฟังอยู่ครับ ขอบคุณที่คอมเมนต์เข้ามานะครับ", "ขอบคุณที่ตามดูกันมาตลอดครับ",
+    "ดีใจที่ได้คุยกันในคอมเมนต์ครับ ขอบคุณนะครับ", "ขอบคุณที่ส่งกำลังใจมาครับ", "เป็นมุมที่น่าสนใจครับ ขอบคุณที่บอกกันนะครับ",
+    "ขอบคุณที่เข้ามาดูข่าวด้วยกันครับ", "ขอบคุณที่อ่านและดูจนจบครับ", "ถ้ามีข้อสงสัยตรงไหน พิมพ์ถามไว้ได้เลยนะครับ",
+    "แวะมาคอมเมนต์อีกได้เสมอนะครับ ขอบคุณครับ", "ขอบคุณที่ช่วยแชร์ความเห็นให้ทุกคนได้อ่านครับ",
+)
 
 
 class TemplateWriter:
-    """No model: combine parts, then let the duplicate guard pick a combination not used lately."""
+    """No model: combine parts, and pick the combination least like anything said lately.
+
+    Draws up to `tries` combinations. The first that is exactly new AND under the near-duplicate
+    ratio against every text in `avoid` wins; if none is, the one with the lowest similarity wins and
+    the duplicate guard in make_reply has the last word."""
 
     name = "template"
 
-    def __init__(self, rng: random.Random | None = None):
+    def __init__(self, rng: random.Random | None = None, *, tries: int = 80):
         self.rng = rng or random.Random()
+        self.tries = tries
+
+    def _compose(self, kind: str, intent: str) -> str:
+        if kind == "keyword":
+            short = intent.split("/")[-1].strip().lower()
+            body = self.rng.choice(_BODY_BY_INTENT.get(short, _BODY_DEFAULT))
+            return f"{self.rng.choice(_OPEN)} {body} {self.rng.choice(_END)}".strip()
+        return f"{self.rng.choice(_GENERAL)} {self.rng.choice(_END)}".strip()
 
     def write(self, kind: str, c: Comment, *, intent: str = "", avoid: list[str] | None = None, **_: Any) -> Written:
-        avoid = avoid or []
-        short = intent.split("/")[-1].strip().lower()
-        for _i in range(40):
-            if kind == "keyword":
-                body = self.rng.choice(_BODY_BY_INTENT.get(short, _BODY_DEFAULT))
-                text = f"{self.rng.choice(_OPEN)} {body} {self.rng.choice(_END)}".strip()
-            else:
-                text = f"{self.rng.choice(_GENERAL)} {self.rng.choice(_END)}".strip()
-            if text not in avoid:
-                break
-        return Written(text, "reply", f"template:{kind}", "template")
+        prints = [fingerprint(a) for a in (avoid or [])]
+        best, best_sim = "", 2.0
+        for _i in range(self.tries):
+            text = self._compose(kind, intent)
+            n1, s1 = fingerprint(text)
+            worst = 0.0
+            for n2, s2 in prints:
+                if s1 == s2:
+                    worst = 1.0
+                    break
+                if len(n1) >= MIN_NEAR_DUP_CHARS and len(n2) >= MIN_NEAR_DUP_CHARS:
+                    worst = max(worst, similarity(n1, n2))
+            if worst < NEAR_DUPLICATE_RATIO:
+                return Written(text, "reply", f"template:{kind}", "template")
+            if worst < best_sim:
+                best, best_sim = text, worst
+        return Written(best, "reply", f"template:{kind}", "template")
 
 
 SYSTEM_PROMPT = (
@@ -856,9 +967,10 @@ def make_reply(
     when no acceptable text exists; never returns a text that breaks a rule."""
     kind = d.category
     needs_inbox = kind == "keyword"
-    avoid = list(live_texts)
+    seen = list(live_texts)         # this run + the live page: always compared, grows with every rejected text
+    avoid = list(seen)              # what the writer steers away from: also what we said in the exact window
     if ledger is not None:
-        avoid += [r["text"] for r in _recent_reply_rows(ledger, account)]
+        avoid += ledger.recent_texts(account, since_h=EXACT_DUP_WINDOW_H)
     feedback = ""
     spent = 0.0
     use = writer
@@ -878,26 +990,28 @@ def make_reply(
             return w
         probs = public_text_problems(w.text, needs_inbox=needs_inbox, blocks=blocks)
         if not probs:
-            probs = _duplicate_problems(w.text, ledger, account, avoid)
+            probs = _duplicate_problems(w.text, ledger, account, seen)
         if not probs:
             return w
         avoid.append(w.text)
+        seen.append(w.text)
         feedback = "; ".join(probs)
         if use is writer and attempt >= max_attempts - 1:
             use = fallback            # the model had its tries; templates next
     return Written("", "unsure", "no_acceptable_text:" + feedback, w.writer, spent)
 
 
-def _recent_reply_rows(ledger: Ledger, account: str) -> list[dict]:
-    return [r for r in ledger.rows_by_status(account, STATUS_SENT) + ledger.rows_by_status(account, STATUS_SENDING)
-            if r["kind"] == "reply" and r["text"]]
+def assert_reply_unique(ledger: Ledger, account: str, text: str, extra_recent: list[str] | None = None) -> None:
+    """The one place that applies the duplicate windows to a public reply (propose and the live recheck)."""
+    ledger.assert_text_unique(account, text, extra_recent=extra_recent,
+                              window_h=EXACT_DUP_WINDOW_H, near_window_h=NEAR_DUP_WINDOW_H)
 
 
 def _duplicate_problems(text: str, ledger: Ledger | None, account: str, seen: list[str]) -> list[str]:
-    """Exact + 0.85-similarity guard against the ledger (14 days) and every text seen this run or live."""
+    """Exact + 0.85-similarity guard against the ledger (windowed) and every text seen this run or live."""
     if ledger is not None:
         try:
-            ledger.assert_text_unique(account, text, extra_recent=seen)
+            assert_reply_unique(ledger, account, text, extra_recent=seen)
         except DuplicateTextError as exc:
             return [f"duplicate:{exc}"]
         return []
@@ -1101,6 +1215,8 @@ def _dm_cell(p: "Proposal") -> str:
     if p.would_dm:
         state = "NOT READ (offline; live reads it first)" if p.dm_state in ("", "not_read") else p.dm_state
         return _cell(f"YES {d.dm_reason}; thread: {state}" + (f"; {p.dm_note}" if p.dm_note else ""), 110)
+    if d.dm_reason.startswith("no_dm_"):
+        return _cell(f"no ({d.dm_reason[6:]})", 90)
     return _cell("no" + (f": {p.dm_note}" if p.dm_note else (f" ({d.reason})" if p.category == "skipped" else " (not interested)")), 90)
 
 
@@ -1243,6 +1359,12 @@ def run_live(
         res.stopped = f"stopped_for_day: {why}"
         return res
 
+    def never_click_stop(exc: Exception) -> None:
+        """A driver call refused a control that must never be clicked (Delete, the more-menu). The whole run
+        stops: nothing is retried, nothing else is acted on, and the log says which control."""
+        res.stopped = "never_click_refused"
+        res.log.append(f"never-click refused: {exc}")
+
     def limit_stop() -> bool:
         note = driver.limit_notice()
         if not note:
@@ -1307,6 +1429,11 @@ def run_live(
             ledger.mark(account, subj, "dm", STATUS_SKIPPED, f"{exc.kind} {exc.detail}".strip()[:200])
             res.dm_skipped += 1
             return True
+        except NeverClick as exc:                         # a control that must never be clicked: stop everything
+            ledger.mark(account, subj, "dm", STATUS_UNSURE, "never_click_refused")
+            res.unsure += 1
+            never_click_stop(exc)
+            return False
         except Exception as exc:                          # we cannot tell whether it went out: never retry blind
             ledger.mark(account, subj, "dm", STATUS_UNSURE, f"send_failed:{type(exc).__name__}")
             res.unsure += 1
@@ -1319,7 +1446,10 @@ def run_live(
         except Exception as exc:
             ledger.mark(account, subj, "dm", STATUS_UNSURE, f"verify_failed:{type(exc).__name__}")
             res.unsure += 1
-            res.stopped = "verify_failed"
+            if isinstance(exc, NeverClick):
+                never_click_stop(exc)
+            else:
+                res.stopped = "verify_failed"
             res.log.append(f"{handle}: dm {type(exc).__name__}")
             return False
         ledger.mark(account, subj, "dm", STATUS_SENT, "verified")
@@ -1327,7 +1457,11 @@ def run_live(
         return not limit_stop()
 
     # 1. a crashed run left rows at "sending": ask the LIVE page, never re-send blindly
-    rec = ledger.recover(account, lambda row: recheck_after_crash(driver, row))
+    try:
+        rec = ledger.recover(account, lambda row: recheck_after_crash(driver, row))
+    except NeverClick as exc:
+        never_click_stop(exc)
+        return res
     if any(rec.values()):
         res.log.append(f"recovered {rec}")
     if limit_stop():
@@ -1357,7 +1491,11 @@ def run_live(
             res.stopped = dec.reason
             break
         # 2. live recheck: has anyone (hand or bot, any host) already answered under this comment?
-        thread = driver.read_thread(c.comment_id)
+        try:
+            thread = driver.read_thread(c.comment_id)
+        except NeverClick as exc:
+            never_click_stop(exc)
+            break
         if thread is None or (not thread.replies_loaded and thread.reply_count > 0):
             ledger.record_skip(account, c.comment_id, "thread_unreadable", author=c.author, context=context,
                                status=STATUS_UNSURE)
@@ -1369,7 +1507,7 @@ def run_live(
             continue
         live_texts = [x.text for x in thread.replies if x.is_ours]
         try:
-            ledger.assert_text_unique(account, p.reply, extra_recent=live_texts)
+            assert_reply_unique(ledger, account, p.reply, extra_recent=live_texts)
         except DuplicateTextError:
             ledger.record_skip(account, c.comment_id, "duplicate_text", author=c.author, context=context,
                                status=STATUS_UNSURE)
@@ -1387,7 +1525,10 @@ def run_live(
         except Exception as exc:                         # any doubt: stay at 'sending'->unsure, stop the run
             ledger.mark(account, c.comment_id, "reply", STATUS_UNSURE, f"verify_failed:{type(exc).__name__}")
             res.unsure += 1
-            res.stopped = "verify_failed"
+            if isinstance(exc, NeverClick):
+                never_click_stop(exc)
+            else:
+                res.stopped = "verify_failed"
             res.log.append(f"{c.comment_id}: {type(exc).__name__}")
             break
         ledger.mark(account, c.comment_id, "reply", STATUS_SENT, "verified")
@@ -1412,7 +1553,10 @@ def run_live(
                 except Exception as exc:
                     ledger.mark(account, c.comment_id, "like", STATUS_UNSURE, f"verify_failed:{type(exc).__name__}")
                     res.unsure += 1
-                    res.stopped = "verify_failed"
+                    if isinstance(exc, NeverClick):
+                        never_click_stop(exc)
+                    else:
+                        res.stopped = "verify_failed"
                     break
                 if limit_stop():
                     break
@@ -1476,32 +1620,54 @@ def check_live_gate(state_dir: Path, env: dict | None = None) -> str | None:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════
-# 10. Browser Home driver (Playwright over CDP). UNVERIFIED against the live Studio DOM.
+# 10. Browser Home driver (Playwright over CDP)
 # ═════════════════════════════════════════════════════════════════════════════════════════
-# Every selector lives in SEL so the first human-run dry-run can correct them in one place
-# (same convention as tools/bl_tiktok_watch.py's BLTikTokBrowser and tools/flow_shoot.py).
-SEL = {
-    "row": "[data-e2e='comment-item'], [class*='CommentItem'], [class*='comment-item']",
-    "row_text": "[data-e2e='comment-text'], [class*='CommentText'], [class*='comment-text']",
-    "row_author": "[data-e2e='comment-username'], [class*='UserName'], [class*='username']",
-    "reply_btn": "[data-e2e='comment-reply'], button:has-text('Reply'), button:has-text('ตอบกลับ')",
-    "like_btn": "[data-e2e='comment-like'], [aria-label*='like' i], [aria-label*='ถูกใจ']",
-    "composer": "textarea, [contenteditable='true']",
-    "send_btn": "button:has-text('Send'), button:has-text('Post'), button:has-text('ส่ง'), button:has-text('โพสต์')",
-    "expand_replies": "button:has-text('View replies'), button:has-text('ดูการตอบกลับ'), [data-e2e='view-more-replies']",
-    "row_profile_link": "a[href*='/@']",
+# Selectors are built from the real Studio DOM skeleton the CTO captured read-only on 2026-12-15 (the page
+# is a TUX build: every node carries a data-tt hook, and a row has NO comment id in the DOM). Each key is a
+# TUPLE, newest first: pick() takes the first selector that matches anything, so the old guesses survive only
+# as fallbacks. The comment DATA does not come from the DOM at all: it comes from the page's own response to
+# GET /tiktokstudio/api/web/commentsV2 (see StudioDriver). The DOM is used to find a row, a control, and to
+# prove the selectors are alive.
+_CELL = 'div[data-tt="components_CommentCell_FlexColumn"]'
+_MSG = 'div[data-tt="components_MessageCell_FlexRow"]'
+SEL: dict[str, tuple[str, ...]] = {
+    # a comment row: the CommentCell that directly holds the MessageCell (the empty nested CommentCells are not rows)
+    "row": (f'{_CELL}:has(> div[data-tt="components_MessageCell_FlexColumn"])',
+            "[data-e2e='comment-item']", "[class*='CommentItem']", "[class*='comment-item']"),
+    "row_author": ('a[data-tt="components_MessageCell_a"][href^="/@"]',
+                   "[data-e2e='comment-username']", "[class*='UserName']", "[class*='username']"),
+    "row_profile_link": ('a[data-tt="components_AnchorAvatar_a"][href^="/@"]', "a[href*='/@']"),
+    "row_text": ('span[data-tt="components_MessageCell_TruncateText"] > span[data-tt="components_TUXTextWithMention_TUXText"]',
+                 'span[data-tt="components_TUXTextWithMention_TUXText"]',
+                 "[data-e2e='comment-text']", "[class*='CommentText']", "[class*='comment-text']"),
+    # the heart: the button that is a DIRECT child of the actions row (the more-menu button sits under an Absolute div)
+    "row_like": (f'{_MSG} > button[data-tt="components_MessageCell_Clickable"]',
+                 "[data-e2e='comment-like']", "[aria-label*='like' i]", "[aria-label*='ถูกใจ']"),
+    # the Reply / Delete containers share one class: they are told apart by their TEXT, never by position
+    "row_action": ('div[data-tt="components_MessageCell_Container"]',),
+    # the "..." menu beside the clip cover. Never clicked.
+    "row_more": ('div[data-tt="components_MessageCell_Absolute"] > button[data-tt="components_MessageCell_Clickable"]',),
+    "expand_replies": ("button:has-text('View replies')", "button:has-text('ดูการตอบกลับ')", "[data-e2e='view-more-replies']"),
+    "composer": ("textarea", "[contenteditable='true']"),
+    "send_btn": ("button:has-text('Send')", "button:has-text('Post')", "button:has-text('ส่ง')", "button:has-text('โพสต์')"),
     # --- first DM (all UNVERIFIED; the dry run only reads dm_conv_row) ---
-    "dm_conv_row": "[data-e2e='chat-list-item'], [class*='ConversationItem'], [class*='conversation-item']",
-    "profile_message_btn": "[data-e2e='message-button'], button:has-text('Message'), button:has-text('ข้อความ')",
-    "dm_bubble": "[data-e2e='chat-item'], [class*='ChatItem'], [class*='message-item']",
-    "dm_bubble_ours": "[data-e2e='chat-item'][class*='self'], [class*='ChatItem'][class*='Self'], [class*='message-item'][class*='self']",
-    "dm_composer": "[data-e2e='chat-input'] [contenteditable='true'], [contenteditable='true']",
-    "dm_send": "[data-e2e='chat-send'], button[aria-label*='send' i], button:has-text('ส่ง')",
-    "dm_closed_notice": "[class*='cannot-send'], [class*='CannotSend'], [data-e2e='chat-disabled']",
-    "notice": "[role='alert'], [role='dialog'], [class*='toast' i], [class*='Toast']",
+    "dm_conv_row": ("[data-e2e='chat-list-item']", "[class*='ConversationItem']", "[class*='conversation-item']"),
+    "profile_message_btn": ("[data-e2e='message-button']", "button:has-text('Message')", "button:has-text('ข้อความ')"),
+    "dm_bubble": ("[data-e2e='chat-item']", "[class*='ChatItem']", "[class*='message-item']"),
+    "dm_bubble_ours": ("[data-e2e='chat-item'][class*='self']", "[class*='ChatItem'][class*='Self']",
+                       "[class*='message-item'][class*='self']"),
+    "dm_composer": ("[data-e2e='chat-input'] [contenteditable='true']", "[contenteditable='true']"),
+    "dm_send": ("[data-e2e='chat-send']", "button[aria-label*='send' i]", "button:has-text('ส่ง')"),
+    "dm_closed_notice": ("[class*='cannot-send']", "[class*='CannotSend']", "[data-e2e='chat-disabled']"),
+    "notice": ("[role='alert']", "[role='dialog']", "[class*='toast' i]", "[class*='Toast']"),
 }
 MESSAGES_URL = "https://www.tiktok.com/messages"
 PROFILE_URL = "https://www.tiktok.com/@{handle}"
+# The page loads comments with a SIGNED request (X-Bogus, _signature). We never make that request and never
+# touch its signature: we only LISTEN to the page's own responses, and make the page ask for the next 20 by
+# scrolling the last comment into view, as a person does.
+COMMENTS_API_PREFIX = "/tiktokstudio/api/web/comment"       # commentsV2, and any sibling the page itself calls
+DEFAULT_MAX_PAGES = 12                                       # 20 comments a page
 _LIMIT_MARKERS = ("too fast", "too many", "too frequent", "temporarily", "restricted", "try again later",
                   "unusual activity", "violat", "community guidelines", "warning", "action blocked",
                   "เร็วเกินไป", "บ่อยเกินไป", "ชั่วคราว", "ถูกจำกัด", "ลองอีกครั้งในภายหลัง", "คำเตือน", "ละเมิด",
@@ -1510,7 +1676,22 @@ _DM_OPEN_OK_RE = re.compile(r"^\s*(message|messages|ข้อความ|ส่
 _VERIFICATION_MARKERS = ("verify to continue", "captcha", "ยืนยันตัวตน", "security check", "slide to verify",
                          "เลื่อนเพื่อยืนยัน", "unusual activity", "confirm it's you", "drag the slider")
 _EXPAND_OK_RE = re.compile(r"^\s*(view|show|see|ดู|แสดง)", re.I)
+_EXPAND_REPLIES_RE = re.compile(r"^\s*(view|show|see|ดู|แสดง)\b.*(repl|ตอบกลับ|การตอบ)", re.I)
+_REPLY_LABEL_RE = re.compile(r"^\s*(reply|ตอบกลับ)\s*$", re.I)
 _NAV_CLICK_FORBIDDEN = re.compile(r"reply|like|send|post|delete|pin|hide|ตอบกลับ|ถูกใจ|ส่ง|โพสต์|ลบ|ปักหมุด|ซ่อน", re.I)
+# DELETE IS AN ABSOLUTE NEVER-CLICK (CTO iter 1, 2026-12-15). No mode, flag or gate opens it. It is checked in
+# StudioDriver._click, the only place the driver clicks, on every purpose; and run_live stops the whole run if
+# any driver call raises NeverClick. The Driver protocol has no delete method, and a test keeps it so.
+_DELETE_RE = re.compile(r"delete|remove|ลบ", re.I)
+
+
+class NeverClick(RuntimeError):
+    """A control that must never be clicked (Delete, the more-menu). Not a retryable error: the run stops."""
+
+
+class SelectorsStale(RuntimeError):
+    """The page is signed in but the selectors read nothing, or the response capture saw nothing.
+    Never a silent empty table: the run stops with its own exit code (EXIT_SELECTORS_STALE)."""
 
 
 class VerificationWall(RuntimeError):
@@ -1540,32 +1721,120 @@ def has_limit_marker(text: str) -> bool:
     return any(m in body for m in _LIMIT_MARKERS)
 
 
-class StudioDriver:  # pragma: no cover - needs a live signed-in Browser Home; NOT run in this task
+def pick(scope: Any, key: str):
+    """The locator of the first selector in SEL[key] that matches anything under `scope`; when none
+    does, the (empty) locator of the primary, so the caller sees count() == 0 and fails closed."""
+    cands = SEL[key]
+    for css in cands:
+        loc = scope.locator(css)
+        if loc.count():
+            return loc
+    return scope.locator(cands[0])
+
+
+def control_label(locator: Any) -> str:
+    """Everything a person could read on a control: its text, aria-label and title. Never raises."""
+    parts: list[str] = []
+    for read in (lambda: locator.inner_text(), lambda: locator.get_attribute("aria-label"),
+                 lambda: locator.get_attribute("title")):
+        try:
+            v = read()
+        except Exception:
+            v = None
+        if v:
+            parts.append(str(v))
+    return " ".join(" ".join(parts).split())[:200]
+
+
+def refuse_never_click(label: str, *, in_more_menu: bool = False) -> None:
+    """The one veto. Called before every click the driver makes, whatever the purpose."""
+    if _DELETE_RE.search(label or ""):
+        raise NeverClick(f"refusing to click a Delete control: {label!r}")
+    if in_more_menu:
+        raise NeverClick("refusing to click inside a comment's more-menu (it holds Delete and Hide)")
+
+
+def check_selectors_fresh(dom_rows: list[dict], captured: int) -> None:
+    """Zero rows on a signed-in page means the selectors are stale (or the page changed): stop loudly.
+    Also stops when rows exist but nothing could be read from them, or the page showed rows but its own
+    comment responses were never seen (the capture is stale). Pure: tests call it with plain lists."""
+    if not dom_rows:
+        raise SelectorsStale(
+            f"selectors stale: 0 comment rows matched on a signed-in page ({captured} comments in the page's own "
+            f"responses). SEL['row'] no longer matches Studio's DOM, or this account has no comments at all. "
+            f"Nothing was classified and no table was written.")
+    if not any(r.get("handle") for r in dom_rows):
+        raise SelectorsStale(
+            f"selectors stale: {len(dom_rows)} rows matched but none had a readable @handle "
+            f"(SEL['row_author'] / SEL['row_profile_link']). Nothing was classified.")
+    if captured == 0:
+        raise SelectorsStale(
+            f"response capture stale: the page shows {len(dom_rows)} comment rows but no response from "
+            f"{COMMENTS_API_PREFIX}* was captured (the endpoint moved, or the page served them from a cache). "
+            f"Nothing was classified.")
+
+
+def _squash(s: str) -> str:
+    return " ".join((s or "").split())
+
+
+_ROWS_JS = """(els, a) => els.map(e => {
+  const q = (css) => { try { return e.querySelector(css); } catch (_) { return null; } };
+  const link = q(a.profile) || q(a.author);
+  const m = link && (link.getAttribute('href') || '').match(/\\/@([^/?#]+)/);
+  const t = q(a.text);
+  return {handle: m ? m[1] : '', text: t ? t.innerText : ''};
+})"""
+
+
+class StudioDriver:
     """Read comments (dry-run) or act on them (live) in TikTok Studio through Playwright over CDP.
 
-    Read paths use no write controls. `click_nav` refuses any element whose text names a write
-    action, so a dry run cannot reply, like or send even by mistake."""
+    READ: the driver registers `page.on("response")` and keeps the page's own answers from
+    /tiktokstudio/api/web/commentsV2. It never replays that request and never builds or edits its signature
+    (no page.request, no fetch, no route rewriting: a test greps this class for them). To get older comments
+    it scrolls the last comment cell into view and waits for the page to ask by itself.
+
+    ACT (live, OFF): every click goes through `_click`, which vetoes Delete first. Rows are found by
+    @handle + text (the DOM has no comment id), and an ambiguous or missing row is a refusal, not a guess."""
 
     def __init__(self, cdp_url: str = DEFAULT_CDP, *, our_handles: frozenset[str] = OUR_HANDLES,
-                 rng: random.Random | None = None):
-        from playwright.sync_api import sync_playwright
-        self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.connect_over_cdp(cdp_url)
-        ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
-        self.page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                 rng: random.Random | None = None, page: Any = None, pace: float = 1.0):
+        self._pw = None
+        if page is None:
+            from playwright.sync_api import sync_playwright
+            self._pw = sync_playwright().start()
+            self._browser = self._pw.chromium.connect_over_cdp(cdp_url)
+            ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        self.page = page
+        self.pace = pace                      # 1.0 = human waits; tests pass a small number
         self.our_handles = our_handles
         self.rng = rng or random.Random()
         self._expected_url = ""
         self._clip_title = ""
         self._comments_path = ""
-        self._dm_names: str | None = None      # casefolded text of the conversation list, read once
-        self._open_dm = ""                     # handle of the thread currently open in the page
+        self._responses: list[Any] = []       # the page's own comment responses, parsed later (no I/O in the handler)
+        self._listening = False
+        self._known: dict[str, Comment] = {}  # comment_id -> Comment from the last capture
+        self._dm_names: str | None = None     # casefolded text of the conversation list, read once
+        self._open_dm = ""                    # handle of the thread currently open in the page
 
     def close(self) -> None:
         try:
-            self._pw.stop()
+            if self._listening:
+                self.page.remove_listener("response", self._on_response)
+                self._listening = False
         except Exception:
             pass
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            pass
+
+    def _wait(self, lo_ms: float, hi_ms: float) -> None:
+        self.page.wait_for_timeout(int(self.rng.uniform(lo_ms, hi_ms) * self.pace))
 
     def _guard_page(self) -> None:
         if is_login_url(self.page.url):
@@ -1573,87 +1842,224 @@ class StudioDriver:  # pragma: no cover - needs a live signed-in Browser Home; N
         if has_verification_marker(self.page.inner_text("body")[:4000]):
             raise VerificationWall("captcha or verification wall shown")
 
-    def open_comments(self, clip_title: str) -> None:
-        self.page.goto(STUDIO_COMMENT_URL, wait_until="domcontentloaded")
-        self.page.wait_for_timeout(int(self.rng.uniform(3500, 5200)))
-        self._guard_page()
-        self._expected_url = self.page.url
-        self._clip_title = clip_title
-        if clip_title:
-            self._select_video(clip_title)
-        self._comments_path = urlsplit(self.page.url).path
+    # ---- the one click -----------------------------------------------------------------------------
+    def _click(self, locator: Any, purpose: str) -> None:
+        """EVERY click the driver makes. The Delete veto runs first, for every purpose and every mode."""
+        try:
+            in_menu = bool(locator.evaluate("e => !!e.closest('[data-tt=\"components_MessageCell_Absolute\"]')"))
+        except Exception:
+            in_menu = False
+        refuse_never_click(control_label(locator), in_more_menu=in_menu)
+        locator.click()
 
     def click_nav(self, locator: Any, *, expand: bool = False) -> None:
         """A read-path click. A normal navigation click must not name a write action; an
-        `expand` click (open a reply thread) must start with view/show/see/ดู/แสดง."""
-        label = (locator.inner_text() or locator.get_attribute("aria-label") or "")[:80]
+        `expand` click (open a reply thread) must start with view/show/see/ดู/แสดง. Delete is refused
+        before either rule is looked at."""
+        label = control_label(locator)
+        refuse_never_click(label)
         if expand:
             if not _EXPAND_OK_RE.search(label):
                 raise RuntimeError(f"refusing to expand: {label!r} is not a view/show control")
         elif _NAV_CLICK_FORBIDDEN.search(label):
             raise RuntimeError(f"refusing to click a write control while navigating: {label!r}")
-        locator.click()
+        self._click(locator, "expand" if expand else "nav")
 
-    def _select_video(self, clip_title: str) -> None:
-        item = self.page.get_by_text(clip_title.split("(")[0].strip(), exact=False).first
-        if item.count():
-            self.click_nav(item)
-            self.page.wait_for_timeout(2500)
-            self._guard_page()
+    # ---- read: listen to the page's own responses -----------------------------------------------------
+    def _on_response(self, resp: Any) -> None:
+        """Remember a response whose path is the comments API. No I/O here: parsing happens in _drain."""
+        try:
+            if urlsplit(resp.url).path.startswith(COMMENTS_API_PREFIX):
+                self._responses.append(resp)
+        except Exception:
+            pass
 
-    def list_comments(self) -> list[Comment]:
-        for b in self.page.locator(SEL["expand_replies"]).all()[:40]:   # open reply threads so "already answered" is provable
+    def _drain(self) -> list[dict]:
+        """Parse and clear the captured responses. Only a 200 whose JSON has a `comments` list counts."""
+        pending, self._responses = self._responses, []
+        out: list[dict] = []
+        for r in pending:
             try:
-                self.click_nav(b, expand=True)
-                self.page.wait_for_timeout(int(self.rng.uniform(700, 1500)))
+                if r.status != 200:
+                    continue
+                body = r.json()
             except Exception:
-                break
-        rows = self.page.locator(SEL["row"]).all()
-        raw = []
-        for i, row in enumerate(rows):
-            raw.append({
-                "comment_id": row.get_attribute("data-comment-id") or row.get_attribute("id") or f"row{i}",
-                "unique_id": self._row_handle(row),
-                "text": (row.locator(SEL["row_text"]).first.inner_text() if row.locator(SEL["row_text"]).count() else ""),
-                "liked": (row.locator(SEL["like_btn"]).first.get_attribute("aria-pressed") == "true"
-                          if row.locator(SEL["like_btn"]).count() else None),
-            })
-        return extract_comments(raw, self.our_handles)
+                continue
+            if isinstance(body, dict) and isinstance(body.get("comments"), list):
+                out.append(body)
+        return out
+
+    def _poll(self, timeout_ms: int) -> list[dict]:
+        """Wait until the page has answered at least one comment request, give a burst a moment to
+        finish, and return what arrived."""
+        waited = 0
+        step = max(50, int(250 * self.pace))
+        while waited < timeout_ms * max(self.pace, 0.05) and not self._responses:
+            self.page.wait_for_timeout(step)
+            waited += step
+        self.page.wait_for_timeout(max(50, int(300 * self.pace)))
+        return self._drain()
+
+    def open_comments(self, clip_title: str = "") -> None:
+        """Open the comments page and start listening BEFORE it loads. The clip is no longer picked by a
+        click: the caller filters the captured comments by item.itemId."""
+        self._clip_title = clip_title
+        self._responses.clear()
+        if not self._listening:
+            self.page.on("response", self._on_response)
+            self._listening = True
+        self.page.goto(STUDIO_COMMENT_URL, wait_until="domcontentloaded")
+        self._wait(3500, 5200)
+        self._guard_page()
+        self._expected_url = self.page.url
+        self._comments_path = urlsplit(self.page.url).path
+
+    def _dom_rows(self) -> list[dict]:
+        """One round trip: {handle, text} for every row the selectors match, in page order."""
+        rows = pick(self.page, "row")
+        if not rows.count():
+            return []
+        args = {"profile": ", ".join(SEL["row_profile_link"]), "author": ", ".join(SEL["row_author"]),
+                "text": ", ".join(SEL["row_text"])}
+        return rows.evaluate_all(_ROWS_JS, args)
 
     @staticmethod
-    def _row_handle(row) -> str:
-        """The @handle from the commenter's profile link when the row has one (the displayed name
-        is not unique); otherwise the displayed name. UNVERIFIED against the live Studio DOM."""
-        link = row.locator(SEL["row_profile_link"])
-        if link.count():
-            m = re.search(r"/@([^/?#]+)", link.first.get_attribute("href") or "")
-            if m:
-                return m.group(1)
-        return row.locator(SEL["row_author"]).first.inner_text() if row.locator(SEL["row_author"]).count() else ""
+    def _flatten(bodies: list[dict]) -> list[dict]:
+        seen: set[str] = set()
+        out: list[dict] = []
+        for body in bodies:
+            for raw in body.get("comments", []):
+                if not isinstance(raw, dict):
+                    continue
+                cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("id") or "")
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    out.append(raw)
+        return out
 
+    def list_comments(self, want: Callable[[Comment], bool] | None = None, *, max_pages: int = DEFAULT_MAX_PAGES,
+                      stop_at: str = "") -> list[Comment]:
+        """Everything the page itself loaded, newest page last. Pages: the first response(s) arrive with
+        the navigation; each scroll of the last comment cell into view makes the page ask for the next
+        20 (`hasMore` says when to stop). Replies are loaded only for comments `want` accepts, through the
+        page's own "view replies" control. Raises SelectorsStale instead of returning an empty table."""
+        bodies = self._poll(8000)
+        dom_rows = self._dom_rows()
+        check_selectors_fresh(dom_rows, len(self._flatten(bodies)))
+        pages = 1
+        while pages < max_pages and bodies and bodies[-1].get("hasMore") is not False:
+            if stop_at and any(str(c.get("commentId")) == stop_at for c in self._flatten(bodies)):
+                break
+            before = len(self._flatten(bodies))
+            more = self._scroll_for_more()
+            if not more:
+                break
+            bodies += more
+            pages += 1
+            if len(self._flatten(bodies)) == before:          # a page that adds nothing: no progress
+                break
+        comments = extract_comments({"comments": self._flatten(bodies)}, self.our_handles)
+        self._known = {c.comment_id: c for c in comments}
+        self._load_replies([c for c in comments if c.reply_count > 0 and (want is None or want(c))])
+        return comments
+
+    def _scroll_for_more(self) -> list[dict]:
+        """Scroll the last comment cell into view, as a person does, and take what the page asks for."""
+        rows = pick(self.page, "row")
+        n = rows.count()
+        if not n:
+            return []
+        self._wait(900, 2200)
+        rows.nth(n - 1).scroll_into_view_if_needed(timeout=5000)
+        got = self._poll(6000)
+        if not got:                                           # already in view: nudge the list once, like a wheel
+            self.page.mouse.wheel(0, 1400)
+            got = self._poll(4000)
+        return got
+
+    # ---- replies: the page's own "view replies" control, listened to --------------------------------
+    def _row_index(self, c: Comment) -> int | None:
+        """Index of the one row whose @handle and text are this comment's. None when none or several match."""
+        hits = []
+        want_text, want_norm = _squash(c.text), normalize_th(c.text)
+        for i, r in enumerate(self._dom_rows()):
+            if (r.get("handle") or "").casefold() != c.author.casefold():
+                continue
+            t = _squash(r.get("text") or "")
+            if t == want_text or (want_norm and normalize_th(t) == want_norm):
+                hits.append(i)
+        return hits[0] if len(hits) == 1 else None
+
+    def _row_for(self, c: Comment):
+        i = self._row_index(c)
+        return None if i is None else pick(self.page, "row").nth(i)
+
+    def _expand_control(self, row: Any):
+        """The row's "view N replies" control, found by its text. None when there is no such control."""
+        loc = row.get_by_text(_EXPAND_REPLIES_RE)
+        if loc.count():
+            return loc.first
+        loc = pick(row, "expand_replies")
+        return loc.first if loc.count() else None
+
+    def _load_replies(self, parents: list[Comment]) -> None:
+        """Open each reply thread and read what the page loads. A reply we cannot load stays
+        replies_loaded=False, which classify() turns into 'replies_not_loaded' (unsure): fail closed."""
+        top_ids = set(self._known)
+        for c in parents[:40]:
+            row = self._row_for(c)
+            ctl = self._expand_control(row) if row is not None else None
+            if ctl is None:
+                continue
+            self._responses.clear()
+            try:
+                self.click_nav(ctl, expand=True)
+            except NeverClick:
+                raise
+            except Exception:
+                continue
+            reps: list[Comment] = []
+            for raw in self._flatten(self._poll(5000)):
+                rid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("id") or "")
+                if rid == c.comment_id:                       # the parent echoed with its replies nested inside
+                    reps += _comment_from_raw(raw, self.our_handles).replies
+                elif rid not in top_ids:
+                    reps.append(_comment_from_raw(raw, self.our_handles))
+            for r in reps:
+                r.parent_id = c.comment_id
+            if reps:
+                c.replies = reps
+                c.replies_loaded = len(reps) >= c.reply_count
+            self._wait(700, 1500)
+
+    # ---- act (live, OFF): all of it fails closed ---------------------------------------------------
     def _back_to_comments(self) -> None:
         """A DM step navigates away; every comment action starts back on the comments page (our own navigation)."""
         if self._comments_path and urlsplit(self.page.url).path != self._comments_path:
             self.open_comments(self._clip_title)
             self._open_dm = ""
 
-    def _row(self, comment_id: str):
-        return self.page.locator(f"[data-comment-id='{comment_id}'], [id='{comment_id}']").first
-
     def read_thread(self, comment_id: str) -> Comment | None:
-        self._back_to_comments()
+        """A FRESH read of one comment and its replies: reload the comments page, page down until the
+        comment shows up, open its replies. Leaves the page on that row, which post_reply then acts on."""
+        self.open_comments(self._clip_title)
         self._guard_page()
-        row = self._row(comment_id)
-        if not row.count():
+        cs = self.list_comments(want=lambda c: c.comment_id == comment_id, stop_at=comment_id)
+        return next((c for c in cs if c.comment_id == comment_id), None)
+
+    def _heart(self, comment_id: str):
+        c = self._known.get(comment_id)
+        row = self._row_for(c) if c else None
+        if row is None:
             return None
-        for c in self.list_comments():
-            if c.comment_id == comment_id:
-                return c
-        return None
+        btn = pick(row, "row_like")
+        return btn.first if btn.count() else None
 
     def is_liked(self, comment_id: str) -> bool | None:
-        btn = self._row(comment_id).locator(SEL["like_btn"]).first
-        if not btn.count():
+        """The heart's state as the DOM shows it (aria-pressed). None when it cannot be read: the engine then
+        never clicks (a second click would un-like). The skeleton has no attribute for it yet."""
+        btn = self._heart(comment_id)
+        if btn is None:
             return None
         state = btn.get_attribute("aria-pressed")
         return None if state is None else state == "true"
@@ -1661,16 +2067,25 @@ class StudioDriver:  # pragma: no cover - needs a live signed-in Browser Home; N
     def post_reply(self, comment_id: str, text: str) -> None:
         self._back_to_comments()
         self._guard_page()
-        row = self._row(comment_id)
-        row.locator(SEL["reply_btn"]).first.click()
-        box = self.page.locator(SEL["composer"]).last
-        box.click()
+        c = self._known.get(comment_id)
+        row = self._row_for(c) if c else None
+        if row is None:
+            raise RuntimeError("refusing to reply: the comment's row is missing or ambiguous on the page")
+        reply = row.get_by_text(_REPLY_LABEL_RE)              # told apart from Delete by its TEXT, never by position
+        if reply.count() != 1:
+            raise RuntimeError("refusing to reply: no single Reply control in the row")
+        self._click(reply.first, "reply")
+        box = pick(self.page, "composer").last
+        self._click(box, "composer")
         box.type(text, delay=pacing.keystroke_delay_ms(rng=self.rng))
-        self.page.wait_for_timeout(int(pacing.typing_pause_sec(len(text), rng=self.rng) * 1000))
-        self.page.locator(SEL["send_btn"]).last.click()
+        self.page.wait_for_timeout(int(pacing.typing_pause_sec(len(text), rng=self.rng) * 1000 * self.pace))
+        self._click(pick(self.page, "send_btn").last, "send")
 
     def click_like(self, comment_id: str) -> None:
-        self._row(comment_id).locator(SEL["like_btn"]).first.click()
+        btn = self._heart(comment_id)
+        if btn is None:
+            raise RuntimeError("refusing to like: the heart was not found in a single, matching row")
+        self._click(btn, "like")
 
     def page_changed_under_us(self) -> bool:
         return bool(self._expected_url) and urlsplit(self.page.url).path != urlsplit(self._expected_url).path
@@ -1679,9 +2094,9 @@ class StudioDriver:  # pragma: no cover - needs a live signed-in Browser Home; N
     def _load_dm_names(self) -> str | None:
         self.page.goto(MESSAGES_URL, wait_until="domcontentloaded")
         self._expected_url = self.page.url              # our own navigation, not someone else's
-        self.page.wait_for_timeout(int(self.rng.uniform(3500, 5200)))
+        self._wait(3500, 5200)
         self._guard_page()
-        rows = self.page.locator(SEL["dm_conv_row"])
+        rows = pick(self.page, "dm_conv_row")
         if not rows.count():
             return None
         return " ".join(t.casefold() for t in rows.all_inner_texts())
@@ -1708,16 +2123,16 @@ class StudioDriver:  # pragma: no cover - needs a live signed-in Browser Home; N
             return
         self.page.goto(PROFILE_URL.format(handle=handle), wait_until="domcontentloaded")
         self._expected_url = self.page.url
-        self.page.wait_for_timeout(int(self.rng.uniform(3000, 4800)))
+        self._wait(3000, 4800)
         self._guard_page()
-        btn = self.page.locator(SEL["profile_message_btn"]).first
+        btn = pick(self.page, "profile_message_btn").first
         if not btn.count():
             raise DmRefused("blocked", "no Message button on the profile (DMs closed or not allowed)")
         label = (btn.inner_text() or btn.get_attribute("aria-label") or "")[:40]
         if not _DM_OPEN_OK_RE.search(label):
             raise RuntimeError(f"refusing to click {label!r}: not the Message control")
-        btn.click()
-        self.page.wait_for_timeout(int(self.rng.uniform(2500, 4200)))
+        self._click(btn, "dm_open")
+        self._wait(2500, 4200)
         self._guard_page()
         self._expected_url = self.page.url
         self._open_dm = handle.casefold()
@@ -1726,39 +2141,40 @@ class StudioDriver:  # pragma: no cover - needs a live signed-in Browser Home; N
         """Open the thread, READ it, refuse if it holds any message or DMs are closed, then type
         and send each part. DmRefused is always raised BEFORE the first key."""
         self._open_thread(handle)
-        if self.page.locator(SEL["dm_closed_notice"]).count():
-            raise DmRefused("blocked", (self.page.locator(SEL["dm_closed_notice"]).first.inner_text() or "")[:80])
-        if self.page.locator(SEL["dm_bubble"]).count():
+        closed = pick(self.page, "dm_closed_notice")
+        if closed.count():
+            raise DmRefused("blocked", (closed.first.inner_text() or "")[:80])
+        if pick(self.page, "dm_bubble").count():
             raise DmRefused("thread_exists", "messages already in the thread")
-        box = self.page.locator(SEL["dm_composer"]).last
+        box = pick(self.page, "dm_composer").last
         if not box.count():
             raise DmRefused("blocked", "no message box in the thread")
         for part in parts:
-            box.click()
+            self._click(box, "dm_composer")
             for i, line in enumerate(part.split("\n")):
                 if i:
                     self.page.keyboard.press("Shift+Enter")      # a bare Enter would send half a message
                 if line:
                     box.type(line, delay=pacing.keystroke_delay_ms(rng=self.rng))
-            self.page.wait_for_timeout(int(pacing.typing_pause_sec(len(part), rng=self.rng) * 1000))
-            self.page.locator(SEL["dm_send"]).last.click()
-            self.page.wait_for_timeout(int(self.rng.uniform(1800, 3200)))
+            self.page.wait_for_timeout(int(pacing.typing_pause_sec(len(part), rng=self.rng) * 1000 * self.pace))
+            self._click(pick(self.page, "dm_send").last, "dm_send")
+            self._wait(1800, 3200)
 
     def dm_sent_visible(self, handle: str, text: str) -> bool | None:
         try:
             self._open_thread(handle)
         except DmRefused:
             return None
-        bubbles = self.page.locator(SEL["dm_bubble_ours"])
+        bubbles = pick(self.page, "dm_bubble_ours")
         if not bubbles.count():
-            return False if not self.page.locator(SEL["dm_bubble"]).count() else None
+            return False if not pick(self.page, "dm_bubble").count() else None
         norm = normalize_th(text)
         return any(normalize_th(t) == norm for t in bubbles.all_inner_texts())
 
     def limit_notice(self) -> str | None:
         """Text of a visible TikTok limit / warning toast or dialog, else None. Never solved, never dismissed."""
         try:
-            txt = " ".join(self.page.locator(SEL["notice"]).all_inner_texts())[:600]
+            txt = " ".join(pick(self.page, "notice").all_inner_texts())[:600]
         except Exception:
             return None
         return " ".join(txt.split()) if has_limit_marker(txt) else None
@@ -1767,6 +2183,40 @@ class StudioDriver:  # pragma: no cover - needs a live signed-in Browser Home; N
 # ═════════════════════════════════════════════════════════════════════════════════════════
 # 11. CLI
 # ═════════════════════════════════════════════════════════════════════════════════════════
+def select_by_clip(comments: list[Comment], *, item_ids: list[str], clip_title: str) -> list[Comment]:
+    """Keep the comments under the named clip(s): an exact `item_ids` match, or a clip whose caption contains the
+    title's lead (before "("), after Thai normalisation. Neither named: everything. A comment that carries no
+    clip information at all (an old capture) passes a title filter, because it cannot be told apart."""
+    if not item_ids and not clip_title:
+        return list(comments)
+    ids = {i.strip() for i in item_ids if i.strip()}
+    lead = normalize_th(clip_title.split("(")[0]) if clip_title else ""
+    out = []
+    for c in comments:
+        if ids and c.item_id in ids:
+            out.append(c)
+        elif lead and (lead in normalize_th(c.item_desc) or (not c.item_id and not c.item_desc and not ids)):
+            out.append(c)
+    return out
+
+
+def describe_clips(comments: list[Comment]) -> str:
+    """One line per clip seen: itemId, how many comments, the caption's head. Helps pick an --item-id."""
+    seen: dict[str, list[Any]] = {}
+    for c in comments:
+        row = seen.setdefault(c.item_id or "(no id)", [0, c.item_desc])
+        row[0] += 1
+    return "\n".join(f"  {k}  {n:>3} comments  {_cell(d, 60)}" for k, (n, d) in seen.items())
+
+
+def group_by_clip(comments: list[Comment]) -> list[tuple[str, str, list[Comment]]]:
+    """(item_id, caption, comments) per clip, in page order. A source with no item ids is one group."""
+    groups: dict[str, tuple[str, list[Comment]]] = {}
+    for c in comments:
+        groups.setdefault(c.item_id, (c.item_desc, []))[1].append(c)
+    return [(k, d, cs) for k, (d, cs) in groups.items()]
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="BL TikTok comment reply (dry-run by default; live is gated)")
     mode = p.add_mutually_exclusive_group()
@@ -1774,7 +2224,13 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--live", action="store_true", help="reply and like. OFF: needs the live gate, see docs")
     p.add_argument("--live-dm", action="store_true",
                    help="with --live: also send the first DM. OFF: needs its own gate (the CEO's separate tap)")
-    p.add_argument("--clip-title", default="", help="the clip's title on @black_liquidity (matched to the registry)")
+    p.add_argument("--clip-title", default="", help="the clip's title on @black_liquidity: matched to the registry, and "
+                   "keeps the comments whose clip caption contains it (no click on the page)")
+    p.add_argument("--item-id", action="append", default=[], metavar="ID",
+                   help="keep only comments under this TikTok itemId (repeatable). The exact way to pick a clip; "
+                        "with neither flag every clip's comments on the page are read")
+    p.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES,
+                   help="most pages of 20 comments to load by scrolling (the page asks for them itself)")
     p.add_argument("--from-json", type=Path, help="comments captured earlier (skips the browser)")
     p.add_argument("--cdp", default=DEFAULT_CDP)
     p.add_argument("--lock-key", default=DEFAULT_LOCK_KEY, help="home_lock key for the Browser Home")
@@ -1852,18 +2308,38 @@ def main(argv: list[str] | None = None) -> int:
                 driver = StudioDriver(args.cdp)
                 stack.callback(driver.close)
                 driver.open_comments(args.clip_title)
-                comments = driver.list_comments()
-                source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'})"
+                wanted = lambda c: bool(select_by_clip([c], item_ids=args.item_id, clip_title=args.clip_title))  # noqa: E731
+                comments = driver.list_comments(want=wanted, max_pages=args.max_pages)
+                source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'}; the page's own responses)"
+            if not comments:
+                print("NO COMMENTS: the source held no comments at all. Nothing was classified.", file=sys.stderr)
+                return EXIT_ERROR
+            all_comments = comments
+            comments = select_by_clip(all_comments, item_ids=args.item_id, clip_title=args.clip_title)
+            if not comments:
+                print(f"NO MATCH: none of the {len(all_comments)} comments read is under the clip asked for "
+                      f"(--item-id {args.item_id or '-'}, --clip-title {args.clip_title!r}). Clips read:\n"
+                      f"{describe_clips(all_comments)}", file=sys.stderr)
+                return EXIT_ERROR
             if args.limit:
                 comments = comments[: args.limit]
 
             ledger = Ledger(args.state_dir / "ledger.sqlite3")
-            context = clip.title if clip else (args.clip_title or "unknown_clip")
             approved = frozenset(x.strip().lower() for x in args.approved_intents.split(",") if x.strip())
-            decisions = [classify(c, reg=reg, clip=clip, ledger=ledger, account=args.account, context=context,
-                                  approved=approved, live=live) for c in comments]
-            props = propose(decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
-                            clip=clip, clip_title=args.clip_title)
+            props: list[Proposal] = []
+            tables: list[tuple[str, str, Clip | None, list[Proposal]]] = []
+            groups = group_by_clip(comments)
+            for item_id, desc, group in groups:
+                g_clip = match_clip(desc, reg) if desc else None
+                g_clip = g_clip or clip
+                g_title = args.clip_title or desc
+                context = item_id or (g_clip.title if g_clip else (g_title or "unknown_clip"))
+                decisions = [classify(c, reg=reg, clip=g_clip, ledger=ledger, account=args.account, context=context,
+                                      approved=approved, live=live) for c in group]
+                g_props = propose(decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
+                                  clip=g_clip, clip_title=g_title)
+                props += g_props
+                tables.append((item_id, g_title, g_clip, g_props))
             # The DM thread is only READ here: a list scan in the browser, or the fixture's dm_thread field.
             probe: Callable[[str], DmState] | None
             if driver is not None:
@@ -1875,8 +2351,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 probe = None
             apply_dm_state(props, probe, ledger, args.account)
-            md = render_dryrun_md(props, clip_title=args.clip_title, clip=clip, source=source,
-                                  writer_name=writer_name, spent=getattr(writer, "spent", 0.0), header_note=args.note)
+            md = "\n".join(render_dryrun_md(g_props, clip_title=(f"{g_title} [item {item_id}]" if item_id else g_title),
+                                            clip=g_clip, source=source, writer_name=writer_name,
+                                            spent=getattr(writer, "spent", 0.0), header_note=args.note)
+                           for item_id, g_title, g_clip, g_props in tables)
             if args.out:
                 args.out.parent.mkdir(parents=True, exist_ok=True)
                 args.out.write_text(md, encoding="utf-8")
@@ -1914,6 +2392,12 @@ def main(argv: list[str] | None = None) -> int:
         if name == "HomeLockHeld":
             print(f"LOCK: {exc}", file=sys.stderr)
             return EXIT_LOCK
+        if isinstance(exc, SelectorsStale):
+            print(f"SELECTORS STALE: {exc}", file=sys.stderr)
+            return EXIT_SELECTORS_STALE
+        if isinstance(exc, NeverClick):
+            print(f"NEVER-CLICK REFUSED: {exc}. Stopped.", file=sys.stderr)
+            return EXIT_ERROR
         if isinstance(exc, VerificationWall):
             print(f"VERIFICATION WALL: {exc}. Stopped; never solved.", file=sys.stderr)
             return EXIT_CAPTCHA
