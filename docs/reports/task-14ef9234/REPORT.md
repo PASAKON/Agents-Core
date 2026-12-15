@@ -1,7 +1,7 @@
 # task-14ef9234: gen_week.py fixes from the COO dry-run review (2026-12-16)
 
 Branch `agent/developer-task-14ef9234`, three commits on top of `e25626c1` (PR #911 merged).
-No OpenRouter call, no post, no spend: every test runs on a fake network. The posts below are counted, never quoted.
+No OpenRouter call, no post, no spend: every test runs on a fake network. The posts below are counted, never quoted. The one exception: the two stock phrases the COO's review named (a spread word and a 29-character closing line) appear in `gen_week.py`'s prompt and in `replay_checks.py`; no other line of an approved or dry-run post is in the diff (checked line by line against the pulled folder and `week.jsonl`).
 
 ## Before / after, replaying the COO's own `week.jsonl` (24 posts, 16 to 21 Dec)
 
