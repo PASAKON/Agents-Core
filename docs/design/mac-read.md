@@ -116,9 +116,9 @@ What a stolen or misused C-level org token can do through this route, and nothin
 
 * read sessions and files **of any C-level lane** on the Mac, redacted, within the Console's rate limit. The C-level
   org token is one shared secret; the lane comes from the caller's `X-Run-Session` name, which a token holder can set
-  to any C-level. Lane scope is a policy filter for honest callers, not a security boundary. The CEO approved this
-  blast radius on Q-20261215-1010-3496 ("a leaked C-level token reads every Mac transcript"). Real per-lane isolation
-  needs one token per lane (a CEO + Infisical change, not built);
+  to any C-level. Lane scope is a policy filter for honest callers, not a security boundary. Real per-lane
+  isolation needs one token per lane (a CEO + Infisical decision, open; Q-20261215-1010-3496 approved the read
+  route itself, not this radius);
 * no write, no delete, no command, no network call from the Mac, no process arguments, no environment;
 * it cannot read `.env`/keys/cookies/browser data, or anything outside
   `/Users/gob/MoonieXHQ` and the AGY brain folders.
