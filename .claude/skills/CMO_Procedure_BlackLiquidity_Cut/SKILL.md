@@ -201,9 +201,9 @@ Reference cut: `BL EP72 V5_v3` (`EP72-Review-V5_v3.mp4`, Drive `1pTKEMcecI8VIqqT
 7. **Rebate/XM/Exness funnel (CEO 2026-12-14, memory `project_bl_north_star_rebate_funnel_2026_12_14`):** show real XM MyWallet→MT5 rebate footage (account numbers pixelated) and the official XM + Exness App Store icons on the closing CTA ("มีบัญชีแล้วยังไม่ได้เงินคืน ทักมา / พิมพ์ \"คืนสเปรด\""); no public affiliate links.
 8. **Tail rule on re-cuts:** after a voice change, re-time cues by Whisper on the final mp3 (atempo applied) — never reuse old cue times.
 
-### 5a.5. Module M14 · Viral V2: the script carries the hit, M13 carries the look (CMO 2026-12-15, CEO order "แก้ไขสูตรที่อัพเดทใหม่จากที่คุณวิเคราะห์ … ลองดูว่าเวอร์ชั่น 2 ได้ผลไหม")
+### 5a.5. Module M14 · Viral V1.1: the script carries the hit, M13 carries the look (CMO 2026-12-15, CEO order "แก้ไขสูตรที่อัพเดทใหม่จากที่คุณวิเคราะห์ … ลองดูว่าเวอร์ชั่น 2 ได้ผลไหม")
 
-> Canonical, versioned and cross-channel home: `CMO_Standard_ViralFormula` (V2 = this module). A/B and rollback follow its §2; this copy is kept for BL cutters.
+> Canonical, versioned and cross-channel home: `CMO_Standard_ViralFormula` (V1.1 = this module). A/B and rollback follow its §2; this copy is kept for BL cutters.
 
 **Status: TRIAL (n=1).** Built from one hit. Measured in TikTok Studio on 15 Dec 22:26 TH:
 
