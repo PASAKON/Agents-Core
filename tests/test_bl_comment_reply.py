@@ -1,0 +1,1050 @@
+"""tools/bl_comment_reply.py, offline: parsing, Thai fuzzy match, classification, public-text rules,
+the writers (fake transport), the proposal guards, the first-DM column and the live engine driven by
+a fake driver. No browser, no network, no card, no real key. The registry and Inbox fixtures are
+copies of the COO and CMO files; the comments are SYNTHETIC (made-up handles, texts quoted from the plan)."""
+from __future__ import annotations
+
+import json
+import random
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+import tools.bl_comment_reply as m
+from tools.desktop_ops import pacing
+from tools.desktop_ops.ledger import (
+    STATUS_RETRY_OK, STATUS_SENDING, STATUS_SENT, STATUS_SKIPPED, STATUS_UNSURE, Ledger, dm_subject,
+)
+
+FIX = Path(__file__).parent / "fixtures" / "bl_comment_reply"
+ACC = "black_liquidity"
+CLIP72 = "โบรกสายมืด กินเงิน 2 ต่อ"
+TH = pacing.TH_TZ
+
+
+@pytest.fixture(scope="module")
+def reg():
+    return m.parse_registry((FIX / "keywords.md").read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def blocks():
+    return m.parse_inbox_blocks((FIX / "inbox-replies.md").read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def clip72(reg):
+    return m.match_clip(CLIP72, reg)
+
+
+def cm(cid="c1", author="user_a", text="คืนสเปรด", **kw) -> m.Comment:
+    return m.Comment(comment_id=cid, author=author, text=text, **kw)
+
+
+# ═════════════════════════════════════════ Thai text ═════════════════════════════════════════
+class TestThaiMatching:
+    @pytest.mark.parametrize("text", ["คืนสเปรด", "คืนเสปรด ครับ", "คืนสเปรต", ":คืนสเปรด", "คืนสเปรดดดด", "คืน สเปรด", "คืนส่เปรด", "#คืนสเปรด!!"])
+    def test_every_spelling_of_the_keyword_normalises_to_a_match(self, text):
+        k = m.normalize_th("คืนสเปรด")
+        assert m.fuzzy_contains(m.normalize_th(text), k) is not None
+
+    @pytest.mark.parametrize("text", ["เอ้าละต่างจากในคลิปตรงไหน", "ไม่ว่าจะซื้อ-ขายคือ มันได้% 555", "เลิกเทรดไปละ ขาดทุน", "สเปรดกว้างมาก", "คืนเงินไหม"])
+    def test_near_misses_and_other_words_do_not(self, text):
+        assert m.fuzzy_contains(m.normalize_th(text), m.normalize_th("คืนสเปรด")) is None
+
+    def test_osa_distance(self):
+        assert m.osa_distance("abc", "abc") == 0 and m.osa_distance("abc", "abd") == 1
+        assert m.osa_distance("ab", "ba") == 1                       # one transposition is one edit
+
+    def test_short_keywords_allow_no_edits(self):
+        assert m.allowed_edits(3) == 0 and m.allowed_edits(8) >= 1
+
+
+# ═════════════════════════════════════════ registries ═════════════════════════════════════════
+class TestRegistry:
+    def test_intents_come_from_the_file(self, reg):
+        names = {i.short: i for i in reg.intents}
+        assert {"rebate", "checklist", "explainer"} <= set(names)
+        assert names["rebate"].live and not names["rebate"].not_live
+        assert not names["checklist"].live                           # "text ready; live after the CEO's dry-run OK"
+        assert any(i.not_live for i in reg.intents)                  # check-broker (future)
+        assert "คืนเสปรด" in names["rebate"].terms and "rebate" in names["rebate"].terms
+
+    def test_clips_and_title_matching_by_the_title_not_a_post_id(self, reg):
+        assert {c.ep for c in reg.clips} >= {72, 73, 69, 67, 66, 65}
+        assert m.match_clip(CLIP72, reg).ep == 72
+        assert m.match_clip("โบรกสายมืด กินเงิน 2 ต่อ (โค้ชซิกฟรีกินเงินคืนสเปรด)", reg).ep == 72
+        assert m.match_clip("วิดีโอที่ไม่มีในทะเบียน", reg) is None
+        assert m.match_clip("", reg) is None
+
+    def test_inbox_blocks_by_ep(self, reg, blocks):
+        assert [b["eps"] for b in blocks] == [[65, 66], [67], [69], [72, 73]]
+        assert m.inbox_block_for(m.match_clip("ข่าวลือซาโตชิ 50 BTC", reg), blocks)["eps"] == [65, 66]
+        assert m.inbox_block_for(None, blocks) is None
+        assert m.inbox_block_for(m.match_clip("บัฟเฟตต์ vs โค้ชปลอม", reg), blocks) is None   # EP68 has no block
+
+    def test_block_body_drops_staff_notes(self, blocks):
+        b65 = next(b for b in blocks if 65 in b["eps"])
+        body = m.block_body(b65)
+        assert body.startswith("เช็กลิสต์ 5 ข้อ") and "Promise" not in body
+        assert m.block_body(next(b for b in blocks if 72 in b["eps"])) == ""      # rebate: the flow is the reply
+        assert m.block_body(None) == ""
+
+    @pytest.mark.skipif(not m.DEFAULT_KEYWORDS.is_file(), reason="COO registry not on this host")
+    def test_the_real_registry_still_parses(self):
+        real = m.load_registry()
+        assert any(i.short == "rebate" and i.live for i in real.intents)
+        assert any(c.ep == 72 for c in real.clips)
+
+
+# ═════════════════════════════════════════ comments ═════════════════════════════════════════
+class TestExtract:
+    def test_fixture_shape_and_creator_reply_detection(self):
+        raw = json.loads((FIX / "comments.json").read_text(encoding="utf-8"))
+        cs = m.extract_comments(raw)
+        assert len(cs) == 14
+        c08 = next(c for c in cs if c.comment_id == "c08")
+        assert c08.creator_replied and c08.replies[0].is_ours
+        assert not next(c for c in cs if c.comment_id == "c01").creator_replied
+
+    def test_alternate_key_names_and_parent_zero(self):
+        cs = m.extract_comments([{"cid": 9, "user": {"unique_id": "@zed"}, "content": "hi", "parent_comment_id": "0",
+                                  "is_author_digged": True}])
+        assert cs[0].comment_id == "9" and cs[0].author == "zed" and cs[0].parent_id == "" and cs[0].liked is True
+
+    def test_a_row_without_an_id_is_an_error_not_a_guess(self):
+        with pytest.raises(ValueError):
+            m.extract_comments([{"text": "no id"}])
+
+    def test_unknown_reply_load_state_is_kept(self):
+        c = m.extract_comments([{"comment_id": "x", "text": "a", "reply_count": 3, "replies_loaded": False}])[0]
+        assert c.reply_count == 3 and c.replies_loaded is False
+
+
+# ═════════════════════════════════════════ classification ═════════════════════════════════════════
+class TestClassify:
+    def run(self, reg, clip, c, **kw):
+        return m.classify(c, reg=reg, clip=clip, **kw)
+
+    def test_keyword_and_general(self, reg, clip72):
+        d = self.run(reg, clip72, cm(text="คืนเสปรด ครับ"))
+        assert (d.category, d.intent) == ("keyword", "rebate") and d.term
+        assert self.run(reg, clip72, cm(text="เอ้าละต่างจากในคลิปตรงไหน")).category == "general"
+
+    def test_rebate_is_live_under_any_clip_but_checklist_is_not_without_its_clip(self, reg):
+        ep68 = m.match_clip("บัฟเฟตต์ vs โค้ชปลอม", reg)
+        assert self.run(reg, ep68, cm(text="รีเบทยังไง")).category == "keyword"
+        # the checklist keyword under a clip with no checklist intent: not in scope, so general
+        assert self.run(reg, ep68, cm(text="ขอเช็กลิสต์")).category == "general"
+        ep67 = m.match_clip("AI บอทเทรด 200→500", reg)
+        assert self.run(reg, ep67, cm(text="ขอเช็กลิสต์ครับ")).category == "keyword"
+
+    def test_not_live_intents_never_match(self, reg, clip72):
+        assert self.run(reg, clip72, cm(text="เช็คโบรก")).category == "general"
+
+    def test_live_mode_needs_the_ceos_ok_for_a_text_ready_intent(self, reg):
+        ep67 = m.match_clip("AI บอทเทรด 200→500", reg)
+        d = self.run(reg, ep67, cm(text="ขอเช็กลิสต์ครับ"), live=True)
+        assert d.category == "skipped" and d.reason.startswith("intent_not_approved")
+        ok = self.run(reg, ep67, cm(text="ขอเช็กลิสต์ครับ"), live=True, approved=frozenset({"checklist"}))
+        assert ok.category == "keyword"
+
+    @pytest.mark.parametrize("c, reason, unsure", [
+        (cm(parent_id="p1"), "sub_reply_not_handled", False),
+        (cm(is_ours=True), "own_comment", False),
+        (cm(status="HIDDEN"), "hidden_comment", False),
+        (cm(replies=[cm("r1", "black_liquidity", "ยินดีครับ", is_ours=True)], reply_count=1), "already_answered", False),
+        (cm(reply_count=2, replies_loaded=False), "replies_not_loaded", True),
+        (cm(text="👍👍"), "no_text", False),
+        (cm(text="ทัก line @abc123 สอนเทรด"), "spam_or_link", False),
+        (cm(text="ดูที่ www.example.com"), "spam_or_link", False),
+        (cm(text="คืนสเปรดคือหลอกลวงใช่ไหม"), "scam_accusation", True),
+        (cm(text="ตำรวจ ก.ล.ต. ไม่จัดการเหรอ"), "political_or_named_official", True),
+    ])
+    def test_every_skip_has_a_reason(self, reg, clip72, c, reason, unsure):
+        d = self.run(reg, clip72, c)
+        assert (d.category, d.reason, d.unsure) == ("skipped", reason, unsure)
+
+    def test_already_answered_by_hand_or_by_bot_is_the_same_skip(self, reg, clip72):
+        by_hand = cm(replies=[cm("r1", "black_liquidity", "สวัสดีครับ", is_ours=True)])
+        assert self.run(reg, clip72, by_hand).reason == "already_answered"
+
+    def test_a_reply_from_someone_else_is_not_an_answer(self, reg, clip72):
+        other = cm(replies=[cm("r1", "some_fan", "จริง", is_ours=False)], reply_count=1)
+        assert self.run(reg, clip72, other).category == "keyword"
+
+    def test_ledger_skips_the_same_comment_and_the_same_user_on_the_same_clip(self, reg, clip72, tmp_path):
+        led = Ledger(tmp_path / "l.db")
+        led.begin(ACC, "c1", "reply", text="เคยตอบแล้วครับ", author="user_a", context=clip72.title)
+        d = self.run(reg, clip72, cm("c1"), ledger=led, account=ACC, context=clip72.title)
+        assert d.reason.startswith("already_in_ledger")
+        d2 = self.run(reg, clip72, cm("c2", "user_a"), ledger=led, account=ACC, context=clip72.title)
+        assert d2.reason == "same_user_same_clip"
+        assert self.run(reg, clip72, cm("c3", "user_a"), ledger=led, account=ACC, context="another clip").category == "keyword"
+
+
+# ═════════════════════════════════════════ would DM (CEO ruling) ═════════════════════════════════════════
+class TestWouldDm:
+    def run(self, reg, clip, text, **kw):
+        return m.classify(cm(text=text, **kw), reg=reg, clip=clip)
+
+    def test_a_registered_keyword_would_dm(self, reg, clip72):
+        d = self.run(reg, clip72, "คืนสเปรด")
+        assert d.would_dm and d.dm_reason == "keyword:คืนสเปรด"
+
+    @pytest.mark.parametrize("text", ["สนใจครับ", "ขอรายละเอียดหน่อยครับ", "สนใจค่ะ ทักยังไง", "I am interested"])
+    def test_clear_interest_would_dm_even_without_a_keyword(self, reg, clip72, text):
+        d = self.run(reg, clip72, text)
+        assert d.category == "general" and d.would_dm and d.dm_reason.startswith("interest:")
+
+    @pytest.mark.parametrize("text", ["ไม่สนใจครับ", "ไม่สนใจเลย เลิกเทรดไปละ", "ไม่ได้สนใจ", "not interested"])
+    def test_a_negated_interest_never_would_dm(self, reg, clip72, text):
+        assert not self.run(reg, clip72, text).would_dm
+
+    @pytest.mark.parametrize("text", [
+        "เอ้าละต่างจากในคลิปตรงไหน",             # general
+        "เลิกเทรดไปละ ขาดทุน ชิกแนวก็กาก",       # negative
+        "ไม่ว่าจะซื้อ-ขายคือ มันได้% 555",       # troll
+        "คืนสเปรดคือหลอกลวงใช่ไหม",              # keyword, but a scam accusation: skipped
+        "ทัก line @abc123 สอนเทรด สนใจไหม",      # spam with the word interest in it
+        "ตำรวจ ก.ล.ต. สนใจคดีนี้ไหม",             # political
+    ])
+    def test_general_negative_troll_spam_and_risky_never_would_dm(self, reg, clip72, text):
+        assert not self.run(reg, clip72, text).would_dm
+
+    def test_skipped_comments_never_would_dm(self, reg, clip72):
+        for c in (cm(is_ours=True, text="คืนสเปรด"), cm(parent_id="p", text="คืนสเปรด"), cm(status="HIDDEN", text="คืนสเปรด"),
+                  cm(text="คืนสเปรด", replies=[cm("r", "black_liquidity", "ครับ", is_ours=True)])):
+            d = m.classify(c, reg=reg, clip=clip72)
+            assert d.category == "skipped" and not d.would_dm
+
+
+# ═════════════════════════════════════════ public text rules ═════════════════════════════════════════
+class TestPublicRules:
+    ok = "ยินดีครับ ทัก inbox มาแจ้งโบรกเกอร์ที่เทรดอยู่ได้เลยนะครับ 😊"
+
+    def test_a_good_reply_has_no_problems(self):
+        assert m.public_text_problems(self.ok, needs_inbox=True) == []
+
+    @pytest.mark.parametrize("text, tag", [
+        ("ยินดีครับ ทัก inbox ได้รับเงินคืนแน่นอนครับ", "money_word"),
+        ("ยินดีครับ ทัก inbox ได้ 30% ครับ", "money_word"),
+        ("ยินดีครับ ทัก inbox ดูรีเบตครับ", "money_word"),
+        ("ยินดีครับ ทัก inbox ได้คืนสเปรดแน่ครับ", "promise_word"),
+        ("ยินดีครับ ทัก inbox การันตีครับ", "promise_word"),
+        ("ยินดีครับ ทัก inbox https://example.com", "link"),
+        ("ยินดีครับ ทัก inbox ใช้ XM ได้ครับ", "broker_name"),
+        ("ยินดีค่ะ ทัก inbox ได้เลยค่ะ", "voice"),
+        ("ได้เลย ทัก inbox มา", "missing_khrap"),
+        ("ยินดีครับ ทัก inbox 😊🙏", "too_many_emoji"),
+        ("ยินดีครับ ทักมาได้เลย", "no_inbox_invite"),
+        ("ยินดีครับ ทัก inbox " + "ก" * 150, "too_long"),
+        ("", "empty"),
+    ])
+    def test_each_rule_fires(self, text, tag):
+        assert any(p.startswith(tag) for p in m.public_text_problems(text, needs_inbox=True)), text
+
+    def test_an_inbox_block_never_appears_in_a_public_comment(self, blocks):
+        line = next(ln for ln in blocks[1]["text"].splitlines() if ln.startswith("2. จำนวนไม้"))
+        probs = m.public_text_problems(f"ครับ ทัก inbox {line}", needs_inbox=True, blocks=blocks)
+        assert "leaks_inbox_block" in probs
+
+    def test_general_replies_do_not_have_to_invite(self):
+        assert m.public_text_problems("ขอบคุณที่แชร์มุมมองนะครับ 🙏", needs_inbox=False) == []
+
+    def test_money_pattern_is_the_care_runners_hold_pattern(self):
+        care = pytest.importorskip("tools.care_runner")
+        assert m.MONEY_RE.pattern == care.HOLD_RE.pattern and m.MONEY_RE.flags == care.HOLD_RE.flags
+
+    def test_every_template_passes_every_public_rule(self):
+        w = m.TemplateWriter(random.Random(11))
+        for _ in range(300):
+            kw = w.write("keyword", cm(), intent=random.choice(["rebate", "other/checklist", "other/explainer", ""]))
+            assert m.public_text_problems(kw.text, needs_inbox=True) == [], kw.text
+            gen = w.write("general", cm())
+            assert m.public_text_problems(gen.text, needs_inbox=False) == [], gen.text
+
+
+# ═════════════════════════════════════════ writers ═════════════════════════════════════════
+def fake_transport(content, cost=0.0004, calls=None):
+    def send(url, headers, body):
+        if calls is not None:
+            calls.append((url, headers, body))
+        return {"choices": [{"message": {"content": content}}], "usage": {"cost": cost}}
+    return send
+
+
+GOOD = json.dumps({"analysis": "ถามรีเบต", "action": "reply", "reply": "ยินดีครับ ทัก inbox มาแจ้งโบรกที่ใช้ได้เลยครับ"}, ensure_ascii=False)
+
+
+class TestModelWriter:
+    def test_parses_a_reply_and_adds_up_the_cost(self):
+        calls = []
+        w = m.ModelWriter("sk-TESTKEY-NOT-REAL", max_usd=0.05, transport=fake_transport(GOOD, 0.0007, calls))
+        out = w.write("keyword", cm(), intent="rebate", clip_title=CLIP72, avoid=["เก่า"])
+        assert out.action == "reply" and "inbox" in out.text and out.cost_usd == pytest.approx(0.0007)
+        assert w.spent == pytest.approx(0.0007) and calls[0][2]["usage"] == {"include": True}
+        assert calls[0][2]["model"] == m.MODEL and calls[0][0] == m.OPENROUTER_URL
+
+    def test_cap_stops_the_model_before_it_is_crossed(self):
+        w = m.ModelWriter("k", max_usd=0.0035, transport=fake_transport(GOOD, 0.0015))
+        w.write("keyword", cm())
+        w.write("keyword", cm())                                   # 0.0030 spent; the next call reserves 0.002 > cap
+        with pytest.raises(m.BudgetExhausted):
+            w.write("keyword", cm())
+
+    def test_the_key_never_appears_in_an_error_or_a_result(self):
+        secret = "sk-or-v1-THIS-MUST-NEVER-PRINT"
+
+        def refused(url, headers, body):
+            assert headers["Authorization"].endswith(secret)
+            raise RuntimeError("openrouter http 401")
+
+        w = m.ModelWriter(secret, transport=refused)
+        with pytest.raises(RuntimeError) as ei:
+            w.write("keyword", cm())
+        assert secret not in str(ei.value) and secret not in repr(w.__dict__.get("model", ""))
+        ok = m.ModelWriter(secret, transport=fake_transport(GOOD)).write("keyword", cm())
+        assert secret not in repr(ok)
+
+    def test_three_failures_in_a_row_hand_over_to_templates(self):
+        def down(url, headers, body):
+            raise RuntimeError("openrouter unreachable: OSError")
+
+        w = m.ModelWriter("k", transport=down)
+        for _ in range(3):
+            with pytest.raises(RuntimeError):
+                w.write("keyword", cm())
+        with pytest.raises(m.BudgetExhausted):
+            w.write("keyword", cm())
+
+    def test_no_key_is_refused_and_a_missing_cost_is_estimated(self):
+        with pytest.raises(ValueError):
+            m.ModelWriter("")
+        resp = {"choices": [{"message": {"content": GOOD}}], "usage": {"prompt_tokens": 1000, "completion_tokens": 200}}
+        w = m.ModelWriter("k", transport=lambda *a: resp)
+        assert 0 < w.write("keyword", cm()).cost_usd < 0.01
+
+    @pytest.mark.parametrize("content, expect", [
+        (GOOD, True), ("```json\n" + GOOD + "\n```", True), ("sure! " + GOOD + " done", True),
+        ("not json", False), ("[1,2]", False), ("", False), ("{broken", False),
+    ])
+    def test_parse_model_json(self, content, expect):
+        assert (m.parse_model_json(content) is not None) is expect
+
+    def test_load_api_key_reads_env_only(self):
+        assert m.load_api_key({"OPENROUTER_API_KEY": " abc "}) == "abc" and m.load_api_key({}) == ""
+
+
+class TestMakeReply:
+    def mk(self, reg, clip72, writer, kind="keyword", ledger=None, blocks=None, live_texts=None):
+        d = m.classify(cm(text="คืนสเปรด" if kind == "keyword" else "เอ้าละต่างจากในคลิปตรงไหน"), reg=reg, clip=clip72)
+        return m.make_reply(d, writer=writer, fallback=m.TemplateWriter(random.Random(3)), ledger=ledger, account=ACC,
+                            blocks=blocks or [], clip_title=CLIP72, live_texts=live_texts or [])
+
+    def test_a_model_answer_that_breaks_a_rule_is_retried_then_replaced_by_a_template(self, reg, clip72):
+        bad = json.dumps({"action": "reply", "reply": "ได้เงินคืนแน่นอนครับ ทัก inbox มา"}, ensure_ascii=False)
+        w = m.ModelWriter("k", max_usd=1.0, transport=fake_transport(bad))
+        out = self.mk(reg, clip72, w)
+        assert out.action == "reply" and m.public_text_problems(out.text, needs_inbox=True) == []
+        assert out.writer == "template"
+
+    def test_unparseable_model_output_falls_back_and_is_not_an_unsure(self, reg, clip72):
+        out = self.mk(reg, clip72, m.ModelWriter("k", transport=fake_transport("gibberish")))
+        assert out.action == "reply" and out.writer == "template"
+
+    def test_a_model_that_says_unsure_is_respected(self, reg, clip72):
+        unsure = json.dumps({"action": "unsure", "analysis": "การเมือง", "reply": ""}, ensure_ascii=False)
+        out = self.mk(reg, clip72, m.ModelWriter("k", transport=fake_transport(unsure)), kind="general")
+        assert out.action == "unsure" and out.text == ""
+
+    def test_transport_down_means_templates_carry_on(self, reg, clip72):
+        def down(*a):
+            raise RuntimeError("openrouter unreachable")
+
+        out = self.mk(reg, clip72, m.ModelWriter("k", transport=down))
+        assert out.action == "reply" and out.writer == "template"
+
+    def test_a_text_already_sent_or_live_on_the_page_is_never_repeated(self, reg, clip72, tmp_path):
+        led = Ledger(tmp_path / "l.db")
+        w = m.ModelWriter("k", max_usd=1.0, transport=fake_transport(GOOD))
+        first = self.mk(reg, clip72, w, ledger=led)
+        led.begin(ACC, "old", "reply", text=first.text)
+        led.mark(ACC, "old", "reply", STATUS_SENT)
+        second = self.mk(reg, clip72, m.ModelWriter("k", max_usd=1.0, transport=fake_transport(GOOD)), ledger=led)
+        assert second.text != first.text
+        third = self.mk(reg, clip72, m.TemplateWriter(random.Random(5)), live_texts=[second.text])
+        assert third.text != second.text
+
+
+# ═════════════════════════════════════════ proposals ═════════════════════════════════════════
+def propose_all(reg, blocks, clip, comments, ledger=None, seed=1):
+    decisions = [m.classify(c, reg=reg, clip=clip, ledger=ledger, account=ACC, context=clip.title if clip else "") for c in comments]
+    return m.propose(decisions, writer=m.TemplateWriter(random.Random(seed)), ledger=ledger, account=ACC, blocks=blocks,
+                     clip=clip, clip_title=CLIP72, rng=random.Random(seed + 1))
+
+
+class TestPropose:
+    def comments(self):
+        return m.extract_comments(json.loads((FIX / "comments.json").read_text(encoding="utf-8")))
+
+    def test_no_two_replies_in_one_run_are_alike_and_none_breaks_a_rule(self, reg, blocks, clip72):
+        props = propose_all(reg, blocks, clip72, self.comments())
+        texts = [p.reply for p in props if p.reply]
+        assert len(texts) >= 7 and len(set(texts)) == len(texts)
+        for p in props:
+            if p.reply:
+                assert m.public_text_problems(p.reply, needs_inbox=p.category == "keyword", blocks=blocks) == []
+
+    def test_a_skipped_comment_gets_a_reason_and_no_text(self, reg, blocks, clip72):
+        for p in propose_all(reg, blocks, clip72, self.comments()):
+            if p.category == "skipped":
+                assert p.decision.reason and p.reply == "" and not p.would_dm
+
+    def test_like_state(self, reg, blocks, clip72):
+        by = {p.decision.comment.comment_id: p for p in propose_all(reg, blocks, clip72, self.comments())}
+        assert by["c13"].like == "already_liked"       # liked on the page: never clicked again
+        assert by["c01"].like == "unknown_state"        # unreadable heart: not clicked either
+        assert propose_all(reg, blocks, clip72, [cm(liked=False)])[0].like == "yes"
+
+    def test_the_inbox_column_carries_the_block_not_the_staff_note(self, reg, blocks):
+        ep67 = m.match_clip("AI บอทเทรด 200→500", reg)
+        p = propose_all(reg, blocks, ep67, [cm(text="ขอเช็กลิสต์ครับ")])[0]
+        assert "ตารางตรวจบอท" in p.inbox and "Promise" not in p.inbox
+        assert "inbox" in p.reply.lower() and "ตารางตรวจบอท" not in p.reply     # the public text never carries the block
+
+    def test_a_model_that_is_unsure_turns_the_proposal_into_a_skip_and_never_a_dm(self, reg, blocks, clip72):
+        unsure = json.dumps({"action": "unsure", "reply": "", "analysis": "ไม่แน่ใจ"}, ensure_ascii=False)
+        d = m.classify(cm(text="คืนสเปรด"), reg=reg, clip=clip72)
+        p = m.propose([d], writer=m.ModelWriter("k", transport=fake_transport(unsure)), ledger=None, account=ACC,
+                      blocks=blocks, clip=clip72, clip_title=CLIP72)[0]
+        assert p.category == "skipped" and p.decision.unsure and not p.would_dm and p.dm_parts == []
+
+
+# ═════════════════════════════════════════ first DM: draft + state ═════════════════════════════════════════
+class TestFirstDmDraft:
+    def d(self, intent="rebate"):
+        return m.Decision(cm(), "keyword", intent=intent, would_dm=True, dm_reason="keyword:x")
+
+    def test_fixed_lines_are_clean_of_every_public_rule(self):
+        for opener in m.DM_OPENERS:
+            text = f"{opener}\n{m.REBATE_QUESTION}"
+            assert m.MONEY_RE.search(text) is None and m.PROMISE_RE.search(text) is None, text
+            assert m.dm_text_problems([text]) == []
+
+    def test_rebate_dm_is_the_one_question(self, reg, blocks, clip72):
+        parts = m.draft_first_dm(self.d(), clip72, m.inbox_block_for(clip72, blocks), rng=random.Random(1))
+        assert len(parts) == 1 and "โบรกเกอร์" in parts[0] and "lot" in parts[0]
+
+    def test_block_intents_carry_the_block_then_the_question(self, reg, blocks):
+        for title, needle in (("ข่าวลือซาโตชิ 50 BTC", "เช็กลิสต์ 5 ข้อ"), ("AI บอทเทรด 200→500", "ตารางตรวจบอท"),
+                              ("ความจริง AI แฮ็ก BTC", "BIP 360")):
+            clip = m.match_clip(title, reg)
+            parts = m.draft_first_dm(self.d("other/checklist"), clip, m.inbox_block_for(clip, blocks), rng=random.Random(2))
+            assert needle in parts[0] and "Promise" not in "".join(parts)
+            assert 1 <= len(parts) <= m.DM_MAX_PARTS and m.dm_text_problems(parts) == []
+            assert any(m.REBATE_QUESTION in x for x in parts) or "BIP 360" in parts[0]
+
+    def test_a_clip_with_no_block_still_gets_the_rebate_question(self, reg, blocks):
+        ep68 = m.match_clip("บัฟเฟตต์ vs โค้ชปลอม", reg)
+        d = m.Decision(cm(text="สนใจครับ"), "general", would_dm=True, dm_reason="interest:สนใจ")
+        parts = m.draft_first_dm(d, ep68, None, rng=random.Random(1))
+        assert parts == [f"{parts[0].splitlines()[0]}\n{m.REBATE_QUESTION}"]
+
+    def test_the_openers_vary_so_no_two_dms_are_byte_identical(self, clip72, blocks):
+        seen = {m.draft_first_dm(self.d(), clip72, None, rng=random.Random(i))[0] for i in range(40)}
+        assert len(seen) == len(m.DM_OPENERS)
+
+    @pytest.mark.parametrize("parts, tag", [
+        ([], "empty"), (["ครับ", "ครับ", "ครับ"], "too_many_messages"), (["ครับ " + "ก" * 700], "too_long"),
+        (["ดูที่ https://x.com ครับ"], "link"), (["ใช้ XM ครับ"], "broker_name"), (["ได้ค่ะ"], "voice"),
+        (["สวัสดี"], "missing_khrap"), (["ครับ 😊🙏"], "too_many_emoji"),
+    ])
+    def test_dm_rules_fire(self, parts, tag):
+        assert any(p.startswith(tag) for p in m.dm_text_problems(parts)), parts
+
+    def test_an_over_long_draft_is_dropped_not_cut(self, reg, blocks, clip72, monkeypatch):
+        monkeypatch.setattr(m, "DM_MAX_CHARS", 40)
+        p = propose_all(reg, blocks, clip72, [cm(text="คืนสเปรด")])[0]
+        assert not p.would_dm and p.dm_parts == [] and p.dm_note.startswith("dm_draft_rejected")
+
+
+class TestApplyDmState:
+    def props(self, reg, blocks, clip72, authors=("a", "b")):
+        return propose_all(reg, blocks, clip72, [cm(f"c{i}", a, "คืนสเปรด") for i, a in enumerate(authors)])
+
+    def test_offline_keeps_would_dm_but_says_the_thread_was_not_read(self, reg, blocks, clip72):
+        ps = self.props(reg, blocks, clip72)
+        m.apply_dm_state(ps, None, None, ACC)
+        assert all(p.would_dm and p.dm_state == "not_read" for p in ps)
+
+    @pytest.mark.parametrize("kind, note", [("thread_exists", "dm_thread_exists"), ("blocked", "dm_settings_block"),
+                                           ("unreadable", "dm_thread_unreadable")])
+    def test_a_thread_a_block_or_an_unreadable_thread_means_no_dm(self, reg, blocks, clip72, kind, note):
+        ps = self.props(reg, blocks, clip72, authors=("a",))
+        m.apply_dm_state(ps, lambda h: m.DmState(kind, "why"), None, ACC)
+        assert not ps[0].would_dm and ps[0].dm_note.startswith(note) and ps[0].dm_state == kind
+
+    def test_none_found_keeps_it(self, reg, blocks, clip72):
+        ps = self.props(reg, blocks, clip72, authors=("a",))
+        m.apply_dm_state(ps, lambda h: m.DmState("none_found"), None, ACC)
+        assert ps[0].would_dm and ps[0].dm_state == "none_found"
+
+    def test_one_first_dm_per_user_per_run(self, reg, blocks, clip72):
+        ps = propose_all(reg, blocks, clip72, [cm("c1", "Same_User"), cm("c2", "@same_user")])
+        m.apply_dm_state(ps, None, None, ACC)
+        assert [p.would_dm for p in ps] == [True, False] and ps[1].dm_note == "same_user_already_in_this_run"
+
+    def test_one_first_dm_per_user_ever_from_the_ledger(self, reg, blocks, clip72, tmp_path):
+        led = Ledger(tmp_path / "l.db")
+        led.begin(ACC, dm_subject("a"), "dm", text="[]", author="a", context="an older clip")
+        ps = self.props(reg, blocks, clip72)
+        m.apply_dm_state(ps, None, led, ACC)
+        assert [p.would_dm for p in ps] == [False, True]
+        assert ps[0].dm_note.startswith("already_in_dm_ledger")
+
+    def test_no_handle_no_dm(self, reg, blocks, clip72):
+        ps = propose_all(reg, blocks, clip72, [cm("c1", "")])
+        m.apply_dm_state(ps, None, None, ACC)
+        assert not ps[0].would_dm and ps[0].dm_note == "no_handle"
+
+    def test_a_probe_is_called_once_per_user_and_never_for_a_comment_that_would_not_dm(self, reg, blocks, clip72):
+        ps = propose_all(reg, blocks, clip72, [cm("c1", "a"), cm("c2", "b", "เลิกเทรดไปละ"), cm("c3", "a")])
+        asked = []
+        m.apply_dm_state(ps, lambda h: asked.append(h) or m.DmState("none_found"), None, ACC)
+        assert asked == ["a"]
+
+
+# ═════════════════════════════════════════ dry-run output ═════════════════════════════════════════
+class TestDryRunOutput:
+    def test_markdown_has_the_would_dm_column_and_says_nothing_was_sent(self, reg, blocks, clip72):
+        comments = m.extract_comments(json.loads((FIX / "comments.json").read_text(encoding="utf-8")))
+        ps = propose_all(reg, blocks, clip72, comments)
+        m.apply_dm_state(ps, lambda h: m.DmState("thread_exists") if h == "user_b" else m.DmState("none_found"), None, ACC)
+        md = m.render_dryrun_md(ps, clip_title=CLIP72, clip=clip72, source="test", writer_name="template", spent=0.0)
+        assert "| would DM | first DM draft |" in md and "nothing was typed" in md and "NOTHING was posted" in md
+        assert "dm_thread_exists" in md and "YES keyword:" in md and "no (not interested)" in md
+        assert md.count("\n| ") == len(comments) + 1          # the header row and one row per comment (the divider starts "|-")
+        data = m.proposals_to_json(ps)
+        assert {"would_dm", "dm_parts", "dm_state", "dm_reason", "dm_note"} <= set(data[0])
+        assert sum(1 for x in data if x["would_dm"]) == sum(1 for p in ps if p.would_dm)
+
+    def test_main_dry_run_end_to_end_from_a_file(self, tmp_path, capsys):
+        raw = json.loads((FIX / "comments.json").read_text(encoding="utf-8"))
+        raw["comments"][1]["dm_thread"] = "thread_exists"
+        raw["comments"][2]["dm_thread"] = "blocked"
+        src = tmp_path / "c.json"
+        src.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
+        out, card, dmcard = tmp_path / "d.md", tmp_path / "card.json", tmp_path / "dmcard.json"
+        rc = m.main(["--dry-run", "--from-json", str(src), "--no-model", "--keywords", str(FIX / "keywords.md"),
+                     "--inbox-replies", str(FIX / "inbox-replies.md"), "--clip-title", CLIP72, "--state-dir", str(tmp_path / "st"),
+                     "--out", str(out), "--card-out", str(card), "--dm-card-out", str(dmcard)])
+        assert rc == m.EXIT_OK
+        md = out.read_text(encoding="utf-8")
+        assert "user_b" in md and "dm_thread_exists" in md and "dm_settings_block" in md
+        assert json.loads(card.read_text(encoding="utf-8"))["count"] == 3          # three unsure rows
+        dm = json.loads(dmcard.read_text(encoding="utf-8"))
+        assert dm["job"].startswith("bl-first-dm-enable") and dm["count"] == 3     # c01, c04, c13 survive; c02 (thread) and c03 (blocked) do not
+        # a dry run leaves no action row: only the empty ledger file
+        assert Ledger(tmp_path / "st" / "ledger.sqlite3").rows_by_status(ACC, STATUS_SENT) == []
+
+    def test_main_refuses_live_without_the_gate_and_never_touches_a_browser(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.delenv("BL_COMMENT_REPLY_LIVE", raising=False)
+        monkeypatch.delenv("BL_COMMENT_REPLY_DM_LIVE", raising=False)
+        base = ["--keywords", str(FIX / "keywords.md"), "--inbox-replies", str(FIX / "inbox-replies.md"),
+                "--state-dir", str(tmp_path), "--no-model"]
+        assert m.main(["--live", *base]) == m.EXIT_LIVE_REFUSED
+        assert m.main(["--live-dm", *base]) == m.EXIT_LIVE_REFUSED                  # --live-dm alone
+        assert m.main(["--dry-run", "--live-dm", *base]) == m.EXIT_LIVE_REFUSED       # --live-dm needs --live
+        monkeypatch.setenv("BL_COMMENT_REPLY_LIVE", "1")
+        (tmp_path / "LIVE_APPROVED").write_text("Q-20261215-1234-abcd", encoding="utf-8")
+        assert m.main(["--live", "--live-dm", *base]) == m.EXIT_LIVE_REFUSED          # the DM gate is its own
+        assert m.main(["--live", "--from-json", str(tmp_path / "x.json"), *base]) == m.EXIT_LIVE_REFUSED
+
+
+class TestGates:
+    def test_live_gate_needs_env_and_an_approval_id(self, tmp_path):
+        assert "BL_COMMENT_REPLY_LIVE" in m.check_live_gate(tmp_path, {})
+        assert "LIVE_APPROVED" in m.check_live_gate(tmp_path, {"BL_COMMENT_REPLY_LIVE": "1"})
+        (tmp_path / "LIVE_APPROVED").write_text("yes please", encoding="utf-8")
+        assert "Q-" in m.check_live_gate(tmp_path, {"BL_COMMENT_REPLY_LIVE": "1"})
+        (tmp_path / "LIVE_APPROVED").write_text("Q-20261215-1510-c1b9\n", encoding="utf-8")
+        assert m.check_live_gate(tmp_path, {"BL_COMMENT_REPLY_LIVE": "1"}) is None
+
+    def test_the_dm_gate_is_separate_from_the_live_gate(self, tmp_path):
+        env = {"BL_COMMENT_REPLY_LIVE": "1", "BL_COMMENT_REPLY_DM_LIVE": "1"}
+        (tmp_path / "LIVE_APPROVED").write_text("Q-20261215-1510-c1b9", encoding="utf-8")
+        assert m.check_live_gate(tmp_path, env) is None
+        assert "LIVE_DM_APPROVED" in m.check_live_dm_gate(tmp_path, env)               # the comment OK does not open DMs
+        (tmp_path / "LIVE_DM_APPROVED").write_text("Q-20261215-1510-c1b9", encoding="utf-8")
+        assert m.check_live_dm_gate(tmp_path, env) is None
+        assert "BL_COMMENT_REPLY_DM_LIVE" in m.check_live_dm_gate(tmp_path, {"BL_COMMENT_REPLY_LIVE": "1"})
+        (tmp_path / "LIVE_DM_APPROVED").write_text("ok", encoding="utf-8")
+        assert "Q-" in m.check_live_dm_gate(tmp_path, env)
+
+
+class TestPageMarkers:
+    @pytest.mark.parametrize("url, expect", [
+        ("https://www.tiktok.com/login?redirect=x", True), ("https://www.tiktok.com/login/phone-or-email", True),
+        ("https://www.tiktok.com/tiktokstudio/comment", False), ("https://www.tiktok.com/@black_liquidity/video/1?from=login", False),
+        ("", False),
+    ])
+    def test_login_urls(self, url, expect):
+        assert m.is_login_url(url) is expect
+
+    def test_verification_and_limit_markers_are_different_things(self):
+        assert m.has_verification_marker("Drag the slider to verify") and not m.has_verification_marker("hello")
+        assert m.has_limit_marker("You're sending messages too fast. Try again later.")
+        assert m.has_limit_marker("บัญชีของคุณถูกจำกัดชั่วคราว") and not m.has_limit_marker("ส่งข้อความสำเร็จ")
+        assert not m.has_limit_marker("Drag the slider to verify")
+
+
+# ═════════════════════════════════════════ live engine (fake driver) ═════════════════════════════════════════
+class Clock:
+    """Frozen-then-driven time shared by the ledger and the engine, so the caps and gaps are exact."""
+
+    def __init__(self, start=None):
+        self.t = start or datetime(2026, 12, 15, 12, 0, tzinfo=TH)
+
+    def now(self):
+        return self.t
+
+    def utc(self):
+        return self.t.astimezone(timezone.utc)
+
+    def sleep(self, s):
+        self.t += timedelta(seconds=s)
+
+
+class FakeDriver:
+    def __init__(self, comments, ledger=None):
+        self.threads = {c.comment_id: c for c in comments}
+        self.heart = {c.comment_id: False for c in comments}
+        self.ledger = ledger
+        self.posted: list[tuple[str, str]] = []
+        self.likes: list[str] = []
+        self.dm_sent: list[tuple[str, list[str]]] = []
+        self.dm_state: dict[str, m.DmState] = {}
+        self.dm_visible: dict[str, list[str]] = {}
+        self.dm_refuse: dict[str, m.DmRefused] = {}
+        self.dm_raise: Exception | None = None
+        self.swallow_reply = False
+        self.swallow_dm = False
+        self.unreadable: set[str] = set()
+        self.changed = False
+        self.notice: str | None = None
+        self.notice_after_reply = False
+        self.rows_at_post: list[str] = []
+
+    # comments
+    def read_thread(self, cid):
+        return None if cid in self.unreadable else self.threads.get(cid)
+
+    def is_liked(self, cid):
+        v = self.heart.get(cid)
+        return v
+
+    def post_reply(self, cid, text):
+        if self.ledger is not None:
+            row = self.ledger.get(ACC, cid, "reply")
+            self.rows_at_post.append(row["status"] if row else "NO ROW")
+        self.posted.append((cid, text))
+        if not self.swallow_reply:
+            self.threads[cid].replies.append(m.Comment(f"{cid}-ours", "black_liquidity", text, parent_id=cid, is_ours=True))
+        if self.notice_after_reply:
+            self.notice = "You are doing this too fast. Try again later."
+
+    def click_like(self, cid):
+        self.likes.append(cid)
+        self.heart[cid] = True
+
+    def page_changed_under_us(self):
+        return self.changed
+
+    # first DM
+    def read_dm_state(self, handle):
+        return self.dm_state.get(handle, m.DmState("none_found"))
+
+    def send_dm(self, handle, parts):
+        if handle in self.dm_refuse:
+            raise self.dm_refuse[handle]
+        if self.dm_raise:
+            raise self.dm_raise
+        self.dm_sent.append((handle, list(parts)))
+        if not self.swallow_dm:
+            self.dm_visible.setdefault(handle, []).extend(parts)
+
+    def dm_sent_visible(self, handle, text):
+        v = self.dm_visible.get(handle)
+        return None if v is None and handle in self.dm_refuse else (text in (v or []))
+
+    def limit_notice(self):
+        return self.notice
+
+
+def prop(cid, author="user_a", reply=None, like="no", would_dm=False, parts=None, category="keyword", unsure=False,
+         reason="", text="คืนสเปรด"):
+    c = m.Comment(cid, author, text)
+    d = m.Decision(c, category, reason, intent="rebate" if category == "keyword" else "", would_dm=would_dm)
+    d.unsure = unsure
+    return m.Proposal(d, reply=reply if reply is not None else REPLIES[int(cid[1:]) % len(REPLIES)] if category != "skipped" else "",
+                      like=like, dm_parts=parts or (["ขอบคุณที่สนใจนะครับ\nตอนนี้เทรดกับโบรกเกอร์ไหนอยู่ครับ"] if would_dm else []))
+
+
+REPLIES = [
+    "ยินดีครับ ทัก inbox มาแจ้งโบรกเกอร์ที่เทรดอยู่ได้เลยนะครับ",
+    "ใช้โบรกไหนอยู่ ส่งข้อความมาที่ inbox ได้เลยครับ ทีมงานรอตอบอยู่",
+    "ขอบคุณที่สนใจครับ แวะมาคุยกันใน inbox ได้เลยนะครับผม",
+    "ทักเข้า inbox แล้วบอกชื่อโบรกที่ใช้ ทีมงานจะช่วยดูให้ครับ 😊",
+    "สนใจเรื่องนี้ใช่ไหมครับ เชิญที่ inbox เลยนะครับ จะได้คุยรายละเอียด",
+    "รับทราบครับ แจ้งโบรกที่ใช้ผ่านทาง inbox ได้ตลอดเลยครับ",
+    "ได้เลยครับ เปิด inbox แล้วพิมพ์ชื่อโบรกมาได้เลย เดี๋ยวตอบกลับไป",
+    "ยินดีให้ข้อมูลครับ ทัก inbox มาได้เลยตามสะดวกนะครับ ขอบคุณครับ",
+]
+
+
+@pytest.fixture
+def env(tmp_path):
+    clock = Clock()
+    ledger = Ledger(tmp_path / "l.db", clock=clock.utc)
+    return clock, ledger
+
+
+def run(env, props, driver=None, comments=None, **kw):
+    clock, ledger = env
+    driver = driver or FakeDriver([p.decision.comment for p in props], ledger)
+    driver.ledger = ledger
+    kwargs = dict(account=ACC, context="clip72", cfg=pacing.PaceConfig(), state_dir=None, sleep=clock.sleep,
+                  now_fn=clock.now, rng=random.Random(4), idle_fn=lambda: 1e9, running_fn=lambda: set())
+    kwargs.update(kw)
+    return m.run_live(props, driver, ledger, **kwargs), driver
+
+
+class TestLiveReplyAndLike:
+    def test_a_reply_is_written_ahead_proved_and_sent_once(self, env):
+        res, drv = run(env, [prop("c1", like="yes")])
+        assert drv.posted == [("c1", REPLIES[1])] and res.replied == 1
+        assert drv.rows_at_post == ["sending"]                       # the row existed BEFORE the click
+        row = env[1].get(ACC, "c1", "reply")
+        assert row["status"] == STATUS_SENT and row["reason"] == "verified"
+
+    def test_never_twice_across_two_runs(self, env):
+        ps = [prop("c1"), prop("c2")]
+        res1, drv = run(env, ps)
+        res2, drv2 = run(env, ps, driver=drv)
+        assert [c for c, _ in drv.posted] == ["c1", "c2"] and res1.replied == 2 and res2.replied == 0
+
+    def test_a_comment_answered_by_hand_since_the_dry_run_is_skipped_at_the_live_recheck(self, env):
+        p = prop("c1")
+        drv = FakeDriver([p.decision.comment])
+        drv.threads["c1"].replies.append(m.Comment("h1", "black_liquidity", "ตอบเองครับ", is_ours=True))
+        res, drv = run(env, [p], driver=drv)
+        assert drv.posted == [] and res.skipped == 1
+        assert env[1].get(ACC, "c1", "skip")["reason"] == "already_answered_live"
+
+    def test_an_unreadable_thread_is_unsure_never_a_guess(self, env):
+        p = prop("c1")
+        drv = FakeDriver([p.decision.comment])
+        drv.unreadable.add("c1")
+        res, drv = run(env, [p], driver=drv)
+        assert drv.posted == [] and res.unsure == 1 and env[1].get(ACC, "c1", "skip")["status"] == STATUS_UNSURE
+
+    def test_a_text_the_page_already_shows_is_a_duplicate_not_a_send(self, env):
+        p = prop("c1")
+        drv = FakeDriver([p.decision.comment])
+        drv.threads["c1"].replies.append(m.Comment("h1", "x", p.reply, is_ours=False))   # not ours, but is_ours filter: only ours count
+        drv.threads["c1"].replies[0].is_ours = False
+        env[1].begin(ACC, "other", "reply", text=p.reply)
+        env[1].mark(ACC, "other", "reply", STATUS_SENT)
+        res, drv = run(env, [p], driver=drv)
+        assert drv.posted == [] and res.unsure == 1
+
+    def test_skipped_proposals_are_logged_with_their_reason(self, env):
+        res, drv = run(env, [prop("c1", category="skipped", reason="scam_accusation", unsure=True),
+                             prop("c2", category="skipped", reason="no_text")])
+        assert drv.posted == [] and res.skipped == 2 and res.unsure == 1
+        assert env[1].get(ACC, "c1", "skip")["reason"] == "scam_accusation"
+
+    def test_like_only_when_the_heart_is_known_off(self, env):
+        ps = [prop("c1", like="yes"), prop("c2", like="yes"), prop("c3", like="yes"), prop("c4", like="no")]
+        drv = FakeDriver([p.decision.comment for p in ps])
+        drv.heart.update({"c1": False, "c2": True, "c3": None, "c4": False})
+        res, drv = run(env, ps, driver=drv)
+        assert drv.likes == ["c1"] and res.liked == 1                # c2 already liked, c3 unreadable, c4 not asked
+        assert any("heart state unreadable" in x for x in res.log)
+
+    def test_a_like_that_does_not_stick_stops_the_run(self, env):
+        ps = [prop("c1", like="yes"), prop("c2")]
+        drv = FakeDriver([p.decision.comment for p in ps])
+        drv.click_like = lambda cid: drv.likes.append(cid)           # the heart never turns on
+        res, drv = run(env, ps, driver=drv)
+        assert res.stopped == "verify_failed" and [c for c, _ in drv.posted] == ["c1"]
+        assert env[1].get(ACC, "c1", "like")["status"] == STATUS_UNSURE
+
+
+class TestLiveGuards:
+    def test_caps_stop_the_run(self, env):
+        res, drv = run(env, [prop("c1"), prop("c2"), prop("c3")], cfg=pacing.PaceConfig(per_hour=2))
+        assert len(drv.posted) == 2 and res.stopped == "reply_hour_cap"
+
+    def test_quiet_hours_post_nothing(self, tmp_path):
+        clock = Clock(datetime(2026, 12, 15, 3, 0, tzinfo=TH))
+        led = Ledger(tmp_path / "l.db", clock=clock.utc)
+        res, drv = run((clock, led), [prop("c1")])
+        assert drv.posted == [] and res.stopped == "quiet_hours"
+
+    def test_a_human_at_the_keyboard_stops_everything(self, env):
+        res, drv = run(env, [prop("c1")], idle_fn=lambda: 4.0)
+        assert drv.posted == [] and res.stopped == "HumanActiveError"
+
+    def test_a_blocking_process_stops_everything(self, env):
+        res, drv = run(env, [prop("c1")], running_fn=lambda: {"dota2.exe"})
+        assert drv.posted == [] and res.stopped == "BlockingProcessError"
+
+    def test_someone_else_driving_the_browser_stops_everything(self, env):
+        drv = FakeDriver([prop("c1").decision.comment])
+        drv.changed = True
+        res, drv = run(env, [prop("c1")], driver=drv)
+        assert drv.posted == [] and res.stopped == "page_changed_under_us"
+
+    def test_a_reply_that_never_shows_up_is_unsure_and_the_circuit_breaks(self, env):
+        ps = [prop("c1"), prop("c2")]
+        drv = FakeDriver([p.decision.comment for p in ps])
+        drv.swallow_reply = True
+        res, drv = run(env, ps, driver=drv)
+        assert res.stopped == "verify_failed" and [c for c, _ in drv.posted] == ["c1"]    # c2 was never touched
+        assert env[1].get(ACC, "c1", "reply")["status"] == STATUS_UNSURE
+        assert env[1].begin(ACC, "c1", "reply", text="again") is False                    # and never re-sent blind
+
+    def test_max_actions(self, env):
+        res, drv = run(env, [prop("c1"), prop("c2"), prop("c3")], max_actions=1)
+        assert len(drv.posted) == 1 and res.stopped == "max_actions"
+
+
+class TestLiveCrashRecovery:
+    def stuck(self, env, text):
+        env[1].begin(ACC, "c1", "reply", text=text, author="user_a", context="clip72")      # the run died after this
+
+    def test_visible_on_the_page_means_it_went_out_and_is_not_re_sent(self, env):
+        p = prop("c1")
+        self.stuck(env, p.reply)
+        drv = FakeDriver([p.decision.comment])
+        drv.threads["c1"].replies.append(m.Comment("c1-ours", "black_liquidity", p.reply, is_ours=True))
+        res, drv = run(env, [p], driver=drv)
+        assert drv.posted == [] and env[1].get(ACC, "c1", "reply")["status"] == STATUS_SENT
+
+    def test_absent_after_a_full_read_may_be_tried_again(self, env):
+        p = prop("c1")
+        self.stuck(env, p.reply)
+        res, drv = run(env, [p])
+        assert drv.posted == [("c1", p.reply)] and env[1].get(ACC, "c1", "reply")["status"] == STATUS_SENT
+
+    def test_an_unreadable_page_means_unsure_and_nothing_is_sent(self, env):
+        p = prop("c1")
+        self.stuck(env, p.reply)
+        drv = FakeDriver([p.decision.comment])
+        drv.unreadable.add("c1")
+        res, drv = run(env, [p], driver=drv)
+        assert drv.posted == [] and env[1].get(ACC, "c1", "reply")["status"] == STATUS_UNSURE
+
+    def test_replies_not_fully_loaded_is_cannot_tell_not_absent(self, env):
+        p = prop("c1")
+        self.stuck(env, p.reply)
+        drv = FakeDriver([p.decision.comment])
+        drv.threads["c1"].replies_loaded, drv.threads["c1"].reply_count = False, 3
+        res, drv = run(env, [p], driver=drv)
+        assert drv.posted == [] and env[1].get(ACC, "c1", "reply")["status"] == STATUS_UNSURE
+
+    def test_like_rows_are_rechecked_from_the_heart(self, env):
+        env[1].begin(ACC, "c1", "like", author="u")
+        drv = FakeDriver([prop("c1").decision.comment])
+        drv.heart["c1"] = True
+        m.run_live([], drv, env[1], account=ACC, sleep=env[0].sleep, now_fn=env[0].now, idle_fn=lambda: 1e9,
+                   running_fn=lambda: set())
+        assert env[1].get(ACC, "c1", "like")["status"] == STATUS_SENT
+
+
+# ═════════════════════════════════════════ live engine: first DM ═════════════════════════════════════════
+DM_PARTS = ["ขอบคุณที่สนใจนะครับ\nตอนนี้เทรดกับโบรกเกอร์ไหนอยู่ครับ"]
+
+
+class TestLiveFirstDm:
+    def test_without_the_separate_tap_no_dm_is_ever_sent(self, env):
+        res, drv = run(env, [prop("c1", would_dm=True)])                       # dm_enabled defaults to False
+        assert len(drv.posted) == 1 and drv.dm_sent == [] and res.dm_sent == 0
+        assert env[1].get(ACC, dm_subject("user_a"), "dm") is None
+
+    def test_one_dm_is_sent_after_the_reply_written_ahead_and_proved(self, env):
+        res, drv = run(env, [prop("c1", would_dm=True, parts=DM_PARTS)], dm_enabled=True)
+        assert drv.dm_sent == [("user_a", DM_PARTS)] and res.dm_sent == 1
+        row = env[1].get(ACC, dm_subject("user_a"), "dm")
+        assert row["status"] == STATUS_SENT and json.loads(row["text"]) == DM_PARTS and row["author"] == "user_a"
+
+    def test_only_a_proposal_marked_would_dm_gets_one(self, env):
+        res, drv = run(env, [prop("c1", "a"), prop("c2", "b", would_dm=True, parts=DM_PARTS)], dm_enabled=True)
+        assert [h for h, _ in drv.dm_sent] == ["b"]
+
+    def test_a_dm_is_only_ever_after_a_reply_we_actually_made(self, env):
+        p = prop("c1", would_dm=True, parts=DM_PARTS)
+        drv = FakeDriver([p.decision.comment])
+        drv.threads["c1"].replies.append(m.Comment("h1", "black_liquidity", "ตอบเองไปแล้วครับ", is_ours=True))
+        res, drv = run(env, [p], driver=drv, dm_enabled=True)
+        assert drv.posted == [] and drv.dm_sent == []
+
+    def test_one_first_dm_per_user_ever_even_from_a_later_run_and_another_clip(self, env):
+        run(env, [prop("c1", "user_a", would_dm=True, parts=DM_PARTS)], dm_enabled=True)
+        res, drv = run(env, [prop("c2", "User_A", would_dm=True, parts=DM_PARTS)], dm_enabled=True, context="another clip")
+        assert drv.dm_sent == [] and res.dm_skipped == 1 and len(drv.posted) == 1       # the reply is its own thing
+
+    def test_two_comments_by_one_user_in_one_run_make_one_dm(self, env):
+        res, drv = run(env, [prop("c1", "u", would_dm=True, parts=DM_PARTS), prop("c2", "u", would_dm=True, parts=DM_PARTS)],
+                       dm_enabled=True)
+        assert len(drv.dm_sent) == 1 and res.dm_skipped == 1
+
+    def test_an_existing_thread_is_never_written_into_and_is_remembered(self, env):
+        drv = FakeDriver([prop("c1").decision.comment])
+        drv.dm_state["user_a"] = m.DmState("thread_exists")
+        res, drv = run(env, [prop("c1", would_dm=True, parts=DM_PARTS)], driver=drv, dm_enabled=True)
+        assert drv.dm_sent == []
+        row = env[1].get(ACC, dm_subject("user_a"), "dm")
+        assert row["status"] == STATUS_SKIPPED and row["reason"] == "dm_thread_exists"
+
+    def test_dm_settings_that_block_us_are_skipped_and_logged(self, env):
+        drv = FakeDriver([prop("c1").decision.comment])
+        drv.dm_state["user_a"] = m.DmState("blocked", "closed to everyone")
+        res, drv = run(env, [prop("c1", would_dm=True, parts=DM_PARTS)], driver=drv, dm_enabled=True)
+        assert drv.dm_sent == [] and any("DM settings block" in x for x in res.log)
+        assert env[1].get(ACC, dm_subject("user_a"), "dm")["reason"].startswith("dm_settings_block")
+
+    @pytest.mark.parametrize("kind", ["unreadable", "not_read"])
+    def test_a_thread_we_cannot_read_is_never_assumed_empty(self, env, kind):
+        drv = FakeDriver([prop("c1").decision.comment])
+        drv.dm_state["user_a"] = m.DmState(kind)
+        res, drv = run(env, [prop("c1", would_dm=True, parts=DM_PARTS)], driver=drv, dm_enabled=True)
+        assert drv.dm_sent == [] and res.unsure == 1
+        assert env[1].get(ACC, dm_subject("user_a"), "dm")["status"] == STATUS_UNSURE
+
+    def test_the_drivers_own_deep_read_can_still_refuse_before_typing(self, env):
+        drv = FakeDriver([prop("c1").decision.comment])
+        drv.dm_refuse["user_a"] = m.DmRefused("thread_exists", "messages already in the thread")
+        res, drv = run(env, [prop("c1", would_dm=True, parts=DM_PARTS)], driver=drv, dm_enabled=True)
+        assert drv.dm_sent == [] and res.dm_skipped == 1 and not res.stopped
+        row = env[1].get(ACC, dm_subject("user_a"), "dm")
+        assert row["status"] == STATUS_SKIPPED and "thread_exists" in row["reason"]
+
+    def test_a_failed_send_is_unsure_and_stops_the_run_before_the_next_comment(self, env):
+        ps = [prop("c1", "a", would_dm=True, parts=DM_PARTS), prop("c2", "b", would_dm=True, parts=DM_PARTS)]
+        drv = FakeDriver([p.decision.comment for p in ps])
+        drv.dm_raise = TimeoutError("page died mid-typing")
+        res, drv = run(env, ps, driver=drv, dm_enabled=True)
+        assert res.stopped == "verify_failed" and [c for c, _ in drv.posted] == ["c1"]
+        assert env[1].get(ACC, dm_subject("a"), "dm")["status"] == STATUS_UNSURE
+        assert env[1].begin(ACC, dm_subject("a"), "dm", text="[]") is False
+
+    def test_a_dm_that_cannot_be_seen_afterwards_is_unsure_and_stops(self, env):
+        drv = FakeDriver([prop("c1").decision.comment])
+        drv.swallow_dm = True
+        res, drv = run(env, [prop("c1", would_dm=True, parts=DM_PARTS)], driver=drv, dm_enabled=True)
+        assert res.stopped == "verify_failed" and res.dm_sent == 0
+        assert env[1].get(ACC, dm_subject("user_a"), "dm")["status"] == STATUS_UNSURE
+
+    def test_dm_caps_are_their_own_and_a_capped_user_is_not_burned(self, env):
+        ps = [prop(f"c{i}", f"u{i}", would_dm=True, parts=DM_PARTS) for i in (1, 2, 3)]
+        res, drv = run(env, ps, dm_enabled=True, cfg=pacing.PaceConfig(dm_per_hour=1))
+        assert len(drv.posted) == 3 and len(drv.dm_sent) == 1                       # replies unaffected by the DM cap
+        assert res.dm_skipped == 2 and any("dm_hour_cap" in x for x in res.log)
+        assert env[1].get(ACC, dm_subject("u2"), "dm") is None                      # not recorded: a later run may DM them
+
+    def test_the_default_caps_let_a_few_dms_through_and_no_more_than_twelve_a_day(self, env):
+        ps = [prop(f"c{i}", f"u{i}", would_dm=True, parts=DM_PARTS) for i in range(1, 8)]
+        res, drv = run(env, ps, dm_enabled=True, cfg=pacing.PaceConfig(dm_per_hour=3, dm_per_day=12, per_hour=99, per_day=99))
+        assert 1 <= len(drv.dm_sent) <= 12 and res.dm_sent == len(drv.dm_sent)
+
+    def test_a_tiktok_limit_notice_stops_the_day_and_builds_one_card(self, env):
+        ps = [prop("c1"), prop("c2")]
+        drv = FakeDriver([p.decision.comment for p in ps])
+        drv.notice_after_reply = True
+        res, drv = run(env, ps, driver=drv)
+        assert res.stopped == "tiktok_limit_notice" and [c for c, _ in drv.posted] == ["c1"]
+        assert res.limit_card["job"] == f"bl-comment-limit-{ACC}-20261215" and "too fast" in res.limit_card["why"]
+        assert env[1].stopped_for(ACC, "2026-12-15") is not None
+        # later the same Thai day nothing runs at all, with or without the notice
+        drv.notice = None
+        res2, drv = run(env, [prop("c3")], driver=drv)
+        assert res2.stopped.startswith("stopped_for_day") and [c for c, _ in drv.posted] == ["c1"]
+
+    def test_a_next_day_run_may_start_again(self, env):
+        clock, led = env
+        led.stop_for_day(ACC, "2026-12-15", "limit")
+        clock.t += timedelta(days=1)
+        res, drv = run(env, [prop("c1")])
+        assert len(drv.posted) == 1 and not res.stopped
+
+    def test_a_notice_already_on_screen_means_nothing_is_touched(self, env):
+        drv = FakeDriver([prop("c1").decision.comment])
+        drv.notice = "บัญชีของคุณถูกจำกัดชั่วคราว"
+        res, drv = run(env, [prop("c1", would_dm=True, parts=DM_PARTS)], driver=drv, dm_enabled=True)
+        assert drv.posted == [] and drv.dm_sent == [] and res.limit_card
+
+    def test_a_limit_notice_right_after_a_dm_stops_the_run(self, env):
+        ps = [prop("c1", "a", would_dm=True, parts=DM_PARTS), prop("c2", "b", would_dm=True, parts=DM_PARTS)]
+        drv = FakeDriver([p.decision.comment for p in ps])
+        orig = drv.send_dm
+
+        def send_then_warn(handle, parts):
+            orig(handle, parts)
+            drv.notice = "Action blocked: you are sending too many messages"
+
+        drv.send_dm = send_then_warn
+        res, drv = run(env, ps, driver=drv, dm_enabled=True)
+        assert [h for h, _ in drv.dm_sent] == ["a"] and res.stopped == "tiktok_limit_notice" and res.dm_sent == 1
+        assert [c for c, _ in drv.posted] == ["c1"]
+
+    def test_quiet_hours_and_a_human_stop_dms_like_everything_else(self, env):
+        res, drv = run(env, [prop("c1", would_dm=True, parts=DM_PARTS)], dm_enabled=True, idle_fn=lambda: 3.0)
+        assert drv.dm_sent == [] and drv.posted == []
+
+    def test_a_human_who_arrives_between_the_reply_and_the_dm_stops_the_dm(self, env):
+        calls = {"n": 0}
+
+        def idle():
+            calls["n"] += 1
+            return 1e9 if calls["n"] == 1 else 2.0                    # present for the reply, back for the DM
+
+        res, drv = run(env, [prop("c1", would_dm=True, parts=DM_PARTS)], dm_enabled=True, idle_fn=idle)
+        assert len(drv.posted) == 1 and drv.dm_sent == [] and res.stopped == "HumanActiveError"
+
+
+class TestLiveDmCrashRecovery:
+    def stuck(self, env):
+        env[1].begin(ACC, dm_subject("user_a"), "dm", text=json.dumps(DM_PARTS, ensure_ascii=False), author="user_a")
+
+    def test_visible_means_sent_and_it_is_not_sent_again(self, env):
+        self.stuck(env)
+        drv = FakeDriver([])
+        drv.dm_visible["user_a"] = list(DM_PARTS)
+        m.run_live([], drv, env[1], account=ACC, sleep=env[0].sleep, now_fn=env[0].now, idle_fn=lambda: 1e9,
+                   running_fn=lambda: set())
+        assert env[1].get(ACC, dm_subject("user_a"), "dm")["status"] == STATUS_SENT
+
+    def test_provably_absent_may_retry_and_cannot_tell_is_unsure(self, env):
+        self.stuck(env)
+        drv = FakeDriver([])
+        drv.dm_visible["user_a"] = []
+        m.run_live([], drv, env[1], account=ACC, sleep=env[0].sleep, now_fn=env[0].now, idle_fn=lambda: 1e9,
+                   running_fn=lambda: set())
+        assert env[1].get(ACC, dm_subject("user_a"), "dm")["status"] == STATUS_RETRY_OK
+        env[1].mark(ACC, dm_subject("user_a"), "dm", STATUS_SENDING)
+        drv2 = FakeDriver([])
+        drv2.dm_refuse["user_a"] = m.DmRefused("blocked")             # dm_sent_visible -> None: cannot tell
+        m.run_live([], drv2, env[1], account=ACC, sleep=env[0].sleep, now_fn=env[0].now, idle_fn=lambda: 1e9,
+                   running_fn=lambda: set())
+        assert env[1].get(ACC, dm_subject("user_a"), "dm")["status"] == STATUS_UNSURE
+
+    def test_recheck_handles_a_broken_text_column(self, env):
+        env[1].begin(ACC, dm_subject("user_a"), "dm", text="not json", author="user_a")
+        drv = FakeDriver([])
+        drv.dm_visible["user_a"] = ["not json"]
+        row = env[1].stuck_sending(ACC)[0]
+        assert m.recheck_after_crash(drv, row) is True
