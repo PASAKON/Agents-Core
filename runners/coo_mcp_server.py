@@ -67,7 +67,7 @@ RUNNING = ("pending", "in_progress", "rate_limited", "conflict", "queued_remote"
 TOOL_NAMES = ("set_charter", "create_task", "delegate_task", "get_task", "list_tasks",
               "wait_task", "close_task", "live_sessions", "portfolio", "ask_run", "ask_ceo",
               "ask_run_wait", "email_ceo", "quota", "field_note", "respawn_clevel", "order_open",
-              "order_close")
+              "order_close", "mac_read")
 
 
 def session_id() -> str:
@@ -206,6 +206,14 @@ def email_ceo(**arguments) -> dict:
     except (email_ceo_tool.Refused, email_ceo_tool.HubError, ValueError) as e:
         return {"ok": False, "error": str(e)}
     return {"ok": True, **out}
+
+
+def mac_read(verb: str, args: dict | None = None) -> dict:
+    """Read the Mac's sessions and files, read-only, in the COO lane only (docs/design/mac-read.md).
+    The Console takes the lane from this session's org token; tools.mac_read never raises and
+    redacts its answer. Imported here, not at the top, for the same stdlib-only reason as ask_run."""
+    from tools import mac_read as mac_read_tool
+    return mac_read_tool.mac_read(verb, args or {})
 
 
 def quota() -> dict:
@@ -363,6 +371,18 @@ def _serve() -> None:
         and deduplication; dry_run previews without sending. Uses this COO session's identity."""
         out = await asyncio.to_thread(email_ceo, kind=kind, title=title, need=need, why=why,
                                       if_not=if_not, link=link, due=due, ref=ref, dry_run=dry_run)
+        return json.dumps(out, indent=2, ensure_ascii=False)
+
+    @mcp.tool(name="mac_read")
+    async def _mac_read(verb: str, args: dict | None = None) -> str:
+        """Read the Mac's Claude, AGY and Codex sessions and files, READ-ONLY, for the COO lane (your
+        sessions and their Project Head sessions) with no CEO tap. Output is redacted. verb + args:
+        sessions.list {since?: '6h'|'3d'|ISO, app?: claude|agy|codex, limit?<=300};
+        session.digest {id, since?} (catch up after a limit-reach); session.read {id, offset?,
+        limit?<=200, cursor?} (paged turns, pass next_offset and next_cursor back); file.read {path,
+        offset?, limit?<=262144} (only folders your lane may read; keys and .env are refused);
+        status {} (uptime, load, RAM, disk, process counts). {ok:false, error} says why a call failed."""
+        out = await asyncio.to_thread(mac_read, verb, args)
         return json.dumps(out, indent=2, ensure_ascii=False)
 
     @mcp.tool(name="quota")
