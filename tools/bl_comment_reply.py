@@ -1634,6 +1634,9 @@ SEL: dict[str, tuple[str, ...]] = {
     # a comment row: the CommentCell that directly holds the MessageCell (the empty nested CommentCells are not rows)
     "row": (f'{_CELL}:has(> div[data-tt="components_MessageCell_FlexColumn"])',
             "[data-e2e='comment-item']", "[class*='CommentItem']", "[class*='comment-item']"),
+    # the row's OWN message column; an expanded reply thread is a sibling of it, so a "Reply" or a heart found
+    # inside this scope can never belong to a reply underneath
+    "row_own": (':scope > div[data-tt="components_MessageCell_FlexColumn"]',),
     "row_author": ('a[data-tt="components_MessageCell_a"][href^="/@"]',
                    "[data-e2e='comment-username']", "[class*='UserName']", "[class*='username']"),
     "row_profile_link": ('a[data-tt="components_AnchorAvatar_a"][href^="/@"]', "a[href*='/@']"),
@@ -1886,6 +1889,7 @@ class StudioDriver:
             except Exception:
                 continue
             if isinstance(body, dict) and isinstance(body.get("comments"), list):
+                body["__url"] = str(getattr(r, "url", "") or "")       # private: which request this answered
                 out.append(body)
         return out
 
@@ -1923,6 +1927,16 @@ class StudioDriver:
                 "text": ", ".join(SEL["row_text"])}
         return rows.evaluate_all(_ROWS_JS, args)
 
+    def _wait_dom_rows(self, timeout_ms: int) -> list[dict]:
+        """The rows the selectors match, waiting up to `timeout_ms` for the first one before saying none."""
+        waited, step = 0, max(50, int(250 * self.pace))
+        rows = self._dom_rows()
+        while not rows and waited < timeout_ms * max(self.pace, 0.05):
+            self.page.wait_for_timeout(step)
+            waited += step
+            rows = self._dom_rows()
+        return rows
+
     @staticmethod
     def _flatten(bodies: list[dict]) -> list[dict]:
         seen: set[str] = set()
@@ -1944,7 +1958,7 @@ class StudioDriver:
         20 (`hasMore` says when to stop). Replies are loaded only for comments `want` accepts, through the
         page's own "view replies" control. Raises SelectorsStale instead of returning an empty table."""
         bodies = self._poll(8000)
-        dom_rows = self._dom_rows()
+        dom_rows = self._wait_dom_rows(6000)             # the page renders AFTER its response: give it a moment
         check_selectors_fresh(dom_rows, len(self._flatten(bodies)))
         pages = 1
         while pages < max_pages and bodies and bodies[-1].get("hasMore") is not False:
@@ -2019,12 +2033,19 @@ class StudioDriver:
             except Exception:
                 continue
             reps: list[Comment] = []
-            for raw in self._flatten(self._poll(5000)):
-                rid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("id") or "")
-                if rid == c.comment_id:                       # the parent echoed with its replies nested inside
-                    reps += _comment_from_raw(raw, self.our_handles).replies
-                elif rid not in top_ids:
-                    reps.append(_comment_from_raw(raw, self.our_handles))
+            for body in self._poll(5000):
+                # The page may also fetch the NEXT LIST PAGE meanwhile (opening a thread scrolls the list). A
+                # comment counts as a reply of `c` only when it names `c` as its parent, or its response answered
+                # a request that carries c's id. Anything else is not ours to attach: it is dropped.
+                from_this_request = c.comment_id in str(body.get("__url", ""))
+                for raw in self._flatten([body]):
+                    rid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("id") or "")
+                    if rid == c.comment_id:                   # the parent echoed with its replies nested inside
+                        reps += _comment_from_raw(raw, self.our_handles).replies
+                    elif rid in top_ids:
+                        continue
+                    elif _parent_id(raw) == c.comment_id or (from_this_request and not _parent_id(raw)):
+                        reps.append(_comment_from_raw(raw, self.our_handles))
             for r in reps:
                 r.parent_id = c.comment_id
             if reps:
@@ -2047,12 +2068,18 @@ class StudioDriver:
         cs = self.list_comments(want=lambda c: c.comment_id == comment_id, stop_at=comment_id)
         return next((c for c in cs if c.comment_id == comment_id), None)
 
+    @staticmethod
+    def _own(row: Any):
+        """The part of a row that is the comment itself (not the reply thread opened under it)."""
+        own = pick(row, "row_own")
+        return own.first if own.count() else row
+
     def _heart(self, comment_id: str):
         c = self._known.get(comment_id)
         row = self._row_for(c) if c else None
         if row is None:
             return None
-        btn = pick(row, "row_like")
+        btn = pick(self._own(row), "row_like")
         return btn.first if btn.count() else None
 
     def is_liked(self, comment_id: str) -> bool | None:
@@ -2071,7 +2098,7 @@ class StudioDriver:
         row = self._row_for(c) if c else None
         if row is None:
             raise RuntimeError("refusing to reply: the comment's row is missing or ambiguous on the page")
-        reply = row.get_by_text(_REPLY_LABEL_RE)              # told apart from Delete by its TEXT, never by position
+        reply = self._own(row).get_by_text(_REPLY_LABEL_RE)   # told apart from Delete by its TEXT, never by position
         if reply.count() != 1:
             raise RuntimeError("refusing to reply: no single Reply control in the row")
         self._click(reply.first, "reply")

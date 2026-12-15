@@ -1048,3 +1048,515 @@ class TestLiveDmCrashRecovery:
         drv.dm_visible["user_a"] = ["not json"]
         row = env[1].stuck_sending(ACC)[0]
         assert m.recheck_after_crash(drv, row) is True
+
+
+# ═════════════════════════════════ CTO iter 1 + 1b (2026-12-15): commentsV2, stale guard, Delete, four bugs ═════════════════
+# Every text and handle below is SYNTHETIC. The real captured comments are never copied into the repo.
+def v2_comment(cid="1001", handle="fan_one", text="คืนสเปรด", *, item="7001", desc="synthetic clip one", liked=False,
+               replies=0, ts=1765800000):
+    """One comment in the shape TikTok Studio's commentsV2 returns (field names from the CTO's capture)."""
+    return {"commentId": cid, "text": text, "createTime": ts, "hasCreatorLiked": liked, "likeCount": 0,
+            "replyCount": replies, "user": {"uniqueId": handle, "nickname": handle.upper(), "uid": "u" + cid},
+            "item": {"itemId": item, "desc": desc, "commentCount": 3}}
+
+
+class TestCommentsV2Adapter:
+    def test_the_real_field_names_map_onto_a_comment(self):
+        cs = m.extract_comments({"comments": [v2_comment("55", "fan_x", "ขอรายละเอียดครับ", liked=True, replies=2)],
+                                 "cursor": 20, "hasMore": True})
+        c = cs[0]
+        assert (c.comment_id, c.author, c.text, c.liked, c.reply_count) == ("55", "fan_x", "ขอรายละเอียดครับ", True, 2)
+        assert (c.item_id, c.item_desc, c.created_at) == ("7001", "synthetic clip one", "1765800000")
+        assert c.parent_id == "" and not c.is_ours
+
+    def test_a_comment_by_our_own_account_is_ours(self):
+        assert m.extract_comments([v2_comment("9", "black_liquidity", "ขอบคุณครับ")])[0].is_ours
+
+    def test_reply_count_without_loaded_replies_fails_closed_to_unsure(self, reg, clip72):
+        c = m.extract_comments([v2_comment(replies=3)])[0]
+        assert not c.replies_loaded
+        d = m.classify(c, reg=reg, clip=clip72)
+        assert (d.category, d.reason, d.unsure) == ("skipped", "replies_not_loaded", True)
+
+    def test_a_comment_with_no_replies_is_fully_loaded(self):
+        assert m.extract_comments([v2_comment(replies=0)])[0].replies_loaded
+
+    def test_old_key_names_still_work(self):
+        c = m.extract_comments([{"cid": "7", "user": {"unique_id": "zed"}, "text": "x"}])[0]
+        assert (c.comment_id, c.author, c.item_id) == ("7", "zed", "")
+
+
+class TestSelectByClip:
+    def comments(self):
+        return m.extract_comments([
+            v2_comment("1", "a", item="7001", desc="โบรกสายมืด กินเงิน 2 ต่อ #bl"), v2_comment("2", "b", item="7002", desc="คลิปอื่นเลย"),
+            v2_comment("3", "c", item="7001", desc="โบรกสายมืด กินเงิน 2 ต่อ #bl"), v2_comment("4", "d", item="7003", desc="")])
+
+    def test_by_item_id_is_exact(self):
+        got = m.select_by_clip(self.comments(), item_ids=["7001"], clip_title="")
+        assert [c.comment_id for c in got] == ["1", "3"]
+        assert [c.comment_id for c in m.select_by_clip(self.comments(), item_ids=["7001", "7002"], clip_title="")] == ["1", "2", "3"]
+
+    def test_by_title_matches_the_caption_after_thai_normalisation(self):
+        got = m.select_by_clip(self.comments(), item_ids=[], clip_title="โบรกสายมืด กินเงิน 2 ต่อ (โค้ชซิกฟรี)")
+        assert [c.comment_id for c in got] == ["1", "3"]
+
+    def test_no_filter_keeps_everything_and_an_unknown_id_keeps_nothing(self):
+        assert len(m.select_by_clip(self.comments(), item_ids=[], clip_title="")) == 4
+        assert m.select_by_clip(self.comments(), item_ids=["nope"], clip_title="") == []
+
+    def test_a_capture_with_no_clip_information_passes_a_title_filter(self):
+        old = m.extract_comments([{"cid": "1", "user": {"unique_id": "a"}, "text": "x"}])
+        assert len(m.select_by_clip(old, item_ids=[], clip_title=CLIP72)) == 1
+        assert m.select_by_clip(old, item_ids=["7001"], clip_title="") == []
+
+    def test_grouping_by_clip_keeps_page_order(self):
+        g = m.group_by_clip(self.comments())
+        assert [(i, len(cs)) for i, _d, cs in g] == [("7001", 2), ("7002", 1), ("7003", 1)]
+
+    def test_main_names_the_clips_it_read_when_nothing_matches(self, tmp_path, capsys):
+        src = tmp_path / "c.json"
+        src.write_text(json.dumps({"comments": [v2_comment("1", "a", item="7001", desc="synthetic clip one")]}), encoding="utf-8")
+        rc = m.main(["--dry-run", "--from-json", str(src), "--item-id", "9999", "--no-model", "--keywords", str(FIX / "keywords.md"),
+                     "--inbox-replies", str(FIX / "inbox-replies.md"), "--state-dir", str(tmp_path / "st"),
+                     "--out", str(tmp_path / "out.md")])
+        err = capsys.readouterr().err
+        assert rc == m.EXIT_ERROR and "NO MATCH" in err and "7001" in err and not (tmp_path / "out.md").exists()
+
+    def test_main_dry_run_on_commentsv2_json_picks_the_clip_by_item_id(self, tmp_path, capsys):
+        src = tmp_path / "c.json"
+        cs = [v2_comment(str(i), f"fan_{i}", "คืนสเปรด", item="7001", desc="โบรกสายมืด กินเงิน 2 ต่อ") for i in range(1, 4)]
+        cs.append(v2_comment("99", "other", "สวัสดี", item="7002", desc="คลิปอื่น"))
+        src.write_text(json.dumps({"comments": cs, "hasMore": False}), encoding="utf-8")
+        out = tmp_path / "out.md"
+        rc = m.main(["--dry-run", "--from-json", str(src), "--item-id", "7001", "--no-model", "--keywords", str(FIX / "keywords.md"),
+                     "--inbox-replies", str(FIX / "inbox-replies.md"), "--state-dir", str(tmp_path / "st"), "--out", str(out)])
+        md = out.read_text(encoding="utf-8")
+        assert rc == m.EXIT_OK and "fan_1" in md and "other" not in md and "EP72" in md      # the clip was found by its caption
+
+
+# ───────────────────────── the four bugs from the CTO's real dry run ─────────────────────────
+class TestEightPlainKeywordComments:
+    """Bug 1: eight people each wrote the bare keyword and eight were skipped as near-duplicates."""
+
+    @pytest.mark.parametrize("seed", [1, 2, 3, 4, 5])
+    @pytest.mark.parametrize("n", [8, 12])
+    def test_every_identical_keyword_comment_gets_its_own_reply(self, reg, blocks, clip72, seed, n):
+        comments = [cm(f"k{i}", f"fan_{i}", "คืนสเปรด") for i in range(n)]
+        props = propose_all(reg, blocks, clip72, comments, seed=seed)
+        assert [p.category for p in props] == ["keyword"] * n
+        texts = [p.reply for p in props]
+        assert all(texts), "a keyword comment was skipped"
+        assert len(set(texts)) == n
+        for t in texts:
+            assert m.public_text_problems(t, needs_inbox=True, blocks=blocks) == []
+        for i, a in enumerate(texts):                      # the 0.85 guard still holds between the replies
+            assert all(m._duplicate_problems(a, None, ACC, [b]) == [] for b in texts[:i])
+
+    def test_the_same_holds_with_a_ledger_that_remembers_earlier_replies(self, reg, blocks, clip72, tmp_path):
+        clock = Clock()
+        led = Ledger(tmp_path / "l.db", clock=clock.utc)
+        first = propose_all(reg, blocks, clip72, [cm(f"a{i}", f"early_{i}") for i in range(6)], ledger=led, seed=7)
+        for p in first:
+            led.begin(ACC, p.decision.comment.comment_id, "reply", text=p.reply)
+            led.mark(ACC, p.decision.comment.comment_id, "reply", STATUS_SENT)
+        clock.sleep(1800)
+        later = propose_all(reg, blocks, clip72, [cm(f"b{i}", f"late_{i}") for i in range(8)], ledger=led, seed=8)
+        assert all(p.reply for p in later)
+        assert not {p.reply for p in later} & {p.reply for p in first}
+
+    def test_general_replies_hold_a_crowd_too(self, reg, blocks, clip72):
+        comments = [cm(f"g{i}", f"fan_{i}", "ขอบคุณสำหรับคลิปครับ") for i in range(14)]
+        props = propose_all(reg, blocks, clip72, comments, seed=2)
+        assert all(p.reply for p in props) and len({p.reply for p in props}) == 14
+
+    def test_every_combination_the_writer_can_make_passes_the_public_rules(self):
+        for intent, bodies in [*m._BODY_BY_INTENT.items(), ("other", m._BODY_DEFAULT)]:
+            for o in m._OPEN:
+                for b in bodies:
+                    t = f"{o} {b} {m._END[0]}".strip()
+                    assert m.public_text_problems(t, needs_inbox=True) == [], t
+        for g in m._GENERAL:
+            assert m.public_text_problems(f"{g} {m._END[0]}".strip(), needs_inbox=False) == [], g
+
+
+class TestDuplicateWindows:
+    """The guard is for cross-user copy-paste, which is a burst: a short window for near-duplicates."""
+    TEXT = "ยินดีครับ ทัก inbox มาแจ้งโบรกเกอร์ที่เทรดอยู่ได้เลยนะครับ 😊"
+    NEAR = "ยินดีครับ ทัก inbox มาแจ้งโบรกเกอร์ที่เทรดอยู่ได้เลยนะครับ 🙏"
+
+    def seeded(self, tmp_path):
+        clock = Clock()
+        led = Ledger(tmp_path / "l.db", clock=clock.utc)
+        led.begin(ACC, "old", "reply", text=self.TEXT)
+        led.mark(ACC, "old", "reply", STATUS_SENT)
+        return clock, led
+
+    def test_a_near_duplicate_within_the_window_is_refused(self, tmp_path):
+        clock, led = self.seeded(tmp_path)
+        clock.sleep(3600)
+        with pytest.raises(m.DuplicateTextError):
+            m.assert_reply_unique(led, ACC, self.NEAR)
+
+    def test_the_same_near_duplicate_after_the_short_window_is_allowed(self, tmp_path):
+        clock, led = self.seeded(tmp_path)
+        clock.sleep((m.NEAR_DUP_WINDOW_H + 1) * 3600)
+        m.assert_reply_unique(led, ACC, self.NEAR)
+
+    def test_an_identical_text_is_refused_for_three_days_not_longer(self, tmp_path):
+        clock, led = self.seeded(tmp_path)
+        clock.sleep(2 * 24 * 3600)
+        with pytest.raises(m.DuplicateTextError):
+            m.assert_reply_unique(led, ACC, self.TEXT)
+        clock.sleep(2 * 24 * 3600)
+        m.assert_reply_unique(led, ACC, self.TEXT)
+
+    def test_texts_seen_live_on_the_page_always_count(self, tmp_path):
+        clock, led = self.seeded(tmp_path)
+        clock.sleep(30 * 24 * 3600)
+        with pytest.raises(m.DuplicateTextError):
+            m.assert_reply_unique(led, ACC, self.NEAR, extra_recent=[self.TEXT])
+
+    def test_the_kit_default_window_is_unchanged(self, tmp_path):
+        clock, led = self.seeded(tmp_path)
+        clock.sleep(5 * 24 * 3600)
+        with pytest.raises(m.DuplicateTextError):
+            led.assert_text_unique(ACC, self.NEAR)                      # no windows passed: the 14-day behaviour
+
+    def test_recent_texts_lists_only_the_window(self, tmp_path):
+        clock, led = self.seeded(tmp_path)
+        assert led.recent_texts(ACC, since_h=1) == [self.TEXT]
+        clock.sleep(2 * 3600)
+        assert led.recent_texts(ACC, since_h=1) == []
+
+
+class TestArgumentativeNeverDmed:
+    """Bug 2: a comment that argues or criticises got would_dm=True."""
+    ARGUE = ["คืนสเปรด แล้วพวกคุณกินค่าต๋งตรงไหนครับ", "คืนสเปรดเหรอ ขายฝันชัดๆ", "คืนสเปรด ไม่เชื่อหรอก ไม่เห็นด้วยเลย",
+             "สนใจแต่ฟรีจริงเหรอ", "คลิปห่วยมาก สนใจแค่คืนสเปรด", "อยากสมัครแต่มันมั่วนิ่มไหม"]
+
+    @pytest.mark.parametrize("text", ARGUE)
+    def test_an_argument_or_a_criticism_never_would_dm(self, reg, clip72, text):
+        d = m.classify(cm(text=text), reg=reg, clip=clip72)
+        assert not d.would_dm
+        assert m.is_argumentative(text)
+
+    def test_a_keyword_argument_still_gets_the_polite_public_invite_but_no_dm_draft(self, reg, blocks, clip72):
+        c = cm("a1", "skeptic", self.ARGUE[0])
+        p = propose_all(reg, blocks, clip72, [c])[0]
+        assert p.category == "keyword" and p.reply and not p.would_dm and p.dm_parts == []
+        assert p.decision.dm_reason.startswith("no_dm_argumentative:")
+        ps = [p]
+        md = m.render_dryrun_md(ps, clip_title=CLIP72, clip=clip72, source="t", writer_name="template", spent=0.0)
+        assert "no (argumentative:" in md
+
+    def test_the_same_keyword_without_the_argument_still_would_dm(self, reg, clip72):
+        d = m.classify(cm(text="คืนสเปรด ครับ ขอรายละเอียดหน่อย"), reg=reg, clip=clip72)
+        assert d.would_dm and d.dm_reason.startswith("keyword:")
+
+    def test_an_interested_comment_that_also_argues_is_not_interest(self):
+        assert m.shows_interest("สนใจนะ แต่ฟรีจริงเหรอ") is None
+        assert m.shows_interest("สนใจครับ") == "สนใจ"
+
+
+class TestQuestionAboutRebateSpreadOrBroker:
+    """Bug 3: a question about the rebate, the spread or a broker is interest."""
+
+    @pytest.mark.parametrize("text", [
+        "XM มีคืน space ด้วยหรอครับ", "โบรก Tickmill มีรีเบตไหมครับ", "สเปรดทองเท่าไหร่ครับ", "ใช้โบรกเกอร์ไหนดีครับ",
+        "Exness สเปรดต่ำไหม?", "มี rebate ให้ด้วยไหมครับ", "เทรดกับ Vantage ได้ไหมครับ",
+    ])
+    def test_a_question_on_the_topic_would_dm(self, reg, clip72, text):
+        d = m.classify(cm(text=text), reg=reg, clip=clip72)
+        assert d.would_dm, text
+        assert d.dm_reason.startswith(("interest:question:", "keyword:"))
+
+    @pytest.mark.parametrize("text", [
+        "เทรด Exness อยู่ครับ",                 # a statement, no question
+        "ได้กำไรเยอะไหมครับ",                   # a question, but not the topic
+        "ขอบคุณครับ ข้อมูลดี",
+        "โบรกนี้ห่วยจะตาย ใครใช้ไหม",           # on topic, a question, but a criticism
+        "ไม่สนใจโบรกไหนเลยครับ",
+    ])
+    def test_a_statement_a_bare_broker_name_or_an_off_topic_question_does_not(self, reg, clip72, text):
+        d = m.classify(cm(text=text), reg=reg, clip=clip72)
+        assert not d.would_dm, text
+
+    def test_the_interest_reason_names_the_topic(self):
+        assert m.shows_interest("XM มีคืน space ด้วยหรอครับ").startswith("question:")
+
+
+class TestMisspellingsStillMatch:
+    """Bug 4: the fuzzy match of the keyword's misspellings must survive every other change."""
+
+    @pytest.mark.parametrize("text", ["คืนสเปรต", "คืนเสปรด", "คืนสเปด", "คืนสเปรดดดด", "คืน สเปรด", "คืนส่เปรด", "#คืนสเปรด"])
+    def test_a_misspelled_keyword_is_still_a_keyword_with_a_dm(self, reg, clip72, text):
+        d = m.classify(cm(text=text), reg=reg, clip=clip72)
+        assert d.category == "keyword" and d.intent == "rebate" and d.would_dm
+
+    def test_a_misspelling_that_also_argues_is_a_keyword_without_a_dm(self, reg, clip72):
+        d = m.classify(cm(text="คืนเสปรด กินค่าต๋งหรือเปล่า"), reg=reg, clip=clip72)
+        assert d.category == "keyword" and not d.would_dm
+
+
+# ───────────────────────── stale selectors: never a silent empty table ─────────────────────────
+class TestStaleSelectorsGuard:
+    ROWS = [{"handle": "fan_one", "text": "สวัสดี"}]
+
+    def test_zero_rows_on_a_signed_in_page_is_stale(self):
+        with pytest.raises(m.SelectorsStale, match="selectors stale: 0 comment rows"):
+            m.check_selectors_fresh([], captured=20)
+
+    def test_zero_rows_and_zero_responses_is_stale_too(self):
+        with pytest.raises(m.SelectorsStale, match="selectors stale"):
+            m.check_selectors_fresh([], captured=0)
+
+    def test_rows_that_read_no_handle_are_stale(self):
+        with pytest.raises(m.SelectorsStale, match="none had a readable @handle"):
+            m.check_selectors_fresh([{"handle": "", "text": "x"}, {"handle": "", "text": "y"}], captured=2)
+
+    def test_rows_without_a_captured_response_is_a_stale_capture(self):
+        with pytest.raises(m.SelectorsStale, match="response capture stale"):
+            m.check_selectors_fresh(self.ROWS, captured=0)
+
+    def test_a_live_page_passes(self):
+        m.check_selectors_fresh(self.ROWS, captured=1)
+
+    def test_main_exits_with_its_own_code_names_the_problem_and_writes_no_table(self, tmp_path, monkeypatch, capsys):
+        class Stale:
+            def __init__(self, *a, **k): ...
+            def close(self): ...
+            def open_comments(self, *_): ...
+            def list_comments(self, *a, **k):
+                raise m.SelectorsStale("selectors stale: 0 comment rows matched on a signed-in page (20 comments in the page's own responses).")
+
+        monkeypatch.setattr(m, "StudioDriver", Stale)
+        out = tmp_path / "out.md"
+        rc = m.main(["--dry-run", "--no-home-lock", "--no-model", "--keywords", str(FIX / "keywords.md"),
+                     "--inbox-replies", str(FIX / "inbox-replies.md"), "--state-dir", str(tmp_path / "st"), "--out", str(out)])
+        err = capsys.readouterr().err
+        assert rc == m.EXIT_SELECTORS_STALE == 6 and "SELECTORS STALE" in err and not out.exists()
+
+    def test_an_empty_source_is_an_error_not_an_empty_table(self, tmp_path, capsys):
+        src = tmp_path / "c.json"
+        src.write_text('{"comments": []}', encoding="utf-8")
+        out = tmp_path / "out.md"
+        rc = m.main(["--dry-run", "--from-json", str(src), "--no-model", "--keywords", str(FIX / "keywords.md"),
+                     "--inbox-replies", str(FIX / "inbox-replies.md"), "--state-dir", str(tmp_path / "st"), "--out", str(out)])
+        assert rc == m.EXIT_ERROR and "NO COMMENTS" in capsys.readouterr().err and not out.exists()
+
+
+# ───────────────────────── Delete is an absolute never-click ─────────────────────────
+class FakeLocator:
+    """Stands in for a Playwright locator: a label, an optional 'inside the more-menu' flag, a click log."""
+
+    def __init__(self, text="", aria="", in_menu=False):
+        self.text, self.aria, self.in_menu, self.clicks = text, aria, in_menu, 0
+
+    def inner_text(self):
+        return self.text
+
+    def get_attribute(self, name):
+        return {"aria-label": self.aria or None, "title": None}.get(name)
+
+    def evaluate(self, _js):
+        return self.in_menu
+
+    def click(self):
+        self.clicks += 1
+
+
+class TestDeleteIsNeverClicked:
+    DELETE_LABELS = ["Delete", "delete", "Delete comment", "  Delete  ", "ลบ", "ลบความคิดเห็น", "Remove", "Delete\nReply"]
+
+    @pytest.mark.parametrize("label", DELETE_LABELS)
+    def test_the_veto_refuses_every_spelling(self, label):
+        with pytest.raises(m.NeverClick):
+            m.refuse_never_click(label)
+
+    def test_the_veto_lets_a_reply_through(self):
+        m.refuse_never_click("Reply")
+        m.refuse_never_click("View 3 replies")
+        m.refuse_never_click("")
+
+    @pytest.mark.parametrize("label", DELETE_LABELS)
+    @pytest.mark.parametrize("expand", [False, True])
+    def test_click_nav_never_clicks_delete_in_either_mode(self, label, expand):
+        d = m.StudioDriver(page=object())
+        loc = FakeLocator(label)
+        with pytest.raises(m.NeverClick):
+            d.click_nav(loc, expand=expand)
+        assert loc.clicks == 0
+
+    @pytest.mark.parametrize("purpose", ["nav", "expand", "reply", "like", "send", "composer", "dm_open", "dm_send"])
+    def test_the_one_click_vetoes_delete_for_every_purpose(self, purpose):
+        d = m.StudioDriver(page=object())
+        for loc in (FakeLocator("Delete"), FakeLocator("", aria="Delete"), FakeLocator("x", in_menu=True)):
+            with pytest.raises(m.NeverClick):
+                d._click(loc, purpose)
+            assert loc.clicks == 0
+        ok = FakeLocator("Reply")
+        d._click(ok, purpose)
+        assert ok.clicks == 1
+
+    def test_the_driver_has_exactly_one_raw_click(self):
+        import inspect
+        src = inspect.getsource(m.StudioDriver)
+        assert src.count(".click(") == 1, "every click must go through StudioDriver._click"
+
+    def test_the_driver_protocol_has_no_delete_capability(self):
+        names = [n for n in dir(m.Driver) if not n.startswith("_")]
+        assert names and not [n for n in names if any(w in n.lower() for w in ("delete", "remove", "trash", "erase"))]
+        assert not [n for n in dir(m.StudioDriver) if any(w in n.lower() for w in ("delete", "remove_comment", "trash"))]
+
+    def test_the_engine_stops_the_whole_run_when_a_reply_hits_a_never_click(self, env):
+        class Driver(FakeDriver):
+            def post_reply(self, cid, text):
+                raise m.NeverClick("refusing to click a Delete control: 'Delete'")
+
+        props = [prop("c1", "u1", like="yes"), prop("c2", "u2"), prop("c3", "u3")]
+        res, drv = run(env, props, driver=Driver([p.decision.comment for p in props]))
+        _, ledger = env
+        assert res.stopped == "never_click_refused" and res.replied == 0 and res.liked == 0
+        assert drv.likes == [] and drv.posted == []                                 # nothing else was touched
+        assert ledger.get(ACC, "c1", "reply")["status"] == STATUS_UNSURE
+        assert ledger.get(ACC, "c2", "reply") is None and ledger.get(ACC, "c3", "reply") is None
+        assert any("never-click" in line for line in res.log)
+
+    def test_the_engine_stops_when_the_read_of_a_thread_hits_a_never_click(self, env):
+        class Driver(FakeDriver):
+            def read_thread(self, cid):
+                raise m.NeverClick("refusing to click inside a comment's more-menu")
+
+        props = [prop("c1", "u1"), prop("c2", "u2")]
+        res, drv = run(env, props, driver=Driver([p.decision.comment for p in props]))
+        assert res.stopped == "never_click_refused" and drv.posted == []
+
+    def test_the_engine_stops_when_a_dm_hits_a_never_click(self, env):
+        class Driver(FakeDriver):
+            def send_dm(self, handle, parts):
+                raise m.NeverClick("refusing to click a Delete control")
+
+        props = [prop("c1", "u1", would_dm=True), prop("c2", "u2", would_dm=True)]
+        res, drv = run(env, props, driver=Driver([p.decision.comment for p in props]), dm_enabled=True)
+        _, ledger = env
+        assert res.stopped == "never_click_refused"
+        assert ledger.get(ACC, dm_subject("u1"), "dm")["status"] == STATUS_UNSURE and ledger.get(ACC, dm_subject("u2"), "dm") is None
+
+    def test_a_run_after_a_never_click_does_not_resend(self, env):
+        class Driver(FakeDriver):
+            def post_reply(self, cid, text):
+                raise m.NeverClick("refusing")
+
+        props = [prop("c1", "u1")]
+        run(env, props, driver=Driver([p.decision.comment for p in props]))
+        res2, drv2 = run(env, props)                       # a healthy driver, same ledger: the unsure row is not retried
+        assert drv2.posted == [] and res2.replied == 0
+
+    def test_the_cli_reports_a_never_click_and_exits_non_zero(self, tmp_path, monkeypatch, capsys):
+        class Refusing:
+            def __init__(self, *a, **k): ...
+            def close(self): ...
+            def open_comments(self, *_): ...
+            def list_comments(self, *a, **k):
+                raise m.NeverClick("refusing to click a Delete control: 'Delete'")
+
+        monkeypatch.setattr(m, "StudioDriver", Refusing)
+        rc = m.main(["--dry-run", "--no-home-lock", "--no-model", "--keywords", str(FIX / "keywords.md"),
+                     "--inbox-replies", str(FIX / "inbox-replies.md"), "--state-dir", str(tmp_path / "st")])
+        assert rc == m.EXIT_ERROR and "NEVER-CLICK REFUSED" in capsys.readouterr().err
+
+
+class TestTheSignedRequestIsNeverReplayed:
+    """We LISTEN to the page's own response; we never make the signed request ourselves or touch its signature."""
+    FORBIDDEN_ATTRS = {"request", "fetch", "route", "unroute", "continue_", "fulfill", "abort", "set_extra_http_headers",
+                       "urlopen", "evaluate_handle"}
+    FORBIDDEN_WORDS = ("X-Bogus", "_signature", "msToken", "fetch(", "XMLHttpRequest")
+
+    @staticmethod
+    def code_only(obj):
+        """The AST of `obj` with docstrings removed: names, attributes and string constants of real code."""
+        import ast
+        import inspect
+        import textwrap
+        tree = ast.parse(textwrap.dedent(inspect.getsource(obj)))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Module)) and node.body \
+                    and isinstance(node.body[0], ast.Expr) and isinstance(getattr(node.body[0], "value", None), ast.Constant):
+                node.body = node.body[1:] or [ast.Pass()]
+        return tree
+
+    def test_the_driver_code_has_no_way_to_replay_or_forge_it(self):
+        import ast
+        attrs, words = set(), []
+        for obj in (m.StudioDriver, m.check_selectors_fresh, m.pick, m.control_label):
+            for node in ast.walk(self.code_only(obj)):
+                if isinstance(node, ast.Attribute):
+                    attrs.add(node.attr)
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    words += [w for w in self.FORBIDDEN_WORDS if w in node.value]
+        words += [w for w in self.FORBIDDEN_WORDS if w in m._ROWS_JS]
+        assert attrs & self.FORBIDDEN_ATTRS == set() and words == []
+
+    def test_the_guard_notices_a_replay_if_one_is_written(self):
+        """The test above must be able to fail: feed it the line it exists to forbid."""
+        import ast
+        tree = ast.parse("def f(self):\n    return self.page.request.get('https://x/tiktokstudio/api/web/commentsV2')")
+        assert {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)} & self.FORBIDDEN_ATTRS
+
+    def test_the_listener_only_remembers_responses_of_the_comments_api(self):
+        class Resp:
+            def __init__(self, url):
+                self.url = url
+
+        d = m.StudioDriver(page=object())
+        d._on_response(Resp("https://www.tiktok.com/tiktokstudio/api/web/commentsV2?cursor=0&X-Bogus=abc"))
+        d._on_response(Resp("https://www.tiktok.com/tiktokstudio/api/web/other"))
+        d._on_response(Resp("https://www.tiktok.com/api/item/list"))
+        assert len(d._responses) == 1
+
+    def test_only_a_200_with_a_comments_list_counts(self):
+        class Resp:
+            def __init__(self, status, body):
+                self.status, self._b = status, body
+                self.url = "https://www.tiktok.com/tiktokstudio/api/web/commentsV2"
+
+            def json(self):
+                if isinstance(self._b, Exception):
+                    raise self._b
+                return self._b
+
+        d = m.StudioDriver(page=object())
+        d._responses = [Resp(200, {"comments": [], "hasMore": False}), Resp(403, {"comments": [1]}), Resp(200, ValueError("x")),
+                        Resp(200, {"nope": 1}), Resp(200, [1, 2])]
+        assert d._drain() == [{"comments": [], "hasMore": False}] and d._responses == []
+
+
+class TestSelectorTables:
+    def test_every_key_is_a_non_empty_tuple_and_the_primary_comes_from_the_real_dom(self):
+        assert all(isinstance(v, tuple) and v for v in m.SEL.values())
+        assert 'data-tt="components_CommentCell_FlexColumn"' in m.SEL["row"][0]
+        assert 'components_MessageCell_a' in m.SEL["row_author"][0] and 'TUXTextWithMention' in m.SEL["row_text"][0]
+        assert any("e2e" in s or "class*" in s for s in m.SEL["row"][1:])           # the old guesses stay as fallbacks
+
+    def test_pick_takes_the_first_selector_that_matches(self):
+        class Loc:
+            def __init__(self, n):
+                self.n = n
+
+            def count(self):
+                return self.n
+
+        class Scope:
+            def __init__(self, hits):
+                self.hits, self.asked = hits, []
+
+            def locator(self, css):
+                self.asked.append(css)
+                return Loc(self.hits.get(css, 0))
+
+        keys = m.SEL["row"]
+        s = Scope({keys[1]: 3})
+        assert s.locator(keys[1]).n == 3 and m.pick(s, "row").n == 3 and s.asked[-1] == keys[1]
+        none = Scope({})
+        assert m.pick(none, "row").n == 0 and none.asked[-1] == keys[0]         # nothing matched: the empty primary

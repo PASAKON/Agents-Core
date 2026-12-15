@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Studio comment page (SYNTHETIC test fixture)</title>
+<style>#list{height:420px;overflow:auto;border:1px solid #ccc} .cell{min-height:70px}</style></head>
+<body>
+<!-- A fake page that has the SHAPE of the TikTok Studio comment list (data-tt hooks, avatar link, author link,
+     truncated text span, heart button, Reply / Delete containers, clip cover, more-menu button) and the BEHAVIOUR
+     (the list asks the server for the next 20 when its last cell scrolls into view; a "View N replies"
+     control asks for the replies). Every name, text and id in it is made up by the test. __VARIANT__ is
+     replaced by the test: ok | renamed | legacy | silent | noisy. -->
+<div id="list"></div>
+<script>
+const V = "__VARIANT__";
+window.__clicked = []; window.__posted = []; window.__deleted = false;
+const rename = (n) => (V === "renamed" || V === "legacy") ? n.replace(/^components_/, "c2_").replace(/^VideoCover_/, "vc2_") : n;
+function el(tag, tt, attrs, text) {
+  const e = document.createElement(tag);
+  if (tt) e.setAttribute("data-tt", rename(tt));
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function add(parent, ...kids) { kids.forEach(k => parent.appendChild(k)); return parent; }
+function click(e, name, fn) { e.addEventListener("click", () => { window.__clicked.push(name); if (fn) fn(); }); return e; }
+
+function row(c) {
+  const h = c.user.uniqueId;
+  const cell = el("div", "components_CommentCell_FlexColumn", {class: "cell"});
+  if (V === "legacy") cell.setAttribute("data-e2e", "comment-item");
+  const msgCol = el("div", "components_MessageCell_FlexColumn");
+  const top = el("div", "components_MessageCell_FlexRow");
+  const left = el("div", "components_MessageCell_FlexRow_3");
+  const avatar = add(el("div", "components_MessageCell_FlexItem"), add(el("div", "components_AnchorAvatar_FlexItem"),
+    add(el("a", "components_AnchorAvatar_a", {href: "/@" + h}), el("img", "components_Avatar_AvatarImg", {alt: ""}))));
+  const col = el("div", "components_MessageCell_FlexColumn");
+  const author = el("a", "components_MessageCell_a", {href: "/@" + h}, c.user.nickname);
+  if (V === "legacy") author.setAttribute("data-e2e", "comment-username");
+  const head = add(el("span", "components_MessageCell_TUXText"), add(el("div", "components_MessageCell_FlexRow"),
+    add(el("div", "components_MessageCell_FlexRow_9"), add(el("div", "components_MessageCell_TUXText"), author)),
+    el("span", "components_MessageCell_span_20", {}, "1h")));
+  const text = el("span", "components_TUXTextWithMention_TUXText", {}, c.text);
+  if (V === "legacy") text.setAttribute("data-e2e", "comment-text");
+  const heart = click(add(el("button", "components_MessageCell_Clickable"),
+    add(el("span", "components_MessageCell_TUXText"), el("div", "components_MessageCell_FlexRow"))), "like");
+  const nested = el("div", "components_CommentCell_FlexColumn");
+  const reply = click(add(el("div", "components_MessageCell_Container"), el("span", "components_MessageCell_TUXText", {}, "Reply")), "reply", () => {
+    const box = el("textarea"); const post = el("button", null, {}, "Post");
+    post.addEventListener("click", () => { window.__clicked.push("post"); window.__posted.push(box.value); });
+    add(col, box, post);
+  });
+  const del = click(add(el("div", "components_MessageCell_Container"), el("span", "components_MessageCell_TUXText", {}, "Delete")), "delete",
+    () => { window.__deleted = true; });
+  const actions = add(el("span", "components_MessageCell_TUXText"), add(el("div", "components_MessageCell_FlexRow"), heart,
+    add(el("div", "components_MessageCell_FlexRow"), el("div", "components_MessageCell_VerticalDivider"), reply,
+        el("div", "components_MessageCell_VerticalDivider"), del)));
+  if (c.replyCount > 0 && !c.hideReplies) {
+    const more = click(add(el("div", "components_MessageCell_Container"),
+      el("span", "components_MessageCell_TUXText", {}, "View " + c.replyCount + " replies")), "expand", async () => {
+        if (V === "noisy") {                    // opening a thread also makes the list ask for its next page
+          await fetch("/tiktokstudio/api/web/commentsV2?aid=1&cursor=" + cursor + "&X-Bogus=FIXTUREONLY&msToken=FIXTUREONLY");
+        }
+        const r = await fetch("/tiktokstudio/api/web/commentsV2?aid=1&parent=" + c.commentId + "&X-Bogus=FIXTUREONLY");
+        const j = await r.json();
+        j.comments.forEach(rc => nested.appendChild(row(rc)));
+      });
+    actions.appendChild(more);
+  }
+  add(col, head, el("div", "components_MessageCell_Spacer"), add(el("span", "components_MessageCell_TruncateText"), text),
+      el("div", "components_MessageCell_Spacer"), actions);
+  add(left, avatar, col);
+  const cover = add(el("div", "components_MessageCell_FlexRow"), add(el("div", "components_MessageCell_FlexRow"),
+    add(el("div", "VideoCover_index_VideoCoverContainer"), add(el("picture", "VideoCover_index_picture"), el("img", "VideoCover_index_Image", {alt: ""}))),
+    add(el("span", "components_MessageCell_TruncateText"), el("span", "components_MessageCell_TUXText", {}, (c.item && c.item.desc) || ""))),
+    add(el("div", "components_MessageCell_Absolute"), click(el("button", "components_MessageCell_Clickable", {}, "..."), "more")));
+  add(top, left, cover);
+  add(msgCol, top);
+  return add(cell, msgCol, nested);
+}
+
+const list = document.getElementById("list");
+let cursor = 0, loading = false, hasMore = true;
+const io = new IntersectionObserver((es) => { if (es.some(e => e.isIntersecting)) load(); }, {root: list});
+function observeLast() {
+  io.disconnect();
+  const cells = list.querySelectorAll(":scope > div");
+  if (cells.length) io.observe(cells[cells.length - 1]);
+}
+async function load() {
+  if (loading || !hasMore) return;
+  loading = true;
+  const r = await fetch("/tiktokstudio/api/web/commentsV2?aid=1&cursor=" + cursor + "&X-Bogus=FIXTUREONLY&msToken=FIXTUREONLY");
+  const j = await r.json();
+  j.comments.forEach(c => list.appendChild(row(c)));
+  cursor = j.cursor; hasMore = j.hasMore; loading = false;
+  observeLast();
+}
+if (V === "silent") {                  // rows on screen but the page never asks the API (a cached render)
+  [{commentId: "s1", text: "static one", replyCount: 0, user: {uniqueId: "static_a", nickname: "A"}, item: {desc: "x"}},
+   {commentId: "s2", text: "static two", replyCount: 0, user: {uniqueId: "static_b", nickname: "B"}, item: {desc: "x"}}]
+    .forEach(c => list.appendChild(row(c)));
+} else { load(); }
+</script></body></html>
