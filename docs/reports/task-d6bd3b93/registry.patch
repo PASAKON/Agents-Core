@@ -1,0 +1,106 @@
+diff --git a/lib/org_tools_registry.py b/lib/org_tools_registry.py
+index 1dd6582..6819020 100644
+--- a/lib/org_tools_registry.py
++++ b/lib/org_tools_registry.py
+@@ -60,6 +60,7 @@ from tools import ask_run as ask_run_tool
+ from tools import email_ceo as email_ceo_tool
+ from tools import start_clevel_remote as start_clevel_remote_tool
+ from tools import decide as decide_tool
++from tools import mac_read as mac_read_tool
+ from tools import wiki as wiki_tools
+ from tools.inject_prompt import _build_task_md, _write_task_md
+ from pathlib import Path
+@@ -428,6 +429,13 @@ async def _h_ask_run_wait(*, id: str, max_wait_s: float = 600.0, interval_s: flo
+     return json.dumps(result, indent=2, ensure_ascii=False)
+ 
+ 
++# Mac read-only window (docs/design/mac-read.md): the call, the lane scope and the redaction are in
++# tools/mac_read.py and the Console; this only moves the blocking HTTP call off the event loop.
++async def _h_mac_read(*, verb: str, args: dict | None = None) -> str:
++    result = await asyncio.to_thread(mac_read_tool.mac_read, verb, args or {})
++    return json.dumps(result, indent=2, ensure_ascii=False)
++
++
+ async def _h_email_ceo(*, kind: str, title: str, need: str = "", why: str = "", if_not: str = "",
+                       link: str = "", ref: str = "", due: str = "", session: str = "", role: str = "",
+                       dry_run: bool = False) -> str:
+@@ -955,6 +963,29 @@ REGISTRY: tuple[ToolSpec, ...] = (
+         is_async=True,
+         response_format="text",
+     ),
++    ToolSpec(
++        name="mac_read",
++        description=(
++            "Read the Mac's Claude, Antigravity (AGY) and Codex sessions and files, READ-ONLY and with no "
++            "CEO tap (CEO Q-20261215-1010-3496). C-level only; you see only your own lane's sessions and "
++            "its Project Head sessions (an unlabelled session is the CTO's). Output is redacted: secrets "
++            "become [REDACTED], customer phone numbers and account ids are masked. verb + args:\n"
++            "- sessions.list {since?: '6h'|'3d'|ISO, app?: claude|agy|codex, limit?<=300} -> "
++            "[{app, id, title, lane, cwd, first_ts, last_ts, bytes}]\n"
++            "- session.digest {id, since?} -> what it was asked, its last answers, files touched, "
++            "RUN-/Q- cards, commits and PRs; use it to catch up after a limit-reach\n"
++            "- session.read {id, offset?, limit?<=200, cursor?} -> normalised turns [{ts, role, text}], "
++            "next_offset and (while more) next_cursor; pass both back for the next page, no total cap\n"
++            "- file.read {path, offset?, limit?<=262144} -> text; only under the HQ folder and AGY brain "
++            "folders your lane may read; keys, .env, tokens and browser data are refused\n"
++            "- status {} -> uptime, load, RAM, disk, counts of claude/agy/codex processes\n"
++            "Every call is audited and rate-limited by the Console; an answer {ok:false, error} says why."
++        ),
++        params=(Param("verb", str), Param("args", dict, None)),
++        handler=_h_mac_read,
++        is_async=True,
++        response_format="text",
++    ),
+     ToolSpec(
+         name="email_ceo",
+         description=(
+diff --git a/runners/cto_mcp_server.py b/runners/cto_mcp_server.py
+index 8220300..a6d4629 100644
+--- a/runners/cto_mcp_server.py
++++ b/runners/cto_mcp_server.py
+@@ -296,6 +296,11 @@ async def ask_run_wait(
+     )
+ 
+ 
++@mcp.tool(description=reg.BY_NAME["mac_read"].description)
++async def mac_read(verb: str, args: dict | None = None) -> str:
++    return await reg.dispatch("mac_read", verb=verb, args=args)
++
++
+ @mcp.tool(description=reg.BY_NAME["email_ceo"].description)
+ async def email_ceo(
+     kind: str,
+diff --git a/scripts/test_org_tools_registry.py b/scripts/test_org_tools_registry.py
+index 863ba32..55e89fe 100644
+--- a/scripts/test_org_tools_registry.py
++++ b/scripts/test_org_tools_registry.py
+@@ -100,6 +100,9 @@ def test_registry_names_match_prod() -> bool:
+         # back, covered by scripts/test_mail_envelope.py. The server serves
+         # them only under ORG_MAIL_ENVELOPE but defines them either way.
+         "read_letter", "list_letters",
++        # Mac read-only window (task-d6bd3b93): thin async wrapper over tools/mac_read.py,
++        # covered by tests/test_mac_read.py.
++        "mac_read",
+     }
+     names = set(reg.BY_NAME)
+     return names == expected and all(callable(getattr(srv, n, None)) for n in names)
+diff --git a/tests/test_mac_read.py b/tests/test_mac_read.py
+index 0bfe049..37b8c8b 100644
+--- a/tests/test_mac_read.py
++++ b/tests/test_mac_read.py
+@@ -689,6 +689,15 @@ def test_client_turns_refusals_into_answers(monkeypatch):
+     assert mac_read.mac_read("rm -rf")["ok"] is False
+ 
+ 
++# ------------------------------------------------------------------ the registry (CTO MCP server)
++def test_mac_read_is_a_registered_org_tool_but_not_a_ph_tool():
++    from lib import org_tools_registry as reg
++    assert "mac_read" in reg.BY_NAME
++    assert "mac_read" not in reg.PH_TOOLS and "mac_read" in reg.PH_WITHHELD_TOOLS
++    assert "mac_read" in reg.served_names("cto") and "mac_read" not in reg.served_names("project_head")
++    assert [p.name for p in reg.BY_NAME["mac_read"].params] == ["verb", "args"]
++
++
+ # ------------------------------------------------------------------ the COO MCP server
+ def test_coo_server_serves_mac_read_and_calls_the_client(monkeypatch):
+     from runners import coo_mcp_server
