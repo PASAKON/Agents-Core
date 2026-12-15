@@ -203,6 +203,8 @@ Reference cut: `BL EP72 V5_v3` (`EP72-Review-V5_v3.mp4`, Drive `1pTKEMcecI8VIqqT
 
 ### 5a.5. Module M14 · Viral V2: the script carries the hit, M13 carries the look (CMO 2026-12-15, CEO order "แก้ไขสูตรที่อัพเดทใหม่จากที่คุณวิเคราะห์ … ลองดูว่าเวอร์ชั่น 2 ได้ผลไหม")
 
+> Canonical, versioned and cross-channel home: `CMO_Standard_ViralFormula` (V2 = this module). A/B and rollback follow its §2; this copy is kept for BL cutters.
+
 **Status: TRIAL (n=1).** Built from one hit. Measured in TikTok Studio on 15 Dec 22:26 TH:
 
 | EP | views | avg watch | shares / saves | new follows |
