@@ -75,20 +75,3 @@ def test_bilingual_ai_slop_warnings_and_strict_warn_flag() -> None:
     res_strict = _run_gate("--strict-warn", "-", stdin_text=sloppy)
     assert res_strict.returncode == 1
     assert "ไม่ผ่าน" in res_strict.stdout
-
-
-def test_thai_misspellings_always_fail_with_the_fix_and_correct_words_pass() -> None:
-    # COO review 2026-12-16 (task-14ef9234): อย่าพึ่ง -> อย่าเพิ่ง and ทับมือ -> พักมือ, a hard fail in both modes.
-    for mode in ("social", "formal"):
-        res = _run_gate("--mode", mode, "-", stdin_text="ทองลากแรงแบบนี้อย่าพึ่งรีบสวนนะครับ\n")
-        assert res.returncode == 1 and "อย่าเพิ่ง" in res.stdout and "ไม่ผ่าน" in res.stdout
-        res = _run_gate("--mode", mode, "-", stdin_text="ช่วงนี้ตลาดเงียบ ทับมือรอจังหวะก่อนนะครับ\n")
-        assert res.returncode == 1 and "พักมือ" in res.stdout
-    # the corrected spellings and the correct words that contain the wrong ones still pass
-    for ok in ("อย่าเพิ่งรีบสวนนะครับ", "พักมือรอจังหวะก่อนนะครับ", "อย่าพึ่งพาคำแนะนำคนอื่นอย่างเดียว",
-               "วางมือทับมือแล้วนั่งรอ"):
-        res = _run_gate("-", stdin_text=ok + "\n")
-        assert res.returncode == 0, (ok, res.stdout)
-    # the report names the line, so a long post shows where the wrong spelling is
-    res = _run_gate("-", stdin_text="บรรทัดแรกปกติ\nบรรทัดสองอย่าพึ่งออกไม้\n")
-    assert res.returncode == 1 and "2:บรรทัดสองอย่าพึ่งออกไม้" in res.stdout

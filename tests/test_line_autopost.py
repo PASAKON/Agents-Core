@@ -740,10 +740,11 @@ def test_a_pivot_opener_that_survives_the_rewrite_is_rejected(net, tmp_path):
     ("ทองลากแรงแบบนี้อย่าเพิ่งรีบสวนนะครับ", False), ("ช่วงนี้ตลาดเงียบ พักมือรอจังหวะก่อนนะครับ", False),
     ("อย่าพึ่งพาคำแนะนำคนอื่นอย่างเดียว", False), ("วางมือทับมือแล้วนั่งรอ", False),
 ])
-def test_the_misspelling_rule_is_the_same_in_the_gate_script_and_in_gen_week(text, bad):
+def test_the_misspelling_rule_lives_in_gen_week_only(text, bad):
+    # CEO Q-20261215-2034-a3fc: correct spelling for the LINE autopost only; the shared gate keeps both spellings.
     flagged = any(f.startswith("misspelling:") for f in gw.policy_flags([text]))
     gate = gw.run_gate([text], CHECKER)
-    assert flagged is bad and gate["ran"] and (gate["exit"] != 0) is bad, (text, gate)
+    assert flagged is bad and gate["ran"] and gate["exit"] == 0, (text, gate)
 
 
 def test_a_misspelling_is_written_again_with_the_fix_named(net, tmp_path):

@@ -12,7 +12,6 @@
 #     (“ ” ‘ ’) and numeric/date en-dash ranges (e.g. 10–15, 2026–2027), while still blocking
 #     clause-joining — / –, « », …, ·, →, ←, ×.
 #   - Prints bilingual TH/EN AI-slop phrase warnings ([WARN]); pass --strict-warn to fail on warnings.
-#   - Two Thai misspellings always fail (every mode): อย่าพึ่ง -> อย่าเพิ่ง, ทับมือ -> พักมือ (COO 2026-12-16).
 set -uo pipefail
 
 MODE="social"
@@ -141,22 +140,6 @@ if mode == "formal":
         hard_fail = True
         print("\033[31m  ✗ –\033[0m  (en dash นอกช่วงตัวเลข/วันที่)  ใช้แทน: ใช้ – เฉพาะช่วงตัวเลขติดกัน (เช่น 10–15) ห้ามใช้คั่นประโยค")
         for row in bad_endash[:5]:
-            print(row)
-
-# Thai misspellings ruled out by the COO review of 2026-12-16 (task-14ef9234). A hard fail in every mode:
-# a wrong spelling is not a style opinion. The look-arounds keep the correct words that contain them:
-# อย่าพึ่งพา (do not rely on) and มือทับมือ (hand on hand). scripts/line_autopost/gen_week.py keeps the same two
-# rules for its own prompt and flags (a test runs both on the same strings).
-MISSPELLINGS = [
-    (re.compile(r"อย่าพึ่ง(?!พา)"), "อย่าพึ่ง", "อย่าเพิ่ง"),
-    (re.compile(r"(?<!มือ)ทับมือ"), "ทับมือ", "พักมือ"),
-]
-for rx, wrong, right in MISSPELLINGS:
-    rows = [f"      {idx}:{ln}" for idx, ln in enumerate(lines, 1) if rx.search(ln)]
-    if rows:
-        hard_fail = True
-        print(f"\033[31m  ✗ {wrong}\033[0m  (สะกดผิด)  ใช้แทน: {right}")
-        for row in rows[:5]:
             print(row)
 
 if warn_mode != "off":

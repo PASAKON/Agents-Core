@@ -121,8 +121,8 @@ BANNED_GLYPHS = re.compile("[\u2014\u2013\u2026\u201c\u201d\u2018\u2019\u00ab\u0
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F]")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 CAP_RE = re.compile(r"^[0-9]+(\.[0-9]{1,4})?$")
-# COO review 2026-12-16. (pattern, wrong, right): the same two rules sit in scripts/check-post-text.sh, and a test
-# runs both on the same strings. The look-arounds keep อย่าพึ่งพา (do not rely on) and มือทับมือ.
+# COO review 2026-12-16; CEO Q-20261215-2034-a3fc: correct spelling in the LINE autopost only. The shared
+# scripts/check-post-text.sh keeps both spellings for other channels (a test pins that). The look-arounds keep อย่าพึ่งพา (do not rely on) and มือทับมือ.
 MISSPELLINGS = [(re.compile(r"อย่าพึ่ง(?!พา)"), "อย่าพึ่ง", "อย่าเพิ่ง"),
                 (re.compile(r"(?<!มือ)ทับมือ"), "ทับมือ", "พักมือ")]
 PIVOT_SPACE = re.compile(r"แต่\s")  # a bubble that opens with แต่ and a space (a template artifact)
