@@ -652,18 +652,26 @@ def test_cli_local_prints_one_json_object(world, capsys, monkeypatch):
 
 
 # ------------------------------------------------------------------ client (Contabo)
+@pytest.fixture(autouse=True)
+def _known_session(monkeypatch):
+    """The client names its session in X-Run-Session; tests run outside any org session."""
+    from tools import ask_run
+    monkeypatch.setattr(ask_run, "resolve_requester", lambda *a, **k: {"session": "cto-test0001", "role": "cto"})
+
+
 def test_client_posts_to_the_hub_without_a_lane(monkeypatch):
     from tools import ask_run
     calls = []
 
     def fake_call(method, path, *, body=None, query=None, timeout=None, **kw):
-        calls.append((method, path, body, timeout))
+        calls.append((method, path, body, timeout, kw.get("headers")))
         return {"ok": True, "verb": body["verb"], "result": {"text": "call 0812345678 " + _fake("ghp_", 36)}}
 
     monkeypatch.setattr(ask_run, "_call", fake_call)
     out = mac_read.mac_read("file.read", {"path": "/Users/gob/MoonieXHQ/Agents/Core/README.md", "lane": "cto"})
-    method, path, body, timeout = calls[0]
+    method, path, body, timeout, seen_headers = calls[0]
     assert (method, path) == ("POST", "/api/run/mac-read") and timeout == mac_read.HUB_TIMEOUT_S
+    assert seen_headers == {"X-Run-Session": "cto-test0001"}
     assert body == {"verb": "file.read", "args": {"path": "/Users/gob/MoonieXHQ/Agents/Core/README.md"}}   # lane is dropped
     assert out["ok"] and "0812345678" not in json.dumps(out) and "ghp_" not in json.dumps(out)
 
@@ -687,6 +695,15 @@ def test_client_turns_refusals_into_answers(monkeypatch):
     monkeypatch.setattr(ask_run, "_call", lambda *a, **k: ["not", "a", "result"])
     assert mac_read.mac_read("status")["ok"] is False
     assert mac_read.mac_read("rm -rf")["ok"] is False
+
+
+# ------------------------------------------------------------------ the registry (CTO MCP server)
+def test_mac_read_is_a_registered_org_tool_but_not_a_ph_tool():
+    from lib import org_tools_registry as reg
+    assert "mac_read" in reg.BY_NAME
+    assert "mac_read" not in reg.PH_TOOLS and "mac_read" in reg.PH_WITHHELD_TOOLS
+    assert "mac_read" in reg.served_names("cto") and "mac_read" not in reg.served_names("project_head")
+    assert [p.name for p in reg.BY_NAME["mac_read"].params] == ["verb", "args"]
 
 
 # ------------------------------------------------------------------ the COO MCP server

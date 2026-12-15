@@ -846,15 +846,17 @@ def run_local(verb: str, args: dict, policy: Policy | None = None) -> dict:
 
 # ------------------------------------------------------------------ client (Contabo)
 def mac_read(verb: str, args: dict | None = None, *, timeout: float = HUB_TIMEOUT_S) -> dict:
-    """POST /api/run/mac-read with the session's org token. The lane is never sent: the Console reads it
-    from the token's class. Never raises; a refusal or hub error comes back as {"ok": false, "error"}."""
+    """POST /api/run/mac-read with the session's org token. The lane is never sent: the Console derives it
+    from the X-Run-Session header (this session's <role>-<id>). Never raises; a refusal or hub error comes back as {"ok": false, "error"}."""
     args = dict(args or {})
     args.pop("lane", None)
     if verb not in VERBS:
         return {"ok": False, "error": f"unknown verb {verb!r}; one of {', '.join(VERBS)}"}
     from tools import ask_run
     try:
-        out = ask_run._call("POST", HUB_PATH, body={"verb": verb, "args": args}, timeout=timeout)
+        session = ask_run.resolve_requester(None, None, None)["session"]   # the Console maps it to the lane
+        out = ask_run._call("POST", HUB_PATH, body={"verb": verb, "args": args}, timeout=timeout,
+                            headers={"X-Run-Session": session})
     except (ask_run.Refused, ask_run.HubError) as e:
         err = {"ok": False, "error": str(e)}
         if getattr(e, "status", None):
