@@ -201,6 +201,37 @@ Reference cut: `BL EP72 V5_v3` (`EP72-Review-V5_v3.mp4`, Drive `1pTKEMcecI8VIqqT
 7. **Rebate/XM/Exness funnel (CEO 2026-12-14, memory `project_bl_north_star_rebate_funnel_2026_12_14`):** show real XM MyWallet→MT5 rebate footage (account numbers pixelated) and the official XM + Exness App Store icons on the closing CTA ("มีบัญชีแล้วยังไม่ได้เงินคืน ทักมา / พิมพ์ \"คืนสเปรด\""); no public affiliate links.
 8. **Tail rule on re-cuts:** after a voice change, re-time cues by Whisper on the final mp3 (atempo applied) — never reuse old cue times.
 
+### 5a.5. Module M14 · Viral V2: the script carries the hit, M13 carries the look (CMO 2026-12-15, CEO order "แก้ไขสูตรที่อัพเดทใหม่จากที่คุณวิเคราะห์ … ลองดูว่าเวอร์ชั่น 2 ได้ผลไหม")
+
+**Status: TRIAL (n=1).** Built from one hit. Measured in TikTok Studio on 15 Dec 22:26 TH:
+
+| EP | views | avg watch | shares / saves | new follows |
+|---|---|---|---|---|
+| 71 Barings 88888 | 1,807 | 37.4 s | 2 / 5 | 1 |
+| 72 free-signal coach + spread | 21.6K | 34.3 s | 192 / 189 | 87 |
+| 73 new Fed chair, 4 news | 184 (6 h) | 21.7 s | 3 / 4 | 1 |
+
+EP71 and EP72 share the M13 look, so the look is not what separated them; the script is. M14 becomes a rule
+only after 2 more EPs built on it beat 5K views. If they don't, it is retired with its numbers.
+
+1. **One story, one enemy, one shock number.** The first sentence names an enemy the viewer already resents
+   or fears (a free-signal coach, a celebrity coin's insiders) and one number that hurts. Open on a question:
+   "มึงเคยสงสัยไหมว่า ทำไม <enemy> <gains> ทั้งที่ <victims> <lose>". Never a news calendar, a list of events,
+   or "ห้ามกะพริบตา" (EP73).
+2. **The viewer's own money.** One line makes the viewer compute their own loss ("กดเครื่องคิดเลขตามกู").
+3. **The payoff is the answer to the story, never a bolt-on.** EP72: the coach earns from your spread, so you
+   take the spread back (คืนสเปรด). A rebate CTA goes only on a spread/broker story; any other story gets a
+   CTA that answers it (a checklist keyword) and its reply text lands in
+   `knowledge/brand-knowledge/brands/black-liquidity/inbox-replies.md` before the post.
+4. **Shelf life ≥ 1 month.** No price levels, entry/exit scenarios or this-week dates (that is signal content,
+   job C, and it dates in days).
+5. **Length ≤ 140 s, script 1,700–2,150 chars** (EP72 2,385 chars = 135 s; EP73 2,424 = 154 s).
+6. **Foreign story Thai viewers have not seen yet, or Thai local news** (EP72 DSI raid). A distant history
+   story (EP71, 1995) earns watch time but not shares.
+7. **Every number has a source line** in the script's FACTS table; an unsourced claim is cut, not softened.
+8. **Look = M13, plus:** 16:9 footage gets a BLURRED fill or a 9:16 zoom, never a sharp vertical mirror
+   (EP73: people upside down, reversed name plate); average shot ≤ 9 s; no still plate held > 3 s.
+
 ### 5b. Pull B-roll from the channel's catalogue — grep, do not browse
 The manifest's own scene clips cover about half the runtime; the rest is text on
 the kit background, and that is the approved look (BL51 ran 61 % that way). But a
