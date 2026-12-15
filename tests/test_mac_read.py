@@ -689,15 +689,29 @@ def test_client_turns_refusals_into_answers(monkeypatch):
     assert mac_read.mac_read("rm -rf")["ok"] is False
 
 
-# ------------------------------------------------------------------ the registry and both MCP servers
-def test_mac_read_is_a_registered_org_tool_but_not_a_ph_tool():
-    from lib import org_tools_registry as reg
-    assert "mac_read" in reg.BY_NAME
-    assert "mac_read" not in reg.PH_TOOLS
-    spec = reg.BY_NAME["mac_read"]
-    assert [p.name for p in spec.params][:2] == ["verb", "args"]
-
-
-def test_coo_server_exposes_mac_read():
+# ------------------------------------------------------------------ the COO MCP server
+def test_coo_server_serves_mac_read_and_calls_the_client(monkeypatch):
     from runners import coo_mcp_server
+    from tools import ask_run
     assert "mac_read" in coo_mcp_server.TOOL_NAMES
+    seen = []
+
+    def fake_call(method, path, *, body=None, query=None, timeout=None, **kw):
+        seen.append((method, path, body))
+        return {"ok": True, "verb": body["verb"], "result": {"uptime_s": 5}}
+
+    monkeypatch.setattr(ask_run, "_call", fake_call)
+    out = coo_mcp_server.mac_read("status", {"lane": "cto"})                 # a lane the caller names is dropped
+    assert out == {"ok": True, "verb": "status", "result": {"uptime_s": 5}}
+    assert seen == [("POST", "/api/run/mac-read", {"verb": "status", "args": {}})]
+    assert coo_mcp_server.mac_read("nope")["ok"] is False
+
+
+def test_importing_the_coo_server_does_not_load_mac_read():
+    """cxo_mcp_config reads TOOL_NAMES under the system python3: the heavy import stays lazy."""
+    import subprocess
+    code = ("import sys; sys.path.insert(0, '.'); import runners.coo_mcp_server as m; "
+            "print('tools.mac_read' in sys.modules, 'mac_read' in m.TOOL_NAMES)")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(Path(__file__).resolve().parent.parent))
+    assert r.returncode == 0, r.stderr[-300:]
+    assert r.stdout.strip() == "False True"
