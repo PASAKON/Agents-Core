@@ -1,7 +1,25 @@
-# BL TikTok comment reply: Part A evidence (PARTIAL, task-7900916b, 2026-12-15)
+# BL TikTok comment reply: design and Part A (task-7900916b evidence, finished in task-b6a79000, 2026-12-15)
 
-STATUS: **partial**. The usage limit stopped the task. Part A evidence is captured here. The Part A recommendation, Part B (`tools/bl_comment_reply.py`, tests) and `docs/reports/task-bl-comment-reply/REPORT.md` are NOT done.
-Nothing posted, liked, DM'd or logged in. Only public doc pages were read.
+STATUS: **Part A done, Part B built and tested offline, nothing run against a real page.**
+- Code: `tools/bl_comment_reply.py`, kit `tools/desktop_ops/` (design: `docs/design/desktop-ops.md`).
+- Tests: `tests/test_bl_comment_reply.py`, `tests/test_desktop_ops.py` (offline).
+- Report: `docs/reports/task-bl-comment-reply/REPORT.md`. Sample dry run: `docs/reports/task-bl-comment-reply/dryrun.md`.
+- Nothing was posted, liked, DM'd or logged in. Only public doc pages were read (Part A evidence below).
+
+## Part A recommendation (read this first)
+
+| Job | Route | Why |
+|---|---|---|
+| Read our comments | Browser Home `tiktok-bl` (read only) now. The Business API "Get Business Comment" later. | The Studio session already exists. The API needs an app, an access form and the owner's authorisation (the CEO's tap). |
+| Reply to and like a comment | **Computer use** (this tool), live OFF until the CEO says yes | No scope in the Content Posting app can do it. The Business API has organic comment endpoints, but they were not read in full and need an application. |
+| First DM to a commenter | Official route does **not** allow it (customer must message first, per third-party sources). The CEO's 15 Dec addendum asks for a script. It is built, **dry run only, live OFF**, behind its own gate and its own card. | See "DM rules". This reverses his earlier "chat via API only", so it needs his own tap. |
+| Conversation after the first DM | SendPulse webhook into the care pipeline, then LINE OA `@mooniex` | See "Inbox to care AI". |
+
+The one real risk of the computer-use route is the account, not the code: TikTok's Integrity and
+Authenticity guideline (search summary, not re-read) bans scripts that write comments. The tool
+shrinks the exposure (human pace, daily caps, quiet hours, a stop on any warning, one DM per user
+ever) but cannot remove it. A ban on @black_liquidity costs more than the comments earn. That is the
+CEO's call, and the live gates are built so that nothing runs until he taps.
 
 ## How the docs were read
 - `business-api.tiktok.com` pages are JS shells. `WebFetch` returns only the page title. A headless Chromium run (no login, no cookies, public pages only) rendered them. Script and text were kept in the scratchpad, not committed.
@@ -34,17 +52,68 @@ Source: https://business-api.tiktok.com/portal/docs/get-comments-on-an-owned-vid
 - TikTok Community Guidelines, Integrity and Authenticity (https://www.tiktok.com/community-guidelines/en/integrity-authenticity, from a search summary): prohibits automation tools or scripts built to bypass its systems, and bots or scripts writing comments. Penalties include banning the account.
 - Read-only pull of our own comments already exists as a pattern: `tools/bl_tiktok_watch.py`, and `tools/bl_studio_pull.py` (branch `origin/cgo/bl-studio-pull`, commit 15581d7f). It uses Browser Home `tiktok-bl`, CDP 127.0.0.1:9282 on Contabo, a signed-in @black_liquidity Studio session (verified live 2026-11-26), and a home lock. Reading needs no new login if that session is still signed in.
 
-## Risk 2: DMs (partly verified)
-- Official: "TikTok Business Messaging API is now in Open Beta in APAC, LATAM, METAP, and North America", with webhook events through the Webhooks API (https://business-api.tiktok.com/portal/docs/business-messaging-api/v1.3). Thailand is in APAC.
-- Third-party only (NOT verified on a TikTok page): a business can only reply to a user who messaged first; the window is 48 h from the user's last message; about 10 consecutive messages inside it. Sources: Sleekflow, Respond.io, Chatwoot, Wati help pages. Chatwoot says access needs an application in the TikTok developer portal.
-- **Plain answer, unconfirmed on a TikTok page: we cannot message a commenter first.** The comment reply is the pull; the commenter DMs us, which opens the 48 h window.
+## Risk 2: DMs, the rules (partly verified)
 
-## Risk 3: Inbox to care AI (not done)
-- Read so far: `docs/design/mooniex-care.md` and `tools/care_runner.py`. The care system is LINE-only: inbound rows come from the ClaudeFlow `care_queue` (`account_slug`, `sender_id`, `message_type`, `payload.text`), the sender is the OA Manager browser script, and `HOLD_RE` holds any money word.
-- Shortest connection (proposal, not tested): a TikTok Business Messaging webhook writes rows into `care_queue` with a new `platform`/`account_slug`. Sending would need a TikTok sender next to `care_outbox`. Not designed further.
+What TikTok's own pages say:
+- "TikTok Business Messaging API is now in Open Beta in APAC, LATAM, METAP, and North America", with webhook events through the Webhooks API (https://business-api.tiktok.com/portal/docs/business-messaging-api/v1.3). Thailand is APAC. This is the only official DM route found.
+- The developer-scope table lists no scope that sends a DM. `portability.directmessages.*` only exports a user's own DM data.
 
-## Still to do
-1. Part A recommendation (draft: Business API organic comments, one authorised account; browser automation only as the read-only fallback).
-2. Part B tool and tests. Inputs already settled: keywords load from `/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/tiktok-keywords.md`; Inbox blocks load from `knowledge/brand-knowledge/brands/black-liquidity/inbox-replies.md` (main 236b1334); the public comment only invites the commenter to the Inbox. Fixture fields follow the organic list response above.
-3. Add `state/bl-comment-reply/` to `.gitignore`.
-4. `docs/reports/task-bl-comment-reply/REPORT.md`.
+What only third parties say (Sleekflow, Respond.io, Chatwoot, Wati, ChatMakky; **NOT verified on a TikTok page**):
+- The customer must message first. A business cannot open a thread.
+- The window is 48 hours from the customer's last message, with about 10 business messages inside it.
+- No video or voice from the business.
+- Access needs an application in the TikTok developer portal. The EEA, CH and UK are excluded.
+- Pricing note (wiki `research/2026-12-15-tiktok-dm-automation-tools-pricing.md`): the API has no per-call fee. SendPulse is free to 500 subscribers (the CEO chose it, card Q-20261215-1510-c1b9).
+
+Plain answer: **on the official route we cannot message a commenter first.** The CEO's addendum asks
+for a script that does it from the Studio inbox. What that means in this tool:
+
+- Built and **off**: `--live-dm` (env `BL_COMMENT_REPLY_DM_LIVE=1`, file `<state>/LIVE_DM_APPROVED` holding his own `Q-...` id). The comment gate does not open it.
+- Who gets a DM (decided in the dry run, shown in the "would DM" column): a comment that matches a registered keyword, or clearly shows interest ("สนใจครับ", "ขอรายละเอียด"). Never a general, negative, troll, spam, scam-accusation or political comment. A negated interest ("ไม่สนใจ") never counts.
+- One first DM per user, ever: the ledger row `user:<handle>` / `dm` is unique for the life of the account, and a skipped or refused DM is recorded under the same key.
+- The live thread is read before anything is typed. An existing thread, DM settings that block us, or an unreadable thread each means skip and log. The dry run only lists the conversation list; it cannot prove a thread is empty (the list shows display names), so "none found" there is not a promise.
+- A DM goes only to a user we just replied to in the same run.
+- Pace: 3 an hour, 12 a day, gap 75 to 260 s, quiet 00:00 to 07:00 Thai. A capped user is not recorded, so they can get the DM on a later run.
+- Any TikTok limit or warning stops the account for the Thai day and builds one card.
+- Text: built from the CMO Inbox block plus one fixed question (which broker, roughly how many lots a month). No model writes a DM. At most 2 messages of at most 600 characters (the 600 is our guess, **UNVERIFIED**: no TikTok page states a DM length limit). No %, amount, promise, link or broker name. Four openers rotate so no two DMs are byte-identical.
+- The first DM never contains a money word, because the same words make the care pipeline hold the whole conversation (next section).
+
+## Risk 3: Inbox to care AI
+
+What exists (read: `tools/care_runner.py`, `lib/care/pipeline.py`, skill `CARE_Rules_MoonieX`, `docs/design/mooniex-care.md`):
+- The care system answers **LINE OA @mooniex only** today. Inbound rows come from the ClaudeFlow `public.care_queue` (`account_slug='mooniex'`). Every outbound text goes 100% through `care_outbox` and the winbox OA Manager script. No LINE Push or Reply API.
+- `CareGate` accepts 1 to 5 plain-text bubbles. `HOLD_RE` in `care_runner.py` holds any text with a money word (`รีเบต`, `rebate`, `%`, `บาท`, `$`, `QR`, `เลขบัญชี`, `ถอน`, `ฝาก`, `usd`, `thb`, ...) and escalates it to COO. The BL tool's `MONEY_RE` is the same pattern (a test asserts they are equal).
+- The skill's HARD rules that bind anything we say to a BL lead: never state a rebate percentage or an amount; rebates only under the MoonieX IB network; never advise a second account to dodge a broker restriction; escalate money, plans and promises at once.
+
+How a BL Inbox message reaches it (the shortest connection, a proposal, **not built, not tested**):
+1. The commenter replies to our first DM (or DMs us after the public reply). SendPulse (or the Business Messaging webhook) receives it.
+2. A TikTok conversation is not a LINE conversation, and the care pipeline has no TikTok sender. So the conversation should **move to LINE**: the flow asks the lead for the broker and lots, then invites them to `@mooniex`. The CMO Inbox blocks do **not** do that today (they carry the checklist or table text and no LINE invite), so this step is new copy for the CMO and COO to write, not something already in place. From there the existing pipeline applies unchanged, including `HOLD_RE` and the COO escalation.
+3. The alternative, a TikTok platform inside `care_queue` plus a TikTok sender next to `care_outbox`, doubles the number of channels the care bot must obey the CARE rules on. Not recommended before the first 50 real conversations show the volume.
+
+Consequences for this tool: the public comment says only "tap Inbox"; the first DM asks only broker and lots; every word about money happens on LINE under the care rules.
+
+## What the CEO must do (nothing below was done by this task)
+
+In this order. Each line is one tap or one login; none has been raised as a card yet. The C-level or PH that owns the run raises them.
+
+1. **SendPulse login.** The old SendPulse account needs a login (relay request rq-64fec4a7 from card Q-20261215-1510-c1b9). Without it nothing after the first DM can answer.
+2. **TikTok Business OAuth** for @black_liquidity (only if the API route is wanted later: comment read, Business Messaging). Not needed for the computer-use route.
+3. **Approve the dry run.** Read `docs/reports/task-bl-comment-reply/dryrun.md` (a SAMPLE built from made-up comments; the real one needs step 4) and the daily "unsure" card. Say which keyword intents are live (the registry marks `rebate` live; `checklist` and `explainer` wait for his OK).
+4. **Launch the `tiktok-bl` Browser Home** on Contabo (port 9282), signed in as @black_liquidity. It was **stopped** when this task ran, and "stopped" cannot prove "signed in", so the real comments were not read. If a login is needed it goes through relay-login, never typed by an agent.
+5. **First-DM enable card** (built by `--dm-card-out`, job `bl-first-dm-enable-black_liquidity`): his own tap, because it reverses "chat via API only". The risk line on the card says so.
+6. **Open the live gates**, only after 3 to 5: write `<state>/LIVE_APPROVED` (the `Q-...` of step 3) and set `BL_COMMENT_REPLY_LIVE=1`; for DMs also write `<state>/LIVE_DM_APPROVED` (the `Q-...` of step 5) and set `BL_COMMENT_REPLY_DM_LIVE=1`. `<state>` is `state/bl-comment-reply/` (git-ignored).
+7. **First live run is supervised**: `--limit 1` (one comment, so at most one reply, one like and one DM), someone watching. The Studio selectors in `StudioDriver` have never touched the real page.
+
+## What is not verified (so no one trusts it by accident)
+
+- `StudioDriver`'s selectors, the Studio page structure, how replies and the heart are read, how the conversation list and a thread are read: all **UNVERIFIED**. The first real run will probably need selector fixes.
+- The DM length limit (600 characters is a guess), the DM rate TikTok tolerates, and the warning texts (`has_limit_marker` matches a short list of English and Thai phrases written from memory).
+- The Business Messaging API's real access terms, and the organic comment endpoints' bodies (named from a search summary).
+- The model: `deepseek/deepseek-v4.1-flash-1017` is the slug set in the tool (override with `--model`). No key was available in this session, so it was never called. A wrong slug fails closed to the templates.
+- Cost per comment with the model: unmeasured. `--max-usd` defaults to 0.05 and the tool stops before crossing it.
+- Sub-replies (a reply to a reply) are skipped in v1.
+
+## Inputs this tool reads (never hardcoded)
+
+- Keywords: `/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/tiktok-keywords.md` (COO's registry; the tool parses it every run). One documented exception: a short list of interest phrases ("สนใจ", "ขอรายละเอียด") lives in code because it is not in the registry. Recommend the COO add an "interest" row there.
+- Inbox blocks: `knowledge/brand-knowledge/brands/black-liquidity/inbox-replies.md` (CMO). Only the Inbox column is used. The CMO's staff notes ("Promise: ...") are dropped before anything is shown or sent.
