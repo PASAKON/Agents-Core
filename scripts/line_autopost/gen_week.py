@@ -2,10 +2,14 @@
 """Dry-run weekly LINE OpenChat post generator (MoonieX VIP + TradeTech, Gob & G voice) via OpenRouter.
 
 Nothing is posted and nothing is queued. It writes <out>/week.jsonl, <out>/compare.md and
-<out>/summary.json. Each slot costs one OpenRouter call, and a second one only when the first reply
-fails the schema. Every call is priced BEFORE it is sent (worst case: UTF-8 bytes of the prompt as
-tokens, plus max_tokens at the pinned endpoint's own prices) and the run stops before --max-usd
-with "spend cap reached: spent X of N USD" and exit 3.
+<out>/summary.json. Each slot costs one OpenRouter call, a second one when the first reply fails the schema, and one rewrite
+at most when a finished post trips a rewrite check (a bare "แต่ " opener, a misspelling, a phrase already
+used twice this week or last week, a post too close to the other room's). Every call is priced BEFORE it is
+sent (worst case: UTF-8 bytes of the prompt as tokens, plus max_tokens at the pinned endpoint's own prices)
+and the run stops before --max-usd with "spend cap reached: spent X of N USD" and exit 3.
+
+Voice examples come from --examples-dir: approved post texts pulled from the Windows posting box by
+scripts/line_autopost/pull_examples.py (the texts stay outside the repo, which is public).
 
 Usage: python3 scripts/line_autopost/gen_week.py --start 2026-12-16 --end 2026-12-21 --rooms VIP,TradeTech
        --model deepseek/deepseek-v4.1-flash --max-usd 1 --out /opt/MoonieXHQ/Work/<job>/week --dry-run
@@ -35,8 +39,11 @@ from pathlib import Path
 
 OPENROUTER = "https://openrouter.ai/api/v1"
 CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+CALENDAR_NEXT_URL = "https://nfs.faireconomy.media/ff_calendar_nextweek.json"
+CALENDAR_FEEDS = {0: CALENDAR_URL, 1: CALENDAR_NEXT_URL}  # weeks ahead of today's Monday-Sunday week -> feed
 CORE_DEFAULT = Path("/opt/MoonieXHQ/Agents/Core")
-QUEUE_DB = Path("/opt/MoonieXHQ/Projects/MoonieX/LineAutomation/queue.db")
+QUEUE_DB = Path("/opt/MoonieXHQ/Projects/MoonieX/LineAutomation/queue.db")  # stale on Contabo (May to Aug 2026)
+EXAMPLES_DIR = Path("/opt/MoonieXHQ/Work/line-autopost-examples")  # filled by pull_examples.py, never in the repo
 KEY_NAME = "OPENROUTER_API_KEY"
 KEY_PROJECT, KEY_ENV, KEY_PATH = "MoonieX-Option", "prod", "/"
 KEY_RE = re.compile(r"^[!-~]{8,1024}$")
@@ -52,6 +59,13 @@ TRANSPORT_SLEEPS = (2, 6)  # seconds before the 2nd and 3rd try of one call
 MAX_CONSECUTIVE_TRANSPORT_FAILS = 3
 SCHEMA_ATTEMPTS = 2  # first reply + one retry, then the slot is malformed
 DUP_THRESHOLD = 0.85  # skill CMO_Standard_GobAndG_LineVoice: no near-duplicate across rooms or within the run
+SIMILAR_RETRY = 0.6  # COO 2026-12-16: the two rooms' post for one slot above this ratio is written again, once
+HISTORY_DAYS = 7  # "last week's posts": approved posts dated in the 7 days before --start count as already said
+# COO 2026-12-16: a phrase of 4 or more Thai words may be used twice; the third time the slot is written again.
+# The tool is stdlib only (no tokenizer) and Thai has no spaces, so 4 words is read as 16 Thai characters
+# (Thai runs about 4 characters a word); a run of Thai ends at a space, digit, Latin letter or punctuation.
+PHRASE_MIN_CHARS = 16
+PHRASE_MAX_USES = 2
 
 MAX_BUBBLES, MAX_BUBBLE_CHARS = 3, 200
 POST_SCHEMA = {
@@ -68,6 +82,15 @@ POST_SCHEMA = {
 _WIRE_DROP = {"minItems", "maxItems", "minLength", "maxLength", "pattern"}
 
 ROOMS = {"VIP": "MoonieX VIP", "TradeTech": "MoonieX TradeTech"}  # TTTM is parked (Phase 3)
+ROOM_ANGLE = {  # COO 2026-12-16: the two rooms were near copies for one slot, so each room gets its own angle
+    "VIP": "Angle for this room (the desk view): lead with what the market or the news is doing and how it moves "
+           "spread and price (session rhythm, release timing, whipsaw). Speak to members who already trade live: "
+           "no basics, no Lot-size lessons.",
+    "TradeTech": "Angle for this room (the beginner habit): lead with one practical habit or mistake of a newer "
+                 "trader (Lot from the SL distance, waiting one candle, writing the plan before the entry, "
+                 "staying small around news). The news is only the reason for the habit. Never open with the "
+                 "same words as the VIP post.",
+}
 ROOM_BRIEF = {
     "VIP": "MoonieX VIP: verified active traders who already opened accounts through @mooniex. Talk about live "
            "XAUUSD session rhythm (sideway vs breakout), tonight's red-folder news window, spread and whipsaw "
@@ -98,6 +121,15 @@ BANNED_GLYPHS = re.compile("[\u2014\u2013\u2026\u201c\u201d\u2018\u2019\u00ab\u0
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F]")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 CAP_RE = re.compile(r"^[0-9]+(\.[0-9]{1,4})?$")
+# COO review 2026-12-16. (pattern, wrong, right): the same two rules sit in scripts/check-post-text.sh, and a test
+# runs both on the same strings. The look-arounds keep อย่าพึ่งพา (do not rely on) and มือทับมือ.
+MISSPELLINGS = [(re.compile(r"อย่าพึ่ง(?!พา)"), "อย่าพึ่ง", "อย่าเพิ่ง"),
+                (re.compile(r"(?<!มือ)ทับมือ"), "ทับมือ", "พักมือ")]
+PIVOT_SPACE = re.compile(r"แต่\s")  # a bubble that opens with แต่ and a space (a template artifact)
+THAI_RUN = re.compile(r"[฀-๿]+")
+DATE_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ASSET_NAME = re.compile(r"^(vip|tt)_(\d+)_[a-z0-9]+\.txt$")  # posting-box assets: vip_1_morning.txt, tt_2_prenews.txt
+ASSET_ROOM = {"vip": "VIP", "tt": "TradeTech"}  # vip_xm.txt and tt_xm.txt (ad-hoc XM promos) do not match above
 
 _secret = ""  # the API key once known; every line that leaves the process is passed through redact()
 
@@ -233,11 +265,71 @@ def policy_flags(bubbles: list[str]) -> list[str]:
         flags.append("bold")
     if re.search(r"\d{1,2}[:.]\d{2}\s*น\.", text):
         flags.append("formal_clock")
+    if any(PIVOT_SPACE.match(b) for b in bubbles):
+        flags.append("pivot_space")
+    flags += [f"misspelling:{wrong}" for rx, wrong, _ in MISSPELLINGS if rx.search(text)]
     return flags
 
 
 def similarity(a: list[str], b: list[str]) -> float:
     return difflib.SequenceMatcher(None, "\n".join(a), "\n".join(b), autojunk=False).ratio()
+
+
+def thai_text(bubbles: list[str]) -> str:
+    """The post as runs of Thai letters, one run per line: spaces are breath pauses (แต่ ช่วง = แต่ช่วง) and
+    digits, Latin letters and punctuation end a run, so a fixed opener like "อีก 30 นาที" never counts."""
+    return "\n".join(r for b in bubbles for r in THAI_RUN.findall(re.sub(r"\s+", "", b)))
+
+
+def repeated_phrases(history: list[list[str]], bubbles: list[str]) -> list[str]:
+    """Maximal Thai phrases of PHRASE_MIN_CHARS or more in this post that earlier posts already hold at least
+    PHRASE_MAX_USES times, so this post would be the third. Longest first; the do-not-reuse list for a rewrite."""
+    old = [thai_text(h) for h in history]
+
+    def uses(p: str) -> int:
+        return sum(p in t for t in old)
+
+    found: list[str] = []
+    for run in thai_text(bubbles).split("\n"):
+        i = 0
+        while i + PHRASE_MIN_CHARS <= len(run):
+            if uses(run[i:i + PHRASE_MIN_CHARS]) < PHRASE_MAX_USES:
+                i += 1
+                continue
+            n = PHRASE_MIN_CHARS
+            while i + n < len(run) and uses(run[i:i + n + 1]) >= PHRASE_MAX_USES:
+                n += 1
+            if run[i:i + n] not in found:
+                found.append(run[i:i + n])
+            i += n
+    return sorted(found, key=len, reverse=True)
+
+
+def fix_known_defects(line: str) -> str:
+    """The two template artifacts of the COO review, repaired in text that goes into the prompt as an example."""
+    line = re.sub(r"^(\s*)แต่\s+(?=\S)", r"\1แต่", line)
+    for rx, _, right in MISSPELLINGS:
+        line = rx.sub(right, line)
+    return line
+
+
+VOICE_REWRITES = [  # the sentences of CMO_Standard_GobAndG_LineVoice that state the old habit or spelling
+    ("`อย่าพึ่ง` (spoken spelling, not stiff *อย่าเพิ่ง*)", "`อย่าเพิ่ง`"),
+    ("**`แต่ ` followed by one space**", "**`แต่` joined straight to the next word, no space (COO 2026-12-16)**"),
+    ("(`แต่ ` + Spacebar,", "(`แต่` joined to the next word,"),
+    ("any `แต่` pivot bubble starts with `แต่ ` (followed by a space)",
+     "a pivot bubble may open with `แต่` joined straight to the next word (never `แต่` and a space)"),
+]
+
+
+def sanitize_voice(text: str) -> str:
+    """The skills teach "แต่ " + space and อย่าพึ่ง / ทับมือ, and their examples carry them (9, 3 and 3 times in the
+    prompt of the 2026-12-16 dry run), so the model copied them. Rewrite the sentences that state them, then
+    repair every example; build_system adds the explicit rule on top for anything left in prose."""
+    for old, new in VOICE_REWRITES:
+        text = text.replace(old, new)
+    text = "\n".join(fix_known_defects(x) for x in text.split("\n"))
+    return re.sub(r"(?<=`)แต่ +(?=[^\s`])", "แต่", text)  # an inline example such as `แต่ ปู่ เขามี...`
 
 
 # ---------------------------------------------------------------- calendar
@@ -267,6 +359,65 @@ def parse_calendar(raw: object) -> tuple[list[Event], int]:
         except (KeyError, TypeError, ValueError, AttributeError):
             bad += 1
     return events, bad
+
+
+def today_th() -> date:
+    return datetime.now(TH).date()
+
+
+def missing_days(days: list[date], events: list[Event]) -> list[date]:
+    """Weekdays of the request that no event of the feed reaches. A weekend day needs no feed: its slots never
+    read the calendar (the market is closed)."""
+    dates = {e.when.date() for e in events}
+    lo, hi = (min(dates), max(dates)) if dates else (None, None)
+    return [d for d in days if d.weekday() < 5 and not (lo is not None and lo <= d <= hi)]
+
+
+def feed_weeks(days: list[date], today: date) -> list[int]:
+    """Which feeds the request needs: 0 for a day in today's Monday-Sunday week, 1 for the week after it."""
+    monday = today - timedelta(today.weekday())
+    return sorted({(d - timedelta(d.weekday()) - monday).days // 7 for d in days})
+
+
+def load_calendar(days: list[date], today: date) -> tuple[list[Event], int, list[str]]:
+    """(events, unreadable rows, feeds read). A request that starts in next week reads ff_calendar_nextweek.json, one
+    that spans two weeks reads both. The other feed is read only when a weekday is still uncovered (the site
+    rolls its week over on its own clock, so a Sunday run can find next week in either file). A weekday that
+    no feed covers stops the run: the old behaviour was to write posts for a day with no calendar at all."""
+    wanted = [w for w in feed_weeks(days, today) if w in CALENDAR_FEEDS] or [0]
+    events: list[Event] = []
+    seen: set[tuple] = set()
+    bad, used = 0, []
+    for w in wanted + [w for w in CALENDAR_FEEDS if w not in wanted]:
+        required = w in wanted
+        if not required and not missing_days(days, events):
+            break
+        try:
+            raw = http_json(CALENDAR_FEEDS[w])
+        except ApiError as e:
+            if required:
+                raise SetupError(f"cannot read the ForexFactory feed {CALENDAR_FEEDS[w]} (HTTP {e.status})") from None
+            continue
+        got, b = parse_calendar(raw)
+        bad += b
+        used.append(CALENDAR_FEEDS[w].rsplit("/", 1)[1])
+        for e in got:
+            key = (e.title, e.currency, e.impact, e.when)
+            if key not in seen:
+                seen.add(key)
+                events.append(e)
+    check_coverage(days, events, used)
+    return events, bad, used
+
+
+def check_coverage(days: list[date], events: list[Event], used: list[str]) -> None:
+    gap = missing_days(days, events)
+    if gap:
+        dates = sorted({e.when.date() for e in events})
+        span = f"{dates[0]} to {dates[-1]}" if dates else "nothing"
+        raise SetupError("the calendar feed has no data for " + ", ".join(f"{d} ({WEEKDAY_TH[d.weekday()]})" for d in gap)
+                         + f"; feeds read: {', '.join(used) or 'none'}, covering {span}. Nothing was generated: pass "
+                         "--calendar-file with a feed that covers these days, or change --start/--end")
 
 
 def spoken_th(h: int, m: int) -> str:
@@ -335,7 +486,7 @@ def plan_slots(days: list[date], rooms: list[str], events: list[Event]) -> tuple
     slots: list[Slot] = []
     notes: list[str] = []
     for d in days:
-        covered = lo is not None and lo <= d <= hi
+        covered = d.weekday() >= 5 or (lo is not None and lo <= d <= hi)
         day_ev = sorted((e for e in events if e.when.date() == d), key=lambda e: e.when)
         red = [e for e in day_ev if e.impact == "High"]
         holidays = [e for e in day_ev if e.impact == "Holiday"]
@@ -426,7 +577,7 @@ def load_voice(core: Path) -> tuple[str, list[dict]]:
             say(f"WARNING: skill {name} is missing on origin/main and in the working tree")
             continue
         body = re.sub(r"\A---\n.*?\n---\n", "", text, count=1, flags=re.S)
-        parts.append(f"=== SKILL {name} ===\n{drop_sections(body, drops).strip()}")
+        parts.append(f"=== SKILL {name} ===\n{sanitize_voice(drop_sections(body, drops).strip())}")
         sources.append({"skill": name, "source": src, "sha256": hashlib.sha256(text.encode()).hexdigest()[:16]})
     if not any(s["skill"] == "CMO_Standard_HumanVoice_TH" and s["source"] != "missing" for s in sources):
         raise SetupError("CMO_Standard_HumanVoice_TH is missing: no voice rules to build the prompt from")
@@ -460,19 +611,83 @@ def load_queue(path: Path) -> list[dict]:
     return out
 
 
+def usable_example(message: str) -> str | None:
+    """A past post that already follows the current voice: 1-3 short lines, no banned glyph, no policy flag."""
+    lines = [x.strip() for x in message.splitlines() if x.strip()]
+    if (1 <= len(lines) <= MAX_BUBBLES and all(len(x) <= MAX_BUBBLE_CHARS for x in lines)
+            and not BANNED_GLYPHS.search(message) and not policy_flags(lines)):
+        return "\n".join(lines)
+    return None
+
+
 def pick_examples(queue: list[dict], rooms: list[str], per_room: int) -> dict[str, list[str]]:
-    """Posted messages that already follow the current voice (1-3 short lines, no banned glyph, no flag)."""
+    """Posted queue.db messages, newest first, that pass usable_example."""
     ex: dict[str, list[str]] = {}
     for r in rooms:
         good = []
         for q in sorted((q for q in queue if q["group"] == ROOMS[r] and q["status"] == "posted"),
                         key=lambda q: q["when"], reverse=True):
-            lines = [x.strip() for x in q["message"].splitlines() if x.strip()]
-            if (1 <= len(lines) <= MAX_BUBBLES and all(len(x) <= MAX_BUBBLE_CHARS for x in lines)
-                    and not BANNED_GLYPHS.search(q["message"]) and not policy_flags(lines)):
-                good.append("\n".join(lines))
+            if (u := usable_example(q["message"])) is not None:
+                good.append(u)
         ex[r] = good[:per_room]
     return ex
+
+
+def load_example_dir(path: Path) -> list[dict]:
+    """Approved posts pulled from the posting box, newest first. Layout: <path>/<YYYY-MM-DD>/assets/<vip|tt>_<n>_<kind>.txt,
+    one file per slot, one line per bubble. Returns [{room, date, slot, lines}]; anything else is ignored."""
+    out = []
+    if not Path(path).is_dir():
+        return out
+    for day in sorted(p for p in Path(path).iterdir() if p.is_dir() and DATE_DIR.match(p.name)):
+        try:
+            d = date.fromisoformat(day.name)
+        except ValueError:
+            continue
+        for f in sorted((day / "assets").glob("*.txt")) if (day / "assets").is_dir() else []:
+            m = ASSET_NAME.match(f.name)
+            if not m:
+                continue
+            try:
+                text = f.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            lines = [x.strip() for x in text.splitlines() if x.strip()]
+            if lines:
+                out.append({"room": ASSET_ROOM[m.group(1)], "date": d, "slot": int(m.group(2)), "lines": lines})
+    return sorted(out, key=lambda p: (p["date"], p["slot"]), reverse=True)
+
+
+def pick_dir_examples(posts: list[dict], rooms: list[str], per_room: int) -> dict[str, list[str]]:
+    """Per room, the newest approved posts that pass usable_example once the two known defects (a bare "แต่ "
+    opener, อย่าพึ่ง and ทับมือ) are repaired: the voice stays, the artifact does not go into the prompt."""
+    ex: dict[str, list[str]] = {}
+    for r in rooms:
+        good = []
+        for p in posts:
+            if p["room"] == r and (u := usable_example("\n".join(fix_known_defects(x) for x in p["lines"]))) is not None:
+                good.append(u)
+        ex[r] = good[:per_room]
+    return ex
+
+
+def room_examples(posts: list[dict], queue: list[dict], rooms: list[str], per_room: int) -> tuple[dict, dict]:
+    """The examples dir first (current voice), queue.db only for a room the dir gave nothing for."""
+    from_dir, from_queue = pick_dir_examples(posts, rooms, per_room), pick_examples(queue, rooms, per_room)
+    ex, src = {}, {}
+    for r in rooms:
+        if from_dir[r]:
+            ex[r], src[r] = from_dir[r], "examples-dir"
+        elif from_queue[r]:
+            ex[r], src[r] = from_queue[r], "queue.db"
+        else:
+            ex[r], src[r] = [], "none"
+    return ex, src
+
+
+def last_week_posts(posts: list[dict], start: date) -> list[list[str]]:
+    """Approved posts dated in the HISTORY_DAYS before --start, as they were posted (nothing repaired)."""
+    return [p["lines"] for p in posts if start - timedelta(HISTORY_DAYS) <= p["date"] < start]
 
 
 @dataclass
@@ -539,6 +754,16 @@ def fetch_key() -> str | None:
 
 # ---------------------------------------------------------------- prompts
 
+SPELLING_RULES = (  # COO review 2026-12-16; these win over any skill sentence or example that says otherwise
+    "SPELLING AND OPENERS (hard, they win over any skill text or example below):\n"
+    "- Write อย่าเพิ่ง, never อย่าพึ่ง. Write พักมือ, never ทับมือ.\n"
+    "- Never open a bubble with แต่ followed by a space. Ignore the skills' \"แต่ + space\" signature habit. "
+    "When a bubble does open with แต่, the next word follows it directly (แต่ช่วงข่าวออก...). Most bubbles "
+    "should not open with แต่ at all.\n"
+    "- Do not lean on one stock phrase: สเปรดถ่าง and the warm closing line เทรดอย่างระมัดระวังด้วยนะครับ may "
+    "show up once in a while, not in every post. Say it a new way each time.\n")
+
+
 def build_system(voice: str, examples: dict[str, list[str]]) -> str:
     ex = []
     for room, items in examples.items():
@@ -560,7 +785,8 @@ def build_system(voice: str, examples: dict[str, list[str]]) -> str:
         "- Use only facts that appear in the slot data. Never invent an event, number, price, level or news item. "
         "If the data lists no event, do not mention any.\n"
         "- topic: a short label (at most 80 characters) of what the post is about. event_ids: the ids (E1, E2, ...) "
-        "of the calendar events the post relies on; [] when it uses none.\n\n"
+        "of the calendar events the post relies on; [] when it uses none.\n"
+        + SPELLING_RULES + "\n"
         + voice + ex_block)
 
 
@@ -580,6 +806,7 @@ KIND_NOTE = {
 def build_user(slot: Slot, other: list[str] | None, earlier: list[str]) -> str:
     lines = [f"Slot: {slot.slot_id}",
              f"Room: {ROOM_BRIEF[slot.room]}",
+             ROOM_ANGLE[slot.room],
              f"Date (Bangkok): วัน{WEEKDAY_TH[slot.day.weekday()]} {slot.day.isoformat()}, planned about {slot.at:%H:%M}",
              f"Kind: {slot.kind}. {KIND_NOTE[slot.kind]}"]
     if slot.kind == "weekend":
@@ -597,11 +824,13 @@ def build_user(slot: Slot, other: list[str] | None, earlier: list[str]) -> str:
         lines.append("Bank holidays today (mention only if it matters to traders): "
                      + ", ".join(f"{e.currency} {e.title}" for e in slot.holidays))
     if other:
-        lines.append("The other room's post for this same slot (yours must have a different topic and wording):\n  "
-                     + "\n  ".join(other))
+        lines.append("The other room's post for this same slot (yours must have a different topic and wording: "
+                     "different opening words, a different angle, a different closing line; share only the "
+                     "facts of the slot):\n  " + "\n  ".join(other))
     if earlier:
         lines.append("Earlier posts in this room this week (do not repeat their angle or wording):\n  "
                      + "\n  ".join(earlier))
+    lines.append("Spelling: อย่าเพิ่ง (never อย่าพึ่ง), พักมือ (never ทับมือ); no bubble opens with แต่ and a space.")
     lines.append("Reply with the JSON object only.")
     return "\n".join(lines)
 
@@ -713,7 +942,55 @@ def stage_checker(core: Path, tmp: Path) -> tuple[Path | None, str]:
     return p, f"{src} sha256:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
 
 
-def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[str], checker: Path | None) -> dict:
+def parse_reply(resp: dict, ids: set[str], kind: str) -> tuple[dict | None, list[str], str]:
+    """(valid post object or None, schema problems, reply text) of one chat reply."""
+    text, finish = reply_text(resp)
+    try:
+        if not text.strip():
+            raise ValueError(f"empty reply (finish_reason {finish})")
+        obj = extract_json(text)
+        errs = validate_post(obj, ids, kind)
+    except ValueError as e:
+        return None, [f"reply is not valid JSON: {e}"], text
+    return (None if errs else obj), errs, text
+
+
+def fill_row(row: dict, obj: dict, checker: Path | None) -> None:
+    row["bubbles"] = [b.strip() for b in obj["bubbles"]]
+    row["topic"], row["event_ids"] = obj["topic"].strip(), list(obj["event_ids"])
+    row["flags"] = policy_flags(row["bubbles"])
+    row["gate"] = run_gate(row["bubbles"], checker)
+
+
+def rewrite_reasons(bubbles: list[str], flags: list[str], other: list[str] | None,
+                    history: list[list[str]]) -> tuple[list[str], str]:
+    """Why a finished post is written again (COO 2026-12-16, items 2 3 4 5), and the note that tells the model
+    what to change. At most one rewrite per slot, whatever the number of reasons."""
+    reasons, notes = [], []
+    if "pivot_space" in flags:
+        reasons.append("pivot_space")
+        notes.append("A bubble opens with แต่ and a space: join แต่ straight to the next word, or open another way.")
+    wrong = [f.split(":", 1)[1] for f in flags if f.startswith("misspelling:")]
+    if wrong:
+        reasons.append("misspelling")
+        fix = {w: r for _, w, r in MISSPELLINGS}
+        notes.append("Misspelling: " + "; ".join(f"{w} must be {fix[w]}" for w in wrong) + ".")
+    phrases = repeated_phrases(history, bubbles)
+    if phrases:
+        reasons.append("repeat_phrase")
+        notes.append("Do not reuse these phrases, earlier posts this week or last week already used each at least "
+                     "twice (say the same thing in new words): " + " | ".join(phrases[:8]) + ".")
+    ratio = similarity(bubbles, other) if other else 0.0
+    if ratio > SIMILAR_RETRY:
+        reasons.append("too_similar")
+        notes.append(f"Too close to the other room's post for this slot (similarity {ratio:.2f}, limit {SIMILAR_RETRY}): "
+                     "change the opening words, the angle and the closing line, keep only the facts.")
+    return reasons, " ".join(notes)
+
+
+def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[str], checker: Path | None,
+                  history: list[list[str]] | None = None) -> dict:
+    history = history or []
     ids = slot.ids()
     row = {"slot_id": slot.slot_id, "room": slot.room, "group": ROOMS[slot.room], "date": slot.day.isoformat(),
            "kind": slot.kind, "planned_at": slot.at.isoformat(), "status": "pending", "bubbles": None, "topic": None,
@@ -737,14 +1014,7 @@ def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[s
         cost = run.cost_of(resp)
         run.spent += cost
         row["cost_usd"] = round(row["cost_usd"] + cost, 8)
-        text, finish = reply_text(resp)
-        try:
-            if not text.strip():
-                raise ValueError(f"empty reply (finish_reason {finish})")
-            obj = extract_json(text)
-            errs = validate_post(obj, set(ids), slot.kind)
-        except ValueError as e:
-            errs = [f"reply is not valid JSON: {e}"]
+        obj, errs, text = parse_reply(resp, set(ids), slot.kind)
         if row["first_attempt_valid"] is None:
             row["first_attempt_valid"] = not errs
         if not errs:
@@ -758,12 +1028,42 @@ def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[s
     else:
         row["status"] = "malformed"
         return row
-    row["bubbles"] = [b.strip() for b in obj["bubbles"]]
-    row["topic"], row["event_ids"] = obj["topic"].strip(), list(obj["event_ids"])
-    row["flags"] = policy_flags(row["bubbles"])
-    row["gate"] = run_gate(row["bubbles"], checker)
+    fill_row(row, obj, checker)
     row["status"] = "ok"
+    reasons, note = rewrite_reasons(row["bubbles"], row["flags"], other, history)
+    row["rewrite"] = {"reasons": reasons, "done": False}
+    if reasons:
+        first = {"bubbles": row["bubbles"], "topic": row["topic"], "event_ids": row["event_ids"]}
+        ask = base + [{"role": "assistant", "content": json.dumps(first, ensure_ascii=False)},
+                      {"role": "user", "content": "Write this post again, once. " + note
+                       + " Keep the facts of the slot. Reply again with only the JSON object."}]
+        try:
+            resp = run.call(ask)
+        except (CapReached, FatalApi, ApiError) as e:  # the first post is valid: keep it, the next slot meets the same wall
+            row["rewrite"]["result"] = f"kept_first: {type(e).__name__}"
+        else:
+            cost = run.cost_of(resp)
+            run.spent += cost
+            row["cost_usd"] = round(row["cost_usd"] + cost, 8)
+            again, errs, _ = parse_reply(resp, set(ids), slot.kind)
+            if again is None:
+                row["rewrite"]["result"] = "kept_first: " + "; ".join(errs[:2])
+            else:
+                snap = {k: row[k] for k in ("bubbles", "topic", "event_ids", "flags", "gate")}
+                fill_row(row, again, checker)
+                if hard_fail(row) and not hard_fail(snap):  # the rewrite broke a hard rule the first post kept
+                    row.update(snap)
+                    row["rewrite"]["result"] = "kept_first: the rewrite broke a hard rule"
+                else:
+                    row["rewrite"].update(done=True, result="rewritten", first_bubbles=first["bubbles"])
+    row["repeated_phrases"] = repeated_phrases(history, row["bubbles"])
+    row["similarity_to_other"] = round(similarity(row["bubbles"], other), 3) if other else None
     return row
+
+
+def hard_fail(row: dict) -> bool:
+    """A policy flag, or the character gate ran and refused. (row needs only "flags" and "gate".)"""
+    return bool(row["flags"]) or bool(row["gate"].get("ran") and row["gate"].get("exit") != 0)
 
 
 def finish_row(row: dict, done: list[dict]) -> None:
@@ -773,7 +1073,7 @@ def finish_row(row: dict, done: list[dict]) -> None:
     for d in done:
         if d["status"] == "ok" and d["slot_id"] != row["slot_id"] and similarity(row["bubbles"], d["bubbles"]) >= DUP_THRESHOLD:
             row["flags"].append(f"near_duplicate:{d['slot_id']}")
-    if row["flags"] or (row["gate"].get("ran") and row["gate"].get("exit") != 0):
+    if hard_fail(row):
         row["status"] = "rejected"
 
 
@@ -786,6 +1086,25 @@ def malformed_rates(rows: list[dict]) -> dict:
             "first_try_malformed_rate": round(fb / len(first), 4) if first else None,
             "final_answered": len(final), "final_malformed": mb,
             "final_malformed_rate": round(mb / len(final), 4) if final else None}
+
+
+def rewrite_counts(rows: list[dict]) -> dict:
+    """What the rewrite pass did (COO 2026-12-16): slots written again per reason, and how many finished posts still
+    carry each problem. repeat_phrase is item 3 and too_similar is item 5."""
+    made = [r for r in rows if r.get("rewrite", {}).get("reasons")]
+    by_reason: dict[str, int] = {}
+    for r in made:
+        for x in r["rewrite"]["reasons"]:
+            by_reason[x] = by_reason.get(x, 0) + 1
+    final = [r for r in rows if r["status"] in ("ok", "rejected")]
+    return {"slots_flagged": len(made), "slots_rewritten": sum(1 for r in made if r["rewrite"].get("done")),
+            "kept_first": sum(1 for r in made if not r["rewrite"].get("done")), "by_reason": by_reason,
+            "left_after": {"repeat_phrase": sum(1 for r in final if r.get("repeated_phrases")),
+                           "too_similar": sum(1 for r in final if (r.get("similarity_to_other") or 0) > SIMILAR_RETRY),
+                           "pivot_space": sum(1 for r in final if "pivot_space" in r["flags"]),
+                           "misspelling": sum(1 for r in final if any(f.startswith("misspelling:") for f in r["flags"]))},
+            "limits": {"phrase_min_chars": PHRASE_MIN_CHARS, "phrase_max_uses": PHRASE_MAX_USES,
+                       "similar_retry": SIMILAR_RETRY}}
 
 
 # ---------------------------------------------------------------- outputs
@@ -854,6 +1173,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--plan-only", action="store_true", help="print the slot plan and the worst-case cost; call no model")
     ap.add_argument("--calendar-file", help="read the ForexFactory JSON from this file instead of the public feed")
     ap.add_argument("--queue-db", default=str(QUEUE_DB), help="LineAutomation queue.db, opened read-only")
+    ap.add_argument("--examples-dir", default=str(EXAMPLES_DIR),
+                    help="approved posts pulled by pull_examples.py (<dir>/<date>/assets/<vip|tt>_<n>_<kind>.txt); "
+                         "first choice for voice examples and the source of last week's posts")
     ap.add_argument("--examples", type=int, default=4, help="past posted messages per room to show the model")
     return ap
 
@@ -880,37 +1202,42 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_BAD
     core = find_core()
     try:
+        days = [a.start + timedelta(n) for n in range((a.end - a.start).days + 1)]
         if a.calendar_file:
-            raw_cal = json.loads(Path(a.calendar_file).read_text(encoding="utf-8"))
+            events, bad = parse_calendar(json.loads(Path(a.calendar_file).read_text(encoding="utf-8")))
+            feeds = [a.calendar_file]
+            check_coverage(days, events, feeds)
         else:
-            try:
-                raw_cal = http_json(CALENDAR_URL)
-            except ApiError as e:
-                raise SetupError(f"cannot read the ForexFactory feed ({type(e).__name__}, HTTP {e.status})") from None
-        events, bad = parse_calendar(raw_cal)
+            events, bad, feeds = load_calendar(days, today_th())
         ep = resolve_endpoint(a.model, a.provider)
         voice, sources = load_voice(core)
     except (SetupError, OSError, ValueError) as e:
         print(f"setup failed: {e}", file=sys.stderr)
         return EXIT_BAD
-    days = [a.start + timedelta(n) for n in range((a.end - a.start).days + 1)]
     slots, notes = plan_slots(days, rooms, events)
     queue = load_queue(Path(a.queue_db))
-    examples = pick_examples(queue, rooms, a.examples)
+    dir_posts = load_example_dir(Path(a.examples_dir))
+    examples, ex_source = room_examples(dir_posts, queue, rooms, a.examples)
+    history = last_week_posts(dir_posts, a.start)
     system = build_system(voice, examples)
-    say(f"calendar: {len(events)} events ({bad} unreadable rows skipped), Bangkok time")
+    say(f"calendar: {len(events)} events ({bad} unreadable rows skipped), Bangkok time, from {', '.join(feeds)}")
     say(f"endpoint: {a.model} pinned to {ep.tag}, ${ep.price_in * 1e6:g} in / ${ep.price_out * 1e6:g} out per MTok, "
         f"response_format={ep.response_format['type'] if ep.response_format else 'none'}, input {','.join(ep.modalities)}")
     say(f"voice: " + ", ".join(f"{s['skill']}={s['source']}" for s in sources) + f"; system prompt {len(system)} chars")
-    say(f"examples: {sum(len(v) for v in examples.values())} usable of {sum(1 for q in queue if q['status'] == 'posted' and q['group'] in ROOMS.values())} "
-        f"posted room rows in queue.db ({len(queue)} rows)")
+    say("examples: " + ", ".join(f"{r} {len(examples[r])} from {ex_source[r]}" for r in rooms)
+        + f"; {len(dir_posts)} approved posts in {a.examples_dir}, {len(history)} of them from the {HISTORY_DAYS} days "
+        f"before {a.start}; queue.db has {len(queue)} rows")
+    for r in rooms:
+        if not examples[r]:
+            say(f"WARNING: no voice examples for {r}: run scripts/line_autopost/pull_examples.py first")
     for n in notes:
         say("note: " + n)
     say(f"plan: {len(slots)} slots " + ", ".join(f"{k} {sum(1 for s in slots if s.kind == k)}" for k in ("daily", "weekend", "prenews")))
     probe = Run("", a.model, ep, a.max_usd, system)
-    worst = sum(probe.reserve([{"role": "system", "content": system}, {"role": "user", "content": build_user(s, ["x" * 400], ["x" * 600])}])
-                for s in slots) * SCHEMA_ATTEMPTS
-    say(f"worst case if every slot needs both attempts: ${worst:.4f} (cap ${a.max_usd:g})")
+    worst = sum(probe.reserve([{"role": "system", "content": system}, {"role": "user", "content": build_user(s, ["x" * 400], ["x" * 600])
+                                                                       + "x" * 900}])
+                for s in slots) * (SCHEMA_ATTEMPTS + 1)  # both schema attempts, plus the one rewrite
+    say(f"worst case if every slot needs both attempts and a rewrite: ${worst:.4f} (cap ${a.max_usd:g})")
     if a.plan_only:
         for s in slots:
             say(f"  {s.slot_id} {s.at:%a %H:%M} events={len(s.events)}")
@@ -929,8 +1256,9 @@ def main(argv: list[str] | None = None) -> int:
         for n, slot in enumerate(slots, 1):
             other = next((b for rm, b in paired.get(slot.pair_key, {}).items() if rm != slot.room), None)
             earlier = [r["bubbles"][0] for r in rows if r["room"] == slot.room and r["status"] == "ok"][-4:]
+            said = history + [r["bubbles"] for r in rows if r["status"] == "ok"]  # last week's posts and this week's so far
             try:
-                row = generate_slot(slot, run, other, earlier, checker)
+                row = generate_slot(slot, run, other, earlier, checker, said)
             except CapReached as e:
                 if e.args:  # the first reply of this slot was invalid and the retry no longer fits the cap
                     rows.append(e.args[0])
@@ -969,7 +1297,9 @@ def main(argv: list[str] | None = None) -> int:
                "input_modalities": ep.modalities, "cap_usd": a.max_usd, "spent_usd": round(run.spent, 6), "calls": run.calls,
                "slots": len(slots), "status_counts": counts, "rates": malformed_rates(rows),
                "gate_rejected": sum(1 for r in rows if r["status"] == "rejected"), "voice_sources": sources,
-               "checker": checker_src, "examples_used": {k: len(v) for k, v in examples.items()}, "notes": notes,
+               "checker": checker_src, "examples_used": {k: len(v) for k, v in examples.items()},
+               "examples_source": ex_source, "examples_dir": str(a.examples_dir), "history_posts": len(history),
+               "calendar_feeds": feeds, "rewrite": rewrite_counts(rows), "notes": notes,
                "aborted": abort or None, "dry_run": True, "posted": 0}
     write_text(out / "week.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
     write_text(out / "summary.json", json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
