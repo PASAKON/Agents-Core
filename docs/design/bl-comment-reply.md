@@ -102,11 +102,39 @@ In this order. Each line is one tap or one login; none has been raised as a card
 4. **Launch the `tiktok-bl` Browser Home** on Contabo (port 9282), signed in as @black_liquidity. It was **stopped** when this task ran, and "stopped" cannot prove "signed in", so the real comments were not read. If a login is needed it goes through relay-login, never typed by an agent.
 5. **First-DM enable card** (built by `--dm-card-out`, job `bl-first-dm-enable-black_liquidity`): his own tap, because it reverses "chat via API only". The risk line on the card says so.
 6. **Open the live gates**, only after 3 to 5: write `<state>/LIVE_APPROVED` (the `Q-...` of step 3) and set `BL_COMMENT_REPLY_LIVE=1`; for DMs also write `<state>/LIVE_DM_APPROVED` (the `Q-...` of step 5) and set `BL_COMMENT_REPLY_DM_LIVE=1`. `<state>` is `state/bl-comment-reply/` (git-ignored).
-7. **First live run is supervised**: `--limit 1` (one comment, so at most one reply, one like and one DM), someone watching. The Studio selectors in `StudioDriver` have never touched the real page.
+7. **First live run is supervised**: `--limit 1` (one comment, so at most one reply, one like and one DM), someone watching. The comment READ was rebuilt from the real page's skeleton and its own responses (see "How the tool reads Studio"); the ACT side (reply box, send button, the liked heart) has never touched the real page.
+
+## How the tool reads Studio (CTO iteration 1 and 1b, 2026-12-15)
+
+The first real dry run found the old guessed selectors matched nothing. The read side was rebuilt from what the CTO captured.
+
+**Data comes from the page's own responses, not the DOM.** Studio loads comments with `GET /tiktokstudio/api/web/commentsV2`, a **signed** request (`X-Bogus`, `_signature`). The tool never makes that request, never replays it and never touches a signature: no `page.request`, no `fetch`, no route rewriting. A test reads the driver's code (its AST, docstrings removed) and fails if any of those appear. The driver only does `page.on("response")`, keeps the responses whose path starts with `/tiktokstudio/api/web/comment`, and parses them later (a 200 whose JSON has a `comments` list). To get older comments it scrolls the last comment cell into view, as a person does, and waits for the page to ask by itself (20 per page, `hasMore` ends it, `--max-pages` caps it, default 12).
+
+**Fields** (commentsV2): `commentId`, `text`, `createTime`, `hasCreatorLiked`, `likeCount`, `replyCount`, `user{uniqueId, nickname, uid}`, `item{itemId, desc, commentCount}`. The clip is chosen by `item.itemId` (`--item-id`, repeatable) or by its caption (`--clip-title`, matched against `item.desc` after Thai normalisation). This replaces the old click on a clip title. A capture with no clip information passes a title filter, because it cannot be told apart.
+
+**Replies.** For a comment with `replyCount > 0` the tool clicks the page's own "view N replies" control (found by its text, and only a control that starts with view/show/see/ดู/แสดง) and reads the response. A reply attaches to its parent only when it names that parent, or its response answered a request whose URL carries the parent's id; a list page the page fetches meanwhile is dropped, never attached. A thread that cannot be loaded leaves `replies_loaded = False`, and `classify` turns that into `replies_not_loaded` (unsure, on the daily card): the tool never treats "could not read the replies" as "nobody answered".
+
+**Selectors.** `SEL` holds a tuple per key, newest first, built from the skeleton (`components_CommentCell_FlexColumn` that directly holds a `components_MessageCell_FlexColumn` is a row; the empty nested CommentCells are not). `pick()` takes the first that matches; the old guesses stay only as fallbacks. The Reply and Delete containers share one class, so they are told apart by their **text**, and a Reply or a heart is looked up inside the row's own message column so a reply thread opened underneath cannot supply a second "Reply".
+
+**Stale-selector guard (exit code 6).** Zero rows on a signed-in page, rows with no readable @handle, or rows on screen with no response captured raises `SelectorsStale`. `main` prints `SELECTORS STALE: ...`, writes no table, and exits 6. An empty source is `NO COMMENTS` (exit 1), a clip filter that matches nothing is `NO MATCH` and names the clips it did read. Never a silent empty table.
+
+**Delete is an absolute never-click.** Every click the driver makes goes through one method, `StudioDriver._click` (a test counts the raw `.click(` calls in the class: exactly one). It first vetoes any control whose text, aria-label or title says delete / remove / ลบ, and any control inside the comment's more-menu (which holds Delete and Hide). `click_nav` vetoes first too. The `Driver` protocol has no delete method. If any driver call raises `NeverClick`, `run_live` marks the row unsure, stops the whole run (`stopped = never_click_refused`) and acts on nothing else. No flag, mode or gate opens it.
+
+### The four problems found in the first real dry run (27 comments, `--no-model`)
+
+| # | What happened | Fix | Test |
+|---|---|---|---|
+| 1 | Eight plain "คืนสเปรด" comments were skipped as near-duplicates: the reply pool was too small | The pool is much wider (openers x bodies x endings, public rules checked on every combination) and the writer avoids texts close to the ones already chosen. The duplicate guard now targets copy-paste in a burst: a near-duplicate (similarity >= 0.85) only within 6 h, an identical text within 72 h; texts seen live on the page always count. The kit's own default (14 days) is unchanged for other consumers | `TestEightPlainKeywordComments`, `TestDuplicateWindows` |
+| 2 | An argumentative comment ("... จะกินค่าต๋งตรงไหน ...") got `would_dm = True` | A comment that argues or criticises is never DMed, whatever else it says (`is_argumentative`; interest never counts when it argues). A keyword comment that argues still gets the polite public invite, with no DM draft, and the table says `no (argumentative: ...)` | `TestArgumentativeNeverDmed` |
+| 3 | "Exness มีคืน space ด้วยหรอครับ" was `general` | A question about the rebate, the spread or a broker is interest (`question:<topic>`). A statement, a bare broker name, an off-topic question, or a critical question is not | `TestQuestionAboutRebateSpreadOrBroker` |
+| 4 | Misspellings (คืนสเปรต / คืนเสปรด / คืนสเปด) matched | Kept. Pinned by a test so no later change loses it | `TestMisspellingsStillMatch` |
+
+Every test text and handle is synthetic. The real comments are never copied into the repo.
 
 ## What is not verified (so no one trusts it by accident)
 
-- `StudioDriver`'s selectors, the Studio page structure, how replies and the heart are read, how the conversation list and a thread are read: all **UNVERIFIED**. The first real run will probably need selector fixes.
+- **Read side, verified against the CTO's read-only capture of 2026-12-14** (a DOM skeleton and the commentsV2 JSON, shape only): the `data-tt` hooks that name a row, its author, avatar, text, heart, Reply and Delete; the commentsV2 field names. A fake page built to that shape passes in a headless browser; the real page has not been driven by this code.
+- **Still UNVERIFIED**: the real page's paging behaviour (does scrolling the last cell load the next 20 on its own?); the response to "view replies" (nested or flat, which parent field, whether the request URL holds the parent's id: until it is seen a thread that cannot be matched stays `replies_not_loaded`, which is unsure, never "unanswered"); the liked-heart DOM (no `aria-pressed` in the skeleton, so `is_liked` returns "unknown" and a live like never fires); the reply composer and send button; the conversation list, the profile Message button and a DM thread.
 - The DM length limit (600 characters is a guess), the DM rate TikTok tolerates, and the warning texts (`has_limit_marker` matches a short list of English and Thai phrases written from memory).
 - The Business Messaging API's real access terms, and the organic comment endpoints' bodies (named from a search summary).
 - The model: `deepseek/deepseek-v4.1-flash-1017` is the slug set in the tool (override with `--model`). No key was available in this session, so it was never called. A wrong slug fails closed to the templates.

@@ -435,9 +435,11 @@ def extract_comments(raw: Any, our_handles: frozenset[str] = OUR_HANDLES) -> lis
     """Normalise a captured comment list into top-level Comments with their replies attached.
 
     Accepts a bare list or a dict under comments/items/list/data. Replies may be nested
-    (`replies`) or flat (`parent_comment_id`). UNVERIFIED against the live Studio JSON: the
-    candidate key lists are the first thing to correct once a real capture exists (same
-    convention as tools/bl_tiktok_watch.py)."""
+    (`replies`) or flat (`parent_comment_id`). The top-level shape and field names of Studio's
+    commentsV2 (commentId, text, createTime, hasCreatorLiked, likeCount, replyCount, user{uniqueId,
+    nickname, uid}, item{itemId, desc, commentCount}) are VERIFIED against the CTO's read-only capture of
+    2026-12-14. The shape of a reply response (nested or flat, parent field) was never captured: the
+    other key lists stay candidates, and a reply that cannot be read fails closed (replies_not_loaded)."""
     items = None
     if isinstance(raw, list):
         items = raw

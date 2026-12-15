@@ -1200,8 +1200,9 @@ class TestDuplicateWindows:
 
     def test_the_same_near_duplicate_after_the_short_window_is_allowed(self, tmp_path):
         clock, led = self.seeded(tmp_path)
-        clock.sleep((m.NEAR_DUP_WINDOW_H + 1) * 3600)
+        clock.sleep(7 * 3600)                                 # a literal: the test must not follow the constant it checks
         m.assert_reply_unique(led, ACC, self.NEAR)
+        assert m.NEAR_DUP_WINDOW_H <= 6 < 7 <= m.EXACT_DUP_WINDOW_H
 
     def test_an_identical_text_is_refused_for_three_days_not_longer(self, tmp_path):
         clock, led = self.seeded(tmp_path)
@@ -1529,7 +1530,8 @@ class TestTheSignedRequestIsNeverReplayed:
         d = m.StudioDriver(page=object())
         d._responses = [Resp(200, {"comments": [], "hasMore": False}), Resp(403, {"comments": [1]}), Resp(200, ValueError("x")),
                         Resp(200, {"nope": 1}), Resp(200, [1, 2])]
-        assert d._drain() == [{"comments": [], "hasMore": False}] and d._responses == []
+        got = d._drain()
+        assert len(got) == 1 and got[0]["comments"] == [] and got[0]["__url"].endswith("/commentsV2") and d._responses == []
 
 
 class TestSelectorTables:
