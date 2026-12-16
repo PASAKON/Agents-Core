@@ -215,6 +215,24 @@ def deepseek_env(env: dict, runner_model: str | None, model: str) -> str:
     return m
 
 
+
+def reexec_for_deepseek_key(task: dict, role: str, task_id: str) -> None:
+    """A deepseek/ pin needs OPENROUTER_WORKER_API_KEY, which only the hub wrapper (infisical run Agents-Core)
+    supplies. A tmux server that already holds ORG_DB_URL skips reexec_with_org_db_url, so the key is missing
+    and deepseek_env refused after the claim (task-15d79605, 16 Dec). Go through the wrapper once, before the
+    claim; a wrapper that cannot supply it leaves deepseek_env to refuse loudly."""
+    if not (task.get("runner_model") or "").strip().lower().startswith("deepseek/"):
+        return
+    if os.environ.get(DEEPSEEK_KEY_ENV) or os.environ.get("ORG_DEEPSEEK_WRAPPED"):
+        return
+    from lib.worker_mcp_config import _load_cxo  # noqa: PLC0415
+    wrapper = _load_cxo().org_db_wrapper(str(ROOT))
+    if wrapper is None:
+        return
+    os.environ["ORG_DEEPSEEK_WRAPPED"] = "1"
+    os.execvp("bash", ["bash", wrapper, sys.executable, "-m", "runners.worker_init", role, task_id])
+
+
 def worker_tool_grants(role: str) -> tuple[list[str], list[str]]:
     """Return (allowed_tools, extra_claude_flags) for a worker role.
 
@@ -440,6 +458,7 @@ def main() -> None:
     if not task:
         print(f"task {task_id} not found", file=sys.stderr)
         sys.exit(2)
+    reexec_for_deepseek_key(task, role, task_id)
     if not db.claim_task(task_id, agent=role):
         print(f"could not claim task {task_id}", file=sys.stderr)
         sys.exit(3)
