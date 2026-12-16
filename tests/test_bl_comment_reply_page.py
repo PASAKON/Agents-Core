@@ -934,3 +934,13 @@ class TestTheSubmitIsProvedOnTheWire:
         assert sc["submit_mechanisms"] == list(m.SUBMIT_MECHANISMS)
         assert sc["publish"] == {"attempts": 0, "answers": [], "ok_answers": 0, "path": m.PUBLISH_PATH}
         assert "send" not in seen and srv.publish_requests == []          # looked at, never clicked
+
+    def test_a_send_check_without_live_says_so_instead_of_looking_like_a_clean_check(self, make):
+        """The send control does not exist until the box holds text, so a check that typed nothing checked
+        nothing. A silent empty report would be the same class of bug as the click that posted nothing."""
+        d, srv, page = make("ok", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        target = next(c for c in d._known.values() if not c.is_ours)
+        r = d.probe_reply(target, "account", type_text=False, send_check=True)
+        assert "needs_live" in r["send_check"] and "--live" in r["send_check"]["needs_live"]
+        assert r["typed"] is False and srv.publish_requests == []

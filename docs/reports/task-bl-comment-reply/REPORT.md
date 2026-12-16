@@ -6,7 +6,7 @@ trial). Branch `agent/developer-task-b6a79000` (PR #913).
 
 ## Summary
 
-**482 offline tests pass: `tests/test_bl_comment_reply.py` 349, `tests/test_bl_comment_reply_page.py` 80 (headless Chromium
+**482 offline tests pass: `tests/test_bl_comment_reply.py` 349, `tests/test_bl_comment_reply_page.py` 81 (headless Chromium
 against the fake Studio page), `tests/test_desktop_ops.py` 52** (+1 confirmed-failing-without-the-fix check, §Iteration 5).
 Iteration 1 and 1b rebuilt the comment READ side from the CTO's real capture.
 **Iteration 2 rebuilt the ACT side on the live page** — the part that made the first `--live --limit 1` run post nothing and
@@ -96,7 +96,8 @@ whether a click at its centre would reach it, the mechanisms the submit would tr
 publish path (in a probe it never has). Run against the real page from this worker's own tab it printed exactly that
 (`click_reaches_it: true`, `attempts: 0`, `box_emptied: true`), so the CTO's next live run starts from measured facts.
 Still: `--live` is the only thing that types, the send control is never clicked, Enter is never pressed, and Delete / like / DM
-are never touched.
+are never touched. Run **without** `--live`, `--probe-send-check` reports `needs_live` and says why (the control does not exist
+until the box holds text) instead of returning an empty report that reads like a clean bill of health.
 
 ### CEO 17 Dec, also in this change
 
@@ -115,9 +116,10 @@ are never touched.
   submits), `senddead` (the silent no-op of live12/13), `sendstatestale` (a controlled box whose own copy of the text never
   moves). The fixture's send control now POSTs to the page's own publish path, and the sandbox records it separately from the
   driver's reads;
-* `TestTheSubmitIsProvedOnTheWire` (7 headless-Chromium tests): the publish request and *only one* of it, the fall-through when a
+* `TestTheSubmitIsProvedOnTheWire` (9 headless-Chromium tests, the two below included): the publish request and *only one* of it, the fall-through when a
   real click is ignored, the page that needs a real click, the Enter submit, the `senddead` failure naming step/path/mechanisms/
-  send-control state, the stale-state refusal, and `--probe-send-check` reporting the control while clicking nothing;
+  send-control state, the stale-state refusal, `--probe-send-check` reporting the control while clicking nothing, and a
+  send-check without `--live` saying `needs_live`;
 * `TestThePublishProof` (unit): the publish path is recognised and the signed reader, the old reader, a beacon and a page are not;
   a driver that posted nothing claims nothing; the ledger note carries the status;
 * classify tests for the CEO's nested-reply rule (4) and the probe flag tests (3);

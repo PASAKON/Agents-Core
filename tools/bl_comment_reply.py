@@ -2597,6 +2597,13 @@ class StudioDriver:
                     }
                 box.fill("")
                 out["box_emptied"] = (self._typed_text(box) or "").strip() == ""
+            elif send_check:
+                # The send control does not EXIST until the box holds text (measured live 2026-12-17), so a
+                # send-check with nothing typed has nothing to read. Say that, instead of returning a report
+                # that looks like it checked and found no problem — a silent no-op is the bug this all came from.
+                out["send_check"] = {"needs_live": "--probe-send-check types the throw-away line to make the send "
+                                                 "control exist, so it needs --live; nothing was typed and nothing "
+                                                 "was checked here"}
         except StepFailed as exc:
             out["error"] = str(exc)
         finally:
