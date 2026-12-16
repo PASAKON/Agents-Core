@@ -43,7 +43,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
@@ -73,6 +73,9 @@ DEFAULT_PROVIDER = "wafer/us"  # $0.05 in / $0.48 out per MTok, structured outpu
 # OpenAI-compatible reply carries no cost field, so the cap can only be enforced from this table.
 PRICE_DATE = "2026-12-16"
 GEMINI_PRICES = {"gemini-3.8-flash": (0.75, 3.75)}
+# Gemini 3.8 Flash's reasoning is mandatory (OpenRouter model metadata: "mandatory": true) and its thinking
+# tokens are billed and counted as output, so the reply budget has to hold the thinking plus the JSON.
+GEMINI_MAX_TOKENS = 8192
 FALLBACK_HTTP = (402, 429)  # the failures that hand the call to the fallback: these, any 5xx, or no answer
 TH = timezone(timedelta(hours=7))  # Thailand has no DST
 EXIT_BAD, EXIT_CAP, EXIT_KEY = 2, 3, 4
@@ -740,6 +743,7 @@ class Endpoint:
     response_format: dict | None
     reasoning: bool
     modalities: list[str]
+    max_tokens: int = MAX_TOKENS  # room for the reply; a model that must think needs its thinking in here too
 
 
 def strict_format() -> dict:
@@ -755,7 +759,15 @@ def gemini_endpoint(model: str) -> Endpoint:
         raise SetupError(f"no price for Gemini model {model!r} in the table (read {PRICE_DATE} from "
                          f"ai.google.dev/gemini-api/docs/pricing); known models: {', '.join(sorted(GEMINI_PRICES))}")
     pin, pout = GEMINI_PRICES[model]
-    return Endpoint("google-ai-studio", pin / 1e6, pout / 1e6, strict_format(), False, ["text"])
+    return Endpoint("google-ai-studio", pin / 1e6, pout / 1e6, strict_format(), False, ["text"], GEMINI_MAX_TOKENS)
+
+
+def as_gemini_route(ep: Endpoint) -> Endpoint:
+    """The OpenRouter route of --backend gemini runs the same model as the Google route does, so it gets the
+    same reply budget and no reasoning switch: Gemini's reasoning is mandatory, it cannot be turned off and
+    it is billed as output, so a budget of MAX_TOKENS (the DeepSeek value) leaves the reply cut mid-JSON
+    (measured on 2026-12-16: 22 of 22 slots, every reply 44 to 81 characters)."""
+    return replace(ep, reasoning=False, max_tokens=GEMINI_MAX_TOKENS)
 
 
 def resolve_endpoint(model: str, wanted: str) -> Endpoint:
@@ -962,16 +974,16 @@ class Run:
 
     def _reserve(self, messages: list[dict], t: Target) -> float:
         n_in = sum(len(m["content"].encode("utf-8")) + 64 for m in messages)
-        return n_in * t.ep.price_in + MAX_TOKENS * t.ep.price_out
+        return n_in * t.ep.price_in + t.ep.max_tokens * t.ep.price_out
 
     def body(self, messages: list[dict], t: Target | None = None) -> dict:
         t = self.primary if t is None else t
         if t.name == ROUTE_GOOGLE:
-            b = {"model": t.model, "messages": messages, "max_tokens": MAX_TOKENS, "temperature": TEMPERATURE}
+            b = {"model": t.model, "messages": messages, "max_tokens": t.ep.max_tokens, "temperature": TEMPERATURE}
             if t.ep.response_format:
                 b["response_format"] = t.ep.response_format
             return b
-        b = {"model": t.model, "messages": messages, "max_tokens": MAX_TOKENS, "temperature": TEMPERATURE,
+        b = {"model": t.model, "messages": messages, "max_tokens": t.ep.max_tokens, "temperature": TEMPERATURE,
              "usage": {"include": True}, "provider": {"order": [t.ep.tag], "allow_fallbacks": False}}
         if t.ep.response_format:
             b["response_format"] = t.ep.response_format
@@ -1377,7 +1389,8 @@ def main(argv: list[str] | None = None) -> int:
             events, bad, feeds = load_calendar(days, today_th())
         if a.backend == BACKEND_GEMINI:
             ep = gemini_endpoint(a.model)  # the Google route carries no provider pin and no endpoint read
-            fep = resolve_endpoint(a.fallback_model, a.fallback_provider)  # OpenRouter prices for the fallback
+            # OpenRouter prices, capabilities and hop count for the fallback, on the same model's terms
+            fep = as_gemini_route(resolve_endpoint(a.fallback_model, a.fallback_provider))
         else:
             ep, fep = resolve_endpoint(a.model, a.provider), None
         voice, sources = load_voice(core)
@@ -1478,6 +1491,7 @@ def main(argv: list[str] | None = None) -> int:
                "fallback_provider": fep.tag if fep is not None else None,
                "routing": {"calls_by_route": run.route_calls, "fallbacks": run.fallbacks, "rows_by_backend_used": used},
                "response_format": ep.response_format["type"] if ep.response_format else None,
+               "reply_budget": {"google": ep.max_tokens, "fallback": fep.max_tokens if fep else None},
                "input_modalities": ep.modalities, "cap_usd": a.max_usd, "spent_usd": round(run.spent, 6), "calls": run.calls,
                "slots": len(slots), "status_counts": counts, "rates": malformed_rates(rows),
                "gate_rejected": sum(1 for r in rows if r["status"] == "rejected"), "voice_sources": sources,

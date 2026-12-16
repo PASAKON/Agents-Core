@@ -1090,7 +1090,7 @@ def test_the_default_backend_is_gemini_and_the_outbound_body_carries_no_openrout
     g = gem.google_calls[0]
     assert gw.GEMINI_CHAT == GEMINI and g["key"] == GKEY  # the exact endpoint, and the key rides in the header
     p = g["payload"]
-    assert p["model"] == gw.DEFAULT_GEMINI_MODEL and p["max_tokens"] == gw.MAX_TOKENS
+    assert p["model"] == gw.DEFAULT_GEMINI_MODEL and p["max_tokens"] == gw.GEMINI_MAX_TOKENS
     assert p["temperature"] == gw.TEMPERATURE
     assert "provider" not in p and "usage" not in p and "reasoning" not in p  # OpenRouter-only fields
     assert p["response_format"]["type"] == "json_schema" and p["response_format"]["json_schema"]["strict"] is True
@@ -1164,7 +1164,7 @@ def test_the_google_route_is_priced_from_the_table_and_the_fallback_from_its_end
     assert run.cost_of({"usage": {"prompt_tokens": 1000, "completion_tokens": 500}, "_route": "google",
                         "_reserve": 9}) == pytest.approx(0.00075 + 0.001875)
     assert run.reserve([{"role": "user", "content": "x" * 100}]) == pytest.approx((100 + 64) * 0.75e-6
-                                                                                  + gw.MAX_TOKENS * 3.75e-6)
+                                                                                  + gw.GEMINI_MAX_TOKENS * 3.75e-6)
     with pytest.raises(gw.SetupError):
         gw.gemini_endpoint("gemini-9.9-unpriced")
 
@@ -1208,3 +1208,33 @@ def test_the_openrouter_backend_keeps_its_own_default_model(net, tmp_path):
     assert gw.main(a) == 0
     assert net.chat_calls[0]["payload"]["model"] == gw.DEFAULT_MODEL and net.google_calls == []
     assert week(tmp_path)[0]["backend_used"] == "openrouter"
+
+
+def test_the_gemini_routes_get_a_reply_budget_the_thinking_fits_in(gem, tmp_path):
+    """Measured on 2026-12-16: with the DeepSeek budget (900) Gemini 3.8 Flash's mandatory thinking ate the
+    whole reply and all 22 slots came back cut mid-JSON. Both Gemini routes now carry GEMINI_MAX_TOKENS."""
+    gem.chat = lambda p, n: ok_reply(POOL[(n - 1) % len(POOL)], cost=0.001)
+    assert gw.main(gem_args(tmp_path, rooms="VIP")) == 0
+    assert gem.google_calls[0]["payload"]["max_tokens"] == gw.GEMINI_MAX_TOKENS > gw.MAX_TOKENS
+    f = gem.chat_calls[0]["payload"]
+    assert f["max_tokens"] == gw.GEMINI_MAX_TOKENS
+    assert "reasoning" not in f  # Gemini's reasoning is mandatory: asking for it off is a no-op
+    assert gem.endpoints is not None and gem.google_calls[0]["payload"]["model"] == gw.DEFAULT_GEMINI_MODEL
+
+
+def test_the_fallback_reserve_is_priced_at_the_gemini_budget_and_so_is_the_google_one():
+    ep = gw.gemini_endpoint("gemini-3.8-flash")
+    assert ep.max_tokens == gw.GEMINI_MAX_TOKENS and ep.reasoning is False
+    fep = gw.as_gemini_route(gw.Endpoint("google-ai-studio", 0.75e-6, 3.75e-6, None, True, ["text"]))
+    assert (fep.max_tokens, fep.reasoning) == (gw.GEMINI_MAX_TOKENS, False) and fep.price_in == 0.75e-6
+    run = gw.Run("k", "gemini-3.8-flash", ep, 1.0, "s", route=gw.ROUTE_GOOGLE,
+                 fallback=gw.Target(gw.ROUTE_OPENROUTER, "google/gemini-3.8-flash", "k2", fep))
+    msg = [{"role": "user", "content": "x" * 100}]
+    assert run.reserve(msg) == pytest.approx((100 + 64) * 0.75e-6 + gw.GEMINI_MAX_TOKENS * 3.75e-6)
+    assert run._reserve(msg, run.fallback) == pytest.approx((100 + 64) * 0.75e-6 + gw.GEMINI_MAX_TOKENS * 3.75e-6)
+
+
+def test_the_openrouter_backend_keeps_the_900_token_budget_and_its_reasoning_switch(net, tmp_path):
+    assert gw.main(args(tmp_path, rooms="VIP")) == 0
+    p = net.chat_calls[0]["payload"]
+    assert p["max_tokens"] == gw.MAX_TOKENS == 900 and p["reasoning"] == {"enabled": False}
