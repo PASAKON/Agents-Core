@@ -150,12 +150,13 @@ class DMLedger:
             CREATE TABLE IF NOT EXISTS conversations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_handle TEXT NOT NULL UNIQUE,
-                sendpulse_contact_id TEXT,
-                bot_id TEXT,
+                external_id TEXT,
                 source_comment_id TEXT,
                 intent TEXT,
                 broker TEXT,
                 stage TEXT NOT NULL DEFAULT 'commented',
+                needs_human INTEGER NOT NULL DEFAULT 0 CHECK(needs_human IN (0, 1)),
+                needs_human_reason TEXT,
                 last_user_msg_at TEXT,
                 window_expires_at TEXT,
                 outbound_in_window INTEGER NOT NULL DEFAULT 0,
@@ -163,11 +164,14 @@ class DMLedger:
                 updated_at TEXT NOT NULL
             );
 
-            CREATE INDEX IF NOT EXISTS idx_conversations_contact_id
-                ON conversations(sendpulse_contact_id);
+            CREATE INDEX IF NOT EXISTS idx_conversations_external_id
+                ON conversations(external_id);
 
             CREATE INDEX IF NOT EXISTS idx_conversations_stage
                 ON conversations(stage);
+
+            CREATE INDEX IF NOT EXISTS idx_conversations_needs_human
+                ON conversations(needs_human);
 
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,8 +185,7 @@ class DMLedger:
                 text TEXT NOT NULL,
                 ts TEXT NOT NULL,
                 channel TEXT NOT NULL DEFAULT 'tiktok',
-                sendpulse_contact_id TEXT,
-                sendpulse_message_id TEXT,
+                external_id TEXT,
                 status TEXT NOT NULL,
                 error TEXT
             );
@@ -193,9 +196,11 @@ class DMLedger:
             CREATE INDEX IF NOT EXISTS idx_messages_first
                 ON messages(first_message, mode, ts);
 
+            -- One first DM per person per intent, EVER. A dry run is excluded on purpose: it must
+            -- never spend the single message request a non-follower gets (research 2026-12-16).
             CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_offense_first_unique
                 ON messages(user_handle, intent)
-                WHERE mode = 'offense' AND first_message = 1;
+                WHERE mode = 'offense' AND first_message = 1 AND status != 'dry_run';
             """
         )
         self._conn.commit()
@@ -204,7 +209,7 @@ class DMLedger:
         self,
         *,
         user_handle: str | None = None,
-        sendpulse_contact_id: str | None = None,
+        external_id: str | None = None,
     ) -> dict[str, Any] | None:
         if user_handle:
             row = self._conn.execute(
@@ -213,10 +218,10 @@ class DMLedger:
             ).fetchone()
             if row is not None:
                 return dict(row)
-        if sendpulse_contact_id:
+        if external_id:
             row = self._conn.execute(
-                "SELECT * FROM conversations WHERE sendpulse_contact_id = ?",
-                (sendpulse_contact_id.strip(),),
+                "SELECT * FROM conversations WHERE external_id = ?",
+                (external_id.strip(),),
             ).fetchone()
             if row is not None:
                 return dict(row)
@@ -226,8 +231,7 @@ class DMLedger:
         self,
         user_handle: str,
         *,
-        sendpulse_contact_id: str | None = None,
-        bot_id: str | None = None,
+        external_id: str | None = None,
         source_comment_id: str | None = None,
         intent: str | None = None,
         broker: str | None = None,
@@ -246,14 +250,13 @@ class DMLedger:
             self._conn.execute(
                 """
                 INSERT INTO conversations (
-                    user_handle, sendpulse_contact_id, bot_id, source_comment_id,
+                    user_handle, external_id, source_comment_id,
                     intent, broker, stage, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     handle,
-                    sendpulse_contact_id,
-                    bot_id,
+                    external_id,
                     source_comment_id,
                     intent,
                     broker,
@@ -274,8 +277,7 @@ class DMLedger:
         self._conn.execute(
             """
             UPDATE conversations
-            SET sendpulse_contact_id = COALESCE(?, sendpulse_contact_id),
-                bot_id = COALESCE(?, bot_id),
+            SET external_id = COALESCE(?, external_id),
                 source_comment_id = COALESCE(?, source_comment_id),
                 intent = COALESCE(?, intent),
                 broker = COALESCE(?, broker),
@@ -284,8 +286,7 @@ class DMLedger:
             WHERE id = ?
             """,
             (
-                sendpulse_contact_id,
-                bot_id,
+                external_id,
                 source_comment_id,
                 intent,
                 broker,
@@ -378,6 +379,11 @@ class DMLedger:
         return outbound < TIKTOK_WINDOW_MAX_OUTBOUND
 
     def has_offense_first_message(self, user_handle: str, intent: str) -> bool:
+        """True when a first DM really went out (or is in flight) for this person and intent.
+
+        `status = 'dry_run'` rows do not count: re-running a dry run must plan the same people again,
+        and only a real send may consume the one shot.
+        """
         row = self._conn.execute(
             """
             SELECT 1 FROM messages
@@ -385,20 +391,68 @@ class DMLedger:
               AND intent = ?
               AND mode = 'offense'
               AND first_message = 1
+              AND status != 'dry_run'
             LIMIT 1
             """,
             (user_handle.strip(), intent.strip()),
         ).fetchone()
         return row is not None
 
-    def has_sendpulse_message_id(self, sendpulse_message_id: str | None) -> bool:
-        if not sendpulse_message_id:
+    def has_external_id(self, external_id: str | None) -> bool:
+        """True when this platform message id is already in the ledger (a webhook replay)."""
+        if not external_id:
             return False
         row = self._conn.execute(
-            "SELECT 1 FROM messages WHERE sendpulse_message_id = ? LIMIT 1",
-            (sendpulse_message_id.strip(),),
+            "SELECT 1 FROM messages WHERE external_id = ? LIMIT 1",
+            (external_id.strip(),),
         ).fetchone()
         return row is not None
+
+    def mark_needs_human(self, user_handle: str, reason: str, *, now_iso: str | None = None) -> dict[str, Any]:
+        """Flag a conversation for a person: an image/sticker/long or ambiguous message.
+
+        The bot then replies nothing (CTO-FEEDBACK, CEO 2026-12-17) and the cli report lists it.
+        """
+        conv = self.get_conversation(user_handle=user_handle)
+        if conv is None:
+            raise KeyError(f"Conversation not found for user_handle={user_handle!r}")
+        ts = now_iso or utc_now_iso()
+        self._conn.execute(
+            "UPDATE conversations SET needs_human = 1, needs_human_reason = ?, updated_at = ? WHERE id = ?",
+            (reason.strip()[:200], ts, conv["id"]),
+        )
+        self._conn.commit()
+        updated = self.get_conversation(user_handle=user_handle)
+        assert updated is not None
+        return updated
+
+    def count_outbound_since(self, since_iso: str, *, mode: str | None = None) -> int:
+        """Outbound messages since `since_iso` (UTC ISO), for the per-hour / per-day pacing caps."""
+        sql = "SELECT COUNT(*) FROM messages WHERE direction = 'out' AND ts >= ? AND status != 'dry_run'"
+        params: list[Any] = [since_iso]
+        if mode:
+            sql += " AND mode = ?"
+            params.append(mode)
+        row = self._conn.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
+
+    def last_outbound_at(self, *, mode: str | None = None) -> str | None:
+        """The timestamp of the newest outbound message, or None. The min-gap rule reads this."""
+        sql = "SELECT MAX(ts) FROM messages WHERE direction = 'out' AND status != 'dry_run'"
+        params: list[Any] = []
+        if mode:
+            sql += " AND mode = ?"
+            params.append(mode)
+        row = self._conn.execute(sql, params).fetchone()
+        return str(row[0]) if row and row[0] else None
+
+    def sent_offense_handles(self) -> set[str]:
+        """Handles whose first DM really went out (dry-run rows excluded)."""
+        rows = self._conn.execute(
+            "SELECT DISTINCT user_handle FROM messages "
+            "WHERE mode = 'offense' AND first_message = 1 AND status != 'dry_run'"
+        ).fetchall()
+        return {str(r["user_handle"]) for r in rows}
 
     def record_message(
         self,
@@ -414,8 +468,7 @@ class DMLedger:
         source_comment_id: str | None = None,
         ts: str | None = None,
         channel: str = "tiktok",
-        sendpulse_contact_id: str | None = None,
-        sendpulse_message_id: str | None = None,
+        external_id: str | None = None,
         error: str | None = None,
     ) -> int:
         """Insert a message row; raises sqlite3.IntegrityError on duplicate offense first_message."""
@@ -429,8 +482,8 @@ class DMLedger:
             INSERT INTO messages (
                 conversation_id, user_handle, source_comment_id, direction, mode,
                 first_message, intent, text, ts, channel,
-                sendpulse_contact_id, sendpulse_message_id, status, error
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                external_id, status, error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 conversation_id,
@@ -443,8 +496,7 @@ class DMLedger:
                 text,
                 msg_ts,
                 channel,
-                sendpulse_contact_id,
-                sendpulse_message_id,
+                external_id,
                 status,
                 error,
             ),
@@ -482,7 +534,7 @@ class DMLedger:
         first_rows = self._conn.execute(
             """
             SELECT user_handle, source_comment_id, intent, text, ts, channel,
-                   mode, sendpulse_contact_id, sendpulse_message_id, status, error
+                   mode, external_id, status, error
             FROM messages
             WHERE first_message = 1
             ORDER BY ts ASC, id ASC
@@ -497,11 +549,26 @@ class DMLedger:
                 "intent": c["intent"],
                 "broker": c["broker"],
                 "source_comment_id": c["source_comment_id"],
-                "sendpulse_contact_id": c["sendpulse_contact_id"],
                 "updated_at": c["updated_at"],
             }
             for c in conversations
-            if c["stage"] in ("commented", "dm_first_sent")
+            if c["stage"] in ("commented", "dm_first_sent") and not c.get("needs_human")
+        ]
+
+        # The CEO's rule (CTO-FEEDBACK 2026-12-17): anything the bot must not guess at is listed here,
+        # with the reason, so a person picks it up instead of the bot answering.
+        needs_human = [
+            {
+                "user_handle": c["user_handle"],
+                "stage": c["stage"],
+                "intent": c["intent"],
+                "reason": c["needs_human_reason"],
+                "source_comment_id": c["source_comment_id"],
+                "last_user_msg_at": c["last_user_msg_at"],
+                "updated_at": c["updated_at"],
+            }
+            for c in conversations
+            if c.get("needs_human")
         ]
 
         return {
@@ -511,9 +578,11 @@ class DMLedger:
                 "total_conversations": len(conversations),
                 "total_first_messages": len(first_messages),
                 "open_no_reply_count": len(open_no_reply),
+                "needs_human_count": len(needs_human),
                 "by_stage": stage_counts,
             },
             "conversations": conversations,
             "first_messages": first_messages,
             "open_no_reply": open_no_reply,
+            "needs_human": needs_human,
         }
