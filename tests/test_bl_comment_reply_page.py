@@ -70,6 +70,8 @@ def world(n=18):
     return out
 
 
+ECHO_ID = "7719929269111489999"          # the id the `sendecho` build's publish answer returns (made up)
+
 REPLIES = {
     "c02": [v2("r1", "black_liquidity", "synthetic answer from us")],
     "c05": [v2("r2", "fan_x", "synthetic fan reply one"), v2("r3", "fan_y", "synthetic fan reply two")],
@@ -81,13 +83,14 @@ class Server:
 
     def __init__(self, variant="ok", comments=None, replies=None, video="ok", video_up=True):
         self.variant, self.comments = variant, world() if comments is None else comments
-        self.replies = REPLIES if replies is None else replies
+        self.replies = {k: list(v) for k, v in (REPLIES if replies is None else replies).items()}
         self.video, self.video_up = video, video_up
         self.calls: list[str] = []
         self.aborted: list[str] = []
         self.video_loads: list[str] = []                       # item ids whose per-video page was asked for
         self.published: list[tuple[str, str]] = []             # (comment id, text) the video page's send control posted
         self.publish_requests: list[tuple[str, str]] = []      # the same, for the page's own POST to the publish path
+        self.publish_methods: list[str] = []                   # every method that hit the publish path (iter 6)
 
     def __call__(self, route):
         url = route.request.url
@@ -108,9 +111,21 @@ class Server:
             # the page's OWN reply submit (the fixture's send control). The driver only ever watches this: it must
             # never appear in `calls`/`aborted`, and a probe must never make it happen at all.
             q = parse_qs(u.query)
-            self.publish_requests.append((q.get("cid", [""])[0], q.get("text", [""])[0]))
+            self.publish_methods.append(route.request.method)
+            if route.request.method == "POST":                 # only a POST is the submit (CTO iter 6)
+                self.publish_requests.append((q.get("cid", [""])[0], q.get("text", [""])[0]))
             self.published.append((q.get("cid", [""])[0], q.get("text", [""])[0]))
-            route.fulfill(status=200, content_type="application/json", body=json.dumps({"status_code": 0}))
+            body = {"status_code": 0}
+            if self.variant == "sendrefuse":
+                body = {"status_code": 10005, "status_msg": "rate limited"}
+            elif self.variant == "sendecho":              # an answer that carries the new comment's id
+                cid, text = q.get("cid", [""])[0], q.get("text", [""])[0]
+                body = {"status_code": 0, "comment": {"cid": ECHO_ID}}
+                self.replies.setdefault(cid, []).append(v2(ECHO_ID, "black_liquidity", text))
+                for c in self.comments:                   # the page's own reply count moves with it
+                    if c.get("commentId") == cid:
+                        c["replyCount"] = len(self.replies[cid])
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
         elif u.netloc == "www.tiktok.com" and u.path == API:
             q = parse_qs(u.query)
             self.calls.append(u.query)
@@ -918,6 +933,50 @@ class TestTheSubmitIsProvedOnTheWire:
         assert "the page's own state" in str(exc.value) and "nothing was sent" in str(exc.value)
         assert srv.publish_requests == [] and page.evaluate("window.__posted") == []
 
+    # ---- CTO iter 6: the answer itself, and a response on that path that is NOT a submit ------------------
+    def test_a_get_on_the_publish_path_is_not_a_submit_and_the_ladder_keeps_going(self, make):
+        """`sendget`: the click hits the publish path with GET, so a response IS recorded for that path while
+        nothing was submitted. On live14 exactly one such record made the ladder report "it went" and the run
+        stopped. A publish is a POST: the ladder must ignore the GET, try every mechanism and fail closed."""
+        d, srv, page = make("sendget", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed) as exc:
+            d.post_reply("c01", "synthetic reply text")
+        assert [e["mechanism"] for e in d.submit_trace] == list(m.SUBMIT_MECHANISMS)
+        assert set(srv.publish_methods) == {"GET"} and srv.publish_requests == []   # never a POST
+        assert d.last_submit["ok"] is False and d.publish_seen()["answers"] == []
+        assert "made NO POST" in str(exc.value) and m.PUBLISH_PATH in str(exc.value)
+        assert page.evaluate("window.__posted") == []                    # the page never submitted anything
+
+    def test_a_publish_tiktok_refuses_stops_the_ladder_and_says_so(self, make):
+        """`sendrefuse`: the POST goes out and TikTok answers status_code 10005. The refusal is recorded, the
+        other mechanisms are never tried (they would be refused the same way) and the failure quotes TikTok."""
+        d, srv, page = make("sendrefuse", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed) as exc:
+            d.post_reply("c01", "synthetic reply text")
+        msg = str(exc.value)
+        assert "refused" in msg and "status_code=10005" in msg and "status_msg=rate limited" in msg
+        assert [e["mechanism"] for e in d.submit_trace] == ["dispatch"]   # stopped at the refusal, never retried
+        assert srv.publish_requests == [("c01", "synthetic reply text")]
+        assert d.last_submit["ok"] is False and d.last_submit["refused"]["ok_status"] is False
+        assert m.submit_evidence(d) == (f"submit=dispatch; publish_posts=1; publish POST {m.PUBLISH_PATH}/ "
+                                        f"HTTP 200 status_code=10005 status_msg=rate limited; "
+                                        f"tiktok REFUSED the publish")
+
+    def test_the_id_the_publish_answer_returns_is_what_proves_the_reply(self, make):
+        """iter 6 ask 2: when TikTok's answer returns the new comment's id, that id is the proof. `sendecho` is a
+        build whose answer carries one and whose reply list then holds it — so the proof is read out of the
+        page's own list, by id, instead of matching our text on screen."""
+        d, srv, page = make("sendecho", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c05", "synthetic reply text")
+        assert d.publish_comment_id() == ECHO_ID
+        assert d.last_submit["publish"]["comment_id"] == ECHO_ID and d.last_submit["publish"]["ok_status"] is True
+        assert d.reply_id_in_thread("c05", ECHO_ID) is True               # the page's own reply list has it
+        assert d.reply_id_in_thread("c05", "7719929269111480000") is False
+        assert srv.publish_requests == [("c05", "synthetic reply text")]
+
     def test_the_send_check_reports_the_send_control_and_clicks_nothing(self, make):
         d, srv, page = make("ok", surface="account")
         d.list_comments(max_pages=1, want=lambda c: False)
@@ -932,7 +991,8 @@ class TestTheSubmitIsProvedOnTheWire:
         assert sc["send"]["disabled"] is False and sc["send"]["aria_disabled"] == "false"
         assert sc["send"]["click_reaches_it"] is True                     # its own icon sits inside it, as live
         assert sc["submit_mechanisms"] == list(m.SUBMIT_MECHANISMS)
-        assert sc["publish"] == {"attempts": 0, "answers": [], "ok_answers": 0, "path": m.PUBLISH_PATH}
+        assert sc["publish"] == {"attempts": 0, "attempt_paths": [], "answers": [], "ok_answers": 0,
+                                 "path": m.PUBLISH_PATH}
         assert "send" not in seen and srv.publish_requests == []          # looked at, never clicked
 
     def test_a_send_check_without_live_says_so_instead_of_looking_like_a_clean_check(self, make):

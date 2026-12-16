@@ -1295,6 +1295,8 @@ def proposals_to_json(props: list[Proposal]) -> list[dict]:
 # ═════════════════════════════════════════════════════════════════════════════════════════
 class Driver(Protocol):
     def read_thread(self, comment_id: str, parent_id: str = "") -> Comment | None: ...
+    def reply_id_in_thread(self, comment_id: str, reply_id: str) -> bool | None: ...   # None = unreadable
+    def publish_comment_id(self) -> str: ...              # the id TikTok's publish answer returned, or ""
     def is_liked(self, comment_id: str) -> bool | None: ...
     def post_reply(self, comment_id: str, text: str) -> None: ...
     def click_like(self, comment_id: str) -> None: ...
@@ -1318,11 +1320,22 @@ class LiveResult:
     dm_skipped: int = 0
     limit_notice: str = ""
     limit_card: dict | None = None     # built here, never sent here: a C-level / PH raises it
+    publish: list[dict] = field(default_factory=list)   # per reply attempt: the publish record the wire showed
+
+
+def _id_from_note(note: str) -> str:
+    """The publish answer's comment id out of a ledger reason ("... comment_id=7..."), or "". Lets the crash
+    recovery use the same id proof the live verify used, instead of only matching text on screen."""
+    m = re.search(r"comment_id=(\d{16,})", note or "")
+    return m.group(1) if m else ""
 
 
 def recheck_after_crash(driver: Driver, row: dict) -> bool | None:
     """live_check for Ledger.recover: re-read the page, never trust the row."""
     if row["kind"] == "reply":
+        rid = _id_from_note(row.get("reason") or "")
+        if rid and call_optional(driver, "reply_id_in_thread", row["subject"], rid) is True:
+            return True               # the page's own reply list holds the id TikTok's answer returned
         th = driver.read_thread(row["subject"])
         if th is None:
             return None                                    # page not readable: cannot tell
@@ -1543,12 +1556,30 @@ def run_live(
         sleep(pacing.typing_pause_sec(len(p.reply), rng=r))
         try:
             driver.post_reply(c.comment_id, p.reply)
-            prove(lambda: _our_reply_visible(driver, c.comment_id, p.reply, c.parent_id),
-                  what=f"reply under {c.comment_id}", sleep=sleep)
+            # CTO iter 6: when TikTok's own publish answer carries the new comment's id, THAT id is the proof —
+            # read the page's own reply list for the parent and look for it. The text proof stays as the
+            # fallback (an answer with no id, or a thread the page would not hand over).
+            rid = str(call_optional(driver, "publish_comment_id") or "")
+            what = f"reply under {c.comment_id}" + (f" (publish answer's comment id {rid})" if rid else "")
+
+            def proved() -> bool:
+                if rid:
+                    seen = call_optional(driver, "reply_id_in_thread", c.parent_id or c.comment_id, rid)
+                    if seen is True:
+                        return True
+                    if seen is False:          # the thread WAS read and the reply is not in it
+                        return False
+                return _our_reply_visible(driver, c.comment_id, p.reply, c.parent_id)
+
+            prove(proved, what=what, sleep=sleep)
         except Exception as exc:                         # any doubt: stay at 'sending'->unsure, stop the run
             why = failure_note(exc)                      # the class AND what the step said, not just "TimeoutError"
+            wire = submit_evidence(driver)               # ...and the submit's own evidence, on EVERY path
+            if wire:
+                why = f"{why} [{wire}]"
             ledger.mark(account, c.comment_id, "reply", STATUS_UNSURE, why)
             res.unsure += 1
+            res.publish.append(_publish_row(driver, c))
             if isinstance(exc, NeverClick):
                 never_click_stop(exc)
             else:
@@ -1557,6 +1588,7 @@ def run_live(
             break
         ledger.mark(account, c.comment_id, "reply", STATUS_SENT,
                     _sent_note(driver, c.comment_id))
+        res.publish.append(_publish_row(driver, c))
         res.replied += 1
         acted += 1
         if limit_stop():
@@ -1604,18 +1636,24 @@ def run_live(
 
 
 def _sent_note(driver: Driver, comment_id: str) -> str:
-    """What a sent reply leaves in the ledger beyond "verified": which submit mechanism the page answered and
-    the HTTP status of its publish call. CTO iter 5 asked for the submit to be proved on the wire; this is that
-    proof, kept where the next run (and the crash recovery) will read it. A driver without the fact says so."""
+    """What a sent reply leaves in the ledger beyond "verified": which submit mechanism the page answered, how
+    many publish POSTs left the page, and TikTok's own answer (HTTP status, status_code, status_msg, and the id
+    it returned). CTO iter 5 asked for the submit to be proved on the wire; this is that proof, kept where the
+    next run and the crash recovery read it. A driver that kept nothing says only "verified"."""
+    wire = submit_evidence(driver)
+    return f"verified; {wire}" if wire else "verified"
+
+
+def _publish_row(driver: Driver, c: "Comment") -> dict:
+    """The evidence row for the run json: which comment, which submit mechanism, and the publish record (or
+    None when the page never answered). CTO iter 6: recorded on EVERY path, the unsure one included."""
     sub = getattr(driver, "last_submit", None) or {}
-    pub = sub.get("publish") or {}
-    if not pub:
-        return "verified"
-    extra = f"; publish {pub.get('status', '?')}"
-    for key in ("status_code", "status_msg"):
-        if pub.get(key) is not None:
-            extra += f" {key}={pub[key]}"
-    return f"verified; submit={sub.get('mechanism', '?')}{extra}"
+    if not isinstance(sub, dict):
+        sub = {}
+    return {"comment_id": c.comment_id, "author": c.author, "parent_id": c.parent_id,
+            "mechanism": sub.get("mechanism", ""), "publish_posts": sub.get("attempts"),
+            "attempt_paths": sub.get("attempt_paths") or [], "publish": submit_publish(driver),
+            "composer_after": str(sub.get("composer_after") or "")[:120]}
 
 
 def _our_reply_visible(driver: Driver, comment_id: str, text: str, parent_id: str = "") -> bool:
@@ -1895,6 +1933,102 @@ def is_publish_url(url: str) -> bool:
     return PUBLISH_PATH in path
 
 
+def _wire_method(obj: Any) -> str:
+    """The HTTP method of a request, or of the request a response answers. "" when unreadable. A publish is a
+    POST: a preflight (OPTIONS) or any other method on the same path is NOT the submit, and on 2026-12-17 the
+    ladder read one of those as an answer and told the run a reply had gone out (CTO live14)."""
+    try:
+        req = getattr(obj, "request", None)
+        return str((req.method if req is not None else getattr(obj, "method", "")) or "").upper()
+    except Exception:                                  # a response whose request Playwright dropped
+        return ""
+
+
+# The key names TikTok's own publish answer could carry the new comment's id under. Unverified: nobody has
+# seen a successful publish body yet, so the reader takes what it finds and the code refuses to invent one.
+_COMMENT_ID_KEYS = ("comment_id", "commentid", "cid", "reply_id", "replyid", "item_comment_id")
+
+
+def _publish_comment_id(body: Any, depth: int = 0) -> str:
+    """The id of the comment TikTok says it created, out of its publish answer, or "". Reads a few known key
+    names a few levels down and accepts only a value that LOOKS like a comment id (16+ digits: every id this
+    account has shown is 19): a wrong id would send the verify step hunting for a comment that does not exist,
+    and an unproved send is worse than a slow one."""
+    if depth > 3 or not isinstance(body, (dict, list)):
+        return ""
+    pairs = list(body.items()) if isinstance(body, dict) else [(None, v) for v in body]
+    for k, v in pairs:
+        if isinstance(k, str) and k.lower() in _COMMENT_ID_KEYS and isinstance(v, (str, int)):
+            s = str(v)
+            if s.isdigit() and len(s) >= 16:
+                return s
+    for _, v in pairs:
+        got = _publish_comment_id(v, depth + 1)
+        if got:
+            return got
+    return ""
+
+
+def _http_ok(status: Any) -> bool:
+    """Was the HTTP status a success? Never raises: the record may hold None when Playwright could not say."""
+    try:
+        return 200 <= int(status) < 300
+    except (TypeError, ValueError):
+        return False
+
+
+def publish_line(pub: dict | None) -> str:
+    """One line for a publish record: the path, the HTTP status, TikTok's own status_code/status_msg and the
+    comment id its answer carried, when it carried one. No cookies, no headers, no reply text: this string is
+    written into the ledger and the run json, so it has to stay safe to keep."""
+    if not pub:
+        return "publish POST not seen"
+    bits = [f"publish POST {pub.get('path') or '?'}", f"HTTP {pub.get('status')}"]
+    for key in ("status_code", "status_msg"):
+        if pub.get(key) is not None:
+            bits.append(f"{key}={pub[key]}")
+    if pub.get("comment_id"):
+        bits.append(f"comment_id={pub['comment_id']}")
+    return " ".join(bits)
+
+
+def submit_evidence(driver: Driver) -> str:
+    """What the wire saw on the last submit, as one line for the ledger reason and the run json: which mechanism
+    the page answered, how many publish POSTs left the page, and the publish answer itself. Recorded on EVERY
+    path — sent, unsure and failed — because CTO iter 6 found live14's record carried none of it. "" when the
+    driver kept nothing (a dry run, or a driver that does not submit). Never raises: it runs on failure paths."""
+    sub = getattr(driver, "last_submit", None) or {}
+    if not isinstance(sub, dict) or not sub:
+        return ""
+    bits: list[str] = []
+    if sub.get("mechanism"):
+        bits.append(f"submit={sub['mechanism']}")
+    if sub.get("attempts") is not None:
+        bits.append(f"publish_posts={sub['attempts']}")
+    pub = sub.get("publish")
+    bits.append(publish_line(pub) if pub else "publish answer: none seen")
+    if sub.get("refused"):
+        bits.append("tiktok REFUSED the publish")
+    return "; ".join(bits)
+
+
+def call_optional(driver: Driver, name: str, *args: Any) -> Any:
+    """Call one of the OPTIONAL Driver methods (the id proof, added in iter 6). A driver that does not have it —
+    an older fake, a dry-run stand-in — gives None, which is exactly the "no evidence" case the caller falls back
+    from. A method that IS there and RAISES is never swallowed: the run has to see it and stop."""
+    fn = getattr(driver, name, None)
+    return fn(*args) if callable(fn) else None
+
+
+def submit_publish(driver: Driver) -> dict | None:
+    """The last submit's publish record, for the run json. None when the driver kept none."""
+    sub = getattr(driver, "last_submit", None) or {}
+    if not isinstance(sub, dict):
+        return None
+    pub = sub.get("publish")
+    return dict(pub) if isinstance(pub, dict) else None
+
+
 def has_limit_marker(text: str) -> bool:
     """A TikTok limit or warning notice (not a captcha: that is has_verification_marker)."""
     body = (text or "").lower()
@@ -2058,7 +2192,9 @@ class StudioDriver:
         self.submit_trace: list[dict] = []    # what the last submit did, mechanism by mechanism (CTO iter 5)
         self.last_submit: dict = {}           # the submit of the last post_reply, for the ledger note
         self._publish_attempts = 0            # POSTs to PUBLISH_PATH the page made (counted at REQUEST time)
-        self._publishes: list[dict] = []      # the answers to them: {path, status, status_code, status_msg}
+        self._publish_attempt_urls: list[str] = []        # ...and their paths, so a failure can name them
+        self._publish_responses: list[Any] = []           # the answers, raw (no I/O in the handler)
+        self._publish_log: list[dict] = []                # ...parsed once each: {path, status, status_code, ...}
         self._page_errors: list[str] = []     # the page's own uncaught errors and console errors, short (last 40)
         self._page_error_n = 0                # how many there have been in all (the list above is trimmed)
 
@@ -2452,7 +2588,7 @@ class StudioDriver:
         answer yet already counts as "it went" (the ladder stops and the read-back decides), because retrying a
         maybe-in-flight submit would post the comment twice. Returns {ok, mechanism, publish, attempts, trace}."""
         self.submit_trace = []
-        first_attempts = self._publish_attempts
+        first_attempts, first_paths = self._publish_attempts, len(self._publish_attempt_urls)
         out: dict = {"ok": False, "mechanism": "", "publish": None, "trace": self.submit_trace,
                      "attempts_before": first_attempts}
         for mech in SUBMIT_MECHANISMS:
@@ -2474,24 +2610,31 @@ class StudioDriver:
                     send = self._send_of(c)
                     if send is None:
                         entry["result"] = "no_send_control"
-                        self._wait_publish(len(self._publishes), SUBMIT_WAIT_MS // 3)
+                        self._wait_publish(len(self.publish_records()), SUBMIT_WAIT_MS // 3)
                         continue
                     entry["send"] = self._send_state(send)
                     self._click(send, "send", how=mech, timeout_ms=int(REPLY_CLICK_TIMEOUT_MS * max(self.pace, 0.05)))
                     entry["did"] = f"{mech} on the send control"
             except StepFailed as exc:
                 entry["result"] = f"{mech}_failed: {str(exc)[:160]}"
-            answers_before = len(self._publishes)
+            answers_before = len(self.publish_records())
             rec = self._wait_publish(answers_before, SUBMIT_WAIT_MS)
             entry["publish"] = rec
             entry["attempted"] = self._publish_attempts > first_attempts
             if self._page_error_n > errors_before:
                 entry["page_errors"] = self._page_error_n - errors_before
                 entry["last_page_error"] = (self._page_errors or [""])[-1][:160]
+            if rec is not None and rec.get("ok_status") is False:
+                # TikTok ANSWERED and its own status_code is not 0: the server refused this reply. Stop the
+                # ladder (another mechanism would only be refused again) and let the caller fail with the reason
+                # TikTok gave. CTO iter 6: "if status_code != 0, record it and stop".
+                out.update(ok=False, mechanism=mech, publish=rec, refused=rec)
+                break
             if rec is not None or entry["attempted"]:
                 out.update(ok=True, mechanism=mech, publish=rec)
                 break
         out["attempts"] = self._publish_attempts - first_attempts
+        out["attempt_paths"] = list(self._publish_attempt_urls)[first_paths:]
         out["composer_after"] = self._typed_text(box)
         self.last_submit = {k: v for k, v in out.items() if k != "trace"}
         return out
@@ -2539,6 +2682,10 @@ class StudioDriver:
         res = self._submit_reply(c, box)
         if res["ok"]:
             return
+        if res.get("refused"):
+            raise StepFailed(f"submit the reply: TikTok ANSWERED and refused it — {publish_line(res['refused'])} "
+                             f"(mechanism {res.get('mechanism')}). Recorded and stopped: the reply was NOT "
+                             f"posted, and the same text would be refused again. {self.submit_census()}")
         if send is None:            # the composer took the text but no send control ever rendered: its own step
             raise StepFailed(f"the send control after the composer took {len(text)} chars: nothing on the page "
                              f"matched SEL['send_btn'] ({', '.join(SEL['send_btn'])}) in this comment's row within "
@@ -2656,8 +2803,8 @@ class StudioDriver:
         except Exception:
             pass
         try:                                   # the submit's own proof: the page's POST to the publish path
-            if is_publish_url(resp.url):
-                self._publishes.append(self._publish_record(resp))
+            if is_publish_url(resp.url) and _wire_method(resp) == "POST":
+                self._publish_responses.append(resp)      # raw; its body is read at drain time, never here
         except Exception:
             pass
 
@@ -2668,13 +2815,17 @@ class StudioDriver:
         try:
             if req.method == "POST" and is_publish_url(req.url):
                 self._publish_attempts += 1
+                self._publish_attempt_urls.append(urlsplit(req.url).path)
         except Exception:
             pass
 
     @staticmethod
     def _publish_record(resp: Any) -> dict:
-        """Path, HTTP status and TikTok's own status_code/status_msg (a 200 can still carry a refusal)."""
-        rec: dict = {"path": urlsplit(resp.url).path}
+        """Path, method, HTTP status, and TikTok's OWN answer: status_code/status_msg plus the comment id it
+        returned when the body carries one (CTO iter 6: on live14 none of this reached the ledger or the run
+        json, so a 200 that refused the reply was indistinguishable from a 200 that posted it). Deliberately no
+        cookies, no headers, no request body and no reply text: this record is written to disk and kept."""
+        rec: dict = {"path": urlsplit(resp.url).path, "method": _wire_method(resp) or "POST"}
         try:
             rec["status"] = resp.status
         except Exception:
@@ -2683,28 +2834,73 @@ class StudioDriver:
             body = resp.json()
             if isinstance(body, dict):
                 for key in ("status_code", "statusCode", "status_msg", "statusMsg", "message"):
-                    if key in body:
-                        rec[key] = str(body[key])[:120]
+                    if key in body and not isinstance(body[key], (dict, list)):
+                        rec["status_code" if "code" in key.lower() else "status_msg"] = str(body[key])[:120]
+                if "status_code" not in rec:               # some envelopes nest it one level down
+                    for v in body.values():
+                        if isinstance(v, dict) and isinstance(v.get("status_code"), (str, int)):
+                            rec["status_code"] = str(v["status_code"])[:120]
+                            break
+            cid = _publish_comment_id(body)
+            if cid:
+                rec["comment_id"] = cid
         except Exception:
             pass
+        code = rec.get("status_code")
+        rec["ok_status"] = None if code is None else str(code).strip() in ("0", "0.0")
         return rec
+
+    def publish_records(self) -> list[dict]:
+        """Every publish POST answer the page has received, in order, parsed once each. Reading a response body
+        needs the main thread, so the handler only stores the response and this does the parsing."""
+        while len(self._publish_log) < len(self._publish_responses):
+            resp = self._publish_responses[len(self._publish_log)]
+            try:
+                self._publish_log.append(self._publish_record(resp))
+            except Exception:                          # a record we cannot read is still a POST that was seen
+                self._publish_log.append({"path": PUBLISH_PATH, "method": "POST", "status": None,
+                                          "ok_status": None})
+        return self._publish_log
 
     def _publish(self, answers_before: int) -> dict | None:
         """The publish ANSWER the page received after the `answers_before` answers it already had, or None."""
-        return self._publishes[answers_before] if len(self._publishes) > answers_before else None
+        recs = self.publish_records()
+        return recs[answers_before] if len(recs) > answers_before else None
 
     def publish_seen(self) -> dict:
         """What the page has posted to the publish path so far, for the ledger note, the failure message and
         --probe-send-check. Never raises (a diagnostic that threw would hide the very facts it exists to show);
         never claims a post that did not leave the browser."""
-        def answered_ok(rec: dict) -> bool:
-            try:
-                return 200 <= int(rec["status"]) < 300
-            except (KeyError, TypeError, ValueError):
-                return False
-        ok = [r for r in self._publishes if answered_ok(r)]
-        return {"attempts": self._publish_attempts, "answers": list(self._publishes), "ok_answers": len(ok),
-                "path": PUBLISH_PATH}
+        recs = self.publish_records()
+        ok = [r for r in recs if r.get("ok_status") is True or
+              (r.get("ok_status") is None and _http_ok(r.get("status")))]
+        return {"attempts": self._publish_attempts, "attempt_paths": list(self._publish_attempt_urls),
+                "answers": [dict(r) for r in recs], "ok_answers": len(ok), "path": PUBLISH_PATH}
+
+    def publish_comment_id(self) -> str:
+        """The comment id TikTok's own publish answer returned for the LAST submit ("" when it returned none).
+        CTO iter 6: when the answer carries one, that id is the proof — verify by it, not by text on screen."""
+        sub = self.last_submit if isinstance(self.last_submit, dict) else {}
+        pub = sub.get("publish")
+        return str((pub or {}).get("comment_id") or "") if isinstance(pub, dict) else ""
+
+    def reply_id_in_thread(self, comment_id: str, reply_id: str) -> bool | None:
+        """Is `reply_id` in the page's OWN reply list for `comment_id`? True/False from the page's answer through
+        the same listener the reader uses, None when the thread could not be read (the caller then falls back to
+        the text proof). An id in TikTok's own list is stronger than our text on screen: the text could be a
+        draft in the box, the id means the server made the comment."""
+        if not reply_id or not comment_id:
+            return None
+        th = self.read_thread(comment_id)
+        if th is None:
+            return None
+        want = str(reply_id)
+        if str(th.comment_id) == want:
+            return True
+        for r in th.replies:
+            if str(r.comment_id) == want or (r.parent_id and str(r.parent_id) == want):
+                return True
+        return False if th.replies_loaded else None
 
     def _wait_publish(self, answers_before: int, timeout_ms: int) -> dict | None:
         """Wait for the answer to a publish POST made after the `answers_before` answers the page already had.
@@ -3311,6 +3507,18 @@ def main(argv: list[str] | None = None) -> int:
                                dm_enabled=bool(args.live_dm))
                 print(f"live: replied {res.replied}, liked {res.liked}, DM'd {res.dm_sent}, skipped {res.skipped}, "
                       f"unsure {res.unsure}, stopped={res.stopped or 'no'}")
+                for row in res.publish:      # CTO iter 6: the wire evidence goes to the log AND the run json
+                    print(f"live wire: {row['comment_id']} mechanism={row['mechanism'] or '?'} "
+                          f"posts={row['publish_posts']} {publish_line(row['publish'])}")
+                for line in res.log:
+                    print(f"live log: {line}")
+                if args.json_out:
+                    side = args.json_out.with_name(args.json_out.stem + "-live.json")
+                    side.write_text(json.dumps({"replied": res.replied, "liked": res.liked, "unsure": res.unsure,
+                                                "stopped": res.stopped, "skipped": res.skipped,
+                                                "dm_sent": res.dm_sent, "publish": res.publish,
+                                                "log": res.log}, ensure_ascii=False, indent=2), encoding="utf-8")
+                    print(f"live wire json: {side}")
                 if res.limit_card and args.limit_card_out:
                     args.limit_card_out.write_text(json.dumps(res.limit_card, ensure_ascii=False, indent=2),
                                                    encoding="utf-8")

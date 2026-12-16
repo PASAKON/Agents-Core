@@ -7,7 +7,8 @@
      (the list asks the server for the next 20 when its last cell scrolls into view; a "View N replies"
      control asks for the replies). Every name, text and id in it is made up by the test. __VARIANT__ is
      replaced by the test: ok | renamed | legacy | silent | noisy | noeditor | nosend | prefilled | drift | slow |
-     lostfirst | virtual | sendmouse | senddispatch | sendenter | senddead | sendstatestale.
+     lostfirst | virtual | sendmouse | senddispatch | sendenter | senddead | sendstatestale |
+     sendget | sendrefuse.
 
      Two more variants model what the CTO saw on 2026-12-16 (iteration 4), where clicking Reply changed nothing in his
      tab: `covered` (a transparent element sits over every Reply cell, so a real mouse click lands on it and the
@@ -31,7 +32,7 @@
      builds model what a click can do to the page: `sendmouse` (only a real mouse click submits), `senddispatch`
      (a real mouse click is swallowed, exactly as the Reply cell behaved live; the handler fired from the DOM
      works), `sendenter` (no click submits; the composer's own Enter does), `senddead` (nothing submits — the
-     silent no-op of live12/live13) and `sendstatestale` (a controlled box whose own copy of the text never
+     silent no-op of live12/live13), `sendstatestale` (a controlled box whose own copy of the text never
      moves, so a submit would post an empty comment). The plain `ok` build submits on a click, and Enter works
      there too, because on the real page the composer's onKeyDown posts on ENTER. -->
 <div id="list"></div>
@@ -75,11 +76,17 @@ function buildEditor(col, V, cid) {
     return fetch("/api/comment/publish/?aid=1988&cid=" + cid + "&text=" + encodeURIComponent(box.value),
                  {method: "POST"}).then(close, close);
   };
+  const postGet = () => {                              // iter 6: a request on the publish path that is NOT a submit
+    window.__clicked.push("postGet");
+    return fetch("/api/comment/publish/?aid=1988&cid=" + cid + "&text=" + encodeURIComponent(box.value),
+                 {method: "GET"}).then(close, close);
+  };
   send.addEventListener("click", (e) => {
-    // Four synthetic send builds, all of them measured somewhere on 2026-12-17 (CTO iter 5):
+    // Six synthetic send builds, all of them measured somewhere on 2026-12-17/18 (CTO iter 5 + iter 6):
     if (V === "sendmouse" && !e.isTrusted) return;    // only a REAL mouse click reaches the handler
     if (V === "senddispatch" && e.isTrusted) return;  // a real mouse click is swallowed; the handler fired by DOM still works
     if (V === "sendenter" || V === "senddead") return;  // clicking never submits in these two builds
+    if (V === "sendget") return postGet();            // the path is hit, but no POST: live14's false "sent"
     post();
   });
   box.addEventListener("keydown", (e) => {            // the real composer's own onKeyDown posts on ENTER

@@ -8,6 +8,7 @@ import json
 import random
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -269,21 +270,261 @@ class TestThePublishProof:
 
     def test_a_driver_with_nothing_posted_claims_nothing(self):
         d = m.StudioDriver.__new__(m.StudioDriver)          # no page, no browser: only the counters are read
-        d._publish_attempts, d._publishes = 0, []
+        d._publish_attempts, d._publish_attempt_urls = 0, []
+        d._publish_responses, d._publish_log = [], []
         seen = d.publish_seen()
-        assert seen == {"attempts": 0, "answers": [], "ok_answers": 0, "path": m.PUBLISH_PATH}
+        assert seen == {"attempts": 0, "attempt_paths": [], "answers": [], "ok_answers": 0,
+                        "path": m.PUBLISH_PATH}
         assert d._publish(0) is None
 
-    def test_the_ledger_note_carries_the_publish_status_and_the_mechanism(self):
+    def test_the_ledger_note_carries_the_publish_answer_and_the_mechanism(self):
         class D:
-            last_submit = {"mechanism": "dispatch", "publish": {"path": m.PUBLISH_PATH, "status": 200,
-                                                                "status_code": "0"}}
-        assert m._sent_note(D(), "c1") == "verified; submit=dispatch; publish 200 status_code=0"
+            last_submit = {"mechanism": "dispatch", "attempts": 1,
+                           "publish": {"path": m.PUBLISH_PATH, "status": 200, "status_code": "0"}}
+        assert m._sent_note(D(), "c1") == (f"verified; submit=dispatch; publish_posts=1; "
+                                           f"publish POST {m.PUBLISH_PATH} HTTP 200 status_code=0")
 
     def test_the_ledger_note_says_verified_when_the_driver_reports_nothing(self):
         class D:                                            # a fake driver, or a page that answered nothing
             pass
         assert m._sent_note(D(), "c1") == "verified"
+
+
+# ═════════════════════════════════════════ CTO iter 6: the publish answer itself ═════════════════════
+class FakeWire:
+    """A request/response pair as Playwright hands them to the listener: only what the driver reads."""
+
+    def __init__(self, url, method="POST", status=200, body=None, body_raises=False):
+        self.url, self.status, self._method, self._body = url, status, method, body
+        self._body_raises = body_raises
+        self.request = SimpleNamespace(method=method)
+
+    def json(self):
+        if self._body_raises:
+            raise ValueError("no body")
+        return self._body
+
+
+def bare_driver():
+    """A driver with its counters and nothing else — no page, no browser, no CDP."""
+    d = m.StudioDriver.__new__(m.StudioDriver)
+    d._responses, d._publish_responses, d._publish_log = [], [], []
+    d._publish_attempts, d._publish_attempt_urls = 0, []
+    d.last_submit = {}
+    return d
+
+
+class TestThePublishAnswer:
+    """CTO live14 (17 Dec): the run clicked send, post_reply returned, and NOTHING in the ledger or the run json
+    said what TikTok had answered. These pin the record: the path, the HTTP status, TikTok's own status_code and
+    status_msg, and the comment id its answer carried."""
+
+    URL = "https://www.tiktok.com/api/comment/publish/?aid=1988&aweme_id=1"
+    CID = "7719929269111489999"
+
+    def test_a_response_to_a_non_post_on_the_publish_path_is_not_an_answer(self):
+        """The root cause of live14's false 'sent': an answer was recorded for any response on that path. A
+        preflight (OPTIONS) or a stray GET is not a submit, and treating one as an answer stops the ladder."""
+        d = bare_driver()
+        d._on_response(FakeWire(self.URL, method="OPTIONS", status=204))
+        d._on_response(FakeWire(self.URL, method="GET", status=200, body={"status_code": 0}))
+        assert d._publish_responses == [] and d.publish_records() == []
+        d._on_response(FakeWire(self.URL, method="POST", status=200, body={"status_code": 0}))
+        assert len(d.publish_records()) == 1                      # only the POST counts
+
+    def test_the_record_names_the_status_code_the_message_and_the_returned_id(self):
+        d = bare_driver()
+        body = {"status_code": 0, "status_msg": "success", "comment": {"cid": self.CID, "text": "x"}}
+        rec = m.StudioDriver._publish_record(FakeWire(self.URL, status=200, body=body))
+        assert rec["path"] == "/api/comment/publish/" and m.PUBLISH_PATH in rec["path"]
+        assert rec["method"] == "POST" and rec["status"] == 200
+        assert rec["status_code"] == "0" and rec["status_msg"] == "success"
+        assert rec["comment_id"] == self.CID and rec["ok_status"] is True
+
+    def test_a_refusal_is_marked_as_one_even_under_http_200(self):
+        rec = m.StudioDriver._publish_record(FakeWire(self.URL, status=200,
+                                                      body={"status_code": 10005, "status_msg": "rate limited"}))
+        assert rec["ok_status"] is False and rec["status_code"] == "10005"
+        assert rec["status_msg"] == "rate limited" and "comment_id" not in rec
+
+    def test_a_body_that_cannot_be_read_is_still_a_post_that_was_seen(self):
+        rec = m.StudioDriver._publish_record(FakeWire(self.URL, body_raises=True))
+        assert rec["ok_status"] is None and rec["status"] == 200 and m.PUBLISH_PATH in rec["path"]
+        assert rec.get("comment_id") is None and rec["method"] == "POST"
+
+    @pytest.mark.parametrize("body, want", [
+        ({"comment": {"cid": "7719929269111489999"}}, "7719929269111489999"),
+        ({"data": {"comment": {"comment_id": "7719929269111489998"}}}, "7719929269111489998"),
+        ({"comment_id": "7719929269111489997"}, "7719929269111489997"),
+        ({"cid": 7719929269111489996}, "7719929269111489996"),
+        ({"reply": {"reply_id": "7719929269111489995"}}, "7719929269111489995"),
+    ])
+    def test_the_returned_comment_id_is_found_in_the_shapes_an_answer_could_use(self, body, want):
+        assert m._publish_comment_id(body) == want
+
+    @pytest.mark.parametrize("body", [
+        {}, {"status_code": 0, "status_msg": "success"}, {"cid": "123"}, {"cid": "not-a-number"},
+        {"comment": {"cid": ""}}, {"comment": {"cid": "77199292691114"}},           # too short to be a comment id
+        "a string", None, 123, {"comment": {"text": "7719929269111489999"}},        # text is not an id
+    ])
+    def test_no_id_is_invented_when_the_answer_carries_none(self, body):
+        assert m._publish_comment_id(body) == ""
+
+    def test_the_line_is_safe_to_keep_and_says_everything_the_record_has(self):
+        line = m.publish_line({"path": m.PUBLISH_PATH, "status": 200, "status_code": "0", "status_msg": "success",
+                               "comment_id": "7719929269111489999", "cookie": "SECRET", "headers": {"a": "b"}})
+        assert line == (f"publish POST {m.PUBLISH_PATH} HTTP 200 status_code=0 status_msg=success "
+                        f"comment_id=7719929269111489999")
+        assert "SECRET" not in line and "headers" not in line
+        assert m.publish_line(None) == "publish POST not seen"
+
+    def test_the_evidence_line_carries_the_mechanism_the_posts_and_the_answer(self):
+        class D:
+            last_submit = {"mechanism": "click", "attempts": 1, "publish": {"path": m.PUBLISH_PATH, "status": 200,
+                                                                            "status_code": "10005",
+                                                                            "status_msg": "rate limited"}}
+        assert m.submit_evidence(D()) == (f"submit=click; publish_posts=1; publish POST {m.PUBLISH_PATH} "
+                                          f"HTTP 200 status_code=10005 status_msg=rate limited")
+
+    def test_the_evidence_line_says_when_the_submit_happened_but_nothing_answered(self):
+        class D:
+            last_submit = {"mechanism": "enter", "attempts": 1, "publish": None}
+        assert m.submit_evidence(D()) == "submit=enter; publish_posts=1; publish answer: none seen"
+        assert m.submit_evidence(object()) == ""              # a dry run, or a driver that never submitted
+
+    def test_the_publish_row_is_written_for_the_run_json(self):
+        class D:
+            last_submit = {"mechanism": "dispatch", "attempts": 2, "attempt_paths": [m.PUBLISH_PATH],
+                           "publish": {"path": m.PUBLISH_PATH, "status": 200}, "composer_after": "ยังไม่ส่ง"}
+        c = m.Comment("c1", "user_a", "คืนสเปรด")
+        row = m._publish_row(D(), c)
+        assert row["comment_id"] == "c1" and row["mechanism"] == "dispatch" and row["publish_posts"] == 2
+        assert row["publish"]["status"] == 200 and row["composer_after"] == "ยังไม่ส่ง"
+
+
+class TestTheIdProof:
+    """CTO iter 6: when the publish answer carries the new comment's id, that id IS the proof — the page's own
+    reply list for the parent, read through the same listener, is asked for it instead of our text on screen."""
+
+    CID = "7719929269111489999"
+
+    def test_the_reply_list_is_asked_for_the_id_the_answer_returned(self):
+        d = bare_driver()
+
+        class Th:
+            comment_id = "parent1"
+            replies_loaded = True
+            replies = [m.Comment("other", "user_b", "hi", parent_id="parent1"),
+                       m.Comment(self.CID, "black_liquidity", "ยินดีครับ", parent_id="parent1", is_ours=True)]
+
+        d.read_thread = lambda cid, parent_id="": Th()
+        assert m.StudioDriver.reply_id_in_thread(d, "parent1", self.CID) is True
+        assert m.StudioDriver.reply_id_in_thread(d, "parent1", "7719929269111480000") is False
+
+    def test_an_unreadable_thread_never_claims_absence(self):
+        d = bare_driver()
+        d.read_thread = lambda cid, parent_id="": None
+        assert m.StudioDriver.reply_id_in_thread(d, "parent1", self.CID) is None
+
+        class Th:                                             # replies never loaded: absence is not proved
+            comment_id = "parent1"
+            replies_loaded = False
+            replies: list = []
+
+        d.read_thread = lambda cid, parent_id="": Th()
+        assert m.StudioDriver.reply_id_in_thread(d, "parent1", self.CID) is None
+        assert m.StudioDriver.reply_id_in_thread(d, "parent1", "") is None
+
+    def test_the_live_verify_prefers_the_id_and_records_the_wire_evidence(self, env):
+        class D(FakeDriver):
+            def __init__(self, comments, ledger):
+                super().__init__(comments, ledger)
+                self.last_submit = {"mechanism": "click", "attempts": 1, "attempt_paths": [m.PUBLISH_PATH],
+                                    "publish": {"path": m.PUBLISH_PATH, "status": 200, "status_code": "0",
+                                                "comment_id": TestTheIdProof.CID}, "composer_after": ""}
+
+            def publish_comment_id(self):
+                return TestTheIdProof.CID
+
+            def reply_id_in_thread(self, comment_id, reply_id):
+                return reply_id == TestTheIdProof.CID
+
+            def post_reply(self, cid, text):
+                self.posted.append((cid, text))               # the PAGE never shows our text: only the id came back
+
+        p = prop("c1")
+        res, drv = run(env, [p], driver=D([p.decision.comment], None))
+        assert res.replied == 1 and res.unsure == 0 and drv.posted == [("c1", REPLIES[1])]
+        row = env[1].get(ACC, "c1", "reply")
+        assert row["status"] == STATUS_SENT
+        assert f"comment_id={TestTheIdProof.CID}" in row["reason"]
+        assert res.publish[0]["publish"]["comment_id"] == TestTheIdProof.CID
+
+    def test_an_answer_whose_id_is_not_in_the_reply_list_is_not_a_sent_reply(self, env):
+        class D(FakeDriver):
+            def __init__(self, comments, ledger):
+                super().__init__(comments, ledger)
+                self.last_submit = {"mechanism": "dispatch", "attempts": 1,
+                                    "publish": {"path": m.PUBLISH_PATH, "status": 200, "status_code": "0",
+                                                "comment_id": TestTheIdProof.CID}}
+
+            def publish_comment_id(self):
+                return TestTheIdProof.CID
+
+            def reply_id_in_thread(self, comment_id, reply_id):
+                return False                                  # the thread WAS read and the reply is not in it
+
+            def post_reply(self, cid, text):
+                self.posted.append((cid, text))
+
+        p = prop("c1")
+        res, drv = run(env, [p], driver=D([p.decision.comment], None))
+        assert res.replied == 0 and res.unsure == 1 and res.stopped == "verify_failed"
+        row = env[1].get(ACC, "c1", "reply")
+        assert row["status"] == STATUS_UNSURE
+        assert "comment_id=" + TestTheIdProof.CID in row["reason"]      # the evidence is in the reason
+        assert res.publish[0]["publish_posts"] == 1
+
+    def test_a_publish_tiktok_refused_is_unsure_and_says_what_tiktok_said(self, env):
+        class D(FakeDriver):
+            def post_reply(self, cid, text):
+                raise m.StepFailed(f"submit the reply: TikTok ANSWERED and refused it — publish POST "
+                                   f"{m.PUBLISH_PATH} HTTP 200 status_code=10005 status_msg=rate limited")
+
+        p = prop("c1")
+        res, drv = run(env, [p], driver=D([p.decision.comment], None))
+        assert drv.posted == [] and res.replied == 0 and res.unsure == 1 and res.stopped == "verify_failed"
+        row = env[1].get(ACC, "c1", "reply")
+        assert row["status"] == STATUS_UNSURE and "status_code=10005" in row["reason"]
+
+    def test_the_crash_recovery_uses_the_stored_id_before_it_matches_text(self):
+        row = {"kind": "reply", "subject": "parent1", "text": "ยินดีครับ",
+               "reason": f"verified; submit=click; publish POST {m.PUBLISH_PATH} HTTP 200 comment_id={self.CID}"}
+
+        class D:
+            def reply_id_in_thread(self, comment_id, reply_id):
+                return reply_id == TestTheIdProof.CID and comment_id == "parent1"
+
+            def read_thread(self, comment_id, parent_id=""):
+                raise AssertionError("the id proof answered: the text proof must not be needed")
+
+        assert m.recheck_after_crash(D(), row) is True
+        assert m._id_from_note(row["reason"]) == self.CID
+        assert m._id_from_note("verified") == "" and m._id_from_note("") == ""
+
+    def test_the_recovery_still_falls_back_to_the_text_when_no_id_was_stored(self):
+        row = {"kind": "reply", "subject": "c1", "text": "ยินดีครับ", "reason": "verified"}
+
+        class D:
+            def reply_id_in_thread(self, comment_id, reply_id):
+                raise AssertionError("no id in the row: this must not be called")
+
+            def read_thread(self, comment_id, parent_id=""):
+                return m.Comment("c1", "user_a", "คืนสเปรด",
+                                 replies=[m.Comment("c1-ours", "black_liquidity", "ยินดีครับ", parent_id="c1",
+                                                    is_ours=True)], replies_loaded=True)
+
+        assert m.recheck_after_crash(D(), row) is True
 
 
 # ═════════════════════════════════════════ public text rules ═════════════════════════════════════════

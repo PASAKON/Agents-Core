@@ -1,22 +1,121 @@
 # task-b6a79000 report: BL TikTok comment reply (Part A done, Part B built; READ side and REPLY ACT rebuilt from the real page)
 
 Date 2026-12-15; iteration 2 (the act side), iteration 3 (the editor that would not open), iteration 4 (a Reply click that did
-nothing in the CTO's tab) 2026-12-16, and **iteration 5 (the send click that posted nothing) 2026-12-17**. Worker: Developer (Sonnet 5.5, then the Claude worker on the DeepSeek
-trial). Branch `agent/developer-task-b6a79000` (PR #913).
+nothing in the CTO's tab) 2026-12-16, **iteration 5 (the send click that posted nothing) 2026-12-17**, and **iteration 6 (the
+submit's own answer: what TikTok replies to the publish) 2026-12-17/18**. Worker: Developer (Sonnet 5.5, then the Claude worker
+on the DeepSeek trial). Branch `agent/developer-task-b6a79000` (PR #913).
 
 ## Summary
 
-**482 offline tests pass: `tests/test_bl_comment_reply.py` 349, `tests/test_bl_comment_reply_page.py` 81 (headless Chromium
-against the fake Studio page), `tests/test_desktop_ops.py` 52** (+1 confirmed-failing-without-the-fix check, §Iteration 5).
+**515 offline tests pass: `tests/test_bl_comment_reply.py` 379, `tests/test_bl_comment_reply_page.py` 84 (headless Chromium
+against the fake Studio page), `tests/test_desktop_ops.py` 52** (`515 passed in 255.67s`; plus 2 confirmed-failing-without-the-fix
+checks, §Iteration 5 and §Iteration 6).
 Iteration 1 and 1b rebuilt the comment READ side from the CTO's real capture.
 **Iteration 2 rebuilt the ACT side on the live page** — the part that made the first `--live --limit 1` run post nothing and
 stop at `verify_failed TimeoutError`: the Reply trigger (a TOGGLE), the composer (a plain `TEXTAREA`, `placeholder="Reply to
 comment"`) and the send control (which only exists once the box holds text, and has no text or aria-label, so every
 text-based guess matched nothing). `post_reply` is now one named step at a time and raises `StepFailed` naming the missing
 step instead of a bare `TimeoutError`; `run_live` puts that message in its log and the ledger row.
-**Iteration 5 (this one) made a submit provable**: a reply is believed only when the page's own publish POST is on the wire,
-and the submit is tried mechanism by mechanism instead of betting on one click. Live mode is still OFF and was not run;
-nothing was posted, liked, DM'd or sent.
+**Iteration 5 made a submit provable**: a reply is believed only when the page's own publish POST is on the wire, and the
+submit is tried mechanism by mechanism instead of betting on one click.
+**Iteration 6 (this one) records what TikTok ANSWERS, and closes a false "sent"**: only a POST on the publish path counts (a
+GET/preflight response on that path was enough to make live14's run report a submit), the answer's HTTP status, TikTok's own
+`status_code`/`status_msg` and the comment id it returns now go into the ledger and the run json on every path including
+`unsure`, and when that id comes back it IS the proof — the page's own reply list for the parent is asked for it, by id, not by
+our text on screen. Live mode is still OFF and was not run; nothing was posted, liked, DM'd or sent.
+
+## Iteration 6 — the submit's own answer (CTO live14, 17 Dec ~03:45 TH)
+
+**What the CTO's live14 showed.** `--live --limit 1` on 56c76d6d: `post_reply` RETURNED (so the submit path thought something
+went out), the verify then said `could not verify: reply under 7719929269111489287 (after 4 reads)`, ledger row 21 `unsure`,
+and neither `live14.json` nor the log carried a single fact about the publish. Asked for: (1) persist the publish record on
+every path, unsure included; (2) when the answer returns a comment id, verify by that id through the page's own reply list;
+(3) if `status_code != 0`, record it and stop; plus a read of the home to learn the reply-list shape.
+
+### Measured facts (17–18 Dec, read-only, in a tab this worker opened)
+
+| fact | how it was measured |
+|---|---|
+| **live14's reply did NOT land** | a fresh read at 03:20 TH 17 Dec: comment `7719929269111489287` is present with `replyCount 0`, `replies_loaded` true, 0 replies in its thread (19 comments read). So `post_reply` returning did not mean a comment was posted. |
+| **the read endpoint is a POST** | the Studio bundle: `genBaseURL("/tiktokstudio/api/web/commentsV2","POST",8080,"functionName")` — so a live read puts a POST with "comment" in its url on the wire. |
+| **the CTO's request logger captured NOTHING, ever** | I ran `netlog.py` (their script, unchanged) against the same home while a read the tool makes happened (19 comments, therefore a POST to commentsV2 200): the file stayed **0 bytes** — and the same script with `page.wait_for_timeout(2000)` instead of `time.sleep(2)` logged `21:41:32 POST https://www.tiktok.com/tiktokstudio/api/web/commentsV2 200` on the first try. In Playwright's sync API events are dispatched only while a Playwright call is pumping; `time.sleep` blocks without pumping, so no handler ever ran. |
+| **my own publish matcher was method-blind** | `_on_response` recorded a "publish answer" for ANY response whose path contains the publish path — GET, OPTIONS preflight, anything. `ok=True` could therefore come from a response that was not a submit. That is the most likely source of live14's "it went", and it means live13's "zero non-GET requests with comment" claim rested on the broken logger above. |
+
+**Never click send, never press Enter** held throughout: the read above opens the page and its threads, nothing else. Nothing
+was posted, liked or DM'd, and live mode was not run.
+
+### What changed
+
+1. **A publish is a POST, and only a POST.** `_wire_method()` reads the method of a response's request; `_on_response` stores
+   only `POST` answers to `PUBLISH_PATH`, and `_on_request` already counted only POSTs. A GET/preflight on that path is
+   ignored, so the ladder keeps trying its mechanisms instead of stopping on a response that proved nothing.
+2. **The record carries the answer, not just the status.** `_publish_record`: path, method, HTTP status, TikTok's
+   `status_code`/`status_msg`, and the new comment's id when the body carries one (`_publish_comment_id`, over the key names
+   and nesting a TikTok answer could use, accepting only a 16+ digit value). Deliberately **no cookies, no headers, no request
+   body, no reply text**: the record is written to the ledger and the run json, so it has to stay safe to keep.
+   The body is read at drain time, never inside the event handler (a Playwright handler doing I/O is how you deadlock a home).
+3. **`status_code != 0` is a refusal.** The ladder stops at the first answered refusal (another mechanism would be refused the
+   same way), `post_reply` raises `StepFailed` quoting TikTok's own `status_code`/`status_msg`, and `run_live` records it and
+   stops the run. `last_submit["refused"]` keeps the record.
+4. **The evidence is recorded on EVERY path.** `submit_evidence()` builds one line — `submit=<mechanism>; publish_posts=<n>;
+   publish POST <path> HTTP <status> status_code=… status_msg=… comment_id=…` — and it goes into the ledger reason for the
+   **sent** row (`_sent_note`), the **unsure** row (appended to `failure_note`, the path that was empty in live14) and the
+   **refused/failed** one. The run json gains a companion file `<json-out>-live.json` (per-attempt records: comment, author,
+   mechanism, publish_posts, attempt paths, the publish record, what the composer still held) and `main()` prints
+   `live wire:` / `live log:` lines, so the log a CTO redirects carries the same facts.
+5. **Verify by the id the answer returned.** `publish_comment_id()` + `reply_id_in_thread(comment_id, reply_id)`: the page's
+   own reply list for the PARENT, read through the same `commentsV2` listener the reader uses, is asked for that id — an id in
+   TikTok's own list is stronger than our text on screen (our text could still be a draft in the box). The text proof stays as
+   the fallback (no id in the answer, or a thread the page would not hand over), and `False` from a fully-read thread is a
+   failure, never a "probably fine". The crash recovery uses the stored id too (`_id_from_note`, positive evidence only, so it
+   can never mark a sent reply as never-sent).
+6. **Optional driver methods stay optional.** The id proof goes through `call_optional()`: a driver without it (an older fake,
+   a dry run) means "no evidence" and falls back — but a method that IS there and raises is never swallowed.
+
+### Tests (offline, +33: 379 + 84 headless-Chromium offline tests, 515 with `tests/test_desktop_ops.py`)
+
+`TestThePublishAnswer` (14): a non-POST response on the publish path is not an answer (the live14 regression); the record names
+status_code/status_msg/returned id; a refusal under HTTP 200 is marked one; an unreadable body is still a POST seen; the id is
+found in the four shapes an answer could use and never invented (empty/too-short/non-numeric/text); `publish_line` says
+everything and drops what must not be kept; the evidence line with and without an answer; the run-json row.
+`TestTheIdProof` (8): the reply list is asked for the id (and for an id it must refuse); an unreadable thread proves nothing; a
+live run verifies by the id while our text never appears on screen (and the ledger reason carries the id); an id absent from a
+fully-read thread is `unsure`, not sent; a refused publish is `unsure` with TikTok's words; the recovery uses the stored id
+before it matches text, and still falls back when no id was stored.
+`TestTheSubmitIsProvedOnTheWire` (page, headless Chromium, +3): **`sendget`** — the click hits the publish path with GET, the
+ladder ignores it, tries every mechanism and fails closed with `made NO POST` (live14's false positive, as a page); **`sendrefuse`**
+— the POST goes out, TikTok answers 10005, the ladder stops at that mechanism, nothing is retried and the failure and the
+evidence line both carry `status_code=10005 status_msg=rate limited`; **`sendecho`** — an answer that returns a 19-digit comment
+id and a reply list that then holds it, so `publish_comment_id()` reads it out and `reply_id_in_thread()` finds it by id.
+
+### Falsification
+
+The `sendget` test is the iter-6 guard, and it fails on the iter-5 code by construction: iter 5 recorded an answer for any
+response on the publish path regardless of method, which is exactly what `sendget` produces. Confirming that, `sendget` was run
+against the pre-change matcher (`is_publish_url(resp.url)` with the method check removed, restored afterwards from
+`/tmp/bl_comment_reply.py.iter6.bak`, md5 `049b76fa87b1681e45f156f5e8dffcfd` before and after) and
+`test_a_get_on_the_publish_path_is_not_a_submit_and_the_ladder_keeps_going` FAILS there with `DID NOT RAISE StepFailed` — the
+ladder stopped at `dispatch` and `post_reply` returned, which is live14 exactly. Restored byte-identical (md5 above).
+
+### The one live probe to run (unchanged, and still the only thing that posts)
+
+```bash
+bash scripts/hub/org-python.sh tools/bl_comment_reply.py --probe-reply --probe-send-check [--probe-surface account] [--probe-out /tmp/probe.json]
+```
+Read-only: it types the throw-away line only with `--live`, looks for the send control and empties the box; it never clicks it.
+After a real submit (CTO's `--live`), the facts to look for are now in three places: the printed `live wire:` line, the ledger
+reason (`submit=…; publish_posts=…; publish POST … HTTP … status_code=… status_msg=… comment_id=…`) and `<json-out>-live.json`.
+
+### What is NOT proved
+
+- **Whether TikTok accepts a submit.** Nobody has posted for real; this iteration makes the answer visible and un-fakeable, it
+  does not make a reply land.
+- **The reply-list shape for a real thread.** No comment in the first 19 has replies (the live14 parent has 0), so no real
+  reply-list response could be captured: the id extraction is defensive across the names a publish answer could use, and if
+  TikTok's answer nests the id somewhere else the record will say `comment_id` is absent and the text proof is used. The first
+  live run whose publish answers will settle it.
+- **Why nothing landed in live12–live14.** The evidence that was supposed to answer this (the CTO's netlog) does not work; the
+  fix is one line (pump with `page.wait_for_timeout`, not `time.sleep`) and the next run has the record instead.
 
 ## Iteration 5 — the send click that posted nothing (CTO live12/live13, 2026-12-17)
 
