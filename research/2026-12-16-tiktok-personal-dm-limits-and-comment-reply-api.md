@@ -63,3 +63,24 @@ figure exists for outbound-per-conversation, so the ledger keeps that counter as
 safety rail only. The support page for DMs redirects to `tiktok.com/support` from
 outside, so the "one request" rule above is secondhand-but-consistent, not a quote
 we read ourselves.
+
+---
+
+## 3. The messages page, as measured on the live home (CTO probe, 2026-12-17 ~02:45 TH)
+
+First-hand measurement by the CTO on the signed-in BL Browser Home, not a published
+source — recorded here because no doc states it and it decides how the driver must read
+the page:
+
+| What | Measured |
+|---|---|
+| `https://www.tiktok.com/messages` | redirects to `https://www.tiktok.com/business-suite/messages?lang=en` |
+| the chat UI | inside an **iframe**, url starts `https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business...` |
+| querying the top document | 0 conversation rows (the rows are in the frame) |
+| the frame at 12 s | only the header hooks `top-dm-icon`, `inbox-icon`, `search-box` — i.e. still loading |
+| the same page | a **Comments** tab: `social-switch-index-*-/comments`, `video-list-index-*-<video_id>`, `comment-index-*` |
+| typing | per-key `type()` drops Thai marks in TikTok composers; `page.keyboard.insert_text` per line works |
+
+So: an empty conversation list read before the frame finishes is a **load**, never an empty
+inbox, and any comment-reply surface that might exist later on this page is a browser surface
+(`tools/bl_comment_reply.py`), not an API — §1 above still holds.
