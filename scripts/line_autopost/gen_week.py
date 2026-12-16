@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
-"""Dry-run weekly LINE OpenChat post generator (MoonieX VIP + TradeTech, Gob & G voice) via OpenRouter.
+"""Dry-run weekly LINE OpenChat post generator (MoonieX VIP + TradeTech, Gob & G voice).
 
 Nothing is posted and nothing is queued. It writes <out>/week.jsonl, <out>/compare.md and
-<out>/summary.json. Each slot costs one OpenRouter call, a second one when the first reply fails the schema, and one rewrite
+<out>/summary.json. Each slot costs one call, a second one when the first reply fails the schema, and one rewrite
 at most when a finished post trips a rewrite check (a bare "แต่ " opener, a misspelling, a phrase already
 used twice this week or last week, a post too close to the other room's). Every call is priced BEFORE it is
-sent (worst case: UTF-8 bytes of the prompt as tokens, plus max_tokens at the pinned endpoint's own prices)
-and the run stops before --max-usd with "spend cap reached: spent X of N USD" and exit 3.
+sent (worst case: UTF-8 bytes of the prompt as tokens, plus max_tokens at that route's own prices)
+and the run stops before --max-usd with "spend cap reached: spent X of N USD" and exit 3. The cap covers
+both routes of one run together.
+
+Two routes, chosen by --backend (CEO 2026-12-16, Q-20261216-0128-d227 and his chat order of 08:35):
+  gemini (default)  Google direct, POST <GEMINI_CHAT>, key GEMINI_API_KEY, model a bare id, priced from the
+                    table in this file (Google's OpenAI-compatible reply carries tokens, not a cost).
+                    A 402 (an empty prepay, seen live on 2026-12-16), a 429, any 5xx or no answer at all
+                    (a timeout) falls back ONCE per call to the OpenRouter route below, same model.
+  openrouter        the OpenRouter route only, exactly as before this change (pinned provider, prices read
+                    from the endpoint, cost from usage.cost), model author/slug, key OPENROUTER_API_KEY.
 
 Voice examples come from --examples-dir: approved post texts pulled from the Windows posting box by
 scripts/line_autopost/pull_examples.py (the texts stay outside the repo, which is public).
 
 Usage: python3 scripts/line_autopost/gen_week.py --start 2026-12-16 --end 2026-12-21 --rooms VIP,TradeTech
-       --model deepseek/deepseek-v4.1-flash --max-usd 1 --out /opt/MoonieXHQ/Work/<job>/week --dry-run
+       --max-usd 1 --out /opt/MoonieXHQ/Work/<job>/week --dry-run
+       [--backend openrouter --model deepseek/deepseek-v4.1-flash --provider wafer/us]
 
 Stdlib only and no relative imports: a spend card runs this file's bytes from `git show <sha>:<path>`
 with no cwd, so the repo, the skills and queue.db are found by absolute path, never by __file__.
@@ -38,6 +48,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
 OPENROUTER = "https://openrouter.ai/api/v1"
+GEMINI_CHAT = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"  # Google, OpenAI-compatible
 CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 CALENDAR_NEXT_URL = "https://nfs.faireconomy.media/ff_calendar_nextweek.json"
 CALENDAR_FEEDS = {0: CALENDAR_URL, 1: CALENDAR_NEXT_URL}  # weeks ahead of today's Monday-Sunday week -> feed
@@ -46,10 +57,23 @@ QUEUE_DB = Path("/opt/MoonieXHQ/Projects/MoonieX/LineAutomation/queue.db")  # st
 EXAMPLES_DIR = Path("/opt/MoonieXHQ/Work/line-autopost-examples")  # filled by pull_examples.py, never in the repo
 KEY_NAME = "OPENROUTER_API_KEY"
 KEY_PROJECT, KEY_ENV, KEY_PATH = "MoonieX-Option", "prod", "/"
+GEMINI_KEY_NAME = "GEMINI_API_KEY"  # injected by `tools/infisical_setup.py run Agents-Core prod --`, never typed
+GEMINI_KEY_PROJECT, GEMINI_KEY_ENV = "Agents-Core", "prod"
 KEY_RE = re.compile(r"^[!-~]{8,1024}$")
 USER_AGENT = "line-autopost-dryrun/1"
-DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
+BACKEND_GEMINI, BACKEND_OPENROUTER = "gemini", "openrouter"
+ROUTE_GOOGLE, ROUTE_OPENROUTER = "google", "openrouter"  # what a row records as backend_used
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"  # --backend openrouter
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"  # --backend gemini: a bare Google id
+DEFAULT_FALLBACK_MODEL = "google/gemini-3.8-flash"  # --backend gemini: the same model over OpenRouter
+DEFAULT_FALLBACK_PROVIDER = "google-ai-studio"  # ... on the first-party endpoint of that model
 DEFAULT_PROVIDER = "wafer/us"  # $0.05 in / $0.48 out per MTok, structured outputs, the price in the brief
+# USD per 1M tokens, paid tier, read from ai.google.dev/gemini-api/docs/pricing on 2026-12-16:
+# gemini-3.8-flash costs $0.75 in / $3.75 out through 2026-12-31, $1.50 in from 2027-01-01. Google's
+# OpenAI-compatible reply carries no cost field, so the cap can only be enforced from this table.
+PRICE_DATE = "2026-12-16"
+GEMINI_PRICES = {"gemini-3.8-flash": (0.75, 3.75)}
+FALLBACK_HTTP = (402, 429)  # the failures that hand the call to the fallback: these, any 5xx, or no answer
 TH = timezone(timedelta(hours=7))  # Thailand has no DST
 EXIT_BAD, EXIT_CAP, EXIT_KEY = 2, 3, 4
 
@@ -131,11 +155,14 @@ DATE_DIR = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ASSET_NAME = re.compile(r"^(vip|tt)_(\d+)_[a-z0-9]+\.txt$")  # posting-box assets: vip_1_morning.txt, tt_2_prenews.txt
 ASSET_ROOM = {"vip": "VIP", "tt": "TradeTech"}  # vip_xm.txt and tt_xm.txt (ad-hoc XM promos) do not match above
 
-_secret = ""  # the API key once known; every line that leaves the process is passed through redact()
+_secrets: list[str] = []  # every API key once known; every line that leaves the process goes through redact()
 
 
 def redact(s: str) -> str:
-    return s.replace(_secret, "<redacted>") if _secret else s
+    for k in _secrets:
+        if k:
+            s = s.replace(k, "<redacted>")
+    return s
 
 
 def say(msg: str) -> None:
@@ -162,6 +189,21 @@ class ApiError(Exception):
     def __init__(self, status: int, text: str):
         super().__init__(f"HTTP {status}: {text}")
         self.status, self.text = status, text
+
+
+class Fallback(Exception):
+    """Internal, never leaves Run.call: the Google route failed in a way the fallback route can answer for."""
+
+    def __init__(self, status: int, text: str):
+        super().__init__(f"HTTP {status}: {text}")
+        self.status, self.text = status, text
+
+
+def fallback_worthy(status: int) -> bool:
+    """The Google failures CEO named on 2026-12-16: 402 (prepay credits 0, seen live), 429, any 5xx, and a
+    timeout. http_json reports "no answer at all" (a timeout, a dropped connection, a 200 that was not JSON)
+    as status 0, which is the timeout case."""
+    return status == 0 or status in FALLBACK_HTTP or status >= 500
 
 
 # ---------------------------------------------------------------- HTTP (the one place that touches the network)
@@ -528,7 +570,7 @@ def find_core() -> Path:
 
 
 def child_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k != KEY_NAME}
+    return {k: v for k, v in os.environ.items() if k not in (KEY_NAME, GEMINI_KEY_NAME)}
 
 
 def git_show(core: Path, rel: str) -> str | None:
@@ -700,6 +742,22 @@ class Endpoint:
     modalities: list[str]
 
 
+def strict_format() -> dict:
+    """The response_format that asks for POST_SCHEMA: what OpenRouter calls structured outputs, and what
+    Google's OpenAI-compatible endpoint calls a JSON schema response."""
+    return {"type": "json_schema", "json_schema": {"name": "line_post", "strict": True, "schema": wire_schema()}}
+
+
+def gemini_endpoint(model: str) -> Endpoint:
+    """The Google route of --backend gemini, priced from GEMINI_PRICES: Google's OpenAI-compatible reply has
+    no cost field, so without a price the cap could not be enforced and the run must not start."""
+    if model not in GEMINI_PRICES:
+        raise SetupError(f"no price for Gemini model {model!r} in the table (read {PRICE_DATE} from "
+                         f"ai.google.dev/gemini-api/docs/pricing); known models: {', '.join(sorted(GEMINI_PRICES))}")
+    pin, pout = GEMINI_PRICES[model]
+    return Endpoint("google-ai-studio", pin / 1e6, pout / 1e6, strict_format(), False, ["text"])
+
+
 def resolve_endpoint(model: str, wanted: str) -> Endpoint:
     if not re.fullmatch(r"[a-z0-9._-]+/[a-z0-9._:-]+", model):
         raise SetupError(f"model id {model!r} does not look like author/slug")
@@ -723,7 +781,7 @@ def resolve_endpoint(model: str, wanted: str) -> Endpoint:
         raise SetupError(f"endpoint {wanted} has no usable prices") from None
     rf = None
     if "structured_outputs" in sp:
-        rf = {"type": "json_schema", "json_schema": {"name": "line_post", "strict": True, "schema": wire_schema()}}
+        rf = strict_format()
     elif "response_format" in sp:
         rf = {"type": "json_object"}
     mods = ((data.get("architecture") or {}).get("input_modalities")) or []
@@ -750,6 +808,30 @@ def fetch_key() -> str | None:
         print(f"no key: {KEY_NAME} is empty or not one line of printable ASCII", file=sys.stderr)
         return None
     return key
+
+
+def env_key(name: str, project: str, env: str) -> str | None:
+    """A key the environment must carry (the spend card injects GEMINI_API_KEY). It is never looked up in
+    another Infisical project than the one this tool owns, so a run cannot quietly bill someone else's key."""
+    key = os.environ.get(name, "").strip()
+    if KEY_RE.fullmatch(key):
+        return key
+    print(f"no key: {name} is empty or not one line of printable ASCII; run this under "
+          f"`tools/infisical_setup.py run {project} {env} -- <command>`, which injects it", file=sys.stderr)
+    return None
+
+
+def fetch_keys(backend: str) -> list[str] | None:
+    """(primary key[, fallback key]) or None when a key is missing: the Google route needs GEMINI_API_KEY and,
+    for its fallback, OPENROUTER_API_KEY; the OpenRouter route needs the latter alone."""
+    if backend != BACKEND_GEMINI:
+        key = fetch_key()
+        return [key] if key else None
+    google = env_key(GEMINI_KEY_NAME, GEMINI_KEY_PROJECT, GEMINI_KEY_ENV)
+    if not google:
+        return None
+    key = fetch_key()
+    return [google, key] if key else None
 
 
 # ---------------------------------------------------------------- prompts
@@ -838,6 +920,19 @@ def build_user(slot: Slot, other: list[str] | None, earlier: list[str]) -> str:
 # ---------------------------------------------------------------- the run
 
 @dataclass
+class Target:
+    """One route a call can go to: the URL, the model, the key, and the Endpoint that prices and shapes it."""
+    name: str
+    model: str
+    key: str
+    ep: Endpoint
+
+    @property
+    def url(self) -> str:
+        return GEMINI_CHAT if self.name == ROUTE_GOOGLE else f"{OPENROUTER}/chat/completions"
+
+
+@dataclass
 class Run:
     key: str
     model: str
@@ -847,25 +942,61 @@ class Run:
     spent: float = 0.0
     calls: int = 0
     use_reasoning_off: bool = True
+    route: str = ROUTE_OPENROUTER  # ROUTE_GOOGLE for --backend gemini: what the next call is tried on
+    fallback: Target | None = None  # --backend gemini: the route one Google failure hands the call to
+    route_calls: dict[str, int] = field(default_factory=dict)  # answered calls per route, for the summary
+    fallbacks: int = 0
+
+    @property
+    def primary(self) -> Target:
+        return Target(self.route, self.model, self.key, self.ep)
+
+    def target(self, name: str | None) -> Target:
+        """The route a reply came from (a reply that carries no route came from the primary one)."""
+        return self.fallback if self.fallback is not None and name == self.fallback.name else self.primary
 
     def reserve(self, messages: list[dict]) -> float:
-        """Upper bound of one call: a byte-level tokenizer never gives more tokens than UTF-8 bytes."""
-        n_in = sum(len(m["content"].encode("utf-8")) + 64 for m in messages)
-        return n_in * self.ep.price_in + MAX_TOKENS * self.ep.price_out
+        """Upper bound of one call on the primary route: a byte-level tokenizer never gives more tokens than
+        UTF-8 bytes."""
+        return self._reserve(messages, self.primary)
 
-    def body(self, messages: list[dict]) -> dict:
-        b = {"model": self.model, "messages": messages, "max_tokens": MAX_TOKENS, "temperature": TEMPERATURE,
-             "usage": {"include": True}, "provider": {"order": [self.ep.tag], "allow_fallbacks": False}}
-        if self.ep.response_format:
-            b["response_format"] = self.ep.response_format
-        if self.ep.reasoning and self.use_reasoning_off:
+    def _reserve(self, messages: list[dict], t: Target) -> float:
+        n_in = sum(len(m["content"].encode("utf-8")) + 64 for m in messages)
+        return n_in * t.ep.price_in + MAX_TOKENS * t.ep.price_out
+
+    def body(self, messages: list[dict], t: Target | None = None) -> dict:
+        t = self.primary if t is None else t
+        if t.name == ROUTE_GOOGLE:
+            b = {"model": t.model, "messages": messages, "max_tokens": MAX_TOKENS, "temperature": TEMPERATURE}
+            if t.ep.response_format:
+                b["response_format"] = t.ep.response_format
+            return b
+        b = {"model": t.model, "messages": messages, "max_tokens": MAX_TOKENS, "temperature": TEMPERATURE,
+             "usage": {"include": True}, "provider": {"order": [t.ep.tag], "allow_fallbacks": False}}
+        if t.ep.response_format:
+            b["response_format"] = t.ep.response_format
+        if t.ep.reasoning and self.use_reasoning_off:
             b["reasoning"] = {"enabled": False}
         return b
 
     def call(self, messages: list[dict]) -> dict:
         """One admitted call. Raises CapReached before sending, FatalApi to stop the run, ApiError when the
-        provider kept failing (the slot is a transport error, not malformed)."""
-        reserve = self.reserve(messages)
+        provider kept failing (the slot is a transport error, not malformed). On --backend gemini the primary
+        route is Google: a 402, a 429, a 5xx or no answer falls back to the OpenRouter route once, and that
+        second call is charged to the same cap."""
+        t = self.primary
+        if self.fallback is None:
+            return self._send(messages, t, self.reserve(messages))
+        try:
+            return self._send(messages, t, self.reserve(messages))
+        except Fallback as e:
+            say(f"fallback: {t.name} {e.status or 'timeout'} -> {self.fallback.name}")
+            self.fallbacks += 1
+            resp = self._send(messages, self.fallback, self._reserve(messages, self.fallback))
+            resp["_fallback"] = True
+            return resp
+
+    def _send(self, messages: list[dict], t: Target, reserve: float) -> dict:
         if self.spent + reserve > self.cap:
             raise CapReached()
         last: ApiError | None = None
@@ -873,9 +1004,11 @@ class Run:
             if attempt:
                 time.sleep(TRANSPORT_SLEEPS[attempt - 1])
             try:
-                resp = http_json(f"{OPENROUTER}/chat/completions", self.body(messages), key=self.key)
+                resp = http_json(t.url, self.body(messages, t), key=t.key)
             except ApiError as e:
-                if e.status == 400 and "reasoning" in e.text.lower() and self.use_reasoning_off and self.ep.reasoning:
+                if t.name == ROUTE_GOOGLE and fallback_worthy(e.status):
+                    raise Fallback(e.status, e.text) from None
+                if e.status == 400 and "reasoning" in e.text.lower() and self.use_reasoning_off and t.ep.reasoning:
                     self.use_reasoning_off = False  # the endpoint refuses the switch: ask without it, once
                     continue
                 if e.status in (401, 402, 403) or (400 <= e.status < 500 and e.status != 429):
@@ -883,9 +1016,12 @@ class Run:
                 last = e
                 continue
             self.calls += 1
+            self.route_calls[t.name] = self.route_calls.get(t.name, 0) + 1
             err = resp.get("error") if isinstance(resp, dict) else None
             if isinstance(err, dict) and "choices" not in resp:
                 code = err.get("code")
+                if t.name == ROUTE_GOOGLE and isinstance(code, int) and fallback_worthy(code):
+                    raise Fallback(code, str(err.get("message", ""))[:300]) from None
                 if code in (401, 402, 403):
                     raise FatalApi(code, str(err.get("message", ""))[:300])
                 last = ApiError(code if isinstance(code, int) else 0, str(err.get("message", ""))[:300])
@@ -894,6 +1030,7 @@ class Run:
                 last = ApiError(0, "reply is not a JSON object")
                 continue
             resp["_reserve"] = reserve
+            resp["_route"] = t.name
             return resp
         raise last or ApiError(0, "no reply")
 
@@ -904,7 +1041,8 @@ class Run:
             return float(c)
         pt, ct = u.get("prompt_tokens"), u.get("completion_tokens")
         if isinstance(pt, int) and isinstance(ct, int):
-            return pt * self.ep.price_in + ct * self.ep.price_out
+            ep = self.target(resp.get("_route")).ep  # the Google reply has no cost: price it at that route's rate
+            return pt * ep.price_in + ct * ep.price_out
         return float(resp["_reserve"])  # no usage at all: charge the worst case
 
 
@@ -955,6 +1093,14 @@ def parse_reply(resp: dict, ids: set[str], kind: str) -> tuple[dict | None, list
     return (None if errs else obj), errs, text
 
 
+def record_route(row: dict, resp: dict) -> None:
+    """Which route answered this call, and whether it took a fallback to get there (CEO 2026-12-16 08:35:
+    every fallback is logged and every row says which route ran)."""
+    row["backend_used"] = resp.get("_route") or row["backend"]
+    if resp.get("_fallback"):
+        row["fallbacks"] += 1
+
+
 def fill_row(row: dict, obj: dict, checker: Path | None) -> None:
     row["bubbles"] = [b.strip() for b in obj["bubbles"]]
     row["topic"], row["event_ids"] = obj["topic"].strip(), list(obj["event_ids"])
@@ -998,7 +1144,8 @@ def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[s
            "needs_image": slot.kind == "prenews",
            "image_note": "ForexFactory red-folder crop, red rows only" if slot.kind == "prenews" else None,
            "attempts": 0, "first_attempt_valid": None, "errors": [], "flags": [], "gate": {"ran": False},
-           "cost_usd": 0.0, "model": run.model, "provider": run.ep.tag}
+           "cost_usd": 0.0, "model": run.model, "provider": run.ep.tag, "backend": run.route,
+           "backend_used": None, "fallbacks": 0}
     base = [{"role": "system", "content": run.system}, {"role": "user", "content": build_user(slot, other, earlier)}]
     messages = list(base)
     for attempt in range(1, SCHEMA_ATTEMPTS + 1):
@@ -1011,6 +1158,7 @@ def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[s
             row["status"], row["errors"] = "transport_error", [redact(str(e))[:300]]
             return row
         row["attempts"] = attempt
+        record_route(row, resp)
         cost = run.cost_of(resp)
         run.spent += cost
         row["cost_usd"] = round(row["cost_usd"] + cost, 8)
@@ -1042,6 +1190,7 @@ def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[s
         except (CapReached, FatalApi, ApiError) as e:  # the first post is valid: keep it, the next slot meets the same wall
             row["rewrite"]["result"] = f"kept_first: {type(e).__name__}"
         else:
+            record_route(row, resp)
             cost = run.cost_of(resp)
             run.spent += cost
             row["cost_usd"] = round(row["cost_usd"] + cost, 8)
@@ -1138,11 +1287,15 @@ def write_compare(path: Path, rows: list[dict], queue: list[dict], summary: dict
             gen += cell(f"\n[rejected: {', '.join(r['flags']) or 'check-post-text.sh exit ' + str(r['gate'].get('exit'))}]")
         rl = (cell(f"[#{real['id']} {real['status']} {real['when']:%H:%M}]\n{real['message']}") if real
               else "no real queued or posted post for this room within 3 h of this slot")
-        body += [f"### {r['room']} {r['kind']} {planned:%H:%M} ({r['slot_id']}) {r['status']}", "",
+        # which route wrote this one, shown only when it is not the run's own route (a fallback)
+        via = f" [{r['backend_used']}]" if r.get("backend_used") and r["backend_used"] != summary["route"] else ""
+        body += [f"### {r['room']} {r['kind']} {planned:%H:%M} ({r['slot_id']}) {r['status']}{via}", "",
                  "| Generated (this run) | Real (LineAutomation queue.db) |", "|---|---|", f"| {gen} | {rl} |", ""]
     rng = f"{min(q['when'] for q in queue):%Y-%m-%d} to {max(q['when'] for q in queue):%Y-%m-%d}" if queue else "empty"
+    fb = (f"; fallback {summary['fallback_model']} pinned to {summary['fallback_provider']}"
+          f" ({summary['routing']['fallbacks']} calls fell back)") if summary.get("fallback_model") else ""
     head = [f"# LINE autopost dry run {summary['start']} to {summary['end']}", "",
-            f"- model {summary['model']} pinned to {summary['provider']}; spent ${summary['spent_usd']:.4f} of cap ${summary['cap_usd']:g}",
+            f"- model {summary['model']} pinned to {summary['provider']}{fb}; spent ${summary['spent_usd']:.4f} of cap ${summary['cap_usd']:g}",
             "- slots: " + ", ".join(f"{v} {k}" for k, v in sorted(summary["status_counts"].items())),
             f"- malformed rate: first reply {summary['rates']['first_try_malformed']}/{summary['rates']['first_try_answered']}, "
             f"after the retry {summary['rates']['final_malformed']}/{summary['rates']['final_answered']}",
@@ -1165,8 +1318,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--start", required=True, type=date.fromisoformat, help="first day, YYYY-MM-DD (Bangkok)")
     ap.add_argument("--end", required=True, type=date.fromisoformat, help="last day, YYYY-MM-DD (Bangkok)")
     ap.add_argument("--rooms", default="VIP,TradeTech", help="comma list of VIP, TradeTech")
-    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--backend", choices=(BACKEND_GEMINI, BACKEND_OPENROUTER), default=BACKEND_GEMINI,
+                    help=f"{BACKEND_GEMINI} (default): Google direct, falling back to OpenRouter once per call "
+                         f"when Google answers 402, 429, 5xx or nothing (a timeout). {BACKEND_OPENROUTER}: the "
+                         f"OpenRouter route alone, unchanged")
+    ap.add_argument("--model", help=f"{BACKEND_GEMINI}: a bare Google model id (default {DEFAULT_GEMINI_MODEL}); "
+                                    f"{BACKEND_OPENROUTER}: an author/slug OpenRouter id (default {DEFAULT_MODEL})")
     ap.add_argument("--provider", default=DEFAULT_PROVIDER, help="OpenRouter endpoint tag to pin, e.g. wafer/us")
+    ap.add_argument("--fallback-model", default=DEFAULT_FALLBACK_MODEL,
+                    help=f"--backend {BACKEND_GEMINI}: the OpenRouter id the fallback sends (same model, "
+                         f"default {DEFAULT_FALLBACK_MODEL})")
+    ap.add_argument("--fallback-provider", default=DEFAULT_FALLBACK_PROVIDER,
+                    help=f"--backend {BACKEND_GEMINI}: the OpenRouter endpoint tag the fallback pins "
+                         f"(default {DEFAULT_FALLBACK_PROVIDER})")
     ap.add_argument("--max-usd", required=True, type=cap_number, help="never spend more than this, in USD")
     ap.add_argument("--out", required=True, help="output directory (must not hold a week.jsonl yet)")
     ap.add_argument("--dry-run", action="store_true", help="required: this tool never posts or queues anything")
@@ -1181,7 +1345,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global _secret
+    global _secrets
     raw = list(sys.argv[1:] if argv is None else argv)
     ap = build_parser()
     a = ap.parse_args(raw)
@@ -1189,6 +1353,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--max-usd must occur exactly once")
     if not a.dry_run:
         ap.error("--dry-run is required: this tool never posts or queues anything")
+    if not a.model:  # the default model belongs to the backend: a bare Google id, or an OpenRouter author/slug
+        a.model = DEFAULT_GEMINI_MODEL if a.backend == BACKEND_GEMINI else DEFAULT_MODEL
     if a.end < a.start or (a.end - a.start).days > 13:
         ap.error("--end must be on or after --start, and at most 14 days later")
     names = [x.strip() for x in a.rooms.split(",") if x.strip()]
@@ -1209,7 +1375,11 @@ def main(argv: list[str] | None = None) -> int:
             check_coverage(days, events, feeds)
         else:
             events, bad, feeds = load_calendar(days, today_th())
-        ep = resolve_endpoint(a.model, a.provider)
+        if a.backend == BACKEND_GEMINI:
+            ep = gemini_endpoint(a.model)  # the Google route carries no provider pin and no endpoint read
+            fep = resolve_endpoint(a.fallback_model, a.fallback_provider)  # OpenRouter prices for the fallback
+        else:
+            ep, fep = resolve_endpoint(a.model, a.provider), None
         voice, sources = load_voice(core)
     except (SetupError, OSError, ValueError) as e:
         print(f"setup failed: {e}", file=sys.stderr)
@@ -1221,6 +1391,10 @@ def main(argv: list[str] | None = None) -> int:
     history = last_week_posts(dir_posts, a.start)
     system = build_system(voice, examples)
     say(f"calendar: {len(events)} events ({bad} unreadable rows skipped), Bangkok time, from {', '.join(feeds)}")
+    if fep is not None:
+        say(f"backend: {a.backend} -> {GEMINI_CHAT} with {GEMINI_KEY_NAME}, prices read {PRICE_DATE}; a "
+            f"{'/'.join(str(s) for s in FALLBACK_HTTP)}, a 5xx or no answer falls back once per call to "
+            f"{a.fallback_model} pinned to {fep.tag} with {KEY_NAME}")
     say(f"endpoint: {a.model} pinned to {ep.tag}, ${ep.price_in * 1e6:g} in / ${ep.price_out * 1e6:g} out per MTok, "
         f"response_format={ep.response_format['type'] if ep.response_format else 'none'}, input {','.join(ep.modalities)}")
     say(f"voice: " + ", ".join(f"{s['skill']}={s['source']}" for s in sources) + f"; system prompt {len(system)} chars")
@@ -1233,7 +1407,8 @@ def main(argv: list[str] | None = None) -> int:
     for n in notes:
         say("note: " + n)
     say(f"plan: {len(slots)} slots " + ", ".join(f"{k} {sum(1 for s in slots if s.kind == k)}" for k in ("daily", "weekend", "prenews")))
-    probe = Run("", a.model, ep, a.max_usd, system)
+    route = ROUTE_GOOGLE if a.backend == BACKEND_GEMINI else ROUTE_OPENROUTER
+    probe = Run("", a.model, ep, a.max_usd, system, route=route)
     worst = sum(probe.reserve([{"role": "system", "content": system}, {"role": "user", "content": build_user(s, ["x" * 400], ["x" * 600])
                                                                        + "x" * 900}])
                 for s in slots) * (SCHEMA_ATTEMPTS + 1)  # both schema attempts, plus the one rewrite
@@ -1242,12 +1417,13 @@ def main(argv: list[str] | None = None) -> int:
         for s in slots:
             say(f"  {s.slot_id} {s.at:%a %H:%M} events={len(s.events)}")
         return 0
-    key = fetch_key()
-    if not key:
+    keys = fetch_keys(a.backend)
+    if not keys:
         return EXIT_KEY
-    _secret = key
+    _secrets = keys
+    fallback = Target(ROUTE_OPENROUTER, a.fallback_model, keys[1], fep) if fep is not None else None
     out.mkdir(parents=True, exist_ok=True)
-    run = Run(key, a.model, ep, a.max_usd, system)
+    run = Run(keys[0], a.model, ep, a.max_usd, system, route=route, fallback=fallback)
     rows: list[dict] = []
     paired: dict[tuple, dict[str, list[str]]] = {}  # slot.pair_key -> room -> bubbles already written
     exit_code, fails_in_a_row, abort = 0, 0, ""
@@ -1266,7 +1442,7 @@ def main(argv: list[str] | None = None) -> int:
                 exit_code = EXIT_CAP
                 break
             except FatalApi as e:
-                abort = redact(f"OpenRouter refused the call and every later call would be refused too: {e}")
+                abort = redact(f"the provider refused the call and every later call would be refused too: {e}")
                 exit_code = EXIT_KEY if e.status in (401, 402, 403) else EXIT_BAD
                 break
             finish_row(row, rows)
@@ -1288,12 +1464,20 @@ def main(argv: list[str] | None = None) -> int:
                              "status": "skipped_cap" if exit_code == EXIT_CAP else "skipped_abort", "bubbles": None,
                              "topic": None, "event_ids": [], "attempts": 0, "first_attempt_valid": None,
                              "errors": [abort] if abort else [], "flags": [], "gate": {"ran": False}, "cost_usd": 0.0,
-                             "model": a.model, "provider": ep.tag})
+                             "model": a.model, "provider": ep.tag, "backend": route, "backend_used": None,
+                             "fallbacks": 0})
     counts: dict[str, int] = {}
+    used: dict[str, int] = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
+        if r["backend_used"]:
+            used[r["backend_used"]] = used.get(r["backend_used"], 0) + 1
     summary = {"start": a.start.isoformat(), "end": a.end.isoformat(), "rooms": rooms, "model": a.model,
-               "provider": ep.tag, "response_format": ep.response_format["type"] if ep.response_format else None,
+               "provider": ep.tag, "backend": a.backend, "route": route,
+               "fallback_model": a.fallback_model if fep is not None else None,
+               "fallback_provider": fep.tag if fep is not None else None,
+               "routing": {"calls_by_route": run.route_calls, "fallbacks": run.fallbacks, "rows_by_backend_used": used},
+               "response_format": ep.response_format["type"] if ep.response_format else None,
                "input_modalities": ep.modalities, "cap_usd": a.max_usd, "spent_usd": round(run.spent, 6), "calls": run.calls,
                "slots": len(slots), "status_counts": counts, "rates": malformed_rates(rows),
                "gate_rejected": sum(1 for r in rows if r["status"] == "rejected"), "voice_sources": sources,
