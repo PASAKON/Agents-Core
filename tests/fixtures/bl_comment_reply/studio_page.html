@@ -6,7 +6,14 @@
      truncated text span, heart button, Reply / Delete containers, clip cover, more-menu button) and the BEHAVIOUR
      (the list asks the server for the next 20 when its last cell scrolls into view; a "View N replies"
      control asks for the replies). Every name, text and id in it is made up by the test. __VARIANT__ is
-     replaced by the test: ok | renamed | legacy | silent | noisy | noeditor | nosend | prefilled.
+     replaced by the test: ok | renamed | legacy | silent | noisy | noeditor | nosend | prefilled | drift | slow |
+     lostfirst | virtual.
+
+     Four more variants model what the REAL list did on 2026-12-16 (task-b6a79000 iter 3, contabo:9282): the list is
+     VIRTUALISED, so opening the reply editor makes it re-render and a row's POSITION moves although the editor
+     sits in the right row (`drift`: two rows leave the DOM when an editor opens); an editor may take a moment to
+     render (`slow`); the first Reply click may do nothing (`lostfirst`); and only a window of the rows is in the DOM
+     until the list is scrolled (`virtual`).
 
      The REPLY act mirrors the real page, which was probed live on 2026-12-16 (task-b6a79000, contabo:9282):
      clicking the row's Reply cell TOGGLES an inline editor open/closed; the editor is
@@ -16,7 +23,7 @@
 <div id="list"></div>
 <script>
 const V = "__VARIANT__";
-window.__clicked = []; window.__posted = []; window.__deleted = false;
+window.__clicked = []; window.__posted = []; window.__postedFor = []; window.__deleted = false;
 const rename = (n) => (V === "renamed" || V === "legacy") ? n.replace(/^components_/, "c2_").replace(/^VideoCover_/, "vc2_") : n;
 function el(tag, tt, attrs, text) {
   const e = document.createElement(tag);
@@ -29,7 +36,7 @@ function add(parent, ...kids) { kids.forEach(k => parent.appendChild(k)); return
 function click(e, name, fn) { e.addEventListener("click", () => { window.__clicked.push(name); if (fn) fn(); }); return e; }
 
 /* The inline reply editor, shaped like the real one (2026-12-16 probe). Returns {root, box, close}. */
-function buildEditor(col, V) {
+function buildEditor(col, V, cid) {
   const root = el("div", "components_CommentInputEditor_FlexRow");
   add(root, el("div", "components_CommentInputEditor_Absolute"));
   const line = add(el("div", null, {class: "css-1kmi3rx"}));
@@ -44,6 +51,7 @@ function buildEditor(col, V) {
   send.addEventListener("click", () => {
     window.__clicked.push("post");
     window.__posted.push(box.value);
+    window.__postedFor.push(cid);
     close();
   });
   const showSend = () => {
@@ -85,10 +93,21 @@ function row(c) {
     add(el("span", "components_MessageCell_TUXText"), el("div", "components_MessageCell_FlexRow"))), "like");
   const nested = el("div", "components_CommentCell_FlexColumn");
   let editor = null;
+  let replyClicks = 0;
   const reply = click(add(el("div", "components_MessageCell_Container"), el("span", "components_MessageCell_TUXText", {}, "Reply")), "reply", () => {
+    replyClicks += 1;
     if (V === "noeditor") return;                     // the click opens nothing at all (a stale trigger)
+    if (V === "lostfirst" && replyClicks === 1) return;      // the first click is swallowed; the second one works
     if (editor) { editor.close(); editor = null; return; }   // REAL BEHAVIOUR: Reply is a TOGGLE
-    editor = buildEditor(col, V);
+    const open = () => {
+      editor = buildEditor(col, V, c.commentId);
+      if (V === "drift") {                            // the virtualised list re-renders: two earlier rows leave the DOM
+        const gone = [...list.querySelectorAll(":scope > div")].filter(x => x !== cell).slice(0, 2);
+        gone.forEach(x => x.remove());
+        window.__drifted = (window.__drifted || 0) + gone.length;
+      }
+    };
+    if (V === "slow") setTimeout(open, 150); else open();   // a build whose editor renders a moment late
   });
   const del = click(add(el("div", "components_MessageCell_Container"), el("span", "components_MessageCell_TUXText", {}, "Delete")), "delete",
     () => { window.__deleted = true; });
@@ -118,13 +137,16 @@ function row(c) {
   add(msgCol, top);
   if (V === "prefilled" && !prefilled_done) {            // ONE editor already open, holding a leftover draft
     prefilled_done = true;
-    editor = buildEditor(col, V);
+    editor = buildEditor(col, V, c.commentId);
   }
   return add(cell, msgCol, nested);
 }
 
 const list = document.getElementById("list");
 let cursor = 0, loading = false, hasMore = true;
+const pending = [];                   // `virtual`: rows the list has loaded but not drawn yet
+const flush = () => { while (pending.length) list.appendChild(row(pending.shift())); observeLast(); };
+list.addEventListener("scroll", flush); window.addEventListener("wheel", flush);
 const io = new IntersectionObserver((es) => { if (es.some(e => e.isIntersecting)) load(); }, {root: list});
 function observeLast() {
   io.disconnect();
@@ -136,7 +158,9 @@ async function load() {
   loading = true;
   const r = await fetch("/tiktokstudio/api/web/commentsV2?aid=1&cursor=" + cursor + "&X-Bogus=FIXTUREONLY&msToken=FIXTUREONLY");
   const j = await r.json();
-  j.comments.forEach(c => list.appendChild(row(c)));
+  j.comments.forEach(c => {
+    if (V === "virtual" && list.children.length >= 5) pending.push(c); else list.appendChild(row(c));
+  });
   cursor = j.cursor; hasMore = j.hasMore; loading = false;
   observeLast();
 }

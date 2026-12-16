@@ -356,6 +356,142 @@ class TestDeleteOnARealDom:
         assert page.evaluate("window.__clicked") == []
 
 
+class TestPagingSurvivesAnUnstableRow:
+    def test_a_row_that_never_settles_does_not_crash_the_read(self, make, monkeypatch):
+        """Seen live on 2026-12-16 (1 run in 9): scroll_into_view_if_needed timed out on "waiting for element to be
+        stable" and the whole read died with a bare TimeoutError. The read now falls back to the wheel nudge."""
+        d, _srv, _page = make()
+        calls = []
+
+        def never_stable(self, **kw):
+            calls.append(kw)
+            raise pw_api.TimeoutError("Locator.scroll_into_view_if_needed: waiting for element to be stable")
+
+        monkeypatch.setattr(pw_api.Locator, "scroll_into_view_if_needed", never_stable)
+        got = d.list_comments(max_pages=3, want=lambda c: False)
+        assert calls and len(got) >= PAGE_SIZE
+
+
+class TestTheEditorOpensWhateverTheListDoes:
+    """CTO iter 3 (2026-12-16): the live run stopped at "open the reply composer: nothing on the page matched
+    SEL['composer']" although nothing was wrong with the selectors. Measured on the real page in a tab of our own: the
+    comment list is VIRTUALISED, so opening the editor re-renders it and the row's index moves (9 -> 8, rows rendered
+    12 -> 17) while the editor sits in the right row; the old code looked in `rows.nth(9)`, a different row.
+    The fake page models that (`drift`), a late editor (`slow`), a swallowed first click (`lostfirst`) and a list
+    that draws only a window of its rows (`virtual`)."""
+
+    ROW = 'div[data-tt="components_CommentCell_FlexColumn"]:has(> div[data-tt="components_MessageCell_FlexColumn"])'
+
+    def test_the_editor_is_found_in_its_own_row_after_the_list_re_rendered_under_us(self, make):
+        d, _srv, page = make("drift")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c05", "synthetic reply text")
+        assert page.evaluate("window.__drifted") == 2                     # the list really did re-render under us
+        assert page.evaluate("window.__postedFor") == ["c05"]             # the text went to c05's editor, no other
+        assert page.evaluate("window.__posted") == ["synthetic reply text"]
+        assert page.evaluate("window.__clicked") == ["reply", "post"]     # one Reply click, one send click
+        assert page.evaluate("window.__deleted") is False
+
+    def test_the_old_positional_lookup_would_have_missed_it(self, make):
+        """The measured failure, kept as a test of the fake page itself: after the re-render the index the row had
+        before the click points at another row, which holds no textarea."""
+        d, _srv, page = make("drift")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        c = d._known["c05"]
+        i = d._row_index(c)
+        d._click(d._element(m.pick(d._own(d._row_for(c)), "reply_trigger").first), "reply")
+        page.wait_for_function("document.querySelectorAll('textarea').length === 1")
+        assert d._row_index(c) == i - 2                                    # the row moved
+        positional = m.pick(page, "row").nth(i)
+        assert positional.locator("textarea").count() == 0                 # what the old code looked at
+        assert d._composer_of(c) is not None                               # what the new code finds
+
+    def test_a_slow_editor_is_waited_for_not_clicked_again(self, make):
+        d, _srv, page = make("slow")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c03", "synthetic reply text")
+        assert page.evaluate("window.__clicked") == ["reply", "post"]     # a second Reply click would have closed it
+        assert page.evaluate("window.__postedFor") == ["c03"]
+
+    def test_a_swallowed_first_click_is_followed_by_exactly_one_more(self, make):
+        d, _srv, page = make("lostfirst")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c03", "synthetic reply text")
+        assert page.evaluate("window.__clicked") == ["reply", "reply", "post"]
+        assert page.evaluate("window.__posted") == ["synthetic reply text"]
+        assert page.evaluate("window.__deleted") is False
+
+    def test_an_editor_that_never_opens_gets_two_clicks_and_a_census_in_the_error(self, make):
+        d, _srv, page = make("noeditor")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed) as exc:
+            d.post_reply("c03", "synthetic reply text")
+        msg = str(exc.value)
+        assert page.evaluate("window.__clicked") == ["reply", "reply"]
+        assert msg.startswith("open the reply composer") and "after 2 Reply click(s)" in msg
+        assert "textareas on the page: 0" in msg and "row found: True" in msg
+
+    def test_an_editor_open_in_another_row_is_left_alone_and_our_own_is_opened(self, make):
+        d, _srv, page = make("prefilled")                                  # c00's editor is open with a draft in it
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c05", "synthetic reply text")
+        assert page.evaluate("window.__postedFor") == ["c05"]
+        assert page.evaluate("window.__clicked").count("reply") == 1
+        assert page.locator("textarea").count() == 1                       # c05's editor closed itself on send
+        assert page.locator("textarea").input_value() == "leftover draft"  # c00's draft was never touched
+
+    def test_the_composer_is_looked_for_again_just_before_the_second_click(self, make):
+        """A late editor must not be clicked shut: the second Reply click happens only if a fresh look, taken after
+        the first wait ran out, still finds no composer (Reply is a toggle)."""
+        d, _srv, page = make("noeditor")                                   # the page itself never opens one
+        d.list_comments(max_pages=1, want=lambda c: False)
+        state = {"waited": False}
+        real_until = d._until
+
+        def until(fn, ms):
+            out = real_until(fn, ms)
+            state["waited"] = True                                         # the first wait has now run out
+            return out
+
+        d._until = until
+        d._composer_of = lambda c: "LATE-BOX" if state["waited"] else None  # ...and the editor shows up right then
+        assert d._open_reply_editor(d._known["c03"]) == "LATE-BOX"
+        assert page.evaluate("window.__clicked") == ["reply"]              # one click only: no second one to close it
+
+    def test_a_composer_in_another_row_is_not_this_comments_composer(self, make):
+        d, _srv, page = make("prefilled")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        theirs = d._composer_of(d._known["c00"])
+        assert theirs is not None and d._owns(theirs, d._known["c00"])
+        assert not d._owns(theirs, d._known["c05"])
+        assert d._composer_of(d._known["c05"]) is None                     # c05 has no editor: c00's is not offered
+
+    def test_a_row_the_list_has_not_drawn_is_scrolled_into_the_dom_then_replied_to(self, make):
+        d, _srv, page = make("virtual")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        assert page.locator(self.ROW).count() == 5                         # only a window of the 7 loaded rows is drawn
+        assert d._row_for(d._known["c06"]) is None
+        d.post_reply("c06", "synthetic reply text")
+        assert page.evaluate("window.__postedFor") == ["c06"]
+
+    def test_a_comment_that_is_nowhere_on_the_page_is_a_refusal_not_a_guess(self, make, monkeypatch):
+        monkeypatch.setattr(m, "FIND_ROW_SCROLL_STEPS", 2)
+        d, _srv, page = make("virtual")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        ghost = m.Comment(**{**d._known["c06"].__dict__, "comment_id": "ghost", "author": "nobody_here"})
+        d._known["ghost"] = ghost
+        assert d._find_row(ghost) is None
+        with pytest.raises(RuntimeError, match="refusing to reply"):
+            d.post_reply("ghost", "synthetic reply text")
+        assert page.evaluate("window.__clicked") == [] and page.evaluate("window.__posted") == []
+
+    def test_the_heart_is_one_element_proved_to_be_the_comments_own(self, make):
+        d, _srv, page = make("drift")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        h = d._heart("c05")
+        assert h is not None and d._owns(h, d._known["c05"]) and not d._owns(h, d._known["c04"])
+
+
 class TestTheReplyActOnTheRealShape:
     """The reply act against the shape proved on the REAL page on 2026-12-16 (task-b6a79000, contabo:9282):
     the Reply cell TOGGLES an inline editor; the composer is a plain textarea[placeholder="Reply to comment"];
@@ -413,7 +549,8 @@ class TestTheReplyActOnTheRealShape:
         d.list_comments(max_pages=1, want=lambda c: False)
         with pytest.raises(m.StepFailed, match="open the reply composer"):
             d.post_reply("c01", "synthetic reply text")
-        assert page.evaluate("window.__clicked") == ["reply"]              # nothing was typed, nothing was sent
+        assert page.evaluate("window.__clicked") == ["reply", "reply"]     # once, and once more; then it fails
+        assert page.evaluate("window.__posted") == []                      # nothing was typed, nothing was sent
 
     def test_a_send_control_that_never_appears_names_the_send_step(self, make):
         d, _srv, page = make("nosend")

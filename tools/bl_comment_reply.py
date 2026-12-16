@@ -1726,9 +1726,10 @@ _NAV_CLICK_FORBIDDEN = re.compile(r"reply|like|send|post|delete|pin|hide|ตอ�
 _DELETE_RE = re.compile(r"delete|remove|ลบ", re.I)
 # The reply act waits for the page to render the editor after the Reply click, and for the send control to
 # appear after the text lands in the composer (it does not exist before that: see SEL["send_btn"]). Both are
-# scaled by the driver's `pace` in _wait_present, so tests run them quickly.
-REPLY_OPEN_TIMEOUT_MS = 12000
+# scaled by the driver's `pace` in _until, so tests run them quickly.
+REPLY_OPEN_TIMEOUT_MS = 5000          # per Reply click; the act clicks at most twice (CTO iter 3)
 SEND_APPEAR_TIMEOUT_MS = 8000
+FIND_ROW_SCROLL_STEPS = 14             # how far post_reply scrolls the list to bring an unrendered row into the DOM
 
 
 class NeverClick(RuntimeError):
@@ -1841,6 +1842,30 @@ _ROWS_JS = """(els, a) => els.map(e => {
 })"""
 
 
+# Which comment does this element belong to? Walks up to the nearest comment row and reads the same two things
+# _ROWS_JS reads (the @handle and the text). Used to PROVE that a control we are about to click or type into sits in
+# the row of the comment we mean, whatever index that row has now (see StudioDriver._owns).
+_OWNER_JS = """(e, a) => {
+  const row = e.closest(a.row);
+  if (!row) return null;
+  const q = (css) => { try { return row.querySelector(css); } catch (_) { return null; } };
+  const link = q(a.profile) || q(a.author);
+  const m = link && (link.getAttribute('href') || '').match(/\\/@([^/?#]+)/);
+  const t = q(a.text);
+  return {handle: m ? m[1] : '', text: t ? t.innerText : ''};
+}"""
+
+
+def _row_is(r: dict, c: "Comment") -> bool:
+    """True when a DOM row ({handle, text}) is this comment: same @handle, and the same text (as the page shows it,
+    or the same after Thai spelling normalisation). The page has no comment id, so this IS the row's identity."""
+    if (r.get("handle") or "").casefold() != c.author.casefold():
+        return False
+    t = _squash(r.get("text") or "")
+    want_norm = normalize_th(c.text)
+    return t == _squash(c.text) or bool(want_norm and normalize_th(t) == want_norm)
+
+
 class StudioDriver:
     """Read comments (dry-run) or act on them (live) in TikTok Studio through Playwright over CDP.
 
@@ -1937,22 +1962,6 @@ class StudioDriver:
         loc = pick(scope, key)
         return loc if loc.count() else None
 
-    def _wait_present(self, scope: Any, key: str, timeout_ms: int, step: str):
-        """Wait for the first selector of SEL[key] that matches anything and return its locator. When nothing
-        appears, raise StepFailed naming the step, the key and every selector tried — never hand back an empty
-        locator to click (that is a bare TimeoutError 30 s later, with no word about what was missing)."""
-        waited, tick = 0, max(50, int(250 * self.pace))
-        limit = timeout_ms * max(self.pace, 0.05)
-        loc = pick(scope, key)
-        while not loc.count() and waited < limit:
-            self.page.wait_for_timeout(tick)
-            waited += tick
-            loc = pick(scope, key)
-        if not loc.count():
-            raise StepFailed(f"{step}: nothing on the page matched SEL['{key}'] "
-                             f"({', '.join(SEL[key])}) within {timeout_ms} ms")
-        return loc
-
     @staticmethod
     def _typed_text(loc: Any) -> str | None:
         """What the composer holds now: input_value() for a textarea/input, inner_text() for a contenteditable.
@@ -1964,21 +1973,132 @@ class StudioDriver:
                 continue
         return None
 
-    def _open_reply_editor(self, own: Any) -> Any:
-        """The reply composer of this row, opening the editor if it is not open yet — and clicking the Reply
-        control EXACTLY ONCE, because it is a toggle (proved live 2026-12-16): an editor that is already open is
-        used as it is, and clicking Reply again would close it and leave the row looking untouched."""
-        box = self._present(own, "composer")
-        if box is not None:
-            return box
-        trigger = pick(own, "reply_trigger")
-        if not trigger.count():
-            trigger = own.get_by_text(_REPLY_LABEL_RE)
-        if trigger.count() != 1:
-            raise StepFailed(f"open the reply composer: {trigger.count()} Reply controls in the row's own column "
-                             f"(SEL['reply_trigger'] = {', '.join(SEL['reply_trigger'])}); one is needed")
-        self._click(trigger.first, "reply")
-        return self._wait_present(own, "composer", REPLY_OPEN_TIMEOUT_MS, "open the reply composer")
+    # ---- finding the comment's row, and PROVING a control belongs to it ---------------------------------------
+    # Studio's comment list is VIRTUALISED (measured live 2026-12-16, task-b6a79000): about a dozen rows are in the
+    # DOM, and opening the reply editor makes the list re-render, so a row's POSITION moves (index 9 became 8, the
+    # rendered rows went 12 -> 17) while the editor sits in the right row. A locator built on `rows.nth(i)` is
+    # re-resolved by every call, so after the click it pointed at a different row, found no textarea, and the CTO's
+    # live run stopped with "nothing on the page matched SEL['composer']". So: the row is looked up BY CONTENT
+    # (@handle + text) every time, and a control is turned into one element and proved to be that comment's before
+    # it is clicked or typed into.
+    def _until(self, fn: Callable[[], Any], timeout_ms: int) -> Any:
+        """Call `fn` until it returns something other than None, or `timeout_ms` (scaled by `pace`) has gone."""
+        waited, tick = 0, max(50, int(250 * self.pace))
+        limit = timeout_ms * max(self.pace, 0.05)
+        v = fn()
+        while v is None and waited < limit:
+            self.page.wait_for_timeout(tick)
+            waited += tick
+            v = fn()
+        return v
+
+    @staticmethod
+    def _element(locator: Any) -> Any:
+        """The ONE element a locator matches right now (an ElementHandle), or None: a node that has been
+        re-rendered away between the lookup and this call is no node."""
+        try:
+            return locator.element_handle()
+        except Exception:
+            return None
+
+    def _owns(self, handle: Any, c: "Comment") -> bool:
+        """True when `handle` (a control or the composer) sits in the row of comment `c`, read from the DOM now."""
+        try:
+            info = handle.evaluate(_OWNER_JS, {"row": ", ".join(SEL["row"]),
+                                               "profile": ", ".join(SEL["row_profile_link"]),
+                                               "author": ", ".join(SEL["row_author"]),
+                                               "text": ", ".join(SEL["row_text"])})
+        except Exception:
+            return False
+        return bool(info) and _row_is(info, c)
+
+    def _find_row(self, c: "Comment") -> Any:
+        """The row of `c`, scrolling the list to render it when it is not in the DOM. The list holds only a window
+        of its rows (read_thread stops as soon as the page has LOADED the comment, which can be rows away from
+        where the list is drawn), so the row is looked for by scrolling down and then back up, a few steps each.
+        None when it is not found: the caller refuses, it never guesses."""
+        row = self._row_for(c)
+        if row is not None:
+            return row
+        for direction in (1, -1):
+            for _ in range(FIND_ROW_SCROLL_STEPS):
+                try:
+                    rows = pick(self.page, "row")
+                    rows.nth(rows.count() - 1 if direction > 0 else 0).scroll_into_view_if_needed(timeout=3000)
+                    self.page.mouse.wheel(0, 500 * direction)
+                except Exception:
+                    break
+                self._wait(350, 800)
+                row = self._row_for(c)
+                if row is not None:
+                    return row
+        return None
+
+    def _composer_of(self, c: "Comment") -> Any:
+        """The composer inside comment `c`'s row as it is NOW, as an element proved to be that row's; else None.
+        The row is re-found by content on every call, so a list that re-rendered since the last call is harmless."""
+        row = self._row_for(c)
+        if row is None:
+            return None
+        box = self._present(self._own(row), "composer")
+        h = self._element(box.first) if box is not None else None
+        return h if h is not None and self._owns(h, c) else None
+
+    def _census(self, c: "Comment") -> str:
+        """For a StepFailed message: what the page holds, so the next run does not have to guess. Never raises."""
+        try:
+            row = self._row_for(c)
+            in_row = self._own(row).locator("textarea").count() if row is not None else -1
+            return (f"textareas on the page: {self.page.locator('textarea').count()}, in this comment's row: {in_row}, "
+                    f"rows rendered: {pick(self.page, 'row').count()}, row found: {row is not None}")
+        except Exception as exc:
+            return f"census unreadable ({type(exc).__name__})"
+
+    def _open_reply_editor(self, c: "Comment") -> Any:
+        """The reply composer of comment `c` (an element), opening the editor if it is not open yet. IDEMPOTENT:
+          1. the composer is already in this comment's row -> use it, click nothing (Reply is a TOGGLE, proved live
+             2026-12-16: clicking it again would close the editor);
+          2. otherwise click Reply once and wait up to REPLY_OPEN_TIMEOUT_MS for the composer;
+          3. still absent -> look once more, and only if it is STILL absent click Reply a second time and wait again;
+          4. still absent -> StepFailed, naming the step, the selectors and what the page held.
+        Every look re-finds the row by content, and the Reply control is proved to be this comment's before it is
+        clicked, so a re-rendered list can neither hide the composer nor send the click to another row."""
+        clicks = 0
+        for _attempt in (1, 2):
+            box = self._composer_of(c)         # first thing, every time: an open editor is never clicked shut
+            if box is not None:
+                return box
+            row = self._find_row(c)
+            if row is None:
+                raise StepFailed(f"open the reply composer: the comment's row is not on the page "
+                                 f"({self._census(c)}); nothing was clicked after {clicks} click(s)")
+            own = self._own(row)
+            trigger = pick(own, "reply_trigger")
+            if not trigger.count():
+                trigger = own.get_by_text(_REPLY_LABEL_RE)
+            if trigger.count() != 1:
+                raise StepFailed(f"open the reply composer: {trigger.count()} Reply controls in the row's own column "
+                                 f"(SEL['reply_trigger'] = {', '.join(SEL['reply_trigger'])}); one is needed")
+            ctl = self._element(trigger.first)
+            if ctl is None or not self._owns(ctl, c):
+                continue                       # the row moved under us before the click: look again, click nothing
+            self._click(ctl, "reply")
+            clicks += 1
+            box = self._until(lambda: self._composer_of(c), REPLY_OPEN_TIMEOUT_MS)
+            if box is not None:
+                return box
+        raise StepFailed(f"open the reply composer: nothing on the page matched SEL['composer'] "
+                         f"({', '.join(SEL['composer'])}) in this comment's row within {REPLY_OPEN_TIMEOUT_MS} ms "
+                         f"after {clicks} Reply click(s) ({self._census(c)})")
+
+    def _send_of(self, c: "Comment") -> Any:
+        """The send control of comment `c`'s editor as one element proved to be that row's, else None."""
+        row = self._row_for(c)
+        if row is None:
+            return None
+        loc = self._present(self._own(row), "send_btn")
+        h = self._element(loc.last) if loc is not None else None
+        return h if h is not None and self._owns(h, c) else None
 
     def post_reply(self, comment_id: str, text: str) -> None:
         """Open the row's inline reply editor and post `text`. Every step fails with its own name and selectors
@@ -1987,11 +2107,10 @@ class StudioDriver:
         self._back_to_comments()
         self._guard_page()
         c = self._known.get(comment_id)
-        row = self._row_for(c) if c else None
+        row = self._find_row(c) if c else None
         if row is None:
             raise RuntimeError("refusing to reply: the comment's row is missing or ambiguous on the page")
-        own = self._own(row)
-        box = self._open_reply_editor(own).first
+        box = self._open_reply_editor(c)
         if (self._typed_text(box) or "").strip():          # a half-typed draft would be posted with our text
             box.fill("")
         self._click(box, "composer")
@@ -2005,8 +2124,11 @@ class StudioDriver:
         if typed is not None and typed.strip() != text.strip():
             raise StepFailed(f"type into the reply composer: the box holds {typed.strip()[:40]!r} after typing, "
                              f"not the reply text; nothing was sent")
-        send = self._wait_present(own, "send_btn", SEND_APPEAR_TIMEOUT_MS,
-                                  f"the send control after the composer took {len(text)} chars").last
+        send = self._until(lambda: self._send_of(c), SEND_APPEAR_TIMEOUT_MS)
+        if send is None:
+            raise StepFailed(f"the send control after the composer took {len(text)} chars: nothing on the page "
+                             f"matched SEL['send_btn'] ({', '.join(SEL['send_btn'])}) in this comment's row within "
+                             f"{SEND_APPEAR_TIMEOUT_MS} ms ({self._census(c)})")
         self._click(send, "send")
 
     def click_nav(self, locator: Any, *, expand: bool = False) -> None:
@@ -2138,7 +2260,10 @@ class StudioDriver:
         if not n:
             return []
         self._wait(900, 2200)
-        rows.nth(n - 1).scroll_into_view_if_needed(timeout=5000)
+        try:
+            rows.nth(n - 1).scroll_into_view_if_needed(timeout=5000)
+        except Exception:        # a row still animating is "not stable" (seen live, 1 run in 9): the nudge below asks instead
+            pass
         got = self._poll(6000)
         if not got:                                           # already in view: nudge the list once, like a wheel
             self.page.mouse.wheel(0, 1400)
@@ -2148,14 +2273,7 @@ class StudioDriver:
     # ---- replies: the page's own "view replies" control, listened to --------------------------------
     def _row_index(self, c: Comment) -> int | None:
         """Index of the one row whose @handle and text are this comment's. None when none or several match."""
-        hits = []
-        want_text, want_norm = _squash(c.text), normalize_th(c.text)
-        for i, r in enumerate(self._dom_rows()):
-            if (r.get("handle") or "").casefold() != c.author.casefold():
-                continue
-            t = _squash(r.get("text") or "")
-            if t == want_text or (want_norm and normalize_th(t) == want_norm):
-                hits.append(i)
+        hits = [i for i, r in enumerate(self._dom_rows()) if _row_is(r, c)]
         return hits[0] if len(hits) == 1 else None
 
     def _row_for(self, c: Comment):
@@ -2229,12 +2347,18 @@ class StudioDriver:
         return own.first if own.count() else row
 
     def _heart(self, comment_id: str):
+        """The heart of this comment's row as ONE element (not a positional locator that is re-resolved by every
+        call), proved to sit in that comment's row: the list is virtualised, so a row's index moves when the page
+        re-renders (see _row_for)."""
         c = self._known.get(comment_id)
         row = self._row_for(c) if c else None
         if row is None:
             return None
         btn = pick(self._own(row), "row_like")
-        return btn.first if btn.count() else None
+        if not btn.count():
+            return None
+        h = self._element(btn.first)
+        return h if h is not None and self._owns(h, c) else None
 
     def is_liked(self, comment_id: str) -> bool | None:
         """The heart's state as the DOM shows it (aria-pressed). None when it cannot be read: the engine then

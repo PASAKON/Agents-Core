@@ -1600,19 +1600,33 @@ class TestSelectorTables:
         assert all(("data-tt" in c or "TUXButton" in c or ":has-text(" in c) for c in m.SEL["send_btn"])
 
     def test_the_reply_act_is_scoped_to_the_comment_s_own_row(self):
-        """A Reply control found under an OPEN THREAD belongs to a reply, not to the comment: post_reply must look
-        inside the row's own message column (SEL['row_own']) and nowhere else."""
+        """A Reply control found under an OPEN THREAD belongs to a reply, not to the comment: the reply act must look
+        inside the row's own message column (SEL['row_own']) and nowhere else, never press Enter, and never resolve
+        its row by POSITION (`.nth(`): the list is virtualised, a row's index moves when the editor opens, and the
+        CTO's live run died on exactly that (iter 3)."""
         import ast
         import inspect
         import textwrap
-        assert "self._own(row)" in textwrap.dedent(inspect.getsource(m.StudioDriver.post_reply))
-        for fn in (m.StudioDriver.post_reply, m.StudioDriver._open_reply_editor):
+        for fn in (m.StudioDriver._open_reply_editor, m.StudioDriver._composer_of, m.StudioDriver._send_of):
             src = textwrap.dedent(inspect.getsource(fn))
-            assert 'pick(own, "reply_trigger")' in src or 'self._own(row)' in src
+            assert "self._own(row)" in src, fn.__name__
+        for fn in (m.StudioDriver.post_reply, m.StudioDriver._open_reply_editor, m.StudioDriver._composer_of,
+                   m.StudioDriver._send_of):
+            src = textwrap.dedent(inspect.getsource(fn))
             assert 'pick(self.page, "composer")' not in src and 'pick(self.page, "send_btn")' not in src
             tree = ast.parse(src)
             assert not [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "keyboard"], \
                 "nothing here presses Enter: TikTok posts on the send control only"
+            assert not [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "nth"], \
+                f"{fn.__name__} must not resolve a row by position"
+
+    def test_a_control_is_proved_to_be_the_comments_before_it_is_clicked_or_typed_into(self):
+        """Every handle the reply act uses (Reply, composer, send, heart) goes through _owns first."""
+        import inspect
+        import textwrap
+        for fn in (m.StudioDriver._open_reply_editor, m.StudioDriver._composer_of, m.StudioDriver._send_of,
+                   m.StudioDriver._heart):
+            assert "self._owns(" in textwrap.dedent(inspect.getsource(fn)), fn.__name__
 
 
 class TestTheDriverPicksTheRightTab:
@@ -1683,18 +1697,28 @@ class TestTheReplyActNamesItsSteps:
     def test_step_failed_is_a_runtime_error(self):
         assert issubclass(m.StepFailed, RuntimeError)
 
-    def test_wait_present_names_the_step_the_key_and_every_selector_it_tried(self):
-        d = m.StudioDriver(page=object())
-        with pytest.raises(m.StepFailed) as exc:
-            d._wait_present(self.Scope({}), "composer", 0, "open the reply composer")
-        msg = str(exc.value)
-        assert msg.startswith("open the reply composer")
-        assert "SEL['composer']" in msg and m.SEL["composer"][0] in msg
+    class Clock:
+        """A page whose only job is to count the waits _until makes."""
+        def __init__(self):
+            self.waits = []
 
-    def test_wait_present_hands_back_the_first_candidate_that_matches(self):
-        d = m.StudioDriver(page=object())
-        keys = m.SEL["composer"]
-        assert d._wait_present(self.Scope({keys[2]: 4}), "composer", 0, "x").n == 4
+        def wait_for_timeout(self, ms):
+            self.waits.append(ms)
+
+    def test_until_hands_back_the_first_answer_that_is_not_none(self):
+        d = m.StudioDriver(page=self.Clock(), pace=1.0)
+        answers = iter([None, None, "box", "never reached"])
+        assert d._until(lambda: next(answers), 5000) == "box"
+        assert len(d.page.waits) == 2
+
+    def test_until_gives_up_at_the_limit_and_answers_none(self):
+        d = m.StudioDriver(page=self.Clock(), pace=1.0)
+        assert d._until(lambda: None, 1000) is None
+        assert 3 <= len(d.page.waits) <= 5                       # 250 ms ticks inside a 1000 ms window
+
+    def test_until_checks_once_even_with_no_time_to_wait(self):
+        d = m.StudioDriver(page=self.Clock(), pace=1.0)
+        assert d._until(lambda: "now", 0) == "now" and d.page.waits == []
 
     def test_present_never_waits_and_answers_none_for_an_empty_scope(self):
         d = m.StudioDriver(page=object())
