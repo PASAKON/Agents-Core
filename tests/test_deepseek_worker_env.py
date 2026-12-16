@@ -31,3 +31,27 @@ def test_deepseek_pin_without_key_refuses():
 def test_claude_runner_accepts_deepseek_model():
     assert _model_fits_runner("claude", "deepseek/deepseek-v4.1-flash")
     assert not _model_fits_runner("codex", "deepseek/deepseek-v4.1-flash")
+
+
+def test_reexec_skips_non_deepseek_and_keyed(monkeypatch):
+    import runners.worker_init as wi
+    called = []
+    monkeypatch.setattr(wi.os, "execvp", lambda *a: called.append(a))
+    wi.reexec_for_deepseek_key({"runner_model": "claude-opus-5-5"}, "developer", "task-x")
+    monkeypatch.setenv(DEEPSEEK_KEY_ENV, "k")
+    wi.reexec_for_deepseek_key({"runner_model": "deepseek/deepseek-v4.1-flash"}, "developer", "task-x")
+    assert called == []
+
+
+def test_reexec_once_when_key_missing(monkeypatch):
+    import runners.worker_init as wi
+    called = []
+    monkeypatch.delenv(DEEPSEEK_KEY_ENV, raising=False)
+    monkeypatch.delenv("ORG_DEEPSEEK_WRAPPED", raising=False)
+    monkeypatch.setattr(wi.os, "execvp", lambda *a: called.append(a))
+    import lib.worker_mcp_config as wmc
+    monkeypatch.setattr(wmc, "_load_cxo", lambda: type("C", (), {"org_db_wrapper": staticmethod(lambda root: "/x/wrap.sh")})())
+    wi.reexec_for_deepseek_key({"runner_model": "deepseek/deepseek-v4.1-flash"}, "developer", "task-x")
+    assert len(called) == 1 and called[0][1][-2:] == ["developer", "task-x"]
+    wi.reexec_for_deepseek_key({"runner_model": "deepseek/deepseek-v4.1-flash"}, "developer", "task-x")
+    assert len(called) == 1
