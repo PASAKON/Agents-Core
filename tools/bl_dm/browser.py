@@ -29,10 +29,24 @@ from zoneinfo import ZoneInfo
 
 DEFAULT_CDP = "http://127.0.0.1:9282"
 DEFAULT_STATE_DIR = Path("/opt/MoonieXHQ/Work/bl-dm/state")
+# www.tiktok.com/messages REDIRECTS to https://www.tiktok.com/business-suite/messages?lang=en
+# (CTO live probe 2026-12-17), so this URL is only the entry point; the redirect target is what loads.
 MESSAGES_URL = "https://www.tiktok.com/messages"
 PROFILE_URL = "https://www.tiktok.com/@{handle}"
 
 TH_TZ = ZoneInfo("Asia/Bangkok")
+
+# The chat UI on that Business Suite page is NOT in the top document: it is inside an IFRAME whose
+# url starts https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business... — which is
+# why querying the top page read 0 conversation rows. Every dm_* selector must be resolved in that
+# frame first, and only in the page when there is no such frame (the older layout).
+CHAT_FRAME_RE = re.compile(r"tiktok\.com/messages", re.I)
+# While the frame is still loading it holds ONLY these header hooks — the CTO's probe saw exactly
+# these three at 12 s, which is why an empty read that early is a LOAD and not an empty inbox.
+HEADER_E2E = frozenset({"top-dm-icon", "inbox-icon", "search-box"})
+FRAME_LOAD_POLLS = 20          # × FRAME_POLL_S ≈ 30 s of waiting before we call the frame stuck
+FRAME_POLL_S = 1.5
+CENSUS_MAX = 400               # data-e2e values listed per frame; enough to pin selectors, bounded
 
 # The CEO's rule (CTO-FEEDBACK 2026-12-17): an outgoing script goes out as short messages, in order.
 PART_MAX_CHARS = 300
@@ -66,6 +80,12 @@ _MEDIA_SEL = (
 # page; the class/aria fallbacks survive a re-skin. UNVERIFIED for the DM surfaces: the CTO runs the
 # live probe, and a selector that matches nothing is reported as `unreadable`, never guessed past.
 SEL: dict[str, tuple[str, ...]] = {
+    # The iframe that holds the chat UI on the Business Suite messages page (CTO probe 2026-12-17).
+    "chat_frame": (
+        "iframe[src*='tiktok.com/messages']",
+        "iframe[src*='/messages']",
+        "iframe[title*='message' i]",
+    ),
     "dm_conv_row": ("[data-e2e='chat-list-item']", "[class*='ConversationItem']", "[class*='conversation-item']"),
     "dm_conv_unread": ("[class*='unread' i]", "[class*='Unread' i]", "[data-e2e*='unread' i]"),
     "dm_conv_link": ("a[href*='/messages/']", "a[href^='/@']"),
@@ -293,6 +313,17 @@ def _is_login_url(url: str) -> bool:
     return bool(_LOGIN_RE.search(urlsplit(url or "").path))
 
 
+def _frame_ready(census: dict[str, int]) -> bool:
+    """Is this frame loaded, or is it still just its header hooks?
+
+    "Still loading" is the exact signature the CTO's live probe measured at 12 s: the frame held
+    ``top-dm-icon``, ``inbox-icon`` and ``search-box`` and nothing else. A frame with none of those
+    hooks is a different document, not a half-loaded chat frame, so it counts as ready.
+    """
+    values = set(census)
+    return bool(values - HEADER_E2E) or not (values & HEADER_E2E)
+
+
 class BlDmBrowser:
     """The DM driver. One instance per run; `dry_run=True` (the default) never types and never sends.
 
@@ -327,6 +358,9 @@ class BlDmBrowser:
         self._inbox_loaded = False
         self._open_thread_handle = ""
         self._inbox_cache: list[dict[str, Any]] = []
+        # the resolved chat frame for the CURRENT document (url -> root/ready/census), see _chat_scope
+        self._chat: dict[str, Any] = {}
+        self._chat_frame_selector = ""
 
     # ── connection ────────────────────────────────────────────────────────────────────────────
     def _ensure_page(self) -> Any:
@@ -398,13 +432,139 @@ class BlDmBrowser:
         self.page.goto(url, wait_until="domcontentloaded")
         self._wait()
         self._guard_page()
+        self._chat = {}                     # a new document: the chat frame must be resolved again
+
+    # ── the chat frame (Business Suite puts the chat UI inside an iframe) ──────────────────────
+    def _resolve_chat_root(self) -> Any:
+        """The scope holding every dm_* selector: the chat IFRAME, else the page (older layout).
+
+        Both routes the CTO named: ``page.frame_locator(...)`` first (it auto-waits and survives a
+        re-skin), then a scan of ``page.frames`` for a frame whose url is the chat url.
+        """
+        page = self.page
+        if getattr(page, "frame_locator", None) is not None:
+            for selector in SEL["chat_frame"]:
+                try:
+                    frame = page.frame_locator(selector)
+                    if frame.locator("body").count():
+                        self._chat_frame_selector = selector
+                        return frame
+                except Exception:
+                    continue
+        top = str(getattr(page, "url", "") or "")
+        for frame in list(getattr(page, "frames", None) or []):
+            try:
+                url = str(getattr(frame, "url", "") or "")
+            except Exception:
+                continue
+            if url and url != top and CHAT_FRAME_RE.search(url):
+                self._chat_frame_selector = "page.frames by url"
+                return frame
+        self._chat_frame_selector = ""
+        return page
+
+    def _census_of(self, scope: Any) -> dict[str, int]:
+        """How many nodes carry each data-e2e value inside `scope`. Attribute values and counts
+        ONLY — this is a selector census, so no message text ever enters it."""
+        try:
+            nodes = scope.locator("[data-e2e]")
+            count = min(nodes.count(), CENSUS_MAX)
+        except Exception:
+            return {}
+        out: dict[str, int] = {}
+        for i in range(count):
+            try:
+                value = nodes.nth(i).get_attribute("data-e2e")
+            except Exception:
+                continue
+            if value:
+                out[value] = out.get(value, 0) + 1
+        return out
+
+    def _chat_scope(self, *, wait: bool = True) -> tuple[Any, bool]:
+        """(root, ready) for the current document, resolved once per url.
+
+        `ready` is False when the chat frame existed but still held nothing but its header hooks.
+        The wait is a POLL BUDGET (FRAME_LOAD_POLLS × FRAME_POLL_S ≈ 30 s), not a wall-clock race,
+        and each poll's sleep is scaled by `pace` so a test polls twenty times in no time at all.
+        """
+        url = str(getattr(self.page, "url", "") or "")
+        memo = self._chat
+        if memo.get("url") == url and memo.get("root") is not None:
+            return memo["root"], bool(memo.get("ready"))
+
+        root = self._resolve_chat_root()
+        census = self._census_of(root)
+        ready = True
+        if root is not self.page:
+            ready = _frame_ready(census)
+            if wait:
+                for _ in range(FRAME_LOAD_POLLS if not ready else 0):
+                    self.page.wait_for_timeout(int(FRAME_POLL_S * 1000 * self.pace))
+                    census = self._census_of(root)
+                    if _frame_ready(census):
+                        ready = True
+                        break
+        self._chat = {"url": url, "root": root, "ready": ready, "census": census}
+        return root, ready
+
+    def frame_census(self, *, wait: bool = True) -> list[dict[str, Any]]:
+        """Every frame of the page: its url and a census of its data-e2e values.
+
+        This is the one-run answer the CTO asked for (2026-12-17: "make probe print, per frame, a
+        census of data-e2e values (no message text) so the CTO can pin them in one run"). The top
+        page's iframes are listed too, so a missing frame is visible as a missing frame.
+        """
+        self._chat_scope(wait=wait)
+        frames: list[dict[str, Any]] = []
+        try:
+            raw = list(getattr(self.page, "frames", None) or [])
+        except Exception:
+            raw = []
+        if not raw:
+            raw = [self.page]
+        top_url = str(getattr(self.page, "url", "") or "")
+        for frame in raw[:8]:
+            try:
+                url = str(getattr(frame, "url", "") or "")
+            except Exception:
+                url = ""
+            entry: dict[str, Any] = {
+                "url": url[:200],
+                "is_chat_frame": bool(url and url != top_url and CHAT_FRAME_RE.search(url)),
+                "data_e2e": self._census_of(frame),
+            }
+            if url == top_url:                      # the page's own frame: name its iframes
+                entry["iframes"] = self._page_iframes()
+            frames.append(entry)
+        return frames
+
+    def _page_iframes(self) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        try:
+            nodes = self.page.locator("iframe")
+            for i in range(min(nodes.count(), 8)):
+                element = nodes.nth(i)
+                out.append({
+                    "src": str(element.get_attribute("src") or "")[:200],
+                    "title": str(element.get_attribute("title") or "")[:60],
+                })
+        except Exception:
+            return out
+        return out
 
     def limit_notice(self) -> str | None:
         """Text of a visible TikTok limit / warning notice, else None. Never dismissed, never solved."""
+        root, _ = self._chat_scope(wait=False)
         try:
-            texts = pick(self.page, "notice").all_inner_texts()
+            texts = pick(root, "notice").all_inner_texts()
         except Exception:
-            return None
+            texts = []
+        if not texts:
+            try:
+                texts = pick(self.page, "notice").all_inner_texts()
+            except Exception:
+                return None
         joined = " ".join(" ".join(t.split()) for t in texts)[:400]
         if not joined:
             return None
@@ -418,7 +578,21 @@ class BlDmBrowser:
         """
         self._ensure_page()
         self._goto(MESSAGES_URL)
-        rows = pick(self.page, "dm_conv_row")
+        return self.read_inbox_rows(limit)
+
+    def read_inbox_rows(self, limit: int = 25) -> list[dict[str, Any]]:
+        """The rows of the conversation list on the page that is already open (probe calls this
+        after its own navigation, so the messages page is not loaded twice)."""
+        root, ready = self._chat_scope()
+        if not ready:
+            # An empty read here is a frame that has not finished loading, and it must never be
+            # reported as an empty inbox: the CTO's probe saw only header hooks at 12 s.
+            raise StepFailed(
+                "the messages frame was still loading "
+                f"(after {FRAME_LOAD_POLLS * FRAME_POLL_S:.0f}s it held only {sorted(self._chat['census'])}; "
+                f"frame via {self._chat_frame_selector or 'the page'})"
+            )
+        rows = pick(root, "dm_conv_row")
         try:
             count = rows.count()
         except Exception as exc:
@@ -478,8 +652,13 @@ class BlDmBrowser:
         except Exception as exc:
             return ThreadState(handle=handle, exists=None, detail=type(exc).__name__)
 
+        root, ready = self._chat_scope()
+        if not ready:
+            # Unknown, never "no": send_dm refuses on exists is None, so a slow frame cannot make
+            # the driver believe the one-shot message request is still unspent.
+            return ThreadState(handle=handle, exists=None, detail="frame_loading")
         try:
-            bubbles = pick(self.page, "dm_bubble")
+            bubbles = pick(root, "dm_bubble")
             count = bubbles.count()
         except Exception as exc:
             return ThreadState(handle=handle, exists=None, detail=f"unreadable:{type(exc).__name__}")
@@ -488,7 +667,7 @@ class BlDmBrowser:
 
         ours = set()
         try:
-            our_count = pick(self.page, "dm_bubble_ours").count()
+            our_count = pick(root, "dm_bubble_ours").count()
             ours = set(range(count - our_count, count)) if our_count else set()
         except Exception:
             ours = set()
@@ -592,7 +771,8 @@ class BlDmBrowser:
         if self.dry_run:
             return result
 
-        box = pick(self.page, "dm_composer")
+        root, _ready = self._chat_scope()
+        box = pick(root, "dm_composer")
         if not box.count():
             raise DmRefused("blocked", "no message box in the thread")
         for i, part in enumerate(parts):
@@ -609,7 +789,7 @@ class BlDmBrowser:
                     # one insert per line: per-key typing drops Thai marks in TikTok's composers
                     # (comment replier live11, 2026-12-17: spaces and 'inbox' lost)
                     self.page.keyboard.insert_text(line)
-            send = pick(self.page, "dm_send")
+            send = pick(root, "dm_send")
             if not send.count():
                 raise DmRefused("blocked", "no send control in the thread")
             self._click(send.last, "dm_send")
@@ -620,8 +800,12 @@ class BlDmBrowser:
 
     # ── the no-send probe (the CTO's one command) ─────────────────────────────────────────────
     def probe(self, target: str | None = None) -> dict[str, Any]:
-        """One command, reads everything, types nothing: what the inbox holds and what one thread
-        holds. This is the DM twin of ``bl_comment_reply.py --probe-reply``."""
+        """One command, reads everything, types nothing: what the inbox holds, what one thread holds,
+        and a per-frame census of data-e2e values so a human can pin the dm_* selectors in one run.
+
+        This is the DM twin of ``bl_comment_reply.py --probe-reply``. It reads; it never types and
+        never clicks Send.
+        """
         ok, refusal = check_live_gate(self.state_dir, self.env)
         out: dict[str, Any] = {
             "cdp_url": self.cdp_url,
@@ -637,7 +821,27 @@ class BlDmBrowser:
             "sent": 0,
         }
         try:
-            inbox = self.read_inbox()
+            self._ensure_page()
+            self._goto(MESSAGES_URL)
+        except (SignedOut, VerificationWall) as exc:
+            out["error"] = f"{type(exc).__name__}: {exc}"
+            return out
+        except Exception as exc:
+            out["error"] = f"{type(exc).__name__}: {exc}"
+            return out
+
+        out["url"] = str(getattr(self.page, "url", "") or "")[:200]
+        try:
+            out["frames"] = self.frame_census()
+        except Exception as exc:
+            out["frames"] = []
+            out["error"] = f"{type(exc).__name__}: {exc}"
+        out["chat_frame"] = self._chat_frame_selector or "the page itself"
+        out["frame_ready"] = bool(self._chat.get("ready"))
+        out["chat_frame_census"] = self._chat.get("census") or {}
+
+        try:
+            inbox = self.read_inbox_rows()
             out["inbox_count"] = len(inbox)
             out["inbox"] = inbox
             out["unread_count"] = sum(1 for i in inbox if i.get("unread"))
@@ -672,11 +876,6 @@ def _seconds_to_quiet_end(now: datetime, quiet_end: str = "07:00") -> float:
     if end <= local:
         end += timedelta(days=1)
     return (end - local).total_seconds()
-
-
-def _keystroke_delay_ms(rng: random.Random) -> int:
-    """Per-key delay for Playwright `type(..., delay=)`: 45-140 ms, right-skewed."""
-    return int(min(140, max(45, rng.lognormvariate(4.45, 0.35))))
 
 
 def _shared_pacing() -> Any:
