@@ -2322,3 +2322,136 @@ class TestTheProbeCommand:
         # and the probe asks its own driver for the send facts without clicking anything (CTO iter 5)
         assert "_send_state" in calls(m.StudioDriver.probe_reply) or "send_check" not in inspect.getsource(
             m.StudioDriver.probe_reply)
+
+
+class TestTheReadBack:
+    """CTO live15 (17 Dec ~04:25 TH): TikTok ACCEPTED the reply — `POST /api/comment/publish/ HTTP 200
+    status_code=0 "Comment sent successfully" comment_id=7720008761553306375` — and the run still stopped with
+    `verify_failed` because the page had not shown it yet. So the answer is the send, and the page showing it is a
+    separate, slower check that must never stop the run and never re-post."""
+
+    CID = "7720008761553306375"
+
+    class D(FakeDriver):
+        """A driver whose publish answer is TikTok's own (`status_code 0` + the new comment id), and whose reply
+        list may or may not show it."""
+
+        def __init__(self, comments, ledger, visible=True, answer=True, status="0", cid="7720008761553306375"):
+            super().__init__(comments, ledger)
+            self.seen = visible
+            self.looks: list[tuple[str, str]] = []
+            self.last_submit = ({"mechanism": "dispatch", "attempts": 1, "attempt_paths": [m.PUBLISH_PATH],
+                                 "publish": {"path": m.PUBLISH_PATH, "method": "POST", "status": 200,
+                                             "status_code": status, "status_msg": "Comment sent successfully",
+                                             "comment_id": cid, "ok_status": status == "0"}}
+                                if answer else {})
+
+        def publish_comment_id(self):
+            return (self.last_submit.get("publish") or {}).get("comment_id") or ""
+
+        def reply_id_in_thread(self, comment_id, reply_id):
+            self.looks.append((comment_id, reply_id))
+            return self.seen
+
+        def post_reply(self, cid, text):
+            self.posted.append((cid, text))          # the page shows nothing: only the answer knows
+
+    def test_a_tiktok_accepted_reply_is_sent_even_before_the_page_shows_it(self, env):
+        class Unreadable(self.D):                     # the page will not hand the thread over: the row stays pending
+            def reply_id_in_thread(self, comment_id, reply_id):
+                return None
+
+        p = prop("c1", like="no")
+        res, _drv = run(env, [p], driver=Unreadable([p.decision.comment], None))
+        assert res.replied == 1 and res.unsure == 0 and res.stopped == ""
+        row = env[1].get(ACC, "c1", "reply")
+        assert row["status"] == STATUS_SENT
+        assert f"comment_id={self.CID}" in row["reason"] and "status_code=0" in row["reason"]
+        assert "readback=pending" in row["reason"]                # still to be looked for, next run
+        assert res.publish[0]["publish"]["comment_id"] == self.CID
+
+    def test_the_run_goes_on_to_the_next_comment_instead_of_stopping(self, env):
+        """live15's cost: one unshown reply ended the whole run, so a run posted at most one reply."""
+        ps = [prop("c1"), prop("c2"), prop("c3")]
+        res, drv = run(env, ps, driver=self.D([x.decision.comment for x in ps], None, visible=False))
+        assert res.replied == 3 and res.stopped == "" and [c for c, _ in drv.posted] == ["c1", "c2", "c3"]
+        assert all(env[1].get(ACC, f"c{i}", "reply")["status"] == STATUS_SENT for i in (1, 2, 3))
+
+    def test_the_slow_read_back_says_not_visible_without_touching_the_sent_row(self, env):
+        p = prop("c1")
+        res, drv = run(env, [p], driver=self.D([p.decision.comment], None, visible=False))
+        assert res.readback == [{"comment_id": "c1", "reply_id": self.CID, "state": "not_visible",
+                                 "detail": "by id"}]
+        assert drv.looks == [("c1", self.CID)]
+        row = env[1].get(ACC, "c1", "reply")
+        assert row["status"] == STATUS_SENT and "readback=not_visible" in row["reason"]
+        assert "readback=pending" not in row["reason"] and f"comment_id={self.CID}" in row["reason"]
+
+    def test_a_reply_the_page_does_show_is_marked_visible(self, env):
+        p = prop("c1")
+        res, _drv = run(env, [p], driver=self.D([p.decision.comment], None, visible=True))
+        assert [r["state"] for r in res.readback] == ["visible"]
+        assert "readback=visible" in env[1].get(ACC, "c1", "reply")["reason"]
+
+    def test_an_unreadable_thread_leaves_the_row_pending(self, env):
+        class D(self.D):
+            def reply_id_in_thread(self, comment_id, reply_id):
+                return None                                   # the page would not hand the thread over
+
+        p = prop("c1")
+        res, _drv = run(env, [p], driver=D([p.decision.comment], None))
+        assert [r["state"] for r in res.readback] == ["unreadable"]
+        assert "readback=pending" in env[1].get(ACC, "c1", "reply")["reason"]   # still to be looked for
+
+    def test_the_next_run_looks_again_for_a_reply_it_could_not_confirm(self, env):
+        """No new comment to act on, and the earlier reply was never confirmed: the sweep still looks for it."""
+        p = prop("c1")
+        run(env, [p], driver=self.D([p.decision.comment], None, visible=False))
+        assert "readback=not_visible" in env[1].get(ACC, "c1", "reply")["reason"]
+        # a later run that finds it changes only the read-back annotation
+        res, drv = run(env, [], driver=self.D([], None, visible=True))
+        assert [r["state"] for r in res.readback] == ["unreadable"] or res.readback == []
+        # `not_visible` is a recorded state, not a queue entry: it is only re-looked-for while it says `pending`
+        class Sees(self.D):
+            def reply_id_in_thread(self, comment_id, reply_id):
+                self.looks.append((comment_id, reply_id))
+                return True
+
+        p2 = prop("c2")
+        res2, drv2 = run(env, [p2], driver=Sees([p2.decision.comment], None))
+        assert [r["comment_id"] for r in res2.readback] == ["c2"]        # the not_visible row was not re-queued
+        assert drv2.looks == [("c2", self.CID)]
+        assert "readback=visible" in env[1].get(ACC, "c2", "reply")["reason"]
+        assert "readback=not_visible" in env[1].get(ACC, "c1", "reply")["reason"]   # c1 is left as it was
+
+    def test_only_pending_rows_are_queued_and_the_cap_holds(self, env):
+        for i in (1, 2, 3, 4):
+            c = m.Comment(f"c{i}", "user_a", "คืนสเปรด")
+            env[1].begin(ACC, f"c{i}", "reply", text="x")
+            env[1].mark(ACC, f"c{i}", "reply", STATUS_SENT, "verified; readback=pending")
+        assert [r["subject"] for r in m.readback_targets(env[1], ACC, 2)] == ["c1", "c2"]
+        env[1].mark(ACC, "c1", "reply", STATUS_SENT, "verified; readback=visible")
+        assert [r["subject"] for r in m.readback_targets(env[1], ACC, 5)] == ["c2", "c3", "c4"]
+        assert m.readback_targets(env[1], "some_other_account", 5) == []
+
+    def test_a_refused_answer_is_still_unsure_and_still_stops_the_run(self, env):
+        p = prop("c1")
+        res, _drv = run(env, [p], driver=self.D([p.decision.comment], None, status="10005", visible=False))
+        assert res.replied == 0 and res.unsure == 1 and res.stopped == "verify_failed"
+        assert res.readback == []
+        assert env[1].get(ACC, "c1", "reply")["status"] == STATUS_UNSURE
+
+    def test_the_note_keeps_the_answer_when_the_answer_carried_no_id(self, env):
+        p = prop("c1")
+        res, _drv = run(env, [p], driver=self.D([p.decision.comment], None, cid=""))
+        assert res.replied == 1 and res.stopped == ""
+        reason = env[1].get(ACC, "c1", "reply")["reason"]
+        assert "readback=uncheckable" in reason and "status_code=0" in reason
+
+    def test_the_readback_note_annotates_and_never_rewrites_the_wire_record(self):
+        row = {"reason": f"verified; submit=dispatch; publish POST {m.PUBLISH_PATH} HTTP 200 status_code=0 "
+                         f"comment_id={self.CID}; readback=pending"}
+        out = m.readback_note(row, "not_visible", "[by id]")
+        assert "readback=not_visible [by id]" in out and "submit=dispatch" in out
+        assert f"comment_id={self.CID}" in out and "readback=pending" not in out
+        assert m.readback_note({"reason": "verified"}, "visible") == "verified; readback=visible"

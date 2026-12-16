@@ -1,14 +1,15 @@
 # task-b6a79000 report: BL TikTok comment reply (Part A done, Part B built; READ side and REPLY ACT rebuilt from the real page)
 
 Date 2026-12-15; iteration 2 (the act side), iteration 3 (the editor that would not open), iteration 4 (a Reply click that did
-nothing in the CTO's tab) 2026-12-16, **iteration 5 (the send click that posted nothing) 2026-12-17**, and **iteration 6 (the
-submit's own answer: what TikTok replies to the publish) 2026-12-17/18**. Worker: Developer (Sonnet 5.5, then the Claude worker
+nothing in the CTO's tab) 2026-12-16, **iteration 5 (the send click that posted nothing) 2026-12-17**, **iteration 6 (the
+submit's own answer: what TikTok replies to the publish)**, and **iteration 7 (TikTok accepted the reply — so the
+answer is the send, and the page showing it is a slow read-back) 2026-12-17/18**. Worker: Developer (Sonnet 5.5, then the Claude worker
 on the DeepSeek trial). Branch `agent/developer-task-b6a79000` (PR #913).
 
 ## Summary
 
-**515 offline tests pass: `tests/test_bl_comment_reply.py` 379, `tests/test_bl_comment_reply_page.py` 84 (headless Chromium
-against the fake Studio page), `tests/test_desktop_ops.py` 52** (`515 passed in 255.67s`; plus 2 confirmed-failing-without-the-fix
+**525 offline tests pass: `tests/test_bl_comment_reply.py` 389, `tests/test_bl_comment_reply_page.py` 84 (headless Chromium
+against the fake Studio page), `tests/test_desktop_ops.py` 52** (`525 passed in 272.05s`; plus 2 confirmed-failing-without-the-fix
 checks, §Iteration 5 and §Iteration 6).
 Iteration 1 and 1b rebuilt the comment READ side from the CTO's real capture.
 **Iteration 2 rebuilt the ACT side on the live page** — the part that made the first `--live --limit 1` run post nothing and
@@ -22,7 +23,72 @@ submit is tried mechanism by mechanism instead of betting on one click.
 GET/preflight response on that path was enough to make live14's run report a submit), the answer's HTTP status, TikTok's own
 `status_code`/`status_msg` and the comment id it returns now go into the ledger and the run json on every path including
 `unsure`, and when that id comes back it IS the proof — the page's own reply list for the parent is asked for it, by id, not by
-our text on screen. Live mode is still OFF and was not run; nothing was posted, liked, DM'd or sent.
+our text on screen. **Iteration 7 (this one) is what the first successful live reply taught**: live15's publish was ACCEPTED by TikTok (`status_code=0`, `comment_id=7720008761553306375`), so a readable acceptance now marks the row `sent` and the run goes on to the next comment; the page showing the reply is a separate, slow read-back that never stops a run and never re-posts. Live mode was not run by this worker; nothing was posted, liked, DM'd or sent.
+
+## Iteration 7 — TikTok accepted the reply (CTO live15, 17 Dec ~04:25 TH)
+
+**live15 is the first live reply that worked.** The run printed, in the record iteration 6 added:
+
+```
+live wire: mechanism=dispatch, POST /api/comment/publish/ HTTP 200 status_code=0 "Comment sent successfully"
+           comment_id=7720008761553306375
+```
+
+So the ladder, the send control, the composer and the publish call are all correct on the real page — and the record
+that made this visible is the one live14 lacked. The cost live15 showed is the other half: the id-verify did not find
+the reply within its 4 reads, so the run stopped `verify_failed` **after** a successful send, and each run could post
+at most one reply.
+
+### The read the CTO asked for (17 Dec 03:58 TH, own tab, no send)
+
+| question | answer |
+|---|---|
+| is `7720008761553306375` visible under `7719929269111489287` now? | **no.** The parent is present with `replyCount 0`, `replies_loaded` true and 0 replies; the id appears in **none** of the page's own answers (2 × `commentsV2`, both top-level lists of 19 comments). |
+| the reply-list response shape | **could not be captured, and here is why**: with `replyCount 0` the page never offers a "view replies" control and never asks for a reply list at all — both captured answers are top-level lists (`{comments: [{commentId, user, text, textExtra, hasCreatorLiked, item, createTime, likeCount, replyCount}], cursor, hasMore}`, `parent_q: null`). Every comment in this clip's list has `replyCount 0`, so there is no real reply list on this page to learn the shape from. |
+
+**Reading of it:** TikTok accepted the comment (`status_code 0`) and the comment page still does not show any reply
+under that parent — either the reply is held (moderation/visibility) or the Studio comment page's per-comment reply
+list is not where a reply to a public comment appears. Both are consistent with what the CEO saw earlier
+(Q-20261216-1826-bc72). **Nothing was sent, clicked or typed during this read**; evidence
+`/opt/MoonieXHQ/Work/task-b6a79000-iter5/live15-id-check.json`.
+
+### What changed
+
+1. **The answer is the send.** After `post_reply`, a publish record with `ok_status is True` (TikTok's own
+   `status_code == 0`) marks the row **`sent`**, keeping the returned id, and the run **moves on to the next
+   comment** at the normal pace. A refusal (`status_code != 0`) is unchanged: `unsure` and stop. When the answer is
+   unreadable (no body, or a POST with no reply yet) the sight proof still runs and can still stop the run — the
+   fail-closed path is exactly where the information is missing.
+2. **The page showing it is a separate, slower check.** `readback_sweep` runs at the END of every live run (and so
+   again on the next run): it takes up to `READBACK_PER_RUN=3` sent replies whose note still says
+   `readback=pending`, pauses `READBACK_PAUSE_S=2.0` between them, looks each up once — **by the returned id** when
+   the answer gave one, otherwise by our text — and annotates the row `readback=visible` / `readback=not_visible`,
+   or leaves it `pending` when the page would not hand the thread over. It **never stops the run, never marks a
+   send as a failure, and never re-posts**; a reply the page has not shown yet is a note, not an error (that is
+   live15's lesson, in one sentence). `readback_targets()` only queues rows that still say `readback=pending`, so a
+   row is looked for until it is answered and never re-queued afterwards.
+3. **The wire record is never rewritten by the read-back.** `readback_note()` replaces only the `readback=` state,
+   so the row keeps `status_code`, `status_msg` and the comment id the wire reported; a wrongly-flagged
+   `not_visible` (the page's own count can be stale — it says 0 for that parent even now) is visible as a flag, not
+   as a lost fact. The run json gains a `readback` list next to `publish`.
+
+### Tests (offline, +10: 389 in `tests/test_bl_comment_reply.py`, 525 across the three files)
+
+`TestTheReadBack`: an answer with `status_code=0` and an id is `sent` while the page shows nothing (row keeps the
+id, notes `readback=pending` when the thread is unreadable); **three comments are all replied to in ONE run** with
+nothing visible (live15's exact cost, gone); the sweep reports `not_visible` and leaves the row `sent`; a reply the
+page does show is marked `visible`; an unreadable thread leaves the row `pending`; a later run looks again — and a
+`not_visible` row is not re-queued; `readback_targets` queues only `pending` rows, honours the cap and ignores
+another account; a refused answer is still `unsure` + stop with no read-back; an answer with no id notes
+`readback=uncheckable`; `readback_note` annotates without rewriting the wire record.
+
+### What is NOT proved
+
+- **Why the accepted reply is not visible.** TikTok said `status_code 0`; the page shows `replyCount 0`. Whether it
+  is held for review, shown only to the commenter, or listed somewhere this page does not read, is unknown and needs
+  the CEO's app (he can see his own account) or a later read-back run.
+- **The reply-list response shape** (see the table above): there is no reply list on this page to read yet, so the
+  id proof is still written against the top-level response shape it could see plus the fallback by text.
 
 ## Iteration 6 — the submit's own answer (CTO live14, 17 Dec ~03:45 TH)
 

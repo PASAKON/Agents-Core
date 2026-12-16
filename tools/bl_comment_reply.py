@@ -1321,6 +1321,7 @@ class LiveResult:
     limit_notice: str = ""
     limit_card: dict | None = None     # built here, never sent here: a C-level / PH raises it
     publish: list[dict] = field(default_factory=list)   # per reply attempt: the publish record the wire showed
+    readback: list[dict] = field(default_factory=list)   # the slow visibility check: state per sent reply
 
 
 def _id_from_note(note: str) -> str:
@@ -1554,24 +1555,33 @@ def run_live(
             res.skipped += 1
             continue
         sleep(pacing.typing_pause_sec(len(p.reply), rng=r))
+        accepted = False                                 # TikTok's own answer said it took the reply
         try:
             driver.post_reply(c.comment_id, p.reply)
-            # CTO iter 6: when TikTok's own publish answer carries the new comment's id, THAT id is the proof —
-            # read the page's own reply list for the parent and look for it. The text proof stays as the
-            # fallback (an answer with no id, or a thread the page would not hand over).
-            rid = str(call_optional(driver, "publish_comment_id") or "")
-            what = f"reply under {c.comment_id}" + (f" (publish answer's comment id {rid})" if rid else "")
+            # CTO live15: status_code 0 plus the comment id the answer returned IS the send. TikTok accepted it
+            # and the page may take minutes (or a moderation pass) to show it, so the sight proof must not hold
+            # the run: it is a separate, slower read-back at the end of the run (readback_sweep).
+            pub = submit_publish(driver)
+            accepted = pub is not None and pub.get("ok_status") is True
+            if accepted:
+                rid = str(call_optional(driver, "publish_comment_id") or "")
+                res.log.append(f"{c.comment_id}: tiktok accepted it (status_code 0, comment id "
+                               f"{rid or 'none'})")
+            else:
+                # No readable acceptance: fall back to the sight proof, which may still stop the run (fail closed).
+                rid = str(call_optional(driver, "publish_comment_id") or "")
+                what = f"reply under {c.comment_id}" + (f" (publish answer's comment id {rid})" if rid else "")
 
-            def proved() -> bool:
-                if rid:
-                    seen = call_optional(driver, "reply_id_in_thread", c.parent_id or c.comment_id, rid)
-                    if seen is True:
-                        return True
-                    if seen is False:          # the thread WAS read and the reply is not in it
-                        return False
-                return _our_reply_visible(driver, c.comment_id, p.reply, c.parent_id)
+                def proved() -> bool:
+                    if rid:
+                        seen = call_optional(driver, "reply_id_in_thread", c.parent_id or c.comment_id, rid)
+                        if seen is True:
+                            return True
+                        if seen is False:      # the thread WAS read and the reply is not in it
+                            return False
+                    return _our_reply_visible(driver, c.comment_id, p.reply, c.parent_id)
 
-            prove(proved, what=what, sleep=sleep)
+                prove(proved, what=what, sleep=sleep)
         except Exception as exc:                         # any doubt: stay at 'sending'->unsure, stop the run
             why = failure_note(exc)                      # the class AND what the step said, not just "TimeoutError"
             wire = submit_evidence(driver)               # ...and the submit's own evidence, on EVERY path
@@ -1586,8 +1596,10 @@ def run_live(
                 res.stopped = "verify_failed"
             res.log.append(f"{c.comment_id}: {why}")
             break
+        rid_sent = str(call_optional(driver, "publish_comment_id") or "") if accepted else ""
         ledger.mark(account, c.comment_id, "reply", STATUS_SENT,
-                    _sent_note(driver, c.comment_id))
+                    _sent_note(driver, c.comment_id,
+                               readback="" if not accepted else ("pending" if rid_sent else "uncheckable")))
         res.publish.append(_publish_row(driver, c))
         res.replied += 1
         acted += 1
@@ -1632,16 +1644,103 @@ def run_live(
             acted += 1
         prev_gap = pacing.inter_action_gap_sec(cfg, prev_gap_sec=prev_gap, rng=r)
         sleep(prev_gap)
+
+    # 6. THE SLOW READ-BACK (CTO live15). Every reply this run sent on TikTok's own word — and any earlier one
+    # whose visibility was never confirmed — is looked for ONCE now, slowly, and the row is annotated with what
+    # the page showed. It never stops the run, never re-posts, and never turns a send into a failure: from here on
+    # the run simply has no more actions to take. Capped, and every failure inside it is a note in the log.
+    if not res.stopped or res.stopped == "max_actions":
+        try:
+            readback_sweep(driver, ledger, account, res, limit=READBACK_PER_RUN, pause_s=READBACK_PAUSE_S,
+                           sleep=sleep)
+        except Exception as exc:                          # a read-back that fails is not a reason to lose the run
+            res.log.append(f"readback: not run ({type(exc).__name__}: {str(exc)[:120]})")
     return res
 
 
-def _sent_note(driver: Driver, comment_id: str) -> str:
+def _sent_note(driver: Driver, comment_id: str, readback: str = "") -> str:
     """What a sent reply leaves in the ledger beyond "verified": which submit mechanism the page answered, how
     many publish POSTs left the page, and TikTok's own answer (HTTP status, status_code, status_msg, and the id
     it returned). CTO iter 5 asked for the submit to be proved on the wire; this is that proof, kept where the
-    next run and the crash recovery read it. A driver that kept nothing says only "verified"."""
+    next run and the crash recovery read it. A driver that kept nothing says only "verified".
+
+    `readback` is the visibility state when the send is believed on the ANSWER alone (CTO live15: status_code 0
+    and a returned comment id is the send): "pending" until the slow read-back has looked for the reply and
+    "uncheckable" when the answer carried no id to look for."""
     wire = submit_evidence(driver)
-    return f"verified; {wire}" if wire else "verified"
+    base = f"verified; {wire}" if wire else "verified"
+    return f"{base}; readback={readback}" if readback else base
+
+
+READBACK_MARK = "readback="
+READBACK_PENDING = "readback=pending"
+
+
+def readback_targets(ledger: Ledger, account: str, limit: int) -> list[dict]:
+    """Sent replies whose visibility has not been confirmed: the slow read-back's queue, oldest first.
+
+    CTO live15: the answer (status_code 0 + a returned comment id) is the send, but the page took longer than the
+    run to show the reply — so looking for it must NOT hold the run, and must not be forgotten either. A sent row
+    is only queued while its note still says `readback=pending`; a row the run itself saw, or one already looked
+    for, is never queued again. Never raises."""
+    try:
+        rows = ledger.rows_by_status(account, STATUS_SENT)
+    except Exception:
+        return []
+    return [r for r in rows if READBACK_PENDING in (r.get("reason") or "")][:limit]
+
+
+def readback_note(row: dict, state: str, detail: str = "") -> str:
+    """The row's reason with its read-back state replaced. Keeps the whole submit record: the read-back only ever
+    ANNOTATES a sent row, it never rewrites what the wire said."""
+    reason = (row.get("reason") or "").replace(READBACK_PENDING, f"readback={state}")
+    if READBACK_MARK not in reason:
+        reason = f"{reason}; readback={state}".strip("; ")
+    return f"{reason} {detail}".strip()[:700]
+
+
+def readback_reply(driver: Driver, ledger: Ledger, reply_id: str, text: str, comment_id: str,
+                   parent_id: str = "") -> str:
+    """Look for one sent reply in the page's own replies and say what was found: "visible", "not_visible" or
+    "unreadable". Read-only: it opens the comment's thread and reads the page's own answer. By the id the publish
+    returned when there is one, otherwise by our text (the same fallback the verify uses)."""
+    if reply_id:
+        seen = call_optional(driver, "reply_id_in_thread", parent_id or comment_id, reply_id)
+        if seen is True:
+            return "visible"
+        if seen is False:
+            return "not_visible"
+        return "unreadable"
+    try:
+        visible = _our_reply_visible(driver, comment_id, text, parent_id)
+    except Exception:
+        return "unreadable"
+    return "visible" if visible else "not_visible"
+
+
+def readback_sweep(driver: Driver, ledger: Ledger, account: str, res: "LiveResult", *, limit: int = 3,
+                   pause_s: float = 0.0, sleep: Callable[[float], None] = time.sleep) -> None:
+    """The slow read-back, run at the END of a live run: for each sent reply whose visibility is still pending,
+    look for it once and record what was found. It NEVER stops the run and NEVER re-posts — a reply the page has
+    not shown yet is a note in the ledger, not a failure (CTO live15: answering every read-back failure had cost
+    the run its next comment). Read-only, capped, and every failure here is swallowed into the note."""
+    for row in readback_targets(ledger, account, limit):
+        if pause_s:
+            sleep(pause_s)
+        cid = row.get("subject") or ""
+        rid = _id_from_note(row.get("reason") or "")
+        try:
+            state = readback_reply(driver, ledger, rid, row.get("text") or "", cid)
+        except Exception as exc:                                  # a read that threw is still "not read"
+            state, exc_note = "unreadable", f"({type(exc).__name__})"
+        else:
+            exc_note = ""
+        detail = f"[{'by id' if rid else 'by text'}{(' ' + exc_note) if exc_note else ''}]"
+        if state != "unreadable":                                 # only a real look annotates the row
+            ledger.mark(account, cid, row.get("kind") or "reply", STATUS_SENT, readback_note(row, state, detail))
+        entry = {"comment_id": cid, "reply_id": rid, "state": state, "detail": detail.strip("[]")}
+        res.readback.append(entry)
+        res.log.append(f"readback {cid}: {state} {detail}".strip())
 
 
 def _publish_row(driver: Driver, c: "Comment") -> dict:
@@ -1846,6 +1945,8 @@ FIND_ROW_SCROLL_STEPS = 14             # how far post_reply scrolls the list to 
 #     case ENTER: e.preventDefault(); ("" !== i.text && x?.())     // x = the same submit the send button calls
 # So the act tries the mechanisms in turn and stops at the first one the page answers on the wire.
 PUBLISH_PATH = "/api/comment/publish"
+READBACK_PER_RUN = 3                   # how many sent-but-unseen replies one run looks for at the end
+READBACK_PAUSE_S = 2.0                 # ...pausing this long between those looks (a read, not an action)
 SUBMIT_MECHANISMS = ("dispatch", "click", "enter")   # page's own handler, real mouse click, the composer's Enter
 SUBMIT_WAIT_MS = 6000                  # how long one mechanism waits for the publish request before the next
 # The composer's React state is what the send handler reads (`f(e)=getInputStatus(e); M({text:o.text,...})`).
@@ -3517,7 +3618,8 @@ def main(argv: list[str] | None = None) -> int:
                     side.write_text(json.dumps({"replied": res.replied, "liked": res.liked, "unsure": res.unsure,
                                                 "stopped": res.stopped, "skipped": res.skipped,
                                                 "dm_sent": res.dm_sent, "publish": res.publish,
-                                                "log": res.log}, ensure_ascii=False, indent=2), encoding="utf-8")
+                                                "readback": res.readback, "log": res.log},
+                                               ensure_ascii=False, indent=2), encoding="utf-8")
                     print(f"live wire json: {side}")
                 if res.limit_card and args.limit_card_out:
                     args.limit_card_out.write_text(json.dumps(res.limit_card, ensure_ascii=False, indent=2),
