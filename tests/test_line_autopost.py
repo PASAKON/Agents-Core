@@ -40,12 +40,11 @@ ENDPOINTS = {"data": {"id": "deepseek/deepseek-v4.1-flash", "architecture": {"in
                            "supported_parameters": ["response_format"]}]}}
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 GKEY = "-".join(["AIza", "Sy", "TESTGEMINIKEY0123456789"])  # built at runtime, like KEY
-FALLBACK_MODEL = "google/gemini-3.8-flash"
-GEMINI_ENDPOINTS = {"data": {"id": FALLBACK_MODEL, "architecture": {"input_modalities": ["text"]},
-                             "endpoints": [{"tag": "google-ai-studio", "provider_name": "Google AI Studio",
-                                            "pricing": {"prompt": "0.00000075", "completion": "0.00000375"},
-                                            "supported_parameters": ["structured_outputs", "response_format",
-                                                                     "reasoning", "max_tokens"]}]}}
+# CEO 2026-12-16 (Q-20261216-0128-d227): the fallback of --backend gemini is DeepSeek on OpenRouter, so it
+# resolves against ENDPOINTS above (wafer/us, the same endpoint the openrouter backend pins) and not against
+# any Gemini endpoint. Its prices are 0.00000005 in / 0.00000048 out, its budget MAX_TOKENS, its switch on.
+FALLBACK_MODEL = "deepseek/deepseek-v4.1-flash"
+FALLBACK_PRICE_IN, FALLBACK_PRICE_OUT = 0.00000005, 0.00000048
 POOL = [  # distinct on purpose: two posts at >= 85% similarity are rejected
     ["วันนี้มีข่าวเมกา 2 ทุ่มครึ่งนะครับ", "คืนนี้อาจจะไม่รถไฟเหาะเท่าเมื่อวาน"],
     ["อีกครึ่งชั่วโมงอังกฤษประกาศเงินเฟ้อนะครับ", "คนเทรด GBPUSD ระวังสเปรดถ่างหน่อย"],
@@ -89,7 +88,7 @@ class FakeNet:
             return r
         if url.endswith("/endpoints"):
             self.meta_calls.append((url, key))
-            return GEMINI_ENDPOINTS if FALLBACK_MODEL in url else self.endpoints
+            return self.endpoints
         if url == gw.GEMINI_CHAT:
             self.google_calls.append({"payload": payload, "key": key})
             r = self.google(payload, len(self.google_calls))
@@ -1100,7 +1099,7 @@ def test_the_default_backend_is_gemini_and_the_outbound_body_carries_no_openrout
     s = summary(tmp_path)
     assert (s["backend"], s["model"], s["provider"]) == ("gemini", "gemini-3.8-flash", "google-ai-studio")
     assert s["routing"] == {"calls_by_route": {"google": 3}, "fallbacks": 0, "rows_by_backend_used": {"google": 3}}
-    assert s["fallback_model"] == gw.DEFAULT_FALLBACK_MODEL and s["fallback_provider"] == "google-ai-studio"
+    assert s["fallback_model"] == gw.DEFAULT_FALLBACK_MODEL and s["fallback_provider"] == "wafer/us"
 
 
 def test_a_google_402_falls_back_to_openrouter_once_per_call_and_the_row_says_which_route_ran(gem, tmp_path, capsys):
@@ -1110,7 +1109,7 @@ def test_a_google_402_falls_back_to_openrouter_once_per_call_and_the_row_says_wh
     assert len(gem.google_calls) == len(gem.chat_calls) == len(rows) == 3
     f = gem.chat_calls[0]
     assert f["payload"]["model"] == gw.DEFAULT_FALLBACK_MODEL and f["key"] == KEY
-    assert f["payload"]["provider"] == {"order": ["google-ai-studio"], "allow_fallbacks": False}
+    assert f["payload"]["provider"] == {"order": ["wafer/us"], "allow_fallbacks": False}
     assert (rows[0]["status"], rows[0]["backend"], rows[0]["backend_used"], rows[0]["fallbacks"]) == \
            ("ok", "google", "openrouter", 1)
     assert all(r["backend_used"] == "openrouter" and r["fallbacks"] == 1 for r in rows)
@@ -1174,8 +1173,10 @@ def test_both_routes_share_one_cap_and_the_reply_tokens_price_the_fallback(gem, 
                              "usage": {"prompt_tokens": 1000, "completion_tokens": 500}}  # no usage.cost
     assert gw.main(gem_args(tmp_path, rooms="VIP", cap="1")) == 0
     rows = week(tmp_path)
-    assert rows[0]["cost_usd"] == pytest.approx(0.002625)  # 1000 x $0.75/MTok + 500 x $3.75/MTok, fallback prices
-    assert summary(tmp_path)["spent_usd"] == pytest.approx(0.002625 * len(rows))
+    # 1000 x $0.05/MTok + 500 x $0.48/MTok: the fallback's OWN endpoint prices, not the Google table's
+    assert rows[0]["cost_usd"] == pytest.approx(0.00029)
+    assert rows[0]["backend_used"] == "openrouter"
+    assert summary(tmp_path)["spent_usd"] == pytest.approx(0.00029 * len(rows))
 
 
 def test_a_cap_that_fits_google_but_not_the_fallback_stops_the_run_without_spending(gem, tmp_path, monkeypatch):
@@ -1210,28 +1211,56 @@ def test_the_openrouter_backend_keeps_its_own_default_model(net, tmp_path):
     assert week(tmp_path)[0]["backend_used"] == "openrouter"
 
 
-def test_the_gemini_routes_get_a_reply_budget_the_thinking_fits_in(gem, tmp_path):
+def test_the_google_route_gets_a_reply_budget_the_thinking_fits_in_and_the_fallback_does_not(gem, tmp_path):
     """Measured on 2026-12-16: with the DeepSeek budget (900) Gemini 3.8 Flash's mandatory thinking ate the
-    whole reply and all 22 slots came back cut mid-JSON. Both Gemini routes now carry GEMINI_MAX_TOKENS."""
+    whole reply and all 22 slots came back cut mid-JSON. The Google route alone carries GEMINI_MAX_TOKENS;
+    the fallback is DeepSeek, which needs no thinking room and keeps the openrouter route's 900."""
     gem.chat = lambda p, n: ok_reply(POOL[(n - 1) % len(POOL)], cost=0.001)
     assert gw.main(gem_args(tmp_path, rooms="VIP")) == 0
-    assert gem.google_calls[0]["payload"]["max_tokens"] == gw.GEMINI_MAX_TOKENS > gw.MAX_TOKENS
+    g = gem.google_calls[0]["payload"]
+    assert g["max_tokens"] == gw.GEMINI_MAX_TOKENS > gw.MAX_TOKENS
+    assert g["model"] == gw.DEFAULT_GEMINI_MODEL and "reasoning" not in g  # mandatory: the switch is a no-op
     f = gem.chat_calls[0]["payload"]
-    assert f["max_tokens"] == gw.GEMINI_MAX_TOKENS
-    assert "reasoning" not in f  # Gemini's reasoning is mandatory: asking for it off is a no-op
-    assert gem.endpoints is not None and gem.google_calls[0]["payload"]["model"] == gw.DEFAULT_GEMINI_MODEL
+    assert f["max_tokens"] == gw.MAX_TOKENS == 900 and f["model"] == gw.DEFAULT_FALLBACK_MODEL
+    assert f["reasoning"] == {"enabled": False}  # the openrouter route's own switch, kept
 
 
-def test_the_fallback_reserve_is_priced_at_the_gemini_budget_and_so_is_the_google_one():
+def test_the_default_fallback_model_is_deepseek_on_the_openrouter_providers_endpoint():
+    """CEO 2026-12-16 (Q-20261216-0128-d227): no Gemini top-up, so the fallback is DeepSeek, not Gemini."""
+    assert gw.DEFAULT_FALLBACK_MODEL == "deepseek/deepseek-v4.1-flash" == gw.DEFAULT_MODEL
+    assert gw.DEFAULT_FALLBACK_PROVIDER == gw.DEFAULT_PROVIDER == "wafer/us"
+    assert "gemini" not in gw.DEFAULT_FALLBACK_MODEL.lower()
+
+
+def test_a_fallback_call_is_priced_and_budgeted_as_deepseek_not_as_gemini(gem, tmp_path):
+    """One call: the Google route's own reserve (Gemini prices, 8192), then the fallback's (DeepSeek prices,
+    900) — the cap covers both together and neither borrows the other's numbers."""
+    gem.chat = lambda p, n: {"choices": ok_reply(POOL[0])["choices"], "usage": {"prompt_tokens": 1000,
+                                                                               "completion_tokens": 500}}
+    assert gw.main(gem_args(tmp_path, rooms="VIP", cap="1")) == 0
+    s = summary(tmp_path)
+    assert (gw.GEMINI_MAX_TOKENS, gw.MAX_TOKENS) == (8192, 900)
+    assert s["reply_budget"] == {"google": 8192, "fallback": 900}  # one budget per route, not one for both
+    f = gem.chat_calls[0]["payload"]
+    assert f["max_tokens"] == gw.MAX_TOKENS and "reasoning" in f  # the fallback runs on DeepSeek's terms
+    assert week(tmp_path)[0]["cost_usd"] == pytest.approx(1000 * 5e-8 + 500 * 4.8e-7)  # wafer/us, not $0.75/$3.75
+
+
+def test_the_google_reserve_is_priced_at_its_own_budget_and_the_fallback_at_the_deepseek_one(gem):
     ep = gw.gemini_endpoint("gemini-3.8-flash")
     assert ep.max_tokens == gw.GEMINI_MAX_TOKENS and ep.reasoning is False
-    fep = gw.as_gemini_route(gw.Endpoint("google-ai-studio", 0.75e-6, 3.75e-6, None, True, ["text"]))
-    assert (fep.max_tokens, fep.reasoning) == (gw.GEMINI_MAX_TOKENS, False) and fep.price_in == 0.75e-6
+    # the defaults resolve to the endpoint the openrouter route pins, on that endpoint's own prices
+    fep = gw.resolve_endpoint(gw.DEFAULT_FALLBACK_MODEL, gw.DEFAULT_FALLBACK_PROVIDER)
+    assert (fep.tag, fep.max_tokens, fep.price_in, fep.price_out) == ("wafer/us", gw.MAX_TOKENS, 0.05e-6, 0.48e-6)
     run = gw.Run("k", "gemini-3.8-flash", ep, 1.0, "s", route=gw.ROUTE_GOOGLE,
-                 fallback=gw.Target(gw.ROUTE_OPENROUTER, "google/gemini-3.8-flash", "k2", fep))
+                 fallback=gw.Target(gw.ROUTE_OPENROUTER, gw.DEFAULT_FALLBACK_MODEL, "k2", fep))
     msg = [{"role": "user", "content": "x" * 100}]
     assert run.reserve(msg) == pytest.approx((100 + 64) * 0.75e-6 + gw.GEMINI_MAX_TOKENS * 3.75e-6)
-    assert run._reserve(msg, run.fallback) == pytest.approx((100 + 64) * 0.75e-6 + gw.GEMINI_MAX_TOKENS * 3.75e-6)
+    assert run._reserve(msg, run.fallback) == pytest.approx((100 + 64) * 0.05e-6 + gw.MAX_TOKENS * 0.48e-6)
+    assert run._reserve(msg, run.fallback) < run.reserve(msg)  # the fallback is the cheaper reservation
+    # a reply from the fallback with no usage.cost is charged at the fallback's prices, never Google's
+    assert run.cost_of({"usage": {"prompt_tokens": 1000, "completion_tokens": 500}, "_route": "openrouter",
+                        "_reserve": 9}) == pytest.approx(1000 * 0.05e-6 + 500 * 0.48e-6)
 
 
 def test_the_openrouter_backend_keeps_the_900_token_budget_and_its_reasoning_switch(net, tmp_path):

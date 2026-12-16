@@ -13,7 +13,8 @@ Two routes, chosen by --backend (CEO 2026-12-16, Q-20261216-0128-d227 and his ch
   gemini (default)  Google direct, POST <GEMINI_CHAT>, key GEMINI_API_KEY, model a bare id, priced from the
                     table in this file (Google's OpenAI-compatible reply carries tokens, not a cost).
                     A 402 (an empty prepay, seen live on 2026-12-16), a 429, any 5xx or no answer at all
-                    (a timeout) falls back ONCE per call to the OpenRouter route below, same model.
+                    (a timeout) falls back ONCE per call to the OpenRouter route below, with DeepSeek
+                    (DEFAULT_FALLBACK_MODEL) on the provider the openrouter route pins.
   openrouter        the OpenRouter route only, exactly as before this change (pinned provider, prices read
                     from the endpoint, cost from usage.cost), model author/slug, key OPENROUTER_API_KEY.
 
@@ -43,7 +44,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 
@@ -65,16 +66,21 @@ BACKEND_GEMINI, BACKEND_OPENROUTER = "gemini", "openrouter"
 ROUTE_GOOGLE, ROUTE_OPENROUTER = "google", "openrouter"  # what a row records as backend_used
 DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"  # --backend openrouter
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"  # --backend gemini: a bare Google id
-DEFAULT_FALLBACK_MODEL = "google/gemini-3.8-flash"  # --backend gemini: the same model over OpenRouter
-DEFAULT_FALLBACK_PROVIDER = "google-ai-studio"  # ... on the first-party endpoint of that model
 DEFAULT_PROVIDER = "wafer/us"  # $0.05 in / $0.48 out per MTok, structured outputs, the price in the brief
+# CEO 2026-12-16 (Q-20261216-0128-d227): there is no Gemini top-up, so what --backend gemini falls back to is
+# DeepSeek over OpenRouter, on the provider the openrouter route already pins for it. It is not Gemini: it
+# keeps the openrouter route's reply budget (MAX_TOKENS), and it is priced at this endpoint's own prices.
+DEFAULT_FALLBACK_MODEL = "deepseek/deepseek-v4.1-flash"
+DEFAULT_FALLBACK_PROVIDER = DEFAULT_PROVIDER
 # USD per 1M tokens, paid tier, read from ai.google.dev/gemini-api/docs/pricing on 2026-12-16:
 # gemini-3.8-flash costs $0.75 in / $3.75 out through 2026-12-31, $1.50 in from 2027-01-01. Google's
 # OpenAI-compatible reply carries no cost field, so the cap can only be enforced from this table.
 PRICE_DATE = "2026-12-16"
 GEMINI_PRICES = {"gemini-3.8-flash": (0.75, 3.75)}
 # Gemini 3.8 Flash's reasoning is mandatory (OpenRouter model metadata: "mandatory": true) and its thinking
-# tokens are billed and counted as output, so the reply budget has to hold the thinking plus the JSON.
+# tokens are billed and counted as output, so the reply budget of the GOOGLE route has to hold the thinking
+# plus the JSON. Measured 2026-12-16: at the DeepSeek budget (900) every Gemini reply came back cut mid-JSON.
+# The fallback route is DeepSeek, which needs no such room, and keeps MAX_TOKENS.
 GEMINI_MAX_TOKENS = 8192
 FALLBACK_HTTP = (402, 429)  # the failures that hand the call to the fallback: these, any 5xx, or no answer
 TH = timezone(timedelta(hours=7))  # Thailand has no DST
@@ -762,14 +768,6 @@ def gemini_endpoint(model: str) -> Endpoint:
     return Endpoint("google-ai-studio", pin / 1e6, pout / 1e6, strict_format(), False, ["text"], GEMINI_MAX_TOKENS)
 
 
-def as_gemini_route(ep: Endpoint) -> Endpoint:
-    """The OpenRouter route of --backend gemini runs the same model as the Google route does, so it gets the
-    same reply budget and no reasoning switch: Gemini's reasoning is mandatory, it cannot be turned off and
-    it is billed as output, so a budget of MAX_TOKENS (the DeepSeek value) leaves the reply cut mid-JSON
-    (measured on 2026-12-16: 22 of 22 slots, every reply 44 to 81 characters)."""
-    return replace(ep, reasoning=False, max_tokens=GEMINI_MAX_TOKENS)
-
-
 def resolve_endpoint(model: str, wanted: str) -> Endpoint:
     if not re.fullmatch(r"[a-z0-9._-]+/[a-z0-9._:-]+", model):
         raise SetupError(f"model id {model!r} does not look like author/slug")
@@ -1338,11 +1336,11 @@ def build_parser() -> argparse.ArgumentParser:
                                     f"{BACKEND_OPENROUTER}: an author/slug OpenRouter id (default {DEFAULT_MODEL})")
     ap.add_argument("--provider", default=DEFAULT_PROVIDER, help="OpenRouter endpoint tag to pin, e.g. wafer/us")
     ap.add_argument("--fallback-model", default=DEFAULT_FALLBACK_MODEL,
-                    help=f"--backend {BACKEND_GEMINI}: the OpenRouter id the fallback sends (same model, "
-                         f"default {DEFAULT_FALLBACK_MODEL})")
+                    help=f"--backend {BACKEND_GEMINI}: the OpenRouter id the fallback sends (the openrouter "
+                         f"route's own model, default {DEFAULT_FALLBACK_MODEL})")
     ap.add_argument("--fallback-provider", default=DEFAULT_FALLBACK_PROVIDER,
-                    help=f"--backend {BACKEND_GEMINI}: the OpenRouter endpoint tag the fallback pins "
-                         f"(default {DEFAULT_FALLBACK_PROVIDER})")
+                    help=f"--backend {BACKEND_GEMINI}: the OpenRouter endpoint tag the fallback pins, on that "
+                         f"route's terms (default {DEFAULT_FALLBACK_PROVIDER})")
     ap.add_argument("--max-usd", required=True, type=cap_number, help="never spend more than this, in USD")
     ap.add_argument("--out", required=True, help="output directory (must not hold a week.jsonl yet)")
     ap.add_argument("--dry-run", action="store_true", help="required: this tool never posts or queues anything")
@@ -1389,8 +1387,9 @@ def main(argv: list[str] | None = None) -> int:
             events, bad, feeds = load_calendar(days, today_th())
         if a.backend == BACKEND_GEMINI:
             ep = gemini_endpoint(a.model)  # the Google route carries no provider pin and no endpoint read
-            # OpenRouter prices, capabilities and hop count for the fallback, on the same model's terms
-            fep = as_gemini_route(resolve_endpoint(a.fallback_model, a.fallback_provider))
+            # the fallback is DeepSeek on OpenRouter, on that route's own terms: its endpoint prices, its
+            # reply budget (MAX_TOKENS) and its reasoning switch. Only the Google route carries GEMINI_MAX_TOKENS
+            fep = resolve_endpoint(a.fallback_model, a.fallback_provider)
         else:
             ep, fep = resolve_endpoint(a.model, a.provider), None
         voice, sources = load_voice(core)
@@ -1405,9 +1404,11 @@ def main(argv: list[str] | None = None) -> int:
     system = build_system(voice, examples)
     say(f"calendar: {len(events)} events ({bad} unreadable rows skipped), Bangkok time, from {', '.join(feeds)}")
     if fep is not None:
-        say(f"backend: {a.backend} -> {GEMINI_CHAT} with {GEMINI_KEY_NAME}, prices read {PRICE_DATE}; a "
+        say(f"backend: {a.backend} -> {GEMINI_CHAT} with {GEMINI_KEY_NAME}, prices read {PRICE_DATE}, "
+            f"max_tokens {ep.max_tokens}; a "
             f"{'/'.join(str(s) for s in FALLBACK_HTTP)}, a 5xx or no answer falls back once per call to "
-            f"{a.fallback_model} pinned to {fep.tag} with {KEY_NAME}")
+            f"{a.fallback_model} pinned to {fep.tag} with {KEY_NAME}, "
+            f"${fep.price_in * 1e6:g} in / ${fep.price_out * 1e6:g} out per MTok, max_tokens {fep.max_tokens}")
     say(f"endpoint: {a.model} pinned to {ep.tag}, ${ep.price_in * 1e6:g} in / ${ep.price_out * 1e6:g} out per MTok, "
         f"response_format={ep.response_format['type'] if ep.response_format else 'none'}, input {','.join(ep.modalities)}")
     say(f"voice: " + ", ".join(f"{s['skill']}={s['source']}" for s in sources) + f"; system prompt {len(system)} chars")
