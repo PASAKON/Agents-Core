@@ -245,19 +245,50 @@ class _Keyboard:
         self._page.keys.append(key)
 
 
+class _FrameRoot:
+    """A frame-scoped locator root: `locator(sel)` searches THAT frame's document.
+
+    Stands in for Playwright's `FrameLocator` / `Frame`, which both expose `.locator()` — the driver
+    needs nothing else from a frame, which is the point of driving `frame_locator`.
+    """
+
+    def __init__(self, page: "FixturePage", url: str, src: str | None = None,
+                 exists: bool = True) -> None:
+        # `src is None` means the page's own frame. The document is read on EVERY call, so a frame
+        # that is still loading really does change under a polling driver.
+        self._page, self.url, self._src, self.exists = page, url, src, exists
+
+    def _doc(self) -> "_DocParser":
+        return self._page._root if self._src is None else self._page._frame_doc(self._src)
+
+    def locator(self, selector: str) -> "_Locator":
+        if not self.exists:            # no such iframe: Playwright matches nothing, and so must this
+            return _Locator(self._page, [])
+        doc = self._doc()
+        if selector == "body":
+            return _Locator(self._page, [doc.root])
+        return _Locator(self._page, _descendants(doc.root, selector))
+
+
 class FixturePage:
     """A page whose documents come from `docs` (url fragment -> HTML) and which records every act.
 
     `typed` and `clicks` are the point: a test asserts they stay EMPTY when a send must not happen.
     `signed_out=True` models the Browser Home having lost its session: every navigation lands on the
     login page, which is what the real site does, and the driver must refuse instead of driving it.
+
+    A fixture `<iframe>` is loaded from the document its `data-fixture` names.
+    `frame_loads_after=N` models TikTok's Business Suite frame: for its first N polls the frame
+    holds ONLY the header hooks (`frame_loading.html`) — it is still loading, exactly as the CTO's
+    live probe found it at 12 s.
     """
 
     def __init__(self, docs: dict[str, str], url: str = "https://www.tiktok.com/messages",
-                 signed_out: bool = False) -> None:
+                 signed_out: bool = False, frame_loads_after: int = 0) -> None:
         self.docs = docs
         self.url = url
         self.signed_out = signed_out
+        self.frame_loads_after = frame_loads_after
         self.typed: list[str] = []
         self.clicks: list[str] = []
         self.keys: list[str] = []
@@ -274,10 +305,17 @@ class FixturePage:
         return "<!doctype html><body><p>nothing here</p></body>"
 
     def goto(self, url: str, wait_until: str | None = None) -> None:
-        self.url = "https://www.tiktok.com/login" if self.signed_out else url
+        self.url = "https://www.tiktok.com/login" if self.signed_out else self._redirected(url)
         parser = _DocParser()
         parser.feed(self._doc_for(self.url))
         self._root = parser
+
+    def _redirected(self, url: str) -> str:
+        """The live redirect the CTO measured: www.tiktok.com/messages lands on the Business Suite
+        page. Only when the fixture set has that page, so the older-layout tests stay as they are."""
+        if "business-suite/messages" in self.docs and url.rstrip("/").endswith("tiktok.com/messages"):
+            return "https://www.tiktok.com/business-suite/messages?lang=en"
+        return url
 
     def open_from(self, element: _El) -> None:
         """A control with `data-href` opens that page when clicked — that is how a thread opens."""
@@ -300,6 +338,42 @@ class FixturePage:
 
     def wait_for_timeout(self, ms: int) -> None:
         self.waits += 1
+        if self.frame_loads_after > 0:
+            self.frame_loads_after -= 1        # the chat frame finishes loading after N polls
+
+    # ── frames (the Business Suite chat UI lives in one) ──────────────────────────────────────
+    def _iframe_srcs(self) -> list[str]:
+        return [el.attrs.get("src", "") for el in _descendants(self._root.root, "iframe")]
+
+    def _frame_doc(self, src: str) -> "_DocParser":
+        """The iframe's document: `frame_loading.html` while it is still loading, else its fixture."""
+        name = "frame_loading.html"
+        for el in _descendants(self._root.root, "iframe"):
+            if el.attrs.get("src", "") == src and self.frame_loads_after <= 0:
+                name = el.attrs.get("data-fixture") or "frame_loading.html"
+                break
+        try:
+            html = _fixture(name)
+        except OSError:
+            html = "<!doctype html><body></body>"
+        parser = _DocParser()
+        parser.feed(html)
+        return parser
+
+    def frame_locator(self, selector: str) -> _FrameRoot:
+        """Playwright's `page.frame_locator(css)`: a root scoped to the matching iframe."""
+        for src in self._iframe_srcs():
+            if _matches(_El("iframe", [("src", src)], None), selector):
+                return _FrameRoot(self, src, src)
+        return _FrameRoot(self, "", "", exists=False)             # no iframe matched
+
+    @property
+    def frames(self) -> list[_FrameRoot]:
+        """Playwright's `page.frames`: the main frame first, then each iframe."""
+        out = [_FrameRoot(self, self.url)]
+        for src in self._iframe_srcs():
+            out.append(_FrameRoot(self, src, src))
+        return out
 
 
 def _fixture(name: str) -> str:
@@ -595,6 +669,108 @@ def test_read_thread_marks_an_image_or_sticker_as_not_text() -> None:
     assert state.incoming_text == ""
 
 
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 4b. The Business Suite frame — the chat UI is inside an IFRAME (CTO live probe 2026-12-17)
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def _suite_docs(**overrides: str) -> dict[str, str]:
+    """The same pages, served the way the live site serves them: /messages redirects to the Business
+    Suite page, and every thread document sits inside that page's iframe."""
+    docs = _docs()
+    docs["business-suite/messages"] = _fixture("business_suite.html")
+    docs["/messages/@synth_user_01"] = _fixture("business_thread.html")
+    docs["/messages/@synth_user_05"] = _fixture("business_thread_empty.html")
+    docs.update(overrides)
+    return docs
+
+
+def test_read_inbox_follows_the_redirect_into_the_frame() -> None:
+    """Querying the top document read 0 rows live, because the rows are in the iframe."""
+    page = FixturePage(_suite_docs())
+    inbox = _browser(page).read_inbox()
+    assert [i["handle"] for i in inbox] == ["synth_user_01", "synth_user_02"]
+    assert [i["unread"] for i in inbox] == [True, False]
+    assert "business-suite" in page.url
+    assert page.locator("[data-e2e='chat-list-item']").count() == 0        # nothing in the page...
+    frame = page.frame_locator("iframe[src*='tiktok.com/messages']")
+    assert frame.locator("[data-e2e='chat-list-item']").count() == 2       # ...it is all in the frame
+    assert page.typed == [] and page.clicks == []
+
+
+def test_read_inbox_waits_for_the_frame_instead_of_calling_it_empty() -> None:
+    """A frame that is still loading must be waited for, not read as "no new DMs"."""
+    page = FixturePage(_suite_docs(), frame_loads_after=2)
+    inbox = _browser(page).read_inbox()
+    assert [i["handle"] for i in inbox] == ["synth_user_01", "synth_user_02"]
+    assert page.waits >= 2
+
+
+def test_read_inbox_refuses_when_the_frame_never_finishes_loading() -> None:
+    page = FixturePage(_suite_docs(), frame_loads_after=999)
+    with pytest.raises(Exception) as exc:
+        _browser(page).read_inbox()
+    assert "still loading" in str(exc.value)
+    assert page.typed == []
+
+
+def test_read_thread_reads_the_bubbles_inside_the_frame() -> None:
+    page = FixturePage(_suite_docs())
+    state = _browser(page).read_thread("synth_user_01")
+    assert state.exists is True
+    assert [m.kind for m in state.messages] == ["text", "text"]
+    assert state.messages[0].text == "สนใจรีเบตครับ"
+    assert page.typed == []
+
+
+def test_send_dm_through_the_frame_refuses_while_the_frame_is_unreadable() -> None:
+    """`exists is None` must never be read as "the one-shot is unspent"."""
+    page = FixturePage(_suite_docs(), frame_loads_after=999)
+    with pytest.raises(DmRefused) as exc:
+        _browser(page).send_dm("synth_user_01", "สวัสดีครับ")
+    assert exc.value.kind == "unreadable"
+    assert page.typed == []
+
+
+def test_live_send_types_each_line_inside_the_frame(tmp_path: Path) -> None:
+    page = FixturePage(_suite_docs())
+    browser = _browser(page, dry_run=False, env={"BL_DM_LIVE": "1"},
+                       state_dir=_state_with_approval(page))
+    result = browser.send_dm("synth_user_05", "ส่วนแรก\nบรรทัดสอง")
+    assert result["status"] == "sent" and result["sent_parts"] == 1
+    # one insert per line (the CTO's fix: per-key typing drops Thai marks), inside the frame
+    assert page.typed == ["ส่วนแรก", "บรรทัดสอง"]
+    assert page.keys == ["Shift+Enter"]
+    assert any("Send" in click for click in page.clicks)
+
+
+def test_probe_census_lists_every_frame_without_any_message_text(tmp_path: Path) -> None:
+    """The CTO's one-run ask: per frame, a census of data-e2e values, and never message text."""
+    page = FixturePage(_suite_docs())
+    out = _browser(page, state_dir=tmp_path).probe()
+    assert out["frame_ready"] is True
+    assert out["sent"] == 0 and out["typed"] == 0
+    # the frame that was actually driven, and what it offers
+    assert out["chat_frame"].startswith("iframe[src*='tiktok.com/messages']")
+    assert out["chat_frame_census"] == {"chat-list": 1, "chat-list-item": 2}
+    chat_frames = [f for f in out["frames"] if f["is_chat_frame"]]
+    assert len(chat_frames) == 1
+    # the top page: its iframes named, and the Comments surface visible (recorded, not built)
+    top = out["frames"][0]
+    assert top["iframes"][0]["src"].startswith("https://www.tiktok.com/messages")
+    assert any("comments" in value for value in top["data_e2e"])
+    # a census is attribute values and counts only: no bubble text, no handle
+    blob = json.dumps(out["frames"], ensure_ascii=False)
+    assert "สนใจรีเบตครับ" not in blob and "synth_user" not in blob
+
+
+def test_probe_reports_a_chat_frame_that_never_finished_loading(tmp_path: Path) -> None:
+    page = FixturePage(_suite_docs(), frame_loads_after=999)
+    out = _browser(page, state_dir=tmp_path).probe()
+    assert out["frame_ready"] is False
+    assert sorted(out["chat_frame_census"]) == ["inbox-icon", "search-box", "top-dm-icon"]
+    assert "still loading" in out["error"]
+    assert page.typed == [] and "Send" not in page.clicks
+
+
 def test_send_dm_dry_run_plans_and_types_nothing(tmp_path: Path) -> None:
     page = FixturePage(_docs())
     browser = _browser(page, state_dir=tmp_path)
@@ -638,7 +814,7 @@ def test_live_send_types_and_sends_each_part(tmp_path: Path) -> None:
     browser = _browser(page, dry_run=False, state_dir=state, env={"BL_DM_LIVE": "1"})
     result = browser.send_dm("synth_user_05", "ส่วนแรก\nบรรทัดสอง")
     assert result["status"] == "sent" and result["sent_parts"] == 1
-    assert page.typed == ["ส่วนแรก", "บรรทัดสอง"]        # one type() per line, never a bare Enter
+    assert page.typed == ["ส่วนแรก", "บรรทัดสอง"]        # one insert per line, never a bare Enter
     assert page.keys == ["Shift+Enter"]                 # a newline is a soft break, not a send
 
 
@@ -680,6 +856,21 @@ def test_probe_exits_non_zero_when_it_could_not_read(tmp_path: Path,
     out = json.loads(capsys.readouterr().out)
     assert rc == 4 and "SignedOut" in out["error"]
     assert page.typed == [] and page.clicks == []
+
+
+def test_cli_probe_exits_non_zero_while_the_chat_frame_is_still_loading(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CTO's own command must say "not read yet" with its exit code, and still print the census
+    so one run is enough to see what the frame did offer."""
+    page = FixturePage(_suite_docs(), frame_loads_after=999)
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(page, state_dir=tmp_path))
+    rc = cli.main(["probe", "--state-dir", str(tmp_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1 and out["frame_ready"] is False
+    assert sorted(out["chat_frame_census"]) == ["inbox-icon", "search-box", "top-dm-icon"]
+    assert any(frame["is_chat_frame"] for frame in out["frames"])
+    assert page.typed == [] and "Send" not in page.clicks
 
 
 def test_pace_caps_quiet_hours_and_gap(bl_config: dict[str, Any]) -> None:

@@ -1,0 +1,16 @@
+<!doctype html>
+<!-- SYNTHETIC fixture: what www.tiktok.com/messages REDIRECTS to — the Business Suite messages page
+     (CTO live probe 2026-12-17). The chat UI is inside an IFRAME whose src starts
+     https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business..., so a driver that
+     queries the top document reads nothing. The fake page loads the iframe's document from
+     `data-fixture` (synthetic-only hook), and the top page carries the Business Suite switches the
+     CTO saw, including the Comments tab that is a possible comment-reply surface (not built). -->
+<html lang="en"><body>
+  <div data-e2e="biz-header"></div>
+  <div data-e2e="social-switch-index-0-/comments"></div>
+  <div data-e2e="video-list-index-0-synth_video_01"></div>
+  <iframe
+    src="https://www.tiktok.com/messages?allow_label=true&amp;lang=en&amp;scene=business_hub"
+    title="Messages"
+    data-fixture="inbox.html"></iframe>
+</body></html>
