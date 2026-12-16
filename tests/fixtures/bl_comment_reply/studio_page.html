@@ -7,7 +7,7 @@
      (the list asks the server for the next 20 when its last cell scrolls into view; a "View N replies"
      control asks for the replies). Every name, text and id in it is made up by the test. __VARIANT__ is
      replaced by the test: ok | renamed | legacy | silent | noisy | noeditor | nosend | prefilled | drift | slow |
-     lostfirst | virtual.
+     lostfirst | virtual | sendmouse | senddispatch | sendenter | senddead | sendstatestale.
 
      Two more variants model what the CTO saw on 2026-12-16 (iteration 4), where clicking Reply changed nothing in his
      tab: `covered` (a transparent element sits over every Reply cell, so a real mouse click lands on it and the
@@ -24,7 +24,16 @@
      clicking the row's Reply cell TOGGLES an inline editor open/closed; the editor is
      components_CommentInputEditor_FlexRow holding a PLAIN TEXTAREA with placeholder "Reply to comment"; its send
      control (components_CommentInputEditor_TUXButton, no text, no aria-label) EXISTS ONLY WHILE THE BOX HOLDS
-     TEXT. Those three behaviours are what the driver has to get right; no real comment text is used anywhere. -->
+     TEXT. Those three behaviours are what the driver has to get right; no real comment text is used anywhere.
+
+     THE SUBMIT (CTO iter 5, 2026-12-17): the send control POSTs to /api/comment/publish/ — the path the Studio
+     bundle itself calls (`api_comment_publish`), and the only thing that counts as "it went". Five synthetic send
+     builds model what a click can do to the page: `sendmouse` (only a real mouse click submits), `senddispatch`
+     (a real mouse click is swallowed, exactly as the Reply cell behaved live; the handler fired from the DOM
+     works), `sendenter` (no click submits; the composer's own Enter does), `senddead` (nothing submits — the
+     silent no-op of live12/live13) and `sendstatestale` (a controlled box whose own copy of the text never
+     moves, so a submit would post an empty comment). The plain `ok` build submits on a click, and Enter works
+     there too, because on the real page the composer's onKeyDown posts on ENTER. -->
 <div id="list"></div>
 <script>
 const V = "__VARIANT__";
@@ -53,14 +62,34 @@ function buildEditor(col, V, cid) {
   const icons = add(el("div", null, {class: "icon-container"}),
     el("button", null, {class: "icon-button"}), el("button", null, {class: "icon-button"}));
   add(root, line, icons);
-  // the send control: TUXButton--primary, no text, no aria-label — and it only EXISTS while the box has text
-  const send = el("button", "components_CommentInputEditor_TUXButton", {class: "TUXButton TUXButton--primary", type: "button"});
-  send.addEventListener("click", () => {
+  // the send control: TUXButton--primary, no text, no aria-label — and it only EXISTS while the box has text.
+  // It holds an icon INSIDE it, exactly like the real build (measured live 2026-12-17: elementFromPoint at the
+  // button's centre returned the SVG `path`), so a real mouse click's target is the icon, not the button.
+  const send = el("button", "components_CommentInputEditor_TUXButton",
+                  {class: "TUXButton TUXButton--primary", type: "button", "aria-disabled": "false"});
+  send.appendChild(el("span", null, {class: "TUXButton-iconContainer"}));
+  const post = () => {                                // what the page does when its submit runs: POST, then clear
     window.__clicked.push("post");
     window.__posted.push(box.value);
     window.__postedFor.push(cid);
-    close();
+    return fetch("/api/comment/publish/?aid=1988&cid=" + cid + "&text=" + encodeURIComponent(box.value),
+                 {method: "POST"}).then(close, close);
+  };
+  send.addEventListener("click", (e) => {
+    // Four synthetic send builds, all of them measured somewhere on 2026-12-17 (CTO iter 5):
+    if (V === "sendmouse" && !e.isTrusted) return;    // only a REAL mouse click reaches the handler
+    if (V === "senddispatch" && e.isTrusted) return;  // a real mouse click is swallowed; the handler fired by DOM still works
+    if (V === "sendenter" || V === "senddead") return;  // clicking never submits in these two builds
+    post();
   });
+  box.addEventListener("keydown", (e) => {            // the real composer's own onKeyDown posts on ENTER
+    if (e.key !== "Enter" || !box.value) return;
+    e.preventDefault();
+    if (V === "sendenter" || V === "ok" || V === "sendmouse" || V === "senddispatch") post();
+  });
+  if (V === "sendstatestale") {                       // the box is CONTROLLED: the page's own copy never moves
+    Object.defineProperty(box, "__reactProps$fixture", {value: {value: ""}, configurable: true, enumerable: true});
+  }
   const showSend = () => {
     if (V === "nosend") return;                       // a build whose send control never appears
     if (box.value && !send.parentElement) icons.appendChild(send);

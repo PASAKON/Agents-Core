@@ -87,6 +87,7 @@ class Server:
         self.aborted: list[str] = []
         self.video_loads: list[str] = []                       # item ids whose per-video page was asked for
         self.published: list[tuple[str, str]] = []             # (comment id, text) the video page's send control posted
+        self.publish_requests: list[tuple[str, str]] = []      # the same, for the page's own POST to the publish path
 
     def __call__(self, route):
         url = route.request.url
@@ -103,6 +104,13 @@ class Server:
             q = parse_qs(u.query)
             self.published.append((q["cid"][0], q["text"][0]))
             route.fulfill(status=204, body="")
+        elif u.netloc == "www.tiktok.com" and u.path.startswith(m.PUBLISH_PATH):
+            # the page's OWN reply submit (the fixture's send control). The driver only ever watches this: it must
+            # never appear in `calls`/`aborted`, and a probe must never make it happen at all.
+            q = parse_qs(u.query)
+            self.publish_requests.append((q.get("cid", [""])[0], q.get("text", [""])[0]))
+            self.published.append((q.get("cid", [""])[0], q.get("text", [""])[0]))
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"status_code": 0}))
         elif u.netloc == "www.tiktok.com" and u.path == API:
             q = parse_qs(u.query)
             self.calls.append(u.query)
@@ -837,3 +845,92 @@ class TestTheProbeNeverSends:
         assert not a["opened"] and not v["opened"]
         assert "account surface" in a["error"] and "video surface" in v["error"]
         assert [e["mechanism"] for e in a["trace"]] == list(m.REPLY_MECHANISMS)
+
+
+# ═════════════════════════ CTO iteration 5: the send click that posted nothing ═════════════════════════════
+class TestTheSubmitIsProvedOnTheWire:
+    """On 2026-12-17 (CTO iter 5) live12/live13 typed the whole reply, clicked SEL['send_btn'], watched the box
+    empty — and TikTok had been sent NOTHING: no request with "comment" in it ever left the page, and the CEO
+    could not see a reply in the app. So a submit is now believed only when the page's own POST to the publish
+    path is on the wire (`api_comment_publish` in the Studio bundle), and the click itself is tried in turn.
+    Every variant below is synthetic; none of them is real page data."""
+
+    def post(self, make, variant, cid="c01", text="synthetic reply text"):
+        d, srv, page = make(variant, surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply(cid, text)
+        return d, srv, page
+
+    def test_the_submit_is_the_pages_own_publish_request_and_only_one_is_made(self, make):
+        d, srv, page = self.post(make, "ok")
+        assert srv.publish_requests == [("c01", "synthetic reply text")]
+        assert [e["mechanism"] for e in d.submit_trace] == ["dispatch"]          # the first mechanism answered
+        assert d.last_submit["mechanism"] == "dispatch" and d.last_submit["ok"] is True
+        assert d.last_submit["publish"]["status"] == 200 and d.last_submit["publish"]["status_code"] == "0"
+        assert d.publish_seen()["ok_answers"] == 1 and d.publish_seen()["attempts"] == 1
+        assert page.evaluate("window.__posted") == ["synthetic reply text"]
+        assert srv.aborted == []                                            # nothing was refused or left hanging
+        assert not any("publish" in c for c in srv.calls)                    # and the driver never makes it itself
+
+    def test_a_real_mouse_click_the_page_swallows_is_followed_by_the_next_mechanism(self, make):
+        """`senddispatch`: the handler fired from the DOM works, a real mouse click reaches nothing (the live Reply
+        cell behaved this way on 2026-12-16). The ladder still submits, exactly once."""
+        d, srv, page = self.post(make, "senddispatch")
+        assert [e["mechanism"] for e in d.submit_trace] == ["dispatch"]
+        assert srv.publish_requests == [("c01", "synthetic reply text")]
+
+    def test_a_page_that_needs_a_real_click_gets_one(self, make):
+        """`sendmouse`: the opposite build. The dispatched click is ignored, the real mouse click submits."""
+        d, srv, page = self.post(make, "sendmouse")
+        assert [e["mechanism"] for e in d.submit_trace] == ["dispatch", "click"]
+        assert d.last_submit["mechanism"] == "click"
+        assert srv.publish_requests == [("c01", "synthetic reply text")]         # once, not twice
+
+    def test_when_no_click_submits_the_composer_enter_does(self, make):
+        """`sendenter`: the page's own onKeyDown posts on ENTER (`case m.ENTER: e.preventDefault(); ... x?.()`)."""
+        d, srv, page = self.post(make, "sendenter")
+        assert [e["mechanism"] for e in d.submit_trace] == ["dispatch", "click", "enter"]
+        assert d.last_submit["mechanism"] == "enter"
+        assert srv.publish_requests == [("c01", "synthetic reply text")]
+
+    def test_a_submit_that_sends_nothing_names_the_step_the_path_and_the_send_control(self, make):
+        """`senddead`: the silent no-op of live12/live13. It must NEVER come back as a bare TimeoutError, and it
+        must never be reported as sent."""
+        d, srv, page = make("senddead", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed) as exc:
+            d.post_reply("c01", "synthetic reply text")
+        msg = str(exc.value)
+        assert "submit the reply" in msg and m.PUBLISH_PATH in msg
+        for mech in m.SUBMIT_MECHANISMS:
+            assert mech in msg
+        assert "send control:" in msg and "disabled=False" in msg and "click reaches it=True" in msg
+        assert srv.publish_requests == [] and page.evaluate("window.__posted") == []
+        assert d.last_submit["ok"] is False and d.publish_seen()["attempts"] == 0
+
+    def test_a_page_whose_own_state_never_took_the_text_is_caught_before_it_submits(self, make):
+        """`sendstatestale`: the submit reads the page's OWN copy of the text (`getInputStatus(id).inputState`), so
+        a box whose state stayed empty would post an empty comment. That is caught before anything is submitted."""
+        d, srv, page = make("sendstatestale", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed) as exc:
+            d.post_reply("c01", "synthetic reply text")
+        assert "the page's own state" in str(exc.value) and "nothing was sent" in str(exc.value)
+        assert srv.publish_requests == [] and page.evaluate("window.__posted") == []
+
+    def test_the_send_check_reports_the_send_control_and_clicks_nothing(self, make):
+        d, srv, page = make("ok", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        target = next(c for c in d._known.values() if not c.is_ours)
+        seen, real = [], d._click
+        d._click = lambda loc, purpose, **kw: (seen.append(purpose), real(loc, purpose, **kw))[1]
+        r = d.probe_reply(target, "account", type_text=True, send_check=True)
+        assert r["opened"] and r["typed"] is True and r["send_control_present"] is True and r["box_emptied"] is True
+        sc = r["send_check"]
+        assert sc["composer"]["dom"] == m.PROBE_TEXT and sc["composer"]["route"] == "insert_text"
+        assert sc["send"]["tag"] == "button" and sc["send"]["data_tt"] == "components_CommentInputEditor_TUXButton"
+        assert sc["send"]["disabled"] is False and sc["send"]["aria_disabled"] == "false"
+        assert sc["send"]["click_reaches_it"] is True                     # its own icon sits inside it, as live
+        assert sc["submit_mechanisms"] == list(m.SUBMIT_MECHANISMS)
+        assert sc["publish"] == {"attempts": 0, "answers": [], "ok_answers": 0, "path": m.PUBLISH_PATH}
+        assert "send" not in seen and srv.publish_requests == []          # looked at, never clicked

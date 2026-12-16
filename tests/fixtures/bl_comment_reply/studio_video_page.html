@@ -15,7 +15,8 @@
        - the page ALSO holds a post-level comment box (components_PostInfo_CommentInput) that is a comment on the
          clip and must never be used for a reply.
      Every name, text and id is made up by the test. __VARIANT__ is replaced by the test: ok | dead | nickname | slow.
-     The comments come from the server as __COMMENTS__. A send posts to /__test/publish, which the test records. -->
+     The comments come from the server as __COMMENTS__. A send posts to the page's OWN publish path
+     (/api/comment/publish/, the call the Studio bundle makes), which the test records. -->
 <div data-tt="components_PostInfo_FlexColumn" id="postinfo">
   <div data-tt="components_PostInfo_CommentInput">
     <textarea id="postbox" placeholder="Add comment..."></textarea>
@@ -45,11 +46,13 @@ function buildEditor(host, c) {
   const inputBox = add(el("div", "components_CommentInputEditor_CommentInputContainer"), input);
   const rowc = add(el("div", "components_CommentInputEditor_CommentRowContainer"), inputBox);
   add(root, rowc);
-  const send = el("button", "components_CommentInputEditor_TUXButton", {class: "TUXButton TUXButton--primary", type: "button"});
-  send.addEventListener("click", async () => {
+  const send = el("button", "components_CommentInputEditor_TUXButton",
+                  {class: "TUXButton TUXButton--primary", type: "button", "aria-disabled": "false"});
+  send.appendChild(el("span", null, {class: "TUXButton-iconContainer"}));      // the icon the real button holds inside
+  send.addEventListener("click", () => {
     window.__clicked.push("post"); window.__posted.push(box.value); window.__postedFor.push(c.commentId);
-    await fetch("/__test/publish?cid=" + encodeURIComponent(c.commentId) + "&text=" + encodeURIComponent(box.value));
-    root.remove();
+    fetch("/api/comment/publish/?aid=1988&cid=" + encodeURIComponent(c.commentId) + "&text=" + encodeURIComponent(box.value),
+          {method: "POST"}).then(() => root.remove(), () => root.remove());
   });
   box.addEventListener("input", () => {
     if (box.value && !send.parentElement) rowc.appendChild(send);

@@ -151,7 +151,7 @@ class TestClassify:
         assert ok.category == "keyword"
 
     @pytest.mark.parametrize("c, reason, unsure", [
-        (cm(parent_id="p1"), "sub_reply_not_handled", False),
+        (cm(parent_id="p1", text="จริงครับ เห็นด้วย"), "sub_reply_not_handled", False),
         (cm(is_ours=True), "own_comment", False),
         (cm(status="HIDDEN"), "hidden_comment", False),
         (cm(replies=[cm("r1", "black_liquidity", "ยินดีครับ", is_ours=True)], reply_count=1), "already_answered", False),
@@ -173,6 +173,26 @@ class TestClassify:
     def test_a_reply_from_someone_else_is_not_an_answer(self, reg, clip72):
         other = cm(replies=[cm("r1", "some_fan", "จริง", is_ours=False)], reply_count=1)
         assert self.run(reg, clip72, other).category == "keyword"
+
+    # ── CEO 17 Dec: a reply under someone else's comment is answered only when its AUTHOR writes a keyword ──
+    def test_a_nested_reply_that_writes_a_keyword_is_answered_like_a_top_level_one(self, reg, clip72):
+        d = self.run(reg, clip72, cm("r9", "some_fan", "ของผมคืนสเปรดไหมครับ", parent_id="c01"))
+        assert (d.category, d.intent, d.would_dm) == ("keyword", "rebate", True)
+
+    def test_a_nested_reply_that_only_chats_stays_untouched(self, reg, clip72):
+        for text in ("จริงครับ", "5555", "เห็นด้วย"):
+            d = self.run(reg, clip72, cm("r9", "some_fan", text, parent_id="c01"))
+            assert (d.category, d.reason) == ("skipped", "sub_reply_not_handled"), text
+
+    def test_a_nested_reply_that_argues_gets_no_dm_even_with_a_keyword(self, reg, clip72):
+        d = self.run(reg, clip72, cm("r9", "some_fan", "จะกินค่าต๋งตรงไหน คืนสเปรดจริงเหรอ", parent_id="c01"))
+        assert d.category == "keyword" and d.would_dm is False
+
+    def test_an_answer_of_ours_under_a_nested_reply_or_its_parent_stops_it(self, reg, clip72):
+        """Our own reply is the same skip whether the CEO wrote it by hand or the script did."""
+        nested = cm("r9", "some_fan", "คืนสเปรดด้วยครับ", parent_id="c01",
+                    replies=[cm("r10", "black_liquidity", "ทัก inbox มาครับ", is_ours=True)], reply_count=1)
+        assert self.run(reg, clip72, nested).reason == "already_answered"
 
     def test_ledger_skips_the_same_comment_and_the_same_user_on_the_same_clip(self, reg, clip72, tmp_path):
         led = Ledger(tmp_path / "l.db")
@@ -214,10 +234,56 @@ class TestWouldDm:
         assert not self.run(reg, clip72, text).would_dm
 
     def test_skipped_comments_never_would_dm(self, reg, clip72):
-        for c in (cm(is_ours=True, text="คืนสเปรด"), cm(parent_id="p", text="คืนสเปรด"), cm(status="HIDDEN", text="คืนสเปรด"),
+        # a nested reply that only chats is skipped like before; one that writes a keyword is a keyword (the CEO's
+        # 17 Dec rule) and is covered by test_a_nested_reply_that_writes_a_keyword_is_answered_like_a_top_level_one
+        for c in (cm(is_ours=True, text="คืนสเปรด"), cm(parent_id="p", text="จริงครับ เห็นด้วย"), cm(status="HIDDEN", text="คืนสเปรด"),
                   cm(text="คืนสเปรด", replies=[cm("r", "black_liquidity", "ครับ", is_ours=True)])):
             d = m.classify(c, reg=reg, clip=clip72)
             assert d.category == "skipped" and not d.would_dm
+
+
+# ═════════════════════════════ the submit's own proof: the publish request ═════════════════════════════
+class TestThePublishProof:
+    """CTO iter 5: a reply is only believed when the page's own POST to the publish path is on the wire.
+    Every URL below is made up by this test, in the shapes the Studio bundle and the reader use."""
+
+    @pytest.mark.parametrize("url", [
+        "https://www.tiktok.com/api/comment/publish/?aid=1988&aweme_id=1",
+        "https://www.tiktok.com/api/comment/publish/",
+        "https://www.tiktok.com/tiktokstudio/api/comment/publish/",
+        "//www.tiktok.com/api/comment/publish/?x=1",
+    ])
+    def test_the_publish_call_is_recognised(self, url):
+        assert m.is_publish_url(url) is True
+
+    @pytest.mark.parametrize("url", [
+        "https://www.tiktok.com/tiktokstudio/api/web/commentsV2?cursor=0",     # the signed READER, never a submit
+        "https://www.tiktok.com/api/comment/list/?aweme_id=1",                 # the old reader
+        "https://mcs-sg.tiktokv.com/list",                                     # a beacon
+        "https://www.tiktok.com/tiktokstudio/comment",
+        "",
+        "not a url",
+    ])
+    def test_a_read_a_beacon_or_a_page_is_not_a_submit(self, url):
+        assert m.is_publish_url(url) is False
+
+    def test_a_driver_with_nothing_posted_claims_nothing(self):
+        d = m.StudioDriver.__new__(m.StudioDriver)          # no page, no browser: only the counters are read
+        d._publish_attempts, d._publishes = 0, []
+        seen = d.publish_seen()
+        assert seen == {"attempts": 0, "answers": [], "ok_answers": 0, "path": m.PUBLISH_PATH}
+        assert d._publish(0) is None
+
+    def test_the_ledger_note_carries_the_publish_status_and_the_mechanism(self):
+        class D:
+            last_submit = {"mechanism": "dispatch", "publish": {"path": m.PUBLISH_PATH, "status": 200,
+                                                                "status_code": "0"}}
+        assert m._sent_note(D(), "c1") == "verified; submit=dispatch; publish 200 status_code=0"
+
+    def test_the_ledger_note_says_verified_when_the_driver_reports_nothing(self):
+        class D:                                            # a fake driver, or a page that answered nothing
+            pass
+        assert m._sent_note(D(), "c1") == "verified"
 
 
 # ═════════════════════════════════════════ public text rules ═════════════════════════════════════════
@@ -689,9 +755,11 @@ class FakeDriver:
         self.notice: str | None = None
         self.notice_after_reply = False
         self.rows_at_post: list[str] = []
+        self.thread_reads: list[tuple[str, str]] = []      # (comment id, parent hint) each read asked for
 
     # comments
-    def read_thread(self, cid):
+    def read_thread(self, cid, parent_id=""):
+        self.thread_reads.append((cid, parent_id))
         return None if cid in self.unreadable else self.threads.get(cid)
 
     def is_liked(self, cid):
@@ -1494,7 +1562,7 @@ class TestDeleteIsNeverClicked:
 
     def test_the_engine_stops_when_the_read_of_a_thread_hits_a_never_click(self, env):
         class Driver(FakeDriver):
-            def read_thread(self, cid):
+            def read_thread(self, cid, parent_id=""):
                 raise m.NeverClick("refusing to click inside a comment's more-menu")
 
         props = [prop("c1", "u1"), prop("c2", "u2")]
@@ -1862,6 +1930,7 @@ class TestTheProbeCommand:
 
         def __init__(self, *a, **k):
             self.kw, self.calls, self.opens = k, [], [True, False]
+            self.send_checks = []
             self.__class__.made.append(self)
 
         def close(self): ...
@@ -1871,13 +1940,22 @@ class TestTheProbeCommand:
             self.list_args = (want, max_pages)
             return list(TestTheProbeCommand.COMMENTS)
 
-        def probe_reply(self, c, surface, *, type_text=False):
+        def probe_reply(self, c, surface, *, type_text=False, send_check=False):
             self.calls.append((c.comment_id, surface, type_text))
+            self.send_checks.append((c.comment_id, surface, send_check))
             ok = {"account": self.opens[0], "video": self.opens[1]}[surface]
-            return {"surface": surface, "comment_id": c.comment_id, "opened": ok, "typed": type_text and ok,
-                    "opened_by": "dispatch" if ok else None, "trace": [{"mechanism": "click", "result": "nothing_happened"}]}
+            out = {"surface": surface, "comment_id": c.comment_id, "opened": ok, "typed": type_text and ok,
+                   "opened_by": "dispatch" if ok else None,
+                   "trace": [{"mechanism": "click", "result": "nothing_happened"}]}
+            if send_check and ok:
+                out["send_check"] = {"composer": {"dom": m.PROBE_TEXT, "react": m.PROBE_TEXT, "route": "insert_text"},
+                                     "send": {"tag": "button", "disabled": False, "aria_disabled": "false",
+                                              "click_reaches_it": True},
+                                     "submit_mechanisms": list(m.SUBMIT_MECHANISMS),
+                                     "publish": {"attempts": 0, "ok_answers": 0, "path": m.PUBLISH_PATH}}
+            return out
 
-    def run(self, tmp_path, monkeypatch, *flags, opens=(True, False), live_gate=False):
+    def run(self, tmp_path, monkeypatch, *flags, opens=(True, False), live_gate=False, probe_flag="--probe-reply"):
         self.Drv.made = []
         monkeypatch.setattr(m, "StudioDriver", self.Drv)
         monkeypatch.setattr(m, "run_live", lambda *a, **k: pytest.fail("a probe must never reach the live engine"))
@@ -1894,7 +1972,7 @@ class TestTheProbeCommand:
             drv.opens = list(opens)
 
         monkeypatch.setattr(self.Drv, "__init__", init)
-        rc = m.main(["--probe-reply", *flags, "--no-home-lock", "--no-model", "--keywords", str(FIX / "keywords.md"),
+        rc = m.main([probe_flag, *flags, "--no-home-lock", "--no-model", "--keywords", str(FIX / "keywords.md"),
                      "--inbox-replies", str(FIX / "inbox-replies.md"), "--state-dir", str(tmp_path)])
         return rc, self.Drv.made[0] if self.Drv.made else None
 
@@ -1928,6 +2006,27 @@ class TestTheProbeCommand:
     def test_exit_code_is_an_error_when_no_surface_opened(self, tmp_path, monkeypatch, capsys):
         rc, _drv = self.run(tmp_path, monkeypatch, opens=(False, False))
         assert rc == m.EXIT_ERROR and "did NOT open" in capsys.readouterr().out
+
+    # ── CTO iter 5: --probe-send-check, the one command that answers "is that the enabled send button?" ──
+    def test_send_check_asks_the_driver_for_the_send_facts_and_still_sends_nothing(self, tmp_path, monkeypatch, capsys):
+        rc, drv = self.run(tmp_path, monkeypatch, "--probe-send-check")
+        out = capsys.readouterr().out
+        assert rc == m.EXIT_OK
+        assert drv.send_checks == [("c1", "account", True), ("c1", "video", True)]
+        assert '"click_reaches_it": true' in out or '"click_reaches_it": true,' in out
+        assert m.PUBLISH_PATH in out and '"attempts": 0' in out               # nothing was posted by a probe
+        assert '"submit_mechanisms"' in out
+
+    def test_send_check_alone_implies_the_probe_and_opens_no_thread(self, tmp_path, monkeypatch):
+        # no --probe-reply at all: --probe-send-check is enough
+        rc, drv = self.run(tmp_path, monkeypatch, opens=(True, True), probe_flag="--probe-send-check")
+        assert rc == m.EXIT_OK and drv.calls and drv.list_args[1] <= 2
+        assert not any(c[2] for c in drv.calls)                     # and it typed nothing without --live
+
+    def test_send_check_without_live_types_nothing(self, tmp_path, monkeypatch, capsys):
+        _rc, drv = self.run(tmp_path, monkeypatch, "--probe-send-check")
+        assert drv.calls == [("c1", "account", False), ("c1", "video", False)]   # the gate for typing is still --live
+        assert "open only" in capsys.readouterr().out
 
     def test_it_reads_two_pages_at_most_and_opens_no_reply_thread(self, tmp_path, monkeypatch):
         _rc, drv = self.run(tmp_path, monkeypatch)
@@ -1964,6 +2063,21 @@ class TestTheProbeCommand:
             return {n.args[1].value for n in ast.walk(tree)
                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "_click"
                     and len(n.args) > 1 and isinstance(n.args[1], ast.Constant)}
-        assert purposes(m.StudioDriver.probe_reply) == {"composer"}                   # the reply click is in _reply_attempt
+
+        def calls(fn):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            return {n.func.attr for n in ast.walk(tree)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+
+        # The probe may focus the composer (through _set_composer_text, the same route post_reply uses) and must
+        # never contain a send click. The ONE place the send control is clicked is _submit_reply, and post_reply
+        # reaches it only through that call — so the guard still sees every send this driver can ever make.
+        assert purposes(m.StudioDriver.probe_reply) == set()
+        assert purposes(m.StudioDriver._set_composer_text) == {"composer"}
         assert "reply" in purposes(m.StudioDriver._reply_attempt)
-        assert "send" in purposes(m.StudioDriver.post_reply)                          # the guard can see a send when there is one
+        assert purposes(m.StudioDriver._submit_reply) == {"composer", "send"}     # "composer": Enter needs the focus
+        assert "send" not in purposes(m.StudioDriver.post_reply)
+        assert "_submit_reply" in calls(m.StudioDriver.post_reply)
+        # and the probe asks its own driver for the send facts without clicking anything (CTO iter 5)
+        assert "_send_state" in calls(m.StudioDriver.probe_reply) or "send_check" not in inspect.getsource(
+            m.StudioDriver.probe_reply)

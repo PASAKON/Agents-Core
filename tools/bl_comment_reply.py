@@ -602,8 +602,6 @@ def classify(
     def skip(reason: str, unsure: bool = False) -> Decision:
         return Decision(c, "skipped", reason, unsure=unsure)
 
-    if c.parent_id:
-        return skip("sub_reply_not_handled")
     if c.is_ours:
         return skip("own_comment")
     if c.status and c.status.upper() == "HIDDEN":
@@ -611,6 +609,9 @@ def classify(
     if ledger is not None and ledger.is_settled(account, c.comment_id, "reply"):
         row = ledger.get(account, c.comment_id, "reply") or {}
         return skip(f"already_in_ledger:{row.get('status', '?')}")
+    # "already answered" covers BOTH routes the account owner answers by: our script (its own ledger row above,
+    # and our handle in the thread) and the CEO/BL replying BY HAND in the app (CEO 17 Dec) — a reply of ours in
+    # the thread, however it was written, means this comment is answered. Our handle is what tells them apart.
     if c.creator_replied:
         return skip("already_answered")                       # by hand or by the bot: we cannot tell, both mean skip
     if not c.replies_loaded and c.reply_count > 0:
@@ -625,6 +626,11 @@ def classify(
     if ABUSE_RE.search(c.text):
         return skip("abuse")
     hit = match_keywords(c.text, intents_in_scope(reg, clip, approved, live=False))
+    # A REPLY UNDER SOMEONE ELSE'S COMMENT is normally not touched: the thread belongs to that exchange. The one
+    # exception is the CEO's (17 Dec): when the reply's own author writes a keyword, they are asking us directly,
+    # so it is treated exactly like a top-level keyword comment.
+    if c.parent_id and not hit:
+        return skip("sub_reply_not_handled")
     risky = None
     if SCAM_RE.search(c.text):
         risky = "scam_accusation"
@@ -1288,7 +1294,7 @@ def proposals_to_json(props: list[Proposal]) -> list[dict]:
 # 9. Live engine (driver-agnostic: tests drive it with a fake driver)
 # ═════════════════════════════════════════════════════════════════════════════════════════
 class Driver(Protocol):
-    def read_thread(self, comment_id: str) -> Comment | None: ...
+    def read_thread(self, comment_id: str, parent_id: str = "") -> Comment | None: ...
     def is_liked(self, comment_id: str) -> bool | None: ...
     def post_reply(self, comment_id: str, text: str) -> None: ...
     def click_like(self, comment_id: str) -> None: ...
@@ -1509,7 +1515,7 @@ def run_live(
             break
         # 2. live recheck: has anyone (hand or bot, any host) already answered under this comment?
         try:
-            thread = driver.read_thread(c.comment_id)
+            thread = driver.read_thread(c.comment_id, c.parent_id)
         except NeverClick as exc:
             never_click_stop(exc)
             break
@@ -1537,8 +1543,8 @@ def run_live(
         sleep(pacing.typing_pause_sec(len(p.reply), rng=r))
         try:
             driver.post_reply(c.comment_id, p.reply)
-            prove(lambda: _our_reply_visible(driver, c.comment_id, p.reply), what=f"reply under {c.comment_id}",
-                  sleep=sleep)
+            prove(lambda: _our_reply_visible(driver, c.comment_id, p.reply, c.parent_id),
+                  what=f"reply under {c.comment_id}", sleep=sleep)
         except Exception as exc:                         # any doubt: stay at 'sending'->unsure, stop the run
             why = failure_note(exc)                      # the class AND what the step said, not just "TimeoutError"
             ledger.mark(account, c.comment_id, "reply", STATUS_UNSURE, why)
@@ -1549,7 +1555,8 @@ def run_live(
                 res.stopped = "verify_failed"
             res.log.append(f"{c.comment_id}: {why}")
             break
-        ledger.mark(account, c.comment_id, "reply", STATUS_SENT, "verified")
+        ledger.mark(account, c.comment_id, "reply", STATUS_SENT,
+                    _sent_note(driver, c.comment_id))
         res.replied += 1
         acted += 1
         if limit_stop():
@@ -1596,8 +1603,23 @@ def run_live(
     return res
 
 
-def _our_reply_visible(driver: Driver, comment_id: str, text: str) -> bool:
-    th = driver.read_thread(comment_id)
+def _sent_note(driver: Driver, comment_id: str) -> str:
+    """What a sent reply leaves in the ledger beyond "verified": which submit mechanism the page answered and
+    the HTTP status of its publish call. CTO iter 5 asked for the submit to be proved on the wire; this is that
+    proof, kept where the next run (and the crash recovery) will read it. A driver without the fact says so."""
+    sub = getattr(driver, "last_submit", None) or {}
+    pub = sub.get("publish") or {}
+    if not pub:
+        return "verified"
+    extra = f"; publish {pub.get('status', '?')}"
+    for key in ("status_code", "status_msg"):
+        if pub.get(key) is not None:
+            extra += f" {key}={pub[key]}"
+    return f"verified; submit={sub.get('mechanism', '?')}{extra}"
+
+
+def _our_reply_visible(driver: Driver, comment_id: str, text: str, parent_id: str = "") -> bool:
+    th = driver.read_thread(comment_id, parent_id)
     if th is None:
         return False
     norm = normalize_th(text)
@@ -1770,6 +1792,58 @@ _ITEM_ID_RE = re.compile(r"\d{1,25}")        # digits only: it goes into a URL p
 PROBE_TEXT = "probe only, not sent"          # typed by --probe-reply --live, emptied at once, never sent
 FIND_ROW_SCROLL_STEPS = 14             # how far post_reply scrolls the list to bring an unrendered row into the DOM
 
+# --- THE SUBMIT: why the send click posted nothing (CTO iter 5, 2026-12-17) ---------------------------------
+# The DOM proof said "the box is empty, so it went" while TikTok had posted NOTHING. The page's OWN bundle
+# names the call: module creator-center-web/NewAccountComment.<hash>.js holds
+#     api_comment_publish(e) -> genBaseURL("/api/comment/publish/") , method POST
+# with body {aweme_id, text, reply_id, ...}; "/api/comment/publish/" is also one of the five paths the ZTI
+# ticket guard signs (consumerPathList). So a submit is now believed only when that request LEAVES THE PAGE.
+# The driver still never makes it and never signs anything: it listens to the page's own request and response.
+#
+# And the click itself is not one thing. Probed live 2026-12-16/17 on contabo:9282 in a worker's own tab: the
+# page's composer is a PLAIN textarea (one textarea while an editor is open, none at rest), its React state DOES
+# take `keyboard.insert_text` (the send button only renders while `text !== ""` and it rendered), and its send
+# control is enabled (disabled=false, aria-disabled="false", primary pink) with nothing over it. The page also
+# posts on ENTER: the composer's own onKeyDown is
+#     case ENTER: e.preventDefault(); ("" !== i.text && x?.())     // x = the same submit the send button calls
+# So the act tries the mechanisms in turn and stops at the first one the page answers on the wire.
+PUBLISH_PATH = "/api/comment/publish"
+SUBMIT_MECHANISMS = ("dispatch", "click", "enter")   # page's own handler, real mouse click, the composer's Enter
+SUBMIT_WAIT_MS = 6000                  # how long one mechanism waits for the publish request before the next
+# The composer's React state is what the send handler reads (`f(e)=getInputStatus(e); M({text:o.text,...})`).
+# If the DOM holds our text but the state does not, the submit goes out EMPTY and TikTok answers nothing.
+_SET_VALUE_JS = """(e, v) => {
+  const d = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+         || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  if (d && d.set) { d.set.call(e, v); } else { e.value = v; }
+  e.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: v}));
+}"""
+_READ_VALUE_JS = """(e) => {
+  for (const k of Object.keys(e)) if (k.indexOf('__reactProps') === 0) {
+    const p = e[k];
+    if (p && 'value' in p) return p.value;
+  }
+  for (const k of Object.keys(e)) if (k.indexOf('__reactFiber') === 0) {
+    let f = e[k];
+    for (let i = 0; f && i < 4; i++, f = f.return) {
+      const p = (f.memoizedProps || {});
+      if ('value' in p) return p.value;
+    }
+  }
+  return null;
+}"""
+# What the send control is, as ONE round trip: for the ledger note, the failure message and --probe-send-check.
+_SEND_STATE_JS = """(e) => {
+  const r = e.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  const d = (n) => n ? n.tagName.toLowerCase() + (n.getAttribute('data-tt') ? '[' + n.getAttribute('data-tt') + ']' : '') : null;
+  return {tag: e.tagName.toLowerCase(), data_tt: e.getAttribute('data-tt'), type: e.getAttribute('type'),
+          disabled: e.disabled === true, aria_disabled: e.getAttribute('aria-disabled'),
+          rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+          top_at_centre: d(top), click_reaches_it: !!top && (top === e || e.contains(top)),
+          cursor: getComputedStyle(e).cursor, opacity: getComputedStyle(e).opacity};
+}"""
+
 
 class NeverClick(RuntimeError):
     """A control that must never be clicked (Delete, the more-menu). Not a retryable error: the run stops."""
@@ -1807,6 +1881,18 @@ def is_login_url(url: str) -> bool:
 def has_verification_marker(text: str) -> bool:
     body = (text or "").lower()
     return any(m in body for m in _VERIFICATION_MARKERS)
+
+
+def is_publish_url(url: str) -> bool:
+    """True for the page's OWN reply-publish call (POST /api/comment/publish/, from the Studio bundle). Matched
+    on the path only, so a variant spelling on a query or a mirror host is still recognised. The driver never
+    calls this URL: it recognises it to PROVE a submit happened, and to refuse to submit twice. The signed
+    commentsV2 reader (`/tiktokstudio/api/web/comment...`) is deliberately NOT a publish: it is a read."""
+    try:
+        path = (urlsplit(url or "").path or "").lower()
+    except ValueError:
+        return PUBLISH_PATH in (url or "").lower()
+    return PUBLISH_PATH in path
 
 
 def has_limit_marker(text: str) -> bool:
@@ -1969,12 +2055,17 @@ class StudioDriver:
         self.reply_surface = reply_surface    # auto | account | video (REPLY_SURFACES)
         self._surface_ok = ""                 # the surface the last reply opened on
         self.reply_trace: list[dict] = []     # what the last open-the-editor act did, step by step
+        self.submit_trace: list[dict] = []    # what the last submit did, mechanism by mechanism (CTO iter 5)
+        self.last_submit: dict = {}           # the submit of the last post_reply, for the ledger note
+        self._publish_attempts = 0            # POSTs to PUBLISH_PATH the page made (counted at REQUEST time)
+        self._publishes: list[dict] = []      # the answers to them: {path, status, status_code, status_msg}
         self._page_errors: list[str] = []     # the page's own uncaught errors and console errors, short (last 40)
         self._page_error_n = 0                # how many there have been in all (the list above is trimmed)
 
     def close(self) -> None:
         try:
             if self._listening:
+                self.page.remove_listener("request", self._on_request)
                 self.page.remove_listener("response", self._on_response)
                 self.page.remove_listener("pageerror", self._on_page_error)
                 self.page.remove_listener("console", self._on_console)
@@ -2298,10 +2389,134 @@ class StudioDriver:
         h = self._element(loc.last) if loc is not None else None
         return h if h is not None and self._owns(h, c) else None
 
+    def _send_state(self, handle: Any) -> dict:
+        """What the send control IS right now: tag, data-tt, disabled, aria-disabled, its box and whether a click
+        at its centre would reach it. Never raises. The CTO's iter-5 question was "is the clicked element the
+        enabled send button?", and this is the answer a run can print instead of leaving it to a guess."""
+        try:
+            return handle.evaluate(_SEND_STATE_JS)
+        except Exception as exc:
+            return {"unreadable": type(exc).__name__}
+
+    def _react_text(self, loc: Any) -> str | None:
+        """What the composer's own React state holds (`value` prop). None when the page keeps no React props on
+        it. The send handler posts `getInputStatus(id).inputState.text` — the STATE, not the DOM."""
+        try:
+            return loc.evaluate(_READ_VALUE_JS)
+        except Exception:
+            return None
+
+    def _set_composer_text(self, box: Any, text: str) -> dict:
+        """Put `text` in the composer so BOTH the DOM and the page's own state hold it, and report what each
+        holds afterwards. Measured live 2026-12-17 (contabo:9282, own tab): `keyboard.insert_text` alone DOES
+        reach React's state for this textarea, so the two fallbacks below are insurance, not the route. They are
+        tried only when the state disagrees, because the submit reads the state: a state that never took our text
+        posts an EMPTY comment, which TikTok answers with no request at all (nothing on the wire, no toast, no
+        error) — exactly the silent no-op of live12/live13."""
+        out: dict = {"route": "insert_text"}
+        self._click(box, "composer")
+        try:
+            self.page.keyboard.insert_text(text)
+        except Exception as exc:
+            raise StepFailed(f"type into the reply composer ({type(exc).__name__}): the composer was found but "
+                             f"the text would not go in") from exc
+        out["dom"] = self._typed_text(box)
+        out["react"] = self._react_text(box)
+        if out["react"] is not None and out["react"] != text:
+            out["route"] = "native_setter"           # the standard controlled-input route: set + real input event
+            try:
+                box.evaluate(_SET_VALUE_JS, text)
+            except Exception as exc:
+                out["setter_error"] = type(exc).__name__
+            self.page.wait_for_timeout(int(400 * self.pace))
+            out["dom"], out["react"] = self._typed_text(box), self._react_text(box)
+        if out["react"] is not None and out["react"] != text:
+            out["route"] = "space_backspace"         # two REAL key events: onChange runs on the whole value
+            try:
+                self.page.keyboard.press("End")
+                self.page.keyboard.type(" ")
+                self.page.keyboard.press("Backspace")
+            except Exception as exc:
+                out["kbd_error"] = type(exc).__name__
+            self.page.wait_for_timeout(int(400 * self.pace))
+            out["dom"], out["react"] = self._typed_text(box), self._react_text(box)
+        return out
+
+    def _submit_reply(self, c: "Comment", box: Any) -> dict:
+        """SUBMIT the text already in `box`, trying one mechanism at a time, and stop the moment the page makes
+        its publish request. Success is measured ON THE WIRE (`POST ~/api/comment/publish/`), never by the box
+        looking emptier than before: on 2026-12-17 the run clicked the send control, the box emptied, and TikTok
+        had been sent nothing at all (CTO iter 5, Q-20261216-1826-bc72).
+
+        NEVER TWICE: a mechanism is only tried while the page has made NO publish attempt. An attempt without an
+        answer yet already counts as "it went" (the ladder stops and the read-back decides), because retrying a
+        maybe-in-flight submit would post the comment twice. Returns {ok, mechanism, publish, attempts, trace}."""
+        self.submit_trace = []
+        first_answers, first_attempts = len(self._publishes), self._publish_attempts
+        out: dict = {"ok": False, "mechanism": "", "publish": None, "trace": self.submit_trace,
+                     "attempts_before": first_attempts}
+        for mech in SUBMIT_MECHANISMS:
+            if self._publish_attempts > first_attempts:      # already submitted: a second one is a duplicate
+                out["mechanism"] = "stopped_after_attempt"
+                break
+            if (self._typed_text(box) or "").strip() == "":   # the page takes the text only on a success
+                out["mechanism"] = "composer_emptied"
+                break
+            entry: dict = {"mechanism": mech}
+            self.submit_trace.append(entry)
+            errors_before = self._page_error_n
+            try:
+                if mech == "enter":
+                    self._click(box, "composer")             # Enter only submits while the composer has focus
+                    self.page.keyboard.press("Enter")
+                    entry["did"] = "pressed Enter in the composer"
+                else:
+                    send = self._send_of(c)
+                    if send is None:
+                        entry["result"] = "no_send_control"
+                        self._wait_publish(len(self._publishes), SUBMIT_WAIT_MS // 3)
+                        continue
+                    entry["send"] = self._send_state(send)
+                    self._click(send, "send", how=mech, timeout_ms=int(REPLY_CLICK_TIMEOUT_MS * max(self.pace, 0.05)))
+                    entry["did"] = f"{mech} on the send control"
+            except StepFailed as exc:
+                entry["result"] = f"{mech}_failed: {str(exc)[:160]}"
+            answers_before = len(self._publishes)
+            rec = self._wait_publish(answers_before, SUBMIT_WAIT_MS)
+            entry["publish"] = rec
+            entry["attempted"] = self._publish_attempts > first_attempts
+            if self._page_error_n > errors_before:
+                entry["page_errors"] = self._page_error_n - errors_before
+                entry["last_page_error"] = (self._page_errors or [""])[-1][:160]
+            if rec is not None or entry["attempted"]:
+                out.update(ok=True, mechanism=mech, publish=rec)
+                break
+        out["attempts"] = self._publish_attempts - first_attempts
+        out["composer_after"] = self._typed_text(box)
+        self.last_submit = {k: v for k, v in out.items() if k != "trace"}
+        return out
+
+    def submit_census(self) -> str:
+        """One line naming what each submit mechanism did, for a StepFailed message. Never raises."""
+        if not self.submit_trace:
+            return "no submit mechanism was tried"
+        parts = []
+        for e in self.submit_trace:
+            what = e.get("result") or ("publish " + json.dumps(e.get("publish"), ensure_ascii=False)
+                                       if e.get("publish") else "no publish request")
+            if e.get("send"):
+                s = e["send"]
+                what += (f" (send control: {s.get('tag')}, data-tt={s.get('data_tt')}, disabled={s.get('disabled')}, "
+                         f"aria-disabled={s.get('aria_disabled')}, click reaches it={s.get('click_reaches_it')})")
+            parts.append(f"{e.get('mechanism')}={what}")
+        return "; ".join(parts)
+
     def post_reply(self, comment_id: str, text: str) -> None:
         """Open the row's inline reply editor and post `text`. Every step fails with its own name and selectors
         (StepFailed, a RuntimeError): the Reply trigger, the composer, the text landing in the box, the send
-        control. Nothing here presses Enter — TikTok posts on the send control only."""
+        control, and — since CTO iter 5 — the PUBLISH REQUEST. The reply is only ever claimed once the page's own
+        POST to the publish path is on the wire; nothing here presses Enter except as a LATER submit mechanism,
+        after the send control has produced no request."""
         self._back_to_comments()
         self._guard_page()
         c = self._known.get(comment_id)
@@ -2310,32 +2525,46 @@ class StudioDriver:
         box = self._open_composer(c)
         if (self._typed_text(box) or "").strip():          # a half-typed draft would be posted with our text
             box.fill("")
-        self._click(box, "composer")
-        try:
-            # Thai combining marks are dropped by per-key typing into TikTok's composer
-            # (live11 2026-12-17: 'ยินดีให้ข้อมูลครับส่งข้อ...' lost spaces and 'inbox'); insert at once.
-            self.page.keyboard.insert_text(text)
-        except Exception as exc:
-            raise StepFailed(f"type into the reply composer ({type(exc).__name__}): the composer was found but "
-                             f"the text would not go in") from exc
+        typed = self._set_composer_text(box, text)
+        self.last_submit = {"typing": typed}
+        if typed.get("dom") is not None and typed["dom"].strip() != text.strip():
+            raise StepFailed(f"type into the reply composer: the box holds {str(typed['dom']).strip()[:40]!r} "
+                             f"after typing, not the reply text; nothing was sent (route {typed['route']})")
+        if typed.get("react") is not None and typed["react"] != text:
+            raise StepFailed(f"type into the reply composer: the box holds the text but the page's own state "
+                             f"still holds {str(typed['react'])[:40]!r} (route {typed['route']}), so a submit "
+                             f"would post an empty comment; nothing was sent")
         self.page.wait_for_timeout(int(pacing.typing_pause_sec(len(text), rng=self.rng) * 1000 * self.pace))
-        typed = self._typed_text(box)
-        if typed is not None and typed.strip() != text.strip():
-            raise StepFailed(f"type into the reply composer: the box holds {typed.strip()[:40]!r} after typing, "
-                             f"not the reply text; nothing was sent")
         send = self._until(lambda: self._send_of(c), SEND_APPEAR_TIMEOUT_MS)
-        if send is None:
+        res = self._submit_reply(c, box)
+        if res["ok"]:
+            return
+        if send is None:            # the composer took the text but no send control ever rendered: its own step
             raise StepFailed(f"the send control after the composer took {len(text)} chars: nothing on the page "
                              f"matched SEL['send_btn'] ({', '.join(SEL['send_btn'])}) in this comment's row within "
                              f"{SEND_APPEAR_TIMEOUT_MS} ms ({self._census(c)})")
-        self._click(send, "send")
+        raise StepFailed(
+            f"submit the reply: the page made NO POST to {PUBLISH_PATH} after every mechanism "
+            f"({', '.join(SUBMIT_MECHANISMS)}) — {self.submit_census()}; the composer still holds "
+            f"{str(res.get('composer_after'))[:40]!r}; page errors during the submit: "
+            f"{(self._page_errors or ['none'])[-1][:160]!r}. TikTok has the comment NOTHING "
+            f"(the box emptying is not proof: a click that reaches no handler looks the same); "
+            f"run --probe-reply --probe-send-check to see the send control's state without clicking it")
+
 
     # ---- the live probe: which surface and which mechanism open the editor? (no send, ever) -----------------------
-    def probe_reply(self, c: "Comment", surface: str, *, type_text: bool = False) -> dict:
+    def probe_reply(self, c: "Comment", surface: str, *, type_text: bool = False, send_check: bool = False) -> dict:
         """Open the reply editor of `c` on `surface` the way post_reply does and report what happened, step by step.
-        Without `type_text` NOTHING is typed. With it, PROBE_TEXT is typed into the composer, the send control is
-        only LOOKED FOR (never clicked), and the box is emptied again. Either way the send control is never clicked,
-        Enter is never pressed, and the page is loaded afresh at the end so no editor is left open."""
+        Without `type_text` NOTHING is typed. With it, PROBE_TEXT goes into the composer the way post_reply puts it
+        there, the send control is only LOOKED FOR (never clicked), and the box is emptied again. Either way the
+        send control is never clicked, Enter is never pressed, and the page is loaded afresh at the end so no
+        editor is left open.
+
+        `send_check` (CTO iter 5) adds the send-control facts a run needs before a live submit, all of them read
+        and none of them clicked: what the composer's DOM and React state hold, whether a click at the send
+        control's centre would reach it or a cover, its disabled/aria-disabled/type, the mechanisms post_reply
+        would try in order, and whether the page has POSTed to the publish path (it must be zero: nothing here
+        submits). It is the one-command answer to "is the element we click the enabled send button?"."""
         out: dict = {"surface": surface, "comment_id": c.comment_id, "opened": False, "typed": False,
                      "send_control_present": None, "box_emptied": None}
         try:
@@ -2352,10 +2581,20 @@ class StudioDriver:
             out["opened"] = True
             out["opened_by"] = next((e["mechanism"] for e in self.reply_trace if e.get("result") == "opened"), "already_open")
             if type_text:
-                self._click(box, "composer")
-                box.type(PROBE_TEXT, delay=pacing.keystroke_delay_ms(rng=self.rng))
-                out["typed"] = (self._typed_text(box) or "").strip() == PROBE_TEXT
-                out["send_control_present"] = self._until(lambda: self._send_of(c), SEND_APPEAR_TIMEOUT_MS) is not None
+                out["typing"] = self._set_composer_text(box, PROBE_TEXT)      # the same route post_reply uses
+                out["typed"] = (out["typing"].get("dom") or "").strip() == PROBE_TEXT
+                send = self._until(lambda: self._send_of(c), SEND_APPEAR_TIMEOUT_MS)
+                out["send_control_present"] = send is not None
+                if send_check:
+                    out["send_check"] = {
+                        "composer": {"dom": out["typing"].get("dom"), "react": out["typing"].get("react"),
+                                     "route": out["typing"].get("route")},
+                        "send": self._send_state(send) if send is not None else None,
+                        "submit_mechanisms": list(SUBMIT_MECHANISMS),
+                        "submit_wait_ms": SUBMIT_WAIT_MS,
+                        "publish": self.publish_seen(),
+                        "enter_would_submit": "the composer's own onKeyDown posts on ENTER (page bundle)",
+                    }
                 box.fill("")
                 out["box_emptied"] = (self._typed_text(box) or "").strip() == ""
         except StepFailed as exc:
@@ -2365,6 +2604,8 @@ class StudioDriver:
             out["page_errors_total"] = self._page_error_n
             if self._page_errors:
                 out["last_page_error"] = self._page_errors[-1]
+            if not send_check:
+                out["publish"] = self.publish_seen()
             try:                                   # a fresh load drops any editor we opened; nothing was sent
                 self.open_comments(self._clip_title)
             except Exception:
@@ -2407,6 +2648,66 @@ class StudioDriver:
                 self._responses.append(resp)
         except Exception:
             pass
+        try:                                   # the submit's own proof: the page's POST to the publish path
+            if is_publish_url(resp.url):
+                self._publishes.append(self._publish_record(resp))
+        except Exception:
+            pass
+
+    def _on_request(self, req: Any) -> None:
+        """Count a publish POST the moment it leaves the page. A request seen but not yet answered already means
+        the click DID something, so the ladder must stop there: a second submit would be a second comment.
+        No I/O, no replay: the page makes the request, we only watch."""
+        try:
+            if req.method == "POST" and is_publish_url(req.url):
+                self._publish_attempts += 1
+        except Exception:
+            pass
+
+    @staticmethod
+    def _publish_record(resp: Any) -> dict:
+        """Path, HTTP status and TikTok's own status_code/status_msg (a 200 can still carry a refusal)."""
+        rec: dict = {"path": urlsplit(resp.url).path}
+        try:
+            rec["status"] = resp.status
+        except Exception:
+            rec["status"] = None
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                for key in ("status_code", "statusCode", "status_msg", "statusMsg", "message"):
+                    if key in body:
+                        rec[key] = str(body[key])[:120]
+        except Exception:
+            pass
+        return rec
+
+    def _publish(self, answers_before: int) -> dict | None:
+        """The publish ANSWER the page received after the `answers_before` answers it already had, or None."""
+        return self._publishes[answers_before] if len(self._publishes) > answers_before else None
+
+    def publish_seen(self) -> dict:
+        """What the page has posted to the publish path so far, for the ledger note, the failure message and
+        --probe-send-check. Never raises; never claims a post that did not leave the browser."""
+        ok = [r for r in self._publishes if not r.get("status") or 200 <= int(r["status"]) < 300]
+        return {"attempts": self._publish_attempts, "answers": list(self._publishes), "ok_answers": len(ok),
+                "path": PUBLISH_PATH}
+
+    def _wait_publish(self, answers_before: int, timeout_ms: int) -> dict | None:
+        """Wait for the answer to a publish POST made after the `answers_before` answers the page already had.
+        None means the page answered none in time. The caller tells three states apart and treats each one
+        differently: an ANSWER (the submit left the browser), an ATTEMPT with no answer yet (still in flight:
+        never a second submit), and NEITHER (the click reached no handler)."""
+        waited, tick = 0, max(50, int(200 * self.pace))
+        limit = timeout_ms * max(self.pace, 0.05)
+        while True:
+            rec = self._publish(answers_before)
+            if rec is not None:
+                return rec
+            if waited >= limit:
+                return None
+            self.page.wait_for_timeout(tick)
+            waited += tick
 
     def _drain(self) -> list[dict]:
         """Parse and clear the captured responses. Only a 200 whose JSON has a `comments` list counts."""
@@ -2441,6 +2742,7 @@ class StudioDriver:
         self._clip_title = clip_title
         self._responses.clear()
         if not self._listening:
+            self.page.on("request", self._on_request)
             self.page.on("response", self._on_response)
             self.page.on("pageerror", self._on_page_error)
             self.page.on("console", self._on_console)
@@ -2589,12 +2891,19 @@ class StudioDriver:
             self.open_comments(self._clip_title)
             self._open_dm = ""
 
-    def read_thread(self, comment_id: str) -> Comment | None:
+    def read_thread(self, comment_id: str, parent_id: str = "") -> Comment | None:
         """A FRESH read of one comment and its replies: reload the comments page, page down until the
-        comment shows up, open its replies. Leaves the page on that row, which post_reply then acts on."""
+        comment shows up, open its replies. Leaves the page on that row, which post_reply then acts on.
+
+        `parent_id` is for a REPLY UNDER SOMEONE ELSE'S COMMENT (the CEO's 17 Dec rule: such a reply is answered
+        when its own author writes a keyword). A nested reply is only in the page's responses once its PARENT's
+        thread has been opened, so the parent is the one whose thread this read asks for; without that hint the
+        nested comment is never found and the run would mark it unreadable."""
         self.open_comments(self._clip_title)
         self._guard_page()
-        cs = self.list_comments(want=lambda c: c.comment_id == comment_id, stop_at=comment_id)
+        wanted = (lambda c: c.comment_id in (comment_id, parent_id)) if parent_id else \
+                 (lambda c: c.comment_id == comment_id)
+        cs = self.list_comments(want=wanted, stop_at=comment_id)
         return next((c for c in cs if c.comment_id == comment_id), None)
 
     @staticmethod
@@ -2806,15 +3115,23 @@ def build_parser() -> argparse.ArgumentParser:
                         "the send control is never clicked and Enter is never pressed")
     p.add_argument("--probe-surface", choices=("account", "video", "both"), default="both",
                    help="with --probe-reply: which surface to probe")
+    p.add_argument("--probe-send-check", action="store_true",
+                   help="with --probe-reply --live: ALSO report the send control's facts without clicking it — "
+                        "what the composer's DOM and React state hold, the button's disabled/aria-disabled/type "
+                        "and whether a click at its centre reaches it, the mechanisms the submit would try, and "
+                        "whether the page has POSTed to " + PUBLISH_PATH + " (it never has in a probe). Implies "
+                        "--probe-reply")
     p.add_argument("--probe-out", type=Path, help="with --probe-reply: also write the JSON report here")
     return p
 
 
 def run_probe(driver: "StudioDriver | None", comments: list[Comment], *, live: bool, surface: str = "both",
-              out: Path | None = None) -> int:
+              out: Path | None = None, send_check: bool = False) -> int:
     """--probe-reply: ask the page, on each surface, to open ONE comment's reply editor and say what it did. Nothing is
     classified, replied, liked or DM'd. Without `live` nothing is typed; with it a throw-away line is typed, the send
-    control is looked for (never clicked) and the box is emptied. The report names no comment text and no handle."""
+    control is looked for (never clicked) and the box is emptied. `send_check` adds the send control's own facts
+    (state, React value, whether a click reaches it) and the submit plan; it still clicks nothing. The report names
+    no comment text and no handle."""
     if driver is None:
         print("PROBE REFUSED: --probe-reply drives the browser; it has no --from-json form", file=sys.stderr)
         return EXIT_ERROR
@@ -2824,7 +3141,7 @@ def run_probe(driver: "StudioDriver | None", comments: list[Comment], *, live: b
               file=sys.stderr)
         return EXIT_ERROR
     surfaces = ("account", "video") if surface == "both" else (surface,)
-    reports = [driver.probe_reply(target, sf, type_text=live) for sf in surfaces]
+    reports = [driver.probe_reply(target, sf, type_text=live, send_check=send_check) for sf in surfaces]
     doc = {"mode": "LIVE (typed a throw-away line, never sent)" if live else "open only (typed nothing, sent nothing)",
            "comment_id": target.comment_id, "item_id": target.item_id, "surfaces": reports}
     text = json.dumps(doc, ensure_ascii=False, indent=2, default=str)
@@ -2894,6 +3211,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_LIVE_REFUSED
 
     driver: StudioDriver | None = None
+    probe = bool(args.probe_reply or args.probe_send_check)      # --probe-send-check implies --probe-reply
     try:
         with contextlib.ExitStack() as stack:
             args.state_dir.mkdir(parents=True, exist_ok=True)
@@ -2907,14 +3225,14 @@ def main(argv: list[str] | None = None) -> int:
                     from tools import home_lock
                     stack.enter_context(home_lock.home_lock(
                         args.lock_key, wait_s=0,
-                        purpose=("BL comment reply probe" if args.probe_reply else
+                        purpose=("BL comment reply probe" if probe else
                                  "BL comment reply" if live else "BL comment read (dry-run)")))
                 driver = StudioDriver(args.cdp, reply_surface=args.reply_surface)
                 stack.callback(driver.close)
                 driver.open_comments(args.clip_title)
                 wanted = lambda c: bool(select_by_clip([c], item_ids=args.item_id, clip_title=args.clip_title))  # noqa: E731
                 comments = (driver.list_comments(want=lambda c: False, max_pages=min(args.max_pages, 2))   # a probe opens no thread
-                            if args.probe_reply else driver.list_comments(want=wanted, max_pages=args.max_pages))
+                            if probe else driver.list_comments(want=wanted, max_pages=args.max_pages))
                 source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'}; the page's own responses)"
             if not comments:
                 print("NO COMMENTS: the source held no comments at all. Nothing was classified.", file=sys.stderr)
@@ -2928,8 +3246,9 @@ def main(argv: list[str] | None = None) -> int:
                 return EXIT_ERROR
             if args.limit:
                 comments = comments[: args.limit]
-            if args.probe_reply:
-                return run_probe(driver, comments, live=live, surface=args.probe_surface, out=args.probe_out)
+            if args.probe_reply or args.probe_send_check:
+                return run_probe(driver, comments, live=live, surface=args.probe_surface, out=args.probe_out,
+                                 send_check=bool(args.probe_send_check))
 
             ledger = Ledger(args.state_dir / "ledger.sqlite3")
             approved = frozenset(x.strip().lower() for x in args.approved_intents.split(",") if x.strip())
