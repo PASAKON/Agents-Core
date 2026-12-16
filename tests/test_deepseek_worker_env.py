@@ -23,7 +23,8 @@ def test_deepseek_pin_sets_openrouter_env():
     assert env["ANTHROPIC_SMALL_FAST_MODEL"] == m
 
 
-def test_deepseek_pin_without_key_refuses():
+def test_deepseek_pin_without_key_refuses(monkeypatch):
+    monkeypatch.delenv(DEEPSEEK_KEY_ENV, raising=False)
     with pytest.raises(SystemExit):
         deepseek_env({}, "deepseek/deepseek-v4.1-flash", "claude-opus-5-5")
 
@@ -55,3 +56,10 @@ def test_reexec_once_when_key_missing(monkeypatch):
     assert len(called) == 1 and called[0][1][-2:] == ["developer", "task-x"]
     wi.reexec_for_deepseek_key({"runner_model": "deepseek/deepseek-v4.1-flash"}, "developer", "task-x")
     assert len(called) == 1
+
+
+def test_key_read_from_process_env_when_worker_env_stripped(monkeypatch):
+    monkeypatch.setenv(DEEPSEEK_KEY_ENV, "k-proc")
+    env = {}
+    deepseek_env(env, "deepseek/deepseek-v4.1-flash", "claude-opus-5-5")
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "k-proc"

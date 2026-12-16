@@ -203,7 +203,9 @@ def deepseek_env(env: dict, runner_model: str | None, model: str) -> str:
     m = (runner_model or "").strip()
     if not m.lower().startswith("deepseek/"):
         return model
-    key = env.get(DEEPSEEK_KEY_ENV, "")
+    # env_without_org_db drops whatever the hub wrapper added, this key included (task-15d79605, 16 Dec),
+    # so read it from this process's own environment as well.
+    key = env.get(DEEPSEEK_KEY_ENV, "") or os.environ.get(DEEPSEEK_KEY_ENV, "")
     if not key:
         raise SystemExit(f"runner_model {m} needs {DEEPSEEK_KEY_ENV} (Infisical Agents-Core/prod); not launching")
     env["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api"
