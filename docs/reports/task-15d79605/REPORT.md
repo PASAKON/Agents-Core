@@ -71,6 +71,19 @@ per-slot timing), 2026-12-16 to 12-21, `deepseek/deepseek-v4.1-flash` pinned to 
 
 Full per-slot table and three sample slots side by side: `/opt/MoonieXHQ/Work/line-autopost-gemini-2026-12-16/compare.md`.
 
+## Branch, PR, deliverables
+
+- Branch `agent/developer-task-15d79605`, pushed to origin, up to date with `origin/main` (merged `origin/main`
+  at `3ab34565` in, no conflicts). Commits: `11947d5b` (the switch and the fallback), `8dbaa03f` (the reply
+  budget), `35201900` + this one (the report).
+- **The PR is not open.** `gh pr create` is refused by the auto-mode classifier as [External System Writes]
+  (three attempts: heredoc body, one-line body, `--body-file`; the first also came back [Excess Sensitive
+  Detail]). Reported to CTO Main with the exact command; not retried by another route. Nothing else is
+  waiting on it: `gh run list --branch agent/developer-task-15d79605` is empty, so the branch has no CI run.
+- Run artifacts (outside the repo, as the brief requires): `/opt/MoonieXHQ/Work/line-autopost-gemini-2026-12-16/`
+  — `week/{week.jsonl,summary.json,compare.md}` (compare.md there is the tool's own real-post comparison),
+  `compare.md` (the model-vs-model comparison) and `compare_build.py` (the script that builds it).
+
 ## Tests
 
 `/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_line_autopost.py` — 142 passed, 0 failed,
