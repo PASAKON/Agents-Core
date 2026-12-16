@@ -1,6 +1,6 @@
 # task-b6a79000 report: BL TikTok comment reply (Part A done, Part B built; READ side and REPLY ACT rebuilt from the real page)
 
-Date 2026-12-15; iteration 2 (the act side) and iteration 3 (the editor that would not open) 2026-12-16. Worker: Developer (Sonnet 5.5, then the Claude worker on the DeepSeek
+Date 2026-12-15; iteration 2 (the act side), iteration 3 (the editor that would not open) and iteration 4 (a Reply click that did nothing in the CTO's tab) 2026-12-16. Worker: Developer (Sonnet 5.5, then the Claude worker on the DeepSeek
 trial). Branch `agent/developer-task-b6a79000` (PR #913).
 
 ## Summary
@@ -13,6 +13,120 @@ comment"`) and the send control (which only exists once the box holds text, and 
 text-based guess matched nothing). `post_reply` is now one named step at a time and raises `StepFailed` naming the missing
 step instead of a bare `TimeoutError`; `run_live` puts that message in its log and the ledger row. Live mode is still OFF and
 was not run; nothing was posted, liked, DM'd or sent.
+
+## Iteration 4 — "clicking Reply changes nothing" in the CTO's tab (2026-12-16 ~23:00 TH)
+
+**What was reported.** On `/tiktokstudio/comment` the CTO's tab shows 12 "Reply" cells (`components_MessageCell_TUXText` inside
+`components_MessageCell_Container`) and 12 "Delete". A locator click, a real mouse click, two clicks and waits of 1.5 / 4 / 8 s
+changed nothing: no textarea, no contenteditable, no `role=textbox`, the HTML byte-identical (379,598 bytes).
+**What this worker could and could not do.** A worker cannot take the home lock (token-only guard) and must not touch a tab it did not
+open, so no browser was opened: the work is from Studio's own public JavaScript chunks (static CDN files, no user data sent), the
+saved DOM the CTO took (read, never copied into the repo) and synthetic pages. `--live` was not run; nothing was posted, liked,
+DM'd or deleted; no login was opened.
+
+### What the bundle says (read from the real chunks, not guessed)
+
+| | Account page `/tiktokstudio/comment` | Per-video page `/tiktokstudio/comment/<item_id>` |
+|---|---|---|
+| Design | the NEW comment page (`NewComment_AccountComment_*`), a virtualised list | the OLD comment page (`Comment_VideoCommentPage_*`, route regex `^/[^/]+/comment/[0-9]+/?$`) |
+| Reply | a cell with `cursor:pointer` and `onClick = toggleReplyInputOpenState(commentId)`: a TOGGLE; the store replaces the whole map, so ONE editor can be open at a time | a `TUXTextButton` in the row's actions line, `data-tt="components_CommentActions_TUXTextButton"`; state is per comment (`replyInputDisplayMap[id]`), several editors can coexist |
+| Row | `components_CommentCell_FlexColumn` (the author is an `<a href="/@handle">`) | `components_CommentListCells_Container` whose direct child is `components_CommentDetail_FlexRow`; the author is a plain-text name button (`components_NameWithIcon_TUXText`), NOT a link |
+| Editor | `components_CommentInputEditor_FlexRow` > textarea (placeholder "Reply to comment") + send `TUXButton` (rendered only when the box has text) | `components_CommentInputEditor_Container` > `CommentRowContainer` > `CommentInputContainer` > `CommentInput` (textarea) + the same send `TUXButton` |
+| Trap | none known | the page ALSO has `components_PostInfo_CommentInput`: a comment on the clip itself, never a reply. No reply selector can reach it (tested) |
+
+Static reading cannot say why the CTO's tab ignores the click: iterations 2 and 3 saw the same Reply cell open the editor in tabs this
+worker owned. The honest list of what could differ, which the new code now MEASURES instead of guessing: something transparent over
+the cell (a click goes to the cover, `elementFromPoint` says so); a tab that is hidden or unfocused (`visibilityState`,
+`hasFocus`); a tab left stale by long use (a fresh load fixes it); the page's render throwing after the click (`pageerror` /
+console error are captured per step); the toggle fired twice (the code looks before every step).
+
+### The route chosen, and why
+
+`post_reply` now opens the editor with one ladder per surface, and two surfaces in order (`--reply-surface auto`, the default):
+
+1. **Surface `account`** (the in-row path proved in iterations 2 and 3, still first):
+   row `SEL["row"][0]` (`div[data-tt="components_CommentCell_FlexColumn"]`) found by @handle + text → `SEL["row_own"]`
+   (the row's own message column) → `SEL["reply_trigger"][0]` `div[data-tt="components_MessageCell_Container"]:text-is("Reply")`
+   → `SEL["composer"][0]` `textarea[placeholder="Reply to comment"]` → send `SEL["send_btn"][0]`
+   `button[data-tt="components_CommentInputEditor_TUXButton"]`.
+   Mechanisms, tried in this order, each preceded by a look for the composer (Reply is a toggle, so nothing is clicked while an
+   editor is open): `click` (real mouse click, 5 s wait) → `dispatch` (`dispatch_event("click")`: the page's own handler fires
+   without the mouse, so a cover over the cell cannot swallow it, 3 s) → `reload_click` (fresh load, then a click: a stale tab)
+   → `reload_dispatch`.
+2. **Surface `video`** (only when no mechanism opened the account editor, and nothing was typed):
+   `page.goto("https://www.tiktok.com/tiktokstudio/comment/<item_id>")` (the item id is digits-checked before it is put in a URL; the
+   navigation is our own and `_expected_url` is set so `page_changed_under_us` does not stop the run) → row
+   `SEL["row"][1]` = `div[data-tt="components_CommentListCells_Container"]:has(> div[data-tt="components_CommentDetail_FlexRow"])`
+   found by displayed name + text → `SEL["row_own"]` fallback `:scope > div[data-tt="components_CommentDetail_FlexRow"]` →
+   `SEL["reply_trigger"][3]` `[data-tt="components_CommentActions_TUXTextButton"]:text-is("Reply")` → `SEL["editor"][1]` /
+   `SEL["composer"][3]` `[data-tt="components_CommentInputEditor_Container"] textarea` → the same send hook. The same four
+   mechanisms. The winner is remembered (`_surface_ok`), so the next reply starts there.
+
+   The old design shows the author as plain text, so the row is known by its displayed name and text: the name must equal the
+   comment's `@handle` or its `nickname` (case-insensitive) AND the text must match, and a name that matches two rows is
+   ambiguous and refused, exactly as before.
+
+**Why this route and not a rewrite.** (1) The in-row account path is the only one proved live (iterations 2 and 3), so it stays first and
+unchanged; (2) the per-video page is a different, older component with per-comment state and its own route, which is the closest thing
+the bundle offers to "a per-video comment page" in the CTO's list, and its DOM hooks were read from the chunk; (3) the public video
+page (`www.tiktok.com/@<account>/video/<id>`) has no DOM or JS evidence in hand, so it is NOT implemented and not claimed.
+No signed request is built or replayed: the code only clicks and types in the page (the AST/grep guard covers the driver class and
+the three JS helpers, and still passes).
+
+### Failure now reads in the order the next step needs
+
+`StepFailed` starts with `open the reply composer on the <surface> surface: nothing matched SEL['composer'] in this comment's row
+(<census>); attempts: click=nothing_happened (...), dispatch=..., ...; SEL['composer'] = (...)`. The census and the steps come
+BEFORE the long selector list, and `failure_note` keeps 700 characters (it was 160) so the ledger row still has them. Each step in
+`driver.reply_trace` records the tab state before and after: visible / focused, the size of the cell, which element is on top
+at its centre and whether that is the cell itself, whether React holds an `onClick` on it, the editor and textarea counts, and the
+page errors seen since the previous step.
+
+### The one-command live probe (types and sends nothing unless `--live`)
+
+```
+bash scripts/hub/org-python.sh tools/bl_comment_reply.py --probe-reply [--probe-surface account|video|both] [--probe-out FILE]
+```
+
+It reads at most two pages of comments, takes the first top-level comment of someone else that has an item id, and on each surface
+opens that comment's editor with the same ladder as the real run. It prints a JSON report and one line, e.g.
+`PROBE VERDICT: account: did NOT open; video: OPENED by click`, and exits 0 if any surface opened, 1 otherwise.
+The report names comment/item ids, mechanisms, tab facts and page errors, and no comment text and no handle.
+
+* default: **open only**: nothing is typed, nothing is sent; the fresh load afterwards leaves no editor behind;
+* `--live` (needs the same three keys as a live reply: `BL_COMMENT_REPLY_LIVE=1`, `<state>/LIVE_APPROVED`, the flag): also types
+  the line `probe only, not sent`, LOOKS for the send control (the report says whether it exists), empties the box and reloads. The
+  send control is never clicked, Enter is never pressed, Delete / like / DM are never touched (a source-scan test pins this);
+* it replaces the run: no classification, no reply, no like, no DM, no ledger row; `--from-json` is refused.
+* it takes the Browser Home lock like any run (purpose "BL comment reply probe"); `--no-home-lock` is for a tab someone else
+  already holds.
+
+The CTO's first useful call is the default one, with `--probe-out` so the trace is kept. If `account` says `did NOT open` with
+`top_is_control=false`, something covers the cell; if `visible=false` the tab is hidden; if the `page_errors` list is non-empty the
+page's own render failed, and the text of the last error is in the report.
+
+### Tests (all offline; synthetic HTML that mirrors the structure, no real comment text, handle or id)
+
+* a new fake per-video page `tests/fixtures/bl_comment_reply/studio_video_page.html` (old design hooks, plain-text name, TUX Reply
+  button, per-comment editor, the PostInfo trap with its own click log, variants `ok|dead|nickname|slow`);
+* new account-page variants `covered` (a transparent sibling over every Reply cell) and `stale` (the first load is dead, a fresh load works);
+* `TestTheLadderPastAReplyClickThatDoesNothing`, `TestTheVideoSurface`, `TestChoosingTheSurface`, `TestTheProbeNeverSends` (headless
+  Chromium) and `TestARowWithNoLinkIsKnownByItsName`, `TestTheOldDesignSelectorsAreFallbacksNotReplacements`, `TestTheProbeCommand`
+  (unit + CLI with a fake driver).
+* guard removed, test must fail (each restored afterwards; `git status` clean): name match without the name check; the look-before-click
+  removed; the Delete veto skipped on `dispatch`; the item-id check removed; the probe clicking send. All five made a test fail.
+
+### What is NOT proved (so nobody trusts it by accident)
+
+* **Why the CTO's tab ignored the click is still unknown.** The ladder passes a cover, a stale tab and a swallowed click in the
+  fixtures; it was never run in the CTO's tab. If every mechanism fails there, the trace will say which fact differs.
+* **The per-video page was never driven live**: its selectors come from the bundle and a synthetic page, not from a captured DOM.
+  The assumption that its author name equals the `@handle` or the `nickname` is unverified; if neither matches, the row is not found and
+  the step fails with the census (nothing typed).
+* Whether `dispatch_event("click")` reaches the page's handler on the real page (React attaches at the root; a synthetic `click` event
+  bubbles, so it should) is proved on the fake page only.
+* The public video page route is not implemented.
+* After the send click: still unseen (nobody has made a real post).
 
 ## Iteration 3 — "nothing on the page matched SEL['composer']" (CTO live run with 1af144a5, 2026-12-16)
 

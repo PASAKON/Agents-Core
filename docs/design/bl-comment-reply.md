@@ -197,6 +197,31 @@ Still unverified on the act side: what the page does **after** the send click (d
 reply count change at once?) — that needs a real post, which only the CTO's supervised first live run may make. The
 verify step therefore still reads the thread back (`_our_reply_visible`), and keeps failing closed.
 
+## How the reply editor is opened now (CTO iteration 4, 2026-12-16)
+
+The CTO's tab ignored every click on Reply on `/tiktokstudio/comment`. The cause is not known (static reading of Studio's own bundle
+cannot show it), so `post_reply` stopped betting on one click. Full account, selectors and evidence:
+`docs/reports/task-bl-comment-reply/REPORT.md`, "Iteration 4". The rules the code keeps:
+
+* **Two surfaces.** `account` = `/tiktokstudio/comment` (new design, one editor at a time, Reply is a toggle) and `video` =
+  `/tiktokstudio/comment/<item_id>` (old design, per-comment editors). `--reply-surface auto` tries account first and the video page
+  only when no mechanism opened the account editor and nothing was typed; the working surface is remembered. A comment with no usable
+  item id (digits only) never leaves the account page. The post-level box on the video page (`components_PostInfo_CommentInput`) is
+  a comment on the clip, never a reply: no selector reaches it.
+* **One ladder per surface:** real click, then the page's own click handler fired without the mouse (`dispatch_event`, which a cover
+  cannot swallow), then both again after a fresh load. Reply is a toggle: before EVERY step the composer is looked for inside this
+  comment's row, and nothing is clicked while an editor is open.
+* **Every control is proved to belong to the comment** (`_owns`: row found by @handle + text; on the old design by displayed name or
+  nickname + text), whatever the mechanism. Delete is vetoed in `_click` for both mechanisms. `_click` is still the only raw `.click(`.
+* **The act records what it did:** `driver.reply_trace` holds, per step, the tab's visibility and focus, the cell's size, the element on
+  top at its centre, whether React holds an `onClick` there, the editor and textarea counts and the page's own errors. A failure puts
+  that census first in the message, and `failure_note` keeps 700 characters so the ledger has it.
+* **Never a signed request.** Everything is a click or typing in the page; no `fetch`, `page.request` or route rewriting (the AST test
+  covers the driver class and its JS helpers).
+* **`--probe-reply`** is the diagnostic: it opens one comment's editor per surface with the same ladder and prints the trace. It types
+  nothing, sends nothing; with `--live` it types a throw-away line, looks for the send control, empties the box. Never clicks send,
+  never presses Enter.
+
 ## What is not verified (so no one trusts it by accident)
 
 - **Read side, verified against the CTO's read-only capture of 2026-12-14** (a DOM skeleton and the commentsV2 JSON, shape only): the `data-tt` hooks that name a row, its author, avatar, text, heart, Reply and Delete; the commentsV2 field names. A fake page built to that shape passes in a headless browser; the real page has not been driven by this code.
@@ -204,6 +229,7 @@ verify step therefore still reads the thread back (`_our_reply_visible`), and ke
   Reply trigger is a toggle; the composer is a `TEXTAREA` with `placeholder="Reply to comment"` inside
   `components_CommentInputEditor_FlexRow` in the row's own column; the send control only exists while the box holds
   text. See "How the tool replies" for the measurements.
+- **Still UNVERIFIED (iteration 4)**: why the CTO's tab ignored the Reply click; the per-video page and its selectors (read from the bundle, driven only on a synthetic page); whether its author name equals the handle or the nickname; the public video page route (not implemented).
 - **Still UNVERIFIED**: what the page does after the send click (the editor closing, the row's reply count) — a real
   post is needed; the real page's paging behaviour (does scrolling the last cell load the next 20 on its own?); the
   response to "view replies" (nested or flat, which parent field, whether the request URL holds the parent's id: until
