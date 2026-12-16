@@ -2541,6 +2541,23 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def dm_probe_for(driver: "StudioDriver | None", *, live: bool, live_dm: bool, comments: list[Comment],
+                 from_json: bool) -> Callable[[str], DmState] | None:
+    """Where the first-DM thread state comes from before the table is drawn. READ ONLY in every case.
+
+    --live WITHOUT --live-dm gets no probe at all (CTO, 2026-12-16): read_dm_state navigates the one shared
+    Browser Home tab to the Messages page, and the next step is run_live, which saw the page leave the comment
+    list and stopped with page_changed_under_us before the first reply. No DM is sent in that mode, so the
+    DM list is not needed. A dry run keeps it (it has no reply to lose); --live-dm needs it."""
+    if driver is not None:
+        return None if (live and not live_dm) else driver.read_dm_state
+    if from_json:
+        by_handle = {c.author: c.dm_thread for c in comments if c.dm_thread}
+        return lambda h: DmState(by_handle.get(h) if by_handle.get(h) in DM_STATES else
+                                 ("not_read" if h not in by_handle else "unreadable"), "from file")
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
@@ -2628,17 +2645,9 @@ def main(argv: list[str] | None = None) -> int:
                                   clip=g_clip, clip_title=g_title)
                 props += g_props
                 tables.append((item_id, g_title, g_clip, g_props))
-            # The DM thread is only READ here: a list scan in the browser, or the fixture's dm_thread field.
-            probe: Callable[[str], DmState] | None
-            if driver is not None:
-                probe = driver.read_dm_state
-            elif args.from_json:
-                by_handle = {c.author: c.dm_thread for c in comments if c.dm_thread}
-                probe = lambda h: DmState(by_handle.get(h) if by_handle.get(h) in DM_STATES else  # noqa: E731
-                                          ("not_read" if h not in by_handle else "unreadable"), "from file")
-            else:
-                probe = None
-            apply_dm_state(props, probe, ledger, args.account)
+            apply_dm_state(props, dm_probe_for(driver, live=live, live_dm=bool(args.live_dm),
+                                               comments=comments, from_json=bool(args.from_json)),
+                           ledger, args.account)
             md = "\n".join(render_dryrun_md(g_props, clip_title=(f"{g_title} [item {item_id}]" if item_id else g_title),
                                             clip=g_clip, source=source, writer_name=writer_name,
                                             spent=getattr(writer, "spent", 0.0), header_note=args.note)

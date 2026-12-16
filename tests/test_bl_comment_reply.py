@@ -563,6 +563,58 @@ class TestDryRunOutput:
         assert m.main(["--live", "--from-json", str(tmp_path / "x.json"), *base]) == m.EXIT_LIVE_REFUSED
 
 
+class TestTheDmListIsNotReadBeforeALiveReply:
+    """CTO live finding 2026-12-16: read_dm_state navigates the ONE shared tab to the Messages page; run_live's
+    first guard then saw the page leave the comment list and stopped with page_changed_under_us, before any
+    reply. --live without --live-dm sends no DM, so it must not read the DM list at all."""
+
+    class Drv:
+        def __init__(self, *a, **k):
+            self.dm_reads: list[str] = []
+        def close(self): ...
+        def open_comments(self, *_): ...
+        def list_comments(self, *a, **k):
+            return m.extract_comments(json.loads((FIX / "comments.json").read_text(encoding="utf-8")))
+        def read_dm_state(self, handle):
+            self.dm_reads.append(handle)
+            return m.DmState("none_found")
+
+    def _main(self, tmp_path, monkeypatch, *flags):
+        drv = self.Drv()
+        monkeypatch.setattr(m, "StudioDriver", lambda *a, **k: drv)
+        monkeypatch.setattr(m, "run_live", lambda *a, **k: m.LiveResult())
+        monkeypatch.setenv("BL_COMMENT_REPLY_LIVE", "1")
+        monkeypatch.setenv("BL_COMMENT_REPLY_DM_LIVE", "1")
+        (tmp_path / "LIVE_APPROVED").write_text("Q-20261216-1544-4588", encoding="utf-8")
+        (tmp_path / "LIVE_DM_APPROVED").write_text("Q-20261216-1544-4589", encoding="utf-8")
+        rc = m.main([*flags, "--no-home-lock", "--no-model", "--keywords", str(FIX / "keywords.md"),
+                     "--inbox-replies", str(FIX / "inbox-replies.md"), "--clip-title", CLIP72, "--state-dir", str(tmp_path)])
+        assert rc == m.EXIT_OK
+        return drv
+
+    def test_live_without_live_dm_never_reads_the_dm_list(self, tmp_path, monkeypatch):
+        assert self._main(tmp_path, monkeypatch, "--live").dm_reads == []
+
+    def test_a_dry_run_still_reads_it(self, tmp_path, monkeypatch):
+        assert self._main(tmp_path, monkeypatch, "--dry-run").dm_reads                  # the dry-run column needs it
+
+    def test_live_with_live_dm_reads_it(self, tmp_path, monkeypatch):
+        assert self._main(tmp_path, monkeypatch, "--live", "--live-dm").dm_reads         # a DM may be sent: thread state first
+
+    def test_the_probe_chooser(self):
+        class D:
+            def read_dm_state(self, h): ...
+        d = D()
+        pick = lambda drv, **k: m.dm_probe_for(drv, comments=[], from_json=False, **k)    # noqa: E731
+        assert pick(d, live=True, live_dm=False) is None
+        assert pick(d, live=True, live_dm=True) == d.read_dm_state
+        assert pick(d, live=False, live_dm=False) == d.read_dm_state
+        assert pick(None, live=False, live_dm=False) is None
+        from_file = m.dm_probe_for(None, live=False, live_dm=False, from_json=True,
+                                   comments=[cm("c1", "user_a", dm_thread="thread_exists")])
+        assert from_file("user_a").kind == "thread_exists" and from_file("user_z").kind == "not_read"
+
+
 class TestGates:
     def test_live_gate_needs_env_and_an_approval_id(self, tmp_path):
         assert "BL_COMMENT_REPLY_LIVE" in m.check_live_gate(tmp_path, {})
