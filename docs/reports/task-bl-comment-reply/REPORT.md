@@ -16,7 +16,7 @@ was not run; nothing was posted, liked, DM'd or sent.
 
 ## Iteration 3 — "nothing on the page matched SEL['composer']" (CTO live run with 1af144a5, 2026-12-16)
 
-**Root cause, measured on the real page** (contabo:9282, a tab this worker opened; the CTO's tab was never touched; nothing
+**A defect with the same symptom, measured on the real page** (contabo:9282, a tab this worker opened; the CTO's tab was never touched; nothing
 was posted, liked, DM'd or deleted; no Enter and no send click; the only text typed was a made-up string, cleared again).
 The comment list is **virtualised**. Opening the reply editor makes it re-render, so the row's index moves while the editor
 opens in the right row. The probe, same load path and same row lookup as the tool, on the 10th row:
@@ -29,14 +29,24 @@ opens in the right row. The probe, same load path and same row lookup as the too
 | textarea inside `rows.nth(9)`, which is what the code looked in | 0 | **0** — it was another row now |
 
 The code kept `rows.nth(i)`, which Playwright re-resolves on every call, so after the Reply click `own` pointed at a
-neighbour, `_wait_present` found no textarea in it for 12 s, and the run stopped. The three guesses in the brief were
-checked and none is the cause: the trigger is the one proved in iteration 2; the toggle state was fresh (0 textareas after a
-reload, every time); the textarea appears in **0.05-0.12 s**, not late.
-A fresh tab on the first rows (top of the list) opened every time in the probe, which is why iteration 2 did not see it: the
-shift happens for rows further down. Also measured: 7 fresh-tab openings in a row; a background tab, viewport 480 to 1280
-wide and a 300 px tall one, a repeated `goto` and the DM-page visit that `main()` makes before the live loop all change
-nothing. A second gap, same root: `read_thread` stops as soon as the page has *loaded* the comment, so with 18 comments
-(one response of 20) the deeper rows are not in the DOM at all and `post_reply` refused ("row missing").
+neighbour, `_wait_present` found no textarea in it for 12 s, and the run stopped with the CTO's message. The three guesses in
+the brief were each checked in a fresh tab and none reproduces the failure on the CTO's comment: the trigger is the one
+proved in iteration 2; the toggle state was fresh (0 textareas after a reload, every time); the textarea appears in
+**0.05-0.12 s**, not late.
+Which rows drift (all 18 comments, one probe each): rows 0-8 keep their index when their editor opens (the window re-renders
+around them, 12 -> 11 or 15-17 rows, but their own position holds); rows **9, 10 and 11 move to index 8**; rows 12-17 hold.
+
+**What this does NOT prove, said plainly.** The comment the CTO's run died on is the second one in the page's data (index
+1). In a fresh tab its row does not drift (1 -> 1) and its editor opened on the first click **7 times out of 7** (also with
+the whole `main()` sequence in front of it: full read, DM-page visit, `read_thread`, the typing pause). So the drift is a
+**real defect with exactly the CTO's symptom** (it hit rows 9-11 in both probe runs), but this worker cannot show it
+is what happened in the CTO's tab on that comment. Checked and ruled out in my own tab: a background tab, viewport 480 to
+1280 wide and 300 tall, a repeated `goto`, the DM-page visit, an unsent draft coming back after a reload (typed, reloaded:
+0 textareas, nothing restored), a slow render (0.05-0.12 s). Measured and handled: the page allows **one editor at a time**
+(opening row 1's closed row 0's). What the new code also survives, by design: a first click that did nothing or that shut a
+stale editor (look, click, 5 s, look again, click once more), a late editor, a row the list has not drawn. If it fails
+again the error now carries a census (textareas on the page / in the row / rows rendered), so the next report says what the
+page held instead of guessing.
 
 **What changed** (`tools/bl_comment_reply.py`):
 - `_open_reply_editor(c)` is idempotent, as asked: composer already in the comment's row -> no click; else click Reply
