@@ -66,7 +66,7 @@ making its named test fail: toggle-awareness off; `_wait_present` returning an e
 dropped from the table; `failure_note` dropping the message.
 
 **A mistake this probe made, and the fix it forced.** One probe step clicked `row.locator('div[data-tt="components_MessageCell_Container"]').first`, believing it was the Reply cell; that first cell is the **author** cell (the same class), so it opened the commenter's **profile in a new tab** — twice. The tabs were mine, and they were left open while the probe ran: a follow-up `/json/list` showed the home holding **three** pages, the Studio page at index **1**. That matters far beyond tidiness, because `StudioDriver.__init__` took `ctx.pages[0]` blind — with those tabs open the next live run would have driven a profile page and every reply would have failed for no visible reason. Two things were done:
-1. **Cleanup:** the two stray tabs were closed (a script that prints every page first, refuses to act if the Studio page is absent, and closes only URLs under `/@mum2391`), and the home now holds exactly the one Studio page, as it did before the probe. That the CTO's own page was never navigated or closed is what made this recoverable.
+1. **Cleanup:** the two stray tabs were closed (a script that prints every page first, refuses to act if the Studio page is absent, and closes only URLs under the commenter's own profile path `/@<their handle>`), and the home now holds exactly the one Studio page, as it did before the probe. That the CTO's own page was never navigated or closed is what made this recoverable.
 2. **Root-cause fix:** `StudioDriver._pick_page` prefers the page whose URL is the Studio comment page, then any `tiktok.com` tab, then the first, then a new one, and `__init__` uses it. Four tests pin it (a stray tab at index 0, 1 and 2; a non-tiktok tab; an empty browser; a page whose `.url` throws), and a mutation that drops the Studio-page preference makes the first one fail.
 
 The lesson is the one the org already writes down: **look at what the browser actually holds before and after driving it**, and never resolve an element by class alone when two cells share that class.
@@ -100,7 +100,7 @@ in its env — a spawn change, not a code change here.
 
 1. **Eight plain "คืนสเปรด" comments skipped as near-duplicate.** The reply pool is now far wider and the writer avoids texts close to the ones already chosen. The guard is for cross-user copy-paste in a burst: a near-duplicate within 6 h, an identical text within 72 h, texts seen live on the page always. Tested with 8 and 12 identical comments, five seeds, with and without a ledger: every one gets its own reply that passes the public rules.
 2. **An argumentative comment got `would_dm = True`.** A comment that argues or criticises is never DMed. A keyword comment that argues still gets the polite public invite, no DM draft (`no (argumentative: ...)`).
-3. **"Exness มีคืน space ด้วยหรอครับ" was `general`.** A question about the rebate, the spread or a broker is interest (`question:<topic>`).
+3. **A comment asking whether a named broker also rebates the spread was `general`** (the commenter's own words are not copied into this public repo). A question about the rebate, the spread or a broker is interest (`question:<topic>`).
 4. **Misspellings must keep matching.** Kept and pinned.
 
 All test text and handles are synthetic; the real comments are not in the repo.
