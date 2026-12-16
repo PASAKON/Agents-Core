@@ -1,5 +1,17 @@
 # task-8e071ee4 — BL DM bot (browser-only): offense first DM + defense inbox
 
+## Summary
+
+Black Liquidity's DM bot is rebuilt browser-only: SendPulse is deleted (its client and webhook gone,
+nothing else referenced them) and `tools/bl_dm/browser.py` drives the one signed-in Browser Home over
+CDP instead — dry-run by default, live only with the environment flag **and** an approval file outside
+the repo, paced 3/hour and 12/day with quiet hours 00-07 TH. `offense` sends one first DM per
+commenter the comment replier approved for a DM and records the exact text, `sent_at` and source
+comment; `defense` answers incoming DMs from the DRAFT scripts and steps the funnel, escalating
+images, ambiguous text and unreadable threads to a person. 38 tests pass over synthetic HTML
+fixtures; nothing was sent live. Two gaps found and reported: the comment replier's ledger records no
+intent and holds no `dm` rows yet, and the inbox selectors are still unverified live.
+
 Scope (CTO, CEO 17 Dec 01:20 TH + two letters + `CTO-FEEDBACK.md`), in the order given:
 
 1. **Reply Comment** — done elsewhere (`tools/bl_comment_reply.py`, task-b6a79000). Not touched here;
@@ -39,6 +51,14 @@ Everything is browser-only over CDP `http://127.0.0.1:9282`. Dry run is the defa
   facts; the wiki's `RESEARCH-INDEX.md` line still needs a C-level, a worker cannot write the wiki).
 - `docs/ops/bl-dm.md` — rewritten: §Facts (comment-API answer first), how to run, the two gates,
   what each mode does, state layout, open gaps.
+
+## Commits
+
+- `9b2ffcf3` — bl_dm(intent): gate the fuzzy match on an edit budget, so the polite particle cannot fake an intent
+- `c3761ff1` — bl_dm(ledger): generic id columns, needs_human, dry runs excluded from the one-shot rule
+- `6964a116` — bl_dm: drive DMs through the BL Browser Home instead of a vendor API
+- `1819da59` — bl_dm(tests): 38 tests over synthetic HTML fixtures, no browser and no network
+- `afe3aeb0` — bl_dm(docs): the sourced facts, how to run, and the open gaps
 
 ## Tests
 
