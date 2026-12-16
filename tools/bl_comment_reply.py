@@ -2452,7 +2452,7 @@ class StudioDriver:
         answer yet already counts as "it went" (the ladder stops and the read-back decides), because retrying a
         maybe-in-flight submit would post the comment twice. Returns {ok, mechanism, publish, attempts, trace}."""
         self.submit_trace = []
-        first_answers, first_attempts = len(self._publishes), self._publish_attempts
+        first_attempts = self._publish_attempts
         out: dict = {"ok": False, "mechanism": "", "publish": None, "trace": self.submit_trace,
                      "attempts_before": first_attempts}
         for mech in SUBMIT_MECHANISMS:
@@ -2695,8 +2695,14 @@ class StudioDriver:
 
     def publish_seen(self) -> dict:
         """What the page has posted to the publish path so far, for the ledger note, the failure message and
-        --probe-send-check. Never raises; never claims a post that did not leave the browser."""
-        ok = [r for r in self._publishes if not r.get("status") or 200 <= int(r["status"]) < 300]
+        --probe-send-check. Never raises (a diagnostic that threw would hide the very facts it exists to show);
+        never claims a post that did not leave the browser."""
+        def answered_ok(rec: dict) -> bool:
+            try:
+                return 200 <= int(rec["status"]) < 300
+            except (KeyError, TypeError, ValueError):
+                return False
+        ok = [r for r in self._publishes if answered_ok(r)]
         return {"attempts": self._publish_attempts, "answers": list(self._publishes), "ok_answers": len(ok),
                 "path": PUBLISH_PATH}
 
