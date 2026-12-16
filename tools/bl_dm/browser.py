@@ -606,7 +606,9 @@ class BlDmBrowser:
                 if n:
                     self.page.keyboard.press("Shift+Enter")     # a bare Enter would send half a message
                 if line:
-                    field.type(line, delay=_keystroke_delay_ms(self.rng))
+                    # one insert per line: per-key typing drops Thai marks in TikTok's composers
+                    # (comment replier live11, 2026-12-17: spaces and 'inbox' lost)
+                    self.page.keyboard.insert_text(line)
             send = pick(self.page, "dm_send")
             if not send.count():
                 raise DmRefused("blocked", "no send control in the thread")

@@ -238,6 +238,9 @@ class _Keyboard:
     def __init__(self, page: "FixturePage") -> None:
         self._page = page
 
+    def insert_text(self, text: str) -> None:
+        self._page.typed.append(text)
+
     def press(self, key: str) -> None:
         self._page.keys.append(key)
 
