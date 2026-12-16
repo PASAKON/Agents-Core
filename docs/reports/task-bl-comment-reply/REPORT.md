@@ -76,6 +76,29 @@ Mutation: dropping the "look again before the second click" makes `test_the_comp
 census in the new error message will say what the page held). What the page does after the send click is still unseen.
 `--live` was not run.
 
+### Iteration 3, second worker session (same task, spawned again with the same brief)
+
+- **Branch state.** HEAD was already `8113f774`, equal to `origin/agent/developer-task-b6a79000`; the fix
+  (`078f927c`, 12:54 CEST) postdates the CTO's failing run (`1af144a5`, ~12:20). Nothing was rebuilt or re-committed.
+- **Re-verified offline on this host.** `/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest
+  tests/test_bl_comment_reply.py tests/test_bl_comment_reply_page.py tests/test_desktop_ops.py` exits 0:
+  **407 pass** (308 + 47 + 52), matching the numbers above. Read the code: `_open_reply_editor` is idempotent
+  (composer found -> no click; else click, wait `REPLY_OPEN_TIMEOUT_MS` = 5000 ms, look again, second click, then
+  `StepFailed` with the census); `post_reply` types only, clears a leftover draft, and the fixture tests prove the
+  send control is found but never clicked. Every look re-finds the row by content first; the reply act stores no
+  positional locator across a click. The `drift`, `slow`, `lostfirst`,
+  `virtual` and `prefilled` fixture tests exist and pass.
+- **The live re-probe in step 1 could NOT be run from this session.** `tools/home_lock.home_lock("home:contabo:9282")`
+  refuses a worker process that has no token of its own:
+  `HubError: a worker process (WORKER_TASK_ID / WORKER_ROLE set) needs its own token in RUN_INBOX_TOKEN; the token
+  file is the C-level's (host flag ORG_WORKER_TOKEN_ONLY). Report the step to your Project Head or C-level instead`.
+  This spawn has no `RUN_INBOX_TOKEN`. I did **not** work around it (unsetting the worker id to borrow the C-level token
+  file, or `--no-home-lock`, would both impersonate the CTO on a shared home, which the guard exists to prevent).
+  So this session added no live evidence; the live table above remains the prior session's, unchanged.
+  **For the CTO:** run the probe (`--dry-run` load, then `_open_reply_editor` on the 2nd comment and on row 9) from a
+  spawn that carries a worker token, or run it yourself; the tool can also just be re-run with `--live --limit N` —
+  the failure path now carries the census.
+
 ## Iteration 2 — the reply act, and how each selector was proved (CTO feedback, 2026-12-16)
 
 **Where the probe ran.** contabo:9282 (`http://127.0.0.1:9282`, Chrome 153, one page: the signed-in Studio comment page),
