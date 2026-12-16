@@ -222,3 +222,6 @@ state/ph-brain/
 state/takeover/
 # credit_balance.py ledgers (CEO deposits, spend): private, never in this public repo
 state/credits/
+
+# BL comment reply state DB (task-7900916b): never committed
+state/bl-comment-reply/
