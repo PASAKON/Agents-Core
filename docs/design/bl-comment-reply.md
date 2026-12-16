@@ -175,6 +175,19 @@ its log line and the ledger row, so the next failed run says which step was miss
 TimeoutError`. Nothing in the reply path presses Enter: TikTok posts on the send control only, and a test reads the AST
 of `post_reply` to keep `keyboard` out of it.
 
+**The list is virtualised, so a row is found by what it says, never by where it is (iteration 3, 2026-12-16).** Only a
+window of the comment rows is in the DOM (12-17 of 18 in the measurements), and opening the reply editor makes the list
+re-render: the row's index moved from 9 to 8 while the editor sat in the right row. The first live run stopped at
+"nothing on the page matched SEL['composer']" because the code kept a `rows.nth(i)` locator, which Playwright re-resolves
+on every call, so after the Reply click it pointed at another row. The rules the code now follows:
+- every look re-finds the row by @handle + text (`_row_for`); `post_reply` scrolls an undrawn row into the DOM
+  (`_find_row`, down then up, bounded) instead of refusing;
+- Reply, composer, send and heart are each turned into ONE element and proved by a DOM walk (`_owns`) to sit in that
+  comment's row before they are clicked or typed into, so a click can never reach a neighbour's row;
+- the open is idempotent (`_open_reply_editor`): composer already in the row -> no click (Reply is a toggle); else one
+  click, up to 5 s for the composer, a fresh look, and only if it is still absent one more click and 5 s; then
+  `StepFailed` with a census (textareas on the page, in the row, rows rendered).
+
 **Which tab the driver drives.** `StudioDriver._pick_page` (proved 2026-12-16, when a probe's stray profile tabs left
 the Studio page at index 1): the page whose URL is the Studio comment page, else any `tiktok.com` tab, else the first,
 else a new one. Never `ctx.pages[0]` blind — a stray tab would otherwise become the page every reply runs against, and

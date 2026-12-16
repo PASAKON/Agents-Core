@@ -1,6 +1,6 @@
 # task-b6a79000 report: BL TikTok comment reply (Part A done, Part B built; READ side and REPLY ACT rebuilt from the real page)
 
-Date 2026-12-15; iteration 2 (the act side) 2026-12-16. Worker: Developer (Sonnet 5.5, then the Claude worker on the DeepSeek
+Date 2026-12-15; iteration 2 (the act side) and iteration 3 (the editor that would not open) 2026-12-16. Worker: Developer (Sonnet 5.5, then the Claude worker on the DeepSeek
 trial). Branch `agent/developer-task-b6a79000` (PR #913).
 
 ## Summary
@@ -13,6 +13,58 @@ comment"`) and the send control (which only exists once the box holds text, and 
 text-based guess matched nothing). `post_reply` is now one named step at a time and raises `StepFailed` naming the missing
 step instead of a bare `TimeoutError`; `run_live` puts that message in its log and the ledger row. Live mode is still OFF and
 was not run; nothing was posted, liked, DM'd or sent.
+
+## Iteration 3 — "nothing on the page matched SEL['composer']" (CTO live run with 1af144a5, 2026-12-16)
+
+**Root cause, measured on the real page** (contabo:9282, a tab this worker opened; the CTO's tab was never touched; nothing
+was posted, liked, DM'd or deleted; no Enter and no send click; the only text typed was a made-up string, cleared again).
+The comment list is **virtualised**. Opening the reply editor makes it re-render, so the row's index moves while the editor
+opens in the right row. The probe, same load path and same row lookup as the tool, on the 10th row:
+
+| | before the click | after the click |
+|---|---|---|
+| row index of the comment | 9 | **8** |
+| rows rendered in the DOM | 12 | **17** |
+| textareas on the page | 0 | **1** (the editor, in the right row) |
+| textarea inside `rows.nth(9)`, which is what the code looked in | 0 | **0** — it was another row now |
+
+The code kept `rows.nth(i)`, which Playwright re-resolves on every call, so after the Reply click `own` pointed at a
+neighbour, `_wait_present` found no textarea in it for 12 s, and the run stopped. The three guesses in the brief were
+checked and none is the cause: the trigger is the one proved in iteration 2; the toggle state was fresh (0 textareas after a
+reload, every time); the textarea appears in **0.05-0.12 s**, not late.
+A fresh tab on the first rows (top of the list) opened every time in the probe, which is why iteration 2 did not see it: the
+shift happens for rows further down. Also measured: 7 fresh-tab openings in a row; a background tab, viewport 480 to 1280
+wide and a 300 px tall one, a repeated `goto` and the DM-page visit that `main()` makes before the live loop all change
+nothing. A second gap, same root: `read_thread` stops as soon as the page has *loaded* the comment, so with 18 comments
+(one response of 20) the deeper rows are not in the DOM at all and `post_reply` refused ("row missing").
+
+**What changed** (`tools/bl_comment_reply.py`):
+- `_open_reply_editor(c)` is idempotent, as asked: composer already in the comment's row -> no click; else click Reply
+  once and wait up to 5 s (`REPLY_OPEN_TIMEOUT_MS`, was 12 s); look again; only if it is still absent click once more and wait
+  5 s; then `StepFailed` ("open the reply composer ... after N Reply click(s) (textareas on the page: X, in this comment's
+  row: Y, rows rendered: Z)"). The "look again" comes before the second click because Reply is a toggle: a late editor
+  must not be clicked shut.
+- The row is re-found by @handle + text on **every** look (`_composer_of`, `_send_of`), and Reply, composer, send and the
+  heart are each resolved to ONE element and proved by a DOM walk (`_owns`) to be that comment's before they are clicked or
+  typed into. No positional locator is left in the reply act (an AST test keeps `.nth(` out).
+- `_find_row` scrolls an undrawn row into the DOM (down, then up, 14 steps each) and refuses if it never shows.
+- `scroll_into_view_if_needed` timing out on "element is not stable" (seen once in nine probe runs) no longer kills the read;
+  the wheel nudge asks the page for more instead.
+- `_wait_present` (no caller left) is gone; `_until` replaces it.
+
+**Proof.** On the real page, with the new code, in my own tab: rows 0, 1, 4, **9** (the failing one), 16 and 17 (the last two not
+in the DOM after `read_thread`) each opened their editor in 0.8-1.6 s, `_owns` true, closed again afterwards; then rows 1, 9
+and 17 took a made-up string, `_send_of` found the send control in the right row (empty label, as before) and **did not click it**, the
+box was cleared and the send control left with it. Tabs before and after: 5 and 5.
+Offline: **407 pass** (`test_bl_comment_reply.py` 308, `test_bl_comment_reply_page.py` 47, `test_desktop_ops.py` 52).
+The fake page gained four variants that model what the real one did: `drift` (two rows leave the DOM when an editor opens),
+`slow` (editor renders 150 ms late), `lostfirst` (the first Reply click is swallowed), `virtual` (only 5 rows drawn until
+the list is scrolled). With the OLD tool code, the drift, swallowed-click and virtual tests fail; with the new code all pass.
+Mutation: dropping the "look again before the second click" makes `test_the_composer_is_looked_for_again_just_before_the_second_click` fail.
+
+**Not verified.** The CTO's own tab (it was not touched, so its state is unknown: if its failure was something else, the
+census in the new error message will say what the page held). What the page does after the send click is still unseen.
+`--live` was not run.
 
 ## Iteration 2 — the reply act, and how each selector was proved (CTO feedback, 2026-12-16)
 
