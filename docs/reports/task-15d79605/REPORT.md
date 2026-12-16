@@ -84,6 +84,13 @@ Full per-slot table and three sample slots side by side: `/opt/MoonieXHQ/Work/li
   — `week/{week.jsonl,summary.json,compare.md}` (compare.md there is the tool's own real-post comparison),
   `compare.md` (the model-vs-model comparison) and `compare_build.py` (the script that builds it).
 
+## If a second run is approved
+
+`--plan-only` on today's calendar, with the fix in place: 22 slots, worst case (every slot using both
+attempts and a rewrite) $3.6872 against the $1 cap — the budget of 8192 is what raises it, and the cap still
+holds, the tool stops before it and exits 3. The run's own spend should stay near the first run's: 8192 is a
+ceiling on the reply, not a reservation.
+
 ## Tests
 
 `/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_line_autopost.py` — 142 passed, 0 failed,
