@@ -220,3 +220,5 @@ state/agy-sessions/
 state/ph-brains/
 state/ph-brain/
 state/takeover/
+# credit_balance.py ledgers (CEO deposits, spend): private, never in this public repo
+state/credits/
