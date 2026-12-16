@@ -1098,7 +1098,8 @@ def test_the_default_backend_is_gemini_and_the_outbound_body_carries_no_openrout
     assert gem.chat_calls == [] and all(r["status"] == "ok" for r in rows) and len(rows) == 3  # daily + 2 pre-news
     s = summary(tmp_path)
     assert (s["backend"], s["model"], s["provider"]) == ("gemini", "gemini-3.8-flash", "google-ai-studio")
-    assert s["routing"] == {"calls_by_route": {"google": 3}, "fallbacks": 0, "rows_by_backend_used": {"google": 3}}
+    assert s["routing"] == {"calls_by_route": {"google": 3}, "fallbacks": 0, "rows_by_backend_used": {"google": 3},
+                            "rows_by_model_used": {"gemini-3.8-flash": 3}}
     assert s["fallback_model"] == gw.DEFAULT_FALLBACK_MODEL and s["fallback_provider"] == "wafer/us"
 
 
@@ -1113,10 +1114,14 @@ def test_a_google_402_falls_back_to_openrouter_once_per_call_and_the_row_says_wh
     assert (rows[0]["status"], rows[0]["backend"], rows[0]["backend_used"], rows[0]["fallbacks"]) == \
            ("ok", "google", "openrouter", 1)
     assert all(r["backend_used"] == "openrouter" and r["fallbacks"] == 1 for r in rows)
+    # the model that actually wrote each post is the DeepSeek fallback, not the run's Gemini model
+    assert all(r["model_used"] == gw.DEFAULT_FALLBACK_MODEL == "deepseek/deepseek-v4.1-flash" for r in rows)
+    assert all(r["model"] == gw.DEFAULT_GEMINI_MODEL for r in rows)  # the run's own model is still recorded
     assert capsys.readouterr().out.count("fallback: google 402 -> openrouter") == 3  # every fallback is logged
     s = summary(tmp_path)
     assert s["routing"] == {"calls_by_route": {"openrouter": 3}, "fallbacks": 3,
-                            "rows_by_backend_used": {"openrouter": 3}}
+                            "rows_by_backend_used": {"openrouter": 3},
+                            "rows_by_model_used": {"deepseek/deepseek-v4.1-flash": 3}}
     assert s["fallback_model"] == gw.DEFAULT_FALLBACK_MODEL
 
 
@@ -1138,7 +1143,8 @@ def test_a_google_reply_that_breaks_the_schema_does_not_fall_back_it_retries_on_
     assert len(gem.google_calls) == 2 * len(rows) == 6 and gem.chat_calls == []
     assert {r["status"] for r in rows} == {"malformed"} and all(r["backend_used"] == "google" for r in rows)
     assert summary(tmp_path)["routing"] == {"calls_by_route": {"google": 6}, "fallbacks": 0,
-                                            "rows_by_backend_used": {"google": 3}}
+                                            "rows_by_backend_used": {"google": 3},
+                                            "rows_by_model_used": {"gemini-3.8-flash": 3}}
 
 
 def test_a_google_400_stops_the_run_instead_of_falling_back(gem, tmp_path, capsys):
@@ -1208,7 +1214,8 @@ def test_the_openrouter_backend_keeps_its_own_default_model(net, tmp_path):
     a = [x for x in args(tmp_path, rooms="VIP") if x not in ("--model", "deepseek/deepseek-v4.1-flash")]
     assert gw.main(a) == 0
     assert net.chat_calls[0]["payload"]["model"] == gw.DEFAULT_MODEL and net.google_calls == []
-    assert week(tmp_path)[0]["backend_used"] == "openrouter"
+    row = week(tmp_path)[0]
+    assert row["backend_used"] == "openrouter" and row["model_used"] == gw.DEFAULT_MODEL  # no fallback involved
 
 
 def test_the_google_route_gets_a_reply_budget_the_thinking_fits_in_and_the_fallback_does_not(gem, tmp_path):

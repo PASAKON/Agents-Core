@@ -1103,10 +1103,13 @@ def parse_reply(resp: dict, ids: set[str], kind: str) -> tuple[dict | None, list
     return (None if errs else obj), errs, text
 
 
-def record_route(row: dict, resp: dict) -> None:
+def record_route(row: dict, resp: dict, run: "Run") -> None:
     """Which route answered this call, and whether it took a fallback to get there (CEO 2026-12-16 08:35:
-    every fallback is logged and every row says which route ran)."""
+    every fallback is logged and every row says which route ran). model_used is the model that actually wrote
+    the reply: with --backend gemini the run's own model is the Google one, so a row that fell back would
+    otherwise read as if Gemini had written a post DeepSeek wrote."""
     row["backend_used"] = resp.get("_route") or row["backend"]
+    row["model_used"] = run.target(resp.get("_route")).model
     if resp.get("_fallback"):
         row["fallbacks"] += 1
 
@@ -1155,7 +1158,7 @@ def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[s
            "image_note": "ForexFactory red-folder crop, red rows only" if slot.kind == "prenews" else None,
            "attempts": 0, "first_attempt_valid": None, "errors": [], "flags": [], "gate": {"ran": False},
            "cost_usd": 0.0, "model": run.model, "provider": run.ep.tag, "backend": run.route,
-           "backend_used": None, "fallbacks": 0}
+           "backend_used": None, "model_used": None, "fallbacks": 0}
     base = [{"role": "system", "content": run.system}, {"role": "user", "content": build_user(slot, other, earlier)}]
     messages = list(base)
     for attempt in range(1, SCHEMA_ATTEMPTS + 1):
@@ -1168,7 +1171,7 @@ def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[s
             row["status"], row["errors"] = "transport_error", [redact(str(e))[:300]]
             return row
         row["attempts"] = attempt
-        record_route(row, resp)
+        record_route(row, resp, run)
         cost = run.cost_of(resp)
         run.spent += cost
         row["cost_usd"] = round(row["cost_usd"] + cost, 8)
@@ -1200,7 +1203,7 @@ def generate_slot(slot: Slot, run: Run, other: list[str] | None, earlier: list[s
         except (CapReached, FatalApi, ApiError) as e:  # the first post is valid: keep it, the next slot meets the same wall
             row["rewrite"]["result"] = f"kept_first: {type(e).__name__}"
         else:
-            record_route(row, resp)
+            record_route(row, resp, run)
             cost = run.cost_of(resp)
             run.spent += cost
             row["cost_usd"] = round(row["cost_usd"] + cost, 8)
@@ -1297,8 +1300,9 @@ def write_compare(path: Path, rows: list[dict], queue: list[dict], summary: dict
             gen += cell(f"\n[rejected: {', '.join(r['flags']) or 'check-post-text.sh exit ' + str(r['gate'].get('exit'))}]")
         rl = (cell(f"[#{real['id']} {real['status']} {real['when']:%H:%M}]\n{real['message']}") if real
               else "no real queued or posted post for this room within 3 h of this slot")
-        # which route wrote this one, shown only when it is not the run's own route (a fallback)
-        via = f" [{r['backend_used']}]" if r.get("backend_used") and r["backend_used"] != summary["route"] else ""
+        # which route and model wrote this one, shown only when it is not the run's own route (a fallback)
+        via = (f" [{r['model_used']} via {r['backend_used']}]"
+               if r.get("backend_used") and r["backend_used"] != summary["route"] else "")
         body += [f"### {r['room']} {r['kind']} {planned:%H:%M} ({r['slot_id']}) {r['status']}{via}", "",
                  "| Generated (this run) | Real (LineAutomation queue.db) |", "|---|---|", f"| {gen} | {rl} |", ""]
     rng = f"{min(q['when'] for q in queue):%Y-%m-%d} to {max(q['when'] for q in queue):%Y-%m-%d}" if queue else "empty"
@@ -1479,18 +1483,22 @@ def main(argv: list[str] | None = None) -> int:
                              "topic": None, "event_ids": [], "attempts": 0, "first_attempt_valid": None,
                              "errors": [abort] if abort else [], "flags": [], "gate": {"ran": False}, "cost_usd": 0.0,
                              "model": a.model, "provider": ep.tag, "backend": route, "backend_used": None,
-                             "fallbacks": 0})
+                             "model_used": None, "fallbacks": 0})
     counts: dict[str, int] = {}
     used: dict[str, int] = {}
+    by_model: dict[str, int] = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
         if r["backend_used"]:
             used[r["backend_used"]] = used.get(r["backend_used"], 0) + 1
+        if r["model_used"]:
+            by_model[r["model_used"]] = by_model.get(r["model_used"], 0) + 1
     summary = {"start": a.start.isoformat(), "end": a.end.isoformat(), "rooms": rooms, "model": a.model,
                "provider": ep.tag, "backend": a.backend, "route": route,
                "fallback_model": a.fallback_model if fep is not None else None,
                "fallback_provider": fep.tag if fep is not None else None,
-               "routing": {"calls_by_route": run.route_calls, "fallbacks": run.fallbacks, "rows_by_backend_used": used},
+               "routing": {"calls_by_route": run.route_calls, "fallbacks": run.fallbacks, "rows_by_backend_used": used,
+                           "rows_by_model_used": by_model},
                "response_format": ep.response_format["type"] if ep.response_format else None,
                "reply_budget": {"google": ep.max_tokens, "fallback": fep.max_tokens if fep else None},
                "input_modalities": ep.modalities, "cap_usd": a.max_usd, "spent_usd": round(run.spent, 6), "calls": run.calls,
