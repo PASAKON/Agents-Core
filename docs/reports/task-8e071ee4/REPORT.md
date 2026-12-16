@@ -59,6 +59,8 @@ Everything is browser-only over CDP `http://127.0.0.1:9282`. Dry run is the defa
 - `6964a116` — bl_dm: drive DMs through the BL Browser Home instead of a vendor API
 - `1819da59` — bl_dm(tests): 38 tests over synthetic HTML fixtures, no browser and no network
 - `afe3aeb0` — bl_dm(docs): the sourced facts, how to run, and the open gaps
+- `431fc4b8` — bl_dm(report): add the summary and the commit list to the task report
+- `5b04d74a` — bl_dm(cli): a probe that could not read anything exits non-zero (39th test)
 
 ## Tests
 
