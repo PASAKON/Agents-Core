@@ -1,18 +1,144 @@
 # task-b6a79000 report: BL TikTok comment reply (Part A done, Part B built; READ side and REPLY ACT rebuilt from the real page)
 
-Date 2026-12-15; iteration 2 (the act side), iteration 3 (the editor that would not open) and iteration 4 (a Reply click that did nothing in the CTO's tab) 2026-12-16. Worker: Developer (Sonnet 5.5, then the Claude worker on the DeepSeek
+Date 2026-12-15; iteration 2 (the act side), iteration 3 (the editor that would not open), iteration 4 (a Reply click that did
+nothing in the CTO's tab) 2026-12-16, and **iteration 5 (the send click that posted nothing) 2026-12-17**. Worker: Developer (Sonnet 5.5, then the Claude worker on the DeepSeek
 trial). Branch `agent/developer-task-b6a79000` (PR #913).
 
 ## Summary
 
-393 offline tests pass: `tests/test_bl_comment_reply.py` 306, `tests/test_bl_comment_reply_page.py` 35 (headless Chromium
-against the fake Studio page), `tests/test_desktop_ops.py` 52. Iteration 1 and 1b rebuilt the comment READ side from the CTO's real capture.
+**482 offline tests pass: `tests/test_bl_comment_reply.py` 349, `tests/test_bl_comment_reply_page.py` 80 (headless Chromium
+against the fake Studio page), `tests/test_desktop_ops.py` 52** (+1 confirmed-failing-without-the-fix check, §Iteration 5).
+Iteration 1 and 1b rebuilt the comment READ side from the CTO's real capture.
 **Iteration 2 rebuilt the ACT side on the live page** — the part that made the first `--live --limit 1` run post nothing and
 stop at `verify_failed TimeoutError`: the Reply trigger (a TOGGLE), the composer (a plain `TEXTAREA`, `placeholder="Reply to
 comment"`) and the send control (which only exists once the box holds text, and has no text or aria-label, so every
 text-based guess matched nothing). `post_reply` is now one named step at a time and raises `StepFailed` naming the missing
-step instead of a bare `TimeoutError`; `run_live` puts that message in its log and the ledger row. Live mode is still OFF and
-was not run; nothing was posted, liked, DM'd or sent.
+step instead of a bare `TimeoutError`; `run_live` puts that message in its log and the ledger row.
+**Iteration 5 (this one) made a submit provable**: a reply is believed only when the page's own publish POST is on the wire,
+and the submit is tried mechanism by mechanism instead of betting on one click. Live mode is still OFF and was not run;
+nothing was posted, liked, DM'd or sent.
+
+## Iteration 5 — the send click that posted nothing (CTO live12/live13, 2026-12-17)
+
+**What was reported.** live12 and live13 typed the whole reply, the run clicked `SEL['send_btn']`, the box emptied — and TikTok
+had been sent NOTHING: the CTO's logger saw zero non-GET requests with `comment` in the URL, and the CEO looked in the app and
+saw no reply (Q-20261216-1826-bc72). The run's own ledger row says `verify_failed:VerifyFailed: could not verify: reply under
+…` — i.e. `post_reply` returned **without raising**: the send click "succeeded" as far as Playwright was concerned.
+
+**What this worker could and could not do.** A worker cannot take the home lock and must not touch a tab it did not open, so
+every live step below was done in **a tab this worker opened itself** on `contabo:9282` (the CTO's tab was never driven, never
+navigated and never closed). Nothing was clicked on a send control and Enter was never pressed after text was in the box, so
+nothing was submitted; the only text typed was a made-up ASCII line, cleared again, and the tab was reloaded/closed. The two
+saved DOMs and the bundle are read, never copied into the repo. **Raw evidence** (outside the repo, real page data):
+`/opt/MoonieXHQ/Work/task-b6a79000-iter5/` — `inspect-send.{py,json}` (editor + send control), `inspect2.{py,json}` (React state
+at five points), `inspect3/inspect4` + `NewAccountComment.js` + `slice.txt` (the Studio bundle), `driver-probe-live.{py,json}`
+(the new code run read-only against the real page).
+
+### What was measured on the real page (not guessed)
+
+| question | measurement | where |
+|---|---|---|
+| Does the typed text reach the page's own state? | **yes**: after `keyboard.insert_text`, the textarea's React `value` prop equals the DOM value (`probe only, not sent`) | own tab, `inspect2.json` |
+| Is the send control the enabled one? | **yes**: `button[data-tt="components_CommentInputEditor_TUXButton"]`, `disabled=false`, `aria-disabled="false"`, primary pink, `cursor:pointer`, nothing over it (`elementFromPoint` at its centre returns its own inner `path`, so the click reaches it) | own tab, `inspect2.json`; the same facts via the new `--probe-send-check`, `driver-probe-live.json` |
+| What does the page post on submit? | `POST /api/comment/publish/` — the Studio bundle's own `api_comment_publish` (`creator-center-web/NewAccountComment.<hash>.js`: `genBaseURL("/api/comment/publish/")`, body `{aweme_id, text, reply_id, …}`), and one of the five paths the **ZTI ticket guard** signs | bundle read from the CDN |
+| Is there a second submit path? | **yes, ENTER**: the composer's own `onKeyDown` is `case ENTER: e.preventDefault(); ("" !== i.text && x?.())` — the same submit the button calls | bundle, and the live composer's `__reactProps.onKeyDown` |
+| What does the send handler read? | `getInputStatus(replyToID).inputState.text` — the page's **state**, not the DOM value; it renders the button only while `text !== ""`, calls the submit, then on success toasts and resets the box | bundle |
+| Does clicking Reply open the editor? | yes — in this worker's tabs, with a real mouse click *and* with a dispatched one | own tab, `inspect-send.json` (`editors: 1`, one textarea) |
+
+So two of the three suspects the CTO listed are **ruled out on the real page** (state not stale; button not disabled or covered),
+and the third (Enter) is a real second mechanism. What is left is exactly what cannot be seen without posting: whether the
+handler runs for the click the ladder makes, and whether TikTok's own client refuses. Both are now named by the run instead of
+being guessed — see the ladder and the failure message below.
+
+### The route chosen, and why
+
+`post_reply` puts the text in (`_set_composer_text`) and then **submits by ladder** (`_submit_reply`):
+
+1. **`dispatch`** — `dispatch_event("click")` on `button[data-tt="components_CommentInputEditor_TUXButton"]`. First because the
+   page's own handler is what matters and a dispatched click cannot be swallowed by anything sitting over the button: the Reply
+   cell behaved exactly that way in the CTO's tab on 2026-12-16 (real click: nothing; handler fired from the DOM: editor opened,
+   `probe-reply.json`). Still vetoed by the Delete guard, like every other click.
+2. **`click`** — a real mouse click on the same control, for a build whose handler needs one (`sendmouse` in the fixture).
+3. **`enter`** — focus the composer and press **ENTER**, the page's own documented submit path.
+
+After each step the driver waits up to 6 s for the page's **own** publish request. The ladder stops for any of three states:
+an **answer** (success — recorded with its HTTP status and TikTok's `status_code`), an **attempt with no answer yet** (it left the
+browser: success for ladder purposes, and the read-back decides), or **nothing** (try the next mechanism). An attempt stops the
+ladder **before the next mechanism is tried**, so a slow-but-successful submit can never be retried into a second comment.
+
+Before submitting, the composer's state is checked: if the page's own copy of the text is readable and does **not** equal our
+reply, nothing is submitted at all (`StepFailed`: a stale state posts an EMPTY comment, which TikTok answers with no request —
+exactly the silent no-op of live12/13). `insert_text` → native value setter + `InputEvent` → `space`+`Backspace` is the order,
+each followed by a re-read of both the DOM and the state; on the real page the first route already works.
+
+Why this and not something else: the DOM is not evidence of a submit (the live12/13 box emptied while nothing was sent), so the
+only honest proof is the request the page itself makes. Nothing signed is built or replayed — the driver listens to the page's
+own request/response and never fetches that URL itself (a test pins it).
+
+### Failure now names the cause instead of a TimeoutError
+
+`submit the reply: the page made NO POST to /api/comment/publish after every mechanism (dispatch, click, enter) —
+dispatch=no publish request (send control: button, data-tt=components_CommentInputEditor_TUXButton, disabled=False,
+aria-disabled=None, click reaches it=True); click=no_send_control; enter=click on the composer control did not happen …;
+the composer still holds '…'; page errors during the submit: 'console.error: …'`. The page's own `console.error` is included,
+which is where TikTok reports a refused submit (`"Click comment post error"` in the bundle), and the ledger note of a successful
+reply now carries `submit=<mechanism>; publish <status> status_code=…`.
+
+### The one-command live probe (types and sends nothing unless `--live`)
+
+```
+bash scripts/hub/org-python.sh tools/bl_comment_reply.py --probe-reply --probe-send-check [--probe-surface account] [--probe-out FILE]
+```
+
+`--probe-send-check` (new; it implies `--probe-reply`) adds, **without clicking anything**: the composer's DOM value *and* its
+React state and which route put the text there, the send control's `tag`/`data-tt`/`disabled`/`aria-disabled`/`type`/box and
+whether a click at its centre would reach it, the mechanisms the submit would try, and whether the page has POSTed to the
+publish path (in a probe it never has). Run against the real page from this worker's own tab it printed exactly that
+(`click_reaches_it: true`, `attempts: 0`, `box_emptied: true`), so the CTO's next live run starts from measured facts.
+Still: `--live` is the only thing that types, the send control is never clicked, Enter is never pressed, and Delete / like / DM
+are never touched.
+
+### CEO 17 Dec, also in this change
+
+* **A reply under someone else's comment is answered when its own author writes a keyword** (`classify` now checks the keyword
+  before the nested-reply skip; only a nested reply with no keyword stays `sub_reply_not_handled`). `read_thread` takes the
+  parent id so the page opens the parent's thread — a nested reply is only in the page's responses once that thread is open — and
+  `run_live` passes it, for the live recheck and for the read-back.
+* **A comment the account owner already answered is skipped**, by hand or by script: `creator_replied` matches our own handle
+  (`black_liquidity` in `OUR_HANDLES`) in the loaded thread, and the live pass re-reads the thread immediately before acting.
+  An argumentative nested keyword gets the reply but no DM, like any other argument.
+
+### Tests (all offline; synthetic HTML and text, no real comment text, handle or id)
+
+* new account-page send builds in `tests/fixtures/bl_comment_reply/studio_page.html`: `sendmouse`, `senddispatch` (a real mouse
+  click swallowed, the handler fired from the DOM works — the measured Reply behaviour), `sendenter` (only the composer's Enter
+  submits), `senddead` (the silent no-op of live12/13), `sendstatestale` (a controlled box whose own copy of the text never
+  moves). The fixture's send control now POSTs to the page's own publish path, and the sandbox records it separately from the
+  driver's reads;
+* `TestTheSubmitIsProvedOnTheWire` (7 headless-Chromium tests): the publish request and *only one* of it, the fall-through when a
+  real click is ignored, the page that needs a real click, the Enter submit, the `senddead` failure naming step/path/mechanisms/
+  send-control state, the stale-state refusal, and `--probe-send-check` reporting the control while clicking nothing;
+* `TestThePublishProof` (unit): the publish path is recognised and the signed reader, the old reader, a beacon and a page are not;
+  a driver that posted nothing claims nothing; the ledger note carries the status;
+* classify tests for the CEO's nested-reply rule (4) and the probe flag tests (3);
+* **guard removed, test must fail**: with the publish requirement removed from `_submit_reply` (the click alone returning as
+  before), `test_a_submit_that_sends_nothing_names_the_step_the_path_and_the_send_control` fails — the old code returned
+  normally after the click, which is precisely how live12/13 reported "sent" while nothing was. Restored afterwards
+  (`git status` clean).
+
+### What is NOT proved (so nobody trusts it by accident)
+
+* **Still nobody has made a real post.** The ladder, the wire proof and the probe are all exercised against synthetic pages and
+  the real page read-only; the only way to know whether TikTok accepts the submit is the CTO's next `--live`.
+* **Why the click submitted nothing is still not known.** The likely candidates now are: the handler not running for the click
+  the tool makes in that tab, or TikTok's own client refusing (the ZTI-signed publish call failing would look exactly like this —
+  no request at all). The next live run's failure message will say which, because it carries the page's own error and the send
+  control's measured state.
+* The send control's state was measured in a **fresh** tab; the CTO's long-lived tab may differ (a stale tab is what the
+  `reload_*` mechanisms exist for).
+* A nested keyword reply has never been posted live, and its reply lands nested — the page's own `reply_to_reply_id` behaviour is
+  the page's, not ours, and is unverified end to end.
+
 
 ## Iteration 4 — "clicking Reply changes nothing" in the CTO's tab (2026-12-16 ~23:00 TH)
 
