@@ -191,6 +191,30 @@ def worker_claude_argv(
     ]
 
 
+
+DEEPSEEK_KEY_ENV = "OPENROUTER_WORKER_API_KEY"
+
+
+def deepseek_env(env: dict, runner_model: str | None, model: str) -> str:
+    """Point a claude worker at OpenRouter when its row pins a deepseek/ model; return the model to launch.
+
+    Any other runner_model leaves env and model untouched. A pin without the key fails loudly rather
+    than falling back to Claude quota the C-level chose not to spend."""
+    m = (runner_model or "").strip()
+    if not m.lower().startswith("deepseek/"):
+        return model
+    key = env.get(DEEPSEEK_KEY_ENV, "")
+    if not key:
+        raise SystemExit(f"runner_model {m} needs {DEEPSEEK_KEY_ENV} (Infisical Agents-Core/prod); not launching")
+    env["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api"
+    env["ANTHROPIC_AUTH_TOKEN"] = key
+    env["ANTHROPIC_API_KEY"] = ""
+    for k in ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+              "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"):
+        env[k] = m
+    return m
+
+
 def worker_tool_grants(role: str) -> tuple[list[str], list[str]]:
     """Return (allowed_tools, extra_claude_flags) for a worker role.
 
@@ -518,6 +542,10 @@ def main() -> None:
     # nobody is there to press (IRON-RULES §45). Verified 2026-08-14 by
     # grepping the installed binary's strings for the name, not assuming it.
     env["DISABLE_AUTOUPDATER"] = "1"
+    # DeepSeek worker trial (CEO 2026-12-16, Q-20261216-0739-568c): a C-level pins runner=claude with
+    # runner_model=deepseek/<model>. The same claude CLI then talks to OpenRouter's Anthropic-compatible
+    # endpoint on the capped key agents-core-prod-dsworker (10 USD/month), so no Claude quota is used.
+    model = deepseek_env(env, task.get("runner_model"), model)
     env["WORKER_TASK_ID"] = task_id
     env["WORKER_ROLE"] = role
     # Hub checkout root (never the worktree). lib/mailbox.py and lib/db.py
