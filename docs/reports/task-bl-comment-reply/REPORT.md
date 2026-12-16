@@ -1,14 +1,81 @@
-# task-b6a79000 report: BL TikTok comment reply (Part A done, Part B built; READ side rebuilt from the real page, iteration 1 + 1b)
+# task-b6a79000 report: BL TikTok comment reply (Part A done, Part B built; READ side and REPLY ACT rebuilt from the real page)
 
-Date 2026-12-15. Worker: Developer (Sonnet 5.5). Branch `agent/developer-task-b6a79000` (PR #913).
+Date 2026-12-15; iteration 2 (the act side) 2026-12-16. Worker: Developer (Sonnet 5.5, then the Claude worker on the DeepSeek
+trial). Branch `agent/developer-task-b6a79000` (PR #913).
 
 ## Summary
 
-The `desktop_ops` safety kit and `tools/bl_comment_reply.py` pass 369 offline tests (52 kit, 290 tool, 27 in a headless browser
-against a fake Studio page). Iteration 1 and 1b rebuilt the comment READ side from the CTO's real capture: data comes from the
-page's own `commentsV2` responses (never replayed), selectors come from the real DOM skeleton, a stale-selector guard exits 6,
-Delete is an absolute never-click, and the four classification bugs from the real EP72 dry run are fixed and pinned.
-Live mode (replies, likes, first DMs behind a separate gate) is built, OFF, never run. This session never touched the real page.
+389 offline tests pass: `tests/test_bl_comment_reply.py` 302, `tests/test_bl_comment_reply_page.py` 35 (headless Chromium
+against the fake Studio page), `tests/test_desktop_ops.py` 52. Iteration 1 and 1b rebuilt the comment READ side from the CTO's real capture.
+**Iteration 2 rebuilt the ACT side on the live page** — the part that made the first `--live --limit 1` run post nothing and
+stop at `verify_failed TimeoutError`: the Reply trigger (a TOGGLE), the composer (a plain `TEXTAREA`, `placeholder="Reply to
+comment"`) and the send control (which only exists once the box holds text, and has no text or aria-label, so every
+text-based guess matched nothing). `post_reply` is now one named step at a time and raises `StepFailed` naming the missing
+step instead of a bare `TimeoutError`; `run_live` puts that message in its log and the ledger row. Live mode is still OFF and
+was not run; nothing was posted, liked, DM'd or sent.
+
+## Iteration 2 — the reply act, and how each selector was proved (CTO feedback, 2026-12-16)
+
+**Where the probe ran.** contabo:9282 (`http://127.0.0.1:9282`, Chrome 153, one page: the signed-in Studio comment page),
+through Playwright over CDP, in **a tab this worker opened itself**. The CTO's page was never navigated, clicked or closed,
+and the tab was closed at the end. Never pressed: Enter, Send/Post. Never clicked: Delete, the like heart, anything in a DM.
+The only click made was **Reply**, to make the editor appear; the synthetic text typed into the composer was cleared with
+`fill("")` and read back as empty. Raw dumps stayed in `/tmp` and are not in the repo; no real comment text or handle is
+reproduced here or anywhere in this PR.
+
+**The three real selectors, and the measurement behind each** (a `MutationObserver` on the body plus an editable-element
+inventory taken before and after the click):
+
+| Step | Real selector (now first in `SEL`) | How it was proved |
+|---|---|---|
+| Reply trigger | `div[data-tt="components_MessageCell_Container"]:text-is("Reply")` | The row's own message column holds exactly three `components_MessageCell_Container` cells, all `cursor:pointer`, reading author / Reply / Delete. Clicking the Reply cell's span: row `outerHTML.length` **10217 → 13226**, textareas **0 → 1**. Clicking it a second time: **back to 10217 / 0** — it is a **toggle**. Clicking the author cell changed nothing. This is why the CTO's probe, which clicked the span and then its parent, concluded "nothing changes": those two clicks opened and then closed the editor. |
+| Composer | `textarea[placeholder="Reply to comment"]`, inside `[data-tt="components_CommentInputEditor_FlexRow"]` | With the editor open the page held **exactly 1 visible textarea** (2 editable elements in total — that textarea and the SearchBar `<input>`), `placeholder="Reply to comment"`, inside the row's own `components_MessageCell_FlexColumn` (chain: `MessageCell_FlexRow` → `MessageCell_StyleOverwrite` → `CommentInputEditor_FlexRow` → textarea), so a row-scoped lookup finds it. With the editor closed the page holds **0** textareas. |
+| Send | `button[data-tt="components_CommentInputEditor_TUXButton"]` (class `TUXButton TUXButton--primary`) | With the box empty the editor held **2 buttons** (both `icon-button`, no `data-tt`, no label). After typing a synthetic string it held **3**, the new one being the `TUXButton` above: **no text, null `aria-label`, no `disabled` attribute**. After `fill("")` it was gone again. It was **never clicked**: it was identified by its position, class and the fact that only typing makes it appear. |
+
+**Why the first live run timed out.** `pick(page, "send_btn")` tried `button:has-text('Send'|'Post'|'ส่ง'|'โพสต์')`, which
+matches **nothing** on this page because the send control carries no text at all; the code then clicked an empty locator and
+Playwright waited out its 30 s default, raising the bare `TimeoutError` that reached the run log as `verify_failed
+TimeoutError`. The composer lookup was only accidentally right (`textarea` did match), and the Reply click was right, but a
+second click would have silently closed the editor.
+
+**What changed** (`tools/bl_comment_reply.py`):
+- `SEL` gains `reply_trigger` and `editor`; `composer` and `send_btn` are rebuilt with the real hooks first and the old
+  guesses kept last. A bare "any button" is deliberately **not** a fallback — with the emoji and mention buttons also
+  unlabelled it would be a coin flip.
+- `post_reply` is one named step at a time: reuse an already-open editor instead of clicking Reply shut (the toggle), clear a
+  leftover draft, wait for the composer, prove the text landed in the box, wait for the send control that appears *because*
+  the text is there, then click it. Not a `keyboard` call anywhere: TikTok posts on the send control only.
+- New `StepFailed(RuntimeError)` names the step, the `SEL` key and every selector tried. `_click` re-raises a click that runs
+  out of time the same way. `run_live` now records class **and message** in the log line and the ledger row (`failure_note`),
+  so a failed run says which step was missing.
+- The fake Studio page (`tests/fixtures/bl_comment_reply/studio_page.html`) now mirrors all three real behaviours — the
+  toggle, the real editor shape, and the send control that only appears with text — plus two variants (`noeditor`, `nosend`)
+  that never open or never offer one, and `prefilled` for an editor left open with a draft in it. All names and texts
+  synthetic.
+
+**Tests added** (all offline; browser ones run against the fake page in headless Chromium): the trigger matches Reply and can
+never match Delete; composer and send are both absent before the Reply click; the send control is *waited for* (a spy records
+its count per click: 0, 0, 1); Reply is clicked exactly once; an open editor is reused and its draft cleared; `noeditor` and
+`nosend` raise `StepFailed` naming their step and never reach `post`; no step ever surfaces a bare `TimeoutError`; the send
+table never offers a bare `button`; no selector in `SEL` can match Delete; the reply act is row-scoped (AST check) and has no
+`keyboard` call; and `run_live` carries a step's message into the log and the ledger.
+
+**Mutation check on the new guards** — 7 mutations applied one at a time, each restored from git afterwards (tree clean), each
+making its named test fail: toggle-awareness off; `_wait_present` returning an empty locator; `send_btn` falling back to
+`button`; `_click` no longer naming a timed-out click; the Reply trigger looked up page-wide; the composer's real placeholder
+dropped from the table; `failure_note` dropping the message.
+
+**One deviation to flag: the home lock.** The brief said to take `tools/home_lock.py home:contabo:9282` and release it in
+`finally`. **A worker process cannot**: `home_lock` goes through the Run hub, and this host has
+`ORG_WORKER_TOKEN_ONLY=True`, so a process with `WORKER_TASK_ID`/`WORKER_ROLE` set (which a spawned worker always has) is
+refused unless it carries its own `RUN_INBOX_TOKEN` — and `runners/worker_init.py` sets the first two and not the third.
+The CLI answered: *"a worker process (WORKER_TASK_ID / WORKER_ROLE set) needs its own token in RUN_INBOX_TOKEN; the token file
+is the C-level's"*. I did **not** work around the guard (that is the identity-laundering path the flag exists to close).
+Instead the probe opened its own tab and touched nothing of the CTO's page, and it ran at a moment when the home held exactly
+one page (the Studio comment page) and no run was in flight. If a worker is meant to take a home lock, it needs a worker token
+in its env — a spawn change, not a code change here.
+
+## Iteration 1 and 1b — the READ side (unchanged by iteration 2)
 
 ## What changed in iteration 1 and 1b
 
@@ -40,11 +107,12 @@ One survived the first time (the near window made huge): the test computed its s
 
 ## Not done / not verified
 
-- **This session did not run against the real page** (the CTO re-runs the real dry run). The READ side matches a fake page built from the skeleton. The real page can still differ.
+- ~~This session did not run against the real page~~ — **iteration 2 did**, for the reply act (see above). The READ side still matches a fake page built from the skeleton; the real read path was exercised by the CTO's own `--dry-run` (18 comments), not by this worker.
+- **After the send click is still unproven.** Whether the editor closes, whether the row's reply count changes at once, and whether the posted text appears in the thread without a reload — none of it can be seen without a real post. So the verify step (`_our_reply_visible` → `prove`) is exactly the part that a supervised first live run must exercise, and it keeps failing closed (unsure, run stops).
 - **Reply-response shape was never captured.** Replies attach by a parent field or by a request URL that contains the parent's id. If the real reply request does not carry the parent's id and its comments have no parent field, every thread stays `replies_not_loaded` (unsure) and the daily card fills up. That is the safe direction; the capture will show which rule to use.
 - **Paging.** It is assumed that scrolling the last comment cell makes the page load the next 20 (the CTO's note says so). If not, the tool returns the first page only and the table says so by its count.
 - **The liked heart.** The skeleton has no `aria-pressed`, so `is_liked` returns "unknown" and a live like never fires.
-- **Reply box, send button, the DM pages**: unchanged guesses, never on the real page.
+- **The DM pages**: unchanged guesses, never on the real page. The first-DM gate stays closed regardless.
 - **The model was never called** (no key in this session); the slug is unverified; cost per comment unmeasured.
 - Cards were built, never sent. A worker does not raise cards.
-- **Live mode is OFF and was not run.** Nothing was clicked, liked, replied or sent, on any real page. No login was opened.
+- **Live mode is OFF and was not run.** `--live` was never invoked. On the real page the only click that changed anything was **Reply** (to open the editor, cleared again); nothing was liked, replied, posted, deleted or DM'd, and no login was opened.

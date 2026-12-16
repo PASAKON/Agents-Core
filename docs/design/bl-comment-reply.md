@@ -1,10 +1,13 @@
-# BL TikTok comment reply: design and Part A (task-7900916b evidence, finished in task-b6a79000, 2026-12-15)
+# BL TikTok comment reply: design and Part A (task-7900916b evidence, finished in task-b6a79000, 2026-12-15/16)
 
-STATUS: **Part A done, Part B built and tested offline, nothing run against a real page.**
+STATUS: **Part A done, Part B built and tested offline. The READ side and the REPLY ACT have now been
+re-proved on the real page; nothing has been posted, liked, DM'd or logged in.**
 - Code: `tools/bl_comment_reply.py`, kit `tools/desktop_ops/` (design: `docs/design/desktop-ops.md`).
-- Tests: `tests/test_bl_comment_reply.py`, `tests/test_desktop_ops.py` (offline).
+- Tests: `tests/test_bl_comment_reply.py`, `tests/test_bl_comment_reply_page.py`, `tests/test_desktop_ops.py` (offline).
 - Report: `docs/reports/task-bl-comment-reply/REPORT.md`. Sample dry run: `docs/reports/task-bl-comment-reply/dryrun.md`.
-- Nothing was posted, liked, DM'd or logged in. Only public doc pages were read (Part A evidence below).
+- Nothing was posted, liked, DM'd or logged in. Only public doc pages were read for Part A; the reply act was
+  probed on the live page read-only (one Reply click to open the editor, cleared again, never Enter, never Send,
+  never Delete) — see "How the tool replies".
 
 ## Part A recommendation (read this first)
 
@@ -102,7 +105,7 @@ In this order. Each line is one tap or one login; none has been raised as a card
 4. **Launch the `tiktok-bl` Browser Home** on Contabo (port 9282), signed in as @black_liquidity. It was **stopped** when this task ran, and "stopped" cannot prove "signed in", so the real comments were not read. If a login is needed it goes through relay-login, never typed by an agent.
 5. **First-DM enable card** (built by `--dm-card-out`, job `bl-first-dm-enable-black_liquidity`): his own tap, because it reverses "chat via API only". The risk line on the card says so.
 6. **Open the live gates**, only after 3 to 5: write `<state>/LIVE_APPROVED` (the `Q-...` of step 3) and set `BL_COMMENT_REPLY_LIVE=1`; for DMs also write `<state>/LIVE_DM_APPROVED` (the `Q-...` of step 5) and set `BL_COMMENT_REPLY_DM_LIVE=1`. `<state>` is `state/bl-comment-reply/` (git-ignored).
-7. **First live run is supervised**: `--limit 1` (one comment, so at most one reply, one like and one DM), someone watching. The comment READ was rebuilt from the real page's skeleton and its own responses (see "How the tool reads Studio"); the ACT side (reply box, send button, the liked heart) has never touched the real page.
+7. **First live run is supervised**: `--limit 1` (one comment, so at most one reply, one like and one DM), someone watching. The comment READ was rebuilt from the real page's skeleton and its own responses (see "How the tool reads Studio"); the REPLY ACT's trigger, composer and send control were re-proved on the real page on 2026-12-16 (see "How the tool replies"). What has never touched the real page: the moment after the send click (so the verify step is the first thing a live run really exercises), and the liked heart (the real DOM exposes no `aria-pressed`, so `is_liked` answers "unknown" and a live like will not fire).
 
 ## How the tool reads Studio (CTO iteration 1 and 1b, 2026-12-15)
 
@@ -131,10 +134,64 @@ The first real dry run found the old guessed selectors matched nothing. The read
 
 Every test text and handle is synthetic. The real comments are never copied into the repo.
 
+## How the tool replies (CTO iteration 2, 2026-12-16: probed on the live page)
+
+The first live attempt posted nothing and stopped at `verify_failed TimeoutError`. The read side was fine (18 comments
+read in the same run); the ACT side had only ever been guessed. `post_reply` clicked what it believed was Reply, then
+looked for a composer and a send button the page does not have under those names. A read-only-plus-Reply pass on the
+live page (contabo:9282, the tool's OWN tab over CDP — the CTO's page was never navigated, clicked or closed) proved the
+three facts the code now uses. Rules kept throughout: no Enter, no Send/Post, no Delete, no like, no DM, and everything
+typed was cleared again. The raw dumps live outside the repo; only selector names and structure are recorded here.
+
+| Step | What the live page really does | Selector tried first now |
+|---|---|---|
+| Trigger | The row's own message column holds three `components_MessageCell_Container` cells, all `cursor:pointer`: the author, Reply and Delete. Clicking the **Reply cell** mounts an inline editor; clicking it AGAIN closes that editor — it is a **toggle**. Two clicks in a row therefore leave the row looking byte-identical, which is what an earlier probe read as "clicking Reply changes nothing". | `div[data-tt="components_MessageCell_Container"]:text-is("Reply")` |
+| Composer | The editor is `components_CommentInputEditor_FlexRow`, mounted **inside the row's own message column** (row → `MessageCell_FlexRow` → `MessageCell_StyleOverwrite` → `CommentInputEditor_FlexRow`), holding a plain **`TEXTAREA`** with `placeholder="Reply to comment"`. It is not a contenteditable, and while the editor is closed the page holds **zero** textareas (its only other input is the SearchBar `<input>`). | `textarea[placeholder="Reply to comment"]` |
+| Send | An empty editor holds two icon buttons (emoji, mention) and **no send control at all**. Typing into the box adds a third: `components_CommentInputEditor_TUXButton` (`TUXButton--primary`). It carries **no text and no aria-label**, so every text-based guess (Send / Post / ส่ง / โพสต์) matched nothing — the click then waited out Playwright's 30 s default and threw the bare `TimeoutError` the CTO saw. Clearing the box removes the control again. | `button[data-tt="components_CommentInputEditor_TUXButton"]` |
+
+How each was proved, in the same tab, with a `MutationObserver` on the body plus an editable-element inventory taken
+before and after the click:
+
+1. **Trigger.** The row's own column was enumerated: exactly three `components_MessageCell_Container` cells, cursor
+   `pointer`, texts author / Reply / Delete. Clicking the Reply cell's span: `row.outerHTML.length` 10217 → 13226 and
+   textareas 0 → 1. Clicking it a second time: back to 10217 and 0. Clicking the author cell: no change.
+2. **Composer.** With the editor open, the page held exactly 1 visible textarea (2 editable elements in total: that
+   textarea and the SearchBar input), `placeholder="Reply to comment"`, measured at the row's own column, with
+   `closest('div[data-tt="components_CommentCell_FlexColumn"]')` truthy — so a row-scoped lookup finds it.
+3. **Send.** An editable-element list taken with the box empty held 2 buttons inside the editor (both `icon-button`, no
+   `data-tt`, no label). After typing a synthetic string it held 3, the new one being
+   `button[data-tt="components_CommentInputEditor_TUXButton"]` with class `TUXButton TUXButton--primary`, empty text,
+   null `aria-label`, no `disabled` attribute, right of the other two. After `fill("")` the box read empty and the
+   button was gone again. Nothing was ever clicked but Reply; the send control was never pressed.
+
+What the code does with that: `SEL` gains `reply_trigger` and `editor`, and `composer` / `send_btn` are rebuilt with
+those hooks first (the old text-based guesses stay last, and a bare "any button" is deliberately not a candidate — it
+would be a coin flip between the send, emoji and mention buttons). `post_reply` is one **named step** at a time:
+use an editor that is already open instead of clicking Reply shut; clear a leftover draft; wait for the composer;
+prove the text landed in the box; then wait for the send control that appears *because* the text is there; then click
+it. Any step that does not happen raises `StepFailed` — a `RuntimeError` naming the step, the `SEL` key and every
+selector tried — including a click that runs out of time. `run_live` puts that message (not just the class name) into
+its log line and the ledger row, so the next failed run says which step was missing instead of `verify_failed
+TimeoutError`. Nothing in the reply path presses Enter: TikTok posts on the send control only, and a test reads the AST
+of `post_reply` to keep `keyboard` out of it.
+
+Still unverified on the act side: what the page does **after** the send click (does the editor close? does the row's
+reply count change at once?) — that needs a real post, which only the CTO's supervised first live run may make. The
+verify step therefore still reads the thread back (`_our_reply_visible`), and keeps failing closed.
+
 ## What is not verified (so no one trusts it by accident)
 
 - **Read side, verified against the CTO's read-only capture of 2026-12-14** (a DOM skeleton and the commentsV2 JSON, shape only): the `data-tt` hooks that name a row, its author, avatar, text, heart, Reply and Delete; the commentsV2 field names. A fake page built to that shape passes in a headless browser; the real page has not been driven by this code.
-- **Still UNVERIFIED**: the real page's paging behaviour (does scrolling the last cell load the next 20 on its own?); the response to "view replies" (nested or flat, which parent field, whether the request URL holds the parent's id: until it is seen a thread that cannot be matched stays `replies_not_loaded`, which is unsure, never "unanswered"); the liked-heart DOM (no `aria-pressed` in the skeleton, so `is_liked` returns "unknown" and a live like never fires); the reply composer and send button; the conversation list, the profile Message button and a DM thread.
+- **Reply act, verified against the live page on 2026-12-16** (the CTO's iteration-2 probe, redone by this worker): the
+  Reply trigger is a toggle; the composer is a `TEXTAREA` with `placeholder="Reply to comment"` inside
+  `components_CommentInputEditor_FlexRow` in the row's own column; the send control only exists while the box holds
+  text. See "How the tool replies" for the measurements.
+- **Still UNVERIFIED**: what the page does after the send click (the editor closing, the row's reply count) — a real
+  post is needed; the real page's paging behaviour (does scrolling the last cell load the next 20 on its own?); the
+  response to "view replies" (nested or flat, which parent field, whether the request URL holds the parent's id: until
+  it is seen a thread that cannot be matched stays `replies_not_loaded`, which is unsure, never "unanswered"); the
+  liked-heart DOM (no `aria-pressed` in the skeleton, so `is_liked` returns "unknown" and a live like never fires);
+  the conversation list, the profile Message button and a DM thread.
 - The DM length limit (600 characters is a guess), the DM rate TikTok tolerates, and the warning texts (`has_limit_marker` matches a short list of English and Thai phrases written from memory).
 - The Business Messaging API's real access terms, and the organic comment endpoints' bodies (named from a search summary).
 - The model: `deepseek/deepseek-v4.1-flash-1017` is the slug set in the tool (override with `--model`). No key was available in this session, so it was never called. A wrong slug fails closed to the templates.
