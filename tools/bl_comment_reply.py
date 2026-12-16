@@ -1329,6 +1329,14 @@ def recheck_after_crash(driver: Driver, row: dict) -> bool | None:
     return None
 
 
+def failure_note(exc: Exception, limit: int = 160) -> str:
+    """What a stopped step leaves in the ledger and the run log: its class AND its message. On 2026-12-16 the
+    log held only `verify_failed TimeoutError`, which named neither the step nor the selector that was missing
+    (CTO iter 2) — so the named StepFailed would have been invisible there too."""
+    msg = _squash(str(exc))[:limit]
+    return f"verify_failed:{type(exc).__name__}: {msg}" if msg else f"verify_failed:{type(exc).__name__}"
+
+
 def run_live(
     props: list[Proposal],
     driver: Driver,
@@ -1446,7 +1454,7 @@ def run_live(
             prove(lambda: all(driver.dm_sent_visible(handle, part) is True for part in p.dm_parts),
                   what=f"first DM to {handle}", sleep=sleep)
         except Exception as exc:
-            ledger.mark(account, subj, "dm", STATUS_UNSURE, f"verify_failed:{type(exc).__name__}")
+            ledger.mark(account, subj, "dm", STATUS_UNSURE, failure_note(exc))
             res.unsure += 1
             if isinstance(exc, NeverClick):
                 never_click_stop(exc)
@@ -1525,13 +1533,14 @@ def run_live(
             prove(lambda: _our_reply_visible(driver, c.comment_id, p.reply), what=f"reply under {c.comment_id}",
                   sleep=sleep)
         except Exception as exc:                         # any doubt: stay at 'sending'->unsure, stop the run
-            ledger.mark(account, c.comment_id, "reply", STATUS_UNSURE, f"verify_failed:{type(exc).__name__}")
+            why = failure_note(exc)                      # the class AND what the step said, not just "TimeoutError"
+            ledger.mark(account, c.comment_id, "reply", STATUS_UNSURE, why)
             res.unsure += 1
             if isinstance(exc, NeverClick):
                 never_click_stop(exc)
             else:
                 res.stopped = "verify_failed"
-            res.log.append(f"{c.comment_id}: {type(exc).__name__}")
+            res.log.append(f"{c.comment_id}: {why}")
             break
         ledger.mark(account, c.comment_id, "reply", STATUS_SENT, "verified")
         res.replied += 1
@@ -1553,7 +1562,7 @@ def run_live(
                     ledger.mark(account, c.comment_id, "like", STATUS_SENT, "verified")
                     res.liked += 1
                 except Exception as exc:
-                    ledger.mark(account, c.comment_id, "like", STATUS_UNSURE, f"verify_failed:{type(exc).__name__}")
+                    ledger.mark(account, c.comment_id, "like", STATUS_UNSURE, failure_note(exc))
                     res.unsure += 1
                     if isinstance(exc, NeverClick):
                         never_click_stop(exc)

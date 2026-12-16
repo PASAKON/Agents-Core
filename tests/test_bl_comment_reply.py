@@ -630,6 +630,7 @@ class FakeDriver:
         self.dm_refuse: dict[str, m.DmRefused] = {}
         self.dm_raise: Exception | None = None
         self.swallow_reply = False
+        self.raise_reply: Exception | None = None
         self.swallow_dm = False
         self.unreadable: set[str] = set()
         self.changed = False
@@ -649,6 +650,8 @@ class FakeDriver:
         if self.ledger is not None:
             row = self.ledger.get(ACC, cid, "reply")
             self.rows_at_post.append(row["status"] if row else "NO ROW")
+        if self.raise_reply is not None:
+            raise self.raise_reply
         self.posted.append((cid, text))
         if not self.swallow_reply:
             self.threads[cid].replies.append(m.Comment(f"{cid}-ours", "black_liquidity", text, parent_id=cid, is_ours=True))
@@ -734,6 +737,19 @@ class TestLiveReplyAndLike:
         res1, drv = run(env, ps)
         res2, drv2 = run(env, ps, driver=drv)
         assert [c for c, _ in drv.posted] == ["c1", "c2"] and res1.replied == 2 and res2.replied == 0
+
+    def test_a_step_that_failed_names_itself_in_the_log_and_the_ledger(self, env):
+        """The CTO's run printed `verify_failed TimeoutError`: the class only, so nothing said which step of the
+        reply act was missing. The message a step carries must survive into both."""
+        p = prop("c1")
+        drv = FakeDriver([p.decision.comment])
+        drv.raise_reply = m.StepFailed("open the reply composer: nothing matched SEL['composer'] within 12000 ms")
+        res, _drv = run(env, [p], driver=drv)
+        assert res.stopped == "verify_failed" and res.unsure == 1
+        assert any("open the reply composer" in x and "SEL['composer']" in x for x in res.log)
+        row = env[1].get(ACC, "c1", "reply")
+        assert row["status"] == STATUS_UNSURE                      # it stays unsure: never marked sent
+        assert "StepFailed" in row["reason"] and "open the reply composer" in row["reason"]
 
     def test_a_comment_answered_by_hand_since_the_dry_run_is_skipped_at_the_live_recheck(self, env):
         p = prop("c1")
