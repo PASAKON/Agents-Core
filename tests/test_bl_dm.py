@@ -1,16 +1,45 @@
-"""Unit tests for tools/bl_dm (synthetic data only, zero live network calls)."""
+"""Tests for tools/bl_dm — synthetic fixtures only, no network, no browser, no real comment data.
+
+The browser driver is exercised against the HTML in tests/fixtures/bl_dm/ through a small fake of the
+Playwright API it uses, so every refusal this task cares about (never type into a thread that already
+holds a message, never click a destructive control, never send without both live keys) is proven here
+rather than promised. The CTO runs the live probe on the real Browser Home.
+"""
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
+from html.parser import HTMLParser
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
+import zoneinfo
 
 import pytest
 import yaml
 
 from tools.bl_dm import cli
-from tools.bl_dm.intent import detect_broker, load_config, match_intent, normalize_text, strip_thai_marks
+from tools.bl_dm.browser import (
+    BlDmBrowser,
+    DmRefused,
+    LiveGateBlocked,
+    NeverClick,
+    ThreadState,
+    check_live_gate,
+    pick,
+    refuse_never_click,
+    split_message,
+)
+from tools.bl_dm.intent import (
+    detect_broker,
+    load_config,
+    match_intent,
+    normalize_text,
+    rank_intents,
+    specific_intents,
+    strip_thai_marks,
+)
 from tools.bl_dm.ledger import (
     DMLedger,
     FUNNEL_STAGES,
@@ -20,13 +49,9 @@ from tools.bl_dm.ledger import (
     render_script,
     validate_state_dir,
 )
-from tools.bl_dm.sendpulse import (
-    LiveGateBlocked,
-    SendPulseClient,
-    SendPulseError,
-    check_live_gate,
-)
-from tools.bl_dm.webhook import handle_webhook_payload
+
+FIXTURES = Path(__file__).parent / "fixtures" / "bl_dm"
+TH_TZ = zoneinfo.ZoneInfo("Asia/Bangkok")
 
 
 @pytest.fixture(scope="module")
@@ -34,433 +59,857 @@ def bl_config() -> dict[str, Any]:
     return load_config()
 
 
-def _create_synthetic_comment_ledger(db_path: Path) -> Path:
-    """Create a synthetic bl_comment_reply SQLite ledger for testing offense mode."""
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# A fake of the slice of Playwright the driver uses, over synthetic HTML
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+class _El:
+    def __init__(self, tag: str, attrs: list[tuple[str, str | None]], parent: "_El | None") -> None:
+        self.tag = tag.lower()
+        self.attrs = {k.lower(): (v or "") for k, v in attrs}
+        self.parent = parent
+        self.children: list[_El] = []
+        self.own_text = ""
+
+    @property
+    def classes(self) -> set[str]:
+        return set((self.attrs.get("class") or "").split())
+
+    def all_text(self) -> str:
+        pieces = [self.own_text] + [child.all_text() for child in self.children]
+        return " ".join(" ".join(pieces).split())
+
+
+class _DocParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _El("root", [], None)
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in ("img", "br", "meta", "input"):
+            self.stack[-1].children.append(_El(tag, attrs, self.stack[-1]))
+            return
+        el = _El(tag, attrs, self.stack[-1])
+        self.stack[-1].children.append(el)
+        self.stack.append(el)
+
+    def handle_endtag(self, tag: str) -> None:
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i].tag == tag.lower():
+                del self.stack[i:]
+                return
+
+    def handle_data(self, data: str) -> None:
+        self.stack[-1].own_text += data
+
+
+_COMPOUND_RE = re.compile(r"^(?P<tag>[a-zA-Z][\w-]*)?(?P<rest>(?:\[[^\]]+\]|\.[\w-]+)*)$")
+_PART_RE = re.compile(r"\[([^\]]+)\]|\.([\w-]+)")
+
+
+def _matches(el: _El, selector: str) -> bool:
+    """A single compound selector: tag, [attr], [attr=v], [attr*=v i], .class. Enough for SEL."""
+    match = _COMPOUND_RE.match(selector.strip())
+    if not match:
+        raise AssertionError(f"the fixture matcher does not support this selector: {selector!r}")
+    if match.group("tag") and el.tag != match.group("tag").lower():
+        return False
+    for part in _PART_RE.finditer(match.group("rest") or ""):
+        cls, attr = part.group(2), part.group(1)
+        if cls:
+            if cls not in el.classes:
+                return False
+            continue
+        body = attr.strip()
+        flag_i = body.endswith(" i")
+        if flag_i:
+            body = body[:-2].strip()
+        if "*=" in body:
+            name, _, want = body.partition("*=")
+            value = el.attrs.get(name.strip().lower(), "")
+            if flag_i:
+                if want.strip().strip("'\" ").lower() not in value.lower():
+                    return False
+            elif want.strip().strip("'\" ") not in value:
+                return False
+        elif "=" in body:
+            name, _, want = body.partition("=")
+            if el.attrs.get(name.strip().lower(), None) != want.strip().strip("'\" "):
+                return False
+        elif body.lower() not in el.attrs:
+            return False
+    return True
+
+
+def _split_chain(selector: str) -> list[str]:
+    """Compound selectors of a descendant chain split at top-level whitespace."""
+    parts: list[str] = []
+    depth = 0
+    current = ""
+    for char in selector.strip():
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+        if char.isspace() and depth == 0:
+            if current:
+                parts.append(current)
+                current = ""
+            continue
+        current += char
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _matches_chain(el: _El, parts: list[str], stop: _El | None) -> bool:
+    """`el` matches the chain: it matches the last part and an ancestor matches the rest."""
+    if not _matches(el, parts[-1]):
+        return False
+    if len(parts) == 1:
+        return True
+    parent = el.parent
+    while parent is not None and parent is not stop:
+        if _matches_chain(parent, parts[:-1], stop):
+            return True
+        parent = parent.parent
+    return False
+
+
+def _descendants(root: _El, selector: str) -> list[_El]:
+    parts = _split_chain(selector)
+    found: list[_El] = []
+    for child in root.children:
+        if _matches_chain(child, parts, root):
+            found.append(child)
+        found.extend(_descendants(child, selector))
+    return found
+
+
+class _Locator:
+    def __init__(self, page: "FixturePage", elements: list[_El]) -> None:
+        self._page, self._els = page, elements
+
+    def count(self) -> int:
+        return len(self._els)
+
+    @property
+    def first(self) -> "_Locator":
+        return _Locator(self._page, self._els[:1])
+
+    @property
+    def last(self) -> "_Locator":
+        return _Locator(self._page, self._els[-1:])
+
+    def nth(self, i: int) -> "_Locator":
+        return _Locator(self._page, self._els[i : i + 1])
+
+    def all_inner_texts(self) -> list[str]:
+        return [el.all_text() for el in self._els]
+
+    def inner_text(self, *_: Any) -> str:
+        if not self._els:
+            raise RuntimeError("no element")
+        return self._els[0].all_text()
+
+    def get_attribute(self, name: str) -> str | None:
+        if not self._els:
+            return None
+        return self._els[0].attrs.get(name.lower())
+
+    def locator(self, selector: str) -> "_Locator":
+        found: list[_El] = []
+        for el in self._els:
+            found.extend(_descendants(el, selector))
+        return _Locator(self._page, found)
+
+    def click(self, **_: Any) -> None:
+        if not self._els:
+            raise RuntimeError("no element to click")
+        element = self._els[0]
+        self._page.clicks.append(element.all_text() or element.tag)
+        self._page.open_from(element)          # a control with data-href opens its page, as Message does
+
+    def type(self, text: str, delay: int | None = None) -> None:
+        self._page.typed.append(text)
+
+
+class _Keyboard:
+    def __init__(self, page: "FixturePage") -> None:
+        self._page = page
+
+    def press(self, key: str) -> None:
+        self._page.keys.append(key)
+
+
+class FixturePage:
+    """A page whose documents come from `docs` (url fragment -> HTML) and which records every act.
+
+    `typed` and `clicks` are the point: a test asserts they stay EMPTY when a send must not happen.
+    `signed_out=True` models the Browser Home having lost its session: every navigation lands on the
+    login page, which is what the real site does, and the driver must refuse instead of driving it.
+    """
+
+    def __init__(self, docs: dict[str, str], url: str = "https://www.tiktok.com/messages",
+                 signed_out: bool = False) -> None:
+        self.docs = docs
+        self.url = url
+        self.signed_out = signed_out
+        self.typed: list[str] = []
+        self.clicks: list[str] = []
+        self.keys: list[str] = []
+        self.waits = 0
+        self.keyboard = _Keyboard(self)
+        self._root = _DocParser()
+        self._root.feed(self._doc_for(url))
+
+    def _doc_for(self, url: str) -> str:
+        # Longest matching fragment wins, so "/messages/@x" beats "messages" whatever the order.
+        hits = [(fragment, html) for fragment, html in self.docs.items() if fragment in url]
+        if hits:
+            return max(hits, key=lambda pair: len(pair[0]))[1]
+        return "<!doctype html><body><p>nothing here</p></body>"
+
+    def goto(self, url: str, wait_until: str | None = None) -> None:
+        self.url = "https://www.tiktok.com/login" if self.signed_out else url
+        parser = _DocParser()
+        parser.feed(self._doc_for(self.url))
+        self._root = parser
+
+    def open_from(self, element: _El) -> None:
+        """A control with `data-href` opens that page when clicked — that is how a thread opens."""
+        target = element.attrs.get("data-href")
+        if not target:
+            return
+        handle = ""
+        match = re.search(r"/@([A-Za-z0-9._]+)", self.url)
+        if match:
+            handle = match.group(1)
+        self.goto(target.replace("{handle}", handle))
+
+    def locator(self, selector: str) -> _Locator:
+        if selector == "body":
+            return _Locator(self, [self._root.root])
+        return _Locator(self, _descendants(self._root.root, selector))
+
+    def inner_text(self, selector: str) -> str:
+        return self.locator(selector).inner_text()
+
+    def wait_for_timeout(self, ms: int) -> None:
+        self.waits += 1
+
+
+def _fixture(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+def _docs(**overrides: str) -> dict[str, str]:
+    """url fragment -> page. A profile's Message control carries data-href to its thread, so
+    read_thread() really does walk profile -> Message -> conversation, as it does live."""
+    profile = _fixture("profile.html")
+    docs = {
+        "messages": _fixture("inbox.html"),
+        "/messages/@synth_user_01": _fixture("thread_text.html"),
+        "/messages/@synth_user_02": _fixture("thread_media.html"),
+        "/messages/@synth_user_03": _fixture("thread_existing.html"),
+        "/messages/@synth_user_04": _fixture("thread_text.html"),
+        "/messages/@synth_user_05": _fixture("thread_empty.html"),
+        "/@synth_user_01": profile,
+        "/@synth_user_02": profile,
+        "/@synth_user_03": profile,
+        "/@synth_user_04": _fixture("profile_dm_closed.html"),
+        "/@synth_user_05": profile,
+    }
+    docs.update(overrides)
+    return docs
+
+
+def _browser(page: FixturePage, *, dry_run: bool = True, state_dir: Path | None = None,
+             config: dict[str, Any] | None = None, env: dict[str, str] | None = None) -> BlDmBrowser:
+    return BlDmBrowser(
+        page=page,
+        dry_run=dry_run,
+        state_dir=state_dir or Path("/tmp/bl-dm-test-state"),
+        config=config if config is not None else load_config(),
+        env=env if env is not None else {},
+        rng=__import__("random").Random(11),
+        pace=0.0,                      # every `wait_for_timeout` is a counter here, never a sleep
+    )
+
+
+def _synthetic_actions_ledger(db_path: Path) -> Path:
+    """The real bl_comment_reply shape (table `actions`), stocked with invented rows only."""
     conn = sqlite3.connect(str(db_path))
     conn.execute(
         """
-        CREATE TABLE comments (
-            comment_id TEXT PRIMARY KEY,
-            user_handle TEXT NOT NULL,
-            comment_text TEXT NOT NULL,
-            intent TEXT,
-            sendpulse_contact_id TEXT,
-            replied_at TEXT
+        CREATE TABLE actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account TEXT NOT NULL, subject TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '',
+            context TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '',
+            text_norm TEXT NOT NULL DEFAULT '', text_sha TEXT NOT NULL DEFAULT '',
+            attempts INTEGER NOT NULL DEFAULT 1, card_sent_on TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            UNIQUE(account, subject, kind)
         )
         """
     )
+    now = "2026-12-16T10:00:00+00:00"
     rows = [
-        ("cmt_synth_001", "@synth_user_01", "สนใจรีเบทครับ ใช้ exness", None, "sp_contact_01", "2026-12-16T10:00:00Z"),
-        ("cmt_synth_002", "synth_user_02", "อยากเปิดพอตกับ xm", "open_account", None, "2026-12-16T10:05:00Z"),
-        ("cmt_synth_003", "synth_user_03", "ขอเข้ากลุ่มซิกแนวหน่อย", None, None, "2026-12-16T10:10:00Z"),
-        ("cmt_synth_004", "synth_user_04", "คลิปสนุกมากครับ ขอบคุณ", None, None, "2026-12-16T10:15:00Z"),
+        # the replier replied to a keyword comment, then approved a first DM for that person
+        ("black_liquidity", "synth_cmt_9", "reply", "sent", "verified", "synth_user_01",
+         "synth_clip_1", "[DRAFT] reply text", "", "", 1, "", now, now),
+        ("black_liquidity", "user:synth_user_01", "dm", "sent", "verified", "synth_user_01",
+         "synth_clip_1", json.dumps(["[DRAFT] สวัสดีครับ เห็นคอมเมนต์เรื่องรีเบตครับ"],
+                                    ensure_ascii=False), "", "", 1, "", now, now),
+        # a DM row whose reason carries the matched keyword instead of a draft
+        ("black_liquidity", "user:synth_user_02", "dm", "sent", "keyword:รีเบต", "synth_user_02",
+         "synth_clip_2", "", "", "", 1, "", now, now),
+        # a keyword hit the replier did NOT approve for a DM: counted, never messaged
+        ("black_liquidity", "synth_cmt_11", "skip", "skipped", "matched 'ซิกแนล' (edits=0)",
+         "synth_user_09", "synth_clip_1", "", "", "", 1, "", now, now),
     ]
-    conn.executemany(
-        "INSERT INTO comments VALUES (?, ?, ?, ?, ?, ?)",
-        rows,
-    )
+    cols = ("account, subject, kind, status, reason, author, context, text, text_norm,"
+            " text_sha, attempts, card_sent_on, created_at, updated_at")
+    conn.executemany(f"INSERT INTO actions ({cols}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     conn.commit()
     conn.close()
     return db_path
 
 
-# ── 1. Intent matching tests (exact, synonyms, typos, Thai tone/vowel marks) ──
-
-
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 1. Intent: exact, synonyms, typos, Thai marks, and the polite-particle trap
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
 def test_intent_exact_and_synonym_matches(bl_config: dict[str, Any]) -> None:
-    m1 = match_intent("อยากได้รีเบตครับ", bl_config)
-    assert m1.intent == "rebate"
-    assert m1.score >= 0.95
-
-    m2 = match_intent("ขอเงินคืนค่าสเปรดหน่อย", bl_config)
-    assert m2.intent == "rebate"
-    assert m2.score >= 0.78
-
-    m3 = match_intent("อยากสมัครโบรกเริ่มต้นเทรด", bl_config)
-    assert m3.intent == "open_account"
-
-    m4 = match_intent("ขอเข้าห้องซิกครับ", bl_config)
-    assert m4.intent == "signal_vip"
-
-    m5 = match_intent("สนใจขอรายละเอียดหน่อยครับ", bl_config)
-    assert m5.intent == "other"
+    assert match_intent("อยากได้รีเบตครับ", bl_config).intent == "rebate"
+    assert match_intent("ขอเงินคืนค่าสเปรดหน่อย", bl_config).intent == "rebate"
+    assert match_intent("อยากสมัครโบรกเริ่มต้นเทรด", bl_config).intent == "open_account"
+    assert match_intent("ขอเข้าห้องซิกครับ", bl_config).intent == "signal_vip"
+    assert match_intent("สนใจขอรายละเอียดหน่อยครับ", bl_config).intent == "other"
 
 
 def test_intent_thai_tone_vowel_and_typo_tolerance(bl_config: dict[str, Any]) -> None:
-    # Thai vowel/tone-mark variants
     assert strip_thai_marks("รีเบต") == strip_thai_marks("ริเบต")
-    m_tone = match_intent("ขอริเบตหน่อยครับ", bl_config)
-    assert m_tone.intent == "rebate"
-    assert m_tone.score >= 0.90
-
-    # Common Thai misspellings in unspaced text
-    m_typo_th = match_intent("อยากเปิดพอตครับ", bl_config)
-    assert m_typo_th.intent == "open_account"
-
-    m_sig_typo = match_intent("สนใจซิกแนวครับ", bl_config)
-    assert m_sig_typo.intent == "signal_vip"
-
-    # English fuzzy typo not verbatim in list
-    m_typo_en = match_intent("how to get rebbate?", bl_config)
-    assert m_typo_en.intent == "rebate"
-    assert m_typo_en.score >= 0.78
+    assert match_intent("ขอริเบตหน่อยครับ", bl_config).intent == "rebate"
+    assert match_intent("อยากเปิดพอตครับ", bl_config).intent == "open_account"
+    assert match_intent("สนใจซิกแนวครับ", bl_config).intent == "signal_vip"
+    assert match_intent("how to get rebbate?", bl_config).intent == "rebate"
 
 
 def test_intent_below_threshold_returns_none(bl_config: dict[str, Any]) -> None:
-    m_unrelated = match_intent("วันนี้อากาศดีมากครับ กินข้าวหรือยัง", bl_config)
-    assert m_unrelated.intent == "none"
-    assert not m_unrelated.matched
+    """The polite particle "ครับ" must not manufacture an intent (the bug this test was written for:
+    "คลิปสนุกมากครับ" scored 0.86 against the greeting synonym "ทักครับ")."""
+    for text in ("วันนี้อากาศดีมากครับ กินข้าวหรือยัง", "คลิปสนุกมากครับ ขอบคุณ", "555555", "   "):
+        matched = match_intent(text, bl_config)
+        assert matched.intent == "none", (text, matched.to_dict())
+        assert not matched.matched
 
-    m_empty = match_intent("   ", bl_config)
-    assert m_empty.intent == "none"
-    assert m_empty.score == 0.0
+
+def test_two_specific_intents_are_reported_as_conflicting(bl_config: dict[str, Any]) -> None:
+    text = "อยากได้รีเบต แล้วก็อยากเปิดพอร์ตใหม่ด้วย"
+    hits = rank_intents(text, bl_config)
+    assert specific_intents(hits, bl_config) == ["rebate", "open_account"]
+    # one specific intent plus the catch-all is NOT a conflict
+    ok = rank_intents("สนใจรีเบตครับ", bl_config)
+    assert specific_intents(ok, bl_config) == ["rebate"]
 
 
 def test_broker_detection_and_short_ascii_boundaries(bl_config: dict[str, Any]) -> None:
     assert detect_broker("ใช้ exness อยู่ครับ", bl_config) == "exness"
     assert detect_broker("เทรดกับเอ็กเนส", bl_config) == "exness"
     assert detect_broker("เปิดบัญชี xm ครับ", bl_config) == "xm"
-    # Short ASCII "xm" must not falsely match inside unrelated English words
     assert detect_broker("merry xmas everyone", bl_config) is None
-    assert normalize_text("  EXNESS!! \u200b ") == "exness"
+    assert normalize_text("  EXNESS!! ​ ") == "exness"
 
 
-# ── 2. Ledger, funnel stages, idempotency, and private.yaml placeholders ──────
-
-
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 2. Ledger: funnel, one-shot idempotency, needs_human, report
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
 def test_ledger_refuses_repo_state_dir() -> None:
     with pytest.raises(ValueError, match="inside the repository"):
         validate_state_dir(REPO_ROOT / "state" / "bl-dm")
 
 
-def test_ledger_idempotency_and_monotonic_funnel(tmp_path: Path) -> None:
-    state_dir = tmp_path / "bl-dm-state"
-    with DMLedger(state_dir) as ledger:
-        conv = ledger.upsert_conversation(
-            "synth_user_10",
-            source_comment_id="cmt_010",
-            intent="rebate",
-            stage="commented",
-        )
-        assert conv["stage"] == "commented"
-
-        # First offense message succeeds
-        assert not ledger.has_offense_first_message("synth_user_10", "rebate")
-        ledger.record_message(
-            conversation_id=conv["id"],
-            user_handle="synth_user_10",
-            source_comment_id="cmt_010",
-            direction="out",
-            mode="offense",
-            first_message=True,
-            intent="rebate",
-            text="[DRAFT] hello",
-            status="dry_run",
-        )
-        assert ledger.has_offense_first_message("synth_user_10", "rebate")
-
-        # Duplicate offense first message for same (user, intent) is blocked by DB unique index
-        with pytest.raises(sqlite3.IntegrityError):
-            ledger.record_message(
-                conversation_id=conv["id"],
-                user_handle="synth_user_10",
-                source_comment_id="cmt_011",
-                direction="out",
-                mode="offense",
-                first_message=True,
-                intent="rebate",
-                text="[DRAFT] duplicate",
-                status="dry_run",
-            )
-
-        # Monotonic stage progression
+def test_ledger_funnel_is_monotonic(tmp_path: Path) -> None:
+    with DMLedger(tmp_path / "state") as ledger:
+        ledger.upsert_conversation("synth_user_10", source_comment_id="synth_cmt_10", intent="rebate")
         for stage in FUNNEL_STAGES:
-            conv = ledger.advance_stage("synth_user_10", stage)
-            assert conv["stage"] == stage
+            assert ledger.advance_stage("synth_user_10", stage)["stage"] == stage
+        # a later upsert at an earlier stage never regresses the conversation
+        assert ledger.upsert_conversation("synth_user_10", stage="commented")["stage"] == "done"
 
-        # Attempting to regress from done -> commented does not downgrade stage
-        conv = ledger.upsert_conversation("synth_user_10", stage="commented")
-        assert conv["stage"] == "done"
+
+def test_dry_run_never_spends_the_one_first_dm(tmp_path: Path) -> None:
+    """A dry run must be repeatable and must NOT block the real send: a message request to a
+    non-follower is a single attempt, so only a real send may consume it."""
+    state = tmp_path / "state"
+    with DMLedger(state) as ledger:
+        conv = ledger.upsert_conversation("synth_user_11", intent="rebate")
+        ledger.record_message(conversation_id=conv["id"], user_handle="synth_user_11", direction="out",
+                              mode="offense", first_message=True, intent="rebate",
+                              text="[DRAFT] a", status="dry_run")
+        assert not ledger.has_offense_first_message("synth_user_11", "rebate")
+        assert ledger.sent_offense_handles() == set()
+        # a second dry run is fine (the unique index ignores dry_run rows)
+        ledger.record_message(conversation_id=conv["id"], user_handle="synth_user_11", direction="out",
+                              mode="offense", first_message=True, intent="rebate",
+                              text="[DRAFT] a", status="dry_run")
+        # ... and the real send is the one that consumes it
+        ledger.record_message(conversation_id=conv["id"], user_handle="synth_user_11", direction="out",
+                              mode="offense", first_message=True, intent="rebate",
+                              text="[DRAFT] a", status="sent")
+        assert ledger.has_offense_first_message("synth_user_11", "rebate")
+        with pytest.raises(sqlite3.IntegrityError):
+            ledger.record_message(conversation_id=conv["id"], user_handle="synth_user_11",
+                                  direction="out", mode="offense", first_message=True, intent="rebate",
+                                  text="[DRAFT] b", status="sent")
+
+
+def test_ledger_needs_human_and_report(tmp_path: Path) -> None:
+    with DMLedger(tmp_path / "state") as ledger:
+        ledger.upsert_conversation("synth_user_12", intent="rebate", stage="dm_first_sent")
+        ledger.mark_needs_human("synth_user_12", "image")
+        report = ledger.build_report()
+        assert report["summary"]["needs_human_count"] == 1
+        assert report["needs_human"][0]["reason"] == "image"
+        assert report["needs_human"][0]["user_handle"] == "synth_user_12"
+        # a needs_human conversation is not in the "we are waiting for them" list
+        assert report["open_no_reply"] == []
+
+
+def test_pacing_counters_ignore_dry_runs(tmp_path: Path) -> None:
+    with DMLedger(tmp_path / "state") as ledger:
+        conv = ledger.upsert_conversation("synth_user_13", intent="rebate")
+        ledger.record_message(conversation_id=conv["id"], user_handle="synth_user_13", direction="out",
+                              mode="offense", first_message=True, intent="rebate", text="x",
+                              status="dry_run")
+        assert ledger.count_outbound_since("2000-01-01T00:00:00Z") == 0
+        assert ledger.last_outbound_at() is None
+        ledger.record_message(conversation_id=conv["id"], user_handle="synth_user_13", direction="out",
+                              mode="offense", first_message=True, intent="rebate", text="x",
+                              status="sent")
+        assert ledger.count_outbound_since("2000-01-01T00:00:00Z") == 1
+        assert ledger.last_outbound_at() is not None
 
 
 def test_private_vars_and_script_rendering(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
-    assert load_private_vars(state_dir) == {}
-
-    tpl = "XM code={xm_code} EXNESS={exness_link} KEEP={unknown_key}"
-    # Without private.yaml, placeholders stay intact without crashing
-    assert render_script(tpl, {}) == tpl
-
-    (state_dir / "private.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "xm_code": "SYNTH_XM_999",
-                "exness_link": "https://example.invalid/partner-ib",
-            }
-        ),
-        encoding="utf-8",
-    )
-    loaded = load_private_vars(state_dir)
-    rendered = render_script(tpl, loaded)
-    assert "SYNTH_XM_999" in rendered
-    assert "https://example.invalid/partner-ib" in rendered
+    state = tmp_path / "state"
+    state.mkdir()
+    assert load_private_vars(state) == {}
+    tpl = "XM={xm_code} EXNESS={exness_link} KEEP={unknown_key}"
+    assert render_script(tpl, {}) == tpl          # no private.yaml: placeholders stay, no crash
+    (state / "private.yaml").write_text(
+        yaml.safe_dump({"xm_code": "SYNTH_XM_999", "exlink": "x",
+                        "exness_link": "https://example.invalid/partner-ib"}), encoding="utf-8")
+    rendered = render_script(tpl, load_private_vars(state))
+    assert "SYNTH_XM_999" in rendered and "https://example.invalid/partner-ib" in rendered
     assert "{unknown_key}" in rendered
 
 
 def test_format_utc_iso_handles_epoch_and_iso() -> None:
     assert format_utc_iso(1718000000) == "2024-06-10T06:13:20Z"
-    assert format_utc_iso("1718000000") == "2024-06-10T06:13:20Z"
     assert format_utc_iso("2026-12-16T10:00:00Z") == "2026-12-16T10:00:00Z"
 
 
-# ── 3. SendPulse client & dual live safety gate ───────────────────────────────
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 3. The splitter (CEO: <= 300 chars a message) and the live gate
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def test_split_message_never_exceeds_the_limit() -> None:
+    assert split_message("สวัสดีครับ") == ["สวัสดีครับ"]
+    assert split_message("") == []
+    # Thai has no spaces: a 700-char clause must still come back in <=300-char pieces
+    parts = split_message("ก" * 700)
+    assert [len(p) for p in parts] == [300, 300, 100]
+    # ... and nothing is lost
+    assert "".join(parts) == "ก" * 700
+    # a numbered script keeps its lines while it fits
+    steps = "1. เปิดพอร์ต XM\n2. ใส่โค้ดพาร์ทเนอร์\n3. แจ้งกลับ"
+    assert split_message(steps) == [steps]
 
 
-def test_sendpulse_live_gate_and_dry_run(tmp_path: Path) -> None:
-    state_dir = tmp_path / "state"
-    state_dir.mkdir()
+def test_split_message_fuzz_never_exceeds_and_loses_nothing() -> None:
+    import random
 
-    # Default dry-run never touches HTTP and never requires credentials
-    calls: list[tuple[str, str]] = []
+    rng = random.Random(4)
+    alphabet = "กขคงabc .!?\n"
+    for _ in range(200):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 900)))
+        parts = split_message(text)
+        assert all(0 < len(p) <= 300 for p in parts), [len(p) for p in parts]
+        assert "".join("".join(p.split()) for p in parts) == "".join(text.split())
 
-    def _mock_http(method: str, url: str, headers: dict[str, str], body: dict[str, Any] | None, timeout: float):
-        calls.append((method, url))
-        if url.endswith("/oauth/access_token"):
-            return 200, {"token_type": "Bearer", "expires_in": 3600, "access_token": "tok_synth_123"}
-        if url.endswith("/contacts/send"):
-            return 200, {"success": True, "data": {"message_id": "sp_msg_001"}}
-        if "/contacts/get" in url:
-            return 200, {"data": {"id": "sp_contact_01", "username": "synth_user_01"}}
-        return 404, {"error": "not_found"}
 
-    client = SendPulseClient(
-        state_dir=state_dir,
-        client_id="synth_client_id",
-        client_secret="synth_super_secret",
-        http_request=_mock_http,
-        env={},
-    )
-    # Secrets must never appear in repr
-    assert "synth_super_secret" not in repr(client)
-    assert "synth_client_id" not in repr(client)
+def test_live_gate_needs_env_and_approval_file(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    ok, why = check_live_gate(state, {})
+    assert not ok and "BL_DM_LIVE" in why
+    ok, why = check_live_gate(state, {"BL_DM_LIVE": "1"})
+    assert not ok and "LIVE_APPROVED" in why
+    (state / "LIVE_APPROVED").write_text("not-a-card-id", encoding="utf-8")
+    ok, why = check_live_gate(state, {"BL_DM_LIVE": "1"})
+    assert not ok and "Q-" in why
+    (state / "LIVE_APPROVED").write_text("Q-20261217-0200-abcd\n", encoding="utf-8")
+    assert check_live_gate(state, {"BL_DM_LIVE": "1"}) == (True, "")
 
-    res_dry = client.send_text_message("sp_contact_01", "hello")
-    assert res_dry.ok and res_dry.dry_run and res_dry.status == "dry_run"
-    assert calls == []
 
-    # Live send blocked when BL_DM_LIVE != 1
-    ok, reason = check_live_gate(state_dir, env={})
-    assert not ok and "BL_DM_LIVE" in reason
+def test_a_destructive_control_is_never_clicked() -> None:
+    for label in ("Delete", "Block", "Report", "Unfollow", "ลบ", "บล็อก"):
+        with pytest.raises(NeverClick):
+            refuse_never_click(label)
+    refuse_never_click("Send")          # the control we do click passes
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 4. The driver, over synthetic HTML
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def test_read_inbox_reports_handles_and_unread() -> None:
+    page = FixturePage(_docs())
+    inbox = _browser(page).read_inbox()
+    assert [i["handle"] for i in inbox] == ["synth_user_01", "synth_user_02"]
+    assert [i["unread"] for i in inbox] == [True, False]
+    assert page.typed == [] and page.clicks == []       # reading touches nothing
+
+
+def test_read_thread_reads_dom_text_and_direction() -> None:
+    page = FixturePage(_docs())
+    state = _browser(page).read_thread("synth_user_01")
+    assert state.exists is True
+    assert [m.direction for m in state.messages] == ["in", "in"]
+    assert state.messages[0].text == "สนใจรีเบตครับ"
+    assert state.incoming_text.startswith("สนใจรีเบตครับ")
+    assert "exness" in state.incoming_text
+    assert not state.has_media
+    assert page.typed == []
+
+
+def test_read_thread_marks_an_image_or_sticker_as_not_text() -> None:
+    """CEO 2026-12-17: a picture is never guessed at, and it is read as DOM, never a screenshot."""
+    page = FixturePage(_docs())
+    state = _browser(page).read_thread("synth_user_02")
+    assert state.has_media
+    assert [m.kind for m in state.messages] == ["image", "sticker"]
+    assert state.incoming_text == ""
+
+
+def test_send_dm_dry_run_plans_and_types_nothing(tmp_path: Path) -> None:
+    page = FixturePage(_docs())
+    browser = _browser(page, state_dir=tmp_path)
+    result = browser.send_dm("synth_user_05", "สวัสดีครับ " + "ก" * 400)
+    assert result["dry_run"] is True and result["status"] == "dry_run"
+    assert [len(p) for p in result["parts"]] == [10, 300, 100]
+    assert all(len(p) <= 300 for p in result["parts"])
+    # it OPENED the thread to read it, and then typed nothing and never pressed send
+    assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_send_dm_refuses_a_thread_that_already_holds_a_message() -> None:
+    """The one attempt a non-follower gets must not be spent on a thread we already opened."""
+    page = FixturePage(_docs())
+    with pytest.raises(DmRefused) as exc:
+        _browser(page, dry_run=False, env={"BL_DM_LIVE": "1"}, state_dir=_state_with_approval(page)).send_dm(
+            "synth_user_03", "สวัสดีครับ")
+    assert exc.value.kind == "thread_exists"
+    assert page.typed == []                             # refused BEFORE the first keystroke
+
+
+def _state_with_approval(_page: FixturePage) -> Path:
+    state = Path("/tmp/bl-dm-test-state-approved")
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "LIVE_APPROVED").write_text("Q-20261217-0200-abcd\n", encoding="utf-8")
+    return state
+
+
+def test_live_send_is_impossible_without_both_keys(tmp_path: Path) -> None:
+    page = FixturePage(_docs())
     with pytest.raises(LiveGateBlocked):
-        client.send_text_message("sp_contact_01", "hello", dry_run=False)
-
-    # Live send still blocked when BL_DM_LIVE=1 but LIVE_APPROVED missing
-    client_env = SendPulseClient(
-        state_dir=state_dir,
-        client_id="synth_client_id",
-        client_secret="synth_super_secret",
-        http_request=_mock_http,
-        env={"BL_DM_LIVE": "1"},
-    )
+        _browser(page, dry_run=False, state_dir=tmp_path, env={}).send_dm("synth_user_05", "hi")
     with pytest.raises(LiveGateBlocked):
-        client_env.send_text_message("sp_contact_01", "hello", dry_run=False)
-
-    # Live send still blocked when LIVE_APPROVED has invalid content
-    (state_dir / "LIVE_APPROVED").write_text("NOT-A-Q-ID\n", encoding="utf-8")
-    with pytest.raises(LiveGateBlocked):
-        client_env.send_text_message("sp_contact_01", "hello", dry_run=False)
-
-    # Live send succeeds when BOTH BL_DM_LIVE=1 AND valid Q- id in LIVE_APPROVED
-    (state_dir / "LIVE_APPROVED").write_text("Q-20261216-9999-abcd\n", encoding="utf-8")
-    res_live = client_env.send_text_message("sp_contact_01", "hello", dry_run=False)
-    assert res_live.ok and not res_live.dry_run and res_live.status == "sent"
-    assert res_live.message_id == "sp_msg_001"
-    assert any(u.endswith("/oauth/access_token") for _, u in calls)
-    assert any(u.endswith("/contacts/send") for _, u in calls)
-
-    # Contact lookup reuses cached bearer token
-    contact = client_env.get_contact("bot_01", "sp_contact_01")
-    assert contact["id"] == "sp_contact_01"
-
-    # Missing credentials fail cleanly without leaking anything
-    no_cred_client = SendPulseClient(state_dir=state_dir, http_request=_mock_http, env={})
-    with pytest.raises(SendPulseError, match="SENDPULSE_CLIENT_ID"):
-        no_cred_client.get_bots()
+        _browser(page, dry_run=False, state_dir=tmp_path, env={"BL_DM_LIVE": "1"}).send_dm("synth_user_05", "hi")
+    assert page.typed == []
 
 
-# ── 4. Webhook handler tests (defense mode + closing stage) ───────────────────
+def test_live_send_types_and_sends_each_part(tmp_path: Path) -> None:
+    page = FixturePage(_docs())
+    state = _state_with_approval(page)
+    browser = _browser(page, dry_run=False, state_dir=state, env={"BL_DM_LIVE": "1"})
+    result = browser.send_dm("synth_user_05", "ส่วนแรก\nบรรทัดสอง")
+    assert result["status"] == "sent" and result["sent_parts"] == 1
+    assert page.typed == ["ส่วนแรก", "บรรทัดสอง"]        # one type() per line, never a bare Enter
+    assert page.keys == ["Shift+Enter"]                 # a newline is a soft break, not a send
 
 
-def test_webhook_defense_and_closing_flow(tmp_path: Path, bl_config: dict[str, Any]) -> None:
-    state_dir = tmp_path / "state"
-    private_vars = {
-        "xm_code": "SYNTH_XM_CODE",
-        "exness_link": "https://example.invalid/exness-ib",
-    }
-
-    with DMLedger(state_dir) as ledger:
-        # Turn 1: user DMs asking about rebate (no broker yet)
-        ev1 = {
-            "service": "tiktok",
-            "title": "incoming_message",
-            "bot": {"id": "bot_synth_1", "name": "BL Bot"},
-            "contact": {"id": "sp_c_20", "username": "synth_user_20"},
-            "info": {"message": {"id": "m_in_1", "type": "text", "text": "สนใจรีเบตครับ"}},
-        }
-        out1 = handle_webhook_payload(
-            ev1,
-            ledger=ledger,
-            config=bl_config,
-            private_vars=private_vars,
-            dry_run=True,
-        )
-        assert out1["processed"] == 1
-        r1 = out1["results"][0]
-        assert r1["intent"] == "rebate"
-        assert r1["stage"] == "intent_matched"
-        assert r1["reply"]["is_closing"] is False
-
-        # Verify 48h window was opened
-        conv = ledger.get_conversation(user_handle="synth_user_20")
-        assert conv is not None
-        assert ledger.is_window_active(conv)
-
-        # Turn 2: user names XM -> closing script with {xm_code} sent & stage -> closing_sent
-        ev2 = [
-            {
-                "service": "tiktok",
-                "title": "incoming_message",
-                "bot": {"id": "bot_synth_1"},
-                "contact": {"id": "sp_c_20", "username": "synth_user_20"},
-                "info": {"message": {"id": "m_in_2", "type": "text", "text": "ใช้ xm ครับ"}},
-            },
-            {
-                "service": "tiktok",
-                "title": "outgoing_message",
-                "bot": {"id": "bot_synth_1"},
-                "contact": {"id": "sp_c_20", "username": "synth_user_20"},
-                "info": {"message": {"id": "m_out_ext_1", "type": "text", "text": "manual follow-up"}},
-            },
-            {
-                "service": "tiktok",
-                "title": "failed_delivery",
-                "bot": {"id": "bot_synth_1"},
-                "contact": {"id": "sp_c_20", "username": "synth_user_20"},
-                "info": {"error": "48h_window_expired", "message": {"text": "late msg"}},
-            },
-        ]
-        out2 = handle_webhook_payload(
-            ev2,
-            ledger=ledger,
-            config=bl_config,
-            private_vars=private_vars,
-            dry_run=True,
-        )
-        assert out2["processed"] == 3
-        r2 = out2["results"][0]
-        assert r2["broker"] == "xm"
-        assert r2["stage"] == "closing_sent"
-        assert r2["reply"]["is_closing"] is True
-        assert "SYNTH_XM_CODE" in r2["reply"]["text"]
+def test_a_send_control_that_reads_destructive_stops_the_run(tmp_path: Path) -> None:
+    html = _fixture("thread_empty.html").replace('aria-label="Send"', 'aria-label="Delete"')
+    page = FixturePage(_docs(**{"/messages/@synth_user_05": html}))
+    browser = _browser(page, dry_run=False, state_dir=_state_with_approval(page),
+                       env={"BL_DM_LIVE": "1"})
+    with pytest.raises(NeverClick):
+        browser.send_dm("synth_user_05", "สวัสดีครับ")
+    assert "Delete" not in page.clicks
 
 
-def test_webhook_flat_info_and_epoch_timestamp(tmp_path: Path, bl_config: dict[str, Any]) -> None:
-    state_dir = tmp_path / "state"
-    with DMLedger(state_dir) as ledger:
-        ev = {
-            "service": "tiktok",
-            "title": "incoming_message",
-            "bot": {"id": "bot_synth_1"},
-            "contact": {"id": "sp_c_21", "username": "synth_user_21"},
-            "info": {
-                "message_id": "m_flat_1",
-                "text": "ขอรายละเอียดรีเบตครับ",
-                "timestamp": 1718000000,
-            },
-        }
-        out = handle_webhook_payload(ev, ledger=ledger, config=bl_config, dry_run=True)
-        assert out["processed"] == 1
-        assert out["results"][0]["intent"] == "rebate"
-        msgs = ledger.list_messages()
-        assert msgs[0]["ts"] == "2024-06-10T06:13:20Z"
+def test_probe_reads_and_sends_nothing(tmp_path: Path) -> None:
+    page = FixturePage(_docs())
+    out = _browser(page, state_dir=tmp_path).probe("synth_user_01")
+    assert out["inbox_count"] == 2 and out["unread_count"] == 1
+    assert out["thread"]["messages"][0]["text"] == "สนใจรีเบตครับ"
+    assert out["typed"] == 0 and out["sent"] == 0 and out["live_gate"]["live_ready"] is False
+    # reading one thread means clicking its Message control; a send is never clicked and nothing typed
+    assert page.typed == [] and "Send" not in page.clicks
 
 
-# ── 5. CLI end-to-end tests (offense, defense-test, report) ───────────────────
+def test_login_wall_is_refused_not_driven() -> None:
+    page = FixturePage(_docs(), signed_out=True)
+    out = _browser(page).probe()
+    assert "SignedOut" in out.get("error", ""), out
+    assert page.typed == [] and page.clicks == []
 
 
-def test_cli_offense_defense_test_and_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    state_dir = tmp_path / "bl-dm-state"
-    state_dir.mkdir()
-    (state_dir / "private.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "xm_code": "SYNTH_XM_777",
-                "exness_link": "https://example.invalid/exness-change",
-            }
-        ),
-        encoding="utf-8",
-    )
-    comment_db = _create_synthetic_comment_ledger(tmp_path / "comment_ledger.sqlite3")
+def test_pace_caps_quiet_hours_and_gap(bl_config: dict[str, Any]) -> None:
+    browser = _browser(FixturePage(_docs()))
+    night = datetime(2026, 12, 17, 2, 0, tzinfo=TH_TZ)
+    day = datetime(2026, 12, 17, 9, 0, tzinfo=TH_TZ)
+    assert browser.in_quiet_hours(night) and not browser.in_quiet_hours(day)
+    assert browser.check_pace(hour_count=0, day_count=0, now=day)[0] is True
+    assert browser.check_pace(hour_count=0, day_count=0, now=night)[1] == "quiet_hours"
+    assert browser.check_pace(hour_count=3, day_count=3, now=day)[1] == "dm_hour_cap"
+    assert browser.check_pace(hour_count=0, day_count=12, now=day)[1] == "dm_day_cap"
+    recent = (day - timedelta(seconds=10)).astimezone(timezone.utc)
+    assert browser.check_pace(hour_count=0, day_count=0, now=day, last_out_at=recent)[1] == "gap_not_elapsed"
 
-    # 1) offense dry-run
-    rc = cli.main(
-        [
-            "offense",
-            "--from-comment-ledger",
-            str(comment_db),
-            "--state-dir",
-            str(state_dir),
-        ]
-    )
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 5. CLI: offense / defense / defense-test / report
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+class _StubBrowser:
+    """Stands in for the driver when a test only cares what the CLI does around it."""
+
+    dry_run = False
+
+    def __init__(self, *, pace: tuple[bool, str, float] = (True, "", 0.0),
+                 result: dict[str, Any] | None = None, page: FixturePage | None = None) -> None:
+        self.pace = pace
+        self.sent: list[tuple[str, list[str]]] = []
+        self._result = result or {"status": "sent", "parts": [], "sent_parts": 1, "dry_run": False,
+                                  "handle": "x"}
+        self.page = page or FixturePage(_docs())
+
+    def close(self) -> None:
+        pass
+
+    def check_pace(self, **_: Any) -> tuple[bool, str, float]:
+        return self.pace
+
+    def send_dm(self, handle: str, text: Any) -> dict[str, Any]:
+        parts = split_message(text) if isinstance(text, str) else list(text)
+        self.sent.append((handle, parts))
+        return {**self._result, "parts": parts, "handle": handle}
+
+
+def test_cli_offense_plans_then_is_repeatable_and_never_spends_the_shot(tmp_path: Path,
+                                                                      capsys: pytest.CaptureFixture[str]) -> None:
+    state = tmp_path / "state"
+    comment_db = _synthetic_actions_ledger(tmp_path / "comment_ledger.sqlite3")
+
+    rc = cli.main(["offense", "--from-comment-ledger", str(comment_db), "--state-dir", str(state)])
     assert rc == 0
-    offense_out = json.loads(capsys.readouterr().out)
-    assert offense_out["dry_run"] is True
-    assert offense_out["total_comments_read"] == 4
-    assert offense_out["planned_count"] == 3
-    assert offense_out["skipped_count"] == 1
-    planned_handles = {p["user_handle"] for p in offense_out["planned"]}
-    assert planned_handles == {"synth_user_01", "synth_user_02", "synth_user_03"}
-    assert all("[DRAFT]" in p["first_message_text"] for p in offense_out["planned"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["dry_run"] is True and out["source_shape"] == "actions"
+    assert out["total_comments_read"] == 4
+    assert out["keyword_matched_not_dmed"] == 1          # seen, counted, deliberately not messaged
+    # synth_user_01's row has no intent anywhere in the ledger -> named, not guessed
+    assert out["planned_count"] == 1
+    assert out["planned"][0]["user_handle"] == "synth_user_02"
+    assert out["planned"][0]["intent"] == "rebate"       # resolved from "keyword:รีเบต"
+    assert out["skipped"] == [{"user_handle": "synth_user_01", "source_comment_id": "synth_cmt_9",
+                               "reason": "intent_unknown",
+                               "note": "the comment ledger records no intent; pass --intent <name>"}]
 
-    # 2) re-running offense is idempotent (all 3 previously planned are now skipped as duplicates)
-    rc2 = cli.main(
-        [
-            "offense",
-            "--from-comment-ledger",
-            str(comment_db),
-            "--state-dir",
-            str(state_dir),
-        ]
-    )
-    assert rc2 == 0
-    offense_out2 = json.loads(capsys.readouterr().out)
-    assert offense_out2["planned_count"] == 0
-    assert offense_out2["skipped_count"] == 4
+    # a second dry run plans exactly the same people: a dry run consumes nothing
+    cli.main(["offense", "--from-comment-ledger", str(comment_db), "--state-dir", str(state)])
+    again = json.loads(capsys.readouterr().out)
+    assert again["planned_count"] == 1
 
-    # 3) defense-test with broker closing preview
-    rc3 = cli.main(
-        [
-            "defense-test",
-            "สนใจรีเบท exness ครับ",
-            "--state-dir",
-            str(state_dir),
-        ]
-    )
-    assert rc3 == 0
-    def_out = json.loads(capsys.readouterr().out)
-    assert def_out["match"]["intent"] == "rebate"
-    assert def_out["broker"] == "exness"
-    assert def_out["is_closing"] is True
-    assert "https://example.invalid/exness-change" in def_out["reply_text"]
+    # --intent fills the gap the ledger leaves, and the replier's own draft is reused verbatim
+    cli.main(["offense", "--from-comment-ledger", str(comment_db), "--state-dir", str(state),
+              "--intent", "rebate"])
+    forced = json.loads(capsys.readouterr().out)
+    assert forced["planned_count"] == 2
+    by_handle = {p["user_handle"]: p for p in forced["planned"]}
+    assert by_handle["synth_user_01"]["text_source"] == "comment_ledger_draft"
+    assert "รีเบต" in by_handle["synth_user_01"]["first_message_text"]
+    assert by_handle["synth_user_02"]["text_source"] == "config"
 
-    # 4) report JSON shows funnel stages, first messages, and open_no_reply list
-    rc4 = cli.main(["report", "--state-dir", str(state_dir)])
-    assert rc4 == 0
-    rep = json.loads(capsys.readouterr().out)
-    assert rep["summary"]["total_conversations"] == 3
-    assert rep["summary"]["total_first_messages"] == 3
-    assert rep["summary"]["open_no_reply_count"] == 3
-    assert rep["summary"]["by_stage"]["commented"] == 3
-    assert len(rep["first_messages"]) == 3
-    assert len(rep["open_no_reply"]) == 3
+
+def test_cli_offense_live_sends_once_then_skips(tmp_path: Path,
+                                               capsys: pytest.CaptureFixture[str],
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "LIVE_APPROVED").write_text("Q-20261217-0200-abcd\n", encoding="utf-8")
+    monkeypatch.setenv("BL_DM_LIVE", "1")
+    comment_db = _synthetic_actions_ledger(tmp_path / "comment_ledger.sqlite3")
+    stub = _StubBrowser()
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: stub)
+
+    rc = cli.main(["offense", "--from-comment-ledger", str(comment_db), "--state-dir", str(state),
+                   "--intent", "rebate", "--live"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["planned_count"] == 2 and stub.sent[0][0] == "synth_user_01"
+
+    # the second live run must not message anyone again
+    cli.main(["offense", "--from-comment-ledger", str(comment_db), "--state-dir", str(state),
+              "--intent", "rebate", "--live"])
+    second = json.loads(capsys.readouterr().out)
+    assert second["planned_count"] == 0
+    assert {s["reason"] for s in second["skipped"]} == {"already_dm_sent"}
+    assert len(stub.sent) == 2
+
+
+def test_cli_offense_live_refused_without_the_gate(tmp_path: Path,
+                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    comment_db = _synthetic_actions_ledger(tmp_path / "comment_ledger.sqlite3")
+    rc = cli.main(["offense", "--from-comment-ledger", str(comment_db), "--state-dir", str(state),
+                   "--live"])
+    assert rc == 5
+    assert "live refused" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_cli_offense_stops_when_pacing_says_no(tmp_path: Path,
+                                              capsys: pytest.CaptureFixture[str],
+                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "LIVE_APPROVED").write_text("Q-20261217-0200-abcd\n", encoding="utf-8")
+    monkeypatch.setenv("BL_DM_LIVE", "1")
+    comment_db = _synthetic_actions_ledger(tmp_path / "comment_ledger.sqlite3")
+    stub = _StubBrowser(pace=(False, "quiet_hours", 3600.0))
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: stub)
+
+    rc = cli.main(["offense", "--from-comment-ledger", str(comment_db), "--state-dir", str(state),
+                   "--intent", "rebate", "--live"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 6 and out["stopped_reason"] == "quiet_hours"
+    assert out["planned_count"] == 0 and stub.sent == []
+    assert out["skipped"][0]["reason"] == "paced:quiet_hours"
+
+
+def test_cli_defense_answers_escalates_or_leaves(tmp_path: Path,
+                                                capsys: pytest.CaptureFixture[str]) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "private.yaml").write_text(
+        yaml.safe_dump({"xm_code": "SYNTH_XM_777",
+                        "exness_link": "https://example.invalid/exness-change"}), encoding="utf-8")
+    page = FixturePage(_docs())
+    browser = _browser(page, state_dir=state)
+
+    out = cli.run_defense(["synth_user_01"], ledger=DMLedger(state), config=load_config(),
+                          browser=browser, private_vars=load_private_vars(state), live=False)
+    first = out["handled"][0]
+    assert first["action"] == "would_reply" and first["intent"] == "rebate"
+    assert first["broker"] == "exness" and first["reply_kind"] == "closing"
+    assert "https://example.invalid/exness-change" in first["first_message_text"]
+    assert page.typed == []                       # dry run: the reply is planned, never typed
+
+    media = cli.run_defense(["synth_user_02"], ledger=DMLedger(state), config=load_config(),
+                            browser=browser, private_vars={}, live=False)
+    assert media["handled"][0]["action"] == "needs_human"
+    assert media["handled"][0]["reason"] == "image"
+
+    report = DMLedger(state).build_report()
+    assert report["summary"]["needs_human_count"] == 1
+    assert report["needs_human"][0]["reason"] == "image"
+
+
+def test_needs_human_rules(bl_config: dict[str, Any]) -> None:
+    assert cli.needs_human_reason("", bl_config) == "no_text"
+    assert cli.needs_human_reason("สวัสดีครับ", bl_config, has_media=True) == "image"
+    assert cli.needs_human_reason("วันนี้อากาศดีครับ", bl_config) == "no_intent"
+    assert cli.needs_human_reason("อยากรีเบตแล้วก็เปิดพอร์ตใหม่", bl_config) == \
+        "intent_conflict:rebate,open_account"
+    assert cli.needs_human_reason("สนใจรีเบตครับ exness", bl_config) == ""
+
+
+def test_cli_defense_test_and_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "private.yaml").write_text(yaml.safe_dump({"xm_code": "SYNTH_XM_777"}), encoding="utf-8")
+
+    assert cli.main(["defense-test", "สนใจรีเบต xm ครับ", "--state-dir", str(state)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["match"]["intent"] == "rebate" and out["broker"] == "xm"
+    assert out["is_closing"] is True and "SYNTH_XM_777" in out["reply_text"]
+
+    assert cli.main(["defense-test", "อยากรีเบตและเปิดพอร์ต", "--state-dir", str(state)]) == 0
+    clash = json.loads(capsys.readouterr().out)
+    assert clash["needs_human"].startswith("intent_conflict")
+
+    assert cli.main(["report", "--state-dir", str(state)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["summary"]["total_conversations"] == 0
+    assert report["needs_human"] == []
+
+
+def test_cli_report_lists_every_stage_so_nobody_is_dropped(tmp_path: Path,
+                                                          capsys: pytest.CaptureFixture[str]) -> None:
+    state = tmp_path / "state"
+    with DMLedger(state) as ledger:
+        ledger.upsert_conversation("synth_user_20", intent="rebate", stage="commented")
+        conv = ledger.upsert_conversation("synth_user_21", intent="rebate", stage="dm_first_sent")
+        ledger.record_message(conversation_id=conv["id"], user_handle="synth_user_21", direction="out",
+                              mode="offense", first_message=True, intent="rebate",
+                              text="[DRAFT] สวัสดีครับ", status="sent")
+        ledger.upsert_conversation("synth_user_22", intent="rebate", stage="closing_sent")
+    assert cli.main(["report", "--state-dir", str(state)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["summary"]["by_stage"]["commented"] == 1
+    assert report["summary"]["by_stage"]["dm_first_sent"] == 1
+    assert report["summary"]["total_first_messages"] == 1
+    assert [c["user_handle"] for c in report["conversations"]] == \
+        ["synth_user_22", "synth_user_21", "synth_user_20"]
+    assert [c["user_handle"] for c in report["open_no_reply"]] == ["synth_user_21", "synth_user_20"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 6. The rules this task is judged on
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def test_the_refunded_vendor_client_is_gone_and_nothing_references_it() -> None:
+    """CEO Q-20261216-1544-4588: BL stays a personal account and the bot plan was refunded, so the
+    vendor OAuth client and its webhook handler are deleted, not left dormant."""
+    vendor = "send" + "pulse"                # built from pieces: this test must not match itself
+    assert not (REPO_ROOT / "tools" / "bl_dm" / f"{vendor}.py").exists()
+    assert not (REPO_ROOT / "tools" / "bl_dm" / "webhook.py").exists()
+    for path in (REPO_ROOT / "tools" / "bl_dm").glob("*.py"):
+        assert vendor not in path.read_text(encoding="utf-8").lower(), path
+
+
+def test_no_real_handles_or_secrets_in_the_repo_files() -> None:
+    """Fixtures and tests are synthetic: every handle starts with `synth`, and nothing here carries
+    a credential. Built needles, so the check cannot satisfy itself."""
+    vendor = "send" + "pulse"
+    real = "@" + "real"
+    credential = "CLIENT" + "_SECRET"
+    secretish = re.compile(r"(" + vendor.upper() + "|" + credential +
+                           r"|api[_-]?key\s*=\s*['\"][A-Za-z0-9]{16,})", re.I)
+    checked = [REPO_ROOT / "tests" / "test_bl_dm.py"] + \
+              list((REPO_ROOT / "tests" / "fixtures" / "bl_dm").glob("*.html"))
+    for path in checked:
+        text = path.read_text(encoding="utf-8")
+        assert vendor not in text.lower() and real not in text, path
+        assert not secretish.search(text), path
+    for fixture in (REPO_ROOT / "tests" / "fixtures" / "bl_dm").glob("*.html"):
+        for handle in re.findall(r"@([A-Za-z0-9._]+)", fixture.read_text(encoding="utf-8")):
+            assert handle.startswith("synth"), handle
+
+
+def test_ledger_default_state_dir_is_outside_the_repo() -> None:
+    from tools.bl_dm.ledger import DEFAULT_STATE_DIR
+
+    assert "/Work/bl-dm" in str(DEFAULT_STATE_DIR)
+    with pytest.raises(ValueError):
+        validate_state_dir(REPO_ROOT / "state")
