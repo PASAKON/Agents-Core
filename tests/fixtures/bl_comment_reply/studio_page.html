@@ -9,6 +9,11 @@
      replaced by the test: ok | renamed | legacy | silent | noisy | noeditor | nosend | prefilled | drift | slow |
      lostfirst | virtual.
 
+     Two more variants model what the CTO saw on 2026-12-16 (iteration 4), where clicking Reply changed nothing in his
+     tab: `covered` (a transparent element sits over every Reply cell, so a real mouse click lands on it and the
+     page's own handler never runs; firing the handler without the mouse still works) and `stale` (the first load of
+     the page is dead, its handlers do nothing, and a fresh load of the page is alive).
+
      Four more variants model what the REAL list did on 2026-12-16 (task-b6a79000 iter 3, contabo:9282): the list is
      VIRTUALISED, so opening the reply editor makes it re-render and a row's POSITION moves although the editor
      sits in the right row (`drift`: two rows leave the DOM when an editor opens); an editor may take a moment to
@@ -23,6 +28,8 @@
 <div id="list"></div>
 <script>
 const V = "__VARIANT__";
+const LOADS = (() => { try { const n = (+sessionStorage.getItem("loads") || 0) + 1; sessionStorage.setItem("loads", n); return n; } catch (_) { return 9; } })();
+const DEAD = V === "stale" && LOADS < 2;               // `stale`: the first load of this tab does not react to anything
 window.__clicked = []; window.__posted = []; window.__postedFor = []; window.__deleted = false;
 const rename = (n) => (V === "renamed" || V === "legacy") ? n.replace(/^components_/, "c2_").replace(/^VideoCover_/, "vc2_") : n;
 function el(tag, tt, attrs, text) {
@@ -96,6 +103,7 @@ function row(c) {
   let replyClicks = 0;
   const reply = click(add(el("div", "components_MessageCell_Container"), el("span", "components_MessageCell_TUXText", {}, "Reply")), "reply", () => {
     replyClicks += 1;
+    if (DEAD) return;
     if (V === "noeditor") return;                     // the click opens nothing at all (a stale trigger)
     if (V === "lostfirst" && replyClicks === 1) return;      // the first click is swallowed; the second one works
     if (editor) { editor.close(); editor = null; return; }   // REAL BEHAVIOUR: Reply is a TOGGLE
@@ -109,10 +117,15 @@ function row(c) {
     };
     if (V === "slow") setTimeout(open, 150); else open();   // a build whose editor renders a moment late
   });
+  let replyCell = reply;
+  if (V === "covered") {                              // a sibling that sits on top of the Reply cell and swallows real clicks
+    replyCell = add(el("div", null, {style: "position:relative;display:inline-block"}), reply,
+                    el("div", null, {style: "position:absolute;left:0;top:0;right:0;bottom:0;z-index:5;background:transparent"}));
+  }
   const del = click(add(el("div", "components_MessageCell_Container"), el("span", "components_MessageCell_TUXText", {}, "Delete")), "delete",
     () => { window.__deleted = true; });
   const actions = add(el("span", "components_MessageCell_TUXText"), add(el("div", "components_MessageCell_FlexRow"), heart,
-    add(el("div", "components_MessageCell_FlexRow"), el("div", "components_MessageCell_VerticalDivider"), reply,
+    add(el("div", "components_MessageCell_FlexRow"), el("div", "components_MessageCell_VerticalDivider"), replyCell,
         el("div", "components_MessageCell_VerticalDivider"), del)));
   if (c.replyCount > 0 && !c.hideReplies) {
     const more = click(add(el("div", "components_MessageCell_Container"),

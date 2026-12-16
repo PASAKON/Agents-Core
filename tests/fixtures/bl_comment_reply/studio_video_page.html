@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Studio per-video comment page (SYNTHETIC test fixture)</title>
+<style>#list{height:520px;overflow:auto;border:1px solid #ccc}.row{min-height:90px}</style></head>
+<body>
+<!-- A fake page with the SHAPE of the OLD-design TikTok Studio per-video comment page
+     (/tiktokstudio/comment/<item_id>): the data-tt hooks read from Studio's own front-end bundle on 2026-12-16
+     (task-b6a79000, iteration 4), NOT copied from any real page. What it models:
+       - a row is components_CommentListCells_Container holding components_CommentDetail_FlexRow; a reply thread,
+         when shown, is a SIBLING column after it (so a row's own block never contains a reply's controls);
+       - the author is a NAME in plain text inside a button (components_NameWithIcon_*), NOT a /@handle link;
+       - Reply is a TUX text button in the actions line (components_CommentActions_TUXTextButton, label "Reply");
+         it TOGGLES an editor for THAT comment only (several editors may be open at once, unlike the new design);
+       - the editor is components_CommentInputEditor_Container holding a PLAIN TEXTAREA; its send control
+         (components_CommentInputEditor_TUXButton) exists only while the box holds text;
+       - the page ALSO holds a post-level comment box (components_PostInfo_CommentInput) that is a comment on the
+         clip and must never be used for a reply.
+     Every name, text and id is made up by the test. __VARIANT__ is replaced by the test: ok | dead | nickname | slow.
+     The comments come from the server as __COMMENTS__. A send posts to /__test/publish, which the test records. -->
+<div data-tt="components_PostInfo_FlexColumn" id="postinfo">
+  <div data-tt="components_PostInfo_CommentInput">
+    <textarea id="postbox" placeholder="Add comment..."></textarea>
+    <button id="postsend" data-tt="components_PostInfo_TUXButton" class="TUXButton TUXButton--primary" type="button">Post</button>
+  </div>
+</div>
+<div id="list"></div>
+<script>
+const V = "__VARIANT__";
+const COMMENTS = __COMMENTS__;
+window.__clicked = []; window.__posted = []; window.__postedFor = []; window.__deleted = false;
+function el(tag, tt, attrs, text) {
+  const e = document.createElement(tag);
+  if (tt) e.setAttribute("data-tt", tt);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function add(parent, ...kids) { kids.forEach(k => parent.appendChild(k)); return parent; }
+document.getElementById("postsend").addEventListener("click", () => { window.__clicked.push("POSTBOX-SEND"); });
+document.getElementById("postbox").addEventListener("click", () => { window.__clicked.push("POSTBOX"); });
+
+function buildEditor(host, c) {
+  const root = el("div", "components_CommentInputEditor_Container");
+  const box = el("textarea", null, {placeholder: "Reply to comment"});
+  const input = add(el("div", "components_CommentInputEditor_CommentInput"), box);
+  const inputBox = add(el("div", "components_CommentInputEditor_CommentInputContainer"), input);
+  const rowc = add(el("div", "components_CommentInputEditor_CommentRowContainer"), inputBox);
+  add(root, rowc);
+  const send = el("button", "components_CommentInputEditor_TUXButton", {class: "TUXButton TUXButton--primary", type: "button"});
+  send.addEventListener("click", async () => {
+    window.__clicked.push("post"); window.__posted.push(box.value); window.__postedFor.push(c.commentId);
+    await fetch("/__test/publish?cid=" + encodeURIComponent(c.commentId) + "&text=" + encodeURIComponent(box.value));
+    root.remove();
+  });
+  box.addEventListener("input", () => {
+    if (box.value && !send.parentElement) rowc.appendChild(send);
+    if (!box.value && send.parentElement) send.remove();
+  });
+  host.appendChild(root);
+  return root;
+}
+
+function actions(c, host) {
+  const bar = el("div", "components_CommentActions_FlexRow");
+  add(bar, el("span", "components_CommentActions_TUXText", {}, "1h"));
+  const btn = (label, name, fn) => {
+    const b = el("button", "components_CommentActions_TUXTextButton", {type: "button"});
+    add(b, el("svg", "components_CommentActions_IconBubble"), el("span", null, {}, label));
+    b.addEventListener("click", () => { window.__clicked.push(name); if (fn) fn(); });
+    return b;
+  };
+  let editor = null;
+  const reply = btn("Reply", "reply", () => {
+    if (V === "dead") return;                               // a build whose Reply opens nothing
+    if (editor) { editor.remove(); editor = null; return; } // REAL BEHAVIOUR: a TOGGLE, for this comment only
+    const open = () => { editor = buildEditor(host, c); };
+    if (V === "slow") setTimeout(open, 150); else open();
+  });
+  add(bar, reply);
+  if (c.replyCount > 0) add(bar, btn("Show " + c.replyCount + " replies", "expand"));
+  add(bar, btn("3", "like"), btn("Delete", "delete", () => { window.__deleted = true; }));
+  return bar;
+}
+
+function row(c) {
+  const h = c.user.uniqueId;
+  const shown = V === "nickname" ? c.user.nickname : h;          // `nickname`: the page shows the display name
+  const container = el("div", "components_CommentListCells_Container", {class: "row"});
+  const detail = el("div", "components_CommentDetail_FlexRow");
+  add(detail, add(el("div", "components_CommentDetail_FlexItem"), el("img", "components_CommentDetail_Avatar", {alt: ""})));
+  const col = el("div", "components_CommentDetail_FlexColumn");
+  const info = el("div", "components_CommentDetail_FlexColumn_5");
+  const nameRow = add(el("div", "components_CommentDetail_FlexRow"),
+    add(el("div", "components_NameWithIcon_FlexRow"),
+      add(el("button", "components_NameWithIcon_Clickable", {type: "button"}),
+        el("span", "components_NameWithIcon_TUXText", {}, shown))));
+  const body = add(el("div", "components_CommentDetail_Container"),
+    add(el("span", "components_CommentDetail_TUXText"),
+      el("span", "components_TUXTextWithMention_TUXText", {}, c.text)));
+  add(info, nameRow, body);
+  add(col, info, actions(c, col));                               // the actions line, then the editor, sit in the row's own block
+  add(detail, col);
+  add(container, detail);
+  return container;
+}
+const list = document.getElementById("list");
+COMMENTS.forEach(c => list.appendChild(row(c)));
+</script></body></html>

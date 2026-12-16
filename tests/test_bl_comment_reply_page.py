@@ -23,6 +23,7 @@ from tools import bl_comment_reply as m                      # noqa: E402
 pw_api = pytest.importorskip("playwright.sync_api")
 FIX = Path(__file__).parent / "fixtures" / "bl_comment_reply"
 HTML = (FIX / "studio_page.html").read_text(encoding="utf-8")
+VIDEO_HTML = (FIX / "studio_video_page.html").read_text(encoding="utf-8")
 PAGE_URL = "https://www.tiktok.com/tiktokstudio/comment"
 API = "/tiktokstudio/api/web/commentsV2"
 CLIP72 = "โบรกสายมืด กินเงิน 2 ต่อ"
@@ -78,17 +79,30 @@ REPLIES = {
 class Server:
     """Answers the fake page's requests; records them; aborts everything else."""
 
-    def __init__(self, variant="ok", comments=None, replies=None):
+    def __init__(self, variant="ok", comments=None, replies=None, video="ok", video_up=True):
         self.variant, self.comments = variant, world() if comments is None else comments
         self.replies = REPLIES if replies is None else replies
+        self.video, self.video_up = video, video_up
         self.calls: list[str] = []
         self.aborted: list[str] = []
+        self.video_loads: list[str] = []                       # item ids whose per-video page was asked for
+        self.published: list[tuple[str, str]] = []             # (comment id, text) the video page's send control posted
 
     def __call__(self, route):
         url = route.request.url
         u = urlsplit(url)
         if u.scheme == "https" and u.netloc == "www.tiktok.com" and u.path == "/tiktokstudio/comment":
             route.fulfill(status=200, content_type="text/html", body=HTML.replace("__VARIANT__", self.variant))
+        elif u.netloc == "www.tiktok.com" and re.fullmatch(r"/tiktokstudio/comment/\d+", u.path) and self.video_up:
+            item = u.path.rsplit("/", 1)[1]
+            self.video_loads.append(item)
+            mine = [x for x in self.comments if x["item"]["itemId"] == item]
+            route.fulfill(status=200, content_type="text/html",
+                          body=VIDEO_HTML.replace("__VARIANT__", self.video).replace("__COMMENTS__", json.dumps(mine)))
+        elif u.netloc == "www.tiktok.com" and u.path == "/__test/publish":
+            q = parse_qs(u.query)
+            self.published.append((q["cid"][0], q["text"][0]))
+            route.fulfill(status=204, body="")
         elif u.netloc == "www.tiktok.com" and u.path == API:
             q = parse_qs(u.query)
             self.calls.append(u.query)
@@ -122,12 +136,12 @@ def browser():
 def make(browser):
     opened = []
 
-    def go(variant="ok", **kw):
+    def go(variant="ok", surface="auto", **kw):
         ctx = browser.new_context()
         srv = Server(variant, **kw)
         ctx.route("**/*", srv)
         page = ctx.new_page()
-        d = m.StudioDriver(page=page, pace=PACE)
+        d = m.StudioDriver(page=page, pace=PACE, reply_surface=surface)
         d.open_comments()
         opened.append((ctx, d))
         return d, srv, page
@@ -421,15 +435,20 @@ class TestTheEditorOpensWhateverTheListDoes:
         assert page.evaluate("window.__posted") == ["synthetic reply text"]
         assert page.evaluate("window.__deleted") is False
 
-    def test_an_editor_that_never_opens_gets_two_clicks_and_a_census_in_the_error(self, make):
-        d, _srv, page = make("noeditor")
+    def test_an_editor_that_never_opens_tries_every_mechanism_and_puts_the_census_first(self, make):
+        d, _srv, page = make("noeditor", surface="account")
         d.list_comments(max_pages=1, want=lambda c: False)
         with pytest.raises(m.StepFailed) as exc:
             d.post_reply("c03", "synthetic reply text")
         msg = str(exc.value)
-        assert page.evaluate("window.__clicked") == ["reply", "reply"]
-        assert msg.startswith("open the reply composer") and "after 2 Reply click(s)" in msg
+        assert msg.startswith("open the reply composer on the account surface: nothing matched SEL['composer']")
         assert "textareas on the page: 0" in msg and "row found: True" in msg
+        # the census and what each step did come BEFORE the long selector list (the ledger keeps the first 700 chars)
+        assert msg.index("attempts:") < msg.index("SEL['composer'] =", msg.index("attempts:"))
+        for mech in m.REPLY_MECHANISMS:
+            assert f"{mech}=nothing_happened" in msg
+        assert [e["mechanism"] for e in d.reply_trace] == list(m.REPLY_MECHANISMS)
+        assert page.evaluate("window.__posted") == []
 
     def test_an_editor_open_in_another_row_is_left_alone_and_our_own_is_opened(self, make):
         d, _srv, page = make("prefilled")                                  # c00's editor is open with a draft in it
@@ -521,9 +540,9 @@ class TestTheReplyActOnTheRealShape:
         d.list_comments(max_pages=1, want=lambda c: False)
         seen, real = [], d._click
 
-        def spy(loc, purpose):
+        def spy(loc, purpose, **kw):
             seen.append((purpose, page.locator(m.SEL["send_btn"][0]).count()))
-            return real(loc, purpose)
+            return real(loc, purpose, **kw)
 
         d._click = spy
         d.post_reply("c01", "synthetic reply text")
@@ -545,11 +564,10 @@ class TestTheReplyActOnTheRealShape:
         assert page.evaluate("window.__posted") == ["synthetic reply text"]  # the leftover draft was not posted
 
     def test_a_trigger_that_opens_no_editor_names_the_composer_step(self, make):
-        d, _srv, page = make("noeditor")
+        d, _srv, page = make("noeditor", surface="account")
         d.list_comments(max_pages=1, want=lambda c: False)
         with pytest.raises(m.StepFailed, match="open the reply composer"):
             d.post_reply("c01", "synthetic reply text")
-        assert page.evaluate("window.__clicked") == ["reply", "reply"]     # once, and once more; then it fails
         assert page.evaluate("window.__posted") == []                      # nothing was typed, nothing was sent
 
     def test_a_send_control_that_never_appears_names_the_send_step(self, make):
@@ -563,9 +581,259 @@ class TestTheReplyActOnTheRealShape:
     def test_no_step_of_the_reply_act_ever_reaches_a_bare_timeout_error(self, make):
         """What the CTO's run printed: `verify_failed TimeoutError`, with no word about which step was missing."""
         for variant in ("noeditor", "nosend"):
-            d, _srv, _page = make(variant)
+            d, _srv, _page = make(variant, surface="account")
             d.list_comments(max_pages=1, want=lambda c: False)
             with pytest.raises(m.StepFailed) as exc:
                 d.post_reply("c01", "synthetic reply text")
             assert isinstance(exc.value, RuntimeError) and "TimeoutError" not in str(exc.value)
             assert "SEL[" in str(exc.value)
+
+
+# ═════════════════════════════ CTO iteration 4: the Reply click that did nothing ═════════════════════════════
+def reply_clicks(page):
+    return [x for x in page.evaluate("window.__clicked") if x == "reply"]
+
+
+class TestTheLadderPastAReplyClickThatDoesNothing:
+    """On 2026-12-16 the CTO's own tab ignored every Reply click on /tiktokstudio/comment: no editor, an identical
+    page. The cause is not known, so the act does not bet on one click: real click, then the page's own handler
+    fired without the mouse (past a cover), then both again after a fresh load (a stale tab). It looks BEFORE
+    every step because Reply is a toggle, and it writes down what each step did."""
+
+    def test_a_cover_over_reply_is_passed_by_firing_the_handler_without_the_mouse(self, make):
+        d, _srv, page = make("covered", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c03", "synthetic reply text")
+        assert page.evaluate("window.__postedFor") == ["c03"]
+        assert page.evaluate("window.__clicked") == ["reply", "post"]       # the mouse click never reached the handler
+        click, dispatch = d.reply_trace
+        assert (click["mechanism"], dispatch["mechanism"]) == ("click", "dispatch")
+        assert click["result"].startswith("click_failed") and dispatch["result"] == "opened"
+        assert click["before"]["top_is_control"] is False                   # the evidence: something else was on top
+        assert click["before"]["top"] == "div"
+
+    def test_a_dead_first_load_is_passed_by_a_fresh_load(self, make):
+        d, _srv, page = make("stale", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c03", "synthetic reply text")
+        assert [e["mechanism"] for e in d.reply_trace] == ["click", "dispatch", "reload_click"]
+        assert [e["result"] for e in d.reply_trace] == ["nothing_happened", "nothing_happened", "opened"]
+        assert d.reply_trace[2]["reloaded"] is True
+        assert page.evaluate("window.__postedFor") == ["c03"] and page.evaluate("window.__posted") == ["synthetic reply text"]
+
+    def test_the_first_mechanism_that_works_ends_the_ladder(self, make):
+        d, _srv, page = make("ok", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c01", "synthetic reply text")
+        assert [e["mechanism"] for e in d.reply_trace] == ["click"] and len(reply_clicks(page)) == 1
+
+    def test_the_trace_names_what_the_page_looked_like_when_it_did_not_react(self, make):
+        d, _srv, _page = make("covered", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c03", "synthetic reply text")
+        # a failure message built from the same trace says it in words
+        text = d._trace_text()
+        assert "click=click_failed" in text and "covered by div" in text and "dispatch=opened" in text
+        for key in ("visible", "focus", "size", "top", "top_is_control", "react_onclick", "editors", "textareas"):
+            assert key in d.reply_trace[0]["before"], key
+
+    def test_the_pages_own_errors_are_kept_and_reported_with_the_step_that_saw_them(self, make):
+        d, _srv, page = make("noeditor", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        real = d._reply_state
+
+        def noisy(ctl):                                                     # a render that throws, right after our click
+            page.evaluate("setTimeout(() => { throw new Error('synthetic render failure'); }, 0)")
+            return real(ctl)
+
+        d._reply_state = noisy
+        with pytest.raises(m.StepFailed) as exc:
+            d.post_reply("c03", "synthetic reply text")
+        assert "page error" in str(exc.value) and any("synthetic render failure" in e for e in d._page_errors)
+
+    def test_an_open_editor_is_never_clicked_shut_by_a_later_mechanism(self, make):
+        """The toggle: if the editor shows up late, after the first wait, the next mechanism must not run."""
+        d, _srv, page = make("slow", surface="account")                    # the editor renders 150 ms after the click
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c03", "synthetic reply text")
+        assert page.evaluate("window.__clicked") == ["reply", "post"]
+        assert [e["mechanism"] for e in d.reply_trace] == ["click"]
+
+    def test_a_dispatch_is_vetoed_on_delete_exactly_like_a_click(self, make):
+        d, _srv, page = make("ok", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        delete = m.pick(page, "row").first.get_by_text("Delete", exact=True)
+        assert delete.count() == 1
+        with pytest.raises(m.NeverClick):
+            d._click(delete, "reply", how="dispatch")
+        assert page.evaluate("window.__deleted") is False and "delete" not in page.evaluate("window.__clicked")
+
+
+class TestTheVideoSurface:
+    """/tiktokstudio/comment/<item_id> is the OLD design: a row is CommentListCells_Container, the author is a name in
+    plain text (no /@handle link), Reply is a TUX text button, the editor is CommentInputEditor_Container. The fake
+    page (studio_video_page.html) has that shape; the data-tt names were read from Studio's own bundle."""
+
+    def test_the_video_page_opens_the_right_comments_editor_and_posts(self, make):
+        d, srv, page = make("noeditor", surface="video")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        c = d._known["c03"]
+        d.post_reply("c03", "synthetic reply text")
+        assert srv.video_loads == [c.item_id] and srv.published == [("c03", "synthetic reply text")]
+        assert page.evaluate("window.__clicked") == ["reply", "post"] and page.evaluate("window.__deleted") is False
+        assert urlsplit(page.url).path == f"/tiktokstudio/comment/{c.item_id}"
+        assert d._expected_url == page.url and d.page_changed_under_us() is False     # our own navigation, not someone's
+        assert page.locator("#postbox").input_value() == ""                           # the post-level box was never used
+
+    def test_the_post_level_comment_box_is_never_touched(self, make):
+        d, _srv, page = make("noeditor", surface="video")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c03", "synthetic reply text")
+        assert not [x for x in page.evaluate("window.__clicked") if x.startswith("POSTBOX")]
+        assert page.locator("#postbox").input_value() == ""
+
+    def test_the_old_designs_selectors_match_the_old_page_and_the_new_ones_do_not(self, make):
+        d, _srv, page = make("noeditor", surface="video")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d._goto_video(d._known["c03"])
+        rows = m.pick(page, "row")
+        assert rows.count() == 6 and "CommentListCells_Container" in m.SEL["row"][1]    # item 7002: c00 c03 c06 c09 c12 c15
+        assert page.locator(m.SEL["row"][0]).count() == 0                               # the new design's row: none here
+        own = m.StudioDriver._own(rows.first)
+        trig = m.StudioDriver._reply_trigger(d, own)
+        assert trig.count() == 1 and trig.first.inner_text().strip() == "Reply"
+        assert m.pick(own, "row_name").count() == 1 and m.pick(page, "row_profile_link").count() == 0
+
+    def test_a_row_is_known_by_its_displayed_name_and_text_when_the_page_has_no_link(self, make):
+        d, _srv, page = make("noeditor", surface="video")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        c = d._known["c03"]
+        d._goto_video(c)
+        got = d._dom_rows()
+        assert got[1] == {"handle": "", "name": "fan_03", "text": "synthetic comment 03"} and m._row_is(got[1], c)
+        assert not m._row_is(got[1], d._known["c06"]) and not m._row_is(got[2], c)
+
+    def test_the_display_name_stands_in_for_the_handle_when_that_is_what_the_page_shows(self, make):
+        d, srv, page = make("noeditor", surface="video", video="nickname")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        assert d._known["c03"].author_name == "FAN_03"
+        d.post_reply("c03", "synthetic reply text")
+        assert srv.published == [("c03", "synthetic reply text")]
+
+    def test_two_rows_that_fit_are_ambiguous_and_nothing_is_clicked(self, make):
+        twins = [v2("d1", "dup_user", "same words", item="7003"), v2("d2", "dup_user", "same words", item="7003")]
+        d, srv, page = make("noeditor", surface="video", comments=twins)
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed, match="row is not on the page"):
+            d.post_reply("d1", "synthetic reply text")
+        assert page.evaluate("window.__clicked") == [] and srv.published == []
+
+    def test_a_comment_with_no_item_id_never_leaves_the_account_page(self, make):
+        d, srv, page = make("noeditor", surface="video", comments=[v2("n1", "no_item", "synthetic words", item="")])
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed, match="no usable item id"):
+            d.post_reply("n1", "synthetic reply text")
+        assert urlsplit(page.url).path == "/tiktokstudio/comment" and srv.video_loads == []
+
+    def test_an_item_id_that_is_not_digits_is_never_put_in_a_url(self, make):
+        d, srv, page = make("noeditor", surface="video")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d._known["c03"].item_id = "../../login"
+        with pytest.raises(m.StepFailed, match="no usable item id"):
+            d.post_reply("c03", "synthetic reply text")
+        assert srv.video_loads == [] and urlsplit(page.url).path == "/tiktokstudio/comment"
+
+    def test_a_video_page_that_will_not_load_is_a_failed_step_not_a_crash(self, make):
+        d, _srv, page = make("noeditor", surface="video", video_up=False)
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed, match="would not load"):
+            d.post_reply("c03", "synthetic reply text")
+
+    def test_a_video_page_whose_reply_does_nothing_names_the_surface_and_every_step(self, make):
+        d, srv, _page = make("noeditor", surface="video", video="dead")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed) as exc:
+            d.post_reply("c03", "synthetic reply text")
+        msg = str(exc.value)
+        assert msg.startswith("open the reply composer on the video surface") and "attempts:" in msg
+        assert [e["mechanism"] for e in d.reply_trace] == list(m.REPLY_MECHANISMS)
+        assert srv.published == []
+
+
+class TestChoosingTheSurface:
+    def test_auto_falls_back_to_the_video_page_when_no_mechanism_opens_the_account_editor(self, make):
+        d, srv, page = make("noeditor", surface="auto")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c03", "synthetic reply text")
+        assert srv.published == [("c03", "synthetic reply text")]
+        assert d._surface_ok == "video" and d._surface_order() == ("video", "account")   # remembered for the next reply
+
+    def test_auto_stays_on_the_account_page_when_it_works(self, make):
+        d, srv, page = make("ok", surface="auto")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c01", "synthetic reply text")
+        assert srv.video_loads == [] and d._surface_ok == "account"
+        assert page.evaluate("window.__postedFor") == ["c01"]
+
+    def test_a_pinned_surface_is_the_only_one_tried(self, make):
+        d, srv, _page = make("noeditor", surface="account")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed):
+            d.post_reply("c03", "synthetic reply text")
+        assert srv.video_loads == []                                         # never left the account page
+
+    def test_when_both_surfaces_fail_one_error_names_both_and_nothing_was_typed(self, make):
+        d, srv, _page = make("noeditor", surface="auto", video="dead")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed) as exc:
+            d.post_reply("c03", "synthetic reply text")
+        msg = str(exc.value)
+        assert "on the account surface" in msg and "on the video surface" in msg and " || " in msg
+        assert srv.published == [] and d._surface_ok == ""
+
+    def test_an_unknown_surface_is_refused_at_construction(self):
+        with pytest.raises(ValueError):
+            m.StudioDriver(page=object(), reply_surface="inbox")
+
+    def test_a_reply_posted_on_the_video_page_leaves_the_driver_where_the_next_read_expects(self, make):
+        d, srv, page = make("noeditor", surface="video")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c03", "synthetic reply text")
+        assert d.page_changed_under_us() is False
+        d._back_to_comments()                                                # the engine's next step: back to the list
+        assert urlsplit(page.url).path == "/tiktokstudio/comment"
+
+
+class TestTheProbeNeverSends:
+    def comment(self, d):
+        return next(c for c in d._known.values() if not c.is_ours)
+
+    def test_the_default_probe_opens_both_surfaces_and_types_nothing(self, make):
+        d, srv, page = make("ok")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        seen, real = [], d._click
+        d._click = lambda loc, purpose, **kw: (seen.append(purpose), real(loc, purpose, **kw))[1]
+        reports = [d.probe_reply(self.comment(d), sf) for sf in ("account", "video")]
+        assert [r["opened"] for r in reports] == [True, True]
+        assert [r["typed"] for r in reports] == [False, False] and srv.published == []
+        assert set(seen) == {"reply"}                                        # no composer click, no send click
+        assert reports[0]["opened_by"] == "click" and reports[0]["trace"][0]["before"]["top_is_control"] is True
+        assert page.locator("textarea").count() == 0                         # a fresh load: no editor left behind
+
+    def test_with_live_the_probe_types_a_throwaway_line_looks_for_send_and_empties_the_box(self, make):
+        d, srv, page = make("ok")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        seen, real = [], d._click
+        d._click = lambda loc, purpose, **kw: (seen.append(purpose), real(loc, purpose, **kw))[1]
+        for sf in ("account", "video"):
+            r = d.probe_reply(self.comment(d), sf, type_text=True)
+            assert r["opened"] and r["typed"] is True and r["send_control_present"] is True and r["box_emptied"] is True
+        assert "send" not in seen and srv.published == []                    # the send control was only LOOKED for
+
+    def test_the_probe_reports_a_surface_that_did_not_open_and_why(self, make):
+        d, _srv, _page = make("noeditor", video="dead")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        a, v = (d.probe_reply(self.comment(d), sf) for sf in ("account", "video"))
+        assert not a["opened"] and not v["opened"]
+        assert "account surface" in a["error"] and "video surface" in v["error"]
+        assert [e["mechanism"] for e in a["trace"]] == list(m.REPLY_MECHANISMS)

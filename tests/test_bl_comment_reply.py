@@ -1564,7 +1564,7 @@ class TestTheSignedRequestIsNeverReplayed:
                     attrs.add(node.attr)
                 elif isinstance(node, ast.Constant) and isinstance(node.value, str):
                     words += [w for w in self.FORBIDDEN_WORDS if w in node.value]
-        words += [w for w in self.FORBIDDEN_WORDS if w in m._ROWS_JS]
+        words += [w for js in (m._ROWS_JS, m._OWNER_JS, m.StudioDriver._STATE_JS) for w in self.FORBIDDEN_WORDS if w in js]
         assert attrs & self.FORBIDDEN_ATTRS == set() and words == []
 
     def test_the_guard_notices_a_replay_if_one_is_written(self):
@@ -1659,15 +1659,16 @@ class TestSelectorTables:
         import ast
         import inspect
         import textwrap
-        for fn in (m.StudioDriver._open_reply_editor, m.StudioDriver._composer_of, m.StudioDriver._send_of):
+        for fn in (m.StudioDriver._reply_attempt, m.StudioDriver._composer_of, m.StudioDriver._send_of):
             src = textwrap.dedent(inspect.getsource(fn))
-            assert "self._own(row)" in src, fn.__name__
-        for fn in (m.StudioDriver.post_reply, m.StudioDriver._open_reply_editor, m.StudioDriver._composer_of,
+            assert "self._own(row)" in src or "self._own(" in src, fn.__name__
+        for fn in (m.StudioDriver.post_reply, m.StudioDriver._open_composer, m.StudioDriver._open_reply_editor,
+                   m.StudioDriver._reply_attempt, m.StudioDriver.probe_reply, m.StudioDriver._composer_of,
                    m.StudioDriver._send_of):
             src = textwrap.dedent(inspect.getsource(fn))
             assert 'pick(self.page, "composer")' not in src and 'pick(self.page, "send_btn")' not in src
             tree = ast.parse(src)
-            assert not [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "keyboard"], \
+            assert not [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr in ("keyboard", "press")], \
                 "nothing here presses Enter: TikTok posts on the send control only"
             assert not [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "nth"], \
                 f"{fn.__name__} must not resolve a row by position"
@@ -1676,7 +1677,7 @@ class TestSelectorTables:
         """Every handle the reply act uses (Reply, composer, send, heart) goes through _owns first."""
         import inspect
         import textwrap
-        for fn in (m.StudioDriver._open_reply_editor, m.StudioDriver._composer_of, m.StudioDriver._send_of,
+        for fn in (m.StudioDriver._reply_attempt, m.StudioDriver._composer_of, m.StudioDriver._send_of,
                    m.StudioDriver._heart):
             assert "self._owns(" in textwrap.dedent(inspect.getsource(fn)), fn.__name__
 
@@ -1798,3 +1799,171 @@ class TestTheReplyActNamesItsSteps:
         d = m.StudioDriver(page=object())
         with pytest.raises(m.StepFailed, match=f"the {purpose} control did not happen"):
             d._click(Dead(), purpose)
+
+
+# ═════════════════ CTO iteration 4: two surfaces, the click ladder, the probe (offline parts) ═════════════════
+class TestARowWithNoLinkIsKnownByItsName:
+    """The per-video page (old design) shows the author as a name in plain text, with no /@handle link."""
+
+    def test_a_name_that_is_the_handle_or_the_display_name_matches_and_nothing_else_does(self):
+        c = cm("c1", "fan_one", "synthetic words", author_name="FAN ONE")
+        row = lambda **k: {"handle": "", "name": "", "text": "synthetic words", **k}      # noqa: E731
+        assert m._row_is(row(name="fan_one"), c) and m._row_is(row(name="Fan One"), c)
+        assert m._row_is(row(name="FAN_ONE"), c)                                          # case-insensitive
+        assert not m._row_is(row(name="somebody_else"), c)
+        assert not m._row_is(row(name=""), c)                                              # no name at all: never a match
+        assert not m._row_is(row(name="fan_one", text="other words"), c)                  # the text must fit too
+
+    def test_a_link_handle_still_decides_when_there_is_one(self):
+        c = cm("c1", "fan_one", "synthetic words", author_name="somebody_else")
+        assert not m._row_is({"handle": "somebody_else", "name": "fan_one", "text": "synthetic words"}, c)
+        assert m._row_is({"handle": "fan_one", "name": "", "text": "synthetic words"}, c)
+
+    def test_a_display_name_is_read_from_the_page_response(self):
+        got = m.extract_comments({"comments": [{"commentId": "1", "text": "t", "user": {"uniqueId": "h", "nickname": "Nick"}}]})
+        assert got[0].author == "h" and got[0].author_name == "Nick"
+        assert m.extract_comments({"comments": [{"commentId": "2", "text": "t", "user": {"uniqueId": "h"}}]})[0].author_name == ""
+
+
+class TestTheOldDesignSelectorsAreFallbacksNotReplacements:
+    def test_the_new_design_is_still_tried_first_for_every_key_the_old_one_extends(self):
+        assert m.SEL["row"][0].startswith('div[data-tt="components_CommentCell_FlexColumn"]')
+        assert m.SEL["row_own"][0].endswith('components_MessageCell_FlexColumn"]')
+        assert m.SEL["reply_trigger"][0].startswith('div[data-tt="components_MessageCell_Container"]:text-is("Reply")')
+        assert m.SEL["editor"][0] == '[data-tt="components_CommentInputEditor_FlexRow"]'
+        assert m.SEL["composer"][0] == 'textarea[placeholder="Reply to comment"]'
+
+    def test_the_old_design_hooks_are_present_as_fallbacks(self):
+        assert any("components_CommentListCells_Container" in x for x in m.SEL["row"])
+        assert any("components_CommentDetail_FlexRow" in x for x in m.SEL["row_own"])
+        assert any("components_CommentActions_TUXTextButton" in x and "Reply" in x for x in m.SEL["reply_trigger"])
+        assert any("components_CommentInputEditor_Container" in x for x in m.SEL["editor"])
+        assert m.SEL["row_name"] == ('[data-tt="components_NameWithIcon_TUXText"]',)
+
+    def test_no_reply_selector_can_ever_match_the_delete_or_the_post_level_box(self):
+        for css in m.SEL["reply_trigger"]:
+            assert "Delete" not in css and "ลบ" not in css and "PostInfo" not in css
+        assert not [c for c in m.SEL["composer"] if "PostInfo" in c]
+
+    def test_a_failure_note_keeps_the_census_and_the_steps_in_the_ledger(self):
+        msg = "open the reply composer on the account surface: nothing matched SEL['composer'] (" + "x" * 500 + ") attempts: click=nothing_happened"
+        assert m.failure_note(m.StepFailed(msg)).endswith("click=nothing_happened")
+        assert len(m.failure_note(m.StepFailed("y" * 5000))) < 800
+
+
+class TestTheProbeCommand:
+    """`--probe-reply`: a diagnostic that REPLACES the run. Offline here, through a fake driver."""
+
+    COMMENTS = [m.Comment("c1", "user_a", "first synthetic words", item_id="7001"),
+                m.Comment("c2", "black_liquidity", "ours", is_ours=True, item_id="7001")]
+
+    class Drv:
+        made: list = []
+
+        def __init__(self, *a, **k):
+            self.kw, self.calls, self.opens = k, [], [True, False]
+            self.__class__.made.append(self)
+
+        def close(self): ...
+        def open_comments(self, *_): ...
+
+        def list_comments(self, want=None, *, max_pages=0, **_k):
+            self.list_args = (want, max_pages)
+            return list(TestTheProbeCommand.COMMENTS)
+
+        def probe_reply(self, c, surface, *, type_text=False):
+            self.calls.append((c.comment_id, surface, type_text))
+            ok = {"account": self.opens[0], "video": self.opens[1]}[surface]
+            return {"surface": surface, "comment_id": c.comment_id, "opened": ok, "typed": type_text and ok,
+                    "opened_by": "dispatch" if ok else None, "trace": [{"mechanism": "click", "result": "nothing_happened"}]}
+
+    def run(self, tmp_path, monkeypatch, *flags, opens=(True, False), live_gate=False):
+        self.Drv.made = []
+        monkeypatch.setattr(m, "StudioDriver", self.Drv)
+        monkeypatch.setattr(m, "run_live", lambda *a, **k: pytest.fail("a probe must never reach the live engine"))
+        monkeypatch.setattr(m, "classify", lambda *a, **k: pytest.fail("a probe must never classify"))
+        if live_gate:
+            monkeypatch.setenv("BL_COMMENT_REPLY_LIVE", "1")
+            (tmp_path / "LIVE_APPROVED").write_text("Q-20261216-1544-4588", encoding="utf-8")
+        else:
+            monkeypatch.delenv("BL_COMMENT_REPLY_LIVE", raising=False)
+        orig = self.Drv.__init__
+
+        def init(drv, *a, **k):
+            orig(drv, *a, **k)
+            drv.opens = list(opens)
+
+        monkeypatch.setattr(self.Drv, "__init__", init)
+        rc = m.main(["--probe-reply", *flags, "--no-home-lock", "--no-model", "--keywords", str(FIX / "keywords.md"),
+                     "--inbox-replies", str(FIX / "inbox-replies.md"), "--state-dir", str(tmp_path)])
+        return rc, self.Drv.made[0] if self.Drv.made else None
+
+    def test_without_live_it_types_nothing_and_needs_no_gate(self, tmp_path, monkeypatch, capsys):
+        rc, drv = self.run(tmp_path, monkeypatch)
+        out = capsys.readouterr().out
+        assert rc == m.EXIT_OK
+        assert drv.calls == [("c1", "account", False), ("c1", "video", False)]       # someone else's comment, both surfaces, no typing
+        assert "open only (typed nothing, sent nothing)" in out
+        assert "PROBE VERDICT: account: OPENED by dispatch; video: did NOT open" in out
+
+    def test_with_live_it_types_a_throwaway_line_and_still_needs_the_gate(self, tmp_path, monkeypatch, capsys):
+        rc, drv = self.run(tmp_path, monkeypatch, "--live", live_gate=True)
+        assert rc == m.EXIT_OK and drv.calls == [("c1", "account", True), ("c1", "video", True)]
+        assert "LIVE (typed a throw-away line, never sent)" in capsys.readouterr().out
+        rc, drv = self.run(tmp_path / "nogate", monkeypatch, "--live")                  # no env, no approval file
+        assert rc == m.EXIT_LIVE_REFUSED and drv is None
+
+    def test_the_report_names_no_text_and_no_handle(self, tmp_path, monkeypatch, capsys):
+        self.run(tmp_path, monkeypatch)
+        out = capsys.readouterr().out
+        assert "first synthetic words" not in out and "user_a" not in out and "black_liquidity" not in out
+        assert '"comment_id": "c1"' in out and '"item_id": "7001"' in out
+
+    def test_one_surface_can_be_asked_for_and_the_report_can_be_kept(self, tmp_path, monkeypatch, capsys):
+        out_file = tmp_path / "probe.json"
+        rc, drv = self.run(tmp_path, monkeypatch, "--probe-surface", "video", "--probe-out", str(out_file), opens=(False, True))
+        assert rc == m.EXIT_OK and drv.calls == [("c1", "video", False)]
+        assert json.loads(out_file.read_text(encoding="utf-8"))["surfaces"][0]["opened"] is True
+
+    def test_exit_code_is_an_error_when_no_surface_opened(self, tmp_path, monkeypatch, capsys):
+        rc, _drv = self.run(tmp_path, monkeypatch, opens=(False, False))
+        assert rc == m.EXIT_ERROR and "did NOT open" in capsys.readouterr().out
+
+    def test_it_reads_two_pages_at_most_and_opens_no_reply_thread(self, tmp_path, monkeypatch):
+        _rc, drv = self.run(tmp_path, monkeypatch)
+        want, pages = drv.list_args
+        assert pages <= 2 and want(self.COMMENTS[0]) is False
+
+    def test_there_is_nothing_to_probe_on_a_file(self, tmp_path, monkeypatch, capsys):
+        src = tmp_path / "c.json"
+        src.write_text((FIX / "comments.json").read_text(encoding="utf-8"), encoding="utf-8")
+        rc = m.main(["--probe-reply", "--from-json", str(src), "--no-model", "--keywords", str(FIX / "keywords.md"),
+                     "--inbox-replies", str(FIX / "inbox-replies.md"), "--state-dir", str(tmp_path / "st")])
+        assert rc == m.EXIT_ERROR and "PROBE REFUSED" in capsys.readouterr().err
+
+    def test_nothing_to_probe_on_is_an_error_not_a_pick_of_our_own_comment(self, tmp_path, monkeypatch, capsys):
+        ours = TestTheProbeCommand.COMMENTS[1]
+        monkeypatch.setattr(TestTheProbeCommand, "COMMENTS", [ours])
+        rc, drv = self.run(tmp_path, monkeypatch)
+        assert rc == m.EXIT_ERROR and drv.calls == []
+        assert "nothing to open an editor on" in capsys.readouterr().err
+
+    def test_the_reply_surface_flag_reaches_the_driver(self, tmp_path, monkeypatch):
+        _rc, drv = self.run(tmp_path, monkeypatch, "--reply-surface", "video")
+        assert drv.kw.get("reply_surface") == "video"
+        _rc, drv = self.run(tmp_path, monkeypatch)
+        assert drv.kw.get("reply_surface") == "auto"
+
+    def test_the_probe_clicks_the_reply_control_and_the_composer_and_never_send(self):
+        import ast
+        import inspect
+        import textwrap
+
+        def purposes(fn):
+            tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+            return {n.args[1].value for n in ast.walk(tree)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "_click"
+                    and len(n.args) > 1 and isinstance(n.args[1], ast.Constant)}
+        assert purposes(m.StudioDriver.probe_reply) == {"composer"}                   # the reply click is in _reply_attempt
+        assert "reply" in purposes(m.StudioDriver._reply_attempt)
+        assert "send" in purposes(m.StudioDriver.post_reply)                          # the guard can see a send when there is one

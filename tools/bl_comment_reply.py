@@ -368,6 +368,7 @@ class Comment:
     dm_thread: str = ""                # offline fixtures only: the DM thread state to use in a dry run
     item_id: str = ""                  # the clip (TikTok itemId) the comment sits under; "" when the source has none
     item_desc: str = ""                # that clip's caption as TikTok returns it
+    author_name: str = ""              # the display name (user.nickname): the old-design page shows it where it shows no link
 
     @property
     def creator_replied(self) -> bool:
@@ -388,6 +389,11 @@ def _handle_of(raw: dict) -> str:
         h = _first(h, ("unique_id", "uniqueId", "handle", "username"))
     return str(h or user.get("unique_id") or user.get("uniqueId") or user.get("handle")
                or user.get("username") or "").lstrip("@")
+
+
+def _nickname_of(raw: dict) -> str:
+    user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+    return str(user.get("nickname") or raw.get("nickname") or "")
 
 
 def _is_ours_raw(raw: dict, our_handles: frozenset[str]) -> bool:
@@ -428,6 +434,7 @@ def _comment_from_raw(raw: dict, our_handles: frozenset[str]) -> Comment:
         dm_thread=str(raw.get("dm_thread") or ""),
         item_id=str(item.get("itemId") or item.get("item_id") or raw.get("item_id") or ""),
         item_desc=str(item.get("desc") or raw.get("item_desc") or ""),
+        author_name=_nickname_of(raw),
     )
 
 
@@ -1329,7 +1336,7 @@ def recheck_after_crash(driver: Driver, row: dict) -> bool | None:
     return None
 
 
-def failure_note(exc: Exception, limit: int = 160) -> str:
+def failure_note(exc: Exception, limit: int = 700) -> str:
     """What a stopped step leaves in the ledger and the run log: its class AND its message. On 2026-12-16 the
     log held only `verify_failed TimeoutError`, which named neither the step nor the selector that was missing
     (CTO iter 2) — so the named StepFailed would have been invisible there too."""
@@ -1643,16 +1650,22 @@ def check_live_gate(state_dir: Path, env: dict | None = None) -> str | None:
 # prove the selectors are alive.
 _CELL = 'div[data-tt="components_CommentCell_FlexColumn"]'
 _MSG = 'div[data-tt="components_MessageCell_FlexRow"]'
+# the per-video page's comment row: the list cell that directly holds the comment's own detail block
+_VROW = 'div[data-tt="components_CommentListCells_Container"]:has(> div[data-tt="components_CommentDetail_FlexRow"])'
 SEL: dict[str, tuple[str, ...]] = {
     # a comment row: the CommentCell that directly holds the MessageCell (the empty nested CommentCells are not rows)
     "row": (f'{_CELL}:has(> div[data-tt="components_MessageCell_FlexColumn"])',
+            _VROW,                                            # the per-video page (old design), see "THE TWO SURFACES"
             "[data-e2e='comment-item']", "[class*='CommentItem']", "[class*='comment-item']"),
     # the row's OWN message column; an expanded reply thread is a sibling of it, so a "Reply" or a heart found
     # inside this scope can never belong to a reply underneath
-    "row_own": (':scope > div[data-tt="components_MessageCell_FlexColumn"]',),
+    "row_own": (':scope > div[data-tt="components_MessageCell_FlexColumn"]',
+                ':scope > div[data-tt="components_CommentDetail_FlexRow"]'),
     "row_author": ('a[data-tt="components_MessageCell_a"][href^="/@"]',
                    "[data-e2e='comment-username']", "[class*='UserName']", "[class*='username']"),
     "row_profile_link": ('a[data-tt="components_AnchorAvatar_a"][href^="/@"]', "a[href*='/@']"),
+    # the per-video page shows the name as plain text inside a button, NOT as a link: the row's first one is its author
+    "row_name": ('[data-tt="components_NameWithIcon_TUXText"]',),
     "row_text": ('span[data-tt="components_MessageCell_TruncateText"] > span[data-tt="components_TUXTextWithMention_TUXText"]',
                  'span[data-tt="components_TUXTextWithMention_TUXText"]',
                  "[data-e2e='comment-text']", "[class*='CommentText']", "[class*='comment-text']"),
@@ -1660,7 +1673,8 @@ SEL: dict[str, tuple[str, ...]] = {
     "row_like": (f'{_MSG} > button[data-tt="components_MessageCell_Clickable"]',
                  "[data-e2e='comment-like']", "[aria-label*='like' i]", "[aria-label*='ถูกใจ']"),
     # the Reply / Delete containers share one class: they are told apart by their TEXT, never by position
-    "row_action": ('div[data-tt="components_MessageCell_Container"]',),
+    "row_action": ('div[data-tt="components_MessageCell_Container"]',
+                   '[data-tt="components_CommentActions_TUXTextButton"]'),
     # the "..." menu beside the clip cover. Never clicked.
     "row_more": ('div[data-tt="components_MessageCell_Absolute"] > button[data-tt="components_MessageCell_Clickable"]',),
     "expand_replies": ("button:has-text('View replies')", "button:has-text('ดูการตอบกลับ')", "[data-e2e='view-more-replies']"),
@@ -1673,15 +1687,20 @@ SEL: dict[str, tuple[str, ...]] = {
     "reply_trigger": ('div[data-tt="components_MessageCell_Container"]:text-is("Reply")',
                       'div[data-tt="components_MessageCell_Container"]:text-is("ตอบกลับ")',
                       'div[data-tt="components_MessageCell_Container"]:has(> span[data-tt="components_MessageCell_TUXText"])'
-                      ':has-text("Reply")'),
+                      ':has-text("Reply")',
+                      # the per-video page: a TUX text button in the row's actions line (its label is the same word)
+                      '[data-tt="components_CommentActions_TUXTextButton"]:text-is("Reply")',
+                      '[data-tt="components_CommentActions_TUXTextButton"]:text-is("ตอบกลับ")'),
     # the editor wrapper the page mounts into the row, one per open thread
-    "editor": ('[data-tt="components_CommentInputEditor_FlexRow"]',),
+    "editor": ('[data-tt="components_CommentInputEditor_FlexRow"]',
+               '[data-tt="components_CommentInputEditor_Container"]'),
     # The composer is a PLAIN TEXTAREA with placeholder "Reply to comment", inside that wrapper. It is NOT a
     # contenteditable: while the editor is open the page holds exactly ONE textarea (a closed one holds none),
     # and the only other input is the SearchBar. The old guesses stay as the last fallbacks, not the first.
     "composer": ('textarea[placeholder="Reply to comment"]',
                  'textarea[placeholder="ตอบกลับความคิดเห็น"]',
                  '[data-tt="components_CommentInputEditor_FlexRow"] textarea',
+                 '[data-tt="components_CommentInputEditor_Container"] textarea',
                  "textarea", "[contenteditable='true']"),
     # THE SEND CONTROL ONLY EXISTS ONCE THE COMPOSER HAS TEXT. With an empty box the editor holds two icon
     # buttons (emoji, mention) and nothing else; typing adds a third, `components_CommentInputEditor_TUXButton`
@@ -1729,6 +1748,26 @@ _DELETE_RE = re.compile(r"delete|remove|ลบ", re.I)
 # scaled by the driver's `pace` in _until, so tests run them quickly.
 REPLY_OPEN_TIMEOUT_MS = 5000          # per Reply click; the act clicks at most twice (CTO iter 3)
 SEND_APPEAR_TIMEOUT_MS = 8000
+# --- THE TWO SURFACES (CTO iter 4, 2026-12-16) -------------------------------------------------------------
+# Studio draws comments in two builds, and the Reply act exists on both:
+#   "account": /tiktokstudio/comment, the NEW design (MessageCell_*). Reply is a div cell that TOGGLES one inline
+#              editor; the page keeps ONE open editor at a time.
+#   "video":   /tiktokstudio/comment/<item_id>, the OLD design (CommentListCells_* / CommentDetail_* /
+#              CommentActions_*). Reply is a TUX text button in the row's actions line; the editor is
+#              components_CommentInputEditor_Container, in the same row; its send control is the same
+#              components_CommentInputEditor_TUXButton. The page ALSO holds a post-level comment box
+#              (components_PostInfo_CommentInput): that one is a comment on the clip, not a reply, and is never used.
+# The CTO's own tab ignored every Reply click on "account" (iter 4). Why is not known, so the act tries the
+# surfaces in turn and the mechanisms in turn, looks BEFORE every step (Reply toggles), and writes down what each
+# step did (StudioDriver.reply_trace) so the next failure names its cause.
+REPLY_SURFACES = ("auto", "account", "video")
+REPLY_MECHANISMS = ("click", "dispatch", "reload_click", "reload_dispatch")
+REPLY_WAIT_MS = {"click": 5000, "dispatch": 3000, "reload_click": 5000, "reload_dispatch": 3000}
+REPLY_CLICK_TIMEOUT_MS = 8000          # a real click that cannot land (an overlay, a hidden cell) must not eat 30 s
+VIDEO_COMMENT_URL = "https://www.tiktok.com/tiktokstudio/comment/{item_id}"
+VIDEO_ROWS_TIMEOUT_MS = 9000
+_ITEM_ID_RE = re.compile(r"\d{1,25}")        # digits only: it goes into a URL path, so nothing else may
+PROBE_TEXT = "probe only, not sent"          # typed by --probe-reply --live, emptied at once, never sent
 FIND_ROW_SCROLL_STEPS = 14             # how far post_reply scrolls the list to bring an unrendered row into the DOM
 
 
@@ -1838,7 +1877,8 @@ _ROWS_JS = """(els, a) => els.map(e => {
   const link = q(a.profile) || q(a.author);
   const m = link && (link.getAttribute('href') || '').match(/\\/@([^/?#]+)/);
   const t = q(a.text);
-  return {handle: m ? m[1] : '', text: t ? t.innerText : ''};
+  const n = m ? null : q(a.name);        // the per-video page has no link: the author is a name in plain text
+  return {handle: m ? m[1] : '', name: n ? n.innerText.trim().replace(/^@/, '') : '', text: t ? t.innerText : ''};
 })"""
 
 
@@ -1852,15 +1892,24 @@ _OWNER_JS = """(e, a) => {
   const link = q(a.profile) || q(a.author);
   const m = link && (link.getAttribute('href') || '').match(/\\/@([^/?#]+)/);
   const t = q(a.text);
-  return {handle: m ? m[1] : '', text: t ? t.innerText : ''};
+  const n = m ? null : q(a.name);
+  return {handle: m ? m[1] : '', name: n ? n.innerText.trim().replace(/^@/, '') : '', text: t ? t.innerText : ''};
 }"""
 
 
 def _row_is(r: dict, c: "Comment") -> bool:
-    """True when a DOM row ({handle, text}) is this comment: same @handle, and the same text (as the page shows it,
-    or the same after Thai spelling normalisation). The page has no comment id, so this IS the row's identity."""
-    if (r.get("handle") or "").casefold() != c.author.casefold():
-        return False
+    """True when a DOM row ({handle, name, text}) is this comment: same @handle, and the same text (as the page
+    shows it, or the same after Thai spelling normalisation). The page has no comment id, so this IS the row's
+    identity. A row with no readable @handle (the per-video page shows a name, not a link) is matched on that name
+    being the comment's handle or its display name; two rows that both fit are ambiguous and the caller refuses."""
+    handle = (r.get("handle") or "").casefold()
+    if handle:
+        if handle != c.author.casefold():
+            return False
+    else:
+        name = (r.get("name") or "").casefold()
+        if not name or name not in {x.casefold() for x in (c.author, c.author_name) if x}:
+            return False
     t = _squash(r.get("text") or "")
     want_norm = normalize_th(c.text)
     return t == _squash(c.text) or bool(want_norm and normalize_th(t) == want_norm)
@@ -1895,7 +1944,9 @@ class StudioDriver:
         return pages[0] if pages else ctx.new_page()
 
     def __init__(self, cdp_url: str = DEFAULT_CDP, *, our_handles: frozenset[str] = OUR_HANDLES,
-                 rng: random.Random | None = None, page: Any = None, pace: float = 1.0):
+                 rng: random.Random | None = None, page: Any = None, pace: float = 1.0, reply_surface: str = "auto"):
+        if reply_surface not in REPLY_SURFACES:
+            raise ValueError(f"reply_surface must be one of {REPLY_SURFACES}, not {reply_surface!r}")
         self._pw = None
         if page is None:
             from playwright.sync_api import sync_playwright
@@ -1915,11 +1966,18 @@ class StudioDriver:
         self._known: dict[str, Comment] = {}  # comment_id -> Comment from the last capture
         self._dm_names: str | None = None     # casefolded text of the conversation list, read once
         self._open_dm = ""                    # handle of the thread currently open in the page
+        self.reply_surface = reply_surface    # auto | account | video (REPLY_SURFACES)
+        self._surface_ok = ""                 # the surface the last reply opened on
+        self.reply_trace: list[dict] = []     # what the last open-the-editor act did, step by step
+        self._page_errors: list[str] = []     # the page's own uncaught errors and console errors, short (last 40)
+        self._page_error_n = 0                # how many there have been in all (the list above is trimmed)
 
     def close(self) -> None:
         try:
             if self._listening:
                 self.page.remove_listener("response", self._on_response)
+                self.page.remove_listener("pageerror", self._on_page_error)
+                self.page.remove_listener("console", self._on_console)
                 self._listening = False
         except Exception:
             pass
@@ -1939,8 +1997,10 @@ class StudioDriver:
             raise VerificationWall("captcha or verification wall shown")
 
     # ---- the one click -----------------------------------------------------------------------------
-    def _click(self, locator: Any, purpose: str) -> None:
-        """EVERY click the driver makes. The Delete veto runs first, for every purpose and every mode. A click
+    def _click(self, locator: Any, purpose: str, *, how: str = "click", timeout_ms: int | None = None) -> None:
+        """EVERY click the driver makes. The Delete veto runs first, for every purpose, every mode and both `how`s.
+        `how="dispatch"` fires the page's own click handler without a mouse (the DOM `click` event, bubbling): it
+        is the way past a cover that swallows real clicks, and it is vetoed exactly like a mouse click. A click
         that runs out of time is re-raised as StepFailed naming the purpose and the control, never as a bare
         Playwright TimeoutError that the run log can only print as a class name."""
         try:
@@ -1950,9 +2010,12 @@ class StudioDriver:
         label = control_label(locator)
         refuse_never_click(label, in_more_menu=in_menu)
         try:
-            locator.click()
+            if how == "dispatch":
+                locator.dispatch_event("click")
+            else:
+                locator.click(**({} if timeout_ms is None else {"timeout": timeout_ms}))
         except Exception as exc:
-            raise StepFailed(f"click on the {purpose} control did not happen "
+            raise StepFailed(f"{how} on the {purpose} control did not happen "
                              f"({type(exc).__name__}; the control reads {label!r})") from exc
 
     # ---- the reply act: one named step at a time ------------------------------------------------------
@@ -2007,7 +2070,8 @@ class StudioDriver:
             info = handle.evaluate(_OWNER_JS, {"row": ", ".join(SEL["row"]),
                                                "profile": ", ".join(SEL["row_profile_link"]),
                                                "author": ", ".join(SEL["row_author"]),
-                                               "text": ", ".join(SEL["row_text"])})
+                                               "text": ", ".join(SEL["row_text"]),
+                                               "name": ", ".join(SEL["row_name"])})
         except Exception:
             return False
         return bool(info) and _row_is(info, c)
@@ -2049,47 +2113,181 @@ class StudioDriver:
         try:
             row = self._row_for(c)
             in_row = self._own(row).locator("textarea").count() if row is not None else -1
-            return (f"textareas on the page: {self.page.locator('textarea').count()}, in this comment's row: {in_row}, "
-                    f"rows rendered: {pick(self.page, 'row').count()}, row found: {row is not None}")
+            return (f"url path {urlsplit(self.page.url).path}, textareas on the page: {self.page.locator('textarea').count()}, "
+                    f"in this comment's row: {in_row}, rows rendered: {pick(self.page, 'row').count()}, "
+                    f"row found: {row is not None}")
         except Exception as exc:
             return f"census unreadable ({type(exc).__name__})"
 
-    def _open_reply_editor(self, c: "Comment") -> Any:
-        """The reply composer of comment `c` (an element), opening the editor if it is not open yet. IDEMPOTENT:
-          1. the composer is already in this comment's row -> use it, click nothing (Reply is a TOGGLE, proved live
-             2026-12-16: clicking it again would close the editor);
-          2. otherwise click Reply once and wait up to REPLY_OPEN_TIMEOUT_MS for the composer;
-          3. still absent -> look once more, and only if it is STILL absent click Reply a second time and wait again;
-          4. still absent -> StepFailed, naming the step, the selectors and what the page held.
-        Every look re-finds the row by content, and the Reply control is proved to be this comment's before it is
+    # ---- what the page did when we asked it to open the editor: READ-ONLY evidence ------------------------------
+    _STATE_JS = """(e, a) => {
+      const r = e.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      const top = document.elementFromPoint(x, y);
+      const d = (n) => n ? n.tagName.toLowerCase() + (n.getAttribute('data-tt') ? '[' + n.getAttribute('data-tt') + ']' : '') : null;
+      let react = null;
+      for (const k of Object.keys(e)) if (k.indexOf('__reactProps') === 0) react = typeof (e[k] || {}).onClick === 'function';
+      return {visible: document.visibilityState, focus: document.hasFocus(), size: [Math.round(r.width), Math.round(r.height)],
+              top: d(top), top_is_control: !!top && (top === e || e.contains(top)), react_onclick: react,
+              editors: document.querySelectorAll(a.editor).length, textareas: document.querySelectorAll('textarea').length,
+              scroll_y: Math.round(window.scrollY)};
+    }"""
+
+    def _reply_state(self, ctl: Any) -> dict:
+        """The facts that tell a dead click from a covered one: tab visible and focused, the topmost element at the
+        control's centre, whether React put an onClick on it, how many editors and textareas exist. Never raises."""
+        try:
+            return ctl.evaluate(self._STATE_JS, {"editor": ", ".join(SEL["editor"])})
+        except Exception as exc:
+            return {"unreadable": type(exc).__name__}
+
+    def _trace_text(self) -> str:
+        parts = []
+        for e in self.reply_trace:
+            what = e.get("result", "?")
+            if e.get("page_errors"):
+                what += f", {e['page_errors']} page error(s)"
+            after = e.get("after") or {}
+            before = e.get("before") or {}
+            if before.get("top") and not before.get("top_is_control"):
+                what += f", covered by {before['top']}"
+            if before.get("visible") not in (None, "visible"):
+                what += f", tab {before['visible']}"
+            if "react_onclick" in before and before["react_onclick"] is not True:
+                what += ", no React onClick on the control"
+            if after.get("editors") is not None and after.get("editors") != before.get("editors"):
+                what += f", editors {before.get('editors')}->{after.get('editors')}"
+            parts.append(f"{e.get('mechanism')}={what}")
+        return "; ".join(parts) or "no attempt was made"
+
+    def _reply_trigger(self, own: Any):
+        """The Reply control inside a row's own column: the SEL cells told apart by TEXT, else any element whose
+        whole text is the Reply label. A locator; the caller counts it."""
+        trigger = pick(own, "reply_trigger")
+        return trigger if trigger.count() else own.get_by_text(_REPLY_LABEL_RE)
+
+    def _reload_surface(self, surface: str, c: "Comment") -> None:
+        """A fresh load of the page the act is on (our own navigation). The row is then found again by content."""
+        if surface == "video":
+            self._goto_video(c)
+        else:
+            self.open_comments(self._clip_title)
+            self._guard_page()
+
+    def _goto_video(self, c: "Comment") -> None:
+        if not _ITEM_ID_RE.fullmatch(c.item_id or ""):
+            raise StepFailed("open the reply composer on the video surface: this comment has no usable item id "
+                             "(the page's own response names none)")
+        try:
+            self.page.goto(VIDEO_COMMENT_URL.format(item_id=c.item_id), wait_until="domcontentloaded")
+        except Exception as exc:                        # a refused or timed-out load is a failed STEP, not a crash
+            raise StepFailed(f"open the reply composer on the video surface: the page would not load "
+                             f"({type(exc).__name__})") from exc
+        self._expected_url = self.page.url
+        self._wait(3500, 5200)
+        self._guard_page()
+        if not self._wait_dom_rows(VIDEO_ROWS_TIMEOUT_MS):
+            raise StepFailed(f"open the reply composer on the video surface: the page drew no comment rows "
+                             f"({self._census(c)}; SEL['row'] = {', '.join(SEL['row'])})")
+
+    def _reply_attempt(self, surface: str, c: "Comment", mech: str) -> Any:
+        """ONE try at opening the editor by ONE mechanism, then a bounded wait for the composer. Records what it did
+        in reply_trace. Returns the composer element, or None. A control that cannot be proved to be this comment's
+        is never clicked."""
+        entry: dict = {"mechanism": mech, "surface": surface}
+        self.reply_trace.append(entry)
+        errors_before = self._page_error_n
+        if mech.startswith("reload"):
+            self._reload_surface(surface, c)
+            self._wait_dom_rows(VIDEO_ROWS_TIMEOUT_MS)          # the list draws AFTER the page's own response
+            entry["reloaded"] = True
+        row = self._find_row(c)
+        if row is None:
+            entry["result"] = "row_not_on_page"
+            raise StepFailed(f"open the reply composer on the {surface} surface: the comment's row is not on the page "
+                             f"({self._census(c)}); attempts: {self._trace_text()}")
+        trigger = self._reply_trigger(self._own(row))
+        entry["reply_controls"] = trigger.count()
+        if trigger.count() != 1:
+            entry["result"] = f"{trigger.count()}_reply_controls"
+            raise StepFailed(f"open the reply composer on the {surface} surface: {trigger.count()} Reply controls in the "
+                             f"row's own column (SEL['reply_trigger'] = {', '.join(SEL['reply_trigger'])}); one is needed "
+                             f"({self._census(c)})")
+        ctl = self._element(trigger.first)
+        if ctl is None or not self._owns(ctl, c):
+            entry["result"] = "control_not_proved_this_rows"      # the list moved under us: look again, click nothing
+            return None
+        try:
+            ctl.scroll_into_view_if_needed(timeout=3000)       # what a click would do first; the facts below need it
+        except Exception:
+            pass
+        entry["before"] = self._reply_state(ctl)
+        try:
+            self._click(ctl, "reply", how="dispatch" if mech.endswith("dispatch") else "click",
+                        timeout_ms=int(REPLY_CLICK_TIMEOUT_MS * max(self.pace, 0.05)))
+        except StepFailed as exc:
+            entry["result"] = f"click_failed ({str(exc)[:120]})"
+            return None
+        box = self._until(lambda: self._composer_of(c), REPLY_WAIT_MS[mech])
+        entry["after"] = self._reply_state(ctl)
+        if self._page_error_n > errors_before:
+            entry["page_errors"] = self._page_error_n - errors_before
+            entry["last_page_error"] = (self._page_errors or [""])[-1][:120]
+        entry["result"] = "opened" if box is not None else "nothing_happened"
+        return box
+
+    def _open_reply_editor(self, c: "Comment", surface: str = "account") -> Any:
+        """The reply composer of comment `c` on `surface` (an element), opening the editor if it is not open yet.
+        IDEMPOTENT and TOGGLE-SAFE (Reply opens the editor and a second Reply closes it, proved live 2026-12-16):
+          1. LOOK first, before every step: the composer already in this comment's row is used, nothing is clicked;
+          2. otherwise ONE mechanism, then a bounded wait for the composer: a real click, then the page's own click
+             handler fired without the mouse (`dispatch`: it passes a cover that swallows real clicks), then the
+             same two after a fresh load of the page (a stale tab);
+          3. nothing opened it -> StepFailed, naming the surface, what the page held and what each step did.
+        Every look re-finds the row by content, and the control is proved to be this comment's before it is
         clicked, so a re-rendered list can neither hide the composer nor send the click to another row."""
-        clicks = 0
-        for _attempt in (1, 2):
-            box = self._composer_of(c)         # first thing, every time: an open editor is never clicked shut
+        self.reply_trace = []
+        try:
+            self.page.bring_to_front()          # the tab the act drives is the one a person would be looking at
+        except Exception:
+            pass
+        for mech in REPLY_MECHANISMS:
+            box = self._composer_of(c)
             if box is not None:
                 return box
-            row = self._find_row(c)
-            if row is None:
-                raise StepFailed(f"open the reply composer: the comment's row is not on the page "
-                                 f"({self._census(c)}); nothing was clicked after {clicks} click(s)")
-            own = self._own(row)
-            trigger = pick(own, "reply_trigger")
-            if not trigger.count():
-                trigger = own.get_by_text(_REPLY_LABEL_RE)
-            if trigger.count() != 1:
-                raise StepFailed(f"open the reply composer: {trigger.count()} Reply controls in the row's own column "
-                                 f"(SEL['reply_trigger'] = {', '.join(SEL['reply_trigger'])}); one is needed")
-            ctl = self._element(trigger.first)
-            if ctl is None or not self._owns(ctl, c):
-                continue                       # the row moved under us before the click: look again, click nothing
-            self._click(ctl, "reply")
-            clicks += 1
-            box = self._until(lambda: self._composer_of(c), REPLY_OPEN_TIMEOUT_MS)
+            box = self._reply_attempt(surface, c, mech)
             if box is not None:
                 return box
-        raise StepFailed(f"open the reply composer: nothing on the page matched SEL['composer'] "
-                         f"({', '.join(SEL['composer'])}) in this comment's row within {REPLY_OPEN_TIMEOUT_MS} ms "
-                         f"after {clicks} Reply click(s) ({self._census(c)})")
+        box = self._composer_of(c)              # one last look: an editor that rendered after the final wait
+        if box is not None:
+            return box
+        raise StepFailed(f"open the reply composer on the {surface} surface: nothing matched SEL['composer'] in this "
+                         f"comment's row ({self._census(c)}); attempts: {self._trace_text()}; "
+                         f"SEL['composer'] = {', '.join(SEL['composer'])}")
+
+    def _surface_order(self) -> tuple[str, ...]:
+        if self.reply_surface in ("account", "video"):
+            return (self.reply_surface,)
+        return ("video", "account") if self._surface_ok == "video" else ("account", "video")
+
+    def _open_composer(self, c: "Comment") -> Any:
+        """The composer of `c`, trying each surface in turn (SEL docs: THE TWO SURFACES). Nothing has been typed
+        when a surface fails, so moving to the next one is safe; the first one that works is remembered."""
+        failures: list[str] = []
+        for surface in self._surface_order():
+            try:
+                if surface == "video":
+                    self._goto_video(c)
+                    if self._find_row(c) is None:
+                        raise StepFailed(f"open the reply composer on the video surface: the comment's row is not on "
+                                         f"the page ({self._census(c)})")
+                box = self._open_reply_editor(c, surface)
+            except StepFailed as exc:
+                failures.append(str(exc))
+                continue
+            self._surface_ok = surface
+            return box
+        raise StepFailed(" || ".join(failures))
 
     def _send_of(self, c: "Comment") -> Any:
         """The send control of comment `c`'s editor as one element proved to be that row's, else None."""
@@ -2107,10 +2305,9 @@ class StudioDriver:
         self._back_to_comments()
         self._guard_page()
         c = self._known.get(comment_id)
-        row = self._find_row(c) if c else None
-        if row is None:
+        if c is None or (self._surface_order()[0] == "account" and self._find_row(c) is None):
             raise RuntimeError("refusing to reply: the comment's row is missing or ambiguous on the page")
-        box = self._open_reply_editor(c)
+        box = self._open_composer(c)
         if (self._typed_text(box) or "").strip():          # a half-typed draft would be posted with our text
             box.fill("")
         self._click(box, "composer")
@@ -2131,6 +2328,47 @@ class StudioDriver:
                              f"{SEND_APPEAR_TIMEOUT_MS} ms ({self._census(c)})")
         self._click(send, "send")
 
+    # ---- the live probe: which surface and which mechanism open the editor? (no send, ever) -----------------------
+    def probe_reply(self, c: "Comment", surface: str, *, type_text: bool = False) -> dict:
+        """Open the reply editor of `c` on `surface` the way post_reply does and report what happened, step by step.
+        Without `type_text` NOTHING is typed. With it, PROBE_TEXT is typed into the composer, the send control is
+        only LOOKED FOR (never clicked), and the box is emptied again. Either way the send control is never clicked,
+        Enter is never pressed, and the page is loaded afresh at the end so no editor is left open."""
+        out: dict = {"surface": surface, "comment_id": c.comment_id, "opened": False, "typed": False,
+                     "send_control_present": None, "box_emptied": None}
+        try:
+            if surface == "video":
+                self._goto_video(c)
+                if self._find_row(c) is None:
+                    raise StepFailed(f"the comment's row is not on the video page ({self._census(c)})")
+            else:
+                self._back_to_comments()
+                self._guard_page()
+                if self._find_row(c) is None:
+                    raise StepFailed(f"the comment's row is not on the account page ({self._census(c)})")
+            box = self._open_reply_editor(c, surface)
+            out["opened"] = True
+            out["opened_by"] = next((e["mechanism"] for e in self.reply_trace if e.get("result") == "opened"), "already_open")
+            if type_text:
+                self._click(box, "composer")
+                box.type(PROBE_TEXT, delay=pacing.keystroke_delay_ms(rng=self.rng))
+                out["typed"] = (self._typed_text(box) or "").strip() == PROBE_TEXT
+                out["send_control_present"] = self._until(lambda: self._send_of(c), SEND_APPEAR_TIMEOUT_MS) is not None
+                box.fill("")
+                out["box_emptied"] = (self._typed_text(box) or "").strip() == ""
+        except StepFailed as exc:
+            out["error"] = str(exc)
+        finally:
+            out["trace"] = self.reply_trace
+            out["page_errors_total"] = self._page_error_n
+            if self._page_errors:
+                out["last_page_error"] = self._page_errors[-1]
+            try:                                   # a fresh load drops any editor we opened; nothing was sent
+                self.open_comments(self._clip_title)
+            except Exception:
+                pass
+        return out
+
     def click_nav(self, locator: Any, *, expand: bool = False) -> None:
         """A read-path click. A normal navigation click must not name a write action; an
         `expand` click (open a reply thread) must start with view/show/see/ดู/แสดง. Delete is refused
@@ -2145,6 +2383,21 @@ class StudioDriver:
         self._click(locator, "expand" if expand else "nav")
 
     # ---- read: listen to the page's own responses -----------------------------------------------------
+    def _on_page_error(self, err: Any) -> None:
+        """Keep the page's own uncaught errors (a render that threw would explain an editor that never opens)."""
+        self._page_errors.append(_squash(f"pageerror: {err}")[:200])
+        self._page_error_n += 1
+        del self._page_errors[:-40]
+
+    def _on_console(self, msg: Any) -> None:
+        try:
+            if msg.type == "error":
+                self._page_errors.append(_squash(f"console.error: {msg.text}")[:200])
+                self._page_error_n += 1
+                del self._page_errors[:-40]
+        except Exception:
+            pass
+
     def _on_response(self, resp: Any) -> None:
         """Remember a response whose path is the comments API. No I/O here: parsing happens in _drain."""
         try:
@@ -2187,6 +2440,8 @@ class StudioDriver:
         self._responses.clear()
         if not self._listening:
             self.page.on("response", self._on_response)
+            self.page.on("pageerror", self._on_page_error)
+            self.page.on("console", self._on_console)
             self._listening = True
         self.page.goto(STUDIO_COMMENT_URL, wait_until="domcontentloaded")
         self._wait(3500, 5200)
@@ -2200,7 +2455,7 @@ class StudioDriver:
         if not rows.count():
             return []
         args = {"profile": ", ".join(SEL["row_profile_link"]), "author": ", ".join(SEL["row_author"]),
-                "text": ", ".join(SEL["row_text"])}
+                "text": ", ".join(SEL["row_text"]), "name": ", ".join(SEL["row_name"])}
         return rows.evaluate_all(_ROWS_JS, args)
 
     def _wait_dom_rows(self, timeout_ms: int) -> list[dict]:
@@ -2538,7 +2793,47 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dm-card-out", type=Path, help="write the 'enable first DMs' question card (JSON); never sends it")
     p.add_argument("--limit-card-out", type=Path, help="live: write the TikTok limit/warning card (JSON); never sends it")
     p.add_argument("--note", default="", help="a line placed under the table title")
+    p.add_argument("--reply-surface", choices=REPLY_SURFACES, default="auto",
+                   help="where --live opens the reply editor: account = /tiktokstudio/comment (the new design, in the "
+                        "row); video = /tiktokstudio/comment/<item_id> (the old design); auto = account first, then "
+                        "video, and remember which one worked")
+    p.add_argument("--probe-reply", action="store_true",
+                   help="DIAGNOSTIC, replaces the run: open one comment's reply editor on each surface and print what "
+                        "the page did, step by step. Types NOTHING and sends nothing. With --live it also types a "
+                        f"throw-away line ({PROBE_TEXT!r}), looks for the send control, and empties the box again; "
+                        "the send control is never clicked and Enter is never pressed")
+    p.add_argument("--probe-surface", choices=("account", "video", "both"), default="both",
+                   help="with --probe-reply: which surface to probe")
+    p.add_argument("--probe-out", type=Path, help="with --probe-reply: also write the JSON report here")
     return p
+
+
+def run_probe(driver: "StudioDriver | None", comments: list[Comment], *, live: bool, surface: str = "both",
+              out: Path | None = None) -> int:
+    """--probe-reply: ask the page, on each surface, to open ONE comment's reply editor and say what it did. Nothing is
+    classified, replied, liked or DM'd. Without `live` nothing is typed; with it a throw-away line is typed, the send
+    control is looked for (never clicked) and the box is emptied. The report names no comment text and no handle."""
+    if driver is None:
+        print("PROBE REFUSED: --probe-reply drives the browser; it has no --from-json form", file=sys.stderr)
+        return EXIT_ERROR
+    target = next((c for c in comments if not c.is_ours and not c.parent_id and c.item_id), None)
+    if target is None:
+        print("PROBE: no top-level comment of someone else, with an item id, was read: nothing to open an editor on",
+              file=sys.stderr)
+        return EXIT_ERROR
+    surfaces = ("account", "video") if surface == "both" else (surface,)
+    reports = [driver.probe_reply(target, sf, type_text=live) for sf in surfaces]
+    doc = {"mode": "LIVE (typed a throw-away line, never sent)" if live else "open only (typed nothing, sent nothing)",
+           "comment_id": target.comment_id, "item_id": target.item_id, "surfaces": reports}
+    text = json.dumps(doc, ensure_ascii=False, indent=2, default=str)
+    print(text)
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+    verdict = "; ".join(f"{r['surface']}: " + (f"OPENED by {r.get('opened_by')}" if r["opened"] else "did NOT open")
+                        for r in reports)
+    print(f"PROBE VERDICT: {verdict}")
+    return EXIT_OK if any(r["opened"] for r in reports) else EXIT_ERROR
 
 
 def dm_probe_for(driver: "StudioDriver | None", *, live: bool, live_dm: bool, comments: list[Comment],
@@ -2609,12 +2904,15 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.no_home_lock:
                     from tools import home_lock
                     stack.enter_context(home_lock.home_lock(
-                        args.lock_key, purpose="BL comment reply" if live else "BL comment read (dry-run)", wait_s=0))
-                driver = StudioDriver(args.cdp)
+                        args.lock_key, wait_s=0,
+                        purpose=("BL comment reply probe" if args.probe_reply else
+                                 "BL comment reply" if live else "BL comment read (dry-run)")))
+                driver = StudioDriver(args.cdp, reply_surface=args.reply_surface)
                 stack.callback(driver.close)
                 driver.open_comments(args.clip_title)
                 wanted = lambda c: bool(select_by_clip([c], item_ids=args.item_id, clip_title=args.clip_title))  # noqa: E731
-                comments = driver.list_comments(want=wanted, max_pages=args.max_pages)
+                comments = (driver.list_comments(want=lambda c: False, max_pages=min(args.max_pages, 2))   # a probe opens no thread
+                            if args.probe_reply else driver.list_comments(want=wanted, max_pages=args.max_pages))
                 source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'}; the page's own responses)"
             if not comments:
                 print("NO COMMENTS: the source held no comments at all. Nothing was classified.", file=sys.stderr)
@@ -2628,6 +2926,8 @@ def main(argv: list[str] | None = None) -> int:
                 return EXIT_ERROR
             if args.limit:
                 comments = comments[: args.limit]
+            if args.probe_reply:
+                return run_probe(driver, comments, live=live, surface=args.probe_surface, out=args.probe_out)
 
             ledger = Ledger(args.state_dir / "ledger.sqlite3")
             approved = frozenset(x.strip().lower() for x in args.approved_intents.split(",") if x.strip())
