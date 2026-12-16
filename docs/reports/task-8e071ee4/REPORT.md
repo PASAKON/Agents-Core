@@ -1,41 +1,109 @@
-# REPORT task-8e071ee4
+# task-8e071ee4 — BL DM bot (browser-only): offense first DM + defense inbox
 
-Order: `O-20261216-2222-1b9a` — Black Liquidity TikTok DM automation (SendPulse) for Defense & Offense modes plus EXNESS/XM closing funnel.
+Scope (CTO, CEO 17 Dec 01:20 TH + two letters + `CTO-FEEDBACK.md`), in the order given:
+
+1. **Reply Comment** — done elsewhere (`tools/bl_comment_reply.py`, task-b6a79000). Not touched here;
+   its ledger is read read-only and its intent idea is reused.
+2. **Direct Inbox by keyword (OFFENSE)** — one first DM per commenter the replier matched on a
+   keyword, through the BL Browser Home, with the first message text, `sent_at` and the source
+   comment in the ledger, paced 3/hour and 12/day, quiet 00-07 TH.
+3. **Inbox Message bot (DEFENSE)** — read incoming DMs, match intent (synonyms/typos), answer with
+   the DRAFT script, walk the funnel, fill `{xm_code}` / `{exness_link}` from `private.yaml` at send
+   time only.
+
+SendPulse is dropped (CEO Q-20261216-1544-4588: BL stays a personal account, the plan is refunded).
+Everything is browser-only over CDP `http://127.0.0.1:9282`. Dry run is the default; live needs
+`--live` **and** `BL_DM_LIVE=1` **and** `<state>/LIVE_APPROVED` holding a `Q-...` id.
 
 ## Files Changed
 
-- `docs/ops/bl-dm.md` — Verified SendPulse TikTok API & webhook §Facts (via web documentation search) with source URLs, exact field names/enums (`contact_id`, `message.type`, `message.text`, webhook `service`/`title`/`contact`/`info`), TikTok 48h/10-message window rules, plain verdict on Offense routes on SendPulse Standard ($12) including Thailand/APAC Comment-to-Message vs SendPulse status, funnel stages, private placeholder contract, live gate, and run instructions.
-- `config/bl-dm.yaml` — Intents (`rebate`, `open_account`, `signal_vip`, `other`) with Thai/English keywords, synonyms, common misspellings, thresholds, `[DRAFT]` placeholder Thai DM scripts (no customer names, no amounts, no real links/codes), broker keywords (`exness`, `xm`), and broker closing scripts using `{exness_link}` and `{xm_code}`.
-- `tools/bl_dm/__init__.py` — Package entrypoint.
-- `tools/bl_dm/__main__.py` — Enables `python -m tools.bl_dm <subcommand>`.
-- `tools/bl_dm/intent.py` — Thai/English text normalizer, Thai tone-mark/vowel-mark tolerant fuzzy matcher (`rapidfuzz` if installed else `difflib.SequenceMatcher` + sliding character windows for unspaced Thai), threshold gating (`"none"` below threshold), and broker hint detection (`exness`/`xm`).
-- `tools/bl_dm/ledger.py` — SQLite ledger at `--state-dir` (default `/opt/MoonieXHQ/Work/bl-dm/state`, rejects paths inside the repo), tables `conversations` and `messages`, monotonic funnel stages (`commented` → `dm_first_sent` → `replied` → `intent_matched` → `closing_sent` → `done`), idempotent unique partial index on offense first messages per `(user_handle, intent)`, TikTok 48h/10-msg window tracking, UTC ISO-8601 & Unix epoch timestamp normalization (`parse_utc_iso` / `format_utc_iso`), `<state-dir>/private.yaml` placeholder rendering, and JSON report builder.
-- `tools/bl_dm/sendpulse.py` — OAuth 2.0 `client_credentials` client (`SENDPULSE_CLIENT_ID` / `SENDPULSE_CLIENT_SECRET`, never logged/exposed), TikTok endpoints (`GET /bots`, `GET /contacts/get`, `GET /contacts/getByVariable`, `GET /contacts/getByTag`, `POST /contacts/send`), dry-run default, fail-closed dual live gate (`BL_DM_LIVE=1` AND `<state-dir>/LIVE_APPROVED` holding a valid `Q-` id).
-- `tools/bl_dm/webhook.py` — SendPulse webhook handler (`incoming_message`, `outgoing_message`, `failed_delivery`, lifecycle events; accepts single object or list payload; supports nested `info.message`, flat `info.text`/`info.timestamp`, and plain-string `info`) with defense scripted reply, closing-stage transition, and optional `127.0.0.1` HTTP server (`serve`).
-- `tools/bl_dm/cli.py` — CLI with `offense --from-comment-ledger <sqlite3>` (strictly read-only SQLite import), `defense-test "<text>"`, `report` (JSON), and `serve`.
-- `tests/test_bl_dm.py` — Comprehensive pytest suite (synthetic data only, zero live HTTP calls) covering intent matching (exact/synonym/typo/Thai tone marks/below-threshold), ledger idempotency & funnel stages, epoch/ISO timestamp parsing, `private.yaml` rendering, SendPulse dual live gate & OAuth/API client mocking, webhook multi-turn defense → closing flow + flat `info` payload, and CLI `offense` / `defense-test` / `report`.
+- `tools/bl_dm/browser.py` — **new.** The CDP driver replacing SendPulse: `read_inbox`,
+  `read_thread` (DOM text only), `send_dm(handle, text)`, `probe`, `split_message`, pacing, the live
+  gate, and one click veto for every click.
+- `tools/bl_dm/cli.py` — **rewritten** for the browser: `offense`, `defense`, `defense-test`,
+  `report`, `probe`; reads the comment replier's ledger read-only in both of its shapes.
+- `tools/bl_dm/ledger.py` — SendPulse columns dropped (`external_id`), `needs_human` state,
+  `rows_by_kind`/pacing counters, `sent_offense_handles`, report gains the `needs_human` list.
+- `tools/bl_dm/intent.py` — the fuzzy match now runs under an **edit budget** (ported from
+  `bl_comment_reply`): "ครับ" can no longer manufacture an intent; added `rank_intents` +
+  `specific_intents` so two intents at once is visible.
+- `tools/bl_dm/__init__.py` — module list and docstring updated.
+- `tools/bl_dm/sendpulse.py`, `tools/bl_dm/webhook.py` — **deleted** (`git rm`; content stays in
+  `c12cb6a4`). Nothing else referenced them.
+- `config/bl-dm.yaml` — `pacing` (3/hour, 12/day, 90 s gap, 00:00-07:00 TH), `browser`,
+  `catch_all_intent: other`; intents and the per-broker closing scripts kept as DRAFT placeholders.
+- `tests/test_bl_dm.py` — rewritten: 38 tests, plus a fake of the Playwright slice the driver uses.
+- `tests/fixtures/bl_dm/*.html` — **new** synthetic fixtures: inbox, profile, profile with DMs
+  closed, empty thread, text thread, media thread, thread that already holds a message.
+- `research/2026-12-16-tiktok-personal-dm-limits-and-comment-reply-api.md` — **new** (the sourced
+  facts; the wiki's `RESEARCH-INDEX.md` line still needs a C-level, a worker cannot write the wiki).
+- `docs/ops/bl-dm.md` — rewritten: §Facts (comment-API answer first), how to run, the two gates,
+  what each mode does, state layout, open gaps.
 
-## Validation Performed
+## Tests
 
-- Carried forward and audited all prior work from `origin/agent/agy-task-8e071ee4` (`08bb5f6e`), fixed two webhook edge cases (`info.timestamp` Unix epoch normalization and plain-string `info` fallback), added unit tests for both, and verified SendPulse TikTok API / webhook / 48h window / Comment-to-DM facts via web search.
-- Verified `git status` shows only expected files under `config/bl-dm.yaml`, `docs/ops/bl-dm.md`, `docs/reports/task-8e071ee4/REPORT.md`, `tools/bl_dm/`, and `tests/test_bl_dm.py`, with `tools/bl_comment_reply.py` untouched.
-- Per the **AGY Remote Worker Contract** ("For AGY, use file tools only; leave shell validation to the review process ... never sed, find, python or rm"), `python -m pytest tests/test_bl_dm.py` and CLI dry-run commands were **not** executed from this AGY shell; reviewer should run:
-  ```bash
-  /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py
-  ```
+- ran: `/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py`
+- passed: 38
+- failed: 0
+- skipped: 0
 
-## Limitations
+No network, no browser, no real data. Covered: live gate in every half-open state, refusal to type
+into a thread that already holds a message, the destructive-control veto (including a control whose
+`aria-label` hides `Delete` — that test found the hole), media → `needs_human`, intent conflict,
+whole-text matching, ≤300-char splitting (fuzzed at 200 random strings), pacing and quiet hours, dry
+runs not spending the one-shot, and two repo-hygiene rules (no vendor client, synthetic handles only).
 
-- **Shell test execution deferred:** This task was routed to an AGY worker whose remote contract disallows running `python` / `pytest` / `curl` / `git merge` in the shell. All Python modules and tests have been statically verified line-by-line; the reviewer or a shell-capable runner should execute `python -m pytest tests/test_bl_dm.py` and a dry-run CLI smoke test.
-- **Raw OpenAPI JSON probe:** SendPulse TikTok API fields and webhook schemas were verified via web search against SendPulse's official documentation and Knowledge Base rather than a raw HTTP fetch of the Swagger JSON. All field mappings are isolated in `tools/bl_dm/sendpulse.py` and `tools/bl_dm/webhook.py`.
-- **Branch base note:** Because `git fetch`/`git merge` are outside the AGY shell allow-list, all files from `origin/agent/agy-task-8e071ee4` (plus the webhook/docs fixes) were written cleanly onto this worktree based on `origin/main` (`40efe3a6`).
-- **Parallel task dependency:** `tools/bl_comment_reply.py` is in a separate task and not present on `main`; `read_comment_ledger` opens any comment SQLite ledger strictly read-only and maps common table/column names.
-- **Draft wording & private placeholders:** All Thai scripts in `config/bl-dm.yaml` are `[DRAFT]` placeholders awaiting CEO approval; `{xm_code}` and `{exness_link}` must be populated in `<state-dir>/private.yaml` before live use.
+## Issues / Blockers
 
-## Blockers
+- **The live comment ledger records no intent, and holds no `dm` rows yet.** A read-only dry run
+  against `/opt/MoonieXHQ/Work/bl-comment-live-2026-12-16/state/ledger.sqlite3` reports
+  `rows_by_kind {reply: 4, skip: 3}`, `planned_count 0`. `offense` targets exactly the rows the
+  replier approved for a DM (`kind='dm'`); those do not exist yet, so nothing would be sent. The CLI
+  says so in `note` instead of reporting a quiet zero, and `--intent <name>` covers the missing
+  intent column meanwhile. Task-b6a79000 adding an `intent` column (or `dm_reason` in `reason`)
+  closes this properly.
+- **Selectors are unverified live.** One read-only probe (no typing, no click, no send) against the
+  real home on 2026-12-17 connected and passed the login/captcha guard, and the conversation list
+  returned **0 rows** — so the inbox selectors are the first thing the CTO's live probe should settle.
+  I did not repeat it: I cannot take the home lock.
+- Nothing else blocks. No live send has happened; no live send is possible while `LIVE_APPROVED` and
+  `BL_DM_LIVE` are absent.
 
-- Shell test execution (`python -m pytest tests/test_bl_dm.py`) cannot run under the AGY file-only shell allow-list; requires reviewer or shell-capable runner validation.
+## Notes for Reviewer
+
+- **The one-shot rule is why a dry run writes nothing that can block a send.** `messages` rows from a
+  dry run are `status='dry_run'` and the unique index excludes them, so a dry run is repeatable and
+  the real send still gets its single attempt (a message request to a non-follower is one per person
+  for the life of the account — research file §3).
+- **What the change reaches.** `tools/bl_dm/*` is imported by nothing else (grepped); the only
+  cross-task reads are `tools/bl_comment_reply.py`'s ledger (read-only, SQL `mode=ro`) and
+  `tools/desktop_ops/pacing.py` (optional import, falls back to the same rule from config while
+  task-b6a79000 is unmerged). `config/bl-dm.yaml`, `docs/ops/bl-dm.md` and the new tests are new or
+  mine. `REPO_ROOT` guard: a state dir inside the repo is refused.
+- `git rm` was used for the two deleted modules; they are recoverable at `c12cb6a4` (same branch,
+  unmerged). Nothing else was deleted or moved.
+- The driver's veto now reads **all** of a control's labels (text, `aria-label`, `title`) rather than
+  the first — so a button that reads "Send" but is labelled "Delete" stops the run.
+- Pacing prefers `tools/desktop_ops/pacing.py` when it is present, so once task-b6a79000 merges there
+  is one pacing rule, not two.
+
+## Not checked / risk
+
+- **No live send and no live DM read of a real thread**: the browser paths that touch a real page are
+  covered only by the fixture fake, so a stale `SEL` selector or a real DOM that differs from the
+  fixture would show up as `unreadable`/`0 rows` on the CTO's probe, not here (the 0-row inbox read
+  above is exactly that risk, unresolved).
+- The `needs_human`/funnel behaviour is proven against the fixture threads and a synthetic ledger
+  only; a real inbox may present states (message requests, group DMs, blocked banners) that these
+  fixtures do not model, and those would land in the `needs_human` path rather than being answered.
 
 ## Skill learning
-
-- (none)
+- WRONG   [CTO_Knowledge_AGY | no owner] : nothing to report — no skill was followed that proved false.
+- MISSING [ALL_Rules_Secrets §values-in-files] : no skill says what to do when a *test* must prove
+  that a vendor name is gone, so the test's own needle matched itself; evidence: tests/test_bl_dm.py
+  (first run: `assert vendor not in text` failed on the test file itself) · fix: build such needles
+  from pieces and say why in the comment.
+- COSTLY  [no owner] : the fixture fake needed a descendant-combinator matcher because
+  `SEL['dm_composer']` uses `"a b"`; evidence: tests/test_bl_dm.py (AssertionError "does not support
+  this selector") · prevented by: a note in the skill on browser-driver tests — teach the fake the
+  selector shapes the driver actually uses, not single compounds.

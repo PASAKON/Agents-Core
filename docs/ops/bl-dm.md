@@ -1,179 +1,174 @@
-# Black Liquidity TikTok DM Automation (`tools/bl_dm`)
+# BL DM — direct messages after a comment (browser-only)
 
-Operational guide and API research for the Black Liquidity (BL) TikTok DM funnel powered by SendPulse (Standard $12 plan, account `login.sendpulse.com`).
+Task `task-8e071ee4`. Owner: CTO lane, project BLACK LIQUIDITY. Code: `tools/bl_dm/`
+(`intent.py`, `ledger.py`, `browser.py`, `cli.py`), config `config/bl-dm.yaml`, tests
+`tests/test_bl_dm.py` + `tests/fixtures/bl_dm/*.html` (synthetic), research
+`research/2026-12-16-tiktok-personal-dm-limits-and-comment-reply-api.md`.
 
-Companion to `tools/bl_comment_reply.py` (read-only consumer of its comment ledger; never edits it).
-
----
-
-## §Facts (Verified API & Platform Constraints)
-
-> Research date: 2026-12-16. Verified via web documentation queries against SendPulse TikTok Chatbot API docs, SendPulse Knowledge Base, and TikTok Business Messaging API docs. Note: Raw OpenAPI JSON fetch from `api.sendpulse.com/tiktok` over shell HTTP was not executed under the AGY file-only shell contract; first live dry-run/probe with credentials should verify exact response shapes against `tools/bl_dm/sendpulse.py`.
-
-### 1. SendPulse OAuth 2.0 Authentication
-
-- **Endpoint:** `POST https://api.sendpulse.com/oauth/access_token`
-- **Grant type:** `client_credentials`
-- **Request JSON fields:**
-  - `grant_type`: `"client_credentials"`
-  - `client_id`: string (from SendPulse Settings → API → Client credentials; env `SENDPULSE_CLIENT_ID`)
-  - `client_secret`: string (env `SENDPULSE_CLIENT_SECRET`, never logged)
-- **Response JSON fields:**
-  - `token_type`: `"Bearer"`
-  - `expires_in`: integer (seconds, typically `3600`)
-  - `access_token`: string (sent as header `Authorization: Bearer <access_token>`)
-- **Source:** https://sendpulse.com/integrations/api
-
-### 2. SendPulse TikTok Chatbot API (`https://api.sendpulse.com/tiktok`)
-
-- **Base URL:** `https://api.sendpulse.com/tiktok`
-- **Key endpoints:**
-  - `GET /bots` — list connected TikTok bots
-  - `GET /bots/statistics` — bot statistics
-  - `GET /contacts/get` — get contact info (`bot_id`, `contact_id`)
-  - `GET /contacts/getByTag` — list contacts by tag (`bot_id`, `tag`)
-  - `GET /contacts/getByVariable` — list contacts by custom variable (`bot_id`, `variable_name`, `variable_value`)
-  - `POST /contacts/send` — send a DM to an existing subscriber
-  - `POST /contacts/setTag` / `POST /contacts/deleteTag` — manage contact tags
-  - `POST /contacts/setVariable` / `POST /contacts/deleteVariable` — manage custom variables
-  - `POST /contacts/disable` / `POST /contacts/enable` / `POST /contacts/delete` — manage contact status
-- **`POST /contacts/send` request body fields:**
-  ```json
-  {
-    "contact_id": "<sendpulse_contact_id>",
-    "message": {
-      "type": "text",
-      "text": "<message body>"
-    }
-  }
-  ```
-  - `contact_id` (string, required): SendPulse internal subscriber ID (TikTok has **no** `sendByPhone` or `sendByUsername` endpoint).
-  - `message.type` (string, required): `"text"` (TikTok chatbots support text and standard emojis; rich media/buttons/checkout cards are restricted; plain-text URLs are allowed).
-  - `message.text` (string, required for `type: "text"`): message body.
-- **Sources:**
-  - https://sendpulse.com/integrations/api/chatbot/tiktok
-  - https://sendpulse.com/knowledge-base/chatbot/tiktok
-
-### 3. SendPulse Global Webhooks (Bot Settings → Webhooks)
-
-- **Delivery:** HTTPS `POST` with `Content-Type: application/json` (SendPulse may deliver either a single JSON event object or a JSON array of event objects).
-- **Top-level fields:**
-  - `service`: `"tiktok"` (channel enum: `"tiktok"`, `"instagram"`, `"telegram"`, `"whatsapp"`, `"messenger"`, `"viber"`)
-  - `title`: event enum:
-    - `"incoming_message"` — user sent a DM to the bot
-    - `"outgoing_message"` — bot or operator sent a DM to the user
-    - `"new_subscriber"` — user subscribed to the bot
-    - `"unsubscribe"` — user unsubscribed
-    - `"bot_block"` — user blocked the bot
-    - `"failed_delivery"` — message failed to deliver (includes platform error)
-  - `bot`: object (`id`, `name`)
-  - `contact`: object (`id`, `external_id`, `first_name`, `last_name`, `username`, `name`, `avatar`, `channels`, `variables`, `tags`)
-  - `info`: object (or string) containing event payload:
-    - Flat shape: `info.message_id`, `info.text`, `info.timestamp` (Unix epoch)
-    - Nested shape: `info.message.id`, `info.message.type`, `info.message.text`
-    - Failure shape: `info.error` / `info.error_description`
-    - `tools/bl_dm/webhook.py` accepts all three shapes and normalizes epoch or ISO timestamps to UTC ISO-8601.
-- **Source:** https://sendpulse.com/knowledge-base/chatbot/webhooks
-
-### 4. TikTok 48-Hour Messaging Window & Platform Rules
-
-- **User-must-message-first rule:** A TikTok Business Account cannot cold-initiate a DM thread via API; the user must send the first DM to open a conversation and create a SendPulse `contact_id`.
-- **48-hour window:** Once a user messages the Business Account, the bot may reply within **48 hours** of the user's last direct message. Every new user DM resets the 48-hour clock.
-- **10-message cap:** Within an active 48-hour window (for non-mutual followers), the bot may send at most **10 outbound messages** before the user must reply again (which resets both the 48h timer and the 10-message allowance).
-- **Window closure:** Once 48 hours pass OR 10 outbound messages are sent without a user reply, outbound API calls fail (`failed_delivery`) until the user sends a new DM.
-- **Regional availability:** TikTok Business Messaging API is blocked for accounts registered in the **US, UK, EU/EEA, and Switzerland** (Thailand accounts are supported).
-- **Sources:**
-  - https://sendpulse.com/knowledge-base/chatbot/tiktok
-  - https://developers.tiktok.com/doc/business-messaging-api-overview
-
-### 5. Offense Route Verdict (Can We DM a Commenter First on SendPulse Standard $12?)
-
-| Offense Route | Works on SendPulse Standard ($12)? | Why |
-|---|---|---|
-| **Cold API DM to arbitrary commenter** (`POST /tiktok/contacts/send` without prior DM) | **NO** | TikTok Business Messaging API enforces **user-must-message-first**. A public comment does not create a SendPulse `contact_id` or open a 48h window, and SendPulse has no `sendByUsername` endpoint. |
-| **Native SendPulse Comment-to-DM / Private Reply trigger on TikTok** | **NO** (as of Dec 2026) | Although TikTok has piloted a native Comment-to-Message feature in select APAC markets (Thailand, Vietnam, Indonesia) for whitelisted partners, SendPulse's TikTok integration currently lists comment triggers as upcoming/in development (unlike Instagram/Facebook). |
-| **Route A — Comment-to-DM Handoff** (public reply CTA → user DMs keyword → instant Defense bot script) | **YES** | `tools/bl_comment_reply.py` publicly replies to keyword-matched commenters inviting them to DM a short keyword. `tools/bl_dm/cli.py offense` logs every matched commenter in the DM ledger at stage `commented` (and queues the exact first-message script). The moment they DM in, `webhook.py` matches them, opens the 48h window, and replies immediately. |
-| **Route B — Direct API DM to existing subscribers with an active 48h window** | **YES** | Standard plan ($12) includes unlimited messages and full API access. If the commenter already exists as a SendPulse TikTok subscriber (`contact_id` resolved in our ledger or via `GET /contacts/getByVariable`) **and** their 48-hour window is active (`< 10` outbound messages sent), `POST /tiktok/contacts/send` delivers the offense first message directly. |
-
-**Operational consequence:** `tools/bl_dm/cli.py offense` handles both working routes transparently:
-- If the commenter has a known `sendpulse_contact_id` and an active 48h window → sends (or dry-runs) the offense first DM via `POST /contacts/send` and moves stage to `dm_first_sent`.
-- If the commenter has **no** `sendpulse_contact_id` or an expired/closed 48h window → does **not** call the API blindly; logs `status="blocked_no_48h_window"` (or `"dry_run_no_contact"` / `"dry_run_window_closed"` in dry-run) at stage `commented` so `report` surfaces them in `open_no_reply` for handoff tracking and nobody is dropped.
+**Nothing here sends unless `--live` AND `BL_DM_LIVE=1` AND `<state>/LIVE_APPROVED` holds a `Q-...` id.**
 
 ---
 
-## Funnel Stages
+## §Facts — what is actually possible (read this first)
 
-Every user in the SQLite ledger (`<state-dir>/bl_dm.sqlite3`) progresses monotonically through:
+### 1. Can a comment be answered by API? No. (CTO add-on, 2026-12-16 22:45 TH)
 
-1. `commented` — matched from `bl_comment_reply` ledger (or initial offense intake)
-2. `dm_first_sent` — first outbound DM sent (offense route)
-3. `replied` — user sent an incoming DM (48h window active)
-4. `intent_matched` — incoming DM matched a configured intent (`rebate`, `open_account`, `signal_vip`, `other`)
-5. `closing_sent` — broker-specific closing instructions sent:
-   - **EXNESS:** move account under our partner (partner/IB change) using `{exness_link}`
-   - **XM:** open an additional account with partner code `{xm_code}`
-6. `done` — user completed closing / marked done
+- **SendPulse has no comment endpoint at all.** Its published TikTok surface is DMs, contacts and
+  bots only — `/contacts/send`, `/contacts/get`, `/bots`, `/chats`, `/flows`, `/triggers`; the send
+  body is `{"contact_id": ..., "messages": [{"type": "text", "text": {...}, "reply_to":
+  {"message_id": ...}}]}` and `"text"` is the only supported `type`. The single mention of comments
+  is in the **trigger** schema (`media_ids`, `is_public_reply`, `replies`): SendPulse can *start a
+  flow* when someone replies publicly, and the flow can answer **only in DM**. So it cannot reply to
+  a comment, and it never could have fixed the broken Studio Reply button.
+  Source: `https://sendpulse.com/swagger/tiktok/?lang=en` (OpenAPI, fetched 2026-12-16).
+- **TikTok itself can reply to a comment — but not for a personal account.** Business Account API:
+  `POST /open_api/v1.3/business/comment/reply/create/`, scope *TikTok Accounts > Account Comment >
+  Manage Account Comment*, body `business_id`, `video_id`, `comment_id`, plus `text` or `image_uri`;
+  siblings `/business/comment/list/`, `/business/comment/reply/list/`, `/business/comment/create/`.
+  All need a **TikTok Business account** with an approved app. BL is **personal**
+  (CEO Q-20261216-1544-4588), so this route is closed.
+- **Therefore no `comments.py` was built**, and comment replies stay on the browser surface in
+  `tools/bl_comment_reply.py` (task-b6a79000) — which this task reads but never edits.
+
+### 2. SendPulse is out; DMs go through the Browser Home (CTO change, 23:00 TH)
+
+`tools/bl_dm/sendpulse.py` and `tools/bl_dm/webhook.py` are **deleted** (they live on in commit
+`c12cb6a4` if anyone needs the OAuth client back). `tools/bl_dm/browser.py` replaces them: Playwright
+over CDP at `http://127.0.0.1:9282`, the one already-signed-in BL home, **never a new login**.
+
+### 3. What TikTok allows a personal account to do (sourced)
+
+- **A first DM to a non-follower is a message request, and there is exactly ONE per person, ever.**
+  If they do not accept or reply — or they delete it — you can never message them again. This is why
+  the ledger's one-shot rule is a database constraint, and why the pacing is 3/hour and 12/day.
+- Friends (mutual follow) and accounts you follow reach the inbox directly; everyone else needs a
+  request. A request is refused when they blocked you or set DMs to "Don't receive".
+- **TikTok publishes no daily DM cap.** Community figures (10-20/day new, 40-60 established) are
+  secondhand and unverified — the caps here are ours, chosen to be slow.
+- The 48-hour / 10-message window belongs to TikTok's **Business** Messaging API and does not bind a
+  personal account's web DMs. The ledger still counts it as a safety rail only.
+- Detail, confidence and refresh date: `research/2026-12-16-tiktok-personal-dm-limits-and-comment-reply-api.md`.
 
 ---
 
-## Configuration & Private Placeholders
+## How to run
 
-- **Public config (in repo):** `config/bl-dm.yaml`
-  - Contains intents, Thai/English keywords, synonyms, common misspellings, thresholds, and **DRAFT** Thai placeholder scripts (`[DRAFT]`).
-  - Contains **no** customer names, **no** amounts, **no** real broker codes, and **no** real URLs.
-- **Private runtime values (outside repo, gitignored):** `<state-dir>/private.yaml`
-  - Default path: `/opt/MoonieXHQ/Work/bl-dm/state/private.yaml`
-  - Example schema:
-    ```yaml
-    xm_code: "YOUR_XM_PARTNER_CODE"
-    exness_link: "https://example.invalid/partner-change"
-    ```
-  - When `private.yaml` is absent (e.g. dry-run / tests), placeholders `{xm_code}` and `{exness_link}` remain unexpanded safely rather than crashing.
-
----
-
-## Live Safety Gate (Fail-Closed)
-
-Dry-run is **always** the default. Nothing is ever sent to SendPulse unless **all three** hold:
-
-1. Caller explicitly requests live mode (`--live` or `dry_run=False`).
-2. Environment variable `BL_DM_LIVE=1` is set.
-3. File `<state-dir>/LIVE_APPROVED` exists and contains a valid CEO question-card approval ID matching `^Q-[A-Za-z0-9][A-Za-z0-9_-]*$` (same gate pattern as `bl_comment_reply`).
-
-Credentials (`SENDPULSE_CLIENT_ID`, `SENDPULSE_CLIENT_SECRET`) are read from environment variables only (managed via Infisical) and are never logged or printed.
-
----
-
-## How to Run
-
-Default state directory: `/opt/MoonieXHQ/Work/bl-dm/state` (override with `--state-dir`).
-
-### 1. Test defense intent matching & script preview
 ```bash
-/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm defense-test "สนใจรีเบท exness ครับ"
+P=/opt/MoonieXHQ/Agents/Core/.venv/bin/python
+S=/opt/MoonieXHQ/Work/bl-dm/state            # ledger + private.yaml live here, never in the repo
+
+$P -m tools.bl_dm probe                      # ONE command, reads the inbox, sends nothing
+$P -m tools.bl_dm probe --handle <handle>    # ... and reads that one thread, still sends nothing
+$P -m tools.bl_dm defense-test "<text>"      # what would we answer, and why (offline, no browser)
+$P -m tools.bl_dm offense --from-comment-ledger <bl_comment_reply ledger.sqlite3>
+$P -m tools.bl_dm defense --handle <handle>  # plan an answer to one incoming thread
+$P -m tools.bl_dm defense --inbox --limit 10 # ... or every unread thread
+$P -m tools.bl_dm report                     # funnel by stage, first messages, needs_human list
 ```
 
-### 2. Offense dry-run from a comment ledger
-```bash
-/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm offense \
-  --from-comment-ledger /path/to/comment_ledger.sqlite3 \
-  --state-dir /opt/MoonieXHQ/Work/bl-dm/state
-```
+Add `--live` to `offense` / `defense` to actually send; without it nothing is typed and nothing is
+sent. `--state-dir` moves the ledger (default `/opt/MoonieXHQ/Work/bl-dm/state`; the code refuses a
+state dir inside the repo).
 
-### 3. Generate JSON report for AI analysis
-```bash
-/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm report \
-  --state-dir /opt/MoonieXHQ/Work/bl-dm/state
-```
+**`offense` also needs `--intent <name>` today.** The comment replier's live ledger (`actions`) does
+not record which intent a comment matched, so a `dm` row without an intent is reported as
+`intent_unknown` rather than guessed at. See §Open gaps.
 
-### 4. Run local webhook server (127.0.0.1 only)
-```bash
-/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm serve \
-  --host 127.0.0.1 --port 8765 \
-  --state-dir /opt/MoonieXHQ/Work/bl-dm/state
-```
+### The two gates on a live run
 
-### 5. Run unit tests
+| Gate | What it needs |
+|---|---|
+| Live | `--live` **and** `BL_DM_LIVE=1` **and** `<state>/LIVE_APPROVED` holding a `Q-...` id |
+| Pacing | ≤3 DMs/hour, ≤12/day, ≥90 s apart, nothing 00:00-07:00 TH (`config/bl-dm.yaml` → `pacing`) |
+
+Both are enforced inside `browser.send_dm`, so no caller can skip them. `tools/desktop_ops/pacing.py`
+is used when it is in the tree (task-b6a79000); until then `browser.check_pace` applies the same rule
+from `config/bl-dm.yaml`. Quiet hours are Thai time.
+
+---
+
+## What each mode does
+
+**OFFENSE** — one first DM per commenter the comment replier approved for a DM (`kind='dm'` rows).
+It reuses the replier's own draft text when the row stores one (the approved wording), else the
+intent's `offense_first_message` from the config. Every part is written to the ledger with the source
+comment id, the intent, the exact text and `sent_at`.
+
+**DEFENSE** — reads an incoming thread and either answers it or escalates it:
+
+| Situation | Action |
+|---|---|
+| Image / sticker / video bubble | `needs_human` reason `image` — nothing is replied |
+| No intent match at all | `needs_human` reason `no_intent` |
+| Two specific intents at once | `needs_human` reason `intent_conflict:<a>,<b>` |
+| One intent, no broker known | the intent's `defense_reply` |
+| One intent + a broker named | that broker's `closing_scripts` step, with `{xm_code}` / `{exness_link}` filled from `<state>/private.yaml` at send time |
+| Thread unreadable / DMs closed | `needs_human` — never a guess, never a retry loop |
+
+A long incoming message is matched on the **whole** text, and a long outgoing script is split into
+**≤300-char** messages, sent in order, 3-8 s apart, each part ledgered — the CEO's rules of
+2026-12-17 (`CTO-FEEDBACK.md`).
+
+**The funnel** (`ledger.conversations.stage`, monotonic — it never regresses):
+`commented → dm_first_sent → replied → intent_matched → closing_sent → done`. `report` prints every
+conversation with its stage, so nobody is dropped, plus the `needs_human` list with the reason.
+
+---
+
+## Files and state
+
+| Path | What |
+|---|---|
+| `tools/bl_dm/intent.py` | Thai/English matching: exact, synonyms, misspellings, Thai tone/vowel tolerance, edit-budget fuzzy match, broker detection |
+| `tools/bl_dm/ledger.py` | SQLite: `conversations`, `messages`; one-shot offense rule; funnel; `needs_human`; `private.yaml` placeholder rendering |
+| `tools/bl_dm/browser.py` | the CDP driver: `read_inbox`, `read_thread`, `send_dm`, `probe`, pacing, live gate, the one click veto |
+| `tools/bl_dm/cli.py` | `offense` / `defense` / `defense-test` / `report` / `probe` |
+| `/opt/MoonieXHQ/Work/bl-dm/state/bl_dm.sqlite3` | the ledger (never in git) |
+| `/opt/MoonieXHQ/Work/bl-dm/state/private.yaml` | `xm_code`, `exness_link` — filled in at send time only |
+| `/opt/MoonieXHQ/Work/bl-dm/state/LIVE_APPROVED` | the CEO's `Q-...` id for live runs |
+
+No customer name, handle, amount or code is in this repo. Scripts in `config/bl-dm.yaml` are marked
+`[DRAFT]` and the CEO approves the wording before any live run.
+
+### Browser selectors are the one unverified surface
+
+`SEL` in `browser.py` holds each selector as a tuple (newest first, `pick()` takes the first that
+matches), with TikTok's own `data-e2e` hooks first and class/aria fallbacks after. A selector that
+matches nothing is reported `unreadable` — never guessed past. `probe` is the command that tells you
+which one is stale; on 2026-12-17 a read-only probe against the live home connected fine (no login
+wall, no captcha) and the conversation list returned **0 rows**, so the inbox selectors are the first
+thing a live probe should settle (see §Open gaps).
+
+---
+
+## Open gaps (for the CTO)
+
+1. **The comment ledger records no intent.** `actions` has no intent column, and a sent reply's
+   `reason` is just `verified`, so `offense` cannot tell rebate from open-account by itself
+   (`intent_unknown`, or pass `--intent`). A one-column change in task-b6a79000 (`intent`, or
+   `dm_reason` in `reason`) closes this. Nothing sends without a resolved intent.
+2. **No `dm` rows in the live ledger yet**, so offense currently has nobody to message: its 7 rows are
+   `reply`×4 + `skip`×3. The replier writes a `dm` row only for a user it approved for a first DM.
+   Keyword hits it deliberately did NOT approve (its `skip` rows read `matched '...'`) are counted in
+   `keyword_matched_not_dmed` and left alone — DMing them is a policy decision, not mine: they were
+   skipped for reasons (argumentative, unsure, already answered), and the DM is one-shot.
+3. **The inbox/DM selectors need a live probe** — `probe` on 2026-12-17 read 0 conversation rows.
+4. `{xm_code}` and `{exness_link}` are not in `private.yaml` yet (only the file exists), so a closing
+   script renders with the braces still in it; the defence path says so in `report` rather than
+   inventing a code.
+
+---
+
+## Tests
+
 ```bash
 /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py
 ```
+
+38 tests, no network, no browser, no real data: the driver is exercised against
+`tests/fixtures/bl_dm/*.html` through a fake of the Playwright slice it uses (the fake records every
+`type()` and `click()`, so "nothing was typed" is an assertion, not a claim). They cover the live
+gate in every half-open state, the refusal to type into a thread that already holds a message, the
+destructive-control veto (including a control whose `aria-label` hides `Delete`), media →
+`needs_human`, intent conflicts, the ≤300-char split (fuzzed), pacing, and the dry run not spending
+the one-shot.
