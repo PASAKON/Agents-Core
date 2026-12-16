@@ -654,8 +654,14 @@ def main(argv: list[str] | None = None) -> int:
         # live run would need (browser.probe carries the gate's answer).
         browser = _build_browser(args, config, dry_run=True)
         try:
-            _print(browser.probe(args.handle))
-            return EXIT_OK
+            out = browser.probe(args.handle)
+            _print(out)
+            # A probe that could not read anything must not exit 0, or a caller reads "no error"
+            # as "the inbox is empty" (found by running it against a dead CDP port, 2026-12-17).
+            error = str(out.get("error") or "")
+            if not error:
+                return EXIT_OK
+            return EXIT_SIGNED_OUT if "SignedOut" in error else EXIT_ERROR
         except (SignedOut, VerificationWall) as exc:
             _print({"error": f"{type(exc).__name__}: {exc}"})
             return EXIT_SIGNED_OUT

@@ -666,6 +666,19 @@ def test_login_wall_is_refused_not_driven() -> None:
     assert page.typed == [] and page.clicks == []
 
 
+def test_probe_exits_non_zero_when_it_could_not_read(tmp_path: Path,
+                                                   capsys: pytest.CaptureFixture[str],
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """A probe that read nothing must not exit 0, or a caller cannot tell "signed out" from "empty
+    inbox". (Found by running the probe against a dead CDP port.)"""
+    page = FixturePage(_docs(), signed_out=True)
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(page, state_dir=tmp_path))
+    rc = cli.main(["probe", "--state-dir", str(tmp_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 4 and "SignedOut" in out["error"]
+    assert page.typed == [] and page.clicks == []
+
+
 def test_pace_caps_quiet_hours_and_gap(bl_config: dict[str, Any]) -> None:
     browser = _browser(FixturePage(_docs()))
     night = datetime(2026, 12, 17, 2, 0, tzinfo=TH_TZ)

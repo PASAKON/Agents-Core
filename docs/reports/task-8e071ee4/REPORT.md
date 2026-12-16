@@ -63,7 +63,7 @@ Everything is browser-only over CDP `http://127.0.0.1:9282`. Dry run is the defa
 ## Tests
 
 - ran: `/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py`
-- passed: 38
+- passed: 39
 - failed: 0
 - skipped: 0
 
@@ -71,7 +71,7 @@ No network, no browser, no real data. Covered: live gate in every half-open stat
 into a thread that already holds a message, the destructive-control veto (including a control whose
 `aria-label` hides `Delete` — that test found the hole), media → `needs_human`, intent conflict,
 whole-text matching, ≤300-char splitting (fuzzed at 200 random strings), pacing and quiet hours, dry
-runs not spending the one-shot, and two repo-hygiene rules (no vendor client, synthetic handles only).
+runs not spending the one-shot, a probe that read nothing exiting non-zero, and two repo-hygiene rules (no vendor client, synthetic handles only).
 
 ## Issues / Blockers
 

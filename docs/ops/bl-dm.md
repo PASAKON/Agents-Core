@@ -165,7 +165,7 @@ thing a live probe should settle (see §Open gaps).
 /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py
 ```
 
-38 tests, no network, no browser, no real data: the driver is exercised against
+39 tests, no network, no browser, no real data: the driver is exercised against
 `tests/fixtures/bl_dm/*.html` through a fake of the Playwright slice it uses (the fake records every
 `type()` and `click()`, so "nothing was typed" is an assertion, not a claim). They cover the live
 gate in every half-open state, the refusal to type into a thread that already holds a message, the
