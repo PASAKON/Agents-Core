@@ -2312,7 +2312,9 @@ class StudioDriver:
             box.fill("")
         self._click(box, "composer")
         try:
-            box.type(text, delay=pacing.keystroke_delay_ms(rng=self.rng))
+            # Thai combining marks are dropped by per-key typing into TikTok's composer
+            # (live11 2026-12-17: 'ยินดีให้ข้อมูลครับส่งข้อ...' lost spaces and 'inbox'); insert at once.
+            self.page.keyboard.insert_text(text)
         except Exception as exc:
             raise StepFailed(f"type into the reply composer ({type(exc).__name__}): the composer was found but "
                              f"the text would not go in") from exc
