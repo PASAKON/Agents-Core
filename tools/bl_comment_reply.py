@@ -1625,9 +1625,11 @@ def check_live_gate(state_dir: Path, env: dict | None = None) -> str | None:
 # 10. Browser Home driver (Playwright over CDP)
 # ═════════════════════════════════════════════════════════════════════════════════════════
 # Selectors are built from the real Studio DOM skeleton the CTO captured read-only on 2026-12-15 (the page
-# is a TUX build: every node carries a data-tt hook, and a row has NO comment id in the DOM). Each key is a
-# TUPLE, newest first: pick() takes the first selector that matches anything, so the old guesses survive only
-# as fallbacks. The comment DATA does not come from the DOM at all: it comes from the page's own response to
+# is a TUX build: every node carries a data-tt hook, and a row has NO comment id in the DOM) and, since
+# 2026-12-16, from a live probe of the reply act on contabo:9282 (task-b6a79000: the READ side from the
+# skeleton, the ACT side — trigger, composer, send — from the probe). Each key is a TUPLE, newest first:
+# pick() takes the first selector that matches anything, so the old guesses survive only as fallbacks. The
+# comment DATA does not come from the DOM at all: it comes from the page's own response to
 # GET /tiktokstudio/api/web/commentsV2 (see StudioDriver). The DOM is used to find a row, a control, and to
 # prove the selectors are alive.
 _CELL = 'div[data-tt="components_CommentCell_FlexColumn"]'
@@ -1653,8 +1655,33 @@ SEL: dict[str, tuple[str, ...]] = {
     # the "..." menu beside the clip cover. Never clicked.
     "row_more": ('div[data-tt="components_MessageCell_Absolute"] > button[data-tt="components_MessageCell_Clickable"]',),
     "expand_replies": ("button:has-text('View replies')", "button:has-text('ดูการตอบกลับ')", "[data-e2e='view-more-replies']"),
-    "composer": ("textarea", "[contenteditable='true']"),
-    "send_btn": ("button:has-text('Send')", "button:has-text('Post')", "button:has-text('ส่ง')", "button:has-text('โพสต์')"),
+    # --- the REPLY act: REPROVED ON THE LIVE PAGE 2026-12-16 (task-b6a79000, contabo:9282, own tab) -------------
+    # The row's own message column holds three `components_MessageCell_Container` cells, all cursor:pointer:
+    # the author, Reply and Delete. They are told apart by their TEXT, never by position (Delete is a veto).
+    # Clicking Reply opens an INLINE editor inside that same row; clicking it AGAIN closes it — a TOGGLE. Two
+    # clicks in a row therefore leave the page looking untouched, which is exactly what the earlier probe
+    # mistook for "clicking Reply changes nothing". So: never click Reply when the editor is already open.
+    "reply_trigger": ('div[data-tt="components_MessageCell_Container"]:text-is("Reply")',
+                      'div[data-tt="components_MessageCell_Container"]:text-is("ตอบกลับ")',
+                      'div[data-tt="components_MessageCell_Container"]:has(> span[data-tt="components_MessageCell_TUXText"])'
+                      ':has-text("Reply")'),
+    # the editor wrapper the page mounts into the row, one per open thread
+    "editor": ('[data-tt="components_CommentInputEditor_FlexRow"]',),
+    # The composer is a PLAIN TEXTAREA with placeholder "Reply to comment", inside that wrapper. It is NOT a
+    # contenteditable: while the editor is open the page holds exactly ONE textarea (a closed one holds none),
+    # and the only other input is the SearchBar. The old guesses stay as the last fallbacks, not the first.
+    "composer": ('textarea[placeholder="Reply to comment"]',
+                 'textarea[placeholder="ตอบกลับความคิดเห็น"]',
+                 '[data-tt="components_CommentInputEditor_FlexRow"] textarea',
+                 "textarea", "[contenteditable='true']"),
+    # THE SEND CONTROL ONLY EXISTS ONCE THE COMPOSER HAS TEXT. With an empty box the editor holds two icon
+    # buttons (emoji, mention) and nothing else; typing adds a third, `components_CommentInputEditor_TUXButton`
+    # (TUXButton--primary). It carries NO text and NO aria-label, so every text-based guess (Send / Post / ส่ง /
+    # โพสต์) matches nothing — which is what timed the first live attempt out with a bare TimeoutError. The
+    # text-based candidates stay only as fallbacks for an older build; a bare "any button" is never one of them.
+    "send_btn": ('button[data-tt="components_CommentInputEditor_TUXButton"]',
+                 '[data-tt="components_CommentInputEditor_FlexRow"] button.TUXButton--primary',
+                 "button:has-text('Send')", "button:has-text('Post')", "button:has-text('ส่ง')", "button:has-text('โพสต์')"),
     # --- first DM (all UNVERIFIED; the dry run only reads dm_conv_row) ---
     "dm_conv_row": ("[data-e2e='chat-list-item']", "[class*='ConversationItem']", "[class*='conversation-item']"),
     "profile_message_btn": ("[data-e2e='message-button']", "button:has-text('Message')", "button:has-text('ข้อความ')"),
@@ -1688,10 +1715,23 @@ _NAV_CLICK_FORBIDDEN = re.compile(r"reply|like|send|post|delete|pin|hide|ตอ�
 # StudioDriver._click, the only place the driver clicks, on every purpose; and run_live stops the whole run if
 # any driver call raises NeverClick. The Driver protocol has no delete method, and a test keeps it so.
 _DELETE_RE = re.compile(r"delete|remove|ลบ", re.I)
+# The reply act waits for the page to render the editor after the Reply click, and for the send control to
+# appear after the text lands in the composer (it does not exist before that: see SEL["send_btn"]). Both are
+# scaled by the driver's `pace` in _wait_present, so tests run them quickly.
+REPLY_OPEN_TIMEOUT_MS = 12000
+SEND_APPEAR_TIMEOUT_MS = 8000
 
 
 class NeverClick(RuntimeError):
     """A control that must never be clicked (Delete, the more-menu). Not a retryable error: the run stops."""
+
+
+class StepFailed(RuntimeError):
+    """ONE STEP of a live action did not happen: the Reply click opened no editor, the composer never took the
+    text, the send control never appeared, or a click itself ran out of time. The message names the step and the
+    selectors it tried. A bare Playwright TimeoutError said none of that: on 2026-12-16 the first live reply
+    stopped at `verify_failed TimeoutError` and nothing on the row said which of the three steps was missing
+    (CTO iter 2). Not retryable: the run stops, and the ledger row stays unsure."""
 
 
 class SelectorsStale(RuntimeError):
@@ -1849,13 +1889,99 @@ class StudioDriver:
 
     # ---- the one click -----------------------------------------------------------------------------
     def _click(self, locator: Any, purpose: str) -> None:
-        """EVERY click the driver makes. The Delete veto runs first, for every purpose and every mode."""
+        """EVERY click the driver makes. The Delete veto runs first, for every purpose and every mode. A click
+        that runs out of time is re-raised as StepFailed naming the purpose and the control, never as a bare
+        Playwright TimeoutError that the run log can only print as a class name."""
         try:
             in_menu = bool(locator.evaluate("e => !!e.closest('[data-tt=\"components_MessageCell_Absolute\"]')"))
         except Exception:
             in_menu = False
-        refuse_never_click(control_label(locator), in_more_menu=in_menu)
-        locator.click()
+        label = control_label(locator)
+        refuse_never_click(label, in_more_menu=in_menu)
+        try:
+            locator.click()
+        except Exception as exc:
+            raise StepFailed(f"click on the {purpose} control did not happen "
+                             f"({type(exc).__name__}; the control reads {label!r})") from exc
+
+    # ---- the reply act: one named step at a time ------------------------------------------------------
+    @staticmethod
+    def _present(scope: Any, key: str):
+        """The locator of SEL[key] when something matches it right now, else None. No waiting."""
+        loc = pick(scope, key)
+        return loc if loc.count() else None
+
+    def _wait_present(self, scope: Any, key: str, timeout_ms: int, step: str):
+        """Wait for the first selector of SEL[key] that matches anything and return its locator. When nothing
+        appears, raise StepFailed naming the step, the key and every selector tried — never hand back an empty
+        locator to click (that is a bare TimeoutError 30 s later, with no word about what was missing)."""
+        waited, tick = 0, max(50, int(250 * self.pace))
+        limit = timeout_ms * max(self.pace, 0.05)
+        loc = pick(scope, key)
+        while not loc.count() and waited < limit:
+            self.page.wait_for_timeout(tick)
+            waited += tick
+            loc = pick(scope, key)
+        if not loc.count():
+            raise StepFailed(f"{step}: nothing on the page matched SEL['{key}'] "
+                             f"({', '.join(SEL[key])}) within {timeout_ms} ms")
+        return loc
+
+    @staticmethod
+    def _typed_text(loc: Any) -> str | None:
+        """What the composer holds now: input_value() for a textarea/input, inner_text() for a contenteditable.
+        None when neither reads, so the caller skips the check instead of guessing (fail closed elsewhere)."""
+        for read in (lambda: loc.input_value(), lambda: loc.inner_text()):
+            try:
+                return read()
+            except Exception:
+                continue
+        return None
+
+    def _open_reply_editor(self, own: Any) -> Any:
+        """The reply composer of this row, opening the editor if it is not open yet — and clicking the Reply
+        control EXACTLY ONCE, because it is a toggle (proved live 2026-12-16): an editor that is already open is
+        used as it is, and clicking Reply again would close it and leave the row looking untouched."""
+        box = self._present(own, "composer")
+        if box is not None:
+            return box
+        trigger = pick(own, "reply_trigger")
+        if not trigger.count():
+            trigger = own.get_by_text(_REPLY_LABEL_RE)
+        if trigger.count() != 1:
+            raise StepFailed(f"open the reply composer: {trigger.count()} Reply controls in the row's own column "
+                             f"(SEL['reply_trigger'] = {', '.join(SEL['reply_trigger'])}); one is needed")
+        self._click(trigger.first, "reply")
+        return self._wait_present(own, "composer", REPLY_OPEN_TIMEOUT_MS, "open the reply composer")
+
+    def post_reply(self, comment_id: str, text: str) -> None:
+        """Open the row's inline reply editor and post `text`. Every step fails with its own name and selectors
+        (StepFailed, a RuntimeError): the Reply trigger, the composer, the text landing in the box, the send
+        control. Nothing here presses Enter — TikTok posts on the send control only."""
+        self._back_to_comments()
+        self._guard_page()
+        c = self._known.get(comment_id)
+        row = self._row_for(c) if c else None
+        if row is None:
+            raise RuntimeError("refusing to reply: the comment's row is missing or ambiguous on the page")
+        own = self._own(row)
+        box = self._open_reply_editor(own).first
+        if (self._typed_text(box) or "").strip():          # a half-typed draft would be posted with our text
+            box.fill("")
+        self._click(box, "composer")
+        try:
+            box.type(text, delay=pacing.keystroke_delay_ms(rng=self.rng))
+        except Exception as exc:
+            raise StepFailed(f"type into the reply composer ({type(exc).__name__}): the composer was found but "
+                             f"the text would not go in") from exc
+        self.page.wait_for_timeout(int(pacing.typing_pause_sec(len(text), rng=self.rng) * 1000 * self.pace))
+        typed = self._typed_text(box)
+        if typed is not None and typed.strip() != text.strip():
+            raise StepFailed(f"type into the reply composer: the box holds {typed.strip()[:40]!r} after typing, "
+                             f"not the reply text; nothing was sent")
+        send = self._wait_present(own, "send_btn", SEND_APPEAR_TIMEOUT_MS,
+                                  f"the send control after the composer took {len(text)} chars").last
+        self._click(send, "send")
 
     def click_nav(self, locator: Any, *, expand: bool = False) -> None:
         """A read-path click. A normal navigation click must not name a write action; an
@@ -2092,23 +2218,6 @@ class StudioDriver:
             return None
         state = btn.get_attribute("aria-pressed")
         return None if state is None else state == "true"
-
-    def post_reply(self, comment_id: str, text: str) -> None:
-        self._back_to_comments()
-        self._guard_page()
-        c = self._known.get(comment_id)
-        row = self._row_for(c) if c else None
-        if row is None:
-            raise RuntimeError("refusing to reply: the comment's row is missing or ambiguous on the page")
-        reply = self._own(row).get_by_text(_REPLY_LABEL_RE)   # told apart from Delete by its TEXT, never by position
-        if reply.count() != 1:
-            raise RuntimeError("refusing to reply: no single Reply control in the row")
-        self._click(reply.first, "reply")
-        box = pick(self.page, "composer").last
-        self._click(box, "composer")
-        box.type(text, delay=pacing.keystroke_delay_ms(rng=self.rng))
-        self.page.wait_for_timeout(int(pacing.typing_pause_sec(len(text), rng=self.rng) * 1000 * self.pace))
-        self._click(pick(self.page, "send_btn").last, "send")
 
     def click_like(self, comment_id: str) -> None:
         btn = self._heart(comment_id)

@@ -6,7 +6,13 @@
      truncated text span, heart button, Reply / Delete containers, clip cover, more-menu button) and the BEHAVIOUR
      (the list asks the server for the next 20 when its last cell scrolls into view; a "View N replies"
      control asks for the replies). Every name, text and id in it is made up by the test. __VARIANT__ is
-     replaced by the test: ok | renamed | legacy | silent | noisy. -->
+     replaced by the test: ok | renamed | legacy | silent | noisy | noeditor | nosend | prefilled.
+
+     The REPLY act mirrors the real page, which was probed live on 2026-12-16 (task-b6a79000, contabo:9282):
+     clicking the row's Reply cell TOGGLES an inline editor open/closed; the editor is
+     components_CommentInputEditor_FlexRow holding a PLAIN TEXTAREA with placeholder "Reply to comment"; its send
+     control (components_CommentInputEditor_TUXButton, no text, no aria-label) EXISTS ONLY WHILE THE BOX HOLDS
+     TEXT. Those three behaviours are what the driver has to get right; no real comment text is used anywhere. -->
 <div id="list"></div>
 <script>
 const V = "__VARIANT__";
@@ -22,6 +28,42 @@ function el(tag, tt, attrs, text) {
 function add(parent, ...kids) { kids.forEach(k => parent.appendChild(k)); return parent; }
 function click(e, name, fn) { e.addEventListener("click", () => { window.__clicked.push(name); if (fn) fn(); }); return e; }
 
+/* The inline reply editor, shaped like the real one (2026-12-16 probe). Returns {root, box, close}. */
+function buildEditor(col, V) {
+  const root = el("div", "components_CommentInputEditor_FlexRow");
+  add(root, el("div", "components_CommentInputEditor_Absolute"));
+  const line = add(el("div", null, {class: "css-1kmi3rx"}));
+  const field = add(line, add(el("div"), add(el("div", null, {class: "css-17m6ksw"}),
+    el("textarea", null, {class: "css-18yze8z", placeholder: "Reply to comment"}))));
+  const box = field.querySelector("textarea");
+  const icons = add(el("div", null, {class: "icon-container"}),
+    el("button", null, {class: "icon-button"}), el("button", null, {class: "icon-button"}));
+  add(root, line, icons);
+  // the send control: TUXButton--primary, no text, no aria-label — and it only EXISTS while the box has text
+  const send = el("button", "components_CommentInputEditor_TUXButton", {class: "TUXButton TUXButton--primary", type: "button"});
+  send.addEventListener("click", () => {
+    window.__clicked.push("post");
+    window.__posted.push(box.value);
+    close();
+  });
+  const showSend = () => {
+    if (V === "nosend") return;                       // a build whose send control never appears
+    if (box.value && !send.parentElement) icons.appendChild(send);
+    if (!box.value && send.parentElement) send.remove();
+  };
+  box.addEventListener("input", showSend);
+  function close() { wrap.remove(); }
+  const wrap = add(el("div", "components_MessageCell_FlexRow"),
+    add(el("div", "components_MessageCell_StyleOverwrite"), root));
+  add(col, wrap);
+  if (V === "prefilled") {                            // a leftover draft already in the box
+    box.value = "leftover draft";
+    showSend();
+  }
+  return {root, box, close};
+}
+
+let prefilled_done = false;
 function row(c) {
   const h = c.user.uniqueId;
   const cell = el("div", "components_CommentCell_FlexColumn", {class: "cell"});
@@ -42,10 +84,11 @@ function row(c) {
   const heart = click(add(el("button", "components_MessageCell_Clickable"),
     add(el("span", "components_MessageCell_TUXText"), el("div", "components_MessageCell_FlexRow"))), "like");
   const nested = el("div", "components_CommentCell_FlexColumn");
+  let editor = null;
   const reply = click(add(el("div", "components_MessageCell_Container"), el("span", "components_MessageCell_TUXText", {}, "Reply")), "reply", () => {
-    const box = el("textarea"); const post = el("button", null, {}, "Post");
-    post.addEventListener("click", () => { window.__clicked.push("post"); window.__posted.push(box.value); });
-    add(col, box, post);
+    if (V === "noeditor") return;                     // the click opens nothing at all (a stale trigger)
+    if (editor) { editor.close(); editor = null; return; }   // REAL BEHAVIOUR: Reply is a TOGGLE
+    editor = buildEditor(col, V);
   });
   const del = click(add(el("div", "components_MessageCell_Container"), el("span", "components_MessageCell_TUXText", {}, "Delete")), "delete",
     () => { window.__deleted = true; });
@@ -73,6 +116,10 @@ function row(c) {
     add(el("div", "components_MessageCell_Absolute"), click(el("button", "components_MessageCell_Clickable", {}, "..."), "more")));
   add(top, left, cover);
   add(msgCol, top);
+  if (V === "prefilled" && !prefilled_done) {            // ONE editor already open, holding a leftover draft
+    prefilled_done = true;
+    editor = buildEditor(col, V);
+  }
   return add(cell, msgCol, nested);
 }
 

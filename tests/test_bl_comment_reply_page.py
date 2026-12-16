@@ -354,3 +354,81 @@ class TestDeleteOnARealDom:
         with pytest.raises(RuntimeError, match="missing or ambiguous"):
             d.post_reply("c03", "synthetic reply text")
         assert page.evaluate("window.__clicked") == []
+
+
+class TestTheReplyActOnTheRealShape:
+    """The reply act against the shape proved on the REAL page on 2026-12-16 (task-b6a79000, contabo:9282):
+    the Reply cell TOGGLES an inline editor; the composer is a plain textarea[placeholder="Reply to comment"];
+    the send control (components_CommentInputEditor_TUXButton) EXISTS ONLY ONCE THE BOX HOLDS TEXT."""
+
+    def test_the_reply_trigger_is_the_reply_cell_and_never_the_delete_cell(self, make):
+        d, _srv, page = make()
+        d.list_comments(max_pages=1, want=lambda c: False)
+        own = m.StudioDriver._own(m.pick(page, "row").first)               # the row's own message column
+        trig = m.pick(own, "reply_trigger")
+        assert trig.count() == 1 and trig.first.inner_text().strip() == "Reply"
+        for css in m.SEL["reply_trigger"]:
+            hits = own.locator(css)
+            assert all("delete" not in (hits.nth(i).inner_text() or "").lower() for i in range(hits.count()))
+
+    def test_the_composer_and_the_send_control_are_both_absent_until_reply_is_clicked(self, make):
+        d, _srv, page = make()
+        d.list_comments(max_pages=1, want=lambda c: False)
+        assert page.locator(m.SEL["editor"][0]).count() == 0 and page.locator(m.SEL["composer"][0]).count() == 0
+        assert page.locator("textarea").count() == 0                       # the real page holds no textarea at rest
+        d.post_reply("c01", "synthetic reply text")
+        assert page.evaluate("window.__clicked") == ["reply", "post"]
+        assert page.evaluate("window.__posted") == ["synthetic reply text"]
+
+    def test_the_send_control_is_waited_for_because_it_does_not_exist_until_the_text_lands(self, make):
+        d, _srv, page = make()
+        d.list_comments(max_pages=1, want=lambda c: False)
+        seen, real = [], d._click
+
+        def spy(loc, purpose):
+            seen.append((purpose, page.locator(m.SEL["send_btn"][0]).count()))
+            return real(loc, purpose)
+
+        d._click = spy
+        d.post_reply("c01", "synthetic reply text")
+        assert seen == [("reply", 0), ("composer", 0), ("send", 1)]
+
+    def test_reply_is_clicked_exactly_once_because_a_second_click_would_close_the_editor(self, make):
+        d, _srv, page = make()
+        d.list_comments(max_pages=1, want=lambda c: False)
+        d.post_reply("c01", "synthetic reply text")
+        assert page.evaluate("window.__clicked").count("reply") == 1
+        assert page.evaluate("window.__deleted") is False
+
+    def test_an_editor_already_open_is_used_as_it_is_and_its_leftover_draft_is_cleared(self, make):
+        d, _srv, page = make("prefilled")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        assert page.locator(m.SEL["composer"][0]).count() == 1             # c00's editor is open before we act
+        d.post_reply("c00", "synthetic reply text")
+        assert "reply" not in page.evaluate("window.__clicked")            # NOT clicked: that would toggle it shut
+        assert page.evaluate("window.__posted") == ["synthetic reply text"]  # the leftover draft was not posted
+
+    def test_a_trigger_that_opens_no_editor_names_the_composer_step(self, make):
+        d, _srv, page = make("noeditor")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed, match="open the reply composer"):
+            d.post_reply("c01", "synthetic reply text")
+        assert page.evaluate("window.__clicked") == ["reply"]              # nothing was typed, nothing was sent
+
+    def test_a_send_control_that_never_appears_names_the_send_step(self, make):
+        d, _srv, page = make("nosend")
+        d.list_comments(max_pages=1, want=lambda c: False)
+        with pytest.raises(m.StepFailed, match="the send control after the composer took"):
+            d.post_reply("c01", "synthetic reply text")
+        assert page.evaluate("window.__clicked") == ["reply"]              # never "post"
+        assert page.evaluate("window.__posted") == []
+
+    def test_no_step_of_the_reply_act_ever_reaches_a_bare_timeout_error(self, make):
+        """What the CTO's run printed: `verify_failed TimeoutError`, with no word about which step was missing."""
+        for variant in ("noeditor", "nosend"):
+            d, _srv, _page = make(variant)
+            d.list_comments(max_pages=1, want=lambda c: False)
+            with pytest.raises(m.StepFailed) as exc:
+                d.post_reply("c01", "synthetic reply text")
+            assert isinstance(exc.value, RuntimeError) and "TimeoutError" not in str(exc.value)
+            assert "SEL[" in str(exc.value)

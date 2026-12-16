@@ -1562,3 +1562,100 @@ class TestSelectorTables:
         assert s.locator(keys[1]).n == 3 and m.pick(s, "row").n == 3 and s.asked[-1] == keys[1]
         none = Scope({})
         assert m.pick(none, "row").n == 0 and none.asked[-1] == keys[0]         # nothing matched: the empty primary
+
+    def test_the_reply_act_selectors_come_from_the_2026_12_16_live_probe(self):
+        """Trigger, composer and send were re-proved on the real page (task-b6a79000, contabo:9282), not guessed."""
+        assert m.SEL["reply_trigger"][0] == 'div[data-tt="components_MessageCell_Container"]:text-is("Reply")'
+        assert m.SEL["editor"][0] == '[data-tt="components_CommentInputEditor_FlexRow"]'
+        assert m.SEL["composer"][0] == 'textarea[placeholder="Reply to comment"]'
+        assert m.SEL["send_btn"][0] == 'button[data-tt="components_CommentInputEditor_TUXButton"]'
+        assert m.SEL["composer"][-1] == "[contenteditable='true']"             # the old guesses stay, as fallbacks
+        assert "button:has-text('Send')" in m.SEL["send_btn"]                  # and so do the text-based ones
+
+    def test_no_selector_in_the_table_can_pick_the_delete_control(self):
+        """Delete is an absolute never-click: no selector may ever point at it, in any key."""
+        for key, cands in m.SEL.items():
+            for css in cands:
+                assert "delete" not in css.lower() and "ลบ" not in css, f"{key}: {css}"
+
+    def test_the_send_table_never_falls_back_to_any_button_on_the_page(self):
+        """The send control has no text and no aria-label, so a bare 'button' (or 'the last button') would be a
+        coin flip between it, the emoji and the mention buttons: every candidate names where it may come from."""
+        assert all(("data-tt" in c or "TUXButton" in c or ":has-text(" in c) for c in m.SEL["send_btn"])
+
+    def test_the_reply_act_is_scoped_to_the_comment_s_own_row(self):
+        """A Reply control found under an OPEN THREAD belongs to a reply, not to the comment: post_reply must look
+        inside the row's own message column (SEL['row_own']) and nowhere else."""
+        import ast
+        import inspect
+        import textwrap
+        assert "self._own(row)" in textwrap.dedent(inspect.getsource(m.StudioDriver.post_reply))
+        for fn in (m.StudioDriver.post_reply, m.StudioDriver._open_reply_editor):
+            src = textwrap.dedent(inspect.getsource(fn))
+            assert 'pick(own, "reply_trigger")' in src or 'self._own(row)' in src
+            assert 'pick(self.page, "composer")' not in src and 'pick(self.page, "send_btn")' not in src
+            tree = ast.parse(src)
+            assert not [n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "keyboard"], \
+                "nothing here presses Enter: TikTok posts on the send control only"
+
+
+class TestTheReplyActNamesItsSteps:
+    """A missing step must fail with its own name and selectors, never as a bare Playwright TimeoutError: on
+    2026-12-16 the first live reply stopped at `verify_failed TimeoutError` and nothing said which step was gone."""
+
+    class Loc:
+        def __init__(self, n):
+            self.n = n
+
+        def count(self):
+            return self.n
+
+    class Scope:
+        def __init__(self, hits):
+            self.hits = hits
+
+        def locator(self, css):
+            return TestTheReplyActNamesItsSteps.Loc(self.hits.get(css, 0))
+
+    def test_step_failed_is_a_runtime_error(self):
+        assert issubclass(m.StepFailed, RuntimeError)
+
+    def test_wait_present_names_the_step_the_key_and_every_selector_it_tried(self):
+        d = m.StudioDriver(page=object())
+        with pytest.raises(m.StepFailed) as exc:
+            d._wait_present(self.Scope({}), "composer", 0, "open the reply composer")
+        msg = str(exc.value)
+        assert msg.startswith("open the reply composer")
+        assert "SEL['composer']" in msg and m.SEL["composer"][0] in msg
+
+    def test_wait_present_hands_back_the_first_candidate_that_matches(self):
+        d = m.StudioDriver(page=object())
+        keys = m.SEL["composer"]
+        assert d._wait_present(self.Scope({keys[2]: 4}), "composer", 0, "x").n == 4
+
+    def test_present_never_waits_and_answers_none_for_an_empty_scope(self):
+        d = m.StudioDriver(page=object())
+        assert d._present(self.Scope({}), "composer") is None
+        assert d._present(self.Scope({m.SEL["composer"][0]: 1}), "composer").n == 1
+
+    @pytest.mark.parametrize("label,purpose", [("Reply", "reply"), ("", "send"), ("", "send")])
+    def test_a_click_that_runs_out_of_time_is_reported_as_a_named_step(self, label, purpose):
+        class Dead:
+            def __init__(self):
+                self.text, self.aria = label, ""
+
+            def inner_text(self):
+                return self.text
+
+            def get_attribute(self, name):
+                return {"aria-label": self.aria or None, "title": None}.get(name)
+
+            def evaluate(self, _js):
+                return False
+
+            def click(self):
+                raise TimeoutError("element is not visible")
+
+        d = m.StudioDriver(page=object())
+        with pytest.raises(m.StepFailed, match=f"the {purpose} control did not happen"):
+            d._click(Dead(), purpose)
