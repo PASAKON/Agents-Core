@@ -1852,6 +1852,23 @@ class StudioDriver:
     ACT (live, OFF): every click goes through `_click`, which vetoes Delete first. Rows are found by
     @handle + text (the DOM has no comment id), and an ambiguous or missing row is a refusal, not a guess."""
 
+    @staticmethod
+    def _pick_page(ctx: Any) -> Any:
+        """The tab the driver drives: the Studio comment page when the browser has it open, else any tiktok.com
+        tab, else the first tab, else a new one. NEVER blind `ctx.pages[0]`: a stray tab (another session's, or
+        one a probe left behind) would be driven instead, and every reply would then fail on a page with no
+        comment list. Measured 2026-12-16: two stray profile tabs put the Studio page at index 1, and closing
+        the first of them moved the Studio page to index 0."""
+        pages = list(getattr(ctx, "pages", None) or [])
+        for want in (STUDIO_COMMENT_URL, "tiktok.com"):
+            for p in pages:
+                try:
+                    if want in (p.url or ""):
+                        return p
+                except Exception:                      # a closed page can throw on .url
+                    continue
+        return pages[0] if pages else ctx.new_page()
+
     def __init__(self, cdp_url: str = DEFAULT_CDP, *, our_handles: frozenset[str] = OUR_HANDLES,
                  rng: random.Random | None = None, page: Any = None, pace: float = 1.0):
         self._pw = None
@@ -1860,7 +1877,7 @@ class StudioDriver:
             self._pw = sync_playwright().start()
             self._browser = self._pw.chromium.connect_over_cdp(cdp_url)
             ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            page = self._pick_page(ctx)
         self.page = page
         self.pace = pace                      # 1.0 = human waits; tests pass a small number
         self.our_handles = our_handles

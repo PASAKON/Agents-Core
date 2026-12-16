@@ -1615,6 +1615,53 @@ class TestSelectorTables:
                 "nothing here presses Enter: TikTok posts on the send control only"
 
 
+class TestTheDriverPicksTheRightTab:
+    """Never blind `ctx.pages[0]`: on 2026-12-16 a probe's stray profile tabs sat at index 0 and 2 of the browser
+    home, so pages[0] was the wrong page and the reply act would have run against a page with no comment list."""
+
+    class P:
+        def __init__(self, url):
+            self.url, self.gotos = url, 0
+
+        def goto(self, _url, **_kw):
+            self.gotos += 1
+
+    class Ctx:
+        def __init__(self, urls):
+            self.pages = [TestTheDriverPicksTheRightTab.P(u) for u in urls]
+            self.opened = 0
+
+        def new_page(self):
+            self.opened += 1
+            return TestTheDriverPicksTheRightTab.P("https://www.tiktok.com/tiktokstudio/comment")
+
+    def test_the_studio_page_wins_over_a_stray_tab_whichever_index_it_sits_at(self):
+        for urls in (["https://www.tiktok.com/@someone", m.STUDIO_COMMENT_URL],
+                     [m.STUDIO_COMMENT_URL, "https://www.tiktok.com/@someone"],
+                     ["https://www.tiktok.com/@someone", m.STUDIO_COMMENT_URL, "https://www.tiktok.com/@someone"]):
+            assert m.StudioDriver._pick_page(self.Ctx(urls)).url == m.STUDIO_COMMENT_URL
+
+    def test_any_tiktok_tab_beats_a_non_tiktok_one_and_the_first_tab_is_the_last_resort(self):
+        assert m.StudioDriver._pick_page(self.Ctx(["about:blank", "https://www.tiktok.com/@x"])).url \
+            == "https://www.tiktok.com/@x"
+        assert m.StudioDriver._pick_page(self.Ctx(["about:blank", "chrome://newtab"])).url == "about:blank"
+
+    def test_an_empty_browser_gets_a_new_page_not_a_crash(self):
+        ctx = self.Ctx([])
+        assert ctx.opened == 0 and m.StudioDriver._pick_page(ctx).url == m.STUDIO_COMMENT_URL and ctx.opened == 1
+
+    def test_a_page_whose_url_cannot_be_read_is_skipped_not_fatal(self):
+        class Broken:
+            @property
+            def url(self):
+                raise RuntimeError("target closed")
+
+        class Ctx2:
+            pages = [Broken(), TestTheDriverPicksTheRightTab.P(m.STUDIO_COMMENT_URL)]
+
+        assert m.StudioDriver._pick_page(Ctx2()).url == m.STUDIO_COMMENT_URL
+
+
 class TestTheReplyActNamesItsSteps:
     """A missing step must fail with its own name and selectors, never as a bare Playwright TimeoutError: on
     2026-12-16 the first live reply stopped at `verify_failed TimeoutError` and nothing said which step was gone."""

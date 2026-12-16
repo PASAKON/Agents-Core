@@ -175,6 +175,11 @@ its log line and the ledger row, so the next failed run says which step was miss
 TimeoutError`. Nothing in the reply path presses Enter: TikTok posts on the send control only, and a test reads the AST
 of `post_reply` to keep `keyboard` out of it.
 
+**Which tab the driver drives.** `StudioDriver._pick_page` (proved 2026-12-16, when a probe's stray profile tabs left
+the Studio page at index 1): the page whose URL is the Studio comment page, else any `tiktok.com` tab, else the first,
+else a new one. Never `ctx.pages[0]` blind — a stray tab would otherwise become the page every reply runs against, and
+the failure would look like a broken selector.
+
 Still unverified on the act side: what the page does **after** the send click (does the editor close? does the row's
 reply count change at once?) — that needs a real post, which only the CTO's supervised first live run may make. The
 verify step therefore still reads the thread back (`_our_reply_visible`), and keeps failing closed.

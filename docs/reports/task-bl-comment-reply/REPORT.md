@@ -5,7 +5,7 @@ trial). Branch `agent/developer-task-b6a79000` (PR #913).
 
 ## Summary
 
-389 offline tests pass: `tests/test_bl_comment_reply.py` 302, `tests/test_bl_comment_reply_page.py` 35 (headless Chromium
+393 offline tests pass: `tests/test_bl_comment_reply.py` 306, `tests/test_bl_comment_reply_page.py` 35 (headless Chromium
 against the fake Studio page), `tests/test_desktop_ops.py` 52. Iteration 1 and 1b rebuilt the comment READ side from the CTO's real capture.
 **Iteration 2 rebuilt the ACT side on the live page** — the part that made the first `--live --limit 1` run post nothing and
 stop at `verify_failed TimeoutError`: the Reply trigger (a TOGGLE), the composer (a plain `TEXTAREA`, `placeholder="Reply to
@@ -64,6 +64,12 @@ table never offers a bare `button`; no selector in `SEL` can match Delete; the r
 making its named test fail: toggle-awareness off; `_wait_present` returning an empty locator; `send_btn` falling back to
 `button`; `_click` no longer naming a timed-out click; the Reply trigger looked up page-wide; the composer's real placeholder
 dropped from the table; `failure_note` dropping the message.
+
+**A mistake this probe made, and the fix it forced.** One probe step clicked `row.locator('div[data-tt="components_MessageCell_Container"]').first`, believing it was the Reply cell; that first cell is the **author** cell (the same class), so it opened the commenter's **profile in a new tab** — twice. The tabs were mine, and they were left open while the probe ran: a follow-up `/json/list` showed the home holding **three** pages, the Studio page at index **1**. That matters far beyond tidiness, because `StudioDriver.__init__` took `ctx.pages[0]` blind — with those tabs open the next live run would have driven a profile page and every reply would have failed for no visible reason. Two things were done:
+1. **Cleanup:** the two stray tabs were closed (a script that prints every page first, refuses to act if the Studio page is absent, and closes only URLs under `/@mum2391`), and the home now holds exactly the one Studio page, as it did before the probe. That the CTO's own page was never navigated or closed is what made this recoverable.
+2. **Root-cause fix:** `StudioDriver._pick_page` prefers the page whose URL is the Studio comment page, then any `tiktok.com` tab, then the first, then a new one, and `__init__` uses it. Four tests pin it (a stray tab at index 0, 1 and 2; a non-tiktok tab; an empty browser; a page whose `.url` throws), and a mutation that drops the Studio-page preference makes the first one fail.
+
+The lesson is the one the org already writes down: **look at what the browser actually holds before and after driving it**, and never resolve an element by class alone when two cells share that class.
 
 **One deviation to flag: the home lock.** The brief said to take `tools/home_lock.py home:contabo:9282` and release it in
 `finally`. **A worker process cannot**: `home_lock` goes through the Run hub, and this host has
