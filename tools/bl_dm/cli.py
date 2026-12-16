@@ -1,21 +1,60 @@
-"""CLI for Black Liquidity TikTok DM automation (SendPulse).
+"""CLI for the Black Liquidity TikTok DM bot — browser-only, dry-run by default.
 
-Subcommands:
-- ``offense --from-comment-ledger <sqlite3>``: read matched comments from the
-  bl_comment_reply ledger (read-only), plan/send idempotent first DMs (dry-run default).
-- ``defense-test "<text>"``: test Thai/English intent matching & defense/closing scripts.
-- ``report``: emit JSON funnel report (conversations, first messages, open/no-reply list).
-- ``serve``: run localhost (127.0.0.1) SendPulse webhook listener.
+    python -m tools.bl_dm probe                      # one command, reads the inbox, sends nothing
+    python -m tools.bl_dm offense --from-comment-ledger <ledger.sqlite3>
+    python -m tools.bl_dm defense --handle <handle>  # answer one incoming thread
+    python -m tools.bl_dm defense --inbox            # answer every unread thread in the inbox
+    python -m tools.bl_dm defense-test "<text>"      # what would we answer, and why
+    python -m tools.bl_dm report                     # funnel + first messages + needs_human list
+
+Every mode is a dry run unless ``--live`` is passed, and ``--live`` also needs ``BL_DM_LIVE=1`` and
+``<state>/LIVE_APPROVED`` (a Q-... id). Nothing here ever sends by accident: the gate lives in
+``browser.send_dm``, so no caller can bypass it.
+
+Three CEO rules are enforced here (CTO-FEEDBACK 2026-12-17):
+1. DMs are read as DOM text. An image / sticker / video bubble → ``needs_human`` with reason
+   ``image``, no reply, and the conversation is listed by ``report``.
+2. A long incoming message is matched on the WHOLE text. No intent, or two conflicting intents
+   → ``needs_human``. Never a guess.
+3. An outgoing script goes out as short messages (<= 300 chars), in order, 3-8 s apart, each one
+   written to the ledger.
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
+import sys
 from typing import Any
 
-from tools.bl_dm.intent import DEFAULT_CONFIG_PATH, detect_broker, load_config, match_intent
+from tools.bl_dm.browser import (
+    DEFAULT_CDP,
+    EXIT_ERROR,
+    EXIT_LIVE_REFUSED,
+    EXIT_OK,
+    EXIT_SIGNED_OUT,
+    BlDmBrowser,
+    DmRefused,
+    LiveGateBlocked,
+    NeverClick,
+    PaceBlocked,
+    SignedOut,
+    VerificationWall,
+    check_live_gate,
+    split_message,
+)
+from tools.bl_dm.intent import (
+    DEFAULT_CONFIG_PATH,
+    detect_broker,
+    load_config,
+    match_intent,
+    rank_intents,
+    specific_intents,
+)
 from tools.bl_dm.ledger import (
     DEFAULT_STATE_DIR,
     DMLedger,
@@ -23,32 +62,42 @@ from tools.bl_dm.ledger import (
     render_script,
     utc_now_iso,
 )
-from tools.bl_dm.sendpulse import SendPulseClient
-from tools.bl_dm.webhook import (
-    create_webhook_server,
-    normalize_handle,
-    select_defense_reply,
-)
+
+# Exit codes beyond the browser's: 6 = pacing refused, 7 = the live gate refused.
+EXIT_PACE_BLOCKED = 6
+
+# The real bl_comment_reply ledger (task-b6a79000) is one table of actions.
+_ACTIONS_TABLE = "actions"
+_PREFERRED_COMMENT_TABLES = ("comments", "comment_replies", "replies", "matched_comments", "events")
+# "matched 'รีเบต' (edits=0)" — the reason string the comment replier writes for a keyword hit.
+_MATCHED_TERM_RE = re.compile(r"matched\s+'([^']+)'")
+_KEYWORD_REASON_RE = re.compile(r"\bkeyword:([^\s;]+)")
 
 
-_PREFERRED_COMMENT_TABLES = (
-    "comments",
-    "comment_replies",
-    "replies",
-    "matched_comments",
-    "events",
-)
-
-
-def _pick_first(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 1. Reading the comment replier's ledger (read-only, both shapes)
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def _first(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
     for key in keys:
-        if key in row and row[key] is not None and str(row[key]).strip() != "":
-            return row[key]
+        value = row.get(key)
+        if value is not None and str(value).strip() != "":
+            return value
     return None
 
 
-def read_comment_ledger(ledger_path: str | Path) -> list[dict[str, Any]]:
-    """Read matched comments from a bl_comment_reply SQLite ledger (strictly read-only)."""
+def _clean_handle(raw: Any) -> str:
+    """A bare handle: no '@', no spaces, case preserved (the profile URL is case-insensitive)."""
+    return str(raw or "").strip().lstrip("@").strip()
+
+
+def read_comment_ledger(ledger_path: str | Path) -> dict[str, Any]:
+    """Read the comment replier's SQLite ledger WITHOUT writing to it.
+
+    Two shapes are understood. The live one is `actions(account, subject, kind, status, reason,
+    author, context, text, ...)`, where `kind='dm'` rows are exactly the commenters the replier
+    matched on a keyword and approved for a first DM. A plain comments table (comment_id, handle,
+    text, intent) is understood too, so a different shape does not break the run.
+    """
     path = Path(ledger_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"Comment ledger not found: {path}")
@@ -56,49 +105,209 @@ def read_comment_ledger(ledger_path: str | Path) -> list[dict[str, Any]]:
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
-        table_rows = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-        ).fetchall()
-        tables = [str(r["name"]) for r in table_rows]
-        if not tables:
-            return []
-
-        target_table = None
-        for preferred in _PREFERRED_COMMENT_TABLES:
-            if preferred in tables:
-                target_table = preferred
-                break
-        if target_table is None:
-            target_table = tables[0]
-
-        rows = conn.execute(f'SELECT * FROM "{target_table}"').fetchall()
-        normalized: list[dict[str, Any]] = []
-        for raw in rows:
-            d = dict(raw)
-            comment_id = _pick_first(d, ("comment_id", "external_comment_id", "id"))
-            user_handle = _pick_first(
-                d,
-                ("user_handle", "username", "author_handle", "author", "commenter", "user_id"),
-            )
-            text = _pick_first(d, ("comment_text", "text", "body", "message", "content")) or ""
-            intent = _pick_first(d, ("intent", "matched_intent", "category"))
-            contact_id = _pick_first(d, ("sendpulse_contact_id", "contact_id"))
-            ts = _pick_first(d, ("replied_at", "created_at", "ts", "timestamp"))
-            if not user_handle:
-                continue
-            normalized.append(
-                {
-                    "comment_id": str(comment_id) if comment_id is not None else None,
-                    "user_handle": normalize_handle(str(user_handle)),
-                    "text": str(text),
-                    "intent": str(intent).strip() if intent is not None else None,
-                    "sendpulse_contact_id": str(contact_id) if contact_id is not None else None,
-                    "ts": str(ts) if ts is not None else None,
-                }
-            )
-        return normalized
+        tables = [
+            str(r["name"])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        ]
+        if _ACTIONS_TABLE in tables:
+            return _read_actions_ledger(conn)
+        target = next((t for t in _PREFERRED_COMMENT_TABLES if t in tables), tables[0] if tables else None)
+        if target is None:
+            return {"shape": "empty", "candidates": [], "keyword_matched_not_dmed": 0, "comments_read": 0}
+        return _read_comments_table(conn, target)
     finally:
         conn.close()
+
+
+def _read_actions_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
+    rows = [dict(r) for r in conn.execute(f'SELECT * FROM "{_ACTIONS_TABLE}"')]
+    columns = {str(r[1]) for r in conn.execute(f'PRAGMA table_info("{_ACTIONS_TABLE}")')}
+
+    replies: dict[tuple[str, str], str] = {}
+    keyword_not_dmed = 0
+    candidates: list[dict[str, Any]] = []
+
+    for row in rows:
+        kind = str(row.get("kind") or "").strip().lower()
+        author = _clean_handle(row.get("author"))
+        context = str(row.get("context") or "")
+        if kind == "reply" and author:
+            replies.setdefault((author.casefold(), context), str(row.get("subject") or ""))
+        if kind == "skip" and _MATCHED_TERM_RE.search(str(row.get("reason") or "")):
+            keyword_not_dmed += 1
+
+    for row in rows:
+        if str(row.get("kind") or "").strip().lower() != "dm":
+            continue
+        subject = str(row.get("subject") or "")
+        handle = _clean_handle(row.get("author")) or _clean_handle(subject.split(":", 1)[-1])
+        if not handle:
+            continue
+        context = str(row.get("context") or "")
+        candidates.append(
+            {
+                "user_handle": handle,
+                "source_comment_id": replies.get((handle.casefold(), context), ""),
+                "context": context,
+                "intent": _intent_from_row(row, columns),
+                "comment_text": str(row.get("comment_text") or ""),
+                "draft_text": str(row.get("text") or ""),
+                "status": str(row.get("status") or ""),
+                "ts": str(row.get("updated_at") or row.get("created_at") or ""),
+            }
+        )
+    by_kind: dict[str, int] = {}
+    for row in rows:
+        key = str(row.get("kind") or "?")
+        by_kind[key] = by_kind.get(key, 0) + 1
+    return {
+        "shape": "actions",
+        "candidates": candidates,
+        "keyword_matched_not_dmed": keyword_not_dmed,
+        "comments_read": len(rows),
+        "rows_by_kind": by_kind,
+    }
+
+
+def _read_comments_table(conn: sqlite3.Connection, table: str) -> dict[str, Any]:
+    rows = [dict(r) for r in conn.execute(f'SELECT * FROM "{table}"')]
+    columns = {str(r[1]) for r in conn.execute(f'PRAGMA table_info("{table}")')}
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        handle = _clean_handle(_first(row, ("user_handle", "username", "author", "author_handle", "commenter")))
+        if not handle:
+            continue
+        candidates.append(
+            {
+                "user_handle": handle,
+                "source_comment_id": str(_first(row, ("comment_id", "id")) or ""),
+                "context": str(_first(row, ("context", "clip", "video_id")) or ""),
+                "intent": _intent_from_row(row, columns),
+                "comment_text": str(_first(row, ("comment_text", "text", "body", "message", "content")) or ""),
+                "draft_text": "",
+                "status": str(row.get("status") or ""),
+                "ts": str(_first(row, ("replied_at", "created_at", "ts", "timestamp")) or ""),
+            }
+        )
+    return {"shape": table, "candidates": candidates, "keyword_matched_not_dmed": 0, "comments_read": len(rows)}
+
+
+def _intent_from_row(row: dict[str, Any], columns: set[str]) -> str:
+    """The intent the comment replier recorded, when its ledger has one. '' when it has not.
+
+    The live ledger does NOT store the matched intent (checked 2026-12-16: `actions` has no intent
+    column, and a sent reply's `reason` is just 'verified'), so this returns '' for it and the caller
+    must either pass `--intent` or see the candidate listed as `intent_unknown`. Guessing the intent
+    from the draft text would send the wrong script, which is worse than saying so.
+    """
+    if "intent" in columns and str(row.get("intent") or "").strip():
+        return str(row["intent"]).strip()
+    for field in ("reason", "text"):
+        blob = str(row.get(field) or "")
+        found = _KEYWORD_REASON_RE.search(blob) or _MATCHED_TERM_RE.search(blob)
+        if found:
+            return f"term:{found.group(1)}"
+    return ""
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 2. Intent resolution, scripts, and the needs_human rules
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def _resolve_intent_by_term(term: str, config: dict[str, Any]) -> str:
+    """'term:รีเบต' -> 'rebate': which intent owns the term the replier matched on."""
+    wanted = term.strip().strip("'\"").lower()
+    for name, spec in (config.get("intents") or {}).items():
+        spec = spec or {}
+        for bucket in ("keywords", "synonyms", "misspellings"):
+            for candidate in spec.get(bucket) or []:
+                if str(candidate).strip().lower() == wanted:
+                    return str(name)
+    return ""
+
+
+def resolve_offense_intent(candidate: dict[str, Any], config: dict[str, Any], forced: str | None) -> str:
+    """Which script a commenter gets: the ledger's intent, then its matched term, then --intent."""
+    intents_cfg = config.get("intents") or {}
+    raw = (candidate.get("intent") or "").strip()
+    if raw in intents_cfg:
+        return raw
+    if raw.startswith("term:"):
+        by_term = _resolve_intent_by_term(raw[5:], config)
+        if by_term:
+            return by_term
+    if candidate.get("comment_text"):
+        matched = match_intent(str(candidate["comment_text"]), config)
+        if matched.matched:
+            return matched.intent
+    if forced and forced in intents_cfg:
+        return forced
+    return ""
+
+
+def needs_human_reason(text: str, config: dict[str, Any], *, has_media: bool = False) -> str:
+    """Why a conversation must go to a person instead of the bot answering. '' = the bot may answer.
+
+    CEO 2026-12-17: an image/sticker/video is never guessed at; a long text is matched on the whole
+    text; no intent, or two intents at once, is a person's call.
+    """
+    if has_media:
+        return "image"
+    body = (text or "").strip()
+    if not body:
+        return "no_text"
+    hits = rank_intents(body, config)
+    specific = specific_intents(hits, config)
+    if len(specific) > 1:
+        return "intent_conflict:" + ",".join(specific)
+    if not specific and not hits:
+        return "no_intent"
+    return ""
+
+
+def choose_reply(text: str, config: dict[str, Any], private_vars: dict[str, str]) -> dict[str, Any]:
+    """What the bot would answer, and why. Closing script when the broker is known (CEO: close it)."""
+    match = match_intent(text, config)
+    broker = detect_broker(text, config) or ""
+    intents_cfg = config.get("intents") or {}
+    closing = (config.get("closing_scripts") or {}).get(broker) if broker else None
+    if closing:
+        steps = closing.get("steps") or []
+        body = render_script("\n\n".join(str(s) for s in steps), private_vars)
+        return {
+            "kind": "closing",
+            "broker": broker,
+            "goal": str(closing.get("goal") or ""),
+            "text": body,
+            "intent": match.intent,
+            "is_closing": True,
+        }
+    spec = intents_cfg.get(match.intent) or {}
+    body = str(spec.get("defense_reply") or config.get("fallback_defense_reply") or "").strip()
+    return {
+        "kind": "defense",
+        "broker": broker,
+        "goal": "",
+        "text": body,
+        "intent": match.intent,
+        "is_closing": False,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 3. OFFENSE — one first DM per commenter the replier matched on a keyword
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def _draft_parts(candidate: dict[str, Any]) -> list[str]:
+    """The replier's own first-message draft when its ledger stored one (a JSON list of parts)."""
+    raw = (candidate.get("draft_text") or "").strip()
+    if not raw.startswith("["):
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if isinstance(parsed, list):
+        return [str(p) for p in parsed if str(p).strip()]
+    return []
 
 
 def run_offense(
@@ -106,341 +315,438 @@ def run_offense(
     *,
     ledger: DMLedger,
     config: dict[str, Any],
-    client: SendPulseClient | None = None,
-    private_vars: dict[str, str] | None = None,
-    dry_run: bool = True,
+    browser: BlDmBrowser | None = None,
+    forced_intent: str | None = None,
+    live: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Process a bl_comment_reply SQLite ledger and plan/send idempotent offense first DMs."""
-    comments = read_comment_ledger(comment_ledger_path)
+    """Plan (dry run) or send (live) the first DM for every candidate from the comment ledger."""
+    source = read_comment_ledger(comment_ledger_path)
     intents_cfg = config.get("intents") or {}
-    sp_client = client or SendPulseClient(state_dir=ledger.state_dir)
-
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     planned: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    stopped: str = ""
+    sent_this_run: set[str] = set()
 
-    for item in comments:
-        user_handle = item["user_handle"]
-        comment_id = item["comment_id"]
-        comment_text = item["text"]
-
-        # Resolve intent: trust configured intent from comment ledger, else match text.
-        matched_score = 1.0
-        matched_method = "comment_ledger"
-        intent_name = item["intent"] if item["intent"] in intents_cfg else None
-        broker_hint = detect_broker(comment_text, config)
-        if intent_name is None:
-            match = match_intent(comment_text, config)
-            if not match.matched:
-                skipped.append(
-                    {
-                        "user_handle": user_handle,
-                        "source_comment_id": comment_id,
-                        "reason": "no_intent_match",
-                        "score": round(match.score, 4),
-                    }
-                )
-                continue
-            intent_name = match.intent
-            matched_score = match.score
-            matched_method = match.method
-            broker_hint = broker_hint or match.broker_hint
-
-        if ledger.has_offense_first_message(user_handle, intent_name):
-            skipped.append(
-                {
-                    "user_handle": user_handle,
-                    "source_comment_id": comment_id,
-                    "intent": intent_name,
-                    "reason": "duplicate_offense_first_message",
-                }
-            )
+    for candidate in source["candidates"]:
+        handle = candidate["user_handle"]
+        intent = resolve_offense_intent(candidate, config, forced_intent)
+        base = {"user_handle": handle, "source_comment_id": candidate["source_comment_id"]}
+        if not intent:
+            skipped.append({**base, "reason": "intent_unknown",
+                            "note": "the comment ledger records no intent; pass --intent <name>"})
+            continue
+        if ledger.has_offense_first_message(handle, intent):
+            skipped.append({**base, "intent": intent, "reason": "already_dm_sent"})
+            continue
+        if handle.casefold() in sent_this_run:
+            skipped.append({**base, "intent": intent, "reason": "same_user_in_this_run"})
             continue
 
-        intent_spec = intents_cfg.get(intent_name) or {}
-        first_msg_tpl = str(intent_spec.get("offense_first_message") or "")
-        first_msg = render_script(first_msg_tpl, private_vars)
-
-        existing = ledger.get_conversation(
-            user_handle=user_handle,
-            sendpulse_contact_id=item["sendpulse_contact_id"],
-        )
-        conv = ledger.upsert_conversation(
-            user_handle,
-            sendpulse_contact_id=item["sendpulse_contact_id"]
-            or (existing["sendpulse_contact_id"] if existing else None),
-            source_comment_id=comment_id,
-            intent=intent_name,
-            broker=broker_hint,
-            stage="commented",
-        )
-
-        contact_id = conv.get("sendpulse_contact_id")
-        window_active = bool(contact_id) and ledger.is_window_active(conv)
-        now_ts = utc_now_iso()
-
-        if dry_run:
-            if window_active:
-                status = "dry_run"
-                note = "existing_contact_active_48h_window"
-            elif contact_id:
-                status = "dry_run_window_closed"
-                note = "tiktok_48h_window_closed_requires_user_dm"
-            else:
-                status = "dry_run_no_contact"
-                note = "no_sendpulse_contact_id_use_comment_to_dm_handoff"
-
-            msg_id = ledger.record_message(
-                conversation_id=conv["id"],
-                user_handle=user_handle,
-                source_comment_id=comment_id,
-                direction="out",
-                mode="offense",
-                first_message=True,
-                intent=intent_name,
-                text=first_msg,
-                ts=now_ts,
-                channel="tiktok",
-                sendpulse_contact_id=contact_id,
-                status=status,
-            )
-            planned.append(
-                {
-                    "ledger_message_id": msg_id,
-                    "user_handle": user_handle,
-                    "source_comment_id": comment_id,
-                    "intent": intent_name,
-                    "score": round(matched_score, 4),
-                    "method": matched_method,
-                    "broker": broker_hint,
-                    "sendpulse_contact_id": contact_id,
-                    "window_active": window_active,
-                    "stage": conv["stage"],
-                    "status": status,
-                    "note": note,
-                    "first_message_text": first_msg,
-                    "sent_at": now_ts,
-                    "channel": "tiktok",
-                }
-            )
+        parts = _draft_parts(candidate)
+        text_source = "comment_ledger_draft"
+        if not parts:
+            parts = split_message(str((intents_cfg.get(intent) or {}).get("offense_first_message") or ""))
+            text_source = "config"
+        if not parts:
+            skipped.append({**base, "intent": intent, "reason": "no_first_message_text"})
             continue
 
-        # Live mode: obey TikTok's 48h window rule — only call API when contact + active window exist.
-        if not contact_id or not window_active:
-            status = "blocked_no_48h_window"
-            err = "no_sendpulse_contact_id" if not contact_id else "tiktok_48h_window_closed"
-            msg_id = ledger.record_message(
-                conversation_id=conv["id"],
-                user_handle=user_handle,
-                source_comment_id=comment_id,
-                direction="out",
-                mode="offense",
-                first_message=True,
-                intent=intent_name,
-                text=first_msg,
-                ts=now_ts,
-                channel="tiktok",
-                sendpulse_contact_id=contact_id,
-                status=status,
-                error=err,
-            )
-            planned.append(
-                {
-                    "ledger_message_id": msg_id,
-                    "user_handle": user_handle,
-                    "source_comment_id": comment_id,
-                    "intent": intent_name,
-                    "broker": broker_hint,
-                    "sendpulse_contact_id": contact_id,
-                    "window_active": False,
-                    "stage": conv["stage"],
-                    "status": status,
-                    "error": err,
-                    "first_message_text": first_msg,
-                    "sent_at": now_ts,
-                    "channel": "tiktok",
-                }
-            )
+        entry = {
+            **base,
+            "intent": intent,
+            "first_message_text": "\n".join(parts),
+            "parts": parts,
+            "text_source": text_source,
+            "source_comment_context": candidate.get("context") or "",
+        }
+
+        if browser is None:
+            planned.append(entry)
+            _record_plan(ledger, entry, mode="offense", first_message=True)
+            sent_this_run.add(handle.casefold())
             continue
 
-        send_res = sp_client.send_text_message(str(contact_id), first_msg, dry_run=False)
-        msg_id = ledger.record_message(
-            conversation_id=conv["id"],
-            user_handle=user_handle,
-            source_comment_id=comment_id,
-            direction="out",
-            mode="offense",
-            first_message=True,
-            intent=intent_name,
-            text=first_msg,
-            ts=now_ts,
-            channel="tiktok",
-            sendpulse_contact_id=contact_id,
-            sendpulse_message_id=send_res.message_id,
-            status=send_res.status,
-            error=send_res.error,
+        allowed, reason, wait_s = browser.check_pace(
+            hour_count=ledger.count_outbound_since(_iso(ref - timedelta(hours=1))),
+            day_count=ledger.count_outbound_since(_iso(ref - timedelta(hours=24))),
+            last_out_at=_parse_iso(ledger.last_outbound_at()),
+            now=ref,
         )
-        if send_res.ok:
-            ledger.increment_outbound_in_window(user_handle, now_iso=now_ts)
-            conv = ledger.advance_stage(user_handle, "dm_first_sent", now_iso=now_ts)
+        if not allowed:
+            # Not a skip: this person is still owed a DM, the window is just shut. Say when.
+            stopped = reason
+            skipped.append({**base, "intent": intent, "reason": f"paced:{reason}", "wait_s": round(wait_s, 1)})
+            break
 
-        planned.append(
-            {
-                "ledger_message_id": msg_id,
-                "user_handle": user_handle,
-                "source_comment_id": comment_id,
-                "intent": intent_name,
-                "broker": broker_hint,
-                "sendpulse_contact_id": contact_id,
-                "window_active": True,
-                "stage": conv["stage"],
-                "status": send_res.status,
-                "sendpulse_message_id": send_res.message_id,
-                "first_message_text": first_msg,
-                "sent_at": now_ts,
-                "channel": "tiktok",
-            }
-        )
+        try:
+            result = browser.send_dm(handle, parts)
+        except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
+            raise
+        except DmRefused as exc:
+            ledger.mark_needs_human(handle, f"dm_refused:{exc.kind}")
+            skipped.append({**base, "intent": intent, "reason": f"refused:{exc.kind}", "detail": exc.detail})
+            sent_this_run.add(handle.casefold())
+            continue
+        except Exception as exc:
+            skipped.append({**base, "intent": intent, "reason": f"failed:{type(exc).__name__}"})
+            continue
+
+        entry["status"] = result["status"]
+        entry["sent_at"] = utc_now_iso()
+        planned.append(entry)
+        _record_plan(ledger, entry, mode="offense", first_message=True, status=result["status"])
+        sent_this_run.add(handle.casefold())
 
     return {
-        "ok": True,
-        "dry_run": dry_run,
-        "comment_ledger": str(comment_ledger_path),
-        "total_comments_read": len(comments),
+        "generated_at": utc_now_iso(),
+        "mode": "live" if live else "dry_run",
+        "dry_run": not live,
+        "source_ledger": str(Path(comment_ledger_path)),
+        "source_shape": source["shape"],
+        "total_comments_read": source["comments_read"],
+        "rows_by_kind": source.get("rows_by_kind", {}),
+        "keyword_matched_not_dmed": source["keyword_matched_not_dmed"],
+        "note": _offense_note(source, planned),
         "planned_count": len(planned),
         "skipped_count": len(skipped),
+        "stopped_reason": stopped,
         "planned": planned,
         "skipped": skipped,
     }
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="bl-dm",
-        description="Black Liquidity TikTok DM automation (SendPulse).",
+def _offense_note(source: dict[str, Any], planned: list[dict[str, Any]]) -> str:
+    """Why the run planned nobody, said plainly, so a silent zero is never mistaken for success."""
+    if planned:
+        return ""
+    kinds = source.get("rows_by_kind") or {}
+    if source["shape"] == "actions" and not kinds.get("dm"):
+        return ("no candidate: the comment replier writes a kind='dm' row only for a user it approved "
+                "for a first DM, and this ledger has none yet (a reply or a skip row is NOT an "
+                "approval to open a conversation, and a message request to a non-follower is a one-off)")
+    if not source["candidates"]:
+        return "no candidate rows in this ledger"
+    return "every candidate was skipped: see `skipped`"
+
+
+def _record_plan(
+    ledger: DMLedger,
+    entry: dict[str, Any],
+    *,
+    mode: str,
+    first_message: bool,
+    status: str = "dry_run",
+    direction: str = "out",
+) -> None:
+    """One ledger row per message part. In a dry run every row is status='dry_run' and consumes nothing."""
+    handle = entry["user_handle"]
+    conv = ledger.upsert_conversation(
+        handle,
+        source_comment_id=entry.get("source_comment_id") or None,
+        intent=entry.get("intent") or None,
+        stage="dm_first_sent" if (mode == "offense" and status != "dry_run") else "commented",
     )
+    for index, part in enumerate(entry.get("parts") or [entry.get("first_message_text", "")]):
+        ledger.record_message(
+            conversation_id=conv["id"],
+            user_handle=handle,
+            source_comment_id=entry.get("source_comment_id") or None,
+            direction=direction,
+            mode=mode,
+            first_message=bool(first_message and index == 0),
+            intent=entry.get("intent") or None,
+            text=str(part),
+            status=status,
+        )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 4. DEFENSE — answer a thread the user opened, or escalate it
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def _inbound_external_id(handle: str, text: str) -> str:
+    """A stable id for an incoming message, so re-reading a thread does not duplicate it."""
+    digest = hashlib.sha256(f"{handle.casefold()}\x00{text}".encode("utf-8")).hexdigest()[:20]
+    return f"in:{digest}"
+
+
+def run_defense(
+    targets: list[str],
+    *,
+    ledger: DMLedger,
+    config: dict[str, Any],
+    browser: BlDmBrowser,
+    private_vars: dict[str, str],
+    live: bool = False,
+) -> dict[str, Any]:
+    """Read each thread, then answer it, escalate it, or leave it — never a guess."""
+    handled: list[dict[str, Any]] = []
+    for handle in targets:
+        state = browser.read_thread(handle)
+        base = {"user_handle": handle, "exists": state.exists}
+        if state.exists is None:
+            ledger.upsert_conversation(handle, stage="commented")
+            ledger.mark_needs_human(handle, f"thread_unreadable:{state.detail}")
+            handled.append({**base, "action": "needs_human", "reason": f"thread_unreadable:{state.detail}"})
+            continue
+        if not state.exists:
+            handled.append({**base, "action": "none", "reason": "no_thread"})
+            continue
+
+        incoming = state.incoming_text
+        if incoming:
+            conv = ledger.upsert_conversation(handle, stage="replied")
+            external = _inbound_external_id(handle, incoming)
+            if not ledger.has_external_id(external):
+                ledger.record_message(
+                    conversation_id=conv["id"], user_handle=handle, direction="in", mode="defense",
+                    intent=None, text=incoming, status="received", external_id=external,
+                )
+
+        reason = needs_human_reason(incoming, config, has_media=state.has_media)
+        if reason:
+            ledger.upsert_conversation(handle, stage="replied" if incoming else "commented")
+            ledger.mark_needs_human(handle, reason)
+            handled.append({**base, "action": "needs_human", "reason": reason,
+                            "incoming_text": incoming})
+            continue
+
+        choice = choose_reply(incoming, config, private_vars)
+        parts = split_message(choice["text"])
+        if not parts:
+            ledger.mark_needs_human(handle, "no_reply_text")
+            handled.append({**base, "action": "needs_human", "reason": "no_reply_text"})
+            continue
+
+        entry = {
+            "user_handle": handle,
+            "intent": choice["intent"],
+            "first_message_text": "\n".join(parts),
+            "parts": parts,
+            "reply_kind": choice["kind"],
+            "broker": choice["broker"],
+        }
+        if not live or browser.dry_run:
+            _record_plan(ledger, entry, mode="defense", first_message=False)
+            handled.append({**base, "action": "would_reply", "reason": "", **entry})
+            continue
+        try:
+            result = browser.send_dm(handle, parts)
+        except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
+            raise
+        except DmRefused as exc:
+            ledger.mark_needs_human(handle, f"dm_refused:{exc.kind}")
+            handled.append({**base, "action": "needs_human", "reason": f"refused:{exc.kind}"})
+            continue
+        entry["sent_at"] = utc_now_iso()
+        _record_plan(ledger, entry, mode="defense", first_message=False, status=result["status"])
+        ledger.advance_stage(handle, "closing_sent" if choice["is_closing"] else "intent_matched")
+        handled.append({**base, "action": "replied", **entry})
+
+    return {
+        "generated_at": utc_now_iso(),
+        "mode": "live" if live else "dry_run",
+        "dry_run": not live,
+        "handled_count": len(handled),
+        "needs_human_count": sum(1 for h in handled if h["action"] == "needs_human"),
+        "handled": handled,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 5. CLI
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    raw = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _build_browser(args: argparse.Namespace, config: dict[str, Any], *, dry_run: bool | None = None) -> BlDmBrowser:
+    return BlDmBrowser(
+        cdp_url=args.cdp_url or DEFAULT_CDP,
+        state_dir=args.state_dir,
+        dry_run=(not args.live) if dry_run is None else dry_run,
+        config=config,
+    )
+
+
+def _add_common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR),
+                        help=f"runtime state + sqlite ledger (default {DEFAULT_STATE_DIR})")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="path to bl-dm.yaml")
+    parser.add_argument("--cdp-url", default=None, help="Browser Home CDP endpoint")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="bl_dm", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_offense = sub.add_parser(
-        "offense",
-        help="Read bl_comment_reply SQLite ledger and plan/send first DMs (dry-run default).",
-    )
-    p_offense.add_argument(
-        "--from-comment-ledger",
-        required=True,
-        help="Path to bl_comment_reply SQLite ledger (opened read-only).",
-    )
-    p_offense.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to config/bl-dm.yaml.")
-    p_offense.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="State dir outside repo.")
-    p_offense.add_argument(
-        "--live",
-        action="store_true",
-        help="Enable live sending (requires BL_DM_LIVE=1 AND <state-dir>/LIVE_APPROVED with Q- id).",
-    )
+    probe = sub.add_parser("probe", help="read the inbox (and one thread) and send NOTHING")
+    _add_common(probe)
+    probe.add_argument("--handle", default=None, help="also read this thread")
 
-    p_def = sub.add_parser(
-        "defense-test",
-        help="Test Thai/English intent matching and preview the defense/closing reply.",
-    )
-    p_def.add_argument("text", help="Incoming DM text to test.")
-    p_def.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to config/bl-dm.yaml.")
-    p_def.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="State dir for private.yaml.")
-    p_def.add_argument("--broker", default=None, help="Optional broker override (exness|xm).")
+    offense = sub.add_parser("offense", help="first DM to every commenter the replier matched")
+    _add_common(offense)
+    offense.add_argument("--from-comment-ledger", required=True, help="bl_comment_reply ledger.sqlite3")
+    offense.add_argument("--intent", default=None, help="script to use when the ledger has no intent")
+    offense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
-    p_rep = sub.add_parser(
-        "report",
-        help="Output JSON funnel report (conversations, first messages, open/no-reply list).",
-    )
-    p_rep.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="State dir outside repo.")
+    defense = sub.add_parser("defense", help="answer incoming DMs (one handle, or every unread thread)")
+    _add_common(defense)
+    defense.add_argument("--handle", action="append", default=[], help="repeatable")
+    defense.add_argument("--inbox", action="store_true", help="every unread thread in the inbox")
+    defense.add_argument("--limit", type=int, default=10, help="max threads from --inbox")
+    defense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
-    p_srv = sub.add_parser(
-        "serve",
-        help="Run local SendPulse webhook server bound to 127.0.0.1.",
-    )
-    p_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1).")
-    p_srv.add_argument("--port", type=int, default=8765, help="Bind port (default 8765).")
-    p_srv.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="Path to config/bl-dm.yaml.")
-    p_srv.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR), help="State dir outside repo.")
-    p_srv.add_argument(
-        "--live",
-        action="store_true",
-        help="Enable live replies (requires BL_DM_LIVE=1 AND <state-dir>/LIVE_APPROVED with Q- id).",
-    )
+    test = sub.add_parser("defense-test", help="what would we answer this text, and why")
+    _add_common(test)
+    test.add_argument("text")
+
+    report = sub.add_parser("report", help="funnel stages, first messages, needs_human list")
+    _add_common(report)
 
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
+    config = load_config(args.config)
+    if args.cdp_url:
+        config = {**config, "cdp_url": args.cdp_url}
 
     if args.command == "defense-test":
-        config = load_config(args.config)
         private_vars = load_private_vars(args.state_dir)
-        decision = select_defense_reply(
-            args.text,
-            config=config,
-            existing_broker=args.broker,
-            private_vars=private_vars,
-        )
-        print(json.dumps(decision, ensure_ascii=False, indent=2))
-        return 0
+        hits = rank_intents(args.text, config)
+        reason = needs_human_reason(args.text, config)
+        choice = choose_reply(args.text, config, private_vars) if not reason else {}
+        _print({
+            "text": args.text,
+            "match": match_intent(args.text, config).to_dict(),
+            "all_matches": [m.to_dict() for m in hits],
+            "specific_intents": specific_intents(hits, config),
+            "needs_human": reason,
+            "broker": detect_broker(args.text, config) or "",
+            "reply_kind": choice.get("kind", ""),
+            "is_closing": bool(choice.get("is_closing")),
+            "reply_text": choice.get("text", ""),
+            "reply_parts": split_message(choice.get("text", "")) if choice else [],
+        })
+        return EXIT_OK
 
     if args.command == "report":
         with DMLedger(args.state_dir) as ledger:
-            report = ledger.build_report()
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0
+            _print(ledger.build_report())
+        return EXIT_OK
+
+    if args.command == "probe":
+        # A probe never sends, so it is a dry run whatever the environment says; it reports what a
+        # live run would need (browser.probe carries the gate's answer).
+        browser = _build_browser(args, config, dry_run=True)
+        try:
+            _print(browser.probe(args.handle))
+            return EXIT_OK
+        except (SignedOut, VerificationWall) as exc:
+            _print({"error": f"{type(exc).__name__}: {exc}"})
+            return EXIT_SIGNED_OUT
+        except LiveGateBlocked as exc:
+            _print({"error": str(exc)})
+            return EXIT_LIVE_REFUSED
+        finally:
+            browser.close()
 
     if args.command == "offense":
-        config = load_config(args.config)
-        private_vars = load_private_vars(args.state_dir)
-        dry_run = not bool(args.live)
         with DMLedger(args.state_dir) as ledger:
-            result = run_offense(
-                args.from_comment_ledger,
-                ledger=ledger,
-                config=config,
-                private_vars=private_vars,
-                dry_run=dry_run,
-            )
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
-
-    if args.command == "serve":
-        config = load_config(args.config)
-        private_vars = load_private_vars(args.state_dir)
-        dry_run = not bool(args.live)
-        with DMLedger(args.state_dir) as ledger:
-            server = create_webhook_server(
-                host=args.host,
-                port=args.port,
-                ledger=ledger,
-                config=config,
-                private_vars=private_vars,
-                dry_run=dry_run,
-            )
-            print(
-                json.dumps(
-                    {
-                        "listening": f"http://{args.host}:{args.port}",
-                        "dry_run": dry_run,
-                        "state_dir": str(ledger.state_dir),
-                    },
-                    ensure_ascii=False,
-                ),
-                flush=True,
-            )
+            browser = _build_browser(args, config)
             try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
+                if args.live:
+                    # Fail before reading anything if the live gate is shut: never a half-run.
+                    ok, refusal = check_live_gate(args.state_dir)
+                    if not ok:
+                        _print({"error": f"live refused: {refusal}"})
+                        return EXIT_LIVE_REFUSED
+                out = run_offense(
+                    args.from_comment_ledger,
+                    ledger=ledger,
+                    config=config,
+                    browser=None if not args.live else browser,
+                    forced_intent=args.intent,
+                    live=args.live,
+                )
+                _print(out)
+                return EXIT_PACE_BLOCKED if out["stopped_reason"] and not out["planned_count"] else EXIT_OK
+            except LiveGateBlocked as exc:
+                _print({"error": str(exc)})
+                return EXIT_LIVE_REFUSED
+            except (SignedOut, VerificationWall) as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}"})
+                return EXIT_SIGNED_OUT
+            except (FileNotFoundError, NeverClick, PaceBlocked) as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}"})
+                return EXIT_ERROR
             finally:
-                server.server_close()
-        return 0
+                browser.close()
 
-    parser.error(f"Unknown command: {args.command}")
-    return 2
+    if args.command == "defense":
+        with DMLedger(args.state_dir) as ledger:
+            browser = _build_browser(args, config)
+            try:
+                if args.live:
+                    ok, refusal = check_live_gate(args.state_dir)
+                    if not ok:
+                        _print({"error": f"live refused: {refusal}"})
+                        return EXIT_LIVE_REFUSED
+                targets = list(args.handle)
+                if args.inbox:
+                    for item in browser.read_inbox(args.limit):
+                        handle = item.get("handle") or ""
+                        if handle and item.get("unread"):
+                            targets.append(handle)
+                targets = list(dict.fromkeys(t for t in targets if t))
+                if not targets:
+                    _print({"mode": "live" if args.live else "dry_run", "handled_count": 0,
+                            "needs_human_count": 0, "handled": [],
+                            "note": "no target: pass --handle <handle> or --inbox"})
+                    return EXIT_OK
+                out = run_defense(
+                    targets,
+                    ledger=ledger,
+                    config=config,
+                    browser=browser,
+                    private_vars=load_private_vars(args.state_dir),
+                    live=args.live,
+                )
+                _print(out)
+                return EXIT_OK
+            except LiveGateBlocked as exc:
+                _print({"error": str(exc)})
+                return EXIT_LIVE_REFUSED
+            except (SignedOut, VerificationWall) as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}"})
+                return EXIT_SIGNED_OUT
+            except (NeverClick, PaceBlocked) as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}"})
+                return EXIT_ERROR
+            finally:
+                browser.close()
+
+    return EXIT_ERROR
 
 
-if __name__ == "__main__":
+def _print(payload: dict[str, Any]) -> None:
+    json.dump(payload, sys.stdout, ensure_ascii=False, indent=2, default=str)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())

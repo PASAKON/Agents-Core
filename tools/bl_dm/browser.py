@@ -1,0 +1,740 @@
+"""Black Liquidity TikTok DM driver — Playwright over CDP against the ONE signed-in Browser Home.
+
+Why a browser: TikTok's DM API needs a Business account, and BL is a personal one (CEO,
+Q-20261216-1544-4588). The Browser Home on contabo:9282 is already signed in as BL, so this driver
+never logs in, never opens a second profile, and never types a password. Same shape as
+``tools/bl_comment_reply.py``: selectors are tuples (newest first, ``pick()`` takes the first that
+matches), every click goes through one veto, and anything that cannot be proven is a refusal.
+
+Safety, in the order it is enforced:
+1. ``dry_run`` is the default. A dry run navigates and reads; it never types and never sends.
+2. Live needs BOTH ``BL_DM_LIVE=1`` in the environment AND ``<state>/LIVE_APPROVED`` holding the
+   CEO's ``Q-...`` card id (the same gate as ``tools/bl_comment_reply.py``).
+3. Pacing: 3 DMs an hour, 12 a day, a minimum gap between two of them, and nothing 00:00-07:00 TH.
+4. One first message per person, ever — a message request to a non-follower is a single attempt
+   (see ``research/2026-12-16-tiktok-personal-dm-limits-and-comment-reply-api.md``).
+5. Never click Delete / Block / Report / Unfollow. A control that reads like one stops the run.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta, timezone
+import os
+from pathlib import Path
+import random
+import re
+from typing import Any, Iterable, Sequence
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+DEFAULT_CDP = "http://127.0.0.1:9282"
+DEFAULT_STATE_DIR = Path("/opt/MoonieXHQ/Work/bl-dm/state")
+MESSAGES_URL = "https://www.tiktok.com/messages"
+PROFILE_URL = "https://www.tiktok.com/@{handle}"
+
+TH_TZ = ZoneInfo("Asia/Bangkok")
+
+# The CEO's rule (CTO-FEEDBACK 2026-12-17): an outgoing script goes out as short messages, in order.
+PART_MAX_CHARS = 300
+PART_GAP_MIN_S = 3.0
+PART_GAP_MAX_S = 8.0
+
+# Exits: 0 ok · 1 error · 4 signed out · 5 the live gate refused.
+EXIT_OK, EXIT_ERROR, EXIT_SIGNED_OUT, EXIT_LIVE_REFUSED = 0, 1, 4, 5
+
+_APPROVAL_RE = re.compile(r"Q-[A-Za-z0-9-]{6,}")
+_DM_OPEN_OK_RE = re.compile(r"^\s*(message|messages|ข้อความ|ส่งข้อความ)\s*$", re.I)
+# One veto, every click, every purpose. A label that reads like one of these is never clicked.
+_NEVER_CLICK_RE = re.compile(
+    r"delete|remove|block|unblock|report|unfollow|ban\b|restrict|"
+    r"ลบ|บล็อก|รายงาน|เลิกติดตาม|ลบบทสนทนา|ปิดกั้น",
+    re.I,
+)
+_LOGIN_RE = re.compile(r"/(login|signup|passport)", re.I)
+_VERIFY_RE = re.compile(r"captcha|verify|ยืนยันตัวตน|are you a robot", re.I)
+
+# A DOM node inside a bubble that means "this is not text": the bot must not guess at it.
+_MEDIA_SEL = (
+    "img[src]",
+    "video",
+    "[data-e2e*='sticker' i]",
+    "[class*='Sticker' i]",
+    "[class*='Emoji' i]",
+)
+
+# TikTok Studio's own hooks (data-e2e) first — they are what the reference driver found on the live
+# page; the class/aria fallbacks survive a re-skin. UNVERIFIED for the DM surfaces: the CTO runs the
+# live probe, and a selector that matches nothing is reported as `unreadable`, never guessed past.
+SEL: dict[str, tuple[str, ...]] = {
+    "dm_conv_row": ("[data-e2e='chat-list-item']", "[class*='ConversationItem']", "[class*='conversation-item']"),
+    "dm_conv_unread": ("[class*='unread' i]", "[class*='Unread' i]", "[data-e2e*='unread' i]"),
+    "dm_conv_link": ("a[href*='/messages/']", "a[href^='/@']"),
+    "profile_message_btn": ("[data-e2e='message-button']", "[class*='MessageButton']"),
+    "dm_bubble": ("[data-e2e='chat-item']", "[class*='ChatItem']", "[class*='message-item']"),
+    "dm_bubble_ours": ("[data-e2e='chat-item'][class*='self' i]", "[class*='ChatItem'][class*='Self' i]"),
+    "dm_composer": ("[data-e2e='chat-input'] [contenteditable='true']", "[contenteditable='true']"),
+    "dm_send": ("[data-e2e='chat-send']", "button[aria-label*='send' i]"),
+    "dm_closed_notice": ("[data-e2e='chat-disabled']", "[class*='cannot-send' i]", "[class*='CannotSend' i]"),
+    "notice": ("[role='alert']", "[class*='Toast' i]", "[class*='toast' i]"),
+}
+
+
+class LiveGateBlocked(RuntimeError):
+    """Live mode was asked for without both keys: env BL_DM_LIVE=1 and <state>/LIVE_APPROVED (Q-…)."""
+
+
+class DmRefused(RuntimeError):
+    """send_dm stopped BEFORE the first keystroke: the thread already holds messages, or DMs are closed."""
+
+    def __init__(self, kind: str, detail: str = ""):
+        super().__init__(f"{kind}: {detail}".strip(": "))
+        self.kind, self.detail = kind, detail
+
+
+class NeverClick(RuntimeError):
+    """A control whose label is a destructive action. Stop the whole run, never work around it."""
+
+
+class StepFailed(RuntimeError):
+    """A click or a keystroke that did not happen, named by purpose, so a log can say which one."""
+
+
+class SignedOut(RuntimeError):
+    """The Browser Home is on a login page: no session, nothing may be driven."""
+
+
+class VerificationWall(RuntimeError):
+    """A captcha / verification wall is on screen. Never solved, never dismissed."""
+
+
+class PaceBlocked(RuntimeError):
+    """Pacing refused this send (hour cap, day cap, min gap, or quiet hours)."""
+
+    def __init__(self, reason: str, wait_s: float = 0.0):
+        super().__init__(reason)
+        self.reason, self.wait_s = reason, wait_s
+
+
+@dataclass(frozen=True)
+class DmMessage:
+    """One bubble in a thread, read as DOM text. `kind` is 'text' or why it is not: image/video/sticker."""
+
+    direction: str            # in | out
+    kind: str                 # text | image | video | sticker | unknown
+    text: str = ""
+
+    @property
+    def is_text(self) -> bool:
+        return self.kind == "text" and bool(self.text.strip())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"direction": self.direction, "kind": self.kind, "text": self.text}
+
+
+@dataclass
+class ThreadState:
+    """What one conversation looks like right now. Read-only: nothing is typed to learn it."""
+
+    handle: str
+    exists: bool | None = None          # None = could not be told (unreadable/offline), never "no"
+    messages: list[DmMessage] = field(default_factory=list)
+    detail: str = ""
+
+    @property
+    def has_media(self) -> bool:
+        return any(m.kind in ("image", "video", "sticker", "unknown") for m in self.messages)
+
+    @property
+    def incoming_text(self) -> str:
+        """The newest incoming run of text, joined: the whole text, per the CEO's rule."""
+        parts: list[str] = []
+        for m in reversed(self.messages):
+            if m.direction != "in":
+                break
+            if not m.is_text:
+                break
+            parts.append(m.text.strip())
+        return "\n".join(reversed(parts)).strip()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "handle": self.handle,
+            "exists": self.exists,
+            "detail": self.detail,
+            "has_media": self.has_media,
+            "messages": [m.to_dict() for m in self.messages],
+        }
+
+
+def split_message(text: str, limit: int = PART_MAX_CHARS) -> list[str]:
+    """Split one script into short messages, breaking on a line, then a sentence, then a space.
+
+    CEO 2026-12-17 (CTO-FEEDBACK): "split into short messages (<=300 chars each, break on
+    sentence/line), send them in order with 3-8 s gaps, ledger each part". Thai writes whole clauses
+    without spaces, so a unit that is longer than the limit even after the space-split is hard-cut:
+    EVERY returned part is <= limit, which is the only part of this that is a promise.
+    """
+    body = (text or "").strip()
+    if not body:
+        return []
+    if len(body) <= limit:
+        return [body]
+
+    parts: list[str] = []
+    current = ""
+    for atom in _atoms(body, limit):
+        if not current:
+            current = atom
+        elif len(current) + 1 + len(atom) <= limit:
+            current = f"{current} {atom}"
+        else:
+            parts.append(current)
+            current = atom
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _atoms(text: str, limit: int) -> list[str]:
+    """The pieces the packer fills with, in order of preference: line, sentence, word, hard cut."""
+    out: list[str] = []
+    for line in re.split(r"\n+", text):
+        line = (line or "").strip()
+        if not line:
+            continue
+        if len(line) <= limit:
+            out.append(line)
+            continue
+        for sentence in re.split(r"(?<=[.!?。！？])(?=\S)", line):
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            if len(sentence) <= limit:
+                out.append(sentence)
+                continue
+            for word in sentence.split(" "):
+                word = word.strip()
+                if not word:
+                    continue
+                if len(word) <= limit:
+                    out.append(word)
+                else:
+                    # No break point at all (common in Thai): cut it, but never past `limit`.
+                    out.extend(word[i : i + limit] for i in range(0, len(word), limit))
+    return out
+
+
+def check_live_gate(state_dir: str | Path = DEFAULT_STATE_DIR, env: dict[str, str] | None = None) -> tuple[bool, str]:
+    """Live mode needs three keys: the caller's --live, env BL_DM_LIVE=1, and <state>/LIVE_APPROVED
+    holding the CEO's Q-... approval id. Returns (ok, refusal)."""
+    env = os.environ if env is None else env
+    if env.get("BL_DM_LIVE") != "1":
+        return False, "BL_DM_LIVE=1 is not set (dry-run is the default; live is opt-in per run)"
+    f = Path(state_dir) / "LIVE_APPROVED"
+    try:
+        qid = f.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False, f"{f} is missing (it holds the CEO's approval id after the dry-run card)"
+    if not _APPROVAL_RE.fullmatch(qid):
+        return False, f"{f} must hold a Q-... approval id, not {qid[:24]!r}"
+    return True, ""
+
+
+def pick(scope: Any, key: str) -> Any:
+    """The locator of the first SEL[key] entry that matches anything right now."""
+    last = None
+    for selector in SEL[key]:
+        loc = scope.locator(selector)
+        last = loc
+        try:
+            if loc.count():
+                return loc
+        except Exception:
+            continue
+    return last if last is not None else scope.locator(SEL[key][0])
+
+
+def control_labels(loc: Any) -> list[str]:
+    """EVERY label a control carries: its text, its aria-label and its title.
+
+    All three, not the first one found: a control can read "Send" while its aria-label says
+    "Delete", and the veto must see the one that describes what the click really does (found by
+    test_a_send_control_that_reads_destructive_stops_the_run, 2026-12-17).
+    """
+    labels: list[str] = []
+    for read in (
+        lambda: loc.inner_text(),
+        lambda: loc.get_attribute("aria-label"),
+        lambda: loc.get_attribute("title"),
+    ):
+        try:
+            text = read()
+        except Exception:
+            continue
+        if text and str(text).strip():
+            labels.append(" ".join(str(text).split())[:60])
+    return labels
+
+
+def control_label(loc: Any) -> str:
+    """The label to name a control by in a log line."""
+    labels = control_labels(loc)
+    return labels[0] if labels else ""
+
+
+def refuse_never_click(*labels: str) -> None:
+    """Refuse if ANY of a control's labels reads like a destructive action."""
+    for label in labels:
+        if _NEVER_CLICK_RE.search(label or ""):
+            raise NeverClick(f"refusing to click {label!r}: a destructive control is never clicked")
+
+
+def _is_login_url(url: str) -> bool:
+    return bool(_LOGIN_RE.search(urlsplit(url or "").path))
+
+
+class BlDmBrowser:
+    """The DM driver. One instance per run; `dry_run=True` (the default) never types and never sends.
+
+    `page` is injectable so tests drive the whole class against synthetic HTML with no browser and no
+    network; the live path connects to the Browser Home over CDP and reuses the signed-in tab.
+    """
+
+    def __init__(
+        self,
+        *,
+        cdp_url: str = DEFAULT_CDP,
+        state_dir: str | Path = DEFAULT_STATE_DIR,
+        dry_run: bool = True,
+        page: Any = None,
+        config: dict[str, Any] | None = None,
+        env: dict[str, str] | None = None,
+        rng: random.Random | None = None,
+        pace: float = 1.0,
+        now: Any = None,
+    ) -> None:
+        self.cdp_url = cdp_url
+        self.state_dir = Path(state_dir)
+        self.dry_run = bool(dry_run)
+        self.page = page
+        self.config = config or {}
+        self.env = os.environ if env is None else env
+        self.rng = rng or random.Random(7)
+        self.pace = pace
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._pw = None
+        self._browser = None
+        self._inbox_loaded = False
+        self._open_thread_handle = ""
+        self._inbox_cache: list[dict[str, Any]] = []
+
+    # ── connection ────────────────────────────────────────────────────────────────────────────
+    def _ensure_page(self) -> Any:
+        """Connect to the Browser Home and pick the tab: the messages page when it is already open,
+        else any tiktok.com tab, else the first. NEVER blind `pages[0]` (a stray tab would be driven)."""
+        if self.page is not None:
+            return self.page
+        from playwright.sync_api import sync_playwright
+
+        self._pw = sync_playwright().start()
+        self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
+        ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
+        pages = list(getattr(ctx, "pages", None) or [])
+        for want in (MESSAGES_URL, "tiktok.com"):
+            for page in pages:
+                try:
+                    if want in (page.url or ""):
+                        self.page = page
+                        return page
+                except Exception:
+                    continue
+        self.page = pages[0] if pages else ctx.new_page()
+        return self.page
+
+    def close(self) -> None:
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            pass
+        self._pw = None
+
+    def __enter__(self) -> "BlDmBrowser":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    # ── page helpers ──────────────────────────────────────────────────────────────────────────
+    def _wait(self, lo_ms: float = 1200.0, hi_ms: float = 2600.0) -> None:
+        self.page.wait_for_timeout(int(self.rng.uniform(lo_ms, hi_ms) * self.pace))
+
+    def _guard_page(self) -> None:
+        """Refuse to drive a page that is not the signed-in BL session."""
+        try:
+            url = self.page.url or ""
+        except Exception:
+            url = ""
+        if _is_login_url(url):
+            raise SignedOut(f"Browser Home is on a login page ({urlsplit(url).path})")
+        try:
+            body = self.page.inner_text("body")[:4000]
+        except Exception:
+            return
+        if _VERIFY_RE.search(body):
+            raise VerificationWall("a captcha or verification wall is on screen; never solved here")
+
+    def _click(self, loc: Any, purpose: str) -> None:
+        """EVERY click the driver makes. The destructive-control veto runs first, always."""
+        label = control_label(loc)
+        refuse_never_click(*control_labels(loc))
+        try:
+            loc.click()
+        except Exception as exc:
+            raise StepFailed(f"click on the {purpose} control did not happen "
+                             f"({type(exc).__name__}; the control reads {label!r})") from exc
+
+    def _goto(self, url: str) -> None:
+        self.page.goto(url, wait_until="domcontentloaded")
+        self._wait()
+        self._guard_page()
+
+    def limit_notice(self) -> str | None:
+        """Text of a visible TikTok limit / warning notice, else None. Never dismissed, never solved."""
+        try:
+            texts = pick(self.page, "notice").all_inner_texts()
+        except Exception:
+            return None
+        joined = " ".join(" ".join(t.split()) for t in texts)[:400]
+        if not joined:
+            return None
+        return joined if re.search(r"limit|slow down|too (many|fast)|จำกัด|ช้า|บ่อยเกิน", joined, re.I) else None
+
+    # ── reading (always allowed, in both modes) ───────────────────────────────────────────────
+    def read_inbox(self, limit: int = 25) -> list[dict[str, Any]]:
+        """READ ONLY: the conversation list, newest first, with the unread ones marked.
+
+        One navigation, no click, no typing — this is how defense mode finds new incoming DMs.
+        """
+        self._ensure_page()
+        self._goto(MESSAGES_URL)
+        rows = pick(self.page, "dm_conv_row")
+        try:
+            count = rows.count()
+        except Exception as exc:
+            raise StepFailed(f"the conversation list did not read ({type(exc).__name__})") from exc
+        if not count:
+            self._inbox_cache = []
+            self._inbox_loaded = True
+            return []
+
+        items: list[dict[str, Any]] = []
+        for i in range(min(count, limit)):
+            row = rows.nth(i)
+            raw = _row_text(row)
+            items.append(
+                {
+                    "index": i,
+                    "display_name": raw[:80],
+                    "handle": _handle_from_text(raw),
+                    "unread": bool(_row_unread(row)),
+                }
+            )
+        self._inbox_cache = items
+        self._inbox_loaded = True
+        return items
+
+    def _open_thread(self, handle: str) -> None:
+        """Profile -> Message button. An open, never a send. Any other label is a refusal."""
+        if self._open_thread_handle == handle.casefold():
+            return
+        self._goto(PROFILE_URL.format(handle=handle.lstrip("@")))
+        btn = pick(self.page, "profile_message_btn")
+        if not btn.count():
+            raise DmRefused("blocked", "no Message button on the profile: DMs closed, or not allowed")
+        first = btn.first
+        labels = control_labels(first)
+        # Lenient here on purpose (any label may say Message) while the destructive veto is strict:
+        # an unclear control is a refusal, never a guess.
+        if not any(_DM_OPEN_OK_RE.search(label or "") for label in labels):
+            raise DmRefused("blocked", f"refusing to click {labels or ['?']}: not the Message control")
+        self._click(first, "dm_open")
+        self._open_thread_handle = handle.casefold()
+        self._wait()
+
+    def read_thread(self, handle: str) -> ThreadState:
+        """READ ONLY: the bubbles of one conversation, as DOM text.
+
+        An image / sticker / video bubble is reported by `kind`, never described and never guessed at
+        (CEO 2026-12-17: "Read DMs as DOM text, never screenshots").
+        """
+        self._ensure_page()
+        try:
+            self._open_thread(handle)
+        except (SignedOut, VerificationWall):
+            raise
+        except DmRefused as exc:
+            return ThreadState(handle=handle, exists=False, detail=exc.detail or exc.kind)
+        except Exception as exc:
+            return ThreadState(handle=handle, exists=None, detail=type(exc).__name__)
+
+        try:
+            bubbles = pick(self.page, "dm_bubble")
+            count = bubbles.count()
+        except Exception as exc:
+            return ThreadState(handle=handle, exists=None, detail=f"unreadable:{type(exc).__name__}")
+        if not count:
+            return ThreadState(handle=handle, exists=False, detail="no messages in the thread")
+
+        ours = set()
+        try:
+            our_count = pick(self.page, "dm_bubble_ours").count()
+            ours = set(range(count - our_count, count)) if our_count else set()
+        except Exception:
+            ours = set()
+
+        messages: list[DmMessage] = []
+        for i in range(count):
+            row = bubbles.nth(i)
+            direction = "out" if i in ours else "in"
+            media = _media_kind(row)
+            if media:
+                messages.append(DmMessage(direction=direction, kind=media))
+                continue
+            messages.append(DmMessage(direction=direction, kind="text", text=_bubble_text(row)))
+        return ThreadState(handle=handle, exists=True, messages=messages, detail="")
+
+    # ── pacing ────────────────────────────────────────────────────────────────────────────────
+    def pace_config(self) -> dict[str, Any]:
+        pace = (self.config or {}).get("pacing") or {}
+        return {
+            "dm_per_hour": int(pace.get("dm_per_hour", 3)),
+            "dm_per_day": int(pace.get("dm_per_day", 12)),
+            "min_gap_s": float(pace.get("min_gap_s", 90)),
+            "quiet_start": str(pace.get("quiet_start", "00:00")),
+            "quiet_end": str(pace.get("quiet_end", "07:00")),
+        }
+
+    def in_quiet_hours(self, now: datetime | None = None) -> bool:
+        cfg = self.pace_config()
+        local = (now or self._now()).astimezone(TH_TZ).time()
+        start = _parse_hhmm(cfg["quiet_start"])
+        end = _parse_hhmm(cfg["quiet_end"])
+        if start == end:
+            return False
+        return start <= local < end if start < end else (local >= start or local < end)
+
+    def check_pace(
+        self,
+        *,
+        hour_count: int,
+        day_count: int,
+        last_out_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> tuple[bool, str, float]:
+        """(allowed, reason, wait_s). The shared module wins when it is present; the local rule is the
+        same rule, kept here so this file works before tools/desktop_ops/pacing.py lands on main."""
+        cfg = self.pace_config()
+        ref = (now or self._now()).astimezone(timezone.utc)
+        shared = _shared_pacing()
+        if shared is not None:
+            decision = shared.check_caps(
+                hour_count=hour_count,
+                day_count=day_count,
+                kind="dm",
+                now=ref.astimezone(TH_TZ),
+                last_action_at=last_out_at.astimezone(TH_TZ) if last_out_at else None,
+                min_gap_s=cfg["min_gap_s"],
+            )
+            return bool(decision.allowed), str(decision.reason), float(decision.wait_s)
+        if self.in_quiet_hours(ref):
+            return False, "quiet_hours", _seconds_to_quiet_end(ref, cfg["quiet_end"])
+        if day_count >= cfg["dm_per_day"]:
+            return False, "dm_day_cap", 0.0
+        if hour_count >= cfg["dm_per_hour"]:
+            return False, "dm_hour_cap", 0.0
+        if last_out_at is not None:
+            since = (ref - last_out_at.astimezone(timezone.utc)).total_seconds()
+            if since < cfg["min_gap_s"]:
+                return False, "gap_not_elapsed", cfg["min_gap_s"] - since
+        return True, "", 0.0
+
+    # ── the send ──────────────────────────────────────────────────────────────────────────────
+    def send_dm(self, handle: str, text: str | Sequence[str]) -> dict[str, Any]:
+        """Send one DM (a str is split per the CEO's <=300-char rule; a sequence is sent as given).
+
+        Dry run: reads the thread, returns the plan, types nothing. Live: refuses when the thread
+        already holds a message or DMs are closed (DmRefused, always BEFORE the first keystroke),
+        otherwise types each part and sends it, pausing 3-8 s between parts.
+        """
+        if not self.dry_run:
+            ok, refusal = check_live_gate(self.state_dir, self.env)
+            if not ok:
+                raise LiveGateBlocked(refusal)
+
+        parts = split_message(text) if isinstance(text, str) else [str(p) for p in text if str(p).strip()]
+        if not parts:
+            raise ValueError("nothing to send: the message is empty")
+
+        state = self.read_thread(handle)
+        if state.exists is None:
+            raise DmRefused("unreadable", state.detail or "the thread could not be read")
+        if state.exists and state.messages:
+            raise DmRefused("thread_exists", "the thread already holds a message")
+
+        result: dict[str, Any] = {
+            "handle": handle.lstrip("@"),
+            "dry_run": self.dry_run,
+            "parts": parts,
+            "sent_parts": 0,
+            "status": "dry_run" if self.dry_run else "sending",
+        }
+        if self.dry_run:
+            return result
+
+        box = pick(self.page, "dm_composer")
+        if not box.count():
+            raise DmRefused("blocked", "no message box in the thread")
+        for i, part in enumerate(parts):
+            if i:
+                self.page.wait_for_timeout(
+                    int(self.rng.uniform(PART_GAP_MIN_S, PART_GAP_MAX_S) * 1000 * self.pace)
+                )
+            field = box.last
+            self._click(field, "dm_composer")
+            for n, line in enumerate(part.split("\n")):
+                if n:
+                    self.page.keyboard.press("Shift+Enter")     # a bare Enter would send half a message
+                if line:
+                    field.type(line, delay=_keystroke_delay_ms(self.rng))
+            send = pick(self.page, "dm_send")
+            if not send.count():
+                raise DmRefused("blocked", "no send control in the thread")
+            self._click(send.last, "dm_send")
+            result["sent_parts"] = i + 1
+            self._wait(1600.0, 3200.0)
+        result["status"] = "sent"
+        return result
+
+    # ── the no-send probe (the CTO's one command) ─────────────────────────────────────────────
+    def probe(self, target: str | None = None) -> dict[str, Any]:
+        """One command, reads everything, types nothing: what the inbox holds and what one thread
+        holds. This is the DM twin of ``bl_comment_reply.py --probe-reply``."""
+        ok, refusal = check_live_gate(self.state_dir, self.env)
+        out: dict[str, Any] = {
+            "cdp_url": self.cdp_url,
+            "state_dir": str(self.state_dir),
+            "mode": "live" if not self.dry_run else "dry_run",
+            # A dry run is allowed with no approval on file; this says what a live run would need.
+            "live_gate": {
+                "live_ready": ok,
+                "env_BL_DM_LIVE": self.env.get("BL_DM_LIVE") == "1",
+                "refusal": refusal or "",
+            },
+            "typed": 0,
+            "sent": 0,
+        }
+        try:
+            inbox = self.read_inbox()
+            out["inbox_count"] = len(inbox)
+            out["inbox"] = inbox
+            out["unread_count"] = sum(1 for i in inbox if i.get("unread"))
+        except (SignedOut, VerificationWall) as exc:
+            out["error"] = f"{type(exc).__name__}: {exc}"
+            return out
+        except Exception as exc:
+            out["error"] = f"{type(exc).__name__}: {exc}"
+            return out
+        if target:
+            state = self.read_thread(target)
+            out["thread"] = state.to_dict()
+        notice = self.limit_notice()
+        if notice:
+            out["limit_notice"] = notice
+        return out
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────────────────────
+def _parse_hhmm(value: str) -> time:
+    try:
+        hh, mm = str(value).split(":")[:2]
+        return time(int(hh), int(mm))
+    except Exception:
+        return time(0, 0)
+
+
+def _seconds_to_quiet_end(now: datetime, quiet_end: str = "07:00") -> float:
+    """Seconds until the quiet window closes, so a caller can say when the next send is allowed."""
+    local = now.astimezone(TH_TZ)
+    end = datetime.combine(local.date(), _parse_hhmm(quiet_end), tzinfo=TH_TZ)
+    if end <= local:
+        end += timedelta(days=1)
+    return (end - local).total_seconds()
+
+
+def _keystroke_delay_ms(rng: random.Random) -> int:
+    """Per-key delay for Playwright `type(..., delay=)`: 45-140 ms, right-skewed."""
+    return int(min(140, max(45, rng.lognormvariate(4.45, 0.35))))
+
+
+def _shared_pacing() -> Any:
+    """`tools/desktop_ops/pacing.py` when that module is in the tree (task-b6a79000), else None.
+
+    It is the same module the comment replier paces itself with, so it is preferred over the local
+    rule below; the local rule exists only because that file is not on main yet.
+    """
+    try:
+        from tools.desktop_ops import pacing  # type: ignore
+    except Exception:
+        return None
+    return pacing
+
+
+def _handle_from_text(text: str) -> str:
+    """The @handle inside a conversation row's text, or '' when the row shows a display name only."""
+    match = re.search(r"@([A-Za-z0-9._]{2,30})", text or "")
+    return match.group(1) if match else ""
+
+
+def _row_text(row: Any) -> str:
+    try:
+        return " ".join(str(row.inner_text() or "").split())
+    except Exception:
+        return ""
+
+
+def _row_unread(row: Any) -> bool:
+    try:
+        return bool(pick(row, "dm_conv_unread").count())
+    except Exception:
+        return False
+
+
+def _media_kind(row: Any) -> str:
+    """'image' / 'video' / 'sticker' when the bubble holds one, else ''. Never describes the picture."""
+    for selector in _MEDIA_SEL:
+        try:
+            if not row.locator(selector).count():
+                continue
+        except Exception:
+            continue
+        lowered = selector.lower()
+        if "video" in lowered:
+            return "video"
+        if "sticker" in lowered or "emoji" in lowered:
+            return "sticker"
+        return "image"
+    return ""
+
+
+def _bubble_text(row: Any) -> str:
+    """The bubble's own text, DOM only."""
+    try:
+        return " ".join(str(row.inner_text() or "").split())
+    except Exception:
+        return ""
+
+
+def iter_outgoing_parts(text: str, limit: int = PART_MAX_CHARS) -> Iterable[str]:
+    """Public alias of the splitter, for callers that only want the parts."""
+    return iter(split_message(text, limit))
