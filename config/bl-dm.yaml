@@ -6,6 +6,27 @@
 
 version: 1
 default_threshold: 0.78
+# The catch-all: it may co-match a specific intent (and then the specific one wins) and on its own
+# it never makes the bot answer — "สนใจ" alone is a person's call, not a script's.
+catch_all_intent: other
+
+# Pacing (CEO 2026-12-16: dm_per_hour 3 / dm_per_day 12, quiet hours 00-07 TH). A first DM to a
+# non-follower is ONE message request for the life of the account, so these are the slowest caps
+# we run anywhere. `tools/desktop_ops/pacing.py` is used when it is in the tree.
+pacing:
+  dm_per_hour: 3
+  dm_per_day: 12
+  min_gap_s: 90          # seconds between two DMs, on top of the per-hour cap
+  quiet_start: "00:00"   # Thai time
+  quiet_end: "07:00"
+
+# Browser only: BL is a personal account, so there is no DM API to call (research 2026-12-16).
+browser:
+  cdp_url: "http://127.0.0.1:9282"      # the one signed-in Browser Home; never a new login
+  messages_url: "https://www.tiktok.com/messages"
+  profile_url: "https://www.tiktok.com/@{handle}"
+  part_max_chars: 300                   # CEO 2026-12-17: split an outgoing script into <=300-char parts
+  part_gap_s: [3, 8]                    # ... sent in order, this many seconds apart
 
 funnel_stages:
   - commented

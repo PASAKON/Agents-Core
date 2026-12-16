@@ -104,6 +104,38 @@ def _similarity(a: str, b: str) -> float:
     return float(difflib.SequenceMatcher(None, a, b).ratio())
 
 
+def osa_distance(a: str, b: str) -> int:
+    """Damerau-Levenshtein (optimal string alignment): a swap of two neighbours costs 1, so
+    "เสปรด" vs "สเปรด" is one edit. Ported from tools/bl_comment_reply.py, which proved that an
+    EDIT BUDGET is the only thing that keeps a short Thai keyword from matching unrelated prose."""
+    la, lb = len(a), len(b)
+    if not la:
+        return lb
+    if not lb:
+        return la
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[la][lb]
+
+
+def allowed_edits(term_len: int) -> int:
+    """How many edits a keyword of this normalised length is allowed to be off by."""
+    if term_len <= 3:
+        return 0
+    if term_len <= 6:
+        return 1
+    return 2
+
+
 def _is_short_ascii(term: str) -> bool:
     return len(term) <= 3 and bool(_ASCII_ONLY_RE.match(term))
 
@@ -119,48 +151,43 @@ def _contains_term(haystack: str, needle: str) -> bool:
 
 
 def _best_window_similarity(haystack: str, needle: str) -> float:
-    """Compute best fuzzy similarity of ``needle`` against tokens and sliding windows of ``haystack``."""
+    """Best fuzzy match of ``needle`` inside ``haystack``, under an EDIT BUDGET.
+
+    A similarity ratio alone is not a gate: "ทักครับ" (a greeting) scored 0.86 against
+    "วันนี้อากาศดีมากครับ" because both end in the polite particle. Matching on the edit distance instead
+    means a short term tolerates 0-2 wrong characters and nothing more, so the polite particle that
+    every Thai comment carries can no longer manufacture an intent (measured 2026-12-16).
+    """
     if not haystack or not needle:
         return 0.0
     if _is_short_ascii(needle):
         # Do not fuzzy-match 2-3 char ASCII codes like "xm" or "vip" against random strings.
         return 1.0 if _contains_term(haystack, needle) else 0.0
 
-    best = _similarity(haystack, needle)
-    if best >= 0.99:
-        return best
-
-    # Token-level comparison (handles multi-word English/Thai phrases)
-    tokens = haystack.split()
-    needle_word_count = max(1, len(needle.split()))
-    if len(tokens) >= needle_word_count:
-        for i in range(len(tokens) - needle_word_count + 1):
-            chunk = " ".join(tokens[i : i + needle_word_count])
-            score = _similarity(chunk, needle)
-            if score > best:
-                best = score
-
-    # Character-window comparison (critical for unspaced Thai text)
     compact_hay = haystack.replace(" ", "")
     compact_needle = needle.replace(" ", "")
     n_len = len(compact_needle)
-    h_len = len(compact_hay)
-    if n_len >= 3 and h_len >= n_len:
-        # Check exact length and +-1 length windows for insertions/deletions
-        win_lengths = {n_len}
-        if n_len > 3:
-            win_lengths.add(n_len - 1)
-        if n_len + 1 <= h_len:
-            win_lengths.add(n_len + 1)
-        for wlen in win_lengths:
-            for start in range(0, h_len - wlen + 1):
-                sub = compact_hay[start : start + wlen]
-                score = _similarity(sub, compact_needle)
+    if n_len < 3 or len(compact_hay) < n_len:
+        return 0.0
+    budget = allowed_edits(n_len)
+
+    best = 0.0
+    # Exact length and +-1 length windows cover a dropped or doubled character.
+    win_lengths = {n_len}
+    if n_len > 3:
+        win_lengths.add(n_len - 1)
+    if n_len + 1 <= len(compact_hay):
+        win_lengths.add(n_len + 1)
+    for wlen in win_lengths:
+        for start in range(0, len(compact_hay) - wlen + 1):
+            sub = compact_hay[start : start + wlen]
+            dist = osa_distance(sub, compact_needle)
+            if dist <= budget:
+                score = 1.0 - (dist / n_len)
                 if score > best:
                     best = score
                     if best >= 0.99:
                         return best
-
     return best
 
 
@@ -213,6 +240,72 @@ def detect_broker(text: str, config: dict[str, Any] | None = None) -> str | None
     return None
 
 
+def rank_intents(
+    text: str,
+    config: dict[str, Any] | None = None,
+    *,
+    threshold_override: float | None = None,
+) -> list[IntentMatch]:
+    """Every intent whose best term clears its threshold, best score first.
+
+    The single-match API below is this list's head; the tail is what makes "two intents at once"
+    visible, which the CEO wants escalated instead of guessed (CTO-FEEDBACK 2026-12-17:
+    "if no intent or >1 conflicting intents -> needs_human").
+    """
+    cfg = config if config is not None else load_config()
+    norm_text = normalize_text(text)
+    broker_hint = detect_broker(text, cfg)
+    if not norm_text:
+        return []
+
+    stripped_text = strip_thai_marks(norm_text)
+    default_threshold = float(cfg.get("default_threshold", 0.78))
+    intents_cfg = cfg.get("intents") or {}
+    catch_all = str(cfg.get("catch_all_intent", "other"))
+
+    hits: list[IntentMatch] = []
+    for intent_name, spec in intents_cfg.items():
+        spec = spec or {}
+        threshold = (
+            float(threshold_override)
+            if threshold_override is not None
+            else float(spec.get("threshold", default_threshold))
+        )
+        candidate_terms: list[str] = []
+        for bucket in ("keywords", "synonyms", "misspellings"):
+            candidate_terms.extend(str(v) for v in (spec.get(bucket) or []))
+
+        best_score, best_term, best_method = 0.0, None, "none"
+        for term in candidate_terms:
+            score, method = _score_term(norm_text, stripped_text, term)
+            if score > best_score:
+                best_score, best_term, best_method = score, term, method
+        if best_term is not None and best_score >= threshold:
+            hits.append(
+                IntentMatch(
+                    intent=str(intent_name),
+                    score=best_score,
+                    matched_term=best_term,
+                    method=best_method,
+                    broker_hint=broker_hint,
+                )
+            )
+
+    # Highest score first; on a tie a specific intent beats the catch-all.
+    hits.sort(key=lambda m: (m.score, 0 if m.intent == catch_all else 1), reverse=True)
+    return hits
+
+
+def specific_intents(
+    matches: list[IntentMatch],
+    config: dict[str, Any] | None = None,
+) -> list[str]:
+    """The matched intent names that carry real meaning, i.e. everything but the catch-all."""
+    cfg = config if config is not None else load_config()
+    catch_all = str(cfg.get("catch_all_intent", "other"))
+    return [m.intent for m in matches if m.intent != catch_all]
+
+
 def match_intent(
     text: str,
     config: dict[str, Any] | None = None,
@@ -221,82 +314,14 @@ def match_intent(
 ) -> IntentMatch:
     """Match Thai/English text against intents in ``config/bl-dm.yaml``.
 
-    Returns an ``IntentMatch`` with ``intent="none"`` if the best candidate falls
-    below its configured threshold.
+    Returns an ``IntentMatch`` with ``intent="none"`` if no candidate clears its threshold.
     """
     cfg = config if config is not None else load_config()
-    norm_text = normalize_text(text)
+    hits = rank_intents(text, cfg, threshold_override=threshold_override)
+    if hits:
+        return hits[0]
     broker_hint = detect_broker(text, cfg)
+    norm_text = normalize_text(text)
     if not norm_text:
-        return IntentMatch(intent="none", score=0.0, matched_term=None, method="empty", broker_hint=broker_hint)
-
-    stripped_text = strip_thai_marks(norm_text)
-    default_threshold = float(cfg.get("default_threshold", 0.78))
-    intents_cfg = cfg.get("intents") or {}
-
-    # Priority order: specific intents before generic "other" on score ties.
-    ordered_names = [k for k in intents_cfg.keys() if k != "other"]
-    if "other" in intents_cfg:
-        ordered_names.append("other")
-
-    best_intent = "none"
-    best_score = 0.0
-    best_term: str | None = None
-    best_method = "none"
-    best_threshold = default_threshold
-
-    for intent_name in ordered_names:
-        spec = intents_cfg.get(intent_name) or {}
-        intent_threshold = (
-            float(threshold_override)
-            if threshold_override is not None
-            else float(spec.get("threshold", default_threshold))
-        )
-        candidate_terms: list[str] = []
-        for bucket in ("keywords", "synonyms", "misspellings"):
-            vals = spec.get(bucket) or []
-            candidate_terms.extend(str(v) for v in vals)
-
-        intent_best_score = 0.0
-        intent_best_term: str | None = None
-        intent_best_method = "none"
-        for term in candidate_terms:
-            score, method = _score_term(norm_text, stripped_text, term)
-            if score > intent_best_score:
-                intent_best_score = score
-                intent_best_term = term
-                intent_best_method = method
-
-        # Prefer specific intents over "other" when both clear threshold with equal score.
-        if intent_best_score >= intent_threshold:
-            if intent_best_score > best_score or (
-                intent_best_score == best_score and best_intent == "other" and intent_name != "other"
-            ):
-                best_intent = str(intent_name)
-                best_score = intent_best_score
-                best_term = intent_best_term
-                best_method = intent_best_method
-                best_threshold = intent_threshold
-        elif best_intent == "none" and intent_best_score > best_score:
-            # Track highest sub-threshold score for diagnostic visibility.
-            best_score = intent_best_score
-            best_term = intent_best_term
-            best_method = intent_best_method
-            best_threshold = intent_threshold
-
-    if best_intent == "none" or best_score < best_threshold:
-        return IntentMatch(
-            intent="none",
-            score=best_score,
-            matched_term=None,
-            method="below_threshold",
-            broker_hint=broker_hint,
-        )
-
-    return IntentMatch(
-        intent=best_intent,
-        score=best_score,
-        matched_term=best_term,
-        method=best_method,
-        broker_hint=broker_hint,
-    )
+        return IntentMatch(intent="none", score=0.0, method="empty", broker_hint=broker_hint)
+    return IntentMatch(intent="none", score=0.0, method="below_threshold", broker_hint=broker_hint)
