@@ -5,10 +5,10 @@ Consumes a curated episode manifest (JSON or YAML) from `PH BlackLiquidity` / `C
 — including `/opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/manifest/drip_manifest.json` (`queue` schema
 with read-only Google Drive `final_mp4_id` + `final_mp4_md5` + `hashtags`) as well as direct
 local-file `{episodes: [...]}` manifests — and drips episodes across:
-  - **YouTube Shorts** (`BLACK LIQUIDITY` `@black-liquidity` · `UCOAepnUB9kmEj75ofIrbgjg`)
+  - **YouTube Shorts** (`BLACK LIQUIDITY` `@blackliquidityth` · `UCOAepnUB9kmEj75ofIrbgjg`)
     via `tools/yt_jadetally.py --channel blackliquidity`
-  - **Facebook Page Reels** (`BLACK LIQUIDITY` on Winbox clean FB profile `Dorsine Gobb`)
-    via `tools/fb_reel_post.py` + `config/fb_pages.yaml`
+  - **Facebook Page Reels / Videos** (`Black Liquidity` `https://www.facebook.com/blackliquidity/`)
+    via Meta Graph API `tools/fb_page_api.py` (default headless 24/7 on Contabo; legacy CDP `tools/fb_reel_post.py` optional)
 
 Design guarantees (CEO Ruling `Q-20261217-1831-3de6`, `ALL_Rules_HumanVoice` Rules 1, 4, 7):
   1. **0 AI Tokens, pure Python stdlib** (`sqlite3`, `zoneinfo`, `json`, `hashlib`, `subprocess`).
@@ -57,6 +57,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CHECK_POST_TEXT_SH = ROOT / "scripts" / "check-post-text.sh"
 YT_TOOL_PY = ROOT / "tools" / "yt_jadetally.py"
 FB_REEL_TOOL_PY = ROOT / "tools" / "fb_reel_post.py"
+FB_GRAPH_TOOL_PY = ROOT / "tools" / "fb_page_api.py"
 INFISICAL_SETUP_PY = ROOT / "tools" / "infisical_setup.py"
 DRIVE_GET_PY = ROOT / "scripts" / "gdrive-bridge" / "drive_get.py"
 DEFAULT_FB_PAGES_YAML = ROOT / "config" / "fb_pages.yaml"
@@ -67,7 +68,7 @@ DEFAULT_SLOTS = "09:30,14:30,19:30"
 DEFAULT_MAX_PER_DAY = 3
 YT_QUOTA_UNITS_PER_UPLOAD = 1650
 DEFAULT_YT_QUOTA_CAP = 8250
-MAX_TAGS = 5
+MAX_TAGS = 8
 TITLE_MAX_CHARS = 100
 DESCRIPTION_MAX_BYTES = 5000
 VALID_PLATFORMS = ("youtube", "facebook")
@@ -993,6 +994,54 @@ def build_youtube_upload_cmd(
     return cmd
 
 
+def build_facebook_graph_upload_cmd(
+    item: EpisodeItem,
+    *,
+    caption_file: Path,
+    fb_page_key: str = "blackliquidity",
+    fb_page_id: str | None = None,
+    dry_run: bool = True,
+    use_infisical: bool = False,
+    infisical_identity: str = "contabo",
+) -> list[str]:
+    base: list[str] = []
+    if use_infisical and not dry_run:
+        base = [
+            sys.executable,
+            str(INFISICAL_SETUP_PY),
+            "run",
+            "Agents-Core",
+            "prod",
+            "--as",
+            infisical_identity,
+            "--",
+        ]
+    cmd = base + [
+        sys.executable,
+        str(FB_GRAPH_TOOL_PY),
+        "--page",
+        fb_page_key,
+    ]
+    if fb_page_id and not fb_page_id.startswith("PENDING_") and fb_page_id.lower() != fb_page_key.lower():
+        cmd.extend(["--page-id", fb_page_id])
+    cmd.extend(
+        [
+            "upload",
+            "--video",
+            item.video_path,
+            "--caption-file",
+            str(caption_file),
+            "--title",
+            item.title,
+        ]
+    )
+    if item.thumbnail_path:
+        cmd.extend(["--cover", item.thumbnail_path])
+    if dry_run:
+        cmd.append("--dry-run")
+    return cmd
+
+
 def build_facebook_reel_cmd(
     item: EpisodeItem,
     *,
@@ -1185,6 +1234,7 @@ def plan_and_run_drip(
     fb_cdp: str = "http://127.0.0.1:9230",
     fb_page_id_override: str | None = None,
     fb_asset_id_override: str | None = None,
+    fb_delivery: str = "auto",
     check_script_path: Path = CHECK_POST_TEXT_SH,
     runner: RunnerFn | None = None,
     drive_downloader: DriveDownloaderFn | None = None,
@@ -1222,9 +1272,20 @@ def plan_and_run_drip(
     )
 
     if use_infisical is None:
-        should_wrap_infisical = not bool(os.environ.get("YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW", "").strip())
+        should_wrap_infisical_yt = not bool(os.environ.get("YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW", "").strip())
+        should_wrap_infisical_fb = not bool(os.environ.get("FB_BLACKLIQUIDITY_PAGE_ACCESS_TOKEN_RW", "").strip())
     else:
-        should_wrap_infisical = bool(use_infisical)
+        should_wrap_infisical_yt = bool(use_infisical)
+        should_wrap_infisical_fb = bool(use_infisical)
+
+    resolved_fb_delivery = (fb_delivery or "auto").strip().lower()
+    if resolved_fb_delivery == "auto":
+        if fb_asset_id_override and not fb_asset_id_override.startswith("PENDING_") and fb_asset_id_override != "GRAPH_API":
+            resolved_fb_delivery = "cdp"
+        elif str(fb_cfg.get("delivery_mode") or "").strip().lower() == "graph_api":
+            resolved_fb_delivery = "graph_api"
+        else:
+            resolved_fb_delivery = "cdp"
 
     dispatches: list[dict[str, Any]] = []
     had_error = False
@@ -1315,7 +1376,7 @@ def plan_and_run_drip(
                         description_file=desc_file,
                         privacy=yt_privacy,
                         dry_run=dry_run,
-                        use_infisical=should_wrap_infisical,
+                        use_infisical=should_wrap_infisical_yt,
                         infisical_identity=infisical_identity,
                     )
                     if dry_run:
@@ -1405,6 +1466,105 @@ def plan_and_run_drip(
                 with tempfile.TemporaryDirectory(prefix="bl_fb_") as td:
                     cap_file = Path(td) / f"{ep_id}_fb_caption.txt"
                     cap_file.write_text(fb_caption, encoding="utf-8")
+
+                    if resolved_fb_delivery == "graph_api":
+                        cmd = build_facebook_graph_upload_cmd(
+                            item,
+                            caption_file=cap_file,
+                            fb_page_key=fb_page_key,
+                            fb_page_id=fb_page_id_override,
+                            dry_run=dry_run,
+                            use_infisical=should_wrap_infisical_fb,
+                            infisical_identity=infisical_identity,
+                        )
+                        if dry_run:
+                            preview = {
+                                "event": "dry_run_facebook",
+                                "episode_id": ep_id,
+                                "platform": "facebook",
+                                "delivery_mode": "graph_api",
+                                "scheduled_at": plan_row["scheduled_at"],
+                                "fb_page_bound": True,
+                                "cmd": cmd,
+                            }
+                            if item.drive_file_id:
+                                preview["drive_source"] = {
+                                    "file_id": item.drive_file_id,
+                                    "file_name": item.drive_file_name,
+                                    "md5": item.drive_md5,
+                                    "bytes": item.drive_bytes,
+                                }
+                            ledger.append_event(preview)
+                            dispatches.append(preview)
+                            continue
+
+                        if not item.thumbnail_path and Path(item.video_path).is_file():
+                            try:
+                                cover_dest = resolved_cache_dir / item.episode_id / "cover_auto.png"
+                                if not cover_dest.is_file():
+                                    _extract_cover_frame_ffmpeg(Path(item.video_path), cover_dest)
+                                item = replace(item, thumbnail_path=str(cover_dest))
+                                cmd = build_facebook_graph_upload_cmd(
+                                    item,
+                                    caption_file=cap_file,
+                                    fb_page_key=fb_page_key,
+                                    fb_page_id=fb_page_id_override,
+                                    dry_run=False,
+                                    use_infisical=should_wrap_infisical_fb,
+                                    infisical_identity=infisical_identity,
+                                )
+                            except DripError:
+                                pass
+
+                        cp = exec_runner(cmd)
+                        if cp.returncode == 0:
+                            try:
+                                fb_payload = json.loads(cp.stdout or "{}")
+                            except json.JSONDecodeError:
+                                fb_payload = {}
+                            fb_vid = str(fb_payload.get("video_id") or fb_payload.get("post_id") or "").strip() or None
+                            fb_url = str(fb_payload.get("permalink_url") or "").strip() or _extract_fb_verified_url(cp.stdout or "")
+                            ledger.record_delivery_result(
+                                episode_id=ep_id,
+                                platform="facebook",
+                                status="published",
+                                now_iso=now_iso,
+                                remote_id=fb_vid,
+                                remote_url=fb_url,
+                                last_error=None,
+                            )
+                            ok_evt = {
+                                "event": "published_facebook",
+                                "episode_id": ep_id,
+                                "platform": "facebook",
+                                "delivery_mode": "graph_api",
+                                "video_id": fb_vid,
+                                "url": fb_url,
+                            }
+                            ledger.append_event(ok_evt)
+                            dispatches.append(ok_evt)
+                        else:
+                            had_error = True
+                            err_msg = ((cp.stderr or cp.stdout or "").strip())[:500]
+                            ledger.record_delivery_result(
+                                episode_id=ep_id,
+                                platform="facebook",
+                                status="failed",
+                                now_iso=now_iso,
+                                last_error=err_msg,
+                            )
+                            fail_evt = {
+                                "event": "failed_facebook",
+                                "episode_id": ep_id,
+                                "platform": "facebook",
+                                "delivery_mode": "graph_api",
+                                "returncode": cp.returncode,
+                                "error": err_msg,
+                            }
+                            ledger.append_event(fail_evt)
+                            dispatches.append(fail_evt)
+                        continue
+
                     cmd = build_facebook_reel_cmd(
                         item,
                         caption_file=cap_file,
@@ -1633,6 +1793,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fb-cdp", default="http://127.0.0.1:9230")
     p.add_argument("--fb-page-id", default=None, help="Optional Facebook profile_id override")
     p.add_argument("--fb-asset-id", default=None, help="Optional Facebook Business Suite asset_id override")
+    p.add_argument("--fb-delivery", choices=("auto", "graph_api", "cdp"), default="auto")
     return p
 
 
@@ -1656,6 +1817,7 @@ def main(argv: list[str] | None = None) -> int:
             fb_cdp=args.fb_cdp,
             fb_page_id_override=args.fb_page_id,
             fb_asset_id_override=args.fb_asset_id,
+            fb_delivery=args.fb_delivery,
         )
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return int(summary["exit_code"])

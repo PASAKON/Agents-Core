@@ -4,7 +4,7 @@
 Supports `--channel {jadetally,blackliquidity}` (default: `jadetally` for 100% backward compatibility):
   - `jadetally`:      `@JadeTally` (`UCR_-P9I4Cyp5iDCltw7fk5w`)
                       Refresh token: `YOUTUBE_JADETALLY_REFRESH_TOKEN_RW`
-  - `blackliquidity`: `BLACK LIQUIDITY` (`@black-liquidity` · `UCOAepnUB9kmEj75ofIrbgjg`)
+  - `blackliquidity`: `BLACK LIQUIDITY` (`@blackliquidityth` · `UCOAepnUB9kmEj75ofIrbgjg`)
                       Refresh token: `YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW`
                       Enforces `ALL_Rules_HumanVoice` social character hygiene (never converts
                       `->` to `→`, strips/normalizes all 13 banned social glyphs), mandatory
@@ -59,7 +59,7 @@ JADETALLY_CHANNEL_ID = "UCR_-P9I4Cyp5iDCltw7fk5w"
 JADETALLY_HANDLE = "@JadeTally"
 
 BLACKLIQUIDITY_CHANNEL_ID = "UCOAepnUB9kmEj75ofIrbgjg"
-BLACKLIQUIDITY_HANDLE = "@black-liquidity"
+BLACKLIQUIDITY_HANDLE = "@blackliquidityth"
 
 CHANNEL_PROFILES: dict[str, dict[str, Any]] = {
     "jadetally": {
