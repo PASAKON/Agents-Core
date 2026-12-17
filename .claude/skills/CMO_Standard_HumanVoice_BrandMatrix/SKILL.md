@@ -101,7 +101,7 @@ bash scripts/check-post-text.sh --mode formal <document.md>
 
 1. **Exit code `0` (`ผ่าน`):** zero banned characters for the chosen mode.
 2. **Review any `[WARN]` AI-slop lines printed by the script:** if a flagged phrase (`ไม่ใช่แค่...แต่`, `ในยุคที่`, `นอกจากนี้`, `delve`, `tapestry`, `not just...but`, etc.) is filler rather than real contrast/information, rewrite the sentence around the concrete fact.
-3. **Pronoun & Facts check:** confirm pronouns match the brand row in §4, numbers/codes/disclosures match the source byte-for-byte, and read the draft aloud once.
+3. **Pronoun, Facts & Zero-Public-Link check (`ALL_Rules_HumanVoice` Rule 7, CEO 2026-12-18):** confirm pronouns match the brand row in §4, numbers/codes/disclosures match the source byte-for-byte, **zero URLs/partner links/codes appear in video text, editing, spoken dialogue (say `"เดี๋ยวแอดมินส่งให้"` only), captions, or public comments** (only `Linktree` is permitted on a public Bio; links go strictly in 1-on-1 private Inbox when the user asks), and read the draft aloud once.
 
 ## Good vs bad
 
@@ -123,3 +123,4 @@ Under `ALL_Rules_HumanVoice` rule 6, whenever you finish a content batch, client
 
 - 2026-12-07 [MISSING] §1–§4 — consolidated bilingual TH/EN character gates (`--mode social` vs `--mode formal`), TikTok on-screen single-focus text rules, Facebook/LINE/Care message voices, executive BLUF formal document rules, and all 12+ MoonieX HQ brand/product voice rows into one org-wide standard on CEO order · evidence: session `project_head-e785343f` (`356efc81`), `Agents/Wikis/research/2026-11-27-antislop-plan.md` M1 · status: promoted
 - 2026-12-14 [MISSING] §4 — added the CEO-approved `Gob & G — MoonieX LINE OpenChat` (`Mentor.Gob` / `Mentor.G`) voice row pointing to `CMO_Standard_GobAndG_LineVoice` (`1–3` short bubbles, `ครับ/นะครับ` on Bubble 1 only, `แต่ ` + space pause, clean image-first, zero emojis/URLs in `TradeTech`) · evidence: `Q-20261213-1800-4e28`, `PASAKON/MoonieX-LineAutomation@762636e`, session `project_head-164a50c1` (`0a537a88`) → §4 · status: promoted
+- 2026-12-18 [MISSING] §The check — added cross-channel Zero-Public-Link gate (`ALL_Rules_HumanVoice` Rule 7): never show or speak links/codes in video or editing (`"เดี๋ยวแอดมินส่งให้"` only), zero links in public captions/comments except `Linktree` on Bio, and deliver links only in 1-on-1 private Inbox when the user asks · evidence: CEO ruling 2026-12-18 00:24 TH, session `project_head-e785343f` · status: promoted
