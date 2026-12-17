@@ -64,6 +64,8 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
        --project MYPASAKON \
        --ep "EP.01" \
        --date "27 NOV 2026" \
+       --stamped-date "2026-11-27" \
+       --edit-kit-dir /path/to/Edit_Kit \
        --title "ชื่อคลิปสั้นกระชับ" \
        --video /path/to/master.mp4 \
        --cover /path/to/cover.jpg \

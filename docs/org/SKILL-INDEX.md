@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-95 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 22 · Standard 16 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
+96 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 22 · Standard 17 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -23,7 +23,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CARE_Rules_MoonieX` | COO | care, coo, cto | the one skill (rules + procedure) for anyone who answers @mooniex ("MoonieX Officials", @587kfqpt) customers on LINE OA: น้องมูน… |
 | `CFO_Rules_Finance` | CFO | cfo | The org's finance authority — budget, runway, burn, subscriptions, /admin/finance, and the webapp_cfo_* tables. |
 | `CMO_Rules_JadeTally_Production` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Binding Jade Tally (@JadeTally) rules: back up every shot to Drive with MD5 + clear local disk, EP01 prologue [3B] & EP02+ recap [4B]… |
-| `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 5-hashtag rule for every TikTok clip, script, and client brief: max 5 #tags, Slot #1 is always our channel/brand tag… |
+| `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 4-hashtag AI cap on TikTok (reserving Slot #5 for CEO manual tag; Slot #1 always #ChannelBrand, Slots #2-#4 viral search-matched… |
 | `CTO_Rules_Bedrock_References` | CTO | cto, worker | Every link, picture, video, pack or data file handed over as a reference for Minecraft Bedrock work is recorded with its URL and our… |
 | `CXO_Rules_GDrive_Filing` | COO | cxo | Filing rules for the CEO's Google Drive — read before ANY Drive action (create/upload/move/rename/delete, rclone, the gdrive-bridge, the… |
 
@@ -100,6 +100,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Standard_GobAndG_LineVoice` | CMO | all | CEO Mentor.Gob & Mentor.G conversational voice for LINE OpenChat groups (MoonieX VIP, MoonieX TradeTech, TTTM): 1-3 short bubbles, ครับ… |
 | `CMO_Standard_HumanVoice_BrandMatrix` | CMO | all | TH/EN human-writing spec (social, TikTok video text, FB posts, chat, formal docs) and the complete Spoken/On-Screen/Written/Formal Brand… |
 | `CMO_Standard_HumanVoice_TH` | CMO | all | Final pass on Thai text we publish for outsiders (captions, first comments, comment replies, LINE groups, chatbot templates): Thai AI… |
+| `CMO_Standard_IOSAppIcons` | CMO | cmo, cto, project_head, video_editor, developer | Render trademark-safe official iOS App Store squircle icons (XM, Exness, Bitunix, MT5, TikTok, LINE, Facebook, TradingView) in MYPASAKON… |
 | `CMO_Standard_JadeTally_ChannelDNA` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Global Low-Text Emerald-Jade UI/UX, Chinese-first floating brush nameplates, English-primary emerald time-jump screens, full-frame… |
 | `CMO_Standard_MYPASAKON_BrownGold` | CMO | cmo, project_head, video_editor | Current warm brown and gold visual identity for all MYPASAKON videos. Use the shipped EP3 and EP4 cuts as primary references. |
 | `CMO_Standard_MYPASAKON_Draft` | CMO | cmo, project_head, script_writer, video_editor | Write and revise MYPASAKON Google Docs scripts in PASAKON Voice for sponsored videos, organic posts, and lessons. Use for MYPASAKON… |

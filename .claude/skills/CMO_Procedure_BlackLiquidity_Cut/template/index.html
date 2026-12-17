@@ -371,6 +371,15 @@
 
     <script>
       window.__timelines = window.__timelines || {};
+      // Top-right HEADER_DATE ($0 Smart Queue 03:00 re-render contract, Q-20261217-2137-16e7 / PR #949):
+      // Keeps <div class="dt2">...</div> backwards-compatible with scripts/bl_compose.py while letting
+      // tools/poster_smart_queue.py::patch_edit_kit_header_date() or window.__HEADER_DATE__ override it at $0.
+      var HEADER_DATE = "DEFAULT";
+      if (typeof window !== "undefined" && window.__HEADER_DATE__) { HEADER_DATE = window.__HEADER_DATE__; }
+      if (HEADER_DATE && HEADER_DATE !== "DEFAULT") {
+        var _hdrDateEl = document.querySelector("#bug .dt2");
+        if (_hdrDateEl) { _hdrDateEl.textContent = HEADER_DATE; }
+      }
       var stage = document.getElementById("stage");
       var tl = gsap.timeline({ paused: true });
       var E = "expo.out";
