@@ -35,6 +35,7 @@ from tools.bl_dm.browser import (
     DEFAULT_CDP,
     EXIT_ERROR,
     EXIT_LIVE_REFUSED,
+    EXIT_LOCK_HELD,
     EXIT_OK,
     EXIT_SIGNED_OUT,
     BlDmBrowser,
@@ -43,6 +44,7 @@ from tools.bl_dm.browser import (
     NeverClick,
     PaceBlocked,
     SignedOut,
+    ThreadState,
     VerificationWall,
     check_live_gate,
     split_message,
@@ -57,11 +59,13 @@ from tools.bl_dm.intent import (
 )
 from tools.bl_dm.ledger import (
     DEFAULT_STATE_DIR,
+    REPO_ROOT,
     DMLedger,
     load_private_vars,
     render_script,
     utc_now_iso,
 )
+from tools.home_lock import HomeLockHeld, HubError as HomeLockHubError
 
 # Exit codes beyond the browser's: 6 = pacing refused, 7 = the live gate refused.
 EXIT_PACE_BLOCKED = 6
@@ -572,6 +576,29 @@ def _parse_iso(value: str | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def validate_out_path(out_path: str | Path) -> Path:
+    """Resolve `--out` and refuse any path inside the git repository (real names/messages never enter the repo)."""
+    resolved = Path(out_path).expanduser().resolve()
+    try:
+        resolved.relative_to(REPO_ROOT.resolve())
+    except ValueError:
+        return resolved
+    raise ValueError(
+        f"Refusing --out inside the repository: {resolved} "
+        "(use a path outside the repo, e.g. under /opt/MoonieXHQ/Work)"
+    )
+
+
+def _write_report_out(out_path: str | Path, payload: dict[str, Any]) -> Path:
+    target = validate_out_path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n",
+        encoding="utf-8",
+    )
+    return target
+
+
 def _build_browser(args: argparse.Namespace, config: dict[str, Any], *, dry_run: bool | None = None,
                    own_tab: bool = False) -> BlDmBrowser:
     return BlDmBrowser(
@@ -580,6 +607,9 @@ def _build_browser(args: argparse.Namespace, config: dict[str, Any], *, dry_run:
         dry_run=(not args.live) if dry_run is None else dry_run,
         config=config,
         own_tab=own_tab,
+        lock_owner=getattr(args, "lock_owner", None) or None,
+        lock_purpose=f"bl_dm:{getattr(args, 'command', 'run')}",
+        lock_wait_s=float(getattr(args, "lock_wait", 0.0) or 0.0),
     )
 
 
@@ -588,24 +618,179 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
                         help=f"runtime state + sqlite ledger (default {DEFAULT_STATE_DIR})")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="path to bl-dm.yaml")
     parser.add_argument("--cdp-url", default=None, help="Browser Home CDP endpoint")
+    parser.add_argument("--lock-wait", type=float, default=0.0,
+                        help="seconds to wait for the home:contabo:9282 lock (default 0)")
+    parser.add_argument("--lock-owner", default=None,
+                        help="override owner id passed to tools/home_lock.py")
+
+
+def _classify_for_draft(
+    text: str,
+    config: dict[str, Any],
+    *,
+    has_media: bool = False,
+    media_kind: str = "",
+) -> dict[str, Any]:
+    """Classify one peer message and compute the template draft reply it WOULD send (no model, no secrets)."""
+    if has_media:
+        reason = media_kind or "image"
+        return {
+            "match": {},
+            "broker": "",
+            "needs_human": reason,
+            "reply_kind": "",
+            "draft_reply": "",
+            "reply_text": "",
+            "reply_parts": [],
+        }
+    reason = needs_human_reason(text, config, has_media=False)
+    choice = {} if reason else choose_reply(text, config, {})
+    draft = str(choice.get("text") or "")
+    return {
+        "match": match_intent(text, config).to_dict() if text else {},
+        "broker": detect_broker(text, config) or "" if text else "",
+        "needs_human": reason,
+        "reply_kind": str(choice.get("kind") or ""),
+        "draft_reply": draft,
+        "reply_text": draft,
+        "reply_parts": split_message(draft) if draft else [],
+    }
+
+
+def _row_report_from_thread(
+    state: ThreadState,
+    config: dict[str, Any],
+    *,
+    index: int = 0,
+    unread: bool = False,
+) -> dict[str, Any]:
+    """Build one report row from an opened conversation, classifying from the last peer message."""
+    last_peer = state.last_peer_message
+    if last_peer is None:
+        classified = {
+            "match": {},
+            "broker": "",
+            "needs_human": "no_peer_message",
+            "reply_kind": "",
+            "draft_reply": "",
+            "reply_text": "",
+            "reply_parts": [],
+        }
+        last_peer_text = ""
+    elif last_peer.has_image or last_peer.kind != "text":
+        classified = _classify_for_draft(
+            "",
+            config,
+            has_media=True,
+            media_kind="image" if last_peer.has_image else last_peer.kind,
+        )
+        last_peer_text = last_peer.text
+    else:
+        # Use the newest contiguous peer text run when the peer sent the last message,
+        # otherwise classify the last peer message itself.
+        peer_text = state.incoming_text or last_peer.text
+        classified = _classify_for_draft(peer_text, config, has_media=False)
+        last_peer_text = peer_text
+
+    return {
+        "index": index,
+        "conv_id": state.conv_id,
+        "display_name": state.display_name,
+        "peer_handle": state.handle,
+        "unread": bool(unread),
+        "opened": True,
+        "went_back": state.went_back,
+        "match_is_preview": False,
+        "message_count": len(state.messages),
+        "last_peer_message": last_peer.to_dict() if last_peer is not None else None,
+        "last_peer_text": last_peer_text,
+        "messages": [m.to_dict() for m in state.messages],
+        "chatbox_census": state.chatbox_census,
+        **classified,
+    }
 
 
 def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int:
-    """READ ONLY: what the LIVE inbox rows would be answered with, from the row's own preview text.
+    """READ ONLY / NO-SEND: classify live inbox rows (or one opened conversation via `--conv-id`,
+    or read rows via `--open-read`) and write the template draft reply it WOULD send into JSON.
 
-    The thread is NOT opened. Opening a conversation marks its messages read on the account, which is
-    a write, and the CTO's instruction for this iteration is read-only (2026-12-17). So the intent is
-    matched on the preview the list renders and every row carries `match_is_preview: true`, because
-    the real defense path matches on the WHOLE thread text and this is a diagnostic, not that path.
+    Opening a chat marks it read on the account: unread rows are REFUSED by default unless
+    `--allow-unread` is passed alongside `--conv-id`. Never types in the composer, never sends.
 
     Private placeholders are deliberately NOT filled here: `private.yaml` holds the partner code and
-    the broker link, and a diagnostic that prints them would put a secret in a session log. The
-    closing text is shown with `{xm_code}` / `{exness_link}` intact.
+    the broker link, so `{xm_code}` / `{exness_link}` stay intact. When `--out` is passed, real
+    names/handles/messages are written ONLY to `--out` (refused inside the repo) and stdout prints
+    a PII-free summary.
     """
+    out_path: Path | None = None
+    if getattr(args, "out", None):
+        try:
+            out_path = validate_out_path(args.out)
+        except ValueError as exc:
+            _print({"error": str(exc), "sent": 0, "typed": 0})
+            return EXIT_ERROR
+
     browser = _build_browser(args, config, dry_run=True, own_tab=not args.reuse_tab)
     try:
+        conv_id = getattr(args, "conv_id", None)
+        open_read = bool(getattr(args, "open_read", False))
+        allow_unread = bool(getattr(args, "allow_unread", False))
+
+        if conv_id:
+            try:
+                state = browser.read_conversation(conv_id, allow_unread=allow_unread)
+            except HomeLockHeld as exc:
+                _print({"error": f"HomeLockHeld: {exc}", "sent": 0, "typed": 0})
+                return EXIT_LOCK_HELD
+            except HomeLockHubError as exc:
+                _print({"error": f"HubError: {exc}", "sent": 0, "typed": 0})
+                return EXIT_ERROR
+            except DmRefused as exc:
+                _print({"error": f"DmRefused: {exc}", "sent": 0, "typed": 0})
+                return EXIT_ERROR
+            except (SignedOut, VerificationWall) as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}", "sent": 0, "typed": 0})
+                return EXIT_SIGNED_OUT
+            except Exception as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}", "sent": 0, "typed": 0})
+                return EXIT_ERROR
+
+            row_entry = _row_report_from_thread(state, config, index=0, unread=False)
+            payload: dict[str, Any] = {
+                "generated_at": utc_now_iso(),
+                "source": "live_inbox_conversation",
+                "match_is_preview": False,
+                "own_tab": browser.own_tab,
+                "row_count": 1,
+                "opened_count": 1,
+                "unread_count": 0,
+                "sent": 0,
+                "typed": 0,
+                "rows": [row_entry],
+            }
+            if out_path is not None:
+                _write_report_out(out_path, payload)
+                _print({
+                    "source": payload["source"],
+                    "out_path": str(out_path),
+                    "row_count": 1,
+                    "opened_count": 1,
+                    "unread_count": 0,
+                    "sent": 0,
+                    "typed": 0,
+                })
+            else:
+                _print(payload)
+            return EXIT_OK
+
         try:
             rows = browser.read_inbox(args.limit)
+        except HomeLockHeld as exc:
+            _print({"error": f"HomeLockHeld: {exc}", "sent": 0, "typed": 0})
+            return EXIT_LOCK_HELD
+        except HomeLockHubError as exc:
+            _print({"error": f"HubError: {exc}", "sent": 0, "typed": 0})
+            return EXIT_ERROR
         except (SignedOut, VerificationWall) as exc:
             _print({"error": f"{type(exc).__name__}: {exc}", "sent": 0, "typed": len(browser.page.typed)
                     if hasattr(browser.page, "typed") else 0})
@@ -616,34 +801,99 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
             return EXIT_ERROR
 
         items: list[dict[str, Any]] = []
+        opened_count = 0
         for row in rows:
             preview = str(row.get("preview") or "")
-            reason = needs_human_reason(preview, config)
-            choice = {} if reason else choose_reply(preview, config, {})
-            items.append({
+            is_unread = bool(row.get("unread"))
+            row_conv_id = str(row.get("conv_id") or "")
+            if open_read and row_conv_id:
+                if is_unread:
+                    classified = _classify_for_draft(preview, config, has_media=False)
+                    items.append({
+                        "index": row.get("index"),
+                        "conv_id": row_conv_id,
+                        "display_name": row.get("display_name", ""),
+                        "peer_handle": row.get("handle", ""),
+                        "unread": True,
+                        "opened": False,
+                        "skipped_reason": "unread_refused",
+                        "match_is_preview": True,
+                        "preview": preview,
+                        "preview_chars": len(preview),
+                        **classified,
+                    })
+                    continue
+                try:
+                    state = browser.read_conversation(row_conv_id, allow_unread=False)
+                    opened_count += 1
+                    items.append(_row_report_from_thread(
+                        state, config, index=int(row.get("index") or 0), unread=False,
+                    ))
+                    continue
+                except DmRefused as exc:
+                    classified = _classify_for_draft(preview, config, has_media=False)
+                    items.append({
+                        "index": row.get("index"),
+                        "conv_id": row_conv_id,
+                        "display_name": row.get("display_name", ""),
+                        "peer_handle": row.get("handle", ""),
+                        "unread": is_unread,
+                        "opened": False,
+                        "skipped_reason": exc.kind,
+                        "match_is_preview": True,
+                        "preview": preview,
+                        "preview_chars": len(preview),
+                        **classified,
+                    })
+                    continue
+
+            classified = _classify_for_draft(preview, config, has_media=False)
+            entry: dict[str, Any] = {
                 "index": row.get("index"),
-                "conv_id": row.get("conv_id", ""),
+                "conv_id": row_conv_id,
                 "display_name": row.get("display_name", ""),
-                "unread": bool(row.get("unread")),
+                "peer_handle": row.get("handle", ""),
+                "unread": is_unread,
+                "opened": False,
                 "preview_chars": len(preview),
-                "match": match_intent(preview, config).to_dict() if preview else {},
-                "needs_human": reason,
-                "reply_kind": choice.get("kind", ""),
-                "reply_text": choice.get("text", ""),
-                "reply_parts": split_message(choice.get("text", "")) if choice else [],
-            })
-        _print({
-            "source": "live_inbox_rows",
-            "match_is_preview": True,
-            "caveat": ("the intent is matched on the row's preview, not the whole thread: opening a "
-                       "conversation marks its messages read on the account, and this run is "
-                       "read-only. `defense` matches on the whole thread text."),
+                **classified,
+            }
+            if out_path is not None:
+                entry["preview"] = preview
+            items.append(entry)
+
+        payload = {
+            "generated_at": utc_now_iso(),
+            "source": "live_inbox_opened_read" if open_read else "live_inbox_rows",
+            "match_is_preview": not open_read,
+            "caveat": (
+                "already-read rows were opened to classify from the last peer message; unread rows "
+                "were refused by default so nothing was marked read."
+                if open_read
+                else "the intent is matched on the row's preview, not the whole thread: opening a "
+                     "conversation marks its messages read on the account, and this run is "
+                     "read-only. Pass --conv-id <id> or --open-read to open read conversations."
+            ),
             "own_tab": browser.own_tab,
             "row_count": len(rows),
+            "opened_count": opened_count,
             "unread_count": sum(1 for r in rows if r.get("unread")),
             "sent": 0, "typed": 0,
             "rows": items,
-        })
+        }
+        if out_path is not None:
+            _write_report_out(out_path, payload)
+            _print({
+                "source": payload["source"],
+                "out_path": str(out_path),
+                "row_count": payload["row_count"],
+                "opened_count": opened_count,
+                "unread_count": payload["unread_count"],
+                "sent": 0,
+                "typed": 0,
+            })
+        else:
+            _print(payload)
         return EXIT_OK
     finally:
         browser.close()
@@ -663,7 +913,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     probe = sub.add_parser("probe", help="read the inbox (and one thread) and send NOTHING")
     _add_common(probe)
-    probe.add_argument("--handle", default=None, help="also read this thread")
+    probe.add_argument("--handle", default=None, help="also read this thread via profile route")
+    probe.add_argument("--conv-id", default=None,
+                       help="open this one conversation by data-conv-id (refuses unread rows by default)")
+    probe.add_argument("--allow-unread", action="store_true",
+                       help="allow opening an unread conversation with --conv-id (marks it read)")
+    probe.add_argument("--out", default=None,
+                       help="write full probe JSON to this path (must be outside the repo, e.g. /opt/MoonieXHQ/Work/...)")
     _add_readonly_tab(probe)
 
     offense = sub.add_parser("offense", help="first DM to every commenter the replier matched")
@@ -685,8 +941,18 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("text", nargs="?", default=None,
                       help="the incoming text to try; omit it with --inbox to read the live rows")
     test.add_argument("--inbox", action="store_true",
-                      help="read the LIVE inbox rows (read-only, own tab) and say what each preview "
-                           "would be answered with; no thread is opened and nothing is sent")
+                      help="read the LIVE inbox rows (read-only, own tab) and write the template draft "
+                           "reply it WOULD send; never types or sends")
+    test.add_argument("--conv-id", default=None,
+                      help="with --inbox: open this one conversation by data-conv-id (refuses unread by default)")
+    test.add_argument("--open-read", action="store_true",
+                      help="with --inbox: open each already-read row by data-conv-id (refuses unread rows) "
+                           "to classify from the last peer message")
+    test.add_argument("--allow-unread", action="store_true",
+                      help="with --inbox --conv-id: explicitly allow opening an unread conversation (marks it read)")
+    test.add_argument("--out", default=None,
+                      help="write full report JSON (with real names/handles/messages) ONLY to this path "
+                           "outside the repo (e.g. /opt/MoonieXHQ/Work/...)")
     test.add_argument("--limit", type=int, default=3, help="max inbox rows to read with --inbox")
     _add_readonly_tab(test)
 
@@ -732,18 +998,51 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
 
     if args.command == "probe":
+        out_path: Path | None = None
+        if args.out:
+            try:
+                out_path = validate_out_path(args.out)
+            except ValueError as exc:
+                _print({"error": str(exc), "typed": 0, "sent": 0})
+                return EXIT_ERROR
         # A probe never sends, so it is a dry run whatever the environment says; it reports what a
         # live run would need (browser.probe carries the gate's answer).
         browser = _build_browser(args, config, dry_run=True, own_tab=not args.reuse_tab)
         try:
-            out = browser.probe(args.handle)
-            _print(out)
+            out = browser.probe(
+                args.handle,
+                conv_id=args.conv_id,
+                allow_unread=bool(args.allow_unread),
+            )
+            if out_path is not None:
+                _write_report_out(out_path, out)
+                _print({
+                    "out_path": str(out_path),
+                    "frame_ready": bool(out.get("frame_ready")),
+                    "frame_row_count": out.get("frame_row_count", 0),
+                    "inbox_count": out.get("inbox_count", 0),
+                    "unread_count": out.get("unread_count", 0),
+                    "conversation_opened": bool(out.get("conversation")),
+                    "typed": out.get("typed", 0),
+                    "sent": out.get("sent", 0),
+                    "error": str(out.get("error") or ""),
+                })
+            else:
+                _print(out)
             # A probe that could not read anything must not exit 0, or a caller reads "no error"
             # as "the inbox is empty" (found by running it against a dead CDP port, 2026-12-17).
             error = str(out.get("error") or "")
             if not error:
                 return EXIT_OK
+            if "HomeLockHeld" in error:
+                return EXIT_LOCK_HELD
             return EXIT_SIGNED_OUT if "SignedOut" in error else EXIT_ERROR
+        except HomeLockHeld as exc:
+            _print({"error": f"HomeLockHeld: {exc}", "typed": 0, "sent": 0})
+            return EXIT_LOCK_HELD
+        except HomeLockHubError as exc:
+            _print({"error": f"HubError: {exc}", "typed": 0, "sent": 0})
+            return EXIT_ERROR
         except (SignedOut, VerificationWall) as exc:
             _print({"error": f"{type(exc).__name__}: {exc}"})
             return EXIT_SIGNED_OUT
@@ -773,6 +1072,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _print(out)
                 return EXIT_PACE_BLOCKED if out["stopped_reason"] and not out["planned_count"] else EXIT_OK
+            except HomeLockHeld as exc:
+                _print({"error": f"HomeLockHeld: {exc}"})
+                return EXIT_LOCK_HELD
+            except HomeLockHubError as exc:
+                _print({"error": f"HubError: {exc}"})
+                return EXIT_ERROR
             except LiveGateBlocked as exc:
                 _print({"error": str(exc)})
                 return EXIT_LIVE_REFUSED
@@ -816,6 +1121,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _print(out)
                 return EXIT_OK
+            except HomeLockHeld as exc:
+                _print({"error": f"HomeLockHeld: {exc}"})
+                return EXIT_LOCK_HELD
+            except HomeLockHubError as exc:
+                _print({"error": f"HubError: {exc}"})
+                return EXIT_ERROR
             except LiveGateBlocked as exc:
                 _print({"error": str(exc)})
                 return EXIT_LIVE_REFUSED

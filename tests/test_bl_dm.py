@@ -19,8 +19,11 @@ import zoneinfo
 import pytest
 import yaml
 
+from tools import home_lock
 from tools.bl_dm import cli
 from tools.bl_dm.browser import (
+    DEFAULT_HOME_LOCK_KEY,
+    EXIT_LOCK_HELD,
     PUMP_SLICE_S,
     BlDmBrowser,
     DmRefused,
@@ -317,11 +320,16 @@ class FixturePage:
     """
 
     def __init__(self, docs: dict[str, str], url: str = "https://www.tiktok.com/messages",
-                 signed_out: bool = False, frame_loads_after: int = 0) -> None:
+                 signed_out: bool = False, frame_loads_after: int = 0,
+                 conv_fixtures: dict[str, str] | None = None) -> None:
         self.docs = docs
         self.url = url
         self.signed_out = signed_out
         self.frame_loads_after = frame_loads_after
+        self.conv_fixtures = dict(conv_fixtures or {})
+        self._active_conv_fixture: str | None = None
+        self.opened_conv_ids: list[str] = []
+        self.back_clicks = 0
         self.typed: list[str] = []
         self.clicks: list[str] = []
         self.keys: list[str] = []
@@ -372,7 +380,17 @@ class FixturePage:
         return url
 
     def open_from(self, element: _El) -> None:
-        """A control with `data-href` opens that page when clicked — that is how a thread opens."""
+        """A control with `data-href` opens that page; clicking a conversation row opens its chat
+        fixture inside the iframe, and clicking the chatbox back control returns to the inbox list."""
+        if element.attrs.get("data-e2e") == "dm-new-chatbox-back":
+            self._active_conv_fixture = None
+            self.back_clicks += 1
+            return
+        cid = element.attrs.get("data-conv-id")
+        if cid and cid in self.conv_fixtures:
+            self._active_conv_fixture = self.conv_fixtures[cid]
+            self.opened_conv_ids.append(cid)
+            return
         target = element.attrs.get("data-href")
         if not target:
             return
@@ -381,6 +399,9 @@ class FixturePage:
         if match:
             handle = match.group(1)
         self.goto(target.replace("{handle}", handle))
+
+    def close(self) -> None:
+        self.closed = True
 
     def locator(self, selector: str) -> _Locator:
         if selector == "body":
@@ -407,7 +428,7 @@ class FixturePage:
         name = "frame_loading.html"
         for el in _descendants(self._root.root, "iframe"):
             if el.attrs.get("src", "") == src and self.frame_loads_after <= 0:
-                name = el.attrs.get("data-fixture") or "frame_loading.html"
+                name = self._active_conv_fixture or el.attrs.get("data-fixture") or "frame_loading.html"
                 break
         try:
             html = _fixture(name)
@@ -1281,6 +1302,296 @@ def test_cli_report_lists_every_stage_so_nobody_is_dropped(tmp_path: Path,
     assert [c["user_handle"] for c in report["conversations"]] == \
         ["synth_user_22", "synth_user_21", "synth_user_20"]
     assert [c["user_handle"] for c in report["open_no_reply"]] == ["synth_user_21", "synth_user_20"]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 5b. Iteration 4: home_lock on live reads, row-click by data-conv-id, defense-test --inbox --out
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def _suite_conv_page() -> FixturePage:
+    return FixturePage(
+        _suite_docs(),
+        conv_fixtures={
+            "0:1:synth_conv_02:synth_self": "chat_opened.html",
+            "0:1:synth_conv_01:synth_self": "chat_opened_image.html",
+        },
+    )
+
+
+def _install_fake_playwright(monkeypatch: pytest.MonkeyPatch, page: FixturePage,
+                             events: list[str], *, fail_connect: bool = False) -> None:
+    import sys
+    import types
+
+    class _FakeCtx:
+        pages = [page]
+
+        def new_page(self) -> FixturePage:
+            return page
+
+    class _FakeBrowser:
+        contexts = [_FakeCtx()]
+
+    class _FakeChromium:
+        def connect_over_cdp(self, url: str) -> _FakeBrowser:
+            events.append(f"cdp:{url}")
+            if fail_connect:
+                raise RuntimeError("cdp connect failed")
+            return _FakeBrowser()
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        def stop(self) -> None:
+            events.append("pw_stop")
+
+    class _FakeStarter:
+        def start(self) -> _FakePW:
+            return _FakePW()
+
+    fake_sync_api = types.SimpleNamespace(sync_playwright=lambda: _FakeStarter())
+    fake_pkg = types.SimpleNamespace(sync_api=fake_sync_api)
+    monkeypatch.setitem(sys.modules, "playwright", fake_pkg)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync_api)
+
+
+def test_live_read_acquires_home_lock_and_releases_in_finally(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every live read takes `home:contabo:9282` first and releases it in `finally`."""
+    events: list[str] = []
+    page = _suite_conv_page()
+    _install_fake_playwright(monkeypatch, page, events)
+
+    def _acq(key: str, owner: str | None = None, ttl: int = 1800, purpose: str = "",
+             wait_s: float = 0) -> dict[str, Any]:
+        events.append(f"acquire:{key}")
+        return {"key": key, "owner": owner or "test"}
+
+    def _rel(key: str, owner: str | None = None) -> bool:
+        events.append(f"release:{key}")
+        return True
+
+    monkeypatch.setattr(home_lock, "acquire", _acq)
+    monkeypatch.setattr(home_lock, "release", _rel)
+
+    with BlDmBrowser(state_dir=tmp_path, own_tab=True, pace=0.0) as browser:
+        out = browser.probe()
+    assert out["inbox_count"] == 2
+    assert events[0] == f"acquire:{DEFAULT_HOME_LOCK_KEY}"
+    assert events[1] == "cdp:http://127.0.0.1:9282"
+    assert events[-1] == f"release:{DEFAULT_HOME_LOCK_KEY}"
+
+
+def test_live_read_releases_home_lock_in_finally_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If CDP connect or the read itself fails, the home lock is still released."""
+    events: list[str] = []
+    page = _suite_conv_page()
+    _install_fake_playwright(monkeypatch, page, events, fail_connect=True)
+    monkeypatch.setattr(home_lock, "acquire", lambda key, **k: events.append(f"acquire:{key}") or {})
+    monkeypatch.setattr(home_lock, "release", lambda key, **k: events.append(f"release:{key}") or True)
+
+    with BlDmBrowser(state_dir=tmp_path, own_tab=True, pace=0.0) as browser:
+        out = browser.probe()
+    assert "cdp connect failed" in out["error"]
+    assert events == [
+        f"acquire:{DEFAULT_HOME_LOCK_KEY}",
+        "cdp:http://127.0.0.1:9282",
+        "pw_stop",
+        f"release:{DEFAULT_HOME_LOCK_KEY}",
+    ]
+
+
+def test_live_read_refuses_when_home_lock_is_held(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When another owner (e.g. comment replier) holds home:contabo:9282, CDP is never touched."""
+    events: list[str] = []
+    page = _suite_conv_page()
+    _install_fake_playwright(monkeypatch, page, events)
+
+    def _held(key: str, **_: Any) -> dict[str, Any]:
+        raise home_lock.HomeLockHeld(key, {"owner": "bl-comment-replier", "expiresAt": "2026-12-17T09:00:00Z"})
+
+    monkeypatch.setattr(home_lock, "acquire", _held)
+    rc = cli.main(["probe", "--state-dir", str(tmp_path)])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == EXIT_LOCK_HELD
+    assert "HomeLockHeld" in out["error"]
+    assert events == []                 # never touched CDP
+
+
+def test_row_click_by_conv_id_opens_read_chat_reads_messages_handle_and_goes_back(
+    tmp_path: Path,
+) -> None:
+    """Clicking a read row by data-conv-id opens it, reads (side, text, time, has_image), extracts
+    the peer handle from the chat header profile link, goes back, and never types or sends."""
+    page = _suite_conv_page()
+    browser = _browser(page, state_dir=tmp_path)
+    state = browser.read_conversation("0:1:synth_conv_02:synth_self")
+
+    assert state.exists is True
+    assert state.conv_id == "0:1:synth_conv_02:synth_self"
+    assert state.handle == "synth_peer_02"
+    assert state.went_back is True
+    assert page.opened_conv_ids == ["0:1:synth_conv_02:synth_self"]
+    assert page.back_clicks == 1
+    assert len(state.messages) == 3
+    assert [(m.side, m.direction, m.text, m.time, m.has_image) for m in state.messages] == [
+        ("peer", "in", "สวัสดีครับ อยากถามเรื่องรีเบต", "09:00", False),
+        ("self", "out", "สวัสดีครับ ใช้โบรกไหนอยู่ครับ", "09:01", False),
+        ("peer", "in", "ใช้ xm อยู่ครับ ขอวิธีเปิดบัญชีเพิ่มเติมหน่อย", "09:02", False),
+    ]
+    # avatar <img> inside peer bubbles is NOT misclassified as a message image
+    assert state.has_media is False
+    assert state.last_peer_message is not None
+    assert state.last_peer_message.text == "ใช้ xm อยู่ครับ ขอวิธีเปิดบัญชีเพิ่มเติมหน่อย"
+    # never typed in composer, never sent
+    assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_row_click_refuses_unread_row_by_default_without_clicking(tmp_path: Path) -> None:
+    """Opening a chat marks it read: unread rows are refused by default before any click."""
+    page = _suite_conv_page()
+    browser = _browser(page, state_dir=tmp_path)
+    with pytest.raises(DmRefused) as exc:
+        browser.read_conversation("0:1:synth_conv_01:synth_self")
+    assert exc.value.kind == "unread_refused"
+    assert page.opened_conv_ids == []
+    assert page.clicks == []
+    assert page.typed == []
+
+
+def test_row_click_image_message_detected_when_allow_unread_is_explicit(tmp_path: Path) -> None:
+    """When allow_unread=True is passed explicitly, an image bubble is reported with has_image=True."""
+    page = _suite_conv_page()
+    browser = _browser(page, state_dir=tmp_path)
+    state = browser.read_conversation("0:1:synth_conv_01:synth_self", allow_unread=True)
+    assert state.exists is True
+    assert state.handle == "synth_peer_01"
+    assert state.went_back is True
+    assert len(state.messages) == 1
+    msg = state.messages[0]
+    assert msg.side == "peer" and msg.kind == "image" and msg.has_image is True and msg.time == "10:24"
+    assert state.has_media is True
+    assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_cli_probe_conv_id_opens_read_chat_writes_out_and_refuses_unread(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`probe --conv-id <read> --out <path>` writes full data ONLY to --out; unread is refused."""
+    out_file = tmp_path / "work" / "probe_conv.json"
+    page = _suite_conv_page()
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(page, state_dir=tmp_path))
+
+    rc = cli.main([
+        "probe", "--conv-id", "0:1:synth_conv_02:synth_self",
+        "--out", str(out_file), "--state-dir", str(tmp_path),
+    ])
+    stdout_text = capsys.readouterr().out
+    assert rc == 0
+    summary = json.loads(stdout_text)
+    assert summary["conversation_opened"] is True and summary["typed"] == 0 and summary["sent"] == 0
+    # stdout summary does not leak handles or messages
+    assert "synth_peer_02" not in stdout_text and "เปิดบัญชี" not in stdout_text
+    saved = json.loads(out_file.read_text(encoding="utf-8"))
+    assert saved["conversation"]["peer_handle"] == "synth_peer_02"
+    assert len(saved["conversation"]["messages"]) == 3
+    assert saved["conversation"]["went_back"] is True
+    assert page.typed == [] and "Send" not in page.clicks
+
+    # unread row is refused by default
+    unread_page = _suite_conv_page()
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(unread_page, state_dir=tmp_path))
+    rc_unread = cli.main(["probe", "--conv-id", "0:1:synth_conv_01:synth_self", "--state-dir", str(tmp_path)])
+    err_out = json.loads(capsys.readouterr().out)
+    assert rc_unread == 1 and "unread_refused" in err_out["error"]
+    assert unread_page.opened_conv_ids == [] and unread_page.typed == []
+
+
+def test_cli_defense_test_inbox_conv_id_classifies_last_peer_message_and_writes_out(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`defense-test --inbox --conv-id <id> --out <path>` classifies from the last peer message,
+    writes the template draft reply into --out JSON, keeps placeholders intact, and sends nothing."""
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "private.yaml").write_text(yaml.safe_dump({"xm_code": "SYNTH_XM_777"}), encoding="utf-8")
+    out_file = tmp_path / "work" / "defense_report.json"
+    page = _suite_conv_page()
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(page, state_dir=state))
+
+    rc = cli.main([
+        "defense-test", "--inbox", "--conv-id", "0:1:synth_conv_02:synth_self",
+        "--out", str(out_file), "--state-dir", str(state),
+    ])
+    stdout_text = capsys.readouterr().out
+    assert rc == 0
+    summary = json.loads(stdout_text)
+    assert summary["out_path"] == str(out_file.resolve())
+    assert summary["sent"] == 0 and summary["typed"] == 0
+    # real names/handles/messages go ONLY to --out, never stdout
+    assert "synth_peer_02" not in stdout_text and "Synth User Two" not in stdout_text
+
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+    assert report["sent"] == 0 and report["typed"] == 0 and report["opened_count"] == 1
+    row = report["rows"][0]
+    assert row["peer_handle"] == "synth_peer_02"
+    assert row["match"]["intent"] == "open_account"
+    assert row["broker"] == "xm"
+    assert row["reply_kind"] == "closing"
+    assert "[DRAFT]" in row["draft_reply"] and "{xm_code}" in row["draft_reply"]
+    assert "SYNTH_XM_777" not in out_file.read_text(encoding="utf-8")
+    assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_cli_defense_test_inbox_open_read_opens_read_and_refuses_unread(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`defense-test --inbox --open-read --out <path>` opens read rows, refuses unread rows,
+    and writes per-row draft replies into --out."""
+    out_file = tmp_path / "work" / "defense_open_read.json"
+    page = _suite_conv_page()
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(page, state_dir=tmp_path))
+
+    rc = cli.main([
+        "defense-test", "--inbox", "--open-read", "--limit", "5",
+        "--out", str(out_file), "--state-dir", str(tmp_path),
+    ])
+    assert rc == 0
+    capsys.readouterr()
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+    assert report["row_count"] == 2 and report["opened_count"] == 1
+    by_id = {r["conv_id"]: r for r in report["rows"]}
+    # unread row was NOT opened
+    assert by_id["0:1:synth_conv_01:synth_self"]["opened"] is False
+    assert by_id["0:1:synth_conv_01:synth_self"]["skipped_reason"] == "unread_refused"
+    # read row WAS opened, classified from last peer message, and returned to inbox
+    opened = by_id["0:1:synth_conv_02:synth_self"]
+    assert opened["opened"] is True and opened["went_back"] is True
+    assert opened["peer_handle"] == "synth_peer_02"
+    assert opened["match"]["intent"] == "open_account"
+    assert "[DRAFT]" in opened["draft_reply"]
+    assert page.opened_conv_ids == ["0:1:synth_conv_02:synth_self"]
+    assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_cli_out_refuses_any_path_inside_the_repo(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real names/handles/messages must never be written into the repository."""
+    bad_path = REPO_ROOT / "tmp_bl_dm_leak.json"
+    rc1 = cli.main(["defense-test", "--inbox", "--out", str(bad_path), "--state-dir", str(tmp_path)])
+    err1 = json.loads(capsys.readouterr().out)
+    assert rc1 == 1 and "inside the repository" in err1["error"]
+    assert not bad_path.exists()
+
+    rc2 = cli.main(["probe", "--out", str(bad_path), "--state-dir", str(tmp_path)])
+    err2 = json.loads(capsys.readouterr().out)
+    assert rc2 == 1 and "inside the repository" in err2["error"]
+    assert not bad_path.exists()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════

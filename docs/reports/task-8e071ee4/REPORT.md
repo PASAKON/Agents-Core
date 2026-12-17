@@ -1,4 +1,51 @@
-# task-8e071ee4 — BL DM bot (browser-only): offense first DM + defense inbox
+# REPORT task-8e071ee4
+
+> BL DM bot (browser-only): offense first DM + defense inbox
+
+## Iteration 4
+
+Built against the iter 3 tip (`9ff426b2`) per `docs/reports/task-8e071ee4/CTO-FEEDBACK.md` (no shell run; code + offline tests ready for CTO validation and live reads).
+
+### What changed
+1. **Home lock on every live read (`tools/bl_dm/browser.py`, `tools/bl_dm/cli.py`)**:
+   - `BlDmBrowser._ensure_page()` acquires `home:contabo:9282` (resolved via `home_lock_key_for()`) through `tools.home_lock.acquire(...)` **before** starting Playwright / `connect_over_cdp`.
+   - `BlDmBrowser.close()` (called in `finally` by every CLI command and `__exit__`) releases the lock in a `finally` block; a failed CDP connect also releases immediately.
+   - `HomeLockHeld` exits cleanly with code `2` (`EXIT_LOCK_HELD`) without touching CDP. Added `--lock-wait` and `--lock-owner` CLI flags.
+2. **Row-click by `data-conv-id` (`tools/bl_dm/browser.py`, `tools/bl_dm/cli.py`)**:
+   - Added `BlDmBrowser.read_conversation(conv_id, *, allow_unread=False)`: finds the `dm-new-conversation-item` row matching `data-conv-id`, **refuses unread rows by default** (`DmRefused("unread_refused")` before any click), clicks the row safely (never clicking `conversation-more-action`), reads every bubble's `(side, direction, text, time, has_image)` (with avatar `<img>` excluded so avatars are never misclassified as message images, and per-bubble direction detection replacing the old tail-count heuristic), extracts `peer_handle` from the opened chat header/profile link (`a[href*='/@']` / unique-id), captures `chatbox_census` (shape only), and returns to the inbox list via `_go_back_to_inbox()` in `finally`.
+   - Never types in the composer and never clicks Send.
+   - Exposed `--conv-id <id>` and `--allow-unread` on `probe` and `defense-test --inbox`.
+3. **`defense-test --inbox` + `--out` (`tools/bl_dm/cli.py`)**:
+   - Added `--conv-id <id>`, `--open-read`, `--allow-unread`, and `--out <path>` to `defense-test --inbox` (and `--out` to `probe`).
+   - Classifies intent from the **last peer message** (handling image/media as `needs_human`) and writes the template `draft_reply` it WOULD send (no model, `{xm_code}`/`{exness_link}` left unfilled) into the report JSON.
+   - `validate_out_path()` refuses any `--out` path inside `REPO_ROOT`. When `--out` is passed, real names/handles/messages are written **only** to `--out`, and stdout prints a PII-free summary (`out_path`, counts, `sent: 0`, `typed: 0`).
+4. **Offline fixtures & tests (`tests/fixtures/bl_dm/chat_opened.html`, `tests/fixtures/bl_dm/chat_opened_image.html`, `tests/test_bl_dm.py`)**:
+   - Added two synthetic opened-chat fixtures (`@synth_peer_02` with mixed peer/self text + avatar `<img>` + timestamps + back button; `@synth_peer_01` with a peer image bubble).
+   - Extended `FixturePage` to model clicking a `data-conv-id` row to open its chat inside the iframe and clicking `dm-new-chatbox-back` to go back.
+   - Added 10 offline tests (55 → 65 tests total) covering home lock acquire/release/error/held, row-click read + handle extraction + go-back, default unread refusal, image detection, `probe --conv-id --out`, `defense-test --inbox --conv-id --out`, `defense-test --inbox --open-read --out`, and repo-path `--out` refusal.
+
+### Commands for CTO validation
+```bash
+# 1. Offline tests (65 tests, no browser, no network)
+/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py
+
+# 2. Live read-only probe of one already-read conversation (acquires & releases home:contabo:9282)
+/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm probe \
+  --conv-id <READ_CONV_ID> \
+  --out /opt/MoonieXHQ/Work/bl-dm/probe-conv.json
+
+# 3. Live defense-test on already-read inbox rows (refuses unread, never types/sends)
+/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm defense-test --inbox --open-read --limit 5 \
+  --out /opt/MoonieXHQ/Work/bl-dm/defense-test.json
+```
+
+### Validation performed (iter 4)
+- No shell test execution in this AGY worker environment (per contract and `CTO-FEEDBACK.md`); all edits were verified by static review against `tools/home_lock.py`, `tools/bl_dm/browser.py`, `tools/bl_dm/cli.py`, and `tests/test_bl_dm.py`. CTO to run `pytest tests/test_bl_dm.py` and the live reads.
+
+### Limitations / Blockers (iter 4)
+- Live thread DOM hooks inside `dm-new-chatbox` (`dm-new-message-item`, `dm-new-message-text`, `dm-new-message-time`, `dm-new-chatbox-header`, `dm-new-chatbox-back`) are built from the `dm-new-*` naming convention + fallbacks and need one live `probe --conv-id <READ_CONV_ID> --out ...` run by the CTO to confirm or pin exact `data-e2e` names via `chatbox_census`.
+
+---
 
 ## Summary
 
@@ -161,7 +208,7 @@ reading through the frame, waiting for a slow frame, refusing a frame that never
 the driver **and** in the CLI's exit code), reading a thread inside the frame, typing each line inside
 it, a send refusing while the frame is unreadable, and the census being text-free.
 
-## Issues / Blockers
+## Blockers
 
 - **The live comment ledger records no intent, and holds no `dm` rows yet.** A read-only dry run
   against `/opt/MoonieXHQ/Work/bl-comment-live-2026-12-16/state/ledger.sqlite3` reports

@@ -236,8 +236,19 @@ no handle — so it is safe to paste into a chat or an issue. Exit code: `0` rea
 `4` signed out, `5` live gate refused.
 
 ```bash
-$P -m tools.bl_dm probe | python -m json.tool | head -60    # what the frames actually offer
+# Acquire home:contabo:9282 automatically, read inbox + open ONE already-read conversation, go back:
+$P -m tools.bl_dm probe --conv-id <data-conv-id> --out /opt/MoonieXHQ/Work/bl-dm/probe-conv.json
+
+# Classify from the last peer message and write template draft replies ONLY to --out (outside repo):
+$P -m tools.bl_dm defense-test --inbox --conv-id <data-conv-id> --out /opt/MoonieXHQ/Work/bl-dm/defense-test.json
+$P -m tools.bl_dm defense-test --inbox --open-read --limit 5 --out /opt/MoonieXHQ/Work/bl-dm/defense-open-read.json
 ```
+
+**Iteration 4 safety rules (CTO 2026-12-17):**
+- Every live read (`probe`, `defense-test --inbox`, `offense --live`, `defense`) acquires `home:contabo:9282` via `tools/home_lock.py` before connecting to CDP and releases it in `finally` (exit code `2` if another owner holds the lock; pass `--lock-wait <sec>` to queue).
+- Opening a conversation by `--conv-id` marks it read on the account, so **unread rows are refused by default** (`DmRefused: unread_refused`, zero clicks). Pass `--allow-unread` only when explicitly intended.
+- `--out <path>` refuses any path inside the repository (`REPO_ROOT`): real names, handles and messages go only to the `--out` file (under `/opt/MoonieXHQ/Work`), while stdout prints a PII-free summary.
+- `probe` and `defense-test` never type in the composer and never click Send (`typed: 0`, `sent: 0`).
 
 ---
 
