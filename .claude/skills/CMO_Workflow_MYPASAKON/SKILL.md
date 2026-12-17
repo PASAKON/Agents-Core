@@ -16,7 +16,7 @@ aka: [mypasakon-workflow]
 
 One run turns the CEO's real recorded voice (`.mp4`/`.mov`/`.m4a` dropped into `Audio/` on Drive) plus the episode `Script` & client brief into a finished `1080×1920 @ 30fps` TikTok episode in **MYPASAKON Warm Brown/Gold (EP3/EP4 reference)**, modeled on `CMO_Workflow_BlackLiquidity`'s full-loop discipline with **two mandatory CEO checkpoints on `terminal.mooniex.com/run`** (`Q-20261125-1010-e3b0`) and **full-content length** (`Q-20261125-1010-88f9`, typically `2:30–4:00` covering the complete tutorial/brief, never truncated to 60s unless requested).
 
-Order, tools, dependencies, cost ceiling, verify checks and node ids live in `flow.yaml` beside this file; visual tokens live in `CMO_Standard_MYPASAKON_BrownGold`; client script handoff rules live in `CMO_Procedure_ClientScript_Handoff`; 5-hashtag rules live in `CMO_Rules_TikTok_Hashtags`.
+Order, tools, dependencies, cost ceiling, verify checks and node ids live in `flow.yaml` beside this file; visual tokens live in `CMO_Standard_MYPASAKON_BrownGold`; client script handoff rules live in `CMO_Procedure_ClientScript_Handoff`; 5-hashtag rules live in `CMO_Rules_TikTok_Hashtags`; official `@mypasakon` XM & Exness affiliate links and `CodeXM` (`QPHQ7`) live in `CXO_Knowledge_ChannelPartnerLinks`.
 
 ## How an agent joins a run
 

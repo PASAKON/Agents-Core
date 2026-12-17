@@ -63,7 +63,7 @@ CEO: "จริงๆ 1 เนื้อหาสามารถแยกลง 2
    **Why hard:** money. A fired API call cannot be taken back, and a truncated `prompts` call still bills
    (EP59, $0.167 sunk).
 2. Compliance on what the episode says belongs to `CMO_Standard_BlackLiquidity_Script` (§Compliance). Every
-   step that changes a spoken word or an on-screen claim goes back through it.
+   step that changes a spoken word or an on-screen claim goes back through it. Official `@black_liquidity` XM & Exness affiliate links and `CodeXM` (`898DY`) live in `CXO_Knowledge_ChannelPartnerLinks`.
 3. Drive: read `CXO_Rules_GDrive_Filing` before the first Drive action of the session. md5 is the proof of
    an upload.
 4. Media never goes in git: scripts, beats and reports go in the repo, renders and clips go on Drive.
