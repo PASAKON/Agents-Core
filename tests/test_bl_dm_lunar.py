@@ -210,15 +210,28 @@ def test_bare_mt5_id_without_broker_asks_which_broker_first() -> None:
     _assert_clean_lunar_reply(d.reply_text)
 
 
-def test_tiktok_image_fallback_redirects_to_line_oa() -> None:
+def test_tiktok_image_fallback_redirects_to_line_oa_or_typed_bl_fallback() -> None:
     d = plan_lunar_turn(
         [{"side": "peer", "text": "ส่งรูปแคปหน้าจอให้ดูทางนี้ได้ไหมครับ"}],
         private_vars=SYNTH_PRIVATE_VARS,
     )
     assert d.stage == "tiktok_image_fallback"
-    assert "@mooniex" in d.reply_text
     assert "https://line.me/R/ti/p/@mooniex" in d.reply_text
     _assert_clean_lunar_reply(d.reply_text)
+
+    bl_vars = {**SYNTH_PRIVATE_VARS, "line_oa_link": "", "link_delivery_mode": "bio_link"}
+    d_bl = plan_lunar_turn(
+        [{"side": "peer", "text": "ส่งรูปแคปหน้าจอให้ดูทางนี้ได้ไหมครับ"}],
+        private_vars=bl_vars,
+    )
+    assert "mooniex" not in d_bl.reply_text.lower()
+    assert "Black Liquidity" in d_bl.reply_text
+    _assert_clean_lunar_reply(d_bl.reply_text)
+
+    d_id = plan_lunar_turn([{"side": "peer", "text": "คุณคือใครครับ"}], private_vars=bl_vars)
+    assert "mooniex" not in d_id.reply_text.lower()
+    assert "Black Liquidity" in d_id.reply_text
+    _assert_clean_lunar_reply(d_id.reply_text)
 
 
 def test_colliding_intents_disambiguates_in_one_question() -> None:

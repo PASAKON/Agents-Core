@@ -147,7 +147,7 @@ SPONSOR_OR_HUMAN_RE = re.compile(
     re.IGNORECASE,
 )
 SELF_ID_RE = re.compile(
-    r"(?:คุณชื่ออะไร|ชื่ออะไรครับ|คุณเป็นใคร|เป็นบอทไหม|เป็น\s*ai\s*ไหม|who\s+are\s+you)",
+    r"(?:คุณชื่ออะไร|ชื่ออะไรครับ|คุณเป็นใคร|คุณคือใคร|เป็นบอทไหม|เป็น\s*ai\s*ไหม|who\s+are\s+you)",
     re.IGNORECASE,
 )
 
@@ -514,8 +514,8 @@ def validate_lunar_reply(text: str) -> list[str]:
 def _resolve_vars(private_vars: Mapping[str, str] | None) -> dict[str, str]:
     raw = dict(private_vars or {})
     xm_rebate = (raw.get("xm_rebate_code") or raw.get("xm_code") or "{xm_rebate_code}").strip()
-    xm_vip_new = (raw.get("xm_vip_new_code") or "MOONIEX").strip()
-    xm_vip_existing = (raw.get("xm_vip_existing_code") or "MNVIP30").strip()
+    xm_vip_new = (raw.get("xm_vip_new_code") or xm_rebate).strip()
+    xm_vip_existing = (raw.get("xm_vip_existing_code") or xm_rebate).strip()
     xm_link = (raw.get("xm_link") or "{xm_link}").strip()
     exness_link = (raw.get("exness_link") or "{exness_link}").strip()
     exness_partner_link = (raw.get("exness_partner_link") or "").strip()
@@ -527,7 +527,7 @@ def _resolve_vars(private_vars: Mapping[str, str] | None) -> dict[str, str]:
     ).strip()
     link_delivery_mode = (raw.get("link_delivery_mode") or "direct_link").strip().lower()
     vip_link = (raw.get("vip_link") or "").strip()
-    line_oa_link = (raw.get("line_oa_link") or "https://line.me/R/ti/p/@mooniex").strip()
+    line_oa_link = (raw.get("line_oa_link") or "").strip()
     return {
         "xm_rebate_code": xm_rebate,
         "xm_code": xm_rebate,
@@ -635,17 +635,17 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
-    # 2. Image / Screenshot fallback rule on TikTok DM -> redirect to LINE OA @mooniex
+    # 2. Image / Screenshot fallback rule on TikTok DM -> ask for typed MT5 / details (or optional line_oa_link)
     if SCREENSHOT_INTENT_RE.search(peer_text) or (latest_has_image and not facts.intent and not facts.broker):
-        if v["link_delivery_mode"] == "bio_link":
+        if v["line_oa_link"] and v["link_delivery_mode"] != "bio_link":
             reply = (
-                "ในแชท TikTok ส่งรูปไม่ได้ครับ รบกวนแอด LINE ไอดี @mooniex ได้เลยครับ\n"
-                "ทักแจ้งว่ามาจาก TikTok เดี๋ยวแอดมินเปิดดูรูปและเช็คต่อให้ทันทีครับ"
+                f"ในแชท TikTok ส่งรูปไม่ได้ครับ รบกวนทักมาที่ {v['line_oa_link']} ได้เลยครับ\n"
+                f"แจ้งว่ามาจาก TikTok เดี๋ยวแอดมินดูต่อให้ทันทีครับ"
             )
         else:
             reply = (
-                f"ในแชท TikTok ส่งรูปไม่ได้ครับ รบกวนทักมาที่ LINE OA @mooniex ได้เลยครับ\n"
-                f"กดลิงก์ {v['line_oa_link']} แล้วแจ้งว่ามาจาก TikTok เดี๋ยวแอดมินดูต่อให้ทันทีครับ"
+                "ในแชท TikTok ส่งรูปไม่ได้ครับ รบกวนพิมพ์เลขบัญชี MT5 หรือข้อความบนหน้าจอแจ้งมาในแชทนี้ได้เลยครับ\n"
+                "เดี๋ยวแอดมินช่อง Black Liquidity เช็คต่อให้ทันทีครับ"
             )
         return LunarDecision(
             action="reply",
@@ -656,9 +656,9 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
-    # 3. Self-identity question ("คุณคือใคร / ชื่ออะไร")
+    # 3. Self-identity question ("คุณคือใคร / ชื่ออะไร") — isolated Black Liquidity admin persona
     if SELF_ID_RE.search(peer_text):
-        reply = "ผมชื่อ Lunar ครับ เป็น AI admin ของทีม MoonieX ดูแลเรื่องสมัครบัญชี รีเบต และห้อง VIP ครับ"
+        reply = "ผมเป็นแอดมินช่อง Black Liquidity ครับ ดูแลเรื่องสิทธิ์คืนค่าสเปรด การตั้งค่าพอร์ต และห้องวงในของช่องครับ"
         return LunarDecision(
             action="reply",
             stage="self_identity",
@@ -716,7 +716,7 @@ def plan_lunar_turn(
             elif facts.intent == "vip":
                 reply = (
                     f"ยืนยันบัญชี {latest_mt5} ภายใต้พาร์ทเนอร์เรียบร้อยครับ\n"
-                    f"ทักแอด LINE ไอดี @mooniex แจ้งเลขพอร์ต {latest_mt5} เพื่อรับลิงก์เข้ากลุ่ม VIP ได้ทันทีครับ"
+                    f"เดี๋ยวแอดมินช่อง Black Liquidity ส่งทางเข้าห้องวงในให้ในแชทนี้ครับ"
                 )
             else:
                 reply = f"ยืนยันบัญชี {latest_mt5} เรียบร้อยครับ บัญชีนี้อยู่ในระบบรับรีเบตแล้ว ใช้เทรดได้เลยครับ"
