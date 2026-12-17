@@ -40,6 +40,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 | **XM** | `Mooniex (BlackLiquidity)` (`ID 1371560`, `AR`) | **`898DY`** | **สมัครเปิดบัญชีจริง:** `https://clicks.pipaffiliates.com/c?c=1371560&l=th&p=1`<br>**หน้าหลัก XM:** `https://clicks.pipaffiliates.com/c?c=1371560&l=th&p=0` |
 | **Exness** | `Mooniex (BlackLiquidity)` (`campaign=45776`) | **`111155019`** | **สมัครเปิดบัญชีใหม่:** `https://one.exnessonelink.com/a/111155019/?campaign=45776`<br>**ย้ายพาร์ทเนอร์ (`เปลี่ยน Partner`):** `https://one.exnessonelink.com/a/111155019` |
 | **LINE OA (Isolated)** | `BLACK LIQUIDITY` (1-on-1 Chat ON) | **`@484hmkqs`** | **ทักแชทแอดมินช่อง BL:** `https://lin.ee/oROTLsv` *(แยกแบรนด์ 100% ห้ามส่ง `@mooniex` ในช่อง BL)* |
+| **LINE OpenChat (Isolated)** | `BLACK LIQUIDITY` (`BL Admin`) | — | **เข้ากลุ่มคอมมูนิตี้ช่อง BL:** `https://line.me/ti/g2/e_hX5E5ABIEvvEUbfrtxneiuyajxVTC_E1p9Ww` |
 
 **`@black_liquidity` Favorited Tutorial Clips for 1-on-1 DM Closing (`COO_Standard_LunarChatClosing`):**
 - **เปิดพอร์ตเพิ่ม รับเงินคืนรีเบต (สำหรับคนที่มีบัญชี XM อยู่แล้ว):** `https://www.tiktok.com/@black_liquidity/video/7720336115638652181`
