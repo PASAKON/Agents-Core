@@ -30,3 +30,17 @@ CTO live runs (same home, minutes apart, both rc=0, nothing typed or sent):
 - `probe --cdp-url http://127.0.0.1:9282` → chat frame `/messages?allow_label=true&lang=en&scene=business` found, `dm-new-conversation-item: 26`, `unread: 2`.
 - `defense-test --inbox --open-read --limit 30 --cdp-url http://127.0.0.1:9282 --out …` → `row_count 0, opened_count 0`.
 So `defense-test --inbox` does not use the path `probe` uses (frame by URL path + the 30 s pumped wait for the first row). Make both go through ONE function (the probe's), add a test that fails if defense-test's read skips the frame wait, and keep the unread refusal. Write REPORT.md §Iteration 6.
+
+## CTO iter 7, 17 Dec — 68/68 pass; live: rows now read, the row click times out
+```
+  File "/opt/MoonieXHQ/Agents/Core/worktrees/mooniex-agents__developer__task-8e071ee4/tools/bl_dm/cli.py", line 827, in _defense_test_inbox
+    state = browser.read_conversation(row_conv_id, allow_unread=False)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/MoonieXHQ/Agents/Core/worktrees/mooniex-agents__developer__task-8e071ee4/tools/bl_dm/browser.py", line 1148, in read_conversation
+    self._click_conv_row(target_row, conv_id)
+  File "/opt/MoonieXHQ/Agents/Core/worktrees/mooniex-agents__developer__task-8e071ee4/tools/bl_dm/browser.py", line 1067, in _click_conv_row
+    raise StepFailed(
+tools.bl_dm.browser.StepFailed: click on conversation row '0:1:<id>:<id>' did not happen (TimeoutError)
+```
+- `_click_conv_row` TimeoutError on the first already-read row (live, 9282). Build a click ladder like task-b6a79000 `_submit_reply`: scroll_into_view_if_needed → click the row's nickname element → `dispatch_event("click")` → keyboard Enter on the focused row (tabindex=0). After each rung, success = the chat header/message list for that conv renders; record which rung worked in the report json.
+- A failed open of one row must not abort the run: record `open_failed` for that row and continue. Tests for both. REPORT.md §Iteration 7.
