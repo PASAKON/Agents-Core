@@ -73,6 +73,70 @@ Measured on the real page, not read in a doc:
   in with **`page.keyboard.insert_text`**, not per-key `type()` — per-key typing drops Thai marks in
   TikTok's composers.
 
+### 5. The live hooks, measured (read-only probe, 2026-12-17 ~07:20 TH, iter 3)
+
+Re-probed with the pump fix. **The frame does render rows.** The numbers, and the three reasons the
+first probe read 0 of them:
+
+| What | Measured live |
+|---|---|
+| Frames on the Business Suite page | top (`/business-suite/messages`), the chat frame, and a video frame for the post that was open |
+| Chat frame url | `https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business` |
+| Chat frame **element** `src` | `/messages?allow_label=true&lang=en&scene=business` — **relative** |
+| Conversation rows rendered | 26 `dm-new-conversation-item` in one read, 9 in another (the list renders a window, so the count moves) |
+| Unread rows | 2 (`dm-new-conversation-unread`) |
+| Frame appears | ~7 s after the redirect; rows ~9.5 s |
+| Iframe count on the page | 2 |
+
+Three causes found for the 0-row read, each now fixed and each covered by a test:
+
+1. **The iframe's `src` is relative.** A selector demanding `tiktok.com/messages` matches nothing on
+   the element; the frame is found by path (`/messages`), which covers both the relative `src` and the
+   absolute `frame.url`. (`is_chat_frame_url`.)
+2. **The frame is created late (~7 s).** A root resolved while it was still missing memoised as "the
+   page itself" and never expired, so the driver read the top document for the rest of the run. A
+   memoised *frame* is still kept; a memoised *page* is re-resolved on every call.
+3. **The live row hooks are `dm-new-*`, not the guessed names.** `chat-list-item` / `ConversationItem`
+   match nothing at all. The measured row:
+
+```
+div[data-e2e='dm-new-conversation-item']          # identity: data-conv-id="0:1:<uid>:<uid>", NO href
+  div[data-e2e='dm-new-conversation-avatar'] > img
+  p[data-e2e='dm-new-conversation-nickname']      # a DISPLAY NAME — no @handle anywhere in the row
+  p[class*='SpanInfoExtract']                     # the last-message preview
+  span[class*='SpanInfoTime']                     # the time
+  div[data-e2e='dm-new-conversation-unread']      # badge, present only when unread
+  svg[data-e2e='conversation-more-action']        # menu — never clicked
+div[data-e2e='dm-new-chatbox']                    # the thread pane; empty until a row is opened
+```
+
+   So `read_inbox_rows` reports `conv_id`, `display_name`, `preview` and `unread`, and **`handle` is
+   empty on real rows** — a display name is not a handle and the row has no href.
+   Two traps in this list: three row elements carry `InfoExtract` in their class and the *first* match
+   is an EMPTY time placeholder (the reader now takes the first non-empty match), and
+   `dm-new-chatbox` exists but holds **no composer** until a conversation is opened.
+
+**The chat XHRs, as shape only** (path + status + method + JSON top-level keys; no body, no value).
+The probe matched 9 responses, all `GET 200`, and only two distinct endpoints:
+
+| Path | JSON top-level keys |
+|---|---|
+| `/tiktok/v1/im/user/profile/` (×7) | `extra`, `log_pb`, `self_biz_info`, `status_code`, `status_msg`, `users` |
+| `/api/im/spotlight/relation/` (×2) | `block_results`, `followings`, `has_more`, `max_time`, `min_time`, `next_req_count`, `status_code`, `status_msg` |
+
+**No response whose path holds `im/` or `conversation` carried the conversation list** — the whole
+point of the census. Either the list arrives over the WebSocket, or it arrives on a path outside that
+filter. The census was therefore widened: it also keeps any `/api/…` or `/tiktok/v1/…` response whose
+JSON top-level keys look like a conversation list (`conversation_list`, `conversations`, `chat_list`,
+`message_list`, `messages`, `unread_count`), marked `matched_by: "json_keys"`, with a bounded body peek
+(60 responses). The next probe run will name the call.
+
+**Read-only, and how it was run.** The probe opens its **own tab** (`--reuse-tab` is the opt-out) so it
+never navigates the page another session is working in — two TikTok Studio tabs were open on the home.
+It types nothing and clicks no Send. Opening a conversation is deliberately **not** done: that marks
+its messages read on the account, which is a write. `defense-test --inbox` matches on the row preview
+for the same reason and says `match_is_preview: true`.
+
 ---
 
 ## How to run
@@ -85,6 +149,8 @@ $P -m tools.bl_dm probe                      # ONE command: reads the inbox, pri
 $P -m tools.bl_dm probe --handle <handle>    # census per frame, sends nothing. Exit != 0 if the
                                              # chat frame never finished loading.
 $P -m tools.bl_dm defense-test "<text>"      # what would we answer, and why (offline, no browser)
+$P -m tools.bl_dm defense-test --inbox --limit 5   # read the LIVE rows (read-only, own tab) and say
+                                                   # what each preview would be answered with
 $P -m tools.bl_dm offense --from-comment-ledger <bl_comment_reply ledger.sqlite3>
 $P -m tools.bl_dm defense --handle <handle>  # plan an answer to one incoming thread
 $P -m tools.bl_dm defense --inbox --limit 10 # ... or every unread thread
@@ -186,11 +252,20 @@ $P -m tools.bl_dm probe | python -m json.tool | head -60    # what the frames ac
    Keyword hits it deliberately did NOT approve (its `skip` rows read `matched '...'`) are counted in
    `keyword_matched_not_dmed` and left alone — DMing them is a policy decision, not mine: they were
    skipped for reasons (argumentative, unsure, already answered), and the DM is one-shot.
-3. **The `dm_*` selectors inside the chat frame are still unverified** — the frame route is built and
-   tested against a fixture that models the Business Suite page, but no live run has yet confirmed
-   which `data-e2e` values the frame uses for the conversation list, the bubbles and the composer.
-   `probe`'s census is the one run that answers it; the first live probe read 0 rows because the
-   frame had not loaded yet, which is why the census now waits and prints what it saw.
+3. **The INBOX hooks are now pinned live (§Facts 5); the THREAD hooks are not.**
+   `dm-new-conversation-item` / `-unread` / `-nickname`, `SpanInfoExtract` and `data-conv-id` are
+   measured, so `probe` and `defense-test --inbox` read real rows. What is still unverified is
+   everything inside an open conversation — the bubbles (`dm_bubble`), the composer (`dm_composer`)
+   and the send control (`dm_send`) — because opening a conversation **marks its messages read on the
+   account**, which is a write, and this iteration is read-only. `dm_send` in particular is a control
+   that must never be clicked to find out what it is called: the CTO's next live run should open ONE
+   conversation (ideally one already read) and re-run `probe --handle`, whose census then names the
+   thread hooks.
+   Related and unverified for the same reason: `read_thread` / `send_dm` still reach a conversation
+   through `www.tiktok.com/@{handle}` + a Message button, which is the **profile** route. Live, the
+   inbox row is a `div` that is *clicked* to open a conversation, and no row carries a handle — so the
+   profile route is probably the wrong door for a conversation we already have, and the row click is
+   the one to build next (by `data-conv-id`, so no handle is needed).
 4. `{xm_code}` and `{exness_link}` are not in `private.yaml` yet (only the file exists), so a closing
    script renders with the braces still in it; the defence path says so in `report` rather than
    inventing a code.
@@ -203,12 +278,21 @@ $P -m tools.bl_dm probe | python -m json.tool | head -60    # what the frames ac
 /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py
 ```
 
-48 tests, no network, no browser, no real data: the driver is exercised against
+55 tests, no network, no browser, no real data: the driver is exercised against
 `tests/fixtures/bl_dm/*.html` through a fake of the Playwright slice it uses (the fake records every
-`insert_text` and `click()`, so "nothing was typed" is an assertion, not a claim). They cover the live
-gate in every half-open state, the refusal to type into a thread that already holds a message, the
-destructive-control veto (including a control whose `aria-label` hides `Delete`), media →
-`needs_human`, intent conflicts, the ≤300-char split (fuzzed), pacing, and the dry run not spending
-the one-shot. Eight of them are the Business Suite frame path: the redirect, reading through the
-frame, waiting for a slow frame, refusing a frame that never finishes loading (in the driver and in
-the CLI's exit code), typing inside the frame, and the probe census being text-free.
+`insert_text` and `click()`, so "nothing was typed" is an assertion, not a claim; it also queues
+responses that are delivered only while a Playwright call pumps, so the sync-API trap is modelled).
+They cover the live gate in every half-open state, the refusal to type into a thread that already
+holds a message, the destructive-control veto (including a control whose `aria-label` hides `Delete`),
+media → `needs_human`, intent conflicts, the ≤300-char split (fuzzed), pacing, and the dry run not
+spending the one-shot. The Business Suite frame path has its own group: the redirect, reading through
+the frame, waiting for a slow frame, a frame that appears only after the first look (the root-memo
+trap), refusing a frame that never finishes loading (in the driver and in the CLI's exit code), typing
+inside the frame, the probe census being text-free and shape-only (a body value never appears in it,
+even when its key is kept), the response handler running only while a call pumps, the row count the
+frame renders, the widened census catching a list on a path the documented filter misses, and
+`defense-test --inbox` reading rows without printing the private partner code.
+
+The fixtures model the shape **measured live on 2026-12-17** (`dm-new-conversation-item` rows with
+`data-conv-id`, a relative iframe `src`, a display name instead of a handle) rather than an invented
+one: the previous fixtures passed against `chat-list-item`, a hook the live page does not have.
