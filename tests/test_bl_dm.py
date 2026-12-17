@@ -1234,6 +1234,35 @@ def test_cli_defense_test_and_report(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert report["needs_human"] == []
 
 
+def test_cli_defense_test_inbox_reads_the_rows_and_sends_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The CTO's iter-3 ask: `defense-test` reads the live rows it can now see, still sending nothing.
+
+    It matches on the row's PREVIEW — the thread is never opened, because opening one marks its
+    messages read on the account — and it must not print the private code it would fill at send time.
+    """
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "private.yaml").write_text(yaml.safe_dump({"xm_code": "SYNTH_XM_777"}), encoding="utf-8")
+    page = FixturePage(_suite_docs())
+    monkeypatch.setattr(cli, "_build_browser",
+                        lambda *a, **k: _browser(page, state_dir=state))
+    assert cli.main(["defense-test", "--inbox", "--limit", "5", "--state-dir", str(state)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["source"] == "live_inbox_rows" and out["match_is_preview"] is True
+    assert out["row_count"] == 2 and out["unread_count"] == 1
+    assert out["sent"] == 0 and out["typed"] == 0
+    first = out["rows"][0]
+    assert first["conv_id"] == "0:1:synth_conv_01:synth_self" and first["unread"] is True
+    assert first["preview_chars"] == len("สนใจรีเบตครับ")
+    assert first["match"]["intent"] == "rebate"
+    # the private partner code is NOT printed by a diagnostic: the placeholder stays
+    assert "SYNTH_XM_777" not in json.dumps(out, ensure_ascii=False)
+    # a probe opens its own tab and touches nothing on the page
+    assert page.typed == [] and "Send" not in page.clicks
+
+
 def test_cli_report_lists_every_stage_so_nobody_is_dropped(tmp_path: Path,
                                                           capsys: pytest.CaptureFixture[str]) -> None:
     state = tmp_path / "state"

@@ -124,7 +124,10 @@ SEL: dict[str, tuple[str, ...]] = {
     # Live: the row is a div with `data-conv-id` and NO href, so the conversation id — not a handle —
     # is the identity a row carries. The nickname element holds a display name only.
     "dm_conv_nickname": ("[data-e2e='dm-new-conversation-nickname']", "[class*='Nickname']"),
-    "dm_conv_preview": ("[class*='InfoExtract']", "[class*='preview' i]"),
+    # Live, the row holds THREE elements whose class contains "InfoExtract": the empty
+    # `P…InfoExtractTime` placeholder, the preview `…SpanInfoExtract`, and a separate time span. The
+    # narrow selector is first so the empty placeholder is never read as the message.
+    "dm_conv_preview": ("[class*='SpanInfoExtract']", "[class*='InfoExtract']", "[class*='preview' i]"),
     "dm_conv_unread": (
         "[data-e2e='dm-new-conversation-unread']",
         "[class*='unread' i]",
@@ -1143,14 +1146,23 @@ def _conv_id(row: Any) -> str:
 
 
 def _element_text(row: Any, key: str) -> str:
-    """The text of a sel-keyed element inside a row, '' when it is not there."""
+    """The text of a sel-keyed element inside a row, '' when it is not there.
+
+    The first NON-EMPTY match wins, not simply the first match: one live selector matched both the
+    preview and an empty time placeholder that sits before it, so `.first` read a blank and the
+    message looked absent (found by the defense-test inbox test, 2026-12-17).
+    """
     try:
         loc = pick(row, key)
         if not loc.count():
             return ""
-        return " ".join(str(loc.first.inner_text() or "").split())
+        for text in loc.all_inner_texts():
+            cleaned = " ".join(str(text or "").split())
+            if cleaned:
+                return cleaned
     except Exception:
         return ""
+    return ""
 
 
 def _row_text(row: Any) -> str:

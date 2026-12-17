@@ -590,6 +590,73 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cdp-url", default=None, help="Browser Home CDP endpoint")
 
 
+def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int:
+    """READ ONLY: what the LIVE inbox rows would be answered with, from the row's own preview text.
+
+    The thread is NOT opened. Opening a conversation marks its messages read on the account, which is
+    a write, and the CTO's instruction for this iteration is read-only (2026-12-17). So the intent is
+    matched on the preview the list renders and every row carries `match_is_preview: true`, because
+    the real defense path matches on the WHOLE thread text and this is a diagnostic, not that path.
+
+    Private placeholders are deliberately NOT filled here: `private.yaml` holds the partner code and
+    the broker link, and a diagnostic that prints them would put a secret in a session log. The
+    closing text is shown with `{xm_code}` / `{exness_link}` intact.
+    """
+    browser = _build_browser(args, config, dry_run=True, own_tab=not args.reuse_tab)
+    try:
+        try:
+            rows = browser.read_inbox(args.limit)
+        except (SignedOut, VerificationWall) as exc:
+            _print({"error": f"{type(exc).__name__}: {exc}", "sent": 0, "typed": len(browser.page.typed)
+                    if hasattr(browser.page, "typed") else 0})
+            return EXIT_SIGNED_OUT
+        except Exception as exc:
+            _print({"error": f"{type(exc).__name__}: {exc}",
+                    "network": browser.network.to_dict()})
+            return EXIT_ERROR
+
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            preview = str(row.get("preview") or "")
+            reason = needs_human_reason(preview, config)
+            choice = {} if reason else choose_reply(preview, config, {})
+            items.append({
+                "index": row.get("index"),
+                "conv_id": row.get("conv_id", ""),
+                "display_name": row.get("display_name", ""),
+                "unread": bool(row.get("unread")),
+                "preview_chars": len(preview),
+                "match": match_intent(preview, config).to_dict() if preview else {},
+                "needs_human": reason,
+                "reply_kind": choice.get("kind", ""),
+                "reply_text": choice.get("text", ""),
+                "reply_parts": split_message(choice.get("text", "")) if choice else [],
+            })
+        _print({
+            "source": "live_inbox_rows",
+            "match_is_preview": True,
+            "caveat": ("the intent is matched on the row's preview, not the whole thread: opening a "
+                       "conversation marks its messages read on the account, and this run is "
+                       "read-only. `defense` matches on the whole thread text."),
+            "own_tab": browser.own_tab,
+            "row_count": len(rows),
+            "unread_count": sum(1 for r in rows if r.get("unread")),
+            "sent": 0, "typed": 0,
+            "rows": items,
+        })
+        return EXIT_OK
+    finally:
+        browser.close()
+
+
+def _add_readonly_tab(parser: argparse.ArgumentParser) -> None:
+    """The read-only commands open their own tab by default, so a probe never navigates the page
+    another session is working in (two TikTok Studio tabs were open on the home, 2026-12-17)."""
+    parser.add_argument("--reuse-tab", action="store_true",
+                        help="read the messages page in the tab that is already open, instead of a "
+                             "fresh one (the lock holder's choice)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="bl_dm", description=__doc__.split("\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -597,10 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
     probe = sub.add_parser("probe", help="read the inbox (and one thread) and send NOTHING")
     _add_common(probe)
     probe.add_argument("--handle", default=None, help="also read this thread")
-    probe.add_argument("--reuse-tab", action="store_true",
-                       help="read the messages page in the tab that is already open, instead of a "
-                            "fresh one (the lock holder's choice; a fresh tab never moves another "
-                            "session's page)")
+    _add_readonly_tab(probe)
 
     offense = sub.add_parser("offense", help="first DM to every commenter the replier matched")
     _add_common(offense)
@@ -615,9 +679,16 @@ def build_parser() -> argparse.ArgumentParser:
     defense.add_argument("--limit", type=int, default=10, help="max threads from --inbox")
     defense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
-    test = sub.add_parser("defense-test", help="what would we answer this text, and why")
+    test = sub.add_parser("defense-test", help="what would we answer this text (or the live inbox), "
+                                               "and why — sends nothing")
     _add_common(test)
-    test.add_argument("text")
+    test.add_argument("text", nargs="?", default=None,
+                      help="the incoming text to try; omit it with --inbox to read the live rows")
+    test.add_argument("--inbox", action="store_true",
+                      help="read the LIVE inbox rows (read-only, own tab) and say what each preview "
+                           "would be answered with; no thread is opened and nothing is sent")
+    test.add_argument("--limit", type=int, default=3, help="max inbox rows to read with --inbox")
+    _add_readonly_tab(test)
 
     report = sub.add_parser("report", help="funnel stages, first messages, needs_human list")
     _add_common(report)
@@ -632,6 +703,11 @@ def main(argv: list[str] | None = None) -> int:
         config = {**config, "cdp_url": args.cdp_url}
 
     if args.command == "defense-test":
+        if args.inbox:
+            return _defense_test_inbox(args, config)
+        if not args.text:
+            _print({"error": "defense-test needs a text argument, or --inbox to read the live rows"})
+            return EXIT_ERROR
         private_vars = load_private_vars(args.state_dir)
         hits = rank_intents(args.text, config)
         reason = needs_human_reason(args.text, config)
