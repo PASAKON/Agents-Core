@@ -10,6 +10,7 @@ author: {role: project_head, date: "2026-11-22"}
 improved_by:
   - {role: project_head, date: "2026-11-23", what: "Q-20261122-1706-dd92 1-Card Pure Auto-Clean Flow: removed Card [2/2] completely so 1 Clip = 1 Review Card, and auto-cleans staged files + bl_episodes row immediately upon TikTok Draft + Telegram + MoonieX Poster Gmail delivery"}
   - {role: cmo, date: "2026-12-18", what: "CEO ruling 2026-12-18 00:24 TH: HARD Rule 5 — zero links/codes in video, edit, spoken audio ('เดี๋ยวแอดมินส่งให้' only), descriptions, or public comments across all channels; Linktree is the sole public exception; links go strictly in 1-on-1 private Inbox when the user asks"}
+  - {role: cmo, date: "2026-12-18", what: "CEO ruling Q-20261217-2055-46fa (04:11 TH): for BLACK LIQUIDITY organic episodes, 1 Review Card approval triggers TikTok Draft (SEND_TO_USER_INBOX) + immediate YouTube (@blackliquidityth) & Facebook Page (facebook.com/blackliquidity) API publishing before staged-file auto-clean"}
 audience: [cmo, cto, developer, video_editor]
 ---
 
@@ -83,7 +84,8 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
           - **From**: `MoonieX Poster`
           - **Subject**: `พร้อมโพสต์! [<Channel>] <EP.X> <Title>`
           - **Body**: Concise 4-line summary (`ช่อง`, `คลิป`, `กำหนดลง`, `สถานะ`).
-       3. **Instant Auto-Clean & `Edit Kit/` Drive Archive (`Q-20261122-1706-dd92` & `Q-20261213-1754-0163`)**: Logs completion in `bl_completed_log`, deletes staged `<account>_<ep>.mp4` and `<account>_<ep>_cover.jpg` files, deletes the row from `bl_episodes` immediately (**zero Card `[2/2]`**), and clears the countdown card from `กดแล้ว กำลังรัน` on `/run`. The owning editor session ensures `Audio/`, `AI Drafts/`, `Edit Kit/` (portable code + `Pure-Art.jpg` + `plates.tar.gz` + `SHARED_ASSETS.json` + `BUILD.md`), and `Finals/` are archived and MD5-verified on Google Drive via `python3 tools/episode_kit.py archive --drive-episode <id> ...` and wipes the episode's `Work/` & `winbox:<ep>-render/` folders across Mac, Contabo, and Winbox immediately (pulling back via `tools/episode_kit.py pull` only if a revision is requested).
+       3. **Immediate Multi-Platform API Publish for `BLACK LIQUIDITY` (`Q-20261217-2055-46fa`, CEO 2026-12-18):** For organic `black_liquidity` episodes (excluding TikTok Shop Basket clips and private Customer-Care Tutorials), approval on the Review Card also publishes **immediately via API** to **YouTube (`@blackliquidityth`, `UCOAepnUB9kmEj75ofIrbgjg` via `tools/yt_jadetally.py --channel blackliquidity`, `containsSyntheticMedia=True`, custom cover)** and **Facebook Page (`facebook.com/blackliquidity`)** with zero links/codes in the video description, while TikTok continues delivering as **TikTok Draft (`SEND_TO_USER_INBOX`)** as normal (**before** staged files are deleted in sub-step 4).
+       4. **Instant Auto-Clean & `Edit Kit/` Drive Archive (`Q-20261122-1706-dd92` & `Q-20261213-1754-0163`)**: Logs completion in `bl_completed_log`, deletes staged `<account>_<ep>.mp4` and `<account>_<ep>_cover.jpg` files, deletes the row from `bl_episodes` immediately (**zero Card `[2/2]`**), and clears the countdown card from `กดแล้ว กำลังรัน` on `/run`. The owning editor session ensures `Audio/`, `AI Drafts/`, `Edit Kit/` (portable code + `Pure-Art.jpg` + `plates.tar.gz` + `SHARED_ASSETS.json` + `BUILD.md`), and `Finals/` are archived and MD5-verified on Google Drive via `python3 tools/episode_kit.py archive --drive-episode <id> ...` and wipes the episode's `Work/` & `winbox:<ep>-render/` folders across Mac, Contabo, and Winbox immediately (pulling back via `tools/episode_kit.py pull` only if a revision is requested).
    - **When CEO taps Option 2 (`แก้ไข / ทำใหม่`) on the Review Card**:
      - The daemon wakes the originating AI session (`tools/send_to_agy.py`) with the CEO's exact revision note so the AI rebuilds the clip and re-runs `tools/mooniex_poster.py submit`.
 
@@ -103,6 +105,9 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
 
 5. **HARD — Zero Links or Partner Codes in the Video, Description, or Public Comments Across Every Channel; Sole Public Exception Is `Linktree`, and Links Go Only in 1-on-1 Private Inbox When the User Asks (CEO ruling 2026-12-18).**
    **Why hard:** evergreen clip longevity & compliance/attribution protection — before calling `tools/mooniex_poster.py submit`, verify that neither the rendered video/audio nor `desc.txt` (nor any first-comment/reply text) contains a URL or partner code (say `"เดี๋ยวแอดมินส่งให้"` only; `Linktree` on Bio is the sole public link, and links are sent strictly in 1-on-1 private Inbox after the user requests them — `ALL_Rules_HumanVoice` Rule 7).
+
+6. **HARD — `BLACK LIQUIDITY` Multi-Platform Delivery Upon Approval (`TikTok Draft` + Immediate `YouTube` & `Facebook` API Publish — CEO `Q-20261217-2055-46fa`, 2026-12-18).**
+   **Why hard:** multi-platform reach with zero manual re-upload — every newly approved organic `BLACK LIQUIDITY` episode goes to **TikTok Draft (`@black_liquidity`)** as normal AND publishes **immediately via API** to **YouTube (`@blackliquidityth`)** and **Facebook Page (`facebook.com/blackliquidity`)** upon Review Card approval (historical backlog episodes drip at `2–3` clips/day via `tools/bl_multi_drip.py`, backfilling any missing `Finals/` master with the full-quality watermark-free download from TikTok Studio).
 
 ## Verify
 
