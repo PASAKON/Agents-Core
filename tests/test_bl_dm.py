@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 from typing import Any
+from urllib.parse import urlsplit
 import zoneinfo
 
 import pytest
@@ -24,14 +25,20 @@ from tools.bl_dm import cli
 from tools.bl_dm.browser import (
     DEFAULT_HOME_LOCK_KEY,
     EXIT_LOCK_HELD,
+    MESSAGES_URL,
     PUMP_SLICE_S,
+    ROW_CLICK_TIMEOUT_MS,
+    SEL,
     BlDmBrowser,
     DmRefused,
     LiveGateBlocked,
     NeverClick,
     StepFailed,
     ThreadState,
+    _bubble_direction,
+    _read_bubbles,
     check_live_gate,
+    is_chat_frame_url,
     pick,
     refuse_never_click,
     split_message,
@@ -108,19 +115,23 @@ class _DocParser(HTMLParser):
         self.stack[-1].own_text += data
 
 
-_COMPOUND_RE = re.compile(r"^(?P<tag>[a-zA-Z][\w-]*)?(?P<rest>(?:\[[^\]]+\]|\.[\w-]+)*)$")
-_PART_RE = re.compile(r"\[([^\]]+)\]|\.([\w-]+)")
+_COMPOUND_RE = re.compile(r"^(?P<tag>[a-zA-Z][\w-]*)?(?P<rest>(?:\[[^\]]+\]|\.[\w-]+|#[\w-]+)*)$")
+_PART_RE = re.compile(r"\[([^\]]+)\]|\.([\w-]+)|#([\w-]+)")
 
 
 def _matches(el: _El, selector: str) -> bool:
-    """A single compound selector: tag, [attr], [attr=v], [attr*=v i], .class. Enough for SEL."""
+    """A single compound selector: tag, [attr], [attr=v], [attr*=v i], .class, #id. Enough for SEL."""
     match = _COMPOUND_RE.match(selector.strip())
     if not match:
         raise AssertionError(f"the fixture matcher does not support this selector: {selector!r}")
     if match.group("tag") and el.tag != match.group("tag").lower():
         return False
     for part in _PART_RE.finditer(match.group("rest") or ""):
-        cls, attr = part.group(2), part.group(1)
+        cls, attr, el_id = part.group(2), part.group(1), part.group(3)
+        if el_id:
+            if el.attrs.get("id", "") != el_id:
+                return False
+            continue
         if cls:
             if cls not in el.classes:
                 return False
@@ -137,6 +148,14 @@ def _matches(el: _El, selector: str) -> bool:
                     return False
             elif want.strip().strip("'\" ") not in value:
                 return False
+        elif "^=" in body:
+            name, _, want = body.partition("^=")
+            value = el.attrs.get(name.strip().lower(), "")
+            if flag_i:
+                if not value.lower().startswith(want.strip().strip("'\" ").lower()):
+                    return False
+            elif not value.startswith(want.strip().strip("'\" ")):
+                return False
         elif "=" in body:
             name, _, want = body.partition("=")
             if el.attrs.get(name.strip().lower(), None) != want.strip().strip("'\" "):
@@ -144,6 +163,27 @@ def _matches(el: _El, selector: str) -> bool:
         elif body.lower() not in el.attrs:
             return False
     return True
+
+
+def _split_commas(selector: str) -> list[str]:
+    """Split a selector group at top-level commas (outside `[...]`)."""
+    branches: list[str] = []
+    depth = 0
+    current = ""
+    for char in selector:
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth -= 1
+        elif char == "," and depth == 0:
+            if current.strip():
+                branches.append(current.strip())
+            current = ""
+            continue
+        current += char
+    if current.strip():
+        branches.append(current.strip())
+    return branches
 
 
 def _split_chain(selector: str) -> list[str]:
@@ -182,6 +222,16 @@ def _matches_chain(el: _El, parts: list[str], stop: _El | None) -> bool:
 
 
 def _descendants(root: _El, selector: str, _stop: _El | None = None) -> list[_El]:
+    branches = _split_commas(selector)
+    if len(branches) > 1:
+        seen: set[int] = set()
+        merged: list[_El] = []
+        for branch in branches:
+            for item in _descendants(root, branch, _stop):
+                if id(item) not in seen:
+                    seen.add(id(item))
+                    merged.append(item)
+        return merged
     stop = root if _stop is None else _stop
     parts = _split_chain(selector)
     found: list[_El] = []
@@ -238,8 +288,30 @@ class _Locator:
         if not self._els:
             raise RuntimeError("no element to click")
         element = self._els[0]
-        self._page.clicks.append(element.all_text() or element.tag)
+        if self._page.composer_click_fails and element.attrs.get("contenteditable") == "true":
+            raise TimeoutError("simulated DraftJS hit-test overlay timeout on contenteditable")
+        if self._page.svg_send_click_fails and element.tag == "svg":
+            raise TimeoutError("simulated SVG hit-test timeout on dm-new-send-btn")
+        self._page.clicks.append(element.all_text() or element.attrs.get("aria-label") or element.tag)
         self._page._trigger_row_action("click", element)
+
+    def _evaluate(self, script: str) -> Any:
+        if not self._els:
+            raise RuntimeError("no element to evaluate")
+        element = self._els[0]
+        self._page.evaluated.append((script, element.all_text() or element.attrs.get("aria-label") or element.tag))
+        if "focus()" in script:
+            self._page._focused = element
+            self._page.focused.append(element.all_text() or element.tag)
+        if "click()" in script or "MouseEvent('click'" in script:
+            self._page.js_clicks.append(element.all_text() or element.attrs.get("aria-label") or element.tag)
+            self._page._trigger_row_action("js_click", element)
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "evaluate" and self._page.enable_evaluate:
+            return self._evaluate
+        raise AttributeError(name)
 
     def dispatch_event(self, event_type: str, **_: Any) -> None:
         if not self._els:
@@ -324,7 +396,7 @@ class _FrameRoot:
         self._page, self.url, self._src, self.exists = page, url, src, exists
 
     def _doc(self) -> "_DocParser":
-        return self._page._root if self._src is None else self._page._frame_doc(self._src)
+        return self._page._top_doc() if self._src is None else self._page._frame_doc(self._src)
 
     def locator(self, selector: str) -> "_Locator":
         if not self.exists:            # no such iframe: Playwright matches nothing, and so must this
@@ -352,7 +424,11 @@ class FixturePage:
                  signed_out: bool = False, frame_loads_after: int = 0,
                  frame_mounts_after: int = 0,
                  conv_fixtures: dict[str, str] | None = None,
-                 row_click_rules: dict[str, dict[str, str]] | None = None) -> None:
+                 row_click_rules: dict[str, dict[str, str]] | None = None,
+                 enable_evaluate: bool = False,
+                 composer_click_fails: bool = False,
+                 svg_send_click_fails: bool = False,
+                 request_group_fixture: str | None = None) -> None:
         self.docs = docs
         self.url = url
         self.signed_out = signed_out
@@ -360,12 +436,19 @@ class FixturePage:
         self.frame_mounts_after = frame_mounts_after
         self.conv_fixtures = dict(conv_fixtures or {})
         self.row_click_rules = {k: dict(v) for k, v in (row_click_rules or {}).items()}
+        self.enable_evaluate = bool(enable_evaluate)
+        self.composer_click_fails = bool(composer_click_fails)
+        self.svg_send_click_fails = bool(svg_send_click_fails)
+        self.request_group_fixture = request_group_fixture
         self._active_conv_fixture: str | None = None
+        self._active_folder_fixture: str | None = None
         self._focused: _El | None = None
         self.opened_conv_ids: list[str] = []
         self.back_clicks = 0
         self.typed: list[str] = []
         self.clicks: list[str] = []
+        self.js_clicks: list[str] = []
+        self.evaluated: list[tuple[str, str]] = []
         self.scrolled: list[str] = []
         self.dispatched: list[tuple[str, str]] = []
         self.focused: list[str] = []
@@ -405,6 +488,8 @@ class FixturePage:
 
     def goto(self, url: str, wait_until: str | None = None) -> None:
         self.url = "https://www.tiktok.com/login" if self.signed_out else self._redirected(url)
+        self._active_conv_fixture = None
+        self._active_folder_fixture = None
         parser = _DocParser()
         parser.feed(self._doc_for(self.url))
         self._root = parser
@@ -412,7 +497,8 @@ class FixturePage:
     def _redirected(self, url: str) -> str:
         """The live redirect the CTO measured: www.tiktok.com/messages lands on the Business Suite
         page. Only when the fixture set has that page, so the older-layout tests stay as they are."""
-        if "business-suite/messages" in self.docs and url.rstrip("/").endswith("tiktok.com/messages"):
+        path = (urlsplit(url or "").path or "").rstrip("/")
+        if "business-suite/messages" in self.docs and path.endswith("/messages"):
             return "https://www.tiktok.com/business-suite/messages?lang=en"
         return url
 
@@ -458,6 +544,15 @@ class FixturePage:
                 self._active_conv_fixture = None
                 self.back_clicks += 1
                 return
+            req_fix = cur.attrs.get("data-requests-fixture") or (
+                self.request_group_fixture
+                if ("DivRequestGroup" in (cur.attrs.get("class") or ""))
+                else None
+            )
+            if req_fix:
+                self._active_folder_fixture = req_fix
+                self._active_conv_fixture = None
+                return
             cid = cur.attrs.get("data-conv-id")
             if cid and cid in self.conv_fixtures:
                 self._active_conv_fixture = self.conv_fixtures[cid]
@@ -476,10 +571,26 @@ class FixturePage:
     def close(self) -> None:
         self.closed = True
 
+    def _top_doc(self) -> _DocParser:
+        override = self._active_conv_fixture or self._active_folder_fixture
+        if override and not _descendants(self._root.root, "iframe"):
+            html = self.docs.get(override)
+            if html is None:
+                try:
+                    html = _fixture(override)
+                except OSError:
+                    html = ""
+            if html:
+                parser = _DocParser()
+                parser.feed(html)
+                return parser
+        return self._root
+
     def locator(self, selector: str) -> _Locator:
+        doc = self._top_doc()
         if selector == "body":
-            return _Locator(self, [self._root.root])
-        return _Locator(self, _descendants(self._root.root, selector))
+            return _Locator(self, [doc.root])
+        return _Locator(self, _descendants(doc.root, selector))
 
     def inner_text(self, selector: str) -> str:
         return self.locator(selector).inner_text()
@@ -505,7 +616,12 @@ class FixturePage:
         name = "frame_loading.html"
         for el in _descendants(self._root.root, "iframe"):
             if el.attrs.get("src", "") == src and self.frame_loads_after <= 0:
-                name = self._active_conv_fixture or el.attrs.get("data-fixture") or "frame_loading.html"
+                name = (
+                    self._active_conv_fixture
+                    or self._active_folder_fixture
+                    or el.attrs.get("data-fixture")
+                    or "frame_loading.html"
+                )
                 break
         if name in self.docs:
             html = self.docs[name]
@@ -1650,7 +1766,7 @@ def test_cli_defense_test_inbox_conv_id_classifies_last_peer_message_and_writes_
     assert row["match"]["intent"] == "open_account"
     assert row["broker"] == "xm"
     assert row["reply_kind"] == "closing"
-    assert "[DRAFT]" in row["draft_reply"] and "{xm_code}" in row["draft_reply"]
+    assert "[DRAFT]" not in row["draft_reply"] and "{xm_code}" in row["draft_reply"]
     assert "SYNTH_XM_777" not in out_file.read_text(encoding="utf-8")
     assert page.typed == [] and "Send" not in page.clicks
 
@@ -1681,7 +1797,7 @@ def test_cli_defense_test_inbox_open_read_opens_read_and_refuses_unread(
     assert opened["opened"] is True and opened["went_back"] is True
     assert opened["peer_handle"] == "synth_peer_02"
     assert opened["match"]["intent"] == "open_account"
-    assert "[DRAFT]" in opened["draft_reply"]
+    assert "[DRAFT]" not in opened["draft_reply"] and "{xm_code}" in opened["draft_reply"]
     assert page.opened_conv_ids == ["0:1:synth_conv_02:synth_self"]
     assert page.typed == [] and "Send" not in page.clicks
 
@@ -1740,7 +1856,7 @@ def test_cli_defense_test_inbox_waits_for_late_mounting_chat_frame_and_keeps_unr
     assert opened["opened"] is True and opened["went_back"] is True
     assert opened["peer_handle"] == "synth_peer_02"
     assert opened["match"]["intent"] == "open_account"
-    assert "[DRAFT]" in opened["draft_reply"]
+    assert "[DRAFT]" not in opened["draft_reply"] and "{xm_code}" in opened["draft_reply"]
     assert page.opened_conv_ids == ["0:1:synth_conv_02:synth_self"]
     assert page.typed == [] and "Send" not in page.clicks
 
@@ -1954,7 +2070,7 @@ def test_cli_defense_test_inbox_open_read_records_open_failed_and_continues(
     assert opened["click_rung"] == "dispatch_click"
     assert opened["peer_handle"] == "synth_peer_03"
     assert opened["match"]["intent"] == "rebate"
-    assert "[DRAFT]" in opened["draft_reply"]
+    assert "[DRAFT]" not in opened["draft_reply"] and "รีเบต" in opened["draft_reply"]
     assert page.typed == [] and "Send" not in page.clicks
 
 
@@ -1996,3 +2112,565 @@ def test_ledger_default_state_dir_is_outside_the_repo() -> None:
     assert "/Work/bl-dm" in str(DEFAULT_STATE_DIR)
     with pytest.raises(ValueError):
         validate_state_dir(REPO_ROOT / "state")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 7. Live-verified fixes (1–6): DOM selectors, avatar-link bubble direction, TUX overlays /
+#    DraftJS / SVG send, Message Requests, reply_conversation + shared-video + text, Human Voice
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+def test_fix1_live_selectors_messages_url_and_row_click_timeout(tmp_path: Path) -> None:
+    """Fix 1: MESSAGES_URL loads top-level chat directly, ROW_CLICK_TIMEOUT_MS=2500, and real
+    live-measured hooks lead SEL while keeping existing fallbacks."""
+    assert MESSAGES_URL == "https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business"
+    assert is_chat_frame_url(MESSAGES_URL) is True
+    assert ROW_CLICK_TIMEOUT_MS == 2500
+
+    assert SEL["dm_request_group"][0] == "[class*='DivRequestGroup']"
+    assert SEL["dm_header_unique_id"][0] == "[data-e2e='chat-uniqueid']"
+    assert SEL["dm_header_nickname"][0] == "[data-e2e='dm-new-chat-nickname']"
+    assert SEL["dm_bubble"][0] == "[data-e2e='dm-new-chat-item']"
+    assert SEL["dm_composer"][0] == "[data-e2e='dm-new-input-editor'] [contenteditable='true']"
+    assert SEL["dm_send"][0] == "[data-e2e='dm-new-send-btn']"
+
+    # Top-level messages page (no iframe) using the exact live hooks
+    top_inbox = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-conversation-list'>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_live_01:synth_self' aria-selected='false'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth Live Viewer</p>"
+        "    <p class='SpanInfoExtract'>คืนสเปรดยังไงครับ</p>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    top_opened = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-chatbox'>"
+        "  <div data-e2e='dm-new-chatbox-header'>"
+        "    <button data-e2e='dm-new-chatbox-back' aria-label='Back'>Back</button>"
+        "    <span data-e2e='dm-new-chat-nickname'>Synth Live Viewer</span>"
+        "    <span data-e2e='chat-uniqueid'>@synth_live_viewer</span>"
+        "  </div>"
+        "  <div data-e2e='dm-new-message-list'>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_live_viewer'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>คืนสเปรดยังไงครับ</p>"
+        "    </div>"
+        "  </div>"
+        "  <div data-e2e='dm-new-input-editor'><div role='textbox' contenteditable='true'></div></div>"
+        "  <svg data-e2e='dm-new-send-btn' role='button' aria-label='Send'></svg>"
+        "</div></body></html>"
+    )
+    page = FixturePage(
+        {"messages": top_inbox, "top_opened.html": top_opened},
+        conv_fixtures={"0:1:synth_live_01:synth_self": "top_opened.html"},
+    )
+    browser = _browser(page, state_dir=tmp_path)
+    state = browser.read_conversation("0:1:synth_live_01:synth_self")
+    assert state.exists is True
+    assert state.handle == "synth_live_viewer"
+    assert state.display_name == "Synth Live Viewer"
+    assert [(m.direction, m.text) for m in state.messages] == [("in", "คืนสเปรดยังไงครับ")]
+
+
+def test_fix2_bubble_direction_by_chat_avatar_handle_and_custom_self_handle(tmp_path: Path) -> None:
+    """Fix 2: live `dm-new-chat-item` bubbles have no Self class or data-side; sender direction is
+    resolved from `[data-e2e='chat-avatar'] a[href*='/@']` (or `a[href*='/@']`) against self_handle."""
+    live_thread_html = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-chatbox'>"
+        "  <div data-e2e='dm-new-chatbox-header'>"
+        "    <button data-e2e='dm-new-chatbox-back' aria-label='Back'>Back</button>"
+        "    <span data-e2e='dm-new-chat-nickname'>Synth Peer 88</span>"
+        "    <span data-e2e='chat-uniqueid'>synth_peer_88</span>"
+        "  </div>"
+        "  <div data-e2e='dm-new-message-list'>"
+        "    <div data-e2e='dm-new-chat-item' class='DivChatItemWrapper'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_peer_88'><img src='https://example.invalid/a.png'></a></div>"
+        "      <div class='DivShareVideo'><a href='https://www.tiktok.com/@black_liquidity/video/7001'></a></div>"
+        "    </div>"
+        "    <div data-e2e='dm-new-chat-item' class='DivChatItemWrapper'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_peer_88'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>สนใจรีเบตครับ</p>"
+        "    </div>"
+        "    <div data-e2e='dm-new-chat-item' class='DivChatItemWrapper'>"
+        "      <div data-e2e='chat-avatar'><a href='/@BLACK_LIQUIDITY'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>สวัสดีครับ ใช้โบรกไหนอยู่ครับ</p>"
+        "    </div>"
+        "    <div data-e2e='dm-new-chat-item' class='DivChatItemWrapper'>"
+        "      <a href='https://www.tiktok.com/@black_liquidity'></a>"
+        "      <p data-e2e='dm-new-message-text'>พิมพ์ชื่อโบรกมาได้เลยครับ</p>"
+        "    </div>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    page = FixturePage({"/messages": live_thread_html})
+    page.goto("https://www.tiktok.com/messages")
+    msgs, err = _read_bubbles(page)
+    assert err == ""
+    # First bubble is peer sharing a @black_liquidity video: avatar link wins -> "in" and kind="video"
+    assert [(m.direction, m.side, m.kind) for m in msgs] == [
+        ("in", "peer", "video"),
+        ("in", "peer", "text"),
+        ("out", "self", "text"),
+        ("out", "self", "text"),
+    ]
+
+    # Configurable self_handle via config["browser"]["self_handle"]
+    cfg = {**load_config(), "browser": {"self_handle": "@synth_custom_self"}}
+    custom_html = live_thread_html.replace("black_liquidity", "synth_custom_self").replace(
+        "BLACK_LIQUIDITY", "SYNTH_CUSTOM_SELF"
+    )
+    inbox_html = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_c88:self'>"
+        "  <p data-e2e='dm-new-conversation-nickname'>Synth Peer 88</p>"
+        "</div></body></html>"
+    )
+    cpage = FixturePage(
+        {"messages": inbox_html, "c88.html": custom_html},
+        conv_fixtures={"0:1:synth_c88:self": "c88.html"},
+    )
+    cbrowser = _browser(cpage, state_dir=tmp_path, config=cfg)
+    state = cbrowser.read_conversation("0:1:synth_c88:self")
+    assert state.handle == "synth_peer_88"
+    assert [m.direction for m in state.messages] == ["in", "in", "out", "out"]
+
+
+def test_fix3_dismiss_overlays_js_click_rung_draftjs_focus_and_svg_send(tmp_path: Path) -> None:
+    """Fix 3: _dismiss_overlays presses Escape on TUX modal without clicking destructive buttons;
+    _click_conv_row falls back to js_click; DraftJS composer uses .evaluate focus+click; SVG send
+    falls back to MouseEvent('click') or Enter while still enforcing NeverClick."""
+    modal_inbox = (
+        "<!doctype html><html><body>"
+        "<div id='tux-portal-container'>"
+        "  <div class='TUXModal-backdrop--entered' role='dialog'>"
+        "    <button aria-label='Delete'>Delete</button>"
+        "  </div>"
+        "</div>"
+        "<div data-e2e='dm-new-conversation-list'>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_js_01:self' tabindex='0'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth JS User</p>"
+        "    <p class='SpanInfoExtract'>ใช้ xm ครับ</p>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    svg_opened = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-chatbox'>"
+        "  <div data-e2e='dm-new-chatbox-header'>"
+        "    <button data-e2e='dm-new-chatbox-back' aria-label='Back'>Back</button>"
+        "    <span data-e2e='dm-new-chat-nickname'>Synth JS User</span>"
+        "    <span data-e2e='chat-uniqueid'>synth_js_user</span>"
+        "  </div>"
+        "  <div data-e2e='dm-new-message-list'>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_js_user'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>ใช้ xm ครับ</p>"
+        "    </div>"
+        "  </div>"
+        "  <div data-e2e='dm-new-input-editor'>"
+        "    <div role='textbox' contenteditable='true'></div>"
+        "  </div>"
+        "  <svg data-e2e='dm-new-send-btn' role='button' aria-label='Send'></svg>"
+        "</div></body></html>"
+    )
+    state_dir = tmp_path / "approved_state"
+    state_dir.mkdir()
+    (state_dir / "LIVE_APPROVED").write_text("Q-20261217-1515-abcd\n", encoding="utf-8")
+
+    page = FixturePage(
+        {"messages": modal_inbox, "svg_opened.html": svg_opened},
+        conv_fixtures={"0:1:synth_js_01:self": "svg_opened.html"},
+        row_click_rules={
+            "0:1:synth_js_01:self": {
+                "nickname_click": "timeout",
+                "dispatch_click": "noop",
+                "js_click": "ok",
+            }
+        },
+        enable_evaluate=True,
+        composer_click_fails=True,
+        svg_send_click_fails=True,
+    )
+    browser = _browser(page, dry_run=False, state_dir=state_dir, env={"BL_DM_LIVE": "1"})
+
+    # read_conversation exercises Escape on TUX modal + js_click rung
+    read_state = browser.read_conversation("0:1:synth_js_01:self")
+    assert "Escape" in page.keys
+    assert "Delete" not in page.clicks and "Delete" not in page.js_clicks
+    assert read_state.click_rung == "js_click"
+    assert read_state.handle == "synth_js_user"
+
+    # reply_conversation exercises DraftJS .evaluate focus+click and SVG MouseEvent('click') fallback
+    res = browser.reply_conversation("0:1:synth_js_01:self", "สวัสดีครับ\nส่งขั้นตอนให้ครับ")
+    assert res["status"] == "sent" and res["sent_parts"] == 1
+    assert page.typed == ["สวัสดีครับ", "ส่งขั้นตอนให้ครับ"]
+    assert any("el.focus(); el.click();" in script for script, _ in page.evaluated)
+    assert any("MouseEvent('click'" in script for script, _ in page.evaluated)
+
+    # Without .evaluate, SVG send timeout falls back cleanly to pressing Enter
+    page_no_eval = FixturePage(
+        {"messages": modal_inbox, "svg_opened.html": svg_opened},
+        conv_fixtures={"0:1:synth_js_01:self": "svg_opened.html"},
+        enable_evaluate=False,
+        svg_send_click_fails=True,
+    )
+    browser_no_eval = _browser(page_no_eval, dry_run=False, state_dir=state_dir, env={"BL_DM_LIVE": "1"})
+    res2 = browser_no_eval.reply_conversation("0:1:synth_js_01:self", "รับทราบครับ")
+    assert res2["status"] == "sent"
+    assert "Enter" in page_no_eval.keys
+
+    # Destructive SVG label still triggers NeverClick BEFORE any fallback
+    bad_svg = svg_opened.replace("aria-label='Send'", "aria-label='Block'")
+    page_bad = FixturePage(
+        {"messages": modal_inbox, "svg_opened.html": bad_svg},
+        conv_fixtures={"0:1:synth_js_01:self": "svg_opened.html"},
+        enable_evaluate=True,
+        svg_send_click_fails=True,
+    )
+    browser_bad = _browser(page_bad, dry_run=False, state_dir=state_dir, env={"BL_DM_LIVE": "1"})
+    with pytest.raises(NeverClick):
+        browser_bad.reply_conversation("0:1:synth_js_01:self", "สวัสดีครับ")
+
+
+def test_fix4_message_requests_folder_and_auto_conv_lookup(tmp_path: Path) -> None:
+    """Fix 4: `open_message_requests`, `read_message_requests`, `read_inbox(include_requests=True)`,
+    and `read_conversation(..., folder='auto')` support TikTok's DivRequestGroup."""
+    main_inbox_with_req = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-conversation-list'>"
+        "  <div class='DivRequestGroup' role='button'>Message requests (1)</div>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_main_01:self'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth Friend</p>"
+        "    <p class='SpanInfoExtract'>ขอบคุณครับ</p>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    requests_list_html = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-conversation-list'>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_req_01:self'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth First-Time Viewer</p>"
+        "    <p class='SpanInfoExtract'>คืนสเปรดยังไงครับ</p>"
+        "    <div data-e2e='dm-new-conversation-unread'>1</div>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    req_opened_html = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-chatbox'>"
+        "  <div data-e2e='dm-new-chatbox-header'>"
+        "    <button data-e2e='dm-new-chatbox-back' aria-label='Back'>Back</button>"
+        "    <span data-e2e='dm-new-chat-nickname'>Synth First-Time Viewer</span>"
+        "    <span data-e2e='chat-uniqueid'>synth_req_viewer</span>"
+        "  </div>"
+        "  <div data-e2e='dm-new-message-list'>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_req_viewer'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>คืนสเปรดยังไงครับ Xm</p>"
+        "    </div>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    main_opened_html = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-chatbox'>"
+        "  <div data-e2e='dm-new-chatbox-header'>"
+        "    <button data-e2e='dm-new-chatbox-back' aria-label='Back'>Back</button>"
+        "    <span data-e2e='dm-new-chat-nickname'>Synth Friend</span>"
+        "    <span data-e2e='chat-uniqueid'>synth_friend</span>"
+        "  </div>"
+        "  <div data-e2e='dm-new-message-list'>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_friend'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>ขอบคุณครับ</p>"
+        "    </div>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    page = FixturePage(
+        {
+            "messages": main_inbox_with_req,
+            "requests.html": requests_list_html,
+            "req_opened.html": req_opened_html,
+            "main_opened.html": main_opened_html,
+        },
+        conv_fixtures={
+            "0:1:synth_req_01:self": "req_opened.html",
+            "0:1:synth_main_01:self": "main_opened.html",
+        },
+        request_group_fixture="requests.html",
+    )
+    browser = _browser(page, state_dir=tmp_path)
+
+    # Default read_inbox() keeps include_requests=False -> main inbox only
+    only_main = browser.read_inbox()
+    assert [(r["conv_id"], r["folder"]) for r in only_main] == [("0:1:synth_main_01:self", "inbox")]
+
+    # include_requests=True appends Message requests tagged with folder="requests"
+    combined = browser.read_inbox(include_requests=True)
+    assert [(r["conv_id"], r["folder"]) for r in combined] == [
+        ("0:1:synth_main_01:self", "inbox"),
+        ("0:1:synth_req_01:self", "requests"),
+    ]
+
+    # Starting from main inbox, folder="auto" automatically searches Message requests when not in inbox
+    browser.open_inbox()
+    req_state = browser.read_conversation("0:1:synth_req_01:self", allow_unread=True, folder="auto")
+    assert req_state.exists is True
+    assert req_state.folder == "requests"
+    assert req_state.handle == "synth_req_viewer"
+
+    # And from requests view, folder="auto" can still find a main-inbox conv_id
+    main_state = browser.read_conversation("0:1:synth_main_01:self", allow_unread=False, folder="auto")
+    assert main_state.exists is True
+    assert main_state.folder == "inbox"
+    assert main_state.handle == "synth_friend"
+
+
+def test_fix5_reply_conversation_send_dm_allow_existing_and_shared_video_defense(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 5:
+    - `reply_conversation` enforces `check_live_gate` BEFORE opening unread rows, refuses
+      `already_replied` when last bubble is `out`, and sends multi-part replies when peer spoke last.
+    - `send_dm(..., allow_existing=True)` replies to existing incoming threads and refuses `already_replied`.
+    - Shared `@black_liquidity` video + `'คืนสเปรดยังไงครับ'` + `'Xm'` is NOT false-blocked as media,
+      and `defense --inbox --include-requests --live` / `defense --conv-id <id> --live` replies cleanly.
+    """
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "private.yaml").write_text(
+        yaml.safe_dump({
+            "xm_code": "SYNTH_XM_30",
+            "xm_link": "https://example.invalid/xm-partner",
+            "exness_link": "https://example.invalid/ex-partner",
+            "exness_partner_id": "999888777666555",
+        }),
+        encoding="utf-8",
+    )
+
+    main_html = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-conversation-list'>"
+        "  <div class='DivRequestGroup' role='button'>Message requests (2)</div>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_already_out:self'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth Already Answered</p>"
+        "    <p class='SpanInfoExtract'>ส่งเลข MT5 ID มาได้เลยครับ</p>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    requests_html = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-conversation-list'>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_video_xm:self'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth Video XM Lead</p>"
+        "    <p class='SpanInfoExtract'>Xm</p>"
+        "    <div data-e2e='dm-new-conversation-unread'>3</div>"
+        "  </div>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_video_only:self'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth Video Only</p>"
+        "    <p class='SpanInfoExtract'>Shared a video</p>"
+        "    <div data-e2e='dm-new-conversation-unread'>1</div>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    already_out_thread = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-chatbox'>"
+        "  <div data-e2e='dm-new-chatbox-header'>"
+        "    <button data-e2e='dm-new-chatbox-back' aria-label='Back'>Back</button>"
+        "    <span data-e2e='dm-new-chat-nickname'>Synth Already Answered</span>"
+        "    <span data-e2e='chat-uniqueid'>synth_done_peer</span>"
+        "  </div>"
+        "  <div data-e2e='dm-new-message-list'>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_done_peer'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>สนใจรีเบตครับ</p>"
+        "    </div>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@black_liquidity'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>สวัสดีครับ ใช้โบรกไหนอยู่ครับ</p>"
+        "    </div>"
+        "  </div>"
+        "  <div data-e2e='dm-new-input-editor'><div role='textbox' contenteditable='true'></div></div>"
+        "  <svg data-e2e='dm-new-send-btn' role='button' aria-label='Send'></svg>"
+        "</div></body></html>"
+    )
+    video_plus_xm_thread = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-chatbox'>"
+        "  <div data-e2e='dm-new-chatbox-header'>"
+        "    <button data-e2e='dm-new-chatbox-back' aria-label='Back'>Back</button>"
+        "    <span data-e2e='dm-new-chat-nickname'>Synth Video XM Lead</span>"
+        "    <span data-e2e='chat-uniqueid'>synth_video_xm_peer</span>"
+        "  </div>"
+        "  <div data-e2e='dm-new-message-list'>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_video_xm_peer'></a></div>"
+        "      <video src='https://example.invalid/synth_shared_bl_clip.mp4'></video>"
+        "    </div>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_video_xm_peer'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>คืนสเปรดยังไงครับ</p>"
+        "    </div>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_video_xm_peer'></a></div>"
+        "      <p data-e2e='dm-new-message-text'>Xm</p>"
+        "    </div>"
+        "  </div>"
+        "  <div data-e2e='dm-new-input-editor'><div role='textbox' contenteditable='true'></div></div>"
+        "  <svg data-e2e='dm-new-send-btn' role='button' aria-label='Send'></svg>"
+        "</div></body></html>"
+    )
+    video_only_thread = (
+        "<!doctype html><html><body>"
+        "<div data-e2e='dm-new-chatbox'>"
+        "  <div data-e2e='dm-new-chatbox-header'>"
+        "    <button data-e2e='dm-new-chatbox-back' aria-label='Back'>Back</button>"
+        "    <span data-e2e='dm-new-chat-nickname'>Synth Video Only</span>"
+        "    <span data-e2e='chat-uniqueid'>synth_video_only_peer</span>"
+        "  </div>"
+        "  <div data-e2e='dm-new-message-list'>"
+        "    <div data-e2e='dm-new-chat-item'>"
+        "      <div data-e2e='chat-avatar'><a href='/@synth_video_only_peer'></a></div>"
+        "      <video src='https://example.invalid/synth_only_clip.mp4'></video>"
+        "    </div>"
+        "  </div>"
+        "  <div data-e2e='dm-new-input-editor'><div role='textbox' contenteditable='true'></div></div>"
+        "  <svg data-e2e='dm-new-send-btn' role='button' aria-label='Send'></svg>"
+        "</div></body></html>"
+    )
+
+    def _make_page() -> FixturePage:
+        return FixturePage(
+            {
+                "messages": main_html,
+                "requests.html": requests_html,
+                "already_out.html": already_out_thread,
+                "video_xm.html": video_plus_xm_thread,
+                "video_only.html": video_only_thread,
+            },
+            conv_fixtures={
+                "0:1:synth_already_out:self": "already_out.html",
+                "0:1:synth_video_xm:self": "video_xm.html",
+                "0:1:synth_video_only:self": "video_only.html",
+            },
+            request_group_fixture="requests.html",
+            enable_evaluate=True,
+        )
+
+    # 1) reply_conversation enforces check_live_gate BEFORE opening any unread row
+    unapproved_page = _make_page()
+    unapproved_browser = _browser(unapproved_page, dry_run=False, state_dir=state_dir, env={})
+    with pytest.raises(LiveGateBlocked):
+        unapproved_browser.reply_conversation("0:1:synth_video_xm:self", "สวัสดีครับ")
+    assert unapproved_page.opened_conv_ids == [] and unapproved_page.typed == []
+
+    # Approve live gate
+    (state_dir / "LIVE_APPROVED").write_text("Q-20261217-1530-ef01\n", encoding="utf-8")
+    monkeypatch.setenv("BL_DM_LIVE", "1")
+
+    # 2) reply_conversation refuses already_replied when last message is ours
+    already_page = _make_page()
+    already_browser = _browser(
+        already_page, dry_run=False, state_dir=state_dir, env={"BL_DM_LIVE": "1"}
+    )
+    with pytest.raises(DmRefused) as refused_exc:
+        already_browser.reply_conversation("0:1:synth_already_out:self", "ตอบซ้ำ")
+    assert refused_exc.value.kind == "already_replied"
+    assert already_page.typed == []
+
+    # 3) send_dm(allow_existing=True) sends on existing incoming thread and refuses when last is ours
+    handle_page = FixturePage(_docs())
+    handle_browser = _browser(
+        handle_page, dry_run=False, state_dir=state_dir, env={"BL_DM_LIVE": "1"}
+    )
+    sent_existing = handle_browser.send_dm("synth_user_01", "สวัสดีครับ ส่งขั้นตอนให้ครับ", allow_existing=True)
+    assert sent_existing["status"] == "sent" and sent_existing["sent_parts"] == 1
+    assert handle_page.typed == ["สวัสดีครับ ส่งขั้นตอนให้ครับ"]
+
+    # 4) CLI `defense --inbox --include-requests --live` answers shared-video + text XM lead and flags video-only
+    live_page = _make_page()
+    monkeypatch.setattr(
+        cli,
+        "_build_browser",
+        lambda *a, **k: _browser(
+            live_page, dry_run=False, state_dir=state_dir, env={"BL_DM_LIVE": "1"}
+        ),
+    )
+    rc = cli.main([
+        "defense", "--inbox", "--include-requests", "--conv-id", "0:1:synth_already_out:self",
+        "--state-dir", str(state_dir), "--live",
+    ])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    by_cid = {h["conv_id"]: h for h in out["handled"]}
+
+    # Already-answered thread skipped without typing
+    assert by_cid["0:1:synth_already_out:self"]["action"] == "none"
+    assert by_cid["0:1:synth_already_out:self"]["reason"] == "already_replied"
+
+    # Shared video + "คืนสเปรดยังไงครับ" + "Xm" -> closing reply sent with XM code & link!
+    xm_res = by_cid["0:1:synth_video_xm:self"]
+    assert xm_res["action"] == "replied"
+    assert xm_res["user_handle"] == "synth_video_xm_peer"
+    assert xm_res["folder"] == "requests"
+    assert xm_res["broker"] == "xm" and xm_res["reply_kind"] == "closing"
+    assert "SYNTH_XM_30" in xm_res["first_message_text"]
+    assert "https://example.invalid/xm-partner" in xm_res["first_message_text"]
+    assert all(len(p) <= 300 for p in xm_res["parts"])
+    assert len(live_page.typed) == len(xm_res["parts"])
+
+    # Video-only (no text) -> escalated to needs_human="video"
+    vid_only_res = by_cid["0:1:synth_video_only:self"]
+    assert vid_only_res["action"] == "needs_human"
+    assert vid_only_res["reason"] == "video"
+
+
+def test_fix6_human_voice_scripts_and_optional_closing_placeholders() -> None:
+    """Fix 6: bl-dm.yaml contains zero [DRAFT], zero banned glyphs, zero % or currency amounts,
+    polite ครับ voice, and clean rendering whether optional placeholders are provided or omitted."""
+    cfg = load_config()
+    banned_chars = ("—", "–", "·", "…", "«", "»", "→", "←", "×", "“", "”", "‘", "’")
+    forbidden_money_re = re.compile(r"(%|\$|฿|\bUSD\b|\bTHB\b|บาท)", re.I)
+
+    texts: list[str] = [str(cfg.get("fallback_defense_reply") or "")]
+    for spec in (cfg.get("intents") or {}).values():
+        texts.append(str(spec.get("offense_first_message") or ""))
+        texts.append(str(spec.get("defense_reply") or ""))
+
+    # Render closing scripts under all supported private.yaml combinations
+    var_sets = [
+        {"xm_code": "SYNTH_XM_01", "exness_link": "https://example.invalid/ex"},
+        {
+            "xm_code": "SYNTH_XM_01",
+            "xm_link": "https://example.invalid/xm",
+            "exness_link": "https://example.invalid/ex",
+            "exness_partner_id": "123456789012345",
+        },
+        {"xm_link": "https://example.invalid/xm", "exness_partner_id": "123456789012345"},
+    ]
+    for pv in var_sets:
+        ex_reply = cli.choose_reply("สนใจรีเบต exness ครับ", cfg, pv)["text"]
+        xm_reply = cli.choose_reply("สนใจรีเบต xm ครับ", cfg, pv)["text"]
+        # No unreplaced {placeholder} leaks when that broker's required/optional vars are passed
+        assert "{" not in ex_reply and "}" not in ex_reply, (pv, ex_reply)
+        assert "{" not in xm_reply and "}" not in xm_reply, (pv, xm_reply)
+        texts.extend([ex_reply, xm_reply])
+
+    # Diagnostic mode (empty private_vars) keeps all 4 placeholders visible in templates
+    diag_ex = cli.choose_reply("สนใจรีเบต exness ครับ", cfg, {})["text"]
+    diag_xm = cli.choose_reply("สนใจรีเบต xm ครับ", cfg, {})["text"]
+    assert "{exness_link}" in diag_ex and "{exness_partner_id}" in diag_ex
+    assert "{xm_code}" in diag_xm and "{xm_link}" in diag_xm
+
+    for text in texts:
+        assert text.strip()
+        assert "[DRAFT]" not in text
+        assert "ครับ" in text
+        for ch in banned_chars:
+            assert ch not in text, (ch, text)
+        assert not forbidden_money_re.search(text), text
+        for part in split_message(text):
+            assert len(part) <= 300

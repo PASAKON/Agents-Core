@@ -29,7 +29,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from typing import Any
+from typing import Any, Sequence
 
 from tools.bl_dm.browser import (
     DEFAULT_CDP,
@@ -39,6 +39,7 @@ from tools.bl_dm.browser import (
     EXIT_OK,
     EXIT_SIGNED_OUT,
     BlDmBrowser,
+    DmMessage,
     DmRefused,
     LiveGateBlocked,
     NeverClick,
@@ -66,6 +67,7 @@ from tools.bl_dm.ledger import (
     render_script,
     utc_now_iso,
 )
+from tools.bl_dm.lunar import plan_lunar_turn, validate_lunar_reply
 from tools.home_lock import HomeLockHeld, HubError as HomeLockHubError
 
 # Exit codes beyond the browser's: 6 = pacing refused, 7 = the live gate refused.
@@ -249,24 +251,104 @@ def resolve_offense_intent(candidate: dict[str, Any], config: dict[str, Any], fo
     return ""
 
 
-def needs_human_reason(text: str, config: dict[str, Any], *, has_media: bool = False) -> str:
+def _peer_turn_media(turn: Sequence[DmMessage]) -> tuple[bool, bool, str]:
+    """Return `(has_media, has_image, media_kind)` for a single peer turn (never across turns)."""
+    has_img = any(m.has_image or m.kind == "image" for m in turn)
+    non_text = [m.kind for m in turn if m.kind not in ("text", "")]
+    has_med = has_img or bool(non_text)
+    kind = "image" if has_img else (non_text[-1] if non_text else "")
+    return has_med, has_img, kind
+
+
+def _last_peer_turn(messages: Sequence[DmMessage]) -> list[DmMessage]:
+    """The newest contiguous run of peer ('in') bubbles (even if an 'out' bubble came after it)."""
+    turn: list[DmMessage] = []
+    started = False
+    for m in reversed(messages):
+        if m.direction == "in":
+            started = True
+            turn.append(m)
+        elif started:
+            break
+    turn.reverse()
+    return turn
+
+
+def needs_human_reason(
+    text: str,
+    config: dict[str, Any],
+    *,
+    has_media: bool = False,
+    has_image: bool | None = None,
+    media_kind: str = "",
+) -> str:
     """Why a conversation must go to a person instead of the bot answering. '' = the bot may answer.
 
-    CEO 2026-12-17: an image/sticker/video is never guessed at; a long text is matched on the whole
-    text; no intent, or two intents at once, is a person's call.
+    CEO 2026-12-17 + live fix: an image/sticker/video with NO text, or an image attachment with no
+    clear intent/broker, goes to a person. A shared @black_liquidity video followed by clear text
+    (e.g. 'คืนสเปรดยังไงครับ' + 'Xm') is answered from the text rather than false-blocked on video.
     """
-    if has_media:
-        return "image"
+    effective_has_image = bool(has_media) if has_image is None else bool(has_image)
+    any_media = bool(has_media or effective_has_image or media_kind)
+    default_media_reason = "image" if (effective_has_image or not media_kind) else media_kind
+
     body = (text or "").strip()
     if not body:
-        return "no_text"
+        return default_media_reason if any_media else "no_text"
+
     hits = rank_intents(body, config)
     specific = specific_intents(hits, config)
+    broker = detect_broker(body, config)
+
     if len(specific) > 1:
         return "intent_conflict:" + ",".join(specific)
-    if not specific and not hits:
-        return "no_intent"
+
+    has_clear_intent = bool(specific) or bool(broker)
+    if effective_has_image and not has_clear_intent:
+        return "image"
+
+    if not specific and not hits and not broker:
+        return default_media_reason if any_media else "no_intent"
     return ""
+
+
+def render_closing_script(closing: dict[str, Any], private_vars: dict[str, str] | None) -> str:
+    """Render a broker closing script with clean fallback when optional vars (`{exness_partner_id}`,
+    `{xm_link}`) are omitted from `private.yaml`, while preserving all `{...}` in diagnostic `{}` mode."""
+    raw_steps = [str(s) for s in (closing.get("steps") or []) if str(s).strip()]
+    mapping = {
+        str(k): str(v).strip()
+        for k, v in (private_vars or {}).items()
+        if v is not None and str(v).strip()
+    }
+    if not mapping:
+        return render_script("\n\n".join(raw_steps), {})
+
+    all_placeholders = set(re.findall(r"\{([a-zA-Z0-9_]+)\}", "\n".join(raw_steps)))
+    present_keys = all_placeholders & set(mapping)
+    if not present_keys:
+        return render_script("\n\n".join(raw_steps), mapping)
+
+    if (
+        "exness_partner_id" in all_placeholders
+        and "exness_partner_id" not in mapping
+        and closing.get("steps_without_partner_id")
+    ):
+        selected = [str(s) for s in closing["steps_without_partner_id"] if str(s).strip()]
+    elif (
+        "xm_code" in all_placeholders
+        and "xm_code" not in mapping
+        and closing.get("steps_without_code")
+    ):
+        selected = [str(s) for s in closing["steps_without_code"] if str(s).strip()]
+    else:
+        filtered = [
+            s for s in raw_steps
+            if set(re.findall(r"\{([a-zA-Z0-9_]+)\}", s)) <= set(mapping)
+        ]
+        selected = filtered if filtered else raw_steps
+
+    return render_script("\n\n".join(selected), mapping)
 
 
 def choose_reply(text: str, config: dict[str, Any], private_vars: dict[str, str]) -> dict[str, Any]:
@@ -276,8 +358,7 @@ def choose_reply(text: str, config: dict[str, Any], private_vars: dict[str, str]
     intents_cfg = config.get("intents") or {}
     closing = (config.get("closing_scripts") or {}).get(broker) if broker else None
     if closing:
-        steps = closing.get("steps") or []
-        body = render_script("\n\n".join(str(s) for s in steps), private_vars)
+        body = render_closing_script(closing, private_vars)
         return {
             "kind": "closing",
             "broker": broker,
@@ -476,6 +557,168 @@ def _inbound_external_id(handle: str, text: str) -> str:
     return f"in:{digest}"
 
 
+def _dm_messages_for_lunar(messages: Sequence[DmMessage]) -> list[dict[str, Any]]:
+    return [
+        {
+            "direction": m.direction,
+            "text": m.text if m.kind in ("text", "") else "",
+            "is_text": m.kind in ("text", "") and bool(m.text),
+            "has_image": bool(m.has_image or m.kind == "image"),
+            "has_video": bool(m.kind == "video"),
+        }
+        for m in messages
+    ]
+
+
+def _handle_opened_defense_thread(
+    state: ThreadState,
+    *,
+    fallback_handle: str,
+    conv_id: str,
+    folder: str,
+    ledger: DMLedger,
+    config: dict[str, Any],
+    browser: BlDmBrowser,
+    private_vars: dict[str, str],
+    live: bool,
+    engine: str = "template",
+) -> dict[str, Any]:
+    """Evaluate one opened ThreadState for defense and plan or send its reply."""
+    handle = (state.handle or fallback_handle or f"conv:{conv_id}").strip()
+    base: dict[str, Any] = {"user_handle": handle, "exists": state.exists, "engine": engine}
+    if conv_id:
+        base["conv_id"] = conv_id
+        base["folder"] = state.folder or folder
+
+    if state.exists is None:
+        ledger.upsert_conversation(handle, external_id=conv_id or None, stage="commented")
+        ledger.mark_needs_human(handle, f"thread_unreadable:{state.detail}")
+        return {**base, "action": "needs_human", "reason": f"thread_unreadable:{state.detail}"}
+    if not state.exists:
+        return {**base, "action": "none", "reason": "no_thread"}
+    if state.messages and state.messages[-1].direction == "out":
+        return {**base, "action": "none", "reason": "already_replied"}
+
+    turn = state.newest_peer_turn
+    incoming = state.incoming_text
+    if incoming:
+        conv = ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
+        external = _inbound_external_id(handle, incoming)
+        if not ledger.has_external_id(external):
+            ledger.record_message(
+                conversation_id=conv["id"],
+                user_handle=handle,
+                direction="in",
+                mode="defense",
+                intent=None,
+                text=incoming,
+                status="received",
+                external_id=external,
+            )
+
+    if engine == "lunar":
+        lunar_decision = plan_lunar_turn(
+            _dm_messages_for_lunar(state.messages),
+            private_vars=private_vars,
+        )
+        if lunar_decision.action == "skip":
+            return {
+                **base,
+                "action": "none",
+                "reason": lunar_decision.reason or lunar_decision.stage,
+                "lunar_stage": lunar_decision.stage,
+            }
+        if lunar_decision.action == "needs_human":
+            reason = lunar_decision.reason or lunar_decision.stage or "needs_human"
+            ledger.upsert_conversation(
+                handle,
+                external_id=conv_id or None,
+                stage="replied" if incoming else "commented",
+            )
+            ledger.mark_needs_human(handle, reason)
+            return {
+                **base,
+                "action": "needs_human",
+                "reason": reason,
+                "lunar_stage": lunar_decision.stage,
+                "incoming_text": incoming,
+            }
+        violations = validate_lunar_reply(lunar_decision.reply_text)
+        if violations:
+            v_reason = "lunar_validation_failed:" + ",".join(violations)
+            ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
+            ledger.mark_needs_human(handle, v_reason)
+            return {
+                **base,
+                "action": "needs_human",
+                "reason": v_reason,
+                "lunar_stage": lunar_decision.stage,
+            }
+        is_closing_stage = lunar_decision.stage.startswith(("stage3", "stage5"))
+        choice = {
+            "intent": lunar_decision.intent or "rebate",
+            "text": lunar_decision.reply_text,
+            "kind": lunar_decision.stage,
+            "broker": lunar_decision.broker,
+            "is_closing": is_closing_stage,
+        }
+    else:
+        turn_has_media, turn_has_image, turn_media_kind = _peer_turn_media(turn)
+        reason = needs_human_reason(
+            incoming,
+            config,
+            has_media=turn_has_media,
+            has_image=turn_has_image,
+            media_kind=turn_media_kind,
+        )
+        if reason:
+            ledger.upsert_conversation(
+                handle,
+                external_id=conv_id or None,
+                stage="replied" if incoming else "commented",
+            )
+            ledger.mark_needs_human(handle, reason)
+            return {**base, "action": "needs_human", "reason": reason, "incoming_text": incoming}
+
+        choice = choose_reply(incoming, config, private_vars)
+    parts = split_message(choice["text"])
+    if not parts:
+        ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
+        ledger.mark_needs_human(handle, "no_reply_text")
+        return {**base, "action": "needs_human", "reason": "no_reply_text"}
+
+    entry: dict[str, Any] = {
+        "user_handle": handle,
+        "intent": choice["intent"],
+        "first_message_text": "\n".join(parts),
+        "parts": parts,
+        "reply_kind": choice["kind"],
+        "broker": choice["broker"],
+    }
+    if not live or browser.dry_run:
+        _record_plan(ledger, entry, mode="defense", first_message=False)
+        return {**base, "action": "would_reply", "reason": "", **entry}
+
+    try:
+        if conv_id:
+            result = browser.reply_conversation(conv_id, parts, folder=state.folder or folder)
+        else:
+            result = browser.send_dm(handle, parts, allow_existing=True)
+    except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
+        raise
+    except DmRefused as exc:
+        if exc.kind == "already_replied":
+            return {**base, "action": "none", "reason": "already_replied"}
+        ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
+        ledger.mark_needs_human(handle, f"dm_refused:{exc.kind}")
+        return {**base, "action": "needs_human", "reason": f"refused:{exc.kind}"}
+
+    entry["sent_at"] = utc_now_iso()
+    _record_plan(ledger, entry, mode="defense", first_message=False, status=result["status"])
+    ledger.advance_stage(handle, "closing_sent" if choice["is_closing"] else "intent_matched")
+    return {**base, "action": "replied", **entry}
+
+
 def run_defense(
     targets: list[str],
     *,
@@ -484,75 +727,147 @@ def run_defense(
     browser: BlDmBrowser,
     private_vars: dict[str, str],
     live: bool = False,
+    conv_targets: Sequence[str | dict[str, Any]] | None = None,
+    allow_unread: bool = False,
+    engine: str = "template",
 ) -> dict[str, Any]:
-    """Read each thread, then answer it, escalate it, or leave it — never a guess."""
+    """Read each thread (by `@handle` or `data-conv-id`), then answer it, escalate it, or leave it."""
     handled: list[dict[str, Any]] = []
     for handle in targets:
         state = browser.read_thread(handle)
-        base = {"user_handle": handle, "exists": state.exists}
-        if state.exists is None:
-            ledger.upsert_conversation(handle, stage="commented")
-            ledger.mark_needs_human(handle, f"thread_unreadable:{state.detail}")
-            handled.append({**base, "action": "needs_human", "reason": f"thread_unreadable:{state.detail}"})
-            continue
-        if not state.exists:
-            handled.append({**base, "action": "none", "reason": "no_thread"})
+        handled.append(
+            _handle_opened_defense_thread(
+                state,
+                fallback_handle=handle,
+                conv_id="",
+                folder="inbox",
+                ledger=ledger,
+                config=config,
+                browser=browser,
+                private_vars=private_vars,
+                live=live,
+                engine=engine,
+            )
+        )
+
+    for raw_target in conv_targets or []:
+        if isinstance(raw_target, str):
+            conv_id = raw_target.strip()
+            folder = "auto"
+            is_unread = False
+            preview = ""
+            row_handle = ""
+        else:
+            conv_id = str(raw_target.get("conv_id") or "").strip()
+            folder = str(raw_target.get("folder") or "auto")
+            is_unread = bool(raw_target.get("unread"))
+            preview = str(raw_target.get("preview") or "")
+            row_handle = _clean_handle(raw_target.get("handle"))
+        if not conv_id:
             continue
 
-        incoming = state.incoming_text
-        if incoming:
-            conv = ledger.upsert_conversation(handle, stage="replied")
-            external = _inbound_external_id(handle, incoming)
-            if not ledger.has_external_id(external):
-                ledger.record_message(
-                    conversation_id=conv["id"], user_handle=handle, direction="in", mode="defense",
-                    intent=None, text=incoming, status="received", external_id=external,
-                )
-
-        reason = needs_human_reason(incoming, config, has_media=state.has_media)
-        if reason:
-            ledger.upsert_conversation(handle, stage="replied" if incoming else "commented")
-            ledger.mark_needs_human(handle, reason)
-            handled.append({**base, "action": "needs_human", "reason": reason,
-                            "incoming_text": incoming})
+        open_unread_ok = bool((live and not browser.dry_run) or allow_unread)
+        if is_unread and not open_unread_ok and preview:
+            # Dry-run without --allow-unread: classify from preview without marking the thread read.
+            pseudo_handle = row_handle or f"conv:{conv_id}"
+            if engine == "lunar":
+                lunar_dec = plan_lunar_turn([{"direction": "in", "text": preview}], private_vars=private_vars)
+                if lunar_dec.action != "reply":
+                    handled.append({
+                        "user_handle": pseudo_handle,
+                        "conv_id": conv_id,
+                        "folder": folder,
+                        "exists": True,
+                        "engine": engine,
+                        "match_is_preview": True,
+                        "action": "needs_human" if lunar_dec.action == "needs_human" else "none",
+                        "reason": lunar_dec.reason or lunar_dec.stage,
+                        "incoming_text": preview,
+                    })
+                else:
+                    parts = split_message(lunar_dec.reply_text)
+                    handled.append({
+                        "user_handle": pseudo_handle,
+                        "conv_id": conv_id,
+                        "folder": folder,
+                        "exists": True,
+                        "engine": engine,
+                        "match_is_preview": True,
+                        "action": "would_reply",
+                        "reason": "",
+                        "intent": lunar_dec.intent or "rebate",
+                        "first_message_text": "\n".join(parts),
+                        "parts": parts,
+                        "reply_kind": lunar_dec.stage,
+                        "broker": lunar_dec.broker,
+                    })
+                continue
+            reason = needs_human_reason(preview, config, has_media=False)
+            if reason:
+                handled.append({
+                    "user_handle": pseudo_handle,
+                    "conv_id": conv_id,
+                    "folder": folder,
+                    "exists": True,
+                    "match_is_preview": True,
+                    "action": "needs_human",
+                    "reason": reason,
+                    "incoming_text": preview,
+                })
+            else:
+                choice = choose_reply(preview, config, private_vars)
+                parts = split_message(choice["text"])
+                handled.append({
+                    "user_handle": pseudo_handle,
+                    "conv_id": conv_id,
+                    "folder": folder,
+                    "exists": True,
+                    "match_is_preview": True,
+                    "action": "would_reply",
+                    "reason": "",
+                    "intent": choice["intent"],
+                    "first_message_text": "\n".join(parts),
+                    "parts": parts,
+                    "reply_kind": choice["kind"],
+                    "broker": choice["broker"],
+                })
             continue
 
-        choice = choose_reply(incoming, config, private_vars)
-        parts = split_message(choice["text"])
-        if not parts:
-            ledger.mark_needs_human(handle, "no_reply_text")
-            handled.append({**base, "action": "needs_human", "reason": "no_reply_text"})
-            continue
-
-        entry = {
-            "user_handle": handle,
-            "intent": choice["intent"],
-            "first_message_text": "\n".join(parts),
-            "parts": parts,
-            "reply_kind": choice["kind"],
-            "broker": choice["broker"],
-        }
-        if not live or browser.dry_run:
-            _record_plan(ledger, entry, mode="defense", first_message=False)
-            handled.append({**base, "action": "would_reply", "reason": "", **entry})
-            continue
         try:
-            result = browser.send_dm(handle, parts)
+            state = browser.read_conversation(conv_id, allow_unread=open_unread_ok, folder=folder)
         except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
             raise
         except DmRefused as exc:
-            ledger.mark_needs_human(handle, f"dm_refused:{exc.kind}")
-            handled.append({**base, "action": "needs_human", "reason": f"refused:{exc.kind}"})
+            handled.append({
+                "user_handle": row_handle or f"conv:{conv_id}",
+                "conv_id": conv_id,
+                "folder": folder,
+                "exists": True,
+                "action": "none" if exc.kind == "unread_refused" else "needs_human",
+                "reason": exc.kind if exc.kind == "unread_refused" else f"refused:{exc.kind}",
+            })
             continue
-        entry["sent_at"] = utc_now_iso()
-        _record_plan(ledger, entry, mode="defense", first_message=False, status=result["status"])
-        ledger.advance_stage(handle, "closing_sent" if choice["is_closing"] else "intent_matched")
-        handled.append({**base, "action": "replied", **entry})
+
+        handled.append(
+            _handle_opened_defense_thread(
+                state,
+                fallback_handle=row_handle or f"conv:{conv_id}",
+                conv_id=conv_id,
+                folder=folder,
+                ledger=ledger,
+                config=config,
+                browser=browser,
+                private_vars=private_vars,
+                live=live,
+                engine=engine,
+            )
+        )
 
     return {
         "generated_at": utc_now_iso(),
         "mode": "live" if live else "dry_run",
         "dry_run": not live,
+        "engine": engine,
         "handled_count": len(handled),
         "needs_human_count": sum(1 for h in handled if h["action"] == "needs_human"),
         "handled": handled,
@@ -630,26 +945,23 @@ def _classify_for_draft(
     config: dict[str, Any],
     *,
     has_media: bool = False,
+    has_image: bool | None = None,
     media_kind: str = "",
 ) -> dict[str, Any]:
-    """Classify one peer message and compute the template draft reply it WOULD send (no model, no secrets)."""
-    if has_media:
-        reason = media_kind or "image"
-        return {
-            "match": {},
-            "broker": "",
-            "needs_human": reason,
-            "reply_kind": "",
-            "draft_reply": "",
-            "reply_text": "",
-            "reply_parts": [],
-        }
-    reason = needs_human_reason(text, config, has_media=False)
+    """Classify one peer turn and compute the template draft reply it WOULD send (no model, no secrets)."""
+    reason = needs_human_reason(
+        text,
+        config,
+        has_media=has_media,
+        has_image=has_image,
+        media_kind=media_kind,
+    )
     choice = {} if reason else choose_reply(text, config, {})
     draft = str(choice.get("text") or "")
+    body = (text or "").strip()
     return {
-        "match": match_intent(text, config).to_dict() if text else {},
-        "broker": detect_broker(text, config) or "" if text else "",
+        "match": match_intent(body, config).to_dict() if body else {},
+        "broker": (detect_broker(body, config) or "") if body else "",
         "needs_human": reason,
         "reply_kind": str(choice.get("kind") or ""),
         "draft_reply": draft,
@@ -665,7 +977,7 @@ def _row_report_from_thread(
     index: int = 0,
     unread: bool = False,
 ) -> dict[str, Any]:
-    """Build one report row from an opened conversation, classifying from the last peer message."""
+    """Build one report row from an opened conversation, classifying from the newest/last peer turn."""
     last_peer = state.last_peer_message
     if last_peer is None:
         classified = {
@@ -678,27 +990,27 @@ def _row_report_from_thread(
             "reply_parts": [],
         }
         last_peer_text = ""
-    elif last_peer.has_image or last_peer.kind != "text":
-        classified = _classify_for_draft(
-            "",
-            config,
-            has_media=True,
-            media_kind="image" if last_peer.has_image else last_peer.kind,
-        )
-        last_peer_text = last_peer.text
     else:
-        # Use the newest contiguous peer text run when the peer sent the last message,
-        # otherwise classify the last peer message itself.
-        peer_text = state.incoming_text or last_peer.text
-        classified = _classify_for_draft(peer_text, config, has_media=False)
+        turn = state.newest_peer_turn or _last_peer_turn(state.messages)
+        peer_text = "\n".join(m.text.strip() for m in turn if m.text and m.text.strip()).strip()
+        turn_has_media, turn_has_image, turn_media_kind = _peer_turn_media(turn)
+        classified = _classify_for_draft(
+            peer_text,
+            config,
+            has_media=turn_has_media,
+            has_image=turn_has_image,
+            media_kind=turn_media_kind,
+        )
         last_peer_text = peer_text
 
     return {
         "index": index,
         "conv_id": state.conv_id,
+        "folder": state.folder,
         "display_name": state.display_name,
         "peer_handle": state.handle,
         "unread": bool(unread),
+        "already_replied": bool(state.messages and state.messages[-1].direction == "out"),
         "opened": True,
         "open_failed": False,
         "click_rung": state.click_rung,
@@ -738,10 +1050,11 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
         conv_id = getattr(args, "conv_id", None)
         open_read = bool(getattr(args, "open_read", False))
         allow_unread = bool(getattr(args, "allow_unread", False))
+        include_requests = bool(getattr(args, "include_requests", True))
 
         if conv_id:
             try:
-                state = browser.read_conversation(conv_id, allow_unread=allow_unread)
+                state = browser.read_conversation(conv_id, allow_unread=allow_unread, folder="auto")
             except HomeLockHeld as exc:
                 _print({"error": f"HomeLockHeld: {exc}", "sent": 0, "typed": 0})
                 return EXIT_LOCK_HELD
@@ -787,7 +1100,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
             return EXIT_OK
 
         try:
-            rows = browser.read_inbox(args.limit)
+            rows = browser.read_inbox(args.limit, include_requests=include_requests)
         except HomeLockHeld as exc:
             _print({"error": f"HomeLockHeld: {exc}", "sent": 0, "typed": 0})
             return EXIT_LOCK_HELD
@@ -811,12 +1124,14 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
                 preview = str(row.get("preview") or "")
                 is_unread = bool(row.get("unread"))
                 row_conv_id = str(row.get("conv_id") or "")
+                row_folder = str(row.get("folder") or "inbox")
                 if open_read and row_conv_id:
                     if is_unread:
                         classified = _classify_for_draft(preview, config, has_media=False)
                         items.append({
                             "index": row.get("index"),
                             "conv_id": row_conv_id,
+                            "folder": row_folder,
                             "display_name": row.get("display_name", ""),
                             "peer_handle": row.get("handle", ""),
                             "unread": True,
@@ -831,7 +1146,11 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
                         })
                         continue
                     try:
-                        state = browser.read_conversation(row_conv_id, allow_unread=False)
+                        state = browser.read_conversation(
+                            row_conv_id,
+                            allow_unread=False,
+                            folder=row_folder,
+                        )
                         opened_count += 1
                         items.append(_row_report_from_thread(
                             state, config, index=int(row.get("index") or 0), unread=False,
@@ -844,6 +1163,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
                         items.append({
                             "index": row.get("index"),
                             "conv_id": row_conv_id,
+                            "folder": row_folder,
                             "display_name": row.get("display_name", ""),
                             "peer_handle": row.get("handle", ""),
                             "unread": is_unread,
@@ -865,6 +1185,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
                         items.append({
                             "index": row.get("index"),
                             "conv_id": row_conv_id,
+                            "folder": row_folder,
                             "display_name": row.get("display_name", ""),
                             "peer_handle": row.get("handle", ""),
                             "unread": is_unread,
@@ -884,6 +1205,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
                 entry: dict[str, Any] = {
                     "index": row.get("index"),
                     "conv_id": row_conv_id,
+                    "folder": row_folder,
                     "display_name": row.get("display_name", ""),
                     "peer_handle": row.get("handle", ""),
                     "unread": is_unread,
@@ -961,6 +1283,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="open this one conversation by data-conv-id (refuses unread rows by default)")
     probe.add_argument("--allow-unread", action="store_true",
                        help="allow opening an unread conversation with --conv-id (marks it read)")
+    probe.add_argument("--include-requests", action="store_true",
+                       help="also read TikTok Message requests (DivRequestGroup)")
     probe.add_argument("--out", default=None,
                        help="write full probe JSON to this path (must be outside the repo, e.g. /opt/MoonieXHQ/Work/...)")
     _add_readonly_tab(probe)
@@ -971,10 +1295,21 @@ def build_parser() -> argparse.ArgumentParser:
     offense.add_argument("--intent", default=None, help="script to use when the ledger has no intent")
     offense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
-    defense = sub.add_parser("defense", help="answer incoming DMs (one handle, or every unread thread)")
+    defense = sub.add_parser("defense", help="answer incoming DMs (handle, conv-id, or every unread thread)")
     _add_common(defense)
     defense.add_argument("--handle", action="append", default=[], help="repeatable")
-    defense.add_argument("--inbox", action="store_true", help="every unread thread in the inbox")
+    defense.add_argument("--conv-id", action="append", default=[],
+                         help="repeatable data-conv-id (Inbox or Message requests)")
+    defense.add_argument("--inbox", action="store_true",
+                         help="every unread thread in the inbox (and Message requests by default)")
+    defense.add_argument("--include-requests", dest="include_requests", action="store_true", default=True,
+                         help="with --inbox: also inspect TikTok Message requests (default)")
+    defense.add_argument("--no-requests", dest="include_requests", action="store_false",
+                         help="with --inbox: inspect main inbox only, skipping Message requests")
+    defense.add_argument("--allow-unread", action="store_true",
+                         help="in dry-run mode: allow opening unread conversations to read full thread")
+    defense.add_argument("--engine", choices=("template", "lunar"), default="template",
+                         help="reply engine: 'lunar' (MoonieX LuNar Agent multi-turn) or 'template'")
     defense.add_argument("--limit", type=int, default=10, help="max threads from --inbox")
     defense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
@@ -983,9 +1318,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(test)
     test.add_argument("text", nargs="?", default=None,
                       help="the incoming text to try; omit it with --inbox to read the live rows")
+    test.add_argument("--engine", choices=("template", "lunar"), default="template",
+                      help="reply engine: 'lunar' (MoonieX LuNar Agent multi-turn) or 'template'")
     test.add_argument("--inbox", action="store_true",
                       help="read the LIVE inbox rows (read-only, own tab) and write the template draft "
                            "reply it WOULD send; never types or sends")
+    test.add_argument("--include-requests", dest="include_requests", action="store_true", default=True,
+                      help="with --inbox: also read TikTok Message requests when present (default)")
+    test.add_argument("--no-requests", dest="include_requests", action="store_false",
+                      help="with --inbox: read main inbox only, skipping Message requests")
     test.add_argument("--conv-id", default=None,
                       help="with --inbox: open this one conversation by data-conv-id (refuses unread by default)")
     test.add_argument("--open-read", action="store_true",
@@ -1018,6 +1359,20 @@ def main(argv: list[str] | None = None) -> int:
             _print({"error": "defense-test needs a text argument, or --inbox to read the live rows"})
             return EXIT_ERROR
         private_vars = load_private_vars(args.state_dir)
+        if getattr(args, "engine", "template") == "lunar":
+            dec = plan_lunar_turn([{"direction": "in", "text": args.text}], private_vars=private_vars)
+            _print({
+                "text": args.text,
+                "engine": "lunar",
+                "lunar_stage": dec.stage,
+                "action": dec.action,
+                "needs_human": dec.reason if dec.action == "needs_human" else "",
+                "broker": dec.broker,
+                "intent": dec.intent,
+                "reply_text": dec.reply_text,
+                "reply_parts": split_message(dec.reply_text) if dec.reply_text else [],
+            })
+            return EXIT_OK
         hits = rank_intents(args.text, config)
         reason = needs_human_reason(args.text, config)
         choice = choose_reply(args.text, config, private_vars) if not reason else {}
@@ -1056,6 +1411,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.handle,
                 conv_id=args.conv_id,
                 allow_unread=bool(args.allow_unread),
+                include_requests=bool(getattr(args, "include_requests", False)),
             )
             if out_path is not None:
                 _write_report_out(out_path, out)
@@ -1142,17 +1498,36 @@ def main(argv: list[str] | None = None) -> int:
                     if not ok:
                         _print({"error": f"live refused: {refusal}"})
                         return EXIT_LIVE_REFUSED
-                targets = list(args.handle)
+                targets = list(dict.fromkeys(_clean_handle(t) for t in args.handle if _clean_handle(t)))
+                conv_targets: list[dict[str, Any]] = []
+                seen_conv_ids: set[str] = set()
+                for raw_cid in getattr(args, "conv_id", []) or []:
+                    cid = str(raw_cid or "").strip()
+                    if cid and cid not in seen_conv_ids:
+                        seen_conv_ids.add(cid)
+                        conv_targets.append({"conv_id": cid, "folder": "auto"})
                 if args.inbox:
-                    for item in browser.read_inbox(args.limit):
-                        handle = item.get("handle") or ""
-                        if handle and item.get("unread"):
-                            targets.append(handle)
-                targets = list(dict.fromkeys(t for t in targets if t))
-                if not targets:
+                    inbox_rows = browser.read_inbox(
+                        args.limit,
+                        include_requests=bool(getattr(args, "include_requests", True)),
+                    )
+                    for item in inbox_rows:
+                        cid = str(item.get("conv_id") or "").strip()
+                        folder = str(item.get("folder") or "inbox")
+                        is_unread = bool(item.get("unread"))
+                        if is_unread or folder == "requests":
+                            if cid:
+                                if cid not in seen_conv_ids:
+                                    seen_conv_ids.add(cid)
+                                    conv_targets.append({**item, "conv_id": cid, "folder": folder})
+                            else:
+                                handle = _clean_handle(item.get("handle"))
+                                if handle and handle not in targets:
+                                    targets.append(handle)
+                if not targets and not conv_targets:
                     _print({"mode": "live" if args.live else "dry_run", "handled_count": 0,
                             "needs_human_count": 0, "handled": [],
-                            "note": "no target: pass --handle <handle> or --inbox"})
+                            "note": "no target: pass --handle <handle>, --conv-id <id>, or --inbox"})
                     return EXIT_OK
                 out = run_defense(
                     targets,
@@ -1161,6 +1536,9 @@ def main(argv: list[str] | None = None) -> int:
                     browser=browser,
                     private_vars=load_private_vars(args.state_dir),
                     live=args.live,
+                    conv_targets=conv_targets,
+                    allow_unread=bool(getattr(args, "allow_unread", False)),
+                    engine=str(getattr(args, "engine", "template") or "template"),
                 )
                 _print(out)
                 return EXIT_OK

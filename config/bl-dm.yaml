@@ -1,13 +1,14 @@
 # Black Liquidity TikTok DM configuration.
-# ALL SCRIPTS BELOW ARE PLACEHOLDER DRAFTS — CEO MUST APPROVE WORDING BEFORE LIVE USE.
+# Human-Voice Thai admin scripts (CMO_Standard_HumanVoice_TH + CARE_Rules_MoonieX).
 # Rules:
-# - No customer names, no amounts, no real broker links, no real partner codes in this file.
-# - Runtime broker placeholders ({xm_code}, {exness_link}) are loaded from <state-dir>/private.yaml.
+# - No customer names, no % or currency amounts, no real broker links, no real partner codes here.
+# - Runtime broker placeholders ({xm_code}, {xm_link}, {exness_link}, {exness_partner_id})
+#   are loaded from <state-dir>/private.yaml.
 
 version: 1
 default_threshold: 0.78
 # The catch-all: it may co-match a specific intent (and then the specific one wins) and on its own
-# it never makes the bot answer — "สนใจ" alone is a person's call, not a script's.
+# it never overrides a specific intent.
 catch_all_intent: other
 
 # Pacing (CEO 2026-12-16: dm_per_hour 3 / dm_per_day 12, quiet hours 00-07 TH). A first DM to a
@@ -23,8 +24,9 @@ pacing:
 # Browser only: BL is a personal account, so there is no DM API to call (research 2026-12-16).
 browser:
   cdp_url: "http://127.0.0.1:9282"      # the one signed-in Browser Home; never a new login
-  messages_url: "https://www.tiktok.com/messages"
+  messages_url: "https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business"
   profile_url: "https://www.tiktok.com/@{handle}"
+  self_handle: "black_liquidity"
   part_max_chars: 300                   # CEO 2026-12-17: split an outgoing script into <=300-char parts
   part_gap_s: [3, 8]                    # ... sent in order, this many seconds apart
 
@@ -82,11 +84,11 @@ intents:
       - "แคชแบค"
       - "แคสแบค"
     offense_first_message: >-
-      [DRAFT] สวัสดีครับ เห็นคอมเมนต์สอบถามเรื่องรีเบตจากคลิปครับ
-      ตอนนี้ใช้โบรกเกอร์ไหนอยู่ครับ (เช่น EXNESS หรือ XM) พิมพ์ชื่อโบรกมาได้เลย เดี๋ยวส่งขั้นตอนให้ครับ
+      สวัสดีครับ เห็นคอมเมนต์ถามเรื่องรีเบตไว้ในคลิป
+      ตอนนี้เทรดอยู่กับโบรกไหนครับ เช่น Exness หรือ XM พิมพ์ชื่อโบรกมาได้เลย เดี๋ยวผมส่งวิธีรับรีเบตให้ครับ
     defense_reply: >-
-      [DRAFT] ขอบคุณที่ทักมาครับ สำหรับเรื่องรีเบต รบกวนแจ้งชื่อโบรกเกอร์ที่ใช้อยู่ (เช่น EXNESS หรือ XM)
-      เดี๋ยวส่งขั้นตอนที่ตรงกับโบรกเกอร์ให้ทันทีครับ
+      สวัสดีครับ เรื่องรับรีเบตคืนค่าสเปรด ตอนนี้ใช้โบรกไหนอยู่ครับ เช่น Exness หรือ XM
+      แจ้งชื่อโบรกมาได้เลย เดี๋ยวผมส่งขั้นตอนให้ครับ
 
   open_account:
     threshold: 0.78
@@ -112,11 +114,11 @@ intents:
       - "open acount"
       - "opn account"
     offense_first_message: >-
-      [DRAFT] สวัสดีครับ เห็นคอมเมนต์สนใจเปิดพอร์ตครับ
-      สนใจเริ่มต้นกับโบรกเกอร์ไหนครับ (เช่น EXNESS หรือ XM) แจ้งชื่อโบรกมาได้เลย เดี๋ยวส่งขั้นตอนให้ครับ
+      สวัสดีครับ เห็นคอมเมนต์สนใจเปิดพอร์ตเทรด
+      อยากเริ่มต้นกับโบรกไหนครับ เช่น Exness หรือ XM พิมพ์บอกได้เลย เดี๋ยวผมส่งขั้นตอนสมัครให้ครับ
     defense_reply: >-
-      [DRAFT] ยินดีครับ สำหรับการเปิดพอร์ต รบกวนแจ้งว่าสนใจโบรกเกอร์ไหน (เช่น EXNESS หรือ XM)
-      เดี๋ยวส่งขั้นตอนและรายละเอียดให้ครบเลยครับ
+      สวัสดีครับ ถ้าสนใจเปิดพอร์ตเทรด อยากเปิดกับโบรกไหนครับ เช่น Exness หรือ XM
+      แจ้งชื่อโบรกมาได้เลย เดี๋ยวผมส่งลิงก์กับขั้นตอนให้ครับ
 
   signal_vip:
     threshold: 0.78
@@ -144,11 +146,11 @@ intents:
       - "วีไอพี"
       - "กลุ่มวีไอพี"
     offense_first_message: >-
-      [DRAFT] สวัสดีครับ เห็นคอมเมนต์สนใจเข้ากลุ่มและแนวทางครับ
-      รบกวนแจ้งว่าตอนนี้ใช้โบรกเกอร์ไหนอยู่ (เช่น EXNESS หรือ XM) เดี๋ยวส่งขั้นตอนการเข้าร่วมให้ครับ
+      สวัสดีครับ เห็นคอมเมนต์สนใจเข้ากลุ่มเทรด
+      ตอนนี้ใช้พอร์ตของโบรกไหนอยู่ครับ เช่น Exness หรือ XM แจ้งชื่อโบรกมาได้เลย เดี๋ยวผมส่งวิธีเข้ากลุ่มให้ครับ
     defense_reply: >-
-      [DRAFT] ขอบคุณที่สนใจครับ เพื่อส่งขั้นตอนเข้าร่วมที่ถูกต้อง
-      รบกวนแจ้งชื่อโบรกเกอร์ที่ใช้อยู่ตอนนี้ครับ (เช่น EXNESS หรือ XM)
+      สวัสดีครับ สำหรับการเข้ากลุ่มเทรด ตอนนี้ใช้บัญชีของโบรกไหนอยู่ครับ เช่น Exness หรือ XM
+      พิมพ์บอกได้เลย เดี๋ยวผมส่งขั้นตอนให้ครับ
 
   other:
     threshold: 0.78
@@ -172,30 +174,42 @@ intents:
       - "รายละเอยด"
       - "detals"
     offense_first_message: >-
-      [DRAFT] สวัสดีครับ เห็นคอมเมนต์สอบถามข้อมูลครับ
-      อยากสอบถามเรื่องรีเบต เปิดพอร์ต หรือเข้ากลุ่มครับ พิมพ์บอกได้เลยครับ
+      สวัสดีครับ เห็นคอมเมนต์สอบถามไว้ในคลิป
+      อยากให้ผมช่วยดูเรื่องรีเบต เปิดพอร์ต หรือเข้ากลุ่มเทรด พิมพ์บอกได้เลยนะครับ
     defense_reply: >-
-      [DRAFT] สวัสดีครับ ยินดีให้ข้อมูลครับ
-      รบกวนแจ้งเพิ่มเติมว่าสนใจเรื่องรีเบต เปิดพอร์ต หรือเข้ากลุ่ม พร้อมชื่อโบรกเกอร์ที่ใช้ได้เลยครับ
+      สวัสดีครับ มีอะไรให้ผมช่วยดูแลไหมครับ
+      ถ้าดูเรื่องรีเบต เปิดพอร์ต หรือเข้ากลุ่มเทรด แจ้งหัวข้อกับชื่อโบรกที่ใช้อยู่ได้เลยครับ
 
 fallback_defense_reply: >-
-  [DRAFT] สวัสดีครับ ขอบคุณที่ทักมาครับ รบกวนพิมพ์หัวข้อที่สนใจสั้นๆ
-  (เช่น รีเบต / เปิดพอร์ต / เข้ากลุ่ม) และชื่อโบรกเกอร์ที่ใช้อยู่ได้เลยครับ
+  สวัสดีครับ สอบถามเรื่องรีเบต เปิดพอร์ต หรือเข้ากลุ่มเทรด
+  พิมพ์หัวข้อกับชื่อโบรกที่ใช้อยู่มาได้เลย เดี๋ยวผมช่วยดูให้ครับ
 
 closing_scripts:
   exness:
     goal: "partner_change"
     steps:
       - >-
-        [DRAFT] ขั้นตอนสำหรับผู้ใช้ EXNESS (ย้ายพาร์ทเนอร์ / เปลี่ยน IB):
-        1. เข้าหน้าจัดการบัญชี EXNESS แล้วเลือกเปลี่ยนพาร์ทเนอร์ผ่านลิงก์นี้: {exness_link}
-        2. ทำตามขั้นตอนยืนยันตัวตนในระบบให้เรียบร้อย
-        3. เมื่อส่งคำขอเสร็จแล้ว รบกวนแจ้งกลับมาในแชทนี้เพื่อให้ทีมตรวจสอบสถานะครับ
+        สวัสดีครับ สำหรับการรับรีเบตของ Exness ถ้ามีบัญชีอยู่แล้ว ให้เข้าแชทซัพพอร์ตในแอปหรือเว็บ Exness พิมพ์ว่า เปลี่ยน Partner เลือกเหตุผล Rebate แล้วใส่เลข Partner ID {exness_partner_id} ครับ พออนุมัติแล้วกดเปิดพอร์ต MT5 ใหม่ในโปรไฟล์เดิมได้เลย
+      - >-
+        ส่วนถ้ายังไม่มีบัญชี Exness สมัครเปิดพอร์ตใหม่ผ่านลิงก์พาร์ทเนอร์นี้ได้เลยครับ {exness_link}
+      - >-
+        พอเปิดพอร์ตเสร็จแล้ว ส่งเลข MT5 ID มาในแชทนี้ให้ผมช่วยเช็กสถานะรีเบตได้เลยนะครับ
+    steps_without_partner_id:
+      - >-
+        สวัสดีครับ สำหรับการรับรีเบตของ Exness ถ้ามีบัญชีอยู่แล้วสามารถแจ้งย้ายพาร์ทเนอร์ หรือสมัครเปิดพอร์ตใหม่ผ่านลิงก์พาร์ทเนอร์นี้ได้เลยครับ {exness_link}
+      - >-
+        พอทำเสร็จแล้ว ส่งเลข MT5 ID มาในแชทนี้ให้ผมช่วยเช็กสถานะรีเบตได้เลยนะครับ
   xm:
     goal: "additional_account_with_partner_code"
     steps:
       - >-
-        [DRAFT] ขั้นตอนสำหรับผู้ใช้ XM (เปิดบัญชีเพิ่มเติมด้วยโค้ดพาร์ทเนอร์):
-        1. ล็อกอินเข้าพื้นที่สมาชิก XM แล้วเลือกเปิดบัญชีเทรดเพิ่มเติม
-        2. ใส่รหัสพาร์ทเนอร์ในช่อง Partner Code: {xm_code}
-        3. เมื่อเปิดบัญชีเพิ่มเติมเรียบร้อยแล้ว รบกวนแจ้งกลับมาในแชทนี้เพื่อให้ทีมตรวจสอบสถานะครับ
+        สวัสดีครับ สำหรับการรับรีเบตของ XM ถ้ามีบัญชีอยู่แล้ว ล็อกอินเข้าพื้นที่สมาชิกเดิมแล้วกดเปิดบัญชีเทรดเพิ่มเติม เลือก MT5 Standard แล้วในช่อง Partner Code ใส่รหัส {xm_code} ตัวพิมพ์ใหญ่ทั้งหมดได้เลยครับ
+      - >-
+        ส่วนถ้ายังไม่มีบัญชี XM สมัครผ่านลิงก์พาร์ทเนอร์ {xm_link} แล้วใส่รหัส {xm_code} ตอนเปิดพอร์ตได้เหมือนกันครับ
+      - >-
+        พอเปิดพอร์ตใหม่เสร็จแล้ว ส่งเลข MT5 ID มาในแชทนี้ให้ผมช่วยเช็กสถานะรีเบตได้เลยนะครับ
+    steps_without_code:
+      - >-
+        สวัสดีครับ สำหรับการสมัครและรับรีเบตของ XM เปิดพอร์ตผ่านลิงก์พาร์ทเนอร์นี้ได้เลยครับ {xm_link}
+      - >-
+        พอเปิดพอร์ตเสร็จแล้ว ส่งเลข MT5 ID มาในแชทนี้ให้ผมช่วยเช็กสถานะรีเบตได้เลยนะครับ

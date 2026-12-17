@@ -31,9 +31,9 @@ from zoneinfo import ZoneInfo
 DEFAULT_CDP = "http://127.0.0.1:9282"
 DEFAULT_HOME_LOCK_KEY = "home:contabo:9282"
 DEFAULT_STATE_DIR = Path("/opt/MoonieXHQ/Work/bl-dm/state")
-# www.tiktok.com/messages REDIRECTS to https://www.tiktok.com/business-suite/messages?lang=en
-# (CTO live probe 2026-12-17), so this URL is only the entry point; the redirect target is what loads.
-MESSAGES_URL = "https://www.tiktok.com/messages"
+# Direct chat frame URL loads the messages UI without the bloated Business Suite outer shell,
+# while `is_chat_frame_url` and `_resolve_chat_root` still support iframe mode when redirected.
+MESSAGES_URL = "https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business"
 PROFILE_URL = "https://www.tiktok.com/@{handle}"
 
 TH_TZ = ZoneInfo("Asia/Bangkok")
@@ -79,7 +79,7 @@ NETWORK_MAX = 40               # rows recorded; past this only the matched count
 NETWORK_KEYS_MAX = 40          # top-level JSON keys kept per row
 PUMP_TOTAL_S = 30.0            # the CTO's budget: "wait up to 30 s pumping"
 PUMP_SLICE_S = 1.5
-ROW_CLICK_TIMEOUT_MS = 5000    # bounded per-rung timeout so a stuck rung yields to the next
+ROW_CLICK_TIMEOUT_MS = 2500    # bounded per-rung timeout so no click rung ever hangs for 30s
 ROW_OPEN_POLLS = 3             # short pumped polls after each rung to confirm the chat rendered
 ROW_OPEN_POLL_MS = 500
 
@@ -104,11 +104,21 @@ _VERIFY_RE = re.compile(r"captcha|verify|ยืนยันตัวตน|are y
 
 # A DOM node inside a bubble that means "this is not text": the bot must not guess at it.
 _MEDIA_SEL = (
-    "img[src]",
+    "[data-e2e='dm-new-shared-video']",
     "video",
+    "a[href*='/video/']",
+    "[data-e2e*='video' i]",
+    "[class*='ShareVideo' i]",
+    "[data-e2e='dm-new-image-card']",
+    "img[src]",
     "[data-e2e*='sticker' i]",
     "[class*='Sticker' i]",
     "[class*='Emoji' i]",
+)
+
+_OVERLAY_SEL = (
+    "[class*='TUXModal-backdrop--entered']",
+    "#tux-portal-container",
 )
 
 # TikTok Studio's own hooks (data-e2e) first — they are what the reference driver found on the live
@@ -129,6 +139,11 @@ SEL: dict[str, tuple[str, ...]] = {
         "[data-e2e='dm-new-conversation-item']",
         "[data-e2e='chat-list-item']",
         "[class*='ConversationItem']",
+    ),
+    "dm_request_group": (
+        "[class*='DivRequestGroup']",
+        "[class*='DivRequestInfo']",
+        "[data-e2e*='request' i]",
     ),
     # Live: the row is a div with `data-conv-id` and NO href, so the conversation id — not a handle —
     # is the identity a row carries. The nickname element holds a display name only.
@@ -167,11 +182,13 @@ SEL: dict[str, tuple[str, ...]] = {
         "[class*='ChatHeader'] a[href*='/@']",
     ),
     "dm_header_unique_id": (
+        "[data-e2e='chat-uniqueid']",
         "[data-e2e='dm-new-chatbox-unique-id']",
         "[data-e2e='chat-unique-id']",
         "[class*='UniqueId']",
     ),
     "dm_header_nickname": (
+        "[data-e2e='dm-new-chat-nickname']",
         "[data-e2e='dm-new-chatbox-nickname']",
         "[data-e2e='chat-nickname']",
         "[class*='ChatHeader'] [class*='Nickname']",
@@ -184,6 +201,7 @@ SEL: dict[str, tuple[str, ...]] = {
     ),
     "profile_message_btn": ("[data-e2e='message-button']", "[class*='MessageButton']"),
     "dm_bubble": (
+        "[data-e2e='dm-new-chat-item']",
         "[data-e2e='dm-new-message-item']",
         "[data-e2e='chat-item']",
         "[class*='ChatItem']",
@@ -208,8 +226,18 @@ SEL: dict[str, tuple[str, ...]] = {
         "[class*='MessageTime' i]",
         "[class*='InfoTime' i]",
     ),
-    "dm_composer": ("[data-e2e='chat-input'] [contenteditable='true']", "[contenteditable='true']"),
-    "dm_send": ("[data-e2e='chat-send']", "button[aria-label*='send' i]"),
+    "dm_composer": (
+        "[data-e2e='dm-new-input-editor'] [contenteditable='true']",
+        "[role='textbox'][contenteditable='true']",
+        "[data-e2e='chat-input'] [contenteditable='true']",
+        "[contenteditable='true']",
+    ),
+    "dm_send": (
+        "[data-e2e='dm-new-send-btn']",
+        "[aria-label='Send'][role='button']",
+        "[data-e2e='chat-send']",
+        "button[aria-label*='send' i]",
+    ),
     "dm_closed_notice": ("[data-e2e='chat-disabled']", "[class*='cannot-send' i]", "[class*='CannotSend' i]"),
     "notice": ("[role='alert']", "[class*='Toast' i]", "[class*='toast' i]"),
 }
@@ -293,10 +321,22 @@ class ThreadState:
     went_back: bool = False
     chatbox_census: dict[str, int] = field(default_factory=dict)
     click_rung: str = ""
+    folder: str = "inbox"
 
     @property
     def has_media(self) -> bool:
         return any(m.has_image or m.kind in ("image", "video", "sticker", "unknown") for m in self.messages)
+
+    @property
+    def newest_peer_turn(self) -> list[DmMessage]:
+        """All contiguous incoming ('in') bubbles after our last outgoing ('out') bubble."""
+        turn: list[DmMessage] = []
+        for m in reversed(self.messages):
+            if m.direction != "in":
+                break
+            turn.append(m)
+        turn.reverse()
+        return turn
 
     @property
     def last_peer_message(self) -> DmMessage | None:
@@ -308,15 +348,9 @@ class ThreadState:
 
     @property
     def incoming_text(self) -> str:
-        """The newest incoming run of text, joined: the whole text, per the CEO's rule."""
-        parts: list[str] = []
-        for m in reversed(self.messages):
-            if m.direction != "in":
-                break
-            if not m.is_text:
-                break
-            parts.append(m.text.strip())
-        return "\n".join(reversed(parts)).strip()
+        """The newest incoming peer turn's text, joined across bubbles (even after a shared video)."""
+        parts = [m.text.strip() for m in self.newest_peer_turn if m.text and m.text.strip()]
+        return "\n".join(parts).strip()
 
     def to_dict(self) -> dict[str, Any]:
         last_peer = self.last_peer_message
@@ -325,6 +359,7 @@ class ThreadState:
             "peer_handle": self.handle,
             "conv_id": self.conv_id,
             "display_name": self.display_name,
+            "folder": self.folder,
             "exists": self.exists,
             "detail": self.detail,
             "has_media": self.has_media,
@@ -622,6 +657,11 @@ class BlDmBrowser:
         self.dry_run = bool(dry_run)
         self.page = page
         self.config = config or {}
+        browser_cfg = (self.config.get("browser") or {}) if isinstance(self.config, dict) else {}
+        self.self_handle = (
+            str(browser_cfg.get("self_handle") or "black_liquidity").strip().lstrip("@")
+            or "black_liquidity"
+        )
         self.env = os.environ if env is None else env
         self.rng = rng or random.Random(7)
         self.pace = pace
@@ -641,8 +681,10 @@ class BlDmBrowser:
         self._ctx = None
         self._own_page = False
         self._inbox_loaded = False
+        self._active_folder = "inbox"
         self._open_thread_handle = ""
         self._inbox_cache: list[dict[str, Any]] = []
+        self._requests_cache: list[dict[str, Any]] = []
         # the resolved chat frame for the CURRENT document (url -> root/ready/census), see _chat_scope
         self._chat: dict[str, Any] = {}
         self._chat_frame_selector = ""
@@ -698,7 +740,7 @@ class BlDmBrowser:
                 self._own_page = True
                 return self.page
             pages = list(getattr(ctx, "pages", None) or [])
-            for want in (MESSAGES_URL, "tiktok.com"):
+            for want in (MESSAGES_URL, "tiktok.com/messages", "tiktok.com/business-suite/messages"):
                 for page in pages:
                     try:
                         if want in (page.url or ""):
@@ -706,7 +748,15 @@ class BlDmBrowser:
                             return page
                     except Exception:
                         continue
-            self.page = pages[0] if pages else ctx.new_page()
+            non_studio = [
+                p for p in pages
+                if "/tiktokstudio/" not in str(getattr(p, "url", "") or "")
+            ]
+            if non_studio:
+                self.page = non_studio[0]
+                return self.page
+            self.page = ctx.new_page()
+            self._own_page = True
             return self.page
         except Exception:
             try:
@@ -762,15 +812,101 @@ class BlDmBrowser:
         if _VERIFY_RE.search(body):
             raise VerificationWall("a captcha or verification wall is on screen; never solved here")
 
-    def _click(self, loc: Any, purpose: str) -> None:
+    def _click(self, loc: Any, purpose: str, *, timeout: int | None = None) -> None:
         """EVERY click the driver makes. The destructive-control veto runs first, always."""
         label = control_label(loc)
         refuse_never_click(*control_labels(loc))
         try:
-            loc.click()
+            if timeout is not None:
+                loc.click(timeout=timeout)
+            else:
+                loc.click()
         except Exception as exc:
             raise StepFailed(f"click on the {purpose} control did not happen "
                              f"({type(exc).__name__}; the control reads {label!r})") from exc
+
+    def _dismiss_overlays(self) -> bool:
+        """Dismiss TUX modal overlays via Escape without ever clicking a control. Safe no-op in tests."""
+        if self.page is None:
+            return False
+        scopes: list[Any] = [self.page]
+        memo_root = self._chat.get("root")
+        if memo_root is not None and memo_root is not self.page:
+            scopes.append(memo_root)
+        else:
+            try:
+                resolved = self._resolve_chat_root()
+                if resolved is not None and resolved is not self.page:
+                    scopes.append(resolved)
+            except Exception:
+                pass
+
+        found = False
+        for scope in scopes:
+            for sel in _OVERLAY_SEL:
+                try:
+                    if scope.locator(sel).count() > 0:
+                        found = True
+                        break
+                except Exception:
+                    continue
+            if found:
+                break
+
+        if not found:
+            return False
+
+        keyboard = getattr(self.page, "keyboard", None)
+        if keyboard is not None and getattr(keyboard, "press", None) is not None:
+            try:
+                keyboard.press("Escape")
+                self.page.wait_for_timeout(int(250 * self.pace))
+                return True
+            except Exception:
+                return False
+        return False
+
+    def _focus_composer(self, field: Any) -> None:
+        """Focus TikTok's DraftJS contenteditable composer (JS focus+click bypasses hit-test overlay,
+        falling back to `_click` when `.evaluate` is unavailable on synthetic test locators)."""
+        refuse_never_click(*control_labels(field))
+        evaluate = getattr(field, "evaluate", None)
+        if evaluate is not None:
+            try:
+                evaluate("el => { el.focus(); el.click(); }")
+                return
+            except Exception:
+                pass
+        self._click(field, "dm_composer", timeout=ROW_CLICK_TIMEOUT_MS)
+
+    def _click_send(self, send_btn: Any) -> None:
+        """Click the DM Send control (`<svg data-e2e='dm-new-send-btn'>` live, `<button>` in fixtures).
+        Enforces `refuse_never_click` first, tries bounded Playwright click, and falls back to a
+        bubbling MouseEvent('click') or Enter when SVG hit-testing times out."""
+        refuse_never_click(*control_labels(send_btn))
+        try:
+            self._click(send_btn, "dm_send", timeout=ROW_CLICK_TIMEOUT_MS)
+            return
+        except NeverClick:
+            raise
+        except (StepFailed, TimeoutError):
+            pass
+
+        evaluate = getattr(send_btn, "evaluate", None)
+        if evaluate is not None:
+            try:
+                evaluate(
+                    "el => el.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}))"
+                )
+                return
+            except Exception:
+                pass
+
+        keyboard = getattr(self.page, "keyboard", None)
+        if keyboard is not None and getattr(keyboard, "press", None) is not None:
+            keyboard.press("Enter")
+            return
+        raise StepFailed("click on the dm_send control did not happen (SVG fallback exhausted)")
 
     def _goto(self, url: str) -> None:
         self.page.goto(url, wait_until="domcontentloaded")
@@ -980,18 +1116,90 @@ class BlDmBrowser:
         self._ensure_page()
         self._attach_network()
         self._goto(MESSAGES_URL)
-        return self._pump(stop_when=lambda: self.frame_row_count() > 0)
+        self._active_folder = "inbox"
+        pumped = self._pump(stop_when=lambda: self.frame_row_count() > 0)
+        self._dismiss_overlays()
+        return pumped
 
-    def read_inbox(self, limit: int = 25) -> list[dict[str, Any]]:
+    def open_message_requests(self) -> bool:
+        """Open TikTok's `Message requests` group (`[class*='DivRequestGroup']`). Returns True if opened."""
+        if not self._inbox_loaded:
+            self.open_inbox()
+        else:
+            self._ensure_page()
+
+        if self._active_folder == "requests":
+            return True
+
+        self._dismiss_overlays()
+        root, ready = self._chat_scope()
+        if not ready:
+            return False
+
+        req = pick(root, "dm_request_group")
+        try:
+            if not req.count():
+                return False
+        except Exception:
+            return False
+
+        target = req.first
+        refuse_never_click(*control_labels(target))
+        clicked = False
+        try:
+            self._click(target, "dm_request_group", timeout=ROW_CLICK_TIMEOUT_MS)
+            clicked = True
+        except NeverClick:
+            raise
+        except (StepFailed, TimeoutError):
+            evaluate = getattr(target, "evaluate", None)
+            if evaluate is not None:
+                try:
+                    evaluate("el => el.click()")
+                    clicked = True
+                except Exception:
+                    clicked = False
+            if not clicked and getattr(target, "dispatch_event", None) is not None:
+                try:
+                    target.dispatch_event("click")
+                    clicked = True
+                except Exception:
+                    clicked = False
+
+        if not clicked:
+            return False
+
+        self._wait(500.0, 1100.0)
+        self._active_folder = "requests"
+        return True
+
+    def read_message_requests(self, limit: int = 25) -> list[dict[str, Any]]:
+        """READ ONLY: open TikTok's `Message requests` folder and read its rows (`folder='requests'`)."""
+        if not self.open_message_requests():
+            return []
+        return self.read_inbox_rows(limit, folder="requests")
+
+    def read_inbox(self, limit: int = 25, *, include_requests: bool = False) -> list[dict[str, Any]]:
         """READ ONLY: the conversation list, newest first, with the unread ones marked.
 
         Uses `open_inbox()` (the exact same frame-by-URL-path + 30 s pumped wait path as `probe()`),
         with no click and no typing — this is how defense mode and `defense-test --inbox` find DMs.
+        When `include_requests=True`, also reads `DivRequestGroup` (`folder='requests'`) if present.
         """
         self.open_inbox()
-        return self.read_inbox_rows(limit)
+        rows = self.read_inbox_rows(limit, folder="inbox")
+        if include_requests:
+            seen_ids = {str(r["conv_id"]) for r in rows if r.get("conv_id")}
+            for req_row in self.read_message_requests(limit):
+                cid = str(req_row.get("conv_id") or "")
+                if cid and cid in seen_ids:
+                    continue
+                if cid:
+                    seen_ids.add(cid)
+                rows.append(req_row)
+        return rows
 
-    def read_inbox_rows(self, limit: int = 25) -> list[dict[str, Any]]:
+    def read_inbox_rows(self, limit: int = 25, *, folder: str = "inbox") -> list[dict[str, Any]]:
         """The rows of the conversation list on the page that is already open (probe calls this
         after its own navigation, so the messages page is not loaded twice)."""
         root, ready = self._chat_scope()
@@ -1009,7 +1217,10 @@ class BlDmBrowser:
         except Exception as exc:
             raise StepFailed(f"the conversation list did not read ({type(exc).__name__})") from exc
         if not count:
-            self._inbox_cache = []
+            if folder == "requests":
+                self._requests_cache = []
+            else:
+                self._inbox_cache = []
             self._inbox_loaded = True
             return []
 
@@ -1028,9 +1239,13 @@ class BlDmBrowser:
                     "handle": _handle_from_text(raw),
                     "preview": _element_text(row, "dm_conv_preview")[:120],
                     "unread": bool(_row_unread(row)),
+                    "folder": folder,
                 }
             )
-        self._inbox_cache = items
+        if folder == "requests":
+            self._requests_cache = items
+        else:
+            self._inbox_cache = items
         self._inbox_loaded = True
         return items
 
@@ -1153,6 +1368,8 @@ class BlDmBrowser:
         if "more-action" in e2e:
             raise NeverClick(f"refusing to click {e2e!r}: row menu is never clicked")
 
+        self._dismiss_overlays()
+
         try:
             if getattr(row, "scroll_into_view_if_needed", None) is not None:
                 row.scroll_into_view_if_needed(timeout=ROW_CLICK_TIMEOUT_MS)
@@ -1193,6 +1410,15 @@ class BlDmBrowser:
                 raise AttributeError("dispatch_event unsupported")
             row.dispatch_event("click")
 
+        def _rung_js_click() -> None:
+            if nick_first is not None and getattr(nick_first, "evaluate", None) is not None:
+                nick_first.evaluate("el => el.click()")
+                return
+            if getattr(row, "evaluate", None) is not None:
+                row.evaluate("el => el.click()")
+                return
+            raise AttributeError("evaluate unsupported")
+
         def _rung_keyboard_enter() -> None:
             if getattr(row, "focus", None) is not None:
                 row.focus(timeout=ROW_CLICK_TIMEOUT_MS)
@@ -1207,8 +1433,12 @@ class BlDmBrowser:
         rungs: list[tuple[str, Any]] = [
             ("nickname_click" if nick_first is not None else "row_click", _rung_primary_click),
             ("dispatch_click", _rung_dispatch_click),
-            ("keyboard_enter", _rung_keyboard_enter),
         ]
+        if (nick_first is not None and getattr(nick_first, "evaluate", None) is not None) or (
+            getattr(row, "evaluate", None) is not None
+        ):
+            rungs.append(("js_click", _rung_js_click))
+        rungs.append(("keyboard_enter", _rung_keyboard_enter))
 
         attempts: list[str] = []
         for rung_name, action in rungs:
@@ -1259,43 +1489,79 @@ class BlDmBrowser:
         except Exception:
             return False
 
-    def read_conversation(self, conv_id: str, *, allow_unread: bool = False) -> ThreadState:
-        """Click ONE conversation row by `data-conv-id`, read its messages (side, text, time,
-        has_image) and peer handle from the opened chat header/profile link, then go back.
+    def _find_conv_row_in_scope(self, root: Any, conv_id: str) -> tuple[Any | None, str]:
+        rows = pick(root, "dm_conv_row")
+        try:
+            count = rows.count()
+        except Exception as exc:
+            return None, f"unreadable:{type(exc).__name__}"
+        for i in range(count):
+            candidate = rows.nth(i)
+            if _conv_id(candidate) == conv_id:
+                return candidate, ""
+        return None, ""
 
-        Opening a chat marks it read on the account: by default (`allow_unread=False`) this REFUSES
-        any row carrying an unread badge without clicking it. Never types in the composer, never sends.
-        """
+    def _open_conversation_by_id(
+        self,
+        conv_id: str,
+        *,
+        allow_unread: bool = False,
+        folder: str = "auto",
+    ) -> ThreadState:
+        """Locate `conv_id` (in inbox and/or Message requests), click it open, and read its bubbles,
+        leaving the chatbox open so callers may either go back (`read_conversation`) or type a reply
+        (`reply_conversation`)."""
         conv_id = str(conv_id or "").strip()
         if not conv_id:
             raise ValueError("conv_id is required")
+        if folder not in ("auto", "inbox", "requests"):
+            raise ValueError(f"Unknown folder {folder!r}; expected 'auto', 'inbox', or 'requests'")
 
         if not self._inbox_loaded:
             self.open_inbox()
         else:
             self._ensure_page()
 
+        if folder == "requests" and self._active_folder != "requests":
+            self.open_message_requests()
+        elif folder == "inbox" and self._active_folder != "inbox":
+            self.open_inbox()
+
         root, ready = self._chat_scope()
         if not ready:
-            return ThreadState(handle="", conv_id=conv_id, exists=None, detail="frame_loading")
+            return ThreadState(handle="", conv_id=conv_id, exists=None, detail="frame_loading",
+                               folder=self._active_folder)
 
-        rows = pick(root, "dm_conv_row")
-        try:
-            count = rows.count()
-        except Exception as exc:
-            return ThreadState(handle="", conv_id=conv_id, exists=None,
-                               detail=f"unreadable:{type(exc).__name__}")
+        initial_folder = self._active_folder
+        target_row, err = self._find_conv_row_in_scope(root, conv_id)
+        if err:
+            return ThreadState(handle="", conv_id=conv_id, exists=None, detail=err,
+                               folder=self._active_folder)
 
-        target_row = None
-        for i in range(count):
-            candidate = rows.nth(i)
-            if _conv_id(candidate) == conv_id:
-                target_row = candidate
-                break
+        if target_row is None and folder == "auto":
+            if initial_folder != "requests" and self.open_message_requests():
+                root, ready = self._chat_scope()
+                if not ready:
+                    return ThreadState(handle="", conv_id=conv_id, exists=None,
+                                       detail="frame_loading", folder=self._active_folder)
+                target_row, err = self._find_conv_row_in_scope(root, conv_id)
+                if err:
+                    return ThreadState(handle="", conv_id=conv_id, exists=None, detail=err,
+                                       folder=self._active_folder)
+            elif initial_folder != "inbox":
+                self.open_inbox()
+                root, ready = self._chat_scope()
+                if not ready:
+                    return ThreadState(handle="", conv_id=conv_id, exists=None,
+                                       detail="frame_loading", folder=self._active_folder)
+                target_row, err = self._find_conv_row_in_scope(root, conv_id)
+                if err:
+                    return ThreadState(handle="", conv_id=conv_id, exists=None, detail=err,
+                                       folder=self._active_folder)
 
         if target_row is None:
             return ThreadState(handle="", conv_id=conv_id, exists=False,
-                               detail=f"conv_not_found:{conv_id}")
+                               detail=f"conv_not_found:{conv_id}", folder=self._active_folder)
 
         if _row_unread(target_row) and not allow_unread:
             raise DmRefused(
@@ -1304,45 +1570,31 @@ class BlDmBrowser:
                 "(refused by default; pass --allow-unread only when intended)",
             )
 
+        found_folder = self._active_folder
         display_name = _element_text(target_row, "dm_conv_nickname")[:80]
         click_rung = self._click_conv_row(target_row, conv_id, display_name=display_name)
         self._wait(300.0, 700.0)
 
-        went_back = False
-        peer_handle = ""
-        header_name = ""
-        chatbox_census: dict[str, int] = {}
-        messages: list[DmMessage] = []
-        detail = ""
-        exists: bool | None = False
-
-        try:
-            root, ready = self._chat_scope(wait=False)
-            if not ready:
-                return ThreadState(handle="", conv_id=conv_id, display_name=display_name,
-                                   exists=None, detail="frame_loading", click_rung=click_rung)
-            chatbox = pick(root, "dm_chatbox")
-            scope = chatbox.first if chatbox.count() else root
-            chatbox_census = self._census_of(scope)
-            peer_handle = _extract_peer_handle(scope, root)
-            header_name = _element_text(scope, "dm_header_nickname")[:80]
-            messages, read_err = _read_bubbles(scope)
-            if read_err:
-                exists = None
-                detail = read_err
-            elif messages:
-                exists = True
-            else:
-                exists = False
-                detail = "no messages in the thread"
-        finally:
-            try:
-                back_root, _ = self._chat_scope(wait=False)
-                went_back = self._go_back_to_inbox(back_root)
-            except NeverClick:
-                raise
-            except Exception:
-                went_back = False
+        root, ready = self._chat_scope(wait=False)
+        if not ready:
+            return ThreadState(handle="", conv_id=conv_id, display_name=display_name,
+                               exists=None, detail="frame_loading", click_rung=click_rung,
+                               folder=found_folder)
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+        chatbox_census = self._census_of(scope)
+        peer_handle = _extract_peer_handle(scope, root, self_handle=self.self_handle)
+        header_name = _element_text(scope, "dm_header_nickname")[:80]
+        messages, read_err = _read_bubbles(scope, self_handle=self.self_handle)
+        if read_err:
+            exists: bool | None = None
+            detail = read_err
+        elif messages:
+            exists = True
+            detail = ""
+        else:
+            exists = False
+            detail = "no messages in the thread"
 
         return ThreadState(
             handle=peer_handle,
@@ -1351,10 +1603,39 @@ class BlDmBrowser:
             exists=exists,
             messages=messages,
             detail=detail,
-            went_back=went_back,
+            went_back=False,
             chatbox_census=chatbox_census,
             click_rung=click_rung,
+            folder=found_folder,
         )
+
+    def read_conversation(
+        self,
+        conv_id: str,
+        *,
+        allow_unread: bool = False,
+        folder: str = "auto",
+    ) -> ThreadState:
+        """Click ONE conversation row by `data-conv-id` (searching main inbox and, when
+        `folder in ('auto', 'requests')`, TikTok's Message requests), read its messages and peer
+        handle, then go back.
+
+        Opening a chat marks it read on the account: by default (`allow_unread=False`) this REFUSES
+        any row carrying an unread badge without clicking it. Never types in the composer, never sends.
+        """
+        state = self._open_conversation_by_id(conv_id, allow_unread=allow_unread, folder=folder)
+        if not state.click_rung:
+            return state
+        went_back = False
+        try:
+            back_root, _ = self._chat_scope(wait=False)
+            went_back = self._go_back_to_inbox(back_root)
+        except NeverClick:
+            raise
+        except Exception:
+            went_back = False
+        state.went_back = went_back
+        return state
 
     def read_thread(self, handle: str) -> ThreadState:
         """READ ONLY: the bubbles of one conversation, as DOM text.
@@ -1378,12 +1659,12 @@ class BlDmBrowser:
             # the driver believe the one-shot message request is still unspent.
             return ThreadState(handle=handle, exists=None, detail="frame_loading")
 
-        messages, read_err = _read_bubbles(root)
+        messages, read_err = _read_bubbles(root, self_handle=self.self_handle)
         if read_err:
             return ThreadState(handle=handle, exists=None, detail=read_err)
         if not messages:
             return ThreadState(handle=handle, exists=False, detail="no messages in the thread")
-        peer_handle = handle or _extract_peer_handle(root, root)
+        peer_handle = handle or _extract_peer_handle(root, root, self_handle=self.self_handle)
         return ThreadState(handle=peer_handle, exists=True, messages=messages, detail="")
 
     # ── pacing ────────────────────────────────────────────────────────────────────────────────
@@ -1442,12 +1723,54 @@ class BlDmBrowser:
         return True, "", 0.0
 
     # ── the send ──────────────────────────────────────────────────────────────────────────────
-    def send_dm(self, handle: str, text: str | Sequence[str]) -> dict[str, Any]:
+    def _type_and_send_parts(self, root: Any, parts: list[str]) -> int:
+        """Type each <=300-char part into DraftJS `dm_composer` and click `dm_send`, pausing 3-8 s."""
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+        box = pick(scope, "dm_composer")
+        if not box.count():
+            box = pick(root, "dm_composer")
+        if not box.count():
+            raise DmRefused("blocked", "no message box in the thread")
+
+        sent_parts = 0
+        for i, part in enumerate(parts):
+            if i:
+                self.page.wait_for_timeout(
+                    int(self.rng.uniform(PART_GAP_MIN_S, PART_GAP_MAX_S) * 1000 * self.pace)
+                )
+            field = box.last
+            self._focus_composer(field)
+            for n, line in enumerate(part.split("\n")):
+                if n:
+                    self.page.keyboard.press("Shift+Enter")     # a bare Enter would send half a message
+                if line:
+                    # one insert per line: per-key typing drops Thai marks in TikTok's composers
+                    # (comment replier live11, 2026-12-17: spaces and 'inbox' lost)
+                    self.page.keyboard.insert_text(line)
+            send = pick(scope, "dm_send")
+            if not send.count():
+                send = pick(root, "dm_send")
+            if not send.count():
+                raise DmRefused("blocked", "no send control in the thread")
+            self._click_send(send.last)
+            sent_parts = i + 1
+            self._wait(1600.0, 3200.0)
+        return sent_parts
+
+    def send_dm(
+        self,
+        handle: str,
+        text: str | Sequence[str],
+        *,
+        allow_existing: bool = False,
+    ) -> dict[str, Any]:
         """Send one DM (a str is split per the CEO's <=300-char rule; a sequence is sent as given).
 
         Dry run: reads the thread, returns the plan, types nothing. Live: refuses when the thread
-        already holds a message or DMs are closed (DmRefused, always BEFORE the first keystroke),
-        otherwise types each part and sends it, pausing 3-8 s between parts.
+        already holds a message (unless `allow_existing=True` for defense replies, which still refuses
+        when the last message is already ours) or DMs are closed (DmRefused, always BEFORE the first
+        keystroke), otherwise types each part and sends it, pausing 3-8 s between parts.
         """
         if not self.dry_run:
             ok, refusal = check_live_gate(self.state_dir, self.env)
@@ -1462,7 +1785,10 @@ class BlDmBrowser:
         if state.exists is None:
             raise DmRefused("unreadable", state.detail or "the thread could not be read")
         if state.exists and state.messages:
-            raise DmRefused("thread_exists", "the thread already holds a message")
+            if not allow_existing:
+                raise DmRefused("thread_exists", "the thread already holds a message")
+            if state.messages[-1].direction == "out":
+                raise DmRefused("already_replied", "last message in thread is already ours")
 
         result: dict[str, Any] = {
             "handle": handle.lstrip("@"),
@@ -1475,31 +1801,78 @@ class BlDmBrowser:
             return result
 
         root, _ready = self._chat_scope()
-        box = pick(root, "dm_composer")
-        if not box.count():
-            raise DmRefused("blocked", "no message box in the thread")
-        for i, part in enumerate(parts):
-            if i:
-                self.page.wait_for_timeout(
-                    int(self.rng.uniform(PART_GAP_MIN_S, PART_GAP_MAX_S) * 1000 * self.pace)
-                )
-            field = box.last
-            self._click(field, "dm_composer")
-            for n, line in enumerate(part.split("\n")):
-                if n:
-                    self.page.keyboard.press("Shift+Enter")     # a bare Enter would send half a message
-                if line:
-                    # one insert per line: per-key typing drops Thai marks in TikTok's composers
-                    # (comment replier live11, 2026-12-17: spaces and 'inbox' lost)
-                    self.page.keyboard.insert_text(line)
-            send = pick(root, "dm_send")
-            if not send.count():
-                raise DmRefused("blocked", "no send control in the thread")
-            self._click(send.last, "dm_send")
-            result["sent_parts"] = i + 1
-            self._wait(1600.0, 3200.0)
+        result["sent_parts"] = self._type_and_send_parts(root, parts)
         result["status"] = "sent"
         return result
+
+    def reply_conversation(
+        self,
+        conv_id: str,
+        text: str | Sequence[str],
+        *,
+        folder: str = "auto",
+    ) -> dict[str, Any]:
+        """Reply to an existing Inbox or Message Requests thread by `data-conv-id`.
+
+        Enforces `check_live_gate` BEFORE opening any row when live (so a blocked run never marks an
+        unread DM as read), refuses with `DmRefused('already_replied')` if the last message in the
+        thread is already `direction == 'out'`, types each `<=300`-char part into `dm_composer`, and
+        clicks `dm_send`.
+        """
+        conv_id = str(conv_id or "").strip()
+        if not conv_id:
+            raise ValueError("conv_id is required")
+
+        if not self.dry_run:
+            ok, refusal = check_live_gate(self.state_dir, self.env)
+            if not ok:
+                raise LiveGateBlocked(refusal)
+
+        parts = split_message(text) if isinstance(text, str) else [str(p) for p in text if str(p).strip()]
+        if not parts:
+            raise ValueError("nothing to send: the message is empty")
+
+        state = self._open_conversation_by_id(
+            conv_id,
+            allow_unread=(not self.dry_run),
+            folder=folder,
+        )
+        try:
+            if state.exists is None:
+                raise DmRefused("unreadable", state.detail or "the thread could not be read")
+            if not state.exists and state.detail.startswith("conv_not_found"):
+                raise DmRefused("conv_not_found", state.detail)
+            if state.messages and state.messages[-1].direction == "out":
+                raise DmRefused("already_replied", "last message in thread is already ours")
+
+            if self.dry_run:
+                return {
+                    "conv_id": conv_id,
+                    "handle": state.handle,
+                    "dry_run": True,
+                    "parts": parts,
+                    "sent_parts": 0,
+                    "status": "dry_run",
+                }
+
+            root, _ready = self._chat_scope(wait=False)
+            sent_parts = self._type_and_send_parts(root, parts)
+            return {
+                "conv_id": conv_id,
+                "handle": state.handle,
+                "parts": parts,
+                "sent_parts": sent_parts,
+                "status": "sent",
+            }
+        finally:
+            if state.click_rung:
+                try:
+                    back_root, _ = self._chat_scope(wait=False)
+                    self._go_back_to_inbox(back_root)
+                except NeverClick:
+                    raise
+                except Exception:
+                    pass
 
     # ── the no-send probe (the CTO's one command) ─────────────────────────────────────────────
     def probe(
@@ -1508,6 +1881,7 @@ class BlDmBrowser:
         *,
         conv_id: str | None = None,
         allow_unread: bool = False,
+        include_requests: bool = False,
     ) -> dict[str, Any]:
         """One command, reads everything, types nothing: what the inbox holds, optionally one opened
         conversation (by `conv_id` or `target` handle), and a per-frame census of data-e2e values.
@@ -1559,10 +1933,14 @@ class BlDmBrowser:
         out["network"] = self.network.to_dict()
 
         try:
-            inbox = self.read_inbox_rows()
+            inbox = self.read_inbox_rows(folder="inbox")
             out["inbox_count"] = len(inbox)
             out["inbox"] = inbox
             out["unread_count"] = sum(1 for i in inbox if i.get("unread"))
+            if include_requests:
+                requests_rows = self.read_message_requests()
+                out["requests_count"] = len(requests_rows)
+                out["message_requests"] = requests_rows
         except (SignedOut, VerificationWall) as exc:
             out["error"] = f"{type(exc).__name__}: {exc}"
             return out
@@ -1673,8 +2051,13 @@ _SELF_MARKER_RE = re.compile(
 )
 
 
-def _bubble_direction(row: Any) -> str:
-    """'out' (self) or 'in' (peer) for a single message bubble."""
+def _bubble_direction(row: Any, self_handle: str = "black_liquidity") -> str:
+    """'out' (self) or 'in' (peer) for a single message bubble.
+
+    Checks `data-side` / `data-sender` / `data-is-self` / `_SELF_MARKER_RE` first (synthetic fixtures
+    and legacy markup), then inspects `<a href='/@<sender_handle>'>` inside `[data-e2e='chat-avatar']`
+    (or `a[href*='/@']`), which is how live TikTok `[data-e2e='dm-new-chat-item']` identifies sender.
+    """
     try:
         side = str(row.get_attribute("data-side") or row.get_attribute("data-sender") or "").strip().lower()
         if side in ("self", "out", "right", "me", "own"):
@@ -1692,6 +2075,29 @@ def _bubble_direction(row: Any) -> str:
             return "out"
     except Exception:
         pass
+
+    norm_self = (self_handle or "black_liquidity").strip().lstrip("@").casefold()
+    for sel in (
+        "[data-e2e='chat-avatar'] a[href*='/@'], a[href*='/@']",
+        "[data-e2e='chat-avatar'] a[href*='/@']",
+        "a[href*='/@']",
+    ):
+        # Prefer the dedicated avatar link first when multiple links exist (e.g. a shared video card).
+        if "," in sel:
+            continue
+        try:
+            links = row.locator(sel)
+            count = links.count()
+        except Exception:
+            continue
+        for i in range(count):
+            try:
+                href = str(links.nth(i).get_attribute("href") or "")
+            except Exception:
+                continue
+            handle = _handle_from_text(href)
+            if handle:
+                return "out" if handle.casefold() == norm_self else "in"
     return "in"
 
 
@@ -1728,10 +2134,10 @@ def _has_non_avatar_image(row: Any) -> bool:
 
 def _media_kind(row: Any) -> str:
     """'image' / 'video' / 'sticker' when the bubble holds one, else ''. Never describes the picture."""
-    if _has_non_avatar_image(row):
-        return "image"
     for selector in _MEDIA_SEL:
         if selector == "img[src]":
+            if _has_non_avatar_image(row):
+                return "image"
             continue
         try:
             if not row.locator(selector).count():
@@ -1770,13 +2176,35 @@ def _bubble_time(row: Any) -> str:
     return ""
 
 
-def _bubble_text(row: Any, ts: str = "") -> str:
-    """The bubble's own text, DOM only. Prefers the dedicated text child over raw inner_text."""
-    dedicated = _element_text(row, "dm_bubble_text")
+_UNSUPPORTED_BUBBLE_RE = re.compile(
+    r"\[?\s*This message type isn['\u2019]t supported\.[^\]]*\]?",
+    re.IGNORECASE,
+)
+
+
+def _bubble_text(row: Any, ts: str = "", *, media: str = "") -> str:
+    """The bubble's own text, DOM only. Prefers the dedicated text child over raw inner_text.
+
+    When `media` is non-empty (e.g. `dm-new-shared-video` or `dm-new-image-card`), never fall back
+    to generic `<p>` or `row.inner_text()`, which on live TikTok reads the shared video's creator
+    name/caption rather than typed chat text.
+    """
+    if media:
+        try:
+            msg_loc = row.locator("[data-e2e='dm-new-message-text']")
+            if msg_loc.count():
+                for text in msg_loc.all_inner_texts():
+                    cleaned = _UNSUPPORTED_BUBBLE_RE.sub("", " ".join(str(text or "").split())).strip()
+                    if cleaned:
+                        return cleaned
+        except Exception:
+            pass
+        return ""
+    dedicated = _UNSUPPORTED_BUBBLE_RE.sub("", _element_text(row, "dm_bubble_text")).strip()
     if dedicated:
         return dedicated
     try:
-        raw = " ".join(str(row.inner_text() or "").split())
+        raw = _UNSUPPORTED_BUBBLE_RE.sub("", " ".join(str(row.inner_text() or "").split())).strip()
     except Exception:
         return ""
     if ts and raw == ts:
@@ -1784,15 +2212,16 @@ def _bubble_text(row: Any, ts: str = "") -> str:
     return raw
 
 
-def _extract_peer_handle(scope: Any, fallback_scope: Any) -> str:
+def _extract_peer_handle(scope: Any, fallback_scope: Any, *, self_handle: str = "black_liquidity") -> str:
     """Read the peer's @handle from the opened chat header / profile link. '' when absent."""
+    norm_self = (self_handle or "black_liquidity").strip().lstrip("@").casefold()
     for target in (scope, fallback_scope):
         try:
             links = pick(target, "dm_header_profile_link")
             for i in range(links.count()):
                 href = str(links.nth(i).get_attribute("href") or "")
                 found = _handle_from_text(href)
-                if found:
+                if found and found.casefold() != norm_self:
                     return found
         except Exception:
             pass
@@ -1800,14 +2229,14 @@ def _extract_peer_handle(scope: Any, fallback_scope: Any) -> str:
             uid_text = _element_text(target, "dm_header_unique_id")
             if uid_text:
                 cleaned = uid_text.lstrip("@").strip()
-                if re.fullmatch(r"[A-Za-z0-9._]{2,30}", cleaned):
+                if re.fullmatch(r"[A-Za-z0-9._]{2,30}", cleaned) and cleaned.casefold() != norm_self:
                     return cleaned
         except Exception:
             pass
         try:
             header_text = _element_text(target, "dm_header")
             found = _handle_from_text(header_text)
-            if found:
+            if found and found.casefold() != norm_self:
                 return found
         except Exception:
             pass
@@ -1816,14 +2245,14 @@ def _extract_peer_handle(scope: Any, fallback_scope: Any) -> str:
         for i in range(links.count()):
             href = str(links.nth(i).get_attribute("href") or "")
             found = _handle_from_text(href)
-            if found:
+            if found and found.casefold() != norm_self:
                 return found
     except Exception:
         pass
     return ""
 
 
-def _read_bubbles(scope: Any) -> tuple[list[DmMessage], str]:
+def _read_bubbles(scope: Any, *, self_handle: str = "black_liquidity") -> tuple[list[DmMessage], str]:
     """Read every message bubble in `scope` as DOM text. Returns (messages, error_detail)."""
     try:
         bubbles = pick(scope, "dm_bubble")
@@ -1836,10 +2265,10 @@ def _read_bubbles(scope: Any) -> tuple[list[DmMessage], str]:
     messages: list[DmMessage] = []
     for i in range(count):
         row = bubbles.nth(i)
-        direction = _bubble_direction(row)
+        direction = _bubble_direction(row, self_handle=self_handle)
         ts = _bubble_time(row)
         media = _media_kind(row)
-        text = _bubble_text(row, ts)
+        text = _bubble_text(row, ts, media=media)
         messages.append(
             DmMessage(
                 direction=direction,
