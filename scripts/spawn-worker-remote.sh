@@ -337,10 +337,10 @@ run_sparse_step() {
     [ -n "$sp_py" ] && [ -x "$sp_py" ] || continue
     if command -v timeout >/dev/null 2>&1; then
       SPARSE_OUT=$(cd "$AGENTS_ROOT" && timeout 120 "$sp_py" -m tools.worktree apply-sparse \
-        --repo "$REPO_PATH" --wt "$WT" --start-point "origin/$BASE" --role "$ROLE")
+        --repo "$REPO_PATH" --wt "$WT" --start-point "$START" --role "$ROLE")
     else
       SPARSE_OUT=$(cd "$AGENTS_ROOT" && "$sp_py" -m tools.worktree apply-sparse \
-        --repo "$REPO_PATH" --wt "$WT" --start-point "origin/$BASE" --role "$ROLE")
+        --repo "$REPO_PATH" --wt "$WT" --start-point "$START" --role "$ROLE")
     fi
     case "$SPARSE_OUT" in
       *SPARSE_APPLIED*) echo "spawn-worker-remote.sh: $SPARSE_OUT"; return 0 ;;
@@ -349,11 +349,18 @@ run_sparse_step() {
   return 1
 }
 
+# A re-spawn continues the task's own pushed branch (CTO 17 Dec: re-delegating task-8e071ee4 and
+# task-b6a79000 to AGY rebuilt both from origin/main and dropped their work).
+START="origin/$BASE"
+if git -C "$REPO_PATH" rev-parse --verify -q "origin/$BRANCH^{commit}" >/dev/null 2>&1; then
+  START="origin/$BRANCH"
+  echo "spawn-worker-remote.sh: continuing $START"
+fi
 WT_ADDED=0
 if [ "$SPARSE" -eq 1 ]; then
-  git -C "$REPO_PATH" worktree add --no-checkout -b "$BRANCH" "$WT" "origin/$BASE" && WT_ADDED=1
+  git -C "$REPO_PATH" worktree add --no-checkout -b "$BRANCH" "$WT" "$START" && WT_ADDED=1
 else
-  git -C "$REPO_PATH" worktree add -b "$BRANCH" "$WT" "origin/$BASE" && WT_ADDED=1
+  git -C "$REPO_PATH" worktree add -b "$BRANCH" "$WT" "$START" && WT_ADDED=1
 fi
 if [ "$WT_ADDED" -ne 1 ]; then
   echo "spawn-worker-remote.sh: git worktree add failed ($WT on $BRANCH from origin/$BASE)" >&2
