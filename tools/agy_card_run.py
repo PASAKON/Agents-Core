@@ -483,6 +483,8 @@ def extract_letter_extras(letter: dict[str, Any], shown_body: str = "") -> str:
             # For an ask-back letter, `question` is the CEO's question; for a Q- card, `body` already holds it
             if letter.get("kind") == "ask_back" or " asks on " in shown_body:
                 notes.append(("question", str(letter.get("id") or "?"), letter["question"]))
+        if isinstance(letter.get("comment"), str) and letter["comment"].strip():
+            notes.append(("note", str(letter.get("card_id") or letter.get("id") or "?"), letter["comment"]))
         if isinstance(letter.get("cancel_reason"), str) and letter["cancel_reason"].strip():
             notes.append(("cancel reason", str(letter.get("id") or letter.get("card_id") or "?"), letter["cancel_reason"]))
 
@@ -494,6 +496,13 @@ def extract_letter_extras(letter: dict[str, Any], shown_body: str = "") -> str:
             lines.extend(f"    > {ln}" for ln in clean.splitlines())
             if len(text) > NOTE_MAX:
                 lines.append(f"    > ...[cut at {NOTE_MAX} of {len(text)} chars]")
+
+    if is_run_inbox:
+        img_paths = ask_run.ensure_record_comment_images(letter, best_effort=True)
+        if img_paths:
+            img_line = ask_run.format_attached_images_line(img_paths)
+            if img_line and img_line not in shown_body:
+                lines.append(f"    {img_line}")
 
     tail = letter.get("tail") or letter.get("output_tail")
     if isinstance(tail, str) and tail.strip() and tail.strip() not in shown_body:
@@ -518,8 +527,9 @@ def format_wake_prompt(box: str, letters: list[dict[str, Any]]) -> str:
             s_box = f"{frm_role}-{frm_sid}"
             if s_box not in peer_senders:
                 peer_senders.append(s_box)
+        tag_prefix = "[RUN-INBOX CARD RESULT] " if frm_role == "run-inbox" else ""
         head = " ".join(
-            f"[{lt.get('id', '?')}] {str(lt.get('kind') or 'message').upper()} from "
+            f"{tag_prefix}[{lt.get('id', '?')}] {str(lt.get('kind') or 'message').upper()} from "
             f"{frm.get('role', '?')} {frm.get('session_id', '?')} · {lt.get('sent_at', '')}".split()
         )
         body = str(lt.get("body") or "")
@@ -940,6 +950,8 @@ def record_to_letter(card_id: str, rec: dict[str, Any], box: str, *, inbox_root:
             except (OSError, ValueError):
                 continue
 
+    local_imgs = ask_run.ensure_record_comment_images(rec, best_effort=True)
+    comment_imgs = ask_run.extract_comment_image_items(rec)
     status = str(rec.get("status") or "done")
     cancel_reason = rec.get("cancel_reason").strip() if isinstance(rec.get("cancel_reason"), str) else ""
     if card_id.startswith("Q-"):
@@ -969,6 +981,12 @@ def record_to_letter(card_id: str, rec: dict[str, Any], box: str, *, inbox_root:
         reason_bit = f" — reason: \"{cancel_reason[:120]}\"" if status == "cancelled" and cancel_reason else ""
         body = f"{card_id} {status}{code_str}{reason_bit}: {rec.get('why') or rec.get('command') or ''}".strip()
         extra = {"kind": "result", "status": status, "exit_code": exit_code, "tail": tail}
+        if isinstance(rec.get("comment"), str) and rec["comment"].strip():
+            extra["comment"] = rec["comment"].strip()
+    if comment_imgs:
+        extra["comment_images"] = comment_imgs
+    if local_imgs:
+        extra["local_comment_images"] = local_imgs
     if cancel_reason:
         extra["cancel_reason"] = cancel_reason
     if status == "cancelled":

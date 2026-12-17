@@ -58,6 +58,7 @@ state/locks/*.project
 # scripts/hook-inbox.py. Letters are in-flight runtime state, never content.
 state/inbox/
 state/card-fallback/
+state/card-attachments/
 state/backups/
 state/skill-curator-backups/
 # Decision ledger (lib/decision_ledger.py, tools/decide.py) — append-only

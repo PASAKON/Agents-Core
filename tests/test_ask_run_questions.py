@@ -719,7 +719,7 @@ def test_tail_has_nothing_to_stream_for_a_question(hub, capsys):
 # ------------------------------------------------- no answer verb, no answer path
 def test_the_cli_has_no_answer_verb(hub):
     verbs = set(ask_run._parser()._subparsers._group_actions[0].choices)
-    assert verbs == {"create", "ask", "payout", "slip", "wait", "list", "cancel", "tail"}
+    assert verbs == {"create", "ask", "payout", "slip", "comment-images", "wait", "list", "cancel", "tail"}
     with pytest.raises(SystemExit) as exc:
         ask_run.main(["answer", QID, "--choice", "0"])
     assert exc.value.code == 2
@@ -740,7 +740,7 @@ def test_no_source_builds_an_answer_url():
              and getattr(n.func, "id", getattr(n.func, "attr", None)) == "_question_path"]
     assert calls, "no call site found: the scan would be vacuous"
     suffixes = {ast.unparse(c.args[1]) if len(c.args) > 1 else "(none)" for c in calls}
-    assert suffixes <= {"'/cancel'", "'/slip'", "(none)"} and "'/cancel'" in suffixes, suffixes
+    assert suffixes <= {"'/cancel'", "'/slip'", "f'/comment-images/{index}'", "(none)"} and "'/cancel'" in suffixes, suffixes
     assert not [c for c in calls if c.keywords], "suffix passed by keyword: the scan above would miss it"
 
 
