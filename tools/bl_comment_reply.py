@@ -847,7 +847,7 @@ class Written:
 # crowd and that every combination passes public_text_problems.
 _OPEN = ("ยินดีครับ", "ได้เลยครับ", "ขอบคุณที่สนใจครับ", "ครับผม", "สนใจเรื่องนี้ใช่ไหมครับ", "สวัสดีครับ",
          "ขอบคุณที่ติดตามครับ", "รับทราบครับ", "ยินดีให้ข้อมูลครับ", "เรียบร้อยครับ", "ขอบคุณที่ทักมาครับ", "")
-_END = ("🙏", "😊", "✅", "", "", "")
+_END = ("🙏", "😊", "", "", "", "")
 _BODY_BY_INTENT: dict[str, tuple[str, ...]] = {
     "rebate": (
         "ทัก inbox มาแจ้งโบรกเกอร์ที่เทรดอยู่ได้เลยนะครับ",
@@ -1359,9 +1359,10 @@ def propose(
     clip: Clip | None,
     clip_title: str,
     rng: random.Random | None = None,
+    extra_avoid: list[str] | None = None,
 ) -> list[Proposal]:
     fallback = TemplateWriter(rng)
-    live_texts = [r.text for d in decisions for r in d.comment.replies if r.is_ours]
+    live_texts = list(extra_avoid or []) + [r.text for d in decisions for r in d.comment.replies if r.is_ours]
     out: list[Proposal] = []
     block = inbox_block_for(clip, blocks)
     for d in decisions:
@@ -4407,6 +4408,7 @@ def main(argv: list[str] | None = None) -> int:
             clip_runs: list[tuple[str, str, str, list[Proposal]]] = []
             pre_sent_by_clip: dict[str, set[str]] = {}
             expanded_by_clip: dict[str, list[Comment]] = {}
+            run_proposed_texts: list[str] = []
             for item_id, desc, group in groups:
                 g_clip = match_clip(desc, reg) if desc else None
                 g_clip = g_clip or clip
@@ -4424,7 +4426,8 @@ def main(argv: list[str] | None = None) -> int:
                 decisions = [classify(c, reg=reg, clip=g_clip, ledger=ledger, account=args.account, context=context,
                                       approved=approved, live=live) for c in expanded_group]
                 g_props = propose(decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
-                                  clip=g_clip, clip_title=g_title)
+                                  clip=g_clip, clip_title=g_title, extra_avoid=run_proposed_texts)
+                run_proposed_texts.extend(pr.reply for pr in g_props if pr.reply)
                 # Answer keyword comments FIRST, then Gemini Gob & G Voice non-keyword comments (CEO 2026-12-17).
                 ordered_live_props = sorted(g_props, key=lambda pr: 0 if pr.category == "keyword" else 1)
                 props += g_props

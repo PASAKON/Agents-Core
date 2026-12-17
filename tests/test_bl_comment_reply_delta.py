@@ -25,6 +25,13 @@ def reg() -> m.Registry:
 
 
 def test_extract_comments_parses_item_comment_count_and_reply_to_reply_id() -> None:
+    assert "✅" not in m._END
+    tw = m.TemplateWriter()
+    c = m.Comment("ckw", "u", "คืนสเปรด")
+    for _ in range(50):
+        txt = tw.write("keyword", c, intent="rebate").text
+        assert "✅" not in txt and "🚨" not in txt and "👉" not in txt and "💰" not in txt
+
     raw = [
         {
             "commentId": "c100",
