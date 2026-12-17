@@ -125,7 +125,7 @@ Use `#/reports/traders-trades` (`ธุรกรรมของเทรดเ�
 
 - **NEVER click or visit write/payout endpoints:**
   - `#/payments/request-payments` (`ร้องขอการชำระเงิน`) or E-Wallet transfer controls.
-  - `#/auto-rebate/addV2` (`เพิ่มแผน`), `#/auto-rebate/editV2` (`แก้ไขแผน`), `#/auto-rebate/move-traders` (`ย้ายนักเทรดไปยังแผนรีเบตอัตโนมัติอื่น`), `#/auto-rebate/campaigns` (`เชื่อมต่อแคมเปญ`), unless the CEO has explicitly confirmed each account and target plan on a Run Inbox question card (`Q-…`).
+  - `#/auto-rebate/addV2` (`เพิ่มแผน`), `#/auto-rebate/editV2` (`แก้ไขแผน`), `#/auto-rebate/move-traders` (`ย้ายนักเทรดไปยังแผนรีเบตอัตโนมัติอื่น`), `#/auto-rebate/campaigns` (`เชื่อมต่อแคมเปญ`), unless the CEO has explicitly confirmed each account or campaign/plan on a Run Inbox question card (`Q-…`). Per-channel campaign & auto-rebate creation belongs to COO (`COO_Procedure_PartnerCampaigns`), and official per-channel links & `CodeXM` codes live in `CXO_Knowledge_ChannelPartnerLinks`.
   - `#/v2/campaign-rebate`, `#/campaign-rebate/assign-campaign-handlers`, `#/v2/campaign-rebate/history`.
   - Account profile, password, 2FA, or language settings.
 - **NEVER commit or print client PII / account numbers** into git branches, `REPORT.md`, skills, or chat logs. Store raw lookup output only in `/home/sompong/private/` (`mode 0600`) or gitignored `state/logs/` (`mode 0600`).
