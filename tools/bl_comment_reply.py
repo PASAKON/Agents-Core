@@ -48,7 +48,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.parse import urlsplit
@@ -3954,6 +3954,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     p.add_argument("--approved-intents", default="", help="live only: intents the CEO approved (comma list)")
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--no-quiet-hours", action="store_true", help="allow CEO-ordered live runs during 00:00-07:00 TH")
+    p.add_argument("--per-hour", type=int, default=0, help="override hourly reply cap when >0")
     p.add_argument("--out", type=Path, help="write the dry-run table (Markdown) here")
     p.add_argument("--json-out", type=Path)
     p.add_argument("--card-out", type=Path, help="write the daily unsure card (JSON); never sends it")
@@ -4226,9 +4228,18 @@ def main(argv: list[str] | None = None) -> int:
 
             if live:
                 max_act = args.limit or None
+                base_cfg = pacing.PaceConfig()
+                live_cfg = pacing.PaceConfig(
+                    per_hour=args.per_hour if getattr(args, "per_hour", 0) > 0 else base_cfg.per_hour,
+                    per_day=max(base_cfg.per_day, args.per_hour * 2) if getattr(args, "per_hour", 0) > 0 else base_cfg.per_day,
+                    gap_min_s=35 if getattr(args, "no_quiet_hours", False) else base_cfg.gap_min_s,
+                    gap_max_s=75 if getattr(args, "no_quiet_hours", False) else base_cfg.gap_max_s,
+                    quiet_start=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_start,
+                    quiet_end=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_end,
+                )
                 if len(clip_runs) == 1 and not picker_clips:
                     ctx0, _, _, props0 = clip_runs[0]
-                    res = run_live(props0, driver, ledger, account=args.account, context=ctx0,
+                    res = run_live(props0, driver, ledger, account=args.account, context=ctx0, cfg=live_cfg,
                                    state_dir=args.state_dir, dm_enabled=bool(args.live_dm), max_actions=max_act)
                 else:
                     def _switch_clip(idx: int, _ctx: str) -> None:
@@ -4238,7 +4249,7 @@ def main(argv: list[str] | None = None) -> int:
 
                     res = run_live_clips(
                         [(c_ctx, c_props) for c_ctx, _, _, c_props in clip_runs],
-                        driver, ledger, account=args.account, state_dir=args.state_dir,
+                        driver, ledger, account=args.account, cfg=live_cfg, state_dir=args.state_dir,
                         dm_enabled=bool(args.live_dm), max_actions=max_act,
                         on_clip=_switch_clip if picker_clips else None,
                     )
