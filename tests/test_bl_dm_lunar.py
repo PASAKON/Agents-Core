@@ -735,3 +735,173 @@ def test_draftjs_composer_clears_blocked_bubble_before_standalone_code_bubble(tm
     assert page.draft_buffer == ""
 
 
+def test_svg_send_dispatch_noop_recovers_via_bbox_click_or_enter(tmp_path) -> None:
+    """When `<svg data-e2e='dm-new-send-btn'>` times out on Playwright `.click()` and ignores synthetic
+    `dispatchEvent(MouseEvent('click'))`, `_type_and_send_parts` retries via `mouse.click(cx, cy)` on
+    `bounding_box()` and then `keyboard.press('Enter')` rather than wiping non-URL text as blocked."""
+    from tools.bl_dm.browser import BlDmBrowser
+
+    class _Composer:
+        def __init__(self, page):
+            self.page = page
+
+        def count(self):
+            return 1
+
+        @property
+        def last(self):
+            return self
+
+        @property
+        def first(self):
+            return self
+
+        def inner_text(self):
+            return self.page.draft_buffer
+
+        def get_attribute(self, _name):
+            return ""
+
+        def evaluate(self, script):
+            if "delete" in script:
+                self.page.draft_buffer = ""
+
+    class _SvgSend:
+        def __init__(self, page, *, bbox_works: bool):
+            self.page = page
+            self.bbox_works = bbox_works
+
+        def count(self):
+            return 1
+
+        @property
+        def last(self):
+            return self
+
+        @property
+        def first(self):
+            return self
+
+        def inner_text(self):
+            return ""
+
+        def get_attribute(self, _name):
+            return "dm-new-send-btn"
+
+        def click(self, **_kw):
+            raise TimeoutError("SVG hit-test timeout in ?scene=business")
+
+        def evaluate(self, _script):
+            # Synthetic MouseEvent('click') on <svg> returns without firing React's send handler
+            return True
+
+        def bounding_box(self):
+            return {"x": 900.0, "y": 800.0, "width": 28.0, "height": 28.0} if self.bbox_works else None
+
+    class _SceneBusinessPage:
+        url = "https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business"
+
+        def __init__(self, *, bbox_works: bool, enter_works: bool):
+            self.draft_buffer = ""
+            self.transmitted: list[str] = []
+            self.mouse_clicks: list[tuple[float, float]] = []
+            self.keys_pressed: list[str] = []
+            self.bbox_works = bbox_works
+            self.enter_works = enter_works
+            self.composer = _Composer(self)
+            self.send_btn = _SvgSend(self, bbox_works=bbox_works)
+            self.keyboard = self
+            self.mouse = self
+
+        def insert_text(self, text: str):
+            self.draft_buffer += text
+
+        def click(self, x: float, y: float):
+            self.mouse_clicks.append((x, y))
+            if self.bbox_works and self.draft_buffer:
+                self.transmitted.append(self.draft_buffer)
+                self.draft_buffer = ""
+
+        def press(self, key: str):
+            self.keys_pressed.append(key)
+            if key == "Enter" and self.enter_works and self.draft_buffer:
+                self.transmitted.append(self.draft_buffer)
+                self.draft_buffer = ""
+
+        def wait_for_timeout(self, _ms: int):
+            pass
+
+        def locator(self, sel: str):
+            if "message-input-area" in sel or "contenteditable" in sel:
+                return self.composer
+            if "send" in sel:
+                return self.send_btn
+
+            class _Empty:
+                def count(self):
+                    return 0
+
+            return _Empty()
+
+    # Sub-case A: bounding-box physical mouse click transmits the stuck non-URL bubble
+    page_a = _SceneBusinessPage(bbox_works=True, enter_works=False)
+    drv_a = BlDmBrowser(page=page_a, state_dir=tmp_path, dry_run=False, pace=0.0)
+    sent_a = drv_a._type_and_send_parts(page_a, ["898DY"])
+    assert sent_a == 1
+    assert page_a.mouse_clicks == [(914.0, 814.0)]
+    assert page_a.transmitted == ["898DY"]
+    assert drv_a._last_blocked_bubbles == []
+
+    # Sub-case B: bounding-box unavailable -> Enter key transmits the stuck non-URL bubble
+    page_b = _SceneBusinessPage(bbox_works=False, enter_works=True)
+    drv_b = BlDmBrowser(page=page_b, state_dir=tmp_path, dry_run=False, pace=0.0)
+    sent_b = drv_b._type_and_send_parts(page_b, ["มีพอร์ตอยู่แล้วหรือยังครับ"])
+    assert sent_b == 1
+    assert "Enter" in page_b.keys_pressed
+    assert page_b.transmitted == ["มีพอร์ตอยู่แล้วหรือยังครับ"]
+    assert drv_b._last_blocked_bubbles == []
+
+
+def test_zero_sent_parts_never_returns_status_sent_in_send_dm_or_reply_conversation(tmp_path) -> None:
+    """When 0 bubbles are actually transmitted, `send_dm` and `reply_conversation` MUST raise
+    (`StepFailed` for non-URL failure, `DmRefused('blocked')` for URL-only block) instead of
+    returning `status='sent'`."""
+    import pytest
+    from tools.bl_dm.browser import BlDmBrowser, DmMessage, DmRefused, StepFailed, ThreadState
+
+    (tmp_path / "LIVE_APPROVED").write_text("Q-20261217-1742-bc61\n", encoding="utf-8")
+    drv = BlDmBrowser(page=object(), state_dir=tmp_path, dry_run=False, pace=0.0, env={"BL_DM_LIVE": "1"})
+    drv.read_thread = lambda handle: ThreadState(
+        handle=handle,
+        exists=True,
+        messages=[DmMessage(direction="in", kind="text", text="สนใจครับ")],
+    )
+    drv._open_conversation_by_id = lambda cid, **kw: ThreadState(
+        handle="user_1",
+        exists=True,
+        conv_id=cid,
+        messages=[DmMessage(direction="in", kind="text", text="สนใจครับ")],
+    )
+    drv._chat_scope = lambda wait=True: (object(), True)
+
+    def fake_stuck_non_url(_root, _parts):
+        drv._last_blocked_bubbles = ["898DY"]
+        return 0
+
+    drv._type_and_send_parts = fake_stuck_non_url
+    with pytest.raises(StepFailed, match="0 parts"):
+        drv.send_dm("user_1", ["898DY"], allow_existing=True)
+    with pytest.raises(StepFailed, match="0 parts"):
+        drv.reply_conversation("0:1:100:200", ["898DY"])
+
+    def fake_blocked_url(_root, _parts):
+        drv._last_blocked_bubbles = ["https://example.com/blocked"]
+        return 0
+
+    drv._type_and_send_parts = fake_blocked_url
+    with pytest.raises(DmRefused) as exc_info:
+        drv.reply_conversation("0:1:100:200", ["https://example.com/blocked"])
+    assert exc_info.value.kind == "blocked"
+
+
+
