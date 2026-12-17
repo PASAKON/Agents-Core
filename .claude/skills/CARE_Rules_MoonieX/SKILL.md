@@ -15,6 +15,7 @@ improved_by:
   - {role: coo, date: "2026-12-03", what: "P0 merge (plan docs/plans/2026-12-02-care-customer-memory.md): CARE_Rules_MoonieX + CARE_Protocol_Playbook + COO_Rules_MoonieXCare + SomPong docs/care/CARE_Playbook_MoonieX into one skill; new §0 read-history-first (CEO 2 Dec)"}
   - {role: coo, date: "2026-12-07", what: "CEO Card Q-20261207-0844-4b0a: 100% Winbox Script outbound (no LINE Reply Token, no Push API) + live น้องมูน send + 2-Gear SLA (<=1h first reply + 20-min Active Standby live turns)"}
   - {role: coo, date: "2026-12-14", what: "CEO Payout Cards Q-20261214-0123-af76 & Q-20261214-0123-3e9e: use dedicated Payout RunCard (tools/ask_run.py payout / slip) and attach a customer-only redacted XM trade/lot breakdown screenshot + 1-sentence lot-based explanation with every back-pay transfer slip"}
+  - {role: cmo, date: "2026-12-18", what: "CEO ruling 2026-12-18 00:24 TH: deliver signup/partner-change links & partner codes ONLY inside 1-on-1 private Inbox AND only when the user explicitly asks; zero links in public comments/posts (except Linktree on Bio) and zero unsolicited link blasts"}
 aka: [CARE_Playbook_MoonieX, CARE_Protocol_Playbook, COO_Rules_MoonieXCare]
 ---
 
@@ -59,6 +60,7 @@ the history first.
   superseded; per-lot figures wait for his ruling.
 - **HARD — rebates only for accounts under the MoonieX IB network.** Outside it: invite them to open/link an
   account under MoonieX; rebate starts from then. Out-of-network accounts get no back-pay.
+- **HARD — send signup/partner-change links and partner codes ONLY inside 1-on-1 private Inbox, AND only when the user explicitly asks (`เมื่อ User ขอ เท่านั้น` — CEO ruling 18 Dec 2026):** never post links or codes in public comments/captions/posts across any channel (the sole permitted public link is `Linktree` on Bio, and clips say only `"เดี๋ยวแอดมินส่งให้"`), and never blast or push links to a user unsolicited (`ALL_Rules_HumanVoice` Rule 7). Match the exact channel campaign from the COO registry when a user comes from `@mypasakon` vs `@black_liquidity`.
 - **HARD — back-pay counts per customer ask:** only the account(s) that customer asked about, from the stop date
   they gave (or the first unpaid trade) to the day before the plan fix; a friend asking = one case paid to the
   account owner; each line carries the customer's own chat line as proof. Accounts nobody asked about are not paid.

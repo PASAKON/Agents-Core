@@ -9,6 +9,7 @@ created_by: agent
 author: {role: project_head, date: "2026-11-22"}
 improved_by:
   - {role: project_head, date: "2026-11-23", what: "Q-20261122-1706-dd92 1-Card Pure Auto-Clean Flow: removed Card [2/2] completely so 1 Clip = 1 Review Card, and auto-cleans staged files + bl_episodes row immediately upon TikTok Draft + Telegram + MoonieX Poster Gmail delivery"}
+  - {role: cmo, date: "2026-12-18", what: "CEO ruling 2026-12-18 00:24 TH: HARD Rule 5 — zero links/codes in video, edit, spoken audio ('เดี๋ยวแอดมินส่งให้' only), descriptions, or public comments across all channels; Linktree is the sole public exception; links go strictly in 1-on-1 private Inbox when the user asks"}
 audience: [cmo, cto, developer, video_editor]
 ---
 
@@ -99,6 +100,9 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
 
 4. **HARD — 1 Clip = 1 Review Card only; never raise a second confirmation card (`[2/2]`) after TikTok upload — auto-delete staged files and clear the `bl_episodes` row immediately once TikTok Draft + Telegram + `MoonieX Poster` Gmail succeed (`Q-20261122-1706-dd92`, CEO ruling 2026-11-23).**
    **Why hard:** operator speed — deleting local phone drafts or tapping a post-upload `[2/2]` card does not speed up TikTok's server-side rolling 24-hour API quota, so a second card only created unnecessary manual clicks (`"ตัดใบ [2/2] ออกเลย — ส่งเข้า TikTok+TG+Gmail เสร็จแล้วเคลียร์ตาราง Auto ทันที"`).
+
+5. **HARD — Zero Links or Partner Codes in the Video, Description, or Public Comments Across Every Channel; Sole Public Exception Is `Linktree`, and Links Go Only in 1-on-1 Private Inbox When the User Asks (CEO ruling 2026-12-18).**
+   **Why hard:** evergreen clip longevity & compliance/attribution protection — before calling `tools/mooniex_poster.py submit`, verify that neither the rendered video/audio nor `desc.txt` (nor any first-comment/reply text) contains a URL or partner code (say `"เดี๋ยวแอดมินส่งให้"` only; `Linktree` on Bio is the sole public link, and links are sent strictly in 1-on-1 private Inbox after the user requests them — `ALL_Rules_HumanVoice` Rule 7).
 
 ## Verify
 

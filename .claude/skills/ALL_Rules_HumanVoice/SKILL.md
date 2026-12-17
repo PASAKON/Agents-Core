@@ -6,7 +6,8 @@ owner: CMO
 audience: [all]
 created_by: agent
 author: {role: cmo, date: "2026-12-07"}
-improved_by: []
+improved_by:
+  - {role: cmo, date: "2026-12-18", what: "CEO ruling 2026-12-18 00:24 TH: HARD Rule 7 — across ALL channels, zero links/partner codes in video, editing, or speech (say only 'เดี๋ยวแอดมินส่งให้'); zero links in comments/captions/public posts except Linktree; send links strictly in 1-on-1 private Inbox AND only when the User asks"}
 aka: []
 ---
 
@@ -51,8 +52,16 @@ Binds every session and worker (`CMO`, `CTO`, `COO`, `CFO`, `CGO`, `PH`, `care`,
      4. Any project or product in `hq.yaml` / `knowledge/brand-knowledge/brands/` whose voice row is missing or outdated.
    - Record single sightings immediately as dated Field notes in `CMO_Standard_HumanVoice_BrandMatrix` (or `CMO_Standard_HumanVoice_TH`), promote confirmed patterns (`>= 2` sightings or 1 CEO edit) into the standard + `scripts/check-post-text.sh` soft-warn list, and proactively propose high-impact Brand Voice updates to the CEO without waiting to be asked.
 
+7. **HARD — Zero Links or Partner Codes in Video, Editing, Spoken Audio, Comments, or Public Surfaces (Sole Public Exception: `Linktree`); Private Inbox Only When the User Asks (CEO ruling 2026-12-18).**
+   - **Across EVERY channel (`MYPASAKON`, `BLACK LIQUIDITY`, `Jade Tally`, `ILAG`, Facebook Pages, Shorts, Reels):**
+     1. **Never put or speak a link/code in a clip:** Never render any URL, affiliate link, partner link, partner code, or signup QR on screen during editing (mosaic/censor completely if typed in a tutorial screen capture), and never speak any URL or code aloud in the script/voiceover. Say only **`"เดี๋ยวแอดมินส่งให้"`** (e.g., `"ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท"`).
+     2. **Zero links in Comments or Public posts — `Linktree` is the ONLY public exception:** Public comments, comment replies, video descriptions/captions, and public posts carry **zero links**. The **sole** link permitted on a public channel surface (such as profile Bio) is **Linktree**.
+     3. **1-on-1 Private Inbox ONLY, AND strictly when the User asks (`เมื่อ User ขอ เท่านั้น`):** Deliver signup/partner-change links or partner codes **only** inside 1-on-1 private Inbox (DM / LINE OA private chat), and **only** after the user explicitly asks for it (never push links unsolicited).
+   **Why hard:** evergreen content longevity & compliance/attribution safety — links and campaigns change over time (putting or speaking a link makes clips go stale), and keeping links strictly inside reactive 1-on-1 private Inbox prevents direct public attribution back to us (CEO 2026-12-18: *"กฏสำคัญเราจะไม่ ใส่ลิ้งใน คลิปหรือการตัดต่อและจะไม่พูดด้วย จะบอกแต่ว่าเดี่ยวแอดมิน ส่งให้ เพราะ ลิ้งอาจจะเปลื่ยนในอนาคต คลิปจะได้ไม่เก่าไปตามการเวลา และ ป้องกัน การ อ้างอิงมาถึงเราด้วย นะไม่ว่าจะช่องไหน เราจะส่งให้แค่ ใน Inbox ส่วนตัวเท่านั้น เมื่อ User ขอ เท่านั้น ... COment หรือ สารณะ จะ ไม่มี ยกเว้นแค่ ลิ้ง Tree"*).
+
 ## When the CEO changes a rule
 
+- **2026-12-18 (CEO, in CMO AGY session `#356efc81` / `#e785343f`):** *"กฏสำคัญเราจะไม่ ใส่ลิ้งใน คลิปหรือการตัดต่อและจะไม่พูดด้วย จะบอกแต่ว่าเดี่ยวแอดมิน ส่งให้ เพราะ ลิ้งอาจจะเปลื่ยนในอนาคต คลิปจะได้ไม่เก่าไปตามการเวลา และ ป้องกัน การ อ้างอิงมาถึงเราด้วย นะไม่ว่าจะช่องไหน เราจะส่งให้แค่ ใน Inbox ส่วนตัวเท่านั้น เมื่อ User ขอ เท่านั้น ... COment หรือ สารณะ จะ ไม่มี ยกเว้นแค่ ลิ้ง Tree"*
 - **2026-12-07 (CEO, in CMO AGY session `#356efc81` / `#e785343f`):** *"Update เป็น Skill + Rules และเริ่มบังคับใช้ ทุกช่องย้อนหลัง และต่อจากนี้เป็นต้นไป และ หมั่น Update MoonieX Human Voice and Brand ได้เสมอ AI สามารถ เสนอได้ว่าควร Update อันไหนบ้าง เพื่อให้ MoonieX Human VOice ทำงานได้ เป็นปัจจุบันและทันสมัยที่สุด และ ครอบคลุมในทุกๆ project หรือ product ที่เรามี ฝากดูแลต่อด้วย"*
 - **2026-10-26 (CEO):** *"เราไม่ใช้ <<>> กันใน ภาษาไทย นะ"* and *"ไม่ใช่ว่าคุณต้องปลอมเป็นมนุษย์ แต่ อยากให้ มนุษย์ด้วยกันอ่านแล้ว เข้าใจ สิ่งที่จะสื่อสารมากกว่า AI เขียน"*
 - **2026-09-17 (CEO):** *"ฉันเป็นตัวแทนของประโยคนั้น ก็อยากจะให้มันออกมาในแบบที่ฉันอยากให้เป็น ข้อความที่เราโพสเป็นข้อความที่ฉัน Verify"* (em-dash and non-keyboard symbol ban).
@@ -60,3 +69,4 @@ Binds every session and worker (`CMO`, `CTO`, `COO`, `CFO`, `CGO`, `PH`, `care`,
 ## Field notes
 
 - 2026-12-07 [MISSING] §Rules 1 & 5 — retroactive scan of `docs/scripts/*caption*.txt` and `*comment*.txt` found 22 legacy files failing `scripts/check-post-text.sh` (`—`, `–`, `…`, `« »`, `·`), and `knowledge/content-knowledge/craft/anti-content-slop.md` P0#2 mistakenly advised replacing Thai em-dashes with periods or `·`; cleaned all 22 repo files and superseded the conflicting line in the same PR · evidence: `kit/mac/e785343f-human-voice-brand-matrix`, CEO order 2026-12-07 · status: promoted
+- 2026-12-18 [MISSING] §Rule 7 — codified CEO ruling forbidding links/codes in any channel's video, edit, spoken audio (`"เดี๋ยวแอดมินส่งให้"` only), comments, or public surfaces (except `Linktree`), restricting link delivery strictly to 1-on-1 private Inbox when requested by the user · evidence: CEO ruling 2026-12-18 00:24 TH, session `project_head-e785343f` → §Rule 7 · status: promoted
