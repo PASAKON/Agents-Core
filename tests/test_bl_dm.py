@@ -322,11 +322,13 @@ class FixturePage:
 
     def __init__(self, docs: dict[str, str], url: str = "https://www.tiktok.com/messages",
                  signed_out: bool = False, frame_loads_after: int = 0,
+                 frame_mounts_after: int = 0,
                  conv_fixtures: dict[str, str] | None = None) -> None:
         self.docs = docs
         self.url = url
         self.signed_out = signed_out
         self.frame_loads_after = frame_loads_after
+        self.frame_mounts_after = frame_mounts_after
         self.conv_fixtures = dict(conv_fixtures or {})
         self._active_conv_fixture: str | None = None
         self.opened_conv_ids: list[str] = []
@@ -416,12 +418,16 @@ class FixturePage:
         """One Playwright call = one pump. Queued responses are handed to their handlers HERE and
         nowhere else, which is exactly how the sync API behaves (CTO iter 3, 2026-12-17)."""
         self.waits += 1
-        if self.frame_loads_after > 0:
-            self.frame_loads_after -= 1        # the chat frame finishes loading after N polls
+        if self.frame_mounts_after > 0:
+            self.frame_mounts_after -= 1       # the iframe element itself mounts after N polls
+        elif self.frame_loads_after > 0:
+            self.frame_loads_after -= 1        # the chat frame finishes loading after M more polls
         self._deliver()
 
     # ── frames (the Business Suite chat UI lives in one) ──────────────────────────────────────
     def _iframe_srcs(self) -> list[str]:
+        if self.frame_mounts_after > 0:
+            return []
         return [el.attrs.get("src", "") for el in _descendants(self._root.root, "iframe")]
 
     def _frame_doc(self, src: str) -> "_DocParser":
@@ -1621,6 +1627,77 @@ def test_cli_out_refuses_any_path_inside_the_repo(
     err2 = json.loads(capsys.readouterr().out)
     assert rc2 == 1 and "inside the repository" in err2["error"]
     assert not bad_path.exists()
+
+
+def test_cli_defense_test_inbox_waits_for_late_mounting_chat_frame_and_keeps_unread_refusal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CTO iter 6 regression: live, the chat iframe does not exist yet right after the redirect
+    (~7 s mount + load). This test FAILS (row_count=0) if `defense-test --inbox` skips the pumped
+    frame wait that `probe` uses, and verifies unread rows are still refused."""
+    out_file = tmp_path / "work" / "defense_late_frame.json"
+    page = FixturePage(
+        _suite_docs(),
+        frame_mounts_after=4,
+        frame_loads_after=2,
+        conv_fixtures={
+            "0:1:synth_conv_02:synth_self": "chat_opened.html",
+            "0:1:synth_conv_01:synth_self": "chat_opened_image.html",
+        },
+    )
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(page, state_dir=tmp_path))
+
+    rc = cli.main([
+        "defense-test", "--inbox", "--open-read", "--limit", "30",
+        "--out", str(out_file), "--state-dir", str(tmp_path),
+    ])
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["row_count"] == 2 and summary["opened_count"] == 1 and summary["unread_count"] == 1
+    assert page.waits >= 6                     # pumped past both iframe mount (4) and frame load (2)
+
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+    assert report["row_count"] == 2 and report["opened_count"] == 1
+    by_id = {r["conv_id"]: r for r in report["rows"]}
+    # unread refusal preserved
+    assert by_id["0:1:synth_conv_01:synth_self"]["opened"] is False
+    assert by_id["0:1:synth_conv_01:synth_self"]["skipped_reason"] == "unread_refused"
+    # read row opened, classified, and returned to inbox
+    opened = by_id["0:1:synth_conv_02:synth_self"]
+    assert opened["opened"] is True and opened["went_back"] is True
+    assert opened["peer_handle"] == "synth_peer_02"
+    assert opened["match"]["intent"] == "open_account"
+    assert "[DRAFT]" in opened["draft_reply"]
+    assert page.opened_conv_ids == ["0:1:synth_conv_02:synth_self"]
+    assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_probe_and_defense_test_inbox_share_one_open_inbox_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both `probe` and `defense-test --inbox` must go through ONE function (`BlDmBrowser.open_inbox`)."""
+    calls: list[str] = []
+    real_open = BlDmBrowser.open_inbox
+
+    def _spy(self: BlDmBrowser) -> float:
+        calls.append("open_inbox")
+        return real_open(self)
+
+    monkeypatch.setattr(BlDmBrowser, "open_inbox", _spy)
+
+    probe_page = FixturePage(_suite_docs(), frame_mounts_after=3)
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(probe_page, state_dir=tmp_path))
+    assert cli.main(["probe", "--state-dir", str(tmp_path)]) == 0
+    probe_out = json.loads(capsys.readouterr().out)
+    assert probe_out["inbox_count"] == 2
+
+    def_page = FixturePage(_suite_docs(), frame_mounts_after=3)
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(def_page, state_dir=tmp_path))
+    assert cli.main(["defense-test", "--inbox", "--limit", "30", "--state-dir", str(tmp_path)]) == 0
+    def_out = json.loads(capsys.readouterr().out)
+    assert def_out["row_count"] == 2
+    assert calls == ["open_inbox", "open_inbox"]
+    assert probe_page.typed == [] and def_page.typed == []
 
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════

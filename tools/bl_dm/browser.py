@@ -798,6 +798,7 @@ class BlDmBrowser:
             pumped += PUMP_SLICE_S
             if stop_when is not None and stop_when():
                 break
+        self._pumped_urls.add(str(getattr(self.page, "url", "") or ""))
         return pumped
 
     # ── the chat frame (Business Suite puts the chat UI inside an iframe) ──────────────────────
@@ -957,13 +958,27 @@ class BlDmBrowser:
         return joined if re.search(r"limit|slow down|too (many|fast)|จำกัด|ช้า|บ่อยเกิน", joined, re.I) else None
 
     # ── reading (always allowed, in both modes) ───────────────────────────────────────────────
+    def open_inbox(self) -> float:
+        """Navigate to the messages page, attach the network census, and pump (up to 30 s) until
+        the chat frame (resolved by URL path) renders at least one conversation row.
+
+        ONE shared inbox-open path used by `probe()`, `read_inbox()` (`defense-test --inbox` and
+        `defense --inbox`), and `read_conversation()` when the inbox is not yet loaded. Without the
+        pumped wait, a read made ~2 s after the Business Suite redirect runs before the chat iframe
+        has mounted, resolves to the top document, and returns 0 rows (CTO iter 6, 2026-12-17).
+        """
+        self._ensure_page()
+        self._attach_network()
+        self._goto(MESSAGES_URL)
+        return self._pump(stop_when=lambda: self.frame_row_count() > 0)
+
     def read_inbox(self, limit: int = 25) -> list[dict[str, Any]]:
         """READ ONLY: the conversation list, newest first, with the unread ones marked.
 
-        One navigation, no click, no typing — this is how defense mode finds new incoming DMs.
+        Uses `open_inbox()` (the exact same frame-by-URL-path + 30 s pumped wait path as `probe()`),
+        with no click and no typing — this is how defense mode and `defense-test --inbox` find DMs.
         """
-        self._ensure_page()
-        self._goto(MESSAGES_URL)
+        self.open_inbox()
         return self.read_inbox_rows(limit)
 
     def read_inbox_rows(self, limit: int = 25) -> list[dict[str, Any]]:
@@ -1095,10 +1110,10 @@ class BlDmBrowser:
         if not conv_id:
             raise ValueError("conv_id is required")
 
-        self._ensure_page()
         if not self._inbox_loaded:
-            self._goto(MESSAGES_URL)
-            self._pump(stop_when=lambda: self.frame_row_count() > 0)
+            self.open_inbox()
+        else:
+            self._ensure_page()
 
         root, ready = self._chat_scope()
         if not ready:
@@ -1356,9 +1371,9 @@ class BlDmBrowser:
             "sent": 0,
         }
         try:
-            self._ensure_page()
-            self._attach_network()
-            self._goto(MESSAGES_URL)
+            # ONE shared path with read_inbox() / defense-test --inbox: acquire lock, attach
+            # network census, navigate to MESSAGES_URL, and pump up to 30 s until a row renders.
+            out["pumped_s"] = self.open_inbox()
         except (SignedOut, VerificationWall) as exc:
             out["error"] = f"{type(exc).__name__}: {exc}"
             return out
@@ -1368,9 +1383,6 @@ class BlDmBrowser:
 
         out["url"] = str(getattr(self.page, "url", "") or "")[:200]
         out["iframe_srcs"] = self._page_iframes()
-        # Pump until the frame renders a conversation row, or for the full 30 s budget. Each slice is
-        # a Playwright call, so the response handlers run while we wait (CTO iter 3).
-        out["pumped_s"] = self._pump(stop_when=lambda: self.frame_row_count() > 0)
         try:
             # wait=False: the pump above already spent this document's wait budget.
             out["frames"] = self.frame_census(wait=False)

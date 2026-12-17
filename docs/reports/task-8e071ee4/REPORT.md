@@ -2,6 +2,34 @@
 
 > BL DM bot (browser-only): offense first DM + defense inbox
 
+## Iteration 6
+
+Unified `probe`, `defense-test --inbox` (`read_inbox`), and `read_conversation` onto ONE inbox-open path (`BlDmBrowser.open_inbox()`) per `docs/reports/task-8e071ee4/CTO-FEEDBACK.md` §iter 6 (no shell run; code + offline tests ready for CTO validation and live read).
+
+### Root cause
+- `probe()` navigated to `MESSAGES_URL` and ran `self._pump(stop_when=lambda: self.frame_row_count() > 0)` (up to 30 s in 1.5 s Playwright `wait_for_timeout` slices), which kept re-resolving the chat iframe by URL path until the Business Suite iframe mounted (~7 s after redirect) and rendered rows (`dm-new-conversation-item: 26`).
+- `defense-test --inbox` called `browser.read_inbox(limit)`, which called `self._goto(MESSAGES_URL)` followed immediately by `self.read_inbox_rows(limit)` **without** calling `_pump()`. Because the chat iframe had not mounted yet ~2 s after `_goto()`, `_resolve_chat_root()` fell back to `self.page`, `_chat_scope()` treated `root is self.page` as `ready=True` (skipping its poll loop), and `pick(self.page, "dm_conv_row").count()` returned `0` (`row_count: 0, opened_count: 0`).
+- Existing offline tests missed this because `FixturePage` always exposed the `<iframe>` element at `t=0` (`frame_loads_after` only delayed the iframe's inner body, not the iframe's mount).
+
+### What changed
+- `tools/bl_dm/browser.py`:
+  - Added `BlDmBrowser.open_inbox()` as the ONE shared entry point: acquires home lock via `_ensure_page()`, attaches the shape-only network census, navigates to `MESSAGES_URL`, and pumps up to 30 s (`PUMP_TOTAL_S`) until `self.frame_row_count() > 0`.
+  - Updated `probe()`, `read_inbox()` (used by `defense-test --inbox` and `defense --inbox`), and `read_conversation()` (when `not self._inbox_loaded`) to all go through `self.open_inbox()`.
+  - In `_pump()`, also record the post-pump `page.url` in `self._pumped_urls` so a mid-pump redirect cannot trigger a duplicate 30 s wait in `_chat_scope()`.
+- `tests/test_bl_dm.py`:
+  - Added `frame_mounts_after` to `FixturePage` to model the live Business Suite delay where the chat `<iframe>` element itself does not exist in the DOM for the first N polls.
+  - Added `test_cli_defense_test_inbox_waits_for_late_mounting_chat_frame_and_keeps_unread_refusal` (fails with `row_count == 0` if `defense-test --inbox` skips the frame wait; asserts `page.waits >= 6`, `row_count == 2`, `opened_count == 1`, unread row refused with `unread_refused`, read row opened/classified/went back, nothing typed or sent).
+  - Added `test_probe_and_defense_test_inbox_share_one_open_inbox_path` (spies on `BlDmBrowser.open_inbox` and verifies both `probe` and `defense-test --inbox` call that exact same function and both read 2 rows on a late-mounting frame). (66 → 68 offline tests.)
+
+### Validation performed (iter 6)
+- Static trace and `git diff` review across `tools/bl_dm/browser.py`, `tools/bl_dm/cli.py`, and `tests/test_bl_dm.py` (no shell Python execution in this AGY worker environment per contract and `CTO-FEEDBACK.md`). CTO to run:
+  ```bash
+  /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py
+  /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm defense-test --inbox --open-read --limit 30 --cdp-url http://127.0.0.1:9282 --out /opt/MoonieXHQ/Work/bl-dm/defense-test.json
+  ```
+
+---
+
 ## Iteration 5
 
 Fixed the 3 iter 4 test failures reported in `docs/reports/task-8e071ee4/CTO-FEEDBACK.md` (no shell run; code + offline tests ready for CTO validation).
