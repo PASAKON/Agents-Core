@@ -6,7 +6,8 @@ owner: CMO
 audience: [all]
 created_by: agent
 author: {role: cmo, date: "2026-12-07"}
-improved_by: []
+improved_by:
+  - {role: cmo, date: "2026-12-18", what: "CEO hand-edited TikTok Bio baseline 2026-12-18 02:36 TH: §3.5 5-line visually-centered social profile Bio layout (space-indented over single Linktree URL mooniex.com/c/@<channel> + mandatory non-solicitation disclaimer) across all channels"}
 aka: []
 ---
 
@@ -68,6 +69,23 @@ Defines the bilingual (**Thai & English**) anti-AI-slop writing standard across 
    - **Executive BLUF (Bottom Line Up Front):** lead with the exact deliverable, price, timeline, or contractual term in sentence one.
    - **TH Formal:** `บริษัทฯ / ทางเรา` + `คุณ<ชื่อ> / บริษัท <ชื่อลูกค้า>`; direct verbs (`เสนอ`, `ส่งมอบ`, `ชำระภายใน 15 วัน` — never `ทำการดำเนินการ...`); Royal Society spacing (`ต่าง ๆ`), Arabic numerals with units (`1,000 ดอลลาร์สหรัฐ`), zero self-praise adjectives.
    - **EN Formal:** direct active verbs (`use`, `deliver`, `agree`, `pay within 15 business days`); average `15–20` words per sentence; one obligation per numbered clause; `--mode formal` punctuation check.
+5. **Social Channel Profile Bios (`TikTok Bio` / `Facebook Page Intro` — CEO Visually-Centered Baseline 2026-12-18):**
+   - Because TikTok mobile left-aligns the Bio block above the clickable Website URL (`https://mooniex.com/c/@<channel>`), use **leading space indentation across 5 lines** (with a real blank line on Line 3, no filler `.`) so every line visually centers over the Website URL on iPhone/mobile (`"มันจะ Center พอดี ช่องอื่นๆ ก็ประมาณนี้ได้เลย"`):
+     - **Line 1 (`0` leading spaces):** `<Emoji> <1-line sharp channel hook> <Matching Emoji>`
+     - **Line 2 (`~14–16` leading spaces):** `<ALL-CAPS CHANNEL NAME>`
+     - **Line 3:** *(empty blank line)*
+     - **Line 4 (`~4` leading spaces):** `เพื่อการศึกษา ไม่ชักชวนการลงทุน` *(mandatory Disclaimer on every trading/finance channel)*
+     - **Line 5 (`~12` leading spaces):** `ข้อมูลเพิ่มเติมกดลิงก์ 👇`
+     - **Website field (1 link only — `ALL_Rules_HumanVoice` Rule 7):** `https://mooniex.com/c/@<channel>`
+   - **Golden Baseline (`@black_liquidity`, live on CEO's iPhone 2026-12-18):**
+     ```text
+     🚨 แฉความจริงโลกการเงินและโบรก 🚨
+                     BLACK LIQUIDITY
+
+         เพื่อการศึกษา ไม่ชักชวนการลงทุน
+                 ข้อมูลเพิ่มเติมกดลิงก์ 👇
+     ```
+     Website: `https://mooniex.com/c/@blackliquidity`
 
 ### 4. Org-Wide Brand & Product Voice Matrix (All Channels, Projects & Products)
 
@@ -124,3 +142,4 @@ Under `ALL_Rules_HumanVoice` rule 6, whenever you finish a content batch, client
 - 2026-12-07 [MISSING] §1–§4 — consolidated bilingual TH/EN character gates (`--mode social` vs `--mode formal`), TikTok on-screen single-focus text rules, Facebook/LINE/Care message voices, executive BLUF formal document rules, and all 12+ MoonieX HQ brand/product voice rows into one org-wide standard on CEO order · evidence: session `project_head-e785343f` (`356efc81`), `Agents/Wikis/research/2026-11-27-antislop-plan.md` M1 · status: promoted
 - 2026-12-14 [MISSING] §4 — added the CEO-approved `Gob & G — MoonieX LINE OpenChat` (`Mentor.Gob` / `Mentor.G`) voice row pointing to `CMO_Standard_GobAndG_LineVoice` (`1–3` short bubbles, `ครับ/นะครับ` on Bubble 1 only, `แต่ ` + space pause, clean image-first, zero emojis/URLs in `TradeTech`) · evidence: `Q-20261213-1800-4e28`, `PASAKON/MoonieX-LineAutomation@762636e`, session `project_head-164a50c1` (`0a537a88`) → §4 · status: promoted
 - 2026-12-18 [MISSING] §The check — added cross-channel Zero-Public-Link gate (`ALL_Rules_HumanVoice` Rule 7): never show or speak links/codes in video or editing (`"เดี๋ยวแอดมินส่งให้"` only), zero links in public captions/comments except `Linktree` on Bio, and deliver links only in 1-on-1 private Inbox when the user asks · evidence: CEO ruling 2026-12-18 00:24 TH, session `project_head-e785343f` · status: promoted
+- 2026-12-18 [MISSING] §3.5 — added the CEO's hand-crafted 5-line visually-centered social profile Bio layout (`Line 1` bookended hook, `Line 2` 16-space centered ALL-CAPS brand name, `Line 3` blank line, `Line 4` 4-space mandatory disclaimer `เพื่อการศึกษา ไม่ชักชวนการลงทุน`, `Line 5` 12-space `ข้อมูลเพิ่มเติมกดลิงก์ 👇` above single Website link `https://mooniex.com/c/@<channel>`) as the cross-channel Bio template · evidence: CEO iPhone screenshot & order 2026-12-18 02:36 TH (`"ประมานนี้นะที่ฉันทำไว้ มันจะ Center พอดี ช่องอื่นๆ ก็ประมานนี้ได้เลย จดไว้ใน Skill ได้เลยนะ"`) → §3.5 · status: promoted
