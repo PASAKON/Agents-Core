@@ -6,3 +6,21 @@ The branch is restored to your iter 3 tip (9ff426b2). You have no shell: write c
 - Build row-click by `data-conv-id`: open one conversation, read its messages (side, text, time, image yes/no), read the peer handle from the opened chat header/profile link, go back. Opening a chat marks it read: a `--conv-id` flag picks which one; default refuses unread rows.
 - `defense-test --inbox`: per row, classify intent from the last peer message and write the draft reply it WOULD send (template, no model) into the report json. Real names/handles/messages go only to the --out path the CTO gives (under /opt/MoonieXHQ/Work), never into the repo.
 - Never type in the composer, never send. Offline tests with a fixture of an opened chat. Write REPORT.md §Iteration 4.
+
+## CTO iter 5, 17 Dec — your iter 4 tests: 3 fail, 62 pass (CTO ran them)
+```
+E       AssertionError: assert [('peer', 'in...09:02', True)] == [('peer', 'in...9:02', False)]
+E         
+E         At index 0 diff: ('peer', 'in', '', '09:00', True) != ('peer', 'in', 'สวัสดีครับ อยากถามเรื่องรีเบต', '09:00', False)
+E         Use -v to get more diff
+tests/test_bl_dm.py:1441: AssertionError
+E       KeyError: 'intent'
+tests/test_bl_dm.py:1542: KeyError
+E       KeyError: 'intent'
+tests/test_bl_dm.py:1575: KeyError
+FAILED tests/test_bl_dm.py::test_row_click_by_conv_id_opens_read_chat_reads_messages_handle_and_goes_back
+FAILED tests/test_bl_dm.py::test_cli_defense_test_inbox_conv_id_classifies_last_peer_message_and_writes_out
+FAILED tests/test_bl_dm.py::test_cli_defense_test_inbox_open_read_opens_read_and_refuses_unread
+```
+- Peer bubble with an avatar <img> reads text "" and has_image True: the bubble text is dropped when media is detected, and something in `_media_kind`/`_MEDIA_SEL` (not `_has_non_avatar_image`, which returns False here) flags the avatar. Trace it against tests/fixtures/bl_dm/chat_opened.html with the fake matcher in tests/test_bl_dm.py; never drop text because an image is present.
+- The two KeyError intent failures follow from the empty text. Fix, keep everything else. Write REPORT.md §Iteration 5.
