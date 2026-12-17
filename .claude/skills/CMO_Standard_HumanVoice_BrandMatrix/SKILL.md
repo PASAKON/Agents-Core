@@ -59,7 +59,7 @@ Defines the bilingual (**Thai & English**) anti-AI-slop writing standard across 
    - **HTML/HyperFrames/PIL Only:** zero AI-baked text on video/poster plates (`ALL_Rules_HumanVoice` rule 3); measure face/chin safe areas before placing captions.
 2. **Facebook Posts & Public Social Copy:**
    - **First line `<= 10` Thai words** (beats mobile `"ดูเพิ่มเติม..."` truncation; front-loads the stake or payoff).
-   - **Mobile breath layout:** one idea per line, blank lines at natural spoken pauses, `<= 5` hashtags (`#ChannelBrand` in slot `#1` per `CMO_Rules_TikTok_Hashtags`).
+   - **Mobile breath layout:** one idea per line, blank lines at natural spoken pauses; **TikTok uses `<= 4` AI `#tags`** (reserving Slot `#5` for the CEO's manual tag), while **YouTube & Facebook** use purposeful topic `#tags` in moderation (`~3–6` real tags, `#ChannelBrand` in slot `#1` per `CMO_Rules_TikTok_Hashtags`).
    - **Automated FB comment boxes (`tools/fb_cdp_do.py`):** keep first comments and automated replies as **one single paragraph** where `Enter` submits prematurely; post captions use normal multi-line breaks.
 3. **Direct Messages & Customer Care:**
    - **CEO Partner/Vendor LINE (`feedback_ceo_line_message_voice.md`):** pure plain text (no `**bold**`, no `#` headers), `1.` `2.` numbered lines, zero mid-message emoji, max one trailing `🙏`, polite-direct `ครับ`.

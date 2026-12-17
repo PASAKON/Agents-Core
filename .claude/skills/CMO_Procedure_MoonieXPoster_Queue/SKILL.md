@@ -47,12 +47,12 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
    - Send the authorize URL via `/relay` (`relay-login`) once so `tokens-mypasakon.json` is stored on Contabo (`0600`).
    - *Stop if* `auth` fails due to missing `TIKTOK_CLIENT_KEY` in Infisical.
 
-2. **Prepare the Cover Image and Pure Copy-Ready Description (5-Hashtag Cap).**
+2. **Prepare the Cover Image and Pure Copy-Ready TikTok Description (4-Hashtag AI Cap — Reserving Slot `#5` for CEO).**
    - Extract the episode's `1080×1920` cover still (`cover.jpg`, e.g. at `t = 2.5s` where the full headline and narrator are sharpest).
-   - Write the pure copy-ready Description text file (`desc.txt`) with **zero extra headers/labels** and **at most 5 `#tags`**, where **`#tag` #1 is always the channel's brand tag**:
-     - `black_liquidity` -> `#blackliquidity` + 4 situation-specific tags
-     - `mypasakon` -> `#mypasakon` + 4 situation-specific tags
-   - *Stop if* the description contains more than 5 `#tags` (TikTok truncates beyond 5 tags; `tools/mooniex_poster.py` refuses `>5` tags automatically).
+   - Write the pure copy-ready TikTok Description text file (`desc.txt`) with **zero extra headers/labels** and **at most 4 `#tags`** (CEO ruling 2026-12-18: reserving TikTok's 5th hashtag slot for the CEO to add 1 tag manually before posting; YouTube & Facebook API descriptions may carry purposeful topic tags in moderation, e.g. `3–6` real tags), where **`#tag` #1 is always the channel's brand tag**:
+     - `black_liquidity` -> `#blackliquidity` + 3 situation-specific tags
+     - `mypasakon` -> `#mypasakon` + 3 situation-specific tags
+   - *Stop if* the TikTok `desc.txt` contains more than 4 `#tags` (`CMO_Rules_TikTok_Hashtags` Rule 1).
 
 3. **Submit the episode into the shared MoonieX Poster API Pipe (1 Review Card per Clip).**
    - From any host (Mac, Contabo, or Winbox), run:
@@ -91,7 +91,7 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
 
 ## Rules
 
-1. **HARD — Never send the `.mp4` video file to Telegram, and never include extra headers/status text in the Telegram caption; send ONLY the Cover Photo (`JPG`) with the 100% pure copy-ready Description (`≤5` `#tags`, brand hashtag `#1`) as its caption (CEO rulings 2026-11-22).**
+1. **HARD — Never send the `.mp4` video file to Telegram, and never include extra headers/status text in the Telegram caption; send ONLY the Cover Photo (`JPG`) with the 100% pure copy-ready TikTok Description (`≤4` `#tags` from AI so Slot `#5` stays open for the CEO's manual tag, brand hashtag `#1`) as its caption (CEO rulings 2026-11-22 & 2026-12-18).**
    **Why hard:** operator speed & zero clutter — the CEO already reviews the video inside the `/run` Review Card, and long-presses the Cover Photo in Telegram to copy the caption directly into TikTok in 1 tap; TikTok also truncates hashtags beyond 5 (`"วิธีการส่ง Description อยากให้ส่ง ปก Video + Description ที่พร้อม Copy เลยได้ไหม ไม่ต้องส่งข้อความอื่นๆ มา ... Tiktok จำกัดแค่ 5 #tags เท่านั้น ... Video ไม่ต้องส่งมาใน Telegram"`).
 
 2. **HARD — Every ready-to-post Gmail notification must come from sender display name `MoonieX Poster` (never `MoonieX Run`) with subject `พร้อมโพสต์! [<Channel>] <EP.X> <Title>` and zero AI token spend / zero agent wakeup (CEO ruling 2026-11-22).**
