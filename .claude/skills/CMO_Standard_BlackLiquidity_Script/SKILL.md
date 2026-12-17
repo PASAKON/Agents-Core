@@ -190,11 +190,22 @@ need to be hand-formatted, but a writer who knows the rules writes cleaner input
 ## Before handing a script on
 
 - every line carries its tag, one idea per line
-- no broker the channel earns from is named
-- no link, no account CTA, no mention of the channel's own rebate
+- no broker the channel earns from is named *(exception: Customer-Care Step-by-Step Tutorial Mode below)*
+- no link, no account CTA, no mention of the channel's own rebate rate (`$`/`%` per lot)
 - claims that name a person, company or number are checkable, and the script
   says where they came from
 - the caption carries the long disclaimer (`CMO_Procedure_BlackLiquidity_Cut` §6b)
+
+## Customer-Care Step-by-Step Tutorial Mode (`กรณีสอนการใช้งานให้ลูกค้าทำตามตอนตอบแชท` — CEO ruling 2026-12-17)
+
+When the CEO or Care team commissions a **how-to app tutorial** on `@black_liquidity` (e.g. how to transfer `XM` MyWallet rebates to `MT5`, or how to submit an `Exness` Partner Change request — CEO 2026-12-17: *"อันนี้เป็นกรณีการสอนการใช้งาน จะต่างกับ Viral คลิปที่เราทำทั่วไป พวกนี้จะไม่เน้นยอดวิวเท่าไหร่ จะเอาไว้สอนขั้นตอนแบบละเอียดไว้ให้ลูกค้าทำตามตอนตอบแชท"*):
+
+1. **Structure (`[STEP-1..N]`) & Polite Advisor Voice (`ครับ`, NOT `กู / มึง`):** Write 8–10 clear chronological `[STEP-k]` lines spoken in a warm, crisp advisor register (`หนึ่ง... สอง... สาม... ได้เลยครับ`, `Charon` on `fal-ai/gemini-3.1-flash-tts`) matching the real phone screen button-for-button (`CMO_Procedure_BlackLiquidity_Cut` §5a.5 Module M14).
+2. **Pre-Answer Every Customer Edge Case & Daily Schedule (`ลูกค้าจะได้ไม่มีคำถามเยอะ`):**
+   - State when rebates arrive: **every next day `08:00–12:00 น.`** (e.g. trade Monday → enters Tuesday morning; trade Friday → enters Saturday morning; transferable/withdrawable daily).
+   - State manual vs automatic flow: `XM` = tap transfer from MyWallet to MT5; `Exness` = after partner change completes (`~3 วันทำการ`), open `+1` new `MT5` account and USD rebates deposit into that new MT5 account automatically every next morning without manual claiming (trade further or withdraw cash).
+   - State error/`$0` remedies: if `XM` MyWallet shows `$0.00` (port not linked yet) → comment `"XM"` below; if `Exness` shows `"ไม่สามารถย้ายพาร์ทเนอร์ได้"` → existing account is restricted, open a new account via admin's chat link; if all steps are done and rebate still hasn't arrived → message chat for admin check.
+3. **Compliance Guardrails Still Binding:** Keep zero public affiliate links in the video or caption, never quote `$` or `%` per-lot rebate amounts (`CARE_Rules_MoonieX`), and close with `"คลิปนี้สอนการใช้งานแอป ไม่ใช่คำแนะนำการลงทุน การเทรดมีความเสี่ยงสูง"`.
 
 ## Field notes
 - 2026-09-23 [MISSING] §structure — how long a script will run: measured speech-only rate on the channel's Gemini voice is **16.6 chars/s** (EP54 16.64, EP55 16.62, silencedetect on the real TTS files). EP55: 2,470 spoken chars → a 167.66 s TTS track. Estimate from that, never from a finished cut's length divided by the script's characters. That shortcut gave the CTO 22 chars/s and a 110 s forecast that was 52 % off · evidence: task-77a2e043 RUNLOG.md → §The section structure, How long it will run (merged with the correction below: 16.6 kept as the speech-only rate) · status: promoted
@@ -207,3 +218,4 @@ need to be hand-formatted, but a writer who knows the rules writes cleaner input
 - 2026-10-01 [MISSING] §compliance — the standard names WikiFX as the only source and has no rule for a CEO-supplied topic whose source is an anonymous or AI-labelled social post accusing a named company (here: a Facebook post alleging a rating site takes about $10,000 from brokers); CEO ruled for that case: tell it in first person as someone who found a post, every claim as "เขาอ้างว่า" (never in the channel own voice, never as fact), the post author and page censored, the AI label left visible, and the sharpest sentence of the post (retaliation by score cuts) left out by the CMO · evidence: CEO order 2026-10-01 (EP59), prototypes/bl59-script/RUNLOG.md · status: pending
 - 2026-10-01 [promoted] §length forecast — the pending note above is confirmed by two more independent scripts: EP59 1,086 chars → 94.08 s (11.54 chars/s) and EP60 1,028 chars → 90.23 s (11.39 chars/s), both estimated at 73-82 s from the old 13.2-14.7 range; with EP58 (12.1) that is three runs; the rule body now carries 11.4-12.1 chars/s for ~27-character lines and keeps the old range as [SUPERSEDED] for ~54-character lines · evidence: Mac CTO #671f688f report on task-47ab0231 (ffprobe), Drive 1gkEN_ot34e1Gfto8y-3thB4rX8qzM29O and 1NI696i5XzNPgLLV2AMYiptjzglV7onIN · status: promoted
 - 2026-10-13 [MISSING] §compliance — no rule for an episode whose numbers come from a broker's OWN pages (EP61: Tickmill account pages) rather than WikiFX, and none for hashtags: `#Tickmill` in the caption would have read as promotion of a named broker; CMO dropped it. Rule 1 allows naming a broker the channel earns nothing from, and the CEO's answer to "does the channel earn from it" must be on record before the script is approved · evidence: EP61 CAPTION.md, CEO Q1 13 Oct (STATUS.md in a16ca562) · status: pending
+- 2026-12-17 [MISSING] §Tutorial Mode — added Customer-Care Step-by-Step Tutorial Mode (`[STEP-1..N]`, polite `Charon` `ครับ` register, pre-answering `08:00–12:00` next-day payout schedule, `$0`/ineligible edge cases, zero public links/rate promises) for detailed self-service guides sent to customers in Care chat (`CMO_Procedure_BlackLiquidity_Cut` §5a.5 Module M14) · evidence: CEO ruling 2026-12-17, Q-20261217-1533-2ce2, Q-20261217-1548-5478 → §Customer-Care Step-by-Step Tutorial Mode · status: promoted
