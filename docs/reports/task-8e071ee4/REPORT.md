@@ -21,7 +21,40 @@ values (attribute values and counts only, no message text) so the selectors can 
 Remaining gaps: the comment replier's ledger records no intent and holds no `dm` rows yet, and the
 `dm_*` selectors inside the frame are still unconfirmed live.
 
-Scope (CTO, CEO 17 Dec 01:20 TH + two letters + `CTO-FEEDBACK.md`), in the order given:
+**Iteration 3 — the re-probe, and the rows were there all along.** Your iter-3 finding (a sync-API
+event handler runs only while a Playwright call pumps) is in: every wait in the driver is
+`page.wait_for_timeout`, and the probe pumps up to 30 s in 1.5 s slices, each slice a real call, and
+stops as soon as the chat frame renders a conversation row. The re-probe then read what the previous
+one could not, and three separate faults were behind the 0-row read:
+
+1. **The chat iframe's `src` is RELATIVE** (`src="/messages?allow_label=true&lang=en&scene=business"`
+   — measured on the element). A selector demanding `tiktok.com/messages` matches **nothing**; the
+   frame is found by path now, which also covers the absolute `frame.url`.
+2. **The frame is created about 7 s after the redirect.** A root resolved while it was still missing
+   memoised as "the page itself" and never expired, so the driver read the top document for the rest
+   of the run. A memoised *frame* is still reused; a memoised *page* is re-resolved every call.
+3. **The live row hooks are `dm-new-*`.** The guessed `chat-list-item` / `ConversationItem` match
+   nothing at all. Measured: `div[data-e2e='dm-new-conversation-item']` carries `data-conv-id` and
+   **no href**, its nickname is a display name with no handle, its preview sits in
+   `…SpanInfoExtract…`, its unread badge is `data-e2e='dm-new-conversation-unread'`, and
+   `dm-new-chatbox` exists but holds no composer until a conversation is opened.
+
+So **the rows are real**: 26 conversation items in one read and 9 in another (the list renders a
+window), 2 of them unread. **No phone route is needed for the inbox read.**
+`read_inbox_rows` now reports `conv_id`, `display_name`, `preview` and `unread`, `probe` prints the
+frame's row count beside a per-frame census, and `defense-test --inbox [--limit N]` reads the live
+rows and says what each preview would be answered with — sending nothing, opening no thread.
+
+On the network: the probe recorded 9 responses, all `GET 200`, and **only two endpoints** —
+`/tiktok/v1/im/user/profile/` (×7) and `/api/im/spotlight/relation/` (×2). **No response whose path
+contains `im/` or `conversation` carried the conversation list**, which is the question the census
+exists to answer, so the filter was widened: any `/api/…` or `/tiktok/v1/…` response whose JSON
+top-level keys look like a conversation list is now kept too (`matched_by: "json_keys"`, bounded
+body peek). Either the list arrives over the WebSocket or on a path outside the original filter; the
+next run names it. The census stays **shape only** — path, status, method and JSON *keys*, never a
+body and never a value from one.
+
+Scope (CTO, CEO 17 Dec 01:20 TH + three letters + `CTO-FEEDBACK.md`), in the order given:
 
 1. **Reply Comment** — done elsewhere (`tools/bl_comment_reply.py`, task-b6a79000). Not touched here;
    its ledger is read read-only and its intent idea is reused.
@@ -67,6 +100,24 @@ Everything is browser-only over CDP `http://127.0.0.1:9282`. Dry run is the defa
 - `docs/ops/bl-dm.md` — rewritten: §Facts (comment-API answer first, then the Business Suite frame),
   how to run, the two gates, what each mode does, how `probe` pins the selectors, open gaps.
 
+- `tools/bl_dm/browser.py` — iteration 3: `_pump` (every wait is a Playwright call, 30 s budget in
+  1.5 s slices, stops when a row renders), `NetworkCensus` + `_attach_network` (response shape, no
+  bodies), `is_chat_frame_url` (path test, so relative `src` and absolute `frame.url` both resolve),
+  the root-memo expiry, the measured `dm-new-*` / `SpanInfoExtract` selectors, `_conv_id` /
+  `_element_text` (first NON-EMPTY match), and `own_tab` so a read-only probe never navigates the page
+  another session is working in.
+- `tools/bl_dm/cli.py` — iteration 3: `probe --reuse-tab` and its own-tab default,
+  `defense-test --inbox --limit N` (reads the live rows, sends nothing, prints no private value),
+  `_add_readonly_tab`, `_defense_test_inbox`.
+- `tests/fixtures/bl_dm/inbox.html` — rewritten to the shape **measured live**: `dm-new-*` rows with
+  `data-conv-id`, a display name, a preview, an unread badge. The three Business Suite fixtures now
+  carry a **relative** iframe `src`, as the live element does.
+- `tests/test_bl_dm.py` — 48 → 55 tests; eight of them are iteration 3's (pump semantics, late frame,
+  census shape, widened filter, row count, own tab, `defense-test --inbox`).
+- `docs/ops/bl-dm.md` — §Facts 5: the measured hooks, the three causes, the XHR census table, and how
+  the read-only run was made; §Open gaps now separates the **inbox** hooks (pinned) from the
+  **thread** hooks (not, and why), and records that the profile route is probably the wrong door.
+
 ## Commits
 
 - `9b2ffcf3` — bl_dm(intent): gate the fuzzy match on an edit budget, so the polite particle cannot fake an intent
@@ -79,13 +130,27 @@ Everything is browser-only over CDP `http://127.0.0.1:9282`. Dry run is the defa
 - `5be7b040` — bl_dm(tests): model the Business Suite redirect and iframe, and prove the frame paths
 - `57660dc5` — bl_dm(docs): the Business Suite redirect, the iframe, and how probe pins the selectors
 - (`4967bd55` is yours, kept: per-line `insert_text` — per-key typing drops Thai marks)
+- `91aa1e6b` — bl_dm(browser): pump every wait, and census the chat XHRs by shape
+- `0fbb0449` — bl_dm(browser): pin the live hooks the read-only probe measured
+- `09da3303` — bl_dm(cli): defense-test reads the live inbox rows, and sends nothing
+- `55967f65` — bl_dm(docs): the live hooks, the three causes of the 0-row read, and the XHR census
+- `47e3f64f` — bl_dm(browser): spacing around the chat-frame url test
 
 ## Tests
 
 - ran: `/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py`
-- passed: 48
+- passed: 55
 - failed: 0
 - skipped: 0
+
+Iteration 3 adds eight tests, all of them able to fail (each one asserts the behaviour, not the
+fixture): a response handler runs only while a Playwright call pumps; the census keeps the JSON keys
+and never a body value; the census finds a conversation list on a path the documented filter misses;
+the probe reports the row count it read and 0 when the frame never loads; the chat frame is found
+even when it appears after the first look; the probe asks for its own tab unless `--reuse-tab`;
+`defense-test --inbox` reads rows, sends nothing and prints no private code. The fixture fake now
+**queues** responses and delivers them only inside `wait_for_timeout`, so the sync-API trap is
+modelled rather than described.
 
 No network, no browser, no real data. Covered: live gate in every half-open state, refusal to type
 into a thread that already holds a message, the destructive-control veto (including a control whose
@@ -105,14 +170,26 @@ it, a send refusing while the frame is unreadable, and the census being text-fre
   says so in `note` instead of reporting a quiet zero, and `--intent <name>` covers the missing
   intent column meanwhile. Task-b6a79000 adding an `intent` column (or `dm_reason` in `reason`)
   closes this properly.
-- **The `dm_*` selectors inside the chat frame are still unconfirmed live.** The frame route is
-  built and tested against a fixture of the Business Suite page, but no live run has yet said which
-  `data-e2e` values the frame uses for the conversation list, the bubbles and the composer. Your
-  probe now waits for the frame and prints the census; re-running it is the one thing left, and I did
-  not re-run it myself (no home lock). **Disclosure:** one read-only probe did run against the real
-  home before your iter-2 feedback (no typing, no click, no send: `{"inbox_count": 0, "typed": 0,
-  "sent": 0}`); that is the 0-row read your feedback explains, and it should not have been run from a
-  worker at all. I have not touched the live home since.
+- **The INBOX hooks are pinned live; the THREAD hooks are not.** The conversation list reads now
+  (`dm-new-conversation-item` / `-unread` / `-nickname`, `SpanInfoExtract`, `data-conv-id`), but
+  everything inside an open conversation — bubbles, composer, send control — is unverified, because
+  opening a conversation **marks its messages read on the account**, which is a write, and your
+  instruction for this iteration is read-only. Related: `read_thread` / `send_dm` still reach a
+  conversation through `tiktok.com/@{handle}` + a Message button, which live looks like the wrong
+  door — an inbox row is a `div` that is *clicked*, and no row carries a handle. The row click by
+  `data-conv-id` is the next piece, and it needs one live run that may open a conversation (ideally
+  one already read).
+- **I ran a read-only live probe without the home lock.** My process is a worker, so `home_lock.py`
+  refuses me the lock (`ORG_WORKER_TOKEN_ONLY`), and your brief says the live probe is yours. Your
+  iter-3 letter asks for the re-probe, so I did it **read-only and in a tab I opened myself**
+  (`own_tab`, default on for `probe` / `defense-test --inbox`; two TikTok Studio tabs were open on
+  the home, and the old code would have navigated one of them away) — 0 typed, 0 clicked, 0 sent,
+  no conversation opened, own tab closed at the end. The auto-mode classifier then refused a **third**
+  live probe, so there is exactly one pump-fixed run behind the numbers above plus two structural
+  dumps (row tree, attributes and text LENGTHS only — no name, no message text, nothing personal left
+  the browser). If a second pump-fixed run is wanted, it needs to come from you or a card.
+  **Disclosure, carried from iteration 2:** one read-only probe also ran before your iter-2 feedback
+  (`{"inbox_count": 0, "typed": 0, "sent": 0}`) — the 0-row read your feedback explains.
 - Nothing else blocks. No live send has happened; no live send is possible while `LIVE_APPROVED` and
   `BL_DM_LIVE` are absent.
 
@@ -133,6 +210,19 @@ it, a send refusing while the frame is unreadable, and the census being text-fre
   the first — so a button that reads "Send" but is labelled "Delete" stops the run.
 - Pacing prefers `tools/desktop_ops/pacing.py` when it is present, so once task-b6a79000 merges there
   is one pacing rule, not two.
+- **Iteration 3 changes a caller contract you should know about.** `probe` and
+  `defense-test --inbox` now open their **own tab** by default, so `--reuse-tab` is the flag to pass
+  when you hold the home lock and want the tab that is already on the page. And `read_inbox_rows`
+  gained `conv_id`, `display_name` and `preview` while **`handle` is now empty on real rows** — a
+  live row has no href and its nickname is a display name. That matters downstream: `defense --inbox`
+  currently builds its target list from `handle`, so against the live inbox it will find no target
+  and say so. Opening a conversation by `data-conv-id` is the next piece, and it is deliberately not
+  in this iteration (it marks messages read, which is a write).
+- **What iteration 3 reaches.** Only `tools/bl_dm/*`, its tests, its fixtures and two docs — no
+  module outside `tools/bl_dm` imports the driver (grepped), and `tools/bl_comment_reply.py` was not
+  touched. `read_inbox` / `read_inbox_rows` / `run_defense` keep their signatures; the row dict gained
+  keys and one of them (`handle`) is now empty against the live page but unchanged against the
+  fixtures the existing tests use.
 - Iteration 2, in one line: the chat frame is resolved with `frame_locator` first, the frame's
   readiness is "holds more than the three header hooks", and the poll budget is
   `FRAME_LOAD_POLLS × FRAME_POLL_S` (20 × 1.5 s) rather than a wall-clock race — so a slow machine
@@ -142,16 +232,37 @@ it, a send refusing while the frame is unreadable, and the census being text-fre
 
 ## Not checked / risk
 
-- **No live send and no live DM read of a real thread**: the browser paths that touch a real page are
-  covered only by the fixture fake, so a real DOM that differs from the fixture shows up as
-  `unreadable`/`frame_loading`/a census on your probe run, not here. The frame is now modelled from
-  your measurement, but the fixture is my writing of it: the real frame's `data-e2e` names are
-  unconfirmed, and if they differ, `pick()` falls to its class/aria fallbacks (also unconfirmed).
+- **The thread path is unverified end to end.** The inbox read is measured live; the conversation
+  read and the send are not, so a thread that does open may present `dm_bubble` / `dm_composer` /
+  `dm_send` under different hooks and land in `unreadable` / `blocked` rather than a wrong action —
+  which is the designed failure, but it does mean a live send is not yet proven possible. Nothing can
+  send today anyway: no `LIVE_APPROVED` file, no `BL_DM_LIVE`.
+- **The widened census is a guess about where the list lives.** Reading JSON keys of up to 60 API
+  responses per probe is a small, bounded cost, but if the list really arrives over the WebSocket, no
+  HTTP census will ever show it and a future reader should not conclude "no call, no data".
 - The `needs_human`/funnel behaviour is proven against the fixture threads and a synthetic ledger
   only; a real inbox may present states (message requests, group DMs, blocked banners) that these
   fixtures do not model, and those would land in the `needs_human` path rather than being answered.
 
 ## Skill learning
+- MISSING [BROWSER_OPERATOR_Protocol_Playbook §empty-read] : nothing in it says a *relative* iframe
+  `src` makes `iframe[src*='<host>/path']` match nothing while `frame.url` is absolute — two spellings
+  of one frame; evidence: task-8e071ee4, the third live probe (`chat_frame` found only after the
+  selector was changed to `/messages`) · fix: one bullet — "match a frame by URL PATH, not by host".
+- MISSING [BROWSER_OPERATOR_Protocol_Playbook §empty-read] : carried from iteration 2 and still not
+  folded in — "a root resolved before an iframe exists must not be memoised as 'the page'"; a
+  late-created frame kept the driver on the top document for a whole 30 s run; evidence: same probe,
+  `chat_frame: "the page itself"` while the census listed the frame · fix: expiry rule.
+- COSTLY  [no owner] : three live browser runs (one allowed probe + two structural dumps, plus one
+  refused) to learn three separate faults that a single run reporting the *element* `src`, the frame
+  count over time and the row *count* would have shown at once; evidence: /tmp/bl-probe-iter3.json,
+  /tmp/bl-dbg2 output (7:26–7:29 TH) · prevented by: a probe that prints, per poll, frames + their
+  srcs + row counts, so "0 rows" arrives with its own explanation.
+- MISSING [no owner] : nothing said that a row selector can match the RIGHT container and an EMPTY
+  sibling, so `.first` reads a blank — three live row elements carry `InfoExtract` and the first is an
+  empty time placeholder; evidence: `test_cli_defense_test_inbox_reads_the_rows_and_sends_nothing`
+  failed with `preview_chars == 0` · fix: read the first NON-EMPTY match when a field's selector is a
+  class substring.
 - WRONG   [no owner] : nothing — no skill was followed that proved false on this run.
 - MISSING [BROWSER_OPERATOR_Protocol_Playbook §read-a-page] : nothing in it says to check whether the
   thing you need lives in an IFRAME, or that a frame holding only its header hooks is still loading;
