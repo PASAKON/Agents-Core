@@ -6,9 +6,10 @@ owner: COO
 audience: [all]
 created_by: agent
 author: {role: coo, date: "2026-12-17"}
-improved_by: []
+improved_by:
+  - {role: coo, date: "2026-12-18", what: "Added @black_liquidity tutorial video clip registry (7720336115638652181 & 7720301193716616468), standalone copyable CodeXM bubble rule, and pointer to COO_Standard_LunarChatClosing"}
 aka: []
-verified: "2026-12-17"
+verified: "2026-12-18"
 refresh_after: "2027-01-17"
 ---
 
@@ -37,6 +38,10 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 |---|---|---|---|
 | **XM** | `Mooniex (BlackLiquidity)` (`ID 1371560`, `AR`) | **`898DY`** | **สมัครเปิดบัญชีจริง:** `https://clicks.pipaffiliates.com/c?c=1371560&l=th&p=1`<br>**หน้าหลัก XM:** `https://clicks.pipaffiliates.com/c?c=1371560&l=th&p=0` |
 | **Exness** | `Mooniex (BlackLiquidity)` (`campaign=45776`) | **`111155019`** | **สมัครเปิดบัญชีใหม่:** `https://one.exnessonelink.com/a/111155019/?campaign=45776`<br>**ย้ายพาร์ทเนอร์ (`เปลี่ยน Partner`):** `https://one.exnessonelink.com/a/111155019` |
+
+**`@black_liquidity` Favorited Tutorial Clips for 1-on-1 DM Closing (`COO_Standard_LunarChatClosing`):**
+- **เปิดพอร์ตเพิ่ม รับเงินคืนรีเบต (สำหรับคนที่มีบัญชี XM อยู่แล้ว):** `https://www.tiktok.com/@black_liquidity/video/7720336115638652181`
+- **วิธีโอนเงินคืน เข้าพอร์ต MT5 (จาก XM MyWallet):** `https://www.tiktok.com/@black_liquidity/video/7720301193716616468`
 
 ### C. `MoonieX Official` (`LINE OA @mooniex` & LINE OpenChat Groups `MoonieX VIP` / `MoonieX TradeTech`)
 
@@ -71,6 +76,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 
 - Approval and public-repo secrecy rules → `ALL_Rules_Approvals`, `ALL_Rules_Secrets`
 - Customer Care rebate & back-pay rules → `CARE_Rules_MoonieX`
+- 1-on-1 DM 3–5 turn friend-first closing, tutorial video & standalone code bubble → `COO_Standard_LunarChatClosing`
 - Creating or modifying campaigns → `COO_Procedure_PartnerCampaigns`
 
 ## Field notes
