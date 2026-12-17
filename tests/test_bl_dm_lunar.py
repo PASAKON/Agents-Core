@@ -46,9 +46,9 @@ def test_stage1_and_stage2_multi_turn_xm_existing_account_reaches_stage3b() -> N
     assert decision.action == "reply"
     assert decision.stage == "stage3b_xm_existing_additional_account"
     assert decision.broker == "xm"
-    assert "ไม่ต้องสมัครใหม่" in decision.reply_text
-    assert "SYNTH_REBATE" in decision.reply_text
-    assert "MT5 ID" in decision.reply_text
+    assert "เปิดบัญชีจริงเพิ่ม" in decision.reply_text
+    assert decision.reply_text.splitlines()[-1] == "SYNTH_REBATE"
+    assert "MT5" in decision.reply_text
     _assert_clean_lunar_reply(decision.reply_text)
 
 
@@ -70,20 +70,29 @@ def test_exness_already_trading_asks_migrate_vs_new_first_stage3a1() -> None:
 
 
 def test_exness_stage2_then_migrate_then_mt5_verify_full_5_turn_journey() -> None:
-    """Full 5-turn Exness journey:
-    Turn 1: asks how to get Exness spread cashback -> Stage 2 asks existing-vs-new.
-    Turn 2: says 'มีครับ' -> Stage 3A.1 asks migrate vs new email.
-    Turn 3: picks 'ย้ายพาร์ทเนอร์ครับ' -> Stage 3A.2a sends Change Partner steps + Partner ID.
-    Turn 4: sends MT5 ID '12345678' -> Stage 5 confirms verified when Partner API returns True.
+    """Full 5-turn Exness journey (CEO 3-5 turn rapport flow):
+    Turn 1: asks how to get Exness spread cashback -> Stage 1B asks rebate history ('เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ').
+    Turn 2: says 'ยังไม่เคยครับ' -> Stage 2 gives warm reassurance + asks existing-vs-new.
+    Turn 3: says 'มีครับ' -> Stage 3A.1 asks migrate vs new email.
+    Turn 4: picks 'ย้ายพาร์ทเนอร์ครับ' -> Stage 3A.2a sends Change Partner steps + Partner ID.
+    Turn 5: sends MT5 ID '12345678' -> Stage 5 confirms verified when Partner API returns True.
     """
     t1 = [{"side": "peer", "text": "ขอคืนค่าเสปรดจาก exness ยังไงครับ"}]
-    d1 = plan_lunar_turn(t1, private_vars=SYNTH_PRIVATE_VARS)
+    d1_q2 = plan_lunar_turn(t1, private_vars=SYNTH_PRIVATE_VARS)
+    assert d1_q2.stage == "stage1b_qualify_rebate_history"
+    assert "เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ" in d1_q2.reply_text
+    assert "https://" not in d1_q2.reply_text
+    _assert_clean_lunar_reply(d1_q2.reply_text)
+
+    t1b = t1 + [{"side": "self", "text": d1_q2.reply_text}, {"side": "peer", "text": "ยังไม่เคยครับ"}]
+    d1 = plan_lunar_turn(t1b, private_vars=SYNTH_PRIVATE_VARS)
     assert d1.stage == "stage2_qualify_existing_account"
+    assert "ได้ครับ เดี๋ยวผมช่วยดูให้ครับ" in d1.reply_text
     assert "มีบัญชี Exness อยู่แล้ว หรือยังไม่มีบัญชีครับ" in d1.reply_text
     assert "https://" not in d1.reply_text
     _assert_clean_lunar_reply(d1.reply_text)
 
-    t2 = t1 + [{"side": "self", "text": d1.reply_text}, {"side": "peer", "text": "มีครับ"}]
+    t2 = t1b + [{"side": "self", "text": d1.reply_text}, {"side": "peer", "text": "มีครับ"}]
     d2 = plan_lunar_turn(t2, private_vars=SYNTH_PRIVATE_VARS)
     assert d2.stage == "stage3a_exness_ask_migrate_vs_new"
     _assert_clean_lunar_reply(d2.reply_text)
@@ -119,7 +128,7 @@ def test_exness_stage2_then_migrate_then_mt5_verify_full_5_turn_journey() -> Non
 
 
 def test_shared_clip_plus_text_is_not_blocked_as_media_only() -> None:
-    """Sharing a clip or unsupported card followed by 'คืนสเปรดยังไงครับ' + 'Xm' qualifies Stage 2."""
+    """Sharing a clip or unsupported card followed by 'คืนสเปรดยังไงครับ' + 'Xm' enters Q2 rebate history."""
     history = [
         {
             "side": "peer",
@@ -132,13 +141,13 @@ def test_shared_clip_plus_text_is_not_blocked_as_media_only() -> None:
     ]
     decision = plan_lunar_turn(history, private_vars=SYNTH_PRIVATE_VARS)
     assert decision.action == "reply"
-    assert decision.stage == "stage2_qualify_existing_account"
+    assert decision.stage == "stage1b_qualify_rebate_history"
     assert decision.broker == "xm"
-    assert "มีบัญชี XM อยู่แล้ว หรือยังไม่มีบัญชีครับ" in decision.reply_text
+    assert "เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ" in decision.reply_text
     _assert_clean_lunar_reply(decision.reply_text)
 
 
-def test_unsupported_placeholder_plus_broker_name_qualifies_stage2() -> None:
+def test_unsupported_placeholder_plus_broker_name_qualifies_stage1b() -> None:
     history = [
         {
             "side": "peer",
@@ -148,7 +157,7 @@ def test_unsupported_placeholder_plus_broker_name_qualifies_stage2() -> None:
     ]
     decision = plan_lunar_turn(history, private_vars=SYNTH_PRIVATE_VARS)
     assert decision.action == "reply"
-    assert decision.stage == "stage2_qualify_existing_account"
+    assert decision.stage == "stage1b_qualify_rebate_history"
     assert decision.broker == "exness"
     _assert_clean_lunar_reply(decision.reply_text)
 
@@ -347,8 +356,8 @@ def test_cli_defense_test_and_run_defense_with_lunar_engine(tmp_path) -> None:
     assert "SYNTH_REBATE" in by_cid["0:1:xm_multi:self"]["first_message_text"]
 
     assert by_cid["0:1:exness_new_req:self"]["action"] == "would_reply"
-    assert by_cid["0:1:exness_new_req:self"]["reply_kind"] == "stage2_qualify_existing_account"
-    assert "มีบัญชี Exness อยู่แล้ว หรือยังไม่มีบัญชีครับ" in by_cid["0:1:exness_new_req:self"]["first_message_text"]
+    assert by_cid["0:1:exness_new_req:self"]["reply_kind"] == "stage1b_qualify_rebate_history"
+    assert "เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ" in by_cid["0:1:exness_new_req:self"]["first_message_text"]
 
     assert by_cid["0:1:media_only:self"]["action"] == "needs_human"
     assert by_cid["0:1:media_only:self"]["reason"] == "video"
@@ -403,7 +412,7 @@ def test_exness_partner_link_and_bio_link_zero_url_in_dm_mode() -> None:
         private_vars=pvars_bio,
     )
     assert "https://" not in d_bio_xm_new.reply_text
-    assert "898DY" in d_bio_xm_new.reply_text
+    assert d_bio_xm_new.reply_text.splitlines()[-1] == "898DY"
     _assert_clean_lunar_reply(d_bio_xm_new.reply_text)
 
     d_bio_ex_new = plan_lunar_turn(
@@ -413,4 +422,52 @@ def test_exness_partner_link_and_bio_link_zero_url_in_dm_mode() -> None:
     assert "https://" not in d_bio_ex_new.reply_text
     assert "โปรไฟล์ช่อง" in d_bio_ex_new.reply_text
     _assert_clean_lunar_reply(d_bio_ex_new.reply_text)
+
+
+def test_xm_3_to_5_turn_rapport_plus_pinned_tutorial_video_and_standalone_code_bubble() -> None:
+    pvars = {
+        **SYNTH_PRIVATE_VARS,
+        "xm_rebate_code": "898DY",
+        "link_delivery_mode": "bio_link",
+        "xm_existing_video_url": "https://www.tiktok.com/@black_liquidity/video/7720336115638652181",
+        "xm_payout_video_url": "https://www.tiktok.com/@black_liquidity/video/7720301193716616468",
+    }
+    # Turn 1: Q1 Broker
+    h1 = [{"side": "peer", "text": "สนใจรับเงินคืนสเปรดครับ"}]
+    d1 = plan_lunar_turn(h1, private_vars=pvars)
+    assert d1.stage == "stage1_identify_broker"
+    _assert_clean_lunar_reply(d1.reply_text)
+
+    # Turn 2: Q2 Rebate History
+    h2 = h1 + [{"side": "self", "text": d1.reply_text}, {"side": "peer", "text": "ใช้ XM ครับ"}]
+    d2 = plan_lunar_turn(h2, private_vars=pvars)
+    assert d2.stage == "stage1b_qualify_rebate_history"
+    assert "เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ" in d2.reply_text
+    _assert_clean_lunar_reply(d2.reply_text)
+
+    # Turn 3: Q3 Warm Reassurance + Existing Account
+    h3 = h2 + [{"side": "self", "text": d2.reply_text}, {"side": "peer", "text": "ยังไม่เคยครับ"}]
+    d3 = plan_lunar_turn(h3, private_vars=pvars)
+    assert d3.stage == "stage2_qualify_existing_account"
+    assert "ได้ครับ เดี๋ยวผมช่วยดูให้ครับ" in d3.reply_text
+    _assert_clean_lunar_reply(d3.reply_text)
+
+    # Turn 4: Minimal Stage 3B -> [video_url, minimal_step, standalone '898DY']
+    h4 = h3 + [{"side": "self", "text": d3.reply_text}, {"side": "peer", "text": "มีบัญชีอยู่แล้วครับ"}]
+    d4 = plan_lunar_turn(h4, private_vars=pvars)
+    assert d4.stage == "stage3b_xm_existing_additional_account"
+    bubbles = d4.reply_text.splitlines()
+    assert bubbles == [
+        "https://www.tiktok.com/@black_liquidity/video/7720336115638652181",
+        "ทำตามคลิปนี้ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ",
+        "898DY",
+    ]
+    _assert_clean_lunar_reply(d4.reply_text)
+
+    # Follow-up: Payout / MyWallet transfer video
+    h5 = h4 + [{"side": "self", "text": d4.reply_text}, {"side": "peer", "text": "จ่ายรีเบตยังไงครับ"}]
+    d5 = plan_lunar_turn(h5, private_vars=pvars)
+    assert d5.stage == "kb_payout_channel"
+    assert d5.reply_text.splitlines()[0] == "https://www.tiktok.com/@black_liquidity/video/7720301193716616468"
+    _assert_clean_lunar_reply(d5.reply_text)
 

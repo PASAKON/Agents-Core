@@ -164,6 +164,20 @@ NO_ACCOUNT_EXPLICIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Explicit rebate-history statements & admin rebate-history question
+NO_REBATE_HISTORY_EXPLICIT_RE = re.compile(
+    r"(?:ไม่เคย(?:ได้)?รับ(?:เงินคืน|รีเบต|รีเบท)|ยังไม่เคย(?:ได้)?รับ(?:เงินคืน|รีเบต|รีเบท)|ไม่เคยได้(?:รีเบต|รีเบท))",
+    re.IGNORECASE,
+)
+HAS_REBATE_HISTORY_EXPLICIT_RE = re.compile(
+    r"(?:เคย(?:ได้)?รับ(?:เงินคืน|รีเบต|รีเบท)(?:อยู่|มา)?|รับ(?:รีเบต|รีเบท)อยู่)",
+    re.IGNORECASE,
+)
+ADMIN_ASKED_REBATE_HISTORY_RE = re.compile(
+    r"(?:เคย(?:ขอ)?รับ(?:เงินคืน)?(?:รีเบต|รีเบท)|เคยได้(?:รับ)?(?:รีเบต|รีเบท))",
+    re.IGNORECASE,
+)
+
 # Short contextual yes/no answers when previous admin turn asked "มีบัญชี ... อยู่แล้วไหมครับ"
 ADMIN_ASKED_HAS_ACCOUNT_RE = re.compile(
     r"(?:มีบัญชี.*อยู่แล้ว|หรือยังไม่มีบัญชี|มีพอร์ต.*อยู่แล้ว)",
@@ -236,6 +250,8 @@ class ConversationFacts:
     intent: str | None = None          # "rebate" | "vip" | "ea" | "open_account"
     colliding_intents: bool = False
     broker: str | None = None          # "xm" | "exness" | "other"
+    has_received_rebate_before: bool | None = None
+    admin_already_passed_rebate_q: bool = False
     has_existing_account: bool | None = None
     has_trading_experience: bool | None = None
     exness_route_preference: str | None = None  # "migrate" | "new_account"
@@ -385,10 +401,12 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
                 b = _detect_broker_in_text(t)
                 if b in ("xm", "exness"):
                     facts.broker = b
+            if ADMIN_ASKED_HAS_ACCOUNT_RE.search(t) or ADMIN_ASKED_EXNESS_PREF_RE.search(t):
+                facts.admin_already_passed_rebate_q = True
             if any(
                 kw in t
                 for kw in (
-                    "ส่งเลข MT5 ID",
+                    "ส่งเลข MT5",
                     "ช่องรหัสพันธมิตร",
                     "เปลี่ยน Partner",
                     "สมัครเปิดบัญชี",
@@ -428,6 +446,17 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
             facts.broker = b
             if b in ("xm", "exness"):
                 facts.has_trading_experience = True
+
+        # Rebate history detection (explicit OR contextual answer to Q2)
+        if NO_REBATE_HISTORY_EXPLICIT_RE.search(t):
+            facts.has_received_rebate_before = False
+        elif HAS_REBATE_HISTORY_EXPLICIT_RE.search(t):
+            facts.has_received_rebate_before = True
+        elif prev_admin_text and ADMIN_ASKED_REBATE_HISTORY_RE.search(prev_admin_text):
+            if SHORT_NO_RE.match(t) or "ไม่เคย" in t or "ยัง" in t:
+                facts.has_received_rebate_before = False
+            elif SHORT_YES_RE.match(t) or "เคย" in t:
+                facts.has_received_rebate_before = True
 
         # Existing account detection (explicit OR contextual answer to admin's prior question)
         if NO_ACCOUNT_EXPLICIT_RE.search(t):
@@ -528,6 +557,11 @@ def _resolve_vars(private_vars: Mapping[str, str] | None) -> dict[str, str]:
     link_delivery_mode = (raw.get("link_delivery_mode") or "direct_link").strip().lower()
     vip_link = (raw.get("vip_link") or "").strip()
     line_oa_link = (raw.get("line_oa_link") or "").strip()
+    xm_existing_video_url = (raw.get("xm_existing_video_url") or "").strip()
+    xm_new_video_url = (raw.get("xm_new_video_url") or "").strip()
+    xm_payout_video_url = (raw.get("xm_payout_video_url") or "").strip()
+    exness_migrate_video_url = (raw.get("exness_migrate_video_url") or "").strip()
+    exness_new_video_url = (raw.get("exness_new_video_url") or "").strip()
     return {
         "xm_rebate_code": xm_rebate,
         "xm_code": xm_rebate,
@@ -541,6 +575,11 @@ def _resolve_vars(private_vars: Mapping[str, str] | None) -> dict[str, str]:
         "link_delivery_mode": link_delivery_mode,
         "vip_link": vip_link,
         "line_oa_link": line_oa_link,
+        "xm_existing_video_url": xm_existing_video_url,
+        "xm_new_video_url": xm_new_video_url,
+        "xm_payout_video_url": xm_payout_video_url,
+        "exness_migrate_video_url": exness_migrate_video_url,
+        "exness_new_video_url": exness_new_video_url,
     }
 
 
@@ -618,6 +657,7 @@ def plan_lunar_turn(
     facts_summary = {
         "intent": facts.intent,
         "broker": facts.broker,
+        "has_received_rebate_before": facts.has_received_rebate_before,
         "has_existing_account": facts.has_existing_account,
         "exness_route_preference": facts.exness_route_preference,
         "mt5_id": facts.mt5_id,
@@ -768,7 +808,8 @@ def plan_lunar_turn(
 
     if PAYOUT_CHANNEL_QUESTION_RE.search(peer_text):
         if facts.broker == "xm":
-            reply = "ของ XM ยอดรีเบตจะโอนเข้ากระเป๋า MyWallet ในพื้นที่สมาชิกให้เช็คและถอนได้ครับ"
+            base_line = "ของ XM ยอดรีเบตเข้ากระเป๋า MyWallet ทุกเช้า โอนเข้าพอร์ต MT5 หรือถอนออกได้เลยครับ"
+            reply = f"{v['xm_payout_video_url']}\n{base_line}" if v["xm_payout_video_url"] else base_line
         elif facts.broker == "exness":
             reply = "ของ Exness ยอดรีเบตจะโอนเข้าบัญชีเทรดอัตโนมัติในช่วงเช้าของทุกวันครับ"
         else:
@@ -882,17 +923,13 @@ def plan_lunar_turn(
         if facts.has_existing_account is False or facts.has_trading_experience is False:
             # Beginner with no broker yet -> LuNar rule #5: recommend XM first (1 broker only, ask before link)
             xm_code = v["xm_vip_new_code"] if facts.intent == "vip" else v["xm_rebate_code"]
-            if facts.consecutive_admin_questions >= 2:
+            if facts.consecutive_admin_questions >= 3:
                 if v["link_delivery_mode"] == "bio_link":
-                    reply = (
-                        f"สำหรับมือใหม่แนะนำเริ่มกับ XM ครับ กดลิงก์หน้าโปรไฟล์ช่องเราหรือเข้าแอป XM เปิดบัญชี MT5 Standard\n"
-                        f"ช่องรหัสพันธมิตรกรอกรหัส {xm_code} เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
-                    )
+                    step_line = "สำหรับมือใหม่แนะนำเริ่มกับ XM เปิดบัญชี MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง แล้วส่งเลข MT5 มาเช็กครับ"
                 else:
-                    reply = (
-                        f"สำหรับมือใหม่แนะนำเริ่มกับ XM ครับ สมัครที่ {v['xm_link']}\n"
-                        f"เลือก MT5 Standard ใส่รหัสพันธมิตร {xm_code} เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
-                    )
+                    step_line = f"สำหรับมือใหม่แนะนำเริ่มกับ XM สมัครที่ {v['xm_link']} เลือก MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง แล้วส่งเลข MT5 มาเช็กครับ"
+                bubbles = [b for b in (v["xm_new_video_url"], step_line, xm_code) if b]
+                reply = "\n".join(bubbles)
                 return LunarDecision(
                     action="reply",
                     stage="stage3c_xm_new_beginner_direct",
@@ -919,10 +956,28 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
-    # 10. Stage 2 — Broker known (XM or Exness), Existing-Account status unknown -> ask 1 question
+    # 9b. Stage 1B — Rebate History Rapport Question (Q2 of CEO's 3-5 turn conversational flow)
+    if (
+        (facts.intent or "rebate") == "rebate"
+        and facts.has_received_rebate_before is None
+        and not facts.admin_already_passed_rebate_q
+        and facts.has_existing_account is not False
+    ):
+        reply = f"{greet}เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ"
+        return LunarDecision(
+            action="reply",
+            stage="stage1b_qualify_rebate_history",
+            reply_text=reply,
+            broker=facts.broker,
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
+    # 10. Stage 2 — Broker & Rebate History known, Existing-Account status unknown -> warm reassurance + Q3
     if facts.has_existing_account is None:
         broker_label = "XM" if facts.broker == "xm" else "Exness"
-        reply = f"{greet}ตอนนี้มีบัญชี {broker_label} อยู่แล้ว หรือยังไม่มีบัญชีครับ"
+        warm = "ได้ครับ เดี๋ยวผมช่วยดูให้ครับ " if had_admin_turn else greet
+        reply = f"{warm}ตอนนี้มีบัญชี {broker_label} อยู่แล้ว หรือยังไม่มีบัญชีครับ"
         return LunarDecision(
             action="reply",
             stage="stage2_qualify_existing_account",
@@ -940,7 +995,7 @@ def plan_lunar_turn(
             else f"Partner ID {v['exness_partner_id']}"
         )
         if facts.exness_route_preference is None:
-            if facts.consecutive_admin_questions >= 2:
+            if facts.consecutive_admin_questions >= 4:
                 if v["link_delivery_mode"] == "bio_link":
                     reply = (
                         "เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ตพิมพ์ เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ\n"
@@ -1015,19 +1070,16 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
-    # 12. Stage 3B — XM + Existing Account (MIGRATION-V2 CASE B: NO new registration, NO new email)
+    # 12. Stage 3B — XM + Existing Account (MINIMAL step + tutorial clip + 100% standalone code bubble)
     if facts.broker == "xm" and facts.has_existing_account is True:
         xm_code = v["xm_vip_existing_code"] if facts.intent == "vip" else v["xm_rebate_code"]
-        if facts.intent == "vip":
-            reply = (
-                f"ไม่ต้องสมัครใหม่ครับ แค่ล็อกอิน XM เดิม กดเปิดบัญชีจริงเพิ่ม เลือก MT5 Standard\n"
-                f"ช่องรหัสพันธมิตรกรอก {xm_code} เปิดเสร็จส่งเลข MT5 ID มาให้แอดมินตรวจรับลิงก์กลุ่ม VIP ได้เลยครับ"
-            )
+        if v["xm_existing_video_url"]:
+            step_line = "ทำตามคลิปนี้ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"
+            bubbles = [v["xm_existing_video_url"], step_line, xm_code]
         else:
-            reply = (
-                f"ไม่ต้องสมัครใหม่หรือใช้อีเมลใหม่ครับ แค่ล็อกอิน XM เดิม กดเปิดบัญชีจริงเพิ่ม เลือก MT5 Standard\n"
-                f"ช่องรหัสพันธมิตรกรอก {xm_code} เปิดเสร็จส่งเลข MT5 ID มาให้แอดมินตรวจครับ รีเบตจะเข้าบัญชีใหม่นี้ครับ"
-            )
+            step_line = "ล็อกอิน XM เดิม กดเปิดบัญชีจริงเพิ่ม MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"
+            bubbles = [step_line, xm_code]
+        reply = "\n".join(bubbles)
         return LunarDecision(
             action="reply",
             stage="stage3b_xm_existing_additional_account",
@@ -1040,15 +1092,11 @@ def plan_lunar_turn(
     # 13. Stage 3C — New User Registration (has_existing_account is False)
     if facts.broker == "exness":
         if v["link_delivery_mode"] == "bio_link":
-            reply = (
-                "กดลิงก์ที่หน้าโปรไฟล์ช่อง @black_liquidity แล้วเลือกปุ่มสมัครเปิดบัญชี Exness ได้เลยครับ\n"
-                "ยืนยันตัวตนแล้วเปิดบัญชีจริง MT5 Standard เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจได้เลยครับ"
-            )
+            step_line = "กดลิงก์หน้าโปรไฟล์ช่อง @black_liquidity เลือกเปิดบัญชี Exness MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กครับ"
         else:
-            reply = (
-                f"สมัครเปิดบัญชี Exness ผ่านลิงก์นี้ได้เลยครับ {v['exness_link']}\n"
-                f"ยืนยันตัวตนแล้วเปิดบัญชีจริง MT5 Standard เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจได้เลยครับ"
-            )
+            step_line = f"สมัคร Exness ผ่านลิงก์ {v['exness_link']} เปิดบัญชีจริง MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กครับ"
+        bubbles = [b for b in (v["exness_new_video_url"], step_line) if b]
+        reply = "\n".join(bubbles)
         return LunarDecision(
             action="reply",
             stage="stage3c_exness_new_registration",
@@ -1060,15 +1108,11 @@ def plan_lunar_turn(
 
     xm_code = v["xm_vip_new_code"] if facts.intent == "vip" else v["xm_rebate_code"]
     if v["link_delivery_mode"] == "bio_link":
-        reply = (
-            f"เข้าแอปหรือเว็บ XM กดสมัครเปิดบัญชีจริง MT5 Standard Leverage 1:1000 ได้เลยครับ\n"
-            f"สำคัญคือช่องรหัสพันธมิตรให้กรอกรหัส {xm_code} เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
-        )
+        step_line = "เข้าแอป XM เปิดบัญชีจริง MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"
     else:
-        reply = (
-            f"สมัครเปิดบัญชี XM ผ่านลิงก์นี้ได้เลยครับ {v['xm_link']}\n"
-            f"เลือกบัญชี MT5 Standard Leverage 1:1000 ช่องรหัสพันธมิตรกรอก {xm_code} แล้วส่งเลข MT5 ID มาตรวจครับ"
-        )
+        step_line = f"สมัคร XM ที่ {v['xm_link']} เลือก MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาเช็กครับ"
+    bubbles = [b for b in (v["xm_new_video_url"], step_line, xm_code) if b]
+    reply = "\n".join(bubbles)
     return LunarDecision(
         action="reply",
         stage="stage3c_xm_new_registration",
