@@ -303,8 +303,12 @@ def parse_review_card_decision(rec: dict[str, Any] | None, ended: bool) -> Revie
             note=note or "(สั่งแก้ไข/ทำใหม่ โดยไม่ได้ระบุข้อความเพิ่มเติม)",
         )
 
-    # Text-only comment without tapping an option button -> revision
+    # Text-only comment without tapping an option button:
+    # - Pure digits (e.g. '25', '1', '34') -> treat as custom_day (1..31 schedules, >31 triggers Ask-Again Safety Card)
+    # - Any prose/mixed comment -> treat as revision
     if choice is None:
+        if note and _PURE_ASCII_DIGITS_RE.fullmatch(note):
+            return ReviewCardDecision(ended=True, action="custom_day", note=note)
         return ReviewCardDecision(
             ended=True,
             action="revision",
