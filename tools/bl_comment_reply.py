@@ -2220,12 +2220,12 @@ def submit_evidence(driver: Driver) -> str:
     return "; ".join(bits)
 
 
-def call_optional(driver: Driver, name: str, *args: Any) -> Any:
+def call_optional(driver: Driver, name: str, *args: Any, **kwargs: Any) -> Any:
     """Call one of the OPTIONAL Driver methods (the id proof, added in iter 6). A driver that does not have it —
     an older fake, a dry-run stand-in — gives None, which is exactly the "no evidence" case the caller falls back
     from. A method that IS there and RAISES is never swallowed: the run has to see it and stop."""
     fn = getattr(driver, name, None)
-    return fn(*args) if callable(fn) else None
+    return fn(*args, **kwargs) if callable(fn) else None
 
 
 def submit_publish(driver: Driver) -> dict | None:
