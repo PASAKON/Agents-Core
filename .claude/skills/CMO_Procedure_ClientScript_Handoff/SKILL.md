@@ -57,13 +57,13 @@ Input: Client/broker campaign brief (PDF/images/text) or client revision notes �
 2. **HARD — Each Telegram message and each copy block must contain ZERO extra text (no `[คลิป 1/4]` header, no greeting, no summary inside the message) (CEO rulings 2026-11-23 & 2026-11-25).**
    **Why hard:** 1-tap copy-paste into client LINE — any extra label inside the Telegram bubble has to be manually deleted before pasting to the client.
 
-3. **HARD — Follow `CMO_Rules_TikTok_Hashtags` (`<= 5` `#tags`, `#ChannelBrand` in Slot `#1`) and `CXO_Rules_GDrive_Filing` (`IRON-RULES §27.2` 5-entry folder layout + MD5 verification) on every script.**
+3. **HARD — Follow `CMO_Rules_TikTok_Hashtags` (`<= 4` AI `#tags` on TikTok reserving Slot `#5` for the CEO; purposeful moderate tags on YouTube/Facebook; `#ChannelBrand` in Slot `#1`) and `CXO_Rules_GDrive_Filing` (`IRON-RULES §27.2` 5-entry folder layout + MD5 verification) on every script.**
    **Why hard:** platform hashtag cap & org filing integrity.
 
 ## Verify
 
 1. `export?mimeType=text/plain` on each `<doc_id>` returns `>200` chars, contains every required client CTA verbatim, and passes `0` forbidden-word hits.
-2. `lib.telegram_out.send_to_ceo` returns `{"ok": True, "reason": None}` for all `N` messages, and each message matches `^Topic: .+\nTags: (#\S+\s*){1,5}\n\nScript: https://docs\.google\.com/document/d/\S+$`.
+2. `lib.telegram_out.send_to_ceo` returns `{"ok": True, "reason": None}` for all `N` messages, and each TikTok message matches `^Topic: .+\nTags: (#\S+\s*){1,4}\n\nScript: https://docs\.google\.com/document/d/\S+$`.
 
 ## Failure modes seen
 
