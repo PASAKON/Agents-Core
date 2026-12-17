@@ -26,7 +26,7 @@ Order, tools, dependencies, cost ceiling, verify checks and node ids live in `fl
 
 ## Rules that hold on every step
 
-1. **HARD — Gate 1 before Lipsync (`ALL_Rules_Approvals`, `Q-20261125-1010-e3b0`).** Never fire paid Lipsync API calls until the CEO taps `ใช้ได้` on the trimmed master `.mp3` in `gate1_audio`. Lock the narration first. Plan only the presenter moments that carry a beat, then obtain the exact spend approval before calling the provider.
+1. **HARD — Gate 1 before Lipsync (`ALL_Rules_Approvals`, `Q-20261125-1010-e3b0`).** Never fire paid Lipsync API calls until the CEO taps `ใช้ได้` on the trimmed master `.mp3` in `gate1_audio`. Lock the narration first. Plan only the presenter moments that carry a beat, then obtain the exact spend approval before calling the provider. **Why hard:** any trim change after Lipsync invalidates every paid avatar clip and wastes real provider credits (`ALL_Rules_Approvals`).
 2. **Spoken-meaning fidelity over verbatim reading.** The CEO speaks naturally and does not read the `Script` word-for-word. During `audio_trim`, keep natural conversational phrasing (`นะครับ`, `เนี่ย`, spontaneous examples) while pruning:
    - **Dead Air** (`> 0.25s` pauses tightened to natural `0.06–0.16s` breaths),
    - **False starts & tongue-slips** (`"ใน และ..."`, `"เขาเรา..."`, `"อาจจะมี เอ่อ..."`),
