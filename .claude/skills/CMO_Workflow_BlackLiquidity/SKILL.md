@@ -204,19 +204,17 @@ note sets `NEEDS_REVISION` and wakes the session to return to `compose` or `edit
 unless the CEO asks.
 Gate: the CEO's approval tap on `/run` (`Q-...`), quoted in `STATUS.md`.
 
-### Step 17 · Publish, `Edit Kit/` archive, and 3-host cleanup [node: publish]
-Do: upon the CEO's approval tap in Step 16, deliver the approved master **without raising a second review card**:
-if approved via `bl-flow-daemon` (`CMO_Procedure_MoonieXPoster_Queue`), it pushes automatically; if approved on a
-direct `ask_run.py` review card (like EP65–EP68), run `tools/tiktok_post.py refresh --account black_liquidity` (if
-needed) then `tools/tiktok_post.py post --account black_liquidity --draft ...` (`SEND_TO_USER_INBOX`) and send the
-standalone Cover + pure 5-hashtag copy-ready Description as **one single Telegram bubble** (`send_media_to_ceo`).
-Immediately upon `SEND_TO_USER_INBOX` (or client review link delivery), run `python3 tools/episode_kit.py archive --drive-episode <folder_id> ...` (`CEO Q-20261213-1754-0163`, `CXO_Rules_GDrive_Filing` §TikTok & Client Episodes):
+### Step 17 · Multi-platform publish (`TikTok Draft` + immediate `YouTube` & `Facebook` API), `Edit Kit/` archive, and 3-host cleanup [node: publish]
+Do: upon the CEO's approval tap in Step 16, deliver the approved organic master across **all 3 platforms without raising a second review card** (`CEO Q-20261217-2055-46fa`, 2026-12-18):
+- **TikTok (`@black_liquidity`):** deliver to **TikTok Draft** (`SEND_TO_USER_INBOX`) + single-bubble Telegram Cover & pure 5-hashtag Description (`send_media_to_ceo`) via `bl-flow-daemon` (`CMO_Procedure_MoonieXPoster_Queue`) or `tools/tiktok_post.py post --account black_liquidity --draft ...`.
+- **YouTube (`@blackliquidityth`, `UCOAepnUB9kmEj75ofIrbgjg`) & Facebook Page (`facebook.com/blackliquidity`):** publish **immediately upon approval via API** (`tools/yt_jadetally.py --channel blackliquidity`, `containsSyntheticMedia=True` + custom cover, and Facebook Page API publisher) with zero links/codes in the video description (`ALL_Rules_HumanVoice` Rule 7). *(Exception: TikTok Shop Basket clips and private Customer-Care App Tutorials do NOT auto-publish publicly to YT/FB unless ordered; historical backlog drips at `2–3` clips/day via `tools/bl_multi_drip.py`, pulling full-quality watermark-free masters from TikTok Studio whenever an older episode has no Drive `Finals/*.mp4`.)*
+Immediately upon multi-platform delivery (or client review link delivery), run `python3 tools/episode_kit.py archive --drive-episode <folder_id> ...` (`CEO Q-20261213-1754-0163`, `CXO_Rules_GDrive_Filing` §TikTok & Client Episodes):
 1. Archive `Audio/` (master + `cues-approved.json` + `voice-takes.tar.gz`), `AI Drafts/` (paid lipsyncs), **`Edit Kit/`** (portable `render.py`, `graphics.cjs`, `compose.html`, `styles.css`, `EDIT-HANDOFF.md` with zero OS-hardcoded Chrome/Puppeteer paths, `Pure-Art.jpg` + `cover.html`, `plates.tar.gz` + `plates.manifest.json` folding `real/` captures & `highlights.json`, `SHARED_ASSETS.json`, and `BUILD.md`), and `Finals/` (clean `Final.mp4`, `Cover.jpg`, `description.txt`).
 2. Verify 100% per-file `md5Checksum` read-back by Drive `file_id`, then immediately delete local working directories on **Mac (`Work/BL-EP<N>`)**, **Contabo (`Work/` — never stage renders in `/tmp/`)**, and **Winbox (`ep<N>-render/`)**. Use `python3 tools/episode_kit.py pull` if a later revision is requested.
 `[SUPERSEDED 2026-11-29, CEO Q-20261122-1706-dd92 & Q-20261128-1943-d2ca]` "no tool in the repo posts to TikTok…
 The post is made by hand with the cart link" — `tools/tiktok_post.py` / `tools/mooniex_poster.py` now deliver every
 approved episode to TikTok Drafts + single-bubble Telegram.
-Gate: `publish_id` (`v_inbox_file~v2....`) recorded, single-bubble Telegram cover+caption delivered, `Edit Kit/` + `Finals/` MD5-verified on Drive, and local workdirs cleaned across Mac/Contabo/Winbox.
+Gate: TikTok `publish_id` (`v_inbox_file~v2....`), YouTube `video_id`, and Facebook post/video ID recorded, single-bubble Telegram cover+caption delivered, `Edit Kit/` + `Finals/` MD5-verified on Drive, and local workdirs cleaned across Mac/Contabo/Winbox.
 
 ## STATUS.md template
 
@@ -243,3 +241,4 @@ spent: $<cash> API · <turns> turns
 - 2026-12-06 [MISSING] §Step 3–9 who runs it — with the Mac at 97% disk, the CMO ran Steps 3–9 on Contabo itself: `(cd /opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow && python3 /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run MoonieX-ClaudeFlow prod --as contabo -- node scripts/resume-video.js <row> --stages=<one>)`. A Codex worker cannot (ClaudeFlow scripts Permission denied, no Drive OAuth): stage the Drive folder into /opt/MoonieXHQ/Work/<ep>/src with md5, then delegate only the cut. Second sighting of the host: mac gap (first 2026-10-13) · evidence: task-003c3d74, row dcd748c7, BL [65] · status: pending
 - 2026-12-06 [MISSING] §Step 8 scenes — on Contabo `--stages=scenes` skips every scene ("BROLL_CATALOG_DIR not set") unless run with `BROLL_CATALOG_DIR=/opt/MoonieXHQ/Agents/Core/prototypes/bl-broll-catalog`; with it, 40/40 catalogue clones at $0. Dry-run first · evidence: row dcd748c7 · status: pending
 - 2026-12-06 [MISSING] §Step 17 — after the CEO already approved on a review card, `mooniex_poster.py submit` would raise a second card; the route used: `tiktok_post.py refresh --account black_liquidity` (token had expired, 401) then `post --draft`, and Telegram cover+caption via SomPong because org MCP send_media_to_ceo has no bot token on Contabo · evidence: Q-20261206-1544-7e1b, v_inbox_file~v2.7716233800925186054 · status: pending
+- 2026-12-18 [MISSING] §Step 17 — upgraded Step 17 so every newly approved organic BL episode delivers to TikTok Draft as usual AND publishes immediately via API to YouTube (`@blackliquidityth`) + Facebook Page (`facebook.com/blackliquidity`), while historical backlog drips at `2–3` clips/day (`tools/bl_multi_drip.py`) backfilling missing `Finals/` from watermark-free TikTok Studio downloads · evidence: CEO Q-20261217-2055-46fa → §Step 17 · status: promoted
