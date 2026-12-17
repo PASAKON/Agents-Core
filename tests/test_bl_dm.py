@@ -697,11 +697,16 @@ def test_a_destructive_control_is_never_clicked() -> None:
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
 # 4. The driver, over synthetic HTML
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
-def test_read_inbox_reports_handles_and_unread() -> None:
+def test_read_inbox_reports_the_conversation_id_display_name_and_unread() -> None:
+    """A live row carries a `data-conv-id` and a display name; it has no href and no @handle
+    (measured 2026-12-17), so the id is the identity the reader must report."""
     page = FixturePage(_docs())
     inbox = _browser(page).read_inbox()
-    assert [i["handle"] for i in inbox] == ["synth_user_01", "synth_user_02"]
+    assert [i["conv_id"] for i in inbox] == ["0:1:synth_conv_01:synth_self",
+                                             "0:1:synth_conv_02:synth_self"]
+    assert [i["display_name"] for i in inbox] == ["Synth User One", "Synth User Two"]
     assert [i["unread"] for i in inbox] == [True, False]
+    assert [i["handle"] for i in inbox] == ["", ""]     # a display name is not a handle
     assert page.typed == [] and page.clicks == []       # reading touches nothing
 
 
@@ -744,12 +749,14 @@ def test_read_inbox_follows_the_redirect_into_the_frame() -> None:
     """Querying the top document read 0 rows live, because the rows are in the iframe."""
     page = FixturePage(_suite_docs())
     inbox = _browser(page).read_inbox()
-    assert [i["handle"] for i in inbox] == ["synth_user_01", "synth_user_02"]
+    assert [i["conv_id"] for i in inbox] == ["0:1:synth_conv_01:synth_self",
+                                             "0:1:synth_conv_02:synth_self"]
     assert [i["unread"] for i in inbox] == [True, False]
     assert "business-suite" in page.url
-    assert page.locator("[data-e2e='chat-list-item']").count() == 0        # nothing in the page...
-    frame = page.frame_locator("iframe[src*='tiktok.com/messages']")
-    assert frame.locator("[data-e2e='chat-list-item']").count() == 2       # ...it is all in the frame
+    assert page.locator("[data-e2e='dm-new-conversation-item']").count() == 0   # nothing in the page
+    # the live iframe's src is RELATIVE, so `/messages` is the selector that matches it
+    frame = page.frame_locator("iframe[src*='/messages']")
+    assert frame.locator("[data-e2e='dm-new-conversation-item']").count() == 2  # ...all in the frame
     assert page.typed == [] and page.clicks == []
 
 
@@ -757,7 +764,7 @@ def test_read_inbox_waits_for_the_frame_instead_of_calling_it_empty() -> None:
     """A frame that is still loading must be waited for, not read as "no new DMs"."""
     page = FixturePage(_suite_docs(), frame_loads_after=2)
     inbox = _browser(page).read_inbox()
-    assert [i["handle"] for i in inbox] == ["synth_user_01", "synth_user_02"]
+    assert len(inbox) == 2 and inbox[0]["unread"] is True
     assert page.waits >= 2
 
 
@@ -806,13 +813,18 @@ def test_probe_census_lists_every_frame_without_any_message_text(tmp_path: Path)
     assert out["frame_ready"] is True
     assert out["sent"] == 0 and out["typed"] == 0
     # the frame that was actually driven, and what it offers
-    assert out["chat_frame"].startswith("iframe[src*='tiktok.com/messages']")
-    assert out["chat_frame_census"] == {"chat-list": 1, "chat-list-item": 2}
+    assert out["chat_frame"] == "iframe[src*='/messages']"
+    assert out["frame_row_count"] == 2
+    assert out["chat_frame_census"] == {
+        "dm-new-conversation-list": 1, "dm-new-conversation-item": 2,
+        "dm-new-conversation-avatar": 2, "dm-new-conversation-nickname": 2,
+        "dm-new-conversation-unread": 1, "conversation-more-action": 2,
+    }
     chat_frames = [f for f in out["frames"] if f["is_chat_frame"]]
     assert len(chat_frames) == 1
     # the top page: its iframes named, and the Comments surface visible (recorded, not built)
     top = out["frames"][0]
-    assert top["iframes"][0]["src"].startswith("https://www.tiktok.com/messages")
+    assert top["iframes"][0]["src"].startswith("/messages?allow_label=true")
     assert any("comments" in value for value in top["data_e2e"])
     # a census is attribute values and counts only: no bubble text, no handle
     blob = json.dumps(out["frames"], ensure_ascii=False)
@@ -850,6 +862,7 @@ def test_probe_records_the_chat_call_as_shape_only(tmp_path: Path) -> None:
     by_path = {row["path"]: row for row in net["rows"]}
     listing = by_path["/api/im/conversation/list/"]
     assert listing["status"] == 200 and listing["method"] == "GET"
+    assert listing["matched_by"] == "path"
     assert listing["json_keys"] == ["conversation_list", "cursor", "has_more", "secret_value"]
     assert by_path["/api/im/message/send/"]["method"] == "POST"
     assert by_path["/api/im/conversation/detail/"]["json_keys"] == ["<unreadable>"]
@@ -859,18 +872,66 @@ def test_probe_records_the_chat_call_as_shape_only(tmp_path: Path) -> None:
     assert page.typed == [] and "Send" not in page.clicks
 
 
+def test_the_census_finds_a_conversation_list_on_a_path_the_filter_misses(tmp_path: Path) -> None:
+    """The first live run recorded NO `im/`- or `conversation`-path response carrying the list, so the
+    census also keeps any API response whose JSON keys look like a conversation list."""
+    page = FixturePage(_suite_docs())
+    page.emit_response("https://www.tiktok.com/api/whatever/list/", body={"conversation_list": [],
+                                                                         "has_more": False})
+    page.emit_response("https://www.tiktok.com/api/whatever/other/", body={"totally": "unrelated"})
+    page.emit_response("https://www.tiktok.com/tiktok/static/chunk.js", body={"conversation_list": []},
+                       content_type="text/javascript")           # an asset is never peeked
+    out = _browser(page, state_dir=tmp_path).probe()
+    net = out["network"]
+    assert net["matched"] == 1 and net["peeked"] == 2
+    assert net["rows"][0]["matched_by"] == "json_keys"
+    assert net["rows"][0]["path"] == "/api/whatever/list/"
+    assert net["rows"][0]["json_keys"] == ["conversation_list", "has_more"]
+
+
 def test_probe_reports_the_row_count_it_read_and_never_a_row_it_did_not(tmp_path: Path) -> None:
     """The number the CTO asked for: what the frame rendered, beside the census that explains it."""
     page = FixturePage(_suite_docs())
     out = _browser(page, state_dir=tmp_path).probe()
     assert out["frame_row_count"] == 2 and out["inbox_count"] == 2
-    assert out["iframe_srcs"][0]["src"].startswith("https://www.tiktok.com/messages")
+    assert out["iframe_srcs"][0]["src"].startswith("/messages?allow_label=true")
     assert out["pumped_s"] >= PUMP_SLICE_S            # one slice at least, so handlers could run
     assert out["network"]["matched"] == 0             # this fixture makes no chat call
     stuck = FixturePage(_suite_docs(), frame_loads_after=999)
     stuck_out = _browser(stuck, state_dir=tmp_path).probe()
     assert stuck_out["frame_row_count"] == 0 and stuck_out["frame_ready"] is False
     assert "still loading" in stuck_out["error"]
+
+
+def test_the_probe_asks_for_its_own_tab_unless_the_lock_holder_says_otherwise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only probe must not navigate the page another session is working in: by default it
+    opens a fresh tab, and `--reuse-tab` (the lock holder's choice) is the only way to move one."""
+    seen: list[bool] = []
+
+    def _capture(_args: Any, _config: Any, *, dry_run: bool = False, own_tab: bool = False) -> Any:
+        seen.append(own_tab)
+        return _browser(FixturePage(_suite_docs()), state_dir=tmp_path)
+
+    monkeypatch.setattr(cli, "_build_browser", _capture)
+    assert cli.main(["probe", "--state-dir", str(tmp_path)]) == 0
+    assert cli.main(["probe", "--reuse-tab", "--state-dir", str(tmp_path)]) == 0
+    assert seen == [True, False]
+
+
+def test_the_chat_frame_is_found_even_when_it_appears_after_the_first_look(tmp_path: Path) -> None:
+    """Live, the iframe is created ~7 s after the redirect. A root resolved while it is still missing
+    must not stick, or the driver reads the top document for the rest of the run (measured
+    2026-12-17: the frame rendered 26 rows while the probe read 0 and called the root 'the page')."""
+    page = FixturePage(_suite_docs(), frame_loads_after=6)
+    out = _browser(page, state_dir=tmp_path).probe()
+    assert out["frame_row_count"] == 2 and out["inbox_count"] == 2
+    assert out["chat_frame"] == "iframe[src*='/messages']"
+    assert out["frame_ready"] is True
+    # each poll is one Playwright call, so the handlers ran while the frame was coming up
+    assert page.waits >= 6
+    assert page.typed == [] and "Send" not in page.clicks
 
 
 def test_probe_reports_a_chat_frame_that_never_finished_loading(tmp_path: Path) -> None:

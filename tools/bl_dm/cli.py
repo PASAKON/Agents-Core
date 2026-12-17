@@ -572,12 +572,14 @@ def _parse_iso(value: str | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _build_browser(args: argparse.Namespace, config: dict[str, Any], *, dry_run: bool | None = None) -> BlDmBrowser:
+def _build_browser(args: argparse.Namespace, config: dict[str, Any], *, dry_run: bool | None = None,
+                   own_tab: bool = False) -> BlDmBrowser:
     return BlDmBrowser(
         cdp_url=args.cdp_url or DEFAULT_CDP,
         state_dir=args.state_dir,
         dry_run=(not args.live) if dry_run is None else dry_run,
         config=config,
+        own_tab=own_tab,
     )
 
 
@@ -595,6 +597,10 @@ def build_parser() -> argparse.ArgumentParser:
     probe = sub.add_parser("probe", help="read the inbox (and one thread) and send NOTHING")
     _add_common(probe)
     probe.add_argument("--handle", default=None, help="also read this thread")
+    probe.add_argument("--reuse-tab", action="store_true",
+                       help="read the messages page in the tab that is already open, instead of a "
+                            "fresh one (the lock holder's choice; a fresh tab never moves another "
+                            "session's page)")
 
     offense = sub.add_parser("offense", help="first DM to every commenter the replier matched")
     _add_common(offense)
@@ -652,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "probe":
         # A probe never sends, so it is a dry run whatever the environment says; it reports what a
         # live run would need (browser.probe carries the gate's answer).
-        browser = _build_browser(args, config, dry_run=True)
+        browser = _build_browser(args, config, dry_run=True, own_tab=not args.reuse_tab)
         try:
             out = browser.probe(args.handle)
             _print(out)

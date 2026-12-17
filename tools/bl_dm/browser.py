@@ -40,7 +40,13 @@ TH_TZ = ZoneInfo("Asia/Bangkok")
 # url starts https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business... — which is
 # why querying the top page read 0 conversation rows. Every dm_* selector must be resolved in that
 # frame first, and only in the page when there is no such frame (the older layout).
-CHAT_FRAME_RE = re.compile(r"tiktok\.com/messages", re.I)
+def is_chat_frame_url(url: str) -> bool:
+    """Does this url belong to the messages UI? Asked by PATH, so it works for both spellings the
+    page uses: the iframe ELEMENT's `src` is relative (`/messages?allow_label=true…`) while the
+    frame's own `url` is absolute (`https://www.tiktok.com/messages?…`) — measured 2026-12-17.
+    """
+    path = (urlsplit(url or "").path or "").rstrip("/")
+    return path == "/messages" or path.endswith("/messages")
 # While the frame is still loading it holds ONLY these header hooks — the CTO's probe saw exactly
 # these three at 12 s, which is why an empty read that early is a LOAD and not an empty inbox.
 HEADER_E2E = frozenset({"top-dm-icon", "inbox-icon", "search-box"})
@@ -54,6 +60,15 @@ CENSUS_MAX = 400               # data-e2e values listed per frame; enough to pin
 # this driver is therefore `page.wait_for_timeout`, and the chat XHRs are recorded so that "the frame
 # rendered no rows" can be told apart from "the call that fills it never came back".
 NETWORK_PATH_RE = re.compile(r"im/|conversation", re.I)
+# The first live run matched only `/tiktok/v1/im/user/profile/` and `/api/im/spotlight/relation/` —
+# NO response whose path holds `im/` or `conversation` carried the conversation list itself. So the
+# filter is widened two ways, because "which call fills the inbox" is the question this census
+# exists to answer: a few more path words, and a shape test on any API response whose JSON keys
+# look like a chat list wherever it lives.
+NETWORK_PATH_RE_WIDE = re.compile(r"im/|conversation|message|chat|inbox|\bdm\b", re.I)
+NETWORK_KEY_HINTS = frozenset({"conversation_list", "conversations", "chat_list", "message_list",
+                               "messages", "conversation_list_v2", "unread_count"})
+NETWORK_PEEK_MAX = 60          # bodies read for the shape test; a probe stays bounded
 NETWORK_MAX = 40               # rows recorded; past this only the matched count grows (bounded)
 NETWORK_KEYS_MAX = 40          # top-level JSON keys kept per row
 PUMP_TOTAL_S = 30.0            # the CTO's budget: "wait up to 30 s pumping"
@@ -88,17 +103,33 @@ _MEDIA_SEL = (
 )
 
 # TikTok Studio's own hooks (data-e2e) first — they are what the reference driver found on the live
-# page; the class/aria fallbacks survive a re-skin. UNVERIFIED for the DM surfaces: the CTO runs the
-# live probe, and a selector that matches nothing is reported as `unreadable`, never guessed past.
+# page; the class/aria fallbacks survive a re-skin. The `dm-new-*` hooks below are MEASURED against
+# the live Business Suite inbox on 2026-12-17 (contabo Browser Home, read-only probe): the guessed
+# `chat-list-item` / `ConversationItem` names match nothing at all, which is why a live probe read
+# 0 rows while the frame really rendered 26 conversation items.
 SEL: dict[str, tuple[str, ...]] = {
-    # The iframe that holds the chat UI on the Business Suite messages page (CTO probe 2026-12-17).
+    # The iframe that holds the chat UI on the Business Suite messages page. The live element's
+    # `src` is RELATIVE — `src="/messages?allow_label=true&lang=en&scene=business"` — so a selector
+    # demanding `tiktok.com/messages` matches nothing; `/messages` is the one that matches.
     "chat_frame": (
-        "iframe[src*='tiktok.com/messages']",
         "iframe[src*='/messages']",
+        "iframe[src*='tiktok.com/messages']",
         "iframe[title*='message' i]",
     ),
-    "dm_conv_row": ("[data-e2e='chat-list-item']", "[class*='ConversationItem']", "[class*='conversation-item']"),
-    "dm_conv_unread": ("[class*='unread' i]", "[class*='Unread' i]", "[data-e2e*='unread' i]"),
+    "dm_conv_row": (
+        "[data-e2e='dm-new-conversation-item']",
+        "[data-e2e='chat-list-item']",
+        "[class*='ConversationItem']",
+    ),
+    # Live: the row is a div with `data-conv-id` and NO href, so the conversation id — not a handle —
+    # is the identity a row carries. The nickname element holds a display name only.
+    "dm_conv_nickname": ("[data-e2e='dm-new-conversation-nickname']", "[class*='Nickname']"),
+    "dm_conv_preview": ("[class*='InfoExtract']", "[class*='preview' i]"),
+    "dm_conv_unread": (
+        "[data-e2e='dm-new-conversation-unread']",
+        "[class*='unread' i]",
+        "[class*='Unread' i]",
+    ),
     "dm_conv_link": ("a[href*='/messages/']", "a[href^='/@']"),
     "profile_message_btn": ("[data-e2e='message-button']", "[class*='MessageButton']"),
     "dm_bubble": ("[data-e2e='chat-item']", "[class*='ChatItem']", "[class*='message-item']"),
@@ -363,6 +394,7 @@ class NetworkCensus:
     rows: list[dict[str, Any]] = field(default_factory=list)
     matched: int = 0
     unreadable: int = 0
+    peeks: int = 0
 
     def note(self, response: Any) -> None:
         """A Playwright `response` event handler. Never raises: a probe must not die on a response."""
@@ -371,22 +403,33 @@ class NetworkCensus:
         except Exception:
             return
         path = urlsplit(url).path or ""
-        if not NETWORK_PATH_RE.search(path):
+        matched_by = "path" if NETWORK_PATH_RE.search(path) else (
+            "path_wide" if NETWORK_PATH_RE_WIDE.search(path) else "")
+        keys = _json_keys(response) if matched_by else []
+        if not matched_by and self.peeks < NETWORK_PEEK_MAX and _peekable(path):
+            # Not a chat-looking path — but the list may live on one anyway (the first live run
+            # proved the documented filter misses it). Read the SHAPE only, and keep it only when
+            # the keys look like a conversation list.
+            self.peeks += 1
+            keys = _json_keys(response)
+            if NETWORK_KEY_HINTS & set(keys):
+                matched_by = "json_keys"
+        if not matched_by:
             return
         self.matched += 1
         if len(self.rows) >= NETWORK_MAX:
             return
         row: dict[str, Any] = {"path": path[:160], "status": _status_of(response),
-                               "method": _method_of(response), "json_keys": _json_keys(response),
-                               "json_ok": False}
-        row["json_ok"] = bool(row["json_keys"])
-        if not row["json_keys"] and _looks_json(response):
+                               "method": _method_of(response), "matched_by": matched_by,
+                               "json_keys": keys}
+        if not keys and _looks_json(response):
             self.unreadable += 1
             row["json_keys"] = ["<unreadable>"]
         self.rows.append(row)
 
     def to_dict(self) -> dict[str, Any]:
         return {"matched": self.matched, "kept": len(self.rows), "unreadable": self.unreadable,
+                "peeked": self.peeks,
                 "note": "shape only: path, status, method, JSON top-level keys. No body, no value.",
                 "rows": self.rows}
 
@@ -403,6 +446,11 @@ def _method_of(response: Any) -> str:
         return str(getattr(response.request, "method", "") or "").upper()
     except Exception:
         return ""
+
+
+def _peekable(path: str) -> bool:
+    """Is this path worth reading the shape of? An API path, not a static asset."""
+    return path.startswith("/api/") or path.startswith("/tiktok/v1/")
 
 
 def _looks_json(response: Any) -> bool:
@@ -441,6 +489,7 @@ class BlDmBrowser:
         rng: random.Random | None = None,
         pace: float = 1.0,
         now: Any = None,
+        own_tab: bool = False,
     ) -> None:
         self.cdp_url = cdp_url
         self.state_dir = Path(state_dir)
@@ -450,9 +499,16 @@ class BlDmBrowser:
         self.env = os.environ if env is None else env
         self.rng = rng or random.Random(7)
         self.pace = pace
+        # `own_tab` opens a FRESH tab and navigates that one, so a read-only probe never moves the
+        # page another session is working in (two TikTok Studio comment tabs were open on the home
+        # when this was added, 2026-12-17). It is never the default: a live send must reuse the tab
+        # the human signed in on, and the lock holder decides who drives it.
+        self.own_tab = bool(own_tab)
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._pw = None
         self._browser = None
+        self._ctx = None
+        self._own_page = False
         self._inbox_loaded = False
         self._open_thread_handle = ""
         self._inbox_cache: list[dict[str, Any]] = []
@@ -474,6 +530,11 @@ class BlDmBrowser:
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
         ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
+        self._ctx = ctx
+        if self.own_tab:
+            self.page = ctx.new_page()
+            self._own_page = True
+            return self.page
         pages = list(getattr(ctx, "pages", None) or [])
         for want in (MESSAGES_URL, "tiktok.com"):
             for page in pages:
@@ -487,6 +548,13 @@ class BlDmBrowser:
         return self.page
 
     def close(self) -> None:
+        # A tab we opened ourselves is closed again, so a probe leaves the Browser Home as it found
+        # it; a tab we reused is left alone, because it is the human's.
+        if self._own_page and self.page is not None:
+            try:
+                self.page.close()
+            except Exception:
+                pass
         try:
             if self._pw is not None:
                 self._pw.stop()
@@ -590,7 +658,7 @@ class BlDmBrowser:
                 url = str(getattr(frame, "url", "") or "")
             except Exception:
                 continue
-            if url and url != top and CHAT_FRAME_RE.search(url):
+            if url and url != top and is_chat_frame_url(url):
                 self._chat_frame_selector = "page.frames by url"
                 return frame
         self._chat_frame_selector = ""
@@ -623,7 +691,13 @@ class BlDmBrowser:
         """
         url = str(getattr(self.page, "url", "") or "")
         memo = self._chat
-        fresh = memo.get("url") == url and memo.get("root") is not None
+        # A memo holding the PAGE means "no chat frame was found", and that answer expires: on the
+        # live page the frame is created about 7 s after the redirect, so a root resolved too early
+        # would keep the driver reading the top document for the rest of the run (measured
+        # 2026-12-17: the frame rendered 26 rows while the probe read 0). A resolved FRAME is kept —
+        # re-finding it every call would be pure cost.
+        memo_is_frame = memo.get("root") is not None and memo["root"] is not self.page
+        fresh = memo.get("url") == url and memo_is_frame
         root = memo["root"] if fresh else self._resolve_chat_root()
         # The census is re-read on EVERY call, never taken from the memo: a frame that was still
         # loading a minute ago has usually finished, and a memoised "not ready" would keep calling a
@@ -678,7 +752,7 @@ class BlDmBrowser:
                 url = ""
             entry: dict[str, Any] = {
                 "url": url[:200],
-                "is_chat_frame": bool(url and url != top_url and CHAT_FRAME_RE.search(url)),
+                "is_chat_frame": bool(url and url != top_url and is_chat_frame_url(url)),
                 "data_e2e": self._census_of(frame),
             }
             if url == top_url:                      # the page's own frame: name its iframes
@@ -756,8 +830,13 @@ class BlDmBrowser:
             items.append(
                 {
                     "index": i,
-                    "display_name": raw[:80],
+                    # `data-conv-id` is the only identity a live row carries: the row is a div with
+                    # no href, and its nickname is a display name, not an @handle (measured
+                    # 2026-12-17).
+                    "conv_id": _conv_id(row),
+                    "display_name": _element_text(row, "dm_conv_nickname")[:80] or raw[:80],
                     "handle": _handle_from_text(raw),
+                    "preview": _element_text(row, "dm_conv_preview")[:120],
                     "unread": bool(_row_unread(row)),
                 }
             )
@@ -958,6 +1037,7 @@ class BlDmBrowser:
             "cdp_url": self.cdp_url,
             "state_dir": str(self.state_dir),
             "mode": "live" if not self.dry_run else "dry_run",
+            "own_tab": self.own_tab,
             # A dry run is allowed with no approval on file; this says what a live run would need.
             "live_gate": {
                 "live_ready": ok,
@@ -1052,6 +1132,25 @@ def _handle_from_text(text: str) -> str:
     """The @handle inside a conversation row's text, or '' when the row shows a display name only."""
     match = re.search(r"@([A-Za-z0-9._]{2,30})", text or "")
     return match.group(1) if match else ""
+
+
+def _conv_id(row: Any) -> str:
+    """The row's `data-conv-id`, its only stable identity live. '' when the layout has none."""
+    try:
+        return str(row.get_attribute("data-conv-id") or "")
+    except Exception:
+        return ""
+
+
+def _element_text(row: Any, key: str) -> str:
+    """The text of a sel-keyed element inside a row, '' when it is not there."""
+    try:
+        loc = pick(row, key)
+        if not loc.count():
+            return ""
+        return " ".join(str(loc.first.inner_text() or "").split())
+    except Exception:
+        return ""
 
 
 def _row_text(row: Any) -> str:
