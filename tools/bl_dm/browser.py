@@ -1764,6 +1764,43 @@ class BlDmBrowser:
                 except Exception:
                     continue
 
+    def _retry_send_if_stuck(self, field: Any, send_btn: Any) -> None:
+        """When `<svg data-e2e='dm-new-send-btn'>` ignores synthetic `MouseEvent('click')` in `?scene=business`
+        and non-URL text remains in DraftJS, retry via physical bounding-box mouse click and then Enter."""
+        refuse_never_click(*control_labels(send_btn))
+        bbox_fn = getattr(send_btn, "bounding_box", None)
+        mouse = getattr(self.page, "mouse", None)
+        if callable(bbox_fn) and mouse is not None and callable(getattr(mouse, "click", None)):
+            try:
+                rect = bbox_fn()
+                if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+                    cx = float(rect["x"]) + float(rect["width"]) / 2.0
+                    cy = float(rect["y"]) + float(rect["height"]) / 2.0
+                    mouse.click(cx, cy)
+                    self._wait(1000.0, 2000.0)
+            except Exception:
+                pass
+        if not self._composer_text(field):
+            return
+        keyboard = getattr(self.page, "keyboard", None)
+        if keyboard is not None and callable(getattr(keyboard, "press", None)):
+            try:
+                self._focus_composer(field)
+                keyboard.press("Enter")
+                self._wait(1000.0, 2000.0)
+            except Exception:
+                pass
+
+    def _ensure_parts_transmitted(self, sent_parts: int) -> None:
+        """Never claim `status='sent'` when 0 bubbles were actually transmitted."""
+        if sent_parts > 0:
+            return
+        if self._last_blocked_bubbles and all(re.search(r"https?://", b, re.I) for b in self._last_blocked_bubbles):
+            raise DmRefused("blocked", "0 parts transmitted: TikTok blocked outbound URL bubble(s)")
+        raise StepFailed(
+            "dm_send transmitted 0 parts (composer remained non-empty after click, bounding-box click, and Enter)"
+        )
+
     # ── the send ──────────────────────────────────────────────────────────────────────────────
     def _type_and_send_parts(self, root: Any, parts: list[str]) -> int:
         """Type each <=300-char part into DraftJS `dm_composer` and click `dm_send`, pausing 3-8 s."""
@@ -1799,6 +1836,8 @@ class BlDmBrowser:
                 raise DmRefused("blocked", "no send control in the thread")
             self._click_send(send.last)
             self._wait(1600.0, 3200.0)
+            if self._composer_text(field) and not re.search(r"https?://", bubble, re.I):
+                self._retry_send_if_stuck(field, send.last)
             if self._composer_text(field):
                 self._last_blocked_bubbles.append(bubble)
                 self._clear_composer(field)
@@ -1852,6 +1891,7 @@ class BlDmBrowser:
         result["sent_parts"] = self._type_and_send_parts(root, parts)
         if self._last_blocked_bubbles:
             result["blocked_bubbles"] = list(self._last_blocked_bubbles)
+        self._ensure_parts_transmitted(int(result["sent_parts"]))
         result["status"] = "sent"
         return result
 
@@ -1907,6 +1947,7 @@ class BlDmBrowser:
 
             root, _ready = self._chat_scope(wait=False)
             sent_parts = self._type_and_send_parts(root, parts)
+            self._ensure_parts_transmitted(sent_parts)
             out_res: dict[str, Any] = {
                 "conv_id": conv_id,
                 "handle": state.handle,
