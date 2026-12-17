@@ -2,7 +2,7 @@
 
 Authority: CEO Ruling `Q-20261217-1831-3de6` (2026-12-18 01:36 TH) and `ALL_Rules_HumanVoice` (Rules 1, 4, 7).
 
-Rebrands the existing `TRADER UNCUT` YouTube Brand Account (`UCOAepnUB9kmEj75ofIrbgjg`, under `pass.gob1@gmail.com`) into **`BLACK LIQUIDITY` (`@black-liquidity`)**, binds the clean **`BLACK LIQUIDITY`** Facebook Page on Winbox (`Dorsine Gobb` Chrome `:9230`), and launches the 0-AI-token 2-3 clips/day Drip Queue (`tools/bl_multi_drip.py`).
+Rebrands the existing `TRADER UNCUT` YouTube Brand Account (`UCOAepnUB9kmEj75ofIrbgjg`, under `pass.gob1@gmail.com`) into **`BLACK LIQUIDITY` (`@black-liquidity`)**, binds the clean **`BLACK LIQUIDITY`** Facebook Page on Winbox (`Dorsine Gobb` Chrome `:9230`), and launches the 0-AI-token 2-3 clips/day Drip Queue (`tools/bl_multi_drip.py`) using the staged Launch Kit at `/opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/`.
 
 ---
 
@@ -31,27 +31,27 @@ python3 tools/infisical_setup.py run Agents-Core prod --as contabo -- \
 
 ## 2. Automated YouTube Channel Branding via Data API v3
 
-Once `YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW` is stored in Infisical, apply the three API-writable branding surfaces from Contabo (each verb enforces the `UCOAepnUB9kmEj75ofIrbgjg` lock and preserves existing `brandingSettings.channel` fields):
+Once `YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW` is stored in Infisical, apply the three API-writable branding surfaces from `/opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/brand_kit/` on Contabo (each verb enforces the `UCOAepnUB9kmEj75ofIrbgjg` lock and preserves existing `brandingSettings.channel` fields):
 
 ```bash
-# 2.1 Upload Channel Banner (PNG/JPG <= 6 MB, 2048x1152 recommended)
+# 2.1 Upload Channel Banner (2560x1440 PNG, 1.36 MB <= 6 MB limit)
 python3 tools/infisical_setup.py run Agents-Core prod --as contabo -- \
   python3 tools/yt_jadetally.py set-banner \
   --channel blackliquidity \
-  --file /opt/MoonieXHQ/Work/bl-multi-drip/assets/bl_yt_banner_2048x1152.png
+  --file /opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/brand_kit/02_youtube_banner_2560x1440.png
 
-# 2.2 Update Channel About Description & Keywords (zero links/partner codes in body per Rule 7)
+# 2.2 Update Channel About Description (991/1000 chars) & Keywords
 python3 tools/infisical_setup.py run Agents-Core prod --as contabo -- \
   python3 tools/yt_jadetally.py update-channel \
   --channel blackliquidity \
-  --description "เบื้องหลังตลาดการเงิน กลโกงโบรกเกอร์เถื่อน และความจริงที่รายย่อยต้องรู้ก่อนโอนเงิน ภาพและเสียงสร้างด้วย AI" \
-  --keywords "BLACKLIQUIDITY เตือนภัยลงทุน เทรดทอง XAUUSD โบรกเกอร์เถื่อน"
+  --description-file /opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/brand_kit/youtube_channel_description.txt \
+  --keywords "BLACKLIQUIDITY ตลาดการเงิน เตือนภัยการลงทุน ความรู้เทรดเดอร์ รีเบตค่าสเปรด"
 
 # 2.3 Set 150x150 PNG Corner Watermark
 python3 tools/infisical_setup.py run Agents-Core prod --as contabo -- \
   python3 tools/yt_jadetally.py set-watermark \
   --channel blackliquidity \
-  --file /opt/MoonieXHQ/Work/bl-multi-drip/assets/bl_watermark_150x150.png \
+  --file /opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/brand_kit/03_youtube_watermark_150x150.png \
   --timing-type fromStart \
   --offset-ms 0
 ```
@@ -64,7 +64,7 @@ YouTube Data API v3 forbids mutating Channel Name, `@handle`, Avatar/Profile Pic
 
 1. **Name:** `BLACK LIQUIDITY`
 2. **Handle:** `@black-liquidity`
-3. **Profile Picture (Logo):** Upload the official `BLACK LIQUIDITY` square avatar (`800x800` PNG, no AI-baked text artifacts).
+3. **Profile Picture (Logo):** Upload `/opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/brand_kit/01_profile_logo_800x800.png` (`800x800` PNG).
 4. **Single Channel Bio Link:** `https://mooniex.com/c/@blackliquidity` (sole public link surface; every video Title, Description, Tag, and Comment carries **zero links and zero partner codes** per `ALL_Rules_HumanVoice` Rule 7).
 
 ---
@@ -77,7 +77,9 @@ Facebook Reels publishing runs through the dedicated Chrome profile on Winbox (`
    - Page Name (exact `h2` text): **`BLACK LIQUIDITY`**
    - Category: Financial Service / Media & News Company
    - Website (Bio Link): **`https://mooniex.com/c/@blackliquidity`**
-   - Upload matching `BLACK LIQUIDITY` Profile Picture and Cover Banner.
+   - Profile Picture: `/opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/brand_kit/01_profile_logo_800x800.png`
+   - Cover Banner: `/opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/brand_kit/04_facebook_cover_1640x624.png`
+   - About / Intro Bio: `/opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/brand_kit/facebook_page_about.txt`
 2. **Hide Creator / Admin Attribution:**
    - In **Page Settings -> Page Setup / Page Transparency / Featured**, ensure personal profile owner attribution (`Dorsine Gobb` or any personal profile) is **hidden / off** on public About & featured surfaces, and verify comment/post identity acts strictly as **`BLACK LIQUIDITY`**.
 3. **Record `profile_id` and Business Suite `asset_id` in `config/fb_pages.yaml`:**
@@ -102,12 +104,12 @@ Facebook Reels publishing runs through the dedicated Chrome profile on Winbox (`
 
 ## 5. Zero-Token 2-3 Clips/Day Multi-Platform Drip Queue (`tools/bl_multi_drip.py`)
 
-`PH BlackLiquidity` (`project_head-bl-autoqueue`) writes curated manifests (JSON or YAML) where each item passes `scripts/check-post-text.sh --mode social`, contains `<= 5` tags/hashtags, and carries **zero links / zero partner codes** (`898DY`, `QPHQ7`, `mooniex.com`, `pipaffiliates`, `exnessonelink`, etc. are hard-rejected pre-flight).
+`tools/bl_multi_drip.py` natively consumes `/opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/manifest/drip_manifest.json` (`queue` schema, 23 audited episodes with `final_mp4_id`, `final_mp4_md5`, and 5 `hashtags` per clip), pre-flight checks every item via `scripts/check-post-text.sh --mode social` + Rule 7 zero-link/zero-code guard, and stages due clips read-only from Google Drive with MD5 verification (`CXO_Rules_GDrive_Filing` Rule 12).
 
 ```bash
-# Dry-run schedule & pre-flight check (default mode, mutates nothing)
+# Dry-run schedule & pre-flight check across all 23 curated episodes (default mode, mutates nothing)
 python3 tools/bl_multi_drip.py \
-  --manifest /opt/MoonieXHQ/Work/bl-multi-drip/manifest.json \
+  --manifest /opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/manifest/drip_manifest.json \
   --state-dir /opt/MoonieXHQ/Work/bl-multi-drip/state \
   --slots "09:30,14:30,19:30" \
   --max-per-day 3 \
@@ -116,7 +118,7 @@ python3 tools/bl_multi_drip.py \
 
 # Live tick (cron / systemd timer every slot in Asia/Bangkok; idempotent SQLite ledger)
 python3 tools/bl_multi_drip.py \
-  --manifest /opt/MoonieXHQ/Work/bl-multi-drip/manifest.json \
+  --manifest /opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/manifest/drip_manifest.json \
   --state-dir /opt/MoonieXHQ/Work/bl-multi-drip/state \
   --slots "09:30,14:30,19:30" \
   --max-per-day 3 \

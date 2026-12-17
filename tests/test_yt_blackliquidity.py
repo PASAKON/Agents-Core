@@ -353,3 +353,29 @@ def test_oauth_auth_script_supports_blackliquidity_and_jadetally(monkeypatch):
     )
     info = auth_mod.verify_youtube_channel("ya29.fake", locked, channel="blackliquidity")
     assert info["id"] == "UCOAepnUB9kmEj75ofIrbgjg"
+
+
+def test_update_channel_allows_canonical_bio_link_but_rejects_other_links(monkeypatch):
+    monkeypatch.setenv("YOUTUBE_JADETALLY_CLIENT_ID_RW", "cid")
+    monkeypatch.setenv("YOUTUBE_JADETALLY_CLIENT_SECRET_RW", "csec")
+    monkeypatch.setenv("YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW", "1//bl_rt")
+
+    buf = io.StringIO()
+    monkeypatch.setattr("sys.stdout", buf)
+    rc_ok = yt.main([
+        "update-channel",
+        "--channel", "blackliquidity",
+        "--description", "ผ่าความจริงตลาดการเงิน\nช่องทางติดต่อทางการ mooniex.com/c/@blackliquidity\nภาพและเสียงผู้ดำเนินรายการในคลิปสร้างด้วย AI",
+        "--dry-run",
+    ])
+    assert rc_ok == 0
+
+    err = io.StringIO()
+    monkeypatch.setattr("sys.stderr", err)
+    rc_bad = yt.main([
+        "update-channel",
+        "--channel", "blackliquidity",
+        "--description", "ผ่าความจริงตลาดการเงิน clicks.pipaffiliates.com/c?c=1371560",
+        "--dry-run",
+    ])
+    assert rc_bad == 2

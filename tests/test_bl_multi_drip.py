@@ -299,3 +299,109 @@ def test_yt_quota_cap_refuses_exceeding_8250(tmp_path: Path):
     assert res["exit_code"] == 3
     assert res["dispatches"][0]["event"] == "youtube_quota_cap_refused"
     assert res["yt_quota"]["used_units_ledger"] == 7000
+
+
+def test_launchkit_queue_schema_and_drive_md5_staging(tmp_path: Path):
+    import hashlib
+
+    raw_mp4_bytes = b"FAKE_MP4_STREAM_EP75_V4" * 64
+    good_md5 = hashlib.md5(raw_mp4_bytes).hexdigest()
+
+    manifest_data = {
+        "schema_version": "1.0",
+        "order_ref": "Q-20261217-1831-3de6",
+        "target_channels": [
+            "YouTube Shorts (@black-liquidity)",
+            "Facebook Reels (BLACK LIQUIDITY)",
+        ],
+        "queue": [
+            {
+                "queue_order": 1,
+                "folder_name": "BLACK LIQUIDITY [75] | BL ผ่าแก๊งโบรกเถื่อน",
+                "final_mp4_name": "EP75-Review-V4.mp4",
+                "final_mp4_id": "1NBRGJGvjt3_-UyKjJYAfEhsF6JNynZrM",
+                "final_mp4_bytes": len(raw_mp4_bytes),
+                "final_mp4_md5": good_md5,
+                "title": "กราฟบวกในแอปทุกวันแต่ถอนไม่ได้! ผ่าแก๊งโบรกเถื่อน 17,000 ล้าน",
+                "description": (
+                    "ตัวเลขกำไรวิ่งบวกในแอปทุกวัน แต่พอกดถอนเงินจริงกลับถอนไม่ได้\n\n"
+                    "เนื้อหาเพื่อการศึกษา ไม่ใช่คำแนะนำหรือการชักชวนลงทุน การเทรดมีความเสี่ยงสูง\n\n"
+                    "#BLACKLIQUIDITY #เตือนภัยลงทุน #โบรกเถื่อน #แชร์ลูกโซ่ #ความรู้การเงิน"
+                ),
+                "hashtags": [
+                    "#BLACKLIQUIDITY",
+                    "#เตือนภัยลงทุน",
+                    "#โบรกเถื่อน",
+                    "#แชร์ลูกโซ่",
+                    "#ความรู้การเงิน",
+                ],
+                "thumbnail_path": str(tmp_path / "ep75_cover.png"),
+            }
+        ],
+    }
+    (tmp_path / "ep75_cover.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    m_path = tmp_path / "drip_manifest.json"
+    m_path.write_text(json.dumps(manifest_data, ensure_ascii=False), encoding="utf-8")
+
+    # 1. Dry-run resolves Q01_<final_mp4_id>, platforms=('youtube','facebook'), and drive_source without downloading
+    dry = drip.plan_and_run_drip(
+        manifest_path=m_path,
+        state_dir=tmp_path / "state_dry",
+        live=False,
+        now_dt=drip.parse_now("2026-12-18T09:35:00+07:00"),
+    )
+    assert dry["ok"] is True
+    assert dry["manifest_items"] == 1
+    assert dry["schedule"][0]["episode_id"] == "Q01_1NBRGJGvjt3_-UyKjJYAfEhsF6JNynZrM"
+    assert dry["dispatches"][0]["drive_source"]["md5"] == good_md5
+
+    # 2. Live run with corrupted Drive download (MD5 mismatch) refuses upload per CXO_Rules_GDrive_Filing Rule 12
+    def bad_drive_downloader(file_id: str, dest: Path) -> int:
+        bad_bytes = b"CORRUPTED" + raw_mp4_bytes[9:]
+        dest.write_bytes(bad_bytes)
+        return len(bad_bytes)
+
+    bad_live = drip.plan_and_run_drip(
+        manifest_path=m_path,
+        state_dir=tmp_path / "state_bad_md5",
+        live=True,
+        use_infisical=False,
+        fb_page_id_override="999888777",
+        fb_asset_id_override="555444333",
+        now_dt=drip.parse_now("2026-12-18T09:35:00+07:00"),
+        drive_downloader=bad_drive_downloader,
+        runner=lambda cmd: (_ for _ in ()).throw(AssertionError("Must not upload when Drive MD5 fails")),
+    )
+    assert bad_live["exit_code"] == 1
+    assert bad_live["dispatches"][0]["event"] == "failed_drive_staging"
+    assert "MD5 mismatch" in bad_live["dispatches"][0]["error"]
+
+    # 3. Live run with valid MD5 stages into media_cache and uploads cleanly to both platforms
+    def good_drive_downloader(file_id: str, dest: Path) -> int:
+        assert file_id == "1NBRGJGvjt3_-UyKjJYAfEhsF6JNynZrM"
+        dest.write_bytes(raw_mp4_bytes)
+        return len(raw_mp4_bytes)
+
+    def ok_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "yt_jadetally.py" in joined:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"ok": True, "video_id": "yt_ep75", "shorts_url": "https://www.youtube.com/shorts/yt_ep75"}), stderr=""
+            )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="VERIFIED https://www.facebook.com/999888777/videos/7575/\n", stderr=""
+        )
+
+    good_live = drip.plan_and_run_drip(
+        manifest_path=m_path,
+        state_dir=tmp_path / "state_good_md5",
+        live=True,
+        use_infisical=False,
+        fb_page_id_override="999888777",
+        fb_asset_id_override="555444333",
+        now_dt=drip.parse_now("2026-12-18T09:35:00+07:00"),
+        drive_downloader=good_drive_downloader,
+        runner=ok_runner,
+    )
+    assert good_live["ok"] is True
+    assert [d["event"] for d in good_live["dispatches"]] == ["published_youtube", "published_facebook"]

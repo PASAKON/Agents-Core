@@ -1,41 +1,51 @@
 #!/usr/bin/env python3
 """Zero-Token 2-3 Clips/Day Multi-Platform Drip Queue Scheduler for BLACK LIQUIDITY.
 
-Consumes a curated episode manifest (JSON or YAML) produced by `PH BlackLiquidity`
-(`project_head-bl-autoqueue`) and drips episodes across:
+Consumes a curated episode manifest (JSON or YAML) from `PH BlackLiquidity` / `CMO Brain`
+— including `/opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/manifest/drip_manifest.json` (`queue` schema
+with read-only Google Drive `final_mp4_id` + `final_mp4_md5` + `hashtags`) as well as direct
+local-file `{episodes: [...]}` manifests — and drips episodes across:
   - **YouTube Shorts** (`BLACK LIQUIDITY` `@black-liquidity` · `UCOAepnUB9kmEj75ofIrbgjg`)
     via `tools/yt_jadetally.py --channel blackliquidity`
   - **Facebook Page Reels** (`BLACK LIQUIDITY` on Winbox clean FB profile `Dorsine Gobb`)
     via `tools/fb_reel_post.py` + `config/fb_pages.yaml`
 
 Design guarantees (CEO Ruling `Q-20261217-1831-3de6`, `ALL_Rules_HumanVoice` Rules 1, 4, 7):
-  1. **0 AI Tokens, pure Python stdlib** (`sqlite3`, `zoneinfo`, `json`, `subprocess`, `argparse`).
+  1. **0 AI Tokens, pure Python stdlib** (`sqlite3`, `zoneinfo`, `json`, `hashlib`, `subprocess`).
   2. **Pre-flight Gate on every manifest item:**
      - Runs `scripts/check-post-text.sh --mode social --no-warn` + in-process banned-glyph check.
      - Enforces `ALL_Rules_HumanVoice` Rule 7 zero-link / zero-partner-code guard across `title`,
-       `description`, and `tags` (rejects `http://`, `https://`, `mooniex.com`, `pipaffiliates`,
-       `exnessonelink`, `linktr.ee`, bare `.com`/`.net` links, and codes `898DY`, `QPHQ7`, etc.).
+       `description`, and `tags`/`hashtags` (rejects `http://`, `https://`, `mooniex.com`,
+       `pipaffiliates`, `exnessonelink`, `linktr.ee`, bare `.com`/`.net` links, and codes `898DY`, `QPHQ7`, etc.).
      - Enforces `CMO_Rules_TikTok_Hashtags` `<= 5` tags/hashtags cap.
   3. **Bangkok Slot Cadence & YouTube Quota Safety:**
      - `--slots "09:30,14:30,19:30"` (`Asia/Bangkok`), configurable `--max-per-day 3`.
      - Budgets `1,650` YouTube Data API v3 units per upload+thumbnail (`3 * 1,650 = 4,950 / 10,000`),
        refusing to exceed `--yt-quota-cap 8250`.
-  4. **Crash-Safe Idempotent State Ledger (`--state-dir`, outside git):**
+  4. **Read-Only Drive Staging with MD5 Proof (`CXO_Rules_GDrive_Filing` Rule 12):**
+     - When a manifest item specifies `final_mp4_id` (instead of a pre-staged `video_path`), `--live`
+       downloads the MP4 read-only from Google Drive into `<state-dir>/media_cache/`, verifies
+       `hashlib.md5 == final_mp4_md5`, and extracts a PNG cover frame via `ffmpeg` if `thumbnail_path`
+       was omitted.
+  5. **Crash-Safe Idempotent State Ledger (`--state-dir`, outside git):**
      - Persistent SQLite DB (`drip_state.sqlite3`, WAL mode) + append-only `events.jsonl`.
      - Never double-posts an episode on a platform whose status is `published` or `published_unverified`.
-  5. **Safe by Default (`--dry-run` default vs `--live`):**
+  6. **Safe by Default (`--dry-run` default vs `--live`):**
      - `--dry-run` is active unless `--live` is explicitly passed.
 """
 from __future__ import annotations
 
 import argparse
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time as dtime, timedelta
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -48,6 +58,7 @@ CHECK_POST_TEXT_SH = ROOT / "scripts" / "check-post-text.sh"
 YT_TOOL_PY = ROOT / "tools" / "yt_jadetally.py"
 FB_REEL_TOOL_PY = ROOT / "tools" / "fb_reel_post.py"
 INFISICAL_SETUP_PY = ROOT / "tools" / "infisical_setup.py"
+DRIVE_GET_PY = ROOT / "scripts" / "gdrive-bridge" / "drive_get.py"
 DEFAULT_FB_PAGES_YAML = ROOT / "config" / "fb_pages.yaml"
 DEFAULT_STATE_DIR = Path("/opt/MoonieXHQ/Work/bl-multi-drip/state")
 
@@ -125,6 +136,12 @@ class EpisodeItem:
     tags: tuple[str, ...]
     thumbnail_path: str | None
     platforms: tuple[str, ...]
+    drive_file_id: str | None = None
+    drive_file_name: str | None = None
+    drive_md5: str | None = None
+    drive_bytes: int | None = None
+    queue_order: int | None = None
+    folder_name: str | None = None
 
 
 # --------------------------------------------------------- Pure-Stdlib YAML + JSON Loader
@@ -377,21 +394,60 @@ def run_check_post_text(
         tmp_path.unlink(missing_ok=True)
 
 
+def _normalize_platform_entry(raw_entry: str) -> str:
+    low = (raw_entry or "").strip().lower()
+    if low == "youtube" or "youtube" in low:
+        return "youtube"
+    if low == "facebook" or "facebook" in low:
+        return "facebook"
+    return low
+
+
+def _derive_episode_id(raw: dict[str, Any]) -> str:
+    explicit = str(raw.get("episode_id") or "").strip()
+    if explicit:
+        return explicit
+    mp4_id = str(raw.get("final_mp4_id") or "").strip()
+    q_order = raw.get("queue_order")
+    if q_order is not None and mp4_id:
+        return f"Q{int(q_order):02d}_{mp4_id}"
+    if mp4_id:
+        return mp4_id
+    if q_order is not None:
+        return f"BL_Q{int(q_order):02d}"
+    return ""
+
+
 def validate_manifest_item(
     raw: dict[str, Any],
     *,
     check_script_path: Path = CHECK_POST_TEXT_SH,
+    media_cache_dir: Path | None = None,
+    default_platforms: list[str] | None = None,
 ) -> EpisodeItem:
     if not isinstance(raw, dict):
         raise ManifestValidationError(f"Manifest item must be an object, got {type(raw).__name__}")
 
-    episode_id = str(raw.get("episode_id") or "").strip()
+    episode_id = _derive_episode_id(raw)
     if not episode_id:
-        raise ManifestValidationError("Manifest item missing required `episode_id`")
+        raise ManifestValidationError("Manifest item missing required `episode_id` (or `queue_order` + `final_mp4_id`)")
 
-    video_path = str(raw.get("video_path") or "").strip()
-    if not video_path:
-        raise ManifestValidationError(f"[{episode_id}] missing required `video_path`")
+    drive_file_id = str(raw.get("final_mp4_id") or "").strip() or None
+    drive_file_name = Path(str(raw.get("final_mp4_name") or "").strip()).name if raw.get("final_mp4_name") else None
+    drive_md5 = str(raw.get("final_mp4_md5") or "").strip().lower() or None
+    drive_bytes = int(raw["final_mp4_bytes"]) if raw.get("final_mp4_bytes") is not None else None
+    queue_order = int(raw["queue_order"]) if raw.get("queue_order") is not None else None
+    folder_name = str(raw.get("folder_name") or "").strip() or None
+
+    explicit_video_path = str(raw.get("video_path") or "").strip()
+    if explicit_video_path:
+        video_path = explicit_video_path
+    elif drive_file_id:
+        cache_root = media_cache_dir or (DEFAULT_STATE_DIR / "media_cache")
+        fname = drive_file_name or f"{episode_id}.mp4"
+        video_path = str(cache_root / episode_id / fname)
+    else:
+        raise ManifestValidationError(f"[{episode_id}] missing required `video_path` (or `final_mp4_id`)")
 
     title = str(raw.get("title") or "").strip()
     if not title:
@@ -409,13 +465,13 @@ def validate_manifest_item(
             f"[{episode_id}] description exceeds {DESCRIPTION_MAX_BYTES} UTF-8 bytes"
         )
 
-    raw_tags = raw.get("tags")
+    raw_tags = raw.get("tags") if "tags" in raw else raw.get("hashtags")
     if raw_tags is None:
         tags_list: list[str] = []
     elif isinstance(raw_tags, list):
         tags_list = [str(t).strip() for t in raw_tags if str(t).strip()]
     else:
-        raise ManifestValidationError(f"[{episode_id}] `tags` must be a list of strings")
+        raise ManifestValidationError(f"[{episode_id}] `tags`/`hashtags` must be a list of strings")
 
     if len(tags_list) > MAX_TAGS:
         raise ManifestValidationError(
@@ -430,9 +486,9 @@ def validate_manifest_item(
 
     raw_platforms = raw.get("platforms", raw.get("target_platforms"))
     if raw_platforms is None:
-        platforms_list = list(VALID_PLATFORMS)
+        platforms_list = list(default_platforms) if default_platforms else list(VALID_PLATFORMS)
     elif isinstance(raw_platforms, list) and raw_platforms:
-        platforms_list = [str(p).strip().lower() for p in raw_platforms if str(p).strip()]
+        platforms_list = [_normalize_platform_entry(str(p)) for p in raw_platforms if str(p).strip()]
     else:
         raise ManifestValidationError(f"[{episode_id}] `platforms` must be a non-empty list")
 
@@ -441,7 +497,6 @@ def validate_manifest_item(
         raise ManifestValidationError(
             f"[{episode_id}] invalid platform(s) {unknown_p}; expected subset of {list(VALID_PLATFORMS)}"
         )
-    # Deduplicate preserving order
     dedup_platforms: list[str] = []
     for p in platforms_list:
         if p not in dedup_platforms:
@@ -469,6 +524,12 @@ def validate_manifest_item(
         tags=tuple(tags_list),
         thumbnail_path=thumbnail_path,
         platforms=tuple(dedup_platforms),
+        drive_file_id=drive_file_id,
+        drive_file_name=drive_file_name,
+        drive_md5=drive_md5,
+        drive_bytes=drive_bytes,
+        queue_order=queue_order,
+        folder_name=folder_name,
     )
 
 
@@ -476,15 +537,27 @@ def load_manifest(
     manifest_path: Path,
     *,
     check_script_path: Path = CHECK_POST_TEXT_SH,
+    media_cache_dir: Path | None = None,
 ) -> list[EpisodeItem]:
     data = load_structured_file(manifest_path)
+    default_platforms: list[str] | None = None
     if isinstance(data, list):
         raw_items = data
     elif isinstance(data, dict):
-        raw_items = data.get("episodes") if "episodes" in data else data.get("items")
+        if isinstance(data.get("target_channels"), list) and data["target_channels"]:
+            norm = [_normalize_platform_entry(str(c)) for c in data["target_channels"] if str(c).strip()]
+            valid_norm = [c for c in norm if c in VALID_PLATFORMS]
+            if valid_norm:
+                default_platforms = valid_norm
+        if "queue" in data:
+            raw_items = data.get("queue")
+        elif "episodes" in data:
+            raw_items = data.get("episodes")
+        else:
+            raw_items = data.get("items")
         if not isinstance(raw_items, list):
             raise ManifestValidationError(
-                f"Manifest {manifest_path} object must carry an `episodes` (or `items`) list"
+                f"Manifest {manifest_path} object must carry a `queue`, `episodes`, or `items` list"
             )
     else:
         raise ManifestValidationError(f"Manifest {manifest_path} must be a list or object")
@@ -492,12 +565,111 @@ def load_manifest(
     seen_ids: set[str] = set()
     items: list[EpisodeItem] = []
     for raw in raw_items:
-        ep = validate_manifest_item(raw, check_script_path=check_script_path)
+        ep = validate_manifest_item(
+            raw,
+            check_script_path=check_script_path,
+            media_cache_dir=media_cache_dir,
+            default_platforms=default_platforms,
+        )
         if ep.episode_id in seen_ids:
             raise ManifestValidationError(f"Duplicate episode_id in manifest: {ep.episode_id!r}")
         seen_ids.add(ep.episode_id)
         items.append(ep)
     return items
+
+
+# --------------------------------------------------------- Read-Only Drive Staging (Rule 12 MD5 Proof)
+
+
+def _file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _download_from_gdrive_readonly(file_id: str, dest: Path) -> int:
+    """Read-only download via `scripts/gdrive-bridge/drive_get.py` (`download`)."""
+    if not DRIVE_GET_PY.is_file():
+        raise DripError(f"Drive helper not found: {DRIVE_GET_PY}")
+    spec = importlib.util.spec_from_file_location("_bl_drive_get", DRIVE_GET_PY)
+    if not spec or not spec.loader:
+        raise DripError(f"Could not load Drive helper: {DRIVE_GET_PY}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return int(mod.download(file_id, dest))
+
+
+def _extract_cover_frame_ffmpeg(video_path: Path, cover_dest: Path) -> Path:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise DripError("ffmpeg not found on PATH; provide `thumbnail_path` explicitly for Facebook Reels")
+    cover_dest.parent.mkdir(parents=True, exist_ok=True)
+    cp = subprocess.run(
+        [ffmpeg_bin, "-y", "-ss", "0.5", "-i", str(video_path), "-frames:v", "1", str(cover_dest)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if cp.returncode != 0 or not cover_dest.is_file():
+        raise DripError(f"ffmpeg cover extraction failed (rc={cp.returncode}): {(cp.stderr or '')[:240]}")
+    return cover_dest
+
+
+DriveDownloaderFn = Callable[[str, Path], int]
+
+
+def stage_episode_media_if_needed(
+    item: EpisodeItem,
+    *,
+    media_cache_dir: Path,
+    need_facebook_cover: bool,
+    drive_downloader: DriveDownloaderFn | None = None,
+) -> EpisodeItem:
+    """Stage `drive_file_id` read-only into `media_cache_dir`, verify MD5 (Rule 12), and extract cover if needed."""
+    vid_path = Path(item.video_path)
+    downloader = drive_downloader or _download_from_gdrive_readonly
+
+    if item.drive_file_id:
+        already_valid = False
+        if vid_path.is_file():
+            size_ok = (item.drive_bytes is None) or (vid_path.stat().st_size == item.drive_bytes)
+            md5_ok = (item.drive_md5 is None) or (_file_md5(vid_path) == item.drive_md5)
+            already_valid = size_ok and md5_ok
+
+        if not already_valid:
+            vid_path.parent.mkdir(parents=True, exist_ok=True)
+            part_path = vid_path.with_suffix(vid_path.suffix + ".part")
+            part_path.unlink(missing_ok=True)
+            got_bytes = downloader(item.drive_file_id, part_path)
+            if item.drive_bytes is not None and got_bytes != item.drive_bytes:
+                part_path.unlink(missing_ok=True)
+                raise DripError(
+                    f"[{item.episode_id}] Drive size mismatch for {item.drive_file_id}: "
+                    f"expected {item.drive_bytes} bytes, got {got_bytes}"
+                )
+            if item.drive_md5 is not None:
+                got_md5 = _file_md5(part_path)
+                if got_md5 != item.drive_md5:
+                    part_path.unlink(missing_ok=True)
+                    raise DripError(
+                        f"[{item.episode_id}] Drive MD5 mismatch for {item.drive_file_id}: "
+                        f"expected {item.drive_md5}, got {got_md5}"
+                    )
+            part_path.replace(vid_path)
+
+    updated = item
+    if need_facebook_cover and not item.thumbnail_path and vid_path.is_file():
+        cover_dest = media_cache_dir / item.episode_id / "cover_auto.png"
+        if not cover_dest.is_file():
+            _extract_cover_frame_ffmpeg(vid_path, cover_dest)
+        updated = replace(item, thumbnail_path=str(cover_dest))
+    return updated
 
 
 # --------------------------------------------------------- Slot Parser & Formatting
@@ -543,9 +715,8 @@ def format_facebook_caption(item: EpisodeItem) -> str:
             if clean and clean.lower() not in existing_lower:
                 missing_hashes.append(f"#{clean}")
                 existing_lower.add(clean.lower())
-        if missing_hashes:
-            if len(existing_lower) <= MAX_TAGS:
-                body = f"{body}\n\n{' '.join(missing_hashes)}"
+        if missing_hashes and len(existing_lower) <= MAX_TAGS:
+            body = f"{body}\n\n{' '.join(missing_hashes)}"
     return body.strip()
 
 
@@ -637,14 +808,6 @@ class DripStateLedger:
                 "SELECT episode_id, scheduled_date, slot_time FROM episodes"
             ).fetchall()
             return {(str(r["scheduled_date"]), str(r["slot_time"])): str(r["episode_id"]) for r in rows}
-
-    def count_scheduled_for_date(self, date_iso: str) -> int:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS n FROM episodes WHERE scheduled_date = ?",
-                (date_iso,),
-            ).fetchone()
-            return int(row["n"]) if row else 0
 
     def save_episode_schedule(
         self,
@@ -892,7 +1055,6 @@ def assign_schedule_for_items(
     daily_slots = slots[:max_per_day]
     booked = dict(ledger.list_booked_slots())
 
-    # Track per-day counts and YouTube quota committed across existing + newly planned items
     day_counts: dict[str, int] = {}
     day_yt_units: dict[str, int] = {}
     for (d_str, _s_str), _ep_id in booked.items():
@@ -902,7 +1064,6 @@ def assign_schedule_for_items(
     today_iso = today.isoformat()
     day_yt_units[today_iso] = ledger.get_yt_quota_used(today_iso)
 
-    # Also account for already-scheduled pending YouTube deliveries per day
     for ep in items:
         existing = ledger.get_episode_schedule(ep.episode_id)
         if existing and "youtube" in ep.platforms:
@@ -926,6 +1087,8 @@ def assign_schedule_for_items(
             planned.append(
                 {
                     "episode_id": item.episode_id,
+                    "queue_order": item.queue_order,
+                    "title": item.title,
                     "scheduled_date": str(existing["scheduled_date"]),
                     "slot_time": str(existing["slot_time"]),
                     "scheduled_at": str(existing["scheduled_at"]),
@@ -976,6 +1139,8 @@ def assign_schedule_for_items(
             planned.append(
                 {
                     "episode_id": item.episode_id,
+                    "queue_order": item.queue_order,
+                    "title": item.title,
                     "scheduled_date": d_iso,
                     "slot_time": slot_str,
                     "scheduled_at": sched_iso,
@@ -1006,6 +1171,7 @@ def plan_and_run_drip(
     *,
     manifest_path: Path,
     state_dir: Path = DEFAULT_STATE_DIR,
+    media_cache_dir: Path | None = None,
     slots_csv: str = DEFAULT_SLOTS,
     max_per_day: int = DEFAULT_MAX_PER_DAY,
     yt_quota_cap: int = DEFAULT_YT_QUOTA_CAP,
@@ -1021,15 +1187,21 @@ def plan_and_run_drip(
     fb_asset_id_override: str | None = None,
     check_script_path: Path = CHECK_POST_TEXT_SH,
     runner: RunnerFn | None = None,
+    drive_downloader: DriveDownloaderFn | None = None,
 ) -> dict[str, Any]:
     dry_run = not live
     clock = now_dt or datetime.now(BANGKOK_TZ)
     now_iso = clock.isoformat()
     today_iso = clock.date().isoformat()
     exec_runner = runner or _default_runner
+    resolved_cache_dir = media_cache_dir or (state_dir / "media_cache")
 
     slots = parse_slots(slots_csv)
-    items = load_manifest(manifest_path, check_script_path=check_script_path)
+    items = load_manifest(
+        manifest_path,
+        check_script_path=check_script_path,
+        media_cache_dir=resolved_cache_dir,
+    )
     items_by_id = {it.episode_id: it for it in items}
 
     fb_cfg = load_fb_page_config(fb_page_key, fb_pages_config)
@@ -1065,6 +1237,43 @@ def plan_and_run_drip(
         is_due = sched_dt <= clock
         if not is_due:
             continue
+
+        # Check if any target platform still needs work before staging media from Drive
+        pending_platforms = [
+            p
+            for p in item.platforms
+            if not (
+                (deliv := ledger.get_delivery(ep_id, p))
+                and str(deliv.get("status")) in PUBLISHED_STATUSES
+            )
+        ]
+        if live and pending_platforms and item.drive_file_id:
+            try:
+                item = stage_episode_media_if_needed(
+                    item,
+                    media_cache_dir=resolved_cache_dir,
+                    need_facebook_cover=("facebook" in pending_platforms),
+                    drive_downloader=drive_downloader,
+                )
+            except DripError as exc:
+                had_error = True
+                for p in pending_platforms:
+                    ledger.record_delivery_result(
+                        episode_id=ep_id,
+                        platform=p,
+                        status="failed",
+                        now_iso=now_iso,
+                        last_error=str(exc),
+                    )
+                err_evt = {
+                    "event": "failed_drive_staging",
+                    "episode_id": ep_id,
+                    "drive_file_id": item.drive_file_id,
+                    "error": str(exc),
+                }
+                ledger.append_event(err_evt)
+                dispatches.append(err_evt)
+                continue
 
         for platform in item.platforms:
             existing_delivery = ledger.get_delivery(ep_id, platform)
@@ -1110,7 +1319,7 @@ def plan_and_run_drip(
                         infisical_identity=infisical_identity,
                     )
                     if dry_run:
-                        preview = {
+                        preview: dict[str, Any] = {
                             "event": "dry_run_youtube",
                             "episode_id": ep_id,
                             "platform": "youtube",
@@ -1118,6 +1327,13 @@ def plan_and_run_drip(
                             "estimated_yt_quota_units": YT_QUOTA_UNITS_PER_UPLOAD,
                             "cmd": cmd,
                         }
+                        if item.drive_file_id:
+                            preview["drive_source"] = {
+                                "file_id": item.drive_file_id,
+                                "file_name": item.drive_file_name,
+                                "md5": item.drive_md5,
+                                "bytes": item.drive_bytes,
+                            }
                         ledger.append_event(preview)
                         dispatches.append(preview)
                         continue
@@ -1210,6 +1426,13 @@ def plan_and_run_drip(
                             ),
                             "cmd": cmd,
                         }
+                        if item.drive_file_id:
+                            preview["drive_source"] = {
+                                "file_id": item.drive_file_id,
+                                "file_name": item.drive_file_name,
+                                "md5": item.drive_md5,
+                                "bytes": item.drive_bytes,
+                            }
                         ledger.append_event(preview)
                         dispatches.append(preview)
                         continue
@@ -1241,6 +1464,22 @@ def plan_and_run_drip(
                         ledger.append_event(fail_evt)
                         dispatches.append(fail_evt)
                         continue
+
+                    if not item.thumbnail_path and Path(item.video_path).is_file():
+                        try:
+                            cover_dest = resolved_cache_dir / item.episode_id / "cover_auto.png"
+                            if not cover_dest.is_file():
+                                _extract_cover_frame_ffmpeg(Path(item.video_path), cover_dest)
+                            item = replace(item, thumbnail_path=str(cover_dest))
+                            cmd = build_facebook_reel_cmd(
+                                item,
+                                caption_file=cap_file,
+                                fb_page=fb_cfg,
+                                fb_cdp=fb_cdp,
+                                dry_run=False,
+                            )
+                        except DripError:
+                            pass
 
                     if not item.thumbnail_path:
                         had_error = True
@@ -1282,7 +1521,6 @@ def plan_and_run_drip(
                         ledger.append_event(ok_evt)
                         dispatches.append(ok_evt)
                     elif cp.returncode == 6:
-                        # fb_reel_post.py exit 6 = PUBLISHED-UNVERIFIED (never re-publish!)
                         ledger.record_delivery_result(
                             episode_id=ep_id,
                             platform="facebook",
@@ -1341,6 +1579,7 @@ def plan_and_run_drip(
             "cap_units": yt_quota_cap,
         },
         "state_dir": str(state_dir),
+        "media_cache_dir": str(resolved_cache_dir),
         "manifest_items": len(items),
         "schedule": schedule,
         "dispatches": dispatches,
@@ -1352,12 +1591,18 @@ def build_parser() -> argparse.ArgumentParser:
         prog="tools/bl_multi_drip.py",
         description="Zero-Token 2-3 Clips/Day Multi-Platform Drip Scheduler for BLACK LIQUIDITY (YouTube Shorts + Facebook Reels)",
     )
-    p.add_argument("--manifest", type=Path, required=True, help="JSON or YAML curated episode manifest from PH BlackLiquidity")
+    p.add_argument("--manifest", type=Path, required=True, help="JSON or YAML curated episode manifest from PH BlackLiquidity / CMO Brain")
     p.add_argument(
         "--state-dir",
         type=Path,
         default=DEFAULT_STATE_DIR,
         help=f"Persistent SQLite + JSONL state directory outside git (default: {DEFAULT_STATE_DIR})",
+    )
+    p.add_argument(
+        "--media-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional read-only Google Drive media staging directory (default: <state-dir>/media_cache)",
     )
     p.add_argument(
         "--slots",
@@ -1397,6 +1642,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = plan_and_run_drip(
             manifest_path=args.manifest,
             state_dir=args.state_dir,
+            media_cache_dir=args.media_cache_dir,
             slots_csv=args.slots,
             max_per_day=args.max_per_day,
             yt_quota_cap=args.yt_quota_cap,

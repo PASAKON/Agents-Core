@@ -263,7 +263,18 @@ def validate_zero_links_and_codes(text: str, *, field_name: str = "text") -> Non
         )
 
 
-def validate_social_text_strict(text: str, *, field_name: str = "text", enforce_rule7: bool = True) -> None:
+_BL_CHANNEL_BIO_LINK_RE = re.compile(
+    r"(?i)(?:https?://)?mooniex\.com/c/@blackliquidity/?(?=$|[\s,;:!?)}\]'\"\u0e00-\u0e7f])"
+)
+
+
+def validate_social_text_strict(
+    text: str,
+    *,
+    field_name: str = "text",
+    enforce_rule7: bool = True,
+    allow_bl_channel_bio_link: bool = False,
+) -> None:
     """Reject text containing any banned social glyph (`check-post-text.sh --mode social`) or Rule 7 link/code."""
     bad = find_banned_social_chars(text)
     if bad:
@@ -272,7 +283,8 @@ def validate_social_text_strict(text: str, *, field_name: str = "text", enforce_
             f"ALL_Rules_HumanVoice Rule 1 violation in {field_name}: banned social character(s) {rendered}"
         )
     if enforce_rule7:
-        validate_zero_links_and_codes(text, field_name=field_name)
+        check_target = _BL_CHANNEL_BIO_LINK_RE.sub("", text or "") if allow_bl_channel_bio_link else (text or "")
+        validate_zero_links_and_codes(check_target, field_name=field_name)
 
 
 def sanitize_youtube_title(
@@ -722,6 +734,7 @@ class YouTubeClient:
                 clean_desc,
                 field_name="channel description",
                 enforce_rule7=bool(self.profile["enforce_zero_links_codes"]),
+                allow_bl_channel_bio_link=(self.channel == "blackliquidity"),
             )
 
         clean_kw: str | None = None
@@ -1688,6 +1701,7 @@ def main(argv: list[str] | None = None) -> int:
                         clean_desc,
                         field_name="channel description",
                         enforce_rule7=bool(profile["enforce_zero_links_codes"]),
+                        allow_bl_channel_bio_link=(args.channel == "blackliquidity"),
                     )
                     if args.keywords is not None:
                         validate_social_text_strict(
