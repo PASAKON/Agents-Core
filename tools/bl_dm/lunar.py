@@ -708,10 +708,15 @@ def plan_lunar_turn(
         verifier = mt5_verifier or verify_mt5_via_partner_api
         verified = verifier(facts.broker, latest_mt5)
         if verified is True:
-            if facts.intent == "vip" and v["vip_link"]:
+            if facts.intent == "vip" and v["vip_link"] and v["link_delivery_mode"] != "bio_link":
                 reply = (
                     f"ยืนยันบัญชี {latest_mt5} เรียบร้อยครับ กดเข้ากลุ่ม VIP ได้ที่ {v['vip_link']} เลยครับ\n"
                     f"เข้าแล้วตั้งชื่อเป็น {facts.broker.upper()}/{latest_mt5}/ชื่อเล่น นะครับ"
+                )
+            elif facts.intent == "vip":
+                reply = (
+                    f"ยืนยันบัญชี {latest_mt5} ภายใต้พาร์ทเนอร์เรียบร้อยครับ\n"
+                    f"ทักแอด LINE ไอดี @mooniex แจ้งเลขพอร์ต {latest_mt5} เพื่อรับลิงก์เข้ากลุ่ม VIP ได้ทันทีครับ"
                 )
             else:
                 reply = f"ยืนยันบัญชี {latest_mt5} เรียบร้อยครับ บัญชีนี้อยู่ในระบบรับรีเบตแล้ว ใช้เทรดได้เลยครับ"
@@ -793,10 +798,16 @@ def plan_lunar_turn(
 
     if MIGRATION_FAILED_RE.search(peer_text):
         if facts.broker == "exness":
-            reply = (
-                f"ถ้าระบบแจ้งว่าย้ายไม่ได้ แนะนำใช้อีเมลใหม่สมัครผ่าน {v['exness_link']} แทนได้เลยครับ\n"
-                f"ใช้ชื่อ เบอร์ และบัตรประชาชนเดิมได้ปกติ เปิด MT5 Standard เสร็จแล้วส่งเลขบัญชีมาตรวจครับ"
-            )
+            if v["link_delivery_mode"] == "bio_link":
+                reply = (
+                    "ถ้าระบบแจ้งว่าย้ายไม่ได้ แนะนำใช้อีเมลใหม่กดสมัคร Exness ผ่านลิงก์หน้าโปรไฟล์ช่องเราแทนได้เลยครับ\n"
+                    "ใช้ชื่อ เบอร์ และบัตรประชาชนเดิมได้ปกติ เปิด MT5 Standard เสร็จแล้วส่งเลขบัญชีมาตรวจครับ"
+                )
+            else:
+                reply = (
+                    f"ถ้าระบบแจ้งว่าย้ายไม่ได้ แนะนำใช้อีเมลใหม่สมัครผ่าน {v['exness_link']} แทนได้เลยครับ\n"
+                    f"ใช้ชื่อ เบอร์ และบัตรประชาชนเดิมได้ปกติ เปิด MT5 Standard เสร็จแล้วส่งเลขบัญชีมาตรวจครับ"
+                )
         else:
             reply = "ถ้าย้ายบัญชีเดิมไม่ได้ แนะนำเปิดบัญชีใหม่เพิ่มอีก 1 บัญชีแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
         return LunarDecision(
@@ -872,10 +883,16 @@ def plan_lunar_turn(
             # Beginner with no broker yet -> LuNar rule #5: recommend XM first (1 broker only, ask before link)
             xm_code = v["xm_vip_new_code"] if facts.intent == "vip" else v["xm_rebate_code"]
             if facts.consecutive_admin_questions >= 2:
-                reply = (
-                    f"สำหรับมือใหม่แนะนำเริ่มกับ XM ครับ สมัครที่ {v['xm_link']}\n"
-                    f"เลือก MT5 Standard ใส่รหัสพันธมิตร {xm_code} เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
-                )
+                if v["link_delivery_mode"] == "bio_link":
+                    reply = (
+                        f"สำหรับมือใหม่แนะนำเริ่มกับ XM ครับ กดลิงก์หน้าโปรไฟล์ช่องเราหรือเข้าแอป XM เปิดบัญชี MT5 Standard\n"
+                        f"ช่องรหัสพันธมิตรกรอกรหัส {xm_code} เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
+                    )
+                else:
+                    reply = (
+                        f"สำหรับมือใหม่แนะนำเริ่มกับ XM ครับ สมัครที่ {v['xm_link']}\n"
+                        f"เลือก MT5 Standard ใส่รหัสพันธมิตร {xm_code} เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
+                    )
                 return LunarDecision(
                     action="reply",
                     stage="stage3c_xm_new_beginner_direct",
