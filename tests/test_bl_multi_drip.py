@@ -217,7 +217,7 @@ def test_crash_safe_idempotent_retry_and_published_unverified_guard(tmp_path: Pa
         use_infisical=False,
         fb_page_id_override="999888777",
         fb_asset_id_override="555444333",
-        now_dt=drip.parse_now("2026-12-18T09:35:00+07:00"),
+        now_dt=drip.parse_now("2026-12-18T12:05:00+07:00"),
         runner=attempt1_runner,
     )
     assert r1["exit_code"] == 1
@@ -240,7 +240,7 @@ def test_crash_safe_idempotent_retry_and_published_unverified_guard(tmp_path: Pa
         use_infisical=False,
         fb_page_id_override="999888777",
         fb_asset_id_override="555444333",
-        now_dt=drip.parse_now("2026-12-18T09:50:00+07:00"),
+        now_dt=drip.parse_now("2026-12-18T12:20:00+07:00"),
         runner=attempt2_runner,
     )
     assert r2["ok"] is True
@@ -258,7 +258,7 @@ def test_crash_safe_idempotent_retry_and_published_unverified_guard(tmp_path: Pa
         use_infisical=False,
         fb_page_id_override="999888777",
         fb_asset_id_override="555444333",
-        now_dt=drip.parse_now("2026-12-18T10:05:00+07:00"),
+        now_dt=drip.parse_now("2026-12-18T12:35:00+07:00"),
         runner=attempt3_boom,
     )
     assert r3["ok"] is True
@@ -348,7 +348,7 @@ def test_launchkit_queue_schema_and_drive_md5_staging(tmp_path: Path):
         manifest_path=m_path,
         state_dir=tmp_path / "state_dry",
         live=False,
-        now_dt=drip.parse_now("2026-12-18T09:35:00+07:00"),
+        now_dt=drip.parse_now("2026-12-18T12:05:00+07:00"),
     )
     assert dry["ok"] is True
     assert dry["manifest_items"] == 1
@@ -368,7 +368,7 @@ def test_launchkit_queue_schema_and_drive_md5_staging(tmp_path: Path):
         use_infisical=False,
         fb_page_id_override="999888777",
         fb_asset_id_override="555444333",
-        now_dt=drip.parse_now("2026-12-18T09:35:00+07:00"),
+        now_dt=drip.parse_now("2026-12-18T12:05:00+07:00"),
         drive_downloader=bad_drive_downloader,
         runner=lambda cmd: (_ for _ in ()).throw(AssertionError("Must not upload when Drive MD5 fails")),
     )
@@ -399,7 +399,7 @@ def test_launchkit_queue_schema_and_drive_md5_staging(tmp_path: Path):
         use_infisical=False,
         fb_page_id_override="999888777",
         fb_asset_id_override="555444333",
-        now_dt=drip.parse_now("2026-12-18T09:35:00+07:00"),
+        now_dt=drip.parse_now("2026-12-18T12:05:00+07:00"),
         drive_downloader=good_drive_downloader,
         runner=ok_runner,
     )
