@@ -180,13 +180,14 @@ def _matches_chain(el: _El, parts: list[str], stop: _El | None) -> bool:
     return False
 
 
-def _descendants(root: _El, selector: str) -> list[_El]:
+def _descendants(root: _El, selector: str, _stop: _El | None = None) -> list[_El]:
+    stop = root if _stop is None else _stop
     parts = _split_chain(selector)
     found: list[_El] = []
     for child in root.children:
-        if _matches_chain(child, parts, root):
+        if _matches_chain(child, parts, stop):
             found.append(child)
-        found.extend(_descendants(child, selector))
+        found.extend(_descendants(child, selector, stop))
     return found
 
 
@@ -1474,8 +1475,36 @@ def test_row_click_image_message_detected_when_allow_unread_is_explicit(tmp_path
     assert len(state.messages) == 1
     msg = state.messages[0]
     assert msg.side == "peer" and msg.kind == "image" and msg.has_image is True and msg.time == "10:24"
+    assert msg.text == ""
     assert state.has_media is True
     assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_bubble_with_image_and_text_never_drops_text() -> None:
+    """A bubble holding both a non-avatar image and text keeps both `has_image=True` and `text`."""
+    from tools.bl_dm.browser import _read_bubbles
+
+    html = (
+        "<html><body><div data-e2e='dm-new-message-list'>"
+        "<div data-e2e='dm-new-message-item' class='DivMessageItem'>"
+        "<div data-e2e='dm-new-message-avatar' class='DivAvatar'>"
+        "<img src='https://example.invalid/synth_avatar_03.png' alt=''>"
+        "</div>"
+        "<div class='DivMessageBody'>"
+        "<img src='https://example.invalid/synth_slip_03.jpg' class='ImgMessagePhoto' alt=''>"
+        "<p data-e2e='dm-new-message-text' class='PMessageText'>ส่งรูปให้ดูครับ</p>"
+        "<span data-e2e='dm-new-message-time' class='SpanMessageTime'>11:05</span>"
+        "</div></div></div></body></html>"
+    )
+    page = FixturePage({"/messages": html})
+    page.goto("https://www.tiktok.com/messages")
+    messages, err = _read_bubbles(page)
+    assert err == ""
+    assert len(messages) == 1
+    msg = messages[0]
+    assert msg.side == "peer" and msg.kind == "image" and msg.has_image is True
+    assert msg.text == "ส่งรูปให้ดูครับ"
+    assert msg.time == "11:05"
 
 
 def test_cli_probe_conv_id_opens_read_chat_writes_out_and_refuses_unread(

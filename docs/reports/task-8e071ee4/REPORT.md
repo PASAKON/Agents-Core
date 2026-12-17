@@ -2,6 +2,24 @@
 
 > BL DM bot (browser-only): offense first DM + defense inbox
 
+## Iteration 5
+
+Fixed the 3 iter 4 test failures reported in `docs/reports/task-8e071ee4/CTO-FEEDBACK.md` (no shell run; code + offline tests ready for CTO validation).
+
+### Root cause
+1. **Fake CSS descendant matcher bug (`tests/test_bl_dm.py`, `_descendants`)**: `_descendants(root, selector)` passed `child` as the new `root` (and thus `stop` in `_matches_chain`) on recursion. For any descendant selector `A B` where `A` is a direct child of `root` and `B` is inside `A` (such as `[data-e2e*='avatar' i] img[src]` on `chat_opened.html`), recursing into `A` set `stop = A`, so `_matches_chain(img, [A, B], stop=A)` stopped at `parent is not stop` before ever testing `A`. As a result `avatar_by_container` returned `0`, `_has_non_avatar_image(row)` returned `True` for the avatar `<img>`, and `_media_kind(row)` flagged the peer text bubble as `"image"`.
+2. **Text dropped when media was detected (`tools/bl_dm/browser.py`, `_read_bubbles`)**: when `_media_kind(row)` returned non-empty, `_read_bubbles` hardcoded `text=""` instead of reading `_bubble_text(row)`. Because both peer bubbles in `chat_opened.html` were misflagged as `"image"`, their text was dropped to `""`, which in turn caused `_row_report_from_thread` to take the media branch (`match: {}`) and trigger `KeyError: 'intent'` in the two `defense-test --inbox` tests.
+
+### What changed
+- `tests/test_bl_dm.py` (`_descendants`): preserve the original `_stop` root across recursion so descendant combinators (`A B`) match at any depth inside `root`, matching Playwright's `locator.locator("A B")` semantics.
+- `tools/bl_dm/browser.py` (`_read_bubbles`, `_bubble_text`): always read `_bubble_text(row, ts)` even when `media` is present — never drop bubble text because an image/media node is present. When a bubble has no dedicated `dm_bubble_text` child and its raw `inner_text()` is solely the timestamp (`raw == ts`), `_bubble_text` returns `""` so pure image bubbles do not treat the timestamp as message text.
+- `tests/test_bl_dm.py` (`test_bubble_with_image_and_text_never_drops_text`, plus `assert msg.text == ""` on `test_row_click_image_message_detected_when_allow_unread_is_explicit`): added a focused regression test proving a bubble with both an avatar `<img>`, a non-avatar image, and text preserves both `has_image=True` and `text` (65 → 66 offline tests).
+
+### Validation performed (iter 5)
+- Static trace against `tests/fixtures/bl_dm/chat_opened.html`, `tests/fixtures/bl_dm/chat_opened_image.html`, and `tests/fixtures/bl_dm/thread_media.html` (no shell test execution in this AGY worker environment per contract and `CTO-FEEDBACK.md`). CTO to run `/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py`.
+
+---
+
 ## Iteration 4
 
 Built against the iter 3 tip (`9ff426b2`) per `docs/reports/task-8e071ee4/CTO-FEEDBACK.md` (no shell run; code + offline tests ready for CTO validation and live reads).

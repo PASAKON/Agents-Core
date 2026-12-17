@@ -1597,15 +1597,18 @@ def _bubble_time(row: Any) -> str:
     return ""
 
 
-def _bubble_text(row: Any) -> str:
+def _bubble_text(row: Any, ts: str = "") -> str:
     """The bubble's own text, DOM only. Prefers the dedicated text child over raw inner_text."""
     dedicated = _element_text(row, "dm_bubble_text")
     if dedicated:
         return dedicated
     try:
-        return " ".join(str(row.inner_text() or "").split())
+        raw = " ".join(str(row.inner_text() or "").split())
     except Exception:
         return ""
+    if ts and raw == ts:
+        return ""
+    return raw
 
 
 def _extract_peer_handle(scope: Any, fallback_scope: Any) -> str:
@@ -1663,24 +1666,14 @@ def _read_bubbles(scope: Any) -> tuple[list[DmMessage], str]:
         direction = _bubble_direction(row)
         ts = _bubble_time(row)
         media = _media_kind(row)
-        if media:
-            messages.append(
-                DmMessage(
-                    direction=direction,
-                    kind=media,
-                    text="",
-                    time=ts,
-                    has_image=(media == "image"),
-                )
-            )
-            continue
+        text = _bubble_text(row, ts)
         messages.append(
             DmMessage(
                 direction=direction,
-                kind="text",
-                text=_bubble_text(row),
+                kind=media or "text",
+                text=text,
                 time=ts,
-                has_image=False,
+                has_image=(media == "image"),
             )
         )
     return messages, ""
