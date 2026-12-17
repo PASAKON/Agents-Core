@@ -76,9 +76,11 @@ DEFAULT_CDP = "http://127.0.0.1:9282"
 DEFAULT_LOCK_KEY = "home:contabo:9282"
 STUDIO_COMMENT_URL = "https://www.tiktok.com/tiktokstudio/comment"
 MODEL = "deepseek/deepseek-v4.1-flash-1017"
+GEMINI_MODEL = "gemini-3-flash-preview"
+GEMINI_URL_TMPL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-INFISICAL_PROJECT, INFISICAL_ENV = "MoonieX-Option", "prod"
-DEFAULT_MAX_USD = 0.05
+INFISICAL_PROJECT, INFISICAL_ENV = "Agents-Core", "prod"
+DEFAULT_MAX_USD = 0.25
 # Conservative per-million-token rates used only when OpenRouter does not return usage.cost.
 EST_USD_PER_M_IN, EST_USD_PER_M_OUT = 0.30, 1.20
 EST_CALL_USD = 0.002  # reserved before every call, so the cap can never be crossed by one call
@@ -914,6 +916,179 @@ class ModelWriter:
         return Written(str(data.get("reply", "")).strip(), action, str(data.get("analysis", ""))[:200], self.name, cost)
 
 
+GOB_G_COMMENT_SYSTEM_PROMPT = (
+    "คุณคือเจ้าของช่องและเทรดเดอร์รุ่นพี่ของช่อง TikTok BLACK LIQUIDITY ตอบคอมเมนต์ผู้ชมด้วยน้ำเสียง Gob & G Voice "
+    "(Mentor.Gob / Mentor.G) คุยสั้น เป็นธรรมชาติ คม อบอุ่น เหมือนคนเทรดจริงคุยกัน ไม่ใช้แพตเทิร์นแอดมินบอทซ้ำซากอย่าง "
+    "'ขอบคุณที่รับชมนะครับ' หรือ 'ยินดีให้บริการครับ' แต่ตอบรับตรงประเด็นกับสิ่งที่คนดูพิมพ์มาจริงๆ\n"
+    "ดีเอ็นเอการพิมพ์ Gob & G Voice:\n"
+    "1) บรรทัดเดียว สั้นกระชับ 5 ถึง 22 คำ ความยาวรวมห้ามเกิน 125 ตัวอักษร\n"
+    "2) ใช้เว้นวรรคแทนเครื่องหมายวรรคตอน ห้ามใช้จุดท้ายประโยค ห้ามใช้ลูกน้ำ ห้ามใช้วงเล็บอธิบายคำ ห้ามใช้ขีดยาวและเครื่องหมายพิเศษ\n"
+    "3) มีคำสุภาพ ครับ หรือ นะครับ อย่างเป็นธรรมชาติอย่างน้อย 1 จุด ห้ามใช้ ค่ะ คะ กู มึง ห้ามเถียง ห้ามประชด "
+    "ถ้าเชื่อมประโยคด้วยคำว่า แต่ ให้เว้นวรรคหลังคำว่า 'แต่ ' 1 เคาะ\n"
+    "4) ใช้คำพูดภาษาเทรดเดอร์จริง เช่น ออกไม้ พอร์ต ทับมือ ไซด์เวย์ ลาก ย่อ Lot SL ต้นทุนรวม ระยะกราฟ มองตลาดสองด้านด้วยคำว่า อาจจะ "
+    "ห้ามใบ้สัญญาณ Buy หรือ Sell และห้ามตัดสินว่าแผนเทรดของใครผิดหรือถูก ให้เคารพมุมมองคนเทรดเสมอ\n"
+    "5) กฎการใช้ 555 / 55 และ Emoji (สำคัญมาก): คอมเมนต์ส่วนใหญ่ประมาณ 70-80% ไม่ต้องใส่ 555 และไม่ต้องใส่ Emoji เลย "
+    "อนุญาตให้ใส่ 555 หรือ 55 ได้เบาๆ เฉพาะคอมเมนต์ที่คนดูเล่นมุก แซวขำขัน หรือตลกจริงๆ เท่านั้น ห้ามใส่ในคำถามความรู้หรือเรื่องซีเรียส "
+    "และใช้อีโมจิได้สูงสุดไม่เกิน 1 ตัวเฉพาะจังหวะที่จำเป็นจริงๆ เช่น เชียร์หรือชม (🔥 👍 👏) หรือขำมุก (😂) ห้ามใช้อีโมจิบอทประกาศ (🚨 ✅ 👉 💰) เด็ดขาด "
+    "หากในรายการ avoid เพิ่งใช้ 555 หรือ Emoji ไปแล้ว ให้เลี่ยงในข้อนี้เพื่อไม่ให้ดูเป็นแพตเทิร์นซ้ำ\n"
+    "6) กฎเหล็ก Compliance คอมเมนต์สาธารณะ TikTok (ต้องผ่านตัวกรอง 100%): ห้ามมีลิงก์ URL ห้ามเอ่ยชื่อโบรกเกอร์ใดๆ (เช่น XM Exness FBS) "
+    "ห้ามพิมพ์ตัวเลขเงินหรือเปอร์เซ็นต์ และห้ามมีคำต้องห้ามต่อไปนี้เด็ดขาด: โอน เงิน ยอด บาท ดอลลาร์ USD THB รีเบต รีเบท rebate "
+    "คืนสเปรด สเปรด กำไร ผลตอบแทน โบนัส ส่วนลด คอมมิชชั่น commission ฝาก ถอน การันตี รับประกัน แน่นอน ชัวร์ ได้แน่ "
+    "(หากต้องอธิบายเรื่องขนาด Lot หรือค่าธรรมเนียมการเปิดไม้ ให้ใช้คำว่า ต้นทุนรวม ต้นทุนต่อไม้ สัดส่วนตามขนาด Lot หรือระยะกราฟ แทนคำต้องห้าม)\n"
+    "7) ถ้า kind=keyword (กรณีคนพิมพ์คีย์เวิร์ดปนคำถามหรือข้อสงสัย): ถ้าเขาสนใจจริงให้ชวนทัก inbox สั้นๆ (ต้องมีคำว่า inbox และ ครับ) "
+    "แต่ถ้าเป็นการด่า เกรียน สแปม การเมือง ข้อกล่าวหารุนแรง หรือข้อความที่ไม่มีเนื้อหาให้ตอบอย่างมีความหมาย ให้ตั้ง action เป็น skip หรือ unsure\n"
+    "8) ห้ามเขียนข้อความซ้ำหรือคล้ายกับรายการ avoid และหากมี fix_these_problems ให้แก้จุดที่ถูกแจ้งเตือนทันที\n"
+    'ตอบเป็น JSON ออบเจกต์เดียวเท่านั้น: {"analysis":"วิเคราะห์สั้นๆ","action":"reply|skip|unsure","reply":"ข้อความตอบคอมเมนต์"}'
+)
+
+_BANNED_SOCIAL_CHARS_TRANS = str.maketrans({
+    "\u2014": " ",  # —
+    "\u2013": " ",  # –
+    "\u2026": " ",  # …
+    "\u201c": "",   # “
+    "\u201d": "",   # ”
+    "\u2018": "",   # ‘
+    "\u2019": "",   # ’
+    "\u00ab": "",   # «
+    "\u00bb": "",   # »
+    "\u00b7": " ",  # ·
+    "\u2192": " ",  # →
+    "\u2190": " ",  # ←
+    "\u00d7": "x",  # ×
+})
+
+
+def sanitize_gob_g_reply(text: str) -> str:
+    """Clean banned AI punctuation/markdown from a generated comment reply while keeping Thai spacing."""
+    if not text:
+        return ""
+    cleaned = str(text).translate(_BANNED_SOCIAL_CHARS_TRANS)
+    cleaned = cleaned.replace("**", "").replace("__", "")
+    cleaned = " ".join(cleaned.splitlines()).strip()
+    cleaned = re.sub(r"[.!]+$", "", cleaned).strip()
+    cleaned = re.sub(r" {2,}", " ", cleaned)
+    return cleaned
+
+
+def _http_post_gemini_json(url: str, headers: dict[str, str], body: dict, timeout: float = 60.0) -> dict:
+    req = urllib.request.Request(url, json.dumps(body).encode("utf-8"), headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as exc:       # status only: never echo headers or the key
+        raise RuntimeError(f"gemini http {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"gemini unreachable: {type(exc).__name__}") from None
+
+
+class GeminiWriter:
+    """Google Gemini API writer (Google AI Credit via GEMINI_API_KEY) speaking in Gob & G Voice."""
+
+    GEMINI_USD_PER_M_IN, GEMINI_USD_PER_M_OUT = 0.30, 2.50
+
+    def __init__(self, api_key: str, *, max_usd: float = DEFAULT_MAX_USD, model: str = GEMINI_MODEL,
+                 transport: Callable[[str, dict, dict], dict] = _http_post_gemini_json):
+        if not api_key:
+            raise ValueError("no gemini api key")
+        self._key = api_key
+        self.model = model.removeprefix("models/")
+        self.name = f"gemini:{self.model}"
+        self.max_usd = float(max_usd)
+        self.spent = 0.0
+        self.calls = 0
+        self.failures = 0
+        self._transport = transport
+
+    def _cost(self, resp: dict) -> float:
+        u = resp.get("usageMetadata") or {}
+        in_tok = float(u.get("promptTokenCount") or 0)
+        out_tok = float(u.get("candidatesTokenCount") or 0) + float(u.get("thoughtsTokenCount") or 0)
+        est = (in_tok * self.GEMINI_USD_PER_M_IN + out_tok * self.GEMINI_USD_PER_M_OUT) / 1_000_000
+        return est or 0.0005
+
+    def write(self, kind: str, c: Comment, *, intent: str = "", clip_title: str = "", avoid: list[str] | None = None,
+              feedback: str = "", **_: Any) -> Written:
+        if self.spent + 0.0005 > self.max_usd:
+            raise BudgetExhausted(f"gemini budget ${self.max_usd:.4f} reached (spent ${self.spent:.5f})")
+        if self.failures >= 3:
+            raise BudgetExhausted("gemini failed 3 calls in a row")
+        user: dict[str, Any] = {
+            "kind": kind,
+            "intent": intent,
+            "clip_title": (clip_title or c.item_desc or "")[:240],
+            "comment_author": c.author,
+            "comment": c.text[:300],
+            "avoid": (avoid or [])[-10:],
+        }
+        if feedback:
+            user["fix_these_problems"] = feedback
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.75,
+            "maxOutputTokens": 2048,
+            "responseMimeType": "application/json",
+        }
+        if self.model.startswith(("gemini-2.5", "gemini-3")):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 256}
+        body = {
+            "systemInstruction": {"parts": [{"text": GOB_G_COMMENT_SYSTEM_PROMPT}]},
+            "contents": [{"role": "user", "parts": [{"text": json.dumps(user, ensure_ascii=False)}]}],
+            "generationConfig": gen_cfg,
+        }
+        url = GEMINI_URL_TMPL.format(model=self.model)
+        try:
+            resp = self._transport(
+                url,
+                {"x-goog-api-key": self._key, "Content-Type": "application/json"},
+                body,
+            )
+        except RuntimeError:
+            self.failures += 1
+            raise
+        self.failures = 0
+        self.calls += 1
+        cost = self._cost(resp)
+        self.spent += cost
+        content = ""
+        try:
+            parts = resp["candidates"][0]["content"]["parts"]
+            content = "".join(str(p.get("text") or "") for p in parts if not p.get("thought"))
+        except (KeyError, IndexError, TypeError, AttributeError):
+            pass
+        data = parse_model_json(content)
+        if data is None:
+            return Written("", "unsure", "model_unparseable", self.name, cost)
+        action = str(data.get("action", "reply")).lower()
+        action = action if action in ("reply", "skip", "unsure") else "unsure"
+        reply_txt = sanitize_gob_g_reply(str(data.get("reply", ""))) if action == "reply" else ""
+        return Written(reply_txt, action, str(data.get("analysis", ""))[:200], self.name, cost)
+
+
+class HybridGobGWriter:
+    """CEO 2026-12-17 two-tier writer:
+    - Clean keyword comments -> TemplateWriter (varied inbox invites, 0 tokens).
+    - Non-keyword ('general') and argumentative comments -> GeminiWriter (Google AI Credit, Gob & G Voice),
+      with NO fallback to canned 'ขอบคุณที่ตามดูกันมาตลอดครับ' templates."""
+
+    no_general_template_fallback = True
+
+    def __init__(self, keyword_writer: TemplateWriter, gemini_writer: GeminiWriter):
+        self.keyword_writer = keyword_writer
+        self.gemini_writer = gemini_writer
+        self.name = f"hybrid({keyword_writer.name}+{gemini_writer.name})"
+
+    @property
+    def spent(self) -> float:
+        return self.gemini_writer.spent
+
+    def write(self, kind: str, c: Comment, *, intent: str = "", clip_title: str = "", avoid: list[str] | None = None,
+              feedback: str = "", **kw: Any) -> Written:
+        if kind == "keyword" and not is_argumentative(c.text):
+            return self.keyword_writer.write(kind, c, intent=intent, avoid=avoid, **kw)
+        return self.gemini_writer.write(
+            kind, c, intent=intent, clip_title=clip_title, avoid=avoid, feedback=feedback, **kw
+        )
+
+
 def parse_model_json(content: str) -> dict | None:
     s = (content or "").strip()
     s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s)
@@ -927,10 +1102,14 @@ def parse_model_json(content: str) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def load_gemini_api_key(env: dict | None = None) -> str:
+    """GEMINI_API_KEY (Google AI Credit) from env only; never read from disk or printed."""
+    env = os.environ if env is None else env
+    return (env.get("GEMINI_API_KEY") or "").strip()
+
+
 def load_api_key(env: dict | None = None) -> str:
-    """OPENROUTER_API_KEY from env only. When it is absent the CLI re-executes itself once under
-    `tools/infisical_setup.py run MoonieX-Option prod -- ...`, which injects it into the child's
-    env (see maybe_reexec_under_infisical); the value is never read from a file or printed."""
+    """OPENROUTER_API_KEY from env only. Kept for backward compatibility with OpenRouter fallback."""
     env = os.environ if env is None else env
     return (env.get("OPENROUTER_API_KEY") or "").strip()
 
@@ -939,8 +1118,10 @@ def maybe_reexec_under_infisical(argv: list[str]) -> None:  # pragma: no cover -
     if os.environ.get("BL_REPLY_REEXEC") == "1":
         return
     os.environ["BL_REPLY_REEXEC"] = "1"
-    cmd = [sys.executable, str(ROOT / "tools/infisical_setup.py"), "run", INFISICAL_PROJECT, INFISICAL_ENV, "--",
-           sys.executable, str(Path(__file__).resolve()), *argv]
+    cmd = [sys.executable, str(ROOT / "tools/infisical_setup.py"), "run", INFISICAL_PROJECT, INFISICAL_ENV]
+    if Path("/opt/MoonieXHQ").is_dir():
+        cmd += ["--as", "contabo"]
+    cmd += ["--", sys.executable, str(Path(__file__).resolve()), *argv]
     os.execv(sys.executable, cmd)
 
 
@@ -989,19 +1170,29 @@ def make_reply(
     avoid = list(seen)              # what the writer steers away from: also what we said in the exact window
     if ledger is not None:
         avoid += ledger.recent_texts(account, since_h=EXACT_DUP_WINDOW_H)
+    no_general_fallback = bool(
+        getattr(writer, "no_general_template_fallback", False)
+        and (kind == "general" or is_argumentative(d.comment.text))
+    )
+    eff_attempts = max(max_attempts, 5) if no_general_fallback else max_attempts
     feedback = ""
     spent = 0.0
     use = writer
     w = Written("", "unsure", "no_attempt")
-    for attempt in range(max_attempts + 3):
+    for attempt in range(eff_attempts + (0 if no_general_fallback else 3)):
         try:
             w = use.write(kind, d.comment, intent=d.intent, clip_title=clip_title, avoid=avoid, feedback=feedback)
-        except (BudgetExhausted, RuntimeError):      # budget gone, key refused, network down: templates carry on
+        except (BudgetExhausted, RuntimeError) as exc:
+            if no_general_fallback:
+                return Written("", "unsure", f"gemini_unavailable:{exc}", getattr(writer, "name", "gemini"), spent)
             use = fallback
             w = use.write(kind, d.comment, intent=d.intent, clip_title=clip_title, avoid=avoid)
         spent += w.cost_usd
         w.cost_usd = spent
         if w.analysis == "model_unparseable":        # a broken answer is not the model's judgement "unsure"
+            if no_general_fallback:
+                feedback = "invalid_json_format"
+                continue
             use = fallback
             continue
         if w.action != "reply":
@@ -1014,7 +1205,7 @@ def make_reply(
         avoid.append(w.text)
         seen.append(w.text)
         feedback = "; ".join(probs)
-        if use is writer and attempt >= max_attempts - 1:
+        if not no_general_fallback and use is writer and attempt >= max_attempts - 1:
             use = fallback            # the model had its tries; templates next
     return Written("", "unsure", "no_acceptable_text:" + feedback, w.writer, spent)
 
@@ -3756,6 +3947,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keywords", type=Path, default=DEFAULT_KEYWORDS)
     p.add_argument("--inbox-replies", type=Path, default=DEFAULT_INBOX)
     p.add_argument("--no-model", action="store_true", help="templates only; spend nothing")
+    p.add_argument("--no-dm-probe", action="store_true", help="dry-run: skip visiting user profiles to probe DM state")
     p.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD, help="spend cap for the writer model")
     p.add_argument("--model", default=MODEL)
     p.add_argument("--account", default=ACCOUNT)
@@ -3820,13 +4012,15 @@ def run_probe(driver: "StudioDriver | None", comments: list[Comment], *, live: b
 
 
 def dm_probe_for(driver: "StudioDriver | None", *, live: bool, live_dm: bool, comments: list[Comment],
-                 from_json: bool) -> Callable[[str], DmState] | None:
+                 from_json: bool, no_dm_probe: bool = False) -> Callable[[str], DmState] | None:
     """Where the first-DM thread state comes from before the table is drawn. READ ONLY in every case.
 
     --live WITHOUT --live-dm gets no probe at all (CTO, 2026-12-16): read_dm_state navigates the one shared
     Browser Home tab to the Messages page, and the next step is run_live, which saw the page leave the comment
     list and stopped with page_changed_under_us before the first reply. No DM is sent in that mode, so the
     DM list is not needed. A dry run keeps it (it has no reply to lose); --live-dm needs it."""
+    if no_dm_probe:
+        return None
     if driver is not None:
         return None if (live and not live_dm) else driver.read_dm_state
     if from_json:
@@ -3858,15 +4052,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.no_model:
         writer = TemplateWriter()
     else:
-        key = load_api_key()
-        if not key:
+        gkey = load_gemini_api_key()
+        okey = load_api_key()
+        if not gkey and not okey:
             maybe_reexec_under_infisical(argv)
-            key = load_api_key()
-        if key:
-            writer = ModelWriter(key, max_usd=args.max_usd, model=args.model)
+            gkey = load_gemini_api_key()
+            okey = load_api_key()
+        force_openrouter = "/" in str(args.model or "") and args.model != MODEL
+        if gkey and not force_openrouter:
+            gmodel = args.model if (args.model and args.model != MODEL) else GEMINI_MODEL
+            writer = HybridGobGWriter(TemplateWriter(), GeminiWriter(gkey, max_usd=args.max_usd, model=gmodel))
+            writer_name = f"keyword:template + general:gemini/{gmodel} (Google AI Credit · Gob&G Voice, cap ${args.max_usd})"
+        elif okey:
+            writer = ModelWriter(okey, max_usd=args.max_usd, model=args.model)
             writer_name = f"{args.model} (cap ${args.max_usd})"
         else:
-            print("no OPENROUTER_API_KEY in env or Infisical; using templates", file=sys.stderr)
+            print("no GEMINI_API_KEY or OPENROUTER_API_KEY in env or Infisical; using templates", file=sys.stderr)
             writer = TemplateWriter()
             writer_name = "template (no key)"
 
@@ -3990,11 +4191,14 @@ def main(argv: list[str] | None = None) -> int:
                                       approved=approved, live=live) for c in group]
                 g_props = propose(decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
                                   clip=g_clip, clip_title=g_title)
+                # Answer keyword comments FIRST, then Gemini Gob & G Voice non-keyword comments (CEO 2026-12-17).
+                ordered_live_props = sorted(g_props, key=lambda pr: 0 if pr.category == "keyword" else 1)
                 props += g_props
                 tables.append((item_id, g_title, g_clip, g_props))
-                clip_runs.append((context, g_title, item_id, g_props))
+                clip_runs.append((context, g_title, item_id, ordered_live_props))
             apply_dm_state(props, dm_probe_for(driver, live=live, live_dm=bool(args.live_dm),
-                                               comments=comments, from_json=bool(args.from_json)),
+                                               comments=comments, from_json=bool(args.from_json),
+                                               no_dm_probe=bool(getattr(args, "no_dm_probe", False))),
                            ledger, args.account)
             md = "\n".join(render_dryrun_md(g_props, clip_title=(f"{g_title} [item {item_id}]" if item_id else g_title),
                                             clip=g_clip, source=source, writer_name=writer_name,
