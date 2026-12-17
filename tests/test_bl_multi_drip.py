@@ -85,8 +85,8 @@ def test_stdlib_yaml_manifest_loading(tmp_path: Path):
         ({"tags": ["#BLACKLIQUIDITY", "#898DY"]}, "Rule 7"),
         ({"tags": ["#BLACKLIQUIDITY", "#QPHQ7"]}, "Rule 7"),
         (
-            {"tags": ["#BLACKLIQUIDITY", "#t2", "#t3", "#t4", "#t5", "#t6"]},
-            "max 5",
+            {"tags": ["#BLACKLIQUIDITY", "#t2", "#t3", "#t4", "#t5", "#t6", "#t7", "#t8", "#t9"]},
+            "max 8",
         ),
     ],
 )

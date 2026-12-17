@@ -1,0 +1,13 @@
+[Unit]
+Description=MoonieX BLACK LIQUIDITY Multi-Platform Drip Publisher (YouTube Shorts + Facebook Graph API)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=ORG_SESSION_ID=systemd-bl-multi-drip
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/bl_multi_drip.py --manifest /opt/MoonieXHQ/Work/BL-YTFB-LaunchKit/manifest/drip_manifest.json --state-dir /opt/MoonieXHQ/Work/bl-multi-drip/state --slots 09:30,14:30,19:30 --max-per-day 3 --live
+TimeoutStartSec=1800

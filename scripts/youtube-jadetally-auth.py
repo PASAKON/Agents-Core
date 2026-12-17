@@ -3,7 +3,7 @@
 
 Supports multiple hard-locked channels via `--channel {jadetally,blackliquidity}` (default: `jadetally`):
   - `jadetally`:      `@JadeTally` (`UCR_-P9I4Cyp5iDCltw7fk5w`) -> `YOUTUBE_JADETALLY_REFRESH_TOKEN_RW`
-  - `blackliquidity`: `BLACK LIQUIDITY` (`@black-liquidity` · `UCOAepnUB9kmEj75ofIrbgjg`, rebranded
+  - `blackliquidity`: `BLACK LIQUIDITY` (`@blackliquidityth` · `UCOAepnUB9kmEj75ofIrbgjg`, rebranded
                       from `TRADER UNCUT` under `pass.gob1@gmail.com`, Q-20261217-1831-3de6)
                       -> `YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW`
 
@@ -61,7 +61,7 @@ JADETALLY_HANDLE = "@JadeTally"
 TOKEN_NAME = "YOUTUBE_JADETALLY_REFRESH_TOKEN_RW"
 
 BLACKLIQUIDITY_CHANNEL_ID = "UCOAepnUB9kmEj75ofIrbgjg"
-BLACKLIQUIDITY_HANDLE = "@black-liquidity"
+BLACKLIQUIDITY_HANDLE = "@blackliquidityth"
 BLACKLIQUIDITY_TOKEN_NAME = "YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW"
 
 CHANNEL_CONFIGS: dict[str, dict[str, str]] = {
@@ -77,7 +77,7 @@ CHANNEL_CONFIGS: dict[str, dict[str, str]] = {
         "channel_id": BLACKLIQUIDITY_CHANNEL_ID,
         "handle": BLACKLIQUIDITY_HANDLE,
         "display_name": "BLACK LIQUIDITY",
-        "chooser_hint": "บัญชี pass.gob1@gmail.com แล้วเลือกช่อง 'TRADER UNCUT / BLACK LIQUIDITY' (UCOAepnUB9kmEj75ofIrbgjg)",
+        "chooser_hint": "บัญชี pass.gob1@gmail.com แล้วเลือกช่อง 'BLACK LIQUIDITY' (@blackliquidityth · UCOAepnUB9kmEj75ofIrbgjg)",
         "token_name": BLACKLIQUIDITY_TOKEN_NAME,
         "provider_name": "google-oauth-moonez-project-youtube-blackliquidity",
     },

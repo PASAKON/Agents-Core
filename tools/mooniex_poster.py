@@ -93,9 +93,11 @@ def _api_call(method: str, endpoint: str, payload: dict | None = None) -> dict:
 def _validate_description_hashtags(account: str, desc: str) -> None:
     tags = re.findall(r"#[A-Za-z0-9_\u0E00-\u0E7F]+", desc)
     if len(tags) == 0:
-        raise ValueError("Description must contain 1..5 hashtags (starting with the channel brand hashtag).")
-    if len(tags) > 5:
-        raise ValueError(f"TikTok truncates beyond 5 hashtags! Found {len(tags)}: {tags}")
+        raise ValueError("Description must contain 1..4 hashtags (starting with the channel brand hashtag; Slot #5 reserved for CEO).")
+    if len(tags) > 4:
+        raise ValueError(
+            f"TikTok AI description allows max 4 hashtags (Slot #5 is reserved for CEO manual tag per CMO_Rules_TikTok_Hashtags)! Found {len(tags)}: {tags}"
+        )
     brand_map = {
         "black_liquidity": "#blackliquidity",
         "mypasakon": "#mypasakon",
@@ -259,6 +261,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
             "cover_file": remote_cov,
             "tiktok_caption": caption,
             "description": desc,
+            "tiktok_only": bool(getattr(args, "tiktok_only", False)),
         },
     )
 
@@ -358,10 +361,15 @@ def main() -> int:
     p_sub.add_argument("--title", required=True, help="Episode title shown in MoonieX Poster Gmail subject")
     p_sub.add_argument("--video", required=True, help="Path to master MP4 video")
     p_sub.add_argument("--cover", required=True, help="Path to cover JPG image")
-    p_sub.add_argument("--description", default=None, help="Pure copy-ready description (max 5 #tags)")
+    p_sub.add_argument("--description", default=None, help="Pure copy-ready description (max 4 AI #tags; Slot #5 reserved for CEO)")
     p_sub.add_argument("--description-file", default=None, help="UTF-8 file with pure copy-ready description")
     p_sub.add_argument("--tiktok-caption", default=None)
     p_sub.add_argument("--wake-target", default=None)
+    p_sub.add_argument(
+        "--tiktok-only",
+        action="store_true",
+        help="Deliver to TikTok Draft only and skip automatic YouTube/Facebook API cross-publish upon approval (e.g. TikTok Shop basket or private tutorials)",
+    )
     p_sub.set_defaults(func=cmd_submit)
 
     p_wc = sub.add_parser("watch-card", help="Internal detached revision backup watcher")
