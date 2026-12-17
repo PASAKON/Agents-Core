@@ -55,6 +55,26 @@ def test_review_card_4_options_and_backward_compatible_outcome_parser() -> None:
     }
     assert sq.parse_review_card_decision(legacy_rev, True).action == "revision"
 
+    # Comment-only pure digits without tapping Option 3 (choice=None, text="25" or "34") -> custom_day (NOT revision!)
+    for raw_digits in ("25", "1", "34"):
+        digit_only_rec = {
+            "status": "answered",
+            "answer": {"choice": None, "label": None, "text": raw_digits},
+        }
+        dec_d = sq.parse_review_card_decision(digit_only_rec, True)
+        assert dec_d.action == "custom_day"
+        assert dec_d.note == raw_digits
+        is_rev_d, _ = mooniex_poster.parse_poster_card_outcome(digit_only_rec, True)
+        assert is_rev_d is False
+
+    # Comment-only prose/mixed text without tapping an option (choice=None, text="แก้ปกที่ 2") -> still revision!
+    prose_only_rec = {
+        "status": "answered",
+        "answer": {"choice": None, "label": None, "text": "แก้ปกที่ 2 ให้ตัวหนังสือใหญ่ขึ้น"},
+    }
+    assert sq.parse_review_card_decision(prose_only_rec, True).action == "revision"
+    assert mooniex_poster.parse_poster_card_outcome(prose_only_rec, True)[0] is True
+
 
 def test_smart_numeric_date_parser_same_month_next_month_year_rollover_and_short_months() -> None:
     # 1) Today = 2026-12-18: n >= 18 -> December 2026; n < 18 -> January 2027 (cross-year rollover!)
