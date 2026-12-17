@@ -215,6 +215,7 @@ When the CEO or Care team commissions a **how-to app tutorial** on `@black_liqui
    - **Zero links in public Captions, Descriptions, or Comments:** Never place any URL in video descriptions, captions, or public comment replies (the sole public link allowed on a profile Bio is **Linktree**).
    - **Private 1-on-1 Inbox on user request only:** Partner links and codes may be sent **strictly inside 1-on-1 private chat (TikTok DM / LINE OA)** and **only after the user initiates contact to ask**.
    - Never quote `$` or `%` per-lot rebate amounts (`CARE_Rules_MoonieX`), and close with `"คลิปนี้สอนการใช้งานแอป ไม่ใช่คำแนะนำการลงทุน การเทรดมีความเสี่ยงสูง"`.
+   - **Why hard:** evergreen shelf life & compliance — public partner links/codes break whenever campaigns rotate and risk platform/broker strikes (CEO Iron Rule `2026-12-18 00:24 TH`).
 
 ## Field notes
 - 2026-09-23 [MISSING] §structure — how long a script will run: measured speech-only rate on the channel's Gemini voice is **16.6 chars/s** (EP54 16.64, EP55 16.62, silencedetect on the real TTS files). EP55: 2,470 spoken chars → a 167.66 s TTS track. Estimate from that, never from a finished cut's length divided by the script's characters. That shortcut gave the CTO 22 chars/s and a 110 s forecast that was 52 % off · evidence: task-77a2e043 RUNLOG.md → §The section structure, How long it will run (merged with the correction below: 16.6 kept as the speech-only rate) · status: promoted
