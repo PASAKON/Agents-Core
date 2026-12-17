@@ -1733,21 +1733,20 @@ class BlDmBrowser:
         if not box.count():
             raise DmRefused("blocked", "no message box in the thread")
 
+        # Live TikTok DM DraftJS finding (2026-12-18, @ai_home33): pressing Shift+Enter inside the
+        # DM composer submits line 1 prematurely and drops line 2. Flatten any multi-line part into
+        # separate sequential bubbles so every line is typed and sent reliably.
+        bubbles = [line.strip() for part in parts for line in part.split("\n") if line.strip()]
         sent_parts = 0
-        for i, part in enumerate(parts):
+        for i, bubble in enumerate(bubbles):
             if i:
                 self.page.wait_for_timeout(
                     int(self.rng.uniform(PART_GAP_MIN_S, PART_GAP_MAX_S) * 1000 * self.pace)
                 )
             field = box.last
             self._focus_composer(field)
-            for n, line in enumerate(part.split("\n")):
-                if n:
-                    self.page.keyboard.press("Shift+Enter")     # a bare Enter would send half a message
-                if line:
-                    # one insert per line: per-key typing drops Thai marks in TikTok's composers
-                    # (comment replier live11, 2026-12-17: spaces and 'inbox' lost)
-                    self.page.keyboard.insert_text(line)
+            # one insert per bubble: per-key typing drops Thai marks in TikTok's composers
+            self.page.keyboard.insert_text(bubble)
             send = pick(scope, "dm_send")
             if not send.count():
                 send = pick(root, "dm_send")

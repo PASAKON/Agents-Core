@@ -1016,10 +1016,10 @@ def test_live_send_types_each_line_inside_the_frame(tmp_path: Path) -> None:
     browser = _browser(page, dry_run=False, env={"BL_DM_LIVE": "1"},
                        state_dir=_state_with_approval(page))
     result = browser.send_dm("synth_user_05", "ส่วนแรก\nบรรทัดสอง")
-    assert result["status"] == "sent" and result["sent_parts"] == 1
+    assert result["status"] == "sent" and result["sent_parts"] == 2
     # one insert per line (the CTO's fix: per-key typing drops Thai marks), inside the frame
     assert page.typed == ["ส่วนแรก", "บรรทัดสอง"]
-    assert page.keys == ["Shift+Enter"]
+    assert page.keys == []
     assert any("Send" in click for click in page.clicks)
 
 
@@ -1202,9 +1202,9 @@ def test_live_send_types_and_sends_each_part(tmp_path: Path) -> None:
     state = _state_with_approval(page)
     browser = _browser(page, dry_run=False, state_dir=state, env={"BL_DM_LIVE": "1"})
     result = browser.send_dm("synth_user_05", "ส่วนแรก\nบรรทัดสอง")
-    assert result["status"] == "sent" and result["sent_parts"] == 1
+    assert result["status"] == "sent" and result["sent_parts"] == 2
     assert page.typed == ["ส่วนแรก", "บรรทัดสอง"]        # one insert per line, never a bare Enter
-    assert page.keys == ["Shift+Enter"]                 # a newline is a soft break, not a send
+    assert page.keys == []                 # a newline is a soft break, not a send
 
 
 def test_a_send_control_that_reads_destructive_stops_the_run(tmp_path: Path) -> None:
@@ -2303,7 +2303,7 @@ def test_fix3_dismiss_overlays_js_click_rung_draftjs_focus_and_svg_send(tmp_path
 
     # reply_conversation exercises DraftJS .evaluate focus+click and SVG MouseEvent('click') fallback
     res = browser.reply_conversation("0:1:synth_js_01:self", "สวัสดีครับ\nส่งขั้นตอนให้ครับ")
-    assert res["status"] == "sent" and res["sent_parts"] == 1
+    assert res["status"] == "sent" and res["sent_parts"] == 2
     assert page.typed == ["สวัสดีครับ", "ส่งขั้นตอนให้ครับ"]
     assert any("el.focus(); el.click();" in script for script, _ in page.evaluated)
     assert any("MouseEvent('click'" in script for script, _ in page.evaluated)

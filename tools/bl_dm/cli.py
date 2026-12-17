@@ -976,6 +976,8 @@ def _row_report_from_thread(
     *,
     index: int = 0,
     unread: bool = False,
+    engine: str = "template",
+    private_vars: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build one report row from an opened conversation, classifying from the newest/last peer turn."""
     last_peer = state.last_peer_message
@@ -990,6 +992,23 @@ def _row_report_from_thread(
             "reply_parts": [],
         }
         last_peer_text = ""
+    elif engine == "lunar":
+        turn = state.newest_peer_turn or _last_peer_turn(state.messages)
+        last_peer_text = "\n".join(m.text.strip() for m in turn if m.text and m.text.strip()).strip()
+        decision = plan_lunar_turn(state.messages, private_vars=private_vars)
+        parts = split_message(decision.reply_text) if decision.reply_text else []
+        classified = {
+            "engine": "lunar",
+            "stage": decision.stage,
+            "action": decision.action,
+            "match": decision.facts,
+            "broker": decision.broker,
+            "needs_human": decision.reason if decision.action == "needs_human" else None,
+            "reply_kind": decision.stage if decision.action == "reply" else "",
+            "draft_reply": decision.reply_text,
+            "reply_text": decision.reply_text,
+            "reply_parts": parts,
+        }
     else:
         turn = state.newest_peer_turn or _last_peer_turn(state.messages)
         peer_text = "\n".join(m.text.strip() for m in turn if m.text and m.text.strip()).strip()
@@ -1051,6 +1070,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
         open_read = bool(getattr(args, "open_read", False))
         allow_unread = bool(getattr(args, "allow_unread", False))
         include_requests = bool(getattr(args, "include_requests", True))
+        engine = str(getattr(args, "engine", "template") or "template")
 
         if conv_id:
             try:
@@ -1071,7 +1091,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
                 _print({"error": f"{type(exc).__name__}: {exc}", "sent": 0, "typed": 0})
                 return EXIT_ERROR
 
-            row_entry = _row_report_from_thread(state, config, index=0, unread=False)
+            row_entry = _row_report_from_thread(state, config, index=0, unread=False, engine=engine)
             payload: dict[str, Any] = {
                 "generated_at": utc_now_iso(),
                 "source": "live_inbox_conversation",
@@ -1153,7 +1173,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
                         )
                         opened_count += 1
                         items.append(_row_report_from_thread(
-                            state, config, index=int(row.get("index") or 0), unread=False,
+                            state, config, index=int(row.get("index") or 0), unread=False, engine=engine,
                         ))
                         continue
                     except (SignedOut, VerificationWall, NeverClick):
