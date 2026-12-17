@@ -1,21 +1,27 @@
 #!/usr/bin/env python3
-"""One-time PKCE Google OAuth consent for @JadeTally Hybrid YouTube API (Q-20261216-1110-c56f).
+"""One-time PKCE Google OAuth consent for MoonieX YouTube Data/Analytics/Reporting APIs.
+
+Supports multiple hard-locked channels via `--channel {jadetally,blackliquidity}` (default: `jadetally`):
+  - `jadetally`:      `@JadeTally` (`UCR_-P9I4Cyp5iDCltw7fk5w`) -> `YOUTUBE_JADETALLY_REFRESH_TOKEN_RW`
+  - `blackliquidity`: `BLACK LIQUIDITY` (`@black-liquidity` · `UCOAepnUB9kmEj75ofIrbgjg`, rebranded
+                      from `TRADER UNCUT` under `pass.gob1@gmail.com`, Q-20261217-1831-3de6)
+                      -> `YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW`
 
 Runs on Contabo inside a Run Inbox card (--expects-input, timeout 1800 s). The CEO authorizes
-the @JadeTally Brand Account (`UCR_-P9I4Cyp5iDCltw7fk5w`) from his phone and pastes the
-resulting `http://localhost:8765/?state=...&code=...` redirect URL into the card's input box:
+the target channel from his phone and pastes the resulting `http://localhost:8765/?state=...&code=...`
+redirect URL into the card's input box:
 
-    python3 scripts/youtube-jadetally-auth.py
+    python3 scripts/youtube-jadetally-auth.py --channel blackliquidity
 
 Security & zero-secret guarantees (ALL_Rules_Secrets & CTO_Procedure_KeyFetch):
 1. OAuth client credentials (`YOUTUBE_JADETALLY_CLIENT_ID_RW` / `YOUTUBE_JADETALLY_CLIENT_SECRET_RW`)
    are injected in memory via `tools/infisical_setup.py run Agents-Core prod --as contabo`.
 2. The single-use redirect URL is read via `getpass.getpass` (echo off; Run Inbox also scrubs stdin).
 3. Before writing anything to Infisical, `channels?part=snippet,statistics&mine=true` verifies that
-   the token belongs strictly to `@JadeTally` (`UCR_-P9I4Cyp5iDCltw7fk5w`).
+   the token belongs strictly to the selected channel's locked Channel ID.
 4. `keyfetch-writer` is minted just-in-time through `contabo:9281` (`bootstrap_setup_identity.mjs`),
-   `YOUTUBE_JADETALLY_REFRESH_TOKEN_RW` is piped on `--stdin` into `Agents-Core/prod`, and
-   `keyfetch-writer` is revoked immediately in `finally`. No secret or token ever touches stdout/disk.
+   the channel's `YOUTUBE_<CHANNEL>_REFRESH_TOKEN_RW` is piped on `--stdin` into `Agents-Core/prod`,
+   and `keyfetch-writer` is revoked immediately in `finally`. No secret or token ever touches stdout/disk.
 """
 from __future__ import annotations
 
@@ -30,6 +36,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -45,12 +52,36 @@ def _bootstrap_writer_path() -> Path:
         return local
     return CONTABO_CORE / "scripts" / "infisical" / "bootstrap_setup_identity.mjs"
 
+
 PROJECT, ENV = "Agents-Core", "prod"
 CLIENT_NAMES = ("YOUTUBE_JADETALLY_CLIENT_ID_RW", "YOUTUBE_JADETALLY_CLIENT_SECRET_RW")
-TOKEN_NAME = "YOUTUBE_JADETALLY_REFRESH_TOKEN_RW"
 
 JADETALLY_CHANNEL_ID = "UCR_-P9I4Cyp5iDCltw7fk5w"
 JADETALLY_HANDLE = "@JadeTally"
+TOKEN_NAME = "YOUTUBE_JADETALLY_REFRESH_TOKEN_RW"
+
+BLACKLIQUIDITY_CHANNEL_ID = "UCOAepnUB9kmEj75ofIrbgjg"
+BLACKLIQUIDITY_HANDLE = "@black-liquidity"
+BLACKLIQUIDITY_TOKEN_NAME = "YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW"
+
+CHANNEL_CONFIGS: dict[str, dict[str, str]] = {
+    "jadetally": {
+        "channel_id": JADETALLY_CHANNEL_ID,
+        "handle": JADETALLY_HANDLE,
+        "display_name": "Jade Tally",
+        "chooser_hint": "Brand Account 'Jade Tally' (@JadeTally)",
+        "token_name": TOKEN_NAME,
+        "provider_name": "google-oauth-moonez-project-youtube-jadetally",
+    },
+    "blackliquidity": {
+        "channel_id": BLACKLIQUIDITY_CHANNEL_ID,
+        "handle": BLACKLIQUIDITY_HANDLE,
+        "display_name": "BLACK LIQUIDITY",
+        "chooser_hint": "บัญชี pass.gob1@gmail.com แล้วเลือกช่อง 'TRADER UNCUT / BLACK LIQUIDITY' (UCOAepnUB9kmEj75ofIrbgjg)",
+        "token_name": BLACKLIQUIDITY_TOKEN_NAME,
+        "provider_name": "google-oauth-moonez-project-youtube-blackliquidity",
+    },
+}
 
 SCOPES = (
     "https://www.googleapis.com/auth/youtube.upload",
@@ -72,6 +103,26 @@ ANALYTICS_PROBE_URL = "https://youtubeanalytics.googleapis.com/v2/reports"
 REPORTING_PROBE_URL = "https://youtubereporting.googleapis.com/v1/jobs"
 INFISICAL_CDP_URL = "http://127.0.0.1:9281"
 OWNER = "cto"
+
+
+def get_channel_config(channel: str = "jadetally") -> dict[str, str]:
+    key = (channel or "jadetally").strip().lower()
+    if key not in CHANNEL_CONFIGS:
+        sys.exit(f"Unknown --channel {channel!r}; expected one of {sorted(CHANNEL_CONFIGS)}")
+    return CHANNEL_CONFIGS[key]
+
+
+def resolve_expected_channel_id(channel: str, channel_id_override: str | None = None) -> str:
+    cfg = get_channel_config(channel)
+    locked = cfg["channel_id"]
+    if channel_id_override and channel_id_override != locked:
+        if channel.strip().lower() != "jadetally":
+            sys.exit(
+                f"HARD CHANNEL LOCK REFUSED: --channel {channel} is locked to {locked}, "
+                f"cannot override with {channel_id_override!r}"
+            )
+        return channel_id_override
+    return locked
 
 
 def consent_url(client_id: str, state: str, verifier: str) -> str:
@@ -103,7 +154,7 @@ def code_from_redirect(pasted: str, state: str) -> str:
     return q["code"][0]
 
 
-def http_json(method: str, url: str, *, data: bytes | None = None, headers: dict[str, str] | None = None) -> dict:
+def http_json(method: str, url: str, *, data: bytes | None = None, headers: dict[str, str] | None = None) -> dict[str, Any]:
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -140,7 +191,13 @@ def ensure_client_exists() -> None:
             sys.exit(f"Missing {name} in {PROJECT}/{ENV}: copy OAuth client into Infisical first")
 
 
-def verify_jadetally_channel(access_token: str, expected_channel_id: str) -> dict[str, str]:
+def verify_youtube_channel(
+    access_token: str,
+    expected_channel_id: str,
+    *,
+    channel: str = "jadetally",
+) -> dict[str, str]:
+    cfg = get_channel_config(channel)
     payload = http_json(
         "GET",
         CHANNELS_MINE_URL,
@@ -149,7 +206,7 @@ def verify_jadetally_channel(access_token: str, expected_channel_id: str) -> dic
     items = payload.get("items") or []
     if not items:
         sys.exit(
-            "บัญชีที่เลือกไม่มีช่อง YouTube (items=0) — ยังไม่ได้บันทึกกุญแจ กรุณากดรันการ์ดใหม่แล้วเลือก Brand Account ช่อง Jade Tally"
+            f"บัญชีที่เลือกไม่มีช่อง YouTube (items=0) — ยังไม่ได้บันทึกกุญแจ กรุณากดรันการ์ดใหม่แล้วเลือก {cfg['chooser_hint']}"
         )
     ch = items[0]
     cid = str(ch.get("id") or "")
@@ -160,7 +217,8 @@ def verify_jadetally_channel(access_token: str, expected_channel_id: str) -> dic
     if cid != expected_channel_id:
         sys.exit(
             f"เลือกผิดช่อง: ได้ช่อง {title!r} ({handle or 'no-handle'} · {cid}) "
-            f"ไม่ใช่ Jade Tally ({expected_channel_id}) — ยังไม่ได้บันทึกกุญแจ กรุณารันการ์ดใหม่แล้วเลือก Brand Account 'Jade Tally'"
+            f"ไม่ใช่ {cfg['display_name']} ({expected_channel_id}) — ยังไม่ได้บันทึกกุญแจ "
+            f"กรุณารันการ์ดใหม่แล้วเลือก {cfg['chooser_hint']}"
         )
     return {
         "id": cid,
@@ -170,6 +228,11 @@ def verify_jadetally_channel(access_token: str, expected_channel_id: str) -> dic
         "videos": str(st.get("videoCount") or "0"),
         "views": str(st.get("viewCount") or "0"),
     }
+
+
+def verify_jadetally_channel(access_token: str, expected_channel_id: str) -> dict[str, str]:
+    """Backward-compatible alias for `verify_youtube_channel(..., channel='jadetally')`."""
+    return verify_youtube_channel(access_token, expected_channel_id, channel="jadetally")
 
 
 def probe_optional_apis(access_token: str) -> dict[str, str]:
@@ -204,7 +267,49 @@ def probe_optional_apis(access_token: str) -> dict[str, str]:
     return statuses
 
 
-def store_refresh_token_zero_model(refresh_token: str, *, expires: str, expected_channel_id: str) -> None:
+def build_infisical_put_command(
+    *,
+    channel: str,
+    expected_channel_id: str,
+    expires: str,
+    today: str | None = None,
+) -> list[str]:
+    cfg = get_channel_config(channel)
+    stamped = today or dt.date.today().isoformat()
+    return [
+        sys.executable,
+        str(SETUP),
+        "put",
+        PROJECT,
+        ENV,
+        cfg["token_name"],
+        "--as",
+        "keyfetch-writer",
+        "--stdin",
+        "--comment",
+        f"YouTube OAuth refresh token locked to {cfg['handle']} ({expected_channel_id}) for tools/yt_jadetally.py --channel {channel}",
+        "--meta",
+        f"provider_name={cfg['provider_name']}",
+        "--meta",
+        "console_url=https://myaccount.google.com/connections",
+        "--meta",
+        "scope=youtube.upload+youtube.force-ssl+yt-analytics.readonly+yt-analytics-monetary.readonly",
+        "--meta",
+        f"expires={expires}",
+        "--meta",
+        f"owner={OWNER}",
+        "--meta",
+        f"created={stamped}",
+    ]
+
+
+def store_refresh_token_zero_model(
+    refresh_token: str,
+    *,
+    expires: str,
+    expected_channel_id: str,
+    channel: str = "jadetally",
+) -> None:
     bootstrap_mjs = str(_bootstrap_writer_path())
     node_env = {**os.environ, "NODE_OPTIONS": "--experimental-websocket"}
     mint = subprocess.run(
@@ -224,33 +329,13 @@ def store_refresh_token_zero_model(refresh_token: str, *, expires: str, expected
         sys.exit("keyfetch-writer bootstrap failed (is contabo:9281 Infisical home signed in?): nothing stored")
 
     try:
-        today = dt.date.today().isoformat()
+        put_cmd = build_infisical_put_command(
+            channel=channel,
+            expected_channel_id=expected_channel_id,
+            expires=expires,
+        )
         put = subprocess.run(
-            [
-                sys.executable,
-                str(SETUP),
-                "put",
-                PROJECT,
-                ENV,
-                TOKEN_NAME,
-                "--as",
-                "keyfetch-writer",
-                "--stdin",
-                "--comment",
-                f"YouTube OAuth refresh token locked to {JADETALLY_HANDLE} ({expected_channel_id}) for tools/yt_jadetally.py",
-                "--meta",
-                "provider_name=google-oauth-moonez-project-youtube-jadetally",
-                "--meta",
-                "console_url=https://myaccount.google.com/connections",
-                "--meta",
-                "scope=youtube.upload+youtube.force-ssl+yt-analytics.readonly+yt-analytics-monetary.readonly",
-                "--meta",
-                f"expires={expires}",
-                "--meta",
-                f"owner={OWNER}",
-                "--meta",
-                f"created={today}",
-            ],
+            put_cmd,
             input=refresh_token + "\n",
             text=True,
         )
@@ -271,7 +356,8 @@ def store_refresh_token_zero_model(refresh_token: str, *, expires: str, expected
         )
 
 
-def consent(expected_channel_id: str = JADETALLY_CHANNEL_ID) -> None:
+def consent(expected_channel_id: str = JADETALLY_CHANNEL_ID, *, channel: str = "jadetally") -> None:
+    cfg = get_channel_config(channel)
     cid, csec = (os.environ.get(n, "").strip() for n in CLIENT_NAMES)
     if not cid or not csec:
         sys.exit(f"{' / '.join(CLIENT_NAMES)} missing from environment: run via infisical_setup.py")
@@ -280,7 +366,7 @@ def consent(expected_channel_id: str = JADETALLY_CHANNEL_ID) -> None:
     print("\n1) เปิดลิงก์นี้บนมือถือ (กดค้างแล้วคัดลอกไปเปิดใน Safari/Chrome):\n")
     print(consent_url(cid, state, verifier))
     print(
-        f"\n2) เลือกบัญชี Google แล้วเลือกช่อง Brand Account 'Jade Tally' ({JADETALLY_HANDLE})"
+        f"\n2) เลือก {cfg['chooser_hint']}"
         "\n   - ถ้า Google เตือนว่าแอปยังไม่ได้ยืนยัน: กด ขั้นสูง (Advanced) -> ไปต่อ (Go to make.com)"
         "\n   - กด อนุญาต / Continue จนครบ"
         "\n3) หน้าเว็บจะเด้งไป http://localhost:8765/... (ขึ้นว่าโหลดไม่ได้ = ปกติ!)"
@@ -319,22 +405,31 @@ def consent(expected_channel_id: str = JADETALLY_CHANNEL_ID) -> None:
         sys.exit("Google returned no refresh_token: remove the app at myaccount.google.com/connections and run again")
 
     try:
-        channel = verify_jadetally_channel(str(tok.get("access_token") or ""), expected_channel_id)
+        channel_info = verify_youtube_channel(
+            str(tok.get("access_token") or ""),
+            expected_channel_id,
+            channel=channel,
+        )
     except RuntimeError as exc:
         sys.exit(str(exc))
 
     testing = "refresh_token_expires_in" in tok
     expires = (dt.date.today() + dt.timedelta(days=6)).isoformat() if testing else "on-revoke"
 
-    store_refresh_token_zero_model(refresh_token, expires=expires, expected_channel_id=expected_channel_id)
+    store_refresh_token_zero_model(
+        refresh_token,
+        expires=expires,
+        expected_channel_id=expected_channel_id,
+        channel=channel,
+    )
 
     probes = probe_optional_apis(str(tok.get("access_token") or ""))
     print(
-        f"สำเร็จ: ผูกช่อง {channel['title']} ({channel['custom_url']} · {channel['id']}) "
-        f"เข้า {PROJECT}/{ENV} {TOKEN_NAME} เรียบร้อยแล้ว"
+        f"สำเร็จ: ผูกช่อง {channel_info['title']} ({channel_info['custom_url']} · {channel_info['id']}) "
+        f"เข้า {PROJECT}/{ENV} {cfg['token_name']} เรียบร้อยแล้ว"
     )
     print(
-        f"สถานะช่อง: subscribers={channel['subscribers']} · videos={channel['videos']} · views={channel['views']}"
+        f"สถานะช่อง: subscribers={channel_info['subscribers']} · videos={channel_info['videos']} · views={channel_info['views']}"
     )
     print(
         f"สถานะ API: data_v3=OK · analytics_v2={probes['youtube_analytics_v2']} · reporting_v1={probes['youtube_reporting_v1']}"
@@ -346,13 +441,24 @@ def consent(expected_channel_id: str = JADETALLY_CHANNEL_ID) -> None:
         )
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--channel-id", default=JADETALLY_CHANNEL_ID)
+    ap.add_argument(
+        "--channel",
+        choices=tuple(CHANNEL_CONFIGS.keys()),
+        default="jadetally",
+        help="Target YouTube channel profile (default: jadetally)",
+    )
+    ap.add_argument("--channel-id", default=None, help="Optional locked Channel ID override (jadetally only)")
     ap.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    expected_id = resolve_expected_channel_id(args.channel, args.channel_id)
     if args.inner:
-        consent(args.channel_id)
+        consent(expected_id, channel=args.channel)
         return
     ensure_client_exists()
     os.execv(
@@ -369,8 +475,10 @@ def main(argv: list[str] | None = None) -> None:
             sys.executable,
             str(Path(__file__).resolve()),
             "--inner",
+            "--channel",
+            args.channel,
             "--channel-id",
-            args.channel_id,
+            expected_id,
         ],
     )
 
