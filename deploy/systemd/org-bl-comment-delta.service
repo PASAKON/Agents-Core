@@ -1,0 +1,21 @@
+# BLACK LIQUIDITY (@black_liquidity) TikTok comment delta auto-reply (CEO 2026-12-18).
+# Runs on Contabo Browser Home (127.0.0.1:9282) using Google AI Credit (gemini-3-flash-preview)
+# for non-keyword Gob & G Voice replies and 0-token TemplateWriter for keyword/typo replies.
+# High-water mark (--delta) skips 100% of clips whose commentCount did not increase (0 tokens).
+[Unit]
+Description=BLACK LIQUIDITY TikTok comment delta auto-reply (07:15-23:45 Asia/Bangkok)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=BL_COMMENT_REPLY_LIVE=1
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run Agents-Core prod --as contabo -- /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/bl_comment_reply.py --live --delta --max-pages 8 --max-clips 15 --max-age-days 14 --state-dir /opt/MoonieXHQ/Agents/Core/state/bl-comment-reply
+SuccessExitStatus=2
+TimeoutStartSec=25min

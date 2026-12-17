@@ -1,0 +1,4571 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""BLACK LIQUIDITY TikTok comment auto-reply (CEO order 2026-12-15; task-b6a79000).
+
+The CEO's split: comments are handled by computer use (a zero-model script drives the
+signed-in Browser Home, the way MoonieX-LineAutomation drives LINE); chat / DM goes through the
+official TikTok API only. Plan: SomPong docs/plans/2026-12-15-tiktok-comment-reply.md. Design and
+evidence: docs/design/bl-comment-reply.md and docs/design/desktop-ops.md.
+
+    python3 tools/bl_comment_reply.py --dry-run --clip-title "โบรกสายมืด กินเงิน 2 ต่อ" [--no-model]
+    python3 tools/bl_comment_reply.py --dry-run --item-id <TikTok itemId> [--no-model]       # exact clip
+    python3 tools/bl_comment_reply.py --dry-run --from-json comments.json --no-model
+    python3 tools/bl_comment_reply.py --live ...        # OFF: needs three keys, see check_live_gate()
+
+Dry run (the default) reads the comments (read-only), classifies each as keyword / general /
+skipped (a skip always carries a reason; "already answered" is one: our account already
+replied under it, by hand or by the bot) and proposes the replies. It never posts, likes or
+sends. Live mode replies and likes through Playwright over CDP and is NOT to be run until the CEO
+approves the dry-run card.
+
+Rules the code keeps (plan "Guards", CEO 2026-12-15):
+  * keywords load from the COO registry file, never from code; Inbox blocks load from the CMO
+    file and appear ONLY in the Inbox column, never in a public comment;
+  * the public comment only invites the commenter to the Inbox; no %, amount, promise, link,
+    broker name; Admin MoonieX voice, ครับ, at most one emoji;
+  * no two replies alike (exact + 0.85 similarity against the ledger and the live page);
+  * never twice: lock per account, ledger "sending" before the click, live recheck after a crash;
+  * like only when the live heart is KNOWN to be off (a second click would un-like);
+  * first DM (CEO ruling 2026-12-15, added by the CTO addendum; DRY RUN ONLY here): a comment that
+    matches a registered keyword or clearly shows interest is marked would_dm and gets a drafted
+    first DM; a general, negative, troll or skipped comment never does. One first DM per user,
+    ever (ledger UNIQUE key + a read of the live DM thread); the dry run only READS the thread
+    state, it never types or sends; live DM has its own gate on top of the live gate;
+  * the model (DeepSeek v4.1 flash on OpenRouter) writes the text beforehand; `--max-usd` caps
+    the spend; `--no-model` uses templates. The key is read from env or Infisical and never printed.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import random
+import re
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import date, datetime, time as dt_time, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Protocol
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.desktop_ops import daily_card, pacing, yield_guard  # noqa: E402
+from tools.desktop_ops.ledger import (  # noqa: E402
+    MIN_NEAR_DUP_CHARS, NEAR_DUPLICATE_RATIO, STATUS_SENDING, STATUS_SENT, STATUS_SKIPPED, STATUS_UNSURE,
+    DuplicateTextError, Ledger, LockHeld, account_lock, dm_subject, fingerprint, similarity,
+)
+from tools.desktop_ops.verify import VerifyFailed, prove  # noqa: E402
+
+ACCOUNT = "black_liquidity"
+OUR_HANDLES = frozenset({"black_liquidity", "blackliquidity", "black liquidity"})
+DEFAULT_KEYWORDS = Path("/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/tiktok-keywords.md")
+_INBOX_REL = "knowledge/brand-knowledge/brands/black-liquidity/inbox-replies.md"
+# The CMO file lands in Agents-Core main (236b1334); a worktree cut earlier does not have it yet,
+# so fall back to the live Contabo checkout rather than fail.
+DEFAULT_INBOX = ROOT / _INBOX_REL if (ROOT / _INBOX_REL).is_file() else Path("/opt/MoonieXHQ/Agents/Core") / _INBOX_REL
+DEFAULT_STATE_DIR = ROOT / "state/bl-comment-reply"
+DEFAULT_CDP = "http://127.0.0.1:9282"
+DEFAULT_LOCK_KEY = "home:contabo:9282"
+STUDIO_COMMENT_URL = "https://www.tiktok.com/tiktokstudio/comment"
+MODEL = "deepseek/deepseek-v4.1-flash-1017"
+GEMINI_MODEL = "gemini-3-flash-preview"
+GEMINI_URL_TMPL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+INFISICAL_PROJECT, INFISICAL_ENV = "Agents-Core", "prod"
+DEFAULT_MAX_USD = 0.25
+# Conservative per-million-token rates used only when OpenRouter does not return usage.cost.
+EST_USD_PER_M_IN, EST_USD_PER_M_OUT = 0.30, 1.20
+EST_CALL_USD = 0.002  # reserved before every call, so the cap can never be crossed by one call
+
+EXIT_OK, EXIT_ERROR, EXIT_LOCK, EXIT_CAPTCHA, EXIT_SIGNED_OUT, EXIT_LIVE_REFUSED, EXIT_SELECTORS_STALE = 0, 1, 2, 3, 4, 5, 6
+
+PUBLIC_MAX_CHARS = 140       # TikTok caps a comment at 150; keep a margin
+# Duplicate-text windows (CTO iter 1b, 2026-12-15): the guard is for cross-user copy-paste, which is a burst, so a
+# near duplicate counts for 6 hours; an identical text for 3 days. The kit's own default stays 14 days for both.
+EXACT_DUP_WINDOW_H = 72
+NEAR_DUP_WINDOW_H = 6
+TH_TZ = pacing.TH_TZ
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 1. Thai text: normalise, fuzzy-match
+# ═════════════════════════════════════════════════════════════════════════════════════════
+_STRIP_MARKS = {"่", "้", "๊", "๋",   # tone marks  ่ ้ ๊ ๋
+                "็", "์", "ํ"}              # ็ (maitaikhu) ์ (thanthakhat) ํ
+_KEEP_RE = re.compile(r"[a-z0-9ก-ฺเ-ๆ]")
+_REPEAT_RE = re.compile(r"(.)\1+")
+_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF☀-➿⭐❤️‍]")
+_URL_RE = re.compile(r"https?://|www\.|\b[a-z0-9-]+\.(?:com|net|co|th|me|io|ly|link)\b|line\.me|bit\.ly|t\.me", re.I)
+
+
+def normalize_th(text: str) -> str:
+    """Strip tone marks, punctuation, emoji, spaces and repeated characters, lower-case Latin.
+    "คืนสเปรดดดด" and ":คืน สเปรด" and "คืนส่เปรด" all become "คืนสเปรด"."""
+    t = unicodedata.normalize("NFKC", text or "").casefold()
+    t = "".join(ch for ch in t if ch not in _STRIP_MARKS)
+    t = "".join(ch for ch in t if _KEEP_RE.match(ch))
+    return _REPEAT_RE.sub(r"\1", t)
+
+
+def osa_distance(a: str, b: str) -> int:
+    """Damerau-Levenshtein (optimal string alignment): a swap of two neighbours costs 1, so
+    "เสปรด" vs "สเปรด" is one edit."""
+    la, lb = len(a), len(b)
+    if not la:
+        return lb
+    if not lb:
+        return la
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[la][lb]
+
+
+def allowed_edits(kw_len: int) -> int:
+    """How many edits a keyword of this normalised length tolerates."""
+    if kw_len <= 3:
+        return 0
+    if kw_len <= 6:
+        return 1
+    return 2
+
+
+def fuzzy_contains(text_norm: str, kw_norm: str) -> int | None:
+    """Smallest edit distance of `kw_norm` to any window of `text_norm`, or None if over the
+    tolerance. Windows run from len-1 to len+1, so a dropped or doubled letter still matches."""
+    if not kw_norm or not text_norm:
+        return None
+    if kw_norm in text_norm:
+        return 0
+    tol = allowed_edits(len(kw_norm))
+    if tol == 0:
+        return None
+    best: int | None = None
+    n = len(kw_norm)
+    for size in (n - 1, n, n + 1):
+        if size <= 0 or size > len(text_norm):
+            continue
+        for i in range(0, len(text_norm) - size + 1):
+            dist = osa_distance(kw_norm, text_norm[i:i + size])
+            if dist <= tol and (best is None or dist < best):
+                best = dist
+                if best == 1:
+                    break
+        if best == 1:
+            break
+    return best
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 2. Registries: keywords (COO) and Inbox blocks (CMO). Both are data files, never code.
+# ═════════════════════════════════════════════════════════════════════════════════════════
+@dataclass(frozen=True)
+class Intent:
+    name: str
+    terms: tuple[str, ...]      # every spelling: main keywords and the variants in parentheses
+    status: str
+
+    @property
+    def live(self) -> bool:
+        return self.status.strip().lower().startswith("live rule")
+
+    @property
+    def not_live(self) -> bool:
+        return "not live" in self.status.lower()
+
+    @property
+    def short(self) -> str:
+        return self.name.split("/")[-1].strip().lower()
+
+
+@dataclass(frozen=True)
+class Clip:
+    ep: int
+    title: str
+    posted: str
+    keyword: str
+    intent: str
+
+
+@dataclass
+class Registry:
+    intents: list[Intent] = field(default_factory=list)
+    clips: list[Clip] = field(default_factory=list)
+
+
+def split_keywords(cell: str) -> list[str]:
+    """"คืนสเปรด (คืนเสปรด, คืนสเปรต, …), รีเบต, rebate" -> every spelling, ellipsis dropped."""
+    out: list[str] = []
+    depth, buf, tokens = 0, "", []
+    for ch in cell:
+        if ch in "(（":
+            depth += 1
+            buf += ch
+        elif ch in ")）":
+            depth = max(0, depth - 1)
+            buf += ch
+        elif ch == "," and depth == 0:
+            tokens.append(buf)
+            buf = ""
+        else:
+            buf += ch
+    tokens.append(buf)
+    for tok in tokens:
+        tok = tok.strip()
+        if not tok or tok in ("—", "-", "…"):
+            continue
+        m = re.match(r"^(.*?)\s*[(（](.*)[)）]\s*$", tok)
+        if m:
+            parts = [m.group(1)] + m.group(2).split(",")
+        else:
+            parts = [tok]
+        for p in parts:
+            p = p.strip().strip("\"'")
+            if p and p not in ("…", "...", "—") and p not in out:
+                out.append(p)
+    return out
+
+
+def _table_rows(lines: list[str]) -> list[list[str]]:
+    rows = []
+    for ln in lines:
+        s = ln.strip()
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+            continue
+        rows.append(cells)
+    return rows
+
+
+def parse_registry(md: str) -> Registry:
+    """Read the COO keyword registry (docs/coo/tiktok-keywords.md): the intents table and the
+    clips table. Header rows are skipped by their first cell."""
+    reg = Registry()
+    section = ""
+    block: list[str] = []
+
+    def flush() -> None:
+        nonlocal block
+        rows = _table_rows(block)
+        block = []
+        if section == "intents":
+            for cells in rows:
+                if len(cells) < 5 or cells[0].lower() == "intent":
+                    continue
+                terms = tuple(split_keywords(cells[1]))
+                if terms:
+                    reg.intents.append(Intent(cells[0], terms, cells[4]))
+        elif section == "clips":
+            for cells in rows:
+                if len(cells) < 5 or not cells[0].strip().isdigit():
+                    continue
+                kw = cells[3].split("(")[0].strip()
+                kw = "" if kw in ("—", "-") or kw.startswith("—") else kw
+                reg.clips.append(Clip(int(cells[0]), cells[1], cells[2], kw, cells[4].split("→")[0].strip()))
+
+    for ln in md.splitlines():
+        if ln.startswith("## "):
+            flush()
+            h = ln.lower()
+            section = "intents" if "intents" in h else "clips" if "clips" in h else ""
+        elif ln.strip().startswith("|"):
+            block.append(ln)
+        elif block:
+            flush()
+    flush()
+    return reg
+
+
+def load_registry(path: Path = DEFAULT_KEYWORDS) -> Registry:
+    return parse_registry(Path(path).read_text(encoding="utf-8"))
+
+
+def _intent_for_clip_intent(reg: Registry, intent_label: str) -> Intent | None:
+    for it in reg.intents:
+        if it.name == intent_label or it.name.split("/")[-1].strip() == intent_label.split("/")[-1].strip():
+            return it
+    return None
+
+
+def match_clip(title: str, reg: Registry) -> Clip | None:
+    """Match the clip by its title on @black_liquidity (there are no post ids: clips go out as
+    Drafts and the CEO posts them). The registry title's lead (before "(") must appear in the
+    page title, or the other way round, after Thai normalisation."""
+    t = normalize_th(title)
+    if not t:
+        return None
+    best: Clip | None = None
+    for c in reg.clips:
+        lead = normalize_th(c.title.split("(")[0])
+        if lead and (lead in t or (len(t) >= 6 and t in lead)):
+            if best is None or len(lead) > len(normalize_th(best.title.split("(")[0])):
+                best = c
+    return best
+
+
+def parse_inbox_blocks(md: str) -> list[dict]:
+    """Split inbox-replies.md at "## " headings. A block carries the EP numbers named in its
+    heading parentheses, e.g. "## คืนสเปรด (EP72, EP73: rebate)"."""
+    blocks: list[dict] = []
+    cur: dict | None = None
+    for ln in md.splitlines():
+        if ln.startswith("## "):
+            if cur:
+                blocks.append(cur)
+            heading = ln[3:].strip()
+            eps = [int(x) for x in re.findall(r"EP\s*(\d+)", heading)]
+            cur = {"heading": heading, "eps": eps, "lines": []}
+        elif cur is not None:
+            cur["lines"].append(ln)
+    if cur:
+        blocks.append(cur)
+    for b in blocks:
+        b["text"] = "\n".join(b.pop("lines")).strip()
+    return blocks
+
+
+def inbox_block_for(clip: Clip | None, blocks: list[dict]) -> dict | None:
+    if clip is None:
+        return None
+    for b in blocks:
+        if clip.ep in b["eps"]:
+            return b
+    return None
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 3. Comments: model, adapter, threads
+# ═════════════════════════════════════════════════════════════════════════════════════════
+@dataclass
+class Comment:
+    comment_id: str
+    author: str
+    text: str
+    parent_id: str = ""
+    is_ours: bool = False
+    liked: bool | None = None          # liked by our account; None = could not read
+    reply_count: int = 0
+    replies: list["Comment"] = field(default_factory=list)
+    replies_loaded: bool = True
+    status: str = ""                   # PUBLIC / HIDDEN
+    created_at: str = ""
+    dm_thread: str = ""                # offline fixtures only: the DM thread state to use in a dry run
+    item_id: str = ""                  # the clip (TikTok itemId) the comment sits under; "" when the source has none
+    item_desc: str = ""                # that clip's caption as TikTok returns it
+    author_name: str = ""              # the display name (user.nickname): the old-design page shows it where it shows no link
+    item_created_at: str = ""          # the clip's own createTime / posted timestamp when the source carries one
+    item_comment_count: int | None = None   # item.commentCount from commentsV2 (top-level + replies total on that clip)
+    reply_to_reply_id: str = ""        # when a sub-reply inside a thread answers a specific sibling reply (cid)
+
+    @property
+    def creator_replied(self) -> bool:
+        return any(r.is_ours for r in self.replies)
+
+
+def _first(d: dict, keys: tuple[str, ...]) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
+
+def _handle_of(raw: dict) -> str:
+    user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+    h = _first(raw, ("handle", "unique_id", "uniqueId", "username", "user_name", "author"))
+    if isinstance(h, dict):
+        h = _first(h, ("unique_id", "uniqueId", "handle", "username"))
+    return str(h or user.get("unique_id") or user.get("uniqueId") or user.get("handle")
+               or user.get("username") or "").lstrip("@")
+
+
+def _nickname_of(raw: dict) -> str:
+    user = raw.get("user") if isinstance(raw.get("user"), dict) else {}
+    return str(user.get("nickname") or raw.get("nickname") or "")
+
+
+def _is_ours_raw(raw: dict, our_handles: frozenset[str]) -> bool:
+    flag = _first(raw, ("is_ours", "is_creator", "from_creator", "is_author", "author_is_creator", "owner"))
+    if isinstance(flag, bool):
+        return flag
+    handle = _handle_of(raw).casefold()
+    return bool(handle) and handle in {h.casefold() for h in our_handles}
+
+
+def _parent_id(raw: dict) -> str:
+    """TikTok writes "0" (or nothing) for a top-level comment."""
+    p = str(_first(raw, ("parent_comment_id", "parentCommentId", "parent_id", "reply_id")) or "").strip()
+    return "" if p in ("", "0") else p
+
+
+def _comment_from_raw(raw: dict, our_handles: frozenset[str]) -> Comment:
+    cid = _first(raw, ("comment_id", "commentId", "cid", "id"))
+    if cid is None:
+        raise ValueError(f"comment without an id; keys={list(raw)[:12]}")
+    liked = _first(raw, ("liked", "hasCreatorLiked", "liked_by_creator", "is_author_digged", "author_digged", "is_liked"))
+    reply_list = _first(raw, ("replies", "reply_comment", "reply_list", "children"))
+    replies = [_comment_from_raw(r, our_handles) for r in reply_list] if isinstance(reply_list, list) else []
+    item = raw.get("item") if isinstance(raw.get("item"), dict) else {}
+    count = _first(raw, ("reply_count", "replyCount", "reply_comment_total", "reply_total", "children_count"))
+    item_cc = _first(item, ("commentCount", "comment_count"))
+    if item_cc is None:
+        item_cc = raw.get("item_comment_count")
+    parsed_item_cc = int(item_cc) if isinstance(item_cc, (int, float, str)) and str(item_cc).strip().isdigit() else None
+    r2r = str(_first(raw, ("reply_to_reply_id", "replyToReplyId")) or "").strip()
+    return Comment(
+        comment_id=str(cid),
+        author=_handle_of(raw),
+        text=str(_first(raw, ("text", "comment_text", "content")) or ""),
+        parent_id=_parent_id(raw),
+        is_ours=_is_ours_raw(raw, our_handles),
+        liked=liked if isinstance(liked, bool) else None,
+        reply_count=int(count) if isinstance(count, (int, float, str)) and str(count).isdigit() else len(replies),
+        replies=replies,
+        replies_loaded=bool(replies) or raw.get("replies_loaded", True) is not False,
+        status=str(raw.get("status") or ""),
+        created_at=str(_first(raw, ("create_time", "createTime", "created_at", "posted_at", "time")) or ""),
+        dm_thread=str(raw.get("dm_thread") or ""),
+        item_id=str(item.get("itemId") or item.get("item_id") or raw.get("item_id") or ""),
+        item_desc=str(item.get("desc") or raw.get("item_desc") or ""),
+        author_name=_nickname_of(raw),
+        item_created_at=str(_first(item, ("createTime", "create_time", "posted_at", "posted"))
+                            or raw.get("item_created_at") or ""),
+        item_comment_count=parsed_item_cc,
+        reply_to_reply_id="" if r2r in ("", "0") else r2r,
+    )
+
+
+def extract_comments(raw: Any, our_handles: frozenset[str] = OUR_HANDLES) -> list[Comment]:
+    """Normalise a captured comment list into top-level Comments with their replies attached.
+
+    Accepts a bare list or a dict under comments/items/list/data. Replies may be nested
+    (`replies`) or flat (`parent_comment_id`). The top-level shape and field names of Studio's
+    commentsV2 (commentId, text, createTime, hasCreatorLiked, likeCount, replyCount, user{uniqueId,
+    nickname, uid}, item{itemId, desc, commentCount}) are VERIFIED against the CTO's read-only capture of
+    2026-12-14. The shape of a reply response (nested or flat, parent field) was never captured: the
+    other key lists stay candidates, and a reply that cannot be read fails closed (replies_not_loaded)."""
+    items = None
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        for k in ("comments", "items", "list", "data", "comment_list"):
+            v = raw.get(k)
+            if isinstance(v, list):
+                items = v
+                break
+            if isinstance(v, dict):
+                inner = extract_comments(v, our_handles)
+                if inner:
+                    return inner
+    if items is None:
+        raise ValueError(f"no comment list found; top-level keys="
+                         f"{list(raw)[:12] if isinstance(raw, dict) else type(raw).__name__}")
+    flat = [_comment_from_raw(i, our_handles) for i in items if isinstance(i, dict)]
+    by_id = {c.comment_id: c for c in flat}
+    top: list[Comment] = []
+    for c in flat:
+        parent = by_id.get(c.parent_id) if c.parent_id else None
+        if parent is not None:
+            parent.replies.append(c)
+            parent.replies_loaded = True
+        else:
+            top.append(c)
+    for c in top:
+        if c.reply_count > len(c.replies):
+            c.replies_loaded = False   # the page said more replies exist than we can see
+    return top
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 4. Classification
+# ═════════════════════════════════════════════════════════════════════════════════════════
+ABUSE_RE = re.compile(r"ควย|เหี้ย|สัส|ชาติหมา|ไอ้สัตว์|แม่ง|มึง|ไอ้ห่า|fuck|shit|bitch", re.I)
+SCAM_RE = re.compile(r"หลอก|โกง|ต้มตุ๋น|ฉ้อโกง|แชร์ลูกโซ่|มิจ|scam|ponzi", re.I)
+POLITICAL_RE = re.compile(r"นายก|รัฐบาล|พรรค|ส\.ส\.|รัฐมนตรี|ทักษิณ|ประยุทธ์|ทรัมป์|trump|biden|ก\.ล\.ต|กลต|ตำรวจ|dsi|ดีเอสไอ", re.I)
+SPAM_RE = re.compile(r"ทัก\s*line|แอด\s*line|add\s*line|@[a-z0-9._]{4,}\s*(?:ทัก|แอด|ไลน์|line)|สอนเทรด|ขายคอร์ส|ปั้นพอร์ต|"
+                     r"รับ(?:ทำ|เทรด|ลงทุน)|ลงทุนกับ(?:เรา|ผม)|กำไรวันละ", re.I)
+
+
+# "Clearly shows interest" (CEO ruling 2026-12-15): a short, explicit list kept in code on purpose
+# so a general comment can never become a DM by a loose match. Keywords still come from the COO
+# registry; this list only covers the interest phrases the registry has no row for (the ruling
+# names "สนใจครับ"). A negated phrase never counts.
+INTEREST_RE = re.compile(r"สนใจ|ขอรายละเอียด|ขอข้อมูล|อยากรู้เพิ่ม|อยากสมัคร|ขอสมัคร|ทักไปแล้ว|ทักได้ไหม|ขอทราบรายละเอียด|interested", re.I)
+NEG_INTEREST_RE = re.compile(r"(?:ไม่|ม่าย|ไม่ค่อย|เลิก|หมด)\s*(?:สนใจ|อยาก)|ไม่ได้สนใจ|not interested|ไม่เอา", re.I)
+
+
+# A QUESTION about the rebate, the spread or a broker is interest too (CTO iter 1b, 2026-12-15: "Exness มีคืน space
+# ด้วยหรอครับ" was classed general). Topic AND question marker are both required, so a bare statement or a bare
+# broker name never becomes a DM. Short on purpose; the COO registry stays the place for keywords.
+TOPIC_RE = re.compile(
+    r"rebate|รีเบต|รีเบท|คืน\s*(?:space|spread|สเปรด|สเปรต|เสปรด|สเปด|ส่วนต่าง)|spread|สเปรด|เสปรด|สเปรต|"
+    r"โบรก|broker|\bxm\b|exness|ic\s?markets|pepperstone|\bfbs\b|tickmill|\bhfm\b|vantage|octafx|\baxi\b|fxtm", re.I)
+QUESTION_RE = re.compile(
+    r"[?？]|ไหม|มั้ย|หรอ(?![ก-๙])|เหรอ|หรือเปล่า|หรือไม่|ป่าว|ปะ(?![ก-๙])|ยังไง|อย่างไร|เท่าไหร่|เท่าไร|กี่|ไหน|"
+    r"ได้หรือ|มีด้วย|ด้วยหรอ|ด้วยเหรอ|ใช่ไหม", re.I)
+
+# A comment that argues with us or criticises is never DMed (CTO iter 1b: "…จะกินค่าต๋งตรงไหน…" got would_dm).
+# Wrong in the safe direction costs one missed DM (the public reply still invites to the Inbox); wrong the other
+# way is a private message to someone who just attacked the channel. So the list errs wide.
+ARGUE_RE = re.compile(
+    r"ค่าต๋ง|กินค่า|กินส่วนต่าง|หัวคิว|ค่าแอบแฝง|ค่าธรรมเนียมแอบแฝง|แอบแฝง|"
+    r"เถียง|แย้ง|ไม่เห็นด้วย|ไม่จริง|ไม่เชื่อ|ใครจะไปเชื่อ|เชื่อไม่ได้|เชื่อได้ไง|มั่ว|โม้|ขายฝัน|ตอแหล|ไร้สาระ|เพ้อเจ้อ|"
+    r"พูดเกินจริง|เกินจริง|ฟังไม่ขึ้น|แล้วไง|ไม่ได้เรื่อง|ห่วย|ขยะ|เสียเวลา|ไร้ประโยชน์|น่าเบื่อ|ไม่ชอบ|"
+    r"ฟรีจริงเหรอ|ฟรีจริงหรอ|ของฟรีไม่มี|ไม่มีอะไรฟรี|ใครได้ประโยชน์|ได้อะไรจาก|หากิน|เอาเปรียบ|bullshit|nonsense|rubbish",
+    re.I)
+
+
+def is_argumentative(text: str) -> str | None:
+    """The phrase that makes the comment an argument or a criticism; None when it is not one."""
+    m = ARGUE_RE.search(unicodedata.normalize("NFKC", text or ""))
+    return m.group(0) if m else None
+
+
+def shows_interest(text: str) -> str | None:
+    """The interest phrase when the comment clearly asks for more; None otherwise.
+    A comment that argues or criticises never shows interest, whatever else it says."""
+    t = unicodedata.normalize("NFKC", text or "")
+    if NEG_INTEREST_RE.search(t) or ARGUE_RE.search(t):
+        return None
+    m = INTEREST_RE.search(t)
+    if m:
+        return m.group(0)
+    topic = TOPIC_RE.search(t)
+    if topic and QUESTION_RE.search(t):
+        return f"question:{topic.group(0).strip()}"
+    return None
+
+
+@dataclass
+class Decision:
+    comment: Comment
+    category: str                 # keyword | general | skipped
+    reason: str = ""              # always set for skipped
+    intent: str = ""              # intent name for keyword
+    term: str = ""                # the registry spelling that matched
+    edits: int = 0
+    unsure: bool = False          # skipped because a human should look: goes on the daily card
+    would_dm: bool = False        # a first DM would be sent to this user (keyword or clear interest)
+    dm_reason: str = ""           # why: keyword:<term> | interest:<phrase> | no_dm_argumentative:<phrase>
+
+
+def match_keywords(text: str, intents: list[Intent]) -> tuple[Intent, str, int] | None:
+    t = normalize_th(text)
+    best: tuple[Intent, str, int] | None = None
+    for it in intents:
+        for term in it.terms:
+            k = normalize_th(term)
+            d = fuzzy_contains(t, k)
+            if d is not None and (best is None or d < best[2]):
+                best = (it, term, d)
+                if d == 0:
+                    return best
+    return best
+
+
+def intents_in_scope(reg: Registry, clip: Clip | None, approved: frozenset[str], *, live: bool) -> list[Intent]:
+    """The clip's own intent first, then every intent that is already live (a commenter who
+    writes the rebate keyword under any clip wants the rebate). `not live` never matches.
+    In live mode an intent still waiting for the CEO's dry-run OK must be named in `approved`."""
+    ordered: list[Intent] = []
+    if clip and clip.keyword:
+        own = _intent_for_clip_intent(reg, clip.intent)
+        if own:
+            ordered.append(own)
+    for it in reg.intents:
+        if it not in ordered and it.live:
+            ordered.append(it)
+    out = []
+    for it in ordered:
+        if it.not_live:
+            continue
+        if live and not it.live and it.short not in approved and it.name not in approved:
+            continue
+        out.append(it)
+    return out
+
+
+_TRANSIENT_UNSURE_MARKERS = (
+    "verify_failed",
+    "timeouterror",
+    "stepfailed",
+    "thread_unreadable",
+    "no_acceptable_text",
+    "gemini_unavailable",
+    "gemini http",
+    "gemini unreachable",
+    "openrouter http",
+    "openrouter unreachable",
+    "model_unparseable",
+    "recheck_error",
+    "recheck_inconclusive",
+)
+_PERMANENT_HOLD_MARKERS = (
+    "scam_accusation",
+    "political_or_named_official",
+)
+
+
+def is_transient_unsure_reason(reason: str) -> bool:
+    """True when an `unsure` ledger row came from a transient browser/network/API error (e.g. HTTP 404/429/5xx,
+    TimeoutError, StepFailed, thread_unreadable, no_acceptable_text) rather than a policy/human hold."""
+    low = (reason or "").casefold()
+    if not low or any(m in low for m in _PERMANENT_HOLD_MARKERS):
+        return False
+    return any(m in low for m in _TRANSIENT_UNSURE_MARKERS)
+
+
+def reopen_transient_unsure(ledger: Ledger, account: str) -> int:
+    """Unlock transient `unsure` rows to `retry_ok` before a live run so comments like `mum2391` are retried
+    (after live `creator_replied` verification), while permanent policy holds remain untouched."""
+    unlocked = 0
+    seen_subjects: set[str] = set()
+    for row in ledger.rows_by_status(account, STATUS_UNSURE):
+        subj = str(row.get("subject") or "")
+        if not subj or subj in seen_subjects:
+            continue
+        if is_transient_unsure_reason(str(row.get("reason") or "")):
+            seen_subjects.add(subj)
+            if hasattr(ledger, "unlock_for_retry") and ledger.unlock_for_retry(account, subj):
+                unlocked += 1
+    return unlocked
+
+
+def _author_blocked_on_clip(ledger: Ledger, account: str, context: str, author: str) -> bool:
+    """True when we already sent/queued a reply (or hold a non-transient unsure) for `author` on `context`."""
+    if not author:
+        return False
+    if hasattr(ledger, "author_reply_rows"):
+        for r in ledger.author_reply_rows(account, context, author):
+            st = str(r.get("status") or "")
+            if st in (STATUS_SENDING, STATUS_SENT):
+                return True
+            if st == STATUS_UNSURE and not is_transient_unsure_reason(str(r.get("reason") or "")):
+                return True
+        return False
+    return ledger.replied_to_author(account, context, author)
+
+
+def expand_keyword_subcomments(comments: list[Comment], intents: list[Intent]) -> list[Comment]:
+    """Return top-level comments plus ONLY loaded sub-comments that match a keyword/typo (CEO 2026-12-18).
+    General user-to-user sub-comment chatter is 100% ignored with 0 model tokens."""
+    out: list[Comment] = []
+    for c in comments:
+        out.append(c)
+        if not c.replies:
+            continue
+        for idx, r in enumerate(c.replies):
+            if r.is_ours:
+                continue
+            if match_keywords(r.text, intents) is None:
+                continue
+            if not r.parent_id:
+                r.parent_id = c.comment_id
+            if not r.item_id:
+                r.item_id = c.item_id
+            if not r.item_desc:
+                r.item_desc = c.item_desc
+            if not r.creator_replied:
+                # Check if a sibling reply from our account already answered this specific sub-comment
+                handle_l = (r.author or "").casefold()
+                nick_l = (r.author_name or "").casefold()
+                for sib in c.replies[idx + 1:]:
+                    if not sib.is_ours:
+                        continue
+                    sib_txt = (sib.text or "").casefold()
+                    if (
+                        (sib.reply_to_reply_id and sib.reply_to_reply_id == r.comment_id)
+                        or (handle_l and f"@{handle_l}" in sib_txt)
+                        or (nick_l and len(nick_l) >= 2 and nick_l in sib_txt)
+                    ):
+                        r.replies = [*r.replies, sib]
+                        break
+            out.append(r)
+    return out
+
+
+def clip_total_comment_count(comments: list[Comment]) -> int | None:
+    """Authoritative total comment count for a clip from `commentsV2` (`item.commentCount`), or None if absent."""
+    counts = [c.item_comment_count for c in comments if c.item_comment_count is not None]
+    return max(counts) if counts else None
+
+
+def classify(
+    c: Comment,
+    *,
+    reg: Registry,
+    clip: Clip | None,
+    ledger: Ledger | None = None,
+    account: str = ACCOUNT,
+    context: str = "",
+    approved: frozenset[str] = frozenset(),
+    live: bool = False,
+) -> Decision:
+    def skip(reason: str, unsure: bool = False) -> Decision:
+        return Decision(c, "skipped", reason, unsure=unsure)
+
+    if c.is_ours:
+        return skip("own_comment")
+    if c.status and c.status.upper() == "HIDDEN":
+        return skip("hidden_comment")
+    if ledger is not None and ledger.is_settled(account, c.comment_id, "reply"):
+        row = ledger.get(account, c.comment_id, "reply") or {}
+        if not (row.get("status") == STATUS_UNSURE and is_transient_unsure_reason(str(row.get("reason") or ""))):
+            return skip(f"already_in_ledger:{row.get('status', '?')}")
+    # "already answered" covers BOTH routes the account owner answers by: our script (its own ledger row above,
+    # and our handle in the thread) and the CEO/BL replying BY HAND in the app (CEO 17 Dec) — a reply of ours in
+    # the thread, however it was written, means this comment is answered. Our handle is what tells them apart.
+    if c.creator_replied:
+        return skip("already_answered")                       # by hand or by the bot: we cannot tell, both mean skip
+    if not c.replies_loaded and c.reply_count > 0:
+        return skip("replies_not_loaded", unsure=True)        # cannot prove nobody answered: fail closed
+    if ledger is not None and _author_blocked_on_clip(ledger, account, context, c.author):
+        return skip("same_user_same_clip")
+    letters = normalize_th(c.text)
+    if not letters:
+        return skip("no_text")
+    if _URL_RE.search(c.text) or SPAM_RE.search(c.text):
+        return skip("spam_or_link")
+    if ABUSE_RE.search(c.text):
+        return skip("abuse")
+    hit = match_keywords(c.text, intents_in_scope(reg, clip, approved, live=False))
+    # A REPLY UNDER SOMEONE ELSE'S COMMENT is normally not touched: the thread belongs to that exchange. The one
+    # exception is the CEO's (17 Dec): when the reply's own author writes a keyword, they are asking us directly,
+    # so it is treated exactly like a top-level keyword comment.
+    if c.parent_id and not hit:
+        return skip("sub_reply_not_handled")
+    risky = None
+    if SCAM_RE.search(c.text):
+        risky = "scam_accusation"
+    elif POLITICAL_RE.search(c.text):
+        risky = "political_or_named_official"
+    if risky:
+        return skip(risky, unsure=True)
+    if hit:
+        it, term, edits = hit
+        if live and not it.live and it.short not in approved and it.name not in approved:
+            return skip(f"intent_not_approved:{it.short}")
+        argues = is_argumentative(c.text)
+        return Decision(c, "keyword", f"matched {term!r} (edits={edits})" + (f"; argues:{argues}" if argues else ""),
+                        intent=it.name, term=term, edits=edits, would_dm=not argues,
+                        dm_reason=f"no_dm_argumentative:{argues}" if argues else f"keyword:{term}")
+    phrase = shows_interest(c.text)
+    if phrase:
+        return Decision(c, "general", "no keyword; clear interest", would_dm=True, dm_reason=f"interest:{phrase}")
+    return Decision(c, "general", "no keyword")
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 5. Public-reply rules (no money words, no links, no inbox block, voice)
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# Same alternation as tools/care_runner.HOLD_RE (a money word holds a care draft); a test keeps them equal.
+MONEY_RE = re.compile(
+    r"โอน|เงิน|ยอด|บาท|ดอลลาร์|\$|฿|รีเบต|rebate|back.?pay|ย้อนหลัง|\bQR\b|คิวอาร์|เลขบัญชี|บัญชีธนาคาร|สลิป"
+    r"|คอมมิชชั่น|commission|%|เปอร์เซ็นต์|ถอน|ฝาก|usd|thb",
+    re.IGNORECASE,
+)
+PROMISE_RE = re.compile(r"การันตี|รับประกัน|แน่นอน|ชัวร์|ได้แน่|100\s*%|กำไร|ผลตอบแทน|คืนสเปรด|สเปรด|รีเบท|ส่วนลด|โบนัส", re.I)
+BROKER_RE = re.compile(r"\bxm\b|exness|ic\s?markets|pepperstone|\bfbs\b|tickmill|\bhfm\b|vantage|octafx|axi\b|fxtm|โบรกเกอร์ชื่อ", re.I)
+BAD_VOICE_RE = re.compile(r"(?<![ก-๙])(?:กู|มึง)(?![ก-๙])|ค่ะ|คะ(?![a-zก-๙])|จ้ะ|นะจ๊ะ|ไอ้")
+INBOX_RE = re.compile(r"inbox|อินบ็อกซ์|อินบอกซ์|อินบ๊อกซ์", re.I)
+MIN_BLOCK_LINE = 12
+
+
+def public_text_problems(text: str, *, needs_inbox: bool, blocks: list[dict] | None = None) -> list[str]:
+    """Every rule a public comment must pass; empty list = fine."""
+    probs: list[str] = []
+    t = (text or "").strip()
+    if not t:
+        return ["empty"]
+    if len(t) > PUBLIC_MAX_CHARS:
+        probs.append(f"too_long:{len(t)}")
+    if _URL_RE.search(t):
+        probs.append("link")
+    m = MONEY_RE.search(t)
+    if m:
+        probs.append(f"money_word:{m.group(0)}")
+    m = PROMISE_RE.search(t)
+    if m:
+        probs.append(f"promise_word:{m.group(0)}")
+    if re.search(r"\d+\s*(?:%|เปอร์เซ็นต์|บาท|ดอลล)", t):
+        probs.append("amount")
+    if BROKER_RE.search(t):
+        probs.append("broker_name")
+    if BAD_VOICE_RE.search(t):
+        probs.append("voice")
+    if "ครับ" not in t:
+        probs.append("missing_khrap")
+    if len(_EMOJI_RE.findall(t)) > 1:
+        probs.append("too_many_emoji")
+    if needs_inbox and not INBOX_RE.search(t):
+        probs.append("no_inbox_invite")
+    for b in blocks or []:
+        for ln in b["text"].splitlines():
+            ln = ln.strip()
+            if len(ln) >= MIN_BLOCK_LINE and ln in t:
+                probs.append("leaks_inbox_block")
+                break
+    return probs
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 6. Writers: templates (--no-model) and DeepSeek v4.1 flash on OpenRouter
+# ═════════════════════════════════════════════════════════════════════════════════════════
+class BudgetExhausted(RuntimeError):
+    pass
+
+
+@dataclass
+class Written:
+    text: str
+    action: str = "reply"          # reply | skip | unsure
+    analysis: str = ""
+    writer: str = "template"
+    cost_usd: float = 0.0
+
+
+# The pools are wide on purpose (CTO iter 1b, 2026-12-15): eight people who each write the bare keyword
+# must each get a different reply, and the near-duplicate guard (0.85) judges whole sentences, so the
+# BODIES differ in wording, not by one word. tests/test_bl_comment_reply.py proves the pool holds a
+# crowd and that every combination passes public_text_problems.
+_OPEN = ("ยินดีครับ", "ได้เลยครับ", "ขอบคุณที่สนใจครับ", "ครับผม", "สนใจเรื่องนี้ใช่ไหมครับ", "สวัสดีครับ",
+         "ขอบคุณที่ติดตามครับ", "รับทราบครับ", "ยินดีให้ข้อมูลครับ", "เรียบร้อยครับ", "ขอบคุณที่ทักมาครับ", "")
+_END = ("🙏", "😊", "✅", "", "", "")
+_BODY_BY_INTENT: dict[str, tuple[str, ...]] = {
+    "rebate": (
+        "ทัก inbox มาแจ้งโบรกเกอร์ที่เทรดอยู่ได้เลยนะครับ",
+        "ใช้โบรกไหนอยู่ ทัก inbox แจ้งได้เลยครับ",
+        "ทัก inbox มาบอกโบรกที่ใช้อยู่ แล้วทีมงานจะดูให้ครับ",
+        "ส่งข้อความมาที่ inbox แจ้งโบรกที่ใช้ได้เลยครับ",
+        "เทรดกับโบรกไหนอยู่ ส่งชื่อมาทาง inbox ได้เลยครับ",
+        "รบกวนทัก inbox มาก่อนนะครับ เดี๋ยวทีมงานเช็กให้",
+        "ขอรายละเอียดโบรกที่ใช้ทาง inbox หน่อยครับ จะได้ดูให้ถูกต้อง",
+        "แอดมินรออยู่ใน inbox ครับ บอกโบรกที่ใช้มาได้เลย",
+        "คุยต่อใน inbox ได้เลยครับ แจ้งโบรกที่เทรดอยู่มาด้วยนะ",
+        "เดี๋ยวแอดมินตอบใน inbox ให้ครับ ทักมาพร้อมชื่อโบรกได้เลย",
+        "ทักมาทาง inbox ได้เลยครับ บอกว่าเทรดกับโบรกไหน",
+        "inbox เปิดอยู่ครับ ส่งโบรกที่ใช้มา เดี๋ยวดูให้",
+    ),
+    "checklist": (
+        "ทัก inbox มา เดี๋ยวส่งเช็กลิสต์ให้ครับ",
+        "ทักมาที่ inbox ได้เลย ส่งให้ในนั้นครับ",
+        "ส่งข้อความมาที่ inbox แล้วเดี๋ยวส่งให้ครับ",
+        "ขอเช็กลิสต์ได้ทาง inbox เลยครับ เดี๋ยวแอดมินส่งให้",
+        "แอดมินส่งให้ใน inbox ครับ ทักมาได้เลย",
+        "ทักมาทาง inbox นะครับ จะส่งรายการให้ในนั้น",
+        "inbox เปิดรออยู่ครับ ทักมาแล้วเดี๋ยวส่งให้",
+        "รบกวนทัก inbox มาก่อนนะครับ แล้วจะส่งให้ทันที",
+    ),
+    "explainer": (
+        "ทัก inbox มา เดี๋ยวสรุปให้แบบสั้นๆ ครับ",
+        "ทักมาที่ inbox ได้เลย เดี๋ยวอธิบายให้ครับ",
+        "แอดมินอธิบายให้ใน inbox ครับ ทักมาได้เลย",
+        "ส่งข้อความมาที่ inbox แล้วเดี๋ยวเล่าให้ฟังแบบเข้าใจง่ายครับ",
+        "อยากให้อธิบายเพิ่ม ทักมาทาง inbox ได้เลยครับ",
+        "inbox เปิดอยู่ครับ ทักมาแล้วเดี๋ยวสรุปให้",
+        "รบกวนทัก inbox มานะครับ เดี๋ยวแอดมินตอบให้ละเอียด",
+        "ทักมาคุยใน inbox ได้เลยครับ เดี๋ยวอธิบายให้ฟัง",
+    ),
+}
+_BODY_DEFAULT = (
+    "ทัก inbox มาได้เลยนะครับ", "ส่งข้อความมาที่ inbox ได้เลยครับ", "แอดมินรออยู่ใน inbox ครับ ทักมาได้เลย",
+    "ทักมาทาง inbox ได้เลยครับ เดี๋ยวแอดมินตอบให้", "inbox เปิดอยู่ครับ ทักมาคุยกันได้เลย",
+    "รบกวนทัก inbox มาก่อนนะครับ เดี๋ยวดูให้", "อยากคุยต่อ ทักมาที่ inbox ได้เลยครับ", "คุยกันต่อใน inbox ได้เลยนะครับ",
+)
+_GENERAL = (
+    "ขอบคุณที่แชร์มุมมองนะครับ", "ขอบคุณที่ติดตามและคอมเมนต์ครับ", "ขอบคุณที่เข้ามาแลกเปลี่ยนครับ",
+    "รับทราบครับ ขอบคุณที่บอกนะครับ", "ขอบคุณที่ดูคลิปครับ ถ้ามีคำถามเพิ่ม คอมเมนต์ไว้ได้เลยครับ",
+    "ขอบคุณที่แวะมาคุยกันครับ", "เห็นด้วยว่าเรื่องนี้น่าคิดครับ ขอบคุณที่แชร์นะครับ",
+    "ขอบคุณสำหรับความเห็นครับ เดี๋ยวแอดมินจะนำไปคิดต่อนะครับ", "ขอบคุณที่ติดตามช่องนี้ครับ แวะมาคุยกันบ่อยๆ นะครับ",
+    "ได้ยินแล้วครับ ขอบคุณที่ช่วยบอกนะครับ", "ขอบคุณที่ให้ความสนใจคลิปนี้ครับ", "ขอบคุณที่มาแลกเปลี่ยนความเห็นกันครับ",
+    "รับฟังอยู่ครับ ขอบคุณที่คอมเมนต์เข้ามานะครับ", "ขอบคุณที่ตามดูกันมาตลอดครับ",
+    "ดีใจที่ได้คุยกันในคอมเมนต์ครับ ขอบคุณนะครับ", "ขอบคุณที่ส่งกำลังใจมาครับ", "เป็นมุมที่น่าสนใจครับ ขอบคุณที่บอกกันนะครับ",
+    "ขอบคุณที่เข้ามาดูข่าวด้วยกันครับ", "ขอบคุณที่อ่านและดูจนจบครับ", "ถ้ามีข้อสงสัยตรงไหน พิมพ์ถามไว้ได้เลยนะครับ",
+    "แวะมาคอมเมนต์อีกได้เสมอนะครับ ขอบคุณครับ", "ขอบคุณที่ช่วยแชร์ความเห็นให้ทุกคนได้อ่านครับ",
+)
+
+
+class TemplateWriter:
+    """No model: combine parts, and pick the combination least like anything said lately.
+
+    Draws up to `tries` combinations. The first that is exactly new AND under the near-duplicate
+    ratio against every text in `avoid` wins; if none is, the one with the lowest similarity wins and
+    the duplicate guard in make_reply has the last word."""
+
+    name = "template"
+
+    def __init__(self, rng: random.Random | None = None, *, tries: int = 80):
+        self.rng = rng or random.Random()
+        self.tries = tries
+
+    def _compose(self, kind: str, intent: str) -> str:
+        if kind == "keyword":
+            short = intent.split("/")[-1].strip().lower()
+            body = self.rng.choice(_BODY_BY_INTENT.get(short, _BODY_DEFAULT))
+            return f"{self.rng.choice(_OPEN)} {body} {self.rng.choice(_END)}".strip()
+        return f"{self.rng.choice(_GENERAL)} {self.rng.choice(_END)}".strip()
+
+    def write(self, kind: str, c: Comment, *, intent: str = "", avoid: list[str] | None = None, **_: Any) -> Written:
+        prints = [fingerprint(a) for a in (avoid or [])]
+        best, best_sim = "", 2.0
+        for _i in range(self.tries):
+            text = self._compose(kind, intent)
+            n1, s1 = fingerprint(text)
+            worst = 0.0
+            for n2, s2 in prints:
+                if s1 == s2:
+                    worst = 1.0
+                    break
+                if len(n1) >= MIN_NEAR_DUP_CHARS and len(n2) >= MIN_NEAR_DUP_CHARS:
+                    worst = max(worst, similarity(n1, n2))
+            if worst < NEAR_DUPLICATE_RATIO:
+                return Written(text, "reply", f"template:{kind}", "template")
+            if worst < best_sim:
+                best, best_sim = text, worst
+        return Written(best, "reply", f"template:{kind}", "template")
+
+
+SYSTEM_PROMPT = (
+    "คุณคือแอดมินผู้ดูแลช่อง TikTok BLACK LIQUIDITY ตอบคอมเมนต์สาธารณะภายใต้คลิปด้วยน้ำเสียงสุภาพ เป็นกันเอง "
+    "ลงท้าย ครับ เสมอ ห้ามใช้ กู มึง ห้ามเถียง ห้ามเหน็บ ห้ามประชด และห้ามเอ่ยชื่อ MoonieX หรือชื่อกอล์ฟ พัสกร\n"
+    "กฎเหล็กของคอมเมนต์สาธารณะ: ห้ามพูดตัวเลข เปอร์เซ็นต์ จำนวนเงิน หรือคำสัญญา ห้ามมีลิงก์ ห้ามเอ่ยชื่อโบรกเกอร์ "
+    "ห้ามพูดเรื่องเงิน การโอน หรือผลตอบแทน ใช้อีโมจิได้ไม่เกิน 1 ตัว ความยาวไม่เกิน 120 ตัวอักษร\n"
+    "ถ้า kind=keyword: ชวนให้ทัก inbox (เขียนคำว่า inbox) และบอกขั้นต่อไปของ intent นั้นแบบสั้นๆ ห้ามใส่เนื้อหาที่อยู่ในกล่อง inbox\n"
+    "ถ้า kind=general: ตอบสั้นๆ เป็นกลาง มีเหตุผล เห็นอกเห็นใจถ้าเขาขาดทุน ไม่ขายของ ไม่ชวนทัก inbox\n"
+    "ถ้าคอมเมนต์เป็นการด่า ข่าวการเมือง/ตัวบุคคล ข้อกล่าวหา หรือคุณไม่แน่ใจ ให้ action=unsure\n"
+    "ห้ามเขียนข้อความซ้ำหรือคล้ายกับรายการ avoid\n"
+    'ตอบเป็น JSON บรรทัดเดียวเท่านั้น: {"analysis":"เหตุผลสั้นๆ ภายใน","action":"reply|skip|unsure","reply":"ข้อความ"}'
+)
+
+
+def _http_post_json(url: str, headers: dict[str, str], body: dict, timeout: float = 60.0) -> dict:
+    req = urllib.request.Request(url, json.dumps(body).encode("utf-8"), headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as exc:       # status only: never echo headers or the request
+        raise RuntimeError(f"openrouter http {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"openrouter unreachable: {type(exc).__name__}") from None
+
+
+class ModelWriter:
+    """DeepSeek v4.1 flash on OpenRouter. One call returns {analysis, action, reply}: the model
+    reasons about the comment first (analysis), then writes. `max_usd` caps the spend; the
+    key lives in memory only and is never logged."""
+
+    name = "deepseek-v4.1-flash"
+
+    def __init__(self, api_key: str, *, max_usd: float = DEFAULT_MAX_USD, model: str = MODEL,
+                 transport: Callable[[str, dict, dict], dict] = _http_post_json):
+        if not api_key:
+            raise ValueError("no api key")
+        self._key = api_key
+        self.model = model
+        self.max_usd = float(max_usd)
+        self.spent = 0.0
+        self.calls = 0
+        self.failures = 0              # consecutive transport failures; 3 in a row stops using the model
+        self._transport = transport
+
+    def _cost(self, resp: dict) -> float:
+        u = resp.get("usage") or {}
+        if u.get("cost") is not None:
+            try:
+                return float(u["cost"])
+            except (TypeError, ValueError):
+                pass
+        return (float(u.get("prompt_tokens") or 0) * EST_USD_PER_M_IN +
+                float(u.get("completion_tokens") or 0) * EST_USD_PER_M_OUT) / 1_000_000 or EST_CALL_USD
+
+    def write(self, kind: str, c: Comment, *, intent: str = "", clip_title: str = "", avoid: list[str] | None = None,
+              feedback: str = "", **_: Any) -> Written:
+        if self.spent + EST_CALL_USD > self.max_usd:
+            raise BudgetExhausted(f"model budget ${self.max_usd:.4f} reached (spent ${self.spent:.5f})")
+        if self.failures >= 3:
+            raise BudgetExhausted("model failed 3 calls in a row; templates take over")
+        user = {"kind": kind, "intent": intent, "clip_title": clip_title, "comment": c.text[:300],
+                "avoid": (avoid or [])[-8:]}
+        if feedback:
+            user["fix_these_problems"] = feedback
+        body = {"model": self.model, "temperature": 0.9, "max_tokens": 700, "usage": {"include": True},
+                "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                             {"role": "user", "content": json.dumps(user, ensure_ascii=False)}]}
+        try:
+            resp = self._transport(OPENROUTER_URL, {"Authorization": "Bearer " + self._key,
+                                                    "Content-Type": "application/json"}, body)
+        except RuntimeError:
+            self.failures += 1
+            raise
+        self.failures = 0
+        self.calls += 1
+        cost = self._cost(resp)
+        self.spent += cost
+        content = ""
+        try:
+            content = resp["choices"][0]["message"].get("content") or ""
+        except (KeyError, IndexError, TypeError, AttributeError):
+            pass
+        data = parse_model_json(content)
+        if data is None:
+            return Written("", "unsure", "model_unparseable", self.name, cost)
+        action = str(data.get("action", "reply")).lower()
+        action = action if action in ("reply", "skip", "unsure") else "unsure"
+        return Written(str(data.get("reply", "")).strip(), action, str(data.get("analysis", ""))[:200], self.name, cost)
+
+
+GOB_G_COMMENT_SYSTEM_PROMPT = (
+    "คุณคือแอดมินสายวงในและเทรดเดอร์รุ่นพี่ของช่อง TikTok BLACK LIQUIDITY ตอบคอมเมนต์ผู้ชมด้วยน้ำเสียง Gob & G Voice "
+    "(คุยสั้น เป็นธรรมชาติ คม อบอุ่น เหมือนคนเทรดจริงคุยกัน ห้ามเอ่ยชื่อ MoonieX หรือชื่อคุณกอล์ฟ พัสกร เด็ดขาด) ไม่ใช้แพตเทิร์นแอดมินบอทซ้ำซากอย่าง "
+    "'ขอบคุณที่รับชมนะครับ' หรือ 'ยินดีให้บริการครับ' แต่ตอบรับตรงประเด็นกับสิ่งที่คนดูพิมพ์มาจริงๆ\n"
+    "ดีเอ็นเอการพิมพ์ Gob & G Voice:\n"
+    "1) บรรทัดเดียว สั้นกระชับ 5 ถึง 22 คำ ความยาวรวมห้ามเกิน 125 ตัวอักษร\n"
+    "2) ใช้เว้นวรรคแทนเครื่องหมายวรรคตอน ห้ามใช้จุดท้ายประโยค ห้ามใช้ลูกน้ำ ห้ามใช้วงเล็บอธิบายคำ ห้ามใช้ขีดยาวและเครื่องหมายพิเศษ\n"
+    "3) มีคำสุภาพ ครับ หรือ นะครับ อย่างเป็นธรรมชาติอย่างน้อย 1 จุด ห้ามใช้ ค่ะ คะ กู มึง ห้ามเถียง ห้ามประชด "
+    "ถ้าเชื่อมประโยคด้วยคำว่า แต่ ให้เว้นวรรคหลังคำว่า 'แต่ ' 1 เคาะ\n"
+    "4) ใช้คำพูดภาษาเทรดเดอร์จริง เช่น ออกไม้ พอร์ต ทับมือ ไซด์เวย์ ลาก ย่อ Lot SL ต้นทุนรวม ระยะกราฟ มองตลาดสองด้านด้วยคำว่า อาจจะ "
+    "ห้ามใบ้สัญญาณ Buy หรือ Sell และห้ามตัดสินว่าแผนเทรดของใครผิดหรือถูก ให้เคารพมุมมองคนเทรดเสมอ\n"
+    "5) กฎการใช้ 555 / 55 และ Emoji (สำคัญมาก): คอมเมนต์ส่วนใหญ่ประมาณ 70-80% ไม่ต้องใส่ 555 และไม่ต้องใส่ Emoji เลย "
+    "อนุญาตให้ใส่ 555 หรือ 55 ได้เบาๆ เฉพาะคอมเมนต์ที่คนดูเล่นมุก แซวขำขัน หรือตลกจริงๆ เท่านั้น ห้ามใส่ในคำถามความรู้หรือเรื่องซีเรียส "
+    "และใช้อีโมจิได้สูงสุดไม่เกิน 1 ตัวเฉพาะจังหวะที่จำเป็นจริงๆ เช่น เชียร์หรือชม (🔥 👍 👏) หรือขำมุก (😂) ห้ามใช้อีโมจิบอทประกาศ (🚨 ✅ 👉 💰) เด็ดขาด "
+    "หากในรายการ avoid เพิ่งใช้ 555 หรือ Emoji ไปแล้ว ให้เลี่ยงในข้อนี้เพื่อไม่ให้ดูเป็นแพตเทิร์นซ้ำ\n"
+    "6) กฎเหล็ก Compliance คอมเมนต์สาธารณะ TikTok (ต้องผ่านตัวกรอง 100%): ห้ามมีลิงก์ URL ห้ามเอ่ยชื่อโบรกเกอร์ใดๆ (เช่น XM Exness FBS) "
+    "ห้ามพิมพ์ตัวเลขเงินหรือเปอร์เซ็นต์ และห้ามมีคำต้องห้ามต่อไปนี้เด็ดขาด: โอน เงิน ยอด บาท ดอลลาร์ USD THB รีเบต รีเบท rebate "
+    "คืนสเปรด สเปรด กำไร ผลตอบแทน โบนัส ส่วนลด คอมมิชชั่น commission ฝาก ถอน การันตี รับประกัน แน่นอน ชัวร์ ได้แน่ "
+    "(หากต้องอธิบายเรื่องขนาด Lot หรือค่าธรรมเนียมการเปิดไม้ ให้ใช้คำว่า ต้นทุนรวม ต้นทุนต่อไม้ สัดส่วนตามขนาด Lot หรือระยะกราฟ แทนคำต้องห้าม)\n"
+    "7) ถ้า kind=keyword (กรณีคนพิมพ์คีย์เวิร์ดปนคำถามหรือข้อสงสัย): ถ้าเขาสนใจจริงให้ชวนทัก inbox สั้นๆ (ต้องมีคำว่า inbox และ ครับ) "
+    "แต่ถ้าเป็นการด่า เกรียน สแปม การเมือง ข้อกล่าวหารุนแรง หรือข้อความที่ไม่มีเนื้อหาให้ตอบอย่างมีความหมาย ให้ตั้ง action เป็น skip หรือ unsure\n"
+    "8) ห้ามเขียนข้อความซ้ำหรือคล้ายกับรายการ avoid และหากมี fix_these_problems ให้แก้จุดที่ถูกแจ้งเตือนทันที\n"
+    'ตอบเป็น JSON ออบเจกต์เดียวเท่านั้น: {"analysis":"วิเคราะห์สั้นๆ","action":"reply|skip|unsure","reply":"ข้อความตอบคอมเมนต์"}'
+)
+
+_BANNED_SOCIAL_CHARS_TRANS = str.maketrans({
+    "\u2014": " ",  # —
+    "\u2013": " ",  # –
+    "\u2026": " ",  # …
+    "\u201c": "",   # “
+    "\u201d": "",   # ”
+    "\u2018": "",   # ‘
+    "\u2019": "",   # ’
+    "\u00ab": "",   # «
+    "\u00bb": "",   # »
+    "\u00b7": " ",  # ·
+    "\u2192": " ",  # →
+    "\u2190": " ",  # ←
+    "\u00d7": "x",  # ×
+})
+
+
+def sanitize_gob_g_reply(text: str) -> str:
+    """Clean banned AI punctuation/markdown from a generated comment reply while keeping Thai spacing."""
+    if not text:
+        return ""
+    cleaned = str(text).translate(_BANNED_SOCIAL_CHARS_TRANS)
+    cleaned = cleaned.replace("**", "").replace("__", "")
+    cleaned = " ".join(cleaned.splitlines()).strip()
+    cleaned = re.sub(r"[.!]+$", "", cleaned).strip()
+    cleaned = re.sub(r" {2,}", " ", cleaned)
+    return cleaned
+
+
+def _http_post_gemini_json(url: str, headers: dict[str, str], body: dict, timeout: float = 60.0) -> dict:
+    req = urllib.request.Request(url, json.dumps(body).encode("utf-8"), headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as exc:       # status only: never echo headers or the key
+        raise RuntimeError(f"gemini http {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"gemini unreachable: {type(exc).__name__}") from None
+
+
+class GeminiWriter:
+    """Google Gemini API writer (Google AI Credit via GEMINI_API_KEY) speaking in Gob & G Voice."""
+
+    GEMINI_USD_PER_M_IN, GEMINI_USD_PER_M_OUT = 0.30, 2.50
+
+    def __init__(self, api_key: str, *, max_usd: float = DEFAULT_MAX_USD, model: str = GEMINI_MODEL,
+                 transport: Callable[[str, dict, dict], dict] | None = None):
+        if not api_key:
+            raise ValueError("no gemini api key")
+        self._key = api_key
+        self.model = model.removeprefix("models/")
+        self.name = f"gemini:{self.model}"
+        self.max_usd = float(max_usd)
+        self.spent = 0.0
+        self.calls = 0
+        self.failures = 0
+        self._transport = transport
+
+    def _cost(self, resp: dict) -> float:
+        u = resp.get("usageMetadata") or {}
+        in_tok = float(u.get("promptTokenCount") or 0)
+        out_tok = float(u.get("candidatesTokenCount") or 0) + float(u.get("thoughtsTokenCount") or 0)
+        est = (in_tok * self.GEMINI_USD_PER_M_IN + out_tok * self.GEMINI_USD_PER_M_OUT) / 1_000_000
+        return est or 0.0005
+
+    def write(self, kind: str, c: Comment, *, intent: str = "", clip_title: str = "", avoid: list[str] | None = None,
+              feedback: str = "", **_: Any) -> Written:
+        if self.spent + 0.0005 > self.max_usd:
+            raise BudgetExhausted(f"gemini budget ${self.max_usd:.4f} reached (spent ${self.spent:.5f})")
+        if self.failures >= 3:
+            raise BudgetExhausted("gemini failed 3 calls in a row")
+        user: dict[str, Any] = {
+            "kind": kind,
+            "intent": intent,
+            "clip_title": (clip_title or c.item_desc or "")[:240],
+            "comment_author": c.author,
+            "comment": c.text[:300],
+            "avoid": (avoid or [])[-10:],
+        }
+        if feedback:
+            user["fix_these_problems"] = feedback
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.75,
+            "maxOutputTokens": 2048,
+            "responseMimeType": "application/json",
+        }
+        if self.model.startswith(("gemini-2.5", "gemini-3")):
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 256}
+        body = {
+            "systemInstruction": {"parts": [{"text": GOB_G_COMMENT_SYSTEM_PROMPT}]},
+            "contents": [{"role": "user", "parts": [{"text": json.dumps(user, ensure_ascii=False)}]}],
+            "generationConfig": gen_cfg,
+        }
+        url = GEMINI_URL_TMPL.format(model=self.model)
+        post_fn = self._transport or _http_post_gemini_json
+        try:
+            resp = post_fn(
+                url,
+                {"x-goog-api-key": self._key, "Content-Type": "application/json"},
+                body,
+            )
+        except RuntimeError:
+            self.failures += 1
+            raise
+        self.failures = 0
+        self.calls += 1
+        cost = self._cost(resp)
+        self.spent += cost
+        content = ""
+        try:
+            parts = resp["candidates"][0]["content"]["parts"]
+            content = "".join(str(p.get("text") or "") for p in parts if not p.get("thought"))
+        except (KeyError, IndexError, TypeError, AttributeError):
+            pass
+        data = parse_model_json(content)
+        if data is None:
+            return Written("", "unsure", "model_unparseable", self.name, cost)
+        action = str(data.get("action", "reply")).lower()
+        action = action if action in ("reply", "skip", "unsure") else "unsure"
+        reply_txt = sanitize_gob_g_reply(str(data.get("reply", ""))) if action == "reply" else ""
+        return Written(reply_txt, action, str(data.get("analysis", ""))[:200], self.name, cost)
+
+
+class HybridGobGWriter:
+    """CEO 2026-12-17 two-tier writer:
+    - Clean keyword comments -> TemplateWriter (varied inbox invites, 0 tokens).
+    - Non-keyword ('general') and argumentative comments -> GeminiWriter (Google AI Credit, Gob & G Voice),
+      with NO fallback to canned 'ขอบคุณที่ตามดูกันมาตลอดครับ' templates."""
+
+    no_general_template_fallback = True
+
+    def __init__(self, keyword_writer: TemplateWriter, gemini_writer: GeminiWriter):
+        self.keyword_writer = keyword_writer
+        self.gemini_writer = gemini_writer
+        self.name = f"hybrid({keyword_writer.name}+{gemini_writer.name})"
+
+    @property
+    def spent(self) -> float:
+        return self.gemini_writer.spent
+
+    def write(self, kind: str, c: Comment, *, intent: str = "", clip_title: str = "", avoid: list[str] | None = None,
+              feedback: str = "", **kw: Any) -> Written:
+        if kind == "keyword" and not is_argumentative(c.text):
+            return self.keyword_writer.write(kind, c, intent=intent, avoid=avoid, **kw)
+        return self.gemini_writer.write(
+            kind, c, intent=intent, clip_title=clip_title, avoid=avoid, feedback=feedback, **kw
+        )
+
+
+def parse_model_json(content: str) -> dict | None:
+    s = (content or "").strip()
+    s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s)
+    m = re.search(r"\{.*\}", s, re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def load_gemini_api_key(env: dict | None = None) -> str:
+    """GEMINI_API_KEY (Google AI Credit) from env only; never read from disk or printed."""
+    env = os.environ if env is None else env
+    return (env.get("GEMINI_API_KEY") or "").strip()
+
+
+def load_api_key(env: dict | None = None) -> str:
+    """OPENROUTER_API_KEY from env only. Kept for backward compatibility with OpenRouter fallback."""
+    env = os.environ if env is None else env
+    return (env.get("OPENROUTER_API_KEY") or "").strip()
+
+
+def maybe_reexec_under_infisical(argv: list[str]) -> None:  # pragma: no cover - process replacement
+    if os.environ.get("BL_REPLY_REEXEC") == "1":
+        return
+    os.environ["BL_REPLY_REEXEC"] = "1"
+    cmd = [sys.executable, str(ROOT / "tools/infisical_setup.py"), "run", INFISICAL_PROJECT, INFISICAL_ENV]
+    if Path("/opt/MoonieXHQ").is_dir():
+        cmd += ["--as", "contabo"]
+    cmd += ["--", sys.executable, str(Path(__file__).resolve()), *argv]
+    os.execv(sys.executable, cmd)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 7. Proposal: decision -> reply text (guards applied) + like + Inbox block
+# ═════════════════════════════════════════════════════════════════════════════════════════
+@dataclass
+class Proposal:
+    decision: Decision
+    reply: str = ""
+    like: str = "no"               # yes | already_liked | unknown_state | no
+    writer: str = ""
+    note: str = ""
+    inbox: str = ""                # Inbox/DM column text only
+    cost_usd: float = 0.0
+    dm_parts: list[str] = field(default_factory=list)   # the drafted first DM (1-2 messages)
+    dm_state: str = ""             # DmState.kind from the read-only thread look
+    dm_note: str = ""
+
+    @property
+    def would_dm(self) -> bool:
+        return self.decision.would_dm
+
+    @property
+    def category(self) -> str:
+        return self.decision.category
+
+
+def make_reply(
+    d: Decision,
+    *,
+    writer: Any,
+    fallback: TemplateWriter,
+    ledger: Ledger | None,
+    account: str,
+    blocks: list[dict],
+    clip_title: str,
+    live_texts: list[str],
+    max_attempts: int = 3,
+) -> Written:
+    """Write one public reply and run every guard. Returns Written(action='unsure'|'skip', ...)
+    when no acceptable text exists; never returns a text that breaks a rule."""
+    kind = d.category
+    needs_inbox = kind == "keyword"
+    seen = list(live_texts)         # this run + the live page: always compared, grows with every rejected text
+    avoid = list(seen)              # what the writer steers away from: also what we said in the exact window
+    if ledger is not None:
+        avoid += ledger.recent_texts(account, since_h=EXACT_DUP_WINDOW_H)
+    no_general_fallback = bool(
+        getattr(writer, "no_general_template_fallback", False)
+        and (kind == "general" or is_argumentative(d.comment.text))
+    )
+    eff_attempts = max(max_attempts, 5) if no_general_fallback else max_attempts
+    feedback = ""
+    spent = 0.0
+    use = writer
+    w = Written("", "unsure", "no_attempt")
+    for attempt in range(eff_attempts + (0 if no_general_fallback else 3)):
+        try:
+            w = use.write(kind, d.comment, intent=d.intent, clip_title=clip_title, avoid=avoid, feedback=feedback)
+        except (BudgetExhausted, RuntimeError) as exc:
+            if no_general_fallback:
+                return Written("", "unsure", f"gemini_unavailable:{exc}", getattr(writer, "name", "gemini"), spent)
+            use = fallback
+            w = use.write(kind, d.comment, intent=d.intent, clip_title=clip_title, avoid=avoid)
+        spent += w.cost_usd
+        w.cost_usd = spent
+        if w.analysis == "model_unparseable":        # a broken answer is not the model's judgement "unsure"
+            if no_general_fallback:
+                feedback = "invalid_json_format"
+                continue
+            use = fallback
+            continue
+        if w.action != "reply":
+            return w
+        probs = public_text_problems(w.text, needs_inbox=needs_inbox, blocks=blocks)
+        if not probs:
+            probs = _duplicate_problems(w.text, ledger, account, seen)
+        if not probs:
+            return w
+        avoid.append(w.text)
+        seen.append(w.text)
+        feedback = "; ".join(probs)
+        if not no_general_fallback and use is writer and attempt >= max_attempts - 1:
+            use = fallback            # the model had its tries; templates next
+    return Written("", "unsure", "no_acceptable_text:" + feedback, w.writer, spent)
+
+
+def assert_reply_unique(ledger: Ledger, account: str, text: str, extra_recent: list[str] | None = None) -> None:
+    """The one place that applies the duplicate windows to a public reply (propose and the live recheck)."""
+    ledger.assert_text_unique(account, text, extra_recent=extra_recent,
+                              window_h=EXACT_DUP_WINDOW_H, near_window_h=NEAR_DUP_WINDOW_H)
+
+
+def _duplicate_problems(text: str, ledger: Ledger | None, account: str, seen: list[str]) -> list[str]:
+    """Exact + 0.85-similarity guard against the ledger (windowed) and every text seen this run or live."""
+    if ledger is not None:
+        try:
+            assert_reply_unique(ledger, account, text, extra_recent=seen)
+        except DuplicateTextError as exc:
+            return [f"duplicate:{exc}"]
+        return []
+    n1, s1 = fingerprint(text)
+    for a in seen:
+        n2, s2 = fingerprint(a)
+        if s1 == s2 or (len(n1) >= MIN_NEAR_DUP_CHARS and len(n2) >= MIN_NEAR_DUP_CHARS
+                        and similarity(n1, n2) >= NEAR_DUPLICATE_RATIO):
+            return ["duplicate"]
+    return []
+
+
+def propose(
+    decisions: list[Decision],
+    *,
+    writer: Any,
+    ledger: Ledger | None,
+    account: str,
+    blocks: list[dict],
+    clip: Clip | None,
+    clip_title: str,
+    rng: random.Random | None = None,
+) -> list[Proposal]:
+    fallback = TemplateWriter(rng)
+    live_texts = [r.text for d in decisions for r in d.comment.replies if r.is_ours]
+    out: list[Proposal] = []
+    block = inbox_block_for(clip, blocks)
+    for d in decisions:
+        if d.category == "skipped":
+            out.append(Proposal(d, note=d.reason))
+            continue
+        w = make_reply(d, writer=writer, fallback=fallback, ledger=ledger, account=account, blocks=blocks,
+                       clip_title=clip_title, live_texts=live_texts)
+        if w.action != "reply" or not w.text:
+            reason = "model_unsure" if w.action == "unsure" else "model_skip"
+            dd = Decision(d.comment, "skipped", f"{reason}: {w.analysis}".strip(": "), unsure=(w.action != "skip"))
+            out.append(Proposal(dd, writer=w.writer, note=w.analysis, cost_usd=w.cost_usd))
+            continue
+        live_texts.append(w.text)       # later proposals in this run must differ from this one too
+        if d.comment.liked is True:
+            like = "already_liked"
+        elif d.comment.liked is False:
+            like = "yes"
+        else:
+            like = "unknown_state"
+        inbox = ""
+        if d.category == "keyword":
+            first = next((ln.strip() for ln in block_body(block).splitlines() if ln.strip()), "")
+            if block and first:
+                inbox = f"{block['heading']}: {first}"[:140]
+            elif block:
+                inbox = f"{block['heading']}: ask which broker and roughly how many lots a month"[:140]
+            else:
+                inbox = f"{d.intent}: COO flow (ask which broker and roughly how many lots a month)"
+        prop = Proposal(d, w.text, like, w.writer, w.analysis, inbox, w.cost_usd)
+        if d.would_dm:
+            parts = draft_first_dm(d, clip, block, rng=rng)
+            probs = dm_text_problems(parts)
+            if probs:
+                d.would_dm, prop.dm_note = False, "dm_draft_rejected: " + "; ".join(probs)
+            else:
+                prop.dm_parts = parts
+        out.append(prop)
+    return out
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 7b. First DM (CEO ruling 2026-12-15; CTO addendum). DRY RUN here: draft + read thread state only.
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# A comment that matches a registered keyword or clearly shows interest may be sent ONE first DM,
+# the Inbox block for its clip plus the one rebate question (COO rule 2). Never to a general,
+# negative, troll, spam, already-answered or skipped comment. Zero model: the DM text is built from
+# the CMO block and fixed lines, so a model can never widen who gets a DM or what it says.
+DM_MAX_CHARS = 600      # per message. UNVERIFIED TikTok limit; the longest CMO block + opener is ~540
+DM_MAX_PARTS = 2        # the 10-messages-in-48h discipline from the COO rules: never spend more
+DM_OPENERS = ("ขอบคุณที่สนใจนะครับ", "สวัสดีครับ ขอบคุณที่คอมเมนต์ไว้นะครับ", "ยินดีครับ ขอบคุณที่ติดตามนะครับ",
+              "สวัสดีครับ แอดมินช่อง Black Liquidity ครับ ขอบคุณที่สนใจนะครับ")
+REBATE_QUESTION = "ตอนนี้เทรดกับโบรกเกอร์ไหนอยู่ และเทรดประมาณกี่ lot ต่อเดือนครับ แจ้งมาได้เลย เดี๋ยวทีมงานดูให้ครับ"
+_BLOCK_META_RE = re.compile(r"^\s*(promise|owner|coo's|note)\b", re.I)
+DM_STATES = ("none_found", "thread_exists", "blocked", "unreadable", "not_read")
+
+
+@dataclass(frozen=True)
+class DmState:
+    """What the DM thread with one user looks like. READ ONLY: nothing is typed to learn it."""
+    kind: str          # one of DM_STATES
+    detail: str = ""
+
+
+class DmRefused(RuntimeError):
+    """send_dm stopped BEFORE sending anything (thread already exists, user blocks DMs)."""
+
+    def __init__(self, kind: str, detail: str = ""):
+        super().__init__(f"{kind}: {detail}".strip(": "))
+        self.kind, self.detail = kind, detail
+
+
+def block_body(block: dict | None) -> str:
+    """The sendable part of an Inbox block: its internal note paragraphs ("Promise: ...",
+    "COO's rebate flow ...") are for staff and are dropped."""
+    if not block:
+        return ""
+    paras = [x.strip() for x in re.split(r"\n\s*\n", block["text"]) if x.strip()]
+    return "\n\n".join(x for x in paras if not _BLOCK_META_RE.match(x))
+
+
+def _intent_short(d: "Decision", clip: Clip | None) -> str:
+    name = d.intent or (clip.intent if clip else "")
+    return name.split("/")[-1].strip().lower()
+
+
+def draft_first_dm(d: "Decision", clip: Clip | None, block: dict | None, *, rng: random.Random | None = None) -> list[str]:
+    """One or two messages. rebate (or no block body): opener + the one rebate question.
+    Block intents: opener + the block, then the rebate question as its own second message when
+    the pair does not fit in one."""
+    r = rng or random.Random()
+    opener = r.choice(DM_OPENERS)
+    body = block_body(block)
+    if _intent_short(d, clip) == "rebate" or not body:
+        return [f"{opener}\n{REBATE_QUESTION}"]
+    first = f"{opener}\n\n{body}"
+    one = f"{first}\n\n{REBATE_QUESTION}"
+    return [one] if len(one) <= DM_MAX_CHARS else [first, REBATE_QUESTION]
+
+
+def dm_text_problems(parts: list[str]) -> list[str]:
+    """Rules for a first DM. The block is CMO-approved so money words inside it are allowed;
+    what is never allowed: a link, a broker's name, a bad voice, >1 emoji, no ครับ at all,
+    an over-long message, or more than DM_MAX_PARTS messages."""
+    probs: list[str] = []
+    if not parts or not all((x or "").strip() for x in parts):
+        return ["empty"]
+    if len(parts) > DM_MAX_PARTS:
+        probs.append(f"too_many_messages:{len(parts)}")
+    for i, t in enumerate(parts, 1):
+        if len(t) > DM_MAX_CHARS:
+            probs.append(f"too_long:{i}:{len(t)}")
+        if _URL_RE.search(t):
+            probs.append(f"link:{i}")
+        if BROKER_RE.search(t):
+            probs.append(f"broker_name:{i}")
+        if BAD_VOICE_RE.search(t):
+            probs.append(f"voice:{i}")
+        if len(_EMOJI_RE.findall(t)) > 1:
+            probs.append(f"too_many_emoji:{i}")
+    if not any("ครับ" in t for t in parts):
+        probs.append("missing_khrap")
+    return probs
+
+
+def apply_dm_state(
+    props: list["Proposal"],
+    probe: Callable[[str], DmState] | None,
+    ledger: Ledger | None,
+    account: str,
+) -> None:
+    """Final say on would_dm, in place: one first DM per user EVER (ledger), one per user per run,
+    and the live thread must be empty and open. Anything unproven fails closed to would_dm=False."""
+    seen: set[str] = set()
+    for p in props:
+        d = p.decision
+        if not d.would_dm:
+            continue
+        if not p.dm_parts:
+            d.would_dm, p.dm_note = False, p.dm_note or "no_dm_draft"
+            continue
+        handle = (d.comment.author or "").strip().lstrip("@")
+        key = dm_subject(handle)
+        if not handle:
+            d.would_dm, p.dm_note = False, "no_handle"
+            continue
+        if key in seen:
+            d.would_dm, p.dm_note = False, "same_user_already_in_this_run"
+            continue
+        row = ledger.get(account, key, "dm") if ledger is not None else None
+        if row and row["status"] in ("sending", "sent", "skipped", "unsure"):
+            d.would_dm, p.dm_note = False, f"already_in_dm_ledger:{row['status']}"
+            continue
+        st = probe(handle) if probe is not None else DmState("not_read", "offline: thread not read")
+        p.dm_state = st.kind
+        if st.kind == "thread_exists":
+            d.would_dm, p.dm_note = False, "dm_thread_exists (first DM is never sent into a thread)"
+        elif st.kind == "blocked":
+            d.would_dm, p.dm_note = False, f"dm_settings_block {st.detail}".strip()
+        elif st.kind == "unreadable":
+            d.would_dm, p.dm_note = False, f"dm_thread_unreadable {st.detail}".strip()
+        else:
+            seen.add(key)               # not_read (offline) stays would_dm: live re-reads the thread before sending
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 8. Dry-run report
+# ═════════════════════════════════════════════════════════════════════════════════════════
+def _cell(s: str, n: int = 70) -> str:
+    s = " ".join((s or "").split()).replace("|", "/")
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _dm_cell(p: "Proposal") -> str:
+    d = p.decision
+    if p.would_dm:
+        state = "NOT READ (offline; live reads it first)" if p.dm_state in ("", "not_read") else p.dm_state
+        return _cell(f"YES {d.dm_reason}; thread: {state}" + (f"; {p.dm_note}" if p.dm_note else ""), 110)
+    if d.dm_reason.startswith("no_dm_"):
+        return _cell(f"no ({d.dm_reason[6:]})", 90)
+    return _cell("no" + (f": {p.dm_note}" if p.dm_note else (f" ({d.reason})" if p.category == "skipped" else " (not interested)")), 90)
+
+
+def render_dryrun_md(props: list[Proposal], *, clip_title: str, clip: Clip | None, source: str,
+                     writer_name: str, spent: float, header_note: str = "") -> str:
+    counts = {"keyword": 0, "general": 0, "skipped": 0}
+    unsure = 0
+    dm_yes = sum(1 for p in props if p.would_dm)
+    dm_states: dict[str, int] = {}
+    for p in props:
+        if p.would_dm:
+            dm_states[p.dm_state or "?"] = dm_states.get(p.dm_state or "?", 0) + 1
+    skip_reasons: dict[str, int] = {}
+    for p in props:
+        counts[p.category] += 1
+        if p.category == "skipped":
+            key = p.decision.reason.split(":")[0].split(" ")[0]
+            skip_reasons[key] = skip_reasons.get(key, 0) + 1
+            unsure += 1 if p.decision.unsure else 0
+    lines = [
+        f"# Dry run: {clip_title or '(clip not named)'}",
+        "",
+        header_note.strip(),
+        "",
+        f"- source of comments: {source}",
+        f"- clip in registry: {('EP%d, intent %s, keyword %s' % (clip.ep, clip.intent, clip.keyword)) if clip else 'no match (general rules + live intents only)'}",
+        f"- comments: {len(props)} = keyword {counts['keyword']} + general {counts['general']} + skipped {counts['skipped']}"
+        f" (of which unsure, for the daily card: {unsure})",
+        f"- skip reasons: {', '.join(f'{k} {v}' for k, v in sorted(skip_reasons.items())) or 'none'}",
+        f"- would DM (first DM by script, CEO ruling 15 Dec; needs his own tap): {dm_yes}"
+        f" (thread state: {', '.join(f'{k} {v}' for k, v in sorted(dm_states.items())) or 'n/a'})",
+        f"- writer: {writer_name}; model spend this run: ${spent:.5f}",
+        "- NOTHING was posted, liked or sent, and nothing was typed. The DM thread was only READ (or not read at all, shown in the DM column).",
+        "- The public reply only invites to the Inbox. The first-DM draft carries the Inbox block; the DM text is built without a model.",
+        "",
+        "| # | commenter | comment | class | why | proposed public reply | like | would DM | first DM draft |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for i, p in enumerate(props, 1):
+        c = p.decision.comment
+        why = p.decision.reason if p.category == "skipped" else (f"{p.decision.intent}; {p.decision.reason}" if p.category == "keyword" else p.note or p.decision.reason)
+        lines.append("| " + " | ".join([
+            str(i), _cell(c.author, 24), _cell(c.text, 70),
+            p.category + (" (unsure)" if p.decision.unsure else ""), _cell(why, 70),
+            _cell(p.reply, 90) or "—", p.like if p.reply else "—", _dm_cell(p),
+            _cell(" ⏎ ".join(p.dm_parts), 150) if p.would_dm else "—",
+        ]) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def proposals_to_json(props: list[Proposal]) -> list[dict]:
+    return [{"comment_id": p.decision.comment.comment_id, "author": p.decision.comment.author,
+             "text": p.decision.comment.text, "category": p.category, "reason": p.decision.reason,
+             "unsure": p.decision.unsure, "intent": p.decision.intent, "reply": p.reply, "like": p.like,
+             "writer": p.writer, "inbox": p.inbox, "would_dm": p.would_dm, "dm_reason": p.decision.dm_reason,
+             "dm_state": p.dm_state, "dm_note": p.dm_note, "dm_parts": p.dm_parts} for p in props]
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 9. Live engine (driver-agnostic: tests drive it with a fake driver)
+# ═════════════════════════════════════════════════════════════════════════════════════════
+class Driver(Protocol):
+    def read_thread(self, comment_id: str, parent_id: str = "") -> Comment | None: ...
+    def reply_id_in_thread(self, comment_id: str, reply_id: str) -> bool | None: ...   # None = unreadable
+    def publish_comment_id(self) -> str: ...              # the id TikTok's publish answer returned, or ""
+    def is_liked(self, comment_id: str) -> bool | None: ...
+    def post_reply(self, comment_id: str, text: str) -> None: ...
+    def click_like(self, comment_id: str) -> None: ...
+    def page_changed_under_us(self) -> bool: ...
+    # --- first DM (live only; the dry run calls read_dm_state and nothing else here) ---
+    def read_dm_state(self, handle: str) -> DmState: ...
+    def send_dm(self, handle: str, parts: list[str]) -> None: ...      # raises DmRefused BEFORE sending
+    def dm_sent_visible(self, handle: str, text: str) -> bool | None: ...
+    def limit_notice(self) -> str | None: ...                          # a TikTok limit / warning on screen
+
+
+@dataclass
+class LiveResult:
+    replied: int = 0
+    liked: int = 0
+    skipped: int = 0
+    unsure: int = 0
+    stopped: str = ""
+    log: list[str] = field(default_factory=list)
+    dm_sent: int = 0
+    dm_skipped: int = 0
+    limit_notice: str = ""
+    limit_card: dict | None = None     # built here, never sent here: a C-level / PH raises it
+    publish: list[dict] = field(default_factory=list)   # per reply attempt: the publish record the wire showed
+    readback: list[dict] = field(default_factory=list)   # the slow visibility check: state per sent reply
+    last_gap: float | None = None                        # inter-action gap carried across clips in a multi-clip run
+
+
+def _id_from_note(note: str) -> str:
+    """The publish answer's comment id out of a ledger reason ("... comment_id=7..."), or "". Lets the crash
+    recovery use the same id proof the live verify used, instead of only matching text on screen."""
+    m = re.search(r"comment_id=(\d{16,})", note or "")
+    return m.group(1) if m else ""
+
+
+def recheck_after_crash(driver: Driver, row: dict) -> bool | None:
+    """live_check for Ledger.recover: re-read the page, never trust the row."""
+    if row["kind"] == "reply":
+        rid = _id_from_note(row.get("reason") or "")
+        if rid and call_optional(driver, "reply_id_in_thread", row["subject"], rid) is True:
+            return True               # the page's own reply list holds the id TikTok's answer returned
+        th = driver.read_thread(row["subject"])
+        if th is None:
+            return None                                    # page not readable: cannot tell
+        norm = normalize_th(row["text"])
+        if any(r.is_ours and normalize_th(r.text) == norm for r in th.replies):
+            return True                                    # it went out
+        return False if th.replies_loaded else None        # absent only if every reply was visible
+    if row["kind"] == "like":
+        return driver.is_liked(row["subject"])             # True / False / None straight from the heart
+    if row["kind"] == "dm":                                # subject is "user:<handle>"; the text is a JSON list of parts
+        try:
+            parts = json.loads(row["text"] or "[]")
+        except ValueError:
+            parts = [row["text"]]
+        first = parts[0] if parts and isinstance(parts[0], str) else ""
+        return driver.dm_sent_visible(row["author"], first) if row["author"] and first else None
+    return None
+
+
+def failure_note(exc: Exception, limit: int = 700) -> str:
+    """What a stopped step leaves in the ledger and the run log: its class AND its message. On 2026-12-16 the
+    log held only `verify_failed TimeoutError`, which named neither the step nor the selector that was missing
+    (CTO iter 2) — so the named StepFailed would have been invisible there too."""
+    msg = _squash(str(exc))[:limit]
+    return f"verify_failed:{type(exc).__name__}: {msg}" if msg else f"verify_failed:{type(exc).__name__}"
+
+
+def run_live(
+    props: list[Proposal],
+    driver: Driver,
+    ledger: Ledger,
+    *,
+    account: str = ACCOUNT,
+    context: str = "",
+    cfg: pacing.PaceConfig = pacing.PaceConfig(),
+    state_dir: Path | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(TH_TZ),
+    rng: random.Random | None = None,
+    idle_fn: Callable[[], float] = yield_guard.idle_seconds,
+    running_fn: Callable[[], set[str]] = yield_guard.running_process_names,
+    max_actions: int | None = None,
+    dm_enabled: bool = False,
+    initial_gap: float | None = None,
+    run_readback: bool = True,
+    recover: bool = True,
+) -> LiveResult:
+    """Act on the proposals. Every guard runs before every action; one failed verification stops
+    the whole run (a circuit breaker: never push on after a doubt). Caller holds the account lock.
+
+    `dm_enabled` is the CEO's separate tap for first DMs (check_live_dm_gate); without it a
+    would_dm proposal is only ever a dry-run column. A TikTok limit or warning on screen stops the
+    run for the rest of the Thai day and builds ONE card (the caller raises it)."""
+    res = LiveResult()
+    r = rng or random.Random()
+    prev_gap: float | None = initial_gap
+    today = now_fn().date().isoformat()
+    why = ledger.stopped_for(account, today)
+    if why:                                               # a limit or warning earlier today: nothing runs
+        res.stopped = f"stopped_for_day: {why}"
+        return res
+
+    def never_click_stop(exc: Exception) -> None:
+        """A driver call refused a control that must never be clicked (Delete, the more-menu). The whole run
+        stops: nothing is retried, nothing else is acted on, and the log says which control."""
+        res.stopped = "never_click_refused"
+        res.log.append(f"never-click refused: {exc}")
+
+    def limit_stop() -> bool:
+        note = driver.limit_notice()
+        if not note:
+            return False
+        day = now_fn().date()
+        ledger.stop_for_day(account, day.isoformat(), note)
+        res.limit_notice = note
+        res.limit_card = daily_card.build_limit_card(account=account, day=day, what=note)
+        res.stopped = "tiktok_limit_notice"
+        return True
+
+    def guard() -> str:
+        try:
+            yield_guard.ensure_human_absent(idle_fn=idle_fn)
+            yield_guard.ensure_clear(state_dir, running_fn=running_fn)
+        except (yield_guard.HumanActiveError, yield_guard.BlockingProcessError) as exc:
+            return type(exc).__name__
+        if driver.page_changed_under_us():
+            return "page_changed_under_us"                # someone else is driving this browser: yield
+        return ""
+
+    def first_dm(p: Proposal) -> bool:
+        """One first DM. Returns False when the whole run must stop."""
+        c = p.decision.comment
+        handle = c.author.strip().lstrip("@")
+        subj = dm_subject(handle)
+        now = now_fn()
+        if ledger.is_settled(account, subj, "dm"):        # ever: one first DM per user for the life of the account
+            res.dm_skipped += 1
+            return True
+        cap = pacing.check_caps(
+            hour_count=ledger.count_since(account, "dm", now - timedelta(hours=1)),
+            day_count=ledger.count_since(account, "dm", now - timedelta(hours=24)),
+            kind="dm", cfg=cfg, now=now, last_action_at=ledger.last_action_at(account, ("dm",)),
+            min_gap_s=cfg.gap_min_s)
+        if not cap.allowed:                               # not recorded: this user may get the DM on a later run
+            res.log.append(f"{handle}: dm not sent now ({cap.reason})")
+            res.dm_skipped += 1
+            return True
+        st = driver.read_dm_state(handle)                 # read the live thread BEFORE anything is typed
+        if st.kind == "thread_exists":
+            ledger.record_skip(account, subj, "dm_thread_exists", author=handle, context=context, kind="dm")
+        elif st.kind == "blocked":
+            ledger.record_skip(account, subj, f"dm_settings_block {st.detail}".strip(), author=handle,
+                               context=context, kind="dm")
+            res.log.append(f"{handle}: DM settings block us (logged, skipped)")
+        elif st.kind != "none_found":                     # unreadable / not_read: cannot prove the thread is empty
+            ledger.record_skip(account, subj, "dm_thread_unreadable", author=handle, context=context,
+                               status=STATUS_UNSURE, kind="dm")
+            res.unsure += 1
+        if st.kind != "none_found":
+            res.dm_skipped += 1
+            return True
+        if not ledger.begin(account, subj, "dm", text=json.dumps(p.dm_parts, ensure_ascii=False), author=handle,
+                            context=context):
+            res.dm_skipped += 1
+            return True
+        sleep(pacing.typing_pause_sec(sum(len(x) for x in p.dm_parts), rng=r))
+        try:
+            driver.send_dm(handle, p.dm_parts)
+        except DmRefused as exc:                          # the driver's own deep read: nothing was sent
+            ledger.mark(account, subj, "dm", STATUS_SKIPPED, f"{exc.kind} {exc.detail}".strip()[:200])
+            res.dm_skipped += 1
+            return True
+        except NeverClick as exc:                         # a control that must never be clicked: stop everything
+            ledger.mark(account, subj, "dm", STATUS_UNSURE, "never_click_refused")
+            res.unsure += 1
+            never_click_stop(exc)
+            return False
+        except Exception as exc:                          # we cannot tell whether it went out: never retry blind
+            ledger.mark(account, subj, "dm", STATUS_UNSURE, f"send_failed:{type(exc).__name__}")
+            res.unsure += 1
+            res.stopped = "verify_failed"
+            res.log.append(f"{handle}: dm {type(exc).__name__}")
+            return False
+        try:
+            prove(lambda: all(driver.dm_sent_visible(handle, part) is True for part in p.dm_parts),
+                  what=f"first DM to {handle}", sleep=sleep)
+        except Exception as exc:
+            ledger.mark(account, subj, "dm", STATUS_UNSURE, failure_note(exc))
+            res.unsure += 1
+            if isinstance(exc, NeverClick):
+                never_click_stop(exc)
+            else:
+                res.stopped = "verify_failed"
+            res.log.append(f"{handle}: dm {type(exc).__name__}")
+            return False
+        ledger.mark(account, subj, "dm", STATUS_SENT, "verified")
+        res.dm_sent += 1
+        return not limit_stop()
+
+    # 1. a crashed run left rows at "sending": ask the LIVE page, never re-send blindly
+    if recover:
+        try:
+            rec = ledger.recover(account, lambda row: recheck_after_crash(driver, row))
+        except NeverClick as exc:
+            never_click_stop(exc)
+            return res
+        if any(rec.values()):
+            res.log.append(f"recovered {rec}")
+    if limit_stop():
+        return res
+    acted = 0
+    for p in props:
+        c = p.decision.comment
+        if p.category == "skipped" or not p.reply:
+            if p.category == "skipped":
+                ledger.record_skip(account, c.comment_id, p.decision.reason, author=c.author, context=context,
+                                   status=STATUS_UNSURE if p.decision.unsure else "skipped")
+                res.skipped += 1
+                res.unsure += 1 if p.decision.unsure else 0
+            continue
+        if max_actions is not None and acted >= max_actions:
+            res.stopped = "max_actions"
+            break
+        stop = guard()
+        if stop:
+            res.stopped = stop
+            break
+        now = now_fn()
+        hour_n = ledger.count_since(account, "reply", now - timedelta(hours=1))
+        day_n = ledger.count_since(account, "reply", now - timedelta(hours=24))
+        dec = pacing.check_caps(hour_count=hour_n, day_count=day_n, kind="reply", cfg=cfg, now=now)
+        if not dec.allowed:
+            res.stopped = dec.reason
+            break
+        # 2. live recheck: has anyone (hand or bot, any host) already answered under this comment?
+        try:
+            thread = driver.read_thread(c.comment_id, c.parent_id)
+        except NeverClick as exc:
+            never_click_stop(exc)
+            break
+        if thread is None or (not thread.replies_loaded and thread.reply_count > 0):
+            ledger.record_skip(account, c.comment_id, "thread_unreadable", author=c.author, context=context,
+                               status=STATUS_UNSURE)
+            res.unsure += 1
+            continue
+        if thread.creator_replied:
+            ledger.record_skip(account, c.comment_id, "already_answered_live", author=c.author, context=context)
+            res.skipped += 1
+            continue
+        live_texts = [x.text for x in thread.replies if x.is_ours]
+        try:
+            assert_reply_unique(ledger, account, p.reply, extra_recent=live_texts)
+        except DuplicateTextError:
+            ledger.record_skip(account, c.comment_id, "duplicate_text", author=c.author, context=context,
+                               status=STATUS_UNSURE)
+            res.unsure += 1
+            continue
+        # 3. write-ahead: "sending" is committed BEFORE the click
+        if not ledger.begin(account, c.comment_id, "reply", text=p.reply, author=c.author, context=context):
+            res.skipped += 1
+            continue
+        sleep(pacing.typing_pause_sec(len(p.reply), rng=r))
+        accepted = False                                 # TikTok's own answer said it took the reply
+        try:
+            driver.post_reply(c.comment_id, p.reply)
+            # CTO live15: status_code 0 plus the comment id the answer returned IS the send. TikTok accepted it
+            # and the page may take minutes (or a moderation pass) to show it, so the sight proof must not hold
+            # the run: it is a separate, slower read-back at the end of the run (readback_sweep).
+            pub = submit_publish(driver)
+            accepted = pub is not None and pub.get("ok_status") is True
+            if accepted:
+                rid = str(call_optional(driver, "publish_comment_id") or "")
+                res.log.append(f"{c.comment_id}: tiktok accepted it (status_code 0, comment id "
+                               f"{rid or 'none'})")
+            else:
+                # No readable acceptance: fall back to the sight proof, which may still stop the run (fail closed).
+                rid = str(call_optional(driver, "publish_comment_id") or "")
+                what = f"reply under {c.comment_id}" + (f" (publish answer's comment id {rid})" if rid else "")
+
+                def proved() -> bool:
+                    if rid:
+                        seen = call_optional(driver, "reply_id_in_thread", c.parent_id or c.comment_id, rid)
+                        if seen is True:
+                            return True
+                        if seen is False:      # the thread WAS read and the reply is not in it
+                            return False
+                    return _our_reply_visible(driver, c.comment_id, p.reply, c.parent_id)
+
+                prove(proved, what=what, sleep=sleep)
+        except Exception as exc:                         # any doubt: stay at 'sending'->unsure, stop the run
+            why = failure_note(exc)                      # the class AND what the step said, not just "TimeoutError"
+            wire = submit_evidence(driver)               # ...and the submit's own evidence, on EVERY path
+            if wire:
+                why = f"{why} [{wire}]"
+            ledger.mark(account, c.comment_id, "reply", STATUS_UNSURE, why)
+            res.unsure += 1
+            res.publish.append(_publish_row(driver, c))
+            if isinstance(exc, NeverClick):
+                never_click_stop(exc)
+            else:
+                res.stopped = "verify_failed"
+            res.log.append(f"{c.comment_id}: {why}")
+            break
+        rid_sent = str(call_optional(driver, "publish_comment_id") or "") if accepted else ""
+        ledger.mark(account, c.comment_id, "reply", STATUS_SENT,
+                    _sent_note(driver, c.comment_id,
+                               readback="" if not accepted else ("pending" if rid_sent else "uncheckable")))
+        res.publish.append(_publish_row(driver, c))
+        res.replied += 1
+        acted += 1
+        if limit_stop():
+            break
+        # 4. like: only when the heart is KNOWN to be off (a second click would un-like)
+        if p.like == "yes":
+            state = driver.is_liked(c.comment_id)
+            like_ok = pacing.check_caps(
+                hour_count=ledger.count_since(account, "like", now_fn() - timedelta(hours=1)),
+                day_count=ledger.count_since(account, "like", now_fn() - timedelta(hours=24)),
+                kind="like", cfg=cfg, now=now_fn()).allowed
+            if state is False and like_ok and ledger.begin(account, c.comment_id, "like", author=c.author,
+                                                           context=context):
+                try:
+                    driver.click_like(c.comment_id)
+                    prove(lambda: driver.is_liked(c.comment_id) is True, what=f"like on {c.comment_id}", sleep=sleep)
+                    ledger.mark(account, c.comment_id, "like", STATUS_SENT, "verified")
+                    res.liked += 1
+                except Exception as exc:
+                    ledger.mark(account, c.comment_id, "like", STATUS_UNSURE, failure_note(exc))
+                    res.unsure += 1
+                    if isinstance(exc, NeverClick):
+                        never_click_stop(exc)
+                    else:
+                        res.stopped = "verify_failed"
+                    break
+                if limit_stop():
+                    break
+            elif state is None:
+                res.log.append(f"{c.comment_id}: like skipped, heart state unreadable")
+        # 5. first DM: only with the CEO's separate tap, only to a user we just answered, only if proven empty
+        if dm_enabled and p.would_dm and p.dm_parts:
+            prev_gap = pacing.inter_action_gap_sec(cfg, prev_gap_sec=prev_gap, rng=r)
+            sleep(prev_gap)
+            stop = guard()
+            if stop:
+                res.stopped = stop
+                break
+            if not first_dm(p):
+                break
+            acted += 1
+        prev_gap = pacing.inter_action_gap_sec(cfg, prev_gap_sec=prev_gap, rng=r)
+        sleep(prev_gap)
+
+    # 6. THE SLOW READ-BACK (CTO live15). Every reply this run sent on TikTok's own word — and any earlier one
+    # whose visibility was never confirmed — is looked for ONCE now, slowly, and the row is annotated with what
+    # the page showed. It never stops the run, never re-posts, and never turns a send into a failure: from here on
+    # the run simply has no more actions to take. Capped, and every failure inside it is a note in the log.
+    res.last_gap = prev_gap
+    if run_readback and (not res.stopped or res.stopped == "max_actions"):
+        try:
+            readback_sweep(driver, ledger, account, res, limit=READBACK_PER_RUN, pause_s=READBACK_PAUSE_S,
+                           sleep=sleep)
+        except Exception as exc:                          # a read-back that fails is not a reason to lose the run
+            res.log.append(f"readback: not run ({type(exc).__name__}: {str(exc)[:120]})")
+    return res
+
+
+def _merge_live_result(agg: LiveResult, part: LiveResult) -> None:
+    """Fold one clip's LiveResult into the run-wide LiveResult."""
+    agg.replied += part.replied
+    agg.liked += part.liked
+    agg.skipped += part.skipped
+    agg.unsure += part.unsure
+    agg.dm_sent += part.dm_sent
+    agg.dm_skipped += part.dm_skipped
+    agg.log.extend(part.log)
+    agg.publish.extend(part.publish)
+    agg.readback.extend(part.readback)
+    if part.limit_notice:
+        agg.limit_notice = part.limit_notice
+    if part.limit_card is not None:
+        agg.limit_card = part.limit_card
+    if part.last_gap is not None:
+        agg.last_gap = part.last_gap
+
+
+def run_live_clips(
+    clip_runs: list[tuple[str, list[Proposal]]],
+    driver: Driver,
+    ledger: Ledger,
+    *,
+    account: str = ACCOUNT,
+    cfg: pacing.PaceConfig = pacing.PaceConfig(),
+    state_dir: Path | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(TH_TZ),
+    rng: random.Random | None = None,
+    idle_fn: Callable[[], float] = yield_guard.idle_seconds,
+    running_fn: Callable[[], set[str]] = yield_guard.running_process_names,
+    max_actions: int | None = None,
+    dm_enabled: bool = False,
+    on_clip: Callable[[int, str], None] | None = None,
+) -> LiveResult:
+    """Run live reply/like/DM across multiple clips in order, sharing one `--limit` (`max_actions`),
+    one inter-action gap sequence, one account ledger (caps + comment-id keys), and one final
+    `readback_sweep` at the end of the run (CTO iter 8, 2026-12-17)."""
+    agg = LiveResult()
+    remaining = max_actions
+    prev_gap: float | None = None
+    for idx, (clip_ctx, clip_props) in enumerate(clip_runs):
+        if remaining is not None and remaining <= 0:
+            agg.stopped = "max_actions"
+            break
+        if on_clip is not None:
+            on_clip(idx, clip_ctx)
+        part = run_live(
+            clip_props, driver, ledger, account=account, context=clip_ctx, cfg=cfg,
+            state_dir=state_dir, sleep=sleep, now_fn=now_fn, rng=rng, idle_fn=idle_fn,
+            running_fn=running_fn, max_actions=remaining, dm_enabled=dm_enabled,
+            initial_gap=prev_gap, run_readback=False, recover=(idx == 0),
+        )
+        _merge_live_result(agg, part)
+        if part.last_gap is not None:
+            prev_gap = part.last_gap
+        if remaining is not None:
+            remaining -= (part.replied + part.dm_sent)
+        if part.stopped:
+            agg.stopped = part.stopped
+            break
+    if not agg.stopped or agg.stopped == "max_actions":
+        try:
+            readback_sweep(driver, ledger, account, agg, limit=READBACK_PER_RUN, pause_s=READBACK_PAUSE_S,
+                           sleep=sleep)
+        except Exception as exc:
+            agg.log.append(f"readback: not run ({type(exc).__name__}: {str(exc)[:120]})")
+    return agg
+
+
+def _sent_note(driver: Driver, comment_id: str, readback: str = "") -> str:
+    """What a sent reply leaves in the ledger beyond "verified": which submit mechanism the page answered, how
+    many publish POSTs left the page, and TikTok's own answer (HTTP status, status_code, status_msg, and the id
+    it returned). CTO iter 5 asked for the submit to be proved on the wire; this is that proof, kept where the
+    next run and the crash recovery read it. A driver that kept nothing says only "verified".
+
+    `readback` is the visibility state when the send is believed on the ANSWER alone (CTO live15: status_code 0
+    and a returned comment id is the send): "pending" until the slow read-back has looked for the reply and
+    "uncheckable" when the answer carried no id to look for."""
+    wire = submit_evidence(driver)
+    base = f"verified; {wire}" if wire else "verified"
+    return f"{base}; readback={readback}" if readback else base
+
+
+READBACK_MARK = "readback="
+READBACK_PENDING = "readback=pending"
+
+
+def readback_targets(ledger: Ledger, account: str, limit: int) -> list[dict]:
+    """Sent replies whose visibility has not been confirmed: the slow read-back's queue, oldest first.
+
+    CTO live15: the answer (status_code 0 + a returned comment id) is the send, but the page took longer than the
+    run to show the reply — so looking for it must NOT hold the run, and must not be forgotten either. A sent row
+    is only queued while its note still says `readback=pending`; a row the run itself saw, or one already looked
+    for, is never queued again. Never raises."""
+    try:
+        rows = ledger.rows_by_status(account, STATUS_SENT)
+    except Exception:
+        return []
+    return [r for r in rows if READBACK_PENDING in (r.get("reason") or "")][:limit]
+
+
+def readback_note(row: dict, state: str, detail: str = "") -> str:
+    """The row's reason with its read-back state replaced. Keeps the whole submit record: the read-back only ever
+    ANNOTATES a sent row, it never rewrites what the wire said."""
+    reason = (row.get("reason") or "").replace(READBACK_PENDING, f"readback={state}")
+    if READBACK_MARK not in reason:
+        reason = f"{reason}; readback={state}".strip("; ")
+    return f"{reason} {detail}".strip()[:700]
+
+
+def readback_reply(driver: Driver, ledger: Ledger, reply_id: str, text: str, comment_id: str,
+                   parent_id: str = "") -> str:
+    """Look for one sent reply in the page's own replies and say what was found: "visible", "not_visible" or
+    "unreadable". Read-only: it opens the comment's thread and reads the page's own answer. By the id the publish
+    returned when there is one, otherwise by our text (the same fallback the verify uses)."""
+    if reply_id:
+        seen = call_optional(driver, "reply_id_in_thread", parent_id or comment_id, reply_id)
+        if seen is True:
+            return "visible"
+        if seen is False:
+            return "not_visible"
+        return "unreadable"
+    try:
+        visible = _our_reply_visible(driver, comment_id, text, parent_id)
+    except Exception:
+        return "unreadable"
+    return "visible" if visible else "not_visible"
+
+
+def readback_sweep(driver: Driver, ledger: Ledger, account: str, res: "LiveResult", *, limit: int = 3,
+                   pause_s: float = 0.0, sleep: Callable[[float], None] = time.sleep) -> None:
+    """The slow read-back, run at the END of a live run: for each sent reply whose visibility is still pending,
+    look for it once and record what was found. It NEVER stops the run and NEVER re-posts — a reply the page has
+    not shown yet is a note in the ledger, not a failure (CTO live15: answering every read-back failure had cost
+    the run its next comment). Read-only, capped, and every failure here is swallowed into the note."""
+    for row in readback_targets(ledger, account, limit):
+        if pause_s:
+            sleep(pause_s)
+        cid = row.get("subject") or ""
+        rid = _id_from_note(row.get("reason") or "")
+        try:
+            state = readback_reply(driver, ledger, rid, row.get("text") or "", cid)
+        except Exception as exc:                                  # a read that threw is still "not read"
+            state, exc_note = "unreadable", f"({type(exc).__name__})"
+        else:
+            exc_note = ""
+        detail = f"[{'by id' if rid else 'by text'}{(' ' + exc_note) if exc_note else ''}]"
+        if state != "unreadable":                                 # only a real look annotates the row
+            ledger.mark(account, cid, row.get("kind") or "reply", STATUS_SENT, readback_note(row, state, detail))
+        entry = {"comment_id": cid, "reply_id": rid, "state": state, "detail": detail.strip("[]")}
+        res.readback.append(entry)
+        res.log.append(f"readback {cid}: {state} {detail}".strip())
+
+
+def _publish_row(driver: Driver, c: "Comment") -> dict:
+    """The evidence row for the run json: which comment, which submit mechanism, and the publish record (or
+    None when the page never answered). CTO iter 6: recorded on EVERY path, the unsure one included."""
+    sub = getattr(driver, "last_submit", None) or {}
+    if not isinstance(sub, dict):
+        sub = {}
+    return {"comment_id": c.comment_id, "author": c.author, "parent_id": c.parent_id,
+            "mechanism": sub.get("mechanism", ""), "publish_posts": sub.get("attempts"),
+            "attempt_paths": sub.get("attempt_paths") or [], "publish": submit_publish(driver),
+            "composer_after": str(sub.get("composer_after") or "")[:120]}
+
+
+def _our_reply_visible(driver: Driver, comment_id: str, text: str, parent_id: str = "") -> bool:
+    th = driver.read_thread(comment_id, parent_id)
+    if th is None:
+        return False
+    norm = normalize_th(text)
+    return any(x.is_ours and normalize_th(x.text) == norm for x in th.replies)
+
+
+def check_live_dm_gate(state_dir: Path, env: dict | None = None) -> str | None:
+    """First DMs by script reverse the CEO's earlier "chat through the API only", so they have a
+    gate of their own on top of check_live_gate: --live-dm, env BL_COMMENT_REPLY_DM_LIVE=1 and a
+    file <state>/LIVE_DM_APPROVED holding the id of HIS separate tap (Q-...). Refusal text or None."""
+    env = os.environ if env is None else env
+    if env.get("BL_COMMENT_REPLY_DM_LIVE") != "1":
+        return "BL_COMMENT_REPLY_DM_LIVE=1 is not set"
+    f = Path(state_dir) / "LIVE_DM_APPROVED"
+    try:
+        qid = f.read_text(encoding="utf-8").strip()
+    except OSError:
+        return f"{f} is missing (it holds the id of the CEO's own tap on the first-DM card)"
+    if not re.fullmatch(r"Q-[A-Za-z0-9-]{6,}", qid):
+        return f"{f} must hold a Q-... approval id"
+    return None
+
+
+def check_live_gate(state_dir: Path, env: dict | None = None) -> str | None:
+    """Live mode needs three keys: --live, env BL_COMMENT_REPLY_LIVE=1, and a file
+    <state>/LIVE_APPROVED holding the CEO's approval id (Q-...). Returns the refusal, or None."""
+    env = os.environ if env is None else env
+    if env.get("BL_COMMENT_REPLY_LIVE") != "1":
+        return "BL_COMMENT_REPLY_LIVE=1 is not set"
+    f = Path(state_dir) / "LIVE_APPROVED"
+    try:
+        qid = f.read_text(encoding="utf-8").strip()
+    except OSError:
+        return f"{f} is missing (it holds the CEO's approval id after the dry-run card)"
+    if not re.fullmatch(r"Q-[A-Za-z0-9-]{6,}", qid):
+        return f"{f} must hold a Q-... approval id"
+    return None
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 10. Browser Home driver (Playwright over CDP)
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# Selectors are built from the real Studio DOM skeleton the CTO captured read-only on 2026-12-15 (the page
+# is a TUX build: every node carries a data-tt hook, and a row has NO comment id in the DOM) and, since
+# 2026-12-16, from a live probe of the reply act on contabo:9282 (task-b6a79000: the READ side from the
+# skeleton, the ACT side — trigger, composer, send — from the probe). Each key is a TUPLE, newest first:
+# pick() takes the first selector that matches anything, so the old guesses survive only as fallbacks. The
+# comment DATA does not come from the DOM at all: it comes from the page's own response to
+# GET /tiktokstudio/api/web/commentsV2 (see StudioDriver). The DOM is used to find a row, a control, and to
+# prove the selectors are alive.
+_CELL = 'div[data-tt="components_CommentCell_FlexColumn"]'
+_MSG = 'div[data-tt="components_MessageCell_FlexRow"]'
+# the per-video page's comment row: the list cell that directly holds the comment's own detail block
+_VROW = 'div[data-tt="components_CommentListCells_Container"]:has(> div[data-tt="components_CommentDetail_FlexRow"])'
+SEL: dict[str, tuple[str, ...]] = {
+    # a comment row: the CommentCell that directly holds the MessageCell (the empty nested CommentCells are not rows)
+    "row": (f'{_CELL}:has(> div[data-tt="components_MessageCell_FlexColumn"])',
+            _VROW,                                            # the per-video page (old design), see "THE TWO SURFACES"
+            "[data-e2e='comment-item']", "[class*='CommentItem']", "[class*='comment-item']"),
+    # the row's OWN message column; an expanded reply thread is a sibling of it, so a "Reply" or a heart found
+    # inside this scope can never belong to a reply underneath
+    "row_own": (':scope > div[data-tt="components_MessageCell_FlexColumn"]',
+                ':scope > div[data-tt="components_CommentDetail_FlexRow"]'),
+    "row_author": ('a[data-tt="components_MessageCell_a"][href^="/@"]',
+                   "[data-e2e='comment-username']", "[class*='UserName']", "[class*='username']"),
+    "row_profile_link": ('a[data-tt="components_AnchorAvatar_a"][href^="/@"]', "a[href*='/@']"),
+    # the per-video page shows the name as plain text inside a button, NOT as a link: the row's first one is its author
+    "row_name": ('[data-tt="components_NameWithIcon_TUXText"]',),
+    "row_text": ('span[data-tt="components_MessageCell_TruncateText"] > span[data-tt="components_TUXTextWithMention_TUXText"]',
+                 'span[data-tt="components_TUXTextWithMention_TUXText"]',
+                 "[data-e2e='comment-text']", "[class*='CommentText']", "[class*='comment-text']"),
+    # the heart: the button that is a DIRECT child of the actions row (the more-menu button sits under an Absolute div)
+    "row_like": (f'{_MSG} > button[data-tt="components_MessageCell_Clickable"]',
+                 "[data-e2e='comment-like']", "[aria-label*='like' i]", "[aria-label*='ถูกใจ']"),
+    # the Reply / Delete containers share one class: they are told apart by their TEXT, never by position
+    "row_action": ('div[data-tt="components_MessageCell_Container"]',
+                   '[data-tt="components_CommentActions_TUXTextButton"]'),
+    # the "..." menu beside the clip cover. Never clicked.
+    "row_more": ('div[data-tt="components_MessageCell_Absolute"] > button[data-tt="components_MessageCell_Clickable"]',),
+    "expand_replies": ("button:has-text('View replies')", "button:has-text('ดูการตอบกลับ')", "[data-e2e='view-more-replies']"),
+    # --- the REPLY act: REPROVED ON THE LIVE PAGE 2026-12-16 (task-b6a79000, contabo:9282, own tab) -------------
+    # The row's own message column holds three `components_MessageCell_Container` cells, all cursor:pointer:
+    # the author, Reply and Delete. They are told apart by their TEXT, never by position (Delete is a veto).
+    # Clicking Reply opens an INLINE editor inside that same row; clicking it AGAIN closes it — a TOGGLE. Two
+    # clicks in a row therefore leave the page looking untouched, which is exactly what the earlier probe
+    # mistook for "clicking Reply changes nothing". So: never click Reply when the editor is already open.
+    "reply_trigger": ('div[data-tt="components_MessageCell_Container"]:text-is("Reply")',
+                      'div[data-tt="components_MessageCell_Container"]:text-is("ตอบกลับ")',
+                      'div[data-tt="components_MessageCell_Container"]:has(> span[data-tt="components_MessageCell_TUXText"])'
+                      ':has-text("Reply")',
+                      # the per-video page: a TUX text button in the row's actions line (its label is the same word)
+                      '[data-tt="components_CommentActions_TUXTextButton"]:text-is("Reply")',
+                      '[data-tt="components_CommentActions_TUXTextButton"]:text-is("ตอบกลับ")'),
+    # the editor wrapper the page mounts into the row, one per open thread
+    "editor": ('[data-tt="components_CommentInputEditor_FlexRow"]',
+               '[data-tt="components_CommentInputEditor_Container"]'),
+    # The composer is a PLAIN TEXTAREA with placeholder "Reply to comment", inside that wrapper. It is NOT a
+    # contenteditable: while the editor is open the page holds exactly ONE textarea (a closed one holds none),
+    # and the only other input is the SearchBar. The old guesses stay as the last fallbacks, not the first.
+    "composer": ('textarea[placeholder="Reply to comment"]',
+                 'textarea[placeholder="ตอบกลับความคิดเห็น"]',
+                 '[data-tt="components_CommentInputEditor_FlexRow"] textarea',
+                 '[data-tt="components_CommentInputEditor_Container"] textarea',
+                 "textarea", "[contenteditable='true']"),
+    # THE SEND CONTROL ONLY EXISTS ONCE THE COMPOSER HAS TEXT. With an empty box the editor holds two icon
+    # buttons (emoji, mention) and nothing else; typing adds a third, `components_CommentInputEditor_TUXButton`
+    # (TUXButton--primary). It carries NO text and NO aria-label, so every text-based guess (Send / Post / ส่ง /
+    # โพสต์) matches nothing — which is what timed the first live attempt out with a bare TimeoutError. The
+    # text-based candidates stay only as fallbacks for an older build; a bare "any button" is never one of them.
+    "send_btn": ('button[data-tt="components_CommentInputEditor_TUXButton"]',
+                 '[data-tt="components_CommentInputEditor_FlexRow"] button.TUXButton--primary',
+                 "button:has-text('Send')", "button:has-text('Post')", "button:has-text('ส่ง')", "button:has-text('โพสต์')"),
+    # --- first DM (all UNVERIFIED; the dry run only reads dm_conv_row) ---
+    "dm_conv_row": ("[data-e2e='chat-list-item']", "[class*='ConversationItem']", "[class*='conversation-item']"),
+    "profile_message_btn": ("[data-e2e='message-button']", "button:has-text('Message')", "button:has-text('ข้อความ')"),
+    "dm_bubble": ("[data-e2e='chat-item']", "[class*='ChatItem']", "[class*='message-item']"),
+    "dm_bubble_ours": ("[data-e2e='chat-item'][class*='self']", "[class*='ChatItem'][class*='Self']",
+                       "[class*='message-item'][class*='self']"),
+    "dm_composer": ("[data-e2e='chat-input'] [contenteditable='true']", "[contenteditable='true']"),
+    "dm_send": ("[data-e2e='chat-send']", "button[aria-label*='send' i]", "button:has-text('ส่ง')"),
+    "dm_closed_notice": ("[class*='cannot-send']", "[class*='CannotSend']", "[data-e2e='chat-disabled']"),
+    "notice": ("[role='alert']", "[role='dialog']", "[class*='toast' i]", "[class*='Toast']"),
+    # --- clip picker on /tiktokstudio/comment (CTO iter 8, 2026-12-17) ---
+    "clip_picker": (
+        '[data-tt="components_VideoFilter_Trigger"]',
+        '[data-tt*="VideoFilter"] [role="combobox"]',
+        '[data-tt*="PostFilter"] [role="combobox"]',
+        '[data-tt*="ClipPicker"] [role="combobox"]',
+        '[data-e2e="comment-video-filter"]',
+        '[role="combobox"][aria-label*="video" i]',
+        '[role="combobox"][aria-label*="clip" i]',
+    ),
+    "clip_option": (
+        '[data-tt="components_ClipPicker_Option"]',
+        '[data-tt*="VideoFilter"] [role="option"]',
+        '[data-tt*="PostFilter"] [role="option"]',
+        '[data-tt*="ClipPicker"] [role="option"]',
+        '[data-e2e="comment-video-option"]',
+        '[role="listbox"] [role="option"]',
+    ),
+}
+MESSAGES_URL = "https://www.tiktok.com/messages"
+PROFILE_URL = "https://www.tiktok.com/@{handle}"
+# The page loads comments with a SIGNED request (X-Bogus, _signature). We never make that request and never
+# touch its signature: we only LISTEN to the page's own responses, and make the page ask for the next 20 by
+# scrolling the last comment into view, as a person does.
+COMMENTS_API_PREFIX = "/tiktokstudio/api/web/comment"       # commentsV2, and any sibling the page itself calls
+REPLY_LIST_API_PREFIX = "/api/comment/list/reply"           # consumer reply-list endpoint fired by "View N replies"
+DEFAULT_MAX_PAGES = 12                                       # 20 comments a page
+DEFAULT_MAX_CLIPS = 10                                       # walk at most this many clips when no clip is named
+DEFAULT_MAX_AGE_DAYS = 14                                    # skip clips older than this when walking clips
+_ALL_CLIPS_OPTION_RE = re.compile(
+    r"^\s*(?:all(?:\s+(?:videos?|posts?|clips?|comments?))?|ทั้งหมด|วิดีโอทั้งหมด|โพสต์ทั้งหมด)\s*$", re.I)
+_CLIP_OPTIONS_JS = """(els) => els.map(e => ({
+  item_id: e.getAttribute('data-item-id') || e.getAttribute('data-video-id') || e.getAttribute('data-id') || '',
+  title: (e.innerText || e.textContent || '').trim(),
+  posted: e.getAttribute('data-create-time') || e.getAttribute('data-posted') || e.getAttribute('data-time') || '',
+}))"""
+_LIMIT_MARKERS = ("too fast", "too many", "too frequent", "temporarily", "restricted", "try again later",
+                  "unusual activity", "violat", "community guidelines", "warning", "action blocked",
+                  "เร็วเกินไป", "บ่อยเกินไป", "ชั่วคราว", "ถูกจำกัด", "ลองอีกครั้งในภายหลัง", "คำเตือน", "ละเมิด",
+                  "แนวทางชุมชน", "ขออภัย")
+_DM_OPEN_OK_RE = re.compile(r"^\s*(message|messages|ข้อความ|ส่งข้อความ)\s*$", re.I)
+_VERIFICATION_MARKERS = ("verify to continue", "captcha", "ยืนยันตัวตน", "security check", "slide to verify",
+                         "เลื่อนเพื่อยืนยัน", "unusual activity", "confirm it's you", "drag the slider")
+_EXPAND_OK_RE = re.compile(r"^\s*(view|show|see|ดู|แสดง)", re.I)
+_EXPAND_REPLIES_RE = re.compile(r"^\s*(view|show|see|ดู|แสดง)\b.*(repl|ตอบกลับ|การตอบ)", re.I)
+_REPLY_LABEL_RE = re.compile(r"^\s*(reply|ตอบกลับ)\s*$", re.I)
+_NAV_CLICK_FORBIDDEN = re.compile(r"reply|like|send|post|delete|pin|hide|ตอบกลับ|ถูกใจ|ส่ง|โพสต์|ลบ|ปักหมุด|ซ่อน", re.I)
+# DELETE IS AN ABSOLUTE NEVER-CLICK (CTO iter 1, 2026-12-15). No mode, flag or gate opens it. It is checked in
+# StudioDriver._click, the only place the driver clicks, on every purpose; and run_live stops the whole run if
+# any driver call raises NeverClick. The Driver protocol has no delete method, and a test keeps it so.
+_DELETE_RE = re.compile(r"delete|remove|ลบ", re.I)
+# The reply act waits for the page to render the editor after the Reply click, and for the send control to
+# appear after the text lands in the composer (it does not exist before that: see SEL["send_btn"]). Both are
+# scaled by the driver's `pace` in _until, so tests run them quickly.
+REPLY_OPEN_TIMEOUT_MS = 5000          # per Reply click; the act clicks at most twice (CTO iter 3)
+SEND_APPEAR_TIMEOUT_MS = 8000
+# --- THE TWO SURFACES (CTO iter 4, 2026-12-16) -------------------------------------------------------------
+# Studio draws comments in two builds, and the Reply act exists on both:
+#   "account": /tiktokstudio/comment, the NEW design (MessageCell_*). Reply is a div cell that TOGGLES one inline
+#              editor; the page keeps ONE open editor at a time.
+#   "video":   /tiktokstudio/comment/<item_id>, the OLD design (CommentListCells_* / CommentDetail_* /
+#              CommentActions_*). Reply is a TUX text button in the row's actions line; the editor is
+#              components_CommentInputEditor_Container, in the same row; its send control is the same
+#              components_CommentInputEditor_TUXButton. The page ALSO holds a post-level comment box
+#              (components_PostInfo_CommentInput): that one is a comment on the clip, not a reply, and is never used.
+# The CTO's own tab ignored every Reply click on "account" (iter 4). Why is not known, so the act tries the
+# surfaces in turn and the mechanisms in turn, looks BEFORE every step (Reply toggles), and writes down what each
+# step did (StudioDriver.reply_trace) so the next failure names its cause.
+REPLY_SURFACES = ("auto", "account", "video")
+REPLY_MECHANISMS = ("click", "dispatch", "reload_click", "reload_dispatch")
+REPLY_WAIT_MS = {"click": 5000, "dispatch": 3000, "reload_click": 5000, "reload_dispatch": 3000}
+REPLY_CLICK_TIMEOUT_MS = 8000          # a real click that cannot land (an overlay, a hidden cell) must not eat 30 s
+VIDEO_COMMENT_URL = "https://www.tiktok.com/tiktokstudio/comment/{item_id}"
+VIDEO_ROWS_TIMEOUT_MS = 9000
+_ITEM_ID_RE = re.compile(r"\d{1,25}")        # digits only: it goes into a URL path, so nothing else may
+PROBE_TEXT = "probe only, not sent"          # typed by --probe-reply --live, emptied at once, never sent
+FIND_ROW_SCROLL_STEPS = 14             # how far post_reply scrolls the list to bring an unrendered row into the DOM
+
+# --- THE SUBMIT: why the send click posted nothing (CTO iter 5, 2026-12-17) ---------------------------------
+# The DOM proof said "the box is empty, so it went" while TikTok had posted NOTHING. The page's OWN bundle
+# names the call: module creator-center-web/NewAccountComment.<hash>.js holds
+#     api_comment_publish(e) -> genBaseURL("/api/comment/publish/") , method POST
+# with body {aweme_id, text, reply_id, ...}; "/api/comment/publish/" is also one of the five paths the ZTI
+# ticket guard signs (consumerPathList). So a submit is now believed only when that request LEAVES THE PAGE.
+# The driver still never makes it and never signs anything: it listens to the page's own request and response.
+#
+# And the click itself is not one thing. Probed live 2026-12-16/17 on contabo:9282 in a worker's own tab: the
+# page's composer is a PLAIN textarea (one textarea while an editor is open, none at rest), its React state DOES
+# take `keyboard.insert_text` (the send button only renders while `text !== ""` and it rendered), and its send
+# control is enabled (disabled=false, aria-disabled="false", primary pink) with nothing over it. The page also
+# posts on ENTER: the composer's own onKeyDown is
+#     case ENTER: e.preventDefault(); ("" !== i.text && x?.())     // x = the same submit the send button calls
+# So the act tries the mechanisms in turn and stops at the first one the page answers on the wire.
+PUBLISH_PATH = "/api/comment/publish"
+READBACK_PER_RUN = 3                   # how many sent-but-unseen replies one run looks for at the end
+READBACK_PAUSE_S = 2.0                 # ...pausing this long between those looks (a read, not an action)
+SUBMIT_MECHANISMS = ("dispatch", "click", "enter")   # page's own handler, real mouse click, the composer's Enter
+SUBMIT_WAIT_MS = 6000                  # how long one mechanism waits for the publish request before the next
+# The composer's React state is what the send handler reads (`f(e)=getInputStatus(e); M({text:o.text,...})`).
+# If the DOM holds our text but the state does not, the submit goes out EMPTY and TikTok answers nothing.
+_SET_VALUE_JS = """(e, v) => {
+  const d = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
+         || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  if (d && d.set) { d.set.call(e, v); } else { e.value = v; }
+  e.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: v}));
+}"""
+_READ_VALUE_JS = """(e) => {
+  for (const k of Object.keys(e)) if (k.indexOf('__reactProps') === 0) {
+    const p = e[k];
+    if (p && 'value' in p) return p.value;
+  }
+  for (const k of Object.keys(e)) if (k.indexOf('__reactFiber') === 0) {
+    let f = e[k];
+    for (let i = 0; f && i < 4; i++, f = f.return) {
+      const p = (f.memoizedProps || {});
+      if ('value' in p) return p.value;
+    }
+  }
+  return null;
+}"""
+# What the send control is, as ONE round trip: for the ledger note, the failure message and --probe-send-check.
+_SEND_STATE_JS = """(e) => {
+  const r = e.getBoundingClientRect();
+  const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  const d = (n) => n ? n.tagName.toLowerCase() + (n.getAttribute('data-tt') ? '[' + n.getAttribute('data-tt') + ']' : '') : null;
+  return {tag: e.tagName.toLowerCase(), data_tt: e.getAttribute('data-tt'), type: e.getAttribute('type'),
+          disabled: e.disabled === true, aria_disabled: e.getAttribute('aria-disabled'),
+          rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+          top_at_centre: d(top), click_reaches_it: !!top && (top === e || e.contains(top)),
+          cursor: getComputedStyle(e).cursor, opacity: getComputedStyle(e).opacity};
+}"""
+
+
+class NeverClick(RuntimeError):
+    """A control that must never be clicked (Delete, the more-menu). Not a retryable error: the run stops."""
+
+
+class StepFailed(RuntimeError):
+    """ONE STEP of a live action did not happen: the Reply click opened no editor, the composer never took the
+    text, the send control never appeared, or a click itself ran out of time. The message names the step and the
+    selectors it tried. A bare Playwright TimeoutError said none of that: on 2026-12-16 the first live reply
+    stopped at `verify_failed TimeoutError` and nothing on the row said which of the three steps was missing
+    (CTO iter 2). Not retryable: the run stops, and the ledger row stays unsure."""
+
+
+class SelectorsStale(RuntimeError):
+    """The page is signed in but the selectors read nothing, or the response capture saw nothing.
+    Never a silent empty table: the run stops with its own exit code (EXIT_SELECTORS_STALE)."""
+
+
+class VerificationWall(RuntimeError):
+    """Captcha or verification wall. Stop at once; never solve one."""
+
+
+class SignedOut(RuntimeError):
+    """The Browser Home is on /login or not authenticated. Stop; never open a login."""
+
+
+def is_login_url(url: str) -> bool:
+    try:
+        path = (urlsplit(url or "").path or "").lower()
+    except ValueError:
+        return "/login" in (url or "").lower()
+    return path == "/login" or path.startswith("/login/") or "/login" in path.split("/")
+
+
+def has_verification_marker(text: str) -> bool:
+    body = (text or "").lower()
+    return any(m in body for m in _VERIFICATION_MARKERS)
+
+
+def is_publish_url(url: str) -> bool:
+    """True for the page's OWN reply-publish call (POST /api/comment/publish/, from the Studio bundle). Matched
+    on the path only, so a variant spelling on a query or a mirror host is still recognised. The driver never
+    calls this URL: it recognises it to PROVE a submit happened, and to refuse to submit twice. The signed
+    commentsV2 reader (`/tiktokstudio/api/web/comment...`) is deliberately NOT a publish: it is a read."""
+    try:
+        path = (urlsplit(url or "").path or "").lower()
+    except ValueError:
+        return PUBLISH_PATH in (url or "").lower()
+    return PUBLISH_PATH in path
+
+
+def _wire_method(obj: Any) -> str:
+    """The HTTP method of a request, or of the request a response answers. "" when unreadable. A publish is a
+    POST: a preflight (OPTIONS) or any other method on the same path is NOT the submit, and on 2026-12-17 the
+    ladder read one of those as an answer and told the run a reply had gone out (CTO live14)."""
+    try:
+        req = getattr(obj, "request", None)
+        return str((req.method if req is not None else getattr(obj, "method", "")) or "").upper()
+    except Exception:                                  # a response whose request Playwright dropped
+        return ""
+
+
+# The key names TikTok's own publish answer could carry the new comment's id under. Unverified: nobody has
+# seen a successful publish body yet, so the reader takes what it finds and the code refuses to invent one.
+_COMMENT_ID_KEYS = ("comment_id", "commentid", "cid", "reply_id", "replyid", "item_comment_id")
+
+
+def _publish_comment_id(body: Any, depth: int = 0) -> str:
+    """The id of the comment TikTok says it created, out of its publish answer, or "". Reads a few known key
+    names a few levels down and accepts only a value that LOOKS like a comment id (16+ digits: every id this
+    account has shown is 19): a wrong id would send the verify step hunting for a comment that does not exist,
+    and an unproved send is worse than a slow one."""
+    if depth > 3 or not isinstance(body, (dict, list)):
+        return ""
+    pairs = list(body.items()) if isinstance(body, dict) else [(None, v) for v in body]
+    for k, v in pairs:
+        if isinstance(k, str) and k.lower() in _COMMENT_ID_KEYS and isinstance(v, (str, int)):
+            s = str(v)
+            if s.isdigit() and len(s) >= 16:
+                return s
+    for _, v in pairs:
+        got = _publish_comment_id(v, depth + 1)
+        if got:
+            return got
+    return ""
+
+
+def _http_ok(status: Any) -> bool:
+    """Was the HTTP status a success? Never raises: the record may hold None when Playwright could not say."""
+    try:
+        return 200 <= int(status) < 300
+    except (TypeError, ValueError):
+        return False
+
+
+def publish_line(pub: dict | None) -> str:
+    """One line for a publish record: the path, the HTTP status, TikTok's own status_code/status_msg and the
+    comment id its answer carried, when it carried one. No cookies, no headers, no reply text: this string is
+    written into the ledger and the run json, so it has to stay safe to keep."""
+    if not pub:
+        return "publish POST not seen"
+    bits = [f"publish POST {pub.get('path') or '?'}", f"HTTP {pub.get('status')}"]
+    for key in ("status_code", "status_msg"):
+        if pub.get(key) is not None:
+            bits.append(f"{key}={pub[key]}")
+    if pub.get("comment_id"):
+        bits.append(f"comment_id={pub['comment_id']}")
+    return " ".join(bits)
+
+
+def submit_evidence(driver: Driver) -> str:
+    """What the wire saw on the last submit, as one line for the ledger reason and the run json: which mechanism
+    the page answered, how many publish POSTs left the page, and the publish answer itself. Recorded on EVERY
+    path — sent, unsure and failed — because CTO iter 6 found live14's record carried none of it. "" when the
+    driver kept nothing (a dry run, or a driver that does not submit). Never raises: it runs on failure paths."""
+    sub = getattr(driver, "last_submit", None) or {}
+    if not isinstance(sub, dict) or not sub:
+        return ""
+    bits: list[str] = []
+    if sub.get("mechanism"):
+        bits.append(f"submit={sub['mechanism']}")
+    if sub.get("attempts") is not None:
+        bits.append(f"publish_posts={sub['attempts']}")
+    pub = sub.get("publish")
+    bits.append(publish_line(pub) if pub else "publish answer: none seen")
+    if sub.get("refused"):
+        bits.append("tiktok REFUSED the publish")
+    return "; ".join(bits)
+
+
+def call_optional(driver: Driver, name: str, *args: Any, **kwargs: Any) -> Any:
+    """Call one of the OPTIONAL Driver methods (the id proof, added in iter 6). A driver that does not have it —
+    an older fake, a dry-run stand-in — gives None, which is exactly the "no evidence" case the caller falls back
+    from. A method that IS there and RAISES is never swallowed: the run has to see it and stop."""
+    fn = getattr(driver, name, None)
+    return fn(*args, **kwargs) if callable(fn) else None
+
+
+def submit_publish(driver: Driver) -> dict | None:
+    """The last submit's publish record, for the run json. None when the driver kept none."""
+    sub = getattr(driver, "last_submit", None) or {}
+    if not isinstance(sub, dict):
+        return None
+    pub = sub.get("publish")
+    return dict(pub) if isinstance(pub, dict) else None
+
+
+def has_limit_marker(text: str) -> bool:
+    """A TikTok limit or warning notice (not a captcha: that is has_verification_marker)."""
+    body = (text or "").lower()
+    return any(m in body for m in _LIMIT_MARKERS)
+
+
+def pick(scope: Any, key: str):
+    """The locator of the first selector in SEL[key] that matches anything under `scope`; when none
+    does, the (empty) locator of the primary, so the caller sees count() == 0 and fails closed."""
+    cands = SEL[key]
+    for css in cands:
+        loc = scope.locator(css)
+        if loc.count():
+            return loc
+    return scope.locator(cands[0])
+
+
+def control_label(locator: Any) -> str:
+    """Everything a person could read on a control: its text, aria-label and title. Never raises."""
+    parts: list[str] = []
+    for read in (lambda: locator.inner_text(), lambda: locator.get_attribute("aria-label"),
+                 lambda: locator.get_attribute("title")):
+        try:
+            v = read()
+        except Exception:
+            v = None
+        if v:
+            parts.append(str(v))
+    return " ".join(" ".join(parts).split())[:200]
+
+
+def refuse_never_click(label: str, *, in_more_menu: bool = False) -> None:
+    """The one veto. Called before every click the driver makes, whatever the purpose."""
+    if _DELETE_RE.search(label or ""):
+        raise NeverClick(f"refusing to click a Delete control: {label!r}")
+    if in_more_menu:
+        raise NeverClick("refusing to click inside a comment's more-menu (it holds Delete and Hide)")
+
+
+def check_selectors_fresh(dom_rows: list[dict], captured: int) -> None:
+    """Zero rows on a signed-in page means the selectors are stale (or the page changed): stop loudly.
+    Also stops when rows exist but nothing could be read from them, or the page showed rows but its own
+    comment responses were never seen (the capture is stale). Pure: tests call it with plain lists."""
+    if not dom_rows:
+        raise SelectorsStale(
+            f"selectors stale: 0 comment rows matched on a signed-in page ({captured} comments in the page's own "
+            f"responses). SEL['row'] no longer matches Studio's DOM, or this account has no comments at all. "
+            f"Nothing was classified and no table was written.")
+    if not any(r.get("handle") for r in dom_rows):
+        raise SelectorsStale(
+            f"selectors stale: {len(dom_rows)} rows matched but none had a readable @handle "
+            f"(SEL['row_author'] / SEL['row_profile_link']). Nothing was classified.")
+    if captured == 0:
+        raise SelectorsStale(
+            f"response capture stale: the page shows {len(dom_rows)} comment rows but no response from "
+            f"{COMMENTS_API_PREFIX}* was captured (the endpoint moved, or the page served them from a cache). "
+            f"Nothing was classified.")
+
+
+def _squash(s: str) -> str:
+    return " ".join((s or "").split())
+
+
+_ROWS_JS = """(els, a) => els.map(e => {
+  const q = (css) => { try { return e.querySelector(css); } catch (_) { return null; } };
+  const link = q(a.profile) || q(a.author);
+  const m = link && (link.getAttribute('href') || '').match(/\\/@([^/?#]+)/);
+  const t = q(a.text);
+  const n = m ? null : q(a.name);        // the per-video page has no link: the author is a name in plain text
+  return {handle: m ? m[1] : '', name: n ? n.innerText.trim().replace(/^@/, '') : '', text: t ? t.innerText : ''};
+})"""
+
+
+# Which comment does this element belong to? Walks up to the nearest comment row and reads the same two things
+# _ROWS_JS reads (the @handle and the text). Used to PROVE that a control we are about to click or type into sits in
+# the row of the comment we mean, whatever index that row has now (see StudioDriver._owns).
+_OWNER_JS = """(e, a) => {
+  const row = e.closest(a.row);
+  if (!row) return null;
+  const q = (css) => { try { return row.querySelector(css); } catch (_) { return null; } };
+  const link = q(a.profile) || q(a.author);
+  const m = link && (link.getAttribute('href') || '').match(/\\/@([^/?#]+)/);
+  const t = q(a.text);
+  const n = m ? null : q(a.name);
+  return {handle: m ? m[1] : '', name: n ? n.innerText.trim().replace(/^@/, '') : '', text: t ? t.innerText : ''};
+}"""
+
+
+def _row_is(r: dict, c: "Comment") -> bool:
+    """True when a DOM row ({handle, name, text}) is this comment: same @handle, and the same text (as the page
+    shows it, or the same after Thai spelling normalisation). The page has no comment id, so this IS the row's
+    identity. A row with no readable @handle (the per-video page shows a name, not a link) is matched on that name
+    being the comment's handle or its display name; two rows that both fit are ambiguous and the caller refuses."""
+    handle = (r.get("handle") or "").casefold()
+    if handle:
+        if handle != c.author.casefold():
+            return False
+    else:
+        name = (r.get("name") or "").casefold()
+        if not name or name not in {x.casefold() for x in (c.author, c.author_name) if x}:
+            return False
+    t = _squash(r.get("text") or "")
+    want_norm = normalize_th(c.text)
+    return t == _squash(c.text) or bool(want_norm and normalize_th(t) == want_norm)
+
+
+class StudioDriver:
+    """Read comments (dry-run) or act on them (live) in TikTok Studio through Playwright over CDP.
+
+    READ: the driver registers `page.on("response")` and keeps the page's own answers from
+    /tiktokstudio/api/web/commentsV2. It never replays that request and never builds or edits its signature
+    (no page.request, no fetch, no route rewriting: a test greps this class for them). To get older comments
+    it scrolls the last comment cell into view and waits for the page to ask by itself.
+
+    ACT (live, OFF): every click goes through `_click`, which vetoes Delete first. Rows are found by
+    @handle + text (the DOM has no comment id), and an ambiguous or missing row is a refusal, not a guess."""
+
+    @staticmethod
+    def _pick_page(ctx: Any) -> Any:
+        """The tab the driver drives: the Studio comment page when the browser has it open, else any tiktok.com
+        tab, else the first tab, else a new one. NEVER blind `ctx.pages[0]`: a stray tab (another session's, or
+        one a probe left behind) would be driven instead, and every reply would then fail on a page with no
+        comment list. Measured 2026-12-16: two stray profile tabs put the Studio page at index 1, and closing
+        the first of them moved the Studio page to index 0."""
+        pages = list(getattr(ctx, "pages", None) or [])
+        for want in (STUDIO_COMMENT_URL, "tiktok.com"):
+            for p in pages:
+                try:
+                    if want in (p.url or ""):
+                        return p
+                except Exception:                      # a closed page can throw on .url
+                    continue
+        return pages[0] if pages else ctx.new_page()
+
+    def __init__(self, cdp_url: str = DEFAULT_CDP, *, our_handles: frozenset[str] = OUR_HANDLES,
+                 rng: random.Random | None = None, page: Any = None, pace: float = 1.0, reply_surface: str = "auto"):
+        if reply_surface not in REPLY_SURFACES:
+            raise ValueError(f"reply_surface must be one of {REPLY_SURFACES}, not {reply_surface!r}")
+        self._pw = None
+        if page is None:
+            from playwright.sync_api import sync_playwright
+            self._pw = sync_playwright().start()
+            self._browser = self._pw.chromium.connect_over_cdp(cdp_url)
+            ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
+            page = self._pick_page(ctx)
+        self.page = page
+        self.pace = pace                      # 1.0 = human waits; tests pass a small number
+        self.our_handles = our_handles
+        self.rng = rng or random.Random()
+        self._expected_url = ""
+        self._clip_title = ""
+        self._clip_item_id = ""
+        self._comments_path = ""
+        self._responses: list[Any] = []       # the page's own comment responses, parsed later (no I/O in the handler)
+        self._listening = False
+        self._known: dict[str, Comment] = {}  # comment_id -> Comment from the last capture
+        self._dm_names: str | None = None     # casefolded text of the conversation list, read once
+        self._open_dm = ""                    # handle of the thread currently open in the page
+        self.reply_surface = reply_surface    # auto | account | video (REPLY_SURFACES)
+        self._surface_ok = ""                 # the surface the last reply opened on
+        self.reply_trace: list[dict] = []     # what the last open-the-editor act did, step by step
+        self.submit_trace: list[dict] = []    # what the last submit did, mechanism by mechanism (CTO iter 5)
+        self.last_submit: dict = {}           # the submit of the last post_reply, for the ledger note
+        self._publish_attempts = 0            # POSTs to PUBLISH_PATH the page made (counted at REQUEST time)
+        self._publish_attempt_urls: list[str] = []        # ...and their paths, so a failure can name them
+        self._publish_responses: list[Any] = []           # the answers, raw (no I/O in the handler)
+        self._publish_log: list[dict] = []                # ...parsed once each: {path, status, status_code, ...}
+        self._page_errors: list[str] = []     # the page's own uncaught errors and console errors, short (last 40)
+        self._page_error_n = 0                # how many there have been in all (the list above is trimmed)
+
+    def close(self) -> None:
+        try:
+            if self._listening:
+                self.page.remove_listener("request", self._on_request)
+                self.page.remove_listener("response", self._on_response)
+                self.page.remove_listener("pageerror", self._on_page_error)
+                self.page.remove_listener("console", self._on_console)
+                self._listening = False
+        except Exception:
+            pass
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            pass
+
+    def _wait(self, lo_ms: float, hi_ms: float) -> None:
+        self.page.wait_for_timeout(int(self.rng.uniform(lo_ms, hi_ms) * self.pace))
+
+    def _guard_page(self) -> None:
+        if is_login_url(self.page.url):
+            raise SignedOut(f"Browser Home is on a login page ({urlsplit(self.page.url).path})")
+        if has_verification_marker(self.page.inner_text("body")[:4000]):
+            raise VerificationWall("captcha or verification wall shown")
+
+    # ---- the one click -----------------------------------------------------------------------------
+    def _click(self, locator: Any, purpose: str, *, how: str = "click", timeout_ms: int | None = None) -> None:
+        """EVERY click the driver makes. The Delete veto runs first, for every purpose, every mode and both `how`s.
+        `how="dispatch"` fires the page's own click handler without a mouse (the DOM `click` event, bubbling): it
+        is the way past a cover that swallows real clicks, and it is vetoed exactly like a mouse click. A click
+        that runs out of time is re-raised as StepFailed naming the purpose and the control, never as a bare
+        Playwright TimeoutError that the run log can only print as a class name."""
+        try:
+            in_menu = bool(locator.evaluate("e => !!e.closest('[data-tt=\"components_MessageCell_Absolute\"]')"))
+        except Exception:
+            in_menu = False
+        label = control_label(locator)
+        refuse_never_click(label, in_more_menu=in_menu)
+        try:
+            if how == "dispatch":
+                locator.dispatch_event("click")
+            else:
+                locator.click(**({} if timeout_ms is None else {"timeout": timeout_ms}))
+        except Exception as exc:
+            raise StepFailed(f"{how} on the {purpose} control did not happen "
+                             f"({type(exc).__name__}; the control reads {label!r})") from exc
+
+    # ---- the reply act: one named step at a time ------------------------------------------------------
+    @staticmethod
+    def _present(scope: Any, key: str):
+        """The locator of SEL[key] when something matches it right now, else None. No waiting."""
+        loc = pick(scope, key)
+        return loc if loc.count() else None
+
+    @staticmethod
+    def _typed_text(loc: Any) -> str | None:
+        """What the composer holds now: input_value() for a textarea/input, inner_text() for a contenteditable.
+        None when neither reads, so the caller skips the check instead of guessing (fail closed elsewhere)."""
+        for read in (lambda: loc.input_value(), lambda: loc.inner_text()):
+            try:
+                return read()
+            except Exception:
+                continue
+        return None
+
+    # ---- finding the comment's row, and PROVING a control belongs to it ---------------------------------------
+    # Studio's comment list is VIRTUALISED (measured live 2026-12-16, task-b6a79000): about a dozen rows are in the
+    # DOM, and opening the reply editor makes the list re-render, so a row's POSITION moves (index 9 became 8, the
+    # rendered rows went 12 -> 17) while the editor sits in the right row. A locator built on `rows.nth(i)` is
+    # re-resolved by every call, so after the click it pointed at a different row, found no textarea, and the CTO's
+    # live run stopped with "nothing on the page matched SEL['composer']". So: the row is looked up BY CONTENT
+    # (@handle + text) every time, and a control is turned into one element and proved to be that comment's before
+    # it is clicked or typed into.
+    def _until(self, fn: Callable[[], Any], timeout_ms: int) -> Any:
+        """Call `fn` until it returns something other than None, or `timeout_ms` (scaled by `pace`) has gone."""
+        waited, tick = 0, max(50, int(250 * self.pace))
+        limit = timeout_ms * max(self.pace, 0.05)
+        v = fn()
+        while v is None and waited < limit:
+            self.page.wait_for_timeout(tick)
+            waited += tick
+            v = fn()
+        return v
+
+    @staticmethod
+    def _element(locator: Any) -> Any:
+        """The ONE element a locator matches right now (an ElementHandle), or None: a node that has been
+        re-rendered away between the lookup and this call is no node."""
+        try:
+            return locator.element_handle()
+        except Exception:
+            return None
+
+    def _owns(self, handle: Any, c: "Comment") -> bool:
+        """True when `handle` (a control or the composer) sits in the row of comment `c`, read from the DOM now."""
+        try:
+            info = handle.evaluate(_OWNER_JS, {"row": ", ".join(SEL["row"]),
+                                               "profile": ", ".join(SEL["row_profile_link"]),
+                                               "author": ", ".join(SEL["row_author"]),
+                                               "text": ", ".join(SEL["row_text"]),
+                                               "name": ", ".join(SEL["row_name"])})
+        except Exception:
+            return False
+        return bool(info) and _row_is(info, c)
+
+    def _find_row(self, c: "Comment") -> Any:
+        """The row of `c`, scrolling the list to render it when it is not in the DOM. The list holds only a window
+        of its rows (read_thread stops as soon as the page has LOADED the comment, which can be rows away from
+        where the list is drawn), so the row is looked for by scrolling down and then back up, a few steps each.
+        None when it is not found: the caller refuses, it never guesses."""
+        row = self._row_for(c)
+        if row is not None:
+            return row
+        for direction in (1, -1):
+            for _ in range(FIND_ROW_SCROLL_STEPS):
+                try:
+                    rows = pick(self.page, "row")
+                    rows.nth(rows.count() - 1 if direction > 0 else 0).scroll_into_view_if_needed(timeout=3000)
+                    self.page.mouse.wheel(0, 500 * direction)
+                except Exception:
+                    break
+                self._wait(350, 800)
+                row = self._row_for(c)
+                if row is not None:
+                    return row
+        return None
+
+    def _composer_of(self, c: "Comment") -> Any:
+        """The composer inside comment `c`'s row as it is NOW, as an element proved to be that row's; else None.
+        The row is re-found by content on every call, so a list that re-rendered since the last call is harmless."""
+        row = self._row_for(c)
+        if row is None:
+            return None
+        box = self._present(self._own(row), "composer")
+        h = self._element(box.first) if box is not None else None
+        return h if h is not None and self._owns(h, c) else None
+
+    def _census(self, c: "Comment") -> str:
+        """For a StepFailed message: what the page holds, so the next run does not have to guess. Never raises."""
+        try:
+            row = self._row_for(c)
+            in_row = self._own(row).locator("textarea").count() if row is not None else -1
+            return (f"url path {urlsplit(self.page.url).path}, textareas on the page: {self.page.locator('textarea').count()}, "
+                    f"in this comment's row: {in_row}, rows rendered: {pick(self.page, 'row').count()}, "
+                    f"row found: {row is not None}")
+        except Exception as exc:
+            return f"census unreadable ({type(exc).__name__})"
+
+    # ---- what the page did when we asked it to open the editor: READ-ONLY evidence ------------------------------
+    _STATE_JS = """(e, a) => {
+      const r = e.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height / 2;
+      const top = document.elementFromPoint(x, y);
+      const d = (n) => n ? n.tagName.toLowerCase() + (n.getAttribute('data-tt') ? '[' + n.getAttribute('data-tt') + ']' : '') : null;
+      let react = null;
+      for (const k of Object.keys(e)) if (k.indexOf('__reactProps') === 0) react = typeof (e[k] || {}).onClick === 'function';
+      return {visible: document.visibilityState, focus: document.hasFocus(), size: [Math.round(r.width), Math.round(r.height)],
+              top: d(top), top_is_control: !!top && (top === e || e.contains(top)), react_onclick: react,
+              editors: document.querySelectorAll(a.editor).length, textareas: document.querySelectorAll('textarea').length,
+              scroll_y: Math.round(window.scrollY)};
+    }"""
+
+    def _reply_state(self, ctl: Any) -> dict:
+        """The facts that tell a dead click from a covered one: tab visible and focused, the topmost element at the
+        control's centre, whether React put an onClick on it, how many editors and textareas exist. Never raises."""
+        try:
+            return ctl.evaluate(self._STATE_JS, {"editor": ", ".join(SEL["editor"])})
+        except Exception as exc:
+            return {"unreadable": type(exc).__name__}
+
+    def _trace_text(self) -> str:
+        parts = []
+        for e in self.reply_trace:
+            what = e.get("result", "?")
+            if e.get("page_errors"):
+                what += f", {e['page_errors']} page error(s)"
+            after = e.get("after") or {}
+            before = e.get("before") or {}
+            if before.get("top") and not before.get("top_is_control"):
+                what += f", covered by {before['top']}"
+            if before.get("visible") not in (None, "visible"):
+                what += f", tab {before['visible']}"
+            if "react_onclick" in before and before["react_onclick"] is not True:
+                what += ", no React onClick on the control"
+            if after.get("editors") is not None and after.get("editors") != before.get("editors"):
+                what += f", editors {before.get('editors')}->{after.get('editors')}"
+            parts.append(f"{e.get('mechanism')}={what}")
+        return "; ".join(parts) or "no attempt was made"
+
+    def _reply_trigger(self, own: Any):
+        """The Reply control inside a row's own column: the SEL cells told apart by TEXT, else any element whose
+        whole text is the Reply label. A locator; the caller counts it."""
+        trigger = pick(own, "reply_trigger")
+        return trigger if trigger.count() else own.get_by_text(_REPLY_LABEL_RE)
+
+    def _reload_surface(self, surface: str, c: "Comment") -> None:
+        """A fresh load of the page the act is on (our own navigation). The row is then found again by content."""
+        if surface == "video":
+            self._goto_video(c)
+        else:
+            self.open_comments(self._clip_title, self._clip_item_id)
+            self._guard_page()
+
+    def _goto_video(self, c: "Comment") -> None:
+        if not _ITEM_ID_RE.fullmatch(c.item_id or ""):
+            raise StepFailed("open the reply composer on the video surface: this comment has no usable item id "
+                             "(the page's own response names none)")
+        try:
+            self.page.goto(VIDEO_COMMENT_URL.format(item_id=c.item_id), wait_until="domcontentloaded")
+        except Exception as exc:                        # a refused or timed-out load is a failed STEP, not a crash
+            raise StepFailed(f"open the reply composer on the video surface: the page would not load "
+                             f"({type(exc).__name__})") from exc
+        self._expected_url = self.page.url
+        self._wait(3500, 5200)
+        self._guard_page()
+        if not self._wait_dom_rows(VIDEO_ROWS_TIMEOUT_MS):
+            raise StepFailed(f"open the reply composer on the video surface: the page drew no comment rows "
+                             f"({self._census(c)}; SEL['row'] = {', '.join(SEL['row'])})")
+
+    def _reply_attempt(self, surface: str, c: "Comment", mech: str) -> Any:
+        """ONE try at opening the editor by ONE mechanism, then a bounded wait for the composer. Records what it did
+        in reply_trace. Returns the composer element, or None. A control that cannot be proved to be this comment's
+        is never clicked."""
+        entry: dict = {"mechanism": mech, "surface": surface}
+        self.reply_trace.append(entry)
+        errors_before = self._page_error_n
+        if mech.startswith("reload"):
+            self._reload_surface(surface, c)
+            self._wait_dom_rows(VIDEO_ROWS_TIMEOUT_MS)          # the list draws AFTER the page's own response
+            entry["reloaded"] = True
+        row = self._find_row(c)
+        if row is None:
+            entry["result"] = "row_not_on_page"
+            raise StepFailed(f"open the reply composer on the {surface} surface: the comment's row is not on the page "
+                             f"({self._census(c)}); attempts: {self._trace_text()}")
+        trigger = self._reply_trigger(self._own(row))
+        entry["reply_controls"] = trigger.count()
+        if trigger.count() != 1:
+            entry["result"] = f"{trigger.count()}_reply_controls"
+            raise StepFailed(f"open the reply composer on the {surface} surface: {trigger.count()} Reply controls in the "
+                             f"row's own column (SEL['reply_trigger'] = {', '.join(SEL['reply_trigger'])}); one is needed "
+                             f"({self._census(c)})")
+        ctl = self._element(trigger.first)
+        if ctl is None or not self._owns(ctl, c):
+            entry["result"] = "control_not_proved_this_rows"      # the list moved under us: look again, click nothing
+            return None
+        try:
+            ctl.scroll_into_view_if_needed(timeout=3000)       # what a click would do first; the facts below need it
+        except Exception:
+            pass
+        entry["before"] = self._reply_state(ctl)
+        try:
+            self._click(ctl, "reply", how="dispatch" if mech.endswith("dispatch") else "click",
+                        timeout_ms=int(REPLY_CLICK_TIMEOUT_MS * max(self.pace, 0.05)))
+        except StepFailed as exc:
+            entry["result"] = f"click_failed ({str(exc)[:120]})"
+            return None
+        box = self._until(lambda: self._composer_of(c), REPLY_WAIT_MS[mech])
+        entry["after"] = self._reply_state(ctl)
+        if self._page_error_n > errors_before:
+            entry["page_errors"] = self._page_error_n - errors_before
+            entry["last_page_error"] = (self._page_errors or [""])[-1][:120]
+        entry["result"] = "opened" if box is not None else "nothing_happened"
+        return box
+
+    def _open_reply_editor(self, c: "Comment", surface: str = "account") -> Any:
+        """The reply composer of comment `c` on `surface` (an element), opening the editor if it is not open yet.
+        IDEMPOTENT and TOGGLE-SAFE (Reply opens the editor and a second Reply closes it, proved live 2026-12-16):
+          1. LOOK first, before every step: the composer already in this comment's row is used, nothing is clicked;
+          2. otherwise ONE mechanism, then a bounded wait for the composer: a real click, then the page's own click
+             handler fired without the mouse (`dispatch`: it passes a cover that swallows real clicks), then the
+             same two after a fresh load of the page (a stale tab);
+          3. nothing opened it -> StepFailed, naming the surface, what the page held and what each step did.
+        Every look re-finds the row by content, and the control is proved to be this comment's before it is
+        clicked, so a re-rendered list can neither hide the composer nor send the click to another row."""
+        self.reply_trace = []
+        try:
+            self.page.bring_to_front()          # the tab the act drives is the one a person would be looking at
+        except Exception:
+            pass
+        for mech in REPLY_MECHANISMS:
+            box = self._composer_of(c)
+            if box is not None:
+                return box
+            box = self._reply_attempt(surface, c, mech)
+            if box is not None:
+                return box
+        box = self._composer_of(c)              # one last look: an editor that rendered after the final wait
+        if box is not None:
+            return box
+        raise StepFailed(f"open the reply composer on the {surface} surface: nothing matched SEL['composer'] in this "
+                         f"comment's row ({self._census(c)}); attempts: {self._trace_text()}; "
+                         f"SEL['composer'] = {', '.join(SEL['composer'])}")
+
+    def _surface_order(self) -> tuple[str, ...]:
+        if self.reply_surface in ("account", "video"):
+            return (self.reply_surface,)
+        return ("video", "account") if self._surface_ok == "video" else ("account", "video")
+
+    def _open_composer(self, c: "Comment") -> Any:
+        """The composer of `c`, trying each surface in turn (SEL docs: THE TWO SURFACES). Nothing has been typed
+        when a surface fails, so moving to the next one is safe; the first one that works is remembered."""
+        failures: list[str] = []
+        for surface in self._surface_order():
+            try:
+                if surface == "video":
+                    self._goto_video(c)
+                    if self._find_row(c) is None:
+                        raise StepFailed(f"open the reply composer on the video surface: the comment's row is not on "
+                                         f"the page ({self._census(c)})")
+                box = self._open_reply_editor(c, surface)
+            except StepFailed as exc:
+                failures.append(str(exc))
+                continue
+            self._surface_ok = surface
+            return box
+        raise StepFailed(" || ".join(failures))
+
+    def _send_of(self, c: "Comment") -> Any:
+        """The send control of comment `c`'s editor as one element proved to be that row's, else None."""
+        row = self._row_for(c)
+        if row is None:
+            return None
+        loc = self._present(self._own(row), "send_btn")
+        h = self._element(loc.last) if loc is not None else None
+        return h if h is not None and self._owns(h, c) else None
+
+    def _send_state(self, handle: Any) -> dict:
+        """What the send control IS right now: tag, data-tt, disabled, aria-disabled, its box and whether a click
+        at its centre would reach it. Never raises. The CTO's iter-5 question was "is the clicked element the
+        enabled send button?", and this is the answer a run can print instead of leaving it to a guess."""
+        try:
+            return handle.evaluate(_SEND_STATE_JS)
+        except Exception as exc:
+            return {"unreadable": type(exc).__name__}
+
+    def _react_text(self, loc: Any) -> str | None:
+        """What the composer's own React state holds (`value` prop). None when the page keeps no React props on
+        it. The send handler posts `getInputStatus(id).inputState.text` — the STATE, not the DOM."""
+        try:
+            return loc.evaluate(_READ_VALUE_JS)
+        except Exception:
+            return None
+
+    def _set_composer_text(self, box: Any, text: str) -> dict:
+        """Put `text` in the composer so BOTH the DOM and the page's own state hold it, and report what each
+        holds afterwards. Measured live 2026-12-17 (contabo:9282, own tab): `keyboard.insert_text` alone DOES
+        reach React's state for this textarea, so the two fallbacks below are insurance, not the route. They are
+        tried only when the state disagrees, because the submit reads the state: a state that never took our text
+        posts an EMPTY comment, which TikTok answers with no request at all (nothing on the wire, no toast, no
+        error) — exactly the silent no-op of live12/live13."""
+        out: dict = {"route": "insert_text"}
+        self._click(box, "composer")
+        try:
+            self.page.keyboard.insert_text(text)
+        except Exception as exc:
+            raise StepFailed(f"type into the reply composer ({type(exc).__name__}): the composer was found but "
+                             f"the text would not go in") from exc
+        out["dom"] = self._typed_text(box)
+        out["react"] = self._react_text(box)
+        if out["react"] is not None and out["react"] != text:
+            out["route"] = "native_setter"           # the standard controlled-input route: set + real input event
+            try:
+                box.evaluate(_SET_VALUE_JS, text)
+            except Exception as exc:
+                out["setter_error"] = type(exc).__name__
+            self.page.wait_for_timeout(int(400 * self.pace))
+            out["dom"], out["react"] = self._typed_text(box), self._react_text(box)
+        if out["react"] is not None and out["react"] != text:
+            out["route"] = "space_backspace"         # two REAL key events: onChange runs on the whole value
+            try:
+                self.page.keyboard.press("End")
+                self.page.keyboard.type(" ")
+                self.page.keyboard.press("Backspace")
+            except Exception as exc:
+                out["kbd_error"] = type(exc).__name__
+            self.page.wait_for_timeout(int(400 * self.pace))
+            out["dom"], out["react"] = self._typed_text(box), self._react_text(box)
+        return out
+
+    def _submit_reply(self, c: "Comment", box: Any) -> dict:
+        """SUBMIT the text already in `box`, trying one mechanism at a time, and stop the moment the page makes
+        its publish request. Success is measured ON THE WIRE (`POST ~/api/comment/publish/`), never by the box
+        looking emptier than before: on 2026-12-17 the run clicked the send control, the box emptied, and TikTok
+        had been sent nothing at all (CTO iter 5, Q-20261216-1826-bc72).
+
+        NEVER TWICE: a mechanism is only tried while the page has made NO publish attempt. An attempt without an
+        answer yet already counts as "it went" (the ladder stops and the read-back decides), because retrying a
+        maybe-in-flight submit would post the comment twice. Returns {ok, mechanism, publish, attempts, trace}."""
+        self.submit_trace = []
+        first_attempts, first_paths = self._publish_attempts, len(self._publish_attempt_urls)
+        out: dict = {"ok": False, "mechanism": "", "publish": None, "trace": self.submit_trace,
+                     "attempts_before": first_attempts}
+        for mech in SUBMIT_MECHANISMS:
+            if self._publish_attempts > first_attempts:      # already submitted: a second one is a duplicate
+                out["mechanism"] = "stopped_after_attempt"
+                break
+            if (self._typed_text(box) or "").strip() == "":   # the page takes the text only on a success
+                out["mechanism"] = "composer_emptied"
+                break
+            entry: dict = {"mechanism": mech}
+            self.submit_trace.append(entry)
+            errors_before = self._page_error_n
+            try:
+                if mech == "enter":
+                    self._click(box, "composer")             # Enter only submits while the composer has focus
+                    self.page.keyboard.press("Enter")
+                    entry["did"] = "pressed Enter in the composer"
+                else:
+                    send = self._send_of(c)
+                    if send is None:
+                        entry["result"] = "no_send_control"
+                        self._wait_publish(len(self.publish_records()), SUBMIT_WAIT_MS // 3)
+                        continue
+                    entry["send"] = self._send_state(send)
+                    self._click(send, "send", how=mech, timeout_ms=int(REPLY_CLICK_TIMEOUT_MS * max(self.pace, 0.05)))
+                    entry["did"] = f"{mech} on the send control"
+            except StepFailed as exc:
+                entry["result"] = f"{mech}_failed: {str(exc)[:160]}"
+            answers_before = len(self.publish_records())
+            rec = self._wait_publish(answers_before, SUBMIT_WAIT_MS)
+            entry["publish"] = rec
+            entry["attempted"] = self._publish_attempts > first_attempts
+            if self._page_error_n > errors_before:
+                entry["page_errors"] = self._page_error_n - errors_before
+                entry["last_page_error"] = (self._page_errors or [""])[-1][:160]
+            if rec is not None and rec.get("ok_status") is False:
+                # TikTok ANSWERED and its own status_code is not 0: the server refused this reply. Stop the
+                # ladder (another mechanism would only be refused again) and let the caller fail with the reason
+                # TikTok gave. CTO iter 6: "if status_code != 0, record it and stop".
+                out.update(ok=False, mechanism=mech, publish=rec, refused=rec)
+                break
+            if rec is not None or entry["attempted"]:
+                out.update(ok=True, mechanism=mech, publish=rec)
+                break
+        out["attempts"] = self._publish_attempts - first_attempts
+        out["attempt_paths"] = list(self._publish_attempt_urls)[first_paths:]
+        out["composer_after"] = self._typed_text(box)
+        self.last_submit = {k: v for k, v in out.items() if k != "trace"}
+        return out
+
+    def submit_census(self) -> str:
+        """One line naming what each submit mechanism did, for a StepFailed message. Never raises."""
+        if not self.submit_trace:
+            return "no submit mechanism was tried"
+        parts = []
+        for e in self.submit_trace:
+            what = e.get("result") or ("publish " + json.dumps(e.get("publish"), ensure_ascii=False)
+                                       if e.get("publish") else "no publish request")
+            if e.get("send"):
+                s = e["send"]
+                what += (f" (send control: {s.get('tag')}, data-tt={s.get('data_tt')}, disabled={s.get('disabled')}, "
+                         f"aria-disabled={s.get('aria_disabled')}, click reaches it={s.get('click_reaches_it')})")
+            parts.append(f"{e.get('mechanism')}={what}")
+        return "; ".join(parts)
+
+    def post_reply(self, comment_id: str, text: str) -> None:
+        """Open the row's inline reply editor and post `text`. Every step fails with its own name and selectors
+        (StepFailed, a RuntimeError): the Reply trigger, the composer, the text landing in the box, the send
+        control, and — since CTO iter 5 — the PUBLISH REQUEST. The reply is only ever claimed once the page's own
+        POST to the publish path is on the wire; nothing here presses Enter except as a LATER submit mechanism,
+        after the send control has produced no request."""
+        self._back_to_comments()
+        self._guard_page()
+        c = self._known.get(comment_id)
+        if c is None or (self._surface_order()[0] == "account" and self._find_row(c) is None):
+            raise RuntimeError("refusing to reply: the comment's row is missing or ambiguous on the page")
+        box = self._open_composer(c)
+        if (self._typed_text(box) or "").strip():          # a half-typed draft would be posted with our text
+            box.fill("")
+        typed = self._set_composer_text(box, text)
+        self.last_submit = {"typing": typed}
+        if typed.get("dom") is not None and typed["dom"].strip() != text.strip():
+            raise StepFailed(f"type into the reply composer: the box holds {str(typed['dom']).strip()[:40]!r} "
+                             f"after typing, not the reply text; nothing was sent (route {typed['route']})")
+        if typed.get("react") is not None and typed["react"] != text:
+            raise StepFailed(f"type into the reply composer: the box holds the text but the page's own state "
+                             f"still holds {str(typed['react'])[:40]!r} (route {typed['route']}), so a submit "
+                             f"would post an empty comment; nothing was sent")
+        self.page.wait_for_timeout(int(pacing.typing_pause_sec(len(text), rng=self.rng) * 1000 * self.pace))
+        send = self._until(lambda: self._send_of(c), SEND_APPEAR_TIMEOUT_MS)
+        res = self._submit_reply(c, box)
+        if res["ok"]:
+            return
+        if res.get("refused"):
+            raise StepFailed(f"submit the reply: TikTok ANSWERED and refused it — {publish_line(res['refused'])} "
+                             f"(mechanism {res.get('mechanism')}). Recorded and stopped: the reply was NOT "
+                             f"posted, and the same text would be refused again. {self.submit_census()}")
+        if send is None:            # the composer took the text but no send control ever rendered: its own step
+            raise StepFailed(f"the send control after the composer took {len(text)} chars: nothing on the page "
+                             f"matched SEL['send_btn'] ({', '.join(SEL['send_btn'])}) in this comment's row within "
+                             f"{SEND_APPEAR_TIMEOUT_MS} ms ({self._census(c)})")
+        raise StepFailed(
+            f"submit the reply: the page made NO POST to {PUBLISH_PATH} after every mechanism "
+            f"({', '.join(SUBMIT_MECHANISMS)}) — {self.submit_census()}; the composer still holds "
+            f"{str(res.get('composer_after'))[:40]!r}; page errors during the submit: "
+            f"{(self._page_errors or ['none'])[-1][:160]!r}. TikTok has the comment NOTHING "
+            f"(the box emptying is not proof: a click that reaches no handler looks the same); "
+            f"run --probe-reply --probe-send-check to see the send control's state without clicking it")
+
+
+    # ---- the live probe: which surface and which mechanism open the editor? (no send, ever) -----------------------
+    def probe_reply(self, c: "Comment", surface: str, *, type_text: bool = False, send_check: bool = False) -> dict:
+        """Open the reply editor of `c` on `surface` the way post_reply does and report what happened, step by step.
+        Without `type_text` NOTHING is typed. With it, PROBE_TEXT goes into the composer the way post_reply puts it
+        there, the send control is only LOOKED FOR (never clicked), and the box is emptied again. Either way the
+        send control is never clicked, Enter is never pressed, and the page is loaded afresh at the end so no
+        editor is left open.
+
+        `send_check` (CTO iter 5) adds the send-control facts a run needs before a live submit, all of them read
+        and none of them clicked: what the composer's DOM and React state hold, whether a click at the send
+        control's centre would reach it or a cover, its disabled/aria-disabled/type, the mechanisms post_reply
+        would try in order, and whether the page has POSTed to the publish path (it must be zero: nothing here
+        submits). It is the one-command answer to "is the element we click the enabled send button?"."""
+        out: dict = {"surface": surface, "comment_id": c.comment_id, "opened": False, "typed": False,
+                     "send_control_present": None, "box_emptied": None}
+        try:
+            if surface == "video":
+                self._goto_video(c)
+                if self._find_row(c) is None:
+                    raise StepFailed(f"the comment's row is not on the video page ({self._census(c)})")
+            else:
+                self._back_to_comments()
+                self._guard_page()
+                if self._find_row(c) is None:
+                    raise StepFailed(f"the comment's row is not on the account page ({self._census(c)})")
+            box = self._open_reply_editor(c, surface)
+            out["opened"] = True
+            out["opened_by"] = next((e["mechanism"] for e in self.reply_trace if e.get("result") == "opened"), "already_open")
+            if type_text:
+                out["typing"] = self._set_composer_text(box, PROBE_TEXT)      # the same route post_reply uses
+                out["typed"] = (out["typing"].get("dom") or "").strip() == PROBE_TEXT
+                send = self._until(lambda: self._send_of(c), SEND_APPEAR_TIMEOUT_MS)
+                out["send_control_present"] = send is not None
+                if send_check:
+                    out["send_check"] = {
+                        "composer": {"dom": out["typing"].get("dom"), "react": out["typing"].get("react"),
+                                     "route": out["typing"].get("route")},
+                        "send": self._send_state(send) if send is not None else None,
+                        "submit_mechanisms": list(SUBMIT_MECHANISMS),
+                        "submit_wait_ms": SUBMIT_WAIT_MS,
+                        "publish": self.publish_seen(),
+                        "enter_would_submit": "the composer's own onKeyDown posts on ENTER (page bundle)",
+                    }
+                box.fill("")
+                out["box_emptied"] = (self._typed_text(box) or "").strip() == ""
+            elif send_check:
+                # The send control does not EXIST until the box holds text (measured live 2026-12-17), so a
+                # send-check with nothing typed has nothing to read. Say that, instead of returning a report
+                # that looks like it checked and found no problem — a silent no-op is the bug this all came from.
+                out["send_check"] = {"needs_live": "--probe-send-check types the throw-away line to make the send "
+                                                 "control exist, so it needs --live; nothing was typed and nothing "
+                                                 "was checked here"}
+        except StepFailed as exc:
+            out["error"] = str(exc)
+        finally:
+            out["trace"] = self.reply_trace
+            out["page_errors_total"] = self._page_error_n
+            if self._page_errors:
+                out["last_page_error"] = self._page_errors[-1]
+            if not send_check:
+                out["publish"] = self.publish_seen()
+            try:                                   # a fresh load drops any editor we opened; nothing was sent
+                self.open_comments(self._clip_title, self._clip_item_id)
+            except Exception:
+                pass
+        return out
+
+    def click_nav(self, locator: Any, *, expand: bool = False) -> None:
+        """A read-path click. A normal navigation click must not name a write action; an
+        `expand` click (open a reply thread) must start with view/show/see/ดู/แสดง. Delete is refused
+        before either rule is looked at."""
+        label = control_label(locator)
+        refuse_never_click(label)
+        if expand:
+            if not _EXPAND_OK_RE.search(label):
+                raise RuntimeError(f"refusing to expand: {label!r} is not a view/show control")
+        elif _NAV_CLICK_FORBIDDEN.search(label):
+            raise RuntimeError(f"refusing to click a write control while navigating: {label!r}")
+        self._click(locator, "expand" if expand else "nav")
+
+    # ---- read: listen to the page's own responses -----------------------------------------------------
+    def _on_page_error(self, err: Any) -> None:
+        """Keep the page's own uncaught errors (a render that threw would explain an editor that never opens)."""
+        self._page_errors.append(_squash(f"pageerror: {err}")[:200])
+        self._page_error_n += 1
+        del self._page_errors[:-40]
+
+    def _on_console(self, msg: Any) -> None:
+        try:
+            if msg.type == "error":
+                self._page_errors.append(_squash(f"console.error: {msg.text}")[:200])
+                self._page_error_n += 1
+                del self._page_errors[:-40]
+        except Exception:
+            pass
+
+    def _on_response(self, resp: Any) -> None:
+        """Remember a response whose path is the comments API. No I/O here: parsing happens in _drain."""
+        try:
+            p = urlsplit(resp.url).path
+            if p.startswith(COMMENTS_API_PREFIX) or p.startswith(REPLY_LIST_API_PREFIX):
+                self._responses.append(resp)
+        except Exception:
+            pass
+        try:                                   # the submit's own proof: the page's POST to the publish path
+            if is_publish_url(resp.url) and _wire_method(resp) == "POST":
+                self._publish_responses.append(resp)      # raw; its body is read at drain time, never here
+        except Exception:
+            pass
+
+    def _on_request(self, req: Any) -> None:
+        """Count a publish POST the moment it leaves the page. A request seen but not yet answered already means
+        the click DID something, so the ladder must stop there: a second submit would be a second comment.
+        No I/O, no replay: the page makes the request, we only watch."""
+        try:
+            if req.method == "POST" and is_publish_url(req.url):
+                self._publish_attempts += 1
+                self._publish_attempt_urls.append(urlsplit(req.url).path)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _publish_record(resp: Any) -> dict:
+        """Path, method, HTTP status, and TikTok's OWN answer: status_code/status_msg plus the comment id it
+        returned when the body carries one (CTO iter 6: on live14 none of this reached the ledger or the run
+        json, so a 200 that refused the reply was indistinguishable from a 200 that posted it). Deliberately no
+        cookies, no headers, no request body and no reply text: this record is written to disk and kept."""
+        rec: dict = {"path": urlsplit(resp.url).path, "method": _wire_method(resp) or "POST"}
+        try:
+            rec["status"] = resp.status
+        except Exception:
+            rec["status"] = None
+        try:
+            body = resp.json()
+            if isinstance(body, dict):
+                for key in ("status_code", "statusCode", "status_msg", "statusMsg", "message"):
+                    if key in body and not isinstance(body[key], (dict, list)):
+                        rec["status_code" if "code" in key.lower() else "status_msg"] = str(body[key])[:120]
+                if "status_code" not in rec:               # some envelopes nest it one level down
+                    for v in body.values():
+                        if isinstance(v, dict) and isinstance(v.get("status_code"), (str, int)):
+                            rec["status_code"] = str(v["status_code"])[:120]
+                            break
+            cid = _publish_comment_id(body)
+            if cid:
+                rec["comment_id"] = cid
+        except Exception:
+            pass
+        code = rec.get("status_code")
+        rec["ok_status"] = None if code is None else str(code).strip() in ("0", "0.0")
+        return rec
+
+    def publish_records(self) -> list[dict]:
+        """Every publish POST answer the page has received, in order, parsed once each. Reading a response body
+        needs the main thread, so the handler only stores the response and this does the parsing."""
+        while len(self._publish_log) < len(self._publish_responses):
+            resp = self._publish_responses[len(self._publish_log)]
+            try:
+                self._publish_log.append(self._publish_record(resp))
+            except Exception:                          # a record we cannot read is still a POST that was seen
+                self._publish_log.append({"path": PUBLISH_PATH, "method": "POST", "status": None,
+                                          "ok_status": None})
+        return self._publish_log
+
+    def _publish(self, answers_before: int) -> dict | None:
+        """The publish ANSWER the page received after the `answers_before` answers it already had, or None."""
+        recs = self.publish_records()
+        return recs[answers_before] if len(recs) > answers_before else None
+
+    def publish_seen(self) -> dict:
+        """What the page has posted to the publish path so far, for the ledger note, the failure message and
+        --probe-send-check. Never raises (a diagnostic that threw would hide the very facts it exists to show);
+        never claims a post that did not leave the browser."""
+        recs = self.publish_records()
+        ok = [r for r in recs if r.get("ok_status") is True or
+              (r.get("ok_status") is None and _http_ok(r.get("status")))]
+        return {"attempts": self._publish_attempts, "attempt_paths": list(self._publish_attempt_urls),
+                "answers": [dict(r) for r in recs], "ok_answers": len(ok), "path": PUBLISH_PATH}
+
+    def publish_comment_id(self) -> str:
+        """The comment id TikTok's own publish answer returned for the LAST submit ("" when it returned none).
+        CTO iter 6: when the answer carries one, that id is the proof — verify by it, not by text on screen."""
+        sub = self.last_submit if isinstance(self.last_submit, dict) else {}
+        pub = sub.get("publish")
+        return str((pub or {}).get("comment_id") or "") if isinstance(pub, dict) else ""
+
+    def reply_id_in_thread(self, comment_id: str, reply_id: str) -> bool | None:
+        """Is `reply_id` in the page's OWN reply list for `comment_id`? True/False from the page's answer through
+        the same listener the reader uses, None when the thread could not be read (the caller then falls back to
+        the text proof). An id in TikTok's own list is stronger than our text on screen: the text could be a
+        draft in the box, the id means the server made the comment."""
+        if not reply_id or not comment_id:
+            return None
+        th = self.read_thread(comment_id)
+        if th is None:
+            return None
+        want = str(reply_id)
+        if str(th.comment_id) == want:
+            return True
+        for r in th.replies:
+            if str(r.comment_id) == want or (r.parent_id and str(r.parent_id) == want):
+                return True
+        # When commentsV2 still caches replyCount=0 right after publish (or Contabo hits bdturing-verify on
+        # /api/comment/list/reply/), th.replies is [] because no reply list was actually read — return None
+        # (unreadable/pending) rather than falsely claiming `not_visible`.
+        return False if (th.replies_loaded and bool(th.replies)) else None
+
+    def _wait_publish(self, answers_before: int, timeout_ms: int) -> dict | None:
+        """Wait for the answer to a publish POST made after the `answers_before` answers the page already had.
+        None means the page answered none in time. The caller tells three states apart and treats each one
+        differently: an ANSWER (the submit left the browser), an ATTEMPT with no answer yet (still in flight:
+        never a second submit), and NEITHER (the click reached no handler)."""
+        waited, tick = 0, max(50, int(200 * self.pace))
+        limit = timeout_ms * max(self.pace, 0.05)
+        while True:
+            rec = self._publish(answers_before)
+            if rec is not None:
+                return rec
+            if waited >= limit:
+                return None
+            self.page.wait_for_timeout(tick)
+            waited += tick
+
+    def _drain(self) -> list[dict]:
+        """Parse and clear the captured responses. Only a 200 whose JSON has a `comments` list counts."""
+        pending, self._responses = self._responses, []
+        out: list[dict] = []
+        for r in pending:
+            try:
+                if r.status != 200:
+                    continue
+                body = r.json()
+            except Exception:
+                continue
+            if isinstance(body, dict) and isinstance(body.get("comments"), list):
+                body["__url"] = str(getattr(r, "url", "") or "")       # private: which request this answered
+                out.append(body)
+        return out
+
+    def _poll(self, timeout_ms: int) -> list[dict]:
+        """Wait until the page has answered at least one comment request, give a burst a moment to
+        finish, and return what arrived."""
+        waited = 0
+        step = max(50, int(250 * self.pace))
+        while waited < timeout_ms * max(self.pace, 0.05) and not self._responses:
+            self.page.wait_for_timeout(step)
+            waited += step
+        self.page.wait_for_timeout(max(50, int(300 * self.pace)))
+        return self._drain()
+
+    def open_comments(self, clip_title: str = "", item_id: str = "") -> None:
+        """Open the comments page and start listening BEFORE it loads. When `clip_title` or `item_id` is
+        given and the page renders a clip picker, select that clip in the picker so the page loads its
+        comments; when no clip picker is present, the caller still filters the captured comments by
+        item.itemId / caption as before."""
+        self._clip_title = clip_title
+        self._clip_item_id = item_id
+        self._responses.clear()
+        if not self._listening:
+            self.page.on("request", self._on_request)
+            self.page.on("response", self._on_response)
+            self.page.on("pageerror", self._on_page_error)
+            self.page.on("console", self._on_console)
+            self._listening = True
+        self.page.goto(STUDIO_COMMENT_URL, wait_until="domcontentloaded")
+        self._wait(3500, 5200)
+        self._guard_page()
+        self._expected_url = self.page.url
+        self._comments_path = urlsplit(self.page.url).path
+        if clip_title or item_id:
+            self._select_clip_in_picker(clip_title=clip_title, item_id=item_id)
+
+    @staticmethod
+    def _clip_option_matches(opt: dict, *, clip_title: str, item_id: str) -> bool:
+        """True when a clip-picker option matches the requested item_id or clip_title."""
+        oid = str(opt.get("item_id") or "").strip()
+        title = str(opt.get("title") or "").strip()
+        if item_id and oid:
+            return oid == item_id.strip()
+        if clip_title:
+            lead = normalize_th(clip_title.split("(")[0])
+            norm = normalize_th(title)
+            if lead and norm and (lead == norm or lead in norm or (len(norm) >= 6 and norm in lead)):
+                return True
+        return False
+
+    def _open_clip_picker(self) -> Any:
+        """Return the clip-picker trigger locator if present on the page, ensuring its options are visible."""
+        picker = pick(self.page, "clip_picker")
+        if not picker.count():
+            return None
+        opts = pick(self.page, "clip_option")
+        visible = False
+        if opts.count():
+            try:
+                visible = bool(opts.first.is_visible())
+            except Exception:
+                visible = False
+        if not visible:
+            self._click(picker.first, "clip_picker")
+            self._wait(400, 900)
+        return picker
+
+    def _select_clip_in_picker(self, *, clip_title: str = "", item_id: str = "") -> bool:
+        """Select a clip in the Studio clip picker when one is rendered. Returns True if an option was
+        selected, False when the page has no clip picker or no option matched."""
+        picker = self._open_clip_picker()
+        if picker is None:
+            return False
+        opts = pick(self.page, "clip_option")
+        if not opts.count():
+            return False
+        items = opts.evaluate_all(_CLIP_OPTIONS_JS)
+        idx = next((i for i, o in enumerate(items)
+                    if self._clip_option_matches(o, clip_title=clip_title, item_id=item_id)), None)
+        if idx is None:
+            return False
+        prev_resps = list(self._responses)
+        self._responses.clear()
+        self._click(opts.nth(idx), "clip_pick")
+        waited, step = 0, max(50, int(200 * self.pace))
+        limit = 3500 * max(self.pace, 0.05)
+        while waited < limit and not self._responses:
+            self.page.wait_for_timeout(step)
+            waited += step
+        if not self._responses and prev_resps:
+            # Clicking the already-selected clip can be a no-op on Studio: keep the initial load's responses.
+            self._responses = prev_resps
+        self._wait(400, 900)
+        self._expected_url = self.page.url
+        return True
+
+    def list_clips(self, *, max_clips: int = DEFAULT_MAX_CLIPS, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+                   now: datetime | None = None) -> list["StudioClip"]:
+        """Read the clips listed in the Studio comment page's clip picker, newest first, filtered by
+        `max_age_days` and capped at `max_clips`. Returns [] when the page has no clip picker."""
+        picker = self._open_clip_picker()
+        if picker is None:
+            return []
+        opts = pick(self.page, "clip_option")
+        items = opts.evaluate_all(_CLIP_OPTIONS_JS) if opts.count() else []
+        try:
+            if str(picker.first.get_attribute("aria-expanded") or "").lower() == "true":
+                self._click(picker.first, "clip_picker")
+        except Exception:
+            pass
+        raw_clips: list[StudioClip] = []
+        for o in items:
+            iid = str(o.get("item_id") or "").strip()
+            title = str(o.get("title") or "").strip()
+            if not iid and (not title or _ALL_CLIPS_OPTION_RE.match(title)):
+                continue
+            posted = parse_clip_time(o.get("posted"), now=now) or _snowflake_time(iid)
+            raw_clips.append(StudioClip(item_id=iid, title=title, posted_at=posted))
+        return select_clips_to_walk(raw_clips, max_clips=max_clips, max_age_days=max_age_days, now=now)
+
+    def _dom_rows(self) -> list[dict]:
+        """One round trip: {handle, text} for every row the selectors match, in page order."""
+        rows = pick(self.page, "row")
+        if not rows.count():
+            return []
+        args = {"profile": ", ".join(SEL["row_profile_link"]), "author": ", ".join(SEL["row_author"]),
+                "text": ", ".join(SEL["row_text"]), "name": ", ".join(SEL["row_name"])}
+        return rows.evaluate_all(_ROWS_JS, args)
+
+    def _wait_dom_rows(self, timeout_ms: int) -> list[dict]:
+        """The rows the selectors match, waiting up to `timeout_ms` for the first one before saying none."""
+        waited, step = 0, max(50, int(250 * self.pace))
+        rows = self._dom_rows()
+        while not rows and waited < timeout_ms * max(self.pace, 0.05):
+            self.page.wait_for_timeout(step)
+            waited += step
+            rows = self._dom_rows()
+        return rows
+
+    @staticmethod
+    def _flatten(bodies: list[dict]) -> list[dict]:
+        seen: set[str] = set()
+        out: list[dict] = []
+        for body in bodies:
+            for raw in body.get("comments", []):
+                if not isinstance(raw, dict):
+                    continue
+                cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("cid") or raw.get("id") or "")
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    out.append(raw)
+        return out
+
+    def list_comments(self, want: Callable[[Comment], bool] | None = None, *, max_pages: int = DEFAULT_MAX_PAGES,
+                      stop_at: str = "") -> list[Comment]:
+        """Everything the page itself loaded, newest page last. Pages: the first response(s) arrive with
+        the navigation; each scroll of the last comment cell into view makes the page ask for the next
+        20 (`hasMore` says when to stop). Replies are loaded only for comments `want` accepts, through the
+        page's own "view replies" control. Raises SelectorsStale instead of returning an empty table."""
+        bodies = self._poll(8000)
+        dom_rows = self._wait_dom_rows(6000)             # the page renders AFTER its response: give it a moment
+        check_selectors_fresh(dom_rows, len(self._flatten(bodies)))
+        pages = 1
+        while pages < max_pages and bodies and bodies[-1].get("hasMore") is not False:
+            if stop_at and any(str(c.get("commentId")) == stop_at for c in self._flatten(bodies)):
+                break
+            before = len(self._flatten(bodies))
+            more = self._scroll_for_more()
+            if not more:
+                break
+            bodies += more
+            pages += 1
+            if len(self._flatten(bodies)) == before:          # a page that adds nothing: no progress
+                break
+        comments = extract_comments({"comments": self._flatten(bodies)}, self.our_handles)
+        self._known = {c.comment_id: c for c in comments}
+        self._load_replies([c for c in comments if c.reply_count > 0 and (want is None or want(c))])
+        for c in comments:
+            for r in c.replies:
+                self._known.setdefault(r.comment_id, r)
+        return comments
+
+    def _scroll_for_more(self) -> list[dict]:
+        """Scroll the virtualised comment list up to 4 sub-steps until the page fetches the next commentsV2 batch."""
+        for step in range(4):
+            rows = pick(self.page, "row")
+            n = rows.count()
+            if not n:
+                return []
+            if step == 0:
+                self._wait(900, 2200)
+            else:
+                self._wait(300, 650)
+            last = rows.nth(n - 1)
+            try:
+                last.scroll_into_view_if_needed(timeout=5000)
+            except Exception:    # a row still animating is "not stable": the wheel nudge below asks instead
+                pass
+            got = self._poll(3500 if step else 5000)
+            if got:
+                return got
+            try:
+                box = last.bounding_box()
+                if box:
+                    self.page.mouse.move(
+                        box["x"] + min(80.0, max(10.0, box["width"] / 2.0)),
+                        box["y"] + min(12.0, max(4.0, box["height"] / 2.0)),
+                    )
+            except Exception:
+                pass
+            self.page.mouse.wheel(0, 1400)
+            got = self._poll(3500)
+            if got:
+                return got
+        return []
+
+    # ---- replies: the page's own "view replies" control, listened to --------------------------------
+    def _row_index(self, c: Comment) -> int | None:
+        """Index of the one row whose @handle and text are this comment's. None when none or several match."""
+        hits = [i for i, r in enumerate(self._dom_rows()) if _row_is(r, c)]
+        return hits[0] if len(hits) == 1 else None
+
+    def _row_for(self, c: Comment):
+        i = self._row_index(c)
+        return None if i is None else pick(self.page, "row").nth(i)
+
+    def _expand_control(self, row: Any):
+        """The row's "view N replies" control, found by its text. None when there is no such control."""
+        loc = row.get_by_text(_EXPAND_REPLIES_RE)
+        if loc.count():
+            return loc.first
+        loc = pick(row, "expand_replies")
+        return loc.first if loc.count() else None
+
+    def _load_replies(self, parents: list[Comment]) -> None:
+        """Open each reply thread and read what the page loads. A reply we cannot load stays
+        replies_loaded=False, which classify() turns into 'replies_not_loaded' (unsure): fail closed."""
+        top_ids = set(self._known)
+        for c in parents[:40]:
+            row = self._find_row(c)
+            ctl = self._expand_control(row) if row is not None else None
+            if ctl is None:
+                continue
+            self._responses.clear()
+            try:
+                self.click_nav(ctl, expand=True)
+            except NeverClick:
+                raise
+            except Exception:
+                continue
+            polled = self._poll(5000)
+            if not polled:
+                # Studio's TUX button often requires a bubbling DOM click event when covered or virtualised
+                row2 = self._row_for(c)
+                ctl2 = self._expand_control(row2) if row2 is not None else None
+                if ctl2 is not None:
+                    try:
+                        label = control_label(ctl2)
+                        refuse_never_click(label)
+                        if _EXPAND_OK_RE.search(label):
+                            self._click(ctl2, "expand", how="dispatch")
+                            polled = self._poll(4000)
+                    except NeverClick:
+                        raise
+                    except Exception:
+                        pass
+            reps: list[Comment] = []
+            for body in polled:
+                # The page may also fetch the NEXT LIST PAGE meanwhile (opening a thread scrolls the list). A
+                # comment counts as a reply of `c` only when it names `c` as its parent, or its response answered
+                # a request that carries c's id. Anything else is not ours to attach: it is dropped.
+                from_this_request = c.comment_id in str(body.get("__url", ""))
+                for raw in self._flatten([body]):
+                    rid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("cid") or raw.get("id") or "")
+                    if rid == c.comment_id:                   # the parent echoed with its replies nested inside
+                        reps += _comment_from_raw(raw, self.our_handles).replies
+                    elif rid in top_ids:
+                        continue
+                    elif _parent_id(raw) == c.comment_id or (from_this_request and not _parent_id(raw)):
+                        reps.append(_comment_from_raw(raw, self.our_handles))
+            for r in reps:
+                r.parent_id = c.comment_id
+            if reps:
+                c.replies = reps
+                c.replies_loaded = len(reps) >= c.reply_count
+            self._wait(700, 1500)
+
+    # ---- act (live, OFF): all of it fails closed ---------------------------------------------------
+    def _back_to_comments(self) -> None:
+        """A DM step navigates away; every comment action starts back on the comments page (our own navigation)."""
+        if self._comments_path and urlsplit(self.page.url).path != self._comments_path:
+            self.open_comments(self._clip_title, self._clip_item_id)
+            self._open_dm = ""
+
+    def read_thread(self, comment_id: str, parent_id: str = "") -> Comment | None:
+        """A FRESH read of one comment and its replies: reload the comments page, page down until the
+        comment shows up, open its replies. Leaves the page on that row, which post_reply then acts on.
+
+        `parent_id` is for a REPLY UNDER SOMEONE ELSE'S COMMENT (the CEO's 17 Dec rule: such a reply is answered
+        when its own author writes a keyword). A nested reply is only in the page's responses once its PARENT's
+        thread has been opened, so the parent is the one whose thread this read asks for; without that hint the
+        nested comment is never found and the run would mark it unreadable."""
+        self.open_comments(self._clip_title, self._clip_item_id)
+        self._guard_page()
+        target_top = parent_id or comment_id
+        wanted = (lambda c: c.comment_id in (comment_id, parent_id)) if parent_id else \
+                 (lambda c: c.comment_id == comment_id)
+        cs = self.list_comments(want=wanted, stop_at=target_top)
+        top = next((c for c in cs if c.comment_id == comment_id), None)
+        if top is not None or not parent_id:
+            return top
+        parent = next((c for c in cs if c.comment_id == parent_id), None)
+        if parent is None:
+            return None
+        return next((r for r in parent.replies if r.comment_id == comment_id), None)
+
+    @staticmethod
+    def _own(row: Any):
+        """The part of a row that is the comment itself (not the reply thread opened under it)."""
+        own = pick(row, "row_own")
+        return own.first if own.count() else row
+
+    def _heart(self, comment_id: str):
+        """The heart of this comment's row as ONE element (not a positional locator that is re-resolved by every
+        call), proved to sit in that comment's row: the list is virtualised, so a row's index moves when the page
+        re-renders (see _row_for)."""
+        c = self._known.get(comment_id)
+        row = self._row_for(c) if c else None
+        if row is None:
+            return None
+        btn = pick(self._own(row), "row_like")
+        if not btn.count():
+            return None
+        h = self._element(btn.first)
+        return h if h is not None and self._owns(h, c) else None
+
+    def is_liked(self, comment_id: str) -> bool | None:
+        """The heart's state as the DOM shows it (aria-pressed). None when it cannot be read: the engine then
+        never clicks (a second click would un-like). The skeleton has no attribute for it yet."""
+        btn = self._heart(comment_id)
+        if btn is None:
+            return None
+        state = btn.get_attribute("aria-pressed")
+        return None if state is None else state == "true"
+
+    def click_like(self, comment_id: str) -> None:
+        btn = self._heart(comment_id)
+        if btn is None:
+            raise RuntimeError("refusing to like: the heart was not found in a single, matching row")
+        self._click(btn, "like")
+
+    def page_changed_under_us(self) -> bool:
+        return bool(self._expected_url) and urlsplit(self.page.url).path != urlsplit(self._expected_url).path
+
+    # --- first DM. UNVERIFIED selectors; the dry run uses read_dm_state only: it never types or sends ---
+    def _load_dm_names(self) -> str | None:
+        self.page.goto(MESSAGES_URL, wait_until="domcontentloaded")
+        self._expected_url = self.page.url              # our own navigation, not someone else's
+        self._wait(3500, 5200)
+        self._guard_page()
+        rows = pick(self.page, "dm_conv_row")
+        if not rows.count():
+            return None
+        return " ".join(t.casefold() for t in rows.all_inner_texts())
+
+    def read_dm_state(self, handle: str) -> DmState:
+        """READ ONLY: scan the loaded conversation list for the user. No click, no typing. A name
+        absent from the list is `none_found` for the dry run only; send_dm re-reads the real thread."""
+        try:
+            if self._dm_names is None:
+                self._dm_names = self._load_dm_names() or ""
+                if not self._dm_names:
+                    return DmState("unreadable", "conversation list not found on the messages page")
+            if handle.casefold() in self._dm_names:
+                return DmState("thread_exists", "found in the conversation list")
+            return DmState("none_found", "not in the loaded conversation list (names only; live reads the thread)")
+        except (VerificationWall, SignedOut):
+            raise
+        except Exception as exc:
+            return DmState("unreadable", type(exc).__name__)
+
+    def _open_thread(self, handle: str) -> None:
+        """Profile -> Message button: opens the thread (an open, never a send). Refuses any other label."""
+        if self._open_dm == handle.casefold():
+            return
+        self.page.goto(PROFILE_URL.format(handle=handle), wait_until="domcontentloaded")
+        self._expected_url = self.page.url
+        self._wait(3000, 4800)
+        self._guard_page()
+        btn = pick(self.page, "profile_message_btn").first
+        if not btn.count():
+            raise DmRefused("blocked", "no Message button on the profile (DMs closed or not allowed)")
+        label = (btn.inner_text() or btn.get_attribute("aria-label") or "")[:40]
+        if not _DM_OPEN_OK_RE.search(label):
+            raise RuntimeError(f"refusing to click {label!r}: not the Message control")
+        self._click(btn, "dm_open")
+        self._wait(2500, 4200)
+        self._guard_page()
+        self._expected_url = self.page.url
+        self._open_dm = handle.casefold()
+
+    def send_dm(self, handle: str, parts: list[str]) -> None:
+        """Open the thread, READ it, refuse if it holds any message or DMs are closed, then type
+        and send each part. DmRefused is always raised BEFORE the first key."""
+        self._open_thread(handle)
+        closed = pick(self.page, "dm_closed_notice")
+        if closed.count():
+            raise DmRefused("blocked", (closed.first.inner_text() or "")[:80])
+        if pick(self.page, "dm_bubble").count():
+            raise DmRefused("thread_exists", "messages already in the thread")
+        box = pick(self.page, "dm_composer").last
+        if not box.count():
+            raise DmRefused("blocked", "no message box in the thread")
+        for part in parts:
+            self._click(box, "dm_composer")
+            for i, line in enumerate(part.split("\n")):
+                if i:
+                    self.page.keyboard.press("Shift+Enter")      # a bare Enter would send half a message
+                if line:
+                    box.type(line, delay=pacing.keystroke_delay_ms(rng=self.rng))
+            self.page.wait_for_timeout(int(pacing.typing_pause_sec(len(part), rng=self.rng) * 1000 * self.pace))
+            self._click(pick(self.page, "dm_send").last, "dm_send")
+            self._wait(1800, 3200)
+
+    def dm_sent_visible(self, handle: str, text: str) -> bool | None:
+        try:
+            self._open_thread(handle)
+        except DmRefused:
+            return None
+        bubbles = pick(self.page, "dm_bubble_ours")
+        if not bubbles.count():
+            return False if not pick(self.page, "dm_bubble").count() else None
+        norm = normalize_th(text)
+        return any(normalize_th(t) == norm for t in bubbles.all_inner_texts())
+
+    def limit_notice(self) -> str | None:
+        """Text of a visible TikTok limit / warning toast or dialog, else None. Never solved, never dismissed."""
+        try:
+            txt = " ".join(pick(self.page, "notice").all_inner_texts())[:600]
+        except Exception:
+            return None
+        return " ".join(txt.split()) if has_limit_marker(txt) else None
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════
+# 11. CLI
+# ═════════════════════════════════════════════════════════════════════════════════════════
+def select_by_clip(comments: list[Comment], *, item_ids: list[str], clip_title: str) -> list[Comment]:
+    """Keep the comments under the named clip(s): an exact `item_ids` match, or a clip whose caption contains the
+    title's lead (before "("), after Thai normalisation. Neither named: everything. A comment that carries no
+    clip information at all (an old capture) passes a title filter, because it cannot be told apart."""
+    if not item_ids and not clip_title:
+        return list(comments)
+    ids = {i.strip() for i in item_ids if i.strip()}
+    lead = normalize_th(clip_title.split("(")[0]) if clip_title else ""
+    out = []
+    for c in comments:
+        if ids and c.item_id in ids:
+            out.append(c)
+        elif lead and (lead in normalize_th(c.item_desc) or (not c.item_id and not c.item_desc and not ids)):
+            out.append(c)
+    return out
+
+
+def describe_clips(comments: list[Comment]) -> str:
+    """One line per clip seen: itemId, how many comments, the caption's head. Helps pick an --item-id."""
+    seen: dict[str, list[Any]] = {}
+    for c in comments:
+        row = seen.setdefault(c.item_id or "(no id)", [0, c.item_desc])
+        row[0] += 1
+    return "\n".join(f"  {k}  {n:>3} comments  {_cell(d, 60)}" for k, (n, d) in seen.items())
+
+
+@dataclass(frozen=True)
+class StudioClip:
+    """One clip discovered from the Studio clip picker or from captured commentsV2 items."""
+    item_id: str = ""
+    title: str = ""
+    posted_at: datetime | None = None
+
+
+_MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+           "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+_REL_TIME_RE = re.compile(
+    r"^\s*(\d+)\s*(s|sec|secs|second|seconds|วินาที|m|min|mins|minute|minutes|นาที|"
+    r"h|hr|hrs|hour|hours|ชม\.?|ชั่วโมง|d|day|days|วัน|w|wk|wks|week|weeks|สัปดาห์)(?:\s+ago|\s*ที่แล้ว)?\s*$",
+    re.I,
+)
+_DAY_MON_RE = re.compile(
+    r"^\s*(\d{1,2})\s*(?:[-–]\s*(\d{1,2})\s*)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)(?:\s+(\d{4}))?\s*$",
+    re.I,
+)
+
+
+def _snowflake_time(item_id: str) -> datetime | None:
+    """TikTok 64-bit itemIds pack Unix seconds in their upper 32 bits. Synthetic ids (e.g. '7001') return None."""
+    s = (item_id or "").strip()
+    if not (s.isdigit() and len(s) >= 16):
+        return None
+    ts = int(s) >> 32
+    if 1_500_000_000 <= ts <= 2_500_000_000:
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+    return None
+
+
+def parse_clip_time(raw: Any, *, now: datetime | None = None) -> datetime | None:
+    """Parse a clip's posted timestamp from Unix epoch (s/ms), ISO string, relative age ('3d ago', '2 วัน'),
+    or registry short date ('14 Dec', '6–7 Dec'). Returns a UTC datetime or None."""
+    if raw is None or raw == "":
+        return None
+    ref = (now or datetime.now(timezone.utc))
+    ref_utc = ref.replace(tzinfo=timezone.utc) if ref.tzinfo is None else ref.astimezone(timezone.utc)
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if 1_500_000_000 <= val <= 2_500_000_000:
+            return datetime.fromtimestamp(val, tz=timezone.utc)
+        if 1_500_000_000_000 <= val <= 2_500_000_000_000:
+            return datetime.fromtimestamp(val / 1000.0, tz=timezone.utc)
+        return None
+    s = str(raw).strip()
+    if not s or s in ("—", "-"):
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return parse_clip_time(float(s), now=ref_utc)
+    low = s.lower()
+    if low in ("just now", "now", "เมื่อสักครู่", "ตอนนี้"):
+        return ref_utc
+    if low in ("yesterday", "เมื่อวาน", "เมื่อวานนี้"):
+        return ref_utc - timedelta(days=1)
+    m = _REL_TIME_RE.match(s)
+    if m:
+        n = int(m.group(1))
+        unit = m.group(2).lower().rstrip(".")
+        if unit in ("s", "sec", "secs", "second", "seconds", "วินาที"):
+            return ref_utc - timedelta(seconds=n)
+        if unit in ("m", "min", "mins", "minute", "minutes", "นาที"):
+            return ref_utc - timedelta(minutes=n)
+        if unit in ("h", "hr", "hrs", "hour", "hours", "ชม", "ชั่วโมง"):
+            return ref_utc - timedelta(hours=n)
+        if unit in ("d", "day", "days", "วัน"):
+            return ref_utc - timedelta(days=n)
+        if unit in ("w", "wk", "wks", "week", "weeks", "สัปดาห์"):
+            return ref_utc - timedelta(weeks=n)
+    m = _DAY_MON_RE.match(s)
+    if m:
+        day = int(m.group(2) or m.group(1))
+        mon = _MONTHS[m.group(3).lower()]
+        yr = int(m.group(4)) if m.group(4) else ref_utc.year
+        try:
+            dt = datetime(yr, mon, day, tzinfo=timezone.utc)
+        except ValueError:
+            return None
+        if not m.group(4) and dt > ref_utc + timedelta(days=7):
+            try:
+                dt = datetime(yr - 1, mon, day, tzinfo=timezone.utc)
+            except ValueError:
+                return None
+        return dt
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(iso)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def clip_posted_at(item_id: str, title: str, comments: list[Comment], *, reg: Registry | None = None,
+                   now: datetime | None = None) -> datetime | None:
+    """Best available posted timestamp for a clip: item.createTime, TikTok Snowflake item_id,
+    COO registry posted date, or newest comment createTime."""
+    for c in comments:
+        dt = parse_clip_time(c.item_created_at, now=now)
+        if dt is not None:
+            return dt
+    dt = _snowflake_time(item_id)
+    if dt is not None:
+        return dt
+    if reg is not None and title:
+        matched = match_clip(title, reg)
+        if matched is not None:
+            dt = parse_clip_time(matched.posted, now=now)
+            if dt is not None:
+                return dt
+    newest: datetime | None = None
+    for c in comments:
+        dt = parse_clip_time(c.created_at, now=now)
+        if dt is not None and (newest is None or dt > newest):
+            newest = dt
+    return newest
+
+
+def select_clips_to_walk(
+    clips: list[StudioClip],
+    *,
+    max_clips: int = DEFAULT_MAX_CLIPS,
+    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+    now: datetime | None = None,
+) -> list[StudioClip]:
+    """Deduplicate clips, drop clips older than `max_age_days`, order newest first, and cap at `max_clips`.
+    Clips with no known timestamp stay eligible (after dated clips, in original page order) so synthetic or
+    undated captures are never silently dropped."""
+    ref = now or datetime.now(timezone.utc)
+    now_utc = ref.replace(tzinfo=timezone.utc) if ref.tzinfo is None else ref.astimezone(timezone.utc)
+    cutoff = now_utc - timedelta(days=max_age_days) if max_age_days and max_age_days > 0 else None
+    dedup: list[StudioClip] = []
+    seen: set[tuple[str, str]] = set()
+    for sc in clips:
+        key = (sc.item_id, "") if sc.item_id else ("", normalize_th(sc.title))
+        if key in seen:
+            continue
+        seen.add(key)
+        if cutoff is not None and sc.posted_at is not None:
+            dt = sc.posted_at.replace(tzinfo=timezone.utc) if sc.posted_at.tzinfo is None else sc.posted_at.astimezone(timezone.utc)
+            if dt < cutoff:
+                continue
+        dedup.append(sc)
+    indexed = list(enumerate(dedup))
+    indexed.sort(key=lambda pair: (0, -pair[1].posted_at.timestamp()) if pair[1].posted_at is not None else (1, pair[0]))
+    ordered = [sc for _, sc in indexed]
+    return ordered[:max_clips] if max_clips and max_clips > 0 else ordered
+
+
+def group_by_clip(comments: list[Comment]) -> list[tuple[str, str, list[Comment]]]:
+    """(item_id, caption, comments) per clip, in page order. A source with no item ids is one group."""
+    groups: dict[str, tuple[str, list[Comment]]] = {}
+    for c in comments:
+        groups.setdefault(c.item_id, (c.item_desc, []))[1].append(c)
+    return [(k, d, cs) for k, (d, cs) in groups.items()]
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="BL TikTok comment reply (dry-run by default; live is gated)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="read, classify, propose; post nothing (default)")
+    mode.add_argument("--live", action="store_true", help="reply and like. OFF: needs the live gate, see docs")
+    p.add_argument("--live-dm", action="store_true",
+                   help="with --live: also send the first DM. OFF: needs its own gate (the CEO's separate tap)")
+    p.add_argument("--clip-title", default="", help="the clip's title on @black_liquidity: matched to the registry, and "
+                   "keeps the comments whose clip caption contains it (no click on the page)")
+    p.add_argument("--item-id", action="append", default=[], metavar="ID",
+                   help="keep only comments under this TikTok itemId (repeatable). The exact way to pick a clip; "
+                        "with neither flag every clip's comments on the page are read")
+    p.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES,
+                   help="most pages of 20 comments to load by scrolling (the page asks for them itself)")
+    p.add_argument("--max-clips", type=int, default=DEFAULT_MAX_CLIPS,
+                   help="when neither --clip-title nor --item-id is given: walk at most this many clips, newest first "
+                        f"(default {DEFAULT_MAX_CLIPS}; 0 = no cap)")
+    p.add_argument("--max-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS,
+                   help="when walking clips without --clip-title / --item-id: skip clips older than this many days "
+                        f"(default {DEFAULT_MAX_AGE_DAYS}; 0 = no age limit)")
+    p.add_argument("--from-json", type=Path, help="comments captured earlier (skips the browser)")
+    p.add_argument("--cdp", default=DEFAULT_CDP)
+    p.add_argument("--lock-key", default=DEFAULT_LOCK_KEY, help="home_lock key for the Browser Home")
+    p.add_argument("--no-home-lock", action="store_true", help="tests only: skip tools/home_lock.py")
+    p.add_argument("--keywords", type=Path, default=DEFAULT_KEYWORDS)
+    p.add_argument("--inbox-replies", type=Path, default=DEFAULT_INBOX)
+    p.add_argument("--no-model", action="store_true", help="templates only; spend nothing")
+    p.add_argument("--no-dm-probe", action="store_true", help="dry-run: skip visiting user profiles to probe DM state")
+    p.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD, help="spend cap for the writer model")
+    p.add_argument("--model", default=MODEL)
+    p.add_argument("--account", default=ACCOUNT)
+    p.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
+    p.add_argument("--approved-intents", default="", help="live only: intents the CEO approved (comma list)")
+    p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--no-quiet-hours", action="store_true", help="allow CEO-ordered live runs during 00:00-07:00 TH")
+    p.add_argument("--per-hour", type=int, default=0, help="override hourly reply cap when >0")
+    sweep = p.add_mutually_exclusive_group()
+    sweep.add_argument("--backfill", action="store_true",
+                       help="one-time backfill sweep: walk all clips in scope, answer pending comments, and stamp "
+                            "clip_watermarks in SQLite")
+    sweep.add_argument("--delta", action="store_true",
+                       help="delta high-water mark mode (normal schedule): skip 100%% of clips whose commentCount "
+                            "did not increase since clip_watermarks, spending 0 model tokens on unchanged clips")
+    p.add_argument("--out", type=Path, help="write the dry-run table (Markdown) here")
+    p.add_argument("--json-out", type=Path)
+    p.add_argument("--card-out", type=Path, help="write the daily unsure card (JSON); never sends it")
+    p.add_argument("--dm-card-out", type=Path, help="write the 'enable first DMs' question card (JSON); never sends it")
+    p.add_argument("--limit-card-out", type=Path, help="live: write the TikTok limit/warning card (JSON); never sends it")
+    p.add_argument("--note", default="", help="a line placed under the table title")
+    p.add_argument("--reply-surface", choices=REPLY_SURFACES, default="auto",
+                   help="where --live opens the reply editor: account = /tiktokstudio/comment (the new design, in the "
+                        "row); video = /tiktokstudio/comment/<item_id> (the old design); auto = account first, then "
+                        "video, and remember which one worked")
+    p.add_argument("--probe-reply", action="store_true",
+                   help="DIAGNOSTIC, replaces the run: open one comment's reply editor on each surface and print what "
+                        "the page did, step by step. Types NOTHING and sends nothing. With --live it also types a "
+                        f"throw-away line ({PROBE_TEXT!r}), looks for the send control, and empties the box again; "
+                        "the send control is never clicked and Enter is never pressed")
+    p.add_argument("--probe-surface", choices=("account", "video", "both"), default="both",
+                   help="with --probe-reply: which surface to probe")
+    p.add_argument("--probe-send-check", action="store_true",
+                   help="with --probe-reply --live: ALSO report the send control's facts without clicking it — "
+                        "what the composer's DOM and React state hold, the button's disabled/aria-disabled/type "
+                        "and whether a click at its centre reaches it, the mechanisms the submit would try, and "
+                        "whether the page has POSTed to " + PUBLISH_PATH + " (it never has in a probe). Implies "
+                        "--probe-reply")
+    p.add_argument("--probe-out", type=Path, help="with --probe-reply: also write the JSON report here")
+    return p
+
+
+def run_probe(driver: "StudioDriver | None", comments: list[Comment], *, live: bool, surface: str = "both",
+              out: Path | None = None, send_check: bool = False) -> int:
+    """--probe-reply: ask the page, on each surface, to open ONE comment's reply editor and say what it did. Nothing is
+    classified, replied, liked or DM'd. Without `live` nothing is typed; with it a throw-away line is typed, the send
+    control is looked for (never clicked) and the box is emptied. `send_check` adds the send control's own facts
+    (state, React value, whether a click reaches it) and the submit plan; it still clicks nothing. The report names
+    no comment text and no handle."""
+    if driver is None:
+        print("PROBE REFUSED: --probe-reply drives the browser; it has no --from-json form", file=sys.stderr)
+        return EXIT_ERROR
+    target = next((c for c in comments if not c.is_ours and not c.parent_id and c.item_id), None)
+    if target is None:
+        print("PROBE: no top-level comment of someone else, with an item id, was read: nothing to open an editor on",
+              file=sys.stderr)
+        return EXIT_ERROR
+    surfaces = ("account", "video") if surface == "both" else (surface,)
+    reports = [driver.probe_reply(target, sf, type_text=live, send_check=send_check) for sf in surfaces]
+    doc = {"mode": "LIVE (typed a throw-away line, never sent)" if live else "open only (typed nothing, sent nothing)",
+           "comment_id": target.comment_id, "item_id": target.item_id, "surfaces": reports}
+    text = json.dumps(doc, ensure_ascii=False, indent=2, default=str)
+    print(text)
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+    verdict = "; ".join(f"{r['surface']}: " + (f"OPENED by {r.get('opened_by')}" if r["opened"] else "did NOT open")
+                        for r in reports)
+    print(f"PROBE VERDICT: {verdict}")
+    return EXIT_OK if any(r["opened"] for r in reports) else EXIT_ERROR
+
+
+def dm_probe_for(driver: "StudioDriver | None", *, live: bool, live_dm: bool, comments: list[Comment],
+                 from_json: bool, no_dm_probe: bool = False) -> Callable[[str], DmState] | None:
+    """Where the first-DM thread state comes from before the table is drawn. READ ONLY in every case.
+
+    --live WITHOUT --live-dm gets no probe at all (CTO, 2026-12-16): read_dm_state navigates the one shared
+    Browser Home tab to the Messages page, and the next step is run_live, which saw the page leave the comment
+    list and stopped with page_changed_under_us before the first reply. No DM is sent in that mode, so the
+    DM list is not needed. A dry run keeps it (it has no reply to lose); --live-dm needs it."""
+    if no_dm_probe:
+        return None
+    if driver is not None:
+        return None if (live and not live_dm) else driver.read_dm_state
+    if from_json:
+        by_handle = {c.author: c.dm_thread for c in comments if c.dm_thread}
+        return lambda h: DmState(by_handle.get(h) if by_handle.get(h) in DM_STATES else
+                                 ("not_read" if h not in by_handle else "unreadable"), "from file")
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = build_parser().parse_args(argv)
+    live = bool(args.live)
+    if args.live_dm and not live:
+        print("LIVE REFUSED: --live-dm only works together with --live", file=sys.stderr)
+        return EXIT_LIVE_REFUSED
+    if live:
+        refusal = check_live_gate(args.state_dir) or (check_live_dm_gate(args.state_dir) if args.live_dm else None)
+        if refusal:
+            print(f"LIVE REFUSED: {refusal}", file=sys.stderr)
+            return EXIT_LIVE_REFUSED
+
+    reg = load_registry(args.keywords)
+    blocks = parse_inbox_blocks(Path(args.inbox_replies).read_text(encoding="utf-8"))
+    clip = match_clip(args.clip_title, reg)
+
+    writer: Any
+    writer_name = "template (--no-model)"
+    if args.no_model:
+        writer = TemplateWriter()
+    else:
+        gkey = load_gemini_api_key()
+        okey = load_api_key()
+        if not gkey and not okey:
+            maybe_reexec_under_infisical(argv)
+            gkey = load_gemini_api_key()
+            okey = load_api_key()
+        force_openrouter = "/" in str(args.model or "") and args.model != MODEL
+        if gkey and not force_openrouter:
+            gmodel = args.model if (args.model and args.model != MODEL) else GEMINI_MODEL
+            writer = HybridGobGWriter(TemplateWriter(), GeminiWriter(gkey, max_usd=args.max_usd, model=gmodel))
+            writer_name = f"keyword:template + general:gemini/{gmodel} (Google AI Credit · Gob&G Voice, cap ${args.max_usd})"
+        elif okey:
+            writer = ModelWriter(okey, max_usd=args.max_usd, model=args.model)
+            writer_name = f"{args.model} (cap ${args.max_usd})"
+        else:
+            print("no GEMINI_API_KEY or OPENROUTER_API_KEY in env or Infisical; using templates", file=sys.stderr)
+            writer = TemplateWriter()
+            writer_name = "template (no key)"
+
+    if live and args.from_json:
+        print("LIVE REFUSED: --live reads the page itself; --from-json is for dry runs", file=sys.stderr)
+        return EXIT_LIVE_REFUSED
+
+    driver: StudioDriver | None = None
+    probe = bool(args.probe_reply or args.probe_send_check)      # --probe-send-check implies --probe-reply
+    walk_mode = not args.clip_title and not args.item_id and not probe
+    try:
+        with contextlib.ExitStack() as stack:
+            args.state_dir.mkdir(parents=True, exist_ok=True)
+            if live:        # one runner per account, taken BEFORE the first read so two runs cannot both propose
+                stack.enter_context(account_lock(args.state_dir, args.account))
+            ledger_pre = Ledger(args.state_dir / "ledger.sqlite3")
+            saved_watermarks = (
+                ledger_pre.all_clip_watermarks(args.account)
+                if (getattr(args, "delta", False) and hasattr(ledger_pre, "all_clip_watermarks"))
+                else {}
+            )
+            if live:
+                reopen_transient_unsure(ledger_pre, args.account)
+            picker_clips: list[StudioClip] = []
+            picker_groups: list[tuple[str, str, list[Comment]]] = []
+            if args.from_json:
+                comments = extract_comments(json.loads(Path(args.from_json).read_text(encoding="utf-8")))
+                source = f"file {args.from_json.name}"
+            else:
+                if not args.no_home_lock:
+                    from tools import home_lock
+                    stack.enter_context(home_lock.home_lock(
+                        args.lock_key, wait_s=0,
+                        purpose=("BL comment reply probe" if probe else
+                                 "BL comment reply" if live else "BL comment read (dry-run)")))
+                driver = StudioDriver(args.cdp, reply_surface=args.reply_surface)
+                stack.callback(driver.close)
+                driver.open_comments(args.clip_title)
+                source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'}; the page's own responses)"
+                if walk_mode:
+                    got_clips = call_optional(driver, "list_clips", max_clips=args.max_clips,
+                                              max_age_days=args.max_age_days)
+                    picker_clips = list(got_clips) if got_clips else []
+
+                def _delta_clip_dirty(c: Comment) -> bool:
+                    if not getattr(args, "delta", False):
+                        return True
+                    if not c.item_id or c.item_id not in saved_watermarks or c.item_comment_count is None:
+                        return True
+                    return c.item_comment_count > saved_watermarks[c.item_id]
+
+                if picker_clips:
+                    for idx, sc in enumerate(picker_clips):
+                        driver.open_comments(sc.title, sc.item_id)
+                        want_clip = (lambda c, iid=sc.item_id, ttl=sc.title:
+                                     bool(select_by_clip([c], item_ids=[iid] if iid else [],
+                                                         clip_title="" if iid else ttl)) and _delta_clip_dirty(c))
+                        try:
+                            clip_cs = driver.list_comments(want=want_clip, max_pages=args.max_pages)
+                        except SelectorsStale as exc:
+                            if idx > 0 and "0 comment rows" in str(exc):
+                                continue
+                            raise
+                        clip_cs = select_by_clip(clip_cs, item_ids=[sc.item_id] if sc.item_id else [],
+                                                 clip_title="" if sc.item_id else sc.title)
+                        if clip_cs:
+                            picker_groups.append((sc.item_id, sc.title or clip_cs[0].item_desc, clip_cs))
+                    comments = [c for _, _, cs in picker_groups for c in cs]
+                else:
+                    wanted = (lambda c: bool(select_by_clip([c], item_ids=args.item_id, clip_title=args.clip_title))
+                              and _delta_clip_dirty(c))
+                    comments = (driver.list_comments(want=lambda c: False, max_pages=min(args.max_pages, 2))   # a probe opens no thread
+                                if probe else driver.list_comments(want=wanted, max_pages=args.max_pages))
+            if not comments:
+                print("NO COMMENTS: the source held no comments at all. Nothing was classified.", file=sys.stderr)
+                return EXIT_ERROR
+            if not picker_clips:
+                all_comments = comments
+                comments = select_by_clip(all_comments, item_ids=args.item_id, clip_title=args.clip_title)
+                if not comments:
+                    print(f"NO MATCH: none of the {len(all_comments)} comments read is under the clip asked for "
+                          f"(--item-id {args.item_id or '-'}, --clip-title {args.clip_title!r}). Clips read:\n"
+                          f"{describe_clips(all_comments)}", file=sys.stderr)
+                    return EXIT_ERROR
+            if args.probe_reply or args.probe_send_check:
+                if args.limit:
+                    comments = comments[: args.limit]
+                return run_probe(driver, comments, live=live, surface=args.probe_surface, out=args.probe_out,
+                                 send_check=bool(args.probe_send_check))
+
+            ledger = ledger_pre
+            approved = frozenset(x.strip().lower() for x in args.approved_intents.split(",") if x.strip())
+            if picker_clips:
+                groups = picker_groups
+            elif walk_mode:
+                raw_groups = group_by_clip(comments)
+                now_utc = datetime.now(timezone.utc)
+                by_key: dict[tuple[str, str], tuple[str, str, list[Comment]]] = {}
+                candidates: list[StudioClip] = []
+                for iid, desc, cs in raw_groups:
+                    posted = clip_posted_at(iid, desc, cs, reg=reg, now=now_utc)
+                    sc = StudioClip(item_id=iid, title=desc, posted_at=posted)
+                    key = (iid, "") if iid else ("", normalize_th(desc))
+                    by_key[key] = (iid, desc, cs)
+                    candidates.append(sc)
+                chosen = select_clips_to_walk(candidates, max_clips=args.max_clips,
+                                              max_age_days=args.max_age_days, now=now_utc)
+                groups = [by_key[(sc.item_id, "") if sc.item_id else ("", normalize_th(sc.title))]
+                          for sc in chosen]
+                if not groups:
+                    print(f"NO CLIPS: 0 clips within --max-age-days {args.max_age_days} "
+                          f"(saw {len(raw_groups)} older clip(s)).", file=sys.stderr)
+                    return EXIT_OK
+            else:
+                groups = group_by_clip(comments)
+
+            delta_skipped: list[tuple[str, int, int]] = []
+            clip_counts_before: dict[str, int] = {}
+            for iid, _desc, cs in groups:
+                cc = clip_total_comment_count(cs)
+                if cc is None and iid:
+                    cc = len(cs) + sum(max(0, c.reply_count) for c in cs)
+                if iid and cc is not None:
+                    clip_counts_before[iid] = cc
+
+            if getattr(args, "delta", False):
+                active_groups: list[tuple[str, str, list[Comment]]] = []
+                for iid, desc, cs in groups:
+                    cur_cc = clip_counts_before.get(iid) if iid else None
+                    saved_cc = saved_watermarks.get(iid) if iid else None
+                    if iid and saved_cc is not None and cur_cc is not None and cur_cc <= saved_cc:
+                        delta_skipped.append((iid, cur_cc, saved_cc))
+                        continue
+                    active_groups.append((iid, desc, cs))
+                groups = active_groups
+                if delta_skipped:
+                    print(
+                        f"delta: skipped {len(delta_skipped)} unchanged clip(s) "
+                        + ", ".join(f"{iid}({cur}<={sav})" for iid, cur, sav in delta_skipped)
+                    )
+                if not groups:
+                    print("delta: 0 clips with new comments; 0 model tokens used.")
+                    if args.out:
+                        args.out.parent.mkdir(parents=True, exist_ok=True)
+                        args.out.write_text("# Delta run: 0 clips changed\n", encoding="utf-8")
+                    if args.json_out:
+                        args.json_out.write_text("[]\n", encoding="utf-8")
+                    return EXIT_OK
+
+            if not live and args.limit:
+                rem = args.limit
+                trimmed: list[tuple[str, str, list[Comment]]] = []
+                for iid, desc, cs in groups:
+                    if rem <= 0:
+                        break
+                    take = cs[:rem]
+                    if take:
+                        trimmed.append((iid, desc, take))
+                        rem -= len(take)
+                groups = trimmed
+
+            props: list[Proposal] = []
+            tables: list[tuple[str, str, Clip | None, list[Proposal]]] = []
+            clip_runs: list[tuple[str, str, str, list[Proposal]]] = []
+            pre_sent_by_clip: dict[str, set[str]] = {}
+            expanded_by_clip: dict[str, list[Comment]] = {}
+            for item_id, desc, group in groups:
+                g_clip = match_clip(desc, reg) if desc else None
+                g_clip = g_clip or clip
+                g_title = args.clip_title or desc
+                context = item_id or (g_clip.title if g_clip else (g_title or "unknown_clip"))
+                scope_intents = intents_in_scope(reg, g_clip, approved, live=False)
+                expanded_group = expand_keyword_subcomments(group, scope_intents)
+                if item_id:
+                    expanded_by_clip[item_id] = expanded_group
+                    pre_sent_by_clip[item_id] = {
+                        c.comment_id
+                        for c in expanded_group
+                        if (ledger.get(args.account, c.comment_id, "reply") or {}).get("status") == STATUS_SENT
+                    }
+                decisions = [classify(c, reg=reg, clip=g_clip, ledger=ledger, account=args.account, context=context,
+                                      approved=approved, live=live) for c in expanded_group]
+                g_props = propose(decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
+                                  clip=g_clip, clip_title=g_title)
+                # Answer keyword comments FIRST, then Gemini Gob & G Voice non-keyword comments (CEO 2026-12-17).
+                ordered_live_props = sorted(g_props, key=lambda pr: 0 if pr.category == "keyword" else 1)
+                props += g_props
+                tables.append((item_id, g_title, g_clip, g_props))
+                clip_runs.append((context, g_title, item_id, ordered_live_props))
+            apply_dm_state(props, dm_probe_for(driver, live=live, live_dm=bool(args.live_dm),
+                                               comments=comments, from_json=bool(args.from_json),
+                                               no_dm_probe=bool(getattr(args, "no_dm_probe", False))),
+                           ledger, args.account)
+            md = "\n".join(render_dryrun_md(g_props, clip_title=(f"{g_title} [item {item_id}]" if item_id else g_title),
+                                            clip=g_clip, source=source, writer_name=writer_name,
+                                            spent=getattr(writer, "spent", 0.0), header_note=args.note)
+                           for item_id, g_title, g_clip, g_props in tables)
+            if args.out:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(md, encoding="utf-8")
+            if args.json_out:
+                args.json_out.write_text(json.dumps(proposals_to_json(props), ensure_ascii=False, indent=2),
+                                         encoding="utf-8")
+            print(md)
+
+            unsure_rows = [{"id": 0, "author": p.decision.comment.author, "reason": p.decision.reason,
+                            "text": p.decision.comment.text} for p in props if p.decision.unsure]
+            card = daily_card.build_unsure_card(unsure_rows, account=args.account, day=datetime.now(TH_TZ).date(),
+                                                clip=args.clip_title)
+            if card and args.card_out:
+                args.card_out.write_text(json.dumps(card, ensure_ascii=False, indent=2), encoding="utf-8")
+            dm_n = sum(1 for p in props if p.would_dm)
+            if dm_n and args.dm_card_out:
+                dm_card = daily_card.build_first_dm_enable_card(account=args.account, day=datetime.now(TH_TZ).date(),
+                                                                candidates=dm_n, clip=args.clip_title)
+                args.dm_card_out.write_text(json.dumps(dm_card, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            if live:
+                max_act = args.limit or None
+                base_cfg = pacing.PaceConfig()
+                live_cfg = pacing.PaceConfig(
+                    per_hour=args.per_hour if getattr(args, "per_hour", 0) > 0 else base_cfg.per_hour,
+                    per_day=max(base_cfg.per_day, args.per_hour * 2) if getattr(args, "per_hour", 0) > 0 else base_cfg.per_day,
+                    gap_min_s=35 if getattr(args, "no_quiet_hours", False) else base_cfg.gap_min_s,
+                    gap_max_s=75 if getattr(args, "no_quiet_hours", False) else base_cfg.gap_max_s,
+                    quiet_start=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_start,
+                    quiet_end=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_end,
+                )
+                if len(clip_runs) == 1 and not picker_clips:
+                    ctx0, _, _, props0 = clip_runs[0]
+                    res = run_live(props0, driver, ledger, account=args.account, context=ctx0, cfg=live_cfg,
+                                   state_dir=args.state_dir, dm_enabled=bool(args.live_dm), max_actions=max_act)
+                else:
+                    def _switch_clip(idx: int, _ctx: str) -> None:
+                        if picker_clips and driver is not None:
+                            _, title_i, iid_i, _ = clip_runs[idx]
+                            driver.open_comments(title_i, iid_i)
+
+                    res = run_live_clips(
+                        [(c_ctx, c_props) for c_ctx, _, _, c_props in clip_runs],
+                        driver, ledger, account=args.account, cfg=live_cfg, state_dir=args.state_dir,
+                        dm_enabled=bool(args.live_dm), max_actions=max_act,
+                        on_clip=_switch_clip if picker_clips else None,
+                    )
+                print(f"live: replied {res.replied}, liked {res.liked}, DM'd {res.dm_sent}, skipped {res.skipped}, "
+                      f"unsure {res.unsure}, stopped={res.stopped or 'no'}")
+                for row in res.publish:      # CTO iter 6: the wire evidence goes to the log AND the run json
+                    print(f"live wire: {row['comment_id']} mechanism={row['mechanism'] or '?'} "
+                          f"posts={row['publish_posts']} {publish_line(row['publish'])}")
+                for line in res.log:
+                    print(f"live log: {line}")
+                if args.json_out:
+                    side = args.json_out.with_name(args.json_out.stem + "-live.json")
+                    side.write_text(json.dumps({"replied": res.replied, "liked": res.liked, "unsure": res.unsure,
+                                                "stopped": res.stopped, "skipped": res.skipped,
+                                                "dm_sent": res.dm_sent, "publish": res.publish,
+                                                "readback": res.readback, "log": res.log},
+                                               ensure_ascii=False, indent=2), encoding="utf-8")
+                    print(f"live wire json: {side}")
+                if res.limit_card and args.limit_card_out:
+                    args.limit_card_out.write_text(json.dumps(res.limit_card, ensure_ascii=False, indent=2),
+                                                   encoding="utf-8")
+                if (getattr(args, "backfill", False) or getattr(args, "delta", False)) and hasattr(
+                    ledger, "set_clip_watermark"
+                ):
+                    for _ctx, _ttl, iid, c_props in clip_runs:
+                        if not iid or iid not in clip_counts_before:
+                            continue
+                        actionable = [pr for pr in c_props if pr.category != "skipped" and bool(pr.reply)]
+                        unsettled = [
+                            pr
+                            for pr in actionable
+                            if not ledger.is_settled(args.account, pr.decision.comment.comment_id, "reply")
+                            or (
+                                (ledger.get(args.account, pr.decision.comment.comment_id, "reply") or {}).get("status")
+                                == STATUS_UNSURE
+                                and is_transient_unsure_reason(
+                                    str(
+                                        (ledger.get(args.account, pr.decision.comment.comment_id, "reply") or {}).get(
+                                            "reason", ""
+                                        )
+                                    )
+                                )
+                            )
+                        ]
+                        transient_unsure_props = [
+                            pr
+                            for pr in c_props
+                            if pr.decision.unsure and is_transient_unsure_reason(str(pr.decision.reason or ""))
+                        ]
+                        if unsettled or transient_unsure_props:
+                            continue
+                        pre_ids = pre_sent_by_clip.get(iid, set())
+                        newly_sent = sum(
+                            1
+                            for c in expanded_by_clip.get(iid, [])
+                            if c.comment_id not in pre_ids
+                            and (ledger.get(args.account, c.comment_id, "reply") or {}).get("status") == STATUS_SENT
+                        )
+                        new_wm = clip_counts_before[iid] + newly_sent
+                        ledger.set_clip_watermark(args.account, iid, new_wm)
+                        print(f"watermark: {iid} -> {new_wm} (base={clip_counts_before[iid]} + sent={newly_sent})")
+        return EXIT_OK
+    except LockHeld as exc:
+        print(f"LOCK: {exc}", file=sys.stderr)
+        return EXIT_LOCK
+    except Exception as exc:
+        name = type(exc).__name__
+        if name == "HomeLockHeld":
+            print(f"LOCK: {exc}", file=sys.stderr)
+            return EXIT_LOCK
+        if isinstance(exc, SelectorsStale):
+            print(f"SELECTORS STALE: {exc}", file=sys.stderr)
+            return EXIT_SELECTORS_STALE
+        if isinstance(exc, NeverClick):
+            print(f"NEVER-CLICK REFUSED: {exc}. Stopped.", file=sys.stderr)
+            return EXIT_ERROR
+        if isinstance(exc, VerificationWall):
+            print(f"VERIFICATION WALL: {exc}. Stopped; never solved.", file=sys.stderr)
+            return EXIT_CAPTCHA
+        if isinstance(exc, SignedOut):
+            print("SIGNED_OUT: the Browser Home is not signed in. Stopped; never opened a login.", file=sys.stderr)
+            return EXIT_SIGNED_OUT
+        raise
+
+
+if __name__ == "__main__":
+    sys.exit(main())
