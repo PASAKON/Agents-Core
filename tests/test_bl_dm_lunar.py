@@ -358,3 +358,46 @@ def test_b2b_broker_sales_pitch_escalates_to_needs_human_without_retail_pitch() 
         assert d.stage == "escalate_human"
         assert d.reply_text == ""
 
+
+def test_exness_partner_link_and_bio_link_zero_url_in_dm_mode() -> None:
+    pvars_partner_link = {
+        **SYNTH_PRIVATE_VARS,
+        "exness_partner_link": "https://example.invalid/a/111155019",
+    }
+    mig_hist = [
+        {"side": "peer", "text": "เทรดexnessไม่เคยได้รับรีเบทครับ"},
+        {"side": "self", "text": "สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"},
+        {"side": "peer", "text": "ย้ายพาร์ทเนอร์ครับ"},
+    ]
+    d_direct = plan_lunar_turn(mig_hist, private_vars=pvars_partner_link)
+    assert d_direct.stage == "stage3a_exness_migrate_steps"
+    assert "https://example.invalid/a/111155019" in d_direct.reply_text
+    _assert_clean_lunar_reply(d_direct.reply_text)
+
+    # Bio-link mode: ZERO https:// URLs inside TikTok DM!
+    pvars_bio = {
+        **pvars_partner_link,
+        "xm_rebate_code": "898DY",
+        "link_delivery_mode": "bio_link",
+    }
+    d_bio_mig = plan_lunar_turn(mig_hist, private_vars=pvars_bio)
+    assert "https://" not in d_bio_mig.reply_text
+    assert "โปรไฟล์ช่อง" in d_bio_mig.reply_text
+    _assert_clean_lunar_reply(d_bio_mig.reply_text)
+
+    d_bio_xm_new = plan_lunar_turn(
+        [{"side": "peer", "text": "อยากรับรีเบต XM ครับ ยังไม่มีบัญชีเลย"}],
+        private_vars=pvars_bio,
+    )
+    assert "https://" not in d_bio_xm_new.reply_text
+    assert "898DY" in d_bio_xm_new.reply_text
+    _assert_clean_lunar_reply(d_bio_xm_new.reply_text)
+
+    d_bio_ex_new = plan_lunar_turn(
+        [{"side": "peer", "text": "ขอคืนสเปรด Exness ครับ ยังไม่มีบัญชีครับ"}],
+        private_vars=pvars_bio,
+    )
+    assert "https://" not in d_bio_ex_new.reply_text
+    assert "โปรไฟล์ช่อง" in d_bio_ex_new.reply_text
+    _assert_clean_lunar_reply(d_bio_ex_new.reply_text)
+

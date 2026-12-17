@@ -518,7 +518,14 @@ def _resolve_vars(private_vars: Mapping[str, str] | None) -> dict[str, str]:
     xm_vip_existing = (raw.get("xm_vip_existing_code") or "MNVIP30").strip()
     xm_link = (raw.get("xm_link") or "{xm_link}").strip()
     exness_link = (raw.get("exness_link") or "{exness_link}").strip()
+    exness_partner_link = (raw.get("exness_partner_link") or "").strip()
     exness_partner_id = (raw.get("exness_partner_id") or "{exness_partner_id}").strip()
+    exness_partner_code = (
+        raw.get("exness_partner_code")
+        or (exness_partner_link.rstrip("/").rsplit("/", 1)[-1].split("?")[0] if "/a/" in exness_partner_link else "")
+        or exness_partner_id
+    ).strip()
+    link_delivery_mode = (raw.get("link_delivery_mode") or "direct_link").strip().lower()
     vip_link = (raw.get("vip_link") or "").strip()
     line_oa_link = (raw.get("line_oa_link") or "https://line.me/R/ti/p/@mooniex").strip()
     return {
@@ -528,7 +535,10 @@ def _resolve_vars(private_vars: Mapping[str, str] | None) -> dict[str, str]:
         "xm_vip_existing_code": xm_vip_existing,
         "xm_link": xm_link,
         "exness_link": exness_link,
+        "exness_partner_link": exness_partner_link,
         "exness_partner_id": exness_partner_id,
+        "exness_partner_code": exness_partner_code,
+        "link_delivery_mode": link_delivery_mode,
         "vip_link": vip_link,
         "line_oa_link": line_oa_link,
     }
@@ -627,10 +637,16 @@ def plan_lunar_turn(
 
     # 2. Image / Screenshot fallback rule on TikTok DM -> redirect to LINE OA @mooniex
     if SCREENSHOT_INTENT_RE.search(peer_text) or (latest_has_image and not facts.intent and not facts.broker):
-        reply = (
-            f"ในแชท TikTok ส่งรูปไม่ได้ครับ รบกวนทักมาที่ LINE OA @mooniex ได้เลยครับ\n"
-            f"กดลิงก์ {v['line_oa_link']} แล้วแจ้งว่ามาจาก TikTok เดี๋ยวแอดมินดูต่อให้ทันทีครับ"
-        )
+        if v["link_delivery_mode"] == "bio_link":
+            reply = (
+                "ในแชท TikTok ส่งรูปไม่ได้ครับ รบกวนแอด LINE ไอดี @mooniex ได้เลยครับ\n"
+                "ทักแจ้งว่ามาจาก TikTok เดี๋ยวแอดมินเปิดดูรูปและเช็คต่อให้ทันทีครับ"
+            )
+        else:
+            reply = (
+                f"ในแชท TikTok ส่งรูปไม่ได้ครับ รบกวนทักมาที่ LINE OA @mooniex ได้เลยครับ\n"
+                f"กดลิงก์ {v['line_oa_link']} แล้วแจ้งว่ามาจาก TikTok เดี๋ยวแอดมินดูต่อให้ทันทีครับ"
+            )
         return LunarDecision(
             action="reply",
             stage="tiktok_image_fallback",
@@ -901,13 +917,23 @@ def plan_lunar_turn(
 
     # 11. Stage 3A — Exness + Existing Account (MIGRATION-V2 CASE A)
     if facts.broker == "exness" and facts.has_existing_account is True:
+        partner_target = (
+            f"ลิงก์พาร์ทเนอร์ {v['exness_partner_link']}"
+            if v["exness_partner_link"]
+            else f"Partner ID {v['exness_partner_id']}"
+        )
         if facts.exness_route_preference is None:
             if facts.consecutive_admin_questions >= 2:
-                # LuNar 2-consecutive-question guard: give concise option summary + action instead of 3rd bare question
-                reply = (
-                    f"ของ Exness ย้ายพาร์ทเนอร์ได้โดยเข้า {v['exness_link']} กดแชทสีเหลืองพิมพ์ เปลี่ยน Partner\n"
-                    f"กรอกเหตุผล รีเบท และ Partner ID {v['exness_partner_id']} พออนุมัติเปิด MT5 ใหม่แล้วส่งเลขมาตรวจครับ"
-                )
+                if v["link_delivery_mode"] == "bio_link":
+                    reply = (
+                        "เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ตพิมพ์ เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ\n"
+                        "คัดลอกลิงก์พาร์ทเนอร์ Exness จากหน้าโปรไฟล์ช่องเราไปวาง พออนุมัติเปิด MT5 ใหม่ส่งเลขมาตรวจครับ"
+                    )
+                else:
+                    reply = (
+                        f"ของ Exness ย้ายพาร์ทเนอร์ได้โดยเข้าหน้าสมาชิก กดแชทสีเหลืองพิมพ์ เปลี่ยน Partner\n"
+                        f"กรอกเหตุผล รีเบท และใส่{partner_target} พออนุมัติเปิด MT5 ใหม่แล้วส่งเลขมาตรวจครับ"
+                    )
                 return LunarDecision(
                     action="reply",
                     stage="stage3a_exness_migrate_after_q_cap",
@@ -929,10 +955,21 @@ def plan_lunar_turn(
                 facts=facts_summary,
             )
         if facts.exness_route_preference == "migrate":
-            reply = (
-                f"เข้าลิงก์ {v['exness_link']} กดแชทสีเหลืองมุมขวาล่าง พิมพ์ เปลี่ยน Partner ครับ\n"
-                f"กรอกเหตุผล รีเบท กับ Partner ID {v['exness_partner_id']} พออนุมัติ 1 ถึง 3 วัน เปิด MT5 ใหม่ส่งเลขมาตรวจครับ"
-            )
+            if v["link_delivery_mode"] == "bio_link":
+                reply = (
+                    "เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ตพิมพ์ เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ\n"
+                    "คัดลอกลิงก์พาร์ทเนอร์ Exness จากลิงก์หน้าโปรไฟล์ช่องเราไปวาง อนุมัติแล้วเปิด MT5 ใหม่ส่งเลขมาตรวจครับ"
+                )
+            elif v["exness_partner_link"]:
+                reply = (
+                    f"เข้าหน้าสมาชิก Exness กดแชทสีเหลืองมุมขวาล่าง พิมพ์ เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ\n"
+                    f"ช่องพาร์ทเนอร์ใหม่ใส่ {v['exness_partner_link']} พออนุมัติ 1 ถึง 3 วัน เปิด MT5 ใหม่ส่งเลขมาตรวจครับ"
+                )
+            else:
+                reply = (
+                    f"เข้าลิงก์ {v['exness_link']} กดแชทสีเหลืองมุมขวาล่าง พิมพ์ เปลี่ยน Partner ครับ\n"
+                    f"กรอกเหตุผล รีเบท กับ Partner ID {v['exness_partner_id']} พออนุมัติ 1 ถึง 3 วัน เปิด MT5 ใหม่ส่งเลขมาตรวจครับ"
+                )
             return LunarDecision(
                 action="reply",
                 stage="stage3a_exness_migrate_steps",
@@ -942,10 +979,16 @@ def plan_lunar_turn(
                 facts=facts_summary,
             )
         # facts.exness_route_preference == "new_account"
-        reply = (
-            f"ใช้ชื่อ เบอร์ และบัตรเดิมได้เลยครับ แค่ใช้อีเมลใหม่สมัครผ่าน {v['exness_link']}\n"
-            f"เปิดบัญชี MT5 Standard ได้เลย บัญชีเก่าไม่ต้องปิดครับ เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
-        )
+        if v["link_delivery_mode"] == "bio_link":
+            reply = (
+                "ใช้ชื่อ เบอร์ และบัตรเดิมได้เลยครับ แค่ใช้อีเมลใหม่กดสมัคร Exness ผ่านลิงก์หน้าโปรไฟล์ช่องเรา\n"
+                "เปิดบัญชี MT5 Standard ได้เลย บัญชีเก่าไม่ต้องปิดครับ เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
+            )
+        else:
+            reply = (
+                f"ใช้ชื่อ เบอร์ และบัตรเดิมได้เลยครับ แค่ใช้อีเมลใหม่สมัครผ่าน {v['exness_link']}\n"
+                f"เปิดบัญชี MT5 Standard ได้เลย บัญชีเก่าไม่ต้องปิดครับ เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
+            )
         return LunarDecision(
             action="reply",
             stage="stage3a_exness_new_email_steps",
@@ -979,10 +1022,16 @@ def plan_lunar_turn(
 
     # 13. Stage 3C — New User Registration (has_existing_account is False)
     if facts.broker == "exness":
-        reply = (
-            f"สมัครเปิดบัญชี Exness ผ่านลิงก์นี้ได้เลยครับ {v['exness_link']}\n"
-            f"ยืนยันตัวตนแล้วเปิดบัญชีจริง MT5 Standard เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจได้เลยครับ"
-        )
+        if v["link_delivery_mode"] == "bio_link":
+            reply = (
+                "กดลิงก์ที่หน้าโปรไฟล์ช่อง @black_liquidity แล้วเลือกปุ่มสมัครเปิดบัญชี Exness ได้เลยครับ\n"
+                "ยืนยันตัวตนแล้วเปิดบัญชีจริง MT5 Standard เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจได้เลยครับ"
+            )
+        else:
+            reply = (
+                f"สมัครเปิดบัญชี Exness ผ่านลิงก์นี้ได้เลยครับ {v['exness_link']}\n"
+                f"ยืนยันตัวตนแล้วเปิดบัญชีจริง MT5 Standard เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจได้เลยครับ"
+            )
         return LunarDecision(
             action="reply",
             stage="stage3c_exness_new_registration",
@@ -993,10 +1042,16 @@ def plan_lunar_turn(
         )
 
     xm_code = v["xm_vip_new_code"] if facts.intent == "vip" else v["xm_rebate_code"]
-    reply = (
-        f"สมัครเปิดบัญชี XM ผ่านลิงก์นี้ได้เลยครับ {v['xm_link']}\n"
-        f"เลือกบัญชี MT5 Standard Leverage 1:1000 ช่องรหัสพันธมิตรกรอก {xm_code} แล้วส่งเลข MT5 ID มาตรวจครับ"
-    )
+    if v["link_delivery_mode"] == "bio_link":
+        reply = (
+            f"เข้าแอปหรือเว็บ XM กดสมัครเปิดบัญชีจริง MT5 Standard Leverage 1:1000 ได้เลยครับ\n"
+            f"สำคัญคือช่องรหัสพันธมิตรให้กรอกรหัส {xm_code} เสร็จแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
+        )
+    else:
+        reply = (
+            f"สมัครเปิดบัญชี XM ผ่านลิงก์นี้ได้เลยครับ {v['xm_link']}\n"
+            f"เลือกบัญชี MT5 Standard Leverage 1:1000 ช่องรหัสพันธมิตรกรอก {xm_code} แล้วส่งเลข MT5 ID มาตรวจครับ"
+        )
     return LunarDecision(
         action="reply",
         stage="stage3c_xm_new_registration",
