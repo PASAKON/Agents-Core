@@ -62,6 +62,13 @@ CREATE INDEX IF NOT EXISTS idx_actions_status ON actions(account, status);
 CREATE INDEX IF NOT EXISTS idx_actions_text ON actions(account, kind, updated_at);
 CREATE INDEX IF NOT EXISTS idx_actions_author ON actions(account, context, author);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS clip_watermarks (
+    account            TEXT NOT NULL,
+    item_id            TEXT NOT NULL,
+    last_comment_count INTEGER NOT NULL,
+    updated_at         TEXT NOT NULL,
+    PRIMARY KEY(account, item_id)
+);
 """
 
 _WS_RE = re.compile(r"[\s​-‏﻿]+")
@@ -390,3 +397,70 @@ class Ledger:
             return
         with self._conn() as c:
             c.executemany("UPDATE actions SET card_sent_on=? WHERE id=?", [(on_date, i) for i in ids])
+
+    # -- transient unsure retry & clip high-water marks (CEO 2026-12-18) ----------------
+    def author_reply_rows(self, account: str, context: str, author: str) -> list[dict]:
+        """All reply rows for (account, context, author), used to distinguish permanent vs transient unsure."""
+        if not author:
+            return []
+        with self._conn() as c:
+            c.row_factory = sqlite3.Row
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM actions WHERE account=? AND kind='reply' AND context=? AND author=?",
+                (account, context, author),
+            ).fetchall()]
+
+    def unlock_for_retry(self, account: str, subject: str, note_prefix: str = "retry_unlocked") -> bool:
+        """Transition a transient `unsure` reply row to `retry_ok` and remove stale skip rows for `subject`."""
+        now = self._now()
+        with self._conn() as c:
+            c.execute("BEGIN IMMEDIATE;")
+            try:
+                cur1 = c.execute(
+                    "UPDATE actions SET status=?, reason=? || ':' || substr(reason, 1, 180), updated_at=?"
+                    " WHERE account=? AND subject=? AND kind='reply' AND status=?",
+                    (STATUS_RETRY_OK, note_prefix, now, account, subject, STATUS_UNSURE),
+                )
+                cur2 = c.execute(
+                    "DELETE FROM actions WHERE account=? AND subject=? AND kind='skip'"
+                    " AND (status=? OR reason LIKE 'already_in_ledger:unsure%')",
+                    (account, subject, STATUS_UNSURE),
+                )
+                c.execute("COMMIT;")
+                return (cur1.rowcount + cur2.rowcount) > 0
+            except Exception:
+                c.execute("ROLLBACK;")
+                raise
+
+    def get_clip_watermark(self, account: str, item_id: str) -> int | None:
+        if not item_id:
+            return None
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT last_comment_count FROM clip_watermarks WHERE account=? AND item_id=?",
+                (account, item_id),
+            ).fetchone()
+            return int(row[0]) if row is not None else None
+
+    def set_clip_watermark(self, account: str, item_id: str, comment_count: int) -> None:
+        if not item_id:
+            return
+        now = self._now()
+        with self._conn() as c:
+            c.execute(
+                "INSERT INTO clip_watermarks (account, item_id, last_comment_count, updated_at)"
+                " VALUES (?,?,?,?)"
+                " ON CONFLICT(account, item_id) DO UPDATE SET"
+                " last_comment_count=excluded.last_comment_count, updated_at=excluded.updated_at",
+                (account, item_id, max(0, int(comment_count)), now),
+            )
+
+    def all_clip_watermarks(self, account: str) -> dict[str, int]:
+        with self._conn() as c:
+            return {
+                str(r[0]): int(r[1])
+                for r in c.execute(
+                    "SELECT item_id, last_comment_count FROM clip_watermarks WHERE account=?",
+                    (account,),
+                ).fetchall()
+            }

@@ -372,6 +372,8 @@ class Comment:
     item_desc: str = ""                # that clip's caption as TikTok returns it
     author_name: str = ""              # the display name (user.nickname): the old-design page shows it where it shows no link
     item_created_at: str = ""          # the clip's own createTime / posted timestamp when the source carries one
+    item_comment_count: int | None = None   # item.commentCount from commentsV2 (top-level + replies total on that clip)
+    reply_to_reply_id: str = ""        # when a sub-reply inside a thread answers a specific sibling reply (cid)
 
     @property
     def creator_replied(self) -> bool:
@@ -422,6 +424,11 @@ def _comment_from_raw(raw: dict, our_handles: frozenset[str]) -> Comment:
     replies = [_comment_from_raw(r, our_handles) for r in reply_list] if isinstance(reply_list, list) else []
     item = raw.get("item") if isinstance(raw.get("item"), dict) else {}
     count = _first(raw, ("reply_count", "replyCount", "reply_comment_total", "reply_total", "children_count"))
+    item_cc = _first(item, ("commentCount", "comment_count"))
+    if item_cc is None:
+        item_cc = raw.get("item_comment_count")
+    parsed_item_cc = int(item_cc) if isinstance(item_cc, (int, float, str)) and str(item_cc).strip().isdigit() else None
+    r2r = str(_first(raw, ("reply_to_reply_id", "replyToReplyId")) or "").strip()
     return Comment(
         comment_id=str(cid),
         author=_handle_of(raw),
@@ -440,6 +447,8 @@ def _comment_from_raw(raw: dict, our_handles: frozenset[str]) -> Comment:
         author_name=_nickname_of(raw),
         item_created_at=str(_first(item, ("createTime", "create_time", "posted_at", "posted"))
                             or raw.get("item_created_at") or ""),
+        item_comment_count=parsed_item_cc,
+        reply_to_reply_id="" if r2r in ("", "0") else r2r,
     )
 
 
@@ -593,6 +602,111 @@ def intents_in_scope(reg: Registry, clip: Clip | None, approved: frozenset[str],
     return out
 
 
+_TRANSIENT_UNSURE_MARKERS = (
+    "verify_failed",
+    "timeouterror",
+    "stepfailed",
+    "thread_unreadable",
+    "no_acceptable_text",
+    "gemini_unavailable",
+    "gemini http",
+    "gemini unreachable",
+    "openrouter http",
+    "openrouter unreachable",
+    "model_unparseable",
+    "recheck_error",
+    "recheck_inconclusive",
+)
+_PERMANENT_HOLD_MARKERS = (
+    "scam_accusation",
+    "political_or_named_official",
+)
+
+
+def is_transient_unsure_reason(reason: str) -> bool:
+    """True when an `unsure` ledger row came from a transient browser/network/API error (e.g. HTTP 404/429/5xx,
+    TimeoutError, StepFailed, thread_unreadable, no_acceptable_text) rather than a policy/human hold."""
+    low = (reason or "").casefold()
+    if not low or any(m in low for m in _PERMANENT_HOLD_MARKERS):
+        return False
+    return any(m in low for m in _TRANSIENT_UNSURE_MARKERS)
+
+
+def reopen_transient_unsure(ledger: Ledger, account: str) -> int:
+    """Unlock transient `unsure` rows to `retry_ok` before a live run so comments like `mum2391` are retried
+    (after live `creator_replied` verification), while permanent policy holds remain untouched."""
+    unlocked = 0
+    seen_subjects: set[str] = set()
+    for row in ledger.rows_by_status(account, STATUS_UNSURE):
+        subj = str(row.get("subject") or "")
+        if not subj or subj in seen_subjects:
+            continue
+        if is_transient_unsure_reason(str(row.get("reason") or "")):
+            seen_subjects.add(subj)
+            if hasattr(ledger, "unlock_for_retry") and ledger.unlock_for_retry(account, subj):
+                unlocked += 1
+    return unlocked
+
+
+def _author_blocked_on_clip(ledger: Ledger, account: str, context: str, author: str) -> bool:
+    """True when we already sent/queued a reply (or hold a non-transient unsure) for `author` on `context`."""
+    if not author:
+        return False
+    if hasattr(ledger, "author_reply_rows"):
+        for r in ledger.author_reply_rows(account, context, author):
+            st = str(r.get("status") or "")
+            if st in (STATUS_SENDING, STATUS_SENT):
+                return True
+            if st == STATUS_UNSURE and not is_transient_unsure_reason(str(r.get("reason") or "")):
+                return True
+        return False
+    return ledger.replied_to_author(account, context, author)
+
+
+def expand_keyword_subcomments(comments: list[Comment], intents: list[Intent]) -> list[Comment]:
+    """Return top-level comments plus ONLY loaded sub-comments that match a keyword/typo (CEO 2026-12-18).
+    General user-to-user sub-comment chatter is 100% ignored with 0 model tokens."""
+    out: list[Comment] = []
+    for c in comments:
+        out.append(c)
+        if not c.replies:
+            continue
+        for idx, r in enumerate(c.replies):
+            if r.is_ours:
+                continue
+            if match_keywords(r.text, intents) is None:
+                continue
+            if not r.parent_id:
+                r.parent_id = c.comment_id
+            if not r.item_id:
+                r.item_id = c.item_id
+            if not r.item_desc:
+                r.item_desc = c.item_desc
+            if not r.creator_replied:
+                # Check if a sibling reply from our account already answered this specific sub-comment
+                handle_l = (r.author or "").casefold()
+                nick_l = (r.author_name or "").casefold()
+                for sib in c.replies[idx + 1:]:
+                    if not sib.is_ours:
+                        continue
+                    sib_txt = (sib.text or "").casefold()
+                    if (
+                        (sib.reply_to_reply_id and sib.reply_to_reply_id == r.comment_id)
+                        or (handle_l and f"@{handle_l}" in sib_txt)
+                        or (nick_l and len(nick_l) >= 2 and nick_l in sib_txt)
+                    ):
+                        r.replies = [*r.replies, sib]
+                        break
+            out.append(r)
+    return out
+
+
+def clip_total_comment_count(comments: list[Comment]) -> int | None:
+    """Authoritative total comment count for a clip from `commentsV2` (`item.commentCount`), or None if absent."""
+    counts = [c.item_comment_count for c in comments if c.item_comment_count is not None]
+    return max(counts) if counts else None
+
+
 def classify(
     c: Comment,
     *,
@@ -613,7 +727,8 @@ def classify(
         return skip("hidden_comment")
     if ledger is not None and ledger.is_settled(account, c.comment_id, "reply"):
         row = ledger.get(account, c.comment_id, "reply") or {}
-        return skip(f"already_in_ledger:{row.get('status', '?')}")
+        if not (row.get("status") == STATUS_UNSURE and is_transient_unsure_reason(str(row.get("reason") or ""))):
+            return skip(f"already_in_ledger:{row.get('status', '?')}")
     # "already answered" covers BOTH routes the account owner answers by: our script (its own ledger row above,
     # and our handle in the thread) and the CEO/BL replying BY HAND in the app (CEO 17 Dec) — a reply of ours in
     # the thread, however it was written, means this comment is answered. Our handle is what tells them apart.
@@ -621,7 +736,7 @@ def classify(
         return skip("already_answered")                       # by hand or by the bot: we cannot tell, both mean skip
     if not c.replies_loaded and c.reply_count > 0:
         return skip("replies_not_loaded", unsure=True)        # cannot prove nobody answered: fail closed
-    if ledger is not None and ledger.replied_to_author(account, context, c.author):
+    if ledger is not None and _author_blocked_on_clip(ledger, account, context, c.author):
         return skip("same_user_same_clip")
     letters = normalize_th(c.text)
     if not letters:
@@ -987,7 +1102,7 @@ class GeminiWriter:
     GEMINI_USD_PER_M_IN, GEMINI_USD_PER_M_OUT = 0.30, 2.50
 
     def __init__(self, api_key: str, *, max_usd: float = DEFAULT_MAX_USD, model: str = GEMINI_MODEL,
-                 transport: Callable[[str, dict, dict], dict] = _http_post_gemini_json):
+                 transport: Callable[[str, dict, dict], dict] | None = None):
         if not api_key:
             raise ValueError("no gemini api key")
         self._key = api_key
@@ -1035,8 +1150,9 @@ class GeminiWriter:
             "generationConfig": gen_cfg,
         }
         url = GEMINI_URL_TMPL.format(model=self.model)
+        post_fn = self._transport or _http_post_gemini_json
         try:
-            resp = self._transport(
+            resp = post_fn(
                 url,
                 {"x-goog-api-key": self._key, "Content-Type": "application/json"},
                 body,
@@ -2175,6 +2291,7 @@ PROFILE_URL = "https://www.tiktok.com/@{handle}"
 # touch its signature: we only LISTEN to the page's own responses, and make the page ask for the next 20 by
 # scrolling the last comment into view, as a person does.
 COMMENTS_API_PREFIX = "/tiktokstudio/api/web/comment"       # commentsV2, and any sibling the page itself calls
+REPLY_LIST_API_PREFIX = "/api/comment/list/reply"           # consumer reply-list endpoint fired by "View N replies"
 DEFAULT_MAX_PAGES = 12                                       # 20 comments a page
 DEFAULT_MAX_CLIPS = 10                                       # walk at most this many clips when no clip is named
 DEFAULT_MAX_AGE_DAYS = 14                                    # skip clips older than this when walking clips
@@ -3198,7 +3315,8 @@ class StudioDriver:
     def _on_response(self, resp: Any) -> None:
         """Remember a response whose path is the comments API. No I/O here: parsing happens in _drain."""
         try:
-            if urlsplit(resp.url).path.startswith(COMMENTS_API_PREFIX):
+            p = urlsplit(resp.url).path
+            if p.startswith(COMMENTS_API_PREFIX) or p.startswith(REPLY_LIST_API_PREFIX):
                 self._responses.append(resp)
         except Exception:
             pass
@@ -3300,7 +3418,10 @@ class StudioDriver:
         for r in th.replies:
             if str(r.comment_id) == want or (r.parent_id and str(r.parent_id) == want):
                 return True
-        return False if th.replies_loaded else None
+        # When commentsV2 still caches replyCount=0 right after publish (or Contabo hits bdturing-verify on
+        # /api/comment/list/reply/), th.replies is [] because no reply list was actually read — return None
+        # (unreadable/pending) rather than falsely claiming `not_visible`.
+        return False if (th.replies_loaded and bool(th.replies)) else None
 
     def _wait_publish(self, answers_before: int, timeout_ms: int) -> dict | None:
         """Wait for the answer to a publish POST made after the `answers_before` answers the page already had.
@@ -3478,7 +3599,7 @@ class StudioDriver:
             for raw in body.get("comments", []):
                 if not isinstance(raw, dict):
                     continue
-                cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("id") or "")
+                cid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("cid") or raw.get("id") or "")
                 if cid and cid not in seen:
                     seen.add(cid)
                     out.append(raw)
@@ -3508,24 +3629,44 @@ class StudioDriver:
         comments = extract_comments({"comments": self._flatten(bodies)}, self.our_handles)
         self._known = {c.comment_id: c for c in comments}
         self._load_replies([c for c in comments if c.reply_count > 0 and (want is None or want(c))])
+        for c in comments:
+            for r in c.replies:
+                self._known.setdefault(r.comment_id, r)
         return comments
 
     def _scroll_for_more(self) -> list[dict]:
-        """Scroll the last comment cell into view, as a person does, and take what the page asks for."""
-        rows = pick(self.page, "row")
-        n = rows.count()
-        if not n:
-            return []
-        self._wait(900, 2200)
-        try:
-            rows.nth(n - 1).scroll_into_view_if_needed(timeout=5000)
-        except Exception:        # a row still animating is "not stable" (seen live, 1 run in 9): the nudge below asks instead
-            pass
-        got = self._poll(6000)
-        if not got:                                           # already in view: nudge the list once, like a wheel
+        """Scroll the virtualised comment list up to 4 sub-steps until the page fetches the next commentsV2 batch."""
+        for step in range(4):
+            rows = pick(self.page, "row")
+            n = rows.count()
+            if not n:
+                return []
+            if step == 0:
+                self._wait(900, 2200)
+            else:
+                self._wait(300, 650)
+            last = rows.nth(n - 1)
+            try:
+                last.scroll_into_view_if_needed(timeout=5000)
+            except Exception:    # a row still animating is "not stable": the wheel nudge below asks instead
+                pass
+            got = self._poll(3500 if step else 5000)
+            if got:
+                return got
+            try:
+                box = last.bounding_box()
+                if box:
+                    self.page.mouse.move(
+                        box["x"] + min(80.0, max(10.0, box["width"] / 2.0)),
+                        box["y"] + min(12.0, max(4.0, box["height"] / 2.0)),
+                    )
+            except Exception:
+                pass
             self.page.mouse.wheel(0, 1400)
-            got = self._poll(4000)
-        return got
+            got = self._poll(3500)
+            if got:
+                return got
+        return []
 
     # ---- replies: the page's own "view replies" control, listened to --------------------------------
     def _row_index(self, c: Comment) -> int | None:
@@ -3550,7 +3691,7 @@ class StudioDriver:
         replies_loaded=False, which classify() turns into 'replies_not_loaded' (unsure): fail closed."""
         top_ids = set(self._known)
         for c in parents[:40]:
-            row = self._row_for(c)
+            row = self._find_row(c)
             ctl = self._expand_control(row) if row is not None else None
             if ctl is None:
                 continue
@@ -3561,14 +3702,30 @@ class StudioDriver:
                 raise
             except Exception:
                 continue
+            polled = self._poll(5000)
+            if not polled:
+                # Studio's TUX button often requires a bubbling DOM click event when covered or virtualised
+                row2 = self._row_for(c)
+                ctl2 = self._expand_control(row2) if row2 is not None else None
+                if ctl2 is not None:
+                    try:
+                        label = control_label(ctl2)
+                        refuse_never_click(label)
+                        if _EXPAND_OK_RE.search(label):
+                            self._click(ctl2, "expand", how="dispatch")
+                            polled = self._poll(4000)
+                    except NeverClick:
+                        raise
+                    except Exception:
+                        pass
             reps: list[Comment] = []
-            for body in self._poll(5000):
+            for body in polled:
                 # The page may also fetch the NEXT LIST PAGE meanwhile (opening a thread scrolls the list). A
                 # comment counts as a reply of `c` only when it names `c` as its parent, or its response answered
                 # a request that carries c's id. Anything else is not ours to attach: it is dropped.
                 from_this_request = c.comment_id in str(body.get("__url", ""))
                 for raw in self._flatten([body]):
-                    rid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("id") or "")
+                    rid = str(raw.get("commentId") or raw.get("comment_id") or raw.get("cid") or raw.get("id") or "")
                     if rid == c.comment_id:                   # the parent echoed with its replies nested inside
                         reps += _comment_from_raw(raw, self.our_handles).replies
                     elif rid in top_ids:
@@ -3599,10 +3756,17 @@ class StudioDriver:
         nested comment is never found and the run would mark it unreadable."""
         self.open_comments(self._clip_title, self._clip_item_id)
         self._guard_page()
+        target_top = parent_id or comment_id
         wanted = (lambda c: c.comment_id in (comment_id, parent_id)) if parent_id else \
                  (lambda c: c.comment_id == comment_id)
-        cs = self.list_comments(want=wanted, stop_at=comment_id)
-        return next((c for c in cs if c.comment_id == comment_id), None)
+        cs = self.list_comments(want=wanted, stop_at=target_top)
+        top = next((c for c in cs if c.comment_id == comment_id), None)
+        if top is not None or not parent_id:
+            return top
+        parent = next((c for c in cs if c.comment_id == parent_id), None)
+        if parent is None:
+            return None
+        return next((r for r in parent.replies if r.comment_id == comment_id), None)
 
     @staticmethod
     def _own(row: Any):
@@ -3956,6 +4120,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--no-quiet-hours", action="store_true", help="allow CEO-ordered live runs during 00:00-07:00 TH")
     p.add_argument("--per-hour", type=int, default=0, help="override hourly reply cap when >0")
+    sweep = p.add_mutually_exclusive_group()
+    sweep.add_argument("--backfill", action="store_true",
+                       help="one-time backfill sweep: walk all clips in scope, answer pending comments, and stamp "
+                            "clip_watermarks in SQLite")
+    sweep.add_argument("--delta", action="store_true",
+                       help="delta high-water mark mode (normal schedule): skip 100%% of clips whose commentCount "
+                            "did not increase since clip_watermarks, spending 0 model tokens on unchanged clips")
     p.add_argument("--out", type=Path, help="write the dry-run table (Markdown) here")
     p.add_argument("--json-out", type=Path)
     p.add_argument("--card-out", type=Path, help="write the daily unsure card (JSON); never sends it")
@@ -4085,6 +4256,14 @@ def main(argv: list[str] | None = None) -> int:
             args.state_dir.mkdir(parents=True, exist_ok=True)
             if live:        # one runner per account, taken BEFORE the first read so two runs cannot both propose
                 stack.enter_context(account_lock(args.state_dir, args.account))
+            ledger_pre = Ledger(args.state_dir / "ledger.sqlite3")
+            saved_watermarks = (
+                ledger_pre.all_clip_watermarks(args.account)
+                if (getattr(args, "delta", False) and hasattr(ledger_pre, "all_clip_watermarks"))
+                else {}
+            )
+            if live:
+                reopen_transient_unsure(ledger_pre, args.account)
             picker_clips: list[StudioClip] = []
             picker_groups: list[tuple[str, str, list[Comment]]] = []
             if args.from_json:
@@ -4105,12 +4284,20 @@ def main(argv: list[str] | None = None) -> int:
                     got_clips = call_optional(driver, "list_clips", max_clips=args.max_clips,
                                               max_age_days=args.max_age_days)
                     picker_clips = list(got_clips) if got_clips else []
+
+                def _delta_clip_dirty(c: Comment) -> bool:
+                    if not getattr(args, "delta", False):
+                        return True
+                    if not c.item_id or c.item_id not in saved_watermarks or c.item_comment_count is None:
+                        return True
+                    return c.item_comment_count > saved_watermarks[c.item_id]
+
                 if picker_clips:
                     for idx, sc in enumerate(picker_clips):
                         driver.open_comments(sc.title, sc.item_id)
                         want_clip = (lambda c, iid=sc.item_id, ttl=sc.title:
                                      bool(select_by_clip([c], item_ids=[iid] if iid else [],
-                                                         clip_title="" if iid else ttl)))
+                                                         clip_title="" if iid else ttl)) and _delta_clip_dirty(c))
                         try:
                             clip_cs = driver.list_comments(want=want_clip, max_pages=args.max_pages)
                         except SelectorsStale as exc:
@@ -4123,7 +4310,8 @@ def main(argv: list[str] | None = None) -> int:
                             picker_groups.append((sc.item_id, sc.title or clip_cs[0].item_desc, clip_cs))
                     comments = [c for _, _, cs in picker_groups for c in cs]
                 else:
-                    wanted = lambda c: bool(select_by_clip([c], item_ids=args.item_id, clip_title=args.clip_title))  # noqa: E731
+                    wanted = (lambda c: bool(select_by_clip([c], item_ids=args.item_id, clip_title=args.clip_title))
+                              and _delta_clip_dirty(c))
                     comments = (driver.list_comments(want=lambda c: False, max_pages=min(args.max_pages, 2))   # a probe opens no thread
                                 if probe else driver.list_comments(want=wanted, max_pages=args.max_pages))
             if not comments:
@@ -4143,7 +4331,7 @@ def main(argv: list[str] | None = None) -> int:
                 return run_probe(driver, comments, live=live, surface=args.probe_surface, out=args.probe_out,
                                  send_check=bool(args.probe_send_check))
 
-            ledger = Ledger(args.state_dir / "ledger.sqlite3")
+            ledger = ledger_pre
             approved = frozenset(x.strip().lower() for x in args.approved_intents.split(",") if x.strip())
             if picker_clips:
                 groups = picker_groups
@@ -4169,6 +4357,39 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 groups = group_by_clip(comments)
 
+            delta_skipped: list[tuple[str, int, int]] = []
+            clip_counts_before: dict[str, int] = {}
+            for iid, _desc, cs in groups:
+                cc = clip_total_comment_count(cs)
+                if cc is None and iid:
+                    cc = len(cs) + sum(max(0, c.reply_count) for c in cs)
+                if iid and cc is not None:
+                    clip_counts_before[iid] = cc
+
+            if getattr(args, "delta", False):
+                active_groups: list[tuple[str, str, list[Comment]]] = []
+                for iid, desc, cs in groups:
+                    cur_cc = clip_counts_before.get(iid) if iid else None
+                    saved_cc = saved_watermarks.get(iid) if iid else None
+                    if iid and saved_cc is not None and cur_cc is not None and cur_cc <= saved_cc:
+                        delta_skipped.append((iid, cur_cc, saved_cc))
+                        continue
+                    active_groups.append((iid, desc, cs))
+                groups = active_groups
+                if delta_skipped:
+                    print(
+                        f"delta: skipped {len(delta_skipped)} unchanged clip(s) "
+                        + ", ".join(f"{iid}({cur}<={sav})" for iid, cur, sav in delta_skipped)
+                    )
+                if not groups:
+                    print("delta: 0 clips with new comments; 0 model tokens used.")
+                    if args.out:
+                        args.out.parent.mkdir(parents=True, exist_ok=True)
+                        args.out.write_text("# Delta run: 0 clips changed\n", encoding="utf-8")
+                    if args.json_out:
+                        args.json_out.write_text("[]\n", encoding="utf-8")
+                    return EXIT_OK
+
             if not live and args.limit:
                 rem = args.limit
                 trimmed: list[tuple[str, str, list[Comment]]] = []
@@ -4184,13 +4405,24 @@ def main(argv: list[str] | None = None) -> int:
             props: list[Proposal] = []
             tables: list[tuple[str, str, Clip | None, list[Proposal]]] = []
             clip_runs: list[tuple[str, str, str, list[Proposal]]] = []
+            pre_sent_by_clip: dict[str, set[str]] = {}
+            expanded_by_clip: dict[str, list[Comment]] = {}
             for item_id, desc, group in groups:
                 g_clip = match_clip(desc, reg) if desc else None
                 g_clip = g_clip or clip
                 g_title = args.clip_title or desc
                 context = item_id or (g_clip.title if g_clip else (g_title or "unknown_clip"))
+                scope_intents = intents_in_scope(reg, g_clip, approved, live=False)
+                expanded_group = expand_keyword_subcomments(group, scope_intents)
+                if item_id:
+                    expanded_by_clip[item_id] = expanded_group
+                    pre_sent_by_clip[item_id] = {
+                        c.comment_id
+                        for c in expanded_group
+                        if (ledger.get(args.account, c.comment_id, "reply") or {}).get("status") == STATUS_SENT
+                    }
                 decisions = [classify(c, reg=reg, clip=g_clip, ledger=ledger, account=args.account, context=context,
-                                      approved=approved, live=live) for c in group]
+                                      approved=approved, live=live) for c in expanded_group]
                 g_props = propose(decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
                                   clip=g_clip, clip_title=g_title)
                 # Answer keyword comments FIRST, then Gemini Gob & G Voice non-keyword comments (CEO 2026-12-17).
@@ -4271,6 +4503,46 @@ def main(argv: list[str] | None = None) -> int:
                 if res.limit_card and args.limit_card_out:
                     args.limit_card_out.write_text(json.dumps(res.limit_card, ensure_ascii=False, indent=2),
                                                    encoding="utf-8")
+                if (getattr(args, "backfill", False) or getattr(args, "delta", False)) and hasattr(
+                    ledger, "set_clip_watermark"
+                ):
+                    for _ctx, _ttl, iid, c_props in clip_runs:
+                        if not iid or iid not in clip_counts_before:
+                            continue
+                        actionable = [pr for pr in c_props if pr.category != "skipped" and bool(pr.reply)]
+                        unsettled = [
+                            pr
+                            for pr in actionable
+                            if not ledger.is_settled(args.account, pr.decision.comment.comment_id, "reply")
+                            or (
+                                (ledger.get(args.account, pr.decision.comment.comment_id, "reply") or {}).get("status")
+                                == STATUS_UNSURE
+                                and is_transient_unsure_reason(
+                                    str(
+                                        (ledger.get(args.account, pr.decision.comment.comment_id, "reply") or {}).get(
+                                            "reason", ""
+                                        )
+                                    )
+                                )
+                            )
+                        ]
+                        transient_unsure_props = [
+                            pr
+                            for pr in c_props
+                            if pr.decision.unsure and is_transient_unsure_reason(str(pr.decision.reason or ""))
+                        ]
+                        if unsettled or transient_unsure_props:
+                            continue
+                        pre_ids = pre_sent_by_clip.get(iid, set())
+                        newly_sent = sum(
+                            1
+                            for c in expanded_by_clip.get(iid, [])
+                            if c.comment_id not in pre_ids
+                            and (ledger.get(args.account, c.comment_id, "reply") or {}).get("status") == STATUS_SENT
+                        )
+                        new_wm = clip_counts_before[iid] + newly_sent
+                        ledger.set_clip_watermark(args.account, iid, new_wm)
+                        print(f"watermark: {iid} -> {new_wm} (base={clip_counts_before[iid]} + sent={newly_sent})")
         return EXIT_OK
     except LockHeld as exc:
         print(f"LOCK: {exc}", file=sys.stderr)
