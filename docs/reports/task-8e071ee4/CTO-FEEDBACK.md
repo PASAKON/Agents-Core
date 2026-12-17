@@ -24,3 +24,9 @@ FAILED tests/test_bl_dm.py::test_cli_defense_test_inbox_open_read_opens_read_and
 ```
 - Peer bubble with an avatar <img> reads text "" and has_image True: the bubble text is dropped when media is detected, and something in `_media_kind`/`_MEDIA_SEL` (not `_has_non_avatar_image`, which returns False here) flags the avatar. Trace it against tests/fixtures/bl_dm/chat_opened.html with the fake matcher in tests/test_bl_dm.py; never drop text because an image is present.
 - The two KeyError intent failures follow from the empty text. Fix, keep everything else. Write REPORT.md §Iteration 5.
+
+## CTO iter 6, 17 Dec — 66/66 tests pass; live read finds 0 rows
+CTO live runs (same home, minutes apart, both rc=0, nothing typed or sent):
+- `probe --cdp-url http://127.0.0.1:9282` → chat frame `/messages?allow_label=true&lang=en&scene=business` found, `dm-new-conversation-item: 26`, `unread: 2`.
+- `defense-test --inbox --open-read --limit 30 --cdp-url http://127.0.0.1:9282 --out …` → `row_count 0, opened_count 0`.
+So `defense-test --inbox` does not use the path `probe` uses (frame by URL path + the 30 s pumped wait for the first row). Make both go through ONE function (the probe's), add a test that fails if defense-test's read skips the frame wait, and keep the unread refusal. Write REPORT.md §Iteration 6.
