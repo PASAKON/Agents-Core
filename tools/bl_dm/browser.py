@@ -48,6 +48,17 @@ FRAME_LOAD_POLLS = 20          # × FRAME_POLL_S ≈ 30 s of waiting before we c
 FRAME_POLL_S = 1.5
 CENSUS_MAX = 400               # data-e2e values listed per frame; enough to pin selectors, bounded
 
+# ── the network census (CTO iter 3, 2026-12-17) ─────────────────────────────────────────────────
+# In Playwright's SYNC API an event handler runs only while a Playwright call is pumping, so a
+# `time.sleep` wait sees nothing and a page can look empty because nothing ran at all. Every wait in
+# this driver is therefore `page.wait_for_timeout`, and the chat XHRs are recorded so that "the frame
+# rendered no rows" can be told apart from "the call that fills it never came back".
+NETWORK_PATH_RE = re.compile(r"im/|conversation", re.I)
+NETWORK_MAX = 40               # rows recorded; past this only the matched count grows (bounded)
+NETWORK_KEYS_MAX = 40          # top-level JSON keys kept per row
+PUMP_TOTAL_S = 30.0            # the CTO's budget: "wait up to 30 s pumping"
+PUMP_SLICE_S = 1.5
+
 # The CEO's rule (CTO-FEEDBACK 2026-12-17): an outgoing script goes out as short messages, in order.
 PART_MAX_CHARS = 300
 PART_GAP_MIN_S = 3.0
@@ -324,6 +335,93 @@ def _frame_ready(census: dict[str, int]) -> bool:
     return bool(values - HEADER_E2E) or not (values & HEADER_E2E)
 
 
+def _shape_keys(value: Any) -> list[str]:
+    """The top-level keys of a JSON payload — the SHAPE of a response and never a value in it.
+
+    A key list is what pins a selector ("conversation_list", "messages"); a value list would be a
+    customer's name in a report, which the CEO's rule forbids (CTO-FEEDBACK 2026-12-17).
+    """
+    if isinstance(value, dict):
+        return sorted(str(k) for k in value)[:NETWORK_KEYS_MAX]
+    if isinstance(value, list):
+        out = [f"[list:{len(value)}]"]
+        if value and isinstance(value[0], dict):
+            out += [f"item.{k}" for k in sorted(str(k) for k in value[0])[: NETWORK_KEYS_MAX - 1]]
+        return out[:NETWORK_KEYS_MAX]
+    return []
+
+
+@dataclass
+class NetworkCensus:
+    """Every response the page made whose path looks like a chat call, as shape only.
+
+    `path` + `status` + `method` + the JSON top-level keys. NO body, and no value from a body: this
+    exists so one probe run can say whether the inbox call came back, and what it returned, without
+    putting a message or a handle into the report.
+    """
+
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    matched: int = 0
+    unreadable: int = 0
+
+    def note(self, response: Any) -> None:
+        """A Playwright `response` event handler. Never raises: a probe must not die on a response."""
+        try:
+            url = str(getattr(response, "url", "") or "")
+        except Exception:
+            return
+        path = urlsplit(url).path or ""
+        if not NETWORK_PATH_RE.search(path):
+            return
+        self.matched += 1
+        if len(self.rows) >= NETWORK_MAX:
+            return
+        row: dict[str, Any] = {"path": path[:160], "status": _status_of(response),
+                               "method": _method_of(response), "json_keys": _json_keys(response),
+                               "json_ok": False}
+        row["json_ok"] = bool(row["json_keys"])
+        if not row["json_keys"] and _looks_json(response):
+            self.unreadable += 1
+            row["json_keys"] = ["<unreadable>"]
+        self.rows.append(row)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"matched": self.matched, "kept": len(self.rows), "unreadable": self.unreadable,
+                "note": "shape only: path, status, method, JSON top-level keys. No body, no value.",
+                "rows": self.rows}
+
+
+def _status_of(response: Any) -> int | str:
+    try:
+        return int(response.status)
+    except Exception:
+        return ""
+
+
+def _method_of(response: Any) -> str:
+    try:
+        return str(getattr(response.request, "method", "") or "").upper()
+    except Exception:
+        return ""
+
+
+def _looks_json(response: Any) -> bool:
+    try:
+        return "json" in str(response.header_value("content-type") or "").lower()
+    except Exception:
+        return False
+
+
+def _json_keys(response: Any) -> list[str]:
+    """The top-level keys of the response body, or [] when it is not JSON / not readable."""
+    if not _looks_json(response):
+        return []
+    try:
+        return _shape_keys(response.json())
+    except Exception:
+        return []
+
+
 class BlDmBrowser:
     """The DM driver. One instance per run; `dry_run=True` (the default) never types and never sends.
 
@@ -361,6 +459,9 @@ class BlDmBrowser:
         # the resolved chat frame for the CURRENT document (url -> root/ready/census), see _chat_scope
         self._chat: dict[str, Any] = {}
         self._chat_frame_selector = ""
+        self.network = NetworkCensus()
+        self._net_attached = False
+        self._pumped_urls: set[str] = set()
 
     # ── connection ────────────────────────────────────────────────────────────────────────────
     def _ensure_page(self) -> Any:
@@ -434,6 +535,38 @@ class BlDmBrowser:
         self._guard_page()
         self._chat = {}                     # a new document: the chat frame must be resolved again
 
+    # ── pumping: the wait that lets events and XHR handlers run ───────────────────────────────
+    def _attach_network(self) -> None:
+        """Start recording the chat calls. Attached BEFORE the navigation, so the call that fills
+        the inbox is caught; without it an empty frame cannot be told from a call still in flight."""
+        if self._net_attached or getattr(self.page, "on", None) is None:
+            return
+        try:
+            self.page.on("response", self.network.note)
+        except Exception:
+            return
+        self._net_attached = True
+
+    def _pump(self, seconds: float = PUMP_TOTAL_S, *, stop_when: Any = None) -> float:
+        """Pump the page for up to `seconds` in slices, so its event handlers actually run.
+
+        This is the CTO's iter-3 finding (2026-12-17): in Playwright's sync API an event or XHR
+        handler runs ONLY while a Playwright call is pumping, so a `time.sleep` wait blocks the very
+        callbacks that fill the inbox and an inbox can look empty because nothing ran. Every wait in
+        this driver is `page.wait_for_timeout` for that reason. `stop_when` is re-checked after each
+        slice, so a page that is ready early costs ONE slice and not thirty seconds. At least one
+        slice is always taken: a response still in flight is only delivered by a pump, and a
+        ready-looking page can still be missing the call that fills it.
+        """
+        pumped = 0.0
+        self._pumped_urls.add(str(getattr(self.page, "url", "") or ""))
+        for _ in range(max(1, int(seconds / PUMP_SLICE_S))):
+            self.page.wait_for_timeout(int(PUMP_SLICE_S * 1000 * self.pace))
+            pumped += PUMP_SLICE_S
+            if stop_when is not None and stop_when():
+                break
+        return pumped
+
     # ── the chat frame (Business Suite puts the chat UI inside an iframe) ──────────────────────
     def _resolve_chat_root(self) -> Any:
         """The scope holding every dm_* selector: the chat IFRAME, else the page (older layout).
@@ -490,23 +623,37 @@ class BlDmBrowser:
         """
         url = str(getattr(self.page, "url", "") or "")
         memo = self._chat
-        if memo.get("url") == url and memo.get("root") is not None:
-            return memo["root"], bool(memo.get("ready"))
-
-        root = self._resolve_chat_root()
+        fresh = memo.get("url") == url and memo.get("root") is not None
+        root = memo["root"] if fresh else self._resolve_chat_root()
+        # The census is re-read on EVERY call, never taken from the memo: a frame that was still
+        # loading a minute ago has usually finished, and a memoised "not ready" would keep calling a
+        # loaded inbox empty (found while re-probing, 2026-12-17).
         census = self._census_of(root)
-        ready = True
-        if root is not self.page:
-            ready = _frame_ready(census)
-            if wait:
-                for _ in range(FRAME_LOAD_POLLS if not ready else 0):
-                    self.page.wait_for_timeout(int(FRAME_POLL_S * 1000 * self.pace))
-                    census = self._census_of(root)
-                    if _frame_ready(census):
-                        ready = True
-                        break
+        ready = True if root is self.page else _frame_ready(census)
+        # One 30 s budget per document: a caller that already pumped this url (the probe) must not
+        # spend it twice, or a stuck frame costs a minute instead of half of one.
+        if wait and not ready and url not in self._pumped_urls:
+            for _ in range(FRAME_LOAD_POLLS):
+                self.page.wait_for_timeout(int(FRAME_POLL_S * 1000 * self.pace))
+                census = self._census_of(root)
+                if _frame_ready(census):
+                    ready = True
+                    break
         self._chat = {"url": url, "root": root, "ready": ready, "census": census}
         return root, ready
+
+    def frame_row_count(self, *, wait: bool = False) -> int:
+        """How many conversation rows the chat frame renders RIGHT NOW. Never raises.
+
+        This is the number the CTO asked the probe to report: a frame that is still loading, or one
+        whose inbox call never came back, both read 0 — which is why the probe prints the network
+        census beside it instead of calling that zero an empty inbox.
+        """
+        root, _ready = self._chat_scope(wait=wait)
+        try:
+            return int(pick(root, "dm_conv_row").count())
+        except Exception:
+            return 0
 
     def frame_census(self, *, wait: bool = True) -> list[dict[str, Any]]:
         """Every frame of the page: its url and a census of its data-e2e values.
@@ -822,6 +969,7 @@ class BlDmBrowser:
         }
         try:
             self._ensure_page()
+            self._attach_network()
             self._goto(MESSAGES_URL)
         except (SignedOut, VerificationWall) as exc:
             out["error"] = f"{type(exc).__name__}: {exc}"
@@ -831,14 +979,23 @@ class BlDmBrowser:
             return out
 
         out["url"] = str(getattr(self.page, "url", "") or "")[:200]
+        out["iframe_srcs"] = self._page_iframes()
+        # Pump until the frame renders a conversation row, or for the full 30 s budget. Each slice is
+        # a Playwright call, so the response handlers run while we wait (CTO iter 3).
+        out["pumped_s"] = self._pump(stop_when=lambda: self.frame_row_count() > 0)
         try:
-            out["frames"] = self.frame_census()
+            # wait=False: the pump above already spent this document's wait budget.
+            out["frames"] = self.frame_census(wait=False)
         except Exception as exc:
             out["frames"] = []
             out["error"] = f"{type(exc).__name__}: {exc}"
         out["chat_frame"] = self._chat_frame_selector or "the page itself"
         out["frame_ready"] = bool(self._chat.get("ready"))
         out["chat_frame_census"] = self._chat.get("census") or {}
+        # Every frame's census is attribute VALUES only; read the census again after the pump so the
+        # row count and the census describe the same moment.
+        out["frame_row_count"] = self.frame_row_count()
+        out["network"] = self.network.to_dict()
 
         try:
             inbox = self.read_inbox_rows()

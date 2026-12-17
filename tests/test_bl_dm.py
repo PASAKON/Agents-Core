@@ -21,6 +21,7 @@ import yaml
 
 from tools.bl_dm import cli
 from tools.bl_dm.browser import (
+    PUMP_SLICE_S,
     BlDmBrowser,
     DmRefused,
     LiveGateBlocked,
@@ -234,6 +235,38 @@ class _Locator:
         self._page.typed.append(text)
 
 
+class _FakeResponse:
+    """The slice of Playwright's `Response` a network-census row is built from. Invented data only.
+
+    `body` may be a dict (JSON, readable), a string (not JSON at all) or `_UNREADABLE` (declared JSON
+    that will not parse) — the three shapes the census has to survive.
+    """
+
+    def __init__(self, url: str, *, status: int = 200, method: str = "GET", body: Any = None,
+                 content_type: str = "application/json") -> None:
+        self.url = url
+        self.status = status
+        self.request = _FakeRequest(method)
+        self._body = body
+        self._content_type = content_type
+
+    def header_value(self, name: str) -> str | None:
+        return self._content_type if str(name).lower() == "content-type" else None
+
+    def json(self) -> Any:
+        if self._body is _UNREADABLE:
+            raise ValueError("not JSON")
+        return self._body
+
+
+class _FakeRequest:
+    def __init__(self, method: str) -> None:
+        self.method = method
+
+
+_UNREADABLE = object()          # a response whose content-type says JSON but whose body will not parse
+
+
 class _Keyboard:
     def __init__(self, page: "FixturePage") -> None:
         self._page = page
@@ -293,9 +326,30 @@ class FixturePage:
         self.clicks: list[str] = []
         self.keys: list[str] = []
         self.waits = 0
+        self.handlers: dict[str, list[Any]] = {}
+        self._queued: list[_FakeResponse] = []
         self.keyboard = _Keyboard(self)
         self._root = _DocParser()
         self._root.feed(self._doc_for(url))
+
+    # ── the network (CTO iter 3: a response handler runs only while a call is pumping) ────────
+    def on(self, event: str, handler: Any) -> None:
+        """Playwright's `page.on`: the driver registers its response census here."""
+        self.handlers.setdefault(event, []).append(handler)
+
+    def emit_response(self, url: str, **kwargs: Any) -> _FakeResponse:
+        """Queue a response the browser received. It is DELIVERED on the next pump, never on arrival:
+        in Playwright's sync API an event handler runs only while a Playwright call is pumping, so a
+        queued response is invisible to the driver until something calls `wait_for_timeout`."""
+        response = _FakeResponse(url, **kwargs)
+        self._queued.append(response)
+        return response
+
+    def _deliver(self) -> None:
+        queued, self._queued = self._queued, []
+        for response in queued:
+            for handler in self.handlers.get("response", []):
+                handler(response)
 
     def _doc_for(self, url: str) -> str:
         # Longest matching fragment wins, so "/messages/@x" beats "messages" whatever the order.
@@ -337,9 +391,12 @@ class FixturePage:
         return self.locator(selector).inner_text()
 
     def wait_for_timeout(self, ms: int) -> None:
+        """One Playwright call = one pump. Queued responses are handed to their handlers HERE and
+        nowhere else, which is exactly how the sync API behaves (CTO iter 3, 2026-12-17)."""
         self.waits += 1
         if self.frame_loads_after > 0:
             self.frame_loads_after -= 1        # the chat frame finishes loading after N polls
+        self._deliver()
 
     # ── frames (the Business Suite chat UI lives in one) ──────────────────────────────────────
     def _iframe_srcs(self) -> list[str]:
@@ -760,6 +817,60 @@ def test_probe_census_lists_every_frame_without_any_message_text(tmp_path: Path)
     # a census is attribute values and counts only: no bubble text, no handle
     blob = json.dumps(out["frames"], ensure_ascii=False)
     assert "สนใจรีเบตครับ" not in blob and "synth_user" not in blob
+
+
+def test_a_response_handler_runs_only_while_a_playwright_call_pumps(tmp_path: Path) -> None:
+    """The CTO's iter-3 finding, encoded: a queued response is invisible to the census until a
+    Playwright call pumps, which is why `time.sleep` in a probe reads an inbox as empty."""
+    page = FixturePage(_suite_docs())
+    browser = _browser(page, state_dir=tmp_path)
+    page.on("response", browser.network.note)          # what _attach_network() does
+    page.emit_response("https://www.tiktok.com/api/im/conversation/list/", body={"conversation_list": []})
+    assert browser.network.rows == []                  # nothing pumped yet: the handler has not run
+    page.wait_for_timeout(1500)                        # one Playwright call = one pump
+    assert [r["path"] for r in browser.network.rows] == ["/api/im/conversation/list/"]
+
+
+def test_probe_records_the_chat_call_as_shape_only(tmp_path: Path) -> None:
+    """The CTO's network census: path + status + method + JSON top-level keys, and never a body."""
+    page = FixturePage(_suite_docs())
+    page.emit_response(
+        "https://www.tiktok.com/api/im/conversation/list/?cursor=0&count=20",
+        body={"conversation_list": [{"conversation_id": "synth_is_not_kept"}], "cursor": 0,
+              "has_more": True, "secret_value": "synth_person_name"},
+    )
+    page.emit_response("https://www.tiktok.com/api/im/message/send/", status=201, method="POST",
+                       body={"status_code": 0, "msg": "ok"})
+    page.emit_response("https://www.tiktok.com/static/app.js", body="not json at all",
+                       content_type="text/javascript")            # no match: not a chat path
+    page.emit_response("https://www.tiktok.com/api/im/conversation/detail/", body=_UNREADABLE)
+    out = _browser(page, state_dir=tmp_path).probe()
+    net = out["network"]
+    assert net["matched"] == 3 and net["kept"] == 3 and net["unreadable"] == 1
+    by_path = {row["path"]: row for row in net["rows"]}
+    listing = by_path["/api/im/conversation/list/"]
+    assert listing["status"] == 200 and listing["method"] == "GET"
+    assert listing["json_keys"] == ["conversation_list", "cursor", "has_more", "secret_value"]
+    assert by_path["/api/im/message/send/"]["method"] == "POST"
+    assert by_path["/api/im/conversation/detail/"]["json_keys"] == ["<unreadable>"]
+    # a census is shape only: the keys are kept, no value from the body ever is
+    blob = json.dumps(out, ensure_ascii=False)
+    assert "synth_person_name" not in blob and "synth_is_not_kept" not in blob
+    assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_probe_reports_the_row_count_it_read_and_never_a_row_it_did_not(tmp_path: Path) -> None:
+    """The number the CTO asked for: what the frame rendered, beside the census that explains it."""
+    page = FixturePage(_suite_docs())
+    out = _browser(page, state_dir=tmp_path).probe()
+    assert out["frame_row_count"] == 2 and out["inbox_count"] == 2
+    assert out["iframe_srcs"][0]["src"].startswith("https://www.tiktok.com/messages")
+    assert out["pumped_s"] >= PUMP_SLICE_S            # one slice at least, so handlers could run
+    assert out["network"]["matched"] == 0             # this fixture makes no chat call
+    stuck = FixturePage(_suite_docs(), frame_loads_after=999)
+    stuck_out = _browser(stuck, state_dir=tmp_path).probe()
+    assert stuck_out["frame_row_count"] == 0 and stuck_out["frame_ready"] is False
+    assert "still loading" in stuck_out["error"]
 
 
 def test_probe_reports_a_chat_frame_that_never_finished_loading(tmp_path: Path) -> None:
