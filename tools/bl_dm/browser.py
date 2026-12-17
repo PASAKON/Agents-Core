@@ -40,6 +40,8 @@ TH_TZ = ZoneInfo("Asia/Bangkok")
 # url starts https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business... — which is
 # why querying the top page read 0 conversation rows. Every dm_* selector must be resolved in that
 # frame first, and only in the page when there is no such frame (the older layout).
+
+
 def is_chat_frame_url(url: str) -> bool:
     """Does this url belong to the messages UI? Asked by PATH, so it works for both spellings the
     page uses: the iframe ELEMENT's `src` is relative (`/messages?allow_label=true…`) while the
@@ -47,6 +49,8 @@ def is_chat_frame_url(url: str) -> bool:
     """
     path = (urlsplit(url or "").path or "").rstrip("/")
     return path == "/messages" or path.endswith("/messages")
+
+
 # While the frame is still loading it holds ONLY these header hooks — the CTO's probe saw exactly
 # these three at 12 s, which is why an empty read that early is a LOAD and not an empty inbox.
 HEADER_E2E = frozenset({"top-dm-icon", "inbox-icon", "search-box"})
