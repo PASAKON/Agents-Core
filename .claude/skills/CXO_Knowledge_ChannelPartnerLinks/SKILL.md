@@ -8,6 +8,7 @@ created_by: agent
 author: {role: coo, date: "2026-12-17"}
 improved_by:
   - {role: coo, date: "2026-12-18", what: "Added @black_liquidity tutorial video clip registry (7720336115638652181 & 7720301193716616468), standalone copyable CodeXM bubble rule, and pointer to COO_Standard_LunarChatClosing"}
+  - {role: coo, date: "2026-12-18", what: "Registered isolated BLACK LIQUIDITY LINE Official Account (@484hmkqs / https://lin.ee/oROTLsv, 1-on-1 Chat enabled) per CEO Q-20261217-1915-89dc"}
 aka: []
 verified: "2026-12-18"
 refresh_after: "2027-01-17"
@@ -38,6 +39,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 |---|---|---|---|
 | **XM** | `Mooniex (BlackLiquidity)` (`ID 1371560`, `AR`) | **`898DY`** | **สมัครเปิดบัญชีจริง:** `https://clicks.pipaffiliates.com/c?c=1371560&l=th&p=1`<br>**หน้าหลัก XM:** `https://clicks.pipaffiliates.com/c?c=1371560&l=th&p=0` |
 | **Exness** | `Mooniex (BlackLiquidity)` (`campaign=45776`) | **`111155019`** | **สมัครเปิดบัญชีใหม่:** `https://one.exnessonelink.com/a/111155019/?campaign=45776`<br>**ย้ายพาร์ทเนอร์ (`เปลี่ยน Partner`):** `https://one.exnessonelink.com/a/111155019` |
+| **LINE OA (Isolated)** | `BLACK LIQUIDITY` (1-on-1 Chat ON) | **`@484hmkqs`** | **ทักแชทแอดมินช่อง BL:** `https://lin.ee/oROTLsv` *(แยกแบรนด์ 100% ห้ามส่ง `@mooniex` ในช่อง BL)* |
 
 **`@black_liquidity` Favorited Tutorial Clips for 1-on-1 DM Closing (`COO_Standard_LunarChatClosing`):**
 - **เปิดพอร์ตเพิ่ม รับเงินคืนรีเบต (สำหรับคนที่มีบัญชี XM อยู่แล้ว):** `https://www.tiktok.com/@black_liquidity/video/7720336115638652181`
