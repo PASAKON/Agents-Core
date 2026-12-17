@@ -44,6 +44,7 @@ from tools.bl_dm.browser import (
     NeverClick,
     PaceBlocked,
     SignedOut,
+    StepFailed,
     ThreadState,
     VerificationWall,
     check_live_gate,
@@ -699,6 +700,8 @@ def _row_report_from_thread(
         "peer_handle": state.handle,
         "unread": bool(unread),
         "opened": True,
+        "open_failed": False,
+        "click_rung": state.click_rung,
         "went_back": state.went_back,
         "match_is_preview": False,
         "message_count": len(state.messages),
@@ -802,65 +805,103 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
 
         items: list[dict[str, Any]] = []
         opened_count = 0
-        for row in rows:
-            preview = str(row.get("preview") or "")
-            is_unread = bool(row.get("unread"))
-            row_conv_id = str(row.get("conv_id") or "")
-            if open_read and row_conv_id:
-                if is_unread:
-                    classified = _classify_for_draft(preview, config, has_media=False)
-                    items.append({
-                        "index": row.get("index"),
-                        "conv_id": row_conv_id,
-                        "display_name": row.get("display_name", ""),
-                        "peer_handle": row.get("handle", ""),
-                        "unread": True,
-                        "opened": False,
-                        "skipped_reason": "unread_refused",
-                        "match_is_preview": True,
-                        "preview": preview,
-                        "preview_chars": len(preview),
-                        **classified,
-                    })
-                    continue
-                try:
-                    state = browser.read_conversation(row_conv_id, allow_unread=False)
-                    opened_count += 1
-                    items.append(_row_report_from_thread(
-                        state, config, index=int(row.get("index") or 0), unread=False,
-                    ))
-                    continue
-                except DmRefused as exc:
-                    classified = _classify_for_draft(preview, config, has_media=False)
-                    items.append({
-                        "index": row.get("index"),
-                        "conv_id": row_conv_id,
-                        "display_name": row.get("display_name", ""),
-                        "peer_handle": row.get("handle", ""),
-                        "unread": is_unread,
-                        "opened": False,
-                        "skipped_reason": exc.kind,
-                        "match_is_preview": True,
-                        "preview": preview,
-                        "preview_chars": len(preview),
-                        **classified,
-                    })
-                    continue
+        open_failed_count = 0
+        try:
+            for row in rows:
+                preview = str(row.get("preview") or "")
+                is_unread = bool(row.get("unread"))
+                row_conv_id = str(row.get("conv_id") or "")
+                if open_read and row_conv_id:
+                    if is_unread:
+                        classified = _classify_for_draft(preview, config, has_media=False)
+                        items.append({
+                            "index": row.get("index"),
+                            "conv_id": row_conv_id,
+                            "display_name": row.get("display_name", ""),
+                            "peer_handle": row.get("handle", ""),
+                            "unread": True,
+                            "opened": False,
+                            "open_failed": False,
+                            "click_rung": "",
+                            "skipped_reason": "unread_refused",
+                            "match_is_preview": True,
+                            "preview": preview,
+                            "preview_chars": len(preview),
+                            **classified,
+                        })
+                        continue
+                    try:
+                        state = browser.read_conversation(row_conv_id, allow_unread=False)
+                        opened_count += 1
+                        items.append(_row_report_from_thread(
+                            state, config, index=int(row.get("index") or 0), unread=False,
+                        ))
+                        continue
+                    except (SignedOut, VerificationWall, NeverClick):
+                        raise
+                    except DmRefused as exc:
+                        classified = _classify_for_draft(preview, config, has_media=False)
+                        items.append({
+                            "index": row.get("index"),
+                            "conv_id": row_conv_id,
+                            "display_name": row.get("display_name", ""),
+                            "peer_handle": row.get("handle", ""),
+                            "unread": is_unread,
+                            "opened": False,
+                            "open_failed": False,
+                            "click_rung": "",
+                            "skipped_reason": exc.kind,
+                            "match_is_preview": True,
+                            "preview": preview,
+                            "preview_chars": len(preview),
+                            **classified,
+                        })
+                        continue
+                    except (StepFailed, Exception) as exc:
+                        # A failed open of one row must not abort the run: record `open_failed`
+                        # for this row and continue to the remaining rows (CTO iter 7).
+                        open_failed_count += 1
+                        classified = _classify_for_draft(preview, config, has_media=False)
+                        items.append({
+                            "index": row.get("index"),
+                            "conv_id": row_conv_id,
+                            "display_name": row.get("display_name", ""),
+                            "peer_handle": row.get("handle", ""),
+                            "unread": is_unread,
+                            "opened": False,
+                            "open_failed": True,
+                            "click_rung": "",
+                            "skipped_reason": "open_failed",
+                            "open_error": f"{type(exc).__name__}: {exc}",
+                            "match_is_preview": True,
+                            "preview": preview,
+                            "preview_chars": len(preview),
+                            **classified,
+                        })
+                        continue
 
-            classified = _classify_for_draft(preview, config, has_media=False)
-            entry: dict[str, Any] = {
-                "index": row.get("index"),
-                "conv_id": row_conv_id,
-                "display_name": row.get("display_name", ""),
-                "peer_handle": row.get("handle", ""),
-                "unread": is_unread,
-                "opened": False,
-                "preview_chars": len(preview),
-                **classified,
-            }
-            if out_path is not None:
-                entry["preview"] = preview
-            items.append(entry)
+                classified = _classify_for_draft(preview, config, has_media=False)
+                entry: dict[str, Any] = {
+                    "index": row.get("index"),
+                    "conv_id": row_conv_id,
+                    "display_name": row.get("display_name", ""),
+                    "peer_handle": row.get("handle", ""),
+                    "unread": is_unread,
+                    "opened": False,
+                    "open_failed": False,
+                    "click_rung": "",
+                    "preview_chars": len(preview),
+                    **classified,
+                }
+                if out_path is not None:
+                    entry["preview"] = preview
+                items.append(entry)
+        except (SignedOut, VerificationWall) as exc:
+            _print({"error": f"{type(exc).__name__}: {exc}", "sent": 0, "typed": 0})
+            return EXIT_SIGNED_OUT
+        except NeverClick as exc:
+            _print({"error": f"NeverClick: {exc}", "sent": 0, "typed": 0})
+            return EXIT_ERROR
 
         payload = {
             "generated_at": utc_now_iso(),
@@ -877,6 +918,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
             "own_tab": browser.own_tab,
             "row_count": len(rows),
             "opened_count": opened_count,
+            "open_failed_count": open_failed_count,
             "unread_count": sum(1 for r in rows if r.get("unread")),
             "sent": 0, "typed": 0,
             "rows": items,
@@ -888,6 +930,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int
                 "out_path": str(out_path),
                 "row_count": payload["row_count"],
                 "opened_count": opened_count,
+                "open_failed_count": open_failed_count,
                 "unread_count": payload["unread_count"],
                 "sent": 0,
                 "typed": 0,

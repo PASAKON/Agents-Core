@@ -2,6 +2,44 @@
 
 > BL DM bot (browser-only): offense first DM + defense inbox
 
+## Iteration 7
+
+Replaced the single `row.click()` in `_click_conv_row` with a multi-rung click ladder and made `defense-test --inbox --open-read` resilient to per-row open failures per `docs/reports/task-8e071ee4/CTO-FEEDBACK.md` §iter 7 (no shell run; code + offline tests ready for CTO validation and live read).
+
+### Root cause
+- Live on `http://127.0.0.1:9282`, `row.click()` on the first already-read conversation row hit Playwright's actionability `TimeoutError` (virtualized Business Suite list / outer row container hit-test or scroll obstruction), raising `StepFailed`.
+- `_defense_test_inbox` (`--open-read` loop) only caught `DmRefused` around `browser.read_conversation(...)`, so a `StepFailed` on one row aborted the entire run with an unhandled exception instead of recording `open_failed` and continuing.
+
+### What changed
+- `tools/bl_dm/browser.py`:
+  - Added `ROW_CLICK_TIMEOUT_MS = 5000`, `ROW_OPEN_POLLS = 3`, `ROW_OPEN_POLL_MS = 500`, `SEL["dm_message_list"]`, and `ThreadState.click_rung` (serialized in `ThreadState.to_dict()`).
+  - Replaced `_click_conv_row` with a bounded click ladder (keeping all destructive-control / `conversation-more-action` `NeverClick` guards before any action):
+    0. `row.scroll_into_view_if_needed(timeout=5000)` (best-effort prep)
+    1. `nickname_click`: click `dm_conv_nickname` inside the row (falls back to `row_click` if no nickname node exists)
+    2. `dispatch_click`: `row.dispatch_event("click")` (bypasses Playwright pointer-interception checks)
+    3. `keyboard_enter`: `row.focus(timeout=5000)` + `Enter` key on the `tabindex=0` row
+  - Added `_chat_rendered_for()` and `_wait_for_conv_rendered()`: after each rung, pumps briefly and verifies that the chat header / message list rendered for `conv_id` (including a split-pane stale-conv guard via `aria-selected` and header nickname comparison, read-only). Returns the winning rung name (`click_rung`) or raises `StepFailed` listing every rung attempted.
+- `tools/bl_dm/cli.py`:
+  - Included `"click_rung"` and `"open_failed"` in `_row_report_from_thread(...)` and all `--open-read` row entries.
+  - Caught per-row `StepFailed` / non-fatal open errors in `_defense_test_inbox`'s `--open-read` loop (re-raising `SignedOut`, `VerificationWall`, `NeverClick`): records `opened: False`, `open_failed: True`, `skipped_reason: "open_failed"`, `open_error`, `click_rung: ""`, increments `open_failed_count`, and continues to the remaining rows.
+  - Added `"open_failed_count"` to the report JSON and `--out` stdout summary.
+- `tests/test_bl_dm.py`:
+  - Extended `_Locator`, `_Keyboard`, and `FixturePage` with `scroll_into_view_if_needed`, `dispatch_event`, `focus`, `press`, DOM-bubbling `open_from`, and per-conv `row_click_rules` (`timeout` / `noop` / `ok`).
+  - Added 4 offline tests (68 → 72 tests):
+    1. `test_click_ladder_falls_back_from_nickname_timeout_to_dispatch_click`
+    2. `test_click_ladder_falls_back_to_keyboard_enter_when_clicks_do_not_render`
+    3. `test_click_ladder_raises_step_failed_when_every_rung_fails`
+    4. `test_cli_defense_test_inbox_open_read_records_open_failed_and_continues`
+
+### Validation performed (iter 7)
+- Static trace and `git diff` review across `tools/bl_dm/browser.py`, `tools/bl_dm/cli.py`, and `tests/test_bl_dm.py` (no shell Python execution in this AGY worker environment per contract and `CTO-FEEDBACK.md`). CTO to run:
+  ```bash
+  /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_dm.py
+  /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm defense-test --inbox --open-read --limit 30 --cdp-url http://127.0.0.1:9282 --out /opt/MoonieXHQ/Work/bl-dm/defense-test.json
+  ```
+
+---
+
 ## Iteration 6
 
 Unified `probe`, `defense-test --inbox` (`read_inbox`), and `read_conversation` onto ONE inbox-open path (`BlDmBrowser.open_inbox()`) per `docs/reports/task-8e071ee4/CTO-FEEDBACK.md` §iter 6 (no shell run; code + offline tests ready for CTO validation and live read).

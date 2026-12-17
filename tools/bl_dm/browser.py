@@ -79,6 +79,9 @@ NETWORK_MAX = 40               # rows recorded; past this only the matched count
 NETWORK_KEYS_MAX = 40          # top-level JSON keys kept per row
 PUMP_TOTAL_S = 30.0            # the CTO's budget: "wait up to 30 s pumping"
 PUMP_SLICE_S = 1.5
+ROW_CLICK_TIMEOUT_MS = 5000    # bounded per-rung timeout so a stuck rung yields to the next
+ROW_OPEN_POLLS = 3             # short pumped polls after each rung to confirm the chat rendered
+ROW_OPEN_POLL_MS = 500
 
 # The CEO's rule (CTO-FEEDBACK 2026-12-17): an outgoing script goes out as short messages, in order.
 PART_MAX_CHARS = 300
@@ -151,6 +154,11 @@ SEL: dict[str, tuple[str, ...]] = {
         "[data-e2e='chat-header']",
         "[class*='ChatHeader']",
         "[class*='DivChatHeader']",
+    ),
+    "dm_message_list": (
+        "[data-e2e='dm-new-message-list']",
+        "[data-e2e='chat-message-list']",
+        "[class*='MessageList']",
     ),
     "dm_header_profile_link": (
         "[data-e2e='dm-new-chatbox-header'] a[href*='/@']",
@@ -284,6 +292,7 @@ class ThreadState:
     display_name: str = ""
     went_back: bool = False
     chatbox_census: dict[str, int] = field(default_factory=dict)
+    click_rung: str = ""
 
     @property
     def has_media(self) -> bool:
@@ -320,6 +329,7 @@ class ThreadState:
             "detail": self.detail,
             "has_media": self.has_media,
             "went_back": self.went_back,
+            "click_rung": self.click_rung,
             "chatbox_census": self.chatbox_census,
             "last_peer_message": last_peer.to_dict() if last_peer is not None else None,
             "messages": [m.to_dict() for m in self.messages],
@@ -1042,11 +1052,92 @@ class BlDmBrowser:
         self._open_thread_handle = handle.casefold()
         self._wait()
 
-    def _click_conv_row(self, row: Any, conv_id: str) -> None:
-        """Click a conversation row safely: never click destructive controls or the row's more-action menu.
+    def _chat_rendered_for(self, conv_id: str, display_name: str = "") -> bool:
+        """Did clicking `conv_id` render its chat header / message list?
 
-        We check the row's own `aria-label`/`title` (not the peer's message preview text, which could
-        legitimately contain words like "ลบ" or "block") and target the nickname/info area when present.
+        Guards against both (a) a swallowed click that left the inbox unopened and (b) a split-pane
+        layout still displaying a PREVIOUS conversation when the click on the new row did not take.
+        Read-only: only `.count()` / attribute reads, never types or clicks.
+        """
+        root, ready = self._chat_scope(wait=False)
+        if not ready:
+            return False
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+
+        has_ui = False
+        for key in (
+            "dm_header",
+            "dm_header_nickname",
+            "dm_header_profile_link",
+            "dm_message_list",
+            "dm_bubble",
+            "dm_composer",
+        ):
+            try:
+                if pick(scope, key).count() > 0:
+                    has_ui = True
+                    break
+            except Exception:
+                continue
+        if not has_ui:
+            return False
+
+        # Split-pane stale-conv guard: if the conversation list is still visible alongside the
+        # chatbox, check `aria-selected` on the rows.
+        target_selected: str | None = None
+        other_selected = False
+        try:
+            rows = pick(root, "dm_conv_row")
+            for i in range(rows.count()):
+                candidate = rows.nth(i)
+                cid = _conv_id(candidate)
+                sel = str(candidate.get_attribute("aria-selected") or "").strip().lower()
+                if cid == conv_id:
+                    target_selected = sel
+                elif sel == "true":
+                    other_selected = True
+        except Exception:
+            pass
+
+        if target_selected == "false" and other_selected:
+            return False
+        if target_selected == "true":
+            return True
+
+        # Fallback stale-conv check when `aria-selected` is not toggled: if both the clicked row's
+        # display name and the chatbox header nickname are non-empty, they should agree.
+        if display_name:
+            header_name = _element_text(scope, "dm_header_nickname")
+            if header_name:
+                dn = display_name.casefold()
+                hn = header_name.casefold()
+                if dn not in hn and hn not in dn:
+                    return False
+
+        return True
+
+    def _wait_for_conv_rendered(self, conv_id: str, display_name: str = "") -> bool:
+        """Pump briefly after a click-ladder rung until the chat header/message list renders."""
+        for _ in range(ROW_OPEN_POLLS):
+            self.page.wait_for_timeout(int(ROW_OPEN_POLL_MS * self.pace))
+            if self._chat_rendered_for(conv_id, display_name):
+                return True
+        return False
+
+    def _click_conv_row(self, row: Any, conv_id: str, *, display_name: str = "") -> str:
+        """Open a conversation row via a multi-rung click ladder, returning the rung that worked.
+
+        Safety first: never click destructive controls or `conversation-more-action`. We check the
+        row's (and nickname's) `aria-label`/`title`/`data-e2e` — never the peer's preview text.
+
+        Ladder (CTO iter 7, modeled after task-b6a79000 `_submit_reply`):
+          0. `scroll_into_view_if_needed` (best effort, bounded timeout)
+          1. `nickname_click` (click `dm_conv_nickname`, or `row_click` if no nickname node)
+          2. `dispatch_click` (`row.dispatch_event("click")`, bypasses pointer-interception)
+          3. `keyboard_enter` (`row.focus()` + Enter key on the `tabindex=0` row)
+
+        After each rung, success = the chat header / message list for `conv_id` renders.
         """
         for attr in ("aria-label", "title"):
             try:
@@ -1061,12 +1152,81 @@ class BlDmBrowser:
             e2e = ""
         if "more-action" in e2e:
             raise NeverClick(f"refusing to click {e2e!r}: row menu is never clicked")
+
         try:
-            row.click()
-        except Exception as exc:
-            raise StepFailed(
-                f"click on conversation row {conv_id!r} did not happen ({type(exc).__name__})"
-            ) from exc
+            if getattr(row, "scroll_into_view_if_needed", None) is not None:
+                row.scroll_into_view_if_needed(timeout=ROW_CLICK_TIMEOUT_MS)
+        except Exception:
+            pass
+
+        nick_first = None
+        try:
+            nick_loc = pick(row, "dm_conv_nickname")
+            if nick_loc.count():
+                nick_first = nick_loc.first
+        except Exception:
+            nick_first = None
+
+        if nick_first is not None:
+            for attr in ("aria-label", "title"):
+                try:
+                    val = nick_first.get_attribute(attr) or ""
+                except Exception:
+                    val = ""
+                if val:
+                    refuse_never_click(val)
+            try:
+                nick_e2e = str(nick_first.get_attribute("data-e2e") or "")
+            except Exception:
+                nick_e2e = ""
+            if "more-action" in nick_e2e:
+                raise NeverClick(f"refusing to click {nick_e2e!r}: row menu is never clicked")
+
+        def _rung_primary_click() -> None:
+            if nick_first is not None:
+                nick_first.click(timeout=ROW_CLICK_TIMEOUT_MS)
+            else:
+                row.click(timeout=ROW_CLICK_TIMEOUT_MS)
+
+        def _rung_dispatch_click() -> None:
+            if getattr(row, "dispatch_event", None) is None:
+                raise AttributeError("dispatch_event unsupported")
+            row.dispatch_event("click")
+
+        def _rung_keyboard_enter() -> None:
+            if getattr(row, "focus", None) is not None:
+                row.focus(timeout=ROW_CLICK_TIMEOUT_MS)
+            keyboard = getattr(self.page, "keyboard", None)
+            if keyboard is not None and getattr(keyboard, "press", None) is not None:
+                keyboard.press("Enter")
+            elif getattr(row, "press", None) is not None:
+                row.press("Enter")
+            else:
+                raise AttributeError("keyboard press unsupported")
+
+        rungs: list[tuple[str, Any]] = [
+            ("nickname_click" if nick_first is not None else "row_click", _rung_primary_click),
+            ("dispatch_click", _rung_dispatch_click),
+            ("keyboard_enter", _rung_keyboard_enter),
+        ]
+
+        attempts: list[str] = []
+        for rung_name, action in rungs:
+            try:
+                action()
+            except NeverClick:
+                raise
+            except Exception as exc:
+                attempts.append(f"{rung_name}:{type(exc).__name__}")
+                continue
+            if self._wait_for_conv_rendered(conv_id, display_name):
+                return rung_name
+            attempts.append(f"{rung_name}:not_rendered")
+
+        raise StepFailed(
+            f"click on conversation row {conv_id!r} did not open the chat "
+            f"(tried: {', '.join(attempts) or 'none'})"
+        )
 
     def _go_back_to_inbox(self, root: Any) -> bool:
         """Return from an opened conversation to the inbox list. Never clicks destructive controls."""
@@ -1145,8 +1305,8 @@ class BlDmBrowser:
             )
 
         display_name = _element_text(target_row, "dm_conv_nickname")[:80]
-        self._click_conv_row(target_row, conv_id)
-        self._wait()
+        click_rung = self._click_conv_row(target_row, conv_id, display_name=display_name)
+        self._wait(300.0, 700.0)
 
         went_back = False
         peer_handle = ""
@@ -1160,7 +1320,7 @@ class BlDmBrowser:
             root, ready = self._chat_scope(wait=False)
             if not ready:
                 return ThreadState(handle="", conv_id=conv_id, display_name=display_name,
-                                   exists=None, detail="frame_loading")
+                                   exists=None, detail="frame_loading", click_rung=click_rung)
             chatbox = pick(root, "dm_chatbox")
             scope = chatbox.first if chatbox.count() else root
             chatbox_census = self._census_of(scope)
@@ -1193,6 +1353,7 @@ class BlDmBrowser:
             detail=detail,
             went_back=went_back,
             chatbox_census=chatbox_census,
+            click_rung=click_rung,
         )
 
     def read_thread(self, handle: str) -> ThreadState:

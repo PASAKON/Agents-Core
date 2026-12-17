@@ -29,6 +29,7 @@ from tools.bl_dm.browser import (
     DmRefused,
     LiveGateBlocked,
     NeverClick,
+    StepFailed,
     ThreadState,
     check_live_gate,
     pick,
@@ -228,12 +229,37 @@ class _Locator:
             found.extend(_descendants(el, selector))
         return _Locator(self._page, found)
 
+    def scroll_into_view_if_needed(self, **_: Any) -> None:
+        if not self._els:
+            raise RuntimeError("no element to scroll")
+        self._page.scrolled.append(self._els[0].all_text() or self._els[0].tag)
+
     def click(self, **_: Any) -> None:
         if not self._els:
             raise RuntimeError("no element to click")
         element = self._els[0]
         self._page.clicks.append(element.all_text() or element.tag)
-        self._page.open_from(element)          # a control with data-href opens its page, as Message does
+        self._page._trigger_row_action("click", element)
+
+    def dispatch_event(self, event_type: str, **_: Any) -> None:
+        if not self._els:
+            raise RuntimeError("no element to dispatch_event")
+        element = self._els[0]
+        self._page.dispatched.append((event_type, element.all_text() or element.tag))
+        self._page._trigger_row_action(f"dispatch:{event_type}", element)
+
+    def focus(self, **_: Any) -> None:
+        if not self._els:
+            raise RuntimeError("no element to focus")
+        element = self._els[0]
+        self._page._focused = element
+        self._page.focused.append(element.all_text() or element.tag)
+
+    def press(self, key: str, **_: Any) -> None:
+        if not self._els:
+            raise RuntimeError("no element to press")
+        self._page._focused = self._els[0]
+        self._page.keyboard.press(key)
 
     def type(self, text: str, delay: int | None = None) -> None:
         self._page.typed.append(text)
@@ -280,6 +306,8 @@ class _Keyboard:
 
     def press(self, key: str) -> None:
         self._page.keys.append(key)
+        if key == "Enter" and self._page._focused is not None:
+            self._page._trigger_row_action("keyboard_enter", self._page._focused)
 
 
 class _FrameRoot:
@@ -323,18 +351,24 @@ class FixturePage:
     def __init__(self, docs: dict[str, str], url: str = "https://www.tiktok.com/messages",
                  signed_out: bool = False, frame_loads_after: int = 0,
                  frame_mounts_after: int = 0,
-                 conv_fixtures: dict[str, str] | None = None) -> None:
+                 conv_fixtures: dict[str, str] | None = None,
+                 row_click_rules: dict[str, dict[str, str]] | None = None) -> None:
         self.docs = docs
         self.url = url
         self.signed_out = signed_out
         self.frame_loads_after = frame_loads_after
         self.frame_mounts_after = frame_mounts_after
         self.conv_fixtures = dict(conv_fixtures or {})
+        self.row_click_rules = {k: dict(v) for k, v in (row_click_rules or {}).items()}
         self._active_conv_fixture: str | None = None
+        self._focused: _El | None = None
         self.opened_conv_ids: list[str] = []
         self.back_clicks = 0
         self.typed: list[str] = []
         self.clicks: list[str] = []
+        self.scrolled: list[str] = []
+        self.dispatched: list[tuple[str, str]] = []
+        self.focused: list[str] = []
         self.keys: list[str] = []
         self.waits = 0
         self.handlers: dict[str, list[Any]] = {}
@@ -382,18 +416,54 @@ class FixturePage:
             return "https://www.tiktok.com/business-suite/messages?lang=en"
         return url
 
+    def _conv_id_for(self, element: _El) -> str:
+        cur: _El | None = element
+        while cur is not None:
+            cid = cur.attrs.get("data-conv-id")
+            if cid:
+                return cid
+            cur = cur.parent
+        return ""
+
+    def _trigger_row_action(self, action: str, element: _El) -> None:
+        """Dispatch a click/dispatch/Enter action on a row, honoring per-conv `row_click_rules`."""
+        cid = self._conv_id_for(element)
+        if cid and cid in self.row_click_rules:
+            if action == "click":
+                rung = (
+                    "nickname_click"
+                    if element.attrs.get("data-e2e") == "dm-new-conversation-nickname"
+                    else "row_click"
+                )
+            elif action == "dispatch:click":
+                rung = "dispatch_click"
+            elif action == "keyboard_enter":
+                rung = "keyboard_enter"
+            else:
+                rung = action
+            mode = self.row_click_rules[cid].get(rung, "ok")
+            if mode == "timeout":
+                raise TimeoutError(f"simulated {rung} timeout on {cid}")
+            if mode == "noop":
+                return
+        self.open_from(element)
+
     def open_from(self, element: _El) -> None:
-        """A control with `data-href` opens that page; clicking a conversation row opens its chat
-        fixture inside the iframe, and clicking the chatbox back control returns to the inbox list."""
-        if element.attrs.get("data-e2e") == "dm-new-chatbox-back":
-            self._active_conv_fixture = None
-            self.back_clicks += 1
-            return
-        cid = element.attrs.get("data-conv-id")
-        if cid and cid in self.conv_fixtures:
-            self._active_conv_fixture = self.conv_fixtures[cid]
-            self.opened_conv_ids.append(cid)
-            return
+        """A control with `data-href` opens that page; clicking a conversation row (or its
+        nickname child) opens its chat fixture inside the iframe, and clicking the chatbox back
+        control returns to the inbox list."""
+        cur: _El | None = element
+        while cur is not None:
+            if cur.attrs.get("data-e2e") == "dm-new-chatbox-back":
+                self._active_conv_fixture = None
+                self.back_clicks += 1
+                return
+            cid = cur.attrs.get("data-conv-id")
+            if cid and cid in self.conv_fixtures:
+                self._active_conv_fixture = self.conv_fixtures[cid]
+                self.opened_conv_ids.append(cid)
+                return
+            cur = cur.parent
         target = element.attrs.get("data-href")
         if not target:
             return
@@ -437,10 +507,13 @@ class FixturePage:
             if el.attrs.get("src", "") == src and self.frame_loads_after <= 0:
                 name = self._active_conv_fixture or el.attrs.get("data-fixture") or "frame_loading.html"
                 break
-        try:
-            html = _fixture(name)
-        except OSError:
-            html = "<!doctype html><body></body>"
+        if name in self.docs:
+            html = self.docs[name]
+        else:
+            try:
+                html = _fixture(name)
+            except OSError:
+                html = "<!doctype html><body></body>"
         parser = _DocParser()
         parser.feed(html)
         return parser
@@ -1698,6 +1771,191 @@ def test_probe_and_defense_test_inbox_share_one_open_inbox_path(
     assert def_out["row_count"] == 2
     assert calls == ["open_inbox", "open_inbox"]
     assert probe_page.typed == [] and def_page.typed == []
+
+
+def test_click_ladder_falls_back_from_nickname_timeout_to_dispatch_click(tmp_path: Path) -> None:
+    """CTO iter 7: when clicking the row's nickname times out, the click ladder falls back to
+    `dispatch_event('click')`, confirms the chat rendered, and records `click_rung='dispatch_click'`."""
+    page = FixturePage(
+        _suite_docs(),
+        conv_fixtures={"0:1:synth_conv_02:synth_self": "chat_opened.html"},
+        row_click_rules={
+            "0:1:synth_conv_02:synth_self": {
+                "nickname_click": "timeout",
+                "dispatch_click": "ok",
+            }
+        },
+    )
+    browser = _browser(page, state_dir=tmp_path)
+    state = browser.read_conversation("0:1:synth_conv_02:synth_self")
+
+    assert state.exists is True
+    assert state.handle == "synth_peer_02"
+    assert state.click_rung == "dispatch_click"
+    assert state.to_dict()["click_rung"] == "dispatch_click"
+    assert state.went_back is True
+    assert len(page.scrolled) >= 1
+    assert any(ev == "click" for ev, _ in page.dispatched)
+    assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_click_ladder_falls_back_to_keyboard_enter_when_clicks_do_not_render(tmp_path: Path) -> None:
+    """CTO iter 7: when both `nickname_click` and `dispatch_click` are swallowed without rendering
+    the chat header/message list, the ladder focuses the `tabindex=0` row and presses Enter."""
+    page = FixturePage(
+        _suite_docs(),
+        conv_fixtures={"0:1:synth_conv_02:synth_self": "chat_opened.html"},
+        row_click_rules={
+            "0:1:synth_conv_02:synth_self": {
+                "nickname_click": "noop",
+                "dispatch_click": "noop",
+                "keyboard_enter": "ok",
+            }
+        },
+    )
+    browser = _browser(page, state_dir=tmp_path)
+    state = browser.read_conversation("0:1:synth_conv_02:synth_self")
+
+    assert state.exists is True
+    assert state.handle == "synth_peer_02"
+    assert state.click_rung == "keyboard_enter"
+    assert state.went_back is True
+    assert len(page.focused) >= 1
+    assert "Enter" in page.keys
+    assert page.typed == [] and "Send" not in page.clicks
+
+
+def test_click_ladder_raises_step_failed_when_every_rung_fails(tmp_path: Path) -> None:
+    """When every rung either times out or fails to render the chat, `StepFailed` names each rung."""
+    page = FixturePage(
+        _suite_docs(),
+        conv_fixtures={"0:1:synth_conv_02:synth_self": "chat_opened.html"},
+        row_click_rules={
+            "0:1:synth_conv_02:synth_self": {
+                "nickname_click": "timeout",
+                "dispatch_click": "noop",
+                "keyboard_enter": "noop",
+            }
+        },
+    )
+    browser = _browser(page, state_dir=tmp_path)
+    with pytest.raises(StepFailed) as exc:
+        browser.read_conversation("0:1:synth_conv_02:synth_self")
+    msg = str(exc.value)
+    assert "nickname_click:TimeoutError" in msg
+    assert "dispatch_click:not_rendered" in msg
+    assert "keyboard_enter:not_rendered" in msg
+    assert page.typed == []
+
+
+def test_cli_defense_test_inbox_open_read_records_open_failed_and_continues(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CTO iter 7: a failed open of one row must NOT abort `defense-test --inbox --open-read` —
+    it records `open_failed` for that row and continues to open and classify the remaining rows,
+    recording which `click_rung` worked in the report JSON."""
+    three_row_inbox = (
+        "<!doctype html><html lang='th'><body>"
+        "<div data-e2e='dm-new-conversation-list' class='DivConversationList'>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_conv_01:synth_self' aria-selected='false' tabindex='0'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth User One</p>"
+        "    <p class='SpanInfoExtract'>สนใจรีเบตครับ</p>"
+        "    <div data-e2e='dm-new-conversation-unread'>2</div>"
+        "  </div>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_conv_02:synth_self' aria-selected='false' tabindex='0'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth User Two</p>"
+        "    <p class='SpanInfoExtract'>ขอบคุณครับ</p>"
+        "  </div>"
+        "  <div data-e2e='dm-new-conversation-item' data-conv-id='0:1:synth_conv_03:synth_self' aria-selected='false' tabindex='0'>"
+        "    <p data-e2e='dm-new-conversation-nickname'>Synth User Three</p>"
+        "    <p class='SpanInfoExtract'>สอบถามหน่อยครับ</p>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    conv_03_opened = (
+        "<!doctype html><html lang='th'><body>"
+        "<div data-e2e='dm-new-chatbox' class='DivChatBox'>"
+        "  <div data-e2e='dm-new-chatbox-header' class='DivChatHeader'>"
+        "    <button data-e2e='dm-new-chatbox-back' aria-label='Back'>Back</button>"
+        "    <a href='https://www.tiktok.com/@synth_peer_03'><span data-e2e='dm-new-chatbox-nickname'>Synth User Three</span></a>"
+        "  </div>"
+        "  <div data-e2e='dm-new-message-list' class='DivMessageList'>"
+        "    <div data-e2e='dm-new-message-item' class='DivMessageItem'>"
+        "      <p data-e2e='dm-new-message-text'>อยากถามเรื่องรีเบตครับ</p>"
+        "      <span data-e2e='dm-new-message-time'>11:10</span>"
+        "    </div>"
+        "  </div>"
+        "</div></body></html>"
+    )
+    suite_page = (
+        "<!doctype html><html><body>"
+        "<iframe src='/messages?allow_label=true&amp;lang=en&amp;scene=business' data-fixture='inbox_3.html'></iframe>"
+        "</body></html>"
+    )
+    out_file = tmp_path / "work" / "defense_open_failed_continue.json"
+    docs = _suite_docs(**{
+        "business-suite/messages": suite_page,
+        "inbox_3.html": three_row_inbox,
+        "chat_03.html": conv_03_opened,
+    })
+    page = FixturePage(
+        docs,
+        conv_fixtures={
+            "0:1:synth_conv_02:synth_self": "chat_opened.html",
+            "0:1:synth_conv_03:synth_self": "chat_03.html",
+        },
+        row_click_rules={
+            "0:1:synth_conv_02:synth_self": {
+                "nickname_click": "timeout",
+                "dispatch_click": "timeout",
+                "keyboard_enter": "noop",
+            },
+            "0:1:synth_conv_03:synth_self": {
+                "nickname_click": "timeout",
+                "dispatch_click": "ok",
+            },
+        },
+    )
+    monkeypatch.setattr(cli, "_build_browser", lambda *a, **k: _browser(page, state_dir=tmp_path))
+
+    rc = cli.main([
+        "defense-test", "--inbox", "--open-read", "--limit", "10",
+        "--out", str(out_file), "--state-dir", str(tmp_path),
+    ])
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["row_count"] == 3
+    assert summary["opened_count"] == 1
+    assert summary["open_failed_count"] == 1
+    assert summary["unread_count"] == 1
+    assert summary["sent"] == 0 and summary["typed"] == 0
+
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+    assert report["open_failed_count"] == 1
+    by_id = {r["conv_id"]: r for r in report["rows"]}
+
+    # Row 0: unread still refused
+    assert by_id["0:1:synth_conv_01:synth_self"]["opened"] is False
+    assert by_id["0:1:synth_conv_01:synth_self"]["open_failed"] is False
+    assert by_id["0:1:synth_conv_01:synth_self"]["skipped_reason"] == "unread_refused"
+
+    # Row 1: failed open recorded without aborting the run
+    failed = by_id["0:1:synth_conv_02:synth_self"]
+    assert failed["opened"] is False
+    assert failed["open_failed"] is True
+    assert failed["skipped_reason"] == "open_failed"
+    assert failed["click_rung"] == ""
+    assert "StepFailed" in failed["open_error"]
+
+    # Row 2: run continued, opened via dispatch_click rung, classified from last peer message
+    opened = by_id["0:1:synth_conv_03:synth_self"]
+    assert opened["opened"] is True
+    assert opened["open_failed"] is False
+    assert opened["click_rung"] == "dispatch_click"
+    assert opened["peer_handle"] == "synth_peer_03"
+    assert opened["match"]["intent"] == "rebate"
+    assert "[DRAFT]" in opened["draft_reply"]
+    assert page.typed == [] and "Send" not in page.clicks
 
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
