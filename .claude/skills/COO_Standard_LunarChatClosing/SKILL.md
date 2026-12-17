@@ -6,7 +6,8 @@ owner: COO
 audience: [all]
 created_by: agent
 author: {role: coo, date: "2026-12-18"}
-improved_by: []
+improved_by:
+  - {role: coo, date: "2026-12-18", what: "CEO ruling 2026-12-18 01:55 TH: 24h + 48h max-2 follow-up cadence with hard stop after 2 unanswered follow-ups and instant suppression/reset when customer replies; plus non-mutual-follower Web DM https:// block note"}
 aka: []
 ---
 
@@ -38,8 +39,17 @@ Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboardi
    - When the trader sends back their 6–10 digit `MT5` / `MT4` ID, acknowledge warmly (`"ได้รับเลขบัญชี MT5 <id> แล้วครับ เดี๋ยวแอดมินตรวจสอบการผูกพาร์ทเนอร์แล้วแจ้งผลกลับในแชทนี้ครับ"`) and queue partner verification.
    - When asked how/when XM rebate arrives or transfers into `MT5`, pair the 1-line explanation with the MyWallet transfer clip (`https://www.tiktok.com/@black_liquidity/video/7720301193716616468` on `@black_liquidity`).
 
-4. **Platform, Quota & Brand-Isolation Rules**
-   - **HARD — Zero Follow (`0 Follow`) when messaging or sharing tutorial videos on TikTok (CEO 2026-12-18).** Never follow customers to unlock DM features; discover clip IDs via authenticated `/tiktokstudio/content` and send within the active customer-initiated DM thread.
+4. **Phase 4 — 24h & 48h Auto Follow-Up (Max 2 Attempts, Instant Reset on Customer Reply — CEO 2026-12-18 `01:55 TH`)**
+   - When an active lead conversation (`Phase 1` qualifying or `Phase 2` awaiting `MT5` ID) ends on an outbound message from us and the trader goes silent:
+     - **Follow-Up #1 (`+24 h`, `followup_count: 0 -> 1`):** Send **1 short, friendly 1-line check-in** matching the current stage (e.g. `"สะดวกเทรดโบรกไหน หรือมีพอร์ตอยู่แล้วแจ้งผมทิ้งไว้ได้เลยนะครับ เดี๋ยวช่วยเช็กสิทธิ์ให้ครับ"` or `"ลองทำตามขั้นตอนติดตรงไหนไหมครับ เปิดพอร์ตเสร็จส่งเลข MT5 ทิ้งไว้ให้ผมเช็กได้เลยนะครับ"`).
+     - **Follow-Up #2 (`+48 h` target — fire at `+47 h` on TikTok DM so it lands before TikTok's 48-hour reply window closes, `followup_count: 1 -> 2`):** Send **1 polite final 1-line check-in** (`"ถ้าช่วงนี้ยังไม่สะดวกไม่เป็นไรเลยนะครับ ไว้พร้อมเมื่อไหร่ทักมาแจ้งเลข MT5 ให้ผมเช็กได้ตลอดครับ"`).
+     - **Hard Stop at 2 (`followup_count >= 2`):** **HARD — Never send a 3rd follow-up if the trader still has not replied (`ครบ 2 ครั้งเขาไม่ตอบ ไม่ต้องทักซ้ำ`).**
+       **Why hard:** anti-spam & account safety — pestering silent leads beyond 2 follow-ups triggers user blocks/reports and wastes DM quota.
+     - **Instant Suppression & Reset on Reply:** **HARD — Re-read the live thread right before every follow-up; if the trader has sent ANY reply (`direction == 'in'`), do NOT trigger the follow-up and immediately reset `followup_count = 0`.**
+       **Why hard:** customer trust — firing a canned `"ยังสนใจอยู่ไหมครับ"` follow-up after the customer already answered breaks human trust immediately.
+
+5. **Platform, Quota & Brand-Isolation Rules**
+   - **HARD — Zero Follow (`0 Follow`) when messaging or sharing tutorial videos on TikTok (CEO 2026-12-18).** Never follow customers to unlock DM features; discover clip IDs via authenticated `/tiktokstudio/content` and send within the active customer-initiated DM thread. *(Measured fact on TikTok Web DM `?scene=business`: typing a `https://...` URL into DraftJS for a non-mutual follower leaves the Send button disabled and keeps the URL inside the editor — always clear the composer on failed send so later text bubbles do not concatenate onto an unsent URL, and reference the pinned clip title on profile whenever native post-share is unavailable.)*
      **Why hard:** irreversible account footprint & rate-limit safety — mass-following customers ruins the channel's curated `Following` count and triggers TikTok follow/spam blocks.
    - **HARD — Respect TikTok DM's pre-reply 3-message / 48-hour quota.** Before a customer replies (or after 48 hours of silence), TikTok allows at most 3 outbound bubbles; keep Phase 1 to **1 single bubble** so quota is never exhausted before the customer answers.
      **Why hard:** platform hard cap — burning all 3 bubbles locks the thread permanently until the user replies.
@@ -80,4 +90,6 @@ Run a 60-second read-through check before shipping any DM prompt, template, or l
 
 ## Field notes
 
-- 2026-12-18 [WRONG] Live send on `@ai_home33` (`01:04 TH`) sent 2 dense text bubbles without the favorited tutorial video clip and embedded `898DY` inside a Thai sentence (plus TikTok DraftJS `Shift+Enter` submitted line 1 early and dropped line 2) · evidence: CEO screenshots `01:08–01:09 TH`, commits `335df560` & `833143c6` → Spec §1, §2, §4 · status: promoted
+- 2026-12-18 [WRONG] Live send on `@ai_home33` (`01:04 TH`) sent 2 dense text bubbles without the favorited tutorial video clip and embedded `898DY` inside a Thai sentence (plus TikTok DraftJS `Shift+Enter` submitted line 1 early and dropped line 2) · evidence: CEO screenshots `01:08–01:09 TH`, commits `335df560` & `833143c6` → Spec §1, §2, §5 · status: promoted
+- 2026-12-18 [WRONG] Typing a `https://www.tiktok.com/@black_liquidity/video/...` URL into TikTok Web DM DraftJS for a non-mutual follower (`@ai_home33`, `0 Follow`) left `dm-new-send-btn` inert and kept the URL in the editor so subsequent bubbles concatenated onto it · evidence: live run `task-2854` (`2026-12-18 01:44 TH`) → Spec §5 · status: promoted
+- 2026-12-18 [MISSING] Added 24h + 48h (`+47h` pre-window lock) max-2 follow-up cadence with hard stop at 2 and instant suppression + `followup_count = 0` reset whenever the customer replies · evidence: CEO ruling `2026-12-18 01:55 TH` → Spec §4 · status: promoted
