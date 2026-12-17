@@ -808,8 +808,14 @@ def plan_lunar_turn(
 
     if PAYOUT_CHANNEL_QUESTION_RE.search(peer_text):
         if facts.broker == "xm":
-            base_line = "ของ XM ยอดรีเบตเข้ากระเป๋า MyWallet ทุกเช้า โอนเข้าพอร์ต MT5 หรือถอนออกได้เลยครับ"
-            reply = f"{v['xm_payout_video_url']}\n{base_line}" if v["xm_payout_video_url"] else base_line
+            if v["link_delivery_mode"] == "bio_link":
+                reply = (
+                    "ของ XM ยอดรีเบตเข้ากระเป๋า MyWallet ทุกเช้า "
+                    "ดูวิธีโอนเข้าพอร์ต MT5 ได้ที่คลิปหน้าช่องเรื่อง วิธีโอนเงินคืน เข้าพอร์ต MT5 เลยครับ"
+                )
+            else:
+                base_line = "ของ XM ยอดรีเบตเข้ากระเป๋า MyWallet ทุกเช้า โอนเข้าพอร์ต MT5 หรือถอนออกได้เลยครับ"
+                reply = f"{v['xm_payout_video_url']}\n{base_line}" if v["xm_payout_video_url"] else base_line
         elif facts.broker == "exness":
             reply = "ของ Exness ยอดรีเบตจะโอนเข้าบัญชีเทรดอัตโนมัติในช่วงเช้าของทุกวันครับ"
         else:
@@ -926,9 +932,10 @@ def plan_lunar_turn(
             if facts.consecutive_admin_questions >= 3:
                 if v["link_delivery_mode"] == "bio_link":
                     step_line = "สำหรับมือใหม่แนะนำเริ่มกับ XM เปิดบัญชี MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง แล้วส่งเลข MT5 มาเช็กครับ"
+                    bubbles = [step_line, xm_code]
                 else:
                     step_line = f"สำหรับมือใหม่แนะนำเริ่มกับ XM สมัครที่ {v['xm_link']} เลือก MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง แล้วส่งเลข MT5 มาเช็กครับ"
-                bubbles = [b for b in (v["xm_new_video_url"], step_line, xm_code) if b]
+                    bubbles = [b for b in (v["xm_new_video_url"], step_line, xm_code) if b]
                 reply = "\n".join(bubbles)
                 return LunarDecision(
                     action="reply",
@@ -1070,10 +1077,18 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
-    # 12. Stage 3B — XM + Existing Account (MINIMAL step + tutorial clip + 100% standalone code bubble)
+    # 12. Stage 3B — XM + Existing Account (MINIMAL step + pinned clip ref or URL + 100% standalone code bubble)
     if facts.broker == "xm" and facts.has_existing_account is True:
         xm_code = v["xm_vip_existing_code"] if facts.intent == "vip" else v["xm_rebate_code"]
-        if v["xm_existing_video_url"]:
+        if v["link_delivery_mode"] == "bio_link":
+            # Non-mutual TikTok DM blocks any https:// URL (even internal tiktok.com/video/... links).
+            # Reference the pinned tutorial clip title on @black_liquidity's profile + standalone code bubble.
+            step_line = (
+                "ดูคลิปปักหมุดหน้าช่องเรื่อง เปิดพอร์ตเพิ่ม รับเงินคืนรีเบต ได้เลยครับ "
+                "ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"
+            )
+            bubbles = [step_line, xm_code]
+        elif v["xm_existing_video_url"]:
             step_line = "ทำตามคลิปนี้ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"
             bubbles = [v["xm_existing_video_url"], step_line, xm_code]
         else:
@@ -1093,9 +1108,10 @@ def plan_lunar_turn(
     if facts.broker == "exness":
         if v["link_delivery_mode"] == "bio_link":
             step_line = "กดลิงก์หน้าโปรไฟล์ช่อง @black_liquidity เลือกเปิดบัญชี Exness MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กครับ"
+            bubbles = [step_line]
         else:
             step_line = f"สมัคร Exness ผ่านลิงก์ {v['exness_link']} เปิดบัญชีจริง MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กครับ"
-        bubbles = [b for b in (v["exness_new_video_url"], step_line) if b]
+            bubbles = [b for b in (v["exness_new_video_url"], step_line) if b]
         reply = "\n".join(bubbles)
         return LunarDecision(
             action="reply",
@@ -1109,15 +1125,124 @@ def plan_lunar_turn(
     xm_code = v["xm_vip_new_code"] if facts.intent == "vip" else v["xm_rebate_code"]
     if v["link_delivery_mode"] == "bio_link":
         step_line = "เข้าแอป XM เปิดบัญชีจริง MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"
+        bubbles = [step_line, xm_code]
     else:
         step_line = f"สมัคร XM ที่ {v['xm_link']} เลือก MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาเช็กครับ"
-    bubbles = [b for b in (v["xm_new_video_url"], step_line, xm_code) if b]
+        bubbles = [b for b in (v["xm_new_video_url"], step_line, xm_code) if b]
     reply = "\n".join(bubbles)
     return LunarDecision(
         action="reply",
         stage="stage3c_xm_new_registration",
         reply_text=reply,
         broker="xm",
+        intent=facts.intent or "rebate",
+        facts=facts_summary,
+    )
+
+
+def plan_lunar_followup(
+    messages: Sequence[Any],
+    *,
+    followup_count: int = 0,
+    elapsed_hours: float = 0.0,
+) -> LunarDecision:
+    """Plan a +24h (Follow-up #1) or +47h before-window-close (Follow-up #2, MAX 2) check-in.
+
+    Hard rules (CEO 2026-12-18):
+    - Never fires if the peer replied last (`direction != 'out'`) — caller also resets `followup_count = 0`.
+    - Maximum 2 follow-ups total (`followup_count >= 2` -> permanent stop).
+    - Follow-up #1 requires `elapsed_hours >= 24.0`; Follow-up #2 requires `elapsed_hours >= 47.0`
+      (just before TikTok's 48-hour DM window locks).
+    - Zero `https://` URLs, zero emojis, <= 1 question, isolated Black Liquidity admin voice.
+    """
+    norm = normalize_messages(messages)
+    turns = group_turns(norm)
+    if not turns:
+        return LunarDecision(action="skip", stage="empty_thread", reason="no_messages")
+
+    if turns[-1].direction != "out":
+        return LunarDecision(action="skip", stage="peer_replied", reason="last_turn_is_peer")
+
+    if followup_count >= 2:
+        return LunarDecision(action="skip", stage="followup_cap_reached", reason="max_2_followups")
+
+    facts = extract_conversation_facts(turns)
+    facts_summary = {
+        "intent": facts.intent,
+        "broker": facts.broker,
+        "steps_already_sent": facts.steps_already_sent,
+        "verified_already": facts.verified_already,
+        "followup_count": followup_count,
+        "elapsed_hours": round(float(elapsed_hours), 2),
+    }
+
+    if facts.verified_already:
+        return LunarDecision(
+            action="skip",
+            stage="already_verified",
+            reason="verified_done",
+            broker=facts.broker or "",
+            intent=facts.intent or "",
+            facts=facts_summary,
+        )
+
+    last_peer_turns = [t for t in turns if t.direction == "in" and t.text.strip()]
+    if last_peer_turns:
+        last_peer_text = last_peer_turns[-1].text.strip()
+        if SPONSOR_OR_HUMAN_RE.search(last_peer_text) or THANKS_CLOSURE_RE.match(last_peer_text):
+            return LunarDecision(
+                action="skip",
+                stage="closed_or_escalated",
+                reason="no_followup_needed",
+                broker=facts.broker or "",
+                intent=facts.intent or "",
+                facts=facts_summary,
+            )
+
+    if followup_count == 0:
+        if elapsed_hours < 24.0:
+            return LunarDecision(
+                action="skip",
+                stage="followup_wait_24h",
+                reason="under_24h",
+                broker=facts.broker or "",
+                intent=facts.intent or "",
+                facts=facts_summary,
+            )
+        if facts.steps_already_sent:
+            reply = "สวัสดีครับ ลองทำตามขั้นตอนเปิดพอร์ตหรือผูกพาร์ทเนอร์ดูหรือยังครับ ติดตรงไหนทักให้ผมช่วยดูได้ครับ"
+        elif facts.broker in ("xm", "exness"):
+            reply = "สวัสดีครับ เรื่องรับเงินคืนสเปรดที่คุยค้างไว้ สะดวกให้ผมช่วยดูขั้นตอนต่อเลยไหมครับ"
+        else:
+            reply = "สวัสดีครับ เรื่องสิทธิ์คืนค่าสเปรดของช่อง ตอนนี้เทรดโบรกไหนอยู่ แจ้งให้ผมเช็กให้ได้นะครับ"
+        return LunarDecision(
+            action="reply",
+            stage="followup_24h",
+            reply_text=reply,
+            broker=facts.broker or "",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
+    # followup_count == 1 -> final follow-up before TikTok 48h DM window closes (>= 47.0h)
+    if elapsed_hours < 47.0:
+        return LunarDecision(
+            action="skip",
+            stage="followup_wait_47h",
+            reason="under_47h",
+            broker=facts.broker or "",
+            intent=facts.intent or "",
+            facts=facts_summary,
+        )
+    if facts.steps_already_sent:
+        reply = "ทักมาเช็กอีกรอบก่อนแชทปิดหน้าต่างครับ ถ้าเปิดพอร์ตเสร็จเมื่อไหร่ ส่งเลข MT5 มาให้ผมผูกสิทธิ์ได้ตลอดครับ"
+    else:
+        reply = "ทักมาเผื่อไว้รอบสุดท้ายครับ ถ้าพร้อมเช็กสิทธิ์คืนค่าสเปรดเมื่อไหร่ พิมพ์โบรกที่ใช้ทักมาได้ตลอดเลยครับ"
+    return LunarDecision(
+        action="reply",
+        stage="followup_48h",
+        reply_text=reply,
+        broker=facts.broker or "",
         intent=facts.intent or "rebate",
         facts=facts_summary,
     )

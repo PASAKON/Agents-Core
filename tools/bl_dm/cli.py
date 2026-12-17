@@ -67,7 +67,7 @@ from tools.bl_dm.ledger import (
     render_script,
     utc_now_iso,
 )
-from tools.bl_dm.lunar import plan_lunar_turn, validate_lunar_reply
+from tools.bl_dm.lunar import plan_lunar_followup, plan_lunar_turn, validate_lunar_reply
 from tools.home_lock import HomeLockHeld, HubError as HomeLockHubError
 
 # Exit codes beyond the browser's: 6 = pacing refused, 7 = the live gate refused.
@@ -599,6 +599,7 @@ def _handle_opened_defense_thread(
     if state.messages and state.messages[-1].direction == "out":
         return {**base, "action": "none", "reason": "already_replied"}
 
+    ledger.reset_followup(handle)
     turn = state.newest_peer_turn
     incoming = state.incoming_text
     if incoming:
@@ -871,6 +872,161 @@ def run_defense(
         "handled_count": len(handled),
         "needs_human_count": sum(1 for h in handled if h["action"] == "needs_human"),
         "handled": handled,
+    }
+
+
+def run_followup(
+    *,
+    ledger: DMLedger,
+    config: dict[str, Any],
+    browser: BlDmBrowser,
+    private_vars: dict[str, str],
+    live: bool = False,
+    now: datetime | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Send at most 2 follow-ups (+24h and +47h before TikTok's 48h DM window closes) to unanswered threads.
+
+    Re-reads the LIVE DOM thread before every decision: if the customer replied (`direction == 'in'`),
+    immediately resets `followup_count = 0` in SQLite and suppresses any follow-up.
+    """
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    candidates = ledger.list_followup_candidates()[: max(1, int(limit))]
+    checked: list[dict[str, Any]] = []
+    stopped = ""
+
+    for conv in candidates:
+        handle = str(conv.get("user_handle") or "").strip()
+        conv_id = str(conv.get("external_id") or "").strip()
+        followup_count = int(conv.get("followup_count") or 0)
+        base: dict[str, Any] = {
+            "user_handle": handle,
+            "conv_id": conv_id,
+            "followup_count_before": followup_count,
+        }
+        if not handle:
+            continue
+
+        try:
+            if conv_id:
+                state = browser.read_conversation(conv_id, allow_unread=True, folder="auto")
+            else:
+                state = browser.read_thread(handle)
+        except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
+            raise
+        except DmRefused as exc:
+            checked.append({**base, "action": "skipped", "reason": f"refused:{exc.kind}"})
+            continue
+
+        if not state.exists or not state.messages:
+            checked.append({**base, "action": "skipped", "reason": "thread_not_found_or_empty"})
+            continue
+
+        # Mandatory live DOM check: if the customer replied, suppress follow-up & reset count to 0!
+        if state.messages[-1].direction == "in":
+            ledger.reset_followup(handle, now_iso=_iso(ref))
+            checked.append({
+                **base,
+                "action": "suppressed_peer_replied",
+                "reason": "peer_replied_in_dom",
+                "followup_count_after": 0,
+            })
+            continue
+
+        anchor_raw = (
+            conv.get("last_followup_at")
+            if followup_count > 0 and conv.get("last_followup_at")
+            else (conv.get("last_out_at") or conv.get("updated_at"))
+        )
+        anchor_dt = _parse_iso(str(anchor_raw or ""))
+        elapsed_hours = ((ref - anchor_dt).total_seconds() / 3600.0) if anchor_dt is not None else 0.0
+
+        decision = plan_lunar_followup(
+            _dm_messages_for_lunar(state.messages),
+            followup_count=followup_count,
+            elapsed_hours=elapsed_hours,
+        )
+        if decision.action != "reply":
+            checked.append({
+                **base,
+                "action": "skipped",
+                "reason": decision.reason or decision.stage,
+                "stage": decision.stage,
+                "elapsed_hours": round(elapsed_hours, 2),
+            })
+            continue
+
+        violations = validate_lunar_reply(decision.reply_text)
+        if violations:
+            checked.append({
+                **base,
+                "action": "skipped",
+                "reason": "lunar_validation_failed:" + ",".join(violations),
+                "stage": decision.stage,
+            })
+            continue
+
+        parts = split_message(decision.reply_text)
+        entry: dict[str, Any] = {
+            "user_handle": handle,
+            "intent": decision.intent or conv.get("intent") or "rebate",
+            "first_message_text": "\n".join(parts),
+            "parts": parts,
+            "reply_kind": decision.stage,
+            "broker": decision.broker or conv.get("broker") or "",
+            "elapsed_hours": round(elapsed_hours, 2),
+        }
+
+        if not live or browser.dry_run:
+            _record_plan(ledger, entry, mode="defense", first_message=False, status="dry_run")
+            checked.append({**base, "action": "would_followup", **entry})
+            continue
+
+        allowed, pace_reason, wait_s = browser.check_pace(
+            hour_count=ledger.count_outbound_since(_iso(ref - timedelta(hours=1))),
+            day_count=ledger.count_outbound_since(_iso(ref - timedelta(hours=24))),
+            last_out_at=_parse_iso(ledger.last_outbound_at()),
+            now=ref,
+        )
+        if not allowed:
+            stopped = pace_reason
+            checked.append({
+                **base,
+                "action": "skipped",
+                "reason": f"paced:{pace_reason}",
+                "wait_s": round(wait_s, 1),
+            })
+            break
+
+        try:
+            if conv_id:
+                result = browser.reply_conversation(conv_id, parts, folder=state.folder or "auto")
+            else:
+                result = browser.send_dm(handle, parts, allow_existing=True)
+        except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
+            raise
+        except DmRefused as exc:
+            checked.append({**base, "action": "skipped", "reason": f"refused:{exc.kind}"})
+            continue
+
+        _record_plan(ledger, entry, mode="defense", first_message=False, status=result["status"])
+        updated_conv = ledger.record_followup(handle, now_iso=_iso(ref))
+        checked.append({
+            **base,
+            "action": "followed_up",
+            "followup_count_after": int(updated_conv.get("followup_count") or 0),
+            **entry,
+        })
+
+    return {
+        "generated_at": utc_now_iso(),
+        "mode": "live" if live else "dry_run",
+        "dry_run": not live,
+        "candidate_count": len(candidates),
+        "checked_count": len(checked),
+        "followed_up_count": sum(1 for c in checked if c["action"] in ("followed_up", "would_followup")),
+        "stopped_reason": stopped,
+        "checked": checked,
     }
 
 
@@ -1360,6 +1516,11 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("--limit", type=int, default=3, help="max inbox rows to read with --inbox")
     _add_readonly_tab(test)
 
+    followup = sub.add_parser("followup", help="+24h and +47h auto follow-up (max 2, DOM-rechecked)")
+    _add_common(followup)
+    followup.add_argument("--limit", type=int, default=20, help="max candidate conversations to inspect")
+    followup.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
+
     report = sub.add_parser("report", help="funnel stages, first messages, needs_human list")
     _add_common(report)
 
@@ -1562,6 +1723,43 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _print(out)
                 return EXIT_OK
+            except HomeLockHeld as exc:
+                _print({"error": f"HomeLockHeld: {exc}"})
+                return EXIT_LOCK_HELD
+            except HomeLockHubError as exc:
+                _print({"error": f"HubError: {exc}"})
+                return EXIT_ERROR
+            except LiveGateBlocked as exc:
+                _print({"error": str(exc)})
+                return EXIT_LIVE_REFUSED
+            except (SignedOut, VerificationWall) as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}"})
+                return EXIT_SIGNED_OUT
+            except (NeverClick, PaceBlocked) as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}"})
+                return EXIT_ERROR
+            finally:
+                browser.close()
+
+    if args.command == "followup":
+        with DMLedger(args.state_dir) as ledger:
+            browser = _build_browser(args, config)
+            try:
+                if args.live:
+                    ok, refusal = check_live_gate(args.state_dir)
+                    if not ok:
+                        _print({"error": f"live refused: {refusal}"})
+                        return EXIT_LIVE_REFUSED
+                out = run_followup(
+                    ledger=ledger,
+                    config=config,
+                    browser=browser,
+                    private_vars=load_private_vars(args.state_dir),
+                    live=args.live,
+                    limit=args.limit,
+                )
+                _print(out)
+                return EXIT_PACE_BLOCKED if out["stopped_reason"] and not out["followed_up_count"] else EXIT_OK
             except HomeLockHeld as exc:
                 _print({"error": f"HomeLockHeld: {exc}"})
                 return EXIT_LOCK_HELD

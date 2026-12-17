@@ -203,6 +203,17 @@ class DMLedger:
                 WHERE mode = 'offense' AND first_message = 1 AND status != 'dry_run';
             """
         )
+        existing_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(conversations)").fetchall()
+        }
+        for col_name, col_ddl in (
+            ("followup_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_out_at", "TEXT"),
+            ("last_followup_at", "TEXT"),
+        ):
+            if col_name not in existing_cols:
+                self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_ddl}")
         self._conn.commit()
 
     def get_conversation(
@@ -501,9 +512,69 @@ class DMLedger:
                 error,
             ),
         )
+        if status != "dry_run":
+            if direction == "in":
+                self._conn.execute(
+                    "UPDATE conversations SET followup_count = 0, last_user_msg_at = ?, updated_at = ? WHERE id = ?",
+                    (msg_ts, msg_ts, conversation_id),
+                )
+            elif direction == "out":
+                self._conn.execute(
+                    "UPDATE conversations SET last_out_at = ?, updated_at = ? WHERE id = ?",
+                    (msg_ts, msg_ts, conversation_id),
+                )
         self._conn.commit()
         assert cur.lastrowid is not None
         return int(cur.lastrowid)
+
+    def reset_followup(self, user_handle: str, *, now_iso: str | None = None) -> None:
+        """Reset `followup_count = 0` immediately whenever an inbound customer reply is observed."""
+        conv = self.get_conversation(user_handle=user_handle)
+        if conv is None:
+            return
+        if int(conv.get("followup_count") or 0) == 0:
+            return
+        ts = now_iso or utc_now_iso()
+        self._conn.execute(
+            "UPDATE conversations SET followup_count = 0, updated_at = ? WHERE id = ?",
+            (ts, conv["id"]),
+        )
+        self._conn.commit()
+
+    def record_followup(self, user_handle: str, *, now_iso: str | None = None) -> dict[str, Any]:
+        """Increment `followup_count` (1 -> +24h sent, 2 -> +47h final sent) and stamp `last_followup_at`."""
+        conv = self.get_conversation(user_handle=user_handle)
+        if conv is None:
+            raise KeyError(f"Conversation not found for user_handle={user_handle!r}")
+        ts = now_iso or utc_now_iso()
+        self._conn.execute(
+            """
+            UPDATE conversations
+            SET followup_count = COALESCE(followup_count, 0) + 1,
+                last_followup_at = ?,
+                last_out_at = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (ts, ts, ts, conv["id"]),
+        )
+        self._conn.commit()
+        updated = self.get_conversation(user_handle=user_handle)
+        assert updated is not None
+        return updated
+
+    def list_followup_candidates(self) -> list[dict[str, Any]]:
+        """Open conversations eligible for a +24h or +47h follow-up check (< 2 follow-ups, not done/escalated)."""
+        rows = self._conn.execute(
+            """
+            SELECT * FROM conversations
+            WHERE needs_human = 0
+              AND stage != 'done'
+              AND COALESCE(followup_count, 0) < 2
+            ORDER BY updated_at ASC, id ASC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def list_conversations(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(

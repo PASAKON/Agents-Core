@@ -8,6 +8,7 @@ from __future__ import annotations
 from tools.bl_dm.lunar import (
     clean_bubble_text,
     count_questions,
+    plan_lunar_followup,
     plan_lunar_turn,
     validate_lunar_reply,
 )
@@ -452,22 +453,285 @@ def test_xm_3_to_5_turn_rapport_plus_pinned_tutorial_video_and_standalone_code_b
     assert "ได้ครับ เดี๋ยวผมช่วยดูให้ครับ" in d3.reply_text
     _assert_clean_lunar_reply(d3.reply_text)
 
-    # Turn 4: Minimal Stage 3B -> [video_url, minimal_step, standalone '898DY']
+    # Turn 4 (bio_link mode): ZERO https:// URLs (safe for non-mutual 0-Follow DMs) ->
+    # references pinned tutorial clip title + standalone '898DY' bubble!
     h4 = h3 + [{"side": "self", "text": d3.reply_text}, {"side": "peer", "text": "มีบัญชีอยู่แล้วครับ"}]
     d4 = plan_lunar_turn(h4, private_vars=pvars)
     assert d4.stage == "stage3b_xm_existing_additional_account"
+    assert "https://" not in d4.reply_text
     bubbles = d4.reply_text.splitlines()
     assert bubbles == [
-        "https://www.tiktok.com/@black_liquidity/video/7720336115638652181",
-        "ทำตามคลิปนี้ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ",
+        "ดูคลิปปักหมุดหน้าช่องเรื่อง เปิดพอร์ตเพิ่ม รับเงินคืนรีเบต ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ",
         "898DY",
     ]
     _assert_clean_lunar_reply(d4.reply_text)
 
-    # Follow-up: Payout / MyWallet transfer video
+    # Direct-link mode (mutual / LINE): keeps video URL when link_delivery_mode == 'direct_link'
+    pvars_direct = {**pvars, "link_delivery_mode": "direct_link"}
+    d4_direct = plan_lunar_turn(h4, private_vars=pvars_direct)
+    assert d4_direct.reply_text.splitlines()[0] == "https://www.tiktok.com/@black_liquidity/video/7720336115638652181"
+    assert d4_direct.reply_text.splitlines()[-1] == "898DY"
+    _assert_clean_lunar_reply(d4_direct.reply_text)
+
+    # Follow-up: Payout / MyWallet transfer (bio_link mode -> zero https://, references clip title)
     h5 = h4 + [{"side": "self", "text": d4.reply_text}, {"side": "peer", "text": "จ่ายรีเบตยังไงครับ"}]
     d5 = plan_lunar_turn(h5, private_vars=pvars)
     assert d5.stage == "kb_payout_channel"
-    assert d5.reply_text.splitlines()[0] == "https://www.tiktok.com/@black_liquidity/video/7720301193716616468"
+    assert "https://" not in d5.reply_text
+    assert "วิธีโอนเงินคืน เข้าพอร์ต MT5" in d5.reply_text
     _assert_clean_lunar_reply(d5.reply_text)
+
+
+def test_lunar_24h_and_47h_auto_followup_max_2_and_peer_reply_suppression(tmp_path) -> None:
+    from datetime import datetime, timezone
+    from tools.bl_dm.browser import BlDmBrowser, DmMessage, ThreadState
+    from tools.bl_dm.cli import run_followup
+    from tools.bl_dm.ledger import DMLedger
+
+    history_waiting_on_peer = [
+        {"side": "peer", "text": "สนใจรับเงินคืนสเปรดครับ"},
+        {"side": "self", "text": "สวัสดีครับ ตอนนี้เทรดใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ"},
+    ]
+
+    # Under 24h -> wait
+    assert plan_lunar_followup(history_waiting_on_peer, followup_count=0, elapsed_hours=12.0).action == "skip"
+    # At +24h -> Follow-up #1
+    fu1 = plan_lunar_followup(history_waiting_on_peer, followup_count=0, elapsed_hours=24.5)
+    assert fu1.action == "reply"
+    assert fu1.stage == "followup_24h"
+    assert "https://" not in fu1.reply_text
+    _assert_clean_lunar_reply(fu1.reply_text)
+
+    # Between 24h and 47h after Follow-up #1 -> wait
+    assert plan_lunar_followup(history_waiting_on_peer, followup_count=1, elapsed_hours=30.0).action == "skip"
+    # At +47h (before TikTok's 48h window closes) -> Follow-up #2
+    fu2 = plan_lunar_followup(history_waiting_on_peer, followup_count=1, elapsed_hours=47.2)
+    assert fu2.action == "reply"
+    assert fu2.stage == "followup_48h"
+    assert "https://" not in fu2.reply_text
+    _assert_clean_lunar_reply(fu2.reply_text)
+
+    # At followup_count >= 2 -> permanent stop!
+    fu3 = plan_lunar_followup(history_waiting_on_peer, followup_count=2, elapsed_hours=72.0)
+    assert fu3.action == "skip"
+    assert fu3.stage == "followup_cap_reached"
+
+    # End-to-end ledger + run_followup DOM re-read suppression test
+    state_dir = tmp_path / "bl_dm_state"
+    state_dir.mkdir()
+    (state_dir / "LIVE_APPROVED").write_text("Q-20261217-0000-test\n", encoding="utf-8")
+
+    class _StubFollowupBrowser(BlDmBrowser):
+        def __init__(self, dom_messages):
+            super().__init__(state_dir=state_dir, dry_run=False, env={"BL_DM_LIVE": "1"})
+            self.dom_messages = dom_messages
+            self.sent_Payloads = []
+
+        def check_pace(self, **_kw):
+            return True, "", 0.0
+
+        def read_conversation(self, conv_id: str, *, allow_unread: bool = False, folder: str = "auto"):
+            return ThreadState(handle="synth_trader", conv_id=conv_id, exists=True, messages=self.dom_messages)
+
+        def reply_conversation(self, conv_id: str, text, *, folder: str = "auto"):
+            parts = list(text)
+            self.sent_Payloads.append((conv_id, parts))
+            return {"conv_id": conv_id, "handle": "synth_trader", "parts": parts, "sent_parts": len(parts), "status": "sent"}
+
+    with DMLedger(state_dir) as ledger:
+        conv = ledger.upsert_conversation(
+            "synth_trader",
+            external_id="0:1:100:200",
+            intent="rebate",
+            broker="xm",
+            stage="intent_matched",
+            now_iso="2026-12-15T00:00:00Z",
+        )
+        ledger.record_message(
+            conversation_id=conv["id"],
+            user_handle="synth_trader",
+            direction="out",
+            mode="defense",
+            text="สวัสดีครับ เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ",
+            status="sent",
+            ts="2026-12-15T00:00:00Z",
+        )
+
+        # 1) At +25h with peer still silent -> sends Follow-up #1 (followup_count becomes 1)
+        dom_silent = [
+            DmMessage(direction="in", kind="text", text="ใช้ XM ครับ"),
+            DmMessage(direction="out", kind="text", text="สวัสดีครับ เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ"),
+        ]
+        b1 = _StubFollowupBrowser(dom_silent)
+        res1 = run_followup(
+            ledger=ledger,
+            config={},
+            browser=b1,
+            private_vars={},
+            live=True,
+            now=datetime(2026, 12, 16, 1, 0, tzinfo=timezone.utc),
+        )
+        assert res1["followed_up_count"] == 1
+        assert ledger.get_conversation(user_handle="synth_trader")["followup_count"] == 1
+
+        # 2) At +47.5h after Follow-up #1 -> sends Follow-up #2 (followup_count becomes 2)
+        b2 = _StubFollowupBrowser(dom_silent)
+        res2 = run_followup(
+            ledger=ledger,
+            config={},
+            browser=b2,
+            private_vars={},
+            live=True,
+            now=datetime(2026, 12, 18, 0, 30, tzinfo=timezone.utc),
+        )
+        assert res2["followed_up_count"] == 1
+        assert ledger.get_conversation(user_handle="synth_trader")["followup_count"] == 2
+
+        # 3) At +96h -> candidate list excludes followup_count >= 2 permanently!
+        b3 = _StubFollowupBrowser(dom_silent)
+        res3 = run_followup(
+            ledger=ledger,
+            config={},
+            browser=b3,
+            private_vars={},
+            live=True,
+            now=datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc),
+        )
+        assert res3["candidate_count"] == 0
+        assert res3["followed_up_count"] == 0
+
+        # 4) If peer replies in live DOM while followup_count == 1 -> suppresses send AND resets followup_count = 0!
+        conv2 = ledger.upsert_conversation(
+            "synth_replier",
+            external_id="0:1:100:201",
+            intent="rebate",
+            broker="xm",
+            stage="intent_matched",
+            now_iso="2026-12-15T00:00:00Z",
+        )
+        ledger.record_message(
+            conversation_id=conv2["id"],
+            user_handle="synth_replier",
+            direction="out",
+            mode="defense",
+            text="สวัสดีครับ เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ",
+            status="sent",
+            ts="2026-12-15T00:00:00Z",
+        )
+        ledger.record_followup("synth_replier", now_iso="2026-12-16T01:00:00Z")
+        assert ledger.get_conversation(user_handle="synth_replier")["followup_count"] == 1
+
+        dom_replied = dom_silent + [DmMessage(direction="in", kind="text", text="ยังไม่เคยครับ")]
+        b4 = _StubFollowupBrowser(dom_replied)
+        res4 = run_followup(
+            ledger=ledger,
+            config={},
+            browser=b4,
+            private_vars={},
+            live=True,
+            now=datetime(2026, 12, 18, 2, 0, tzinfo=timezone.utc),
+        )
+        assert res4["followed_up_count"] == 0
+        assert res4["checked"][0]["action"] == "suppressed_peer_replied"
+        assert ledger.get_conversation(user_handle="synth_replier")["followup_count"] == 0
+
+
+def test_draftjs_composer_clears_blocked_bubble_before_standalone_code_bubble(tmp_path) -> None:
+    """When TikTok blocks an https:// bubble to a non-mutual follower and leaves it in DraftJS,
+    _type_and_send_parts clears DraftJS immediately so the standalone code bubble ('898DY') still sends cleanly."""
+    from tools.bl_dm.browser import BlDmBrowser
+
+    class _DraftJsComposer:
+        def __init__(self, page):
+            self.page = page
+
+        def count(self):
+            return 1
+
+        @property
+        def last(self):
+            return self
+
+        def inner_text(self):
+            return self.page.draft_buffer
+
+        def get_attribute(self, _name):
+            return None
+
+        def evaluate(self, script: str):
+            if "delete" in script:
+                self.page.draft_buffer = ""
+                self.page.clear_count += 1
+
+    class _SendBtn:
+        def __init__(self, page):
+            self.page = page
+
+        def count(self):
+            return 1
+
+        @property
+        def last(self):
+            return self
+
+        def inner_text(self):
+            return "Send"
+
+        def get_attribute(self, _name):
+            return "Send"
+
+        def click(self, **_kw):
+            # Simulate TikTok Web DM blocking any bubble containing https:// (stays in DraftJS!)
+            if "https://" in self.page.draft_buffer:
+                return
+            self.page.transmitted.append(self.page.draft_buffer)
+            self.page.draft_buffer = ""
+
+    class _DraftJsPage:
+        url = "https://www.tiktok.com/messages"
+
+        def __init__(self):
+            self.draft_buffer = ""
+            self.clear_count = 0
+            self.transmitted = []
+            self.composer = _DraftJsComposer(self)
+            self.send_btn = _SendBtn(self)
+            self.keyboard = self
+
+        def insert_text(self, text: str):
+            self.draft_buffer += text
+
+        def press(self, _key: str):
+            pass
+
+        def wait_for_timeout(self, _ms: int):
+            pass
+
+        def locator(self, sel: str):
+            if "message-input-area" in sel or "contenteditable" in sel:
+                return self.composer
+            if "send" in sel:
+                return self.send_btn
+
+            class _Empty:
+                def count(self):
+                    return 0
+
+            return _Empty()
+
+    page = _DraftJsPage()
+    driver = BlDmBrowser(page=page, state_dir=tmp_path, dry_run=False, pace=0.0)
+    sent = driver._type_and_send_parts(
+        page,
+        [
+            "https://www.tiktok.com/@black_liquidity/video/7720336115638652181\n"
+            "ทำตามคลิปนี้ได้เลยครับ\n"
+            "898DY"
+        ],
+    )
+    assert sent == 2
+    assert driver._last_blocked_bubbles == ["https://www.tiktok.com/@black_liquidity/video/7720336115638652181"]
+    assert page.transmitted == ["ทำตามคลิปนี้ได้เลยครับ", "898DY"]
+    assert page.draft_buffer == ""
+
 

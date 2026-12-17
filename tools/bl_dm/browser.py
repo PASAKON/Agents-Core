@@ -691,6 +691,7 @@ class BlDmBrowser:
         self.network = NetworkCensus()
         self._net_attached = False
         self._pumped_urls: set[str] = set()
+        self._last_blocked_bubbles: list[str] = []
 
     # ── home lock + connection ────────────────────────────────────────────────────────────────
     def _acquire_home_lock(self) -> None:
@@ -1722,6 +1723,47 @@ class BlDmBrowser:
                 return False, "gap_not_elapsed", cfg["min_gap_s"] - since
         return True, "", 0.0
 
+    def _composer_text(self, field: Any) -> str:
+        """Current text still sitting inside DraftJS `dm_composer` ('' when empty or synthetic)."""
+        for reader in (
+            lambda: field.inner_text(),
+            lambda: field.input_value(),
+        ):
+            try:
+                val = reader()
+            except Exception:
+                continue
+            if val is not None:
+                cleaned = " ".join(str(val).replace("\u200b", "").split()).strip()
+                if cleaned:
+                    return cleaned
+        return ""
+
+    def _clear_composer(self, field: Any) -> None:
+        """Clear unsent / TikTok-blocked text stuck in DraftJS so subsequent bubbles never append to it."""
+        if not self._composer_text(field):
+            return
+        self._focus_composer(field)
+        evaluate = getattr(field, "evaluate", None)
+        if evaluate is not None:
+            try:
+                evaluate(
+                    "el => { el.focus(); "
+                    "document.execCommand('selectAll', false, null); "
+                    "document.execCommand('delete', false, null); }"
+                )
+            except Exception:
+                pass
+        if not self._composer_text(field):
+            return
+        keyboard = getattr(self.page, "keyboard", None)
+        if keyboard is not None and getattr(keyboard, "press", None) is not None:
+            for combo in ("Control+A", "Backspace", "Meta+A", "Backspace"):
+                try:
+                    keyboard.press(combo)
+                except Exception:
+                    continue
+
     # ── the send ──────────────────────────────────────────────────────────────────────────────
     def _type_and_send_parts(self, root: Any, parts: list[str]) -> int:
         """Type each <=300-char part into DraftJS `dm_composer` and click `dm_send`, pausing 3-8 s."""
@@ -1733,10 +1775,12 @@ class BlDmBrowser:
         if not box.count():
             raise DmRefused("blocked", "no message box in the thread")
 
-        # Live TikTok DM DraftJS finding (2026-12-18, @ai_home33): pressing Shift+Enter inside the
-        # DM composer submits line 1 prematurely and drops line 2. Flatten any multi-line part into
-        # separate sequential bubbles so every line is typed and sent reliably.
+        # Live TikTok DM DraftJS findings (2026-12-18, @ai_home33):
+        # 1) Pressing Shift+Enter inside the DM composer submits line 1 prematurely and drops line 2.
+        # 2) Sending any https:// URL to a non-mutual follower is blocked by TikTok and leaves the
+        #    blocked URL stuck inside DraftJS, corrupting subsequent bubbles unless cleared immediately.
         bubbles = [line.strip() for part in parts for line in part.split("\n") if line.strip()]
+        self._last_blocked_bubbles = []
         sent_parts = 0
         for i, bubble in enumerate(bubbles):
             if i:
@@ -1744,6 +1788,7 @@ class BlDmBrowser:
                     int(self.rng.uniform(PART_GAP_MIN_S, PART_GAP_MAX_S) * 1000 * self.pace)
                 )
             field = box.last
+            self._clear_composer(field)
             self._focus_composer(field)
             # one insert per bubble: per-key typing drops Thai marks in TikTok's composers
             self.page.keyboard.insert_text(bubble)
@@ -1753,8 +1798,12 @@ class BlDmBrowser:
             if not send.count():
                 raise DmRefused("blocked", "no send control in the thread")
             self._click_send(send.last)
-            sent_parts = i + 1
             self._wait(1600.0, 3200.0)
+            if self._composer_text(field):
+                self._last_blocked_bubbles.append(bubble)
+                self._clear_composer(field)
+            else:
+                sent_parts += 1
         return sent_parts
 
     def send_dm(
@@ -1801,6 +1850,8 @@ class BlDmBrowser:
 
         root, _ready = self._chat_scope()
         result["sent_parts"] = self._type_and_send_parts(root, parts)
+        if self._last_blocked_bubbles:
+            result["blocked_bubbles"] = list(self._last_blocked_bubbles)
         result["status"] = "sent"
         return result
 
@@ -1856,13 +1907,16 @@ class BlDmBrowser:
 
             root, _ready = self._chat_scope(wait=False)
             sent_parts = self._type_and_send_parts(root, parts)
-            return {
+            out_res: dict[str, Any] = {
                 "conv_id": conv_id,
                 "handle": state.handle,
                 "parts": parts,
                 "sent_parts": sent_parts,
                 "status": "sent",
             }
+            if self._last_blocked_bubbles:
+                out_res["blocked_bubbles"] = list(self._last_blocked_bubbles)
+            return out_res
         finally:
             if state.click_rung:
                 try:
