@@ -8,6 +8,7 @@ created_by: agent
 author: {role: coo, date: "2026-12-18"}
 improved_by:
   - {role: coo, date: "2026-12-18", what: "CEO ruling 2026-12-18 01:55 TH: 24h + 48h max-2 follow-up cadence with hard stop after 2 unanswered follow-ups and instant suppression/reset when customer replies; plus non-mutual-follower Web DM https:// block note"}
+  - {role: coo, date: "2026-12-18", what: "CEO ruling 2026-12-18 02:49 TH: expand & reply to nested sub-comments ONLY when matching campaign keywords or near-typos (e.g. คืนสเปรต/คืนสเปด); never interfere in general user-to-user sub-comment discussions"}
 aka: []
 ---
 
@@ -18,6 +19,12 @@ Defines what a high-converting, human 1-on-1 rebate/partner DM conversation look
 Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboarding for XM or Exness rebates. Do **not** use it for `@mooniex` back-pay calculations or missing-rebate investigations (those belong to `CARE_Rules_MoonieX`), and do **not** use it for public comments or group broadcasts (`CMO_Standard_GobAndG_LineVoice`, `ALL_Rules_HumanVoice`).
 
 ## The spec
+
+0. **Phase 0 — Public Comment & Sub-Comment Entry Gate (CEO 2026-12-18 `02:49 TH`)**
+   - **Top-level comments:** Answer keyword leads with a short natural Inbox invite (`"ทักมาได้เลยนะครับ"` / `"ทัก inbox มาได้เลยครับ"`) and general comments in human channel voice (`ALL_Rules_HumanVoice` Rule 7: zero links, codes, broker names, or `%` in public comments).
+   - **Sub-comments (nested replies under another user's comment):** Expand sub-threads (`reply_count > 0`) and reply **ONLY** when the sub-comment matches a **campaign keyword or near-miss typo** (fuzzy edit-distance match, e.g. `คืนสเปรด`, `คืนสเปรต`, `คืนสเปด`, `คืนเสปรด`, `รีเบต`, `รีเบท`, `เช็กเหรียญ`), replying directly to that sub-commenter (`Channel ▸ User`).
+   - **HARD — Never reply to general user-to-user conversations inside sub-comments (`ส่วนการพูดคุยทั่วไปของ User เราจะไม่ยุ่ง`).** Skip non-keyword sub-comments with zero LLM calls and zero public replies.
+     **Why hard:** community naturalness & cost — jumping into viewer-to-viewer debates inside sub-threads feels intrusive/bot-like and wastes model credits.
 
 1. **Phase 1 — Be a Friend First: 3–5 Short Q&A Turns Before Any Step or Code (Even Across Multiple Days)**
    - Never dump instructions, partner codes, or links on Turn 1 when qualification facts are missing.
@@ -93,3 +100,4 @@ Run a 60-second read-through check before shipping any DM prompt, template, or l
 - 2026-12-18 [WRONG] Live send on `@ai_home33` (`01:04 TH`) sent 2 dense text bubbles without the favorited tutorial video clip and embedded `898DY` inside a Thai sentence (plus TikTok DraftJS `Shift+Enter` submitted line 1 early and dropped line 2) · evidence: CEO screenshots `01:08–01:09 TH`, commits `335df560` & `833143c6` → Spec §1, §2, §5 · status: promoted
 - 2026-12-18 [WRONG] Typing a `https://www.tiktok.com/@black_liquidity/video/...` URL into TikTok Web DM DraftJS for a non-mutual follower (`@ai_home33`, `0 Follow`) left `dm-new-send-btn` inert and kept the URL in the editor so subsequent bubbles concatenated onto it · evidence: live run `task-2854` (`2026-12-18 01:44 TH`) → Spec §5 · status: promoted
 - 2026-12-18 [MISSING] Added 24h + 48h (`+47h` pre-window lock) max-2 follow-up cadence with hard stop at 2 and instant suppression + `followup_count = 0` reset whenever the customer replies · evidence: CEO ruling `2026-12-18 01:55 TH` → Spec §4 · status: promoted
+- 2026-12-18 [MISSING] Viewer typed typo keyword `คืนสเปรต` inside another commenter's sub-thread (`tanakilt` thread) and went unanswered for 2 days because only top-level comments were walked; added sub-comment keyword + fuzzy-typo replier while strictly ignoring general user-to-user sub-comments · evidence: CEO screenshot `2026-12-18 02:49 TH` → Spec §0 · status: promoted
