@@ -2455,3 +2455,193 @@ class TestTheReadBack:
         assert "readback=not_visible [by id]" in out and "submit=dispatch" in out
         assert f"comment_id={self.CID}" in out and "readback=pending" not in out
         assert m.readback_note({"reason": "verified"}, "visible") == "verified; readback=visible"
+
+
+# ═════════════════════════ CTO iteration 8: multi-clip walk (newest first, caps, shared pacing) ═══════════
+class TestMultiClipWalk:
+    """When run without --clip-title / --item-id, walk BL's clips newest first up to --max-clips (default 10)
+    and younger than --max-age-days (default 14), reusing open_comments per clip and sharing --limit and pacing."""
+
+    NOW = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+
+    def test_parse_clip_time_and_snowflake_ids(self):
+        ts = int((self.NOW - timedelta(days=2)).timestamp())
+        assert m.parse_clip_time(ts, now=self.NOW) == datetime.fromtimestamp(ts, tz=timezone.utc)
+        assert m.parse_clip_time(str(ts * 1000), now=self.NOW) == datetime.fromtimestamp(ts, tz=timezone.utc)
+        assert m.parse_clip_time("2026-12-15T12:00:00Z", now=self.NOW) == datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        assert m.parse_clip_time("3d ago", now=self.NOW) == self.NOW - timedelta(days=3)
+        assert m.parse_clip_time("2 วัน", now=self.NOW) == self.NOW - timedelta(days=2)
+        assert m.parse_clip_time("yesterday", now=self.NOW) == self.NOW - timedelta(days=1)
+        assert m.parse_clip_time("14 Dec", now=self.NOW) == datetime(2026, 12, 14, 0, 0, tzinfo=timezone.utc)
+        assert m.parse_clip_time("6–7 Dec", now=self.NOW) == datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc)
+        snowflake = str((ts << 32) | 4242)
+        assert m._snowflake_time(snowflake) == datetime.fromtimestamp(ts, tz=timezone.utc)
+        assert m._snowflake_time("7001") is None
+
+    def test_select_clips_orders_newest_first_drops_old_and_caps_count(self):
+        clips = [
+            m.StudioClip("id_mid", "clip mid", self.NOW - timedelta(days=5)),
+            m.StudioClip("id_old", "clip old", self.NOW - timedelta(days=15)),
+            m.StudioClip("id_new", "clip new", self.NOW - timedelta(days=1)),
+            m.StudioClip("id_mid", "clip mid dup", self.NOW - timedelta(days=5)),
+            m.StudioClip("id_ten", "clip ten", self.NOW - timedelta(days=10)),
+        ]
+        got = m.select_clips_to_walk(clips, max_clips=10, max_age_days=14, now=self.NOW)
+        assert [c.item_id for c in got] == ["id_new", "id_mid", "id_ten"]
+        capped = m.select_clips_to_walk(clips, max_clips=2, max_age_days=14, now=self.NOW)
+        assert [c.item_id for c in capped] == ["id_new", "id_mid"]
+        unlimited = m.select_clips_to_walk(clips, max_clips=0, max_age_days=0, now=self.NOW)
+        assert [c.item_id for c in unlimited] == ["id_new", "id_mid", "id_ten", "id_old"]
+
+    def test_run_live_clips_shares_limit_and_pacing_and_keeps_comment_id_ledger_keys(self, env):
+        clock, ledger = env
+        c1a = prop("c11", author="user_a")
+        c1b = prop("c12", author="user_b")
+        c2a = prop("c21", author="user_a")       # same user on clip 2: allowed because context is per-clip
+        c2b = prop("c22", author="user_c")
+        drv = FakeDriver([p.decision.comment for p in (c1a, c1b, c2a, c2b)], ledger)
+        switched: list[tuple[int, str]] = []
+        res = m.run_live_clips(
+            [("clip_new", [c1a, c1b]), ("clip_old", [c2a, c2b])],
+            drv, ledger, account=ACC, cfg=pacing.PaceConfig(), state_dir=None,
+            sleep=clock.sleep, now_fn=clock.now, rng=random.Random(7),
+            idle_fn=lambda: 1e9, running_fn=lambda: set(), max_actions=3,
+            on_clip=lambda idx, ctx: switched.append((idx, ctx)),
+        )
+        assert switched == [(0, "clip_new"), (1, "clip_old")]
+        assert res.replied == 3 and res.stopped == "max_actions"
+        assert [cid for cid, _ in drv.posted] == ["c11", "c12", "c21"]        # c22 stopped by shared --limit 3
+        assert ledger.get(ACC, "c11", "reply")["context"] == "clip_new"
+        assert ledger.get(ACC, "c21", "reply")["context"] == "clip_old"       # ledger key is comment_id
+        assert ledger.get(ACC, "c22", "reply") is None
+
+    def test_run_live_clips_shares_hourly_cap_across_clips(self, env):
+        clock, ledger = env
+        c1 = prop("c11", author="user_a")
+        c2 = prop("c21", author="user_b")
+        c3 = prop("c22", author="user_c")
+        drv = FakeDriver([p.decision.comment for p in (c1, c2, c3)], ledger)
+        res = m.run_live_clips(
+            [("clip_new", [c1]), ("clip_old", [c2, c3])],
+            drv, ledger, account=ACC, cfg=pacing.PaceConfig(per_hour=2), state_dir=None,
+            sleep=clock.sleep, now_fn=clock.now, rng=random.Random(3),
+            idle_fn=lambda: 1e9, running_fn=lambda: set(),
+        )
+        assert res.replied == 2 and res.stopped == "reply_hour_cap"
+        assert [cid for cid, _ in drv.posted] == ["c11", "c21"]
+
+    def test_run_live_clips_keeps_iter7_accepted_sent_and_runs_readback_once_at_end(self, env):
+        clock, ledger = env
+        c1 = prop("c11", author="user_a")
+        c2 = prop("c21", author="user_b")
+        drv = TestTheReadBack.D([c1.decision.comment, c2.decision.comment], ledger, visible=False)
+        res = m.run_live_clips(
+            [("clip_new", [c1]), ("clip_old", [c2])],
+            drv, ledger, account=ACC, cfg=pacing.PaceConfig(), state_dir=None,
+            sleep=clock.sleep, now_fn=clock.now, rng=random.Random(5),
+            idle_fn=lambda: 1e9, running_fn=lambda: set(),
+        )
+        assert res.replied == 2 and res.stopped == ""
+        assert ledger.get(ACC, "c11", "reply")["status"] == STATUS_SENT
+        assert ledger.get(ACC, "c21", "reply")["status"] == STATUS_SENT
+        assert [r["comment_id"] for r in res.readback] == ["c11", "c21"]
+        assert all(r["state"] == "not_visible" for r in res.readback)
+
+    def test_main_walks_two_picker_clips_newest_first_in_dry_run_and_shares_limit_in_live(self, tmp_path, monkeypatch):
+        now = datetime.now(timezone.utc)
+        clip_new = m.StudioClip("9002", "synthetic clip newest", now - timedelta(days=1))
+        clip_mid = m.StudioClip("9001", "synthetic clip second", now - timedelta(days=4))
+        by_clip = {
+            "9002": [m.Comment("c_new_1", "user_a", "คืนสเปรด", item_id="9002", item_desc="synthetic clip newest")],
+            "9001": [
+                m.Comment("c_mid_1", "user_b", "คืนสเปรด", item_id="9001", item_desc="synthetic clip second"),
+                m.Comment("c_mid_2", "user_c", "คืนสเปรด", item_id="9001", item_desc="synthetic clip second"),
+            ],
+        }
+
+        class PickerDrv(FakeDriver):
+            def __init__(self, *a, **k):
+                super().__init__([c for cs in by_clip.values() for c in cs])
+                self.opened: list[tuple[str, str]] = []
+                self.clip_args: list[tuple[int, int]] = []
+                self._cur = "9002"
+
+            def close(self): ...
+
+            def open_comments(self, clip_title="", item_id=""):
+                self.opened.append((clip_title, item_id))
+                if item_id:
+                    self._cur = item_id
+
+            def list_clips(self, *, max_clips=10, max_age_days=14, now=None):
+                self.clip_args.append((max_clips, max_age_days))
+                return m.select_clips_to_walk([clip_mid, clip_new], max_clips=max_clips,
+                                              max_age_days=max_age_days, now=now)
+
+            def list_comments(self, want=None, *, max_pages=12, stop_at=""):
+                return list(by_clip[self._cur])
+
+        # 1. Dry-run without --clip-title walks both clips newest first.
+        drv_dry = PickerDrv()
+        monkeypatch.setattr(m, "StudioDriver", lambda *a, **k: drv_dry)
+        out_json = tmp_path / "dry.json"
+        rc = m.main(["--dry-run", "--no-home-lock", "--no-model", "--max-clips", "5", "--max-age-days", "14",
+                     "--keywords", str(FIX / "keywords.md"), "--inbox-replies", str(FIX / "inbox-replies.md"),
+                     "--state-dir", str(tmp_path / "st_dry"), "--json-out", str(out_json)])
+        assert rc == m.EXIT_OK
+        assert drv_dry.clip_args == [(5, 14)]
+        assert drv_dry.opened == [("", ""), ("synthetic clip newest", "9002"), ("synthetic clip second", "9001")]
+        rows = json.loads(out_json.read_text(encoding="utf-8"))
+        assert [r["comment_id"] for r in rows] == ["c_new_1", "c_mid_1", "c_mid_2"]
+
+        # 2. Live run without --clip-title shares --limit 2 across both clips (1 on clip 1 + 1 on clip 2).
+        drv_live = PickerDrv()
+        monkeypatch.setattr(m, "StudioDriver", lambda *a, **k: drv_live)
+        monkeypatch.setattr(m.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(m.yield_guard, "idle_seconds", lambda: 1e9)
+        monkeypatch.setattr(m.yield_guard, "running_process_names", lambda: set())
+        monkeypatch.setenv("BL_COMMENT_REPLY_LIVE", "1")
+        st_live = tmp_path / "st_live"
+        st_live.mkdir(parents=True, exist_ok=True)
+        (st_live / "LIVE_APPROVED").write_text("Q-20261217-0800-abcd", encoding="utf-8")
+        # Force daytime Thai clock so quiet_hours never trips regardless of wall clock.
+        daytime = datetime.now(TH).replace(hour=13, minute=0, second=0, microsecond=0)
+        real_run_live = m.run_live
+        monkeypatch.setattr(m, "run_live", lambda *a, **k: real_run_live(*a, **{**k, "now_fn": lambda: daytime, "sleep": lambda _s: None}))
+        rc = m.main(["--live", "--limit", "2", "--no-home-lock", "--no-model",
+                     "--keywords", str(FIX / "keywords.md"), "--inbox-replies", str(FIX / "inbox-replies.md"),
+                     "--state-dir", str(st_live)])
+        assert rc == m.EXIT_OK
+        assert [cid for cid, _ in drv_live.posted] == ["c_new_1", "c_mid_1"]
+        led = Ledger(st_live / "ledger.sqlite3")
+        assert led.get(m.ACCOUNT, "c_new_1", "reply")["status"] == STATUS_SENT
+        assert led.get(m.ACCOUNT, "c_mid_1", "reply")["status"] == STATUS_SENT
+        assert led.get(m.ACCOUNT, "c_mid_2", "reply") is None
+
+    def test_main_from_json_walks_newest_first_and_filters_by_max_age_and_max_clips(self, tmp_path):
+        now = datetime.now(timezone.utc)
+        t_new = int((now - timedelta(days=1)).timestamp())
+        t_mid = int((now - timedelta(days=6)).timestamp())
+        t_old = int((now - timedelta(days=20)).timestamp())
+        src = tmp_path / "multi.json"
+        src.write_text(json.dumps({"comments": [
+            {"commentId": "c_mid", "text": "คืนสเปรด", "createTime": t_mid,
+             "user": {"uniqueId": "u_mid"}, "item": {"itemId": "8101", "desc": "clip mid", "createTime": t_mid}},
+            {"commentId": "c_old", "text": "คืนสเปรด", "createTime": t_old,
+             "user": {"uniqueId": "u_old"}, "item": {"itemId": "8100", "desc": "clip old", "createTime": t_old}},
+            {"commentId": "c_new", "text": "คืนสเปรด", "createTime": t_new,
+             "user": {"uniqueId": "u_new"}, "item": {"itemId": "8102", "desc": "clip new", "createTime": t_new}},
+        ]}), encoding="utf-8")
+        out_json = tmp_path / "out.json"
+        rc = m.main(["--dry-run", "--from-json", str(src), "--no-model", "--max-clips", "10", "--max-age-days", "14",
+                     "--keywords", str(FIX / "keywords.md"), "--inbox-replies", str(FIX / "inbox-replies.md"),
+                     "--state-dir", str(tmp_path / "st1"), "--json-out", str(out_json)])
+        assert rc == m.EXIT_OK
+        assert [r["comment_id"] for r in json.loads(out_json.read_text(encoding="utf-8"))] == ["c_new", "c_mid"]
+
+        out_cap = tmp_path / "out_cap.json"
+        rc = m.main(["--dry-run", "--from-json", str(src), "--no-model", "--max-clips", "1", "--max-age-days", "14",
+                     "--keywords", str(FIX / "keywords.md"), "--inbox-replies", str(FIX / "inbox-replies.md"),
+                     "--state-dir", str(tmp_path / "st2"), "--json-out", str(out_cap)])
+        assert rc == m.EXIT_OK
+        assert [r["comment_id"] for r in json.loads(out_cap.read_text(encoding="utf-8"))] == ["c_new"]

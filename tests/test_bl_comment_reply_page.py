@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -81,10 +82,10 @@ REPLIES = {
 class Server:
     """Answers the fake page's requests; records them; aborts everything else."""
 
-    def __init__(self, variant="ok", comments=None, replies=None, video="ok", video_up=True):
+    def __init__(self, variant="ok", comments=None, replies=None, video="ok", video_up=True, clips=None):
         self.variant, self.comments = variant, world() if comments is None else comments
         self.replies = {k: list(v) for k, v in (REPLIES if replies is None else replies).items()}
-        self.video, self.video_up = video, video_up
+        self.video, self.video_up, self.clips = video, video_up, clips or []
         self.calls: list[str] = []
         self.aborted: list[str] = []
         self.video_loads: list[str] = []                       # item ids whose per-video page was asked for
@@ -96,7 +97,8 @@ class Server:
         url = route.request.url
         u = urlsplit(url)
         if u.scheme == "https" and u.netloc == "www.tiktok.com" and u.path == "/tiktokstudio/comment":
-            route.fulfill(status=200, content_type="text/html", body=HTML.replace("__VARIANT__", self.variant))
+            body = HTML.replace("__VARIANT__", self.variant).replace("__CLIPS__", json.dumps(self.clips))
+            route.fulfill(status=200, content_type="text/html", body=body)
         elif u.netloc == "www.tiktok.com" and re.fullmatch(r"/tiktokstudio/comment/\d+", u.path) and self.video_up:
             item = u.path.rsplit("/", 1)[1]
             self.video_loads.append(item)
@@ -132,9 +134,13 @@ class Server:
             if "parent" in q:
                 body = {"comments": self.replies.get(q["parent"][0], []), "cursor": 0, "hasMore": False}
             else:
+                pool = self.comments
+                if "itemId" in q:
+                    want_item = q["itemId"][0]
+                    pool = [c for c in pool if (c.get("item") or {}).get("itemId") == want_item]
                 cur = int(q.get("cursor", ["0"])[0])
-                chunk = self.comments[cur:cur + PAGE_SIZE]
-                body = {"comments": chunk, "cursor": cur + len(chunk), "hasMore": cur + PAGE_SIZE < len(self.comments)}
+                chunk = pool[cur:cur + PAGE_SIZE]
+                body = {"comments": chunk, "cursor": cur + len(chunk), "hasMore": cur + PAGE_SIZE < len(pool)}
             route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
         else:
             self.aborted.append(url)
@@ -1004,3 +1010,74 @@ class TestTheSubmitIsProvedOnTheWire:
         r = d.probe_reply(target, "account", type_text=False, send_check=True)
         assert "needs_live" in r["send_check"] and "--live" in r["send_check"]["needs_live"]
         assert r["typed"] is False and srv.publish_requests == []
+
+
+# ═════════════════════════ CTO iteration 8: multi-clip walk via the Studio clip picker ═══════════════════
+class TestMultiClipPicker:
+    """When `/tiktokstudio/comment` has a clip picker, initial load only shows the newest clip's comments.
+    `list_clips()` reads the picker, orders newest first, filters by `--max-age-days` and `--max-clips`,
+    and `open_comments(clip_title, item_id)` switches clips so every clip is walked in turn."""
+
+    NOW = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+
+    @classmethod
+    def fixture_two_clips(cls):
+        t_new = int((cls.NOW - timedelta(days=1)).timestamp())
+        t_mid = int((cls.NOW - timedelta(days=5)).timestamp())
+        t_old = int((cls.NOW - timedelta(days=25)).timestamp())
+        clips = [
+            {"itemId": "8002", "desc": "synthetic clip newest", "createTime": t_new},
+            {"itemId": "8001", "desc": "synthetic clip second", "createTime": t_mid},
+            {"itemId": "8000", "desc": "synthetic clip too old", "createTime": t_old},
+        ]
+        comments = [
+            v2("c_new_1", "fan_a", "คืนสเปรด", item="8002", desc="synthetic clip newest"),
+            v2("c_new_2", "fan_b", "synthetic comment new 2", item="8002", desc="synthetic clip newest"),
+            v2("c_mid_1", "fan_c", "คืนสเปรด", item="8001", desc="synthetic clip second"),
+            v2("c_mid_2", "fan_d", "synthetic comment mid 2", item="8001", desc="synthetic clip second"),
+            v2("c_old_1", "fan_e", "คืนสเปรด", item="8000", desc="synthetic clip too old"),
+        ]
+        return clips, comments
+
+    def test_page_without_picker_returns_no_picker_clips(self, make):
+        d, _srv, _page = make("ok")
+        assert d.list_clips(now=self.NOW) == []
+
+    def test_initial_load_reads_only_newest_clip_and_picker_walks_both_recent_clips(self, make):
+        clips, comments = self.fixture_two_clips()
+        d, srv, _page = make("picker", comments=comments, clips=clips)
+
+        # Initial load shows ONLY the first clip's comments (mirroring the CTO's finding).
+        first_only = d.list_comments(want=lambda c: False)
+        assert names(first_only) == ["c_new_1", "c_new_2"]
+
+        # list_clips() reads all 3 picker options, drops the 25-day-old clip, keeps newest-first order.
+        found = d.list_clips(max_clips=10, max_age_days=14, now=self.NOW)
+        assert [sc.item_id for sc in found] == ["8002", "8001"]
+        assert [sc.title for sc in found] == ["synthetic clip newest", "synthetic clip second"]
+
+        # Walking each clip via open_comments() reaches both clips' comments.
+        seen: dict[str, list[str]] = {}
+        for sc in found:
+            d.open_comments(sc.title, sc.item_id)
+            seen[sc.item_id] = names(d.list_comments(want=lambda c: False))
+        assert seen == {"8002": ["c_new_1", "c_new_2"], "8001": ["c_mid_1", "c_mid_2"]}
+        assert srv.aborted == []
+
+    def test_max_clips_caps_how_many_clips_the_picker_returns(self, make):
+        clips, comments = self.fixture_two_clips()
+        d, _srv, _page = make("picker", comments=comments, clips=clips)
+        found = d.list_clips(max_clips=1, max_age_days=14, now=self.NOW)
+        assert [sc.item_id for sc in found] == ["8002"]
+
+    def test_replying_on_the_second_clip_stays_on_that_clip_across_reload(self, make):
+        """read_thread reloads the page before post_reply; open_comments must re-select clip 2 in the picker."""
+        clips, comments = self.fixture_two_clips()
+        d, srv, _page = make("picker", comments=comments, clips=clips, surface="account")
+        d.open_comments("synthetic clip second", "8001")
+        cs = d.list_comments(want=lambda c: False)
+        assert names(cs) == ["c_mid_1", "c_mid_2"]
+        th = d.read_thread("c_mid_1")
+        assert th is not None and th.comment_id == "c_mid_1"
+        d.post_reply("c_mid_1", "synthetic reply on clip two")
+        assert srv.publish_requests == [("c_mid_1", "synthetic reply on clip two")]

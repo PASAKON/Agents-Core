@@ -34,10 +34,16 @@
      works), `sendenter` (no click submits; the composer's own Enter does), `senddead` (nothing submits — the
      silent no-op of live12/live13), `sendstatestale` (a controlled box whose own copy of the text never
      moves, so a submit would post an empty comment). The plain `ok` build submits on a click, and Enter works
-     there too, because on the real page the composer's onKeyDown posts on ENTER. -->
+     there too, because on the real page the composer's onKeyDown posts on ENTER.
+
+     THE CLIP PICKER (CTO iter 8, 2026-12-17): variant `picker` mounts a synthetic video/clip filter dropdown
+     above `#list` populated from `__CLIPS__` and initially loads ONLY the first clip's comments (`itemId=...`).
+     Picking another clip clears `#list` and fetches that clip's comments through the page's own commentsV2 call. -->
+<div id="picker-bar"></div>
 <div id="list"></div>
 <script>
 const V = "__VARIANT__";
+const CLIPS = __CLIPS__;
 const LOADS = (() => { try { const n = (+sessionStorage.getItem("loads") || 0) + 1; sessionStorage.setItem("loads", n); return n; } catch (_) { return 9; } })();
 const DEAD = V === "stale" && LOADS < 2;               // `stale`: the first load of this tab does not react to anything
 window.__clicked = []; window.__posted = []; window.__postedFor = []; window.__deleted = false;
@@ -192,7 +198,7 @@ function row(c) {
 }
 
 const list = document.getElementById("list");
-let cursor = 0, loading = false, hasMore = true;
+let cursor = 0, loading = false, hasMore = true, activeItemId = "";
 const pending = [];                   // `virtual`: rows the list has loaded but not drawn yet
 const flush = () => { while (pending.length) list.appendChild(row(pending.shift())); observeLast(); };
 list.addEventListener("scroll", flush); window.addEventListener("wheel", flush);
@@ -205,13 +211,47 @@ function observeLast() {
 async function load() {
   if (loading || !hasMore) return;
   loading = true;
-  const r = await fetch("/tiktokstudio/api/web/commentsV2?aid=1&cursor=" + cursor + "&X-Bogus=FIXTUREONLY&msToken=FIXTUREONLY");
+  const itemQ = activeItemId ? "&itemId=" + encodeURIComponent(activeItemId) : "";
+  const r = await fetch("/tiktokstudio/api/web/commentsV2?aid=1&cursor=" + cursor + itemQ + "&X-Bogus=FIXTUREONLY&msToken=FIXTUREONLY");
   const j = await r.json();
   j.comments.forEach(c => {
     if (V === "virtual" && list.children.length >= 5) pending.push(c); else list.appendChild(row(c));
   });
   cursor = j.cursor; hasMore = j.hasMore; loading = false;
   observeLast();
+}
+if (V === "picker" && Array.isArray(CLIPS) && CLIPS.length) {
+  activeItemId = CLIPS[0].itemId || "";
+  const bar = document.getElementById("picker-bar");
+  const wrap = el("div", "components_VideoFilter_Container");
+  const trig = el("button", "components_VideoFilter_Trigger",
+                  {type: "button", role: "combobox", "aria-label": "Select video", "aria-expanded": "false"},
+                  CLIPS[0].desc || "All videos");
+  const box = el("div", "components_VideoFilter_Listbox", {role: "listbox", style: "display:none"});
+  trig.addEventListener("click", () => {
+    const open = box.style.display !== "none";
+    box.style.display = open ? "none" : "block";
+    trig.setAttribute("aria-expanded", open ? "false" : "true");
+    window.__clicked.push("clip_picker");
+  });
+  CLIPS.forEach(cl => {
+    const opt = el("div", "components_ClipPicker_Option",
+                   {role: "option", "data-item-id": cl.itemId || "", "data-create-time": String(cl.createTime || "")},
+                   cl.desc || "");
+    opt.addEventListener("click", () => {
+      window.__clicked.push("clip_pick:" + (cl.itemId || cl.desc));
+      activeItemId = cl.itemId || "";
+      trig.textContent = cl.desc || "";
+      box.style.display = "none";
+      trig.setAttribute("aria-expanded", "false");
+      list.innerHTML = "";
+      cursor = 0; hasMore = true; loading = false;
+      load();
+    });
+    box.appendChild(opt);
+  });
+  add(wrap, trig, box);
+  bar.appendChild(wrap);
 }
 if (V === "silent") {                  // rows on screen but the page never asks the API (a cached render)
   [{commentId: "s1", text: "static one", replyCount: 0, user: {uniqueId: "static_a", nickname: "A"}, item: {desc: "x"}},

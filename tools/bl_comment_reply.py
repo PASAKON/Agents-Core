@@ -369,6 +369,7 @@ class Comment:
     item_id: str = ""                  # the clip (TikTok itemId) the comment sits under; "" when the source has none
     item_desc: str = ""                # that clip's caption as TikTok returns it
     author_name: str = ""              # the display name (user.nickname): the old-design page shows it where it shows no link
+    item_created_at: str = ""          # the clip's own createTime / posted timestamp when the source carries one
 
     @property
     def creator_replied(self) -> bool:
@@ -435,6 +436,8 @@ def _comment_from_raw(raw: dict, our_handles: frozenset[str]) -> Comment:
         item_id=str(item.get("itemId") or item.get("item_id") or raw.get("item_id") or ""),
         item_desc=str(item.get("desc") or raw.get("item_desc") or ""),
         author_name=_nickname_of(raw),
+        item_created_at=str(_first(item, ("createTime", "create_time", "posted_at", "posted"))
+                            or raw.get("item_created_at") or ""),
     )
 
 
@@ -1322,6 +1325,7 @@ class LiveResult:
     limit_card: dict | None = None     # built here, never sent here: a C-level / PH raises it
     publish: list[dict] = field(default_factory=list)   # per reply attempt: the publish record the wire showed
     readback: list[dict] = field(default_factory=list)   # the slow visibility check: state per sent reply
+    last_gap: float | None = None                        # inter-action gap carried across clips in a multi-clip run
 
 
 def _id_from_note(note: str) -> str:
@@ -1380,6 +1384,9 @@ def run_live(
     running_fn: Callable[[], set[str]] = yield_guard.running_process_names,
     max_actions: int | None = None,
     dm_enabled: bool = False,
+    initial_gap: float | None = None,
+    run_readback: bool = True,
+    recover: bool = True,
 ) -> LiveResult:
     """Act on the proposals. Every guard runs before every action; one failed verification stops
     the whole run (a circuit breaker: never push on after a doubt). Caller holds the account lock.
@@ -1389,7 +1396,7 @@ def run_live(
     run for the rest of the Thai day and builds ONE card (the caller raises it)."""
     res = LiveResult()
     r = rng or random.Random()
-    prev_gap: float | None = None
+    prev_gap: float | None = initial_gap
     today = now_fn().date().isoformat()
     why = ledger.stopped_for(account, today)
     if why:                                               # a limit or warning earlier today: nothing runs
@@ -1494,13 +1501,14 @@ def run_live(
         return not limit_stop()
 
     # 1. a crashed run left rows at "sending": ask the LIVE page, never re-send blindly
-    try:
-        rec = ledger.recover(account, lambda row: recheck_after_crash(driver, row))
-    except NeverClick as exc:
-        never_click_stop(exc)
-        return res
-    if any(rec.values()):
-        res.log.append(f"recovered {rec}")
+    if recover:
+        try:
+            rec = ledger.recover(account, lambda row: recheck_after_crash(driver, row))
+        except NeverClick as exc:
+            never_click_stop(exc)
+            return res
+        if any(rec.values()):
+            res.log.append(f"recovered {rec}")
     if limit_stop():
         return res
     acted = 0
@@ -1649,13 +1657,85 @@ def run_live(
     # whose visibility was never confirmed — is looked for ONCE now, slowly, and the row is annotated with what
     # the page showed. It never stops the run, never re-posts, and never turns a send into a failure: from here on
     # the run simply has no more actions to take. Capped, and every failure inside it is a note in the log.
-    if not res.stopped or res.stopped == "max_actions":
+    res.last_gap = prev_gap
+    if run_readback and (not res.stopped or res.stopped == "max_actions"):
         try:
             readback_sweep(driver, ledger, account, res, limit=READBACK_PER_RUN, pause_s=READBACK_PAUSE_S,
                            sleep=sleep)
         except Exception as exc:                          # a read-back that fails is not a reason to lose the run
             res.log.append(f"readback: not run ({type(exc).__name__}: {str(exc)[:120]})")
     return res
+
+
+def _merge_live_result(agg: LiveResult, part: LiveResult) -> None:
+    """Fold one clip's LiveResult into the run-wide LiveResult."""
+    agg.replied += part.replied
+    agg.liked += part.liked
+    agg.skipped += part.skipped
+    agg.unsure += part.unsure
+    agg.dm_sent += part.dm_sent
+    agg.dm_skipped += part.dm_skipped
+    agg.log.extend(part.log)
+    agg.publish.extend(part.publish)
+    agg.readback.extend(part.readback)
+    if part.limit_notice:
+        agg.limit_notice = part.limit_notice
+    if part.limit_card is not None:
+        agg.limit_card = part.limit_card
+    if part.last_gap is not None:
+        agg.last_gap = part.last_gap
+
+
+def run_live_clips(
+    clip_runs: list[tuple[str, list[Proposal]]],
+    driver: Driver,
+    ledger: Ledger,
+    *,
+    account: str = ACCOUNT,
+    cfg: pacing.PaceConfig = pacing.PaceConfig(),
+    state_dir: Path | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(TH_TZ),
+    rng: random.Random | None = None,
+    idle_fn: Callable[[], float] = yield_guard.idle_seconds,
+    running_fn: Callable[[], set[str]] = yield_guard.running_process_names,
+    max_actions: int | None = None,
+    dm_enabled: bool = False,
+    on_clip: Callable[[int, str], None] | None = None,
+) -> LiveResult:
+    """Run live reply/like/DM across multiple clips in order, sharing one `--limit` (`max_actions`),
+    one inter-action gap sequence, one account ledger (caps + comment-id keys), and one final
+    `readback_sweep` at the end of the run (CTO iter 8, 2026-12-17)."""
+    agg = LiveResult()
+    remaining = max_actions
+    prev_gap: float | None = None
+    for idx, (clip_ctx, clip_props) in enumerate(clip_runs):
+        if remaining is not None and remaining <= 0:
+            agg.stopped = "max_actions"
+            break
+        if on_clip is not None:
+            on_clip(idx, clip_ctx)
+        part = run_live(
+            clip_props, driver, ledger, account=account, context=clip_ctx, cfg=cfg,
+            state_dir=state_dir, sleep=sleep, now_fn=now_fn, rng=rng, idle_fn=idle_fn,
+            running_fn=running_fn, max_actions=remaining, dm_enabled=dm_enabled,
+            initial_gap=prev_gap, run_readback=False, recover=(idx == 0),
+        )
+        _merge_live_result(agg, part)
+        if part.last_gap is not None:
+            prev_gap = part.last_gap
+        if remaining is not None:
+            remaining -= (part.replied + part.dm_sent)
+        if part.stopped:
+            agg.stopped = part.stopped
+            break
+    if not agg.stopped or agg.stopped == "max_actions":
+        try:
+            readback_sweep(driver, ledger, account, agg, limit=READBACK_PER_RUN, pause_s=READBACK_PAUSE_S,
+                           sleep=sleep)
+        except Exception as exc:
+            agg.log.append(f"readback: not run ({type(exc).__name__}: {str(exc)[:120]})")
+    return agg
 
 
 def _sent_note(driver: Driver, comment_id: str, readback: str = "") -> str:
@@ -1879,6 +1959,24 @@ SEL: dict[str, tuple[str, ...]] = {
     "dm_send": ("[data-e2e='chat-send']", "button[aria-label*='send' i]", "button:has-text('ส่ง')"),
     "dm_closed_notice": ("[class*='cannot-send']", "[class*='CannotSend']", "[data-e2e='chat-disabled']"),
     "notice": ("[role='alert']", "[role='dialog']", "[class*='toast' i]", "[class*='Toast']"),
+    # --- clip picker on /tiktokstudio/comment (CTO iter 8, 2026-12-17) ---
+    "clip_picker": (
+        '[data-tt="components_VideoFilter_Trigger"]',
+        '[data-tt*="VideoFilter"] [role="combobox"]',
+        '[data-tt*="PostFilter"] [role="combobox"]',
+        '[data-tt*="ClipPicker"] [role="combobox"]',
+        '[data-e2e="comment-video-filter"]',
+        '[role="combobox"][aria-label*="video" i]',
+        '[role="combobox"][aria-label*="clip" i]',
+    ),
+    "clip_option": (
+        '[data-tt="components_ClipPicker_Option"]',
+        '[data-tt*="VideoFilter"] [role="option"]',
+        '[data-tt*="PostFilter"] [role="option"]',
+        '[data-tt*="ClipPicker"] [role="option"]',
+        '[data-e2e="comment-video-option"]',
+        '[role="listbox"] [role="option"]',
+    ),
 }
 MESSAGES_URL = "https://www.tiktok.com/messages"
 PROFILE_URL = "https://www.tiktok.com/@{handle}"
@@ -1887,6 +1985,15 @@ PROFILE_URL = "https://www.tiktok.com/@{handle}"
 # scrolling the last comment into view, as a person does.
 COMMENTS_API_PREFIX = "/tiktokstudio/api/web/comment"       # commentsV2, and any sibling the page itself calls
 DEFAULT_MAX_PAGES = 12                                       # 20 comments a page
+DEFAULT_MAX_CLIPS = 10                                       # walk at most this many clips when no clip is named
+DEFAULT_MAX_AGE_DAYS = 14                                    # skip clips older than this when walking clips
+_ALL_CLIPS_OPTION_RE = re.compile(
+    r"^\s*(?:all(?:\s+(?:videos?|posts?|clips?|comments?))?|ทั้งหมด|วิดีโอทั้งหมด|โพสต์ทั้งหมด)\s*$", re.I)
+_CLIP_OPTIONS_JS = """(els) => els.map(e => ({
+  item_id: e.getAttribute('data-item-id') || e.getAttribute('data-video-id') || e.getAttribute('data-id') || '',
+  title: (e.innerText || e.textContent || '').trim(),
+  posted: e.getAttribute('data-create-time') || e.getAttribute('data-posted') || e.getAttribute('data-time') || '',
+}))"""
 _LIMIT_MARKERS = ("too fast", "too many", "too frequent", "temporarily", "restricted", "try again later",
                   "unusual activity", "violat", "community guidelines", "warning", "action blocked",
                   "เร็วเกินไป", "บ่อยเกินไป", "ชั่วคราว", "ถูกจำกัด", "ลองอีกครั้งในภายหลัง", "คำเตือน", "ละเมิด",
@@ -2281,6 +2388,7 @@ class StudioDriver:
         self.rng = rng or random.Random()
         self._expected_url = ""
         self._clip_title = ""
+        self._clip_item_id = ""
         self._comments_path = ""
         self._responses: list[Any] = []       # the page's own comment responses, parsed later (no I/O in the handler)
         self._listening = False
@@ -2499,7 +2607,7 @@ class StudioDriver:
         if surface == "video":
             self._goto_video(c)
         else:
-            self.open_comments(self._clip_title)
+            self.open_comments(self._clip_title, self._clip_item_id)
             self._guard_page()
 
     def _goto_video(self, c: "Comment") -> None:
@@ -2862,7 +2970,7 @@ class StudioDriver:
             if not send_check:
                 out["publish"] = self.publish_seen()
             try:                                   # a fresh load drops any editor we opened; nothing was sent
-                self.open_comments(self._clip_title)
+                self.open_comments(self._clip_title, self._clip_item_id)
             except Exception:
                 pass
         return out
@@ -3046,10 +3154,13 @@ class StudioDriver:
         self.page.wait_for_timeout(max(50, int(300 * self.pace)))
         return self._drain()
 
-    def open_comments(self, clip_title: str = "") -> None:
-        """Open the comments page and start listening BEFORE it loads. The clip is no longer picked by a
-        click: the caller filters the captured comments by item.itemId."""
+    def open_comments(self, clip_title: str = "", item_id: str = "") -> None:
+        """Open the comments page and start listening BEFORE it loads. When `clip_title` or `item_id` is
+        given and the page renders a clip picker, select that clip in the picker so the page loads its
+        comments; when no clip picker is present, the caller still filters the captured comments by
+        item.itemId / caption as before."""
         self._clip_title = clip_title
+        self._clip_item_id = item_id
         self._responses.clear()
         if not self._listening:
             self.page.on("request", self._on_request)
@@ -3062,6 +3173,92 @@ class StudioDriver:
         self._guard_page()
         self._expected_url = self.page.url
         self._comments_path = urlsplit(self.page.url).path
+        if clip_title or item_id:
+            self._select_clip_in_picker(clip_title=clip_title, item_id=item_id)
+
+    @staticmethod
+    def _clip_option_matches(opt: dict, *, clip_title: str, item_id: str) -> bool:
+        """True when a clip-picker option matches the requested item_id or clip_title."""
+        oid = str(opt.get("item_id") or "").strip()
+        title = str(opt.get("title") or "").strip()
+        if item_id and oid:
+            return oid == item_id.strip()
+        if clip_title:
+            lead = normalize_th(clip_title.split("(")[0])
+            norm = normalize_th(title)
+            if lead and norm and (lead == norm or lead in norm or (len(norm) >= 6 and norm in lead)):
+                return True
+        return False
+
+    def _open_clip_picker(self) -> Any:
+        """Return the clip-picker trigger locator if present on the page, ensuring its options are visible."""
+        picker = pick(self.page, "clip_picker")
+        if not picker.count():
+            return None
+        opts = pick(self.page, "clip_option")
+        visible = False
+        if opts.count():
+            try:
+                visible = bool(opts.first.is_visible())
+            except Exception:
+                visible = False
+        if not visible:
+            self._click(picker.first, "clip_picker")
+            self._wait(400, 900)
+        return picker
+
+    def _select_clip_in_picker(self, *, clip_title: str = "", item_id: str = "") -> bool:
+        """Select a clip in the Studio clip picker when one is rendered. Returns True if an option was
+        selected, False when the page has no clip picker or no option matched."""
+        picker = self._open_clip_picker()
+        if picker is None:
+            return False
+        opts = pick(self.page, "clip_option")
+        if not opts.count():
+            return False
+        items = opts.evaluate_all(_CLIP_OPTIONS_JS)
+        idx = next((i for i, o in enumerate(items)
+                    if self._clip_option_matches(o, clip_title=clip_title, item_id=item_id)), None)
+        if idx is None:
+            return False
+        prev_resps = list(self._responses)
+        self._responses.clear()
+        self._click(opts.nth(idx), "clip_pick")
+        waited, step = 0, max(50, int(200 * self.pace))
+        limit = 3500 * max(self.pace, 0.05)
+        while waited < limit and not self._responses:
+            self.page.wait_for_timeout(step)
+            waited += step
+        if not self._responses and prev_resps:
+            # Clicking the already-selected clip can be a no-op on Studio: keep the initial load's responses.
+            self._responses = prev_resps
+        self._wait(400, 900)
+        self._expected_url = self.page.url
+        return True
+
+    def list_clips(self, *, max_clips: int = DEFAULT_MAX_CLIPS, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+                   now: datetime | None = None) -> list["StudioClip"]:
+        """Read the clips listed in the Studio comment page's clip picker, newest first, filtered by
+        `max_age_days` and capped at `max_clips`. Returns [] when the page has no clip picker."""
+        picker = self._open_clip_picker()
+        if picker is None:
+            return []
+        opts = pick(self.page, "clip_option")
+        items = opts.evaluate_all(_CLIP_OPTIONS_JS) if opts.count() else []
+        try:
+            if str(picker.first.get_attribute("aria-expanded") or "").lower() == "true":
+                self._click(picker.first, "clip_picker")
+        except Exception:
+            pass
+        raw_clips: list[StudioClip] = []
+        for o in items:
+            iid = str(o.get("item_id") or "").strip()
+            title = str(o.get("title") or "").strip()
+            if not iid and (not title or _ALL_CLIPS_OPTION_RE.match(title)):
+                continue
+            posted = parse_clip_time(o.get("posted"), now=now) or _snowflake_time(iid)
+            raw_clips.append(StudioClip(item_id=iid, title=title, posted_at=posted))
+        return select_clips_to_walk(raw_clips, max_clips=max_clips, max_age_days=max_age_days, now=now)
 
     def _dom_rows(self) -> list[dict]:
         """One round trip: {handle, text} for every row the selectors match, in page order."""
@@ -3198,7 +3395,7 @@ class StudioDriver:
     def _back_to_comments(self) -> None:
         """A DM step navigates away; every comment action starts back on the comments page (our own navigation)."""
         if self._comments_path and urlsplit(self.page.url).path != self._comments_path:
-            self.open_comments(self._clip_title)
+            self.open_comments(self._clip_title, self._clip_item_id)
             self._open_dm = ""
 
     def read_thread(self, comment_id: str, parent_id: str = "") -> Comment | None:
@@ -3209,7 +3406,7 @@ class StudioDriver:
         when its own author writes a keyword). A nested reply is only in the page's responses once its PARENT's
         thread has been opened, so the parent is the one whose thread this read asks for; without that hint the
         nested comment is never found and the run would mark it unreadable."""
-        self.open_comments(self._clip_title)
+        self.open_comments(self._clip_title, self._clip_item_id)
         self._guard_page()
         wanted = (lambda c: c.comment_id in (comment_id, parent_id)) if parent_id else \
                  (lambda c: c.comment_id == comment_id)
@@ -3373,6 +3570,157 @@ def describe_clips(comments: list[Comment]) -> str:
     return "\n".join(f"  {k}  {n:>3} comments  {_cell(d, 60)}" for k, (n, d) in seen.items())
 
 
+@dataclass(frozen=True)
+class StudioClip:
+    """One clip discovered from the Studio clip picker or from captured commentsV2 items."""
+    item_id: str = ""
+    title: str = ""
+    posted_at: datetime | None = None
+
+
+_MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+           "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+_REL_TIME_RE = re.compile(
+    r"^\s*(\d+)\s*(s|sec|secs|second|seconds|วินาที|m|min|mins|minute|minutes|นาที|"
+    r"h|hr|hrs|hour|hours|ชม\.?|ชั่วโมง|d|day|days|วัน|w|wk|wks|week|weeks|สัปดาห์)(?:\s+ago|\s*ที่แล้ว)?\s*$",
+    re.I,
+)
+_DAY_MON_RE = re.compile(
+    r"^\s*(\d{1,2})\s*(?:[-–]\s*(\d{1,2})\s*)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)(?:\s+(\d{4}))?\s*$",
+    re.I,
+)
+
+
+def _snowflake_time(item_id: str) -> datetime | None:
+    """TikTok 64-bit itemIds pack Unix seconds in their upper 32 bits. Synthetic ids (e.g. '7001') return None."""
+    s = (item_id or "").strip()
+    if not (s.isdigit() and len(s) >= 16):
+        return None
+    ts = int(s) >> 32
+    if 1_500_000_000 <= ts <= 2_500_000_000:
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+    return None
+
+
+def parse_clip_time(raw: Any, *, now: datetime | None = None) -> datetime | None:
+    """Parse a clip's posted timestamp from Unix epoch (s/ms), ISO string, relative age ('3d ago', '2 วัน'),
+    or registry short date ('14 Dec', '6–7 Dec'). Returns a UTC datetime or None."""
+    if raw is None or raw == "":
+        return None
+    ref = (now or datetime.now(timezone.utc))
+    ref_utc = ref.replace(tzinfo=timezone.utc) if ref.tzinfo is None else ref.astimezone(timezone.utc)
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if 1_500_000_000 <= val <= 2_500_000_000:
+            return datetime.fromtimestamp(val, tz=timezone.utc)
+        if 1_500_000_000_000 <= val <= 2_500_000_000_000:
+            return datetime.fromtimestamp(val / 1000.0, tz=timezone.utc)
+        return None
+    s = str(raw).strip()
+    if not s or s in ("—", "-"):
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return parse_clip_time(float(s), now=ref_utc)
+    low = s.lower()
+    if low in ("just now", "now", "เมื่อสักครู่", "ตอนนี้"):
+        return ref_utc
+    if low in ("yesterday", "เมื่อวาน", "เมื่อวานนี้"):
+        return ref_utc - timedelta(days=1)
+    m = _REL_TIME_RE.match(s)
+    if m:
+        n = int(m.group(1))
+        unit = m.group(2).lower().rstrip(".")
+        if unit in ("s", "sec", "secs", "second", "seconds", "วินาที"):
+            return ref_utc - timedelta(seconds=n)
+        if unit in ("m", "min", "mins", "minute", "minutes", "นาที"):
+            return ref_utc - timedelta(minutes=n)
+        if unit in ("h", "hr", "hrs", "hour", "hours", "ชม", "ชั่วโมง"):
+            return ref_utc - timedelta(hours=n)
+        if unit in ("d", "day", "days", "วัน"):
+            return ref_utc - timedelta(days=n)
+        if unit in ("w", "wk", "wks", "week", "weeks", "สัปดาห์"):
+            return ref_utc - timedelta(weeks=n)
+    m = _DAY_MON_RE.match(s)
+    if m:
+        day = int(m.group(2) or m.group(1))
+        mon = _MONTHS[m.group(3).lower()]
+        yr = int(m.group(4)) if m.group(4) else ref_utc.year
+        try:
+            dt = datetime(yr, mon, day, tzinfo=timezone.utc)
+        except ValueError:
+            return None
+        if not m.group(4) and dt > ref_utc + timedelta(days=7):
+            try:
+                dt = datetime(yr - 1, mon, day, tzinfo=timezone.utc)
+            except ValueError:
+                return None
+        return dt
+    try:
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(iso)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def clip_posted_at(item_id: str, title: str, comments: list[Comment], *, reg: Registry | None = None,
+                   now: datetime | None = None) -> datetime | None:
+    """Best available posted timestamp for a clip: item.createTime, TikTok Snowflake item_id,
+    COO registry posted date, or newest comment createTime."""
+    for c in comments:
+        dt = parse_clip_time(c.item_created_at, now=now)
+        if dt is not None:
+            return dt
+    dt = _snowflake_time(item_id)
+    if dt is not None:
+        return dt
+    if reg is not None and title:
+        matched = match_clip(title, reg)
+        if matched is not None:
+            dt = parse_clip_time(matched.posted, now=now)
+            if dt is not None:
+                return dt
+    newest: datetime | None = None
+    for c in comments:
+        dt = parse_clip_time(c.created_at, now=now)
+        if dt is not None and (newest is None or dt > newest):
+            newest = dt
+    return newest
+
+
+def select_clips_to_walk(
+    clips: list[StudioClip],
+    *,
+    max_clips: int = DEFAULT_MAX_CLIPS,
+    max_age_days: int = DEFAULT_MAX_AGE_DAYS,
+    now: datetime | None = None,
+) -> list[StudioClip]:
+    """Deduplicate clips, drop clips older than `max_age_days`, order newest first, and cap at `max_clips`.
+    Clips with no known timestamp stay eligible (after dated clips, in original page order) so synthetic or
+    undated captures are never silently dropped."""
+    ref = now or datetime.now(timezone.utc)
+    now_utc = ref.replace(tzinfo=timezone.utc) if ref.tzinfo is None else ref.astimezone(timezone.utc)
+    cutoff = now_utc - timedelta(days=max_age_days) if max_age_days and max_age_days > 0 else None
+    dedup: list[StudioClip] = []
+    seen: set[tuple[str, str]] = set()
+    for sc in clips:
+        key = (sc.item_id, "") if sc.item_id else ("", normalize_th(sc.title))
+        if key in seen:
+            continue
+        seen.add(key)
+        if cutoff is not None and sc.posted_at is not None:
+            dt = sc.posted_at.replace(tzinfo=timezone.utc) if sc.posted_at.tzinfo is None else sc.posted_at.astimezone(timezone.utc)
+            if dt < cutoff:
+                continue
+        dedup.append(sc)
+    indexed = list(enumerate(dedup))
+    indexed.sort(key=lambda pair: (0, -pair[1].posted_at.timestamp()) if pair[1].posted_at is not None else (1, pair[0]))
+    ordered = [sc for _, sc in indexed]
+    return ordered[:max_clips] if max_clips and max_clips > 0 else ordered
+
+
 def group_by_clip(comments: list[Comment]) -> list[tuple[str, str, list[Comment]]]:
     """(item_id, caption, comments) per clip, in page order. A source with no item ids is one group."""
     groups: dict[str, tuple[str, list[Comment]]] = {}
@@ -3395,6 +3743,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "with neither flag every clip's comments on the page are read")
     p.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES,
                    help="most pages of 20 comments to load by scrolling (the page asks for them itself)")
+    p.add_argument("--max-clips", type=int, default=DEFAULT_MAX_CLIPS,
+                   help="when neither --clip-title nor --item-id is given: walk at most this many clips, newest first "
+                        f"(default {DEFAULT_MAX_CLIPS}; 0 = no cap)")
+    p.add_argument("--max-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS,
+                   help="when walking clips without --clip-title / --item-id: skip clips older than this many days "
+                        f"(default {DEFAULT_MAX_AGE_DAYS}; 0 = no age limit)")
     p.add_argument("--from-json", type=Path, help="comments captured earlier (skips the browser)")
     p.add_argument("--cdp", default=DEFAULT_CDP)
     p.add_argument("--lock-key", default=DEFAULT_LOCK_KEY, help="home_lock key for the Browser Home")
@@ -3522,11 +3876,14 @@ def main(argv: list[str] | None = None) -> int:
 
     driver: StudioDriver | None = None
     probe = bool(args.probe_reply or args.probe_send_check)      # --probe-send-check implies --probe-reply
+    walk_mode = not args.clip_title and not args.item_id and not probe
     try:
         with contextlib.ExitStack() as stack:
             args.state_dir.mkdir(parents=True, exist_ok=True)
             if live:        # one runner per account, taken BEFORE the first read so two runs cannot both propose
                 stack.enter_context(account_lock(args.state_dir, args.account))
+            picker_clips: list[StudioClip] = []
+            picker_groups: list[tuple[str, str, list[Comment]]] = []
             if args.from_json:
                 comments = extract_comments(json.loads(Path(args.from_json).read_text(encoding="utf-8")))
                 source = f"file {args.from_json.name}"
@@ -3540,31 +3897,90 @@ def main(argv: list[str] | None = None) -> int:
                 driver = StudioDriver(args.cdp, reply_surface=args.reply_surface)
                 stack.callback(driver.close)
                 driver.open_comments(args.clip_title)
-                wanted = lambda c: bool(select_by_clip([c], item_ids=args.item_id, clip_title=args.clip_title))  # noqa: E731
-                comments = (driver.list_comments(want=lambda c: False, max_pages=min(args.max_pages, 2))   # a probe opens no thread
-                            if probe else driver.list_comments(want=wanted, max_pages=args.max_pages))
                 source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'}; the page's own responses)"
+                if walk_mode:
+                    got_clips = call_optional(driver, "list_clips", max_clips=args.max_clips,
+                                              max_age_days=args.max_age_days)
+                    picker_clips = list(got_clips) if got_clips else []
+                if picker_clips:
+                    for idx, sc in enumerate(picker_clips):
+                        driver.open_comments(sc.title, sc.item_id)
+                        want_clip = (lambda c, iid=sc.item_id, ttl=sc.title:
+                                     bool(select_by_clip([c], item_ids=[iid] if iid else [],
+                                                         clip_title="" if iid else ttl)))
+                        try:
+                            clip_cs = driver.list_comments(want=want_clip, max_pages=args.max_pages)
+                        except SelectorsStale as exc:
+                            if idx > 0 and "0 comment rows" in str(exc):
+                                continue
+                            raise
+                        clip_cs = select_by_clip(clip_cs, item_ids=[sc.item_id] if sc.item_id else [],
+                                                 clip_title="" if sc.item_id else sc.title)
+                        if clip_cs:
+                            picker_groups.append((sc.item_id, sc.title or clip_cs[0].item_desc, clip_cs))
+                    comments = [c for _, _, cs in picker_groups for c in cs]
+                else:
+                    wanted = lambda c: bool(select_by_clip([c], item_ids=args.item_id, clip_title=args.clip_title))  # noqa: E731
+                    comments = (driver.list_comments(want=lambda c: False, max_pages=min(args.max_pages, 2))   # a probe opens no thread
+                                if probe else driver.list_comments(want=wanted, max_pages=args.max_pages))
             if not comments:
                 print("NO COMMENTS: the source held no comments at all. Nothing was classified.", file=sys.stderr)
                 return EXIT_ERROR
-            all_comments = comments
-            comments = select_by_clip(all_comments, item_ids=args.item_id, clip_title=args.clip_title)
-            if not comments:
-                print(f"NO MATCH: none of the {len(all_comments)} comments read is under the clip asked for "
-                      f"(--item-id {args.item_id or '-'}, --clip-title {args.clip_title!r}). Clips read:\n"
-                      f"{describe_clips(all_comments)}", file=sys.stderr)
-                return EXIT_ERROR
-            if args.limit:
-                comments = comments[: args.limit]
+            if not picker_clips:
+                all_comments = comments
+                comments = select_by_clip(all_comments, item_ids=args.item_id, clip_title=args.clip_title)
+                if not comments:
+                    print(f"NO MATCH: none of the {len(all_comments)} comments read is under the clip asked for "
+                          f"(--item-id {args.item_id or '-'}, --clip-title {args.clip_title!r}). Clips read:\n"
+                          f"{describe_clips(all_comments)}", file=sys.stderr)
+                    return EXIT_ERROR
             if args.probe_reply or args.probe_send_check:
+                if args.limit:
+                    comments = comments[: args.limit]
                 return run_probe(driver, comments, live=live, surface=args.probe_surface, out=args.probe_out,
                                  send_check=bool(args.probe_send_check))
 
             ledger = Ledger(args.state_dir / "ledger.sqlite3")
             approved = frozenset(x.strip().lower() for x in args.approved_intents.split(",") if x.strip())
+            if picker_clips:
+                groups = picker_groups
+            elif walk_mode:
+                raw_groups = group_by_clip(comments)
+                now_utc = datetime.now(timezone.utc)
+                by_key: dict[tuple[str, str], tuple[str, str, list[Comment]]] = {}
+                candidates: list[StudioClip] = []
+                for iid, desc, cs in raw_groups:
+                    posted = clip_posted_at(iid, desc, cs, reg=reg, now=now_utc)
+                    sc = StudioClip(item_id=iid, title=desc, posted_at=posted)
+                    key = (iid, "") if iid else ("", normalize_th(desc))
+                    by_key[key] = (iid, desc, cs)
+                    candidates.append(sc)
+                chosen = select_clips_to_walk(candidates, max_clips=args.max_clips,
+                                              max_age_days=args.max_age_days, now=now_utc)
+                groups = [by_key[(sc.item_id, "") if sc.item_id else ("", normalize_th(sc.title))]
+                          for sc in chosen]
+                if not groups:
+                    print(f"NO CLIPS: 0 clips within --max-age-days {args.max_age_days} "
+                          f"(saw {len(raw_groups)} older clip(s)).", file=sys.stderr)
+                    return EXIT_OK
+            else:
+                groups = group_by_clip(comments)
+
+            if not live and args.limit:
+                rem = args.limit
+                trimmed: list[tuple[str, str, list[Comment]]] = []
+                for iid, desc, cs in groups:
+                    if rem <= 0:
+                        break
+                    take = cs[:rem]
+                    if take:
+                        trimmed.append((iid, desc, take))
+                        rem -= len(take)
+                groups = trimmed
+
             props: list[Proposal] = []
             tables: list[tuple[str, str, Clip | None, list[Proposal]]] = []
-            groups = group_by_clip(comments)
+            clip_runs: list[tuple[str, str, str, list[Proposal]]] = []
             for item_id, desc, group in groups:
                 g_clip = match_clip(desc, reg) if desc else None
                 g_clip = g_clip or clip
@@ -3576,6 +3992,7 @@ def main(argv: list[str] | None = None) -> int:
                                   clip=g_clip, clip_title=g_title)
                 props += g_props
                 tables.append((item_id, g_title, g_clip, g_props))
+                clip_runs.append((context, g_title, item_id, g_props))
             apply_dm_state(props, dm_probe_for(driver, live=live, live_dm=bool(args.live_dm),
                                                comments=comments, from_json=bool(args.from_json)),
                            ledger, args.account)
@@ -3604,8 +4021,23 @@ def main(argv: list[str] | None = None) -> int:
                 args.dm_card_out.write_text(json.dumps(dm_card, ensure_ascii=False, indent=2), encoding="utf-8")
 
             if live:
-                res = run_live(props, driver, ledger, account=args.account, context=context, state_dir=args.state_dir,
-                               dm_enabled=bool(args.live_dm))
+                max_act = args.limit or None
+                if len(clip_runs) == 1 and not picker_clips:
+                    ctx0, _, _, props0 = clip_runs[0]
+                    res = run_live(props0, driver, ledger, account=args.account, context=ctx0,
+                                   state_dir=args.state_dir, dm_enabled=bool(args.live_dm), max_actions=max_act)
+                else:
+                    def _switch_clip(idx: int, _ctx: str) -> None:
+                        if picker_clips and driver is not None:
+                            _, title_i, iid_i, _ = clip_runs[idx]
+                            driver.open_comments(title_i, iid_i)
+
+                    res = run_live_clips(
+                        [(c_ctx, c_props) for c_ctx, _, _, c_props in clip_runs],
+                        driver, ledger, account=args.account, state_dir=args.state_dir,
+                        dm_enabled=bool(args.live_dm), max_actions=max_act,
+                        on_clip=_switch_clip if picker_clips else None,
+                    )
                 print(f"live: replied {res.replied}, liked {res.liked}, DM'd {res.dm_sent}, skipped {res.skipped}, "
                       f"unsure {res.unsure}, stopped={res.stopped or 'no'}")
                 for row in res.publish:      # CTO iter 6: the wire evidence goes to the log AND the run json

@@ -25,6 +25,37 @@ GET/preflight response on that path was enough to make live14's run report a sub
 `unsure`, and when that id comes back it IS the proof — the page's own reply list for the parent is asked for it, by id, not by
 our text on screen. **Iteration 7 (this one) is what the first successful live reply taught**: live15's publish was ACCEPTED by TikTok (`status_code=0`, `comment_id=7720008761553306375`), so a readable acceptance now marks the row `sent` and the run goes on to the next comment; the page showing the reply is a separate, slow read-back that never stops a run and never re-posts. Live mode was not run by this worker; nothing was posted, liked, DM'd or sent.
 
+## Iteration 8 — Multi-clip walk newest first (`--max-clips`, `--max-age-days`), clip picker, and shared limit/pacing (17 Dec)
+
+**Context (CTO feedback iter 8, 17 Dec):**
+- CEO confirmed in the app (Q-20261216-2101-b03f) that accepted replies ARE visible while `commentsV2` `replyCount` stays 0 for hours. Iter 7 behaviour (`status_code == 0` -> `STATUS_SENT`, `readback_sweep` never treats `not_visible` as not posted) is kept unchanged.
+- A run without `--clip-title` read only the newest clip's 6 comments. Needed: walk BL's clips newest first up to `--max-clips N` (default 10) and younger than `--max-age-days` (default 14), reusing `open_comments(clip_title)` per clip, sharing the run's `--limit` and pacing, and keeping the ledger key as the comment id.
+
+### What changed
+
+1. **CLI flags & clip selection (`tools/bl_comment_reply.py`).**
+   - Added `--max-clips` (default `10`, `0` = no cap) and `--max-age-days` (default `14`, `0` = no age limit).
+   - Added `StudioClip`, `parse_clip_time()` (Unix s/ms, ISO, relative ages like `3d ago` / `2 วัน` / `yesterday`, registry dates like `14 Dec` / `6–7 Dec`), `_snowflake_time()` (TikTok 64-bit `itemId >> 32`), `clip_posted_at()`, and `select_clips_to_walk()` (deduplicate, drop clips older than `--max-age-days`, sort newest first, cap at `--max-clips`).
+   - Added `item_created_at` to `Comment` (parsed from `item.createTime` when present).
+2. **Clip picker in `StudioDriver`.**
+   - Added `SEL["clip_picker"]` and `SEL["clip_option"]` (TUX `VideoFilter` / `PostFilter` / `ClipPicker` + ARIA `combobox`/`option` fallbacks; never matches Delete).
+   - Extended `StudioDriver.open_comments(clip_title="", item_id="")` to pick the clip in the Studio clip picker when one is rendered (keeping initial responses if clicking the already-selected clip is a no-op). Internal reloads (`read_thread`, `_back_to_comments`, `_reload_surface`) pass `(self._clip_title, self._clip_item_id)` so replying on clip 2 stays on clip 2.
+   - Added `StudioDriver.list_clips(max_clips=..., max_age_days=..., now=...)` using `_click` (preserving the single raw `.click(` and Delete-veto invariants).
+3. **Shared limit & pacing across clips (`run_live_clips`).**
+   - Added `last_gap` on `LiveResult` and backwards-compatible `initial_gap`, `run_readback`, `recover` kwargs on `run_live()`.
+   - Added `run_live_clips()` to walk per-clip `(context, props)` sharing `max_actions` (`--limit`), inter-action gap sequence, and account-wide hourly/daily caps while keeping the ledger key as `comment_id` and running `readback_sweep` once at the end.
+   - Fixed `main()` so `--live --limit N` passes `max_actions=N` to `run_live` / `run_live_clips` instead of truncating raw comments before classification.
+4. **Offline tests (2-clip and 3-clip synthetic fixtures).**
+   - `tests/fixtures/bl_comment_reply/studio_page.html`: added `picker` variant (`components_VideoFilter_Trigger`, `components_ClipPicker_Option`, per-clip `commentsV2` fetch).
+   - `tests/test_bl_comment_reply_page.py`: added `TestMultiClipPicker` (4 Playwright tests).
+   - `tests/test_bl_comment_reply.py`: added `TestMultiClipWalk` (7 unit/engine/CLI tests).
+
+### Validation & limitations
+
+- Written under the AGY no-shell contract: pytest and live reads were not executed here (CTO runs `/opt/MoonieXHQ/Agents/Core/.venv/bin/python -m pytest tests/test_bl_comment_reply.py tests/test_bl_comment_reply_page.py tests/test_desktop_ops.py`). `--live` was not run.
+- Verified statically that `StudioDriver` still has exactly 1 raw `.click(` (`StudioDriver._click`) and no forbidden request/signature attributes.
+- `SEL["clip_picker"]` / `SEL["clip_option"]` are verified on the synthetic `picker` fixture; if the live Studio picker uses different `data-tt` hooks, `list_clips()` returns `[]` and falls back to grouping captured `commentsV2` comments by `item_id` (newest first, filtered by `--max-age-days` and `--max-clips`).
+
 ## Iteration 7 — TikTok accepted the reply (CTO live15, 17 Dec ~04:25 TH)
 
 **live15 is the first live reply that worked.** The run printed, in the record iteration 6 added:
