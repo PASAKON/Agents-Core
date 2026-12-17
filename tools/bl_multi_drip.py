@@ -19,7 +19,7 @@ Design guarantees (CEO Ruling `Q-20261217-1831-3de6`, `ALL_Rules_HumanVoice` Rul
        `pipaffiliates`, `exnessonelink`, `linktr.ee`, bare `.com`/`.net` links, and codes `898DY`, `QPHQ7`, etc.).
      - Enforces `CMO_Rules_TikTok_Hashtags` `<= 5` tags/hashtags cap.
   3. **Bangkok Slot Cadence & YouTube Quota Safety:**
-     - `--slots "09:30,14:30,19:30"` (`Asia/Bangkok`), configurable `--max-per-day 3`.
+     - `--slots "12:00,16:00,20:00"` (`Asia/Bangkok`, centered on primary `16:00` anchor per CEO Q-20261217-2137-16e7), configurable `--max-per-day 3` (`1` clip/day -> `16:00`).
      - Budgets `1,650` YouTube Data API v3 units per upload+thumbnail (`3 * 1,650 = 4,950 / 10,000`),
        refusing to exceed `--yt-quota-cap 8250`.
   4. **Read-Only Drive Staging with MD5 Proof (`CXO_Rules_GDrive_Filing` Rule 12):**
@@ -64,11 +64,25 @@ DEFAULT_FB_PAGES_YAML = ROOT / "config" / "fb_pages.yaml"
 DEFAULT_STATE_DIR = Path("/opt/MoonieXHQ/Work/bl-multi-drip/state")
 
 BANGKOK_TZ = ZoneInfo("Asia/Bangkok")
-DEFAULT_SLOTS = "09:30,14:30,19:30"
+PRIMARY_ANCHOR_SLOT = "16:00"
+DEFAULT_SLOTS = "12:00,16:00,20:00"
 DEFAULT_MAX_PER_DAY = 3
 YT_QUOTA_UNITS_PER_UPLOAD = 1650
 DEFAULT_YT_QUOTA_CAP = 8250
 MAX_TAGS = 8
+
+
+def default_slots_for_max_per_day(max_per_day: int) -> str:
+    """Return canonical 16:00-centered Bangkok slots for 1..5 clips/day (CEO Q-20261217-2137-16e7)."""
+    if max_per_day <= 1:
+        return PRIMARY_ANCHOR_SLOT
+    if max_per_day == 2:
+        return "12:00,16:00"
+    if max_per_day == 3:
+        return "12:00,16:00,20:00"
+    if max_per_day == 4:
+        return "10:30,14:00,17:30,21:00"
+    return "09:30,12:30,15:30,18:30,21:30"
 TITLE_MAX_CHARS = 100
 DESCRIPTION_MAX_BYTES = 5000
 VALID_PLATFORMS = ("youtube", "facebook")
@@ -1221,7 +1235,7 @@ def plan_and_run_drip(
     manifest_path: Path,
     state_dir: Path = DEFAULT_STATE_DIR,
     media_cache_dir: Path | None = None,
-    slots_csv: str = DEFAULT_SLOTS,
+    slots_csv: str | None = None,
     max_per_day: int = DEFAULT_MAX_PER_DAY,
     yt_quota_cap: int = DEFAULT_YT_QUOTA_CAP,
     live: bool = False,
@@ -1246,7 +1260,8 @@ def plan_and_run_drip(
     exec_runner = runner or _default_runner
     resolved_cache_dir = media_cache_dir or (state_dir / "media_cache")
 
-    slots = parse_slots(slots_csv)
+    effective_slots_csv = slots_csv if (slots_csv and slots_csv.strip()) else default_slots_for_max_per_day(max_per_day)
+    slots = parse_slots(effective_slots_csv)
     items = load_manifest(
         manifest_path,
         check_script_path=check_script_path,
@@ -1766,8 +1781,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--slots",
-        default=DEFAULT_SLOTS,
-        help=f"Comma-separated HH:MM slots in Asia/Bangkok (default: {DEFAULT_SLOTS})",
+        default=None,
+        help="Comma-separated HH:MM slots in Asia/Bangkok (default: 16:00 for 1/day, 12:00,16:00,20:00 for 3/day)",
     )
     p.add_argument(
         "--max-per-day",

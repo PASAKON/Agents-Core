@@ -258,7 +258,7 @@ def test_bl_multi_drip_graph_api_facebook_moderate_tags_and_dynamic_manifest_app
         raise AssertionError(f"Unexpected subprocess cmd: {cmd}")
 
     state_dir = tmp_path / "state"
-    t1 = datetime.fromisoformat("2026-12-18T09:35:00+07:00")
+    t1 = datetime.fromisoformat("2026-12-18T12:05:00+07:00")
     res1 = bl_multi_drip.plan_and_run_drip(
         manifest_path=manifest_path,
         state_dir=state_dir,
@@ -285,7 +285,7 @@ def test_bl_multi_drip_graph_api_facebook_moderate_tags_and_dynamic_manifest_app
     manifest_path.write_text(json.dumps({"queue": [ep1_obj, ep2_obj]}, ensure_ascii=False), encoding="utf-8")
     ran_cmds.clear()
 
-    t2 = datetime.fromisoformat("2026-12-18T14:35:00+07:00")
+    t2 = datetime.fromisoformat("2026-12-18T16:05:00+07:00")
     res2 = bl_multi_drip.plan_and_run_drip(
         manifest_path=manifest_path,
         state_dir=state_dir,
