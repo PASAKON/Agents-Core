@@ -9,6 +9,9 @@ created_by: agent
 author: {role: project_head, date: "2026-11-22"}
 improved_by:
   - {role: project_head, date: "2026-11-23", what: "Q-20261122-1706-dd92 1-Card Pure Auto-Clean Flow: removed Card [2/2] completely so 1 Clip = 1 Review Card, and auto-cleans staged files + bl_episodes row immediately upon TikTok Draft + Telegram + MoonieX Poster Gmail delivery"}
+  - {role: cmo, date: "2026-12-18", what: "CEO ruling 2026-12-18 00:24 TH: HARD Rule 5 — zero links/codes in video, edit, spoken audio ('เดี๋ยวแอดมินส่งให้' only), descriptions, or public comments across all channels; Linktree is the sole public exception; links go strictly in 1-on-1 private Inbox when the user asks"}
+  - {role: cmo, date: "2026-12-18", what: "CEO ruling Q-20261217-2055-46fa (04:11 TH): for BLACK LIQUIDITY organic episodes, 1 Review Card approval triggers TikTok Draft (SEND_TO_USER_INBOX) + immediate YouTube (@blackliquidityth) & Facebook Page (facebook.com/blackliquidity) API publishing before staged-file auto-clean"}
+  - {role: cmo, date: "2026-12-18", what: "CEO ruling Q-20261217-2137-16e7 (04:40 TH): Smart Queue 16:00 TH primary anchor + 3-mode Review Card (ทันที / ตามคิวต่อท้าย 16:00 / ระบุเลขวัน 1-31 พร้อมดักวันผิดและถามซ้ำเมื่อไม่ชัวร์) + dynamic anti-spam spacing (Max 5 clips/day) + top-right date-stamp 03:00 grace window & $0 auto re-render"}
 audience: [cmo, cto, developer, video_editor]
 ---
 
@@ -45,12 +48,12 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
    - Send the authorize URL via `/relay` (`relay-login`) once so `tokens-mypasakon.json` is stored on Contabo (`0600`).
    - *Stop if* `auth` fails due to missing `TIKTOK_CLIENT_KEY` in Infisical.
 
-2. **Prepare the Cover Image and Pure Copy-Ready Description (5-Hashtag Cap).**
+2. **Prepare the Cover Image and Pure Copy-Ready TikTok Description (4-Hashtag AI Cap — Reserving Slot `#5` for CEO).**
    - Extract the episode's `1080×1920` cover still (`cover.jpg`, e.g. at `t = 2.5s` where the full headline and narrator are sharpest).
-   - Write the pure copy-ready Description text file (`desc.txt`) with **zero extra headers/labels** and **at most 5 `#tags`**, where **`#tag` #1 is always the channel's brand tag**:
-     - `black_liquidity` -> `#blackliquidity` + 4 situation-specific tags
-     - `mypasakon` -> `#mypasakon` + 4 situation-specific tags
-   - *Stop if* the description contains more than 5 `#tags` (TikTok truncates beyond 5 tags; `tools/mooniex_poster.py` refuses `>5` tags automatically).
+   - Write the pure copy-ready TikTok Description text file (`desc.txt`) with **zero extra headers/labels** and **at most 4 `#tags`** (CEO ruling 2026-12-18: reserving TikTok's 5th hashtag slot for the CEO to add 1 tag manually before posting; YouTube & Facebook API descriptions may carry purposeful topic tags in moderation, e.g. `3–6` real tags), where **`#tag` #1 is always the channel's brand tag**:
+     - `black_liquidity` -> `#blackliquidity` + 3 situation-specific tags
+     - `mypasakon` -> `#mypasakon` + 3 situation-specific tags
+   - *Stop if* the TikTok `desc.txt` contains more than 4 `#tags` (`CMO_Rules_TikTok_Hashtags` Rule 1).
 
 3. **Submit the episode into the shared MoonieX Poster API Pipe (1 Review Card per Clip).**
    - From any host (Mac, Contabo, or Winbox), run:
@@ -61,6 +64,8 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
        --project MYPASAKON \
        --ep "EP.01" \
        --date "27 NOV 2026" \
+       --stamped-date "2026-11-27" \
+       --edit-kit-dir /path/to/Edit_Kit \
        --title "ชื่อคลิปสั้นกระชับ" \
        --video /path/to/master.mp4 \
        --cover /path/to/cover.jpg \
@@ -69,26 +74,35 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
    - The CLI automatically compresses videos `>9.5 MB` into a faststart 1-chunk H.264/AAC MP4, stages `<account>_<ep>.mp4` and `<account>_<ep>_cover.jpg` to Contabo, calls `POST http://127.0.0.1:8095/api/v1/poster/enqueue`, and returns the **single Review Card (`Q-...`, attaching the Video MP4, 7-day TTL)**.
    - Print the returned Card ID + `https://terminal.mooniex.com/run#<id>` in one short line and end your turn.
 
-4. **Automatic Zero-Trigger Execution, Live `/run` Countdown & Auto-Clean (`bl-flow-daemon.service` + `MoonieX-Console` — 0 AI Tokens, 0 API Spam).**
-   - **When CEO taps Option 1 (`ยืนยัน — ส่งขึ้น TikTok Draft + ส่งปก & Description เข้า Telegram`) on the Review Card**:
-     - Each channel (`account`) has its **own independent 5-clips/24h TikTok API quota bucket** (`PRIMARY KEY (account, ep)`), tracked to the **exact TikTok server second** via `tiktok_slot_ledger` (`publish_id` Snowflake `int(v2_id) >> 32` + `86400s` + `5s` safety buffer).
-     - **If a slot is open right now (`<5` active `SEND_TO_USER_INBOX` shares)**: refreshes any expiring token (`<1h`), uploads the video to TikTok API `--draft` (`SEND_TO_USER_INBOX`) immediately, and persists `publish_id` before downstream notifications.
-     - **If all 5 slots for that channel are currently active (`QUEUED_FOR_TIKTOK_SLOT`)**:
-       - **Live `/run` Countdown Card**: `terminal.mooniex.com/run` (`GET /api/run/poster-queue` -> `#grp-live` `กดแล้ว กำลังรัน`) keeps the approved card visible on `/run` with a **live 1-second countdown (`ส่งใน HH:MM:SS`)** and exact unlock wall-clock time (`ส่งอัตโนมัติ 23 พ.ย. 15:17:15 น.`), hiding it from `เสร็จแล้ว` until delivery actually finishes.
-       - **Zero-Spam Anti-Rate-Limit Discipline**: Never polls `video/init` while waiting for `exact_unlock_ts` (`0` wasted `spam_risk_too_many_pending_share` upload attempts); checks read-only `POST /v2/post/publish/status/fetch/` at most once every **20 minutes** (`3/hr`) so if the CEO publishes a pending draft early (`PUBLISH_COMPLETE`), the slot unlocks ahead of 24h automatically.
-     - **The moment TikTok accepts the video**:
-       1. **Telegram**: Sends **ONLY `cover.jpg` with the pure copy-ready Description as its caption** (NEVER sends the `.mp4` video file to Telegram).
-       2. **Gmail (`MoonieX Poster`)**: Sends **1 unread Gmail notification** (`0` AI tokens, `0` agent wakeup, via `run-mail-sender.mjs`) with:
-          - **From**: `MoonieX Poster`
-          - **Subject**: `พร้อมโพสต์! [<Channel>] <EP.X> <Title>`
-          - **Body**: Concise 4-line summary (`ช่อง`, `คลิป`, `กำหนดลง`, `สถานะ`).
-       3. **Instant Auto-Clean & `Edit Kit/` Drive Archive (`Q-20261122-1706-dd92` & `Q-20261213-1754-0163`)**: Logs completion in `bl_completed_log`, deletes staged `<account>_<ep>.mp4` and `<account>_<ep>_cover.jpg` files, deletes the row from `bl_episodes` immediately (**zero Card `[2/2]`**), and clears the countdown card from `กดแล้ว กำลังรัน` on `/run`. The owning editor session ensures `Audio/`, `AI Drafts/`, `Edit Kit/` (portable code + `Pure-Art.jpg` + `plates.tar.gz` + `SHARED_ASSETS.json` + `BUILD.md`), and `Finals/` are archived and MD5-verified on Google Drive via `python3 tools/episode_kit.py archive --drive-episode <id> ...` and wipes the episode's `Work/` & `winbox:<ep>-render/` folders across Mac, Contabo, and Winbox immediately (pulling back via `tools/episode_kit.py pull` only if a revision is requested).
-   - **When CEO taps Option 2 (`แก้ไข / ทำใหม่`) on the Review Card**:
-     - The daemon wakes the originating AI session (`tools/send_to_agy.py`) with the CEO's exact revision note so the AI rebuilds the clip and re-runs `tools/mooniex_poster.py submit`.
+4. **Smart Queue (`16:00 น.` Anchor · Max `5` Clips/Day), 3-Mode Review Card, Smart Numeric Date Parser & `03:00 น.` Date-Stamp Sync (`Q-20261217-2137-16e7`, CEO 2026-12-18).**
+   - **Review Card Options (4 buttons on the Final Video Review Card — zero extra workflow cards):**
+     1. **`อนุมัติ · ทันที (โพสต์ภายในวันนี้ AI จัดสล็อตไวที่สุดให้)`** — Urgent / breaking-news insert for today without dropping or canceling today's already-scheduled clip(s).
+     2. **`อนุมัติ · ตามคิว (เอาไปต่อท้ายสุด เวลาหลัก 16:00 น.)`** — Appends to the next open tail day at the primary **`16:00 น.` (`Asia/Bangkok`)** API anchor time.
+     3. **`อนุมัติ · ระบุวันที่เอง (พิมพ์เฉพาะตัวเลขวันในช่องคอมเมนต์)`** — CEO types just the day number (`1`–`31`) in the card comment box.
+     4. **`ขอแก้ไขเนื้อหา / ตัดใหม่`** — Wakes the originating AI session with the CEO's text note and up to 5 attached comment images.
+   - **Smart Numeric Date Parser (`1..31`) & Ask-Again Safety Gate:**
+     - `n >= today.day` (and valid in current month) -> schedules on day `n` of **this month** (`16:00 น.` anchor, or evenly spaced if other clips already occupy that date).
+     - `n < today.day` (e.g., today is `18` or `31` and CEO types `1`, `2`, `3`, `4`) -> automatically resolves to day `n` of the **next month** (rolling Dec -> Jan year automatically).
+     - **Non-existent calendar day in current month** (e.g., typing `31` in a 30-day month like Apr/Jun/Sep/Nov, or `29..31` in Feb) -> automatically rolls forward to **day `1` of the next month**.
+     - **Ambiguous / invalid input (`Ask-Again Safety Card` — NEVER guess):** if the comment contains `n > 31` (e.g., `34`), words/letters mixed with digits, multiple conflicting numbers, an empty comment when Option 3 was tapped, or a target date already full at `5/5` clips -> **hold publishing and immediately raise a short confirmation Question Card (`Q-...`)** to confirm the exact publish date first.
+   - **Dynamic Same-Day Anti-Spam Slot Redistribution (`Asia/Bangkok`, Hard Cap = `5 Clips/Day`):**
+     - **Primary Anchor (`1` clip/day):** **`16:00 น.`**
+     - **`2` clips/day (`4–4.5h` gap):** `12:00, 16:00` (or `16:00, 20:30` when inserted in the afternoon/evening)
+     - **`3` clips/day (`4h` gap):** `12:00, 16:00, 20:00`
+     - **`4` clips/day (`3.5h` gap):** `10:30, 14:00, 17:30, 21:00`
+     - **`5` clips/day (`Hard Cap = 5` · `3h` gap):** `09:30, 12:30, 15:30, 18:30, 21:30`
+     - **Urgent Insert Non-Disruption Rule:** If an urgent clip (`Option 1: ทันที`) is approved `>= 3h` away from today's scheduled `16:00` clip (e.g. `11:30`), publish the urgent clip immediately and keep `16:00` untouched. If approved within `< 3h` of `16:00` (e.g. `15:20`), publish the urgent clip immediately and **shift today's unpublished scheduled clip later the same day (`+3.5 to 4h`, e.g. `19:20`)** so both still publish on the same calendar day without spam clustering. Never exceed **5 clips/day** (if `5/5` is already full and an urgent clip must go out today, move 1 unpublished evergreen clip to tomorrow `16:00` and re-render its top-right date stamp).
+   - **Top-Right Date Stamp (`วันที่มุมบนขวามือ` / `HEADER_DATE`) + `00:00–03:00 น.` Grace Window + `$0` Auto Re-Render:**
+     1. **Same calendar day (`03:01–23:59 น.` of stamped date):** matches -> ship immediately.
+     2. **Post-midnight grace window (`00:00–03:00 น.` of the next morning):** allowed to keep the previous night's date stamp without re-rendering (`Diff ได้ช่วงหลังเที่ยงคืน แต่ไม่เกินตี 3`).
+     3. **Past `03:00 น.` (`>= 03:01 น.`) or scheduled onto any future date where `HEADER_DATE != target_publish_date`:** **never** publish a new episode carrying a stale top-right date stamp — automatically update `HEADER_DATE` in the episode's `Edit Kit` and **re-render the visual overlay at `$0`** (reusing approved TTS & lipsync) before API scheduling and TikTok Draft upload! *(Historical backlog clips already published in the past retain their original historical date stamp.)*
+   - **Platform Execution Split (`YouTube + Facebook API Auto` vs `TikTok Manual Draft + Agent Slot Guidance`):**
+     - **YouTube (`@blackliquidityth`) & Facebook (`facebook.com/blackliquidity`):** Contabo schedules/publishes automatically via API at the assigned slot timestamp (`0` AI tokens, zero links/codes in video descriptions).
+     - **TikTok (`@black_liquidity` — manual post from Draft as usual):** uploads to TikTok API `--draft` (`SEND_TO_USER_INBOX`) within each channel's 5-slot/24h Snowflake ledger (`tiktok_slot_ledger`), sends **ONLY `cover.jpg` + pure 4-hashtag Description** to Telegram (`0` schedule clutter in the caption so 1-tap copy stays pure), and writes the assigned TikTok posting slot & daily queue position (`เช่น คิววันนี้ 1/2 · แนะนำโพสต์ 16:00 น.`) in the **`MoonieX Poster` Gmail** (`From: MoonieX Poster`) and `/run` Live Queue view, followed by `Edit Kit/` + `Finals/` MD5-verified Drive archive (`tools/episode_kit.py archive`) and staged-file cleanup once all 3 platforms are delivered/scheduled.
 
 ## Rules
 
-1. **HARD — Never send the `.mp4` video file to Telegram, and never include extra headers/status text in the Telegram caption; send ONLY the Cover Photo (`JPG`) with the 100% pure copy-ready Description (`≤5` `#tags`, brand hashtag `#1`) as its caption (CEO rulings 2026-11-22).**
+1. **HARD — Never send the `.mp4` video file to Telegram, and never include extra headers/status text in the Telegram caption; send ONLY the Cover Photo (`JPG`) with the 100% pure copy-ready TikTok Description (`≤4` `#tags` from AI so Slot `#5` stays open for the CEO's manual tag, brand hashtag `#1`) as its caption (CEO rulings 2026-11-22 & 2026-12-18).**
    **Why hard:** operator speed & zero clutter — the CEO already reviews the video inside the `/run` Review Card, and long-presses the Cover Photo in Telegram to copy the caption directly into TikTok in 1 tap; TikTok also truncates hashtags beyond 5 (`"วิธีการส่ง Description อยากให้ส่ง ปก Video + Description ที่พร้อม Copy เลยได้ไหม ไม่ต้องส่งข้อความอื่นๆ มา ... Tiktok จำกัดแค่ 5 #tags เท่านั้น ... Video ไม่ต้องส่งมาใน Telegram"`).
 
 2. **HARD — Every ready-to-post Gmail notification must come from sender display name `MoonieX Poster` (never `MoonieX Run`) with subject `พร้อมโพสต์! [<Channel>] <EP.X> <Title>` and zero AI token spend / zero agent wakeup (CEO ruling 2026-11-22).**
@@ -99,6 +113,12 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
 
 4. **HARD — 1 Clip = 1 Review Card only; never raise a second confirmation card (`[2/2]`) after TikTok upload — auto-delete staged files and clear the `bl_episodes` row immediately once TikTok Draft + Telegram + `MoonieX Poster` Gmail succeed (`Q-20261122-1706-dd92`, CEO ruling 2026-11-23).**
    **Why hard:** operator speed — deleting local phone drafts or tapping a post-upload `[2/2]` card does not speed up TikTok's server-side rolling 24-hour API quota, so a second card only created unnecessary manual clicks (`"ตัดใบ [2/2] ออกเลย — ส่งเข้า TikTok+TG+Gmail เสร็จแล้วเคลียร์ตาราง Auto ทันที"`).
+
+5. **HARD — Zero Links or Partner Codes in the Video, Description, or Public Comments Across Every Channel; Sole Public Exception Is `Linktree`, and Links Go Only in 1-on-1 Private Inbox When the User Asks (CEO ruling 2026-12-18).**
+   **Why hard:** evergreen clip longevity & compliance/attribution protection — before calling `tools/mooniex_poster.py submit`, verify that neither the rendered video/audio nor `desc.txt` (nor any first-comment/reply text) contains a URL or partner code (say `"เดี๋ยวแอดมินส่งให้"` only; `Linktree` on Bio is the sole public link, and links are sent strictly in 1-on-1 private Inbox after the user requests them — `ALL_Rules_HumanVoice` Rule 7).
+
+6. **HARD — `BLACK LIQUIDITY` Smart Queue (`16:00 น.` Anchor · Max `5` Clips/Day), 3-Mode Review Card, Smart Numeric Date Parser & `03:00 น.` Top-Right Date-Stamp Sync (CEO `Q-20261217-2055-46fa` & `Q-20261217-2137-16e7`, 2026-12-18).**
+   **Why hard:** news time-reference accuracy, anti-spam pacing, & zero manual re-upload — `16:00 น.` (`Asia/Bangkok`) is the primary API posting rule, urgent inserts dynamically space `3–4.5h` apart up to a hard ceiling of **5 clips/day** without dropping scheduled clips, ambiguous numeric dates (`>31` or mixed text) always ask again via a confirmation card instead of guessing, and any new clip scheduled past `03:00 น.` of its stamped top-right date MUST auto re-render `HEADER_DATE` (`$0`) to match the real publish date so viewers never see an outdated news timestamp.
 
 ## Verify
 

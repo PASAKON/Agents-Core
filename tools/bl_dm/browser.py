@@ -1,0 +1,2380 @@
+"""Black Liquidity TikTok DM driver — Playwright over CDP against the ONE signed-in Browser Home.
+
+Why a browser: TikTok's DM API needs a Business account, and BL is a personal one (CEO,
+Q-20261216-1544-4588). The Browser Home on contabo:9282 is already signed in as BL, so this driver
+never logs in, never opens a second profile, and never types a password. Same shape as
+``tools/bl_comment_reply.py``: selectors are tuples (newest first, ``pick()`` takes the first that
+matches), every click goes through one veto, and anything that cannot be proven is a refusal.
+
+Safety, in the order it is enforced:
+1. ``dry_run`` is the default. A dry run navigates and reads; it never types and never sends.
+2. Live needs BOTH ``BL_DM_LIVE=1`` in the environment AND ``<state>/LIVE_APPROVED`` holding the
+   CEO's ``Q-...`` card id (the same gate as ``tools/bl_comment_reply.py``).
+3. Pacing: 3 DMs an hour, 12 a day, a minimum gap between two of them, and nothing 00:00-07:00 TH.
+4. One first message per person, ever — a message request to a non-follower is a single attempt
+   (see ``research/2026-12-16-tiktok-personal-dm-limits-and-comment-reply-api.md``).
+5. Never click Delete / Block / Report / Unfollow. A control that reads like one stops the run.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta, timezone
+import os
+from pathlib import Path
+import random
+import re
+import sys
+from typing import Any, Iterable, Sequence
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+DEFAULT_CDP = "http://127.0.0.1:9282"
+DEFAULT_HOME_LOCK_KEY = "home:contabo:9282"
+DEFAULT_STATE_DIR = Path("/opt/MoonieXHQ/Work/bl-dm/state")
+# Direct chat frame URL loads the messages UI without the bloated Business Suite outer shell,
+# while `is_chat_frame_url` and `_resolve_chat_root` still support iframe mode when redirected.
+MESSAGES_URL = "https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business"
+PROFILE_URL = "https://www.tiktok.com/@{handle}"
+
+TH_TZ = ZoneInfo("Asia/Bangkok")
+
+# The chat UI on that Business Suite page is NOT in the top document: it is inside an IFRAME whose
+# url starts https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business... — which is
+# why querying the top page read 0 conversation rows. Every dm_* selector must be resolved in that
+# frame first, and only in the page when there is no such frame (the older layout).
+
+
+def is_chat_frame_url(url: str) -> bool:
+    """Does this url belong to the messages UI? Asked by PATH, so it works for both spellings the
+    page uses: the iframe ELEMENT's `src` is relative (`/messages?allow_label=true…`) while the
+    frame's own `url` is absolute (`https://www.tiktok.com/messages?…`) — measured 2026-12-17.
+    """
+    path = (urlsplit(url or "").path or "").rstrip("/")
+    return path == "/messages" or path.endswith("/messages")
+
+
+# While the frame is still loading it holds ONLY these header hooks — the CTO's probe saw exactly
+# these three at 12 s, which is why an empty read that early is a LOAD and not an empty inbox.
+HEADER_E2E = frozenset({"top-dm-icon", "inbox-icon", "search-box"})
+FRAME_LOAD_POLLS = 20          # × FRAME_POLL_S ≈ 30 s of waiting before we call the frame stuck
+FRAME_POLL_S = 1.5
+CENSUS_MAX = 400               # data-e2e values listed per frame; enough to pin selectors, bounded
+
+# ── the network census (CTO iter 3, 2026-12-17) ─────────────────────────────────────────────────
+# In Playwright's SYNC API an event handler runs only while a Playwright call is pumping, so a
+# `time.sleep` wait sees nothing and a page can look empty because nothing ran at all. Every wait in
+# this driver is therefore `page.wait_for_timeout`, and the chat XHRs are recorded so that "the frame
+# rendered no rows" can be told apart from "the call that fills it never came back".
+NETWORK_PATH_RE = re.compile(r"im/|conversation", re.I)
+# The first live run matched only `/tiktok/v1/im/user/profile/` and `/api/im/spotlight/relation/` —
+# NO response whose path holds `im/` or `conversation` carried the conversation list itself. So the
+# filter is widened two ways, because "which call fills the inbox" is the question this census
+# exists to answer: a few more path words, and a shape test on any API response whose JSON keys
+# look like a chat list wherever it lives.
+NETWORK_PATH_RE_WIDE = re.compile(r"im/|conversation|message|chat|inbox|\bdm\b", re.I)
+NETWORK_KEY_HINTS = frozenset({"conversation_list", "conversations", "chat_list", "message_list",
+                               "messages", "conversation_list_v2", "unread_count"})
+NETWORK_PEEK_MAX = 60          # bodies read for the shape test; a probe stays bounded
+NETWORK_MAX = 40               # rows recorded; past this only the matched count grows (bounded)
+NETWORK_KEYS_MAX = 40          # top-level JSON keys kept per row
+PUMP_TOTAL_S = 30.0            # the CTO's budget: "wait up to 30 s pumping"
+PUMP_SLICE_S = 1.5
+ROW_CLICK_TIMEOUT_MS = 2500    # bounded per-rung timeout so no click rung ever hangs for 30s
+ROW_OPEN_POLLS = 3             # short pumped polls after each rung to confirm the chat rendered
+ROW_OPEN_POLL_MS = 500
+
+# The CEO's rule (CTO-FEEDBACK 2026-12-17): an outgoing script goes out as short messages, in order.
+PART_MAX_CHARS = 300
+PART_GAP_MIN_S = 3.0
+PART_GAP_MAX_S = 8.0
+
+# Exits: 0 ok · 1 error · 2 home lock held · 4 signed out · 5 the live gate refused.
+EXIT_OK, EXIT_ERROR, EXIT_LOCK_HELD, EXIT_SIGNED_OUT, EXIT_LIVE_REFUSED = 0, 1, 2, 4, 5
+
+_APPROVAL_RE = re.compile(r"Q-[A-Za-z0-9-]{6,}")
+_DM_OPEN_OK_RE = re.compile(r"^\s*(message|messages|ข้อความ|ส่งข้อความ)\s*$", re.I)
+# One veto, every click, every purpose. A label that reads like one of these is never clicked.
+_NEVER_CLICK_RE = re.compile(
+    r"delete|remove|block|unblock|report|unfollow|ban\b|restrict|"
+    r"ลบ|บล็อก|รายงาน|เลิกติดตาม|ลบบทสนทนา|ปิดกั้น",
+    re.I,
+)
+_LOGIN_RE = re.compile(r"/(login|signup|passport)", re.I)
+_VERIFY_RE = re.compile(r"captcha|verify|ยืนยันตัวตน|are you a robot", re.I)
+
+# A DOM node inside a bubble that means "this is not text": the bot must not guess at it.
+_MEDIA_SEL = (
+    "[data-e2e='dm-new-shared-video']",
+    "video",
+    "a[href*='/video/']",
+    "[data-e2e*='video' i]",
+    "[class*='ShareVideo' i]",
+    "[data-e2e='dm-new-image-card']",
+    "img[src]",
+    "[data-e2e*='sticker' i]",
+    "[class*='Sticker' i]",
+    "[class*='Emoji' i]",
+)
+
+_OVERLAY_SEL = (
+    "[class*='TUXModal-backdrop--entered']",
+    "#tux-portal-container",
+)
+
+# TikTok Studio's own hooks (data-e2e) first — they are what the reference driver found on the live
+# page; the class/aria fallbacks survive a re-skin. The `dm-new-*` hooks below are MEASURED against
+# the live Business Suite inbox on 2026-12-17 (contabo Browser Home, read-only probe): the guessed
+# `chat-list-item` / `ConversationItem` names match nothing at all, which is why a live probe read
+# 0 rows while the frame really rendered 26 conversation items.
+SEL: dict[str, tuple[str, ...]] = {
+    # The iframe that holds the chat UI on the Business Suite messages page. The live element's
+    # `src` is RELATIVE — `src="/messages?allow_label=true&lang=en&scene=business"` — so a selector
+    # demanding `tiktok.com/messages` matches nothing; `/messages` is the one that matches.
+    "chat_frame": (
+        "iframe[src*='/messages']",
+        "iframe[src*='tiktok.com/messages']",
+        "iframe[title*='message' i]",
+    ),
+    "dm_conv_row": (
+        "[data-e2e='dm-new-conversation-item']",
+        "[data-e2e='chat-list-item']",
+        "[class*='ConversationItem']",
+    ),
+    "dm_request_group": (
+        "[class*='DivRequestGroup']",
+        "[class*='DivRequestInfo']",
+        "[data-e2e*='request' i]",
+    ),
+    # Live: the row is a div with `data-conv-id` and NO href, so the conversation id — not a handle —
+    # is the identity a row carries. The nickname element holds a display name only.
+    "dm_conv_nickname": ("[data-e2e='dm-new-conversation-nickname']", "[class*='Nickname']"),
+    # Live, the row holds THREE elements whose class contains "InfoExtract": the empty
+    # `P…InfoExtractTime` placeholder, the preview `…SpanInfoExtract`, and a separate time span. The
+    # narrow selector is first so the empty placeholder is never read as the message.
+    "dm_conv_preview": ("[class*='SpanInfoExtract']", "[class*='InfoExtract']", "[class*='preview' i]"),
+    "dm_conv_unread": (
+        "[data-e2e='dm-new-conversation-unread']",
+        "[class*='unread' i]",
+        "[class*='Unread' i]",
+    ),
+    "dm_conv_link": ("a[href*='/messages/']", "a[href^='/@']"),
+    "dm_chatbox": (
+        "[data-e2e='dm-new-chatbox']",
+        "[data-e2e='chat-thread']",
+        "[class*='ChatBox']",
+        "[class*='ChatMain']",
+    ),
+    "dm_header": (
+        "[data-e2e='dm-new-chatbox-header']",
+        "[data-e2e='chat-header']",
+        "[class*='ChatHeader']",
+        "[class*='DivChatHeader']",
+    ),
+    "dm_message_list": (
+        "[data-e2e='dm-new-message-list']",
+        "[data-e2e='chat-message-list']",
+        "[class*='MessageList']",
+    ),
+    "dm_header_profile_link": (
+        "[data-e2e='dm-new-chatbox-header'] a[href*='/@']",
+        "[data-e2e='dm-new-chatbox'] a[href*='/@']",
+        "[data-e2e='chat-header'] a[href*='/@']",
+        "[class*='ChatHeader'] a[href*='/@']",
+    ),
+    "dm_header_unique_id": (
+        "[data-e2e='chat-uniqueid']",
+        "[data-e2e='dm-new-chatbox-unique-id']",
+        "[data-e2e='chat-unique-id']",
+        "[class*='UniqueId']",
+    ),
+    "dm_header_nickname": (
+        "[data-e2e='dm-new-chat-nickname']",
+        "[data-e2e='dm-new-chatbox-nickname']",
+        "[data-e2e='chat-nickname']",
+        "[class*='ChatHeader'] [class*='Nickname']",
+    ),
+    "dm_back": (
+        "[data-e2e='dm-new-chatbox-back']",
+        "[data-e2e='chat-back']",
+        "button[aria-label*='back' i]",
+        "[class*='BackButton' i]",
+    ),
+    "profile_message_btn": ("[data-e2e='message-button']", "[class*='MessageButton']"),
+    "dm_bubble": (
+        "[data-e2e='dm-new-chat-item']",
+        "[data-e2e='dm-new-message-item']",
+        "[data-e2e='chat-item']",
+        "[class*='ChatItem']",
+        "[class*='MessageItem']",
+        "[class*='message-item']",
+    ),
+    "dm_bubble_ours": (
+        "[data-e2e='dm-new-message-item'][class*='self' i]",
+        "[data-e2e='chat-item'][class*='self' i]",
+        "[class*='ChatItem'][class*='Self' i]",
+    ),
+    "dm_bubble_text": (
+        "[data-e2e='dm-new-message-text']",
+        "[class*='MessageText']",
+        "[class*='TextContainer']",
+        "p",
+    ),
+    "dm_bubble_time": (
+        "[data-e2e='dm-new-message-time']",
+        "[data-e2e='chat-time']",
+        "time",
+        "[class*='MessageTime' i]",
+        "[class*='InfoTime' i]",
+    ),
+    "dm_composer": (
+        "[data-e2e='dm-new-input-editor'] [contenteditable='true']",
+        "[role='textbox'][contenteditable='true']",
+        "[data-e2e='chat-input'] [contenteditable='true']",
+        "[contenteditable='true']",
+    ),
+    "dm_send": (
+        "[data-e2e='dm-new-send-btn']",
+        "[aria-label='Send'][role='button']",
+        "[data-e2e='chat-send']",
+        "button[aria-label*='send' i]",
+    ),
+    "dm_closed_notice": ("[data-e2e='chat-disabled']", "[class*='cannot-send' i]", "[class*='CannotSend' i]"),
+    "notice": ("[role='alert']", "[class*='Toast' i]", "[class*='toast' i]"),
+}
+
+
+class LiveGateBlocked(RuntimeError):
+    """Live mode was asked for without both keys: env BL_DM_LIVE=1 and <state>/LIVE_APPROVED (Q-…)."""
+
+
+class DmRefused(RuntimeError):
+    """send_dm stopped BEFORE the first keystroke: the thread already holds messages, or DMs are closed."""
+
+    def __init__(self, kind: str, detail: str = ""):
+        super().__init__(f"{kind}: {detail}".strip(": "))
+        self.kind, self.detail = kind, detail
+
+
+class NeverClick(RuntimeError):
+    """A control whose label is a destructive action. Stop the whole run, never work around it."""
+
+
+class StepFailed(RuntimeError):
+    """A click or a keystroke that did not happen, named by purpose, so a log can say which one."""
+
+
+class SignedOut(RuntimeError):
+    """The Browser Home is on a login page: no session, nothing may be driven."""
+
+
+class VerificationWall(RuntimeError):
+    """A captcha / verification wall is on screen. Never solved, never dismissed."""
+
+
+class PaceBlocked(RuntimeError):
+    """Pacing refused this send (hour cap, day cap, min gap, or quiet hours)."""
+
+    def __init__(self, reason: str, wait_s: float = 0.0):
+        super().__init__(reason)
+        self.reason, self.wait_s = reason, wait_s
+
+
+@dataclass(frozen=True)
+class DmMessage:
+    """One bubble in a thread, read as DOM text. `kind` is 'text' or why it is not: image/video/sticker."""
+
+    direction: str            # in | out
+    kind: str                 # text | image | video | sticker | unknown
+    text: str = ""
+    time: str = ""
+    has_image: bool = False
+
+    @property
+    def side(self) -> str:
+        return "self" if self.direction == "out" else "peer"
+
+    @property
+    def is_text(self) -> bool:
+        return self.kind == "text" and bool(self.text.strip())
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "direction": self.direction,
+            "side": self.side,
+            "kind": self.kind,
+            "text": self.text,
+            "time": self.time,
+            "has_image": self.has_image,
+        }
+
+
+@dataclass
+class ThreadState:
+    """What one conversation looks like right now. Read-only: nothing is typed to learn it."""
+
+    handle: str
+    exists: bool | None = None          # None = could not be told (unreadable/offline), never "no"
+    messages: list[DmMessage] = field(default_factory=list)
+    detail: str = ""
+    conv_id: str = ""
+    display_name: str = ""
+    went_back: bool = False
+    chatbox_census: dict[str, int] = field(default_factory=dict)
+    click_rung: str = ""
+    folder: str = "inbox"
+
+    @property
+    def has_media(self) -> bool:
+        return any(m.has_image or m.kind in ("image", "video", "sticker", "unknown") for m in self.messages)
+
+    @property
+    def newest_peer_turn(self) -> list[DmMessage]:
+        """All contiguous incoming ('in') bubbles after our last outgoing ('out') bubble."""
+        turn: list[DmMessage] = []
+        for m in reversed(self.messages):
+            if m.direction != "in":
+                break
+            turn.append(m)
+        turn.reverse()
+        return turn
+
+    @property
+    def last_peer_message(self) -> DmMessage | None:
+        """The newest message from the peer (side='peer' / direction='in'), or None."""
+        for m in reversed(self.messages):
+            if m.direction == "in":
+                return m
+        return None
+
+    @property
+    def incoming_text(self) -> str:
+        """The newest incoming peer turn's text, joined across bubbles (even after a shared video)."""
+        parts = [m.text.strip() for m in self.newest_peer_turn if m.text and m.text.strip()]
+        return "\n".join(parts).strip()
+
+    def to_dict(self) -> dict[str, Any]:
+        last_peer = self.last_peer_message
+        return {
+            "handle": self.handle,
+            "peer_handle": self.handle,
+            "conv_id": self.conv_id,
+            "display_name": self.display_name,
+            "folder": self.folder,
+            "exists": self.exists,
+            "detail": self.detail,
+            "has_media": self.has_media,
+            "went_back": self.went_back,
+            "click_rung": self.click_rung,
+            "chatbox_census": self.chatbox_census,
+            "last_peer_message": last_peer.to_dict() if last_peer is not None else None,
+            "messages": [m.to_dict() for m in self.messages],
+        }
+
+
+def split_message(text: str, limit: int = PART_MAX_CHARS) -> list[str]:
+    """Split one script into short messages, breaking on a line, then a sentence, then a space.
+
+    CEO 2026-12-17 (CTO-FEEDBACK): "split into short messages (<=300 chars each, break on
+    sentence/line), send them in order with 3-8 s gaps, ledger each part". Thai writes whole clauses
+    without spaces, so a unit that is longer than the limit even after the space-split is hard-cut:
+    EVERY returned part is <= limit, which is the only part of this that is a promise.
+    """
+    body = (text or "").strip()
+    if not body:
+        return []
+    if len(body) <= limit:
+        return [body]
+
+    parts: list[str] = []
+    current = ""
+    for atom in _atoms(body, limit):
+        if not current:
+            current = atom
+        elif len(current) + 1 + len(atom) <= limit:
+            current = f"{current} {atom}"
+        else:
+            parts.append(current)
+            current = atom
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _atoms(text: str, limit: int) -> list[str]:
+    """The pieces the packer fills with, in order of preference: line, sentence, word, hard cut."""
+    out: list[str] = []
+    for line in re.split(r"\n+", text):
+        line = (line or "").strip()
+        if not line:
+            continue
+        if len(line) <= limit:
+            out.append(line)
+            continue
+        for sentence in re.split(r"(?<=[.!?。！？])(?=\S)", line):
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+            if len(sentence) <= limit:
+                out.append(sentence)
+                continue
+            for word in sentence.split(" "):
+                word = word.strip()
+                if not word:
+                    continue
+                if len(word) <= limit:
+                    out.append(word)
+                else:
+                    # No break point at all (common in Thai): cut it, but never past `limit`.
+                    out.extend(word[i : i + limit] for i in range(0, len(word), limit))
+    return out
+
+
+def check_live_gate(state_dir: str | Path = DEFAULT_STATE_DIR, env: dict[str, str] | None = None) -> tuple[bool, str]:
+    """Live mode needs three keys: the caller's --live, env BL_DM_LIVE=1, and <state>/LIVE_APPROVED
+    holding the CEO's Q-... approval id. Returns (ok, refusal)."""
+    env = os.environ if env is None else env
+    if env.get("BL_DM_LIVE") != "1":
+        return False, "BL_DM_LIVE=1 is not set (dry-run is the default; live is opt-in per run)"
+    f = Path(state_dir) / "LIVE_APPROVED"
+    try:
+        qid = f.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False, f"{f} is missing (it holds the CEO's approval id after the dry-run card)"
+    if not _APPROVAL_RE.fullmatch(qid):
+        return False, f"{f} must hold a Q-... approval id, not {qid[:24]!r}"
+    return True, ""
+
+
+def pick(scope: Any, key: str) -> Any:
+    """The locator of the first SEL[key] entry that matches anything right now."""
+    last = None
+    for selector in SEL[key]:
+        loc = scope.locator(selector)
+        last = loc
+        try:
+            if loc.count():
+                return loc
+        except Exception:
+            continue
+    return last if last is not None else scope.locator(SEL[key][0])
+
+
+def control_labels(loc: Any) -> list[str]:
+    """EVERY label a control carries: its text, its aria-label and its title.
+
+    All three, not the first one found: a control can read "Send" while its aria-label says
+    "Delete", and the veto must see the one that describes what the click really does (found by
+    test_a_send_control_that_reads_destructive_stops_the_run, 2026-12-17).
+    """
+    labels: list[str] = []
+    for read in (
+        lambda: loc.inner_text(),
+        lambda: loc.get_attribute("aria-label"),
+        lambda: loc.get_attribute("title"),
+    ):
+        try:
+            text = read()
+        except Exception:
+            continue
+        if text and str(text).strip():
+            labels.append(" ".join(str(text).split())[:60])
+    return labels
+
+
+def control_label(loc: Any) -> str:
+    """The label to name a control by in a log line."""
+    labels = control_labels(loc)
+    return labels[0] if labels else ""
+
+
+def refuse_never_click(*labels: str) -> None:
+    """Refuse if ANY of a control's labels reads like a destructive action."""
+    for label in labels:
+        if _NEVER_CLICK_RE.search(label or ""):
+            raise NeverClick(f"refusing to click {label!r}: a destructive control is never clicked")
+
+
+def _is_login_url(url: str) -> bool:
+    return bool(_LOGIN_RE.search(urlsplit(url or "").path))
+
+
+def _frame_ready(census: dict[str, int]) -> bool:
+    """Is this frame loaded, or is it still just its header hooks?
+
+    "Still loading" is the exact signature the CTO's live probe measured at 12 s: the frame held
+    ``top-dm-icon``, ``inbox-icon`` and ``search-box`` and nothing else. A frame with none of those
+    hooks is a different document, not a half-loaded chat frame, so it counts as ready.
+    """
+    values = set(census)
+    return bool(values - HEADER_E2E) or not (values & HEADER_E2E)
+
+
+def _shape_keys(value: Any) -> list[str]:
+    """The top-level keys of a JSON payload — the SHAPE of a response and never a value in it.
+
+    A key list is what pins a selector ("conversation_list", "messages"); a value list would be a
+    customer's name in a report, which the CEO's rule forbids (CTO-FEEDBACK 2026-12-17).
+    """
+    if isinstance(value, dict):
+        return sorted(str(k) for k in value)[:NETWORK_KEYS_MAX]
+    if isinstance(value, list):
+        out = [f"[list:{len(value)}]"]
+        if value and isinstance(value[0], dict):
+            out += [f"item.{k}" for k in sorted(str(k) for k in value[0])[: NETWORK_KEYS_MAX - 1]]
+        return out[:NETWORK_KEYS_MAX]
+    return []
+
+
+@dataclass
+class NetworkCensus:
+    """Every response the page made whose path looks like a chat call, as shape only.
+
+    `path` + `status` + `method` + the JSON top-level keys. NO body, and no value from a body: this
+    exists so one probe run can say whether the inbox call came back, and what it returned, without
+    putting a message or a handle into the report.
+    """
+
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    matched: int = 0
+    unreadable: int = 0
+    peeks: int = 0
+
+    def note(self, response: Any) -> None:
+        """A Playwright `response` event handler. Never raises: a probe must not die on a response."""
+        try:
+            url = str(getattr(response, "url", "") or "")
+        except Exception:
+            return
+        path = urlsplit(url).path or ""
+        matched_by = "path" if NETWORK_PATH_RE.search(path) else (
+            "path_wide" if NETWORK_PATH_RE_WIDE.search(path) else "")
+        keys = _json_keys(response) if matched_by else []
+        if not matched_by and self.peeks < NETWORK_PEEK_MAX and _peekable(path):
+            # Not a chat-looking path — but the list may live on one anyway (the first live run
+            # proved the documented filter misses it). Read the SHAPE only, and keep it only when
+            # the keys look like a conversation list.
+            self.peeks += 1
+            keys = _json_keys(response)
+            if NETWORK_KEY_HINTS & set(keys):
+                matched_by = "json_keys"
+        if not matched_by:
+            return
+        self.matched += 1
+        if len(self.rows) >= NETWORK_MAX:
+            return
+        row: dict[str, Any] = {"path": path[:160], "status": _status_of(response),
+                               "method": _method_of(response), "matched_by": matched_by,
+                               "json_keys": keys}
+        if not keys and _looks_json(response):
+            self.unreadable += 1
+            row["json_keys"] = ["<unreadable>"]
+        self.rows.append(row)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"matched": self.matched, "kept": len(self.rows), "unreadable": self.unreadable,
+                "peeked": self.peeks,
+                "note": "shape only: path, status, method, JSON top-level keys. No body, no value.",
+                "rows": self.rows}
+
+
+def _status_of(response: Any) -> int | str:
+    try:
+        return int(response.status)
+    except Exception:
+        return ""
+
+
+def _method_of(response: Any) -> str:
+    try:
+        return str(getattr(response.request, "method", "") or "").upper()
+    except Exception:
+        return ""
+
+
+def _peekable(path: str) -> bool:
+    """Is this path worth reading the shape of? An API path, not a static asset."""
+    return path.startswith("/api/") or path.startswith("/tiktok/v1/")
+
+
+def _looks_json(response: Any) -> bool:
+    try:
+        return "json" in str(response.header_value("content-type") or "").lower()
+    except Exception:
+        return False
+
+
+def _json_keys(response: Any) -> list[str]:
+    """The top-level keys of the response body, or [] when it is not JSON / not readable."""
+    if not _looks_json(response):
+        return []
+    try:
+        return _shape_keys(response.json())
+    except Exception:
+        return []
+
+
+def home_lock_key_for(cdp_url: str = DEFAULT_CDP, config: dict[str, Any] | None = None) -> str:
+    """Resolve the `home:<host>:<port>` lock key for a CDP endpoint (default `home:contabo:9282`)."""
+    browser_cfg = (config or {}).get("browser") or {}
+    configured = str(browser_cfg.get("home_lock_key") or "").strip()
+    if configured:
+        return configured
+    parsed = urlsplit(cdp_url or DEFAULT_CDP)
+    port = parsed.port or 9282
+    raw_host = (os.environ.get("ORG_HOST") or "contabo").strip().lower()
+    host = re.sub(r"[^a-z0-9]", "", raw_host)[:24] or "contabo"
+    return f"home:{host}:{port}"
+
+
+class BlDmBrowser:
+    """The DM driver. One instance per run; `dry_run=True` (the default) never types and never sends.
+
+    `page` is injectable so tests drive the whole class against synthetic HTML with no browser and no
+    network; the live path takes the `tools/home_lock.py` lock (`home:contabo:9282`) before
+    connecting to the Browser Home over CDP and releases it in `close()` / `__exit__`.
+    """
+
+    def __init__(
+        self,
+        *,
+        cdp_url: str = DEFAULT_CDP,
+        state_dir: str | Path = DEFAULT_STATE_DIR,
+        dry_run: bool = True,
+        page: Any = None,
+        config: dict[str, Any] | None = None,
+        env: dict[str, str] | None = None,
+        rng: random.Random | None = None,
+        pace: float = 1.0,
+        now: Any = None,
+        own_tab: bool = False,
+        home_lock_key: str | None = None,
+        lock_owner: str | None = None,
+        lock_purpose: str = "bl_dm",
+        lock_wait_s: float = 0.0,
+    ) -> None:
+        self.cdp_url = cdp_url
+        self.state_dir = Path(state_dir)
+        self.dry_run = bool(dry_run)
+        self.page = page
+        self.config = config or {}
+        browser_cfg = (self.config.get("browser") or {}) if isinstance(self.config, dict) else {}
+        self.self_handle = (
+            str(browser_cfg.get("self_handle") or "black_liquidity").strip().lstrip("@")
+            or "black_liquidity"
+        )
+        self.env = os.environ if env is None else env
+        self.rng = rng or random.Random(7)
+        self.pace = pace
+        # `own_tab` opens a FRESH tab and navigates that one, so a read-only probe never moves the
+        # page another session is working in (two TikTok Studio comment tabs were open on the home
+        # when this was added, 2026-12-17). It is never the default: a live send must reuse the tab
+        # the human signed in on, and the lock holder decides who drives it.
+        self.own_tab = bool(own_tab)
+        self.home_lock_key = home_lock_key or home_lock_key_for(cdp_url, self.config)
+        self.lock_owner = lock_owner
+        self.lock_purpose = lock_purpose
+        self.lock_wait_s = float(lock_wait_s or 0.0)
+        self._lock_held = False
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._pw = None
+        self._browser = None
+        self._ctx = None
+        self._own_page = False
+        self._inbox_loaded = False
+        self._active_folder = "inbox"
+        self._open_thread_handle = ""
+        self._inbox_cache: list[dict[str, Any]] = []
+        self._requests_cache: list[dict[str, Any]] = []
+        # the resolved chat frame for the CURRENT document (url -> root/ready/census), see _chat_scope
+        self._chat: dict[str, Any] = {}
+        self._chat_frame_selector = ""
+        self.network = NetworkCensus()
+        self._net_attached = False
+        self._pumped_urls: set[str] = set()
+        self._last_blocked_bubbles: list[str] = []
+
+    # ── home lock + connection ────────────────────────────────────────────────────────────────
+    def _acquire_home_lock(self) -> None:
+        """Acquire `home:contabo:9282` before touching the live Browser Home (CTO iter 4)."""
+        if self._lock_held:
+            return
+        from tools import home_lock as hl
+
+        hl.acquire(
+            self.home_lock_key,
+            owner=self.lock_owner or None,
+            purpose=self.lock_purpose,
+            wait_s=self.lock_wait_s,
+        )
+        self._lock_held = True
+
+    def _release_home_lock(self) -> None:
+        """Release the home lock if this instance holds it. Safe to call from `finally`."""
+        if not self._lock_held:
+            return
+        self._lock_held = False
+        from tools import home_lock as hl
+
+        try:
+            hl.release(self.home_lock_key, owner=self.lock_owner or None)
+        except Exception as exc:
+            print(
+                f"bl_dm: home_lock release of {self.home_lock_key} failed ({exc})",
+                file=sys.stderr,
+            )
+
+    def _ensure_page(self) -> Any:
+        """Connect to the Browser Home and pick the tab: the messages page when it is already open,
+        else any tiktok.com tab, else the first. NEVER blind `pages[0]` (a stray tab would be driven)."""
+        if self.page is not None:
+            return self.page
+        self._acquire_home_lock()
+        try:
+            from playwright.sync_api import sync_playwright
+
+            self._pw = sync_playwright().start()
+            self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
+            ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
+            self._ctx = ctx
+            if self.own_tab:
+                self.page = ctx.new_page()
+                self._own_page = True
+                return self.page
+            pages = list(getattr(ctx, "pages", None) or [])
+            for want in (MESSAGES_URL, "tiktok.com/messages", "tiktok.com/business-suite/messages"):
+                for page in pages:
+                    try:
+                        if want in (page.url or ""):
+                            self.page = page
+                            return page
+                    except Exception:
+                        continue
+            non_studio = [
+                p for p in pages
+                if "/tiktokstudio/" not in str(getattr(p, "url", "") or "")
+            ]
+            if non_studio:
+                self.page = non_studio[0]
+                return self.page
+            self.page = ctx.new_page()
+            self._own_page = True
+            return self.page
+        except Exception:
+            try:
+                if self._pw is not None:
+                    self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+            self._release_home_lock()
+            raise
+
+    def close(self) -> None:
+        # A tab we opened ourselves is closed again, so a probe leaves the Browser Home as it found
+        # it; a tab we reused is left alone, because it is the human's. The home lock is ALWAYS
+        # released in `finally` even if closing the page or stopping Playwright raises.
+        try:
+            if self._own_page and self.page is not None:
+                try:
+                    self.page.close()
+                except Exception:
+                    pass
+            try:
+                if self._pw is not None:
+                    self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+        finally:
+            self._release_home_lock()
+
+    def __enter__(self) -> "BlDmBrowser":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    # ── page helpers ──────────────────────────────────────────────────────────────────────────
+    def _wait(self, lo_ms: float = 1200.0, hi_ms: float = 2600.0) -> None:
+        self.page.wait_for_timeout(int(self.rng.uniform(lo_ms, hi_ms) * self.pace))
+
+    def _guard_page(self) -> None:
+        """Refuse to drive a page that is not the signed-in BL session."""
+        try:
+            url = self.page.url or ""
+        except Exception:
+            url = ""
+        if _is_login_url(url):
+            raise SignedOut(f"Browser Home is on a login page ({urlsplit(url).path})")
+        try:
+            body = self.page.inner_text("body")[:4000]
+        except Exception:
+            return
+        if _VERIFY_RE.search(body):
+            raise VerificationWall("a captcha or verification wall is on screen; never solved here")
+
+    def _click(self, loc: Any, purpose: str, *, timeout: int | None = None) -> None:
+        """EVERY click the driver makes. The destructive-control veto runs first, always."""
+        label = control_label(loc)
+        refuse_never_click(*control_labels(loc))
+        try:
+            if timeout is not None:
+                loc.click(timeout=timeout)
+            else:
+                loc.click()
+        except Exception as exc:
+            raise StepFailed(f"click on the {purpose} control did not happen "
+                             f"({type(exc).__name__}; the control reads {label!r})") from exc
+
+    def _dismiss_overlays(self) -> bool:
+        """Dismiss TUX modal overlays via Escape without ever clicking a control. Safe no-op in tests."""
+        if self.page is None:
+            return False
+        scopes: list[Any] = [self.page]
+        memo_root = self._chat.get("root")
+        if memo_root is not None and memo_root is not self.page:
+            scopes.append(memo_root)
+        else:
+            try:
+                resolved = self._resolve_chat_root()
+                if resolved is not None and resolved is not self.page:
+                    scopes.append(resolved)
+            except Exception:
+                pass
+
+        found = False
+        for scope in scopes:
+            for sel in _OVERLAY_SEL:
+                try:
+                    if scope.locator(sel).count() > 0:
+                        found = True
+                        break
+                except Exception:
+                    continue
+            if found:
+                break
+
+        if not found:
+            return False
+
+        keyboard = getattr(self.page, "keyboard", None)
+        if keyboard is not None and getattr(keyboard, "press", None) is not None:
+            try:
+                keyboard.press("Escape")
+                self.page.wait_for_timeout(int(250 * self.pace))
+                return True
+            except Exception:
+                return False
+        return False
+
+    def _focus_composer(self, field: Any) -> None:
+        """Focus TikTok's DraftJS contenteditable composer (JS focus+click bypasses hit-test overlay,
+        falling back to `_click` when `.evaluate` is unavailable on synthetic test locators)."""
+        refuse_never_click(*control_labels(field))
+        evaluate = getattr(field, "evaluate", None)
+        if evaluate is not None:
+            try:
+                evaluate("el => { el.focus(); el.click(); }")
+                return
+            except Exception:
+                pass
+        self._click(field, "dm_composer", timeout=ROW_CLICK_TIMEOUT_MS)
+
+    def _click_send(self, send_btn: Any) -> None:
+        """Click the DM Send control (`<svg data-e2e='dm-new-send-btn'>` live, `<button>` in fixtures).
+        Enforces `refuse_never_click` first, tries bounded Playwright click, and falls back to a
+        bubbling MouseEvent('click') or Enter when SVG hit-testing times out."""
+        refuse_never_click(*control_labels(send_btn))
+        try:
+            self._click(send_btn, "dm_send", timeout=ROW_CLICK_TIMEOUT_MS)
+            return
+        except NeverClick:
+            raise
+        except (StepFailed, TimeoutError):
+            pass
+
+        evaluate = getattr(send_btn, "evaluate", None)
+        if evaluate is not None:
+            try:
+                evaluate(
+                    "el => el.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}))"
+                )
+                return
+            except Exception:
+                pass
+
+        keyboard = getattr(self.page, "keyboard", None)
+        if keyboard is not None and getattr(keyboard, "press", None) is not None:
+            keyboard.press("Enter")
+            return
+        raise StepFailed("click on the dm_send control did not happen (SVG fallback exhausted)")
+
+    def _goto(self, url: str) -> None:
+        self.page.goto(url, wait_until="domcontentloaded")
+        self._wait()
+        self._guard_page()
+        self._chat = {}                     # a new document: the chat frame must be resolved again
+
+    # ── pumping: the wait that lets events and XHR handlers run ───────────────────────────────
+    def _attach_network(self) -> None:
+        """Start recording the chat calls. Attached BEFORE the navigation, so the call that fills
+        the inbox is caught; without it an empty frame cannot be told from a call still in flight."""
+        if self._net_attached or getattr(self.page, "on", None) is None:
+            return
+        try:
+            self.page.on("response", self.network.note)
+        except Exception:
+            return
+        self._net_attached = True
+
+    def _pump(self, seconds: float = PUMP_TOTAL_S, *, stop_when: Any = None) -> float:
+        """Pump the page for up to `seconds` in slices, so its event handlers actually run.
+
+        This is the CTO's iter-3 finding (2026-12-17): in Playwright's sync API an event or XHR
+        handler runs ONLY while a Playwright call is pumping, so a `time.sleep` wait blocks the very
+        callbacks that fill the inbox and an inbox can look empty because nothing ran. Every wait in
+        this driver is `page.wait_for_timeout` for that reason. `stop_when` is re-checked after each
+        slice, so a page that is ready early costs ONE slice and not thirty seconds. At least one
+        slice is always taken: a response still in flight is only delivered by a pump, and a
+        ready-looking page can still be missing the call that fills it.
+        """
+        pumped = 0.0
+        self._pumped_urls.add(str(getattr(self.page, "url", "") or ""))
+        for _ in range(max(1, int(seconds / PUMP_SLICE_S))):
+            self.page.wait_for_timeout(int(PUMP_SLICE_S * 1000 * self.pace))
+            pumped += PUMP_SLICE_S
+            if stop_when is not None and stop_when():
+                break
+        self._pumped_urls.add(str(getattr(self.page, "url", "") or ""))
+        return pumped
+
+    # ── the chat frame (Business Suite puts the chat UI inside an iframe) ──────────────────────
+    def _resolve_chat_root(self) -> Any:
+        """The scope holding every dm_* selector: the chat IFRAME, else the page (older layout).
+
+        Both routes the CTO named: ``page.frame_locator(...)`` first (it auto-waits and survives a
+        re-skin), then a scan of ``page.frames`` for a frame whose url is the chat url.
+        """
+        page = self.page
+        if getattr(page, "frame_locator", None) is not None:
+            for selector in SEL["chat_frame"]:
+                try:
+                    frame = page.frame_locator(selector)
+                    if frame.locator("body").count():
+                        self._chat_frame_selector = selector
+                        return frame
+                except Exception:
+                    continue
+        top = str(getattr(page, "url", "") or "")
+        for frame in list(getattr(page, "frames", None) or []):
+            try:
+                url = str(getattr(frame, "url", "") or "")
+            except Exception:
+                continue
+            if url and url != top and is_chat_frame_url(url):
+                self._chat_frame_selector = "page.frames by url"
+                return frame
+        self._chat_frame_selector = ""
+        return page
+
+    def _census_of(self, scope: Any) -> dict[str, int]:
+        """How many nodes carry each data-e2e value inside `scope`. Attribute values and counts
+        ONLY — this is a selector census, so no message text ever enters it."""
+        try:
+            nodes = scope.locator("[data-e2e]")
+            count = min(nodes.count(), CENSUS_MAX)
+        except Exception:
+            return {}
+        out: dict[str, int] = {}
+        for i in range(count):
+            try:
+                value = nodes.nth(i).get_attribute("data-e2e")
+            except Exception:
+                continue
+            if value:
+                out[value] = out.get(value, 0) + 1
+        return out
+
+    def _chat_scope(self, *, wait: bool = True) -> tuple[Any, bool]:
+        """(root, ready) for the current document, resolved once per url.
+
+        `ready` is False when the chat frame existed but still held nothing but its header hooks.
+        The wait is a POLL BUDGET (FRAME_LOAD_POLLS × FRAME_POLL_S ≈ 30 s), not a wall-clock race,
+        and each poll's sleep is scaled by `pace` so a test polls twenty times in no time at all.
+        """
+        url = str(getattr(self.page, "url", "") or "")
+        memo = self._chat
+        # A memo holding the PAGE means "no chat frame was found", and that answer expires: on the
+        # live page the frame is created about 7 s after the redirect, so a root resolved too early
+        # would keep the driver reading the top document for the rest of the run (measured
+        # 2026-12-17: the frame rendered 26 rows while the probe read 0). A resolved FRAME is kept —
+        # re-finding it every call would be pure cost.
+        memo_is_frame = memo.get("root") is not None and memo["root"] is not self.page
+        fresh = memo.get("url") == url and memo_is_frame
+        root = memo["root"] if fresh else self._resolve_chat_root()
+        # The census is re-read on EVERY call, never taken from the memo: a frame that was still
+        # loading a minute ago has usually finished, and a memoised "not ready" would keep calling a
+        # loaded inbox empty (found while re-probing, 2026-12-17).
+        census = self._census_of(root)
+        ready = True if root is self.page else _frame_ready(census)
+        # One 30 s budget per document: a caller that already pumped this url (the probe) must not
+        # spend it twice, or a stuck frame costs a minute instead of half of one.
+        if wait and not ready and url not in self._pumped_urls:
+            for _ in range(FRAME_LOAD_POLLS):
+                self.page.wait_for_timeout(int(FRAME_POLL_S * 1000 * self.pace))
+                census = self._census_of(root)
+                if _frame_ready(census):
+                    ready = True
+                    break
+        self._chat = {"url": url, "root": root, "ready": ready, "census": census}
+        return root, ready
+
+    def frame_row_count(self, *, wait: bool = False) -> int:
+        """How many conversation rows the chat frame renders RIGHT NOW. Never raises.
+
+        This is the number the CTO asked the probe to report: a frame that is still loading, or one
+        whose inbox call never came back, both read 0 — which is why the probe prints the network
+        census beside it instead of calling that zero an empty inbox.
+        """
+        root, _ready = self._chat_scope(wait=wait)
+        try:
+            return int(pick(root, "dm_conv_row").count())
+        except Exception:
+            return 0
+
+    def frame_census(self, *, wait: bool = True) -> list[dict[str, Any]]:
+        """Every frame of the page: its url and a census of its data-e2e values.
+
+        This is the one-run answer the CTO asked for (2026-12-17: "make probe print, per frame, a
+        census of data-e2e values (no message text) so the CTO can pin them in one run"). The top
+        page's iframes are listed too, so a missing frame is visible as a missing frame.
+        """
+        self._chat_scope(wait=wait)
+        frames: list[dict[str, Any]] = []
+        try:
+            raw = list(getattr(self.page, "frames", None) or [])
+        except Exception:
+            raw = []
+        if not raw:
+            raw = [self.page]
+        top_url = str(getattr(self.page, "url", "") or "")
+        for frame in raw[:8]:
+            try:
+                url = str(getattr(frame, "url", "") or "")
+            except Exception:
+                url = ""
+            entry: dict[str, Any] = {
+                "url": url[:200],
+                "is_chat_frame": bool(url and url != top_url and is_chat_frame_url(url)),
+                "data_e2e": self._census_of(frame),
+            }
+            if url == top_url:                      # the page's own frame: name its iframes
+                entry["iframes"] = self._page_iframes()
+            frames.append(entry)
+        return frames
+
+    def _page_iframes(self) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        try:
+            nodes = self.page.locator("iframe")
+            for i in range(min(nodes.count(), 8)):
+                element = nodes.nth(i)
+                out.append({
+                    "src": str(element.get_attribute("src") or "")[:200],
+                    "title": str(element.get_attribute("title") or "")[:60],
+                })
+        except Exception:
+            return out
+        return out
+
+    def limit_notice(self) -> str | None:
+        """Text of a visible TikTok limit / warning notice, else None. Never dismissed, never solved."""
+        root, _ = self._chat_scope(wait=False)
+        try:
+            texts = pick(root, "notice").all_inner_texts()
+        except Exception:
+            texts = []
+        if not texts:
+            try:
+                texts = pick(self.page, "notice").all_inner_texts()
+            except Exception:
+                return None
+        joined = " ".join(" ".join(t.split()) for t in texts)[:400]
+        if not joined:
+            return None
+        return joined if re.search(r"limit|slow down|too (many|fast)|จำกัด|ช้า|บ่อยเกิน", joined, re.I) else None
+
+    # ── reading (always allowed, in both modes) ───────────────────────────────────────────────
+    def open_inbox(self) -> float:
+        """Navigate to the messages page, attach the network census, and pump (up to 30 s) until
+        the chat frame (resolved by URL path) renders at least one conversation row.
+
+        ONE shared inbox-open path used by `probe()`, `read_inbox()` (`defense-test --inbox` and
+        `defense --inbox`), and `read_conversation()` when the inbox is not yet loaded. Without the
+        pumped wait, a read made ~2 s after the Business Suite redirect runs before the chat iframe
+        has mounted, resolves to the top document, and returns 0 rows (CTO iter 6, 2026-12-17).
+        """
+        self._ensure_page()
+        self._attach_network()
+        self._goto(MESSAGES_URL)
+        self._active_folder = "inbox"
+        pumped = self._pump(stop_when=lambda: self.frame_row_count() > 0)
+        self._dismiss_overlays()
+        return pumped
+
+    def open_message_requests(self) -> bool:
+        """Open TikTok's `Message requests` group (`[class*='DivRequestGroup']`). Returns True if opened."""
+        if not self._inbox_loaded:
+            self.open_inbox()
+        else:
+            self._ensure_page()
+
+        if self._active_folder == "requests":
+            return True
+
+        self._dismiss_overlays()
+        root, ready = self._chat_scope()
+        if not ready:
+            return False
+
+        req = pick(root, "dm_request_group")
+        try:
+            if not req.count():
+                return False
+        except Exception:
+            return False
+
+        target = req.first
+        refuse_never_click(*control_labels(target))
+        clicked = False
+        try:
+            self._click(target, "dm_request_group", timeout=ROW_CLICK_TIMEOUT_MS)
+            clicked = True
+        except NeverClick:
+            raise
+        except (StepFailed, TimeoutError):
+            evaluate = getattr(target, "evaluate", None)
+            if evaluate is not None:
+                try:
+                    evaluate("el => el.click()")
+                    clicked = True
+                except Exception:
+                    clicked = False
+            if not clicked and getattr(target, "dispatch_event", None) is not None:
+                try:
+                    target.dispatch_event("click")
+                    clicked = True
+                except Exception:
+                    clicked = False
+
+        if not clicked:
+            return False
+
+        self._wait(500.0, 1100.0)
+        self._active_folder = "requests"
+        return True
+
+    def read_message_requests(self, limit: int = 25) -> list[dict[str, Any]]:
+        """READ ONLY: open TikTok's `Message requests` folder and read its rows (`folder='requests'`)."""
+        if not self.open_message_requests():
+            return []
+        return self.read_inbox_rows(limit, folder="requests")
+
+    def read_inbox(self, limit: int = 25, *, include_requests: bool = False) -> list[dict[str, Any]]:
+        """READ ONLY: the conversation list, newest first, with the unread ones marked.
+
+        Uses `open_inbox()` (the exact same frame-by-URL-path + 30 s pumped wait path as `probe()`),
+        with no click and no typing — this is how defense mode and `defense-test --inbox` find DMs.
+        When `include_requests=True`, also reads `DivRequestGroup` (`folder='requests'`) if present.
+        """
+        self.open_inbox()
+        rows = self.read_inbox_rows(limit, folder="inbox")
+        if include_requests:
+            seen_ids = {str(r["conv_id"]) for r in rows if r.get("conv_id")}
+            for req_row in self.read_message_requests(limit):
+                cid = str(req_row.get("conv_id") or "")
+                if cid and cid in seen_ids:
+                    continue
+                if cid:
+                    seen_ids.add(cid)
+                rows.append(req_row)
+        return rows
+
+    def read_inbox_rows(self, limit: int = 25, *, folder: str = "inbox") -> list[dict[str, Any]]:
+        """The rows of the conversation list on the page that is already open (probe calls this
+        after its own navigation, so the messages page is not loaded twice)."""
+        root, ready = self._chat_scope()
+        if not ready:
+            # An empty read here is a frame that has not finished loading, and it must never be
+            # reported as an empty inbox: the CTO's probe saw only header hooks at 12 s.
+            raise StepFailed(
+                "the messages frame was still loading "
+                f"(after {FRAME_LOAD_POLLS * FRAME_POLL_S:.0f}s it held only {sorted(self._chat['census'])}; "
+                f"frame via {self._chat_frame_selector or 'the page'})"
+            )
+        rows = pick(root, "dm_conv_row")
+        try:
+            count = rows.count()
+        except Exception as exc:
+            raise StepFailed(f"the conversation list did not read ({type(exc).__name__})") from exc
+        if not count:
+            if folder == "requests":
+                self._requests_cache = []
+            else:
+                self._inbox_cache = []
+            self._inbox_loaded = True
+            return []
+
+        items: list[dict[str, Any]] = []
+        for i in range(min(count, limit)):
+            row = rows.nth(i)
+            raw = _row_text(row)
+            items.append(
+                {
+                    "index": i,
+                    # `data-conv-id` is the only identity a live row carries: the row is a div with
+                    # no href, and its nickname is a display name, not an @handle (measured
+                    # 2026-12-17).
+                    "conv_id": _conv_id(row),
+                    "display_name": _element_text(row, "dm_conv_nickname")[:80] or raw[:80],
+                    "handle": _handle_from_text(raw),
+                    "preview": _element_text(row, "dm_conv_preview")[:120],
+                    "unread": bool(_row_unread(row)),
+                    "folder": folder,
+                }
+            )
+        if folder == "requests":
+            self._requests_cache = items
+        else:
+            self._inbox_cache = items
+        self._inbox_loaded = True
+        return items
+
+    def _open_thread(self, handle: str) -> None:
+        """Profile -> Message button. An open, never a send. Any other label is a refusal."""
+        if self._open_thread_handle == handle.casefold():
+            return
+        self._goto(PROFILE_URL.format(handle=handle.lstrip("@")))
+        btn = pick(self.page, "profile_message_btn")
+        if not btn.count():
+            raise DmRefused("blocked", "no Message button on the profile: DMs closed, or not allowed")
+        first = btn.first
+        labels = control_labels(first)
+        # Lenient here on purpose (any label may say Message) while the destructive veto is strict:
+        # an unclear control is a refusal, never a guess.
+        if not any(_DM_OPEN_OK_RE.search(label or "") for label in labels):
+            raise DmRefused("blocked", f"refusing to click {labels or ['?']}: not the Message control")
+        self._click(first, "dm_open")
+        self._open_thread_handle = handle.casefold()
+        self._wait()
+
+    def _chat_rendered_for(self, conv_id: str, display_name: str = "") -> bool:
+        """Did clicking `conv_id` render its chat header / message list?
+
+        Guards against both (a) a swallowed click that left the inbox unopened and (b) a split-pane
+        layout still displaying a PREVIOUS conversation when the click on the new row did not take.
+        Read-only: only `.count()` / attribute reads, never types or clicks.
+        """
+        root, ready = self._chat_scope(wait=False)
+        if not ready:
+            return False
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+
+        has_ui = False
+        for key in (
+            "dm_header",
+            "dm_header_nickname",
+            "dm_header_profile_link",
+            "dm_message_list",
+            "dm_bubble",
+            "dm_composer",
+        ):
+            try:
+                if pick(scope, key).count() > 0:
+                    has_ui = True
+                    break
+            except Exception:
+                continue
+        if not has_ui:
+            return False
+
+        # Split-pane stale-conv guard: if the conversation list is still visible alongside the
+        # chatbox, check `aria-selected` on the rows.
+        target_selected: str | None = None
+        other_selected = False
+        try:
+            rows = pick(root, "dm_conv_row")
+            for i in range(rows.count()):
+                candidate = rows.nth(i)
+                cid = _conv_id(candidate)
+                sel = str(candidate.get_attribute("aria-selected") or "").strip().lower()
+                if cid == conv_id:
+                    target_selected = sel
+                elif sel == "true":
+                    other_selected = True
+        except Exception:
+            pass
+
+        if target_selected == "false" and other_selected:
+            return False
+        if target_selected == "true":
+            return True
+
+        # Fallback stale-conv check when `aria-selected` is not toggled: if both the clicked row's
+        # display name and the chatbox header nickname are non-empty, they should agree.
+        if display_name:
+            header_name = _element_text(scope, "dm_header_nickname")
+            if header_name:
+                dn = display_name.casefold()
+                hn = header_name.casefold()
+                if dn not in hn and hn not in dn:
+                    return False
+
+        return True
+
+    def _wait_for_conv_rendered(self, conv_id: str, display_name: str = "") -> bool:
+        """Pump briefly after a click-ladder rung until the chat header/message list renders."""
+        for _ in range(ROW_OPEN_POLLS):
+            self.page.wait_for_timeout(int(ROW_OPEN_POLL_MS * self.pace))
+            if self._chat_rendered_for(conv_id, display_name):
+                return True
+        return False
+
+    def _click_conv_row(self, row: Any, conv_id: str, *, display_name: str = "") -> str:
+        """Open a conversation row via a multi-rung click ladder, returning the rung that worked.
+
+        Safety first: never click destructive controls or `conversation-more-action`. We check the
+        row's (and nickname's) `aria-label`/`title`/`data-e2e` — never the peer's preview text.
+
+        Ladder (CTO iter 7, modeled after task-b6a79000 `_submit_reply`):
+          0. `scroll_into_view_if_needed` (best effort, bounded timeout)
+          1. `nickname_click` (click `dm_conv_nickname`, or `row_click` if no nickname node)
+          2. `dispatch_click` (`row.dispatch_event("click")`, bypasses pointer-interception)
+          3. `keyboard_enter` (`row.focus()` + Enter key on the `tabindex=0` row)
+
+        After each rung, success = the chat header / message list for `conv_id` renders.
+        """
+        for attr in ("aria-label", "title"):
+            try:
+                val = row.get_attribute(attr) or ""
+            except Exception:
+                val = ""
+            if val:
+                refuse_never_click(val)
+        try:
+            e2e = str(row.get_attribute("data-e2e") or "")
+        except Exception:
+            e2e = ""
+        if "more-action" in e2e:
+            raise NeverClick(f"refusing to click {e2e!r}: row menu is never clicked")
+
+        self._dismiss_overlays()
+
+        try:
+            if getattr(row, "scroll_into_view_if_needed", None) is not None:
+                row.scroll_into_view_if_needed(timeout=ROW_CLICK_TIMEOUT_MS)
+        except Exception:
+            pass
+
+        nick_first = None
+        try:
+            nick_loc = pick(row, "dm_conv_nickname")
+            if nick_loc.count():
+                nick_first = nick_loc.first
+        except Exception:
+            nick_first = None
+
+        if nick_first is not None:
+            for attr in ("aria-label", "title"):
+                try:
+                    val = nick_first.get_attribute(attr) or ""
+                except Exception:
+                    val = ""
+                if val:
+                    refuse_never_click(val)
+            try:
+                nick_e2e = str(nick_first.get_attribute("data-e2e") or "")
+            except Exception:
+                nick_e2e = ""
+            if "more-action" in nick_e2e:
+                raise NeverClick(f"refusing to click {nick_e2e!r}: row menu is never clicked")
+
+        def _rung_primary_click() -> None:
+            if nick_first is not None:
+                nick_first.click(timeout=ROW_CLICK_TIMEOUT_MS)
+            else:
+                row.click(timeout=ROW_CLICK_TIMEOUT_MS)
+
+        def _rung_dispatch_click() -> None:
+            if getattr(row, "dispatch_event", None) is None:
+                raise AttributeError("dispatch_event unsupported")
+            row.dispatch_event("click")
+
+        def _rung_js_click() -> None:
+            if nick_first is not None and getattr(nick_first, "evaluate", None) is not None:
+                nick_first.evaluate("el => el.click()")
+                return
+            if getattr(row, "evaluate", None) is not None:
+                row.evaluate("el => el.click()")
+                return
+            raise AttributeError("evaluate unsupported")
+
+        def _rung_keyboard_enter() -> None:
+            if getattr(row, "focus", None) is not None:
+                row.focus(timeout=ROW_CLICK_TIMEOUT_MS)
+            keyboard = getattr(self.page, "keyboard", None)
+            if keyboard is not None and getattr(keyboard, "press", None) is not None:
+                keyboard.press("Enter")
+            elif getattr(row, "press", None) is not None:
+                row.press("Enter")
+            else:
+                raise AttributeError("keyboard press unsupported")
+
+        rungs: list[tuple[str, Any]] = [
+            ("nickname_click" if nick_first is not None else "row_click", _rung_primary_click),
+            ("dispatch_click", _rung_dispatch_click),
+        ]
+        if (nick_first is not None and getattr(nick_first, "evaluate", None) is not None) or (
+            getattr(row, "evaluate", None) is not None
+        ):
+            rungs.append(("js_click", _rung_js_click))
+        rungs.append(("keyboard_enter", _rung_keyboard_enter))
+
+        attempts: list[str] = []
+        for rung_name, action in rungs:
+            try:
+                action()
+            except NeverClick:
+                raise
+            except Exception as exc:
+                attempts.append(f"{rung_name}:{type(exc).__name__}")
+                continue
+            if self._wait_for_conv_rendered(conv_id, display_name):
+                return rung_name
+            attempts.append(f"{rung_name}:not_rendered")
+
+        raise StepFailed(
+            f"click on conversation row {conv_id!r} did not open the chat "
+            f"(tried: {', '.join(attempts) or 'none'})"
+        )
+
+    def _go_back_to_inbox(self, root: Any) -> bool:
+        """Return from an opened conversation to the inbox list. Never clicks destructive controls."""
+        try:
+            back = pick(root, "dm_back")
+            if back.count():
+                self._click(back.first, "dm_back")
+                self._wait(600.0, 1400.0)
+                return True
+        except NeverClick:
+            raise
+        except Exception:
+            pass
+        # Desktop split-pane layout keeps the conversation list visible beside the chatbox.
+        try:
+            if pick(root, "dm_conv_row").count() > 0:
+                return True
+        except Exception:
+            pass
+        try:
+            if getattr(self.page, "go_back", None) is not None:
+                self.page.go_back()
+                self._wait(600.0, 1400.0)
+                return True
+        except Exception:
+            pass
+        try:
+            self._goto(MESSAGES_URL)
+            return True
+        except Exception:
+            return False
+
+    def _find_conv_row_in_scope(self, root: Any, conv_id: str) -> tuple[Any | None, str]:
+        rows = pick(root, "dm_conv_row")
+        try:
+            count = rows.count()
+        except Exception as exc:
+            return None, f"unreadable:{type(exc).__name__}"
+        for i in range(count):
+            candidate = rows.nth(i)
+            if _conv_id(candidate) == conv_id:
+                return candidate, ""
+        return None, ""
+
+    def _open_conversation_by_id(
+        self,
+        conv_id: str,
+        *,
+        allow_unread: bool = False,
+        folder: str = "auto",
+    ) -> ThreadState:
+        """Locate `conv_id` (in inbox and/or Message requests), click it open, and read its bubbles,
+        leaving the chatbox open so callers may either go back (`read_conversation`) or type a reply
+        (`reply_conversation`)."""
+        conv_id = str(conv_id or "").strip()
+        if not conv_id:
+            raise ValueError("conv_id is required")
+        if folder not in ("auto", "inbox", "requests"):
+            raise ValueError(f"Unknown folder {folder!r}; expected 'auto', 'inbox', or 'requests'")
+
+        if not self._inbox_loaded:
+            self.open_inbox()
+        else:
+            self._ensure_page()
+
+        if folder == "requests" and self._active_folder != "requests":
+            self.open_message_requests()
+        elif folder == "inbox" and self._active_folder != "inbox":
+            self.open_inbox()
+
+        root, ready = self._chat_scope()
+        if not ready:
+            return ThreadState(handle="", conv_id=conv_id, exists=None, detail="frame_loading",
+                               folder=self._active_folder)
+
+        initial_folder = self._active_folder
+        target_row, err = self._find_conv_row_in_scope(root, conv_id)
+        if err:
+            return ThreadState(handle="", conv_id=conv_id, exists=None, detail=err,
+                               folder=self._active_folder)
+
+        if target_row is None and folder == "auto":
+            if initial_folder != "requests" and self.open_message_requests():
+                root, ready = self._chat_scope()
+                if not ready:
+                    return ThreadState(handle="", conv_id=conv_id, exists=None,
+                                       detail="frame_loading", folder=self._active_folder)
+                target_row, err = self._find_conv_row_in_scope(root, conv_id)
+                if err:
+                    return ThreadState(handle="", conv_id=conv_id, exists=None, detail=err,
+                                       folder=self._active_folder)
+            elif initial_folder != "inbox":
+                self.open_inbox()
+                root, ready = self._chat_scope()
+                if not ready:
+                    return ThreadState(handle="", conv_id=conv_id, exists=None,
+                                       detail="frame_loading", folder=self._active_folder)
+                target_row, err = self._find_conv_row_in_scope(root, conv_id)
+                if err:
+                    return ThreadState(handle="", conv_id=conv_id, exists=None, detail=err,
+                                       folder=self._active_folder)
+
+        if target_row is None:
+            return ThreadState(handle="", conv_id=conv_id, exists=False,
+                               detail=f"conv_not_found:{conv_id}", folder=self._active_folder)
+
+        if _row_unread(target_row) and not allow_unread:
+            raise DmRefused(
+                "unread_refused",
+                f"conversation {conv_id!r} is unread; opening a chat marks it read on the account "
+                "(refused by default; pass --allow-unread only when intended)",
+            )
+
+        found_folder = self._active_folder
+        display_name = _element_text(target_row, "dm_conv_nickname")[:80]
+        click_rung = self._click_conv_row(target_row, conv_id, display_name=display_name)
+        self._wait(300.0, 700.0)
+
+        root, ready = self._chat_scope(wait=False)
+        if not ready:
+            return ThreadState(handle="", conv_id=conv_id, display_name=display_name,
+                               exists=None, detail="frame_loading", click_rung=click_rung,
+                               folder=found_folder)
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+        chatbox_census = self._census_of(scope)
+        peer_handle = _extract_peer_handle(scope, root, self_handle=self.self_handle)
+        header_name = _element_text(scope, "dm_header_nickname")[:80]
+        messages, read_err = _read_bubbles(scope, self_handle=self.self_handle)
+        if read_err:
+            exists: bool | None = None
+            detail = read_err
+        elif messages:
+            exists = True
+            detail = ""
+        else:
+            exists = False
+            detail = "no messages in the thread"
+
+        return ThreadState(
+            handle=peer_handle,
+            conv_id=conv_id,
+            display_name=header_name or display_name,
+            exists=exists,
+            messages=messages,
+            detail=detail,
+            went_back=False,
+            chatbox_census=chatbox_census,
+            click_rung=click_rung,
+            folder=found_folder,
+        )
+
+    def read_conversation(
+        self,
+        conv_id: str,
+        *,
+        allow_unread: bool = False,
+        folder: str = "auto",
+    ) -> ThreadState:
+        """Click ONE conversation row by `data-conv-id` (searching main inbox and, when
+        `folder in ('auto', 'requests')`, TikTok's Message requests), read its messages and peer
+        handle, then go back.
+
+        Opening a chat marks it read on the account: by default (`allow_unread=False`) this REFUSES
+        any row carrying an unread badge without clicking it. Never types in the composer, never sends.
+        """
+        state = self._open_conversation_by_id(conv_id, allow_unread=allow_unread, folder=folder)
+        if not state.click_rung:
+            return state
+        went_back = False
+        try:
+            back_root, _ = self._chat_scope(wait=False)
+            went_back = self._go_back_to_inbox(back_root)
+        except NeverClick:
+            raise
+        except Exception:
+            went_back = False
+        state.went_back = went_back
+        return state
+
+    def read_thread(self, handle: str) -> ThreadState:
+        """READ ONLY: the bubbles of one conversation, as DOM text.
+
+        An image / sticker / video bubble is reported by `kind`, never described and never guessed at
+        (CEO 2026-12-17: "Read DMs as DOM text, never screenshots").
+        """
+        self._ensure_page()
+        try:
+            self._open_thread(handle)
+        except (SignedOut, VerificationWall):
+            raise
+        except DmRefused as exc:
+            return ThreadState(handle=handle, exists=False, detail=exc.detail or exc.kind)
+        except Exception as exc:
+            return ThreadState(handle=handle, exists=None, detail=type(exc).__name__)
+
+        root, ready = self._chat_scope()
+        if not ready:
+            # Unknown, never "no": send_dm refuses on exists is None, so a slow frame cannot make
+            # the driver believe the one-shot message request is still unspent.
+            return ThreadState(handle=handle, exists=None, detail="frame_loading")
+
+        messages, read_err = _read_bubbles(root, self_handle=self.self_handle)
+        if read_err:
+            return ThreadState(handle=handle, exists=None, detail=read_err)
+        if not messages:
+            return ThreadState(handle=handle, exists=False, detail="no messages in the thread")
+        peer_handle = handle or _extract_peer_handle(root, root, self_handle=self.self_handle)
+        return ThreadState(handle=peer_handle, exists=True, messages=messages, detail="")
+
+    # ── pacing ────────────────────────────────────────────────────────────────────────────────
+    def pace_config(self) -> dict[str, Any]:
+        pace = (self.config or {}).get("pacing") or {}
+        return {
+            "dm_per_hour": int(pace.get("dm_per_hour", 3)),
+            "dm_per_day": int(pace.get("dm_per_day", 12)),
+            "min_gap_s": float(pace.get("min_gap_s", 90)),
+            "quiet_start": str(pace.get("quiet_start", "00:00")),
+            "quiet_end": str(pace.get("quiet_end", "07:00")),
+        }
+
+    def in_quiet_hours(self, now: datetime | None = None) -> bool:
+        cfg = self.pace_config()
+        local = (now or self._now()).astimezone(TH_TZ).time()
+        start = _parse_hhmm(cfg["quiet_start"])
+        end = _parse_hhmm(cfg["quiet_end"])
+        if start == end:
+            return False
+        return start <= local < end if start < end else (local >= start or local < end)
+
+    def check_pace(
+        self,
+        *,
+        hour_count: int,
+        day_count: int,
+        last_out_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> tuple[bool, str, float]:
+        """(allowed, reason, wait_s). The shared module wins when it is present; the local rule is the
+        same rule, kept here so this file works before tools/desktop_ops/pacing.py lands on main."""
+        cfg = self.pace_config()
+        ref = (now or self._now()).astimezone(timezone.utc)
+        shared = _shared_pacing()
+        if shared is not None:
+            decision = shared.check_caps(
+                hour_count=hour_count,
+                day_count=day_count,
+                kind="dm",
+                now=ref.astimezone(TH_TZ),
+                last_action_at=last_out_at.astimezone(TH_TZ) if last_out_at else None,
+                min_gap_s=cfg["min_gap_s"],
+            )
+            return bool(decision.allowed), str(decision.reason), float(decision.wait_s)
+        if self.in_quiet_hours(ref):
+            return False, "quiet_hours", _seconds_to_quiet_end(ref, cfg["quiet_end"])
+        if day_count >= cfg["dm_per_day"]:
+            return False, "dm_day_cap", 0.0
+        if hour_count >= cfg["dm_per_hour"]:
+            return False, "dm_hour_cap", 0.0
+        if last_out_at is not None:
+            since = (ref - last_out_at.astimezone(timezone.utc)).total_seconds()
+            if since < cfg["min_gap_s"]:
+                return False, "gap_not_elapsed", cfg["min_gap_s"] - since
+        return True, "", 0.0
+
+    def _composer_text(self, field: Any) -> str:
+        """Current text still sitting inside DraftJS `dm_composer` ('' when empty or synthetic)."""
+        for reader in (
+            lambda: field.inner_text(),
+            lambda: field.input_value(),
+        ):
+            try:
+                val = reader()
+            except Exception:
+                continue
+            if val is not None:
+                cleaned = " ".join(str(val).replace("\u200b", "").split()).strip()
+                if cleaned:
+                    return cleaned
+        return ""
+
+    def _clear_composer(self, field: Any) -> None:
+        """Clear unsent / TikTok-blocked text stuck in DraftJS so subsequent bubbles never append to it."""
+        if not self._composer_text(field):
+            return
+        self._focus_composer(field)
+        evaluate = getattr(field, "evaluate", None)
+        if evaluate is not None:
+            try:
+                evaluate(
+                    "el => { el.focus(); "
+                    "document.execCommand('selectAll', false, null); "
+                    "document.execCommand('delete', false, null); }"
+                )
+            except Exception:
+                pass
+        if not self._composer_text(field):
+            return
+        keyboard = getattr(self.page, "keyboard", None)
+        if keyboard is not None and getattr(keyboard, "press", None) is not None:
+            for combo in ("Control+A", "Backspace", "Meta+A", "Backspace"):
+                try:
+                    keyboard.press(combo)
+                except Exception:
+                    continue
+
+    def _retry_send_if_stuck(self, field: Any, send_btn: Any) -> None:
+        """When `<svg data-e2e='dm-new-send-btn'>` ignores synthetic `MouseEvent('click')` in `?scene=business`
+        and non-URL text remains in DraftJS, retry via physical bounding-box mouse click and then Enter."""
+        refuse_never_click(*control_labels(send_btn))
+        bbox_fn = getattr(send_btn, "bounding_box", None)
+        mouse = getattr(self.page, "mouse", None)
+        if callable(bbox_fn) and mouse is not None and callable(getattr(mouse, "click", None)):
+            try:
+                rect = bbox_fn()
+                if isinstance(rect, dict) and rect.get("width", 0) > 0 and rect.get("height", 0) > 0:
+                    cx = float(rect["x"]) + float(rect["width"]) / 2.0
+                    cy = float(rect["y"]) + float(rect["height"]) / 2.0
+                    mouse.click(cx, cy)
+                    self._wait(1000.0, 2000.0)
+            except Exception:
+                pass
+        if not self._composer_text(field):
+            return
+        keyboard = getattr(self.page, "keyboard", None)
+        if keyboard is not None and callable(getattr(keyboard, "press", None)):
+            try:
+                self._focus_composer(field)
+                keyboard.press("Enter")
+                self._wait(1000.0, 2000.0)
+            except Exception:
+                pass
+
+    def _ensure_parts_transmitted(self, sent_parts: int) -> None:
+        """Never claim `status='sent'` when 0 bubbles were actually transmitted."""
+        if sent_parts > 0:
+            return
+        if self._last_blocked_bubbles and all(re.search(r"https?://", b, re.I) for b in self._last_blocked_bubbles):
+            raise DmRefused("blocked", "0 parts transmitted: TikTok blocked outbound URL bubble(s)")
+        raise StepFailed(
+            "dm_send transmitted 0 parts (composer remained non-empty after click, bounding-box click, and Enter)"
+        )
+
+    # ── the send ──────────────────────────────────────────────────────────────────────────────
+    def _type_and_send_parts(self, root: Any, parts: list[str]) -> int:
+        """Type each <=300-char part into DraftJS `dm_composer` and click `dm_send`, pausing 3-8 s."""
+        chatbox = pick(root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else root
+        box = pick(scope, "dm_composer")
+        if not box.count():
+            box = pick(root, "dm_composer")
+        if not box.count():
+            raise DmRefused("blocked", "no message box in the thread")
+
+        # Live TikTok DM DraftJS findings (2026-12-18, @ai_home33):
+        # 1) Pressing Shift+Enter inside the DM composer submits line 1 prematurely and drops line 2.
+        # 2) Sending any https:// URL to a non-mutual follower is blocked by TikTok and leaves the
+        #    blocked URL stuck inside DraftJS, corrupting subsequent bubbles unless cleared immediately.
+        bubbles = [line.strip() for part in parts for line in part.split("\n") if line.strip()]
+        self._last_blocked_bubbles = []
+        sent_parts = 0
+        for i, bubble in enumerate(bubbles):
+            if i:
+                self.page.wait_for_timeout(
+                    int(self.rng.uniform(PART_GAP_MIN_S, PART_GAP_MAX_S) * 1000 * self.pace)
+                )
+            field = box.last
+            self._clear_composer(field)
+            self._focus_composer(field)
+            # one insert per bubble: per-key typing drops Thai marks in TikTok's composers
+            self.page.keyboard.insert_text(bubble)
+            send = pick(scope, "dm_send")
+            if not send.count():
+                send = pick(root, "dm_send")
+            if not send.count():
+                raise DmRefused("blocked", "no send control in the thread")
+            self._click_send(send.last)
+            self._wait(1600.0, 3200.0)
+            if self._composer_text(field) and not re.search(r"https?://", bubble, re.I):
+                self._retry_send_if_stuck(field, send.last)
+            if self._composer_text(field):
+                self._last_blocked_bubbles.append(bubble)
+                self._clear_composer(field)
+            else:
+                sent_parts += 1
+        return sent_parts
+
+    def send_dm(
+        self,
+        handle: str,
+        text: str | Sequence[str],
+        *,
+        allow_existing: bool = False,
+    ) -> dict[str, Any]:
+        """Send one DM (a str is split per the CEO's <=300-char rule; a sequence is sent as given).
+
+        Dry run: reads the thread, returns the plan, types nothing. Live: refuses when the thread
+        already holds a message (unless `allow_existing=True` for defense replies, which still refuses
+        when the last message is already ours) or DMs are closed (DmRefused, always BEFORE the first
+        keystroke), otherwise types each part and sends it, pausing 3-8 s between parts.
+        """
+        if not self.dry_run:
+            ok, refusal = check_live_gate(self.state_dir, self.env)
+            if not ok:
+                raise LiveGateBlocked(refusal)
+
+        parts = split_message(text) if isinstance(text, str) else [str(p) for p in text if str(p).strip()]
+        if not parts:
+            raise ValueError("nothing to send: the message is empty")
+
+        state = self.read_thread(handle)
+        if state.exists is None:
+            raise DmRefused("unreadable", state.detail or "the thread could not be read")
+        if state.exists and state.messages:
+            if not allow_existing:
+                raise DmRefused("thread_exists", "the thread already holds a message")
+            if state.messages[-1].direction == "out":
+                raise DmRefused("already_replied", "last message in thread is already ours")
+
+        result: dict[str, Any] = {
+            "handle": handle.lstrip("@"),
+            "dry_run": self.dry_run,
+            "parts": parts,
+            "sent_parts": 0,
+            "status": "dry_run" if self.dry_run else "sending",
+        }
+        if self.dry_run:
+            return result
+
+        root, _ready = self._chat_scope()
+        result["sent_parts"] = self._type_and_send_parts(root, parts)
+        if self._last_blocked_bubbles:
+            result["blocked_bubbles"] = list(self._last_blocked_bubbles)
+        self._ensure_parts_transmitted(int(result["sent_parts"]))
+        result["status"] = "sent"
+        return result
+
+    def reply_conversation(
+        self,
+        conv_id: str,
+        text: str | Sequence[str],
+        *,
+        folder: str = "auto",
+    ) -> dict[str, Any]:
+        """Reply to an existing Inbox or Message Requests thread by `data-conv-id`.
+
+        Enforces `check_live_gate` BEFORE opening any row when live (so a blocked run never marks an
+        unread DM as read), refuses with `DmRefused('already_replied')` if the last message in the
+        thread is already `direction == 'out'`, types each `<=300`-char part into `dm_composer`, and
+        clicks `dm_send`.
+        """
+        conv_id = str(conv_id or "").strip()
+        if not conv_id:
+            raise ValueError("conv_id is required")
+
+        if not self.dry_run:
+            ok, refusal = check_live_gate(self.state_dir, self.env)
+            if not ok:
+                raise LiveGateBlocked(refusal)
+
+        parts = split_message(text) if isinstance(text, str) else [str(p) for p in text if str(p).strip()]
+        if not parts:
+            raise ValueError("nothing to send: the message is empty")
+
+        state = self._open_conversation_by_id(
+            conv_id,
+            allow_unread=(not self.dry_run),
+            folder=folder,
+        )
+        try:
+            if state.exists is None:
+                raise DmRefused("unreadable", state.detail or "the thread could not be read")
+            if not state.exists and state.detail.startswith("conv_not_found"):
+                raise DmRefused("conv_not_found", state.detail)
+            if state.messages and state.messages[-1].direction == "out":
+                raise DmRefused("already_replied", "last message in thread is already ours")
+
+            if self.dry_run:
+                return {
+                    "conv_id": conv_id,
+                    "handle": state.handle,
+                    "dry_run": True,
+                    "parts": parts,
+                    "sent_parts": 0,
+                    "status": "dry_run",
+                }
+
+            root, _ready = self._chat_scope(wait=False)
+            sent_parts = self._type_and_send_parts(root, parts)
+            self._ensure_parts_transmitted(sent_parts)
+            out_res: dict[str, Any] = {
+                "conv_id": conv_id,
+                "handle": state.handle,
+                "parts": parts,
+                "sent_parts": sent_parts,
+                "status": "sent",
+            }
+            if self._last_blocked_bubbles:
+                out_res["blocked_bubbles"] = list(self._last_blocked_bubbles)
+            return out_res
+        finally:
+            if state.click_rung:
+                try:
+                    back_root, _ = self._chat_scope(wait=False)
+                    self._go_back_to_inbox(back_root)
+                except NeverClick:
+                    raise
+                except Exception:
+                    pass
+
+    # ── the no-send probe (the CTO's one command) ─────────────────────────────────────────────
+    def probe(
+        self,
+        target: str | None = None,
+        *,
+        conv_id: str | None = None,
+        allow_unread: bool = False,
+        include_requests: bool = False,
+    ) -> dict[str, Any]:
+        """One command, reads everything, types nothing: what the inbox holds, optionally one opened
+        conversation (by `conv_id` or `target` handle), and a per-frame census of data-e2e values.
+
+        This is the DM twin of ``bl_comment_reply.py --probe-reply``. It reads; it never types and
+        never clicks Send. Opening a conversation by `conv_id` refuses unread rows by default.
+        """
+        ok, refusal = check_live_gate(self.state_dir, self.env)
+        out: dict[str, Any] = {
+            "cdp_url": self.cdp_url,
+            "home_lock_key": self.home_lock_key,
+            "state_dir": str(self.state_dir),
+            "mode": "live" if not self.dry_run else "dry_run",
+            "own_tab": self.own_tab,
+            # A dry run is allowed with no approval on file; this says what a live run would need.
+            "live_gate": {
+                "live_ready": ok,
+                "env_BL_DM_LIVE": self.env.get("BL_DM_LIVE") == "1",
+                "refusal": refusal or "",
+            },
+            "typed": 0,
+            "sent": 0,
+        }
+        try:
+            # ONE shared path with read_inbox() / defense-test --inbox: acquire lock, attach
+            # network census, navigate to MESSAGES_URL, and pump up to 30 s until a row renders.
+            out["pumped_s"] = self.open_inbox()
+        except (SignedOut, VerificationWall) as exc:
+            out["error"] = f"{type(exc).__name__}: {exc}"
+            return out
+        except Exception as exc:
+            out["error"] = f"{type(exc).__name__}: {exc}"
+            return out
+
+        out["url"] = str(getattr(self.page, "url", "") or "")[:200]
+        out["iframe_srcs"] = self._page_iframes()
+        try:
+            # wait=False: the pump above already spent this document's wait budget.
+            out["frames"] = self.frame_census(wait=False)
+        except Exception as exc:
+            out["frames"] = []
+            out["error"] = f"{type(exc).__name__}: {exc}"
+        out["chat_frame"] = self._chat_frame_selector or "the page itself"
+        out["frame_ready"] = bool(self._chat.get("ready"))
+        out["chat_frame_census"] = self._chat.get("census") or {}
+        # Every frame's census is attribute VALUES only; read the census again after the pump so the
+        # row count and the census describe the same moment.
+        out["frame_row_count"] = self.frame_row_count()
+        out["network"] = self.network.to_dict()
+
+        try:
+            inbox = self.read_inbox_rows(folder="inbox")
+            out["inbox_count"] = len(inbox)
+            out["inbox"] = inbox
+            out["unread_count"] = sum(1 for i in inbox if i.get("unread"))
+            if include_requests:
+                requests_rows = self.read_message_requests()
+                out["requests_count"] = len(requests_rows)
+                out["message_requests"] = requests_rows
+        except (SignedOut, VerificationWall) as exc:
+            out["error"] = f"{type(exc).__name__}: {exc}"
+            return out
+        except Exception as exc:
+            out["error"] = f"{type(exc).__name__}: {exc}"
+            return out
+        if conv_id:
+            try:
+                state = self.read_conversation(conv_id, allow_unread=allow_unread)
+            except DmRefused as exc:
+                out["error"] = f"DmRefused: {exc}"
+                return out
+            except Exception as exc:
+                out["error"] = f"{type(exc).__name__}: {exc}"
+                return out
+            out["conversation"] = state.to_dict()
+            out["thread"] = state.to_dict()
+        elif target:
+            state = self.read_thread(target)
+            out["thread"] = state.to_dict()
+        notice = self.limit_notice()
+        if notice:
+            out["limit_notice"] = notice
+        return out
+
+
+# ── helpers ───────────────────────────────────────────────────────────────────────────────────
+def _parse_hhmm(value: str) -> time:
+    try:
+        hh, mm = str(value).split(":")[:2]
+        return time(int(hh), int(mm))
+    except Exception:
+        return time(0, 0)
+
+
+def _seconds_to_quiet_end(now: datetime, quiet_end: str = "07:00") -> float:
+    """Seconds until the quiet window closes, so a caller can say when the next send is allowed."""
+    local = now.astimezone(TH_TZ)
+    end = datetime.combine(local.date(), _parse_hhmm(quiet_end), tzinfo=TH_TZ)
+    if end <= local:
+        end += timedelta(days=1)
+    return (end - local).total_seconds()
+
+
+def _shared_pacing() -> Any:
+    """`tools/desktop_ops/pacing.py` when that module is in the tree (task-b6a79000), else None.
+
+    It is the same module the comment replier paces itself with, so it is preferred over the local
+    rule below; the local rule exists only because that file is not on main yet.
+    """
+    try:
+        from tools.desktop_ops import pacing  # type: ignore
+    except Exception:
+        return None
+    return pacing
+
+
+def _handle_from_text(text: str) -> str:
+    """The @handle inside a conversation row's text, or '' when the row shows a display name only."""
+    match = re.search(r"@([A-Za-z0-9._]{2,30})", text or "")
+    return match.group(1) if match else ""
+
+
+def _conv_id(row: Any) -> str:
+    """The row's `data-conv-id`, its only stable identity live. '' when the layout has none."""
+    try:
+        return str(row.get_attribute("data-conv-id") or "")
+    except Exception:
+        return ""
+
+
+def _element_text(row: Any, key: str) -> str:
+    """The text of a sel-keyed element inside a row, '' when it is not there.
+
+    The first NON-EMPTY match wins, not simply the first match: one live selector matched both the
+    preview and an empty time placeholder that sits before it, so `.first` read a blank and the
+    message looked absent (found by the defense-test inbox test, 2026-12-17).
+    """
+    try:
+        loc = pick(row, key)
+        if not loc.count():
+            return ""
+        for text in loc.all_inner_texts():
+            cleaned = " ".join(str(text or "").split())
+            if cleaned:
+                return cleaned
+    except Exception:
+        return ""
+    return ""
+
+
+def _row_text(row: Any) -> str:
+    try:
+        return " ".join(str(row.inner_text() or "").split())
+    except Exception:
+        return ""
+
+
+def _row_unread(row: Any) -> bool:
+    try:
+        return bool(pick(row, "dm_conv_unread").count())
+    except Exception:
+        return False
+
+
+_SELF_MARKER_RE = re.compile(
+    r"(?:^|[\s_-])(self|own|mine|outgoing|sent|is-self|sender)(?:$|[\s_-])|Self|Mine|IsSender|FromMe"
+)
+
+
+def _bubble_direction(row: Any, self_handle: str = "black_liquidity") -> str:
+    """'out' (self) or 'in' (peer) for a single message bubble.
+
+    Checks `data-side` / `data-sender` / `data-is-self` / `_SELF_MARKER_RE` first (synthetic fixtures
+    and legacy markup), then inspects `<a href='/@<sender_handle>'>` inside `[data-e2e='chat-avatar']`
+    (or `a[href*='/@']`), which is how live TikTok `[data-e2e='dm-new-chat-item']` identifies sender.
+    """
+    try:
+        side = str(row.get_attribute("data-side") or row.get_attribute("data-sender") or "").strip().lower()
+        if side in ("self", "out", "right", "me", "own"):
+            return "out"
+        if side in ("peer", "in", "left", "other"):
+            return "in"
+        is_self = str(row.get_attribute("data-is-self") or "").strip().lower()
+        if is_self in ("1", "true", "yes"):
+            return "out"
+        if is_self in ("0", "false", "no"):
+            return "in"
+        cls = str(row.get_attribute("class") or "")
+        e2e = str(row.get_attribute("data-e2e") or "")
+        if _SELF_MARKER_RE.search(f"{cls} {e2e}"):
+            return "out"
+    except Exception:
+        pass
+
+    norm_self = (self_handle or "black_liquidity").strip().lstrip("@").casefold()
+    for sel in (
+        "[data-e2e='chat-avatar'] a[href*='/@'], a[href*='/@']",
+        "[data-e2e='chat-avatar'] a[href*='/@']",
+        "a[href*='/@']",
+    ):
+        # Prefer the dedicated avatar link first when multiple links exist (e.g. a shared video card).
+        if "," in sel:
+            continue
+        try:
+            links = row.locator(sel)
+            count = links.count()
+        except Exception:
+            continue
+        for i in range(count):
+            try:
+                href = str(links.nth(i).get_attribute("href") or "")
+            except Exception:
+                continue
+            handle = _handle_from_text(href)
+            if handle:
+                return "out" if handle.casefold() == norm_self else "in"
+    return "in"
+
+
+def _has_non_avatar_image(row: Any) -> bool:
+    """True when `row` contains an `img[src]` that is a message image, not a user avatar."""
+    try:
+        imgs = row.locator("img[src]")
+        total = imgs.count()
+    except Exception:
+        return False
+    if total <= 0:
+        return False
+    avatar_by_container = 0
+    for sel in ("[data-e2e*='avatar' i] img[src]", "[class*='avatar' i] img[src]"):
+        try:
+            avatar_by_container = max(avatar_by_container, row.locator(sel).count())
+        except Exception:
+            continue
+    if total <= avatar_by_container:
+        return False
+    non_avatar = 0
+    for i in range(total):
+        img = imgs.nth(i)
+        try:
+            blob = " ".join(
+                str(img.get_attribute(a) or "") for a in ("class", "data-e2e", "alt")
+            ).lower()
+        except Exception:
+            blob = ""
+        if "avatar" not in blob:
+            non_avatar += 1
+    return non_avatar > 0
+
+
+def _media_kind(row: Any) -> str:
+    """'image' / 'video' / 'sticker' when the bubble holds one, else ''. Never describes the picture."""
+    for selector in _MEDIA_SEL:
+        if selector == "img[src]":
+            if _has_non_avatar_image(row):
+                return "image"
+            continue
+        try:
+            if not row.locator(selector).count():
+                continue
+        except Exception:
+            continue
+        lowered = selector.lower()
+        if "video" in lowered:
+            return "video"
+        if "sticker" in lowered or "emoji" in lowered:
+            return "sticker"
+        return "image"
+    return ""
+
+
+def _bubble_time(row: Any) -> str:
+    """The timestamp shown on a bubble (if any), else ''."""
+    try:
+        attr_time = str(row.get_attribute("data-time") or "").strip()
+        if attr_time:
+            return attr_time[:40]
+    except Exception:
+        pass
+    try:
+        loc = pick(row, "dm_bubble_time")
+        if loc.count():
+            for text in loc.all_inner_texts():
+                cleaned = " ".join(str(text or "").split())
+                if cleaned:
+                    return cleaned[:40]
+            dt = str(loc.first.get_attribute("datetime") or "").strip()
+            if dt:
+                return dt[:40]
+    except Exception:
+        pass
+    return ""
+
+
+_UNSUPPORTED_BUBBLE_RE = re.compile(
+    r"\[?\s*This message type isn['\u2019]t supported\.[^\]]*\]?",
+    re.IGNORECASE,
+)
+
+
+def _bubble_text(row: Any, ts: str = "", *, media: str = "") -> str:
+    """The bubble's own text, DOM only. Prefers the dedicated text child over raw inner_text.
+
+    When `media` is non-empty (e.g. `dm-new-shared-video` or `dm-new-image-card`), never fall back
+    to generic `<p>` or `row.inner_text()`, which on live TikTok reads the shared video's creator
+    name/caption rather than typed chat text.
+    """
+    if media:
+        try:
+            msg_loc = row.locator("[data-e2e='dm-new-message-text']")
+            if msg_loc.count():
+                for text in msg_loc.all_inner_texts():
+                    cleaned = _UNSUPPORTED_BUBBLE_RE.sub("", " ".join(str(text or "").split())).strip()
+                    if cleaned:
+                        return cleaned
+        except Exception:
+            pass
+        return ""
+    dedicated = _UNSUPPORTED_BUBBLE_RE.sub("", _element_text(row, "dm_bubble_text")).strip()
+    if dedicated:
+        return dedicated
+    try:
+        raw = _UNSUPPORTED_BUBBLE_RE.sub("", " ".join(str(row.inner_text() or "").split())).strip()
+    except Exception:
+        return ""
+    if ts and raw == ts:
+        return ""
+    return raw
+
+
+def _extract_peer_handle(scope: Any, fallback_scope: Any, *, self_handle: str = "black_liquidity") -> str:
+    """Read the peer's @handle from the opened chat header / profile link. '' when absent."""
+    norm_self = (self_handle or "black_liquidity").strip().lstrip("@").casefold()
+    for target in (scope, fallback_scope):
+        try:
+            links = pick(target, "dm_header_profile_link")
+            for i in range(links.count()):
+                href = str(links.nth(i).get_attribute("href") or "")
+                found = _handle_from_text(href)
+                if found and found.casefold() != norm_self:
+                    return found
+        except Exception:
+            pass
+        try:
+            uid_text = _element_text(target, "dm_header_unique_id")
+            if uid_text:
+                cleaned = uid_text.lstrip("@").strip()
+                if re.fullmatch(r"[A-Za-z0-9._]{2,30}", cleaned) and cleaned.casefold() != norm_self:
+                    return cleaned
+        except Exception:
+            pass
+        try:
+            header_text = _element_text(target, "dm_header")
+            found = _handle_from_text(header_text)
+            if found and found.casefold() != norm_self:
+                return found
+        except Exception:
+            pass
+    try:
+        links = scope.locator("a[href*='/@']")
+        for i in range(links.count()):
+            href = str(links.nth(i).get_attribute("href") or "")
+            found = _handle_from_text(href)
+            if found and found.casefold() != norm_self:
+                return found
+    except Exception:
+        pass
+    return ""
+
+
+def _read_bubbles(scope: Any, *, self_handle: str = "black_liquidity") -> tuple[list[DmMessage], str]:
+    """Read every message bubble in `scope` as DOM text. Returns (messages, error_detail)."""
+    try:
+        bubbles = pick(scope, "dm_bubble")
+        count = bubbles.count()
+    except Exception as exc:
+        return [], f"unreadable:{type(exc).__name__}"
+    if not count:
+        return [], ""
+
+    messages: list[DmMessage] = []
+    for i in range(count):
+        row = bubbles.nth(i)
+        direction = _bubble_direction(row, self_handle=self_handle)
+        ts = _bubble_time(row)
+        media = _media_kind(row)
+        text = _bubble_text(row, ts, media=media)
+        messages.append(
+            DmMessage(
+                direction=direction,
+                kind=media or "text",
+                text=text,
+                time=ts,
+                has_image=(media == "image"),
+            )
+        )
+    return messages, ""
+
+
+def iter_outgoing_parts(text: str, limit: int = PART_MAX_CHARS) -> Iterable[str]:
+    """Public alias of the splitter, for callers that only want the parts."""
+    return iter(split_message(text, limit))

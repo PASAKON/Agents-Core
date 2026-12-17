@@ -11,6 +11,7 @@ improved_by:
   - {role: project_head, date: "2026-12-13", what: "Fal.ai Run Card spend gate, AGY EP66/EP65/EP64 reference priority, M11 #content hook, and editor-handoff.md"}
   - {role: project_head, date: "2026-12-13", what: "Pointer to CMO_Procedure_BlackLiquidity_Cut §5a.3 Module M12 & tools/bl_evidence_v5.py (CEO EP69 V5 approval)"}
   - {role: project_head, date: "2026-12-18", what: "Pinned Tutorial 01–03 as canonical Customer-Care App Tutorial Reference Set + added Lane B zero-lipsync 2-card App Tutorial workflow (CEO 2026-12-18 '3 คลิปนี้คุณภาพมากๆ ฉันชอบสุดๆ เป็นตัวอย่างให้กับคลิปต่อๆ ไปที่สอนการใช้งานได้ด้วยนะ')"}
+  - {role: cmo, date: "2026-12-18", what: "Step 16 & Step 17: Smart Queue 16:00 TH primary anchor, 4-button Final Video Review Card, 03:00 HEADER_DATE grace & $0 auto re-render (--stamped-date / --edit-kit-dir), and automatic YT/FB API publish + TikTok Draft delivery (CEO Q-20261217-2055-46fa, Q-20261217-2137-16e7)"}
 ---
 
 # BLACK LIQUIDITY episode — end to end
@@ -64,7 +65,7 @@ CEO: "จริงๆ 1 เนื้อหาสามารถแยกลง 2
    **Why hard:** money. A fired API call cannot be taken back, and a truncated `prompts` call still bills
    (EP59, $0.167 sunk).
 2. Compliance on what the episode says belongs to `CMO_Standard_BlackLiquidity_Script` (§Compliance). Every
-   step that changes a spoken word or an on-screen claim goes back through it.
+   step that changes a spoken word or an on-screen claim goes back through it. Official `@black_liquidity` XM & Exness affiliate links and `CodeXM` (`898DY`) live in `CXO_Knowledge_ChannelPartnerLinks`.
 3. Drive: read `CXO_Rules_GDrive_Filing` before the first Drive action of the session. md5 is the proof of
    an upload.
 4. Media never goes in git: scripts, beats and reports go in the repo, renders and clips go on Drive.
@@ -215,27 +216,25 @@ Gate: `validate_nonlinear_plan` passes (>=5 distinct Zone-2 modules, 0 back-to-b
 pass on the final, and the report names every change from `beats.json`.
 
 ### Step 16 · CEO review [node: review]
-Do: raise one `/run` Question Card (`role="project_head" --project "BlackLiquidity" --lane "cmo"`) bound to the live
-session (`project_head-bl-autoqueue` on AGY Mac) carrying the final cut, standalone cover link, checker result, and
-5-hashtag description (`#BLACKLIQUIDITY` first, verified with `scripts/check-post-text.sh`) — either directly via
-`tools/ask_run.py ask` or through `CMO_Procedure_MoonieXPoster_Queue` (`tools/mooniex_poster.py submit`). A revision
-note sets `NEEDS_REVISION` and wakes the session to return to `compose` or `editor`, never to an earlier paid stage
-unless the CEO asks.
-Gate: the CEO's approval tap on `/run` (`Q-...`), quoted in `STATUS.md`.
+Do (**3-mode publish schedule pick**): ensure the render's top-right date stamp (`#bug` / `id="header-date" data-role="header-date"` and literal `HEADER_DATE = "DD MMM YY"` in `Edit Kit`) is parameterized so it can be re-rendered at `$0` if the publish date shifts (if the CEO pre-noted a target day number in Step 2's script approval comment, stamp that target date upfront). Raise **one** `/run` Final Video Review Card (`role="project_head" --project "BlackLiquidity" --lane "cmo"`, Card #3 of the 3-card episode flow — zero extra cards) via `CMO_Procedure_MoonieXPoster_Queue` (`tools/mooniex_poster.py submit --stamped-date YYYY-MM-DD --edit-kit-dir <path>`) carrying the final cut, standalone cover link, checker result, and 4-hashtag TikTok description (`#BLACKLIQUIDITY` first + 3 search tags reserving Slot `#5` for the CEO, verified with `scripts/check-post-text.sh`) with **4 options** (`CEO Q-20261217-2137-16e7`):
+1. `อนุมัติ · ทันที (โพสต์ภายในวันนี้ AI จัดสล็อตไวที่สุดให้)`
+2. `อนุมัติ · ตามคิว (เอาไปต่อท้ายสุด เวลาหลัก 16:00 น.)`
+3. `อนุมัติ · ระบุวันที่เอง (พิมพ์เฉพาะตัวเลขวันในช่องคอมเมนต์)` *(Smart numeric parser `1..31`: `>= today` = this month, `< today` = next month, missing `31` = rolls to day `1` of next month; if `>31`, mixed text+digits, missing number, or `5/5` full -> never guess, raise a short confirmation `Q-...` card!)*
+4. `ขอแก้ไขเนื้อหา / ตัดใหม่` *(sets `NEEDS_REVISION` and wakes the session with text + up to 5 comment images to return to `compose` or `editor`, never to an earlier paid stage unless the CEO asks).*
+Gate: the CEO's approval tap + confirmed target publish date & slot on `/run` (`Q-...`), quoted in `STATUS.md`.
 
-### Step 17 · Publish, `Edit Kit/` archive, and 3-host cleanup [node: publish]
-Do: upon the CEO's approval tap in Step 16, deliver the approved master **without raising a second review card**:
-if approved via `bl-flow-daemon` (`CMO_Procedure_MoonieXPoster_Queue`), it pushes automatically; if approved on a
-direct `ask_run.py` review card (like EP65–EP68), run `tools/tiktok_post.py refresh --account black_liquidity` (if
-needed) then `tools/tiktok_post.py post --account black_liquidity --draft ...` (`SEND_TO_USER_INBOX`) and send the
-standalone Cover + pure 5-hashtag copy-ready Description as **one single Telegram bubble** (`send_media_to_ceo`).
-Immediately upon `SEND_TO_USER_INBOX` (or client review link delivery), run `python3 tools/episode_kit.py archive --drive-episode <folder_id> ...` (`CEO Q-20261213-1754-0163`, `CXO_Rules_GDrive_Filing` §TikTok & Client Episodes):
+### Step 17 · Publish [node: publish]
+Do (**Smart-queue multi-platform publish: `16:00 น.` anchor · `Max 5/day` · `03:00 น.` date-stamp sync · `Edit Kit/` archive · 3-host cleanup**): upon the CEO's approval tap in Step 16, execute `CMO_Procedure_MoonieXPoster_Queue` Step 4 **without raising a post-upload card** (`CEO Q-20261217-2055-46fa` & `Q-20261217-2137-16e7`):
+- **Top-Right Date-Stamp Check (`03:00 น.` Grace Rule):** if publishing urgently between `00:00–03:00 น.`, the previous night's top-right date stamp may remain; if `>= 03:01 น.` or scheduled onto any date where `HEADER_DATE != target_publish_date`, automatically update `HEADER_DATE` in `Edit Kit` and **re-render the visual layer at `$0`** before uploading!
+- **YouTube (`@blackliquidityth`, `UCOAepnUB9kmEj75ofIrbgjg`) & Facebook Page (`facebook.com/blackliquidity`):** schedule/publish via API at the assigned slot (`16:00 น.` primary anchor, or dynamically spaced `3–4.5h` apart across `1..5` daily clips — never exceeding **5 clips/day** and never canceling already-scheduled clips; `containsSyntheticMedia=True`, custom cover, zero links/codes in descriptions, purposeful moderate tags). *(Exception: TikTok Shop Basket clips and private Customer-Care Tutorials pass `--tiktok-only`.)*
+- **TikTok (`@black_liquidity`):** deliver to **TikTok Draft** (`SEND_TO_USER_INBOX`) + single-bubble Telegram Cover & pure 4-hashtag Description (`send_media_to_ceo`, zero queue text in caption) + **`MoonieX Poster` Gmail & `/run` queue row** showing the exact recommended manual TikTok post time.
+Immediately upon multi-platform delivery/scheduling (or client review link delivery), run `python3 tools/episode_kit.py archive --drive-episode <folder_id> ...` (`CEO Q-20261213-1754-0163`, `CXO_Rules_GDrive_Filing` §TikTok & Client Episodes):
 1. Archive `Audio/` (master + `cues-approved.json` + `voice-takes.tar.gz`), `AI Drafts/` (paid lipsyncs), **`Edit Kit/`** (portable `render.py`, `graphics.cjs`, `compose.html`, `styles.css`, `EDIT-HANDOFF.md` with zero OS-hardcoded Chrome/Puppeteer paths, `Pure-Art.jpg` + `cover.html`, `plates.tar.gz` + `plates.manifest.json` folding `real/` captures & `highlights.json`, `SHARED_ASSETS.json`, and `BUILD.md`), and `Finals/` (clean `Final.mp4`, `Cover.jpg`, `description.txt`).
 2. Verify 100% per-file `md5Checksum` read-back by Drive `file_id`, then immediately delete local working directories on **Mac (`Work/BL-EP<N>`)**, **Contabo (`Work/` — never stage renders in `/tmp/`)**, and **Winbox (`ep<N>-render/`)**. Use `python3 tools/episode_kit.py pull` if a later revision is requested.
 `[SUPERSEDED 2026-11-29, CEO Q-20261122-1706-dd92 & Q-20261128-1943-d2ca]` "no tool in the repo posts to TikTok…
 The post is made by hand with the cart link" — `tools/tiktok_post.py` / `tools/mooniex_poster.py` now deliver every
 approved episode to TikTok Drafts + single-bubble Telegram.
-Gate: `publish_id` (`v_inbox_file~v2....`) recorded, single-bubble Telegram cover+caption delivered, `Edit Kit/` + `Finals/` MD5-verified on Drive, and local workdirs cleaned across Mac/Contabo/Winbox.
+Gate: TikTok `publish_id` (`v_inbox_file~v2....`), YouTube `video_id`, and Facebook post/video ID recorded, single-bubble Telegram cover+caption delivered, `Edit Kit/` + `Finals/` MD5-verified on Drive, and local workdirs cleaned across Mac/Contabo/Winbox.
 
 ## STATUS.md template
 
@@ -263,3 +262,5 @@ spent: $<cash> API · <turns> turns
 - 2026-12-06 [MISSING] §Step 8 scenes — on Contabo `--stages=scenes` skips every scene ("BROLL_CATALOG_DIR not set") unless run with `BROLL_CATALOG_DIR=/opt/MoonieXHQ/Agents/Core/prototypes/bl-broll-catalog`; with it, 40/40 catalogue clones at $0. Dry-run first · evidence: row dcd748c7 · status: pending
 - 2026-12-06 [MISSING] §Step 17 — after the CEO already approved on a review card, `mooniex_poster.py submit` would raise a second card; the route used: `tiktok_post.py refresh --account black_liquidity` (token had expired, 401) then `post --draft`, and Telegram cover+caption via SomPong because org MCP send_media_to_ceo has no bot token on Contabo · evidence: Q-20261206-1544-7e1b, v_inbox_file~v2.7716233800925186054 · status: pending
 - 2026-12-18 [MISSING] §Editorial references, §Lane B — CEO selected `Tutorial 01` (`1nRAxsieWAINNhoQ_GiJCYlgOvof_-f5_`), `Tutorial 02` (`1RKEPPZ92VagIWDpoaCDXOo9XLv69-OJz`), and `Tutorial 03` (`1vAmgcs7baOdWBORCVHeItpEbwBGWN4lr`) as the canonical gold-standard reference set for all future BL Customer-Care App Tutorials (*"3 คลิปนี้ คุณภาพมากๆ แล้วนะ ฉันชอบสุดๆไปเลย เป็นตัวอย่างให้กับ คลิปต่อๆ ไปที่สอนการใช้งานได้ด้วยนะ"*) and codified Lane B's zero-lipsync 2-card workflow (`~$0.06` single-call `Charon` TTS + pre-script `1fps` raw recording probe + `callout_boxes_qc.jpg` & `censor_audit.jpg` Director Eye-QC) · evidence: CEO 2026-12-18 01:34 TH, Q-20261217-1533-2ce2, Q-20261217-1727-0361, Q-20261217-1755-583f → §Customer-Care App Tutorial Reference Set, §Lane B · status: promoted
+- 2026-12-18 [MISSING] §Step 17 — upgraded Step 17 so every newly approved organic BL episode delivers to TikTok Draft as usual AND publishes immediately via API to YouTube (`@blackliquidityth`) + Facebook Page (`facebook.com/blackliquidity`), while historical backlog drips at `2–3` clips/day (`tools/bl_multi_drip.py`) backfilling missing `Finals/` from watermark-free TikTok Studio downloads · evidence: CEO Q-20261217-2055-46fa → §Step 17 · status: promoted
+- 2026-12-18 [MISSING] §Step 16, §Step 17 — added 3-mode schedule selection on Card #3 (`ทันที` / `ตามคิวต่อท้าย 16:00` / `ระบุเลขวัน 1-31` with next-month & 30-day-month rollover + ask-again confirmation on ambiguous input), dynamic anti-spam spacing (`16:00` primary anchor, `Max 5 clips/day`), and `03:00 น.` top-right date-stamp grace rule with `$0` `HEADER_DATE` auto re-render (`--stamped-date YYYY-MM-DD --edit-kit-dir <path>`) · evidence: CEO Q-20261217-2137-16e7 → §Step 16, §Step 17 · status: promoted

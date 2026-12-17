@@ -93,9 +93,11 @@ def _api_call(method: str, endpoint: str, payload: dict | None = None) -> dict:
 def _validate_description_hashtags(account: str, desc: str) -> None:
     tags = re.findall(r"#[A-Za-z0-9_\u0E00-\u0E7F]+", desc)
     if len(tags) == 0:
-        raise ValueError("Description must contain 1..5 hashtags (starting with the channel brand hashtag).")
-    if len(tags) > 5:
-        raise ValueError(f"TikTok truncates beyond 5 hashtags! Found {len(tags)}: {tags}")
+        raise ValueError("Description must contain 1..4 hashtags (starting with the channel brand hashtag; Slot #5 reserved for CEO).")
+    if len(tags) > 4:
+        raise ValueError(
+            f"TikTok AI description allows max 4 hashtags (Slot #5 is reserved for CEO manual tag per CMO_Rules_TikTok_Hashtags)! Found {len(tags)}: {tags}"
+        )
     brand_map = {
         "black_liquidity": "#blackliquidity",
         "mypasakon": "#mypasakon",
@@ -108,22 +110,18 @@ def _validate_description_hashtags(account: str, desc: str) -> None:
 def parse_poster_card_outcome(rec: dict[str, Any] | None, ended: bool) -> tuple[bool, str]:
     """Return `(is_revision, revision_note)` for a completed MoonieX Poster Review Card (`Q-...`).
 
-    On Run Inbox (`/api/run/questions`):
-      - Option 1 ("ยืนยัน — ส่งขึ้น TikTok Draft...") has 0-based `choice == 0` -> NOT a revision.
-      - Option 2 ("แก้ไข / ทำใหม่") has 0-based `choice == 1` -> IS a revision.
-      - Typing a comment and tapping Send without clicking Option 1 sets `choice = None` -> IS a revision!
-      - Cancelled / expired cards (`status != 'answered'`) -> NOT a revision.
+    Supports both the 4-button Smart Queue card (Q-20261217-2137-16e7: choice 0=urgent, 1=queue,
+    2=custom_day, 3=revision) and legacy 2-button cards (choice 0=approve, 1='แก้ไข / ทำใหม่').
     """
-    if not ended or not isinstance(rec, dict):
-        return False, ""
-    if str(rec.get("status") or "").lower() != "answered":
-        return False, ""
-    ans_obj = rec.get("answer") if isinstance(rec.get("answer"), dict) else {}
-    choice = ans_obj.get("choice") if "choice" in ans_obj else rec.get("answer_choice")
-    note = str(ans_obj.get("text") or rec.get("answer_text") or rec.get("note") or "").strip()
-    if choice == 0 and not ans_obj.get("redo"):
-        return False, ""
-    return True, note or "(สั่งแก้ไข/ทำใหม่ โดยไม่ได้ระบุข้อความเพิ่มเติม)"
+    core_root = Path(__file__).resolve().parent.parent
+    if str(core_root) not in sys.path:
+        sys.path.insert(0, str(core_root))
+    from tools.poster_smart_queue import parse_review_card_decision
+
+    decision = parse_review_card_decision(rec, ended)
+    if decision.action == "revision":
+        return True, decision.note
+    return False, ""
 
 
 def _was_woken_recently(box_name: str, within_s: float = 25.0) -> bool:
@@ -234,12 +232,17 @@ def cmd_submit(args: argparse.Namespace) -> int:
     if str(core_root) not in sys.path:
         sys.path.insert(0, str(core_root))
     from tools import agy_card_run  # type: ignore
+    from tools.poster_smart_queue import parse_stamped_date
 
     wake_host = agy_card_run.detect_host()
     wake_target = args.wake_target or agy_card_run.detect_conversation_id() or ""
     project = args.project or re.sub(r"[^A-Za-z0-9]+", "", args.channel)
     existing_sess = agy_card_run.find_session_by_conversation(wake_target) if wake_target else None
     wake_box = str((existing_sess or {}).get("box") or "")
+
+    parsed_stamp = parse_stamped_date(getattr(args, "stamped_date", None), args.date)
+    stamped_iso = parsed_stamp.isoformat() if parsed_stamp else ""
+    is_evergreen = not bool(getattr(args, "breaking_news", False))
 
     res = _api_call(
         "POST",
@@ -259,6 +262,12 @@ def cmd_submit(args: argparse.Namespace) -> int:
             "cover_file": remote_cov,
             "tiktok_caption": caption,
             "description": desc,
+            "tiktok_only": bool(getattr(args, "tiktok_only", False)),
+            "stamped_date": stamped_iso,
+            "rerender_cmd": str(getattr(args, "rerender_cmd", "") or "").strip(),
+            "edit_kit_dir": str(getattr(args, "edit_kit_dir", "") or "").strip(),
+            "is_evergreen": is_evergreen,
+            "historical_backlog": bool(getattr(args, "historical_backlog", False)),
         },
     )
 
@@ -298,6 +307,68 @@ def cmd_submit(args: argparse.Namespace) -> int:
         except Exception as exc:
             print(f"[mooniex_poster] warning: local backup watcher setup error: {exc}", file=sys.stderr)
 
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_update_media(args: argparse.Namespace) -> int:
+    """Swap re-rendered video+cover for an already-approved episode (`HEADER_DATE` sync) without raising a new Review Card."""
+    core_root = Path(__file__).resolve().parent.parent
+    if str(core_root) not in sys.path:
+        sys.path.insert(0, str(core_root))
+    from tools.poster_smart_queue import format_header_date_en, format_short_date_en, parse_stamped_date
+
+    account = args.account.strip().lower()
+    ep_clean = re.sub(r"[^A-Za-z0-9]+", "", args.ep.strip()).upper()
+    vsrc = Path(args.video).expanduser().resolve()
+    csrc = Path(args.cover).expanduser().resolve()
+    if not vsrc.is_file():
+        raise FileNotFoundError(f"Video not found: {vsrc}")
+    if not csrc.is_file():
+        raise FileNotFoundError(f"Cover not found: {csrc}")
+
+    parsed_stamp = parse_stamped_date(args.stamped_date, None)
+    if not parsed_stamp:
+        raise ValueError(f"--stamped-date must be YYYY-MM-DD (or 'DD MON YYYY'), got {args.stamped_date!r}")
+
+    remote_vid = f"{account}_{ep_clean}.mp4"
+    remote_cov = f"{account}_{ep_clean}_cover.jpg"
+
+    with tempfile.TemporaryDirectory() as td:
+        staged_v = Path(td) / remote_vid
+        if vsrc.stat().st_size > 44_000_000:
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-y", "-i", str(vsrc),
+                    "-c:v", "libx264", "-crf", "21", "-maxrate", "2400k", "-bufsize", "4800k",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                    str(staged_v),
+                ],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        else:
+            staged_v = vsrc
+
+        if _is_on_contabo():
+            subprocess.run(["cp", "-f", str(staged_v), f"{REMOTE_QUEUE_DIR}/{remote_vid}"], check=True)
+            subprocess.run(["cp", "-f", str(csrc), f"{REMOTE_QUEUE_DIR}/{remote_cov}"], check=True)
+        else:
+            _stream_file_to_contabo(staged_v, f"{REMOTE_QUEUE_DIR}/{remote_vid}")
+            _stream_file_to_contabo(csrc, f"{REMOTE_QUEUE_DIR}/{remote_cov}")
+
+    res = _api_call(
+        "POST",
+        "update-media",
+        {
+            "account": account,
+            "ep": ep_clean,
+            "stamped_date": parsed_stamp.isoformat(),
+            "date_label": format_header_date_en(parsed_stamp),
+            "short_date": format_short_date_en(parsed_stamp),
+            "video_file": remote_vid,
+            "cover_file": remote_cov,
+        },
+    )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
 
@@ -358,11 +429,49 @@ def main() -> int:
     p_sub.add_argument("--title", required=True, help="Episode title shown in MoonieX Poster Gmail subject")
     p_sub.add_argument("--video", required=True, help="Path to master MP4 video")
     p_sub.add_argument("--cover", required=True, help="Path to cover JPG image")
-    p_sub.add_argument("--description", default=None, help="Pure copy-ready description (max 5 #tags)")
+    p_sub.add_argument("--description", default=None, help="Pure copy-ready description (max 4 AI #tags; Slot #5 reserved for CEO)")
     p_sub.add_argument("--description-file", default=None, help="UTF-8 file with pure copy-ready description")
     p_sub.add_argument("--tiktok-caption", default=None)
     p_sub.add_argument("--wake-target", default=None)
+    p_sub.add_argument(
+        "--tiktok-only",
+        action="store_true",
+        help="Deliver to TikTok Draft only and skip automatic YouTube/Facebook API cross-publish upon approval (e.g. TikTok Shop basket or private tutorials)",
+    )
+    p_sub.add_argument(
+        "--stamped-date",
+        default=None,
+        help="Top-right HEADER_DATE stamped on the video (YYYY-MM-DD; defaults to parsing --date)",
+    )
+    p_sub.add_argument(
+        "--rerender-cmd",
+        default=None,
+        help="Optional $0 zsh command hook to re-render visual overlay if publish date moves past 03:00 grace window",
+    )
+    p_sub.add_argument(
+        "--edit-kit-dir",
+        default=None,
+        help="Optional local Edit Kit directory containing HEADER_DATE source files for automatic $0 patching",
+    )
+    p_sub.add_argument(
+        "--breaking-news",
+        action="store_true",
+        help="Mark episode as time-sensitive breaking news (urgent overflow bumps evergreen clips first)",
+    )
+    p_sub.add_argument(
+        "--historical-backlog",
+        action="store_true",
+        help="Exempt historical archive clip from HEADER_DATE re-render sync",
+    )
     p_sub.set_defaults(func=cmd_submit)
+
+    p_um = sub.add_parser("update-media", help="Swap re-rendered HEADER_DATE video+cover for an approved queued episode")
+    p_um.add_argument("--account", required=True)
+    p_um.add_argument("--ep", required=True)
+    p_um.add_argument("--stamped-date", required=True, help="Updated HEADER_DATE (YYYY-MM-DD)")
+    p_um.add_argument("--video", required=True)
+    p_um.add_argument("--cover", required=True)
+    p_um.set_defaults(func=cmd_update_media)
 
     p_wc = sub.add_parser("watch-card", help="Internal detached revision backup watcher")
     p_wc.add_argument("--card-id", required=True)

@@ -96,6 +96,7 @@ spend (`ALL_Rules_Approvals`).
 | film, content, covers, posters, posts, comments | CMO |
 | KPIs, A/B results, funnels, view counts | CGO |
 | money, budgets, credits, invoices | CFO |
+| XM & Exness Partner campaigns, `CodeXM` / `link_code` auto-rebate bindings, per-channel link registry (`COO_Procedure_PartnerCampaigns`, `CXO_Knowledge_ChannelPartnerLinks`; CEO 2026-12-17) | COO (you create & bind, hand links/codes to CMO & bots, and keep the registry for CGO) |
 
 1. Write a **self-contained brief**: the goal, constraints, where the files / chat are, what "done" looks like,
    and "report back to coo". The receiver has none of your context.

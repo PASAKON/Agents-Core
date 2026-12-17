@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-93 org skills by kind — Rules 12 · Knowledge 19 · Workflow 7 · Procedure 21 · Standard 16 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
+96 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 22 · Standard 17 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -23,7 +23,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CARE_Rules_MoonieX` | COO | care, coo, cto | the one skill (rules + procedure) for anyone who answers @mooniex ("MoonieX Officials", @587kfqpt) customers on LINE OA: น้องมูน… |
 | `CFO_Rules_Finance` | CFO | cfo | The org's finance authority — budget, runway, burn, subscriptions, /admin/finance, and the webapp_cfo_* tables. |
 | `CMO_Rules_JadeTally_Production` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Binding Jade Tally (@JadeTally) rules: back up every shot to Drive with MD5 + clear local disk, EP01 prologue [3B] & EP02+ recap [4B]… |
-| `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 5-hashtag rule for every TikTok clip, script, and client brief: max 5 #tags, Slot #1 is always our channel/brand tag… |
+| `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 4-hashtag AI cap on TikTok (reserving Slot #5 for CEO manual tag; Slot #1 always #ChannelBrand, Slots #2-#4 viral search-matched… |
 | `CTO_Rules_Bedrock_References` | CTO | cto, worker | Every link, picture, video, pack or data file handed over as a reference for Minecraft Bedrock work is recorded with its URL and our… |
 | `CXO_Rules_GDrive_Filing` | COO | cxo | Filing rules for the CEO's Google Drive — read before ANY Drive action (create/upload/move/rename/delete, rclone, the gdrive-bridge, the… |
 
@@ -48,6 +48,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CTO_Knowledge_Haiku` | CTO | cxo | What Claude Haiku 5.5 is in the org (a learning lane on the Claude subscription, CEO 14 Oct), what its one trial measured, how it is used… |
 | `CTO_Knowledge_Jules` | CTO | cto, cxo | How the org uses Jules — what to give it (a task menu, so the 300/day quota is used), the 8-line brief that measured 7 clean passes vs 3… |
 | `CTO_Knowledge_Winbox_DesktopGUI` | CTO | cto, browser_operator | Driving a real desktop app (LINE, Resolve, Chrome) on the winbox Windows machine from a C-level or operator session: how to reach session… |
+| `CXO_Knowledge_ChannelPartnerLinks` | COO | all | Per-channel XM and Exness affiliate links, CodeXM codes and platform link-delivery rules for MYPASAKON, BLACKLIQUIDITY and MoonieX LINE. |
 | `CXO_Knowledge_GDrive_FolderMap` | COO | cxo, worker | The CEO's Google Drive folder tree and the ID table every Drive action resolves against (IDs are the truth, names are labels). |
 | `CXO_Knowledge_LINE_Messaging` | COO | cxo, cto, browser_operator | Sending a LINE message or file to a real person from the CEO's own LINE account on winbox — why there is no API path, which file types… |
 
@@ -83,6 +84,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Procedure_ReelEditor_TH` | CMO | cmo, worker | Turn a talking-head clip (a single person to camera, usually shot on a phone) into a finished vertical 9:16 Thai-subtitled… |
 | `CMO_Procedure_TikTok_CTAMotion` | CMO | cmo, cto, developer, video_editor | Add pixel-locked 1080x1920 TikTok CTA animations (Follow +, Comment + live keyword typing, Save bookmark, Share arrow) with SVG ring draw… |
 | `CMO_Procedure_ViralClip` | CMO | cxo, worker | Make one short clip aimed at going viral, on any channel (BLACK LIQUIDITY, MYPASAKON, others): pick the topic, write the script on the… |
+| `COO_Procedure_PartnerCampaigns` | COO | coo, cxo | Create and bind per-channel XM and Exness partner campaigns, affiliate links, CodeXM codes and auto-rebate groups under the Mooniex… |
 | `COO_Procedure_ToolValueWeekly` | COO | coo, cto | Relay the Monday "are our tools worth it" report (tools/tool_value.py) to the CEO unchanged, have a doubted number checked, and turn each… |
 | `CTO_Procedure_Bedrock_SkyScene` | CTO | cto | Make one Minecraft Bedrock sky scene match its concept image in the running game, scored against a 90 target. |
 | `CTO_Procedure_KeyFetch` | CTO | cxo, browser_operator, developer | A worker creates a new API key and pipes it straight into Infisical; the CEO only logs in via the relay; no model ever sees the value. |
@@ -107,6 +109,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Standard_Story_ThaiMoralDrama` | CMO | cmo, cto, script_writer | Story format for the ILAG page "ละครสั้นคุณธรรม": Thai moral short films (ฟ้ามีตา), one complete story per EP: beat structure, who the… |
 | `CMO_Standard_TheOldTelling_Script` | CMO | cmo, cto, script_writer | The road map for writing the script of a The Old Telling episode (the mythology and folklore series on the ILAG Studio YouTube channel) in… |
 | `CMO_Standard_ViralFormula` | CMO | cxo, worker | The org's versioned viral-clip formula (V1.0, V1.1 … V2.0), shared by BLACK LIQUIDITY, MYPASAKON and every other short-video channel, each… |
+| `COO_Standard_LunarChatClosing` | COO | all | Close 1-on-1 rebate chats on TikTok DM and LINE via the LuNar 3-5 turn friend-first flow, minimal 1-line steps, tutorial video clips, and… |
 | `CTO_Standard_Bedrock_WorkLayout` | CTO | cto | How to lay out Minecraft Bedrock add-on work for workers: split, brief, runner, evidence, review. |
 | `CTO_Standard_SomPongChannelGateway` | CTO | cxo, developer, devops_engineer | Connect any external chat platform to SomPong via the Omni-Channel Gateway API with Adaptive Buffer (60s/180s) and all-format file support. |
 

@@ -1,0 +1,21 @@
+# BLACK LIQUIDITY (@black_liquidity) TikTok DM LuNar defense + 24h/47h followup (CEO 2026-12-18).
+# Staggered at :00/:30 (opposite comment timer at :15/:45) + shared home_lock (home:contabo:9282).
+# Anti-ban caps: dm_per_hour=3, dm_per_day=12, min_gap_s=90, quiet hours 00:00-07:00 TH.
+[Unit]
+Description=BLACK LIQUIDITY TikTok DM LuNar defense & 24h/47h followup (07:00-23:30 Asia/Bangkok)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=ORG_SESSION_ID=systemd-bl-dm
+Environment=BL_DM_LIVE=1
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash -c "/opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run Agents-Core prod --as contabo -- /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm defense --inbox --engine lunar --limit 5 --live --state-dir /opt/MoonieXHQ/Work/bl-dm/state; rc1=$$?; if [ $$rc1 -ne 0 ] && [ $$rc1 -ne 2 ] && [ $$rc1 -ne 6 ]; then exit $$rc1; fi; exec /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run Agents-Core prod --as contabo -- /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_dm followup --limit 10 --live --state-dir /opt/MoonieXHQ/Work/bl-dm/state"
+SuccessExitStatus=2 6
+TimeoutStartSec=20min

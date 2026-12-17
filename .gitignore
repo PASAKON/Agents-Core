@@ -58,6 +58,7 @@ state/locks/*.project
 # scripts/hook-inbox.py. Letters are in-flight runtime state, never content.
 state/inbox/
 state/card-fallback/
+state/card-attachments/
 state/backups/
 state/skill-curator-backups/
 # Decision ledger (lib/decision_ledger.py, tools/decide.py) — append-only
@@ -222,3 +223,6 @@ state/ph-brain/
 state/takeover/
 # credit_balance.py ledgers (CEO deposits, spend): private, never in this public repo
 state/credits/
+
+# BL comment reply state DB (task-7900916b): never committed
+state/bl-comment-reply/

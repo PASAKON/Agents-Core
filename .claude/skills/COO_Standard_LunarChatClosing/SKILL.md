@@ -1,0 +1,103 @@
+---
+name: COO_Standard_LunarChatClosing
+kind: standard
+description: 'STANDARD — Close 1-on-1 rebate chats on TikTok DM and LINE via the LuNar 3-5 turn friend-first flow, minimal 1-line steps, tutorial video clips, and a standalone copyable code bubble. Trigger on /COO_Standard_LunarChatClosing, "LuNar", "ปิดการขายแชท", "ส่งขั้นตอนให้ลูกค้า", "Bubble Code แยก". Not CARE_Rules_MoonieX back-pay.'
+owner: COO
+audience: [all]
+created_by: agent
+author: {role: coo, date: "2026-12-18"}
+improved_by:
+  - {role: coo, date: "2026-12-18", what: "CEO ruling 2026-12-18 01:55 TH: 24h + 48h max-2 follow-up cadence with hard stop after 2 unanswered follow-ups and instant suppression/reset when customer replies; plus non-mutual-follower Web DM https:// block note"}
+  - {role: coo, date: "2026-12-18", what: "CEO ruling 2026-12-18 02:49 TH: expand & reply to nested sub-comments ONLY when matching campaign keywords or near-typos (e.g. คืนสเปรต/คืนสเปด); never interfere in general user-to-user sub-comment discussions"}
+aka: []
+---
+
+# MoonieX LuNar 1-on-1 Chat Closing Standard (3–5 Turn Friend-First + Minimal + Video + Standalone Code Bubble)
+
+Defines what a high-converting, human 1-on-1 rebate/partner DM conversation looks like across MoonieX TikTok channels (`@black_liquidity`, `@mypasakon`) and LINE inboxes, based on the CEO's rulings on 2026-12-18 (`00:24–01:18 TH`).
+
+Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboarding for XM or Exness rebates. Do **not** use it for `@mooniex` back-pay calculations or missing-rebate investigations (those belong to `CARE_Rules_MoonieX`), and do **not** use it for public comments or group broadcasts (`CMO_Standard_GobAndG_LineVoice`, `ALL_Rules_HumanVoice`).
+
+## The spec
+
+0. **Phase 0 — Public Comment & Sub-Comment Entry Gate (CEO 2026-12-18 `02:49 TH`)**
+   - **Top-level comments:** Answer keyword leads with a short natural Inbox invite (`"ทักมาได้เลยนะครับ"` / `"ทัก inbox มาได้เลยครับ"`) and general comments in human channel voice (`ALL_Rules_HumanVoice` Rule 7: zero links, codes, broker names, or `%` in public comments).
+   - **Sub-comments (nested replies under another user's comment):** Expand sub-threads (`reply_count > 0`) and reply **ONLY** when the sub-comment matches a **campaign keyword or near-miss typo** (fuzzy edit-distance match, e.g. `คืนสเปรด`, `คืนสเปรต`, `คืนสเปด`, `คืนเสปรด`, `รีเบต`, `รีเบท`, `เช็กเหรียญ`), replying directly to that sub-commenter (`Channel ▸ User`).
+   - **HARD — Never reply to general user-to-user conversations inside sub-comments (`ส่วนการพูดคุยทั่วไปของ User เราจะไม่ยุ่ง`).** Skip non-keyword sub-comments with zero LLM calls and zero public replies.
+     **Why hard:** community naturalness & cost — jumping into viewer-to-viewer debates inside sub-threads feels intrusive/bot-like and wastes model credits.
+
+1. **Phase 1 — Be a Friend First: 3–5 Short Q&A Turns Before Any Step or Code (Even Across Multiple Days)**
+   - Never dump instructions, partner codes, or links on Turn 1 when qualification facts are missing.
+   - Ask **one short, natural question per turn** and wait for the trader's reply (even if each turn takes hours or days):
+     - **Turn 1 (Broker):** `"สวัสดีครับ ตอนนี้เทรดใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ"` *(skip if the trader already named `XM` or `Exness`)*
+     - **Turn 2 (Rebate History):** `"เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ"` *(skip if already stated)*
+     - **Turn 3 (Warm Reassurance + Existing Account Check):** `"ได้ครับ เดี๋ยวผมช่วยดูให้ครับ ตอนนี้มีบัญชี XM อยู่แล้ว หรือยังไม่มีบัญชีครับ"` *(or `Exness`)*
+     - **Turn 3B (Exness Existing Account Route Choice):** `"ของ Exness ทำรับรีเบตได้ 2 แบบครับ สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"`
+   - If a trader volunteers all three facts in their opening message (e.g. `"มีพอร์ต XM อยู่แล้ว ไม่เคยได้รีเบตเลย ขอวิธีทำครับ"`), proceed straight to Phase 2 without re-asking what they already answered.
+
+2. **Phase 2 — Minimal Action Delivery: Tutorial Video + 1-Line Minimal Text + 100% Standalone Copyable Code Bubble**
+   - Once qualification is complete, never send a multi-paragraph wall of text. Split the delivery into **separate sequential bubbles** (`1 line = 1 bubble`; never rely on `Shift+Enter` inside TikTok Web DraftJS, which submits line 1 early and drops line 2):
+     - **Bubble 1 — Pinned/Favorited Tutorial Video Clip:** Share the matching step-by-step tutorial clip from the channel's own Favorited/Pinned posts (matched by cover/topic via Creator Studio `/tiktokstudio/content`, e.g. `@black_liquidity` XM existing-account guide `https://www.tiktok.com/@black_liquidity/video/7720336115638652181`, or XM MyWallet-to-MT5 transfer guide `https://www.tiktok.com/@black_liquidity/video/7720301193716616468`).
+     - **Bubble 2 — Minimal 1-Line Instruction:** One ultra-short sentence telling the trader to follow the clip, paste the code below, and send back their `MT5` number for verification:
+       `"ทำตามคลิปนี้ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"`
+     - **Bubble 3 — 100% Standalone Copyable Partner Code Bubble (`XM` flows):** Send **ONLY** the raw partner code (`898DY` on `@black_liquidity`, `QPHQ7` on `@mypasakon`) with **zero surrounding words, punctuation, or spaces** so the trader can long-press Copy on mobile and paste directly into XM's `"รหัสพันธมิตร"` field.
+
+3. **Phase 3 — Post-Setup Verification & Payout Guide**
+   - When the trader sends back their 6–10 digit `MT5` / `MT4` ID, acknowledge warmly (`"ได้รับเลขบัญชี MT5 <id> แล้วครับ เดี๋ยวแอดมินตรวจสอบการผูกพาร์ทเนอร์แล้วแจ้งผลกลับในแชทนี้ครับ"`) and queue partner verification.
+   - When asked how/when XM rebate arrives or transfers into `MT5`, pair the 1-line explanation with the MyWallet transfer clip (`https://www.tiktok.com/@black_liquidity/video/7720301193716616468` on `@black_liquidity`).
+
+4. **Phase 4 — 24h & 48h Auto Follow-Up (Max 2 Attempts, Instant Reset on Customer Reply — CEO 2026-12-18 `01:55 TH`)**
+   - When an active lead conversation (`Phase 1` qualifying or `Phase 2` awaiting `MT5` ID) ends on an outbound message from us and the trader goes silent:
+     - **Follow-Up #1 (`+24 h`, `followup_count: 0 -> 1`):** Send **1 short, friendly 1-line check-in** matching the current stage (e.g. `"สะดวกเทรดโบรกไหน หรือมีพอร์ตอยู่แล้วแจ้งผมทิ้งไว้ได้เลยนะครับ เดี๋ยวช่วยเช็กสิทธิ์ให้ครับ"` or `"ลองทำตามขั้นตอนติดตรงไหนไหมครับ เปิดพอร์ตเสร็จส่งเลข MT5 ทิ้งไว้ให้ผมเช็กได้เลยนะครับ"`).
+     - **Follow-Up #2 (`+48 h` target — fire at `+47 h` on TikTok DM so it lands before TikTok's 48-hour reply window closes, `followup_count: 1 -> 2`):** Send **1 polite final 1-line check-in** (`"ถ้าช่วงนี้ยังไม่สะดวกไม่เป็นไรเลยนะครับ ไว้พร้อมเมื่อไหร่ทักมาแจ้งเลข MT5 ให้ผมเช็กได้ตลอดครับ"`).
+     - **Hard Stop at 2 (`followup_count >= 2`):** **HARD — Never send a 3rd follow-up if the trader still has not replied (`ครบ 2 ครั้งเขาไม่ตอบ ไม่ต้องทักซ้ำ`).**
+       **Why hard:** anti-spam & account safety — pestering silent leads beyond 2 follow-ups triggers user blocks/reports and wastes DM quota.
+     - **Instant Suppression & Reset on Reply:** **HARD — Re-read the live thread right before every follow-up; if the trader has sent ANY reply (`direction == 'in'`), do NOT trigger the follow-up and immediately reset `followup_count = 0`.**
+       **Why hard:** customer trust — firing a canned `"ยังสนใจอยู่ไหมครับ"` follow-up after the customer already answered breaks human trust immediately.
+
+5. **Platform, Quota & Brand-Isolation Rules**
+   - **HARD — Zero Follow (`0 Follow`) when messaging or sharing tutorial videos on TikTok (CEO 2026-12-18).** Never follow customers to unlock DM features; discover clip IDs via authenticated `/tiktokstudio/content` and send within the active customer-initiated DM thread. *(Measured fact on TikTok Web DM `?scene=business`: typing a `https://...` URL into DraftJS for a non-mutual follower leaves the Send button disabled and keeps the URL inside the editor — always clear the composer on failed send so later text bubbles do not concatenate onto an unsent URL, and reference the pinned clip title on profile whenever native post-share is unavailable.)*
+     **Why hard:** irreversible account footprint & rate-limit safety — mass-following customers ruins the channel's curated `Following` count and triggers TikTok follow/spam blocks.
+   - **HARD — Respect TikTok DM's pre-reply 3-message / 48-hour quota.** Before a customer replies (or after 48 hours of silence), TikTok allows at most 3 outbound bubbles; keep Phase 1 to **1 single bubble** so quota is never exhausted before the customer answers.
+     **Why hard:** platform hard cap — burning all 3 bubbles locks the thread permanently until the user replies.
+   - **HARD — Strict brand & persona isolation per channel (`CXO_Knowledge_ChannelPartnerLinks`, CEO 2026-12-18 `00:43 TH`).**
+     - `@black_liquidity` speaks strictly as the mysterious insider admin of Black Liquidity (`ผม` / `แอดมิน`), uses `CodeXM = 898DY`, and **never** mentions Golf Pasakon, `MYPASAKON`, or `@mooniex`.
+     - `@mypasakon` uses `CodeXM = QPHQ7` and routes community/support into `MoonieX` (`@mooniex` / `MoonieX VIP`).
+     **Why hard:** irreversible brand & attribution boundary — cross-mentioning exposes the anonymous channel persona and permanently misroutes IB campaign attribution.
+   - **HARD — Never state rebate percentages (`%`) or send raw external broker affiliate URLs (`pipaffiliates.com`, `exnessonelink.com`) inside TikTok DM (`CXO_Knowledge_ChannelPartnerLinks` §3).** Use the channel's Bio Link (`mooniex.com/c/...`) + plain `CodeXM` + internal TikTok tutorial video clip.
+     **Why hard:** compliance & anti-ban — TikTok flags external Forex redirect links in DMs, and quoting `%` breaks org compliance rules.
+
+## The check
+
+Run a 60-second read-through check before shipping any DM prompt, template, or live batch:
+1. If running the channel DM bot, verify its LuNar unit test suite passes cleanly.
+2. Does Phase 1 ask **at most 1 question in 1 bubble** when broker, rebate history, or existing-account status is unknown?
+3. In Phase 2 (XM), is the `CodeXM` (`898DY` or `QPHQ7`) in its **own standalone bubble with zero other characters**?
+4. Is the matching channel tutorial video included as Bubble 1 without following the user (`Following` count unchanged)?
+5. Zero `%`, zero raw `pipaffiliates.com` / `exnessonelink.com` links in TikTok DM, and zero `MoonieX` / Golf leakage on `@black_liquidity`.
+
+## Good vs bad
+
+**Bad (Turn-1 wall of text + embedded uncopyable code + no video):**
+> Bubble 1: `ไม่ต้องสมัครใหม่หรือใช้อีเมลใหม่ครับ แค่ล็อกอิน XM เดิม กดเปิดบัญชีจริงเพิ่ม เลือก MT5 Standard ช่องรหัสพันธมิตรกรอก 898DY เปิดเสร็จส่งเลข MT5 ID มาให้แอดมินตรวจครับ รีเบตจะเข้าบัญชีใหม่นี้ครับ`
+*(Fails: dense multi-clause bubble, no tutorial video, and the user cannot tap-copy `898DY` without copying the whole Thai paragraph.)*
+
+**Good (3–5 Turn Friend-First → Minimal 3-Bubble Closing on `@black_liquidity`):**
+- *Customer:* `สนใจรับเงินคืนสเปรดครับ`
+- *Admin (Turn 1):* `สวัสดีครับ ตอนนี้เทรดใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ`
+- *Customer:* `XM ครับ`
+- *Admin (Turn 2):* `เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ`
+- *Customer:* `ยังครับไม่เคยขอ`
+- *Admin (Turn 3):* `ได้ครับ เดี๋ยวผมช่วยดูให้ครับ ตอนนี้มีบัญชี XM อยู่แล้ว หรือยังไม่มีบัญชีครับ`
+- *Customer:* `มีอยู่แล้วครับ`
+- *Admin (Turn 4 — 3 separate bubbles):*
+  - **Bubble 1 (Tutorial Clip):** `https://www.tiktok.com/@black_liquidity/video/7720336115638652181`
+  - **Bubble 2 (Minimal Step):** `ทำตามคลิปนี้ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ`
+  - **Bubble 3 (Standalone Code):** `898DY`
+
+## Field notes
+
+- 2026-12-18 [WRONG] Live send on `@ai_home33` (`01:04 TH`) sent 2 dense text bubbles without the favorited tutorial video clip and embedded `898DY` inside a Thai sentence (plus TikTok DraftJS `Shift+Enter` submitted line 1 early and dropped line 2) · evidence: CEO screenshots `01:08–01:09 TH`, commits `335df560` & `833143c6` → Spec §1, §2, §5 · status: promoted
+- 2026-12-18 [WRONG] Typing a `https://www.tiktok.com/@black_liquidity/video/...` URL into TikTok Web DM DraftJS for a non-mutual follower (`@ai_home33`, `0 Follow`) left `dm-new-send-btn` inert and kept the URL in the editor so subsequent bubbles concatenated onto it · evidence: live run `task-2854` (`2026-12-18 01:44 TH`) → Spec §5 · status: promoted
+- 2026-12-18 [MISSING] Added 24h + 48h (`+47h` pre-window lock) max-2 follow-up cadence with hard stop at 2 and instant suppression + `followup_count = 0` reset whenever the customer replies · evidence: CEO ruling `2026-12-18 01:55 TH` → Spec §4 · status: promoted
+- 2026-12-18 [MISSING] Viewer typed typo keyword `คืนสเปรต` inside another commenter's sub-thread (`tanakilt` thread) and went unanswered for 2 days because only top-level comments were walked; added sub-comment keyword + fuzzy-typo replier while strictly ignoring general user-to-user sub-comments · evidence: CEO screenshot `2026-12-18 02:49 TH` → Spec §0 · status: promoted

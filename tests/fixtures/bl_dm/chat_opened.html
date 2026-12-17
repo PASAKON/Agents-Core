@@ -1,0 +1,66 @@
+<!doctype html>
+<!-- SYNTHETIC fixture: the Business Suite chat iframe AFTER clicking a read conversation row
+     (`data-conv-id="0:1:synth_conv_02:synth_self"`). Invented data only: no real handle, no real
+     message. Includes an avatar <img> inside a text bubble to verify avatars are NOT misclassified
+     as message images, plus a back control and composer/send controls that must never be touched. -->
+<html lang="th"><body>
+  <div data-e2e="dm-new-conversation-list" class="DivConversationList">
+    <div data-e2e="dm-new-conversation-item" data-conv-id="0:1:synth_conv_01:synth_self"
+         aria-selected="false" tabindex="0" class="DivItemWrapper">
+      <div class="DivItemInfo">
+        <div class="DivInfoTextWrapper">
+          <p data-e2e="dm-new-conversation-nickname" class="PInfoNickname">Synth User One</p>
+          <p class="SpanInfoExtract">สนใจรีเบตครับ</p>
+          <span class="SpanInfoTime">10:24</span>
+        </div>
+      </div>
+      <div data-e2e="dm-new-conversation-unread" class="SpanNewMessage">2</div>
+    </div>
+    <div data-e2e="dm-new-conversation-item" data-conv-id="0:1:synth_conv_02:synth_self"
+         aria-selected="true" tabindex="0" class="DivItemWrapper">
+      <div class="DivItemInfo">
+        <div class="DivInfoTextWrapper">
+          <p data-e2e="dm-new-conversation-nickname" class="PInfoNickname">Synth User Two</p>
+          <p class="SpanInfoExtract">ใช้ xm อยู่ครับ ขอวิธีเปิดบัญชีเพิ่มเติมหน่อย</p>
+          <span class="SpanInfoTime">09:02</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div data-e2e="dm-new-chatbox" class="DivChatBox">
+    <div data-e2e="dm-new-chatbox-header" class="DivChatHeader">
+      <button data-e2e="dm-new-chatbox-back" aria-label="Back">Back</button>
+      <a href="https://www.tiktok.com/@synth_peer_02" class="AChatProfileLink">
+        <span data-e2e="dm-new-chatbox-nickname" class="SpanHeaderNickname">Synth User Two</span>
+      </a>
+    </div>
+    <div data-e2e="dm-new-message-list" class="DivMessageList">
+      <div data-e2e="dm-new-message-item" class="DivMessageItem">
+        <div data-e2e="dm-new-message-avatar" class="DivAvatar">
+          <img src="https://example.invalid/synth_avatar_02.png" alt="">
+        </div>
+        <div class="DivMessageBody">
+          <p data-e2e="dm-new-message-text" class="PMessageText">สวัสดีครับ อยากถามเรื่องรีเบต</p>
+          <span data-e2e="dm-new-message-time" class="SpanMessageTime">09:00</span>
+        </div>
+      </div>
+      <div data-e2e="dm-new-message-item" class="DivMessageItem Self">
+        <div class="DivMessageBody">
+          <p data-e2e="dm-new-message-text" class="PMessageText">สวัสดีครับ ใช้โบรกไหนอยู่ครับ</p>
+          <span data-e2e="dm-new-message-time" class="SpanMessageTime">09:01</span>
+        </div>
+      </div>
+      <div data-e2e="dm-new-message-item" class="DivMessageItem">
+        <div data-e2e="dm-new-message-avatar" class="DivAvatar">
+          <img src="https://example.invalid/synth_avatar_02.png" alt="">
+        </div>
+        <div class="DivMessageBody">
+          <p data-e2e="dm-new-message-text" class="PMessageText">ใช้ xm อยู่ครับ ขอวิธีเปิดบัญชีเพิ่มเติมหน่อย</p>
+          <span data-e2e="dm-new-message-time" class="SpanMessageTime">09:02</span>
+        </div>
+      </div>
+    </div>
+    <div data-e2e="chat-input"><div contenteditable="true"></div></div>
+    <button data-e2e="chat-send" aria-label="Send">Send</button>
+  </div>
+</body></html>

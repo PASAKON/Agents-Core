@@ -1,0 +1,11 @@
+[Unit]
+Description=Run BLACK LIQUIDITY YouTube & Facebook Drip Queue 3x/day (12:00, 16:00, 20:00 Asia/Bangkok · 16:00 Primary Anchor)
+
+[Timer]
+OnCalendar=*-*-* 12,16,20:00:00 Asia/Bangkok
+RandomizedDelaySec=45
+Persistent=true
+Unit=org-bl-multi-drip.service
+
+[Install]
+WantedBy=timers.target

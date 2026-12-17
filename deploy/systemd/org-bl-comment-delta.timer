@@ -1,0 +1,11 @@
+[Unit]
+Description=Run BLACK LIQUIDITY TikTok comment delta sweep every 30m (07:15-23:45 Asia/Bangkok)
+
+[Timer]
+OnCalendar=*-*-* 07..23:15,45:00 Asia/Bangkok
+RandomizedDelaySec=90s
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
