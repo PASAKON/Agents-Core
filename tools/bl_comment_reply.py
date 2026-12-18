@@ -847,7 +847,7 @@ class Written:
 # crowd and that every combination passes public_text_problems.
 _OPEN = ("ยินดีครับ", "ได้เลยครับ", "ขอบคุณที่สนใจครับ", "ครับผม", "สนใจเรื่องนี้ใช่ไหมครับ", "สวัสดีครับ",
          "ขอบคุณที่ติดตามครับ", "รับทราบครับ", "ยินดีให้ข้อมูลครับ", "เรียบร้อยครับ", "ขอบคุณที่ทักมาครับ", "")
-_END = ("🙏", "😊", "", "", "", "")
+_END = ("",)
 _BODY_BY_INTENT: dict[str, tuple[str, ...]] = {
     "rebate": (
         "ทัก inbox มาแจ้งโบรกเกอร์ที่เทรดอยู่ได้เลยนะครับ",
@@ -1044,7 +1044,7 @@ GOB_G_COMMENT_SYSTEM_PROMPT = (
     "ห้ามใบ้สัญญาณ Buy หรือ Sell และห้ามตัดสินว่าแผนเทรดของใครผิดหรือถูก ให้เคารพมุมมองคนเทรดเสมอ\n"
     "5) กฎการใช้ 555 / 55 และ Emoji (สำคัญมาก): คอมเมนต์ส่วนใหญ่ประมาณ 70-80% ไม่ต้องใส่ 555 และไม่ต้องใส่ Emoji เลย "
     "อนุญาตให้ใส่ 555 หรือ 55 ได้เบาๆ เฉพาะคอมเมนต์ที่คนดูเล่นมุก แซวขำขัน หรือตลกจริงๆ เท่านั้น ห้ามใส่ในคำถามความรู้หรือเรื่องซีเรียส "
-    "และใช้อีโมจิได้สูงสุดไม่เกิน 1 ตัวเฉพาะจังหวะที่จำเป็นจริงๆ เช่น เชียร์หรือชม (🔥 👍 👏) หรือขำมุก (😂) ห้ามใช้อีโมจิบอทประกาศ (🚨 ✅ 👉 💰) เด็ดขาด "
+    "และใช้อีโมจิได้สูงสุดไม่เกิน 1 ตัวเฉพาะจังหวะที่จำเป็นจริงๆ เช่น เชียร์หรือชม (🔥 👍 👏) หรือขำมุก (😂) ห้ามใช้อีโมจิบอทประกาศ (🚨 ✅ 👉 💰 🙏) เด็ดขาด "
     "หากในรายการ avoid เพิ่งใช้ 555 หรือ Emoji ไปแล้ว ให้เลี่ยงในข้อนี้เพื่อไม่ให้ดูเป็นแพตเทิร์นซ้ำ\n"
     "6) กฎเหล็ก Compliance คอมเมนต์สาธารณะ TikTok (ต้องผ่านตัวกรอง 100%): ห้ามมีลิงก์ URL ห้ามเอ่ยชื่อโบรกเกอร์ใดๆ (เช่น XM Exness FBS) "
     "ห้ามพิมพ์ตัวเลขเงินหรือเปอร์เซ็นต์ และห้ามมีคำต้องห้ามต่อไปนี้เด็ดขาด: โอน เงิน ยอด บาท ดอลลาร์ USD THB รีเบต รีเบท rebate "
@@ -1360,22 +1360,41 @@ def propose(
     clip_title: str,
     rng: random.Random | None = None,
     extra_avoid: list[str] | None = None,
+    max_actionable: int | None = None,
 ) -> list[Proposal]:
     fallback = TemplateWriter(rng)
     live_texts = list(extra_avoid or []) + [r.text for d in decisions for r in d.comment.replies if r.is_ours]
-    out: list[Proposal] = []
+    out_by_idx: list[Proposal | None] = [None] * len(decisions)
     block = inbox_block_for(clip, blocks)
-    for d in decisions:
+    indices = list(range(len(decisions)))
+    if max_actionable is not None:
+        # In slot-capped live runs, answer 0-token keyword comments first so GeminiWriter only spends
+        # Google AI Credit on remaining general-comment slots that will actually be sent this run.
+        indices.sort(key=lambda i: 0 if decisions[i].category == "keyword" else 1)
+    actionable_made = 0
+    for idx in indices:
+        d = decisions[idx]
         if d.category == "skipped":
-            out.append(Proposal(d, note=d.reason))
+            out_by_idx[idx] = Proposal(d, note=d.reason)
+            continue
+        needs_model = not (
+            isinstance(writer, TemplateWriter)
+            or (isinstance(writer, HybridGobGWriter) and d.category == "keyword" and not is_argumentative(d.comment.text))
+        )
+        if max_actionable is not None and needs_model and actionable_made >= max_actionable:
+            # Defer model-backed proposals once remaining_slots are already filled (0 wasted Gemini calls),
+            # without turning category into 'skipped' (so run_live writes no skip row and watermark waits).
+            d.would_dm = False
+            out_by_idx[idx] = Proposal(d, reply="", note="deferred_slot_cap")
             continue
         w = make_reply(d, writer=writer, fallback=fallback, ledger=ledger, account=account, blocks=blocks,
                        clip_title=clip_title, live_texts=live_texts)
         if w.action != "reply" or not w.text:
             reason = "model_unsure" if w.action == "unsure" else "model_skip"
             dd = Decision(d.comment, "skipped", f"{reason}: {w.analysis}".strip(": "), unsure=(w.action != "skip"))
-            out.append(Proposal(dd, writer=w.writer, note=w.analysis, cost_usd=w.cost_usd))
+            out_by_idx[idx] = Proposal(dd, writer=w.writer, note=w.analysis, cost_usd=w.cost_usd)
             continue
+        actionable_made += 1
         live_texts.append(w.text)       # later proposals in this run must differ from this one too
         if d.comment.liked is True:
             like = "already_liked"
@@ -1400,8 +1419,8 @@ def propose(
                 d.would_dm, prop.dm_note = False, "dm_draft_rejected: " + "; ".join(probs)
             else:
                 prop.dm_parts = parts
-        out.append(prop)
-    return out
+        out_by_idx[idx] = prop
+    return [p for p in out_by_idx if p is not None]
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════
@@ -1695,6 +1714,7 @@ def run_live(
     initial_gap: float | None = None,
     run_readback: bool = True,
     recover: bool = True,
+    has_more_clips: bool = False,
 ) -> LiveResult:
     """Act on the proposals. Every guard runs before every action; one failed verification stops
     the whole run (a circuit breaker: never push on after a doubt). Caller holds the account lock.
@@ -1820,7 +1840,7 @@ def run_live(
     if limit_stop():
         return res
     acted = 0
-    for p in props:
+    for idx_p, p in enumerate(props):
         c = p.decision.comment
         if p.category == "skipped" or not p.reply:
             if p.category == "skipped":
@@ -1849,6 +1869,10 @@ def run_live(
         except NeverClick as exc:
             never_click_stop(exc)
             break
+        except SelectorsStale:
+            # Mid-batch 0-row reload on a single clip/comment must not abort the entire batch with exit 6;
+            # fall through to thread_unreadable (transient unsure, retried cleanly next run).
+            thread = None
         if thread is None or (not thread.replies_loaded and thread.reply_count > 0):
             ledger.record_skip(account, c.comment_id, "thread_unreadable", author=c.author, context=context,
                                status=STATUS_UNSURE)
@@ -1958,8 +1982,11 @@ def run_live(
             if not first_dm(p):
                 break
             acted += 1
-        prev_gap = pacing.inter_action_gap_sec(cfg, prev_gap_sec=prev_gap, rng=r)
-        sleep(prev_gap)
+        more_here = any(q.category != "skipped" and bool(q.reply) for q in props[idx_p + 1:])
+        at_cap = max_actions is not None and acted >= max_actions
+        if not at_cap and (more_here or has_more_clips):
+            prev_gap = pacing.inter_action_gap_sec(cfg, prev_gap_sec=prev_gap, rng=r)
+            sleep(prev_gap)
 
     # 6. THE SLOW READ-BACK (CTO live15). Every reply this run sent on TikTok's own word — and any earlier one
     # whose visibility was never confirmed — is looked for ONCE now, slowly, and the row is annotated with what
@@ -2010,6 +2037,7 @@ def run_live_clips(
     max_actions: int | None = None,
     dm_enabled: bool = False,
     on_clip: Callable[[int, str], None] | None = None,
+    after_clip: Callable[[int, str, LiveResult], None] | None = None,
 ) -> LiveResult:
     """Run live reply/like/DM across multiple clips in order, sharing one `--limit` (`max_actions`),
     one inter-action gap sequence, one account ledger (caps + comment-id keys), and one final
@@ -2023,17 +2051,24 @@ def run_live_clips(
             break
         if on_clip is not None:
             on_clip(idx, clip_ctx)
+        more_clips = any(
+            any(q.category != "skipped" and bool(q.reply) for q in rem_props)
+            for _, rem_props in clip_runs[idx + 1:]
+        )
         part = run_live(
             clip_props, driver, ledger, account=account, context=clip_ctx, cfg=cfg,
             state_dir=state_dir, sleep=sleep, now_fn=now_fn, rng=rng, idle_fn=idle_fn,
             running_fn=running_fn, max_actions=remaining, dm_enabled=dm_enabled,
             initial_gap=prev_gap, run_readback=False, recover=(idx == 0),
+            has_more_clips=more_clips,
         )
         _merge_live_result(agg, part)
         if part.last_gap is not None:
             prev_gap = part.last_gap
         if remaining is not None:
             remaining -= (part.replied + part.dm_sent)
+        if after_clip is not None:
+            after_clip(idx, clip_ctx, part)
         if part.stopped:
             agg.stopped = part.stopped
             break
@@ -2296,6 +2331,7 @@ REPLY_LIST_API_PREFIX = "/api/comment/list/reply"           # consumer reply-lis
 DEFAULT_MAX_PAGES = 12                                       # 20 comments a page
 DEFAULT_MAX_CLIPS = 10                                       # walk at most this many clips when no clip is named
 DEFAULT_MAX_AGE_DAYS = 14                                    # skip clips older than this when walking clips
+DEFAULT_LIVE_MAX_GAP_S = 165                                 # 75-165s inter-reply jitter so 4 replies finish <10m
 _ALL_CLIPS_OPTION_RE = re.compile(
     r"^\s*(?:all(?:\s+(?:videos?|posts?|clips?|comments?))?|ทั้งหมด|วิดีโอทั้งหมด|โพสต์ทั้งหมด)\s*$", re.I)
 _CLIP_OPTIONS_JS = """(els) => els.map(e => ({
@@ -3932,6 +3968,7 @@ class StudioClip:
     item_id: str = ""
     title: str = ""
     posted_at: datetime | None = None
+    comment_count: int | None = None
 
 
 _MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -4119,6 +4156,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     p.add_argument("--approved-intents", default="", help="live only: intents the CEO approved (comma list)")
     p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--max-replies-per-run", type=int, default=0,
+                   help="live only: send at most this many replies per run (e.g. 4 for :15/:45 delta runs; 0 = no cap)")
+    p.add_argument("--max-gap-sec", type=int, default=DEFAULT_LIVE_MAX_GAP_S,
+                   help=f"live only: upper bound in seconds on inter-reply sleep jitter (default {DEFAULT_LIVE_MAX_GAP_S})")
     p.add_argument("--no-quiet-hours", action="store_true", help="allow CEO-ordered live runs during 00:00-07:00 TH")
     p.add_argument("--per-hour", type=int, default=0, help="override hourly reply cap when >0")
     sweep = p.add_mutually_exclusive_group()
@@ -4265,6 +4306,69 @@ def main(argv: list[str] | None = None) -> int:
             )
             if live:
                 reopen_transient_unsure(ledger_pre, args.account)
+            remaining_slots: int | None = None
+            live_cfg = pacing.PaceConfig()
+            if live and not probe:
+                base_cfg = pacing.PaceConfig()
+                eff_per_hour = args.per_hour if getattr(args, "per_hour", 0) > 0 else base_cfg.per_hour
+                eff_per_day = (
+                    max(base_cfg.per_day, eff_per_hour * 2)
+                    if getattr(args, "per_hour", 0) > 0
+                    else base_cfg.per_day
+                )
+                eff_gap_min = 35 if getattr(args, "no_quiet_hours", False) else base_cfg.gap_min_s
+                if getattr(args, "no_quiet_hours", False):
+                    eff_gap_max = 75
+                else:
+                    raw_max_gap = int(getattr(args, "max_gap_sec", 0) or 0)
+                    eff_gap_max = max(
+                        eff_gap_min + 30,
+                        raw_max_gap if raw_max_gap > 0 else DEFAULT_LIVE_MAX_GAP_S,
+                    )
+                live_cfg = pacing.PaceConfig(
+                    per_hour=eff_per_hour,
+                    per_day=eff_per_day,
+                    gap_min_s=eff_gap_min,
+                    gap_max_s=eff_gap_max,
+                    quiet_start=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_start,
+                    quiet_end=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_end,
+                )
+                now_pre = ledger_pre._clock() if hasattr(ledger_pre, "_clock") else datetime.now(timezone.utc)
+                sent_60m = ledger_pre.count_since(args.account, "reply", now_pre - timedelta(hours=1))
+                sent_24h = ledger_pre.count_since(args.account, "reply", now_pre - timedelta(hours=24))
+                cap_candidates = [
+                    max(0, eff_per_hour - sent_60m),
+                    max(0, eff_per_day - sent_24h),
+                ]
+                for rc_val in (getattr(args, "max_replies_per_run", 0), getattr(args, "limit", 0)):
+                    if rc_val and rc_val > 0:
+                        cap_candidates.append(int(rc_val))
+                remaining_slots = min(cap_candidates)
+                if remaining_slots <= 0:
+                    print("live: hour_cap_full (0 slots), skipping browser & model")
+                    if args.json_out:
+                        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+                        args.json_out.write_text("[]\n", encoding="utf-8")
+                        side = args.json_out.with_name(args.json_out.stem + "-live.json")
+                        side.write_text(
+                            json.dumps(
+                                {
+                                    "replied": 0,
+                                    "liked": 0,
+                                    "unsure": 0,
+                                    "stopped": "reply_hour_cap",
+                                    "skipped": 0,
+                                    "dm_sent": 0,
+                                    "publish": [],
+                                    "readback": [],
+                                    "log": ["hour_cap_full (0 slots), skipped browser & model"],
+                                },
+                                ensure_ascii=False,
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+                    return EXIT_OK
             picker_clips: list[StudioClip] = []
             picker_groups: list[tuple[str, str, list[Comment]]] = []
             if args.from_json:
@@ -4294,7 +4398,19 @@ def main(argv: list[str] | None = None) -> int:
                     return c.item_comment_count > saved_watermarks[c.item_id]
 
                 if picker_clips:
-                    for idx, sc in enumerate(picker_clips):
+                    stale_zero_row_errors: list[SelectorsStale] = []
+                    empty_zero_comment_clips = 0
+                    scanned_candidates = 0
+                    approved_pre = frozenset(x.strip().lower() for x in args.approved_intents.split(",") if x.strip())
+                    for sc in picker_clips:
+                        if (
+                            getattr(args, "delta", False)
+                            and sc.item_id
+                            and sc.item_id in saved_watermarks
+                            and sc.comment_count is not None
+                            and sc.comment_count <= saved_watermarks[sc.item_id]
+                        ):
+                            continue
                         driver.open_comments(sc.title, sc.item_id)
                         want_clip = (lambda c, iid=sc.item_id, ttl=sc.title:
                                      bool(select_by_clip([c], item_ids=[iid] if iid else [],
@@ -4302,13 +4418,48 @@ def main(argv: list[str] | None = None) -> int:
                         try:
                             clip_cs = driver.list_comments(want=want_clip, max_pages=args.max_pages)
                         except SelectorsStale as exc:
-                            if idx > 0 and "0 comment rows" in str(exc):
+                            msg = str(exc)
+                            if "0 comment rows" in msg:
+                                if "(0 comments in the page's own responses)" in msg or sc.comment_count == 0:
+                                    empty_zero_comment_clips += 1
+                                    if (
+                                        sc.item_id
+                                        and (getattr(args, "backfill", False) or getattr(args, "delta", False))
+                                        and sc.item_id not in saved_watermarks
+                                        and hasattr(ledger_pre, "set_clip_watermark")
+                                    ):
+                                        ledger_pre.set_clip_watermark(args.account, sc.item_id, 0)
+                                    continue
+                                stale_zero_row_errors.append(exc)
                                 continue
                             raise
                         clip_cs = select_by_clip(clip_cs, item_ids=[sc.item_id] if sc.item_id else [],
                                                  clip_title="" if sc.item_id else sc.title)
                         if clip_cs:
                             picker_groups.append((sc.item_id, sc.title or clip_cs[0].item_desc, clip_cs))
+                            if live and remaining_slots is not None:
+                                g_clip_pre = match_clip(sc.title or clip_cs[0].item_desc, reg) or clip
+                                ctx_pre = sc.item_id or (
+                                    g_clip_pre.title if g_clip_pre else (sc.title or "unknown_clip")
+                                )
+                                scope_pre = intents_in_scope(reg, g_clip_pre, approved_pre, live=False)
+                                for c_pre in expand_keyword_subcomments(clip_cs, scope_pre):
+                                    d_pre = classify(
+                                        c_pre, reg=reg, clip=g_clip_pre, ledger=ledger_pre,
+                                        account=args.account, context=ctx_pre, approved=approved_pre, live=True,
+                                    )
+                                    if d_pre.category in ("keyword", "general"):
+                                        scanned_candidates += 1
+                                if scanned_candidates >= remaining_slots:
+                                    break
+                    if not picker_groups:
+                        if stale_zero_row_errors and empty_zero_comment_clips == 0:
+                            raise stale_zero_row_errors[0]
+                        if empty_zero_comment_clips > 0 and (
+                            getattr(args, "delta", False) or getattr(args, "backfill", False)
+                        ):
+                            print("delta: 0 clips with comments to process; 0 model tokens used.")
+                            return EXIT_OK
                     comments = [c for _, _, cs in picker_groups for c in cs]
                 else:
                     wanted = (lambda c: bool(select_by_clip([c], item_ids=args.item_id, clip_title=args.clip_title))
@@ -4409,6 +4560,55 @@ def main(argv: list[str] | None = None) -> int:
             pre_sent_by_clip: dict[str, set[str]] = {}
             expanded_by_clip: dict[str, list[Comment]] = {}
             run_proposed_texts: list[str] = []
+            watermarked_clips: set[str] = set()
+            can_watermark = (
+                live
+                and (getattr(args, "backfill", False) or getattr(args, "delta", False))
+                and hasattr(ledger, "set_clip_watermark")
+            )
+
+            def _try_stamp_clip_watermark(iid: str, c_props: list[Proposal]) -> bool:
+                if not can_watermark or not iid or iid in watermarked_clips or iid not in clip_counts_before:
+                    return False
+                candidates_for_clip = [pr for pr in c_props if pr.category != "skipped"]
+                unsettled = [
+                    pr
+                    for pr in candidates_for_clip
+                    if not pr.reply
+                    or not ledger.is_settled(args.account, pr.decision.comment.comment_id, "reply")
+                    or (
+                        (ledger.get(args.account, pr.decision.comment.comment_id, "reply") or {}).get("status")
+                        == STATUS_UNSURE
+                        and is_transient_unsure_reason(
+                            str(
+                                (ledger.get(args.account, pr.decision.comment.comment_id, "reply") or {}).get(
+                                    "reason", ""
+                                )
+                            )
+                        )
+                    )
+                ]
+                transient_unsure_props = [
+                    pr
+                    for pr in c_props
+                    if pr.decision.unsure and is_transient_unsure_reason(str(pr.decision.reason or ""))
+                ]
+                if unsettled or transient_unsure_props:
+                    return False
+                pre_ids = pre_sent_by_clip.get(iid, set())
+                newly_sent = sum(
+                    1
+                    for c in expanded_by_clip.get(iid, [])
+                    if c.comment_id not in pre_ids
+                    and (ledger.get(args.account, c.comment_id, "reply") or {}).get("status") == STATUS_SENT
+                )
+                new_wm = clip_counts_before[iid] + newly_sent
+                ledger.set_clip_watermark(args.account, iid, new_wm)
+                watermarked_clips.add(iid)
+                print(f"watermark: {iid} -> {new_wm} (base={clip_counts_before[iid]} + sent={newly_sent})")
+                return True
+
+            propose_budget: int | None = remaining_slots if live else None
             for item_id, desc, group in groups:
                 g_clip = match_clip(desc, reg) if desc else None
                 g_clip = g_clip or clip
@@ -4425,14 +4625,22 @@ def main(argv: list[str] | None = None) -> int:
                     }
                 decisions = [classify(c, reg=reg, clip=g_clip, ledger=ledger, account=args.account, context=context,
                                       approved=approved, live=live) for c in expanded_group]
-                g_props = propose(decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
-                                  clip=g_clip, clip_title=g_title, extra_avoid=run_proposed_texts)
+                g_props = propose(
+                    decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
+                    clip=g_clip, clip_title=g_title, extra_avoid=run_proposed_texts,
+                    max_actionable=propose_budget,
+                )
+                made_on_clip = sum(1 for pr in g_props if pr.category != "skipped" and bool(pr.reply))
+                if propose_budget is not None:
+                    propose_budget = max(0, propose_budget - made_on_clip)
                 run_proposed_texts.extend(pr.reply for pr in g_props if pr.reply)
                 # Answer keyword comments FIRST, then Gemini Gob & G Voice non-keyword comments (CEO 2026-12-17).
                 ordered_live_props = sorted(g_props, key=lambda pr: 0 if pr.category == "keyword" else 1)
                 props += g_props
                 tables.append((item_id, g_title, g_clip, g_props))
                 clip_runs.append((context, g_title, item_id, ordered_live_props))
+                if can_watermark and item_id and not [pr for pr in ordered_live_props if pr.category != "skipped"]:
+                    _try_stamp_clip_watermark(item_id, ordered_live_props)
             apply_dm_state(props, dm_probe_for(driver, live=live, live_dm=bool(args.live_dm),
                                                comments=comments, from_json=bool(args.from_json),
                                                no_dm_probe=bool(getattr(args, "no_dm_probe", False))),
@@ -4462,31 +4670,33 @@ def main(argv: list[str] | None = None) -> int:
                 args.dm_card_out.write_text(json.dumps(dm_card, ensure_ascii=False, indent=2), encoding="utf-8")
 
             if live:
-                max_act = args.limit or None
-                base_cfg = pacing.PaceConfig()
-                live_cfg = pacing.PaceConfig(
-                    per_hour=args.per_hour if getattr(args, "per_hour", 0) > 0 else base_cfg.per_hour,
-                    per_day=max(base_cfg.per_day, args.per_hour * 2) if getattr(args, "per_hour", 0) > 0 else base_cfg.per_day,
-                    gap_min_s=35 if getattr(args, "no_quiet_hours", False) else base_cfg.gap_min_s,
-                    gap_max_s=75 if getattr(args, "no_quiet_hours", False) else base_cfg.gap_max_s,
-                    quiet_start=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_start,
-                    quiet_end=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_end,
-                )
+                run_caps = [
+                    int(v)
+                    for v in (getattr(args, "limit", 0), getattr(args, "max_replies_per_run", 0))
+                    if v and v > 0
+                ]
+                max_act = min(run_caps) if run_caps else None
                 if len(clip_runs) == 1 and not picker_clips:
-                    ctx0, _, _, props0 = clip_runs[0]
+                    ctx0, _, iid0, props0 = clip_runs[0]
                     res = run_live(props0, driver, ledger, account=args.account, context=ctx0, cfg=live_cfg,
                                    state_dir=args.state_dir, dm_enabled=bool(args.live_dm), max_actions=max_act)
+                    _try_stamp_clip_watermark(iid0, props0)
                 else:
                     def _switch_clip(idx: int, _ctx: str) -> None:
                         if picker_clips and driver is not None:
                             _, title_i, iid_i, _ = clip_runs[idx]
                             driver.open_comments(title_i, iid_i)
 
+                    def _after_clip(idx: int, _ctx: str, _part: LiveResult) -> None:
+                        _, _, iid_i, props_i = clip_runs[idx]
+                        _try_stamp_clip_watermark(iid_i, props_i)
+
                     res = run_live_clips(
                         [(c_ctx, c_props) for c_ctx, _, _, c_props in clip_runs],
                         driver, ledger, account=args.account, cfg=live_cfg, state_dir=args.state_dir,
                         dm_enabled=bool(args.live_dm), max_actions=max_act,
                         on_clip=_switch_clip if picker_clips else None,
+                        after_clip=_after_clip if can_watermark else None,
                     )
                 print(f"live: replied {res.replied}, liked {res.liked}, DM'd {res.dm_sent}, skipped {res.skipped}, "
                       f"unsure {res.unsure}, stopped={res.stopped or 'no'}")
@@ -4506,46 +4716,9 @@ def main(argv: list[str] | None = None) -> int:
                 if res.limit_card and args.limit_card_out:
                     args.limit_card_out.write_text(json.dumps(res.limit_card, ensure_ascii=False, indent=2),
                                                    encoding="utf-8")
-                if (getattr(args, "backfill", False) or getattr(args, "delta", False)) and hasattr(
-                    ledger, "set_clip_watermark"
-                ):
+                if can_watermark:
                     for _ctx, _ttl, iid, c_props in clip_runs:
-                        if not iid or iid not in clip_counts_before:
-                            continue
-                        actionable = [pr for pr in c_props if pr.category != "skipped" and bool(pr.reply)]
-                        unsettled = [
-                            pr
-                            for pr in actionable
-                            if not ledger.is_settled(args.account, pr.decision.comment.comment_id, "reply")
-                            or (
-                                (ledger.get(args.account, pr.decision.comment.comment_id, "reply") or {}).get("status")
-                                == STATUS_UNSURE
-                                and is_transient_unsure_reason(
-                                    str(
-                                        (ledger.get(args.account, pr.decision.comment.comment_id, "reply") or {}).get(
-                                            "reason", ""
-                                        )
-                                    )
-                                )
-                            )
-                        ]
-                        transient_unsure_props = [
-                            pr
-                            for pr in c_props
-                            if pr.decision.unsure and is_transient_unsure_reason(str(pr.decision.reason or ""))
-                        ]
-                        if unsettled or transient_unsure_props:
-                            continue
-                        pre_ids = pre_sent_by_clip.get(iid, set())
-                        newly_sent = sum(
-                            1
-                            for c in expanded_by_clip.get(iid, [])
-                            if c.comment_id not in pre_ids
-                            and (ledger.get(args.account, c.comment_id, "reply") or {}).get("status") == STATUS_SENT
-                        )
-                        new_wm = clip_counts_before[iid] + newly_sent
-                        ledger.set_clip_watermark(args.account, iid, new_wm)
-                        print(f"watermark: {iid} -> {new_wm} (base={clip_counts_before[iid]} + sent={newly_sent})")
+                        _try_stamp_clip_watermark(iid, c_props)
         return EXIT_OK
     except LockHeld as exc:
         print(f"LOCK: {exc}", file=sys.stderr)
