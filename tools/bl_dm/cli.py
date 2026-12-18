@@ -3154,7 +3154,7 @@ def main(argv: list[str] | None = None) -> int:
                             allow_unread=bool(getattr(args, "allow_unread", False)),
                             engine=str(getattr(args, "engine", "template") or "template"),
                             coo_recipient=getattr(args, "coo_recipient", None),
-                            standby_seconds=gear2_s if gear2_s > 0 else 1200,
+                            standby_seconds=gear2_s if gear2_s > 0 else 0,
                         )
                 except HomeLockHeld as exc:
                     _print({"error": f"HomeLockHeld: {exc}"})
@@ -3174,7 +3174,7 @@ def main(argv: list[str] | None = None) -> int:
                 finally:
                     browser.close()
 
-                if out is not None and args.live and args.inbox and (gear2_s > 0 or eff_settle_s > 0):
+                if out is not None and args.live and args.inbox and gear2_s > 0:
                     g2_stats = run_two_gear_defense_loop(
                         ledger=ledger,
                         config=config,
