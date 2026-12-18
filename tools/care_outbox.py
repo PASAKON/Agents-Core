@@ -290,7 +290,7 @@ def drain_outbox_winbox(
             bot_id=profile.bot_id,
             channel_basic_id=cfg.channel_basic_id,
             channel_display_name=cfg.channel_display_name,
-            channel_account_name=cfg.channel_account_name,
+            channel_account_name=profile.channel_account_name,
             keep_tab_warm=keep_tab_warm,
         ) as driver:
             bs = BrowserSender(
