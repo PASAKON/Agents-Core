@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import sqlite3
 import sys
@@ -48,6 +49,7 @@ from tools.bl_dm.browser import (
     DmRefused,
     LiveGateBlocked,
     NeverClick,
+    OffenseCircuitTripped,
     PaceBlocked,
     SignedOut,
     StepFailed,
@@ -77,6 +79,16 @@ from tools.bl_dm.lunar import (
     plan_lunar_followup,
     plan_lunar_turn,
     validate_lunar_reply,
+)
+from tools.bl_dm.offense import (
+    DEFAULT_OFFENSE_GAP_MAX_S,
+    DEFAULT_OFFENSE_GAP_MIN_S,
+    DEFAULT_OFFENSE_PER_DAY,
+    DEFAULT_OFFENSE_PER_HOUR,
+    check_offense_pace,
+    generate_offense_opener,
+    next_offense_gap_sec,
+    read_backfill_comment_ledger,
 )
 from tools.home_lock import HomeLockHeld, HubError as HomeLockHubError
 
@@ -558,6 +570,431 @@ def _record_plan(
             text=str(part),
             status=status,
         )
+
+
+def format_offense_circuit_breaker_alert(
+    *,
+    user_handle: str,
+    kind: str,
+    detail: str,
+    breaker: Mapping[str, Any],
+) -> str:
+    host_tag = (os.environ.get("ORG_HOST") or "contabo").strip()
+    return (
+        "[BL-DM OFFENSE CIRCUIT BREAKER -> COO] 24-Hour Offense DM Pause Tripped!\n"
+        f"- Host: {host_tag}\n"
+        f"- Target Handle: @{user_handle.lstrip('@')}\n"
+        f"- Trigger: {kind} ({detail})\n"
+        f"- Paused Until: {breaker.get('paused_until')}\n"
+        "- Action Taken: Stopped proactive Offense DM immediately (0 CAPTCHA interaction, 0 retries for 24h)."
+    )
+
+
+def execute_single_offense_dm(
+    user_handle: str,
+    *,
+    ledger: DMLedger,
+    browser: BlDmBrowser,
+    intent: str = "rebate",
+    comment_text: str = "",
+    source_comment_id: str = "",
+    context: str = "",
+    per_hour: int = DEFAULT_OFFENSE_PER_HOUR,
+    per_day: int = DEFAULT_OFFENSE_PER_DAY,
+    min_gap_s: float = DEFAULT_OFFENSE_GAP_MIN_S,
+    use_llm: bool = True,
+    rng: random.Random | None = None,
+    now: datetime | None = None,
+    coo_recipient: str | None = None,
+    coo_notifier: Callable[[str], dict[str, Any]] | None = None,
+    standby_seconds: int = 1200,
+    extra_avoid_openers: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Execute Step 1 Proactive Cold Offense DM for ONE user with full safety/pacing/dedup guards.
+
+    Shared by BOTH:
+      1) `bl_comment_reply.py --live --offense-dm-first` (Step 1 before Step 2A/2B comment reply)
+      2) `python -m tools.bl_dm offense --backfill-replies` (zero-comment-reply backfill)
+    """
+    handle = _clean_handle(user_handle)
+    ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_iso = _iso(ref)
+
+    has_history, history_reason = ledger.has_lifetime_cold_dm_or_history(handle)
+    if has_history:
+        return {
+            "user_handle": handle,
+            "intent": intent,
+            "source_comment_id": source_comment_id,
+            "outcome": history_reason,
+            "sent": False,
+        }
+
+    pace_dec = check_offense_pace(
+        ledger=ledger,
+        now=ref,
+        per_hour=per_hour,
+        per_day=per_day,
+        min_gap_s=min_gap_s,
+    )
+    if not pace_dec.allowed:
+        return {
+            "user_handle": handle,
+            "intent": intent,
+            "source_comment_id": source_comment_id,
+            "outcome": f"paced:{pace_dec.reason}",
+            "pace_reason": pace_dec.reason,
+            "wait_s": pace_dec.wait_s,
+            "detail": pace_dec.detail,
+            "sent": False,
+        }
+
+    avoid_openers = list(extra_avoid_openers) + ledger.recent_offense_openers(limit=30)
+    opener_text, writer_src = generate_offense_opener(
+        intent=intent,
+        comment_text=comment_text,
+        avoid_texts=avoid_openers,
+        use_llm=use_llm,
+        rng=rng,
+    )
+
+    try:
+        send_res = browser.send_offense_dm(handle, opener_text)
+    except (OffenseCircuitTripped, VerificationWall) as exc:
+        trig_kind = exc.kind if isinstance(exc, OffenseCircuitTripped) else "captcha_or_verification_wall"
+        trig_detail = exc.detail if isinstance(exc, OffenseCircuitTripped) else str(exc)
+        breaker = ledger.trip_offense_circuit_breaker(
+            f"{trig_kind}: {trig_detail}".strip(": "),
+            hours=24.0,
+            now=ref,
+        )
+        alert_msg = format_offense_circuit_breaker_alert(
+            user_handle=handle,
+            kind=trig_kind,
+            detail=trig_detail,
+            breaker=breaker,
+        )
+        if coo_notifier is not None:
+            alert_delivery = coo_notifier(alert_msg)
+        else:
+            alert_delivery = deliver_coo_escalation_alert(
+                alert_msg,
+                explicit_recipient=coo_recipient,
+            )
+        return {
+            "user_handle": handle,
+            "intent": intent,
+            "source_comment_id": source_comment_id,
+            "outcome": "circuit_breaker_tripped",
+            "trigger": trig_kind,
+            "detail": trig_detail,
+            "breaker": breaker,
+            "coo_alert": alert_delivery,
+            "sent": False,
+        }
+
+    outcome = str(send_res.get("outcome") or "")
+    detail = str(send_res.get("detail") or "")
+
+    if outcome == "dm_privacy_blocked":
+        if not browser.dry_run:
+            ledger.record_offense_attempt(
+                handle,
+                status="dm_privacy_blocked",
+                reason=detail or "dm_privacy_blocked",
+                source_comment_id=source_comment_id,
+                context=context,
+                intent=intent,
+                now_iso=now_iso,
+            )
+        return {
+            "user_handle": handle,
+            "intent": intent,
+            "source_comment_id": source_comment_id,
+            "outcome": "dm_privacy_blocked",
+            "detail": detail,
+            "sent": False,
+        }
+
+    if outcome == "already_has_history":
+        if not browser.dry_run:
+            ledger.record_offense_attempt(
+                handle,
+                status="already_has_history",
+                reason=detail or "already_has_history",
+                source_comment_id=source_comment_id,
+                context=context,
+                intent=intent,
+                now_iso=now_iso,
+            )
+        return {
+            "user_handle": handle,
+            "intent": intent,
+            "source_comment_id": source_comment_id,
+            "outcome": "already_has_history",
+            "detail": detail,
+            "sent": False,
+        }
+
+    if outcome == "would_send":
+        return {
+            "user_handle": handle,
+            "intent": intent,
+            "source_comment_id": source_comment_id,
+            "outcome": "would_send",
+            "opener_text": opener_text,
+            "writer": writer_src,
+            "sent": False,
+        }
+
+    if outcome == "sent":
+        conv = ledger.upsert_conversation(
+            handle,
+            source_comment_id=source_comment_id or None,
+            intent=intent or "rebate",
+            stage="dm_first_sent",
+            now_iso=now_iso,
+        )
+        ledger.record_message(
+            conversation_id=conv["id"],
+            user_handle=handle,
+            source_comment_id=source_comment_id or None,
+            direction="out",
+            mode="offense",
+            first_message=True,
+            intent=intent or "rebate",
+            text=opener_text,
+            ts=now_iso,
+            status="sent",
+        )
+        ledger.record_offense_attempt(
+            handle,
+            status="sent",
+            reason="proactive_offense_dm",
+            source_comment_id=source_comment_id,
+            context=context,
+            intent=intent or "rebate",
+            opener_text=opener_text,
+            now_iso=now_iso,
+        )
+        if standby_seconds > 0:
+            ledger.mark_standby(handle, duration_s=standby_seconds, now=ref)
+        return {
+            "user_handle": handle,
+            "intent": intent,
+            "source_comment_id": source_comment_id,
+            "outcome": "sent",
+            "opener_text": opener_text,
+            "writer": writer_src,
+            "sent_at": now_iso,
+            "sent": True,
+        }
+
+    return {
+        "user_handle": handle,
+        "intent": intent,
+        "source_comment_id": source_comment_id,
+        "outcome": outcome or "unknown",
+        "detail": detail,
+        "sent": False,
+    }
+
+
+def run_offense_backfill(
+    comment_ledger_path: str | Path,
+    *,
+    ledger: DMLedger,
+    config: dict[str, Any],
+    browser: BlDmBrowser | None = None,
+    browser_factory: Callable[[], BlDmBrowser] | None = None,
+    live: bool = False,
+    max_per_run: int = 3,
+    per_hour: int = DEFAULT_OFFENSE_PER_HOUR,
+    per_day: int = DEFAULT_OFFENSE_PER_DAY,
+    min_gap_s: float = DEFAULT_OFFENSE_GAP_MIN_S,
+    max_gap_s: float = DEFAULT_OFFENSE_GAP_MAX_S,
+    use_llm: bool = True,
+    coo_recipient: str | None = None,
+    coo_notifier: Callable[[str], dict[str, Any]] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Backfill Offense DMs ONLY (ZERO 2nd comment replies!) for existing keyword-replied users
+    in `state/bl-comment-reply/ledger.sqlite3` (`kind='reply', status='sent'`)."""
+    clock = now_fn or (lambda: datetime.now(timezone.utc))
+    sleeper = sleep_fn or time.sleep
+    r = rng or random.Random()
+    scan = read_backfill_comment_ledger(comment_ledger_path, config=config)
+
+    eligible: list[dict[str, Any]] = []
+    already_handled: list[dict[str, Any]] = []
+
+    for cand in scan["eligible_candidates"]:
+        handle = cand["user_handle"]
+        done, why = ledger.has_lifetime_cold_dm_or_history(handle)
+        if done:
+            already_handled.append({**cand, "skip_reason": why})
+        else:
+            eligible.append(cand)
+
+    ref_now = clock().astimezone(timezone.utc)
+    pace_now = check_offense_pace(
+        ledger=ledger,
+        now=ref_now,
+        per_hour=per_hour,
+        per_day=per_day,
+        min_gap_s=min_gap_s,
+    )
+
+    if not live:
+        drafted_openers: list[str] = list(ledger.recent_offense_openers(limit=30))
+        planned_preview: list[dict[str, Any]] = []
+        for cand in eligible:
+            opener, writer_src = generate_offense_opener(
+                intent=cand["intent"],
+                comment_text=cand.get("comment_text") or "",
+                avoid_texts=drafted_openers,
+                use_llm=False,
+                rng=r,
+            )
+            drafted_openers.append(opener)
+            planned_preview.append(
+                {
+                    **cand,
+                    "draft_opener": opener,
+                    "draft_writer": writer_src,
+                }
+            )
+        return {
+            "generated_at": _iso(ref_now),
+            "mode": "dry_run",
+            "dry_run": True,
+            "comment_replies_posted": 0,
+            "source_ledger": str(Path(comment_ledger_path)),
+            "total_sent_comment_replies": scan["total_sent_replies"],
+            "rejected_non_keyword_count": len(scan["rejected_rows"]),
+            "rejected_non_keyword": scan["rejected_rows"],
+            "already_in_dm_ledger_count": len(already_handled),
+            "already_in_dm_ledger": already_handled,
+            "eligible_backfill_count": len(planned_preview),
+            "eligible_backfill_users": planned_preview,
+            "pace_ready": pace_now.allowed,
+            "pace_reason": pace_now.reason,
+            "pace_detail": pace_now.detail,
+        }
+
+    eff_cap = max(1, int(max_per_run))
+    max_inspections = max(eff_cap, eff_cap * 3)
+    sent_items: list[dict[str, Any]] = []
+    skipped_items: list[dict[str, Any]] = []
+    stopped_reason = ""
+    prev_gap: float | None = None
+    run_openers: list[str] = []
+
+    for idx, cand in enumerate(eligible):
+        if len(sent_items) >= eff_cap:
+            stopped_reason = "max_per_run_reached"
+            break
+        if (len(sent_items) + len(skipped_items)) >= max_inspections:
+            stopped_reason = "max_inspections_reached"
+            break
+
+        cur_now = clock().astimezone(timezone.utc)
+        pre_pace = check_offense_pace(
+            ledger=ledger,
+            now=cur_now,
+            per_hour=per_hour,
+            per_day=per_day,
+            min_gap_s=min_gap_s,
+        )
+        if not pre_pace.allowed:
+            stopped_reason = pre_pace.reason
+            break
+
+        active_browser = browser
+        created_browser = False
+        if active_browser is None:
+            if browser_factory is None:
+                raise ValueError("Live backfill requires `browser` or `browser_factory`")
+            active_browser = browser_factory()
+            created_browser = True
+
+        try:
+            res = execute_single_offense_dm(
+                cand["user_handle"],
+                ledger=ledger,
+                browser=active_browser,
+                intent=cand["intent"],
+                comment_text=cand.get("comment_text") or "",
+                source_comment_id=cand["source_comment_id"],
+                context=cand["context"],
+                per_hour=per_hour,
+                per_day=per_day,
+                min_gap_s=min_gap_s,
+                use_llm=use_llm,
+                rng=r,
+                now=cur_now,
+                coo_recipient=coo_recipient,
+                coo_notifier=coo_notifier,
+                extra_avoid_openers=run_openers,
+            )
+        finally:
+            if created_browser and active_browser is not None:
+                active_browser.close()
+
+        outcome = str(res.get("outcome") or "")
+        if outcome == "sent":
+            sent_items.append(res)
+            if res.get("opener_text"):
+                run_openers.append(str(res["opener_text"]))
+            has_more_eligible = idx + 1 < len(eligible)
+            if len(sent_items) < eff_cap and has_more_eligible:
+                after_now = clock().astimezone(timezone.utc)
+                next_pace = check_offense_pace(
+                    ledger=ledger,
+                    now=after_now,
+                    per_hour=per_hour,
+                    per_day=per_day,
+                    min_gap_s=0.0,
+                )
+                if not next_pace.allowed:
+                    stopped_reason = next_pace.reason
+                    break
+                prev_gap = next_offense_gap_sec(
+                    rng=r,
+                    min_s=min_gap_s,
+                    max_s=max_gap_s,
+                    prev_gap_s=prev_gap,
+                )
+                sleeper(prev_gap)
+        elif outcome == "circuit_breaker_tripped":
+            skipped_items.append(res)
+            stopped_reason = f"circuit_breaker_tripped:{res.get('trigger', '')}"
+            break
+        elif outcome.startswith("paced:"):
+            stopped_reason = str(res.get("pace_reason") or outcome)
+            break
+        else:
+            skipped_items.append(res)
+            if idx + 1 < len(eligible) and len(sent_items) < eff_cap:
+                sleeper(round(r.uniform(3.5, 7.5), 2))
+
+    return {
+        "generated_at": _iso(clock()),
+        "mode": "live",
+        "dry_run": False,
+        "comment_replies_posted": 0,
+        "source_ledger": str(Path(comment_ledger_path)),
+        "total_sent_comment_replies": scan["total_sent_replies"],
+        "eligible_before_run": len(eligible),
+        "sent_count": len(sent_items),
+        "skipped_count": len(skipped_items),
+        "remaining_eligible_count": max(0, len(eligible) - len(sent_items) - len(skipped_items)),
+        "stopped_reason": stopped_reason,
+        "sent": sent_items,
+        "skipped": skipped_items,
+    }
 
 
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
@@ -2105,6 +2542,23 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(offense)
     offense.add_argument("--from-comment-ledger", required=True, help="bl_comment_reply ledger.sqlite3")
     offense.add_argument("--intent", default=None, help="script to use when the ledger has no intent")
+    offense.add_argument("--backfill-replies", action="store_true",
+                         help="backfill Offense DMs ONLY (0 comment replies!) for existing kind='reply',status='sent' "
+                              "keyword commenters not yet in DMLedger")
+    offense.add_argument("--max-per-run", type=int, default=3,
+                         help="with --backfill-replies --live: max Offense DMs to send in this run (default 3)")
+    offense.add_argument("--per-hour", type=int, default=DEFAULT_OFFENSE_PER_HOUR,
+                         help=f"with --backfill-replies: hourly Offense DM cap (default {DEFAULT_OFFENSE_PER_HOUR}, max 4)")
+    offense.add_argument("--per-day", type=int, default=DEFAULT_OFFENSE_PER_DAY,
+                         help=f"with --backfill-replies: daily Offense DM cap (default {DEFAULT_OFFENSE_PER_DAY}, max 15)")
+    offense.add_argument("--min-gap-s", type=float, default=DEFAULT_OFFENSE_GAP_MIN_S,
+                         help=f"with --backfill-replies: min inter-DM delay seconds (default {DEFAULT_OFFENSE_GAP_MIN_S})")
+    offense.add_argument("--max-gap-s", type=float, default=DEFAULT_OFFENSE_GAP_MAX_S,
+                         help=f"with --backfill-replies: max inter-DM delay seconds (default {DEFAULT_OFFENSE_GAP_MAX_S})")
+    offense.add_argument("--no-model", action="store_true",
+                         help="with --backfill-replies: use deterministic template pool instead of Gemini/OpenRouter")
+    offense.add_argument("--coo-recipient", default=None,
+                         help="override COO AGY recipient for 24h circuit breaker alerts")
     offense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
     defense = sub.add_parser("defense", help="answer incoming DMs (handle, conv-id, or every unread thread)")
@@ -2278,6 +2732,54 @@ def main(argv: list[str] | None = None) -> int:
             browser.close()
 
     if args.command == "offense":
+        if getattr(args, "backfill_replies", False):
+            with DMLedger(args.state_dir) as ledger:
+                try:
+                    if args.live:
+                        ok, refusal = check_live_gate(args.state_dir)
+                        if not ok:
+                            _print({"error": f"live refused: {refusal}"})
+                            return EXIT_LIVE_REFUSED
+                    out = run_offense_backfill(
+                        args.from_comment_ledger,
+                        ledger=ledger,
+                        config=config,
+                        browser_factory=(
+                            None
+                            if not args.live
+                            else (lambda: _build_browser(args, config, dry_run=False, own_tab=True))
+                        ),
+                        live=bool(args.live),
+                        max_per_run=int(getattr(args, "max_per_run", 3) or 3),
+                        per_hour=int(getattr(args, "per_hour", DEFAULT_OFFENSE_PER_HOUR) or DEFAULT_OFFENSE_PER_HOUR),
+                        per_day=int(getattr(args, "per_day", DEFAULT_OFFENSE_PER_DAY) or DEFAULT_OFFENSE_PER_DAY),
+                        min_gap_s=float(getattr(args, "min_gap_s", DEFAULT_OFFENSE_GAP_MIN_S) or DEFAULT_OFFENSE_GAP_MIN_S),
+                        max_gap_s=float(getattr(args, "max_gap_s", DEFAULT_OFFENSE_GAP_MAX_S) or DEFAULT_OFFENSE_GAP_MAX_S),
+                        use_llm=not bool(getattr(args, "no_model", False)),
+                        coo_recipient=getattr(args, "coo_recipient", None),
+                    )
+                    _print(out)
+                    if args.live and out.get("stopped_reason") and not out.get("sent_count"):
+                        if str(out["stopped_reason"]).startswith("circuit_breaker"):
+                            return EXIT_ERROR
+                        return EXIT_PACE_BLOCKED
+                    return EXIT_OK
+                except HomeLockHeld as exc:
+                    _print({"error": f"HomeLockHeld: {exc}"})
+                    return EXIT_LOCK_HELD
+                except HomeLockHubError as exc:
+                    _print({"error": f"HubError: {exc}"})
+                    return EXIT_ERROR
+                except LiveGateBlocked as exc:
+                    _print({"error": str(exc)})
+                    return EXIT_LIVE_REFUSED
+                except (SignedOut, VerificationWall) as exc:
+                    _print({"error": f"{type(exc).__name__}: {exc}"})
+                    return EXIT_SIGNED_OUT
+                except (FileNotFoundError, NeverClick, PaceBlocked) as exc:
+                    _print({"error": f"{type(exc).__name__}: {exc}"})
+                    return EXIT_ERROR
+
         with DMLedger(args.state_dir) as ledger:
             browser = _build_browser(args, config)
             try:

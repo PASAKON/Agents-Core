@@ -94,6 +94,21 @@ EXIT_OK, EXIT_ERROR, EXIT_LOCK_HELD, EXIT_SIGNED_OUT, EXIT_LIVE_REFUSED = 0, 1, 
 
 _APPROVAL_RE = re.compile(r"Q-[A-Za-z0-9-]{6,}")
 _DM_OPEN_OK_RE = re.compile(r"^\s*(message|messages|ข้อความ|ส่งข้อความ)\s*$", re.I)
+_FOLLOW_CONTROL_RE = re.compile(
+    r"(?:^|[\s_-])(?:follow(?:\s+back)?|following|ติดตาม|ติดตามกลับ)(?:$|[\s_-])",
+    re.I,
+)
+_PRIVACY_BLOCK_RE = re.compile(
+    r"(?:unable to send|cannot send|can['\u2019]t send|privacy settings|only friends|"
+    r"friends can send|ไม่สามารถส่งข้อความ|ตั้งค่าความเป็นส่วนตัว|ปิดรับข้อความ|เฉพาะเพื่อน)",
+    re.I,
+)
+_SEND_FAILURE_TEXT_RE = re.compile(
+    r"(?:violation of our Community Guidelines|has not been sent|couldn['\u2019]t send|"
+    r"failed to send|message failed|you are sending too fast|sending messages too fast|"
+    r"ส่งไม่สำเร็จ|ไม่สามารถส่งข้อความนี้ได้|ส่งข้อความเร็วเกินไป)",
+    re.I,
+)
 # One veto, every click, every purpose. A label that reads like one of these is never clicked.
 _NEVER_CLICK_RE = re.compile(
     r"delete|remove|block|unblock|report|unfollow|ban\b|restrict|"
@@ -205,7 +220,14 @@ SEL: dict[str, tuple[str, ...]] = {
         "button[aria-label*='back' i]",
         "[class*='BackButton' i]",
     ),
-    "profile_message_btn": ("[data-e2e='message-button']", "[class*='MessageButton']"),
+    "profile_message_btn": (
+        "[data-e2e='message-button']",
+        "a[href*='/messages'][data-e2e*='message' i]",
+        "button[data-e2e*='message' i]",
+        "[class*='MessageButton']",
+        "button[aria-label='Message' i]",
+        "button[aria-label='ข้อความ']",
+    ),
     "dm_bubble": (
         "[data-e2e='dm-new-chat-item']",
         "[data-e2e='dm-new-message-item']",
@@ -245,6 +267,14 @@ SEL: dict[str, tuple[str, ...]] = {
         "button[aria-label*='send' i]",
     ),
     "dm_closed_notice": ("[data-e2e='chat-disabled']", "[class*='cannot-send' i]", "[class*='CannotSend' i]"),
+    "dm_send_failed": (
+        "[data-e2e*='send-fail' i]",
+        "[data-e2e*='error-icon' i]",
+        "[class*='SendFail' i]",
+        "[class*='FailedIcon' i]",
+        "[aria-label*='failed to send' i]",
+        "[aria-label*='not sent' i]",
+    ),
     "notice": ("[role='alert']", "[class*='Toast' i]", "[class*='toast' i]"),
 }
 
@@ -275,6 +305,14 @@ class SignedOut(RuntimeError):
 
 class VerificationWall(RuntimeError):
     """A captcha / verification wall is on screen. Never solved, never dismissed."""
+
+
+class OffenseCircuitTripped(RuntimeError):
+    """Rate-limit toast, red (!) delivery failure, or CAPTCHA wall on Offense DM -> trips 24h circuit breaker."""
+
+    def __init__(self, kind: str, detail: str = ""):
+        super().__init__(f"{kind}: {detail}".strip(": "))
+        self.kind, self.detail = kind, detail
 
 
 class PaceBlocked(RuntimeError):
@@ -1278,7 +1316,7 @@ class BlDmBrowser:
         return items
 
     def _open_thread(self, handle: str) -> None:
-        """Profile -> Message button. An open, never a send. Any other label is a refusal."""
+        """Profile -> Message button. An open, never a send. 0 Follow: Follow is NEVER clicked."""
         if self._open_thread_handle == handle.casefold():
             return
         self._goto(PROFILE_URL.format(handle=handle.lstrip("@")))
@@ -1287,6 +1325,13 @@ class BlDmBrowser:
             raise DmRefused("blocked", "no Message button on the profile: DMs closed, or not allowed")
         first = btn.first
         labels = control_labels(first)
+        try:
+            btn_e2e = str(first.get_attribute("data-e2e") or "")
+        except Exception:
+            btn_e2e = ""
+        # 0 Follow Iron Rule: NEVER click Follow / ติดตาม under any circumstance!
+        if any(_FOLLOW_CONTROL_RE.search(lbl or "") for lbl in labels) or "follow" in btn_e2e.lower():
+            raise DmRefused("follow_forbidden", f"0 Follow rule: refusing to click Follow control {labels or [btn_e2e]}")
         # Lenient here on purpose (any label may say Message) while the destructive veto is strict:
         # an unclear control is a refusal, never a guess.
         if not any(_DM_OPEN_OK_RE.search(label or "") for label in labels):
@@ -1922,6 +1967,252 @@ class BlDmBrowser:
         self._did_live_send = True
         result["status"] = "sent"
         return result
+
+    def detect_send_failure(self, root: Any | None = None) -> str | None:
+        """Inspect DOM for rate-limit toast, red `(!)` send error icon, or Community Guidelines block."""
+        notice = self.limit_notice()
+        if notice:
+            return f"rate_limit_toast:{notice}"
+        eff_root = root
+        if eff_root is None:
+            eff_root, _ = self._chat_scope(wait=False)
+        chatbox = pick(eff_root, "dm_chatbox")
+        scope = chatbox.first if chatbox.count() else eff_root
+        try:
+            failed_loc = pick(scope, "dm_send_failed")
+            if failed_loc.count() > 0:
+                return "red_bang_send_failed_icon"
+        except Exception:
+            pass
+        for check_scope in (scope, eff_root, self.page):
+            if check_scope is None:
+                continue
+            try:
+                alert_texts = pick(check_scope, "notice").all_inner_texts()
+            except Exception:
+                alert_texts = []
+            joined_alerts = " ".join(" ".join(str(t).split()) for t in alert_texts)[:500]
+            if joined_alerts and _SEND_FAILURE_TEXT_RE.search(joined_alerts):
+                return f"send_failure_notice:{joined_alerts[:180]}"
+        try:
+            box_txt = ""
+            if hasattr(scope, "inner_text"):
+                box_txt = " ".join(str(scope.inner_text() or "").split())[:2000]
+            m = _SEND_FAILURE_TEXT_RE.search(box_txt)
+            if m:
+                return f"send_failure_banner:{m.group(0)}"
+        except Exception:
+            pass
+        return None
+
+    def send_offense_dm(self, handle: str, opener_text: str) -> dict[str, Any]:
+        """Proactive cold Offense DM (LuNar Phase 1 Turn 1) with full anti-spam & safety guards:
+        - `0 Follow`: NEVER clicks Follow; missing Message button or locked composer -> `dm_privacy_blocked`.
+        - Live transcript guard: if ANY prior inbound or outbound bubble exists in the live chat thread,
+          returns `already_has_history` BEFORE typing a single character.
+        - Post-send circuit-breaker check: raises `OffenseCircuitTripped` on any CAPTCHA/VerificationWall,
+          rate-limit toast, or red `(!)` delivery failure.
+        """
+        clean_h = str(handle or "").strip().lstrip("@").strip()
+        if not clean_h:
+            raise ValueError("handle must be non-empty")
+        bubble = " ".join(str(opener_text or "").splitlines()).strip()
+        if not bubble:
+            raise ValueError("opener_text must be non-empty")
+
+        if not self.dry_run:
+            ok, refusal = check_live_gate(self.state_dir, self.env)
+            if not ok:
+                raise LiveGateBlocked(refusal)
+
+        self._ensure_page()
+        orig_page = self.page
+        popup_page = None
+        pages_before = set(getattr(self._ctx, "pages", None) or []) if self._ctx is not None else set()
+        self._open_thread_handle = ""
+
+        try:
+            try:
+                self._open_thread(clean_h)
+            except SignedOut:
+                raise
+            except VerificationWall as exc:
+                raise OffenseCircuitTripped("captcha_or_verification_wall", str(exc)) from exc
+            except NeverClick:
+                raise
+            except DmRefused as exc:
+                if exc.kind in ("blocked", "dm_privacy_blocked", "follow_forbidden", "profile_not_found"):
+                    return {
+                        "handle": clean_h,
+                        "outcome": "dm_privacy_blocked",
+                        "detail": exc.detail or exc.kind,
+                        "dry_run": self.dry_run,
+                        "parts": [bubble],
+                        "sent_parts": 0,
+                    }
+                raise
+
+            # If clicking Message on the profile opened a new `/messages` popup tab in the same browser context,
+            # drive that popup tab and close ONLY the popup tab when finished.
+            if self._ctx is not None:
+                pages_after = list(getattr(self._ctx, "pages", None) or [])
+                new_pages = [p for p in pages_after if p not in pages_before]
+                for np in reversed(new_pages):
+                    np_url = str(getattr(np, "url", "") or "")
+                    if "/messages" in np_url or np_url.startswith("about:blank"):
+                        popup_page = np
+                        self.page = popup_page
+                        self._chat = {}
+                        break
+
+            # On live Playwright CDP, pump up to ~10s until the chat composer, closed notice, or bubbles render,
+            # then wait 1.8s so existing chat history XHR finishes before reading bubbles.
+            if self._pw is not None:
+                def _thread_surface_mounted() -> bool:
+                    r_now, r_ok = self._chat_scope(wait=False)
+                    if not r_ok:
+                        return False
+                    for k in ("dm_closed_notice", "dm_composer", "dm_bubble", "dm_message_list"):
+                        try:
+                            if pick(r_now, k).count() > 0:
+                                return True
+                        except Exception:
+                            continue
+                    return False
+
+                self._pump(seconds=10.5, stop_when=_thread_surface_mounted)
+                self.page.wait_for_timeout(int(1800 * self.pace))
+
+            try:
+                self._guard_page()
+            except VerificationWall as exc:
+                raise OffenseCircuitTripped("captcha_or_verification_wall", str(exc)) from exc
+
+            pre_limit = self.limit_notice()
+            if pre_limit:
+                raise OffenseCircuitTripped("rate_limit_toast", pre_limit)
+
+            root, ready = self._chat_scope()
+            if not ready:
+                raise DmRefused("unreadable", "frame_loading")
+
+            chatbox = pick(root, "dm_chatbox")
+            scope = chatbox.first if chatbox.count() else root
+
+            closed_loc = pick(scope, "dm_closed_notice")
+            if not closed_loc.count():
+                closed_loc = pick(root, "dm_closed_notice")
+            if closed_loc.count():
+                closed_txt = ""
+                try:
+                    closed_txt = " ".join(str(closed_loc.first.inner_text() or "").split())[:120]
+                except Exception:
+                    closed_txt = "dm_closed_notice"
+                return {
+                    "handle": clean_h,
+                    "outcome": "dm_privacy_blocked",
+                    "detail": closed_txt or "dm_closed_notice",
+                    "dry_run": self.dry_run,
+                    "parts": [bubble],
+                    "sent_parts": 0,
+                }
+
+            try:
+                scope_txt = " ".join(str(scope.inner_text() or "").split())[:1200] if hasattr(scope, "inner_text") else ""
+            except Exception:
+                scope_txt = ""
+            if scope_txt and _PRIVACY_BLOCK_RE.search(scope_txt):
+                return {
+                    "handle": clean_h,
+                    "outcome": "dm_privacy_blocked",
+                    "detail": "privacy_settings_block_dm",
+                    "dry_run": self.dry_run,
+                    "parts": [bubble],
+                    "sent_parts": 0,
+                }
+
+            messages, read_err = _read_bubbles(scope, self_handle=self.self_handle)
+            if not messages and scope is not root:
+                messages, read_err = _read_bubbles(root, self_handle=self.self_handle)
+            if read_err:
+                raise DmRefused("unreadable", read_err)
+
+            # HARD RULE: 1 Cold DM per user lifetime — if ANY prior inbound or outbound bubble exists
+            # in the live TikTok DM transcript, NEVER send a cold DM!
+            if len(messages) > 0:
+                return {
+                    "handle": clean_h,
+                    "outcome": "already_has_history",
+                    "detail": f"live_thread_has_{len(messages)}_messages",
+                    "message_count": len(messages),
+                    "dry_run": self.dry_run,
+                    "parts": [bubble],
+                    "sent_parts": 0,
+                }
+
+            composer = pick(scope, "dm_composer")
+            if not composer.count():
+                composer = pick(root, "dm_composer")
+            if not composer.count():
+                return {
+                    "handle": clean_h,
+                    "outcome": "dm_privacy_blocked",
+                    "detail": "no_dm_composer_available",
+                    "dry_run": self.dry_run,
+                    "parts": [bubble],
+                    "sent_parts": 0,
+                }
+
+            if self.dry_run:
+                return {
+                    "handle": clean_h,
+                    "outcome": "would_send",
+                    "detail": "empty_thread_verified",
+                    "dry_run": True,
+                    "parts": [bubble],
+                    "sent_parts": 0,
+                }
+
+            try:
+                sent_parts = self._type_and_send_parts(root, [bubble])
+            except VerificationWall as exc:
+                raise OffenseCircuitTripped("captcha_or_verification_wall", str(exc)) from exc
+            except StepFailed as exc:
+                post_err = self.detect_send_failure(root)
+                raise OffenseCircuitTripped(
+                    "send_failure_or_red_bang",
+                    post_err or str(exc),
+                ) from exc
+
+            try:
+                self._guard_page()
+            except VerificationWall as exc:
+                raise OffenseCircuitTripped("captcha_or_verification_wall", str(exc)) from exc
+
+            post_fail = self.detect_send_failure(root)
+            if post_fail or self._last_blocked_bubbles or sent_parts <= 0:
+                raise OffenseCircuitTripped(
+                    "send_failure_or_red_bang",
+                    post_fail or "composer_blocked_or_zero_parts",
+                )
+
+            self._did_live_send = True
+            return {
+                "handle": clean_h,
+                "outcome": "sent",
+                "detail": "sent_1_bubble",
+                "dry_run": False,
+                "parts": [bubble],
+                "sent_parts": sent_parts,
+            }
+        finally:
+            if popup_page is not None:
+                try:
+                    popup_page.close()
+                except Exception:
+                    pass
+                self.page = orig_page
+                self._chat = {}
 
     def reply_conversation(
         self,

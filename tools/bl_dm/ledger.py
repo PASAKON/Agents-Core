@@ -10,6 +10,7 @@ Enforces:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -221,6 +222,29 @@ class DMLedger:
 
             CREATE INDEX IF NOT EXISTS idx_escalations_lookup
                 ON escalations(inbound_key, mode);
+
+            CREATE TABLE IF NOT EXISTS offense_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_handle_norm TEXT NOT NULL UNIQUE,
+                user_handle TEXT NOT NULL,
+                source_comment_id TEXT,
+                context TEXT,
+                intent TEXT,
+                status TEXT NOT NULL CHECK(status IN ('sent', 'already_has_history', 'dm_privacy_blocked', 'failed')),
+                reason TEXT,
+                opener_text TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_offense_attempts_status
+                ON offense_attempts(status, updated_at);
+
+            CREATE TABLE IF NOT EXISTS runtime_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         existing_cols = {
@@ -796,6 +820,221 @@ class DMLedger:
             (ref_iso,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def has_lifetime_cold_dm_or_history(self, user_handle: str) -> tuple[bool, str]:
+        """True if `user_handle` (case-insensitive) has EVER received a cold DM, already has DM
+        message/conversation history in `bl_dm.sqlite3`, or was permanently skipped due to DM privacy."""
+        raw = str(user_handle or "").strip().lstrip("@").strip()
+        norm = raw.casefold()
+        if not norm:
+            return True, "empty_handle"
+        attempt = self._conn.execute(
+            """
+            SELECT status, reason FROM offense_attempts
+            WHERE user_handle_norm = ?
+              AND status IN ('sent', 'already_has_history', 'dm_privacy_blocked')
+            LIMIT 1
+            """,
+            (norm,),
+        ).fetchone()
+        if attempt is not None:
+            st = str(attempt["status"])
+            return True, st if st in ("already_has_history", "dm_privacy_blocked") else "already_cold_dm_sent"
+        msg = self._conn.execute(
+            """
+            SELECT mode, direction FROM messages
+            WHERE LOWER(user_handle) = ?
+              AND status != 'dry_run'
+            ORDER BY id ASC
+            LIMIT 1
+            """,
+            (norm,),
+        ).fetchone()
+        if msg is not None:
+            if str(msg["mode"]) == "offense":
+                return True, "already_cold_dm_sent"
+            return True, "already_has_history"
+        conv = self._conn.execute(
+            """
+            SELECT stage FROM conversations
+            WHERE LOWER(user_handle) = ?
+              AND stage != 'commented'
+            LIMIT 1
+            """,
+            (norm,),
+        ).fetchone()
+        if conv is not None:
+            st = str(conv["stage"])
+            return True, "already_cold_dm_sent" if st == "dm_first_sent" else "already_has_history"
+        return False, ""
+
+    def record_offense_attempt(
+        self,
+        user_handle: str,
+        *,
+        status: str,
+        reason: str = "",
+        source_comment_id: str | None = None,
+        context: str | None = None,
+        intent: str | None = None,
+        opener_text: str | None = None,
+        now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a lifetime cold-DM outcome (`sent`, `already_has_history`, `dm_privacy_blocked`, `failed`)."""
+        if status not in ("sent", "already_has_history", "dm_privacy_blocked", "failed"):
+            raise ValueError(f"Unsupported offense_attempt status: {status!r}")
+        raw = str(user_handle or "").strip().lstrip("@").strip()
+        norm = raw.casefold()
+        if not norm:
+            raise ValueError("user_handle must be non-empty")
+        ts = now_iso or utc_now_iso()
+        self._conn.execute(
+            """
+            INSERT INTO offense_attempts (
+                user_handle_norm, user_handle, source_comment_id, context,
+                intent, status, reason, opener_text, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_handle_norm) DO UPDATE SET
+                user_handle = excluded.user_handle,
+                source_comment_id = COALESCE(excluded.source_comment_id, offense_attempts.source_comment_id),
+                context = COALESCE(excluded.context, offense_attempts.context),
+                intent = COALESCE(excluded.intent, offense_attempts.intent),
+                status = CASE
+                    WHEN offense_attempts.status = 'sent' THEN 'sent'
+                    ELSE excluded.status
+                END,
+                reason = excluded.reason,
+                opener_text = COALESCE(excluded.opener_text, offense_attempts.opener_text),
+                updated_at = excluded.updated_at
+            """,
+            (
+                norm,
+                raw,
+                (source_comment_id or "").strip() or None,
+                (context or "").strip() or None,
+                (intent or "").strip() or None,
+                status,
+                str(reason or "").strip()[:300] or None,
+                (opener_text or "").strip() or None,
+                ts,
+                ts,
+            ),
+        )
+        self._conn.commit()
+        got = self.get_offense_attempt(raw)
+        assert got is not None
+        return got
+
+    def get_offense_attempt(self, user_handle: str) -> dict[str, Any] | None:
+        norm = str(user_handle or "").strip().lstrip("@").strip().casefold()
+        if not norm:
+            return None
+        row = self._conn.execute(
+            "SELECT * FROM offense_attempts WHERE user_handle_norm = ? LIMIT 1",
+            (norm,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_offense_attempts(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        if status:
+            rows = self._conn.execute(
+                "SELECT * FROM offense_attempts WHERE status = ? ORDER BY id ASC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute("SELECT * FROM offense_attempts ORDER BY id ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def recent_offense_openers(self, *, limit: int = 30) -> list[str]:
+        """Newest non-dry-run offense openers for `< 0.85` similarity enforcement."""
+        rows = self._conn.execute(
+            """
+            SELECT text FROM messages
+            WHERE mode = 'offense'
+              AND direction = 'out'
+              AND first_message = 1
+              AND status != 'dry_run'
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        out = [str(r["text"]) for r in rows if str(r["text"] or "").strip()]
+        att_rows = self._conn.execute(
+            """
+            SELECT opener_text FROM offense_attempts
+            WHERE status = 'sent' AND opener_text IS NOT NULL AND opener_text != ''
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+        for r in att_rows:
+            txt = str(r["opener_text"] or "").strip()
+            if txt and txt not in out:
+                out.append(txt)
+        return out[: max(1, int(limit))]
+
+    def trip_offense_circuit_breaker(
+        self,
+        reason: str,
+        *,
+        hours: float = 24.0,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Trip a persistent 24-hour Offense DM circuit breaker on rate-limit, red (!), or CAPTCHA."""
+        ref = (now or utc_now()).astimezone(timezone.utc)
+        tripped_iso = ref.isoformat(timespec="seconds").replace("+00:00", "Z")
+        until_dt = ref + timedelta(hours=max(0.1, float(hours)))
+        until_iso = until_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        payload = {
+            "active": True,
+            "reason": str(reason or "unknown").strip()[:300],
+            "tripped_at": tripped_iso,
+            "paused_until": until_iso,
+            "hours": float(hours),
+        }
+        self._conn.execute(
+            """
+            INSERT INTO runtime_meta (key, value, updated_at)
+            VALUES ('offense_circuit_breaker', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (json.dumps(payload, ensure_ascii=False), tripped_iso),
+        )
+        self._conn.commit()
+        return {**payload, "remaining_s": round((until_dt - ref).total_seconds(), 1)}
+
+    def clear_offense_circuit_breaker(self) -> None:
+        self._conn.execute("DELETE FROM runtime_meta WHERE key = 'offense_circuit_breaker'")
+        self._conn.commit()
+
+    def get_offense_circuit_breaker(self, *, now: datetime | None = None) -> dict[str, Any] | None:
+        """Return active circuit breaker dict if `paused_until > now`, else None."""
+        row = self._conn.execute(
+            "SELECT value FROM runtime_meta WHERE key = 'offense_circuit_breaker' LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(str(row["value"] or "{}"))
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        until_dt = parse_utc_iso(data.get("paused_until"))
+        if until_dt is None:
+            return None
+        ref = (now or utc_now()).astimezone(timezone.utc)
+        if ref >= until_dt:
+            return None
+        return {
+            **data,
+            "active": True,
+            "remaining_s": round((until_dt - ref).total_seconds(), 1),
+        }
 
     def build_report(self) -> dict[str, Any]:
         """Build a structured JSON report for AI analysis and drop-off tracking."""
