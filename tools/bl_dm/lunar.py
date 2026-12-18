@@ -190,6 +190,7 @@ SELF_ID_RE = re.compile(
 # Explicit existing-account statements in a peer message
 HAS_ACCOUNT_EXPLICIT_RE = re.compile(
     r"(?:มีบัญชี(?:อยู่แล้ว)?|มีพอร์ต(?:อยู่แล้ว)?|มีอยู่แล้ว|"
+    r"เปิด(?:ใหม่|เพิ่ม)?แล้ว[^\n]*(?:พอร์ต|พอท|บัญชี)|เทรด(?:อยู่)?(?:พอร์ต|พอท|บัญชี)(?:เดิม|เก่า)|"
     r"เทรด\s*(?:exness|xm|เอ็กซ์เนส|เอ็กเนส|เอ็กซ์เอ็ม)|"
     r"ใช้\s*(?:exness|xm|เอ็กซ์เนส|เอ็กเนส|เอ็กซ์เอ็ม)\s*อยู่|"
     r"เปิด(?:บัญชี|พอร์ต)ไว้แล้ว|ลูกค้าเก่า)",
@@ -1686,6 +1687,11 @@ def plan_lunar_turn_or_agno(
         return plan_lunar_turn(messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
 
     facts = extract_conversation_facts(turns)
+    earlier_user_questions = [
+        t.text.strip()
+        for t in turns[:-1]
+        if t.direction == "in" and PEER_QUESTION_RE.search(t.text or "")
+    ]
     facts_summary = {
         "intent": facts.intent,
         "broker": facts.broker,
@@ -1694,22 +1700,35 @@ def plan_lunar_turn_or_agno(
         "exness_route_preference": facts.exness_route_preference,
         "mt5_id": facts.mt5_id,
         "had_admin_turn": any(t.direction == "out" for t in turns),
+        "earlier_user_questions": earlier_user_questions[-4:],
     }
 
-    hist_lines: list[str] = []
-    for idx, t in enumerate(turns[-12:], 1):
-        role_lbl = "Customer" if t.direction == "in" else "Admin"
-        hist_lines.append(f"{idx}. {role_lbl}: {t.text.strip()}")
+    transcript_lines: list[str] = []
+    for m in norm[-40:]:
+        b_txt = (m.text or "").strip()
+        if not b_txt:
+            b_txt = "[IMAGE]" if m.has_image else ("[VIDEO]" if m.has_video else "")
+        if not b_txt:
+            continue
+        role_tag = "[USER]" if m.direction == "in" else "[ADMIN]"
+        transcript_lines.append(f"{role_tag}: {b_txt}")
+
+    full_message_for_agno = (
+        "[FULL_THREAD_TRANSCRIPT]\n"
+        + "\n".join(transcript_lines)
+        + f"\n\n[LATEST_USER_MESSAGE_TO_ANSWER_NOW]\n{peer_text}"
+    )[:5800]
 
     payload: dict[str, Any] = {
         "channel": "bl_tiktok_dm",
         "customer_id": (customer_id or display_name or "tiktok_dm_peer")[:120],
         "display_name": (display_name or customer_id or "Trader")[:120],
-        "message": peer_text[:2000],
+        "message": full_message_for_agno,
         "deliver_via_winbox": False,
         "dry_run_escalation": True,
         "metadata": {
-            "conversation_history": "\n".join(hist_lines),
+            "conversation_history": "\n".join(transcript_lines),
+            "extracted_facts": facts_summary,
             "broker_hint": facts.broker or "",
             "intent_hint": facts.intent or "",
             "mt5_id_hint": facts.mt5_id or "",

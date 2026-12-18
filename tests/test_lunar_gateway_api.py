@@ -382,3 +382,114 @@ def test_lunar_agno_tiktok_comment_and_dm_primary_wiring_and_kb_fixes() -> None:
     )
     assert fb_old_port.action == "reply"
     assert "พอร์ตเก่า" in fb_old_port.reply_text and "MT5" in fb_old_port.reply_text
+
+
+def test_full_thread_transcript_and_avatarless_outbound_double_reply_guard(tmp_path: Path) -> None:
+    from tools.bl_dm.browser import DmMessage, ThreadState
+    from tools.bl_dm.cli import _reconcile_dm_messages_with_ledger, run_defense
+    from tools.bl_dm.intent import load_config
+    from tools.bl_dm.ledger import DMLedger
+    from tools.bl_dm.lunar import plan_lunar_turn_or_agno
+
+    # 1. Full Thread Transcript ([USER]: / [ADMIN]:) + extracted_facts sent in payload["message"]
+    captured_payloads: list[dict[str, Any]] = []
+
+    def capture_transport(url: str, body: dict[str, Any]) -> dict[str, Any]:
+        captured_payloads.append(body)
+        return {
+            "ok": True,
+            "action": "reply",
+            "confidence": 0.96,
+            "bubbles": [
+                "เทรดในพอร์ตเก่าที่เปิดก่อนผูกพาร์ทเนอร์รีเบตจะยังไม่เข้าครับ ต้องโอนเงินภายในมาเทรดพอร์ต MT5 ที่เปิดเพิ่มใหม่หลังผูกพาร์ทเนอร์ครับ"
+            ],
+            "reason": "answered_pending_old_port_q",
+            "model_used": "gemini-3-flash-preview",
+            "tool_calls": [{"agent": "LuNar", "tool_name": "check_reply_policy_compliance"}],
+        }
+
+    dec = plan_lunar_turn_or_agno(
+        [
+            {"direction": "in", "text": "เปิดแล้วแต่เทรดอยู่พอทเดิม จะได้รีเบทไหมครับ"},
+            {"direction": "out", "text": "สวัสดีครับ ตอนนี้เทรดใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ"},
+            {"direction": "in", "text": "Exness ครับ"},
+            {"direction": "out", "text": "เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ"},
+            {"direction": "in", "text": "ไม่เคยครับ"},
+        ],
+        customer_id="conv-full-1",
+        display_name="SynthFull",
+        agno_url="http://127.0.0.1:18791",
+        agno_transport=capture_transport,
+    )
+    assert dec.action == "reply"
+    sent_msg = captured_payloads[0]["message"]
+    assert "[FULL_THREAD_TRANSCRIPT]" in sent_msg
+    assert "[USER]: เปิดแล้วแต่เทรดอยู่พอทเดิม จะได้รีเบทไหมครับ" in sent_msg
+    assert "[ADMIN]: เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ" in sent_msg
+    assert "[USER]: ไม่เคยครับ" in sent_msg
+    ef = captured_payloads[0]["metadata"]["extracted_facts"]
+    assert ef["broker"] == "exness"
+    assert ef["has_existing_account"] is True
+    assert "เปิดแล้วแต่เทรดอยู่พอทเดิม จะได้รีเบทไหมครับ" in ef["earlier_user_questions"]
+
+    # 2. Hard P0 Guard: even if TikTok DOM omitted our avatar on our trailing bubble (so DOM reads direction='in'),
+    # ledger reconciliation detects it was our own outbound bubble and skips (`already_replied`, 0 duplicate sends)!
+    reconciled = _reconcile_dm_messages_with_ledger(
+        [
+            DmMessage(direction="in", text="Exness ครับ", kind="text"),
+            DmMessage(direction="in", text="เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ", kind="text"),  # avatarless out bubble
+        ],
+        [
+            {"direction": "out", "text": "เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ"},
+            {"direction": "in", "text": "Exness ครับ"},
+            {"direction": "in", "text": "เปิดแล้วแต่เทรดอยู่พอทเดิม จะได้รีเบทไหมครับ"},
+        ],
+    )
+    assert reconciled[-1]["direction"] == "out"
+    assert reconciled[0]["text"] == "เปิดแล้วแต่เทรดอยู่พอทเดิม จะได้รีเบทไหมครับ"
+
+    sent_live: list[list[str]] = []
+
+    class _StubBrowser:
+        dry_run = False
+
+        def read_conversation(self, cid: str, *, allow_unread: bool = False, folder: str = "auto") -> ThreadState:
+            return ThreadState(
+                handle="synth_wait_user",
+                conv_id=cid,
+                folder=folder,
+                exists=True,
+                messages=[
+                    DmMessage(direction="in", text="Exness ครับ", kind="text"),
+                    DmMessage(direction="in", text="เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ", kind="text"),
+                ],
+            )
+
+        def reply_conversation(self, cid: str, parts: list[str], *, folder: str = "auto") -> dict[str, Any]:
+            sent_live.append(list(parts))
+            return {"conv_id": cid, "handle": "synth_wait_user", "parts": parts, "sent_parts": len(parts), "status": "sent"}
+
+    with DMLedger(tmp_path / "dm_guard_state") as ledger:
+        conv = ledger.upsert_conversation("synth_wait_user", external_id="c-guard-1", stage="replied")
+        ledger.record_message(
+            conversation_id=conv["id"],
+            user_handle="synth_wait_user",
+            direction="out",
+            mode="defense",
+            intent="rebate",
+            text="เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ",
+            status="sent",
+        )
+        out = run_defense(
+            [],
+            ledger=ledger,
+            config=load_config(),
+            browser=_StubBrowser(),  # type: ignore[arg-type]
+            private_vars={},
+            live=True,
+            conv_targets=[{"conv_id": "c-guard-1", "folder": "inbox"}],
+            engine="lunar",
+        )
+        assert out["handled"][0]["action"] == "none"
+        assert out["handled"][0]["reason"] == "already_replied"
+        assert sent_live == []

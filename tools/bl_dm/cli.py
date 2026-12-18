@@ -1391,6 +1391,74 @@ def _inbound_external_id(handle: str, text: str) -> str:
     return f"in:{digest}"
 
 
+def _reconcile_dm_messages_with_ledger(
+    dom_messages: Sequence[DmMessage],
+    ledger_messages_newest_first: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Reconcile live DOM bubbles with `bl_dm.sqlite3` message ledger:
+    1. Re-tag any DOM bubble whose normalized text matches a recorded `direction=='out'` admin message
+       (fixes consecutive TikTok Web DM bubbles where TikTok hides our avatar link).
+    2. Prepend earlier recorded ledger messages that scrolled above TikTok's virtualized DOM viewport
+       so LuNar Agno receives the complete room transcript without context amnesia."""
+    known_out_norms: set[str] = set()
+    chron_ledger: list[dict[str, Any]] = []
+    for rm in reversed(list(ledger_messages_newest_first or [])):
+        r_dir = str(rm.get("direction") or "").strip().lower()
+        r_txt = str(rm.get("text") or "").strip()
+        if not r_txt or r_dir not in ("in", "out"):
+            continue
+        for line_part in [ln.strip() for ln in r_txt.splitlines() if ln.strip()] or [r_txt]:
+            norm_p = normalize_preview_text(line_part)
+            if r_dir == "out" and len(norm_p) >= 4:
+                known_out_norms.add(norm_p)
+            chron_ledger.append(
+                {
+                    "direction": r_dir,
+                    "text": line_part,
+                    "is_text": True,
+                    "has_image": False,
+                    "has_video": False,
+                }
+            )
+
+    dom_items: list[dict[str, Any]] = []
+    dom_norms_seen: set[str] = set()
+    for m in dom_messages:
+        txt = m.text if m.kind in ("text", "") else ""
+        norm_t = normalize_preview_text(txt) if txt else ""
+        eff_dir = m.direction
+        if eff_dir == "in" and norm_t and len(norm_t) >= 4 and norm_t in known_out_norms:
+            eff_dir = "out"
+        if norm_t:
+            dom_norms_seen.add(norm_t)
+        dom_items.append(
+            {
+                "direction": eff_dir,
+                "text": txt,
+                "is_text": m.kind in ("text", "") and bool(m.text),
+                "has_image": bool(m.has_image or m.kind == "image"),
+                "has_video": bool(m.kind == "video"),
+            }
+        )
+
+    if not chron_ledger:
+        return dom_items
+
+    # Prepend earlier ledger turns that occurred BEFORE the earliest visible DOM bubble
+    first_dom_norm = next(
+        (normalize_preview_text(d["text"]) for d in dom_items if d.get("text") and normalize_preview_text(d["text"])),
+        "",
+    )
+    prefix: list[dict[str, Any]] = []
+    for lm in chron_ledger:
+        lnorm = normalize_preview_text(lm["text"])
+        if first_dom_norm and lnorm == first_dom_norm:
+            break
+        if lnorm and lnorm not in dom_norms_seen:
+            prefix.append(lm)
+    return prefix + dom_items
+
+
 def _dm_messages_for_lunar(messages: Sequence[DmMessage]) -> list[dict[str, Any]]:
     return [
         {
@@ -1439,24 +1507,31 @@ def _handle_opened_defense_thread(
         return {**base, "action": "needs_human", "reason": f"thread_unreadable:{state.detail}"}
     if not state.exists:
         return {**base, "action": "none", "reason": "no_thread"}
-    if state.messages and state.messages[-1].direction == "out":
-        if (live and not browser.dry_run) or ledger.get_conversation(
-            user_handle=handle,
-            external_id=conv_id or None,
-        ) is not None:
-            ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
-            # Operator manually answered in DOM -> clear any open `needs_human` lock!
-            if not _DM_HOLDING_ACK_RE.search(state.messages[-1].text or ""):
-                ledger.clear_needs_human(handle)
-            if effective_preview:
-                ledger.update_last_handled_preview(handle, effective_preview, external_id=conv_id or None)
-        return {**base, "action": "none", "reason": "already_replied"}
 
     existing_conv_before, recent_msgs_before = ledger.get_conversation_and_recent_messages(
         external_id=conv_id or None,
         user_handle=handle or None,
-        limit=6,
+        limit=30,
     )
+    reconciled_lunar_msgs = _reconcile_dm_messages_with_ledger(state.messages, recent_msgs_before)
+
+    # Hard P0 Guard: NEVER double-reply in defense mode when the latest message in the thread is ours
+    # (checks DOM direction=='out', 'You:'/'คุณ:' sidebar preview, AND ledger-reconciled trailing bubble).
+    last_is_our_outbound = bool(
+        (state.messages and state.messages[-1].direction == "out")
+        or (reconciled_lunar_msgs and reconciled_lunar_msgs[-1]["direction"] == "out")
+        or is_outbound_preview(sidebar_preview)
+    )
+    if last_is_our_outbound:
+        if (live and not browser.dry_run) or existing_conv_before is not None:
+            ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
+            # Operator manually answered in DOM -> clear any open `needs_human` lock!
+            if not _DM_HOLDING_ACK_RE.search(last_msg_text or ""):
+                ledger.clear_needs_human(handle)
+            if effective_preview:
+                ledger.update_last_handled_preview(handle, effective_preview, external_id=conv_id or None)
+        return {**base, "action": "none", "reason": "already_replied", "last_direction": "out"}
+
     had_open_needs_human = bool(existing_conv_before and int(existing_conv_before.get("needs_human") or 0) == 1)
 
     last_out_texts: list[str] = []
@@ -1601,7 +1676,7 @@ def _handle_opened_defense_thread(
 
     if engine == "lunar":
         lunar_decision = plan_lunar_turn_or_agno(
-            _dm_messages_for_lunar(state.messages),
+            reconciled_lunar_msgs,
             customer_id=conv_id or handle,
             display_name=state.display_name or handle,
             private_vars=private_vars,

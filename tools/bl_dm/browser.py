@@ -2863,6 +2863,38 @@ def _bubble_direction(row: Any, self_handle: str = "black_liquidity") -> str:
             handle = _handle_from_text(href)
             if handle:
                 return "out" if handle.casefold() == norm_self else "in"
+
+    # Consecutive bubbles in TikTok Web DM often omit the `<a href='/@...'>` avatar on 2nd/3rd bubbles;
+    # inspect computed flex alignment / horizontal position relative to parent before defaulting to 'in'.
+    eval_fn = getattr(row, "evaluate", None)
+    if callable(eval_fn):
+        try:
+            align_dir = eval_fn(
+                """(el) => {
+                  const cs = window.getComputedStyle(el);
+                  if (cs.flexDirection === 'row-reverse' || cs.justifyContent === 'flex-end' || cs.alignSelf === 'flex-end') {
+                    return 'out';
+                  }
+                  const p = el.parentElement;
+                  if (p) {
+                    const pcs = window.getComputedStyle(p);
+                    if (pcs.alignItems === 'flex-end') return 'out';
+                    const pr = p.getBoundingClientRect();
+                    const child = el.firstElementChild || el;
+                    const cr = child.getBoundingClientRect();
+                    if (pr.width > 120 && cr.width > 0 && cr.width < pr.width * 0.92) {
+                      const leftGap = cr.left - pr.left;
+                      const rightGap = pr.right - cr.right;
+                      if (leftGap > rightGap + 40) return 'out';
+                    }
+                  }
+                  return '';
+                }"""
+            )
+            if align_dir == "out":
+                return "out"
+        except Exception:
+            pass
     return "in"
 
 
