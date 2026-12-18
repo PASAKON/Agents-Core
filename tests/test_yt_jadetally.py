@@ -242,3 +242,183 @@ def test_unanswered_comments_filter_and_secret_redaction():
     unanswered = client.list_comments("vid_S2EP02", unanswered_only=True)
     assert len(unanswered) == 1
     assert unanswered[0]["comment_id"] == "c_unanswered"
+
+
+def test_upload_returns_0_with_warning_when_thumbnail_or_playlist_fails_after_video_insert(
+    tmp_path: Path, monkeypatch
+):
+    mp4 = tmp_path / "ep77.mp4"
+    mp4.write_bytes(b"0123456789ABCDEF" * 64)
+    cover = tmp_path / "ep77_cover.png"
+    cover.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+    desc_file = tmp_path / "ep77_desc.txt"
+    desc_file.write_text(
+        "เบื้องหลังตลาดการเงินและความจริงเรื่องสเปรด\nภาพและเสียงสร้างด้วย AI\n#BLACKLIQUIDITY #เทรดทอง",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("YOUTUBE_JADETALLY_CLIENT_ID_RW", "cid")
+    monkeypatch.setenv("YOUTUBE_JADETALLY_CLIENT_SECRET_RW", "csec")
+    monkeypatch.setenv("YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW", "1//bl_rt")
+
+    monkeypatch.setattr(
+        yt.YouTubeClient,
+        "resumable_upload_video",
+        lambda self, video_path, metadata, parts="snippet,status": {"id": "UYvrR6xi1Gg"},
+    )
+
+    def fail_set_thumbnail(self, video_id: str, image_path: Path):
+        raise yt.YouTubeCLIError(
+            "YouTube API POST thumbnails/set failed (HTTP 403): "
+            "The authenticated user doesn't have permissions to upload and set custom video thumbnails"
+        )
+
+    def fail_add_playlist(self, video_id: str, playlist_id: str):
+        raise yt.YouTubeCLIError("YouTube API POST playlistItems failed (HTTP 404): playlistNotFound")
+
+    monkeypatch.setattr(yt.YouTubeClient, "set_thumbnail", fail_set_thumbnail)
+    monkeypatch.setattr(yt.YouTubeClient, "add_to_playlist", fail_add_playlist)
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    monkeypatch.setattr("sys.stdout", out_buf)
+    monkeypatch.setattr("sys.stderr", err_buf)
+
+    rc = yt.main(
+        [
+            "--channel",
+            "blackliquidity",
+            "upload",
+            "--video",
+            str(mp4),
+            "--title",
+            "แฉกลไกสเปรด EP.77 ทำไมไม้สั้นเสียเปรียบ",
+            "--description-file",
+            str(desc_file),
+            "--privacy",
+            "public",
+            "--thumbnail",
+            str(cover),
+            "--playlist-id",
+            "PLMissing123",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out_buf.getvalue())
+    assert payload["ok"] is True
+    assert payload["video_id"] == "UYvrR6xi1Gg"
+    assert payload["shorts_url"] == "https://www.youtube.com/shorts/UYvrR6xi1Gg"
+    assert payload["thumbnail_set"] is False
+    assert "custom video thumbnails" in payload["thumbnail_warning"]
+    assert payload["playlist_added"] is None
+    assert "playlistNotFound" in payload["playlist_warning"]
+    err_text = err_buf.getvalue()
+    assert "WARNING: custom thumbnail skipped for uploaded video UYvrR6xi1Gg" in err_text
+
+
+def test_standalone_thumbnail_verb_still_fails_nonzero_on_403(tmp_path: Path, monkeypatch):
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+
+    monkeypatch.setenv("YOUTUBE_JADETALLY_CLIENT_ID_RW", "cid")
+    monkeypatch.setenv("YOUTUBE_JADETALLY_CLIENT_SECRET_RW", "csec")
+    monkeypatch.setenv("YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW", "1//bl_rt")
+
+    def fail_set_thumbnail(self, video_id: str, image_path: Path):
+        raise yt.YouTubeCLIError(
+            "YouTube API POST thumbnails/set failed (HTTP 403): "
+            "The authenticated user doesn't have permissions to upload and set custom video thumbnails"
+        )
+
+    monkeypatch.setattr(yt.YouTubeClient, "set_thumbnail", fail_set_thumbnail)
+    err_buf = io.StringIO()
+    monkeypatch.setattr("sys.stderr", err_buf)
+
+    rc = yt.main(
+        [
+            "--channel",
+            "blackliquidity",
+            "thumbnail",
+            "--video-id",
+            "UYvrR6xi1Gg",
+            "--image",
+            str(cover),
+        ]
+    )
+    assert rc == 2
+    assert "ERROR:" in err_buf.getvalue()
+
+
+def test_bl_multi_drip_records_published_without_retry_when_thumbnail_skipped(tmp_path: Path):
+    import subprocess
+    from tools import bl_multi_drip as drip
+
+    manifest_file = tmp_path / "manifest.json"
+    manifest_file.write_text(
+        json.dumps(
+            {
+                "episodes": [
+                    {
+                        "episode_id": "BL_EP77",
+                        "video_path": "/tmp/ep77.mp4",
+                        "title": "แฉกลไกสเปรด EP.77 ทำไมไม้สั้นเสียเปรียบ",
+                        "description": "ความจริงเรื่องสเปรด ภาพและเสียงสร้างด้วย AI",
+                        "tags": ["#BLACKLIQUIDITY", "#เทรดทอง"],
+                        "thumbnail_path": "/tmp/ep77_cover.png",
+                        "platforms": ["youtube"],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "state"
+    calls = {"n": 0}
+
+    def fake_yt_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        calls["n"] += 1
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps(
+                {
+                    "ok": True,
+                    "video_id": "UYvrR6xi1Gg",
+                    "shorts_url": "https://www.youtube.com/shorts/UYvrR6xi1Gg",
+                    "thumbnail_set": False,
+                    "thumbnail_warning": "HTTP 403 custom video thumbnails",
+                }
+            ),
+            stderr="yt_jadetally: WARNING: custom thumbnail skipped for uploaded video UYvrR6xi1Gg\n",
+        )
+
+    r1 = drip.plan_and_run_drip(
+        manifest_path=manifest_file,
+        state_dir=state_dir,
+        slots_csv="09:30,14:30,19:30",
+        live=True,
+        use_infisical=False,
+        now_dt=drip.parse_now("2026-12-18T15:02:00+07:00"),
+        runner=fake_yt_runner,
+    )
+    assert r1["ok"] is True
+    assert calls["n"] == 1
+    assert r1["dispatches"][0]["event"] == "published_youtube"
+    assert r1["dispatches"][0]["video_id"] == "UYvrR6xi1Gg"
+    assert r1["dispatches"][0]["thumbnail_warning"] == "HTTP 403 custom video thumbnails"
+
+    # Second tick must skip as already published (zero duplicate uploads!)
+    r2 = drip.plan_and_run_drip(
+        manifest_path=manifest_file,
+        state_dir=state_dir,
+        slots_csv="09:30,14:30,19:30",
+        live=True,
+        use_infisical=False,
+        now_dt=drip.parse_now("2026-12-18T15:10:00+07:00"),
+        runner=fake_yt_runner,
+    )
+    assert r2["ok"] is True
+    assert calls["n"] == 1
+    assert r2["dispatches"][0]["event"] == "skipped_already_published"
+

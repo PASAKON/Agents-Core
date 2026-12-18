@@ -1433,7 +1433,7 @@ def plan_and_run_drip(
                             quota_date=today_iso,
                             last_error=None,
                         )
-                        ok_evt = {
+                        ok_evt: dict[str, Any] = {
                             "event": "published_youtube",
                             "episode_id": ep_id,
                             "platform": "youtube",
@@ -1441,6 +1441,12 @@ def plan_and_run_drip(
                             "url": url,
                             "yt_quota_units": YT_QUOTA_UNITS_PER_UPLOAD,
                         }
+                        if "thumbnail_set" in payload:
+                            ok_evt["thumbnail_set"] = bool(payload.get("thumbnail_set"))
+                        if payload.get("thumbnail_warning"):
+                            ok_evt["thumbnail_warning"] = str(payload["thumbnail_warning"])
+                        if payload.get("playlist_warning"):
+                            ok_evt["playlist_warning"] = str(payload["playlist_warning"])
                         ledger.append_event(ok_evt)
                         dispatches.append(ok_evt)
                     else:
