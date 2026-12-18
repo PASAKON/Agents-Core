@@ -360,22 +360,25 @@ def test_lifetime_one_cold_dm_dedup_across_sent_and_privacy_blocked(tmp_path: Pa
 def test_strict_offense_pacing_window_caps_and_jitter(tmp_path: Path) -> None:
     st = _approved_state(tmp_path)
     rng = random.Random(99)
+    day_ref = datetime(2026, 12, 18, 12, 0, tzinfo=TH_TZ)
+    night_ref = datetime(2026, 12, 19, 2, 0, tzinfo=TH_TZ)
     for _ in range(30):
-        g = next_offense_gap_sec(rng=rng)
-        assert 90.0 <= g <= 240.0
+        g_day = next_offense_gap_sec(rng=rng, now=day_ref)
+        assert 90.0 <= g_day <= 240.0
+        g_night = next_offense_gap_sec(rng=rng, now=night_ref)
+        assert 120.0 <= g_night <= 300.0
 
     with DMLedger(st) as ledger:
-        before_8 = datetime(2026, 12, 18, 7, 59, tzinfo=TH_TZ)
+        at_2am = datetime(2026, 12, 18, 2, 15, tzinfo=TH_TZ)
         at_8 = datetime(2026, 12, 18, 8, 0, tzinfo=TH_TZ)
-        at_2159 = datetime(2026, 12, 18, 21, 59, tzinfo=TH_TZ)
-        at_22 = datetime(2026, 12, 18, 22, 0, tzinfo=TH_TZ)
+        at_23 = datetime(2026, 12, 18, 23, 30, tzinfo=TH_TZ)
 
-        assert check_offense_pace(ledger=ledger, now=before_8).reason == "outside_active_hours"
-        assert check_offense_pace(ledger=ledger, now=at_22).reason == "outside_active_hours"
+        # 24/7 Always-On: both late-night and daytime are allowed under 2-speed anti-ban pacing
+        assert check_offense_pace(ledger=ledger, now=at_2am).allowed is True
         assert check_offense_pace(ledger=ledger, now=at_8).allowed is True
-        assert check_offense_pace(ledger=ledger, now=at_2159).allowed is True
+        assert check_offense_pace(ledger=ledger, now=at_23).allowed is True
 
-        # Record 3 offense sends within the last hour (spaced by 10 minutes)
+        # Record 3 offense sends within the last daytime hour (spaced by 10 minutes)
         base_t = datetime(2026, 12, 18, 10, 0, tzinfo=TH_TZ).astimezone(timezone.utc)
         for i in range(3):
             u = f"paced_user_{i}"
@@ -397,9 +400,28 @@ def test_strict_offense_pacing_window_caps_and_jitter(tmp_path: Path) -> None:
         too_soon = base_t + timedelta(minutes=20, seconds=30)
         assert check_offense_pace(ledger=ledger, now=too_soon, per_hour=4).reason == "gap_not_elapsed"
 
-        # Hourly cap check (3/hr reached)
+        # Daytime hourly cap check (3/hr reached)
         after_gap = base_t + timedelta(minutes=25)
         assert check_offense_pace(ledger=ledger, now=after_gap, per_hour=3).reason == "offense_hour_cap"
+
+        # Nighttime slow-gear check (00:00-06:59 TH caps at 2/hr and >=120s gap)
+        night_t = datetime(2026, 12, 19, 1, 0, tzinfo=TH_TZ).astimezone(timezone.utc)
+        for j in range(2):
+            u = f"night_user_{j}"
+            ts_j = (night_t + timedelta(minutes=j * 10)).isoformat(timespec="seconds").replace("+00:00", "Z")
+            conv = ledger.upsert_conversation(u, intent="rebate", stage="dm_first_sent", now_iso=ts_j)
+            ledger.record_message(
+                conversation_id=conv["id"],
+                user_handle=u,
+                direction="out",
+                mode="offense",
+                first_message=True,
+                intent="rebate",
+                text=f"สวัสดีครับ เห็นคอมเมนต์สนใจรีเบต เทรดโบรกไหนอยู่ครับ {j}",
+                ts=ts_j,
+                status="sent",
+            )
+        assert check_offense_pace(ledger=ledger, now=night_t + timedelta(minutes=15), per_hour=3).reason == "offense_hour_cap"
 
         # Fill up to 12 in 24h across earlier hours -> hits offense_day_cap
         for i in range(3, 12):
@@ -575,7 +597,7 @@ def test_comment_flow_step1_dm_first_branches_to_step2a_and_step2b_and_leaves_ge
             return {
                 "outcome": "sent",
                 "opener_text": "สวัสดีครับ เห็นคอมเมนต์สนใจเรื่องคืนค่าสเปรด ตอนนี้เทรดอยู่กับโบรกเกอร์ไหนครับ",
-                "writer": "gemini/gemini-2.5-flash",
+                "writer": "gemini/gemini-3-flash-preview",
                 "sent": True,
             }
         return {

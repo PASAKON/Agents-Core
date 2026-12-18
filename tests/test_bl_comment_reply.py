@@ -954,6 +954,9 @@ class TestPageMarkers:
 
     def test_verification_and_limit_markers_are_different_things(self):
         assert m.has_verification_marker("Drag the slider to verify") and not m.has_verification_marker("hello")
+        assert m.has_verification_marker("เลื่อนเพื่อยืนยัน")
+        assert m.has_verification_marker("ยืนยันตัวตนเพื่อดำเนินการต่อ")
+        assert not m.has_verification_marker("สำหรับคนที่มีบัญชี XM อยู่แล้ว ไม่ต้องสมัครหรือยืนยันตัวตนใหม่")
         assert m.has_limit_marker("You're sending messages too fast. Try again later.")
         assert m.has_limit_marker("บัญชีของคุณถูกจำกัดชั่วคราว") and not m.has_limit_marker("ส่งข้อความสำเร็จ")
         assert not m.has_limit_marker("Drag the slider to verify")

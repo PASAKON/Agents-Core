@@ -5,7 +5,7 @@
 # - Outbound: 100% Winbox chat.line.biz (winbox:9285, tab-isolated) -> 0 LINE Messaging API quota.
 # - Gear 2: 20-minute holdtime (`standby_until = now + 20m`, 0-token 25s poll while active).
 [Unit]
-Description=BLACK LIQUIDITY LINE OA (@484hmkqs) Unified Care 2-Gear Runner (07:00-23:30 Asia/Bangkok)
+Description=BLACK LIQUIDITY LINE OA (@484hmkqs) Unified Care 2-Gear Runner (24/7 Always-On Asia/Bangkok)
 After=network-online.target
 Wants=network-online.target
 

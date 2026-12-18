@@ -6,11 +6,13 @@ Implements CEO & COO Order (2026-12-18 20:39 TH, `COO_Standard_LunarChatClosing`
 2. 0 Follow: NEVER click Follow to unlock chat.
 3. 1 Cold DM per User Lifetime: enforces BOTH `DMLedger` (`offense_attempts` + `messages` + `conversations`
    + `bl_comment_reply` `ledger.sqlite3`) AND live TikTok DM transcript empty check before typing.
-4. Strict Offense Pacing: max `3-4` users/hour (default 3), max `12-15` users/day (default 12),
-   active ONLY `08:00-22:00` Asia/Bangkok, randomized `90-240s` inter-DM delay.
+4. 2-Speed 24/7 Anti-Ban Offense Pacing (CEO 2026-12-19 01:26 TH):
+   - Day (`07:00-23:59` Asia/Bangkok): max `3-4` users/hour (default 3), `90-240s` inter-DM jitter.
+   - Night (`00:00-06:59` Asia/Bangkok): max `1-2` users/hour (default 2), `120-300s` inter-DM jitter.
+   - Rolling 24h cap: max `20` users/24h (default 20).
 5. LuNar Phase 1 Turn-1 Opener: 1 short friendly bubble asking which broker they trade or offering help
    (ZERO links/domains, ZERO `%`, ZERO partner codes, ZERO emojis, <=1 question), Google Gemini API
-   (`GEMINI_API_KEY`, `gemini-2.5-flash`) primary -> OpenRouter (`OPENROUTER_WORKER_API_KEY` /
+   (`GEMINI_API_KEY`, `gemini-3-flash-preview`) primary -> OpenRouter (`OPENROUTER_WORKER_API_KEY` /
    `OPENROUTER_API_KEY`) fallback -> curated human template pool, with `< 0.85` similarity guard.
 6. 24-Hour Offense Circuit Breaker: trips immediately on rate-limit toast, red `(!)` delivery failure,
    or any CAPTCHA / verification wall (NEVER solves or clicks any CAPTCHA), pausing Offense DM for 24h
@@ -44,18 +46,23 @@ from tools.desktop_ops.ledger import fingerprint, similarity
 
 TH_TZ = ZoneInfo("Asia/Bangkok")
 
-OFFENSE_ACTIVE_START = time(8, 0)
-OFFENSE_ACTIVE_END = time(22, 0)
+OFFENSE_NIGHT_START = time(0, 0)
+OFFENSE_NIGHT_END = time(7, 0)
+OFFENSE_ACTIVE_START = time(0, 0)
+OFFENSE_ACTIVE_END = time(23, 59, 59)
 DEFAULT_OFFENSE_PER_HOUR = 3
-DEFAULT_OFFENSE_PER_DAY = 12
+DEFAULT_OFFENSE_NIGHT_PER_HOUR = 2
+DEFAULT_OFFENSE_PER_DAY = 20
 DEFAULT_OFFENSE_GAP_MIN_S = 90.0
 DEFAULT_OFFENSE_GAP_MAX_S = 240.0
+DEFAULT_OFFENSE_NIGHT_GAP_MIN_S = 120.0
+DEFAULT_OFFENSE_NIGHT_GAP_MAX_S = 300.0
 OFFENSE_SIMILARITY_MAX = 0.85
 
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3-flash-preview"
 GEMINI_URL_TMPL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_DEFAULT_MODEL = "google/gemini-2.5-flash"
+OPENROUTER_DEFAULT_MODEL = "google/gemini-3-flash-preview"
 
 # ── Interest-Only Keyword & Anti-Debate Filters ────────────────────────────────────────────────
 
@@ -594,7 +601,7 @@ def generate_offense_opener(
     """Generate 1 validated LuNar Phase 1 opener bubble `< similarity_threshold` vs `avoid_texts`.
 
     Order:
-      1. Google Gemini API (`GEMINI_API_KEY`, `gemini-2.5-flash`) when `use_llm=True` and key present
+      1. Google Gemini API (`GEMINI_API_KEY`, `gemini-3-flash-preview`) when `use_llm=True` and key present
       2. OpenRouter API (`OPENROUTER_WORKER_API_KEY` or `OPENROUTER_API_KEY`) fallback
       3. Wide curated human-voice template pool (0 tokens, deterministic fallback)
     Returns `(opener_text, writer_source)`.
@@ -744,7 +751,7 @@ def pick_dm_blocked_comment_reply(
     )
 
 
-# ── Strict Offense Pacing (08:00-22:00 Asia/Bangkok, 3-4/hr, 12-15/day, 90-240s jitter) ────────
+# ── 2-Speed 24/7 Anti-Ban Offense Pacing (Day 07-24 <=3-4/hr 90-240s; Night 00-07 <=1-2/hr 120-300s; <=20/24h) ─
 
 @dataclass(frozen=True)
 class OffensePaceDecision:
@@ -754,13 +761,26 @@ class OffensePaceDecision:
     detail: str = ""
 
 
+def is_offense_night_window(
+    now: datetime,
+    *,
+    night_start: time = OFFENSE_NIGHT_START,
+    night_end: time = OFFENSE_NIGHT_END,
+) -> bool:
+    """True iff `now` in `Asia/Bangkok` falls within late-night slow-gear `[00:00, 07:00)`."""
+    local_t = now.astimezone(TH_TZ).time()
+    return night_start <= local_t < night_end
+
+
 def in_offense_active_window(
     now: datetime,
     *,
     active_start: time = OFFENSE_ACTIVE_START,
     active_end: time = OFFENSE_ACTIVE_END,
 ) -> bool:
-    """True iff `now` in `Asia/Bangkok` falls within `[08:00, 22:00)`."""
+    """24/7 Always-On (CEO 2026-12-19): True across all 24h unless caller passes a custom sub-window."""
+    if active_start == time(0, 0) and active_end >= time(23, 59):
+        return True
     local_t = now.astimezone(TH_TZ).time()
     return active_start <= local_t < active_end
 
@@ -785,12 +805,18 @@ def check_offense_pace(
     ledger: Any,
     now: datetime | None = None,
     per_hour: int = DEFAULT_OFFENSE_PER_HOUR,
+    night_per_hour: int = DEFAULT_OFFENSE_NIGHT_PER_HOUR,
     per_day: int = DEFAULT_OFFENSE_PER_DAY,
     min_gap_s: float = DEFAULT_OFFENSE_GAP_MIN_S,
+    night_min_gap_s: float = DEFAULT_OFFENSE_NIGHT_GAP_MIN_S,
     active_start: time = OFFENSE_ACTIVE_START,
     active_end: time = OFFENSE_ACTIVE_END,
 ) -> OffensePaceDecision:
-    """Enforce 24h circuit breaker, 08:00-22:00 TH window, 3-4/hr & 12-15/day caps, and >=90s gap."""
+    """Enforce 24h circuit breaker and 2-speed 24/7 anti-ban pacing:
+    - Day (`07:00-23:59 TH`): `<= 3-4/hr`, `>= 90s` gap
+    - Night (`00:00-06:59 TH`): `<= 1-2/hr`, `>= 120s` gap
+    - Rolling 24h cap: `<= 20/24h`
+    """
     ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
 
     breaker = ledger.get_offense_circuit_breaker(now=ref) if hasattr(ledger, "get_offense_circuit_breaker") else None
@@ -809,11 +835,17 @@ def check_offense_pace(
             False,
             reason="outside_active_hours",
             wait_s=round(wait_s, 1),
-            detail=f"current={local_str}; allowed=08:00-22:00 TH",
+            detail=f"current={local_str}",
         )
 
-    eff_hour_cap = max(1, min(4, int(per_hour)))
-    eff_day_cap = max(1, min(15, int(per_day)))
+    is_night = is_offense_night_window(ref)
+    if is_night:
+        eff_hour_cap = max(1, min(2, int(night_per_hour), int(per_hour)))
+        eff_min_gap = max(float(min_gap_s), float(night_min_gap_s)) if min_gap_s > 0 else 0.0
+    else:
+        eff_hour_cap = max(1, min(4, int(per_hour)))
+        eff_min_gap = float(min_gap_s)
+    eff_day_cap = max(1, min(20, int(per_day)))
 
     since_1h = (ref - timedelta(hours=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
     since_24h = (ref - timedelta(hours=24)).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -828,27 +860,28 @@ def check_offense_pace(
 
     hour_count = ledger.count_outbound_since(since_1h, mode="offense")
     if hour_count >= eff_hour_cap:
+        gear_lbl = "night" if is_night else "day"
         return OffensePaceDecision(
             False,
             reason="offense_hour_cap",
             wait_s=0.0,
-            detail=f"sent_1h={hour_count}/{eff_hour_cap}",
+            detail=f"sent_1h={hour_count}/{eff_hour_cap} ({gear_lbl})",
         )
 
     last_iso = ledger.last_outbound_at(mode="offense")
-    if last_iso:
+    if last_iso and eff_min_gap > 0:
         from tools.bl_dm.ledger import parse_utc_iso
 
         last_dt = parse_utc_iso(last_iso)
         if last_dt is not None:
             elapsed = (ref - last_dt).total_seconds()
-            if elapsed < float(min_gap_s):
-                rem = round(float(min_gap_s) - elapsed, 1)
+            if elapsed < eff_min_gap:
+                rem = round(eff_min_gap - elapsed, 1)
                 return OffensePaceDecision(
                     False,
                     reason="gap_not_elapsed",
                     wait_s=rem,
-                    detail=f"elapsed={round(elapsed, 1)}s < min_gap={min_gap_s}s",
+                    detail=f"elapsed={round(elapsed, 1)}s < min_gap={eff_min_gap}s",
                 )
 
     return OffensePaceDecision(True)
@@ -860,11 +893,16 @@ def next_offense_gap_sec(
     min_s: float = DEFAULT_OFFENSE_GAP_MIN_S,
     max_s: float = DEFAULT_OFFENSE_GAP_MAX_S,
     prev_gap_s: float | None = None,
+    now: datetime | None = None,
 ) -> float:
-    """Randomized `90-240s` inter-DM delay with non-repeating jitter."""
+    """Randomized inter-DM delay: `90-240s` during day (`07:00-23:59 TH`), `120-300s` late night (`00:00-06:59 TH`)."""
     r = rng or random.Random()
-    lo = max(90.0, float(min_s))
-    hi = max(lo + 10.0, min(240.0, float(max_s)))
+    if now is not None and is_offense_night_window(now):
+        lo = max(DEFAULT_OFFENSE_NIGHT_GAP_MIN_S, float(min_s))
+        hi = max(lo + 20.0, min(DEFAULT_OFFENSE_NIGHT_GAP_MAX_S, max(float(max_s), DEFAULT_OFFENSE_NIGHT_GAP_MAX_S)))
+    else:
+        lo = max(90.0, float(min_s))
+        hi = max(lo + 10.0, min(240.0, float(max_s)))
     for _ in range(6):
         val = round(r.uniform(lo, hi), 2)
         if prev_gap_s is None or abs(val - prev_gap_s) >= 12.0 or (hi - lo) < 25.0:

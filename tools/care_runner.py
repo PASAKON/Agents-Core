@@ -3,7 +3,7 @@
 
 Implements CEO Architecture Order (2026-12-18 16:42 TH):
   1. Hard LLM Engine Rule:
-     - Primary LLM: Google Gemini API (`GEMINI_API_KEY`, `gemini-2.5-flash`).
+     - Primary LLM: Google Gemini API (`GEMINI_API_KEY`, `gemini-3-flash-preview`).
      - Fallback LLM: OpenRouter API (`OPENROUTER_WORKER_API_KEY` / `OPENROUTER_API_KEY`).
      - ZERO `agy` CLI subprocess calls and ZERO execution through any COO session.
      - Escalates to COO (`project_head-164a50c1`) ONLY on untaught / low-confidence / back-pay /

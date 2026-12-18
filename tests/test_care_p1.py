@@ -46,12 +46,13 @@ def test_ack_dedupe_quiet_window_and_restart(setup):
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("hour,wording", [(7, NIGHT_ACK), (8, DAY_ACK), (21, DAY_ACK), (22, NIGHT_ACK), (23, NIGHT_ACK)])
+@pytest.mark.parametrize("hour,wording", [(0, DAY_ACK), (7, DAY_ACK), (8, DAY_ACK), (21, DAY_ACK), (22, DAY_ACK), (23, DAY_ACK)])
 def test_ack_hours(setup, hour, wording):
     p, now, calls = setup
     now[0] = now[0].replace(hour=hour).astimezone(timezone.utc)
     ingest(p)
     assert calls[0][1]["messages"][0]["text"] == wording
+    assert "08:00" not in wording
 
 
 def test_ten_chat_round_and_sender_wiring(setup):

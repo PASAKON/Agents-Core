@@ -74,7 +74,7 @@ def test_gemini_primary_multimodal_and_openrouter_fallback(tmp_path: Path):
     )
     assert dec["action"] == "reply"
     assert dec["_provider"] == "gemini"
-    assert dec["_model_used"] == "gemini:gemini-2.5-flash"
+    assert dec["_model_used"] == "gemini:gemini-3-flash-preview"
     assert len(calls) == 1
     called_url, called_headers, called_payload = calls[0]
     assert "gem-secret-test-key" not in called_url

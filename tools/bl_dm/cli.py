@@ -966,6 +966,7 @@ def run_offense_backfill(
                     min_s=min_gap_s,
                     max_s=max_gap_s,
                     prev_gap_s=prev_gap,
+                    now=after_now,
                 )
                 sleeper(prev_gap)
         elif outcome == "circuit_breaker_tripped":

@@ -1,8 +1,8 @@
 [Unit]
-Description=Run BLACK LIQUIDITY LINE OA (@484hmkqs) Unified Care 2-Gear sweep every 30m (07:10-23:10 Asia/Bangkok)
+Description=Run BLACK LIQUIDITY LINE OA (@484hmkqs) Unified Care 2-Gear sweep every 30m (24/7 Always-On Asia/Bangkok)
 
 [Timer]
-OnCalendar=*-*-* 07..23:10,40:00 Asia/Bangkok
+OnCalendar=*-*-* *:10,40:00 Asia/Bangkok
 RandomizedDelaySec=15s
 Persistent=true
 AccuracySec=30s

@@ -1,9 +1,9 @@
 """Unified Auto-Chat LLM Client: Google Gemini API Primary -> OpenRouter API Fallback.
 
 Implements CEO Architecture Order Rule 1 (2026-12-18 16:42 TH):
-- Primary LLM: Google Gemini API (`GEMINI_API_KEY`, default `gemini-2.5-flash`).
+- Primary LLM: Google Gemini API (`GEMINI_API_KEY`, default `gemini-3-flash-preview`).
 - Fallback LLM: OpenRouter API (`OPENROUTER_WORKER_API_KEY` or `OPENROUTER_API_KEY`,
-  default `google/gemini-2.5-flash`).
+  default `google/gemini-3-flash-preview`).
 - ZERO `agy` CLI invocation and ZERO execution through any COO session.
 - Strict Confidence & Zero-Guessing Gate: any reply below `min_confidence` (default `0.80`)
   is converted into `action='escalate'` so untaught or ambiguous turns wake COO instead of guessing.
@@ -21,8 +21,8 @@ import urllib.error
 import urllib.request
 
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
+DEFAULT_OPENROUTER_MODEL = "google/gemini-3-flash-preview"
 DEFAULT_MIN_CONFIDENCE = 0.80
 MAX_INLINE_MEDIA_BYTES = 4 * 1024 * 1024
 
