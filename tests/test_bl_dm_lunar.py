@@ -1551,6 +1551,100 @@ def test_inbox_row_preview_metadata_mailbox_fallback_and_new_message_after_escal
     _ = BlDmBrowser
 
 
+def test_kb_past_trades_before_partner_and_non_collision() -> None:
+    """CEO Q-20261218-0811-b562: pre-partner past trades ('ไม้เก่าได้ไหม', 'แล้วไม้เก่าได้มั้ยครับ / ก่อนหน้านี้',
+    'ออเดอร์เก่าได้ไหม', 'ก่อนย้ายได้ไหม', 'ย้อนหลังก่อนผูก', 'เทรดไปแล้วได้ย้อนหลังไหม') return
+    `stage='kb_past_trades_before_partner'` without colliding with general rebate or post-partner back-pay queries."""
+    pvars = {
+        "xm_rebate_code": "898DY",
+        "exness_partner_id": "1076642734510546315",
+        "line_oa_basic_id": "@484hmkqs",
+        "link_delivery_mode": "bio_link",
+    }
+    expected_reply = (
+        "ไม้เก่าก่อนผูกพาร์ทเนอร์จะไม่ได้ย้อนหลังครับ "
+        "รีบส่งเรื่องย้ายไว้ก่อนได้เลย พอพอร์ตใหม่เปิดเทรดก็ได้คืนทุกไม้เลย"
+    )
+    _assert_clean_lunar_reply(expected_reply)
+
+    base_hist = [
+        {"side": "peer", "text": "เทรดexnessไม่เคยได้รับรีเบทครับ"},
+        {
+            "side": "self",
+            "text": "ของ Exness ทำรับรีเบตได้ 2 แบบครับ สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ",
+        },
+    ]
+
+    for sample in (
+        "ไม้เก่าได้ไหม",
+        "ไม้เก่าได้มั้ยครับ",
+        "ออเดอร์เก่าได้ไหมครับ",
+        "ก่อนหน้านี้ได้ไหม",
+        "ก่อนย้ายได้ไหมครับ",
+        "ย้อนหลังก่อนผูก",
+        "ได้ย้อนหลังก่อนผูกไหมครับ",
+        "เทรดไปแล้วได้ย้อนหลังไหมครับ",
+    ):
+        dec = plan_lunar_turn(base_hist + [{"side": "peer", "text": sample}], private_vars=pvars)
+        assert dec.action == "reply", sample
+        assert dec.stage == "kb_past_trades_before_partner", sample
+        assert dec.reply_text == expected_reply, sample
+        assert dec.facts["exness_route_preference"] is None, sample
+        _assert_clean_lunar_reply(dec.reply_text)
+
+    from tools.bl_dm.lunar import PAST_TRADES_BEFORE_PARTNER_RE
+    for sample in (
+        "ไม้เก่าได้ไหม",
+        "ไม้เก่าได้มั้ย",
+        "ออเดอร์เก่าได้ไหม",
+        "ก่อนหน้านี้ได้ไหม",
+        "ก่อนย้ายได้ไหม",
+        "ย้อนหลังก่อนผูก",
+        "เทรดไปแล้วได้ย้อนหลังไหม",
+    ):
+        assert PAST_TRADES_BEFORE_PARTNER_RE.search(sample), sample
+
+    # Multi-bubble turn ('แล้วไม้เก่าได้มั้ยครับ' + 'ก่อนหน้านี้') after migration steps were already sent
+    multi_bubble_hist = base_hist + [
+        {"side": "peer", "text": "ย้ายพาร์ทเนอร์ครับ"},
+        {
+            "side": "self",
+            "text": "ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ\n1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ตพิมพ์ เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท",
+        },
+        {"side": "peer", "text": "แล้วไม้เก่าได้มั้ยครับ"},
+        {"side": "peer", "text": "ก่อนหน้านี้"},
+    ]
+    dec_multi = plan_lunar_turn(multi_bubble_hist, private_vars=pvars)
+    assert dec_multi.action == "reply"
+    assert dec_multi.stage == "kb_past_trades_before_partner"
+    assert dec_multi.reply_text == expected_reply
+    _assert_clean_lunar_reply(dec_multi.reply_text)
+
+    # Non-collision checks: general rebate, post-partner missing-payout back-pay, open-orders reassurance, partner impact
+    for non_matching in (
+        "ขอคืนค่าเสปรดจาก exness ยังไงครับ",
+        "เดือนที่แล้วรีเบตไม่เข้า เช็คย้อนหลังให้หน่อยครับ",
+        "ขอรีเบตย้อนหลังได้ไหมครับ",
+        "ติดออเดอร์อยู่ ต้องปิดบัญชีเก่าไหมครับ",
+        "ย้ายพาร์ทเนอมีผลไรมั้ยครับ",
+    ):
+        assert not PAST_TRADES_BEFORE_PARTNER_RE.search(non_matching), non_matching
+
+    dec_backpay = plan_lunar_turn(
+        base_hist + [{"side": "peer", "text": "เดือนที่แล้วรีเบตไม่เข้า เช็คย้อนหลังให้หน่อยครับ"}],
+        private_vars=pvars,
+    )
+    assert dec_backpay.action == "needs_human"
+    assert dec_backpay.stage == "escalate_coo_unknown_question"
+
+    dec_open_orders = plan_lunar_turn(
+        base_hist + [{"side": "peer", "text": "ติดออเดอร์อยู่ ต้องปิดบัญชีเก่าไหมครับ"}],
+        private_vars=pvars,
+    )
+    assert dec_open_orders.stage == "kb_open_orders_reassurance"
+
+
+
 
 
 
