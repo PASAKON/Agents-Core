@@ -22,7 +22,7 @@ Three CEO rules are enforced here (CTO-FEEDBACK 2026-12-17):
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import difflib
 import fcntl
@@ -3079,7 +3079,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "defense":
         gear2_s = int(getattr(args, "gear2_seconds", 0) or 0)
-        with (single_instance_defense_lock(args.state_dir) if gear2_s > 0 else contextmanager(lambda: iter([True]))()) as lock_ok:
+        with (single_instance_defense_lock(args.state_dir) if gear2_s > 0 else nullcontext(True)) as lock_ok:
             if not lock_ok:
                 _print({"mode": "live" if args.live else "dry_run", "skipped": "gear2_already_running",
                         "handled_count": 0, "needs_human_count": 0, "handled": []})

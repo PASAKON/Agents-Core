@@ -1039,7 +1039,34 @@ class BlDmBrowser:
 
     def _census_of(self, scope: Any) -> dict[str, int]:
         """How many nodes carry each data-e2e value inside `scope`. Attribute values and counts
-        ONLY — this is a selector census, so no message text ever enters it."""
+        ONLY — this is a selector census, so no message text ever enters it.
+
+        Uses a single in-page JS `querySelectorAll('[data-e2e]')` evaluation (~5ms) instead of
+        hundreds of per-node Playwright `nth(i).get_attribute(...)` RPCs (which stall 30s/node when
+        React re-renders while switching to Message requests). Falls back to locator scan only for
+        offline test stubs without `.evaluate`."""
+        eval_fn = getattr(scope, "evaluate", None)
+        if callable(eval_fn):
+            try:
+                vals = eval_fn(
+                    """(firstArg, secondArg) => {
+                      const root = (firstArg && typeof firstArg.querySelectorAll === 'function') ? firstArg : document;
+                      const maxN = (typeof firstArg === 'number') ? firstArg : (typeof secondArg === 'number' ? secondArg : 500);
+                      return [...root.querySelectorAll('[data-e2e]')]
+                        .slice(0, maxN)
+                        .map(n => n.getAttribute('data-e2e'))
+                        .filter(Boolean);
+                    }""",
+                    CENSUS_MAX,
+                )
+                if isinstance(vals, list):
+                    out_fast: dict[str, int] = {}
+                    for v in vals:
+                        if isinstance(v, str) and v:
+                            out_fast[v] = out_fast.get(v, 0) + 1
+                    return out_fast
+            except Exception:
+                pass
         try:
             nodes = scope.locator("[data-e2e]")
             count = min(nodes.count(), CENSUS_MAX)
