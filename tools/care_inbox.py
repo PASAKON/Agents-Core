@@ -845,9 +845,11 @@ def fetch_oa_list_local(
     except Exception:  # noqa: BLE001
         lock_cm = None
 
+    from lib.care.browser_sender import close_chrome_browser_ui_targets
     from playwright.sync_api import sync_playwright
 
     try:
+        close_chrome_browser_ui_targets(cdp_port)
         with sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
             page = browser.contexts[0].new_page()
@@ -924,12 +926,14 @@ def read_oa_chat_local(
     except Exception:  # noqa: BLE001
         lock_cm = None
 
+    from lib.care.browser_sender import close_chrome_browser_ui_targets
     from playwright.sync_api import sync_playwright
 
     slug = _slugify(chat_name)
     media_dir = Path(out_dir) if out_dir else (WORK_CARE_CONTABO / "media" / profile.account_slug / slug)
 
     try:
+        close_chrome_browser_ui_targets(cdp_port)
         with sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
             page = browser.contexts[0].new_page()
@@ -1076,11 +1080,13 @@ def capture_oa_chat_screenshot_local(
     except Exception:  # noqa: BLE001
         lock_cm = None
 
+    from lib.care.browser_sender import close_chrome_browser_ui_targets
     from playwright.sync_api import sync_playwright
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(out_path.parent, 0o700)
     try:
+        close_chrome_browser_ui_targets(cdp_port)
         with sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
             page = browser.contexts[0].new_page()

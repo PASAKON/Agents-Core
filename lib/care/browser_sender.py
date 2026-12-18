@@ -740,6 +740,37 @@ def select_or_open_oa_tab(
     return created, True
 
 
+def close_chrome_browser_ui_targets(cdp_port: int) -> int:
+    """Close Chrome 158+ `type=='browser_ui'` / `chrome://omnibox-popup*` targets before `connect_over_cdp`.
+
+    Without this pre-connect sweep, Playwright hangs 180s trying to auto-attach to `omnibox-popup.top-chrome`.
+    """
+    import urllib.request
+
+    closed = 0
+    base = f"http://127.0.0.1:{int(cdp_port)}"
+    try:
+        raw = urllib.request.urlopen(f"{base}/json/list", timeout=2.5).read().decode("utf-8", errors="ignore")
+        targets = json.loads(raw)
+        if not isinstance(targets, list):
+            return 0
+        for item in targets:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or "").strip()
+            ttype = str(item.get("type") or "").strip().lower()
+            turl = str(item.get("url") or "").strip().lower()
+            if tid and (ttype == "browser_ui" or turl.startswith("chrome://omnibox-popup")):
+                try:
+                    urllib.request.urlopen(f"{base}/json/close/{tid}", timeout=2.0).read()
+                    closed += 1
+                except Exception:
+                    pass
+    except Exception:
+        return closed
+    return closed
+
+
 class WinboxPlaywrightDriver:
     """Live Playwright CDP driver for `winbox:9285` (`line-oa-win` via `127.0.0.1:19285`).
 
@@ -832,6 +863,7 @@ class WinboxPlaywrightDriver:
 
         from playwright.sync_api import sync_playwright
 
+        close_chrome_browser_ui_targets(self.local_cdp_port)
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.local_cdp_port}")
         ctx = self._browser.contexts[0]
