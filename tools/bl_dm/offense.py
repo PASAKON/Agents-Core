@@ -522,9 +522,9 @@ def _call_gemini_opener(
         "contents": [{"role": "user", "parts": [{"text": json.dumps(user_payload, ensure_ascii=False)}]}],
         "generationConfig": {
             "temperature": 0.85,
-            "maxOutputTokens": 180,
+            "maxOutputTokens": 2048,
             "responseMimeType": "application/json",
-            "thinkingConfig": {"thinkingBudget": 0},
+            "thinkingConfig": {"thinkingBudget": 128},
         },
     }
     url = GEMINI_URL_TMPL.format(model=model)

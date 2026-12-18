@@ -1150,7 +1150,7 @@ class GeminiWriter:
             user["fix_these_problems"] = feedback
         gen_cfg: dict[str, Any] = {
             "temperature": 0.75,
-            "maxOutputTokens": 2048,
+            "maxOutputTokens": 4096,
             "responseMimeType": "application/json",
         }
         if self.model.startswith(("gemini-2.5", "gemini-3")):
