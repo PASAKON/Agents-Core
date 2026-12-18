@@ -302,3 +302,36 @@ def test_bl_multi_drip_graph_api_facebook_moderate_tags_and_dynamic_manifest_app
     ep2_evts = [d["event"] for d in res2["dispatches"] if d.get("episode_id") == "EP02_APPENDED"]
     assert ep1_evts == ["skipped_already_published", "skipped_already_published"]
     assert set(ep2_evts) == {"published_youtube", "published_facebook"}
+
+
+def test_fb_page_profiles_include_mypasakon_and_mooniex() -> None:
+    from tools.fb_page_api import FacebookPageClient, get_page_profile
+
+    mp_prof = get_page_profile("mypasakon")
+    assert mp_prof["token_env"] == "FB_MYPASAKON_PAGE_ACCESS_TOKEN_RW"
+    assert mp_prof["page_id_env"] == "FB_MYPASAKON_PAGE_ID"
+
+    mx_prof = get_page_profile("mooniex")
+    assert mx_prof["token_env"] == "FB_MOONIEX_PAGE_ACCESS_TOKEN_RW"
+    assert mx_prof["page_id_env"] == "FB_MOONIEX_PAGE_ID"
+
+    def mp_transport(req: urllib.request.Request, _timeout: float) -> bytes:
+        assert "/me?" in req.full_url
+        return json.dumps(
+            {
+                "id": "108371167413108",
+                "name": "กอล์ฟ พัสกร : จิตวิทยาการเทรด",
+                "username": "myPasakon",
+                "link": "https://www.facebook.com/myPasakon/",
+            }
+        ).encode("utf-8")
+
+    mp_client = FacebookPageClient(
+        page_key="mypasakon",
+        env={"FB_MYPASAKON_PAGE_ACCESS_TOKEN_RW": "EAATESTTOKEN_MP_123456"},
+        transport=mp_transport,
+    )
+    info = mp_client.verify_page_lock()
+    assert info["id"] == "108371167413108"
+    assert info["username"] == "mypasakon"
+

@@ -62,6 +62,30 @@ PAGE_PROFILES: dict[str, dict[str, Any]] = {
         "human_voice_social": True,
         "enforce_zero_links_codes": True,
     },
+    "mypasakon": {
+        "slug": "mypasakon",
+        "display_name": "กอล์ฟ พัสกร : จิตวิทยาการเทรด",
+        "expected_usernames": ("mypasakon",),
+        "expected_names": ("กอล์ฟ พัสกร : จิตวิทยาการเทรด", "กอล์ฟ พัสกร"),
+        "public_url": "https://www.facebook.com/myPasakon/",
+        "token_env": "FB_MYPASAKON_PAGE_ACCESS_TOKEN_RW",
+        "page_id_env": "FB_MYPASAKON_PAGE_ID",
+        "default_ledger": "fb_mypasakon_replies.json",
+        "human_voice_social": True,
+        "enforce_zero_links_codes": True,
+    },
+    "mooniex": {
+        "slug": "mooniex",
+        "display_name": "MoonieX TradeTech",
+        "expected_usernames": ("mooniex.facebook",),
+        "expected_names": ("mooniex tradetech",),
+        "public_url": "https://www.facebook.com/mooniex.facebook/",
+        "token_env": "FB_MOONIEX_PAGE_ACCESS_TOKEN_RW",
+        "page_id_env": "FB_MOONIEX_PAGE_ID",
+        "default_ledger": "fb_mooniex_replies.json",
+        "human_voice_social": True,
+        "enforce_zero_links_codes": True,
+    },
 }
 
 BANNED_SOCIAL_CHARS: tuple[str, ...] = (

@@ -17,3 +17,23 @@ pages:
     token_env: "FB_BLACKLIQUIDITY_PAGE_ACCESS_TOKEN_RW"
     page_id_env: "FB_BLACKLIQUIDITY_PAGE_ID"
     hide_creator_attribution: true
+  mypasakon:
+    profile_id: "myPasakon"
+    asset_id: "GRAPH_API"
+    profile_url: "https://www.facebook.com/myPasakon/"
+    name: "กอล์ฟ พัสกร : จิตวิทยาการเทรด"
+    website: "https://mooniex.com/c/@mypasakon"
+    delivery_mode: "graph_api"
+    token_env: "FB_MYPASAKON_PAGE_ACCESS_TOKEN_RW"
+    page_id_env: "FB_MYPASAKON_PAGE_ID"
+    hide_creator_attribution: true
+  mooniex:
+    profile_id: "mooniex.facebook"
+    asset_id: "GRAPH_API"
+    profile_url: "https://www.facebook.com/mooniex.facebook/"
+    name: "MoonieX TradeTech"
+    website: "https://mooniex.com/c/@mooniex"
+    delivery_mode: "graph_api"
+    token_env: "FB_MOONIEX_PAGE_ACCESS_TOKEN_RW"
+    page_id_env: "FB_MOONIEX_PAGE_ID"
+    hide_creator_attribution: true
