@@ -3,7 +3,7 @@ flow: mypasakon
 name: MYPASAKON episode
 skill: CMO_Workflow_MYPASAKON
 owner: CMO
-goal: Turn the CEO's recorded voice and brief into a warm brown and gold MYPASAKON episode with two /run checkpoints and minimal Lipsync spend.
+goal: Turn either the CEO's recorded voice (mandatory for client work) or approved ElevenLabs eleven_v4_turbo cloned voice (general/scheduled organic work per CEO call) into a warm brown and gold MYPASAKON episode with two /run checkpoints and minimal Lipsync spend.
 output: A 1080x1920 30fps MYPASAKON episode queued to TikTok @mypasakon via MoonieX Poster and archived on Drive.
 host: mac
 trigger:
@@ -28,9 +28,9 @@ nodes:
     role: cmo
     skill: CMO_Standard_MYPASAKON_Draft
     stage: agent
-    output: ALL DRAFT/MYPASAKON/<Episode>/Script + 5-hashtag handoff block
+    output: ALL DRAFT/MYPASAKON/<Episode>/Script + 4-hashtag TikTok handoff block
     verify: {check: "Drive folder and Script Doc exist. For sponsored work verify the Topic/Tags/Script block."}
-    gate: Script matches the episode brief and uses up to five hashtags with #MYPASAKON first.
+    gate: Script matches the episode brief and uses 4 TikTok hashtags (#MYPASAKON + 3 search tags, Slot #5 reserved for CEO).
 
   - id: script_ok
     name: Script approval
@@ -43,15 +43,14 @@ nodes:
     gate: Script approved by CEO (and broker if client-sponsored).
 
   - id: raw_voice
-    name: Raw voice upload
-    does: The CEO drops the unedited voice file (.mp4/.mov/.m4a) and any screen recording into Audio/ on Drive.
+    name: Voice source (Real upload or AI clone)
+    does: Track 1 (Client/Real) CEO drops raw voice into Drive Audio/; Track 2 (Organic AI per Q-20261218-2126-f1e1) synthesizes ElevenLabs eleven_v4_turbo on cloned voice Golf Pasakon - MYPASAKON (Rawcut 48kHz) via ELEVENLABS_API_KEY_RW.
     phase: voice
-    kind: human
+    kind: agent
     after: [script_ok]
-    approver: CEO
-    output: ALL DRAFT/MYPASAKON/<Episode>/Audio/<raw_voice.mp4>
-    verify: {check: "Raw voice file is readable on Drive and ffprobe reports a valid audio stream"}
-    gate: Raw voice recording (and optional screen capture) is in Drive Audio/.
+    output: ALL DRAFT/MYPASAKON/<Episode>/Audio/<voice_source>
+    verify: {check: "Voice source file is readable and ffprobe reports a valid audio stream"}
+    gate: Raw voice recording (mandatory for client work) or eleven_v4_turbo synthesized voice (organic AI track) is ready.
 
   - id: audio_trim
     name: Voice dead-air trim
@@ -172,15 +171,15 @@ nodes:
 
   - id: publish
     name: Queue and Drive archive
-    does: Uploads Final MP4 to Drive Finals/ (md5 verified) and queues to TikTok @mypasakon with 5 hashtags.
+    does: Uploads Final MP4 to Drive Finals/ (md5 verified) and queues immediate TikTok Draft (@mypasakon, 4 hashtags) + scheduled YT/FB via MoonieX Poster.
     phase: ship
     kind: agent
     after: [gate2_video]
     role: cmo
     skill: CMO_Rules_TikTok_Hashtags
     stage: agent
-    output: Drive Finals/ MP4 + TikTok Draft & 5-hashtag Telegram card
-    verify: {check: "Drive Finals/ upload md5 matches local MP4 and 5-hashtag TikTok queue succeeded"}
+    output: Drive Finals/ MP4 + immediate TikTok Draft & 4-hashtag Telegram/Gmail card
+    verify: {check: "Drive Finals/ + Edit Kit/ upload md5 matches local files and 4-hashtag TikTok Draft queue succeeded"}
     gate: Final MP4 archived on Drive and queued for @mypasakon publish.
     release: true
     blockers: [login, upstream]
