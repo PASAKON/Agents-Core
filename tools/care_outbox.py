@@ -239,6 +239,11 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
             reply_token=None,
             channel_basic_id=profile.channel_basic_id,
         )
+        with conn:
+            conn.execute(
+                "UPDATE care_escalations SET state='resolved' WHERE customer_id=? AND state='pending'",
+                (args.customer_id,),
+            )
         print(json.dumps({"ok": True, "outbox_id": rid, "created": created, "items": len(payload)}, ensure_ascii=False, indent=2))
         return 0
     finally:

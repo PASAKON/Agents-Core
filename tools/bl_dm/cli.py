@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import difflib
 import fcntl
 import hashlib
 import json
@@ -1004,6 +1005,72 @@ def run_offense_backfill(
 _OUTBOUND_PREVIEW_RE = re.compile(r"^\s*(?:you|คุณ)\s*[:：]\s*", re.IGNORECASE)
 _COO_TITLE_RE = re.compile(r"(?:^|[^a-z0-9])coo(?:$|[^a-z0-9])", re.IGNORECASE)
 _COO_SENDER_BOX = "project_head-bl-dm"
+DEFAULT_DM_TYPING_SETTLE_SECONDS = 75.0
+DM_HOLDING_SILENCE_SECONDS = 3 * 3600
+DM_NEAR_DUPLICATE_RATIO = 0.78
+_DM_HOLDING_ACK_RE = re.compile(
+    r"(?:เดี๋ยวแอดมินตรวจสอบ|ขอเช็คให้ก่อน|ขอเช็กให้ก่อน|กำลังตรวจสอบให้|แอดมินขอตรวจสอบ|รอแอดมินตรวจสอบ|ตรวจสอบการผูกพาร์ทเนอร์แล้วแจ้งผลกลับ)",
+    re.IGNORECASE,
+)
+
+
+def _is_near_duplicate_dm_outbound(
+    candidate_text: str,
+    last_outbound_text: str,
+    *,
+    ratio_threshold: float = DM_NEAR_DUPLICATE_RATIO,
+) -> tuple[bool, str]:
+    cand_norm = " ".join(str(candidate_text or "").split()).strip().casefold()
+    prev_norm = " ".join(str(last_outbound_text or "").split()).strip().casefold()
+    if not cand_norm or not prev_norm:
+        return False, ""
+    if cand_norm == prev_norm:
+        return True, "exact_duplicate_outbound"
+    if _DM_HOLDING_ACK_RE.search(cand_norm) and _DM_HOLDING_ACK_RE.search(prev_norm):
+        return True, "duplicate_holding_ack_pattern"
+    sim = difflib.SequenceMatcher(None, cand_norm, prev_norm).ratio()
+    if sim >= float(ratio_threshold):
+        return True, f"near_duplicate_outbound({sim:.2f})"
+    return False, ""
+
+
+def filter_settled_inbox_rows(
+    inbox_rows: Sequence[Mapping[str, Any]],
+    ledger: DMLedger,
+    *,
+    settle_seconds: float,
+    now: datetime | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Filter `should_inspect_inbox_row` candidates through a 75s quiet typing-settle debounce."""
+    ready: list[dict[str, Any]] = []
+    debounced = 0
+    for item in inbox_rows:
+        if not should_inspect_inbox_row(item, ledger):
+            continue
+        if settle_seconds <= 0:
+            ready.append(dict(item))
+            continue
+        cid = str(item.get("conv_id") or "").strip()
+        handle = _clean_handle(item.get("handle"))
+        conv_key = cid or handle
+        preview_raw = str(
+            item.get("preview_text")
+            or item.get("snippet")
+            or item.get("preview")
+            or ""
+        ).strip()
+        pnorm = normalize_preview_text(preview_raw) or "unread_no_preview"
+        settled, _rem = ledger.check_typing_settled(
+            conv_key,
+            pnorm,
+            settle_seconds=settle_seconds,
+            now=now,
+        )
+        if settled:
+            ready.append(dict(item))
+        else:
+            debounced += 1
+    return ready, debounced
 
 
 def is_outbound_preview(raw: str | None) -> bool:
@@ -1375,9 +1442,41 @@ def _handle_opened_defense_thread(
             external_id=conv_id or None,
         ) is not None:
             ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
+            # Operator manually answered in DOM -> clear any open `needs_human` lock!
+            if not _DM_HOLDING_ACK_RE.search(state.messages[-1].text or ""):
+                ledger.clear_needs_human(handle)
             if effective_preview:
                 ledger.update_last_handled_preview(handle, effective_preview, external_id=conv_id or None)
         return {**base, "action": "none", "reason": "already_replied"}
+
+    existing_conv_before, recent_msgs_before = ledger.get_conversation_and_recent_messages(
+        external_id=conv_id or None,
+        user_handle=handle or None,
+        limit=6,
+    )
+    had_open_needs_human = bool(existing_conv_before and int(existing_conv_before.get("needs_human") or 0) == 1)
+
+    last_out_texts: list[str] = []
+    started_out = False
+    for dm_m in reversed(list(state.messages)):
+        if dm_m.direction == "out":
+            started_out = True
+            if dm_m.text and dm_m.text.strip():
+                last_out_texts.append(dm_m.text.strip())
+        elif started_out:
+            break
+    last_out_texts.reverse()
+    if not last_out_texts and recent_msgs_before:
+        for rm in recent_msgs_before:
+            if str(rm.get("direction") or "") == "out" and str(rm.get("text") or "").strip():
+                last_out_texts.append(str(rm["text"]).strip())
+                break
+    last_out_joined = "\n".join(last_out_texts).strip()
+    recent_holding_within_3h = False
+    if last_out_joined and _DM_HOLDING_ACK_RE.search(last_out_joined):
+        last_out_dt = _parse_iso(existing_conv_before.get("last_out_at") if existing_conv_before else None)
+        if last_out_dt is None or (datetime.now(timezone.utc) - last_out_dt).total_seconds() <= DM_HOLDING_SILENCE_SECONDS:
+            recent_holding_within_3h = True
 
     ledger.reset_followup(handle)
     turn = state.newest_peer_turn
@@ -1397,6 +1496,105 @@ def _handle_opened_defense_thread(
                 status="received",
                 external_id=inbound_external,
             )
+
+    # CEO UX Rule (ข): One-Holding-Ack / Pending-Escalation Silence — if the thread already has an open
+    # escalation (`needs_human == 1`) or we already sent a holding ack within 3h, NEVER send a 2nd holding/auto
+    # bubble when the customer types follow-up lines; append silently for COO and wait for human reply!
+    if had_open_needs_human or recent_holding_within_3h:
+        hold_reason = (
+            f"followup_while_open_escalation:{existing_conv_before.get('needs_human_reason') or 'pending'}"
+            if had_open_needs_human and existing_conv_before
+            else "followup_after_recent_holding_ack_3h"
+        )
+        ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied" if incoming else "commented")
+        ledger.mark_needs_human(handle, hold_reason)
+        if effective_preview or incoming:
+            ledger.update_last_handled_preview(
+                handle,
+                effective_preview or incoming,
+                external_id=conv_id or None,
+            )
+        conv_key_hold = (conv_id or handle).strip()
+        ikey_hold = inbound_external or _inbound_external_id(handle, incoming or last_msg_text)
+        esc_mode_hold = "live" if (live and not browser.dry_run) else "dry_run"
+        esc_meta_hold: dict[str, Any] = {"coo_escalated": False, "coo_escalation_deduped": True}
+        if not ledger.has_escalation(
+            inbound_key=ikey_hold,
+            conv_key=conv_key_hold,
+            user_handle=handle,
+            external_id=conv_id or None,
+            mode=esc_mode_hold,
+        ):
+            if esc_mode_hold == "dry_run":
+                box_h, host_h = resolve_coo_recipient(coo_recipient, allow_remote_scan=False)
+                label_h = f"{host_h}:{box_h}" if host_h else box_h
+                ledger.record_escalation(
+                    conv_key=conv_key_hold,
+                    user_handle=handle,
+                    external_id=conv_id or None,
+                    inbound_key=ikey_hold,
+                    stage="holding_silence",
+                    reason=hold_reason,
+                    mode="dry_run",
+                    coo_recipient=label_h,
+                    screenshot_path=None,
+                    delivered=False,
+                    delivery_detail="dry_run",
+                )
+                esc_meta_hold = {
+                    "coo_escalated": False,
+                    "coo_would_escalate": True,
+                    "coo_escalation_deduped": False,
+                    "coo_recipient": label_h,
+                }
+            else:
+                alert_hold = format_coo_escalation_alert(
+                    user_handle=handle,
+                    display_name=state.display_name,
+                    conv_id=conv_id,
+                    folder=state.folder or folder,
+                    latest_message=incoming or last_msg_text,
+                    stage="holding_silence",
+                    reason=hold_reason,
+                    facts={},
+                    messages=state.messages,
+                    screenshot_path=None,
+                )
+                delivery_hold = (
+                    coo_notifier(alert_hold)
+                    if coo_notifier is not None
+                    else deliver_coo_escalation_alert(
+                        alert_hold,
+                        explicit_recipient=coo_recipient,
+                        snippet=(incoming or last_msg_text)[:140],
+                    )
+                )
+                ledger.record_escalation(
+                    conv_key=conv_key_hold,
+                    user_handle=handle,
+                    external_id=conv_id or None,
+                    inbound_key=ikey_hold,
+                    stage="holding_silence",
+                    reason=hold_reason,
+                    mode="live",
+                    coo_recipient=str(delivery_hold.get("recipient") or ""),
+                    screenshot_path=None,
+                    delivered=bool(delivery_hold.get("delivered")),
+                    delivery_detail=str(delivery_hold.get("detail") or ""),
+                )
+                esc_meta_hold = {
+                    "coo_escalated": bool(delivery_hold.get("delivered")),
+                    "coo_escalation_deduped": False,
+                    "coo_recipient": str(delivery_hold.get("recipient") or ""),
+                }
+        return {
+            **base,
+            "action": "needs_human",
+            "reason": hold_reason,
+            "lunar_stage": "holding_silence",
+            "incoming_text": incoming,
+            **esc_meta_hold,
+        }
 
     if engine == "lunar":
         lunar_decision = plan_lunar_turn(
@@ -1601,6 +1799,19 @@ def _handle_opened_defense_thread(
         ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
         ledger.mark_needs_human(handle, "no_reply_text")
         return {**base, "action": "needs_human", "reason": "no_reply_text"}
+
+    is_dup_dm, dup_dm_why = _is_near_duplicate_dm_outbound("\n".join(parts), last_out_joined)
+    if is_dup_dm:
+        dup_reason = f"suppressed_duplicate_outbound:{dup_dm_why}"
+        ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
+        ledger.mark_needs_human(handle, dup_reason)
+        if effective_preview or incoming:
+            ledger.update_last_handled_preview(
+                handle,
+                effective_preview or incoming,
+                external_id=conv_id or None,
+            )
+        return {**base, "action": "needs_human", "reason": dup_reason, "incoming_text": incoming}
 
     entry: dict[str, Any] = {
         "user_handle": handle,
@@ -1868,25 +2079,23 @@ def run_two_gear_defense_loop(
     coo_notifier: Callable[[str], dict[str, Any]] | None = None,
     gear2_seconds: int = 1200,
     gear2_interval_s: float = 25.0,
+    typing_settle_seconds: float = 0.0,
     max_gear2_ticks: int | None = None,
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Gear-2 0-token watcher for BL TikTok DM: polls inbox every ~25s while `standby_until > now`,
-    releasing `home:contabo:9282` during every sleep and extending `standby_until` by 20m on replies."""
-    th_tz = ZoneInfo("Asia/Bangkok")
+    """Gear-2 0-token watcher for BL TikTok DM: polls inbox every ~25s while `standby_until > now`
+    (or while a burst DM is settling), releasing `home:contabo:9282` during every sleep (24/7 Always-On)."""
     ticks = 0
     replied_in_gear2 = 0
-    if gear2_seconds <= 0:
+    if gear2_seconds <= 0 and typing_settle_seconds <= 0:
         return {"gear2_ticks": 0, "gear2_replied_count": 0, "active_standby_remaining": 0}
 
     while True:
         now_dt = clock_fn().astimezone(timezone.utc)
-        now_bkk = now_dt.astimezone(th_tz)
-        if 0 <= now_bkk.hour < 7:
-            break
         active = ledger.list_active_standby(now=now_dt)
-        if not active:
+        pending_settle = ledger.count_pending_typing_settle(now=now_dt)
+        if not active and pending_settle == 0:
             break
         if max_gear2_ticks is not None and ticks >= max_gear2_ticks:
             break
@@ -1894,18 +2103,22 @@ def run_two_gear_defense_loop(
         sleep_fn(max(1.0, float(gear2_interval_s)))
         ticks += 1
         now_wake = clock_fn().astimezone(timezone.utc)
-        if not ledger.list_active_standby(now=now_wake):
+        if not ledger.list_active_standby(now=now_wake) and ledger.count_pending_typing_settle(now=now_wake) == 0:
             break
 
         browser = browser_factory()
         try:
             inbox_rows = browser.read_inbox(limit, include_requests=include_requests)
+            settled_rows, _debounced = filter_settled_inbox_rows(
+                inbox_rows,
+                ledger,
+                settle_seconds=typing_settle_seconds,
+                now=now_wake,
+            )
             conv_targets: list[dict[str, Any]] = []
             targets: list[str] = []
             seen_cids: set[str] = set()
-            for item in inbox_rows:
-                if not should_inspect_inbox_row(item, ledger):
-                    continue
+            for item in settled_rows:
                 cid = str(item.get("conv_id") or "").strip()
                 folder = str(item.get("folder") or "inbox")
                 if cid:
@@ -2585,6 +2798,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help="enable Gear-2 20m holdtime watcher after Gear-1 sweep (e.g. 1200; 0 disables)")
     defense.add_argument("--gear2-interval", type=float, default=25.0,
                          help="Gear-2 0-token inbox poll interval in seconds (default 25s)")
+    defense.add_argument("--settle-seconds", type=float, default=None,
+                         help=f"quiet typing-settle debounce in seconds for live --inbox (default {DEFAULT_DM_TYPING_SETTLE_SECONDS}s when --live --gear2-seconds > 0, else 0)")
     defense.add_argument("--max-gear2-ticks", type=int, default=None,
                          help="optional cap on Gear-2 ticks")
     defense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
@@ -2842,27 +3057,47 @@ def main(argv: list[str] | None = None) -> int:
                         if cid and cid not in seen_conv_ids:
                             seen_conv_ids.add(cid)
                             conv_targets.append({"conv_id": cid, "folder": "auto"})
+                    raw_settle = getattr(args, "settle_seconds", None)
+                    eff_settle_s = (
+                        float(raw_settle)
+                        if raw_settle is not None
+                        else (DEFAULT_DM_TYPING_SETTLE_SECONDS if (args.live and args.inbox and gear2_s > 0) else 0.0)
+                    )
+                    debounced_inbox_count = 0
                     if args.inbox:
                         inbox_rows = browser.read_inbox(
                             args.limit,
                             include_requests=bool(getattr(args, "include_requests", True)),
                         )
-                        for item in inbox_rows:
+                        settled_rows, debounced_inbox_count = filter_settled_inbox_rows(
+                            inbox_rows,
+                            ledger,
+                            settle_seconds=eff_settle_s,
+                        )
+                        for item in settled_rows:
                             cid = str(item.get("conv_id") or "").strip()
                             folder = str(item.get("folder") or "inbox")
-                            if should_inspect_inbox_row(item, ledger):
-                                if cid:
-                                    if cid not in seen_conv_ids:
-                                        seen_conv_ids.add(cid)
-                                        conv_targets.append({**item, "conv_id": cid, "folder": folder})
-                                else:
-                                    handle = _clean_handle(item.get("handle"))
-                                    if handle and handle not in targets:
-                                        targets.append(handle)
+                            if cid:
+                                if cid not in seen_conv_ids:
+                                    seen_conv_ids.add(cid)
+                                    conv_targets.append({**item, "conv_id": cid, "folder": folder})
+                            else:
+                                handle = _clean_handle(item.get("handle"))
+                                if handle and handle not in targets:
+                                    targets.append(handle)
                     if not targets and not conv_targets:
-                        out = {"mode": "live" if args.live else "dry_run", "handled_count": 0,
-                               "needs_human_count": 0, "handled": [],
-                               "note": "no target: pass --handle <handle>, --conv-id <id>, or --inbox"}
+                        out = {
+                            "mode": "live" if args.live else "dry_run",
+                            "handled_count": 0,
+                            "needs_human_count": 0,
+                            "debounced_typing_settle_count": debounced_inbox_count,
+                            "handled": [],
+                            "note": (
+                                f"debounced_typing_settle:{debounced_inbox_count}"
+                                if debounced_inbox_count > 0
+                                else "no target: pass --handle <handle>, --conv-id <id>, or --inbox"
+                            ),
+                        }
                     else:
                         out = run_defense(
                             targets,
@@ -2895,7 +3130,7 @@ def main(argv: list[str] | None = None) -> int:
                 finally:
                     browser.close()
 
-                if out is not None and args.live and args.inbox and gear2_s > 0:
+                if out is not None and args.live and args.inbox and (gear2_s > 0 or eff_settle_s > 0):
                     g2_stats = run_two_gear_defense_loop(
                         ledger=ledger,
                         config=config,
@@ -2909,6 +3144,7 @@ def main(argv: list[str] | None = None) -> int:
                         coo_recipient=getattr(args, "coo_recipient", None),
                         gear2_seconds=gear2_s,
                         gear2_interval_s=float(getattr(args, "gear2_interval", 25.0) or 25.0),
+                        typing_settle_seconds=eff_settle_s,
                         max_gear2_ticks=getattr(args, "max_gear2_ticks", None),
                     )
                     out = {**out, **g2_stats}

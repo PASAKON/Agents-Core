@@ -496,7 +496,7 @@ def test_bl_dm_two_gear_20m_standby_holdtime(tmp_path: Path):
                     "handle": "trader_one",
                     "folder": "inbox",
                     "unread": False,
-                    "preview_text": "มีบัญชีอยู่แล้วครับ",
+                    "preview_text": "ยังไม่เคยครับ",
                 }
                 threads["conv-101"] = ThreadState(
                     handle="trader_one",
@@ -506,7 +506,7 @@ def test_bl_dm_two_gear_20m_standby_holdtime(tmp_path: Path):
                     messages=[
                         DmMessage(direction="in", text="สนใจรับรีเบต Exness ครับ", kind="text"),
                         DmMessage(direction="out", text="\n".join(sent[0][1]), kind="text"),
-                        DmMessage(direction="in", text="มีบัญชีอยู่แล้วครับ", kind="text"),
+                        DmMessage(direction="in", text="ยังไม่เคยครับ", kind="text"),
                     ],
                 )
 
@@ -662,3 +662,193 @@ def test_care_private_hold_re_and_new_friend_zero_history_never_skips(tmp_path: 
         care_outbox.WinboxPlaywrightDriver = orig_drv
     assert dres["ok"] is True
     assert captured_driver_kwargs[0]["channel_account_name"] == "@black_liquidity"
+
+
+def test_care_quiet_typing_settle_75s_batches_multi_bubble_burst(tmp_path: Path, monkeypatch) -> None:
+    """CEO UX Rule (ก): messages arriving < 75s ago wait for typing settle and batch into 1 reply."""
+    monkeypatch.setattr(care_runner.care_inbox, "_load_claudeflow_supabase_creds", lambda *a, **k: (None, None))
+    monkeypatch.setattr(care_runner.care_inbox, "_load_line_access_token", lambda *a, **k: None)
+
+    db = tmp_path / "settle_care.db"
+    t0 = datetime(2026, 12, 18, 19, 0, 0, tzinfo=timezone.utc)
+    queue_rows = [
+        {"id": 101, "sender_id": "Uburst", "display_name": "SynthBurst", "status": "ready", "message_type": "text", "payload": {"text": "พอร์ต 990011223 ครับ"}, "created_at": t0.isoformat()},
+        {"id": 102, "sender_id": "Uburst", "display_name": "SynthBurst", "status": "ready", "message_type": "text", "payload": {"text": "กับอีกพอร์ต 990011224"}, "created_at": (t0 + timedelta(seconds=20)).isoformat()},
+        {"id": 103, "sender_id": "Uburst", "display_name": "SynthBurst", "status": "ready", "message_type": "text", "payload": {"text": "ช่วยเช็กย้อนหลังด้วยครับ"}, "created_at": (t0 + timedelta(seconds=45)).isoformat()},
+    ]
+    turn_calls: list[dict[str, Any]] = []
+    marked_done: list[int] = []
+
+    # At t0 + 60s (15s after newest bubble < 75s): debounced, 0 LLM calls, 0 OA fallback bypass
+    res_early = care_runner.run_hourly_batch(
+        db_path=db,
+        account_slug="mooniex",
+        live_send=False,
+        force_outside_hours=True,
+        typing_settle_seconds=75.0,
+        fetch_ready_fn=lambda **k: {"ok": True, "rows": list(queue_rows)},
+        fetch_oa_fn=lambda **k: (_ for _ in ()).throw(AssertionError("must not fall back to OA while queue debounced")),
+        turn_fn=lambda **kw: turn_calls.append(kw) or {"action": "escalate", "bubbles": ["ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบให้นะครับ"], "reason": "verify"},
+        mark_done_fn=lambda ids: marked_done.extend(ids),
+        drain_fn=lambda **k: {"ok": True},
+        clock_fn=lambda: t0 + timedelta(seconds=60),
+    )
+    assert res_early["status"] == "debounced_typing_settle"
+    assert res_early["debounced_customers"] == 1
+    assert turn_calls == []
+    assert marked_done == []
+
+    # At t0 + 130s (85s after newest bubble >= 75s): settled -> all 3 rows batched in 1 turn!
+    monkeypatch.setattr(care_outbox, "notify_coo_escalation", lambda **k: True)
+    res_settled = care_runner.run_hourly_batch(
+        db_path=db,
+        account_slug="mooniex",
+        live_send=False,
+        force_outside_hours=True,
+        typing_settle_seconds=75.0,
+        fetch_ready_fn=lambda **k: {"ok": True, "rows": list(queue_rows)},
+        turn_fn=lambda **kw: turn_calls.append(kw) or {"action": "escalate", "bubbles": ["ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบให้นะครับ"], "reason": "verify"},
+        mark_done_fn=lambda ids: marked_done.extend(ids),
+        drain_fn=lambda **k: {"ok": True},
+        clock_fn=lambda: t0 + timedelta(seconds=130),
+    )
+    assert res_settled["status"] == "processed"
+    assert len(turn_calls) == 1
+    assert len(turn_calls[0]["events_data"]) == 3
+    assert marked_done == [101, 102, 103]
+
+
+def test_care_one_holding_ack_and_near_duplicate_outbound_silence(tmp_path: Path, monkeypatch) -> None:
+    """CEO UX Rules (ข) & (ค): never send a 2nd/3rd holding ack or near-duplicate reply while an escalation is open."""
+    monkeypatch.setattr(care_runner.care_inbox, "_load_claudeflow_supabase_creds", lambda *a, **k: (None, None))
+    monkeypatch.setattr(care_runner.care_inbox, "_load_line_access_token", lambda *a, **k: None)
+
+    # Direct check on the 3 holding variants reported by CEO
+    first_ack = ["ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบให้นะครับ"]
+    assert care_runner._is_near_duplicate_outbound(["ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบแผนรีเบตให้นะครับ"], first_ack)[0] is True
+    assert care_runner._is_near_duplicate_outbound(["ได้รับข้อมูลเพิ่มเติมแล้วครับ เดี๋ยวแอดมินตรวจสอบย้อนหลังให้พร้อมกันเลยนะครับ"], first_ack)[0] is True
+    assert care_runner._is_near_duplicate_outbound(["ตรวจสอบเรียบร้อยครับ พอร์ตผูกภายใต้กลุ่มพาร์ทเนอร์แล้วครับ"], first_ack)[0] is False
+
+    db = tmp_path / "single_hold_care.db"
+    t0 = datetime(2026, 12, 18, 19, 0, 0, tzinfo=timezone.utc)
+    letters: list[dict[str, Any]] = []
+    turn_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(care_outbox, "notify_coo_escalation", lambda **kw: letters.append(kw) or True)
+
+    # Turn 1: initial account check -> sends 1 holding ack + 1 escalation letter
+    r1 = [{"id": 201, "sender_id": "Usynth_hold", "display_name": "SynthTrader", "status": "ready", "message_type": "text", "payload": {"text": "เช็กพอร์ต 990011223 ครับ"}, "created_at": (t0 - timedelta(seconds=90)).isoformat()}]
+    res1 = care_runner.run_hourly_batch(
+        db_path=db,
+        account_slug="mooniex",
+        live_send=False,
+        force_outside_hours=True,
+        fetch_ready_fn=lambda **k: {"ok": True, "rows": r1},
+        turn_fn=lambda **kw: turn_calls.append(kw) or {"action": "escalate", "bubbles": first_ack, "reason": "check_exness"},
+        mark_done_fn=lambda ids: None,
+        drain_fn=lambda **k: {"ok": True},
+        clock_fn=lambda: t0,
+    )
+    assert res1["threads"][0]["outbox_id"] is not None
+    assert len(turn_calls) == 1
+    assert len(letters) == 1
+
+    # Turn 2 (3 minutes later): customer types follow-up "ยังไงแจ้งผมหน่อยนะครับ" -> 0 LLM calls, 0 new outbox bubbles, silent COO update!
+    r2 = [{"id": 202, "sender_id": "Usynth_hold", "display_name": "SynthTrader", "status": "ready", "message_type": "text", "payload": {"text": "ยังไงแจ้งผมหน่อยนะครับ"}, "created_at": (t0 + timedelta(seconds=90)).isoformat()}]
+    res2 = care_runner.run_hourly_batch(
+        db_path=db,
+        account_slug="mooniex",
+        live_send=False,
+        force_outside_hours=True,
+        fetch_ready_fn=lambda **k: {"ok": True, "rows": r2},
+        turn_fn=lambda **kw: turn_calls.append(kw) or {"action": "escalate", "bubbles": ["ได้รับข้อมูลเพิ่มเติมแล้วครับ เดี๋ยวแอดมินตรวจสอบย้อนหลังให้พร้อมกันเลยนะครับ"], "reason": "dup"},
+        mark_done_fn=lambda ids: None,
+        drain_fn=lambda **k: {"ok": True},
+        clock_fn=lambda: t0 + timedelta(seconds=180),
+    )
+    assert res2["threads"][0]["outbox_id"] is None
+    assert len(turn_calls) == 1  # ZERO extra LLM calls!
+    assert len(letters) == 2 and "followup_while_holding" in letters[-1]["reason"]
+
+    with sqlite3.connect(db) as conn:
+        out_count = conn.execute("SELECT COUNT(*) FROM care_outbox WHERE recipient_id='Usynth_hold'").fetchone()[0]
+    assert out_count == 1
+
+
+def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path) -> None:
+    """CEO UX Rules (ก)-(ค) on `tools/bl_dm`: 75s preview settle + silence while `needs_human == 1`."""
+    from tools.bl_dm.cli import filter_settled_inbox_rows
+
+    state_dir = tmp_path / "bl_dm_ux"
+    config = load_config()
+    t0 = datetime(2026, 12, 18, 19, 0, 0, tzinfo=timezone.utc)
+
+    with DMLedger(state_dir) as ledger:
+        row_b1 = [{"conv_id": "c-77", "handle": "burst_trader", "folder": "inbox", "unread": True, "preview_text": "สวัสดีครับ"}]
+        settled_0, deb_0 = filter_settled_inbox_rows(row_b1, ledger, settle_seconds=75.0, now=t0)
+        assert settled_0 == [] and deb_0 == 1
+
+        # Customer types a 2nd bubble 20s later -> resets 75s timer!
+        row_b2 = [{"conv_id": "c-77", "handle": "burst_trader", "folder": "inbox", "unread": True, "preview_text": "สนใจย้ายพาร์ทเนอร์ Exness ครับ"}]
+        settled_20, deb_20 = filter_settled_inbox_rows(row_b2, ledger, settle_seconds=75.0, now=t0 + timedelta(seconds=20))
+        assert settled_20 == [] and deb_20 == 1
+
+        # At t0 + 80s (only 60s since 2nd bubble < 75s): still waiting!
+        settled_80, deb_80 = filter_settled_inbox_rows(row_b2, ledger, settle_seconds=75.0, now=t0 + timedelta(seconds=80))
+        assert settled_80 == [] and deb_80 == 1
+
+        # At t0 + 100s (80s since 2nd bubble >= 75s): settled & released!
+        settled_100, deb_100 = filter_settled_inbox_rows(row_b2, ledger, settle_seconds=75.0, now=t0 + timedelta(seconds=100))
+        assert len(settled_100) == 1 and deb_100 == 0
+
+        # Open escalation silence: once escalated (`needs_human=1`), customer follow-up sends 0 auto bubbles
+        sent_parts: list[list[str]] = []
+
+        class _StubDmBrowser:
+            dry_run = False
+
+            def __init__(self, msgs: list[DmMessage]) -> None:
+                self._msgs = msgs
+
+            def read_conversation(self, cid: str, *, allow_unread: bool = False, folder: str = "auto") -> ThreadState:
+                return ThreadState(handle="esc_trader", conv_id=cid, folder=folder, exists=True, messages=self._msgs)
+
+            def reply_conversation(self, cid: str, parts: list[str], *, folder: str = "auto") -> dict[str, Any]:
+                sent_parts.append(list(parts))
+                return {"conv_id": cid, "handle": "esc_trader", "parts": parts, "sent_parts": len(parts), "status": "sent"}
+
+        # First untaught image message -> escalates (`needs_human=1`, 0 bubbles sent)
+        b_esc1 = _StubDmBrowser([DmMessage(direction="in", text="", kind="image", has_image=True)])
+        out1 = run_defense(
+            [],
+            ledger=ledger,
+            config=config,
+            browser=b_esc1,  # type: ignore[arg-type]
+            private_vars={},
+            live=True,
+            conv_targets=[{"conv_id": "c-88", "handle": "esc_trader", "folder": "inbox", "unread": True, "preview_text": "[image]"}],
+            engine="lunar",
+        )
+        assert out1["handled"][0]["action"] == "needs_human"
+        assert sent_parts == []
+
+        # Customer appends "สนใจ XM ครับ" before COO answers -> MUST NOT auto-reply while escalation open!
+        b_esc2 = _StubDmBrowser(
+            [
+                DmMessage(direction="in", text="", kind="image", has_image=True),
+                DmMessage(direction="in", text="สนใจ XM ครับ", kind="text"),
+            ]
+        )
+        out2 = run_defense(
+            [],
+            ledger=ledger,
+            config=config,
+            browser=b_esc2,  # type: ignore[arg-type]
+            private_vars={},
+            live=True,
+            conv_targets=[{"conv_id": "c-88", "handle": "esc_trader", "folder": "inbox", "unread": True, "preview_text": "สนใจ XM ครับ"}],
+            engine="lunar",
+        )
+        assert out2["handled"][0]["action"] == "needs_human"
+        assert "followup_while_open_escalation" in out2["handled"][0]["reason"]
+        assert sent_parts == []
+
