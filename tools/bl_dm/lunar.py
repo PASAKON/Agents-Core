@@ -261,6 +261,18 @@ PARTNER_CHANGE_IMPACT_QUESTION_RE = re.compile(
     rf"{_PARTNER_IMPACT_TERM_PAT}[^\n]*{_PARTNER_CHANGE_TERM_PAT})",
     re.IGNORECASE,
 )
+_PARTNER_HOWTO_TERM_PAT = (
+    r"(?:ขั้นตอน|วิธี|ยังไง|อย่างไร|ทำไง|ต้องทำ(?:ยังไง|อย่างไร|ไง|อะไรบ้าง)?)"
+)
+PARTNER_CHANGE_HOWTO_QUESTION_RE = re.compile(
+    rf"(?:{_PARTNER_CHANGE_TERM_PAT}[^\n]*{_PARTNER_HOWTO_TERM_PAT}|"
+    rf"{_PARTNER_HOWTO_TERM_PAT}[^\n]*{_PARTNER_CHANGE_TERM_PAT})",
+    re.IGNORECASE,
+)
+_PARTNER_COMPARE_OR_CONCERN_GUARD_RE = re.compile(
+    r"(?:มีผล|ผลกระทบ|กระทบ|เสียอะไร|ต่างกัน|ดีไหม|ดีมั้ย|ดีมั๊ย|ทำไม)",
+    re.IGNORECASE,
+)
 ADMIN_ASKED_OLD_PARTNER_REBATE_RE = re.compile(
     r"พาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้าง",
     re.IGNORECASE,
@@ -596,8 +608,23 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
             elif SHORT_YES_RE.match(t) or "เคย" in t:
                 facts.has_trading_experience = True
 
-        # Exness migration vs new-account preference: NEVER lock in a route from a question/concern turn!
-        if not is_peer_question:
+        # Exness migration vs new-account preference:
+        #   - Never lock in a route from an impact/concern/comparison question ("ย้ายพาร์ทเนอมีผลไรมั้ยครับ").
+        #   - DO switch to `migrate` (`change_partner`) when an Exness customer explicitly asks HOW / what steps
+        #     to change or migrate partner (e.g. "ถ้าเปลี่ยนพาร์ทเนอร์จะมีขั้นตอนยังไงบ้างครับ"), even if they
+        #     previously picked `new_account`!
+        is_partner_howto_switch = bool(
+            PARTNER_CHANGE_HOWTO_QUESTION_RE.search(t)
+            and not PARTNER_CHANGE_IMPACT_QUESTION_RE.search(t)
+            and not _PARTNER_COMPARE_OR_CONCERN_GUARD_RE.search(t)
+            and not PAST_TRADES_BEFORE_PARTNER_RE.search(t)
+            and not MIGRATION_FAILED_RE.search(t)
+        )
+        if is_partner_howto_switch and (facts.broker == "exness" or b == "exness"):
+            facts.exness_route_preference = "migrate"
+            if facts.has_existing_account is None:
+                facts.has_existing_account = True
+        elif not is_peer_question:
             if EXNESS_MIGRATE_PREF_RE.search(t):
                 facts.exness_route_preference = "migrate"
                 if facts.has_existing_account is None:
@@ -628,6 +655,23 @@ def count_questions(text: str) -> int:
     return len(QUESTION_CLAUSE_RE.findall(text))
 
 
+STANDALONE_COPYABLE_BUBBLE_RE = re.compile(
+    r"^(?:@[A-Za-z0-9._-]{3,32}|[A-Za-z0-9]{4,24})$"
+)
+
+
+def _format_exness_migrate_4_bubbles(partner_id: str) -> str:
+    """CEO-approved 4-bubble Exness Partner Migration sequence (COO_Standard_LunarChatClosing §2)."""
+    return "\n".join(
+        [
+            "ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ",
+            "1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
+            "2. ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง พออนุมัติใน 1 ถึง 3 วัน กดเปิดพอร์ต MT5 เพิ่มแล้วส่งเลขมาให้ผมเช็กครับ",
+            partner_id,
+        ]
+    )
+
+
 def validate_lunar_reply(text: str) -> list[str]:
     """Hard post-generation validator enforcing all MoonieX LuNar + HumanVoice rules."""
     violations: list[str] = []
@@ -636,7 +680,8 @@ def validate_lunar_reply(text: str) -> list[str]:
     if len(text) > 300:
         violations.append(f"exceeds_300_chars:{len(text)}")
     lines = [ln for ln in text.splitlines() if ln.strip()]
-    if len(lines) > 3:
+    max_lines = 4 if (len(lines) == 4 and STANDALONE_COPYABLE_BUBBLE_RE.fullmatch(lines[-1].strip())) else 3
+    if len(lines) > max_lines:
         violations.append(f"exceeds_3_lines:{len(lines)}")
     if EMOJI_RE.search(text):
         violations.append("contains_emoji")
@@ -932,6 +977,32 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
+    # Taught KB: Exness trader asks HOW / what steps to change/migrate partner (even after picking `new_account`,
+    # e.g. @namjatakolo "ถ้าเปลี่ยนพาร์ทเนอร์จะมีขั้นตอนยังไงบ้างครับ") -> switch route to `migrate` (`change_partner`)
+    # and send the 4-bubble Exness Partner Migration steps + standalone Partner ID immediately without escalating.
+    if (
+        PARTNER_CHANGE_HOWTO_QUESTION_RE.search(peer_text)
+        and not _PARTNER_COMPARE_OR_CONCERN_GUARD_RE.search(peer_text)
+        and not PAST_TRADES_BEFORE_PARTNER_RE.search(peer_text)
+        and not MIGRATION_FAILED_RE.search(peer_text)
+        and ((_detect_broker_in_text(peer_text) or facts.broker) == "exness")
+    ):
+        partner_id = _configured_or_default(v["exness_partner_id"], DEFAULT_BL_EXNESS_PARTNER_ID)
+        facts.broker = "exness"
+        facts.has_existing_account = True
+        facts.exness_route_preference = "migrate"
+        facts_summary["broker"] = "exness"
+        facts_summary["has_existing_account"] = True
+        facts_summary["exness_route_preference"] = "migrate"
+        return LunarDecision(
+            action="reply",
+            stage="stage3a_exness_migrate_steps",
+            reply_text=_format_exness_migrate_4_bubbles(partner_id),
+            broker="exness",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
     if PAST_TRADES_BEFORE_PARTNER_RE.search(peer_text):
         reply = (
             "ไม้เก่าก่อนผูกพาร์ทเนอร์จะไม่ได้ย้อนหลังครับ "
@@ -1194,20 +1265,16 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
-    # 11. Stage 3A — Exness + Existing Account (MIGRATION-V2 CASE A — 3-bubble zero-domain format)
+    # 11. Stage 3A — Exness + Existing Account (MIGRATION-V2 CASE A — 4-bubble zero-domain format w/ standalone Partner ID)
     if facts.broker == "exness" and facts.has_existing_account is True:
         partner_id = _configured_or_default(v["exness_partner_id"], DEFAULT_BL_EXNESS_PARTNER_ID)
-        migrate_3_bubbles = (
-            "ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ\n"
-            "1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ตพิมพ์ เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท\n"
-            f"2. คัดลอกลิงก์ Exness หน้าโปรไฟล์ช่องเรา หรือใส่เลขพาร์ทเนอร์ {partner_id} พออนุมัติเปิด MT5 ใหม่ส่งเลขมาเช็กได้เลย"
-        )
+        migrate_4_bubbles = _format_exness_migrate_4_bubbles(partner_id)
         if facts.exness_route_preference is None:
             if facts.consecutive_admin_questions >= 4:
                 return LunarDecision(
                     action="reply",
                     stage="stage3a_exness_migrate_after_q_cap",
-                    reply_text=migrate_3_bubbles,
+                    reply_text=migrate_4_bubbles,
                     broker="exness",
                     intent=facts.intent or "rebate",
                     facts=facts_summary,
@@ -1228,7 +1295,7 @@ def plan_lunar_turn(
             return LunarDecision(
                 action="reply",
                 stage="stage3a_exness_migrate_steps",
-                reply_text=migrate_3_bubbles,
+                reply_text=migrate_4_bubbles,
                 broker="exness",
                 intent=facts.intent or "rebate",
                 facts=facts_summary,
