@@ -107,7 +107,8 @@ PEER_QUESTION_RE = re.compile(
     r"(?:\?|？|ไหม|มั้ย|มั๊ย|ไรมั้ย|ไรไหม|หรือเปล่า|รึเปล่า|หรือยัง|"
     r"ยังไง|อย่างไร|ทำไม|มีผล|ผลกระทบ|เสียอะไร|ต่างกัน|ดีไหม|ดีมั้ย|ดีมั๊ย|"
     r"เท่าไหร่|เท่าไร|กี่เปอร์เซ็น|กี่\s*%|ขั้นต่ำเท่าไหร่|ขั้นต่ำกี่|"
-    r"ที่ไหน|ช่องทางไหน|เชนไหน|ตัวไหนดี|อันไหนดี)",
+    r"ที่ไหน|ช่องทางไหน|เชนไหน|ตัวไหนดี|อันไหนดี|"
+    r"(?:รีเบต|รีเบท|เงินคืน)ไม่เข้า|เช็คย้อนหลัง|เช็กย้อนหลัง)",
     re.IGNORECASE,
 )
 
@@ -118,7 +119,8 @@ UNTAUGHT_SPECIFIC_QUESTION_RE = re.compile(
     r"ถอนเงิน|ฝากเงิน|usdt|คริปโต|crypto|เชนไหน|ล็อตละ|ต่อ\s*lot\s*เท่าไหร่|"
     r"กี่ดอล|กี่บาท|กี่เปอร์เซ็น|กี่\s*%|ได้เท่าไหร่|คืนเท่าไหร่|"
     r"raw\s*spread|\bzero\b|\bpro\b|\bcent\b|leverage|เลเวอเรจ|สวอป|swap|"
-    r"ทำไม|ดีไหม|ดีมั้ย|ดีมั๊ย|อันไหนดี|ตัวไหนดี|โบรกไหนดี|โบรคไหนดี)",
+    r"ทำไม|ดีไหม|ดีมั้ย|ดีมั๊ย|อันไหนดี|ตัวไหนดี|โบรกไหนดี|โบรคไหนดี|"
+    r"(?:รีเบต|รีเบท|เงินคืน)ไม่เข้า|เช็คย้อนหลัง|เช็กย้อนหลัง)",
     re.IGNORECASE,
 )
 
@@ -277,6 +279,23 @@ EXPLICIT_LINK_REQUEST_OR_BROKEN_BIO_RE = re.compile(
     r"กดลิงก์ไม่ได้|กดลิ้งค์ไม่ได้|กดลิ้งไม่ได้|คลิกลิงก์ไม่ได้|คลิกลิ้งไม่ได้|"
     r"เข้าเว็บไม่ได้|เข้าลิงก์ไม่ได้|เข้าลิ้งค์ไม่ได้|เข้าลิ้งไม่ได้|"
     r"เว็บล่ม|เว็บเข้าไม่ได้|เปิดลิงก์ไม่ได้|เปิดลิ้งค์ไม่ได้|เปิดลิ้งไม่ได้)",
+    re.IGNORECASE,
+)
+
+# Taught KB: Pre-partner past trades / open orders before linking partner (CEO Q-20261218-0811-b562)
+_GET_REBATE_ASK_PAT = (
+    r"(?:ได้(?:รับ)?(?:เงินคืน|คืน|รีเบต|รีเบท|ย้อนหลัง|ด้วย)?\s*"
+    r"(?:ไหม|มั้ย|มั๊ย|ไรมั้ย|ไรไหม|หรือเปล่า|รึเปล่า|\?|？)|"
+    r"นับ(?:รวม|ย้อนหลัง)?(?:ให้)?\s*(?:ไหม|มั้ย|มั๊ย|หรือเปล่า|รึเปล่า|\?|？))"
+)
+PAST_TRADES_BEFORE_PARTNER_RE = re.compile(
+    rf"(?:"
+    rf"(?:ไม้เก่า|ออเดอร?์?เก่า|ไม้ก่อนหน้า(?:นี้)?|ออเดอร?์?ก่อนหน้า(?:นี้)?)[\s\S]*{_GET_REBATE_ASK_PAT}|"
+    rf"(?:ก่อนหน้านี้|ที่เทรดก่อนหน้า(?:นี้)?|เทรดไป(?:แล้ว|ก่อนหน้า(?:นี้)?)|เปิดไปแล้ว)[\s\S]*{_GET_REBATE_ASK_PAT}|"
+    rf"ก่อน(?:ย้าย|ผูก|เปลี่ยน(?:\s*partner|พาร?์?ทเนอ)?)[\s\S]*{_GET_REBATE_ASK_PAT}|"
+    rf"ย้อนหลัง[\s\S]*(?:ก่อน(?:ผูก|ย้าย|เปลี่ยน)|ไม้เก่า|ออเดอร?์?เก่า)|"
+    rf"(?:ก่อน(?:ผูก|ย้าย|เปลี่ยน)|ไม้เก่า|ออเดอร?์?เก่า)[\s\S]*ย้อนหลัง"
+    rf")",
     re.IGNORECASE,
 )
 
@@ -495,6 +514,7 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
             QUESTION_CLAUSE_RE.search(t)
             or PEER_QUESTION_RE.search(t)
             or PARTNER_CHANGE_IMPACT_QUESTION_RE.search(t)
+            or PAST_TRADES_BEFORE_PARTNER_RE.search(t)
         )
 
         has_rebate = bool(REBATE_RE.search(t))
@@ -906,6 +926,20 @@ def plan_lunar_turn(
         return LunarDecision(
             action="reply",
             stage="kb_partner_change_impact",
+            reply_text=reply,
+            broker=facts.broker or "",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
+    if PAST_TRADES_BEFORE_PARTNER_RE.search(peer_text):
+        reply = (
+            "ไม้เก่าก่อนผูกพาร์ทเนอร์จะไม่ได้ย้อนหลังครับ "
+            "รีบส่งเรื่องย้ายไว้ก่อนได้เลย พอพอร์ตใหม่เปิดเทรดก็ได้คืนทุกไม้เลย"
+        )
+        return LunarDecision(
+            action="reply",
+            stage="kb_past_trades_before_partner",
             reply_text=reply,
             broker=facts.broker or "",
             intent=facts.intent or "rebate",
