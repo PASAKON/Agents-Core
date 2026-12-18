@@ -852,3 +852,100 @@ def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path)
         assert "followup_while_open_escalation" in out2["handled"][0]["reason"]
         assert sent_parts == []
 
+
+def test_oa_old_month_timestamps_and_healthy_auto_queue_skip_oa_scrape(tmp_path: Path, monkeypatch):
+    """P0 regression:
+    1. Old date/month stamps ('20 ส.ค.', '7 ส.ค.', 'Aug 20', '12/08/2026') are ignored even when unread=1.
+    2. When `mooniex` Supabase `auto:care_queue` is healthy and empty with no active standby, OA sidebar is not scraped.
+    3. Double-rejected CareGate output (`applied is None`) escalates silently (`bubbles=[]`, `outbox_id is None`)."""
+    monkeypatch.setattr(care_runner.care_inbox, "_load_claudeflow_supabase_creds", lambda *a, **k: (None, None))
+    monkeypatch.setattr(care_runner.care_inbox, "_load_line_access_token", lambda *a, **k: None)
+    monkeypatch.setattr(care_outbox, "notify_coo_escalation", lambda **k: True)
+
+    fixed_now = datetime(2026, 12, 18, 20, 30, 0, tzinfo=timezone.utc)
+
+    # 1. Healthy `auto:care_queue` on `mooniex` with 0 active standby -> skips OA scrape completely
+    oa_list_calls: list[int] = []
+    res_healthy = care_runner.run_hourly_batch(
+        db_path=tmp_path / "mooniex_healthy.db",
+        account_slug="mooniex",
+        live_send=False,
+        force_outside_hours=True,
+        typing_settle_seconds=0.0,
+        fetch_ready_fn=lambda **k: {"ok": True, "source": "auto:care_queue", "rows": []},
+        fetch_oa_fn=lambda **k: oa_list_calls.append(1) or {"ok": True, "threads": []},
+        read_oa_fn=lambda name: (_ for _ in ()).throw(AssertionError(f"must not open {name}")),
+        drain_fn=lambda **k: {"ok": True},
+        clock_fn=lambda: fixed_now,
+    )
+    assert res_healthy["status"] == "idle_zero_tokens"
+    assert oa_list_calls == []
+
+    # 2. Historical month/date stamps on OA threads MUST be ignored even if `unread=1`
+    stale_threads = [
+        {"name": "SynthOldAugOne", "unread": 1, "time": "20 ส.ค.", "preview": "เก่าแล้ว"},
+        {"name": "SynthOldAugTwo", "unread": 1, "time": "7 ส.ค.", "preview": "เก่าแล้ว"},
+        {"name": "SynthOldNov", "unread": 2, "time": "15 พ.ย.", "preview": "เดือนก่อน"},
+        {"name": "SynthOldEng", "unread": 1, "time": "Aug 20", "preview": "old thread"},
+    ]
+    opened_threads: list[str] = []
+    res_stale = care_runner.run_hourly_batch(
+        db_path=tmp_path / "bl_stale.db",
+        account_slug="black_liquidity",
+        live_send=False,
+        force_outside_hours=True,
+        typing_settle_seconds=0.0,
+        fetch_ready_fn=lambda **k: {"ok": False, "error": "no_webhook", "rows": []},
+        fetch_oa_fn=lambda **k: {"ok": True, "threads": stale_threads},
+        read_oa_fn=lambda name: opened_threads.append(name) or {"ok": True, "text": "stale"},
+        drain_fn=lambda **k: {"ok": True},
+        clock_fn=lambda: fixed_now,
+    )
+    assert res_stale["status"] == "idle_zero_tokens"
+    assert opened_threads == []
+
+    # Gear-2 wake precheck also ignores stale timestamps
+    has_sig, sig_why = care_runner._has_gear2_wake_signal(
+        profile=get_channel_profile("black_liquidity"),
+        active_standby=[],
+        fetch_ready_fn=lambda **k: {"ok": True, "rows": []},
+        fetch_oa_fn=lambda **k: {"ok": True, "threads": stale_threads},
+        now_th=fixed_now.astimezone(care_runner.TH),
+    )
+    assert has_sig is False and sig_why == "idle_zero_tokens"
+
+    # 3. Double-rejected CareGate output (`applied is None`) escalates silently (`outbox_id is None`, 0 customer bubbles)
+    esc_db = tmp_path / "silent_fallback.db"
+    res_fb = care_runner.run_hourly_batch(
+        db_path=esc_db,
+        account_slug="mooniex",
+        live_send=False,
+        force_outside_hours=True,
+        typing_settle_seconds=0.0,
+        fetch_ready_fn=lambda **k: {
+            "ok": True,
+            "source": "auto:care_queue",
+            "rows": [
+                {
+                    "id": 501,
+                    "sender_id": "U99999999999999999999999999999999",
+                    "status": "ready",
+                    "message_type": "text",
+                    "created_at": "2026-12-18T20:20:00Z",
+                    "payload": {"text": "ทดสอบ"},
+                }
+            ],
+        },
+        turn_fn=lambda **k: {"action": "reply", "bubbles": []},  # invalid empty reply -> CareGate rejects twice
+        mark_done_fn=lambda ids: None,
+        drain_fn=lambda **k: {"ok": True},
+        clock_fn=lambda: fixed_now,
+    )
+    assert res_fb["status"] == "processed"
+    assert res_fb["threads"][0]["action"] == "escalate"
+    assert res_fb["threads"][0]["outbox_id"] is None
+    with sqlite3.connect(esc_db) as conn:
+        cnt = conn.execute("SELECT COUNT(*) FROM care_outbox").fetchone()[0]
+        assert cnt == 0
+
+
