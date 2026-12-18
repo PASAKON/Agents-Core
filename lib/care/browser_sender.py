@@ -1265,6 +1265,11 @@ class BrowserSender:
         # 4. Pre-navigation page inspection for captcha / warning / logout.
         snap = self.driver.get_page()
         pre_insp = inspect_oa_dom(snap.html, snap.url)
+        if pre_insp.page_state in ("logout", "logged_out") and self.winbox_only:
+            if not self.dry_run:
+                self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
+            self.alert_coo("care browser sender logged out on winbox:9285; pending outbox rows preserved until relay login")
+            return "deferred_logged_out"
         if pre_insp.page_state in KILL_TRIGGERS:
             self._trip_kill_switch(pre_insp.page_state)
             self._fallback_when_off(row, f"kill_switch_{pre_insp.page_state}")
@@ -1274,6 +1279,11 @@ class BrowserSender:
         self.pacer.pause_pre_open()
         snap = self.driver.select_thread(row["recipient_id"])
         insp = inspect_oa_dom(snap.html, snap.url)
+        if insp.page_state in ("logout", "logged_out") and self.winbox_only:
+            if not self.dry_run:
+                self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
+            self.alert_coo("care browser sender logged out on winbox:9285; pending outbox rows preserved until relay login")
+            return "deferred_logged_out"
         if insp.page_state in KILL_TRIGGERS:
             self._trip_kill_switch(insp.page_state)
             self._fallback_when_off(row, f"kill_switch_{insp.page_state}")

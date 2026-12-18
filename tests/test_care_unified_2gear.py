@@ -322,7 +322,7 @@ def test_unified_care_black_liquidity_brand_isolation_and_already_replied_skip(t
         drain_fn=lambda **k: {"ok": True},
         screenshot_fn=lambda dname, **k: str(shot_file),
     )
-    assert res_esc["threads"][0]["action"] == "held:escalate"
+    assert res_esc["threads"][0]["action"] == "escalate"
     assert len(escalations) == 1
     assert escalations[0]["account_slug"] == "black_liquidity"
     assert escalations[0]["screenshot_path"] == str(shot_file)
@@ -528,3 +528,95 @@ def test_bl_dm_two_gear_20m_standby_holdtime(tmp_path: Path):
         assert g2["gear2_replied_count"] == 1
         assert len(sent) == 2
         assert opens == ["conv-101", "conv-101"]
+
+
+def test_care_private_hold_re_and_new_friend_zero_history_never_skips(tmp_path: Path) -> None:
+    from lib.care.browser_sender import BrowserSender, BrowserSenderConfig, FixtureBrowserDriver, SENDER_ENABLED_FLAG
+    from lib.care.outbox import Outbox, make_idempotency_key
+    from tools.bl_line_oa.engine import plan_bl_line_oa_turn
+    from tools.care_runner import _hold_reason, invoke_care_llm_turn
+    import sqlite3
+
+    # 1. Safe triage & holding acks on escalate are NOT dropped
+    assert _hold_reason("reply", ["ขอทราบเลข MT4/MT5 ที่เทรดแล้วรีเบตไม่เข้าได้ไหมครับ"]) is None
+    assert _hold_reason("escalate", ["ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบแผนรีเบตให้นะครับ"]) is None
+    assert _hold_reason("escalate", ["ได้รับ QR code เรียบร้อยครับ เดี๋ยวแอดมินตรวจสอบให้นะครับ"]) is None
+
+    # Concrete money amounts, %, payout promises, and asking for QR ARE held
+    assert _hold_reason("reply", ["โอนเงินคืนให้ 500 บาทครับ"]) is not None
+    assert _hold_reason("reply", ["ได้รีเบต $12 ต่อล็อตครับ"]) is not None
+    assert _hold_reason("escalate", ["คืนให้ 80% ครับ"]) is not None
+    assert _hold_reason("reply", ["รบกวนขอ QR บัญชีธนาคารครับ"]) is not None
+
+    # 2. Brand-new friend (0 outbound admin history) sending "ครับ" or sticker NEVER skips
+    bl_new_ack = plan_bl_line_oa_turn([{"direction": "in", "text": "ครับ", "kind": "text"}])
+    assert bl_new_ack.action == "reply"
+    assert "โบรก" in bl_new_ack.bubbles[0]
+
+    bl_new_sticker = plan_bl_line_oa_turn([{"direction": "in", "text": "", "kind": "sticker"}])
+    assert bl_new_sticker.action == "reply"
+
+    # Existing thread WITH prior outbound admin reply still skips bare "ครับ" closure
+    bl_existing_ack = plan_bl_line_oa_turn(
+        [
+            {"direction": "out", "text": "ส่งลิงก์ให้เรียบร้อยครับ", "kind": "text"},
+            {"direction": "in", "text": "ครับ", "kind": "text"},
+        ]
+    )
+    assert bl_existing_ack.action == "skip"
+
+    # LLM fallback on @mooniex also overrides skip when 0 outbound history
+    def fake_llm_skip(_url: str, _hdrs: Any, _payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {"action": "skip", "confidence": 0.95, "bubbles": [], "reason": "bare_ack"},
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    mn_new_dec = invoke_care_llm_turn(
+        customer_id="Unewfriend",
+        display_name="Wadem",
+        history_data={"messages": []},
+        events_data=[{"text": "ครับ", "type": "text"}],
+        media_dir=tmp_path,
+        media_files=[],
+        account_slug="mooniex",
+        env={"GEMINI_API_KEY": "test-key"},
+        http_post_fn=fake_llm_skip,
+    )
+    assert mn_new_dec["action"] == "reply"
+    assert len(mn_new_dec["bubbles"]) == 1
+
+    # 3. Winbox logged_out keeps row in `deferred` (`outbox.pending()`) and does NOT disable `care_sender_enabled`
+    conn = sqlite3.connect(tmp_path / "winbox_logout.db")
+    ob = Outbox(conn)
+    ob.init_schema()
+    ob.set_flag(SENDER_ENABLED_FLAG, "true")
+    rid, _ = ob.enqueue(
+        idempotency_key=make_idempotency_key("@587kfqpt", "U1", "Pat_Ni", "t1"),
+        recipient_id="U1",
+        recipient_display_name="Pat_Ni",
+        message_kind="care_reply",
+        payload=[{"type": "text", "text": "สวัสดีครับ"}],
+        reply_token=None,
+        channel_basic_id="@587kfqpt",
+    )
+    drv = FixtureBrowserDriver("<html><body>LINE Business ID Login</body></html>", url="https://account.line.biz/login")
+    bs = BrowserSender(ob, drv, cfg=BrowserSenderConfig(enabled=True), winbox_only=True)
+    out_code = bs.process(rid)
+    assert out_code == "deferred_logged_out"
+    assert ob.get(rid)["state"] == "deferred"
+    assert rid in ob.pending()
+    assert ob.get_flag(SENDER_ENABLED_FLAG) == "true"
+    conn.close()

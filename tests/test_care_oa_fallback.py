@@ -100,7 +100,14 @@ def test_queue_preferred_and_message_id_dedupes_oa(replay):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("action,bubble", [("reply", "Please send QR"), ("escalate", "Checking")])
+@pytest.mark.parametrize(
+    "action,bubble",
+    [
+        ("reply", "Please send QR"),
+        ("reply", "เดี๋ยวโอนเงินคืนย้อนหลังให้ครับ"),
+        ("escalate", "รบกวนขอ QR บัญชีธนาคารครับ"),
+    ],
+)
 def test_oa_preserves_holds(replay, tmp_path, action, bubble):
     run, _, _, decision, _, _, _ = replay
     decision.update(action=action, bubbles=[bubble], reason="Review")
@@ -109,6 +116,23 @@ def test_oa_preserves_holds(replay, tmp_path, action, bubble):
         state, reason = conn.execute("SELECT state,last_error FROM care_outbox WHERE message_kind='care_reply'").fetchone()
     assert state == "dropped"
     assert reason.startswith("held_for_coo:")
+
+
+@pytest.mark.parametrize(
+    "action,bubble",
+    [
+        ("reply", "ขอทราบเลข MT4/MT5 ที่เทรดแล้วรีเบตไม่เข้าได้ไหมครับ"),
+        ("escalate", "ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบแผนรีเบตให้นะครับ"),
+    ],
+)
+def test_oa_allows_triage_and_holding_acks_on_escalate(replay, tmp_path, action, bubble):
+    run, _, _, decision, _, _, _ = replay
+    decision.update(action=action, bubbles=[bubble], reason="Verify MT5 rebate plan")
+    res = run()
+    assert not res["threads"][0]["action"].startswith("held:")
+    with sqlite3.connect(tmp_path / "care.db") as conn:
+        state, _ = conn.execute("SELECT state,last_error FROM care_outbox WHERE message_kind='care_reply'").fetchone()
+    assert state == "queued"
 
 
 def test_read_failure_is_retriable(replay):
