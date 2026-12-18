@@ -498,6 +498,22 @@ def plan_bl_line_oa_turn(
     peer_text = last_turn.text.strip()
     latest_media_kinds = [m.kind for m in last_turn.messages if m.has_media]
 
+    v = resolve_bl_line_vars(private_vars)
+    facts = extract_line_oa_facts(turns)
+    had_admin_turn = any(t.direction == "out" for t in turns)
+    greet = "" if had_admin_turn else "สวัสดีครับ "
+
+    # Brand-new friend (0 prior outbound admin messages) sending a welcome sticker or empty greeting -> open Turn 1!
+    if not had_admin_turn and (latest_media_kinds == ["sticker"] or (not peer_text and not latest_media_kinds)):
+        return LineOaDecision(
+            action="reply",
+            stage="stage1_identify_broker",
+            bubbles=("สวัสดีครับ ตอนนี้เทรดอยู่กับโบรกเกอร์ไหนครับ XM หรือ Exness ครับ",),
+            broker="",
+            intent="rebate",
+            facts={"had_admin_turn": False},
+        )
+
     # 1. Any image / sticker / video / audio / file attachment in the latest peer turn -> escalate to COO!
     if latest_media_kinds:
         media_kind = "image" if "image" in latest_media_kinds else latest_media_kinds[-1]
@@ -520,11 +536,6 @@ def plan_bl_line_oa_turn(
             stage="escalate_coo_ambiguous",
             reason="foreign_script",
         )
-
-    v = resolve_bl_line_vars(private_vars)
-    facts = extract_line_oa_facts(turns)
-    had_admin_turn = any(t.direction == "out" for t in turns)
-    greet = "" if had_admin_turn else "สวัสดีครับ "
 
     facts_summary = {
         "intent": facts.intent,
@@ -559,8 +570,19 @@ def plan_bl_line_oa_turn(
             facts=facts_summary,
         )
 
-    # 4. Bare acknowledgement / gratitude closure
-    if BARE_ACK_RE.match(peer_text):
+    # 4. Bare acknowledgement / gratitude closure:
+    #    - If `not had_admin_turn` (0 prior outbound admin messages), a new friend replying "ครับ"/"ค่ะ"/"ขอบคุณครับ"
+    #      to LINE OA's welcome message MUST open Turn 1 broker discovery instead of being skipped!
+    if not had_admin_turn and (BARE_ACK_RE.match(peer_text) or THANKS_CLOSURE_RE.match(peer_text)):
+        return LineOaDecision(
+            action="reply",
+            stage="stage1_identify_broker",
+            bubbles=("สวัสดีครับ ตอนนี้เทรดอยู่กับโบรกเกอร์ไหนครับ XM หรือ Exness ครับ",),
+            broker=facts.broker or "",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+    if had_admin_turn and BARE_ACK_RE.match(peer_text):
         return LineOaDecision(
             action="skip",
             stage="bare_ack",
@@ -569,7 +591,7 @@ def plan_bl_line_oa_turn(
             intent=facts.intent or "",
             facts=facts_summary,
         )
-    if THANKS_CLOSURE_RE.match(peer_text):
+    if had_admin_turn and THANKS_CLOSURE_RE.match(peer_text):
         return LineOaDecision(
             action="reply",
             stage="gratitude_close",
@@ -599,7 +621,7 @@ def plan_bl_line_oa_turn(
             stage="kb_partner_change_impact",
             bubbles=(
                 "ไม่มีผลกระทบกับเงินในพอร์ต ออเดอร์ที่ถืออยู่ หรือค่าสเปรดเลยครับ เงื่อนไขบัญชีเดิมทุกอย่าง",
-                "ปกติแล้วพาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ ถ้าไม่ได้ให้คืน การย้ายมาให้ทีมเราดูแล เราช่วยดูแลส่วนเงินคืนตรงนี้ให้ได้ และติดปัญหาอะไรทักสอบถามทีมงานได้ตลอดช่วง 08:00 ถึง 22:00 น. เลย",
+                "ปกติแล้วพาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ ถ้าไม่ได้ให้คืน การย้ายมาให้ทีมเราดูแล เราช่วยดูแลส่วนเงินคืนตรงนี้ให้ได้ และติดปัญหาอะไรทักสอบถามทีมงานได้ตลอด 24 ชั่วโมงเลย",
             ),
             broker=facts.broker or "",
             intent=facts.intent or "rebate",
