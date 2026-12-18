@@ -775,8 +775,10 @@ class BlDmBrowser:
             return self.page
         self._acquire_home_lock()
         try:
+            from lib.care.browser_sender import close_chrome_browser_ui_targets
             from playwright.sync_api import sync_playwright
 
+            close_chrome_browser_ui_targets(self.cdp_url)
             self._pw = sync_playwright().start()
             self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
             ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()

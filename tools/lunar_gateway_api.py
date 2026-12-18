@@ -372,7 +372,13 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             coo_box=DEFAULT_COO_AGY_BOX,
         )
     py_bin = sys.executable
-    env = {**os.environ, "ORG_HOST": os.environ.get("ORG_HOST", "contabo")}
+    env = {
+        **os.environ,
+        "ORG_HOST": os.environ.get("ORG_HOST", "contabo"),
+        "ORG_SESSION_ID": f"lunar-agno-{target}",
+        "LUNAR_AGNO_URL": os.environ.get("LUNAR_AGNO_URL", "http://127.0.0.1:18791"),
+        "BL_DM_COO_RECIPIENT": os.environ.get("BL_DM_COO_RECIPIENT", DEFAULT_COO_AGY_BOX),
+    }
     if target == "bl_tiktok_dm_defense":
         cmd = [
             py_bin,
@@ -382,6 +388,10 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "--inbox",
             "--engine",
             "lunar",
+            "--limit",
+            "5",
+            "--lock-wait",
+            "20",
             "--state-dir",
             "/opt/MoonieXHQ/Work/bl-dm/state",
             "--coo-recipient",
@@ -396,6 +406,10 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "-m",
             "tools.bl_dm",
             "followup",
+            "--limit",
+            "10",
+            "--lock-wait",
+            "20",
             "--state-dir",
             "/opt/MoonieXHQ/Work/bl-dm/state",
         ]
@@ -412,7 +426,13 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             str(ROOT / "state" / "bl-comment-reply" / "ledger.sqlite3"),
             "--backfill-replies",
             "--max-per-run",
-            "1",
+            "2",
+            "--per-hour",
+            "3",
+            "--per-day",
+            "20",
+            "--lock-wait",
+            "20",
             "--state-dir",
             "/opt/MoonieXHQ/Work/bl-dm/state",
             "--coo-recipient",
@@ -422,8 +442,32 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             env["BL_DM_LIVE"] = "1"
             cmd.append("--live")
     elif target == "bl_comments":
-        cmd = [py_bin, str(ROOT / "tools" / "bl_comment_reply.py"), "--limit-clips", "5"]
+        cmd = [
+            py_bin,
+            str(ROOT / "tools" / "bl_comment_reply.py"),
+            "--delta",
+            "--offense-dm-first",
+            "--no-quiet-hours",
+            "--bl-dm-state-dir",
+            "/opt/MoonieXHQ/Work/bl-dm/state",
+            "--per-hour",
+            "12",
+            "--max-replies-per-run",
+            "6",
+            "--max-gap-sec",
+            "75",
+            "--max-pages",
+            "8",
+            "--max-clips",
+            "20",
+            "--max-age-days",
+            "0",
+            "--state-dir",
+            str(ROOT / "state" / "bl-comment-reply"),
+        ]
         if live_send:
+            env["BL_COMMENT_REPLY_LIVE"] = "1"
+            env["BL_DM_LIVE"] = "1"
             cmd.append("--live")
     else:
         return {"ok": False, "error": f"unsupported_target:{target}"}
@@ -434,22 +478,29 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
         env=env,
         capture_output=True,
         text=True,
-        timeout=240,
+        timeout=540,
         check=False,
     )
     out_txt = (proc.stdout or "").strip()
+    err_txt = (proc.stderr or "").strip()
     parsed: Any = None
     if out_txt.startswith("{"):
         try:
             parsed = json.loads(out_txt)
         except ValueError:
             parsed = None
-    return {
-        "ok": proc.returncode in (0, 4, 6),  # 4=HomeLockHeld yield, 6=PaceBlocked anti-ban yield
+    ok = proc.returncode in (0, 2, 4, 6)  # 2=max_actions stop, 4=HomeLockHeld yield, 6=PaceBlocked yield
+    resp: dict[str, Any] = {
+        "ok": ok,
         "target": target,
         "exit_code": proc.returncode,
-        "result": parsed if parsed is not None else out_txt[-600:],
+        "result": parsed if parsed is not None else out_txt[-800:],
     }
+    if err_txt:
+        resp["stderr"] = err_txt[-600:]
+    if not ok:
+        resp["error"] = (err_txt[-600:] or out_txt[-600:] or f"subprocess_exit_{proc.returncode}")
+    return resp
 
 
 class LunarGatewayService:

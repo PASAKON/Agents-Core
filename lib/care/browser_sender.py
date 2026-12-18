@@ -740,15 +740,24 @@ def select_or_open_oa_tab(
     return created, True
 
 
-def close_chrome_browser_ui_targets(cdp_port: int) -> int:
-    """Close Chrome 158+ `type=='browser_ui'` / `chrome://omnibox-popup*` targets before `connect_over_cdp`.
+def close_chrome_browser_ui_targets(cdp_port_or_url: int | str) -> int:
+    """Close Chrome 158+ `type=='browser_ui'` (`omnibox-popup` / `webui-toolbar`) targets before `connect_over_cdp`.
 
-    Without this pre-connect sweep, Playwright hangs 180s trying to auto-attach to `omnibox-popup.top-chrome`.
+    Without this pre-connect sweep on `winbox:9285` or `contabo:9282`, Playwright hangs 180s trying to auto-attach
+    to `chrome://omnibox-popup.top-chrome/` or `chrome://webui-toolbar.top-chrome/`.
     """
+    import urllib.parse
     import urllib.request
 
     closed = 0
-    base = f"http://127.0.0.1:{int(cdp_port)}"
+    raw_spec = str(cdp_port_or_url).strip()
+    if "://" in raw_spec:
+        parsed = urllib.parse.urlsplit(raw_spec)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 9222
+        base = f"{parsed.scheme or 'http'}://{host}:{port}"
+    else:
+        base = f"http://127.0.0.1:{int(raw_spec)}"
     try:
         raw = urllib.request.urlopen(f"{base}/json/list", timeout=2.5).read().decode("utf-8", errors="ignore")
         targets = json.loads(raw)
@@ -760,7 +769,10 @@ def close_chrome_browser_ui_targets(cdp_port: int) -> int:
             tid = str(item.get("id") or "").strip()
             ttype = str(item.get("type") or "").strip().lower()
             turl = str(item.get("url") or "").strip().lower()
-            if tid and (ttype == "browser_ui" or turl.startswith("chrome://omnibox-popup")):
+            if tid and (
+                ttype == "browser_ui"
+                or turl.startswith(("chrome://omnibox-popup", "chrome://webui-toolbar"))
+            ):
                 try:
                     urllib.request.urlopen(f"{base}/json/close/{tid}", timeout=2.0).read()
                     closed += 1

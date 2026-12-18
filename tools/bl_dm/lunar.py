@@ -238,7 +238,7 @@ SHORT_NO_RE = re.compile(
 )
 
 EXNESS_MIGRATE_PREF_RE = re.compile(
-    r"(?:ย้ายพาร?์?ทเนอ(?:ร์?)?|ย้าย\s*partner|เปลี่ยน\s*partner|เปลี่ยนพาร?์?ทเนอ(?:ร์?)?|"
+    r"(?:ย้าย(?:พาร?์?ทเนอ(?:ร์?)?|พาสเนอ(?:ร์?)?)|ย้าย\s*partner|เปลี่ยน(?:พาร?์?ทเนอ(?:ร์?)?|พาสเนอ(?:ร์?)?)|เปลี่ยน\s*partner|"
     r"ย้าย\s*ib|เปลี่ยน\s*ib|ย้ายบัญชีเดิม|โปรไฟล์เดิม|บัญชีเดิม|ย้ายครับ|ย้ายเลย|สนใจย้าย|แบบแรก)",
     re.IGNORECASE,
 )
@@ -249,7 +249,7 @@ EXNESS_NEW_PREF_RE = re.compile(
 
 # Taught KB: Partner-change impact reassurance + warm old-partner rebate question (CEO Q-20261218-0739-b42a)
 _PARTNER_CHANGE_TERM_PAT = (
-    r"(?:ย้ายพาร?์?ทเนอ(?:ร์?)?|ย้าย\s*partner|เปลี่ยนพาร?์?ทเนอ(?:ร์?)?|เปลี่ยน\s*partner|"
+    r"(?:ย้าย(?:พาร?์?ทเนอ(?:ร์?)?|พาสเนอ(?:ร์?)?)|ย้าย\s*partner|เปลี่ยน(?:พาร?์?ทเนอ(?:ร์?)?|พาสเนอ(?:ร์?)?)|เปลี่ยน\s*partner|"
     r"ย้าย\s*ib|เปลี่ยน\s*ib)"
 )
 _PARTNER_IMPACT_TERM_PAT = (
@@ -329,6 +329,13 @@ PAST_TRADES_BEFORE_PARTNER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Taught KB: Customer opened new partner account OR migrated partner, and asks if trading on the OLD port/account gets rebate
+OLD_PORT_STILL_TRADING_QUESTION_RE = re.compile(
+    r"(?:เปิด(?:ใหม่|เพิ่ม)?แล้ว[^\n]*เทรด(?:อยู่)?(?:พอร์ต|พอท|บัญชี)(?:เดิม|เก่า)|"
+    r"เทรด(?:อยู่)?(?:พอร์ต|พอท|บัญชี)(?:เดิม|เก่า)[^\n]*(?:ได้|เข้า|มี)(?:รับ)?(?:เงินคืน|รีเบต|รีเบท))",
+    re.IGNORECASE,
+)
+
 # Common LuNar KB follow-up questions
 GOLD_SYMBOL_QUESTION_RE = re.compile(r"(?:หาทอง|xauusd.*ไม่เจอ|ทอง.*ชื่ออะไร)", re.IGNORECASE)
 PAYOUT_CHANNEL_QUESTION_RE = re.compile(
@@ -390,9 +397,12 @@ class LunarDecision:
     intent: str = ""
     mt5_id: str = ""
     facts: dict[str, Any] = field(default_factory=dict)
+    bubbles: tuple[str, ...] = ()
+    tool_calls: tuple[dict[str, Any], ...] = ()
+    model_used: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "action": self.action,
             "stage": self.stage,
             "reply_text": self.reply_text,
@@ -402,6 +412,13 @@ class LunarDecision:
             "mt5_id": self.mt5_id,
             "facts": dict(self.facts),
         }
+        if self.bubbles:
+            out["bubbles"] = list(self.bubbles)
+        if self.tool_calls:
+            out["tool_calls"] = list(self.tool_calls)
+        if self.model_used:
+            out["model_used"] = self.model_used
+        return out
 
 
 def clean_bubble_text(raw: str) -> str:
@@ -714,6 +731,42 @@ def _format_exness_migrate_4_bubbles(partner_id: str) -> str:
     )
 
 
+def validate_lunar_bubbles(bubbles: Sequence[str]) -> list[str]:
+    """Validate 1-4 multi-bubble LuNar Agno replies on TikTok DM (`<=300` chars per bubble, 0 domains, 0 emoji)."""
+    clean = [str(b or "").strip() for b in bubbles if str(b or "").strip()]
+    if not clean:
+        return ["empty_reply"]
+    violations: list[str] = []
+    if len(clean) > 4:
+        violations.append(f"too_many_bubbles:{len(clean)}")
+    for idx, b in enumerate(clean, 1):
+        if len(b) > 300:
+            violations.append(f"bubble_{idx}_exceeds_300_chars:{len(b)}")
+    joined = "\n".join(clean)
+    if EMOJI_RE.search(joined):
+        violations.append("contains_emoji")
+    if DOMAIN_OR_URL_RE.search(joined):
+        violations.append("contains_url_or_domain")
+    for g in BANNED_SOCIAL_GLYPHS:
+        if g in joined:
+            violations.append(f"banned_glyph:U+{ord(g):04X}")
+    if FOREIGN_SCRIPT_RE.search(joined):
+        violations.append("foreign_script_leak")
+    for nick in LEAKED_NICKNAMES:
+        if nick in joined:
+            violations.append(f"leaked_nickname:{nick}")
+    for rx in BROKER_PLATFORM_PATTERNS:
+        if rx.search(joined):
+            violations.append("broker_platform_confusion")
+    q_count = count_questions(joined)
+    max_q = 2 if ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(joined) else 1
+    if q_count > max_q:
+        violations.append(f"too_many_questions:{q_count}")
+    if re.search(r"\{\s*[a-zA-Z0-9_]+\s*\}", joined):
+        violations.append("unresolved_placeholder")
+    return violations
+
+
 def validate_lunar_reply(text: str) -> list[str]:
     """Hard post-generation validator enforcing all MoonieX LuNar + HumanVoice rules."""
     violations: list[str] = []
@@ -923,8 +976,17 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
-    # 4. Bare ack / Thanks handling (lunar-behavior-checks.js + CTA_POLICY_TH Step 2/5)
-    if BARE_ACK_RE.match(peer_text):
+    # 4. Bare ack / Thanks handling (skip ONLY when admin's previous turn was NOT a yes/no confirmation question)
+    prev_out_turns = [t.text for t in turns[:-1] if t.direction == "out"]
+    last_admin_text = prev_out_turns[-1] if prev_out_turns else ""
+    admin_awaited_yes_confirm = bool(
+        last_admin_text
+        and (
+            ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(last_admin_text)
+            or ADMIN_ASKED_HAS_ACCOUNT_RE.search(last_admin_text)
+        )
+    )
+    if BARE_ACK_RE.match(peer_text) and not admin_awaited_yes_confirm:
         return LunarDecision(
             action="skip",
             stage="bare_ack",
@@ -1075,6 +1137,20 @@ def plan_lunar_turn(
             stage="stage3a_exness_migrate_steps",
             reply_text=_format_exness_migrate_4_bubbles(partner_id),
             broker="exness",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
+    if OLD_PORT_STILL_TRADING_QUESTION_RE.search(peer_text):
+        reply = (
+            "เทรดในพอร์ตเก่าที่เปิดก่อนผูกพาร์ทเนอร์รีเบตจะยังไม่เข้าครับ "
+            "ต้องโอนเงินภายในมาเทรดในพอร์ต MT5 ที่เปิดเพิ่มใหม่หลังผูกพาร์ทเนอร์แล้ว และส่งเลข MT5 ใหม่มาให้แอดมินเช็กได้เลยครับ"
+        )
+        return LunarDecision(
+            action="reply",
+            stage="kb_old_port_no_rebate_use_new_mt5",
+            reply_text=reply,
+            broker=(_detect_broker_in_text(peer_text) or facts.broker or ""),
             intent=facts.intent or "rebate",
             facts=facts_summary,
         )
@@ -1547,4 +1623,163 @@ def plan_lunar_followup(
         broker=facts.broker or "",
         intent=facts.intent or "rebate",
         facts=facts_summary,
+    )
+
+
+DEFAULT_LUNAR_AGNO_URL = "http://127.0.0.1:18791"
+
+
+def _default_post_lunar_agno(url: str, payload: dict[str, Any], timeout: float = 55.0) -> dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.load(resp)
+    return data if isinstance(data, dict) else {"ok": False, "error": "non_dict_response"}
+
+
+def plan_lunar_turn_or_agno(
+    messages: Sequence[Any],
+    *,
+    customer_id: str = "",
+    display_name: str = "",
+    private_vars: Mapping[str, str] | None = None,
+    mt5_verifier: Callable[[str, str], bool | None] | None = None,
+    agno_url: str | None = None,
+    agno_transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+) -> LunarDecision:
+    """Primary LuNar Agno (`POST /v1/chat/turn`, `channel='bl_tiktok_dm'`) planner with seamless fallback
+    to deterministic `plan_lunar_turn` when `127.0.0.1:18791` is offline or disabled in offline unit tests."""
+    norm = normalize_messages(messages)
+    turns = group_turns(norm)
+    if not turns:
+        return LunarDecision(action="skip", stage="empty_thread", reason="no_messages")
+    last_turn = turns[-1]
+    if last_turn.direction == "out":
+        return LunarDecision(action="skip", stage="awaiting_peer", reason="last_turn_is_admin")
+
+    peer_text = last_turn.text.strip()
+    latest_has_image = any(m.has_image for m in last_turn.messages)
+    latest_has_video = any(m.has_video for m in last_turn.messages)
+    if not peer_text:
+        reason = "image" if latest_has_image else ("video" if latest_has_video else "unsupported_media")
+        return LunarDecision(action="needs_human", stage="media_only", reason=reason)
+    if FOREIGN_SCRIPT_RE.search(peer_text) and not re.search(r"[ก-๙a-zA-Z]", peer_text):
+        return LunarDecision(action="needs_human", stage="foreign_unmatched", reason="foreign_script")
+
+    eff_url = (
+        agno_url
+        if agno_url is not None
+        else (
+            os.environ.get("LUNAR_AGNO_URL", "").strip()
+            or (
+                ""
+                if (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("LUNAR_AGNO_DISABLED") == "1")
+                else DEFAULT_LUNAR_AGNO_URL
+            )
+        )
+    )
+    if not eff_url and agno_transport is None:
+        return plan_lunar_turn(messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
+
+    facts = extract_conversation_facts(turns)
+    facts_summary = {
+        "intent": facts.intent,
+        "broker": facts.broker,
+        "has_received_rebate_before": facts.has_received_rebate_before,
+        "has_existing_account": facts.has_existing_account,
+        "exness_route_preference": facts.exness_route_preference,
+        "mt5_id": facts.mt5_id,
+        "had_admin_turn": any(t.direction == "out" for t in turns),
+    }
+
+    hist_lines: list[str] = []
+    for idx, t in enumerate(turns[-12:], 1):
+        role_lbl = "Customer" if t.direction == "in" else "Admin"
+        hist_lines.append(f"{idx}. {role_lbl}: {t.text.strip()}")
+
+    payload: dict[str, Any] = {
+        "channel": "bl_tiktok_dm",
+        "customer_id": (customer_id or display_name or "tiktok_dm_peer")[:120],
+        "display_name": (display_name or customer_id or "Trader")[:120],
+        "message": peer_text[:2000],
+        "deliver_via_winbox": False,
+        "dry_run_escalation": True,
+        "metadata": {
+            "conversation_history": "\n".join(hist_lines),
+            "broker_hint": facts.broker or "",
+            "intent_hint": facts.intent or "",
+            "mt5_id_hint": facts.mt5_id or "",
+        },
+    }
+    post_fn = agno_transport or (lambda u, p: _default_post_lunar_agno(u, p))
+    target_endpoint = f"{(eff_url or DEFAULT_LUNAR_AGNO_URL).rstrip('/')}/v1/chat/turn"
+    try:
+        resp = post_fn(target_endpoint, payload)
+    except Exception:
+        return plan_lunar_turn(messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
+
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        return plan_lunar_turn(messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
+
+    raw_action = str(resp.get("action") or "escalate").lower()
+    model_used = str(resp.get("model_used") or "gemini-3-flash-preview")
+    raw_tools = resp.get("tool_calls") if isinstance(resp.get("tool_calls"), list) else []
+    tool_calls = tuple(tc for tc in raw_tools if isinstance(tc, dict))
+    reason = str(resp.get("reason") or "").strip()
+
+    if raw_action == "skip":
+        return LunarDecision(
+            action="skip",
+            stage="lunar_agno_skip",
+            reason=reason or "lunar_agno_skip",
+            broker=facts.broker or "",
+            intent=facts.intent or "",
+            mt5_id=facts.mt5_id or "",
+            facts=facts_summary,
+            tool_calls=tool_calls,
+            model_used=model_used,
+        )
+
+    if raw_action == "reply":
+        bubbles = tuple(
+            clean_bubble_text(str(b))
+            for b in (resp.get("bubbles") or [])
+            if clean_bubble_text(str(b))
+        )
+        if bubbles and not validate_lunar_bubbles(bubbles):
+            stage_name = (
+                "stage3_lunar_agno_closing"
+                if any(STANDALONE_COPYABLE_BUBBLE_RE.fullmatch(b.strip()) for b in bubbles)
+                else "lunar_agno_reply"
+            )
+            return LunarDecision(
+                action="reply",
+                stage=stage_name,
+                reply_text="\n".join(bubbles),
+                reason=reason,
+                broker=facts.broker or (_detect_broker_in_text("\n".join(bubbles)) or ""),
+                intent=facts.intent or "rebate",
+                mt5_id=facts.mt5_id or "",
+                facts=facts_summary,
+                bubbles=bubbles,
+                tool_calls=tool_calls,
+                model_used=model_used,
+            )
+        bad_errs = validate_lunar_bubbles(bubbles) if bubbles else ["empty_bubbles"]
+        reason = f"lunar_agno_policy_rejected({','.join(bad_errs)}):{reason}".strip(":")
+
+    return LunarDecision(
+        action="needs_human",
+        stage="escalate_coo_unknown_question",
+        reason=reason or "lunar_agno_escalated",
+        broker=facts.broker or "",
+        intent=facts.intent or "",
+        mt5_id=facts.mt5_id or "",
+        facts=facts_summary,
+        tool_calls=tool_calls,
+        model_used=model_used,
     )

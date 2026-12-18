@@ -242,3 +242,129 @@ def test_controlled_skill_proposal_requires_coo_review(tmp_path: Path) -> None:
         {"proposal_id": pid, "decision": "approve", "reviewer": "coo-agy", "note": "Approved after CEO ruling"},
     )
     assert c_rev == 200 and r_rev["status"] == "approved"
+
+
+def test_default_run_sweep_passes_org_session_id_and_bl_comments_flags(monkeypatch) -> None:
+    from tools import lunar_gateway_api
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeProc:
+        def __init__(self, rc: int, out: str = '{"ok": true}', err: str = "") -> None:
+            self.returncode = rc
+            self.stdout = out
+            self.stderr = err
+
+    def fake_run(cmd, *, cwd, env, capture_output, text, timeout, check):
+        captured.append({"cmd": list(cmd), "env": dict(env), "timeout": timeout})
+        return _FakeProc(2, out='{"stopped": "max_actions"}', err="info: stopped at cap")
+
+    monkeypatch.setattr(lunar_gateway_api.subprocess, "run", fake_run)
+
+    res_comments = lunar_gateway_api._default_run_sweep("bl_comments", live_send=True)
+    assert res_comments["ok"] is True
+    assert res_comments["exit_code"] == 2
+    assert captured[-1]["env"]["ORG_SESSION_ID"] == "lunar-agno-bl_comments"
+    assert captured[-1]["env"]["BL_COMMENT_REPLY_LIVE"] == "1"
+    assert captured[-1]["env"]["BL_DM_LIVE"] == "1"
+    assert captured[-1]["env"]["LUNAR_AGNO_URL"] == "http://127.0.0.1:18791"
+    assert "--max-clips" in captured[-1]["cmd"]
+    assert "--limit-clips" not in captured[-1]["cmd"]
+    assert "--delta" in captured[-1]["cmd"]
+    assert "--offense-dm-first" in captured[-1]["cmd"]
+    assert "--live" in captured[-1]["cmd"]
+
+    res_dm = lunar_gateway_api._default_run_sweep("bl_tiktok_dm_defense", live_send=True)
+    assert res_dm["ok"] is True
+    assert captured[-1]["env"]["ORG_SESSION_ID"] == "lunar-agno-bl_tiktok_dm_defense"
+    assert "--lock-wait" in captured[-1]["cmd"]
+
+
+def test_lunar_agno_tiktok_comment_and_dm_primary_wiring_and_kb_fixes() -> None:
+    from tools import bl_comment_reply
+    from tools.bl_dm.lunar import plan_lunar_turn, plan_lunar_turn_or_agno
+
+    # 1. LunarAgnoCommentWriter routes through /v1/chat/turn (bl_tiktok_comment) and records tool_calls
+    seen_comment_payloads: list[dict[str, Any]] = []
+
+    def fake_comment_transport(url: str, headers: dict, body: dict) -> dict:
+        assert url == "http://127.0.0.1:18791/v1/chat/turn"
+        seen_comment_payloads.append(body)
+        return {
+            "ok": True,
+            "action": "reply",
+            "confidence": 0.93,
+            "bubbles": ["จังหวะลากโซนสภาพคล่องแบบนี้ ทับมือรอก่อนปลอดภัยกว่าครับ."],
+            "reason": "insider_voice_ok",
+            "model_used": "gemini-3-flash-preview",
+            "tool_calls": [{"agent": "PolicyGuard", "tool_name": "check_reply_policy_compliance"}],
+        }
+
+    writer = bl_comment_reply.LunarAgnoCommentWriter(
+        "http://127.0.0.1:18791",
+        transport=fake_comment_transport,
+    )
+    c_obj = bl_comment_reply.Comment(comment_id="cid-1", author="trader_x", text="เมื่อคืนทองลากกิน SL โหดมาก")
+    w_res = writer.write("general", c_obj, clip_title="ทองกวาดสภาพคล่อง")
+    assert w_res.action == "reply"
+    assert w_res.text == "จังหวะลากโซนสภาพคล่องแบบนี้ ทับมือรอก่อนปลอดภัยกว่าครับ"
+    assert "check_reply_policy_compliance" in w_res.analysis
+    assert seen_comment_payloads[0]["channel"] == "bl_tiktok_comment"
+
+    # 2. plan_lunar_turn_or_agno routes TikTok DM through /v1/chat/turn (bl_tiktok_dm) with multi-bubble code + tool_calls
+    def fake_dm_transport(url: str, body: dict[str, Any]) -> dict[str, Any]:
+        assert url == "http://127.0.0.1:18791/v1/chat/turn"
+        assert body["channel"] == "bl_tiktok_dm"
+        return {
+            "ok": True,
+            "action": "reply",
+            "confidence": 0.95,
+            "bubbles": [
+                "ได้เลยครับ เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
+                "ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง พออนุมัติแล้วเปิดพอร์ต MT5 เพิ่มใหม่แล้วส่งเลขมาเช็กครับ",
+                "1076642734510546315",
+            ],
+            "reason": "exness_migrate_steps",
+            "model_used": "gemini-3-flash-preview",
+            "tool_calls": [{"agent": "PolicyGuard", "tool_name": "check_reply_policy_compliance"}],
+        }
+
+    dm_dec = plan_lunar_turn_or_agno(
+        [{"direction": "in", "text": "ย้ายพาสเนอร์ ครับ"}],
+        customer_id="conv-901",
+        display_name="SynthTraderA",
+        agno_url="http://127.0.0.1:18791",
+        agno_transport=fake_dm_transport,
+    )
+    assert dm_dec.action == "reply"
+    assert len(dm_dec.bubbles) == 3
+    assert dm_dec.bubbles[-1] == "1076642734510546315"
+    assert dm_dec.tool_calls[0]["tool_name"] == "check_reply_policy_compliance"
+
+    # 3. Deterministic KB fallback fixes: (a) 'ย้ายพาสเนอร์', (b) 'ครับ' on Exness wallet confirm, (c) old port trading question
+    fb_typo = plan_lunar_turn(
+        [
+            {"direction": "in", "text": "มีพอร์ต Exness อยู่แล้วครับ"},
+            {"direction": "out", "text": "สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"},
+            {"direction": "in", "text": "ย้ายพาสเนอร์ ครับ"},
+        ]
+    )
+    assert fb_typo.action == "reply" and "1076642734510546315" in fb_typo.reply_text
+
+    fb_wallet = plan_lunar_turn(
+        [
+            {"direction": "in", "text": "เลขกระเป๋าเอาจากที่ไหนครับ"},
+            {"direction": "out", "text": "สวัสดีครับ หมายถึงโบรกเกอร์ Exness ใช่ไหมครับ จะเอาเลขกระเป๋าไปกรอกสมัครพาร์ทเนอร์เพื่อขอรับรีเบตคืนใช่ไหมครับ"},
+            {"direction": "in", "text": "ครับ"},
+        ]
+    )
+    assert fb_wallet.action == "reply" and "1076642734510546315" in fb_wallet.reply_text
+
+    fb_old_port = plan_lunar_turn(
+        [
+            {"direction": "in", "text": "Exness ครับ"},
+            {"direction": "in", "text": "เปิดแล้วแต่เทรดอยู่พอทเดิม จะได้รีเบทไหมครับ"},
+        ]
+    )
+    assert fb_old_port.action == "reply"
+    assert "พอร์ตเก่า" in fb_old_port.reply_text and "MT5" in fb_old_port.reply_text
