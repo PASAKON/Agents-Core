@@ -16,6 +16,7 @@ improved_by:
   - {role: coo, date: "2026-12-07", what: "CEO Card Q-20261207-0844-4b0a: 100% Winbox Script outbound (no LINE Reply Token, no Push API) + live น้องมูน send + 2-Gear SLA (<=1h first reply + 20-min Active Standby live turns)"}
   - {role: coo, date: "2026-12-14", what: "CEO Payout Cards Q-20261214-0123-af76 & Q-20261214-0123-3e9e: use dedicated Payout RunCard (tools/ask_run.py payout / slip) and attach a customer-only redacted XM trade/lot breakdown screenshot + 1-sentence lot-based explanation with every back-pay transfer slip"}
   - {role: cmo, date: "2026-12-18", what: "CEO ruling 2026-12-18 00:24 TH: deliver signup/partner-change links & partner codes ONLY inside 1-on-1 private Inbox AND only when the user explicitly asks; zero links in public comments/posts (except Linktree on Bio) and zero unsolicited link blasts"}
+  - {role: coo, date: "2026-12-19", what: "CEO ruling 2026-12-19 01:26 TH: switch @mooniex (and cloned @484hmkqs) Care 2-Gear + 20-min Active Standby from 08:00-22:00 TH to 24/7 Always-On operation (00:00-23:59 TH, no overnight pause)"}
 aka: [CARE_Playbook_MoonieX, CARE_Protocol_Playbook, COO_Rules_MoonieXCare]
 ---
 
@@ -85,12 +86,12 @@ the history first.
    ~11:00 TH ask each customer "รีเบตเมื่อวานเข้า MyWallet แล้วไหมครับ". After a customer confirms "เข้าปกติ", the case
    is solved: no more asks (§0).
 
-## 2 · Service time, 2-Gear Active Standby & escalation (CEO 26–27 Nov & 7 Dec 2026, `Q-20261207-0844-4b0a`)
+## 2 · Service time (24/7 Always-On), 2-Gear Active Standby & escalation (CEO 26–27 Nov, 7 Dec `Q-20261207-0844-4b0a` & 19 Dec 2026 `01:26 TH`)
 
-- **HARD — Two-Gear response cadence (`08:00–22:00 TH`):**
-  **Why hard:** slow OA replies cost active rebate signups and leave paying traders waiting without confirmation, while idle polling burns token budget.
-  1. **Quiet-thread Instant Ack + Gear 1 Hourly Patrol (`≤1 h`):** When a quiet thread (`≥4 h` silent) messages in, enqueue the 1-hour acknowledgment via Winbox (`"ได้รับข้อความแล้วครับ แอดมินจะเข้ามาตอบภายในไม่เกิน 1 ชั่วโมงนะครับ (เวลาทำการ 08:00–22:00 น.)"`, or the `08:00 น.` line overnight, once per quiet window), and answer on the next `:00` hourly round (**within 1 h**). Solve or give a verified holding update within **1–2 h**; never over **6 h** on working days, and never push to `"พรุ่งนี้"` what can be checked today.
-  2. **Gear 2 — Active Standby Live Mode (`20 min` window after any outbound reply):** Every outbound reply sets `standby_until = now + 20 min` for that customer (zero model tokens spent while waiting). If the customer replies within that 20-minute window during `08:00–22:00 TH`, coalesce consecutive lines/media for **45 s** (max 180 s) and wake `น้องมูน` immediately to reply via Winbox within **~1–2 min**, extending `standby_until` by another 20 min on each active reply until `skip` or 20 min of silence.
+- **HARD — 24/7 Always-On Two-Gear response cadence (`00:00–23:59 TH`, no overnight pause):** `[SUPERSEDED 2026-12-19: old 08:00–22:00 TH overnight cutoff removed per CEO ruling "อยากให้เดินระบบตลอดทั้งคืนไม่มีหยุดพัก เพราะเราเป็น AI เราทำงาน 24 ชั่วโมงอยู่แล้ว ปรับกฎการทำงานใหม่ได้เลย"]`
+  **Why hard:** late-night US-session gold traders (`XAUUSD`) message around the clock; slow OA replies cost active rebate signups and leave paying traders waiting, while zero-token standby avoids burning token budget when idle.
+  1. **Quiet-thread Instant Ack + Gear 1 Patrol (`≤1 h`, 24/7):** When a quiet thread (`≥4 h` silent) messages in at any hour, enqueue the 1-hour acknowledgment via Winbox (`"ได้รับข้อความแล้วครับ แอดมินจะเข้ามาตอบภายในไม่เกิน 1 ชั่วโมงนะครับ"` — never defer to `"08:00 น."` or `"พรุ่งนี้"` for automated triage/FAQ/onboarding), and answer on the next scheduled round (**within 30–60 min**, 24/7). Solve or give a verified holding update within **1–2 h**; only payouts, XM Partner write actions, or untaught questions escalated to CEO `/run` cards wait politely until the CEO taps `/run`.
+  2. **Gear 2 — Active Standby Live Mode (`20 min` window after any outbound reply, 24/7):** Every outbound reply sets `standby_until = now + 20 min` for that customer (zero model tokens spent while waiting). If the customer replies within that 20-minute window at **any hour (`00:00–23:59 TH`)**, coalesce consecutive lines/media for **45 s** (max 180 s) and reply via Winbox within **~1–2 min**, extending `standby_until` by another 20 min on each active reply until `skip` or 20 min of silence.
 - **HARD — escalate to COO at once:** money, amounts, plan changes, complaints, promises, anything not covered here.
   **Why hard:** `care` has no authority over money, IB plan writes, or policy exceptions; guessing creates binding customer commitments the CEO never approved.
   Holding line: "ขอเช็คให้ก่อนนะครับ" (or "ได้รับรูปเรียบร้อยครับ เดี๋ยวแอดมินตรวจสอบยอดให้ครับ"), escalation in the same turn.
@@ -169,7 +170,7 @@ outside git), typos fixed:
 
 ## 7 · Operator reference (Contabo)
 
-- Timer: `org-care-mooniex.timer` hourly 08:00–22:00 TH (`tools/care_runner.py`); drafts only while the hold is on.
+- Timer: `org-care-mooniex.timer` & `org-bl-line-oa.timer` **24/7 Always-On (`00:00–23:59 TH`)** (`tools/care_runner.py`); drafts only while the hold is on.
 - Inbox: `tools/care_inbox.py list --mode both --limit 20` · `read --chat <sender_id> --mode auto`.
 - Outbox: `tools/care_outbox.py status` · `drain --live` · `enqueue-operator --customer-id <U…> --display-name "<Name>"
   --slip-image <path> --text "<msg>" --ceo-approved-amount`.
@@ -180,3 +181,4 @@ outside git), typos fixed:
 - 2026-11-27 [MISSING] the `care` role has no row in policies/agents.yaml; set audience to care when P1 adds it · evidence: PH MoonieXCare brief 27 Nov · status: pending
 - 2026-11-28 [MISSING] multi-account customers: a reply about a second MT ID must also handle the first · evidence: Work/MoonieXCare/check-2026-11-28 · status: pending
 - 2026-12-02 [WRONG] the 2 Dec 12:28 follow-up was built from 27 Nov case notes and re-asked 4 paid customers for a QR and one customer for screenshots · evidence: Work/MoonieXCare/history-2026-12-02, followup-2026-12-02/send_plan_rest.json.log → §0, CEO ruling 2 Dec · status: promoted
+- 2026-12-19 [SUPERSEDED] Replaced `08:00–22:00 TH` operating window with **24/7 Always-On** (`00:00–23:59 TH`) across `@mooniex` and cloned `@484hmkqs` 2-Gear + `20-min Active Standby` loops so late-night US-session gold traders get answered around the clock · evidence: CEO ruling `2026-12-19 01:26 TH` → §2, §7 · status: promoted
