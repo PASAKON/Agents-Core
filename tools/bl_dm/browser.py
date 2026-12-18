@@ -17,6 +17,7 @@ Safety, in the order it is enforced:
 """
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
 import os
@@ -134,6 +135,11 @@ SEL: dict[str, tuple[str, ...]] = {
         "iframe[src*='/messages']",
         "iframe[src*='tiktok.com/messages']",
         "iframe[title*='message' i]",
+    ),
+    "dm_conv_list": (
+        "[data-e2e='dm-new-conversation-list']",
+        "[data-e2e='chat-list']",
+        "[class*='ConversationList']",
     ),
     "dm_conv_row": (
         "[data-e2e='dm-new-conversation-item']",
@@ -692,6 +698,7 @@ class BlDmBrowser:
         self._net_attached = False
         self._pumped_urls: set[str] = set()
         self._last_blocked_bubbles: list[str] = []
+        self._did_live_send: bool = False
 
     # ── home lock + connection ────────────────────────────────────────────────────────────────
     def _acquire_home_lock(self) -> None:
@@ -771,9 +778,22 @@ class BlDmBrowser:
 
     def close(self) -> None:
         # A tab we opened ourselves is closed again, so a probe leaves the Browser Home as it found
-        # it; a tab we reused is left alone, because it is the human's. The home lock is ALWAYS
-        # released in `finally` even if closing the page or stopping Playwright raises.
+        # it; a tab we reused is left alone, because it is the human's — EXCEPT after a live send on
+        # a real CDP connection, where reloading `MESSAGES_URL` deselects the active chat pane so
+        # TikTok does not silently clear unread badges on split-second incoming replies while idle.
+        # The home lock is ALWAYS released in `finally`.
         try:
+            if (
+                self._did_live_send
+                and not self.dry_run
+                and not self._own_page
+                and self._pw is not None
+                and self.page is not None
+            ):
+                try:
+                    self.page.goto(MESSAGES_URL, wait_until="domcontentloaded", timeout=10_000)
+                except Exception:
+                    pass
             if self._own_page and self.page is not None:
                 try:
                     self.page.close()
@@ -1229,6 +1249,8 @@ class BlDmBrowser:
         for i in range(min(count, limit)):
             row = rows.nth(i)
             raw = _row_text(row)
+            full_preview = _element_text(row, "dm_conv_preview")[:200]
+            has_unread, unread_count = _row_unread_info(row)
             items.append(
                 {
                     "index": i,
@@ -1238,8 +1260,13 @@ class BlDmBrowser:
                     "conv_id": _conv_id(row),
                     "display_name": _element_text(row, "dm_conv_nickname")[:80] or raw[:80],
                     "handle": _handle_from_text(raw),
-                    "preview": _element_text(row, "dm_conv_preview")[:120],
-                    "unread": bool(_row_unread(row)),
+                    "preview": full_preview[:120],
+                    "preview_text": full_preview,
+                    "snippet": full_preview,
+                    "preview_is_outbound": bool(_OUTBOUND_PREVIEW_PREFIX_RE.match(full_preview)),
+                    "unread": has_unread,
+                    "has_unread": has_unread,
+                    "unread_count": unread_count,
                     "folder": folder,
                 }
             )
@@ -1892,6 +1919,7 @@ class BlDmBrowser:
         if self._last_blocked_bubbles:
             result["blocked_bubbles"] = list(self._last_blocked_bubbles)
         self._ensure_parts_transmitted(int(result["sent_parts"]))
+        self._did_live_send = True
         result["status"] = "sent"
         return result
 
@@ -1948,6 +1976,7 @@ class BlDmBrowser:
             root, _ready = self._chat_scope(wait=False)
             sent_parts = self._type_and_send_parts(root, parts)
             self._ensure_parts_transmitted(sent_parts)
+            self._did_live_send = True
             out_res: dict[str, Any] = {
                 "conv_id": conv_id,
                 "handle": state.handle,
@@ -1960,6 +1989,178 @@ class BlDmBrowser:
             return out_res
         finally:
             if state.click_rung:
+                try:
+                    back_root, _ = self._chat_scope(wait=False)
+                    self._go_back_to_inbox(back_root)
+                except NeverClick:
+                    raise
+                except Exception:
+                    pass
+
+    def _resolve_chat_pane_clip(self, root: Any) -> dict[str, float]:
+        """Compute a CDP `Page.captureScreenshot` clip `{x, y, width, height, scale}` covering ONLY
+        the right-side DM chat thread pane (falling back to viewport clip excluding left inbox list)."""
+        vp_w, vp_h = 1280.0, 800.0
+        vp = getattr(self.page, "viewport_size", None)
+        if isinstance(vp, dict) and vp.get("width") and vp.get("height"):
+            vp_w = float(vp["width"])
+            vp_h = float(vp["height"])
+        elif getattr(self.page, "evaluate", None) is not None:
+            try:
+                dims = self.page.evaluate(
+                    "() => ({width: window.innerWidth || 1280, height: window.innerHeight || 800})"
+                )
+                if isinstance(dims, dict) and dims.get("width") and dims.get("height"):
+                    vp_w = float(dims["width"])
+                    vp_h = float(dims["height"])
+            except Exception:
+                pass
+
+        def _valid_bbox(loc: Any) -> dict[str, float] | None:
+            try:
+                if not loc.count():
+                    return None
+                target = loc.first if getattr(loc, "first", None) is not None else loc
+                fn = getattr(target, "bounding_box", None)
+                if fn is None:
+                    return None
+                bb = fn()
+                if not isinstance(bb, dict):
+                    return None
+                x = float(bb.get("x", 0.0))
+                y = float(bb.get("y", 0.0))
+                w = float(bb.get("width", 0.0))
+                h = float(bb.get("height", 0.0))
+                if w >= 120.0 and h >= 120.0:
+                    return {"x": max(0.0, x), "y": max(0.0, y), "width": w, "height": h}
+            except Exception:
+                return None
+            return None
+
+        # Primary: `[data-e2e='dm-new-chatbox']` / `dm_chatbox`
+        box = _valid_bbox(pick(root, "dm_chatbox"))
+        if box is not None:
+            return {**box, "scale": 1.0}
+
+        # Secondary: union of header + message list + composer
+        part_boxes: list[dict[str, float]] = []
+        for key in ("dm_header", "dm_message_list", "dm_composer"):
+            b = _valid_bbox(pick(root, key))
+            if b is not None:
+                part_boxes.append(b)
+        if part_boxes:
+            min_x = min(b["x"] for b in part_boxes)
+            min_y = min(b["y"] for b in part_boxes)
+            max_r = max(b["x"] + b["width"] for b in part_boxes)
+            max_b = max(b["y"] + b["height"] for b in part_boxes)
+            if (max_r - min_x) >= 120.0 and (max_b - min_y) >= 120.0:
+                return {
+                    "x": max(0.0, min_x),
+                    "y": max(0.0, min_y),
+                    "width": max_r - min_x,
+                    "height": max_b - min_y,
+                    "scale": 1.0,
+                }
+
+        # Fallback: viewport clip excluding the left-side inbox conversation list
+        left_right_edge = 0.0
+        for key in ("dm_conv_list", "dm_conv_row"):
+            if key not in SEL:
+                continue
+            lb = _valid_bbox(pick(root, key))
+            if lb is not None and (lb["x"] + lb["width"]) < (vp_w - 150.0):
+                left_right_edge = max(left_right_edge, lb["x"] + lb["width"])
+                break
+        if left_right_edge <= 0.0:
+            left_right_edge = min(360.0, round(vp_w * 0.30, 1))
+        return {
+            "x": max(0.0, left_right_edge),
+            "y": 0.0,
+            "width": max(200.0, vp_w - left_right_edge),
+            "height": max(200.0, vp_h),
+            "scale": 1.0,
+        }
+
+    def capture_chat_pane_screenshot(
+        self,
+        out_path: str | Path,
+        *,
+        conv_id: str = "",
+        folder: str = "auto",
+    ) -> str | None:
+        """Capture a cropped PNG screenshot of the right-side DM chat thread pane via CDP
+        `Page.captureScreenshot` (with `clip`) and write it to `out_path` with `0600` permissions.
+
+        Read-only on composer/send: never types or clicks Send. Re-opens `conv_id` first only if it
+        is not currently rendered in the chat pane (e.g. mobile/narrow layout after `dm_back`).
+        """
+        self._ensure_page()
+        if self.page is None:
+            return None
+
+        reopened_rung = ""
+        cid = str(conv_id or "").strip()
+        try:
+            if cid and not self._chat_rendered_for(cid):
+                st = self._open_conversation_by_id(cid, allow_unread=True, folder=folder)
+                reopened_rung = st.click_rung
+
+            root, _ready = self._chat_scope(wait=False)
+            clip = self._resolve_chat_pane_clip(root)
+
+            png_bytes: bytes | None = None
+            ctx = getattr(self.page, "context", None) or self._ctx
+            if ctx is not None and getattr(ctx, "new_cdp_session", None) is not None:
+                cdp = ctx.new_cdp_session(self.page)
+                try:
+                    res = cdp.send(
+                        "Page.captureScreenshot",
+                        {
+                            "format": "png",
+                            "clip": clip,
+                            "captureBeyondViewport": False,
+                        },
+                    )
+                    b64 = str((res or {}).get("data") or "")
+                    if b64:
+                        png_bytes = base64.b64decode(b64)
+                finally:
+                    try:
+                        if getattr(cdp, "detach", None) is not None:
+                            cdp.detach()
+                    except Exception:
+                        pass
+
+            if png_bytes is None and getattr(self.page, "screenshot", None) is not None:
+                raw = self.page.screenshot(
+                    type="png",
+                    clip={k: clip[k] for k in ("x", "y", "width", "height")},
+                )
+                if isinstance(raw, (bytes, bytearray)) and raw:
+                    png_bytes = bytes(raw)
+
+            if not png_bytes:
+                return None
+
+            target = Path(out_path).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(target.parent, 0o700)
+            except OSError:
+                pass
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(target), flags, 0o600)
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                os.write(fd, png_bytes)
+            finally:
+                os.close(fd)
+            return str(target)
+        finally:
+            if reopened_rung:
                 try:
                     back_root, _ = self._chat_scope(wait=False)
                     self._go_back_to_inbox(back_root)
@@ -2133,11 +2334,33 @@ def _row_text(row: Any) -> str:
         return ""
 
 
-def _row_unread(row: Any) -> bool:
+_OUTBOUND_PREVIEW_PREFIX_RE = re.compile(r"^\s*(?:you|คุณ)\s*[:：]", re.IGNORECASE)
+
+
+def _row_unread_info(row: Any) -> tuple[bool, int]:
+    """Return `(has_unread, unread_count)` for an inbox row (`unread_count >= 1` whenever unread badge/dot exists)."""
     try:
-        return bool(pick(row, "dm_conv_unread").count())
+        loc = pick(row, "dm_conv_unread")
+        if not loc.count():
+            return False, 0
+        for txt in loc.all_inner_texts():
+            m = re.search(r"(\d+)", str(txt or ""))
+            if m:
+                n = int(m.group(1))
+                if n > 0:
+                    return True, n
+        return True, 1
     except Exception:
-        return False
+        return False, 0
+
+
+def _row_unread(row: Any) -> bool:
+    has_unread, _ = _row_unread_count_alias(row)
+    return has_unread
+
+
+def _row_unread_count_alias(row: Any) -> tuple[bool, int]:
+    return _row_unread_info(row)
 
 
 _SELF_MARKER_RE = re.compile(

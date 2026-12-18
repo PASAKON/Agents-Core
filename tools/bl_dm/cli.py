@@ -25,11 +25,12 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import sys
-from typing import Any, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from tools.bl_dm.browser import (
     DEFAULT_CDP,
@@ -67,7 +68,12 @@ from tools.bl_dm.ledger import (
     render_script,
     utc_now_iso,
 )
-from tools.bl_dm.lunar import plan_lunar_followup, plan_lunar_turn, validate_lunar_reply
+from tools.bl_dm.lunar import (
+    clean_bubble_text,
+    plan_lunar_followup,
+    plan_lunar_turn,
+    validate_lunar_reply,
+)
 from tools.home_lock import HomeLockHeld, HubError as HomeLockHubError
 
 # Exit codes beyond the browser's: 6 = pacing refused, 7 = the live gate refused.
@@ -530,8 +536,10 @@ def _record_plan(
     handle = entry["user_handle"]
     conv = ledger.upsert_conversation(
         handle,
+        external_id=entry.get("conv_id") or None,
         source_comment_id=entry.get("source_comment_id") or None,
         intent=entry.get("intent") or None,
+        broker=entry.get("broker") or None,
         stage="dm_first_sent" if (mode == "offense" and status != "dry_run") else "commented",
     )
     for index, part in enumerate(entry.get("parts") or [entry.get("first_message_text", "")]):
@@ -551,6 +559,320 @@ def _record_plan(
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
 # 4. DEFENSE — answer a thread the user opened, or escalate it
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
+_OUTBOUND_PREVIEW_RE = re.compile(r"^\s*(?:you|คุณ)\s*[:：]\s*", re.IGNORECASE)
+_COO_TITLE_RE = re.compile(r"(?:^|[^a-z0-9])coo(?:$|[^a-z0-9])", re.IGNORECASE)
+_COO_SENDER_BOX = "project_head-bl-dm"
+
+
+def is_outbound_preview(raw: str | None) -> bool:
+    """True when TikTok's inbox snippet explicitly carries an outbound prefix ('You: ...' / 'คุณ: ...')."""
+    return bool(_OUTBOUND_PREVIEW_RE.match(str(raw or "")))
+
+
+def normalize_preview_text(raw: str | None) -> str:
+    """Normalize an inbox row preview or recorded message line for unread-race diffing."""
+    if not raw:
+        return ""
+    stripped = _OUTBOUND_PREVIEW_RE.sub("", str(raw))
+    cleaned = clean_bubble_text(stripped)
+    collapsed = " ".join(cleaned.split())
+    collapsed = re.sub(r"(?:\.{2,}|\u2026)+\s*$", "", collapsed).strip()
+    return collapsed.casefold()
+
+
+def preview_matches_recorded(
+    preview_raw: str | None,
+    *,
+    last_handled_preview: str | None = None,
+    recent_messages: Sequence[Mapping[str, Any]] = (),
+) -> bool:
+    """True when the sidebar snippet matches the latest recorded/handled message in `bl_dm.sqlite3`.
+
+    Handles multi-bubble inbound turns (where `incoming_text` joined bubbles with `\\n` while the
+    sidebar snippet shows only the last bubble), multi-line outbound replies, and sidebar ellipsis
+    truncation so:
+      - A split-second customer reply arriving while the thread was open (`unread == 0`, sidebar
+        shows new reply != DB's last outbound message) returns `False` -> selected & answered!
+      - An already-recorded `needs_human` / escalated thread (`unread == 0`, sidebar still shows
+        the same escalated inbound message) returns `True` -> NOT re-opened on every 5-minute tick!
+    """
+    raw = str(preview_raw or "").strip()
+    norm_p = normalize_preview_text(raw)
+    if not norm_p:
+        return True
+    was_truncated = raw.rstrip().endswith(("...", "\u2026")) or len(raw) >= 75
+
+    candidates: list[str] = []
+    if last_handled_preview:
+        candidates.append(str(last_handled_preview))
+        candidates.extend(ln for ln in str(last_handled_preview).splitlines() if ln.strip())
+
+    if recent_messages:
+        newest = recent_messages[0]
+        newest_dir = str(newest.get("direction") or "")
+        turn_msgs: list[Mapping[str, Any]] = []
+        for m in recent_messages:
+            if str(m.get("direction") or "") != newest_dir:
+                break
+            turn_msgs.append(m)
+        for m in turn_msgs:
+            txt = str(m.get("text") or "")
+            if txt:
+                candidates.append(txt)
+                candidates.extend(ln for ln in txt.splitlines() if ln.strip())
+
+    for cand in candidates:
+        norm_c = normalize_preview_text(cand)
+        if not norm_c:
+            continue
+        if norm_p == norm_c:
+            return True
+        if (was_truncated or len(norm_p) >= 16) and norm_c.startswith(norm_p):
+            return True
+    return False
+
+
+def should_inspect_inbox_row(item: Mapping[str, Any], ledger: DMLedger) -> bool:
+    """Decide whether `defense --inbox` should open & inspect a visible inbox/requests row."""
+    is_unread = bool(
+        item.get("unread")
+        or item.get("has_unread")
+        or int(item.get("unread_count") or 0) > 0
+    )
+    if is_unread:
+        return True
+
+    preview_raw = str(
+        item.get("preview_text")
+        or item.get("snippet")
+        or item.get("preview")
+        or ""
+    ).strip()
+    if bool(item.get("preview_is_outbound")) or is_outbound_preview(preview_raw):
+        return False
+
+    cid = str(item.get("conv_id") or "").strip()
+    handle = _clean_handle(item.get("handle"))
+    folder = str(item.get("folder") or "inbox")
+
+    conv, recent_msgs = ledger.get_conversation_and_recent_messages(
+        external_id=cid or None,
+        user_handle=handle or None,
+    )
+    if conv is not None:
+        if not normalize_preview_text(preview_raw):
+            return False
+        return not preview_matches_recorded(
+            preview_raw,
+            last_handled_preview=conv.get("last_handled_preview"),
+            recent_messages=recent_msgs,
+        )
+
+    # Unrecorded conversation with unread == 0: inspect if in Message requests OR if visible in
+    # main inbox with a non-outbound peer preview (catches first-turn split-second replies too;
+    # `_handle_opened_defense_thread` stamps `last_handled_preview` so historical threads open once).
+    if folder == "requests":
+        return True
+    return bool(normalize_preview_text(preview_raw))
+
+
+def _parse_recipient_spec(spec: str) -> tuple[str, str | None]:
+    raw = (spec or "").strip()
+    if ":" in raw:
+        maybe_host, rest = raw.split(":", 1)
+        if maybe_host.lower() in ("mac", "contabo", "winbox") and rest.strip():
+            return rest.strip(), maybe_host.lower()
+    return raw, None
+
+
+def resolve_coo_recipient(
+    explicit: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    allow_remote_scan: bool = True,
+    agy_sessions_dir: Path | None = None,
+) -> tuple[str, str | None]:
+    """Discover the active COO session (`(box, host)`), prioritizing:
+    1. `--coo-recipient` CLI option or `BL_DM_COO_RECIPIENT` env var (supports `mac:project_head-...`).
+    2. Local `state/agy-sessions/*.json` with `lane == 'coo'` or `role == 'coo'`.
+    3. Cross-host `tools.send_to_agy.list_conversations(hosts=('contabo', 'mac'))` matching
+       `lane == 'coo'`, `role == 'coo'`, `coo-*`, or `project_head-*` with `COO` in title.
+    4. Fallback `('coo', None)` (local Claude `coo` mailbox + `mail_wake`).
+    """
+    eff_env = os.environ if env is None else env
+    configured = (explicit or eff_env.get("BL_DM_COO_RECIPIENT") or "").strip()
+    if configured:
+        return _parse_recipient_spec(configured)
+
+    sess_dir = agy_sessions_dir or (REPO_ROOT / "state" / "agy-sessions")
+    if sess_dir.is_dir():
+        candidates: list[tuple[str, float, str, str | None]] = []
+        for f in sess_dir.glob("*.json"):
+            try:
+                rec = json.loads(f.read_text(encoding="utf-8"))
+                mtime = f.stat().st_mtime
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            box = str(rec.get("box") or f.stem).strip()
+            lane = str(rec.get("lane") or "").strip().lower()
+            role = str(rec.get("role") or "").strip().lower()
+            host = str(rec.get("host") or "").strip().lower() or None
+            updated = str(rec.get("updated_at") or "")
+            if box and (lane == "coo" or role == "coo" or box.lower().startswith("coo-")):
+                candidates.append((updated, mtime, box, host))
+        if candidates:
+            candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return candidates[0][2], candidates[0][3]
+
+    if allow_remote_scan:
+        try:
+            from tools import send_to_agy
+
+            convs = send_to_agy.list_conversations(hosts=("contabo", "mac"), limit=25)
+            for c in convs:
+                box = str(c.get("box") or "").strip()
+                lane = str(c.get("lane") or "").strip().lower()
+                role = str(c.get("role") or "").strip().lower()
+                title = str(c.get("title") or "")
+                host = str(c.get("host") or "").strip().lower() or None
+                if not box:
+                    continue
+                if (
+                    lane == "coo"
+                    or role == "coo"
+                    or box.lower().startswith("coo-")
+                    or (box.startswith("project_head-") and bool(_COO_TITLE_RE.search(title)))
+                ):
+                    return box, host
+        except Exception:
+            pass
+
+    return "coo", None
+
+
+def format_coo_escalation_alert(
+    *,
+    user_handle: str,
+    display_name: str,
+    conv_id: str,
+    folder: str,
+    latest_message: str,
+    stage: str,
+    reason: str,
+    facts: Mapping[str, Any],
+    messages: Sequence[DmMessage],
+    screenshot_path: str | None,
+) -> str:
+    """Build a structured, human-readable escalation payload for COO."""
+    host_tag = (os.environ.get("ORG_HOST") or "").strip()
+    shot_display = "(not captured)"
+    if screenshot_path:
+        shot_display = f"{host_tag}:{screenshot_path}" if host_tag else screenshot_path
+
+    transcript_lines: list[str] = []
+    for m in list(messages)[-10:]:
+        who = "ADMIN" if m.direction == "out" else "PEER"
+        body = (m.text or "").strip() or f"[{m.kind}]"
+        transcript_lines.append(f"  [{who}] {body}")
+    transcript = "\n".join(transcript_lines) if transcript_lines else "  (empty)"
+
+    name_part = f" ({display_name})" if display_name and display_name != user_handle else ""
+    facts_json = json.dumps(dict(facts or {}), ensure_ascii=False, sort_keys=True)
+    return (
+        "[BL-DM AUTO-ESCALATION -> COO] Untaught customer question (reply held — zero guessing)\n"
+        f"- Customer: @{user_handle.lstrip('@')}{name_part}\n"
+        f"- Conv ID / Folder: {conv_id or '(handle)'} ({folder})\n"
+        f"- Stage / Reason: {stage} ({reason})\n"
+        f"- Facts: {facts_json}\n"
+        f"- Latest Message: {latest_message}\n"
+        f"- Chat Screenshot: {shot_display}\n"
+        "- Recent Thread Transcript:\n"
+        f"{transcript}"
+    )
+
+
+def deliver_coo_escalation_alert(
+    alert_text: str,
+    *,
+    explicit_recipient: str | None = None,
+    snippet: str = "",
+) -> dict[str, Any]:
+    """Deliver an escalation alert to the active COO AGY room (cross-host Mac/Contabo via
+    `tools.send_to_agy.send`), falling back to local Claude `coo` mailbox + `mail_wake`."""
+    target_box, target_host = resolve_coo_recipient(explicit_recipient, allow_remote_scan=True)
+    recipient_label = f"{target_host}:{target_box}" if target_host else target_box
+    errors: list[str] = []
+
+    if target_box and target_box != "coo":
+        try:
+            from tools import send_to_agy
+
+            res = send_to_agy.send(
+                target_box,
+                alert_text,
+                from_box=_COO_SENDER_BOX,
+                host=target_host,
+            )
+            resolved_host = str(res.get("host") or target_host or "")
+            resolved_box = str(res.get("to") or target_box)
+            label = f"{resolved_host}:{resolved_box}" if resolved_host else resolved_box
+            return {
+                "delivered": True,
+                "recipient": label,
+                "channel": "send_to_agy",
+                "detail": str(res.get("wake") or res.get("id") or "sent"),
+            }
+        except Exception as exc:
+            errors.append(f"send_to_agy({recipient_label}):{type(exc).__name__}:{exc}")
+
+    fallback_role, fallback_sid = "coo", "fresh"
+    if target_box and "-" in target_box:
+        cand_role, cand_sid = target_box.split("-", 1)
+        if re.fullmatch(r"[a-z][a-z_]*", cand_role) and cand_sid.strip():
+            fallback_role, fallback_sid = cand_role, cand_sid.strip()
+    fallback_box = f"{fallback_role}-{fallback_sid}"
+
+    try:
+        from lib import mailbox
+
+        msg_path = mailbox.send(
+            fallback_role,
+            fallback_sid,
+            alert_text,
+            "project_head",
+            "bl_dm",
+        )
+        wake_detail = "mailbox_only"
+        try:
+            from tools import mail_wake
+
+            w = mail_wake.wake(fallback_box, label="BL-DM-ESCALATE")
+            wake_detail = f"mailbox+wake:{w.get('reason', 'ok')}"
+        except Exception as wake_exc:
+            wake_detail = f"mailbox_saved(wake_err:{type(wake_exc).__name__})"
+        if errors:
+            wake_detail = f"{wake_detail}; prior={'; '.join(errors)}"
+        return {
+            "delivered": True,
+            "recipient": fallback_box,
+            "channel": "mailbox",
+            "detail": f"{msg_path.name}:{wake_detail}",
+        }
+    except Exception as exc:
+        errors.append(f"mailbox({fallback_box}):{type(exc).__name__}:{exc}")
+        return {
+            "delivered": False,
+            "recipient": recipient_label,
+            "channel": "failed",
+            "detail": "; ".join(errors)[:500],
+        }
+
+
+def _safe_handle_slug(handle: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (handle or "").lstrip("@")).strip("._-")
+    return cleaned[:40] or "unknown"
 def _inbound_external_id(handle: str, text: str) -> str:
     """A stable id for an incoming message, so re-reading a thread does not duplicate it."""
     digest = hashlib.sha256(f"{handle.casefold()}\x00{text}".encode("utf-8")).hexdigest()[:20]
@@ -582,6 +904,9 @@ def _handle_opened_defense_thread(
     private_vars: dict[str, str],
     live: bool,
     engine: str = "template",
+    sidebar_preview: str = "",
+    coo_recipient: str | None = None,
+    coo_notifier: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one opened ThreadState for defense and plan or send its reply."""
     handle = (state.handle or fallback_handle or f"conv:{conv_id}").strip()
@@ -590,22 +915,35 @@ def _handle_opened_defense_thread(
         base["conv_id"] = conv_id
         base["folder"] = state.folder or folder
 
+    last_msg_text = state.messages[-1].text.strip() if (state.messages and state.messages[-1].text) else ""
+    effective_preview = (sidebar_preview or last_msg_text).strip()
+
     if state.exists is None:
         ledger.upsert_conversation(handle, external_id=conv_id or None, stage="commented")
         ledger.mark_needs_human(handle, f"thread_unreadable:{state.detail}")
+        if effective_preview:
+            ledger.update_last_handled_preview(handle, effective_preview, external_id=conv_id or None)
         return {**base, "action": "needs_human", "reason": f"thread_unreadable:{state.detail}"}
     if not state.exists:
         return {**base, "action": "none", "reason": "no_thread"}
     if state.messages and state.messages[-1].direction == "out":
+        if (live and not browser.dry_run) or ledger.get_conversation(
+            user_handle=handle,
+            external_id=conv_id or None,
+        ) is not None:
+            ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
+            if effective_preview:
+                ledger.update_last_handled_preview(handle, effective_preview, external_id=conv_id or None)
         return {**base, "action": "none", "reason": "already_replied"}
 
     ledger.reset_followup(handle)
     turn = state.newest_peer_turn
     incoming = state.incoming_text
+    inbound_external = ""
     if incoming:
         conv = ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
-        external = _inbound_external_id(handle, incoming)
-        if not ledger.has_external_id(external):
+        inbound_external = _inbound_external_id(handle, incoming)
+        if not ledger.has_external_id(inbound_external):
             ledger.record_message(
                 conversation_id=conv["id"],
                 user_handle=handle,
@@ -614,7 +952,7 @@ def _handle_opened_defense_thread(
                 intent=None,
                 text=incoming,
                 status="received",
-                external_id=external,
+                external_id=inbound_external,
             )
 
     if engine == "lunar":
@@ -623,6 +961,11 @@ def _handle_opened_defense_thread(
             private_vars=private_vars,
         )
         if lunar_decision.action == "skip":
+            if effective_preview and ledger.get_conversation(
+                user_handle=handle,
+                external_id=conv_id or None,
+            ) is not None:
+                ledger.update_last_handled_preview(handle, effective_preview, external_id=conv_id or None)
             return {
                 **base,
                 "action": "none",
@@ -634,21 +977,143 @@ def _handle_opened_defense_thread(
             ledger.upsert_conversation(
                 handle,
                 external_id=conv_id or None,
+                intent=lunar_decision.intent or None,
+                broker=lunar_decision.broker if lunar_decision.broker in ("xm", "exness") else None,
                 stage="replied" if incoming else "commented",
             )
             ledger.mark_needs_human(handle, reason)
+            if effective_preview or incoming:
+                ledger.update_last_handled_preview(
+                    handle,
+                    effective_preview or incoming,
+                    external_id=conv_id or None,
+                )
+
+            esc_meta: dict[str, Any] = {}
+            if lunar_decision.stage == "escalate_coo_unknown_question":
+                conv_key = (conv_id or handle).strip()
+                ikey = inbound_external or _inbound_external_id(handle, incoming or last_msg_text)
+                esc_mode = "live" if (live and not browser.dry_run) else "dry_run"
+                if ledger.has_escalation(
+                    inbound_key=ikey,
+                    conv_key=conv_key,
+                    user_handle=handle,
+                    external_id=conv_id or None,
+                    mode=esc_mode,
+                ):
+                    esc_meta = {
+                        "coo_escalated": False,
+                        "coo_escalation_deduped": True,
+                    }
+                elif esc_mode == "dry_run":
+                    box, host = resolve_coo_recipient(coo_recipient, allow_remote_scan=False)
+                    target_label = f"{host}:{box}" if host else box
+                    ledger.record_escalation(
+                        conv_key=conv_key,
+                        user_handle=handle,
+                        external_id=conv_id or None,
+                        inbound_key=ikey,
+                        stage=lunar_decision.stage,
+                        reason=reason,
+                        mode="dry_run",
+                        coo_recipient=target_label,
+                        screenshot_path=None,
+                        delivered=False,
+                        delivery_detail="dry_run",
+                    )
+                    esc_meta = {
+                        "coo_escalated": False,
+                        "coo_would_escalate": True,
+                        "coo_escalation_deduped": False,
+                        "coo_recipient": target_label,
+                    }
+                else:
+                    ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    shot_file = (
+                        Path(ledger.state_dir)
+                        / "escalations"
+                        / f"bl_dm_{_safe_handle_slug(handle)}_{ts_slug}.png"
+                    )
+                    screenshot_path = ""
+                    shot_err = ""
+                    capture_fn = getattr(browser, "capture_chat_pane_screenshot", None)
+                    if capture_fn is not None:
+                        try:
+                            screenshot_path = (
+                                capture_fn(
+                                    shot_file,
+                                    conv_id=conv_id,
+                                    folder=state.folder or folder,
+                                )
+                                or ""
+                            )
+                        except NeverClick:
+                            raise
+                        except Exception as exc:
+                            shot_err = f"screenshot_err:{type(exc).__name__}:{exc}"
+
+                    alert_text = format_coo_escalation_alert(
+                        user_handle=handle,
+                        display_name=state.display_name,
+                        conv_id=conv_id,
+                        folder=state.folder or folder,
+                        latest_message=incoming or last_msg_text,
+                        stage=lunar_decision.stage,
+                        reason=reason,
+                        facts=lunar_decision.facts,
+                        messages=state.messages,
+                        screenshot_path=screenshot_path or None,
+                    )
+                    if coo_notifier is not None:
+                        delivery = coo_notifier(alert_text)
+                    else:
+                        delivery = deliver_coo_escalation_alert(
+                            alert_text,
+                            explicit_recipient=coo_recipient,
+                            snippet=(incoming or last_msg_text)[:140],
+                        )
+                    detail_str = str(delivery.get("detail") or "")
+                    if shot_err:
+                        detail_str = f"{detail_str}; {shot_err}".strip("; ")
+                    ledger.record_escalation(
+                        conv_key=conv_key,
+                        user_handle=handle,
+                        external_id=conv_id or None,
+                        inbound_key=ikey,
+                        stage=lunar_decision.stage,
+                        reason=reason,
+                        mode="live",
+                        coo_recipient=str(delivery.get("recipient") or ""),
+                        screenshot_path=screenshot_path or None,
+                        delivered=bool(delivery.get("delivered")),
+                        delivery_detail=detail_str,
+                    )
+                    esc_meta = {
+                        "coo_escalated": bool(delivery.get("delivered")),
+                        "coo_escalation_deduped": False,
+                        "coo_recipient": str(delivery.get("recipient") or ""),
+                        "screenshot_path": screenshot_path,
+                    }
+
             return {
                 **base,
                 "action": "needs_human",
                 "reason": reason,
                 "lunar_stage": lunar_decision.stage,
                 "incoming_text": incoming,
+                **esc_meta,
             }
         violations = validate_lunar_reply(lunar_decision.reply_text)
         if violations:
             v_reason = "lunar_validation_failed:" + ",".join(violations)
             ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
             ledger.mark_needs_human(handle, v_reason)
+            if effective_preview or incoming:
+                ledger.update_last_handled_preview(
+                    handle,
+                    effective_preview or incoming,
+                    external_id=conv_id or None,
+                )
             return {
                 **base,
                 "action": "needs_human",
@@ -679,6 +1144,12 @@ def _handle_opened_defense_thread(
                 stage="replied" if incoming else "commented",
             )
             ledger.mark_needs_human(handle, reason)
+            if effective_preview or incoming:
+                ledger.update_last_handled_preview(
+                    handle,
+                    effective_preview or incoming,
+                    external_id=conv_id or None,
+                )
             return {**base, "action": "needs_human", "reason": reason, "incoming_text": incoming}
 
         choice = choose_reply(incoming, config, private_vars)
@@ -690,6 +1161,7 @@ def _handle_opened_defense_thread(
 
     entry: dict[str, Any] = {
         "user_handle": handle,
+        "conv_id": conv_id,
         "intent": choice["intent"],
         "first_message_text": "\n".join(parts),
         "parts": parts,
@@ -712,10 +1184,19 @@ def _handle_opened_defense_thread(
             return {**base, "action": "none", "reason": "already_replied"}
         ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
         ledger.mark_needs_human(handle, f"dm_refused:{exc.kind}")
+        if effective_preview or incoming:
+            ledger.update_last_handled_preview(
+                handle,
+                effective_preview or incoming,
+                external_id=conv_id or None,
+            )
         return {**base, "action": "needs_human", "reason": f"refused:{exc.kind}"}
 
     entry["sent_at"] = utc_now_iso()
     _record_plan(ledger, entry, mode="defense", first_message=False, status=result["status"])
+    last_sent_line = parts[-1].splitlines()[-1].strip() if parts else ""
+    if last_sent_line:
+        ledger.update_last_handled_preview(handle, last_sent_line, external_id=conv_id or None)
     ledger.advance_stage(handle, "closing_sent" if choice["is_closing"] else "intent_matched")
     return {**base, "action": "replied", **entry}
 
@@ -731,6 +1212,8 @@ def run_defense(
     conv_targets: Sequence[str | dict[str, Any]] | None = None,
     allow_unread: bool = False,
     engine: str = "template",
+    coo_recipient: str | None = None,
+    coo_notifier: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read each thread (by `@handle` or `data-conv-id`), then answer it, escalate it, or leave it."""
     handled: list[dict[str, Any]] = []
@@ -748,6 +1231,8 @@ def run_defense(
                 private_vars=private_vars,
                 live=live,
                 engine=engine,
+                coo_recipient=coo_recipient,
+                coo_notifier=coo_notifier,
             )
         )
 
@@ -761,8 +1246,17 @@ def run_defense(
         else:
             conv_id = str(raw_target.get("conv_id") or "").strip()
             folder = str(raw_target.get("folder") or "auto")
-            is_unread = bool(raw_target.get("unread"))
-            preview = str(raw_target.get("preview") or "")
+            is_unread = bool(
+                raw_target.get("unread")
+                or raw_target.get("has_unread")
+                or int(raw_target.get("unread_count") or 0) > 0
+            )
+            preview = str(
+                raw_target.get("preview_text")
+                or raw_target.get("snippet")
+                or raw_target.get("preview")
+                or ""
+            )
             row_handle = _clean_handle(raw_target.get("handle"))
         if not conv_id:
             continue
@@ -783,6 +1277,7 @@ def run_defense(
                         "match_is_preview": True,
                         "action": "needs_human" if lunar_dec.action == "needs_human" else "none",
                         "reason": lunar_dec.reason or lunar_dec.stage,
+                        "lunar_stage": lunar_dec.stage,
                         "incoming_text": preview,
                     })
                 else:
@@ -861,6 +1356,9 @@ def run_defense(
                 private_vars=private_vars,
                 live=live,
                 engine=engine,
+                sidebar_preview=preview,
+                coo_recipient=coo_recipient,
+                coo_notifier=coo_notifier,
             )
         )
 
@@ -1486,6 +1984,9 @@ def build_parser() -> argparse.ArgumentParser:
                          help="in dry-run mode: allow opening unread conversations to read full thread")
     defense.add_argument("--engine", choices=("template", "lunar"), default="template",
                          help="reply engine: 'lunar' (MoonieX LuNar Agent multi-turn) or 'template'")
+    defense.add_argument("--coo-recipient", default=None,
+                         help="override COO AGY box / host:box for untaught-question auto-escalation "
+                              "(default: env BL_DM_COO_RECIPIENT or auto-discovered active lane=coo session)")
     defense.add_argument("--limit", type=int, default=10, help="max threads from --inbox")
     defense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
@@ -1695,8 +2196,7 @@ def main(argv: list[str] | None = None) -> int:
                     for item in inbox_rows:
                         cid = str(item.get("conv_id") or "").strip()
                         folder = str(item.get("folder") or "inbox")
-                        is_unread = bool(item.get("unread"))
-                        if is_unread or folder == "requests":
+                        if should_inspect_inbox_row(item, ledger):
                             if cid:
                                 if cid not in seen_conv_ids:
                                     seen_conv_ids.add(cid)
@@ -1720,6 +2220,7 @@ def main(argv: list[str] | None = None) -> int:
                     conv_targets=conv_targets,
                     allow_unread=bool(getattr(args, "allow_unread", False)),
                     engine=str(getattr(args, "engine", "template") or "template"),
+                    coo_recipient=getattr(args, "coo_recipient", None),
                 )
                 _print(out)
                 return EXIT_OK
