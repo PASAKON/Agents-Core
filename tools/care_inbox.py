@@ -868,11 +868,17 @@ def fetch_oa_list_local(
                       const items = (chatItems.length > 0 ? chatItems : [...document.querySelectorAll('.list-group-item')]).slice(0, maxItems);
                       return items.map((el, idx) => {
                         const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
-                        const badge = el.querySelector('.badge, [class*="badge"]');
+                        const badges = [...el.querySelectorAll('.badge, [class*="badge"]')];
                         let unread = 0;
-                        if (badge) {
-                          const n = parseInt((badge.innerText || '').trim(), 10);
-                          unread = Number.isFinite(n) && n > 0 ? n : 1;
+                        for (const b of badges) {
+                          const raw = (b.innerText || '').trim();
+                          if (/^\\d+$/.test(raw)) {
+                            const n = parseInt(raw, 10);
+                            if (Number.isFinite(n) && n > 0) {
+                              unread = n;
+                              break;
+                            }
+                          }
                         }
                         return {
                           index: idx,

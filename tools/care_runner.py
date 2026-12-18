@@ -525,6 +525,24 @@ def _auto_open_winbox_oa_relay_request() -> str | None:
     return None
 
 
+def _is_fresh_oa_timestamp(stamp: str, now_th: datetime) -> bool:
+    """Reject historical OA date/month stamps (e.g. '20 ส.ค.', '7 ส.ค.', 'Aug 20', '12/08/2026')
+    even if a follow-up badge exists; allow only same-day clocks, today/yesterday labels, or blank test fixtures."""
+    s = str(stamp or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    if low in {"today", "วันนี้", "yesterday", "เมื่อวาน", "เมื่อวานนี้", "เมื่อสักครู่", "just now"}:
+        return True
+    if re.fullmatch(r"\d{1,2}[:.]\d{2}(?:\s*(?:น\.|am|pm))?", s, flags=re.IGNORECASE):
+        return True
+    today_iso = now_th.date().isoformat()
+    yday_iso = (now_th.date() - timedelta(days=1)).isoformat()
+    if s.startswith(today_iso) or s.startswith(yday_iso):
+        return True
+    return False
+
+
 def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[..., dict[str, Any]], read_fn: Callable[..., dict[str, Any]]) -> list[dict[str, Any]]:
     """Adapt OA snapshots to the queue path; skip threads already answered by admin (`last_direction == 'out'`)."""
     result = fetch_fn(limit=100)
@@ -539,9 +557,16 @@ def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[...,
     for thread in result.get("threads") or []:
         name = str(thread.get("name") or thread.get("display_name") or "").strip()
         stamp = str(thread.get("time") or "").strip()
-        today = bool(re.fullmatch(r"\d{1,2}[:.]\d{2}(?:\s*น\.)?", stamp)) or stamp.lower() in {"today", "วันนี้"}
-        today = today or stamp.startswith(now_th.date().isoformat())
-        if not name or not (int(thread.get("unread") or 0) > 0 or today):
+        if not name or not _is_fresh_oa_timestamp(stamp, now_th):
+            continue
+        today = bool(re.fullmatch(r"\d{1,2}[:.]\d{2}(?:\s*(?:น\.|am|pm))?", stamp, flags=re.IGNORECASE)) or stamp.lower() in {
+            "today",
+            "วันนี้",
+            "เมื่อสักครู่",
+            "just now",
+        }
+        today = today or (bool(stamp) and stamp.startswith(now_th.date().isoformat()))
+        if not (int(thread.get("unread") or 0) > 0 or today):
             continue
         chat = read_fn(name)
         if not chat.get("ok"):
@@ -917,7 +942,14 @@ def run_hourly_batch(
         live_send = live_send and outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
         _ensure_auxiliary_tables(conn)
         pending_outbox = outbox.pending()
-        if not raw_queue_rows and not rows:
+        active_standby_now = list_active_care_standby(conn, now_utc=now_utc)
+        skip_oa_when_webhook_healthy = (
+            profile.account_slug == "mooniex"
+            and q_res.get("ok") is True
+            and q_res.get("source") == "auto:care_queue"
+            and not active_standby_now
+        )
+        if not raw_queue_rows and not rows and not skip_oa_when_webhook_healthy:
             rows = _oa_rows(conn, now_th, fetch_oa_fn, read_oa_fn)
     finally:
         conn.close()
@@ -1167,7 +1199,7 @@ def run_hourly_batch(
                 fallback_reason = f"CareGate rejected model output twice ({err_fb}); auto-escalated safely."
                 if latest_customer_text:
                     fallback_reason = f"{fallback_reason} | customer_msg: {latest_customer_text[:240]}"
-                applied = gate.call("escalate", reason=fallback_reason)
+                applied = gate.call("escalate", reason=fallback_reason, bubbles=[])
                 shot_path = _capture_escalation_shot(dname)
                 _notify_escalation(cid, dname, fallback_reason, shot_path)
 
@@ -1256,8 +1288,10 @@ def _has_gear2_wake_signal(
     active_standby: Sequence[Mapping[str, Any]],
     fetch_ready_fn: Callable[..., dict[str, Any]],
     fetch_oa_fn: Callable[..., dict[str, Any]],
+    now_th: datetime | None = None,
 ) -> tuple[bool, str]:
     """Zero-token Gear-2 precheck: returns `(True, reason)` ONLY when new inbound activity arrived."""
+    eff_now_th = now_th or datetime.now(timezone.utc).astimezone(TH)
     q_res = fetch_ready_fn(limit=25, status="ready", account_slug=profile.account_slug)
     ready_rows = [r for r in (q_res.get("rows") or []) if r.get("status") == "ready"]
     if ready_rows:
@@ -1274,7 +1308,8 @@ def _has_gear2_wake_signal(
     }
     for th in oa_res.get("threads") or []:
         name = str(th.get("name") or th.get("display_name") or "").strip()
-        if not name:
+        stamp = str(th.get("time") or "").strip()
+        if not name or not _is_fresh_oa_timestamp(stamp, eff_now_th):
             continue
         if int(th.get("unread") or 0) > 0:
             return True, f"oa_unread:{name}"
@@ -1380,6 +1415,7 @@ def run_two_gear_care(
                     active_standby=active_now,
                     fetch_ready_fn=fetch_ready_fn,
                     fetch_oa_fn=bound_fetch_oa,
+                    now_th=now_wake.astimezone(TH),
                 )
                 if not has_signal:
                     pending_debounce = False
