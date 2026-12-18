@@ -5,7 +5,8 @@ description: "PROCEDURE — Make a BLACK LIQUIDITY 1080x1920 opening Hook Cover 
 owner: CMO
 created_by: agent
 author: {role: project_head, date: "2026-12-08"}
-improved_by: []
+improved_by:
+  - {role: cmo, date: "2026-12-18", what: "codified official BL AI Character Influencer name Dupe (dupe), TikTok 3:4 profile-grid check, HEADER_DATE 03:00 TH post-midnight publish-date re-render rule, zero-public-link/rate compliance, and pointer to CMO_Standard_ChannelVisualKit"}
 aka: []
 audience: [cmo, cto, video_editor, developer]
 ---
@@ -22,6 +23,7 @@ Generates a textless `9:16` IMAX/Hollywood financial-thriller **theatrical movie
 
 - **Invoke** whenever creating or revising the `0.00–2.25s` opening Hook Cover (`cover.jpg` and video opening plate) for any `@black_liquidity` episode.
 - **Do NOT invoke** for:
+  - Channel-level profile banners/avatars (Linktree Hero Cover, YouTube `2560×1440` Banner, Facebook `1640×624` Cover, LINE OA, LINE OpenChat `9:16` Cover & Silent Owner avatars -> `CMO_Standard_ChannelVisualKit`).
   - `ละครสั้นคุณธรรม` / ILAG drama posters (custom ChatGPT title logos -> `CMO_Procedure_ChatGPTImage_LakornCover`).
   - Daily ILAG knowledge posters or Story end cards (`CTO_ILAG_LakornTheme`).
   - `@mypasakon` 2-layer RVM cutout covers (`CMO_Procedure_MYPASAKON_Cut`).
@@ -64,6 +66,9 @@ Generates a textless `9:16` IMAX/Hollywood financial-thriller **theatrical movie
    **Why hard:** scope — direct CEO rulings rejecting 2D cutout collages on `Q-20261207-1557-dff4` (*"การจัดวางภาพคุณทำไม่สวยเลยนะ"*) and `Q-20261207-1631-3356` (*"ไม่ผ่าน คุณเคยเห็นปกหนังภาพยนตร์ไหม ทำแนวๆ นั้นแหละ"*). A flat cutout collage lacks shared 3D perspective, unified lighting, and world environment; always render a unified theatrical movie-poster montage with a real environment/skyline, volumetric weather, and double-exposure depth.
 4. Keep `scale_w` around `845–905px` when a raw `9:16` generator places foreground rooftops down to `y ≈ 68%–72%`: the script's blurred ambient storm-sky backdrop extends the outer `85–115px` side margins seamlessly with zero crop seams while lifting the entire action stage cleanly above the `top: 858px` eyebrow bar.
 5. When generating 3–4 cover options for a CEO pick card on `/run`, vary the **movie-poster visual metaphor and staging** (e.g., Option 1: Giant Hand Chessboard Takeover; Option 2: Sky-Crane Skyscraper Hoist; Option 3: Face-to-Face Rivalry + Steel-Clamped Glass Vault Cube; Option 4: Midnight Noir Chain-Break Takeover) while keeping the typography identical across all 4 so only the poster art is compared.
+6. **Canonical Channel Influencer (`Dupe`) & Grid/Date/Compliance Alignment (`CMO_Standard_ChannelVisualKit`):**
+   - Whenever an episode cover or channel crossover features BLACK LIQUIDITY's own signature host persona rather than external news figures, use **`Dupe`** (`dupe`, the official AI Character Influencer of `BLACK LIQUIDITY`: Western man in black `RICH` knit beanie, dark Wayfarer sunglasses, black blazer over white polo; verified plates in HQ `Assets/BlackLiquidity/character-refs/`).
+   - Keep 100% of the StockRichter title block and top-right `BLACK LIQUIDITY` + `HEADER_DATE` stamp inside TikTok's **`3:4` profile-grid safe band (`y = 240..1680`)**, enforce **zero raw URLs, partner codes, or `%` rebate numbers** (`ALL_Rules_HumanVoice` Rule 7), and ensure `HEADER_DATE` (`DD MMM YY`) matches the actual publish day under the **`03:00 น.` post-midnight cutoff rule** (queued episodes pushed to a later date auto re-render `HEADER_DATE` via `bl-flow-daemon`).
 
 ## Verify
 
@@ -94,6 +99,8 @@ Generates a textless `9:16` IMAX/Hollywood financial-thriller **theatrical movie
 
 ## Reference
 
-- Episode workflow: `CMO_Workflow_BlackLiquidity` · video cut grammar: `CMO_Procedure_BlackLiquidity_Cut` · script compliance: `CMO_Standard_BlackLiquidity_Script` · social voice check: `ALL_Rules_HumanVoice` · Drive filing: `CXO_Rules_GDrive_Filing`
+- Multi-platform channel covers & LINE/Linktree brand kit: `CMO_Standard_ChannelVisualKit` · episode workflow: `CMO_Workflow_BlackLiquidity` · video cut grammar: `CMO_Procedure_BlackLiquidity_Cut` · script compliance: `CMO_Standard_BlackLiquidity_Script` · social voice check: `ALL_Rules_HumanVoice` · Drive filing: `CXO_Rules_GDrive_Filing`
 
 ## Field notes
+
+- 2026-12-18 [MISSING] §Rules — codified official BL AI Character Influencer name `Dupe` (`dupe`), TikTok `3:4` (`y = 240..1680`) profile-grid safe band, `03:00 น.` post-midnight `HEADER_DATE` publish-day auto re-render alignment, zero-public-link/rate compliance, and cross-reference to `CMO_Standard_ChannelVisualKit` · evidence: CEO rulings 2026-12-18 (`Q-20261217-2137-16e7`, `PASAKON/Agents-Core` PR `#948`/`#949`, CEO Dupe & cover skill directive 18:41–18:52 TH), session `project_head-e785343f` (`356efc81`) → §When to invoke, §Rules 6, §Reference · status: promoted
