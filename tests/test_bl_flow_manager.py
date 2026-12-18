@@ -1,0 +1,506 @@
+"""Offline unit tests for decoupled immediate TikTok Draft delivery & scheduled YT/FB publishing in `bl_flow_manager.py`."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+from pathlib import Path
+import sqlite3
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from tools import bl_flow_manager as bfm
+from tools.poster_smart_queue import BANGKOK_TZ
+
+
+@pytest.fixture()
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    queue_dir = tmp_path / "queue"
+    queue_dir.mkdir(parents=True)
+    console_dir = tmp_path / "console"
+    console_dir.mkdir(parents=True)
+    console_db = console_dir / "console.db"
+
+    con = sqlite3.connect(str(console_db))
+    con.execute(
+        """
+        CREATE TABLE run_questions (
+            id TEXT PRIMARY KEY,
+            status TEXT,
+            answer_choice INTEGER,
+            answer_label TEXT,
+            answer_text TEXT,
+            answered_at TEXT
+        )
+        """
+    )
+    con.commit()
+    con.close()
+
+    mail_outbox = console_dir / "run-mail-outbox.jsonl"
+    mail_cursor = console_dir / "run-mail-cursor.json"
+
+    monkeypatch.setattr(bfm, "QUEUE_DIR", queue_dir)
+    monkeypatch.setattr(bfm, "QUEUE_DB", queue_dir / "bl_queue.db")
+    monkeypatch.setattr(bfm, "CONSOLE_DATA_DIR", console_dir)
+    monkeypatch.setattr(bfm, "CONSOLE_DB_URI", f"file:{console_db}?mode=ro")
+    monkeypatch.setattr(bfm, "MAIL_OUTBOX", mail_outbox)
+    monkeypatch.setattr(bfm, "MAIL_CURSOR", mail_cursor)
+
+    tg_media_calls: list[dict[str, Any]] = []
+    tg_text_calls: list[str] = []
+    tiktok_calls: list[tuple[str, Path, str]] = []
+    ytfb_calls: list[tuple[str, str]] = []
+    wake_rerender_calls: list[tuple[str, str]] = []
+
+    def fake_send_media(path: Path, caption: str = "") -> dict[str, Any]:
+        tg_media_calls.append({"path": Path(path), "caption": caption})
+        return {"ok": True}
+
+    def fake_send_text(msg: str) -> dict[str, Any]:
+        tg_text_calls.append(msg)
+        return {"ok": True}
+
+    monkeypatch.setattr(bfm, "send_media_to_ceo", fake_send_media)
+    monkeypatch.setattr(bfm, "send_to_ceo", fake_send_text)
+    monkeypatch.setattr(bfm, "drain_ep_inbox", lambda *_a, **_kw: None)
+    monkeypatch.setattr(bfm, "refresh_active_slot_statuses", lambda *_a, **_kw: None)
+
+    orig_sub_run = bfm.subprocess.run
+
+    def safe_sub_run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        if cmd and cmd[0] == "systemctl":
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if len(cmd) >= 2 and cmd[0] in ("/bin/zsh", "/bin/bash") and cmd[1] == "-lc":
+            return orig_sub_run(cmd, *args, **kwargs)
+        raise AssertionError(f"Unexpected external subprocess call in offline test: {cmd}")
+
+    monkeypatch.setattr(bfm.subprocess, "run", safe_sub_run)
+
+    def fake_upload_tiktok(account: str, vpath: Path, caption: str) -> tuple[bool, str, str]:
+        assert vpath.is_file(), f"Expected staged MP4 to exist at upload time: {vpath}"
+        tiktok_calls.append((account, vpath, caption))
+        return True, "v_inbox_file~v2.7720600000000000001", "publish_id: v_inbox_file~v2.7720600000000000001"
+
+    def fake_ytfb(qcon: sqlite3.Connection, row: dict[str, Any]) -> dict[str, Any]:
+        account = (row.get("account") or "black_liquidity").strip().lower()
+        ep = row["ep"]
+        if not bfm.should_cross_publish_ytfb(row):
+            qcon.execute(
+                "UPDATE bl_episodes SET yt_status='skipped', fb_status='skipped' WHERE account=? AND ep=?",
+                (account, ep),
+            )
+            qcon.commit()
+            row["yt_status"] = "skipped"
+            row["fb_status"] = "skipped"
+            return {"yt_done": True, "fb_done": True, "newly_published": []}
+        assert (queue_dir / row["video_file"]).is_file(), "Staged MP4 missing when YT/FB publish ran!"
+        assert (queue_dir / row["cover_file"]).is_file(), "Staged cover missing when YT/FB publish ran!"
+        ytfb_calls.append((account, ep))
+        qcon.execute(
+            """
+            UPDATE bl_episodes
+            SET yt_status='published', yt_video_id='yt123', yt_url='https://youtube.com/shorts/yt123',
+                fb_status='published', fb_video_id='fb456', fb_url='https://facebook.com/reel/fb456'
+            WHERE account=? AND ep=?
+            """,
+            (account, ep),
+        )
+        qcon.commit()
+        row["yt_status"] = "published"
+        row["yt_url"] = "https://youtube.com/shorts/yt123"
+        row["fb_status"] = "published"
+        row["fb_url"] = "https://facebook.com/reel/fb456"
+        return {
+            "yt_done": True,
+            "fb_done": True,
+            "newly_published": ["YouTube: https://youtube.com/shorts/yt123", "Facebook: https://facebook.com/reel/fb456"],
+        }
+
+    def fake_wake_rerender(row: dict[str, Any], req_date: Any) -> None:
+        wake_rerender_calls.append((row["ep"], req_date.isoformat()))
+
+    monkeypatch.setattr(bfm, "upload_to_tiktok_draft", fake_upload_tiktok)
+    monkeypatch.setattr(bfm, "ensure_ytfb_cross_publish", fake_ytfb)
+    monkeypatch.setattr(bfm, "wake_ai_for_date_rerender", fake_wake_rerender)
+
+    return {
+        "queue_dir": queue_dir,
+        "console_db": console_db,
+        "mail_outbox": mail_outbox,
+        "tg_media_calls": tg_media_calls,
+        "tg_text_calls": tg_text_calls,
+        "tiktok_calls": tiktok_calls,
+        "ytfb_calls": ytfb_calls,
+        "wake_rerender_calls": wake_rerender_calls,
+    }
+
+
+def _seed_episode(
+    queue_dir: Path,
+    *,
+    account: str = "black_liquidity",
+    ep: str = "EP78",
+    state: str = "SCHEDULED_SLOT",
+    slot_dt_bkk: datetime | None = None,
+    stamped_date: str = "2026-12-19",
+    date_label: str = "19 DEC 26",
+    short_date: str = "19 DEC",
+    publish_id: str = "",
+    tiktok_only: int = 0,
+    rerender_cmd: str = "",
+) -> tuple[Path, Path]:
+    vname = f"{account}_{ep}.mp4"
+    cname = f"{account}_{ep}_cover.jpg"
+    vpath = queue_dir / vname
+    cpath = queue_dir / cname
+    vpath.write_bytes(b"fake-mp4-bytes-" + ep.encode("utf-8"))
+    cpath.write_bytes(b"fake-jpg-bytes-" + ep.encode("utf-8"))
+
+    slot_ts = slot_dt_bkk.timestamp() if slot_dt_bkk else 0.0
+    slot_date_str = slot_dt_bkk.date().isoformat() if slot_dt_bkk else ""
+    slot_time_str = slot_dt_bkk.strftime("%H:%M") if slot_dt_bkk else ""
+    desc = "เสกกราฟเขียวหลอกโอน ตำรวจยุโรปบุกทลายโบรกผี\n\n#blackliquidity #เตือนภัยลงทุน #ฟอเร็กซ์ #ข่าวการเงิน"
+
+    qcon = bfm.get_db()
+    qcon.execute(
+        """
+        INSERT INTO bl_episodes (
+            account, ep, project, channel_label, date_label, short_date, title,
+            video_file, cover_file, tiktok_caption, description, state,
+            stage1_card_id, publish_id, scheduled_slot_ts, slot_date_bkk, slot_time_bkk,
+            slot_index_in_day, slot_total_in_day, stamped_date, tiktok_only, rerender_cmd,
+            updated_at, next_retry_ts
+        ) VALUES (?, ?, 'BlackLiquidity', 'Black Liquidity', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?, ?, 0)
+        """,
+        (
+            account,
+            ep,
+            date_label,
+            short_date,
+            "เสกกราฟเขียวหลอกโอน ตำรวจยุโรปบุกทลายโรงงานโบรกผี 5 ประเทศ",
+            vname,
+            cname,
+            "เสกกราฟเขียวหลอกโอน ตำรวจยุโรปบุกทลายโบรกผี",
+            desc,
+            state,
+            "Q-20261218-0410-530a",
+            publish_id,
+            slot_ts,
+            slot_date_str,
+            slot_time_str,
+            stamped_date,
+            tiktok_only,
+            rerender_cmd,
+            bfm.now_iso(),
+        ),
+    )
+    qcon.commit()
+    qcon.close()
+    return vpath, cpath
+
+
+def test_future_scheduled_slot_flushes_tiktok_draft_immediately_and_defers_ytfb_until_slot(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_dt = datetime(2026, 12, 18, 19, 30, 0, tzinfo=BANGKOK_TZ)
+    slot_dt = datetime(2026, 12, 19, 16, 0, 0, tzinfo=BANGKOK_TZ)
+
+    clock = {"ts": now_dt.timestamp()}
+    monkeypatch.setattr(bfm.time, "time", lambda: clock["ts"])
+    monkeypatch.setattr(bfm, "now_bkk", lambda: datetime.fromtimestamp(clock["ts"], tz=BANGKOK_TZ))
+
+    vpath, cpath = _seed_episode(
+        isolated_env["queue_dir"],
+        ep="EP78",
+        state="SCHEDULED_SLOT",
+        slot_dt_bkk=slot_dt,
+        stamped_date="2026-12-19",
+    )
+    ep79_v, ep79_c = _seed_episode(
+        isolated_env["queue_dir"],
+        ep="EP79",
+        state="NEEDS_REVISION",
+        slot_dt_bkk=None,
+        stamped_date="2026-12-20",
+    )
+
+    # Tick 1 (2026-12-18 19:30 BKK — 20.5h BEFORE scheduled_slot_ts):
+    # Must immediately flush TikTok Draft + Telegram + MoonieX Poster Gmail, while holding YT/FB & staged files!
+    bfm.tick_once()
+
+    assert len(isolated_env["tiktok_calls"]) == 1
+    assert len(isolated_env["tg_media_calls"]) == 1
+    assert "#blackliquidity" in isolated_env["tg_media_calls"][0]["caption"]
+    assert "แนะนำโพสต์" not in isolated_env["tg_media_calls"][0]["caption"]  # pure copy-ready caption!
+    assert len(isolated_env["ytfb_calls"]) == 0, "YT/FB must NOT fire before scheduled_slot_ts!"
+
+    mail_lines = isolated_env["mail_outbox"].read_text(encoding="utf-8").strip().splitlines()
+    assert len(mail_lines) == 1
+    mail_entry = json.loads(mail_lines[0])
+    assert mail_entry["from_name"] == "MoonieX Poster"
+    assert "2026-12-19" in mail_entry["body"] or "19 ธ.ค." in mail_entry["body"]
+    assert "16:00" in mail_entry["body"]
+    assert "คิวโพสต์แนะนำ" in mail_entry["body"]
+
+    qcon = bfm.get_db()
+    row78 = dict(qcon.execute("SELECT * FROM bl_episodes WHERE ep='EP78'").fetchone())
+    row79 = dict(qcon.execute("SELECT * FROM bl_episodes WHERE ep='EP79'").fetchone())
+    enriched = bfm.list_enriched_status(qcon)
+    qcon.close()
+
+    assert row78["state"] == "AWAITING_YTFB_ONLY"
+    assert row78["publish_id"] == "v_inbox_file~v2.7720600000000000001"
+    assert vpath.is_file(), "Staged MP4 must NOT be deleted before YT/FB publish!"
+    assert cpath.is_file(), "Staged cover must NOT be deleted before YT/FB publish!"
+
+    # EP79 (NEEDS_REVISION) must remain completely untouched
+    assert row79["state"] == "NEEDS_REVISION"
+    assert not row79["publish_id"]
+    assert ep79_v.is_file() and ep79_c.is_file()
+
+    # Status API must clearly expose that TikTok Draft is delivered and YT/FB are scheduled for 2026-12-19 16:00
+    e78 = next(e for e in enriched if e["ep"] == "EP78")
+    assert e78["tiktok_draft_delivered"] is True
+    assert e78["publish_id"] == "v_inbox_file~v2.7720600000000000001"
+    assert e78["ytfb_scheduled_bkk"] == "2026-12-19 16:00"
+    assert e78["remaining_s"] == int(slot_dt.timestamp() - now_dt.timestamp())
+
+    # Tick 2 (1 hour later, still 19.5h before scheduled_slot_ts): 100% idempotent no-op!
+    clock["ts"] += 3600.0
+    bfm.tick_once()
+    assert len(isolated_env["tiktok_calls"]) == 1
+    assert len(isolated_env["tg_media_calls"]) == 1
+    assert len(isolated_env["mail_outbox"].read_text(encoding="utf-8").strip().splitlines()) == 1
+    assert len(isolated_env["ytfb_calls"]) == 0
+    assert vpath.is_file() and cpath.is_file()
+
+    # Tick 3 (clock reaches 2026-12-19 16:00:05 BKK >= scheduled_slot_ts):
+    # Must fire YT + FB WITHOUT re-uploading TikTok/Telegram/Gmail, then archive & unlink staged files!
+    clock["ts"] = slot_dt.timestamp() + 5.0
+    bfm.tick_once()
+
+    assert len(isolated_env["tiktok_calls"]) == 1
+    assert len(isolated_env["tg_media_calls"]) == 1
+    assert len(isolated_env["ytfb_calls"]) == 1
+    assert isolated_env["ytfb_calls"][0] == ("black_liquidity", "EP78")
+    assert not vpath.exists(), "Staged MP4 should be cleaned after YT/FB complete!"
+    assert not cpath.exists(), "Staged cover should be cleaned after YT/FB complete!"
+
+    qcon2 = bfm.get_db()
+    assert qcon2.execute("SELECT * FROM bl_episodes WHERE ep='EP78'").fetchone() is None
+    comp = dict(qcon2.execute("SELECT * FROM bl_completed_log WHERE ep='EP78'").fetchone())
+    qcon2.close()
+    assert comp["publish_id"] == "v_inbox_file~v2.7720600000000000001"
+    assert comp["yt_url"] == "https://youtube.com/shorts/yt123"
+    assert comp["fb_url"] == "https://facebook.com/reel/fb456"
+
+
+def test_future_scheduled_slot_rerenders_mismatched_header_date_before_tiktok_draft(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_dt = datetime(2026, 12, 18, 20, 0, 0, tzinfo=BANGKOK_TZ)
+    slot_dt = datetime(2026, 12, 20, 16, 0, 0, tzinfo=BANGKOK_TZ)
+
+    clock = {"ts": now_dt.timestamp()}
+    monkeypatch.setattr(bfm.time, "time", lambda: clock["ts"])
+    monkeypatch.setattr(bfm, "now_bkk", lambda: datetime.fromtimestamp(clock["ts"], tz=BANGKOK_TZ))
+
+    stamp_trace: list[str] = []
+
+    def check_stamped_before_tiktok(account: str, vpath: Path, caption: str) -> tuple[bool, str, str]:
+        # Verify the re-rendered video bytes carry the updated 20 DEC 2026 header BEFORE TikTok upload runs!
+        raw = vpath.read_bytes().decode("utf-8", errors="replace")
+        stamp_trace.append(raw)
+        return True, "v_inbox_file~v2.7720600000000000099", "publish_id: v_inbox_file~v2.7720600000000000099"
+
+    monkeypatch.setattr(bfm, "upload_to_tiktok_draft", check_stamped_before_tiktok)
+
+    _seed_episode(
+        isolated_env["queue_dir"],
+        ep="EP80",
+        state="SCHEDULED_SLOT",
+        slot_dt_bkk=slot_dt,
+        stamped_date="2026-12-18",
+        date_label="18 DEC 2026",
+        rerender_cmd='printf "rerendered-%s" "$HEADER_DATE_ISO" > "$OUT_VIDEO"',
+    )
+
+    bfm.tick_once()
+
+    assert stamp_trace == ["rerendered-2026-12-20"]
+    qcon = bfm.get_db()
+    row80 = dict(qcon.execute("SELECT * FROM bl_episodes WHERE ep='EP80'").fetchone())
+    qcon.close()
+    assert row80["stamped_date"] == "2026-12-20"
+    assert row80["state"] == "AWAITING_YTFB_ONLY"
+    assert row80["publish_id"] == "v_inbox_file~v2.7720600000000000099"
+
+
+def test_snowflake_full_5_of_5_flushes_tiktok_draft_when_slot_opens_before_scheduled_slot_ts(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_dt = datetime(2026, 12, 18, 20, 0, 0, tzinfo=BANGKOK_TZ)
+    slot_dt = datetime(2026, 12, 20, 16, 0, 0, tzinfo=BANGKOK_TZ)  # +44h in the future
+    now_ts = int(now_dt.timestamp())
+
+    clock = {"ts": float(now_ts)}
+    monkeypatch.setattr(bfm.time, "time", lambda: clock["ts"])
+    monkeypatch.setattr(bfm, "now_bkk", lambda: datetime.fromtimestamp(clock["ts"], tz=BANGKOK_TZ))
+
+    # Fill 5/5 active TikTok Snowflake slots, oldest uploaded 23h ago (unlocks in +1h, NOT +44h!)
+    qcon = bfm.get_db()
+    for i in range(5):
+        uts = (now_ts - 23 * 3600) + i * 600
+        qcon.execute(
+            "INSERT INTO tiktok_slot_ledger (account, publish_id, ep, uploaded_ts, status, checked_ts) VALUES (?, ?, ?, ?, 'SEND_TO_USER_INBOX', ?)",
+            ("black_liquidity", f"pid_{i}", f"OLD{i}", uts, float(now_ts)),
+        )
+    qcon.commit()
+    qcon.close()
+
+    _seed_episode(
+        isolated_env["queue_dir"],
+        ep="EP81",
+        state="SCHEDULED_SLOT",
+        slot_dt_bkk=slot_dt,
+        stamped_date="2026-12-20",
+    )
+
+    # Tick 1 at T=0: 5/5 full -> enters QUEUED_FOR_TIKTOK_SLOT, 0 YT/FB calls, 0 TikTok calls
+    bfm.tick_once()
+    assert len(isolated_env["tiktok_calls"]) == 0
+    assert len(isolated_env["ytfb_calls"]) == 0
+    qcon = bfm.get_db()
+    row81 = dict(qcon.execute("SELECT * FROM bl_episodes WHERE ep='EP81'").fetchone())
+    qcon.close()
+    assert row81["state"] == "QUEUED_FOR_TIKTOK_SLOT"
+
+    # Tick 2 at T=+1h + 10s (oldest Snowflake slot expired! Still 43h BEFORE scheduled_slot_ts!):
+    # Must upload TikTok Draft immediately without waiting for scheduled_slot_ts, while still holding YT/FB!
+    clock["ts"] = float(now_ts + 3615)
+    bfm.tick_once()
+    assert len(isolated_env["tiktok_calls"]) == 1
+    assert len(isolated_env["ytfb_calls"]) == 0
+    qcon = bfm.get_db()
+    row81_after = dict(qcon.execute("SELECT * FROM bl_episodes WHERE ep='EP81'").fetchone())
+    qcon.close()
+    assert row81_after["state"] == "AWAITING_YTFB_ONLY"
+    assert row81_after["publish_id"] == "v_inbox_file~v2.7720600000000000001"
+
+
+def test_idempotency_never_reuploads_tiktok_when_publish_id_already_present(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_dt = datetime(2026, 12, 18, 20, 0, 0, tzinfo=BANGKOK_TZ)
+    slot_dt = datetime(2026, 12, 19, 16, 0, 0, tzinfo=BANGKOK_TZ)
+
+    monkeypatch.setattr(bfm.time, "time", lambda: now_dt.timestamp())
+    monkeypatch.setattr(bfm, "now_bkk", lambda: now_dt)
+
+    _seed_episode(
+        isolated_env["queue_dir"],
+        ep="EP82",
+        state="SCHEDULED_SLOT",
+        slot_dt_bkk=slot_dt,
+        stamped_date="2026-12-19",
+        publish_id="v_inbox_file~v2.7720599999999999999",
+    )
+
+    bfm.tick_once()
+    assert len(isolated_env["tiktok_calls"]) == 0, "Must NEVER re-upload to TikTok when publish_id is already set!"
+    assert len(isolated_env["ytfb_calls"]) == 0
+
+    qcon = bfm.get_db()
+    row82 = dict(qcon.execute("SELECT * FROM bl_episodes WHERE ep='EP82'").fetchone())
+    qcon.close()
+    assert row82["state"] == "AWAITING_YTFB_ONLY"
+    assert row82["publish_id"] == "v_inbox_file~v2.7720599999999999999"
+
+
+def test_tiktok_only_and_due_now_episodes_clean_up_immediately(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_dt = datetime(2026, 12, 18, 20, 0, 0, tzinfo=BANGKOK_TZ)
+    future_slot = datetime(2026, 12, 19, 16, 0, 0, tzinfo=BANGKOK_TZ)
+
+    monkeypatch.setattr(bfm.time, "time", lambda: now_dt.timestamp())
+    monkeypatch.setattr(bfm, "now_bkk", lambda: now_dt)
+
+    # 1. tiktok_only=1 with future scheduled_slot_ts -> cleans up immediately after TikTok Draft!
+    v_tt, c_tt = _seed_episode(
+        isolated_env["queue_dir"],
+        ep="EP83",
+        state="SCHEDULED_SLOT",
+        slot_dt_bkk=future_slot,
+        stamped_date="2026-12-19",
+        tiktok_only=1,
+    )
+    # 2. Full cross-publish episode whose scheduled_slot_ts <= now -> publishes TikTok + YT/FB and cleans up immediately!
+    v_due, c_due = _seed_episode(
+        isolated_env["queue_dir"],
+        ep="EP84",
+        state="SCHEDULED_SLOT",
+        slot_dt_bkk=now_dt,
+        stamped_date="2026-12-18",
+        tiktok_only=0,
+    )
+
+    bfm.tick_once()
+
+    assert len(isolated_env["tiktok_calls"]) == 2
+    assert isolated_env["ytfb_calls"] == [("black_liquidity", "EP84")]
+    assert not v_tt.exists() and not c_tt.exists()
+    assert not v_due.exists() and not c_due.exists()
+
+    qcon = bfm.get_db()
+    assert qcon.execute("SELECT COUNT(*) FROM bl_episodes").fetchone()[0] == 0
+    done_eps = {r[0] for r in qcon.execute("SELECT ep FROM bl_completed_log").fetchall()}
+    qcon.close()
+    assert done_eps == {"EP83", "EP84"}
+
+
+def test_wait_stage1_approval_in_queue_mode_delivers_tiktok_draft_on_same_tick_and_holds_ytfb(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now_dt = datetime(2026, 12, 18, 20, 15, 0, tzinfo=BANGKOK_TZ)  # Past 16:00 today -> queue schedules 2026-12-19 16:00
+    monkeypatch.setattr(bfm.time, "time", lambda: now_dt.timestamp())
+    monkeypatch.setattr(bfm, "now_bkk", lambda: now_dt)
+
+    vpath, cpath = _seed_episode(
+        isolated_env["queue_dir"],
+        ep="EP85",
+        state="WAIT_STAGE1",
+        slot_dt_bkk=None,
+        stamped_date="2026-12-19",
+    )
+
+    con = sqlite3.connect(str(isolated_env["console_db"]))
+    con.execute(
+        "INSERT INTO run_questions (id, status, answer_choice, answer_label, answer_text, answered_at) VALUES (?, 'answered', 1, ?, '', ?)",
+        ("Q-20261218-0410-530a", bfm.REVIEW_CARD_OPTIONS[1], "2026-12-18T13:15:00Z"),
+    )
+    con.commit()
+    con.close()
+
+    bfm.tick_once()
+
+    assert len(isolated_env["tiktok_calls"]) == 1
+    assert len(isolated_env["tg_media_calls"]) == 1
+    assert len(isolated_env["ytfb_calls"]) == 0
+    assert vpath.is_file() and cpath.is_file()
+
+    qcon = bfm.get_db()
+    row85 = dict(qcon.execute("SELECT * FROM bl_episodes WHERE ep='EP85'").fetchone())
+    qcon.close()
+    assert row85["state"] == "AWAITING_YTFB_ONLY"
+    assert row85["slot_date_bkk"] == "2026-12-19"
+    assert row85["slot_time_bkk"] == "16:00"
+    assert row85["publish_id"] == "v_inbox_file~v2.7720600000000000001"
