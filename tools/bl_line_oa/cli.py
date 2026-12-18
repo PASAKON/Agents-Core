@@ -184,7 +184,7 @@ def process_opened_thread(
     eff_preview = (sidebar_preview or last_msg.text or f"[{last_msg.kind}]").strip()
 
     # 1. Existing chat safety: if the latest message in the thread is ALREADY from our OA admin
-    #    (e.g. COO manually answered `@namjatakolo`), record watermark and NEVER double-reply!
+    #    (e.g. COO manually answered the trader), record watermark and NEVER double-reply!
     if last_msg.direction == "out":
         ledger.upsert_thread(
             chat_key=ckey,
