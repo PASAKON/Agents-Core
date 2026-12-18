@@ -1,0 +1,11 @@
+[Unit]
+Description=Run BLACK LIQUIDITY LINE OA (@484hmkqs) 2-Gear LuNar Responder every 3m (07:00-23:30 Asia/Bangkok)
+
+[Timer]
+OnCalendar=*-*-* 07..23:00/3:00 Asia/Bangkok
+RandomizedDelaySec=15s
+Persistent=true
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

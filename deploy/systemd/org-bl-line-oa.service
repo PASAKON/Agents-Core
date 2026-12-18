@@ -1,0 +1,23 @@
+# BLACK LIQUIDITY LINE OA (@484hmkqs · U99c5594629de944663aedf8a57396c14) 2-Gear LuNar Responder.
+# Gear 1: periodic 3-minute sweep (07:00-23:30 Asia/Bangkok, 0 AI tokens when idle).
+# Gear 2: automatic 20-minute rapid standby (18s interval) while a conversation is active,
+#         guarded by <state_dir>/runner.lock (flock) and short-lived home_lock('home:winbox:9285').
+[Unit]
+Description=BLACK LIQUIDITY LINE OA (@484hmkqs) 2-Gear LuNar Responder (07:00-23:30 Asia/Bangkok)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=ORG_SESSION_ID=systemd-bl-line-oa
+Environment=BL_LINE_OA_LIVE=1
+Environment=BL_LINE_OA_COO_RECIPIENT=project_head-164a50c1
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_line_oa run --live --state-dir /opt/MoonieXHQ/Work/bl-line-oa/state --gear2-seconds 1200 --gear2-interval 18
+SuccessExitStatus=2
+TimeoutStartSec=25min
