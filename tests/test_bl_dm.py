@@ -1263,9 +1263,16 @@ def test_cli_probe_exits_non_zero_while_the_chat_frame_is_still_loading(
 
 
 def test_pace_caps_quiet_hours_and_gap(bl_config: dict[str, Any]) -> None:
-    browser = _browser(FixturePage(_docs()))
+    browser_247 = _browser(FixturePage(_docs()))
     night = datetime(2026, 12, 17, 2, 0, tzinfo=TH_TZ)
     day = datetime(2026, 12, 17, 9, 0, tzinfo=TH_TZ)
+    # Default config is 24/7 Always-On (quiet_start == quiet_end == 00:00)
+    assert not browser_247.in_quiet_hours(night) and not browser_247.in_quiet_hours(day)
+    assert browser_247.check_pace(hour_count=0, day_count=0, now=night)[0] is True
+
+    # Explicit quiet window still works when configured
+    quiet_cfg = {**bl_config, "pacing": {"dm_per_hour": 3, "dm_per_day": 12, "min_gap_s": 90, "quiet_start": "00:00", "quiet_end": "07:00"}}
+    browser = _browser(FixturePage(_docs()), config=quiet_cfg)
     assert browser.in_quiet_hours(night) and not browser.in_quiet_hours(day)
     assert browser.check_pace(hour_count=0, day_count=0, now=day)[0] is True
     assert browser.check_pace(hour_count=0, day_count=0, now=night)[1] == "quiet_hours"

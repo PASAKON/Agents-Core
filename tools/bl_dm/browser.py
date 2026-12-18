@@ -1748,7 +1748,7 @@ class BlDmBrowser:
             "dm_per_day": int(pace.get("dm_per_day", 12)),
             "min_gap_s": float(pace.get("min_gap_s", 90)),
             "quiet_start": str(pace.get("quiet_start", "00:00")),
-            "quiet_end": str(pace.get("quiet_end", "07:00")),
+            "quiet_end": str(pace.get("quiet_end", "00:00")),
         }
 
     def in_quiet_hours(self, now: datetime | None = None) -> bool:
@@ -1774,10 +1774,17 @@ class BlDmBrowser:
         ref = (now or self._now()).astimezone(timezone.utc)
         shared = _shared_pacing()
         if shared is not None:
+            shared_cfg = shared.PaceConfig(
+                dm_per_hour=cfg["dm_per_hour"],
+                dm_per_day=cfg["dm_per_day"],
+                quiet_start=_parse_hhmm(cfg["quiet_start"]),
+                quiet_end=_parse_hhmm(cfg["quiet_end"]),
+            )
             decision = shared.check_caps(
                 hour_count=hour_count,
                 day_count=day_count,
                 kind="dm",
+                cfg=shared_cfg,
                 now=ref.astimezone(TH_TZ),
                 last_action_at=last_out_at.astimezone(TH_TZ) if last_out_at else None,
                 min_gap_s=cfg["min_gap_s"],

@@ -1,8 +1,8 @@
 [Unit]
-Description=Run MoonieX Care (@mooniex) Unified 2-Gear sweep every 30m (08:00-22:30 Asia/Bangkok)
+Description=Run MoonieX Care (@mooniex) Unified 2-Gear sweep every 30m (24/7 Always-On Asia/Bangkok)
 
 [Timer]
-OnCalendar=*-*-* 08..22:00,30:00 Asia/Bangkok
+OnCalendar=*-*-* *:00,30:00 Asia/Bangkok
 Persistent=true
 AccuracySec=30s
 

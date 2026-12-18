@@ -2452,8 +2452,10 @@ _LIMIT_MARKERS = ("too fast", "too many", "too frequent", "temporarily", "restri
                   "เร็วเกินไป", "บ่อยเกินไป", "ชั่วคราว", "ถูกจำกัด", "ลองอีกครั้งในภายหลัง", "คำเตือน", "ละเมิด",
                   "แนวทางชุมชน", "ขออภัย")
 _DM_OPEN_OK_RE = re.compile(r"^\s*(message|messages|ข้อความ|ส่งข้อความ)\s*$", re.I)
-_VERIFICATION_MARKERS = ("verify to continue", "captcha", "ยืนยันตัวตน", "security check", "slide to verify",
-                         "เลื่อนเพื่อยืนยัน", "unusual activity", "confirm it's you", "drag the slider")
+_VERIFICATION_MARKERS = ("verify to continue", "captcha", "ยืนยันตัวตนเพื่อดำเนินการต่อ",
+                         "ยืนยันเพื่อดำเนินการต่อ", "ลากตัวเลื่อนเพื่อ", "เลือกวัตถุ 2 ชิ้น",
+                         "security check", "slide to verify", "เลื่อนเพื่อยืนยัน",
+                         "unusual activity", "confirm it's you", "drag the slider")
 _EXPAND_OK_RE = re.compile(r"^\s*(view|show|see|ดู|แสดง)", re.I)
 _EXPAND_REPLIES_RE = re.compile(r"^\s*(view|show|see|ดู|แสดง)\b.*(repl|ตอบกลับ|การตอบ)", re.I)
 _REPLY_LABEL_RE = re.compile(r"^\s*(reply|ตอบกลับ)\s*$", re.I)
@@ -2882,6 +2884,22 @@ class StudioDriver:
     def _guard_page(self) -> None:
         if is_login_url(self.page.url):
             raise SignedOut(f"Browser Home is on a login page ({urlsplit(self.page.url).path})")
+        eval_fn = getattr(self.page, "evaluate", None)
+        if callable(eval_fn):
+            try:
+                has_dom_cap = bool(eval_fn(
+                    """() => {
+                        const sel = '#tiktok-verify-ele, .captcha_verify_container, [class*="secsdk-captcha"], [id*="captcha-verify"], iframe[src*="captcha"]';
+                        return [...document.querySelectorAll(sel)].some(el => {
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+                        });
+                    }"""
+                ))
+            except Exception:
+                has_dom_cap = False
+            if has_dom_cap:
+                raise VerificationWall("captcha or verification wall shown")
         if has_verification_marker(self.page.inner_text("body")[:4000]):
             raise VerificationWall("captcha or verification wall shown")
 
@@ -4443,8 +4461,8 @@ def main(argv: list[str] | None = None) -> int:
                     per_day=eff_per_day,
                     gap_min_s=eff_gap_min,
                     gap_max_s=eff_gap_max,
-                    quiet_start=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_start,
-                    quiet_end=dt_time(0, 0) if getattr(args, "no_quiet_hours", False) else base_cfg.quiet_end,
+                    quiet_start=dt_time(0, 0),
+                    quiet_end=dt_time(0, 0),
                 )
                 now_pre = ledger_pre._clock() if hasattr(ledger_pre, "_clock") else datetime.now(timezone.utc)
                 sent_60m = ledger_pre.count_since(args.account, "reply", now_pre - timedelta(hours=1))

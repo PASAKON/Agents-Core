@@ -1,9 +1,9 @@
 # BLACK LIQUIDITY (@black_liquidity) TikTok comment delta auto-reply (CEO 2026-12-18).
 # Anti-ban gentle pacing: max 7 comments/hour, max 4 replies/run, 75-165s random gaps (<=10m runtime,
-# 0 lock collision with :00/:30 org-bl-dm.service), quiet hours 00:00-07:00 TH.
+# 0 lock collision with :00/:30 org-bl-dm.service), 24/7 Always-On (CEO 2026-12-19).
 # High-water mark (--delta) skips 100% of clips whose commentCount did not increase (0 tokens).
 [Unit]
-Description=BLACK LIQUIDITY TikTok comment delta auto-reply (07:15-23:45 Asia/Bangkok)
+Description=BLACK LIQUIDITY TikTok comment delta auto-reply (24/7 Always-On Asia/Bangkok)
 After=network-online.target
 Wants=network-online.target
 

@@ -1018,7 +1018,7 @@ def test_partner_change_impact_kb_and_three_bubble_exness_steps_and_untaught_esc
         assert len(dec_q.reply_text.splitlines()) == 2
         assert "ไม่มีผลกระทบกับเงินในพอร์ต" in dec_q.reply_text
         assert "พาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ" in dec_q.reply_text
-        assert "08:00 ถึง 22:00 น." in dec_q.reply_text
+        assert "ตลอด 24 ชั่วโมง" in dec_q.reply_text
         _assert_clean_lunar_reply(dec_q.reply_text)
 
     # 2. Smooth follow-up 'ไม่ได้ให้เลยครับ' after kb_partner_change_impact -> 3-bubble migrate steps
