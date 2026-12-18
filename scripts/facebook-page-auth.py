@@ -58,6 +58,24 @@ PAGE_CONFIGS: dict[str, dict[str, Any]] = {
         "provider_name": "meta-graph-api-facebook-page-blackliquidity",
         "console_url": "https://developers.facebook.com/apps/",
     },
+    "mypasakon": {
+        "display_name": "กอล์ฟ พัสกร : จิตวิทยาการเทรด",
+        "expected_usernames": ("mypasakon",),
+        "expected_names": ("กอล์ฟ พัสกร : จิตวิทยาการเทรด", "กอล์ฟ พัสกร"),
+        "token_secret": "FB_MYPASAKON_PAGE_ACCESS_TOKEN_RW",
+        "page_id_secret": "FB_MYPASAKON_PAGE_ID",
+        "provider_name": "meta-graph-api-facebook-page-mypasakon",
+        "console_url": "https://developers.facebook.com/apps/",
+    },
+    "mooniex": {
+        "display_name": "MoonieX TradeTech",
+        "expected_usernames": ("mooniex.facebook",),
+        "expected_names": ("mooniex tradetech",),
+        "token_secret": "FB_MOONIEX_PAGE_ACCESS_TOKEN_RW",
+        "page_id_secret": "FB_MOONIEX_PAGE_ID",
+        "provider_name": "meta-graph-api-facebook-page-mooniex",
+        "console_url": "https://developers.facebook.com/apps/",
+    },
 }
 
 
