@@ -620,3 +620,45 @@ def test_care_private_hold_re_and_new_friend_zero_history_never_skips(tmp_path: 
     assert rid in ob.pending()
     assert ob.get_flag(SENDER_ENABLED_FLAG) == "true"
     conn.close()
+
+    # 4. Regression test: `drain_outbox_winbox` passes `profile.channel_account_name` without AttributeError
+    captured_driver_kwargs: list[dict[str, Any]] = []
+
+    class _FakeWinboxDriverCtx:
+        def __init__(self, **kw: Any) -> None:
+            captured_driver_kwargs.append(kw)
+            self._drv = FixtureBrowserDriver(
+                '<div data-oa-header="true" data-display-name="BLACK LIQUIDITY" data-basic-id="@484hmkqs" data-account-name="@black_liquidity"></div>'
+                '<div data-chat-header="true" data-recipient-id="U2" data-recipient-display-name="PM-T"></div>'
+                '<textarea class="chat-composer-input"></textarea><button class="chat-send-btn">Send</button>',
+                url="https://chat.line.biz/U99c5594629de944663aedf8a57396c14",
+            )
+
+        def __enter__(self) -> FixtureBrowserDriver:
+            return self._drv
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    bl_drain_db = tmp_path / "bl_drain_test.db"
+    c_bl, ob_bl, _ = care_outbox.open_runtime(bl_drain_db, account_slug="black_liquidity")
+    ob_bl.set_flag(SENDER_ENABLED_FLAG, "true")
+    ob_bl.enqueue(
+        idempotency_key=make_idempotency_key("@484hmkqs", "U2", "PM-T", "t2"),
+        recipient_id="U2",
+        recipient_display_name="PM-T",
+        message_kind="care_reply",
+        payload=[{"type": "text", "text": "สวัสดีครับ เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ"}],
+        reply_token=None,
+        channel_basic_id="@484hmkqs",
+    )
+    c_bl.close()
+
+    orig_drv = care_outbox.WinboxPlaywrightDriver
+    care_outbox.WinboxPlaywrightDriver = _FakeWinboxDriverCtx  # type: ignore[assignment]
+    try:
+        dres = care_outbox.drain_outbox_winbox(db_path=bl_drain_db, live=False, account_slug="black_liquidity")
+    finally:
+        care_outbox.WinboxPlaywrightDriver = orig_drv
+    assert dres["ok"] is True
+    assert captured_driver_kwargs[0]["channel_account_name"] == "@black_liquidity"
