@@ -6,7 +6,8 @@ owner: CMO
 audience: [all]
 created_by: agent
 author: {role: coo, date: "2026-12-14"}
-improved_by: []
+improved_by:
+  - {role: coo, date: "2026-12-18", what: "CEO ruling 2026-12-18 16:42 TH: @Gob. / @G. (@Mentor.Gob / @Mentor.G) mentions in OpenChat must trigger immediately via Google Gemini API primary -> OpenRouter fallback (zero COO session tokens, Dota2-safe), escalating to COO -> /run Card ONLY when uncertain"}
 aka: []
 ---
 
@@ -85,9 +86,10 @@ Defines the CEO's real conversational voice (**Gob & G Voice Brand**) inside Moo
    - **`/แอดมิน` Shortcut Bubble:** Both OpenChat rooms have a pre-configured keyword bot where sending **`/แอดมิน`** alone as its own bubble triggers the clickable `@mooniex` Official Account support card (where Care agent `น้องมูน` awaits). On campaign/promo announcements, close with:
      - Bubble `N-1`: `ใครติดปัญหาไม่ได้รับ Rebate หรือสนใจกิจกรรมแล้วหาปุ่มไม่เจอ แจ้งที่นี่ได้นะครับ`
      - Bubble `N`: `/แอดมิน`
-   - **Direct `@G.` / `@Mentor.G` Tag Auto-Reply (via Quote-Reply):** When a member tags `@G.` or `@Mentor.G` in either room:
+   - **Direct `@Gob.` / `@G.` (`@Mentor.Gob` / `@Mentor.G`) Instant Tag Auto-Reply (`Trigger ทันที` via Quote-Reply — CEO `2026-12-18 16:42 TH`):** When a member tags `@Gob.`, `@G.`, `@Mentor.Gob`, or `@Mentor.G` in either room, an event-driven watcher (`pc-lease` + `Dota2.exe` idle-safe) triggers **immediately** (never waiting hours for the next scheduled post) using **`Google Gemini API` primary -> `OpenRouter API` fallback** (zero COO session tokens):
      1. **In-group answerable topic** (general trading mechanics, news time, chart discipline, how a public XM promo works): Quote-Reply directly in-group in `Gob & G Voice` (`1–3` short bubbles, zero `BUY/SELL`, zero `https://`).
      2. **1-on-1 account/support topic** (missing Rebate, opening an account, verifying MT5 ID, payout/bonus trouble): Quote-Reply briefly (`เดี๋ยวให้ทีมแอดมินช่วยเช็กพอร์ตให้นะครับ กดทักลิงก์ด้านล่างได้เลย`) followed immediately by a standalone **`/แอดมิน`** bubble.
+     3. **Uncertain / untaught question:** Never guess — hold, capture chat screenshot, and wake COO to raise a `/run` Question Card to the CEO, then codify the answer into Skill + watcher rules.
 8. **Native LINE Quote-Reply (`ฟังก์ชัน Reply กล่องข้อความ`) & Pre-Post Community Check-In (CEO Ruling 2026-12-14):**
    - **When to Use LINE Quote-Reply (Right-click target bubble -> `Reply`):**
      1. **Replying to a User's Bubble:** Always use Quote-Reply when answering a specific member's question, `@G.` tag, profit screenshot, or chart setup so they immediately know `Mentor.G` is responding to them.
@@ -179,3 +181,4 @@ bash scripts/check-post-text.sh <bubbles_utf8.txt>
 ## Field notes
 
 - 2026-12-14 [MISSING] §1–§4 — extracted 7 measured `Mentor.Gob` / `Mentor.G` LINE OpenChat typing, spacing, particle, image-first, and anti-ban pacing rules from live `(🌙) MoonieX VIP` transcripts on Winbox, locked 4 golden bubble bursts on CEO approval (`Q-20261213-1800-4e28`), and folded CEO's 30-minute pre-news ForexFactory asset-impact rule (`อีก 30 นาทีมีข่าวนะครับ` + clean schedule crop + `ใครเทรดอะไร ระวังอันไหน` / `ใครที่เทรดทองคำ (XAUUSD) มีผลแน่นอน` + `เทรดอย่างระมัดระวังด้วยนะครับ`, zero `BUY/SELL` calls) · evidence: `Q-20261213-1800-4e28`, `Q-20261213-1728-184a`, `PASAKON/MoonieX-LineAutomation@762636e`, session `project_head-164a50c1` (`0a537a88`) · status: promoted
+- 2026-12-18 [MISSING] §3.7 — codified CEO mandate (`16:42 TH`) for instant `@Gob.` / `@G.` mention trigger (`Trigger ทันที`) powered strictly by `Google Gemini API` primary -> `OpenRouter` fallback with zero COO session polling, waking COO -> `/run` Card only on untaught/uncertain questions · evidence: CEO ruling `2026-12-18 16:42:29 TH` → Spec §3.7 · status: promoted
