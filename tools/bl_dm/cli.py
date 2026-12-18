@@ -76,9 +76,12 @@ from tools.bl_dm.ledger import (
     utc_now_iso,
 )
 from tools.bl_dm.lunar import (
+    STANDALONE_COPYABLE_BUBBLE_RE,
     clean_bubble_text,
     plan_lunar_followup,
     plan_lunar_turn,
+    plan_lunar_turn_or_agno,
+    validate_lunar_bubbles,
     validate_lunar_reply,
 )
 from tools.bl_dm.offense import (
@@ -1597,10 +1600,16 @@ def _handle_opened_defense_thread(
         }
 
     if engine == "lunar":
-        lunar_decision = plan_lunar_turn(
+        lunar_decision = plan_lunar_turn_or_agno(
             _dm_messages_for_lunar(state.messages),
+            customer_id=conv_id or handle,
+            display_name=state.display_name or handle,
             private_vars=private_vars,
         )
+        if lunar_decision.model_used:
+            base["model_used"] = lunar_decision.model_used
+        if lunar_decision.tool_calls:
+            base["tool_calls"] = list(lunar_decision.tool_calls)
         if lunar_decision.action == "skip":
             if effective_preview and ledger.get_conversation(
                 user_handle=handle,
@@ -1744,7 +1753,11 @@ def _handle_opened_defense_thread(
                 "incoming_text": incoming,
                 **esc_meta,
             }
-        violations = validate_lunar_reply(lunar_decision.reply_text)
+        violations = (
+            validate_lunar_bubbles(lunar_decision.bubbles)
+            if lunar_decision.bubbles
+            else validate_lunar_reply(lunar_decision.reply_text)
+        )
         if violations:
             v_reason = "lunar_validation_failed:" + ",".join(violations)
             ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
@@ -1762,9 +1775,17 @@ def _handle_opened_defense_thread(
                 "lunar_stage": lunar_decision.stage,
             }
         is_closing_stage = lunar_decision.stage.startswith(("stage3", "stage5"))
+        explicit_parts: list[str] | None = None
+        if lunar_decision.bubbles:
+            explicit_parts = [p for b in lunar_decision.bubbles for p in split_message(b)]
+        else:
+            raw_lines = [ln.strip() for ln in lunar_decision.reply_text.splitlines() if ln.strip()]
+            if len(raw_lines) >= 2 and STANDALONE_COPYABLE_BUBBLE_RE.fullmatch(raw_lines[-1]):
+                explicit_parts = [p for b in raw_lines for p in split_message(b)]
         choice = {
             "intent": lunar_decision.intent or "rebate",
             "text": lunar_decision.reply_text,
+            "parts": explicit_parts,
             "kind": lunar_decision.stage,
             "broker": lunar_decision.broker,
             "is_closing": is_closing_stage,
@@ -1794,7 +1815,7 @@ def _handle_opened_defense_thread(
             return {**base, "action": "needs_human", "reason": reason, "incoming_text": incoming}
 
         choice = choose_reply(incoming, config, private_vars)
-    parts = split_message(choice["text"])
+    parts = list(choice.get("parts") or []) if choice.get("parts") else split_message(choice["text"])
     if not parts:
         ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
         ledger.mark_needs_human(handle, "no_reply_text")
@@ -2438,8 +2459,17 @@ def _row_report_from_thread(
     elif engine == "lunar":
         turn = state.newest_peer_turn or _last_peer_turn(state.messages)
         last_peer_text = "\n".join(m.text.strip() for m in turn if m.text and m.text.strip()).strip()
-        decision = plan_lunar_turn(state.messages, private_vars=private_vars)
-        parts = split_message(decision.reply_text) if decision.reply_text else []
+        decision = plan_lunar_turn_or_agno(
+            state.messages,
+            customer_id=state.conv_id or state.handle,
+            display_name=state.display_name or state.handle,
+            private_vars=private_vars,
+        )
+        parts = (
+            [p for b in decision.bubbles for p in split_message(b)]
+            if decision.bubbles
+            else (split_message(decision.reply_text) if decision.reply_text else [])
+        )
         classified = {
             "engine": "lunar",
             "stage": decision.stage,
@@ -2451,6 +2481,8 @@ def _row_report_from_thread(
             "draft_reply": decision.reply_text,
             "reply_text": decision.reply_text,
             "reply_parts": parts,
+            "model_used": decision.model_used,
+            "tool_calls": list(decision.tool_calls),
         }
     else:
         turn = state.newest_peer_turn or _last_peer_turn(state.messages)
@@ -2856,7 +2888,17 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_ERROR
         private_vars = load_private_vars(args.state_dir)
         if getattr(args, "engine", "template") == "lunar":
-            dec = plan_lunar_turn([{"direction": "in", "text": args.text}], private_vars=private_vars)
+            dec = plan_lunar_turn_or_agno(
+                [{"direction": "in", "text": args.text}],
+                customer_id="cli_defense_test",
+                display_name="Trader",
+                private_vars=private_vars,
+            )
+            parts = (
+                [p for b in dec.bubbles for p in split_message(b)]
+                if dec.bubbles
+                else (split_message(dec.reply_text) if dec.reply_text else [])
+            )
             _print({
                 "text": args.text,
                 "engine": "lunar",
@@ -2866,7 +2908,9 @@ def main(argv: list[str] | None = None) -> int:
                 "broker": dec.broker,
                 "intent": dec.intent,
                 "reply_text": dec.reply_text,
-                "reply_parts": split_message(dec.reply_text) if dec.reply_text else [],
+                "reply_parts": parts,
+                "model_used": dec.model_used,
+                "tool_calls": list(dec.tool_calls),
             })
             return EXIT_OK
         hits = rank_intents(args.text, config)

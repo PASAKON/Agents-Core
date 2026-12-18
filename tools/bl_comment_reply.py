@@ -1051,8 +1051,8 @@ GOB_G_COMMENT_SYSTEM_PROMPT = (
     "2) ใช้เว้นวรรคแทนเครื่องหมายวรรคตอน ห้ามใช้จุดท้ายประโยค ห้ามใช้ลูกน้ำ ห้ามใช้วงเล็บอธิบายคำ ห้ามใช้ขีดยาวและเครื่องหมายพิเศษ\n"
     "3) มีคำสุภาพ ครับ หรือ นะครับ อย่างเป็นธรรมชาติอย่างน้อย 1 จุด ห้ามใช้ ค่ะ คะ กู มึง ห้ามเถียง ห้ามประชด "
     "ถ้าเชื่อมประโยคด้วยคำว่า แต่ ให้เว้นวรรคหลังคำว่า 'แต่ ' 1 เคาะ\n"
-    "4) ใช้คำพูดภาษาเทรดเดอร์จริง เช่น ออกไม้ พอร์ต ทับมือ ไซด์เวย์ ลาก ย่อ Lot SL ต้นทุนรวม ระยะกราฟ มองตลาดสองด้านด้วยคำว่า อาจจะ "
-    "ห้ามใบ้สัญญาณ Buy หรือ Sell และห้ามตัดสินว่าแผนเทรดของใครผิดหรือถูก ให้เคารพมุมมองคนเทรดเสมอ\n"
+    "4) ใช้คำพูดภาษาเทรดเดอร์ทอง/ฟอเร็กซ์จริงที่เป็นธรรมชาติ เช่น จังหวะลาก ไม้หนัก โซนสภาพคล่อง วาง MM ทับมือรอ คัดไม้ ไซด์เวย์ วาง SL คุมพอร์ต มองตลาดสองด้านด้วยคำว่า อาจจะ "
+    "ห้ามใช้คำประดิษฐ์แอดมิน AI เช่นคำว่า 'ระยะกราฟ' 'คุมระยะกราฟ' 'ต้นทุนรวม' หรือ 'ต้นทุนต่อไม้' เด็ดขาด และห้ามใบ้สัญญาณ Buy หรือ Sell ห้ามตัดสินว่าแผนเทรดของใครผิดหรือถูก ให้เคารพมุมมองคนเทรดเสมอ\n"
     "5) กฎการใช้ 555 / 55 และ Emoji (สำคัญมาก): คอมเมนต์ส่วนใหญ่ประมาณ 70-80% ไม่ต้องใส่ 555 และไม่ต้องใส่ Emoji เลย "
     "อนุญาตให้ใส่ 555 หรือ 55 ได้เบาๆ เฉพาะคอมเมนต์ที่คนดูเล่นมุก แซวขำขัน หรือตลกจริงๆ เท่านั้น ห้ามใส่ในคำถามความรู้หรือเรื่องซีเรียส "
     "และใช้อีโมจิได้สูงสุดไม่เกิน 1 ตัวเฉพาะจังหวะที่จำเป็นจริงๆ เช่น เชียร์หรือชม (🔥 👍 👏) หรือขำมุก (😂) ห้ามใช้อีโมจิบอทประกาศ (🚨 ✅ 👉 💰 🙏) เด็ดขาด "
@@ -1060,7 +1060,7 @@ GOB_G_COMMENT_SYSTEM_PROMPT = (
     "6) กฎเหล็ก Compliance คอมเมนต์สาธารณะ TikTok (ต้องผ่านตัวกรอง 100%): ห้ามมีลิงก์ URL ห้ามเอ่ยชื่อโบรกเกอร์ใดๆ (เช่น XM Exness FBS) "
     "ห้ามพิมพ์ตัวเลขเงินหรือเปอร์เซ็นต์ และห้ามมีคำต้องห้ามต่อไปนี้เด็ดขาด: โอน เงิน ยอด บาท ดอลลาร์ USD THB รีเบต รีเบท rebate "
     "คืนสเปรด สเปรด กำไร ผลตอบแทน โบนัส ส่วนลด คอมมิชชั่น commission ฝาก ถอน การันตี รับประกัน แน่นอน ชัวร์ ได้แน่ "
-    "(หากต้องอธิบายเรื่องขนาด Lot หรือค่าธรรมเนียมการเปิดไม้ ให้ใช้คำว่า ต้นทุนรวม ต้นทุนต่อไม้ สัดส่วนตามขนาด Lot หรือระยะกราฟ แทนคำต้องห้าม)\n"
+    "(ให้คุยเรื่องจังหวะตลาด การวาง MM การคัดไม้ หรือการทับมือรอโซน แทนการใช้คำต้องห้าม และห้ามประดิษฐ์คำว่า ระยะกราฟ หรือ ต้นทุนรวม)\n"
     "7) ถ้า kind=keyword (กรณีคนพิมพ์คีย์เวิร์ดปนคำถามหรือข้อสงสัย): ถ้าเขาสนใจจริงให้ชวนทัก inbox สั้นๆ (ต้องมีคำว่า inbox และ ครับ) "
     "แต่ถ้าเป็นการด่า เกรียน สแปม การเมือง ข้อกล่าวหารุนแรง หรือข้อความที่ไม่มีเนื้อหาให้ตอบอย่างมีความหมาย ให้ตั้ง action เป็น skip หรือ unsure\n"
     "8) ห้ามเขียนข้อความซ้ำหรือคล้ายกับรายการ avoid และหากมี fix_these_problems ให้แก้จุดที่ถูกแจ้งเตือนทันที\n"
@@ -1190,15 +1190,124 @@ class GeminiWriter:
         return Written(reply_txt, action, str(data.get("analysis", ""))[:200], self.name, cost)
 
 
+DEFAULT_LUNAR_AGNO_URL = "http://127.0.0.1:18791"
+
+
+def _http_post_lunar_agno_json(url: str, headers: dict[str, str], body: dict, timeout: float = 55.0) -> dict:
+    req = urllib.request.Request(url, json.dumps(body, ensure_ascii=False).encode("utf-8"), headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"lunar_agno http {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"lunar_agno unreachable: {type(exc).__name__}") from None
+
+
+class LunarAgnoCommentWriter:
+    """Primary LuNar Agno (`http://127.0.0.1:18791/v1/chat/turn`, `channel='bl_tiktok_comment'`) writer.
+
+    Executes through Agno Team (`LuNar` + `PolicyGuard` tool-call trace in `lunar_agno.db`) and falls back
+    cleanly to `fallback_writer` (`GeminiWriter` / `ModelWriter`) only if `127.0.0.1:18791` is unreachable.
+    """
+
+    def __init__(
+        self,
+        agno_url: str = DEFAULT_LUNAR_AGNO_URL,
+        *,
+        fallback_writer: Any | None = None,
+        max_usd: float = DEFAULT_MAX_USD,
+        transport: Callable[[str, dict, dict], dict] | None = None,
+    ):
+        self.agno_url = agno_url.rstrip("/")
+        self.fallback_writer = fallback_writer
+        self.name = "lunar-agno:bl_tiktok_comment"
+        self.max_usd = float(max_usd)
+        self.spent = 0.0
+        self.calls = 0
+        self.failures = 0
+        self.last_tool_calls: list[dict[str, Any]] = []
+        self._transport = transport or _http_post_lunar_agno_json
+
+    def write(
+        self,
+        kind: str,
+        c: Comment,
+        *,
+        intent: str = "",
+        clip_title: str = "",
+        avoid: list[str] | None = None,
+        feedback: str = "",
+        **kw: Any,
+    ) -> Written:
+        if self.spent + 0.0005 > self.max_usd:
+            raise BudgetExhausted(f"lunar_agno budget ${self.max_usd:.4f} reached")
+        payload = {
+            "channel": "bl_tiktok_comment",
+            "customer_id": str(getattr(c, "comment_id", "") or c.author or "commenter")[:120],
+            "display_name": str(getattr(c, "author_name", "") or c.author or "Trader")[:120],
+            "message": (c.text or "").strip()[:400] or "-",
+            "deliver_via_winbox": False,
+            "dry_run_escalation": True,
+            "metadata": {
+                "kind": kind,
+                "intent": intent,
+                "clip_title": (clip_title or c.item_desc or "")[:240],
+                "avoid": (avoid or [])[-10:],
+                "needs_inbox": kind == "keyword",
+                "feedback": feedback,
+            },
+        }
+        try:
+            resp = self._transport(
+                f"{self.agno_url}/v1/chat/turn",
+                {"Content-Type": "application/json", "Accept": "application/json"},
+                payload,
+            )
+        except RuntimeError:
+            self.failures += 1
+            if self.fallback_writer is not None:
+                return self.fallback_writer.write(
+                    kind,
+                    c,
+                    intent=intent,
+                    clip_title=clip_title,
+                    avoid=avoid,
+                    feedback=feedback,
+                    **kw,
+                )
+            raise
+
+        self.failures = 0
+        self.calls += 1
+        cost = 0.0005
+        self.spent += cost
+        tcalls = resp.get("tool_calls") if isinstance(resp.get("tool_calls"), list) else []
+        self.last_tool_calls = list(tcalls)
+        tool_names = [str(tc.get("tool_name") or "") for tc in tcalls if isinstance(tc, dict) and tc.get("tool_name")]
+        tool_tag = f" [tools:{','.join(tool_names)}]" if tool_names else ""
+        model_used = str(resp.get("model_used") or "gemini-3-flash-preview")
+        writer_label = f"lunar-agno:{model_used}"
+        raw_action = str(resp.get("action") or "escalate").lower()
+        reason = (str(resp.get("reason") or "")[:160] + tool_tag)[:220]
+        bubbles = [str(b).strip() for b in (resp.get("bubbles") or []) if str(b).strip()]
+
+        if raw_action == "reply" and bubbles:
+            return Written(sanitize_gob_g_reply(bubbles[0]), "reply", reason, writer_label, cost)
+        if raw_action == "skip":
+            return Written("", "skip", reason, writer_label, cost)
+        return Written("", "unsure", reason or "lunar_agno_escalated", writer_label, cost)
+
+
 class HybridGobGWriter:
-    """CEO 2026-12-17 two-tier writer:
+    """CEO 2026-12-17 / 2026-12-19 two-tier writer:
     - Clean keyword comments -> TemplateWriter (varied inbox invites, 0 tokens).
-    - Non-keyword ('general') and argumentative comments -> GeminiWriter (Google AI Credit, Gob & G Voice),
+    - Non-keyword ('general') and argumentative comments -> LunarAgnoCommentWriter (or GeminiWriter fallback),
       with NO fallback to canned 'ขอบคุณที่ตามดูกันมาตลอดครับ' templates."""
 
     no_general_template_fallback = True
 
-    def __init__(self, keyword_writer: TemplateWriter, gemini_writer: GeminiWriter):
+    def __init__(self, keyword_writer: TemplateWriter, gemini_writer: Any):
         self.keyword_writer = keyword_writer
         self.gemini_writer = gemini_writer
         self.name = f"hybrid({keyword_writer.name}+{gemini_writer.name})"
@@ -2832,7 +2941,10 @@ class StudioDriver:
             raise ValueError(f"reply_surface must be one of {REPLY_SURFACES}, not {reply_surface!r}")
         self._pw = None
         if page is None:
+            from lib.care.browser_sender import close_chrome_browser_ui_targets
             from playwright.sync_api import sync_playwright
+
+            close_chrome_browser_ui_targets(cdp_url)
             self._pw = sync_playwright().start()
             self._browser = self._pw.chromium.connect_over_cdp(cdp_url)
             ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
@@ -4283,6 +4395,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-dm-probe", action="store_true", help="dry-run: skip visiting user profiles to probe DM state")
     p.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD, help="spend cap for the writer model")
     p.add_argument("--model", default=MODEL)
+    p.add_argument(
+        "--lunar-agno-url",
+        default="",
+        help="LuNar Agno endpoint (defaults to LUNAR_AGNO_URL or http://127.0.0.1:18791 in live CLI runs)",
+    )
     p.add_argument("--account", default=ACCOUNT)
     p.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     p.add_argument("--approved-intents", default="", help="live only: intents the CEO approved (comma list)")
@@ -4405,12 +4522,30 @@ def main(argv: list[str] | None = None) -> int:
             gkey = load_gemini_api_key()
             okey = load_api_key()
         force_openrouter = "/" in str(args.model or "") and args.model != MODEL
+        agno_url = (
+            getattr(args, "lunar_agno_url", "")
+            or os.environ.get("LUNAR_AGNO_URL", "")
+            or ("" if (os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("LUNAR_AGNO_DISABLED") == "1") else DEFAULT_LUNAR_AGNO_URL)
+        ).strip()
+        fallback_model_writer: Any = None
         if gkey and not force_openrouter:
             gmodel = args.model if (args.model and args.model != MODEL) else GEMINI_MODEL
-            writer = HybridGobGWriter(TemplateWriter(), GeminiWriter(gkey, max_usd=args.max_usd, model=gmodel))
+            fallback_model_writer = GeminiWriter(gkey, max_usd=args.max_usd, model=gmodel)
+        elif okey:
+            fallback_model_writer = ModelWriter(okey, max_usd=args.max_usd, model=args.model)
+
+        if agno_url and not force_openrouter:
+            writer = HybridGobGWriter(
+                TemplateWriter(),
+                LunarAgnoCommentWriter(agno_url, fallback_writer=fallback_model_writer, max_usd=args.max_usd),
+            )
+            writer_name = f"keyword:template + general:lunar-agno({agno_url}, fallback={'ready' if fallback_model_writer else 'none'})"
+        elif gkey and not force_openrouter:
+            gmodel = args.model if (args.model and args.model != MODEL) else GEMINI_MODEL
+            writer = HybridGobGWriter(TemplateWriter(), fallback_model_writer)
             writer_name = f"keyword:template + general:gemini/{gmodel} (Google AI Credit · Gob&G Voice, cap ${args.max_usd})"
         elif okey:
-            writer = ModelWriter(okey, max_usd=args.max_usd, model=args.model)
+            writer = fallback_model_writer
             writer_name = f"{args.model} (cap ${args.max_usd})"
         else:
             print("no GEMINI_API_KEY or OPENROUTER_API_KEY in env or Infisical; using templates", file=sys.stderr)
