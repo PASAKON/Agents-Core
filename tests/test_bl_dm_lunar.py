@@ -101,10 +101,10 @@ def test_exness_stage2_then_migrate_then_mt5_verify_full_5_turn_journey() -> Non
     t3 = t2 + [{"side": "self", "text": d2.reply_text}, {"side": "peer", "text": "สะดวกย้ายพาร์ทเนอร์ครับ"}]
     d3 = plan_lunar_turn(t3, private_vars=SYNTH_PRIVATE_VARS)
     assert d3.stage == "stage3a_exness_migrate_steps"
-    assert "โปรไฟล์ช่อง" in d3.reply_text
-    assert "999888777666" in d3.reply_text
+    assert "เปลี่ยน Partner" in d3.reply_text
+    assert d3.reply_text.splitlines()[-1] == "999888777666"
     assert "https://" not in d3.reply_text
-    assert len(d3.reply_text.splitlines()) == 3
+    assert len(d3.reply_text.splitlines()) == 4
     _assert_clean_lunar_reply(d3.reply_text)
 
     t4 = t3 + [
@@ -399,8 +399,8 @@ def test_exness_partner_link_and_bio_link_zero_url_in_dm_mode() -> None:
     d_direct = plan_lunar_turn(mig_hist, private_vars=pvars_partner_link)
     assert d_direct.stage == "stage3a_exness_migrate_steps"
     assert "https://" not in d_direct.reply_text
-    assert "โปรไฟล์ช่อง" in d_direct.reply_text
-    assert "999888777666" in d_direct.reply_text
+    assert "เปลี่ยน Partner" in d_direct.reply_text
+    assert d_direct.reply_text.splitlines()[-1] == "999888777666"
     _assert_clean_lunar_reply(d_direct.reply_text)
 
     # Bio-link mode: ZERO https:// URLs inside TikTok DM!
@@ -411,7 +411,8 @@ def test_exness_partner_link_and_bio_link_zero_url_in_dm_mode() -> None:
     }
     d_bio_mig = plan_lunar_turn(mig_hist, private_vars=pvars_bio)
     assert "https://" not in d_bio_mig.reply_text
-    assert "โปรไฟล์ช่อง" in d_bio_mig.reply_text
+    assert "เปลี่ยน Partner" in d_bio_mig.reply_text
+    assert d_bio_mig.reply_text.splitlines()[-1] == "999888777666"
     _assert_clean_lunar_reply(d_bio_mig.reply_text)
 
     d_bio_xm_new = plan_lunar_turn(
@@ -1035,11 +1036,11 @@ def test_partner_change_impact_kb_and_three_bubble_exness_steps_and_untaught_esc
     assert dec_mig.stage == "stage3a_exness_migrate_steps"
     assert dec_mig.facts["exness_route_preference"] == "migrate"
     mig_bubbles = dec_mig.reply_text.splitlines()
-    assert len(mig_bubbles) == 3
+    assert len(mig_bubbles) == 4
     assert mig_bubbles[0].startswith("ได้เลยครับ ยินดีครับ")
     assert mig_bubbles[1].startswith("1. ")
     assert mig_bubbles[2].startswith("2. ")
-    assert "1076642734510546315" in mig_bubbles[2]
+    assert mig_bubbles[3] == "1076642734510546315"
     _assert_clean_lunar_reply(dec_mig.reply_text)
 
     # 3. Plain affirmative 'ย้ายพาร์ทเนอครับ' (without ร์, no question clause) -> migrate steps
@@ -1642,6 +1643,82 @@ def test_kb_past_trades_before_partner_and_non_collision() -> None:
         private_vars=pvars,
     )
     assert dec_open_orders.stage == "kb_open_orders_reassurance"
+
+
+def test_exness_howto_change_partner_question_switches_route_from_new_account_to_4_bubble_migrate() -> None:
+    """COO @namjatakolo case (2026-12-18 23:12 TH):
+    When an Exness trader (even after picking `new_account` earlier!) asks HOW / what steps to change
+    or migrate Partner (e.g. 'ถ้าเปลี่ยนพาร์ทเนอร์จะมีขั้นตอนยังไงบ้างครับ', 'ย้ายพาร์ทเนอร์ทำไงครับ'),
+    LuNar switches `exness_route_preference` to `'migrate'` (`change_partner`) and sends the 4-bubble
+    Exness Partner Migration steps + standalone `1076642734510546315` automatically without escalating.
+    Impact questions ('มีผลอะไรไหม') and comparison questions ('ต่างกันยังไง') must NOT trigger step dumps."""
+    pvars = {
+        "xm_rebate_code": "898DY",
+        "exness_partner_id": "1076642734510546315",
+        "line_oa_basic_id": "@484hmkqs",
+        "link_delivery_mode": "bio_link",
+    }
+    previously_new_account_hist = [
+        {"side": "peer", "text": "เทรดexnessไม่เคยได้รับรีเบทครับ"},
+        {
+            "side": "self",
+            "text": "ของ Exness ทำรับรีเบตได้ 2 แบบครับ สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ",
+        },
+        {"side": "peer", "text": "เปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"},
+        {
+            "side": "self",
+            "text": (
+                "ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ\n"
+                "1. กดลิงก์หน้าโปรไฟล์ช่อง เลือก Exness แล้วใช้อีเมลใหม่สมัครได้เลย (ใช้ชื่อ เบอร์ และบัตรเดิมได้ พอร์ตเก่าไม่ต้องปิด)\n"
+                "2. เปิดพอร์ตจริง MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กสิทธิ์ได้เลย"
+            ),
+        },
+    ]
+
+    for howto_q in (
+        "ถ้าเปลี่ยนพาร์ทเนอร์จะมีขั้นตอนยังไงบ้างครับ",
+        "ย้ายพาร์ทเนอร์ทำไงครับ",
+        "เปลี่ยนพาร์ทเนอร์ทำยังไงครับ",
+        "ขอวิธีย้าย partner หน่อยครับ",
+        "ย้ายพาร์ทเนอมีขั้นตอนยังไงครับ",
+        "เปลี่ยน IB ต้องทำยังไงบ้างครับ",
+    ):
+        dec = plan_lunar_turn(previously_new_account_hist + [{"side": "peer", "text": howto_q}], private_vars=pvars)
+        assert dec.action == "reply", howto_q
+        assert dec.stage == "stage3a_exness_migrate_steps", howto_q
+        assert dec.broker == "exness", howto_q
+        assert dec.facts["exness_route_preference"] == "migrate", howto_q
+        bubbles = dec.reply_text.splitlines()
+        assert bubbles == [
+            "ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ",
+            "1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
+            "2. ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง พออนุมัติใน 1 ถึง 3 วัน กดเปิดพอร์ต MT5 เพิ่มแล้วส่งเลขมาให้ผมเช็กครับ",
+            "1076642734510546315",
+        ], howto_q
+        _assert_clean_lunar_reply(dec.reply_text)
+
+    # Non-collision 1: impact question even after `new_account` -> kb_partner_change_impact (NOT step dump!)
+    dec_impact = plan_lunar_turn(
+        previously_new_account_hist + [{"side": "peer", "text": "ถ้าเปลี่ยนพาร์ทเนอร์จะมีผลอะไรไหมครับ"}],
+        private_vars=pvars,
+    )
+    assert dec_impact.stage == "kb_partner_change_impact"
+
+    # Non-collision 2: 'ต่างกันยังไง' routes to taught `kb_partner_change_impact` (never dumps 4-bubble steps)
+    dec_cmp = plan_lunar_turn(
+        previously_new_account_hist + [{"side": "peer", "text": "ย้ายพาร์ทเนอร์กับเปิดใหม่ต่างกันยังไงครับ"}],
+        private_vars=pvars,
+    )
+    assert dec_cmp.stage == "kb_partner_change_impact"
+
+    # Non-collision 3: untaught question mentioning partner change -> escalates cleanly instead of dumping steps
+    dec_untaught = plan_lunar_turn(
+        previously_new_account_hist + [{"side": "peer", "text": "ถ้าเปลี่ยนพาร์ทเนอร์ใช้เวลาอนุมัติวันเสาร์อาทิตย์ไหมครับ"}],
+        private_vars=pvars,
+    )
+    assert dec_untaught.action == "needs_human"
+    assert dec_untaught.stage == "escalate_coo_unknown_question"
+
 
 
 
