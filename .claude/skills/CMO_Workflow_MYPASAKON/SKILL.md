@@ -1,7 +1,7 @@
 ---
 name: CMO_Workflow_MYPASAKON
 kind: workflow
-description: 'WORKFLOW — End-to-end MYPASAKON (@mypasakon) TikTok episode loop: script & client handoff -> raw CEO voice (.mp4/.mov) Dead-Air & retake trim -> Gate 1 /run audio approval -> selective presenter shots -> optional approved Lipsync and studio restyle -> Viral x BL V7.8 Smart-Zoom cut -> Gate 2 /run video approval -> Drive & MoonieX Poster publish. Trigger on /CMO_Workflow_MYPASAKON, "ทำคลิป MYPASAKON", "ตัดคลิป MYPASAKON", "ตัด Death Air MYPASAKON", "MYPASAKON workflow", "ทำ EP MYPASAKON". Not for BLACK LIQUIDITY (CMO_Workflow_BlackLiquidity) or ILAG short films (CMO_Workflow_ShortFilm).'
+description: 'WORKFLOW — End-to-end MYPASAKON (@mypasakon) TikTok episode loop with Dual-Voice routing (CEO real voice for client/sponsored work; ElevenLabs eleven_v4_turbo cloned voice or real voice per CEO call for general/scheduled organic work) -> Gate 1 /run audio approval -> selective presenter shots -> optional approved Lipsync and studio restyle -> Viral x BL V7.8 Smart-Zoom cut -> Gate 2 /run video approval -> Drive & MoonieX Poster publish. Trigger on /CMO_Workflow_MYPASAKON, "ทำคลิป MYPASAKON", "ตัดคลิป MYPASAKON", "ตัด Death Air MYPASAKON", "MYPASAKON workflow", "ทำ EP MYPASAKON". Not for BLACK LIQUIDITY (CMO_Workflow_BlackLiquidity) or ILAG short films (CMO_Workflow_ShortFilm).'
 owner: CMO
 audience: [cmo, cto, project_head, video_editor, developer]
 created_by: agent
@@ -9,14 +9,15 @@ author: {role: project_head, date: "2026-11-25"}
 improved_by:
   - {role: project_head, date: "2026-11-26", note: "Added mandatory Step 8 (omni12_restyle: Google Flow Omni 1.2 Flash 1080p winter knit sweater + sharp studio upgrade + sync-omni FFT lock) and centered 304x304 Circular PiP per Q-20261126-1038-beb0"}
   - {role: project_head, date: "2026-12-14", note: "Added mandatory Step 13 Edit Kit/ archive + 3-host immediate disk cleanup upon TikTok Draft / client review delivery via tools/episode_kit.py (CEO Q-20261213-1754-0163)"}
+  - {role: cmo, date: "2026-12-19", note: "Added Dual-Voice Track routing (CEO Q-20261218-2126-f1e1): Track 1 Real CEO Voice mandatory for client/sponsored episodes; Track 2 ElevenLabs eleven_v4_turbo (0.5x) Instant Voice Clone ('Golf Pasakon - MYPASAKON (Rawcut 48kHz)' via Agents-Core/prod ELEVENLABS_API_KEY_RW) approved for general/scheduled organic episodes per CEO direction, plus 4-hashtag TikTok cap"}
 aka: [mypasakon-workflow]
 ---
 
 # MYPASAKON episode — end to end (`@mypasakon`)
 
-One run turns the CEO's real recorded voice (`.mp4`/`.mov`/`.m4a` dropped into `Audio/` on Drive) plus the episode `Script` & client brief into a finished `1080×1920 @ 30fps` TikTok episode in **MYPASAKON Warm Brown/Gold (EP3/EP4 reference)**, modeled on `CMO_Workflow_BlackLiquidity`'s full-loop discipline with **two mandatory CEO checkpoints on `terminal.mooniex.com/run`** (`Q-20261125-1010-e3b0`) and **full-content length** (`Q-20261125-1010-88f9`, typically `2:30–4:00` covering the complete tutorial/brief, never truncated to 60s unless requested).
+One run turns either **Track 1 — the CEO's real recorded voice** (`.mp4`/`.mov`/`.m4a` dropped into `Audio/` on Drive, **mandatory for all client/sponsored campaigns**) OR **Track 2 — the CEO's approved ElevenLabs AI Cloned Voice** (`eleven_v4_turbo`, `0.5x` credit multiplier, cloned voice `"Golf Pasakon - MYPASAKON (Rawcut 48kHz)"` via Infisical `Agents-Core/prod` `ELEVENLABS_API_KEY_RW`, **approved for general/scheduled organic episodes when designated by the CEO**, `Q-20261218-2126-f1e1`) plus the episode `Script` into a finished `1080×1920 @ 30fps` TikTok episode in **MYPASAKON Warm Brown/Gold (EP3/EP4 reference)**, modeled on `CMO_Workflow_BlackLiquidity`'s full-loop discipline with **two mandatory CEO checkpoints on `terminal.mooniex.com/run`** (`Q-20261125-1010-e3b0`) and **full-content length** (`Q-20261125-1010-88f9`, typically `2:30–4:00` covering the complete tutorial/brief, never truncated to 60s unless requested).
 
-Order, tools, dependencies, cost ceiling, verify checks and node ids live in `flow.yaml` beside this file; visual tokens live in `CMO_Standard_MYPASAKON_BrownGold`; client script handoff rules live in `CMO_Procedure_ClientScript_Handoff`; 5-hashtag rules live in `CMO_Rules_TikTok_Hashtags`; official `@mypasakon` XM & Exness affiliate links and `CodeXM` (`QPHQ7`) live in `CXO_Knowledge_ChannelPartnerLinks`.
+Order, tools, dependencies, cost ceiling, verify checks and node ids live in `flow.yaml` beside this file; visual tokens live in `CMO_Standard_MYPASAKON_BrownGold`; client script handoff rules live in `CMO_Procedure_ClientScript_Handoff`; 4-hashtag TikTok AI cap rules live in `CMO_Rules_TikTok_Hashtags` (Slot #1 `#MYPASAKON`, Slots #2–#4 search keywords, Slot #5 reserved for CEO).
 
 ## How an agent joins a run
 
@@ -26,7 +27,10 @@ Order, tools, dependencies, cost ceiling, verify checks and node ids live in `fl
 
 ## Rules that hold on every step
 
-1. **HARD — Gate 1 before Lipsync (`ALL_Rules_Approvals`, `Q-20261125-1010-e3b0`).** Never fire paid Lipsync API calls until the CEO taps `ใช้ได้` on the trimmed master `.mp3` in `gate1_audio`. Lock the narration first. Plan only the presenter moments that carry a beat, then obtain the exact spend approval before calling the provider. **Why hard:** any trim change after Lipsync invalidates every paid avatar clip and wastes real provider credits (`ALL_Rules_Approvals`).
+1. **HARD — Dual-Voice Track Rule (`Q-20261218-2126-f1e1`, 2026-12-19):**
+   - **Sponsored / Client Work (`งานลูกค้า`):** Always uses **Track 1 (CEO's real recorded voice)**. Never substitute AI cloned voice on a client/broker campaign unless the CEO explicitly overrides it.
+   - **General / Scheduled Organic Work (`งานทั่วไป ที่ต้องโพสต์ตามเวลา`):** May use **Track 2 (ElevenLabs `eleven_v4_turbo` AI Cloned Voice `"Golf Pasakon - MYPASAKON (Rawcut 48kHz)"`, `Agents-Core/prod` `ELEVENLABS_API_KEY_RW`)** or Track 1 (Real Voice) as the CEO specifies per task. Never log or expose `ELEVENLABS_API_KEY_RW` (`ALL_Rules_Secrets`).
+2. **HARD — Gate 1 before Lipsync (`ALL_Rules_Approvals`, `Q-20261125-1010-e3b0`).** Never fire paid Lipsync API calls until the CEO taps `ใช้ได้` on the trimmed/synthesized master `.mp3` in `gate1_audio` (applies to BOTH Track 1 real voice and Track 2 AI cloned voice). Lock the narration first. Plan only the presenter moments that carry a beat, then obtain the exact spend approval before calling the provider.
 2. **Spoken-meaning fidelity over verbatim reading.** The CEO speaks naturally and does not read the `Script` word-for-word. During `audio_trim`, keep natural conversational phrasing (`นะครับ`, `เนี่ย`, spontaneous examples) while pruning:
    - **Dead Air** (`> 0.25s` pauses tightened to natural `0.06–0.16s` breaths),
    - **False starts & tongue-slips** (`"ใน และ..."`, `"เขาเรา..."`, `"อาจจะมี เอ่อ..."`),
@@ -53,13 +57,17 @@ Gate: shared Script Doc and Drive subfolders exist, and client brief compliance 
 Do: wait for CEO approval (and client/broker sign-off on sponsored campaigns). Any client revision note goes back through `CMO_Procedure_ClientScript_Handoff` (update Google Doc in place + resend all pure blocks to Telegram and chat).
 Gate: approved script version recorded in `STATUS.md`.
 
-### Step 3 · Raw voice upload [node: raw_voice]
-Do: the CEO records voice (often as an audio-only `.mp4`/`.mov` + optional pickup `.m4a` + screen recording `.mov`) into the episode's `Audio/` folder on Drive. Download into local scratch (`ilag_sync.py download`).
-Gate: raw voice file (and any screen capture) verified locally via `ffprobe`.
+### Step 3 · Voice source: Raw CEO upload (Track 1) or ElevenLabs `eleven_v4_turbo` synthesis (Track 2) [node: raw_voice]
+Do:
+- **Track 1 (Client/Sponsored — or Organic when CEO records real voice):** the CEO drops raw voice (`.mp4`/`.mov` + optional pickup `.m4a` + screen recording `.mov`) into the episode's `Audio/` folder on Drive. Download into local scratch (`ilag_sync.py download`).
+- **Track 2 (Organic/General when designated for AI Voice, `Q-20261218-2126-f1e1`):** synthesize the approved spoken `PASAKON Voice` script in natural paragraph chunks using ElevenLabs **`eleven_v4_turbo`** (`0.5x` credit rate) on cloned voice **`"Golf Pasakon - MYPASAKON (Rawcut 48kHz)"`** (resolved via `GET /v1/voices`) under `tools/infisical_setup.py run Agents-Core prod --as contabo` (`ELEVENLABS_API_KEY_RW`).
+Gate: raw voice file or synthesized AI narration chunks verified locally via `ffprobe`.
 
 ### Step 4 · Narration edit and master [node: audio_trim]
-Do: follow [CMO_Procedure_MYPASAKON_AudioTrim](../CMO_Procedure_MYPASAKON_AudioTrim/SKILL.md) to match the raw take, select complete phrases, tighten the finished speech edit, re-transcribe, and master the approved source voice.
-Gate: versioned clean narration, source-to-output EDL, joined transcript and audio QC report ready for Gate 1.
+Do:
+- **Track 1 (Real Voice):** follow [CMO_Procedure_MYPASAKON_AudioTrim](../CMO_Procedure_MYPASAKON_AudioTrim/SKILL.md) to match the raw take, select complete phrases, tighten the finished speech edit, re-transcribe, and master to `-14 LUFS`.
+- **Track 2 (AI Voice):** tighten inter-paragraph pauses (`0.08–0.18s` natural breaths, zero `>0.4s` dead air), normalize to `-14 LUFS`, verify Thai + English trading term pronunciation by ear (`read_file` on the rendered `.mp3`), and extract word/phrase timestamps (`whisper-segments.json` / `cues-approved.json`).
+Gate: versioned clean narration, EDL/cues, transcript and audio QC report ready for Gate 1.
 
 ### Step 5 · Gate 1 audio approval [node: gate1_audio]
 Do: send `MYPASAKON_<EP>_Trimmed_Clean.mp3` to `/run` as a single-media Question Card (`tools/ask_run.py ask --project "MYPASAKON" --lane "cmo" --media <trimmed.mp3> --caption "..."`, single media item without `--pick` so `/run` renders `ใช้ได้ / แก้ / ไม่เอา`). Print Card ID + URL and stop turn.
