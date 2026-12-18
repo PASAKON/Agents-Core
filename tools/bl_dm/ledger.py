@@ -201,6 +201,26 @@ class DMLedger:
             CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_offense_first_unique
                 ON messages(user_handle, intent)
                 WHERE mode = 'offense' AND first_message = 1 AND status != 'dry_run';
+
+            CREATE TABLE IF NOT EXISTS escalations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conv_key TEXT NOT NULL,
+                user_handle TEXT NOT NULL,
+                external_id TEXT,
+                inbound_key TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                mode TEXT NOT NULL CHECK(mode IN ('live', 'dry_run')),
+                coo_recipient TEXT,
+                screenshot_path TEXT,
+                delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0, 1)),
+                delivery_detail TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(conv_key, inbound_key, mode)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_escalations_lookup
+                ON escalations(inbound_key, mode);
             """
         )
         existing_cols = {
@@ -211,6 +231,7 @@ class DMLedger:
             ("followup_count", "INTEGER NOT NULL DEFAULT 0"),
             ("last_out_at", "TEXT"),
             ("last_followup_at", "TEXT"),
+            ("last_handled_preview", "TEXT"),
         ):
             if col_name not in existing_cols:
                 self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_ddl}")
@@ -592,6 +613,152 @@ class DMLedger:
             rows = self._conn.execute(
                 "SELECT * FROM messages ORDER BY ts ASC, id ASC"
             ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_conversation_and_recent_messages(
+        self,
+        *,
+        external_id: str | None = None,
+        user_handle: str | None = None,
+        limit: int = 5,
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Look up a conversation (by `external_id` first when given, then `user_handle`) together
+        with its newest non-`dry_run` message rows (newest-first, up to `limit`)."""
+        conv: dict[str, Any] | None = None
+        if external_id and external_id.strip():
+            conv = self.get_conversation(external_id=external_id.strip())
+        if conv is None and user_handle and user_handle.strip():
+            conv = self.get_conversation(user_handle=user_handle.strip())
+        if conv is None:
+            return None, []
+        rows = self._conn.execute(
+            """
+            SELECT * FROM messages
+            WHERE conversation_id = ?
+              AND status != 'dry_run'
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (conv["id"], max(1, int(limit))),
+        ).fetchall()
+        return conv, [dict(r) for r in rows]
+
+    def update_last_handled_preview(
+        self,
+        user_handle: str,
+        preview: str,
+        *,
+        external_id: str | None = None,
+        now_iso: str | None = None,
+    ) -> None:
+        """Record the normalized/raw latest handled message or sidebar preview on `conversations` so
+        `defense --inbox` does not re-open an already-escalated `needs_human` thread on every tick."""
+        conv = None
+        if user_handle and user_handle.strip():
+            conv = self.get_conversation(user_handle=user_handle.strip())
+        if conv is None and external_id and external_id.strip():
+            conv = self.get_conversation(external_id=external_id.strip())
+        if conv is None:
+            return
+        ts = now_iso or utc_now_iso()
+        self._conn.execute(
+            """
+            UPDATE conversations
+            SET last_handled_preview = ?,
+                external_id = COALESCE(?, external_id),
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (str(preview or "").strip()[:300], external_id or None, ts, conv["id"]),
+        )
+        self._conn.commit()
+
+    def has_escalation(
+        self,
+        *,
+        inbound_key: str,
+        conv_key: str | None = None,
+        user_handle: str | None = None,
+        external_id: str | None = None,
+        mode: str = "live",
+    ) -> bool:
+        """True if this exact `(conversation, inbound_key)` was already escalated in `mode`."""
+        ikey = (inbound_key or "").strip()
+        if not ikey:
+            return False
+        ckey = (conv_key or "").strip()
+        uhandle = (user_handle or "").strip()
+        extid = (external_id or "").strip()
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM escalations
+            WHERE inbound_key = ?
+              AND mode = ?
+              AND (
+                  (? != '' AND conv_key = ?)
+                  OR (? != '' AND user_handle = ?)
+                  OR (? != '' AND external_id = ?)
+              )
+            LIMIT 1
+            """,
+            (ikey, mode, ckey, ckey, uhandle, uhandle, extid, extid),
+        ).fetchone()
+        return row is not None
+
+    def record_escalation(
+        self,
+        *,
+        conv_key: str,
+        user_handle: str,
+        inbound_key: str,
+        stage: str,
+        reason: str,
+        mode: str = "live",
+        external_id: str | None = None,
+        coo_recipient: str | None = None,
+        screenshot_path: str | None = None,
+        delivered: bool = False,
+        delivery_detail: str | None = None,
+        created_at: str | None = None,
+    ) -> int:
+        """Idempotently record an escalation row (`INSERT OR IGNORE`) so repeated ticks never spam COO."""
+        if mode not in ("live", "dry_run"):
+            raise ValueError(f"mode must be 'live' or 'dry_run', got {mode!r}")
+        ts = created_at or utc_now_iso()
+        cur = self._conn.execute(
+            """
+            INSERT OR IGNORE INTO escalations (
+                conv_key, user_handle, external_id, inbound_key,
+                stage, reason, mode, coo_recipient, screenshot_path,
+                delivered, delivery_detail, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                conv_key.strip(),
+                user_handle.strip(),
+                (external_id or "").strip() or None,
+                inbound_key.strip(),
+                stage.strip(),
+                reason.strip()[:200],
+                mode,
+                (coo_recipient or "").strip() or None,
+                (screenshot_path or "").strip() or None,
+                1 if delivered else 0,
+                (delivery_detail or "").strip()[:500] or None,
+                ts,
+            ),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid or 0)
+
+    def list_escalations(self, *, mode: str | None = None) -> list[dict[str, Any]]:
+        if mode:
+            rows = self._conn.execute(
+                "SELECT * FROM escalations WHERE mode = ? ORDER BY id ASC",
+                (mode,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute("SELECT * FROM escalations ORDER BY id ASC").fetchall()
         return [dict(r) for r in rows]
 
     def build_report(self) -> dict[str, Any]:
