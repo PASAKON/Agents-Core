@@ -192,15 +192,19 @@ def call_gemini_generate_content(
     for mime, b64 in media_parts:
         user_parts.append({"inlineData": {"mimeType": mime, "data": b64}})
 
+    gen_cfg: dict[str, Any] = {
+        "temperature": 0.15,
+        "maxOutputTokens": 4096,
+        "responseMimeType": "application/json",
+        "responseSchema": GEMINI_RESPONSE_SCHEMA,
+    }
+    if model.removeprefix("models/").startswith(("gemini-2.5", "gemini-3")):
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 512}
+
     payload: dict[str, Any] = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": [{"role": "user", "parts": user_parts}],
-        "generationConfig": {
-            "temperature": 0.15,
-            "maxOutputTokens": 1024,
-            "responseMimeType": "application/json",
-            "responseSchema": GEMINI_RESPONSE_SCHEMA,
-        },
+        "generationConfig": gen_cfg,
     }
     headers = {"x-goog-api-key": api_key}
     resp = http_post_fn(url, headers, payload, timeout)
@@ -209,7 +213,11 @@ def call_gemini_generate_content(
         raise RuntimeError(f"gemini_empty_candidates:{json.dumps(resp.get('promptFeedback') or {})[:160]}")
     content = candidates[0].get("content") or {}
     parts = content.get("parts") or []
-    text_chunks = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
+    text_chunks = [
+        str(p.get("text") or "")
+        for p in parts
+        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+    ]
     joined = "\n".join(text_chunks).strip()
     if not joined:
         finish = candidates[0].get("finishReason")
