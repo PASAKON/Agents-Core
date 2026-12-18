@@ -9,6 +9,7 @@ author: {role: coo, date: "2026-12-18"}
 improved_by:
   - {role: coo, date: "2026-12-18", what: "CEO ruling 2026-12-18 01:55 TH: 24h + 48h max-2 follow-up cadence with hard stop after 2 unanswered follow-ups and instant suppression/reset when customer replies; plus non-mutual-follower Web DM https:// block note"}
   - {role: coo, date: "2026-12-18", what: "CEO ruling 2026-12-18 02:49 TH: expand & reply to nested sub-comments ONLY when matching campaign keywords or near-typos (e.g. คืนสเปรต/คืนสเปด); never interfere in general user-to-user sub-comment discussions"}
+  - {role: coo, date: "2026-12-18", what: "CEO rulings Q-20261218-0739-b42a, Q-20261218-0739-9f95 & 14:28 TH: partner-change impact reassurance + value-contrast vs old partner + service hours; Exness 1-step-per-bubble + force-majeure copyable link buffer (stripped https://); zero-guessing LuNar -> COO -> CEO /run escalation with cropped chat screenshot + confidence %"}
 aka: []
 ---
 
@@ -32,15 +33,24 @@ Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboardi
      - **Turn 1 (Broker):** `"สวัสดีครับ ตอนนี้เทรดใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ"` *(skip if the trader already named `XM` or `Exness`)*
      - **Turn 2 (Rebate History):** `"เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ"` *(skip if already stated)*
      - **Turn 3 (Warm Reassurance + Existing Account Check):** `"ได้ครับ เดี๋ยวผมช่วยดูให้ครับ ตอนนี้มีบัญชี XM อยู่แล้ว หรือยังไม่มีบัญชีครับ"` *(or `Exness`)*
-     - **Turn 3B (Exness Existing Account Route Choice):** `"ของ Exness ทำรับรีเบตได้ 2 แบบครับ สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"`
+     - **Turn 3B (Exness Existing Account Route Choice & Partner-Change Impact Objection — CEO `Q-20261218-0739-b42a`):**
+       - Ask route preference first: `"ของ Exness ทำรับรีเบตได้ 2 แบบครับ สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"`
+       - **If the trader asks *"ย้าย Partner มีผลอะไรไหม"* / *"ย้ายพาร์ทเนอมีผลไรมั้ยครับ"* (fear of hurting existing funds, open orders, or spread):** Never treat a question containing `"ย้ายพาร์ทเนอร์"` as a route choice. Reassure their portfolio safety first, then contrast the value against an inactive old partner and state our daily support hours across **2 short bubbles**:
+         - **Bubble 1 (Zero Portfolio Impact):** `"ไม่มีผลกระทบกับเงินในพอร์ต ออเดอร์ที่ถืออยู่ หรือค่าสเปรดเลยครับ เงื่อนไขบัญชีเดิมทุกอย่างครับ"`
+         - **Bubble 2 (Value Contrast vs Old Partner + Support Hours):** `"ปกติแล้วพาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ ถ้าไม่ได้ให้คืนเลย การย้ายมาให้ทีมเราดูแล เราช่วยดูแลส่วนเงินคืนตรงนี้ให้ได้ และติดปัญหาอะไรทักสอบถามทีมงานได้ตลอดช่วง 08:00 ถึง 22:00 น. เลยครับ"`
    - If a trader volunteers all three facts in their opening message (e.g. `"มีพอร์ต XM อยู่แล้ว ไม่เคยได้รีเบตเลย ขอวิธีทำครับ"`), proceed straight to Phase 2 without re-asking what they already answered.
 
-2. **Phase 2 — Minimal Action Delivery: Tutorial Video + 1-Line Minimal Text + 100% Standalone Copyable Code Bubble**
-   - Once qualification is complete, never send a multi-paragraph wall of text. Split the delivery into **separate sequential bubbles** (`1 line = 1 bubble`; never rely on `Shift+Enter` inside TikTok Web DraftJS, which submits line 1 early and drops line 2):
-     - **Bubble 1 — Pinned/Favorited Tutorial Video Clip:** Share the matching step-by-step tutorial clip from the channel's own Favorited/Pinned posts (matched by cover/topic via Creator Studio `/tiktokstudio/content`, e.g. `@black_liquidity` XM existing-account guide `https://www.tiktok.com/@black_liquidity/video/7720336115638652181`, or XM MyWallet-to-MT5 transfer guide `https://www.tiktok.com/@black_liquidity/video/7720301193716616468`).
-     - **Bubble 2 — Minimal 1-Line Instruction:** One ultra-short sentence telling the trader to follow the clip, paste the code below, and send back their `MT5` number for verification:
-       `"ทำตามคลิปนี้ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"`
-     - **Bubble 3 — 100% Standalone Copyable Partner Code Bubble (`XM` flows):** Send **ONLY** the raw partner code (`898DY` on `@black_liquidity`, `QPHQ7` on `@mypasakon`) with **zero surrounding words, punctuation, or spaces** so the trader can long-press Copy on mobile and paste directly into XM's `"รหัสพันธมิตร"` field.
+2. **Phase 2 — Minimal Action Delivery: Tutorial Video + 1-Step-per-Bubble Minimal Text + Standalone Copyable Code / Buffer Link**
+   - Once qualification is complete, never send a multi-paragraph wall of text. Split the delivery into **separate sequential bubbles** (`1 step = 1 bubble`; never rely on `Shift+Enter` inside TikTok Web DraftJS, which submits line 1 early and drops line 2):
+     - **XM Flow (`@black_liquidity` = `898DY`, `@mypasakon` = `QPHQ7`):**
+       - **Bubble 1 — Pinned/Favorited Tutorial Video Clip (or Pinned Clip Title on Web DM):** Share the matching step-by-step tutorial clip from the channel's own Favorited/Pinned posts (e.g. `@black_liquidity` XM existing-account guide `7720336115638652181`, or MyWallet-to-MT5 transfer guide `7720301193716616468`; on non-mutual Web DM where `https://` is blocked, point to the pinned clip title `"เปิดพอร์ตเพิ่ม รับเงินคืนรีเบต"`).
+       - **Bubble 2 — Minimal 1-Line Instruction:** `"ทำตามคลิปนี้ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"`
+       - **Bubble 3 — 100% Standalone Copyable Partner Code Bubble:** Send **ONLY** the raw partner code (`898DY` or `QPHQ7`) with **zero surrounding words, punctuation, or spaces** so the trader can long-press Copy on mobile and paste directly into XM's `"รหัสพันธมิตร"` field.
+     - **Exness Flow & Force-Majeure Copyable Link Buffer (`กันชน` — CEO `Q-20261218-0739-9f95`):**
+       - **Bubble 1 (Warm Opener):** `"ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ"`
+       - **Bubble 2 (Step 1):** One clear sentence for Step 1 (`"1. กดลิงก์หน้าโปรไฟล์ช่อง เลือก Exness แล้วใช้อีเมลใหม่สมัครได้เลยครับ (ใช้ชื่อ เบอร์ และบัตรเดิมได้ พอร์ตเก่าไม่ต้องปิดครับ)"` for new-email, or `"1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ตพิมพ์ เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ"` for partner migration).
+       - **Bubble 3 (Step 2):** `"2. เปิดพอร์ตจริง MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กสิทธิ์ในแชทนี้ได้เลยครับ"` (or for migration: `"2. คัดลอกลิงก์พาร์ทเนอร์ Exness จากหน้าโปรไฟล์ช่องเราไปวาง พออนุมัติเปิด MT5 ใหม่ส่งเลขมาเช็กครับ"`).
+       - **Force-Majeure Copyable Link Buffer (`กันชน`):** Whenever a channel has no Exness tutorial video yet AND either the Bio landing page (`mooniex.com/c/...`) is temporarily offline/unreachable OR the trader explicitly asks for the link in chat, send the link **stripped of `https://`** (e.g. `one.exnessonelink.com/a/111155019/?campaign=45776` or `mooniex.com/c/bl`) in its own **standalone copyable bubble** so the trader can 1-tap Copy and paste it into their browser without triggering TikTok Web DM's `https://` block.
 
 3. **Phase 3 — Post-Setup Verification & Payout Guide**
    - When the trader sends back their 6–10 digit `MT5` / `MT4` ID, acknowledge warmly (`"ได้รับเลขบัญชี MT5 <id> แล้วครับ เดี๋ยวแอดมินตรวจสอบการผูกพาร์ทเนอร์แล้วแจ้งผลกลับในแชทนี้ครับ"`) and queue partner verification.
@@ -64,8 +74,16 @@ Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboardi
      - `@black_liquidity` speaks strictly as the mysterious insider admin of Black Liquidity (`ผม` / `แอดมิน`), uses `CodeXM = 898DY`, and **never** mentions Golf Pasakon, `MYPASAKON`, or `@mooniex`.
      - `@mypasakon` uses `CodeXM = QPHQ7` and routes community/support into `MoonieX` (`@mooniex` / `MoonieX VIP`).
      **Why hard:** irreversible brand & attribution boundary — cross-mentioning exposes the anonymous channel persona and permanently misroutes IB campaign attribution.
-   - **HARD — Never state rebate percentages (`%`) or send raw external broker affiliate URLs (`pipaffiliates.com`, `exnessonelink.com`) inside TikTok DM (`CXO_Knowledge_ChannelPartnerLinks` §3).** Use the channel's Bio Link (`mooniex.com/c/...`) + plain `CodeXM` + internal TikTok tutorial video clip.
-     **Why hard:** compliance & anti-ban — TikTok flags external Forex redirect links in DMs, and quoting `%` breaks org compliance rules.
+   - **HARD — Never state rebate percentages (`%`) or send raw external broker affiliate URLs (`pipaffiliates.com`, `exnessonelink.com`) unsolicited inside TikTok DM (`CXO_Knowledge_ChannelPartnerLinks` §3).** Default to the channel's Bio Link (`mooniex.com/c/...`) + plain `CodeXM` + internal TikTok tutorial video clip; use the `https://`-stripped standalone copyable link buffer (`กันชน` in Phase 2) **only** on explicit user link ask or Bio-page outage (`Q-20261218-0739-9f95`).
+     **Why hard:** compliance & anti-ban — TikTok blocks clickable external Forex URLs in non-mutual DMs, and quoting `%` breaks org compliance rules.
+
+6. **Zero-Guessing Rule & `LuNar -> COO -> CEO /run` Escalation Loop (CEO `2026-12-18 14:28 TH`)**
+   - **HARD — Never guess or invent an answer, never loop-repeat the previous prompt, and never let a keyword inside a customer's question trigger a blind step dump when the question is not explicitly taught in this skill (`ไม่อยากให้เดาคำตอบเอง ถ้าไม่มีข้อมูลที่เคยสอนไว้ ทักมาถามที่ Run Box ได้ตลอดเลย`).**
+     **Why hard:** customer trust & institutional learning — guessing on real trader objections loses high-intent leads and bypasses the CEO's domain reasoning that turns one answer into a permanent skill rule.
+   - **Mandatory Escalation Flow (`LuNar -> COO -> CEO /run -> SKILL.md`):**
+     1. **LuNar Holds & Captures:** When `LuNar` (`tools/bl_dm`) encounters an untaught customer question, it holds the thread (`stage = escalate_coo_unknown_question`), captures a clean cropped PNG screenshot of the right-hand chat pane so every sentence of the conversation is legible, and sends 1 deduplicated mailbox alert to **COO**.
+     2. **COO Evaluates & Raises Card:** **COO** reviews the full chat screenshot, drafts 2–3 candidate reply options + COO's recommendation + confidence percentage (`ความมั่นใจกี่ %`), and raises a **Question Card on `terminal.mooniex.com/run`** (`tools/ask_run.py ask --project "SomPong" --lane "coo" --media <cropped_chat.png> ...`) attaching the screenshot.
+     3. **Deliver & Codify:** As soon as the CEO answers with the approved reply and reasoning, **COO** sends the reply to the customer AND records the new pattern + reasoning into `COO_Standard_LunarChatClosing/SKILL.md` (and `tools/bl_dm/lunar.py`) in the same turn.
 
 ## The check
 
@@ -101,3 +119,5 @@ Run a 60-second read-through check before shipping any DM prompt, template, or l
 - 2026-12-18 [WRONG] Typing a `https://www.tiktok.com/@black_liquidity/video/...` URL into TikTok Web DM DraftJS for a non-mutual follower (`@ai_home33`, `0 Follow`) left `dm-new-send-btn` inert and kept the URL in the editor so subsequent bubbles concatenated onto it · evidence: live run `task-2854` (`2026-12-18 01:44 TH`) → Spec §5 · status: promoted
 - 2026-12-18 [MISSING] Added 24h + 48h (`+47h` pre-window lock) max-2 follow-up cadence with hard stop at 2 and instant suppression + `followup_count = 0` reset whenever the customer replies · evidence: CEO ruling `2026-12-18 01:55 TH` → Spec §4 · status: promoted
 - 2026-12-18 [MISSING] Viewer typed typo keyword `คืนสเปรต` inside another commenter's sub-thread (`tanakilt` thread) and went unanswered for 2 days because only top-level comments were walked; added sub-comment keyword + fuzzy-typo replier while strictly ignoring general user-to-user sub-comments · evidence: CEO screenshot `2026-12-18 02:49 TH` → Spec §0 · status: promoted
+- 2026-12-18 [MISSING] Live Exness regular trader `@mmhawat` asked `"ย้ายพาร์ทเนอมีผลไรมั้ยครับ"` (untaught objection); escalated via `LuNar -> COO -> CEO /run` with cropped chat screenshot (`Q-20261218-0739-b42a`, COO confidence `65%`) and codified the 2-bubble reassurance + old-partner value-contrast + `08:00 ถึง 22:00 น.` support hours rule + zero-guessing escalation protocol · evidence: CEO ruling `Q-20261218-0739-b42a` (`2026-12-18 14:42 TH`) → Spec §1 Turn 3B, §6 · status: promoted
+- 2026-12-18 [MISSING] Live Exness lead `@namjatakolo` replied `"เปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"` within seconds of Turn 3B (clearing TikTok's unread dot) while `mooniex.com/c/@black_liquidity` returned Vercel `HTTP 402` and no Exness video existed yet; codified warm opener + 1-step-per-bubble Exness delivery and the `https://`-stripped standalone copyable link buffer (`กันชน`) · evidence: CEO ruling `Q-20261218-0739-9f95` (`2026-12-18 14:44 TH`) → Spec §2, §5 · status: promoted
