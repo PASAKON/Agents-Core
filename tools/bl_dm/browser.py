@@ -1313,30 +1313,109 @@ class BlDmBrowser:
             return []
 
         items: list[dict[str, Any]] = []
-        for i in range(min(count, limit)):
-            row = rows.nth(i)
-            raw = _row_text(row)
-            full_preview = _element_text(row, "dm_conv_preview")[:200]
-            has_unread, unread_count = _row_unread_info(row)
-            items.append(
-                {
-                    "index": i,
-                    # `data-conv-id` is the only identity a live row carries: the row is a div with
-                    # no href, and its nickname is a display name, not an @handle (measured
-                    # 2026-12-17).
-                    "conv_id": _conv_id(row),
-                    "display_name": _element_text(row, "dm_conv_nickname")[:80] or raw[:80],
-                    "handle": _handle_from_text(raw),
-                    "preview": full_preview[:120],
-                    "preview_text": full_preview,
-                    "snippet": full_preview,
-                    "preview_is_outbound": bool(_OUTBOUND_PREVIEW_PREFIX_RE.match(full_preview)),
-                    "unread": has_unread,
-                    "has_unread": has_unread,
-                    "unread_count": unread_count,
-                    "folder": folder,
-                }
-            )
+        eval_all = getattr(rows, "evaluate_all", None)
+        fast_snapshots: list[dict[str, Any]] | None = None
+        if callable(eval_all):
+            try:
+                raw_snaps = eval_all(
+                    """(els, cfg) => {
+                      const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+                      const firstText = (root, sels) => {
+                        for (const sel of sels) {
+                          let matched = [];
+                          try { matched = [...root.querySelectorAll(sel)]; } catch (_) { continue; }
+                          for (const node of matched) {
+                            const t = clean(node.innerText || node.textContent || '');
+                            if (t) return t;
+                          }
+                        }
+                        return '';
+                      };
+                      const unreadInfo = (root, sels) => {
+                        for (const sel of sels) {
+                          let matched = [];
+                          try { matched = [...root.querySelectorAll(sel)]; } catch (_) { continue; }
+                          if (!matched.length) continue;
+                          for (const node of matched) {
+                            const t = clean(node.innerText || node.textContent || '');
+                            const m = t.match(/(\\d+)/);
+                            if (m && parseInt(m[1], 10) > 0) return [true, parseInt(m[1], 10)];
+                          }
+                          return [true, 1];
+                        }
+                        return [false, 0];
+                      };
+                      return els.slice(0, cfg.limit).map((el) => {
+                        const raw = clean(el.innerText || el.textContent || '');
+                        const nick = firstText(el, cfg.nick_sels);
+                        const prev = firstText(el, cfg.prev_sels).slice(0, 200);
+                        const [hasUnread, unreadCount] = unreadInfo(el, cfg.unread_sels);
+                        return {
+                          conv_id: String(el.getAttribute('data-conv-id') || ''),
+                          raw: raw,
+                          display_name: (nick || raw).slice(0, 80),
+                          preview: prev,
+                          has_unread: Boolean(hasUnread),
+                          unread_count: Number(unreadCount || 0),
+                        };
+                      });
+                    }""",
+                    {
+                        "limit": int(limit),
+                        "nick_sels": list(SEL["dm_conv_nickname"]),
+                        "prev_sels": list(SEL["dm_conv_preview"]),
+                        "unread_sels": list(SEL["dm_conv_unread"]),
+                    },
+                )
+                if isinstance(raw_snaps, list):
+                    fast_snapshots = [s for s in raw_snaps if isinstance(s, dict)]
+            except Exception:
+                fast_snapshots = None
+
+        if fast_snapshots is not None:
+            for i, snap in enumerate(fast_snapshots):
+                raw = str(snap.get("raw") or "")
+                full_preview = str(snap.get("preview") or "")[:200]
+                has_unread = bool(snap.get("has_unread"))
+                unread_count = int(snap.get("unread_count") or 0)
+                items.append(
+                    {
+                        "index": i,
+                        "conv_id": str(snap.get("conv_id") or ""),
+                        "display_name": str(snap.get("display_name") or raw)[:80],
+                        "handle": _handle_from_text(raw),
+                        "preview": full_preview[:120],
+                        "preview_text": full_preview,
+                        "snippet": full_preview,
+                        "preview_is_outbound": bool(_OUTBOUND_PREVIEW_PREFIX_RE.match(full_preview)),
+                        "unread": has_unread,
+                        "has_unread": has_unread,
+                        "unread_count": unread_count,
+                        "folder": folder,
+                    }
+                )
+        else:
+            for i in range(min(count, limit)):
+                row = rows.nth(i)
+                raw = _row_text(row)
+                full_preview = _element_text(row, "dm_conv_preview")[:200]
+                has_unread, unread_count = _row_unread_info(row)
+                items.append(
+                    {
+                        "index": i,
+                        "conv_id": _conv_id(row),
+                        "display_name": _element_text(row, "dm_conv_nickname")[:80] or raw[:80],
+                        "handle": _handle_from_text(raw),
+                        "preview": full_preview[:120],
+                        "preview_text": full_preview,
+                        "snippet": full_preview,
+                        "preview_is_outbound": bool(_OUTBOUND_PREVIEW_PREFIX_RE.match(full_preview)),
+                        "unread": has_unread,
+                        "has_unread": has_unread,
+                        "unread_count": unread_count,
+                        "folder": folder,
+                    }
+                )
         if folder == "requests":
             self._requests_cache = items
         else:
@@ -1406,14 +1485,32 @@ class BlDmBrowser:
         other_selected = False
         try:
             rows = pick(root, "dm_conv_row")
-            for i in range(rows.count()):
-                candidate = rows.nth(i)
-                cid = _conv_id(candidate)
-                sel = str(candidate.get_attribute("aria-selected") or "").strip().lower()
-                if cid == conv_id:
-                    target_selected = sel
-                elif sel == "true":
-                    other_selected = True
+            eval_all_sel = getattr(rows, "evaluate_all", None)
+            pairs: list[Any] | None = None
+            if callable(eval_all_sel):
+                try:
+                    pairs = eval_all_sel(
+                        "els => els.map(el => [String(el.getAttribute('data-conv-id') || ''), String(el.getAttribute('aria-selected') || '').trim().toLowerCase()])"
+                    )
+                except Exception:
+                    pairs = None
+            if isinstance(pairs, list):
+                for pair in pairs:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        cid, sel = str(pair[0]), str(pair[1])
+                        if cid == conv_id:
+                            target_selected = sel
+                        elif sel == "true":
+                            other_selected = True
+            else:
+                for i in range(rows.count()):
+                    candidate = rows.nth(i)
+                    cid = _conv_id(candidate)
+                    sel = _fast_attr(candidate, "aria-selected").strip().lower()
+                    if cid == conv_id:
+                        target_selected = sel
+                    elif sel == "true":
+                        other_selected = True
         except Exception:
             pass
 
@@ -1592,6 +1689,12 @@ class BlDmBrowser:
             return False
 
     def _find_conv_row_in_scope(self, root: Any, conv_id: str) -> tuple[Any | None, str]:
+        try:
+            direct = root.locator(f"[data-conv-id={json.dumps(conv_id)}]")
+            if direct.count():
+                return direct.first, ""
+        except Exception:
+            pass
         rows = pick(root, "dm_conv_row")
         try:
             count = rows.count()
@@ -2626,12 +2729,33 @@ def _handle_from_text(text: str) -> str:
     return match.group(1) if match else ""
 
 
-def _conv_id(row: Any) -> str:
-    """The row's `data-conv-id`, its only stable identity live. '' when the layout has none."""
+def _fast_attr(loc: Any, name: str, timeout_ms: int = 1500) -> str:
+    """Read an attribute with a tight 1.5s timeout on real Playwright locators (avoiding 30s virtual-list stalls),
+    with a TypeError fallback for offline fake test locators."""
     try:
-        return str(row.get_attribute("data-conv-id") or "")
+        try:
+            return str(loc.get_attribute(name, timeout=timeout_ms) or "")
+        except TypeError:
+            return str(loc.get_attribute(name) or "")
     except Exception:
         return ""
+
+
+def _fast_inner_text(loc: Any, timeout_ms: int = 1500) -> str:
+    """Read inner_text with a tight 1.5s timeout on real Playwright locators, with TypeError fallback for stubs."""
+    try:
+        try:
+            raw = loc.inner_text(timeout=timeout_ms)
+        except TypeError:
+            raw = loc.inner_text()
+        return " ".join(str(raw or "").split())
+    except Exception:
+        return ""
+
+
+def _conv_id(row: Any) -> str:
+    """The row's `data-conv-id`, its only stable identity live. '' when the layout has none."""
+    return _fast_attr(row, "data-conv-id")
 
 
 def _element_text(row: Any, key: str) -> str:
@@ -2655,10 +2779,7 @@ def _element_text(row: Any, key: str) -> str:
 
 
 def _row_text(row: Any) -> str:
-    try:
-        return " ".join(str(row.inner_text() or "").split())
-    except Exception:
-        return ""
+    return _fast_inner_text(row)
 
 
 _OUTBOUND_PREVIEW_PREFIX_RE = re.compile(r"^\s*(?:you|คุณ)\s*[:：]", re.IGNORECASE)
@@ -2703,12 +2824,12 @@ def _bubble_direction(row: Any, self_handle: str = "black_liquidity") -> str:
     (or `a[href*='/@']`), which is how live TikTok `[data-e2e='dm-new-chat-item']` identifies sender.
     """
     try:
-        side = str(row.get_attribute("data-side") or row.get_attribute("data-sender") or "").strip().lower()
+        side = (_fast_attr(row, "data-side") or _fast_attr(row, "data-sender")).strip().lower()
         if side in ("self", "out", "right", "me", "own"):
             return "out"
         if side in ("peer", "in", "left", "other"):
             return "in"
-        is_self = str(row.get_attribute("data-is-self") or "").strip().lower()
+        is_self = _fast_attr(row, "data-is-self").strip().lower()
         if is_self in ("1", "true", "yes"):
             return "out"
         if is_self in ("0", "false", "no"):
@@ -2800,7 +2921,7 @@ def _media_kind(row: Any) -> str:
 def _bubble_time(row: Any) -> str:
     """The timestamp shown on a bubble (if any), else ''."""
     try:
-        attr_time = str(row.get_attribute("data-time") or "").strip()
+        attr_time = _fast_attr(row, "data-time").strip()
         if attr_time:
             return attr_time[:40]
     except Exception:
@@ -2812,7 +2933,7 @@ def _bubble_time(row: Any) -> str:
                 cleaned = " ".join(str(text or "").split())
                 if cleaned:
                     return cleaned[:40]
-            dt = str(loc.first.get_attribute("datetime") or "").strip()
+            dt = _fast_attr(loc.first, "datetime").strip()
             if dt:
                 return dt[:40]
     except Exception:
@@ -2847,9 +2968,8 @@ def _bubble_text(row: Any, ts: str = "", *, media: str = "") -> str:
     dedicated = _UNSUPPORTED_BUBBLE_RE.sub("", _element_text(row, "dm_bubble_text")).strip()
     if dedicated:
         return dedicated
-    try:
-        raw = _UNSUPPORTED_BUBBLE_RE.sub("", " ".join(str(row.inner_text() or "").split())).strip()
-    except Exception:
+    raw = _UNSUPPORTED_BUBBLE_RE.sub("", _fast_inner_text(row)).strip()
+    if not raw:
         return ""
     if ts and raw == ts:
         return ""
