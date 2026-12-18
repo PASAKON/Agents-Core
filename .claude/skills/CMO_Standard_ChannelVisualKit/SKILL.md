@@ -6,7 +6,8 @@ owner: CMO
 audience: [cmo, project_head, video_editor, web_designer, browser_operator]
 created_by: agent
 author: {role: cmo, date: "2026-12-18"}
-improved_by: []
+improved_by:
+  - {role: cmo, date: "2026-12-18", what: "CEO Q-20261218-1219-178f ruling: Dupe hair is clean-cropped 100% inside the RICH beanie with zero hair locks/curls sticking out behind the ears or neck; approved assigning distinct winning styles across Linktree (Style B Vault Chair), YouTube (Style A Red Neon Frame), and Facebook (Style C Editorial Noir)"}
 aka: []
 ---
 
@@ -29,7 +30,7 @@ Defines the complete **7-surface visual brand kit, pixel safe-zone geometry, Nan
 
 | Channel | Visual Persona / Anchor | Canonical Reference Source | Palette & Lighting DNA | Clip Cover Owner Skill |
 |---|---|---|---|---|
-| **BLACK LIQUIDITY** (`@black_liquidity` / `@blackliquidityth`) | **`Dupe`** (`dupe`) — official AI Character Influencer: sharp-featured young Western man in black ribbed knit `RICH` beanie, dark Wayfarer sunglasses, tailored black blazer over crisp white polo | HQ workspace `Assets/BlackLiquidity/character-refs/` (`CAST.md`, `ref_01`..`ref_08`, `bl_character_refs_sheet.jpg`) | Matte Obsidian (`#07070A`), Investigative Crimson (`#DC2626`), Sovereign Champagne Gold (`#D4AF37`) | `CMO_Procedure_BlackLiquidity_HookCover` |
+| **BLACK LIQUIDITY** (`@black_liquidity` / `@blackliquidityth`) | **`Dupe`** (`dupe`) — official AI Character Influencer: sharp-featured young Western man in black ribbed knit `RICH` beanie (**short hair 100% tucked inside beanie — ZERO hair locks or curls sticking out behind ears/neck**), dark Wayfarer sunglasses, tailored black blazer over crisp white polo | HQ workspace `Assets/BlackLiquidity/character-refs/` (`CAST.md`, `ref_01`..`ref_08`, `bl_character_refs_sheet.jpg`) | Matte Obsidian (`#07070A`), Investigative Crimson (`#DC2626`), Sovereign Champagne Gold (`#D4AF37`) | `CMO_Procedure_BlackLiquidity_HookCover` |
 | **MYPASAKON** (`@mypasakon`) | **Golf Pasakon** — real CEO founder & beginner-friendly trading mentor (true DSLR likeness) | Google Drive `XM GALA DINER 2023` (`1jd5g8gwRU1fhoe6bGJh5jkzj5CPswXy2`: `IMG_1326`, `IMG_1325`, `IMG_1316`, `IMG_1318`, `IMG_1357`) | `3000K` Warm Studio Brown & Gold (`#1A1410`, `#D4AF37`, `#F5E6C8` — `CMO_Standard_MYPASAKON_BrownGold`) | `CMO_Procedure_MYPASAKON_Cut` |
 | **Jade Tally** (`@JadeTally`) | Per-series Donghua protagonists locked in series `CAST.md` | Series `CAST.md` plates (`CMO_Standard_JadeTally_ChannelDNA`) | Emerald-Jade (`#00C875`) + Imperial Gold (`#D4A237`), zero blue | `CMO_Procedure_JadeTally_ViralShorts` |
 | **TradeToTheMoon** (`TTTM` — upcoming TikTok + FB + YT + LINE Community) | Charter `CAST.md` character/mascot anchor + palette before Post #1 | Lock 6–8 multi-angle plates in `Assets/TradeToTheMoon/character-refs/CAST.md` before cover generation | Lock primary dark/light canvas hex + 2 accent tokens before rendering Surfaces 1–7 | Charter or bind to channel cut skill at launch |
@@ -99,3 +100,4 @@ Run this 60-second verification gate before uploading any channel visual kit or 
 ## Field notes
 
 - 2026-12-18 [MISSING] initial multi-channel visual brand kit standard — codified `Dupe` (`BLACK LIQUIDITY` AI Character Influencer), Golf Pasakon true-face reference gate, 7-surface safe-zone matrix (Linktree `16:9`/`5:2`, YouTube `1546x423`, Facebook bottom-left avatar exclusion, LINE OA `1080x878`, LINE OpenChat `1080x1920` `(540, 915)` dual-crop equation & `600-640px` scale, Silent Gold Crown Owner vs Active Co-Admin avatars, and `3:4` clip cover grid safe-zone + `03:00 น.` `HEADER_DATE` rule), plus `TradeToTheMoon` (`TTTM`) launch readiness · evidence: `Q-20261218-1010-352b`, `PASAKON/MoonieX-WebApp` PR `#111` & `#112`, CEO iPhone OpenChat audit 2026-12-18 18:33–18:52 TH, session `project_head-e785343f` (`356efc81`) · status: promoted
+- 2026-12-18 [WRONG] §1 — Nano Banana Pro 3 rendered stray wavy hair locks below `Dupe`'s `RICH` beanie behind the ears on `Style B`/`C`; CEO ruled on `Q-20261218-1219-178f` (`"ชอบทั้งหมด นะ แบ่งลง ช่องละ สไตล์ได้นะ อีกอย่าง Charactor dupe ผมสั้นนะ เวลาใส่หมวกไหมพรมจะไม่มีผมยาวออกมาให้เห็นเลย ... โดยเฉพาะ B ติดแค่เส้นผม"`) that `Dupe` has short cropped hair 100% hidden inside the beanie and approved assigning distinct styles per platform (Linktree = Style B Vault Chair, YouTube = Style A Trading Floor, Facebook = Style C Editorial Noir) · evidence: `Q-20261218-1219-178f` → §1 · status: promoted
