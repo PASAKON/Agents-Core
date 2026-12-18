@@ -785,10 +785,20 @@ PROMISE_RE = re.compile(r"การันตี|รับประกัน|แ�
 BROKER_RE = re.compile(r"\bxm\b|exness|ic\s?markets|pepperstone|\bfbs\b|tickmill|\bhfm\b|vantage|octafx|axi\b|fxtm|โบรกเกอร์ชื่อ", re.I)
 BAD_VOICE_RE = re.compile(r"(?<![ก-๙])(?:กู|มึง)(?![ก-๙])|ค่ะ|คะ(?![a-zก-๙])|จ้ะ|นะจ๊ะ|ไอ้")
 INBOX_RE = re.compile(r"inbox|อินบ็อกซ์|อินบอกซ์|อินบ๊อกซ์", re.I)
+DM_STATUS_CONTACT_RE = re.compile(
+    r"inbox|อินบ็อกซ์|อินบอกซ์|อินบ๊อกซ์|ติดต่อไป|ส่งข้อความ|ทักข้อความ|ข้อความส่วนตัว|ทักแชท|ทักไป|ทักกลับ|ทักหา|กล่องข้อความ|ช่องข้อความ|แชทส่วนตัว",
+    re.I,
+)
 MIN_BLOCK_LINE = 12
 
 
-def public_text_problems(text: str, *, needs_inbox: bool, blocks: list[dict] | None = None) -> list[str]:
+def public_text_problems(
+    text: str,
+    *,
+    needs_inbox: bool,
+    blocks: list[dict] | None = None,
+    allow_dm_status_reply: bool = False,
+) -> list[str]:
     """Every rule a public comment must pass; empty list = fine."""
     probs: list[str] = []
     t = (text or "").strip()
@@ -814,7 +824,8 @@ def public_text_problems(text: str, *, needs_inbox: bool, blocks: list[dict] | N
         probs.append("missing_khrap")
     if len(_EMOJI_RE.findall(t)) > 1:
         probs.append("too_many_emoji")
-    if needs_inbox and not INBOX_RE.search(t):
+    contact_re = DM_STATUS_CONTACT_RE if allow_dm_status_reply else INBOX_RE
+    if needs_inbox and not contact_re.search(t):
         probs.append("no_inbox_invite")
     for b in blocks or []:
         for ln in b["text"].splitlines():
@@ -1695,6 +1706,53 @@ def failure_note(exc: Exception, limit: int = 700) -> str:
     return f"verify_failed:{type(exc).__name__}: {msg}" if msg else f"verify_failed:{type(exc).__name__}"
 
 
+def resolve_dm_first_comment_reply(
+    dm_outcome: str,
+    *,
+    ledger: Ledger,
+    account: str,
+    live_texts: list[str],
+    blocks: list[dict] | None = None,
+    rng: random.Random | None = None,
+) -> tuple[str, str]:
+    """Choose a `< 0.85`-unique public comment reply for Step 2A (DM sent / active thread) or Step 2B (cannot DM)."""
+    from tools.bl_dm.offense import (
+        STEP_2A_DM_SENT_COMMENT_REPLIES,
+        STEP_2B_DM_BLOCKED_COMMENT_REPLIES,
+        pick_dm_blocked_comment_reply,
+        pick_dm_sent_comment_reply,
+    )
+
+    is_step2a = dm_outcome in ("sent", "already_cold_dm_sent", "already_has_history")
+    branch = "step2a_dm_sent" if is_step2a else "step2b_dm_blocked"
+    picker = pick_dm_sent_comment_reply if is_step2a else pick_dm_blocked_comment_reply
+    pool = STEP_2A_DM_SENT_COMMENT_REPLIES if is_step2a else STEP_2B_DM_BLOCKED_COMMENT_REPLIES
+    recent = list(live_texts) + ledger.recent_texts(account, since_h=EXACT_DUP_WINDOW_H)
+    tried: list[str] = []
+
+    for _ in range(len(pool) + 4):
+        cand = picker(avoid_texts=recent + tried, rng=rng)
+        if cand in tried:
+            continue
+        tried.append(cand)
+        if public_text_problems(cand, needs_inbox=True, blocks=blocks, allow_dm_status_reply=True):
+            continue
+        try:
+            assert_reply_unique(ledger, account, cand, extra_recent=live_texts)
+            return cand, branch
+        except DuplicateTextError:
+            continue
+
+    for cand in pool:
+        if not public_text_problems(cand, needs_inbox=True, blocks=blocks, allow_dm_status_reply=True):
+            try:
+                assert_reply_unique(ledger, account, cand, extra_recent=live_texts)
+                return cand, branch
+            except DuplicateTextError:
+                continue
+    return "", branch
+
+
 def run_live(
     props: list[Proposal],
     driver: Driver,
@@ -1711,6 +1769,7 @@ def run_live(
     running_fn: Callable[[], set[str]] = yield_guard.running_process_names,
     max_actions: int | None = None,
     dm_enabled: bool = False,
+    offense_dm_handler: Callable[[Comment, str, str], dict[str, Any]] | None = None,
     initial_gap: float | None = None,
     run_readback: bool = True,
     recover: bool = True,
@@ -1883,21 +1942,68 @@ def run_live(
             res.skipped += 1
             continue
         live_texts = [x.text for x in thread.replies if x.is_ours]
+        reply_to_post = p.reply
+        handled_dm_first = False
+        if offense_dm_handler is not None and p.category == "keyword" and not is_argumentative(c.text):
+            from tools.bl_dm.offense import classify_offense_interest
+
+            interest_cls = classify_offense_interest(c.text, reason=p.decision.reason)
+            if interest_cls.eligible:
+                handled_dm_first = True
+                dm_info = offense_dm_handler(c, interest_cls.intent or p.decision.intent or "rebate", context)
+                dm_outcome = str(dm_info.get("outcome") or "dm_privacy_blocked")
+                clean_author = c.author.strip().lstrip("@")
+                subj_dm = dm_subject(clean_author)
+                if dm_outcome == "sent":
+                    if not ledger.is_settled(account, subj_dm, "dm"):
+                        opener_json = json.dumps([str(dm_info.get("opener_text") or "")], ensure_ascii=False)
+                        if ledger.begin(account, subj_dm, "dm", text=opener_json, author=clean_author, context=context):
+                            ledger.mark(
+                                account,
+                                subj_dm,
+                                "dm",
+                                STATUS_SENT,
+                                f"offense_dm_first; writer={dm_info.get('writer', '')}",
+                            )
+                    res.dm_sent += 1
+                else:
+                    if dm_outcome in ("dm_privacy_blocked", "already_has_history", "already_cold_dm_sent"):
+                        if not ledger.is_settled(account, subj_dm, "dm"):
+                            ledger.record_skip(
+                                account,
+                                subj_dm,
+                                dm_outcome,
+                                author=clean_author,
+                                context=context,
+                                kind="dm",
+                            )
+                    res.dm_skipped += 1
+                picked_reply, branch_name = resolve_dm_first_comment_reply(
+                    dm_outcome,
+                    ledger=ledger,
+                    account=account,
+                    live_texts=live_texts,
+                    rng=r,
+                )
+                res.log.append(f"{clean_author}: step1_dm={dm_outcome} -> {branch_name}")
+                if picked_reply:
+                    reply_to_post = picked_reply
+
         try:
-            assert_reply_unique(ledger, account, p.reply, extra_recent=live_texts)
+            assert_reply_unique(ledger, account, reply_to_post, extra_recent=live_texts)
         except DuplicateTextError:
             ledger.record_skip(account, c.comment_id, "duplicate_text", author=c.author, context=context,
                                status=STATUS_UNSURE)
             res.unsure += 1
             continue
         # 3. write-ahead: "sending" is committed BEFORE the click
-        if not ledger.begin(account, c.comment_id, "reply", text=p.reply, author=c.author, context=context):
+        if not ledger.begin(account, c.comment_id, "reply", text=reply_to_post, author=c.author, context=context):
             res.skipped += 1
             continue
-        sleep(pacing.typing_pause_sec(len(p.reply), rng=r))
+        sleep(pacing.typing_pause_sec(len(reply_to_post), rng=r))
         accepted = False                                 # TikTok's own answer said it took the reply
         try:
-            driver.post_reply(c.comment_id, p.reply)
+            driver.post_reply(c.comment_id, reply_to_post)
             # CTO live15: status_code 0 plus the comment id the answer returned IS the send. TikTok accepted it
             # and the page may take minutes (or a moderation pass) to show it, so the sight proof must not hold
             # the run: it is a separate, slower read-back at the end of the run (readback_sweep).
@@ -1919,7 +2025,7 @@ def run_live(
                             return True
                         if seen is False:      # the thread WAS read and the reply is not in it
                             return False
-                    return _our_reply_visible(driver, c.comment_id, p.reply, c.parent_id)
+                    return _our_reply_visible(driver, c.comment_id, reply_to_post, c.parent_id)
 
                 prove(proved, what=what, sleep=sleep)
         except Exception as exc:                         # any doubt: stay at 'sending'->unsure, stop the run
@@ -1972,7 +2078,7 @@ def run_live(
             elif state is None:
                 res.log.append(f"{c.comment_id}: like skipped, heart state unreadable")
         # 5. first DM: only with the CEO's separate tap, only to a user we just answered, only if proven empty
-        if dm_enabled and p.would_dm and p.dm_parts:
+        if dm_enabled and not handled_dm_first and p.would_dm and p.dm_parts:
             prev_gap = pacing.inter_action_gap_sec(cfg, prev_gap_sec=prev_gap, rng=r)
             sleep(prev_gap)
             stop = guard()
@@ -2036,6 +2142,7 @@ def run_live_clips(
     running_fn: Callable[[], set[str]] = yield_guard.running_process_names,
     max_actions: int | None = None,
     dm_enabled: bool = False,
+    offense_dm_handler: Callable[[Comment, str, str], dict[str, Any]] | None = None,
     on_clip: Callable[[int, str], None] | None = None,
     after_clip: Callable[[int, str, LiveResult], None] | None = None,
 ) -> LiveResult:
@@ -2059,6 +2166,7 @@ def run_live_clips(
             clip_props, driver, ledger, account=account, context=clip_ctx, cfg=cfg,
             state_dir=state_dir, sleep=sleep, now_fn=now_fn, rng=rng, idle_fn=idle_fn,
             running_fn=running_fn, max_actions=remaining, dm_enabled=dm_enabled,
+            offense_dm_handler=offense_dm_handler,
             initial_gap=prev_gap, run_readback=False, recover=(idx == 0),
             has_more_clips=more_clips,
         )
@@ -2066,7 +2174,7 @@ def run_live_clips(
         if part.last_gap is not None:
             prev_gap = part.last_gap
         if remaining is not None:
-            remaining -= (part.replied + part.dm_sent)
+            remaining -= part.replied if offense_dm_handler is not None else (part.replied + part.dm_sent)
         if after_clip is not None:
             after_clip(idx, clip_ctx, part)
         if part.stopped:
@@ -4129,6 +4237,11 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--live", action="store_true", help="reply and like. OFF: needs the live gate, see docs")
     p.add_argument("--live-dm", action="store_true",
                    help="with --live: also send the first DM. OFF: needs its own gate (the CEO's separate tap)")
+    p.add_argument("--offense-dm-first", action="store_true",
+                   help="with --live: attempt Step 1 LuNar Phase 1 proactive DM first for genuine keyword comments, "
+                        "then post Step 2A ('แอดมินติดต่อไปแล้วนะครับ') or Step 2B ('แอดมินส่งข้อความไม่ได้...')")
+    p.add_argument("--bl-dm-state-dir", type=Path, default=Path("/opt/MoonieXHQ/Work/bl-dm/state"),
+                   help="DMLedger state dir for --offense-dm-first (default /opt/MoonieXHQ/Work/bl-dm/state)")
     p.add_argument("--clip-title", default="", help="the clip's title on @black_liquidity: matched to the registry, and "
                    "keeps the comments whose clip caption contains it (no click on the page)")
     p.add_argument("--item-id", action="append", default=[], metavar="ID",
@@ -4676,10 +4789,66 @@ def main(argv: list[str] | None = None) -> int:
                     if v and v > 0
                 ]
                 max_act = min(run_caps) if run_caps else None
+                offense_dm_handler: Callable[[Comment, str, str], dict[str, Any]] | None = None
+                if getattr(args, "offense_dm_first", False) and driver is not None:
+                    from tools.bl_dm.browser import BlDmBrowser, check_live_gate as check_bl_dm_live_gate
+                    from tools.bl_dm.cli import execute_single_offense_dm
+                    from tools.bl_dm.intent import load_config as load_bl_dm_config
+                    from tools.bl_dm.ledger import DMLedger
+
+                    dm_env = {**os.environ, "BL_DM_LIVE": os.environ.get("BL_DM_LIVE", "1")}
+                    dm_ok, dm_refusal = check_bl_dm_live_gate(args.bl_dm_state_dir, dm_env)
+                    if not dm_ok:
+                        print(f"offense-dm-first: DM gate closed ({dm_refusal}); Step 2B invite replies only",
+                              file=sys.stderr)
+                    else:
+                        dm_ledger = stack.enter_context(DMLedger(args.bl_dm_state_dir))
+                        bl_dm_cfg = load_bl_dm_config()
+                        seen_dm_openers: list[str] = []
+
+                        def _handle_step1_offense_dm(c_obj: Comment, intent_name: str, ctx_id: str) -> dict[str, Any]:
+                            ctx_pw = getattr(driver.page, "context", None)
+                            if ctx_pw is None or getattr(ctx_pw, "new_page", None) is None:
+                                return {"outcome": "dm_privacy_blocked", "detail": "no_browser_context", "sent": False}
+                            temp_page = ctx_pw.new_page()
+                            dm_browser = BlDmBrowser(
+                                cdp_url=args.cdp,
+                                state_dir=args.bl_dm_state_dir,
+                                dry_run=False,
+                                page=temp_page,
+                                config=bl_dm_cfg,
+                                env=dm_env,
+                            )
+                            dm_browser._pw = getattr(driver, "_pw", True)
+                            dm_browser._ctx = ctx_pw
+                            try:
+                                out_dm = execute_single_offense_dm(
+                                    c_obj.author,
+                                    ledger=dm_ledger,
+                                    browser=dm_browser,
+                                    intent=intent_name or "rebate",
+                                    comment_text=c_obj.text,
+                                    source_comment_id=c_obj.comment_id,
+                                    context=ctx_id,
+                                    use_llm=not bool(args.no_model),
+                                    extra_avoid_openers=seen_dm_openers,
+                                )
+                                if out_dm.get("opener_text"):
+                                    seen_dm_openers.append(str(out_dm["opener_text"]))
+                                return out_dm
+                            finally:
+                                try:
+                                    temp_page.close()
+                                except Exception:
+                                    pass
+
+                        offense_dm_handler = _handle_step1_offense_dm
+
                 if len(clip_runs) == 1 and not picker_clips:
                     ctx0, _, iid0, props0 = clip_runs[0]
                     res = run_live(props0, driver, ledger, account=args.account, context=ctx0, cfg=live_cfg,
-                                   state_dir=args.state_dir, dm_enabled=bool(args.live_dm), max_actions=max_act)
+                                   state_dir=args.state_dir, dm_enabled=bool(args.live_dm),
+                                   offense_dm_handler=offense_dm_handler, max_actions=max_act)
                     _try_stamp_clip_watermark(iid0, props0)
                 else:
                     def _switch_clip(idx: int, _ctx: str) -> None:
@@ -4694,7 +4863,7 @@ def main(argv: list[str] | None = None) -> int:
                     res = run_live_clips(
                         [(c_ctx, c_props) for c_ctx, _, _, c_props in clip_runs],
                         driver, ledger, account=args.account, cfg=live_cfg, state_dir=args.state_dir,
-                        dm_enabled=bool(args.live_dm), max_actions=max_act,
+                        dm_enabled=bool(args.live_dm), offense_dm_handler=offense_dm_handler, max_actions=max_act,
                         on_clip=_switch_clip if picker_clips else None,
                         after_clip=_after_clip if can_watermark else None,
                     )
