@@ -1631,14 +1631,31 @@ def main(argv: list[str] | None = None) -> int:
                 raise YouTubeCLIError(f"Upload succeeded without returning a video id: {uploaded!r}")
 
             thumb_res = None
+            thumb_warning: str | None = None
             if args.thumbnail:
-                thumb_res = yt.set_thumbnail(vid, args.thumbnail)
+                try:
+                    thumb_res = yt.set_thumbnail(vid, args.thumbnail)
+                except YouTubeCLIError as exc:
+                    thumb_warning = redact_secrets(str(exc))
+                    print(
+                        f"yt_jadetally: WARNING: custom thumbnail skipped for uploaded video {vid}: {thumb_warning}",
+                        file=sys.stderr,
+                    )
+
             pl_res = None
+            playlist_warning: str | None = None
             playlist_id = args.playlist_id or spec.get("playlist_id")
             if playlist_id:
-                pl_res = yt.add_to_playlist(vid, str(playlist_id))
+                try:
+                    pl_res = yt.add_to_playlist(vid, str(playlist_id))
+                except YouTubeCLIError as exc:
+                    playlist_warning = redact_secrets(str(exc))
+                    print(
+                        f"yt_jadetally: WARNING: playlist-add skipped for uploaded video {vid}: {playlist_warning}",
+                        file=sys.stderr,
+                    )
 
-            result = {
+            result: dict[str, Any] = {
                 "ok": True,
                 "channel": args.channel,
                 "channel_id": yt.expected_channel_id,
@@ -1653,6 +1670,10 @@ def main(argv: list[str] | None = None) -> int:
                 "thumbnail_set": bool(thumb_res is not None),
                 "playlist_added": playlist_id if pl_res is not None else None,
             }
+            if thumb_warning is not None:
+                result["thumbnail_warning"] = thumb_warning
+            if playlist_warning is not None:
+                result["playlist_warning"] = playlist_warning
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
 
