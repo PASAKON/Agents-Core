@@ -1,9 +1,11 @@
-# BLACK LIQUIDITY LINE OA (@484hmkqs · U99c5594629de944663aedf8a57396c14) 2-Gear LuNar Responder.
-# Gear 1: periodic 3-minute sweep (07:00-23:30 Asia/Bangkok, 0 AI tokens when idle).
-# Gear 2: automatic 20-minute rapid standby (18s interval) while a conversation is active,
-#         guarded by <state_dir>/runner.lock (flock) and short-lived home_lock('home:winbox:9285').
+# Unified BLACK LIQUIDITY LINE OA (@484hmkqs · U99c5594629de944663aedf8a57396c14) 2-Gear Care Runner.
+# Implements CEO Architecture Order (2026-12-18 16:42 TH):
+# - Same unified Care 2-Gear codebase (`tools/care_runner.py --account black_liquidity`) as `@mooniex`.
+# - Engine: Deterministic LuNar KB + Google Gemini API -> OpenRouter API fallback (ZERO agy CLI).
+# - Outbound: 100% Winbox chat.line.biz (winbox:9285, tab-isolated) -> 0 LINE Messaging API quota.
+# - Gear 2: 20-minute holdtime (`standby_until = now + 20m`, 0-token 25s poll while active).
 [Unit]
-Description=BLACK LIQUIDITY LINE OA (@484hmkqs) 2-Gear LuNar Responder (07:00-23:30 Asia/Bangkok)
+Description=BLACK LIQUIDITY LINE OA (@484hmkqs) Unified Care 2-Gear Runner (07:00-23:30 Asia/Bangkok)
 After=network-online.target
 Wants=network-online.target
 
@@ -14,10 +16,7 @@ WorkingDirectory=/opt/MoonieXHQ/Agents/Core
 Environment=HOME=/root
 Environment=PYTHONUNBUFFERED=1
 Environment=ORG_HOST=contabo
-Environment=ORG_SESSION_ID=systemd-bl-line-oa
-Environment=BL_LINE_OA_LIVE=1
-Environment=BL_LINE_OA_COO_RECIPIENT=project_head-164a50c1
+Environment=CARE_COO_BOX=mac:project_head-164a50c1
 Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.bl_line_oa run --live --state-dir /opt/MoonieXHQ/Work/bl-line-oa/state --gear2-seconds 1200 --gear2-interval 18
-SuccessExitStatus=2
-TimeoutStartSec=25min
+ExecStart=/opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/care_runner.py --account black_liquidity --live-send --standby-seconds 1200 --standby-interval 25 --coo-box mac:project_head-164a50c1
+TimeoutStartSec=35min

@@ -59,7 +59,7 @@ def utc(dt):
 
 
 class CarePipeline:
-    def __init__(self, outbox, sender, *, quiet_hours, clock):
+    def __init__(self, outbox, sender, *, quiet_hours, clock, channel_basic_id="@587kfqpt"):
         if not isinstance(quiet_hours, (int, float)) or not math.isfinite(quiet_hours) or quiet_hours <= 0:
             raise ValueError("explicit positive quiet_hours required (policy TBD)")
         if sender.outbox is not outbox:
@@ -67,6 +67,7 @@ class CarePipeline:
         self.outbox, self.sender, self.clock = outbox, sender, clock
         self.conn = outbox.conn
         self.quiet = timedelta(hours=quiet_hours)
+        self.channel_basic_id = channel_basic_id
 
     def init_schema(self):
         self.outbox.init_schema()
@@ -99,10 +100,10 @@ class CarePipeline:
                 local = now.astimezone(TH)
                 wording = DAY_ACK if 8 <= local.hour < 22 else NIGHT_ACK
                 rid, _ = self.outbox.enqueue(
-                    idempotency_key=make_idempotency_key("@587kfqpt", customer_id, event_id, "ack"),
+                    idempotency_key=make_idempotency_key(self.channel_basic_id, customer_id, event_id, "ack"),
                     recipient_id=customer_id, recipient_display_name=display_name,
                     message_kind="care_reply", payload=[{"type": "text", "text": wording}],
-                    reply_token=reply_token, commit=False)
+                    reply_token=reply_token, channel_basic_id=self.channel_basic_id, commit=False)
                 self.conn.execute("INSERT INTO care_acks VALUES (?,?)", (rid, event_id))
         if not ack:
             return None
@@ -226,8 +227,9 @@ class CareGate:
         if op != "skip":
             name = p.conn.execute("SELECT display_name FROM care_queue WHERE round_id=? AND customer_id=? ORDER BY received_at DESC LIMIT 1", (rid, cid)).fetchone()[0]
             out_id, _ = p.outbox.enqueue(
-                idempotency_key=make_idempotency_key("@587kfqpt", cid, rid, "answer"),
+                idempotency_key=make_idempotency_key(p.channel_basic_id, cid, rid, "answer"),
                 recipient_id=cid, recipient_display_name=name, message_kind="care_reply",
-                payload=[{"type": "text", "text": b} for b in bubbles], commit=False)
+                payload=[{"type": "text", "text": b} for b in bubbles],
+                channel_basic_id=p.channel_basic_id, commit=False)
         p.conn.execute("INSERT OR IGNORE INTO care_turns VALUES (?,?,?)", (rid, cid, op))
         return {"status": op, "outbox_id": out_id}

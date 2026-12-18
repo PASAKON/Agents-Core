@@ -16,6 +16,7 @@ from __future__ import annotations
 import html
 import json
 import random
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -675,6 +676,70 @@ def _extract_outbox_items(payload_json: str) -> Optional[list[dict]]:
     return items
 
 
+_OA_BOT_URL_RE = re.compile(r"chat\.line\.biz/(U[0-9a-f]{32})\b", re.IGNORECASE)
+
+
+def _is_other_oa_bot_url(url: str, target_bot_id: str) -> bool:
+    """Return True when `url` is a `chat.line.biz/U...` page belonging to a different `botId`."""
+    m = _OA_BOT_URL_RE.search(url or "")
+    if not m:
+        return False
+    return m.group(1).lower() != (target_bot_id or "").strip().lower()
+
+
+def select_or_open_oa_tab(
+    ctx,
+    *,
+    bot_id: str,
+    oa_chat_url: str,
+) -> tuple[object, bool]:
+    """Attach to an existing tab for `bot_id` or open a dedicated tab without ever hijacking
+    another OA channel's tab (such as `@mooniex` Tab 0 when operating `@484hmkqs`)."""
+    target_low = bot_id.strip().lower()
+    pages = list(getattr(ctx, "pages", None) or [])
+    matching = []
+    blank_page = None
+    for pg in pages:
+        cur_u = str(getattr(pg, "url", "") or "")
+        if _is_other_oa_bot_url(cur_u, bot_id):
+            continue
+        if target_low and target_low in cur_u.lower():
+            matching.append(pg)
+        elif blank_page is None and cur_u in ("", "about:blank"):
+            blank_page = pg
+
+    if matching:
+        chosen = matching[0]
+        for extra in matching[1:]:
+            try:
+                extra.close()
+            except Exception:
+                pass
+        try:
+            chosen.set_viewport_size({"width": 1400, "height": 900})
+        except Exception:
+            pass
+        return chosen, False
+
+    if blank_page is not None:
+        try:
+            blank_page.set_viewport_size({"width": 1400, "height": 900})
+        except Exception:
+            pass
+        blank_page.goto(oa_chat_url, timeout=45000)
+        blank_page.wait_for_timeout(4800)
+        return blank_page, False
+
+    created = ctx.new_page()
+    try:
+        created.set_viewport_size({"width": 1400, "height": 900})
+    except Exception:
+        pass
+    created.goto(oa_chat_url, timeout=45000)
+    created.wait_for_timeout(4800)
+    return created, True
+
+
 class WinboxPlaywrightDriver:
     """Live Playwright CDP driver for `winbox:9285` (`line-oa-win` via `127.0.0.1:19285`).
 
@@ -686,24 +751,31 @@ class WinboxPlaywrightDriver:
     """
 
     OA_CHAT_URL = "https://chat.line.biz/U1434fa89bc696a8ba3e84e6fd6f8e70b"
+    DEFAULT_BOT_ID = "U1434fa89bc696a8ba3e84e6fd6f8e70b"
 
     def __init__(
         self,
         *,
         local_cdp_port: int = 19285,
         winbox_cdp_port: int = 9285,
+        bot_id: str = DEFAULT_BOT_ID,
         channel_basic_id: str = DEFAULT_BASIC_ID,
         channel_display_name: str = DEFAULT_DISPLAY_NAME,
         channel_account_name: str = DEFAULT_ACCOUNT_NAME,
+        keep_tab_warm: bool = False,
     ):
         self.local_cdp_port = local_cdp_port
         self.winbox_cdp_port = winbox_cdp_port
+        self.bot_id = bot_id.strip() or self.DEFAULT_BOT_ID
+        self.oa_chat_url = f"https://chat.line.biz/{self.bot_id}"
         self.channel_basic_id = channel_basic_id
         self.channel_display_name = channel_display_name
         self.channel_account_name = channel_account_name
+        self.keep_tab_warm = bool(keep_tab_warm)
         self._pw = None
         self._browser = None
         self._page = None
+        self._owns_page = False
         self._lock_cm = None
         self._expected_recipient_id: str = ""
         self._expected_recipient_name: str = ""
@@ -763,17 +835,11 @@ class WinboxPlaywrightDriver:
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.local_cdp_port}")
         ctx = self._browser.contexts[0]
-        if ctx.pages:
-            self._page = ctx.pages[0]
-            self._owns_page = False
-            if "chat.line.biz" not in (self._page.url or ""):
-                self._page.goto(self.OA_CHAT_URL, timeout=45000)
-                self._page.wait_for_timeout(4500)
-        else:
-            self._page = ctx.new_page()
-            self._owns_page = True
-            self._page.goto(self.OA_CHAT_URL, timeout=45000)
-            self._page.wait_for_timeout(5500)
+        self._page, self._owns_page = select_or_open_oa_tab(
+            ctx,
+            bot_id=self.bot_id,
+            oa_chat_url=self.oa_chat_url,
+        )
         self._try_auto_sso_login()
         return self
 
@@ -809,8 +875,14 @@ class WinboxPlaywrightDriver:
 
     def close(self) -> None:
         try:
-            if self._page is not None and getattr(self, "_owns_page", False):
-                self._page.close()
+            if (
+                self._page is not None
+                and getattr(self, "_owns_page", False)
+                and not getattr(self, "keep_tab_warm", False)
+            ):
+                cur_u = str(getattr(self._page, "url", "") or "")
+                if not _is_other_oa_bot_url(cur_u, self.bot_id):
+                    self._page.close()
         except Exception:
             pass
         try:
@@ -885,6 +957,13 @@ class WinboxPlaywrightDriver:
             })()"""
         ) or ""
         ta_count = pg.locator("textarea-ex#editor textarea, textarea:not([disabled])").count()
+        if ta_count == 0:
+            ta_count = int(
+                pg.evaluate(
+                    "() => { const h = document.querySelector('textarea-ex#editor'); return (h && h.shadowRoot && h.shadowRoot.querySelector('textarea')) ? 1 : 0; }"
+                )
+                or 0
+            )
         send_count = pg.locator(".send-group input.btn-primary:not([disabled]), input.btn-primary:not([disabled]), button[type='submit']:not([disabled])").count()
         rec_id_out = self._expected_recipient_id if active_name == self._expected_recipient_name else "MISMATCH"
         bubbles_html = "".join(
@@ -937,23 +1016,64 @@ class WinboxPlaywrightDriver:
                     pg.wait_for_timeout(2500)
         return self._build_snapshot(require_thread=True)
 
+    def _fill_composer_text(self, text: str) -> None:
+        pg = self._page
+        assert pg is not None
+        comp = self._composer()
+        if comp.count() > 0:
+            comp.fill(text)
+            return
+        ok = pg.evaluate(
+            """(val) => {
+                const host = document.querySelector('textarea-ex#editor');
+                const ta = (host && host.shadowRoot && host.shadowRoot.querySelector('textarea'))
+                    || document.querySelector('textarea:not([disabled])');
+                if (!ta) return false;
+                ta.focus();
+                ta.value = val;
+                ta.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+                ta.dispatchEvent(new Event('change', {bubbles: true, composed: true}));
+                return true;
+            }""",
+            text,
+        )
+        if not ok:
+            raise RuntimeError("oa_composer_textarea_missing")
+
+    def _read_composer_value(self) -> str:
+        pg = self._page
+        assert pg is not None
+        comp = self._composer()
+        if comp.count() > 0:
+            return str(comp.input_value() or "")
+        return str(
+            pg.evaluate(
+                """() => {
+                    const host = document.querySelector('textarea-ex#editor');
+                    const ta = (host && host.shadowRoot && host.shadowRoot.querySelector('textarea'))
+                        || document.querySelector('textarea:not([disabled])');
+                    return ta ? (ta.value || '') : '';
+                }"""
+            )
+            or ""
+        )
+
     def stage_text(self, text: str) -> PageSnapshot:
         pg = self._page
         assert pg is not None
-        self._composer().fill(text)
+        self._fill_composer_text(text)
         pg.wait_for_timeout(400)
         return self._build_snapshot(require_thread=True)
 
     def click_send(self) -> PageSnapshot:
         pg = self._page
         assert pg is not None
-        comp = self._composer()
-        staged = comp.input_value()
+        staged = self._read_composer_value()
         self._send_button().click(timeout=8000)
         pg.wait_for_timeout(3200)
         body_now = pg.locator("body").inner_text(timeout=5000)
         probe = staged.strip()[:24]
-        if probe and probe in body_now and comp.input_value() == "":
+        if probe and probe in body_now and self._read_composer_value().strip() == "":
             self._confirmed_bubbles.append(staged.strip())
         return self._build_snapshot(require_thread=True)
 
@@ -963,12 +1083,11 @@ class WinboxPlaywrightDriver:
 
         pg = self._page
         assert pg is not None
-        comp = self._composer()
         for idx, item in enumerate(items):
             if item["type"] == "text":
                 txt = item["text"]
                 pacer.pause_stage_typing(len(txt))
-                comp.fill(txt)
+                self._fill_composer_text(txt)
                 pg.wait_for_timeout(500)
                 snap_mid = self._build_snapshot(require_thread=True)
                 if inspect_oa_dom(snap_mid.html, snap_mid.url).page_state in KILL_TRIGGERS:
@@ -978,7 +1097,7 @@ class WinboxPlaywrightDriver:
                 pacer.pause_cooldown()
                 body_now = pg.locator("body").inner_text(timeout=5000)
                 probe = txt[:24]
-                if not (probe in body_now and comp.input_value() == ""):
+                if not (probe in body_now and self._read_composer_value().strip() == ""):
                     return False, self._build_snapshot(require_thread=True), f"bubble_{idx+1}_unconfirmed"
                 self._confirmed_bubbles.append(txt)
             elif item["type"] == "image":
