@@ -273,6 +273,24 @@ _PARTNER_COMPARE_OR_CONCERN_GUARD_RE = re.compile(
     r"(?:มีผล|ผลกระทบ|กระทบ|เสียอะไร|ต่างกัน|ดีไหม|ดีมั้ย|ดีมั๊ย|ทำไม)",
     re.IGNORECASE,
 )
+
+# Taught KB: Exness Partner Wallet Number ("เลขกระเป๋าเอาจากที่ไหนครับ" — CEO Q-20261218-1614-6191)
+PARTNER_WALLET_NUMBER_QUESTION_RE = re.compile(
+    r"(?:เลขกระเป๋า|รหัสกระเป๋า|หมายเลขกระเป๋า|กระเป๋า(?:ของ)?พาร?์?ทเนอ(?:ร์?)?|partner\s*wallet)",
+    re.IGNORECASE,
+)
+ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE = re.compile(
+    r"หมายถึงโบรกเกอร์\s*Exness\s*ใช่ไหมครับ.*เลขกระเป๋า",
+    re.IGNORECASE,
+)
+WALLET_CONFIRM_YES_RE = re.compile(
+    r"(?:^ใช่|^ถูกต้อง|^แม่น|^ครับ(?:\s|$)|ใช่ครับ|ใช่ค่ะ|ใช่เลย|ถูกต้องครับ|เอาไปกรอก|ย้ายพาร?์?ทเนอ|สมัครพาร?์?ทเนอ)",
+    re.IGNORECASE,
+)
+WALLET_CONFIRM_NO_RE = re.compile(
+    r"(?:ไม่ใช่|ผิดโบรก|คนละโบรก)",
+    re.IGNORECASE,
+)
 ADMIN_ASKED_OLD_PARTNER_REBATE_RE = re.compile(
     r"พาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้าง",
     re.IGNORECASE,
@@ -497,8 +515,9 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
                 facts.consecutive_admin_questions += 1
             else:
                 facts.consecutive_admin_questions = 0
-            # Detect if admin already asked about a specific broker (e.g. "มีบัญชี XM อยู่แล้วไหมครับ")
-            if facts.broker is None:
+            # Detect if admin already asked about a specific broker (e.g. "มีบัญชี XM อยู่แล้วไหมครับ"),
+            # except when admin is asking to confirm whether "เลขกระเป๋า" meant Exness (wait for peer yes/no).
+            if facts.broker is None and not ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(t):
                 b = _detect_broker_in_text(t)
                 if b in ("xm", "exness"):
                     facts.broker = b
@@ -567,6 +586,29 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
                 facts.has_received_rebate_before = False
             elif SHORT_YES_RE.match(t) or "เคย" in t:
                 facts.has_received_rebate_before = True
+
+        # Smooth follow-up after taught `kb_exness_wallet_confirm` (CEO Q-20261218-1614-6191:
+        # "หมายถึงโบรกเกอร์ Exness ใช่ไหมครับ จะเอาเลขกระเป๋าไปกรอกสมัครพาร์ทเนอร์เพื่อขอรับรีเบตคืนใช่ไหมครับ")
+        if (
+            not is_peer_question
+            and prev_admin_text
+            and ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(prev_admin_text)
+            and not WALLET_CONFIRM_NO_RE.search(t)
+            and (
+                SHORT_YES_RE.match(t)
+                or WALLET_CONFIRM_YES_RE.search(t)
+                or EXNESS_RE.search(t)
+                or EXNESS_MIGRATE_PREF_RE.search(t)
+            )
+        ):
+            facts.broker = "exness"
+            facts.has_existing_account = True
+            facts.has_trading_experience = True
+            if facts.has_received_rebate_before is None:
+                facts.has_received_rebate_before = False
+            if facts.intent is None:
+                facts.intent = "rebate"
+            facts.exness_route_preference = "migrate"
 
         # Smooth follow-up after taught `kb_partner_change_impact` ("พาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ")
         if (
@@ -699,7 +741,8 @@ def validate_lunar_reply(text: str) -> list[str]:
         if rx.search(text):
             violations.append("broker_platform_confusion")
     q_count = count_questions(text)
-    if q_count > 1:
+    max_q = 2 if ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(text) else 1
+    if q_count > max_q:
         violations.append(f"too_many_questions:{q_count}")
     if re.search(r"\{\s*[a-zA-Z0-9_]+\s*\}", text):
         violations.append("unresolved_placeholder")
@@ -962,6 +1005,39 @@ def plan_lunar_turn(
         )
 
     # 6. Specific LuNar KB follow-up questions mid-conversation
+    # Taught KB: Exness Partner Wallet Number ("เลขกระเป๋าเอาจากที่ไหนครับ" — CEO Q-20261218-1614-6191)
+    if PARTNER_WALLET_NUMBER_QUESTION_RE.search(peer_text):
+        wallet_broker = _detect_broker_in_text(peer_text) or facts.broker
+        if wallet_broker == "exness":
+            partner_id = _configured_or_default(v["exness_partner_id"], DEFAULT_BL_EXNESS_PARTNER_ID)
+            facts.broker = "exness"
+            facts.has_existing_account = True
+            facts.exness_route_preference = "migrate"
+            facts_summary["broker"] = "exness"
+            facts_summary["has_existing_account"] = True
+            facts_summary["exness_route_preference"] = "migrate"
+            return LunarDecision(
+                action="reply",
+                stage="stage3a_exness_migrate_steps",
+                reply_text=_format_exness_migrate_4_bubbles(partner_id),
+                broker="exness",
+                intent=facts.intent or "rebate",
+                facts=facts_summary,
+            )
+        if wallet_broker is None:
+            reply = (
+                f"{greet}หมายถึงโบรกเกอร์ Exness ใช่ไหมครับ "
+                "จะเอาเลขกระเป๋าไปกรอกสมัครพาร์ทเนอร์เพื่อขอรับรีเบตคืนใช่ไหมครับ"
+            )
+            return LunarDecision(
+                action="reply",
+                stage="kb_exness_wallet_confirm",
+                reply_text=reply,
+                broker="",
+                intent=facts.intent or "rebate",
+                facts=facts_summary,
+            )
+
     if PARTNER_CHANGE_IMPACT_QUESTION_RE.search(peer_text):
         reply = (
             "ไม่มีผลกระทบกับเงินในพอร์ต ออเดอร์ที่ถืออยู่ หรือค่าสเปรดเลยครับ เงื่อนไขบัญชีเดิมทุกอย่าง\n"
