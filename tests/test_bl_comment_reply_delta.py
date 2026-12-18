@@ -379,3 +379,463 @@ def test_delta_mode_skips_unchanged_clips_with_zero_gemini_calls_and_processes_d
     assert [cid for cid, _ in posted] == ["cb2"]
     assert gemini_calls == ["คลิปนี้เปิดตาสว่างเลย"]
     assert led.all_clip_watermarks(ACC) == {"7719083964400471316": 4, "7720301193716616468": 4}
+
+
+def test_bug_d_zero_wai_or_emoji_in_template_writer() -> None:
+    assert m._END == ("",)
+    tw = m.TemplateWriter()
+    c = m.Comment("ckw", "u", "คืนสเปรด")
+    for _ in range(150):
+        kw_txt = tw.write("keyword", c, intent="rebate").text
+        gen_txt = tw.write("general", c).text
+        for txt in (kw_txt, gen_txt):
+            assert "🙏" not in txt and "😊" not in txt
+            assert m._EMOJI_RE.findall(txt) == [], txt
+
+
+def test_bug_a_pre_browser_zero_slot_gate_and_gemini_actionable_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state_dir = tmp_path / "state_a"
+    state_dir.mkdir()
+    (state_dir / "LIVE_APPROVED").write_text("Q-20261216-0107-8088\n", encoding="utf-8")
+    monkeypatch.setenv("BL_COMMENT_REPLY_LIVE", "1")
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key-never-printed")
+
+    led = Ledger(state_dir / "ledger.sqlite3")
+    for idx in range(7):
+        assert led.begin(ACC, f"prev_{idx}", "reply", text=f"ข้อความก่อนหน้า {idx} ครับ", author=f"u_{idx}", context="7000")
+        led.mark(ACC, f"prev_{idx}", "reply", STATUS_SENT, "verified")
+
+    # 1. With 7/7 sent in the last 60m, --live must exit 0 BEFORE home_lock or StudioDriver or Gemini
+    from tools import home_lock as hl_mod
+
+    monkeypatch.setattr(
+        hl_mod,
+        "home_lock",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("home_lock must not be acquired when 0 slots remain")),
+    )
+    monkeypatch.setattr(
+        m,
+        "StudioDriver",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("StudioDriver must not open when 0 slots remain")),
+    )
+    monkeypatch.setattr(
+        m,
+        "_http_post_gemini_json",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("Gemini must not be called when 0 slots remain")),
+    )
+
+    rc_full = m.main(
+        [
+            "--live",
+            "--delta",
+            "--per-hour",
+            "7",
+            "--max-replies-per-run",
+            "4",
+            "--keywords",
+            str(FIX / "keywords.md"),
+            "--inbox-replies",
+            str(FIX / "inbox-replies.md"),
+            "--state-dir",
+            str(state_dir),
+        ]
+    )
+    out_full = capsys.readouterr().out
+    assert rc_full == m.EXIT_OK
+    assert "live: hour_cap_full (0 slots), skipping browser & model" in out_full
+
+    # 2. Now test remaining_slots == 2 (5 sent in last 60m, --per-hour 7) against 1 keyword + 5 general comments:
+    #    TemplateWriter handles the 1 keyword (0 tokens) and GeminiWriter is called ONLY ONCE for 1 general comment!
+    state_dir2 = tmp_path / "state_a2"
+    state_dir2.mkdir()
+    (state_dir2 / "LIVE_APPROVED").write_text("Q-20261216-0107-8088\n", encoding="utf-8")
+    led2 = Ledger(state_dir2 / "ledger.sqlite3")
+    for idx in range(5):
+        assert led2.begin(ACC, f"old_{idx}", "reply", text=f"ข้อความเก่า {idx} ทัก inbox ครับ", author=f"old_u{idx}", context="7000")
+        led2.mark(ACC, f"old_{idx}", "reply", STATUS_SENT, "verified")
+
+    gemini_seen: list[str] = []
+
+    def fake_gemini(url: str, headers: dict, body: dict, timeout: float = 60.0) -> dict:
+        payload = json.loads(body["contents"][0]["parts"][0]["text"])
+        gemini_seen.append(payload["comment"])
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "analysis": "ok",
+                                        "action": "reply",
+                                        "reply": f"สายเทรดเข้าใจเลยครับ คุมระยะกราฟดีๆ นะครับ {len(gemini_seen)}",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 30},
+        }
+
+    monkeypatch.setattr(m, "_http_post_gemini_json", fake_gemini)
+
+    feed = [
+        m.Comment("g1", "fan_g1", "คลิปแรกความรู้แน่นมาก", liked=False, item_id="7719083964400471316", item_desc="EP72", item_comment_count=6),
+        m.Comment("g2", "fan_g2", "สายกราฟต้องดูเลยอันนี้", liked=False, item_id="7719083964400471316", item_desc="EP72", item_comment_count=6),
+        m.Comment("g3", "fan_g3", "โดนลากมาเหมือนกันครับเมื่อวาน", liked=False, item_id="7719083964400471316", item_desc="EP72", item_comment_count=6),
+        m.Comment("g4", "fan_g4", "อ่านโครงสร้างตลาดขาดเลย", liked=False, item_id="7719083964400471316", item_desc="EP72", item_comment_count=6),
+        m.Comment("kw1", "fan_kw1", "คืนสเปรด", liked=False, item_id="7719083964400471316", item_desc="EP72", item_comment_count=6),
+    ]
+    sent_ids: list[str] = []
+
+    class CapDrv:
+        def __init__(self, *a, **k):
+            self.last_submit = {
+                "mechanism": "dispatch",
+                "attempts": 1,
+                "attempt_paths": [m.PUBLISH_PATH],
+                "publish": {
+                    "path": m.PUBLISH_PATH,
+                    "method": "POST",
+                    "status": 200,
+                    "status_code": "0",
+                    "comment_id": "7720999999999999991",
+                    "ok_status": True,
+                },
+            }
+
+        def close(self) -> None:
+            pass
+
+        def open_comments(self, *_a, **_k) -> None:
+            pass
+
+        def list_clips(self, **_k):
+            return []
+
+        def list_comments(self, *_a, **_k):
+            return list(feed)
+
+        def read_thread(self, cid: str, parent_id: str = ""):
+            return next((c for c in feed if c.comment_id == cid), None)
+
+        def publish_comment_id(self) -> str:
+            return "7720999999999999991"
+
+        def reply_id_in_thread(self, *_a):
+            return None
+
+        def is_liked(self, *_a):
+            return None
+
+        def post_reply(self, cid: str, _text: str) -> None:
+            sent_ids.append(cid)
+
+        def click_like(self, *_a) -> None:
+            pass
+
+        def page_changed_under_us(self) -> bool:
+            return False
+
+        def limit_notice(self):
+            return None
+
+    monkeypatch.setattr(m, "StudioDriver", CapDrv)
+    monkeypatch.setattr(m.pacing, "typing_pause_sec", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr(m.pacing, "inter_action_gap_sec", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr(m, "READBACK_PAUSE_S", 0.0)
+    monkeypatch.setattr(m.yield_guard, "idle_seconds", lambda: 9999.0)
+    monkeypatch.setattr(m.yield_guard, "running_process_names", lambda: set())
+
+    rc_cap = m.main(
+        [
+            "--live",
+            "--delta",
+            "--no-home-lock",
+            "--no-quiet-hours",
+            "--per-hour",
+            "7",
+            "--max-replies-per-run",
+            "4",
+            "--keywords",
+            str(FIX / "keywords.md"),
+            "--inbox-replies",
+            str(FIX / "inbox-replies.md"),
+            "--state-dir",
+            str(state_dir2),
+        ]
+    )
+    assert rc_cap == m.EXIT_OK
+    # Keyword answered first + 1 Gemini general comment = 2 remaining slots; 0 wasted Gemini calls on g2..g4!
+    assert sent_ids == ["kw1", "g1"]
+    assert len(gemini_seen) == 1
+    # Deferred comments g2..g4 must NOT be recorded as permanent skips, and clip watermark must NOT advance yet
+    for deferred_id in ("g2", "g3", "g4"):
+        assert led2.get(ACC, deferred_id, "skip") is None
+        assert led2.get(ACC, deferred_id, "reply") is None
+    assert led2.get_clip_watermark(ACC, "7719083964400471316") is None
+
+
+def test_bug_b_max_replies_per_run_and_165s_gap_cap_no_trailing_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc_path = Path(__file__).resolve().parent.parent / "deploy/systemd/org-bl-comment-delta.service"
+    svc_txt = svc_path.read_text(encoding="utf-8")
+    assert "--max-replies-per-run 4" in svc_txt
+    assert "--max-gap-sec 165" in svc_txt
+
+    state_dir = tmp_path / "state_b"
+    state_dir.mkdir()
+    (state_dir / "LIVE_APPROVED").write_text("Q-20261216-0107-8088\n", encoding="utf-8")
+    monkeypatch.setenv("BL_COMMENT_REPLY_LIVE", "1")
+
+    feed = [
+        m.Comment(f"kb{i}", f"fan_{i}", "คืนสเปรด", liked=False, item_id="7719083964400471316", item_desc="EP72", item_comment_count=6)
+        for i in range(1, 7)
+    ]
+    posted: list[str] = []
+    inter_sleeps: list[float] = []
+
+    class GapDrv:
+        def __init__(self, *a, **k):
+            self.last_submit = {
+                "mechanism": "dispatch",
+                "attempts": 1,
+                "attempt_paths": [m.PUBLISH_PATH],
+                "publish": {
+                    "path": m.PUBLISH_PATH,
+                    "method": "POST",
+                    "status": 200,
+                    "status_code": "0",
+                    "comment_id": "7720999999999999992",
+                    "ok_status": True,
+                },
+            }
+
+        def close(self) -> None:
+            pass
+
+        def open_comments(self, *_a, **_k) -> None:
+            pass
+
+        def list_clips(self, **_k):
+            return []
+
+        def list_comments(self, *_a, **_k):
+            return list(feed)
+
+        def read_thread(self, cid: str, parent_id: str = ""):
+            return next((c for c in feed if c.comment_id == cid), None)
+
+        def publish_comment_id(self) -> str:
+            return "7720999999999999992"
+
+        def reply_id_in_thread(self, *_a):
+            return None
+
+        def is_liked(self, *_a):
+            return None
+
+        def post_reply(self, cid: str, _text: str) -> None:
+            posted.append(cid)
+
+        def click_like(self, *_a) -> None:
+            pass
+
+        def page_changed_under_us(self) -> bool:
+            return False
+
+        def limit_notice(self):
+            return None
+
+    from datetime import datetime
+
+    daytime = datetime(2026, 12, 18, 13, 15, tzinfo=m.TH_TZ)
+    real_run_live = m.run_live
+
+    def fake_sleep(sec: float) -> None:
+        if sec >= 30.0:
+            inter_sleeps.append(sec)
+
+    monkeypatch.setattr(m, "StudioDriver", GapDrv)
+    monkeypatch.setattr(m.pacing, "typing_pause_sec", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr(m, "READBACK_PAUSE_S", 0.0)
+    monkeypatch.setattr(m.yield_guard, "idle_seconds", lambda: 9999.0)
+    monkeypatch.setattr(m.yield_guard, "running_process_names", lambda: set())
+    monkeypatch.setattr(
+        m,
+        "run_live",
+        lambda *a, **k: real_run_live(*a, **{**k, "now_fn": lambda: daytime, "sleep": fake_sleep}),
+    )
+
+    rc = m.main(
+        [
+            "--live",
+            "--delta",
+            "--no-home-lock",
+            "--no-model",
+            "--per-hour",
+            "7",
+            "--max-replies-per-run",
+            "4",
+            "--max-gap-sec",
+            "165",
+            "--keywords",
+            str(FIX / "keywords.md"),
+            "--inbox-replies",
+            str(FIX / "inbox-replies.md"),
+            "--state-dir",
+            str(state_dir),
+        ]
+    )
+    assert rc == m.EXIT_OK
+    assert len(posted) == 4
+    # Exactly 3 gaps between 4 replies (NO trailing 4th gap after final reply), each strictly within 75..165s!
+    assert len(inter_sleeps) == 3
+    assert all(75.0 <= g <= 165.0 for g in inter_sleeps), inter_sleeps
+    assert sum(inter_sleeps) <= 495.0
+
+
+def test_bug_c_single_zero_comment_clip_no_exit_6_and_incremental_per_clip_watermarks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    state_dir = tmp_path / "state_c"
+    state_dir.mkdir()
+    (state_dir / "LIVE_APPROVED").write_text("Q-20261216-0107-8088\n", encoding="utf-8")
+    monkeypatch.setenv("BL_COMMENT_REPLY_LIVE", "1")
+
+    now_utc = datetime.now(timezone.utc)
+    clips = [
+        # idx == 0: brand-new clip with 0 comments (picker gives no comment_count)! Previously raised EXIT_SELECTORS_STALE (6)!
+        m.StudioClip("9903", "EP75 brand new 0 comments", now_utc - timedelta(minutes=10)),
+        m.StudioClip("9902", "โบรกสายมืด กินเงิน 2 ต่อ", now_utc - timedelta(hours=3)),
+        m.StudioClip("9901", "EP74 older clip", now_utc - timedelta(hours=8)),
+    ]
+    by_clip = {
+        "9902": [
+            m.Comment("c92_1", "u_92_1", "คืนสเปรด", liked=False, item_id="9902", item_desc="โบรกสายมืด กินเงิน 2 ต่อ", item_comment_count=2),
+            m.Comment("c92_2", "u_92_2", "คืนสเปรต", liked=False, item_id="9902", item_desc="โบรกสายมืด กินเงิน 2 ต่อ", item_comment_count=2),
+        ],
+        "9901": [
+            m.Comment("c91_1", "u_91_1", "คืนสเปรด", liked=False, item_id="9901", item_desc="EP74 older clip", item_comment_count=3),
+            m.Comment("c91_2", "u_91_2", "คืนเสปรด", liked=False, item_id="9901", item_desc="EP74 older clip", item_comment_count=3),
+            m.Comment("c91_3", "u_91_3", "คืนสเปด", liked=False, item_id="9901", item_desc="EP74 older clip", item_comment_count=3),
+        ],
+    }
+    posted: list[str] = []
+    wm_snapshot_when_9901_starts: dict[str, int] = {}
+
+    class MultiClipDrv:
+        def __init__(self, *a, **k):
+            self._cur = ""
+            self.last_submit = {
+                "mechanism": "dispatch",
+                "attempts": 1,
+                "attempt_paths": [m.PUBLISH_PATH],
+                "publish": {
+                    "path": m.PUBLISH_PATH,
+                    "method": "POST",
+                    "status": 200,
+                    "status_code": "0",
+                    "comment_id": "7720999999999999993",
+                    "ok_status": True,
+                },
+            }
+
+        def close(self) -> None:
+            pass
+
+        def open_comments(self, clip_title: str = "", item_id: str = "") -> None:
+            self._cur = item_id
+            if item_id == "9901" and posted:
+                # Snapshot SQLite watermarks the moment we switch from 9902 -> 9901 during live execution!
+                wm_snapshot_when_9901_starts.update(
+                    Ledger(state_dir / "ledger.sqlite3").all_clip_watermarks(ACC)
+                )
+
+        def list_clips(self, **_k):
+            return list(clips)
+
+        def list_comments(self, *_a, **_k):
+            if self._cur == "9903":
+                raise m.SelectorsStale(
+                    "selectors stale: 0 comment rows matched on a signed-in page (0 comments in the page's own responses)."
+                )
+            return list(by_clip[self._cur])
+
+        def read_thread(self, cid: str, parent_id: str = ""):
+            if cid == "c91_1":
+                # Simulate mid-batch transient 0-row reload on a single comment: must NOT raise exit 6!
+                raise m.SelectorsStale("selectors stale: 0 comment rows matched on a signed-in page (0 comments in the page's own responses).")
+            for cs in by_clip.values():
+                for c in cs:
+                    if c.comment_id == cid:
+                        return c
+            return None
+
+        def publish_comment_id(self) -> str:
+            return "7720999999999999993"
+
+        def reply_id_in_thread(self, *_a):
+            return None
+
+        def is_liked(self, *_a):
+            return None
+
+        def post_reply(self, cid: str, _text: str) -> None:
+            posted.append(cid)
+
+        def click_like(self, *_a) -> None:
+            pass
+
+        def page_changed_under_us(self) -> bool:
+            return False
+
+        def limit_notice(self):
+            return None
+
+    monkeypatch.setattr(m, "StudioDriver", MultiClipDrv)
+    monkeypatch.setattr(m.pacing, "typing_pause_sec", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr(m.pacing, "inter_action_gap_sec", lambda *_a, **_k: 0.0)
+    monkeypatch.setattr(m, "READBACK_PAUSE_S", 0.0)
+    monkeypatch.setattr(m.yield_guard, "idle_seconds", lambda: 9999.0)
+    monkeypatch.setattr(m.yield_guard, "running_process_names", lambda: set())
+
+    rc = m.main(
+        [
+            "--live",
+            "--delta",
+            "--no-home-lock",
+            "--no-quiet-hours",
+            "--no-model",
+            "--per-hour",
+            "7",
+            "--max-replies-per-run",
+            "3",
+            "--keywords",
+            str(FIX / "keywords.md"),
+            "--inbox-replies",
+            str(FIX / "inbox-replies.md"),
+            "--state-dir",
+            str(state_dir),
+        ]
+    )
+    assert rc == m.EXIT_OK
+    # 9903 (0-comment clip at idx 0) did not exit 6 and got watermark 0;
+    # 9902 got its 2 replies sent and its watermark (2 + 2 = 4) persisted INCREMENTALLY before 9901 even ran!
+    assert wm_snapshot_when_9901_starts.get("9903") == 0
+    assert wm_snapshot_when_9901_starts.get("9902") == 4
+    # On 9901: c91_1 hit transient SelectorsStale -> recorded thread_unreadable (unsure, not exit 6!),
+    # c91_2 sent (3rd reply = max_replies_per_run), c91_3 deferred -> 9901 NOT watermarked yet!
+    assert posted == ["c92_1", "c92_2", "c91_2"]
+    final_wms = Ledger(state_dir / "ledger.sqlite3").all_clip_watermarks(ACC)
+    assert final_wms == {"9903": 0, "9902": 4}
+
