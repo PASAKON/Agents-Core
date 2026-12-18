@@ -22,7 +22,9 @@ Three CEO rules are enforced here (CTO-FEEDBACK 2026-12-17):
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -30,7 +32,9 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from typing import Any, Callable, Mapping, Sequence
+import time
+from typing import Any, Callable, Iterator, Mapping, Sequence
+from zoneinfo import ZoneInfo
 
 from tools.bl_dm.browser import (
     DEFAULT_CDP,
@@ -907,6 +911,7 @@ def _handle_opened_defense_thread(
     sidebar_preview: str = "",
     coo_recipient: str | None = None,
     coo_notifier: Callable[[str], dict[str, Any]] | None = None,
+    standby_seconds: int = 1200,
 ) -> dict[str, Any]:
     """Evaluate one opened ThreadState for defense and plan or send its reply."""
     handle = (state.handle or fallback_handle or f"conv:{conv_id}").strip()
@@ -1198,7 +1203,14 @@ def _handle_opened_defense_thread(
     if last_sent_line:
         ledger.update_last_handled_preview(handle, last_sent_line, external_id=conv_id or None)
     ledger.advance_stage(handle, "closing_sent" if choice["is_closing"] else "intent_matched")
-    return {**base, "action": "replied", **entry}
+    standby_until = ""
+    if standby_seconds > 0:
+        standby_until = ledger.mark_standby(
+            handle,
+            external_id=conv_id or None,
+            duration_s=standby_seconds,
+        )
+    return {**base, "action": "replied", "standby_until": standby_until, **entry}
 
 
 def run_defense(
@@ -1214,6 +1226,7 @@ def run_defense(
     engine: str = "template",
     coo_recipient: str | None = None,
     coo_notifier: Callable[[str], dict[str, Any]] | None = None,
+    standby_seconds: int = 1200,
 ) -> dict[str, Any]:
     """Read each thread (by `@handle` or `data-conv-id`), then answer it, escalate it, or leave it."""
     handled: list[dict[str, Any]] = []
@@ -1233,6 +1246,7 @@ def run_defense(
                 engine=engine,
                 coo_recipient=coo_recipient,
                 coo_notifier=coo_notifier,
+                standby_seconds=standby_seconds,
             )
         )
 
@@ -1359,6 +1373,7 @@ def run_defense(
                 sidebar_preview=preview,
                 coo_recipient=coo_recipient,
                 coo_notifier=coo_notifier,
+                standby_seconds=standby_seconds,
             )
         )
 
@@ -1370,6 +1385,128 @@ def run_defense(
         "handled_count": len(handled),
         "needs_human_count": sum(1 for h in handled if h["action"] == "needs_human"),
         "handled": handled,
+    }
+
+
+@contextmanager
+def single_instance_defense_lock(state_dir: str | Path) -> Iterator[bool]:
+    """Non-blocking `flock` on `<state_dir>/defense_runner.lock` so overlapping timer ticks exit cleanly
+    while Gear-2 20-minute holdtime standby is active."""
+    sdir = Path(state_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    lock_path = sdir / "defense_runner.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()} {utc_now_iso()}\n".encode("utf-8"))
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def run_two_gear_defense_loop(
+    *,
+    ledger: DMLedger,
+    config: dict[str, Any],
+    browser_factory: Callable[[], BlDmBrowser],
+    private_vars: dict[str, str],
+    live: bool,
+    limit: int = 10,
+    include_requests: bool = True,
+    allow_unread: bool = False,
+    engine: str = "lunar",
+    coo_recipient: str | None = None,
+    coo_notifier: Callable[[str], dict[str, Any]] | None = None,
+    gear2_seconds: int = 1200,
+    gear2_interval_s: float = 25.0,
+    max_gear2_ticks: int | None = None,
+    clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Gear-2 0-token watcher for BL TikTok DM: polls inbox every ~25s while `standby_until > now`,
+    releasing `home:contabo:9282` during every sleep and extending `standby_until` by 20m on replies."""
+    th_tz = ZoneInfo("Asia/Bangkok")
+    ticks = 0
+    replied_in_gear2 = 0
+    if gear2_seconds <= 0:
+        return {"gear2_ticks": 0, "gear2_replied_count": 0, "active_standby_remaining": 0}
+
+    while True:
+        now_dt = clock_fn().astimezone(timezone.utc)
+        now_bkk = now_dt.astimezone(th_tz)
+        if 0 <= now_bkk.hour < 7:
+            break
+        active = ledger.list_active_standby(now=now_dt)
+        if not active:
+            break
+        if max_gear2_ticks is not None and ticks >= max_gear2_ticks:
+            break
+
+        sleep_fn(max(1.0, float(gear2_interval_s)))
+        ticks += 1
+        now_wake = clock_fn().astimezone(timezone.utc)
+        if not ledger.list_active_standby(now=now_wake):
+            break
+
+        browser = browser_factory()
+        try:
+            inbox_rows = browser.read_inbox(limit, include_requests=include_requests)
+            conv_targets: list[dict[str, Any]] = []
+            targets: list[str] = []
+            seen_cids: set[str] = set()
+            for item in inbox_rows:
+                if not should_inspect_inbox_row(item, ledger):
+                    continue
+                cid = str(item.get("conv_id") or "").strip()
+                folder = str(item.get("folder") or "inbox")
+                if cid:
+                    if cid not in seen_cids:
+                        seen_cids.add(cid)
+                        conv_targets.append({**item, "conv_id": cid, "folder": folder})
+                else:
+                    h = _clean_handle(item.get("handle"))
+                    if h and h not in targets:
+                        targets.append(h)
+            if not targets and not conv_targets:
+                continue
+            tick_out = run_defense(
+                targets,
+                ledger=ledger,
+                config=config,
+                browser=browser,
+                private_vars=private_vars,
+                live=live,
+                conv_targets=conv_targets,
+                allow_unread=allow_unread,
+                engine=engine,
+                coo_recipient=coo_recipient,
+                coo_notifier=coo_notifier,
+                standby_seconds=gear2_seconds,
+            )
+            replied_in_gear2 += sum(
+                1 for h in (tick_out.get("handled") or []) if h.get("action") in ("replied", "would_reply")
+            )
+        except HomeLockHeld:
+            # Yield gracefully if org-bl-comment-delta briefly holds home:contabo:9282
+            continue
+        finally:
+            browser.close()
+
+    return {
+        "gear2_ticks": ticks,
+        "gear2_replied_count": replied_in_gear2,
+        "active_standby_remaining": len(ledger.list_active_standby(now=clock_fn())),
     }
 
 
@@ -1509,6 +1646,7 @@ def run_followup(
 
         _record_plan(ledger, entry, mode="defense", first_message=False, status=result["status"])
         updated_conv = ledger.record_followup(handle, now_iso=_iso(ref))
+        ledger.mark_standby(handle, external_id=conv_id or None, duration_s=1200, now=ref)
         checked.append({
             **base,
             "action": "followed_up",
@@ -1988,6 +2126,12 @@ def build_parser() -> argparse.ArgumentParser:
                          help="override COO AGY box / host:box for untaught-question auto-escalation "
                               "(default: env BL_DM_COO_RECIPIENT or auto-discovered active lane=coo session)")
     defense.add_argument("--limit", type=int, default=10, help="max threads from --inbox")
+    defense.add_argument("--gear2-seconds", type=int, default=0,
+                         help="enable Gear-2 20m holdtime watcher after Gear-1 sweep (e.g. 1200; 0 disables)")
+    defense.add_argument("--gear2-interval", type=float, default=25.0,
+                         help="Gear-2 0-token inbox poll interval in seconds (default 25s)")
+    defense.add_argument("--max-gear2-ticks", type=int, default=None,
+                         help="optional cap on Gear-2 ticks")
     defense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
     test = sub.add_parser("defense-test", help="what would we answer this text (or the live inbox), "
@@ -2172,75 +2316,101 @@ def main(argv: list[str] | None = None) -> int:
                 browser.close()
 
     if args.command == "defense":
-        with DMLedger(args.state_dir) as ledger:
-            browser = _build_browser(args, config)
-            try:
-                if args.live:
-                    ok, refusal = check_live_gate(args.state_dir)
-                    if not ok:
-                        _print({"error": f"live refused: {refusal}"})
-                        return EXIT_LIVE_REFUSED
-                targets = list(dict.fromkeys(_clean_handle(t) for t in args.handle if _clean_handle(t)))
-                conv_targets: list[dict[str, Any]] = []
-                seen_conv_ids: set[str] = set()
-                for raw_cid in getattr(args, "conv_id", []) or []:
-                    cid = str(raw_cid or "").strip()
-                    if cid and cid not in seen_conv_ids:
-                        seen_conv_ids.add(cid)
-                        conv_targets.append({"conv_id": cid, "folder": "auto"})
-                if args.inbox:
-                    inbox_rows = browser.read_inbox(
-                        args.limit,
-                        include_requests=bool(getattr(args, "include_requests", True)),
-                    )
-                    for item in inbox_rows:
-                        cid = str(item.get("conv_id") or "").strip()
-                        folder = str(item.get("folder") or "inbox")
-                        if should_inspect_inbox_row(item, ledger):
-                            if cid:
-                                if cid not in seen_conv_ids:
-                                    seen_conv_ids.add(cid)
-                                    conv_targets.append({**item, "conv_id": cid, "folder": folder})
-                            else:
-                                handle = _clean_handle(item.get("handle"))
-                                if handle and handle not in targets:
-                                    targets.append(handle)
-                if not targets and not conv_targets:
-                    _print({"mode": "live" if args.live else "dry_run", "handled_count": 0,
-                            "needs_human_count": 0, "handled": [],
-                            "note": "no target: pass --handle <handle>, --conv-id <id>, or --inbox"})
-                    return EXIT_OK
-                out = run_defense(
-                    targets,
-                    ledger=ledger,
-                    config=config,
-                    browser=browser,
-                    private_vars=load_private_vars(args.state_dir),
-                    live=args.live,
-                    conv_targets=conv_targets,
-                    allow_unread=bool(getattr(args, "allow_unread", False)),
-                    engine=str(getattr(args, "engine", "template") or "template"),
-                    coo_recipient=getattr(args, "coo_recipient", None),
-                )
-                _print(out)
+        gear2_s = int(getattr(args, "gear2_seconds", 0) or 0)
+        with (single_instance_defense_lock(args.state_dir) if gear2_s > 0 else contextmanager(lambda: iter([True]))()) as lock_ok:
+            if not lock_ok:
+                _print({"mode": "live" if args.live else "dry_run", "skipped": "gear2_already_running",
+                        "handled_count": 0, "needs_human_count": 0, "handled": []})
                 return EXIT_OK
-            except HomeLockHeld as exc:
-                _print({"error": f"HomeLockHeld: {exc}"})
-                return EXIT_LOCK_HELD
-            except HomeLockHubError as exc:
-                _print({"error": f"HubError: {exc}"})
-                return EXIT_ERROR
-            except LiveGateBlocked as exc:
-                _print({"error": str(exc)})
-                return EXIT_LIVE_REFUSED
-            except (SignedOut, VerificationWall) as exc:
-                _print({"error": f"{type(exc).__name__}: {exc}"})
-                return EXIT_SIGNED_OUT
-            except (NeverClick, PaceBlocked) as exc:
-                _print({"error": f"{type(exc).__name__}: {exc}"})
-                return EXIT_ERROR
-            finally:
-                browser.close()
+            with DMLedger(args.state_dir) as ledger:
+                browser = _build_browser(args, config)
+                out: dict[str, Any] | None = None
+                try:
+                    if args.live:
+                        ok, refusal = check_live_gate(args.state_dir)
+                        if not ok:
+                            _print({"error": f"live refused: {refusal}"})
+                            return EXIT_LIVE_REFUSED
+                    targets = list(dict.fromkeys(_clean_handle(t) for t in args.handle if _clean_handle(t)))
+                    conv_targets: list[dict[str, Any]] = []
+                    seen_conv_ids: set[str] = set()
+                    for raw_cid in getattr(args, "conv_id", []) or []:
+                        cid = str(raw_cid or "").strip()
+                        if cid and cid not in seen_conv_ids:
+                            seen_conv_ids.add(cid)
+                            conv_targets.append({"conv_id": cid, "folder": "auto"})
+                    if args.inbox:
+                        inbox_rows = browser.read_inbox(
+                            args.limit,
+                            include_requests=bool(getattr(args, "include_requests", True)),
+                        )
+                        for item in inbox_rows:
+                            cid = str(item.get("conv_id") or "").strip()
+                            folder = str(item.get("folder") or "inbox")
+                            if should_inspect_inbox_row(item, ledger):
+                                if cid:
+                                    if cid not in seen_conv_ids:
+                                        seen_conv_ids.add(cid)
+                                        conv_targets.append({**item, "conv_id": cid, "folder": folder})
+                                else:
+                                    handle = _clean_handle(item.get("handle"))
+                                    if handle and handle not in targets:
+                                        targets.append(handle)
+                    if not targets and not conv_targets:
+                        out = {"mode": "live" if args.live else "dry_run", "handled_count": 0,
+                               "needs_human_count": 0, "handled": [],
+                               "note": "no target: pass --handle <handle>, --conv-id <id>, or --inbox"}
+                    else:
+                        out = run_defense(
+                            targets,
+                            ledger=ledger,
+                            config=config,
+                            browser=browser,
+                            private_vars=load_private_vars(args.state_dir),
+                            live=args.live,
+                            conv_targets=conv_targets,
+                            allow_unread=bool(getattr(args, "allow_unread", False)),
+                            engine=str(getattr(args, "engine", "template") or "template"),
+                            coo_recipient=getattr(args, "coo_recipient", None),
+                            standby_seconds=gear2_s if gear2_s > 0 else 1200,
+                        )
+                except HomeLockHeld as exc:
+                    _print({"error": f"HomeLockHeld: {exc}"})
+                    return EXIT_LOCK_HELD
+                except HomeLockHubError as exc:
+                    _print({"error": f"HubError: {exc}"})
+                    return EXIT_ERROR
+                except LiveGateBlocked as exc:
+                    _print({"error": str(exc)})
+                    return EXIT_LIVE_REFUSED
+                except (SignedOut, VerificationWall) as exc:
+                    _print({"error": f"{type(exc).__name__}: {exc}"})
+                    return EXIT_SIGNED_OUT
+                except (NeverClick, PaceBlocked) as exc:
+                    _print({"error": f"{type(exc).__name__}: {exc}"})
+                    return EXIT_ERROR
+                finally:
+                    browser.close()
+
+                if out is not None and args.live and args.inbox and gear2_s > 0:
+                    g2_stats = run_two_gear_defense_loop(
+                        ledger=ledger,
+                        config=config,
+                        browser_factory=lambda: _build_browser(args, config),
+                        private_vars=load_private_vars(args.state_dir),
+                        live=args.live,
+                        limit=args.limit,
+                        include_requests=bool(getattr(args, "include_requests", True)),
+                        allow_unread=bool(getattr(args, "allow_unread", False)),
+                        engine=str(getattr(args, "engine", "template") or "template"),
+                        coo_recipient=getattr(args, "coo_recipient", None),
+                        gear2_seconds=gear2_s,
+                        gear2_interval_s=float(getattr(args, "gear2_interval", 25.0) or 25.0),
+                        max_gear2_ticks=getattr(args, "max_gear2_ticks", None),
+                    )
+                    out = {**out, **g2_stats}
+                _print(out or {})
+                return EXIT_OK
 
     if args.command == "followup":
         with DMLedger(args.state_dir) as ledger:

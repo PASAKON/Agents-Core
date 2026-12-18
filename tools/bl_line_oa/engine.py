@@ -67,6 +67,7 @@ DEFAULT_BL_XM_SIGNUP_URL = "https://clicks.pipaffiliates.com/c?c=1371560&l=th&p=
 DEFAULT_BL_EXNESS_SIGNUP_URL = "https://one.exnessonelink.com/a/111155019/?campaign=45776"
 DEFAULT_BL_EXNESS_PARTNER_URL = "https://one.exnessonelink.com/a/111155019"
 DEFAULT_BL_EXNESS_PARTNER_ID = "1076642734510546315"
+DEFAULT_BL_BIO_URL = "https://mooniex.com/c/@blackliquidity"
 DEFAULT_BL_OPENCHAT_URL = "https://line.me/ti/g2/e_hX5E5ABIEvvEUbfrtxneiuyajxVTC_E1p9Ww"
 DEFAULT_BL_XM_EXISTING_VIDEO_URL = "https://www.tiktok.com/@black_liquidity/video/7720336115638652181"
 DEFAULT_BL_XM_PAYOUT_VIDEO_URL = "https://www.tiktok.com/@black_liquidity/video/7720301193716616468"
@@ -195,6 +196,7 @@ def resolve_bl_line_vars(private_vars: Mapping[str, str] | None = None) -> dict[
         "exness_link": _pick("exness_link", DEFAULT_BL_EXNESS_SIGNUP_URL),
         "exness_partner_link": _pick("exness_partner_link", DEFAULT_BL_EXNESS_PARTNER_URL),
         "exness_partner_id": _pick("exness_partner_id", DEFAULT_BL_EXNESS_PARTNER_ID),
+        "bio_link": str(raw.get("bio_link") or DEFAULT_BL_BIO_URL).strip() or DEFAULT_BL_BIO_URL,
         "openchat_link": _pick("openchat_link", DEFAULT_BL_OPENCHAT_URL),
         "xm_existing_video_url": _pick("xm_existing_video_url", DEFAULT_BL_XM_EXISTING_VIDEO_URL),
         "xm_payout_video_url": _pick("xm_payout_video_url", DEFAULT_BL_XM_PAYOUT_VIDEO_URL),
@@ -276,7 +278,15 @@ def validate_bl_line_oa_bubbles(bubbles: Sequence[str]) -> list[str]:
         violations.append(f"too_many_bubbles:{len(clean)}")
 
     joined = "\n".join(clean)
-    if FORBIDDEN_BRAND_LEAK_RE.search(joined):
+    # Allow ONLY the channel's own bio hub URL (`https://mooniex.com/c/@blackliquidity`) while blocking
+    # every other `MoonieX` / `@mooniex` / `น้องมูน` / `MNVIP30` brand leak.
+    joined_for_brand_scan = re.sub(
+        r"https?://mooniex\.com/c/@black_?liquidity/?",
+        "<BL_BIO_URL>",
+        joined,
+        flags=re.IGNORECASE,
+    )
+    if FORBIDDEN_BRAND_LEAK_RE.search(joined_for_brand_scan):
         violations.append("forbidden_brand_leak")
     if EMOJI_RE.search(joined):
         violations.append("contains_emoji")

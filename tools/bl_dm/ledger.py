@@ -232,6 +232,7 @@ class DMLedger:
             ("last_out_at", "TEXT"),
             ("last_followup_at", "TEXT"),
             ("last_handled_preview", "TEXT"),
+            ("standby_until", "TEXT"),
         ):
             if col_name not in existing_cols:
                 self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_ddl}")
@@ -759,6 +760,41 @@ class DMLedger:
             ).fetchall()
         else:
             rows = self._conn.execute("SELECT * FROM escalations ORDER BY id ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_standby(
+        self,
+        user_handle: str,
+        *,
+        external_id: str | None = None,
+        duration_s: int = 1200,
+        now: datetime | None = None,
+    ) -> str:
+        """Stamp `standby_until = now + duration_s` (default 20m) for Gear-2 active holdtime."""
+        ref = (now or utc_now()).astimezone(timezone.utc)
+        until_iso = (ref + timedelta(seconds=max(0, int(duration_s)))).isoformat(timespec="seconds").replace("+00:00", "Z")
+        now_iso = ref.isoformat(timespec="seconds").replace("+00:00", "Z")
+        conv = self.get_conversation(user_handle=user_handle, external_id=external_id)
+        if conv is None:
+            conv = self.upsert_conversation(user_handle, external_id=external_id, stage="replied", ts=now_iso)
+        self._conn.execute(
+            "UPDATE conversations SET standby_until = ?, updated_at = ? WHERE id = ?",
+            (until_iso, now_iso, conv["id"]),
+        )
+        self._conn.commit()
+        return until_iso
+
+    def list_active_standby(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Return conversations whose Gear-2 `standby_until` holdtime is still active."""
+        ref_iso = (now or utc_now()).astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        rows = self._conn.execute(
+            """
+            SELECT * FROM conversations
+            WHERE standby_until IS NOT NULL AND standby_until > ?
+            ORDER BY standby_until DESC, id ASC
+            """,
+            (ref_iso,),
+        ).fetchall()
         return [dict(r) for r in rows]
 
     def build_report(self) -> dict[str, Any]:

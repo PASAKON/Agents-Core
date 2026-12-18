@@ -37,6 +37,7 @@ from lib.care.browser_sender import (  # noqa: E402
     load_care_config,
     manual_reenable_sender,
 )
+from lib.care.channels import get_channel_profile  # noqa: E402
 from lib.care.outbox import DEFAULT_BASIC_ID, Outbox, make_idempotency_key  # noqa: E402
 from lib.care.pipeline import CareGate, CarePipeline, TH  # noqa: E402
 from lib.care.quota import QuotaConfig  # noqa: E402
@@ -52,7 +53,12 @@ def _forbidden_api_http(method: str, url: str, headers: dict, body: Any):
     raise RuntimeError(f"LINE_API_FORBIDDEN_BY_Q_20261128_0926_A657:{method}:{url}")
 
 
-def open_runtime(db_path: Path = DEFAULT_DB_PATH) -> tuple[sqlite3.Connection, Outbox, CarePipeline]:
+def open_runtime(
+    db_path: Path = DEFAULT_DB_PATH,
+    *,
+    account_slug: str = "mooniex",
+) -> tuple[sqlite3.Connection, Outbox, CarePipeline]:
+    profile = get_channel_profile(account_slug)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(db_path.parent, 0o700)
     conn = sqlite3.connect(str(db_path))
@@ -61,19 +67,39 @@ def open_runtime(db_path: Path = DEFAULT_DB_PATH) -> tuple[sqlite3.Connection, O
     now_fn = lambda: datetime.now(timezone.utc)
     outbox = Outbox(conn, clock=now_fn)
     sender = CareSender(outbox, _forbidden_api_http, "", QuotaConfig(), dry_run=True, clock=now_fn)
-    pipeline = CarePipeline(outbox, sender, quiet_hours=4, clock=now_fn)
+    pipeline = CarePipeline(
+        outbox,
+        sender,
+        quiet_hours=4,
+        clock=now_fn,
+        channel_basic_id=profile.channel_basic_id,
+    )
     pipeline.init_schema()
     return conn, outbox, pipeline
 
 
-def notify_coo_escalation(*, customer_id: str, display_name: str, round_id: str, reason: str, coo_box: str = DEFAULT_COO_BOX) -> bool:
-    """Deliver escalation letter from `role=care` directly to COO SomPong's mailbox."""
+def notify_coo_escalation(
+    *,
+    customer_id: str,
+    display_name: str,
+    round_id: str,
+    reason: str,
+    coo_box: str = DEFAULT_COO_BOX,
+    account_slug: str = "mooniex",
+    screenshot_path: str | None = None,
+) -> bool:
+    """Deliver escalation letter from Care runner directly to COO."""
     try:
-        msg = (
-            f"[น้องมูน Care Escalation · {display_name} ({customer_id}) · round {round_id}]\n"
-            f"{reason.strip()}"
-        )
-        return _letter_to_coo(f"care escalation: {display_name}", msg, "blocker", coo_box)
+        profile = get_channel_profile(account_slug)
+        if profile.account_slug == "black_liquidity":
+            header = f"[BLACK LIQUIDITY Care Escalation ({profile.channel_basic_id}) · {display_name} ({customer_id}) · round {round_id}]"
+            subj = f"bl care escalation: {display_name}"
+        else:
+            header = f"[น้องมูน Care Escalation · {display_name} ({customer_id}) · round {round_id}]"
+            subj = f"care escalation: {display_name}"
+        shot_line = f"\nChat Screenshot: {screenshot_path}" if screenshot_path else ""
+        msg = f"{header}\n{reason.strip()}{shot_line}"
+        return _letter_to_coo(subj, msg, "blocker", coo_box)
     except Exception:  # noqa: BLE001
         return False
 
@@ -81,11 +107,33 @@ def notify_coo_escalation(*, customer_id: str, display_name: str, round_id: str,
 def _letter_to_coo(subject: str, body: str, kind: str, coo_box: str = DEFAULT_COO_BOX) -> bool:
     """A mailbox letter to the live COO session plus a pane wake, sent as `system/care-mooniex`
     (a systemd unit has no org identity, like content_intake_wake). An explicit `coo_box` keeps the
-    old send_to_agy route for an AGY takeover."""
+    `send_to_agy` route (supporting `host:box` such as `mac:project_head-164a50c1`)."""
     if coo_box:
         from tools import send_to_agy
 
-        return bool(send_to_agy.send(coo_box, body, from_box="care-mooniex").get("ok"))
+        if ":" in coo_box:
+            host_part, box_part = coo_box.split(":", 1)
+            try:
+                return bool(
+                    send_to_agy.send(
+                        box_part.strip(),
+                        body,
+                        from_box="care-mooniex",
+                        host=host_part.strip(),
+                    ).get("ok", True)
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            try:
+                res = send_to_agy.send(coo_box, body, from_box="care-mooniex")
+                return bool(res.get("ok", True)) if isinstance(res, dict) else bool(res)
+            except (Exception, SystemExit):  # noqa: BLE001
+                try:
+                    res = send_to_agy.send(coo_box, body, from_box="care-mooniex", host="mac")
+                    return bool(res.get("ok", True)) if isinstance(res, dict) else bool(res)
+                except (Exception, SystemExit):  # noqa: BLE001
+                    pass
     from lib import mailbox
     from tools import agent_transport, mail_wake
 
@@ -105,7 +153,8 @@ def notify_coo_alert(message: str, *, coo_box: str = DEFAULT_COO_BOX) -> None:
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
-    conn, _outbox, pipeline = open_runtime(Path(args.db))
+    acct = getattr(args, "account", "mooniex")
+    conn, _outbox, pipeline = open_runtime(Path(args.db), account_slug=acct)
     try:
         gate = CareGate(pipeline, args.round_id, args.customer_id)
         if args.subcmd == "history":
@@ -132,6 +181,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
                 round_id=args.round_id,
                 reason=args.reason,
                 coo_box=args.coo_box,
+                account_slug=acct,
             )
         else:
             raise ValueError(f"unknown gate subcmd {args.subcmd}")
@@ -170,10 +220,12 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": "empty_payload"}), file=sys.stderr)
         return 2
 
-    conn, outbox, _ = open_runtime(Path(args.db))
+    acct = getattr(args, "account", "mooniex")
+    profile = get_channel_profile(acct)
+    conn, outbox, _ = open_runtime(Path(args.db), account_slug=acct)
     try:
         idem = args.idempotency_key or make_idempotency_key(
-            DEFAULT_BASIC_ID,
+            profile.channel_basic_id,
             args.customer_id,
             args.display_name,
             datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
@@ -185,6 +237,7 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
             message_kind="care_reply",
             payload=payload,
             reply_token=None,
+            channel_basic_id=profile.channel_basic_id,
         )
         print(json.dumps({"ok": True, "outbox_id": rid, "created": created, "items": len(payload)}, ensure_ascii=False, indent=2))
         return 0
@@ -199,9 +252,12 @@ def drain_outbox_winbox(
     local_cdp_port: int = 19285,
     winbox_cdp_port: int = 9285,
     coo_box: str = DEFAULT_COO_BOX,
+    account_slug: str = "mooniex",
+    keep_tab_warm: bool = False,
 ) -> dict[str, Any]:
     """Drain queued/deferred `care_outbox` rows strictly through Winbox OA Manager (0 LINE API quota)."""
-    conn, outbox, _ = open_runtime(db_path)
+    profile = get_channel_profile(account_slug)
+    conn, outbox, _ = open_runtime(db_path, account_slug=profile.account_slug)
     try:
         pending_ids = outbox.pending()
         enabled_flag = outbox.get_flag(SENDER_ENABLED_FLAG)
@@ -216,14 +272,26 @@ def drain_outbox_winbox(
                 "outcomes": {},
             }
 
-        cfg = BrowserSenderConfig.from_dict(load_care_config())
+        base_cfg = BrowserSenderConfig.from_dict(load_care_config())
+        cfg = BrowserSenderConfig(
+            channel_basic_id=profile.channel_basic_id,
+            channel_display_name=profile.channel_display_name,
+            channel_name=profile.channel_account_name,
+            enabled=base_cfg.enabled,
+            cdp_port=base_cfg.cdp_port,
+            hourly_ceiling=base_cfg.hourly_ceiling,
+            daily_ceiling=base_cfg.daily_ceiling,
+            pacing=base_cfg.pacing,
+        )
         outcomes: dict[int, str] = {}
         with WinboxPlaywrightDriver(
             local_cdp_port=local_cdp_port,
             winbox_cdp_port=winbox_cdp_port,
+            bot_id=profile.bot_id,
             channel_basic_id=cfg.channel_basic_id,
             channel_display_name=cfg.channel_display_name,
-            channel_account_name=cfg.channel_name,
+            channel_account_name=cfg.channel_account_name,
+            keep_tab_warm=keep_tab_warm,
         ) as driver:
             bs = BrowserSender(
                 outbox,
@@ -260,13 +328,14 @@ def cmd_drain(args: argparse.Namespace) -> int:
         live=args.live,
         local_cdp_port=args.cdp_port,
         coo_box=args.coo_box,
+        account_slug=args.account,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    conn, outbox, _ = open_runtime(Path(args.db))
+    conn, outbox, _ = open_runtime(Path(args.db), account_slug=args.account)
     try:
         counts = dict(conn.execute("SELECT state, count(*) FROM care_outbox GROUP BY state").fetchall())
         esc_pending = conn.execute("SELECT count(*) FROM care_escalations WHERE state='pending'").fetchone()[0]
@@ -287,10 +356,11 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_reenable(args: argparse.Namespace) -> int:
-    conn, outbox, _ = open_runtime(Path(args.db))
+    conn, outbox, _ = open_runtime(Path(args.db), account_slug=args.account)
     try:
+        outbox.set_flag("care_sender_hold_20261203", "applied")
         manual_reenable_sender(outbox, operator_id=args.operator)
-        print(json.dumps({"ok": True, "reenabled_by": args.operator}, ensure_ascii=False))
+        print(json.dumps({"ok": True, "account": args.account, "reenabled_by": args.operator}, ensure_ascii=False))
         return 0
     finally:
         conn.close()
@@ -298,7 +368,8 @@ def cmd_reenable(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="MoonieX Care Outbox & CareGate CLI (100% Winbox Outbound, 0 LINE Quota)")
-    p.add_argument("--db", default=str(DEFAULT_DB_PATH))
+    p.add_argument("--account", default="mooniex", help="Account slug: mooniex or black_liquidity")
+    p.add_argument("--db", default=None)
     p.add_argument("--coo-box", default=DEFAULT_COO_BOX)
     sub = p.add_subparsers(dest="subcmd", required=True)
 
@@ -353,6 +424,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if not args.db:
+        args.db = str(get_channel_profile(args.account).default_db_path)
     return args.func(args)
 
 

@@ -1,0 +1,530 @@
+"""Offline unit tests for the Unified Care 2-Gear Engine, Gemini->OpenRouter LLM Client,
+Tab-Safe Multi-Account OA Driver (`@mooniex` & `@484hmkqs`), and 20-Minute Gear-2 Holdtime.
+
+Covers CEO Architecture Order (2026-12-18 16:42 TH):
+1. Gemini API primary -> OpenRouter API fallback -> 0.80 confidence gate (ZERO `agy` CLI).
+2. Unified Care 2-Gear multi-account isolation (`mooniex` vs `black_liquidity`), strict BL brand
+   isolation, tab isolation protecting `@mooniex` Tab 0, `.chat-reverse` `already_replied` safety,
+   and cropped screenshot escalation to COO (`project_head-164a50c1`).
+3. 20-minute `standby_until` Gear-2 0-token watcher loop & holdtime extension on both Care
+   (`tools/care_runner.py`) and BL TikTok DM (`tools/bl_dm`).
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import io
+import json
+from pathlib import Path
+import sqlite3
+from typing import Any
+import urllib.error
+
+from lib.care.browser_sender import manual_reenable_sender, select_or_open_oa_tab
+from lib.care.channels import BLACK_LIQUIDITY_PROFILE, MOONIEX_PROFILE, get_channel_profile
+from lib.care.llm_client import generate_care_decision
+from tools import care_outbox, care_runner
+from tools.bl_dm.browser import DmMessage, ThreadState
+from tools.bl_dm.cli import run_defense, run_two_gear_defense_loop
+from tools.bl_dm.intent import load_config
+from tools.bl_dm.ledger import DMLedger
+
+
+def test_zero_agy_cli_in_care_runner():
+    """Rule 1: `agy` CLI binary lookup and `subprocess` invocation are completely removed."""
+    assert not hasattr(care_runner, "_find_agy_bin")
+    assert "subprocess" not in vars(care_runner)
+
+
+def test_gemini_primary_multimodal_and_openrouter_fallback(tmp_path: Path):
+    img_path = tmp_path / "chart.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+    calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+
+    def fake_gemini_ok(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        calls.append((url, dict(headers), payload))
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "action": "reply",
+                                        "confidence": 0.94,
+                                        "bubbles": ["สวัสดีครับ มีอะไรให้แอดมินดูแลแจ้งได้เลยครับ"],
+                                        "reason": "greeting",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    dec = generate_care_decision(
+        system_prompt="SYS",
+        user_prompt="USER",
+        media_files=[img_path],
+        env={"GEMINI_API_KEY": "gem-secret-test-key", "OPENROUTER_WORKER_API_KEY": "or-secret-test-key"},
+        http_post_fn=fake_gemini_ok,
+    )
+    assert dec["action"] == "reply"
+    assert dec["_provider"] == "gemini"
+    assert dec["_model_used"] == "gemini:gemini-2.5-flash"
+    assert len(calls) == 1
+    called_url, called_headers, called_payload = calls[0]
+    assert "gem-secret-test-key" not in called_url
+    assert called_headers["x-goog-api-key"] == "gem-secret-test-key"
+    parts = called_payload["contents"][0]["parts"]
+    assert len(parts) == 2 and "inlineData" in parts[1]
+    assert parts[1]["inlineData"]["mimeType"] == "image/png"
+
+    fallback_calls: list[str] = []
+
+    def fake_gemini_429_then_openrouter(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        fallback_calls.append(url)
+        if "generativelanguage.googleapis.com" in url:
+            raise urllib.error.HTTPError(
+                url=url,
+                code=429,
+                msg="Too Many Requests",
+                hdrs=None,  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error":"RESOURCE_EXHAUSTED gem-secret-test-key"}'),
+            )
+        assert url == "https://openrouter.ai/api/v1/chat/completions"
+        assert headers["Authorization"] == "Bearer or-secret-test-key"
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "action": "reply",
+                                "confidence": 0.91,
+                                "bubbles": ["รับทราบครับ แจ้งรายละเอียดเพิ่มเติมได้เลยครับ"],
+                                "reason": "openrouter_ok",
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                }
+            ]
+        }
+
+    fb_dec = generate_care_decision(
+        system_prompt="SYS",
+        user_prompt="USER",
+        media_files=[img_path],
+        env={"GEMINI_API_KEY": "gem-secret-test-key", "OPENROUTER_WORKER_API_KEY": "or-secret-test-key"},
+        http_post_fn=fake_gemini_429_then_openrouter,
+    )
+    assert fb_dec["action"] == "reply"
+    assert fb_dec["_provider"] == "openrouter"
+    assert len(fallback_calls) == 2
+    assert "gem-secret-test-key" not in fb_dec.get("_fallback_from", "")
+    assert "<REDACTED>" in fb_dec.get("_fallback_from", "")
+
+
+def test_low_confidence_reply_converts_to_escalation():
+    """Rule 1 Zero-Guessing Gate: any reply with confidence < 0.80 converts to `action='escalate'`."""
+
+    def fake_low_conf(url: str, headers: Any, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
+        return {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "action": "reply",
+                                        "confidence": 0.55,
+                                        "bubbles": ["น่าจะได้นะครับ"],
+                                        "reason": "unsure_about_policy",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+
+    dec = generate_care_decision(
+        system_prompt="SYS",
+        user_prompt="USER",
+        env={"GEMINI_API_KEY": "gem-key"},
+        http_post_fn=fake_low_conf,
+    )
+    assert dec["action"] == "escalate"
+    assert dec["bubbles"] == []
+    assert "low_confidence(0.55<0.80):unsure_about_policy" in dec["reason"]
+
+
+def test_tab_isolation_never_disturbs_mooniex_tab():
+    """Rule 2: Operating BLACK LIQUIDITY (`U99c5594629de944663aedf8a57396c14`) never navigates or closes
+    `@mooniex` Tab 0 (`U1434fa89bc696a8ba3e84e6fd6f8e70b`)."""
+
+    class FakePage:
+        def __init__(self, url: str):
+            self.url = url
+            self.navigated: list[str] = []
+            self.closed = False
+            self.viewport = None
+
+        def goto(self, url: str, timeout: int = 45000):
+            self.url = url
+            self.navigated.append(url)
+
+        def wait_for_timeout(self, ms: int):
+            pass
+
+        def set_viewport_size(self, vp: dict[str, int]):
+            self.viewport = vp
+
+        def close(self):
+            self.closed = True
+
+    mooniex_tab = FakePage(f"https://chat.line.biz/{MOONIEX_PROFILE.bot_id}/chat/Uabcdef0123456789abcdef0123456789")
+
+    class FakeCtx:
+        def __init__(self):
+            self.pages = [mooniex_tab]
+
+        def new_page(self) -> FakePage:
+            pg = FakePage("about:blank")
+            self.pages.append(pg)
+            return pg
+
+    ctx = FakeCtx()
+    bl_page, created_new = select_or_open_oa_tab(
+        ctx,
+        bot_id=BLACK_LIQUIDITY_PROFILE.bot_id,
+        oa_chat_url=BLACK_LIQUIDITY_PROFILE.oa_chat_url,
+    )
+    assert created_new is True
+    assert bl_page is not mooniex_tab
+    assert mooniex_tab.navigated == []
+    assert mooniex_tab.closed is False
+    assert bl_page.url == BLACK_LIQUIDITY_PROFILE.oa_chat_url
+
+    bl_page_again, created_again = select_or_open_oa_tab(
+        ctx,
+        bot_id=BLACK_LIQUIDITY_PROFILE.bot_id,
+        oa_chat_url=BLACK_LIQUIDITY_PROFILE.oa_chat_url,
+    )
+    assert created_again is False
+    assert bl_page_again is bl_page
+    assert len(ctx.pages) == 2
+
+
+def test_unified_care_black_liquidity_brand_isolation_and_already_replied_skip(tmp_path: Path, monkeypatch):
+    """Rule 2: `account_slug='black_liquidity'` skips threads ending with admin `out` bubble (`0` duplicate sends),
+    delivers BL Exness/XM links with 0 MoonieX brand leak, and holds/escalates brand leaks or MT5 checks with screenshot."""
+    monkeypatch.setattr(care_runner.care_inbox, "_load_claudeflow_supabase_creds", lambda *a, **k: (None, None))
+    monkeypatch.setattr(care_runner.care_inbox, "_load_line_access_token", lambda *a, **k: None)
+
+    bl_db = tmp_path / "care_bl_runtime.db"
+    conn0, outbox0, _ = care_outbox.open_runtime(bl_db, account_slug="black_liquidity")
+    manual_reenable_sender(outbox0, operator_id="offline-test")
+    conn0.close()
+
+    escalations: list[dict[str, Any]] = []
+    monkeypatch.setattr(care_outbox, "notify_coo_escalation", lambda **kw: escalations.append(kw) or True)
+    drains: list[dict[str, Any]] = []
+
+    oa_threads = [
+        {"name": "Trader Answered", "unread": 0, "time": "16.24 น.", "preview": "ส่งเลข MT5 มาเช็กได้เลยครับ"},
+        {"name": "Trader Exness Link", "unread": 1, "time": "16.30 น.", "preview": "มาขอลิงก์สมัคร Exness ครับ"},
+    ]
+    oa_chats = {
+        "Trader Answered": {
+            "ok": True,
+            "chat": "Trader Answered",
+            "chat_id": "U11111111111111111111111111111111",
+            "text": "มาขอลิงก์ครับ\nส่งลิงก์ให้แล้วครับ",
+            "last_direction": "out",
+            "last_message_id": "m-out-1",
+            "messages": [
+                {"direction": "in", "msg_id": "m-in-1", "kind": "text", "text": "มาขอลิงก์ครับ", "time": "16.20 น."},
+                {"direction": "out", "msg_id": "m-out-1", "kind": "text", "text": "ส่งลิงก์ให้แล้วครับ", "time": "16.24 น."},
+            ],
+        },
+        "Trader Exness Link": {
+            "ok": True,
+            "chat": "Trader Exness Link",
+            "chat_id": "U22222222222222222222222222222222",
+            "text": "มาขอลิงก์สมัคร Exness ครับ",
+            "last_direction": "in",
+            "last_message_id": "m-in-2",
+            "messages": [
+                {"direction": "in", "msg_id": "m-in-2", "kind": "text", "text": "มาขอลิงก์สมัคร Exness ครับ", "time": "16.30 น."},
+            ],
+        },
+    }
+
+    res = care_runner.run_hourly_batch(
+        db_path=bl_db,
+        account_slug="black_liquidity",
+        live_send=True,
+        force_outside_hours=True,
+        fetch_ready_fn=lambda **k: {"ok": True, "rows": []},
+        fetch_oa_fn=lambda **k: {"ok": True, "threads": oa_threads},
+        read_oa_fn=lambda name: oa_chats[name],
+        drain_fn=lambda **k: drains.append(k) or {"ok": True},
+    )
+    assert res["status"] == "processed"
+    assert [t["display_name"] for t in res["threads"]] == ["Trader Exness Link"]
+    assert res["threads"][0]["action"] == "reply"
+    assert res["threads"][0]["standby_until"] is not None
+    assert drains[-1]["live"] is True
+    assert escalations == []
+
+    with sqlite3.connect(bl_db) as conn:
+        row = conn.execute("SELECT channel_basic_id, state, payload_json FROM care_outbox").fetchone()
+        assert row[0] == "@484hmkqs"
+        assert row[1] == "queued"
+        sent_texts = "\n".join(m["text"] for m in json.loads(row[2]))
+        assert "https://one.exnessonelink.com/a/111155019/?campaign=45776" in sent_texts
+        assert "mooniex" not in sent_texts.lower()
+        assert "น้องมูน" not in sent_texts
+
+    shot_file = tmp_path / "shot.png"
+    shot_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+    oa_threads_mt5 = [
+        {"name": "Trader Verify", "unread": 1, "time": "16.35 น.", "preview": "เปิดพอร์ตเสร็จแล้วครับ 195443210"},
+    ]
+    oa_chats["Trader Verify"] = {
+        "ok": True,
+        "chat": "Trader Verify",
+        "chat_id": "U33333333333333333333333333333333",
+        "text": "เปิดพอร์ตเสร็จแล้วครับ 195443210",
+        "last_direction": "in",
+        "last_message_id": "m-in-3",
+        "messages": [
+            {"direction": "in", "msg_id": "m-in-3", "kind": "text", "text": "เปิดพอร์ตเสร็จแล้วครับ 195443210", "time": "16.35 น."},
+        ],
+    }
+    res_esc = care_runner.run_hourly_batch(
+        db_path=bl_db,
+        account_slug="black_liquidity",
+        live_send=True,
+        force_outside_hours=True,
+        coo_box="mac:project_head-164a50c1",
+        fetch_ready_fn=lambda **k: {"ok": True, "rows": []},
+        fetch_oa_fn=lambda **k: {"ok": True, "threads": oa_threads_mt5},
+        read_oa_fn=lambda name: oa_chats[name],
+        drain_fn=lambda **k: {"ok": True},
+        screenshot_fn=lambda dname, **k: str(shot_file),
+    )
+    assert res_esc["threads"][0]["action"] == "held:escalate"
+    assert len(escalations) == 1
+    assert escalations[0]["account_slug"] == "black_liquidity"
+    assert escalations[0]["screenshot_path"] == str(shot_file)
+    assert "195443210" in escalations[0]["reason"]
+
+
+def test_care_two_gear_20m_standby_zero_token_idle_and_fast_reply(tmp_path: Path, monkeypatch):
+    """Rule 3 (Care): Gear-2 20-minute `standby_until` polls every 25s with 0 tokens while idle,
+    immediately answers when customer replies within 20 minutes, and extends `standby_until`."""
+    monkeypatch.setattr(care_runner.care_inbox, "_load_claudeflow_supabase_creds", lambda *a, **k: (None, None))
+    monkeypatch.setattr(care_runner.care_inbox, "_load_line_access_token", lambda *a, **k: None)
+    monkeypatch.setattr(care_outbox, "notify_coo_escalation", lambda **k: True)
+
+    bl_db = tmp_path / "bl_2gear.db"
+    conn0, outbox0, _ = care_outbox.open_runtime(bl_db, account_slug="black_liquidity")
+    manual_reenable_sender(outbox0, operator_id="offline-test")
+    conn0.close()
+
+    cur_clock = [datetime(2026, 12, 18, 9, 0, 0, tzinfo=timezone.utc)]
+    read_calls: list[str] = []
+
+    sidebar_state = {
+        "name": "Active Trader",
+        "unread": 1,
+        "time": "16.00 น.",
+        "preview": "มาขอลิงก์ครับ",
+    }
+    chat_state = {
+        "ok": True,
+        "chat": "Active Trader",
+        "chat_id": "U44444444444444444444444444444444",
+        "text": "มาขอลิงก์ครับ",
+        "last_direction": "in",
+        "last_message_id": "msg-1",
+        "messages": [
+            {"direction": "in", "msg_id": "msg-1", "kind": "text", "text": "มาขอลิงก์ครับ", "time": "16.00 น."},
+        ],
+    }
+
+    tick_counter = [0]
+
+    def fake_sleep(sec: float):
+        tick_counter[0] += 1
+        cur_clock[0] = cur_clock[0] + timedelta(seconds=sec)
+        if tick_counter[0] == 1:
+            sidebar_state["unread"] = 0
+            sidebar_state["preview"] = "สวัสดีครับ รับลิงก์สมัครของโบรกไหนดีครับ Exness หรือ XM พิมพ์บอกผมได้เลยครับ"
+        elif tick_counter[0] == 2:
+            sidebar_state["unread"] = 0
+            sidebar_state["preview"] = "XM ครับ"
+            chat_state["last_message_id"] = "msg-2"
+            chat_state["messages"] = [
+                {"direction": "in", "msg_id": "msg-1", "kind": "text", "text": "มาขอลิงก์ครับ", "time": "16.00 น."},
+                {
+                    "direction": "out",
+                    "msg_id": "msg-out-1",
+                    "kind": "text",
+                    "text": "สวัสดีครับ รับลิงก์สมัครของโบรกไหนดีครับ Exness หรือ XM พิมพ์บอกผมได้เลยครับ",
+                    "time": "16.00 น.",
+                },
+                {"direction": "in", "msg_id": "msg-2", "kind": "text", "text": "XM ครับ", "time": "16.01 น."},
+            ]
+
+    res = care_runner.run_two_gear_care(
+        db_path=bl_db,
+        account_slug="black_liquidity",
+        live_send=True,
+        force_outside_hours=True,
+        standby_seconds=1200,
+        standby_interval_s=25.0,
+        max_standby_ticks=2,
+        fetch_ready_fn=lambda **k: {"ok": True, "rows": []},
+        fetch_oa_fn=lambda **k: {"ok": True, "threads": [dict(sidebar_state)]},
+        read_oa_fn=lambda name: read_calls.append(name) or dict(chat_state),
+        drain_fn=lambda **k: {"ok": True},
+        clock_fn=lambda: cur_clock[0],
+        sleep_fn=fake_sleep,
+    )
+    assert res["gear2_ticks"] == 2
+    assert res["gear2_rounds_processed"] == 1
+    assert res["active_standby_remaining"] == 1
+    assert len(read_calls) == 2
+
+    with sqlite3.connect(bl_db) as conn:
+        payloads = [row[0] for row in conn.execute("SELECT payload_json FROM care_outbox ORDER BY id").fetchall()]
+        assert len(payloads) == 2
+        second_turn_text = "\n".join(m["text"] for m in json.loads(payloads[1]))
+        assert get_channel_profile("black_liquidity").partner_config["xm_link"] in second_turn_text
+        assert "\n898DY" in second_turn_text
+
+
+def test_bl_dm_two_gear_20m_standby_holdtime(tmp_path: Path):
+    """Rule 3 (`tools/bl_dm`): live reply stamps `standby_until = now + 20m`; Gear-2 loop answers
+    customer follow-up within 20 minutes and skips idle ticks with 0 thread opens."""
+    state_dir = tmp_path / "bl_dm_state"
+    config = load_config()
+    cur_clock = [datetime(2026, 12, 18, 8, 0, 0, tzinfo=timezone.utc)]
+
+    class FakeBlDmBrowser:
+        dry_run = False
+
+        def __init__(self, rows_ref: list[dict[str, Any]], threads_ref: dict[str, ThreadState], opens_ref: list[str], sent_ref: list[tuple[str, list[str]]]):
+            self._rows = rows_ref
+            self._threads = threads_ref
+            self._opens = opens_ref
+            self._sent = sent_ref
+
+        def read_inbox(self, limit: int = 10, *, include_requests: bool = True) -> list[dict[str, Any]]:
+            return [dict(r) for r in self._rows[:limit]]
+
+        def read_conversation(self, conv_id: str, *, allow_unread: bool = False, folder: str = "auto") -> ThreadState:
+            self._opens.append(conv_id)
+            return self._threads[conv_id]
+
+        def reply_conversation(self, conv_id: str, parts: list[str], *, folder: str = "auto") -> dict[str, Any]:
+            self._sent.append((conv_id, list(parts)))
+            return {"conv_id": conv_id, "handle": "trader_one", "parts": parts, "sent_parts": len(parts), "status": "sent"}
+
+        def close(self) -> None:
+            pass
+
+    inbox_rows = [
+        {"conv_id": "conv-101", "handle": "trader_one", "folder": "inbox", "unread": True, "preview_text": "สนใจรับรีเบต Exness ครับ"},
+    ]
+    threads = {
+        "conv-101": ThreadState(
+            handle="trader_one",
+            conv_id="conv-101",
+            folder="inbox",
+            exists=True,
+            messages=[DmMessage(direction="in", text="สนใจรับรีเบต Exness ครับ", kind="text")],
+        )
+    }
+    opens: list[str] = []
+    sent: list[tuple[str, list[str]]] = []
+
+    with DMLedger(state_dir) as ledger:
+        b1 = FakeBlDmBrowser(inbox_rows, threads, opens, sent)
+        g1 = run_defense(
+            [],
+            ledger=ledger,
+            config=config,
+            browser=b1,  # type: ignore[arg-type]
+            private_vars={},
+            live=True,
+            conv_targets=inbox_rows,
+            engine="lunar",
+            standby_seconds=1200,
+        )
+        assert g1["handled"][0]["action"] == "replied"
+        assert g1["handled"][0]["standby_until"] != ""
+        assert len(ledger.list_active_standby(now=cur_clock[0])) == 1
+        last_out_line = sent[-1][1][-1].splitlines()[-1]
+
+        tick_idx = [0]
+
+        def fake_dm_sleep(sec: float):
+            tick_idx[0] += 1
+            cur_clock[0] = cur_clock[0] + timedelta(seconds=sec)
+            if tick_idx[0] == 1:
+                inbox_rows[0] = {
+                    "conv_id": "conv-101",
+                    "handle": "trader_one",
+                    "folder": "inbox",
+                    "unread": False,
+                    "preview_text": last_out_line,
+                }
+            elif tick_idx[0] == 2:
+                inbox_rows[0] = {
+                    "conv_id": "conv-101",
+                    "handle": "trader_one",
+                    "folder": "inbox",
+                    "unread": False,
+                    "preview_text": "มีบัญชีอยู่แล้วครับ",
+                }
+                threads["conv-101"] = ThreadState(
+                    handle="trader_one",
+                    conv_id="conv-101",
+                    folder="inbox",
+                    exists=True,
+                    messages=[
+                        DmMessage(direction="in", text="สนใจรับรีเบต Exness ครับ", kind="text"),
+                        DmMessage(direction="out", text="\n".join(sent[0][1]), kind="text"),
+                        DmMessage(direction="in", text="มีบัญชีอยู่แล้วครับ", kind="text"),
+                    ],
+                )
+
+        g2 = run_two_gear_defense_loop(
+            ledger=ledger,
+            config=config,
+            browser_factory=lambda: FakeBlDmBrowser(inbox_rows, threads, opens, sent),  # type: ignore[return-value]
+            private_vars={},
+            live=True,
+            limit=5,
+            engine="lunar",
+            gear2_seconds=1200,
+            gear2_interval_s=25.0,
+            max_gear2_ticks=2,
+            clock_fn=lambda: cur_clock[0],
+            sleep_fn=fake_dm_sleep,
+        )
+        assert g2["gear2_ticks"] == 2
+        assert g2["gear2_replied_count"] == 1
+        assert len(sent) == 2
+        assert opens == ["conv-101", "conv-101"]

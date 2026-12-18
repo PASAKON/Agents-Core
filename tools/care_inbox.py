@@ -823,46 +823,81 @@ def _ensure_oa_tunnel_local(local_port: int = 19285, remote_port: int = 9285) ->
         return False
 
 
-def fetch_oa_list_local(*, limit: int = 20, cdp_port: int = 19285) -> dict[str, Any]:
+def fetch_oa_list_local(
+    *,
+    limit: int = 20,
+    cdp_port: int = 19285,
+    account_slug: str = "mooniex",
+) -> dict[str, Any]:
     """Read-only list of recent threads from LINE OA Manager (`winbox:9285` via tunnel)."""
+    from lib.care.channels import get_channel_profile
+
+    profile = get_channel_profile(account_slug)
     if not _ensure_oa_tunnel_local(cdp_port, 9285):
         return {"ok": False, "error": "oa_browser_home_unreachable_winbox_9285", "threads": []}
 
+    lock_cm = None
+    try:
+        from tools.home_lock import home_lock
+
+        lock_cm = home_lock("home:winbox:9285", purpose=f"care_inbox_list_{profile.account_slug}", wait_s=45)
+        lock_cm.__enter__()
+    except Exception:  # noqa: BLE001
+        lock_cm = None
+
     from playwright.sync_api import sync_playwright
 
-    with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
-        page = browser.contexts[0].new_page()
-        # The winbox OA window is ~500px: the list collapses to avatars and every thread reads blank (3 Dec).
-        page.set_viewport_size({"width": 1400, "height": 900})
-        try:
-            page.goto(OA_CHAT_URL, timeout=45000)
-            page.wait_for_timeout(5500)
-            body_txt = page.locator("body").inner_text()
-            if OA_DISPLAY_NAME not in body_txt:
-                return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel", "threads": []}
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            page = browser.contexts[0].new_page()
+            # The winbox OA window is ~500px: the list collapses to avatars and every thread reads blank (3 Dec).
+            page.set_viewport_size({"width": 1400, "height": 900})
+            try:
+                page.goto(profile.oa_chat_url, timeout=45000)
+                page.wait_for_timeout(5500)
+                body_txt = page.locator("body").inner_text()
+                if profile.channel_display_name not in body_txt:
+                    return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel", "threads": []}
 
-            threads = page.evaluate(
-                """(maxItems) => {
-                  const items = [...document.querySelectorAll('.list-group-item')].slice(0, maxItems);
-                  return items.map((el, idx) => {
-                    const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
-                    const badge = el.querySelector('.badge, [class*="badge"]');
-                    const unread = badge ? parseInt(badge.innerText.trim(), 10) || 0 : 0;
-                    return {
-                      index: idx,
-                      name: lines[0] || '',
-                      time: lines.length > 2 ? lines[lines.length - 1] : (lines[1] || ''),
-                      preview: lines.length > 2 ? lines.slice(1, -1).join(' ') : (lines[1] || ''),
-                      unread: unread
-                    };
-                  });
-                }""",
-                limit,
-            )
-            return {"ok": True, "source": "oa:line-oa-win:9285", "threads": threads}
-        finally:
-            page.close()
+                threads = page.evaluate(
+                    """(maxItems) => {
+                      const chatItems = [...document.querySelectorAll('.list-group-item-chat')];
+                      const items = (chatItems.length > 0 ? chatItems : [...document.querySelectorAll('.list-group-item')]).slice(0, maxItems);
+                      return items.map((el, idx) => {
+                        const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                        const badge = el.querySelector('.badge, [class*="badge"]');
+                        let unread = 0;
+                        if (badge) {
+                          const n = parseInt((badge.innerText || '').trim(), 10);
+                          unread = Number.isFinite(n) && n > 0 ? n : 1;
+                        }
+                        return {
+                          index: idx,
+                          name: lines[0] || '',
+                          time: lines.length > 2 ? lines[lines.length - 1] : (lines[1] || ''),
+                          preview: lines.length > 2 ? lines.slice(1, -1).join(' ') : (lines[1] || ''),
+                          unread: unread
+                        };
+                      });
+                    }""",
+                    limit,
+                )
+                threads = [t for t in (threads or []) if str(t.get("name") or "").strip()]
+                return {
+                    "ok": True,
+                    "source": "oa:line-oa-win:9285",
+                    "account_slug": profile.account_slug,
+                    "threads": threads,
+                }
+            finally:
+                page.close()
+    finally:
+        if lock_cm is not None:
+            try:
+                lock_cm.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def read_oa_chat_local(
@@ -871,72 +906,216 @@ def read_oa_chat_local(
     download_media: bool = False,
     out_dir: str | None = None,
     cdp_port: int = 19285,
+    account_slug: str = "mooniex",
 ) -> dict[str, Any]:
-    """Read-only full chat read + optional media screenshot capture for one customer thread."""
+    """Read-only full chat read + structured bubble direction (`in`/`out`) + optional media capture."""
+    from lib.care.channels import get_channel_profile
+
+    profile = get_channel_profile(account_slug)
     if not _ensure_oa_tunnel_local(cdp_port, 9285):
         return {"ok": False, "error": "oa_browser_home_unreachable_winbox_9285"}
+
+    lock_cm = None
+    try:
+        from tools.home_lock import home_lock
+
+        lock_cm = home_lock("home:winbox:9285", purpose=f"care_inbox_read_{profile.account_slug}", wait_s=45)
+        lock_cm.__enter__()
+    except Exception:  # noqa: BLE001
+        lock_cm = None
 
     from playwright.sync_api import sync_playwright
 
     slug = _slugify(chat_name)
-    media_dir = Path(out_dir) if out_dir else (WORK_CARE_CONTABO / "media" / slug)
+    media_dir = Path(out_dir) if out_dir else (WORK_CARE_CONTABO / "media" / profile.account_slug / slug)
 
-    with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
-        page = browser.contexts[0].new_page()
-        # The winbox OA window is ~500px: the list collapses to avatars and every thread reads blank (3 Dec).
-        page.set_viewport_size({"width": 1400, "height": 900})
-        try:
-            page.goto(OA_CHAT_URL, timeout=45000)
-            page.wait_for_timeout(5500)
-            body_txt = page.locator("body").inner_text()
-            if OA_DISPLAY_NAME not in body_txt:
-                return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel"}
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            page = browser.contexts[0].new_page()
+            # The winbox OA window is ~500px: the list collapses to avatars and every thread reads blank (3 Dec).
+            page.set_viewport_size({"width": 1400, "height": 900})
+            try:
+                page.goto(profile.oa_chat_url, timeout=45000)
+                page.wait_for_timeout(5500)
+                body_txt = page.locator("body").inner_text()
+                if profile.channel_display_name not in body_txt:
+                    return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel"}
 
-            page.get_by_text(chat_name, exact=True).first.click(timeout=8000)
-            page.wait_for_timeout(3500)
-            active_name = page.evaluate(
-                "(() => { const a = document.querySelector('.list-group-item.active'); return a ? a.innerText.split('\\n')[0].trim() : ''; })()"
-            )
-            if active_name != chat_name.strip():
+                page.get_by_text(chat_name, exact=True).first.click(timeout=8000)
+                page.wait_for_timeout(3200)
+                active_name = page.evaluate(
+                    """(() => {
+                        const h4 = document.querySelector('#content-secondary h4');
+                        if (h4 && h4.innerText.trim()) return h4.innerText.trim();
+                        const a = document.querySelector('.list-group-item.active');
+                        return a ? a.innerText.split('\\n')[0].trim() : '';
+                    })()"""
+                )
+                if active_name != chat_name.strip():
+                    return {
+                        "ok": False,
+                        "error": f"header_mismatch: expected {chat_name!r}, got {active_name!r}",
+                    }
+
+                cur_url = str(page.url or "")
+                m_cid = re.search(r"/chat/(U[0-9a-f]{32})\b", cur_url, re.IGNORECASE)
+                chat_id = m_cid.group(1) if m_cid else ""
+
+                pane_text = page.evaluate(
+                    """() => {
+                      const main = document.querySelector('#content-secondary, main, .chat-body, [class*="chat-content"]') || document.body;
+                      return main.innerText;
+                    }"""
+                )
+                raw_bubbles = page.evaluate(
+                    """() => {
+                      const container = document.querySelector('#content-secondary') || document.body;
+                      const bodies = [...container.querySelectorAll('.chat-body')];
+                      return bodies.map((el) => {
+                        const chatWrap = el.closest('.chat');
+                        const isOut = !!(chatWrap && chatWrap.classList.contains('chat-reverse'));
+                        const msgId = el.getAttribute('data-id') || '';
+                        const txtEl = el.querySelector('.chat-item-text');
+                        const text = txtEl ? (txtEl.innerText || '').trim() : '';
+                        const subEl = el.querySelector('.chat-sub');
+                        const time = subEl ? (subEl.innerText || '').replace(/\\u00a0/g, ' ').trim() : '';
+                        const main = el.querySelector('.chat-main, .chat-item') || el;
+                        let kind = 'text';
+                        if (!text) {
+                          if (main.querySelector('[class*="sticker"]')) kind = 'sticker';
+                          else if (main.querySelector('video, [class*="video"]')) kind = 'video';
+                          else if (main.querySelector('audio, [class*="audio"], [class*="voice"]')) kind = 'audio';
+                          else if (main.querySelector('[class*="file"]')) kind = 'file';
+                          else if (main.querySelector('img')) kind = 'image';
+                          else kind = 'unknown';
+                        }
+                        return {
+                          direction: isOut ? 'out' : 'in',
+                          msg_id: msgId,
+                          kind: kind,
+                          text: text,
+                          time: time,
+                        };
+                      });
+                    }"""
+                ) or []
+                messages = [
+                    dict(b)
+                    for b in raw_bubbles
+                    if str(b.get("text") or "").strip() or str(b.get("kind") or "text") != "unknown"
+                ]
+                last_direction = str(messages[-1]["direction"]) if messages else ""
+                last_mid = ""
+                if messages:
+                    raw_mid = str(messages[-1].get("msg_id") or "").strip()
+                    last_tail = f"{last_direction}:{messages[-1].get('text') or messages[-1].get('kind')}"
+                    last_mid = raw_mid or ("bubble:" + hashlib.sha256(last_tail.encode("utf-8")).hexdigest()[:24])
+
+                saved_media: list[str] = []
+                if download_media:
+                    media_dir.mkdir(parents=True, exist_ok=True)
+                    os.chmod(media_dir, 0o700)
+                    els = page.locator("#content-secondary img, #content-secondary video")
+                    count = els.count()
+                    idx_saved = 0
+                    for i in range(count):
+                        el = els.nth(i)
+                        box = el.bounding_box()
+                        if not box or box["width"] < 110 or box["height"] < 110:
+                            continue
+                        idx_saved += 1
+                        fpath = media_dir / f"media-{idx_saved:02d}.png"
+                        el.screenshot(path=str(fpath))
+                        os.chmod(fpath, 0o600)
+                        saved_media.append(str(fpath))
+
                 return {
-                    "ok": False,
-                    "error": f"header_mismatch: expected {chat_name!r}, got {active_name!r}",
+                    "ok": True,
+                    "source": "oa:line-oa-win:9285",
+                    "account_slug": profile.account_slug,
+                    "chat": active_name,
+                    "chat_id": chat_id,
+                    "text": pane_text,
+                    "messages": messages,
+                    "last_direction": last_direction,
+                    "last_message_id": last_mid,
+                    "media_files": saved_media,
                 }
+            finally:
+                page.close()
+    finally:
+        if lock_cm is not None:
+            try:
+                lock_cm.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
 
-            pane_text = page.evaluate(
-                """() => {
-                  const main = document.querySelector('main, .chat-body, [class*="chat-content"]') || document.body;
-                  return main.innerText;
-                }"""
-            )
-            saved_media: list[str] = []
-            if download_media:
-                media_dir.mkdir(parents=True, exist_ok=True)
-                os.chmod(media_dir, 0o700)
-                els = page.locator("img, video")
-                count = els.count()
-                idx_saved = 0
-                for i in range(count):
-                    el = els.nth(i)
-                    box = el.bounding_box()
-                    if not box or box["width"] < 110 or box["height"] < 110:
-                        continue
-                    idx_saved += 1
-                    fpath = media_dir / f"media-{idx_saved:02d}.png"
-                    el.screenshot(path=str(fpath))
-                    os.chmod(fpath, 0o600)
-                    saved_media.append(str(fpath))
 
-            return {
-                "ok": True,
-                "source": "oa:line-oa-win:9285",
-                "chat": active_name,
-                "text": pane_text,
-                "media_files": saved_media,
-            }
-        finally:
-            page.close()
+def capture_oa_chat_screenshot_local(
+    chat_name: str,
+    *,
+    out_path: Path,
+    cdp_port: int = 19285,
+    account_slug: str = "mooniex",
+) -> str:
+    """Capture a cropped PNG screenshot of `#content-secondary` (right chat pane, excluding customer list)
+    for COO escalation context (`0o600` permissions)."""
+    from lib.care.channels import get_channel_profile
+
+    profile = get_channel_profile(account_slug)
+    if not _ensure_oa_tunnel_local(cdp_port, 9285):
+        return ""
+
+    lock_cm = None
+    try:
+        from tools.home_lock import home_lock
+
+        lock_cm = home_lock("home:winbox:9285", purpose=f"care_escalation_shot_{profile.account_slug}", wait_s=30)
+        lock_cm.__enter__()
+    except Exception:  # noqa: BLE001
+        lock_cm = None
+
+    from playwright.sync_api import sync_playwright
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_path.parent, 0o700)
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            page = browser.contexts[0].new_page()
+            page.set_viewport_size({"width": 1400, "height": 900})
+            try:
+                page.goto(profile.oa_chat_url, timeout=45000)
+                page.wait_for_timeout(5000)
+                body_txt = page.locator("body").inner_text()
+                if profile.channel_display_name not in body_txt:
+                    return ""
+                if chat_name.strip():
+                    loc = page.get_by_text(chat_name.strip(), exact=True)
+                    if loc.count() > 0:
+                        loc.first.click(timeout=8000)
+                        page.wait_for_timeout(2500)
+                pane = page.locator("#content-secondary")
+                if pane.count() > 0 and pane.first.bounding_box():
+                    pane.first.screenshot(path=str(out_path))
+                else:
+                    page.screenshot(
+                        path=str(out_path),
+                        clip={"x": 380, "y": 0, "width": 1020, "height": 900},
+                    )
+                os.chmod(out_path, 0o600)
+                return str(out_path)
+            finally:
+                page.close()
+    except Exception:  # noqa: BLE001
+        return ""
+    finally:
+        if lock_cm is not None:
+            try:
+                lock_cm.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _delegate_to_contabo(argv: list[str]) -> int:
@@ -952,6 +1131,7 @@ def run_list_cascade(
     mode: str,
     limit: int,
     status: str | None = None,
+    account_slug: str = "mooniex",
     include_oa_always: bool = False,
     include_db_always: bool = False,
     auto_fn: Callable[..., dict[str, Any]] = fetch_auto_queue_local,
@@ -959,8 +1139,17 @@ def run_list_cascade(
     db_fn: Callable[..., dict[str, Any]] = fetch_db_threads_local,
 ) -> dict[str, Any]:
     """Execute 3-tier list cascade (`auto` -> `oa` -> `db`) according to `mode`."""
+    import functools
+
+    if auto_fn is fetch_auto_queue_local:
+        auto_fn = functools.partial(fetch_auto_queue_local, account_slug=account_slug)
+    if oa_fn is fetch_oa_list_local:
+        oa_fn = functools.partial(fetch_oa_list_local, account_slug=account_slug)
+    if db_fn is fetch_db_threads_local:
+        db_fn = functools.partial(fetch_db_threads_local, account_slug=account_slug)
     result: dict[str, Any] = {
         "mode_requested": mode,
+        "account_slug": account_slug,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     if mode == "auto":
@@ -1015,6 +1204,7 @@ def run_read_cascade(
     chat: str,
     *,
     mode: str,
+    account_slug: str = "mooniex",
     download_media: bool = False,
     out_dir: str | None = None,
     extra_message_ids: list[str] | None = None,
@@ -1022,6 +1212,12 @@ def run_read_cascade(
     db_read_fn: Callable[..., dict[str, Any]] = read_db_chat_local,
 ) -> dict[str, Any]:
     """Execute read with automatic fallback from `oa` (`winbox:9285`) to `db` (`claudeflow_conversations` + LINE Content API)."""
+    import functools
+
+    if oa_read_fn is read_oa_chat_local:
+        oa_read_fn = functools.partial(read_oa_chat_local, account_slug=account_slug)
+    if db_read_fn is read_db_chat_local:
+        db_read_fn = functools.partial(read_db_chat_local, account_slug=account_slug)
     if mode == "db" or _LINE_SENDER_RE.match(chat.strip()):
         return db_read_fn(
             chat,
@@ -1048,7 +1244,7 @@ def run_read_cascade(
 
 def cmd_list(args: argparse.Namespace) -> int:
     if not is_contabo():
-        fwd = ["list", "--mode", args.mode, "--limit", str(args.limit)]
+        fwd = ["--account", args.account, "list", "--mode", args.mode, "--limit", str(args.limit)]
         if args.status:
             fwd.extend(["--status", args.status])
         if args.include_oa_always:
@@ -1063,6 +1259,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         mode=args.mode,
         limit=args.limit,
         status=args.status,
+        account_slug=args.account,
         include_oa_always=args.include_oa_always,
         include_db_always=args.include_db_always,
     )
@@ -1121,7 +1318,7 @@ def _format_list_human(result: dict[str, Any]) -> str:
 
 def cmd_read(args: argparse.Namespace) -> int:
     if not is_contabo():
-        fwd = ["read", "--chat", args.chat, "--mode", args.mode]
+        fwd = ["--account", args.account, "read", "--chat", args.chat, "--mode", args.mode]
         if args.download_media:
             fwd.append("--download-media")
         if args.out_dir:
@@ -1135,6 +1332,7 @@ def cmd_read(args: argparse.Namespace) -> int:
     res = run_read_cascade(
         args.chat,
         mode=args.mode,
+        account_slug=args.account,
         download_media=args.download_media,
         out_dir=args.out_dir,
         extra_message_ids=args.message_id,
@@ -1276,6 +1474,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="MoonieX Care Unified 3-Tier CLI (auto care_queue + OA Manager + DB/LINE Content API)"
     )
+    p.add_argument("--account", default="mooniex", help="Account slug: mooniex or black_liquidity")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
     p_list = sub.add_parser("list", help="List recent customer chats/items (auto, oa, db, or automatic cascade)")
