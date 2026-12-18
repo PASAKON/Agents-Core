@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-96 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 22 · Standard 17 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
+97 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 22 · Standard 18 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -96,6 +96,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | name | owner | audience | what it is |
 |---|---|---|---|
 | `CMO_Standard_BlackLiquidity_Script` | CMO | cmo, cto, script_writer, developer | Write the Thai script for a BLACK LIQUIDITY episode — the AI-avatar TikTok channel that exposes Forex and Ponzi scams. Use this whenever… |
+| `CMO_Standard_ChannelVisualKit` | CMO | cmo, project_head, video_editor, web_designer, browser_operator | Multi-platform channel visual kit (Linktree, YouTube, Facebook, LINE OA, OpenChat 9:16 cover, dual-admin avatars, clip grid safe-zone… |
 | `CMO_Standard_Film_PromptFormat` | CMO | cmo, cto, script_writer, prompt_engineer, browser_operator | How a shot prompt file is written, for every video engine: two zones (notes / paste block), the order of the paste block, one name per… |
 | `CMO_Standard_GobAndG_LineVoice` | CMO | all | CEO Mentor.Gob & Mentor.G conversational voice for LINE OpenChat groups (MoonieX VIP, MoonieX TradeTech, TTTM): 1-3 short bubbles, ครับ… |
 | `CMO_Standard_HumanVoice_BrandMatrix` | CMO | all | TH/EN human-writing spec (social, TikTok video text, FB posts, chat, formal docs) and the complete Spoken/On-Screen/Written/Formal Brand… |
