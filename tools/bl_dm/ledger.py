@@ -245,6 +245,12 @@ class DMLedger:
                 value TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS typing_settle (
+                conv_key TEXT PRIMARY KEY,
+                preview_norm TEXT NOT NULL,
+                last_changed_at TEXT NOT NULL
+            );
             """
         )
         existing_cols = {
@@ -482,6 +488,78 @@ class DMLedger:
         updated = self.get_conversation(user_handle=user_handle)
         assert updated is not None
         return updated
+
+    def clear_needs_human(self, user_handle: str, *, now_iso: str | None = None) -> None:
+        """Clear `needs_human = 0` once an operator/admin has manually answered the thread."""
+        conv = self.get_conversation(user_handle=user_handle)
+        if conv is None or int(conv.get("needs_human") or 0) == 0:
+            return
+        ts = now_iso or utc_now_iso()
+        self._conn.execute(
+            "UPDATE conversations SET needs_human = 0, needs_human_reason = NULL, updated_at = ? WHERE id = ?",
+            (ts, conv["id"]),
+        )
+        self._conn.commit()
+
+    def check_typing_settled(
+        self,
+        conv_key: str,
+        preview_norm: str,
+        *,
+        settle_seconds: float,
+        now: datetime | None = None,
+    ) -> tuple[bool, float]:
+        """Quiet Typing-Settle Debounce (CEO UX Rule 2026-12-19):
+        Wait until `preview_norm` remains unchanged for `>= settle_seconds` (75s) before opening & replying."""
+        ckey = (conv_key or "").strip()
+        pnorm = (preview_norm or "").strip()
+        if settle_seconds <= 0 or not ckey or not pnorm:
+            return True, 0.0
+        ref = (now or utc_now()).astimezone(timezone.utc)
+        ref_iso = ref.isoformat(timespec="seconds").replace("+00:00", "Z")
+        row = self._conn.execute(
+            "SELECT preview_norm, last_changed_at FROM typing_settle WHERE conv_key = ?",
+            (ckey,),
+        ).fetchone()
+        if row is None or str(row["preview_norm"]) != pnorm:
+            self._conn.execute(
+                """
+                INSERT INTO typing_settle(conv_key, preview_norm, last_changed_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(conv_key) DO UPDATE SET
+                    preview_norm = excluded.preview_norm,
+                    last_changed_at = excluded.last_changed_at
+                """,
+                (ckey, pnorm, ref_iso),
+            )
+            self._conn.commit()
+            return False, float(settle_seconds)
+
+        changed_dt = parse_utc_iso(str(row["last_changed_at"]))
+        if changed_dt is None:
+            self._conn.execute("DELETE FROM typing_settle WHERE conv_key = ?", (ckey,))
+            self._conn.commit()
+            return True, 0.0
+        elapsed = (ref - changed_dt).total_seconds()
+        if elapsed >= float(settle_seconds):
+            self._conn.execute("DELETE FROM typing_settle WHERE conv_key = ?", (ckey,))
+            self._conn.commit()
+            return True, 0.0
+        return False, max(0.0, float(settle_seconds) - elapsed)
+
+    def count_pending_typing_settle(
+        self,
+        *,
+        max_age_s: float = 600.0,
+        now: datetime | None = None,
+    ) -> int:
+        ref = (now or utc_now()).astimezone(timezone.utc)
+        cutoff_iso = (ref - timedelta(seconds=max(60.0, float(max_age_s)))).isoformat(timespec="seconds").replace("+00:00", "Z")
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM typing_settle WHERE last_changed_at >= ?",
+            (cutoff_iso,),
+        ).fetchone()
+        return int(row[0]) if row else 0
 
     def count_outbound_since(self, since_iso: str, *, mode: str | None = None) -> int:
         """Outbound messages since `since_iso` (UTC ISO), for the per-hour / per-day pacing caps."""

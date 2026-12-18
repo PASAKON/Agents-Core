@@ -25,6 +25,7 @@ import argparse
 import base64
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import difflib
 import fcntl
 import functools
 import hashlib
@@ -56,6 +57,16 @@ from tools.bl_line_oa.engine import (  # noqa: E402
 WORK_CARE_ROOT = Path("/opt/MoonieXHQ/Work/MoonieXCare")
 STAGED_MEDIA_ROOT = WORK_CARE_ROOT / "round-media"
 DEFAULT_STANDBY_SECONDS = 1200
+DEFAULT_TYPING_SETTLE_SECONDS = 75.0
+HOLDING_ACK_SILENCE_SECONDS = 3 * 3600
+NEAR_DUPLICATE_OUTBOUND_RATIO = 0.76
+
+# Matches holding acknowledgements ("เดี๋ยวแอดมินตรวจสอบ...", "ขอเช็คให้ก่อน...") so we NEVER repeat
+# a 2nd/3rd bot-like holding ack while the customer is still typing or waiting on an open escalation.
+HOLDING_ACK_RE = re.compile(
+    r"(?:เดี๋ยวแอดมินตรวจสอบ|ขอเช็คให้ก่อน|ขอเช็กให้ก่อน|กำลังตรวจสอบให้|แอดมินขอตรวจสอบ|รอแอดมินตรวจสอบ|ตรวจสอบให้พร้อมกัน)",
+    re.IGNORECASE,
+)
 
 # IMPORTANT: Kept identical to `tools/bl_comment_reply.py` public-comment money pattern (enforced by test_bl_comment_reply.py).
 HOLD_RE = re.compile(
@@ -239,6 +250,166 @@ def _outbox_texts(conn: sqlite3.Connection, out_id: int) -> list[str]:
     if not row:
         return []
     return [str(m.get("text", "")) for m in json.loads(row[0]) if isinstance(m, dict)]
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _filter_typing_settled_queue_rows(
+    rows: Sequence[dict[str, Any]],
+    *,
+    now_utc: datetime,
+    settle_seconds: float = DEFAULT_TYPING_SETTLE_SECONDS,
+) -> tuple[list[dict[str, Any]], int]:
+    """Quiet Typing-Settle Debounce (CEO UX Rule 2026-12-19):
+    If a customer's newest `care_queue` bubble arrived `< settle_seconds` (75s) ago, leave ALL of that
+    customer's rows untouched (`status='ready'`) until the next tick so multi-bubble typing bursts
+    settle completely and get answered in a single turn."""
+    if settle_seconds <= 0 or not rows:
+        return list(rows), 0
+
+    newest_by_sender: dict[str, datetime] = {}
+    for r in rows:
+        if r.get("oa_thread_key"):
+            continue
+        cid = str(r.get("sender_id") or "").strip()
+        dt = _parse_iso_utc(r.get("created_at"))
+        if cid and dt is not None:
+            prev = newest_by_sender.get(cid)
+            if prev is None or dt > prev:
+                newest_by_sender[cid] = dt
+
+    unsettled_senders: set[str] = set()
+    for cid, newest_dt in newest_by_sender.items():
+        age_s = (now_utc - newest_dt).total_seconds()
+        if 0.0 <= age_s < float(settle_seconds):
+            unsettled_senders.add(cid)
+
+    if not unsettled_senders:
+        return list(rows), 0
+
+    settled = [
+        r for r in rows
+        if r.get("oa_thread_key") or str(r.get("sender_id") or "").strip() not in unsettled_senders
+    ]
+    return settled, len(unsettled_senders)
+
+
+def _recent_customer_outbound_state(
+    conn: sqlite3.Connection,
+    *,
+    customer_id: str,
+    oa_messages: Sequence[Mapping[str, Any]] | None,
+    now_utc: datetime,
+    silence_window_s: float = HOLDING_ACK_SILENCE_SECONDS,
+) -> tuple[bool, str, list[str]]:
+    """Return `(should_silence_followup, reason, last_outbound_texts)` for a customer thread.
+
+    Enforces One-Holding-Ack / Pending-Escalation Silence (CEO UX Rule 2026-12-19):
+      - If the customer has an unresolved `care_escalations` (`state='pending'`) within `silence_window_s` (3h), OR
+      - Our latest outbound reply to this customer within `silence_window_s` (or latest `out` turn in `oa_messages`)
+        was already a holding acknowledgement (`เดี๋ยวแอดมินตรวจสอบ...`),
+      then follow-up customer bubbles MUST NOT trigger a 2nd/3rd holding ack; they append silently to COO.
+    """
+    last_out_texts: list[str] = []
+    last_out_dt: datetime | None = None
+
+    out_row = conn.execute(
+        "SELECT payload_json, created_at FROM care_outbox WHERE recipient_id=? AND state != 'dropped' ORDER BY id DESC LIMIT 1",
+        (customer_id,),
+    ).fetchone()
+    if out_row:
+        try:
+            plist = json.loads(out_row[0]) if isinstance(out_row[0], str) else []
+            last_out_texts = [str(m.get("text", "")).strip() for m in plist if isinstance(m, dict) and str(m.get("text", "")).strip()]
+        except Exception:  # noqa: BLE001
+            last_out_texts = []
+        last_out_dt = _parse_iso_utc(out_row[1])
+
+    oa_last_out_texts: list[str] = []
+    if isinstance(oa_messages, Sequence) and oa_messages:
+        started_out = False
+        for m in reversed(list(oa_messages)):
+            if not isinstance(m, Mapping):
+                continue
+            d = str(m.get("direction") or "").lower()
+            if d == "out":
+                started_out = True
+                t = str(m.get("text") or "").strip()
+                if t:
+                    oa_last_out_texts.append(t)
+            elif started_out:
+                break
+        oa_last_out_texts.reverse()
+        if not last_out_texts and oa_last_out_texts:
+            last_out_texts = oa_last_out_texts
+
+    last_out_joined = "\n".join(last_out_texts)
+    last_out_is_holding = bool(last_out_joined and HOLDING_ACK_RE.search(last_out_joined))
+
+    esc_row = conn.execute(
+        "SELECT round_id FROM care_escalations WHERE customer_id=? AND state='pending' ORDER BY round_id DESC LIMIT 1",
+        (customer_id,),
+    ).fetchone()
+    if esc_row:
+        esc_dt = _parse_iso_utc(esc_row[0])
+        within_window = (
+            esc_dt is None
+            or abs((now_utc - esc_dt).total_seconds()) <= float(silence_window_s)
+        )
+        resolved_after_esc = bool(
+            esc_dt is not None
+            and last_out_dt is not None
+            and last_out_dt > esc_dt
+            and last_out_texts
+            and not last_out_is_holding
+        )
+        if within_window and not resolved_after_esc:
+            return True, "open_pending_escalation", last_out_texts
+
+    if last_out_is_holding:
+        if last_out_dt is None or (now_utc - last_out_dt).total_seconds() <= float(silence_window_s):
+            return True, "recent_holding_ack_within_3h", last_out_texts
+
+    if oa_last_out_texts and HOLDING_ACK_RE.search("\n".join(oa_last_out_texts)):
+        return True, "oa_last_outbound_holding_ack", oa_last_out_texts
+
+    return False, "", last_out_texts
+
+
+def _is_near_duplicate_outbound(
+    candidate_bubbles: Sequence[str],
+    last_outbound_texts: Sequence[str],
+    *,
+    ratio_threshold: float = NEAR_DUPLICATE_OUTBOUND_RATIO,
+) -> tuple[bool, str]:
+    """Near-Duplicate Outbound Guard: block sending a reply nearly identical to our previous outbound turn."""
+    cand_norm = " ".join(" ".join(str(b or "") for b in candidate_bubbles).split()).strip().casefold()
+    prev_norm = " ".join(" ".join(str(b or "") for b in last_outbound_texts).split()).strip().casefold()
+    if not cand_norm or not prev_norm:
+        return False, ""
+    if cand_norm == prev_norm:
+        return True, "exact_duplicate_outbound"
+    if HOLDING_ACK_RE.search(cand_norm) and HOLDING_ACK_RE.search(prev_norm):
+        return True, "duplicate_holding_ack_pattern"
+    sim = difflib.SequenceMatcher(None, cand_norm, prev_norm).ratio()
+    if sim >= float(ratio_threshold):
+        return True, f"near_duplicate_outbound({sim:.2f})"
+    return False, ""
 
 
 def _mark_care_queue_done(
@@ -679,6 +850,7 @@ def run_hourly_batch(
     force_outside_hours: bool = False,
     coo_box: str = care_outbox.DEFAULT_COO_BOX,
     standby_seconds: int = DEFAULT_STANDBY_SECONDS,
+    typing_settle_seconds: float = DEFAULT_TYPING_SETTLE_SECONDS,
     keep_tab_warm: bool = False,
     fetch_ready_fn: Callable[..., dict[str, Any]] = care_inbox.fetch_auto_queue_local,
     turn_fn: Callable[..., dict[str, Any]] = invoke_care_llm_turn,
@@ -687,9 +859,11 @@ def run_hourly_batch(
     fetch_oa_fn: Callable[..., dict[str, Any]] = care_inbox.fetch_oa_list_local,
     read_oa_fn: Callable[..., dict[str, Any]] = care_inbox.read_oa_chat_local,
     screenshot_fn: Callable[..., str] | None = None,
+    clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> dict[str, Any]:
     profile = get_channel_profile(account_slug)
     eff_db_path = Path(db_path) if db_path is not None else profile.default_db_path
+    allow_default_live_screenshot = read_oa_fn is care_inbox.read_oa_chat_local
 
     if fetch_oa_fn is care_inbox.fetch_oa_list_local:
         fetch_oa_fn = functools.partial(care_inbox.fetch_oa_list_local, account_slug=profile.account_slug)
@@ -702,7 +876,7 @@ def run_hourly_batch(
             keep_tab_warm=keep_tab_warm,
         )
 
-    now_utc = datetime.now(timezone.utc)
+    now_utc = clock_fn().astimezone(timezone.utc)
     now_th = now_utc.astimezone(TH)
     if not force_outside_hours and not profile.is_within_operating_hours(now_th):
         return {
@@ -713,7 +887,12 @@ def run_hourly_batch(
         }
 
     q_res = fetch_ready_fn(limit=100, status="ready", account_slug=profile.account_slug)
-    rows = [r for r in (q_res.get("rows") or []) if r.get("status") == "ready"]
+    raw_queue_rows = [r for r in (q_res.get("rows") or []) if r.get("status") == "ready"]
+    rows, debounced_customers = _filter_typing_settled_queue_rows(
+        raw_queue_rows,
+        now_utc=now_utc,
+        settle_seconds=typing_settle_seconds,
+    )
 
     conn, outbox, pipeline = care_outbox.open_runtime(eff_db_path, account_slug=profile.account_slug)
     try:
@@ -738,12 +917,12 @@ def run_hourly_batch(
         live_send = live_send and outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
         _ensure_auxiliary_tables(conn)
         pending_outbox = outbox.pending()
-        if not rows:
+        if not raw_queue_rows and not rows:
             rows = _oa_rows(conn, now_th, fetch_oa_fn, read_oa_fn)
     finally:
         conn.close()
 
-    # Neither source has unprocessed work: never invoke a model.
+    # Neither source has settled work ready right now: never invoke a model.
     if not rows:
         drain_res = None
         if pending_outbox and live_send:
@@ -755,8 +934,9 @@ def run_hourly_batch(
         return {
             "ok": True,
             "account_slug": profile.account_slug,
-            "status": "idle_zero_tokens",
+            "status": "debounced_typing_settle" if debounced_customers > 0 else "idle_zero_tokens",
             "ready_rows": 0,
+            "debounced_customers": debounced_customers,
             "pending_outbox": len(pending_outbox),
             "drain": drain_res,
         }
@@ -853,7 +1033,7 @@ def run_hourly_batch(
                     return screenshot_fn(dname, out_path=shot_file, account_slug=profile.account_slug) or ""
                 except Exception:  # noqa: BLE001
                     return ""
-            if live_send:
+            if live_send and allow_default_live_screenshot:
                 return care_inbox.capture_oa_chat_screenshot_local(
                     dname,
                     out_path=shot_file,
@@ -912,48 +1092,76 @@ def run_hourly_batch(
                 if str(e.get("text") or e.get("transcript") or "").strip()
             ).strip()
 
+            silence_hold, silence_why, last_out_texts = _recent_customer_outbound_state(
+                conn,
+                customer_id=cid,
+                oa_messages=crows[-1].get("oa_messages") if isinstance(crows[-1].get("oa_messages"), list) else None,
+                now_utc=now_utc,
+            )
+
             err_fb = None
             applied = None
             model_used = None
-            for _attempt in range(2):
-                turn_kwargs: dict[str, Any] = {
-                    "customer_id": cid,
-                    "display_name": dname,
-                    "history_data": hist,
-                    "events_data": evs_payload,
-                    "media_dir": mdir,
-                    "media_files": mfiles,
-                    "gate_error_feedback": err_fb,
-                }
-                if turn_fn is invoke_care_llm_turn:
-                    turn_kwargs["account_slug"] = profile.account_slug
-                dec = turn_fn(**turn_kwargs)
-                model_used = dec.get("_model_used")
-                act = dec["action"]
-                try:
-                    if act == "skip":
-                        applied = gate.call("skip")
-                    elif act == "reply":
-                        cand_bubbles = list(dec.get("bubbles") or [])
-                        if profile.account_slug == "black_liquidity":
-                            bl_errs = validate_bl_line_oa_bubbles(cand_bubbles)
-                            if bl_errs:
-                                raise ValueError("bl_brand_gate:" + ",".join(bl_errs))
-                        applied = gate.call("reply", bubbles=cand_bubbles)
-                    elif act == "escalate":
-                        reason_txt = str(dec.get("reason") or "escalated_by_care").strip()
-                        if latest_customer_text and latest_customer_text not in reason_txt:
-                            reason_txt = f"{reason_txt} | customer_msg: {latest_customer_text[:280]}"
-                        esc_bubbles = list(dec.get("bubbles") or [])
-                        if esc_bubbles:
-                            applied = gate.call("escalate", reason=reason_txt, bubbles=esc_bubbles)
-                        else:
-                            applied = gate.call("escalate", reason=reason_txt)
-                        shot_path = _capture_escalation_shot(dname)
-                        _notify_escalation(cid, dname, reason_txt, shot_path)
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    err_fb = str(exc)
+            if silence_hold:
+                silent_reason = f"followup_while_holding({silence_why}) | customer_msg: {latest_customer_text[:280]}".strip()
+                applied = gate.call("escalate", reason=silent_reason, bubbles=[])
+                model_used = f"deterministic:holding_silence:{silence_why}"
+                shot_path = _capture_escalation_shot(dname)
+                _notify_escalation(cid, dname, silent_reason, shot_path)
+            else:
+                for _attempt in range(2):
+                    turn_kwargs: dict[str, Any] = {
+                        "customer_id": cid,
+                        "display_name": dname,
+                        "history_data": hist,
+                        "events_data": evs_payload,
+                        "media_dir": mdir,
+                        "media_files": mfiles,
+                        "gate_error_feedback": err_fb,
+                    }
+                    if turn_fn is invoke_care_llm_turn:
+                        turn_kwargs["account_slug"] = profile.account_slug
+                    dec = turn_fn(**turn_kwargs)
+                    model_used = dec.get("_model_used")
+                    act = dec["action"]
+                    try:
+                        if act == "skip":
+                            applied = gate.call("skip")
+                        elif act == "reply":
+                            cand_bubbles = list(dec.get("bubbles") or [])
+                            if profile.account_slug == "black_liquidity":
+                                bl_errs = validate_bl_line_oa_bubbles(cand_bubbles)
+                                if bl_errs:
+                                    raise ValueError("bl_brand_gate:" + ",".join(bl_errs))
+                            is_dup, dup_why = _is_near_duplicate_outbound(cand_bubbles, last_out_texts)
+                            if is_dup:
+                                dup_reason = f"suppressed_duplicate_outbound({dup_why}) | customer_msg: {latest_customer_text[:280]}"
+                                applied = gate.call("escalate", reason=dup_reason, bubbles=[])
+                                shot_path = _capture_escalation_shot(dname)
+                                _notify_escalation(cid, dname, dup_reason, shot_path)
+                            else:
+                                applied = gate.call("reply", bubbles=cand_bubbles)
+                        elif act == "escalate":
+                            reason_txt = str(dec.get("reason") or "escalated_by_care").strip()
+                            if latest_customer_text and latest_customer_text not in reason_txt:
+                                reason_txt = f"{reason_txt} | customer_msg: {latest_customer_text[:280]}"
+                            esc_bubbles = list(dec.get("bubbles") or [])
+                            is_dup, dup_why = _is_near_duplicate_outbound(esc_bubbles, last_out_texts)
+                            if is_dup:
+                                reason_txt = f"suppressed_duplicate_outbound({dup_why}) | {reason_txt}"[:1900]
+                                applied = gate.call("escalate", reason=reason_txt, bubbles=[])
+                            elif "bubbles" in dec and len(esc_bubbles) == 0:
+                                # Explicit silent escalation (e.g. BL deterministic account-check/backpay)
+                                applied = gate.call("escalate", reason=reason_txt, bubbles=[])
+                            elif esc_bubbles:
+                                applied = gate.call("escalate", reason=reason_txt, bubbles=esc_bubbles)
+                            else:
+                                applied = gate.call("escalate", reason=reason_txt)
+                            shot_path = _capture_escalation_shot(dname)
+                            _notify_escalation(cid, dname, reason_txt, shot_path)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        err_fb = str(exc)
 
             if applied is None:
                 fallback_reason = f"CareGate rejected model output twice ({err_fb}); auto-escalated safely."
@@ -1036,6 +1244,7 @@ def run_hourly_batch(
         "account_slug": profile.account_slug,
         "status": "processed",
         "round_id": round_id,
+        "debounced_customers": debounced_customers,
         "threads": processed_threads,
         "drain": drain_res,
     }
@@ -1085,6 +1294,7 @@ def run_two_gear_care(
     force_outside_hours: bool = False,
     coo_box: str = care_outbox.DEFAULT_COO_BOX,
     standby_seconds: int = DEFAULT_STANDBY_SECONDS,
+    typing_settle_seconds: float = DEFAULT_TYPING_SETTLE_SECONDS,
     standby_interval_s: float = 25.0,
     max_standby_ticks: int | None = None,
     enable_standby_in_dry_run: bool = False,
@@ -1123,6 +1333,7 @@ def run_two_gear_care(
             force_outside_hours=force_outside_hours,
             coo_box=coo_box,
             standby_seconds=standby_seconds,
+            typing_settle_seconds=typing_settle_seconds,
             keep_tab_warm=False,
             fetch_ready_fn=fetch_ready_fn,
             turn_fn=turn_fn,
@@ -1131,11 +1342,13 @@ def run_two_gear_care(
             fetch_oa_fn=bound_fetch_oa,
             read_oa_fn=read_oa_fn,
             screenshot_fn=screenshot_fn,
+            clock_fn=clock_fn,
         )
 
         ticks = 0
         gear2_rounds = 0
-        should_watch = standby_seconds > 0 and (live_send or enable_standby_in_dry_run)
+        pending_debounce = int(gear1.get("debounced_customers") or 0) > 0
+        should_watch = (standby_seconds > 0 or pending_debounce) and (live_send or enable_standby_in_dry_run)
         if should_watch:
             while True:
                 now_tick = clock_fn().astimezone(timezone.utc)
@@ -1146,7 +1359,7 @@ def run_two_gear_care(
                     active = list_active_care_standby(conn_chk, now_utc=now_tick)
                 finally:
                     conn_chk.close()
-                if not active:
+                if not active and not pending_debounce:
                     break
                 if max_standby_ticks is not None and ticks >= max_standby_ticks:
                     break
@@ -1159,7 +1372,7 @@ def run_two_gear_care(
                     active_now = list_active_care_standby(conn_chk2, now_utc=now_wake)
                 finally:
                     conn_chk2.close()
-                if not active_now:
+                if not active_now and not pending_debounce:
                     break
 
                 has_signal, _sig_reason = _has_gear2_wake_signal(
@@ -1169,6 +1382,7 @@ def run_two_gear_care(
                     fetch_oa_fn=bound_fetch_oa,
                 )
                 if not has_signal:
+                    pending_debounce = False
                     continue
 
                 g2_res = run_hourly_batch(
@@ -1178,6 +1392,7 @@ def run_two_gear_care(
                     force_outside_hours=force_outside_hours,
                     coo_box=coo_box,
                     standby_seconds=standby_seconds,
+                    typing_settle_seconds=typing_settle_seconds,
                     keep_tab_warm=False,
                     fetch_ready_fn=fetch_ready_fn,
                     turn_fn=turn_fn,
@@ -1186,7 +1401,9 @@ def run_two_gear_care(
                     fetch_oa_fn=bound_fetch_oa,
                     read_oa_fn=read_oa_fn,
                     screenshot_fn=screenshot_fn,
+                    clock_fn=clock_fn,
                 )
+                pending_debounce = int(g2_res.get("debounced_customers") or 0) > 0
                 if g2_res.get("status") == "processed":
                     gear2_rounds += 1
                     # If no reply was sent (e.g. thread already answered or escalated), update standby last_preview

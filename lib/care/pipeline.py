@@ -194,8 +194,14 @@ class CareGate:
             if not row:
                 raise PermissionError("event_id outside customer scope")
             return {"event_id": eid, "untrusted_media": json.loads(row[0]), "received_at": row[1]}
-        bubbles = args.get("bubbles", [HOLD] if op == "escalate" else [])
-        if op != "skip":
+        has_explicit_empty_bubbles = (
+            op == "escalate"
+            and "bubbles" in args
+            and isinstance(args["bubbles"], list)
+            and len(args["bubbles"]) == 0
+        )
+        bubbles = [] if has_explicit_empty_bubbles else args.get("bubbles", [HOLD] if op == "escalate" else [])
+        if op != "skip" and not has_explicit_empty_bubbles:
             if not isinstance(bubbles, list) or not 1 <= len(bubbles) <= 5 or any(not isinstance(b, str) or not b.strip() or len(b) > 5000 for b in bubbles):
                 raise ValueError("one to five nonempty plain-text bubbles required")
             for b in bubbles:
@@ -224,7 +230,7 @@ class CareGate:
         if op == "escalate":
             p.conn.execute("INSERT OR IGNORE INTO care_escalations(round_id,customer_id,reason) VALUES (?,?,?)", (rid, cid, args["reason"]))
         out_id = None
-        if op != "skip":
+        if op != "skip" and bubbles:
             name = p.conn.execute("SELECT display_name FROM care_queue WHERE round_id=? AND customer_id=? ORDER BY received_at DESC LIMIT 1", (rid, cid)).fetchone()[0]
             out_id, _ = p.outbox.enqueue(
                 idempotency_key=make_idempotency_key(p.channel_basic_id, cid, rid, "answer"),
