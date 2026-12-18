@@ -364,12 +364,14 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             account_slug="mooniex",
             live_send=live_send,
             coo_box=DEFAULT_COO_AGY_BOX,
+            standby_seconds=0,
         )
     if target == "care_black_liquidity":
         return care_runner.run_hourly_batch(
             account_slug="black_liquidity",
             live_send=live_send,
             coo_box=DEFAULT_COO_AGY_BOX,
+            standby_seconds=0,
         )
     py_bin = sys.executable
     env = {
@@ -390,6 +392,12 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "lunar",
             "--limit",
             "5",
+            "--gear2-seconds",
+            "0",
+            "--settle-seconds",
+            "75",
+            "--max-gear2-ticks",
+            "0",
             "--lock-wait",
             "20",
             "--state-dir",

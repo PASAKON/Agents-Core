@@ -278,6 +278,20 @@ def test_default_run_sweep_passes_org_session_id_and_bl_comments_flags(monkeypat
     assert res_dm["ok"] is True
     assert captured[-1]["env"]["ORG_SESSION_ID"] == "lunar-agno-bl_tiktok_dm_defense"
     assert "--lock-wait" in captured[-1]["cmd"]
+    assert "--gear2-seconds" in captured[-1]["cmd"]
+    g2_idx = captured[-1]["cmd"].index("--gear2-seconds")
+    assert captured[-1]["cmd"][g2_idx + 1] == "0"
+
+    care_kwargs: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        lunar_gateway_api.care_runner,
+        "run_hourly_batch",
+        lambda **kw: care_kwargs.append(kw) or {"ok": True, "status": "idle_zero_tokens"},
+    )
+    assert lunar_gateway_api._default_run_sweep("care_mooniex", live_send=True)["ok"] is True
+    assert care_kwargs[-1]["standby_seconds"] == 0
+    assert lunar_gateway_api._default_run_sweep("care_black_liquidity", live_send=True)["ok"] is True
+    assert care_kwargs[-1]["standby_seconds"] == 0
 
 
 def test_lunar_agno_tiktok_comment_and_dm_primary_wiring_and_kb_fixes() -> None:
