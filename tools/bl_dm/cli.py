@@ -1206,6 +1206,8 @@ def should_inspect_inbox_row(item: Mapping[str, Any], ledger: DMLedger) -> bool:
     ).strip()
     if bool(item.get("preview_is_outbound")) or is_outbound_preview(preview_raw):
         return False
+    if re.search(r"unlock a streak|keep interacting with each other", preview_raw, re.I):
+        return False
 
     cid = str(item.get("conv_id") or "").strip()
     handle = _clean_handle(item.get("handle"))
@@ -3671,6 +3673,9 @@ def main(argv: list[str] | None = None) -> int:
                             ledger,
                             settle_seconds=eff_settle_s,
                         )
+                        # `read_inbox(..., include_requests=True)` leaves the browser on `requests`;
+                        # handling `requests` rows first avoids an extra reload and immediately accepts new leads!
+                        settled_rows.sort(key=lambda r: 0 if str(r.get("folder") or "") == "requests" else 1)
                         for item in settled_rows:
                             cid = str(item.get("conv_id") or "").strip()
                             folder = str(item.get("folder") or "inbox")

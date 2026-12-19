@@ -793,3 +793,55 @@ def test_bl_tiktok_dm_followup_skips_under_24h_in_sqlite_with_zero_browser_opens
         assert out["followed_up_count"] == 0
         assert len(out["checked"]) == 1
         assert out["checked"][0]["reason"].startswith("not_due_yet:")
+
+
+def test_default_run_sweep_releases_home_lock_on_timeout_and_flags_lock_held_for_fast_retry(
+    monkeypatch: Any,
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    from tools import lunar_gateway_api
+
+    released_owners: list[str] = []
+    monkeypatch.setattr(
+        lunar_gateway_api,
+        "_release_contabo_9282_owner",
+        lambda owner: released_owners.append(owner),
+    )
+
+    def timeout_run(cmd: Any, **kw: Any) -> Any:
+        assert kw["timeout"] == 210
+        assert cmd[cmd.index("--max-clips") + 1] == "8"
+        assert cmd[cmd.index("--max-replies-per-run") + 1] == "3"
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=210, output="partial_out")
+
+    monkeypatch.setattr(lunar_gateway_api.subprocess, "run", timeout_run)
+    res_to = lunar_gateway_api._default_run_sweep("bl_comments", live_send=True)
+    assert res_to["ok"] is False
+    assert res_to["exit_code"] == 124
+    assert released_owners == ["lunar-agno-bl_comments"]
+
+    class _LockHeldProc:
+        returncode = 2
+        stdout = '{"error": "HomeLockHeld: home:contabo:9282 held by lunar-agno-bl_comments"}'
+        stderr = ""
+
+    monkeypatch.setattr(lunar_gateway_api.subprocess, "run", lambda cmd, **kw: _LockHeldProc())
+    res_lh = lunar_gateway_api._default_run_sweep("bl_tiktok_dm_defense", live_send=True)
+    assert res_lh["ok"] is False
+    assert res_lh["lock_held"] is True
+    assert res_lh["error"] == "home_lock_held_retry_needed"
+    assert released_owners[-1] == "lunar-agno-bl_tiktok_dm_defense"
+
+    svc, _ = _make_service(tmp_path, sweep_fn=lambda target, *, live_send: res_lh)
+    hdr = {"X-Lunar-Gateway-Key": TEST_KEY}
+    code_disp, body_disp = svc.dispatch(
+        "POST",
+        "/internal/lunar/tiktok/dispatch",
+        hdr,
+        {"mode": "gear1_dm", "live_send": True},
+    )
+    assert code_disp == 200
+    assert body_disp["ok"] is False
+    assert body_disp["lock_held"] is True
+
