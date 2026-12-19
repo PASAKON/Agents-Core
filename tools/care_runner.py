@@ -1122,6 +1122,54 @@ def invoke_care_llm_turn(
     profile = get_channel_profile(account_slug)
     chron_msgs = _history_to_bl_messages(history_data, events_data)
 
+    # Bare follow-up sticker after admin reply (no text, no image/file media) -> stay read-silent across ALL channels (0 tokens, 0 COO noise)
+    has_prior_out = (
+        any(m.get("direction") == "out" for m in chron_msgs)
+        or bool(history_data.get("outbound") or history_data.get("outbound_timed"))
+        or any(
+            isinstance(hm, Mapping) and str(hm.get("direction") or hm.get("side") or "") in ("out", "self")
+            for hm in (history_data.get("messages") or history_data.get("oa_messages") or ())
+        )
+    )
+    if not media_files and not gate_error_feedback and has_prior_out:
+        trailing_in: list[dict[str, Any]] = []
+        for m in reversed(chron_msgs):
+            if m.get("direction") == "out":
+                break
+            trailing_in.append(m)
+        is_chron_bare_sticker = bool(
+            trailing_in
+            and all(
+                not str(m.get("text") or "").strip() and str(m.get("kind") or "") == "sticker"
+                for m in trailing_in
+            )
+        )
+        is_ev_bare_sticker = bool(
+            events_data
+            and all(
+                str(ev.get("type") or ev.get("message_type") or "") == "sticker"
+                and not (
+                    lambda t: "" if (t.startswith("[") and t.endswith(" attachment]")) else t
+                )(
+                    str(
+                        ev.get("text")
+                        or ((ev.get("payload") or {}).get("text") if isinstance(ev.get("payload"), Mapping) else "")
+                        or ""
+                    ).strip()
+                )
+                for ev in events_data
+            )
+        )
+        if is_chron_bare_sticker or is_ev_bare_sticker:
+            return {
+                "action": "skip",
+                "confidence": 1.0,
+                "bubbles": [],
+                "reason": "bare_sticker_silent",
+                "_provider": "deterministic",
+                "_model_used": "deterministic:bare_sticker_silent",
+            }
+
     # Hard media/backpay/account-check escalations on BLACK LIQUIDITY stay zero-guess deterministic
     det_bl = (
         plan_bl_line_oa_turn(chron_msgs, private_vars=profile.partner_config)

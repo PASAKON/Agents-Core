@@ -837,7 +837,9 @@ def _open_or_reuse_oa_page(
     `PinnedMultiTabLineOaSession` is already active in this thread (preventing nested `sync_playwright()`),
     else opening an isolated CDP connection."""
     if shared_session is not None:
-        page = shared_session.switch_channel(profile)
+        switched = shared_session.switch_channel(profile)
+        drv_or_page = switched[0] if isinstance(switched, tuple) else switched
+        page = getattr(drv_or_page, "_page", None) or getattr(drv_or_page, "page", None) or drv_or_page
         yield page, True
         return
 

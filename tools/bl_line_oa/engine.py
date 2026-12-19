@@ -515,9 +515,18 @@ def plan_bl_line_oa_turn(
             facts={"had_admin_turn": False},
         )
 
-    # 1. Any image / sticker / video / audio / file attachment in the latest peer turn -> escalate to COO!
-    if latest_media_kinds:
-        media_kind = "image" if "image" in latest_media_kinds else latest_media_kinds[-1]
+    # 1. Bare follow-up sticker (e.g. thank-you sticker after admin replied, 0 text, 0 other media) -> stay read-silent!
+    non_sticker_media = [k for k in latest_media_kinds if k != "sticker"]
+    if not non_sticker_media and "sticker" in latest_media_kinds and not peer_text:
+        return LineOaDecision(
+            action="skip",
+            stage="bare_sticker_silent",
+            reason="bare_sticker",
+        )
+
+    # 1b. Any image / video / audio / file attachment in the latest peer turn -> escalate to COO (unless Vision handles image)!
+    if non_sticker_media:
+        media_kind = "image" if "image" in non_sticker_media else non_sticker_media[-1]
         return LineOaDecision(
             action="needs_human",
             stage="escalate_coo_media",
