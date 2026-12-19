@@ -95,6 +95,39 @@ from tools.bl_dm.offense import (
     read_backfill_comment_ledger,
 )
 from tools.home_lock import HomeLockHeld, HubError as HomeLockHubError
+from lib.care.llm_client import describe_image_for_lunar
+
+BL_TUTORIAL_VIDEO_EXNESS = "https://www.tiktok.com/@black_liquidity/video/7720543953698786581"
+BL_TUTORIAL_VIDEO_XM = "https://www.tiktok.com/@black_liquidity/video/7720336115638652181"
+BL_TUTORIAL_VIDEO_XM_PAYOUT = "https://www.tiktok.com/@black_liquidity/video/7720301193716616468"
+BL_CLIP_TITLE_EXNESS = "วิธีย้ายพาร์ทเนอร์ Exness เพื่อรับเงินคืนสเปรด"
+BL_CLIP_TITLE_XM = "วิธีเปิดบัญชีเทรดเพิ่มเพื่อรับเงินคืนสเปรด"
+
+
+def _select_tutorial_video_url(
+    broker: str,
+    reply_kind: str,
+    parts: Sequence[str],
+) -> tuple[str, str]:
+    """Return `(video_url, clip_title)` when `reply_kind` / `parts` is a closing or migration-escape turn."""
+    b_norm = str(broker or "").strip().lower()
+    rk = str(reply_kind or "").strip().lower()
+    joined = "\n".join(str(p) for p in (parts or ()))
+    if rk == "kb_payout_channel" and b_norm == "xm":
+        return BL_TUTORIAL_VIDEO_XM_PAYOUT, "วิธีโอนเงินคืน เข้าพอร์ต MT5"
+    is_closing_like = (
+        rk.startswith("stage3")
+        or rk in ("kb_migration_failed_fallback", "stage3_lunar_agno_closing")
+        or "1076642734510546315" in joined
+        or bool(re.search(r"(?m)^\s*898DY\s*$", joined, re.IGNORECASE))
+    )
+    if not is_closing_like:
+        return "", ""
+    if b_norm == "xm" or re.search(r"(?m)^\s*898DY\s*$", joined, re.IGNORECASE):
+        return BL_TUTORIAL_VIDEO_XM, BL_CLIP_TITLE_XM
+    if b_norm == "exness" or "1076642734510546315" in joined or "exness" in joined.lower():
+        return BL_TUTORIAL_VIDEO_EXNESS, BL_CLIP_TITLE_EXNESS
+    return "", ""
 
 # Exit codes beyond the browser's: 6 = pacing refused, 7 = the live gate refused.
 EXIT_PACE_BLOCKED = 6
@@ -1178,6 +1211,15 @@ def should_inspect_inbox_row(item: Mapping[str, Any], ledger: DMLedger) -> bool:
         user_handle=handle or None,
     )
     if conv is not None:
+        # CEO Rule (2026-12-19): in `folder == "requests"` (`คำขอส่งข้อความ`), NEVER require a red
+        # unread dot — inspect every non-escalated Message Request with 0 outbound admin replies so
+        # replying automatically Accepts & moves the trader into the main Inbox!
+        if (
+            folder == "requests"
+            and int(conv.get("needs_human") or 0) == 0
+            and not any(str(m.get("direction") or "") == "out" for m in recent_msgs)
+        ):
+            return True
         if not normalize_preview_text(preview_raw):
             return False
         return not preview_matches_recorded(
@@ -1681,196 +1723,240 @@ def _handle_opened_defense_thread(
         }
 
     if engine == "lunar":
-        lunar_decision = plan_lunar_turn_or_agno(
-            reconciled_lunar_msgs,
-            customer_id=conv_id or handle,
-            display_name=state.display_name or handle,
-            private_vars=private_vars,
-        )
-        if lunar_decision.model_used:
-            base["model_used"] = lunar_decision.model_used
-        if lunar_decision.tool_calls:
-            base["tool_calls"] = list(lunar_decision.tool_calls)
-        if lunar_decision.action == "skip":
-            if effective_preview and ledger.get_conversation(
-                user_handle=handle,
-                external_id=conv_id or None,
-            ) is not None:
-                ledger.update_last_handled_preview(handle, effective_preview, external_id=conv_id or None)
-            return {
-                **base,
-                "action": "none",
-                "reason": lunar_decision.reason or lunar_decision.stage,
-                "lunar_stage": lunar_decision.stage,
-            }
-        if lunar_decision.action == "needs_human":
-            reason = lunar_decision.reason or lunar_decision.stage or "needs_human"
-            ledger.upsert_conversation(
-                handle,
-                external_id=conv_id or None,
-                intent=lunar_decision.intent or None,
-                broker=lunar_decision.broker if lunar_decision.broker in ("xm", "exness") else None,
-                stage="replied" if incoming else "commented",
-            )
-            ledger.mark_needs_human(handle, reason)
-            if effective_preview or incoming:
-                ledger.update_last_handled_preview(
-                    handle,
-                    effective_preview or incoming,
-                    external_id=conv_id or None,
-                )
+        turn_has_image = any(m.has_image or m.kind == "image" for m in turn)
+        vision_summary = ""
+        vision_media_paths: list[str] = []
+        if turn_has_image:
+            unblur_fn = getattr(browser, "unblur_and_capture_latest_peer_images", None)
+            if callable(unblur_fn):
+                try:
+                    vision_media_paths = list(
+                        unblur_fn(
+                            Path(ledger.state_dir) / "vision_media" / _safe_handle_slug(handle),
+                            conv_id=conv_id,
+                            folder=state.folder or folder,
+                        )
+                        or []
+                    )
+                except NeverClick:
+                    raise
+                except Exception:
+                    vision_media_paths = []
+            if vision_media_paths:
+                vision_summary = describe_image_for_lunar(vision_media_paths)
+                if vision_summary:
+                    base["vision_summary"] = vision_summary
 
-            esc_meta: dict[str, Any] = {}
-            if lunar_decision.stage == "escalate_coo_unknown_question":
-                conv_key = (conv_id or handle).strip()
-                ikey = inbound_external or _inbound_external_id(handle, incoming or last_msg_text)
-                esc_mode = "live" if (live and not browser.dry_run) else "dry_run"
-                if ledger.has_escalation(
-                    inbound_key=ikey,
-                    conv_key=conv_key,
+        if turn_has_image and not vision_summary and not incoming:
+            # Image remained blurred / unreadable and user typed no text -> clean 2-bubble invite to LINE OA @484hmkqs!
+            fb_line_id = str(private_vars.get("line_oa_basic_id") or "@484hmkqs").strip() or "@484hmkqs"
+            fb_parts = [
+                "ในแชท TikTok ระบบเบลอรูปภาพทำให้แอดมินเปิดดูไม่ได้ครับ รบกวนส่งรูปนี้มาที่ไลน์ไอดีด้านล่าง เดี๋ยวแอดมินเช็กหน้าจอให้ทันทีครับ",
+                fb_line_id,
+            ]
+            choice = {
+                "intent": "rebate",
+                "text": "\n".join(fb_parts),
+                "parts": fb_parts,
+                "kind": "tiktok_image_unblur_fallback",
+                "broker": (existing_conv_before or {}).get("broker") or "",
+                "is_closing": False,
+            }
+        else:
+            lunar_decision = plan_lunar_turn_or_agno(
+                reconciled_lunar_msgs,
+                customer_id=conv_id or handle,
+                display_name=state.display_name or handle,
+                user_handle=handle,
+                vision_summary=vision_summary,
+                private_vars=private_vars,
+            )
+            if lunar_decision.model_used:
+                base["model_used"] = lunar_decision.model_used
+            if lunar_decision.tool_calls:
+                base["tool_calls"] = list(lunar_decision.tool_calls)
+            if lunar_decision.crm_patch:
+                base["crm_patch"] = dict(lunar_decision.crm_patch)
+            if lunar_decision.action == "skip":
+                if effective_preview and ledger.get_conversation(
                     user_handle=handle,
                     external_id=conv_id or None,
-                    mode=esc_mode,
-                ):
-                    esc_meta = {
-                        "coo_escalated": False,
-                        "coo_escalation_deduped": True,
-                    }
-                elif esc_mode == "dry_run":
-                    box, host = resolve_coo_recipient(coo_recipient, allow_remote_scan=False)
-                    target_label = f"{host}:{box}" if host else box
-                    ledger.record_escalation(
-                        conv_key=conv_key,
-                        user_handle=handle,
-                        external_id=conv_id or None,
-                        inbound_key=ikey,
-                        stage=lunar_decision.stage,
-                        reason=reason,
-                        mode="dry_run",
-                        coo_recipient=target_label,
-                        screenshot_path=None,
-                        delivered=False,
-                        delivery_detail="dry_run",
-                    )
-                    esc_meta = {
-                        "coo_escalated": False,
-                        "coo_would_escalate": True,
-                        "coo_escalation_deduped": False,
-                        "coo_recipient": target_label,
-                    }
-                else:
-                    ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                    shot_file = (
-                        Path(ledger.state_dir)
-                        / "escalations"
-                        / f"bl_dm_{_safe_handle_slug(handle)}_{ts_slug}.png"
-                    )
-                    screenshot_path = ""
-                    shot_err = ""
-                    capture_fn = getattr(browser, "capture_chat_pane_screenshot", None)
-                    if capture_fn is not None:
-                        try:
-                            screenshot_path = (
-                                capture_fn(
-                                    shot_file,
-                                    conv_id=conv_id,
-                                    folder=state.folder or folder,
-                                )
-                                or ""
-                            )
-                        except NeverClick:
-                            raise
-                        except Exception as exc:
-                            shot_err = f"screenshot_err:{type(exc).__name__}:{exc}"
-
-                    alert_text = format_coo_escalation_alert(
-                        user_handle=handle,
-                        display_name=state.display_name,
-                        conv_id=conv_id,
-                        folder=state.folder or folder,
-                        latest_message=incoming or last_msg_text,
-                        stage=lunar_decision.stage,
-                        reason=reason,
-                        facts=lunar_decision.facts,
-                        messages=state.messages,
-                        screenshot_path=screenshot_path or None,
-                    )
-                    if coo_notifier is not None:
-                        delivery = coo_notifier(alert_text)
-                    else:
-                        delivery = deliver_coo_escalation_alert(
-                            alert_text,
-                            explicit_recipient=coo_recipient,
-                            snippet=(incoming or last_msg_text)[:140],
-                        )
-                    detail_str = str(delivery.get("detail") or "")
-                    if shot_err:
-                        detail_str = f"{detail_str}; {shot_err}".strip("; ")
-                    ledger.record_escalation(
-                        conv_key=conv_key,
-                        user_handle=handle,
-                        external_id=conv_id or None,
-                        inbound_key=ikey,
-                        stage=lunar_decision.stage,
-                        reason=reason,
-                        mode="live",
-                        coo_recipient=str(delivery.get("recipient") or ""),
-                        screenshot_path=screenshot_path or None,
-                        delivered=bool(delivery.get("delivered")),
-                        delivery_detail=detail_str,
-                    )
-                    esc_meta = {
-                        "coo_escalated": bool(delivery.get("delivered")),
-                        "coo_escalation_deduped": False,
-                        "coo_recipient": str(delivery.get("recipient") or ""),
-                        "screenshot_path": screenshot_path,
-                    }
-
-            return {
-                **base,
-                "action": "needs_human",
-                "reason": reason,
-                "lunar_stage": lunar_decision.stage,
-                "incoming_text": incoming,
-                **esc_meta,
-            }
-        violations = (
-            validate_lunar_bubbles(lunar_decision.bubbles)
-            if lunar_decision.bubbles
-            else validate_lunar_reply(lunar_decision.reply_text)
-        )
-        if violations:
-            v_reason = "lunar_validation_failed:" + ",".join(violations)
-            ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
-            ledger.mark_needs_human(handle, v_reason)
-            if effective_preview or incoming:
-                ledger.update_last_handled_preview(
+                ) is not None:
+                    ledger.update_last_handled_preview(handle, effective_preview, external_id=conv_id or None)
+                return {
+                    **base,
+                    "action": "none",
+                    "reason": lunar_decision.reason or lunar_decision.stage,
+                    "lunar_stage": lunar_decision.stage,
+                }
+            if lunar_decision.action == "needs_human":
+                reason = lunar_decision.reason or lunar_decision.stage or "needs_human"
+                ledger.upsert_conversation(
                     handle,
-                    effective_preview or incoming,
                     external_id=conv_id or None,
+                    intent=lunar_decision.intent or None,
+                    broker=lunar_decision.broker if lunar_decision.broker in ("xm", "exness") else None,
+                    stage="replied" if incoming else "commented",
                 )
-            return {
-                **base,
-                "action": "needs_human",
-                "reason": v_reason,
-                "lunar_stage": lunar_decision.stage,
+                ledger.mark_needs_human(handle, reason)
+                if effective_preview or incoming:
+                    ledger.update_last_handled_preview(
+                        handle,
+                        effective_preview or incoming,
+                        external_id=conv_id or None,
+                    )
+
+                esc_meta: dict[str, Any] = {}
+                if lunar_decision.stage == "escalate_coo_unknown_question":
+                    conv_key = (conv_id or handle).strip()
+                    ikey = inbound_external or _inbound_external_id(handle, incoming or last_msg_text)
+                    esc_mode = "live" if (live and not browser.dry_run) else "dry_run"
+                    if ledger.has_escalation(
+                        inbound_key=ikey,
+                        conv_key=conv_key,
+                        user_handle=handle,
+                        external_id=conv_id or None,
+                        mode=esc_mode,
+                    ):
+                        esc_meta = {
+                            "coo_escalated": False,
+                            "coo_escalation_deduped": True,
+                        }
+                    elif esc_mode == "dry_run":
+                        box, host = resolve_coo_recipient(coo_recipient, allow_remote_scan=False)
+                        target_label = f"{host}:{box}" if host else box
+                        ledger.record_escalation(
+                            conv_key=conv_key,
+                            user_handle=handle,
+                            external_id=conv_id or None,
+                            inbound_key=ikey,
+                            stage=lunar_decision.stage,
+                            reason=reason,
+                            mode="dry_run",
+                            coo_recipient=target_label,
+                            screenshot_path=None,
+                            delivered=False,
+                            delivery_detail="dry_run",
+                        )
+                        esc_meta = {
+                            "coo_escalated": False,
+                            "coo_would_escalate": True,
+                            "coo_escalation_deduped": False,
+                            "coo_recipient": target_label,
+                        }
+                    else:
+                        ts_slug = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                        shot_file = (
+                            Path(ledger.state_dir)
+                            / "escalations"
+                            / f"bl_dm_{_safe_handle_slug(handle)}_{ts_slug}.png"
+                        )
+                        screenshot_path = ""
+                        shot_err = ""
+                        capture_fn = getattr(browser, "capture_chat_pane_screenshot", None)
+                        if capture_fn is not None:
+                            try:
+                                screenshot_path = (
+                                    capture_fn(
+                                        shot_file,
+                                        conv_id=conv_id,
+                                        folder=state.folder or folder,
+                                    )
+                                    or ""
+                                )
+                            except NeverClick:
+                                raise
+                            except Exception as exc:
+                                shot_err = f"screenshot_err:{type(exc).__name__}:{exc}"
+
+                        alert_text = format_coo_escalation_alert(
+                            user_handle=handle,
+                            display_name=state.display_name,
+                            conv_id=conv_id,
+                            folder=state.folder or folder,
+                            latest_message=incoming or last_msg_text,
+                            stage=lunar_decision.stage,
+                            reason=reason,
+                            facts=lunar_decision.facts,
+                            messages=state.messages,
+                            screenshot_path=screenshot_path or None,
+                        )
+                        if coo_notifier is not None:
+                            delivery = coo_notifier(alert_text)
+                        else:
+                            delivery = deliver_coo_escalation_alert(
+                                alert_text,
+                                explicit_recipient=coo_recipient,
+                                snippet=(incoming or last_msg_text)[:140],
+                            )
+                        detail_str = str(delivery.get("detail") or "")
+                        if shot_err:
+                            detail_str = f"{detail_str}; {shot_err}".strip("; ")
+                        ledger.record_escalation(
+                            conv_key=conv_key,
+                            user_handle=handle,
+                            external_id=conv_id or None,
+                            inbound_key=ikey,
+                            stage=lunar_decision.stage,
+                            reason=reason,
+                            mode="live",
+                            coo_recipient=str(delivery.get("recipient") or ""),
+                            screenshot_path=screenshot_path or None,
+                            delivered=bool(delivery.get("delivered")),
+                            delivery_detail=detail_str,
+                        )
+                        esc_meta = {
+                            "coo_escalated": bool(delivery.get("delivered")),
+                            "coo_escalation_deduped": False,
+                            "coo_recipient": str(delivery.get("recipient") or ""),
+                            "screenshot_path": screenshot_path,
+                        }
+
+                return {
+                    **base,
+                    "action": "needs_human",
+                    "reason": reason,
+                    "lunar_stage": lunar_decision.stage,
+                    "incoming_text": incoming,
+                    **esc_meta,
+                }
+            violations = (
+                validate_lunar_bubbles(lunar_decision.bubbles)
+                if lunar_decision.bubbles
+                else validate_lunar_reply(lunar_decision.reply_text)
+            )
+            if violations:
+                v_reason = "lunar_validation_failed:" + ",".join(violations)
+                ledger.upsert_conversation(handle, external_id=conv_id or None, stage="replied")
+                ledger.mark_needs_human(handle, v_reason)
+                if effective_preview or incoming:
+                    ledger.update_last_handled_preview(
+                        handle,
+                        effective_preview or incoming,
+                        external_id=conv_id or None,
+                    )
+                return {
+                    **base,
+                    "action": "needs_human",
+                    "reason": v_reason,
+                    "lunar_stage": lunar_decision.stage,
+                }
+            is_closing_stage = lunar_decision.stage.startswith(("stage3", "stage5"))
+            explicit_parts: list[str] | None = None
+            if lunar_decision.bubbles:
+                explicit_parts = [p for b in lunar_decision.bubbles for p in split_message(b)]
+            else:
+                raw_lines = [ln.strip() for ln in lunar_decision.reply_text.splitlines() if ln.strip()]
+                if len(raw_lines) >= 2 and STANDALONE_COPYABLE_BUBBLE_RE.fullmatch(raw_lines[-1]):
+                    explicit_parts = [p for b in raw_lines for p in split_message(b)]
+            choice = {
+                "intent": lunar_decision.intent or "rebate",
+                "text": lunar_decision.reply_text,
+                "parts": explicit_parts,
+                "kind": lunar_decision.stage,
+                "broker": lunar_decision.broker,
+                "is_closing": is_closing_stage,
             }
-        is_closing_stage = lunar_decision.stage.startswith(("stage3", "stage5"))
-        explicit_parts: list[str] | None = None
-        if lunar_decision.bubbles:
-            explicit_parts = [p for b in lunar_decision.bubbles for p in split_message(b)]
-        else:
-            raw_lines = [ln.strip() for ln in lunar_decision.reply_text.splitlines() if ln.strip()]
-            if len(raw_lines) >= 2 and STANDALONE_COPYABLE_BUBBLE_RE.fullmatch(raw_lines[-1]):
-                explicit_parts = [p for b in raw_lines for p in split_message(b)]
-        choice = {
-            "intent": lunar_decision.intent or "rebate",
-            "text": lunar_decision.reply_text,
-            "parts": explicit_parts,
-            "kind": lunar_decision.stage,
-            "broker": lunar_decision.broker,
-            "is_closing": is_closing_stage,
-        }
     else:
         turn_has_media, turn_has_image, turn_media_kind = _peer_turn_media(turn)
         reason = needs_human_reason(
@@ -1927,6 +2013,36 @@ def _handle_opened_defense_thread(
     if not live or browser.dry_run:
         _record_plan(ledger, entry, mode="defense", first_message=False)
         return {**base, "action": "would_reply", "reason": "", **entry}
+
+    target_video_url, target_clip_title = _select_tutorial_video_url(
+        choice.get("broker", ""),
+        choice.get("kind", ""),
+        parts,
+    )
+    video_share_meta: dict[str, Any] | None = None
+    if (
+        live
+        and not browser.dry_run
+        and target_video_url
+        and not ledger.has_shared_tutorial_video(handle, external_id=conv_id or None)
+    ):
+        share_fn = getattr(browser, "share_video_to_dm", None)
+        if callable(share_fn):
+            try:
+                video_share_meta = share_fn(target_video_url, handle)
+            except NeverClick:
+                raise
+            except Exception as exc:
+                video_share_meta = {"ok": False, "shared": False, "reason": f"err:{type(exc).__name__}"}
+            if video_share_meta and video_share_meta.get("shared"):
+                ledger.record_tutorial_video_shared(handle, target_video_url, external_id=conv_id or None)
+                if "ทำตามคลิปนี้" not in "\n".join(parts) and len(parts) < 4:
+                    parts = ["ทำตามคลิปนี้ได้เลยนะครับ", *parts]
+                    entry["parts"] = parts
+                    entry["first_message_text"] = "\n".join(parts)
+        if video_share_meta is not None:
+            entry["video_share"] = video_share_meta
+            entry["tutorial_clip_title"] = target_clip_title
 
     try:
         if conv_id:
@@ -2446,6 +2562,16 @@ def run_followup(
 
         try:
             if conv_id:
+                result = browser.reply_conversation(
+                    conv_id,
+                    parts,
+                    folder=state.folder or "auto",
+                    allow_after_out=True,
+                )
+            else:
+                result = browser.send_dm(handle, parts, allow_existing=True, allow_after_out=True)
+        except TypeError:
+            if conv_id:
                 result = browser.reply_conversation(conv_id, parts, folder=state.folder or "auto")
             else:
                 result = browser.send_dm(handle, parts, allow_existing=True)
@@ -2474,6 +2600,208 @@ def run_followup(
         "followed_up_count": sum(1 for c in checked if c["action"] in ("followed_up", "would_followup")),
         "stopped_reason": stopped,
         "checked": checked,
+    }
+
+
+def run_video_share_backfill(
+    *,
+    ledger: DMLedger,
+    config: dict[str, Any],
+    browser: BlDmBrowser,
+    private_vars: dict[str, str],
+    live: bool = False,
+    group: str = "all",
+    handles_filter: Sequence[str] | None = None,
+    max_per_run: int = 30,
+    min_gap_s: float = 30.0,
+    max_gap_s: float = 65.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    """Paced tutorial video-card / pinned-clip follow-up backfill (Group B `intent_matched` -> Group A `closing_sent`).
+
+    Idempotent via `tutorial_video_shared_at`: never sends twice to the same user, and always checks
+    live DOM first so if the customer replied (`direction == 'in'`), `_handle_opened_defense_thread`
+    (`LuNar Agno`) answers their actual message instead of sending a blind backfill.
+    """
+    want_set = {h.strip().lstrip("@").casefold() for h in (handles_filter or ()) if h and h.strip()}
+    all_convs = ledger.list_conversations()
+
+    group_b: list[dict[str, Any]] = []
+    group_a: list[dict[str, Any]] = []
+    for c in all_convs:
+        h = str(c.get("user_handle") or "").strip()
+        if not h or h.casefold() == "mypasakon":
+            continue
+        if want_set and h.casefold() not in want_set:
+            continue
+        if int(c.get("needs_human") or 0) == 1:
+            continue
+        if str(c.get("tutorial_video_shared_at") or "").strip():
+            continue
+        st = str(c.get("stage") or "")
+        brk = str(c.get("broker") or "").strip().lower()
+        if brk not in ("exness", "xm"):
+            continue
+        if st == "intent_matched" and group in ("b", "all"):
+            group_b.append(c)
+        elif st == "closing_sent" and group in ("a", "all"):
+            group_a.append(c)
+
+    ordered = group_b + group_a
+    results: list[dict[str, Any]] = []
+    sent_count = 0
+    exness_pid = str(private_vars.get("exness_partner_id") or "1076642734510546315").strip()
+    xm_code = str(private_vars.get("xm_rebate_code") or "898DY").strip()
+
+    for idx, conv in enumerate(ordered[: max(1, int(max_per_run))]):
+        handle = str(conv["user_handle"]).strip()
+        conv_id = str(conv.get("external_id") or "").strip()
+        brk = str(conv.get("broker") or "").strip().lower()
+        st = str(conv.get("stage") or "")
+        bucket = "B" if st == "intent_matched" else "A"
+        video_url = BL_TUTORIAL_VIDEO_XM if brk == "xm" else BL_TUTORIAL_VIDEO_EXNESS
+        clip_title = BL_CLIP_TITLE_XM if brk == "xm" else BL_CLIP_TITLE_EXNESS
+
+        if live and sent_count > 0 and max_gap_s > 0:
+            gap = random.uniform(max(5.0, float(min_gap_s)), max(float(min_gap_s), float(max_gap_s)))
+            sleep_fn(gap)
+
+        try:
+            if conv_id:
+                state = browser.read_conversation(conv_id, allow_unread=True, folder="auto")
+            else:
+                state = browser.read_thread(handle)
+        except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
+            raise
+        except Exception as exc:
+            results.append({"user_handle": handle, "group": bucket, "action": "skipped", "reason": f"read_err:{type(exc).__name__}"})
+            continue
+
+        if not state.exists or not state.messages:
+            results.append({"user_handle": handle, "group": bucket, "action": "skipped", "reason": "thread_not_found"})
+            continue
+
+        # If customer replied in live DOM, route straight through LuNar Agno defense!
+        if state.messages[-1].direction == "in":
+            def_res = _handle_opened_defense_thread(
+                state,
+                fallback_handle=handle,
+                conv_id=conv_id,
+                folder=state.folder or "auto",
+                ledger=ledger,
+                config=config,
+                browser=browser,
+                private_vars=private_vars,
+                live=live,
+                engine="lunar",
+            )
+            if def_res.get("action") in ("replied", "would_reply"):
+                sent_count += 1
+            results.append({"user_handle": handle, "group": bucket, "routed_to_lunar_defense": True, **def_res})
+            continue
+
+        video_res: dict[str, Any] = {"ok": False, "shared": False, "reason": "dry_run"}
+        if live and not browser.dry_run:
+            share_fn = getattr(browser, "share_video_to_dm", None)
+            if callable(share_fn):
+                video_res = share_fn(video_url, handle)
+
+        if bucket == "B":
+            if brk == "xm":
+                if video_res.get("shared"):
+                    parts = [
+                        "ส่งขั้นตอนเปิดพอร์ตเพิ่ม XM ให้เลยนะครับ ทำตามคลิปนี้ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กได้เลยครับ",
+                        xm_code,
+                    ]
+                else:
+                    parts = [
+                        f"ส่งขั้นตอนเปิดพอร์ตเพิ่ม XM ให้เลยนะครับ ดูคลิปปักหมุดหน้าช่องเรื่อง {clip_title} ได้เลยครับ ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กได้เลยครับ",
+                        xm_code,
+                    ]
+            else:
+                if video_res.get("shared"):
+                    parts = [
+                        "ส่งขั้นตอนและเลขพาร์ทเนอร์ Exness ให้เลยนะครับ ทำตามคลิปนี้ได้เลยครับ เข้าหน้าสมาชิกกดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
+                        "ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง (หรือถ้าติดเงื่อนไขย้ายไม่ได้ ใช้อีเมลใหม่สมัครผ่านลิงก์หน้าโปรไฟล์ช่อง 5 นาทีจบ) เปิดพอร์ต MT5 เพิ่มเสร็จส่งเลขมาให้ผมเช็กครับ",
+                        exness_pid,
+                    ]
+                else:
+                    parts = [
+                        f"ส่งขั้นตอนและเลขพาร์ทเนอร์ Exness ให้เลยนะครับ (ดูคลิปปักหมุดหน้าช่องเรื่อง {clip_title} ประกอบได้เลยครับ) เข้าหน้าสมาชิกกดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner เลือกเหตุผล รีเบท ครับ",
+                        "ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง (หรือถ้าติดเงื่อนไขย้ายไม่ได้ ใช้อีเมลใหม่สมัครผ่านลิงก์หน้าโปรไฟล์ช่อง 5 นาทีจบ) เปิดพอร์ต MT5 เพิ่มเสร็จส่งเลขมาให้ผมเช็กครับ",
+                        exness_pid,
+                    ]
+        else:
+            if video_res.get("shared"):
+                parts = [
+                    "ส่งคลิปวิธีทำให้เพิ่มเติมครับ ทำตามคลิปนี้ได้เลยนะครับ เปิดพอร์ตเสร็จส่งเลข MT5 มาให้ผมเช็กได้เลยครับ",
+                ]
+            else:
+                parts = [
+                    f"แจ้งคลิปวิธีทำทีละปุ่มเพิ่มเติมครับ ดูได้ที่คลิปปักหมุดหน้าช่องเรื่อง {clip_title} ได้เลยนะครับ เปิดพอร์ตเสร็จส่งเลข MT5 มาให้ผมเช็กได้เลยครับ",
+                ]
+
+        violations = validate_lunar_bubbles(parts)
+        if violations:
+            results.append({"user_handle": handle, "group": bucket, "action": "skipped", "reason": f"validation:{violations}"})
+            continue
+
+        entry = {
+            "user_handle": handle,
+            "conv_id": conv_id,
+            "intent": conv.get("intent") or "rebate",
+            "broker": brk,
+            "parts": parts,
+            "first_message_text": "\n".join(parts),
+            "reply_kind": f"video_backfill_group_{bucket.lower()}",
+        }
+        if not live or browser.dry_run:
+            results.append({"user_handle": handle, "group": bucket, "action": "would_backfill", "parts": parts})
+            continue
+
+        try:
+            if conv_id:
+                send_res = browser.reply_conversation(conv_id, parts, folder=state.folder or "auto", allow_after_out=True)
+            else:
+                send_res = browser.send_dm(handle, parts, allow_existing=True, allow_after_out=True)
+        except TypeError:
+            # Backward compatibility with reply_conversation signature without allow_after_out
+            if conv_id:
+                send_res = browser.reply_conversation_followup_append(conv_id, parts, folder=state.folder or "auto")
+            else:
+                send_res = browser.send_dm(handle, parts, allow_existing=True)
+        except DmRefused as exc:
+            results.append({"user_handle": handle, "group": bucket, "action": "skipped", "reason": f"refused:{exc.kind}"})
+            continue
+
+        _record_plan(ledger, entry, mode="defense", first_message=False, status=send_res["status"])
+        ledger.record_tutorial_video_shared(handle, video_url, external_id=conv_id or None)
+        if bucket == "B":
+            ledger.advance_stage(handle, "closing_sent")
+        last_line = parts[-1].strip()
+        if last_line:
+            ledger.update_last_handled_preview(handle, last_line, external_id=conv_id or None)
+        sent_count += 1
+        results.append(
+            {
+                "user_handle": handle,
+                "group": bucket,
+                "broker": brk,
+                "action": "backfilled",
+                "video_shared_card": bool(video_res.get("shared")),
+                "video_share_reason": video_res.get("reason", ""),
+                "parts": parts,
+            }
+        )
+
+    return {
+        "generated_at": utc_now_iso(),
+        "mode": "live" if live else "dry_run",
+        "group": group,
+        "group_b_candidates": len(group_b),
+        "group_a_candidates": len(group_a),
+        "sent_count": sent_count,
+        "results": results,
     }
 
 
@@ -3007,6 +3335,18 @@ def build_parser() -> argparse.ArgumentParser:
     followup.add_argument("--limit", type=int, default=20, help="max candidate conversations to inspect")
     followup.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
+    vbackfill = sub.add_parser(
+        "video-backfill",
+        help="paced Group B (intent_matched) + Group A (closing_sent) tutorial video/clip backfill",
+    )
+    _add_common(vbackfill)
+    vbackfill.add_argument("--group", choices=("b", "a", "all"), default="all")
+    vbackfill.add_argument("--handles", default="", help="optional comma-separated handles filter")
+    vbackfill.add_argument("--max-per-run", type=int, default=30)
+    vbackfill.add_argument("--min-gap-s", type=float, default=30.0)
+    vbackfill.add_argument("--max-gap-s", type=float, default=65.0)
+    vbackfill.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
+
     report = sub.add_parser("report", help="funnel stages, first messages, needs_human list")
     _add_common(report)
 
@@ -3385,6 +3725,37 @@ def main(argv: list[str] | None = None) -> int:
             except (NeverClick, PaceBlocked) as exc:
                 _print({"error": f"{type(exc).__name__}: {exc}"})
                 return EXIT_ERROR
+            finally:
+                browser.close()
+
+    if args.command == "video-backfill":
+        with DMLedger(args.state_dir) as ledger:
+            if args.live:
+                ok, refusal = check_live_gate(args.state_dir)
+                if not ok:
+                    _print({"error": f"live refused: {refusal}"})
+                    return EXIT_LIVE_REFUSED
+            browser = _build_browser(args, config)
+            try:
+                filter_handles = [
+                    _clean_handle(h)
+                    for h in str(getattr(args, "handles", "") or "").split(",")
+                    if _clean_handle(h)
+                ]
+                out = run_video_share_backfill(
+                    ledger=ledger,
+                    config=config,
+                    browser=browser,
+                    private_vars=load_private_vars(args.state_dir),
+                    live=bool(args.live),
+                    group=str(getattr(args, "group", "all") or "all"),
+                    handles_filter=filter_handles or None,
+                    max_per_run=int(getattr(args, "max_per_run", 30) or 30),
+                    min_gap_s=float(getattr(args, "min_gap_s", 30.0) or 30.0),
+                    max_gap_s=float(getattr(args, "max_gap_s", 65.0) or 65.0),
+                )
+                _print(out)
+                return EXIT_OK
             finally:
                 browser.close()
 

@@ -68,9 +68,24 @@ ACCOUNT = "black_liquidity"
 OUR_HANDLES = frozenset({"black_liquidity", "blackliquidity", "black liquidity"})
 DEFAULT_KEYWORDS = Path("/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/tiktok-keywords.md")
 _INBOX_REL = "knowledge/brand-knowledge/brands/black-liquidity/inbox-replies.md"
-# The CMO file lands in Agents-Core main (236b1334); a worktree cut earlier does not have it yet,
-# so fall back to the live Contabo checkout rather than fail.
-DEFAULT_INBOX = ROOT / _INBOX_REL if (ROOT / _INBOX_REL).is_file() else Path("/opt/MoonieXHQ/Agents/Core") / _INBOX_REL
+
+
+def _resolve_default_inbox() -> Path:
+    for cand in (
+        ROOT / _INBOX_REL,
+        ROOT.parent / "Wikis" / "brand-knowledge" / "brands" / "black-liquidity" / "inbox-replies.md",
+        ROOT.parent / "Wikis" / "brands" / "black-liquidity" / "inbox-replies.md",
+        Path("/opt/MoonieXHQ/Agents/Core") / _INBOX_REL,
+        Path("/opt/MoonieXHQ/Agents/Wikis/brand-knowledge/brands/black-liquidity/inbox-replies.md"),
+        ROOT / "tests" / "fixtures" / "bl_comment_reply" / "inbox-replies.md",
+        Path("/opt/MoonieXHQ/Agents/Core/tests/fixtures/bl_comment_reply/inbox-replies.md"),
+    ):
+        if cand.is_file():
+            return cand
+    return ROOT / _INBOX_REL
+
+
+DEFAULT_INBOX = _resolve_default_inbox()
 DEFAULT_STATE_DIR = ROOT / "state/bl-comment-reply"
 DEFAULT_CDP = "http://127.0.0.1:9282"
 DEFAULT_LOCK_KEY = "home:contabo:9282"
@@ -791,6 +806,119 @@ DM_STATUS_CONTACT_RE = re.compile(
 )
 MIN_BLOCK_LINE = 12
 
+# CEO 2026-12-19 18:23 TH + live TikTok test screenshots (18:17-18:18 TH):
+# 1. Public comment Partner ID / XM code self-serve ONLY when commenter explicitly asks for the number/code,
+#    HARD-CAPPED at MAX_PUBLIC_CODES_PER_CLIP = 2 per video clip.
+# 2. NEVER include 'code' or 'โค้ด' in a TikTok public comment ('XM ใส่ code นี้ครับ : 898DY' triggered
+#    'จำกัดการมองเห็นความคิดเห็น - พฤติกรรมการสแปมและหลอกลวง' immediately!).
+# 3. Ask-first '%' rule in public comments: never state % or numbers; ask what they normally receive + invite to inbox.
+MAX_PUBLIC_CODES_PER_CLIP = 2
+FORBIDDEN_COMMENT_CODE_WORD_RE = re.compile(r"(?:\bcode\b|โค้ด|โค๊ด)", re.IGNORECASE)
+DIRECT_PUBLIC_CODE_ASK_RE = re.compile(
+    r"(?:(?:ขอ|ส่ง|เอา)?\s*(?:เลข|เลก|รหัส|โค้ด|โค๊ด)\s*(?:พาร?์?ทเนอ|พาสเนอ|พาทเนอ|พาส|พาท|พาร์ท|พันธมิตร|partner|xm|exness|หน่อย|ด้วย|ที|อะไร)|"
+    r"(?:เลข|เลก|รหัส|โค้ด|โค๊ด)(?:อะไร|ไหน)\s*(?:ครับ|ค่ะ|คับ|\?|$)|"
+    r"partner\s*(?:id|code))",
+    re.IGNORECASE,
+)
+PUBLIC_PCT_ASK_RE = re.compile(
+    r"(?:(?:คืน|ได้|ให้|เรท|อัตรา)\s*(?:กี่|เท่าไหร่|เท่าไร)\s*(?:%|เปอร์เซ็นต์)?|กี่\s*(?:%|เปอร์เซ็นต์))",
+    re.IGNORECASE,
+)
+SAFE_PUBLIC_CODE_REPLIES = frozenset(
+    {
+        "1076642734510546315",
+        "เลขนี้นะครับ : 1076642734510546315",
+        "898DY",
+        "898DY ครับ",
+    }
+)
+
+
+def is_public_partner_code_reply(text: str) -> bool:
+    t = (text or "").strip()
+    return t in SAFE_PUBLIC_CODE_REPLIES and not FORBIDDEN_COMMENT_CODE_WORD_RE.search(t)
+
+
+def is_public_code_disabled(ledger: Ledger | None, account: str = ACCOUNT) -> bool:
+    if ledger is None or not hasattr(ledger, "_conn"):
+        return False
+    with ledger._conn() as c:
+        row = c.execute("SELECT value FROM meta WHERE key=?", (f"public_code_disabled:{account}",)).fetchone()
+    return bool(row and str(row[0] or "").startswith("1"))
+
+
+def disable_public_code_on_strike(ledger: Ledger | None, account: str, note: str) -> None:
+    if ledger is None or not hasattr(ledger, "_conn"):
+        return
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with ledger._conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            (f"public_code_disabled:{account}", f"1|{ts}|{note[:240]}"),
+        )
+
+
+def count_public_codes_for_clip(
+    ledger: Ledger | None,
+    account: str,
+    clip_key: str,
+    *,
+    live_texts: list[str] | None = None,
+) -> int:
+    live_cnt = sum(
+        1
+        for t in (live_texts or [])
+        if any(code in str(t) for code in ("1076642734510546315", "898DY", "QPHQ7"))
+    )
+    if ledger is None or not clip_key or not hasattr(ledger, "_conn"):
+        return live_cnt
+    with ledger._conn() as c:
+        row = c.execute(
+            """
+            SELECT COUNT(*) FROM actions
+            WHERE account=? AND kind='reply' AND status IN ('sending', 'sent')
+              AND context LIKE ?
+              AND (text LIKE '%1076642734510546315%' OR text LIKE '%898DY%' OR text LIKE '%QPHQ7%')
+            """,
+            (account, f"%{clip_key[:60]}%"),
+        ).fetchone()
+    db_cnt = int(row[0] or 0) if row else 0
+    return max(live_cnt, db_cnt)
+
+
+def notify_coo_tiktok_warning(
+    *,
+    account: str,
+    warning_text: str,
+    screenshot_path: str = "",
+    coo_box: str = "mac:project_head-164a50c1",
+) -> bool:
+    """1st-Strike Warning Escalation to COO (CEO 2026-12-19 18:23 TH)."""
+    import subprocess
+
+    send_script = ROOT / "tools" / "send_to_agy.py"
+    if not send_script.is_file():
+        return False
+    target_box = coo_box.split(":", 1)[1] if coo_box.startswith("mac:") and sys.platform == "darwin" else coo_box
+    msg = (
+        f"[1st-STRIKE TIKTOK COMMENT WARNING -> COO · @{account}]\n"
+        f"- Warning Detected: {warning_text[:300]}\n"
+        f"- Action Taken: ปิดการส่งเลข Partner/XM ในคอมเมนต์สาธารณะทันที (public_code_disabled=1) + หยุดรันวันนี้\n"
+        + (f"- Screenshot: {screenshot_path}\n" if screenshot_path else "")
+    ).strip()
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(send_script), "send", target_box, msg],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
 
 def public_text_problems(
     text: str,
@@ -798,12 +926,17 @@ def public_text_problems(
     needs_inbox: bool,
     blocks: list[dict] | None = None,
     allow_dm_status_reply: bool = False,
+    allow_public_partner_code: bool = False,
 ) -> list[str]:
     """Every rule a public comment must pass; empty list = fine."""
     probs: list[str] = []
     t = (text or "").strip()
     if not t:
         return ["empty"]
+    if FORBIDDEN_COMMENT_CODE_WORD_RE.search(t):
+        probs.append("forbidden_code_word")
+    if allow_public_partner_code and is_public_partner_code_reply(t):
+        return probs
     if len(t) > PUBLIC_MAX_CHARS:
         probs.append(f"too_long:{len(t)}")
     if _URL_RE.search(t):
@@ -1376,6 +1509,7 @@ class Proposal:
     dm_parts: list[str] = field(default_factory=list)   # the drafted first DM (1-2 messages)
     dm_state: str = ""             # DmState.kind from the read-only thread look
     dm_note: str = ""
+    is_public_code_reply: bool = False
 
     @property
     def would_dm(self) -> bool:
@@ -1492,23 +1626,62 @@ def propose(
         # Google AI Credit on remaining general-comment slots that will actually be sent this run.
         indices.sort(key=lambda i: 0 if decisions[i].category == "keyword" else 1)
     actionable_made = 0
+    clip_key = (clip.title if clip and clip.title else clip_title) or (
+        decisions[0].comment.item_id if decisions and decisions[0].comment.item_id else ""
+    )
+    public_codes_used = count_public_codes_for_clip(ledger, account, clip_key, live_texts=live_texts)
+    code_killswitch = is_public_code_disabled(ledger, account)
     for idx in indices:
         d = decisions[idx]
         if d.category == "skipped":
             out_by_idx[idx] = Proposal(d, note=d.reason)
             continue
-        needs_model = not (
-            isinstance(writer, TemplateWriter)
-            or (isinstance(writer, HybridGobGWriter) and d.category == "keyword" and not is_argumentative(d.comment.text))
-        )
-        if max_actionable is not None and needs_model and actionable_made >= max_actionable:
-            # Defer model-backed proposals once remaining_slots are already filled (0 wasted Gemini calls),
-            # without turning category into 'skipped' (so run_live writes no skip row and watermark waits).
-            d.would_dm = False
-            out_by_idx[idx] = Proposal(d, reply="", note="deferred_slot_cap")
-            continue
-        w = make_reply(d, writer=writer, fallback=fallback, ledger=ledger, account=account, blocks=blocks,
-                       clip_title=clip_title, live_texts=live_texts)
+
+        # CEO 2026-12-19 18:23 TH:
+        # (A) Ask-first '%' question in public comment -> never state % or numbers; ask existing rate + invite to inbox
+        c_txt = (d.comment.text or "").strip()
+        is_direct_code_reply = False
+        if PUBLIC_PCT_ASK_RE.search(c_txt) and not is_argumentative(c_txt):
+            pct_candidates = (
+                "ปกติเคยได้รับอยู่ประมาณไหนครับ หรือยังไม่เคยรับมาก่อน ทัก inbox มาคุยกันได้เลยครับ",
+                "ปกติรับอยู่ประมาณเท่าไหร่ครับ หรือยังไม่เคยรับเลย ทัก inbox มาคุยรายละเอียดกันครับ",
+                "เคยรับมาก่อนไหมครับหรือเพิ่งเริ่มดู ทัก inbox มาคุยกับแอดมินได้เลยนะครับ",
+            )
+            picked_pct = next(
+                (cand for cand in pct_candidates if not _duplicate_problems(cand, ledger, account, live_texts)),
+                pct_candidates[0],
+            )
+            w = Written(picked_pct, "reply", "ceo_1823_pct_ask_first", "policy_rule")
+        # (B) Direct Partner ID / XM Code ask -> allowed ONLY when explicitly asked AND <= 2 per video clip!
+        elif (
+            DIRECT_PUBLIC_CODE_ASK_RE.search(c_txt)
+            and not is_argumentative(c_txt)
+            and not code_killswitch
+            and public_codes_used < MAX_PUBLIC_CODES_PER_CLIP
+        ):
+            wants_xm = bool(re.search(r"(?:\bxm\b|เอ็กซ์เอ็ม)", c_txt, re.IGNORECASE))
+            if wants_xm:
+                # CRITICAL: NEVER include word 'code'/'โค้ด' or 'XM' — bare 898DY only!
+                code_opts = ("898DY", "898DY ครับ")
+            else:
+                code_opts = ("เลขนี้นะครับ : 1076642734510546315", "1076642734510546315")
+            picked_code = code_opts[public_codes_used % len(code_opts)]
+            w = Written(picked_code, "reply", f"ceo_1823_public_code_slot_{public_codes_used + 1}", "policy_rule")
+            public_codes_used += 1
+            is_direct_code_reply = True
+        else:
+            needs_model = not (
+                isinstance(writer, TemplateWriter)
+                or (isinstance(writer, HybridGobGWriter) and d.category == "keyword" and not is_argumentative(d.comment.text))
+            )
+            if max_actionable is not None and needs_model and actionable_made >= max_actionable:
+                # Defer model-backed proposals once remaining_slots are already filled (0 wasted Gemini calls),
+                # without turning category into 'skipped' (so run_live writes no skip row and watermark waits).
+                d.would_dm = False
+                out_by_idx[idx] = Proposal(d, reply="", note="deferred_slot_cap")
+                continue
+            w = make_reply(d, writer=writer, fallback=fallback, ledger=ledger, account=account, blocks=blocks,
+                           clip_title=clip_title, live_texts=live_texts)
         if w.action != "reply" or not w.text:
             reason = "model_unsure" if w.action == "unsure" else "model_skip"
             dd = Decision(d.comment, "skipped", f"{reason}: {w.analysis}".strip(": "), unsure=(w.action != "skip"))
@@ -1531,7 +1704,16 @@ def propose(
                 inbox = f"{block['heading']}: ask which broker and roughly how many lots a month"[:140]
             else:
                 inbox = f"{d.intent}: COO flow (ask which broker and roughly how many lots a month)"
-        prop = Proposal(d, w.text, like, w.writer, w.analysis, inbox, w.cost_usd)
+        prop = Proposal(
+            d,
+            w.text,
+            like,
+            w.writer,
+            w.analysis,
+            inbox,
+            w.cost_usd,
+            is_public_code_reply=is_direct_code_reply,
+        )
         if d.would_dm:
             parts = draft_first_dm(d, clip, block, rng=rng)
             probs = dm_text_problems(parts)
@@ -1911,6 +2093,15 @@ def run_live(
             return False
         day = now_fn().date()
         ledger.stop_for_day(account, day.isoformat(), note)
+        disable_public_code_on_strike(ledger, account, note)
+        shot_file = ""
+        if state_dir is not None:
+            ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            target_shot = Path(state_dir) / f"tiktok_1st_strike_warning_{ts_tag}.png"
+            got_shot = call_optional(driver, "capture_warning_screenshot", target_shot)
+            if got_shot:
+                shot_file = str(got_shot)
+        notify_coo_tiktok_warning(account=account, warning_text=note, screenshot_path=shot_file)
         res.limit_notice = note
         res.limit_card = daily_card.build_limit_card(account=account, day=day, what=note)
         res.stopped = "tiktok_limit_notice"
@@ -2053,7 +2244,12 @@ def run_live(
         live_texts = [x.text for x in thread.replies if x.is_ours]
         reply_to_post = p.reply
         handled_dm_first = False
-        if offense_dm_handler is not None and p.category == "keyword" and not is_argumentative(c.text):
+        if (
+            offense_dm_handler is not None
+            and p.category == "keyword"
+            and not is_argumentative(c.text)
+            and not getattr(p, "is_public_code_reply", False)
+        ):
             from tools.bl_dm.offense import classify_offense_interest
 
             interest_cls = classify_offense_interest(c.text, reason=p.decision.reason)
@@ -2098,13 +2294,14 @@ def run_live(
                 if picked_reply:
                     reply_to_post = picked_reply
 
-        try:
-            assert_reply_unique(ledger, account, reply_to_post, extra_recent=live_texts)
-        except DuplicateTextError:
-            ledger.record_skip(account, c.comment_id, "duplicate_text", author=c.author, context=context,
-                               status=STATUS_UNSURE)
-            res.unsure += 1
-            continue
+        if not getattr(p, "is_public_code_reply", False):
+            try:
+                assert_reply_unique(ledger, account, reply_to_post, extra_recent=live_texts)
+            except DuplicateTextError:
+                ledger.record_skip(account, c.comment_id, "duplicate_text", author=c.author, context=context,
+                                   status=STATUS_UNSURE)
+                res.unsure += 1
+                continue
         # 3. write-ahead: "sending" is committed BEFORE the click
         if not ledger.begin(account, c.comment_id, "reply", text=reply_to_post, author=c.author, context=context):
             res.skipped += 1
@@ -2558,7 +2755,9 @@ _CLIP_OPTIONS_JS = """(els) => els.map(e => ({
 }))"""
 _LIMIT_MARKERS = ("too fast", "too many", "too frequent", "temporarily", "restricted", "try again later",
                   "unusual activity", "violat", "community guidelines", "warning", "action blocked",
-                  "เร็วเกินไป", "บ่อยเกินไป", "ชั่วคราว", "ถูกจำกัด", "ลองอีกครั้งในภายหลัง", "คำเตือน", "ละเมิด",
+                  "comment visibility", "spam and deceptive",
+                  "เร็วเกินไป", "บ่อยเกินไป", "ชั่วคราว", "ถูกจำกัด", "จำกัดการมองเห็น", "พฤติกรรมการสแปม",
+                  "สแปมและหลอกลวง", "ลองอีกครั้งในภายหลัง", "คำเตือน", "ละเมิด",
                   "แนวทางชุมชน", "ขออภัย")
 _DM_OPEN_OK_RE = re.compile(r"^\s*(message|messages|ข้อความ|ส่งข้อความ)\s*$", re.I)
 _VERIFICATION_MARKERS = ("verify to continue", "captcha", "ยืนยันตัวตนเพื่อดำเนินการต่อ",
@@ -4169,6 +4368,16 @@ class StudioDriver:
         except Exception:
             return None
         return " ".join(txt.split()) if has_limit_marker(txt) else None
+
+    def capture_warning_screenshot(self, out_path: Path) -> str:
+        """Capture full visible TikTok warning screen for immediate 1st-strike escalation to COO."""
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            self.page.screenshot(path=str(out_path))
+            os.chmod(out_path, 0o600)
+            return str(out_path)
+        except Exception:
+            return ""
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════

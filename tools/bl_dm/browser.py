@@ -737,6 +737,7 @@ class BlDmBrowser:
         self._pumped_urls: set[str] = set()
         self._last_blocked_bubbles: list[str] = []
         self._did_live_send: bool = False
+        self._video_share_supported: bool | None = None
 
     # ── home lock + connection ────────────────────────────────────────────────────────────────
     def _acquire_home_lock(self) -> None:
@@ -775,12 +776,11 @@ class BlDmBrowser:
             return self.page
         self._acquire_home_lock()
         try:
-            from lib.care.browser_sender import close_chrome_browser_ui_targets
+            from lib.care.browser_sender import connect_over_cdp_resilient
             from playwright.sync_api import sync_playwright
 
-            close_chrome_browser_ui_targets(self.cdp_url)
             self._pw = sync_playwright().start()
-            self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
+            self._browser = connect_over_cdp_resilient(self._pw, self.cdp_url, timeout_ms=30_000)
             ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
             self._ctx = ctx
             if self.own_tab:
@@ -2062,6 +2062,7 @@ class BlDmBrowser:
         text: str | Sequence[str],
         *,
         allow_existing: bool = False,
+        allow_after_out: bool = False,
     ) -> dict[str, Any]:
         """Send one DM (a str is split per the CEO's <=300-char rule; a sequence is sent as given).
 
@@ -2085,7 +2086,7 @@ class BlDmBrowser:
         if state.exists and state.messages:
             if not allow_existing:
                 raise DmRefused("thread_exists", "the thread already holds a message")
-            if state.messages[-1].direction == "out":
+            if state.messages[-1].direction == "out" and not allow_after_out:
                 raise DmRefused("already_replied", "last message in thread is already ours")
 
         result: dict[str, Any] = {
@@ -2359,6 +2360,7 @@ class BlDmBrowser:
         text: str | Sequence[str],
         *,
         folder: str = "auto",
+        allow_after_out: bool = False,
     ) -> dict[str, Any]:
         """Reply to an existing Inbox or Message Requests thread by `data-conv-id`.
 
@@ -2390,7 +2392,7 @@ class BlDmBrowser:
                 raise DmRefused("unreadable", state.detail or "the thread could not be read")
             if not state.exists and state.detail.startswith("conv_not_found"):
                 raise DmRefused("conv_not_found", state.detail)
-            if state.messages and state.messages[-1].direction == "out":
+            if state.messages and state.messages[-1].direction == "out" and not allow_after_out:
                 raise DmRefused("already_replied", "last message in thread is already ours")
 
             if self.dry_run:
@@ -2598,6 +2600,339 @@ class BlDmBrowser:
                     raise
                 except Exception:
                     pass
+
+    def unblur_and_capture_latest_peer_images(
+        self,
+        out_dir: str | Path,
+        *,
+        conv_id: str = "",
+        folder: str = "auto",
+        max_images: int = 2,
+    ) -> list[str]:
+        """Extract unblurred incoming DM screenshot/image files (`0600`) from the latest peer bubbles.
+
+        TikTok Web applies CSS `filter: blur(20px) brightness(0.85)` + `[data-e2e='dm-new-safe-tip']`
+        on top of an already-loaded `blob:https://www.tiktok.com/...` `<img>`. This method fetches the
+        raw unblurred image bytes straight from `img.src` in-page (falling back to CSS `filter: none` +
+        element screenshot when `fetch` is unavailable) and writes them with `0600` permissions.
+        Returns `[]` when no incoming image can be extracted so caller falls back to `@484hmkqs`.
+        """
+        self._ensure_page()
+        if self.page is None:
+            return []
+
+        reopened_rung = ""
+        cid = str(conv_id or "").strip()
+        saved_paths: list[str] = []
+        try:
+            if cid and not self._chat_rendered_for(cid):
+                st = self._open_conversation_by_id(cid, allow_unread=True, folder=folder)
+                reopened_rung = st.click_rung
+
+            root, _ready = self._chat_scope(wait=False)
+            chatbox = pick(root, "dm_chatbox")
+            scope = chatbox.first if chatbox.count() else root
+            eval_fn = getattr(scope, "evaluate", None) or getattr(self.page, "evaluate", None)
+
+            extracted_b64: list[str] = []
+            if callable(eval_fn):
+                try:
+                    raw_list = eval_fn(
+                        """async (firstArg, secondArg) => {
+                          const rootEl = (firstArg && typeof firstArg.querySelectorAll === 'function') ? firstArg : document;
+                          const cfg = (firstArg && typeof firstArg === 'object' && firstArg.selfHandle) ? firstArg : (secondArg || {});
+                          const selfH = String(cfg.selfHandle || 'black_liquidity').toLowerCase();
+                          const maxN = Number(cfg.maxImages || 2);
+                          const items = [...rootEl.querySelectorAll('[data-e2e="dm-new-message-item"], [data-e2e="dm-new-chat-item"]')];
+                          const peerImgs = [];
+                          for (let i = items.length - 1; i >= 0; i--) {
+                            const it = items[i];
+                            const avLink = it.querySelector('[data-e2e="chat-avatar"] a[href*="/@"], a[href*="/@"]');
+                            const href = avLink ? String(avLink.getAttribute('href') || '').toLowerCase() : '';
+                            if (href.includes('/@' + selfH)) {
+                              if (peerImgs.length > 0) break;
+                              continue;
+                            }
+                            const cards = [...it.querySelectorAll('[data-e2e="dm-new-image-card"] img[src]')];
+                            const imgs = cards.length ? cards : [...it.querySelectorAll('img[src]')].filter(im => !/avatar/i.test(im.className || ''));
+                            for (const im of imgs) {
+                              peerImgs.push(im);
+                            }
+                            if (peerImgs.length >= maxN) break;
+                          }
+                          const out = [];
+                          for (const im of peerImgs.slice(0, maxN).reverse()) {
+                            try {
+                              const res = await fetch(im.src);
+                              if (!res.ok) continue;
+                              const buf = await res.arrayBuffer();
+                              const bytes = new Uint8Array(buf);
+                              if (!bytes.length || bytes.length > 4 * 1024 * 1024) continue;
+                              let bin = '';
+                              const chunk = 0x8000;
+                              for (let j = 0; j < bytes.length; j += chunk) {
+                                bin += String.fromCharCode.apply(null, bytes.subarray(j, j + chunk));
+                              }
+                              out.push(btoa(bin));
+                            } catch (_) {}
+                          }
+                          return out;
+                        }""",
+                        {"selfHandle": self.self_handle, "maxImages": max(1, int(max_images))},
+                    )
+                    if isinstance(raw_list, list):
+                        extracted_b64 = [str(x) for x in raw_list if isinstance(x, str) and x]
+                except Exception:
+                    extracted_b64 = []
+
+            raw_blobs: list[bytes] = []
+            for b64_item in extracted_b64:
+                try:
+                    decoded = base64.b64decode(b64_item)
+                    if decoded:
+                        raw_blobs.append(decoded)
+                except Exception:
+                    continue
+
+            # Fallback: unblur CSS filter in DOM and take element screenshot
+            if not raw_blobs:
+                try:
+                    cards_loc = scope.locator("[data-e2e='dm-new-image-card']")
+                    cnt = cards_loc.count()
+                    if cnt > 0:
+                        card = cards_loc.nth(cnt - 1)
+                        if callable(getattr(card, "evaluate", None)):
+                            card.evaluate(
+                                """el => {
+                                  for (const im of el.querySelectorAll('img')) {
+                                    im.style.filter = 'none';
+                                    im.style.opacity = '1';
+                                  }
+                                  for (const tip of el.querySelectorAll('[data-e2e="dm-new-safe-tip"]')) {
+                                    tip.style.display = 'none';
+                                  }
+                                }"""
+                            )
+                        if callable(getattr(card, "screenshot", None)):
+                            shot_b = card.screenshot(type="png")
+                            if isinstance(shot_b, (bytes, bytearray)) and shot_b:
+                                raw_blobs.append(bytes(shot_b))
+                except Exception:
+                    pass
+
+            if not raw_blobs:
+                return []
+
+            target_dir = Path(out_dir).expanduser().resolve()
+            target_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(target_dir, 0o700)
+            except OSError:
+                pass
+
+            for idx, img_bytes in enumerate(raw_blobs[: max(1, int(max_images))], 1):
+                ext = ".png"
+                if img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+                    ext = ".webp"
+                elif img_bytes[:3] == b"\xff\xd8\xff":
+                    ext = ".jpg"
+                fpath = target_dir / f"dm_peer_img_{idx:02d}{ext}"
+                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(fpath), flags, 0o600)
+                try:
+                    try:
+                        os.fchmod(fd, 0o600)
+                    except OSError:
+                        pass
+                    os.write(fd, img_bytes)
+                finally:
+                    os.close(fd)
+                saved_paths.append(str(fpath))
+            return saved_paths
+        finally:
+            if reopened_rung:
+                try:
+                    back_root, _ = self._chat_scope(wait=False)
+                    self._go_back_to_inbox(back_root)
+                except NeverClick:
+                    raise
+                except Exception:
+                    pass
+
+    def share_video_to_dm(self, video_url: str, handle: str) -> dict[str, Any]:
+        """Attempt native TikTok video-card Share -> Send to friends (`@handle`).
+
+        Strictly enforces:
+        - Live gate (`BL_DM_LIVE=1` + `LIVE_APPROVED`) before any send.
+        - `0 Follow` & `refuse_never_click` & `0 CAPTCHA` (`_guard_page()`).
+        - Session-level SSR check (`self._video_share_supported`): on datacenter IPs where consumer
+          `/video/<id>` omits interactive Share controls, probes once and returns
+          `{'ok': False, 'shared': False, 'reason': 'share_control_unavailable_datacenter_ssr'}`
+          in 0ms on subsequent calls so callers fall back seamlessly to pinned-profile-clip guidance.
+        """
+        clean_h = str(handle or "").strip().lstrip("@").strip()
+        clean_url = str(video_url or "").strip()
+        if not clean_h or not clean_url:
+            return {"ok": False, "shared": False, "video_url": clean_url, "reason": "missing_handle_or_url"}
+
+        if self.dry_run:
+            return {
+                "ok": True,
+                "shared": False,
+                "dry_run": True,
+                "video_url": clean_url,
+                "handle": clean_h,
+                "reason": "dry_run",
+            }
+
+        ok, refusal = check_live_gate(self.state_dir, self.env)
+        if not ok:
+            raise LiveGateBlocked(refusal)
+
+        if self._video_share_supported is False:
+            return {
+                "ok": False,
+                "shared": False,
+                "video_url": clean_url,
+                "handle": clean_h,
+                "reason": "share_control_unavailable_datacenter_ssr",
+            }
+
+        self._ensure_page()
+        if self._ctx is None or not callable(getattr(self._ctx, "new_page", None)):
+            return {
+                "ok": False,
+                "shared": False,
+                "video_url": clean_url,
+                "handle": clean_h,
+                "reason": "context_new_page_unavailable",
+            }
+
+        share_tab = self._ctx.new_page()
+        try:
+            share_tab.goto(clean_url, wait_until="domcontentloaded", timeout=20_000)
+            for _ in range(6):
+                share_tab.wait_for_timeout(int(1200 * self.pace))
+                body_head = ""
+                try:
+                    body_head = str(share_tab.inner_text("body") or "")[:3000]
+                except Exception:
+                    body_head = ""
+                if _VERIFY_RE.search(body_head):
+                    self._video_share_supported = False
+                    return {
+                        "ok": False,
+                        "shared": False,
+                        "video_url": clean_url,
+                        "handle": clean_h,
+                        "reason": "verification_wall_on_video_page",
+                    }
+                share_btn = share_tab.locator(
+                    "[data-e2e='share-icon'], [data-e2e='browse-share-group'], [data-e2e='video-share']"
+                )
+                if share_btn.count() > 0:
+                    break
+            else:
+                self._video_share_supported = False
+                return {
+                    "ok": False,
+                    "shared": False,
+                    "video_url": clean_url,
+                    "handle": clean_h,
+                    "reason": "share_control_unavailable_datacenter_ssr",
+                }
+
+            target_share = share_btn.first
+            refuse_never_click(*control_labels(target_share))
+            target_share.click(timeout=ROW_CLICK_TIMEOUT_MS)
+            share_tab.wait_for_timeout(int(1400 * self.pace))
+
+            search_inp = share_tab.locator(
+                "input[placeholder*='Search' i], input[placeholder*='ค้นหา'], [data-e2e*='share'] input"
+            )
+            if not search_inp.count():
+                return {
+                    "ok": False,
+                    "shared": False,
+                    "video_url": clean_url,
+                    "handle": clean_h,
+                    "reason": "send_to_friends_input_unavailable",
+                }
+            search_inp.first.fill(clean_h)
+            share_tab.wait_for_timeout(int(1500 * self.pace))
+
+            matched_user = share_tab.evaluate(
+                """(wantHandle) => {
+                  const want = String(wantHandle || '').toLowerCase();
+                  const rows = [...document.querySelectorAll('[role="dialog"] li, [role="dialog"] [class*="UserItem" i], [class*="ShareUser" i]')];
+                  for (const r of rows) {
+                    const txt = String(r.innerText || '').toLowerCase();
+                    if (txt.includes('follow') || txt.includes('ติดตาม')) continue;
+                    if (txt.includes(want)) {
+                      r.click();
+                      return true;
+                    }
+                  }
+                  return false;
+                }""",
+                clean_h,
+            )
+            if not matched_user:
+                return {
+                    "ok": False,
+                    "shared": False,
+                    "video_url": clean_url,
+                    "handle": clean_h,
+                    "reason": "recipient_not_shareable_non_mutual",
+                }
+
+            share_tab.wait_for_timeout(int(800 * self.pace))
+            send_btn = share_tab.locator(
+                "[role='dialog'] button:has-text('Send'), [role='dialog'] button:has-text('ส่ง'), [data-e2e='share-send-btn']"
+            )
+            if not send_btn.count():
+                return {
+                    "ok": False,
+                    "shared": False,
+                    "video_url": clean_url,
+                    "handle": clean_h,
+                    "reason": "share_send_button_unavailable",
+                }
+            refuse_never_click(*control_labels(send_btn.first))
+            if any(_FOLLOW_CONTROL_RE.search(lbl or "") for lbl in control_labels(send_btn.first)):
+                return {
+                    "ok": False,
+                    "shared": False,
+                    "video_url": clean_url,
+                    "handle": clean_h,
+                    "reason": "follow_forbidden",
+                }
+            send_btn.first.click(timeout=ROW_CLICK_TIMEOUT_MS)
+            share_tab.wait_for_timeout(int(1800 * self.pace))
+            self._video_share_supported = True
+            self._did_live_send = True
+            return {
+                "ok": True,
+                "shared": True,
+                "video_url": clean_url,
+                "handle": clean_h,
+                "reason": "shared_video_card",
+            }
+        except NeverClick:
+            raise
+        except Exception as exc:
+            return {
+                "ok": False,
+                "shared": False,
+                "video_url": clean_url,
+                "handle": clean_h,
+                "reason": f"share_err:{type(exc).__name__}",
+            }
+        finally:
+            try:
+                share_tab.close()
+            except Exception:
+                pass
 
     # ── the no-send probe (the CTO's one command) ─────────────────────────────────────────────
     def probe(
@@ -2974,7 +3309,8 @@ def _bubble_time(row: Any) -> str:
 
 
 _UNSUPPORTED_BUBBLE_RE = re.compile(
-    r"\[?\s*This message type isn['\u2019]t supported\.[^\]]*\]?",
+    r"\[?\s*This message type isn['\u2019]t supported\.[^\]]*\]?"
+    r"|We care about your safety\.\s*Media files can sometimes contain sensitive content\.",
     re.IGNORECASE,
 )
 

@@ -1535,7 +1535,7 @@ def _install_fake_playwright(monkeypatch: pytest.MonkeyPatch, page: FixturePage,
         contexts = [_FakeCtx()]
 
     class _FakeChromium:
-        def connect_over_cdp(self, url: str) -> _FakeBrowser:
+        def connect_over_cdp(self, url: str, **kwargs: Any) -> _FakeBrowser:
             events.append(f"cdp:{url}")
             if fail_connect:
                 raise RuntimeError("cdp connect failed")
@@ -1598,9 +1598,9 @@ def test_live_read_releases_home_lock_in_finally_on_error(
     with BlDmBrowser(state_dir=tmp_path, own_tab=True, pace=0.0) as browser:
         out = browser.probe()
     assert "cdp connect failed" in out["error"]
-    assert events == [
-        f"acquire:{DEFAULT_HOME_LOCK_KEY}",
-        "cdp:http://127.0.0.1:9282",
+    assert events[0] == f"acquire:{DEFAULT_HOME_LOCK_KEY}"
+    assert "cdp:http://127.0.0.1:9282" in events
+    assert events[-2:] == [
         "pw_stop",
         f"release:{DEFAULT_HOME_LOCK_KEY}",
     ]

@@ -51,7 +51,8 @@ import urllib.request
 # ── Sanitizers & Guards (ported from lunar-behavior-checks.js + check-post-text.sh) ──────────
 
 UNSUPPORTED_TIKTOK_MSG_RE = re.compile(
-    r"\[?\s*This message type isn['\u2019]t supported\.[^\]]*\]?",
+    r"\[?\s*This message type isn['\u2019]t supported\.[^\]]*\]?"
+    r"|We care about your safety\.\s*Media files can sometimes contain sensitive content\.",
     re.IGNORECASE,
 )
 REPLY_QUOTE_PREFIX_RE = re.compile(r"^You replied\b.*?\n", re.IGNORECASE)
@@ -148,8 +149,15 @@ THANKS_CLOSURE_RE = re.compile(
 
 # ── Intent, Broker, Account-Status & Follow-up Patterns ──────────────────────────────────────
 
+_PARTNER_WORD_PAT = (
+    r"(?:พาร?์?[ทสม](?:เน|เม)อ(?:ร์?)?|พา[ทสม](?:เน|เม)อ(?:ร์?)?|พาสเน๊อะ|พาสเนอะ|พาร?์?(?:เน|เม)อ(?:ร์?)?|พา(?:เน|เม)อ(?:ร์?)?|partner)"
+)
+
 REBATE_RE = re.compile(
-    r"(?:รีเบต|รีเบท|rebate|cash\s*back|คืนสเปรด|คืนค่าสเปรด|คืนค่าเสปรด|ค่าสเปรด|ค่าเสปรด|เงินคืน|คืนค่าคอม)",
+    rf"(?:รีเบต|รีเบท|ริเบต|รีเบ็ต|rebate|cash\s*back|คืนสเปรด|คืนค่าสเปรด|คืนค่าเสปรด|ค่าสเปรด|ค่าเสปรด|เงินคืน|คืนค่าคอม|"
+    rf"{_PARTNER_WORD_PAT}|"
+    rf"(?:ขอ|ส่ง)\s*(?:เลข|เลก|รหัส|โค้ด|ลิงก์|ลิ้งค์|ลิ้ง)\s*(?:พาส|พาท|พาร์ท|กระเป๋า|ที|ด้วย|หน่อย|ครับ|ค่ะ)|"
+    rf"(?:เลข|เลก|รหัส)(?:พาส|พาท|พาร์ท|กระเป๋า))",
     re.IGNORECASE,
 )
 VIP_RE = re.compile(
@@ -239,9 +247,8 @@ SHORT_NO_RE = re.compile(
 )
 
 EXNESS_MIGRATE_PREF_RE = re.compile(
-    r"(?:^ย้าย(?:\s*(?:ก็|ก้)?ได้|\s*ครับ|\s*ค่ะ|\s*คับ|\s*เลย|\s*ดี|\s*นะ)*\s*$|"
-    r"ย้าย(?:พาร?์?ทเนอ(?:ร์?)?|พาสเนอ(?:ร์?)?|พาทเนอ(?:ร์?)?|พาสเน๊อะ)|ย้าย\s*partner|"
-    r"เปลี่ยน(?:พาร?์?ทเนอ(?:ร์?)?|พาสเนอ(?:ร์?)?|พาทเนอ(?:ร์?)?|พาสเน๊อะ)|เปลี่ยน\s*partner|"
+    rf"(?:^ย้าย(?:\s*(?:ก็|ก้)?ได้|\s*ครับ|\s*ค่ะ|\s*คับ|\s*เลย|\s*ดี|\s*นะ)*\s*$|"
+    rf"ย้าย\s*{_PARTNER_WORD_PAT}|เปลี่ยน\s*{_PARTNER_WORD_PAT}|"
     r"ย้าย\s*ib|เปลี่ยน\s*ib|ย้ายบัญชีเดิม|ย้ายในโปรไฟล์เดิม|โปรไฟล์เดิม|บัญชีเดิม|"
     r"ย้ายครับ|ย้ายเลย|ย้ายก็ได้|ย้ายก้ได้|ขอย้าย|งั้นย้าย|เอาแบบย้าย|สนใจย้าย|แบบแรก)",
     re.IGNORECASE,
@@ -253,8 +260,7 @@ EXNESS_NEW_PREF_RE = re.compile(
 
 # Taught KB: Partner-change impact reassurance + warm old-partner rebate question (CEO Q-20261218-0739-b42a)
 _PARTNER_CHANGE_TERM_PAT = (
-    r"(?:ย้าย(?:พาร?์?ทเนอ(?:ร์?)?|พาสเนอ(?:ร์?)?)|ย้าย\s*partner|เปลี่ยน(?:พาร?์?ทเนอ(?:ร์?)?|พาสเนอ(?:ร์?)?)|เปลี่ยน\s*partner|"
-    r"ย้าย\s*ib|เปลี่ยน\s*ib)"
+    rf"(?:ย้าย\s*{_PARTNER_WORD_PAT}|เปลี่ยน\s*{_PARTNER_WORD_PAT}|ย้าย\s*ib|เปลี่ยน\s*ib)"
 )
 _PARTNER_IMPACT_TERM_PAT = (
     r"(?:มีผล|ผลกระทบ|กระทบ|เสียอะไร|ต่างกันยังไง|ต่างกันอย่างไร|"
@@ -278,9 +284,20 @@ _PARTNER_COMPARE_OR_CONCERN_GUARD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Taught KB: Exness Partner Wallet Number ("เลขกระเป๋าเอาจากที่ไหนครับ" — CEO Q-20261218-1614-6191)
+# Taught KB: Direct Partner ID / Link / Wallet Number 1-Round Delivery (CEO Q-20261219-1012-be1e superseding Q-20261218-1614-6191)
 PARTNER_WALLET_NUMBER_QUESTION_RE = re.compile(
-    r"(?:เลขกระเป๋า|รหัสกระเป๋า|หมายเลขกระเป๋า|กระเป๋า(?:ของ)?พาร?์?ทเนอ(?:ร์?)?|partner\s*wallet)",
+    rf"(?:เลขกระเป๋า|รหัสกระเป๋า|หมายเลขกระเป๋า|กระเป๋า(?:ของ)?{_PARTNER_WORD_PAT}|partner\s*wallet)",
+    re.IGNORECASE,
+)
+DIRECT_PARTNER_ID_OR_LINK_REQUEST_RE = re.compile(
+    rf"(?:(?:ขอ|ส่ง|เอา)?\s*(?:เลข|เลก|รหัส|ลิงก์|ลิ้งค์|ลิ้ง|ไอดี|id)\s*{_PARTNER_WORD_PAT}|"
+    r"(?:ขอ|ส่ง)\s*(?:เลข|เลก|รหัส)\s*(?:พาส|พาท|พาร์ท|ทีครับ|ทีค่ะ|ด้วยครับ|หน่อยครับ)|"
+    r"(?:เลข|เลก|รหัส)(?:พาส|พาท|พาร์ท)(?:เนอ(?:ร์?)?|เมอ(?:ร์?)?|เน๊อะ|เนอะ)?)",
+    re.IGNORECASE,
+)
+CHECK_EXISTING_PARTNER_HOWTO_RE = re.compile(
+    rf"(?:(?:เคยมี|มี)\s*{_PARTNER_WORD_PAT}[^\n]*(?:ไหม|มั้ย|หรือยัง|ดูยังไง|เช็คยังไง|เช็กยังไง)|"
+    rf"(?:ดู|เช็ค|เช็ก)[^\n]*{_PARTNER_WORD_PAT}[^\n]*(?:ยังไง|อย่างไร|ตรงไหน))",
     re.IGNORECASE,
 )
 ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE = re.compile(
@@ -297,6 +314,27 @@ WALLET_CONFIRM_NO_RE = re.compile(
 )
 ADMIN_ASKED_OLD_PARTNER_REBATE_RE = re.compile(
     r"พาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้าง",
+    re.IGNORECASE,
+)
+RATE_OR_PCT_QUESTION_RE = re.compile(
+    r"(?:(?:คืน|ได้|ให้|เรท|อัตรา)\s*(?:กี่|เท่าไหร่|เท่าไร)\s*(?:%|เปอร์เซ็นต์)?|"
+    r"กี่\s*(?:%|เปอร์เซ็นต์)|(?:รีเบต|รีเบท|เงินคืน|ส่วนลด)\s*(?:กี่|เท่าไหร่|เท่าไร|ล็อตละเท่าไหร่))",
+    re.IGNORECASE,
+)
+ADMIN_ASKED_EXISTING_RATE_FIRST_RE = re.compile(
+    r"ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ",
+    re.IGNORECASE,
+)
+PEER_HIGHER_EXISTING_RATE_RE = re.compile(
+    r"(?:(?:ได้|รับ)(?:อยู่)?\s*(?:8\d|9\d|100)\s*(?:%|เปอร์เซ็นต์)|ได้เยอะอยู่แล้ว|ได้สูงอยู่แล้ว|ได้เต็มอยู่แล้ว)",
+    re.IGNORECASE,
+)
+PEER_NEVER_RECEIVED_RATE_RE = re.compile(
+    r"(?:ไม่เคย|ยัง(?:ไม่เคย|เลย|ไม่ได้|ครับ|ค่ะ)|เพิ่งเริ่ม)",
+    re.IGNORECASE,
+)
+REBATE_LOSS_MISCONCEPTION_RE = re.compile(
+    r"(?:(?:เสีย|ขาดทุน|ล้างพอร์ต)[^\n]*(?:ได้คืน|คืนเงิน)|ต่อให้เสีย[^\n]*ได้คืน)",
     re.IGNORECASE,
 )
 OLD_PARTNER_NO_OR_PROCEED_MIGRATE_RE = re.compile(
@@ -351,12 +389,28 @@ OPEN_ORDERS_OBJECTION_RE = re.compile(
     re.IGNORECASE,
 )
 MIGRATION_FAILED_RE = re.compile(
-    r"(?:ย้ายไม่ได้|ระบบบอกว่าย้ายไม่ได้|ไม่ผ่านการย้าย|not\s+eligible)",
+    rf"(?:ย้ายไม่ได้|เปลี่ยนไม่ได้|ระบบบอกว่าย้ายไม่ได้|ไม่ผ่านการย้าย|not\s+eligible|"
+    rf"(?:เปลี่ยน|ย้าย|กดเปลี่ยน|กด)\s*{_PARTNER_WORD_PAT}\s*ไม่ได้|"
+    rf"ทำไม\s*(?:เปลี่ยน|ย้าย)\s*{_PARTNER_WORD_PAT}?\s*ไม่ได้|"
+    r"ไม่ขึ้นเหตุผล(?:รีเบต|รีเบท)?|ไม่มีเหตุผล(?:รีเบต|รีเบท)|ใส่เลขไม่ได้|กรอกเลขไม่ได้)",
     re.IGNORECASE,
 )
 
 MT5_ID_RE = re.compile(r"(?<!\d)(\d{6,10})(?!\d)")
 KNOWN_NON_ACCOUNT_NUMBERS = {"769658"}
+
+EXNESS_PENDING_3D_RE = re.compile(
+    r"(?:เพิ่ง(?:กด|ส่ง|แจ้ง)?ย้าย|ย้ายเมื่อกี้|รออนุมัติ|รอ\s*3\s*วัน|ภายใน\s*3\s*วัน|1-3\s*วันทำการ|ส่งคำขอย้ายแล้ว|กำลังรออนุมัติ)",
+    re.IGNORECASE,
+)
+EXNESS_EMAIL_APPROVED_RE = re.compile(
+    r"(?:ได้รับอีเมล|ได้รับเมล|เมลยืนยันมาแล้ว|อีเมลอนุมัติ|อนุมัติแล้ว|ย้ายสำเร็จแล้ว|ย้ายผ่านแล้ว)",
+    re.IGNORECASE,
+)
+ADMIN_ASKED_EXNESS_EMAIL_CONFIRM_RE = re.compile(
+    r"ได้รับอีเมลยืนยันจากทาง\s*Exness\s*ว่าย้ายพาร์ทเนอร์สำเร็จแล้วหรือยัง",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -404,6 +458,7 @@ class LunarDecision:
     bubbles: tuple[str, ...] = ()
     tool_calls: tuple[dict[str, Any], ...] = ()
     model_used: str = ""
+    crm_patch: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -422,6 +477,8 @@ class LunarDecision:
             out["tool_calls"] = list(self.tool_calls)
         if self.model_used:
             out["model_used"] = self.model_used
+        if self.crm_patch:
+            out["crm_patch"] = dict(self.crm_patch)
         return out
 
 
@@ -1014,6 +1071,39 @@ def plan_lunar_turn(
         )
 
     # 5. Stage 4 — Customer sent an MT4/MT5 Account ID -> VERIFY_MT5_ACCOUNT flow
+    all_peer_joined = "\n".join(t.text for t in turns if t.direction == "in" and t.text)
+    all_admin_joined = "\n".join(t.text for t in turns if t.direction == "out" and t.text)
+    exness_email_confirmed = bool(EXNESS_EMAIL_APPROVED_RE.search(all_peer_joined))
+    exness_pending_3d_mentioned = bool(EXNESS_PENDING_3D_RE.search(all_peer_joined))
+    last_admin_asked_email = bool(
+        len(turns) >= 2
+        and turns[-2].direction == "out"
+        and ADMIN_ASKED_EXNESS_EMAIL_CONFIRM_RE.search(turns[-2].text or "")
+    )
+
+    if last_admin_asked_email and NO_ACCOUNT_RE.search(peer_text) and not exness_email_confirmed:
+        reply = (
+            "รับทราบครับ พอร์ตที่เปิดก่อนได้รับอีเมลอนุมัติจะยังไม่ผูกพาร์ทเนอร์ใหม่ครับ\n"
+            "รออีเมลยืนยันจาก Exness ก่อน ไม่เกิน 3 วัน พอได้รับอีเมลแล้วค่อยกดเปิดพอร์ต MT5 Standard ใหม่ส่งเลขมาให้ผมเช็กนะครับ"
+        )
+        return LunarDecision(
+            action="reply",
+            stage="kb_exness_wait_3d_approval_email",
+            reply_text=reply,
+            bubbles=tuple(reply.splitlines()),
+            broker="exness",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+            crm_patch={
+                "broker": "exness",
+                "route": "change_partner",
+                "stage": "steps_sent",
+                "outcome_status": "in_progress",
+                "blocker_code": "exness_pending_3d_approval",
+                "exness_approval_status": "pending_3d",
+            },
+        )
+
     latest_mt5 = _extract_mt5_id(peer_text) or (facts.mt5_id if facts.broker and not facts.verified_already else None)
     if latest_mt5:
         if facts.broker not in ("xm", "exness"):
@@ -1044,6 +1134,46 @@ def plan_lunar_turn(
                 intent=facts.intent or "rebate",
                 mt5_id=latest_mt5,
                 facts=facts_summary,
+                crm_patch={
+                    "broker": facts.broker,
+                    "stage": "verified_active",
+                    "outcome_status": "success",
+                    "blocker_code": "none",
+                    "exness_approval_status": "approved_email_received" if facts.broker == "exness" else "none",
+                    "mt5_account_id": latest_mt5,
+                },
+            )
+        # CEO Ruling (2026-12-19 17:58 TH): Exness 3-Day Partner-Migration Timer Gate — if trader chose
+        # Exness `change_partner` (`migrate`), account is not yet verified under our partner, and trader
+        # has not confirmed receiving Exness's approval email yet, ask softly first instead of failing!
+        if (
+            facts.broker == "exness"
+            and facts.exness_route_preference == "migrate"
+            and not exness_email_confirmed
+            and not ADMIN_ASKED_EXNESS_EMAIL_CONFIRM_RE.search(all_admin_joined)
+        ):
+            reply = (
+                "ขอสอบถามนิดนึงนะครับ ตอนนี้ได้รับอีเมลยืนยันจากทาง Exness ว่าย้ายพาร์ทเนอร์สำเร็จแล้วหรือยังครับ\n"
+                f"ถ้าเพิ่งกดส่งเรื่องย้ายแล้วยังไม่ได้รับอีเมล พอร์ต {latest_mt5} ที่เปิดก่อนอนุมัติจะยังไม่ผูกพาร์ทเนอร์ใหม่ครับ รออีเมลยืนยันก่อนไม่เกิน 3 วันแล้วค่อยเปิดพอร์ต MT5 Standard ใหม่ส่งเลขมาเช็กนะครับ"
+            )
+            return LunarDecision(
+                action="reply",
+                stage="stage4_exness_ask_approval_email_first",
+                reply_text=reply,
+                bubbles=tuple(reply.splitlines()),
+                broker="exness",
+                intent=facts.intent or "rebate",
+                mt5_id=latest_mt5,
+                facts=facts_summary,
+                crm_patch={
+                    "broker": "exness",
+                    "route": "change_partner",
+                    "stage": "steps_sent",
+                    "outcome_status": "in_progress",
+                    "blocker_code": "exness_pending_3d_approval",
+                    "exness_approval_status": "pending_3d",
+                    "mt5_account_id": latest_mt5,
+                },
             )
         if verified is False:
             reply = (
@@ -1054,6 +1184,7 @@ def plan_lunar_turn(
                 action="reply",
                 stage="stage4_verify_not_found",
                 reply_text=reply,
+                bubbles=tuple(reply.splitlines()),
                 broker=facts.broker,
                 intent=facts.intent or "rebate",
                 mt5_id=latest_mt5,
@@ -1071,38 +1202,82 @@ def plan_lunar_turn(
         )
 
     # 6. Specific LuNar KB follow-up questions mid-conversation
-    # Taught KB: Exness Partner Wallet Number ("เลขกระเป๋าเอาจากที่ไหนครับ" — CEO Q-20261218-1614-6191)
-    if PARTNER_WALLET_NUMBER_QUESTION_RE.search(peer_text):
-        wallet_broker = _detect_broker_in_text(peer_text) or facts.broker
-        if wallet_broker == "exness":
-            partner_id = _configured_or_default(v["exness_partner_id"], DEFAULT_BL_EXNESS_PARTNER_ID)
-            facts.broker = "exness"
-            facts.has_existing_account = True
-            facts.exness_route_preference = "migrate"
-            facts_summary["broker"] = "exness"
-            facts_summary["has_existing_account"] = True
-            facts_summary["exness_route_preference"] = "migrate"
-            return LunarDecision(
-                action="reply",
-                stage="stage3a_exness_migrate_steps",
-                reply_text=_format_exness_migrate_4_bubbles(partner_id),
-                broker="exness",
-                intent=facts.intent or "rebate",
-                facts=facts_summary,
-            )
-        if wallet_broker is None:
+    # Taught KB: How to check if trader already has a partner ("เคยมีพาร์ทเนอร์ไหม ดูยังไง" — CEO Q-20261219-0952-c021)
+    if CHECK_EXISTING_PARTNER_HOWTO_RE.search(peer_text):
+        chk_broker = _detect_broker_in_text(peer_text) or facts.broker
+        if chk_broker in ("xm", "exness"):
+            b_name = "XM" if chk_broker == "xm" else "Exness"
             reply = (
-                f"{greet}หมายถึงโบรกเกอร์ Exness ใช่ไหมครับ "
-                "จะเอาเลขกระเป๋าไปกรอกสมัครพาร์ทเนอร์เพื่อขอรับรีเบตคืนใช่ไหมครับ"
+                f"เข้าแชทซัพพอร์ตในหน้าสมาชิก {b_name} แล้วพิมพ์ว่า ตรวจสอบพาร์ทเนอร์ปัจจุบันของบัญชี ได้เลยครับ\n"
+                f"ต่อให้เคยมีพาร์ทเนอร์เดิมอยู่แล้ว ก็สามารถย้ายหรือเปิดพอร์ตเพิ่มเพื่อรับเงินคืนสเปรดกับทีมเราได้ปกติครับ"
             )
             return LunarDecision(
                 action="reply",
-                stage="kb_exness_wallet_confirm",
+                stage="kb_check_existing_partner_known_broker",
                 reply_text=reply,
-                broker="",
+                broker=chk_broker,
                 intent=facts.intent or "rebate",
                 facts=facts_summary,
             )
+        reply = (
+            f"{greet}ตอนนี้ใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ พอจำได้ไหมว่าสมัครผ่านช่องทางไหนมาก่อน\n"
+            "เดี๋ยวผมบอกวิธีเช็กพาร์ทเนอร์ผ่านแชทซัพพอร์ตของโบรกนั้นให้ครับ"
+        )
+        return LunarDecision(
+            action="reply",
+            stage="kb_check_existing_partner_ask_broker",
+            reply_text=reply,
+            broker="",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
+    # Taught KB: 1-Round Direct Partner ID / Link / Wallet Delivery (CEO Q-20261219-1012-be1e superseding Q-20261218-1614-6191)
+    if (
+        (PARTNER_WALLET_NUMBER_QUESTION_RE.search(peer_text) or DIRECT_PARTNER_ID_OR_LINK_REQUEST_RE.search(peer_text))
+        and not MIGRATION_FAILED_RE.search(peer_text)
+        and not PARTNER_CHANGE_IMPACT_QUESTION_RE.search(peer_text)
+    ):
+        req_b = _detect_broker_in_text(peer_text) or facts.broker
+        if req_b == "xm":
+            xm_code = _configured_or_default(v["xm_rebate_code"], DEFAULT_BL_XM_CODE)
+            reply = (
+                "ของ XM ล็อกอินหน้าสมาชิกกดเปิดบัญชีจริงเพิ่ม MT5 Standard ช่องรหัสพันธมิตรคัดลอกโค้ดด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาเช็กได้เลยครับ\n"
+                f"{xm_code}"
+            )
+            return LunarDecision(
+                action="reply",
+                stage="stage3b_xm_existing_additional_account",
+                reply_text=reply,
+                broker="xm",
+                intent=facts.intent or "rebate",
+                facts=facts_summary,
+            )
+        partner_id = _configured_or_default(v["exness_partner_id"], DEFAULT_BL_EXNESS_PARTNER_ID)
+        facts.broker = "exness"
+        facts.has_existing_account = True
+        facts.exness_route_preference = "migrate"
+        facts_summary["broker"] = "exness"
+        facts_summary["has_existing_account"] = True
+        facts_summary["exness_route_preference"] = "migrate"
+        xm_note = " (ถ้าใช้ XM พิมพ์บอกผมว่า XM ครับ)" if req_b is None else ""
+        reply = "\n".join(
+            [
+                f"ส่งวิธีผูก Exness พร้อมเลขให้เลยครับ{xm_note}",
+                "1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
+                "2. ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง พออนุมัติเปิดพอร์ต MT5 เพิ่มแล้วส่งเลขมาเช็กครับ",
+                partner_id,
+            ]
+        )
+        return LunarDecision(
+            action="reply",
+            stage="stage3a_exness_migrate_steps",
+            reply_text=reply,
+            bubbles=tuple(reply.splitlines()),
+            broker="exness",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
 
     if PARTNER_CHANGE_IMPACT_QUESTION_RE.search(peer_text):
         reply = (
@@ -1161,12 +1336,70 @@ def plan_lunar_turn(
 
     if PAST_TRADES_BEFORE_PARTNER_RE.search(peer_text):
         reply = (
-            "ไม้เก่าก่อนผูกพาร์ทเนอร์จะไม่ได้ย้อนหลังครับ "
-            "รีบส่งเรื่องย้ายไว้ก่อนได้เลย พอพอร์ตใหม่เปิดเทรดก็ได้คืนทุกไม้เลย"
+            "ในส่วนออเดอร์เก่าที่เทรดไปแล้วก่อนผูกพาร์ทเนอร์ ทางโบรกเกอร์จะยังไม่สามารถนับย้อนหลังให้ได้นะครับ "
+            "แต่พอผูกพาร์ทเนอร์และเปิดพอร์ตใหม่เรียบร้อยแล้ว ออเดอร์ใหม่ทุกไม้หลังจากนี้จะเริ่มสะสมเงินคืนให้เลยครับ"
         )
         return LunarDecision(
             action="reply",
             stage="kb_past_trades_before_partner",
+            reply_text=reply,
+            broker=facts.broker or "",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
+    if REBATE_LOSS_MISCONCEPTION_RE.search(peer_text):
+        bubbles_loss = (
+            "ขออนุญาตอธิบายเพิ่มนิดนึงนะครับ เงินคืนรีเบตเป็นการคืนจากส่วนค่าสเปรดหรือค่าธรรมเนียมเปิดออเดอร์ตามขนาด Lot ที่เทรดครับ ไม่ใช่การคืนเงินที่ขาดทุนนะครับ",
+            "ทุกครั้งที่เปิดและปิดออเดอร์ ไม่ว่าไม้นั้นจะกำไรหรือขาดทุน เราจะมีต้นทุนค่าสเปรดอยู่แล้ว รีเบตจะช่วยคืนส่วนค่าสเปรดตรงนั้นกลับมาในทุกออเดอร์ที่ปิดครับ",
+        )
+        return LunarDecision(
+            action="reply",
+            stage="kb_rebate_spread_not_loss_refund",
+            reply_text="\n".join(bubbles_loss),
+            bubbles=bubbles_loss,
+            broker=facts.broker or "",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
+    admin_just_asked_rate = bool(last_admin_text and ADMIN_ASKED_EXISTING_RATE_FIRST_RE.search(last_admin_text))
+    if admin_just_asked_rate and PEER_HIGHER_EXISTING_RATE_RE.search(peer_text):
+        reply = (
+            "ถ้าเรทเดิมที่ได้รับอยู่สูงและคุ้มค่าดีอยู่แล้ว ใช้ที่เดิมต่อได้เลยนะครับ "
+            "เดี๋ยวถ้าย้ายมาแล้วได้น้อยกว่าเดิมจะไม่คุ้มครับ แต่ถ้ามีพอร์ตสำรองหรือติดปัญหาอะไร ทักปรึกษาแอดมินได้ตลอดครับ"
+        )
+        return LunarDecision(
+            action="reply",
+            stage="kb_rate_pct_keep_higher_existing",
+            reply_text=reply,
+            broker=facts.broker or "",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+    if admin_just_asked_rate and (
+        NO_REBATE_HISTORY_EXPLICIT_RE.search(peer_text)
+        or SHORT_NO_RE.match(peer_text)
+        or PEER_NEVER_RECEIVED_RATE_RE.search(peer_text)
+    ):
+        ask_b = "" if facts.broker else " ตอนนี้เทรดโบรกไหนอยู่ครับ XM หรือ Exness ครับ"
+        reply = (
+            "ถ้ายังไม่เคยรับมาก่อน แนะนำผูกไว้เลยครับ ของเราคืนกลับให้เป็นสัดส่วนที่สูงมากของค่าสเปรดทั้งหมด "
+            f"ช่วยลดต้นทุนการเทรดกลับมาในทุกออเดอร์เลยครับ{ask_b}"
+        )
+        return LunarDecision(
+            action="reply",
+            stage="kb_rate_pct_explain_high_spread_share",
+            reply_text=reply,
+            broker=facts.broker or "",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+    if RATE_OR_PCT_QUESTION_RE.search(peer_text) and not admin_just_asked_rate:
+        reply = f"{greet}ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ หรือยังไม่เคยรับมาก่อนครับ"
+        return LunarDecision(
+            action="reply",
+            stage="kb_rate_pct_ask_first",
             reply_text=reply,
             broker=facts.broker or "",
             intent=facts.intent or "rebate",
@@ -1258,19 +1491,28 @@ def plan_lunar_turn(
         )
 
     if MIGRATION_FAILED_RE.search(peer_text):
-        if facts.broker == "exness":
-            reply = (
-                "ถ้าระบบแจ้งว่าย้ายไม่ได้ แนะนำใช้อีเมลใหม่กดสมัคร Exness ผ่านลิงก์หน้าโปรไฟล์ช่องเราแทนได้เลยครับ\n"
-                "ใช้ชื่อ เบอร์ และบัตรประชาชนเดิมได้ปกติ เปิด MT5 Standard เสร็จแล้วส่งเลขบัญชีมาตรวจครับ"
-            )
-        else:
+        mig_broker = _detect_broker_in_text(peer_text) or facts.broker
+        if mig_broker == "xm":
             reply = "ถ้าย้ายบัญชีเดิมไม่ได้ แนะนำเปิดบัญชีใหม่เพิ่มอีก 1 บัญชีแล้วส่งเลข MT5 ID มาให้แอดมินตรวจครับ"
+            return LunarDecision(
+                action="reply",
+                stage="kb_migration_failed_fallback",
+                reply_text=reply,
+                broker="xm",
+                intent=facts.intent or "rebate",
+                facts=facts_summary,
+            )
+        bubbles_mig = (
+            "ถ้าบอทในแชท Exness ไม่ขึ้นเมนูเปลี่ยนพาร์ทเนอร์ ให้พิมพ์คำว่า ขอคุยกับเจ้าหน้าที่ ในแชทซัพพอร์ตเพื่อแจ้งย้ายพาร์ทเนอร์ได้เลยครับ",
+            "หรือถ้าไม่อยากรอ 1 ถึง 3 วัน กดลิงก์หน้าโปรไฟล์ช่องแล้วเปิดโปรไฟล์ Exness ใหม่ด้วยอีเมลใหม่ได้เลยครับ ใช้ชื่อ เบอร์ และบัตรเดิมได้ พอร์ตเก่าไม่ต้องปิด ผ่านใน 5 นาทีครับ",
+        )
         return LunarDecision(
             action="reply",
             stage="kb_migration_failed_fallback",
-            reply_text=reply,
-            broker=facts.broker or "",
-            intent=facts.intent or "",
+            reply_text="\n".join(bubbles_mig),
+            bubbles=bubbles_mig,
+            broker="exness",
+            intent=facts.intent or "rebate",
             facts=facts_summary,
         )
 
@@ -1527,6 +1769,7 @@ def plan_lunar_followup(
     *,
     followup_count: int = 0,
     elapsed_hours: float = 0.0,
+    second_window_hours: float = 47.0,
 ) -> LunarDecision:
     """Plan a +24h (Follow-up #1) or +47h before-window-close (Follow-up #2, MAX 2) check-in.
 
@@ -1592,11 +1835,9 @@ def plan_lunar_followup(
                 facts=facts_summary,
             )
         if facts.steps_already_sent:
-            reply = "สวัสดีครับ ลองทำตามขั้นตอนเปิดพอร์ตหรือผูกพาร์ทเนอร์ดูหรือยังครับ ติดตรงไหนทักให้ผมช่วยดูได้ครับ"
-        elif facts.broker in ("xm", "exness"):
-            reply = "สวัสดีครับ เรื่องรับเงินคืนสเปรดที่คุยค้างไว้ สะดวกให้ผมช่วยดูขั้นตอนต่อเลยไหมครับ"
+            reply = "เป็นไงบ้างครับ ติดขั้นตอนไหนหรือทำไม่เป็น แจ้งได้เลยนะครับ"
         else:
-            reply = "สวัสดีครับ เรื่องสิทธิ์คืนค่าสเปรดของช่อง ตอนนี้เทรดโบรกไหนอยู่ แจ้งให้ผมเช็กให้ได้นะครับ"
+            reply = "สะดวกเทรดโบรกไหน หรือมีพอร์ตอยู่แล้วแจ้งผมทิ้งไว้ได้เลยนะครับ เดี๋ยวช่วยเช็กสิทธิ์ให้ครับ"
         return LunarDecision(
             action="reply",
             stage="followup_24h",
@@ -1606,8 +1847,8 @@ def plan_lunar_followup(
             facts=facts_summary,
         )
 
-    # followup_count == 1 -> final follow-up before TikTok 48h DM window closes (>= 47.0h)
-    if elapsed_hours < 47.0:
+    # followup_count == 1 -> final follow-up (+47h on TikTok DM before 48h window locks; +48h on LINE OA)
+    if elapsed_hours < float(second_window_hours):
         return LunarDecision(
             action="skip",
             stage="followup_wait_47h",
@@ -1616,10 +1857,7 @@ def plan_lunar_followup(
             intent=facts.intent or "",
             facts=facts_summary,
         )
-    if facts.steps_already_sent:
-        reply = "ทักมาเช็กอีกรอบก่อนแชทปิดหน้าต่างครับ ถ้าเปิดพอร์ตเสร็จเมื่อไหร่ ส่งเลข MT5 มาให้ผมผูกสิทธิ์ได้ตลอดครับ"
-    else:
-        reply = "ทักมาเผื่อไว้รอบสุดท้ายครับ ถ้าพร้อมเช็กสิทธิ์คืนค่าสเปรดเมื่อไหร่ พิมพ์โบรกที่ใช้ทักมาได้ตลอดเลยครับ"
+    reply = "ยังสนใจอยู่ไหมครับ ถ้าติดตรงไหนให้แอดมินช่วยดูให้ได้นะครับ"
     return LunarDecision(
         action="reply",
         stage="followup_48h",
@@ -1650,6 +1888,8 @@ def plan_lunar_turn_or_agno(
     *,
     customer_id: str = "",
     display_name: str = "",
+    user_handle: str = "",
+    vision_summary: str = "",
     private_vars: Mapping[str, str] | None = None,
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     agno_url: str | None = None,
@@ -1657,7 +1897,11 @@ def plan_lunar_turn_or_agno(
 ) -> LunarDecision:
     """Primary LuNar Agno (`POST /v1/chat/turn`, `channel='bl_tiktok_dm'`) planner with seamless fallback
     to deterministic `plan_lunar_turn` when `127.0.0.1:18791` is offline or disabled in offline unit tests."""
-    norm = normalize_messages(messages)
+    clean_vision = (vision_summary or "").strip()
+    eff_messages: list[Any] = list(messages)
+    if clean_vision:
+        eff_messages = list(messages) + [{"direction": "in", "text": clean_vision, "is_text": True}]
+    norm = normalize_messages(eff_messages)
     turns = group_turns(norm)
     if not turns:
         return LunarDecision(action="skip", stage="empty_thread", reason="no_messages")
@@ -1687,7 +1931,7 @@ def plan_lunar_turn_or_agno(
         )
     )
     if not eff_url and agno_transport is None:
-        return plan_lunar_turn(messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
+        return plan_lunar_turn(eff_messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
 
     facts = extract_conversation_facts(turns)
     earlier_user_questions = [
@@ -1722,6 +1966,19 @@ def plan_lunar_turn_or_agno(
         + f"\n\n[LATEST_USER_MESSAGE_TO_ANSWER_NOW]\n{peer_text}"
     )[:5800]
 
+    meta_payload: dict[str, Any] = {
+        "conversation_history": "\n".join(transcript_lines),
+        "extracted_facts": facts_summary,
+        "broker_hint": facts.broker or "",
+        "intent_hint": facts.intent or "",
+        "mt5_id_hint": facts.mt5_id or "",
+        "conv_id": customer_id,
+        "platform_user_id": (f"@{user_handle.lstrip('@')}" if user_handle else customer_id),
+        "latest_inbound": peer_text[:280],
+    }
+    if clean_vision:
+        meta_payload["vision_summary"] = clean_vision
+
     payload: dict[str, Any] = {
         "channel": "bl_tiktok_dm",
         "customer_id": (customer_id or display_name or "tiktok_dm_peer")[:120],
@@ -1729,29 +1986,24 @@ def plan_lunar_turn_or_agno(
         "message": full_message_for_agno,
         "deliver_via_winbox": False,
         "dry_run_escalation": True,
-        "metadata": {
-            "conversation_history": "\n".join(transcript_lines),
-            "extracted_facts": facts_summary,
-            "broker_hint": facts.broker or "",
-            "intent_hint": facts.intent or "",
-            "mt5_id_hint": facts.mt5_id or "",
-        },
+        "metadata": meta_payload,
     }
     post_fn = agno_transport or (lambda u, p: _default_post_lunar_agno(u, p))
     target_endpoint = f"{(eff_url or DEFAULT_LUNAR_AGNO_URL).rstrip('/')}/v1/chat/turn"
     try:
         resp = post_fn(target_endpoint, payload)
     except Exception:
-        return plan_lunar_turn(messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
+        return plan_lunar_turn(eff_messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
 
     if not isinstance(resp, dict) or not resp.get("ok"):
-        return plan_lunar_turn(messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
+        return plan_lunar_turn(eff_messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
 
     raw_action = str(resp.get("action") or "escalate").lower()
     model_used = str(resp.get("model_used") or "gemini-3-flash-preview")
     raw_tools = resp.get("tool_calls") if isinstance(resp.get("tool_calls"), list) else []
     tool_calls = tuple(tc for tc in raw_tools if isinstance(tc, dict))
     reason = str(resp.get("reason") or "").strip()
+    crm_patch = dict(resp["crm_patch"]) if isinstance(resp.get("crm_patch"), dict) else {}
 
     if raw_action == "skip":
         return LunarDecision(
@@ -1764,6 +2016,7 @@ def plan_lunar_turn_or_agno(
             facts=facts_summary,
             tool_calls=tool_calls,
             model_used=model_used,
+            crm_patch=crm_patch,
         )
 
     if raw_action == "reply":
@@ -1790,6 +2043,7 @@ def plan_lunar_turn_or_agno(
                 bubbles=bubbles,
                 tool_calls=tool_calls,
                 model_used=model_used,
+                crm_patch=crm_patch,
             )
         bad_errs = validate_lunar_bubbles(bubbles) if bubbles else ["empty_bubbles"]
         reason = f"lunar_agno_policy_rejected({','.join(bad_errs)}):{reason}".strip(":")
@@ -1804,4 +2058,5 @@ def plan_lunar_turn_or_agno(
         facts=facts_summary,
         tool_calls=tool_calls,
         model_used=model_used,
+        crm_patch=crm_patch,
     )

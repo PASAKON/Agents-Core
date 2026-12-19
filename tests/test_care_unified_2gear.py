@@ -816,8 +816,8 @@ def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path)
                 sent_parts.append(list(parts))
                 return {"conv_id": cid, "handle": "esc_trader", "parts": parts, "sent_parts": len(parts), "status": "sent"}
 
-        # First untaught image message -> escalates (`needs_human=1`, 0 bubbles sent)
-        b_esc1 = _StubDmBrowser([DmMessage(direction="in", text="", kind="image", has_image=True)])
+        # First unsupported non-image attachment -> escalates (`needs_human=1`, 0 bubbles sent)
+        b_esc1 = _StubDmBrowser([DmMessage(direction="in", text="", kind="unsupported", has_image=False)])
         out1 = run_defense(
             [],
             ledger=ledger,
@@ -825,7 +825,7 @@ def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path)
             browser=b_esc1,  # type: ignore[arg-type]
             private_vars={},
             live=True,
-            conv_targets=[{"conv_id": "c-88", "handle": "esc_trader", "folder": "inbox", "unread": True, "preview_text": "[image]"}],
+            conv_targets=[{"conv_id": "c-88", "handle": "esc_trader", "folder": "inbox", "unread": True, "preview_text": "[attachment]"}],
             engine="lunar",
         )
         assert out1["handled"][0]["action"] == "needs_human"
@@ -834,7 +834,7 @@ def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path)
         # Customer appends "สนใจ XM ครับ" before COO answers -> MUST NOT auto-reply while escalation open!
         b_esc2 = _StubDmBrowser(
             [
-                DmMessage(direction="in", text="", kind="image", has_image=True),
+                DmMessage(direction="in", text="", kind="unsupported", has_image=False),
                 DmMessage(direction="in", text="สนใจ XM ครับ", kind="text"),
             ]
         )
