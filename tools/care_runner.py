@@ -56,10 +56,30 @@ from tools.bl_line_oa.engine import (  # noqa: E402
 
 WORK_CARE_ROOT = Path("/opt/MoonieXHQ/Work/MoonieXCare")
 STAGED_MEDIA_ROOT = WORK_CARE_ROOT / "round-media"
-DEFAULT_STANDBY_SECONDS = 1200
+DEFAULT_STANDBY_SECONDS = 900
+STANDBY_HARD_CAP_SECONDS = 3600
+SHORT_TYPING_SETTLE_SECONDS = 35.0
 DEFAULT_TYPING_SETTLE_SECONDS = 75.0
 HOLDING_ACK_SILENCE_SECONDS = 3 * 3600
 NEAR_DUPLICATE_OUTBOUND_RATIO = 0.76
+
+# CEO Live Guardrail (2026-12-19): "เหลือไว้แค่เคส Rebate ของ @mooniex ที่ยังไม่ต้องตอบ"
+# When `hold_mooniex_rebate_cases=True`, @mooniex rebate/back-pay/QR/slip inquiries are held untouched
+# (0 customer bubbles sent), while non-rebate @mooniex chats and 100% of @BL chats answer live via LuNar Agno.
+MOONIEX_REBATE_CASE_RE = re.compile(
+    r"(?:รีเบต|รีเบท|rebate|เงินคืน|คืนค่าสเปรด|คืนสเปรด|back[\s-]?pay|ย้อนหลัง|"
+    r"mnvip30|mnfunds|โอนคืน|สลิป|คิวอาร์|\bqr\b)",
+    re.IGNORECASE,
+)
+
+CLOSING_COMPLETION_STAGE_RE = re.compile(
+    r"(?:^|:)(?:stage3|stage5|closing_sent)\b",
+    re.IGNORECASE,
+)
+STANDALONE_PARTNER_CODE_RE = re.compile(
+    r"^(?:898DY|MNVIP30|MNFUNDS|QPHQ7|1076642734510546315)$",
+    re.IGNORECASE,
+)
 
 # Matches holding acknowledgements ("เดี๋ยวแอดมินตรวจสอบ...", "ขอเช็คให้ก่อน...") so we NEVER repeat
 # a 2nd/3rd bot-like holding ack while the customer is still typing or waiting on an open escalation.
@@ -101,6 +121,7 @@ CREATE TABLE IF NOT EXISTS care_standby (
     customer_id TEXT PRIMARY KEY,
     display_name TEXT NOT NULL,
     standby_until TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT '',
     last_preview TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
@@ -125,6 +146,10 @@ def _ensure_auxiliary_tables(conn: sqlite3.Connection) -> None:
         )"""
     )
     conn.executescript(STANDBY_SCHEMA)
+    try:
+        conn.execute("ALTER TABLE care_standby ADD COLUMN started_at TEXT NOT NULL DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
 
 
@@ -135,30 +160,59 @@ def mark_care_standby(
     display_name: str,
     now_utc: datetime | None = None,
     duration_s: int = DEFAULT_STANDBY_SECONDS,
+    hard_cap_s: int = STANDBY_HARD_CAP_SECONDS,
     last_preview: str = "",
 ) -> str:
-    """Stamp `standby_until = now + duration_s` (default 20 minutes) for Gear-2 active holdtime."""
+    """Stamp `standby_until = min(now + duration_s [15m], started_at + hard_cap_s [60m])` for Gear-2 active standby."""
     _ensure_auxiliary_tables(conn)
     base = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    until_iso = (base + timedelta(seconds=max(0, int(duration_s)))).isoformat()
     now_iso = base.isoformat()
+    cid_clean = customer_id.strip()
+
+    eff_started = base
+    existing = conn.execute(
+        "SELECT standby_until, started_at FROM care_standby WHERE customer_id=?",
+        (cid_clean,),
+    ).fetchone()
+    if existing:
+        prev_until_dt = _parse_iso_utc(existing[0])
+        prev_started_dt = _parse_iso_utc(existing[1])
+        if prev_until_dt is not None and prev_until_dt > base and prev_started_dt is not None:
+            eff_started = prev_started_dt
+
+    sliding_until = base + timedelta(seconds=max(0, int(duration_s)))
+    capped_until = eff_started + timedelta(seconds=max(int(duration_s), int(hard_cap_s)))
+    until_dt = min(sliding_until, capped_until)
+    if until_dt < base:
+        until_dt = base
+    until_iso = until_dt.isoformat()
+    started_iso = eff_started.isoformat()
+
     with conn:
         conn.execute(
             """
-            INSERT INTO care_standby(customer_id, display_name, standby_until, last_preview, updated_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO care_standby(customer_id, display_name, standby_until, started_at, last_preview, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(customer_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 standby_until = excluded.standby_until,
+                started_at = excluded.started_at,
                 last_preview = CASE
                     WHEN excluded.last_preview != '' THEN excluded.last_preview
                     ELSE care_standby.last_preview
                 END,
                 updated_at = excluded.updated_at
             """,
-            (customer_id.strip(), display_name.strip() or customer_id.strip(), until_iso, last_preview.strip(), now_iso),
+            (cid_clean, display_name.strip() or cid_clean, until_iso, started_iso, last_preview.strip(), now_iso),
         )
     return until_iso
+
+
+def clear_care_standby(conn: sqlite3.Connection, *, customer_id: str) -> None:
+    """Immediately exit Gear-2 active standby upon COO escalation, @mooniex rebate hold, or closing completion."""
+    _ensure_auxiliary_tables(conn)
+    with conn:
+        conn.execute("DELETE FROM care_standby WHERE customer_id=?", (customer_id.strip(),))
 
 
 def list_active_care_standby(
@@ -170,7 +224,7 @@ def list_active_care_standby(
     ref_iso = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
     rows = conn.execute(
         """
-        SELECT customer_id, display_name, standby_until, last_preview, updated_at
+        SELECT customer_id, display_name, standby_until, last_preview, updated_at, started_at
         FROM care_standby
         WHERE standby_until > ?
         ORDER BY standby_until DESC
@@ -184,6 +238,7 @@ def list_active_care_standby(
             "standby_until": str(r[2]),
             "last_preview": str(r[3] or ""),
             "updated_at": str(r[4]),
+            "started_at": str(r[5] or ""),
         }
         for r in rows
     ]
@@ -269,25 +324,53 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def _row_adaptive_settle_seconds(
+    sender_rows: Sequence[Mapping[str, Any]],
+    *,
+    base_settle_seconds: float,
+    short_settle_seconds: float = SHORT_TYPING_SETTLE_SECONDS,
+) -> float:
+    """Adaptive Typing-Settle (CEO UX Rule 2026-12-19):
+    - Short single text answer (`<= 24` chars, no media, e.g. 'Exness', 'ครับ', 'โปรไฟล์เดิม') -> `35s` (`30-45s`).
+    - Multi-bubble burst, longer message (`> 24` chars), or image/video/audio/file media -> `75s` (`75-90s`)."""
+    if base_settle_seconds <= 0:
+        return 0.0
+    if len(sender_rows) == 1:
+        r0 = sender_rows[0]
+        mtype = str(r0.get("message_type") or "text").lower()
+        payload = r0.get("payload") if isinstance(r0.get("payload"), Mapping) else {}
+        txt = str((payload or {}).get("text") or "").strip()
+        if mtype == "text" and not r0.get("media") and 0 < len(txt) <= 24:
+            return min(float(base_settle_seconds), float(short_settle_seconds))
+    return float(base_settle_seconds)
+
+
 def _filter_typing_settled_queue_rows(
     rows: Sequence[dict[str, Any]],
     *,
     now_utc: datetime,
     settle_seconds: float = DEFAULT_TYPING_SETTLE_SECONDS,
+    short_settle_seconds: float | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Quiet Typing-Settle Debounce (CEO UX Rule 2026-12-19):
-    If a customer's newest `care_queue` bubble arrived `< settle_seconds` (75s) ago, leave ALL of that
-    customer's rows untouched (`status='ready'`) until the next tick so multi-bubble typing bursts
-    settle completely and get answered in a single turn."""
+    """Adaptive Quiet Typing-Settle Debounce (CEO UX Rule 2026-12-19):
+    Short text answers (`<=24` chars) settle in `35s`; longer text or media bursts settle in `75s`."""
     if settle_seconds <= 0 or not rows:
         return list(rows), 0
 
+    eff_short = (
+        float(short_settle_seconds)
+        if short_settle_seconds is not None
+        else (SHORT_TYPING_SETTLE_SECONDS if settle_seconds >= DEFAULT_TYPING_SETTLE_SECONDS else float(settle_seconds))
+    )
     newest_by_sender: dict[str, datetime] = {}
+    rows_by_sender: dict[str, list[dict[str, Any]]] = {}
     for r in rows:
         if r.get("oa_thread_key"):
             continue
         cid = str(r.get("sender_id") or "").strip()
         dt = _parse_iso_utc(r.get("created_at"))
+        if cid:
+            rows_by_sender.setdefault(cid, []).append(r)
         if cid and dt is not None:
             prev = newest_by_sender.get(cid)
             if prev is None or dt > prev:
@@ -295,8 +378,13 @@ def _filter_typing_settled_queue_rows(
 
     unsettled_senders: set[str] = set()
     for cid, newest_dt in newest_by_sender.items():
+        req_settle = _row_adaptive_settle_seconds(
+            rows_by_sender.get(cid) or (),
+            base_settle_seconds=settle_seconds,
+            short_settle_seconds=eff_short,
+        )
         age_s = (now_utc - newest_dt).total_seconds()
-        if 0.0 <= age_s < float(settle_seconds):
+        if 0.0 <= age_s < req_settle:
             unsettled_senders.add(cid)
 
     if not unsettled_senders:
@@ -649,17 +737,78 @@ def _history_to_bl_messages(
     history_data: Mapping[str, Any],
     events_data: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Reconstruct chronological `[{'direction': 'in'|'out', 'text': ..., 'kind': ...}]` for LuNar."""
+    """Reconstruct true chronological `[{'direction': 'in'|'out', 'text': ..., 'kind': ...}]` for LuNar."""
     for ev in reversed(list(events_data)):
         oa_msgs = ev.get("oa_messages")
         if isinstance(oa_msgs, list) and oa_msgs:
             return [dict(m) for m in oa_msgs if isinstance(m, Mapping)]
 
-    timeline: list[tuple[str, int, dict[str, Any]]] = []
+    current_texts = [
+        str(ev.get("text") or ev.get("transcript") or "").strip()
+        for ev in events_data
+        if str(ev.get("text") or ev.get("transcript") or "").strip()
+    ]
+
+    def _epoch(ts_raw: Any, fallback: float) -> float:
+        dt = _parse_iso_utc(str(ts_raw or ""))
+        return dt.timestamp() if dt is not None else fallback
+
+    inbound_items = list(history_data.get("untrusted_inbound") or [])
+    timed_outbound = list(history_data.get("outbound_timed") or [])
+    plain_outbound = list(history_data.get("outbound") or [])
+
+    timeline: list[tuple[float, int, dict[str, Any]]] = []
     idx = 0
-    for item in history_data.get("untrusted_inbound") or []:
+
+    if timed_outbound:
+        # Exact UTC timestamp sort across SQLite `care_queue` (+07:00) and `care_outbox` (+00:00)
+        for item in inbound_items:
+            if isinstance(item, (list, tuple)) and len(item) >= 3:
+                txt, media_raw, ts = str(item[0] or ""), item[1], str(item[2] or "")
+                kind = "text"
+                try:
+                    mlist = json.loads(media_raw) if isinstance(media_raw, str) else (media_raw or [])
+                    if isinstance(mlist, list) and mlist and isinstance(mlist[0], dict):
+                        kind = str(mlist[0].get("type") or "text")
+                except Exception:  # noqa: BLE001
+                    kind = "text"
+                clean_txt = "" if txt.endswith(" attachment]") and txt.startswith("[") else txt
+                timeline.append((_epoch(ts, float(idx)), idx, {"direction": "in", "text": clean_txt, "kind": kind}))
+                idx += 1
+        for out_item in timed_outbound:
+            if isinstance(out_item, (list, tuple)) and len(out_item) >= 3:
+                payload_raw, state, ts_out = out_item[0], str(out_item[1] or ""), str(out_item[2] or "")
+                if state == "dropped":
+                    continue
+                try:
+                    plist = json.loads(payload_raw) if isinstance(payload_raw, str) else (payload_raw or [])
+                    for p in plist:
+                        if isinstance(p, dict) and p.get("text"):
+                            timeline.append(
+                                (_epoch(ts_out, float(idx)), idx, {"direction": "out", "text": str(p["text"]), "kind": "text"})
+                            )
+                            idx += 1
+                except Exception:  # noqa: BLE001
+                    continue
+        timeline.sort(key=lambda x: (x[0], x[1]))
+        # Guarantee that if the latest turn is inbound (current round), it sits at the tail even if clock skew <1s
+        if timeline and current_texts and timeline[-1][2]["direction"] == "out":
+            for pos in range(len(timeline) - 1, -1, -1):
+                if timeline[pos][2]["direction"] == "in" and timeline[pos][2]["text"].strip() == current_texts[-1]:
+                    entry = timeline.pop(pos)
+                    timeline.append(entry)
+                    break
+        return [entry[2] for entry in timeline]
+
+    # Fallback when `outbound_timed` is absent (offline unit tests): place prior inbound, then prior outbound,
+    # and always keep the current inbound `events_data` at the tail!
+    tail_count = max(1, len(events_data)) if (events_data and inbound_items) else 0
+    prior_in = inbound_items[:-tail_count] if (tail_count and len(inbound_items) >= tail_count) else []
+    cur_in = inbound_items[-tail_count:] if (tail_count and len(inbound_items) >= tail_count) else inbound_items
+
+    for item in prior_in:
         if isinstance(item, (list, tuple)) and len(item) >= 3:
-            txt, media_raw, ts = str(item[0] or ""), item[1], str(item[2] or "")
+            txt, media_raw = str(item[0] or ""), item[1]
             kind = "text"
             try:
                 mlist = json.loads(media_raw) if isinstance(media_raw, str) else (media_raw or [])
@@ -668,10 +817,10 @@ def _history_to_bl_messages(
             except Exception:  # noqa: BLE001
                 kind = "text"
             clean_txt = "" if txt.endswith(" attachment]") and txt.startswith("[") else txt
-            timeline.append((ts, idx, {"direction": "in", "text": clean_txt, "kind": kind}))
+            timeline.append((float(idx), idx, {"direction": "in", "text": clean_txt, "kind": kind}))
             idx += 1
 
-    for out_item in history_data.get("outbound") or []:
+    for out_item in plain_outbound:
         if isinstance(out_item, (list, tuple)) and len(out_item) >= 2:
             payload_raw, state = out_item[0], str(out_item[1] or "")
             if state == "dropped":
@@ -680,16 +829,30 @@ def _history_to_bl_messages(
                 plist = json.loads(payload_raw) if isinstance(payload_raw, str) else (payload_raw or [])
                 for p in plist:
                     if isinstance(p, dict) and p.get("text"):
-                        timeline.append(("9999", idx, {"direction": "out", "text": str(p["text"]), "kind": "text"}))
+                        timeline.append((float(idx), idx, {"direction": "out", "text": str(p["text"]), "kind": "text"}))
                         idx += 1
             except Exception:  # noqa: BLE001
                 continue
+
+    for item in cur_in:
+        if isinstance(item, (list, tuple)) and len(item) >= 3:
+            txt, media_raw = str(item[0] or ""), item[1]
+            kind = "text"
+            try:
+                mlist = json.loads(media_raw) if isinstance(media_raw, str) else (media_raw or [])
+                if isinstance(mlist, list) and mlist and isinstance(mlist[0], dict):
+                    kind = str(mlist[0].get("type") or "text")
+            except Exception:  # noqa: BLE001
+                kind = "text"
+            clean_txt = "" if txt.endswith(" attachment]") and txt.startswith("[") else txt
+            timeline.append((float(idx), idx, {"direction": "in", "text": clean_txt, "kind": kind}))
+            idx += 1
 
     if not timeline:
         for ev in events_data:
             timeline.append(
                 (
-                    str(ev.get("created_at") or ""),
+                    float(idx),
                     idx,
                     {
                         "direction": "in",
@@ -739,8 +902,8 @@ def _build_channel_prompts(
             f"   - Exness New Account Signup Link: {pc['exness_link']}\n"
             f"   - Exness Partner Change Link: {pc['exness_partner_link']} (Partner ID: {pc['exness_partner_id']})\n"
             f"   - Channel Bio Hub: {pc['bio_link']}\n"
-            "3. Format: 1 to 3 short bubbles max (`<= 400` chars per bubble), `<= 1` question total, polite male `ครับ` voice, "
-            "0 emojis, 0 markdown, 0 `%` or dollar/baht amounts.\n"
+            "3. Format: 1 to 4 short bubbles max (`<= 400` chars per bubble), `<= 1` question total, polite male `ครับ` voice, "
+            "0 emojis, 0 markdown, 0 `%` or dollar/baht amounts. Standalone partner code/ID goes in its own bubble.\n"
             "4. ZERO GUESSING RULE: If the customer asks an untaught policy question, submits an MT4/MT5 account number for verification, "
             "asks about missing rebate / back-pay, sends an image/slip you cannot deterministically answer from the skill, "
             "or you are < 0.80 confident, return `action: \"escalate\"` with `confidence: 0.0` and a concise `reason`.\n\n"
@@ -772,6 +935,92 @@ def _build_channel_prompts(
     return system_prompt, user_prompt
 
 
+def _resolve_lunar_agno_url(env: Mapping[str, str] | None = None) -> str:
+    if env is not None and "LUNAR_AGNO_URL" in env:
+        return str(env.get("LUNAR_AGNO_URL") or "").strip().rstrip("/")
+    # Keep existing offline unit tests deterministic unless `LUNAR_AGNO_URL` is explicitly passed in `env`
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return ""
+    return str(os.environ.get("LUNAR_AGNO_URL") or "").strip().rstrip("/")
+
+
+def _call_lunar_agno_care_turn(
+    *,
+    agno_base_url: str,
+    profile: CareChannelProfile,
+    customer_id: str,
+    display_name: str,
+    chron_messages: Sequence[Mapping[str, Any]],
+    gate_error_feedback: str | None = None,
+    extracted_facts: Mapping[str, Any] | None = None,
+    http_post_fn: HttpPostJsonFn | None = None,
+) -> dict[str, Any] | None:
+    """Invoke `LuNar Agno` (`POST /v1/chat/turn`) with the complete `[USER]`/`[ADMIN]` thread transcript."""
+    if not agno_base_url:
+        return None
+    lines = ["[FULL_THREAD_TRANSCRIPT]"]
+    latest_in: list[str] = []
+    for idx, m in enumerate(chron_messages, 1):
+        side = "[ADMIN]" if str(m.get("direction") or "") == "out" else "[USER]"
+        txt = str(m.get("text") or "").strip() or f"[{m.get('kind') or 'media'} attachment]"
+        lines.append(f"{idx}. {side}: {txt}")
+    for m in reversed(list(chron_messages)):
+        if str(m.get("direction") or "in") != "in":
+            break
+        t = str(m.get("text") or "").strip() or f"[{m.get('kind') or 'media'} attachment]"
+        latest_in.append(t)
+    latest_in.reverse()
+    lines.append("")
+    lines.append("[LATEST_USER_TURN]")
+    lines.append("\n".join(latest_in) if latest_in else "(greeting)")
+
+    meta: dict[str, Any] = {"stateless_turn": True}
+    if extracted_facts:
+        meta["extracted_facts"] = dict(extracted_facts)
+    if gate_error_feedback:
+        meta["feedback"] = gate_error_feedback
+
+    payload = {
+        "channel": profile.account_slug,
+        "customer_id": customer_id,
+        "display_name": display_name,
+        "message": "\n".join(lines),
+        "deliver_via_winbox": False,
+        "dry_run_escalation": True,
+        "metadata": meta,
+    }
+    url = f"{agno_base_url}/v1/chat/turn"
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    try:
+        if http_post_fn is not None:
+            res = http_post_fn(url, headers, payload, 55.0)
+        else:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=55.0) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(res, Mapping) or not res.get("ok"):
+            return None
+        act = str(res.get("action") or "escalate").strip().lower()
+        if act not in ("reply", "escalate", "skip"):
+            act = "escalate"
+        return {
+            "action": act,
+            "confidence": float(res.get("confidence") or 0.0),
+            "bubbles": [str(b).strip() for b in (res.get("bubbles") or []) if str(b).strip()],
+            "reason": str(res.get("reason") or ""),
+            "_provider": "lunar_agno",
+            "_model_used": f"lunar_agno:{res.get('model_used') or 'gemini-3-flash-preview'}",
+            "_tool_calls": list(res.get("tool_calls") or []),
+        }
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def invoke_care_llm_turn(
     *,
     customer_id: str,
@@ -785,45 +1034,90 @@ def invoke_care_llm_turn(
     env: Mapping[str, str] | None = None,
     http_post_fn: HttpPostJsonFn | None = None,
 ) -> dict[str, Any]:
-    """Execute one Care turn via deterministic BL LuNar KB (when taught) or Gemini API -> OpenRouter fallback."""
+    """Execute one Care turn via `LuNar Agno` primary (`/v1/chat/turn`), deterministic BL KB, or Gemini->OpenRouter."""
     del media_dir  # Staged media files are passed explicitly via `media_files` inline multimodal parts.
     profile = get_channel_profile(account_slug)
+    chron_msgs = _history_to_bl_messages(history_data, events_data)
 
-    # Fast-path deterministic LuNar engine for BLACK LIQUIDITY taught turns & hard escalations (0 tokens!)
-    if profile.account_slug == "black_liquidity" and not media_files and not gate_error_feedback:
-        bl_msgs = _history_to_bl_messages(history_data, events_data)
-        det = plan_bl_line_oa_turn(bl_msgs, private_vars=profile.partner_config)
-        if det.action == "reply":
+    # Hard media/backpay/account-check escalations on BLACK LIQUIDITY stay zero-guess deterministic
+    det_bl = (
+        plan_bl_line_oa_turn(chron_msgs, private_vars=profile.partner_config)
+        if profile.account_slug == "black_liquidity"
+        else None
+    )
+    if det_bl is not None and det_bl.stage in (
+        "escalate_coo_backpay",
+        "escalate_coo_human_requested",
+        "escalate_coo_media",
+    ):
+        return {
+            "action": "escalate",
+            "confidence": 1.0,
+            "bubbles": [],
+            "reason": f"{det_bl.stage}:{det_bl.reason}",
+            "_provider": "deterministic",
+            "_model_used": f"deterministic:bl_lunar:{det_bl.stage}",
+        }
+    if det_bl is not None and det_bl.action == "skip" and not gate_error_feedback:
+        return {
+            "action": "skip",
+            "confidence": 1.0,
+            "bubbles": [],
+            "reason": det_bl.reason or det_bl.stage,
+            "_provider": "deterministic",
+            "_model_used": f"deterministic:bl_lunar:{det_bl.stage}",
+        }
+
+    # Primary: LuNar Agno Multi-Agent Team (`http://127.0.0.1:18791/v1/chat/turn`) when active & text-only
+    agno_url = _resolve_lunar_agno_url(env)
+    if agno_url and not media_files:
+        agno_dec = _call_lunar_agno_care_turn(
+            agno_base_url=agno_url,
+            profile=profile,
+            customer_id=customer_id,
+            display_name=display_name,
+            chron_messages=chron_msgs,
+            gate_error_feedback=gate_error_feedback,
+            extracted_facts=(det_bl.facts if det_bl is not None else None),
+            http_post_fn=http_post_fn,
+        )
+        if agno_dec is not None:
+            if agno_dec.get("action") == "skip":
+                had_admin_out = any(str(m.get("direction") or "") == "out" for m in chron_msgs)
+                if not had_admin_out:
+                    opener = (
+                        "สวัสดีครับ ตอนนี้เทรดอยู่กับโบรกเกอร์ไหนครับ XM หรือ Exness ครับ"
+                        if profile.account_slug == "black_liquidity"
+                        else "สวัสดีครับ ติดต่อสอบถามเรื่องไหนแจ้งแอดมินได้เลยครับ"
+                    )
+                    return {
+                        **agno_dec,
+                        "action": "reply",
+                        "confidence": max(float(agno_dec.get("confidence") or 0.0), 0.95),
+                        "bubbles": [opener],
+                        "reason": "new_friend_first_turn_greeting",
+                    }
+            return agno_dec
+
+    # Fallback deterministic LuNar engine for BLACK LIQUIDITY taught turns when Agno is offline / unit-tested
+    if det_bl is not None and not media_files and not gate_error_feedback:
+        if det_bl.action == "reply":
             return {
                 "action": "reply",
                 "confidence": 1.0,
-                "bubbles": list(det.bubbles),
-                "reason": det.stage,
+                "bubbles": list(det_bl.bubbles),
+                "reason": det_bl.stage,
                 "_provider": "deterministic",
-                "_model_used": f"deterministic:bl_lunar:{det.stage}",
+                "_model_used": f"deterministic:bl_lunar:{det_bl.stage}",
             }
-        if det.action == "skip":
-            return {
-                "action": "skip",
-                "confidence": 1.0,
-                "bubbles": [],
-                "reason": det.reason or det.stage,
-                "_provider": "deterministic",
-                "_model_used": f"deterministic:bl_lunar:{det.stage}",
-            }
-        if det.stage in (
-            "escalate_coo_account_check",
-            "escalate_coo_backpay",
-            "escalate_coo_human_requested",
-            "escalate_coo_media",
-        ):
+        if det_bl.stage == "escalate_coo_account_check":
             return {
                 "action": "escalate",
                 "confidence": 1.0,
                 "bubbles": [],
-                "reason": f"{det.stage}:{det.reason}",
+                "reason": f"{det_bl.stage}:{det_bl.reason}",
                 "_provider": "deterministic",
-                "_model_used": f"deterministic:bl_lunar:{det.stage}",
+                "_model_used": f"deterministic:bl_lunar:{det_bl.stage}",
             }
 
     system_prompt, user_prompt = _build_channel_prompts(
@@ -867,6 +1161,25 @@ def invoke_care_llm_turn(
 invoke_care_agy_turn = invoke_care_llm_turn
 
 
+def _is_mooniex_rebate_hold_active(explicit_flag: bool | None) -> bool:
+    if explicit_flag is not None:
+        return bool(explicit_flag)
+    if os.environ.get("PYTEST_CURRENT_TEST") and "MOONIEX_HOLD_REBATE_CASES" not in os.environ:
+        return False
+    return os.environ.get("MOONIEX_HOLD_REBATE_CASES", "0").strip().lower() in ("1", "true", "yes")
+
+
+CLOSING_COMPLETION_STAGE_RE = re.compile(
+    r"(?:^|:)(?:stage5|done|verified_closed)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_closing_completion(reason: str | None, bubbles: Sequence[str]) -> bool:
+    del bubbles
+    return bool(reason and CLOSING_COMPLETION_STAGE_RE.search(reason))
+
+
 def run_hourly_batch(
     *,
     db_path: Path | None = None,
@@ -876,7 +1189,9 @@ def run_hourly_batch(
     coo_box: str = care_outbox.DEFAULT_COO_BOX,
     standby_seconds: int = DEFAULT_STANDBY_SECONDS,
     typing_settle_seconds: float = DEFAULT_TYPING_SETTLE_SECONDS,
-    keep_tab_warm: bool = False,
+    keep_tab_warm: bool = True,
+    hold_mooniex_rebate_cases: bool | None = None,
+    shared_session: Any | None = None,
     fetch_ready_fn: Callable[..., dict[str, Any]] = care_inbox.fetch_auto_queue_local,
     turn_fn: Callable[..., dict[str, Any]] = invoke_care_llm_turn,
     mark_done_fn: Callable[[list[int]], None] = _mark_care_queue_done,
@@ -888,6 +1203,7 @@ def run_hourly_batch(
 ) -> dict[str, Any]:
     profile = get_channel_profile(account_slug)
     eff_db_path = Path(db_path) if db_path is not None else profile.default_db_path
+    eff_hold_mooniex_rebate = _is_mooniex_rebate_hold_active(hold_mooniex_rebate_cases)
     allow_default_live_screenshot = read_oa_fn is care_inbox.read_oa_chat_local
 
     if fetch_oa_fn is care_inbox.fetch_oa_list_local:
@@ -899,6 +1215,7 @@ def run_hourly_batch(
             care_outbox.drain_outbox_winbox,
             account_slug=profile.account_slug,
             keep_tab_warm=keep_tab_warm,
+            shared_session=shared_session,
         )
 
     now_utc = clock_fn().astimezone(timezone.utc)
@@ -944,7 +1261,7 @@ def run_hourly_batch(
         pending_outbox = outbox.pending()
         active_standby_now = list_active_care_standby(conn, now_utc=now_utc)
         skip_oa_when_webhook_healthy = (
-            profile.account_slug == "mooniex"
+            profile.account_slug in ("mooniex", "black_liquidity", "mypasakon")
             and q_res.get("ok") is True
             and q_res.get("source") == "auto:care_queue"
             and not active_standby_now
@@ -1090,7 +1407,11 @@ def run_hourly_batch(
         for cid, crows in grouped_rows.items():
             dname = name_map.get(cid) or cid
             gate = CareGate(pipeline, round_id, cid)
-            hist = gate.call("history")
+            hist = dict(gate.call("history"))
+            hist["outbound_timed"] = conn.execute(
+                "SELECT payload_json, state, COALESCE(sent_at, created_at) FROM care_outbox WHERE recipient_id=? ORDER BY id",
+                (cid,),
+            ).fetchall()
             if crows[0].get("oa_thread_key"):
                 mdir = staged_root / round_slug / hashlib.sha256(cid.encode()).hexdigest()[:12]
                 mdir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1134,10 +1455,38 @@ def run_hourly_batch(
             err_fb = None
             applied = None
             model_used = None
-            if silence_hold:
+            tool_calls_used: list[dict[str, Any]] = []
+            turn_reason_used = ""
+
+            prior_in_joined = "\n".join(
+                str(x[0] or "") for x in (hist.get("untrusted_inbound") or []) if isinstance(x, (list, tuple)) and x
+            )
+            is_mooniex_rebate_thread = bool(
+                profile.account_slug == "mooniex"
+                and eff_hold_mooniex_rebate
+                and (
+                    MOONIEX_REBATE_CASE_RE.search(latest_customer_text)
+                    or MOONIEX_REBATE_CASE_RE.search(prior_in_joined)
+                )
+            )
+
+            if is_mooniex_rebate_thread:
+                # CEO Live Rule (2026-12-19): leave @mooniex Rebate cases completely untouched (0 auto-reply bubbles)!
+                rebate_hold_reason = (
+                    f"held_mooniex_rebate_untouched(ceo_rule) | customer_msg: {latest_customer_text[:280]}".strip()
+                )
+                applied = gate.call("escalate", reason=rebate_hold_reason, bubbles=[])
+                applied = {**applied, "status": "held_mooniex_rebate_case"}
+                model_used = "deterministic:mooniex_rebate_hold"
+                clear_care_standby(conn, customer_id=cid)
+                if not silence_hold:
+                    shot_path = _capture_escalation_shot(dname)
+                    _notify_escalation(cid, dname, rebate_hold_reason, shot_path)
+            elif silence_hold:
                 silent_reason = f"followup_while_holding({silence_why}) | customer_msg: {latest_customer_text[:280]}".strip()
                 applied = gate.call("escalate", reason=silent_reason, bubbles=[])
                 model_used = f"deterministic:holding_silence:{silence_why}"
+                clear_care_standby(conn, customer_id=cid)
                 shot_path = _capture_escalation_shot(dname)
                 _notify_escalation(cid, dname, silent_reason, shot_path)
             else:
@@ -1155,6 +1504,8 @@ def run_hourly_batch(
                         turn_kwargs["account_slug"] = profile.account_slug
                     dec = turn_fn(**turn_kwargs)
                     model_used = dec.get("_model_used")
+                    tool_calls_used = list(dec.get("_tool_calls") or [])
+                    turn_reason_used = str(dec.get("reason") or "")
                     act = dec["action"]
                     try:
                         if act == "skip":
@@ -1165,6 +1516,20 @@ def run_hourly_batch(
                                 bl_errs = validate_bl_line_oa_bubbles(cand_bubbles)
                                 if bl_errs:
                                     raise ValueError("bl_brand_gate:" + ",".join(bl_errs))
+                            elif (
+                                profile.account_slug == "mooniex"
+                                and eff_hold_mooniex_rebate
+                                and MOONIEX_REBATE_CASE_RE.search("\n".join(cand_bubbles))
+                            ):
+                                rebate_draft_reason = (
+                                    f"held_mooniex_rebate_draft(ceo_rule) | customer_msg: {latest_customer_text[:240]}"
+                                )
+                                applied = gate.call("escalate", reason=rebate_draft_reason, bubbles=[])
+                                applied = {**applied, "status": "held_mooniex_rebate_case"}
+                                clear_care_standby(conn, customer_id=cid)
+                                shot_path = _capture_escalation_shot(dname)
+                                _notify_escalation(cid, dname, rebate_draft_reason, shot_path)
+                                break
                             is_dup, dup_why = _is_near_duplicate_outbound(cand_bubbles, last_out_texts)
                             if is_dup:
                                 dup_reason = f"suppressed_duplicate_outbound({dup_why}) | customer_msg: {latest_customer_text[:280]}"
@@ -1178,12 +1543,15 @@ def run_hourly_batch(
                             if latest_customer_text and latest_customer_text not in reason_txt:
                                 reason_txt = f"{reason_txt} | customer_msg: {latest_customer_text[:280]}"
                             esc_bubbles = list(dec.get("bubbles") or [])
+                            if profile.account_slug == "mooniex" and eff_hold_mooniex_rebate:
+                                esc_bubbles = []
                             is_dup, dup_why = _is_near_duplicate_outbound(esc_bubbles, last_out_texts)
                             if is_dup:
                                 reason_txt = f"suppressed_duplicate_outbound({dup_why}) | {reason_txt}"[:1900]
                                 applied = gate.call("escalate", reason=reason_txt, bubbles=[])
-                            elif "bubbles" in dec and len(esc_bubbles) == 0:
-                                # Explicit silent escalation (e.g. BL deterministic account-check/backpay)
+                            elif ("bubbles" in dec and len(esc_bubbles) == 0) or (
+                                profile.account_slug == "mooniex" and eff_hold_mooniex_rebate
+                            ):
                                 applied = gate.call("escalate", reason=reason_txt, bubbles=[])
                             elif esc_bubbles:
                                 applied = gate.call("escalate", reason=reason_txt, bubbles=esc_bubbles)
@@ -1232,22 +1600,28 @@ def run_hourly_batch(
                                 (key, str(mid)),
                             )
 
-            # Arm 20-minute Gear-2 holdtime (`standby_until = now + 20m`) whenever we reply to an active chat!
+            # Arm 15m sliding / 60m hard-cap Gear-2 standby on active replies; exit immediately on escalation or closing!
             standby_until = None
-            if standby_seconds > 0 and applied.get("status") == "reply":
-                last_prev = (
-                    out_texts[-1]
-                    if (live_send and out_texts)
-                    else str(crows[-1].get("sidebar_preview") or latest_customer_text)
-                )
-                standby_until = mark_care_standby(
-                    conn,
-                    customer_id=cid,
-                    display_name=dname,
-                    now_utc=now_utc,
-                    duration_s=standby_seconds,
-                    last_preview=last_prev,
-                )
+            if applied.get("status") == "reply":
+                if _is_closing_completion(turn_reason_used, out_texts):
+                    clear_care_standby(conn, customer_id=cid)
+                elif standby_seconds > 0:
+                    last_prev = (
+                        out_texts[-1]
+                        if (live_send and out_texts)
+                        else str(crows[-1].get("sidebar_preview") or latest_customer_text)
+                    )
+                    standby_until = mark_care_standby(
+                        conn,
+                        customer_id=cid,
+                        display_name=dname,
+                        now_utc=now_utc,
+                        duration_s=standby_seconds,
+                        hard_cap_s=profile.standby_hard_cap_s,
+                        last_preview=last_prev,
+                    )
+            elif str(applied.get("status") or "").startswith(("escalate", "held")):
+                clear_care_standby(conn, customer_id=cid)
 
             upstream_ids = [int(r["id"]) for r in crows if not r.get("oa_thread_key")]
             if upstream_ids:
@@ -1260,6 +1634,7 @@ def run_hourly_batch(
                     "action": applied.get("status"),
                     "outbox_id": applied.get("outbox_id"),
                     "model": model_used,
+                    "tool_calls": tool_calls_used,
                     "standby_until": standby_until,
                 }
             )

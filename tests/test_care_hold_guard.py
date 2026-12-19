@@ -6,7 +6,7 @@ import pytest
 from tools import care_outbox, care_runner
 
 
-def _run(tmp_path, monkeypatch, decision):
+def _run(tmp_path, monkeypatch, decision, *, hold_mooniex_rebate_cases=False):
     monkeypatch.setattr(care_runner.care_inbox, "_load_claudeflow_supabase_creds", lambda: (None, None))
     monkeypatch.setattr(care_runner.care_inbox, "_load_line_access_token", lambda: None)
     letters = []
@@ -17,6 +17,7 @@ def _run(tmp_path, monkeypatch, decision):
     db = tmp_path / "rt.db"
     res = care_runner.run_hourly_batch(
         db_path=db, live_send=False, force_outside_hours=True,
+        hold_mooniex_rebate_cases=hold_mooniex_rebate_cases,
         fetch_ready_fn=lambda **k: {"ok": True, "rows": rows},
         turn_fn=lambda **k: dict(decision),
         mark_done_fn=lambda ids: None,
@@ -32,7 +33,7 @@ def test_plain_reply_stays_queued(tmp_path, monkeypatch):
     assert [s for s, _ in states] == ["queued"] and letters == []
 
 
-@pytest.mark.parametrize("text", ["รีเบตเข้า MyWallet วันถัดไปครับ", "ส่ง QR มาได้เลยครับ", "ยังไม่ได้โอนครับ"])
+@pytest.mark.parametrize("text", ["โอนเงินคืนให้พรุ่งนี้ครับ", "ส่ง QR มาได้เลยครับ", "แนบสลิปให้แล้วครับ"])
 def test_money_draft_is_held_and_sent_to_coo(tmp_path, monkeypatch, text):
     res, states, letters = _run(tmp_path, monkeypatch, {"action": "reply", "bubbles": [text]})
     (state, err), = states
@@ -40,9 +41,12 @@ def test_money_draft_is_held_and_sent_to_coo(tmp_path, monkeypatch, text):
     assert len(letters) == 1 and text in letters[0]["reason"]
 
 
-def test_escalation_is_held(tmp_path, monkeypatch):
-    res, states, letters = _run(tmp_path, monkeypatch,
-                                {"action": "escalate", "bubbles": ["ขอเช็คให้ก่อนนะครับ"], "reason": "needs CEO"})
-    (state, err), = states
-    assert state == "dropped" and err == "held_for_coo:escalation"
-    assert len(letters) == 1  # the escalation letter only, no second HELD letter
+def test_mooniex_rebate_hold_keeps_rebate_and_escalation_untouched(tmp_path, monkeypatch):
+    res, states, letters = _run(
+        tmp_path,
+        monkeypatch,
+        {"action": "escalate", "bubbles": ["ขอเช็คให้ก่อนนะครับ"], "reason": "needs CEO"},
+        hold_mooniex_rebate_cases=True,
+    )
+    assert states == []
+    assert len(letters) == 1

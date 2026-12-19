@@ -1044,7 +1044,7 @@ def filter_settled_inbox_rows(
     settle_seconds: float,
     now: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Filter `should_inspect_inbox_row` candidates through a 75s quiet typing-settle debounce."""
+    """Filter `should_inspect_inbox_row` candidates through an adaptive 35s/75s quiet typing-settle debounce."""
     ready: list[dict[str, Any]] = []
     debounced = 0
     for item in inbox_rows:
@@ -1063,10 +1063,16 @@ def filter_settled_inbox_rows(
             or ""
         ).strip()
         pnorm = normalize_preview_text(preview_raw) or "unread_no_preview"
+        is_media_preview = preview_raw.startswith("[") and preview_raw.endswith("]")
+        eff_settle = (
+            min(float(settle_seconds), 35.0)
+            if (float(settle_seconds) >= 75.0 and not is_media_preview and 0 < len(preview_raw) <= 24)
+            else float(settle_seconds)
+        )
         settled, _rem = ledger.check_typing_settled(
             conv_key,
             pnorm,
-            settle_seconds=settle_seconds,
+            settle_seconds=eff_settle,
             now=now,
         )
         if settled:
@@ -1949,7 +1955,9 @@ def _handle_opened_defense_thread(
         ledger.update_last_handled_preview(handle, last_sent_line, external_id=conv_id or None)
     ledger.advance_stage(handle, "closing_sent" if choice["is_closing"] else "intent_matched")
     standby_until = ""
-    if standby_seconds > 0:
+    if str(choice.get("kind") or "").startswith("stage5"):
+        ledger.clear_standby(handle, external_id=conv_id or None)
+    elif standby_seconds > 0:
         standby_until = ledger.mark_standby(
             handle,
             external_id=conv_id or None,
@@ -2257,27 +2265,88 @@ def run_two_gear_defense_loop(
     }
 
 
+def _followup_elapsed_hours(conv: Mapping[str, Any], ref_utc: datetime) -> tuple[float, bool]:
+    """Compute `(elapsed_hours, has_anchor)` from SQLite timestamps BEFORE opening any browser tab."""
+    followup_count = int(conv.get("followup_count") or 0)
+    anchor_raw = (
+        conv.get("last_followup_at")
+        if followup_count > 0 and conv.get("last_followup_at")
+        else (conv.get("last_out_at") or conv.get("updated_at"))
+    )
+    anchor_dt = _parse_iso(str(anchor_raw or ""))
+    if anchor_dt is None:
+        return 0.0, False
+    return ((ref_utc - anchor_dt).total_seconds() / 3600.0), True
+
+
+def filter_due_followup_candidates(
+    candidates: Sequence[Mapping[str, Any]],
+    ref_utc: datetime,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split follow-up candidates in SQLite into `(due_for_dom_check, skipped_not_yet_due)` in 0ms."""
+    due: list[dict[str, Any]] = []
+    not_due: list[dict[str, Any]] = []
+    for raw_conv in candidates:
+        conv = dict(raw_conv)
+        handle = str(conv.get("user_handle") or "").strip()
+        if not handle:
+            continue
+        followup_count = int(conv.get("followup_count") or 0)
+        elapsed_hours, has_anchor = _followup_elapsed_hours(conv, ref_utc)
+        min_req_h = 24.0 if followup_count == 0 else 47.0
+        if has_anchor and elapsed_hours < min_req_h:
+            not_due.append(
+                {
+                    "user_handle": handle,
+                    "conv_id": str(conv.get("external_id") or "").strip(),
+                    "followup_count_before": followup_count,
+                    "action": "skipped",
+                    "reason": f"not_due_yet:{elapsed_hours:.2f}h<{min_req_h:.0f}h",
+                    "stage": "wait_followup_window",
+                    "elapsed_hours": round(elapsed_hours, 2),
+                }
+            )
+        else:
+            due.append(conv)
+    return due, not_due
+
+
 def run_followup(
     *,
     ledger: DMLedger,
     config: dict[str, Any],
-    browser: BlDmBrowser,
+    browser: BlDmBrowser | None,
     private_vars: dict[str, str],
     live: bool = False,
     now: datetime | None = None,
     limit: int = 20,
+    max_dom_reads: int = 3,
+    max_wall_seconds: float = 75.0,
 ) -> dict[str, Any]:
     """Send at most 2 follow-ups (+24h and +47h before TikTok's 48h DM window closes) to unanswered threads.
 
-    Re-reads the LIVE DOM thread before every decision: if the customer replied (`direction == 'in'`),
+    Filters candidates by SQLite `elapsed_hours` FIRST (0 browser opens when none due, hard <=90s runtime cap),
+    then re-reads the LIVE DOM thread before every decision: if the customer replied (`direction == 'in'`),
     immediately resets `followup_count = 0` in SQLite and suppresses any follow-up.
     """
     ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     candidates = ledger.list_followup_candidates()[: max(1, int(limit))]
-    checked: list[dict[str, Any]] = []
+    due_candidates, skipped_not_due = filter_due_followup_candidates(candidates, ref)
+    checked: list[dict[str, Any]] = list(skipped_not_due)
     stopped = ""
+    t_start = time.monotonic()
+    dom_reads = 0
 
-    for conv in candidates:
+    for conv in due_candidates:
+        if max_wall_seconds > 0 and (time.monotonic() - t_start) >= float(max_wall_seconds):
+            stopped = "wall_clock_budget_75s"
+            break
+        if max_dom_reads > 0 and dom_reads >= int(max_dom_reads):
+            stopped = f"max_dom_reads_{max_dom_reads}"
+            break
+        if browser is None:
+            break
+
         handle = str(conv.get("user_handle") or "").strip()
         conv_id = str(conv.get("external_id") or "").strip()
         followup_count = int(conv.get("followup_count") or 0)
@@ -2289,6 +2358,7 @@ def run_followup(
         if not handle:
             continue
 
+        dom_reads += 1
         try:
             if conv_id:
                 state = browser.read_conversation(conv_id, allow_unread=True, folder="auto")
@@ -2315,13 +2385,7 @@ def run_followup(
             })
             continue
 
-        anchor_raw = (
-            conv.get("last_followup_at")
-            if followup_count > 0 and conv.get("last_followup_at")
-            else (conv.get("last_out_at") or conv.get("updated_at"))
-        )
-        anchor_dt = _parse_iso(str(anchor_raw or ""))
-        elapsed_hours = ((ref - anchor_dt).total_seconds() / 3600.0) if anchor_dt is not None else 0.0
+        elapsed_hours, _ = _followup_elapsed_hours(conv, ref)
 
         decision = plan_lunar_followup(
             _dm_messages_for_lunar(state.messages),
@@ -3272,19 +3336,36 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "followup":
         with DMLedger(args.state_dir) as ledger:
+            if args.live:
+                ok, refusal = check_live_gate(args.state_dir)
+                if not ok:
+                    _print({"error": f"live refused: {refusal}"})
+                    return EXIT_LIVE_REFUSED
+            ref_now = datetime.now(timezone.utc)
+            cands = ledger.list_followup_candidates()[: max(1, int(args.limit))]
+            due_now, _ = filter_due_followup_candidates(cands, ref_now)
+            if not due_now:
+                # Zero due follow-ups -> 0 browser opens and 0 `home:contabo:9282` lock acquisition!
+                out = run_followup(
+                    ledger=ledger,
+                    config=config,
+                    browser=None,
+                    private_vars=load_private_vars(args.state_dir),
+                    live=args.live,
+                    now=ref_now,
+                    limit=args.limit,
+                )
+                _print(out)
+                return EXIT_OK
             browser = _build_browser(args, config)
             try:
-                if args.live:
-                    ok, refusal = check_live_gate(args.state_dir)
-                    if not ok:
-                        _print({"error": f"live refused: {refusal}"})
-                        return EXIT_LIVE_REFUSED
                 out = run_followup(
                     ledger=ledger,
                     config=config,
                     browser=browser,
                     private_vars=load_private_vars(args.state_dir),
                     live=args.live,
+                    now=ref_now,
                     limit=args.limit,
                 )
                 _print(out)

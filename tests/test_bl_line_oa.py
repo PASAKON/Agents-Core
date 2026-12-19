@@ -70,7 +70,8 @@ def test_brand_isolation_hard_blocks_mooniex_mypasakon_and_money_amounts() -> No
     assert "forbidden_rebate_pct" in validate_bl_line_oa_bubbles(["คืนรีเบต 80% ทุกไม้ครับ"])
     assert "forbidden_money_amount" in validate_bl_line_oa_bubbles(["ได้คืน 12 ดอลลาร์ต่อล็อตครับ"])
     assert "contains_emoji" in validate_bl_line_oa_bubbles(["สวัสดีครับ 😊"])
-    assert "too_many_bubbles:4" in validate_bl_line_oa_bubbles(["1", "2", "3", "4"])
+    assert validate_bl_line_oa_bubbles(["1", "2", "3", "4"]) == []
+    assert "too_many_bubbles:5" in validate_bl_line_oa_bubbles(["1", "2", "3", "4", "5"])
 
     # Official BLACK LIQUIDITY links + standalone 898DY pass cleanly
     _assert_clean_bl_bubbles(

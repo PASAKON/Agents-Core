@@ -845,61 +845,63 @@ def fetch_oa_list_local(
     except Exception:  # noqa: BLE001
         lock_cm = None
 
-    from lib.care.browser_sender import close_chrome_browser_ui_targets
+    from lib.care.browser_sender import connect_over_cdp_resilient, select_or_open_oa_tab
     from playwright.sync_api import sync_playwright
 
     try:
-        close_chrome_browser_ui_targets(cdp_port)
         with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
-            page = browser.contexts[0].new_page()
-            # The winbox OA window is ~500px: the list collapses to avatars and every thread reads blank (3 Dec).
-            page.set_viewport_size({"width": 1400, "height": 900})
-            try:
+            browser = connect_over_cdp_resilient(p, cdp_port, timeout_ms=30000)
+            page, _ = select_or_open_oa_tab(
+                browser.contexts[0],
+                bot_id=profile.bot_id,
+                oa_chat_url=profile.oa_chat_url,
+                activate=True,
+            )
+            page.wait_for_timeout(1200)
+            body_txt = page.locator("body").inner_text()
+            if profile.channel_display_name not in body_txt:
                 page.goto(profile.oa_chat_url, timeout=45000)
-                page.wait_for_timeout(5500)
+                page.wait_for_timeout(4800)
                 body_txt = page.locator("body").inner_text()
                 if profile.channel_display_name not in body_txt:
                     return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel", "threads": []}
 
-                threads = page.evaluate(
-                    """(maxItems) => {
-                      const chatItems = [...document.querySelectorAll('.list-group-item-chat')];
-                      const items = (chatItems.length > 0 ? chatItems : [...document.querySelectorAll('.list-group-item')]).slice(0, maxItems);
-                      return items.map((el, idx) => {
-                        const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
-                        const badges = [...el.querySelectorAll('.badge, [class*="badge"]')];
-                        let unread = 0;
-                        for (const b of badges) {
-                          const raw = (b.innerText || '').trim();
-                          if (/^\\d+$/.test(raw)) {
-                            const n = parseInt(raw, 10);
-                            if (Number.isFinite(n) && n > 0) {
-                              unread = n;
-                              break;
-                            }
-                          }
+            threads = page.evaluate(
+                """(maxItems) => {
+                  const chatItems = [...document.querySelectorAll('.list-group-item-chat')];
+                  const items = (chatItems.length > 0 ? chatItems : [...document.querySelectorAll('.list-group-item')]).slice(0, maxItems);
+                  return items.map((el, idx) => {
+                    const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
+                    const badges = [...el.querySelectorAll('.badge, [class*="badge"]')];
+                    let unread = 0;
+                    for (const b of badges) {
+                      const raw = (b.innerText || '').trim();
+                      if (/^\\d+$/.test(raw)) {
+                        const n = parseInt(raw, 10);
+                        if (Number.isFinite(n) && n > 0) {
+                          unread = n;
+                          break;
                         }
-                        return {
-                          index: idx,
-                          name: lines[0] || '',
-                          time: lines.length > 2 ? lines[lines.length - 1] : (lines[1] || ''),
-                          preview: lines.length > 2 ? lines.slice(1, -1).join(' ') : (lines[1] || ''),
-                          unread: unread
-                        };
-                      });
-                    }""",
-                    limit,
-                )
-                threads = [t for t in (threads or []) if str(t.get("name") or "").strip()]
-                return {
-                    "ok": True,
-                    "source": "oa:line-oa-win:9285",
-                    "account_slug": profile.account_slug,
-                    "threads": threads,
-                }
-            finally:
-                page.close()
+                      }
+                    }
+                    return {
+                      index: idx,
+                      name: lines[0] || '',
+                      time: lines.length > 2 ? lines[lines.length - 1] : (lines[1] || ''),
+                      preview: lines.length > 2 ? lines.slice(1, -1).join(' ') : (lines[1] || ''),
+                      unread: unread
+                    };
+                  });
+                }""",
+                limit,
+            )
+            threads = [t for t in (threads or []) if str(t.get("name") or "").strip()]
+            return {
+                "ok": True,
+                "source": "oa:line-oa-win:9285",
+                "account_slug": profile.account_slug,
+                "threads": threads,
+            }
     finally:
         if lock_cm is not None:
             try:
@@ -932,128 +934,130 @@ def read_oa_chat_local(
     except Exception:  # noqa: BLE001
         lock_cm = None
 
-    from lib.care.browser_sender import close_chrome_browser_ui_targets
+    from lib.care.browser_sender import connect_over_cdp_resilient, select_or_open_oa_tab
     from playwright.sync_api import sync_playwright
 
     slug = _slugify(chat_name)
     media_dir = Path(out_dir) if out_dir else (WORK_CARE_CONTABO / "media" / profile.account_slug / slug)
 
     try:
-        close_chrome_browser_ui_targets(cdp_port)
         with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
-            page = browser.contexts[0].new_page()
-            # The winbox OA window is ~500px: the list collapses to avatars and every thread reads blank (3 Dec).
-            page.set_viewport_size({"width": 1400, "height": 900})
-            try:
+            browser = connect_over_cdp_resilient(p, cdp_port, timeout_ms=30000)
+            page, _ = select_or_open_oa_tab(
+                browser.contexts[0],
+                bot_id=profile.bot_id,
+                oa_chat_url=profile.oa_chat_url,
+                activate=True,
+            )
+            page.wait_for_timeout(1000)
+            body_txt = page.locator("body").inner_text()
+            if profile.channel_display_name not in body_txt:
                 page.goto(profile.oa_chat_url, timeout=45000)
-                page.wait_for_timeout(5500)
+                page.wait_for_timeout(4800)
                 body_txt = page.locator("body").inner_text()
                 if profile.channel_display_name not in body_txt:
                     return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel"}
 
-                page.get_by_text(chat_name, exact=True).first.click(timeout=8000)
-                page.wait_for_timeout(3200)
-                active_name = page.evaluate(
-                    """(() => {
-                        const h4 = document.querySelector('#content-secondary h4');
-                        if (h4 && h4.innerText.trim()) return h4.innerText.trim();
-                        const a = document.querySelector('.list-group-item.active');
-                        return a ? a.innerText.split('\\n')[0].trim() : '';
-                    })()"""
-                )
-                if active_name != chat_name.strip():
-                    return {
-                        "ok": False,
-                        "error": f"header_mismatch: expected {chat_name!r}, got {active_name!r}",
-                    }
-
-                cur_url = str(page.url or "")
-                m_cid = re.search(r"/chat/(U[0-9a-f]{32})\b", cur_url, re.IGNORECASE)
-                chat_id = m_cid.group(1) if m_cid else ""
-
-                pane_text = page.evaluate(
-                    """() => {
-                      const main = document.querySelector('#content-secondary, main, .chat-body, [class*="chat-content"]') || document.body;
-                      return main.innerText;
-                    }"""
-                )
-                raw_bubbles = page.evaluate(
-                    """() => {
-                      const container = document.querySelector('#content-secondary') || document.body;
-                      const bodies = [...container.querySelectorAll('.chat-body')];
-                      return bodies.map((el) => {
-                        const chatWrap = el.closest('.chat');
-                        const isOut = !!(chatWrap && chatWrap.classList.contains('chat-reverse'));
-                        const msgId = el.getAttribute('data-id') || '';
-                        const txtEl = el.querySelector('.chat-item-text');
-                        const text = txtEl ? (txtEl.innerText || '').trim() : '';
-                        const subEl = el.querySelector('.chat-sub');
-                        const time = subEl ? (subEl.innerText || '').replace(/\\u00a0/g, ' ').trim() : '';
-                        const main = el.querySelector('.chat-main, .chat-item') || el;
-                        let kind = 'text';
-                        if (!text) {
-                          if (main.querySelector('[class*="sticker"]')) kind = 'sticker';
-                          else if (main.querySelector('video, [class*="video"]')) kind = 'video';
-                          else if (main.querySelector('audio, [class*="audio"], [class*="voice"]')) kind = 'audio';
-                          else if (main.querySelector('[class*="file"]')) kind = 'file';
-                          else if (main.querySelector('img')) kind = 'image';
-                          else kind = 'unknown';
-                        }
-                        return {
-                          direction: isOut ? 'out' : 'in',
-                          msg_id: msgId,
-                          kind: kind,
-                          text: text,
-                          time: time,
-                        };
-                      });
-                    }"""
-                ) or []
-                messages = [
-                    dict(b)
-                    for b in raw_bubbles
-                    if str(b.get("text") or "").strip() or str(b.get("kind") or "text") != "unknown"
-                ]
-                last_direction = str(messages[-1]["direction"]) if messages else ""
-                last_mid = ""
-                if messages:
-                    raw_mid = str(messages[-1].get("msg_id") or "").strip()
-                    last_tail = f"{last_direction}:{messages[-1].get('text') or messages[-1].get('kind')}"
-                    last_mid = raw_mid or ("bubble:" + hashlib.sha256(last_tail.encode("utf-8")).hexdigest()[:24])
-
-                saved_media: list[str] = []
-                if download_media:
-                    media_dir.mkdir(parents=True, exist_ok=True)
-                    os.chmod(media_dir, 0o700)
-                    els = page.locator("#content-secondary img, #content-secondary video")
-                    count = els.count()
-                    idx_saved = 0
-                    for i in range(count):
-                        el = els.nth(i)
-                        box = el.bounding_box()
-                        if not box or box["width"] < 110 or box["height"] < 110:
-                            continue
-                        idx_saved += 1
-                        fpath = media_dir / f"media-{idx_saved:02d}.png"
-                        el.screenshot(path=str(fpath))
-                        os.chmod(fpath, 0o600)
-                        saved_media.append(str(fpath))
-
+            page.get_by_text(chat_name, exact=True).first.click(timeout=8000)
+            page.wait_for_timeout(2600)
+            active_name = page.evaluate(
+                """(() => {
+                    const h4 = document.querySelector('#content-secondary h4');
+                    if (h4 && h4.innerText.trim()) return h4.innerText.trim();
+                    const a = document.querySelector('.list-group-item.active');
+                    return a ? a.innerText.split('\\n')[0].trim() : '';
+                })()"""
+            )
+            if active_name != chat_name.strip():
                 return {
-                    "ok": True,
-                    "source": "oa:line-oa-win:9285",
-                    "account_slug": profile.account_slug,
-                    "chat": active_name,
-                    "chat_id": chat_id,
-                    "text": pane_text,
-                    "messages": messages,
-                    "last_direction": last_direction,
-                    "last_message_id": last_mid,
-                    "media_files": saved_media,
+                    "ok": False,
+                    "error": f"header_mismatch: expected {chat_name!r}, got {active_name!r}",
                 }
-            finally:
-                page.close()
+
+            cur_url = str(page.url or "")
+            m_cid = re.search(r"/chat/(U[0-9a-f]{32})\b", cur_url, re.IGNORECASE)
+            chat_id = m_cid.group(1) if m_cid else ""
+
+            pane_text = page.evaluate(
+                """() => {
+                  const main = document.querySelector('#content-secondary, main, .chat-body, [class*="chat-content"]') || document.body;
+                  return main.innerText;
+                }"""
+            )
+            raw_bubbles = page.evaluate(
+                """() => {
+                  const container = document.querySelector('#content-secondary') || document.body;
+                  const bodies = [...container.querySelectorAll('.chat-body')];
+                  return bodies.map((el) => {
+                    const chatWrap = el.closest('.chat');
+                    const isOut = !!(chatWrap && chatWrap.classList.contains('chat-reverse'));
+                    const msgId = el.getAttribute('data-id') || '';
+                    const txtEl = el.querySelector('.chat-item-text');
+                    const text = txtEl ? (txtEl.innerText || '').trim() : '';
+                    const subEl = el.querySelector('.chat-sub');
+                    const time = subEl ? (subEl.innerText || '').replace(/\\u00a0/g, ' ').trim() : '';
+                    const main = el.querySelector('.chat-main, .chat-item') || el;
+                    let kind = 'text';
+                    if (!text) {
+                      if (main.querySelector('[class*="sticker"]')) kind = 'sticker';
+                      else if (main.querySelector('video, [class*="video"]')) kind = 'video';
+                      else if (main.querySelector('audio, [class*="audio"], [class*="voice"]')) kind = 'audio';
+                      else if (main.querySelector('[class*="file"]')) kind = 'file';
+                      else if (main.querySelector('img')) kind = 'image';
+                      else kind = 'unknown';
+                    }
+                    return {
+                      direction: isOut ? 'out' : 'in',
+                      msg_id: msgId,
+                      kind: kind,
+                      text: text,
+                      time: time,
+                    };
+                  });
+                }"""
+            ) or []
+            messages = [
+                dict(b)
+                for b in raw_bubbles
+                if str(b.get("text") or "").strip() or str(b.get("kind") or "text") != "unknown"
+            ]
+            last_direction = str(messages[-1]["direction"]) if messages else ""
+            last_mid = ""
+            if messages:
+                raw_mid = str(messages[-1].get("msg_id") or "").strip()
+                last_tail = f"{last_direction}:{messages[-1].get('text') or messages[-1].get('kind')}"
+                last_mid = raw_mid or ("bubble:" + hashlib.sha256(last_tail.encode("utf-8")).hexdigest()[:24])
+
+            saved_media: list[str] = []
+            if download_media:
+                media_dir.mkdir(parents=True, exist_ok=True)
+                os.chmod(media_dir, 0o700)
+                els = page.locator("#content-secondary img, #content-secondary video")
+                count = els.count()
+                idx_saved = 0
+                for i in range(count):
+                    el = els.nth(i)
+                    box = el.bounding_box()
+                    if not box or box["width"] < 110 or box["height"] < 110:
+                        continue
+                    idx_saved += 1
+                    fpath = media_dir / f"media-{idx_saved:02d}.png"
+                    el.screenshot(path=str(fpath))
+                    os.chmod(fpath, 0o600)
+                    saved_media.append(str(fpath))
+
+            return {
+                "ok": True,
+                "source": "oa:line-oa-win:9285",
+                "account_slug": profile.account_slug,
+                "chat": active_name,
+                "chat_id": chat_id,
+                "text": pane_text,
+                "messages": messages,
+                "last_direction": last_direction,
+                "last_message_id": last_mid,
+                "media_files": saved_media,
+            }
     finally:
         if lock_cm is not None:
             try:
@@ -1086,40 +1090,43 @@ def capture_oa_chat_screenshot_local(
     except Exception:  # noqa: BLE001
         lock_cm = None
 
-    from lib.care.browser_sender import close_chrome_browser_ui_targets
+    from lib.care.browser_sender import connect_over_cdp_resilient, select_or_open_oa_tab
     from playwright.sync_api import sync_playwright
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(out_path.parent, 0o700)
     try:
-        close_chrome_browser_ui_targets(cdp_port)
         with sync_playwright() as p:
-            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
-            page = browser.contexts[0].new_page()
-            page.set_viewport_size({"width": 1400, "height": 900})
-            try:
+            browser = connect_over_cdp_resilient(p, cdp_port, timeout_ms=30000)
+            page, _ = select_or_open_oa_tab(
+                browser.contexts[0],
+                bot_id=profile.bot_id,
+                oa_chat_url=profile.oa_chat_url,
+                activate=True,
+            )
+            page.wait_for_timeout(1200)
+            body_txt = page.locator("body").inner_text()
+            if profile.channel_display_name not in body_txt:
                 page.goto(profile.oa_chat_url, timeout=45000)
-                page.wait_for_timeout(5000)
+                page.wait_for_timeout(4500)
                 body_txt = page.locator("body").inner_text()
                 if profile.channel_display_name not in body_txt:
                     return ""
-                if chat_name.strip():
-                    loc = page.get_by_text(chat_name.strip(), exact=True)
-                    if loc.count() > 0:
-                        loc.first.click(timeout=8000)
-                        page.wait_for_timeout(2500)
-                pane = page.locator("#content-secondary")
-                if pane.count() > 0 and pane.first.bounding_box():
-                    pane.first.screenshot(path=str(out_path))
-                else:
-                    page.screenshot(
-                        path=str(out_path),
-                        clip={"x": 380, "y": 0, "width": 1020, "height": 900},
-                    )
-                os.chmod(out_path, 0o600)
-                return str(out_path)
-            finally:
-                page.close()
+            if chat_name.strip():
+                loc = page.get_by_text(chat_name.strip(), exact=True)
+                if loc.count() > 0:
+                    loc.first.click(timeout=8000)
+                    page.wait_for_timeout(2500)
+            pane = page.locator("#content-secondary")
+            if pane.count() > 0 and pane.first.bounding_box():
+                pane.first.screenshot(path=str(out_path))
+            else:
+                page.screenshot(
+                    path=str(out_path),
+                    clip={"x": 380, "y": 0, "width": 1020, "height": 900},
+                )
+            os.chmod(out_path, 0o600)
+            return str(out_path)
     except Exception:  # noqa: BLE001
         return ""
     finally:

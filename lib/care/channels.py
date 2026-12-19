@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import os
 from pathlib import Path
 from typing import Mapping
 
@@ -32,6 +33,13 @@ class CareChannelProfile:
     skill_relpath: str
     brand_isolated: bool = False
     partner_config: Mapping[str, str] = field(default_factory=dict)
+    gear1_interval_s: int = 1800
+    standby_window_s: int = 900
+    standby_hard_cap_s: int = 3600
+
+    @property
+    def is_configured_for_oa(self) -> bool:
+        return bool((self.bot_id or "").strip())
 
     @property
     def oa_chat_url(self) -> str:
@@ -82,9 +90,26 @@ BLACK_LIQUIDITY_PROFILE = CareChannelProfile(
     },
 )
 
+MYPASAKON_PROFILE = CareChannelProfile(
+    account_slug="mypasakon",
+    bot_id=os.environ.get("LINE_MYPASAKON_BOT_ID", "").strip(),
+    channel_basic_id=os.environ.get("LINE_MYPASAKON_BASIC_ID", "@mypasakon").strip() or "@mypasakon",
+    channel_display_name=os.environ.get("LINE_MYPASAKON_DISPLAY_NAME", "MYPASAKON").strip() or "MYPASAKON",
+    channel_account_name="@mypasakon",
+    default_db_path=WORK_CARE_STATE_DIR / "care_mypasakon_runtime.db",
+    operating_start_hm=(0, 0),
+    operating_end_hm=(23, 59),
+    skill_relpath=".claude/skills/COO_Standard_LunarChatClosing/SKILL.md",
+    brand_isolated=True,
+    partner_config={
+        "xm_code": "QPHQ7",
+    },
+)
+
 CARE_CHANNELS: dict[str, CareChannelProfile] = {
     "mooniex": MOONIEX_PROFILE,
     "black_liquidity": BLACK_LIQUIDITY_PROFILE,
+    "mypasakon": MYPASAKON_PROFILE,
 }
 
 ACCOUNT_ALIASES: dict[str, str] = {
@@ -95,11 +120,15 @@ ACCOUNT_ALIASES: dict[str, str] = {
     "blackliquidity": "black_liquidity",
     "bl": "black_liquidity",
     "@484hmkqs": "black_liquidity",
+    "mypasakon": "mypasakon",
+    "@mypasakon": "mypasakon",
 }
 
 
 def get_channel_profile(account_slug: str = "mooniex") -> CareChannelProfile:
     key = ACCOUNT_ALIASES.get((account_slug or "mooniex").strip().lower())
     if not key or key not in CARE_CHANNELS:
-        raise ValueError(f"unknown care account_slug: {account_slug!r} (expected 'mooniex' or 'black_liquidity')")
+        raise ValueError(
+            f"unknown care account_slug: {account_slug!r} (expected 'mooniex', 'black_liquidity', or 'mypasakon')"
+        )
     return CARE_CHANNELS[key]
