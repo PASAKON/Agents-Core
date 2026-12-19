@@ -304,6 +304,10 @@ ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE = re.compile(
     r"หมายถึงโบรกเกอร์\s*Exness\s*ใช่ไหมครับ.*เลขกระเป๋า",
     re.IGNORECASE,
 )
+ADMIN_SHARED_VIDEO_CONFIRM_AND_BROKER_RE = re.compile(
+    r"ตามคลิปนี้ใช่ไหมครับ.*โบรกไหน",
+    re.IGNORECASE,
+)
 WALLET_CONFIRM_YES_RE = re.compile(
     r"(?:^ใช่|^ถูกต้อง|^แม่น|^ครับ(?:\s|$)|ใช่ครับ|ใช่ค่ะ|ใช่เลย|ถูกต้องครับ|เอาไปกรอก|ย้ายพาร?์?ทเนอ|สมัครพาร?์?ทเนอ)",
     re.IGNORECASE,
@@ -820,7 +824,14 @@ def validate_lunar_bubbles(bubbles: Sequence[str]) -> list[str]:
         if rx.search(joined):
             violations.append("broker_platform_confusion")
     q_count = count_questions(joined)
-    max_q = 2 if ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(joined) else 1
+    max_q = (
+        2
+        if (
+            ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(joined)
+            or ADMIN_SHARED_VIDEO_CONFIRM_AND_BROKER_RE.search(joined)
+        )
+        else 1
+    )
     if q_count > max_q:
         violations.append(f"too_many_questions:{q_count}")
     if re.search(r"\{\s*[a-zA-Z0-9_]+\s*\}", joined):
@@ -855,7 +866,14 @@ def validate_lunar_reply(text: str) -> list[str]:
         if rx.search(text):
             violations.append("broker_platform_confusion")
     q_count = count_questions(text)
-    max_q = 2 if ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(text) else 1
+    max_q = (
+        2
+        if (
+            ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(text)
+            or ADMIN_SHARED_VIDEO_CONFIRM_AND_BROKER_RE.search(text)
+        )
+        else 1
+    )
     if q_count > max_q:
         violations.append(f"too_many_questions:{q_count}")
     if re.search(r"\{\s*[a-zA-Z0-9_]+\s*\}", text):
@@ -954,11 +972,57 @@ def verify_mt5_via_partner_api(
     return len(accounts) > 0
 
 
+def _build_shared_video_decision(
+    shared_video_match: Mapping[str, Any],
+    *,
+    had_admin_turn: bool,
+) -> LunarDecision:
+    from lib.channel_video_catalog import (
+        SAFETY_BUFFER_VIDEO_REPLY,
+        build_shared_video_opening_reply,
+    )
+
+    matched = bool(shared_video_match.get("matched_our_video"))
+    brk_raw = str(shared_video_match.get("broker") or "").strip().lower()
+    brk = brk_raw if brk_raw in ("exness", "xm") else ""
+    cta_intent = str(shared_video_match.get("cta_intent") or "").strip()
+    cta_kw = str(shared_video_match.get("cta_keyword") or "").strip()
+    reply = str(shared_video_match.get("opening_reply") or "").strip()
+    if not reply:
+        reply = build_shared_video_opening_reply(
+            matched_our_video=matched,
+            broker=brk or "general",
+            cta_intent=cta_intent,
+            cta_keyword=cta_kw,
+            had_admin_turn=had_admin_turn,
+        )
+    if not matched:
+        reply = SAFETY_BUFFER_VIDEO_REPLY
+    stage = "shared_video_intent_opener" if matched else "shared_video_safety_buffer"
+    return LunarDecision(
+        action="reply",
+        stage=stage,
+        reply_text=reply,
+        bubbles=(reply,),
+        reason=str(shared_video_match.get("reason") or shared_video_match.get("tier") or stage),
+        broker=brk,
+        intent="rebate" if matched else "",
+        facts={
+            "shared_video_matched": matched,
+            "shared_video_id": str(shared_video_match.get("video_id") or ""),
+            "shared_video_tier": str(shared_video_match.get("tier") or ""),
+            "broker": brk or None,
+            "had_admin_turn": had_admin_turn,
+        },
+    )
+
+
 def plan_lunar_turn(
     messages: Sequence[Any],
     *,
     private_vars: Mapping[str, str] | None = None,
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
+    shared_video_match: Mapping[str, Any] | None = None,
 ) -> LunarDecision:
     """Plan the next MoonieX LuNar Agent action for a TikTok DM conversation."""
     norm = normalize_messages(messages)
@@ -973,8 +1037,12 @@ def plan_lunar_turn(
     peer_text = last_turn.text.strip()
     latest_has_image = any(m.has_image for m in last_turn.messages)
     latest_has_video = any(m.has_video for m in last_turn.messages)
+    had_admin_turn = any(t.direction == "out" for t in turns)
 
-    # Media-only turn with no typed text (e.g. shared idol clip or bare photo) -> never guess
+    if not peer_text and latest_has_video and shared_video_match is not None:
+        return _build_shared_video_decision(shared_video_match, had_admin_turn=had_admin_turn)
+
+    # Media-only turn with no typed text (e.g. shared idol clip without matcher or bare photo) -> never guess
     if not peer_text:
         reason = "image" if latest_has_image else ("video" if latest_has_video else "unsupported_media")
         return LunarDecision(action="needs_human", stage="media_only", reason=reason)
@@ -1890,6 +1958,7 @@ def plan_lunar_turn_or_agno(
     display_name: str = "",
     user_handle: str = "",
     vision_summary: str = "",
+    shared_video_match: Mapping[str, Any] | None = None,
     private_vars: Mapping[str, str] | None = None,
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     agno_url: str | None = None,
@@ -1912,10 +1981,12 @@ def plan_lunar_turn_or_agno(
     peer_text = last_turn.text.strip()
     latest_has_image = any(m.has_image for m in last_turn.messages)
     latest_has_video = any(m.has_video for m in last_turn.messages)
-    if not peer_text:
+    had_admin_turn = any(t.direction == "out" for t in turns)
+
+    if not peer_text and not (latest_has_video and shared_video_match is not None):
         reason = "image" if latest_has_image else ("video" if latest_has_video else "unsupported_media")
         return LunarDecision(action="needs_human", stage="media_only", reason=reason)
-    if FOREIGN_SCRIPT_RE.search(peer_text) and not re.search(r"[ก-๙a-zA-Z]", peer_text):
+    if peer_text and FOREIGN_SCRIPT_RE.search(peer_text) and not re.search(r"[ก-๙a-zA-Z]", peer_text):
         return LunarDecision(action="needs_human", stage="foreign_unmatched", reason="foreign_script")
 
     eff_url = (
@@ -1931,7 +2002,12 @@ def plan_lunar_turn_or_agno(
         )
     )
     if not eff_url and agno_transport is None:
-        return plan_lunar_turn(eff_messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
+        return plan_lunar_turn(
+            eff_messages,
+            private_vars=private_vars,
+            mt5_verifier=mt5_verifier,
+            shared_video_match=shared_video_match,
+        )
 
     facts = extract_conversation_facts(turns)
     earlier_user_questions = [
@@ -1960,24 +2036,33 @@ def plan_lunar_turn_or_agno(
         role_tag = "[USER]" if m.direction == "in" else "[ADMIN]"
         transcript_lines.append(f"{role_tag}: {b_txt}")
 
+    latest_user_prompt = peer_text
+    if not latest_user_prompt and shared_video_match is not None:
+        latest_user_prompt = (
+            "[USER_SHARED_VIDEO_CARD_WITHOUT_TYPED_TEXT]: "
+            + json.dumps(dict(shared_video_match), ensure_ascii=False)
+        )
+
     full_message_for_agno = (
         "[FULL_THREAD_TRANSCRIPT]\n"
         + "\n".join(transcript_lines)
-        + f"\n\n[LATEST_USER_MESSAGE_TO_ANSWER_NOW]\n{peer_text}"
+        + f"\n\n[LATEST_USER_MESSAGE_TO_ANSWER_NOW]\n{latest_user_prompt}"
     )[:5800]
 
     meta_payload: dict[str, Any] = {
         "conversation_history": "\n".join(transcript_lines),
         "extracted_facts": facts_summary,
-        "broker_hint": facts.broker or "",
-        "intent_hint": facts.intent or "",
+        "broker_hint": facts.broker or str((shared_video_match or {}).get("broker") or ""),
+        "intent_hint": facts.intent or ("rebate" if (shared_video_match or {}).get("matched_our_video") else ""),
         "mt5_id_hint": facts.mt5_id or "",
         "conv_id": customer_id,
         "platform_user_id": (f"@{user_handle.lstrip('@')}" if user_handle else customer_id),
-        "latest_inbound": peer_text[:280],
+        "latest_inbound": (peer_text or "[SHARED_VIDEO_CARD]")[:280],
     }
     if clean_vision:
         meta_payload["vision_summary"] = clean_vision
+    if shared_video_match is not None:
+        meta_payload["shared_video_match"] = dict(shared_video_match)
 
     payload: dict[str, Any] = {
         "channel": "bl_tiktok_dm",
@@ -1993,10 +2078,20 @@ def plan_lunar_turn_or_agno(
     try:
         resp = post_fn(target_endpoint, payload)
     except Exception:
-        return plan_lunar_turn(eff_messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
+        return plan_lunar_turn(
+            eff_messages,
+            private_vars=private_vars,
+            mt5_verifier=mt5_verifier,
+            shared_video_match=shared_video_match,
+        )
 
     if not isinstance(resp, dict) or not resp.get("ok"):
-        return plan_lunar_turn(eff_messages, private_vars=private_vars, mt5_verifier=mt5_verifier)
+        return plan_lunar_turn(
+            eff_messages,
+            private_vars=private_vars,
+            mt5_verifier=mt5_verifier,
+            shared_video_match=shared_video_match,
+        )
 
     raw_action = str(resp.get("action") or "escalate").lower()
     model_used = str(resp.get("model_used") or "gemini-3-flash-preview")
@@ -2047,6 +2142,24 @@ def plan_lunar_turn_or_agno(
             )
         bad_errs = validate_lunar_bubbles(bubbles) if bubbles else ["empty_bubbles"]
         reason = f"lunar_agno_policy_rejected({','.join(bad_errs)}):{reason}".strip(":")
+
+    # When customer shared a bare video card with 0 typed text, NEVER freeze as `needs_human='video'`
+    # or spam COO if Agno declined/escalated — fall back to the deterministic CEO 19:17 TH video reply!
+    if not peer_text and latest_has_video and shared_video_match is not None:
+        fallback_dec = _build_shared_video_decision(shared_video_match, had_admin_turn=had_admin_turn)
+        return LunarDecision(
+            action=fallback_dec.action,
+            stage=fallback_dec.stage,
+            reply_text=fallback_dec.reply_text,
+            reason=fallback_dec.reason,
+            broker=fallback_dec.broker,
+            intent=fallback_dec.intent,
+            facts=fallback_dec.facts,
+            bubbles=fallback_dec.bubbles,
+            tool_calls=tool_calls,
+            model_used=model_used,
+            crm_patch=crm_patch,
+        )
 
     return LunarDecision(
         action="needs_human",

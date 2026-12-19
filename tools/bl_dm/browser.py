@@ -332,6 +332,9 @@ class DmMessage:
     text: str = ""
     time: str = ""
     has_image: bool = False
+    shared_video_id: str = ""
+    shared_video_author: str = ""
+    shared_video_title: str = ""
 
     @property
     def side(self) -> str:
@@ -342,7 +345,7 @@ class DmMessage:
         return self.kind == "text" and bool(self.text.strip())
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "direction": self.direction,
             "side": self.side,
             "kind": self.kind,
@@ -350,6 +353,13 @@ class DmMessage:
             "time": self.time,
             "has_image": self.has_image,
         }
+        if self.shared_video_id:
+            out["shared_video_id"] = self.shared_video_id
+        if self.shared_video_author:
+            out["shared_video_author"] = self.shared_video_author
+        if self.shared_video_title:
+            out["shared_video_title"] = self.shared_video_title
+        return out
 
 
 @dataclass
@@ -2759,6 +2769,129 @@ class BlDmBrowser:
                 except Exception:
                     pass
 
+    def capture_latest_shared_video_cover(
+        self,
+        out_dir: str | Path,
+        *,
+        conv_id: str = "",
+        folder: str = "auto",
+    ) -> str:
+        """Capture the first-frame cover thumbnail (`0600`) of the latest peer shared-video card
+        (`[data-e2e='dm-new-shared-video']`) WITHOUT clicking or playing the video (Tier-2 Vision fallback)."""
+        self._ensure_page()
+        if self.page is None:
+            return ""
+
+        reopened_rung = ""
+        cid = str(conv_id or "").strip()
+        try:
+            if cid and not self._chat_rendered_for(cid):
+                st = self._open_conversation_by_id(cid, allow_unread=True, folder=folder)
+                reopened_rung = st.click_rung
+
+            root, _ready = self._chat_scope(wait=False)
+            chatbox = pick(root, "dm_chatbox")
+            scope = chatbox.first if chatbox.count() else root
+            eval_fn = getattr(scope, "evaluate", None) or getattr(self.page, "evaluate", None)
+
+            img_bytes: bytes | None = None
+            if callable(eval_fn):
+                try:
+                    b64_str = eval_fn(
+                        """async (firstArg, secondArg) => {
+                          const rootEl = (firstArg && typeof firstArg.querySelectorAll === 'function') ? firstArg : document;
+                          const cfg = (firstArg && typeof firstArg === 'object' && firstArg.selfHandle) ? firstArg : (secondArg || {});
+                          const selfH = String(cfg.selfHandle || 'black_liquidity').toLowerCase();
+                          const items = [...rootEl.querySelectorAll('[data-e2e="dm-new-message-item"], [data-e2e="dm-new-chat-item"]')];
+                          let targetImg = null;
+                          for (let i = items.length - 1; i >= 0; i--) {
+                            const it = items[i];
+                            const avLink = it.querySelector('[data-e2e="chat-avatar"] a[href*="/@"]');
+                            const href = avLink ? String(avLink.getAttribute('href') || '').toLowerCase() : '';
+                            if (href.includes('/@' + selfH)) continue;
+                            const card = it.querySelector('[data-e2e="dm-new-shared-video"], [class*="ShareVideo" i], a[href*="/video/"]');
+                            if (!card) continue;
+                            const imgs = [...card.querySelectorAll('img[src]')].filter(
+                              im => !/avatar/i.test(String(im.className || '') + ' ' + String(im.getAttribute('data-e2e') || ''))
+                            );
+                            if (imgs.length > 0) {
+                              targetImg = imgs[0];
+                              break;
+                            }
+                          }
+                          if (!targetImg || !targetImg.src) return '';
+                          try {
+                            const res = await fetch(targetImg.src);
+                            if (!res.ok) return '';
+                            const buf = await res.arrayBuffer();
+                            const bytes = new Uint8Array(buf);
+                            if (!bytes.length || bytes.length > 4 * 1024 * 1024) return '';
+                            let bin = '';
+                            const chunk = 0x8000;
+                            for (let j = 0; j < bytes.length; j += chunk) {
+                              bin += String.fromCharCode.apply(null, bytes.subarray(j, j + chunk));
+                            }
+                            return btoa(bin);
+                          } catch (_) {
+                            return '';
+                          }
+                        }""",
+                        {"selfHandle": self.self_handle},
+                    )
+                    if isinstance(b64_str, str) and b64_str:
+                        img_bytes = base64.b64decode(b64_str)
+                except Exception:
+                    img_bytes = None
+
+            if not img_bytes:
+                try:
+                    cards_loc = scope.locator("[data-e2e='dm-new-shared-video'], [class*='ShareVideo' i]")
+                    cnt = cards_loc.count()
+                    if cnt > 0:
+                        card = cards_loc.nth(cnt - 1)
+                        if callable(getattr(card, "screenshot", None)):
+                            shot_b = card.screenshot(type="png")
+                            if isinstance(shot_b, (bytes, bytearray)) and shot_b:
+                                img_bytes = bytes(shot_b)
+                except Exception:
+                    img_bytes = None
+
+            if not img_bytes:
+                return ""
+
+            target_dir = Path(out_dir).expanduser().resolve()
+            target_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(target_dir, 0o700)
+            except OSError:
+                pass
+            ext = ".png"
+            if img_bytes[:4] == b"RIFF" and img_bytes[8:12] == b"WEBP":
+                ext = ".webp"
+            elif img_bytes[:3] == b"\xff\xd8\xff":
+                ext = ".jpg"
+            fpath = target_dir / f"dm_shared_video_cover{ext}"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(fpath), flags, 0o600)
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                os.write(fd, img_bytes)
+            finally:
+                os.close(fd)
+            return str(fpath)
+        finally:
+            if reopened_rung:
+                try:
+                    back_root, _ = self._chat_scope(wait=False)
+                    self._go_back_to_inbox(back_root)
+                except NeverClick:
+                    raise
+                except Exception:
+                    pass
+
     def share_video_to_dm(self, video_url: str, handle: str) -> dict[str, Any]:
         """Attempt native TikTok video-card Share -> Send to friends (`@handle`).
 
@@ -3384,6 +3517,121 @@ def _extract_peer_handle(scope: Any, fallback_scope: Any, *, self_handle: str = 
     return ""
 
 
+def _extract_shared_video_meta(row: Any) -> tuple[str, str, str]:
+    """Extract `(video_id, author_handle, card_title)` from a shared-video DM bubble WITHOUT clicking/playing it.
+
+    Supports both offline test locators (`data-video-id` / `a[href*='/video/']`) and live TikTok Web DM
+    `[data-e2e='dm-new-shared-video']` DOM + React Fiber props (`itemId` / `video.id` / `author.uniqueId` / `desc`).
+    """
+    vid = _fast_attr(row, "data-video-id") or _fast_attr(row, "data-item-id")
+    author = _fast_attr(row, "data-video-author").lstrip("@").strip()
+    title = _fast_attr(row, "data-video-title").strip()
+
+    try:
+        vlinks = row.locator("a[href*='/video/']")
+        if vlinks.count() > 0:
+            href = _fast_attr(vlinks.first, "href")
+            m = re.search(r"(?:@([A-Za-z0-9._]+)/)?video/(\d{15,22})", href)
+            if m:
+                if m.group(1) and not author:
+                    author = m.group(1)
+                if m.group(2) and not vid:
+                    vid = m.group(2)
+    except Exception:
+        pass
+
+    eval_fn = getattr(row, "evaluate", None)
+    if callable(eval_fn):
+        try:
+            meta = eval_fn(
+                """(el) => {
+                  const res = {video_id: '', author: '', title: ''};
+                  const card = el.querySelector('[data-e2e="dm-new-shared-video"], [class*="ShareVideo" i]') || el;
+                  // 1. Anchor hrefs inside card (excluding chat sender avatar)
+                  for (const a of card.querySelectorAll('a[href]')) {
+                    if (a.closest('[data-e2e="chat-avatar"]')) continue;
+                    const h = String(a.getAttribute('href') || a.href || '');
+                    const mv = h.match(/@([A-Za-z0-9._]+)\\/video\\/(\\d{15,22})/);
+                    if (mv) {
+                      res.author = res.author || mv[1];
+                      res.video_id = res.video_id || mv[2];
+                    } else {
+                      const mv2 = h.match(/\\/video\\/(\\d{15,22})/);
+                      if (mv2) res.video_id = res.video_id || mv2[1];
+                      const ma = h.match(/\\/@([A-Za-z0-9._]{2,30})/);
+                      if (ma) res.author = res.author || ma[1];
+                    }
+                  }
+                  // 2. React fiber / props inspection on card & ancestors (read-only in-memory props)
+                  const seen = new Set();
+                  const scanObj = (obj, depth) => {
+                    if (!obj || typeof obj !== 'object' || depth > 5 || seen.has(obj)) return;
+                    seen.add(obj);
+                    if (obj instanceof Node || obj instanceof Window) return;
+                    for (const k of Object.keys(obj)) {
+                      if (k.startsWith('_') || k === 'children' || k === 'return' || k === 'sibling' || k === 'stateNode') continue;
+                      let v;
+                      try { v = obj[k]; } catch (_) { continue; }
+                      const kl = k.toLowerCase();
+                      if ((typeof v === 'string' || typeof v === 'number') && /^(itemid|item_id|videoid|video_id|aweme_id|awemeid)$/.test(kl)) {
+                        const sv = String(v);
+                        if (/^\\d{15,22}$/.test(sv) && !res.video_id) res.video_id = sv;
+                      } else if (typeof v === 'string' && /^(uniqueid|unique_id|authoruniqueid|author_handle|creator_handle)$/.test(kl)) {
+                        if (/^[A-Za-z0-9._]{2,30}$/.test(v) && !res.author) res.author = v;
+                      } else if (typeof v === 'string' && /^(desc|title|sharedesc|share_title|videodesc)$/.test(kl)) {
+                        if (v.trim().length >= 4 && !res.title) res.title = v.trim().slice(0, 280);
+                      } else if (typeof v === 'string' && v.includes('/video/')) {
+                        const mv = v.match(/(?:@([A-Za-z0-9._]+)\\/)?video\\/(\\d{15,22})/);
+                        if (mv) {
+                          if (mv[1] && !res.author) res.author = mv[1];
+                          if (mv[2] && !res.video_id) res.video_id = mv[2];
+                        }
+                      } else if (v && typeof v === 'object' && depth < 5) {
+                        scanObj(v, depth + 1);
+                      }
+                    }
+                  };
+                  const targets = [card, ...[...card.querySelectorAll('*')].slice(0, 12)];
+                  for (const node of targets) {
+                    for (const key of Object.keys(node)) {
+                      if (key.startsWith('__reactProps$') || key.startsWith('__reactFiber$')) {
+                        let fib = node[key];
+                        if (key.startsWith('__reactProps$')) {
+                          scanObj(fib, 0);
+                        } else {
+                          for (let step = 0; fib && step < 7; step++) {
+                            if (fib.memoizedProps) scanObj(fib.memoizedProps, 0);
+                            fib = fib.return;
+                          }
+                        }
+                      }
+                    }
+                    if (res.video_id && res.author) break;
+                  }
+                  // 3. Visible card text (@handle / creator name / caption)
+                  const cardTxt = String(card.innerText || '').replace(/\\s+/g, ' ').trim();
+                  if (!res.author && cardTxt) {
+                    const mh = cardTxt.match(/@([A-Za-z0-9._]{2,30})/);
+                    if (mh) res.author = mh[1];
+                    else if (/black\\s*liquidity/i.test(cardTxt)) res.author = 'black_liquidity';
+                    else if (/mypasakon/i.test(cardTxt)) res.author = 'mypasakon';
+                  }
+                  if (!res.title && cardTxt) {
+                    res.title = cardTxt.slice(0, 260);
+                  }
+                  return res;
+                }"""
+            )
+            if isinstance(meta, dict):
+                vid = vid or str(meta.get("video_id") or "").strip()
+                author = author or str(meta.get("author") or "").strip().lstrip("@")
+                title = title or str(meta.get("title") or "").strip()
+        except Exception:
+            pass
+
+    return vid, author.lower(), title
+
+
 def _read_bubbles(scope: Any, *, self_handle: str = "black_liquidity") -> tuple[list[DmMessage], str]:
     """Read every message bubble in `scope` as DOM text. Returns (messages, error_detail)."""
     try:
@@ -3401,6 +3649,9 @@ def _read_bubbles(scope: Any, *, self_handle: str = "black_liquidity") -> tuple[
         ts = _bubble_time(row)
         media = _media_kind(row)
         text = _bubble_text(row, ts, media=media)
+        v_id, v_author, v_title = ("", "", "")
+        if media == "video":
+            v_id, v_author, v_title = _extract_shared_video_meta(row)
         messages.append(
             DmMessage(
                 direction=direction,
@@ -3408,6 +3659,9 @@ def _read_bubbles(scope: Any, *, self_handle: str = "black_liquidity") -> tuple[
                 text=text,
                 time=ts,
                 has_image=(media == "image"),
+                shared_video_id=v_id,
+                shared_video_author=v_author,
+                shared_video_title=v_title,
             )
         )
     return messages, ""
