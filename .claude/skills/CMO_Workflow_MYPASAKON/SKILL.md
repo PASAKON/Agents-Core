@@ -10,6 +10,7 @@ improved_by:
   - {role: project_head, date: "2026-11-26", note: "Added mandatory Step 8 (omni12_restyle: Google Flow Omni 1.2 Flash 1080p winter knit sweater + sharp studio upgrade + sync-omni FFT lock) and centered 304x304 Circular PiP per Q-20261126-1038-beb0"}
   - {role: project_head, date: "2026-12-14", note: "Added mandatory Step 13 Edit Kit/ archive + 3-host immediate disk cleanup upon TikTok Draft / client review delivery via tools/episode_kit.py (CEO Q-20261213-1754-0163)"}
   - {role: cmo, date: "2026-12-19", note: "Added Dual-Voice Track routing (CEO Q-20261218-2126-f1e1): Track 1 Real CEO Voice mandatory for client/sponsored episodes; Track 2 ElevenLabs eleven_v4_turbo (0.5x) Instant Voice Clone ('Golf Pasakon - MYPASAKON (Rawcut 48kHz)' via Agents-Core/prod ELEVENLABS_API_KEY_RW) approved for general/scheduled organic episodes per CEO direction, plus 4-hashtag TikTok cap"}
+  - {role: cmo, date: "2026-12-19", note: "Wired Spoken PASAKON Voice DNA (16-clip scribe_v2 corpus) + canonical eleven_v4_turbo voice_settings (stability=0.40, similarity_boost=0.85, speed=1.02, <=650 chars/chunk) + mandatory tools/mypasakon_voice_master.py 6-band Studio Mic EQ & Dynamic Volume Envelope mastering (<=1.0 dB error) into Steps 3-4"}
 aka: [mypasakon-workflow]
 ---
 
@@ -60,14 +61,14 @@ Gate: approved script version recorded in `STATUS.md`.
 ### Step 3 · Voice source: Raw CEO upload (Track 1) or ElevenLabs `eleven_v4_turbo` synthesis (Track 2) [node: raw_voice]
 Do:
 - **Track 1 (Client/Sponsored — or Organic when CEO records real voice):** the CEO drops raw voice (`.mp4`/`.mov` + optional pickup `.m4a` + screen recording `.mov`) into the episode's `Audio/` folder on Drive. Download into local scratch (`ilag_sync.py download`).
-- **Track 2 (Organic/General when designated for AI Voice, `Q-20261218-2126-f1e1`):** synthesize the approved spoken `PASAKON Voice` script in natural paragraph chunks using ElevenLabs **`eleven_v4_turbo`** (`0.5x` credit rate) on cloned voice **`"Golf Pasakon - MYPASAKON (Rawcut 48kHz)"`** (resolved via `GET /v1/voices`) under `tools/infisical_setup.py run Agents-Core prod --as contabo` (`ELEVENLABS_API_KEY_RW`).
+- **Track 2 (Organic/General when designated for AI Voice, `Q-20261218-2126-f1e1`):** synthesize the approved **Spoken `PASAKON Voice`** script (`CMO_Standard_MYPASAKON_Draft`, encoding `160ms`/`300ms`/`400ms` breath pauses with single space, `, `, and `... `) in `<= 650` spoken-character (`<= 42s`) dramatic chunks using ElevenLabs **`eleven_v4_turbo`** (`0.5x` credit rate) on cloned voice **`"Golf Pasakon - MYPASAKON (Rawcut 48kHz)"`** (`voice_id: JsGBqUZeHzHwzdyan0af`, `voice_settings: {"stability": 0.40, "similarity_boost": 0.85, "speed": 1.02}` — query via `.venv/bin/python tools/mypasakon_voice_master.py voice-settings`) under `tools/infisical_setup.py run Agents-Core prod --as contabo` (`ELEVENLABS_API_KEY_RW`).
 Gate: raw voice file or synthesized AI narration chunks verified locally via `ffprobe`.
 
 ### Step 4 · Narration edit and master [node: audio_trim]
 Do:
 - **Track 1 (Real Voice):** follow [CMO_Procedure_MYPASAKON_AudioTrim](../CMO_Procedure_MYPASAKON_AudioTrim/SKILL.md) to match the raw take, select complete phrases, tighten the finished speech edit, re-transcribe, and master to `-14 LUFS`.
-- **Track 2 (AI Voice):** tighten inter-paragraph pauses (`0.08–0.18s` natural breaths, zero `>0.4s` dead air), normalize to `-14 LUFS`, verify Thai + English trading term pronunciation by ear (`read_file` on the rendered `.mp3`), and extract word/phrase timestamps (`whisper-segments.json` / `cues-approved.json`).
-Gate: versioned clean narration, EDL/cues, transcript and audio QC report ready for Gate 1.
+- **Track 2 (AI Voice):** run `.venv/bin/python tools/mypasakon_voice_master.py master --chunks <chunk_01.mp3 ...> --pauses-ms "300,400,..." --output <MYPASAKON_EP_Mastered.mp3> --json-report <voice_master_report.json>` to shape Golf's Dynamic Volume Envelope (`+0.45 dB` hook surge, `+1.55..+2.09 dB` post-pause emphasis attack, `-2.34 dB` natural phrase-tail decay, calibrated `160ms`/`300ms`/`400ms` breaths) + Closed-Loop 6-Band Golf Studio Mic Parametric Match EQ + `-14 LUFS` EBU R128 loudness. Verify `mean_abs_tonal_error_db <= 1.0` via `.venv/bin/python tools/mypasakon_voice_master.py verify-eq <MYPASAKON_EP_Mastered.mp3> --before <raw.mp3>`, verify Thai + English trading term pronunciation by ear (`read_file` on the mastered `.mp3`), and extract word/phrase timestamps (`scribe_v2` / `cues-approved.json`).
+Gate: versioned clean narration (`mean_abs_tonal_error_db <= 1.0 dB` on Track 2), EDL/cues, transcript and audio QC report ready for Gate 1.
 
 ### Step 5 · Gate 1 audio approval [node: gate1_audio]
 Do: send `MYPASAKON_<EP>_Trimmed_Clean.mp3` to `/run` as a single-media Question Card (`tools/ask_run.py ask --project "MYPASAKON" --lane "cmo" --media <trimmed.mp3> --caption "..."`, single media item without `--pick` so `/run` renders `ใช้ได้ / แก้ / ไม่เอา`). Print Card ID + URL and stop turn.

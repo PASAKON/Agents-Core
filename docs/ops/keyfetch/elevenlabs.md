@@ -24,6 +24,7 @@ opens a "No Permissions Selected" confirmation sub-dialog instead of minting). S
 click its toggle button with real CDP mouse events (`Input.dispatchMouseEvent`), then verify `data-state="active"`:
 
 - `Text to Speech` → **Access** (`POST /v1/text-to-speech/{voice_id}`)
+- `Speech to Text` → **Access** (`POST /v1/speech-to-text`, `scribe_v2` word-level Thai STT)
 - `Voices` → **Write** (`GET /v1/voices`, `POST /v1/voices/add` Instant Voice Clone)
 - `Models` → **Access** (`GET /v1/models`)
 - `User` → **Access** (`GET /v1/user/subscription`)
