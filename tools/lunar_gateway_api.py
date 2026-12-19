@@ -34,7 +34,9 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Mapping
-from urllib.parse import parse_qs, urlparse
+import urllib.error
+from urllib.parse import parse_qs, urlencode, urlparse
+import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -43,6 +45,7 @@ if str(ROOT) not in sys.path:
 from lib.care.browser_sender import PinnedMultiTabLineOaSession  # noqa: E402
 from lib.care.channels import CARE_CHANNELS, CareChannelProfile, get_channel_profile  # noqa: E402
 from lib.care.outbox import make_idempotency_key  # noqa: E402
+from lib.crm.central_crm import CentralCrmStore  # noqa: E402
 from tools import care_inbox, care_outbox, care_runner  # noqa: E402
 from tools.bl_dm.ledger import DMLedger  # noqa: E402
 from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
@@ -257,10 +260,104 @@ const acct = process.argv[1];
     )
 
 
-def _default_xm_lookup(account_id: str) -> dict[str, Any]:
-    """Read-only XM Partner trader lookup on `winbox:9286` (`#/reports/trader-list/real`).
+def sanitize_xm_api_lookup(account_id: str, raw_accounts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Strip 100% of commission, IB reward, `%`, and other traders' rows from XM Partner API responses."""
+    acct_norm = str(account_id).strip()
+    matches = [
+        r
+        for r in (raw_accounts or [])
+        if isinstance(r, dict)
+        and str(r.get("traderId") or r.get("loginId") or r.get("account_id") or "").strip() == acct_norm
+    ]
+    if not matches:
+        return {
+            "ok": True,
+            "broker": "xm",
+            "found": False,
+            "account_id": acct_norm,
+            "account_type": "",
+            "campaign": "",
+            "rebate_plan": "",
+            "valid_status": "",
+            "source": "xm_partner_api_tier1",
+        }
+    row = matches[0]
+    raw_atype = row.get("account_type") if row.get("account_type") is not None else row.get("accountType")
+    if isinstance(raw_atype, dict):
+        raw_atype = ""
+    raw_camp = row.get("campaign") if row.get("campaign") is not None else row.get("campaignName")
+    if isinstance(raw_camp, dict):
+        raw_camp = ""
+    raw_valid = row.get("valid") if row.get("valid") is not None else row.get("status")
+    return {
+        "ok": True,
+        "broker": "xm",
+        "found": True,
+        "account_id": acct_norm,
+        "account_type": str(raw_atype or ""),
+        "campaign": str(raw_camp or ""),
+        "rebate_plan": "",
+        "valid_status": str(raw_valid if raw_valid is not None else ""),
+        "source": "xm_partner_api_tier1",
+    }
 
-    Never navigates to `/payouts/` or `/move-traders/` and never returns IB commission or `%`.
+
+def _xm_lookup_tier1_api(
+    account_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout_s: float = 8.0,
+) -> dict[str, Any] | None:
+    """Tier-1 (<1s, 24/7, Read-Only) XM Partner lookup via ClaudeFlow localhost Partner API or direct XM API."""
+    eff_env = os.environ if env is None else env
+    sompong_key = (
+        eff_env.get("SOMPONG_INTERNAL_KEY")
+        or eff_env.get("SOMPONG_INTERNAL_BEARER")
+        or ""
+    ).strip()
+    partner_base = (eff_env.get("LUNAR_PARTNER_API_URL") or "http://127.0.0.1:3011").strip().rstrip("/")
+    if sompong_key:
+        qs = urlencode({"broker": "xm", "account": account_id})
+        req = urllib.request.Request(
+            f"{partner_base}/internal/sompong/partner/lookup?{qs}",
+            headers={"Authorization": f"Bearer {sompong_key}", "Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if resp.status == 200:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(payload, dict) and isinstance(payload.get("accounts"), list):
+                        return sanitize_xm_api_lookup(account_id, payload["accounts"])
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            pass
+
+    xm_token = (eff_env.get("XM_API_TOKEN") or "").strip()
+    if xm_token:
+        now_no_z = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        qs_xm = urlencode({"startTime": "2019-01-01T00:00:00", "endTime": now_no_z})
+        req_xm = urllib.request.Request(
+            f"https://mypartners.xm.com/api/trader-statistics/trader-list/auto-rebate?{qs_xm}",
+            headers={"Authorization": f"Bearer {xm_token}", "Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req_xm, timeout=max(timeout_s, 15.0)) as resp:
+                if resp.status == 200:
+                    raw = json.loads(resp.read().decode("utf-8"))
+                    rows = raw if isinstance(raw, list) else (raw.get("data") if isinstance(raw, dict) else None)
+                    if isinstance(rows, list):
+                        return sanitize_xm_api_lookup(account_id, rows)
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+            pass
+    return None
+
+
+def _xm_lookup_tier2_winbox_cdp(account_id: str) -> dict[str, Any]:
+    """Tier-2 Deep Read-Only XM Partner lookup on `winbox:9286` (`#/reports/trader-list/real`).
+
+    Preserved for deep inspection (`rebate_plan` such as MNVIP30/Event/Default 0%, `campaign`, `valid_status`)
+    and as fallback when Tier-1 API is unconfigured. Never navigates to `/payouts/` or `/move-traders/`.
     """
     node_cdp = f"""
 (async () => {{
@@ -341,7 +438,24 @@ def _default_xm_lookup(account_id: str) -> dict[str, Any]:
         "campaign": str(parsed.get("campaign") or ""),
         "rebate_plan": str(parsed.get("rebate_plan") or ""),
         "valid_status": str(parsed.get("valid_status") or ""),
+        "source": "winbox_cdp_tier2",
     }
+
+
+def _default_xm_lookup(account_id: str, *, deep: bool = False) -> dict[str, Any]:
+    """2-Tier Read-Only XM Partner verification (CEO Ruling 2026-12-19):
+    - Tier 1 (Fast Path <1s, 24/7): XM Partner API (`SOMPONG_PARTNER_API` / `XM_API_TOKEN`).
+    - Tier 2 (Deep Fallback): `winbox:9286` CDP Read-Only when `deep=True` (`rebate_plan` needed) or Tier 1 unavailable.
+    """
+    tier1 = _xm_lookup_tier1_api(account_id)
+    if tier1 is not None and not deep:
+        return tier1
+    tier2 = _xm_lookup_tier2_winbox_cdp(account_id)
+    if tier2.get("ok"):
+        return tier2
+    if tier1 is not None:
+        return tier1
+    return tier2
 
 
 def _default_check_winbox_dota2() -> bool:
@@ -409,7 +523,7 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "--engine",
             "lunar",
             "--limit",
-            "5",
+            "20",
             "--gear2-seconds",
             "900",
             "--settle-seconds",
@@ -433,7 +547,7 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "tools.bl_dm",
             "followup",
             "--limit",
-            "10",
+            "3",
             "--lock-wait",
             "15",
             "--state-dir",
@@ -498,17 +612,27 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
     else:
         return {"ok": False, "error": f"unsupported_target:{target}"}
 
-    proc_timeout = 90 if target == "bl_tiktok_dm_followup" else 540
-    with _CONTABO_9282_SINGLE_WRITER_LOCK:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=proc_timeout,
-            check=False,
-        )
+    proc_timeout = 240 if target == "bl_tiktok_dm_followup" else 540
+    try:
+        with _CONTABO_9282_SINGLE_WRITER_LOCK:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=proc_timeout,
+                check=False,
+            )
+    except subprocess.TimeoutExpired as exc:
+        out_part = (exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")).strip()
+        return {
+            "ok": False,
+            "target": target,
+            "exit_code": 124,
+            "error": f"subprocess_timeout_{proc_timeout}s",
+            "result": out_part[-600:],
+        }
     out_txt = (proc.stdout or "").strip()
     err_txt = (proc.stderr or "").strip()
     parsed: Any = None
@@ -551,7 +675,10 @@ class LunarGatewayService:
         oa_session_factory: Callable[[], PinnedMultiTabLineOaSession] | None = None,
         fetch_ready_fn: Callable[..., dict[str, Any]] = care_inbox.fetch_auto_queue_local,
         care_batch_fn: Callable[..., dict[str, Any]] = care_runner.run_hourly_batch,
+        care_followup_fn: Callable[..., dict[str, Any]] = care_runner.run_line_oa_followup_batch,
+        goal_watchdog_fn: Callable[..., dict[str, Any]] | None = None,
         bl_dm_state_dir: Path = BL_DM_STATE_DIR_CONTABO,
+        crm_store: CentralCrmStore | None = None,
     ) -> None:
         if not api_key or len(api_key.strip()) < 16:
             raise ValueError("api_key must be at least 16 characters")
@@ -569,7 +696,13 @@ class LunarGatewayService:
         self.oa_session_factory = oa_session_factory or (lambda: PinnedMultiTabLineOaSession())
         self.fetch_ready_fn = fetch_ready_fn
         self.care_batch_fn = care_batch_fn
+        self.care_followup_fn = care_followup_fn
+        self.goal_watchdog_fn = goal_watchdog_fn
         self.bl_dm_state_dir = bl_dm_state_dir
+        self.crm_store = crm_store or CentralCrmStore(
+            sqlite_path=(proposals_db.parent / "central_crm.sqlite3") if not (os.environ.get("ORG_DB_URL") or "").strip() else None,
+            skills_root=self.skills_root,
+        )
 
     def _check_auth(self, headers: Mapping[str, str]) -> bool:
         lowered = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -587,8 +720,8 @@ class LunarGatewayService:
     def _dispatch_unified_line_oa(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         """Single-Writer Batch-by-Channel Pinned Multi-Tab LINE OA Dispatcher (`winbox:9285`)."""
         mode = str(payload.get("mode") or "gear1_batch").strip().lower()
-        if mode not in ("gear2_standby", "gear1_batch"):
-            return 422, {"ok": False, "error": "mode must be gear2_standby or gear1_batch", "code": "invalid_mode"}
+        if mode not in ("gear2_standby", "gear1_batch", "followup"):
+            return 422, {"ok": False, "error": "mode must be gear2_standby, gear1_batch, or followup", "code": "invalid_mode"}
         live_send = bool(payload.get("live_send", True))
         warmup_tabs = bool(payload.get("warmup_pinned_tabs", False))
         respect_dota2 = bool(payload.get("respect_dota2", False))
@@ -616,6 +749,26 @@ class LunarGatewayService:
         with _WINBOX_9285_SINGLE_WRITER_LOCK:
             t0 = time.monotonic()
             now_utc = datetime.now(timezone.utc)
+            if mode == "followup":
+                fu_results: dict[str, Any] = {}
+                for prof in profiles:
+                    slug = prof.account_slug
+                    fu_results[slug] = self.care_followup_fn(
+                        db_path=self._care_db_for(slug),
+                        account_slug=slug,
+                        live_send=live_send,
+                        coo_box=self.coo_box,
+                        hold_mooniex_rebate_cases=hold_mooniex_rebate,
+                    )
+                all_fu_ok = all(bool(r.get("ok", True)) for r in fu_results.values())
+                return (200 if all_fu_ok else 502), {
+                    "ok": all_fu_ok,
+                    "mode": "followup",
+                    "status": "dispatched_followup",
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "hold_mooniex_rebate_cases": hold_mooniex_rebate,
+                    "channels": fu_results,
+                }
             precheck: dict[str, dict[str, Any]] = {}
             for prof in profiles:
                 db_p = self._care_db_for(prof.account_slug)
@@ -854,7 +1007,11 @@ class LunarGatewayService:
             acct = str(payload.get("client_account") or "").strip()
             if not _ACCOUNT_ID_RE.match(acct):
                 return 422, {"ok": False, "error": "client_account must be 5-14 digits", "code": "invalid_account_id"}
-            res = self.xm_lookup_fn(acct)
+            deep_flag = bool(payload.get("deep", False))
+            try:
+                res = self.xm_lookup_fn(acct, deep=deep_flag)  # type: ignore[call-arg]
+            except TypeError:
+                res = self.xm_lookup_fn(acct)
             return (200 if res.get("ok") else 502), res
 
         # 3. Settled Customer History & Queue Poll Endpoint
@@ -1095,6 +1252,47 @@ class LunarGatewayService:
             if not updated:
                 return 404, {"ok": False, "error": "proposal_not_found", "code": "not_found"}
             return 200, {"ok": True, "proposal_id": prop_id, "status": new_status}
+
+        # 7. MoonieX Central CRM v1 Endpoints (`POST /internal/crm/upsert-turn` & `GET /internal/crm/summary`)
+        if m == "POST" and path == "/internal/crm/upsert-turn":
+            puid = str(payload.get("platform_user_id") or "").strip()
+            if not puid:
+                return 422, {"ok": False, "error": "platform_user_id required", "code": "missing_platform_user_id"}
+            try:
+                crm_res = self.crm_store.upsert_turn(payload)
+            except ValueError as exc:
+                return 422, {"ok": False, "error": str(exc), "code": "invalid_crm_payload"}
+            except Exception as exc:
+                return 502, {"ok": False, "error": f"crm_upsert_failed:{type(exc).__name__}", "code": "crm_db_error"}
+            return 200, crm_res
+
+        if m == "GET" and path in ("/internal/crm/summary", "/internal/crm/report"):
+            c_slug = (query.get("channel_slug") or [""])[0].strip()
+            plat = (query.get("platform") or [""])[0].strip()
+            try:
+                sum_res = self.crm_store.summary(channel_slug=c_slug, platform=plat)
+            except Exception as exc:
+                return 502, {"ok": False, "error": f"crm_summary_failed:{type(exc).__name__}", "code": "crm_db_error"}
+            return 200, sum_res
+
+        if m == "POST" and path == "/internal/lunar/watchdog/run":
+            from tools.lunar_goal_watchdog import run_goal_watchdog
+
+            live_send = bool(payload.get("live_send", True))
+            limit = max(1, min(100, int(payload.get("limit") or 25)))
+            hold_rebate = bool(payload.get("hold_mooniex_rebate_cases", _hold_mooniex_rebate_env_default()))
+            wf_fn = self.goal_watchdog_fn or run_goal_watchdog
+            try:
+                wd_res = wf_fn(
+                    self.crm_store,
+                    limit=limit,
+                    live_send=live_send,
+                    hold_mooniex_rebate_cases=hold_rebate,
+                    notify_coo_fn=self.notify_coo_fn,
+                )
+            except Exception as exc:
+                return 502, {"ok": False, "error": f"watchdog_failed:{type(exc).__name__}", "code": "watchdog_error"}
+            return (200 if wd_res.get("ok", True) else 502), wd_res
 
         return 404, {"ok": False, "error": f"route_not_found:{m}:{path}", "code": "not_found"}
 

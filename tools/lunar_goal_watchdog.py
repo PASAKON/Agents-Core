@@ -1,0 +1,955 @@
+#!/usr/bin/env python3
+"""LuNar Proactive Care & Goal Engine Watchdog (`lunar_goal_watchdog.py`).
+
+Implements CEO-approved `lunar_proactive_goal_engine_spec.md`:
+  - True Goal (`TRUE DONE`): `rebate_cycle_complete` (customer traded -> IB commission active ->
+    client rebate active/paid), verified 100% via Read-Only Broker APIs with 0 LLM tokens.
+  - Silent Broker API Lane (`0 LLM tokens`, `100% Read-Only`):
+      * `silent_api_trade_check` (D+1..D+14): detects `lots > 0` -> `first_trade_detected` and schedules
+        D+1 11:00 TH `silent_api_rebate_check`; sends at most 1 gentle reassurance nudge at >=72h if 0 lots.
+      * `silent_api_rebate_check` (D+1 11:00 TH): confirms partner commission + client rebate ->
+        `rebate_cycle_complete` + 1 congratulation message; if traded (`lots > 0`) and `rebate == 0` ->
+        sets `blocker_code = 'traded_but_no_rebate'` and Auto-Alerts COO immediately (0 write actions!).
+  - Proactive Care Lane (`ALL_Rules_HumanVoice` + `COO_Standard_LunarChatClosing`):
+      * `exness_72h_checkin` (+72h Exness partner-change approval email check-in).
+      * Problem-aware `blocker_resolution` / `mt5_id` follow-ups (max 2, anti-duplicate across ledgers).
+      * Cross-platform fallback: if TikTok DM 48h window is closed, automatically delivers via linked
+        `line_oa` identity in `crm_identities` when available.
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any, Callable, Mapping
+from urllib.parse import urlencode
+import urllib.error
+import urllib.request
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from lib.care.channels import get_channel_profile  # noqa: E402
+from lib.care.outbox import make_idempotency_key  # noqa: E402
+from lib.crm.central_crm import (  # noqa: E402
+    CentralCrmStore,
+    _add_hours_iso,
+    _next_d1_11th_iso,
+    _parse_iso_utc,
+    _utc_now_iso,
+)
+from tools import care_outbox, care_runner  # noqa: E402
+from tools.bl_dm.ledger import DMLedger  # noqa: E402
+from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
+
+CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
+CARE_WORK_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/MoonieXCare")
+BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
+DEFAULT_COO_AGY_BOX = "mac:project_head-164a50c1"
+
+
+def _safe_pos_float(val: Any) -> float:
+    if val is None or isinstance(val, bool):
+        return 0.0
+    try:
+        s = str(val).replace(",", "").replace("$", "").strip()
+        return max(0.0, float(s)) if s else 0.0
+    except ValueError:
+        return 0.0
+
+
+def sanitize_exness_trade_rebate_signal(
+    account_id: str,
+    raw_accounts: list[dict[str, Any]],
+    raw_autorebate_clients: list[dict[str, Any]] | None = None,
+    raw_history: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Derive boolean trade/commission/rebate signals from Exness Partner API without exposing raw amounts or `%`."""
+    acct = str(account_id or "").strip()
+    acc_rows = [a for a in (raw_accounts or []) if isinstance(a, dict) and str(a.get("client_account") or "").strip() == acct]
+    ar_rows = [c for c in (raw_autorebate_clients or []) if isinstance(c, dict) and str(c.get("client_account") or "").strip() == acct]
+    hist_rows = [h for h in (raw_history or []) if isinstance(h, dict) and str(h.get("client_account") or "").strip() == acct]
+
+    if not acc_rows and not ar_rows and not hist_rows:
+        return {
+            "ok": True,
+            "broker": "exness",
+            "found": False,
+            "account_id": acct,
+            "has_traded": False,
+            "partner_commission_active": False,
+            "client_rebate_active": False,
+            "rebate_plan": "",
+        }
+
+    lots_sum = 0.0
+    reward_sum = 0.0
+    for r in acc_rows:
+        lots_sum += max(
+            _safe_pos_float(r.get("volume_lots")),
+            _safe_pos_float(r.get("lots")),
+            _safe_pos_float(r.get("trade_volume")),
+        )
+        reward_sum += max(
+            _safe_pos_float(r.get("reward")),
+            _safe_pos_float(r.get("reward_usd")),
+            _safe_pos_float(r.get("commission")),
+        )
+
+    paid_hist_rebate = False
+    for h in hist_rows:
+        lots_sum = max(lots_sum, _safe_pos_float(h.get("volume_lots")), _safe_pos_float(h.get("lots")))
+        st = str(h.get("status") or "").strip().upper()
+        amt = max(
+            _safe_pos_float(h.get("rebate_amount")),
+            _safe_pos_float(h.get("amount")),
+            _safe_pos_float(h.get("client_rebate")),
+        )
+        if st in ("APPROVED", "PAID", "COMPLETED", "SUCCESS") and (amt > 0 or "amount" not in h):
+            paid_hist_rebate = True
+
+    group_name = ""
+    ar_positive_plan = False
+    for c in ar_rows:
+        grp = str(c.get("rebate_group") or c.get("group_name") or c.get("group_id") or "").strip()
+        if grp:
+            group_name = grp
+        pct_val = _safe_pos_float(c.get("percentage") if c.get("percentage") is not None else c.get("rebate_rate"))
+        if pct_val > 0 or (grp and "0%" not in grp.lower()):
+            ar_positive_plan = True
+
+    has_traded = lots_sum > 0.0 or reward_sum > 0.0 or paid_hist_rebate
+    partner_comm_ok = reward_sum > 0.0 or paid_hist_rebate
+    client_rebate_ok = paid_hist_rebate or (partner_comm_ok and ar_positive_plan and len(hist_rows) == 0 and bool(group_name))
+    if hist_rows and not paid_hist_rebate:
+        # History rows exist for traded account, none approved/paid -> flag for COO audit
+        client_rebate_ok = False
+
+    return {
+        "ok": True,
+        "broker": "exness",
+        "found": True,
+        "account_id": acct,
+        "has_traded": bool(has_traded),
+        "partner_commission_active": bool(partner_comm_ok),
+        "client_rebate_active": bool(client_rebate_ok),
+        "rebate_plan": group_name[:40] if "0%" in group_name else ("active_group" if group_name else "none"),
+    }
+
+
+def sanitize_xm_trade_rebate_signal(account_id: str, raw_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Derive boolean trade/commission/rebate signals from XM Partner API without exposing raw amounts or `%`."""
+    acct = str(account_id or "").strip()
+    matches = [
+        r
+        for r in (raw_rows or [])
+        if isinstance(r, dict)
+        and str(r.get("traderId") or r.get("loginId") or r.get("account_id") or "").strip() == acct
+    ]
+    if not matches:
+        return {
+            "ok": True,
+            "broker": "xm",
+            "found": False,
+            "account_id": acct,
+            "has_traded": False,
+            "partner_commission_active": False,
+            "client_rebate_active": False,
+            "rebate_plan": "",
+        }
+
+    lots_sum = 0.0
+    comm_sum = 0.0
+    rebate_sum = 0.0
+    plan_label = ""
+    has_explicit_rebate_col = False
+
+    for r in matches:
+        lots_sum += max(
+            _safe_pos_float(r.get("lots")),
+            _safe_pos_float(r.get("standardLots")),
+            _safe_pos_float(r.get("totalLots")),
+            _safe_pos_float(r.get("closedLots")),
+        )
+        comm_sum += max(
+            _safe_pos_float(r.get("commission")),
+            _safe_pos_float(r.get("affiliateCommission")),
+            _safe_pos_float(r.get("totalCommission")),
+            _safe_pos_float(r.get("partnerCommission")),
+        )
+        for rk in ("autoRebateCommission", "traderRebateCommission", "rebateCommission", "clientRebate", "rebate"):
+            if rk in r and r.get(rk) is not None:
+                has_explicit_rebate_col = True
+                rebate_sum += _safe_pos_float(r.get(rk))
+        raw_plan = str(r.get("rebatePlan") or r.get("autoRebateScheme") or r.get("rebate_plan") or "").strip()
+        if raw_plan:
+            plan_label = raw_plan
+
+    has_traded = lots_sum > 0.0 or comm_sum > 0.0 or rebate_sum > 0.0
+    partner_comm_ok = comm_sum > 0.0 or rebate_sum > 0.0
+    zero_plan = ("0%" in plan_label.lower()) or (plan_label.lower() in ("default", "none"))
+    if rebate_sum > 0.0:
+        client_rebate_ok = True
+    elif has_traded and (zero_plan or has_explicit_rebate_col):
+        client_rebate_ok = False
+    else:
+        client_rebate_ok = False
+
+    safe_plan = "default_zero_plan" if zero_plan else (plan_label.split("%")[0].strip()[:40] if plan_label else "")
+    return {
+        "ok": True,
+        "broker": "xm",
+        "found": True,
+        "account_id": acct,
+        "has_traded": bool(has_traded),
+        "partner_commission_active": bool(partner_comm_ok),
+        "client_rebate_active": bool(client_rebate_ok),
+        "rebate_plan": safe_plan,
+    }
+
+
+def default_broker_trade_rebate_signal(
+    *,
+    broker: str,
+    account_id: str,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Read-Only Silent Broker API lookup for Watchdog (`0 LLM tokens`, `0 write calls`)."""
+    eff_env = os.environ if env is None else env
+    b_clean = str(broker or "").strip().lower()
+    acct = str(account_id or "").strip()
+    if not acct.isdigit():
+        return {"ok": False, "error": "missing_or_invalid_mt5_id"}
+
+    if b_clean == "exness":
+        if not CLAUDEFLOW_DIR_CONTABO.is_dir():
+            return {"ok": False, "error": "exness_env_unavailable"}
+        node_script = """
+require("dotenv").config({ quiet: true });
+const acct = process.argv[1];
+(async () => {
+  const authRes = await fetch("https://my.exnessaffiliates.com/api/auth/", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({login: process.env.EXNESS_PARTNER_EMAIL, password: process.env.EXNESS_PARTNER_PASSWORD})
+  });
+  if (!authRes.ok) { console.log(JSON.stringify({error: "auth_http_" + authRes.status})); return; }
+  const { token } = await authRes.json();
+  const hdrs = { Authorization: "JWT " + token };
+  const [accRes, arRes, histRes] = await Promise.all([
+    fetch("https://my.exnessaffiliates.com/api/reports/clients/accounts/?client_account=" + encodeURIComponent(acct) + "&limit=10", { headers: hdrs }),
+    fetch("https://my.exnessaffiliates.com/api/v2/autorebates/clients/?client_account=" + encodeURIComponent(acct) + "&limit=10", { headers: hdrs }),
+    fetch("https://my.exnessaffiliates.com/api/v2/autorebates/approvals/history/?client_account=" + encodeURIComponent(acct) + "&limit=10", { headers: hdrs })
+  ]);
+  const accJson = accRes.ok ? await accRes.json() : {};
+  const arJson = arRes.ok ? await arRes.json() : {};
+  const histJson = histRes.ok ? await histRes.json() : {};
+  process.stdout.write(JSON.stringify({
+    accounts: accJson.data || accJson.results || [],
+    ar_clients: arJson.data || arJson.results || [],
+    history: histJson.data || histJson.results || []
+  }));
+})();
+"""
+        node_bin = "/opt/node-v22/bin/node" if os.path.isfile("/opt/node-v22/bin/node") else "node"
+        proc = subprocess.run(
+            [node_bin, "-e", node_script, acct],
+            cwd=str(CLAUDEFLOW_DIR_CONTABO),
+            capture_output=True,
+            text=True,
+            timeout=25,
+            check=False,
+        )
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return {"ok": False, "error": "exness_lookup_failed"}
+        raw = json.loads(proc.stdout.strip())
+        if raw.get("error"):
+            return {"ok": False, "error": str(raw["error"])}
+        return sanitize_exness_trade_rebate_signal(
+            acct,
+            raw.get("accounts") or [],
+            raw.get("ar_clients") or [],
+            raw.get("history") or [],
+        )
+
+    if b_clean == "xm":
+        sompong_key = (eff_env.get("SOMPONG_INTERNAL_KEY") or eff_env.get("SOMPONG_INTERNAL_BEARER") or "").strip()
+        partner_base = (eff_env.get("LUNAR_PARTNER_API_URL") or "http://127.0.0.1:3011").strip().rstrip("/")
+        if sompong_key:
+            qs = urlencode({"broker": "xm", "account": acct})
+            req = urllib.request.Request(
+                f"{partner_base}/internal/sompong/partner/lookup?{qs}",
+                headers={"Authorization": f"Bearer {sompong_key}", "Accept": "application/json"},
+                method="GET",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    if resp.status == 200:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                        if isinstance(payload, dict) and isinstance(payload.get("accounts"), list):
+                            return sanitize_xm_trade_rebate_signal(acct, payload["accounts"])
+            except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+                pass
+        return {"ok": False, "error": "xm_signal_api_unavailable"}
+
+    return {"ok": False, "error": f"unsupported_broker:{b_clean}"}
+
+
+def build_problem_aware_message(
+    *,
+    waiting_for: str,
+    next_action_type: str,
+    blocker_code: str,
+    followup_round: int,
+    mt5_id: str = "",
+) -> str:
+    """Return human-voice Thai proactive care message matching `lunar_proactive_goal_engine_spec.md` §3."""
+    if next_action_type == "exness_72h_checkin" or waiting_for == "exness_3d_approval":
+        return (
+            "เป็นไงบ้างครับ ได้รับอีเมลยืนยันจากทาง Exness แล้วหรือยังครับ "
+            "ถ้าได้รับแล้วลองเปิดบัญชี MT4/MT5 ใหม่ส่งมาให้แอดมินตรวจสอบได้เลยนะครับ "
+            "พอเริ่มเทรดแล้วก็จะได้รับเงินคืนรีเบตเลยครับ"
+        )
+
+    if waiting_for == "blocker_resolution":
+        if blocker_code == "exness_bot_no_reason":
+            if followup_round <= 1:
+                return (
+                    "เรื่องแชทบอท Exness ลองพิมพ์ขอคุยเจ้าหน้าที่หรือยังครับ "
+                    "ถ้ายังติดอยู่เดี๋ยวแอดมินส่งวิธีเปิดโปรไฟล์อีเมลใหม่ที่ใช้เวลา 5 นาทีให้แทนนะครับ"
+                )
+            return (
+                "ถ้าฝั่งบอท Exness ยังย้ายไม่ได้ แอดมินแนะนำสมัครโปรไฟล์อีเมลใหม่จะไวที่สุดครับ "
+                "ติดขั้นตอนไหนทักบอกแอดมินได้เลยนะครับ"
+            )
+        if blocker_code in ("exness_cooldown", "exness_partner_rejected"):
+            if followup_round <= 1:
+                return (
+                    "เรื่องเปิดโปรไฟล์อีเมลใหม่ของ Exness ลองทำดูหรือยังครับ "
+                    "ใช้ KYC ชื่อเดิมได้เลย ติดตรงไหนแจ้งแอดมินช่วยดูให้ได้นะครับ"
+                )
+            return "ยังสนใจผูกพอร์ตรับเงินคืนรีเบตอยู่ไหมครับ ถ้าติดขั้นตอนสมัครอีเมลใหม่ ทักหาแอดมินได้ตลอดเลยครับ"
+        if blocker_code == "login_or_apple_id":
+            if followup_round <= 1:
+                return "เข้าหน้าเว็บ Exness ผ่านล็อกอินปกติได้หรือยังครับ ถ้าติดตรง Apple ID แจ้งแอดมินช่วยดูขั้นตอนให้ได้นะครับ"
+            return "ถ้ายังล็อกอินเข้าตั้งค่าพาร์ทเนอร์ไม่ได้ ทักบอกแอดมินได้เลยนะครับ เดี๋ยวช่วยไล่ทีละขั้นให้ครับ"
+
+    if followup_round <= 1:
+        return "เป็นไงบ้างครับ ติดขั้นตอนไหนหรือทำไม่เป็น แจ้งได้เลยนะครับ"
+    return "ยังสนใจรับเงินคืนรีเบตอยู่ไหมครับ ถ้าติดตรงไหนให้แอดมินช่วยดูให้ได้นะครับ"
+
+
+def _default_deliver_message(
+    *,
+    platform: str,
+    channel_slug: str,
+    platform_user_id: str,
+    display_name: str,
+    text: str,
+    live_send: bool,
+    care_work_dir: Path = CARE_WORK_DIR_CONTABO,
+    bl_dm_state_dir: Path = BL_DM_STATE_DIR_CONTABO,
+    coo_box: str = DEFAULT_COO_AGY_BOX,
+) -> dict[str, Any]:
+    """Deliver 1 proactive care bubble on `line_oa` or `tiktok_dm` with strict brand & anti-duplicate gates."""
+    if "%" in text:
+        return {"ok": False, "error": "pct_symbol_forbidden"}
+    if channel_slug == "black_liquidity":
+        bl_errs = validate_bl_line_oa_bubbles([text])
+        if bl_errs:
+            return {"ok": False, "error": "bl_brand_gate:" + ",".join(bl_errs)}
+
+    if not live_send:
+        return {"ok": True, "dry_run": True, "platform": platform, "channel_slug": channel_slug}
+
+    if platform == "line_oa":
+        if channel_slug not in ("black_liquidity", "mooniex"):
+            return {"ok": False, "error": f"unsupported_line_oa_channel:{channel_slug}"}
+        db_name = "care_runtime.db" if channel_slug == "mooniex" else f"care_{channel_slug.replace('black_liquidity', 'bl')}_runtime.db"
+        db_path = care_work_dir / db_name
+        prof = get_channel_profile(channel_slug)
+        conn, outbox, _ = care_outbox.open_runtime(db_path, account_slug=channel_slug)
+        try:
+            care_runner._ensure_auxiliary_tables(conn)
+            silence_hold, silence_why, last_out = care_runner._recent_customer_outbound_state(
+                conn,
+                customer_id=platform_user_id,
+                oa_messages=None,
+                now_utc=datetime.now(timezone.utc),
+            )
+            if silence_hold:
+                return {"ok": False, "error": f"holding_silence:{silence_why}", "code": "recent_outbound"}
+            is_dup, dup_why = care_runner._is_near_duplicate_outbound([text], last_out)
+            if is_dup:
+                return {"ok": False, "error": f"duplicate:{dup_why}", "code": "duplicate"}
+            idem = make_idempotency_key(
+                prof.channel_basic_id,
+                platform_user_id,
+                "goal-watchdog-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
+                _utc_now_iso()[:13],
+            )
+            out_id, _ = outbox.enqueue(
+                idempotency_key=idem,
+                recipient_id=platform_user_id,
+                recipient_display_name=display_name,
+                message_kind="care_reply",
+                payload=[{"type": "text", "text": text}],
+                reply_token=None,
+                channel_basic_id=prof.channel_basic_id,
+            )
+        finally:
+            conn.close()
+        drain_res = care_outbox.drain_outbox_winbox(
+            db_path=db_path,
+            live=True,
+            coo_box=coo_box,
+            account_slug=channel_slug,
+        )
+        return {"ok": True, "platform": "line_oa", "channel_slug": channel_slug, "outbox_id": out_id, "drain": drain_res}
+
+    if platform == "tiktok_dm":
+        handle = platform_user_id.lstrip("@").strip()
+        if not handle:
+            return {"ok": False, "error": "empty_tiktok_handle"}
+        # Check TikTok 48h DM window via DMLedger last inbound timestamp before touching browser
+        if bl_dm_state_dir.is_dir() and (bl_dm_state_dir / "bl_dm.sqlite3").is_file():
+            with DMLedger(bl_dm_state_dir) as ledger:
+                conv = ledger.get_conversation(handle)
+                if conv is not None:
+                    in_row = ledger.conn.execute(
+                        "SELECT MAX(ts) FROM messages WHERE conversation_id=? AND direction='in'",
+                        (int(conv["id"]),),
+                    ).fetchone()
+                    last_in_ts = _parse_iso_utc(str(in_row[0] or "")) if in_row and in_row[0] else None
+                    if last_in_ts is not None:
+                        age_h = (datetime.now(timezone.utc) - last_in_ts).total_seconds() / 3600.0
+                        if age_h > 47.5:
+                            return {"ok": False, "error": "tiktok_48h_window_closed", "code": "tiktok_48h_window_closed"}
+        from lib.browser_home import HomeLockHeld, home_lease  # noqa: E402
+        from tools.bl_dm.browser import BlDmBrowser  # noqa: E402
+        from tools.bl_dm.intent import load_config  # noqa: E402
+
+        cfg = load_config(ROOT / "config" / "bl-dm.yaml")
+        try:
+            with home_lease(cfg.home, purpose="lunar-goal-watchdog", wait_s=20):
+                with BlDmBrowser(cfg, live=True) as br:
+                    sent = br.send_dm(handle, text, allow_after_out=True)
+                    if not sent.ok:
+                        return {"ok": False, "error": sent.reason or "tiktok_send_failed", "code": sent.reason or "send_failed"}
+                    if bl_dm_state_dir.is_dir() and (bl_dm_state_dir / "bl_dm.sqlite3").is_file():
+                        with DMLedger(bl_dm_state_dir) as ledger:
+                            c_id = ledger.upsert_conversation(handle, stage="replied")
+                            ledger.record_message(c_id, "out", text, status="sent")
+                    return {"ok": True, "platform": "tiktok_dm", "channel_slug": channel_slug}
+        except HomeLockHeld:
+            return {"ok": False, "error": "home_lock_held", "code": "lock_busy"}
+
+    return {"ok": False, "error": f"unsupported_platform:{platform}"}
+
+
+def _deliver_with_cross_platform_fallback(
+    crm_store: CentralCrmStore,
+    case: Mapping[str, Any],
+    *,
+    text: str,
+    live_send: bool,
+    deliver_fn: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Send on case's platform; if TikTok 48h window closed, fall back to linked LINE OA identity."""
+    plat = str(case.get("platform") or "tiktok_dm")
+    c_slug = str(case.get("channel_slug") or "black_liquidity")
+    puid = str(case.get("platform_user_id") or "")
+    dname = str(case.get("display_name") or puid)
+
+    primary = deliver_fn(
+        platform=plat,
+        channel_slug=c_slug,
+        platform_user_id=puid,
+        display_name=dname,
+        text=text,
+        live_send=live_send,
+    )
+    if primary.get("ok"):
+        return {**primary, "used_cross_platform_fallback": False}
+
+    if plat == "tiktok_dm" and str(primary.get("code") or primary.get("error") or "") in (
+        "tiktok_48h_window_closed",
+        "composer_missing",
+        "dm_blocked",
+    ):
+        idents = crm_store.get_linked_identities(str(case.get("customer_id") or ""))
+        line_ident = next(
+            (
+                it
+                for it in idents
+                if it.get("platform") == "line_oa"
+                and (it.get("channel_slug") == c_slug or it.get("channel_slug") == "black_liquidity")
+            ),
+            None,
+        )
+        if line_ident is not None:
+            fb_res = deliver_fn(
+                platform="line_oa",
+                channel_slug=str(line_ident["channel_slug"]),
+                platform_user_id=str(line_ident["platform_user_id"]),
+                display_name=dname,
+                text=text,
+                live_send=live_send,
+            )
+            if fb_res.get("ok"):
+                return {**fb_res, "used_cross_platform_fallback": True, "fallback_from": "tiktok_dm"}
+
+    return {**primary, "used_cross_platform_fallback": False}
+
+
+def run_goal_watchdog(
+    crm_store: CentralCrmStore,
+    *,
+    now_iso: str | None = None,
+    limit: int = 25,
+    live_send: bool = False,
+    hold_mooniex_rebate_cases: bool = True,
+    broker_signal_fn: Callable[..., dict[str, Any]] = default_broker_trade_rebate_signal,
+    deliver_fn: Callable[..., dict[str, Any]] = _default_deliver_message,
+    notify_coo_fn: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Process due Goal Engine cases across the Silent Read-Only Broker API lane and Proactive Care lane."""
+    ref_iso = str(now_iso or _utc_now_iso()).strip()
+    ref_dt = _parse_iso_utc(ref_iso) or datetime.now(timezone.utc)
+    _action_priority = {
+        "silent_api_rebate_check": 0,
+        "silent_api_trade_check": 1,
+        "exness_72h_checkin": 2,
+        "dm_followup": 3,
+    }
+    due_cases = sorted(
+        crm_store.list_due_goal_cases(now_iso=ref_iso, limit=limit),
+        key=lambda r: (_action_priority.get(str(r.get("next_action_type") or ""), 9), str(r.get("next_action_at") or "")),
+    )
+    messaged_customers: set[str] = set()
+
+    stats: dict[str, Any] = {
+        "ok": True,
+        "ts": ref_iso,
+        "live_send": live_send,
+        "due_inspected": len(due_cases),
+        "first_trade_detected": 0,
+        "rebate_cycle_completed": 0,
+        "traded_but_no_rebate_alerts": 0,
+        "proactive_messages_sent": 0,
+        "cross_platform_fallbacks": 0,
+        "silent_rescheduled": 0,
+        "skipped_mooniex_rebate_hold": 0,
+        "items": [],
+    }
+
+    for case in due_cases:
+        c_slug = str(case.get("channel_slug") or "")
+        plat = str(case.get("platform") or "")
+        puid = str(case.get("platform_user_id") or "")
+        dname = str(case.get("display_name") or puid)
+        c_type = str(case.get("case_type") or "onboarding")
+        broker = str(case.get("broker") or "unknown")
+        mt5_id = str(case.get("mt5_account_id") or "").strip()
+        waiting = str(case.get("waiting_for") or "none")
+        act_type = str(case.get("next_action_type") or "none")
+        blocker = str(case.get("blocker_code") or "none")
+        fu_cnt = int(case.get("followup_count") or 0)
+
+        if not puid:
+            continue
+
+        # HARD Governance Gate: never touch @mooniex rebate support cases while MOONIEX_HOLD_REBATE_CASES=1
+        if hold_mooniex_rebate_cases and c_slug == "mooniex" and c_type == "rebate_support":
+            stats["skipped_mooniex_rebate_hold"] += 1
+            continue
+
+        # --- LANE A1: Silent Read-Only Trade Volume Check (0 LLM tokens) ---
+        if act_type == "silent_api_trade_check":
+            if not mt5_id or broker not in ("exness", "xm"):
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "watchdog_clear",
+                        "waiting_for": "none",
+                        "next_action_type": "none",
+                        "crm_patch": {"case_type": c_type, "stage": str(case["stage"])},
+                    }
+                )
+                continue
+
+            sig = broker_signal_fn(broker=broker, account_id=mt5_id)
+            if sig.get("ok") and sig.get("has_traded"):
+                d1_iso = _next_d1_11th_iso(ref_iso)
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "silent_trade_detected",
+                        "first_trade_at": ref_iso,
+                        "waiting_for": "first_rebate_payout",
+                        "next_action_type": "silent_api_rebate_check",
+                        "next_action_at": d1_iso,
+                        "crm_patch": {
+                            "case_type": c_type,
+                            "broker": broker,
+                            "stage": "first_trade_detected",
+                            "outcome_status": "success",
+                            "blocker_code": "none",
+                            "mt5_account_id": mt5_id,
+                            "latest_context_summary": f"ตรวจเจอการเทรดไม้แรกบน MT5 {mt5_id} รอเช็กเงินคืนรีเบตวันถัดไป",
+                        },
+                    }
+                )
+                stats["first_trade_detected"] += 1
+                stats["items"].append({"case_id": case["case_id"], "event": "first_trade_detected", "mt5": mt5_id})
+                continue
+
+            ver_dt = _parse_iso_utc(str(case.get("verified_at") or case.get("updated_at") or "")) or ref_dt
+            elapsed_h = (ref_dt - ver_dt).total_seconds() / 3600.0
+            if elapsed_h >= 72.0 and fu_cnt == 0:
+                nudge_txt = (
+                    f"พอร์ต MT5 {mt5_id} ผูกสิทธิ์เรียบร้อยแล้วนะครับ "
+                    "ถ้าเริ่มเทรดเมื่อไหร่ระบบจะสะสมเงินคืนให้เลย มีอะไรให้แอดมินช่วยดูเพิ่มเติมแจ้งได้ตลอดครับ"
+                )
+                deliv = _deliver_with_cross_platform_fallback(
+                    crm_store, case, text=nudge_txt, live_send=live_send, deliver_fn=deliver_fn
+                )
+                if deliv.get("ok"):
+                    messaged_customers.add(str(case.get("customer_id") or ""))
+                    stats["proactive_messages_sent"] += 1
+                    if deliv.get("used_cross_platform_fallback"):
+                        stats["cross_platform_fallbacks"] += 1
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "lunar_agno",
+                        "action": "followup",
+                        "followup_count": 1,
+                        "outbound_summary": nudge_txt if deliv.get("ok") else "",
+                        "waiting_for": "first_trade",
+                        "next_action_type": "silent_api_trade_check",
+                        "next_action_at": _add_hours_iso(ref_iso, 24),
+                        "crm_patch": {"case_type": c_type, "stage": "verified_active", "mt5_account_id": mt5_id},
+                    }
+                )
+                stats["items"].append({"case_id": case["case_id"], "event": "72h_zero_lot_reassurance", "delivered": bool(deliv.get("ok"))})
+            elif elapsed_h >= 14.0 * 24.0:
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "watchdog_dormant_stop",
+                        "waiting_for": "none",
+                        "next_action_type": "none",
+                        "crm_patch": {"case_type": c_type, "stage": "verified_active", "mt5_account_id": mt5_id},
+                    }
+                )
+            else:
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "silent_reschedule",
+                        "waiting_for": "first_trade",
+                        "next_action_type": "silent_api_trade_check",
+                        "next_action_at": _add_hours_iso(ref_iso, 24),
+                        "crm_patch": {"case_type": c_type, "stage": "verified_active", "mt5_account_id": mt5_id},
+                    }
+                )
+                stats["silent_rescheduled"] += 1
+            continue
+
+        # --- LANE A2: Silent Read-Only Commission + Client Rebate Check (`TRUE DONE` vs Anomaly Alert) ---
+        if act_type == "silent_api_rebate_check":
+            sig = broker_signal_fn(broker=broker, account_id=mt5_id)
+            if not sig.get("ok"):
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "silent_retry",
+                        "waiting_for": "first_rebate_payout",
+                        "next_action_type": "silent_api_rebate_check",
+                        "next_action_at": _add_hours_iso(ref_iso, 6),
+                        "crm_patch": {"case_type": c_type, "stage": "first_trade_detected", "mt5_account_id": mt5_id},
+                    }
+                )
+                stats["silent_rescheduled"] += 1
+                continue
+
+            if sig.get("partner_commission_active") and sig.get("client_rebate_active"):
+                congrats_txt = (
+                    f"แอดมินเช็กหลังบ้านให้แล้วนะครับ พอร์ต MT5 {mt5_id} เริ่มได้รับเงินคืนรีเบตเรียบร้อยแล้ว "
+                    "ยินดีด้วยนะครับ เทรดได้ยาวๆ เลย ถ้าติดตรงไหนทักหาแอดมินได้ตลอดครับ"
+                )
+                deliv = _deliver_with_cross_platform_fallback(
+                    crm_store, case, text=congrats_txt, live_send=live_send, deliver_fn=deliver_fn
+                )
+                if deliv.get("ok"):
+                    messaged_customers.add(str(case.get("customer_id") or ""))
+                    stats["proactive_messages_sent"] += 1
+                    if deliv.get("used_cross_platform_fallback"):
+                        stats["cross_platform_fallbacks"] += 1
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "lunar_agno",
+                        "action": "rebate_cycle_complete",
+                        "first_rebate_confirmed_at": ref_iso,
+                        "outbound_summary": congrats_txt if deliv.get("ok") else "",
+                        "waiting_for": "none",
+                        "next_action_type": "none",
+                        "crm_patch": {
+                            "case_type": c_type,
+                            "broker": broker,
+                            "stage": "rebate_cycle_complete",
+                            "outcome_status": "success",
+                            "blocker_code": "none",
+                            "mt5_account_id": mt5_id,
+                            "latest_context_summary": f"TRUE DONE: พอร์ต MT5 {mt5_id} เทรดจริง + ค่าคอมเข้า + ลูกค้าได้รับเงินคืนรีเบตรอบแรกเรียบร้อย",
+                        },
+                    }
+                )
+                stats["rebate_cycle_completed"] += 1
+                stats["items"].append({"case_id": case["case_id"], "event": "rebate_cycle_complete", "mt5": mt5_id})
+                continue
+
+            # Traded, but client_rebate_active == False -> Proactive Anomaly Catch! Alert COO immediately!
+            plan_note = str(sig.get("rebate_plan") or "unknown")
+            detail = f"ตรวจพบพอร์ต MT5 {mt5_id} ({broker}) มีออเดอร์เทรดแล้วแต่ยอดรีเบตลูกค้าเป็น 0 (plan={plan_note})"
+            crm_store.upsert_turn(
+                {
+                    "ts": ref_iso,
+                    "platform": plat,
+                    "channel_slug": c_slug,
+                    "platform_user_id": puid,
+                    "display_name": dname,
+                    "assigned_to": "coo",
+                    "actor": "system",
+                    "action": "escalate",
+                    "waiting_for": "coo_action",
+                    "next_action_type": "none",
+                    "crm_patch": {
+                        "case_type": c_type,
+                        "broker": broker,
+                        "stage": "first_trade_detected",
+                        "outcome_status": "blocked",
+                        "blocker_code": "traded_but_no_rebate",
+                        "blocker_detail": detail,
+                        "mt5_account_id": mt5_id,
+                        "latest_context_summary": detail,
+                    },
+                }
+            )
+            if notify_coo_fn is not None:
+                alert_msg = (
+                    f"[LuNar Goal Watchdog -> COO ALERT · traded_but_no_rebate]\n"
+                    f"- ลูกค้า: {dname} ({plat}/{c_slug} · {puid})\n"
+                    f"- โบรกเกอร์ / พอร์ต: {broker.upper()} MT5 {mt5_id} (plan={plan_note})\n"
+                    f"- สิ่งที่ตรวจพบ: ลูกค้าเทรดแล้ว แต่ยอดเงินคืนรีเบตลูกค้า = 0 (ห้าม LuNar แก้แผนเองตามกฎ Read-Only — กรุณาตรวจแผนและส่ง RunCard ให้ CEO แก้ก่อนลูกค้ารู้ตัวครับ)"
+                )
+                notify_coo_fn(alert_msg)
+            stats["traded_but_no_rebate_alerts"] += 1
+            stats["items"].append({"case_id": case["case_id"], "event": "traded_but_no_rebate_alert", "mt5": mt5_id})
+            continue
+
+        # --- LANE B: Problem-Aware & Exness +72h Proactive Care Check-In ---
+        if act_type in ("exness_72h_checkin", "dm_followup"):
+            cust_key = str(case.get("customer_id") or "")
+            if cust_key and cust_key in messaged_customers:
+                # Anti-spam across linked platforms: never send 2 proactive messages to the same human in one sweep
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "defer_cross_platform_dedup",
+                        "waiting_for": waiting,
+                        "next_action_type": act_type,
+                        "next_action_at": _add_hours_iso(ref_iso, 24),
+                        "crm_patch": {"case_type": c_type, "stage": str(case["stage"]), "blocker_code": blocker},
+                    }
+                )
+                stats["silent_rescheduled"] += 1
+                continue
+
+            if fu_cnt >= 2 and act_type == "dm_followup":
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "followup_cap_reached",
+                        "followup_count": fu_cnt,
+                        "waiting_for": "none",
+                        "next_action_type": "none",
+                        "crm_patch": {
+                            "case_type": c_type,
+                            "stage": str(case["stage"]),
+                            "outcome_status": "ghosted",
+                            "blocker_code": blocker if blocker != "none" else "no_reply_after_2_followups",
+                        },
+                    }
+                )
+                continue
+
+            next_round = fu_cnt + 1
+            care_msg = build_problem_aware_message(
+                waiting_for=waiting,
+                next_action_type=act_type,
+                blocker_code=blocker,
+                followup_round=next_round,
+                mt5_id=mt5_id,
+            )
+            deliv = _deliver_with_cross_platform_fallback(
+                crm_store, case, text=care_msg, live_send=live_send, deliver_fn=deliver_fn
+            )
+            if deliv.get("ok"):
+                if cust_key:
+                    messaged_customers.add(cust_key)
+                stats["proactive_messages_sent"] += 1
+                if deliv.get("used_cross_platform_fallback"):
+                    stats["cross_platform_fallbacks"] += 1
+                still_more = (act_type == "exness_72h_checkin") or (next_round < 2)
+                next_w = "mt5_id" if act_type == "exness_72h_checkin" else (waiting if still_more else "none")
+                next_t = "dm_followup" if still_more else "none"
+                next_at = _add_hours_iso(ref_iso, 48 if act_type == "exness_72h_checkin" else 24) if still_more else None
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "lunar_agno",
+                        "action": "followup",
+                        "followup_count": next_round,
+                        "outbound_summary": care_msg,
+                        "waiting_for": next_w,
+                        "next_action_type": next_t,
+                        "next_action_at": next_at,
+                        "crm_patch": {
+                            "case_type": c_type,
+                            "broker": broker,
+                            "stage": str(case["stage"]),
+                            "blocker_code": blocker,
+                            "mt5_account_id": mt5_id or None,
+                        },
+                    }
+                )
+                stats["items"].append(
+                    {
+                        "case_id": case["case_id"],
+                        "event": act_type,
+                        "round": next_round,
+                        "cross_platform": bool(deliv.get("used_cross_platform_fallback")),
+                    }
+                )
+            elif str(deliv.get("code") or "") == "recent_outbound":
+                # Platform follow-up recently sent a bubble; advance next_action_at by +24h without double-sending
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "defer_recent_outbound",
+                        "waiting_for": waiting,
+                        "next_action_type": act_type,
+                        "next_action_at": _add_hours_iso(ref_iso, 24),
+                        "crm_patch": {"case_type": c_type, "stage": str(case["stage"]), "blocker_code": blocker},
+                    }
+                )
+                stats["silent_rescheduled"] += 1
+            elif str(deliv.get("code") or deliv.get("error") or "") in ("tiktok_48h_window_closed", "composer_missing"):
+                # TikTok 48h window closed and no linked LINE OA identity -> stop DM timer cleanly
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "tiktok_48h_window_closed",
+                        "waiting_for": "none",
+                        "next_action_type": "none",
+                        "crm_patch": {"case_type": c_type, "stage": str(case["stage"]), "blocker_code": blocker},
+                    }
+                )
+
+    return stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="LuNar Proactive Care & Goal Engine Watchdog")
+    p.add_argument("--sqlite-db", default="", help="optional SQLite CRM path when ORG_DB_URL is unset")
+    p.add_argument("--limit", type=int, default=25)
+    p.add_argument("--live-send", action="store_true")
+    p.add_argument("--coo-box", default=os.environ.get("LUNAR_COO_BOX", DEFAULT_COO_AGY_BOX))
+    args = p.parse_args(argv)
+
+    from tools.lunar_gateway_api import _default_notify_coo  # noqa: E402
+
+    store = CentralCrmStore(
+        sqlite_path=Path(args.sqlite_db) if args.sqlite_db else None,
+        skills_root=ROOT / ".claude" / "skills",
+    )
+    hold_rebate = (os.environ.get("MOONIEX_HOLD_REBATE_CASES") or "1").strip().lower() not in ("0", "false", "no")
+    res = run_goal_watchdog(
+        store,
+        limit=args.limit,
+        live_send=bool(args.live_send),
+        hold_mooniex_rebate_cases=hold_rebate,
+        notify_coo_fn=lambda body: _default_notify_coo(body, coo_box=args.coo_box),
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

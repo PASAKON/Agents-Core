@@ -385,3 +385,41 @@ def generate_care_decision(
             )
 
     raise RuntimeError("care_llm_all_providers_failed:" + " | ".join(errors))
+
+
+def describe_image_for_lunar(
+    media_files: Sequence[str | Path],
+    *,
+    channel_context: str = "TikTok DM (@black_liquidity)",
+    env: Mapping[str, str] | None = None,
+    http_post_fn: HttpPostJsonFn = _default_http_post_json,
+    timeout: float = 35.0,
+) -> str:
+    """Inspect customer screenshot(s) via Gemini Multimodal Vision (primary) -> OpenRouter (fallback)
+    and return a concise Thai technical screen summary for `[GEMINI_VISION_SCREEN_READ]`."""
+    parts = load_inline_media_parts(media_files)
+    if not parts:
+        return ""
+    sys_prompt = (
+        "คุณคือระบบอ่านภาพหน้าจอลูกค้าเทรด Forex (Exness / XM / MT4 / MT5) สำหรับแอดมิน LuNar "
+        "จงอ่านข้อความ ปุ่ม เมนู เลขพอร์ต MT4/MT5 ข้อความแจ้งเตือนบอทซัพพอร์ต หรือปัญหาที่ปรากฏในภาพตามจริง 100% "
+        "ห้ามเดา ตอบเป็น JSON {action:'reply', confidence:0.95, bubbles:['สรุปสิ่งที่เห็นในภาพสั้นกระชับ 1-2 ประโยค'], reason:'vision_read'}"
+    )
+    usr_prompt = (
+        f"อ่านภาพหน้าจอที่ลูกค้าส่งมาในช่อง {channel_context} แล้วสรุปสิ่งที่ปรากฏในภาพ (เช่น หน้าแชทบอท Exness ไม่มีปุ่มรีเบท, "
+        "หน้าจอพอร์ต MT5 พร้อมเลขบัญชี, หน้าขอเปลี่ยนพาร์ทเนอร์ติดเงื่อนไข, หรือรูปอื่นๆ):"
+    )
+    try:
+        dec = generate_care_decision(
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            media_files=media_files,
+            env=env,
+            http_post_fn=http_post_fn,
+            min_confidence=0.10,
+            timeout=timeout,
+        )
+    except Exception:
+        return ""
+    bubbles = [str(b).strip() for b in (dec.get("bubbles") or []) if str(b).strip()]
+    return " ".join(bubbles).strip()[:1200]

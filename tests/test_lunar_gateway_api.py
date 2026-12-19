@@ -284,7 +284,9 @@ def test_default_run_sweep_passes_org_session_id_and_bl_comments_flags(monkeypat
 
     res_fu = lunar_gateway_api._default_run_sweep("bl_tiktok_dm_followup", live_send=True)
     assert res_fu["ok"] is True
-    assert captured[-1]["timeout"] == 90
+    assert captured[-1]["timeout"] == 240
+    lim_idx = captured[-1]["cmd"].index("--limit")
+    assert captured[-1]["cmd"][lim_idx + 1] == "3"
 
     care_kwargs: list[dict[str, Any]] = []
     monkeypatch.setattr(

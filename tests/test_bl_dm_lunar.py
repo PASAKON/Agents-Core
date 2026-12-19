@@ -1563,8 +1563,8 @@ def test_kb_past_trades_before_partner_and_non_collision() -> None:
         "link_delivery_mode": "bio_link",
     }
     expected_reply = (
-        "ไม้เก่าก่อนผูกพาร์ทเนอร์จะไม่ได้ย้อนหลังครับ "
-        "รีบส่งเรื่องย้ายไว้ก่อนได้เลย พอพอร์ตใหม่เปิดเทรดก็ได้คืนทุกไม้เลย"
+        "ในส่วนออเดอร์เก่าที่เทรดไปแล้วก่อนผูกพาร์ทเนอร์ ทางโบรกเกอร์จะยังไม่สามารถนับย้อนหลังให้ได้นะครับ "
+        "แต่พอผูกพาร์ทเนอร์และเปิดพอร์ตใหม่เรียบร้อยแล้ว ออเดอร์ใหม่ทุกไม้หลังจากนี้จะเริ่มสะสมเงินคืนให้เลยครับ"
     )
     _assert_clean_lunar_reply(expected_reply)
 
@@ -1720,14 +1720,14 @@ def test_exness_howto_change_partner_question_switches_route_from_new_account_to
     assert dec_untaught.stage == "escalate_coo_unknown_question"
 
 
-def test_exness_partner_wallet_number_clarification_and_4_bubble_followup_q6191() -> None:
-    """CEO Q-20261218-1614-6191 (@nang10551 'เลขกระเป๋าเอาจากที่ไหนครับ'):
-    1) When broker is not yet named and trader asks about 'เลขกระเป๋า', LuNar confirms in 1 bubble:
-       'สวัสดีครับ หมายถึงโบรกเกอร์ Exness ใช่ไหมครับ จะเอาเลขกระเป๋าไปกรอกสมัครพาร์ทเนอร์เพื่อขอรับรีเบตคืนใช่ไหมครับ'
-    2) When trader replies 'ใช่ครับ' (or 'ใช่เลยครับ'), LuNar immediately delivers the 4-bubble Exness
-       Partner Migration sequence + standalone `1076642734510546315`!
-    3) When broker is already known to be Exness ('ขอเลขกระเป๋าพาร์ทเนอร์ Exness หน่อยครับ'), LuNar delivers
-       the 4-bubble Exness Partner Migration sequence + `1076642734510546315` directly."""
+def test_exness_partner_wallet_1round_direct_delivery_and_3day_gate_qbe1e() -> None:
+    """CEO Q-20261219-1012-be1e + Q-20261219-0952-c021 + Exness 3-Day Partner-Migration Gate:
+    1) Direct ask for 'เลขกระเป๋า', 'เลขพาร์ทเนอร์', 'ขอลิ้งพาร์ทเมอร์', 'รหัสพาส' without broker named ->
+       1-round immediate Exness migration steps + standalone `1076642734510546315` + `(ถ้าใช้ XM พิมพ์บอกผมว่า XM ได้เลยครับ)`.
+    2) Asking 'เคยมีพาร์ทเนอร์ไหม ดูยังไง' -> clear self-check instructions + Partner ID.
+    3) Exness bot friction ('ไม่ขึ้นเหตุผลรีเบท') -> 2-bubble human agent escape + 5-min new-email option.
+    4) Exness 3-day gate: if trader submits MT5 right after requesting Exness partner change without confirming
+       approval email, LuNar asks softly whether Exness approval email arrived yet."""
     pvars = {
         "xm_rebate_code": "898DY",
         "exness_partner_id": "1076642734510546315",
@@ -1735,40 +1735,60 @@ def test_exness_partner_wallet_number_clarification_and_4_bubble_followup_q6191(
         "link_delivery_mode": "bio_link",
     }
 
-    for q_wallet in (
+    for q_direct in (
         "เลขกระเป๋าเอาจากที่ไหนครับ",
         "ขอเลขกระเป๋าพาร์ทเนอร์หน่อยครับ",
-        "รหัสกระเป๋าพาร์ทเนอร์อะไรครับ",
+        "ขอลิ้งพาร์ทเมอร์หน่อยครับ",
+        "ขอเลขพาสหน่อยครับ",
+        "ขอเลข ทีครับ",
     ):
-        d1 = plan_lunar_turn([{"side": "peer", "text": q_wallet}], private_vars=pvars)
-        assert d1.action == "reply", q_wallet
-        assert d1.stage == "kb_exness_wallet_confirm", q_wallet
-        assert (
-            d1.reply_text
-            == "สวัสดีครับ หมายถึงโบรกเกอร์ Exness ใช่ไหมครับ จะเอาเลขกระเป๋าไปกรอกสมัครพาร์ทเนอร์เพื่อขอรับรีเบตคืนใช่ไหมครับ"
-        )
+        d1 = plan_lunar_turn([{"side": "peer", "text": q_direct}], private_vars=pvars)
+        assert d1.action == "reply", q_direct
+        assert d1.stage == "stage3a_exness_migrate_steps", q_direct
+        assert d1.broker == "exness", q_direct
+        lines = d1.reply_text.splitlines()
+        assert lines[-1] == "1076642734510546315", q_direct
+        assert any("ถ้าใช้ XM" in ln for ln in lines), q_direct
         _assert_clean_lunar_reply(d1.reply_text)
 
-        # Follow-up 'ใช่ครับ' -> 4-bubble Exness Partner Migration + standalone 1076642734510546315!
-        d2 = plan_lunar_turn(
-            [
-                {"side": "peer", "text": q_wallet},
-                {"side": "self", "text": d1.reply_text},
-                {"side": "peer", "text": "ใช่ครับ"},
-            ],
-            private_vars=pvars,
-        )
-        assert d2.action == "reply", q_wallet
-        assert d2.stage == "stage3a_exness_migrate_steps", q_wallet
-        assert d2.broker == "exness", q_wallet
-        assert d2.facts["exness_route_preference"] == "migrate", q_wallet
-        assert d2.reply_text.splitlines() == [
-            "ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ",
-            "1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
-            "2. ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง พออนุมัติใน 1 ถึง 3 วัน กดเปิดพอร์ต MT5 เพิ่มแล้วส่งเลขมาให้ผมเช็กครับ",
-            "1076642734510546315",
-        ]
-        _assert_clean_lunar_reply(d2.reply_text)
+    # 'เคยมีพาร์ทเนอร์ไหม ดูยังไง' (Q-20261219-0952-c021)
+    d_chk = plan_lunar_turn(
+        [{"side": "peer", "text": "เราจะรู้ได้ไงว่าเคยมีพาร์ทเนอร์ Exness ไหม ดูยังไงครับ"}],
+        private_vars=pvars,
+    )
+    assert d_chk.action == "reply"
+    assert d_chk.stage == "kb_check_existing_partner_known_broker"
+    assert "ตรวจสอบพาร์ทเนอร์ปัจจุบันของบัญชี" in d_chk.reply_text
+    _assert_clean_lunar_reply(d_chk.reply_text)
+
+    # Exness bot friction ('ไม่ขึ้นเหตุผลรีเบท') -> 2-bubble escape
+    d_bot = plan_lunar_turn(
+        [
+            {"side": "peer", "text": "ย้ายพาทเนอร์ Exness ครับ"},
+            {"side": "self", "text": d1.reply_text},
+            {"side": "peer", "text": "พิมพ์เปลี่ยน Partner แล้วบอทไม่ขึ้นเหตุผลรีเบทให้เลือกครับ"},
+        ],
+        private_vars=pvars,
+    )
+    assert d_bot.action == "reply"
+    assert d_bot.stage == "kb_migration_failed_fallback"
+    assert "ขอคุยกับเจ้าหน้าที่" in d_bot.reply_text
+    assert len(d_bot.reply_text.splitlines()) == 2
+    _assert_clean_lunar_reply(d_bot.reply_text)
+
+    # Exness 3-Day Partner-Migration Gate: submits MT5 before confirming approval email
+    d_gate = plan_lunar_turn(
+        [
+            {"side": "peer", "text": "ย้ายพาร์ทเนอร์ Exness ครับ"},
+            {"side": "self", "text": d1.reply_text},
+            {"side": "peer", "text": "ส่งคำขอย้ายไปแล้วครับ เลขพอร์ต 295511223"},
+        ],
+        private_vars=pvars,
+    )
+    assert d_gate.action == "reply"
+    assert d_gate.stage in ("stage4_exness_ask_approval_email_first", "kb_exness_wait_3d_approval_email")
+    assert "อีเมล" in d_gate.reply_text
+    _assert_clean_lunar_reply(d_gate.reply_text)
 
     # Direct Exness wallet ask -> straight to 4-bubble Exness migration + 1076642734510546315
     d_direct = plan_lunar_turn([{"side": "peer", "text": "เลขกระเป๋าพาร์ทเนอร์ Exness เอาจากที่ไหนครับ"}], private_vars=pvars)

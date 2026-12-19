@@ -125,6 +125,17 @@ CREATE TABLE IF NOT EXISTS care_standby (
     last_preview TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS care_followups (
+    customer_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    followup_count INTEGER NOT NULL DEFAULT 0,
+    steps_sent INTEGER NOT NULL DEFAULT 0,
+    verified_done INTEGER NOT NULL DEFAULT 0,
+    is_rebate_hold INTEGER NOT NULL DEFAULT 0,
+    last_out_at TEXT NOT NULL,
+    last_followup_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -151,6 +162,78 @@ def _ensure_auxiliary_tables(conn: sqlite3.Connection) -> None:
     except sqlite3.OperationalError:
         pass
     conn.commit()
+
+
+def reset_care_followup(conn: sqlite3.Connection, *, customer_id: str, now_utc: datetime | None = None) -> None:
+    """Reset `followup_count = 0` immediately whenever an inbound customer message arrives."""
+    _ensure_auxiliary_tables(conn)
+    now_iso = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    with conn:
+        conn.execute(
+            "UPDATE care_followups SET followup_count = 0, updated_at = ? WHERE customer_id = ? AND followup_count > 0",
+            (now_iso, customer_id.strip()),
+        )
+
+
+def record_care_outbound_for_followup(
+    conn: sqlite3.Connection,
+    *,
+    customer_id: str,
+    display_name: str,
+    out_texts: Sequence[str],
+    turn_reason: str = "",
+    now_utc: datetime | None = None,
+) -> None:
+    """Track an outbound admin reply for +24h / +48h LINE OA auto follow-up."""
+    _ensure_auxiliary_tables(conn)
+    now_iso = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    joined = "\n".join(str(t) for t in (out_texts or ()))
+    steps_flag = 1 if (
+        any(STANDALONE_PARTNER_CODE_RE.fullmatch(str(t).strip()) for t in (out_texts or ()))
+        or "ส่งเลข MT5" in joined
+        or "เปลี่ยน Partner" in joined
+        or "ช่องรหัสพันธมิตร" in joined
+    ) else 0
+    verified_flag = 1 if (
+        "stage5" in str(turn_reason or "").lower()
+        or "อยู่ในระบบรับรีเบตแล้ว" in joined
+        or "ยืนยันบัญชี" in joined
+    ) else 0
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO care_followups(
+                customer_id, display_name, followup_count, steps_sent, verified_done, is_rebate_hold, last_out_at, last_followup_at, updated_at
+            ) VALUES (?, ?, 0, ?, ?, 0, ?, '', ?)
+            ON CONFLICT(customer_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                followup_count = 0,
+                steps_sent = CASE WHEN excluded.steps_sent = 1 THEN 1 ELSE care_followups.steps_sent END,
+                verified_done = CASE WHEN excluded.verified_done = 1 THEN 1 ELSE care_followups.verified_done END,
+                is_rebate_hold = 0,
+                last_out_at = excluded.last_out_at,
+                updated_at = excluded.updated_at
+            """,
+            (customer_id.strip(), display_name.strip() or customer_id.strip(), steps_flag, verified_flag, now_iso, now_iso),
+        )
+
+
+def mark_care_followup_hold(conn: sqlite3.Connection, *, customer_id: str, display_name: str, now_utc: datetime | None = None) -> None:
+    """Suppress +24h/+48h auto follow-ups on escalated or held `@mooniex` rebate cases."""
+    _ensure_auxiliary_tables(conn)
+    now_iso = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+    with conn:
+        conn.execute(
+            """
+            INSERT INTO care_followups(
+                customer_id, display_name, followup_count, steps_sent, verified_done, is_rebate_hold, last_out_at, last_followup_at, updated_at
+            ) VALUES (?, ?, 0, 0, 0, 1, ?, '', ?)
+            ON CONFLICT(customer_id) DO UPDATE SET
+                is_rebate_hold = 1,
+                updated_at = excluded.updated_at
+            """,
+            (customer_id.strip(), display_name.strip() or customer_id.strip(), now_iso, now_iso),
+        )
 
 
 def mark_care_standby(
@@ -1206,9 +1289,17 @@ def run_hourly_batch(
     allow_default_live_screenshot = read_oa_fn is care_inbox.read_oa_chat_local
 
     if fetch_oa_fn is care_inbox.fetch_oa_list_local:
-        fetch_oa_fn = functools.partial(care_inbox.fetch_oa_list_local, account_slug=profile.account_slug)
+        fetch_oa_fn = functools.partial(
+            care_inbox.fetch_oa_list_local,
+            account_slug=profile.account_slug,
+            shared_session=shared_session,
+        )
     if read_oa_fn is care_inbox.read_oa_chat_local:
-        read_oa_fn = functools.partial(care_inbox.read_oa_chat_local, account_slug=profile.account_slug)
+        read_oa_fn = functools.partial(
+            care_inbox.read_oa_chat_local,
+            account_slug=profile.account_slug,
+            shared_session=shared_session,
+        )
     if drain_fn is care_outbox.drain_outbox_winbox:
         drain_fn = functools.partial(
             care_outbox.drain_outbox_winbox,
@@ -1386,6 +1477,7 @@ def run_hourly_batch(
                     dname,
                     out_path=shot_file,
                     account_slug=profile.account_slug,
+                    shared_session=shared_session,
                 )
             return ""
 
@@ -1600,8 +1692,17 @@ def run_hourly_batch(
                             )
 
             # Arm 15m sliding / 60m hard-cap Gear-2 standby on active replies; exit immediately on escalation or closing!
+            reset_care_followup(conn, customer_id=cid, now_utc=now_utc)
             standby_until = None
             if applied.get("status") == "reply":
+                record_care_outbound_for_followup(
+                    conn,
+                    customer_id=cid,
+                    display_name=dname,
+                    out_texts=out_texts,
+                    turn_reason=turn_reason_used,
+                    now_utc=now_utc,
+                )
                 if _is_closing_completion(turn_reason_used, out_texts):
                     clear_care_standby(conn, customer_id=cid)
                 elif standby_seconds > 0:
@@ -1621,6 +1722,7 @@ def run_hourly_batch(
                     )
             elif str(applied.get("status") or "").startswith(("escalate", "held")):
                 clear_care_standby(conn, customer_id=cid)
+                mark_care_followup_hold(conn, customer_id=cid, display_name=dname, now_utc=now_utc)
 
             upstream_ids = [int(r["id"]) for r in crows if not r.get("oa_thread_key")]
             if upstream_ids:
@@ -1652,6 +1754,215 @@ def run_hourly_batch(
         "round_id": round_id,
         "debounced_customers": debounced_customers,
         "threads": processed_threads,
+        "drain": drain_res,
+    }
+
+
+def run_line_oa_followup_batch(
+    *,
+    db_path: Path | None = None,
+    account_slug: str = "black_liquidity",
+    live_send: bool = False,
+    force_outside_hours: bool = False,
+    coo_box: str = care_outbox.DEFAULT_COO_BOX,
+    hold_mooniex_rebate_cases: bool | None = None,
+    shared_session: Any | None = None,
+    read_oa_fn: Callable[..., dict[str, Any]] | None = None,
+    drain_fn: Callable[..., dict[str, Any]] = care_outbox.drain_outbox_winbox,
+    max_per_run: int = 5,
+    clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> dict[str, Any]:
+    """LINE OA +24h and +48h auto follow-up (`max 2`, hard stop at 2, reset to 0 on customer reply).
+
+    Strictly skips pending escalations, verified accounts, and held `@mooniex` rebate cases.
+    Re-checks live OA chat (`last_direction == 'out'`) before sending so a customer who already
+    replied never gets a stale follow-up.
+    """
+    profile = get_channel_profile(account_slug)
+    eff_db_path = Path(db_path) if db_path is not None else profile.default_db_path
+    eff_hold_mooniex_rebate = _is_mooniex_rebate_hold_active(hold_mooniex_rebate_cases)
+    now_utc = clock_fn().astimezone(timezone.utc)
+    now_th = now_utc.astimezone(TH)
+    if not force_outside_hours and not profile.is_within_operating_hours(now_th):
+        return {
+            "ok": True,
+            "account_slug": profile.account_slug,
+            "status": "outside_operating_hours",
+            "followed_up_count": 0,
+        }
+
+    conn, outbox, _ = care_outbox.open_runtime(eff_db_path, account_slug=profile.account_slug)
+    due_rows: list[dict[str, Any]] = []
+    try:
+        _ensure_auxiliary_tables(conn)
+        live_enabled = live_send and outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
+        raw_cands = conn.execute(
+            """
+            SELECT customer_id, display_name, followup_count, steps_sent, verified_done, is_rebate_hold, last_out_at, last_followup_at
+            FROM care_followups
+            WHERE followup_count < 2
+              AND verified_done = 0
+              AND is_rebate_hold = 0
+            ORDER BY last_out_at ASC
+            """
+        ).fetchall()
+        for r in raw_cands:
+            cid, dname, fu_cnt, steps_sent, _ver, _hold, last_out_at, last_fu_at = (
+                str(r[0]),
+                str(r[1]),
+                int(r[2] or 0),
+                int(r[3] or 0),
+                int(r[4] or 0),
+                int(r[5] or 0),
+                str(r[6] or ""),
+                str(r[7] or ""),
+            )
+            # Skip any customer with an open/pending escalation
+            has_esc = conn.execute(
+                "SELECT 1 FROM care_escalations WHERE customer_id=? AND state='pending' LIMIT 1",
+                (cid,),
+            ).fetchone()
+            if has_esc:
+                continue
+            if profile.account_slug == "mooniex" and eff_hold_mooniex_rebate:
+                in_rows = conn.execute(
+                    "SELECT text FROM care_queue WHERE customer_id=? ORDER BY received_at DESC LIMIT 10",
+                    (cid,),
+                ).fetchall()
+                if any(MOONIEX_REBATE_CASE_RE.search(str(ir[0] or "")) for ir in in_rows):
+                    continue
+
+            anchor_str = last_fu_at if (fu_cnt > 0 and last_fu_at) else last_out_at
+            anchor_dt = _parse_iso_utc(anchor_str)
+            if anchor_dt is None:
+                continue
+            elapsed_h = (now_utc - anchor_dt).total_seconds() / 3600.0
+            req_h = 24.0 if fu_cnt == 0 else 48.0
+            if elapsed_h >= req_h:
+                due_rows.append(
+                    {
+                        "customer_id": cid,
+                        "display_name": dname,
+                        "followup_count": fu_cnt,
+                        "steps_sent": steps_sent,
+                        "elapsed_hours": round(elapsed_h, 2),
+                    }
+                )
+    finally:
+        conn.close()
+
+    if not due_rows:
+        return {
+            "ok": True,
+            "account_slug": profile.account_slug,
+            "status": "idle_no_due_followups",
+            "candidate_count": 0,
+            "followed_up_count": 0,
+            "checked": [],
+        }
+
+    eff_read_oa = read_oa_fn
+    if eff_read_oa is None and live_enabled:
+        eff_read_oa = functools.partial(
+            care_inbox.read_oa_chat_local,
+            account_slug=profile.account_slug,
+            shared_session=shared_session,
+        )
+
+    checked: list[dict[str, Any]] = []
+    enqueued_count = 0
+    conn, outbox, _ = care_outbox.open_runtime(eff_db_path, account_slug=profile.account_slug)
+    try:
+        _ensure_auxiliary_tables(conn)
+        for item in due_rows[: max(1, int(max_per_run))]:
+            cid = item["customer_id"]
+            dname = item["display_name"]
+            fu_cnt = item["followup_count"]
+            if eff_read_oa is not None:
+                oa_chat = eff_read_oa(dname, download_media=False)
+                if oa_chat.get("ok") and oa_chat.get("last_direction") == "in":
+                    reset_care_followup(conn, customer_id=cid, now_utc=now_utc)
+                    checked.append({**item, "action": "suppressed_peer_replied", "followup_count_after": 0})
+                    continue
+
+            if fu_cnt == 0:
+                text = (
+                    "เป็นไงบ้างครับ ติดขั้นตอนไหนหรือทำไม่เป็น แจ้งได้เลยนะครับ"
+                    if item["steps_sent"]
+                    else "สะดวกเทรดโบรกไหน หรือมีพอร์ตอยู่แล้วแจ้งผมทิ้งไว้ได้เลยนะครับ เดี๋ยวช่วยเช็กสิทธิ์ให้ครับ"
+                )
+                stage_tag = "followup_24h"
+            else:
+                text = "ยังสนใจอยู่ไหมครับ ถ้าติดตรงไหนให้แอดมินช่วยดูให้ได้นะครับ"
+                stage_tag = "followup_48h"
+
+            if not live_enabled:
+                checked.append({**item, "action": "would_followup", "stage": stage_tag, "text": text})
+                continue
+
+            idem = care_outbox.make_idempotency_key(
+                profile.channel_basic_id,
+                cid,
+                f"{stage_tag}:{fu_cnt + 1}",
+                now_utc.isoformat()[:13],
+            )
+            out_id, _ = outbox.enqueue(
+                idempotency_key=idem,
+                recipient_id=cid,
+                recipient_display_name=dname,
+                message_kind="care_reply",
+                payload=[{"type": "text", "text": text}],
+                reply_token=None,
+                channel_basic_id=profile.channel_basic_id,
+            )
+            now_iso = now_utc.isoformat()
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE care_followups
+                    SET followup_count = followup_count + 1,
+                        last_followup_at = ?,
+                        last_out_at = ?,
+                        updated_at = ?
+                    WHERE customer_id = ?
+                    """,
+                    (now_iso, now_iso, now_iso, cid),
+                )
+            enqueued_count += 1
+            checked.append(
+                {
+                    **item,
+                    "action": "followed_up",
+                    "stage": stage_tag,
+                    "outbox_id": out_id,
+                    "followup_count_after": fu_cnt + 1,
+                    "text": text,
+                }
+            )
+    finally:
+        conn.close()
+
+    drain_res = None
+    if enqueued_count > 0 and live_enabled:
+        if drain_fn is care_outbox.drain_outbox_winbox:
+            drain_res = drain_fn(
+                db_path=eff_db_path,
+                live=True,
+                coo_box=coo_box,
+                account_slug=profile.account_slug,
+                keep_tab_warm=True,
+                shared_session=shared_session,
+            )
+        else:
+            drain_res = drain_fn(db_path=eff_db_path, live=True, coo_box=coo_box)
+
+    return {
+        "ok": True,
+        "account_slug": profile.account_slug,
+        "status": "processed_followups",
+        "candidate_count": len(due_rows),
+        "followed_up_count": sum(1 for c in checked if c["action"] in ("followed_up", "would_followup")),
+        "checked": checked,
         "drain": drain_res,
     }
 

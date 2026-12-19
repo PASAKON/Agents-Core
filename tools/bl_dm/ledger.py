@@ -263,6 +263,8 @@ class DMLedger:
             ("last_followup_at", "TEXT"),
             ("last_handled_preview", "TEXT"),
             ("standby_until", "TEXT"),
+            ("tutorial_video_shared_at", "TEXT"),
+            ("tutorial_video_url", "TEXT"),
         ):
             if col_name not in existing_cols:
                 self._conn.execute(f"ALTER TABLE conversations ADD COLUMN {col_name} {col_ddl}")
@@ -684,6 +686,51 @@ class DMLedger:
         )
         self._conn.commit()
         updated = self.get_conversation(user_handle=user_handle)
+        assert updated is not None
+        return updated
+
+    def has_shared_tutorial_video(
+        self,
+        user_handle: str,
+        *,
+        external_id: str | None = None,
+    ) -> bool:
+        """True if a tutorial TikTok video card was already shared into this conversation."""
+        conv = self.get_conversation(user_handle=user_handle, external_id=external_id)
+        if conv is None:
+            return False
+        return bool(str(conv.get("tutorial_video_shared_at") or "").strip())
+
+    def record_tutorial_video_shared(
+        self,
+        user_handle: str,
+        video_url: str,
+        *,
+        external_id: str | None = None,
+        now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        """Stamp `tutorial_video_shared_at` and `tutorial_video_url` so a clip is never shared twice."""
+        ts = now_iso or utc_now_iso()
+        conv = self.get_conversation(user_handle=user_handle, external_id=external_id)
+        if conv is None:
+            conv = self.upsert_conversation(
+                user_handle,
+                external_id=external_id,
+                stage="replied",
+                now_iso=ts,
+            )
+        self._conn.execute(
+            """
+            UPDATE conversations
+            SET tutorial_video_shared_at = ?,
+                tutorial_video_url = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (ts, str(video_url or "").strip()[:300], ts, conv["id"]),
+        )
+        self._conn.commit()
+        updated = self.get_conversation(user_handle=conv["user_handle"])
         assert updated is not None
         return updated
 
