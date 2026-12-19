@@ -8,6 +8,7 @@ created_by: agent
 author: {role: cmo, date: "2026-12-13"}
 improved_by:
   - {role: project_head, date: "2026-12-19", what: "Decoded real Spoken PASAKON Voice DNA, millisecond pauses, dynamic volume envelope & 6-Band Studio Mic EQ across 16 viral clips with ElevenLabs scribe_v2 (CEO ruling 2026-12-19)"}
+  - {role: cmo, date: "2026-12-19", what: "Added Selective Smart Audio Overlap J-Cut (--pace-mode smart-overlap --overlap-ms 135) + 6 Protected No-J-Cut Thinking/Countdown/Reveal/UI-Tap/CTA Hold Zones (CEO Q-20261219-1234-5a11)"}
 ---
 
 # MYPASAKON Google Docs Draft & Real Spoken PASAKON Voice Standard
@@ -24,9 +25,16 @@ Use [the Docs template](references/google-docs-template.md), the full quantitati
    - **Authentic viewer addressing (`ทุกคน` -> `เรา` -> `คุณ`, sparse `เพื่อนๆ`):** Open hooks with **`"ทุกคนเชื่อไหมว่า..."` / `"ทุกคนเคยคิดแบบนี้ไหมว่า..."` / `"ทุกคนรู้หรือเปล่าว่า..."`** or a direct stake (*"นี่เป็นเทคนิคที่ผมหากินง่ายที่สุด..."*); use **`"เรา"`** when reasoning together; use **`"คุณ"`** for direct 1-on-1 coaching (*"ให้คุณทำตามแค่นี้"*); use **`"เพื่อนๆ"` at most ONCE per clip** (never every paragraph!). Use `"ผม"` (`~2.3/min`) only for personal proof/honesty (*"ผมพูดตรงๆ นะครับว่า..."*) and drop `"ผม"` during step-by-step instructions.
    - **Thinking-aloud bridges & 1 natural human self-clarification:** Connect thoughts with **`"ก็คือ"`**, **`"เอาจริงๆ แล้ว"`**, **`"เพราะฉะนั้นแล้ว"`**, **`"แน่นอนว่า"`**, and self-confirmations (**`"ใช่ครับ"` / `"ถูกไหมครับ"`**), plus **1 subtle live-human mid-sentence narrow/clarify** per episode (*"คนที่เทรดแพ้มาจำนวนมาก... บางคนนะครับ อาจจะไม่ได้แพ้เพราะกราฟไม่แม่น แต่แพ้ตั้งแต่..."*). Keep everyday trader English loanwords natural (`Time Frame`, `M15`, `Indicator`, `Port`, `Stop Loss`, `Lot`, `Gap`, `TradingView`, `RR หนึ่งต่อสาม`).
 
-3. **Track 2 ElevenLabs `eleven_v4_turbo` Synthesis & Mandatory 6-Band Golf Studio Mic EQ Mastering (`tools/mypasakon_voice_master.py`).**
+3. **Track 2 ElevenLabs `eleven_v4_turbo` Synthesis, Mandatory 6-Band Golf Studio Mic EQ, & Selective Smart Audio Overlap J-Cut (`tools/mypasakon_voice_master.py`).**
    - Synthesize with `voice_id="JsGBqUZeHzHwzdyan0af"`, `model_id="eleven_v4_turbo"`, `voice_settings={"stability": 0.40, "similarity_boost": 0.85, "speed": 1.02}` in **`2–4` beat-aligned chunks (`<= 650` spoken chars / `<= 42 s` per call)** with Thai numbers spelled naturally for speech.
-   - **HARD:** Never deliver raw ElevenLabs audio or cut low end at `70 Hz`; always master every Track 2 voice track through `tools/mypasakon_voice_master.py master` and confirm `verify-eq` shows `mean_abs_tonal_error_db <= 1.0 dB` (`Why hard:` raw `eleven_v4_turbo` lacks `-5.78 dB` of Golf's `90–250 Hz` studio-mic chest warmth, carries `+2.94 dB` of synthetic `5.5–12 kHz` AI hiss, and lacks his `+2.09 dB` post-pause emphasis surge and `-2.34 dB` phrase-tail decay — CEO ruling 2026-12-19).
+   - **HARD — 6-Band Mic EQ + Selective Smart J-Cut Pacing (`Q-20261219-1234-5a11`):** Never deliver raw un-paced ElevenLabs audio; always master Track 2 narration through `tools/mypasakon_voice_master.py master --pace-mode smart-overlap --overlap-ms 135` (with `--hold-ranges` on any custom UI-tap or quiz window) and confirm `verify-eq` shows `mean_abs_tonal_error_db <= 1.0 dB`.
+   - **Selective Smart J-Cut vs Thinking-Pause Rule (CEO ruling 2026-12-19):** Use 2-track checkerboard Audio Overlap J-Cut (`75–135 ms` tail overlap across `>= 155 ms` sentence breaks, protecting `< 115 ms` Thai internal stop-consonant closures like `พอร์ตแตก`, `กดออเดอร์`, `ตัดขาดทุน`) on normal explanatory dialogue to cut runtime by `~12–15%`, **EXCEPT on the 6 Protected Hold Zones where J-Cut overlap is FORBIDDEN**:
+     1. **Thinking & Countdowns (`3... 2... 1...`, `"ลองทายดู..."`, `"ลองคำนวณตามผมนะ..."`):** Keep full `450–800 ms` thinking pauses so the viewer mentally participates.
+     2. **Shock Number / Twist Landings (`"เงินหาย 2 แสนล้าน..."`, `"ห้ามหายเกิน 2% เด็ดขาด"`):** Hold `300–450 ms` right before/after the shock figure (and impact SFX) so the number sinks in.
+     3. **Live Screen / App Button Tap Windows (`MT5`, `TradingView`, `XM`, `Exness` UI callouts):** Hold `250–400 ms` so the viewer's eyes locate the callout box and see the click/zoom settle (for pure step-by-step app tutorials, use `--pace-mode dead-air`).
+     4. **Rhetorical Viewer Questions (`"ทุกคนเคยเจออาการนี้หรือเปล่า..."`, `"รู้ไหมครับว่าทำไม..."`):** Hold `250–350 ms` after the question so the viewer answers internally before the reveal.
+     5. **Hook-to-Body Act Reset (`~3.5–5.5 s` transition slash-wipe / whoosh SFX):** Keep a clean `220–280 ms` breath reset so narration does not clash with transition SFX.
+     6. **Final Closing CTA (`5–7 s` ending takeaway / comment prompt):** Keep natural `180–280 ms` human warmth (`"พิมพ์บอกกันหน่อยนะ"`) so the close feels calm and trustworthy, never rushed.
 
 4. **Good vs Bad Spoken PASAKON Script Check.**
    - **BAD (AI-printed dialogue — rejected):**

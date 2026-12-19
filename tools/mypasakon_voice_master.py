@@ -369,6 +369,24 @@ def raised_cosine_fade_out(n: int, power: float = 1.0) -> np.ndarray:
     return curve.astype(np.float32)
 
 
+def parse_hold_ranges(spec: str) -> list[tuple[float, float]]:
+    """Parse '--hold-ranges "3.8-5.2,18.0-20.5"' into sorted [(start_s, end_s), ...]."""
+    if not spec or not spec.strip():
+        return []
+    ranges: list[tuple[float, float]] = []
+    for tok in re.split(r"[,;\s]+", spec.strip()):
+        if not tok:
+            continue
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*[-:]\s*(\d+(?:\.\d+)?)$", tok)
+        if not m:
+            raise ValueError(f"Invalid --hold-ranges token '{tok}' (expected 'start-end' in seconds, e.g. '3.8-5.2')")
+        t0, t1 = float(m.group(1)), float(m.group(2))
+        if t1 < t0:
+            t0, t1 = t1, t0
+        ranges.append((t0, t1))
+    return sorted(ranges)
+
+
 def apply_pace_edit(
     pcm: np.ndarray,
     sr: int = 48000,
@@ -376,19 +394,24 @@ def apply_pace_edit(
     dead_air_gap_ms: float = 25.0,
     overlap_ms: float = 135.0,
     min_silence_ms: float | None = None,
+    hold_ranges_spec: str = "",
+    dramatic_pause_ms: float = 520.0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """
     Apply broadcast dialogue pacing while protecting Thai stop-consonant closures (70-114ms inside
     compound words like 'พอร์ตแตก', 'กดออเดอร์', 'ตัดขาดทุน', 'เด็ดขาด', 'สองแก้ว'):
-      - 'natural':  no secondary cut.
-      - 'dead-air': Mode A Tight Butt-Cut — splits on silence >= 115ms (default) down to ~25ms micro-breaths
-                    with ±5ms zero-crossing snap + 10ms raised-cosine fades.
-      - 'overlap':  Mode B 2-Track Checkerboard Dialogue Overlap (Audio J-Cut) — detects all >=115ms pauses:
-                    * Minor sub-clause pauses (115-154ms) or short interjections (<480ms): tight butt-cut (20ms gap).
-                    * True sentence/clause endings (orig_gap_ms >= 155ms & both phrases >= 480ms): 2-track J-cut
-                      overlapping 110-140ms on open/long tails ('นะครับ/เนี่ย/เลย/นะฮะ/ไหว/พอ') or 75-85ms on
-                      checked stop endings, with smooth tail-duck fade-out so Pace B is ~2s tighter than Pace A
-                      with unmistakable pro dialogue flow and 100% crisp Thai compound words.
+      - 'natural':       no secondary cut.
+      - 'dead-air':      Mode A Tight Butt-Cut — splits on silence >= 115ms down to ~25ms micro-breaths.
+      - 'overlap':       Mode B 2-Track Checkerboard Dialogue Overlap (Audio J-Cut) across all >=155ms breaths.
+      - 'smart-overlap': CEO-approved Pro J-Cut WITH Thinking / Dramatic / Countdown / CTA Protection:
+                         * Explicit --hold-ranges ("3.8-5.2,18.0-20.5"): preserves natural 280-750ms pause.
+                         * Dramatic/Shock/UI pause (true_gap_ms >= dramatic_pause_ms, default 520ms): preserves 340-650ms.
+                         * Countdown / Short Beat Sequence (>=2 consecutive short islands <650ms, e.g. '3.. 2.. 1..'):
+                           preserves natural 350-650ms beat gap (never overlaps or crushes to 20ms).
+                         * Hook-End Pivot (longest pause in 3.2-5.8s) & Final Closing CTA (final major pause before closing line):
+                           clean breath reset 220-280ms (no J-cut) for scene-transition SFX & trustworthy CTA close.
+                         * Normal Body Narrative (155ms <= true_gap < dramatic_pause_ms): full 2-track J-cut (75-135ms).
+                         * Sub-phrase (115-154ms): tight 20ms gap; <115ms: preserves Thai stop-consonant closures 100%.
     """
     if pace_mode == "natural":
         return pcm, {"pace_mode": "natural", "duration_in_s": round(len(pcm) / sr, 2), "duration_out_s": round(len(pcm) / sr, 2)}
@@ -430,24 +453,110 @@ def apply_pace_edit(
             "duration_out_s": round(len(out) / sr, 2),
         }
 
-    if pace_mode == "overlap":
+    if pace_mode in ("overlap", "smart-overlap"):
         segs: list[np.ndarray] = [pcm[s0:s1].copy() for (s0, s1) in islands]
+        seg_durs_ms: list[float] = [len(s) * 1000.0 / sr for s in segs]
         overlaps_used_ms: list[float] = []
         tight_gaps_count = 0
+        protected_holds: list[dict[str, Any]] = []
         starts: list[int] = [lead_pad]
         tight_gap_samples = int(round(20.0 * sr / 1000.0))  # 20ms tight butt-cut for minor <155ms breaths & short tags
+
+        hold_ranges = parse_hold_ranges(hold_ranges_spec) if pace_mode == "smart-overlap" else []
+        hook_pivot_idx = -1
+        cta_close_idx = -1
+
+        if pace_mode == "smart-overlap" and len(islands) >= 3:
+            # Rule (b1) Hook-End Pivot: longest real pause whose outgoing phrase ends within [3.2s, 5.8s]
+            best_hook_gap = -1.0
+            for idx in range(1, len(islands)):
+                prev_end_s = islands[idx - 1][1] / sr
+                true_gap_ms = max(0.0, (islands[idx][0] - islands[idx - 1][1]) * 1000.0 / sr) + 27.0
+                if 3.2 <= prev_end_s <= 5.8 and true_gap_ms >= 150.0 and true_gap_ms > best_hook_gap:
+                    best_hook_gap = true_gap_ms
+                    hook_pivot_idx = idx
+
+            # Rule (b2) Final Closing CTA: last major sentence boundary (>=150ms true pause) before the closing CTA phrase
+            total_dur_s = len(pcm) / sr
+            for idx in range(len(islands) - 1, 0, -1):
+                prev_end_s = islands[idx - 1][1] / sr
+                true_gap_ms = max(0.0, (islands[idx][0] - islands[idx - 1][1]) * 1000.0 / sr) + 27.0
+                if true_gap_ms >= 150.0 and prev_end_s >= max(6.0, total_dur_s - 9.0):
+                    cta_close_idx = idx
+                    break
+            if cta_close_idx < 0:
+                cta_close_idx = len(islands) - 1
 
         for idx in range(1, len(segs)):
             prev_seg = segs[idx - 1]
             cur_seg = segs[idx]
-            prev_ms = len(prev_seg) * 1000.0 / sr
-            cur_ms = len(cur_seg) * 1000.0 / sr
+            prev_ms = seg_durs_ms[idx - 1]
+            cur_ms = seg_durs_ms[idx]
             orig_gap_ms = max(0.0, (islands[idx][0] - islands[idx - 1][1]) * 1000.0 / sr)
+            # True acoustic silence gap before 12ms+15ms=27ms consonant-guard padding
+            true_gap_ms = orig_gap_ms + 27.0
+            prev_end_s = islands[idx - 1][1] / sr
+            cur_start_s = islands[idx][0] / sr
+
+            if pace_mode == "smart-overlap":
+                hold_reason = ""
+                hold_gap_ms = 0.0
+
+                # 1) Explicit --hold-ranges ("3.8-5.2,18.0-20.5") on real inter-phrase pauses (>=165ms)
+                for h0, h1 in hold_ranges:
+                    if prev_end_s <= (h1 + 0.03) and cur_start_s >= (h0 - 0.03) and true_gap_ms >= 165.0:
+                        hold_reason = f"hold_range({h0:.2f}-{h1:.2f}s)"
+                        hold_gap_ms = max(280.0, min(750.0, true_gap_ms))
+                        break
+
+                # 2) Intentional Dramatic / Shock / UI Pause (true_gap_ms >= dramatic_pause_ms, default 520ms)
+                if not hold_reason and true_gap_ms >= dramatic_pause_ms:
+                    hold_reason = "dramatic_thinking_pause"
+                    hold_gap_ms = max(340.0, min(650.0, true_gap_ms * 0.90))
+
+                # 3) Rule (a) Countdown / Short Beat Sequence Guard (>=2 consecutive short islands < 650ms
+                #    separated by intentional beat pauses >= 240ms, e.g. 'สาม... สอง... หนึ่ง...')
+                if not hold_reason and true_gap_ms >= 240.0:
+                    consec_short = (
+                        (prev_ms < 650.0 and cur_ms < 650.0)
+                        or (prev_ms < 650.0 and idx >= 2 and seg_durs_ms[idx - 2] < 650.0)
+                        or (cur_ms < 650.0 and (idx + 1) < len(segs) and seg_durs_ms[idx + 1] < 650.0)
+                    )
+                    if consec_short:
+                        hold_reason = "countdown_short_beat_sequence"
+                        hold_gap_ms = max(350.0, min(650.0, true_gap_ms))
+
+                # 4) Rule (b) Hook-End Pivot (3.2-5.8s) & Final Closing CTA clean breath reset (220-280ms)
+                if not hold_reason and idx == hook_pivot_idx:
+                    hold_reason = "hook_end_pivot_reset"
+                    hold_gap_ms = max(220.0, min(280.0, true_gap_ms))
+                if not hold_reason and idx == cta_close_idx:
+                    hold_reason = "final_closing_cta_reset"
+                    hold_gap_ms = max(220.0, min(280.0, true_gap_ms))
+
+                if hold_reason:
+                    if len(prev_seg) > fade_10ms * 2:
+                        segs[idx - 1][-fade_10ms:] *= raised_cosine_fade_out(fade_10ms)
+                    # Subtract 27ms already included in padded island tails so acoustic pause matches hold_gap_ms
+                    eff_pad_ms = max(160.0, hold_gap_ms - 27.0)
+                    next_start = starts[idx - 1] + len(prev_seg) + int(round(eff_pad_ms * sr / 1000.0))
+                    starts.append(next_start)
+                    protected_holds.append(
+                        {
+                            "boundary_idx": idx,
+                            "orig_time_s": round(prev_end_s, 2),
+                            "reason": hold_reason,
+                            "orig_true_gap_ms": round(true_gap_ms, 1),
+                            "kept_gap_ms": round(hold_gap_ms, 1),
+                        }
+                    )
+                    continue
 
             # Note: detect_consonant_safe_islands already adds 12ms pre-pad + 15ms post-pad (= 27ms),
-            # so orig_gap_ms >= 120ms between padded islands equals >= 147ms true silence (all real clause/sentence breaths).
-            if orig_gap_ms < 120.0 or prev_ms < 450.0 or cur_ms < 450.0:
-                # Minor breath (115-146ms raw) or short interjection ('ใช่ครับ', 'ก็คือ'): tight 20ms butt-cut (no overlap)
+            # so orig_gap_ms >= 128ms between padded islands equals >= 155ms true silence (all real clause/sentence breaths).
+            min_orig_for_jcut = 128.0 if pace_mode == "smart-overlap" else 120.0
+            if orig_gap_ms < min_orig_for_jcut or prev_ms < 450.0 or cur_ms < 450.0:
+                # Minor sub-phrase breath (115-154ms raw) or isolated short tag ('ใช่ครับ', 'ก็คือ'): tight 20ms butt-cut
                 if len(prev_seg) > fade_10ms * 2:
                     segs[idx - 1][-fade_10ms:] *= raised_cosine_fade_out(fade_10ms)
                 next_start = starts[idx - 1] + len(prev_seg) + tight_gap_samples
@@ -496,19 +605,24 @@ def apply_pace_edit(
         if peak > 0.96:
             mixed *= float(0.96 / peak)
 
-        return mixed, {
-            "pace_mode": "overlap",
+        stats_out: dict[str, Any] = {
+            "pace_mode": pace_mode,
             "min_silence_ms": eff_min_sil,
             "tracks": 2,
             "islands_count": len(segs),
             "jcuts_applied": len(overlaps_used_ms),
             "tight_gaps_for_short_words": tight_gaps_count,
+            "protected_holds_count": len(protected_holds),
             "requested_overlap_ms": overlap_ms,
             "effective_overlap_median_ms": round(float(np.median(overlaps_used_ms)), 1) if overlaps_used_ms else 0.0,
             "effective_overlap_min_max_ms": [min(overlaps_used_ms), max(overlaps_used_ms)] if overlaps_used_ms else [0.0, 0.0],
             "duration_in_s": round(len(pcm) / sr, 2),
             "duration_out_s": round(len(mixed) / sr, 2),
         }
+        if pace_mode == "smart-overlap":
+            stats_out["dramatic_pause_ms"] = dramatic_pause_ms
+            stats_out["protected_holds"] = protected_holds
+        return mixed, stats_out
 
     raise ValueError(f"Unsupported pace_mode: {pace_mode}")
 
@@ -749,10 +863,12 @@ def cmd_master(args: argparse.Namespace) -> int:
             shaped_pcm = raw_pcm
             env_stats = {"skipped": True}
         else:
+            # When smart-overlap is active, allow intentional dramatic pauses up to 750ms through envelope shaping
+            eff_max_pause = max(args.max_pause_ms, 750.0) if args.pace_mode == "smart-overlap" else args.max_pause_ms
             shaped_pcm, env_stats = shape_dynamic_phrase_envelope(
                 raw_pcm,
                 sr=48000,
-                max_pause_ms=args.max_pause_ms,
+                max_pause_ms=eff_max_pause,
                 hook_boost_db=args.hook_boost_db,
                 emphasis_attack_db=args.emphasis_attack_db,
                 tail_decay_db=args.tail_decay_db,
@@ -765,6 +881,8 @@ def cmd_master(args: argparse.Namespace) -> int:
                 pace_mode=args.pace_mode,
                 dead_air_gap_ms=args.dead_air_gap_ms,
                 overlap_ms=args.overlap_ms,
+                hold_ranges_spec=args.hold_ranges,
+                dramatic_pause_ms=args.dramatic_pause_ms,
             )
         else:
             pace_stats = {"pace_mode": "natural"}
@@ -837,6 +955,8 @@ def cmd_pace(args: argparse.Namespace) -> int:
             dead_air_gap_ms=args.dead_air_gap_ms,
             overlap_ms=args.overlap_ms,
             min_silence_ms=args.min_silence_ms,
+            hold_ranges_spec=args.hold_ranges,
+            dramatic_pause_ms=args.dramatic_pause_ms,
         )
         paced_wav = work / "paced.wav"
         write_48k_wav(paced_wav, paced_pcm, sr=48000)
@@ -916,21 +1036,30 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--hook-boost-db", type=float, default=0.45)
     m.add_argument("--emphasis-attack-db", type=float, default=1.55)
     m.add_argument("--tail-decay-db", type=float, default=-1.75)
-    m.add_argument("--pace-mode", choices=["natural", "dead-air", "overlap"], default="natural", help="Dialogue pacing mode: natural, dead-air (20-30ms butt-cut), or overlap (2-track J-cut)")
+    m.add_argument(
+        "--pace-mode",
+        choices=["natural", "dead-air", "overlap", "smart-overlap"],
+        default="natural",
+        help="Dialogue pacing mode: natural, dead-air, overlap, or smart-overlap (CEO standard: J-cut + Thinking/Countdown/CTA protection)",
+    )
     m.add_argument("--dead-air-gap-ms", type=float, default=25.0, help="Remaining micro-breath gap in ms for --pace-mode dead-air (default: 25)")
-    m.add_argument("--overlap-ms", type=float, default=135.0, help="Target tail overlap in ms for --pace-mode overlap (default: 135)")
+    m.add_argument("--overlap-ms", type=float, default=135.0, help="Target tail overlap in ms for overlap/smart-overlap (default: 135)")
+    m.add_argument("--hold-ranges", default="", help="Comma-separated time ranges in sec protected from J-cut (e.g. '3.8-5.2,18.0-20.5')")
+    m.add_argument("--dramatic-pause-ms", type=float, default=520.0, help="Original pause >= this ms is auto-protected as a thinking/dramatic pause in smart-overlap (default: 520)")
     m.add_argument("--eq-chain", default="", help="Override FFmpeg EQ/compressor filter chain")
     m.add_argument("--static-eq", action="store_true", help="Use fixed static EQ curve instead of closed-loop adaptive 6-band match")
     m.add_argument("--no-envelope", action="store_true", help="Skip Python dynamic phrase-envelope shaping")
     m.set_defaults(func=cmd_master)
 
-    pc = sub.add_parser("pace", help="Apply --pace-mode {natural,dead-air,overlap} to an already-mastered audio file (-14 LUFS, TP <= -1.5 dBTP)")
+    pc = sub.add_parser("pace", help="Apply --pace-mode {natural,dead-air,overlap,smart-overlap} to an already-mastered audio file (-14 LUFS, TP <= -1.5 dBTP)")
     pc.add_argument("--input", required=True, help="Already-mastered input audio (.mp3/.wav)")
     pc.add_argument("--output", required=True, help="Output paced audio (.mp3/.wav)")
-    pc.add_argument("--pace-mode", choices=["natural", "dead-air", "overlap"], required=True)
+    pc.add_argument("--pace-mode", choices=["natural", "dead-air", "overlap", "smart-overlap"], required=True)
     pc.add_argument("--dead-air-gap-ms", type=float, default=25.0, help="Remaining micro-breath gap in ms for dead-air mode (default: 25)")
-    pc.add_argument("--overlap-ms", type=float, default=135.0, help="Target J-cut overlap in ms for overlap mode (default: 135)")
-    pc.add_argument("--min-silence-ms", type=float, default=0.0, help="Minimum silence duration in ms (0 = auto: 115ms for dead-air, 150ms for overlap)")
+    pc.add_argument("--overlap-ms", type=float, default=135.0, help="Target J-cut overlap in ms for overlap/smart-overlap mode (default: 135)")
+    pc.add_argument("--hold-ranges", default="", help="Comma-separated time ranges in sec protected from J-cut (e.g. '3.8-5.2,18.0-20.5')")
+    pc.add_argument("--dramatic-pause-ms", type=float, default=520.0, help="Original pause >= this ms is auto-protected as a thinking/dramatic pause in smart-overlap (default: 520)")
+    pc.add_argument("--min-silence-ms", type=float, default=0.0, help="Minimum silence duration in ms (0 = auto 115ms)")
     pc.add_argument("--target-lufs", type=float, default=-14.0)
     pc.add_argument("--target-tp", type=float, default=-1.5)
     pc.add_argument("--json-report", default="", help="Optional JSON report path")
