@@ -45,7 +45,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.care.channels import CareChannelProfile, get_channel_profile  # noqa: E402
-from lib.care.llm_client import HttpPostJsonFn, generate_care_decision  # noqa: E402
+from lib.care.llm_client import (  # noqa: E402
+    HttpPostJsonFn,
+    describe_image_for_lunar,
+    generate_care_decision,
+)
 from lib.care.pipeline import CareGate, TH  # noqa: E402
 from tools import care_inbox, care_outbox  # noqa: E402
 from tools.bl_line_oa.engine import (  # noqa: E402
@@ -1036,6 +1040,7 @@ def _call_lunar_agno_care_turn(
     chron_messages: Sequence[Mapping[str, Any]],
     gate_error_feedback: str | None = None,
     extracted_facts: Mapping[str, Any] | None = None,
+    vision_summary: str = "",
     http_post_fn: HttpPostJsonFn | None = None,
 ) -> dict[str, Any] | None:
     """Invoke `LuNar Agno` (`POST /v1/chat/turn`) with the complete `[USER]`/`[ADMIN]` thread transcript."""
@@ -1062,6 +1067,8 @@ def _call_lunar_agno_care_turn(
         meta["extracted_facts"] = dict(extracted_facts)
     if gate_error_feedback:
         meta["feedback"] = gate_error_feedback
+    if vision_summary and vision_summary.strip():
+        meta["vision_summary"] = vision_summary.strip()
 
     payload = {
         "channel": profile.account_slug,
@@ -1198,9 +1205,19 @@ def invoke_care_llm_turn(
             "_model_used": f"deterministic:bl_lunar:{det_bl.stage}",
         }
 
-    # Primary: LuNar Agno Multi-Agent Team (`http://127.0.0.1:18791/v1/chat/turn`) when active & text-only
+    # Primary: LuNar Agno Multi-Agent Team (`http://127.0.0.1:18791/v1/chat/turn`) for BOTH text and Vision-OCR media turns!
     agno_url = _resolve_lunar_agno_url(env)
-    if agno_url and not media_files:
+    vision_summary = ""
+    if agno_url and media_files:
+        vis_kw: dict[str, Any] = {
+            "channel_context": f"{profile.channel_display_name} ({profile.channel_basic_id})",
+            "env": env,
+        }
+        if http_post_fn is not None:
+            vis_kw["http_post_fn"] = http_post_fn
+        vision_summary = describe_image_for_lunar(media_files, **vis_kw)
+
+    if agno_url and (not media_files or vision_summary):
         agno_dec = _call_lunar_agno_care_turn(
             agno_base_url=agno_url,
             profile=profile,
@@ -1209,6 +1226,7 @@ def invoke_care_llm_turn(
             chron_messages=chron_msgs,
             gate_error_feedback=gate_error_feedback,
             extracted_facts=(det_bl.facts if det_bl is not None else None),
+            vision_summary=vision_summary,
             http_post_fn=http_post_fn,
         )
         if agno_dec is not None:
