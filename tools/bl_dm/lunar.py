@@ -305,8 +305,12 @@ ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE = re.compile(
     re.IGNORECASE,
 )
 ADMIN_SHARED_VIDEO_CONFIRM_AND_BROKER_RE = re.compile(
-    r"ตามคลิปนี้ใช่ไหมครับ.*โบรกไหน",
-    re.IGNORECASE,
+    r"ตามคลิป(?:นี้)?ใช่(?:ไหม|มั้ย)ครับ.*(?:โบรกไหน|โบรคไหน)",
+    re.IGNORECASE | re.DOTALL,
+)
+ADMIN_TURN1_BROKER_CHOICE_RE = re.compile(
+    r"(?:โบรกไหน|โบรคไหน).*(?:XM\s*หรือ\s*Exness|Exness\s*หรือ\s*XM)",
+    re.IGNORECASE | re.DOTALL,
 )
 WALLET_CONFIRM_YES_RE = re.compile(
     r"(?:^ใช่|^ถูกต้อง|^แม่น|^ครับ(?:\s|$)|ใช่ครับ|ใช่ค่ะ|ใช่เลย|ถูกต้องครับ|เอาไปกรอก|ย้ายพาร?์?ทเนอ|สมัครพาร?์?ทเนอ)",
@@ -773,10 +777,21 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
     return facts
 
 
+_SINGLE_CLAUSE_TRAILING_QMARK_RE = re.compile(
+    r"((?:ไหม|มั้ย|มั๊ย|หรือยัง|หรือเปล่า|รึเปล่า|โบรกไหน|โบรคไหน|แบบไหน|เรื่องไหน)(?:ครับ|คะ|คับ)?[^\n?？]{0,48})[?？]+"
+)
+_BROKER_CHOICE_SAME_QUESTION_RE = re.compile(
+    r"((?:โบรกไหน|โบรคไหน)(?:อยู่)?(?:ครับ|คะ|คับ)?)[\s\n]{0,12}(?:ใช้\s*)?(?:XM\s*หรือ\s*Exness|Exness\s*หรือ\s*XM)[^\n]{0,28}?(?:ไหม|มั้ย|มั๊ย|หรือเปล่า|รึเปล่า|\?|？)(?:ครับ|คะ|คับ)?",
+    re.IGNORECASE,
+)
+
+
 def count_questions(text: str) -> int:
     if not text:
         return 0
-    return len(QUESTION_CLAUSE_RE.findall(text))
+    normalized = _BROKER_CHOICE_SAME_QUESTION_RE.sub(r"\1", text)
+    normalized = _SINGLE_CLAUSE_TRAILING_QMARK_RE.sub(r"\1", normalized)
+    return len(QUESTION_CLAUSE_RE.findall(normalized))
 
 
 STANDALONE_COPYABLE_BUBBLE_RE = re.compile(
@@ -829,6 +844,7 @@ def validate_lunar_bubbles(bubbles: Sequence[str]) -> list[str]:
         if (
             ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(joined)
             or ADMIN_SHARED_VIDEO_CONFIRM_AND_BROKER_RE.search(joined)
+            or (ADMIN_TURN1_BROKER_CHOICE_RE.search(joined) and "เคยเทรด" not in joined)
         )
         else 1
     )
@@ -871,6 +887,7 @@ def validate_lunar_reply(text: str) -> list[str]:
         if (
             ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(text)
             or ADMIN_SHARED_VIDEO_CONFIRM_AND_BROKER_RE.search(text)
+            or (ADMIN_TURN1_BROKER_CHOICE_RE.search(text) and "เคยเทรด" not in text)
         )
         else 1
     )

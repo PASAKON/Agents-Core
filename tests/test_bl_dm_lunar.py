@@ -280,6 +280,11 @@ def test_validator_rejects_emojis_banned_glyphs_foreign_script_and_multi_questio
         v.startswith("too_many_questions:")
         for v in validate_lunar_reply("เคยเทรดไหมครับ แล้วตอนนี้ใช้โบรกไหนครับ")
     )
+    # Turn-1 single broker-choice question ('โบรกไหน / XM หรือ Exness') must NOT false-positive as 2 questions
+    assert count_questions("ตอนนี้เทรดใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ?") == 1
+    assert count_questions("ตอนนี้เทรดใช้โบรกไหนอยู่ครับ ใช้ XM หรือ Exness มั้ยครับ") == 1
+    assert validate_lunar_reply("ตอนนี้เทรดใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ") == []
+    assert validate_lunar_reply("สนใจขอรับรีเบตใช่ไหมครับ ตอนนี้เทรดใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ") == []
     assert clean_bubble_text("[This message type isn’t supported. Download TikTok app]") == ""
 
 
