@@ -378,18 +378,27 @@ def test_line_oa_followup_batch_24h_48h_max2_and_skips_mooniex_rebate(tmp_path: 
 
 def test_care_inbox_reuses_pinned_shared_session_without_sync_playwright() -> None:
     from lib.care.channels import get_channel_profile
+    from tools.bl_line_oa.engine import plan_bl_line_oa_turn
 
     class FakePage:
         url = "https://chat.line.biz/U615a2d1b2d5b7f400729095b12606760"
+
+        def wait_for_timeout(self, ms: int) -> None:
+            self.waited = ms
+
+    class FakeDriver:
+        def __init__(self, pg: FakePage) -> None:
+            self._page = pg
 
     class FakeSharedSession:
         def __init__(self) -> None:
             self.switched: list[str] = []
             self.page = FakePage()
 
-        def switch_channel(self, profile: Any) -> FakePage:
+        def switch_channel(self, profile: Any) -> tuple[FakeDriver, float]:
+            # Matches real PinnedMultiTabLineOaSession.switch_channel -> (WinboxPlaywrightDriver, switch_ms)
             self.switched.append(profile.account_slug)
-            return self.page
+            return FakeDriver(self.page), 12.5
 
     sess = FakeSharedSession()
     with care_inbox._open_or_reuse_oa_page(
@@ -398,7 +407,32 @@ def test_care_inbox_reuses_pinned_shared_session_without_sync_playwright() -> No
     ) as (page, reachable):
         assert page is sess.page
         assert reachable is True
+        page.wait_for_timeout(400)
+        assert page.waited == 400
     assert sess.switched == ["black_liquidity"]
+
+    # Bare thank-you sticker after admin reply MUST stay read-silent ('skip'), NOT escalate to COO!
+    dec_sticker = plan_bl_line_oa_turn(
+        [
+            {"direction": "in", "text": "สนใจย้ายพาร์ทเนอร์ Exness ครับ", "kind": "text"},
+            {"direction": "out", "text": "1076642734510546315", "kind": "text"},
+            {"direction": "in", "text": "", "kind": "sticker"},
+        ]
+    )
+    assert dec_sticker.action == "skip"
+    assert dec_sticker.stage == "bare_sticker_silent"
+
+    turn_mn = care_runner.invoke_care_llm_turn(
+        customer_id="U_GOD_STICKER",
+        display_name="GOD",
+        history_data={"messages": [{"direction": "out", "text": "ยินดีครับ", "kind": "text"}]},
+        events_data=[{"message_type": "sticker", "payload": {"text": ""}}],
+        media_dir=Path("/tmp"),
+        media_files=[],
+        account_slug="mooniex",
+    )
+    assert turn_mn["action"] == "skip"
+    assert turn_mn["reason"] == "bare_sticker_silent"
 
 
 def test_bl_comment_reply_default_inbox_resolves_existing_file() -> None:
