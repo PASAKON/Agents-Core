@@ -364,8 +364,9 @@ def test_cli_defense_test_and_run_defense_with_lunar_engine(tmp_path) -> None:
     assert by_cid["0:1:exness_new_req:self"]["reply_kind"] == "stage1b_qualify_rebate_history"
     assert "เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ" in by_cid["0:1:exness_new_req:self"]["first_message_text"]
 
-    assert by_cid["0:1:media_only:self"]["action"] == "needs_human"
-    assert by_cid["0:1:media_only:self"]["reason"] == "video"
+    assert by_cid["0:1:media_only:self"]["action"] == "would_reply"
+    assert by_cid["0:1:media_only:self"]["reply_kind"] == "shared_video_safety_buffer"
+    assert "ขอบคุณสำหรับวิดีโอนะครับ" in by_cid["0:1:media_only:self"]["first_message_text"]
 
     # Also exercise `cli.main(["defense-test", "--engine", "lunar", ...])`
     rc = cli.main(["defense-test", "--engine", "--state-dir", str(state_dir)]) if False else cli.main(

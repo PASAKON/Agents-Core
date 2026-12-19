@@ -45,6 +45,10 @@ if str(ROOT) not in sys.path:
 from lib.care.browser_sender import PinnedMultiTabLineOaSession  # noqa: E402
 from lib.care.channels import CARE_CHANNELS, CareChannelProfile, get_channel_profile  # noqa: E402
 from lib.care.outbox import make_idempotency_key  # noqa: E402
+from lib.channel_video_catalog import (  # noqa: E402
+    ChannelVideoCatalogStore,
+    sync_channel_videos,
+)
 from lib.crm.central_crm import CentralCrmStore  # noqa: E402
 from tools import care_inbox, care_outbox, care_runner  # noqa: E402
 from tools.bl_dm.ledger import DMLedger  # noqa: E402
@@ -679,6 +683,8 @@ class LunarGatewayService:
         goal_watchdog_fn: Callable[..., dict[str, Any]] | None = None,
         bl_dm_state_dir: Path = BL_DM_STATE_DIR_CONTABO,
         crm_store: CentralCrmStore | None = None,
+        video_catalog_store: ChannelVideoCatalogStore | None = None,
+        video_sync_fn: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         if not api_key or len(api_key.strip()) < 16:
             raise ValueError("api_key must be at least 16 characters")
@@ -703,6 +709,10 @@ class LunarGatewayService:
             sqlite_path=(proposals_db.parent / "central_crm.sqlite3") if not (os.environ.get("ORG_DB_URL") or "").strip() else None,
             skills_root=self.skills_root,
         )
+        self.video_catalog_store = video_catalog_store or ChannelVideoCatalogStore(
+            sqlite_path=proposals_db.parent / "channel_videos.sqlite3"
+        )
+        self.video_sync_fn = video_sync_fn
 
     def _check_auth(self, headers: Mapping[str, str]) -> bool:
         lowered = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -1274,6 +1284,40 @@ class LunarGatewayService:
             except Exception as exc:
                 return 502, {"ok": False, "error": f"crm_summary_failed:{type(exc).__name__}", "code": "crm_db_error"}
             return 200, sum_res
+
+        # 8. Channel Video Catalog Read-Only & Sync Endpoints (`GET /internal/lunar/channel-videos` & `POST /internal/lunar/channel-videos/sync`)
+        if m == "GET" and path == "/internal/lunar/channel-videos":
+            c_slug = (query.get("channel") or query.get("channel_slug") or ["black_liquidity"])[0].strip().lower() or "black_liquidity"
+            raw_limit = (query.get("limit") or ["100"])[0]
+            try:
+                limit_n = max(1, min(500, int(raw_limit)))
+            except ValueError:
+                limit_n = 100
+            videos = self.video_catalog_store.list_videos(c_slug, limit=limit_n)
+            return 200, {
+                "ok": True,
+                "channel": c_slug,
+                "count": len(videos),
+                "data": videos,
+            }
+
+        if m == "POST" and path == "/internal/lunar/channel-videos/sync":
+            c_slug = str(payload.get("channel") or payload.get("channel_slug") or "black_liquidity").strip().lower() or "black_liquidity"
+            use_browser = bool(payload.get("use_studio_browser", True))
+            run_ocr = bool(payload.get("run_vision_ocr", True))
+            sync_fn = self.video_sync_fn or sync_channel_videos
+            try:
+                with _CONTABO_9282_SINGLE_WRITER_LOCK:
+                    s_res = sync_fn(
+                        self.video_catalog_store,
+                        channel_slug=c_slug,
+                        comment_ledger_path=ROOT / "state" / "bl-comment-reply" / "ledger.sqlite3",
+                        use_studio_browser=use_browser,
+                        run_vision_ocr=run_ocr,
+                    )
+            except Exception as exc:
+                return 502, {"ok": False, "error": f"video_catalog_sync_failed:{type(exc).__name__}", "code": "video_sync_error"}
+            return (200 if s_res.get("ok", True) else 502), s_res
 
         if m == "POST" and path == "/internal/lunar/watchdog/run":
             from tools.lunar_goal_watchdog import run_goal_watchdog

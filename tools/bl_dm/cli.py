@@ -96,6 +96,11 @@ from tools.bl_dm.offense import (
 )
 from tools.home_lock import HomeLockHeld, HubError as HomeLockHubError
 from lib.care.llm_client import describe_image_for_lunar
+from lib.channel_video_catalog import (
+    DEFAULT_VIDEO_CATALOG_DB,
+    ChannelVideoCatalogStore,
+    match_shared_dm_video,
+)
 
 BL_TUTORIAL_VIDEO_EXNESS = "https://www.tiktok.com/@black_liquidity/video/7720543953698786581"
 BL_TUTORIAL_VIDEO_XM = "https://www.tiktok.com/@black_liquidity/video/7720336115638652181"
@@ -1211,6 +1216,13 @@ def should_inspect_inbox_row(item: Mapping[str, Any], ledger: DMLedger) -> bool:
         user_handle=handle or None,
     )
     if conv is not None:
+        # Auto-heal legacy `needs_human_reason == 'video'` threads (frozen before Shared-Video Matcher existed)
+        if (
+            int(conv.get("needs_human") or 0) == 1
+            and str(conv.get("needs_human_reason") or "") == "video"
+            and str(conv.get("user_handle") or handle).casefold() != "mypasakon"
+        ):
+            return True
         # CEO Rule (2026-12-19): in `folder == "requests"` (`คำขอส่งข้อความ`), NEVER require a red
         # unread dot — inspect every non-escalated Message Request with 0 outbound admin replies so
         # replying automatically Accepts & moves the trader into the main Inbox!
@@ -1580,7 +1592,14 @@ def _handle_opened_defense_thread(
                 ledger.update_last_handled_preview(handle, effective_preview, external_id=conv_id or None)
         return {**base, "action": "none", "reason": "already_replied", "last_direction": "out"}
 
-    had_open_needs_human = bool(existing_conv_before and int(existing_conv_before.get("needs_human") or 0) == 1)
+    had_open_needs_human = bool(
+        existing_conv_before
+        and int(existing_conv_before.get("needs_human") or 0) == 1
+        and not (
+            engine == "lunar"
+            and str(existing_conv_before.get("needs_human_reason") or "") == "video"
+        )
+    )
 
     last_out_texts: list[str] = []
     started_out = False
@@ -1724,6 +1743,7 @@ def _handle_opened_defense_thread(
 
     if engine == "lunar":
         turn_has_image = any(m.has_image or m.kind == "image" for m in turn)
+        turn_videos = [m for m in turn if m.kind == "video"]
         vision_summary = ""
         vision_media_paths: list[str] = []
         if turn_has_image:
@@ -1747,7 +1767,59 @@ def _handle_opened_defense_thread(
                 if vision_summary:
                     base["vision_summary"] = vision_summary
 
-        if turn_has_image and not vision_summary and not incoming:
+        shared_video_match_dict: dict[str, Any] | None = None
+        if turn_videos:
+            latest_vid_msg = turn_videos[-1]
+            had_prior_admin = any(m.direction == "out" for m in state.messages) or any(
+                str(rm.get("direction") or "") == "out" for rm in (recent_msgs_before or ())
+            )
+            cat_db_path = (
+                DEFAULT_VIDEO_CATALOG_DB
+                if DEFAULT_VIDEO_CATALOG_DB.parent.is_dir()
+                else (Path(ledger.state_dir) / "channel_videos.sqlite3")
+            )
+            cat_store = ChannelVideoCatalogStore(cat_db_path)
+            # Tier 1 (`0 Token`): match straight from shared-video card DOM attributes / React props
+            v_match = match_shared_dm_video(
+                cat_store,
+                channel_slug="black_liquidity",
+                shared_video_id=getattr(latest_vid_msg, "shared_video_id", ""),
+                shared_video_author=getattr(latest_vid_msg, "shared_video_author", ""),
+                shared_video_title=getattr(latest_vid_msg, "shared_video_title", ""),
+                had_admin_turn=had_prior_admin,
+            )
+            # Tier 2 (`Gemini Vision Fallback`): capture first-frame cover thumbnail when DOM lacked video_id/author
+            if v_match.tier == "fallback_safety_buffer":
+                cap_vid_fn = getattr(browser, "capture_latest_shared_video_cover", None)
+                cover_path = ""
+                if callable(cap_vid_fn):
+                    try:
+                        cover_path = str(
+                            cap_vid_fn(
+                                Path(ledger.state_dir) / "vision_media" / _safe_handle_slug(handle),
+                                conv_id=conv_id,
+                                folder=state.folder or folder,
+                            )
+                            or ""
+                        )
+                    except NeverClick:
+                        raise
+                    except Exception:
+                        cover_path = ""
+                if cover_path:
+                    v_match = match_shared_dm_video(
+                        cat_store,
+                        channel_slug="black_liquidity",
+                        shared_video_id=getattr(latest_vid_msg, "shared_video_id", ""),
+                        shared_video_author=getattr(latest_vid_msg, "shared_video_author", ""),
+                        shared_video_title=getattr(latest_vid_msg, "shared_video_title", ""),
+                        cover_image_path=cover_path,
+                        had_admin_turn=had_prior_admin,
+                    )
+            shared_video_match_dict = v_match.to_dict()
+            base["shared_video_match"] = shared_video_match_dict
+
+        if turn_has_image and not vision_summary and not incoming and shared_video_match_dict is None:
             # Image remained blurred / unreadable and user typed no text -> clean 2-bubble invite to LINE OA @484hmkqs!
             fb_line_id = str(private_vars.get("line_oa_basic_id") or "@484hmkqs").strip() or "@484hmkqs"
             fb_parts = [
@@ -1769,6 +1841,7 @@ def _handle_opened_defense_thread(
                 display_name=state.display_name or handle,
                 user_handle=handle,
                 vision_summary=vision_summary,
+                shared_video_match=shared_video_match_dict,
                 private_vars=private_vars,
             )
             if lunar_decision.model_used:
@@ -2066,6 +2139,7 @@ def _handle_opened_defense_thread(
 
     entry["sent_at"] = utc_now_iso()
     _record_plan(ledger, entry, mode="defense", first_message=False, status=result["status"])
+    ledger.clear_needs_human(handle)
     last_sent_line = parts[-1].splitlines()[-1].strip() if parts else ""
     if last_sent_line:
         ledger.update_last_handled_preview(handle, last_sent_line, external_id=conv_id or None)
