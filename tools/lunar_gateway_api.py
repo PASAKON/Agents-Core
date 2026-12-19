@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime, timezone
+import functools
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +31,8 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlparse
 
@@ -37,10 +40,16 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lib.care.channels import get_channel_profile  # noqa: E402
+from lib.care.browser_sender import PinnedMultiTabLineOaSession  # noqa: E402
+from lib.care.channels import CARE_CHANNELS, CareChannelProfile, get_channel_profile  # noqa: E402
 from lib.care.outbox import make_idempotency_key  # noqa: E402
 from tools import care_inbox, care_outbox, care_runner  # noqa: E402
+from tools.bl_dm.ledger import DMLedger  # noqa: E402
 from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
+
+_WINBOX_9285_SINGLE_WRITER_LOCK = threading.Lock()
+_CONTABO_9282_SINGLE_WRITER_LOCK = threading.Lock()
+BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
 
 WORK_LUNAR_ROOT = Path("/opt/MoonieXHQ/Work/LunarAgent")
 DEFAULT_GATEWAY_KEY_FILE = WORK_LUNAR_ROOT / "gateway.key"
@@ -358,21 +367,30 @@ def _default_notify_coo(body: str, *, coo_box: str = DEFAULT_COO_AGY_BOX) -> boo
     return care_outbox._letter_to_coo("lunar gateway alert", body, "blocker", coo_box)
 
 
+def _hold_mooniex_rebate_env_default() -> bool:
+    return os.environ.get("MOONIEX_HOLD_REBATE_CASES", "1").strip().lower() not in ("0", "false", "no")
+
+
 def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
     if target == "care_mooniex":
-        return care_runner.run_hourly_batch(
-            account_slug="mooniex",
-            live_send=live_send,
-            coo_box=DEFAULT_COO_AGY_BOX,
-            standby_seconds=0,
-        )
+        prof = get_channel_profile("mooniex")
+        with _WINBOX_9285_SINGLE_WRITER_LOCK:
+            return care_runner.run_hourly_batch(
+                account_slug="mooniex",
+                live_send=live_send,
+                coo_box=DEFAULT_COO_AGY_BOX,
+                standby_seconds=prof.standby_window_s,
+                hold_mooniex_rebate_cases=_hold_mooniex_rebate_env_default(),
+            )
     if target == "care_black_liquidity":
-        return care_runner.run_hourly_batch(
-            account_slug="black_liquidity",
-            live_send=live_send,
-            coo_box=DEFAULT_COO_AGY_BOX,
-            standby_seconds=0,
-        )
+        prof = get_channel_profile("black_liquidity")
+        with _WINBOX_9285_SINGLE_WRITER_LOCK:
+            return care_runner.run_hourly_batch(
+                account_slug="black_liquidity",
+                live_send=live_send,
+                coo_box=DEFAULT_COO_AGY_BOX,
+                standby_seconds=prof.standby_window_s,
+            )
     py_bin = sys.executable
     env = {
         **os.environ,
@@ -393,7 +411,7 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "--limit",
             "5",
             "--gear2-seconds",
-            "0",
+            "900",
             "--settle-seconds",
             "75",
             "--max-gear2-ticks",
@@ -401,7 +419,7 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "--lock-wait",
             "20",
             "--state-dir",
-            "/opt/MoonieXHQ/Work/bl-dm/state",
+            str(BL_DM_STATE_DIR_CONTABO),
             "--coo-recipient",
             DEFAULT_COO_AGY_BOX,
         ]
@@ -417,9 +435,9 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "--limit",
             "10",
             "--lock-wait",
-            "20",
+            "15",
             "--state-dir",
-            "/opt/MoonieXHQ/Work/bl-dm/state",
+            str(BL_DM_STATE_DIR_CONTABO),
         ]
         if live_send:
             env["BL_DM_LIVE"] = "1"
@@ -480,15 +498,17 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
     else:
         return {"ok": False, "error": f"unsupported_target:{target}"}
 
-    proc = subprocess.run(
-        cmd,
-        cwd=str(ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=540,
-        check=False,
-    )
+    proc_timeout = 90 if target == "bl_tiktok_dm_followup" else 540
+    with _CONTABO_9282_SINGLE_WRITER_LOCK:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=proc_timeout,
+            check=False,
+        )
     out_txt = (proc.stdout or "").strip()
     err_txt = (proc.stderr or "").strip()
     parsed: Any = None
@@ -528,6 +548,10 @@ class LunarGatewayService:
         notify_coo_fn: Callable[[str], bool] | None = None,
         sweep_fn: Callable[..., dict[str, Any]] = _default_run_sweep,
         drain_fn: Callable[..., dict[str, Any]] = care_outbox.drain_outbox_winbox,
+        oa_session_factory: Callable[[], PinnedMultiTabLineOaSession] | None = None,
+        fetch_ready_fn: Callable[..., dict[str, Any]] = care_inbox.fetch_auto_queue_local,
+        care_batch_fn: Callable[..., dict[str, Any]] = care_runner.run_hourly_batch,
+        bl_dm_state_dir: Path = BL_DM_STATE_DIR_CONTABO,
     ) -> None:
         if not api_key or len(api_key.strip()) < 16:
             raise ValueError("api_key must be at least 16 characters")
@@ -542,6 +566,10 @@ class LunarGatewayService:
         self.notify_coo_fn = notify_coo_fn or (lambda body: _default_notify_coo(body, coo_box=self.coo_box))
         self.sweep_fn = sweep_fn
         self.drain_fn = drain_fn
+        self.oa_session_factory = oa_session_factory or (lambda: PinnedMultiTabLineOaSession())
+        self.fetch_ready_fn = fetch_ready_fn
+        self.care_batch_fn = care_batch_fn
+        self.bl_dm_state_dir = bl_dm_state_dir
 
     def _check_auth(self, headers: Mapping[str, str]) -> bool:
         lowered = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
@@ -555,6 +583,201 @@ class LunarGatewayService:
         if self.care_db_dir is not None:
             return self.care_db_dir / f"care_{prof.account_slug}.db"
         return prof.default_db_path
+
+    def _dispatch_unified_line_oa(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Single-Writer Batch-by-Channel Pinned Multi-Tab LINE OA Dispatcher (`winbox:9285`)."""
+        mode = str(payload.get("mode") or "gear1_batch").strip().lower()
+        if mode not in ("gear2_standby", "gear1_batch"):
+            return 422, {"ok": False, "error": "mode must be gear2_standby or gear1_batch", "code": "invalid_mode"}
+        live_send = bool(payload.get("live_send", True))
+        warmup_tabs = bool(payload.get("warmup_pinned_tabs", False))
+        respect_dota2 = bool(payload.get("respect_dota2", False))
+        hold_mooniex_rebate = (
+            bool(payload["hold_mooniex_rebate_cases"])
+            if "hold_mooniex_rebate_cases" in payload
+            else _hold_mooniex_rebate_env_default()
+        )
+
+        req_channels = payload.get("channels")
+        candidate_slugs = (
+            [str(c).strip() for c in req_channels if str(c).strip()]
+            if isinstance(req_channels, list) and req_channels
+            else ["mooniex", "black_liquidity", "mypasakon"]
+        )
+        profiles: list[CareChannelProfile] = []
+        for slug in candidate_slugs:
+            try:
+                prof = get_channel_profile(slug)
+            except ValueError:
+                return 422, {"ok": False, "error": f"unknown channel {slug!r}", "code": "invalid_channel"}
+            if prof.is_configured_for_oa and prof not in profiles:
+                profiles.append(prof)
+
+        with _WINBOX_9285_SINGLE_WRITER_LOCK:
+            t0 = time.monotonic()
+            now_utc = datetime.now(timezone.utc)
+            precheck: dict[str, dict[str, Any]] = {}
+            for prof in profiles:
+                db_p = self._care_db_for(prof.account_slug)
+                conn, outbox, _ = care_outbox.open_runtime(db_p, account_slug=prof.account_slug)
+                try:
+                    care_runner._ensure_auxiliary_tables(conn)
+                    pending_ob = outbox.pending()
+                    standby_rows = care_runner.list_active_care_standby(conn, now_utc=now_utc)
+                    sender_on = outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
+                finally:
+                    conn.close()
+                q_res = self.fetch_ready_fn(limit=50, status="ready", account_slug=prof.account_slug)
+                ready_rows = [r for r in (q_res.get("rows") or []) if r.get("status") == "ready"]
+                priority_tier = 1 if (pending_ob or standby_rows or ready_rows) else 2
+                precheck[prof.account_slug] = {
+                    "profile": prof,
+                    "db_path": db_p,
+                    "pending_outbox_count": len(pending_ob),
+                    "active_standby_count": len(standby_rows),
+                    "ready_queue_count": len(ready_rows),
+                    "webhook_healthy": bool(q_res.get("ok") and q_res.get("source") == "auto:care_queue"),
+                    "sender_enabled": sender_on,
+                    "priority_tier": priority_tier,
+                }
+
+            active_profiles = [
+                p
+                for p in profiles
+                if (mode == "gear1_batch" or precheck[p.account_slug]["priority_tier"] == 1 or warmup_tabs)
+            ]
+            if not active_profiles:
+                return 200, {
+                    "ok": True,
+                    "mode": mode,
+                    "status": "idle_zero_tokens_zero_browser",
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                    "tab_switches": 0,
+                    "switch_events": [],
+                    "channels": {
+                        slug: {
+                            "pending_outbox": info["pending_outbox_count"],
+                            "active_standby": info["active_standby_count"],
+                            "ready_queue": info["ready_queue_count"],
+                        }
+                        for slug, info in precheck.items()
+                    },
+                }
+
+            needs_browser = warmup_tabs or any(
+                (
+                    precheck[p.account_slug]["pending_outbox_count"] > 0
+                    or precheck[p.account_slug]["ready_queue_count"] > 0
+                    or precheck[p.account_slug]["active_standby_count"] > 0
+                    or not precheck[p.account_slug]["webhook_healthy"]
+                )
+                and (live_send and precheck[p.account_slug]["sender_enabled"])
+                for p in active_profiles
+            )
+
+            if respect_dota2 and live_send and needs_browser and self.dota2_check_fn():
+                return 202, {
+                    "ok": True,
+                    "mode": mode,
+                    "status": "deferred_dota2_running",
+                    "tab_switches": 0,
+                    "switch_events": [],
+                }
+
+            shared_session: PinnedMultiTabLineOaSession | None = None
+            channel_results: dict[str, Any] = {}
+            switch_events: list[dict[str, Any]] = []
+            try:
+                if live_send and needs_browser:
+                    shared_session = self.oa_session_factory()
+                    shared_session.open()
+                    fg_slug = shared_session.detect_foreground_channel_slug(active_profiles)
+                else:
+                    fg_slug = ""
+
+                ordered_profiles = sorted(
+                    active_profiles,
+                    key=lambda p: (
+                        precheck[p.account_slug]["priority_tier"],
+                        0 if (fg_slug and p.account_slug == fg_slug) else 1,
+                    ),
+                )
+
+                for prof in ordered_profiles:
+                    slug = prof.account_slug
+                    info = precheck[slug]
+                    if warmup_tabs and shared_session is not None:
+                        shared_session.switch_channel(prof)
+                    batch_kw: dict[str, Any] = {
+                        "db_path": info["db_path"],
+                        "account_slug": slug,
+                        "live_send": live_send,
+                        "coo_box": self.coo_box,
+                        "standby_seconds": prof.standby_window_s,
+                        "keep_tab_warm": True,
+                        "hold_mooniex_rebate_cases": hold_mooniex_rebate,
+                        "shared_session": shared_session,
+                        "fetch_ready_fn": self.fetch_ready_fn,
+                    }
+                    if self.drain_fn is not care_outbox.drain_outbox_winbox:
+                        batch_kw["drain_fn"] = functools.partial(
+                            self.drain_fn,
+                            account_slug=slug,
+                            shared_session=shared_session,
+                        )
+                    channel_results[slug] = self.care_batch_fn(**batch_kw)
+
+                if shared_session is not None:
+                    switch_events = list(shared_session.switch_events)
+            finally:
+                if shared_session is not None:
+                    shared_session.close()
+
+            all_ok = all(bool(r.get("ok", True)) for r in channel_results.values())
+            return (200 if all_ok else 502), {
+                "ok": all_ok,
+                "mode": mode,
+                "status": "dispatched",
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "hold_mooniex_rebate_cases": hold_mooniex_rebate,
+                "ordered_channels": [p.account_slug for p in ordered_profiles],
+                "tab_switches": len(switch_events),
+                "switch_events": switch_events,
+                "channels": channel_results,
+            }
+
+    def _dispatch_unified_tiktok(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Single-Writer Priority Dispatcher for TikTok `@black_liquidity` (`contabo:9282`)."""
+        mode = str(payload.get("mode") or "gear1_dm").strip().lower()
+        live_send = bool(payload.get("live_send", True))
+        mode_to_target = {
+            "gear2_standby": "bl_tiktok_dm_defense",
+            "gear1_dm": "bl_tiktok_dm_defense",
+            "comments": "bl_comments",
+            "followup": "bl_tiktok_dm_followup",
+            "offense": "bl_tiktok_dm_offense",
+        }
+        if mode not in mode_to_target:
+            return 422, {"ok": False, "error": f"unsupported tiktok mode {mode!r}", "code": "invalid_mode"}
+
+        if mode == "gear2_standby":
+            if not self.bl_dm_state_dir.is_dir() or not (self.bl_dm_state_dir / "bl_dm.sqlite3").is_file():
+                return 200, {"ok": True, "mode": mode, "status": "idle_zero_tokens_zero_browser"}
+            with DMLedger(self.bl_dm_state_dir) as ledger:
+                now_utc = datetime.now(timezone.utc)
+                active_sb = ledger.list_active_standby(now=now_utc)
+                pending_settle = ledger.count_pending_typing_settle(now=now_utc)
+            if not active_sb and pending_settle == 0:
+                return 200, {
+                    "ok": True,
+                    "mode": mode,
+                    "status": "idle_zero_tokens_zero_browser",
+                    "active_standby": 0,
+                    "pending_typing_settle": 0,
+                }
+
+        res = self.sweep_fn(mode_to_target[mode], live_send=live_send)
+        return (200 if res.get("ok") else 502), {"mode": mode, **res}
 
     def dispatch(
         self,
@@ -577,7 +800,8 @@ class LunarGatewayService:
             return 200, {
                 "ok": True,
                 "service": "cto-lunar-gateway",
-                "channels": ["mooniex", "black_liquidity", "bl_tiktok_dm"],
+                "channels": [k for k, v in CARE_CHANNELS.items() if v.is_configured_for_oa] + ["bl_tiktok_dm"],
+                "channel_slots": list(CARE_CHANNELS.keys()),
                 "allowed_skills": list(ALLOWED_SKILLS),
                 "pending_skill_proposals": int(pending_props),
             }
@@ -751,12 +975,13 @@ class LunarGatewayService:
 
             drain_res = None
             if drain_live:
-                drain_res = self.drain_fn(
-                    db_path=db_path,
-                    live=True,
-                    coo_box=self.coo_box,
-                    account_slug=channel,
-                )
+                with _WINBOX_9285_SINGLE_WRITER_LOCK:
+                    drain_res = self.drain_fn(
+                        db_path=db_path,
+                        live=True,
+                        coo_box=self.coo_box,
+                        account_slug=channel,
+                    )
             return 200, {
                 "ok": True,
                 "queued": True,
@@ -765,7 +990,13 @@ class LunarGatewayService:
                 "drain": drain_res,
             }
 
-        # 5. Bounded 24/7 Cron Sweep Trigger
+        # 5. Bounded 24/7 Unified Single-Writer Dispatchers & Cron Sweep Trigger
+        if m == "POST" and path == "/internal/lunar/line-oa/dispatch":
+            return self._dispatch_unified_line_oa(payload)
+
+        if m == "POST" and path == "/internal/lunar/tiktok/dispatch":
+            return self._dispatch_unified_tiktok(payload)
+
         if m == "POST" and path == "/internal/lunar/cron/sweep":
             target = str(payload.get("target") or "").strip()
             if target not in ALLOWED_SWEEP_TARGETS:

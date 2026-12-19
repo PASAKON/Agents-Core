@@ -280,7 +280,11 @@ def test_default_run_sweep_passes_org_session_id_and_bl_comments_flags(monkeypat
     assert "--lock-wait" in captured[-1]["cmd"]
     assert "--gear2-seconds" in captured[-1]["cmd"]
     g2_idx = captured[-1]["cmd"].index("--gear2-seconds")
-    assert captured[-1]["cmd"][g2_idx + 1] == "0"
+    assert captured[-1]["cmd"][g2_idx + 1] == "900"
+
+    res_fu = lunar_gateway_api._default_run_sweep("bl_tiktok_dm_followup", live_send=True)
+    assert res_fu["ok"] is True
+    assert captured[-1]["timeout"] == 90
 
     care_kwargs: list[dict[str, Any]] = []
     monkeypatch.setattr(
@@ -289,9 +293,10 @@ def test_default_run_sweep_passes_org_session_id_and_bl_comments_flags(monkeypat
         lambda **kw: care_kwargs.append(kw) or {"ok": True, "status": "idle_zero_tokens"},
     )
     assert lunar_gateway_api._default_run_sweep("care_mooniex", live_send=True)["ok"] is True
-    assert care_kwargs[-1]["standby_seconds"] == 0
+    assert care_kwargs[-1]["standby_seconds"] == 900
+    assert care_kwargs[-1]["hold_mooniex_rebate_cases"] is True
     assert lunar_gateway_api._default_run_sweep("care_black_liquidity", live_send=True)["ok"] is True
-    assert care_kwargs[-1]["standby_seconds"] == 0
+    assert care_kwargs[-1]["standby_seconds"] == 900
 
 
 def test_lunar_agno_tiktok_comment_and_dm_primary_wiring_and_kb_fixes() -> None:
@@ -493,3 +498,296 @@ def test_full_thread_transcript_and_avatarless_outbound_double_reply_guard(tmp_p
         assert out["handled"][0]["action"] == "none"
         assert out["handled"][0]["reason"] == "already_replied"
         assert sent_live == []
+
+
+def test_pinned_multi_tab_session_bring_to_front_and_presend_bot_url_assert() -> None:
+    import pytest
+    from lib.care.browser_sender import PinnedMultiTabLineOaSession, WinboxPlaywrightDriver
+    from lib.care.channels import BLACK_LIQUIDITY_PROFILE, MOONIEX_PROFILE
+
+    class _FakePage:
+        def __init__(self, url: str) -> None:
+            self.url = url
+            self.front_calls = 0
+            self.closed = False
+            self.gotos: list[str] = []
+
+        def bring_to_front(self) -> None:
+            self.front_calls += 1
+
+        def set_viewport_size(self, _sz: dict) -> None:
+            pass
+
+        def goto(self, u: str, timeout: int = 45000) -> None:
+            self.url = u
+            self.gotos.append(u)
+
+        def wait_for_timeout(self, _ms: int) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+    tab_bl = _FakePage(BLACK_LIQUIDITY_PROFILE.oa_chat_url)
+    tab_mx = _FakePage(MOONIEX_PROFILE.oa_chat_url)
+
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.pages = [tab_bl, tab_mx]
+
+        def new_page(self) -> _FakePage:
+            p = _FakePage("")
+            self.pages.append(p)
+            return p
+
+    ctx = _FakeCtx()
+    fake_pw = type(
+        "PW",
+        (),
+        {
+            "chromium": type(
+                "Ch",
+                (),
+                {"connect_over_cdp": staticmethod(lambda _u, **kw: type("B", (), {"contexts": [ctx]})())},
+            )(),
+            "stop": staticmethod(lambda: None),
+        },
+    )()
+
+    with PinnedMultiTabLineOaSession(pw_factory=lambda: fake_pw) as sess:
+        assert sess.detect_foreground_channel_slug([MOONIEX_PROFILE, BLACK_LIQUIDITY_PROFILE]) == "mooniex"
+        drv_bl, ms_bl = sess.switch_channel(BLACK_LIQUIDITY_PROFILE)
+        assert ms_bl < 200.0
+        assert tab_bl.front_calls == 1
+        assert tab_bl.gotos == []
+
+        drv_mx, ms_mx = sess.switch_channel(MOONIEX_PROFILE)
+        assert ms_mx < 200.0
+        assert tab_mx.front_calls == 1
+        assert len(sess.switch_events) == 2
+        assert sess.switch_events[1]["from_channel"] == "black_liquidity"
+        assert sess.switch_events[1]["to_channel"] == "mooniex"
+
+        # Mutating tab URL to another channel MUST trip Pre-Send Channel Assert before typing/clicking Send!
+        tab_mx.url = BLACK_LIQUIDITY_PROFILE.oa_chat_url
+        with pytest.raises(RuntimeError, match="channel_url_mismatch"):
+            drv_mx.stage_text("สวัสดีครับ")
+
+    # Pinned tabs are NEVER closed on session exit!
+    assert tab_bl.closed is False
+    assert tab_mx.closed is False
+
+
+def test_unified_line_oa_dispatch_standby_15m_60m_cap_adaptive_settle_and_mooniex_rebate_hold(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from tools import care_outbox, care_runner
+    from tools.lunar_gateway_api import LunarGatewayService
+
+    t0 = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Adaptive Typing-Settle: short text (<=24 chars) settles at 35s; long/media settles at 75s
+    short_row = {
+        "id": 1,
+        "sender_id": "Ushort",
+        "message_type": "text",
+        "payload": {"text": "Exness ครับ"},
+        "status": "ready",
+        "created_at": (t0 - timedelta(seconds=40)).isoformat(),
+    }
+    long_row = {
+        "id": 2,
+        "sender_id": "Ulong",
+        "message_type": "text",
+        "payload": {"text": "สวัสดีครับ อยากสอบถามขั้นตอนย้ายพาร์ทเนอร์ไปรับรีเบตของช่องหน่อยครับ"},
+        "status": "ready",
+        "created_at": (t0 - timedelta(seconds=40)).isoformat(),
+    }
+    settled, debounced = care_runner._filter_typing_settled_queue_rows([short_row, long_row], now_utc=t0, settle_seconds=75.0)
+    assert [r["id"] for r in settled] == [1]
+    assert debounced == 1
+
+    # 2. 15m sliding standby + 60m hard cap + immediate clear on closing/escalation
+    conn, _, _ = care_outbox.open_runtime(tmp_path / "sb.db", account_slug="black_liquidity")
+    try:
+        u1 = care_runner.mark_care_standby(conn, customer_id="U1", display_name="Trader1", now_utc=t0, duration_s=900, hard_cap_s=3600)
+        assert care_runner._parse_iso_utc(u1) == t0 + timedelta(minutes=15)
+        # Continuous active replies every 10m slide +15m until hitting the 60m hard cap at +50m (t0 + 60m, NOT +65m!)
+        for mins in (10, 20, 30, 40):
+            care_runner.mark_care_standby(
+                conn,
+                customer_id="U1",
+                display_name="Trader1",
+                now_utc=t0 + timedelta(minutes=mins),
+                duration_s=900,
+                hard_cap_s=3600,
+            )
+        u2 = care_runner.mark_care_standby(
+            conn,
+            customer_id="U1",
+            display_name="Trader1",
+            now_utc=t0 + timedelta(minutes=50),
+            duration_s=900,
+            hard_cap_s=3600,
+        )
+        assert care_runner._parse_iso_utc(u2) == t0 + timedelta(minutes=60)
+        care_runner.clear_care_standby(conn, customer_id="U1")
+        assert care_runner.list_active_care_standby(conn, now_utc=t0 + timedelta(minutes=51)) == []
+    finally:
+        conn.close()
+
+    # 3. Unified Single-Writer LINE OA Dispatch:
+    #    - Gear-2 idle returns 0 tokens & 0 browser opens
+    #    - @mooniex Rebate inquiry is HELD untouched (0 outbox bubbles) while @mooniex general question
+    #      AND @BL 4-bubble Exness migration are answered via LuNar Agno!
+    care_dir = tmp_path / "care_dbs"
+    ready_by_slug: dict[str, list[dict[str, Any]]] = {"mooniex": [], "black_liquidity": []}
+
+    svc = LunarGatewayService(
+        api_key="test-fixture-gateway-placeholder",
+        proposals_db=tmp_path / "props.db",
+        care_db_dir=care_dir,
+        fetch_ready_fn=lambda **kw: {
+            "ok": True,
+            "source": "auto:care_queue",
+            "rows": list(ready_by_slug.get(kw.get("account_slug", "mooniex"), [])),
+        },
+        notify_coo_fn=lambda _b: True,
+        drain_fn=lambda **kw: {"ok": True, "outcomes": {}},
+    )
+    hdr = {"X-Lunar-Gateway-Key": "test-fixture-gateway-placeholder"}
+
+    c_idle, r_idle = svc.dispatch("POST", "/internal/lunar/line-oa/dispatch", hdr, {"mode": "gear2_standby", "live_send": False})
+    assert c_idle == 200
+    assert r_idle["status"] == "idle_zero_tokens_zero_browser"
+    assert r_idle["tab_switches"] == 0
+
+    ready_by_slug["mooniex"] = [
+        {
+            "id": 101,
+            "sender_id": "UmxRebate",
+            "display_name": "SynthRebateClient",
+            "message_type": "text",
+            "payload": {"text": "ทำไมรีเบตเมื่อวานยังไม่เข้าครับ"},
+            "status": "ready",
+            "created_at": (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(),
+        },
+        {
+            "id": 102,
+            "sender_id": "UmxGeneral",
+            "display_name": "SynthGeneralClient",
+            "message_type": "text",
+            "payload": {"text": "สวัสดีครับ ขอสอบถามวิธีใช้งาน MT5 บนมือถือหน่อยครับ"},
+            "status": "ready",
+            "created_at": (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(),
+        },
+    ]
+    ready_by_slug["black_liquidity"] = [
+        {
+            "id": 201,
+            "sender_id": "UblMigrate",
+            "display_name": "SynthBlTrader",
+            "message_type": "text",
+            "payload": {"text": "มีพอร์ต Exness อยู่แล้ว ขอขั้นตอนย้ายพาร์ทเนอร์รับรีเบตครับ"},
+            "status": "ready",
+            "created_at": (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat(),
+        }
+    ]
+
+    def fake_agno_http(url: str, _headers: Any, payload: dict[str, Any], _timeout: float) -> dict[str, Any]:
+        assert url.endswith("/v1/chat/turn")
+        if payload["channel"] == "black_liquidity":
+            return {
+                "ok": True,
+                "action": "reply",
+                "confidence": 0.96,
+                "bubbles": [
+                    "ได้เลยครับ เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
+                    "https://one.exnessonelink.com/a/111155019",
+                    "วางลิงก์หรือเลขด้านล่างในช่องพาร์ทเนอร์ใหม่ พออนุมัติเปิดพอร์ต MT5 เพิ่มแล้วส่งเลขมาให้ผมเช็กครับ",
+                    "1076642734510546315",
+                ],
+                "reason": "stage3a_exness_migrate_steps",
+                "model_used": "gemini-3-flash-preview",
+                "tool_calls": [{"agent": "PolicyGuard", "tool_name": "check_reply_policy_compliance"}],
+            }
+        return {
+            "ok": True,
+            "action": "reply",
+            "confidence": 0.95,
+            "bubbles": ["ดาวน์โหลดแอป MetaTrader 5 บนมือถือแล้วค้นหาชื่อเซิร์ฟเวอร์เพื่อล็อกอินได้เลยครับ ติดตรงไหนแจ้งแอดมินได้ครับ"],
+            "reason": "general_mt5_help",
+            "model_used": "gemini-3-flash-preview",
+            "tool_calls": [{"agent": "PolicyGuard", "tool_name": "check_reply_policy_compliance"}],
+        }
+
+    svc.care_batch_fn = lambda **kw: care_runner.run_hourly_batch(
+        **kw,
+        mark_done_fn=lambda _ids: None,
+        turn_fn=lambda **tkw: care_runner.invoke_care_llm_turn(
+            **tkw,
+            env={"LUNAR_AGNO_URL": "http://127.0.0.1:18791"},
+            http_post_fn=fake_agno_http,
+        ),
+    )
+
+    c_disp, r_disp = svc.dispatch(
+        "POST",
+        "/internal/lunar/line-oa/dispatch",
+        hdr,
+        {"mode": "gear1_batch", "live_send": False, "hold_mooniex_rebate_cases": True},
+    )
+    assert c_disp == 200 and r_disp["ok"] is True
+    mx_threads = {t["customer_id"]: t for t in r_disp["channels"]["mooniex"]["threads"]}
+    assert mx_threads["UmxRebate"]["action"] == "held_mooniex_rebate_case"
+    assert mx_threads["UmxRebate"]["outbox_id"] is None
+    assert mx_threads["UmxGeneral"]["action"] == "reply"
+    assert mx_threads["UmxGeneral"]["outbox_id"] is not None
+    assert mx_threads["UmxGeneral"]["model"] == "lunar_agno:gemini-3-flash-preview"
+
+    bl_threads = {t["customer_id"]: t for t in r_disp["channels"]["black_liquidity"]["threads"]}
+    assert bl_threads["UblMigrate"]["action"] == "reply"
+    assert bl_threads["UblMigrate"]["outbox_id"] is not None
+    assert bl_threads["UblMigrate"]["model"] == "lunar_agno:gemini-3-flash-preview"
+    # Stage 3 onboarding keeps 15m Standby armed so Gear-2 catches the trader's new MT5 ID immediately!
+    assert bl_threads["UblMigrate"]["standby_until"] is not None
+
+
+def test_bl_tiktok_dm_followup_skips_under_24h_in_sqlite_with_zero_browser_opens(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta, timezone
+    from tools.bl_dm.cli import run_followup
+    from tools.bl_dm.intent import load_config
+    from tools.bl_dm.ledger import DMLedger
+
+    now_utc = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc)
+    recent_iso = (now_utc - timedelta(hours=3)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    class _ExplodingBrowser:
+        dry_run = False
+
+        def read_conversation(self, *a: Any, **kw: Any) -> Any:
+            raise AssertionError("Browser should NOT be opened when all follow-up candidates are < 24h!")
+
+    with DMLedger(tmp_path / "fu_fast") as ledger:
+        conv = ledger.upsert_conversation("synth_recent_dm", external_id="conv-recent-1", stage="replied", now_iso=recent_iso)
+        ledger.record_message(
+            conversation_id=conv["id"],
+            user_handle="synth_recent_dm",
+            direction="out",
+            mode="defense",
+            intent="rebate",
+            text="สวัสดีครับ ตอนนี้เทรดใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ",
+            ts=recent_iso,
+            status="sent",
+        )
+        out = run_followup(
+            ledger=ledger,
+            config=load_config(),
+            browser=_ExplodingBrowser(),  # type: ignore[arg-type]
+            private_vars={},
+            live=False,
+            now=now_utc,
+            limit=10,
+        )
+        assert out["followed_up_count"] == 0
+        assert len(out["checked"]) == 1
+        assert out["checked"][0]["reason"].startswith("not_due_yet:")

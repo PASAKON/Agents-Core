@@ -258,7 +258,8 @@ def drain_outbox_winbox(
     winbox_cdp_port: int = 9285,
     coo_box: str = DEFAULT_COO_BOX,
     account_slug: str = "mooniex",
-    keep_tab_warm: bool = False,
+    keep_tab_warm: bool = True,
+    shared_session: Any | None = None,
 ) -> dict[str, Any]:
     """Drain queued/deferred `care_outbox` rows strictly through Winbox OA Manager (0 LINE API quota)."""
     profile = get_channel_profile(account_slug)
@@ -289,18 +290,12 @@ def drain_outbox_winbox(
             pacing=base_cfg.pacing,
         )
         outcomes: dict[int, str] = {}
-        with WinboxPlaywrightDriver(
-            local_cdp_port=local_cdp_port,
-            winbox_cdp_port=winbox_cdp_port,
-            bot_id=profile.bot_id,
-            channel_basic_id=cfg.channel_basic_id,
-            channel_display_name=cfg.channel_display_name,
-            channel_account_name=profile.channel_account_name,
-            keep_tab_warm=keep_tab_warm,
-        ) as driver:
+        tab_switch_ms: float | None = None
+
+        def _drain_with_driver(drv: Any) -> None:
             bs = BrowserSender(
                 outbox,
-                driver,
+                drv,
                 cfg=cfg,
                 alert_coo=lambda m: notify_coo_alert(m, coo_box=coo_box),
                 http=None,
@@ -314,13 +309,31 @@ def drain_outbox_winbox(
                 if out.startswith("kill_switch_"):
                     break
 
-        return {
+        if shared_session is not None:
+            driver, tab_switch_ms = shared_session.switch_channel(profile)
+            _drain_with_driver(driver)
+        else:
+            with WinboxPlaywrightDriver(
+                local_cdp_port=local_cdp_port,
+                winbox_cdp_port=winbox_cdp_port,
+                bot_id=profile.bot_id,
+                channel_basic_id=cfg.channel_basic_id,
+                channel_display_name=cfg.channel_display_name,
+                channel_account_name=profile.channel_account_name,
+                keep_tab_warm=keep_tab_warm,
+            ) as driver:
+                _drain_with_driver(driver)
+
+        resp: dict[str, Any] = {
             "ok": all(v in ("sent_browser", "would_send_browser") for v in outcomes.values()),
             "live": live,
             "pending_count": len(pending_ids),
             "outcomes": outcomes,
             "kill_reason": outbox.get_flag(KILL_REASON_FLAG),
         }
+        if tab_switch_ms is not None:
+            resp["tab_switch_ms"] = tab_switch_ms
+        return resp
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)[:200]}
     finally:

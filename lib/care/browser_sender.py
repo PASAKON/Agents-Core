@@ -692,9 +692,10 @@ def select_or_open_oa_tab(
     *,
     bot_id: str,
     oa_chat_url: str,
+    activate: bool = True,
 ) -> tuple[object, bool]:
-    """Attach to an existing tab for `bot_id` or open a dedicated tab without ever hijacking
-    another OA channel's tab (such as `@mooniex` Tab 0 when operating `@484hmkqs`)."""
+    """Attach to an existing pinned tab for `bot_id` or open a dedicated tab without ever hijacking
+    another OA channel's tab (1 channel = 1 permanent tab; switch via `bring_to_front()`)."""
     target_low = bot_id.strip().lower()
     pages = list(getattr(ctx, "pages", None) or [])
     matching = []
@@ -715,6 +716,8 @@ def select_or_open_oa_tab(
                 extra.close()
             except Exception:
                 pass
+        if activate and hasattr(chosen, "bring_to_front"):
+            chosen.bring_to_front()
         try:
             chosen.set_viewport_size({"width": 1400, "height": 900})
         except Exception:
@@ -722,6 +725,8 @@ def select_or_open_oa_tab(
         return chosen, False
 
     if blank_page is not None:
+        if activate and hasattr(blank_page, "bring_to_front"):
+            blank_page.bring_to_front()
         try:
             blank_page.set_viewport_size({"width": 1400, "height": 900})
         except Exception:
@@ -731,6 +736,8 @@ def select_or_open_oa_tab(
         return blank_page, False
 
     created = ctx.new_page()
+    if activate and hasattr(created, "bring_to_front"):
+        created.bring_to_front()
     try:
         created.set_viewport_size({"width": 1400, "height": 900})
     except Exception:
@@ -740,12 +747,37 @@ def select_or_open_oa_tab(
     return created, True
 
 
-def close_chrome_browser_ui_targets(cdp_port_or_url: int | str) -> int:
-    """Close Chrome 158+ `type=='browser_ui'` (`omnibox-popup` / `webui-toolbar`) targets before `connect_over_cdp`.
+def _probe_cdp_page_responsive(ws_url: str, *, timeout_s: float = 1.5) -> bool:
+    """Return False ONLY when a page's CDP WebSocket connects or stalls and fails `Runtime.evaluate('1')`
+    within `timeout_s` (detecting frozen background renderers that hang Playwright `connect_over_cdp`)."""
+    if not ws_url:
+        return True
+    try:
+        from websockets.sync.client import connect as ws_connect  # type: ignore
+    except Exception:
+        return True
+    try:
+        with ws_connect(ws_url, open_timeout=timeout_s, close_timeout=0.4) as ws:
+            ws.send('{"id":1,"method":"Runtime.evaluate","params":{"expression":"1"}}')
+            raw = ws.recv(timeout=timeout_s)
+            return '"id":1' in str(raw).replace(" ", "")
+    except TimeoutError:
+        return False
+    except Exception as exc:
+        # Only treat explicit socket/handshake timeout as a frozen renderer
+        if "timed out" in str(exc).lower() or "timeout" in type(exc).__name__.lower():
+            return False
+        return True
 
-    Without this pre-connect sweep on `winbox:9285` or `contabo:9282`, Playwright hangs 180s trying to auto-attach
-    to `chrome://omnibox-popup.top-chrome/` or `chrome://webui-toolbar.top-chrome/`.
-    """
+
+def close_chrome_browser_ui_targets(
+    cdp_port_or_url: int | str,
+    *,
+    probe_frozen_pages: bool = True,
+    probe_timeout_s: float = 1.5,
+) -> int:
+    """Close Chrome 158+ `type=='browser_ui'` targets AND recycle any frozen-renderer `type=='page'` tab
+    before `connect_over_cdp` so Playwright connects in ~1-3s instead of hanging 180s."""
     import urllib.parse
     import urllib.request
 
@@ -763,6 +795,7 @@ def close_chrome_browser_ui_targets(cdp_port_or_url: int | str) -> int:
         targets = json.loads(raw)
         if not isinstance(targets, list):
             return 0
+        page_targets: list[dict] = []
         for item in targets:
             if not isinstance(item, dict):
                 continue
@@ -778,9 +811,51 @@ def close_chrome_browser_ui_targets(cdp_port_or_url: int | str) -> int:
                     closed += 1
                 except Exception:
                     pass
+            elif tid and ttype == "page":
+                page_targets.append(item)
+
+        if probe_frozen_pages and page_targets:
+            frozen_ids: list[str] = []
+            for pt in page_targets:
+                ws_u = str(pt.get("webSocketDebuggerUrl") or "").strip()
+                if ws_u and not _probe_cdp_page_responsive(ws_u, timeout_s=probe_timeout_s):
+                    frozen_ids.append(str(pt["id"]))
+            if frozen_ids:
+                if len(frozen_ids) >= len(page_targets):
+                    try:
+                        req_new = urllib.request.Request(
+                            f"{base}/json/new?https://chat.line.biz/",
+                            method="PUT",
+                        )
+                        urllib.request.urlopen(req_new, timeout=3.0).read()
+                    except Exception:
+                        pass
+                for fid in frozen_ids:
+                    try:
+                        urllib.request.urlopen(f"{base}/json/close/{fid}", timeout=2.0).read()
+                        closed += 1
+                    except Exception:
+                        pass
     except Exception:
         return closed
     return closed
+
+
+def connect_over_cdp_resilient(
+    pw,
+    cdp_port_or_url: int | str,
+    *,
+    timeout_ms: int = 30000,
+):
+    """Connect Playwright over CDP with pre-connect UI/frozen-tab auto-heal, 30s cap, and 1 retry."""
+    raw_spec = str(cdp_port_or_url).strip()
+    endpoint = raw_spec if "://" in raw_spec else f"http://127.0.0.1:{int(raw_spec)}"
+    close_chrome_browser_ui_targets(endpoint, probe_frozen_pages=True)
+    try:
+        return pw.chromium.connect_over_cdp(endpoint, timeout=timeout_ms)
+    except Exception:
+        close_chrome_browser_ui_targets(endpoint, probe_frozen_pages=True, probe_timeout_s=1.0)
+        return pw.chromium.connect_over_cdp(endpoint, timeout=timeout_ms)
 
 
 class WinboxPlaywrightDriver:
@@ -805,7 +880,8 @@ class WinboxPlaywrightDriver:
         channel_basic_id: str = DEFAULT_BASIC_ID,
         channel_display_name: str = DEFAULT_DISPLAY_NAME,
         channel_account_name: str = DEFAULT_ACCOUNT_NAME,
-        keep_tab_warm: bool = False,
+        keep_tab_warm: bool = True,
+        prebound_page: object | None = None,
     ):
         self.local_cdp_port = local_cdp_port
         self.winbox_cdp_port = winbox_cdp_port
@@ -817,7 +893,8 @@ class WinboxPlaywrightDriver:
         self.keep_tab_warm = bool(keep_tab_warm)
         self._pw = None
         self._browser = None
-        self._page = None
+        self._page = prebound_page
+        self._borrowed_page = prebound_page is not None
         self._owns_page = False
         self._lock_cm = None
         self._expected_recipient_id: str = ""
@@ -859,6 +936,10 @@ class WinboxPlaywrightDriver:
             return False
 
     def open(self) -> "WinboxPlaywrightDriver":
+        if getattr(self, "_borrowed_page", False) and self._page is not None:
+            self._try_auto_sso_login()
+            self._assert_channel_bot_url()
+            return self
         if not self._ensure_tunnel():
             raise RuntimeError("winbox_9285_tunnel_unreachable")
         try:
@@ -875,17 +956,28 @@ class WinboxPlaywrightDriver:
 
         from playwright.sync_api import sync_playwright
 
-        close_chrome_browser_ui_targets(self.local_cdp_port)
         self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.local_cdp_port}")
+        self._browser = connect_over_cdp_resilient(self._pw, self.local_cdp_port, timeout_ms=30000)
         ctx = self._browser.contexts[0]
         self._page, self._owns_page = select_or_open_oa_tab(
             ctx,
             bot_id=self.bot_id,
             oa_chat_url=self.oa_chat_url,
+            activate=True,
         )
         self._try_auto_sso_login()
         return self
+
+    def _assert_channel_bot_url(self) -> None:
+        """Hard Pre-Send Channel Assert: verify active page URL contains expected `bot_id` before typing/sending."""
+        pg = self._page
+        if pg is None:
+            raise RuntimeError("oa_page_not_initialized")
+        cur_url = str(getattr(pg, "url", "") or "")
+        if "account.line.biz" in cur_url.lower() or "/login" in cur_url.lower():
+            return
+        if self.bot_id.lower() not in cur_url.lower():
+            raise RuntimeError(f"channel_url_mismatch:expected={self.bot_id},actual={cur_url}")
 
     def _try_auto_sso_login(self) -> None:
         """Resume existing LINE SSO session automatically when OAuth bounces to account.line.biz/login."""
@@ -918,6 +1010,8 @@ class WinboxPlaywrightDriver:
                     pg.wait_for_timeout(5500)
 
     def close(self) -> None:
+        if getattr(self, "_borrowed_page", False):
+            return
         try:
             if (
                 self._page is not None
@@ -925,7 +1019,7 @@ class WinboxPlaywrightDriver:
                 and not getattr(self, "keep_tab_warm", False)
             ):
                 cur_u = str(getattr(self._page, "url", "") or "")
-                if not _is_other_oa_bot_url(cur_u, self.bot_id):
+                if not _is_other_oa_bot_url(cur_u, self.bot_id) and self.bot_id.lower() not in cur_u.lower():
                     self._page.close()
         except Exception:
             pass
@@ -1039,6 +1133,7 @@ class WinboxPlaywrightDriver:
     def select_thread(self, recipient_id: str) -> PageSnapshot:
         pg = self._page
         assert pg is not None
+        self._assert_channel_bot_url()
         target_name = self._expected_recipient_name or recipient_id
         cur_h4 = pg.evaluate("() => document.querySelector('#content-secondary h4')?.innerText?.trim() || ''") or ""
         if cur_h4 != target_name:
@@ -1105,6 +1200,7 @@ class WinboxPlaywrightDriver:
     def stage_text(self, text: str) -> PageSnapshot:
         pg = self._page
         assert pg is not None
+        self._assert_channel_bot_url()
         self._fill_composer_text(text)
         pg.wait_for_timeout(400)
         return self._build_snapshot(require_thread=True)
@@ -1112,6 +1208,7 @@ class WinboxPlaywrightDriver:
     def click_send(self) -> PageSnapshot:
         pg = self._page
         assert pg is not None
+        self._assert_channel_bot_url()
         staged = self._read_composer_value()
         self._send_button().click(timeout=8000)
         pg.wait_for_timeout(3200)
@@ -1127,7 +1224,9 @@ class WinboxPlaywrightDriver:
 
         pg = self._page
         assert pg is not None
+        self._assert_channel_bot_url()
         for idx, item in enumerate(items):
+            self._assert_channel_bot_url()
             if item["type"] == "text":
                 txt = item["text"]
                 pacer.pause_stage_typing(len(txt))
@@ -1165,6 +1264,167 @@ class WinboxPlaywrightDriver:
                 pg.wait_for_timeout(4500)
                 pacer.pause_cooldown()
         return True, self._build_snapshot(require_thread=True), "ok"
+
+
+class PinnedMultiTabLineOaSession:
+    """Single-Writer Pinned Multi-Tab Playwright session for `winbox:9285` (`@mooniex`, `@BL`, `MYPASAKON`).
+
+    - Acquires `home_lock('home:winbox:9285')` and opens ONE Playwright CDP connection per batch cycle.
+    - Maintains 1 permanent pinned tab per `bot_id` and switches channels via `page.bring_to_front()` (`<200ms`).
+    - Never closes pinned channel tabs and enforces Pre-Send `bot_id` URL assertions on every switch & send.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_cdp_port: int = 19285,
+        winbox_cdp_port: int = 9285,
+        pw_factory: Optional[Callable[[], object]] = None,
+    ) -> None:
+        self.local_cdp_port = local_cdp_port
+        self.winbox_cdp_port = winbox_cdp_port
+        self._pw_factory = pw_factory
+        self._pw = None
+        self._browser = None
+        self._ctx = None
+        self._lock_cm = None
+        self.pinned_tabs: dict[str, object] = {}
+        self.active_slug: str = ""
+        self.active_bot_id: str = ""
+        self.switch_events: list[dict] = []
+
+    def open(self) -> "PinnedMultiTabLineOaSession":
+        if self._ctx is not None:
+            return self
+        if self._pw_factory is None:
+            probe_drv = WinboxPlaywrightDriver(
+                local_cdp_port=self.local_cdp_port,
+                winbox_cdp_port=self.winbox_cdp_port,
+            )
+            if not probe_drv._ensure_tunnel():
+                raise RuntimeError("winbox_9285_tunnel_unreachable")
+            try:
+                from tools.home_lock import home_lock
+
+                self._lock_cm = home_lock(
+                    f"home:winbox:{self.winbox_cdp_port}",
+                    purpose="lunar_single_writer_line_oa",
+                    wait_s=90,
+                )
+                self._lock_cm.__enter__()
+            except Exception:
+                self._lock_cm = None
+            from playwright.sync_api import sync_playwright
+
+            self._pw = sync_playwright().start()
+            self._browser = connect_over_cdp_resilient(self._pw, self.local_cdp_port, timeout_ms=30000)
+        else:
+            self._pw = self._pw_factory()
+            self._browser = self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.local_cdp_port}")
+        self._ctx = self._browser.contexts[0]
+        return self
+
+    def detect_foreground_channel_slug(self, profiles: list) -> str:
+        """Inspect existing tabs to find which configured channel is already loaded so we batch it first."""
+        if self._ctx is None:
+            return ""
+        pages = list(getattr(self._ctx, "pages", None) or [])
+        for prof in profiles:
+            bid = (getattr(prof, "bot_id", "") or "").strip().lower()
+            if not bid:
+                continue
+            for pg in pages:
+                if bid in str(getattr(pg, "url", "") or "").lower():
+                    return str(prof.account_slug)
+        return ""
+
+    def switch_channel(self, profile) -> tuple[WinboxPlaywrightDriver, float]:
+        """Switch to `profile`'s pinned tab via `bring_to_front()` and return `(driver, switch_ms)`."""
+        import time
+
+        if self._ctx is None:
+            self.open()
+        bot_id = (profile.bot_id or "").strip()
+        if not bot_id:
+            raise ValueError(f"channel {profile.account_slug!r} has no configured bot_id")
+
+        t0 = time.perf_counter()
+        cached = self.pinned_tabs.get(bot_id)
+        reused_cached = False
+        if cached is not None:
+            try:
+                cur_u = str(getattr(cached, "url", "") or "")
+                if bot_id.lower() in cur_u.lower():
+                    if hasattr(cached, "bring_to_front"):
+                        cached.bring_to_front()
+                    page = cached
+                    reused_cached = True
+                else:
+                    page = None
+            except Exception:
+                page = None
+        else:
+            page = None
+
+        if page is None:
+            page, _ = select_or_open_oa_tab(
+                self._ctx,
+                bot_id=bot_id,
+                oa_chat_url=profile.oa_chat_url,
+                activate=True,
+            )
+        self.pinned_tabs[bot_id] = page
+        switch_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        prev_slug = self.active_slug
+        if prev_slug != profile.account_slug:
+            self.switch_events.append(
+                {
+                    "from_channel": prev_slug or None,
+                    "to_channel": profile.account_slug,
+                    "bot_id": bot_id,
+                    "reused_pinned_tab": reused_cached or (bot_id.lower() in str(getattr(page, "url", "") or "").lower()),
+                    "switch_ms": switch_ms,
+                }
+            )
+        self.active_slug = profile.account_slug
+        self.active_bot_id = bot_id
+
+        drv = WinboxPlaywrightDriver(
+            local_cdp_port=self.local_cdp_port,
+            winbox_cdp_port=self.winbox_cdp_port,
+            bot_id=bot_id,
+            channel_basic_id=profile.channel_basic_id,
+            channel_display_name=profile.channel_display_name,
+            channel_account_name=profile.channel_account_name,
+            keep_tab_warm=True,
+            prebound_page=page,
+        )
+        drv.open()
+        return drv, switch_ms
+
+    def close(self) -> None:
+        # Pinned tabs are intentionally left open in Chrome on winbox:9285 (`<200ms` switching on next cycle).
+        try:
+            if self._pw is not None and hasattr(self._pw, "stop"):
+                self._pw.stop()
+        except Exception:
+            pass
+        self._pw = None
+        self._browser = None
+        self._ctx = None
+        if self._lock_cm is not None:
+            try:
+                self._lock_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._lock_cm = None
+
+    def __enter__(self) -> "PinnedMultiTabLineOaSession":
+        return self.open()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def manual_reenable_sender(outbox: Outbox, *, operator_id: str) -> None:

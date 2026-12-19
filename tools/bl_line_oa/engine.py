@@ -72,7 +72,7 @@ DEFAULT_BL_OPENCHAT_URL = "https://line.me/ti/g2/e_hX5E5ABIEvvEUbfrtxneiuyajxVTC
 DEFAULT_BL_XM_EXISTING_VIDEO_URL = "https://www.tiktok.com/@black_liquidity/video/7720336115638652181"
 DEFAULT_BL_XM_PAYOUT_VIDEO_URL = "https://www.tiktok.com/@black_liquidity/video/7720301193716616468"
 
-MAX_LINE_BUBBLES = 3
+MAX_LINE_BUBBLES = 4
 MAX_BUBBLE_CHARS = 400
 
 # Hard brand-isolation blocklist: NEVER leak MoonieX, MYPASAKON, or cross-channel IB codes on BL LINE OA!

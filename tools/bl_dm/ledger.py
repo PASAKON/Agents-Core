@@ -481,7 +481,7 @@ class DMLedger:
             raise KeyError(f"Conversation not found for user_handle={user_handle!r}")
         ts = now_iso or utc_now_iso()
         self._conn.execute(
-            "UPDATE conversations SET needs_human = 1, needs_human_reason = ?, updated_at = ? WHERE id = ?",
+            "UPDATE conversations SET needs_human = 1, needs_human_reason = ?, standby_until = NULL, updated_at = ? WHERE id = ?",
             (reason.strip()[:200], ts, conv["id"]),
         )
         self._conn.commit()
@@ -864,27 +864,69 @@ class DMLedger:
             rows = self._conn.execute("SELECT * FROM escalations ORDER BY id ASC").fetchall()
         return [dict(r) for r in rows]
 
+    def _ensure_standby_started_col(self) -> None:
+        try:
+            self._conn.execute("ALTER TABLE conversations ADD COLUMN standby_started_at TEXT")
+            self._conn.commit()
+        except sqlite3.OperationalError:
+            pass
+
     def mark_standby(
         self,
         user_handle: str,
         *,
         external_id: str | None = None,
-        duration_s: int = 1200,
+        duration_s: int = 900,
+        hard_cap_s: int = 3600,
         now: datetime | None = None,
     ) -> str:
-        """Stamp `standby_until = now + duration_s` (default 20m) for Gear-2 active holdtime."""
+        """Stamp `standby_until = min(now + duration_s [15m], started_at + hard_cap_s [60m])` for Gear-2 active holdtime."""
+        self._ensure_standby_started_col()
         ref = (now or utc_now()).astimezone(timezone.utc)
-        until_iso = (ref + timedelta(seconds=max(0, int(duration_s)))).isoformat(timespec="seconds").replace("+00:00", "Z")
         now_iso = ref.isoformat(timespec="seconds").replace("+00:00", "Z")
         conv = self.get_conversation(user_handle=user_handle, external_id=external_id)
         if conv is None:
-            conv = self.upsert_conversation(user_handle, external_id=external_id, stage="replied", ts=now_iso)
+            conv = self.upsert_conversation(user_handle, external_id=external_id, stage="replied", now_iso=now_iso)
+
+        eff_started = ref
+        prev_until_dt = parse_utc_iso(str(conv.get("standby_until") or ""))
+        prev_started_dt = parse_utc_iso(str(conv.get("standby_started_at") or ""))
+        if prev_until_dt is not None and prev_until_dt > ref and prev_started_dt is not None:
+            eff_started = prev_started_dt
+
+        sliding_dt = ref + timedelta(seconds=max(0, int(duration_s)))
+        capped_dt = eff_started + timedelta(seconds=max(int(duration_s), int(hard_cap_s)))
+        until_dt = min(sliding_dt, capped_dt)
+        if until_dt < ref:
+            until_dt = ref
+        until_iso = until_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        started_iso = eff_started.isoformat(timespec="seconds").replace("+00:00", "Z")
+
         self._conn.execute(
-            "UPDATE conversations SET standby_until = ?, updated_at = ? WHERE id = ?",
-            (until_iso, now_iso, conv["id"]),
+            "UPDATE conversations SET standby_until = ?, standby_started_at = ?, updated_at = ? WHERE id = ?",
+            (until_iso, started_iso, now_iso, conv["id"]),
         )
         self._conn.commit()
         return until_iso
+
+    def clear_standby(
+        self,
+        user_handle: str,
+        *,
+        external_id: str | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Immediately exit Gear-2 active standby upon closing completion or escalation."""
+        self._ensure_standby_started_col()
+        conv = self.get_conversation(user_handle=user_handle, external_id=external_id)
+        if conv is None:
+            return
+        now_iso = (now or utc_now()).astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        self._conn.execute(
+            "UPDATE conversations SET standby_until = NULL, standby_started_at = NULL, updated_at = ? WHERE id = ?",
+            (now_iso, conv["id"]),
+        )
+        self._conn.commit()
 
     def list_active_standby(self, *, now: datetime | None = None) -> list[dict[str, Any]]:
         """Return conversations whose Gear-2 `standby_until` holdtime is still active."""
