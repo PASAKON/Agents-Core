@@ -593,12 +593,12 @@ def scrape_tiktok_studio_content(
     """Read published clips (`video_id`, `title`, `cover_thumb_url`, `cover_thumb_path`) from
     `https://www.tiktok.com/tiktokstudio/content` in an isolated read-only tab under `home_lease`."""
     from playwright.sync_api import sync_playwright
-    from tools.home_lock import home_lease
+    from tools.home_lock import home_lock
 
     expected_handle = CHANNEL_HANDLES.get(channel_slug, channel_slug).lower()
     collected: dict[str, dict[str, Any]] = {}
 
-    with home_lease(
+    with home_lock(
         "home:contabo:9282",
         owner=f"video-catalog-sync-{os.getpid()}",
         ttl=120,
@@ -611,14 +611,66 @@ def scrape_tiktok_studio_content(
                 return []
             ctx = browser.contexts[0]
             page = ctx.new_page()
+            def _ingest_xhr_obj(obj: Any, depth: int = 0) -> None:
+                if depth > 6 or obj is None:
+                    return
+                if isinstance(obj, list):
+                    for el in obj[:80]:
+                        _ingest_xhr_obj(el, depth + 1)
+                    return
+                if not isinstance(obj, dict):
+                    return
+                raw_vid = str(obj.get("item_id") or obj.get("itemId") or obj.get("aweme_id") or obj.get("id") or "").strip()
+                raw_desc = str(obj.get("desc") or obj.get("title") or "").strip()
+                vid_obj = obj.get("video") if isinstance(obj.get("video"), dict) else {}
+                cover_val = ""
+                for ck in ("cover", "origin_cover", "originCover", "dynamic_cover", "cover_url"):
+                    cv = vid_obj.get(ck) if isinstance(vid_obj, dict) and ck in vid_obj else obj.get(ck)
+                    if isinstance(cv, str) and cv.startswith("http"):
+                        cover_val = cv
+                        break
+                    if isinstance(cv, dict):
+                        ulist = cv.get("url_list") or cv.get("urlList") or []
+                        if isinstance(ulist, list) and ulist and str(ulist[0]).startswith("http"):
+                            cover_val = str(ulist[0])
+                            break
+                if raw_vid.isdigit() and 15 <= len(raw_vid) <= 22 and (raw_desc or cover_val):
+                    prev = collected.get(raw_vid) or {}
+                    collected[raw_vid] = {
+                        "channel_slug": channel_slug,
+                        "video_id": raw_vid,
+                        "author_handle": expected_handle,
+                        "title": raw_desc[:360] if len(raw_desc) >= len(str(prev.get("title") or "")) else prev.get("title", ""),
+                        "cover_thumb_url": cover_val or prev.get("cover_thumb_url", ""),
+                        "source": "tiktokstudio_api",
+                    }
+                for v in obj.values():
+                    if isinstance(v, (dict, list)):
+                        _ingest_xhr_obj(v, depth + 1)
+
+            def _on_response(resp: Any) -> None:
+                u = str(getattr(resp, "url", "") or "")
+                if not any(k in u for k in ("tiktokstudio/api", "api/post", "item_list", "creator")):
+                    return
+                try:
+                    if int(getattr(resp, "status", 0) or 0) == 200:
+                        _ingest_xhr_obj(resp.json())
+                except Exception:
+                    pass
+
+            page.on("response", _on_response)
             try:
                 page.goto(
                     "https://www.tiktok.com/tiktokstudio/content",
                     wait_until="domcontentloaded",
                     timeout=25_000,
                 )
+                for _w in range(5):
+                    page.wait_for_timeout(1800)
+                    if collected or page.locator("a[href*='/video/']").count() > 0:
+                        break
                 for step in range(max(1, int(max_scrolls))):
-                    page.wait_for_timeout(2200 if step == 0 else 1200)
+                    page.wait_for_timeout(1500 if step == 0 else 1200)
                     rows = page.evaluate(
                         """() => {
                           const out = [];

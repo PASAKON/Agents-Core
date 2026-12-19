@@ -2815,13 +2815,22 @@ class BlDmBrowser:
                               im => !/avatar/i.test(String(im.className || '') + ' ' + String(im.getAttribute('data-e2e') || ''))
                             );
                             if (imgs.length > 0) {
-                              targetImg = imgs[0];
+                              targetImg = imgs[0].src;
                               break;
                             }
+                            for (const node of [card, ...card.querySelectorAll('*')]) {
+                              const bg = String(getComputedStyle(node).backgroundImage || '');
+                              const mBg = bg.match(/url\\(["']?(https?:\\/\\/[^"')]+)["']?\\)/i);
+                              if (mBg && !/avt-|avatar/i.test(mBg[1])) {
+                                targetImg = mBg[1];
+                                break;
+                              }
+                            }
+                            if (targetImg) break;
                           }
-                          if (!targetImg || !targetImg.src) return '';
+                          if (!targetImg) return '';
                           try {
-                            const res = await fetch(targetImg.src);
+                            const res = await fetch(targetImg);
                             if (!res.ok) return '';
                             const buf = await res.arrayBuffer();
                             const bytes = new Uint8Array(buf);
