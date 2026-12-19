@@ -119,13 +119,30 @@ def test_tiktok_link_handoff_and_full_clickable_affiliate_closing_flows() -> Non
     assert d_xm.bubbles[2] == "898DY"
     _assert_clean_bl_bubbles(d_xm.bubbles)
 
-    # 3. Exness migration link request -> clickable BL Exness partner link + 1076642734510546315
+    # 3. Exness migration link request -> clickable BL Exness partner link + standalone 1076642734510546315
     d_mig = plan_bl_line_oa_turn([{"direction": "in", "text": "ขอลิงก์ย้ายพาร์ทเนอร์ Exness ครับ"}])
     assert d_mig.action == "reply"
     assert d_mig.stage == "line_handoff_exness_migrate_link"
     assert d_mig.bubbles[1] == DEFAULT_BL_EXNESS_PARTNER_URL
-    assert DEFAULT_BL_EXNESS_PARTNER_ID in d_mig.bubbles[2]
+    assert d_mig.bubbles[3] == DEFAULT_BL_EXNESS_PARTNER_ID
     _assert_clean_bl_bubbles(d_mig.bubbles)
+
+    # 4. Colloquial 'ย้ายก้ได้ครับ' after 2-option Exness prompt -> 4-bubble Exness migration + standalone ID
+    d_colloq = plan_bl_line_oa_turn(
+        [
+            {"direction": "in", "text": "Exness ครับ"},
+            {"direction": "out", "text": "สวัสดีครับ เคยขอรับเงินคืนรีเบตมาก่อนไหมครับ"},
+            {"direction": "in", "text": "ไม่ได้หรอครับ"},
+            {"direction": "out", "text": "ได้ครับ เดี๋ยวผมช่วยดูให้ครับ ตอนนี้มีบัญชี Exness อยู่แล้ว หรือยังไม่มีบัญชีครับ"},
+            {"direction": "in", "text": "มีครับ"},
+            {"direction": "out", "text": "ของ Exness ทำรับรีเบตได้ 2 แบบครับ สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"},
+            {"direction": "in", "text": "ย้ายก้ได้ครับ"},
+        ]
+    )
+    assert d_colloq.action == "reply"
+    assert d_colloq.stage == "stage3a_exness_migrate_steps"
+    assert d_colloq.bubbles[-1] == DEFAULT_BL_EXNESS_PARTNER_ID
+    _assert_clean_bl_bubbles(d_colloq.bubbles)
 
     # 4. Existing XM trader -> @black_liquidity tutorial video + minimal step + standalone 898DY
     d_xm_old = plan_bl_line_oa_turn(
