@@ -941,7 +941,7 @@ def _resolve_lunar_agno_url(env: Mapping[str, str] | None = None) -> str:
     # Keep existing offline unit tests deterministic unless `LUNAR_AGNO_URL` is explicitly passed in `env`
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return ""
-    return str(os.environ.get("LUNAR_AGNO_URL") or "").strip().rstrip("/")
+    return str(os.environ.get("LUNAR_AGNO_URL") or "http://127.0.0.1:18791").strip().rstrip("/")
 
 
 def _call_lunar_agno_care_turn(
@@ -1045,10 +1045,9 @@ def invoke_care_llm_turn(
         if profile.account_slug == "black_liquidity"
         else None
     )
-    if det_bl is not None and det_bl.stage in (
-        "escalate_coo_backpay",
-        "escalate_coo_human_requested",
-        "escalate_coo_media",
+    if det_bl is not None and (
+        det_bl.stage in ("escalate_coo_backpay", "escalate_coo_human_requested")
+        or (det_bl.stage == "escalate_coo_media" and not media_files)
     ):
         return {
             "action": "escalate",
