@@ -489,6 +489,16 @@ def _hold_mooniex_rebate_env_default() -> bool:
     return os.environ.get("MOONIEX_HOLD_REBATE_CASES", "1").strip().lower() not in ("0", "false", "no")
 
 
+def _release_contabo_9282_owner(owner: str) -> None:
+    """Best-effort lock cleanup after subprocess exit or SIGKILL timeout on `home:contabo:9282`."""
+    try:
+        from tools import home_lock
+
+        home_lock.release("home:contabo:9282", owner=owner)
+    except Exception:
+        pass
+
+
 def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
     if target == "care_mooniex":
         prof = get_channel_profile("mooniex")
@@ -597,13 +607,13 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "--per-hour",
             "12",
             "--max-replies-per-run",
-            "6",
+            "3",
             "--max-gap-sec",
-            "75",
+            "35",
             "--max-pages",
-            "8",
+            "4",
             "--max-clips",
-            "20",
+            "8",
             "--max-age-days",
             "0",
             "--state-dir",
@@ -616,7 +626,13 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
     else:
         return {"ok": False, "error": f"unsupported_target:{target}"}
 
-    proc_timeout = 240 if target == "bl_tiktok_dm_followup" else 540
+    if target == "bl_comments":
+        proc_timeout = 210
+    elif target == "bl_tiktok_dm_followup":
+        proc_timeout = 240
+    else:
+        proc_timeout = 360
+    owner_session_id = f"lunar-agno-{target}"
     try:
         with _CONTABO_9282_SINGLE_WRITER_LOCK:
             proc = subprocess.run(
@@ -637,6 +653,9 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "error": f"subprocess_timeout_{proc_timeout}s",
             "result": out_part[-600:],
         }
+    finally:
+        _release_contabo_9282_owner(owner_session_id)
+
     out_txt = (proc.stdout or "").strip()
     err_txt = (proc.stderr or "").strip()
     parsed: Any = None
@@ -645,17 +664,30 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             parsed = json.loads(out_txt)
         except ValueError:
             parsed = None
+    lock_held = (
+        ("HomeLockHeld" in out_txt)
+        or ("HomeLockHeld" in err_txt)
+        or ("LOCK: home:contabo:9282" in err_txt)
+        or (target.startswith("bl_tiktok_dm") and proc.returncode == 2 and "max_actions" not in out_txt)
+    )
     ok = proc.returncode in (0, 2, 4, 6)  # 2=max_actions stop, 4=HomeLockHeld yield, 6=PaceBlocked yield
+    if lock_held and target in ("bl_tiktok_dm_defense", "bl_tiktok_dm_followup"):
+        ok = False
     resp: dict[str, Any] = {
         "ok": ok,
         "target": target,
         "exit_code": proc.returncode,
+        "lock_held": lock_held,
         "result": parsed if parsed is not None else out_txt[-800:],
     }
     if err_txt:
         resp["stderr"] = err_txt[-600:]
     if not ok:
-        resp["error"] = (err_txt[-600:] or out_txt[-600:] or f"subprocess_exit_{proc.returncode}")
+        resp["error"] = (
+            "home_lock_held_retry_needed"
+            if lock_held
+            else (err_txt[-600:] or out_txt[-600:] or f"subprocess_exit_{proc.returncode}")
+        )
     return resp
 
 
@@ -940,7 +972,8 @@ class LunarGatewayService:
                 }
 
         res = self.sweep_fn(mode_to_target[mode], live_send=live_send)
-        return (200 if res.get("ok") else 502), {"mode": mode, **res}
+        http_code = 200 if (res.get("ok") or res.get("lock_held")) else 502
+        return http_code, {"mode": mode, **res}
 
     def dispatch(
         self,

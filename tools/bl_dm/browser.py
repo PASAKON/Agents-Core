@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import random
@@ -779,10 +780,21 @@ class BlDmBrowser:
                 file=sys.stderr,
             )
 
+    @staticmethod
+    def _bring_to_front_safe(page: Any) -> None:
+        """Foreground the active `/messages` tab so headed Chromium over CDP never throttles React rAF."""
+        fn = getattr(page, "bring_to_front", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
     def _ensure_page(self) -> Any:
         """Connect to the Browser Home and pick the tab: the messages page when it is already open,
         else any tiktok.com tab, else the first. NEVER blind `pages[0]` (a stray tab would be driven)."""
         if self.page is not None:
+            self._bring_to_front_safe(self.page)
             return self.page
         self._acquire_home_lock()
         try:
@@ -796,6 +808,7 @@ class BlDmBrowser:
             if self.own_tab:
                 self.page = ctx.new_page()
                 self._own_page = True
+                self._bring_to_front_safe(self.page)
                 return self.page
             pages = list(getattr(ctx, "pages", None) or [])
             for want in (MESSAGES_URL, "tiktok.com/messages", "tiktok.com/business-suite/messages"):
@@ -803,6 +816,7 @@ class BlDmBrowser:
                     try:
                         if want in (page.url or ""):
                             self.page = page
+                            self._bring_to_front_safe(page)
                             return page
                     except Exception:
                         continue
@@ -812,9 +826,11 @@ class BlDmBrowser:
             ]
             if non_studio:
                 self.page = non_studio[0]
+                self._bring_to_front_safe(self.page)
                 return self.page
             self.page = ctx.new_page()
             self._own_page = True
+            self._bring_to_front_safe(self.page)
             return self.page
         except Exception:
             try:
@@ -1269,6 +1285,13 @@ class BlDmBrowser:
 
         self._wait(500.0, 1100.0)
         self._active_folder = "requests"
+        self._pump(
+            4.5,
+            stop_when=lambda: (
+                self.frame_row_count() > 0
+                and pick(self._chat_scope(wait=False)[0], "dm_request_group").count() == 0
+            ),
+        )
         return True
 
     def read_message_requests(self, limit: int = 25) -> list[dict[str, Any]]:
@@ -1752,8 +1775,19 @@ class BlDmBrowser:
         if err:
             return ThreadState(handle="", conv_id=conv_id, exists=None, detail=err,
                                folder=self._active_folder)
+        if target_row is None:
+            self._pump(
+                4.5,
+                stop_when=lambda: self._find_conv_row_in_scope(self._chat_scope(wait=False)[0], conv_id)[0] is not None,
+            )
+            root, ready = self._chat_scope(wait=False)
+            if ready:
+                target_row, err = self._find_conv_row_in_scope(root, conv_id)
+                if err:
+                    return ThreadState(handle="", conv_id=conv_id, exists=None, detail=err,
+                                       folder=self._active_folder)
 
-        if target_row is None and folder == "auto":
+        if target_row is None:
             if initial_folder != "requests" and self.open_message_requests():
                 root, ready = self._chat_scope()
                 if not ready:
