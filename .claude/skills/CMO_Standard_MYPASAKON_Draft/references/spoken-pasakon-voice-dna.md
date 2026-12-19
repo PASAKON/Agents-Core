@@ -94,15 +94,21 @@ Normalized so `600–2,000 Hz` Core Vowel band = `0.00 dB`:
 4. **Close-Mic Micro-Dynamics:** Golf's real studio mic active `50 ms` std is **`5.80 dB`** (`crest 18.38 dB`) vs raw `eleven_v4_turbo` `7.12 dB` (`crest 19.85 dB`).
 
 ### Mandatory Mastering Command (Every Track 2 Episode)
-Never ship raw ElevenLabs output or the old `highpass=f=70` chain (which stripped Golf's `90–250 Hz` chest fundamental!). Always run:
+Never ship raw ElevenLabs output or the old `highpass=f=70` chain (which stripped Golf's `90–250 Hz` chest fundamental!). Always run **`--pace-mode smart-overlap`** (`Q-20261219-1234-5a11` default across `MYPASAKON` & `BLACK LIQUIDITY`):
 ```bash
 /Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python \
   /Users/gob/MoonieXHQ/Agents/Core/tools/mypasakon_voice_master.py master \
   --chunks chunk_01.mp3 chunk_02.mp3 chunk_03.mp3 \
   --pauses-ms "300,400" \
+  --pace-mode smart-overlap --overlap-ms 135 \
   --output voice_master_14lufs.mp3 \
   --json-report voice_master_eq_report.json
 ```
+Dialogue-pacing modes (`--pace-mode {smart-overlap,overlap,dead-air,natural}`, available on both `master` and standalone `pace` for `BL` & `MPK`):
+- **`--pace-mode smart-overlap --overlap-ms 135 [--hold-ranges "t0-t1,..."]` (DEFAULT — CEO `Q-20261219-1234-5a11` + Thinking-Pause Rule):** 2-Track Checkerboard Dialogue Overlap (Audio J-Cut `75–135 ms` over `>= 155 ms` narrative sentence breaks, `20 ms` tight gap on `115–154 ms` sub-phrases, `< 115 ms` Thai stop-consonant guard) **WHILE AUTOMATICALLY PROTECTING (`0` overlap, `220–800 ms` hold)** the **6 Protected Hold Zones**: (1) `3... 2... 1...` countdowns & viewer calculation prompts, (2) intentional dramatic/shock-number pauses (`>= 520 ms`, `--dramatic-pause-ms`), (3) rhetorical viewer questions, (4) explicit `--hold-ranges` UI button-tap / callout windows, (5) the Hook-to-Body transition reset (`~3.2–5.5 s`), and (6) the final closing CTA line.
+- **`--pace-mode dead-air --dead-air-gap-ms 25`:** Tight Butt-Cut removing `>= 115 ms` inter-phrase Dead Air down to `25 ms` micro-breaths (use on step-by-step App Tutorials like `BL Module M15` paired with `250–400 ms` UI-tap step holds).
+- **`--pace-mode overlap --overlap-ms 135`:** Full J-Cut overlap across all `>= 155 ms` phrase breaks without automatic hold-zone exemptions.
+
 Verify any finished voice track (`mean_abs_tonal_error_db` must be **`<= 1.0 dB`**):
 ```bash
 /Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python \

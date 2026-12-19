@@ -12,6 +12,7 @@ improved_by:
   - {role: project_head, date: "2026-12-13", what: "Pointer to CMO_Procedure_BlackLiquidity_Cut §5a.3 Module M12 & tools/bl_evidence_v5.py (CEO EP69 V5 approval)"}
   - {role: project_head, date: "2026-12-18", what: "Pinned Tutorial 01–03 as canonical Customer-Care App Tutorial Reference Set + added Lane B zero-lipsync 2-card App Tutorial workflow (CEO 2026-12-18 '3 คลิปนี้คุณภาพมากๆ ฉันชอบสุดๆ เป็นตัวอย่างให้กับคลิปต่อๆ ไปที่สอนการใช้งานได้ด้วยนะ')"}
   - {role: cmo, date: "2026-12-18", what: "Step 16 & Step 17: Smart Queue 16:00 TH primary anchor, 4-button Final Video Review Card, 03:00 HEADER_DATE grace & $0 auto re-render (--stamped-date / --edit-kit-dir), and automatic YT/FB API publish + TikTok Draft delivery (CEO Q-20261217-2055-46fa, Q-20261217-2137-16e7)"}
+  - {role: cmo, date: "2026-12-19", what: "Step 4 & Lane B: Selective Smart Audio Overlap J-Cut (tools/mypasakon_voice_master.py pace --pace-mode smart-overlap --overlap-ms 135 on Viral Exposé; --pace-mode dead-air with 250-400ms UI-tap holds on Lane B Tutorials + 6 Protected Thinking/Countdown/Reveal/CTA Hold Zones, CEO Q-20261219-1234-5a11)"}
 ---
 
 # BLACK LIQUIDITY episode — end to end
@@ -99,7 +100,7 @@ CEO selection on 2026-12-18 (*"3 คลิปนี้ คุณภาพมา�
 Do **NOT** run Sync Labs avatar lipsync, `scene_prompts`, or Jev on App Tutorial clips — the real mobile app screen is 100% of the visual story (`CMO_Procedure_BlackLiquidity_Cut` §5a.6 `Module M15`):
 1. **Empirical Raw Recording Probe (`1fps` Contact Sheet First):** Extract `1fps` contact sheets + full-res key frames from the raw phone recording *before* writing a single line of script so every hidden toggle (e.g. `"โปรดป้อนที่นี่"`), validation rule (`"ขั้นต่ำ 5 ตัวอักษร"`), raw interruption (iOS screenshot editor, Keychain popups, push banners, typo loops), and PII/code/promo region is mapped by frame number.
 2. **Card 1 — `[STEP-1..N]` Advisor Script + Single-Call `Charon` TTS Spend Card (`~$0.06`):** Write the polite advisor script (`CMO_Standard_BlackLiquidity_Script` §Customer-Care Step-by-Step Tutorial Mode, opening `"วิธี...สำหรับคนที่...อยู่แล้วนะครับ เดี๋ยวผมจะมาสอน step by step เลย"`), price 1 combined call via `tools/fal_tts.py --dry-run` (`fal-ai/gemini-3.1-flash-tts`, `Charon`), attach a Kanit preview PNG, and wait for CEO approval on `/run`. (While waiting, pre-build the clean censored CFR cache + pixel-measured callout boxes at `$0`.)
-3. **Render + Mandatory Carbon Director Full-Res Eye-QC (`callout_boxes_qc.jpg` + `censor_audit.jpg`):** Pace voice at `1.10×` (`-14.0 LUFS` with `-24dB` `BL01` BGM + `curated-48k/` SFX), render `1080×1920 @ 30fps`, and inspect **every** `[t_in+0.16s, mid, t_out-0.16s]` `1:1` callout crop + full-res risk frames via `read_file` (`0px` drift, dead-center capsule symmetry, full keyboard mosaic during code typing, opaque dark pills, zero public links/codes). Fix any defect before raising Card 2.
+3. **Render + Mandatory Carbon Director Full-Res Eye-QC (`callout_boxes_qc.jpg` + `censor_audit.jpg`):** Tighten intra-step dead air via `tools/mypasakon_voice_master.py pace --pace-mode dead-air --dead-air-gap-ms 25` while preserving `250–400 ms` step-holds at every `[STEP-n]` button tap (never J-Cut overlap across UI taps, `Q-20261219-1234-5a11`; `-14.0 LUFS` with `-24dB` `BL01` BGM + `curated-48k/` SFX), render `1080×1920 @ 30fps`, and inspect **every** `[t_in+0.16s, mid, t_out-0.16s]` `1:1` callout crop + full-res risk frames via `read_file` (`0px` drift, dead-center capsule symmetry, full keyboard mosaic during code typing, opaque dark pills, zero public links/codes). Fix any defect before raising Card 2.
 4. **Card 2 — Final Video Review -> TikTok Draft + Telegram -> Drive `Edit Kit/` Archive:** Raise 1 video review card (`ask_run.py ask`); upon approval, push to `@black_liquidity` TikTok Draft (`SEND_TO_USER_INBOX`) + single-bubble Telegram Cover & pure 5-hashtag Description (0 links/codes), then archive `Finals/` + `Audio/` + `Edit Kit/` to `ALL DRAFT/BLACK LIQUIDITY/` with `100%` MD5 verification by Drive ID and clear `Work/`.
 
 ## The steps
@@ -125,11 +126,9 @@ approved file before any paid stage. The `script` stage then reports `skipped`; 
 LLM writer must never run on an approved script.
 Gate: byte-equal read-back and a Drive folder id, both in `STATUS.md`.
 
-### Step 4 · Voice (TTS) [node: tts]
-Do: `resume-video.js <row> --stages=tts`, one stage per call. Log the ffprobe duration. The cost ledger
-over-counts TTS and leaves OpenRouter out, so the real spend is the fal and OpenRouter balance delta
-(numbers only, never a key).
-Gate: duration within 5% of the forecast; a bigger miss goes back to the CEO before lipsync.
+### Step 4 · Voice (TTS + Selective Smart J-Cut Pacing) [node: tts]
+Do: synthesize chunked TTS (`<= 750` chars / `<= 45s` per chunk, `CMO_Procedure_BlackLiquidity_Cut` §5a.4 item 8), then run `tools/mypasakon_voice_master.py pace --input <joined.wav> --output <audio-hq-jcut.mp3> --pace-mode smart-overlap --overlap-ms 135 [--hold-ranges "<t0-t1,...>"]` (`Q-20261219-1234-5a11`) **before** Step 6 `transcript` and Step 7 `lipsync` (cuts runtime & paid Lipsync seconds by `~12–15%` while protecting `< 115 ms` Thai stop-consonant closures and preserving `250–800 ms` pauses on `3-2-1` countdowns/thinking prompts, shock-number reveals, rhetorical questions, UI-tap callouts, hook-end transition, and final CTA). Ear-audit via `read_file` and log the ffprobe duration. The cost ledger over-counts TTS and leaves OpenRouter out, so the real spend is the fal and OpenRouter balance delta (numbers only, never a key).
+Gate: ear-audited J-Cut paced master (`-14.0 LUFS / -1.5 dBTP`) with zero swallowed Thai compound words and protected thinking/reveal pauses intact before `transcript` and `lipsync`.
 
 ### Step 5 · Scene prompts [node: prompts]
 Do: `--stages=scene_prompts`. The call uses about 15k of its hard 16,384 output tokens. A truncated reply
