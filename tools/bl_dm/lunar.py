@@ -2178,14 +2178,22 @@ def plan_lunar_turn_or_agno(
             crm_patch=crm_patch,
         )
 
+    esc_bubbles_cand = tuple(
+        clean_bubble_text(str(b))
+        for b in (resp.get("bubbles") or [])
+        if clean_bubble_text(str(b))
+    )
+    esc_bubbles = esc_bubbles_cand if (esc_bubbles_cand and not validate_lunar_bubbles(esc_bubbles_cand)) else ()
     return LunarDecision(
         action="needs_human",
         stage="escalate_coo_unknown_question",
+        reply_text="\n".join(esc_bubbles),
         reason=reason or "lunar_agno_escalated",
         broker=facts.broker or "",
         intent=facts.intent or "",
         mt5_id=facts.mt5_id or "",
         facts=facts_summary,
+        bubbles=esc_bubbles,
         tool_calls=tool_calls,
         model_used=model_used,
         crm_patch=crm_patch,

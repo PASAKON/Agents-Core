@@ -1050,7 +1050,7 @@ DEFAULT_DM_TYPING_SETTLE_SECONDS = 75.0
 DM_HOLDING_SILENCE_SECONDS = 3 * 3600
 DM_NEAR_DUPLICATE_RATIO = 0.78
 _DM_HOLDING_ACK_RE = re.compile(
-    r"(?:เดี๋ยวแอดมินตรวจสอบ|ขอเช็คให้ก่อน|ขอเช็กให้ก่อน|กำลังตรวจสอบให้|แอดมินขอตรวจสอบ|รอแอดมินตรวจสอบ|ตรวจสอบการผูกพาร์ทเนอร์แล้วแจ้งผลกลับ)",
+    r"(?:เดี๋ยวแอดมินตรวจสอบ|ขอเช็คให้ก่อน|ขอเช็กให้ก่อน|กำลังตรวจสอบให้|แอดมินขอตรวจสอบ|แอดมินขออนุญาตตรวจสอบ|รอแอดมินตรวจสอบ|ตรวจสอบการผูกพาร์ทเนอร์แล้วแจ้งผลกลับ)",
     re.IGNORECASE,
 )
 
@@ -1866,18 +1866,47 @@ def _handle_opened_defense_thread(
                 }
             if lunar_decision.action == "needs_human":
                 reason = lunar_decision.reason or lunar_decision.stage or "needs_human"
+                hold_parts = [p for b in (lunar_decision.bubbles or ()) for p in split_message(b)]
+                hold_sent = False
+                if hold_parts and not _is_near_duplicate_dm_outbound("\n".join(hold_parts), last_out_joined)[0]:
+                    hold_entry: dict[str, Any] = {
+                        "user_handle": handle,
+                        "conv_id": conv_id,
+                        "intent": lunar_decision.intent or "rebate",
+                        "first_message_text": "\n".join(hold_parts),
+                        "parts": hold_parts,
+                        "reply_kind": lunar_decision.stage,
+                        "broker": lunar_decision.broker or "",
+                    }
+                    if live and not browser.dry_run:
+                        try:
+                            h_res = (
+                                browser.reply_conversation(conv_id, hold_parts, folder=state.folder or folder)
+                                if conv_id
+                                else browser.send_dm(handle, hold_parts, allow_existing=True)
+                            )
+                            _record_plan(ledger, hold_entry, mode="defense", first_message=False, status=h_res["status"])
+                            hold_sent = True
+                        except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
+                            raise
+                        except DmRefused:
+                            hold_sent = False
+                    else:
+                        _record_plan(ledger, hold_entry, mode="defense", first_message=False)
                 ledger.upsert_conversation(
                     handle,
                     external_id=conv_id or None,
                     intent=lunar_decision.intent or None,
                     broker=lunar_decision.broker if lunar_decision.broker in ("xm", "exness") else None,
-                    stage="replied" if incoming else "commented",
+                    stage="replied" if (incoming or hold_sent) else "commented",
                 )
                 ledger.mark_needs_human(handle, reason)
-                if effective_preview or incoming:
+                ledger.clear_standby(handle, external_id=conv_id or None)
+                last_hold_preview = hold_parts[-1].strip() if (hold_sent and hold_parts) else (effective_preview or incoming)
+                if last_hold_preview:
                     ledger.update_last_handled_preview(
                         handle,
-                        effective_preview or incoming,
+                        last_hold_preview,
                         external_id=conv_id or None,
                     )
 
