@@ -51,6 +51,15 @@ Input: Client/broker campaign brief (PDF/images/text) or client revision notes �
 
 ## Rules
 
+0. **HARD — Readable Doc layout + revision colours for every MYPASAKON client script (CEO 2026-12-21, approved on BITUNIX [6]).** Build every Script Doc with `tools/mpk_script_doc.py render --md <script.md> --doc <doc_id> --brand <bitunix|fxtm>` (patches the EXISTING Doc in place, link never changes). Every size and colour has one meaning, nothing decorative:
+   - **17pt regular black** = the spoken line, the only text Golf reads aloud. **10pt gray bold** = section label + time. **10pt gray italic** = visual note for the editor (starts `ภาพ:`), never read aloud. **20pt bold** = title only. Facts + editor notes go in a small gray appendix after the script.
+   - **Yellow highlight** = only wording the client brief requires verbatim (extend `MANDATORY` in the tool per brand). No bold for decoration, no boxes, no second highlight colour.
+   - **Revision rounds (client feedback):** never delete old text. Mark it `-- <old text> :: <short reason>` in the source md (renders dark-red highlight + one small gray comment). Mark each client recommendation `++ <new text>` (renders green). Re-render the same Doc.
+   - **ElevenLabs / voice input = new text only:** run `tools/mpk_script_doc.py spoken --md <script.md>` which drops every `--` old line and keeps `++` and plain lines. Never paste old red lines into TTS.
+   - **Why hard:** the CEO read the first draft as cluttered; a script is read on a phone while recording, so the spoken line must be the largest thing on the page, and the client must see at a glance what changed.
+
+## Rules
+
 1. **HARD — Re-send the `N` pure `Topic / Tags / Script` blocks to Telegram (`@SSomPongBot`) AND chat on EVERY revision round, even when the Google Doc URLs did not change (CEO ruling 2026-11-25).**
    **Why hard:** operator workflow — the CEO forwards each block directly from Telegram/chat into his LINE conversation with the client/account manager (e.g., `GiiG`); telling him "the old links are updated" without re-sending the 4 ready-to-copy blocks forces him to scroll back through old chat history (`"ส่งมาแนวนี้เพราะฉันต้องส่งให้ลูกค้า ... จำ Pattern ไว้ด้วย เขียนเป็น Skills ได้"`).
 
