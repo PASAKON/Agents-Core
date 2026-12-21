@@ -1,4 +1,4 @@
-"""Lipsync on fal (fal-ai/sync-lipsync: lipsync-1.9.0-beta and lipsync-2) that stops at its own spend cap:
+"""Lipsync on fal (fal-ai/sync-lipsync: lipsync-1.9.0-beta, lipsync-2 and lipsync-2-pro) that stops at its own spend cap:
 a declared spend tool for Run Inbox script cards (Console docs/run.md §Spend label, config/spend-tools.txt).
 CMO Ging, 2026-11-05.
 
@@ -50,10 +50,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("/opt/MoonieXHQ/Work")
 ENDPOINT = "fal-ai/sync-lipsync"
-V1, V2 = "lipsync-1.9.0-beta", "lipsync-2"
-ENDPOINTS = {V1: ENDPOINT, V2: f"{ENDPOINT}/v2"}
+V1, V2, V2_PRO = "lipsync-1.9.0-beta", "lipsync-2", "lipsync-2-pro"
+ENDPOINTS = {V1: ENDPOINT, V2: f"{ENDPOINT}/v2", V2_PRO: f"{ENDPOINT}/v2/pro"}
 # USD per second of input audio, read off fal-ai/sync-lipsync model page ($0.70/min = $0.0117/s; $3.00/min = $0.05/s).
-PRICES = {V1: 0.0117, V2: 0.05}
+# https://fal.ai/models/fal-ai/sync-lipsync/v2/pro charges $5 per minute.
+PRICES = {V1: 0.0117, V2: 0.05, V2_PRO: 5 / 60}
 # cut_off only: it ends the output at the shorter of video and audio, so the audio seconds priced above are an
 # upper bound. loop/bounce/silence/remap can run the output to the video's length, which this tool does not price
 # (CTO review of PR #664, 5 Nov 2026).
@@ -397,7 +398,10 @@ def video_ext(video: object) -> str:
 
 
 def one_call(key: str, body: dict) -> tuple[str | None, dict]:
-    sub = http_json(QUEUE + ENDPOINTS[body["model"]], key, body)
+    model = body["model"]
+    # Pro selects the model via its endpoint and accepts no model parameter.
+    payload = {k: v for k, v in body.items() if k != "model"} if model == V2_PRO else body
+    sub = http_json(QUEUE + ENDPOINTS[model], key, payload)
     for _ in range(POLL_N):
         if http_json(sub["status_url"], key).get("status") == "COMPLETED":
             break

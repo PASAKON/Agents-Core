@@ -323,3 +323,14 @@ def test_standard_library_only():
         mods |= {n.module.split(".")[0] for n in ast.walk(tree)
                  if isinstance(n, ast.ImportFrom) and n.module and n.level == 0}
         assert mods - set(sys.stdlib_module_names) - {"tools", "__future__"} == set(), rel
+
+
+def test_pro_prices_at_five_per_minute_and_does_not_resubmit(work, fal):
+    job = make_job(work, n=2, seconds=2.5, model="lipsync-2-pro", wav=True)
+    for cap, count in (("0.20", 0), ("0.21", 1), ("0.21", 1)):
+        assert fal_lipsync.main(["--job", str(job), "--max-usd", cap]) == fal_lipsync.EXIT_CAP
+        assert len(fal.submits) == count
+    assert fal.keyed_urls[0] == fal_lipsync.QUEUE + "fal-ai/sync-lipsync/v2/pro"
+    assert set(fal.submits[0]) == {"sync_mode", "video_url", "audio_url"}
+    assert fal.submits[0]["sync_mode"] == "cut_off"
+    assert attempts(work)[0]["usd"] == pytest.approx(0.208333)
