@@ -296,11 +296,6 @@ async def ask_run_wait(
     )
 
 
-@mcp.tool(description=reg.BY_NAME["mac_read"].description)
-async def mac_read(verb: str, args: dict | None = None) -> str:
-    return await reg.dispatch("mac_read", verb=verb, args=args)
-
-
 @mcp.tool(description=reg.BY_NAME["email_ceo"].description)
 async def email_ceo(
     kind: str,

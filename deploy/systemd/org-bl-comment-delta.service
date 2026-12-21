@@ -1,0 +1,24 @@
+# BLACK LIQUIDITY (@black_liquidity) TikTok comment delta auto-reply (CEO 2026-12-18).
+# Anti-ban gentle pacing: max 7 comments/hour, max 4 replies/run, 75-165s random gaps (<=10m runtime,
+# 0 lock collision with :00/:30 org-bl-dm.service), quiet hours 00:00-07:00 TH.
+# High-water mark (--delta) skips 100% of clips whose commentCount did not increase (0 tokens).
+[Unit]
+Description=BLACK LIQUIDITY TikTok comment delta auto-reply (07:15-23:45 Asia/Bangkok)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=ORG_SESSION_ID=systemd-bl-comment-delta
+Environment=BL_COMMENT_REPLY_LIVE=1
+Environment=BL_DM_LIVE=1
+Environment=BL_DM_COO_RECIPIENT=mac:project_head-164a50c1
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run Agents-Core prod --as contabo -- /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/bl_comment_reply.py --live --delta --offense-dm-first --bl-dm-state-dir /opt/MoonieXHQ/Work/bl-dm/state --per-hour 7 --max-replies-per-run 4 --max-gap-sec 165 --max-pages 8 --max-clips 20 --max-age-days 0 --state-dir /opt/MoonieXHQ/Agents/Core/state/bl-comment-reply
+SuccessExitStatus=2
+TimeoutStartSec=25min

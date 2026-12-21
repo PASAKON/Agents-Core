@@ -16,6 +16,8 @@ improved_by:
   - {role: coo, date: "2026-12-07", what: "CEO Card Q-20261207-0844-4b0a: 100% Winbox Script outbound (no LINE Reply Token, no Push API) + live น้องมูน send + 2-Gear SLA (<=1h first reply + 20-min Active Standby live turns)"}
   - {role: coo, date: "2026-12-14", what: "CEO Payout Cards Q-20261214-0123-af76 & Q-20261214-0123-3e9e: use dedicated Payout RunCard (tools/ask_run.py payout / slip) and attach a customer-only redacted XM trade/lot breakdown screenshot + 1-sentence lot-based explanation with every back-pay transfer slip"}
   - {role: cmo, date: "2026-12-18", what: "CEO ruling 2026-12-18 00:24 TH: deliver signup/partner-change links & partner codes ONLY inside 1-on-1 private Inbox AND only when the user explicitly asks; zero links in public comments/posts (except Linktree on Bio) and zero unsolicited link blasts"}
+  - {role: coo, date: "2026-12-19", what: "CEO ruling 2026-12-19 01:26 TH: switch @mooniex (and cloned @484hmkqs) Care 2-Gear + 20-min Active Standby from 08:00-22:00 TH to 24/7 Always-On operation (00:00-23:59 TH, no overnight pause)"}
+  - {role: coo, date: "2026-12-19", what: "CEO rulings Q-20261218-1925-e9cd & 2026-12-19 02:34 TH: (1) 75-90s typing-settle debounce + max 1 holding ack per open escalation (stay read-silent on follow-up lines until real verified answer arrives, zero repeated 'ได้รับ... เดี๋ยวแอดมินตรวจสอบ...' bubbles); (2) once CEO approves a customer's net back-pay figure, attach the strictly redacted customer-only breakdown screenshot alongside the QR request (zero IB commission/reward, zero %, zero other clients)"}
 aka: [CARE_Playbook_MoonieX, CARE_Protocol_Playbook, COO_Rules_MoonieXCare]
 ---
 
@@ -32,13 +34,14 @@ Measured 2 Dec: one follow-up asked 4 already-paid customers for a QR again and 
 had sent (72 images), because it was written from 27 Nov notes, not the chat. The CEO: read the old chats and build
 the history first.
 
-- **HARD — no text to a customer before you have read, for that customer:**
+- **HARD — no text to a customer before you have read, for that customer** (**Why hard:** writing from notes instead of the live thread caused us to re-ask 4 already-paid customers for QRs and re-ask for 72 screenshots already sent, measured 2 Dec 2026):
   1. the full chat, both directions, from the first message: their messages, the bot's, the CEO's own OA replies,
      and script/card sends. Notes and case files are not a substitute; read the chat (OA export or `care_send` brief).
   2. every image and video (open each one: QR, slip, MT screenshot);
   3. payments made (slip in chat, `care_payments`, LungNote payout to-dos);
   4. what we asked for and whether it arrived; what we promised and whether it is due.
 - **HARD — never ask again for what we already hold or already settled:**
+  **Why hard:** re-asking a customer for a QR, slip, or screenshot they already sent destroys trust and makes the OA look unmonitored (CEO ruling 2 Dec 2026).
 
   | The history shows | Next text may only be |
   |---|---|
@@ -48,22 +51,22 @@ the history first.
   | Screenshots already sent | "ได้รับรูปครบแล้วครับ" + the next step, never a re-ask |
   | A question already answered | answer the new point only |
 
-- **HARD — if a past text from us was wrong, say so in one line and correct it** ("ขออภัยครับ ข้อความเมื่อ... ส่งผิด").
+- **HARD — if a past text from us was wrong, say so in one line and correct it** ("ขออภัยครับ ข้อความเมื่อ... ส่งผิด"). **Why hard:** silently contradicting a previous admin message confuses the customer about which instruction or status holds.
 - Until `care_send` exists (plan P1), COO checks every bot draft against the full OA thread before it goes out by card.
 
 ## 1 · Rebates & back-pay (CEO 27–28 Nov 2026)
 
-- **HARD — never state a rebate percentage** (not 50%, not 30%). Say only "เรามีรีเบตคืนให้ครับ".
+- **HARD — never state a rebate percentage** (not 50%, not 30%). Say only "เรามีรีเบตคืนให้ครับ". **Why hard:** broker IB compliance and variable campaign tiers forbid quoting public or fixed rebate percentages in OA replies (CEO 27 Nov 2026).
   Internal, COO/CEO only: MNVIP30 pays the client 50% by default; manual back-pay = 30% of our affiliate commission.
 - **HARD — never state an amount** (rebate, back-pay, commission) until the CEO has approved that exact amount.
-  Quoting a figure and lowering it later breaks trust. Old chats where he quoted amounts or per-lot figures are
+  **Why hard:** quoting a figure and lowering it later breaks trust. Old chats where he quoted amounts or per-lot figures are
   superseded; per-lot figures wait for his ruling.
 - **HARD — rebates only for accounts under the MoonieX IB network.** Outside it: invite them to open/link an
-  account under MoonieX; rebate starts from then. Out-of-network accounts get no back-pay.
-- **HARD — send signup/partner-change links and partner codes ONLY inside 1-on-1 private Inbox, AND only when the user explicitly asks (`เมื่อ User ขอ เท่านั้น` — CEO ruling 18 Dec 2026):** never post links or codes in public comments/captions/posts across any channel (the sole permitted public link is `Linktree` on Bio, and clips say only `"เดี๋ยวแอดมินส่งให้"`), and never blast or push links to a user unsolicited (`ALL_Rules_HumanVoice` Rule 7). Match the exact channel campaign from the COO registry when a user comes from `@mypasakon` vs `@black_liquidity`.
+  account under MoonieX; rebate starts from then. Out-of-network accounts get no back-pay. **Why hard:** MoonieX receives zero broker commission on out-of-network trades, so paying back-pay on them is unrecoverable cash loss.
+- **HARD — send signup/partner-change links and partner codes ONLY inside 1-on-1 private Inbox, AND only when the user explicitly asks (`เมื่อ User ขอ เท่านั้น` — CEO ruling 18 Dec 2026):** never post links or codes in public comments/captions/posts across any channel (the sole permitted public link is `Linktree` on Bio, and clips say only `"เดี๋ยวแอดมินส่งให้"`), and never blast or push links to a user unsolicited (`ALL_Rules_HumanVoice` Rule 7). Match the exact channel campaign from the COO registry when a user comes from `@mypasakon` vs `@black_liquidity`. **Why hard:** public or unsolicited affiliate links age poorly when URLs rotate, trigger platform spam suppression, and create direct broker-compliance attribution risk.
 - **HARD — back-pay counts per customer ask:** only the account(s) that customer asked about, from the stop date
   they gave (or the first unpaid trade) to the day before the plan fix; a friend asking = one case paid to the
-  account owner; each line carries the customer's own chat line as proof. Accounts nobody asked about are not paid.
+  account owner; each line carries the customer's own chat line as proof. Accounts nobody asked about are not paid. **Why hard:** paying unverified windows or third parties without chat proof risks double-payouts and unauthorized cash outflow.
 - Plan or campaign changes in XM are never `care`'s job: escalate.
 
 ### The rebate resolution flow (CEO 28 Nov SOP)
@@ -73,23 +76,26 @@ the history first.
 3. **Count:** per the back-pay rule. **Large (>$30):** ask for MT history screenshots first and reconcile day by day
    before any number or QR ask.
 4. **CEO card:** raise a dedicated Payout RunCard (`tools/ask_run.py payout --project "SomPong" --lane "coo" ...`) with verified USD + THB at XM's local-bank withdrawal rate (spot −2.0% to −2.5%; −2.5% weekends) + recipient bank/holder/account + QR image if on file. Nothing reaches the customer before the CEO pays and attaches the transfer slip (`tools/ask_run.py slip <Q-id> --out <path>`).
-5. **After the fix, to the customer:** plan fixed, ask for a PromptPay/bank QR **only if none is on file** (§0), and
-   "ถ้าเทรดวันจันทร์ รีเบตจะเข้า MyWallet วันอังคารนะครับ".
-6. **Payout & Customer-Only Redacted Breakdown Screenshot (CEO 14 Dec 2026, `Q-20261214-0123-af76` & `Q-20261214-0123-3e9e`):**
+5. **After the fix, to the customer (CEO `Q-20261218-1925-e9cd`, 19 Dec 2026):** plan fixed, ask for a PromptPay/bank QR **only if none is on file** (§0), and "ถ้าเทรดวันจันทร์ รีเบตจะเข้า MyWallet วันอังคารนะครับ". Once the CEO has reviewed and approved that customer's net back-pay figure, you may attach the **customer-only redacted trade/lot breakdown screenshot** and state the customer's exact net rebate amount right alongside the QR request so the customer sees proof upfront (still strictly hiding our IB commission/reward, hiding every `%`, and hiding all other clients' rows).
+6. **Payout & Customer-Only Redacted Breakdown Screenshot (CEO 14 Dec 2026, `Q-20261214-0123-af76`, `Q-20261214-0123-3e9e` & 19 Dec `Q-20261218-1925-e9cd`):**
    - **HARD — attach a redacted customer-only trade/lot breakdown screenshot + short lot-based explanation alongside every back-pay slip.** Why hard: customers often remember placing many orders without realising each order was `0.01–0.02 Lot` (or that earlier/later dates already auto-credited into MyWallet); showing their own closed trade rows and total `Lots` prevents follow-up doubts about why the amount is small.
-   - **HARD — strict redaction on the breakdown screenshot:** crop strictly to the report card below the partner header and hide all partner-internal columns so the image NEVER exposes other customers' rows, partner ID / balances, campaign codes, affiliate IB commission (`แอฟฟิลิเอตคอมฯ`), or any rebate percentage (`30%` / `50%`). Show ONLY that customer's `MT4/MT5 ID`, ticket `#`, account type/currency, open/close timestamps, Buy/Sell, symbol, `Lots` closed + total `Lots`, and the net payout (`USD` / `บาท`). Visually inspect every pixel before sending.
+   - **HARD — strict redaction on the breakdown screenshot:** crop strictly to the report card below the partner header and hide all partner-internal columns so the image NEVER exposes other customers' rows, partner ID / balances, campaign codes, affiliate IB commission (`แอฟฟิลิเอตคอมฯ`), or any rebate percentage (`30%` / `50%`). Show ONLY that customer's `MT4/MT5 ID`, ticket `#`, account type/currency, open/close timestamps, Buy/Sell, symbol, `Lots` closed + total `Lots`, and the net payout (`USD` / `บาท`). Visually inspect every pixel before sending. **Why hard:** leaking another client's trading account or our internal IB commission table in a customer chat is an irreversible privacy and partner-agreement breach.
    - Small (≤$30): check the slip's recipient name + masked account against the customer's QR/bank on file, then send via `winbox:9285` (`chat.line.biz`): (a) the transfer slip image, (b) the redacted customer-only breakdown screenshot, (c) a polite confirmation + apology for the delay, and (d) 1–2 plain sentences explaining the exact unpaid date window, order count / total `Lots` closed, and confirming that the MT account is now on automatic daily MyWallet rebates.
    - Large (>$30): once approved and the QR is in: transfer within 3–7 days, slip + redacted customer-only breakdown screenshot when done, exact MT account already fixed ("ไม่ต้องเปลี่ยนรหัสพันธมิตร"), apology; add a dated LungNote payout to-do.
 7. **Tuesday check:** 10:30 TH CTO checks XM read-only that Monday's trades credited; fix first if not.
    ~11:00 TH ask each customer "รีเบตเมื่อวานเข้า MyWallet แล้วไหมครับ". After a customer confirms "เข้าปกติ", the case
    is solved: no more asks (§0).
 
-## 2 · Service time, 2-Gear Active Standby & escalation (CEO 26–27 Nov & 7 Dec 2026, `Q-20261207-0844-4b0a`)
+## 2 · Service time (24/7 Always-On), 2-Gear Active Standby & escalation (CEO 26–27 Nov, 7 Dec `Q-20261207-0844-4b0a` & 19 Dec 2026 `01:26 TH`)
 
-- **HARD — Two-Gear response cadence (`08:00–22:00 TH`):**
-  1. **Quiet-thread Instant Ack + Gear 1 Hourly Patrol (`≤1 h`):** When a quiet thread (`≥4 h` silent) messages in, enqueue the 1-hour acknowledgment via Winbox (`"ได้รับข้อความแล้วครับ แอดมินจะเข้ามาตอบภายในไม่เกิน 1 ชั่วโมงนะครับ (เวลาทำการ 08:00–22:00 น.)"`, or the `08:00 น.` line overnight, once per quiet window), and answer on the next `:00` hourly round (**within 1 h**). Solve or give a verified holding update within **1–2 h**; never over **6 h** on working days, and never push to `"พรุ่งนี้"` what can be checked today.
-  2. **Gear 2 — Active Standby Live Mode (`20 min` window after any outbound reply):** Every outbound reply sets `standby_until = now + 20 min` for that customer (zero model tokens spent while waiting). If the customer replies within that 20-minute window during `08:00–22:00 TH`, coalesce consecutive lines/media for **45 s** (max 180 s) and wake `น้องมูน` immediately to reply via Winbox within **~1–2 min**, extending `standby_until` by another 20 min on each active reply until `skip` or 20 min of silence.
+- **HARD — 24/7 Always-On Two-Gear response cadence (`00:00–23:59 TH`, no overnight pause):** `[SUPERSEDED 2026-12-19: old 08:00–22:00 TH overnight cutoff removed per CEO ruling "อยากให้เดินระบบตลอดทั้งคืนไม่มีหยุดพัก เพราะเราเป็น AI เราทำงาน 24 ชั่วโมงอยู่แล้ว ปรับกฎการทำงานใหม่ได้เลย"]`
+  **Why hard:** late-night US-session gold traders (`XAUUSD`) message around the clock; slow OA replies cost active rebate signups and leave paying traders waiting, while zero-token standby avoids burning token budget when idle.
+  1. **Quiet-thread Instant Ack + Gear 1 Patrol (`≤1 h`, 24/7):** When a quiet thread (`≥4 h` silent) messages in at any hour, enqueue the 1-hour acknowledgment via Winbox (`"ได้รับข้อความแล้วครับ แอดมินจะเข้ามาตอบภายในไม่เกิน 1 ชั่วโมงนะครับ"` — never defer to `"08:00 น."` or `"พรุ่งนี้"` for automated triage/FAQ/onboarding), and answer on the next scheduled round (**within 30–60 min**, 24/7). Solve or give a verified holding update within **1–2 h**; only payouts, XM Partner write actions, or untaught questions escalated to CEO `/run` cards wait politely until the CEO taps `/run`.
+  2. **Gear 2 — Active Standby Live Mode (`20 min` window after any outbound reply, 24/7) & 75–90 s Typing-Settle Quiet Debounce (CEO `2026-12-19 02:34 TH`):** Every outbound reply sets `standby_until = now + 20 min` for that customer (zero model tokens spent while waiting). Whenever a customer is typing multi-bubble bursts, wait until at least **75–90 s of quiet time** have elapsed after their latest incoming message (max 180 s coalesce) before answering so all of their lines land first and get answered **once** after they finish typing.
+- **HARD — Single Holding Ack Only (`Pending-Escalation Read-Silence`, CEO `2026-12-19 02:34 TH`):** Once **1** holding acknowledgment (`"ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบให้นะครับ"` / `"ขอเช็คให้ก่อนนะครับ"`) has been sent for an open check/escalation, **never** send a 2nd or 3rd `"ได้รับข้อมูลเพิ่มเติมแล้วครับ เดี๋ยวแอดมินตรวจสอบ..."` bubble when the customer adds trailing lines (`"ช่วยตรวจสอบย้อนหลังด้วยนะครับ"`, `"ยังไงแจ้งผมหน่อยนะครับ"`, or extra notes/screenshots). Append the new customer lines silently to the open COO escalation (`action = skip` outbound, `0` bubbles sent) and leave the chat read-silent until the real verified answer is ready.
+  **Why hard:** firing 2–3 slightly reworded `"ได้รับ... เดี๋ยวแอดมินตรวจสอบ..."` messages in a row looks unmistakably robotic (`เหมือน Bot`); leaving trailing lines on Read while checking and coming back once with the complete answer feels natural and human (measured live on `Thanakit`, 19 Dec 2026).
 - **HARD — escalate to COO at once:** money, amounts, plan changes, complaints, promises, anything not covered here.
+  **Why hard:** `care` has no authority over money, IB plan writes, or policy exceptions; guessing creates binding customer commitments the CEO never approved.
   Holding line: "ขอเช็คให้ก่อนนะครับ" (or "ได้รับรูปเรียบร้อยครับ เดี๋ยวแอดมินตรวจสอบยอดให้ครับ"), escalation in the same turn.
   COO brings 3 ranked answers to the CEO; his answer becomes a goal for that customer and a rule here.
 - Bugs or system changes: report to COO; COO sends them to the CTO. `care` holds no partner credentials and no spend.
@@ -97,13 +103,14 @@ the history first.
 ## 3 · Broker restrictions (CEO, live case 28 Nov 2026)
 
 - **HARD — never advise a duplicate account to get round a broker restriction** (e.g. Exness `PMT… บัญชีถูกจำกัด`).
+  **Why hard:** advising circumvention violates broker IB compliance terms and risks suspension of both the trader's account and MoonieX's partner agreement.
   Tell them to tap "เปิดคำขอฝ่ายบริการลูกค้า" in the broker app first; never ask for a password, OTP or key.
   If they then want another account: an XM account under MoonieX (own-name Thai QR, automatic rebate).
 - Deposit/withdrawal problems at XM: "อาจจะต้องให้แอดมินของ XM ช่วยดูให้ครับ (Line: @xmsupport)".
 
 ## 4 · One send path — 100% Winbox Script, zero LINE API outbound (CEO cards `Q-20261128-0625-e55d`, `Q-20261128-0926-a657`, `Q-20261207-0844-4b0a`)
 
-- **HARD — every outbound text, instant ack, standby reply, and slip goes 100% through `care_outbox` → the winbox OA Manager script** (`chat.line.biz`, `line-oa-win`, `winbox:9285` over Raw CDP with desktop viewport `1280x900`). Never call LINE Push API (`/v2/bot/message/push`) **and never call LINE Reply Token API (`/v2/bot/message/reply`)**.
+- **HARD — every outbound text, instant ack, standby reply, and slip goes 100% through `care_outbox` → the winbox OA Manager script** (`chat.line.biz`, `line-oa-win`, `winbox:9285` over Raw CDP with desktop viewport `1280x900`). Never call LINE Push API (`/v2/bot/message/push`) **and never call LINE Reply Token API (`/v2/bot/message/reply`)**. **Why hard:** Messaging API replies bypass the OA Manager human-chat view, consume paid push quota, and lose CareGate audit/kill-switch enforcement (CEO `Q-20261128-0926-a657`).
 - The bot calls only CareGate tools (`history`, `media`, `reply`, `escalate`, `skip`) and never drives the browser.
   The sender checks "MoonieX Officials" + the exact recipient header before Send; kill switch `care_sender_enabled`.
 - **Live send scope (`Q-20261207-0844-4b0a`):** Safe triage, account-number collection, verified holding acks, and Playbook FAQ replies drain automatically via Winbox after checking full OA history (§0). Any bubble containing `%`, money amounts (`$`, `บาท`, `USD`, `THB`), or payout promises is hard-blocked by `CareGate` and held/escalated for COO → CEO card approval.
@@ -165,7 +172,7 @@ outside git), typos fixed:
 
 ## 7 · Operator reference (Contabo)
 
-- Timer: `org-care-mooniex.timer` hourly 08:00–22:00 TH (`tools/care_runner.py`); drafts only while the hold is on.
+- Timer: `org-care-mooniex.timer` & `org-bl-line-oa.timer` **24/7 Always-On (`00:00–23:59 TH`)** (`tools/care_runner.py`); drafts only while the hold is on.
 - Inbox: `tools/care_inbox.py list --mode both --limit 20` · `read --chat <sender_id> --mode auto`.
 - Outbox: `tools/care_outbox.py status` · `drain --live` · `enqueue-operator --customer-id <U…> --display-name "<Name>"
   --slip-image <path> --text "<msg>" --ceo-approved-amount`.
@@ -176,3 +183,4 @@ outside git), typos fixed:
 - 2026-11-27 [MISSING] the `care` role has no row in policies/agents.yaml; set audience to care when P1 adds it · evidence: PH MoonieXCare brief 27 Nov · status: pending
 - 2026-11-28 [MISSING] multi-account customers: a reply about a second MT ID must also handle the first · evidence: Work/MoonieXCare/check-2026-11-28 · status: pending
 - 2026-12-02 [WRONG] the 2 Dec 12:28 follow-up was built from 27 Nov case notes and re-asked 4 paid customers for a QR and one customer for screenshots · evidence: Work/MoonieXCare/history-2026-12-02, followup-2026-12-02/send_plan_rest.json.log → §0, CEO ruling 2 Dec · status: promoted
+- 2026-12-19 [SUPERSEDED] Replaced `08:00–22:00 TH` operating window with **24/7 Always-On** (`00:00–23:59 TH`) across `@mooniex` and cloned `@484hmkqs` 2-Gear + `20-min Active Standby` loops so late-night US-session gold traders get answered around the clock · evidence: CEO ruling `2026-12-19 01:26 TH` → §2, §7 · status: promoted

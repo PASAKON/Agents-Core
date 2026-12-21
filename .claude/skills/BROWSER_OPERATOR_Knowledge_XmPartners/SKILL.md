@@ -1,7 +1,7 @@
 ---
 name: BROWSER_OPERATOR_Knowledge_XmPartners
 kind: knowledge
-description: "KNOWLEDGE — How to navigate the XM Partner Area (mypartners.xm.com) on winbox port 9286 (Browser Home xm-partners) in read-only mode: entry URLs, hash routes, exact CSS selectors and period-picker values for looking up an MT4/MT5 trading account, reading trader campaign/rebate plans, and reading LOT/commission/rebate reports, plus the forbidden write/payout routes. Trigger on /BROWSER_OPERATOR_Knowledge_XmPartners, 'XM Partner', 'mypartners.xm.com', 'เช็คพอร์ต XM', 'เช็ครีเบต XM', 'XM IB', or any task that inspects XM affiliate/trader reports on winbox. Do NOT use for Exness or for making account/rebate changes without a CEO question-card confirmation."
+description: "KNOWLEDGE — How to navigate the XM Partner Area (mypartners.xm.com) on winbox port 9224 in read-only mode: entry URLs, hash routes, exact CSS selectors and period-picker values for looking up an MT4/MT5 trading account, reading trader campaign/rebate plans, and reading LOT/commission/rebate reports, plus the forbidden write/payout routes. Trigger on /BROWSER_OPERATOR_Knowledge_XmPartners, 'XM Partner', 'mypartners.xm.com', 'เช็คพอร์ต XM', 'เช็ครีเบต XM', 'XM IB', or any task that inspects XM affiliate/trader reports on port 9224. Do NOT use for Exness or for making account/rebate changes without a CEO question-card confirmation."
 owner: COO
 audience: [cxo, worker]
 created_by: agent
@@ -18,10 +18,10 @@ Measured on `winbox:9224` (`config/agy-browse.yaml` port `9224`, label `xm-partn
 
 ## 1. Entry URL, Session Check & Browser Home
 
-- **Host & Port:** Browser Home `xm-partners` on `winbox` CDP port `9286` (measured 2026-11-22 task-d1b2c8ef and 2026-12-09 task-f7d2815a). `winbox:9224` is the ChatGPT Chrome and gave no XM tab; the 9224 lines below are history. Never touch the ChatGPT tab.
+- **Host & Port:** `winbox` desktop Chrome on CDP port `9224` (`allowed_hosts: [mypartners.xm.com]` in `config/agy-browse.yaml`). Never touch the ChatGPT tab on the same Chrome instance.
 - **Entry URL:** `https://mypartners.xm.com/#/` (Aurelia SPA).
   - **Signed-in dashboard:** title is `"ภาพรวม | แพลตฟอร์มสำหรับแอฟฟิลิเอต"`, header shows `"ยินดีต้อนรับ คุณ Pasakon"` (`A<partner-id>`).
-  - **Signed-out / login screen:** redirects to `https://mypartners.xm.com/#/login` with title `"login | แพลตฟอร์มสำหรับแอฟฟิลิเอต"` and fields `หมายเลขพันธมิตร` / `รหัสผ่าน`. Note: on first cold navigation to `https://mypartners.xm.com/`, the SPA may briefly render `/#/login` for 1–2 seconds while refreshing its token before redirecting to `/#/`. Wait 3 seconds and re-check `tabs` before concluding the session is expired. If it remains on `/#/login`, **click first** (CEO 10 Dec 2026, via COO): the profile keeps the password, so run `python scripts/browser/relogin_click.py xm` on winbox (clicks the Login button once, never types or reads a credential). Exit 0 = signed in, carry on. Exit 3 = a real password / OTP / QR screen: only then open a relay-login request. A session that cannot run it raises ONE Run card whose single line runs that script over `ssh winbox`. Never type credentials.
+  - **Signed-out / login screen:** redirects to `https://mypartners.xm.com/#/login` with title `"login | แพลตฟอร์มสำหรับแอฟฟิลิเอต"` and fields `หมายเลขพันธมิตร` / `รหัสผ่าน`. Note: on first cold navigation to `https://mypartners.xm.com/`, the SPA may briefly render `/#/login` for 1–2 seconds while refreshing its token before redirecting to `/#/`. Wait 3 seconds and re-check `tabs` before concluding the session is expired. If it remains on `/#/login`, stop and open a login relay request (`relay-login` skill) — never type credentials.
 - **Always navigate by hash URL (`goto`), not top-nav clicks:**
   - The top bar displays live USD balances (`ผลตอบแทนรวมสะสม $...`, `การจ่าย Lot รีเบตต่อไป รวม: $...`). Clicking top-nav dropdown labels such as `รีเบตสำหรับนักเทรด` via `agy_browse.py click` can match an ancestor element containing `$` and be refused by `MONEY_RE` (`click refused: the control reads like money`).
   - Instead, jump straight to any report page with `agy_browse.py --port 9224 goto "https://mypartners.xm.com/#/..."` followed by `wait-text`.
@@ -125,7 +125,7 @@ Use `#/reports/traders-trades` (`ธุรกรรมของเทรดเ�
 
 - **NEVER click or visit write/payout endpoints:**
   - `#/payments/request-payments` (`ร้องขอการชำระเงิน`) or E-Wallet transfer controls.
-  - `#/auto-rebate/addV2` (`เพิ่มแผน`), `#/auto-rebate/editV2` (`แก้ไขแผน`), `#/auto-rebate/move-traders` (`ย้ายนักเทรดไปยังแผนรีเบตอัตโนมัติอื่น`), `#/auto-rebate/campaigns` (`เชื่อมต่อแคมเปญ`), unless the CEO has explicitly confirmed each account or campaign/plan on a Run Inbox question card (`Q-…`). Per-channel campaign & auto-rebate creation belongs to COO (`COO_Procedure_PartnerCampaigns`), and official per-channel links & `CodeXM` codes live in `CXO_Knowledge_ChannelPartnerLinks`.
+  - `#/auto-rebate/addV2` (`เพิ่มแผน`), `#/auto-rebate/editV2` (`แก้ไขแผน`), `#/auto-rebate/move-traders` (`ย้ายนักเทรดไปยังแผนรีเบตอัตโนมัติอื่น`), `#/auto-rebate/campaigns` (`เชื่อมต่อแคมเปญ`), unless the CEO has explicitly confirmed each account and target plan on a Run Inbox question card (`Q-…`).
   - `#/v2/campaign-rebate`, `#/campaign-rebate/assign-campaign-handlers`, `#/v2/campaign-rebate/history`.
   - Account profile, password, 2FA, or language settings.
 - **NEVER commit or print client PII / account numbers** into git branches, `REPORT.md`, skills, or chat logs. Store raw lookup output only in `/home/sompong/private/` (`mode 0600`) or gitignored `state/logs/` (`mode 0600`).

@@ -100,9 +100,6 @@ def test_registry_names_match_prod() -> bool:
         # back, covered by scripts/test_mail_envelope.py. The server serves
         # them only under ORG_MAIL_ENVELOPE but defines them either way.
         "read_letter", "list_letters",
-        # Mac read-only window (task-d6bd3b93): thin async wrapper over tools/mac_read.py,
-        # covered by tests/test_mac_read.py.
-        "mac_read",
     }
     names = set(reg.BY_NAME)
     return names == expected and all(callable(getattr(srv, n, None)) for n in names)

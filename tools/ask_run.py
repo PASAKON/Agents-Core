@@ -171,6 +171,10 @@ ASKS_PATH = "/api/run/asks"
 QUESTIONS_PATH = "/api/run/questions"
 GROUPS_PATH = "/api/run/question-groups"   # QUESTIONS.md §10
 MEDIA_PATH = "/api/run/question-media"     # QUESTIONS.md §11: one raw upload per file
+COMMENT_IMAGES_MAX = 5
+CARD_ATTACHMENTS_DIR = ROOT / "state" / "card-attachments"
+_COMMENT_EXT = {"jpeg": "jpg", "png": "png", "webp": "webp", "gif": "gif"}
+_MIME_TO_EXT = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"}
 GROUP_MAX = 6                              # questions in one group (§10)
 GROUP_TERMINAL_STATES = ("done",)          # a group is done when none of its questions is pending
 GROUP_ITEM_KEYS = ("question", "why", "options", "recommended", "free_text", "what", "does", "impact")
@@ -2241,6 +2245,10 @@ def print_result(rec: dict, *, lines: int = TAIL_LINES, as_json: bool = False) -
         print(f"Error ID {rec['error_id']} (full record on the hub: node scripts/run-error.js {rec['error_id']})")
     if rec.get("deny_reason"):
         print(f"denied: {rec['deny_reason']}")
+    if rec.get("comment"):
+        print(f"note: {rec['comment']}")
+    if rec.get("local_comment_images"):
+        print(format_attached_images_line(rec["local_comment_images"]))
     shown, total = tail_lines(rec, lines)
     if total:
         print(f"--- output tail ({len(shown)} of {total} lines) ---")
@@ -2737,6 +2745,8 @@ def wait_result(ask_id: str, *, max_wait_s: float = WAIT_DEFAULT_S,
         rec["output_tail"] = "\n".join(shown)
         rec["output_tail_shown"] = f"last {len(shown)} of {total} lines"
     out.update(rec)
+    if ended:
+        ensure_record_comment_images(out, best_effort=True)
     return out
 
 
@@ -2915,6 +2925,252 @@ def cmd_slip(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _comment_image_path(card_id: str, index: int) -> str:
+    if is_group_id(card_id):
+        raise Refused(f"invalid_id: comment-images requires a Q-... or RUN-... card id, got {card_id!r}")
+    if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < COMMENT_IMAGES_MAX):
+        raise Refused(f"invalid_index: comment image index must be 0..{COMMENT_IMAGES_MAX - 1}, got {index!r}")
+    return (
+        _question_path(card_id, f"/comment-images/{index}")
+        if is_question_id(card_id)
+        else _ask_path(card_id, f"/comment-images/{index}")
+    )
+
+
+def download_card_comment_image(
+    card_id: str,
+    index: int,
+    out_path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Download one operator-attached comment image (`0..4`) from `GET /api/run/(questions|asks)/<id>/comment-images/<index>`."""
+    cid = normalize_id(card_id)
+    api_path = _comment_image_path(cid, index)
+    dest = Path(out_path)
+    if dest.is_symlink() or (dest.parent.exists() and dest.parent.is_symlink()):
+        raise Refused(f"invalid_out: refusing to write comment image through symlink {dest}")
+    resp = _request("GET", api_path, accept="image/*, application/json", timeout=UPLOAD_TIMEOUT_S)
+    cap = MEDIA_CAPS["image"]
+    try:
+        content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() if resp.headers else ""
+        with resp:
+            raw = resp.read(cap + 1)
+    except OSError as e:
+        raise HubError(f"hub connection dropped while downloading comment image {index}: {e}", transient=True) from None
+    if not raw:
+        raise HubError(f"{cid}: hub returned an empty comment image at index {index}")
+    if len(raw) > cap:
+        raise HubError(f"{cid}: comment image {index} exceeds {_mb(cap)} cap")
+    fmt = sniff_media(raw[:64])
+    if fmt is None or MEDIA_FORMATS[fmt][0] != "image":
+        raise HubError(f"{cid}: downloaded comment image {index} is not a recognized image (JPEG/PNG/GIF/WebP)")
+    sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 and isinstance(expected_sha256, str) and len(expected_sha256) == 64:
+        if sha.lower() != expected_sha256.lower():
+            raise HubError(f"{cid}: comment image {index} sha256 mismatch (expected {expected_sha256[:12]}..., got {sha[:12]}...)")
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if dest.parent.is_symlink():
+        raise Refused(f"invalid_out: refusing symlinked parent directory {dest.parent}")
+    tmp = dest.parent / f".{dest.name}.part-{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        with os.fdopen(os.open(tmp, flags, 0o600), "wb") as f:
+            f.write(raw)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+        os.chmod(dest, 0o600)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {
+        "id": cid,
+        "index": index,
+        "path": str(dest.resolve()),
+        "bytes": len(raw),
+        "format": fmt,
+        "ext": _COMMENT_EXT.get(fmt, fmt),
+        "mime": content_type or f"image/{fmt}",
+        "sha256": sha,
+    }
+
+
+def extract_comment_image_items(rec: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract normalized `comment_images` metadata list (`0..5` items) from a card record or mailbox letter."""
+    if not isinstance(rec, dict):
+        return []
+    raw = rec.get("comment_images")
+    if not isinstance(raw, list):
+        ans = rec.get("answer")
+        raw = ans.get("comment_images") if isinstance(ans, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return []
+    items: list[dict[str, Any]] = []
+    for pos, item in enumerate(raw[:COMMENT_IMAGES_MAX]):
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < COMMENT_IMAGES_MAX):
+            idx = pos
+        items.append({**item, "index": idx})
+    items.sort(key=lambda x: int(x["index"]))
+    return items[:COMMENT_IMAGES_MAX]
+
+
+def download_card_comment_images(
+    card_id: str,
+    items: list[dict[str, Any]] | None = None,
+    *,
+    out_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Download all (`1..5`) attached comment images of `card_id` into `<Agents-Core>/state/card-attachments/<card_id>/img_1.<ext>...` (mode 0600)."""
+    cid = normalize_id(card_id)
+    if is_group_id(cid):
+        raise Refused(f"invalid_id: comment-images requires a Q-... or RUN-... card id, got {cid!r}")
+    if items is None:
+        rec = _unwrap(_call("GET", _record_path(cid)))
+        items = extract_comment_image_items(rec)
+    else:
+        items = extract_comment_image_items({"comment_images": items})
+    if not items:
+        return []
+
+    target_dir = Path(out_dir) if out_dir is not None else (CARD_ATTACHMENTS_DIR / cid)
+    if target_dir.exists() and target_dir.is_symlink():
+        raise Refused(f"invalid_out: refusing symlinked attachment directory {target_dir}")
+    target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if target_dir.is_symlink():
+        raise Refused(f"invalid_out: refusing symlinked attachment directory {target_dir}")
+
+    results: list[dict[str, Any]] = []
+    for item in items:
+        if item.get("gone") is True:
+            continue
+        idx = int(item["index"])
+        expected_sha = item.get("sha256") if isinstance(item.get("sha256"), str) else None
+        mime_hint = str(item.get("mime") or "").lower().strip()
+        ext_hint = _MIME_TO_EXT.get(mime_hint, "png")
+        candidate = target_dir / f"img_{idx + 1}.{ext_hint}"
+
+        if expected_sha and candidate.is_file() and not candidate.is_symlink():
+            try:
+                raw_existing = candidate.read_bytes()
+                if hashlib.sha256(raw_existing).hexdigest().lower() == expected_sha.lower():
+                    os.chmod(candidate, 0o600)
+                    fmt_existing = sniff_media(raw_existing[:64]) or ext_hint
+                    results.append({
+                        "id": cid,
+                        "index": idx,
+                        "path": str(candidate.resolve()),
+                        "bytes": len(raw_existing),
+                        "format": fmt_existing,
+                        "ext": ext_hint,
+                        "mime": mime_hint or f"image/{fmt_existing}",
+                        "sha256": expected_sha.lower(),
+                        "display_name": item.get("display_name"),
+                    })
+                    continue
+            except OSError:
+                pass
+
+        info = download_card_comment_image(cid, idx, candidate, expected_sha256=expected_sha)
+        real_ext = info["ext"]
+        final_dest = target_dir / f"img_{idx + 1}.{real_ext}"
+        if final_dest != candidate:
+            if final_dest.exists() and final_dest.is_symlink():
+                raise Refused(f"invalid_out: refusing symlinked destination {final_dest}")
+            os.replace(candidate, final_dest)
+            os.chmod(final_dest, 0o600)
+            info["path"] = str(final_dest.resolve())
+        info["display_name"] = item.get("display_name")
+        results.append(info)
+    return results
+
+
+def format_attached_images_line(paths: Iterable[str]) -> str:
+    clean = [str(p).strip() for p in paths if p and str(p).strip()]
+    if not clean:
+        return ""
+    return f"Attached images ({len(clean)}): {' '.join(clean)} — use read_file to inspect"
+
+
+def ensure_record_comment_images(
+    rec: dict[str, Any] | None,
+    *,
+    out_dir: str | Path | None = None,
+    best_effort: bool = True,
+) -> list[str]:
+    """Ensure any `comment_images` on `rec` (or `questions` in a group/batch) are downloaded locally to `0600` files,
+    populating `rec['local_comment_images']` and returning their absolute paths."""
+    if not isinstance(rec, dict):
+        return []
+    questions = rec.get("questions")
+    if isinstance(questions, list) and questions:
+        all_paths: list[str] = []
+        for q in questions:
+            if isinstance(q, dict):
+                q_dir = (Path(out_dir) / str(q.get("id"))) if (out_dir is not None and q.get("id")) else None
+                all_paths.extend(ensure_record_comment_images(q, out_dir=q_dir, best_effort=best_effort))
+        if all_paths:
+            rec["local_comment_images"] = all_paths
+        return all_paths
+
+    existing = rec.get("local_comment_images")
+    if isinstance(existing, list) and existing:
+        valid_existing = [str(p) for p in existing if p and Path(str(p)).is_file() and not Path(str(p)).is_symlink()]
+        items_check = extract_comment_image_items(rec)
+        non_gone = [it for it in items_check if not it.get("gone")]
+        if valid_existing and (not non_gone or len(valid_existing) >= len(non_gone)):
+            rec["local_comment_images"] = valid_existing
+            return valid_existing
+
+    items = extract_comment_image_items(rec)
+    if not items:
+        return []
+
+    raw_cid = str(rec.get("card_id") or rec.get("id") or "").strip()
+    try:
+        cid = normalize_id(raw_cid)
+    except Refused:
+        m = re.search(r"\b(?:Q-\d{8}-\d{4}-[0-9a-f]{4}|RUN-[A-Za-z0-9][A-Za-z0-9-]{3,63})\b", str(rec.get("body") or ""))
+        if not m:
+            if best_effort:
+                return []
+            raise
+        cid = m.group(0)
+
+    try:
+        downloaded = download_card_comment_images(cid, items, out_dir=out_dir)
+    except (Refused, HubError, OSError) as e:
+        if best_effort:
+            _say(f"ask_run: warning: could not auto-download comment images for {cid}: {e}")
+            return []
+        raise
+
+    paths = [d["path"] for d in downloaded]
+    if paths:
+        rec["local_comment_images"] = paths
+        by_idx = {d["index"]: d["path"] for d in downloaded}
+        for container in (rec.get("comment_images"), (rec.get("answer") or {}).get("comment_images") if isinstance(rec.get("answer"), dict) else None):
+            if isinstance(container, list):
+                for pos, it in enumerate(container):
+                    if isinstance(it, dict):
+                        idx = it.get("index") if isinstance(it.get("index"), int) else pos
+                        if idx in by_idx:
+                            it["local_path"] = by_idx[idx]
+    return paths
+
+
+def cmd_comment_images(args: argparse.Namespace) -> int:
+    downloaded = download_card_comment_images(args.id, out_dir=args.out_dir)
+    if args.json:
+        print(json.dumps(downloaded, indent=2, ensure_ascii=False))
+    elif not downloaded:
+        print(f"{normalize_id(args.id)}: (no comment images attached)")
+    else:
+        print(format_attached_images_line([d["path"] for d in downloaded]))
+    return EXIT_OK
+
+
 def cmd_ask(args: argparse.Namespace) -> int:
     if args.batch:
         return cmd_ask_batch(args)
@@ -3028,6 +3284,8 @@ def print_question_result(rec: dict, *, as_json: bool = False) -> None:
             print(f"sha256: {rec['sha256']}")
     elif rec.get("status") == "expired":
         print(f"nobody answered before {rec.get('expires_at', '?')}")
+    if rec.get("local_comment_images"):
+        print(format_attached_images_line(rec["local_comment_images"]))
 
 
 def print_group_result(rec: dict, *, as_json: bool = False) -> None:
@@ -3053,6 +3311,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
         last = (rec or {}).get("status") or "unknown"
         _say(f"{ask_id} still {last} after {args.max_wait:g} s; run wait again later")
         return EXIT_STILL_WAITING
+    ensure_record_comment_images(rec, best_effort=True)
     if is_question_id(ask_id):
         verify_question_record(rec)
         print_question_result(rec, as_json=args.json)
@@ -3349,6 +3608,11 @@ def _parser() -> argparse.ArgumentParser:
     sl.add_argument("id", help="payout card id (Q-YYYYMMDD-HHMM-xxxx or its /run#Q-... URL)")
     sl.add_argument("--out", required=True, metavar="PATH", help="destination file path to save the slip image")
     sl.add_argument("--json", action="store_true", help="print saved slip metadata as JSON")
+
+    ci = sub.add_parser("comment-images", help="download the 1..5 comment images attached by the CEO on a Q-... or RUN-... card")
+    ci.add_argument("id", help="card id (Q-... or RUN-... or its /run#<id> URL)")
+    ci.add_argument("--out-dir", metavar="DIR", help="destination folder (default: state/card-attachments/<card_id>)")
+    ci.add_argument("--json", action="store_true", help="print saved comment image metadata as JSON")
     return p
 
 
@@ -3387,6 +3651,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_payout(args)
         if args.verb == "slip":
             return cmd_slip(args)
+        if args.verb == "comment-images":
+            return cmd_comment_images(args)
         if args.verb == "wait":
             return cmd_wait(args)
         if args.verb == "list":

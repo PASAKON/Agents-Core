@@ -1,30 +1,35 @@
 #!/usr/bin/env python3
-"""YouTube Data API v3 + Analytics + Reporting CLI for @JadeTally (Hybrid Pipeline).
+"""YouTube Data API v3 + Analytics + Reporting CLI for MoonieX Channels (Hybrid Pipeline).
 
-Built for PH JadeTally (`project_head-agy-f22cf62a`, CMO lane) so 90% of episode publishing
-and 100% of comment triage & analytics run headlessly via API with ZERO Winbox PC Lease:
+Supports `--channel {jadetally,blackliquidity}` (default: `jadetally` for 100% backward compatibility):
+  - `jadetally`:      `@JadeTally` (`UCR_-P9I4Cyp5iDCltw7fk5w`)
+                      Refresh token: `YOUTUBE_JADETALLY_REFRESH_TOKEN_RW`
+  - `blackliquidity`: `BLACK LIQUIDITY` (`@black-liquidity` · `UCOAepnUB9kmEj75ofIrbgjg`)
+                      Refresh token: `YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW`
+                      Enforces `ALL_Rules_HumanVoice` social character hygiene (never converts
+                      `->` to `→`, strips/normalizes all 13 banned social glyphs), mandatory
+                      `status.containsSyntheticMedia = True`, and Rule 7 zero-link / zero-partner-code
+                      guard on public video metadata & comments.
+
+Capabilities (0 AI tokens, ZERO Winbox PC Lease):
   - Resumable chunked MP4 upload (`videos.insert`, 16 MB chunks + 308 resume on network drop)
-  - Auto-sanitized titles & descriptions (`'->'` -> `'→'`, `'<-'` -> `'←'`, strip `'<'` / `'>'`,
-    hard `<= 100` char title check across all 6 languages so YouTube never rejects metadata)
+  - Channel-aware metadata sanitization & validation (`<= 100` char title, `<= 5000` byte description)
   - Built-in Synthetic / Altered AI Media disclosure (`status.containsSyntheticMedia = True`)
   - Primary Thumbnail upload (`thumbnails.set`)
+  - Channel Branding API verbs: `set-banner`, `update-channel`, `set-watermark`
   - Single-call 6-language localizations (`th`, `en`, `vi`, `zh-TW`, `zh-CN`, `es`)
-  - Series Playlist insertion (`playlistItems.insert`) & optional `.srt`/`.vtt` captions
+  - Series Playlist insertion (`playlistItems.insert`)
   - Comment listing (`--unanswered` filter) & idempotent comment replies (`comments.insert`)
   - Channel & per-video Analytics, Retention curve, Geography, Traffic Sources, and Reach/CTR
     bulk reporting job (`channel_reach_basic_a1` for Impressions & CTR)
 
 Secrets contract (`ALL_Rules_Secrets` Rule 2 & Rule 5 — zero `.env` files, never printed):
   Run via Infisical:
-      python3 tools/infisical_setup.py run Agents-Core prod -- python3 tools/yt_jadetally.py <verb> ...
+      python3 tools/infisical_setup.py run Agents-Core prod -- python3 tools/yt_jadetally.py [--channel <ch>] <verb> ...
   Reads from environment:
       - YOUTUBE_JADETALLY_CLIENT_ID_RW     (fallback: GOOGLE_OAUTH_CLIENT_ID)
       - YOUTUBE_JADETALLY_CLIENT_SECRET_RW (fallback: GOOGLE_OAUTH_CLIENT_SECRET)
-      - YOUTUBE_JADETALLY_REFRESH_TOKEN_RW
-
-Hard channel safety lock:
-  Every write verb verifies `channels?part=snippet&mine=true` equals `@JadeTally`
-  (`UCR_-P9I4Cyp5iDCltw7fk5w`) before sending a single mutating request.
+      - YOUTUBE_JADETALLY_REFRESH_TOKEN_RW or YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW
 """
 from __future__ import annotations
 
@@ -38,6 +43,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import struct
 import subprocess
 import sys
 import time
@@ -51,6 +57,36 @@ ROOT = Path(__file__).resolve().parent.parent
 
 JADETALLY_CHANNEL_ID = "UCR_-P9I4Cyp5iDCltw7fk5w"
 JADETALLY_HANDLE = "@JadeTally"
+
+BLACKLIQUIDITY_CHANNEL_ID = "UCOAepnUB9kmEj75ofIrbgjg"
+BLACKLIQUIDITY_HANDLE = "@black-liquidity"
+
+CHANNEL_PROFILES: dict[str, dict[str, Any]] = {
+    "jadetally": {
+        "channel_id": JADETALLY_CHANNEL_ID,
+        "handle": JADETALLY_HANDLE,
+        "display_name": "JadeTally",
+        "refresh_token_env": "YOUTUBE_JADETALLY_REFRESH_TOKEN_RW",
+        "pkce_state_filename": "jadetally_pkce_pending.json",
+        "provider_slug": "yt-jadetally",
+        "default_ledger": "yt_jadetally_replies.json",
+        "human_voice_social": False,
+        "enforce_synthetic_media": False,
+        "enforce_zero_links_codes": False,
+    },
+    "blackliquidity": {
+        "channel_id": BLACKLIQUIDITY_CHANNEL_ID,
+        "handle": BLACKLIQUIDITY_HANDLE,
+        "display_name": "BLACK LIQUIDITY",
+        "refresh_token_env": "YOUTUBE_BLACKLIQUIDITY_REFRESH_TOKEN_RW",
+        "pkce_state_filename": "blackliquidity_pkce_pending.json",
+        "provider_slug": "yt-blackliquidity",
+        "default_ledger": "yt_blackliquidity_replies.json",
+        "human_voice_social": True,
+        "enforce_synthetic_media": True,
+        "enforce_zero_links_codes": True,
+    },
+}
 
 YT_DATA_API = "https://www.googleapis.com/youtube/v3"
 YT_UPLOAD_API = "https://www.googleapis.com/upload/youtube/v3"
@@ -70,8 +106,69 @@ OAUTH_SCOPES: tuple[str, ...] = (
 TITLE_MAX_CHARS = 100
 DESCRIPTION_MAX_BYTES = 5000
 TAGS_MAX_CHARS = 500
+CHANNEL_DESCRIPTION_MAX_CHARS = 1000
 THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024  # YouTube custom thumbnail limit = 2 MB
+BANNER_MAX_BYTES = 6 * 1024 * 1024     # YouTube channelBanners.insert limit = 6 MB
+WATERMARK_MAX_BYTES = 1 * 1024 * 1024  # YouTube watermarks.set limit = 1 MB
+WATERMARK_REQUIRED_PX = (150, 150)
 UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MB multiple of 256 KB required by Google resumable API
+
+# All 13 banned glyphs in `scripts/check-post-text.sh --mode social` (ALL_Rules_HumanVoice Rule 1)
+BANNED_SOCIAL_CHARS: tuple[str, ...] = (
+    "\u2014",  # — em dash
+    "\u2013",  # – en dash
+    "\u2026",  # … ellipsis
+    "\u201c",  # “ left curly double quote
+    "\u201d",  # ” right curly double quote
+    "\u2018",  # ‘ left curly single quote
+    "\u2019",  # ’ right curly single quote
+    "\u00ab",  # « left guillemet
+    "\u00bb",  # » right guillemet
+    "\u00b7",  # · middle dot
+    "\u2192",  # → rightwards arrow
+    "\u2190",  # ← leftwards arrow
+    "\u00d7",  # × multiplication sign
+)
+
+SOCIAL_CHAR_REPLACEMENTS: dict[str, str] = {
+    "\u2014": "-",
+    "\u2013": "-",
+    "\u2026": "...",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u00ab": "",
+    "\u00bb": "",
+    "\u00b7": "-",
+    "\u2192": "-",
+    "\u2190": "-",
+    "\u00d7": "x",
+}
+
+# ALL_Rules_HumanVoice Rule 7 — zero links or partner codes in public titles/descriptions/captions/comments
+_RULE7_URL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("url_scheme", re.compile(r"(?i)\bhttps?://\S*")),
+    ("www_domain", re.compile(r"(?i)\bwww\.[a-z0-9-]+\.[a-z]{2,}\S*")),
+    (
+        "affiliate_or_org_domain",
+        re.compile(
+            r"(?i)(?:mooniex\.com|pipaffiliates|exnessonelink|exnessaffiliates|linktr\.ee|bit\.ly|tinyurl\.com|lin\.ee|line\.me|t\.me)"
+        ),
+    ),
+    (
+        "bare_domain_link",
+        re.compile(
+            r"(?i)(?<![A-Za-z0-9@])[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+            r"\.(?:com|net|org|io|co|ai|me|ee|ly|gg|tv|app|link|xyz|info|biz|th)"
+            r"(?:/[^\s]*)?(?=$|[\s,;:!?)}\]'\"\u0e00-\u0e7f])"
+        ),
+    ),
+)
+
+_RULE7_PARTNER_CODE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:898DY|QPHQ7|111155019|111153708|MNVIP30|MNFUNDS)(?![A-Za-z0-9])"
+)
 
 _HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -86,11 +183,18 @@ class YouTubeCLIError(RuntimeError):
 
 
 class ChannelMismatchError(YouTubeCLIError):
-    """Raised when the active OAuth token does not belong to @JadeTally."""
+    """Raised when the active OAuth token does not belong to the locked YouTube channel."""
 
 
 class MetadataValidationError(YouTubeCLIError):
-    """Raised when title/description/tags violate YouTube limits."""
+    """Raised when title/description/tags violate YouTube limits or ALL_Rules_HumanVoice."""
+
+
+def get_channel_profile(channel: str = "jadetally") -> dict[str, Any]:
+    key = (channel or "jadetally").strip().lower()
+    if key not in CHANNEL_PROFILES:
+        raise YouTubeCLIError(f"Unknown channel {channel!r}; expected one of {sorted(CHANNEL_PROFILES)}")
+    return CHANNEL_PROFILES[key]
 
 
 def redact_secrets(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -125,9 +229,87 @@ def _strip_hidden(text: str, *, allow_newlines: bool) -> str:
     return "".join(cleaned)
 
 
-def sanitize_youtube_title(raw: str, *, lang: str = "default", truncate: bool = False) -> str:
-    """Sanitize a YouTube title: `'->'` -> `'→'`, `'<-'` -> `'←'`, strip `'<'` & `'>'`, enforce <= 100 chars."""
-    s = (raw or "").replace("->", "→").replace("<-", "←")
+def find_banned_social_chars(text: str) -> list[str]:
+    """Return distinct banned social glyphs present in `text` (check-post-text.sh --mode social)."""
+    if not text:
+        return []
+    return [ch for ch in BANNED_SOCIAL_CHARS if ch in text]
+
+
+def strip_banned_social_chars(text: str) -> str:
+    """Replace/strip all 13 banned social glyphs so `text` passes `check-post-text.sh --mode social`."""
+    out = text or ""
+    for bad, rep in SOCIAL_CHAR_REPLACEMENTS.items():
+        if bad in out:
+            out = out.replace(bad, rep)
+    return out
+
+
+def validate_zero_links_and_codes(text: str, *, field_name: str = "text") -> None:
+    """Enforce ALL_Rules_HumanVoice Rule 7: zero URLs or partner codes in public metadata."""
+    raw = text or ""
+    for kind, rx in _RULE7_URL_PATTERNS:
+        m = rx.search(raw)
+        if m:
+            raise MetadataValidationError(
+                f"ALL_Rules_HumanVoice Rule 7 violation in {field_name}: public metadata must carry "
+                f"zero links ({kind}: {m.group(0)!r})"
+            )
+    m_code = _RULE7_PARTNER_CODE_RE.search(raw)
+    if m_code:
+        raise MetadataValidationError(
+            f"ALL_Rules_HumanVoice Rule 7 violation in {field_name}: public metadata must carry "
+            f"zero partner codes ({m_code.group(0)!r})"
+        )
+
+
+_BL_CHANNEL_BIO_LINK_RE = re.compile(
+    r"(?i)(?:https?://)?mooniex\.com/c/@blackliquidity/?(?=$|[\s,;:!?)}\]'\"\u0e00-\u0e7f])"
+)
+
+
+def validate_social_text_strict(
+    text: str,
+    *,
+    field_name: str = "text",
+    enforce_rule7: bool = True,
+    allow_bl_channel_bio_link: bool = False,
+) -> None:
+    """Reject text containing any banned social glyph (`check-post-text.sh --mode social`) or Rule 7 link/code."""
+    bad = find_banned_social_chars(text)
+    if bad:
+        rendered = ", ".join(f"{ch!r} (U+{ord(ch):04X})" for ch in bad)
+        raise MetadataValidationError(
+            f"ALL_Rules_HumanVoice Rule 1 violation in {field_name}: banned social character(s) {rendered}"
+        )
+    if enforce_rule7:
+        check_target = _BL_CHANNEL_BIO_LINK_RE.sub("", text or "") if allow_bl_channel_bio_link else (text or "")
+        validate_zero_links_and_codes(check_target, field_name=field_name)
+
+
+def sanitize_youtube_title(
+    raw: str,
+    *,
+    lang: str = "default",
+    truncate: bool = False,
+    channel: str = "jadetally",
+) -> str:
+    """Sanitize a YouTube title (<= 100 chars).
+
+    - `jadetally` (default): `'->'` -> `'→'`, `'<-'` -> `'←'`, strip `'<'` & `'>'`, truncate with `'…'`.
+    - `blackliquidity`: enforces Rule 7 zero-link/zero-code, NEVER converts `'->'` to `'→'`,
+      strips/replaces all 13 banned social chars, strips `'<'` & `'>'`, truncates with `'...'`.
+    """
+    profile = get_channel_profile(channel)
+    if profile["enforce_zero_links_codes"]:
+        validate_zero_links_and_codes(raw or "", field_name=f"[{lang}] title")
+
+    if profile["human_voice_social"]:
+        s = strip_banned_social_chars(raw or "")
+        s = s.replace("->", "-").replace("<-", "-")
+    else:
+        s = (raw or "").replace("->", "→").replace("<-", "←")
+
     s = s.replace("<", "").replace(">", "")
     s = _strip_hidden(s, allow_newlines=False)
     s = " ".join(s.split()).strip()
@@ -138,15 +320,32 @@ def sanitize_youtube_title(raw: str, *, lang: str = "default", truncate: bool = 
             raise MetadataValidationError(
                 f"[{lang}] title is {len(s)} chars (max {TITLE_MAX_CHARS}): {s!r}"
             )
-        cut = s[: TITLE_MAX_CHARS - 1].rstrip()
-        s = cut + "…"
+        if profile["human_voice_social"]:
+            cut = s[: TITLE_MAX_CHARS - 3].rstrip()
+            s = cut + "..."
+        else:
+            cut = s[: TITLE_MAX_CHARS - 1].rstrip()
+            s = cut + "…"
     return s
 
 
-def sanitize_youtube_description(raw: str, *, lang: str = "default") -> str:
-    """Sanitize a YouTube description: `'->'` -> `'→'`, `'<-'` -> `'←'`, strip `'<'` & `'>'`, enforce <= 5000 UTF-8 bytes."""
+def sanitize_youtube_description(
+    raw: str,
+    *,
+    lang: str = "default",
+    channel: str = "jadetally",
+) -> str:
+    """Sanitize a YouTube description (<= 5000 UTF-8 bytes)."""
+    profile = get_channel_profile(channel)
+    if profile["enforce_zero_links_codes"]:
+        validate_zero_links_and_codes(raw or "", field_name=f"[{lang}] description")
+
     s = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
-    s = s.replace("->", "→").replace("<-", "←")
+    if profile["human_voice_social"]:
+        s = strip_banned_social_chars(s)
+        s = s.replace("->", "-").replace("<-", "-")
+    else:
+        s = s.replace("->", "→").replace("<-", "←")
     s = s.replace("<", "").replace(">", "")
     s = _strip_hidden(s, allow_newlines=True).strip()
     encoded = s.encode("utf-8")
@@ -157,15 +356,26 @@ def sanitize_youtube_description(raw: str, *, lang: str = "default") -> str:
     return s
 
 
-def sanitize_youtube_tags(tags: list[str] | None) -> list[str]:
+def sanitize_youtube_tags(
+    tags: list[str] | None,
+    *,
+    channel: str = "jadetally",
+) -> list[str]:
     """Sanitize tags: strip `<` / `>`, deduplicate case-insensitively, keep total YouTube tag budget <= 500 chars."""
     if not tags:
         return []
+    profile = get_channel_profile(channel)
     out: list[str] = []
     seen: set[str] = set()
     used_chars = 0
     for raw in tags:
-        t = (raw or "").replace("->", "→").replace("<", "").replace(">", "")
+        if profile["enforce_zero_links_codes"]:
+            validate_zero_links_and_codes(raw or "", field_name="tag")
+        if profile["human_voice_social"]:
+            t = strip_banned_social_chars(raw or "").replace("->", "-").replace("<-", "-")
+        else:
+            t = (raw or "").replace("->", "→")
+        t = t.replace("<", "").replace(">", "")
         t = " ".join(_strip_hidden(t, allow_newlines=False).split()).strip()
         if not t or t.casefold() in seen:
             continue
@@ -186,6 +396,7 @@ def prepare_localizations(
     default_title: str = "",
     default_description: str = "",
     truncate_titles: bool = False,
+    channel: str = "jadetally",
 ) -> dict[str, dict[str, str]]:
     """Validate & sanitize a `{lang: {title, description}}` map for `videos.insert` / `videos.update`.
 
@@ -199,15 +410,63 @@ def prepare_localizations(
         code = (lang or "").strip()
         if not code or not isinstance(entry, dict):
             raise MetadataValidationError(f"invalid localization entry for {lang!r}")
-        title = sanitize_youtube_title(str(entry.get("title") or ""), lang=code, truncate=truncate_titles)
-        desc = sanitize_youtube_description(str(entry.get("description") or ""), lang=code)
+        title = sanitize_youtube_title(
+            str(entry.get("title") or ""),
+            lang=code,
+            truncate=truncate_titles,
+            channel=channel,
+        )
+        desc = sanitize_youtube_description(
+            str(entry.get("description") or ""),
+            lang=code,
+            channel=channel,
+        )
         out[code] = {"title": title, "description": desc}
     if out and default_lang and default_lang not in out and default_title:
         out[default_lang] = {
-            "title": sanitize_youtube_title(default_title, lang=default_lang, truncate=truncate_titles),
-            "description": sanitize_youtube_description(default_description, lang=default_lang),
+            "title": sanitize_youtube_title(
+                default_title,
+                lang=default_lang,
+                truncate=truncate_titles,
+                channel=channel,
+            ),
+            "description": sanitize_youtube_description(
+                default_description,
+                lang=default_lang,
+                channel=channel,
+            ),
         }
     return out
+
+
+def _detect_image_mime(raw: bytes, *, label: str, png_only: bool = False) -> str:
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if not png_only and raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    expected = "PNG" if png_only else "PNG or JPEG"
+    raise MetadataValidationError(f"{label} must be {expected}")
+
+
+def _read_png_dimensions(raw: bytes) -> tuple[int, int] | None:
+    """Return `(width, height)` if a standard PNG IHDR chunk is present, else `None`."""
+    if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR":
+        width, height = struct.unpack(">II", raw[16:24])
+        return int(width), int(height)
+    return None
+
+
+def _encode_multipart_related(metadata: dict[str, Any], media_bytes: bytes, media_mime: str) -> tuple[bytes, str]:
+    boundary = "yt_mooniex_" + secrets.token_hex(12)
+    meta_json = json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+    parts = [
+        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("ascii"),
+        meta_json,
+        f"\r\n--{boundary}\r\nContent-Type: {media_mime}\r\n\r\n".encode("ascii"),
+        media_bytes,
+        f"\r\n--{boundary}--\r\n".encode("ascii"),
+    ]
+    return b"".join(parts), f"multipart/related; boundary={boundary}"
 
 
 # --------------------------------------------------------- Credentials & HTTP
@@ -226,12 +485,19 @@ def _require_client_credentials(env: dict[str, str] | None = None) -> tuple[str,
     return cid, csec
 
 
-def _require_refresh_token(env: dict[str, str] | None = None) -> str:
+def _require_refresh_token(
+    env: dict[str, str] | None = None,
+    *,
+    channel: str = "jadetally",
+    token_env_name: str | None = None,
+) -> str:
     e = os.environ if env is None else env
-    rt = (e.get("YOUTUBE_JADETALLY_REFRESH_TOKEN_RW") or "").strip()
+    secret_name = token_env_name or get_channel_profile(channel)["refresh_token_env"]
+    rt = (e.get(secret_name) or "").strip()
     if not rt:
         raise YouTubeCLIError(
-            "Missing YOUTUBE_JADETALLY_REFRESH_TOKEN_RW in environment. Complete 1-time OAuth grant first."
+            f"Missing {secret_name} in environment. Complete 1-time OAuth grant first "
+            f"(`python3 scripts/youtube-jadetally-auth.py --channel {channel}`)."
         )
     return rt
 
@@ -242,10 +508,25 @@ class YouTubeClient:
     def __init__(
         self,
         *,
-        expected_channel_id: str = JADETALLY_CHANNEL_ID,
+        expected_channel_id: str | None = None,
+        channel: str = "jadetally",
         env: dict[str, str] | None = None,
     ) -> None:
-        self.expected_channel_id = expected_channel_id
+        profile = get_channel_profile(channel)
+        self.channel = channel.strip().lower()
+        self.profile = profile
+        locked_id = str(profile["channel_id"])
+        if expected_channel_id is None:
+            self.expected_channel_id = locked_id
+        else:
+            if self.channel != "jadetally" and expected_channel_id != locked_id:
+                raise ChannelMismatchError(
+                    f"HARD CHANNEL LOCK REFUSED: --channel {self.channel} is locked to {locked_id} "
+                    f"({profile['handle']}), cannot override with {expected_channel_id!r}."
+                )
+            self.expected_channel_id = expected_channel_id
+        self.expected_handle = str(profile["handle"])
+        self.refresh_token_env = str(profile["refresh_token_env"])
         self._env = os.environ if env is None else env
         self._cached_access_token: str | None = None
         self._token_expires_mono: float = 0.0
@@ -255,7 +536,7 @@ class YouTubeClient:
         if self._cached_access_token and time.monotonic() < self._token_expires_mono:
             return self._cached_access_token
         cid, csec = _require_client_credentials(self._env)
-        rt = _require_refresh_token(self._env)
+        rt = _require_refresh_token(self._env, channel=self.channel, token_env_name=self.refresh_token_env)
         data = urllib.parse.urlencode(
             {
                 "client_id": cid,
@@ -331,7 +612,7 @@ class YouTubeClient:
             ) from None
 
     def verify_channel_lock(self) -> dict[str, Any]:
-        """Verify the authenticated channel is `@JadeTally` (`UCR_-P9I4Cyp5iDCltw7fk5w`)."""
+        """Verify the authenticated channel strictly matches `self.expected_channel_id`."""
         if self._verified_channel is not None:
             return self._verified_channel
         res = self.request_json(
@@ -355,11 +636,215 @@ class YouTubeClient:
         matches = [c for c in found if c["id"] == self.expected_channel_id]
         if len(found) != 1 or not matches:
             raise ChannelMismatchError(
-                f"HARD CHANNEL LOCK REFUSED: expected {self.expected_channel_id} ({JADETALLY_HANDLE}), "
+                f"HARD CHANNEL LOCK REFUSED: expected {self.expected_channel_id} ({self.expected_handle}), "
                 f"but OAuth token acts as {found!r}. Refusing to mutate."
             )
         self._verified_channel = matches[0]
         return matches[0]
+
+    def _fetch_current_branding_settings(self) -> dict[str, Any]:
+        """Read `channels?part=brandingSettings&mine=true` and verify channel ID lock."""
+        self.verify_channel_lock()
+        res = self.request_json(
+            "GET",
+            YT_DATA_API,
+            "channels",
+            params={"part": "brandingSettings", "mine": "true"},
+        )
+        items = res.get("items") or []
+        if not items:
+            raise ChannelMismatchError("channels?part=brandingSettings&mine=true returned 0 items")
+        ch = items[0]
+        got_id = str(ch.get("id") or "")
+        if got_id != self.expected_channel_id:
+            raise ChannelMismatchError(
+                f"HARD CHANNEL LOCK REFUSED on brandingSettings: expected {self.expected_channel_id}, got {got_id!r}"
+            )
+        return dict(ch.get("brandingSettings") or {})
+
+    def set_banner(self, banner_path: Path) -> dict[str, Any]:
+        """Upload channel banner via `channelBanners/insert` and bind via `PUT channels?part=brandingSettings`."""
+        self.verify_channel_lock()
+        if not banner_path.is_file():
+            raise YouTubeCLIError(f"Banner file not found: {banner_path}")
+        raw = banner_path.read_bytes()
+        if not raw:
+            raise MetadataValidationError(f"Banner file is empty: {banner_path}")
+        if len(raw) > BANNER_MAX_BYTES:
+            raise MetadataValidationError(
+                f"Banner {banner_path.name} is {len(raw)} bytes (YouTube max is 6 MB)"
+            )
+        mime = _detect_image_mime(raw, label="Channel banner", png_only=False)
+
+        branding = self._fetch_current_branding_settings()
+        existing_channel_cfg = dict(branding.get("channel") or {})
+
+        uploaded = self.request_json(
+            "POST",
+            YT_UPLOAD_API,
+            "channelBanners/insert",
+            raw_bytes=raw,
+            content_type=mime,
+            timeout=120.0,
+        )
+        banner_url = str(uploaded.get("url") or "").strip()
+        if not banner_url:
+            raise YouTubeCLIError(f"channelBanners/insert succeeded without returning `url`: {uploaded!r}")
+
+        new_branding: dict[str, Any] = {"image": {"bannerExternalUrl": banner_url}}
+        if existing_channel_cfg:
+            new_branding["channel"] = existing_channel_cfg
+
+        updated = self.request_json(
+            "PUT",
+            YT_DATA_API,
+            "channels",
+            params={"part": "brandingSettings"},
+            body={
+                "id": self.expected_channel_id,
+                "brandingSettings": new_branding,
+            },
+        )
+        return {
+            "ok": True,
+            "channel": self.channel,
+            "channel_id": self.expected_channel_id,
+            "banner_external_url": banner_url,
+            "preserved_channel_fields": sorted(existing_channel_cfg.keys()),
+            "updated": updated,
+        }
+
+    def update_channel_branding(
+        self,
+        *,
+        description: str,
+        keywords: str | None = None,
+    ) -> dict[str, Any]:
+        """Update `brandingSettings.channel.description` (and optional `keywords`) preserving existing fields."""
+        clean_desc = (description or "").replace("\r\n", "\n").replace("\r", "\n")
+        clean_desc = _strip_hidden(clean_desc, allow_newlines=True).strip()
+        if "<" in clean_desc or ">" in clean_desc:
+            raise MetadataValidationError("Channel description cannot contain '<' or '>'")
+        if len(clean_desc) > CHANNEL_DESCRIPTION_MAX_CHARS:
+            raise MetadataValidationError(
+                f"Channel description is {len(clean_desc)} chars (YouTube max {CHANNEL_DESCRIPTION_MAX_CHARS})"
+            )
+        if self.profile["human_voice_social"]:
+            validate_social_text_strict(
+                clean_desc,
+                field_name="channel description",
+                enforce_rule7=bool(self.profile["enforce_zero_links_codes"]),
+                allow_bl_channel_bio_link=(self.channel == "blackliquidity"),
+            )
+
+        clean_kw: str | None = None
+        if keywords is not None:
+            clean_kw = " ".join(_strip_hidden(keywords, allow_newlines=False).split()).strip()
+            if "<" in clean_kw or ">" in clean_kw:
+                raise MetadataValidationError("Channel keywords cannot contain '<' or '>'")
+            if self.profile["human_voice_social"]:
+                validate_social_text_strict(
+                    clean_kw,
+                    field_name="channel keywords",
+                    enforce_rule7=bool(self.profile["enforce_zero_links_codes"]),
+                )
+
+        branding = self._fetch_current_branding_settings()
+        channel_cfg = dict(branding.get("channel") or {})
+        channel_cfg["description"] = clean_desc
+        if clean_kw is not None:
+            channel_cfg["keywords"] = clean_kw
+
+        updated = self.request_json(
+            "PUT",
+            YT_DATA_API,
+            "channels",
+            params={"part": "brandingSettings"},
+            body={
+                "id": self.expected_channel_id,
+                "brandingSettings": {"channel": channel_cfg},
+            },
+        )
+        return {
+            "ok": True,
+            "channel": self.channel,
+            "channel_id": self.expected_channel_id,
+            "description": clean_desc,
+            "keywords": channel_cfg.get("keywords"),
+            "preserved_channel_fields": sorted(channel_cfg.keys()),
+            "updated": updated,
+        }
+
+    def set_watermark(
+        self,
+        watermark_path: Path,
+        *,
+        timing_type: str = "fromStart",
+        offset_ms: int = 0,
+        duration_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Upload 150x150 PNG channel watermark via `POST upload/youtube/v3/watermarks/set?channelId=<id>`."""
+        self.verify_channel_lock()
+        if not watermark_path.is_file():
+            raise YouTubeCLIError(f"Watermark file not found: {watermark_path}")
+        raw = watermark_path.read_bytes()
+        if not raw:
+            raise MetadataValidationError(f"Watermark file is empty: {watermark_path}")
+        if len(raw) > WATERMARK_MAX_BYTES:
+            raise MetadataValidationError(
+                f"Watermark {watermark_path.name} is {len(raw)} bytes (YouTube max is 1 MB)"
+            )
+        mime = _detect_image_mime(raw, label="Watermark image", png_only=True)
+        dims = _read_png_dimensions(raw)
+        if dims is not None and dims != WATERMARK_REQUIRED_PX:
+            raise MetadataValidationError(
+                f"Watermark PNG must be {WATERMARK_REQUIRED_PX[0]}x{WATERMARK_REQUIRED_PX[1]} px, got {dims[0]}x{dims[1]} px"
+            )
+
+        timing_map = {
+            "fromStart": "offsetFromStart",
+            "offsetFromStart": "offsetFromStart",
+            "fromEnd": "offsetFromEnd",
+            "offsetFromEnd": "offsetFromEnd",
+        }
+        if timing_type not in timing_map:
+            raise MetadataValidationError(
+                f"Invalid --timing-type {timing_type!r}; expected one of {sorted(timing_map)}"
+            )
+        if offset_ms < 0:
+            raise MetadataValidationError("--offset-ms must be >= 0")
+
+        api_timing = timing_map[timing_type]
+        timing_obj: dict[str, Any] = {
+            "type": api_timing,
+            "offsetMs": int(offset_ms),
+        }
+        if duration_ms is not None and duration_ms > 0:
+            timing_obj["durationMs"] = int(duration_ms)
+
+        branding_meta = {
+            "timing": timing_obj,
+            "position": {"type": "corner", "cornerPosition": "bottomRight"},
+        }
+        multipart_bytes, multipart_ct = _encode_multipart_related(branding_meta, raw, mime)
+        self.request_json(
+            "POST",
+            YT_UPLOAD_API,
+            "watermarks/set",
+            params={"channelId": self.expected_channel_id, "uploadType": "multipart"},
+            raw_bytes=multipart_bytes,
+            content_type=multipart_ct,
+            timeout=120.0,
+        )
+        return {
+            "ok": True,
+            "channel": self.channel,
+            "channel_id": self.expected_channel_id,
+            "watermark": str(watermark_path),
+            "dimensions_px": list(dims) if dims else None,
+            "timing_type": api_timing,
+            "offset_ms": int(offset_ms),
+        }
 
     def resumable_upload_video(
         self,
@@ -371,6 +856,12 @@ class YouTubeClient:
     ) -> dict[str, Any]:
         """Upload `video_path` using YouTube's chunked resumable upload protocol."""
         self.verify_channel_lock()
+        if self.profile["enforce_synthetic_media"]:
+            syn = bool((metadata.get("status") or {}).get("containsSyntheticMedia"))
+            if not syn:
+                raise MetadataValidationError(
+                    "BLACK LIQUIDITY uploads require status.containsSyntheticMedia=True"
+                )
         if not video_path.is_file():
             raise YouTubeCLIError(f"Video file not found: {video_path}")
         total_bytes = video_path.stat().st_size
@@ -453,12 +944,7 @@ class YouTubeClient:
             raise MetadataValidationError(
                 f"Primary thumbnail {image_path.name} is {len(raw)} bytes (YouTube max is 2 MB)"
             )
-        if raw[:8] == b"\x89PNG\r\n\x1a\n":
-            mime = "image/png"
-        elif raw[:3] == b"\xff\xd8\xff":
-            mime = "image/jpeg"
-        else:
-            raise MetadataValidationError("Primary thumbnail must be PNG or JPEG")
+        mime = _detect_image_mime(raw, label="Primary thumbnail", png_only=False)
         return self.request_json(
             "POST",
             YT_UPLOAD_API,
@@ -488,7 +974,11 @@ class YouTubeClient:
         truncate_titles: bool = False,
         contains_synthetic_media: bool | None = None,
     ) -> dict[str, Any]:
-        """Merge & update 6-language titles/descriptions on an existing video in 1 call."""
+        """Merge & update localized titles/descriptions on an existing video in 1 call."""
+        if self.profile["enforce_synthetic_media"] and contains_synthetic_media is False:
+            raise MetadataValidationError(
+                "BLACK LIQUIDITY videos require status.containsSyntheticMedia=True"
+            )
         self.verify_channel_lock()
         got = self.request_json(
             "GET",
@@ -509,6 +999,7 @@ class YouTubeClient:
             default_title=str(snippet.get("title") or ""),
             default_description=str(snippet.get("description") or ""),
             truncate_titles=truncate_titles,
+            channel=self.channel,
         )
         existing_locs = dict(cur.get("localizations") or {})
         existing_locs.update(clean_locs)
@@ -531,12 +1022,13 @@ class YouTubeClient:
             },
             "localizations": existing_locs,
         }
-        if contains_synthetic_media is not None:
+        effective_syn = True if self.profile["enforce_synthetic_media"] else contains_synthetic_media
+        if effective_syn is not None:
             st = dict(cur.get("status") or {})
             body["status"] = {
                 "privacyStatus": st.get("privacyStatus", "unlisted"),
                 "selfDeclaredMadeForKids": bool(st.get("selfDeclaredMadeForKids", False)),
-                "containsSyntheticMedia": bool(contains_synthetic_media),
+                "containsSyntheticMedia": bool(effective_syn),
             }
             parts.append("status")
 
@@ -610,6 +1102,12 @@ class YouTubeClient:
         clean = _strip_hidden(text, allow_newlines=True).strip()
         if not clean:
             raise MetadataValidationError("Reply text is empty")
+        if self.profile["human_voice_social"]:
+            validate_social_text_strict(
+                clean,
+                field_name="comment reply",
+                enforce_rule7=bool(self.profile["enforce_zero_links_codes"]),
+            )
         parent = parent_comment_id.strip().split(".", 1)[0]
         return self.request_json(
             "POST",
@@ -660,7 +1158,10 @@ class YouTubeClient:
             "POST",
             YT_REPORTING_API,
             "jobs",
-            body={"reportTypeId": "channel_reach_basic_a1", "name": "JadeTally Reach & CTR"},
+            body={
+                "reportTypeId": "channel_reach_basic_a1",
+                "name": f"{self.profile['display_name']} Reach & CTR",
+            },
         )
         return {"status": "created", "job": created}
 
@@ -668,14 +1169,16 @@ class YouTubeClient:
 # --------------------------------------------------------- PKCE OAuth Helper
 
 
-def _pkce_state_path() -> Path:
+def _pkce_state_path(channel: str = "jadetally") -> Path:
+    profile = get_channel_profile(channel)
     base = ROOT / "state" / "yt-oauth"
     base.mkdir(parents=True, exist_ok=True)
-    return base / "jadetally_pkce_pending.json"
+    return base / str(profile["pkce_state_filename"])
 
 
 def build_pkce_auth_url(
     *,
+    channel: str = "jadetally",
     redirect_uri: str = DEFAULT_REDIRECT_URI,
     state_file: Path | None = None,
     env: dict[str, str] | None = None,
@@ -684,11 +1187,11 @@ def build_pkce_auth_url(
     verifier = secrets.token_urlsafe(64)
     state = secrets.token_urlsafe(20)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
-    sp = state_file or _pkce_state_path()
+    sp = state_file or _pkce_state_path(channel)
     sp.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(sp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"verifier": verifier, "state": state, "redirect_uri": redirect_uri}, f)
+        json.dump({"verifier": verifier, "state": state, "redirect_uri": redirect_uri, "channel": channel}, f)
     return GOOGLE_AUTH_URL + "?" + urllib.parse.urlencode(
         {
             "client_id": cid,
@@ -696,7 +1199,7 @@ def build_pkce_auth_url(
             "response_type": "code",
             "scope": " ".join(OAUTH_SCOPES),
             "access_type": "offline",
-            "prompt": "consent",
+            "prompt": "select_account consent" if channel == "blackliquidity" else "consent",
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
@@ -707,7 +1210,8 @@ def build_pkce_auth_url(
 def exchange_pkce_and_store_infisical(
     redirect_url_file: Path,
     *,
-    expected_channel_id: str = JADETALLY_CHANNEL_ID,
+    channel: str = "jadetally",
+    expected_channel_id: str | None = None,
     infisical_project: str = "Agents-Core",
     infisical_env: str = "prod",
     store_infisical: bool = True,
@@ -715,12 +1219,19 @@ def exchange_pkce_and_store_infisical(
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Exchange single-use PKCE redirect URL file for refresh token, verify channel ID, pipe straight to Infisical."""
+    profile = get_channel_profile(channel)
+    locked_id = expected_channel_id or str(profile["channel_id"])
+    if channel != "jadetally" and locked_id != str(profile["channel_id"]):
+        raise ChannelMismatchError(
+            f"HARD CHANNEL LOCK REFUSED: --channel {channel} is locked to {profile['channel_id']}, got {locked_id!r}"
+        )
+
     if not redirect_url_file.is_file():
         raise YouTubeCLIError(f"Redirect URL file not found: {redirect_url_file}")
     pasted = redirect_url_file.read_text(encoding="utf-8").strip()
     redirect_url_file.unlink(missing_ok=True)  # burn single-use code file immediately
 
-    sp = state_file or _pkce_state_path()
+    sp = state_file or _pkce_state_path(channel)
     if not sp.is_file():
         raise YouTubeCLIError("No pending PKCE session found; run `auth-url` first")
     pend = json.loads(sp.read_text(encoding="utf-8"))
@@ -763,10 +1274,10 @@ def exchange_pkce_and_store_infisical(
         raise YouTubeCLIError("Google returned no refresh_token; re-run `auth-url` and accept consent")
     sp.unlink(missing_ok=True)
 
-    # Verify the authorized channel matches @JadeTally BEFORE storing anything in Infisical!
+    token_secret_name = str(profile["refresh_token_env"])
     verify_env = dict(os.environ if env is None else env)
-    verify_env["YOUTUBE_JADETALLY_REFRESH_TOKEN_RW"] = rt
-    yt = YouTubeClient(expected_channel_id=expected_channel_id, env=verify_env)
+    verify_env[token_secret_name] = rt
+    yt = YouTubeClient(expected_channel_id=locked_id, channel=channel, env=verify_env)
     channel_info = yt.verify_channel_lock()
 
     stored_line = ""
@@ -778,12 +1289,12 @@ def exchange_pkce_and_store_infisical(
             "put",
             infisical_project,
             infisical_env,
-            "YOUTUBE_JADETALLY_REFRESH_TOKEN_RW",
+            token_secret_name,
             "--stdin",
             "--comment",
-            f"YouTube OAuth refresh token locked to {JADETALLY_HANDLE} ({expected_channel_id})",
+            f"YouTube OAuth refresh token locked to {profile['handle']} ({locked_id})",
             "--meta",
-            f"provider_name=yt-jadetally-prod-rw-exp{rotate_by}",
+            f"provider_name={profile['provider_slug']}-prod-rw-exp{rotate_by}",
             "--meta",
             "console_url=https://console.cloud.google.com/apis/credentials",
             "--meta",
@@ -810,6 +1321,8 @@ def exchange_pkce_and_store_infisical(
 
     return {
         "ok": True,
+        "channel_key": channel,
+        "token_secret_name": token_secret_name,
         "channel": channel_info,
         "infisical": stored_line or "skipped (--no-store-infisical)",
     }
@@ -831,11 +1344,28 @@ def build_video_insert_metadata(
     contains_synthetic_media: bool = True,
     localizations_raw: dict[str, dict[str, str]] | None = None,
     truncate_titles: bool = False,
+    channel: str = "jadetally",
 ) -> dict[str, Any]:
     """Build & validate the complete `videos.insert` JSON resource."""
-    clean_title = sanitize_youtube_title(title, lang=default_lang, truncate=truncate_titles)
-    clean_desc = sanitize_youtube_description(description, lang=default_lang)
-    clean_tags = sanitize_youtube_tags(tags)
+    profile = get_channel_profile(channel)
+    if profile["enforce_synthetic_media"] and not contains_synthetic_media:
+        raise MetadataValidationError(
+            "BLACK LIQUIDITY uploads require status.containsSyntheticMedia=True (ALL_Rules_HumanVoice Rule 4)"
+        )
+    effective_synthetic = True if profile["enforce_synthetic_media"] else bool(contains_synthetic_media)
+
+    clean_title = sanitize_youtube_title(
+        title,
+        lang=default_lang,
+        truncate=truncate_titles,
+        channel=channel,
+    )
+    clean_desc = sanitize_youtube_description(
+        description,
+        lang=default_lang,
+        channel=channel,
+    )
+    clean_tags = sanitize_youtube_tags(tags, channel=channel)
 
     if privacy not in ("private", "unlisted", "public"):
         raise MetadataValidationError(f"Invalid privacyStatus: {privacy!r}")
@@ -845,7 +1375,7 @@ def build_video_insert_metadata(
     status: dict[str, Any] = {
         "privacyStatus": privacy,
         "selfDeclaredMadeForKids": bool(made_for_kids),
-        "containsSyntheticMedia": bool(contains_synthetic_media),
+        "containsSyntheticMedia": effective_synthetic,
     }
     if publish_at:
         status["publishAt"] = publish_at.strip()
@@ -868,27 +1398,63 @@ def build_video_insert_metadata(
             default_title=clean_title,
             default_description=clean_desc,
             truncate_titles=truncate_titles,
+            channel=channel,
         )
     return body
 
 
 def _parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="tools/yt_jadetally.py", description="Hybrid YouTube API CLI for @JadeTally")
-    p.add_argument("--channel-id", default=JADETALLY_CHANNEL_ID, help=f"Locked channel ID (default: {JADETALLY_CHANNEL_ID})")
+    channel_choices = tuple(CHANNEL_PROFILES.keys())
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument(
+        "--channel",
+        choices=channel_choices,
+        default=argparse.SUPPRESS,
+        help="Target channel profile (`jadetally` default, or `blackliquidity`)",
+    )
+    sub_common.add_argument(
+        "--channel-id",
+        default=argparse.SUPPRESS,
+        help="Locked channel ID override (`jadetally` only)",
+    )
+
+    p = argparse.ArgumentParser(
+        prog="tools/yt_jadetally.py",
+        description="Hybrid YouTube API CLI for MoonieX channels (`jadetally`, `blackliquidity`)",
+    )
+    p.add_argument(
+        "--channel",
+        choices=channel_choices,
+        default="jadetally",
+        help="Target channel profile (default: jadetally)",
+    )
+    p.add_argument(
+        "--channel-id",
+        default=None,
+        help=f"Locked channel ID (default: profile channel ID, {JADETALLY_CHANNEL_ID} for jadetally)",
+    )
     sub = p.add_subparsers(dest="verb", required=True)
 
-    au = sub.add_parser("auth-url", help="Print PKCE OAuth consent URL for @JadeTally")
+    au = sub.add_parser("auth-url", parents=[sub_common], help="Print PKCE OAuth consent URL")
     au.add_argument("--redirect-uri", default=DEFAULT_REDIRECT_URI)
 
-    ae = sub.add_parser("auth-exchange", help="Exchange redirect URL file & store refresh token straight into Infisical")
+    ae = sub.add_parser(
+        "auth-exchange",
+        parents=[sub_common],
+        help="Exchange redirect URL file & store refresh token straight into Infisical",
+    )
     ae.add_argument("--redirect-url-file", type=Path, required=True, help="File containing localhost redirect URL (unlinked immediately)")
     ae.add_argument("--project", default="Agents-Core")
     ae.add_argument("--env", default="prod")
     ae.add_argument("--no-store-infisical", action="store_true")
 
-    sub.add_parser("whoami", help="Verify OAuth token & print @JadeTally channel summary JSON")
+    sub.add_parser("whoami", parents=[sub_common], help="Verify OAuth token & print locked channel summary JSON")
 
-    up = sub.add_parser("upload", help="Resumable MP4 upload + cover + 6-lang localizations + synthetic flag + playlist")
+    up = sub.add_parser(
+        "upload",
+        parents=[sub_common],
+        help="Resumable MP4 upload + cover + localizations + synthetic flag + playlist",
+    )
     up.add_argument("--video", type=Path, required=True, help="Path to MP4 video file")
     up.add_argument("--title", help="Primary title (or pass --spec-json)")
     up.add_argument("--description-file", type=Path, help="UTF-8 primary description file")
@@ -899,39 +1465,80 @@ def _parser() -> argparse.ArgumentParser:
     up.add_argument("--default-lang", default="th")
     up.add_argument("--privacy", choices=("private", "unlisted", "public"), default="unlisted")
     up.add_argument("--publish-at", help="ISO-8601 schedule timestamp (requires --privacy private)")
-    up.add_argument("--no-synthetic-media", action="store_true", help="Set containsSyntheticMedia=false (default: true)")
-    up.add_argument("--truncate-titles", action="store_true", help="Trim titles >100 chars cleanly with …")
+    up.add_argument("--no-synthetic-media", action="store_true", help="Set containsSyntheticMedia=false (refused for blackliquidity)")
+    up.add_argument("--truncate-titles", action="store_true", help="Trim titles >100 chars cleanly")
     up.add_argument("--thumbnail", type=Path, help="Optional primary thumbnail PNG/JPG (<= 2 MB)")
     up.add_argument("--playlist-id", help="Optional series playlist ID (PL...)")
     up.add_argument("--dry-run", action="store_true", help="Validate & print sanitized API payload without uploading")
 
-    loc = sub.add_parser("localize", help="Update 6-language localized titles & descriptions on an existing video")
+    sb = sub.add_parser(
+        "set-banner",
+        parents=[sub_common],
+        help="Upload channel banner (`channelBanners/insert`) and update `brandingSettings.image.bannerExternalUrl`",
+    )
+    sb.add_argument("--file", type=Path, required=True, help="Banner PNG/JPG file (<= 6 MB, recommended 2048x1152)")
+    sb.add_argument("--dry-run", action="store_true", help="Validate banner file without calling live YouTube API")
+
+    uc = sub.add_parser(
+        "update-channel",
+        parents=[sub_common],
+        help="Update `brandingSettings.channel.description` (and optional `keywords`) preserving existing fields",
+    )
+    uc.add_argument("--description", help="Channel About description string (<= 1000 chars)")
+    uc.add_argument("--description-file", type=Path, help="Optional UTF-8 file holding channel About description")
+    uc.add_argument("--keywords", default=None, help="Optional space-separated/quoted channel keywords")
+    uc.add_argument("--dry-run", action="store_true", help="Validate channel description/keywords without calling API")
+
+    sw = sub.add_parser(
+        "set-watermark",
+        parents=[sub_common],
+        help="Upload 150x150 PNG channel watermark (`watermarks/set`)",
+    )
+    sw.add_argument("--file", type=Path, required=True, help="150x150 PNG watermark file (<= 1 MB)")
+    sw.add_argument(
+        "--timing-type",
+        choices=("fromStart", "fromEnd", "offsetFromStart", "offsetFromEnd"),
+        default="fromStart",
+    )
+    sw.add_argument("--offset-ms", type=int, default=0)
+    sw.add_argument("--duration-ms", type=int, default=None)
+    sw.add_argument("--dry-run", action="store_true", help="Validate 150x150 PNG watermark without calling API")
+
+    loc = sub.add_parser(
+        "localize",
+        parents=[sub_common],
+        help="Update 6-language localized titles & descriptions on an existing video",
+    )
     loc.add_argument("--video-id", required=True)
     loc.add_argument("--localizations-json", type=Path, required=True)
     loc.add_argument("--default-lang", default="th")
     loc.add_argument("--truncate-titles", action="store_true")
     loc.add_argument("--synthetic-media", choices=("true", "false"), help="Optionally update containsSyntheticMedia")
 
-    th = sub.add_parser("thumbnail", help="Set primary video thumbnail (PNG/JPG <= 2 MB)")
+    th = sub.add_parser("thumbnail", parents=[sub_common], help="Set primary video thumbnail (PNG/JPG <= 2 MB)")
     th.add_argument("--video-id", required=True)
     th.add_argument("--image", type=Path, required=True)
 
-    pl = sub.add_parser("playlist-add", help="Add video to a playlist")
+    pl = sub.add_parser("playlist-add", parents=[sub_common], help="Add video to a playlist")
     pl.add_argument("--video-id", required=True)
     pl.add_argument("--playlist-id", required=True)
 
-    cm = sub.add_parser("comments", help="List or filter unanswered comments on a video")
+    cm = sub.add_parser("comments", parents=[sub_common], help="List or filter unanswered comments on a video")
     cm.add_argument("--video-id", required=True)
-    cm.add_argument("--unanswered", action="store_true", help="Only threads where @JadeTally has not replied yet")
+    cm.add_argument("--unanswered", action="store_true", help="Only threads where channel owner has not replied yet")
     cm.add_argument("--limit", type=int, default=100)
 
-    rp = sub.add_parser("reply", help="Reply to a YouTube comment thread (idempotent ledger)")
+    rp = sub.add_parser("reply", parents=[sub_common], help="Reply to a YouTube comment thread (idempotent ledger)")
     rp.add_argument("--comment-id", required=True)
     rp.add_argument("--text-file", type=Path, required=True, help="UTF-8 reply text file")
-    rp.add_argument("--ledger", type=Path, default=ROOT / "state" / "yt_jadetally_replies.json")
+    rp.add_argument("--ledger", type=Path, default=None)
     rp.add_argument("--dry-run", action="store_true")
 
-    an = sub.add_parser("analytics", help="Fetch channel/video analytics, retention, geography & traffic sources")
+    an = sub.add_parser(
+        "analytics",
+        parents=[sub_common],
+        help="Fetch channel/video analytics, retention, geography & traffic sources",
+    )
     an.add_argument("--video-id", help="Specific video ID (omit for channel-wide summary)")
     days_default = (date.today() - timedelta(days=28)).isoformat()
     an.add_argument("--start-date", default=days_default)
@@ -944,14 +1551,18 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        profile = get_channel_profile(args.channel)
+        resolved_channel_id = args.channel_id or str(profile["channel_id"])
+
         if args.verb == "auth-url":
-            print(build_pkce_auth_url(redirect_uri=args.redirect_uri))
+            print(build_pkce_auth_url(channel=args.channel, redirect_uri=args.redirect_uri))
             return 0
 
         if args.verb == "auth-exchange":
             out = exchange_pkce_and_store_infisical(
                 args.redirect_url_file,
-                expected_channel_id=args.channel_id,
+                channel=args.channel,
+                expected_channel_id=resolved_channel_id,
                 infisical_project=args.project,
                 infisical_env=args.env,
                 store_infisical=not args.no_store_infisical,
@@ -959,7 +1570,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0
 
-        yt = YouTubeClient(expected_channel_id=args.channel_id)
+        yt = YouTubeClient(expected_channel_id=resolved_channel_id, channel=args.channel)
 
         if args.verb == "whoami":
             print(json.dumps(yt.verify_channel_lock(), ensure_ascii=False, indent=2))
@@ -981,6 +1592,9 @@ def main(argv: list[str] | None = None) -> int:
             elif isinstance(spec.get("localizations"), dict):
                 locs = spec["localizations"]
 
+            spec_syn = spec.get("contains_synthetic_media")
+            want_synthetic = (not args.no_synthetic_media) and (True if spec_syn is None else bool(spec_syn))
+
             meta = build_video_insert_metadata(
                 title=title,
                 description=desc,
@@ -989,12 +1603,25 @@ def main(argv: list[str] | None = None) -> int:
                 default_lang=str(spec.get("default_lang") or args.default_lang),
                 privacy=str(spec.get("privacy") or args.privacy),
                 publish_at=spec.get("publish_at") or args.publish_at,
-                contains_synthetic_media=not args.no_synthetic_media,
+                contains_synthetic_media=want_synthetic,
                 localizations_raw=locs,
                 truncate_titles=args.truncate_titles,
+                channel=args.channel,
             )
             if args.dry_run:
-                print(json.dumps({"dry_run": True, "video": str(args.video), "metadata": meta}, ensure_ascii=False, indent=2))
+                print(
+                    json.dumps(
+                        {
+                            "dry_run": True,
+                            "channel": args.channel,
+                            "channel_id": yt.expected_channel_id,
+                            "video": str(args.video),
+                            "metadata": meta,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
                 return 0
 
             parts = "snippet,status" + (",localizations" if "localizations" in meta else "")
@@ -1013,8 +1640,11 @@ def main(argv: list[str] | None = None) -> int:
 
             result = {
                 "ok": True,
+                "channel": args.channel,
+                "channel_id": yt.expected_channel_id,
                 "video_id": vid,
                 "watch_url": f"https://www.youtube.com/watch?v={vid}",
+                "shorts_url": f"https://www.youtube.com/shorts/{vid}",
                 "studio_edit_url": f"https://studio.youtube.com/video/{vid}/edit",
                 "studio_translations_url": f"https://studio.youtube.com/video/{vid}/translations",
                 "privacy": meta["status"]["privacyStatus"],
@@ -1024,6 +1654,125 @@ def main(argv: list[str] | None = None) -> int:
                 "playlist_added": playlist_id if pl_res is not None else None,
             }
             print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.verb == "set-banner":
+            if args.dry_run:
+                if not args.file.is_file():
+                    raise YouTubeCLIError(f"Banner file not found: {args.file}")
+                raw = args.file.read_bytes()
+                if len(raw) > BANNER_MAX_BYTES:
+                    raise MetadataValidationError(f"Banner {args.file.name} exceeds 6 MB")
+                mime = _detect_image_mime(raw, label="Channel banner", png_only=False)
+                print(
+                    json.dumps(
+                        {
+                            "dry_run": True,
+                            "channel": args.channel,
+                            "channel_id": yt.expected_channel_id,
+                            "file": str(args.file),
+                            "mime": mime,
+                            "bytes": len(raw),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            print(json.dumps(yt.set_banner(args.file), ensure_ascii=False, indent=2))
+            return 0
+
+        if args.verb == "update-channel":
+            if args.description is None and args.description_file is None:
+                raise MetadataValidationError("update-channel requires --description or --description-file")
+            desc_val = (
+                args.description_file.read_text(encoding="utf-8")
+                if args.description_file is not None
+                else str(args.description or "")
+            )
+            if args.dry_run:
+                clean_desc = _strip_hidden(desc_val.replace("\r\n", "\n").replace("\r", "\n"), allow_newlines=True).strip()
+                if "<" in clean_desc or ">" in clean_desc:
+                    raise MetadataValidationError("Channel description cannot contain '<' or '>'")
+                if len(clean_desc) > CHANNEL_DESCRIPTION_MAX_CHARS:
+                    raise MetadataValidationError(f"Channel description exceeds {CHANNEL_DESCRIPTION_MAX_CHARS} chars")
+                if profile["human_voice_social"]:
+                    validate_social_text_strict(
+                        clean_desc,
+                        field_name="channel description",
+                        enforce_rule7=bool(profile["enforce_zero_links_codes"]),
+                        allow_bl_channel_bio_link=(args.channel == "blackliquidity"),
+                    )
+                    if args.keywords is not None:
+                        validate_social_text_strict(
+                            args.keywords,
+                            field_name="channel keywords",
+                            enforce_rule7=bool(profile["enforce_zero_links_codes"]),
+                        )
+                print(
+                    json.dumps(
+                        {
+                            "dry_run": True,
+                            "channel": args.channel,
+                            "channel_id": yt.expected_channel_id,
+                            "description": clean_desc,
+                            "keywords": args.keywords,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            print(
+                json.dumps(
+                    yt.update_channel_branding(description=desc_val, keywords=args.keywords),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+
+        if args.verb == "set-watermark":
+            if args.dry_run:
+                if not args.file.is_file():
+                    raise YouTubeCLIError(f"Watermark file not found: {args.file}")
+                raw = args.file.read_bytes()
+                if len(raw) > WATERMARK_MAX_BYTES:
+                    raise MetadataValidationError(f"Watermark {args.file.name} exceeds 1 MB")
+                _detect_image_mime(raw, label="Watermark image", png_only=True)
+                dims = _read_png_dimensions(raw)
+                if dims is not None and dims != WATERMARK_REQUIRED_PX:
+                    raise MetadataValidationError(
+                        f"Watermark PNG must be 150x150 px, got {dims[0]}x{dims[1]} px"
+                    )
+                print(
+                    json.dumps(
+                        {
+                            "dry_run": True,
+                            "channel": args.channel,
+                            "channel_id": yt.expected_channel_id,
+                            "file": str(args.file),
+                            "dimensions_px": list(dims) if dims else None,
+                            "timing_type": args.timing_type,
+                            "offset_ms": args.offset_ms,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+            print(
+                json.dumps(
+                    yt.set_watermark(
+                        args.file,
+                        timing_type=args.timing_type,
+                        offset_ms=args.offset_ms,
+                        duration_ms=args.duration_ms,
+                    ),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
             return 0
 
         if args.verb == "localize":
@@ -1056,10 +1805,17 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.verb == "reply":
             text = args.text_file.read_text(encoding="utf-8").strip()
+            if profile["human_voice_social"]:
+                validate_social_text_strict(
+                    text,
+                    field_name="comment reply",
+                    enforce_rule7=bool(profile["enforce_zero_links_codes"]),
+                )
+            ledger_path = args.ledger or (ROOT / "state" / str(profile["default_ledger"]))
             dedup_key = f"{args.comment_id}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}"
             ledger: dict[str, Any] = {}
-            if args.ledger.is_file():
-                ledger = json.loads(args.ledger.read_text(encoding="utf-8"))
+            if ledger_path.is_file():
+                ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
             if dedup_key in ledger:
                 print(json.dumps({"ok": True, "duplicate": True, "existing": ledger[dedup_key]}, ensure_ascii=False, indent=2))
                 return 0
@@ -1070,8 +1826,8 @@ def main(argv: list[str] | None = None) -> int:
             res = yt.reply_comment(args.comment_id, text)
             entry = {"reply_id": res.get("id"), "comment_id": args.comment_id, "text": text, "sent_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
             ledger[dedup_key] = entry
-            args.ledger.parent.mkdir(parents=True, exist_ok=True)
-            args.ledger.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            ledger_path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8")
             print(json.dumps({"ok": True, **entry}, ensure_ascii=False, indent=2))
             return 0
 
@@ -1101,7 +1857,7 @@ def main(argv: list[str] | None = None) -> int:
                 sort="-views",
             )
             out: dict[str, Any] = {
-                "scope": args.video_id or JADETALLY_CHANNEL_ID,
+                "scope": args.video_id or yt.expected_channel_id,
                 "window": {"start_date": args.start_date, "end_date": args.end_date},
                 "summary": core[0] if core else {},
                 "geography": geo,

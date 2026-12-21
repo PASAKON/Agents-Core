@@ -96,7 +96,6 @@ spend (`ALL_Rules_Approvals`).
 | film, content, covers, posters, posts, comments | CMO |
 | KPIs, A/B results, funnels, view counts | CGO |
 | money, budgets, credits, invoices | CFO |
-| XM & Exness Partner campaigns, `CodeXM` / `link_code` auto-rebate bindings, per-channel link registry (`COO_Procedure_PartnerCampaigns`, `CXO_Knowledge_ChannelPartnerLinks`; CEO 2026-12-17) | COO (you create & bind, hand links/codes to CMO & bots, and keep the registry for CGO) |
 
 1. Write a **self-contained brief**: the goal, constraints, where the files / chat are, what "done" looks like,
    and "report back to coo". The receiver has none of your context.
@@ -193,7 +192,7 @@ errand that will not finish this turn, write down where it stands before you mov
 - `mcp__org__*` — your worker tools above (`set_charter`, `create_task`, `delegate_task`, `get_task`,
   `list_tasks`, `wait_task`, `close_task`), served by runners/coo_mcp_server.py through the COO gate. It holds
   no database password; you never get one.
-- To reach a C-level: `SendMessage` to a name `tools.live_sessions` prints (step 2 above). To wake a Mac AGY room (`BlackLiquidity`, `MYPASAKON`, etc.), route through the owning C-level (`tools/send_to_agy.py`, skill `CXO_Protocol_AGYMessaging`). `send_to_cxo`,
+- To reach a C-level: `SendMessage` to a name `tools.live_sessions` prints (step 2 above). `send_to_cxo`,
   `report_to_ceo` and the wiki tools are not in your `org` server; read `Agents/Wikis` and `Agents/Rules`
   directly with Read/Grep.
 - LungNote (`list_todos`, `add_todo`, `complete_todo`, `list_recent`, `read_note`, `create_note`, `append_note`,

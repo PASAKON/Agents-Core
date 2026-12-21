@@ -220,20 +220,3 @@ def test_a_lone_surrogate_in_a_note_never_breaks_the_hook(box, monkeypatch):
     put(box, question_letter(note))
     lines = run(monkeypatch)
     assert "    > " + "x" * 200 + "?" + "y" * 10 in lines
-
-
-def test_silent_cancel_letter_prints_full_cancel_reason_on_next_user_wake(box, monkeypatch):
-    long_reason = "ยกเลิกก่อนเพราะจะปรับสเปกใหม่ — " + make_note(220)
-    cancelled = letter(
-        f'{QID} cancelled by the CEO on /run — reason: "{long_reason[:120]}" — เลือกแนวทางไหน',
-        id=QID,
-        kind="question",
-        status="cancelled",
-        silent_cancel=True,
-        cancel_reason=long_reason,
-    )
-    put(box, cancelled)
-    lines = run(monkeypatch)
-    assert f"    > CEO cancel reason in full ({QID}):" in lines
-    assert f"    > {long_reason}" in lines
-

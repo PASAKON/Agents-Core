@@ -60,13 +60,3 @@ scripts/champa/champa_image.py --max-credits
 
 # EA news-model bake-off: per-model caps plus a total --max-usd; stops before the next call past the cap.
 scripts/ea/news_bakeoff.py --max-usd
-
-# Dry-run weekly LINE OpenChat post generator (task-18e49e05, CEO 15 Dec 2026): OpenRouter chat/completions, one
-# pinned endpoint (provider.order + allow_fallbacks false). Every call is priced before it is sent from the pinned
-# endpoint's own /endpoints prices: UTF-8 bytes of the prompt count as tokens, plus max_tokens 900 of output. The run
-# admits a call only when spent + that reserve <= --max-usd, adds the reply's usage.cost (or tokens x price, or the
-# whole reserve when the reply has no usage), and otherwise prints "spend cap reached: spent X of N USD" and exits 3.
-# It posts and queues nothing, starts no program except `git show` and the repo's check-post-text.sh with its own
-# argv (never the card's), and keeps the key out of that child's environment. Worst case: OpenRouter's 5.5% credit
-# fee is charged on top-ups, not on usage.cost, so it is not inside the cap.
-scripts/line_autopost/gen_week.py --max-usd

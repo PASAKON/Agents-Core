@@ -2053,8 +2053,7 @@ def _model_fits_runner(runner: str, model: str) -> bool:
     if runner == "agy":
         return m.startswith(("gemini-", "claude-"))
     if runner == "claude":
-        # deepseek/: the claude CLI on OpenRouter (runners/worker_init.deepseek_env, trial 2026-12-16).
-        return m.startswith(("claude-", "deepseek/")) or m in ("opus", "sonnet", "haiku")
+        return m.startswith("claude-") or m in ("opus", "sonnet", "haiku")
     return True
 
 

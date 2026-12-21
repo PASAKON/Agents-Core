@@ -191,50 +191,6 @@ def worker_claude_argv(
     ]
 
 
-
-DEEPSEEK_KEY_ENV = "OPENROUTER_WORKER_API_KEY"
-
-
-def deepseek_env(env: dict, runner_model: str | None, model: str) -> str:
-    """Point a claude worker at OpenRouter when its row pins a deepseek/ model; return the model to launch.
-
-    Any other runner_model leaves env and model untouched. A pin without the key fails loudly rather
-    than falling back to Claude quota the C-level chose not to spend."""
-    m = (runner_model or "").strip()
-    if not m.lower().startswith("deepseek/"):
-        return model
-    # env_without_org_db drops whatever the hub wrapper added, this key included (task-15d79605, 16 Dec),
-    # so read it from this process's own environment as well.
-    key = env.get(DEEPSEEK_KEY_ENV, "") or os.environ.get(DEEPSEEK_KEY_ENV, "")
-    if not key:
-        raise SystemExit(f"runner_model {m} needs {DEEPSEEK_KEY_ENV} (Infisical Agents-Core/prod); not launching")
-    env["ANTHROPIC_BASE_URL"] = "https://openrouter.ai/api"
-    env["ANTHROPIC_AUTH_TOKEN"] = key
-    env["ANTHROPIC_API_KEY"] = ""
-    for k in ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-              "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"):
-        env[k] = m
-    return m
-
-
-
-def reexec_for_deepseek_key(task: dict, role: str, task_id: str) -> None:
-    """A deepseek/ pin needs OPENROUTER_WORKER_API_KEY, which only the hub wrapper (infisical run Agents-Core)
-    supplies. A tmux server that already holds ORG_DB_URL skips reexec_with_org_db_url, so the key is missing
-    and deepseek_env refused after the claim (task-15d79605, 16 Dec). Go through the wrapper once, before the
-    claim; a wrapper that cannot supply it leaves deepseek_env to refuse loudly."""
-    if not (task.get("runner_model") or "").strip().lower().startswith("deepseek/"):
-        return
-    if os.environ.get(DEEPSEEK_KEY_ENV) or os.environ.get("ORG_DEEPSEEK_WRAPPED"):
-        return
-    from lib.worker_mcp_config import _load_cxo  # noqa: PLC0415
-    wrapper = _load_cxo().org_db_wrapper(str(ROOT))
-    if wrapper is None:
-        return
-    os.environ["ORG_DEEPSEEK_WRAPPED"] = "1"
-    os.execvp("bash", ["bash", wrapper, sys.executable, "-m", "runners.worker_init", role, task_id])
-
-
 def worker_tool_grants(role: str) -> tuple[list[str], list[str]]:
     """Return (allowed_tools, extra_claude_flags) for a worker role.
 
@@ -460,7 +416,6 @@ def main() -> None:
     if not task:
         print(f"task {task_id} not found", file=sys.stderr)
         sys.exit(2)
-    reexec_for_deepseek_key(task, role, task_id)
     if not db.claim_task(task_id, agent=role):
         print(f"could not claim task {task_id}", file=sys.stderr)
         sys.exit(3)
@@ -563,10 +518,6 @@ def main() -> None:
     # nobody is there to press (IRON-RULES §45). Verified 2026-08-14 by
     # grepping the installed binary's strings for the name, not assuming it.
     env["DISABLE_AUTOUPDATER"] = "1"
-    # DeepSeek worker trial (CEO 2026-12-16, Q-20261216-0739-568c): a C-level pins runner=claude with
-    # runner_model=deepseek/<model>. The same claude CLI then talks to OpenRouter's Anthropic-compatible
-    # endpoint on the capped key agents-core-prod-dsworker (10 USD/month), so no Claude quota is used.
-    model = deepseek_env(env, task.get("runner_model"), model)
     env["WORKER_TASK_ID"] = task_id
     env["WORKER_ROLE"] = role
     # Hub checkout root (never the worktree). lib/mailbox.py and lib/db.py

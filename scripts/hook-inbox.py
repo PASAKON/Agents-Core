@@ -100,6 +100,8 @@ def _ceo_notes(letter: dict) -> list[tuple[str, str, str]]:
         found.append(("note", q.get("id") if isinstance(q, dict) else None, _answer_text(q)))
     if isinstance(letter.get("question"), str):         # an ask-back, the card still pending
         found.append(("question", letter.get("id"), letter.get("question")))
+    if isinstance(letter.get("comment"), str):          # operator note on approved RUN-... card
+        found.append(("note", letter.get("card_id") or letter.get("id"), letter.get("comment")))
     if isinstance(letter.get("cancel_reason"), str):    # silent cancel reason on RUN-... or Q-...
         found.append(("cancel reason", letter.get("card_id") or letter.get("id"), letter.get("cancel_reason")))
     return [(what, _one_line(card or "?", 96), text) for what, card, text in found
@@ -122,6 +124,22 @@ def _note_lines(letter: dict, shown: str) -> list[str]:
             out.extend(f"    > {ln}" for ln in full.splitlines())
             if len(text) > NOTE_MAX:
                 out.append(f"    > ...[cut at {NOTE_MAX} of {len(text)} chars]")
+        frm = letter.get("from")
+        if isinstance(frm, dict) and frm.get("role") == NOTE_SENDER:
+            has_imgs = bool(
+                letter.get("comment_images")
+                or letter.get("local_comment_images")
+                or (isinstance(letter.get("answer"), dict) and letter["answer"].get("comment_images"))
+                or (isinstance(letter.get("questions"), list) and any(
+                    isinstance(q, dict) and (q.get("comment_images") or (isinstance(q.get("answer"), dict) and q["answer"].get("comment_images")))
+                    for q in letter["questions"]
+                ))
+            )
+            if has_imgs:
+                from tools import ask_run
+                paths = ask_run.ensure_record_comment_images(letter, best_effort=True)
+                if paths:
+                    out.append(f"    > {ask_run.format_attached_images_line(paths)}")
         return out
     except Exception:
         return []

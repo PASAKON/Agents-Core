@@ -135,7 +135,7 @@ PH HostSpawn's (#a08).
 - One exception (CEO 30 Oct, Q-20261030-0315-9f03): work that can run only on Contabo may start while Contabo is at
   80% or more from CPU alone, if its RAM used is under 80% (`ram_free_gb` ≥ 1.6 in `tools/host_fill.py --json`).
   Only one such job runs at a time, across every lane; a worker, a render and a Flow card each count as one.
-- A task or a PH that names its host keeps it (CEO 2026-12-07 moved ExpertAdvisor onto winbox in isolated portable MT5 `C:\Users\passg\mt5-bt`, never `C:\Program Files\MetaTrader 5`; `[SUPERSEDED 2026-12-07]` "ExpertAdvisor never runs on winbox"); winbox has no fixed RAM
+- A task or a PH that names its host keeps it, except: ExpertAdvisor never runs on winbox; winbox has no fixed RAM
   reserve; work starts there while RAM, CPU and disk are each under 90% (CEO 11 Nov, Q-20261111-0524-640c);
   renders stay on Contabo until the winbox render test has passed.
 - The router is switched on (`config/hosts.yaml` `router.enabled: true`, 2026-11-02): when `host=` is omitted,
@@ -177,12 +177,9 @@ CEO, 30 Oct 17:42 TH, on Q-20261030-1035-e686: "เรื่อง sessionsave �
 - A session that its lane C-level tells to save or close does so with the skill. If a step is refused, the session
   stops and sends one `blocker` letter. Nobody retries the step by another route.
 
-## Messaging another session (CEO 2026-10-13 & 2026-12-06, every C-level and PH, every machine)
+## Messaging another session (CEO 2026-10-13, every C-level, every machine)
 
-- **Claude C-level / PH sessions (`SendMessage` or `send_to_cxo`):** Before sending, run `bash scripts/live-sessions.sh` (one call, every host, under 1k tokens) and send only to a name it prints, verbatim — never to a name from memory or an old ListAgents list; "N agents are named X" → re-send with the `[ref]` the error marks active. Design + rollout: `docs/ops/live-sessions.md`.
-- **Antigravity (AGY) rooms on Mac / Contabo / Winbox (e.g. BlackLiquidity `project_head-bl-autoqueue` / `1ec08f78`, MYPASAKON `5e00df47`, Jade Tally `f22cf62a`):** `live-sessions.sh` hides AGY rows by default (`ORG_LIVE_SESSIONS_AGY=0`), and `SendMessage`/`send_to_cxo` cannot wake AGY rooms. Always discover and wake AGY rooms via `tools/send_to_agy.py` (skill `CXO_Protocol_AGYMessaging`):
-  1. List AGY rooms: `bash scripts/hub/org-python.sh tools/send_to_agy.py list --host mac` (or `ORG_LIVE_SESSIONS_AGY=1 bash scripts/live-sessions.sh`).
-  2. Send & wake immediately (`<0.2s` via `agentapi`): `bash scripts/hub/org-python.sh tools/send_to_agy.py send <box|uuid> "<message>" --from <role>-<sid> --host mac` — verify `[woke=True · agentapi]` on stdout. Never spawn raw `agy -p` over SSH against an open Desktop App room, and never ask the CEO to relay messages by hand.
+Before any `SendMessage` or `send_to_cxo`, run `bash scripts/live-sessions.sh` (one call, every host, under 1k tokens) and send only to a name it prints, verbatim — never to a name from memory or an old ListAgents list; "N agents are named X" → re-send with the `[ref]` the error marks active. Design + rollout: `docs/ops/live-sessions.md`.
 
 ## Contabo — one tmux server holds every session
 

@@ -137,9 +137,16 @@ def _format_agy_message(card_id: str, box: str, letter: dict, rec: dict) -> str:
         if "exit_code" in rec or "exit_code" in letter:
             ec = rec.get("exit_code") if "exit_code" in rec else letter.get("exit_code")
             lines.append(f"Exit code: {ec}")
+        cmd_comment = rec.get("comment") or letter.get("comment")
+        if isinstance(cmd_comment, str) and cmd_comment.strip():
+            lines.append(f"CEO Notes: {cmd_comment.strip()}")
         out = str(rec.get("stdout") or letter.get("stdout") or letter.get("body") or "").strip()
         if out:
             lines.append(f"Output:\n{out[:2000]}")
+    img_source = rec if ask_run.extract_comment_image_items(rec) else letter
+    img_paths = ask_run.ensure_record_comment_images(img_source, best_effort=True)
+    if img_paths:
+        lines.append(ask_run.format_attached_images_line(img_paths))
     return "\n".join(lines)
 
 

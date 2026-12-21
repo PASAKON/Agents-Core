@@ -1,7 +1,7 @@
 ---
 name: CMO_Procedure_MYPASAKON_Cut
 kind: procedure
-description: 'PROCEDURE — Cut a MYPASAKON (@mypasakon) 9:16 TikTok episode combining the channel''s measured viral visual grammar (2-layer RVM cutout Hook, headroom pop-up headlines above the RICH beanie, clean full mobile viewports and intentional presenter inserts) and the Black Liquidity V7.8 HyperFrames/GSAP motion engine (timed motion and Brown/Gold visual emphasis, 2-part split chips, animated UI callouts, bespoke vector motion infographics, 17 curated SFX, -24dB BGM, and pixel-locked TikTok CTA motion). Trigger on /CMO_Procedure_MYPASAKON_Cut, "ตัดต่อคลิป MYPASAKON", "ตัดสไตล์ไวรัล MYPASAKON", "MYPASAKON cut". Do NOT use for BLACK LIQUIDITY (@black_liquidity -> CMO_Procedure_BlackLiquidity_Cut).'
+description: 'PROCEDURE — Cut a MYPASAKON (@mypasakon) 9:16 TikTok episode combining the channel''s measured viral visual grammar (2-layer RVM cutout Hook, headroom pop-up headlines above the RICH beanie, focal zoomed screen viewports with top-right circular PiP) and the Black Liquidity V7.8 HyperFrames/GSAP motion engine (emerald slash wipes, 2-part split chips, animated UI callouts, bespoke vector motion infographics, 17 curated SFX, -24dB BGM, and pixel-locked TikTok CTA motion). Trigger on /CMO_Procedure_MYPASAKON_Cut, "ตัดต่อคลิป MYPASAKON", "ตัดสไตล์ไวรัล MYPASAKON", "MYPASAKON cut". Do NOT use for BLACK LIQUIDITY (@black_liquidity -> CMO_Procedure_BlackLiquidity_Cut).'
 owner: CMO
 audience: [cmo, cto, project_head, video_editor, developer]
 created_by: agent
@@ -13,23 +13,9 @@ aka: [mypasakon-cut]
 
 # MYPASAKON — Cutting a Viral Episode (`@mypasakon` Viral × `BL V7.8` Motion Engine)
 
-**Current visual standard (2026-12-13):** use [Warm Brown/Gold](../CMO_Standard_MYPASAKON_BrownGold/SKILL.md) for every episode. EP3 and EP4 are the primary visual references. Use brown/gold tokens for frames, rings and general layout. Preserve the intended semantic colors in headlines and the real source footage.
+Input: Gate-1 CEO-approved trimmed master audio (`MYPASAKON_<EP>_Trimmed_Clean.mp3` + `edit_decision_list.json`), `3 × 15s` (or frame-locked) avatar Lipsync clips (`lip_1..3.mp4`), and episode screen capture / B-roll · Output: Finished `1080×1920 @ 30fps` (`-14.0 LUFS`) MP4 + `4×2` iPhone TikTok Viewer UI Simulation QC Sheet · Tools: `tools/mypasakon_audio_trim.py`, `tools/footage_catalog.py`, `tools/bgm_bed.py`, and GSAP `3.14` / HyperFrames (`1080×1920`).
 
-
-Input: Gate-1 CEO-approved trimmed master audio (`MYPASAKON_<EP>_Trimmed_Clean.mp3` + `edit_decision_list.json`), optional frame-locked presenter material for selected beats, and episode screen capture / B-roll · Output: Finished `1080×1920 @ 30fps` (`-14.0 LUFS`) MP4 + `4×2` iPhone TikTok Viewer UI Simulation QC Sheet · Tools: `tools/mypasakon_audio_trim.py`, `tools/footage_catalog.py`, `tools/bgm_bed.py`, and GSAP `3.14` / HyperFrames (`1080×1920`).
-
-Every visual constant in this procedure is measured directly from `@mypasakon`'s top viral TikTok clips (`7499778762058370322` `228.7K` views, `7606637998528089365` `107.7K` views, `7608147598175718677` `84.6K` views, `7636687482821676308` `59.4K` views, `7647208931168734485` `45.4K` views) fused with the battle-tested `CMO_Procedure_BlackLiquidity_Cut` (V6.3–V7.8) motion grammar, adapted to `MYPASAKON`'s warm brown and muted gold palette.
-
-## Current Brown/Gold rules from EP5 v5
-
-Use these settings when editing a regular MYPASAKON lesson.
-
-- Open with a clean real recording when it clearly shows the hook. Give the viewer time to see the action, then introduce the presenter. Keep mobile screen recordings uncropped by default. Fill both side margins with reflected edge pixels and a soft blur. Preserve the center and the original UI proportions.
-- Place explanatory motion later in the cut. Use a quiet Brown/Gold canvas when the diagram carries the idea. Group related visual cues long enough to read before switching between screen recordings, presenter, motion, and B-roll.
-- Center a standalone presenter circle above the headline. Give it 15–25% of frame area and check clearance around the hat, cheeks, and chin across the complete shot.
-- Spread contextual B-roll through later beats and target 10–15% of runtime. Use MYPASAKON or neutral ALL Assets. Track source ranges and avoid repeat excerpts. The shared photo library is available for a restrained push-in or pull-out. File approved new B-roll in the MYPASAKON library using the scene, date, and model naming pattern.
-- For organic episodes, choose neutral imagery and close on the lesson or a relevant comment prompt. Keep narration in front of the music and place SFX on meaningful actions.
-
+Every visual constant in this procedure is measured directly from `@mypasakon`'s top viral TikTok clips (`7499778762058370322` `228.7K` views, `7606637998528089365` `107.7K` views, `7608147598175718677` `84.6K` views, `7636687482821676308` `59.4K` views, `7647208931168734485` `45.4K` views) fused with the battle-tested `CMO_Procedure_BlackLiquidity_Cut` (V6.3–V7.8) motion grammar, adapted to `MYPASAKON`'s Emerald-Lime (`#00E676` / `#7CFF00`) + Gold (`#FFD54F`) palette.
 
 ## When to invoke / when NOT to
 
@@ -40,44 +26,44 @@ Use these settings when editing a regular MYPASAKON lesson.
 
 1. **HARD — Polite `ผม / เพื่อนๆ / นะครับ` Register Only (`Agents/Memory/feedback_mypasakon_on_camera_register.md`).**
    **Why hard:** brand identity — the CEO appears as himself (`กอล์ฟ พัสกร`); `กู / มึง` belongs strictly to `BLACK LIQUIDITY` and must never appear in `MYPASAKON` audio, captions, or cards.
-2. **HARD — Zero Top-Right `/MY PASAKON` Watermark and Zero Date Stamp (`Q-20261109-0447-822a`, channel watermark rule).**
+2. **HARD — Zero Top-Right `/MY PASAKON` Watermark and Zero Date Stamp (`Q-20261109-0447-822a`, `CMO_Standard_MYPASAKON_NeonDNA` §1.3).**
    **Why hard:** CEO ruling — explicitly rejected on `MYPASAKON` (`"ไม่เอา 9 พ.ย. 69 และไม่เอา /MY PASAKON ข้างบนขวา"`). Do not copy BL's `#bug` watermark onto `MYPASAKON`.
 3. **HARD — Never Trap the Host Inside Cramped Static Boxes (`CEO feedback 2026-11-25`, `Q-20261125-1144-8cf6`).**
    **Why hard:** retention & channel authenticity — across `@mypasakon`'s `108K–228K` viral clips, talking-head beats are **full-screen natural shots** (with bold headlines in the headroom above the `RICH` beanie) or **RVM background-removed cutouts** (`PeterL1n/RobustVideoMatting` `mobilenetv3` on MPS) composited over full-bleed charts/screens — never boxed into a 50/50 split or static cyber-HUD grid.
-4. **HARD — Ultra-Minimal Copy (`2–5 words` per card/headline) & Zero Unicode Emoji (BL V7.0 §7).**
-   **Why hard:** mobile comprehension & luxury look — replace all Unicode emojis (`🔥`, `⚠️`, `✅`) with clean Vector SVG icons (`stroke-width: 2.4–3.0`, muted gold or the semantic color for the headline).
+4. **HARD — Ultra-Minimal Copy (`2–5 words` per card/headline) & Zero Unicode Emoji (`CMO_Standard_MYPASAKON_NeonDNA` §1.2 + BL V7.0 §7).**
+   **Why hard:** mobile comprehension & luxury look — replace all Unicode emojis (`🔥`, `⚠️`, `✅`) with clean Vector SVG icons (`stroke-width: 2.4–3.0`, `#00E676` / `#7CFF00` / `#FFD54F` / `#FF5252`).
 5. **HARD — Desktop Screen Footage: Full-Screen Establish -> True-Center `cubic_in_out` Smart-Zoom with `20–30%` Surrounding Context & Strict `1:1` Uniform Aspect Ratio (`CEO feedback 2026-11-25`, `Q-20261125-1324-fa7a`).**
    **Why hard:** viewer orientation & readability — never squash a desktop window into a fixed non-uniform box or crop paragraph edges; always establish the full `1:1` desktop browser window first (`แสดงเต็มจอก่อน`), then smoothly zoom (`3u² - 2u³`) so the exact mouse cursor / spoken UI target lands **dead-center at `x = 540px, y = stage_cy`** while keeping `20–30%` surrounding UI visible (`เว้นพื้นที่ให้เห็นรอบข้างบ้าง`) and zero sliced words.
-6. **Presenter source and optional restyle.** Reuse the original-speed Warm A master. When a brief requires a new studio, price and approve it first, then verify appearance, cadence and mouth sync. Apply an audio phase lock when the returned shot adds a lead-in.
-
+6. **HARD — Google Flow `Omni 1.2 Flash` `1080p` Winter Knit Sweater & Studio Upgrade + FFT Phase-Lock (`CEO ruling 2026-11-26`, `Q-20261126-1038-beb0`).**
+   **Why hard:** visual authority & mouth-sync precision — every `15s` Lipsync clip is upgraded via `tools/flow_shoot_card.py --model "Omni 1.2 Flash"` (`<VIDEO_REF_0>`) into a tailored Western winter charcoal-black ribbed merino mock-neck sweater + crisp `1080×1920` architectural wood-slat & emerald rim-lit studio while preserving exact face, `RICH` beanie, and lip-sync. Because Flow prepends `~280–310ms` of lead-in (`+292.7ms` measured), always run `tools/mypasakon_audio_trim.py sync-omni` before cutting so mouth sync locks at `0.0ms` drift.
 
 ## Steps — Six Beat Archetypes & Exact Pixel Geometry (`1080×1920`)
 
 1. **Extract RVM MPS Cutouts for Hook & Composite Avatar Beats.**
-   - Run `PeterL1n/RobustVideoMatting` (`mobilenetv3` on Apple Silicon `mps`, `downsample_ratio=0.4` at `540×960` with soft `35×35` Gaussian 3D contact drop shadow `opacity=0.68`) on the selected Hook or composite presenter spans.
+   - Run `PeterL1n/RobustVideoMatting` (`mobilenetv3` on Apple Silicon `mps`, `downsample_ratio=0.4` at `540×960` with soft `35×35` Gaussian 3D contact drop shadow `opacity=0.68`) on the Hook and Composite spans of `sync_lip1` / `sync_lip3`.
    - *Stop if* any avatar clip is not frame-locked (`0`-frame drift) to `MYPASAKON_<EP>_Trimmed_Clean.mp3` via `tools/mypasakon_audio_trim.py sync-lip` (demo) or `chunks` (production).
 
 2. **Build the Base Plate Track (`1080×1920 @ 30fps`) Using `@mypasakon`'s 6 Measured Viral Beat Archetypes:**
    - **Archetype 1 · 2-Layer RVM Parallax Viral Hook (`0.00–4.80s`, `v2_108k` `2.4s` & `v5_45k` `1.8s`):**
-     - **Layer 1 (Background):** Full-bleed (`0..1080, 0..1920`, zero black margins) warm dark brown trading chart (`1.00 -> 1.055×` parallax zoom + headroom/bottom vignette).
+     - **Layer 1 (Background):** Full-bleed (`0..1080, 0..1920`, zero black margins) dark-emerald trading chart (`1.00 -> 1.055×` parallax zoom + headroom/bottom vignette).
      - **Layer 2 (Foreground):** RVM-matted CEO cutout (`width = 920 -> 948px`, `cx = 540px`, `RICH` beanie crown at `y ≈ 610px`, 3D contact shadow).
      - **Layer 3 (GSAP):** Giant 2-line `Kanit 800` (`62px`, heavy black stroke) Hook Headline in headroom (`top: 255px`, `expo.out` wipe) + 3 floating tilted market chips (`XAU/USD`, `FED · USD`, `AI REALTIME` popping in with `back.out(1.8)` around `y = 575–745px`).
    - **Archetype 2 · Smooth `sine.out` RVM Avatar Shrink Over Live Screen (`BL §6d` Measured Motion):**
-     - Swap the zoomed live web/news viewport (`y = 260..1020px`) behind the full CEO cutout, then tween scale & position over **`24 frames` (`0.80s`, `sine.out`)** down to chest-up bottom-left (`width = 610–620px`, `cx = 310–315px`, flush to bottom `y = 1920px`), pairing with an animated muted-gold `calloutBox` on the upper evidence and a 2-part Split Keyword Chip (`top: 965px`, right-aligned clear of the shoulder).
+     - Swap the zoomed live web/news viewport (`y = 260..1020px`) behind the full CEO cutout, then tween scale & position over **`24 frames` (`0.80s`, `sine.out`)** down to chest-up bottom-left (`width = 610–620px`, `cx = 310–315px`, flush to bottom `y = 1920px`), pairing with an animated Neon-Lime `calloutBox` on the upper evidence and a 2-part Split Keyword Chip (`top: 965px`, right-aligned clear of the shoulder).
    - **Archetype 3 · Full-Screen Natural Talking-Head + Headroom Headline (`v1_228k` `8.6s/70.1s` & `v2_108k` `20.1s/29.0s`):**
      - Shift close-up selfie plates (`1080×1920` where beanie crown is `y ≈ 380px`) down by **`+148px`** (extending vertical background lines seamlessly at top + smooth top headroom vignette `0.32× -> 1.0×`) so the `RICH` beanie crown sits at `y ≈ 530px`.
-     - Place bold `Kanit 800` (`62px`) 2-line headlines OR crisp cream and gold pop cards (`.mp-hr-card`, `back.out(1.7)`) in **`y = 255..485px`** — never over the speaker's moving mic hand (`y = 1400..1880px`) and never under TikTok's bottom caption (`y > 1550px`).
-   - **Archetype 4 · Smart-Zoom Desktop Camera + Optional Desktop Presenter Insert (`v5_45k_tv_ai` `35.4s` × `Q-20261125-1324-fa7a`):**
-     - Strip macOS top bar, Dock, and sidebar PII (`extract_clean_desktop_window`, attaching a clean `46px` dark browser header `[ ● ● ●  domain ]`), and render over a **full-bleed blurred warm dark brown ambient backdrop** (`GaussianBlur * 0.27`, `0..1080, 0..1920`, zero black margins; convert white `TradingView` charts to dark mode via `255 - bgr` + HSV `+90` hue rotation).
+     - Place bold `Kanit 800` (`62px`) 2-line headlines OR crisp white/emerald pop cards (`.mp-hr-card`, `back.out(1.7)`) in **`y = 255..485px`** — never over the speaker's moving mic hand (`y = 1400..1880px`) and never under TikTok's bottom caption (`y > 1550px`).
+   - **Archetype 4 · Smart-Zoom Desktop Camera + Top-Right Circular Neon-Emerald PiP (`v5_45k_tv_ai` `35.4s` × `Q-20261125-1324-fa7a`):**
+     - Strip macOS top bar, Dock, and sidebar PII (`extract_clean_desktop_window`, attaching a clean `46px` dark browser header `[ ● ● ●  domain ]`), and render over a **full-bleed blurred dark-emerald ambient backdrop** (`GaussianBlur * 0.27`, `0..1080, 0..1920`, zero black margins; convert white `TradingView` charts to dark mode via `255 - bgr` + HSV `+90` hue rotation).
      - **Phase 1 (`0.00–1.15s` Establish):** Render the entire desktop window edge-to-edge (`stage_w = 1040px`, strict uniform `scale_x == scale_y == 1040 / W_win`) so viewers see what the real computer screen looks like first.
-     - **Phase 2 (`1.15–2.05s` True-Center Smart-Zoom):** Smoothly tween (`cubic_in_out`) `(cx, cy, view_w)` so the exact mouse click / spoken UI element (`(cx, cy) == (focus_cx, focus_cy)`) lands at **exact true center (`x = 540px, y = stage_cy`)**. Measure real content column pixel width first (e.g., `1,680px` column -> `view_w = 2,020–2,040px`) so `100%` of Thai/English text fits uncut with `20–30%` surrounding browser context (`~180px` side margins), paired with a `24%` peripheral spotlight dim (`76%` outer brightness, `100%` target), a source-locked muted-gold double-keyline focus frame (`#E4C68B`), and an animated click ripple. Pre-verify all screen beats on a crosshair (`540, stage_cy`) preview sheet before full encode.
-     - For a presenter over an app, reserve clear space away from the control and captions. Use the centered 15–25% frame-area treatment for a standalone presenter beat. Validate hat and chin clearance at the beginning, middle and end.
-   - **Archetype 5 · Bespoke `BL V7.8` Minimal GSAP Motion Infographics (`#191410` Warm Brown Studio Canvas):**
-     - Transition in with a **`-8°` Diagonal muted-gold Slash Wipe (`fireSlashWipe(at)`)**.
+     - **Phase 2 (`1.15–2.05s` True-Center Smart-Zoom):** Smoothly tween (`cubic_in_out`) `(cx, cy, view_w)` so the exact mouse click / spoken UI element (`(cx, cy) == (focus_cx, focus_cy)`) lands at **exact true center (`x = 540px, y = stage_cy`)**. Measure real content column pixel width first (e.g., `1,680px` column -> `view_w = 2,020–2,040px`) so `100%` of Thai/English text fits uncut with `20–30%` surrounding browser context (`~180px` side margins), paired with a `24%` peripheral spotlight dim (`76%` outer brightness, `100%` target), a source-locked Neon-Emerald double-keyline focus frame (`#00FF7C`), and an animated click ripple. Pre-verify all screen beats on a crosshair (`540, stage_cy`) preview sheet before full encode.
+     - **HARD — Centered Head & Zero Ring Overlap in Circular PiP (`Q-20261125-1618-f177`, `Q-20261126-1038-beb0`):** During live Lipsync screen narration (`sync_lip2`), shift `stage_y` to `425..1245px` and overlay a **`304×304px` Circular Neon-Emerald PiP** at `(cx=856, cy=266)` (`6px` `#00E676` ring). Extract a **`1340×1340px` mirror-padded studio square** centered at `(head_cx=505, head_cy=815)` so `100%` of the `RICH` beanie (with generous wood-slat studio headroom above), forehead, ears, chin, mic, and ribbed knit sweater shoulders sit dead-center inside the circle with **zero ring pixels touching the face or hat**.
+   - **Archetype 5 · Bespoke `BL V7.8` Minimal GSAP Motion Infographics (`#080D0A` Radial Emerald Studio Canvas):**
+     - Transition in with a **`-8°` Diagonal Neon-Emerald Slash Wipe (`fireSlashWipe(at)`)**.
      - Build **100% distinct episode-specific GSAP frames** per concept (e.g., `3-Step Numbered Roadmap` with `expo.out` slide, `Myth vs Truth + USD ⟷ XAU Inverse Scale`, `Dual AI vs TradingView Chart Match`, `Head-to-Head VS Cards`, `50% / 50% Animated Progress Split Bar`).
    - **Archetype 6 · Real Moving Chart Cutaways + Pixel-Locked TikTok Ending CTA Motion:**
      - Pull real moving `XAUUSD` M5/M15 candle cutaways via `tools/footage_catalog.py search --channel MYPASAKON` (`broker=NONE` unless matching the episode's sponsor) so pure voice stretches never stall.
-     - In the closing `6–8s`, fire `ctaSave` (`955, 1538`) and `ctaFollow` (`955, 1122`) from `CMO_Procedure_TikTok_CTAMotion` recolored in `MYPASAKON` muted gold (`#E4C68B`), keeping `.bl-legal` standing at `top = 1668px` and spoken `.cap` cards at `cy = 1375px` (`left: 90px, right: 130px`).
+     - In the closing `6–8s`, fire `ctaSave` (`955, 1538`) and `ctaFollow` (`955, 1122`) from `CMO_Procedure_TikTok_CTAMotion` recolored in `MYPASAKON` Emerald (`#00E676`), keeping `.bl-legal` standing at `top = 1668px` and spoken `.cap` cards at `cy = 1375px` (`left: 90px, right: 130px`).
 
 3. **Mix Curated 17-Pack SFX + `-24.0 dB` Sidechain-Ducked BGM (`-14.0 LUFS`).**
    - Pre-roll align sparse, purposeful SFX from `Assets/BlackLiquidity/sfx-mass-pack/curated-48k/manifest.json` (`t_start = t_visual - peak_time_ms / 1000`, `CMO_Standard_EditorSFX`), mix `BL07` (`104 BPM Sniper-Execution`) or situation-matched track via `tools/bgm_bed.py --ceiling-db -24.0 --speech-duck-db -3.0 --fade-in 4.0 --fade-out 4.0`, and master to **`-14.0 LUFS` / `-1.5 dBTP`**.
@@ -85,10 +71,6 @@ Use these settings when editing a regular MYPASAKON lesson.
 4. **Verify via `verify-cut` + `4×2` iPhone TikTok Viewer UI Simulation Sheet.**
    - Run `tools/mypasakon_audio_trim.py verify-cut --video <final.mp4> --audio <trimmed.mp3>`.
    - Composite 8 spread frames (including Hook, Composite, Headroom, Screen+PiP, Infographic, Dual Chart, and Ending CTA) onto the real iPhone TikTok viewer screenshot (`scale = 933/1920`, `54.34px` side crop, right-rail icons blended on top) and inspect via `read_file` before raising `gate2_video` on `/run`.
-
-## Reusable modules
-
-Open the [MYPASAKON editing module palette](references/modular-palette.md) before assembling an episode. It specifies the source templates, selection by beat, and the short-sample approval for each new module. Confirm sponsor status before choosing logos, CTA or tie-in. A regular MYPASAKON lesson can use neutral footage and end on the teaching point.
 
 ## Verify
 
