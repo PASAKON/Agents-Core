@@ -706,6 +706,7 @@ def test_the_detached_runner_really_starts_and_logs(tmp_path, monkeypatch):
     The PH id has no lock record anywhere, so the child touches nothing and says so in its log."""
     monkeypatch.setattr(mail_wake, "FALLBACK_DIR", tmp_path / "ph-brain")
     monkeypatch.setattr(mail_wake, "ROOT", ROOT)
+    monkeypatch.setenv("ORG_ROOT", str(tmp_path))    # the child gets no live inbox (tests/conftest.py checks this)
     mail_wake._spawn_runner("deadbeef")
     log = tmp_path / "ph-brain" / "fallback-deadbeef.log"
     deadline = time.time() + 60

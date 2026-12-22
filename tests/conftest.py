@@ -61,8 +61,8 @@ def _blocked_reason(args, env) -> str:
     if name in {"ssh", "scp", "osascript", "agy", "agentapi"} or argv[1:2] == ["agentapi"]:
         exe = shutil.which(argv[0], path=env.get("PATH")) or argv[0]
         return "" if _under_tmp(exe) else f"live transport: {name}"
-    if "tools.mail_wake" in argv:
-        return "detached wake runner"
+    if "tools.mail_wake" in argv:            # harmless when its org root (inbox, locks) is a tmp folder
+        return "" if env.get("ORG_ROOT") and _under_tmp(env["ORG_ROOT"]) else "detached wake runner"
     return ""
 
 
