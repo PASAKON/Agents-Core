@@ -193,8 +193,10 @@ on_install_exit() {
   local code=$?
   [ "$code" -eq 0 ] && return 0
   printf '\nInstall stopped part way. Fix the error above, then run one of:\n' >&2
+  local phones="" phone
+  for phone in ${PHONES[@]+"${PHONES[@]}"}; do phones="$phones --phone-ip <phone-ip>"; done
   printf '  bash %s install%s%s      (safe to run again)\n' "$0" \
-    "${HASH:+ --password-hash '$HASH'}" "${PHONE:+ --phone-ip <phone-ip>}" >&2
+    "${HASH:+ --password-hash '$HASH'}" "$phones" >&2
   printf '  bash %s uninstall --yes        (remove what was made)\n' "$0" >&2
 }
 
@@ -287,13 +289,13 @@ paseo_main() {
   KEEP_HOME=0
   IP=""
   HASH=""
-  PHONE=""
+  PHONES=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --password-hash) HASH="${2:?--password-hash needs a value}"; shift ;;
       --phone-ip)
         [ "$HOST" = contabo ] || die "--phone-ip is only for contabo.sh"
-        PHONE="${2:?--phone-ip needs an address}"
+        PHONES+=("${2:?--phone-ip needs an address}")
         shift
         ;;
       --yes) YES=1 ;;
@@ -309,6 +311,6 @@ paseo_main() {
     stop) cmd_stop ;;
     status) cmd_status ;;
     uninstall) cmd_uninstall ;;
-    *) die "usage: $0 plan|install|start|stop|status|uninstall [--password-hash '<hash>'] [--phone-ip <address>] [--yes] [--keep-home]" ;;
+    *) die "usage: $0 plan|install|start|stop|status|uninstall [--password-hash '<hash>'] [--phone-ip <address>]... [--yes] [--keep-home]" ;;
   esac
 }

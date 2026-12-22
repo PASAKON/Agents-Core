@@ -63,16 +63,17 @@ To rotate: `make-passwords <host> --rotate`, then on that host `stop`, `install 
 ## Port lock on Contabo
 
 Contabo's daemon runs as root, so only the CEO's phone may reach it. The unit loads its own nft
-table `inet mooniex_paseo` before the daemon: port 6767 accepts `lo` and the phone address,
+table `inet mooniex_paseo` before the daemon: port 6767 accepts `lo` and the phone addresses,
 and drops everything else (IPv6 too). If the table does not load, Paseo does not start. `stop`
 and `uninstall` delete only this table, after the daemon is down. ufw, `f2b-table` and `ts-input`
 are not touched.
 
-`--phone-ip` is the phone's Tailscale address (in 100.64/10, not a machine in
-`config/hosts.yaml`). It is stored only in `/opt/mooniex-paseo/port-lock.nft` (root, 0600) and is
-not in this repo or in `status`. To change it: `stop`, `install --phone-ip`, `start`.
+`--phone-ip` is a phone's Tailscale address (in 100.64/10, not a machine in
+`config/hosts.yaml`). Give it once per phone, 1 to 3 times, for example
+`--phone-ip <phone-ip-1> --phone-ip <phone-ip-2>`. The addresses are stored only in `/opt/mooniex-paseo/port-lock.nft` (root, 0600) and is
+not in this repo or in `status`. To change them: `stop`, `install` with every address again, `start`.
 
-After `start`, check both: from the Mac port 6767 must time out; from the phone it must connect.
+After `start`, check both: from the Mac port 6767 must time out; from each phone it must connect.
 
 ## Patched dependencies
 
@@ -92,9 +93,9 @@ The first card makes all three passwords, installs Contabo and prints the Mac an
 set -euo pipefail
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
 git -C /opt/MoonieXHQ/Agents/Core archive <sha> scripts/paseo config/hosts.yaml config/keyfetch-writer.yaml tools/infisical_setup.py | tar -x -C "$d"
-bash "$d/scripts/paseo/contabo.sh" make-passwords --phone-ip <phone-ip> | tee "$d/hashes"
+bash "$d/scripts/paseo/contabo.sh" make-passwords --phone-ip <phone-ip-1> --phone-ip <phone-ip-2> | tee "$d/hashes"
 h=$(sed -n 's/^contabo hash: //p' "$d/hashes")
-bash "$d/scripts/paseo/contabo.sh" install --phone-ip <phone-ip> --password-hash "$h"
+bash "$d/scripts/paseo/contabo.sh" install --phone-ip <phone-ip-1> --phone-ip <phone-ip-2> --password-hash "$h"
 ```
 
 Nothing installed points back into `$d`. `start`, `stop` and `uninstall` use the first three lines
