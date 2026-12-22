@@ -394,6 +394,20 @@ def attempt_wake(role: str, session_id: str, label: str) -> bool:
     `woke`; every other caller ignores it, and False never means the letter
     was not delivered.
     """
+    # A Project Head inside Paseo has no pane: queue the marker in its chat.
+    if role == PH_ROLE:
+        try:
+            from tools import paseo_ph  # noqa: PLC0415
+            woke = paseo_ph.wake(session_id, agent_transport._WAKE_MARKER_TEMPLATE.format(
+                label=agent_transport._safe_label(label)))
+        except Exception:  # noqa: BLE001 -- a wake never raises
+            woke = None
+        if woke is not None:
+            try:
+                notify.info(f"[send_to_cxo] wake {'succeeded' if woke else 'failed'} (paseo): {role}-{session_id}")
+            except Exception:
+                pass
+            return woke
     session = session_name.tmux_name(role, session_id)
     return agent_transport.attempt_wake(session, label, "send_to_cxo", send_fn=_wake_tmux_send)
 

@@ -1,0 +1,243 @@
+"""A Project Head that runs inside a Paseo daemon (scripts/paseo/ORG-ADAPTER.md).
+
+Opt-in: only `spawn_ph --runner paseo` writes the claim file
+state/locks/project_head-<sid>.paseo. Every function here answers "not mine" for
+a session without one, so tmux sessions behave as before.
+
+The claim holds the Paseo agent id, or `label:<sid>` while the start is not
+confirmed. Liveness rule: dead only when Paseo says so (agent archived or not
+found). A daemon that cannot be asked means ALIVE: unknown is not dead.
+
+    bash scripts/hub/org-python.sh -m tools.paseo_ph configure   # write providers into Paseo's config.json
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+LOCKS_DIR = ROOT / "state" / "locks"
+PH = "project_head"
+# clevel_gate.live_lock returns a launcher pid; a Paseo session has none. Nothing
+# signals the value, callers only test it.
+NO_PID = 1
+_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+CLAUDE_WRAPPER = ROOT / "scripts" / "paseo" / "org-claude.sh"
+OTHER_WRAPPER = ROOT / "scripts" / "paseo" / "org-other.sh"
+# Providers a chat could be switched to that have no org wrapper.
+UNWRAPPED = ("copilot", "opencode", "pi", "omp", "muse")
+
+
+class LaunchFailed(Exception):
+    """No Paseo agent exists for this start."""
+
+
+class LaunchUnknown(Exception):
+    """An agent may or may not exist; the claim must stay."""
+
+
+def home() -> Path:
+    return Path(os.environ.get("ORG_PASEO_HOME") or Path.home() / ".local/share/mooniex-paseo/home")
+
+
+def _cli() -> str:
+    return os.environ.get("ORG_PASEO_CLI") or str(home().parent / "app/node_modules/.bin/paseo")
+
+
+def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
+    env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
+    try:
+        n = 1 if args[0] == "run" else 2  # --home goes right after the subcommand
+        return subprocess.run([_cli(), *args[:n], "--home", str(home()), *args[n:]],
+                              capture_output=True, text=True, timeout=timeout, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _json(text: str):
+    """The first JSON value that starts a line: the CLI may print notes before it."""
+    m = re.search(r"^[\[{]", text or "", re.MULTILINE)
+    if not m:
+        return None
+    try:
+        return json.JSONDecoder().raw_decode(text[m.start():])[0]
+    except ValueError:
+        return None
+
+
+def claim_path(sid: str, locks_dir: Path | None = None) -> Path:
+    return Path(locks_dir or LOCKS_DIR) / f"{PH}-{sid}.paseo"
+
+
+def read_claim(sid: str, locks_dir: Path | None = None) -> str | None:
+    try:
+        return claim_path(sid, locks_dir).read_text(encoding="utf-8").strip() or None
+    except (OSError, UnicodeError):
+        return None
+
+
+def _find_by_label(sid: str) -> list[str] | None:
+    """Ids of the unarchived agents labelled with this session; None = cannot ask."""
+    r = _run("agent", "ls", "--label", f"org.sid={sid}", "--json")
+    rows = _json(r.stdout) if r is not None and r.returncode == 0 else None
+    if not isinstance(rows, list):
+        return None
+    return [str(a["id"]) for a in rows
+            if isinstance(a, dict) and _ID_RE.fullmatch(str(a.get("id"))) and not a.get("archivedAt")]
+
+
+def agent_id(sid: str, locks_dir: Path | None = None) -> str | None:
+    claim = read_claim(sid, locks_dir)
+    if claim is None:
+        return None
+    if _ID_RE.fullmatch(claim):
+        return claim
+    found = _find_by_label(sid)
+    return found[0] if found else None
+
+
+def alive(sid: str, locks_dir: Path | None = None) -> bool:
+    """True when this session holds a Paseo agent that is not known to be gone.
+    An idle agent Paseo has closed is alive: a message reopens it."""
+    claim = read_claim(sid, locks_dir)
+    if claim is None:
+        return False
+    if not _ID_RE.fullmatch(claim):
+        found = _find_by_label(sid)
+        return found is None or bool(found)
+    r = _run("agent", "inspect", claim, "--json")
+    if r is None:
+        return True
+    if r.returncode == 0:
+        info = _json(r.stdout)
+        return not (isinstance(info, dict) and info.get("Archived") is True)
+    for text in (r.stderr, r.stdout):
+        err = _json(text)
+        if isinstance(err, dict) and (err.get("error") or {}).get("code") == "AGENT_NOT_FOUND":
+            return False
+    return True
+
+
+def wake(sid: str, text: str, locks_dir: Path | None = None) -> bool | None:
+    """Queue `text` in the Project Head's Paseo chat. None = not a Paseo session
+    (the caller wakes it the usual way)."""
+    if read_claim(sid, locks_dir) is None or not alive(sid, locks_dir):
+        return None
+    aid = agent_id(sid, locks_dir)
+    if aid is None:
+        return False
+    r = _run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
+    return r is not None and r.returncode == 0
+
+
+def providers() -> dict:
+    """The `agents.providers` block that puts the org wrappers on the built-in providers."""
+    block = {
+        "claude": {"command": [str(CLAUDE_WRAPPER)]},
+        "codex": {"command": [str(OTHER_WRAPPER), "codex"]},
+        "antigravity": {"command": [str(OTHER_WRAPPER), "agy", "acp"]},
+    }
+    block.update({name: {"enabled": False} for name in UNWRAPPED})
+    return block
+
+
+def config_problem() -> str | None:
+    """Why this daemon's config.json could let a Project Head run without the wrappers."""
+    try:
+        cfg = json.loads((home() / "config.json").read_text(encoding="utf-8"))
+        have = cfg.get("agents", {}).get("providers", {})
+    except (OSError, ValueError, AttributeError):
+        return f"cannot read {home() / 'config.json'}"
+    wrong = [name for name, want in providers().items()
+             if not all((have.get(name) or {}).get(k) == v for k, v in want.items())]
+    wrong += [name for name, spec in have.items()
+              if name not in providers() and (spec or {}).get("enabled") is not False]
+    if wrong:
+        return (f"Paseo providers without the org wrapper: {', '.join(sorted(wrong))} "
+                "(run python -m tools.paseo_ph configure, disable any provider of your own, restart the daemon)")
+    return None
+
+
+def preflight() -> str | None:
+    """None when a Project Head can be started in Paseo now. Run before any claim."""
+    from lib import org_flags
+    if org_flags.on("ORG_PH_AGY_BRAIN"):
+        return "ORG_PH_AGY_BRAIN is on: its shell Project Head runs under tmux only"
+    why = config_problem()
+    if why:
+        return why
+    r = _run("agent", "ls", "--json")
+    if r is None or r.returncode != 0:
+        return f"the Paseo daemon at {home()} does not answer"
+    return None
+
+
+def state_file(sid: str) -> Path:
+    return ROOT / "state" / "handoff" / f"{PH}-{sid}.md"
+
+
+def brief_note(sid: str) -> str:
+    """Appended to the brief of a Paseo Project Head."""
+    return (f"\n## State file (you run inside Paseo)\n\nThe AI behind this chat can be switched, and only "
+            f"the last part of the chat goes with it. Keep {state_file(sid)} current: goal and definition of "
+            "done, task ids with status, branch and PR, what is done and verified, what is not, the exact "
+            "next step, open cards and unread letters, limits you were given, which AI wrote it and when. "
+            "No secrets. After a switch or a restart, read it first and check it against git status and "
+            "the task ledger before you act.\n")
+
+
+def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
+           locks_dir: Path | None = None) -> str:
+    """Start the agent and record it in the claim file. Returns the agent id."""
+    path = claim_path(sid, locks_dir)
+    path.write_text(f"label:{sid}", encoding="utf-8")
+    args = ["run", "--no-wait", "--json", "--cwd", str(ROOT), "--provider", "claude",
+            "--mode", "auto", "--title", title,
+            "--label", f"org.sid={sid}", "--label", f"org.role={PH}"]
+    if model:
+        args += ["--model", model]
+    for key, value in env.items():
+        args += ["--env", f"{key}={value}"]
+    r = _run(*args, "--", prompt, timeout=60)
+    out = _json(r.stdout) if r is not None and r.returncode == 0 else None
+    aid = str(out.get("agentId")) if isinstance(out, dict) else ""
+    if not _ID_RE.fullmatch(aid):
+        found = _find_by_label(sid)
+        if found:
+            aid = found[0]
+        elif found == [] and r is not None:
+            raise LaunchFailed(f"paseo run failed (exit {r.returncode})")
+        else:
+            raise LaunchUnknown("paseo run did not confirm the start and the daemon cannot say whether "
+                                "an agent exists")
+    path.write_text(aid, encoding="utf-8")
+    return aid
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv != ["configure"]:
+        print("usage: python -m tools.paseo_ph configure", file=sys.stderr)
+        return 2
+    path = home() / "config.json"
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    cfg.setdefault("agents", {}).setdefault("providers", {}).update(providers())
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+    print(f"wrote providers to {path}; restart the daemon to load them")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -118,3 +118,33 @@ so the rule has to be in the session's brief and in `AGENTS.md`.
 2. Wrapper as provider command for claude, codex and `agy acp`.
 3. Whether Paseo's Claude sessions appear in `scripts/live-sessions.sh` and accept `SendMessage`.
 4. Hook port or a provider limit for Codex and AGY (CTO decision).
+
+## Built: one Project Head in Paseo (first version)
+
+This section wins over the design above where they differ.
+
+Turn it on, on the host that will run the Project Head (the daemon from this kit, installed):
+
+1. `bash scripts/hub/org-python.sh -m tools.paseo_ph configure` writes the providers into Paseo's `config.json`:
+   built-in `claude` runs `org-claude.sh`, `codex` and `antigravity` run `org-other.sh`, the rest are disabled.
+2. Restart the Paseo daemon.
+3. From a C-level session: `bash scripts/spawn-ph.sh --project <Name> --runner paseo --kind ... --brief ...`.
+
+Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` override the daemon home and CLI.
+
+- Gates: the same claim lock, one PH per project, owner record, brief, resource gate. A spawn is refused
+  before any claim when the daemon does not answer or a provider lacks the wrapper.
+- Claim: `state/locks/project_head-<sid>.paseo` holds the agent id. A failed `paseo run` releases the claim.
+  If Paseo cannot say whether an agent was created, the claim stays until it can.
+- Liveness: only an archived or unknown agent is dead. A closed (idle) agent is alive; a stopped daemon
+  counts as alive. **To end a Paseo PH, archive its chat** (`paseo agent archive <id>`).
+- Wake: `send_to_cxo` queues the marker in the chat.
+- Role: Paseo replaces the system prompt, so a SessionStart hook points at `roles/project_head.md`,
+  the brief and `state/handoff/project_head-<sid>.md`.
+- Providers: Claude only. Codex has no org hooks yet. AGY stays off: under `agy acp` only PreInvocation and
+  Stop were seen to fire; PreToolUse could not be tested (quota) and AGY has no secret-env guard.
+
+Not covered yet: C-levels; spawn over the mesh or by card; Windows; `--resume` of a Paseo PH (reopen its chat
+instead); SafeRestart (`tools/restart_run.py`) does not see it; no tmux-style session name, tab or Remote
+Control row, and `live-sessions.sh` may show it under another name; per-session memory scope; the session cap
+and `session_gc` count launcher locks only; ORG_PH_AGY_BRAIN shell mode.
