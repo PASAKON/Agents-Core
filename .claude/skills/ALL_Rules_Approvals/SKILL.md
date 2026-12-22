@@ -23,6 +23,8 @@ moment of spending; this file is the org rule they all point to.
 
 ## Rules
 
+**Fal.ai credits (CEO, 2026-12-13).** Get explicit prior CEO approval through Run Inbox for any call that consumes Fal.ai credits. List the job, operation, model, quantity, and estimated cost. A general instruction to proceed does not authorize credit use. Retry only within the approved scope and cost.
+
 1. **HARD — Money: the CEO sees the exact amount first.** Any spend — a paid generation, a RunPod pod hour, a
    paid image, a purchase, a subscription, a top-up — waits for his OK with the exact credits and $. One
    capped round at a time; a second round needs a second OK. A refunded failure does not carry the old
