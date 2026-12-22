@@ -127,6 +127,31 @@ def test_a_page_that_stays_empty_is_not_called_stale_selectors(tmp_path, monkeyp
     assert rc == m.EXIT_ERROR and "PAGE NOT READY" in err and "STALE" not in err and studio.visited == []
 
 
+def test_a_blank_page_is_loaded_once_more_then_read(tmp_path, monkeypatch, capsys):
+    studio = Studio([0.0])
+    studio.rows = {"900": [m.Comment("c1", "black_liquidity", TEXT, is_ours=True, item_id="900")]}
+    answers, opened = [False, True], []
+    studio.wait_until_loaded = lambda _ms, _stop=None: answers.pop(0)
+    studio._guard_page = lambda: None
+    real_open = studio.open_comments
+    studio.open_comments = lambda *a, **k: (opened.append(a), real_open(*a, **k))[1]
+    rc = m.main(live_args(tmp_path, monkeypatch, studio))
+    assert "NOT READY" not in capsys.readouterr().err and rc != m.EXIT_ERROR
+    assert answers == [] and len(opened) >= 2 and studio.visited
+
+
+def test_a_second_page_load_moves_the_reading_mark_but_never_the_action_reserve():
+    now = [0.0]
+    b = m.RunBudget(170, clock=lambda: now[0])
+    now[0] = 80.0
+    assert b.read_over()
+    b.load_s = 40.0
+    assert not b.read_over()
+    now[0] = 170 - b.action_reserve_s
+    b.load_s = 500.0
+    assert b.read_over()
+
+
 @pytest.mark.parametrize("ready_after, expected", [(0, True), (3, True), (10_000, False)])
 def test_the_first_load_is_waited_for(monkeypatch, ready_after, expected):
     waits: list[int] = []
