@@ -892,14 +892,12 @@ def notify_coo_tiktok_warning(
     account: str,
     warning_text: str,
     screenshot_path: str = "",
-    coo_box: str = "mac:project_head-164a50c1",
+    coo_box: str | None = None,
 ) -> bool:
     """1st-Strike Warning Escalation to COO (CEO 2026-12-19 18:23 TH)."""
     import subprocess
 
-    send_script = ROOT / "tools" / "send_to_agy.py"
-    if not send_script.is_file():
-        return False
+    coo_box = (coo_box or os.environ.get("LUNAR_COO_BOX") or "mac:project_head-164a50c1").strip()
     target_box = coo_box.split(":", 1)[1] if coo_box.startswith("mac:") and sys.platform == "darwin" else coo_box
     msg = (
         f"[1st-STRIKE TIKTOK COMMENT WARNING -> COO · @{account}]\n"
@@ -907,7 +905,14 @@ def notify_coo_tiktok_warning(
         f"- Action Taken: ปิดการส่งเลข Partner/XM ในคอมเมนต์สาธารณะทันที (public_code_disabled=1) + หยุดรันวันนี้\n"
         + (f"- Screenshot: {screenshot_path}\n" if screenshot_path else "")
     ).strip()
+    send_script = ROOT / "tools" / "send_to_agy.py"
     try:
+        if coo_box == "coo":                      # the local COO mailbox: never an AGY room
+            from tools.bl_dm.cli import deliver_coo_escalation_alert
+
+            return bool(deliver_coo_escalation_alert(msg, explicit_recipient="coo").get("delivered"))
+        if not send_script.is_file():
+            return False
         proc = subprocess.run(
             [sys.executable, str(send_script), "send", target_box, msg],
             cwd=str(ROOT),
@@ -3365,7 +3370,16 @@ class StudioDriver:
         self._page_errors: list[str] = []     # the page's own uncaught errors and console errors, short (last 40)
         self._page_error_n = 0                # how many there have been in all (the list above is trimmed)
 
+    def _leave_video_page(self) -> None:
+        """A video page keeps playing (and burning a CPU core) for as long as the tab stays on it."""
+        try:
+            if "/video/" in (self.page.url or ""):
+                self.page.goto("about:blank", timeout=10_000)
+        except Exception:
+            pass
+
     def close(self) -> None:
+        self._leave_video_page()
         try:
             if self._listening:
                 self.page.remove_listener("request", self._on_request)

@@ -1268,14 +1268,15 @@ def resolve_coo_recipient(
     agy_sessions_dir: Path | None = None,
 ) -> tuple[str, str | None]:
     """Discover the active COO session (`(box, host)`), prioritizing:
-    1. `--coo-recipient` CLI option or `BL_DM_COO_RECIPIENT` env var (supports `mac:project_head-...`).
+    1. `--coo-recipient` CLI option, `BL_DM_COO_RECIPIENT` or `LUNAR_COO_BOX` env var (supports
+       `mac:project_head-...`; `coo` is the local mailbox, never an AGY room).
     2. Local `state/agy-sessions/*.json` with `lane == 'coo'` or `role == 'coo'`.
     3. Cross-host `tools.send_to_agy.list_conversations(hosts=('contabo', 'mac'))` matching
        `lane == 'coo'`, `role == 'coo'`, `coo-*`, or `project_head-*` with `COO` in title.
     4. Fallback `('coo', None)` (local Claude `coo` mailbox + `mail_wake`).
     """
     eff_env = os.environ if env is None else env
-    configured = (explicit or eff_env.get("BL_DM_COO_RECIPIENT") or "").strip()
+    configured = (explicit or eff_env.get("BL_DM_COO_RECIPIENT") or eff_env.get("LUNAR_COO_BOX") or "").strip()
     if configured:
         return _parse_recipient_spec(configured)
 
