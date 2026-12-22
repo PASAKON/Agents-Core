@@ -33,6 +33,8 @@ DEFAULT_ACCOUNT_NAME = "@mooniex"
 SENDER_ENABLED_FLAG = "care_sender_enabled"
 KILL_REASON_FLAG = "care_sender_kill_reason"
 KILL_ALERT_FLAG = "care_sender_kill_alerted"
+LOGOUT_ALERT_FLAG = "care_logout_alerted"
+RELAY_URL = "https://terminal.mooniex.com/relay"
 
 KILL_TRIGGERS = ("captcha", "warning", "logout", "ui_selector_missing")
 
@@ -858,6 +860,68 @@ def connect_over_cdp_resilient(
         return pw.chromium.connect_over_cdp(endpoint, timeout=timeout_ms)
 
 
+_LINE_ID_RE = re.compile(r"U[0-9a-f]{32}")
+
+
+def open_chat(pg, *, bot_id: str, chat_id: str, name: str, timeout_ms: int = 8000) -> str:
+    """Open one customer's room and say how: "id", "name", "ambiguous" or "blocked".
+
+    The display name comes first, and only if exactly one chat in the list carries it. LINE has two ids for
+    one person: the webhook's user id (what care_queue and the outbox store) and the id in a chat.line.biz
+    URL. They differ (both accounts, 23 Dec), so a room whose URL id is not `chat_id` proves nothing. The URL
+    is still tried when the name gives no single room: a `chat_id` read from the OA list does open there.
+    """
+    def blocked() -> bool:
+        url = str(pg.url or "").lower()
+        return "account.line.biz" in url or "/login" in url or "/captcha" in url
+
+    def by_name() -> str:
+        search = pg.locator("#chatListSearchInput, input.chatlist-search").first
+        searching = search.count() > 0
+        if searching:
+            search.fill(name)
+            pg.wait_for_timeout(1800)
+        try:
+            if pg.locator(".list-group-item-chat").get_by_text(name, exact=True).count() > 1:
+                return "ambiguous"
+            pg.get_by_text(name, exact=True).first.click(timeout=timeout_ms)
+            pg.wait_for_timeout(2500)
+        finally:
+            if searching:
+                search.fill("")
+                pg.wait_for_timeout(400)
+        return "name"
+
+    if blocked():
+        return "blocked"
+    usable_id = bool(_LINE_ID_RE.fullmatch(chat_id or ""))
+    how, missing = "", None
+    if name.strip() and name != chat_id:
+        try:
+            how = by_name()
+        except Exception as exc:
+            if blocked():
+                return "blocked"
+            if not usable_id:
+                raise
+            missing = exc
+    if how == "name" or not usable_id:
+        return how or "ambiguous"
+
+    pg.goto(f"https://chat.line.biz/{bot_id}/chat/{chat_id}", timeout=45000)
+    pg.wait_for_timeout(2600)
+    if blocked():
+        return "blocked"
+    header = pg.evaluate("() => document.querySelector('#content-secondary h4')?.innerText?.trim() || ''")
+    if chat_id in str(pg.url or "") and header:
+        return "id"
+    pg.goto(f"https://chat.line.biz/{bot_id}", timeout=45000)       # leave the empty room
+    pg.wait_for_timeout(2600)
+    if missing is not None:
+        raise missing
+    return "ambiguous"
+
+
 class WinboxPlaywrightDriver:
     """Live Playwright CDP driver for `winbox:9285` (`line-oa-win` via `127.0.0.1:19285`).
 
@@ -900,6 +964,7 @@ class WinboxPlaywrightDriver:
         self._expected_recipient_id: str = ""
         self._expected_recipient_name: str = ""
         self._confirmed_bubbles: list[str] = []
+        self._opened_how: str = ""
 
     def _ensure_tunnel(self) -> bool:
         import subprocess
@@ -942,30 +1007,25 @@ class WinboxPlaywrightDriver:
             return self
         if not self._ensure_tunnel():
             raise RuntimeError("winbox_9285_tunnel_unreachable")
+        from tools.care_tab_lock import take_tab
+
+        self._lock_cm = take_tab(self.winbox_cdp_port, purpose="mooniex_care_outbox", wait_s=120)
         try:
-            from tools.home_lock import home_lock
+            from playwright.sync_api import sync_playwright
 
-            self._lock_cm = home_lock(
-                f"home:winbox:{self.winbox_cdp_port}",
-                purpose="mooniex_care_outbox",
-                wait_s=120,
+            self._pw = sync_playwright().start()
+            self._browser = connect_over_cdp_resilient(self._pw, self.local_cdp_port, timeout_ms=30000)
+            ctx = self._browser.contexts[0]
+            self._page, self._owns_page = select_or_open_oa_tab(
+                ctx,
+                bot_id=self.bot_id,
+                oa_chat_url=self.oa_chat_url,
+                activate=True,
             )
-            self._lock_cm.__enter__()
-        except Exception:
-            self._lock_cm = None
-
-        from playwright.sync_api import sync_playwright
-
-        self._pw = sync_playwright().start()
-        self._browser = connect_over_cdp_resilient(self._pw, self.local_cdp_port, timeout_ms=30000)
-        ctx = self._browser.contexts[0]
-        self._page, self._owns_page = select_or_open_oa_tab(
-            ctx,
-            bot_id=self.bot_id,
-            oa_chat_url=self.oa_chat_url,
-            activate=True,
-        )
-        self._try_auto_sso_login()
+            self._try_auto_sso_login()
+        except BaseException:
+            self.close()  # a failed open must not keep the tab locked
+            raise
         return self
 
     def _assert_channel_bot_url(self) -> None:
@@ -1103,7 +1163,16 @@ class WinboxPlaywrightDriver:
                 or 0
             )
         send_count = pg.locator(".send-group input.btn-primary:not([disabled]), input.btn-primary:not([disabled]), button[type='submit']:not([disabled])").count()
-        rec_id_out = self._expected_recipient_id if active_name == self._expected_recipient_name else "MISMATCH"
+        expected_id = self._expected_recipient_id
+        matched = active_name == self._expected_recipient_name
+        if self._opened_how == "id":
+            # The URL names the customer. A missing display name has nothing more to compare.
+            matched = expected_id in cur_url and (matched or self._expected_recipient_name in ("", expected_id))
+        elif self._opened_how == "ambiguous":
+            matched = False
+        rec_id_out = expected_id if matched else "MISMATCH"
+        if matched and self._opened_how == "id":
+            active_name = self._expected_recipient_name
         bubbles_html = "".join(
             f'<div class="chat-bubble-outbound" data-outbound-bubble="true">{html.escape(b)}</div>'
             for b in self._confirmed_bubbles
@@ -1134,25 +1203,14 @@ class WinboxPlaywrightDriver:
         pg = self._page
         assert pg is not None
         self._assert_channel_bot_url()
-        target_name = self._expected_recipient_name or recipient_id
-        cur_h4 = pg.evaluate("() => document.querySelector('#content-secondary h4')?.innerText?.trim() || ''") or ""
-        if cur_h4 != target_name:
-            item = pg.locator(".list-group-item-chat").filter(has_text=target_name)
-            if item.count() > 0:
-                pg.get_by_text(target_name, exact=True).first.click(timeout=10000)
-                pg.wait_for_timeout(2500)
-            else:
-                search_inp = pg.locator("#chatListSearchInput, input.chatlist-search").first
-                if search_inp.count() > 0:
-                    search_inp.fill(target_name)
-                    pg.wait_for_timeout(1800)
-                    pg.get_by_text(target_name, exact=True).first.click(timeout=10000)
-                    pg.wait_for_timeout(2500)
-                    search_inp.fill("")
-                    pg.wait_for_timeout(400)
-                else:
-                    pg.get_by_text(target_name, exact=True).first.click(timeout=10000)
-                    pg.wait_for_timeout(2500)
+        self._opened_how = ""
+        self._opened_how = open_chat(
+            pg,
+            bot_id=self.bot_id,
+            chat_id=recipient_id,
+            name=self._expected_recipient_name or recipient_id,
+            timeout_ms=10000,
+        )
         return self._build_snapshot(require_thread=True)
 
     def _fill_composer_text(self, text: str) -> None:
@@ -1303,21 +1361,17 @@ class PinnedMultiTabLineOaSession:
             )
             if not probe_drv._ensure_tunnel():
                 raise RuntimeError("winbox_9285_tunnel_unreachable")
+            from tools.care_tab_lock import take_tab
+
+            self._lock_cm = take_tab(self.winbox_cdp_port, purpose="lunar_single_writer_line_oa", wait_s=90)
             try:
-                from tools.home_lock import home_lock
+                from playwright.sync_api import sync_playwright
 
-                self._lock_cm = home_lock(
-                    f"home:winbox:{self.winbox_cdp_port}",
-                    purpose="lunar_single_writer_line_oa",
-                    wait_s=90,
-                )
-                self._lock_cm.__enter__()
-            except Exception:
-                self._lock_cm = None
-            from playwright.sync_api import sync_playwright
-
-            self._pw = sync_playwright().start()
-            self._browser = connect_over_cdp_resilient(self._pw, self.local_cdp_port, timeout_ms=30000)
+                self._pw = sync_playwright().start()
+                self._browser = connect_over_cdp_resilient(self._pw, self.local_cdp_port, timeout_ms=30000)
+            except BaseException:
+                self.close()
+                raise
         else:
             self._pw = self._pw_factory()
             self._browser = self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.local_cdp_port}")
@@ -1485,11 +1539,23 @@ class BrowserSender:
             return True
         return self.clock() < datetime.fromisoformat(exp)
 
+    def _defer_logged_out(self, row_id: int) -> str:
+        """Hold the row, and tell the COO once per logout rather than once per row."""
+        if not self.dry_run:
+            self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
+            if self.outbox.set_flag_once(LOGOUT_ALERT_FLAG, "1"):
+                self.alert_coo(
+                    "care browser sender logged out on winbox:9285; pending outbox rows preserved until relay login "
+                    f"at {RELAY_URL}"
+                )
+        return "deferred_logged_out"
+
     def _trip_kill_switch(self, trigger: str) -> None:
-        self.outbox.set_flag(SENDER_ENABLED_FLAG, "false")
-        self.outbox.set_flag(KILL_REASON_FLAG, trigger)
+        # Already off: keep the reason, a person may have stopped it while we were in the chat.
+        if self.outbox.get_flag(SENDER_ENABLED_FLAG) != "false":
+            self.outbox.set_flags({SENDER_ENABLED_FLAG: "false", KILL_REASON_FLAG: trigger})
         if self.outbox.set_flag_once(KILL_ALERT_FLAG, trigger):
-            self.alert_coo(f"care browser sender kill switch tripped: {trigger}")
+            self.alert_coo(f"care browser sender kill switch tripped: {trigger}. Log in or clear it at {RELAY_URL}")
 
     def _fallback_when_off(self, row: dict, reason: str) -> str:
         rid = row["id"]
@@ -1570,24 +1636,21 @@ class BrowserSender:
         snap = self.driver.get_page()
         pre_insp = inspect_oa_dom(snap.html, snap.url)
         if pre_insp.page_state in ("logout", "logged_out") and self.winbox_only:
-            if not self.dry_run:
-                self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
-            self.alert_coo("care browser sender logged out on winbox:9285; pending outbox rows preserved until relay login")
-            return "deferred_logged_out"
+            return self._defer_logged_out(row_id)
         if pre_insp.page_state in KILL_TRIGGERS:
             self._trip_kill_switch(pre_insp.page_state)
             self._fallback_when_off(row, f"kill_switch_{pre_insp.page_state}")
             return f"kill_switch_{pre_insp.page_state}"
+
+        if not self.dry_run:  # the page is usable again, so a later logout is a new event
+            self.outbox.clear_flag(LOGOUT_ALERT_FLAG)
 
         # 5. Human-like jittered pause before selecting/opening thread.
         self.pacer.pause_pre_open()
         snap = self.driver.select_thread(row["recipient_id"])
         insp = inspect_oa_dom(snap.html, snap.url)
         if insp.page_state in ("logout", "logged_out") and self.winbox_only:
-            if not self.dry_run:
-                self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
-            self.alert_coo("care browser sender logged out on winbox:9285; pending outbox rows preserved until relay login")
-            return "deferred_logged_out"
+            return self._defer_logged_out(row_id)
         if insp.page_state in KILL_TRIGGERS:
             self._trip_kill_switch(insp.page_state)
             self._fallback_when_off(row, f"kill_switch_{insp.page_state}")
