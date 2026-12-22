@@ -589,6 +589,7 @@ def test_bug_b_max_replies_per_run_and_165s_gap_cap_no_trailing_sleep(
     svc_txt = svc_path.read_text(encoding="utf-8")
     assert "--max-replies-per-run 4" in svc_txt
     assert "--max-gap-sec 165" in svc_txt
+    assert "--time-budget-sec 0" in svc_txt
 
     state_dir = tmp_path / "state_b"
     state_dir.mkdir()
@@ -686,6 +687,8 @@ def test_bug_b_max_replies_per_run_and_165s_gap_cap_no_trailing_sleep(
             "4",
             "--max-gap-sec",
             "165",
+            "--time-budget-sec",             # gaps this long need more than the default live budget
+            "0",
             "--keywords",
             str(FIX / "keywords.md"),
             "--inbox-replies",

@@ -671,8 +671,10 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
         or (target.startswith("bl_tiktok_dm") and proc.returncode == 2 and "max_actions" not in out_txt)
     )
     ok = proc.returncode in (0, 2, 4, 6)  # 2=max_actions stop, 4=HomeLockHeld yield, 6=PaceBlocked yield
-    if lock_held and target in ("bl_tiktok_dm_defense", "bl_tiktok_dm_followup"):
+    if lock_held and target in ("bl_tiktok_dm_defense", "bl_tiktok_dm_followup", "bl_comments"):
         ok = False
+    if target == "bl_comments" and proc.returncode in (4, 6):
+        ok = False                          # there 4 = signed out and 6 = stale selectors: nothing was read
     resp: dict[str, Any] = {
         "ok": ok,
         "target": target,

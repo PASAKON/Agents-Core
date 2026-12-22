@@ -34,6 +34,7 @@ import random
 import re
 import sqlite3
 import sys
+import threading
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 from zoneinfo import ZoneInfo
@@ -1267,14 +1268,15 @@ def resolve_coo_recipient(
     agy_sessions_dir: Path | None = None,
 ) -> tuple[str, str | None]:
     """Discover the active COO session (`(box, host)`), prioritizing:
-    1. `--coo-recipient` CLI option or `BL_DM_COO_RECIPIENT` env var (supports `mac:project_head-...`).
+    1. `--coo-recipient` CLI option, `BL_DM_COO_RECIPIENT` or `LUNAR_COO_BOX` env var (supports
+       `mac:project_head-...`; `coo` is the local mailbox, never an AGY room).
     2. Local `state/agy-sessions/*.json` with `lane == 'coo'` or `role == 'coo'`.
     3. Cross-host `tools.send_to_agy.list_conversations(hosts=('contabo', 'mac'))` matching
        `lane == 'coo'`, `role == 'coo'`, `coo-*`, or `project_head-*` with `COO` in title.
     4. Fallback `('coo', None)` (local Claude `coo` mailbox + `mail_wake`).
     """
     eff_env = os.environ if env is None else env
-    configured = (explicit or eff_env.get("BL_DM_COO_RECIPIENT") or "").strip()
+    configured = (explicit or eff_env.get("BL_DM_COO_RECIPIENT") or eff_env.get("LUNAR_COO_BOX") or "").strip()
     if configured:
         return _parse_recipient_spec(configured)
 
@@ -1374,7 +1376,15 @@ def deliver_coo_escalation_alert(
     snippet: str = "",
 ) -> dict[str, Any]:
     """Deliver an escalation alert to the active COO AGY room (cross-host Mac/Contabo via
-    `tools.send_to_agy.send`), falling back to local Claude `coo` mailbox + `mail_wake`."""
+    `tools.send_to_agy.send`), falling back to local Claude `coo` mailbox + `mail_wake`.
+
+    The fallback says `delivered` only when the session it wakes can read the letter: a box on
+    this machine, named for one live session, written in full, and a wake that reached it.
+    Anything else is `delivered: False` with the reason, also printed to stderr."""
+    if not (alert_text or "").strip():
+        detail = "empty alert text: nothing sent"
+        print(f"bl_dm: COO escalation NOT delivered: {detail}", file=sys.stderr)
+        return {"delivered": False, "recipient": "", "channel": "refused", "detail": detail}
     target_box, target_host = resolve_coo_recipient(explicit_recipient, allow_remote_scan=True)
     recipient_label = f"{target_host}:{target_box}" if target_host else target_box
     errors: list[str] = []
@@ -1399,16 +1409,36 @@ def deliver_coo_escalation_alert(
                 "detail": str(res.get("wake") or res.get("id") or "sent"),
             }
         except Exception as exc:
-            errors.append(f"send_to_agy({recipient_label}):{type(exc).__name__}:{exc}")
+            # Type only: a subprocess error's text holds the ssh command line, and with it the letter.
+            errors.append(f"send_to_agy({recipient_label}):{type(exc).__name__}")
 
-    fallback_role, fallback_sid = "coo", "fresh"
+    def failed(why: str) -> dict[str, Any]:
+        detail = "; ".join([why, *errors])[:500]
+        print(f"bl_dm: COO escalation NOT delivered: {detail}", file=sys.stderr)
+        return {"delivered": False, "recipient": recipient_label, "channel": "failed", "detail": detail}
+
+    fallback_role, fallback_sid = "coo", ""
     if target_box and "-" in target_box:
         cand_role, cand_sid = target_box.split("-", 1)
         if re.fullmatch(r"[a-z][a-z_]*", cand_role) and cand_sid.strip():
             fallback_role, fallback_sid = cand_role, cand_sid.strip()
-    fallback_box = f"{fallback_role}-{fallback_sid}"
 
     try:
+        if target_host:
+            from tools import send_to_agy
+
+            here = send_to_agy.current_host()
+            if target_host != here:
+                return failed(f"mailbox fallback refused: a letter on {here} cannot be read on {target_host}")
+        if not fallback_sid or fallback_sid == "fresh":
+            from tools import send_to_cxo
+
+            fallback_role = "coo"
+            fallback_sid = send_to_cxo._active_session_id("coo") or ""
+            if not fallback_sid or fallback_sid == "fresh":
+                return failed("mailbox fallback refused: no live COO session to read the letter")
+        fallback_box = f"{fallback_role}-{fallback_sid}"
+
         from lib import mailbox
 
         msg_path = mailbox.send(
@@ -1418,30 +1448,25 @@ def deliver_coo_escalation_alert(
             "project_head",
             "bl_dm",
         )
-        wake_detail = "mailbox_only"
-        try:
-            from tools import mail_wake
+        if json.loads(Path(msg_path).read_text(encoding="utf-8")).get("body") != alert_text:
+            return failed(f"mailbox({fallback_box}): the saved letter does not hold the alert text")
+        from tools import mail_wake
 
-            w = mail_wake.wake(fallback_box, label="BL-DM-ESCALATE")
-            wake_detail = f"mailbox+wake:{w.get('reason', 'ok')}"
-        except Exception as wake_exc:
-            wake_detail = f"mailbox_saved(wake_err:{type(wake_exc).__name__})"
-        if errors:
-            wake_detail = f"{wake_detail}; prior={'; '.join(errors)}"
-        return {
-            "delivered": True,
-            "recipient": fallback_box,
-            "channel": "mailbox",
-            "detail": f"{msg_path.name}:{wake_detail}",
-        }
+        w = mail_wake.wake(fallback_box, label="BL-DM-ESCALATE")
+        if not w.get("woke"):
+            return failed(f"letter saved in {fallback_box} but no session was woken: {w.get('reason')}")
     except Exception as exc:
-        errors.append(f"mailbox({fallback_box}):{type(exc).__name__}:{exc}")
-        return {
-            "delivered": False,
-            "recipient": recipient_label,
-            "channel": "failed",
-            "detail": "; ".join(errors)[:500],
-        }
+        return failed(f"mailbox:{type(exc).__name__}:{exc}")
+
+    wake_detail = f"mailbox+wake:{w.get('reason', 'ok')}"
+    if errors:
+        wake_detail = f"{wake_detail}; prior={'; '.join(errors)}"
+    return {
+        "delivered": True,
+        "recipient": fallback_box,
+        "channel": "mailbox",
+        "detail": f"{Path(msg_path).name}:{wake_detail}",
+    }
 
 
 def _safe_handle_slug(handle: str) -> str:
@@ -2532,6 +2557,71 @@ def filter_due_followup_candidates(
     return due, not_due
 
 
+# The gateway kills the follow-up at 240 s; it stops itself first and carries on next run.
+DEFAULT_FOLLOWUP_TIME_BUDGET_S = 200.0
+FOLLOWUP_HARD_GRACE_S = 15.0        # a page call that never returns: exit anyway this long after the budget
+FOLLOWUP_READ_RESERVE_S = 60.0      # do not open another thread with less than this left
+FOLLOWUP_SEND_RESERVE_S = 45.0      # do not start a send with less than this left
+FOLLOWUP_CURSOR_KEY = "followup_cursor"
+_hard_exit = os._exit
+
+
+def _process_age_s() -> float:
+    """Seconds since this process started; 0.0 where /proc is absent."""
+    try:
+        stat = Path("/proc/self/stat").read_text(encoding="utf-8")
+        ticks = float(stat.rsplit(")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+        return max(0.0, uptime - ticks / os.sysconf("SC_CLK_TCK"))
+    except Exception:
+        return 0.0
+
+
+def _is_page_error(exc: BaseException) -> bool:
+    return type(exc).__module__.startswith("playwright")
+
+
+def _start_followup_hard_stop(
+    seconds: float, progress: dict[str, Any], browser: Any
+) -> Callable[[], None]:
+    """Exit 0 with what is done if the run is still going after `seconds`. Never cuts a send in two.
+    Returns the function that disarms it."""
+    timers: list[threading.Timer] = []
+    done = threading.Event()
+
+    def arm(delay: float) -> None:
+        timer = threading.Timer(delay, stop)
+        timer.daemon = True
+        timers.append(timer)
+        timer.start()
+
+    def stop() -> None:
+        if done.is_set():
+            return
+        if progress.get("sending"):
+            arm(2.0)
+            return
+        checked = list(progress.get("checked") or [])
+        _print({"mode": "live" if progress.get("live") else "dry_run", "stopped_reason": "time_budget",
+                "hard_stop": True, "checked_count": len(checked), "checked": checked})
+        sys.stdout.flush()
+        release = getattr(browser, "_release_home_lock", None)
+        if callable(release):
+            try:
+                release()
+            except Exception:
+                pass
+        _hard_exit(EXIT_OK)
+
+    def cancel() -> None:
+        done.set()
+        for timer in timers:
+            timer.cancel()
+
+    arm(max(1.0, seconds))
+    return cancel
+
+
 def run_followup(
     *,
     ledger: DMLedger,
@@ -2543,6 +2633,8 @@ def run_followup(
     limit: int = 20,
     max_dom_reads: int = 3,
     max_wall_seconds: float = 75.0,
+    time_left: Callable[[], float] | None = None,
+    progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send at most 2 follow-ups (+24h and +47h before TikTok's 48h DM window closes) to unanswered threads.
 
@@ -2551,14 +2643,25 @@ def run_followup(
     immediately resets `followup_count = 0` in SQLite and suppresses any follow-up.
     """
     ref = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    candidates = ledger.list_followup_candidates()[: max(1, int(limit))]
-    due_candidates, skipped_not_due = filter_due_followup_candidates(candidates, ref)
+    cap = max(1, int(limit))
+    all_due, all_not_due = filter_due_followup_candidates(ledger.list_followup_candidates(), ref)
+    # Carry on after the thread the last run got to, or the same oldest few are read for ever.
+    cursor = ledger.get_meta(FOLLOWUP_CURSOR_KEY)
+    start = next((i for i, c in enumerate(all_due) if str(c.get("user_handle") or "") == cursor), 0)
+    all_due = all_due[start:] + all_due[:start]
+    due_candidates, skipped_not_due = all_due[:cap], all_not_due[:cap]
+    candidate_count = len(due_candidates) + len(skipped_not_due)
     checked: list[dict[str, Any]] = list(skipped_not_due)
+    progress = {} if progress is None else progress
+    progress.update(checked=checked, sending=False, live=live)
     stopped = ""
     t_start = time.monotonic()
     dom_reads = 0
 
-    for conv in due_candidates:
+    for conv_no, conv in enumerate(due_candidates):
+        if time_left is not None and time_left() < FOLLOWUP_READ_RESERVE_S:
+            stopped = "time_budget"
+            break
         if max_wall_seconds > 0 and (time.monotonic() - t_start) >= float(max_wall_seconds):
             stopped = "wall_clock_budget_75s"
             break
@@ -2579,6 +2682,16 @@ def run_followup(
         if not handle:
             continue
 
+        inflight_key = f"followup_inflight:{handle}"
+        if live:     # written before the read, so a killed run still moves on next time
+            ledger.set_meta(FOLLOWUP_CURSOR_KEY, str(all_due[(conv_no + 1) % len(all_due)].get("user_handle") or ""))
+            if ledger.get_meta(inflight_key):
+                # A run died between send and record: it may have gone out, so count it. Never send twice.
+                ledger.record_followup(handle, now_iso=_iso(ref))
+                ledger.set_meta(inflight_key, "")
+                checked.append({**base, "action": "skipped", "reason": "needs_person:interrupted_send"})
+                continue
+
         dom_reads += 1
         try:
             if conv_id:
@@ -2590,6 +2703,12 @@ def run_followup(
         except DmRefused as exc:
             checked.append({**base, "action": "skipped", "reason": f"refused:{exc.kind}"})
             continue
+        except Exception as exc:
+            if not _is_page_error(exc):
+                raise
+            checked.append({**base, "action": "skipped", "reason": f"page_error:{type(exc).__name__}"})
+            stopped = "page_error"
+            break
 
         if not state.exists or not state.messages:
             checked.append({**base, "action": "skipped", "reason": "thread_not_found_or_empty"})
@@ -2665,6 +2784,11 @@ def run_followup(
             })
             break
 
+        if time_left is not None and time_left() < FOLLOWUP_SEND_RESERVE_S:
+            stopped = "time_budget"
+            break
+        ledger.set_meta(inflight_key, str(followup_count + 1))    # write-ahead: cleared once recorded
+        progress["sending"] = True
         try:
             if conv_id:
                 result = browser.reply_conversation(
@@ -2683,11 +2807,21 @@ def run_followup(
         except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
             raise
         except DmRefused as exc:
+            ledger.set_meta(inflight_key, "")             # refused before anything was typed
+            progress["sending"] = False
             checked.append({**base, "action": "skipped", "reason": f"refused:{exc.kind}"})
             continue
+        except Exception as exc:
+            progress["sending"] = False
+            if not _is_page_error(exc):
+                raise
+            checked.append({**base, "action": "skipped", "reason": f"needs_person:send_{type(exc).__name__}"})
+            stopped = "page_error"                        # the marker stays: this one is never re-sent
+            break
 
         _record_plan(ledger, entry, mode="defense", first_message=False, status=result["status"])
         updated_conv = ledger.record_followup(handle, now_iso=_iso(ref))
+        ledger.set_meta(inflight_key, "")
         ledger.mark_standby(handle, external_id=conv_id or None, duration_s=1200, now=ref)
         checked.append({
             **base,
@@ -2695,12 +2829,13 @@ def run_followup(
             "followup_count_after": int(updated_conv.get("followup_count") or 0),
             **entry,
         })
+        progress["sending"] = False
 
     return {
         "generated_at": utc_now_iso(),
         "mode": "live" if live else "dry_run",
         "dry_run": not live,
-        "candidate_count": len(candidates),
+        "candidate_count": candidate_count,
         "checked_count": len(checked),
         "followed_up_count": sum(1 for c in checked if c["action"] in ("followed_up", "would_followup")),
         "stopped_reason": stopped,
@@ -3439,6 +3574,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(followup)
     followup.add_argument("--limit", type=int, default=20, help="max candidate conversations to inspect")
     followup.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
+    followup.add_argument(
+        "--time-budget-sec", type=float, default=None,
+        help="stop cleanly after this many seconds and carry on next run (default: "
+             f"$BL_DM_TIME_BUDGET_SEC, else {DEFAULT_FOLLOWUP_TIME_BUDGET_S:.0f}; 0 = no limit)",
+    )
 
     vbackfill = sub.add_parser(
         "video-backfill",
@@ -3459,6 +3599,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    spent_s = _process_age_s() if argv is None else 0.0   # the real CLI: startup counts against the budget
+    t_start = time.monotonic() - spent_s
     args = build_parser().parse_args(argv)
     config = load_config(args.config)
     if args.cdp_url:
@@ -3790,7 +3932,7 @@ def main(argv: list[str] | None = None) -> int:
                     _print({"error": f"live refused: {refusal}"})
                     return EXIT_LIVE_REFUSED
             ref_now = datetime.now(timezone.utc)
-            cands = ledger.list_followup_candidates()[: max(1, int(args.limit))]
+            cands = ledger.list_followup_candidates()
             due_now, _ = filter_due_followup_candidates(cands, ref_now)
             if not due_now:
                 # Zero due follow-ups -> 0 browser opens and 0 `home:contabo:9282` lock acquisition!
@@ -3806,6 +3948,15 @@ def main(argv: list[str] | None = None) -> int:
                 _print(out)
                 return EXIT_OK
             browser = _build_browser(args, config)
+            budget_s = args.time_budget_sec
+            if budget_s is None:
+                budget_s = float(os.environ.get("BL_DM_TIME_BUDGET_SEC", "").strip() or DEFAULT_FOLLOWUP_TIME_BUDGET_S)
+            time_left: Callable[[], float] | None = None
+            progress: dict[str, Any] = {}
+            disarm: Callable[[], None] = lambda: None
+            if budget_s > 0:
+                time_left = lambda: budget_s - (time.monotonic() - t_start)
+                disarm = _start_followup_hard_stop(time_left() + FOLLOWUP_HARD_GRACE_S, progress, browser)
             try:
                 out = run_followup(
                     ledger=ledger,
@@ -3815,9 +3966,18 @@ def main(argv: list[str] | None = None) -> int:
                     live=args.live,
                     now=ref_now,
                     limit=args.limit,
+                    time_left=time_left,
+                    progress=progress,
                 )
                 _print(out)
-                return EXIT_PACE_BLOCKED if out["stopped_reason"] and not out["followed_up_count"] else EXIT_OK
+                reason = out["stopped_reason"]
+                looked = [c for c in out["checked"]
+                          if not str(c.get("reason") or "").startswith(("not_due", "page_error"))]
+                if reason == "page_error" and not looked:
+                    return EXIT_ERROR                         # nothing could be read: a real failure
+                if reason in ("page_error", "time_budget") or reason.startswith("wall_clock"):
+                    return EXIT_OK                            # a clean stop: the next run carries on
+                return EXIT_PACE_BLOCKED if reason and not out["followed_up_count"] else EXIT_OK
             except HomeLockHeld as exc:
                 _print({"error": f"HomeLockHeld: {exc}"})
                 return EXIT_LOCK_HELD
@@ -3833,7 +3993,14 @@ def main(argv: list[str] | None = None) -> int:
             except (NeverClick, PaceBlocked) as exc:
                 _print({"error": f"{type(exc).__name__}: {exc}"})
                 return EXIT_ERROR
+            except Exception as exc:
+                if not _is_page_error(exc):
+                    raise
+                first = (str(exc).strip().splitlines() or [""])[0]
+                _print({"error": f"page_error: {type(exc).__name__}: {first[:200]}"})
+                return EXIT_ERROR
             finally:
+                disarm()
                 browser.close()
 
     if args.command == "video-backfill":

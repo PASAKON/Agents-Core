@@ -1071,6 +1071,14 @@ REPLIES = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def coo_warnings(monkeypatch):
+    """A limit notice alerts the COO through tools/send_to_agy.py: never for real from a test."""
+    sent: list[dict] = []
+    monkeypatch.setattr(m, "notify_coo_tiktok_warning", lambda **kw: sent.append(kw) or True)
+    return sent
+
+
 @pytest.fixture
 def env(tmp_path):
     clock = Clock()
@@ -1217,6 +1225,7 @@ class TestLiveCrashRecovery:
     def test_absent_after_a_full_read_may_be_tried_again(self, env):
         p = prop("c1")
         self.stuck(env, p.reply)
+        env[0].sleep(3600)                                  # a young row is not retried yet
         res, drv = run(env, [p])
         assert drv.posted == [("c1", p.reply)] and env[1].get(ACC, "c1", "reply")["status"] == STATUS_SENT
 
@@ -2611,7 +2620,7 @@ class TestMultiClipWalk:
         daytime = datetime.now(TH).replace(hour=13, minute=0, second=0, microsecond=0)
         real_run_live = m.run_live
         monkeypatch.setattr(m, "run_live", lambda *a, **k: real_run_live(*a, **{**k, "now_fn": lambda: daytime, "sleep": lambda _s: None}))
-        rc = m.main(["--live", "--limit", "2", "--no-home-lock", "--no-model",
+        rc = m.main(["--live", "--limit", "2", "--no-home-lock", "--no-model", "--time-budget-sec", "0",
                      "--keywords", str(FIX / "keywords.md"), "--inbox-replies", str(FIX / "inbox-replies.md"),
                      "--state-dir", str(st_live)])
         assert rc == m.EXIT_OK
