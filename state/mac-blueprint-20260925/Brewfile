@@ -66,12 +66,8 @@ brew "uv"
 brew "whisper.cpp"
 # Feature-rich command-line audio/video downloader
 brew "yt-dlp"
-# Video editing and image design platform
-cask "capcut"
 # App to build and share containerised applications and microservices
 cask "docker-desktop"
-# 2D and 3D game engine
-cask "godot"
 # Terminal emulator as alternative to Apple's Terminal app
 cask "iterm2"
 cask "ngrok"

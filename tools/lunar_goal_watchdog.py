@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import traceback
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode
 import urllib.error
@@ -51,7 +52,8 @@ from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
 CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 CARE_WORK_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/MoonieXCare")
 BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
-DEFAULT_COO_AGY_BOX = "mac:project_head-164a50c1"
+# LUNAR_COO_BOX=coo sends every alert to the COO mailbox on this host instead of an AGY room.
+DEFAULT_COO_AGY_BOX = os.environ.get("LUNAR_COO_BOX") or "mac:project_head-164a50c1"
 
 
 def _safe_pos_float(val: Any) -> float:
@@ -345,6 +347,89 @@ def build_problem_aware_message(
     return "ยังสนใจรับเงินคืนรีเบตอยู่ไหมครับ ถ้าติดตรงไหนให้แอดมินช่วยดูให้ได้นะครับ"
 
 
+def _log_failure(what: str, exc: BaseException) -> None:
+    """Exception type and stack frames only: messages can carry customer data."""
+    sys.stderr.write(
+        f"[lunar-goal-watchdog] {what} failed: {type(exc).__name__}\n"
+        + "".join(traceback.format_tb(exc.__traceback__))
+    )
+
+
+def _deliver_tiktok_dm(*, handle: str, channel_slug: str, text: str, state_dir: Path) -> dict[str, Any]:
+    """One live proactive TikTok DM, under the same holds as the DM follow-up sweep."""
+    from tools.bl_dm.browser import BlDmBrowser, DmRefused
+    from tools.bl_dm.intent import load_config
+    from tools.home_lock import HomeLockHeld
+
+    def refuse(code: str) -> dict[str, Any]:
+        return {"ok": False, "error": code, "code": code}
+
+    # Without a record none of the holds below can be checked, so nothing is sent.
+    if not (state_dir / "bl_dm.sqlite3").is_file():
+        return refuse("no_dm_record")
+    with DMLedger(state_dir) as ledger:
+        conv = ledger.get_conversation(user_handle=handle)
+        if conv is None:
+            return refuse("no_dm_record")
+        now = datetime.now(timezone.utc)
+        # A person owns this thread, it is finished, or we wrote within 24 h.
+        last_out = _parse_iso_utc(str(conv.get("last_out_at") or ""))
+        if (
+            conv.get("needs_human")
+            or conv.get("stage") == "done"
+            or (last_out is not None and (now - last_out).total_seconds() < 86400)
+        ):
+            return refuse("recent_outbound")
+        in_row = ledger._conn.execute(
+            "SELECT MAX(ts) FROM messages WHERE conversation_id=? AND direction='in'",
+            (int(conv["id"]),),
+        ).fetchone()
+        last_in = _parse_iso_utc(str(in_row[0])) if in_row and in_row[0] else None
+        if last_in is not None and (now - last_in).total_seconds() > 47.5 * 3600:
+            return refuse("tiktok_48h_window_closed")
+
+    dm = None
+    try:
+        with BlDmBrowser(
+            config=load_config(ROOT / "config" / "bl-dm.yaml"),
+            state_dir=state_dir,
+            dry_run=False,
+            lock_purpose="lunar-goal-watchdog",
+            lock_wait_s=20,
+        ) as browser:
+            browser._ensure_page()
+            dm = browser
+            sent = browser.send_dm(handle, text, allow_existing=True, allow_after_out=True)
+    except HomeLockHeld:
+        return refuse("lock_busy")
+    except DmRefused as exc:
+        if dm is not None and dm.send_clicked:  # a later part was refused; the first one is out
+            return refuse("send_unconfirmed")
+        return refuse("dm_blocked" if exc.kind in ("blocked", "dm_privacy_blocked") else exc.kind)
+    except Exception as exc:  # noqa: BLE001
+        _log_failure("tiktok dm send", exc)
+        if dm is None:
+            return refuse("browser_unavailable")
+        return refuse("send_unconfirmed" if dm.send_clicked else f"not_sent:{type(exc).__name__}")
+    if sent.get("status") != "sent" or not sent.get("sent_parts"):
+        return refuse("send_unconfirmed")
+
+    try:
+        with DMLedger(state_dir) as ledger:
+            conv = ledger.upsert_conversation(handle, stage="replied")
+            ledger.record_message(
+                conversation_id=int(conv["id"]),
+                user_handle=handle,
+                direction="out",
+                mode="defense",
+                text=text,
+                status="sent",
+            )
+    except Exception as exc:  # noqa: BLE001 -- the DM is out; never report it as unsent
+        _log_failure("tiktok ledger record", exc)
+    return {"ok": True, "platform": "tiktok_dm", "channel_slug": channel_slug}
+
+
 def _default_deliver_message(
     *,
     platform: str,
@@ -405,50 +490,25 @@ def _default_deliver_message(
             )
         finally:
             conn.close()
-        drain_res = care_outbox.drain_outbox_winbox(
-            db_path=db_path,
-            live=True,
-            coo_box=coo_box,
-            account_slug=channel_slug,
-        )
+        try:
+            drain_res = care_outbox.drain_outbox_winbox(
+                db_path=db_path,
+                live=True,
+                coo_box=coo_box,
+                account_slug=channel_slug,
+            )
+        except Exception as exc:  # noqa: BLE001 -- the queued row goes out with the next drain
+            _log_failure("drain after enqueue", exc)
+            drain_res = {"ok": False, "error": type(exc).__name__}
         return {"ok": True, "platform": "line_oa", "channel_slug": channel_slug, "outbox_id": out_id, "drain": drain_res}
 
     if platform == "tiktok_dm":
         handle = platform_user_id.lstrip("@").strip()
         if not handle:
             return {"ok": False, "error": "empty_tiktok_handle"}
-        # Check TikTok 48h DM window via DMLedger last inbound timestamp before touching browser
-        if bl_dm_state_dir.is_dir() and (bl_dm_state_dir / "bl_dm.sqlite3").is_file():
-            with DMLedger(bl_dm_state_dir) as ledger:
-                conv = ledger.get_conversation(handle)
-                if conv is not None:
-                    in_row = ledger.conn.execute(
-                        "SELECT MAX(ts) FROM messages WHERE conversation_id=? AND direction='in'",
-                        (int(conv["id"]),),
-                    ).fetchone()
-                    last_in_ts = _parse_iso_utc(str(in_row[0] or "")) if in_row and in_row[0] else None
-                    if last_in_ts is not None:
-                        age_h = (datetime.now(timezone.utc) - last_in_ts).total_seconds() / 3600.0
-                        if age_h > 47.5:
-                            return {"ok": False, "error": "tiktok_48h_window_closed", "code": "tiktok_48h_window_closed"}
-        from lib.browser_home import HomeLockHeld, home_lease  # noqa: E402
-        from tools.bl_dm.browser import BlDmBrowser  # noqa: E402
-        from tools.bl_dm.intent import load_config  # noqa: E402
-
-        cfg = load_config(ROOT / "config" / "bl-dm.yaml")
-        try:
-            with home_lease(cfg.home, purpose="lunar-goal-watchdog", wait_s=20):
-                with BlDmBrowser(cfg, live=True) as br:
-                    sent = br.send_dm(handle, text, allow_after_out=True)
-                    if not sent.ok:
-                        return {"ok": False, "error": sent.reason or "tiktok_send_failed", "code": sent.reason or "send_failed"}
-                    if bl_dm_state_dir.is_dir() and (bl_dm_state_dir / "bl_dm.sqlite3").is_file():
-                        with DMLedger(bl_dm_state_dir) as ledger:
-                            c_id = ledger.upsert_conversation(handle, stage="replied")
-                            ledger.record_message(c_id, "out", text, status="sent")
-                    return {"ok": True, "platform": "tiktok_dm", "channel_slug": channel_slug}
-        except HomeLockHeld:
-            return {"ok": False, "error": "home_lock_held", "code": "lock_busy"}
+        return _deliver_tiktok_dm(
+            handle=handle, channel_slug=channel_slug, text=text, state_dir=bl_dm_state_dir
+        )
 
     return {"ok": False, "error": f"unsupported_platform:{platform}"}
 
@@ -546,10 +606,13 @@ def run_goal_watchdog(
         "cross_platform_fallbacks": 0,
         "silent_rescheduled": 0,
         "skipped_mooniex_rebate_hold": 0,
+        "send_unconfirmed": 0,
+        "delivery_failed": 0,
+        "errors": 0,
         "items": [],
     }
 
-    for case in due_cases:
+    def _handle_case(case: Mapping[str, Any]) -> None:
         c_slug = str(case.get("channel_slug") or "")
         plat = str(case.get("platform") or "")
         puid = str(case.get("platform_user_id") or "")
@@ -563,12 +626,12 @@ def run_goal_watchdog(
         fu_cnt = int(case.get("followup_count") or 0)
 
         if not puid:
-            continue
+            return
 
         # HARD Governance Gate: never touch @mooniex rebate support cases while MOONIEX_HOLD_REBATE_CASES=1
         if hold_mooniex_rebate_cases and c_slug == "mooniex" and c_type == "rebate_support":
             stats["skipped_mooniex_rebate_hold"] += 1
-            continue
+            return
 
         # --- LANE A1: Silent Read-Only Trade Volume Check (0 LLM tokens) ---
         if act_type == "silent_api_trade_check":
@@ -587,7 +650,7 @@ def run_goal_watchdog(
                         "crm_patch": {"case_type": c_type, "stage": str(case["stage"])},
                     }
                 )
-                continue
+                return
 
             sig = broker_signal_fn(broker=broker, account_id=mt5_id)
             if sig.get("ok") and sig.get("has_traded"):
@@ -618,7 +681,7 @@ def run_goal_watchdog(
                 )
                 stats["first_trade_detected"] += 1
                 stats["items"].append({"case_id": case["case_id"], "event": "first_trade_detected", "mt5": mt5_id})
-                continue
+                return
 
             ver_dt = _parse_iso_utc(str(case.get("verified_at") or case.get("updated_at") or "")) or ref_dt
             elapsed_h = (ref_dt - ver_dt).total_seconds() / 3600.0
@@ -685,7 +748,7 @@ def run_goal_watchdog(
                     }
                 )
                 stats["silent_rescheduled"] += 1
-            continue
+            return
 
         # --- LANE A2: Silent Read-Only Commission + Client Rebate Check (`TRUE DONE` vs Anomaly Alert) ---
         if act_type == "silent_api_rebate_check":
@@ -707,7 +770,7 @@ def run_goal_watchdog(
                     }
                 )
                 stats["silent_rescheduled"] += 1
-                continue
+                return
 
             if sig.get("partner_commission_active") and sig.get("client_rebate_active"):
                 congrats_txt = (
@@ -748,7 +811,7 @@ def run_goal_watchdog(
                 )
                 stats["rebate_cycle_completed"] += 1
                 stats["items"].append({"case_id": case["case_id"], "event": "rebate_cycle_complete", "mt5": mt5_id})
-                continue
+                return
 
             # Traded, but client_rebate_active == False -> Proactive Anomaly Catch! Alert COO immediately!
             plan_note = str(sig.get("rebate_plan") or "unknown")
@@ -787,7 +850,7 @@ def run_goal_watchdog(
                 notify_coo_fn(alert_msg)
             stats["traded_but_no_rebate_alerts"] += 1
             stats["items"].append({"case_id": case["case_id"], "event": "traded_but_no_rebate_alert", "mt5": mt5_id})
-            continue
+            return
 
         # --- LANE B: Problem-Aware & Exness +72h Proactive Care Check-In ---
         if act_type in ("exness_72h_checkin", "dm_followup"):
@@ -810,7 +873,7 @@ def run_goal_watchdog(
                     }
                 )
                 stats["silent_rescheduled"] += 1
-                continue
+                return
 
             if fu_cnt >= 2 and act_type == "dm_followup":
                 crm_store.upsert_turn(
@@ -833,7 +896,7 @@ def run_goal_watchdog(
                         },
                     }
                 )
-                continue
+                return
 
             next_round = fu_cnt + 1
             care_msg = build_problem_aware_message(
@@ -905,6 +968,28 @@ def run_goal_watchdog(
                     }
                 )
                 stats["silent_rescheduled"] += 1
+            elif str(deliv.get("code") or "") == "send_unconfirmed":
+                crm_store.upsert_turn(
+                    {
+                        "ts": ref_iso,
+                        "platform": plat,
+                        "channel_slug": c_slug,
+                        "platform_user_id": puid,
+                        "display_name": dname,
+                        "actor": "system",
+                        "action": "followup_send_unconfirmed",
+                        "followup_count": next_round,
+                        "waiting_for": "none",
+                        "next_action_type": "none",
+                        "crm_patch": {"case_type": c_type, "stage": str(case["stage"]), "blocker_code": blocker},
+                    }
+                )
+                stats["send_unconfirmed"] += 1
+                if notify_coo_fn is not None:
+                    notify_coo_fn(
+                        f"[LuNar Goal Watchdog] follow-up may or may not have been delivered "
+                        f"(case {case['case_id']}). Please check the thread; it will not be resent."
+                    )
             elif str(deliv.get("code") or deliv.get("error") or "") in ("tiktok_48h_window_closed", "composer_missing"):
                 # TikTok 48h window closed and no linked LINE OA identity -> stop DM timer cleanly
                 crm_store.upsert_turn(
@@ -921,6 +1006,43 @@ def run_goal_watchdog(
                         "crm_patch": {"case_type": c_type, "stage": str(case["stage"]), "blocker_code": blocker},
                     }
                 )
+            else:
+                _defer(case, 1 if str(deliv.get("code") or "") in ("lock_busy", "browser_unavailable") else 6)
+                stats["delivery_failed"] += 1
+
+    def _defer(case: Mapping[str, Any], hours: int) -> None:
+        """Move a case back in the queue so it cannot keep its slot ahead of the others."""
+        crm_store.upsert_turn(
+            {
+                "ts": ref_iso,
+                "platform": str(case.get("platform") or ""),
+                "channel_slug": str(case.get("channel_slug") or ""),
+                "platform_user_id": str(case.get("platform_user_id") or ""),
+                "actor": "system",
+                "action": "watchdog_defer",
+                "waiting_for": str(case.get("waiting_for") or "none"),
+                "next_action_type": str(case.get("next_action_type") or "none"),
+                "next_action_at": _add_hours_iso(ref_iso, hours),
+                "crm_patch": {
+                    "case_type": str(case.get("case_type") or "onboarding"),
+                    "stage": str(case.get("stage")),
+                    "blocker_code": str(case.get("blocker_code") or "none"),
+                },
+            }
+        )
+
+    for case in due_cases:
+        try:
+            _handle_case(case)
+        except Exception as exc:  # noqa: BLE001 -- one bad case must not stop the sweep
+            stats["errors"] += 1
+            _log_failure(f"case {case.get('case_id')}", exc)
+            try:
+                _defer(case, 24)
+            except Exception as defer_exc:  # noqa: BLE001
+                _log_failure(f"defer of case {case.get('case_id')}", defer_exc)
+    if due_cases and stats["errors"] == len(due_cases):
+        stats["ok"] = False
 
     return stats
 

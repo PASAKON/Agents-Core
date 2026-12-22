@@ -75,6 +75,7 @@ DEFAULT_STATE_DIR = ROOT / "state/bl-comment-reply"
 DEFAULT_CDP = "http://127.0.0.1:9282"
 DEFAULT_LOCK_KEY = "home:contabo:9282"
 STUDIO_COMMENT_URL = "https://www.tiktok.com/tiktokstudio/comment"
+PARKED_TAB_URL = "about:blank#bl-comments"   # where a finished run leaves its tab; the next run finds it by this
 MODEL = "deepseek/deepseek-v4.1-flash-1017"
 GEMINI_MODEL = "gemini-3-flash-preview"
 GEMINI_URL_TMPL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -3300,13 +3301,13 @@ class StudioDriver:
 
     @staticmethod
     def _pick_page(ctx: Any) -> Any:
-        """The tab the driver drives: the Studio comment page when the browser has it open, else any tiktok.com
-        tab, else the first tab, else a new one. NEVER blind `ctx.pages[0]`: a stray tab (another session's, or
+        """The tab the driver drives: the Studio comment page when the browser has it open, else the tab the
+        last run parked, else any tiktok.com tab, else the first tab, else a new one. NEVER blind `ctx.pages[0]`: a stray tab (another session's, or
         one a probe left behind) would be driven instead, and every reply would then fail on a page with no
         comment list. Measured 2026-12-16: two stray profile tabs put the Studio page at index 1, and closing
         the first of them moved the Studio page to index 0."""
         pages = list(getattr(ctx, "pages", None) or [])
-        for want in (STUDIO_COMMENT_URL, "tiktok.com"):
+        for want in (STUDIO_COMMENT_URL, PARKED_TAB_URL, "tiktok.com"):
             for p in pages:
                 try:
                     if want in (p.url or ""):
@@ -3361,10 +3362,12 @@ class StudioDriver:
         self._page_error_n = 0                # how many there have been in all (the list above is trimmed)
 
     def _leave_video_page(self) -> None:
-        """A video page keeps playing (and burning a CPU core) for as long as the tab stays on it."""
+        """Park the tab. A video page keeps playing, and the Studio comment page keeps rendering: left open
+        between two runs it held 98% of a core on Contabo (measured 23 Dec)."""
         try:
-            if "/video/" in (self.page.url or ""):
-                self.page.goto("about:blank", timeout=10_000)
+            url = self.page.url or ""
+            if "/video/" in url or STUDIO_COMMENT_URL in url:
+                self.page.goto(PARKED_TAB_URL, timeout=10_000)
         except Exception:
             pass
 
