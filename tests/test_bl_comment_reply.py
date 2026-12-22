@@ -2034,6 +2034,10 @@ class TestTheDriverPicksTheRightTab:
             == "https://www.tiktok.com/@x"
         assert m.StudioDriver._pick_page(self.Ctx(["about:blank", "chrome://newtab"])).url == "about:blank"
 
+    def test_the_parked_tab_is_found_again_before_another_jobs_tiktok_tab(self):
+        urls = ["https://www.tiktok.com/messages", m.PARKED_TAB_URL]
+        assert m.StudioDriver._pick_page(self.Ctx(urls)).url == m.PARKED_TAB_URL
+
     def test_an_empty_browser_gets_a_new_page_not_a_crash(self):
         ctx = self.Ctx([])
         assert ctx.opened == 0 and m.StudioDriver._pick_page(ctx).url == m.STUDIO_COMMENT_URL and ctx.opened == 1

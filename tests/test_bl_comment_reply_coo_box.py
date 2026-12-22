@@ -52,10 +52,11 @@ def test_the_dm_recipient_follows_the_same_variable():
 
 
 @pytest.mark.parametrize("url,visited", [
-    ("https://www.tiktok.com/@synthetic/video/123", ["about:blank"]),
-    ("https://www.tiktok.com/tiktokstudio/comment", []),
+    ("https://www.tiktok.com/@synthetic/video/123", ["about:blank#bl-comments"]),
+    ("https://www.tiktok.com/tiktokstudio/comment", ["about:blank#bl-comments"]),
+    ("https://www.tiktok.com/messages", []),          # another job's tab is left alone
 ])
-def test_closing_the_driver_leaves_no_video_playing(url, visited):
+def test_closing_the_driver_parks_a_busy_tab(url, visited):
     drv = m.StudioDriver.__new__(m.StudioDriver)
     drv.page, drv._listening, drv._pw = FakePage(url), False, None
     drv.close()
