@@ -6,13 +6,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import TimeoutError as PageTimeout
 
 from tools import bl_comment_reply as m
 from tools.desktop_ops.ledger import STATUS_RETRY_OK, STATUS_SENDING, STATUS_SENT, STATUS_UNSURE, Ledger
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "bl_comment_reply"
 ACC = m.ACCOUNT
+# CI has no playwright: the code knows its errors by the class's module name only.
+PageTimeout = type("TimeoutError", (Exception,), {"__module__": "playwright._impl._errors"})
 TEXT = "ยินดีครับ ทัก inbox มาได้เลยนะครับ"
 
 
