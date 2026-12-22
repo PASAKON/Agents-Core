@@ -56,6 +56,7 @@ fi
 cxo_ph_gate
 
 LOCKS="$ROOT/state/locks"
+caller_umask="$(umask)"
 umask 077
 MCP_CONFIG="$LOCKS/$ROLE-$CXO_SESSION_ID.mcp.json"
 SETTINGS="$LOCKS/$ROLE-$CXO_SESSION_ID.settings.json"
@@ -96,8 +97,8 @@ fi
 
 STRICT_ARGS=()
 if [ "${CXO_STRICT_MCP:-1}" = "1" ]; then STRICT_ARGS=(--strict-mcp-config); fi
+umask "$caller_umask"
 # shellcheck disable=SC2086  # ALLOWED is a space-separated list, as in cxo-claude.sh
-umask 022
 exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$REAL" "$@" \
   --mcp-config "$MCP_CONFIG" ${STRICT_ARGS[@]+"${STRICT_ARGS[@]}"} \
   --settings "$SETTINGS" ${CHROME_ARGS[@]+"${CHROME_ARGS[@]}"} \

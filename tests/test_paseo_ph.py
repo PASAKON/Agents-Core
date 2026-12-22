@@ -142,15 +142,15 @@ def spawn():
 def test_spawn_stores_the_agent_with_the_claim(gates, locks, tmp_path):
     gates.answers["run"] = (0, json.dumps({"agentId": AID}), "")
     out = spawn()
-    run = gates.calls[0]
+    run = next(c for c in gates.calls if c[0] == "run")
     assert run[run.index("--model") + 1] == "m" and run[run.index("--thinking") + 1] == "medium"
     sid = out["session_id"]
     assert out["paseo_agent"] == AID and out["runner"] == "paseo" and "command" not in out
     assert (locks / f"{PH}-{sid}.paseo").read_text() == AID
     brief = (tmp_path / "briefs" / f"{PH}-{sid}.md").read_text()
     assert brief.startswith("tier: normal\ndo it") and f"state/handoff/{PH}-{sid}.md" in brief
-    assert f"ORG_PASEO_PH={sid}" in gates.calls[0]
-    assert not any("ORG_DB_URL" in a for a in gates.calls[0])
+    assert f"ORG_PASEO_PH={sid}" in next(c for c in gates.calls if c[0] == "run")
+    assert not any("ORG_DB_URL" in a for a in next(c for c in gates.calls if c[0] == "run"))
 
 
 def test_failed_run_releases_the_claim(gates, locks):
@@ -321,16 +321,90 @@ def test_agy_switched_on_needs_the_guards_and_adds_them(tmp_path):
     assert run("acp", "--dangerously-skip-permissions").returncode == 2
 
 
-@pytest.mark.parametrize("server,args,rc", [
-    (False, ["new-session", "-d"], 1), (False, ["-L", "x", "new", "-s", "a"], 1),
-    (True, ["new-session", "-d"], 0), (False, ["has-session", "-t", "a"], 0)])
-def test_tmux_guard_never_starts_a_server(tmp_path, server, args, rc):
-    real = tmp_path / "real"
-    real.write_text(f'#!/bin/sh\ncase "$*" in *list-sessions*) exit {0 if server else 1};; esac\nexit 0\n')
+GUARD = ROOT / "scripts" / "paseo" / "bin" / "tmux"
+NO_SERVER = "no server running on /x"
+
+
+def guard(tmp_path, args, server=False, real=None, path=None):
+    """Run the guard against a fake tmux that logs what reaches it."""
+    if real is None:
+        real = tmp_path / "real"
+        answer = "exit 0" if server else f'echo "{NO_SERVER}" >&2; exit 1'
+        real.write_text(f'#!/bin/sh\necho "$*" >> {tmp_path}/ran\n'
+                        f'case "$*" in *list-sessions*) {answer};; esac\nexit 0\n')
+        real.chmod(0o755)
+    r = subprocess.run([str(GUARD), *args], capture_output=True, text=True,
+                       env={"PATH": path or os.environ["PATH"], "ORG_REAL_TMUX": str(real)}, timeout=5)
+    log = tmp_path / "ran"
+    return r, log.read_text().splitlines() if log.exists() else []
+
+
+@pytest.mark.parametrize("args,starts", [
+    ([], True), (["-2"], True), (["-L", "x"], True), (["new-s", "-d"], True), (["start-s"], True),
+    (["-L", "x", "new", "-s", "a"], True), (["has-session", "-t", "a"], False), (["ls", ";", "new"], False),
+    (["capture-pane", "-t", "new"], False), (["list-keys"], False)])
+def test_tmux_guard_without_a_server_runs_nothing(tmp_path, args, starts):
+    r, ran = guard(tmp_path, args)
+    assert r.returncode == 1 and r.stderr.startswith(NO_SERVER + "\n")
+    assert all(line.endswith("list-sessions") for line in ran) and len(ran) == 1
+    assert ("must not be started" in r.stderr) is starts
+
+
+def test_tmux_guard_passes_everything_to_a_running_server(tmp_path):
+    r, ran = guard(tmp_path, ["new-session", "-d"], server=True)
+    assert r.returncode == 0 and ran[-1] == "new-session -d"
+
+
+def test_tmux_guard_asks_the_named_server_only(tmp_path):
+    """-S before the command names a socket; after it, it is a start line."""
+    _, ran = guard(tmp_path, ["-S", "/s", "capture-pane", "-S", "-100"], server=True)
+    assert ran == ["-S /s list-sessions", "-S /s capture-pane -S -100"]
+    (tmp_path / "ran").unlink()
+    _, ran = guard(tmp_path, ["capture-pane", "-S", "-100"], server=True)
+    assert ran[0] == "list-sessions"
+
+
+def test_tmux_guard_answers_version_without_a_server(tmp_path):
+    r, ran = guard(tmp_path, ["-V"])
+    assert r.returncode == 0 and ran == ["-V"]
+
+
+@pytest.mark.parametrize("real", ["no-such-tmux", "tmux", str(GUARD)])
+def test_tmux_guard_without_a_real_tmux_exits_127(tmp_path, real):
+    """`tmux` with the guard first in PATH resolves to the guard: it used to exec itself for ever."""
+    link = tmp_path / "bin"
+    link.mkdir()
+    (link / "tmux").symlink_to(GUARD)
+    r, _ = guard(tmp_path, ["ls"], real=real, path=f"{link}:/usr/bin:/bin" if real == "tmux" else "/usr/bin:/bin")
+    assert r.returncode == 127 and r.stderr.count("\n") == 1
+
+
+def test_ph_env_skips_guards_when_it_looks_for_tmux(tmp_path):
+    real = tmp_path / "tmux"
+    real.write_text("#!/bin/sh\n")
     real.chmod(0o755)
-    r = subprocess.run([str(ROOT / "scripts" / "paseo" / "bin" / "tmux"), *args], capture_output=True,
-                       text=True, env={"PATH": os.environ["PATH"], "ORG_REAL_TMUX": str(real)}, timeout=30)
-    assert r.returncode == rc
+    env = {"PATH": f"{GUARD.parent}:{tmp_path}:/usr/bin:/bin"}
+    r = subprocess.run(["bash", "-c", f'ROOT={ROOT}; . "$ROOT/scripts/paseo/ph-env.sh"; echo "$ORG_REAL_TMUX"'],
+                       capture_output=True, text=True, env=env, timeout=5)
+    assert r.stdout.strip() == str(real)
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="no tmux here")
+@pytest.mark.parametrize("args", [["has-session", "-t", "a"], ["list-panes", "-a"], ["ls"],
+                                  ["capture-pane", "-p", "-t", "a"], ["kill-session", "-t", "a"]])
+def test_tmux_guard_sounds_like_tmux_when_no_server_runs(tmp_path, args):
+    real, socket = shutil.which("tmux"), ["-S", str(tmp_path / "s")]
+    want = subprocess.run([real, *socket, *args], capture_output=True, text=True, timeout=5)
+    got, _ = guard(tmp_path, [*socket, *args], real=real)
+    assert (got.returncode, got.stderr) == (want.returncode, want.stderr)
+
+
+def test_an_effort_paseo_does_not_offer_is_left_out(fake, locks):
+    fake.answers["models"] = (0, json.dumps([{"id": "claude-opus-5-5", "thinkingOptionIds": ["low", "medium"]}]), "")
+    fake.answers["run"] = (0, json.dumps({"agentId": AID}), "")
+    assert paseo_ph.thinking("claude-opus-5-5[1m]", "medium") == "medium"
+    assert paseo_ph.thinking("claude-opus-5-5[1m]", "max") is None
+    assert paseo_ph.thinking("unlisted", "bogus") is None and paseo_ph.thinking("unlisted", "max") == "max"
 
 
 def test_claim_that_cannot_be_read_counts_as_alive(fake, locks):

@@ -1,24 +1,29 @@
 #!/usr/bin/env bash
 # First in PATH for a Project Head under Paseo. A tmux server started from inside
-# the Paseo service would live in it and die with it, so a command that would
-# start one is refused. With a server already running it passes through.
+# the Paseo service would live in it and die with it. With a server running every
+# command passes through. With none, only -V does: anything else (no command, a
+# shortened name, `ls ; new`) gets what tmux itself says about the missing server.
 real="${ORG_REAL_TMUX:?}"
+if ! path="$(command -v "$real" 2>/dev/null)" || [ "$path" -ef "$0" ]; then
+  echo "tmux: no real tmux found behind the Paseo guard" >&2
+  exit 127
+fi
 socket=()
-args=("$@")
-for ((i = 0; i + 1 < ${#args[@]}; i++)); do
-  case "${args[i]}" in
-    -L | -S) socket=("${args[i]}" "${args[i + 1]}") ;;
+# tmux's own options come before the command; -S after it means something else.
+while getopts ':2c:CDf:lL:NS:T:uUvV' opt; do
+  case "$opt" in
+    L | S) socket=("-$opt" "$OPTARG") ;;
+    V) exec "$path" -V ;;
+    *) ;;
   esac
 done
-for a in "$@"; do
-  case "$a" in
-    new-session | new | start-server | start)
-      if ! "$real" ${socket[@]+"${socket[@]}"} list-sessions >/dev/null 2>&1; then
-        echo "tmux: no server is running, and one must not be started from the Paseo service; ask your C-level" >&2
-        exit 1
-      fi
-      break
-      ;;
-  esac
-done
-exec "$real" "$@"
+command_at=$((OPTIND - 1))
+if said="$("$path" ${socket[@]+"${socket[@]}"} list-sessions 2>&1 >/dev/null)"; then
+  exec "$path" "$@"
+fi
+printf '%s\n' "$said" >&2
+shift "$command_at"
+case "${1:-new}" in
+  new* | start*) echo "tmux: a server must not be started from the Paseo service; ask your C-level" >&2 ;;
+esac
+exit 1

@@ -216,6 +216,31 @@ def brief_note(sid: str) -> str:
             "the task ledger before you act.\n")
 
 
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def thinking(model: str | None, effort: str | None) -> str | None:
+    """`effort` if Paseo takes it for `model`, else None (claude then uses the
+    model's default). `paseo run` accepts an unknown id and the chat only fails
+    afterwards, so it is checked here, before any claim."""
+    if not effort:
+        return None
+    known = EFFORTS
+    r = _run("provider", "models", "claude", "--thinking")
+    listed = _json(r.stdout) if r is not None and r.returncode == 0 else None
+    base = (model or "").removesuffix("[1m]")  # Paseo lists no [1m] id for newer models
+    for m in listed if isinstance(listed, list) else []:
+        if isinstance(m, dict) and m.get("id") in (model, base) and m.get("thinkingOptionIds"):
+            known = m["thinkingOptionIds"]
+            if m.get("id") == model:
+                break
+    if effort in known:
+        return effort
+    print(f"[paseo_ph] effort {effort!r} is not offered for {model}; starting with the model's default",
+          file=sys.stderr)
+    return None
+
+
 def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
            effort: str | None = None, locks_dir: Path | None = None) -> str:
     """Start the agent and record it in the claim file. Returns the agent id."""

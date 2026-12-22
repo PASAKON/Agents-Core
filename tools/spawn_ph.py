@@ -693,6 +693,7 @@ def _spawn_paseo(project: str, brief: str, tier: str | None, schedule: dict) -> 
         try:
             (ROOT / "state" / "handoff").mkdir(parents=True, exist_ok=True)
             model, effort = _ph_engine()
+            effort = paseo_ph.thinking(model, effort)
             agent = paseo_ph.launch(sid, env=env, model=model, effort=effort,
                                     title=f"{roles.ph_display(lane)} #{sid} {plan['project']}",
                                     prompt=first_prompt(sid, lane, plan["project"], owner),
