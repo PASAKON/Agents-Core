@@ -15,7 +15,11 @@ Login files, settings, hooks and permission files are never opened for writing.
   apply  refresh the clone and point the apps at it (safe to run again)
          Refuses (exit 2) when it would move AGY, Claude or Codex off the org checkout
          while that checkout holds skill files that were never on origin/main (any
-         commit counts). It fetches the source repo first. --accept-loss overrides.
+         commit counts). It fetches the source repo first. plan lists those files with
+         their sha256. apply goes on only when each one is accepted by itself:
+             --accept <path>=<sha256> --reason "<why it may be lost>"
+         The path is relative to the checkout, and the hash must match the file now.
+         Accepting changes nothing in the checkout; it is recorded in state.json.
   undo   put the saved originals back
 
 Env: MOONIE_KIT_DIR (default ~/.local/share/moonie-kit), MOONIE_KIT_URL (clone source),
@@ -37,9 +41,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 
 SKILL_ROOTS = (".claude/skills", ".agents/skills")
 IGNORED = {".DS_Store", "__pycache__", ".venv", "node_modules"}  # local state, not skill content
@@ -67,7 +73,7 @@ class Kit:
         self.state_file = self.dir / "state.json"
         self.source = Path(os.environ.get("MOONIE_KIT_SOURCE") or Path(__file__).resolve().parents[2])
         self.agy_config = self.home / ".gemini/config/skills.json"
-        self.accept_loss = False
+        self.accepts: list = []  # (path, sha256, reason) from the command line
 
     # ---- what origin/main holds -------------------------------------------------
     def expected(self, repo: Path) -> dict:
@@ -313,6 +319,47 @@ def blob_sha(path: Path) -> str:
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
+def file_sha256(path: Path) -> str | None:
+    """sha256 of a file's bytes (a symlink: of its target text); None for anything else."""
+    if path.is_symlink():
+        return hashlib.sha256(os.readlink(path).encode()).hexdigest()
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def parse_accepts(args: list) -> tuple[list, list]:
+    """Take each `--accept path=sha256 --reason text` out of args: (accepts, other args)."""
+    accepts, rest, i = [], [], 0
+    while i < len(args):
+        if args[i] != "--accept":
+            if args[i] == "--reason":
+                raise KitError("--reason goes directly after its --accept")
+            rest.append(args[i])
+            i += 1
+            continue
+        path, _, sha = (args[i + 1] if i + 1 < len(args) else "").rpartition("=")
+        if not path or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise KitError("--accept needs <path>=<sha256>, one file each (plan prints them)")
+        if args[i + 2:i + 3] != ["--reason"] or not "".join(args[i + 3:i + 4]).strip() \
+                or args[i + 3].startswith("--"):
+            raise KitError(f"--accept {path}: needs --reason <text> directly after it")
+        if any(path == seen for seen, _, _ in accepts):
+            raise KitError(f"--accept {path}: given twice")
+        accepts.append((path, sha, args[i + 3].strip()))
+        i += 4
+    return accepts, rest
+
+
+def check_accepts(accepts: list, lost: dict, checkout: Path) -> set:
+    """The accepted paths. Raises before anything is touched if one of them does not hold."""
+    refused = {rel for files in lost.values() for rel in files}
+    for path, sha, _ in accepts:
+        if path not in refused:
+            raise KitError(f"--accept {path}: not a file that apply refuses on; nothing changed")
+        if file_sha256(checkout / path) != sha:
+            raise KitError(f"--accept {path}: the file changed since it was reviewed; nothing changed")
+    return {path for path, _, _ in accepts}
+
+
 def load_curator():
     """scripts/skill-curator.py by path: the one definition of a redirect stub."""
     path = Path(__file__).resolve().parents[1] / "skill-curator.py"
@@ -323,12 +370,13 @@ def load_curator():
     return module
 
 
-def print_local_only(lost: dict, checkout: Path, verbose: bool, file=None) -> None:
+def print_local_only(lost: dict, checkout: Path, file=None) -> None:
     print(f"skill content in {checkout} that is not on origin/main: {len(lost)} skill(s)", file=file)
     for name, files in sorted(lost.items()):
         print(f"  {name}: {len(files)} file(s)", file=file)
-        for rel in files if verbose else []:
-            print(f"    {rel}", file=file)
+        for rel in files:
+            sha = file_sha256(checkout / rel)
+            print(f"    {shlex.quote(f'{rel}={sha}')}" if sha else f"    {rel} (not a file)", file=file)
 
 
 def agy_budget(root: Path) -> dict:
@@ -353,6 +401,8 @@ def cmd_check(kit: Kit, verbose: bool) -> int:
     else:
         print(f"kit clone {kit.clone}: not created yet")
         drift = True
+    accepted = kit.state().get("accepted", {})
+    print(f"files accepted with --accept: {len(accepted)}" + (f" (see {kit.state_file})" if accepted else ""))
     print(f"org checkout: {checkout}")
     stubs = kit.stubs(kit.source, skills)
     for label, app, names, find in kit.views(checkout, skills, stubs):
@@ -422,8 +472,9 @@ def cmd_plan(kit: Kit, verbose: bool) -> int:
         print("app folders: nothing to change")
     lost = kit.local_only(checkout, kit.source) if kit.reads_checkout(skills, stubs, checkout) else {}
     if lost:
-        print_local_only(lost, checkout, verbose)
-        print("apply will refuse (exit 2) until this content is on origin/main, or with --accept-loss")
+        print_local_only(lost, checkout)
+        print("apply will refuse (exit 2) until each file is on origin/main, or accepted by itself with "
+              '--accept <path>=<sha256> --reason "<why>"')
     return 0
 
 
@@ -433,17 +484,26 @@ def cmd_apply(kit: Kit, verbose: bool) -> int:
     # source repo's origin/main, so content merged a minute ago is not reported as lost.
     lost = {}
     before = kit.expected(kit.source)
-    if not kit.accept_loss and kit.reads_checkout(before, kit.stubs(kit.source, before), checkout):
+    if kit.reads_checkout(before, kit.stubs(kit.source, before), checkout):
         git(kit.source, "fetch", "-q", "origin", "main")
         lost = kit.local_only(checkout, kit.source)
-    if lost:
-        print_local_only(lost, checkout, verbose, file=sys.stderr)
+    accepted = check_accepts(kit.accepts, lost, checkout)
+    remaining = {name: left for name, files in lost.items()
+                 if (left := [rel for rel in files if rel not in accepted])}
+    if remaining:
+        print_local_only(remaining, checkout, file=sys.stderr)
         print("unify-skills: refused, nothing changed. Apps read this checkout today and would lose that "
-              "content. Get it onto origin/main, or run apply --accept-loss.", file=sys.stderr)
+              'content. Get it onto origin/main, or add --accept <path>=<sha256> --reason "<why>" for '
+              "each file.", file=sys.stderr)
         return 2
     kit.refresh_clone()
     skills, state = kit.expected(kit.clone), kit.state()
     changed = 0
+    if kit.accepts:
+        now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        state.setdefault("accepted", {}).update(
+            {path: {"sha256": sha, "reason": reason, "time": now} for path, sha, reason in kit.accepts})
+        kit.save(state)  # the reason is on disk before any app is moved
     for dest, want in kit.link_ops(skills, kit.stubs(kit.clone, skills), checkout):
         record = state["links"].get(dest)
         backup = None
@@ -518,15 +578,19 @@ def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     verbose = "-v" in args or "--verbose" in args
     args = [a for a in args if a not in ("-v", "--verbose")]
-    accept_loss = "--accept-loss" in args
-    args = [a for a in args if a != "--accept-loss"]
+    try:
+        accepts, args = parse_accepts(args)
+    except KitError as exc:
+        print(f"unify-skills: {exc}", file=sys.stderr)
+        return 2
     commands = {"check": cmd_check, "plan": cmd_plan, "apply": cmd_apply, "undo": cmd_undo}
-    if len(args) != 1 or args[0] not in commands or (accept_loss and args[0] != "apply"):
-        print("usage: unify-skills.sh check|plan|apply [--accept-loss]|undo [-v]", file=sys.stderr)
+    if len(args) != 1 or args[0] not in commands or (accepts and args[0] != "apply"):
+        print('usage: unify-skills.sh check|plan|apply [--accept <path>=<sha256> --reason "<why>"]...|undo [-v]',
+              file=sys.stderr)
         return 2
     try:
         kit = Kit()
-        kit.accept_loss = accept_loss
+        kit.accepts = accepts
         return commands[args[0]](kit, verbose)
     except (KitError, OSError, subprocess.TimeoutExpired) as exc:
         print(f"unify-skills: {exc}", file=sys.stderr)
