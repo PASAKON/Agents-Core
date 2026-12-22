@@ -4,7 +4,7 @@ name: MYPASAKON episode
 skill: CMO_Workflow_MYPASAKON
 owner: CMO
 goal: Turn either the CEO's recorded voice (mandatory for client work) or approved ElevenLabs eleven_v4_turbo cloned voice (general/scheduled organic work per CEO call) into a warm brown and gold MYPASAKON episode with two /run checkpoints and minimal Lipsync spend.
-output: A 1080x1920 30fps MYPASAKON episode queued to TikTok @mypasakon via MoonieX Poster and archived on Drive.
+output: A 1080x1920 30fps MYPASAKON episode delivered as a TikTok Draft to @mypasakon and archived on Drive.
 host: mac
 trigger:
   kind: manual
@@ -92,7 +92,7 @@ nodes:
 
   - id: lipsync
     name: Avatar lipsync
-    does: Reuses verified footage or prepares an exact Fal.ai Command Card for selected ranges.
+    does: Locks one presenter preset in _MANIFEST.json via mypasakon-wardrobe, then reuses verified footage or prepares an exact Fal.ai Command Card for selected ranges.
     phase: gen
     kind: api
     after: [chunks_15s]
@@ -105,7 +105,7 @@ nodes:
 
   - id: omni12_restyle
     name: Reuse or restyle the reference
-    does: Uses the approved Warm A reference unless the brief requires a different studio.
+    does: Keeps the same presenter master throughout the clip, including any restyled version.
     phase: gen
     kind: agent
     after: [lipsync]
@@ -125,7 +125,7 @@ nodes:
     skill: CMO_Standard_MYPASAKON_BrownGold
     stage: agent
     output: Source-range ledger and clean picture cues
-    verify: {check: "Each window has a specific visual purpose and no repeated source ranges"}
+    verify: {check: "Each footage asset occurs once per episode. Check source IDs, hashes and visual duplicates across all ranges, including the hook."}
     gate: Mobile recordings retain their proportions and use blurred reflected margins as needed.
     blockers: [input, quota]
 
@@ -140,21 +140,36 @@ nodes:
     stage: agent
     output: Finals/MYPASAKON_<EP>_Viral_1080p.mp4
     verify: {check: "Rendered 1080x1920@30fps MP4 frame count matches trimmed master audio with 0 gaps"}
-    gate: Picture and SFX follow the voice, and framing follows the current MYPASAKON Cut skill.
+    gate: Check one presenter preset across hook, ring, inserts and CTA, then verify action demos, the layered Sarabun cover without a presenter, and the final BL mix.
     blockers: [bug, verify_fail, quota]
     measured:
       - {date: "2026-11-25", cost_usd: 0, minutes: 12.0, source: Q-20261125-1018-c6f1}
+
+  - id: sound_review
+    name: Check BL effects and Google Flow music
+    does: Listen to the exported mix against the action cue sheet and approved narration.
+    phase: edit
+    kind: agent
+    after: [compose_cut]
+    role: video_editor
+    stage: agent
+    skill: CMO_Standard_EditorSFX
+    output: Music IDs, SFX count, sample timestamps and playback result tied to the final file
+    verify: {check: "Voice is clear, music audible in gaps and SFX peaks match actions on the exported MP4"}
+    gate: Rebuild missing or masked layers before Gate 2.
+    on_fail: {retry_from: compose_cut, max: 3}
+    blockers: [verify_fail]
 
   - id: qc_check
     name: Cut and visual QC
     does: Verifies 1080x1920@30fps, audio/video frame lock, -14 LUFS loudness, and writes the spread QC sheet.
     phase: edit
     kind: code
-    after: [compose_cut]
+    after: [sound_review]
     tool: tools/mypasakon_audio_trim.py
     output: qc_8frame_sheet.jpg + verify-cut JSON
     verify: {cmd: "python tools/mypasakon_audio_trim.py verify-cut --video <final.mp4> --audio <trimmed.mp3> --sheet <qc.jpg>"}
-    gate: verify-cut exits 0 and visual inspection of QC sheet shows zero overlap or clipping.
+    gate: verify-cut exits 0 and visual inspection of QC sheet shows zero overlap or clipping. Check every presenter appearance against the single manifest preset before Gate 2.
     on_fail: {retry_from: compose_cut, max: 3}
     blockers: [verify_fail]
 
@@ -170,16 +185,16 @@ nodes:
     on_fail: {retry_from: compose_cut, max: 3}
 
   - id: publish
-    name: Queue and Drive archive
-    does: Uploads Final MP4 to Drive Finals/ (md5 verified) and queues immediate TikTok Draft (@mypasakon, 4 hashtags) + scheduled YT/FB via MoonieX Poster.
+    name: TikTok Draft and Drive archive
+    does: Send approved video via tools/tiktok_post.py post --account mypasakon --file <master> --draft only. Archive on Drive. YouTube and Facebook are disabled.
     phase: ship
     kind: agent
     after: [gate2_video]
     role: cmo
     skill: CMO_Rules_TikTok_Hashtags
     stage: agent
-    output: Drive Finals/ MP4 + immediate TikTok Draft & 4-hashtag Telegram/Gmail card
-    verify: {check: "Drive Finals/ + Edit Kit/ upload md5 matches local files and 4-hashtag TikTok Draft queue succeeded"}
-    gate: Final MP4 archived on Drive and queued for @mypasakon publish.
+    output: TikTok publish ID, Drive archive and Telegram cover with copy-ready caption and four tags
+    verify: {check: "Drive MD5 matches, SEND_TO_USER_INBOX and publish ID recorded, Telegram receipt saved"}
+    gate: Check existing receipts before sending. Resume missing delivery steps only.
     release: true
     blockers: [login, upstream]

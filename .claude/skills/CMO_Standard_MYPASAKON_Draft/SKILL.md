@@ -15,6 +15,16 @@ improved_by:
 
 Use [the Docs template](references/google-docs-template.md), the full quantitative [Spoken PASAKON Voice DNA & 6-Band EQ Spec](references/spoken-pasakon-voice-dna.md), and the [16 Viral Clips Verbatim `scribe_v2` Corpus & Green-Highlighted Docs Ledger](references/verbatim-16-viral-corpus.md). Use `CMO_Workflow_MYPASAKON` for approvals and `CMO_Procedure_ClientScript_Handoff` for sponsored delivery and filing.
 
+## Beginner lessons (CEO Q-20261221-1311-84de)
+
+For beginner lessons, use the [CEO-approved Day 1 teaching and editing reference](../CMO_Procedure_MYPASAKON_Cut/references/day1-approved.md) before drafting and again at picture review.
+
+See the [AGY Editor handoff for Day 1 and Day 2](../CMO_Procedure_MYPASAKON_Cut/references/agy-editor-lessons.md) for the approved masters, source kits, chart checks, audio timing and UI examples.
+
+**DAY series only.** Follow the [five-part DAY lesson sequence](../CMO_Procedure_MYPASAKON_Cut/references/day-series.md). Hook → immediately say what this clip teaches and what the viewer can do by the end → demonstrate the whole task → one simple recap → finish with comment homework. Other formats retain their own structure.
+
+Write for a first-time viewer who has never opened the app. Start with one everyday question, explain each unfamiliar word in plain spoken Thai and walk through one concrete example. Give the viewer time to read the number. Keep the item and quantity fixed while changing one thing, then say what changed and why. For DAY episodes, close with one short recap and an easy question the viewer can answer in the comments. Check that a beginner can point to the right place and explain the answer without replaying. For example, BTC names the asset, USD names the currency and the number gives the price for one BTC. Use the price and time shown in the graph. Distinguish quoted prices from actual costs including fees.
+
 1. **Identify the brief.** Determine whether this is sponsored, an organic commentary, or a lesson. Capture the viewer's takeaway, any required product wording or CTA, source facts, and available footage. Leave any unconfirmed number or first-person claim marked for verification. Identify the source for a market claim or product capability before it goes into the review copy.
 
 2. **Write the way Golf actually speaks live to camera — NEVER stiff AI-printed dialogue (CEO ruling 2026-12-19).**
@@ -48,4 +58,4 @@ Use [the Docs template](references/google-docs-template.md), the full quantitati
 
 7. **Check the delivered draft.** Confirm the opening promises what the body teaches, `"นะครับ"` is used mid-phrase rather than glued to every line ending, `"เนี่ย / ก็คือ / เรา / คุณ"` match real spoken cadence, visual instructions line up with narration, required disclosures and CTA are verbatim if supplied, and tags follow `CMO_Rules_TikTok_Hashtags` (4 AI hashtags max on TikTok).
 
-Source examples: [16 Viral Verbatim Green-Highlighted Docs](references/verbatim-16-viral-corpus.md), plus sponsored client format references [Bitunix EP1](https://docs.google.com/document/d/1SA4BtnM83unDSx6UNMnJ86605-Y5KZk_LhlHSEDbCKQ/edit), [EP2](https://docs.google.com/document/d/1SBKp17ngGxV_UoJF7r2vZUbZ3zaEkdTEpA7jP-Jy45o/edit), [EP3](https://docs.google.com/document/d/1RgKvXtcj6o6u9gMNt4c9H8e73Nx08YlAZqrWsl-T0KM/edit), [EP3 v2](https://docs.google.com/document/d/1lGlf856bPpf6yyTaNqMhI8gY1uDP-K47UeSG-1H2bCE/edit), [EP4](https://docs.google.com/document/d/1NgteKy6A01iPNIVoH69XzDALUXG0tR1_Pedd-d_umWE/edit).
+Source examples: [16 Viral Verbatim Green-Highlighted Docs](references/verbatim-16-viral-corpus.md), plus sponsored client format references Bitunix EP1 (private Drive), EP2 (private Drive), EP3 (private Drive), EP3 v2 (private Drive), EP4 (private Drive).
