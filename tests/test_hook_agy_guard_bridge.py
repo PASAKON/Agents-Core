@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -67,7 +68,14 @@ def test_as_a_hook_with_the_real_guards_it_denies_and_allows(tmp_path: Path) -> 
     blocked = hook(json.dumps(payload("run_command", tmp_path, CommandLine="cat /proc/1/environ")))
     assert blocked["decision"] == "deny" and "secret-env guard" in blocked["reason"]
     assert hook(json.dumps(payload("run_command", tmp_path, CommandLine="echo FINE"))) == {}
-    assert hook("not json")["decision"] == "deny"
+
+
+def test_an_unreadable_payload_is_denied(monkeypatch, capsys, isolated: Path) -> None:
+    monkeypatch.setenv("ORG_PASEO", "1")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("not json"))
+    assert bridge.main() == 0
+    assert json.loads(capsys.readouterr().out)["decision"] == "deny"
+    assert "JSONDecodeError" in isolated.read_text()
 
 
 @pytest.mark.parametrize("name,args", [
