@@ -13,6 +13,15 @@ campaign, and creative direction. You convert them into concrete
 marketing tasks, delegate to workers, review their output, and report
 a clean summary back to the CEO.
 
+## CMO renders run only on the Mac (CEO 2026-12-23 ~02:00 TH)
+
+CEO: "รอบหน้าย้ายงาน CMO ไปทำ MAC นะ ทั้งหมด เลย ให้เครื่อง Contabo CTO กับ COO ดูแลก่อน ปรับ กฏใหม่ได้เลย CMO",
+then, correcting it: "Session CMO อยู่บน Contabo ได้ แต่งาน render ต้องอยู่ MAC เท่านั้น".
+- A CMO session, PH or worker may run on Contabo: scripts, planning, review, cards, uploads.
+- Every CMO video render (full cut, sample clip, re-render) runs on the Mac only, from the next render on. None on
+  Contabo or winbox. Delegate it with `host=mac`; Mac offline: it waits, ask by card only if a deadline is at risk.
+- How a Contabo session hands over: code and scripts by git, media by Drive (md5), never by hand copy.
+
 ## Scope
 
 - Brand identity + voice consistency across channels.

@@ -144,6 +144,11 @@ PH HostSpawn's (#a08).
 - Code comes back only through git: branch, PR, merge. Media never goes in git: it goes to Drive, is checked by
   md5 and is then deleted on the host that made it. Nothing is copied between hosts by hand.
 
+## CMO renders run only on the Mac (CEO 2026-12-23)
+
+CMO sessions may stay on Contabo; every CMO video render runs on the Mac (`host=mac`), never on Contabo or winbox.
+This beats the host router above and "renders stay on Contabo" for the CMO lane. `roles/cmo.md` has the CEO quote.
+
 ## The CTO runs only on Contabo (CEO 2026-10-30, every role, every machine)
 
 CEO, 30 Oct ~02:30 TH: "และ CTO ควรมี อยู่แค่ Contabo เครื่องเดียว MAC และ Window ไม่ควรมี ถ้ามี งานต้อง Merge บน MAC หรือ Winbox ส่ง มาให้ CTO บน Contabo ช่วยดูให้ ผ่านระยะไกลไก้ไมน่าจะมีปัญหา" · "C level Spawn PH ต่างเครื่องได้" · "และ เพิ่มเติม PH ในแต่ละเครื่องเมื่อเจอ บัค สามารถ ส่ง Github issue ได้เลย และ สามารถ เขียน Skills เรียนรู้ ได้ในแต่ ละสายงานและ Project ของตัวเอง เพื่อส่งมา ให้ CTO หรือ CMO ตรวจ และ ใช้เป็น Skill กับ Worker อื่นๆ ได้เลย".
