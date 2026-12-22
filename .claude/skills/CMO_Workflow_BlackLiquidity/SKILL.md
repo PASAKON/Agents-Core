@@ -6,6 +6,13 @@ owner: CMO
 created_by: agent
 author: {role: cto, date: "2026-10-02"}
 audience: [cmo, cto, video_editor, browser_operator, developer]
+improved_by:
+  - {role: project_head, date: "2026-11-29", what: "V8.2 3-Zone Non-Linear Modular Cut (9 Zone-2 modules + Titanium iPhone 16 Pro MT5) & MoonieX Poster 1-Card Auto-Queue publish pipe (CEO Q-20261128-1838-47ed, Q-20261128-1943-d2ca)"}
+  - {role: project_head, date: "2026-12-13", what: "Fal.ai Run Card spend gate, AGY EP66/EP65/EP64 reference priority, M11 #content hook, and editor-handoff.md"}
+  - {role: project_head, date: "2026-12-13", what: "Pointer to CMO_Procedure_BlackLiquidity_Cut §5a.3 Module M12 & tools/bl_evidence_v5.py (CEO EP69 V5 approval)"}
+  - {role: project_head, date: "2026-12-18", what: "Pinned Tutorial 01–03 as canonical Customer-Care App Tutorial Reference Set + added Lane B zero-lipsync 2-card App Tutorial workflow (CEO 2026-12-18 '3 คลิปนี้คุณภาพมากๆ ฉันชอบสุดๆ เป็นตัวอย่างให้กับคลิปต่อๆ ไปที่สอนการใช้งานได้ด้วยนะ')"}
+  - {role: cmo, date: "2026-12-18", what: "Step 16 & Step 17: Smart Queue 16:00 TH primary anchor, 4-button Final Video Review Card, 03:00 HEADER_DATE grace & $0 auto re-render (--stamped-date / --edit-kit-dir), and automatic YT/FB API publish + TikTok Draft delivery (CEO Q-20261217-2055-46fa, Q-20261217-2137-16e7)"}
+  - {role: cmo, date: "2026-12-19", what: "Step 4 & Lane B: Selective Smart Audio Overlap J-Cut (tools/mypasakon_voice_master.py pace --pace-mode smart-overlap --overlap-ms 135 on Viral Exposé; --pace-mode dead-air with 250-400ms UI-tap holds on Lane B Tutorials + 6 Protected Thinking/Countdown/Reveal/CTA Hold Zones, CEO Q-20261219-1234-5a11)"}
 ---
 
 # BLACK LIQUIDITY episode — end to end
@@ -17,6 +24,28 @@ credit. Order, tools, providers, costs, verify commands and stages live in `flow
 file says how to work each step and points to the skill that owns its rules. Written 2026-10-02 by the CTO
 from the EP57–EP60 runs (task-8ba088ce, task-47ab0231, task-8f940c57, task-c32c40e8) for the CMO, who owns it.
 
+## HARD — Censor every private detail in screen recordings (CEO 2026-12-05 14:41 TH, Q-20261205-0722-124d)
+CEO: "คลิปอัดจอ สิ่งต้องห้ามที่ห้ามเอามาในคลิปเลย จะเอามาใส่ได้ก็ต่อเมื่อเราต้องสอนเขาอะไรบางอย่าง เราจะ Censor ไว้เสมอ ... นั่นเป็นมาตรฐานในการทำ video ลงออนไลน์ ... อัปเดตเป็นกฎหลักเลย".
+- Default: a screen recording that shows private data does not go into a cut at all.
+- Only when the clip must teach a step may it be used, and then EVERY private item is blurred/blocked for its whole time on screen: passwords, 2FA/authenticator keys, QR codes and OTPs, usernames/emails/UIDs, names, ID-card numbers and photos, faces in selfie/KYC screens, phone numbers, addresses, balances tied to a person, transaction/wallet ids.
+- Check frame by frame before the review card; a missed frame is a leak once posted. The review card states "privacy censored: <what>".
+- Not needed for news or anything already public.
+- **Why HARD:** a post cannot be unposted; a 2FA key or ID card on TikTok is an account takeover or an identity theft risk (found 5 Dec in Bitunix Assets/Screen Record, task-94916618).
+
+## HARD — Fix by sample first; one new module every EP (CEO 2026-12-06 22:07 TH, Q-20261206-1451-1942)
+CEO: "แนะนำว่า ให้ลองทำมาเป็นตัวอย่างก่อน ทำแยกแบบที่แก้มาสั้นๆ ... เมื่อใช้งานได้แล้ว ก็ update skill ... ค่อยเรนเดอร์ตัวเต็มอีกรอบ" · "ในทุกๆ EP ใหม่ จะต้องมี Module ใหม่ เพิ่มมา 1 อัน ... ก่อนเพิ่ม module จริง ต้องส่งมาให้ตรวจก่อนเรนเดอร์เต็มทั้งคลิป".
+- A CEO fix list is answered with one short sample per fix (a still or 3-5 s clip each), on ONE card, before any full re-render. Only after he approves the samples: update the Cut skill, then render the full episode.
+- Every new EP adds 1 new module to the palette. Show it as a short sample on the script/sample card; the full render waits for his OK. Reusing old modules is allowed, but never with zero new ones.
+- Script cards: one card per script, never a combined card (CEO Q-20261206-0641-fbcb: "แบบนี้ปรับไม่ได้").
+- Review card: one media item (the final video) + options; a cover goes as a link (two media turn into pick items).
+
+## One topic, every channel it fits (CEO 2026-12-05 ~13:30 TH)
+CEO: "จริงๆ 1 เนื้อหาสามารถแยกลง 2 ช่องได้ ถ้าช่องนั้นเหมาะกับเนื้อหานั้นๆ แค่ต้องปรับโทนและ voice ให้เข้ากับช่องนั้นๆ".
+- At #content triage, decide for EACH channel (MYPASAKON, BLACK LIQUIDITY, others) whether the topic fits; the triage note lists every channel it goes to, not one.
+- Same facts, rewritten per channel: BL = AI avatar, BL script standard, its own voice; MYPASAKON = CEO voice, guide tone. Never post the same cut twice.
+- BL needs no CEO voice, so a BL version can ship while the MYPASAKON version waits for his recording.
+- Client work (Bitunix) stays on the channel the client bought.
+
 ## How an agent joins a run
 
 1. Open the run's `STATUS.md` (template below). No file means the run is at `script`; create it.
@@ -27,6 +56,8 @@ from the EP57–EP60 runs (task-8ba088ce, task-47ab0231, task-8f940c57, task-c32
 
 ## Rules that hold on every step
 
+**Fal.ai credits require a Run Card first (CEO, 2026-12-13).** Before any credit-consuming Fal.ai call, state the episode, stage, model, quantity and estimated cost in Run Inbox and wait for an affirmative CEO decision covering that call. Apply this to TTS, lipsync, footage generation, and retries outside an already approved scope. An instruction to start an episode is not spend approval.
+
 1. **HARD — money (`ALL_Rules_Approvals`).** No paid stage runs before `approve` passes, and a run stays
    under its cash cap. A retry of a paid stage needs room under that cap; work out the room before you
    retry, and ask the CEO with the exact amount when there is none. The watcher holds the cap by the fal +
@@ -35,12 +66,42 @@ from the EP57–EP60 runs (task-8ba088ce, task-47ab0231, task-8f940c57, task-c32
    **Why hard:** money. A fired API call cannot be taken back, and a truncated `prompts` call still bills
    (EP59, $0.167 sunk).
 2. Compliance on what the episode says belongs to `CMO_Standard_BlackLiquidity_Script` (§Compliance). Every
-   step that changes a spoken word or an on-screen claim goes back through it.
+   step that changes a spoken word or an on-screen claim goes back through it. Official `@black_liquidity` XM & Exness affiliate links and `CodeXM` (`898DY`) live in `CXO_Knowledge_ChannelPartnerLinks`.
 3. Drive: read `CXO_Rules_GDrive_Filing` before the first Drive action of the session. md5 is the proof of
    an upload.
 4. Media never goes in git: scripts, beats and reports go in the repo, renders and clips go on Drive.
 5. A render on Contabo runs one at a time and needs `free -m` checked first: the box has 7.9 GB for every
    session (field note 2026-10-02 in `CXO_Protocol_DevSpawn` §3d).
+
+## Editorial references from AGY Mac
+
+CEO selection on 2026-12-13: use the three numbered Black Liquidity projects immediately before EP67 as the initial reference set. Use EP66 first for overall style, EP65 next, and EP64 as the third reference. EP64 is a Basket project; use its shared layout and editing practices where relevant and keep its Shop CTA specific to Basket episodes.
+
+| Priority | Project | Drive source |
+|---|---|---|
+| 1 | EP66 · Elon Musk / MicroStrategy rumor | [Episode](https://drive.google.com/drive/folders/1O6SEjRD1F4sdmvzhtZbmfcHogl2Tn6Yt) · [Finals](https://drive.google.com/drive/folders/10whaqZn_SFbrfLt8ItHzWMxnDwpsSbao) |
+| 2 | EP65 · Satoshi / 50 BTC rumor | [Episode](https://drive.google.com/drive/folders/1j8b87cB7A9yBGm_2ucceGDLXjur0WEyW) · [Finals](https://drive.google.com/drive/folders/1ob64NLd0ZWOWaU6Lkp94BcBI1tfCkW1v) |
+| 3 | EP64 · BL Basket EP3 screen switching | [Episode](https://drive.google.com/drive/folders/1-hyVvPIj7LzZi31v1BPPsdigHd77ZEg6) · [Finals](https://drive.google.com/drive/folders/1JtOcHUJ_U0mVnS6CrBEJmzf03v_TWWfO) |
+
+Pin the exact reference cut or editable project version and the section used before starting an edit. Resolve the exact cut using the AGY handoff or approval record if a Finals folder has multiple exports. An approval to send an episode to TikTok does not add it to this table. Update this list only when the CEO selects a new episode or specifies a section to use. AGY and Codex on Mac and Claude on Contabo use the same list when editing. Winbox receives the pinned edit package for rendering.
+
+### Customer-Care App Tutorial Reference Set (`Module M15`, CEO selection 2026-12-18)
+
+CEO selection on 2026-12-18 (*"3 คลิปนี้ คุณภาพมากๆ แล้วนะ ฉันชอบสุดๆไปเลย เป็นตัวอย่างให้กับ คลิปต่อๆ ไปที่สอนการใช้งานได้ด้วยนะ"*): whenever producing a **Customer-Care Step-by-Step App Tutorial** (`สอนการใช้งานแอปให้ลูกค้าทำตามตอนตอบแชท`, distinct from Viral Exposé episodes), use **Lane B** below and pull these 3 gold-standard reference cuts + `Edit Kit/` tars:
+
+| Priority | Tutorial Project | Drive Episode · Finals · Edit Kit |
+|---|---|---|
+| 1 | **Tutorial 03** · XM เปิดบัญชีเทรดเพิ่ม + ใส่รหัสพันธมิตรรับรีเบท (`73.7s`, first-try approval `Q-20261217-1755-583f`) | [Episode](https://drive.google.com/drive/folders/1vAmgcs7baOdWBORCVHeItpEbwBGWN4lr) · [Final MP4](https://drive.google.com/file/d/1JucaHvSV-FtoCNzDp-3OcZOpjvAr6sh3/view) · [Edit Kit](https://drive.google.com/file/d/1no4tymUZPeOylOJbB33gInwHF0D7D_75/view) |
+| 2 | **Tutorial 02** · Exness ย้ายพาร์ทเนอร์ + หลักฐาน MT5 Auto-Rebate `D-NULL` & ถอนจริง (`95.0s`, `Q-20261217-1727-0361`) | [Episode](https://drive.google.com/drive/folders/1RKEPPZ92VagIWDpoaCDXOo9XLv69-OJz) · [Final MP4](https://drive.google.com/file/d/1zApW7k0JvO6OKQnWi6PJ4r9OFMqucAhi/view) · [Edit Kit](https://drive.google.com/file/d/1melpX9_BMujVzXQs07jBhhfOJSfnwF-V/view) |
+| 3 | **Tutorial 01** · XM โอนเงินคืนสเปรด MyWallet เข้าพอร์ตเทรด MT5 (`87.5s`, `Q-20261217-1533-2ce2`) | [Episode](https://drive.google.com/drive/folders/1nRAxsieWAINNhoQ_GiJCYlgOvof_-f5_) · [Final MP4](https://drive.google.com/file/d/1FnJdPoX83uFGpM0ie-KPO8BpG110QY1n/view) · [Edit Kit](https://drive.google.com/file/d/1uolTmzLdCYOcPP6E0gdUEkfwan3pBEn1/view) |
+
+### Lane B · Customer-Care App Tutorial Fast-Track Flow (Zero Lipsync, ~$0.05–$0.07 TTS, 2 Run Cards Total)
+
+Do **NOT** run Sync Labs avatar lipsync, `scene_prompts`, or Jev on App Tutorial clips — the real mobile app screen is 100% of the visual story (`CMO_Procedure_BlackLiquidity_Cut` §5a.6 `Module M15`):
+1. **Empirical Raw Recording Probe (`1fps` Contact Sheet First):** Extract `1fps` contact sheets + full-res key frames from the raw phone recording *before* writing a single line of script so every hidden toggle (e.g. `"โปรดป้อนที่นี่"`), validation rule (`"ขั้นต่ำ 5 ตัวอักษร"`), raw interruption (iOS screenshot editor, Keychain popups, push banners, typo loops), and PII/code/promo region is mapped by frame number.
+2. **Card 1 — `[STEP-1..N]` Advisor Script + Single-Call `Charon` TTS Spend Card (`~$0.06`):** Write the polite advisor script (`CMO_Standard_BlackLiquidity_Script` §Customer-Care Step-by-Step Tutorial Mode, opening `"วิธี...สำหรับคนที่...อยู่แล้วนะครับ เดี๋ยวผมจะมาสอน step by step เลย"`), price 1 combined call via `tools/fal_tts.py --dry-run` (`fal-ai/gemini-3.1-flash-tts`, `Charon`), attach a Kanit preview PNG, and wait for CEO approval on `/run`. (While waiting, pre-build the clean censored CFR cache + pixel-measured callout boxes at `$0`.)
+3. **Render + Mandatory Carbon Director Full-Res Eye-QC (`callout_boxes_qc.jpg` + `censor_audit.jpg`):** Tighten intra-step dead air via `tools/mypasakon_voice_master.py pace --pace-mode dead-air --dead-air-gap-ms 25` while preserving `250–400 ms` step-holds at every `[STEP-n]` button tap (never J-Cut overlap across UI taps, `Q-20261219-1234-5a11`; `-14.0 LUFS` with `-24dB` `BL01` BGM + `curated-48k/` SFX), render `1080×1920 @ 30fps`, and inspect **every** `[t_in+0.16s, mid, t_out-0.16s]` `1:1` callout crop + full-res risk frames via `read_file` (`0px` drift, dead-center capsule symmetry, full keyboard mosaic during code typing, opaque dark pills, zero public links/codes). Fix any defect before raising Card 2.
+4. **Card 2 — Final Video Review -> TikTok Draft + Telegram -> Drive `Edit Kit/` Archive:** Raise 1 video review card (`ask_run.py ask`); upon approval, push to `@black_liquidity` TikTok Draft (`SEND_TO_USER_INBOX`) + single-bubble Telegram Cover & pure 5-hashtag Description (0 links/codes), then archive `Finals/` + `Audio/` + `Edit Kit/` to `ALL DRAFT/BLACK LIQUIDITY/` with `100%` MD5 verification by Drive ID and clear `Work/`.
 
 ## The steps
 
@@ -65,11 +126,9 @@ approved file before any paid stage. The `script` stage then reports `skipped`; 
 LLM writer must never run on an approved script.
 Gate: byte-equal read-back and a Drive folder id, both in `STATUS.md`.
 
-### Step 4 · Voice (TTS) [node: tts]
-Do: `resume-video.js <row> --stages=tts`, one stage per call. Log the ffprobe duration. The cost ledger
-over-counts TTS and leaves OpenRouter out, so the real spend is the fal and OpenRouter balance delta
-(numbers only, never a key).
-Gate: duration within 5% of the forecast; a bigger miss goes back to the CEO before lipsync.
+### Step 4 · Voice (TTS + Selective Smart J-Cut Pacing) [node: tts]
+Do: synthesize chunked TTS (`<= 750` chars / `<= 45s` per chunk, `CMO_Procedure_BlackLiquidity_Cut` §5a.4 item 8), then run `tools/mypasakon_voice_master.py pace --input <joined.wav> --output <audio-hq-jcut.mp3> --pace-mode smart-overlap --overlap-ms 135 [--hold-ranges "<t0-t1,...>"]` (`Q-20261219-1234-5a11`) **before** Step 6 `transcript` and Step 7 `lipsync` (cuts runtime & paid Lipsync seconds by `~12–15%` while protecting `< 115 ms` Thai stop-consonant closures and preserving `250–800 ms` pauses on `3-2-1` countdowns/thinking prompts, shock-number reveals, rhetorical questions, UI-tap callouts, hook-end transition, and final CTA). Ear-audit via `read_file` and log the ffprobe duration. The cost ledger over-counts TTS and leaves OpenRouter out, so the real spend is the fal and OpenRouter balance delta (numbers only, never a key).
+Gate: ear-audited J-Cut paced master (`-14.0 LUFS / -1.5 dBTP`) with zero swallowed Thai compound words and protected thinking/reveal pauses intact before `transcript` and `lipsync`.
 
 ### Step 5 · Scene prompts [node: prompts]
 Do: `--stages=scene_prompts`. The call uses about 15k of its hard 16,384 output tokens. A truncated reply
@@ -101,6 +160,11 @@ that is a gap in the diagnoser, not a failure.
 Gate: voice, transcript, lipsync parts and scene clips are all on Drive, and the row reads DONE.
 
 ### Step 10 · Real footage [node: footage]
+If this episode came from a CEO `#content` attachment, first run `CMO_Procedure_BlackLiquidity_Cut`
+§5a.1 (M11). Match the attachment to the script, check the original source, and prepare the redacted
+opening or explanatory shot for the storyboard. Credit the public poster when the story explicitly
+cites them. Otherwise mask only the identifying details and keep the evidence legible.
+
 Do: capture the pages the script cites with `tools/bl_realfootage.py run --shots <shots.yaml> --episode
 bl<ep> --drive-parent <folder>`, which censors by the DOM, never logs in, and writes `REAL_MANIFEST.json`.
 `CMO_Procedure_BlackLiquidity_Cut` §5a owns how real footage is used in the cut. TODO(cmo): who writes `shots.yaml`
@@ -122,6 +186,8 @@ writes `beats.json` in one `claude -p` call on the plan (no API key). Alone it d
 Gate: one beats row per script line.
 
 ### Step 13 · Compose and render [node: compose]
+
+For the AGY-style BL opening, render a separate portrait Hook Cover and use its graphic as the first shot in the timeline. Follow the pinned reference episode's title treatments and transition timing. Keep spoken subtitles and evidence cards for the following shot. Export the cover as its own file and check the first actual frame, the transition, and the first evidence frame before review.
 Do: `tools/bl_compose.py --beats … --generator-dir … --t-max …` per `CMO_Procedure_BlackLiquidity_Cut`. On
 Contabo a window of 9 s or less renders in 5–11 min. Render the windows one at a time (Rule 5).
 Gate: a full render; `check_pieces_landed` passed.
@@ -133,25 +199,41 @@ failure by name.
 Gate: exit 0, or the failures are listed for Step 15.
 
 ### Step 15 · Editor [node: editor]
-Do: a `video_editor` works the cut under `CMO_Procedure_BlackLiquidity_Cut`. It fixes what the checker and
-the CEO's taste flag, re-renders from `compose`, and merges with `tools/bl_merge.py` (KIN-entry grace via
-`--beats`). It reads 8 spread frames and writes `REPORT.md`. The stage is `agent`: a candidate and a scorer
-exist (`tools/bl_scripter.py`, `tools/bl_score.py`), but the candidate failed the checker, so it does not
-run in shadow yet. TODO(cmo): confirm the watcher (`CMO@contabo` in `flow.yaml`); today the CTO delegates
-and watches the editor run.
-Gate: the checker passes on the final, and the report names every change from `beats.json`.
+Do: a `video_editor` works the cut under `CMO_Procedure_BlackLiquidity_Cut` (including §5a.1 `M11` `#content` source
+hook, §5a.2 adaptive narrator ring, and §6h's **3-Zone Non-Linear Modular Skill Palette** in
+`.claude/skills/CMO_Procedure_BlackLiquidity_Cut/scripts/bl_modular_palette.py` and
+`.claude/skills/CMO_Procedure_BlackLiquidity_Cut/references/modular-3zone-palette.md`: Zone 1 real-subject/object
+hook cover, Zone 2 non-linear selection across `M1..M11` — real broadcast news, `1:1` -> Smart-Zoom web highlight,
+centered Titanium iPhone 16 Pro MT4/MT5 screen, plain-Thai tangible scale grid, adaptive BL narrator ring, BL action
+montage, VS Split-Screen Battle, Margin-Call Push Alert, X-Ray Single Candle Anatomy, Rumor-Truth Flip, and `#content`
+40–50% primary-source evidence — with `opaqueBg=true` on standalone graphic scenes and fresh plate builds so adjacent
+modules never bleed across seams, plus Zone 3 `CMO_Procedure_TikTok_CTAMotion`). Proactively propose new visual modules
+whenever a gap appears by rendering a `15–25s` demo clip to `/run` (`Q-20261128-1838-47ed`). It fixes what the checker
+and the CEO's taste flag, re-renders from `compose`, and merges with `tools/bl_merge.py` (KIN-entry grace via
+`--beats`). It reads 8 spread frames (on an iPhone TikTok viewer safe-zone sheet) and writes `REPORT.md`.
+Gate: `validate_nonlinear_plan` passes (>=5 distinct Zone-2 modules, 0 back-to-back repeats), seam check + checker
+pass on the final, and the report names every change from `beats.json`.
 
 ### Step 16 · CEO review [node: review]
-Do: send the CEO the final as one link, with the checker result and anything the editor could not fix.
-A fix sends the run back to `compose` or `editor`, never to an earlier paid stage unless the CEO asks.
-Gate: the CEO's approval, quoted in `STATUS.md`.
+Do (**3-mode publish schedule pick**): ensure the render's top-right date stamp (`#bug` / `id="header-date" data-role="header-date"` and literal `HEADER_DATE = "DD MMM YY"` in `Edit Kit`) is parameterized so it can be re-rendered at `$0` if the publish date shifts (if the CEO pre-noted a target day number in Step 2's script approval comment, stamp that target date upfront). Raise **one** `/run` Final Video Review Card (`role="project_head" --project "BlackLiquidity" --lane "cmo"`, Card #3 of the 3-card episode flow — zero extra cards) via `CMO_Procedure_MoonieXPoster_Queue` (`tools/mooniex_poster.py submit --stamped-date YYYY-MM-DD --edit-kit-dir <path>`) carrying the final cut, standalone cover link, checker result, and 4-hashtag TikTok description (`#BLACKLIQUIDITY` first + 3 search tags reserving Slot `#5` for the CEO, verified with `scripts/check-post-text.sh`) with **4 options** (`CEO Q-20261217-2137-16e7`):
+1. `อนุมัติ · ทันที (โพสต์ภายในวันนี้ AI จัดสล็อตไวที่สุดให้)`
+2. `อนุมัติ · ตามคิว (เอาไปต่อท้ายสุด เวลาหลัก 16:00 น.)`
+3. `อนุมัติ · ระบุวันที่เอง (พิมพ์เฉพาะตัวเลขวันในช่องคอมเมนต์)` *(Smart numeric parser `1..31`: `>= today` = this month, `< today` = next month, missing `31` = rolls to day `1` of next month; if `>31`, mixed text+digits, missing number, or `5/5` full -> never guess, raise a short confirmation `Q-...` card!)*
+4. `ขอแก้ไขเนื้อหา / ตัดใหม่` *(sets `NEEDS_REVISION` and wakes the session with text + up to 5 comment images to return to `compose` or `editor`, never to an earlier paid stage unless the CEO asks).*
+Gate: the CEO's approval tap + confirmed target publish date & slot on `/run` (`Q-...`), quoted in `STATUS.md`.
 
 ### Step 17 · Publish [node: publish]
-Do: no tool in the repo posts to TikTok. `tools/bl_tiktok_watch.py` only reads, and `tools/bl_tiktok_cta.py`
-decides the replies to comments and DMs after the post. The post is made by hand with the cart link, and its URL goes into
-`STATUS.md`. File the final on Drive under `CXO_Rules_GDrive_Filing`. TODO(cmo): who posts and from which
-device and account session.
-Gate: the post is live and its URL is recorded.
+Do (**Smart-queue multi-platform publish: `16:00 น.` anchor · `Max 5/day` · `03:00 น.` date-stamp sync · `Edit Kit/` archive · 3-host cleanup**): upon the CEO's approval tap in Step 16, execute `CMO_Procedure_MoonieXPoster_Queue` Step 4 **without raising a post-upload card** (`CEO Q-20261217-2055-46fa` & `Q-20261217-2137-16e7`):
+- **Top-Right Date-Stamp Check (`03:00 น.` Grace Rule):** if publishing urgently between `00:00–03:00 น.`, the previous night's top-right date stamp may remain; if `>= 03:01 น.` or scheduled onto any date where `HEADER_DATE != target_publish_date`, automatically update `HEADER_DATE` in `Edit Kit` and **re-render the visual layer at `$0`** before uploading!
+- **YouTube (`@blackliquidityth`, `UCOAepnUB9kmEj75ofIrbgjg`) & Facebook Page (`facebook.com/blackliquidity`):** schedule/publish via API at the assigned slot (`16:00 น.` primary anchor, or dynamically spaced `3–4.5h` apart across `1..5` daily clips — never exceeding **5 clips/day** and never canceling already-scheduled clips; `containsSyntheticMedia=True`, custom cover, zero links/codes in descriptions, purposeful moderate tags). *(Exception: TikTok Shop Basket clips and private Customer-Care Tutorials pass `--tiktok-only`.)*
+- **TikTok (`@black_liquidity`):** deliver to **TikTok Draft** (`SEND_TO_USER_INBOX`) + single-bubble Telegram Cover & pure 4-hashtag Description (`send_media_to_ceo`, zero queue text in caption) + **`MoonieX Poster` Gmail & `/run` queue row** showing the exact recommended manual TikTok post time.
+Immediately upon multi-platform delivery/scheduling (or client review link delivery), run `python3 tools/episode_kit.py archive --drive-episode <folder_id> ...` (`CEO Q-20261213-1754-0163`, `CXO_Rules_GDrive_Filing` §TikTok & Client Episodes):
+1. Archive `Audio/` (master + `cues-approved.json` + `voice-takes.tar.gz`), `AI Drafts/` (paid lipsyncs), **`Edit Kit/`** (portable `render.py`, `graphics.cjs`, `compose.html`, `styles.css`, `EDIT-HANDOFF.md` with zero OS-hardcoded Chrome/Puppeteer paths, `Pure-Art.jpg` + `cover.html`, `plates.tar.gz` + `plates.manifest.json` folding `real/` captures & `highlights.json`, `SHARED_ASSETS.json`, and `BUILD.md`), and `Finals/` (clean `Final.mp4`, `Cover.jpg`, `description.txt`).
+2. Verify 100% per-file `md5Checksum` read-back by Drive `file_id`, then immediately delete local working directories on **Mac (`Work/BL-EP<N>`)**, **Contabo (`Work/` — never stage renders in `/tmp/`)**, and **Winbox (`ep<N>-render/`)**. Use `python3 tools/episode_kit.py pull` if a later revision is requested.
+`[SUPERSEDED 2026-11-29, CEO Q-20261122-1706-dd92 & Q-20261128-1943-d2ca]` "no tool in the repo posts to TikTok…
+The post is made by hand with the cart link" — `tools/tiktok_post.py` / `tools/mooniex_poster.py` now deliver every
+approved episode to TikTok Drafts + single-bubble Telegram.
+Gate: TikTok `publish_id` (`v_inbox_file~v2....`), YouTube `video_id`, and Facebook post/video ID recorded, single-bubble Telegram cover+caption delivered, `Edit Kit/` + `Finals/` MD5-verified on Drive, and local workdirs cleaned across Mac/Contabo/Winbox.
 
 ## STATUS.md template
 
@@ -174,3 +256,10 @@ spent: $<cash> API · <turns> turns
 - 2026-10-14 [MISSING] §publish — how to fill and schedule a post in TikTok Studio from the `tiktok-bl` Browser Home (CDP 9282) when nobody is at the desk: CDP mouse and keyboard events do nothing in that Chrome (the dialog Cancel, the pencil icon, Backspace and Enter all failed), only DOM clicks (`el.click()`, a MouseEvent sequence on the right element) and `Input.insertText` work. The description is a Draft.js editor prefilled with the file name; Enter is swallowed by a custom `handleReturn` and select-all keys are dead, so set Draft's own selection to the whole document through the React fiber (`editorState.constructor.forceSelection`, then `props.onChange`) and dispatch ONE synthetic paste event: it gives real paragraphs and replaces the file name (check block by block, counter 651/4000). Schedule: click the `schedule` radio input, then the 'Allow your video to be saved' dialog needs 'Allow'; time = click the `.tiktok-timepicker-option-text` SPANS (hours list, minutes list), not the item div; date = click the date input then `.calendar-wrapper .day.valid`. 'AI-generated content' switch opens a 'Turn on' dialog; the content-checks dialog is closed by JS-clicking Cancel. `set_input_files` needs `timeout=240000` when the box is loaded (load 17). A scheduled post shows in the content list with its future date and no 'Scheduled' word; read the list in a NEW tab so an open form survives · evidence: EP61 and EP59 scheduled 14 Oct 04:20 and 04:30 Thai, tools `prototypes/bl-tiktok-ops/studio_post_flow.py` + `studio_post_confirm.py`, list read 14 Oct · status: pending
 - 2026-10-14 [MISSING] §publish — the question card before posting has to list every open gate AND every account setting that carries risk: EP59 legal review, EP60 CySEC unverified and the 'AI-generated content' label were each found after a card was already answered and cost a second or third card · evidence: Q-20261013-2041-ae68, Q-20261013-2044-865f, Q-20261013-2114-267a · status: pending
 - 2026-10-14 [MISSING] §publish — the auto-mode classifier refused two Studio actions with no reason (turning the AI label on, then the final Schedule click for EP60) although the same script had clicked Schedule for EP61 and EP59 minutes earlier; do not retry or split the call, put the decision on a question card or a Run card with the exact command and leave the filled form tab open · evidence: Q-20261013-2114-267a answered, then RUN-20261013-2136-69c9 raised for the EP60 click · status: pending
+- 2026-12-03 [WRONG] approval card raised under a throwaway session name (project_head-1ec-blackl-ep36): CEO approved, wake_ok=false 'no live session reached', clip never shipped; raise every BL card as the live room's own session (project_head-bl-autoqueue) and after raising, the room checks its own answered cards with ask_run_wait before ending a turn · evidence: Q-20261202-1602-06d7 · status: pending
+- 2026-12-06 [MISSING] §Step 3–9 who runs it — with the Mac at 97% disk, the CMO ran Steps 3–9 on Contabo itself: `(cd /opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow && python3 /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run MoonieX-ClaudeFlow prod --as contabo -- node scripts/resume-video.js <row> --stages=<one>)`. A Codex worker cannot (ClaudeFlow scripts Permission denied, no Drive OAuth): stage the Drive folder into /opt/MoonieXHQ/Work/<ep>/src with md5, then delegate only the cut. Second sighting of the host: mac gap (first 2026-10-13) · evidence: task-003c3d74, row dcd748c7, BL [65] · status: pending
+- 2026-12-06 [MISSING] §Step 8 scenes — on Contabo `--stages=scenes` skips every scene ("BROLL_CATALOG_DIR not set") unless run with `BROLL_CATALOG_DIR=/opt/MoonieXHQ/Agents/Core/prototypes/bl-broll-catalog`; with it, 40/40 catalogue clones at $0. Dry-run first · evidence: row dcd748c7 · status: pending
+- 2026-12-06 [MISSING] §Step 17 — after the CEO already approved on a review card, `mooniex_poster.py submit` would raise a second card; the route used: `tiktok_post.py refresh --account black_liquidity` (token had expired, 401) then `post --draft`, and Telegram cover+caption via SomPong because org MCP send_media_to_ceo has no bot token on Contabo · evidence: Q-20261206-1544-7e1b, v_inbox_file~v2.7716233800925186054 · status: pending
+- 2026-12-18 [MISSING] §Editorial references, §Lane B — CEO selected `Tutorial 01` (`1nRAxsieWAINNhoQ_GiJCYlgOvof_-f5_`), `Tutorial 02` (`1RKEPPZ92VagIWDpoaCDXOo9XLv69-OJz`), and `Tutorial 03` (`1vAmgcs7baOdWBORCVHeItpEbwBGWN4lr`) as the canonical gold-standard reference set for all future BL Customer-Care App Tutorials (*"3 คลิปนี้ คุณภาพมากๆ แล้วนะ ฉันชอบสุดๆไปเลย เป็นตัวอย่างให้กับ คลิปต่อๆ ไปที่สอนการใช้งานได้ด้วยนะ"*) and codified Lane B's zero-lipsync 2-card workflow (`~$0.06` single-call `Charon` TTS + pre-script `1fps` raw recording probe + `callout_boxes_qc.jpg` & `censor_audit.jpg` Director Eye-QC) · evidence: CEO 2026-12-18 01:34 TH, Q-20261217-1533-2ce2, Q-20261217-1727-0361, Q-20261217-1755-583f → §Customer-Care App Tutorial Reference Set, §Lane B · status: promoted
+- 2026-12-18 [MISSING] §Step 17 — upgraded Step 17 so every newly approved organic BL episode delivers to TikTok Draft as usual AND publishes immediately via API to YouTube (`@blackliquidityth`) + Facebook Page (`facebook.com/blackliquidity`), while historical backlog drips at `2–3` clips/day (`tools/bl_multi_drip.py`) backfilling missing `Finals/` from watermark-free TikTok Studio downloads · evidence: CEO Q-20261217-2055-46fa → §Step 17 · status: promoted
+- 2026-12-18 [MISSING] §Step 16, §Step 17 — added 3-mode schedule selection on Card #3 (`ทันที` / `ตามคิวต่อท้าย 16:00` / `ระบุเลขวัน 1-31` with next-month & 30-day-month rollover + ask-again confirmation on ambiguous input), dynamic anti-spam spacing (`16:00` primary anchor, `Max 5 clips/day`), and `03:00 น.` top-right date-stamp grace rule with `$0` `HEADER_DATE` auto re-render (`--stamped-date YYYY-MM-DD --edit-kit-dir <path>`) · evidence: CEO Q-20261217-2137-16e7 → §Step 16, §Step 17 · status: promoted

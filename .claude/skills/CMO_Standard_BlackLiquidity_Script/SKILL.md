@@ -15,6 +15,8 @@ description: >-
   or ILAG, which are different channels.
 audience: [cmo, cto, script_writer, developer]
 created_by: agent
+improved_by:
+  - {role: project_head, date: "2026-12-18", what: "CEO Iron Rule 2026-12-18 00:24 TH + Tutorial 01–03 gold-standard opening formula ('วิธี...สำหรับคนที่...อยู่แล้วนะครับ เดี๋ยวผมจะมาสอน step by step เลย'), pre-script 1fps screen probe, and single-call Charon TTS batching"}
 ---
 
 # Writing a BLACK LIQUIDITY script
@@ -145,6 +147,22 @@ line, then one line on what it is (from a source, e.g. WikiFX's company profile)
 picture already shows it, say less and point at it ("มึงดูภาพเอาเอง"). Never describe its selling
 points (leverage, spreads, bonuses): that reads as promotion.
 
+**Explain hard financial terms with a 5-second everyday analogy for beginners** (CEO ruling 2026-11-24:
+"การที่เราอธิบาย สิ่งยาก ศัพท์ อยากให้อธิบายด้วยแบบง่ายๆ สั้นๆ ว่าคำๆ นั้นมันหมายถึงอะไร เปรียบเทียบง่ายๆ
+ให้กับมือใหม่ให้เข้าใจง่าย"). Whenever a script introduces technical trading/market jargon (`Short Sell`,
+`Short Squeeze`, `Futures`, `Total Return Swap`, `Spoofing`, `Margin Call`), follow it immediately in
+the next breath with one concrete everyday comparison any non-trader grasps at once (e.g. `Short Sell` =
+ยืมไอโฟนเพื่อนไปขายร้านตู้สี่หมื่น รอราคาร่วงเหลือสองหมื่นค่อยซื้อคืนกินส่วนต่าง; `Futures` = วางเงินมัดจำก้อนเล็ก
+เพื่อพนันผลขึ้นลงก้อนใหญ่หลายสิบเท่า).
+
+**Translate massive numbers into tangible everyday comparisons + visual motion** (CEO ruling 2026-11-24:
+"สำหรับตัวเลขเยอะๆ แล้วคนไม่รู้ว่ามันเยอะแค่ไหน ก็ให้เปรียบเทียบกับสิ่งที่ทุกคนรู้อยู่แล้วว่ามันเยอะแค่ไหน
+หรือทำเป็น Motion เปรียบเทียบเป็นจำนวนให้คนเห็นภาพแทนก็ได้"). Never leave a billion/trillion figure as an
+abstract number: pair it in the script AND on screen (via animated GSAP scale bars, rolling counters, or
+quantity visualizers) with something the audience feels viscerally — years of a 25,000-baht monthly salary,
+tonnes of gold / elephants, Mount Everest stacks of 1,000-baht notes, or an iconic everyday item price
+(e.g. a 233-year bank sold for 1 pound = 45 baht, cheaper than one plate of กะเพราไข่ดาว).
+
 ## Writing Thai that a TTS can read
 
 The script is read aloud by `fal-ai/gemini-3.1-flash-tts`, so it is an input to a
@@ -171,14 +189,38 @@ not spaced into pieces, or the model is free to read them digit by digit.
 automatically and carries the reasoning; a script that goes through it does not
 need to be hand-formatted, but a writer who knows the rules writes cleaner input.
 
+**HARD — Never synthesize `> 45s` (`> 750` spoken Thai chars) in a single `fal-ai/gemini-3.1-flash-tts` call; always split 2-minute episodes into `3–4` beat-aligned calls (CEO diagnosis & ruling 2026-12-18, `Q-20261218-0954-f8b9`: *"คลิปล่าสุดที่ลงไป เสียงช่วงท้ายๆ Performance มันดรอปลงเรื่อยๆ เหตุผลคืออะไรหรอ ... เราแบ่งช่วงการ Generate เสียงไหม หรือส่งคลิปยาวเข้าไปรอบเดียวเลย"*).**
+- Measured on `EP.77` (`1` call = `2,455` spoken chars / `183.3s` raw audio) and `EP.78` V1 (`1` call = `2,839` spoken chars / `208.4s` raw audio) vs `EP.76` (`2` calls): in a single autoregressive pass past `~45–60s`, `gemini-3.1-flash-tts` suffers progressive **prosody & high-frequency vocoder decay** — `3–10 kHz` `HF/LF` clarity drops by **`-8.6 dB` (`EP.77`) to `-13.2 dB` (`EP.78` V1)** (making late-clip narration sound muffled/boxed-in), `F0` pitch drifts upward by **`+30–40 Hz`** (`155 Hz → 193 Hz`, losing bass authority), and active vocal RMS decays **`-2.7 dB`** in the final 45 seconds.
+- Always partition `SCRIPT.tsv` along natural section boundaries into **`3–4` balanced `fal_tts.py` calls of `<= 750` spoken chars (`<= 45s` raw audio, ~10 lines) each** (e.g. `part1_hook_context`, `part2_mechanism_a`, `part3_mechanism_b`, `part4_payoff_cta`), then normalize each chunk's active speech RMS before concatenating with `0.16s` inter-chunk breath gaps.
+- **Why hard:** viewer retention & vocal authority — muffled, thin late-clip audio kills watch-through right at the Rebate / Checklist CTA payoff, whereas `3–4` short calls reset full `HF/LF` crispness and chest resonance on every act for `< $0.03` extra `style_instructions` characters (`Q-20261218-0954-f8b9`).
+
 ## Before handing a script on
 
 - every line carries its tag, one idea per line
-- no broker the channel earns from is named
-- no link, no account CTA, no mention of the channel's own rebate
+- no broker the channel earns from is named *(exception: Customer-Care Step-by-Step Tutorial Mode below)*
+- no link, no account CTA, no mention of the channel's own rebate rate (`$`/`%` per lot)
 - claims that name a person, company or number are checkable, and the script
   says where they came from
 - the caption carries the long disclaimer (`CMO_Procedure_BlackLiquidity_Cut` §6b)
+
+## Customer-Care Step-by-Step Tutorial Mode (`กรณีสอนการใช้งานให้ลูกค้าทำตามตอนตอบแชท` — CEO ruling 2026-12-17)
+
+When the CEO or Care team commissions a **how-to app tutorial** on `@black_liquidity` (e.g. how to transfer `XM` MyWallet rebates to `MT5`, or how to submit an `Exness` Partner Change request — CEO 2026-12-17: *"อันนี้เป็นกรณีการสอนการใช้งาน จะต่างกับ Viral คลิปที่เราทำทั่วไป พวกนี้จะไม่เน้นยอดวิวเท่าไหร่ จะเอาไว้สอนขั้นตอนแบบละเอียดไว้ให้ลูกค้าทำตามตอนตอบแชท"*):
+
+1. **Probe Raw Screen Footage First, Open with the Direct Step-by-Step Hook Formula, & Chunk `Charon` TTS at `<= 45s` (`<= 750` Spoken Chars) per Call (`[STEP-1..N]`, Polite `ครับ` Register):**
+   - **Read `1fps` contact sheets of the raw recording BEFORE writing:** Verify every exact Thai button label, hidden toggle link (e.g. `"หากท่านมีรหัสพันธมิตรอยู่แล้ว โปรดป้อนที่นี่"` that must be tapped before the box appears), and live form validation rule (`"ขั้นต่ำ 5 ตัวอักษร"`, uppercase alphanumeric) from the real app frames — never guess UI labels from memory.
+   - **Mandatory Direct Opening Line (`CEO ruling 2026-12-18`, `Q-20261217-1623-d850` / `Q-20261217-1721-a78f`):** Open immediately on who the clip is for + what it achieves + `"เดี๋ยวผมจะมาสอน step by step เลย"` (e.g. `"วิธีเปิดบัญชีเพื่อรับรีเบทสำหรับคนที่มีบัญชี XM อยู่แล้วนะครับ เดี๋ยวผมจะมาสอน step by step เลย..."`).
+   - Write 7–10 chronological `[STEP-k]` paragraphs in a warm, brisk advisor register (`Charon` on `fal-ai/gemini-3.1-flash-tts`, `CMO_Procedure_BlackLiquidity_Cut` §5a.6 Module M15). `[SUPERSEDED 2026-12-18 by Q-20261218-0954-f8b9: "submit all paragraphs in one combined fal_tts.py call" — valid ONLY when the entire tutorial is <= 750 spoken chars / <= 45s raw audio; any tutorial > 750 spoken chars MUST be split into 2–3 calls of <= 750 chars each so late-clip high-frequency clarity never muffles]` Compact inter-paragraph pauses `>0.45s` down to `0.30s` at `1.10×` in audio post.
+2. **Pre-Answer Every Customer Edge Case & Daily Schedule (`ลูกค้าจะได้ไม่มีคำถามเยอะ`):**
+   - State when rebates arrive: **every next day `08:00–12:00 น.`** (e.g. trade Monday → enters Tuesday morning; trade Friday → enters Saturday morning; transferable/withdrawable daily).
+   - State manual vs automatic flow: `XM` = tap transfer from MyWallet to MT5; `Exness` = after partner change completes (`~3 วันทำการ`), open `+1` new `MT5` account and USD rebates deposit into that new MT5 account automatically every next morning without manual claiming (trade further or withdraw cash).
+   - State error/`$0` remedies: if `XM` MyWallet shows `$0.00` (port not linked yet) → comment `"XM"` below; if `Exness` shows `"ไม่สามารถย้ายพาร์ทเนอร์ได้"` → existing account is restricted, open a new account via admin's chat link; if all steps are done and rebate still hasn't arrived → message chat for admin check.
+3. **HARD — Partner Link & Code Iron Rule (CEO ruling 2026-12-18 00:24 TH, binding across all channels) & Compliance Guardrails:**
+   - **Zero links or partner codes in spoken narration or on screen:** Never pronounce any partner link or partner code name in the voiceover — say **only** `"เดี๋ยวแอดมินส่งให้"` / `"ตามที่แอดมินส่งให้ในแชท"` so the video never goes stale when links/codes rotate and leaves zero public attribution trail. If a link or code is typed in tutorial footage, blur/mosaic it 100%.
+   - **Zero links in public Captions, Descriptions, or Comments:** Never place any URL in video descriptions, captions, or public comment replies (the sole public link allowed on a profile Bio is **Linktree**).
+   - **Private 1-on-1 Inbox on user request only:** Partner links and codes may be sent **strictly inside 1-on-1 private chat (TikTok DM / LINE OA)** and **only after the user initiates contact to ask**.
+   - Never quote `$` or `%` per-lot rebate amounts (`CARE_Rules_MoonieX`), and close with `"คลิปนี้สอนการใช้งานแอป ไม่ใช่คำแนะนำการลงทุน การเทรดมีความเสี่ยงสูง"`.
+   - **Why hard:** evergreen shelf life & compliance — public partner links/codes break whenever campaigns rotate and risk platform/broker strikes (CEO Iron Rule `2026-12-18 00:24 TH`).
 
 ## Field notes
 - 2026-09-23 [MISSING] §structure — how long a script will run: measured speech-only rate on the channel's Gemini voice is **16.6 chars/s** (EP54 16.64, EP55 16.62, silencedetect on the real TTS files). EP55: 2,470 spoken chars → a 167.66 s TTS track. Estimate from that, never from a finished cut's length divided by the script's characters. That shortcut gave the CTO 22 chars/s and a 110 s forecast that was 52 % off · evidence: task-77a2e043 RUNLOG.md → §The section structure, How long it will run (merged with the correction below: 16.6 kept as the speech-only rate) · status: promoted
@@ -191,3 +233,7 @@ need to be hand-formatted, but a writer who knows the rules writes cleaner input
 - 2026-10-01 [MISSING] §compliance — the standard names WikiFX as the only source and has no rule for a CEO-supplied topic whose source is an anonymous or AI-labelled social post accusing a named company (here: a Facebook post alleging a rating site takes about $10,000 from brokers); CEO ruled for that case: tell it in first person as someone who found a post, every claim as "เขาอ้างว่า" (never in the channel own voice, never as fact), the post author and page censored, the AI label left visible, and the sharpest sentence of the post (retaliation by score cuts) left out by the CMO · evidence: CEO order 2026-10-01 (EP59), prototypes/bl59-script/RUNLOG.md · status: pending
 - 2026-10-01 [promoted] §length forecast — the pending note above is confirmed by two more independent scripts: EP59 1,086 chars → 94.08 s (11.54 chars/s) and EP60 1,028 chars → 90.23 s (11.39 chars/s), both estimated at 73-82 s from the old 13.2-14.7 range; with EP58 (12.1) that is three runs; the rule body now carries 11.4-12.1 chars/s for ~27-character lines and keeps the old range as [SUPERSEDED] for ~54-character lines · evidence: Mac CTO #671f688f report on task-47ab0231 (ffprobe), Drive 1gkEN_ot34e1Gfto8y-3thB4rX8qzM29O and 1NI696i5XzNPgLLV2AMYiptjzglV7onIN · status: promoted
 - 2026-10-13 [MISSING] §compliance — no rule for an episode whose numbers come from a broker's OWN pages (EP61: Tickmill account pages) rather than WikiFX, and none for hashtags: `#Tickmill` in the caption would have read as promotion of a named broker; CMO dropped it. Rule 1 allows naming a broker the channel earns nothing from, and the CEO's answer to "does the channel earn from it" must be on record before the script is approved · evidence: EP61 CAPTION.md, CEO Q1 13 Oct (STATUS.md in a16ca562) · status: pending
+- 2026-12-17 [MISSING] §Tutorial Mode — added Customer-Care Step-by-Step Tutorial Mode (`[STEP-1..N]`, polite `Charon` `ครับ` register, pre-answering `08:00–12:00` next-day payout schedule, `$0`/ineligible edge cases, zero public links/rate promises) for detailed self-service guides sent to customers in Care chat (`CMO_Procedure_BlackLiquidity_Cut` §5a.5 Module M14) · evidence: CEO ruling 2026-12-17, Q-20261217-1533-2ce2, Q-20261217-1548-5478 → §Customer-Care Step-by-Step Tutorial Mode · status: promoted
+- 2026-12-18 [MISSING] §Partner Link & Code Iron Rule — banned speaking or displaying any partner link/code in video (`"เดี๋ยวแอดมินส่งให้"` only; 100% mosaic if typed in footage), banned all links in public captions/descriptions/comments (Linktree on Bio is the sole public exception), and restricted link/code delivery strictly to 1-on-1 private Inbox when the user messages first · evidence: CEO ruling 2026-12-18 00:24 TH → §Customer-Care Step-by-Step Tutorial Mode item 3 · status: promoted
+- 2026-12-18 [MISSING] §Tutorial Mode item 1 — codified the CEO's direct opening hook formula (`"วิธี<สิ่งที่ทำ>สำหรับคนที่มี<เงื่อนไข>อยู่แล้วนะครับ เดี๋ยวผมจะมาสอน step by step เลย"`, `Q-20261217-1623-d850`), mandatory pre-script `1fps` raw screen probe to verify exact hidden UI toggles/validation rules, and single-call `Charon` TTS batching across the CEO-approved Tutorial 01–03 gold-standard set · evidence: Q-20261217-1623-d850, Q-20261217-1721-a78f, CEO 2026-12-18 01:34 TH → §Customer-Care Step-by-Step Tutorial Mode item 1 · status: promoted
+- 2026-12-18 [WRONG] §Writing Thai that a TTS can read & §Tutorial Mode item 1 — single-call `fal-ai/gemini-3.1-flash-tts` (`Achird`) on full 40-line scripts (`EP.77` `183.3s` raw, `EP.78` V1 `208.4s` raw) caused `-8.6 dB` to `-13.2 dB` `3–10 kHz` high-frequency decay (`เสียงครอบ/ดรอปท้ายคลิป`), `+35 Hz` upward pitch drift, and `-2.7 dB` late RMS fade compared with 2-part `EP.76`; capped every `fal_tts.py` call at `<= 750` spoken chars (`<= 45s` raw, `3–4` beat-aligned calls per 2-min episode) · evidence: CEO audit 2026-12-18 16:51 TH, Q-20261218-0954-f8b9 → §Writing Thai that a TTS can read · status: promoted

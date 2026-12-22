@@ -1,0 +1,32 @@
+[
+  {
+    "index": 1,
+    "look": "ไหมพรมครีม",
+    "filename": "B_Cream_Knit_RICH.png",
+    "drive_id": "1pTkMS2GbfcG_dzJdhNZP7hrG6tV-taoz",
+    "sha256": "b0d29f9ac0bc56b553ab5c1f7aab594131f238b966f6353d2dfc858af77c3b80",
+    "md5": "07545a9d9a04ff1512e3fd31dd5aa882",
+    "status": "still_checked",
+    "usage": "MYPASAKON organic"
+  },
+  {
+    "index": 2,
+    "look": "เชิ้ตคลุมเขียวมะกอก",
+    "filename": "C_Olive_Overshirt_RICH.png",
+    "drive_id": "1AiHVozC-F6ppKUprSrY-XFAq5WuZEvFJ",
+    "sha256": "bd4af05b4a636b357ba2d8483078d03c47259971088dae941381b9c8e5c3d386",
+    "md5": "45b0b2e57e99e112cd583592b596f87c",
+    "status": "still_checked",
+    "usage": "MYPASAKON organic"
+  },
+  {
+    "index": 3,
+    "look": "ไหมพรมดำคอซิป",
+    "filename": "Black_Knit_v2_RICH.png",
+    "drive_id": "1vzK1X9t5f4a-4j_OtraSVkQEuN-FYIvS",
+    "sha256": "f0a56cc80ce584abf05d48786749b8a6fc423f6789e7f7fd32bc92f6b1e9bd17",
+    "md5": "3c2ac50ec786528cd2b58456c4dee314",
+    "status": "still_checked",
+    "usage": "MYPASAKON organic"
+  }
+]
