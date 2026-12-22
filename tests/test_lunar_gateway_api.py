@@ -606,7 +606,9 @@ def test_pinned_multi_tab_session_bring_to_front_and_presend_bot_url_assert() ->
     assert tab_mx.closed is False
 
 
-def test_unified_line_oa_dispatch_standby_15m_60m_cap_adaptive_settle_and_mooniex_rebate_hold(tmp_path: Path) -> None:
+def test_unified_line_oa_dispatch_standby_15m_60m_cap_adaptive_settle_and_mooniex_rebate_hold(tmp_path: Path, monkeypatch) -> None:
+    # care_runner escalates through care_outbox, not notify_coo_fn: fake it or a real room is messaged.
+    monkeypatch.setattr("tools.care_outbox.notify_coo_escalation", lambda **_k: True)
     from datetime import datetime, timedelta, timezone
     from tools import care_outbox, care_runner
     from tools.lunar_gateway_api import LunarGatewayService

@@ -2089,6 +2089,7 @@ class BlDmBrowser:
                 send = pick(root, "dm_send")
             if not send.count():
                 raise DmRefused("blocked", "no send control in the thread")
+            self.send_clicked = True
             self._click_send(send.last)
             self._wait(1600.0, 3200.0)
             if self._composer_text(field) and not re.search(r"https?://", bubble, re.I):
@@ -2115,6 +2116,7 @@ class BlDmBrowser:
         when the last message is already ours) or DMs are closed (DmRefused, always BEFORE the first
         keystroke), otherwise types each part and sends it, pausing 3-8 s between parts.
         """
+        self.send_clicked = False      # still False when this raises: the message did not go out
         if not self.dry_run:
             ok, refusal = check_live_gate(self.state_dir, self.env)
             if not ok:

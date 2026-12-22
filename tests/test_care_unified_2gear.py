@@ -774,9 +774,11 @@ def test_care_one_holding_ack_and_near_duplicate_outbound_silence(tmp_path: Path
     assert out_count == 1
 
 
-def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path) -> None:
+def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path, monkeypatch) -> None:
     """CEO UX Rules (ก)-(ค) on `tools/bl_dm`: 75s preview settle + silence while `needs_human == 1`."""
     from tools.bl_dm.cli import filter_settled_inbox_rows
+    # An escalation here would otherwise write a real letter and type into a live pane.
+    monkeypatch.setattr("tools.bl_dm.cli.deliver_coo_escalation_alert", lambda *a, **k: {"delivered": True})
 
     state_dir = tmp_path / "bl_dm_ux"
     config = load_config()

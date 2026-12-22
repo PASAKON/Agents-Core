@@ -847,14 +847,13 @@ def _open_or_reuse_oa_page(
         yield None, False
         return
 
-    lock_cm = None
-    try:
-        from tools.home_lock import home_lock
+    from tools.care_tab_lock import TabBusy, take_tab
 
-        lock_cm = home_lock("home:winbox:9285", purpose=f"{purpose}_{profile.account_slug}", wait_s=wait_s)
-        lock_cm.__enter__()
-    except Exception:  # noqa: BLE001
-        lock_cm = None
+    try:
+        lock_cm = take_tab(9285, purpose=f"{purpose}_{profile.account_slug}", wait_s=wait_s)
+    except TabBusy:
+        yield None, False
+        return
 
     from lib.care.browser_sender import connect_over_cdp_resilient, select_or_open_oa_tab
     from playwright.sync_api import sync_playwright
@@ -870,11 +869,7 @@ def _open_or_reuse_oa_page(
             )
             yield page, True
     finally:
-        if lock_cm is not None:
-            try:
-                lock_cm.__exit__(None, None, None)
-            except Exception:  # noqa: BLE001
-                pass
+        lock_cm.__exit__(None, None, None)
 
 
 def fetch_oa_list_local(
@@ -952,6 +947,32 @@ def read_oa_chat_local(
     cdp_port: int = 19285,
     account_slug: str = "mooniex",
     shared_session: Any | None = None,
+    chat_id: str = "",
+) -> dict[str, Any]:
+    """Read one chat; a chat that cannot be read is an error result, never an exception."""
+    try:
+        return _read_oa_chat(
+            chat_name,
+            download_media=download_media,
+            out_dir=out_dir,
+            cdp_port=cdp_port,
+            account_slug=account_slug,
+            shared_session=shared_session,
+            wanted_id=chat_id,
+        )
+    except Exception as exc:  # noqa: BLE001 -- the message can carry customer data
+        return {"ok": False, "error": f"oa_read_failed:{type(exc).__name__}"}
+
+
+def _read_oa_chat(
+    chat_name: str,
+    *,
+    download_media: bool,
+    out_dir: str | None,
+    cdp_port: int,
+    account_slug: str,
+    shared_session: Any | None,
+    wanted_id: str,
 ) -> dict[str, Any]:
     """Read-only full chat read + structured bubble direction (`in`/`out`) + optional media capture."""
     from lib.care.channels import get_channel_profile
@@ -978,8 +999,11 @@ def read_oa_chat_local(
             if profile.channel_display_name not in body_txt:
                 return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel"}
 
-        page.get_by_text(chat_name, exact=True).first.click(timeout=8000)
-        page.wait_for_timeout(2600)
+        from lib.care.browser_sender import open_chat
+
+        how = open_chat(page, bot_id=profile.bot_id, chat_id=wanted_id, name=chat_name)
+        if how in ("ambiguous", "blocked"):
+            return {"ok": False, "error": f"oa_chat_{how}"}
         active_name = page.evaluate(
             """(() => {
                 const h4 = document.querySelector('#content-secondary h4');
@@ -988,7 +1012,8 @@ def read_oa_chat_local(
                 return a ? a.innerText.split('\\n')[0].trim() : '';
             })()"""
         )
-        if active_name != chat_name.strip():
+        unnamed = how == "id" and chat_name.strip() in ("", wanted_id)
+        if active_name != chat_name.strip() and not unnamed:
             return {
                 "ok": False,
                 "error": f"header_mismatch: expected {chat_name!r}, got {active_name!r}",
@@ -1087,6 +1112,7 @@ def capture_oa_chat_screenshot_local(
     cdp_port: int = 19285,
     account_slug: str = "mooniex",
     shared_session: Any | None = None,
+    chat_id: str = "",
 ) -> str:
     """Capture a cropped PNG screenshot of `#content-secondary` (right chat pane, excluding customer list)
     for COO escalation context (`0o600` permissions)."""
@@ -1114,10 +1140,15 @@ def capture_oa_chat_screenshot_local(
                 if profile.channel_display_name not in body_txt:
                     return ""
             if chat_name.strip():
-                loc = page.get_by_text(chat_name.strip(), exact=True)
-                if loc.count() > 0:
-                    loc.first.click(timeout=8000)
-                    page.wait_for_timeout(2500)
+                from lib.care.browser_sender import open_chat
+
+                how = open_chat(page, bot_id=profile.bot_id, chat_id=chat_id, name=chat_name.strip())
+                header = page.evaluate(
+                    "() => document.querySelector('#content-secondary h4')?.innerText?.trim() || ''"
+                )
+                # Never photograph a room that is not this customer's.
+                if how not in ("id", "name") or (header != chat_name.strip() and how != "id"):
+                    return ""
             pane = page.locator("#content-secondary")
             if pane.count() > 0 and pane.first.bounding_box():
                 pane.first.screenshot(path=str(out_path))

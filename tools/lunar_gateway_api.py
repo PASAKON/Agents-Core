@@ -31,6 +31,7 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import traceback
 import threading
 import time
 from typing import Any, Callable, Mapping
@@ -50,6 +51,7 @@ from lib.channel_video_catalog import (  # noqa: E402
     sync_channel_videos,
 )
 from lib.crm.central_crm import CentralCrmStore  # noqa: E402
+from tools.care_tab_lock import TabBusy  # noqa: E402
 from tools import care_inbox, care_outbox, care_runner  # noqa: E402
 from tools.bl_dm.ledger import DMLedger  # noqa: E402
 from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
@@ -63,7 +65,8 @@ BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
 WORK_LUNAR_ROOT = Path("/opt/MoonieXHQ/Work/LunarAgent")
 DEFAULT_GATEWAY_KEY_FILE = WORK_LUNAR_ROOT / "gateway.key"
 DEFAULT_PROPOSALS_DB = WORK_LUNAR_ROOT / "state" / "skill_proposals.sqlite3"
-DEFAULT_COO_AGY_BOX = "mac:project_head-164a50c1"
+# LUNAR_COO_BOX=coo sends every alert to the COO mailbox on this host instead of an AGY room.
+DEFAULT_COO_AGY_BOX = os.environ.get("LUNAR_COO_BOX") or "mac:project_head-164a50c1"
 CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 
 ALLOWED_SKILLS: tuple[str, ...] = (
@@ -801,13 +804,17 @@ class LunarGatewayService:
                 fu_results: dict[str, Any] = {}
                 for prof in profiles:
                     slug = prof.account_slug
-                    fu_results[slug] = self.care_followup_fn(
-                        db_path=self._care_db_for(slug),
-                        account_slug=slug,
-                        live_send=live_send,
-                        coo_box=self.coo_box,
-                        hold_mooniex_rebate_cases=hold_mooniex_rebate,
-                    )
+                    try:
+                        fu_results[slug] = self.care_followup_fn(
+                            db_path=self._care_db_for(slug),
+                            account_slug=slug,
+                            live_send=live_send,
+                            coo_box=self.coo_box,
+                            hold_mooniex_rebate_cases=hold_mooniex_rebate,
+                        )
+                    except Exception as exc:  # noqa: BLE001 -- the other channels still run
+                        _log_traceback(f"followup {slug}", exc)
+                        fu_results[slug] = {"ok": False, "error": type(exc).__name__}
                 all_fu_ok = all(bool(r.get("ok", True)) for r in fu_results.values())
                 return (200 if all_fu_ok else 502), {
                     "ok": all_fu_ok,
@@ -823,6 +830,13 @@ class LunarGatewayService:
                 conn, outbox, _ = care_outbox.open_runtime(db_p, account_slug=prof.account_slug)
                 try:
                     care_runner._ensure_auxiliary_tables(conn)
+                    if live_send:
+                        try:
+                            care_outbox.sender_housekeeping(
+                                outbox, account_slug=prof.account_slug, notify_fn=self.notify_coo_fn
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            _log_traceback(f"sender housekeeping {prof.account_slug}", exc)
                     pending_ob = outbox.pending()
                     standby_rows = care_runner.list_active_care_standby(conn, now_utc=now_utc)
                     sender_on = outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) != "false"
@@ -891,7 +905,11 @@ class LunarGatewayService:
             try:
                 if live_send and needs_browser:
                     shared_session = self.oa_session_factory()
-                    shared_session.open()
+                    try:
+                        shared_session.open()
+                    except TabBusy as exc:  # drain or another job is driving the tab
+                        _log_traceback("care tab busy", exc)
+                        return 503, {"ok": False, "error": "oa_tab_busy", "code": "oa_tab_busy", "mode": mode}
                     fg_slug = shared_session.detect_foreground_channel_slug(active_profiles)
                 else:
                     fg_slug = ""
@@ -926,7 +944,11 @@ class LunarGatewayService:
                             account_slug=slug,
                             shared_session=shared_session,
                         )
-                    channel_results[slug] = self.care_batch_fn(**batch_kw)
+                    try:
+                        channel_results[slug] = self.care_batch_fn(**batch_kw)
+                    except Exception as exc:  # noqa: BLE001 -- the other channels still run
+                        _log_traceback(f"care batch {slug}", exc)
+                        channel_results[slug] = {"ok": False, "error": type(exc).__name__}
 
                 if shared_session is not None:
                     switch_events = list(shared_session.switch_events)
@@ -1374,10 +1396,19 @@ class LunarGatewayService:
                     notify_coo_fn=self.notify_coo_fn,
                 )
             except Exception as exc:
+                _log_traceback("watchdog run", exc)
                 return 502, {"ok": False, "error": f"watchdog_failed:{type(exc).__name__}", "code": "watchdog_error"}
             return (200 if wd_res.get("ok", True) else 502), wd_res
 
         return 404, {"ok": False, "error": f"route_not_found:{m}:{path}", "code": "not_found"}
+
+
+def _log_traceback(what: str, exc: BaseException) -> None:
+    """Exception type and stack frames only: messages can carry customer data."""
+    sys.stderr.write(
+        f"[lunar-gateway] {what} failed: {type(exc).__name__}\n"
+        + "".join(traceback.format_tb(exc.__traceback__))
+    )
 
 
 def make_http_handler(service: LunarGatewayService) -> type[BaseHTTPRequestHandler]:
@@ -1399,7 +1430,11 @@ def make_http_handler(service: LunarGatewayService) -> type[BaseHTTPRequestHandl
                     self._send_json(400, {"ok": False, "error": "invalid_json", "code": "bad_json"})
                     return
             hdrs = {k: v for k, v in self.headers.items()}
-            status, resp = service.dispatch(self.command, self.path, hdrs, body)
+            try:
+                status, resp = service.dispatch(self.command, self.path, hdrs, body)
+            except Exception as exc:  # noqa: BLE001 -- answer the caller, never drop the connection
+                _log_traceback(f"{self.command} {self.path.split('?')[0]}", exc)
+                status, resp = 500, {"ok": False, "error": f"internal:{type(exc).__name__}", "code": "internal_error"}
             self._send_json(status, resp)
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
