@@ -594,6 +594,28 @@ working copy, and both are correct" — the first story's `Element/Character|Loc
 listed 0 files (2026-09-23), so the Mac folder was the only copy; a disk clear-up
 deleted it and it came back from the iCloud Trash, 23/23 by md5.
 
+## TikTok & Client Episodes (`MYPASAKON`, `BLACK LIQUIDITY`, per-clip channels): Standard `Edit Kit/` & Post-Draft Disk Cleanup (CEO 2026-12-14, `Q-20261213-1754-0163`)
+
+CEO ruling (`Q-20261213-1754-0163`, co-designed across `MYPASAKON` & `BLACK LIQUIDITY`): *"เมื่อส่งลง Tiktok Draft แล้ว ให้เคลียร์พื้นที่และสำรองไฟล์ลง GDrive ได้เลย แล้วถ้าลูกค้าต้องแก้ ก็ค่อยโหลดมาปรับแก้"* + *"อนุมัติแผนร่วมทั้งหมด + สำรอง Edit Kit"*.
+
+1. **Standard 4-Subfolder Episode Layout (`ALL DRAFT/<CHANNEL>/<Episode Title>/`, pre-approved for every episode without re-asking):**
+   - `Script` (Google Doc) + `_MANIFEST.json` at the episode root.
+   - `Audio/` — Raw voice + approved master (`voice-approved-master.mp3`/`.wav`) + phrase/TTS takes & timings (`edl_spec.json`, `cues-approved.json`, `whisper-segments.json`, `voice-takes.tar.gz`) so revising 1 spoken sentence never requires re-generating or re-trimming the whole episode.
+   - `AI Drafts/` — Paid Lipsync clips (`lipsync/*.mp4`) and episode-specific screen captures (`footage/*.mp4`).
+   - **`Edit Kit/`** — The complete portable code & plate package required to re-render a targeted revision in 1–2 minutes across `Mac`, `Contabo`, or `Winbox` with `$0.00` extra AI spend:
+     - Render & timeline code (`render.py` / `build.py`, `edit.tsv` / `beats.json`, `graphics.cjs` / `cmo-art.mjs`, `compose.html`, `styles.css`, `PALETTE.md`, `EDIT-HANDOFF.md`, `BUILD.md`).
+     - **`Pure-Art.jpg` + `cover.html`** (clean cover background art *before* text compositing, so cover copy edits render in 2 seconds without new ImageGen spend).
+     - **`plates.tar.gz` + `plates.manifest.json`** (episode web/news captures, redacted evidence stills, DOM `highlights.json` rects, fonts, and trimmed non-catalogue inserts packed as one tarball `~15–250 MB` to avoid Drive per-file rate limits and live-webpage drift; folds `real/` captures inside `Edit Kit/`).
+     - **`SHARED_ASSETS.json`** (records `drive_id`, `md5`, and `local_rel_path` for shared `ALL Assets` / `AI Assets` / `SFX` items — **never** re-upload central library B-roll or BGM into per-episode folders).
+   - `Finals/` — Clean deliverables ONLY (`<Episode>-Final.mp4`, `<Episode>-Cover.jpg`, `description.txt`). Never mix `.py`/`.cjs`/`.tsv` code into `Finals/`.
+2. **Mandatory Cross-OS Portability in `Edit Kit/`:**
+   - Never hardcode host-specific binary or module paths (`/Users/gob/...`, `/Applications/Google Chrome.app/...`, `/tmp/bl-...`, `winbox:ep*-render`). Resolve `CHROME_BIN` and `PUPPETEER_MODULE_PATH` via `python3 Agents/Core/tools/episode_kit.py env --export` and use relative media paths (`../Audio/`, `../AI Drafts/`, `./plates/`).
+3. **Trigger — Immediate Archive, MD5 Read-Back, and 3-Host Disk Wipe (`tools/episode_kit.py`):**
+   - Immediately after an episode reaches **TikTok Draft (`SEND_TO_USER_INBOX`)** OR **client review link delivery** (`Bitunix`, broker campaigns):
+     1. Run `python3 Agents/Core/tools/episode_kit.py archive --drive-episode <folder_id> ...` to upload `Audio/`, `AI Drafts/`, `Edit Kit/`, and `Finals/`, verifying **every** uploaded file's `md5Checksum` read back directly by Drive `file_id` (Rule 12) and keeping prior versions under `_v2`, `_v3` suffixes (Rule 11).
+     2. Once 100% of MD5s verify, immediately clear the episode's local working directories across **all 3 hosts** (`Mac` `Work/<ep>`, `Contabo` `Work/<ep>`, and `Winbox` `<ep>-render/`) and log to `~/.claude/logs/drive-archive.log`. Never stage multi-hundred-MB render folders in Contabo `/tmp/`.
+   - If the client or CEO later requests a revision, restore on demand with `python3 Agents/Core/tools/episode_kit.py pull --drive-episode <folder_id> --dest Work/<ep>`, apply the targeted edit, upload the new revision as `_v2` / `-V2`, and wipe local scratch again.
+
 ### When the CEO defines a new folder or gives a new rule
 1. A rule goes in this file (the Hard rules list or its branch section); a
    folder's row and tree line go in the map, same turn (rule 6).
