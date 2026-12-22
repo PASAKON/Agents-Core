@@ -261,6 +261,9 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
 AUTO_UNLOCK_REASONS = ("logout", "captcha")
 _UNLOCK_PROBE_FLAG = "care_unlock_probe_at"
 _UNLOCK_PROBE_EVERY_S = 240
+# A second captcha within a day waits for a person: unlocking again would keep provoking LINE.
+_CAPTCHA_UNLOCK_FLAG = "care_captcha_unlock_at"
+_CAPTCHA_UNLOCK_EVERY_S = 24 * 3600
 _WAIT_ALERT_AFTER_S = 15 * 60
 _STALE_SENDING_AFTER_S = 15 * 60
 
@@ -283,10 +286,8 @@ def _stop_was_automatic(outbox: Any) -> bool:
             "SELECT key, updated_at FROM care_state WHERE key IN (?, ?)", (SENDER_ENABLED_FLAG, KILL_REASON_FLAG)
         ).fetchall()
     )
-    # The automatic stop writes both together. A switch written later was turned off by someone.
-    return _age_s(stamps[KILL_REASON_FLAG], datetime.now(timezone.utc)) - _age_s(
-        stamps[SENDER_ENABLED_FLAG], datetime.now(timezone.utc)
-    ) < 60
+    # The automatic stop writes both with one timestamp. A person's switch has its own.
+    return stamps[KILL_REASON_FLAG] == stamps[SENDER_ENABLED_FLAG]
 
 
 def probe_oa_tab(account_slug: str, *, local_cdp_port: int = 19285, winbox_cdp_port: int = 9285) -> bool:
@@ -342,7 +343,11 @@ def sender_housekeeping(
             "arrived, so it will not be resent. Please check the chat."
         )
 
-    if _stop_was_automatic(outbox) and _age_s(outbox.get_flag(_UNLOCK_PROBE_FLAG) or "1970-01-01", now) >= _UNLOCK_PROBE_EVERY_S:
+    captcha_again = (
+        outbox.get_flag(KILL_REASON_FLAG) == "captcha"
+        and _age_s(outbox.get_flag(_CAPTCHA_UNLOCK_FLAG) or "1970-01-01", now) < _CAPTCHA_UNLOCK_EVERY_S
+    )
+    if not captcha_again and _stop_was_automatic(outbox) and _age_s(outbox.get_flag(_UNLOCK_PROBE_FLAG) or "1970-01-01", now) >= _UNLOCK_PROBE_EVERY_S:
         outbox.set_flag(_UNLOCK_PROBE_FLAG, now.isoformat())
         try:
             back = bool((probe_fn or probe_oa_tab)(account_slug))
@@ -351,8 +356,9 @@ def sender_housekeeping(
             back = False
         if back and _stop_was_automatic(outbox):  # a person may have stopped it while we looked
             reason = outbox.get_flag(KILL_REASON_FLAG)
-            outbox.set_flag(SENDER_ENABLED_FLAG, "true")
-            outbox.set_flag(KILL_REASON_FLAG, f"auto_reenabled:{reason}")
+            if reason == "captcha":
+                outbox.set_flag(_CAPTCHA_UNLOCK_FLAG, now.isoformat())
+            outbox.set_flags({SENDER_ENABLED_FLAG: "true", KILL_REASON_FLAG: f"auto_reenabled:{reason}"})
             outbox.clear_flag(KILL_ALERT_FLAG)
             outbox.clear_flag(LOGOUT_ALERT_FLAG)
             result["unlocked"] = True

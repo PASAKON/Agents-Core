@@ -65,6 +65,18 @@ def test_name_is_the_fallback_and_must_be_unique():
     assert bs.open_chat(_Page(names=["Synth One"]), bot_id=BOT, chat_id=CID, name="Synth One") == "name"
 
 
+def test_a_namesake_behind_another_id_is_refused():
+    page = _Page(names=["Synth One"])
+    click = _Loc.click
+
+    def open_other(self, **k):
+        click(self, **k)
+        self.page.url = f"https://chat.line.biz/{BOT}/chat/U" + "2" * 32
+
+    page.get_by_text = lambda text, exact=False: type("L", (_Loc,), {"click": open_other})(page, text)
+    assert bs.open_chat(page, bot_id=BOT, chat_id=CID, name="Synth One") == "ambiguous"
+
+
 def test_wrong_header_in_the_id_room_is_a_mismatch():
     driver = bs.WinboxPlaywrightDriver(bot_id=BOT, prebound_page=_Page(rooms={CID: "Somebody Else"}))
     driver.bind_expected_recipient(CID, "Synth Person")

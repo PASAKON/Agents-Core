@@ -893,6 +893,9 @@ def open_chat(pg, *, bot_id: str, chat_id: str, name: str, timeout_ms: int = 800
             return "ambiguous"
         pg.get_by_text(name, exact=True).first.click(timeout=timeout_ms)
         pg.wait_for_timeout(2500)
+        opened = re.search(r"/chat/(U[0-9a-f]{32})", str(pg.url or ""))
+        if opened and _LINE_ID_RE.fullmatch(chat_id or "") and opened.group(1) != chat_id:
+            return "ambiguous"  # someone else with the same display name
     finally:
         if searching:
             search.fill("")
@@ -1529,8 +1532,9 @@ class BrowserSender:
         return "deferred_logged_out"
 
     def _trip_kill_switch(self, trigger: str) -> None:
-        self.outbox.set_flag(SENDER_ENABLED_FLAG, "false")
-        self.outbox.set_flag(KILL_REASON_FLAG, trigger)
+        # Already off: keep the reason, a person may have stopped it while we were in the chat.
+        if self.outbox.get_flag(SENDER_ENABLED_FLAG) != "false":
+            self.outbox.set_flags({SENDER_ENABLED_FLAG: "false", KILL_REASON_FLAG: trigger})
         if self.outbox.set_flag_once(KILL_ALERT_FLAG, trigger):
             self.alert_coo(f"care browser sender kill switch tripped: {trigger}. Log in or clear it at {RELAY_URL}")
 

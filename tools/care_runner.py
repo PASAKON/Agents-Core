@@ -788,7 +788,8 @@ def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[...,
         chat = _read_chat(read_fn, name, str(thread.get("sender_id") or ""))
         if not chat.get("ok"):
             read_errors.append(str(chat.get("error")))
-            sys.stderr.write(f"[care] one OA chat could not be read, skipped: {chat.get('error')}\n")
+            # The part after ":" can hold display names.
+            sys.stderr.write(f"[care] one OA chat could not be read, skipped: {str(chat.get('error')).split(':')[0]}\n")
             continue
         read_count += 1
 
@@ -859,7 +860,7 @@ def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[...,
             }
         )
     if read_errors and not read_count:  # nothing readable at all: the tab itself is the problem
-        raise RuntimeError(f"oa_fallback_read_failed:{read_errors[0]}")
+        raise RuntimeError(f"oa_fallback_read_failed:{read_errors[0].split(':')[0]}")
     return rows
 
 

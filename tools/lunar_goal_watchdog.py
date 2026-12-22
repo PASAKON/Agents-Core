@@ -364,29 +364,31 @@ def _deliver_tiktok_dm(*, handle: str, channel_slug: str, text: str, state_dir: 
     def refuse(code: str) -> dict[str, Any]:
         return {"ok": False, "error": code, "code": code}
 
-    has_ledger = (state_dir / "bl_dm.sqlite3").is_file()
-    if has_ledger:
-        with DMLedger(state_dir) as ledger:
-            conv = ledger.get_conversation(user_handle=handle)
-            if conv is not None:
-                now = datetime.now(timezone.utc)
-                # A person owns this thread, it is finished, or we wrote within 24 h.
-                last_out = _parse_iso_utc(str(conv.get("last_out_at") or ""))
-                if (
-                    conv.get("needs_human")
-                    or conv.get("stage") == "done"
-                    or (last_out is not None and (now - last_out).total_seconds() < 86400)
-                ):
-                    return refuse("recent_outbound")
-                in_row = ledger._conn.execute(
-                    "SELECT MAX(ts) FROM messages WHERE conversation_id=? AND direction='in'",
-                    (int(conv["id"]),),
-                ).fetchone()
-                last_in = _parse_iso_utc(str(in_row[0])) if in_row and in_row[0] else None
-                if last_in is not None and (now - last_in).total_seconds() > 47.5 * 3600:
-                    return refuse("tiktok_48h_window_closed")
+    # Without a record none of the holds below can be checked, so nothing is sent.
+    if not (state_dir / "bl_dm.sqlite3").is_file():
+        return refuse("no_dm_record")
+    with DMLedger(state_dir) as ledger:
+        conv = ledger.get_conversation(user_handle=handle)
+        if conv is None:
+            return refuse("no_dm_record")
+        now = datetime.now(timezone.utc)
+        # A person owns this thread, it is finished, or we wrote within 24 h.
+        last_out = _parse_iso_utc(str(conv.get("last_out_at") or ""))
+        if (
+            conv.get("needs_human")
+            or conv.get("stage") == "done"
+            or (last_out is not None and (now - last_out).total_seconds() < 86400)
+        ):
+            return refuse("recent_outbound")
+        in_row = ledger._conn.execute(
+            "SELECT MAX(ts) FROM messages WHERE conversation_id=? AND direction='in'",
+            (int(conv["id"]),),
+        ).fetchone()
+        last_in = _parse_iso_utc(str(in_row[0])) if in_row and in_row[0] else None
+        if last_in is not None and (now - last_in).total_seconds() > 47.5 * 3600:
+            return refuse("tiktok_48h_window_closed")
 
-    typing = False
+    dm = None
     try:
         with BlDmBrowser(
             config=load_config(ROOT / "config" / "bl-dm.yaml"),
@@ -395,33 +397,36 @@ def _deliver_tiktok_dm(*, handle: str, channel_slug: str, text: str, state_dir: 
             lock_purpose="lunar-goal-watchdog",
             lock_wait_s=20,
         ) as browser:
-            browser._ensure_page()  # a connect failure here is known to be before any send
-            typing = True
+            browser._ensure_page()
+            dm = browser
             sent = browser.send_dm(handle, text, allow_existing=True, allow_after_out=True)
     except HomeLockHeld:
         return refuse("lock_busy")
-    except DmRefused as exc:  # raised before the first keystroke
+    except DmRefused as exc:
+        if dm is not None and dm.send_clicked:  # a later part was refused; the first one is out
+            return refuse("send_unconfirmed")
         return refuse("dm_blocked" if exc.kind in ("blocked", "dm_privacy_blocked") else exc.kind)
     except Exception as exc:  # noqa: BLE001
         _log_failure("tiktok dm send", exc)
-        return refuse("send_unconfirmed" if typing else "browser_unavailable")
+        if dm is None:
+            return refuse("browser_unavailable")
+        return refuse("send_unconfirmed" if dm.send_clicked else f"not_sent:{type(exc).__name__}")
     if sent.get("status") != "sent" or not sent.get("sent_parts"):
         return refuse("send_unconfirmed")
 
-    if has_ledger:
-        try:
-            with DMLedger(state_dir) as ledger:
-                conv = ledger.upsert_conversation(handle, stage="replied")
-                ledger.record_message(
-                    conversation_id=int(conv["id"]),
-                    user_handle=handle,
-                    direction="out",
-                    mode="defense",
-                    text=text,
-                    status="sent",
-                )
-        except Exception as exc:  # noqa: BLE001 -- the DM is out; never report it as unsent
-            _log_failure("tiktok ledger record", exc)
+    try:
+        with DMLedger(state_dir) as ledger:
+            conv = ledger.upsert_conversation(handle, stage="replied")
+            ledger.record_message(
+                conversation_id=int(conv["id"]),
+                user_handle=handle,
+                direction="out",
+                mode="defense",
+                text=text,
+                status="sent",
+            )
+    except Exception as exc:  # noqa: BLE001 -- the DM is out; never report it as unsent
+        _log_failure("tiktok ledger record", exc)
     return {"ok": True, "platform": "tiktok_dm", "channel_slug": channel_slug}
 
 

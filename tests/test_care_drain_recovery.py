@@ -85,19 +85,37 @@ def test_waiting_row_is_alerted_once(box):
 ])
 def test_only_an_automatic_stop_is_undone(box, reason, tab_back, enabled):
     _db, outbox = box
-    outbox.set_flag(care_outbox.SENDER_ENABLED_FLAG, "false")
-    outbox.set_flag(care_outbox.KILL_REASON_FLAG, reason)
+    outbox.set_flags({care_outbox.SENDER_ENABLED_FLAG: "false", care_outbox.KILL_REASON_FLAG: reason})
     care_outbox.sender_housekeeping(outbox, account_slug="mooniex", notify_fn=lambda _m: None,
                                     probe_fn=lambda _slug: tab_back)
     assert outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) == enabled
 
 
-def test_a_later_stop_by_a_person_stays(box):
+def test_a_second_captcha_within_a_day_waits_for_a_person(box):
     _db, outbox = box
-    old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    now = datetime.now(timezone.utc)
+    seen = []
+    for hours in (0, 2, 25):
+        outbox.set_flags({care_outbox.SENDER_ENABLED_FLAG: "false", care_outbox.KILL_REASON_FLAG: "captcha"})
+        care_outbox.sender_housekeeping(outbox, account_slug="mooniex", notify_fn=lambda _m: None,
+                                        probe_fn=lambda _slug: True, now=now + timedelta(hours=hours))
+        seen.append(outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG))
+    assert seen == ["true", "false", "true"]
+
+
+def test_a_trip_does_not_overwrite_a_stop_by_a_person(box):
+    _db, outbox = box
+    outbox.set_flags({care_outbox.SENDER_ENABLED_FLAG: "false", care_outbox.KILL_REASON_FLAG: "stopped_by_a_person"})
+    sender = care_outbox.BrowserSender.__new__(care_outbox.BrowserSender)
+    sender.outbox, sender.alert_coo = outbox, lambda _m: None
+    sender._trip_kill_switch("captcha")
+    assert outbox.get_flag(care_outbox.KILL_REASON_FLAG) == "stopped_by_a_person"
+
+
+def test_a_stop_by_a_person_stays(box):
+    _db, outbox = box
     outbox.set_flag(care_outbox.KILL_REASON_FLAG, "captcha")
-    outbox.conn.execute("UPDATE care_state SET updated_at=?", (old,))
-    outbox.set_flag(care_outbox.SENDER_ENABLED_FLAG, "false")
+    outbox.set_flag(care_outbox.SENDER_ENABLED_FLAG, "false")      # seconds later, with its own timestamp
     care_outbox.sender_housekeeping(outbox, account_slug="mooniex", notify_fn=lambda _m: None,
                                     probe_fn=lambda _slug: True)
     assert outbox.get_flag(care_outbox.SENDER_ENABLED_FLAG) == "false"

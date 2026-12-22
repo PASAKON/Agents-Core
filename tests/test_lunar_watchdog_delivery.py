@@ -22,6 +22,7 @@ def _iso(delta: timedelta) -> str:
 class _FakeBrowser:
     sent: list = []
     outcome: object = None
+    send_clicked = False
 
     def __init__(self, **_kw):
         pass
@@ -44,7 +45,7 @@ class _FakeBrowser:
 
 @pytest.fixture
 def browser(monkeypatch):
-    _FakeBrowser.sent, _FakeBrowser.outcome = [], None
+    _FakeBrowser.sent, _FakeBrowser.outcome, _FakeBrowser.send_clicked = [], None, False
     monkeypatch.setattr(dm_browser, "BlDmBrowser", _FakeBrowser)
     return _FakeBrowser
 
@@ -77,10 +78,17 @@ def test_tiktok_dm_is_sent_and_recorded(tmp_path, browser):
 def test_closed_window_and_send_errors_are_coded(tmp_path, browser):
     _ledger(tmp_path, "synth_old", in_age_h=60)
     assert _deliver(tmp_path, "synth_old")["code"] == "tiktok_48h_window_closed"
+    assert _deliver(tmp_path, "synth_new")["code"] == "no_dm_record"
+    assert _deliver(tmp_path / "nowhere", "synth_new")["code"] == "no_dm_record"
+    _ledger(tmp_path, "synth_new")
     browser.outcome = dm_browser.DmRefused("dm_privacy_blocked")
     assert _deliver(tmp_path, "synth_new")["code"] == "dm_blocked"
-    browser.outcome = RuntimeError("page closed")
-    assert _deliver(tmp_path, "synth_new")["code"] == "send_unconfirmed"
+    browser.outcome = dm_browser.LiveGateBlocked("no key")
+    assert _deliver(tmp_path, "synth_new")["code"] == "not_sent:LiveGateBlocked"
+    browser.send_clicked = True
+    for outcome in (RuntimeError("page closed"), dm_browser.DmRefused("blocked")):
+        browser.outcome = outcome
+        assert _deliver(tmp_path, "synth_new")["code"] == "send_unconfirmed"
     assert browser.sent == []
 
 

@@ -202,10 +202,15 @@ class Outbox:
         return r[0] if r else None
 
     def set_flag(self, key: str, value: str) -> None:
-        self.conn.execute(
+        self.set_flags({key: value})
+
+    def set_flags(self, flags: dict[str, str]) -> None:
+        """Write several flags at once, with one shared timestamp."""
+        ts = self._ts()
+        self.conn.executemany(
             "INSERT INTO care_state (key,value,updated_at) VALUES (?,?,?)"
             " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            (key, value, self._ts()))
+            [(key, value, ts) for key, value in flags.items()])
         self.conn.commit()
 
     def clear_flag(self, key: str) -> None:
