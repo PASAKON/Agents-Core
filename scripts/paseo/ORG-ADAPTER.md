@@ -32,18 +32,23 @@ Pass with `--env`: `CXO_ROLE`, `CXO_SESSION`, `CXO_SESSION_ID`, `ORG_PH_ROLES`, 
 a CTO; `WORKER_TASK_ID`, `WORKER_ROLE` for workers. A PH must not get `CTO_SESSION_ID`, so the
 daemon's own environment must hold none of these (a systemd or launchd start gives that).
 
-They survive a switch, by reading the source (not verified by a live test):
-`agent-manager.ts` `switchAgentProviderUnlocked` builds the target from the same env:
-`{ env: source.launchEnv }` (line 3852), `source.launchEnv,` passed to `buildLaunchContext` (3869),
-and `launchEnv: source.launchEnv,` when registering the new session (3962). `source.launchEnv` is
-`live.launchEnv` (1537) or `storedRecord.launchEnv` (1560). Paseo adds `PASEO_AGENT_ID`,
-`PASEO_AGENT_CWD`, `PASEO_WORKSPACE_ID` itself (1290-1305).
+Claude to AGY: verified on 0.22.1 (23 Dec). `paseo run --env PASEO_KIT_PROBE=…` on Claude, then
+`switchAgentProvider` to AGY (`agy acp`, API key mode): AGY's shell printed the same value.
+Codex: not verified (no quota until 27 Dec). The source agrees: `switchAgentProviderUnlocked`
+passes `source.launchEnv` to the config (`agent-manager.ts:3852`), to `buildLaunchContext` (3869)
+and to the new session (3962). Paseo adds `PASEO_AGENT_ID`, `PASEO_AGENT_CWD`,
+`PASEO_WORKSPACE_ID` itself (1290-1305).
+
+In an AGY conversation `tools/ask_run.py` `resolve_requester` already keeps role cto/cmo when
+`CXO_SESSION_ID` or `CTO_SESSION_ID` is set. Only wording says otherwise: `AGENTS.md` item 1,
+`scripts/hook-inbox.py` `_build_agy_notice` and the docstring rule of `tools/agy_card_run.py`
+`resolve_identity`. That change is a separate PR waiting for the CEO.
 
 ## 3. Secrets must not be in the per-agent env
 
 `--env` values are written to disk in Paseo's agent record (`agent-storage.ts:115`
-`launchEnv: z.record(...)`) and follow the chat to every provider, including a paid or third-party
-one. So `--env` carries identity only. Never `ORG_DB_URL`, tokens or keys.
+`launchEnv: z.record(...)`; seen in `home/agents/<cwd>/<id>.json` in the test) and follow the chat
+to every provider, including a paid or third-party one. So `--env` carries identity only. Never `ORG_DB_URL`, tokens or keys.
 
 Instead: org providers in `config.json` (`org-claude`, `org-codex`, `org-agy`) whose command is a
 wrapper that fetches at process start and then execs the CLI, e.g.
@@ -109,7 +114,7 @@ so the rule has to be in the session's brief and in `AGENTS.md`.
 
 ## Open before building
 
-1. Live test of a switch with `--env` set, reading the variables from the new provider's shell.
+1. The same `--env` switch test for Codex.
 2. Wrapper as provider command for claude, codex and `agy acp`.
 3. Whether Paseo's Claude sessions appear in `scripts/live-sessions.sh` and accept `SendMessage`.
 4. Hook port or a provider limit for Codex and AGY (CTO decision).

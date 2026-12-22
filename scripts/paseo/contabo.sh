@@ -8,7 +8,7 @@
 
 HOST=contabo
 BASE="${PASEO_KIT_BASE:-/opt/mooniex-paseo}"
-DEFAULT_SINK=infisical
+DEFAULT_SINK="hash"
 UNIT_NAME=mooniex-paseo.service
 UNIT="${PASEO_KIT_SYSTEMD_DIR:-/etc/systemd/system}/$UNIT_NAME"
 MEMINFO="${PASEO_KIT_MEMINFO:-/proc/meminfo}"
@@ -90,8 +90,8 @@ host_write_service() {
 Description=Paseo daemon (scripts/paseo/contabo.sh)
 After=network-online.target tailscaled.service
 Wants=network-online.target
-StartLimitIntervalSec=600
-StartLimitBurst=5
+# No start limit: after a reboot tmux may come up well after this unit, which then keeps retrying.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -106,7 +106,7 @@ ExecStartPre=/usr/bin/tmux list-sessions
 ExecStartPre=$NODE $BASE/kit.mjs check-config $BASE/home/config.json
 ExecStart=$NODE $BASE/app/node_modules/@getpaseo/cli/bin/paseo daemon run --home $BASE/home
 Restart=on-failure
-RestartSec=30
+RestartSec=60
 TimeoutStopSec=30
 KillMode=control-group
 MemoryHigh=$MEMORY_HIGH

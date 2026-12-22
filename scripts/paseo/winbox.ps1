@@ -6,13 +6,16 @@
 # It never touches terminal64.exe, MoonieX-EA-* tasks or games, and never reboots.
 param(
     [Parameter(Position = 0)][string]$Command = "",
-    [string]$Sink = "infisical",
+    [string]$Sink = "hash",
+    [string]$PasswordHash = "",
     [switch]$RotatePassword,
     [switch]$Yes,
     [switch]$KeepHome
 )
 
 $ErrorActionPreference = "Stop"
+# cmd.exe over ssh keeps single quotes as part of the argument.
+$PasswordHash = $PasswordHash.Trim("'")
 $TaskName = "MooniexPaseo"
 $Kit = $PSScriptRoot
 $Repo = (Resolve-Path (Join-Path $Kit "..\..")).Path
@@ -22,6 +25,7 @@ $Config = Join-Path $PaseoHome "config.json"
 $Manifest = Join-Path $Base "manifest.json"
 $App = Join-Path $Base "app"
 $RunCmd = Join-Path $Base "run.cmd"
+$NpmCache = Join-Path $Base "npm-cache"
 $Cli = Join-Path $App "node_modules\@getpaseo\cli\bin\paseo"
 $CodexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
 $CodexToml = Join-Path $CodexHome "config.toml"
@@ -81,15 +85,32 @@ function Get-Problems {
     if ((Test-Path $Base) -and -not (Test-Path $Manifest) -and (Get-ChildItem $Base -Force)) {
         $problems += "$Base exists and has no manifest from this kit"
     }
-    if ($RotatePassword -or -not (Test-HasPassword)) {
-        if ($Sink -ne "infisical") { $problems += "password store: only infisical exists on winbox" }
+    if ($PasswordHash) {
+        if ($Sink -ne "hash") { $problems += "password: -PasswordHash goes with -Sink hash" }
+        if ($PasswordHash -cnotmatch '^\$2[aby]\$12\$[./A-Za-z0-9]{53}\z') {
+            $problems += "password: -PasswordHash is not a bcrypt cost-12 hash"
+        }
+    }
+    $needsPassword = $RotatePassword -or -not (Test-HasPassword)
+    if ($needsPassword -and $Sink -eq "hash") {
+        if (-not $PasswordHash) {
+            $problems += "password: no -PasswordHash. On the Mac run: bash scripts/paseo/mac.sh make-password winbox"
+        }
+    } elseif ($needsPassword) {
+        if ($Sink -ne "infisical") { $problems += "password store: only hash or infisical exist on winbox" }
         if (-not $env:PASEO_INFISICAL_PROJECT) {
             $problems += "password store: set PASEO_INFISICAL_PROJECT (a CEO decision, see README)"
         }
         if (-not (Get-Command python.exe -ErrorAction SilentlyContinue)) { $problems += "password store: python.exe not found" }
     }
-    if ((Test-PortBusy) -and -not (Test-Running)) { $problems += "port: something else listens on $Port" }
     return $problems
+}
+
+# install starts nothing, so a busy port only matters to start.
+function Show-PortNote {
+    if ((Test-PortBusy) -and -not (Test-Running)) {
+        Write-Output "NOTE: something already listens on port $Port; start will refuse until it is free."
+    }
 }
 
 function Show-Plan {
@@ -98,10 +119,15 @@ function Show-Plan {
     Write-Output "install would:"
     Write-Output "  create $Base with manifest.json, kit.mjs, app\, home\, run.cmd"
     Write-Output "  npm.cmd ci --ignore-scripts in $App, then run the node-pty and esbuild install scripts"
-    Write-Output "  generate a random daemon password, store it with sink $Sink, write only its hash (kept if already set)"
+    if ($Sink -eq "hash") {
+        Write-Output "  write the hash given with -PasswordHash (an existing password is kept if none is given)"
+    } else {
+        Write-Output "  generate a random daemon password, store it with sink $Sink, write only its hash (kept if already set)"
+    }
     Write-Output "  register scheduled task $TaskName (no trigger, limited rights, below-normal priority)"
     Write-Output "  write $Config with listen $(Get-TailscaleIp):$Port, relay off"
     Write-Output "start would: run the task. stop would: paseo daemon stop. No reboot, no firewall change."
+    Show-PortNote
     $problems = @(Get-Problems)
     if ($problems.Count -eq 0) { Write-Output "preflight: OK" }
     else {
@@ -111,6 +137,7 @@ function Show-Plan {
 }
 
 function Set-DaemonPassword {
+    if ($PasswordHash) { Invoke-Kit set-hash $Config $PasswordHash; return }
     if ((Test-HasPassword) -and -not $RotatePassword) { Write-Output "password: already set, kept"; return }
     $expires = (Get-Date).AddDays(365).ToString("yyyy-MM-dd")
     $python = (Get-Command python.exe).Source
@@ -130,7 +157,7 @@ function Install-App {
     $npm = Join-Path (Split-Path $Node) "npm.cmd"
     Push-Location $App
     try {
-        & $npm ci --ignore-scripts --omit=dev --no-audit --no-fund
+        & $npm ci --ignore-scripts --omit=dev --no-audit --no-fund --cache $NpmCache
         if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
         Set-Location (Join-Path $App "node_modules\node-pty")
         & $Node scripts\prebuild.js
@@ -145,16 +172,18 @@ function Install-App {
         if ($LASTEXITCODE -ne 0) { throw "node-pty does not load" }
     } finally { Pop-Location }
     Set-Content $stampFile $stamp
+    if (Test-Path $NpmCache) { Remove-Item $NpmCache -Recurse -Force }
 }
 
 function Install-Paseo {
     if ((Test-Path $Manifest) -and (Test-Running)) { Write-Output "Already installed and running; nothing changed."; return }
     $problems = @(Get-Problems)
     if ($problems.Count -gt 0) { throw ("REFUSED:`n  - " + ($problems -join "`n  - ")) }
+    Show-PortNote
     $madeBase = -not (Test-Path $Base)
     New-Item -ItemType Directory -Force $Base, $PaseoHome | Out-Null
     Invoke-Kit manifest-init $Manifest winbox $Base
-    $made = @($App, $PaseoHome, (Join-Path $Base "kit.mjs"), $RunCmd)
+    $made = @($App, $PaseoHome, (Join-Path $Base "kit.mjs"), $RunCmd, $NpmCache)
     if ($madeBase) { $made += $Base }
     Invoke-Kit manifest-add $Manifest @made
     Install-App
@@ -220,7 +249,7 @@ function Uninstall-Paseo {
     }
     if ($KeepHome) { Invoke-Kit remove-files $Manifest --keep-home }
     else { Invoke-Kit remove-files $Manifest }
-    Write-Output "The password entry in Infisical is not deleted (permanent deletion is the CEO's call)."
+    Write-Output "The password kept elsewhere (Mac Keychain or Infisical) is not deleted from here."
 }
 
 switch ($Command) {

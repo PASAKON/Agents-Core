@@ -95,6 +95,28 @@ async function setPassword(configFile, app, sink, rest) {
   process.stdout.write("password stored, hash written to config\n");
 }
 
+// Exactly what Paseo's own hasher writes (bcrypt, cost 12).
+const BCRYPT = /^\$2[aby]\$12\$[./A-Za-z0-9]{53}$/;
+
+function setHash(configFile, hash) {
+  if (!BCRYPT.test(hash ?? "")) die("that is not a bcrypt cost-12 password hash");
+  if (!fs.existsSync(configFile)) die("render the config first");
+  const config = readJson(configFile);
+  config.daemon = { ...config.daemon, auth: { ...config.daemon?.auth, password: hash } };
+  writeJson(configFile, config);
+  process.stdout.write("password hash written to config\n");
+}
+
+// Mac only: a password for another machine. It stays in this Keychain; only the hash is printed.
+async function makePassword(app, name, replace) {
+  const found = spawnSync("security", ["find-generic-password", "-a", name, "-s", name], { stdio: "ignore" });
+  if (found.status === 0 && !replace) die(`Keychain already has ${name}; use --rotate-password to replace it`);
+  const hash = await loadHasher(app);
+  const password = newPassword();
+  deliver(password, "keychain", [name]);
+  process.stdout.write(`${hash(password)}\n`);
+}
+
 // ---- manifest: what this kit made, so uninstall removes only that ----
 
 const manifestPath = (p) => path.resolve(p);
@@ -120,7 +142,9 @@ function removeFiles(file, args) {
   const foreign = m.created.filter((p) => !inside(p, base) && !allowed.includes(p) && p !== base);
   if (foreign.length) die(`manifest names paths this kit never writes, nothing removed: ${foreign.join(", ")}`);
   for (const p of m.created) {
-    if (p === base || (keepHome && p === path.join(base, "home"))) continue;
+    // Keychain markers stay with the kept password, so a later full uninstall still finds it.
+    const kept = p === path.join(base, "home") || (path.dirname(p) === base && path.basename(p).startsWith("keychain-entry"));
+    if (p === base || (keepHome && kept)) continue;
     fs.rmSync(p, { recursive: true, force: true });
     process.stdout.write(`removed ${p}\n`);
   }
@@ -205,6 +229,12 @@ switch (command) {
     break;
   case "set-password":
     await setPassword(a[0], a[1], a[2], a.slice(3));
+    break;
+  case "set-hash":
+    setHash(a[0], a[1]);
+    break;
+  case "make-password":
+    await makePassword(a[0], a[1], a[2] === "--replace");
     break;
   case "manifest-init":
     if (!fs.existsSync(a[0])) writeJson(a[0], { kit: "scripts/paseo", host: a[1], base: manifestPath(a[2]), created: [] });

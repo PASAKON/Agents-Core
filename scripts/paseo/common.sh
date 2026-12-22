@@ -81,9 +81,25 @@ check_base() {
 # shellcheck disable=SC2016  # a literal bcrypt prefix
 has_password() { [ -f "$BASE/home/config.json" ] && grep -q '"password": "\$2' "$BASE/home/config.json"; }
 
+# Kept in sync with BCRYPT in kit.mjs and the check in winbox.ps1.
+valid_hash() {
+  # shellcheck disable=SC2016  # literal dollar signs of a bcrypt hash
+  local re='^\$2[aby]\$12\$[./A-Za-z0-9]{53}$'
+  [[ "$1" =~ $re ]]
+}
+
 check_sink() {
+  if [ -n "$HASH" ]; then
+    [ "$SINK" = hash ] || problem "password: --password-hash goes with --sink hash, not $SINK"
+    valid_hash "$HASH" || problem "password: --password-hash is not a bcrypt cost-12 hash (quote it in single quotes)"
+  fi
   if has_password && [ "$ROTATE" = 0 ]; then return 0; fi
   case "$SINK" in
+    hash)
+      [ "$HOST" != mac ] || problem "password store: the Mac uses keychain"
+      [ -n "$HASH" ] ||
+        problem "password: no --password-hash. On the Mac run: bash scripts/paseo/mac.sh make-password $HOST"
+      ;;
     keychain)
       [ "$HOST" = mac ] || problem "password store: keychain exists only on the Mac"
       ;;
@@ -100,6 +116,10 @@ kit() { "$(command -v node || printf '%s' "$NODE")" "$KIT_DIR/kit.mjs" "$@"; }
 
 set_daemon_password() {
   local config="$BASE/home/config.json" name expires
+  if [ -n "$HASH" ]; then
+    "$NODE" "$KIT_DIR/kit.mjs" set-hash "$config" "$HASH"
+    return 0
+  fi
   if has_password && [ "$ROTATE" = 0 ]; then
     say "password: already set, kept (use --rotate-password to replace it)"
     return 0
@@ -129,7 +149,8 @@ install_app() {
   fi
   mkdir -p "$app"
   cp "$KIT_DIR/app/package.json" "$KIT_DIR/app/package-lock.json" "$app/"
-  (cd "$app" && PATH="$(dirname "$NODE"):$PATH" "$NPM" ci --ignore-scripts --omit=dev --no-audit --no-fund)
+  (cd "$app" && PATH="$(dirname "$NODE"):$PATH" "$NPM" ci --ignore-scripts --omit=dev --no-audit --no-fund \
+    --cache "$BASE/npm-cache")
   (cd "$app/node_modules/node-pty" && "$NODE" scripts/prebuild.js && "$NODE" scripts/post-install.js) ||
     die "node-pty has no prebuilt binary for this platform"
   (cd "$app/node_modules/esbuild" && "$NODE" install.js)
@@ -137,6 +158,7 @@ install_app() {
   (cd "$app" && "$NODE" -e 'require("node-pty").spawn("/bin/sh",["-c","exit 0"],{}).onExit(e=>process.exit(e.exitCode))') ||
     die "node-pty cannot start a terminal"
   printf '%s\n' "$stamp" >"$app/.installed"
+  rm -rf "$BASE/npm-cache" # a few hundred MB nothing needs after a good install
 }
 
 refuse_if_problems() {
@@ -152,8 +174,12 @@ preflight() {
   check_tailscale
   check_base
   check_sink
+}
+
+# install starts nothing, so a busy port only matters to start.
+port_note() {
   if host_port_busy; then
-    problem "port: something already listens on $PORT. ${PORT_HINT:-}"
+    say "NOTE: something already listens on port $PORT; start will refuse until it is free. ${PORT_HINT:-}"
   fi
 }
 
@@ -166,8 +192,12 @@ cmd_plan() {
   say "  create $BASE (mode 700) with manifest.json, kit.mjs, app/, home/"
   host_plan_changes
   say "  npm ci --ignore-scripts in $BASE/app, then run the node-pty and esbuild install scripts"
-  if has_password && [ "$ROTATE" = 0 ]; then
+  if [ "$SINK" = hash ] && [ -n "$HASH" ]; then
+    say "  write the given password hash to config.json (no plain password on this machine)"
+  elif has_password && [ "$ROTATE" = 0 ]; then
     say "  keep the existing daemon password"
+  elif [ "$SINK" = hash ]; then
+    say "  write the hash given with --password-hash (none given)"
   else
     say "  generate a random daemon password, store it with --sink $SINK, write only its hash to config.json"
   fi
@@ -178,6 +208,7 @@ cmd_plan() {
   say "start would: check the config, then start the service. stop would: stop it."
   say "uninstall --yes would: stop, remove only what manifest.json lists, remove Codex trust entries Paseo added."
   say ""
+  port_note
   if [ "${#PROBLEMS[@]}" -eq 0 ]; then
     say "preflight: OK"
   else
@@ -186,11 +217,13 @@ cmd_plan() {
   fi
 }
 
+# shellcheck disable=SC2016  # $HASH does expand inside the double quotes
 on_install_exit() {
   local code=$?
   [ "$code" -eq 0 ] && return 0
   printf '\nInstall stopped part way. Fix the error above, then run one of:\n' >&2
-  printf '  bash %s install --sink %s      (safe to run again)\n' "$0" "$SINK" >&2
+  printf '  bash %s install --sink %s%s      (safe to run again)\n' "$0" "$SINK" \
+    "${HASH:+ --password-hash '$HASH'}" >&2
   printf '  bash %s uninstall --yes        (remove what was made)\n' "$0" >&2
 }
 
@@ -201,6 +234,7 @@ cmd_install() {
   fi
   preflight
   refuse_if_problems
+  port_note
   trap on_install_exit EXIT
   local made_base=()
   [ -d "$BASE" ] || made_base=("$BASE")
@@ -208,7 +242,7 @@ cmd_install() {
   chmod 700 "$BASE"
   kit manifest-init "$BASE/manifest.json" "$HOST" "$BASE"
   kit manifest-add "$BASE/manifest.json" ${made_base[@]+"${made_base[@]}"} \
-    "$BASE/app" "$BASE/home" "$BASE/kit.mjs" "${SERVICE_FILES[@]}"
+    "$BASE/app" "$BASE/home" "$BASE/kit.mjs" "$BASE/npm-cache" "${SERVICE_FILES[@]}"
   host_prepare_node
   install_app
   mkdir -p "$BASE/home"
@@ -260,16 +294,22 @@ cmd_uninstall() {
   fi
   host_stop || die "could not stop Paseo; nothing removed"
   kit codex-clean "$BASE/manifest.json" "${CODEX_HOME:-$HOME/.codex}/config.toml" "$BASE/home"
-  if [ -f "$BASE/keychain-entry" ] && [ "$KEEP_HOME" = 0 ]; then
-    security delete-generic-password -a mooniex-paseo -s mooniex-paseo >/dev/null 2>&1 || true
+  if [ "$KEEP_HOME" = 0 ]; then
+    local marker name
+    for marker in "$BASE"/keychain-entry*; do
+      [ -f "$marker" ] || continue
+      name="mooniex-paseo${marker#"$BASE/keychain-entry"}"
+      security delete-generic-password -a "$name" -s "$name" >/dev/null 2>&1 || true
+      say "removed Keychain entry $name"
+    done
   fi
   local args=() file
   for file in "${SERVICE_FILES[@]}"; do args+=(--allow "$file"); done
   if [ "$KEEP_HOME" = 1 ]; then args+=(--keep-home); fi
   kit remove-files "$BASE/manifest.json" "${args[@]}"
   host_after_remove
-  if [ "$SINK" = infisical ]; then
-    say "The password entry in Infisical is not deleted (permanent deletion is the CEO's call)."
+  if [ "$HOST" != mac ]; then
+    say "The password kept elsewhere (Mac Keychain or Infisical) is not deleted from here."
   fi
   say "uninstalled"
 }
@@ -282,9 +322,11 @@ paseo_main() {
   YES=0
   KEEP_HOME=0
   IP=""
+  HASH=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --sink) SINK="${2:?--sink needs keychain or infisical}"; shift ;;
+      --sink) SINK="${2:?--sink needs hash, infisical or keychain}"; shift ;;
+      --password-hash) HASH="${2:?--password-hash needs a value}"; shift ;;
       --rotate-password) ROTATE=1 ;;
       --yes) YES=1 ;;
       --keep-home) KEEP_HOME=1 ;;
@@ -299,6 +341,6 @@ paseo_main() {
     stop) cmd_stop ;;
     status) cmd_status ;;
     uninstall) cmd_uninstall ;;
-    *) die "usage: $0 plan|install|start|stop|status|uninstall [--sink keychain|infisical] [--rotate-password] [--yes] [--keep-home]" ;;
+    *) die "usage: $0 plan|install|start|stop|status|uninstall [--sink hash|infisical|keychain] [--password-hash '<hash>'] [--rotate-password] [--yes] [--keep-home]" ;;
   esac
 }

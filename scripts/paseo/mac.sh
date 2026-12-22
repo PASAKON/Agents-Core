@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Paseo on the Mac: a launchd agent for the GUI user. No sudo.
 # Usage: bash scripts/paseo/mac.sh plan|install|start|stop|status|uninstall
+#        bash scripts/paseo/mac.sh make-password contabo|winbox [--rotate-password]
 # shellcheck disable=SC2034  # variables are read by common.sh
 # shellcheck source=scripts/paseo/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -97,4 +98,30 @@ host_status() {
 
 host_after_remove() { :; }
 
-paseo_main "$@"
+# A password for another machine: kept in this Keychain, only its hash leaves this Mac.
+make_password() {
+  local host="${1:-}" replace="" name hash
+  case "$host" in contabo | winbox) ;; *) die "usage: $0 make-password contabo|winbox [--rotate-password]" ;; esac
+  case "${2:-}" in
+    "") ;;
+    --rotate-password) replace=--replace ;;
+    *) die "unknown option $2" ;;
+  esac
+  [ -f "$BASE/manifest.json" ] && [ -f "$BASE/app/.installed" ] || die "install the Mac kit first: bash $0 install"
+  name="mooniex-paseo-$host"
+  hash="$("$NODE" "$KIT_DIR/kit.mjs" make-password "$BASE/app" "$name" $replace)" || exit 1
+  : >"$BASE/keychain-entry-$host"
+  kit manifest-add "$BASE/manifest.json" "$BASE/keychain-entry-$host"
+  say "password hash for $host (safe to put in a Run card):"
+  say "  $hash"
+  say "on $host: install --password-hash '$hash'"
+  say "copy the password for the phone:"
+  say "  security find-generic-password -a $name -s $name -w | tr -d '\\n' | pbcopy"
+}
+
+if [ "${1:-}" = make-password ]; then
+  shift
+  make_password "$@"
+else
+  paseo_main "$@"
+fi
