@@ -56,6 +56,8 @@ from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
 
 _WINBOX_9285_SINGLE_WRITER_LOCK = threading.Lock()
 _CONTABO_9282_SINGLE_WRITER_LOCK = threading.Lock()
+# Reading takes ~75 s and writing ~25 s on a slow page: at 170 s no time was left to reply (live run 2026-12-23).
+BL_COMMENTS_BUDGET_S = 290
 BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
 
 WORK_LUNAR_ROOT = Path("/opt/MoonieXHQ/Work/LunarAgent")
@@ -616,6 +618,8 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
             "8",
             "--max-age-days",
             "0",
+            "--time-budget-sec",
+            str(BL_COMMENTS_BUDGET_S),
             "--state-dir",
             str(ROOT / "state" / "bl-comment-reply"),
         ]
@@ -627,7 +631,7 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
         return {"ok": False, "error": f"unsupported_target:{target}"}
 
     if target == "bl_comments":
-        proc_timeout = 210
+        proc_timeout = BL_COMMENTS_BUDGET_S + 50        # the sweep stops itself 20 s after its budget at the latest
     elif target == "bl_tiktok_dm_followup":
         proc_timeout = 240
     else:
