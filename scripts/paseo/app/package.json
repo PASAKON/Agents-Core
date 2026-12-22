@@ -5,5 +5,14 @@
   "description": "Pinned Paseo daemon for the org machines",
   "dependencies": {
     "@getpaseo/cli": "0.22.1"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "semver": "7.8.6",
+    "i18next": "26.3.4",
+    "@ai-sdk/provider-utils": "3.0.28",
+    "express": {
+      "qs": "6.16.3"
+    }
   }
 }
