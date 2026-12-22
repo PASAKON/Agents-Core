@@ -1,0 +1,80 @@
+<!doctype html><meta charset="utf-8">
+<style>
+@font-face{font-family:K;font-weight:600;src:url(assets/fonts/kanit-600-0c71a5b8.woff2)}
+@font-face{font-family:K;font-weight:600;src:url(assets/fonts/kanit-600-9895ee29.woff2)}
+@font-face{font-family:K;font-weight:600;src:url(assets/fonts/kanit-600-b4b6e60e.woff2)}
+@font-face{font-family:K;font-weight:600;src:url(assets/fonts/kanit-600-fc0bae07.woff2)}
+@font-face{font-family:K;font-weight:800;src:url(assets/fonts/kanit-800-1bf17218.woff2)}
+@font-face{font-family:K;font-weight:800;src:url(assets/fonts/kanit-800-aa86a0cb.woff2)}
+@font-face{font-family:K;font-weight:800;src:url(assets/fonts/kanit-800-f57eab15.woff2)}
+@font-face{font-family:K;font-weight:800;src:url(assets/fonts/kanit-800-f99e92e2.woff2)}
+*{margin:0;padding:0;box-sizing:border-box;font-family:K,sans-serif;color:#fff}
+body{width:1080px;height:1920px;overflow:hidden;background:radial-gradient(1200px 900px at 50% 38%,#1b2340 0%,#0b0f1d 62%,#07090f 100%)}
+#grid{position:absolute;inset:-80px;background-image:linear-gradient(#ffffff0a 2px,transparent 2px),linear-gradient(90deg,#ffffff0a 2px,transparent 2px);background-size:80px 80px}
+.logo{position:absolute;left:790px;top:230px;height:60px}
+.date{position:absolute;left:790px;top:308px;width:230px;text-align:center;font-weight:600;font-size:24px;border-top:4px solid #d9142f;padding-top:6px}
+.abs{position:absolute;left:60px;width:960px;text-align:center}
+.pill{display:inline-block;background:#c9142b;border-radius:12px;padding:8px 26px;font-weight:800;font-size:38px}
+.h{font-weight:800;font-size:92px;line-height:1.28;text-shadow:0 6px 18px #000}
+.g{color:#ffc93c}.r{color:#ff4d5e}.gr{color:#3ee29a}
+.card{position:absolute;left:60px;width:900px;background:#121829;border:3px solid #ffffff1f;border-radius:30px;padding:30px 40px}
+.sub{position:absolute;left:70px;width:900px;top:1320px;text-align:center}
+.sub span{display:inline-block;background:#05070cd9;border-radius:18px;padding:14px 30px;font-weight:600;font-size:46px;line-height:1.45}
+.legal{position:absolute;left:0;width:1080px;top:1610px;text-align:center;font-weight:600;font-size:24px;opacity:.75}
+.big{font-weight:800;font-size:170px;line-height:1.2}
+.mid{font-weight:800;font-size:64px;line-height:1.5}
+.sm{font-weight:600;font-size:36px;opacity:.8}
+.track{position:relative;height:18px;border-radius:9px;background:#2a3352;margin:40px 0 26px}
+.fill{position:absolute;left:0;top:0;height:18px;border-radius:9px}
+.knob{position:absolute;top:-24px;width:66px;height:66px;border-radius:50%;background:#fff;border:12px solid #c9142b;margin-left:-33px}
+.bar{height:84px;border-radius:18px;background:#1f9d68;position:relative;overflow:hidden;margin-top:16px}
+.loss{position:absolute;right:0;top:0;bottom:0;background:#e0243c}
+.row{display:flex;justify-content:space-between;align-items:baseline}
+</style>
+<div id="grid"></div><img class="logo" src="assets/bl-logo.png"><div class="date">23 DEC 2026</div>
+<div class="date" style="top:356px;border:0;opacity:.7;font-size:22px">เสียงพากย์ AI</div>
+<div id="stage"></div><div class="sub" id="sub"></div>
+<div class="legal">เนื้อหาเพื่อการศึกษา ไม่ใช่คำแนะนำหรือการชักชวนลงทุน · การลงทุนมีความเสี่ยง</div>
+<script>
+const clamp=x=>Math.max(0,Math.min(1,x)), ease=x=>1-Math.pow(1-clamp(x),3), lerp=(a,b,x)=>a+(b-a)*x;
+const pop=(p,d=0)=>{const e=ease((p-d)/0.3);return `opacity:${e};transform:translateY(${(1-e)*40}px) scale(${0.92+0.08*e})`};
+const head=(pill,title,p,top=380)=>`<div class="abs" style="top:${top}px;${pop(p)}"><span class="pill">${pill}</span><div class="h" style="margin-top:20px;font-size:76px">${title}</div></div>`;
+// new module M-LotSlider: the lot knob drives the loss share of the portfolio
+function slider(top,port,lot,p){const loss=lot*100*5, pct=loss/port;
+ return `<div class="card" style="top:${top}px;${pop(p,.1)}">
+ <div class="row"><span class="sm">ปรับ Lot (ทอง)</span><span class="mid g">${lot.toFixed(2)} lot</span></div>
+ <div class="track"><div class="fill g" style="width:${lot/0.12*100}%;background:#ffc93c"></div><div class="knob" style="left:${lot/0.12*100}%"></div></div>
+ <div class="row" style="margin-top:44px"><span class="sm">พอร์ต $${port.toLocaleString('en-US')}</span><span class="sm">ราคาสวน $5</span></div>
+ <div class="bar"><div class="loss" style="width:${pct*100}%"></div></div>
+ <div class="row" style="margin-top:14px"><span class="mid r">เสีย $${Math.round(loss)}</span><span class="mid">= ${Math.round(pct*100)}% ของพอร์ต</span></div></div>`}
+const steps=(n)=>`<div class="abs" style="top:1190px;display:flex;justify-content:center;gap:22px">${[1,2,3].map(i=>`<div style="width:${i==n?150:64}px;height:18px;border-radius:9px;background:${i<=n?'#ffc93c':'#39415f'}"></div>`).join('')}</div>`;
+const S={
+HOOK:(p,d)=>`<div class="abs" style="top:400px"><span class="pill">ทอง XAUUSD</span><div class="h" style="margin-top:22px">ออก <span class="g">0.1 lot</span><br>เงินหาย<span class="r">ครึ่งพอร์ต</span></div></div>`+slider(770,100,0.10,1),
+WHY:(p,d)=>head('เลือก Lot จากความรู้สึก?','คิดได้ก่อนกด<br>แค่ <span class="g">3 ขั้น</span>',p,420)+['กำหนดเงินที่ยอมเสีย','วัดระยะจุดตัดขาดทุน','หารออกมาเป็น Lot'].map((t,i)=>`<div class="card" style="top:${760+i*150}px;${pop(p,.8+i*.45)}"><span class="mid g">${i+1}</span><span class="mid">  ${t}</span></div>`).join(''),
+'STEP-1':(p,d)=>head('ขั้นที่ 1','ยอมเสียได้เท่าไร',p)+`<div class="card" style="top:700px;text-align:center;${pop(p,.3)}"><div class="sm">พอร์ต $1,000 × 1%</div><div class="big gr" style="${pop(p,d*.6)}">$10</div><div class="sm">คือเงินสูงสุดที่ยอมเสียในไม้นี้ (ตัวอย่าง)</div></div>`+steps(1),
+'STEP-2':(p,d)=>{const e=ease((p-.7)/.8);return head('ขั้นที่ 2','ระยะถึงจุดตัดขาดทุน',p)+`<div class="card" style="top:660px;height:500px;${pop(p,.2)}">
+ <div style="position:absolute;left:40px;right:40px;top:110px;border-top:6px solid #fff"></div><div class="sm" style="position:absolute;left:40px;top:44px">ราคาเข้า</div>
+ <div style="position:absolute;left:40px;right:40px;top:${110+e*270}px;border-top:6px dashed #ff4d5e"></div><div class="sm r" style="position:absolute;left:40px;top:${130+e*270}px">จุดตัดขาดทุน (SL)</div>
+ <div style="position:absolute;left:600px;top:118px;width:10px;height:${e*262}px;background:#ffc93c"></div><div class="mid g" style="position:absolute;left:640px;top:190px;opacity:${e}">$5</div>
+ <div class="sm" style="position:absolute;right:30px;top:30px;font-size:26px">ภาพสมมติ</div></div>`+steps(2)},
+'STEP-3':(p,d)=>head('ขั้นที่ 3','หารออกมาเป็น Lot',p)+`<div class="card" style="top:660px;text-align:center"><div class="sm">สูตร</div><div class="mid" style="${pop(p,.2)}">เงินที่ยอมเสีย ÷ (ระยะ $ × 100)</div><div class="mid g" style="${pop(p,d*.4)}">10 ÷ (5 × 100)</div><div class="big gr" style="${pop(p,d*.7)}">0.02 lot</div></div>`+steps(3),
+CONTRACT:(p,d)=>head('100 มาจากไหน','1 lot ทอง<br>ส่วนใหญ่ = <span class="g">100 ออนซ์</span>',p)+`<div class="card" style="top:780px;text-align:center;${pop(p,1)}"><div class="mid">ราคาขยับ $1</div><div class="big g">$100</div><div class="sm">ต่อ 1 lot</div></div><div class="abs" style="top:1200px;${pop(p,d*.55)}"><span class="pill">เช็ก Contract Size ในแอปก่อน</span></div>`,
+COMPARE:(p,d)=>{const e=ease((p-d*.55)/1.1);return head('พอร์ต $1,000 เท่าเดิม',e<.5?'ออก <span class="r">0.1 lot</span>':'ออก <span class="gr">0.02 lot</span>',p)+slider(700,1000,lerp(0.10,0.02,e),p)},
+GAP:(p,d)=>head('ข้อควรรู้','ข่าวแรง ราคา<span class="r">กระโดดข้าม</span><br>จุดตัดขาดทุนได้',p,430)+`<div class="card" style="top:800px;height:420px;${pop(p,.5)}">
+ <div style="position:absolute;left:40px;right:40px;top:200px;border-top:6px dashed #ff4d5e"></div><div class="sm r" style="position:absolute;right:50px;top:140px">SL</div>
+ ${[[80,70],[190,95],[300,110],[410,130]].map(([x,y])=>`<div style="position:absolute;left:${x}px;top:${y}px;width:54px;height:66px;background:#e0243c"></div>`).join('')}
+ <div style="position:absolute;left:560px;top:270px;width:54px;height:90px;background:#e0243c;${pop(p,d*.6)}"></div><div class="mid r" style="position:absolute;left:640px;top:270px;${pop(p,d*.7)}">ปิดตรงนี้</div><div class="sm" style="position:absolute;left:30px;top:20px;font-size:26px">ภาพสมมติ</div></div>`,
+QUIZ:(p,d)=>{const cta=p>d*.62?(p>d*.84?2:1):(p<1.6?0:-1);
+ const R=[[1538,'เซฟคลิปนี้ไว้'],[1385,'คอมเมนต์คำตอบ'],[1122,'กดติดตาม']];
+ let c='';if(cta>=0){const [y,label]=R[cta],bob=Math.sin(p*9)*8;
+ c=`<svg style="position:absolute;left:0;top:0" width="1080" height="1920"><circle cx="955" cy="${y}" r="58" fill="none" stroke="#ffc93c" stroke-width="9"/><path d="M ${835+bob} ${y} h 48 m -20 -20 l 22 20 l -22 20" fill="none" stroke="#ffc93c" stroke-width="11" stroke-linecap="round"/></svg><div style="position:absolute;right:265px;top:${y-44}px;background:#c9142b;border-radius:16px;padding:8px 24px;font-weight:800;font-size:44px">${label}</div>`}
+ return head('ลองคิดดู','ควรออกกี่ <span class="g">lot</span>?',p)+`<div class="card" style="top:640px;left:160px;width:660px;text-align:center;${pop(p,.6)}"><div class="mid" style="font-size:54px">พอร์ต $500 · เสี่ยง 1%</div><div class="mid" style="font-size:54px">ตัดขาดทุน $5</div><div class="big g" style="font-size:140px">? lot</div></div>`+c}
+};
+window.render=(t,TL)=>{let c=TL.lines.find(l=>t<l.end)||TL.lines[TL.lines.length-1];
+ const p=t-c.start,d=c.end-c.start;
+ document.getElementById('stage').innerHTML=S[c.tag](p,d);
+ document.getElementById('grid').style.transform=`translateY(${(t*8)%80}px)`;
+ const s=c.subs.find(x=>t<x.end)||c.subs[c.subs.length-1];
+ document.getElementById('sub').style.top=c.tag==='QUIZ'?'1210px':'';
+ document.getElementById('sub').innerHTML=s&&s.text?`<span style="display:inline-block">${s.text}</span>`:'';};
+</script>
