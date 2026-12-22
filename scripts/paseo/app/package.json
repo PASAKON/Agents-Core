@@ -1,0 +1,9 @@
+{
+  "name": "mooniex-paseo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned Paseo daemon for the org machines",
+  "dependencies": {
+    "@getpaseo/cli": "0.22.1"
+  }
+}
