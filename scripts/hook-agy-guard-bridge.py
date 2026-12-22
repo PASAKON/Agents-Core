@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
 """AGY PreToolUse hook: apply the org's Claude guards to AGY sessions inside Paseo.
 
-Wired in .agents/hooks.json. Acts only when ORG_PASEO=1; otherwise it prints {} and
-exits, so other AGY rooms keep their normal permission checks.
+Wired in scripts/paseo/agy-hooks/.agents/hooks.json, NOT in the shared .agents/hooks.json:
+a Paseo session gets it with `agy acp --add-dir <repo>/scripts/paseo/agy-hooks`, so it also
+covers sessions whose workspace is another repo, and no other AGY room runs it. A second
+lock: it acts only when ORG_PASEO=1, otherwise it prints {} and exits.
+
+Versions: tested live on agy 1.6.2 (agy acp --add-dir). Not tested on 1.5.26 (winbox).
+Open there: the changelog says a {} reply once DENIED the tool call, fixed in 1.5.30.
+Also open on Windows: whether the `python3 ... || python ...` command finds a Python.
+
+run_workflow is denied outright: it runs a script no guard sees.
 
 The AGY toolCall is rewritten as a Claude hook event and fed to the existing guard
 scripts, unchanged. A guard blocks with exit 2 and a message on stderr; that becomes
@@ -54,6 +62,10 @@ TOOLS = {
     "multi_replace_file_content": ("Edit", {"file_path": ("TargetFile",)}),
     "grep_search": ("Grep", {"path": ("SearchPath",)}),
 }
+
+# Denied without asking a guard.
+DENIED = {"run_workflow": "org guard bridge: run_workflow is off in Paseo sessions, its script "
+                          "would bypass the org guards. Run the steps as single commands."}
 
 # Known tools that none of the guards covers: no log line.
 UNGUARDED = {
@@ -120,8 +132,10 @@ def applies(tool: str, wired: tuple) -> bool:
 
 
 def python_for_guards() -> str:
-    venv = ROOT / ".venv" / "bin" / "python"  # lib.db needs it (self-repo guard)
-    return str(venv) if venv.exists() else sys.executable
+    for venv in (ROOT / ".venv" / "bin" / "python", ROOT / ".venv" / "Scripts" / "python.exe"):
+        if venv.exists():  # lib.db needs it (self-repo guard)
+            return str(venv)
+    return sys.executable
 
 
 def run_guard(script: str, event: dict, env: dict) -> tuple[str, str]:
@@ -152,6 +166,8 @@ def decide(payload: dict, environ: dict) -> dict:
         log(conversation, "-", "no-toolcall")
         return {"decision": "deny", "reason": "org guard bridge: this tool call could not be read"}
     name, args = str(call.get("name") or "").strip(), call["args"]
+    if name in DENIED:
+        return {"decision": "deny", "reason": DENIED[name]}
     translated = translate(name, args)
     if translated is None:
         log(conversation, name, "unknown-tool")

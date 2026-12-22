@@ -61,7 +61,7 @@ def test_without_org_paseo_it_prints_an_empty_object_and_reads_nothing(tmp_path:
 def test_as_a_hook_with_the_real_guards_it_denies_and_allows(tmp_path: Path) -> None:
     def hook(data: str) -> dict:
         done = subprocess.run([sys.executable, str(SCRIPT)], input=data, capture_output=True,
-                              text=True, env={**os.environ, "ORG_PASEO": "1"}, cwd=ROOT / ".agents")
+                              text=True, env={**os.environ, "ORG_PASEO": "1"}, cwd=ROOT / "scripts/paseo/agy-hooks/.agents")
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
 
@@ -141,10 +141,34 @@ def test_an_unknown_tool_is_logged_and_left_to_the_permission_prompt(tmp_path: P
     assert len(isolated.read_text().splitlines()) == 2
 
 
-def test_hooks_json_wires_the_bridge_with_a_timeout_above_all_guards() -> None:
-    hooks = json.loads((ROOT / ".agents/hooks.json").read_text())
+HOOKS_DIR = ROOT / "scripts" / "paseo" / "agy-hooks" / ".agents"
+
+
+def test_the_shared_hooks_json_does_not_name_the_bridge() -> None:
+    assert "agy-guard-bridge" not in (ROOT / ".agents/hooks.json").read_text()
+
+
+def test_the_paseo_hooks_json_holds_only_the_guard_with_enough_time() -> None:
+    hooks = json.loads((HOOKS_DIR / "hooks.json").read_text())
+    assert list(hooks) == ["org-agy-claude-guards"]
     entry = hooks["org-agy-claude-guards"]["PreToolUse"][0]
     assert entry["matcher"] == ".*"
-    assert entry["hooks"][0]["command"] == "python3 ../scripts/hook-agy-guard-bridge.py"
     assert entry["hooks"][0]["timeout"] > bridge.GUARD_TIMEOUT_S * len(bridge.GUARDS)
-    assert "org-agy-card-run-guard" in hooks
+
+
+def test_the_hook_command_works_from_the_hooks_folder(tmp_path: Path) -> None:
+    command = json.loads((HOOKS_DIR / "hooks.json").read_text())[
+        "org-agy-claude-guards"]["PreToolUse"][0]["hooks"][0]["command"]
+    data = json.dumps(payload("run_command", tmp_path, CommandLine="cat /proc/1/environ"))
+    env = {k: v for k, v in os.environ.items() if k != "ORG_PASEO"}
+    for extra, expected in (({}, None), ({"ORG_PASEO": "1"}, "deny")):
+        done = subprocess.run(["sh", "-c", command], input=data, capture_output=True, text=True,
+                              cwd=HOOKS_DIR, env={**env, **extra})
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout).get("decision") == expected
+
+
+def test_run_workflow_is_denied(tmp_path: Path, isolated: Path) -> None:
+    reply = ask(payload("run_workflow", tmp_path, Script=SECRET_TEXT, Description="x"))
+    assert reply["decision"] == "deny" and "run_workflow" in reply["reason"]
+    assert not isolated.exists()
