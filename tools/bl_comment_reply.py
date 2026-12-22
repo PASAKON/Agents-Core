@@ -43,6 +43,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -59,8 +60,8 @@ if str(ROOT) not in sys.path:
 
 from tools.desktop_ops import daily_card, pacing, yield_guard  # noqa: E402
 from tools.desktop_ops.ledger import (  # noqa: E402
-    MIN_NEAR_DUP_CHARS, NEAR_DUPLICATE_RATIO, STATUS_SENDING, STATUS_SENT, STATUS_SKIPPED, STATUS_UNSURE,
-    DuplicateTextError, Ledger, LockHeld, account_lock, dm_subject, fingerprint, similarity,
+    MIN_NEAR_DUP_CHARS, NEAR_DUPLICATE_RATIO, STATUS_RETRY_OK, STATUS_SENDING, STATUS_SENT, STATUS_SKIPPED,
+    STATUS_UNSURE, DuplicateTextError, Ledger, LockHeld, account_lock, dm_subject, fingerprint, similarity,
 )
 from tools.desktop_ops.verify import VerifyFailed, prove  # noqa: E402
 
@@ -1615,6 +1616,7 @@ def propose(
     rng: random.Random | None = None,
     extra_avoid: list[str] | None = None,
     max_actionable: int | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> list[Proposal]:
     fallback = TemplateWriter(rng)
     live_texts = list(extra_avoid or []) + [r.text for d in decisions for r in d.comment.replies if r.is_ours]
@@ -1679,6 +1681,10 @@ def propose(
                 # without turning category into 'skipped' (so run_live writes no skip row and watermark waits).
                 d.would_dm = False
                 out_by_idx[idx] = Proposal(d, reply="", note="deferred_slot_cap")
+                continue
+            if needs_model and should_stop is not None and should_stop():
+                d.would_dm = False               # no reply text, no ledger row: a later run writes it
+                out_by_idx[idx] = Proposal(d, reply="", note="deferred_time_budget")
                 continue
             w = make_reply(d, writer=writer, fallback=fallback, ledger=ledger, account=account, blocks=blocks,
                            clip_title=clip_title, live_texts=live_texts)
@@ -1955,6 +1961,7 @@ class LiveResult:
     publish: list[dict] = field(default_factory=list)   # per reply attempt: the publish record the wire showed
     readback: list[dict] = field(default_factory=list)   # the slow visibility check: state per sent reply
     last_gap: float | None = None                        # inter-action gap carried across clips in a multi-clip run
+    stopped_clip: int | None = None   # index in clip_runs where a multi-clip run stopped
 
 
 def _id_from_note(note: str) -> str:
@@ -1976,7 +1983,10 @@ def recheck_after_crash(driver: Driver, row: dict) -> bool | None:
         norm = normalize_th(row["text"])
         if any(r.is_ours and normalize_th(r.text) == norm for r in th.replies):
             return True                                    # it went out
-        return False if th.replies_loaded else None        # absent only if every reply was visible
+        if any(r.is_ours for r in th.replies):
+            return True                                    # we answered already (the page may reword): never twice
+        # absent only if every reply the comment claims to have was really loaded
+        return False if th.replies_loaded and len(th.replies) >= th.reply_count else None
     if row["kind"] == "like":
         return driver.is_liked(row["subject"])             # True / False / None straight from the heart
     if row["kind"] == "dm":                                # subject is "user:<handle>"; the text is a JSON list of parts
@@ -1987,6 +1997,144 @@ def recheck_after_crash(driver: Driver, row: dict) -> bool | None:
         first = parts[0] if parts and isinstance(parts[0], str) else ""
         return driver.dm_sent_visible(row["author"], first) if row["author"] and first else None
     return None
+
+
+# A killed run leaves its row at "sending". TikTok can take minutes to show an accepted reply, so "not on the
+# page" only counts once the row is this old.
+STALE_ABSENT_MIN_AGE_S = 30 * 60
+# Never add a word from _TRANSIENT_UNSURE_MARKERS here: reopen_transient_unsure would re-send the row.
+NEEDS_PERSON_REASON = "needs_person:stale_sending"
+
+
+def recover_stale_sending(driver: Driver, ledger: Ledger, account: str, *, now: datetime | None = None,
+                          should_stop: Callable[[], bool] | None = None) -> dict[str, int]:
+    """Settle rows left at "sending" by a killed run, looking at the live page first. Never sends anything.
+
+    reply/like/dm seen on the page -> sent. Provably absent -> retry_ok (a reply only after
+    STALE_ABSENT_MIN_AGE_S and only once). Anything we cannot tell -> unsure, for a person to check.
+    A reply that is absent but still young stays "sending" and is looked at again by a later run."""
+    out = {"sent": 0, "retry_ok": 0, "unsure": 0, "waiting": 0}
+    rows = ledger.stuck_sending(account)
+    if not rows:
+        return out
+    now = now or datetime.now(timezone.utc)
+    opener = getattr(driver, "open_comments", None)
+    before = (getattr(driver, "_clip_title", ""), getattr(driver, "_clip_item_id", ""))
+    moved = False
+    for row in rows:
+        if should_stop is not None and should_stop():
+            break
+        kind, subject = row["kind"], row["subject"]
+        try:
+            context = str(row.get("context") or "")
+            if opener is not None and kind != "dm" and context.isdigit():
+                moved = True
+                opener("", context)                          # the comment sits under its own clip
+            seen = recheck_after_crash(driver, row)
+        except (NeverClick, VerificationWall, SignedOut):
+            raise
+        except Exception:                                    # a failed look is "cannot tell", never "not there"
+            seen = None
+        if seen is True:
+            ledger.mark(account, subject, kind, STATUS_SENT, "recovered_visible_live")
+            out["sent"] += 1
+            continue
+        if seen is False and kind == "reply":
+            age = (now - datetime.fromisoformat(row["updated_at"])).total_seconds()
+            if age < STALE_ABSENT_MIN_AGE_S:
+                out["waiting"] += 1
+                continue
+            if int(row.get("attempts") or 1) >= 2:           # died twice on the same comment: stop guessing
+                seen = None
+        if seen is False:
+            ledger.mark(account, subject, kind, STATUS_RETRY_OK, "recovered_absent_live")
+            out["retry_ok"] += 1
+        else:
+            reason = NEEDS_PERSON_REASON if kind == "reply" else "recheck_inconclusive"
+            ledger.mark(account, subject, kind, STATUS_UNSURE, reason)
+            out["unsure"] += 1
+    if moved:                                                # leave the driver on the clip the caller had open
+        opener(*before)
+    return out
+
+
+# ── the run's own time budget ───────────────────────────────────────────────────────────────
+# The gateway SIGKILLs this process at 210 s and the DM jobs wait for the same browser, so a live run stops
+# itself first and the next run carries on.
+DEFAULT_LIVE_TIME_BUDGET_S = 170
+TIME_BUDGET_HARD_GRACE_S = 20            # a hung page call: exit anyway this long after the budget
+ACTION_RESERVE_S = 60.0                  # do not START a reply with less than this left
+ACTION_RESERVE_DM_S = 75.0               # ...or this, when a DM goes first
+READBACK_RESERVE_S = 35.0
+_monotonic = time.monotonic
+_hard_exit = os._exit
+
+
+def _process_age_s() -> float:
+    """Seconds since this process started (survives the infisical re-exec). 0.0 where /proc is absent."""
+    try:
+        stat = Path("/proc/self/stat").read_text(encoding="utf-8")
+        ticks = float(stat.rsplit(")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+        return max(0.0, uptime - ticks / os.sysconf("SC_CLK_TCK"))
+    except Exception:
+        return 0.0
+
+
+class RunBudget:
+    """How long this run may still work. total_s <= 0 means no limit."""
+
+    def __init__(self, total_s: float, *, spent_s: float = 0.0, clock: Callable[[], float] | None = None):
+        self.total_s = float(total_s)
+        self._clock = clock or _monotonic
+        self._t0 = self._clock() - spent_s
+        self.action_reserve_s = ACTION_RESERVE_S
+        self.hit = False                                     # something was left undone because of time
+
+    def elapsed(self) -> float:
+        return self._clock() - self._t0
+
+    def fits(self, need_s: float) -> bool:
+        return self.total_s <= 0 or self.total_s - self.elapsed() >= need_s
+
+    def read_over(self) -> bool:
+        """The reading phase may use what is left after one action, but never more than 45% of the run."""
+        return self.total_s > 0 and self.elapsed() >= min(self.total_s * 0.45, self.total_s - self.action_reserve_s)
+
+    def compose_over(self) -> bool:
+        return self.total_s > 0 and not self.fits(self.action_reserve_s)
+
+
+def _start_hard_stop(budget: RunBudget, lock_key: str, use_home_lock: bool) -> threading.Timer | None:
+    """Backstop for a call that never returns. A row left at "sending" is settled by recover_stale_sending."""
+    if budget.total_s <= 0:
+        return None
+
+    def stop() -> None:
+        print(f"stopped: time_budget (hard stop after {budget.elapsed():.0f}s)", flush=True)
+        if use_home_lock:
+            try:
+                from tools import home_lock
+
+                home_lock.release(lock_key)
+            except Exception:
+                pass
+        _hard_exit(EXIT_OK)
+
+    timer = threading.Timer(max(1.0, budget.total_s + TIME_BUDGET_HARD_GRACE_S - budget.elapsed()), stop)
+    timer.daemon = True
+    timer.start()
+    return timer
+
+
+def _is_page_error(exc: BaseException) -> bool:
+    """Playwright's own errors (page.goto / inner_text timeouts, a closed target)."""
+    return type(exc).__module__.startswith("playwright")
+
+
+def _page_error_line(exc: BaseException) -> str:
+    first = (str(exc).strip().splitlines() or [""])[0]
+    return f"{type(exc).__name__}: {first[:200]}"
 
 
 def failure_note(exc: Exception, limit: int = 700) -> str:
@@ -2065,6 +2213,7 @@ def run_live(
     run_readback: bool = True,
     recover: bool = True,
     has_more_clips: bool = False,
+    budget: RunBudget | None = None,
 ) -> LiveResult:
     """Act on the proposals. Every guard runs before every action; one failed verification stops
     the whole run (a circuit breaker: never push on after a doubt). Caller holds the account lock.
@@ -2073,6 +2222,7 @@ def run_live(
     would_dm proposal is only ever a dry-run column. A TikTok limit or warning on screen stops the
     run for the rest of the Thai day and builds ONE card (the caller raises it)."""
     res = LiveResult()
+    budget = budget or RunBudget(0)
     r = rng or random.Random()
     prev_gap: float | None = initial_gap
     today = now_fn().date().isoformat()
@@ -2190,7 +2340,8 @@ def run_live(
     # 1. a crashed run left rows at "sending": ask the LIVE page, never re-send blindly
     if recover:
         try:
-            rec = ledger.recover(account, lambda row: recheck_after_crash(driver, row))
+            rec = recover_stale_sending(driver, ledger, account, now=now_fn(),
+                                        should_stop=lambda: not budget.fits(budget.action_reserve_s))
         except NeverClick as exc:
             never_click_stop(exc)
             return res
@@ -2211,6 +2362,10 @@ def run_live(
         if max_actions is not None and acted >= max_actions:
             res.stopped = "max_actions"
             break
+        if not budget.fits(budget.action_reserve_s):
+            res.stopped = "time_budget"
+            budget.hit = True
+            break
         stop = guard()
         if stop:
             res.stopped = stop
@@ -2228,7 +2383,13 @@ def run_live(
         except NeverClick as exc:
             never_click_stop(exc)
             break
-        except SelectorsStale:
+        except Exception as exc:
+            if _is_page_error(exc):                      # nothing typed, no row written: a later run reads again
+                res.stopped = "page_error"
+                res.log.append(f"{c.comment_id}: {_page_error_line(exc)}")
+                break
+            if not isinstance(exc, SelectorsStale):
+                raise
             # Mid-batch 0-row reload on a single clip/comment must not abort the entire batch with exit 6;
             # fall through to thread_unreadable (transient unsure, retried cleanly next run).
             thread = None
@@ -2386,6 +2547,10 @@ def run_live(
         # 5. first DM: only with the CEO's separate tap, only to a user we just answered, only if proven empty
         if dm_enabled and not handled_dm_first and p.would_dm and p.dm_parts:
             prev_gap = pacing.inter_action_gap_sec(cfg, prev_gap_sec=prev_gap, rng=r)
+            if not budget.fits(prev_gap + budget.action_reserve_s):
+                res.stopped = "time_budget"
+                budget.hit = True
+                break
             sleep(prev_gap)
             stop = guard()
             if stop:
@@ -2398,6 +2563,10 @@ def run_live(
         at_cap = max_actions is not None and acted >= max_actions
         if not at_cap and (more_here or has_more_clips):
             prev_gap = pacing.inter_action_gap_sec(cfg, prev_gap_sec=prev_gap, rng=r)
+            if not budget.fits(prev_gap + budget.action_reserve_s):    # no sleeping into the kill
+                res.stopped = "time_budget"
+                budget.hit = True
+                break
             sleep(prev_gap)
 
     # 6. THE SLOW READ-BACK (CTO live15). Every reply this run sent on TikTok's own word — and any earlier one
@@ -2408,7 +2577,7 @@ def run_live(
     if run_readback and (not res.stopped or res.stopped == "max_actions"):
         try:
             readback_sweep(driver, ledger, account, res, limit=READBACK_PER_RUN, pause_s=READBACK_PAUSE_S,
-                           sleep=sleep)
+                           sleep=sleep, budget=budget)
         except Exception as exc:                          # a read-back that fails is not a reason to lose the run
             res.log.append(f"readback: not run ({type(exc).__name__}: {str(exc)[:120]})")
     return res
@@ -2451,19 +2620,33 @@ def run_live_clips(
     offense_dm_handler: Callable[[Comment, str, str], dict[str, Any]] | None = None,
     on_clip: Callable[[int, str], None] | None = None,
     after_clip: Callable[[int, str, LiveResult], None] | None = None,
+    budget: RunBudget | None = None,
 ) -> LiveResult:
     """Run live reply/like/DM across multiple clips in order, sharing one `--limit` (`max_actions`),
     one inter-action gap sequence, one account ledger (caps + comment-id keys), and one final
     `readback_sweep` at the end of the run (CTO iter 8, 2026-12-17)."""
     agg = LiveResult()
+    budget = budget or RunBudget(0)
     remaining = max_actions
     prev_gap: float | None = None
     for idx, (clip_ctx, clip_props) in enumerate(clip_runs):
         if remaining is not None and remaining <= 0:
             agg.stopped = "max_actions"
             break
-        if on_clip is not None:
-            on_clip(idx, clip_ctx)
+        actionable = any(q.category != "skipped" and bool(q.reply) for q in clip_props)
+        if actionable and not budget.fits(budget.action_reserve_s):
+            agg.stopped = "time_budget"
+            agg.stopped_clip = idx
+            budget.hit = True
+            break
+        if on_clip is not None and (actionable or budget.fits(budget.action_reserve_s)):
+            try:
+                on_clip(idx, clip_ctx)
+            except Exception as exc:
+                if not _is_page_error(exc):
+                    raise
+                agg.log.append(f"{clip_ctx}: {_page_error_line(exc)}")
+                continue
         more_clips = any(
             any(q.category != "skipped" and bool(q.reply) for q in rem_props)
             for _, rem_props in clip_runs[idx + 1:]
@@ -2474,7 +2657,7 @@ def run_live_clips(
             running_fn=running_fn, max_actions=remaining, dm_enabled=dm_enabled,
             offense_dm_handler=offense_dm_handler,
             initial_gap=prev_gap, run_readback=False, recover=(idx == 0),
-            has_more_clips=more_clips,
+            has_more_clips=more_clips, budget=budget,
         )
         _merge_live_result(agg, part)
         if part.last_gap is not None:
@@ -2485,11 +2668,12 @@ def run_live_clips(
             after_clip(idx, clip_ctx, part)
         if part.stopped:
             agg.stopped = part.stopped
+            agg.stopped_clip = idx
             break
     if not agg.stopped or agg.stopped == "max_actions":
         try:
             readback_sweep(driver, ledger, account, agg, limit=READBACK_PER_RUN, pause_s=READBACK_PAUSE_S,
-                           sleep=sleep)
+                           sleep=sleep, budget=budget)
         except Exception as exc:
             agg.log.append(f"readback: not run ({type(exc).__name__}: {str(exc)[:120]})")
     return agg
@@ -2556,12 +2740,15 @@ def readback_reply(driver: Driver, ledger: Ledger, reply_id: str, text: str, com
 
 
 def readback_sweep(driver: Driver, ledger: Ledger, account: str, res: "LiveResult", *, limit: int = 3,
-                   pause_s: float = 0.0, sleep: Callable[[float], None] = time.sleep) -> None:
+                   pause_s: float = 0.0, sleep: Callable[[float], None] = time.sleep,
+                   budget: RunBudget | None = None) -> None:
     """The slow read-back, run at the END of a live run: for each sent reply whose visibility is still pending,
     look for it once and record what was found. It NEVER stops the run and NEVER re-posts — a reply the page has
     not shown yet is a note in the ledger, not a failure (CTO live15: answering every read-back failure had cost
     the run its next comment). Read-only, capped, and every failure here is swallowed into the note."""
     for row in readback_targets(ledger, account, limit):
+        if budget is not None and not budget.fits(READBACK_RESERVE_S):
+            break                                                 # still "pending": a later run looks
         if pause_s:
             sleep(pause_s)
         cid = row.get("subject") or ""
@@ -3151,6 +3338,11 @@ class StudioDriver:
         self.page = page
         self.pace = pace                      # 1.0 = human waits; tests pass a small number
         self.our_handles = our_handles
+        # Set by the sweep for its reading phase only; the live recheck before a reply is never cut short.
+        self.stop_reading: Callable[[], bool] | None = None
+        self.expand_rank: Callable[[Any], int] | None = None
+        self.can_retry: Callable[[], bool] | None = None
+        self.deferred_ids: set[str] = set()   # comments whose replies were not opened for lack of time
         self.rng = rng or random.Random()
         self._expected_url = ""
         self._clip_title = ""
@@ -3954,9 +4146,17 @@ class StudioDriver:
             self.page.on("pageerror", self._on_page_error)
             self.page.on("console", self._on_console)
             self._listening = True
-        self.page.goto(STUDIO_COMMENT_URL, wait_until="domcontentloaded")
-        self._wait(3500, 5200)
-        self._guard_page()
+        try:
+            self.page.goto(STUDIO_COMMENT_URL, wait_until="domcontentloaded")
+            self._wait(3500, 5200)
+            self._guard_page()
+        except Exception as exc:
+            if not _is_page_error(exc) or (self.can_retry is not None and not self.can_retry()):
+                raise
+            self._responses.clear()           # one more try: a loaded server is often just slow once
+            self.page.goto(STUDIO_COMMENT_URL, wait_until="domcontentloaded")
+            self._wait(3500, 5200)
+            self._guard_page()
         self._expected_url = self.page.url
         self._comments_path = urlsplit(self.page.url).path
         if clip_title or item_id:
@@ -4090,6 +4290,8 @@ class StudioDriver:
         check_selectors_fresh(dom_rows, len(self._flatten(bodies)))
         pages = 1
         while pages < max_pages and bodies and bodies[-1].get("hasMore") is not False:
+            if self.stop_reading is not None and self.stop_reading():
+                break
             if stop_at and any(str(c.get("commentId")) == stop_at for c in self._flatten(bodies)):
                 break
             before = len(self._flatten(bodies))
@@ -4102,7 +4304,10 @@ class StudioDriver:
                 break
         comments = extract_comments({"comments": self._flatten(bodies)}, self.our_handles)
         self._known = {c.comment_id: c for c in comments}
-        self._load_replies([c for c in comments if c.reply_count > 0 and (want is None or want(c))])
+        parents = [c for c in comments if c.reply_count > 0 and (want is None or want(c))]
+        if self.expand_rank is not None:
+            parents.sort(key=self.expand_rank)            # never-seen comments first, so every run gets further
+        self._load_replies(parents)
         for c in comments:
             for r in c.replies:
                 self._known.setdefault(r.comment_id, r)
@@ -4164,7 +4369,10 @@ class StudioDriver:
         """Open each reply thread and read what the page loads. A reply we cannot load stays
         replies_loaded=False, which classify() turns into 'replies_not_loaded' (unsure): fail closed."""
         top_ids = set(self._known)
-        for c in parents[:40]:
+        for pos, c in enumerate(parents[:40]):
+            if self.stop_reading is not None and self.stop_reading():
+                self.deferred_ids.update(p.comment_id for p in parents[pos:])
+                break
             row = self._find_row(c)
             ctl = self._expand_control(row) if row is not None else None
             if ctl is None:
@@ -4586,6 +4794,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--item-id", action="append", default=[], metavar="ID",
                    help="keep only comments under this TikTok itemId (repeatable). The exact way to pick a clip; "
                         "with neither flag every clip's comments on the page are read")
+    p.add_argument("--time-budget-sec", type=float, default=None,
+                   help="stop cleanly after this many seconds and carry on next run (default: "
+                        f"$BL_COMMENT_TIME_BUDGET_SEC, else {DEFAULT_LIVE_TIME_BUDGET_S} with --live; 0 = no limit)")
     p.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES,
                    help="most pages of 20 comments to load by scrolling (the page asks for them itself)")
     p.add_argument("--max-clips", type=int, default=DEFAULT_MAX_CLIPS,
@@ -4703,6 +4914,7 @@ def dm_probe_for(driver: "StudioDriver | None", *, live: bool, live_dm: bool, co
 
 
 def main(argv: list[str] | None = None) -> int:
+    spent_s = _process_age_s() if argv is None else 0.0      # the real CLI: startup counts against the budget
     argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
     live = bool(args.live)
@@ -4768,9 +4980,25 @@ def main(argv: list[str] | None = None) -> int:
     driver: StudioDriver | None = None
     probe = bool(args.probe_reply or args.probe_send_check)      # --probe-send-check implies --probe-reply
     walk_mode = not args.clip_title and not args.item_id and not probe
+    budget_s = args.time_budget_sec
+    if budget_s is None:
+        env_budget = os.environ.get("BL_COMMENT_TIME_BUDGET_SEC", "").strip()
+        budget_s = float(env_budget) if env_budget else (DEFAULT_LIVE_TIME_BUDGET_S if live and not probe else 0)
+    budget = RunBudget(budget_s, spent_s=spent_s)
+    if getattr(args, "offense_dm_first", False):
+        budget.action_reserve_s = ACTION_RESERVE_DM_S
+    progressed = False                                       # something was read: a later page error is a stop
+
+    def time_up_note() -> str:
+        return (f"stopped: time_budget ({budget.elapsed():.0f}s of {budget.total_s:.0f}s used; "
+                "the next run carries on)")
+
     try:
         with contextlib.ExitStack() as stack:
             args.state_dir.mkdir(parents=True, exist_ok=True)
+            hard_stop = _start_hard_stop(budget, args.lock_key, not args.no_home_lock)
+            if hard_stop is not None:
+                stack.callback(hard_stop.cancel)
             if live:        # one runner per account, taken BEFORE the first read so two runs cannot both propose
                 stack.enter_context(account_lock(args.state_dir, args.account))
             ledger_pre = Ledger(args.state_dir / "ledger.sqlite3")
@@ -4844,6 +5072,7 @@ def main(argv: list[str] | None = None) -> int:
                             encoding="utf-8",
                         )
                     return EXIT_OK
+            partial_clips: set[str] = set()
             picker_clips: list[StudioClip] = []
             picker_groups: list[tuple[str, str, list[Comment]]] = []
             if args.from_json:
@@ -4858,7 +5087,13 @@ def main(argv: list[str] | None = None) -> int:
                                  "BL comment reply" if live else "BL comment read (dry-run)")))
                 driver = StudioDriver(args.cdp, reply_surface=args.reply_surface)
                 stack.callback(driver.close)
+                driver.can_retry = lambda: budget.fits(budget.action_reserve_s + 30)
                 driver.open_comments(args.clip_title)
+                if live and not probe and ledger_pre.stuck_sending(args.account):
+                    rec = recover_stale_sending(driver, ledger_pre, args.account,
+                                                should_stop=budget.read_over)
+                    print(f"stale sending rows: {rec}"
+                          + (" (unsure = a person must check the page)" if rec["unsure"] else ""))
                 source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'}; the page's own responses)"
                 if walk_mode:
                     got_clips = call_optional(driver, "list_clips", max_clips=args.max_clips,
@@ -4872,12 +5107,22 @@ def main(argv: list[str] | None = None) -> int:
                         return True
                     return c.item_comment_count > saved_watermarks[c.item_id]
 
+                if budget.total_s > 0:
+                    driver.stop_reading = budget.read_over
+                    driver.expand_rank = lambda c: int(any(
+                        ledger_pre.get(args.account, c.comment_id, k) for k in ("skip", "reply")))
+
+                cursor_key = f"sweep_cursor:{args.account}"
                 if picker_clips:
+                    cursor = ledger_pre.meta_get(cursor_key) or ""
+                    start = next((i for i, sc in enumerate(picker_clips) if sc.item_id == cursor), 0)
+                    picker_clips = picker_clips[start:] + picker_clips[:start]   # carry on where we stopped
+                    swept_all = True
                     stale_zero_row_errors: list[SelectorsStale] = []
                     empty_zero_comment_clips = 0
                     scanned_candidates = 0
                     approved_pre = frozenset(x.strip().lower() for x in args.approved_intents.split(",") if x.strip())
-                    for sc in picker_clips:
+                    for clip_no, sc in enumerate(picker_clips):
                         if (
                             getattr(args, "delta", False)
                             and sc.item_id
@@ -4886,13 +5131,28 @@ def main(argv: list[str] | None = None) -> int:
                             and sc.comment_count <= saved_watermarks[sc.item_id]
                         ):
                             continue
-                        driver.open_comments(sc.title, sc.item_id)
+                        if clip_no and budget.read_over():
+                            budget.hit, swept_all = True, False
+                            break
+                        if live:      # written BEFORE the visit: even a killed run moves on next time
+                            ledger_pre.meta_set(cursor_key,
+                                                picker_clips[(clip_no + 1) % len(picker_clips)].item_id)
                         want_clip = (lambda c, iid=sc.item_id, ttl=sc.title:
                                      bool(select_by_clip([c], item_ids=[iid] if iid else [],
                                                          clip_title="" if iid else ttl)) and _delta_clip_dirty(c))
                         try:
+                            driver.open_comments(sc.title, sc.item_id)
                             clip_cs = driver.list_comments(want=want_clip, max_pages=args.max_pages)
-                        except SelectorsStale as exc:
+                        except Exception as exc:
+                            if _is_page_error(exc):
+                                print(f"clip {sc.item_id or clip_no}: {_page_error_line(exc)}; next run retries it")
+                                swept_all = False
+                                if not budget.fits(budget.action_reserve_s):
+                                    budget.hit = True
+                                    break
+                                continue
+                            if not isinstance(exc, SelectorsStale):
+                                raise
                             msg = str(exc)
                             if "0 comment rows" in msg:
                                 if "(0 comments in the page's own responses)" in msg or sc.comment_count == 0:
@@ -4908,8 +5168,14 @@ def main(argv: list[str] | None = None) -> int:
                                 stale_zero_row_errors.append(exc)
                                 continue
                             raise
+                        progressed = True
                         clip_cs = select_by_clip(clip_cs, item_ids=[sc.item_id] if sc.item_id else [],
                                                  clip_title="" if sc.item_id else sc.title)
+                        deferred = getattr(driver, "deferred_ids", None)
+                        if deferred and any(c.comment_id in deferred for c in clip_cs):
+                            clip_cs = [c for c in clip_cs if c.comment_id not in deferred]
+                            partial_clips.add(sc.item_id)      # not finished: no watermark for it
+                            budget.hit = True
                         if clip_cs:
                             picker_groups.append((sc.item_id, sc.title or clip_cs[0].item_desc, clip_cs))
                             if live and remaining_slots is not None:
@@ -4926,7 +5192,13 @@ def main(argv: list[str] | None = None) -> int:
                                     if d_pre.category in ("keyword", "general"):
                                         scanned_candidates += 1
                                 if scanned_candidates >= remaining_slots:
+                                    swept_all = swept_all and clip_no == len(picker_clips) - 1
                                     break
+                    if live and swept_all and not partial_clips:
+                        ledger_pre.meta_set(cursor_key, "")
+                    if not picker_groups and budget.hit:
+                        print(time_up_note())
+                        return EXIT_OK
                     if not picker_groups:
                         if stale_zero_row_errors and empty_zero_comment_clips == 0:
                             raise stale_zero_row_errors[0]
@@ -4941,6 +5213,17 @@ def main(argv: list[str] | None = None) -> int:
                               and _delta_clip_dirty(c))
                     comments = (driver.list_comments(want=lambda c: False, max_pages=min(args.max_pages, 2))   # a probe opens no thread
                                 if probe else driver.list_comments(want=wanted, max_pages=args.max_pages))
+                    deferred = getattr(driver, "deferred_ids", None)
+                    if deferred:
+                        comments = [c for c in comments if c.comment_id not in deferred]
+                        partial_clips.update(c.item_id for c in comments)
+                        budget.hit = True
+                    progressed = True
+                if budget.total_s > 0:
+                    driver.stop_reading = driver.expand_rank = None     # the live rechecks read everything
+            if not comments and budget.hit:
+                print(time_up_note())
+                return EXIT_OK
             if not comments:
                 print("NO COMMENTS: the source held no comments at all. Nothing was classified.", file=sys.stderr)
                 return EXIT_ERROR
@@ -5043,7 +5326,8 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             def _try_stamp_clip_watermark(iid: str, c_props: list[Proposal]) -> bool:
-                if not can_watermark or not iid or iid in watermarked_clips or iid not in clip_counts_before:
+                if (not can_watermark or not iid or iid in watermarked_clips or iid not in clip_counts_before
+                        or iid in partial_clips):
                     return False
                 candidates_for_clip = [pr for pr in c_props if pr.category != "skipped"]
                 unsettled = [
@@ -5103,8 +5387,10 @@ def main(argv: list[str] | None = None) -> int:
                 g_props = propose(
                     decisions, writer=writer, ledger=ledger, account=args.account, blocks=blocks,
                     clip=g_clip, clip_title=g_title, extra_avoid=run_proposed_texts,
-                    max_actionable=propose_budget,
+                    max_actionable=propose_budget, should_stop=budget.compose_over,
                 )
+                if any(pr.note == "deferred_time_budget" for pr in g_props):
+                    budget.hit = True
                 made_on_clip = sum(1 for pr in g_props if pr.category != "skipped" and bool(pr.reply))
                 if propose_budget is not None:
                     propose_budget = max(0, propose_budget - made_on_clip)
@@ -5210,7 +5496,7 @@ def main(argv: list[str] | None = None) -> int:
                     ctx0, _, iid0, props0 = clip_runs[0]
                     res = run_live(props0, driver, ledger, account=args.account, context=ctx0, cfg=live_cfg,
                                    state_dir=args.state_dir, dm_enabled=bool(args.live_dm),
-                                   offense_dm_handler=offense_dm_handler, max_actions=max_act)
+                                   offense_dm_handler=offense_dm_handler, max_actions=max_act, budget=budget)
                     _try_stamp_clip_watermark(iid0, props0)
                 else:
                     def _switch_clip(idx: int, _ctx: str) -> None:
@@ -5227,8 +5513,10 @@ def main(argv: list[str] | None = None) -> int:
                         driver, ledger, account=args.account, cfg=live_cfg, state_dir=args.state_dir,
                         dm_enabled=bool(args.live_dm), offense_dm_handler=offense_dm_handler, max_actions=max_act,
                         on_clip=_switch_clip if picker_clips else None,
-                        after_clip=_after_clip if can_watermark else None,
+                        after_clip=_after_clip if can_watermark else None, budget=budget,
                     )
+                    if picker_clips and res.stopped in ("time_budget", "page_error") and res.stopped_clip is not None:
+                        ledger.meta_set(f"sweep_cursor:{args.account}", clip_runs[res.stopped_clip][2])
                 print(f"live: replied {res.replied}, liked {res.liked}, DM'd {res.dm_sent}, skipped {res.skipped}, "
                       f"unsure {res.unsure}, stopped={res.stopped or 'no'}")
                 for row in res.publish:      # CTO iter 6: the wire evidence goes to the log AND the run json
@@ -5250,6 +5538,10 @@ def main(argv: list[str] | None = None) -> int:
                 if can_watermark:
                     for _ctx, _ttl, iid, c_props in clip_runs:
                         _try_stamp_clip_watermark(iid, c_props)
+                if res.stopped == "page_error":
+                    print("stopped: page_error (see live log above; the next run carries on)")
+            if budget.hit:
+                print(time_up_note())
         return EXIT_OK
     except LockHeld as exc:
         print(f"LOCK: {exc}", file=sys.stderr)
@@ -5271,6 +5563,12 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(exc, SignedOut):
             print("SIGNED_OUT: the Browser Home is not signed in. Stopped; never opened a login.", file=sys.stderr)
             return EXIT_SIGNED_OUT
+        if _is_page_error(exc):               # one line instead of a traceback cut to its last frames
+            if progressed:
+                print(f"stopped: page_error ({_page_error_line(exc)}; the next run carries on)")
+                return EXIT_OK
+            print(f"PAGE ERROR: nothing was read. {_page_error_line(exc)}", file=sys.stderr)
+            return EXIT_ERROR
         raise
 
 
