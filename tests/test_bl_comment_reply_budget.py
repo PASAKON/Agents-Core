@@ -88,6 +88,31 @@ def test_one_clip_whose_page_times_out_does_not_kill_the_sweep(tmp_path, monkeyp
     assert "next run retries it" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_clip_with_unread_pages_gets_no_watermark(tmp_path, monkeypatch, capsys, cut):
+    """A watermark says "all read": with one, --delta would skip the pages the time budget left unread."""
+    studio = Studio([0.0])
+    now = datetime.now(timezone.utc)
+    studio.list_clips = lambda **_kw: [m.StudioClip("900", "synthetic clip", now, comment_count=40)]
+    studio.rows = {"900": [m.Comment("c1", "black_liquidity", TEXT, is_ours=True, item_id="900",
+                                     item_comment_count=40)]}
+    studio.pages_cut = cut
+    assert m.main(live_args(tmp_path, monkeypatch, studio) + ["--delta"]) == m.EXIT_OK
+    assert ("900" in Ledger(tmp_path / "state" / "ledger.sqlite3").all_clip_watermarks(ACC)) is not cut
+
+
+@pytest.mark.parametrize("stop, cut", [(None, False), (lambda: True, True)])
+def test_paging_stopped_by_the_budget_is_reported(monkeypatch, stop, cut):
+    driver = m.StudioDriver.__new__(m.StudioDriver)
+    driver.our_handles, driver.stop_reading, driver.expand_rank, driver.deferred_ids = {"x"}, stop, None, set()
+    monkeypatch.setattr(m, "check_selectors_fresh", lambda *_a: None)
+    driver._poll = lambda _ms: [{"comments": [], "hasMore": True}]
+    driver._wait_dom_rows = lambda _ms: []
+    driver._scroll_for_more = lambda: []
+    driver.list_comments()
+    assert driver.pages_cut is cut
+
+
 def test_a_page_that_never_loads_is_a_one_line_error_not_a_traceback(tmp_path, monkeypatch, capsys):
     rc = m.main(live_args(tmp_path, monkeypatch, Studio([0.0], broken_start=True)))
     assert rc == m.EXIT_ERROR and "PAGE ERROR" in capsys.readouterr().err

@@ -15,6 +15,8 @@ DM = (PY, "-m", "tools.bl_dm", "followup", "--live")
 CHROME = ("/synthetic/chrome", "--headless=new", "--remote-debugging-port=9282",
           f"--user-data-dir={h.PROFILE}", "https://example.invalid/")
 
+LAUNCH = ["node", "scripts/relay-home.mjs", "launch", "tiktok-bl"]
+
 
 class Table:
     def __init__(self, *procs, ignore_term=()):
@@ -74,14 +76,15 @@ def test_one_failed_check_is_not_enough_and_a_good_one_resets(tmp_path):
     assert table.signals == [] and spawned == []
 
 
-def test_two_failures_restart_the_same_command_line_and_profile(tmp_path):
+def test_two_failures_restart_the_browser_with_the_fixed_launcher(tmp_path):
     other = ("/synthetic/chrome", "--remote-debugging-port=9285", "--user-data-dir=/synthetic/other")
     child = (*CHROME, "--type=renderer")
     table, spawned = Table(proc(20, CHROME), proc(21, child), proc(30, other)), []
     check(tmp_path, table, answers=False, act=True, spawned=spawned)
     res = check(tmp_path, table, answers=False, act=True, spawned=spawned)
     assert table.signals == [(20, signal.SIGTERM)]
-    assert len(spawned) == 1 and spawned[0][0][-len(CHROME):] == list(CHROME)
+    # never the command line found in the process table: any local user can choose that one
+    assert len(spawned) == 1 and spawned[0][0][-4:] == LAUNCH and spawned[0][1] == str(h.CONSOLE)
     assert res["chrome"]["restart"] == "started again with the same profile"
     assert check(tmp_path, table, answers=False, act=True, spawned=spawned)["chrome"]["failed_in_a_row"] == 1
 
@@ -90,7 +93,7 @@ def test_with_no_browser_running_the_console_home_is_launched(tmp_path):
     table, spawned = Table(), []
     check(tmp_path, table, answers=False, act=True, spawned=spawned)
     check(tmp_path, table, answers=False, act=True, spawned=spawned)
-    assert spawned == [(["node", "scripts/relay-home.mjs", "launch", "tiktok-bl"], str(h.CONSOLE))]
+    assert len(spawned) == 1 and spawned[0][0][-4:] == LAUNCH and spawned[0][1] == str(h.CONSOLE)
 
 
 def test_act_stops_only_old_jobs_and_escalates_to_sigkill(tmp_path):

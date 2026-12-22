@@ -1409,7 +1409,8 @@ def deliver_coo_escalation_alert(
                 "detail": str(res.get("wake") or res.get("id") or "sent"),
             }
         except Exception as exc:
-            errors.append(f"send_to_agy({recipient_label}):{type(exc).__name__}:{exc}")
+            # Type only: a subprocess error's text holds the ssh command line, and with it the letter.
+            errors.append(f"send_to_agy({recipient_label}):{type(exc).__name__}")
 
     def failed(why: str) -> dict[str, Any]:
         detail = "; ".join([why, *errors])[:500]

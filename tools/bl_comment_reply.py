@@ -68,25 +68,9 @@ from tools.desktop_ops.verify import VerifyFailed, prove  # noqa: E402
 ACCOUNT = "black_liquidity"
 OUR_HANDLES = frozenset({"black_liquidity", "blackliquidity", "black liquidity"})
 DEFAULT_KEYWORDS = Path("/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/tiktok-keywords.md")
-_INBOX_REL = "knowledge/brand-knowledge/brands/black-liquidity/inbox-replies.md"
-
-
-def _resolve_default_inbox() -> Path:
-    for cand in (
-        ROOT / _INBOX_REL,
-        ROOT.parent / "Wikis" / "brand-knowledge" / "brands" / "black-liquidity" / "inbox-replies.md",
-        ROOT.parent / "Wikis" / "brands" / "black-liquidity" / "inbox-replies.md",
-        Path("/opt/MoonieXHQ/Agents/Core") / _INBOX_REL,
-        Path("/opt/MoonieXHQ/Agents/Wikis/brand-knowledge/brands/black-liquidity/inbox-replies.md"),
-        ROOT / "tests" / "fixtures" / "bl_comment_reply" / "inbox-replies.md",
-        Path("/opt/MoonieXHQ/Agents/Core/tests/fixtures/bl_comment_reply/inbox-replies.md"),
-    ):
-        if cand.is_file():
-            return cand
-    return ROOT / _INBOX_REL
-
-
-DEFAULT_INBOX = _resolve_default_inbox()
+# What the first DM sends for each clip (owner: CMO). One path: without the file the run stops, it
+# never falls back to another copy.
+DEFAULT_INBOX = ROOT / "config" / "bl-comment-inbox-replies.md"
 DEFAULT_STATE_DIR = ROOT / "state/bl-comment-reply"
 DEFAULT_CDP = "http://127.0.0.1:9282"
 DEFAULT_LOCK_KEY = "home:contabo:9282"
@@ -3349,6 +3333,7 @@ class StudioDriver:
         self.expand_rank: Callable[[Any], int] | None = None
         self.can_retry: Callable[[], bool] | None = None
         self.deferred_ids: set[str] = set()   # comments whose replies were not opened for lack of time
+        self.pages_cut = False                # the last list_comments stopped paging for lack of time
         self.rng = rng or random.Random()
         self._expected_url = ""
         self._clip_title = ""
@@ -4316,8 +4301,10 @@ class StudioDriver:
         dom_rows = self._wait_dom_rows(6000)             # the page renders AFTER its response: give it a moment
         check_selectors_fresh(dom_rows, len(self._flatten(bodies)))
         pages = 1
+        self.pages_cut = False
         while pages < max_pages and bodies and bodies[-1].get("hasMore") is not False:
             if self.stop_reading is not None and self.stop_reading():
+                self.pages_cut = True
                 break
             if stop_at and any(str(c.get("commentId")) == stop_at for c in self._flatten(bodies)):
                 break
@@ -5116,11 +5103,6 @@ def main(argv: list[str] | None = None) -> int:
                 stack.callback(driver.close)
                 driver.can_retry = lambda: budget.fits(budget.action_reserve_s + 30)
                 driver.open_comments(args.clip_title)
-                if live and not probe and ledger_pre.stuck_sending(args.account):
-                    rec = recover_stale_sending(driver, ledger_pre, args.account,
-                                                should_stop=budget.read_over)
-                    print(f"stale sending rows: {rec}"
-                          + (" (unsure = a person must check the page)" if rec["unsure"] else ""))
                 source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'}; the page's own responses)"
                 if walk_mode and live and call_optional(
                         driver, "wait_until_loaded", PAGE_READY_TIMEOUT_MS, budget.read_over) is False:
@@ -5128,6 +5110,11 @@ def main(argv: list[str] | None = None) -> int:
                     print("PAGE NOT READY: the comment page showed no clip list and no comment in time. "
                           "Nothing was read; the next run tries again.", file=sys.stderr)
                     return EXIT_ERROR
+                if live and not probe and ledger_pre.stuck_sending(args.account):
+                    rec = recover_stale_sending(driver, ledger_pre, args.account,
+                                                should_stop=budget.read_over)
+                    print(f"stale sending rows: {rec}"
+                          + (" (unsure = a person must check the page)" if rec["unsure"] else ""))
                 if walk_mode:
                     got_clips = call_optional(driver, "list_clips", max_clips=args.max_clips,
                                               max_age_days=args.max_age_days)
@@ -5202,6 +5189,9 @@ def main(argv: list[str] | None = None) -> int:
                                 continue
                             raise
                         progressed = True
+                        if getattr(driver, "pages_cut", False):
+                            partial_clips.add(sc.item_id)      # unread pages: a watermark would hide them
+                            budget.hit = True
                         clip_cs = select_by_clip(clip_cs, item_ids=[sc.item_id] if sc.item_id else [],
                                                  clip_title="" if sc.item_id else sc.title)
                         deferred = getattr(driver, "deferred_ids", None)
@@ -5247,9 +5237,9 @@ def main(argv: list[str] | None = None) -> int:
                     comments = (driver.list_comments(want=lambda c: False, max_pages=min(args.max_pages, 2))   # a probe opens no thread
                                 if probe else driver.list_comments(want=wanted, max_pages=args.max_pages))
                     deferred = getattr(driver, "deferred_ids", None)
-                    if deferred:
-                        comments = [c for c in comments if c.comment_id not in deferred]
+                    if deferred or getattr(driver, "pages_cut", False):
                         partial_clips.update(c.item_id for c in comments)
+                        comments = [c for c in comments if c.comment_id not in (deferred or ())]
                         budget.hit = True
                     progressed = True
                 if budget.total_s > 0:

@@ -435,9 +435,10 @@ def test_care_inbox_reuses_pinned_shared_session_without_sync_playwright() -> No
     assert turn_mn["reason"] == "bare_sticker_silent"
 
 
-def test_bl_comment_reply_default_inbox_resolves_existing_file() -> None:
-    resolved = bl_comment_reply._resolve_default_inbox()
-    assert resolved.is_file(), f"Expected existing fallback inbox-replies.md, got {resolved}"
+def test_bl_comment_reply_default_inbox_is_a_real_file_not_a_fixture() -> None:
+    path = bl_comment_reply.DEFAULT_INBOX
+    assert "tests" not in path.relative_to(bl_comment_reply.ROOT).parts
+    assert bl_comment_reply.parse_inbox_blocks(path.read_text(encoding="utf-8"))
 
 
 def test_crm_backfill_suppresses_watchdog_on_mooniex_rebate_cases(tmp_path: Path) -> None:

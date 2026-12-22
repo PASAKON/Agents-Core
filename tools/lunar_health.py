@@ -41,7 +41,7 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 LIVE_ROOT = Path("/opt/MoonieXHQ/Agents/Core")
@@ -147,14 +147,13 @@ def stop_process(p: Proc, *, lister: Callable[[], list[Proc]], kill: Callable[[i
     return not alive()
 
 
-def start_command(argv: Sequence[str] | None) -> tuple[list[str], str | None]:
-    """(command, cwd) that starts the browser with the same profile."""
-    if not argv:
-        return ["node", "scripts/relay-home.mjs", "launch", HOME_ID], str(CONSOLE)
-    cmd = list(argv)
+def start_command() -> tuple[list[str], str]:
+    """(command, cwd) that starts the browser with its own profile. Always the fixed launcher: the
+    command line of a running process is never run again, because any local user can choose one."""
+    cmd = ["node", "scripts/relay-home.mjs", "launch", HOME_ID]
     if shutil.which("systemd-run") and os.geteuid() == 0:
         cmd = ["systemd-run", "--scope", "--collect", "--quiet", "--", *cmd]
-    return cmd, None
+    return cmd, str(CONSOLE)
 
 
 def spawn_detached(cmd: list[str], cwd: str | None) -> None:
@@ -182,7 +181,7 @@ def run_check(state_file: Path, *, act: bool = False, probe: Callable[[], bool] 
             chrome["restart"] = f"not done: browser pid {running[0].pid} did not stop"
         else:
             try:
-                spawn(*start_command(running[0].argv if running else None))
+                spawn(*start_command())
                 chrome["restart"] = "started again with the same profile"
                 _write_fails(state_file, 0)             # two new failures before another restart
             except OSError as exc:

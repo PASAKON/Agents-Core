@@ -247,6 +247,16 @@ def test_controlled_skill_proposal_requires_coo_review(tmp_path: Path) -> None:
     assert c_rev == 200 and r_rev["status"] == "approved"
 
 
+def test_a_comment_sweep_kept_out_by_the_browser_lock_is_not_ok(monkeypatch) -> None:
+    from tools import lunar_gateway_api
+
+    monkeypatch.setattr(lunar_gateway_api, "_release_contabo_9282_owner", lambda *_a: None)
+    monkeypatch.setattr(lunar_gateway_api.subprocess, "run", lambda cmd, **_k: subprocess.CompletedProcess(
+        cmd, 2, "", "LOCK: home:contabo:9282 is held by synthetic until later"))
+    res = lunar_gateway_api._default_run_sweep("bl_comments", live_send=False)
+    assert res["lock_held"] is True and res["ok"] is False
+
+
 @pytest.mark.parametrize("target, code, ok", [
     ("bl_comments", 0, True), ("bl_comments", 2, True), ("bl_comments", 4, False), ("bl_comments", 6, False),
     ("bl_tiktok_dm_followup", 6, True),
