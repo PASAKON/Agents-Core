@@ -1374,7 +1374,15 @@ def deliver_coo_escalation_alert(
     snippet: str = "",
 ) -> dict[str, Any]:
     """Deliver an escalation alert to the active COO AGY room (cross-host Mac/Contabo via
-    `tools.send_to_agy.send`), falling back to local Claude `coo` mailbox + `mail_wake`."""
+    `tools.send_to_agy.send`), falling back to local Claude `coo` mailbox + `mail_wake`.
+
+    The fallback says `delivered` only when the session it wakes can read the letter: a box on
+    this machine, named for one live session, written in full, and a wake that reached it.
+    Anything else is `delivered: False` with the reason, also printed to stderr."""
+    if not (alert_text or "").strip():
+        detail = "empty alert text: nothing sent"
+        print(f"bl_dm: COO escalation NOT delivered: {detail}", file=sys.stderr)
+        return {"delivered": False, "recipient": "", "channel": "refused", "detail": detail}
     target_box, target_host = resolve_coo_recipient(explicit_recipient, allow_remote_scan=True)
     recipient_label = f"{target_host}:{target_box}" if target_host else target_box
     errors: list[str] = []
@@ -1401,14 +1409,33 @@ def deliver_coo_escalation_alert(
         except Exception as exc:
             errors.append(f"send_to_agy({recipient_label}):{type(exc).__name__}:{exc}")
 
-    fallback_role, fallback_sid = "coo", "fresh"
+    def failed(why: str) -> dict[str, Any]:
+        detail = "; ".join([why, *errors])[:500]
+        print(f"bl_dm: COO escalation NOT delivered: {detail}", file=sys.stderr)
+        return {"delivered": False, "recipient": recipient_label, "channel": "failed", "detail": detail}
+
+    fallback_role, fallback_sid = "coo", ""
     if target_box and "-" in target_box:
         cand_role, cand_sid = target_box.split("-", 1)
         if re.fullmatch(r"[a-z][a-z_]*", cand_role) and cand_sid.strip():
             fallback_role, fallback_sid = cand_role, cand_sid.strip()
-    fallback_box = f"{fallback_role}-{fallback_sid}"
 
     try:
+        if target_host:
+            from tools import send_to_agy
+
+            here = send_to_agy.current_host()
+            if target_host != here:
+                return failed(f"mailbox fallback refused: a letter on {here} cannot be read on {target_host}")
+        if not fallback_sid or fallback_sid == "fresh":
+            from tools import send_to_cxo
+
+            fallback_role = "coo"
+            fallback_sid = send_to_cxo._active_session_id("coo") or ""
+            if not fallback_sid or fallback_sid == "fresh":
+                return failed("mailbox fallback refused: no live COO session to read the letter")
+        fallback_box = f"{fallback_role}-{fallback_sid}"
+
         from lib import mailbox
 
         msg_path = mailbox.send(
@@ -1418,30 +1445,25 @@ def deliver_coo_escalation_alert(
             "project_head",
             "bl_dm",
         )
-        wake_detail = "mailbox_only"
-        try:
-            from tools import mail_wake
+        if json.loads(Path(msg_path).read_text(encoding="utf-8")).get("body") != alert_text:
+            return failed(f"mailbox({fallback_box}): the saved letter does not hold the alert text")
+        from tools import mail_wake
 
-            w = mail_wake.wake(fallback_box, label="BL-DM-ESCALATE")
-            wake_detail = f"mailbox+wake:{w.get('reason', 'ok')}"
-        except Exception as wake_exc:
-            wake_detail = f"mailbox_saved(wake_err:{type(wake_exc).__name__})"
-        if errors:
-            wake_detail = f"{wake_detail}; prior={'; '.join(errors)}"
-        return {
-            "delivered": True,
-            "recipient": fallback_box,
-            "channel": "mailbox",
-            "detail": f"{msg_path.name}:{wake_detail}",
-        }
+        w = mail_wake.wake(fallback_box, label="BL-DM-ESCALATE")
+        if not w.get("woke"):
+            return failed(f"letter saved in {fallback_box} but no session was woken: {w.get('reason')}")
     except Exception as exc:
-        errors.append(f"mailbox({fallback_box}):{type(exc).__name__}:{exc}")
-        return {
-            "delivered": False,
-            "recipient": recipient_label,
-            "channel": "failed",
-            "detail": "; ".join(errors)[:500],
-        }
+        return failed(f"mailbox:{type(exc).__name__}:{exc}")
+
+    wake_detail = f"mailbox+wake:{w.get('reason', 'ok')}"
+    if errors:
+        wake_detail = f"{wake_detail}; prior={'; '.join(errors)}"
+    return {
+        "delivered": True,
+        "recipient": fallback_box,
+        "channel": "mailbox",
+        "detail": f"{Path(msg_path).name}:{wake_detail}",
+    }
 
 
 def _safe_handle_slug(handle: str) -> str:

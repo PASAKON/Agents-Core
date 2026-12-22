@@ -5,6 +5,8 @@ zero network calls, zero browser connections.
 """
 from __future__ import annotations
 
+import json
+
 from tools.bl_dm.lunar import (
     clean_bubble_text,
     count_questions,
@@ -1537,16 +1539,17 @@ def test_inbox_row_preview_metadata_mailbox_fallback_and_new_message_after_escal
     def _fake_mailbox_send(to_role: str, to_sid: str, body: str, from_role: str, from_sid: str, **_kw):
         mailbox_sent.append((to_role, to_sid, body, from_role, from_sid))
         p = tmp_path / "fake_mail.json"
-        p.write_text(body, encoding="utf-8")
+        p.write_text(json.dumps({"body": body}), encoding="utf-8")
         return p
 
     monkeypatch.setattr(send_to_agy_mod, "send", _boom_agy)
+    monkeypatch.setattr(send_to_agy_mod, "current_host", lambda env=None: "contabo")
     monkeypatch.setattr(mailbox_mod, "send", _fake_mailbox_send)
     monkeypatch.setattr(mail_wake_mod, "wake", lambda box, label="": {"box": box, "woke": True, "reason": "tmux"})
 
     fallback_res = cli.deliver_coo_escalation_alert(
         "Escalation body",
-        explicit_recipient="mac:project_head-synthcoo1",
+        explicit_recipient="contabo:project_head-synthcoo1",
         snippet="untaught",
     )
     assert fallback_res["delivered"] is True
