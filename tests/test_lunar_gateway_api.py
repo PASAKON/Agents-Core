@@ -836,7 +836,8 @@ def test_default_run_sweep_releases_home_lock_on_timeout_and_flags_lock_held_for
     )
 
     def timeout_run(cmd: Any, **kw: Any) -> Any:
-        assert kw["timeout"] == 210
+        budget = float(cmd[cmd.index("--time-budget-sec") + 1])
+        assert budget + 20 < kw["timeout"] <= 360                # it stops itself before the kill
         assert cmd[cmd.index("--max-clips") + 1] == "8"
         assert cmd[cmd.index("--max-replies-per-run") + 1] == "3"
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=210, output="partial_out")
