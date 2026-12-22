@@ -113,8 +113,9 @@ def notify_coo_escalation(
 def _letter_to_coo(subject: str, body: str, kind: str, coo_box: str = DEFAULT_COO_BOX) -> bool:
     """A mailbox letter to the live COO session plus a pane wake, sent as `system/care-mooniex`
     (a systemd unit has no org identity, like content_intake_wake). An explicit `coo_box` keeps the
-    `send_to_agy` route (supporting `host:box` such as `mac:project_head-164a50c1`)."""
-    if coo_box:
+    `send_to_agy` route (supporting `host:box` such as `mac:project_head-164a50c1`); `coo` names the
+    local mailbox and never reaches an AGY room."""
+    if coo_box and coo_box != "coo":
         from tools import send_to_agy
 
         if ":" in coo_box:

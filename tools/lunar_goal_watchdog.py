@@ -52,7 +52,8 @@ from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
 CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 CARE_WORK_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/MoonieXCare")
 BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
-DEFAULT_COO_AGY_BOX = "mac:project_head-164a50c1"
+# LUNAR_COO_BOX=coo sends every alert to the COO mailbox on this host instead of an AGY room.
+DEFAULT_COO_AGY_BOX = os.environ.get("LUNAR_COO_BOX") or "mac:project_head-164a50c1"
 
 
 def _safe_pos_float(val: Any) -> float:

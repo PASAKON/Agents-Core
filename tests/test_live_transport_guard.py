@@ -32,3 +32,16 @@ def test_temp_inbox_and_temp_fake_binaries_still_work(tmp_path):
     fake.write_text("#!/bin/sh\necho ok\n")
     fake.chmod(0o755)
     assert subprocess.run([str(fake)], capture_output=True, text=True, timeout=5).stdout == "ok\n"
+
+
+def test_coo_box_named_coo_uses_the_local_mailbox_only(monkeypatch):
+    from lib import mailbox
+    from tools import agent_transport, care_outbox, mail_wake, send_to_agy
+
+    sent = []
+    monkeypatch.setattr(send_to_agy, "send", lambda *a, **k: pytest.fail("reached an AGY room"))
+    monkeypatch.setattr(agent_transport, "_active_session_id", lambda _role: "synth")
+    monkeypatch.setattr(mailbox, "send", lambda role, sid, body, *a, **k: sent.append((role, sid, body)))
+    monkeypatch.setattr(mail_wake, "wake", lambda *a, **k: None)
+    assert care_outbox._letter_to_coo("s", "hello", "blocker", "coo") is True
+    assert sent == [("coo", "synth", "hello")]
