@@ -115,7 +115,7 @@ Gate: `verify-cut` returns `"ok": true` (`1080×1920`, `30.0 fps`, `-16.5..-11.5
 Do: send `MYPASAKON_<EP>_Full_1080p.mp4` to `/run` (`tools/ask_run.py ask --project "MYPASAKON" --lane "cmo" --media <final.mp4> ...`), print Card ID + URL, and end turn. Note: when reading multi-media card picks back, always verify via `ask_run.py wait <Q-id> --max-wait 1` (`picked:` line) rather than trusting the mailbox wake summary's `choice` fallback.
 Gate: CEO taps `ใช้ได้` on `/run`.
 
-### Step 13 · TikTok Draft only, `Edit Kit/` Drive archive, and immediate 3-host cleanup [node: publish]
+### Step 13 · TikTok Draft only, `Edit Kit/` Drive archive, and tool-only local cleanup [node: publish]
 CEO Q-20261220-0049-5a9c. Only TikTok Draft is enabled. Leave YouTube and Facebook unscheduled until explicitly enabled. Check the exact approved master and any existing receipt. Run `tools/tiktok_post.py post --account mypasakon --file <master> --draft` once. Record `publish_id` and `SEND_TO_USER_INBOX`. Reconcile ambiguous sends before retrying. Send one Telegram cover photo with the clean description, risk line and four hashtags starting with #MYPASAKON. Resume only incomplete steps.
 
 Do: as soon as the cut is delivered to the TikTok inbox OR sent to a sponsor/client for review (`CEO Q-20261213-1754-0163`):
@@ -125,9 +125,9 @@ Do: as soon as the cut is delivered to the TikTok inbox OR sent to a sponsor/cli
    - `AI Drafts/` (paid lipsync clips, episode-specific screen captures),
    - **`Edit Kit/`** (portable `render.py` / `build.py`, `edit.tsv` / `beats.json`, `cmo-art.mjs`, `styles.css` with zero hardcoded OS paths — using `episode_kit.py env` + relative paths — `Pure-Art.jpg` + `cover.html`, `plates.tar.gz` + `plates.manifest.json`, `SHARED_ASSETS.json`, and `BUILD.md`),
    - `Finals/` (clean `Final.mp4`, `Cover.jpg`, `description.txt` only — never mix code into `Finals/`).
-2. Confirm 100% per-file `md5Checksum` read-back by Drive `file_id`, then immediately wipe the local episode work folders across **Mac (`Work/<ep>`)**, **Contabo (`Work/<ep>`)**, and **Winbox (`<ep>-render/`)** (`ALL_Rules_DiskHygiene`). Never leave renders in Contabo `/tmp/`.
+2. Confirm 100% per-file `md5Checksum` read-back by Drive `file_id`. รัน episode_kit.py archive --clean-local บนเครื่องที่มีโฟลเดอร์นั้น ห้ามลบโฟลเดอร์งานด้วยวิธีอื่น ถ้าเครื่องมือปฏิเสธ ให้หยุดและแจ้งเจ้าของงาน. `--clean-local` goes in the same command as the upload; run later on its own it refuses to delete. Never leave renders in Contabo `/tmp/`.
 3. If the client or CEO later requests a revision, restore on demand with `python3 Agents/Core/tools/episode_kit.py pull --drive-episode <folder_id> --dest Work/<ep>`, render the targeted fix as `_v2` (Rule 11), and clean local disk again.
-Gate: `Audio/`, `AI Drafts/`, `Edit Kit/`, and `Finals/` all MD5-verified on Drive by ID, `publish_id` / client link delivered, and local `Work/<ep>` cleaned across all hosts.
+Gate: `Audio/`, `AI Drafts/`, `Edit Kit/`, and `Finals/` all MD5-verified on Drive by ID, `publish_id` / client link delivered, and `Work/<ep>` cleaned by the tool on the machine that holds it.
 
 ## STATUS.md template
 
