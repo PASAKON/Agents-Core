@@ -610,11 +610,11 @@ CEO ruling (`Q-20261213-1754-0163`, co-designed across `MYPASAKON` & `BLACK LIQU
    - `Finals/` — Clean deliverables ONLY (`<Episode>-Final.mp4`, `<Episode>-Cover.jpg`, `description.txt`). Never mix `.py`/`.cjs`/`.tsv` code into `Finals/`.
 2. **Mandatory Cross-OS Portability in `Edit Kit/`:**
    - Never hardcode host-specific binary or module paths (`/Users/gob/...`, `/Applications/Google Chrome.app/...`, `/tmp/bl-...`, `winbox:ep*-render`). Resolve `CHROME_BIN` and `PUPPETEER_MODULE_PATH` via `python3 Agents/Core/tools/episode_kit.py env --export` and use relative media paths (`../Audio/`, `../AI Drafts/`, `./plates/`).
-3. **Trigger — Immediate Archive, MD5 Read-Back, and 3-Host Disk Wipe (`tools/episode_kit.py`):**
+3. **Trigger — Immediate Archive, MD5 Read-Back, and Disk Cleanup on the Host That Holds the Folder (`tools/episode_kit.py`):**
    - Immediately after an episode reaches **TikTok Draft (`SEND_TO_USER_INBOX`)** OR **client review link delivery** (`Bitunix`, broker campaigns):
      1. Run `python3 Agents/Core/tools/episode_kit.py archive --drive-episode <folder_id> ...` to upload `Audio/`, `AI Drafts/`, `Edit Kit/`, and `Finals/`, verifying **every** uploaded file's `md5Checksum` read back directly by Drive `file_id` (Rule 12) and keeping prior versions under `_v2`, `_v3` suffixes (Rule 11).
-     2. Once 100% of MD5s verify, immediately clear the episode's local working directories across **all 3 hosts** (`Mac` `Work/<ep>`, `Contabo` `Work/<ep>`, and `Winbox` `<ep>-render/`) and log to `~/.claude/logs/drive-archive.log`. Never stage multi-hundred-MB render folders in Contabo `/tmp/`.
-   - If the client or CEO later requests a revision, restore on demand with `python3 Agents/Core/tools/episode_kit.py pull --drive-episode <folder_id> --dest Work/<ep>`, apply the targeted edit, upload the new revision as `_v2` / `-V2`, and wipe local scratch again.
+     2. Once 100% of MD5s verify, immediately run `archive --clean-local` on the host that holds the folder (`Mac` or `Contabo` `Work/<ep>`, `Winbox` `<ep>-render/`); the tool logs to `~/.claude/logs/drive-archive.log`. Never delete an episode work folder any other way. If the tool refuses, stop and tell the owner of the work. Never stage multi-hundred-MB render folders in Contabo `/tmp/`.
+   - If the client or CEO later requests a revision, restore on demand with `python3 Agents/Core/tools/episode_kit.py pull --drive-episode <folder_id> --dest Work/<ep>`, apply the targeted edit, upload the new revision as `_v2` / `-V2`, and run `archive --clean-local` on the host that holds the folder again.
 
 ### When the CEO defines a new folder or gives a new rule
 1. A rule goes in this file (the Hard rules list or its branch section); a
