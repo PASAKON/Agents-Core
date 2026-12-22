@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Shared logic for scripts/paseo/{mac.sh,contabo.sh,winbox.ps1}. Node built-ins only.
-// The daemon password is generated here and only ever leaves through a child's stdin.
+// A daemon password is generated here and only ever leaves through a child's stdin.
 import { spawnSync } from "node:child_process";
 import { randomInt } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -64,37 +65,6 @@ async function loadHasher(app) {
   return mod.hashDaemonPassword;
 }
 
-// sink: "keychain <name>" (macOS) or "command -- argv..." (value on stdin, output discarded).
-function deliver(password, sink, rest) {
-  const quiet = { stdio: ["pipe", "ignore", "ignore"] };
-  if (sink === "keychain") {
-    const name = rest[0];
-    spawnSync("security", ["-i"], { ...quiet, input: `add-generic-password -U -a ${name} -s ${name} -w ${password}\n` });
-    const back = spawnSync("security", ["find-generic-password", "-a", name, "-s", name, "-w"], {
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    if (String(back.stdout ?? "").trim() !== password) die("the Keychain did not keep the password; config unchanged");
-    return;
-  }
-  if (sink === "command" && rest[0] === "--" && rest.length > 1) {
-    const run = spawnSync(rest[1], rest.slice(2), { ...quiet, input: `${password}\n` });
-    if (run.status !== 0) die(`the password store command failed (exit ${run.status}); config unchanged`);
-    return;
-  }
-  die("unknown password sink");
-}
-
-async function setPassword(configFile, app, sink, rest) {
-  if (!fs.existsSync(configFile)) die("render the config first");
-  const hash = await loadHasher(app);
-  const password = newPassword();
-  deliver(password, sink, rest); // store first: a hash nobody can type is useless
-  const config = readJson(configFile);
-  config.daemon = { ...config.daemon, auth: { ...config.daemon?.auth, password: hash(password) } };
-  writeJson(configFile, config);
-  process.stdout.write("password stored, hash written to config\n");
-}
-
 // Exactly what Paseo's own hasher writes (bcrypt, cost 12).
 const BCRYPT = /^\$2[aby]\$12\$[./A-Za-z0-9]{53}$/;
 
@@ -107,14 +77,30 @@ function setHash(configFile, hash) {
   process.stdout.write("password hash written to config\n");
 }
 
-// Mac only: a password for another machine. It stays in this Keychain; only the hash is printed.
-async function makePassword(app, name, replace) {
-  const found = spawnSync("security", ["find-generic-password", "-a", name, "-s", name], { stdio: "ignore" });
-  if (found.status === 0 && !replace) die(`Keychain already has ${name}; use --rotate-password to replace it`);
+// The password goes to the store command on stdin and nowhere else. Only the hash is printed,
+// and only after the store said yes.
+async function makePassword(app, rest) {
+  if (rest[0] !== "--" || rest.length < 2) die("make-password needs -- <store command>");
   const hash = await loadHasher(app);
   const password = newPassword();
-  deliver(password, "keychain", [name]);
-  process.stdout.write(`${hash(password)}\n`);
+  const hashed = hash(password);
+  const run = spawnSync(rest[1], rest.slice(2), { input: `${password}\n`, stdio: ["pipe", "ignore", "pipe"] });
+  if (run.status !== 0) {
+    process.stderr.write(String(run.stderr ?? "").replaceAll(password, "[redacted]"));
+    die(`the password store command failed (exit ${run.status})`);
+  }
+  process.stdout.write(`${hashed}\n`);
+}
+
+// Right after a boot or login Tailscale may not have its address yet.
+async function waitAddress(configFile, seconds) {
+  const ip = String(readJson(configFile).daemon?.listen ?? "").replace(/:\d+$/, "");
+  const deadline = Date.now() + Number(seconds) * 1000;
+  const up = () => Object.values(os.networkInterfaces()).flat().some((a) => a.address === ip);
+  while (!up()) {
+    if (Date.now() >= deadline) die(`${ip} is not on this machine yet (is Tailscale connected?)`);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
 }
 
 // ---- manifest: what this kit made, so uninstall removes only that ----
@@ -142,9 +128,7 @@ function removeFiles(file, args) {
   const foreign = m.created.filter((p) => !inside(p, base) && !allowed.includes(p) && p !== base);
   if (foreign.length) die(`manifest names paths this kit never writes, nothing removed: ${foreign.join(", ")}`);
   for (const p of m.created) {
-    // Keychain markers stay with the kept password, so a later full uninstall still finds it.
-    const kept = p === path.join(base, "home") || (path.dirname(p) === base && path.basename(p).startsWith("keychain-entry"));
-    if (p === base || (keepHome && kept)) continue;
+    if (p === base || (keepHome && p === path.join(base, "home"))) continue;
     fs.rmSync(p, { recursive: true, force: true });
     process.stdout.write(`removed ${p}\n`);
   }
@@ -227,14 +211,14 @@ switch (command) {
   case "has-password":
     process.exit(fs.existsSync(a[0]) && readJson(a[0]).daemon?.auth?.password ? 0 : 1);
     break;
-  case "set-password":
-    await setPassword(a[0], a[1], a[2], a.slice(3));
-    break;
   case "set-hash":
     setHash(a[0], a[1]);
     break;
   case "make-password":
-    await makePassword(a[0], a[1], a[2] === "--replace");
+    await makePassword(a[0], a.slice(1));
+    break;
+  case "wait-address":
+    await waitAddress(a[0], a[1]);
     break;
   case "manifest-init":
     if (!fs.existsSync(a[0])) writeJson(a[0], { kit: "scripts/paseo", host: a[1], base: manifestPath(a[2]), created: [] });

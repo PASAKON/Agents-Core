@@ -1,7 +1,7 @@
 """scripts/paseo: the Paseo install kit (mac.sh, contabo.sh, winbox.ps1, kit.mjs).
 
 Everything runs on a copy of the kit inside tmp_path, with fake tailscale / df / npm /
-launchctl / systemctl / security on PATH and a temporary HOME. Nothing on this machine
+launchctl / systemctl / nft on PATH and a temporary HOME. Nothing on this machine
 is installed or started. winbox.ps1 is only read as text: there is no PowerShell here.
 """
 from __future__ import annotations
@@ -26,6 +26,9 @@ needs_node = pytest.mark.skipif(NODE is None, reason="node not installed")
 MAC_IP = "100.64.0.11"
 VPS_IP = "100.64.0.22"
 HASH = "$2b$12$" + "Ab1./" * 10 + "xyz"
+PHONE_IP = "100.64.0.33"
+VPS = ("--password-hash", HASH, "--phone-ip", PHONE_IP)
+PASSWORD = r"(\w{5}-){3}\w{5}"
 
 FAKE_NPM = r"""#!/bin/sh
 # stands in for `npm ci`: the few files the kit touches afterwards
@@ -43,6 +46,29 @@ printf 'exports.spawn = () => ({ onExit: (f) => f({ exitCode: 0 }) });\n' > $n/n
 """
 
 
+FAKE_INFISICAL = r'''
+import os, sys
+vault, args = VAULT, sys.argv[1:]
+open(os.path.join(vault, "calls"), "a").write(" ".join(args) + "\n")
+fail = lambda what: os.path.exists(os.path.join(vault, "fail-" + what))
+if args[0] == "mkdir":
+    sys.exit("writer credential expired" if fail("mkdir") else 0)
+name = args[3]
+if args[0] == "last4":
+    if fail("last4"):
+        sys.exit("Infisical API error: HTTP 500")
+    if not os.path.exists(os.path.join(vault, name)):
+        sys.exit("Agents-Core/prod/paseo has no secret " + name)
+    print("last4=zzzz")
+else:
+    value = sys.stdin.read()
+    if fail(name):
+        sys.exit("store refused " + value.strip())
+    open(os.path.join(vault, name), "w").write(value)
+    print("created " + name + " last4=" + value.strip()[-4:])
+'''
+
+
 class Sandbox:
     def __init__(self, tmp: Path):
         self.tmp = tmp
@@ -53,13 +79,10 @@ class Sandbox:
             f"hosts:\n  mac:\n    mesh_ssh: u@{MAC_IP}\n  contabo:\n    mesh_ssh: root@{VPS_IP}\n"
         )
         (self.repo / "tools").mkdir()
-        self.stored = tmp / "stored-secret"
-        (self.repo / "tools" / "infisical_setup.py").write_text(
-            "import sys\n"
-            f"open({str(self.stored)!r}, 'w').write(sys.stdin.read())\n"
-            f"open({str(self.stored) + '.argv'!r}, 'w').write(' '.join(sys.argv[1:]))\n"
-            "print('last4 would be here')\n"
-        )
+        self.vault = tmp / "vault"
+        self.vault.mkdir()
+        (self.repo / "config" / "keyfetch-writer.yaml").write_text("projects: [Agents-Core]\n")
+        (self.repo / "tools" / "infisical_setup.py").write_text(FAKE_INFISICAL.replace("VAULT", repr(str(self.vault))))
         self.home = tmp / "home"
         self.home.mkdir()
         self.bin = tmp / "bin"
@@ -84,17 +107,6 @@ class Sandbox:
         self.fake("sysctl", "echo 8589934592")
         self.fake("lsof", "exit 1")
         self.fake("launchctl", f'echo "launchctl $*" >> {self.log}; [ "$1" = print ] && exit 1; exit 0')
-        self.keychain = tmp / "keychain"
-        # one file per entry: <keychain> for this Mac's own, <keychain>-contabo / -winbox for others
-        self.fake(
-            "security",
-            f"""entry() {{ printf '%s' "{self.keychain}${{1#mooniex-paseo}}"; }}
-case "$1" in
-  -i) read -r _ _ _ name _ _ _ value; echo "$value" > "$(entry "$name")" ;;
-  find-generic-password) cat "$(entry "$3")" ;;
-  delete-generic-password) rm -f "$(entry "$3")" ;;
-esac""",
-        )
 
     def fake(self, name: str, body: str, raw: bool = False) -> None:
         path = self.bin / name
@@ -105,12 +117,21 @@ esac""",
         kb = free_gb * 1048576
         self.fake("df", f"echo header; echo '/dev/x 999999999 1 {kb} {used}% /'")
 
+    def stored(self, host: str) -> str:
+        return (self.vault / f"PASEO_{host.upper()}_PASSWORD").read_text().strip()
+
     def as_contabo(self) -> None:
         self.fake("tailscale", f"echo {VPS_IP}")
         self.fake("uname", '[ "$1" = -m ] && echo x86_64 || echo Linux')
         self.fake("id", "echo 0")
         self.fake("ss", "exit 0")
         self.fake("tmux", "exit 0")
+        loaded = self.tmp / "nft-loaded"
+        self.fake("nft", f'''echo "nft $*" >> {self.log}
+case "$1" in
+  list) [ -f {loaded} ] ;;
+  delete) rm -f {loaded} ;;
+esac''')
         self.fake("systemctl", f'echo "systemctl $*" >> {self.log}; [ "$1" = is-active ] && exit 1; exit 0')
 
     def fake_node_download(self, pin_matches: bool = True) -> None:
@@ -242,9 +263,9 @@ def test_plan_changes_nothing(box, script):
     before = box.snapshot()
     result = box.run(script, "plan")
     assert result.returncode == 0, result.stderr
-    if script == "contabo.sh":
-        assert "install would REFUSE" in result.stdout
-        result = box.run(script, "plan", "--password-hash", HASH)
+    assert "install would REFUSE" in result.stdout
+    result = box.run(script, "plan", *(VPS if script == "contabo.sh" else ("--password-hash", HASH)))
+    assert PHONE_IP not in result.stdout
     assert "Nothing is changed" in result.stdout and "preflight: OK" in result.stdout
     assert '"relay": { "enabled": false }' in result.stdout and "0.0.0.0" not in result.stdout
     assert box.snapshot() == before
@@ -284,13 +305,23 @@ def test_contabo_refusals(box):
     box.meminfo.write_text("MemTotal: 8000000 kB\nMemAvailable: 700000 kB\n")
     _refused(box, "contabo.sh", "ram: 91% used")
     box.meminfo.write_text("MemTotal: 8000000 kB\nMemAvailable: 4200000 kB\n")
-    _refused(box, "contabo.sh", "mac.sh make-password contabo")
+    _refused(box, "contabo.sh", "contabo.sh make-passwords contabo")
+    _refused(box, "contabo.sh", "--phone-ip <the CEO's phone Tailscale address> is required")
     before = box.snapshot()
     for bad in ("secret", HASH[:-1], HASH + "x", HASH.replace("$12$", "$04$"), f"'{HASH}'"):
-        result = box.run("contabo.sh", "install", "--password-hash", bad)
+        result = box.run("contabo.sh", "install", "--password-hash", bad, "--phone-ip", PHONE_IP)
         assert result.returncode == 1 and "not a bcrypt" in result.stderr, bad
+    for bad, why in (
+        ("192.168.1.5", "not a Tailscale IPv4"), ("100.63.0.1", "not a Tailscale IPv4"),
+        ("100.128.0.1", "not a Tailscale IPv4"), ("100.64.0.999", "not a Tailscale IPv4"),
+        (f"{PHONE_IP} accept", "not a Tailscale IPv4"), (f"{PHONE_IP}/10", "not a Tailscale IPv4"),
+        (MAC_IP, "a machine in config/hosts.yaml"), (VPS_IP, "a machine in config/hosts.yaml"),
+    ):
+        result = box.run("contabo.sh", "install", "--password-hash", HASH, "--phone-ip", bad)
+        assert result.returncode == 1 and why in result.stderr, (bad, result.stderr)
+        assert bad not in result.stderr
     result = box.run("contabo.sh", "install", "--sink", "infisical")
-    assert result.returncode == 1 and "CEO decision" in result.stderr
+    assert result.returncode == 1 and "unknown option" in result.stderr
     assert box.snapshot() == before
 
 
@@ -298,9 +329,9 @@ def test_contabo_refusals(box):
 def test_contabo_rejects_a_wrong_node_checksum(box):
     box.as_contabo()
     box.fake_node_download(pin_matches=False)
-    result = box.run("contabo.sh", "install", "--password-hash", HASH)
+    result = box.run("contabo.sh", "install", *VPS)
     assert result.returncode != 0 and "SHA256 mismatch" in result.stderr
-    assert "uninstall --yes" in result.stderr
+    assert "uninstall --yes" in result.stderr and PHONE_IP not in result.stderr
     assert not (box.base / "node22").exists() and not list(box.units.iterdir())
     assert box.run("contabo.sh", "uninstall", "--yes").returncode == 0
     assert not box.base.exists()
@@ -316,20 +347,17 @@ def test_mac_round_trip(box):
     original = 'model = "m"\n\n[projects."/kept"]\ntrust_level = "trusted"\n'
     toml.write_text(original)
 
-    first = box.run("mac.sh", "install")
+    first = box.run("mac.sh", "install", "--password-hash", HASH)
     assert first.returncode == 0, first.stdout + first.stderr
-    password = box.keychain.read_text().strip()
-    assert re.fullmatch(r"(\w{5}-){3}\w{5}", password)
-    config = (box.base / "home" / "config.json").read_text()
-    assert password not in first.stdout + first.stderr + config
-    assert '"password": "$2b$12$' in config
-    for path in box.base.rglob("*"):
-        assert not path.is_file() or password not in path.read_text(errors="ignore"), path
+    assert HASH in (box.base / "home" / "config.json").read_text()
+    run_sh = (box.base / "run.sh").read_text()
+    assert run_sh.index("check-config") < run_sh.index('wait-address "') < run_sh.index("daemon run")
+    assert 'config.json" 300 || exit 1' in run_sh
+    assert "<key>SuccessfulExit</key><false/>" in (box.base / "com.mooniex.paseo.plist").read_text()
     assert not (box.home / "Library" / "LaunchAgents").exists(), "install must not arm login start"
 
     again = box.run("mac.sh", "install")
     assert again.returncode == 0 and "kept" in again.stdout
-    assert box.keychain.read_text().strip() == password
 
     assert box.run("mac.sh", "start").returncode == 0
     plist = box.home / "Library" / "LaunchAgents" / "com.mooniex.paseo.plist"
@@ -348,7 +376,6 @@ def test_mac_round_trip(box):
     done = box.run("mac.sh", "uninstall", "--yes")
     assert done.returncode == 0, done.stderr
     assert sorted(p.name for p in box.base.iterdir()) == ["mine.txt"]
-    assert not box.keychain.exists()
     left = toml.read_text()
     assert "/opened" not in left and "/kept" in left and "/other" in left
     assert box.run("mac.sh", "uninstall", "--yes").returncode == 0
@@ -358,44 +385,65 @@ def test_mac_round_trip(box):
 def test_contabo_round_trip(box):
     box.as_contabo()
     box.fake_node_download()
-    first = box.run("contabo.sh", "install", "--password-hash", HASH)
+    first = box.run("contabo.sh", "install", *VPS)
     assert first.returncode == 0, first.stdout + first.stderr
+    lock_file = box.base / "port-lock.nft"
+    assert lock_file.stat().st_mode & 0o777 == 0o600
+    assert lock_file.read_text().splitlines() == [
+        "add table inet mooniex_paseo",
+        "flush table inet mooniex_paseo",
+        "add chain inet mooniex_paseo input { type filter hook input priority -10; policy accept; }",
+        'add rule inet mooniex_paseo input iifname "lo" tcp dport 6767 accept',
+        f"add rule inet mooniex_paseo input ip saddr {PHONE_IP} tcp dport 6767 accept",
+        "add rule inet mooniex_paseo input tcp dport 6767 drop",
+    ]
+    for path in box.base.rglob("*"):
+        if path.is_file() and path != lock_file:
+            assert PHONE_IP not in path.read_text(errors="ignore"), path
     config = json.loads((box.base / "home" / "config.json").read_text())
     assert config["daemon"]["auth"]["password"] == HASH
-    assert not box.stored.exists(), "the hash sink makes no password on this machine"
-    again = box.run("contabo.sh", "install")
+    assert not list(box.vault.iterdir()), "install never touches Infisical"
+    again = box.run("contabo.sh", "install", "--phone-ip", PHONE_IP)
     assert again.returncode == 0 and "kept" in again.stdout
 
     unit = (box.units / "mooniex-paseo.service").read_text()
     for line in ("MemoryMax=2560M", "MemorySwapMax=256M", "OOMPolicy=continue", "OOMScoreAdjust=500",
                  "TasksMax=512", "CPUWeight=50", "StartLimitIntervalSec=0", "RestartSec=60", "ExecStartPre=/usr/bin/tmux list-sessions"):
         assert line in unit
+    pre = [line.split("=", 1)[1] for line in unit.splitlines() if line.startswith("ExecStartPre=")]
+    assert pre[0] == f"{box.bin}/nft -f {lock_file}", "the lock is first and has no '-' prefix"
+    assert pre[-1] == f"{box.base}/node22/bin/node {box.base}/kit.mjs wait-address {box.base}/home/config.json 60"
+    assert PHONE_IP not in unit + first.stdout + first.stderr
     path_line = re.search(r"^Environment=PATH=(.*)$", unit, re.M).group(1)
     assert "node22" not in path_line
     assert f"ExecStart={box.base}/node22/bin/node " in unit
     assert "tmux new" not in unit and "start-server" not in unit
 
     (box.units / "org-lunar-x.service").write_text("keep")
-    assert box.run("contabo.sh", "start").returncode == 0
-    assert box.run("contabo.sh", "uninstall", "--yes").returncode == 0
+    (box.tmp / "nft-loaded").touch()  # what ExecStartPre does under the real systemd
+    started = box.run("contabo.sh", "start")
+    assert started.returncode == 0, started.stderr
+    assert f"{VPS_IP} 6767   must TIME OUT" in started.stdout and "phone" in started.stdout
+    status = box.run("contabo.sh", "status")
+    assert "port lock: loaded" in status.stdout and PHONE_IP not in started.stdout + status.stdout
+
+    box.log.write_text("")
+    stopped = box.run("contabo.sh", "stop")
+    assert stopped.returncode == 0, stopped.stderr
+    calls = box.log.read_text().splitlines()
+    assert calls.index("systemctl disable --now mooniex-paseo.service") < calls.index("nft delete table inet mooniex_paseo")
+    assert not (box.tmp / "nft-loaded").exists()
+
+    (box.tmp / "nft-loaded").touch()
+    removed = box.run("contabo.sh", "uninstall", "--yes")
+    assert removed.returncode == 0 and PHONE_IP not in removed.stdout, removed.stderr
+    assert not (box.tmp / "nft-loaded").exists()
+    nft_calls = {line for line in box.log.read_text().splitlines() if line.startswith("nft")}
+    assert all(line.endswith("table inet mooniex_paseo") for line in nft_calls), nft_calls
     assert [p.name for p in box.units.iterdir()] == ["org-lunar-x.service"]
     assert not box.base.exists()
     touched = {line.split()[-1] for line in box.log.read_text().splitlines() if line.startswith("systemctl")}
     assert touched <= {"mooniex-paseo.service", "daemon-reload"}
-
-
-@needs_node
-def test_failing_password_store_leaves_no_login(box):
-    box.as_contabo()
-    box.fake_node_download()
-    box.env["PASEO_INFISICAL_PROJECT"] = "Paseo-Hosts"
-    (box.repo / "tools" / "infisical_setup.py").write_text("import sys; sys.stderr.write(sys.stdin.read()); sys.exit(3)\n")
-    result = box.run("contabo.sh", "install", "--sink", "infisical")
-    assert result.returncode != 0 and "exit 3" in result.stderr
-    assert not re.search(r"(\w{5}-){3}\w{5}", result.stdout + result.stderr)
-    assert "password" not in json.loads((box.base / "home" / "config.json").read_text())["daemon"].get("auth", {})
-    assert not list(box.units.iterdir())
-    assert box.run("contabo.sh", "start").returncode == 1
 
 
 @needs_node
@@ -412,47 +460,115 @@ def test_tampered_manifest_removes_nothing(tmp_path):
 
 
 @needs_node
-def test_contabo_infisical_sink(box):
+def test_contabo_stop_keeps_the_lock_when_the_daemon_stays_up(box):
     box.as_contabo()
     box.fake_node_download()
-    box.env["PASEO_INFISICAL_PROJECT"] = "Paseo-Hosts"
-    result = box.run("contabo.sh", "install", "--sink", "infisical")
-    assert result.returncode == 0, result.stdout + result.stderr
-    password = box.stored.read_text().strip()
-    argv = Path(f"{box.stored}.argv").read_text()
-    assert argv.startswith("put Paseo-Hosts prod PASEO_CONTABO_PASSWORD --stdin")
-    assert password and password not in argv + result.stdout + result.stderr
+    assert box.run("contabo.sh", "install", *VPS).returncode == 0
+    (box.tmp / "nft-loaded").touch()
+    box.fake("systemctl", '[ "$1" = disable ] && exit 1; [ "$1" = is-active ] && exit 1; exit 0')
+    for args in (("stop",), ("uninstall", "--yes")):
+        assert box.run("contabo.sh", *args).returncode != 0, args
+        assert (box.tmp / "nft-loaded").exists() and box.base.exists()
+
+
+def _make(box, *args):
+    box.as_contabo()
+    box.fake_node_download()
+    return box.run("contabo.sh", "make-passwords", *args)
+
+
+def _hashes(output: str) -> dict[str, str]:
+    return dict(re.findall(r"^(mac|contabo|winbox) hash: (\S+)$", output, re.M))
+
+
+def _expected(password: str) -> str:
+    return "$2b$12$" + hashlib.sha256(password.encode()).hexdigest()[:53]
 
 
 @needs_node
-def test_make_password_prints_only_the_hash(box):
-    early = box.run("mac.sh", "make-password", "contabo")
-    assert early.returncode == 1 and "install the Mac kit first" in early.stderr
-    assert box.run("mac.sh", "install").returncode == 0
-    own = box.keychain.read_text()
-    made = box.run("mac.sh", "make-password", "contabo")
-    assert made.returncode == 0, made.stderr
-    entry = Path(f"{box.keychain}-contabo")
-    password = entry.read_text().strip()
-    assert re.fullmatch(r"(\w{5}-){3}\w{5}", password) and password not in made.stdout + made.stderr
-    expected = "$2b$12$" + hashlib.sha256(password.encode()).hexdigest()[:53]
-    assert f"--password-hash '{expected}'" in made.stdout and "| pbcopy" in made.stdout
-    assert box.keychain.read_text() == own
+def test_make_passwords_prints_only_hashes(box):
+    made = _make(box)
+    assert made.returncode == 0, made.stdout + made.stderr
+    hashes = _hashes(made.stdout)
+    assert list(hashes) == ["mac", "contabo", "winbox"]
+    passwords = {host: box.stored(host) for host in hashes}
+    assert len(set(passwords.values())) == 3
+    for host, password in passwords.items():
+        assert re.fullmatch(PASSWORD, password) and hashes[host] == _expected(password)
+        assert password not in made.stdout + made.stderr
+        for path in [*box.base.rglob("*"), box.vault / "calls"]:
+            assert not path.is_file() or password not in path.read_text(errors="ignore"), path
+    calls = (box.vault / "calls").read_text().splitlines()
+    assert calls[0] == "mkdir Agents-Core prod paseo"
+    puts = [line for line in calls if line.startswith("put ")]
+    assert len(puts) == 3
+    assert puts[0].startswith("put Agents-Core prod PASEO_MAC_PASSWORD --stdin --path /paseo ")
+    for meta in ("provider_name=self", "console_url=n/a", "scope=paseo-daemon-login", "expires=", "owner=cto"):
+        assert f"--meta {meta}" in puts[0]
+    # the same card then installs Contabo with its own hash
+    installed = box.run("contabo.sh", "install", "--phone-ip", PHONE_IP, "--password-hash", hashes["contabo"])
+    assert installed.returncode == 0, installed.stderr
 
-    refused = box.run("mac.sh", "make-password", "contabo")
-    assert refused.returncode == 1 and "--rotate-password" in refused.stderr
-    assert entry.read_text().strip() == password
-    assert box.run("mac.sh", "make-password", "contabo", "--rotate-password").returncode == 0
-    assert entry.read_text().strip() != password
-    assert box.run("mac.sh", "make-password", "winbox").returncode == 0
-    assert box.run("mac.sh", "make-password", "mac").returncode == 1
 
-    others = [entry, Path(f"{box.keychain}-winbox"), box.keychain]
-    assert box.run("mac.sh", "uninstall").returncode == 1
-    assert box.run("mac.sh", "uninstall", "--yes", "--keep-home").returncode == 0
-    assert all(p.exists() for p in others)
-    assert box.run("mac.sh", "uninstall", "--yes").returncode == 0
-    assert not any(p.exists() for p in others) and not box.base.exists()
+@needs_node
+def test_make_passwords_needs_rotate_for_an_existing_name(box):
+    assert _make(box, "winbox").returncode == 0
+    first = box.stored("winbox")
+    assert sorted(p.name for p in box.vault.iterdir()) == ["PASEO_WINBOX_PASSWORD", "calls"]
+    refused = box.run("contabo.sh", "make-passwords")
+    assert refused.returncode == 1 and "--rotate" in refused.stderr and not _hashes(refused.stdout)
+    assert sorted(p.name for p in box.vault.iterdir()) == ["PASEO_WINBOX_PASSWORD", "calls"], "nothing made"
+    assert box.run("contabo.sh", "make-passwords", "winbox", "--rotate").returncode == 0
+    assert box.stored("winbox") != first
+
+
+@needs_node
+@pytest.mark.parametrize("step, why", [("mkdir", "cannot write /paseo"), ("last4", "cannot check")])
+def test_make_passwords_stops_when_infisical_is_not_usable(box, step, why):
+    (box.vault / f"fail-{step}").touch()
+    result = _make(box)
+    assert result.returncode == 1 and why in result.stderr, result.stderr
+    assert not _hashes(result.stdout) and "put " not in (box.vault / "calls").read_text()
+    assert not box.base.exists()
+
+
+@needs_node
+def test_a_failed_put_prints_no_hash(box):
+    (box.vault / "fail-PASEO_CONTABO_PASSWORD").touch()
+    result = _make(box)
+    assert result.returncode == 1 and "PASEO_CONTABO_PASSWORD was not stored" in result.stderr
+    assert list(_hashes(result.stdout)) == ["mac"]
+    assert "[redacted]" in result.stderr and not re.search(PASSWORD, result.stdout + result.stderr)
+    assert not (box.vault / "PASEO_WINBOX_PASSWORD").exists()
+
+
+@needs_node
+def test_make_passwords_refuses_before_making_anything(box):
+    result = _make(box, "--phone-ip", MAC_IP)
+    assert result.returncode == 1 and "a machine in config/hosts.yaml" in result.stderr
+    assert box.run("contabo.sh", "make-passwords", "laptop").returncode == 1
+    box.fake("id", "echo 1000")
+    assert "run as root" in box.run("contabo.sh", "make-passwords").stderr
+    assert not list(box.vault.iterdir()) and not box.base.exists()
+
+
+@needs_node
+def test_make_passwords_stops_when_the_app_cannot_be_installed(box):
+    box.as_contabo()
+    box.fake_node_download(pin_matches=False)
+    result = box.run("contabo.sh", "make-passwords")
+    assert result.returncode != 0 and "SHA256 mismatch" in result.stderr
+    assert not _hashes(result.stdout) and "put " not in (box.vault / "calls").read_text()
+
+
+@needs_node
+def test_wait_address(tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"daemon": {"listen": "127.0.0.1:6767"}}))
+    assert kit("wait-address", str(config), "0").returncode == 0
+    config.write_text(json.dumps({"daemon": {"listen": f"{PHONE_IP}:6767"}}))
+    late = kit("wait-address", str(config), "1")
+    assert late.returncode == 1 and "Tailscale" in late.stderr
 
 
 @needs_node
@@ -463,9 +579,10 @@ def test_busy_port_blocks_start_not_install(box, script):
         box.as_contabo()
         box.fake_node_download()
         box.fake("ss", "echo 'LISTEN 0 0 x:6767'")
-        args = ["--password-hash", HASH]
+        args = list(VPS)
     else:
         box.fake("lsof", "exit 0")
+        args = ["--password-hash", HASH]
     plan = box.run(script, "plan", *args)
     assert "NOTE: something already listens" in plan.stdout and "preflight: OK" in plan.stdout
     installed = box.run(script, "install", *args)
@@ -477,7 +594,7 @@ def test_busy_port_blocks_start_not_install(box, script):
 
 @needs_node
 def test_npm_cache_is_inside_base_and_removed(box):
-    assert box.run("mac.sh", "install").returncode == 0
+    assert box.run("mac.sh", "install", "--password-hash", HASH).returncode == 0
     assert f"--cache {box.base}/npm-cache" in (box.home / "npm.log").read_text()
     assert not (box.base / "npm-cache").exists()
     created = json.loads((box.base / "manifest.json").read_text())["created"]
@@ -485,29 +602,26 @@ def test_npm_cache_is_inside_base_and_removed(box):
 
 
 @needs_node
-def test_contabo_runs_from_an_unpacked_card_folder(box):
-    """The README's card unpacks only these paths into a temp folder that is deleted afterwards."""
+def test_readme_card_runs_as_written(box):
+    """The card unpacks only its `git archive` paths into a temp folder that is deleted afterwards."""
     readme = (KIT / "README.md").read_text()
-    assert "archive <sha> scripts/paseo config/hosts.yaml tools/infisical_setup.py | tar -x" in readme
+    card = readme.split("## Contabo Run card", 1)[1].split("```\n")[1]
+    card = card.replace("<sha>", "0123abc").replace("<phone-ip>", PHONE_IP)
     box.as_contabo()
     box.fake_node_download()
-    card = box.tmp / "card-folder"
-    for name in ("scripts/paseo", "config/hosts.yaml", "tools/infisical_setup.py"):
-        source, target = box.repo / name, card / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(source, target) if source.is_dir() else shutil.copy(source, target)
-
-    def run(*args):
-        return subprocess.run(["bash", str(card / "scripts/paseo/contabo.sh"), *args],
-                              env=box.env, capture_output=True, text=True, timeout=60)
-
-    result = run("install", "--password-hash", HASH)
+    # git archive of the sandbox repo: the paths after the sha
+    box.fake("git", f'shift 4; cd {box.repo} && exec tar -cf - "$@"')
+    tmp = box.tmp / "cards"
+    tmp.mkdir()
+    box.fake("mktemp", f"mkdir {tmp}/d && echo {tmp}/d")
+    result = subprocess.run(["bash", "-c", card], env=box.env, capture_output=True, text=True, timeout=90)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert list(_hashes(result.stdout)) == ["mac", "contabo", "winbox"] and not list(tmp.iterdir())
+    config = json.loads((box.base / "home" / "config.json").read_text())
+    assert config["daemon"]["auth"]["password"] == _hashes(result.stdout)["contabo"]
     for path in [*box.base.rglob("*"), *box.units.rglob("*")]:
         assert not path.is_symlink(), path
-        assert not path.is_file() or str(card) not in path.read_text(errors="ignore"), path
-    shutil.rmtree(card)
-    assert (box.base / "kit.mjs").is_file()
+        assert not path.is_file() or str(tmp) not in path.read_text(errors="ignore"), path
     assert kit("check-config", str(box.base / "home" / "config.json")).returncode == 0
 
 
@@ -527,11 +641,23 @@ def test_winbox_ps1_text_only():
     text.encode("ascii")
     code = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#")).lower()
     for banned in ("terminal64", "mooniex-ea", "restart-computer", "shutdown", "stop-process",
-                   "taskkill", "runas", "new-netfirewallrule", "-atlogon", "-atstartup"):
+                   "taskkill", "runas", "new-netfirewallrule", "-atstartup", "keychain", "$sink"):
         assert banned not in code, banned
     assert "-runlevel limited" in code and "npm.cmd" in code and "npm.ps1" not in code
     assert code.count("{") == code.count("}") and code.count("(") == code.count(")")
-    assert '[string]$sink = "hash"' in code and "set-hash" in code and "--cache $npmcache" in code
+    assert "set-hash" in code and "--cache $npmcache" in code
     assert "note: something already listens" in code and '$problems += "port' not in code
     for command in ("plan", "install", "start", "stop", "status", "uninstall"):
         assert f'"{command}"' in code
+
+    def function(name):
+        return code.split(f"function {name} {{", 1)[1].split("\nfunction ", 1)[0]
+
+    register, install, start, stop = (function(n) for n in ("register-paseotask", "install-paseo", "start-paseo", "stop-paseo"))
+    assert code.count("-atlogon -user $user") == 1 and register.index("if ($atlogon) {") < register.index("new-scheduledtasktrigger")
+    assert '$trigger.delay = "pt1m"' in register and "-restartcount" in register
+    assert "register-paseotask\n" in install and "-atlogon" not in install and "start-scheduledtask" not in install
+    assert "register-paseotask -atlogon" in start
+    assert stop.index("register-paseotask }") < stop.index("daemon stop") < stop.index("stop-scheduledtask")
+    assert 'wait-address `"$config`" 300' in install and "goto retry" in install
+    assert "contains($app)" in code

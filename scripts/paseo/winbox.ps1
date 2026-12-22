@@ -1,14 +1,13 @@
 # Paseo on winbox, for user passg, without admin rights. Keep this file ASCII (PowerShell 5.1).
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\paseo\winbox.ps1 plan|install|start|stop|status|uninstall
 #
-# It runs only through its own on-demand scheduled task "MooniexPaseo" (no trigger: never at
-# boot or logon), in the logged-on session, where codex and agy can read their sign-in.
+# It runs only through its own scheduled task "MooniexPaseo", in the logged-on session, where
+# codex and agy can read their sign-in. "start" gives the task a logon trigger, so Paseo comes
+# back after a reboot; "stop" takes it away.
 # It never touches terminal64.exe, MoonieX-EA-* tasks or games, and never reboots.
 param(
     [Parameter(Position = 0)][string]$Command = "",
-    [string]$Sink = "hash",
     [string]$PasswordHash = "",
-    [switch]$RotatePassword,
     [switch]$Yes,
     [switch]$KeepHome
 )
@@ -57,9 +56,9 @@ function Test-PortBusy {
 }
 
 function Test-Running {
-    # Our daemon is the node.exe whose command line holds this kit's own folder.
+    # Our daemon is the node.exe whose command line holds this kit's app folder (not kit.mjs helpers).
     $found = Get-CimInstance Win32_Process -Filter "Name='node.exe'" |
-        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($Base) }
+        Where-Object { $_.CommandLine -and $_.CommandLine.Contains($App) }
     return [bool]$found
 }
 
@@ -86,22 +85,11 @@ function Get-Problems {
         $problems += "$Base exists and has no manifest from this kit"
     }
     if ($PasswordHash) {
-        if ($Sink -ne "hash") { $problems += "password: -PasswordHash goes with -Sink hash" }
         if ($PasswordHash -cnotmatch '^\$2[aby]\$12\$[./A-Za-z0-9]{53}\z') {
             $problems += "password: -PasswordHash is not a bcrypt cost-12 hash"
         }
-    }
-    $needsPassword = $RotatePassword -or -not (Test-HasPassword)
-    if ($needsPassword -and $Sink -eq "hash") {
-        if (-not $PasswordHash) {
-            $problems += "password: no -PasswordHash. On the Mac run: bash scripts/paseo/mac.sh make-password winbox"
-        }
-    } elseif ($needsPassword) {
-        if ($Sink -ne "infisical") { $problems += "password store: only hash or infisical exist on winbox" }
-        if (-not $env:PASEO_INFISICAL_PROJECT) {
-            $problems += "password store: set PASEO_INFISICAL_PROJECT (a CEO decision, see README)"
-        }
-        if (-not (Get-Command python.exe -ErrorAction SilentlyContinue)) { $problems += "password store: python.exe not found" }
+    } elseif (-not (Test-HasPassword)) {
+        $problems += "password: no -PasswordHash. On Contabo (Run card): contabo.sh make-passwords winbox"
     }
     return $problems
 }
@@ -119,14 +107,10 @@ function Show-Plan {
     Write-Output "install would:"
     Write-Output "  create $Base with manifest.json, kit.mjs, app\, home\, run.cmd"
     Write-Output "  npm.cmd ci --ignore-scripts in $App, then run the node-pty and esbuild install scripts"
-    if ($Sink -eq "hash") {
-        Write-Output "  write the hash given with -PasswordHash (an existing password is kept if none is given)"
-    } else {
-        Write-Output "  generate a random daemon password, store it with sink $Sink, write only its hash (kept if already set)"
-    }
-    Write-Output "  register scheduled task $TaskName (no trigger, limited rights, below-normal priority)"
+    Write-Output "  write the hash given with -PasswordHash (an existing password is kept if none is given)"
+    Write-Output "  register scheduled task $TaskName (limited rights, below-normal priority; start adds a logon trigger)"
     Write-Output "  write $Config with listen $(Get-TailscaleIp):$Port, relay off"
-    Write-Output "start would: run the task. stop would: paseo daemon stop. No reboot, no firewall change."
+    Write-Output "start would: run the task now and at logon. stop would: remove the logon trigger, stop. No reboot, no firewall change."
     Show-PortNote
     $problems = @(Get-Problems)
     if ($problems.Count -eq 0) { Write-Output "preflight: OK" }
@@ -138,13 +122,26 @@ function Show-Plan {
 
 function Set-DaemonPassword {
     if ($PasswordHash) { Invoke-Kit set-hash $Config $PasswordHash; return }
-    if ((Test-HasPassword) -and -not $RotatePassword) { Write-Output "password: already set, kept"; return }
-    $expires = (Get-Date).AddDays(365).ToString("yyyy-MM-dd")
-    $python = (Get-Command python.exe).Source
-    Invoke-Kit set-password $Config $App command "--" $python (Join-Path $Repo "tools\infisical_setup.py") `
-        put $env:PASEO_INFISICAL_PROJECT prod PASEO_WINBOX_PASSWORD --stdin `
-        --comment "Paseo daemon login on winbox" --meta provider_name=self --meta console_url=n/a `
-        --meta scope=paseo-daemon-login --meta "expires=$expires" --meta owner=cto
+    Write-Output "password: already set, kept"
+}
+
+# The task with or without its logon trigger. Registering again replaces it; no admin rights.
+function Register-PaseoTask {
+    param([switch]$AtLogon)
+    $user = "$env:USERDOMAIN\$env:USERNAME"
+    $task = @{
+        TaskName  = $TaskName
+        Action    = New-ScheduledTaskAction -Execute $env:ComSpec -Argument "/d /c `"$RunCmd`""
+        Principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        Settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 7 `
+            -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    }
+    if ($AtLogon) {
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+        $trigger.Delay = "PT1M"
+        $task.Trigger = $trigger
+    }
+    Register-ScheduledTask @task -Force | Out-Null
 }
 
 function Install-App {
@@ -196,35 +193,52 @@ function Install-Paseo {
     foreach ($name in "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "ORG_DB_URL", "PASEO_PASSWORD", "PASEO_LISTEN") {
         $lines += "set $name="
     }
-    $lines += "`"$Node`" `"$(Join-Path $Base 'kit.mjs')`" check-config `"$Config`" || exit /b 1"
-    $lines += "`"$Node`" `"$Cli`" daemon run --home `"$PaseoHome`" >> `"$(Join-Path $PaseoHome 'task.log')`" 2>&1"
+    $kitJs = Join-Path $Base "kit.mjs"
+    $log = Join-Path $PaseoHome "task.log"
+    $lines += "`"$Node`" `"$kitJs`" check-config `"$Config`" || exit /b 1"
+    # Task Scheduler does not restart an action that only exits non-zero, so the retry is here.
+    $lines += "set MOONIEX_TRIES=0"
+    $lines += ":retry"
+    $lines += "`"$Node`" `"$kitJs`" wait-address `"$Config`" 300 >> `"$log`" 2>&1 || goto again"
+    $lines += "`"$Node`" `"$Cli`" daemon run --home `"$PaseoHome`" >> `"$log`" 2>&1"
+    $lines += "if `"%errorlevel%`"==`"0`" exit /b 0"
+    $lines += ":again"
+    $lines += "set /a MOONIEX_TRIES+=1"
+    $lines += "if %MOONIEX_TRIES% geq 10 exit /b 1"
+    $lines += "ping -n 61 127.0.0.1 >nul"
+    $lines += "goto retry"
     # OEM code page: cmd.exe reads batch files with it.
     Set-Content $RunCmd $lines -Encoding Oem
-    $action = New-ScheduledTaskAction -Execute $env:ComSpec -Argument "/d /c `"$RunCmd`""
-    $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 7 -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+    Register-PaseoTask
     Write-Output "Installed, not started. Next: winbox.ps1 start"
 }
 
 function Start-Paseo {
     if (-not (Test-Path $Manifest)) { throw "not installed; run install first" }
     Invoke-Kit check-config $Config
-    if (Test-Running) { Write-Output "already running"; return }
+    if (Test-Running) { Register-PaseoTask -AtLogon; Write-Output "already running"; return }
     if (Test-PortBusy) { throw "port $Port is taken" }
+    Register-PaseoTask -AtLogon
     Start-ScheduledTask -TaskName $TaskName
     foreach ($i in 1..60) {
         Start-Sleep -Seconds 1
-        if (Test-PortBusy) { Write-Output "started on port $Port"; return }
+        if (Test-PortBusy) { Write-Output "started on port $Port; it will start again at logon"; return }
     }
-    throw "task started but port $Port is not listening; see $PaseoHome\task.log (is passg logged on?)"
+    throw "task started but port $Port is not listening yet; see $PaseoHome\task.log (is passg logged on?)"
 }
 
 function Stop-Paseo {
-    if (-not (Test-Running)) { Write-Output "not running"; return }
-    & $Node $Cli daemon stop --home $PaseoHome
-    if ($LASTEXITCODE -ne 0) { throw "paseo daemon stop failed" }
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    # First the trigger, so nothing brings Paseo back.
+    if ($task) { Register-PaseoTask }
+    $code = 0
+    if (Test-Running) {
+        & $Node $Cli daemon stop --home $PaseoHome
+        $code = $LASTEXITCODE
+    }
+    # Also ends a run.cmd that is still waiting for Tailscale or for a retry.
+    if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
+    if ($code -ne 0) { throw "paseo daemon stop failed" }
     Write-Output "stopped"
 }
 
@@ -249,7 +263,7 @@ function Uninstall-Paseo {
     }
     if ($KeepHome) { Invoke-Kit remove-files $Manifest --keep-home }
     else { Invoke-Kit remove-files $Manifest }
-    Write-Output "The password kept elsewhere (Mac Keychain or Infisical) is not deleted from here."
+    Write-Output "The password kept in Infisical is not deleted from here."
 }
 
 switch ($Command) {
@@ -259,5 +273,5 @@ switch ($Command) {
     "stop" { Stop-Paseo }
     "status" { Show-Status }
     "uninstall" { Uninstall-Paseo }
-    default { Write-Output "usage: winbox.ps1 plan|install|start|stop|status|uninstall [-RotatePassword] [-Yes] [-KeepHome]"; exit 2 }
+    default { Write-Output "usage: winbox.ps1 plan|install|start|stop|status|uninstall [-PasswordHash '<hash>'] [-Yes] [-KeepHome]"; exit 2 }
 }

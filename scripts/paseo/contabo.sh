@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
 # Paseo on the Contabo VPS: own Node 22 folder, own systemd unit with a RAM limit. Runs as root.
 # Never touches /usr/bin/node, Console, org-lunar-* or any other service, and never starts tmux.
+# Firewall: only its own nft table. Never ufw, fail2ban's f2b-table or Tailscale's ts-input.
 # Usage: bash scripts/paseo/contabo.sh plan|install|start|stop|status|uninstall
+#        bash scripts/paseo/contabo.sh make-passwords [mac] [contabo] [winbox] [--rotate] [--phone-ip <address>]
 # shellcheck disable=SC2034  # variables are read by common.sh
 # shellcheck source=scripts/paseo/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 HOST=contabo
 BASE="${PASEO_KIT_BASE:-/opt/mooniex-paseo}"
-DEFAULT_SINK="hash"
 UNIT_NAME=mooniex-paseo.service
 UNIT="${PASEO_KIT_SYSTEMD_DIR:-/etc/systemd/system}/$UNIT_NAME"
 MEMINFO="${PASEO_KIT_MEMINFO:-/proc/meminfo}"
-SERVICE_FILES=("$UNIT" "$BASE/node22" "$BASE/dl")
+NFT_FILE="$BASE/port-lock.nft" # the only copy of the phone address
+NFT_TABLE=mooniex_paseo
+NFT="$(command -v nft || echo /usr/sbin/nft)"
+SERVICE_FILES=("$UNIT" "$NFT_FILE" "$BASE/node22" "$BASE/dl")
 NODE_VERSION="$(conf NODE_VERSION)"
 NODE="$BASE/node22/bin/node"
 NPM="$BASE/node22/bin/npm"
@@ -43,11 +47,29 @@ host_preflight() {
   used="$(ram_used_pct)"
   [ "$used" -lt "$MAX_USED_PCT" ] || problem "ram: ${used}% used, the limit is below ${MAX_USED_PCT}%"
   version_ge "$NODE_VERSION" "$NODE_MIN" || problem "node: pinned $NODE_VERSION is older than $NODE_MIN"
+  command -v nft >/dev/null 2>&1 || problem "nft: not found, port $PORT cannot be limited to the phone"
+}
+
+# The phone must be a tailnet address (CGNAT 100.64/10) that is not one of the org's machines.
+# Messages never repeat the address.
+host_check_options() {
+  local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])' hosts="$REPO_DIR/config/hosts.yaml"
+  local re="^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.$octet\.$octet\$"
+  if [ -z "$PHONE" ]; then
+    problem "phone: --phone-ip <the CEO's phone Tailscale address> is required"
+  elif ! [[ "$PHONE" =~ $re ]]; then
+    problem "phone: --phone-ip is not a Tailscale IPv4 address"
+  elif [ ! -f "$hosts" ]; then
+    problem "phone: config/hosts.yaml is missing, cannot check --phone-ip"
+  elif grep -Eq "(^|[^0-9.])${PHONE//./\\.}([^0-9.]|$)" "$hosts"; then
+    problem "phone: --phone-ip is a machine in config/hosts.yaml, not the phone"
+  fi
 }
 
 host_plan_changes() {
   say "  download https://nodejs.org/dist/v$NODE_VERSION/$(node_tarball), verify SHA256, unpack to $BASE/node22"
   say "  leave /usr/bin/node and PATH as they are"
+  say "  write $NFT_FILE (root, 0600): nft table inet $NFT_TABLE, port $PORT open to lo and the phone only"
   say "  write $UNIT (MemoryMax=$MEMORY_MAX MemorySwapMax=$SWAP_MAX OOMScoreAdjust=500), then systemctl daemon-reload"
 }
 
@@ -82,9 +104,26 @@ service_path() {
   printf '%s' "$out"
 }
 
+# Loaded by the unit before the daemon. One file, one transaction, safe to load again.
+# Priority -10 runs before ufw, so the drop is final; an accept here still passes the later chains.
+write_port_lock() {
+  cat >"$NFT_FILE" <<EOF
+add table inet $NFT_TABLE
+flush table inet $NFT_TABLE
+add chain inet $NFT_TABLE input { type filter hook input priority -10; policy accept; }
+add rule inet $NFT_TABLE input iifname "lo" tcp dport $PORT accept
+add rule inet $NFT_TABLE input ip saddr $PHONE tcp dport $PORT accept
+add rule inet $NFT_TABLE input tcp dport $PORT drop
+EOF
+  chmod 600 "$NFT_FILE"
+}
+
+lock_loaded() { nft list table inet "$NFT_TABLE" >/dev/null 2>&1; }
+
 host_write_service() {
   local path
   path="$(service_path)"
+  write_port_lock
   cat >"$UNIT" <<EOF
 [Unit]
 Description=Paseo daemon (scripts/paseo/contabo.sh)
@@ -102,8 +141,11 @@ Environment=PATH=$path
 UnsetEnvironment=ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY ORG_DB_URL PASEO_PASSWORD PASEO_LISTEN
 # Refuses to start unless the shared tmux server is already up, so no agent in this unit
 # can be the one that creates it. list-sessions never starts a server.
+# Port lock first: if it does not load, Paseo does not start.
+ExecStartPre=$NFT -f $NFT_FILE
 ExecStartPre=/usr/bin/tmux list-sessions
 ExecStartPre=$NODE $BASE/kit.mjs check-config $BASE/home/config.json
+ExecStartPre=$NODE $BASE/kit.mjs wait-address $BASE/home/config.json 60
 ExecStart=$NODE $BASE/app/node_modules/@getpaseo/cli/bin/paseo daemon run --home $BASE/home
 Restart=on-failure
 RestartSec=60
@@ -131,18 +173,91 @@ host_start() {
   systemctl enable --now "$UNIT_NAME"
 }
 
+# The port stays locked until the daemon is down.
 host_stop() {
-  [ -f "$UNIT" ] || return 0
-  systemctl disable --now "$UNIT_NAME"
+  if [ -f "$UNIT" ]; then systemctl disable --now "$UNIT_NAME" || return 1; fi
+  if command -v nft >/dev/null 2>&1 && lock_loaded; then nft delete table inet "$NFT_TABLE"; fi
+}
+
+host_started_note() {
+  say "CHECK the port lock now:"
+  say "  from the Mac: nc -vz -G 5 $(tailscale_ip) $PORT   must TIME OUT"
+  say "  from the phone: the Paseo app must connect"
 }
 
 host_port_busy() { [ -n "$(ss -ltnH "sport = :$PORT" 2>/dev/null)" ]; }
 
 host_status() {
   systemctl show "$UNIT_NAME" -p MemoryCurrent -p MemoryMax -p TasksCurrent 2>/dev/null || true
+  if lock_loaded; then say "port lock: loaded"; else say "port lock: NOT loaded"; fi
   say "log: journalctl -u $UNIT_NAME, $BASE/home/daemon.log"
 }
 
 host_after_remove() { systemctl daemon-reload; }
 
-paseo_main "$@"
+# ---- daemon passwords: made here, kept in Infisical, only their hashes are printed ----
+
+INFISICAL_PROJECT=Agents-Core
+INFISICAL_ENV=prod
+INFISICAL_FOLDER=paseo
+
+infisical() { python3 "$REPO_DIR/tools/infisical_setup.py" "$@"; }
+
+make_passwords() {
+  local rotate=0 hosts=() host name out hash expires
+  PHONE=""
+  HASH=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      mac | contabo | winbox) hosts+=("$1") ;;
+      --rotate) rotate=1 ;;
+      --phone-ip) PHONE="${2:?--phone-ip needs an address}"; shift ;;
+      *) die "usage: $0 make-passwords [mac] [contabo] [winbox] [--rotate] [--phone-ip <address>]" ;;
+    esac
+    shift
+  done
+  [ "${#hosts[@]}" -gt 0 ] || hosts=(mac contabo winbox)
+  PROBLEMS=()
+  host_preflight
+  check_tailscale
+  check_base
+  # Checked before anything is made, so a bad address does not cost a second rotation.
+  if [ -n "$PHONE" ]; then host_check_options; fi
+  [ -f "$REPO_DIR/tools/infisical_setup.py" ] || problem "password store: tools/infisical_setup.py is missing"
+  refuse_if_problems
+
+  infisical mkdir "$INFISICAL_PROJECT" "$INFISICAL_ENV" "$INFISICAL_FOLDER" >&2 ||
+    die "cannot write /$INFISICAL_FOLDER in Infisical (is the keyfetch-writer credential still valid?); no password made"
+  for host in "${hosts[@]}"; do
+    name="PASEO_$(printf '%s' "$host" | tr '[:lower:]' '[:upper:]')_PASSWORD"
+    # stdout (the last 4 characters) is thrown away; only the error text is kept
+    if out="$(infisical last4 "$INFISICAL_PROJECT" "$INFISICAL_ENV" "$name" --path "/$INFISICAL_FOLDER" 2>&1 >/dev/null)"; then
+      [ "$rotate" = 1 ] || die "$name is already in Infisical; add --rotate to replace it. No password made"
+    else
+      case "$out" in
+        *"has no secret $name"*) ;;
+        *) die "cannot check $name: $out. No password made" ;;
+      esac
+    fi
+  done
+
+  # An if, not ||: set -e must stay on inside prepare_app.
+  if [ ! -x "$NODE" ] || [ ! -f "$BASE/app/.installed" ]; then prepare_app >&2; fi
+  expires="$(python3 -c 'import datetime as d; print(d.date.today()+d.timedelta(days=365))')"
+  for host in "${hosts[@]}"; do
+    name="PASEO_$(printf '%s' "$host" | tr '[:lower:]' '[:upper:]')_PASSWORD"
+    hash="$("$NODE" "$KIT_DIR/kit.mjs" make-password "$BASE/app" -- \
+      python3 "$REPO_DIR/tools/infisical_setup.py" put "$INFISICAL_PROJECT" "$INFISICAL_ENV" "$name" \
+      --stdin --path "/$INFISICAL_FOLDER" --comment "Paseo daemon login on $host" \
+      --meta provider_name=self --meta console_url=n/a --meta scope=paseo-daemon-login \
+      --meta "expires=$expires" --meta owner=cto)" || die "$name was not stored; no hash for $host"
+    say "$host hash: $hash"
+  done
+}
+
+if [ "${1:-}" = make-passwords ]; then
+  shift
+  make_passwords "$@"
+else
+  paseo_main "$@"
+fi

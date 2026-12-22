@@ -1,8 +1,9 @@
 # shellcheck shell=bash
 # Sourced by mac.sh and contabo.sh (bash 3.2 compatible). Each host script defines:
-#   HOST BASE DEFAULT_SINK SERVICE_FILES[] NODE NPM
+#   HOST BASE SERVICE_FILES[] NODE NPM
 #   host_preflight host_plan_changes host_prepare_node host_write_service
 #   host_start host_stop host_running host_status host_port_busy host_after_remove
+# and may override host_check_options and host_started_note.
 set -euo pipefail
 umask 077
 
@@ -18,6 +19,9 @@ MAX_USED_PCT="$(conf MAX_USED_PCT)"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+host_check_options() { :; }
+host_started_note() { :; }
 
 PROBLEMS=()
 problem() { PROBLEMS+=("$1"); }
@@ -88,53 +92,21 @@ valid_hash() {
   [[ "$1" =~ $re ]]
 }
 
-check_sink() {
+check_password() {
   if [ -n "$HASH" ]; then
-    [ "$SINK" = hash ] || problem "password: --password-hash goes with --sink hash, not $SINK"
     valid_hash "$HASH" || problem "password: --password-hash is not a bcrypt cost-12 hash (quote it in single quotes)"
+  elif ! has_password; then
+    problem "password: no --password-hash. On Contabo (Run card): contabo.sh make-passwords $HOST"
   fi
-  if has_password && [ "$ROTATE" = 0 ]; then return 0; fi
-  case "$SINK" in
-    hash)
-      [ "$HOST" != mac ] || problem "password store: the Mac uses keychain"
-      [ -n "$HASH" ] ||
-        problem "password: no --password-hash. On the Mac run: bash scripts/paseo/mac.sh make-password $HOST"
-      ;;
-    keychain)
-      [ "$HOST" = mac ] || problem "password store: keychain exists only on the Mac"
-      ;;
-    infisical)
-      [ -n "${PASEO_INFISICAL_PROJECT:-}" ] ||
-        problem "password store: set PASEO_INFISICAL_PROJECT (which Infisical project holds it is a CEO decision, see README)"
-      [ -f "$REPO_DIR/tools/infisical_setup.py" ] || problem "password store: tools/infisical_setup.py is missing"
-      ;;
-    *) problem "password store: unknown --sink $SINK" ;;
-  esac
 }
 
 kit() { "$(command -v node || printf '%s' "$NODE")" "$KIT_DIR/kit.mjs" "$@"; }
 
 set_daemon_password() {
-  local config="$BASE/home/config.json" name expires
   if [ -n "$HASH" ]; then
-    "$NODE" "$KIT_DIR/kit.mjs" set-hash "$config" "$HASH"
-    return 0
-  fi
-  if has_password && [ "$ROTATE" = 0 ]; then
-    say "password: already set, kept (use --rotate-password to replace it)"
-    return 0
-  fi
-  if [ "$SINK" = keychain ]; then
-    : >"$BASE/keychain-entry"
-    kit manifest-add "$BASE/manifest.json" "$BASE/keychain-entry"
-    "$NODE" "$KIT_DIR/kit.mjs" set-password "$config" "$BASE/app" keychain mooniex-paseo
+    "$NODE" "$KIT_DIR/kit.mjs" set-hash "$BASE/home/config.json" "$HASH"
   else
-    name="PASEO_$(printf '%s' "$HOST" | tr '[:lower:]' '[:upper:]')_PASSWORD"
-    expires="$(python3 -c 'import datetime as d; print(d.date.today()+d.timedelta(days=365))')"
-    "$NODE" "$KIT_DIR/kit.mjs" set-password "$config" "$BASE/app" command -- \
-      python3 "$REPO_DIR/tools/infisical_setup.py" put "$PASEO_INFISICAL_PROJECT" prod "$name" --stdin \
-      --comment "Paseo daemon login on $HOST" --meta provider_name=self --meta console_url=n/a \
-      --meta scope=paseo-daemon-login --meta "expires=$expires" --meta owner=cto
+    say "password: already set, kept"
   fi
 }
 
@@ -173,7 +145,8 @@ preflight() {
   host_preflight
   check_tailscale
   check_base
-  check_sink
+  check_password
+  host_check_options
 }
 
 # install starts nothing, so a busy port only matters to start.
@@ -192,14 +165,12 @@ cmd_plan() {
   say "  create $BASE (mode 700) with manifest.json, kit.mjs, app/, home/"
   host_plan_changes
   say "  npm ci --ignore-scripts in $BASE/app, then run the node-pty and esbuild install scripts"
-  if [ "$SINK" = hash ] && [ -n "$HASH" ]; then
+  if [ -n "$HASH" ]; then
     say "  write the given password hash to config.json (no plain password on this machine)"
-  elif has_password && [ "$ROTATE" = 0 ]; then
+  elif has_password; then
     say "  keep the existing daemon password"
-  elif [ "$SINK" = hash ]; then
-    say "  write the hash given with --password-hash (none given)"
   else
-    say "  generate a random daemon password, store it with --sink $SINK, write only its hash to config.json"
+    say "  write the hash given with --password-hash (none given)"
   fi
   say "  record the Codex trusted-folder list so uninstall can remove entries added later"
   say "  write $BASE/home/config.json:"
@@ -222,9 +193,22 @@ on_install_exit() {
   local code=$?
   [ "$code" -eq 0 ] && return 0
   printf '\nInstall stopped part way. Fix the error above, then run one of:\n' >&2
-  printf '  bash %s install --sink %s%s      (safe to run again)\n' "$0" "$SINK" \
-    "${HASH:+ --password-hash '$HASH'}" >&2
+  printf '  bash %s install%s%s      (safe to run again)\n' "$0" \
+    "${HASH:+ --password-hash '$HASH'}" "${PHONE:+ --phone-ip <phone-ip>}" >&2
   printf '  bash %s uninstall --yes        (remove what was made)\n' "$0" >&2
+}
+
+# The base folder, manifest, Node and app files. install and contabo.sh make-passwords share it.
+prepare_app() {
+  local made_base=()
+  [ -d "$BASE" ] || made_base=("$BASE")
+  mkdir -p "$BASE"
+  chmod 700 "$BASE"
+  kit manifest-init "$BASE/manifest.json" "$HOST" "$BASE"
+  kit manifest-add "$BASE/manifest.json" ${made_base[@]+"${made_base[@]}"} \
+    "$BASE/app" "$BASE/home" "$BASE/kit.mjs" "$BASE/npm-cache" "${SERVICE_FILES[@]}"
+  host_prepare_node
+  install_app
 }
 
 cmd_install() {
@@ -236,15 +220,7 @@ cmd_install() {
   refuse_if_problems
   port_note
   trap on_install_exit EXIT
-  local made_base=()
-  [ -d "$BASE" ] || made_base=("$BASE")
-  mkdir -p "$BASE"
-  chmod 700 "$BASE"
-  kit manifest-init "$BASE/manifest.json" "$HOST" "$BASE"
-  kit manifest-add "$BASE/manifest.json" ${made_base[@]+"${made_base[@]}"} \
-    "$BASE/app" "$BASE/home" "$BASE/kit.mjs" "$BASE/npm-cache" "${SERVICE_FILES[@]}"
-  host_prepare_node
-  install_app
+  prepare_app
   mkdir -p "$BASE/home"
   chmod 700 "$BASE/home"
   cp "$KIT_DIR/kit.mjs" "$BASE/kit.mjs"
@@ -260,7 +236,7 @@ cmd_install() {
 cmd_start() {
   [ -f "$BASE/manifest.json" ] || die "not installed; run install first"
   kit check-config "$BASE/home/config.json"
-  if host_running; then say "already running"; return 0; fi
+  if host_running; then say "already running"; host_started_note; return 0; fi
   if host_port_busy; then die "port $PORT is taken. ${PORT_HINT:-}"; fi
   local ip
   ip="$(tailscale_ip)"
@@ -268,6 +244,7 @@ cmd_start() {
     die "Tailscale address is '${ip:-none}', config.json listens elsewhere; run install again"
   host_start
   say "started on $ip:$PORT (check: bash $0 status)"
+  host_started_note
 }
 
 cmd_stop() {
@@ -294,40 +271,31 @@ cmd_uninstall() {
   fi
   host_stop || die "could not stop Paseo; nothing removed"
   kit codex-clean "$BASE/manifest.json" "${CODEX_HOME:-$HOME/.codex}/config.toml" "$BASE/home"
-  if [ "$KEEP_HOME" = 0 ]; then
-    local marker name
-    for marker in "$BASE"/keychain-entry*; do
-      [ -f "$marker" ] || continue
-      name="mooniex-paseo${marker#"$BASE/keychain-entry"}"
-      security delete-generic-password -a "$name" -s "$name" >/dev/null 2>&1 || true
-      say "removed Keychain entry $name"
-    done
-  fi
   local args=() file
   for file in "${SERVICE_FILES[@]}"; do args+=(--allow "$file"); done
   if [ "$KEEP_HOME" = 1 ]; then args+=(--keep-home); fi
   kit remove-files "$BASE/manifest.json" "${args[@]}"
   host_after_remove
-  if [ "$HOST" != mac ]; then
-    say "The password kept elsewhere (Mac Keychain or Infisical) is not deleted from here."
-  fi
+  say "The password kept in Infisical is not deleted from here."
   say "uninstalled"
 }
 
 paseo_main() {
   local cmd="${1:-}"
   [ "$#" -gt 0 ] && shift
-  SINK="$DEFAULT_SINK"
-  ROTATE=0
   YES=0
   KEEP_HOME=0
   IP=""
   HASH=""
+  PHONE=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --sink) SINK="${2:?--sink needs hash, infisical or keychain}"; shift ;;
       --password-hash) HASH="${2:?--password-hash needs a value}"; shift ;;
-      --rotate-password) ROTATE=1 ;;
+      --phone-ip)
+        [ "$HOST" = contabo ] || die "--phone-ip is only for contabo.sh"
+        PHONE="${2:?--phone-ip needs an address}"
+        shift
+        ;;
       --yes) YES=1 ;;
       --keep-home) KEEP_HOME=1 ;;
       *) die "unknown option $1" ;;
@@ -341,6 +309,6 @@ paseo_main() {
     stop) cmd_stop ;;
     status) cmd_status ;;
     uninstall) cmd_uninstall ;;
-    *) die "usage: $0 plan|install|start|stop|status|uninstall [--sink hash|infisical|keychain] [--password-hash '<hash>'] [--rotate-password] [--yes] [--keep-home]" ;;
+    *) die "usage: $0 plan|install|start|stop|status|uninstall [--password-hash '<hash>'] [--phone-ip <address>] [--yes] [--keep-home]" ;;
   esac
 }

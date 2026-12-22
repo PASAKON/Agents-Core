@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # Paseo on the Mac: a launchd agent for the GUI user. No sudo.
 # Usage: bash scripts/paseo/mac.sh plan|install|start|stop|status|uninstall
-#        bash scripts/paseo/mac.sh make-password contabo|winbox [--rotate-password]
 # shellcheck disable=SC2034  # variables are read by common.sh
 # shellcheck source=scripts/paseo/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 HOST=mac
 BASE="${PASEO_KIT_BASE:-$HOME/.local/share/mooniex-paseo}"
-DEFAULT_SINK=keychain
 LABEL=com.mooniex.paseo
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 SERVICE_FILES=("$BASE/$LABEL.plist" "$BASE/run.sh" "$PLIST")
@@ -54,6 +52,8 @@ host_write_service() {
 # Written by scripts/paseo/mac.sh. Refuses to start without relay off, Tailscale bind and a password.
 unset ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY ORG_DB_URL PASEO_PASSWORD PASEO_LISTEN
 "$NODE" "$BASE/kit.mjs" check-config "$BASE/home/config.json" || exit 1
+# At login Tailscale may not be up yet. A failed exit makes launchd try again (KeepAlive).
+"$NODE" "$BASE/kit.mjs" wait-address "$BASE/home/config.json" 300 || exit 1
 exec "$NODE" "$BASE/app/node_modules/@getpaseo/cli/bin/paseo" daemon run --home "$BASE/home"
 EOF
   chmod 700 "$BASE/run.sh"
@@ -91,37 +91,8 @@ host_port_busy() { lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; }
 
 host_status() {
   say "log: $BASE/home/daemon.log"
-  if [ -f "$BASE/keychain-entry" ]; then
-    say "password: security find-generic-password -a mooniex-paseo -s mooniex-paseo -w | tr -d '\\n' | pbcopy"
-  fi
 }
 
 host_after_remove() { :; }
 
-# A password for another machine: kept in this Keychain, only its hash leaves this Mac.
-make_password() {
-  local host="${1:-}" replace="" name hash
-  case "$host" in contabo | winbox) ;; *) die "usage: $0 make-password contabo|winbox [--rotate-password]" ;; esac
-  case "${2:-}" in
-    "") ;;
-    --rotate-password) replace=--replace ;;
-    *) die "unknown option $2" ;;
-  esac
-  [ -f "$BASE/manifest.json" ] && [ -f "$BASE/app/.installed" ] || die "install the Mac kit first: bash $0 install"
-  name="mooniex-paseo-$host"
-  hash="$("$NODE" "$KIT_DIR/kit.mjs" make-password "$BASE/app" "$name" $replace)" || exit 1
-  : >"$BASE/keychain-entry-$host"
-  kit manifest-add "$BASE/manifest.json" "$BASE/keychain-entry-$host"
-  say "password hash for $host (safe to put in a Run card):"
-  say "  $hash"
-  say "on $host: install --password-hash '$hash'"
-  say "copy the password for the phone:"
-  say "  security find-generic-password -a $name -s $name -w | tr -d '\\n' | pbcopy"
-}
-
-if [ "${1:-}" = make-password ]; then
-  shift
-  make_password "$@"
-else
-  paseo_main "$@"
-fi
+paseo_main "$@"

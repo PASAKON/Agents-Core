@@ -10,62 +10,96 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\paseo\winbox.ps1  pl
 ```
 
 `plan` changes nothing and lists what would refuse an install. `install` does not start anything.
+Every machine takes `install --password-hash '<hash>'` (see Passwords). Contabo also takes
+`--phone-ip` (see Port lock).
 
 ## What goes where
 
 | | Files | Started by |
 |---|---|---|
-| Mac | `~/.local/share/mooniex-paseo` | launchd `com.mooniex.paseo`; the plist is in `~/Library/LaunchAgents` only between `start` and `stop` |
+| Mac | `~/.local/share/mooniex-paseo` | launchd `com.mooniex.paseo`; the plist is in `~/Library/LaunchAgents` from `start` until `stop` |
 | Contabo | `/opt/mooniex-paseo` (own Node 22 in `node22/`), `/etc/systemd/system/mooniex-paseo.service` | systemd; `start` enables, `stop` disables |
-| winbox | `%LOCALAPPDATA%\mooniex-paseo` | scheduled task `MooniexPaseo`, no trigger: only `start` runs it |
+| winbox | `%LOCALAPPDATA%\mooniex-paseo` | scheduled task `MooniexPaseo`; `start` adds a logon trigger, `stop` removes it |
 
 Config (`config.template.json`): relay off, listens on this machine's Tailscale address only,
 password required, `resumeOnStartup` false, no agent-spawning tools injected, no speech models,
 no web UI, no API-key provider. The address comes from `tailscale ip -4` and is checked against
 `config/hosts.yaml`.
 
-winbox has no autostart on purpose: it runs a live EA. After a reboot, run `start` while passg
-is logged on (codex and agy read their sign-in only in that session).
+## After a reboot
 
-## Password
+Paseo comes back by itself on every machine where the last command was `start`. Passwords and
+chats survive, because the hash and `home/` are on disk.
 
-Random per machine (about 99 bits). Only its bcrypt hash is in `config.json`; the plain text is
-never printed.
+- Mac: after the user logs in. launchd loads the plist; the daemon waits up to 5 minutes for the
+  Tailscale address and is started again if it fails.
+- winbox: about 1 minute after passg logs on (automatic logon is on), because codex and agy read
+  their sign-in only in that session. It waits up to 5 minutes for the Tailscale address and tries
+  up to 10 times. No admin rights are used.
+- Contabo: at boot (systemd). The port lock is loaded again first.
 
-- Mac, `--sink keychain` (default). Copy it, then paste on the phone (Universal Clipboard):
-  `security find-generic-password -a mooniex-paseo -s mooniex-paseo -w | tr -d '\n' | pbcopy`
-- Contabo and winbox, `--sink hash` (default): the plain text never exists on those machines.
-  1. On the Mac, after `mac.sh install`: `bash scripts/paseo/mac.sh make-password contabo` (or
-     `winbox`). It keeps the password in the Mac Keychain as `mooniex-paseo-<host>` and prints
-     the hash and the copy command. An existing entry needs `--rotate-password`.
-  2. On the machine: `install --password-hash '<hash>'` (`-PasswordHash` on winbox). The password
-     is too long to guess from its hash, so the hash may appear in a Run card command.
+After `stop`, a reboot starts nothing.
 
-  **This needs CTO/CEO agreement:** keeping these passwords in the Keychain, not Infisical,
-  departs from the rule that every secret lives in Infisical. macOS also lets any process of the
-  same user read an entry made with `security` without a prompt, so every agent session on the Mac
-  can read these passwords, and the Contabo one opens a root daemon.
-- Alternative, `--sink infisical`: the machine makes the password and writes
-  `PASEO_<HOST>_PASSWORD` into the project named by `PASEO_INFISICAL_PROJECT`, through
-  `tools/infisical_setup.py put` (needs a valid keyfetch-writer credential there, and the project
-  in `config/keyfetch-writer.yaml`). Which project is not decided.
+## Passwords
 
-To rotate: stop the daemon, then install with a new hash (or `--rotate-password`).
+One random password per machine (about 99 bits). A machine gets only its bcrypt hash, in
+`config.json`. The plain text is kept in Infisical and nowhere else: project `Agents-Core`,
+env `prod`, folder `/paseo`, names `PASEO_MAC_PASSWORD`, `PASEO_CONTABO_PASSWORD`,
+`PASEO_WINBOX_PASSWORD`.
+
+`contabo.sh make-passwords [mac] [contabo] [winbox]` (default: all three) runs from a Run card on
+Contabo. It needs a live keyfetch-writer credential (it lives one day). For each host it makes a
+password, stores it, and prints `<host> hash: ...`. No plain text goes to disk, arguments, the
+environment or the output. If Infisical cannot be written, nothing is made. An existing password
+is replaced only with `--rotate`. The hash is safe to put in a Run card: the password is too long
+to guess from it.
+
+Machine identities with access to Agents-Core can read this folder. The CEO copies a password
+from the Infisical page on his phone, only when he adds a machine to the app.
+
+To rotate: `make-passwords <host> --rotate`, then on that host `stop`, `install --password-hash`,
+`start`.
+
+## Port lock on Contabo
+
+Contabo's daemon runs as root, so only the CEO's phone may reach it. The unit loads its own nft
+table `inet mooniex_paseo` before the daemon: port 6767 accepts `lo` and the phone address,
+and drops everything else (IPv6 too). If the table does not load, Paseo does not start. `stop`
+and `uninstall` delete only this table, after the daemon is down. ufw, `f2b-table` and `ts-input`
+are not touched.
+
+`--phone-ip` is the phone's Tailscale address (in 100.64/10, not a machine in
+`config/hosts.yaml`). It is stored only in `/opt/mooniex-paseo/port-lock.nft` (root, 0600) and is
+not in this repo or in `status`. To change it: `stop`, `install --phone-ip`, `start`.
+
+After `start`, check both: from the Mac port 6767 must time out; from the phone it must connect.
+
+## Patched dependencies
+
+`app/package.json` pins these npm overrides: cross-spawn 7.1.2, semver 7.8.6, i18next 26.3.4,
+@ai-sdk/provider-utils 3.0.28, qs 6.16.3 (under express). Paseo stays 0.22.1. 19 advisories become
+9. The 9 left are in markdown-it, linkify-it, parse5 and uuid, pinned exactly by
+`@getpaseo/server`: eight are denial of service through crafted text and one is a buffer check.
+Check them again at each Paseo upgrade.
 
 ## Contabo Run card
 
 A pinned Run Inbox script runs alone from a temp folder, without `common.sh`, `kit.mjs` or the
-lockfile. So the card unpacks one exact commit (already pulled on Contabo) and runs from there:
+lockfile. So the card unpacks one exact commit (already pulled on Contabo) and runs from there.
+The first card makes all three passwords, installs Contabo and prints the Mac and winbox hashes:
 
 ```
 set -euo pipefail
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
-git -C /opt/MoonieXHQ/Agents/Core archive <sha> scripts/paseo config/hosts.yaml tools/infisical_setup.py | tar -x -C "$d"
-bash "$d/scripts/paseo/contabo.sh" install --password-hash '<hash>'
+git -C /opt/MoonieXHQ/Agents/Core archive <sha> scripts/paseo config/hosts.yaml config/keyfetch-writer.yaml tools/infisical_setup.py | tar -x -C "$d"
+bash "$d/scripts/paseo/contabo.sh" make-passwords --phone-ip <phone-ip> | tee "$d/hashes"
+h=$(sed -n 's/^contabo hash: //p' "$d/hashes")
+bash "$d/scripts/paseo/contabo.sh" install --phone-ip <phone-ip> --password-hash "$h"
 ```
 
-Nothing installed points back into `$d`. `start`, `stop` and `uninstall` use the same lines with
-that command instead. With `--sink infisical`, add `config/keyfetch-writer.yaml` to the archive.
+Nothing installed points back into `$d`. `start`, `stop` and `uninstall` use the first three lines
+and then `bash "$d/scripts/paseo/contabo.sh" <command>`. If the install line fails, run it again
+with the printed `contabo hash`; do not make the passwords again.
 
 From Contabo to winbox over ssh, quote the hash for the Windows shell:
 `ssh winbox 'powershell ... winbox.ps1 install -PasswordHash "<hash>"'` (assumes cmd.exe is
@@ -75,7 +109,7 @@ the ssh shell; not verified).
 
 Both use port 6767. `install` starts nothing, so it can run while the test daemon is up.
 
-1. `bash scripts/paseo/mac.sh install`
+1. `bash scripts/paseo/mac.sh install --password-hash '<mac hash>'`
 2. `bash ~/paseo-test/pause.sh` (the phone disconnects).
 3. `bash scripts/paseo/mac.sh start`
 4. On the phone, remove the old host and add it again: same address and port, new password.
@@ -88,9 +122,7 @@ Going back: `mac.sh stop`, then start the test daemon again.
 `uninstall` lists what it would remove; `uninstall --yes` (`-Yes`) does it. It removes only the
 paths in `manifest.json` (chats in `home/` included; `--keep-home` keeps them). It also removes
 Codex `[projects."…"] trust_level` entries that are both new since install and for a folder
-opened in Paseo; the previous `config.toml` is kept as `config.toml.paseo-kit.bak`. On the Mac
-it also deletes the Keychain entries the kit made, including those from `make-password` (not with
-`--keep-home`). Infisical entries stay.
+opened in Paseo; the previous `config.toml` is kept as `config.toml.paseo-kit.bak`. Infisical entries stay.
 
 If an install stops part way, it prints the two commands: run `install` again, or `uninstall`.
 
