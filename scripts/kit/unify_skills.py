@@ -13,8 +13,9 @@ Login files, settings, hooks and permission files are never opened for writing.
   check  read-only: what each app sees, and what differs from origin/main (exit 1 on drift)
   plan   read-only: what apply would change
   apply  refresh the clone and point the apps at it (safe to run again)
-         Refuses (exit 2) while the org checkout holds skill files that are not on
-         origin/main; --accept-loss overrides.
+         Refuses (exit 2) when it would move AGY, Claude or Codex off the org checkout
+         while that checkout holds skill files that were never on origin/main (any
+         commit counts). It fetches the source repo first. --accept-loss overrides.
   undo   put the saved originals back
 
 Env: MOONIE_KIT_DIR (default ~/.local/share/moonie-kit), MOONIE_KIT_URL (clone source),
@@ -97,13 +98,12 @@ class Kit:
         return found
 
     def local_only(self, checkout: Path, repo: Path) -> dict:
-        """{skill: [files]} in the checkout whose content is not on origin/main.
+        """{skill: [files]} in the checkout whose content was never on origin/main.
 
         Candidates are uncommitted, untracked (not ignored) and locally committed files.
-        An untouched file that is merely older than origin/main is not listed.
+        A blob anywhere in origin/main's history (in the source repo) is not lost.
         """
-        known = {line.split()[2] for line in
-                 git(repo, "ls-tree", "-r", "origin/main", "--", *SKILL_ROOTS).splitlines()}
+        known = {line[:40] for line in git(repo, "rev-list", "--objects", "origin/main").splitlines()}
         status = git(checkout, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all",
                      "--", *SKILL_ROOTS)
         paths = {entry[3:] for entry in status.split("\0") if entry}
@@ -162,6 +162,28 @@ class Kit:
         return [n for n in skills if n not in stubs or any(
             self.org_target(self.home / d / n, checkout) for d in (".agents/skills", ".codex/skills"))]
 
+    def org_rel(self, path: str, checkout: Path) -> str | None:
+        """Which skill root of an org checkout an AGY skills.json path names, else None."""
+        path = os.path.expanduser(path).rstrip("/")
+        for rel in SKILL_ROOTS:
+            if (path == str(checkout / rel) or path.endswith("/Agents/Core/" + rel)
+                    or os.path.realpath(path) == os.path.realpath(checkout / rel)):
+                return rel
+        return None
+
+    def reads_checkout(self, skills: dict, stubs: set, checkout: Path) -> bool:
+        """Would apply move a reader off the checkout? AGY's list, or a link it repoints.
+
+        Links it leaves alone (skills not on origin/main) keep reading the checkout, so
+        nothing is lost through them and they do not count.
+        """
+        if self.installed("agy") and any(
+                self.org_rel(e.get("path", ""), checkout) for e in self.agy_entries()):
+            return True
+        return any(want and self.org_target(dest, checkout)
+                   and not os.readlink(dest).startswith(str(self.clone) + "/")
+                   for dest, want in self.link_ops(skills, stubs, checkout))
+
     def views(self, checkout: Path, skills: dict, stubs: set) -> list:
         """(label, app, {name: org skill}, function name -> folders the app would load)."""
         h = self.home
@@ -208,18 +230,14 @@ class Kit:
         if self.agy_config.exists():
             self.agy_entries()  # fail early on broken JSON
             data = json.loads(self.agy_config.read_text(encoding="utf-8"))
-        ours = {}
-        for rel in (".agents/skills", ".claude/skills"):
-            ours[rel] = str(self.clone / rel)
+        ours = {rel: str(self.clone / rel) for rel in (".agents/skills", ".claude/skills")}
         entries, seen = [], set()
         for entry in data.get("entries", []):
             path = os.path.expanduser(entry.get("path", "")).rstrip("/")
-            for rel, new in ours.items():
-                org = path in (str(checkout / rel), new) or path.endswith("/Agents/Core/" + rel)
-                if org:
-                    entry = None if rel in seen else {**entry, "path": new}
-                    seen.add(rel)
-                    break
+            rel = next((r for r, new in ours.items() if path == new), None) or self.org_rel(path, checkout)
+            if rel:
+                entry = None if rel in seen else {**entry, "path": ours[rel]}
+                seen.add(rel)
             if entry is not None:
                 entries.append(entry)
         entries += [{"path": new} for rel, new in ours.items() if rel not in seen]
@@ -402,7 +420,7 @@ def cmd_plan(kit: Kit, verbose: bool) -> int:
         print("  then: " + ", ".join(e.get("path", "") for e in json.loads(new)["entries"]))
     if not ops and not new:
         print("app folders: nothing to change")
-    lost = kit.local_only(checkout, kit.source)
+    lost = kit.local_only(checkout, kit.source) if kit.reads_checkout(skills, stubs, checkout) else {}
     if lost:
         print_local_only(lost, checkout, verbose)
         print("apply will refuse (exit 2) until this content is on origin/main, or with --accept-loss")
@@ -411,10 +429,16 @@ def cmd_plan(kit: Kit, verbose: bool) -> int:
 
 def cmd_apply(kit: Kit, verbose: bool) -> int:
     checkout = kit.checkout()
-    lost = kit.local_only(checkout, kit.source)  # before anything changes
-    if lost and not kit.accept_loss:
+    # The gate runs before anything an app reads is changed. The fetch moves only the
+    # source repo's origin/main, so content merged a minute ago is not reported as lost.
+    lost = {}
+    before = kit.expected(kit.source)
+    if not kit.accept_loss and kit.reads_checkout(before, kit.stubs(kit.source, before), checkout):
+        git(kit.source, "fetch", "-q", "origin", "main")
+        lost = kit.local_only(checkout, kit.source)
+    if lost:
         print_local_only(lost, checkout, verbose, file=sys.stderr)
-        print("unify-skills: refused, nothing changed. AGY reads this checkout today and would lose that "
+        print("unify-skills: refused, nothing changed. Apps read this checkout today and would lose that "
               "content. Get it onto origin/main, or run apply --accept-loss.", file=sys.stderr)
         return 2
     kit.refresh_clone()

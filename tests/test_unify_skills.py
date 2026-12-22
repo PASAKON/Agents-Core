@@ -110,7 +110,7 @@ def test_apply_points_every_app_at_the_clone_and_is_safe_twice(world: World) -> 
     assert (world.home / ".codex/auth.json").read_text() == "keep"
 
     state = (world.kit / "state.json").read_text()
-    second = world.run("apply", "--accept-loss")
+    second = world.run("apply")  # nothing reads the checkout any more: no gate
     assert "applied: 0 change(s)" in second.stdout, second.stdout + second.stderr
     assert (world.kit / "state.json").read_text() == state
 
@@ -219,3 +219,44 @@ def test_gate_counts_local_commits_and_ignores_ignored_files(world: World) -> No
     _git(world.checkout, "reset", "-q", "--hard", "origin/main")
     applied = world.run("apply")
     assert applied.returncode == 0, applied.stdout + applied.stderr
+
+
+def _publish(world: World, name: str, body: str) -> None:
+    _skill(world.origin / ".claude/skills", name, body)
+    _git(world.origin, "add", "-A")
+    _git(world.origin, "commit", "-qm", body)
+
+
+def test_gate_does_not_list_content_from_main_history(world: World) -> None:
+    skills = world.checkout / ".claude/skills"
+    shutil.rmtree(skills / "LOCAL_ONLY")
+    _publish(world, "ORG_A", "newer")
+    _git(world.checkout, "fetch", "-q")
+    _git(world.checkout, "reset", "-q", "--hard", "origin/main~1")
+    _skill(skills, "ORG_B", "new")  # unchanged
+    (skills / "ORG_B/old-copy.md").write_text("---\nname: ORG_A\n---\nnew\n")  # ORG_A before "newer"
+    assert "apply will refuse" not in world.run("plan").stdout
+
+
+def test_gate_fetches_the_source_first(world: World) -> None:
+    shutil.rmtree(world.checkout / ".claude/skills/LOCAL_ONLY")
+    _publish(world, "ORG_A", "old")  # merged upstream, the source has not fetched it
+    assert "ORG_A: 1 file(s)" in world.run("plan").stdout
+    applied = world.run("apply")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+
+
+def test_gate_is_off_once_nothing_is_moved_off_the_checkout(world: World) -> None:
+    assert world.run("apply", "--accept-loss").returncode == 0
+    # the checkout is still edited and LOCAL_ONLY still links into it
+    again = world.run("apply")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "apply will refuse" not in world.run("plan").stdout
+
+    link = world.home / ".claude/skills/ORG_B"
+    os.symlink(world.checkout / ".claude/skills/ORG_B", link)  # one link reads it again
+    assert world.run("apply").returncode == 2
+    link.unlink()
+    assert world.run("apply").returncode == 0
+    world.agy.write_text(json.dumps({"entries": [{"path": str(world.checkout / ".claude/skills")}]}))
+    assert world.run("apply").returncode == 2  # AGY names it again
