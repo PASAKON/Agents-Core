@@ -12,8 +12,11 @@ Verifies:
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from tools.lunar_gateway_api import LunarGatewayService, sanitize_exness_verification
 
@@ -242,6 +245,29 @@ def test_controlled_skill_proposal_requires_coo_review(tmp_path: Path) -> None:
         {"proposal_id": pid, "decision": "approve", "reviewer": "coo-agy", "note": "Approved after CEO ruling"},
     )
     assert c_rev == 200 and r_rev["status"] == "approved"
+
+
+def test_a_comment_sweep_kept_out_by_the_browser_lock_is_not_ok(monkeypatch) -> None:
+    from tools import lunar_gateway_api
+
+    monkeypatch.setattr(lunar_gateway_api, "_release_contabo_9282_owner", lambda *_a: None)
+    monkeypatch.setattr(lunar_gateway_api.subprocess, "run", lambda cmd, **_k: subprocess.CompletedProcess(
+        cmd, 2, "", "LOCK: home:contabo:9282 is held by synthetic until later"))
+    res = lunar_gateway_api._default_run_sweep("bl_comments", live_send=False)
+    assert res["lock_held"] is True and res["ok"] is False
+
+
+@pytest.mark.parametrize("target, code, ok", [
+    ("bl_comments", 0, True), ("bl_comments", 2, True), ("bl_comments", 4, False), ("bl_comments", 6, False),
+    ("bl_tiktok_dm_followup", 6, True),
+])
+def test_a_sweep_that_read_nothing_is_not_reported_as_ok(monkeypatch, target, code, ok) -> None:
+    from tools import lunar_gateway_api
+
+    monkeypatch.setattr(lunar_gateway_api, "_release_contabo_9282_owner", lambda *_a: None)
+    monkeypatch.setattr(lunar_gateway_api.subprocess, "run",
+                        lambda cmd, **_k: subprocess.CompletedProcess(cmd, code, "", "synthetic"))
+    assert lunar_gateway_api._default_run_sweep(target, live_send=False)["ok"] is ok
 
 
 def test_default_run_sweep_passes_org_session_id_and_bl_comments_flags(monkeypatch) -> None:

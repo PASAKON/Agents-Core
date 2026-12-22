@@ -734,6 +734,22 @@ class DMLedger:
         assert updated is not None
         return updated
 
+    def get_meta(self, key: str) -> str:
+        row = self._conn.execute("SELECT value FROM runtime_meta WHERE key = ?", (key,)).fetchone()
+        return "" if row is None else str(row["value"] or "")
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Store one runtime value; an empty value removes the key."""
+        if value:
+            self._conn.execute(
+                "INSERT INTO runtime_meta (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (key, value, utc_now_iso()),
+            )
+        else:
+            self._conn.execute("DELETE FROM runtime_meta WHERE key = ?", (key,))
+        self._conn.commit()
+
     def list_followup_candidates(self) -> list[dict[str, Any]]:
         """Open conversations eligible for a +24h or +47h follow-up check (< 2 follow-ups, not done/escalated)."""
         rows = self._conn.execute(
