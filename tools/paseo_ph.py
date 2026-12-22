@@ -72,15 +72,34 @@ def _json(text: str):
         return None
 
 
+def enabled() -> bool:
+    """The one switch: the file <paseo home>/org-on. Without it no Project Head starts
+    or runs under Paseo. Existing claims still count: switching off frees nothing."""
+    return (home() / "org-on").exists()
+
+
 def claim_path(sid: str, locks_dir: Path | None = None) -> Path:
     return Path(locks_dir or LOCKS_DIR) / f"{PH}-{sid}.paseo"
 
 
+# A claim file that is there and cannot be read: it cannot be checked, so it is alive.
+UNREADABLE = "?"
+
+
 def read_claim(sid: str, locks_dir: Path | None = None) -> str | None:
+    """None only when there is no claim file."""
     try:
-        return claim_path(sid, locks_dir).read_text(encoding="utf-8").strip() or None
-    except (OSError, UnicodeError):
+        return claim_path(sid, locks_dir).read_text(encoding="utf-8").strip() or UNREADABLE
+    except FileNotFoundError:
         return None
+    except (OSError, UnicodeError):
+        return UNREADABLE
+
+
+def _write_claim(path: Path, value: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(value, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _find_by_label(sid: str) -> list[str] | None:
@@ -95,7 +114,7 @@ def _find_by_label(sid: str) -> list[str] | None:
 
 def agent_id(sid: str, locks_dir: Path | None = None) -> str | None:
     claim = read_claim(sid, locks_dir)
-    if claim is None:
+    if claim is None or claim == UNREADABLE:
         return None
     if _ID_RE.fullmatch(claim):
         return claim
@@ -109,6 +128,8 @@ def alive(sid: str, locks_dir: Path | None = None) -> bool:
     claim = read_claim(sid, locks_dir)
     if claim is None:
         return False
+    if claim == UNREADABLE:
+        return True
     if not _ID_RE.fullmatch(claim):
         found = _find_by_label(sid)
         return found is None or bool(found)
@@ -168,6 +189,8 @@ def config_problem() -> str | None:
 def preflight() -> str | None:
     """None when a Project Head can be started in Paseo now. Run before any claim."""
     from lib import org_flags
+    if not enabled():
+        return f"Project Heads under Paseo are switched off (turn on: touch {home() / 'org-on'})"
     if org_flags.on("ORG_PH_AGY_BRAIN"):
         return "ORG_PH_AGY_BRAIN is on: its shell Project Head runs under tmux only"
     why = config_problem()
@@ -197,7 +220,7 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
            locks_dir: Path | None = None) -> str:
     """Start the agent and record it in the claim file. Returns the agent id."""
     path = claim_path(sid, locks_dir)
-    path.write_text(f"label:{sid}", encoding="utf-8")
+    _write_claim(path, f"label:{sid}")
     args = ["run", "--no-wait", "--json", "--cwd", str(ROOT), "--provider", "claude",
             "--mode", "auto", "--title", title,
             "--label", f"org.sid={sid}", "--label", f"org.role={PH}"]
@@ -217,7 +240,7 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
         else:
             raise LaunchUnknown("paseo run did not confirm the start and the daemon cannot say whether "
                                 "an agent exists")
-    path.write_text(aid, encoding="utf-8")
+    _write_claim(path, aid)
     return aid
 
 

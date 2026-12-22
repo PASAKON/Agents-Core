@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -206,8 +207,8 @@ def test_config_must_wrap_every_provider(tmp_path, monkeypatch):
 
 # --- the wrappers, run for real with a fake CLI -----------------------------
 
-def fake_cli(tmp_path):
-    cli = tmp_path / "cli"
+def fake_cli(tmp_path, name="cli"):
+    cli = tmp_path / name
     cli.write_text('#!/bin/sh\necho "args=$*"\necho "probe=${PROBE:-none}"\n')
     cli.chmod(0o755)
     return str(cli)
@@ -229,6 +230,8 @@ def test_claude_wrapper_passes_other_chats_through(tmp_path):
                                  {"CXO_ROLE": PH, "CXO_SESSION_ID": SID, "ORG_PH_ROLES": "1",
                                   "ORG_PH_LANE": "cto", "ORG_PH_PROJECT": "Console"}])
 def test_claude_wrapper_refuses_without_an_owner_record(tmp_path, env):
+    (tmp_path / "org-on").write_text("")
+    env = {**env, "ORG_PASEO_HOME": str(tmp_path)}
     r = wrapper("org-claude.sh", [], tmp_path, ORG_CLAUDE_BIN=fake_cli(tmp_path), ORG_PASEO_PH=SID, **env)
     assert r.returncode == 2 and r.stdout == ""
 
@@ -265,3 +268,76 @@ def test_reconcile_asks_paseo_about_a_project_head(monkeypatch, live, marked):
     monkeypatch.setattr(rec, "tmux_lock_live", lambda role, sid: False)
     monkeypatch.setattr(paseo_ph, "alive", lambda sid, d=None: live)
     assert len(rec.reconcile()["marked"]) == marked
+
+
+def ph_env(tmp_path, *files):
+    for name in files:
+        (tmp_path / name).write_text("")
+    return {"ORG_PASEO_PH": SID, "CXO_ROLE": PH, "CXO_SESSION_ID": SID, "ORG_PASEO_HOME": str(tmp_path)}
+
+
+def test_switched_off_claude_wrapper_refuses(tmp_path):
+    r = wrapper("org-claude.sh", [], tmp_path, ORG_CLAUDE_BIN=fake_cli(tmp_path), **ph_env(tmp_path))
+    assert r.returncode == 2 and "switched off" in r.stderr and r.stdout == ""
+
+
+@pytest.mark.parametrize("files,why", [((), "switched off"), (("org-on",), "switched off for Project Heads")])
+def test_agy_for_a_project_head_is_off_by_default(tmp_path, files, why):
+    r = wrapper("org-other.sh", [fake_cli(tmp_path, "agy"), "acp"], tmp_path, **ph_env(tmp_path, *files))
+    assert r.returncode == 2 and why in r.stderr and r.stdout == ""
+
+
+def test_agy_switched_on_needs_the_guards_and_adds_them(tmp_path):
+    """Run from a copy of the repo scripts, so the guard folder can be present or not."""
+    root = tmp_path / "repo"
+    shutil.copytree(ROOT / "scripts" / "paseo", root / "scripts" / "paseo",
+                    ignore=shutil.ignore_patterns("app", "agy-hooks"))
+    (root / "scripts" / "hub").mkdir()
+    shutil.copy2(ROOT / "scripts" / "hub" / "with-org-db-env.sh", root / "scripts" / "hub")
+    probe = tmp_path / "probe.env"
+    probe.write_text("PROBE=1\nORG_DB_URL=probe-not-a-url\n")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "MOONIEX_ORG_DB_ENV": str(probe),
+           **ph_env(tmp_path, "org-on", "org-agy-ph-on")}
+    cli = tmp_path / "agy"
+    cli.write_text('#!/bin/sh\necho "args=$*"\necho "guard=$ORG_PASEO probe=$PROBE tmux=$TMUX_BIN"\n')
+    cli.chmod(0o755)
+
+    def run(*args):
+        return subprocess.run(["bash", str(root / "scripts" / "paseo" / "org-other.sh"), str(cli), *args],
+                              capture_output=True, text=True, env=env, timeout=60)
+
+    assert run("acp").returncode == 2  # no guard folder
+    guards = root / "scripts" / "paseo" / "agy-hooks"
+    (guards / ".agents").mkdir(parents=True)
+    (guards / ".agents" / "hooks.json").write_text("{}")
+    r = run("acp")
+    assert r.returncode == 0, r.stderr
+    assert f"args=acp --add-dir {guards}" in r.stdout and "guard=1 probe=1" in r.stdout
+    assert f"tmux={root / 'scripts' / 'paseo' / 'bin' / 'tmux'}" in r.stdout
+    assert run("acp", "--dangerously-skip-permissions").returncode == 2
+
+
+@pytest.mark.parametrize("server,args,rc", [
+    (False, ["new-session", "-d"], 1), (False, ["-L", "x", "new", "-s", "a"], 1),
+    (True, ["new-session", "-d"], 0), (False, ["has-session", "-t", "a"], 0)])
+def test_tmux_guard_never_starts_a_server(tmp_path, server, args, rc):
+    real = tmp_path / "real"
+    real.write_text(f'#!/bin/sh\ncase "$*" in *list-sessions*) exit {0 if server else 1};; esac\nexit 0\n')
+    real.chmod(0o755)
+    r = subprocess.run([str(ROOT / "scripts" / "paseo" / "bin" / "tmux"), *args], capture_output=True,
+                       text=True, env={"PATH": os.environ["PATH"], "ORG_REAL_TMUX": str(real)}, timeout=30)
+    assert r.returncode == rc
+
+
+def test_claim_that_cannot_be_read_counts_as_alive(fake, locks):
+    claim(locks, "")
+    assert paseo_ph.alive(SID) and clevel_gate.live_lock(PH, SID, locks)
+    assert paseo_ph.wake(SID, "x") is False
+    assert fake.calls == []
+
+
+def test_the_switch_gates_the_spawn(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORG_PASEO_HOME", str(tmp_path))
+    assert "switched off" in paseo_ph.preflight()
+    (tmp_path / "org-on").write_text("")
+    assert "switched off" not in paseo_ph.preflight()

@@ -16,7 +16,24 @@ if [ "${CXO_ROLE:-}" != project_head ] || [ "${CXO_SESSION_ID:-}" != "$ORG_PASEO
   echo "org-claude: only a Project Head started by spawn_ph runs under Paseo" >&2
   exit 2
 fi
+if [ ! -e "${ORG_PASEO_HOME:-$HOME/.local/share/mooniex-paseo/home}/org-on" ]; then
+  echo "org-claude: Project Heads under Paseo are switched off (no org-on file in the Paseo home)" >&2
+  exit 2
+fi
 unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
+# Paseo asks claude to allow switching permissions off. A Project Head never may.
+ARGV=()
+for a in "$@"; do
+  case "$a" in
+    --dangerously-skip-permissions | --allow-dangerously-skip-permissions) ;;
+    --permission-mode=bypassPermissions) ARGV+=(--permission-mode=auto) ;;
+    bypassPermissions) ARGV+=(auto) ;;
+    *) ARGV+=("$a") ;;
+  esac
+done
+set -- ${ARGV[@]+"${ARGV[@]}"}
+# shellcheck source=scripts/paseo/ph-env.sh
+. "$ROOT/scripts/paseo/ph-env.sh"
 
 # shellcheck source=scripts/lib/ph-prepare.sh
 . "$ROOT/scripts/lib/ph-prepare.sh"
@@ -30,6 +47,7 @@ fi
 cxo_ph_gate
 
 LOCKS="$ROOT/state/locks"
+umask 077
 MCP_CONFIG="$LOCKS/$ROLE-$CXO_SESSION_ID.mcp.json"
 SETTINGS="$LOCKS/$ROLE-$CXO_SESSION_ID.settings.json"
 cxo_mcp_setup >&2
@@ -70,6 +88,7 @@ fi
 STRICT_ARGS=()
 if [ "${CXO_STRICT_MCP:-1}" = "1" ]; then STRICT_ARGS=(--strict-mcp-config); fi
 # shellcheck disable=SC2086  # ALLOWED is a space-separated list, as in cxo-claude.sh
+umask 022
 exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$REAL" "$@" \
   --mcp-config "$MCP_CONFIG" ${STRICT_ARGS[@]+"${STRICT_ARGS[@]}"} \
   --settings "$SETTINGS" ${CHROME_ARGS[@]+"${CHROME_ARGS[@]}"} \

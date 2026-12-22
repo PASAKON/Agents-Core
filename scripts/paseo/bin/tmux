@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# First in PATH for a Project Head under Paseo. A tmux server started from inside
+# the Paseo service would live in it and die with it, so a command that would
+# start one is refused. With a server already running it passes through.
+real="${ORG_REAL_TMUX:?}"
+socket=()
+args=("$@")
+for ((i = 0; i + 1 < ${#args[@]}; i++)); do
+  case "${args[i]}" in
+    -L | -S) socket=("${args[i]}" "${args[i + 1]}") ;;
+  esac
+done
+for a in "$@"; do
+  case "$a" in
+    new-session | new | start-server | start)
+      if ! "$real" ${socket[@]+"${socket[@]}"} list-sessions >/dev/null 2>&1; then
+        echo "tmux: no server is running, and one must not be started from the Paseo service; ask your C-level" >&2
+        exit 1
+      fi
+      break
+      ;;
+  esac
+done
+exec "$real" "$@"

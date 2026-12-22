@@ -128,7 +128,12 @@ Turn it on, on the host that will run the Project Head (the daemon from this kit
 1. `bash scripts/hub/org-python.sh -m tools.paseo_ph configure` writes the providers into Paseo's `config.json`:
    built-in `claude` runs `org-claude.sh`, `codex` and `antigravity` run `org-other.sh`, the rest are disabled.
 2. Restart the Paseo daemon.
-3. From a C-level session: `bash scripts/spawn-ph.sh --project <Name> --runner paseo --kind ... --brief ...`.
+3. `touch ~/.local/share/mooniex-paseo/home/org-on`. This file is the one switch.
+4. From a C-level session: `bash scripts/spawn-ph.sh --project <Name> --runner paseo --kind ... --brief ...`.
+
+**Turn it all off again:** `rm <paseo home>/org-on`. No Project Head can then start or run under Paseo;
+tmux sessions and ordinary Paseo chats are untouched. Claims that exist stay held until their chat is
+archived: switching off frees nothing.
 
 Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` override the daemon home and CLI.
 
@@ -141,8 +146,16 @@ Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` o
 - Wake: `send_to_cxo` queues the marker in the chat.
 - Role: Paseo replaces the system prompt, so a SessionStart hook points at `roles/project_head.md`,
   the brief and `state/handoff/project_head-<sid>.md`.
-- Providers: Claude only. Codex has no org hooks yet. AGY stays off: under `agy acp` only PreInvocation and
-  Stop were seen to fire; PreToolUse could not be tested (quota) and AGY has no secret-env guard.
+- Providers: Claude. Codex is refused (no org hooks yet). AGY is refused unless `<paseo home>/org-agy-ph-on`
+  exists (default off) and `scripts/paseo/agy-hooks` (PR #1024) is present; it then gets `ORG_PASEO=1` and
+  `--add-dir`. An AGY turn gets no role pointer: it has the first prompt and the chat tail.
+- Permissions: the wrapper removes Paseo's `--allow-dangerously-skip-permissions`, so bypass mode cannot be
+  chosen in a Project Head chat.
+- tmux: a Project Head under Paseo cannot start a tmux server (`scripts/paseo/bin/tmux`); it can use a
+  running one. A tmux binary called by its absolute path is not covered.
+- Restarts (tested): with `agents.resumeOnStartup` false the chat stays listed as closed and answers the next
+  message with its earlier context. With true the daemon sends "Resume working." to every chat that was
+  mid-turn, which re-runs the cut-off step unattended, all chats at once. Keep it false.
 
 Not covered yet: C-levels; spawn over the mesh or by card; Windows; `--resume` of a Paseo PH (reopen its chat
 instead); SafeRestart (`tools/restart_run.py`) does not see it; no tmux-style session name, tab or Remote
