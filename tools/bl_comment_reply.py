@@ -2056,6 +2056,7 @@ ACTION_RESERVE_S = 60.0                  # do not START a reply with less than t
 ACTION_RESERVE_DM_S = 75.0               # ...or this, when a DM goes first
 READBACK_RESERVE_S = 35.0
 PAGE_READY_TIMEOUT_MS = 60_000           # how long the first load of the comment page may take
+PAGE_RELOAD_AFTER_MS = 25_000            # Studio sometimes renders a blank page for good; then load it once more
 _monotonic = time.monotonic
 _hard_exit = os._exit
 
@@ -2080,6 +2081,7 @@ class RunBudget:
         self._t0 = self._clock() - spent_s
         self.action_reserve_s = ACTION_RESERVE_S
         self.hit = False                                     # something was left undone because of time
+        self.load_s = 0.0                                    # spent getting the page to load, not reading
 
     def elapsed(self) -> float:
         return self._clock() - self._t0
@@ -2088,8 +2090,10 @@ class RunBudget:
         return self.total_s <= 0 or self.total_s - self.elapsed() >= need_s
 
     def read_over(self) -> bool:
-        """The reading phase may use what is left after one action, but never more than 45% of the run."""
-        return self.total_s > 0 and self.elapsed() >= min(self.total_s * 0.45, self.total_s - self.action_reserve_s)
+        """The reading phase may use what is left after one action, but never more than 45% of the run.
+        A second page load is not reading time, so it moves the 45% mark; the action's share stays."""
+        return self.total_s > 0 and self.elapsed() >= min(self.total_s * 0.45 + self.load_s,
+                                                          self.total_s - self.action_reserve_s)
 
     def compose_over(self) -> bool:
         return self.total_s > 0 and not self.fits(self.action_reserve_s)
@@ -5104,8 +5108,16 @@ def main(argv: list[str] | None = None) -> int:
                 driver.can_retry = lambda: budget.fits(budget.action_reserve_s + 30)
                 driver.open_comments(args.clip_title)
                 source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'}; the page's own responses)"
-                if walk_mode and live and call_optional(
-                        driver, "wait_until_loaded", PAGE_READY_TIMEOUT_MS, budget.read_over) is False:
+                ready = not (walk_mode and live) or call_optional(
+                    driver, "wait_until_loaded", PAGE_RELOAD_AFTER_MS, budget.read_over) is not False
+                if not ready:
+                    driver._guard_page()
+                    budget.load_s = budget.elapsed()
+                    print("comment page still blank: loading it once more")
+                    driver.open_comments(args.clip_title)
+                    ready = call_optional(
+                        driver, "wait_until_loaded", PAGE_READY_TIMEOUT_MS, budget.read_over) is not False
+                if not ready:
                     driver._guard_page()                     # a sign-in or verification wall says so itself
                     print("PAGE NOT READY: the comment page showed no clip list and no comment in time. "
                           "Nothing was read; the next run tries again.", file=sys.stderr)
