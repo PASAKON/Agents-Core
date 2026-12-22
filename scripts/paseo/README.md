@@ -42,7 +42,9 @@ never printed.
      is too long to guess from its hash, so the hash may appear in a Run card command.
 
   **This needs CTO/CEO agreement:** keeping these passwords in the Keychain, not Infisical,
-  departs from the rule that every secret lives in Infisical.
+  departs from the rule that every secret lives in Infisical. macOS also lets any process of the
+  same user read an entry made with `security` without a prompt, so every agent session on the Mac
+  can read these passwords, and the Contabo one opens a root daemon.
 - Alternative, `--sink infisical`: the machine makes the password and writes
   `PASEO_<HOST>_PASSWORD` into the project named by `PASEO_INFISICAL_PROJECT`, through
   `tools/infisical_setup.py put` (needs a valid keyfetch-writer credential there, and the project
