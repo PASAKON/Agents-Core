@@ -4,29 +4,46 @@
 Source: origin/main of Agents-Core, kept in a clean sparse clone that nobody edits.
 The apps read that clone through per-skill symlinks (Claude, Codex) and through
 ~/.gemini/config/skills.json (AGY). Only skills that exist on origin/main are touched.
+  Claude  only links that already point at the org repo are repointed. No link is added:
+          claude-home/skills.txt is the curated map ("no row = no link").
+  Codex   every org skill gets a link (it has no other way to see them), except redirect
+          stubs (is_redirect_stub in scripts/skill-curator.py) that are not linked yet.
 Login files, settings, hooks and permission files are never opened for writing.
 
   check  read-only: what each app sees, and what differs from origin/main (exit 1 on drift)
   plan   read-only: what apply would change
   apply  refresh the clone and point the apps at it (safe to run again)
+         Refuses (exit 2) while the org checkout holds skill files that are not on
+         origin/main; --accept-loss overrides.
   undo   put the saved originals back
 
 Env: MOONIE_KIT_DIR (default ~/.local/share/moonie-kit), MOONIE_KIT_URL (clone source),
 MOONIE_KIT_SOURCE (repo check/plan read origin/main from), MOONIE_KIT_CHECKOUT (the
 checkout sessions open in; default: the source repo's main worktree).
+
+Limits:
+- AGY ranks the open workspace above the global list, so a room opened in the org repo
+  reads the checkout. Keep the checkout itself up to date as well (git pull).
+- Nothing refreshes the clone automatically yet: run apply again after a merge. The right
+  place is tools/kit_sync.py; open PR #671 changes that file, so that comes later.
+- Windows needs directory junctions instead of symlinks; this script does not make them.
 """
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 
 SKILL_ROOTS = (".claude/skills", ".agents/skills")
 IGNORED = {".DS_Store", "__pycache__", ".venv", "node_modules"}  # local state, not skill content
+# A skill link into an org checkout, including the old /Users/<me>/Projects/Agents path.
+ORG_LINK_RE = re.compile(r"/Agents(?:/Core)?/\.(?:claude|agents)/skills/([^/]+)/?$")
 
 
 class KitError(Exception):
@@ -49,6 +66,7 @@ class Kit:
         self.state_file = self.dir / "state.json"
         self.source = Path(os.environ.get("MOONIE_KIT_SOURCE") or Path(__file__).resolve().parents[2])
         self.agy_config = self.home / ".gemini/config/skills.json"
+        self.accept_loss = False
 
     # ---- what origin/main holds -------------------------------------------------
     def expected(self, repo: Path) -> dict:
@@ -63,6 +81,44 @@ class Kit:
             if entry["rel"] == "/".join(parts[:3]):
                 entry["files"][parts[3]] = meta.split()[2]
         return {n: e for n, e in sorted(found.items()) if "SKILL.md" in e["files"]}
+
+    def stubs(self, repo: Path, skills: dict) -> set:
+        """Skills on origin/main that are redirect stubs, as scripts/skill-curator.py defines them."""
+        curator = load_curator()
+        found = set()
+        for name, info in skills.items():
+            parts = git(repo, "cat-file", "blob", info["files"]["SKILL.md"]).split("---", 2)
+            try:
+                data = curator.yaml.safe_load(parts[1]) if len(parts) == 3 and not parts[0] else None
+            except curator.yaml.YAMLError:
+                data = None
+            if isinstance(data, dict) and curator.is_redirect_stub(data):
+                found.add(name)
+        return found
+
+    def local_only(self, checkout: Path, repo: Path) -> dict:
+        """{skill: [files]} in the checkout whose content is not on origin/main.
+
+        Candidates are uncommitted, untracked (not ignored) and locally committed files.
+        An untouched file that is merely older than origin/main is not listed.
+        """
+        known = {line.split()[2] for line in
+                 git(repo, "ls-tree", "-r", "origin/main", "--", *SKILL_ROOTS).splitlines()}
+        status = git(checkout, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all",
+                     "--", *SKILL_ROOTS)
+        paths = {entry[3:] for entry in status.split("\0") if entry}
+        paths |= set(git(checkout, "diff", "--name-only", "-z", "--no-renames", "origin/main...HEAD",
+                         "--", *SKILL_ROOTS).split("\0"))
+        found: dict = {}
+        for rel in sorted(filter(None, paths)):
+            path, parts = checkout / rel, rel.rstrip("/").split("/")
+            if not os.path.lexists(path) or IGNORED.intersection(parts) or rel.endswith(".pyc"):
+                continue
+            if path.is_symlink() or path.is_file():
+                if blob_sha(path) in known:
+                    continue
+            found.setdefault(parts[2], []).append(rel)
+        return found
 
     def checkout(self) -> Path:
         if os.environ.get("MOONIE_KIT_CHECKOUT"):
@@ -84,9 +140,34 @@ class Kit:
             raise KitError(f"{self.agy_config} is not valid JSON: {exc}")
         return data.get("entries", [])
 
-    def views(self, checkout: Path) -> list:
-        """(label, app, function name -> list of folders the app would load)."""
+    def org_target(self, dest, checkout: Path) -> str | None:
+        """The org skill folder name a link points at (checkout or clone), else None."""
+        if not os.path.islink(dest):
+            return None
+        target = os.path.normpath(os.path.join(os.path.dirname(dest), os.readlink(dest)))
+        if any(os.path.dirname(target) == str(root / rel)
+               for root in (checkout, self.clone) for rel in SKILL_ROOTS):
+            return os.path.basename(target)
+        match = ORG_LINK_RE.search(target)
+        return match.group(1) if match else None
+
+    def claude_links(self, checkout: Path) -> dict:
+        """{link name: org skill name} for the links in ~/.claude/skills that point at the org."""
+        found = {p.name: self.org_target(p, checkout)
+                 for p in sorted((self.home / ".claude/skills").glob("*"))}
+        return {name: skill for name, skill in found.items() if skill}
+
+    def codex_names(self, checkout: Path, skills: dict, stubs: set) -> list:
+        """Skills Codex should see: all but the redirect stubs that are not linked already."""
+        return [n for n in skills if n not in stubs or any(
+            self.org_target(self.home / d / n, checkout) for d in (".agents/skills", ".codex/skills"))]
+
+    def views(self, checkout: Path, skills: dict, stubs: set) -> list:
+        """(label, app, {name: org skill}, function name -> folders the app would load)."""
         h = self.home
+        every = {n: n for n in skills}
+        linked = {n: s for n, s in self.claude_links(checkout).items() if s in skills}
+        codex = {n: n for n in self.codex_names(checkout, skills, stubs)}
 
         def first(paths):
             return next(([p] for p in paths if (p / "SKILL.md").is_file()), [])
@@ -94,14 +175,14 @@ class Kit:
         globals_ = [Path(os.path.expanduser(e.get("path", ""))) for e in self.agy_entries()]
         globals_.insert(0, h / ".gemini/config/skills")
         return [
-            ("claude, any folder", "claude", lambda n: first([h / ".claude/skills" / n])),
-            ("claude, in the org repo", "claude",
+            ("claude, any folder", "claude", linked, lambda n: first([h / ".claude/skills" / n])),
+            ("claude, in the org repo", "claude", every,
              lambda n: first([h / ".claude/skills" / n, checkout / ".claude/skills" / n])),
-            ("codex", "codex",
+            ("codex", "codex", codex,
              lambda n: [p for p in (h / ".codex/skills" / n, h / ".agents/skills" / n)
                         if (p / "SKILL.md").is_file()]),
-            ("agy, any folder", "agy", lambda n: first([g / n for g in globals_])),
-            ("agy, in the org repo", "agy",
+            ("agy, any folder", "agy", every, lambda n: first([g / n for g in globals_])),
+            ("agy, in the org repo", "agy", every,
              lambda n: first([checkout / ".agents/skills" / n, checkout / ".claude/skills" / n]
                              + [g / n for g in globals_])),
         ]
@@ -146,18 +227,22 @@ class Kit:
             return None
         return json.dumps({**data, "entries": entries}, indent=2, ensure_ascii=False) + "\n"
 
-    def link_ops(self, skills: dict) -> list:
+    def link_ops(self, skills: dict, stubs: set, checkout: Path) -> list:
         """[(dest, want or None)]; None removes a link whose skill left origin/main."""
         wanted = {}
-        for name, info in skills.items():
-            want = str(self.clone / info["rel"])
-            if self.installed("claude"):
-                wanted[str(self.home / ".claude/skills" / name)] = want
-            if self.installed("codex"):
-                wanted[str(self.home / ".agents/skills" / name)] = want
-                extra = self.home / ".codex/skills" / name
-                if os.path.lexists(extra):
-                    wanted[str(extra)] = want
+        if self.installed("claude"):
+            for name, skill in self.claude_links(checkout).items():
+                if skill in skills:
+                    wanted[str(self.home / ".claude/skills" / name)] = str(self.clone / skills[skill]["rel"])
+        if self.installed("codex"):
+            names = set(self.codex_names(checkout, skills, stubs))
+            for name, info in skills.items():
+                for folder in (".agents/skills", ".codex/skills"):
+                    dest = self.home / folder / name
+                    if folder == ".codex/skills" and not os.path.lexists(dest):
+                        continue
+                    if self.org_target(dest, checkout) or (name in names and name not in stubs):
+                        wanted[str(dest)] = str(self.clone / info["rel"])
         ops = [(d, w) for d, w in wanted.items() if not (os.path.islink(d) and os.readlink(d) == w)]
         for dest, rec in self.state()["links"].items():
             if dest not in wanted and os.path.islink(dest) and os.readlink(dest) == rec["want"]:
@@ -199,11 +284,33 @@ def same(folder: Path, files: dict) -> bool:
                 continue
             path = Path(root) / name
             rel = path.relative_to(os.path.realpath(folder)).as_posix()
-            data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
-            if files.get(rel) != hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest():
+            if files.get(rel) != blob_sha(path):
                 return False
             seen.add(rel)
     return seen == set(files)
+
+
+def blob_sha(path: Path) -> str:
+    data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def load_curator():
+    """scripts/skill-curator.py by path: the one definition of a redirect stub."""
+    path = Path(__file__).resolve().parents[1] / "skill-curator.py"
+    spec = importlib.util.spec_from_file_location("_skill_curator", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def print_local_only(lost: dict, checkout: Path, verbose: bool, file=None) -> None:
+    print(f"skill content in {checkout} that is not on origin/main: {len(lost)} skill(s)", file=file)
+    for name, files in sorted(lost.items()):
+        print(f"  {name}: {len(files)} file(s)", file=file)
+        for rel in files if verbose else []:
+            print(f"    {rel}", file=file)
 
 
 def agy_budget(root: Path) -> dict:
@@ -229,19 +336,21 @@ def cmd_check(kit: Kit, verbose: bool) -> int:
         print(f"kit clone {kit.clone}: not created yet")
         drift = True
     print(f"org checkout: {checkout}")
-    for label, app, find in kit.views(checkout):
+    stubs = kit.stubs(kit.source, skills)
+    for label, app, names, find in kit.views(checkout, skills, stubs):
         if not kit.installed(app):
             print(f"{label}: app not installed")
             continue
         missing, differ = [], []
-        for name, info in skills.items():
+        for name, skill in names.items():
+            info = skills[skill]
             folders = find(name)
             if not folders:
                 missing.append(name)
             elif not all(same(f, info["files"]) for f in folders):
                 differ.append(name)
-        seen = len(skills) - len(missing)
-        print(f"{label}: sees {seen}/{len(skills)}, same as origin/main {seen - len(differ)}, "
+        seen = len(names) - len(missing)
+        print(f"{label}: sees {seen}/{len(names)}, same as origin/main {seen - len(differ)}, "
               f"differ {len(differ)}, missing {len(missing)}")
         drift |= bool(missing or differ)
         if differ:
@@ -256,13 +365,15 @@ def cmd_plan(kit: Kit, verbose: bool) -> int:
     skills, checkout = kit.expected(kit.source), kit.checkout()
     verb = "refresh" if kit.clone.exists() else "create"
     print(f"{verb} clean sparse clone of origin/main at {kit.clone} ({', '.join(SKILL_ROOTS)})")
-    ops = kit.link_ops(skills)
+    stubs = kit.stubs(kit.source, skills)
+    ops = kit.link_ops(skills, stubs, checkout)
     for folder in (".claude/skills", ".agents/skills", ".codex/skills"):
         here = [(d, w) for d, w in ops if Path(d).parent == kit.home / folder]
         add = [d for d, w in here if w and not os.path.lexists(d)]
         swap = [d for d, w in here if w and os.path.lexists(d)]
         gone = [d for d, w in here if w is None]
-        if not here:
+        present = sorted((kit.home / folder).glob("*"))
+        if not here and not present:
             continue
         print(f"~/{folder}: add {len(add)} links, repoint {len(swap)}, remove {len(gone)}")
         for d in swap:
@@ -272,11 +383,18 @@ def cmd_plan(kit: Kit, verbose: bool) -> int:
             print(f"  add {Path(d).name}")
         for d in gone:
             print(f"  remove {Path(d).name}")
-        others = [p.name for p in (kit.home / folder).glob("*") if p.name not in skills]
-        print(f"  left alone, not an org skill on origin/main: {len(others)}")
-        for p in sorted((kit.home / folder).glob("*")):
-            if p.name not in skills and p.is_symlink() and os.readlink(p).startswith(str(checkout) + "/"):
+        done = {d for d, _ in here}
+        others = [p for p in present if str(p) not in done
+                  and not (p.is_symlink() and os.readlink(p).startswith(str(kit.clone) + "/"))]
+        print(f"  left alone: {len(others)}")
+        for p in others:
+            if p.is_symlink() and os.readlink(p).startswith(str(checkout) + "/"):
                 print(f"    {p.name} still reads the org checkout (not on origin/main yet)")
+        if folder == ".claude/skills":
+            print("  no link added here: claude-home/skills.txt decides which skills Claude links")
+    if kit.installed("codex"):
+        skipped = len(skills) - len(kit.codex_names(checkout, skills, stubs))
+        print(f"codex: {skipped} redirect stub(s) not linked")
     new = kit.agy_wanted(checkout)
     if new:
         print(f"rewrite {kit.agy_config}:")
@@ -284,14 +402,25 @@ def cmd_plan(kit: Kit, verbose: bool) -> int:
         print("  then: " + ", ".join(e.get("path", "") for e in json.loads(new)["entries"]))
     if not ops and not new:
         print("app folders: nothing to change")
+    lost = kit.local_only(checkout, kit.source)
+    if lost:
+        print_local_only(lost, checkout, verbose)
+        print("apply will refuse (exit 2) until this content is on origin/main, or with --accept-loss")
     return 0
 
 
 def cmd_apply(kit: Kit, verbose: bool) -> int:
+    checkout = kit.checkout()
+    lost = kit.local_only(checkout, kit.source)  # before anything changes
+    if lost and not kit.accept_loss:
+        print_local_only(lost, checkout, verbose, file=sys.stderr)
+        print("unify-skills: refused, nothing changed. AGY reads this checkout today and would lose that "
+              "content. Get it onto origin/main, or run apply --accept-loss.", file=sys.stderr)
+        return 2
     kit.refresh_clone()
-    skills, checkout, state = kit.expected(kit.clone), kit.checkout(), kit.state()
+    skills, state = kit.expected(kit.clone), kit.state()
     changed = 0
-    for dest, want in kit.link_ops(skills):
+    for dest, want in kit.link_ops(skills, kit.stubs(kit.clone, skills), checkout):
         record = state["links"].get(dest)
         backup = None
         if os.path.islink(dest):
@@ -365,12 +494,16 @@ def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     verbose = "-v" in args or "--verbose" in args
     args = [a for a in args if a not in ("-v", "--verbose")]
+    accept_loss = "--accept-loss" in args
+    args = [a for a in args if a != "--accept-loss"]
     commands = {"check": cmd_check, "plan": cmd_plan, "apply": cmd_apply, "undo": cmd_undo}
-    if len(args) != 1 or args[0] not in commands:
-        print("usage: unify-skills.sh check|plan|apply|undo [-v]", file=sys.stderr)
+    if len(args) != 1 or args[0] not in commands or (accept_loss and args[0] != "apply"):
+        print("usage: unify-skills.sh check|plan|apply [--accept-loss]|undo [-v]", file=sys.stderr)
         return 2
     try:
-        return commands[args[0]](Kit(), verbose)
+        kit = Kit()
+        kit.accept_loss = accept_loss
+        return commands[args[0]](kit, verbose)
     except (KitError, OSError, subprocess.TimeoutExpired) as exc:
         print(f"unify-skills: {exc}", file=sys.stderr)
         return 2

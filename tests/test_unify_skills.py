@@ -80,7 +80,7 @@ def test_check_and_plan_change_nothing_and_check_reports_drift(world: World) -> 
     before = world.snapshot()
     check = world.run("check")
     assert check.returncode == 1, check.stdout + check.stderr
-    assert "claude, any folder: sees 1/3, same as origin/main 0, differ 1, missing 2" in check.stdout
+    assert "claude, any folder: sees 1/1, same as origin/main 0, differ 1, missing 0" in check.stdout
     plan = world.run("plan")
     assert plan.returncode == 0, plan.stderr
     assert "repoint ORG_A" in plan.stdout
@@ -90,13 +90,15 @@ def test_check_and_plan_change_nothing_and_check_reports_drift(world: World) -> 
 
 
 def test_apply_points_every_app_at_the_clone_and_is_safe_twice(world: World) -> None:
-    first = world.run("apply")
+    first = world.run("apply", "--accept-loss")
     assert first.returncode == 0, first.stdout + first.stderr
     clone = world.kit / "Agents-Core"
-    for folder in (".claude/skills", ".agents/skills"):
-        for name in ("ORG_A", "ORG_B"):
-            assert os.readlink(world.home / folder / name) == str(clone / ".claude/skills" / name)
-        assert os.readlink(world.home / folder / "takeover") == str(clone / ".agents/skills/takeover")
+    for name in ("ORG_A", "ORG_B"):
+        assert os.readlink(world.home / ".agents/skills" / name) == str(clone / ".claude/skills" / name)
+    assert os.readlink(world.home / ".agents/skills/takeover") == str(clone / ".agents/skills/takeover")
+    assert os.readlink(world.home / ".claude/skills/ORG_A") == str(clone / ".claude/skills/ORG_A")
+    assert not os.path.lexists(world.home / ".claude/skills/ORG_B")
+    assert not os.path.lexists(world.home / ".claude/skills/takeover")
     assert os.readlink(world.home / ".codex/skills/takeover") == str(clone / ".agents/skills/takeover")
     assert "LOCAL_ONLY" in os.readlink(world.home / ".claude/skills/LOCAL_ONLY")
     assert str(world.checkout) in os.readlink(world.home / ".claude/skills/LOCAL_ONLY")
@@ -108,12 +110,13 @@ def test_apply_points_every_app_at_the_clone_and_is_safe_twice(world: World) -> 
     assert (world.home / ".codex/auth.json").read_text() == "keep"
 
     state = (world.kit / "state.json").read_text()
-    second = world.run("apply")
+    second = world.run("apply", "--accept-loss")
     assert "applied: 0 change(s)" in second.stdout, second.stdout + second.stderr
     assert (world.kit / "state.json").read_text() == state
 
     out = world.run("check").stdout
-    for label in ("claude, any folder", "claude, in the org repo", "codex", "agy, any folder"):
+    assert "claude, any folder: sees 1/1, same as origin/main 1" in out, out
+    for label in ("codex", "agy, any folder"):
         assert f"{label}: sees 3/3, same as origin/main 3" in out, out
     # AGY ranks the open checkout above the global list, so a stale checkout still shows
     assert "agy, in the org repo: sees 3/3, same as origin/main 2, differ 1" in out, out
@@ -121,33 +124,98 @@ def test_apply_points_every_app_at_the_clone_and_is_safe_twice(world: World) -> 
 
 def test_undo_restores_the_saved_originals(world: World) -> None:
     before = world.snapshot()
-    assert world.run("apply").returncode == 0
-    assert world.run("apply").returncode == 0
+    assert world.run("apply", "--accept-loss").returncode == 0
+    assert world.run("apply", "--accept-loss").returncode == 0
     undo = world.run("undo")
     assert undo.returncode == 0, undo.stdout + undo.stderr
     assert world.snapshot() == before
 
 
 def test_apply_follows_main_and_drops_a_removed_skill(world: World) -> None:
-    assert world.run("apply").returncode == 0
+    os.symlink(world.checkout / ".claude/skills/ORG_B", world.home / ".claude/skills/ORG_B")
+    assert world.run("apply", "--accept-loss").returncode == 0
     _skill(world.origin / ".claude/skills", "ORG_C", "added")
     shutil.rmtree(world.origin / ".claude/skills/ORG_B")
     _git(world.origin, "add", "-A")
     _git(world.origin, "commit", "-qm", "two")
-    r = world.run("apply")
+    r = world.run("apply", "--accept-loss")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert (world.home / ".claude/skills/ORG_C/SKILL.md").is_file()
+    assert (world.home / ".agents/skills/ORG_C/SKILL.md").is_file()
+    assert not os.path.lexists(world.home / ".claude/skills/ORG_C")
     assert not os.path.lexists(world.home / ".claude/skills/ORG_B")
+    assert not os.path.lexists(world.home / ".agents/skills/ORG_B")
     assert world.run("undo").returncode == 0
     assert (world.home / ".agents/skills/ORG_B/SKILL.md").read_text().endswith("hand-made real folder\n")
 
 
 def test_apply_refuses_a_hand_edited_clone_and_undo_keeps_later_changes(world: World) -> None:
-    assert world.run("apply").returncode == 0
+    assert world.run("apply", "--accept-loss").returncode == 0
     (world.home / ".claude/skills/ORG_A/SKILL.md").write_text("edited through the link\n")
-    refused = world.run("apply")
+    refused = world.run("apply", "--accept-loss")
     assert refused.returncode == 2 and "edited by hand" in refused.stderr
     world.agy.write_text('{"entries": []}')
     undo = world.run("undo")
     assert undo.returncode == 1 and "changed since apply" in undo.stdout
     assert world.agy.read_text() == '{"entries": []}'
+
+
+def test_claude_repoints_org_links_by_target_and_adds_none(world: World) -> None:
+    links = world.home / ".claude/skills"
+    os.symlink("/nowhere/Projects/Agents/.claude/skills/ORG_B", links / "alias")  # old path, dangling
+    os.symlink("/nowhere/External/takeover", links / "takeover")  # not the org repo
+    assert world.run("apply", "--accept-loss").returncode == 0
+    assert os.readlink(links / "alias") == str(world.kit / "Agents-Core/.claude/skills/ORG_B")
+    assert os.readlink(links / "takeover") == "/nowhere/External/takeover"
+    assert sorted(p.name for p in links.iterdir()) == ["LOCAL_ONLY", "ORG_A", "alias", "takeover"]
+    out = world.run("check").stdout
+    assert "claude, any folder: sees 2/2, same as origin/main 2" in out, out
+
+
+def test_codex_gets_no_new_redirect_stub_but_keeps_a_linked_one(world: World) -> None:
+    for name in ("OLD_NAME", "OLD_LINKED"):
+        folder = world.origin / ".claude/skills" / name
+        folder.mkdir()
+        (folder / "SKILL.md").write_text(
+            f"---\nname: {name}\ndisable-model-invocation: true\n"
+            "description: MOVED to ORG_A; removed after 2099-01-01.\n---\n")
+    _git(world.origin, "add", "-A")
+    _git(world.origin, "commit", "-qm", "stubs")
+    _git(world.checkout, "fetch", "-q")
+    os.symlink(world.checkout / ".claude/skills/OLD_LINKED", world.home / ".agents/skills/OLD_LINKED")
+    plan = world.run("plan")
+    assert "codex: 1 redirect stub(s) not linked" in plan.stdout, plan.stdout + plan.stderr
+    assert world.run("apply", "--accept-loss").returncode == 0
+    assert not os.path.lexists(world.home / ".agents/skills/OLD_NAME")
+    assert os.readlink(world.home / ".agents/skills/OLD_LINKED") == str(
+        world.kit / "Agents-Core/.claude/skills/OLD_LINKED")
+    out = world.run("check").stdout
+    assert "codex: sees 4/4, same as origin/main 4" in out, out
+
+
+def test_apply_refuses_while_the_checkout_holds_content_that_is_not_on_main(world: World) -> None:
+    before = world.snapshot()
+    refused = world.run("apply")
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert "ORG_A: 1 file(s)" in refused.stderr and "LOCAL_ONLY: 1 file(s)" in refused.stderr
+    assert world.snapshot() == before and not world.kit.exists()
+    plan = world.run("plan")
+    assert "ORG_A: 1 file(s)" in plan.stdout and "apply will refuse" in plan.stdout
+    assert world.run("check", "--accept-loss").returncode == 2  # only apply takes it
+
+
+def test_gate_counts_local_commits_and_ignores_ignored_files(world: World) -> None:
+    skills = world.checkout / ".claude/skills"
+    shutil.rmtree(skills / "LOCAL_ONLY")
+    _git(world.checkout, "checkout", "-q", "--", ".claude/skills/ORG_A")
+    (world.checkout / ".git/info/exclude").write_text("*.secret\n")
+    (skills / "ORG_A/x.secret").write_text("ignored\n")
+    (skills / "ORG_A/copy.md").write_bytes((skills / "ORG_B/SKILL.md").read_bytes())  # on main already
+    assert "apply will refuse" not in world.run("plan").stdout
+    (skills / "ORG_B/committed.md").write_text("only in a local commit\n")
+    _git(world.checkout, "add", ".claude/skills/ORG_B/committed.md")
+    _git(world.checkout, "commit", "-qm", "local")
+    refused = world.run("apply")
+    assert refused.returncode == 2 and "ORG_B: 1 file(s)" in refused.stderr, refused.stderr
+    _git(world.checkout, "reset", "-q", "--hard", "origin/main")
+    applied = world.run("apply")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
