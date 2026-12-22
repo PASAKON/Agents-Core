@@ -459,6 +459,25 @@ def _attempt_wake_windows(session: str, label: str, log_prefix: str) -> bool:
     return woke
 
 
+def paseo_wake(role: str, session_id: str, label: str, log_prefix: str) -> bool | None:
+    """The wake of a Project Head that runs inside Paseo: it has no pane, so the
+    marker is queued in its chat. None for every other session: wake it as before.
+    Every path that wakes a Project Head asks this first. Never raises."""
+    if role != "project_head":
+        return None
+    try:
+        from tools import paseo_ph  # noqa: PLC0415
+        woke = paseo_ph.wake(session_id, _WAKE_MARKER_TEMPLATE.format(label=_safe_label(label)))
+    except Exception:  # noqa: BLE001
+        return None
+    if woke is not None:
+        try:
+            notify.info(f"[{log_prefix}] wake {'succeeded' if woke else 'failed'} (paseo): {role}-{session_id}")
+        except Exception:
+            pass
+    return woke
+
+
 def attempt_wake(session: str | None, label: str, log_prefix: str, *,
                   send_fn=_wake_tmux_send) -> bool:
     """Best-effort attention nudge for a just-delivered letter's recipient.

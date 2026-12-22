@@ -2,8 +2,8 @@
 # In front of every provider that is not Claude: `org-other.sh <cli> [args...]`.
 # A chat that is not an org session passes through. For an org session:
 # - AGY, for a Project Head only, and only when <paseo home>/org-agy-ph-on exists
-#   (default: it does not). The org guards in scripts/paseo/agy-hooks are added;
-#   without that folder AGY does not start.
+#   (default: it does not), in mode default. The org guards in scripts/paseo/agy-hooks
+#   are added with ORG_PASEO=1; without that folder AGY does not start.
 # - everything else is refused (Codex has no org hooks yet).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -23,11 +23,20 @@ home="${ORG_PASEO_HOME:-$HOME/.local/share/mooniex-paseo/home}"
 [ -e "$home/org-agy-ph-on" ] || refuse "is switched off for Project Heads"
 guards="$ROOT/scripts/paseo/agy-hooks"
 [ -f "$guards/.agents/hooks.json" ] || refuse "cannot run: the org guards are missing ($guards)"
+prev=""
 for a in "$@"; do
-  [ "$a" != --dangerously-skip-permissions ] || refuse "was asked to skip permissions"
+  case "$a" in
+    *dangerously-skip-permissions*) refuse "was asked to skip permissions" ;;
+    --mode=default) ;;
+    --mode=*) refuse "starts a Project Head in mode default only" ;;
+  esac
+  [ "$prev" != --mode ] || [ "$a" = default ] || refuse "starts a Project Head in mode default only"
+  prev="$a"
 done
 unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
 # shellcheck source=scripts/paseo/ph-env.sh
 . "$ROOT/scripts/paseo/ph-env.sh"
 export ORG_PASEO=1
-exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$cli" "$@" --add-dir "$guards"
+# agy acp has no mode flag: the filter keeps the session in mode default.
+exec bash "$ROOT/scripts/hub/with-org-db-env.sh" python3 "$ROOT/scripts/paseo/acp-default-mode.py" \
+  "$cli" "$@" --add-dir "$guards"

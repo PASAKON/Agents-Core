@@ -105,6 +105,27 @@ def has_tmux_ancestor(pid: int, limit: int = 8) -> bool:
     return False
 
 
+# A Paseo daemon renames its processes ("Paseo Daemon", "Paseo Supervisor"), so the
+# app folder is not always on the command line.
+PASEO_RE = re.compile(r"^Paseo (Daemon|Supervisor)\b|mooniex-paseo|@getpaseo/")
+
+
+def has_paseo_ancestor(pid: int, limit: int = 8) -> bool:
+    """A chat a Paseo daemon holds: the daemon's to end, never an orphan."""
+    cur = pid
+    for _ in range(limit):
+        out = _run(["ps", "-o", "ppid=", "-p", str(cur)]).strip()
+        try:
+            cur = int(out)
+        except ValueError:
+            return False
+        if cur <= 1:
+            return False
+        if PASEO_RE.search(_run(["ps", "-ww", "-o", "command=", "-p", str(cur)]).strip()):
+            return True
+    return False
+
+
 def iterm_live_ttys() -> tuple[set[str], bool]:
     """ttys of the sessions iTerm is showing right now.
 
@@ -140,6 +161,8 @@ def classify(procs: list[dict], live_ttys: set[str]) -> list[dict]:
     for p in procs:
         if has_tmux_ancestor(p["pid"]):
             p["state"] = "tmux"
+        elif has_paseo_ancestor(p["pid"]):
+            p["state"] = "paseo"
         elif p["tty"] and p["tty"] in live_ttys:
             p["state"] = "attached"
         else:

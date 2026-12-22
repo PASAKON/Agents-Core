@@ -23,7 +23,14 @@ fi
 unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
 # Paseo asks claude to allow switching permissions off. A Project Head never may.
 ARGV=()
+model="" prev="" has_fallback=0
 for a in "$@"; do
+  case "$a" in
+    --model=*) model="${a#--model=}" ;;
+    --fallback-model | --fallback-model=*) has_fallback=1 ;;
+  esac
+  [ "$prev" != --model ] || model="$a"
+  prev="$a"
   case "$a" in
     --dangerously-skip-permissions | --allow-dangerously-skip-permissions) ;;
     --permission-mode=bypassPermissions) ARGV+=(--permission-mode=auto) ;;
@@ -31,6 +38,8 @@ for a in "$@"; do
     *) ARGV+=("$a") ;;
   esac
 done
+# The same fallback cxo-claude.sh gives; claude refuses one equal to the model.
+if [ "$has_fallback" = 0 ] && [ "$model" != claude-fable-5 ]; then ARGV+=(--fallback-model claude-fable-5); fi
 set -- ${ARGV[@]+"${ARGV[@]}"}
 # shellcheck source=scripts/paseo/ph-env.sh
 . "$ROOT/scripts/paseo/ph-env.sh"

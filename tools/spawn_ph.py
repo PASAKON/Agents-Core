@@ -692,7 +692,8 @@ def _spawn_paseo(project: str, brief: str, tier: str | None, schedule: dict) -> 
                "ORG_PH_OWNER": owner}
         try:
             (ROOT / "state" / "handoff").mkdir(parents=True, exist_ok=True)
-            agent = paseo_ph.launch(sid, env=env, model=_ph_model(),
+            model, effort = _ph_engine()
+            agent = paseo_ph.launch(sid, env=env, model=model, effort=effort,
                                     title=f"{roles.ph_display(lane)} #{sid} {plan['project']}",
                                     prompt=first_prompt(sid, lane, plan["project"], owner),
                                     locks_dir=LOCKS_DIR)
@@ -705,9 +706,11 @@ def _spawn_paseo(project: str, brief: str, tier: str | None, schedule: dict) -> 
     return {**plan, "runner": "paseo", "paseo_agent": agent}
 
 
-def _ph_model() -> str | None:
+def _ph_engine() -> tuple[str | None, str | None]:
+    """(model, effort) of the role, as cxo-claude.sh reads them."""
     from lib.config import role as get_role
-    return get_role(roles.PH_ROLE).get("model")
+    r = get_role(roles.PH_ROLE)
+    return r.get("model"), r.get("effort") or "medium"
 
 
 MESH_BRIEF = ("Your owner {owner} sends your brief by message. "

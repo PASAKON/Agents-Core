@@ -217,7 +217,7 @@ def brief_note(sid: str) -> str:
 
 
 def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
-           locks_dir: Path | None = None) -> str:
+           effort: str | None = None, locks_dir: Path | None = None) -> str:
     """Start the agent and record it in the claim file. Returns the agent id."""
     path = claim_path(sid, locks_dir)
     _write_claim(path, f"label:{sid}")
@@ -226,6 +226,8 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
             "--label", f"org.sid={sid}", "--label", f"org.role={PH}"]
     if model:
         args += ["--model", model]
+    if effort:
+        args += ["--thinking", effort]
     for key, value in env.items():
         args += ["--env", f"{key}={value}"]
     r = _run(*args, "--", prompt, timeout=60)

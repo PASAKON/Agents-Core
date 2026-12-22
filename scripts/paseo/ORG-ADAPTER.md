@@ -143,12 +143,16 @@ Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` o
   If Paseo cannot say whether an agent was created, the claim stays until it can.
 - Liveness: only an archived or unknown agent is dead. A closed (idle) agent is alive; a stopped daemon
   counts as alive. **To end a Paseo PH, archive its chat** (`paseo agent archive <id>`).
-- Wake: `send_to_cxo` queues the marker in the chat.
+- Wake: worker reports, `send_to_cxo`, mail wake and cross-host letters queue the marker in the chat.
+  `scripts/session_orphans.py` shows such a chat as `paseo` and never reaps it.
 - Role: Paseo replaces the system prompt, so a SessionStart hook points at `roles/project_head.md`,
   the brief and `state/handoff/project_head-<sid>.md`.
-- Providers: Claude. Codex is refused (no org hooks yet). AGY is refused unless `<paseo home>/org-agy-ph-on`
-  exists (default off) and `scripts/paseo/agy-hooks` (PR #1024) is present; it then gets `ORG_PASEO=1` and
-  `--add-dir`. An AGY turn gets no role pointer: it has the first prompt and the chat tail.
+- Providers: Claude. Codex is refused (no org hooks yet). AGY is refused unless all of this holds:
+  `<paseo home>/org-agy-ph-on` exists (default off) and `scripts/paseo/agy-hooks` (PR #1024) is present; it then
+  gets `ORG_PASEO=1`, `--add-dir` and mode `default` (`acp-default-mode.py` refuses a change of mode).
+  Its PreToolUse hooks under `agy acp` were tested live (allow, deny, subagent, swarm). AGY stays off until the
+  `.env` guard is merged. An AGY turn gets no role pointer: it has the first prompt and the chat tail.
+- Model and effort: the role's, passed to `paseo run`; the wrapper adds the fallback model.
 - Permissions: the wrapper removes Paseo's `--allow-dangerously-skip-permissions`, so bypass mode cannot be
   chosen in a Project Head chat.
 - tmux: a Project Head under Paseo cannot start a tmux server (`scripts/paseo/bin/tmux`); it can use a
@@ -160,4 +164,4 @@ Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` o
 Not covered yet: C-levels; spawn over the mesh or by card; Windows; `--resume` of a Paseo PH (reopen its chat
 instead); SafeRestart (`tools/restart_run.py`) does not see it; no tmux-style session name, tab or Remote
 Control row, and `live-sessions.sh` may show it under another name; per-session memory scope; the session cap
-and `session_gc` count launcher locks only; ORG_PH_AGY_BRAIN shell mode.
+and `session_gc` count launcher locks only; `escalation_watch._ph_locks` sees launcher locks only; ORG_PH_AGY_BRAIN shell mode.

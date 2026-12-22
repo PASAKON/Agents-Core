@@ -129,7 +129,7 @@ def gates(monkeypatch, fake, locks, tmp_path):
     monkeypatch.setattr(spawn_ph, "ROOT", tmp_path)
     monkeypatch.setattr(spawn_ph, "_plan", lambda p, b, card=None: spawn_ph._make_plan(p, "cto", "99999999"))
     monkeypatch.setattr(spawn_ph, "_register_project", lambda plan: "normal")
-    monkeypatch.setattr(spawn_ph, "_ph_model", lambda: "m")
+    monkeypatch.setattr(spawn_ph, "_ph_engine", lambda: ("m", "medium"))
     monkeypatch.setattr(send_to_cxo, "record_spawn",
                         lambda ident, role, sid: (locks / f"{role}-{sid}.spawned_by").write_text("x"))
     return fake
@@ -142,6 +142,8 @@ def spawn():
 def test_spawn_stores_the_agent_with_the_claim(gates, locks, tmp_path):
     gates.answers["run"] = (0, json.dumps({"agentId": AID}), "")
     out = spawn()
+    run = gates.calls[0]
+    assert run[run.index("--model") + 1] == "m" and run[run.index("--thinking") + 1] == "medium"
     sid = out["session_id"]
     assert out["paseo_agent"] == AID and out["runner"] == "paseo" and "command" not in out
     assert (locks / f"{PH}-{sid}.paseo").read_text() == AID
@@ -312,7 +314,9 @@ def test_agy_switched_on_needs_the_guards_and_adds_them(tmp_path):
     (guards / ".agents" / "hooks.json").write_text("{}")
     r = run("acp")
     assert r.returncode == 0, r.stderr
-    assert f"args=acp --add-dir {guards}" in r.stdout and "guard=1 probe=1" in r.stdout
+    assert f"args=acp --add-dir {guards}" in r.stdout
+    assert run("acp", "--mode", "plan").returncode == 2
+    assert run("acp", "--mode=accept-edits").returncode == 2 and "guard=1 probe=1" in r.stdout
     assert f"tmux={root / 'scripts' / 'paseo' / 'bin' / 'tmux'}" in r.stdout
     assert run("acp", "--dangerously-skip-permissions").returncode == 2
 
@@ -341,3 +345,114 @@ def test_the_switch_gates_the_spawn(tmp_path, monkeypatch):
     assert "switched off" in paseo_ph.preflight()
     (tmp_path / "org-on").write_text("")
     assert "switched off" not in paseo_ph.preflight()
+
+
+# --- every wake path reaches a Paseo Project Head ----------------------------
+
+@pytest.fixture
+def paseo_chat(fake, locks, monkeypatch, tmp_path):
+    """A live Paseo PH and no tmux session anywhere. Returns the queued sends."""
+    from tools import tmux_session
+    claim(locks)
+    fake.answers["inspect"] = (0, "{}", "")
+    monkeypatch.setattr(tmux_session, "has_session", lambda s: False)
+    return lambda: [c for c in fake.calls if c[:2] == ("agent", "send")]
+
+
+def test_worker_report_wakes_a_paseo_project_head(paseo_chat, monkeypatch):
+    from tools import mail_wake, send_to_cto
+    order = []
+    monkeypatch.setattr(mail_wake, "handle_ph", lambda sid: order.append("handle_ph"))
+    send_to_cto._attempt_wake(PH, SID, "Dev task-1")
+    assert order == ["handle_ph"] and len(paseo_chat()) == 1
+
+
+def test_handle_ph_still_comes_before_paseo(paseo_chat, monkeypatch):
+    from tools import mail_wake, send_to_cto
+    monkeypatch.setattr(mail_wake, "handle_ph", lambda sid: {"woke": True})
+    send_to_cto._attempt_wake(PH, SID, "Dev")
+    assert paseo_chat() == []
+
+
+def test_escalation_watch_wakes_it(paseo_chat, monkeypatch):
+    from tools import escalation_watch, mail_wake
+    monkeypatch.setattr(mail_wake, "handle_ph", lambda sid: None)
+    escalation_watch._wake(PH, SID)
+    assert len(paseo_chat()) == 1
+
+
+def test_a_c_level_wake_does_not_ask_paseo(fake, locks):
+    from tools import agent_transport
+    claim(locks)
+    assert agent_transport.paseo_wake("cto", SID, "x", "t") is None and fake.calls == []
+
+
+def test_mail_wake_reaches_it(paseo_chat, monkeypatch, tmp_path):
+    from lib import mailbox
+    from tools import mail_wake
+    monkeypatch.setattr(mailbox, "INBOX_ROOT", tmp_path / "inbox")
+    monkeypatch.setattr(mail_wake, "handle_ph", lambda sid, **k: None)
+    monkeypatch.setattr(mail_wake, "handle_agy", lambda box: None)
+    monkeypatch.setattr(mail_wake, "_claude_spent", lambda: False)
+    monkeypatch.setattr(mail_wake, "_park_agy_marker", lambda box: None)
+    mailbox.send(PH, SID, "hello", "cto", "99999999")
+    assert mail_wake._wake(f"{PH}-{SID}", "CTO")["woke"] is True
+    assert len(paseo_chat()) == 1
+
+
+def test_node_dispatch_delivers_to_it(paseo_chat, monkeypatch, tmp_path):
+    from lib import mailbox
+    from tools import node_dispatch
+    monkeypatch.setattr(mailbox, "INBOX_ROOT", tmp_path / "inbox")
+    monkeypatch.setattr(mailbox, "envelope_on", lambda: False)
+    monkeypatch.setattr(node_dispatch, "_is_windows", lambda: False)
+    out = node_dispatch._write_clevel_letter(
+        {"to_session": SID, "body": "hello", "from_role": "cto", "from_session": "99999999"}, PH)
+    assert out["woke"] is True and len(paseo_chat()) == 1
+
+
+def test_node_dispatch_refuses_a_dead_one(fake, locks, monkeypatch):
+    from tools import node_dispatch, tmux_session
+    claim(locks)
+    fake.answers["inspect"] = err("AGENT_NOT_FOUND")
+    monkeypatch.setattr(tmux_session, "has_session", lambda s: False)
+    monkeypatch.setattr(node_dispatch, "_is_windows", lambda: False)
+    assert not node_dispatch._clevel_session_live(PH, SID)
+
+
+@pytest.mark.parametrize("parent,state", [
+    ("Paseo Daemon ", "paseo"),
+    ("/x/.local/share/mooniex-paseo/app/node x.mjs", "paseo"),
+    ("node /y/node_modules/@getpaseo/cli/bin/paseo daemon run", "paseo"),
+    ("/sbin/launchd", "ORPHAN")])
+def test_orphan_reaper_leaves_paseo_chats(monkeypatch, parent, state):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("session_orphans", ROOT / "scripts" / "session_orphans.py")
+    so = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(so)
+
+    def ps(cmd, timeout=15):
+        pid = cmd[-1]
+        if "ppid=,comm=" in cmd:
+            return "500 claude" if pid == "900" else "1 x"
+        if "ppid=" in cmd:
+            return "500" if pid == "900" else "1"
+        return parent
+
+    monkeypatch.setattr(so, "_run", ps)
+    assert so.classify([{"pid": 900, "tty": ""}], set())[0]["state"] == state
+
+
+def test_acp_filter_keeps_mode_default(tmp_path):
+    """The server is `cat`: what comes back is what reached it, plus the refusals."""
+    msgs = [{"id": 1, "method": "session/set_mode", "params": {"modeId": "default"}},
+            {"id": 2, "method": "session/set_mode", "params": {"modeId": "accept-edits"}},
+            {"id": 3, "method": "session/set_config_option", "params": {"configId": "mode", "value": "plan"}},
+            {"id": 4, "method": "session/set_config_option", "params": {"configId": "model", "value": "g"}},
+            {"id": 5, "method": "session/prompt", "params": {}}]
+    r = subprocess.run(["python3", str(ROOT / "scripts" / "paseo" / "acp-default-mode.py"), "cat"],
+                       input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True,
+                       text=True, timeout=30)
+    got = [json.loads(line) for line in r.stdout.splitlines()]
+    assert sorted(m["id"] for m in got if "method" in m) == [1, 4, 5]
+    assert sorted(m["id"] for m in got if "error" in m) == [2, 3]
