@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""LINE care counts for the COO: numbers only, no names, no ids, no chat text (CEO order 2026-12-23).
+"""Two read-only LINE reports for the COO (CEO order 2026-12-23). Run by deploy/systemd/care-counts.timer.
 
-The care databases are root-only because they hold customer chats. This job reads them read-only and writes
-one JSON file that the group `sompong` may read. Run by deploy/systemd/care-counts.timer.
+The care databases are root-only because they hold customer chats. This job reads them and writes two JSON files
+that the group `sompong` may read:
+- line-counts.json: numbers only, no names, no ids, no chat text;
+- open-handoffs.json: the cases waiting for a person, with the customer's display name and the handoff reason.
 """
 from __future__ import annotations
 
@@ -23,6 +25,8 @@ TH = timezone(timedelta(hours=7))
 STATE = Path("/opt/MoonieXHQ/Work/MoonieXCare/state")
 OUT = Path("/opt/MoonieXHQ/Work/MoonieXCare/coo-report/line-counts.json")
 ACCOUNTS = {"mooniex": "care_runtime.db", "black_liquidity": "care_bl_runtime.db"}
+HANDOFFS = "open-handoffs.json"
+_LINE_ID_RE = re.compile(r"\bU[0-9a-f]{8,32}\b")
 _CODE_RE = re.compile(r"[a-z][a-z0-9_]{2,59}")
 
 
@@ -95,6 +99,17 @@ def account_counts(db: Path, *, now: datetime, days: int) -> dict[str, Any]:
     }
 
 
+def open_handoffs(db: Path, channel: str) -> list[dict[str, Any]]:
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)) as conn:
+        names = dict(conn.execute("SELECT customer_id, display_name FROM care_queue "
+                                  "WHERE display_name <> '' ORDER BY received_at"))
+        rows = conn.execute("SELECT round_id, customer_id, reason FROM care_escalations "
+                            "WHERE state='pending' ORDER BY round_id").fetchall()
+    return [{"case_id": f"{channel}/{round_id}", "channel": channel, "opened": str(round_id)[:16],
+             "customer": names.get(who, "unknown"),
+             "reason": _LINE_ID_RE.sub("[line-id]", str(reason or ""))[:1000]} for round_id, who, reason in rows]
+
+
 def build(state: Path, *, now: datetime, days: int) -> dict[str, Any]:
     out: dict[str, Any] = {"generated": now.astimezone(TH).isoformat(timespec="seconds"), "days_covered": days,
                            "note": "replies_sent = what the sender recorded, not re-checked in LINE", "accounts": {}}
@@ -128,6 +143,13 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     data = build(a.state_dir, now=datetime.now(timezone.utc), days=max(1, a.days))
     write_private(a.out, json.dumps(data, ensure_ascii=False, indent=1) + "\n", a.group)
+    cases: list[dict[str, Any]] = []
+    for slug, name in ACCOUNTS.items():
+        if "error" not in data["accounts"][slug]:
+            cases += open_handoffs(a.state_dir / name, slug)
+    write_private(a.out.with_name(HANDOFFS),
+                  json.dumps({"generated": data["generated"], "cases": cases}, ensure_ascii=False, indent=1) + "\n",
+                  a.group)
     failed = [k for k, v in data["accounts"].items() if "error" in v]
     print(f"wrote {a.out}" + (f"; unreadable: {', '.join(failed)}" if failed else ""))
     return 1 if failed else 0

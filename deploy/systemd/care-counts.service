@@ -1,5 +1,5 @@
 [Unit]
-Description=LINE care counts for the COO: numbers only (CEO order 2026-12-23)
+Description=LINE counts and open handoffs for the COO, read-only (CEO order 2026-12-23)
 
 [Service]
 Type=oneshot

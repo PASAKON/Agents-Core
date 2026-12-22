@@ -11,7 +11,7 @@ NOW = datetime(2026, 12, 23, 3, 0, tzinfo=timezone.utc)
 def make_db(path, *, followups=True):
     c = sqlite3.connect(path)
     c.execute("CREATE TABLE care_outbox (state, created_at, sent_at, recipient_id, last_error)")
-    c.execute("CREATE TABLE care_queue (received_at, customer_id, text)")
+    c.execute("CREATE TABLE care_queue (received_at, customer_id, text, display_name)")
     c.execute("CREATE TABLE care_escalations (round_id, customer_id, reason, state)")
     day = NOW.isoformat()
     c.executemany("INSERT INTO care_outbox VALUES (?,?,?,?,?)", [
@@ -20,9 +20,9 @@ def make_db(path, *, followups=True):
         ("failed", day, None, "SECRET-ID", "held_for_coo:SECRET-TEXT"),
         ("failed", day, None, "SECRET-ID", "SECRET TEXT without a code"),
         ("sent", "2026-11-01T00:00:00+00:00", "2026-11-01T00:00:00+00:00", "OLD", None)])
-    c.execute("INSERT INTO care_queue VALUES (?,?,?)", (day, "SECRET-ID", "SECRET-TEXT"))
+    c.execute("INSERT INTO care_queue VALUES (?,?,?,?)", (day, "SECRET-ID", "SECRET-TEXT", "Made Up"))
     c.executemany("INSERT INTO care_escalations VALUES (?,?,?,?)", [
-        ((NOW - timedelta(hours=50)).isoformat(), "SECRET-ID", "SECRET-TEXT", "pending"),
+        ((NOW - timedelta(hours=50)).isoformat(), "SECRET-ID", "asks about U0123456789abcdef", "pending"),
         (day, "SECRET-ID", "SECRET-TEXT", "resolved")])
     if followups:
         c.execute("CREATE TABLE care_followups (followup_count, last_followup_at)")
@@ -50,3 +50,8 @@ def test_the_file_is_group_readable_only_and_a_missing_db_is_reported(tmp_path):
     assert m.main(["--state-dir", str(tmp_path), "--out", str(out), "--group", ""]) == 1
     assert out.stat().st_mode & 0o777 == 0o640 and out.parent.stat().st_mode & 0o007 == 0
     assert json.loads(out.read_text())["accounts"]["black_liquidity"] == {"error": "OperationalError"}
+    cases = json.loads(out.with_name(m.HANDOFFS).read_text())["cases"]
+    assert out.with_name(m.HANDOFFS).stat().st_mode & 0o777 == 0o640
+    assert [(c["channel"], c["customer"], c["reason"]) for c in cases] == [
+        ("mooniex", "Made Up", "asks about [line-id]")]
+    assert "SECRET" not in json.dumps(cases)
