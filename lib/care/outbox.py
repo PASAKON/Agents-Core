@@ -208,6 +208,10 @@ class Outbox:
             (key, value, self._ts()))
         self.conn.commit()
 
+    def clear_flag(self, key: str) -> None:
+        self.conn.execute("DELETE FROM care_state WHERE key=?", (key,))
+        self.conn.commit()
+
     def set_flag_once(self, key: str, value: str) -> bool:
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO care_state (key,value,updated_at) VALUES (?,?,?)",

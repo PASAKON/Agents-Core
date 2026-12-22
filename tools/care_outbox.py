@@ -21,21 +21,27 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
-from typing import Any
+import traceback
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.care.browser_sender import (  # noqa: E402
-     KILL_ALERT_FLAG,
+    KILL_ALERT_FLAG,
     KILL_REASON_FLAG,
+    KILL_TRIGGERS,
+    LOGOUT_ALERT_FLAG,
+    RELAY_URL,
     SENDER_ENABLED_FLAG,
     BrowserSender,
     BrowserSenderConfig,
     WinboxPlaywrightDriver,
+    inspect_oa_dom,
     load_care_config,
     manual_reenable_sender,
+    verify_channel,
 )
 from lib.care.channels import get_channel_profile  # noqa: E402
 from lib.care.outbox import DEFAULT_BASIC_ID, Outbox, make_idempotency_key  # noqa: E402
@@ -250,6 +256,118 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
         conn.close()
 
 
+# Stops the sender sets itself because of the LINE page. Any other reason was set by a person.
+AUTO_UNLOCK_REASONS = ("logout", "captcha")
+_UNLOCK_PROBE_FLAG = "care_unlock_probe_at"
+_UNLOCK_PROBE_EVERY_S = 240
+_WAIT_ALERT_AFTER_S = 15 * 60
+_STALE_SENDING_AFTER_S = 15 * 60
+
+
+def _age_s(stamp: str | None, now: datetime) -> float:
+    try:
+        then = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    return (now - (then if then.tzinfo else then.replace(tzinfo=timezone.utc))).total_seconds()
+
+
+def _stop_was_automatic(outbox: Any) -> bool:
+    if outbox.get_flag(SENDER_ENABLED_FLAG) != "false":
+        return False
+    if outbox.get_flag(KILL_REASON_FLAG) not in AUTO_UNLOCK_REASONS:
+        return False
+    stamps = dict(
+        outbox.conn.execute(
+            "SELECT key, updated_at FROM care_state WHERE key IN (?, ?)", (SENDER_ENABLED_FLAG, KILL_REASON_FLAG)
+        ).fetchall()
+    )
+    # The automatic stop writes both together. A switch written later was turned off by someone.
+    return _age_s(stamps[KILL_REASON_FLAG], datetime.now(timezone.utc)) - _age_s(
+        stamps[SENDER_ENABLED_FLAG], datetime.now(timezone.utc)
+    ) < 60
+
+
+def probe_oa_tab(account_slug: str, *, local_cdp_port: int = 19285, winbox_cdp_port: int = 9285) -> bool:
+    """True only when the tab is in chat.line.biz, signed in, on this channel. Types nothing."""
+    profile = get_channel_profile(account_slug)
+    cfg = BrowserSenderConfig(
+        channel_basic_id=profile.channel_basic_id,
+        channel_display_name=profile.channel_display_name,
+        channel_name=profile.channel_account_name,
+    )
+    with WinboxPlaywrightDriver(
+        local_cdp_port=local_cdp_port,
+        winbox_cdp_port=winbox_cdp_port,
+        bot_id=profile.bot_id,
+        channel_basic_id=profile.channel_basic_id,
+        channel_display_name=profile.channel_display_name,
+        channel_account_name=profile.channel_account_name,
+    ) as driver:
+        snap = driver.get_page()
+    insp = inspect_oa_dom(snap.html, snap.url)
+    return (
+        snap.url.startswith(f"https://chat.line.biz/{profile.bot_id}")
+        and insp.page_state not in KILL_TRIGGERS
+        and verify_channel(insp, cfg, profile.channel_basic_id)[0]
+    )
+
+
+def sender_housekeeping(
+    outbox: Any,
+    *,
+    account_slug: str,
+    notify_fn: Callable[[str], Any],
+    probe_fn: Callable[[str], bool] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Run before driving the tab. Never sends to a customer and never re-queues a row.
+
+    1. A row left in `sending` may already have arrived: fail it for a person to check.
+    2. Re-enable a sender that stopped itself, once the tab is confirmed back.
+    3. Tell the COO once about each row that has waited over 15 minutes.
+    """
+    now = now or datetime.now(timezone.utc)
+    result: dict[str, Any] = {"stale_sending": [], "unlocked": False, "waiting_alerted": []}
+
+    for rid in outbox.stuck_sending():
+        row = outbox.get(rid)
+        if _age_s(row.get("sending_started_at") or row.get("updated_at"), now) > _STALE_SENDING_AFTER_S:
+            outbox.mark_failed(rid, "stale_sending_needs_person")
+            result["stale_sending"].append(rid)
+    if result["stale_sending"]:
+        notify_fn(
+            f"[{account_slug}] outbox row(s) {result['stale_sending']} stopped mid-send. The message may have "
+            "arrived, so it will not be resent. Please check the chat."
+        )
+
+    if _stop_was_automatic(outbox) and _age_s(outbox.get_flag(_UNLOCK_PROBE_FLAG) or "1970-01-01", now) >= _UNLOCK_PROBE_EVERY_S:
+        outbox.set_flag(_UNLOCK_PROBE_FLAG, now.isoformat())
+        try:
+            back = bool((probe_fn or probe_oa_tab)(account_slug))
+        except Exception as exc:  # noqa: BLE001 -- not confirmed means stay locked
+            print(f"care unlock probe failed: {type(exc).__name__}", file=sys.stderr)
+            back = False
+        if back and _stop_was_automatic(outbox):  # a person may have stopped it while we looked
+            reason = outbox.get_flag(KILL_REASON_FLAG)
+            outbox.set_flag(SENDER_ENABLED_FLAG, "true")
+            outbox.set_flag(KILL_REASON_FLAG, f"auto_reenabled:{reason}")
+            outbox.clear_flag(KILL_ALERT_FLAG)
+            outbox.clear_flag(LOGOUT_ALERT_FLAG)
+            result["unlocked"] = True
+
+    for rid in outbox.pending():
+        if _age_s(outbox.get(rid).get("created_at"), now) > _WAIT_ALERT_AFTER_S:
+            if outbox.set_flag_once(f"care_wait_alerted:{rid}", now.isoformat()):
+                result["waiting_alerted"].append(rid)
+    if result["waiting_alerted"]:
+        notify_fn(
+            f"[{account_slug}] outbox row(s) {result['waiting_alerted']} waiting over 15 minutes to be sent. "
+            f"If LINE is logged out: {RELAY_URL}"
+        )
+    return result
+
+
 def drain_outbox_winbox(
     *,
     db_path: Path = DEFAULT_DB_PATH,
@@ -265,6 +383,10 @@ def drain_outbox_winbox(
     profile = get_channel_profile(account_slug)
     conn, outbox, _ = open_runtime(db_path, account_slug=profile.account_slug)
     try:
+        if live:
+            sender_housekeeping(
+                outbox, account_slug=profile.account_slug, notify_fn=lambda m: notify_coo_alert(m, coo_box=coo_box)
+            )
         pending_ids = outbox.pending()
         enabled_flag = outbox.get_flag(SENDER_ENABLED_FLAG)
         if not pending_ids:
@@ -304,7 +426,20 @@ def drain_outbox_winbox(
                 winbox_only=True,
             )
             for rid in pending_ids:
-                out = bs.process(rid)
+                try:
+                    out = bs.process(rid)
+                except Exception as exc:  # noqa: BLE001 -- one bad chat must not stop the queue
+                    print(
+                        f"care drain row {rid} failed: {type(exc).__name__}\n"
+                        + "".join(traceback.format_tb(exc.__traceback__)),
+                        file=sys.stderr,
+                    )
+                    state = outbox.get(rid)["state"]
+                    if state == "sending":  # it may have arrived: never back into the queue
+                        outbox.mark_failed(rid, "drain_exception_unconfirmed")
+                    elif live and state in ("queued", "deferred"):
+                        outbox.mark_deferred(rid, f"drain_exception:{type(exc).__name__}")
+                    out = f"error:{type(exc).__name__}"
                 outcomes[rid] = out
                 if out.startswith("kill_switch_"):
                     break
