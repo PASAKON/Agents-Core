@@ -29,6 +29,7 @@ import difflib
 import fcntl
 import functools
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,7 @@ from lib.care.pipeline import CareGate, TH  # noqa: E402
 from tools import care_inbox, care_outbox  # noqa: E402
 from tools.bl_line_oa.engine import (  # noqa: E402
     BACKPAY_OR_MISSING_REBATE_RE,
+    count_questions,
     plan_bl_line_oa_turn,
     validate_bl_line_oa_bubbles,
 )
@@ -566,6 +568,34 @@ def _recent_customer_outbound_state(
     return False, "", last_out_texts
 
 
+# Brand-gate findings about shape only. Rebate, amount, brand and broker findings are not in this list.
+_STYLE_ONLY_RE = re.compile(r"(?:too_many_questions|too_many_bubbles):\d+|bubble_\d+_exceeds_\d+_chars:\d+|contains_emoji")
+STYLE_FALLBACK_HOLDING_LINE = "เดี๋ยวแอดมินตรวจสอบให้นะครับ"
+
+
+def _is_style_only_rejection(err: str | None) -> bool:
+    prefix, _, codes = str(err or "").partition("bl_brand_gate:")
+    return not prefix and bool(codes) and all(_STYLE_ONLY_RE.fullmatch(c) for c in codes.split(","))
+
+
+def _trim_to_one_question(bubbles: Sequence[str]) -> list[str]:
+    """Drop every sentence that asks again after the first question. Only ever removes text."""
+    asked = False
+    out: list[str] = []
+    for bubble in bubbles:
+        pieces = re.split(r"(\n+|(?<=[?？])\s*|(?<=ครับ)\s+|(?<=ค่ะ)\s+|(?<=คะ)\s+)", str(bubble or ""))
+        kept = ""
+        for part, sep in zip(pieces[::2], pieces[1::2] + [""]):
+            n = count_questions(part)
+            if not part.strip() or (n and asked):
+                continue
+            asked = asked or bool(n)
+            kept += part + sep
+        if kept.strip():
+            out.append(kept.strip())
+    return out
+
+
 def _is_near_duplicate_outbound(
     candidate_bubbles: Sequence[str],
     last_outbound_texts: Sequence[str],
@@ -718,6 +748,16 @@ def _is_fresh_oa_timestamp(stamp: str, now_th: datetime) -> bool:
     return False
 
 
+def _read_chat(read_fn: Callable[..., dict[str, Any]], name: str, chat_id: str, **kwargs: Any) -> dict[str, Any]:
+    """Read one chat; pass the id to readers that take one, and turn a crash into an error result."""
+    try:
+        if chat_id and "chat_id" in inspect.signature(read_fn).parameters:
+            kwargs["chat_id"] = chat_id
+        return read_fn(name, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": type(exc).__name__}
+
+
 def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[..., dict[str, Any]], read_fn: Callable[..., dict[str, Any]]) -> list[dict[str, Any]]:
     """Adapt OA snapshots to the queue path; skip threads already answered by admin (`last_direction == 'out'`)."""
     result = fetch_fn(limit=100)
@@ -729,6 +769,8 @@ def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[...,
         raise RuntimeError(f"oa_fallback_list_failed:{err_code}")
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
+    read_count = 0
+    read_errors: list[str] = []
     for thread in result.get("threads") or []:
         name = str(thread.get("name") or thread.get("display_name") or "").strip()
         stamp = str(thread.get("time") or "").strip()
@@ -743,9 +785,12 @@ def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[...,
         today = today or (bool(stamp) and stamp.startswith(now_th.date().isoformat()))
         if not (int(thread.get("unread") or 0) > 0 or today):
             continue
-        chat = read_fn(name)
+        chat = _read_chat(read_fn, name, str(thread.get("sender_id") or ""))
         if not chat.get("ok"):
-            raise RuntimeError(f"oa_fallback_read_failed:{chat.get('error')}")
+            read_errors.append(str(chat.get("error")))
+            sys.stderr.write(f"[care] one OA chat could not be read, skipped: {chat.get('error')}\n")
+            continue
+        read_count += 1
 
         oa_messages = chat.get("messages") if isinstance(chat.get("messages"), list) else None
         last_dir = str(chat.get("last_direction") or "").strip().lower()
@@ -813,6 +858,8 @@ def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[...,
                 "last_message_id": mid,
             }
         )
+    if read_errors and not read_count:  # nothing readable at all: the tab itself is the problem
+        raise RuntimeError(f"oa_fallback_read_failed:{read_errors[0]}")
     return rows
 
 
@@ -1527,7 +1574,7 @@ def run_hourly_batch(
             else (eff_db_path.parent / "round-media")
         )
 
-        def _capture_escalation_shot(dname: str) -> str:
+        def _capture_escalation_shot(dname: str, cid: str = "") -> str:
             shot_file = (
                 eff_db_path.parent
                 / "escalations"
@@ -1544,6 +1591,7 @@ def run_hourly_batch(
                     out_path=shot_file,
                     account_slug=profile.account_slug,
                     shared_session=shared_session,
+                    chat_id=cid,
                 )
             return ""
 
@@ -1637,14 +1685,14 @@ def run_hourly_batch(
                 model_used = "deterministic:mooniex_rebate_hold"
                 clear_care_standby(conn, customer_id=cid)
                 if not silence_hold:
-                    shot_path = _capture_escalation_shot(dname)
+                    shot_path = _capture_escalation_shot(dname, cid)
                     _notify_escalation(cid, dname, rebate_hold_reason, shot_path)
             elif silence_hold:
                 silent_reason = f"followup_while_holding({silence_why}) | customer_msg: {latest_customer_text[:280]}".strip()
                 applied = gate.call("escalate", reason=silent_reason, bubbles=[])
                 model_used = f"deterministic:holding_silence:{silence_why}"
                 clear_care_standby(conn, customer_id=cid)
-                shot_path = _capture_escalation_shot(dname)
+                shot_path = _capture_escalation_shot(dname, cid)
                 _notify_escalation(cid, dname, silent_reason, shot_path)
             else:
                 for _attempt in range(2):
@@ -1671,6 +1719,10 @@ def run_hourly_batch(
                             cand_bubbles = list(dec.get("bubbles") or [])
                             if profile.account_slug == "black_liquidity":
                                 bl_errs = validate_bl_line_oa_bubbles(cand_bubbles)
+                                if bl_errs and all(e.startswith("too_many_questions:") for e in bl_errs):
+                                    trimmed = _trim_to_one_question(cand_bubbles)
+                                    if not validate_bl_line_oa_bubbles(trimmed):  # the full gate, again
+                                        cand_bubbles, bl_errs = trimmed, []
                                 if bl_errs:
                                     raise ValueError("bl_brand_gate:" + ",".join(bl_errs))
                             elif (
@@ -1684,14 +1736,14 @@ def run_hourly_batch(
                                 applied = gate.call("escalate", reason=rebate_draft_reason, bubbles=[])
                                 applied = {**applied, "status": "held_mooniex_rebate_case"}
                                 clear_care_standby(conn, customer_id=cid)
-                                shot_path = _capture_escalation_shot(dname)
+                                shot_path = _capture_escalation_shot(dname, cid)
                                 _notify_escalation(cid, dname, rebate_draft_reason, shot_path)
                                 break
                             is_dup, dup_why = _is_near_duplicate_outbound(cand_bubbles, last_out_texts)
                             if is_dup:
                                 dup_reason = f"suppressed_duplicate_outbound({dup_why}) | customer_msg: {latest_customer_text[:280]}"
                                 applied = gate.call("escalate", reason=dup_reason, bubbles=[])
-                                shot_path = _capture_escalation_shot(dname)
+                                shot_path = _capture_escalation_shot(dname, cid)
                                 _notify_escalation(cid, dname, dup_reason, shot_path)
                             else:
                                 applied = gate.call("reply", bubbles=cand_bubbles)
@@ -1714,7 +1766,7 @@ def run_hourly_batch(
                                 applied = gate.call("escalate", reason=reason_txt, bubbles=esc_bubbles)
                             else:
                                 applied = gate.call("escalate", reason=reason_txt)
-                            shot_path = _capture_escalation_shot(dname)
+                            shot_path = _capture_escalation_shot(dname, cid)
                             _notify_escalation(cid, dname, reason_txt, shot_path)
                         break
                     except Exception as exc:  # noqa: BLE001
@@ -1724,8 +1776,11 @@ def run_hourly_batch(
                 fallback_reason = f"CareGate rejected model output twice ({err_fb}); auto-escalated safely."
                 if latest_customer_text:
                     fallback_reason = f"{fallback_reason} | customer_msg: {latest_customer_text[:240]}"
-                applied = gate.call("escalate", reason=fallback_reason, bubbles=[])
-                shot_path = _capture_escalation_shot(dname)
+                # A shape-only rejection must not leave the customer with nothing: that also silenced
+                # their next message, because an open escalation counts as already acknowledged.
+                safe_line = [STYLE_FALLBACK_HOLDING_LINE] if _is_style_only_rejection(err_fb) else []
+                applied = gate.call("escalate", reason=fallback_reason, bubbles=safe_line)
+                shot_path = _capture_escalation_shot(dname, cid)
                 _notify_escalation(cid, dname, fallback_reason, shot_path)
 
             out_id = applied.get("outbox_id")
@@ -1737,7 +1792,7 @@ def run_hourly_batch(
                     outbox.mark_dropped(out_id, f"held_for_coo:{hold}")
                     conn.commit()
                     if applied.get("status") != "escalate":
-                        shot_path = _capture_escalation_shot(dname)
+                        shot_path = _capture_escalation_shot(dname, cid)
                         _notify_escalation(
                             cid,
                             dname,
@@ -1940,13 +1995,22 @@ def run_line_oa_followup_batch(
     conn, outbox, _ = care_outbox.open_runtime(eff_db_path, account_slug=profile.account_slug)
     try:
         _ensure_auxiliary_tables(conn)
-        for item in due_rows[: max(1, int(max_per_run))]:
+        handled = 0
+        # An unreadable chat does not use up a slot, so it cannot starve the customers behind it.
+        for item in due_rows[: max(1, int(max_per_run)) * 3]:
+            if handled >= max(1, int(max_per_run)):
+                break
             cid = item["customer_id"]
             dname = item["display_name"]
             fu_cnt = item["followup_count"]
             if eff_read_oa is not None:
-                oa_chat = eff_read_oa(dname, download_media=False)
-                if oa_chat.get("ok") and oa_chat.get("last_direction") == "in":
+                oa_chat = _read_chat(eff_read_oa, dname, cid, download_media=False)
+                if not oa_chat.get("ok"):
+                    checked.append({**item, "action": "read_failed", "error": str(oa_chat.get("error"))})
+                    continue
+            handled += 1
+            if eff_read_oa is not None:
+                if oa_chat.get("last_direction") == "in":
                     reset_care_followup(conn, customer_id=cid, now_utc=now_utc)
                     checked.append({**item, "action": "suppressed_peer_replied", "followup_count_after": 0})
                     continue
