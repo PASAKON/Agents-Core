@@ -866,41 +866,60 @@ _LINE_ID_RE = re.compile(r"U[0-9a-f]{32}")
 def open_chat(pg, *, bot_id: str, chat_id: str, name: str, timeout_ms: int = 8000) -> str:
     """Open one customer's room and say how: "id", "name", "ambiguous" or "blocked".
 
-    The direct URL comes first: it reaches a chat below the visible list and cannot pick a
-    namesake. The display name is used only when there is no usable id, or the id opens no
-    room, and then only if exactly one chat in the list carries it. Raises when nothing is found.
+    The display name comes first, and only if exactly one chat in the list carries it. LINE has two ids for
+    one person: the webhook's user id (what care_queue and the outbox store) and the id in a chat.line.biz
+    URL. They differ (both accounts, 23 Dec), so a room whose URL id is not `chat_id` proves nothing. The URL
+    is still tried when the name gives no single room: a `chat_id` read from the OA list does open there.
     """
-    if _LINE_ID_RE.fullmatch(chat_id or ""):
-        if chat_id not in str(pg.url or ""):
-            pg.goto(f"https://chat.line.biz/{bot_id}/chat/{chat_id}", timeout=45000)
-            pg.wait_for_timeout(2600)
+    def blocked() -> bool:
         url = str(pg.url or "").lower()
-        if "account.line.biz" in url or "/login" in url or "/captcha" in url:
-            return "blocked"
-        header = pg.evaluate("() => document.querySelector('#content-secondary h4')?.innerText?.trim() || ''")
-        if chat_id in str(pg.url or "") and header:
-            return "id"
-        pg.goto(f"https://chat.line.biz/{bot_id}", timeout=45000)
-        pg.wait_for_timeout(2600)
+        return "account.line.biz" in url or "/login" in url or "/captcha" in url
 
-    search = pg.locator("#chatListSearchInput, input.chatlist-search").first
-    searching = search.count() > 0
-    if searching:
-        search.fill(name)
-        pg.wait_for_timeout(1800)
-    try:
-        if pg.locator(".list-group-item-chat").get_by_text(name, exact=True).count() > 1:
-            return "ambiguous"
-        pg.get_by_text(name, exact=True).first.click(timeout=timeout_ms)
-        pg.wait_for_timeout(2500)
-        opened = re.search(r"/chat/(U[0-9a-f]{32})", str(pg.url or ""))
-        if opened and _LINE_ID_RE.fullmatch(chat_id or "") and opened.group(1) != chat_id:
-            return "ambiguous"  # someone else with the same display name
-    finally:
+    def by_name() -> str:
+        search = pg.locator("#chatListSearchInput, input.chatlist-search").first
+        searching = search.count() > 0
         if searching:
-            search.fill("")
-            pg.wait_for_timeout(400)
-    return "name"
+            search.fill(name)
+            pg.wait_for_timeout(1800)
+        try:
+            if pg.locator(".list-group-item-chat").get_by_text(name, exact=True).count() > 1:
+                return "ambiguous"
+            pg.get_by_text(name, exact=True).first.click(timeout=timeout_ms)
+            pg.wait_for_timeout(2500)
+        finally:
+            if searching:
+                search.fill("")
+                pg.wait_for_timeout(400)
+        return "name"
+
+    if blocked():
+        return "blocked"
+    usable_id = bool(_LINE_ID_RE.fullmatch(chat_id or ""))
+    how, missing = "", None
+    if name.strip() and name != chat_id:
+        try:
+            how = by_name()
+        except Exception as exc:
+            if blocked():
+                return "blocked"
+            if not usable_id:
+                raise
+            missing = exc
+    if how == "name" or not usable_id:
+        return how or "ambiguous"
+
+    pg.goto(f"https://chat.line.biz/{bot_id}/chat/{chat_id}", timeout=45000)
+    pg.wait_for_timeout(2600)
+    if blocked():
+        return "blocked"
+    header = pg.evaluate("() => document.querySelector('#content-secondary h4')?.innerText?.trim() || ''")
+    if chat_id in str(pg.url or "") and header:
+        return "id"
+    pg.goto(f"https://chat.line.biz/{bot_id}", timeout=45000)       # leave the empty room
+    pg.wait_for_timeout(2600)
+    if missing is not None:
+        raise missing
+    return "ambiguous"
 
 
 class WinboxPlaywrightDriver:

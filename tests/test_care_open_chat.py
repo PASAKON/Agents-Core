@@ -1,6 +1,8 @@
 """Rooms open by direct URL, unreadable chats do not stop a batch. Made-up ids and names."""
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from lib.care import browser_sender as bs
 from tools import care_inbox, care_outbox, care_runner
 
@@ -65,16 +67,34 @@ def test_name_is_the_fallback_and_must_be_unique():
     assert bs.open_chat(_Page(names=["Synth One"]), bot_id=BOT, chat_id=CID, name="Synth One") == "name"
 
 
-def test_a_namesake_behind_another_id_is_refused():
+def test_the_webhook_id_is_not_the_url_id():
+    """23 Dec: in both accounts the open room's URL id was not the id stored for that customer."""
     page = _Page(names=["Synth One"])
     click = _Loc.click
 
-    def open_other(self, **k):
+    def open_room(self, **k):
         click(self, **k)
         self.page.url = f"https://chat.line.biz/{BOT}/chat/U" + "2" * 32
 
-    page.get_by_text = lambda text, exact=False: type("L", (_Loc,), {"click": open_other})(page, text)
-    assert bs.open_chat(page, bot_id=BOT, chat_id=CID, name="Synth One") == "ambiguous"
+    page.get_by_text = lambda text, exact=False: type("L", (_Loc,), {"click": open_room})(page, text)
+    assert bs.open_chat(page, bot_id=BOT, chat_id=CID, name="Synth One") == "name"
+    assert page.visited == []
+
+
+def test_twins_open_by_url_or_not_at_all():
+    twins = ["Synth Twin", "Synth Twin"]
+    assert bs.open_chat(_Page(rooms={CID: "Synth Twin"}, names=twins), bot_id=BOT, chat_id=CID, name="Synth Twin") == "id"
+    lost = _Page(names=twins)
+    assert bs.open_chat(lost, bot_id=BOT, chat_id=CID, name="Synth Twin") == "ambiguous"
+    assert lost.url.endswith(BOT) and lost.header == ""
+
+
+def test_a_name_found_nowhere_raises_and_a_login_page_is_blocked():
+    with pytest.raises(TimeoutError):
+        bs.open_chat(_Page(), bot_id=BOT, chat_id=CID, name="Synth Gone")
+    page = _Page(names=["Synth One"])
+    page.url = "https://account.line.biz/login"
+    assert bs.open_chat(page, bot_id=BOT, chat_id=CID, name="Synth One") == "blocked"
 
 
 def test_wrong_header_in_the_id_room_is_a_mismatch():
