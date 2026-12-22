@@ -2071,6 +2071,7 @@ TIME_BUDGET_HARD_GRACE_S = 20            # a hung page call: exit anyway this lo
 ACTION_RESERVE_S = 60.0                  # do not START a reply with less than this left
 ACTION_RESERVE_DM_S = 75.0               # ...or this, when a DM goes first
 READBACK_RESERVE_S = 35.0
+PAGE_READY_TIMEOUT_MS = 60_000           # how long the first load of the comment page may take
 _monotonic = time.monotonic
 _hard_exit = os._exit
 
@@ -4190,6 +4191,18 @@ class StudioDriver:
                 return True
         return False
 
+    def wait_until_loaded(self, timeout_ms: int, should_stop: Callable[[], bool] | None = None) -> bool:
+        """Wait for the comment page to show its clip picker or a comment row. On a busy server it can take far
+        longer than the fixed waits; reading before that looks exactly like stale selectors. False = it never did."""
+        waited, step = 0, max(50, int(1000 * self.pace))
+        while True:
+            if pick(self.page, "clip_picker").count() or pick(self.page, "row").count():
+                return True
+            if waited >= timeout_ms * max(self.pace, 0.05) or (should_stop is not None and should_stop()):
+                return False
+            self.page.wait_for_timeout(step)
+            waited += step
+
     def _open_clip_picker(self) -> Any:
         """Return the clip-picker trigger locator if present on the page, ensuring its options are visible."""
         picker = pick(self.page, "clip_picker")
@@ -5109,6 +5122,12 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"stale sending rows: {rec}"
                           + (" (unsure = a person must check the page)" if rec["unsure"] else ""))
                 source = f"Browser Home {args.cdp} ({'LIVE' if live else 'read-only'}; the page's own responses)"
+                if walk_mode and live and call_optional(
+                        driver, "wait_until_loaded", PAGE_READY_TIMEOUT_MS, budget.read_over) is False:
+                    driver._guard_page()                     # a sign-in or verification wall says so itself
+                    print("PAGE NOT READY: the comment page showed no clip list and no comment in time. "
+                          "Nothing was read; the next run tries again.", file=sys.stderr)
+                    return EXIT_ERROR
                 if walk_mode:
                     got_clips = call_optional(driver, "list_clips", max_clips=args.max_clips,
                                               max_age_days=args.max_age_days)

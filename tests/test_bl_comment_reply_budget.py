@@ -93,6 +93,34 @@ def test_a_page_that_never_loads_is_a_one_line_error_not_a_traceback(tmp_path, m
     assert rc == m.EXIT_ERROR and "PAGE ERROR" in capsys.readouterr().err
 
 
+def test_a_page_that_stays_empty_is_not_called_stale_selectors(tmp_path, monkeypatch, capsys):
+    studio = Studio([0.0])
+    studio.wait_until_loaded = lambda _ms, _stop=None: False
+    studio._guard_page = lambda: None
+    rc = m.main(live_args(tmp_path, monkeypatch, studio))
+    err = capsys.readouterr().err
+    assert rc == m.EXIT_ERROR and "PAGE NOT READY" in err and "STALE" not in err and studio.visited == []
+
+
+@pytest.mark.parametrize("ready_after, expected", [(0, True), (3, True), (10_000, False)])
+def test_the_first_load_is_waited_for(monkeypatch, ready_after, expected):
+    waits: list[int] = []
+
+    class Page:
+        def wait_for_timeout(self, ms):
+            waits.append(ms)
+
+    class Found:
+        def count(self):
+            return int(len(waits) >= ready_after)
+
+    monkeypatch.setattr(m, "pick", lambda _page, key: Found())
+    driver = m.StudioDriver.__new__(m.StudioDriver)
+    driver.page, driver.pace = Page(), 1.0
+    assert driver.wait_until_loaded(5000) is expected
+    assert len(waits) == (ready_after if expected else 5)
+
+
 def test_the_hard_stop_exits_zero_when_a_call_never_returns(monkeypatch, capsys):
     codes: list[int] = []
     monkeypatch.setattr(m, "_hard_exit", codes.append)
