@@ -37,6 +37,8 @@ Use these settings when editing a regular MYPASAKON lesson.
 - For organic episodes, choose neutral imagery and close on the lesson or a relevant comment prompt. Keep narration in front of the music and place SFX on meaningful actions.
 
 
+**7-day beginner series (Day lessons):** read [the Day lesson style](references/day-lesson-style.md) first (teaching order, colours, layout, motion). CEO-approved on Day 1.
+
 ## When to invoke / when NOT to
 
 - **Invoke** whenever cutting, re-cutting, or reviewing a vertical `9:16` (`1080×1920`) episode for **`MYPASAKON` (`@mypasakon`)** once `gate1_audio` in `CMO_Workflow_MYPASAKON` has passed.
