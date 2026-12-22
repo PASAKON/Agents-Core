@@ -31,6 +31,7 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import traceback
 import threading
 import time
 from typing import Any, Callable, Mapping
@@ -1368,10 +1369,19 @@ class LunarGatewayService:
                     notify_coo_fn=self.notify_coo_fn,
                 )
             except Exception as exc:
+                _log_traceback("watchdog run", exc)
                 return 502, {"ok": False, "error": f"watchdog_failed:{type(exc).__name__}", "code": "watchdog_error"}
             return (200 if wd_res.get("ok", True) else 502), wd_res
 
         return 404, {"ok": False, "error": f"route_not_found:{m}:{path}", "code": "not_found"}
+
+
+def _log_traceback(what: str, exc: BaseException) -> None:
+    """Exception type and stack frames only: messages can carry customer data."""
+    sys.stderr.write(
+        f"[lunar-gateway] {what} failed: {type(exc).__name__}\n"
+        + "".join(traceback.format_tb(exc.__traceback__))
+    )
 
 
 def make_http_handler(service: LunarGatewayService) -> type[BaseHTTPRequestHandler]:
@@ -1393,7 +1403,11 @@ def make_http_handler(service: LunarGatewayService) -> type[BaseHTTPRequestHandl
                     self._send_json(400, {"ok": False, "error": "invalid_json", "code": "bad_json"})
                     return
             hdrs = {k: v for k, v in self.headers.items()}
-            status, resp = service.dispatch(self.command, self.path, hdrs, body)
+            try:
+                status, resp = service.dispatch(self.command, self.path, hdrs, body)
+            except Exception as exc:  # noqa: BLE001 -- answer the caller, never drop the connection
+                _log_traceback(f"{self.command} {self.path.split('?')[0]}", exc)
+                status, resp = 500, {"ok": False, "error": f"internal:{type(exc).__name__}", "code": "internal_error"}
             self._send_json(status, resp)
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
