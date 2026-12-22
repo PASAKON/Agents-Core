@@ -189,6 +189,10 @@ not spaced into pieces, or the model is free to read them digit by digit.
 automatically and carries the reasoning; a script that goes through it does not
 need to be hand-formatted, but a writer who knows the rules writes cleaner input.
 
+**A long script is voiced in several calls, not one.** The per-call limit, the RMS match
+and the joining are in one place: `CMO_Procedure_BlackLiquidity_Cut` §5a.4 item 8. When
+writing `SCRIPT.tsv`, put section boundaries where one call can end and the next begin.
+
 ## Before handing a script on
 
 - every line carries its tag, one idea per line
@@ -202,10 +206,10 @@ need to be hand-formatted, but a writer who knows the rules writes cleaner input
 
 When the CEO or Care team commissions a **how-to app tutorial** on `@black_liquidity` (e.g. how to transfer `XM` MyWallet rebates to `MT5`, or how to submit an `Exness` Partner Change request — CEO 2026-12-17: *"อันนี้เป็นกรณีการสอนการใช้งาน จะต่างกับ Viral คลิปที่เราทำทั่วไป พวกนี้จะไม่เน้นยอดวิวเท่าไหร่ จะเอาไว้สอนขั้นตอนแบบละเอียดไว้ให้ลูกค้าทำตามตอนตอบแชท"*):
 
-1. **Probe Raw Screen Footage First, Open with the Direct Step-by-Step Hook Formula, & Batch into 1 `Charon` TTS Call (`[STEP-1..N]`, Polite `ครับ` Register):**
+1. **Probe Raw Screen Footage First, Open with the Direct Step-by-Step Hook Formula, & Voice with `Charon` TTS (`[STEP-1..N]`, Polite `ครับ` Register):**
    - **Read `1fps` contact sheets of the raw recording BEFORE writing:** Verify every exact Thai button label, hidden toggle link (e.g. `"หากท่านมีรหัสพันธมิตรอยู่แล้ว โปรดป้อนที่นี่"` that must be tapped before the box appears), and live form validation rule (`"ขั้นต่ำ 5 ตัวอักษร"`, uppercase alphanumeric) from the real app frames — never guess UI labels from memory.
    - **Mandatory Direct Opening Line (`CEO ruling 2026-12-18`, `Q-20261217-1623-d850` / `Q-20261217-1721-a78f`):** Open immediately on who the clip is for + what it achieves + `"เดี๋ยวผมจะมาสอน step by step เลย"` (e.g. `"วิธีเปิดบัญชีเพื่อรับรีเบทสำหรับคนที่มีบัญชี XM อยู่แล้วนะครับ เดี๋ยวผมจะมาสอน step by step เลย..."`).
-   - Write 7–10 chronological `[STEP-k]` paragraphs in a warm, brisk advisor register (`Charon` on `fal-ai/gemini-3.1-flash-tts`, `CMO_Procedure_BlackLiquidity_Cut` §5a.6 Module M15), and submit all paragraphs in **one combined `fal_tts.py` call** (eliminates `6×` repeated `style_instructions` character billing and keeps prosody seamless; compact inter-paragraph pauses `>0.45s` down to `0.30s` at `1.10×` in audio post).
+   - Write 7–10 chronological `[STEP-k]` paragraphs in a warm, brisk advisor register (`Charon` on `fal-ai/gemini-3.1-flash-tts`, `CMO_Procedure_BlackLiquidity_Cut` §5a.6 Module M15), and submit the paragraphs together, in as few `fal_tts.py` calls as `CMO_Procedure_BlackLiquidity_Cut` §5a.4 item 8 allows (fewer calls mean less repeated `style_instructions` billing). Compact inter-paragraph pauses `>0.45s` down to `0.30s` at `1.10×` in audio post.
 2. **Pre-Answer Every Customer Edge Case & Daily Schedule (`ลูกค้าจะได้ไม่มีคำถามเยอะ`):**
    - State when rebates arrive: **every next day `08:00–12:00 น.`** (e.g. trade Monday → enters Tuesday morning; trade Friday → enters Saturday morning; transferable/withdrawable daily).
    - State manual vs automatic flow: `XM` = tap transfer from MyWallet to MT5; `Exness` = after partner change completes (`~3 วันทำการ`), open `+1` new `MT5` account and USD rebates deposit into that new MT5 account automatically every next morning without manual claiming (trade further or withdraw cash).
@@ -231,3 +235,4 @@ When the CEO or Care team commissions a **how-to app tutorial** on `@black_liqui
 - 2026-12-17 [MISSING] §Tutorial Mode — added Customer-Care Step-by-Step Tutorial Mode (`[STEP-1..N]`, polite `Charon` `ครับ` register, pre-answering `08:00–12:00` next-day payout schedule, `$0`/ineligible edge cases, zero public links/rate promises) for detailed self-service guides sent to customers in Care chat (`CMO_Procedure_BlackLiquidity_Cut` §5a.5 Module M14) · evidence: CEO ruling 2026-12-17, Q-20261217-1533-2ce2, Q-20261217-1548-5478 → §Customer-Care Step-by-Step Tutorial Mode · status: promoted
 - 2026-12-18 [MISSING] §Partner Link & Code Iron Rule — banned speaking or displaying any partner link/code in video (`"เดี๋ยวแอดมินส่งให้"` only; 100% mosaic if typed in footage), banned all links in public captions/descriptions/comments (Linktree on Bio is the sole public exception), and restricted link/code delivery strictly to 1-on-1 private Inbox when the user messages first · evidence: CEO ruling 2026-12-18 00:24 TH → §Customer-Care Step-by-Step Tutorial Mode item 3 · status: promoted
 - 2026-12-18 [MISSING] §Tutorial Mode item 1 — codified the CEO's direct opening hook formula (`"วิธี<สิ่งที่ทำ>สำหรับคนที่มี<เงื่อนไข>อยู่แล้วนะครับ เดี๋ยวผมจะมาสอน step by step เลย"`, `Q-20261217-1623-d850`), mandatory pre-script `1fps` raw screen probe to verify exact hidden UI toggles/validation rules, and single-call `Charon` TTS batching across the CEO-approved Tutorial 01–03 gold-standard set · evidence: Q-20261217-1623-d850, Q-20261217-1721-a78f, CEO 2026-12-18 01:34 TH → §Customer-Care Step-by-Step Tutorial Mode item 1 · status: promoted
+- 2026-12-18 [WRONG] §Tutorial Mode item 1 — one combined TTS call for a long script lost clarity late in the clip; calls now follow the per-call limit in `CMO_Procedure_BlackLiquidity_Cut` §5a.4 item 8, which this skill points to · evidence: Q-20261218-0954-f8b9 → §Writing Thai that a TTS can read · status: promoted

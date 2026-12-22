@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-97 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 22 · Standard 18 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
+98 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 23 · Standard 18 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -59,7 +59,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Workflow_BlackLiquidity` | CMO | cmo, cto, video_editor, browser_operator, developer | One BLACK LIQUIDITY episode end to end as a Flow: script to publish, through ClaudeFlow stages, Jev, compose, checker and editor. |
 | `CMO_Workflow_KhaoHomEpisode` | CMO | cmo, project_head, video_editor, browser_operator, researcher, script_writer, content_strategist | Make one episode of "เอาชีวิตรอดกับข้าวหอม" (vertical 9:16 Short, ข้าวหอม vs a foil) from facts to a posted clip, the way EP1 shipped on… |
 | `CMO_Workflow_LakornSerial` | CMO | cmo, cto | Ordered workflow for a ละครสั้นคุณธรรม Facebook serial (ILAG Studio): 10-20 min EPs, each a complete case with a 15-second hook, twist and… |
-| `CMO_Workflow_MYPASAKON` | CMO | cmo, cto, project_head, video_editor, developer | End-to-end MYPASAKON (@mypasakon) TikTok episode loop: script & client handoff -> raw CEO voice (.mp4/.mov) Dead-Air & retake trim -> Gate… |
+| `CMO_Workflow_MYPASAKON` | CMO | cmo, cto, project_head, video_editor, developer | End-to-end MYPASAKON (@mypasakon) TikTok episode loop with Dual-Voice routing (CEO real voice for client/sponsored work; ElevenLabs… |
 | `CMO_Workflow_MimiPage_Weekly` | CMO | cmo, script_writer, content_strategist, browser_operator, video_editor | Weekly rhythm of the Mimi page "บ้านนี้มีมีมี่": 3 video episodes Fri/Sat/Sun and one poster post Mon–Thu, all at 19:30, prepared and… |
 | `CMO_Workflow_PromptFormula` | CMO | cmo, project_head, script_writer, prompt_engineer, browser_operator, video_editor, web_designer | How every CMO-lane prompt is born and how a hit becomes a formula: look up the channel's formula index first; with no formula, search… |
 | `CMO_Workflow_ShortFilm` | CMO | cmo, cto, cxo, script_writer, prompt_engineer, browser_operator, video_editor | Day-by-day workflow for an ILAG festival short film on Seedance 2.5, MiniMax H3 and Wan 3.0: brief → idea → story → plates → shot plan →… |
@@ -77,7 +77,8 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Procedure_ChatGPTImage_LakornCover` | CMO | cmo, cto, browser_operator | Make the cover of a ละครสั้นคุณธรรม / ILAG drama episode the way the CEO approved on 'จุดจบของเจ้าหนี้นอกระบบ' (2026-09-24): people from… |
 | `CMO_Procedure_ClientScript_Handoff` | CMO | cmo, content_strategist, script_writer, developer | Write, revise, and file client/broker video scripts as shared Google Docs, sending 1 pure Topic/Tags/Script block per clip to Telegram and… |
 | `CMO_Procedure_Colab_DirectRender` | CMO | cmo, cto | Render AI video clips (not 18+) on Google Colab straight from Contabo, with no studio and no Mac: write one take spec (JSON: scenes, refs… |
-| `CMO_Procedure_MYPASAKON_AudioTrim` | CMO | cmo, project_head, video_editor | Identify, select, trim, and master Golf Pasakon's recorded narration from a MYPASAKON episode's Drive Audio/ folder. Use before picture… |
+| `CMO_Procedure_JadeTally_ViralShorts` | CMO | cmo, project_head, video_editor | Re-edit raw uncut 16:9 1080p24 Jade Tally All Scene clips and original 1.0x Thai audio into 0-CU / $0 standalone 9:16 viral YouTube Shorts… |
+| `CMO_Procedure_MYPASAKON_AudioTrim` | CMO | cmo, project_head, video_editor | Identify, select, trim, pace with Selective Smart Audio Overlap J-Cut, and master Golf Pasakon's recorded narration from a MYPASAKON… |
 | `CMO_Procedure_MYPASAKON_Cut` | CMO | cmo, cto, project_head, video_editor, developer | Cut a MYPASAKON (@mypasakon) 9:16 TikTok episode combining the channel's measured viral visual grammar (2-layer RVM cutout Hook, headroom… |
 | `CMO_Procedure_MoonieXPoster_Queue` | CMO | cmo, cto, developer, video_editor | Submit any TikTok channel episode (Black Liquidity, MyPasakon, Trader Uncut, ILAG) into the shared MoonieX Poster 1-Card Auto-Queue API… |
 | `CMO_Procedure_RealFootageCapture` | CMO | cmo, cto, developer, browser_operator, video_editor | Capture real web footage (a company logo, its live site, a WikiFX page) as vertical clips and stills, censored by position so viewers… |
@@ -103,8 +104,8 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Standard_HumanVoice_TH` | CMO | all | Final pass on Thai text we publish for outsiders (captions, first comments, comment replies, LINE groups, chatbot templates): Thai AI… |
 | `CMO_Standard_IOSAppIcons` | CMO | cmo, cto, project_head, video_editor, developer | Render trademark-safe official iOS App Store squircle icons (XM, Exness, Bitunix, MT5, TikTok, LINE, Facebook, TradingView) in MYPASAKON… |
 | `CMO_Standard_JadeTally_ChannelDNA` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Global Low-Text Emerald-Jade UI/UX, Chinese-first floating brush nameplates, English-primary emerald time-jump screens, full-frame… |
-| `CMO_Standard_MYPASAKON_BrownGold` | CMO | cmo, project_head, video_editor | Current warm brown and gold visual identity for all MYPASAKON videos. Use the shipped EP3 and EP4 cuts as primary references. |
-| `CMO_Standard_MYPASAKON_Draft` | CMO | cmo, project_head, script_writer, video_editor | Write and revise MYPASAKON Google Docs scripts in PASAKON Voice for sponsored videos, organic posts, and lessons. Use for MYPASAKON… |
+| `CMO_Standard_MYPASAKON_BrownGold` | CMO | cmo, project_head, video_editor | Current warm brown and gold visual identity and Concept-Art-to-Veo3 B-roll standard for all MYPASAKON videos. Use the shipped EP3, EP4… |
+| `CMO_Standard_MYPASAKON_Draft` | CMO | cmo, project_head, script_writer, video_editor | Write and revise MYPASAKON Google Docs scripts in live-camera Spoken PASAKON Voice (measured from 16 viral clips via ElevenLabs scribe_v2)… |
 | `CMO_Standard_MYPASAKON_NeonDNA` | CMO | cmo, video_editor, script_writer, developer | Minimalist luxury Neon Green DNA for MYPASAKON (@mypasakon) 9:16 videos: Style A Razor Chamfer frame (12px-4px-1px), @keanu.visuals… |
 | `CMO_Standard_Story_FamilyDogSeries` | CMO | cmo, script_writer, content_strategist, browser_operator | The story bible and writing rules for the real-family dog series on the FB page 'บ้านนี้มีมีมี่' — who Mimi the black dog is, the CEO's… |
 | `CMO_Standard_Story_ThaiMoralDrama` | CMO | cmo, cto, script_writer | Story format for the ILAG page "ละครสั้นคุณธรรม": Thai moral short films (ฟ้ามีตา), one complete story per EP: beat structure, who the… |
