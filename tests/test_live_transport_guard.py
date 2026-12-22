@@ -14,6 +14,7 @@ from lib import mailbox
 ])
 def test_live_transport_is_blocked(argv, monkeypatch):
     monkeypatch.delenv("TMUX_TMPDIR", raising=False)
+    monkeypatch.delenv("ORG_ROOT", raising=False)      # a sandboxed run sets it to a tmp folder
     with pytest.raises(RuntimeError, match="install a fake"):
         subprocess.run(argv, capture_output=True, timeout=5)
 
