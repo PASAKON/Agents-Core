@@ -1,0 +1,16 @@
+{
+  "org-agy-claude-guards": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ../../../hook-agy-guard-bridge.py || python ../../../hook-agy-guard-bridge.py",
+            "timeout": 40
+          }
+        ]
+      }
+    ]
+  }
+}
