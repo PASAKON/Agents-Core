@@ -67,10 +67,8 @@ STATE_DIR = ROOT / "state"
 
 
 def _paseo_alive(role: str, sid: str) -> bool:
-    if role != PH_ROLE:
-        return False
     from tools import paseo_ph  # lazy, as handle_ph below
-    return paseo_ph.alive(sid)
+    return paseo_ph.alive(sid, role=role)
 
 
 def resolve_owner(role: str, sid: str) -> str:
@@ -78,11 +76,15 @@ def resolve_owner(role: str, sid: str) -> str:
     if role not in live_c_level_roles():
         return sid
     tmux = agent_transport.tmux_session
+    if _paseo_alive(role, sid):
+        return sid
     try:
         if sid != 'fresh' and tmux.has_session(session_name.lock_basename(role, sid)):
             return sid
         active = agent_transport._active_session_id(role, STATE_DIR / 'locks')
         if active and active != 'fresh' and tmux.has_session(session_name.lock_basename(role, active)):
+            return active
+        if active and _paseo_alive(role, active):
             return active
         # Lock files name every launched session; keep only the ones whose
         # tmux session is still up (no shell-out from this module).

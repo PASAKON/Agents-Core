@@ -116,8 +116,8 @@ def _find_by_label(sid: str) -> list[str] | None:
             if isinstance(a, dict) and _ID_RE.fullmatch(str(a.get("id"))) and not a.get("archivedAt")]
 
 
-def agent_id(sid: str, locks_dir: Path | None = None) -> str | None:
-    claim = read_claim(sid, locks_dir)
+def agent_id(sid: str, locks_dir: Path | None = None, role: str = PH) -> str | None:
+    claim = read_claim(sid, locks_dir, role)
     if claim is None or claim == UNREADABLE:
         return None
     if _ID_RE.fullmatch(claim):
@@ -150,12 +150,12 @@ def alive(sid: str, locks_dir: Path | None = None, role: str = PH) -> bool:
     return True
 
 
-def wake(sid: str, text: str, locks_dir: Path | None = None) -> bool | None:
-    """Queue `text` in the Project Head's Paseo chat. None = not a Paseo session
+def wake(sid: str, text: str, locks_dir: Path | None = None, role: str = PH) -> bool | None:
+    """Queue `text` in the session's Paseo chat. None = not a Paseo session
     (the caller wakes it the usual way)."""
-    if read_claim(sid, locks_dir) is None or not alive(sid, locks_dir):
+    if read_claim(sid, locks_dir, role) is None or not alive(sid, locks_dir, role):
         return None
-    aid = agent_id(sid, locks_dir)
+    aid = agent_id(sid, locks_dir, role)
     if aid is None:
         return False
     r = _run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)

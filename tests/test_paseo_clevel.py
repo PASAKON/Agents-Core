@@ -170,3 +170,110 @@ def test_pointer_and_conversation_id(tmp_path):
     assert r.returncode == 0, r.stderr
     assert f"CGO #{SID}" in r.stdout and "roles/cgo.md" in r.stdout and f"state/handoff/cgo-{SID}.md" in r.stdout
     assert (tmp_path / f"cgo-{SID}.uuid").read_text().strip() == "11111111-2222-3333-4444-555555555555"
+
+
+# --- step 2: liveness, wake, letters --------------------------------------------------
+
+def test_a_letter_wakes_the_paseo_chat(paseo):
+    from tools import agent_transport
+    claim(paseo)
+    assert agent_transport.paseo_wake(ROLE, SID, "x", "t") is True
+    assert next(c for c in paseo.calls if c[1] == "send")[5] == AID
+    paseo.calls.clear()
+    assert agent_transport.paseo_wake("cmo", SID, "x", "t") is None and paseo.calls == []
+
+
+@pytest.mark.parametrize("answer,live", [((0, json.dumps({"Archived": False}), ""), True),
+                                         (err("AGENT_NOT_FOUND"), False)])
+def test_every_liveness_check_knows_it(paseo, monkeypatch, tmp_path, answer, live):
+    from runners import relay_mcp_server as relay
+    from tools import node_dispatch, send_to_cto, tmux_session
+    monkeypatch.setattr(tmux_session, "has_session", lambda s: False)
+    monkeypatch.setattr(node_dispatch, "_is_windows", lambda: False)
+    monkeypatch.setattr(send_to_cto, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(relay, "LOCKS_DIR", paseo.locks)
+    claim(paseo)
+    (paseo.locks / f"{ROLE}-active").write_text(SID)
+    paseo.answers["inspect"] = answer
+    assert node_dispatch._clevel_session_live(ROLE, SID) is live
+    assert send_to_cto._paseo_alive(ROLE, SID) is live
+    assert relay._active_contabo_tmux_session(ROLE) == (f"{ROLE}-{SID}" if live else None)
+    # A worker's letter to an ended id goes to the live one, or stays with the recorded owner.
+    assert send_to_cto.resolve_owner(ROLE, "ffffffff") == (SID if live else "ffffffff")
+
+
+@pytest.mark.parametrize("live,marked", [(True, []), (False, [(ROLE, SID)])])
+def test_reconcile_asks_paseo(paseo, monkeypatch, live, marked):
+    from tools import session_reconcile as sr
+    claim(paseo)
+    paseo.answers["inspect"] = (0, json.dumps({"Archived": not live}), "")
+
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, args=()):
+            row = {"role": ROLE, "session_id": SID, "host": "contabo", "note": None}
+            return type("R", (), {"fetchall": lambda s: [row]})()
+
+    monkeypatch.setattr(sr, "get_conn", Conn)
+    monkeypatch.setattr(sr, "_this_host", lambda: "contabo")
+    monkeypatch.setattr(sr, "tmux_lock_live", lambda role, sid: False)
+    assert sr.reconcile(apply=False)["marked"] == marked
+
+
+def test_the_live_list_names_it(paseo, monkeypatch):
+    from tools import live_sessions as ls
+    uuid = "11111111-2222-3333-4444-555555555555"
+    monkeypatch.setattr(ls, "LOCKS_DIR", paseo.locks)
+    data = {"pid": os.getpid(), "sessionId": uuid, "status": "idle"}
+    assert ls._row_from_data(data, check_alive=False) is None
+    claim(paseo)
+    (paseo.locks / f"{ROLE}-{SID}.uuid").write_text(uuid)
+    row = ls._row_from_data(data, check_alive=False)
+    assert (row["role"], row["sid"], row["name"], row["verified"]) == (ROLE, SID, f"{ROLE}-{SID}", True)
+    other = ls._row_from_data({**data, "name": "CGO", "tmux": "wd-12345678:0"}, check_alive=False)
+    assert other["role"] == "unknown"
+
+
+@pytest.mark.parametrize("row,kind,prio", [
+    ({"kind": "blocker", "prio": "normal"}, "blocker", "normal"),
+    ({"kind": "ask"}, "ask", "urgent"),
+    ({"kind": "message", "prio": "urgent"}, "message", "urgent"),
+    ({"kind": "order", "prio": "x"}, "message", "normal"),   # the CEO's kind is never taken from a row
+    ({}, "message", "normal")])
+def test_a_letter_from_another_host_keeps_kind_and_prio(paseo, monkeypatch, tmp_path, row, kind, prio):
+    from lib import mailbox
+    from tools import node_dispatch
+    monkeypatch.setattr(mailbox, "INBOX_ROOT", tmp_path / "inbox")
+    monkeypatch.setattr(mailbox, "envelope_on", lambda: True)
+    monkeypatch.setattr(mailbox, "wake_due", lambda *a, **k: False)
+    monkeypatch.setattr(node_dispatch, "_is_windows", lambda: False)
+    sent = {}
+    real = mailbox.send
+    monkeypatch.setattr(mailbox, "send", lambda *a, **k: sent.update(k) or real(*a, **k))
+    claim(paseo)
+    node_dispatch._write_clevel_letter({"to_session": SID, "body": "hello", "from_role": "cto",
+                                        "from_session": "99999999", **row}, ROLE)
+    assert (sent["kind"], sent["prio"]) == (kind, prio)
+
+
+def test_the_hub_row_carries_kind_once_it_has_the_columns(monkeypatch):
+    import contextlib
+    import sqlite3
+    from lib import db
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE letters (id INTEGER PRIMARY KEY, to_host, to_role, to_session, from_role, "
+                 "from_session, from_host, body, status, created_at, attempts)")
+    monkeypatch.setattr(db, "get_conn", lambda: contextlib.nullcontext(conn))
+    db.create_letter("mac", ROLE, "x", kind="blocker", prio="urgent")
+    assert not db.letters_carry_kind()
+    for col in ("kind", "prio"):
+        conn.execute(f"ALTER TABLE letters ADD COLUMN {col}")
+    lid = db.create_letter("mac", ROLE, "x", kind="blocker", prio="urgent")
+    assert db.letters_carry_kind()
+    assert tuple(conn.execute("SELECT kind, prio FROM letters WHERE id=?", (lid,)).fetchone()) == ("blocker", "urgent")

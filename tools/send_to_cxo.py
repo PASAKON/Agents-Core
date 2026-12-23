@@ -457,10 +457,10 @@ def check_kind_prio(kind: str | None, prio: str | None) -> None:
 
 
 def _remote_kind_note(kind: str | None, prio: str | None) -> str:
-    """The warning a sender sees when a kind or prio cannot travel: a letter to
-    another host is a hub `letters` row, which has no kind or prio column, and
-    the far side files it as message/normal (node_dispatch._write_clevel_letter)."""
-    if not mailbox.envelope_on() or not (kind or prio):
+    """The warning a sender sees when a kind or prio cannot travel: the hub's
+    `letters` table has no kind and prio columns yet (lib/db._LETTERS_MIGRATION),
+    so the far side files it as message/normal (node_dispatch._write_clevel_letter)."""
+    if not mailbox.envelope_on() or not (kind or prio) or db.letters_carry_kind():
         return ""
     return "\nwarning: kind and prio do not reach another host; it is filed as message/normal"
 
@@ -863,7 +863,7 @@ def send(role: str, message: str, sender: str | None = None, *,
         host = remote[0]
         lid = db.create_letter(host, role, message, to_session=sid,
                                from_role=from_role, from_session=from_sid,
-                               from_host=self_host())
+                               from_host=self_host(), kind=kind, prio=prio)
         target = f"{display_for(role)} #{sid}"
         # the letters row has no subject column: the far side stands the
         # body's first 80 characters in (node_dispatch._write_clevel_letter)
@@ -971,7 +971,7 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
     from_role, from_sid = _mailbox_identity(sender_identity)
     if host:
         lid = db.create_letter(host, PH_ROLE, message, to_session=sid, from_role=from_role,
-                               from_session=from_sid, from_host=self_host())
+                               from_session=from_sid, from_host=self_host(), kind=kind, prio=prio)
         note = _subject_note(None, message) + _remote_kind_note(kind, prio)
         reply: dict = {}
         outcome = dispatch_letter(lid, reply)
