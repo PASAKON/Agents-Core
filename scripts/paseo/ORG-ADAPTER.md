@@ -26,7 +26,11 @@ On Contabo: `bash scripts/spawn-ph.sh --host mac --runner paseo --project <Name>
 - Same gates, claim, owner record and fixed brief stub as the tmux mesh spawn; the Paseo preflight runs on
   the Mac before any claim. winbox is refused. A Mac checkout without this refuses the request and starts
   nothing.
-- The owner has no route to it from another host: a Paseo chat has no Remote Control row.
+- Send the brief as a letter: `send_to_cxo` to `project_head-<sid>`. It needs `ORG_MESH_DISPATCH=1` in the
+  sender's environment and works on the host that started the PH (record
+  `state/locks/project_head-<sid>.remote`). The Mac accepts it from the owner's lane only, stores it, then queues
+  a wake in the chat. A tmux Project Head on another host is briefed with `SendMessage` (Remote Control), which
+  a Paseo chat does not have.
 
 ## How it behaves
 

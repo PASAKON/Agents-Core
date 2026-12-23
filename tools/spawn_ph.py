@@ -789,6 +789,11 @@ def owner_uuid(lane: str, sid: str) -> str:
     return found[0]["uuid"]
 
 
+# A Paseo chat has no Remote Control row, so the owner's brief cannot arrive by SendMessage.
+MESH_PASEO_NOTE = ("This chat has no Remote Control: the brief arrives as a letter from {owner} in your "
+                   "org inbox.\n")
+
+
 def spawn_from_mesh(project: str, lane: str, owner_sid: str, *, launch=None, windows: bool = True,
                     runner: str = "tmux") -> dict:
     """Start a Project Head for a C-level on another host (M13c). Runs on the
@@ -832,7 +837,8 @@ def spawn_from_mesh(project: str, lane: str, owner_sid: str, *, launch=None, win
             raise Refused(why)
         plan = _make_plan(project, lane, owner_sid)
         if paseo:
-            _write_claim(plan, brief + paseo_ph.brief_note(plan["session_id"]))
+            _write_claim(plan, brief + MESH_PASEO_NOTE.format(owner=plan["owner"])
+                         + paseo_ph.brief_note(plan["session_id"]))
             agent = _launch_paseo(plan)
             return {"session_id": plan["session_id"], "project": project, "owner": plan["owner"],
                     "runner": "paseo", "paseo_agent": agent}
@@ -865,10 +871,27 @@ def _dispatch_ph(host: str, lane: str, sid: str, project: str, runner: str) -> d
         reply = mesh.dispatch(host, "spawn_ph", lane, sid, project, runner, timeout=PASEO_MESH_TIMEOUT_S)
     except mesh.MeshUnreachable as e:
         raise Refused(f"{host} did not answer over the mesh: {e}") from e
-    if not reply.get("ok") and "takes 3 argument(s), got 4" in str(reply.get("error")):
+    if reply.get("ok"):
+        _record_remote_ph(host, lane, sid, str(reply["result"]["session_id"]))
+    elif "takes 3 argument(s), got 4" in str(reply.get("error")):
         raise Refused(f"{host} does not know --runner paseo (its Agents-Core checkout is older); "
                       "nothing was started")
     return reply
+
+
+def _record_remote_ph(host: str, lane: str, owner_sid: str, ph_sid: str) -> None:
+    """What this host needs to send the brief to a Paseo Project Head it started on
+    `host`: the owner record send_to_cxo.authorize reads, and where the PH is."""
+    from tools import send_to_cxo
+    from tools.agent_transport import Identity
+    if not _SID_RE.fullmatch(ph_sid):
+        return
+    try:
+        send_to_cxo.record_spawn(Identity("cxo", lane, owner_sid), roles.PH_ROLE, ph_sid)
+        (send_to_cxo.LOCKS_DIR / f"{roles.PH_ROLE}-{ph_sid}.remote").write_text(host, encoding="utf-8")
+    except OSError as e:      # the Project Head runs: report it, do not fail the spawn
+        print(f"spawn-ph: {roles.PH_ROLE}-{ph_sid} runs on {host} but cannot be recorded here "
+              f"({type(e).__name__}); a letter to it will be refused", file=sys.stderr)
 
 
 def card_command(host: str, project: str, brief: str, sha: str, nonce: str | None = None,

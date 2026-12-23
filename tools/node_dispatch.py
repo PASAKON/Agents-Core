@@ -1586,10 +1586,44 @@ def _is_ph_agy_box(role: object, sid: object) -> bool:
     return agy_card_run.load_session(f"{role}-{sid}", sessions_dir=mail_wake._agy_sessions_dir()) is not None
 
 
+def _is_paseo_ph(sid: object) -> bool:
+    from tools import paseo_ph
+    return (isinstance(sid, str) and SESSION_ID_RE.fullmatch(sid) is not None
+            and paseo_ph.read_claim(sid) is not None)
+
+
+def _write_paseo_ph_letter(letter: dict) -> dict:
+    """A letter for a Project Head in this host's Paseo daemon: only the lane in
+    the PH's owner record briefs it (send_to_cxo.authorize's rule, applied here
+    because the record is here). The sender's lane is `letters.from_role`, a
+    column the sending host fills from its own session identity
+    (send_to_cxo._mailbox_identity), never from the body. The hub does not verify
+    it: whoever holds ORG_DB_URL can write it, as for every letter.
+    _write_clevel_letter stores the letter first and then wakes."""
+    from tools import send_to_cxo
+    from tools.agent_transport import Identity
+    sid = letter["to_session"]
+    try:
+        owner = send_to_cxo._owner_of(Identity("cxo", roles.PH_ROLE, sid))
+    except (OSError, UnicodeError):
+        owner = None
+    if owner is None or owner.kind != "cxo" or letter.get("from_role") != owner.role:
+        raise ValueError(f"only the lane that owns {roles.PH_ROLE}-{sid} may send it a letter")
+    # before _write_clevel_letter could pick another session for a dead one
+    if not _clevel_session_live(roles.PH_ROLE, sid):
+        raise ValueError(f"no live session {roles.PH_ROLE}-{sid} on this host")
+    out = _write_clevel_letter(letter, roles.PH_ROLE)
+    if out.get("woke") is False:
+        out["why"] = ": ".join(filter(None, ("stored, not woken", out.get("why"))))
+    return out
+
+
 def _write_letter(letter: dict) -> dict:
     role = letter.get("to_role")
     if _is_ph_agy_box(role, letter.get("to_session")):
         return _write_agy_letter(letter, role, letter["to_session"])
+    if role == roles.PH_ROLE and _is_paseo_ph(letter.get("to_session")):
+        return _write_paseo_ph_letter(letter)
     if role in config.live_c_level_roles():
         sid = letter.get("to_session")
         if isinstance(sid, str) and AGY_SID_RE.fullmatch(sid):
