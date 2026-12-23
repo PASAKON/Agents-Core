@@ -1007,6 +1007,20 @@ def verify_mt5_via_partner_api(
     return len(accounts) > 0
 
 
+# The CEO's 2026-12-19 line for a shared video, without its "thanks for the video" opening.
+UNREADABLE_SHARE_REPLY = "สวัสดีครับ อยากให้แอดมินช่วยอะไรสอบถามได้เลยนะครับ"
+
+
+def _media_only_decision(*, has_image: bool, has_video: bool, had_admin_turn: bool) -> LunarDecision:
+    """A turn with no typed text. A share TikTok web cannot show (a shared comment) gets one
+    opening line; an image, a video or a chat we already answered goes to a person."""
+    reason = "image" if has_image else ("video" if has_video else "unsupported_media")
+    if reason != "unsupported_media" or had_admin_turn:
+        return LunarDecision(action="needs_human", stage="media_only", reason=reason)
+    return LunarDecision(action="reply", stage="unreadable_share_opener", reply_text=UNREADABLE_SHARE_REPLY,
+                         bubbles=(UNREADABLE_SHARE_REPLY,), reason=reason)
+
+
 def _build_shared_video_decision(
     shared_video_match: Mapping[str, Any],
     *,
@@ -1079,8 +1093,8 @@ def plan_lunar_turn(
 
     # Media-only turn with no typed text (e.g. shared idol clip without matcher or bare photo) -> never guess
     if not peer_text:
-        reason = "image" if latest_has_image else ("video" if latest_has_video else "unsupported_media")
-        return LunarDecision(action="needs_human", stage="media_only", reason=reason)
+        return _media_only_decision(has_image=latest_has_image, has_video=latest_has_video,
+                                    had_admin_turn=had_admin_turn)
 
     # Foreign-only text with zero Thai/English intent (e.g. accidental foreign caption)
     if FOREIGN_SCRIPT_RE.search(peer_text) and not re.search(r"[ก-๙a-zA-Z]", peer_text):
@@ -2019,8 +2033,8 @@ def plan_lunar_turn_or_agno(
     had_admin_turn = any(t.direction == "out" for t in turns)
 
     if not peer_text and not (latest_has_video and shared_video_match is not None):
-        reason = "image" if latest_has_image else ("video" if latest_has_video else "unsupported_media")
-        return LunarDecision(action="needs_human", stage="media_only", reason=reason)
+        return _media_only_decision(has_image=latest_has_image, has_video=latest_has_video,
+                                    had_admin_turn=had_admin_turn)
     if peer_text and FOREIGN_SCRIPT_RE.search(peer_text) and not re.search(r"[ก-๙a-zA-Z]", peer_text):
         return LunarDecision(action="needs_human", stage="foreign_unmatched", reason="foreign_script")
 
