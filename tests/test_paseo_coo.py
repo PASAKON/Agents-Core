@@ -72,6 +72,27 @@ def test_live_refuses_while_anything_old_runs(home, monkeypatch):
     assert paseo_coo.load()["phase"] == "learning" and not list(home.locks.glob("*.paseo"))
 
 
+def test_not_ready_names_what_is_missing(monkeypatch, tmp_path):
+    units = {u: ("inactive", "disabled") for u in paseo_coo.OLD_UNITS}
+    monkeypatch.setattr(paseo_coo, "old_coo", lambda: None)
+    monkeypatch.setattr(paseo_coo, "_out", lambda *c: (0, units[c[2]][c[1] == "is-enabled"], ""))
+    monkeypatch.setattr(paseo_coo, "SOMPONG_DIR", tmp_path)
+    monkeypatch.setattr(paseo_coo, "DB_URL_FILE", tmp_path / "url")
+    assert "is missing" in paseo_coo.not_ready()
+    (tmp_path / "url").touch()
+    (tmp_path / "channel").mkdir()
+    server = tmp_path / "channel/server.py"
+    server.write_text("")
+    assert "leave the messages" in paseo_coo.not_ready()
+    server.write_text("SOMPONG_DELIVERY")
+    assert paseo_coo.not_ready() is None
+    for unit in paseo_coo.OLD_UNITS:
+        for bad in (("active", "disabled"), ("inactive", "enabled")):
+            units[unit] = bad
+            assert unit in paseo_coo.not_ready()
+        units[unit] = ("inactive", "disabled")
+
+
 @pytest.mark.parametrize("active,tmux,ok", [
     ("inactive", (1, "", "can't find session: sompong"), True), ("active", (1, "", "can't find session"), False),
     ("", (1, "", "can't find session"), False), ("inactive", (0, "", ""), False), ("inactive", (1, "", "odd"), False)])

@@ -34,6 +34,7 @@ LOCKS_DIR = ROOT / "state" / "locks"
 COO_DIR = Path(os.environ.get("ORG_PASEO_COO_DIR", "/var/lib/org-paseo-coo"))
 SOMPONG_DIR = Path(os.environ.get("SOMPONG_DIR", "/opt/MoonieXHQ/Projects/MoonieX/SomPong"))
 USER = os.environ.get("SOMPONG_USER", "sompong")
+DB_URL_FILE = Path("/run/sompong-coo/org-db.url")
 OLD_UNITS = ("mooniex-sompong.service", "org-sompong-agy-fallback.service")
 SID_RE = re.compile(r"[0-9a-f]{8}")
 
@@ -107,8 +108,10 @@ def not_ready() -> str | None:
         _, enabled, _ = _out("systemctl", "is-enabled", unit)
         if active not in ("inactive", "failed") or enabled in ("enabled", "enabled-runtime"):
             return f"{unit} is {active}, {enabled}; stop and disable it first"
-    if not Path("/run/sompong-coo/org-db.url").is_file():
-        return "/run/sompong-coo/org-db.url is missing (start sompong-coo-cred.service)"
+    if not DB_URL_FILE.is_file():
+        return f"{DB_URL_FILE} is missing (start sompong-coo-cred.service)"
+    if "SOMPONG_DELIVERY" not in (SOMPONG_DIR / "channel" / "server.py").read_text(encoding="utf-8"):
+        return f"{SOMPONG_DIR} has no channel/server.py that can leave the messages to the bridge"
     return None
 
 
