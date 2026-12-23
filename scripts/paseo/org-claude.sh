@@ -23,13 +23,15 @@ fi
 unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
 # Paseo asks claude to allow switching permissions off. A Project Head never may.
 ARGV=()
-model="" prev="" has_fallback=0
+model="" prev="" has_fallback=0 effort_chosen=0
 for a in "$@"; do
   case "$a" in
     --model=*) model="${a#--model=}" ;;
     --fallback-model | --fallback-model=*) has_fallback=1 ;;
+    --effort | --effort=* | --thinking=disabled) effort_chosen=1 ;;
   esac
   [ "$prev" != --model ] || model="$a"
+  [ "$prev $a" != "--thinking disabled" ] || effort_chosen=1
   prev="$a"
   case "$a" in
     --dangerously-skip-permissions | --allow-dangerously-skip-permissions) ;;
@@ -54,6 +56,16 @@ if org_flag ORG_PH_AGY_BRAIN; then
   exit 2
 fi
 cxo_ph_gate
+# After a switch of AI back to Claude, Paseo starts claude with no effort. A
+# Project Head then runs at its role's (the source spawn_ph uses). An effort or
+# "thinking off" chosen in the chat is in the arguments and wins.
+if [ "$effort_chosen" = 0 ]; then
+  effort="$(cd "$ROOT" && "$PH_PY" -c 'from tools.spawn_ph import _ph_engine; print(_ph_engine()[1])' 2>/dev/null || true)"
+  case "$effort" in
+    low | medium | high | xhigh | max) set -- "$@" --effort "$effort" ;;
+    *) echo "org-claude: cannot read the role's effort; starting without one" >&2 ;;
+  esac
+fi
 
 LOCKS="$ROOT/state/locks"
 caller_umask="$(umask)"

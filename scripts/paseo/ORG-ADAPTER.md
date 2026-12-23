@@ -18,6 +18,20 @@ and ordinary Paseo chats are untouched. Claims that exist stay held until their 
 
 Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` override the daemon home and CLI.
 
+## From a C-level on another host (Mac only)
+
+On Contabo: `bash scripts/spawn-ph.sh --host mac --runner paseo --project <Name> --kind ... --brief ...`, or
+`bash scripts/hub/org-python.sh -m tools.spawn_ph mesh --host mac --project <Name> --runner paseo`.
+
+- Same gates, claim, owner record and fixed brief stub as the tmux mesh spawn; the Paseo preflight runs on
+  the Mac before any claim. winbox is refused. A Mac checkout without this refuses the request and starts
+  nothing.
+- Send the brief as a letter: `send_to_cxo` to `project_head-<sid>`. It needs `ORG_MESH_DISPATCH=1` in the
+  sender's environment and works on the host that started the PH (record
+  `state/locks/project_head-<sid>.remote`). The Mac accepts it from the owner's lane only, stores it, then queues
+  a wake in the chat. A tmux Project Head on another host is briefed with `SendMessage` (Remote Control), which
+  a Paseo chat does not have.
+
 ## How it behaves
 
 - Gates: the same claim lock, one PH per project, owner record, brief and resource gate. A spawn is refused
@@ -54,6 +68,9 @@ deny, subagent, swarm). AGY stays off until the `.env` guard is merged. An AGY t
 - A PH gets no `CTO_SESSION_ID`, so the daemon's own environment must hold none of these and no secret: every
   agent and terminal inherits it.
 - `ORG_DB_URL` stays readable from the session's own shell, as in tmux.
+- After a switch of AI (measured on the Mac, 23 Dec: Claude to AGY to Claude), Paseo starts claude without an
+  effort. The wrapper then adds the role's. An effort or "thinking off" chosen in the chat wins; choosing
+  the default (`auto`) also gives the role's effort.
 - After a switch of AI, Paseo hands over only the tail of the chat (80 rows, 100,000 characters in source commit
   74b33f8). The start of a task is often gone. The session keeps `state/handoff/<role>-<sid>.md`, rewritten
   after each step, with no secrets: goal and who asked; task ids, branch and PR; what is verified and what is
@@ -70,7 +87,7 @@ deny, subagent, swarm). AGY stays off until the `.env` guard is merged. An AGY t
 
 ## Not covered yet
 
-C-levels and workers; spawn over the mesh or by card; Windows; `--resume` of a Paseo PH (reopen its chat
+C-levels and workers; spawn by card; Windows; `--resume` of a Paseo PH (reopen its chat
 instead); SafeRestart (`tools/restart_run.py`) does not see it; no tmux-style session name, tab or Remote
 Control row, and `live-sessions.sh` may show it under another name; per-session memory scope; the session cap
 and `session_gc` count launcher locks only; `escalation_watch._ph_locks` sees launcher locks only;

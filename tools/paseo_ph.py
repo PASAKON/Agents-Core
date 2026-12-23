@@ -53,6 +53,9 @@ def _cli() -> str:
 
 def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
     env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
+    # The CLI is a `#!/usr/bin/env node` script. An ssh forced command (the mesh)
+    # has a short PATH without Homebrew; appended, so a node already there wins.
+    env["PATH"] = os.pathsep.join(filter(None, (env.get("PATH"), "/opt/homebrew/bin", "/usr/local/bin")))
     try:
         n = 1 if args[0] == "run" else 2  # --home goes right after the subcommand
         return subprocess.run([_cli(), *args[:n], "--home", str(home()), *args[n:]],

@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -530,3 +531,71 @@ def test_acp_filter_keeps_mode_default(tmp_path):
     got = [json.loads(line) for line in r.stdout.splitlines()]
     assert sorted(m["id"] for m in got if "method" in m) == [1, 4, 5]
     assert sorted(m["id"] for m in got if "error" in m) == [2, 3]
+
+
+# --- the role's effort, when Paseo passes none (after a switch of AI) --------
+
+@pytest.fixture(scope="module")
+def ph_repo(tmp_path_factory):
+    """A copy of the repo code where the wrapper's whole Project Head path runs. The gates, the MCP set,
+    the hub and claude are stubs; the effort is read by the real code from the copy's policies."""
+    root = tmp_path_factory.mktemp("repo")
+    for name in ("scripts", "tools", "lib", "policies", "config"):
+        shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__", "app"))
+    (root / "state" / "locks").mkdir(parents=True)
+    (root / "scripts" / "lib" / "ph-prepare.sh").write_text(
+        f'org_flag() {{ false; }}\ncxo_ph_gate() {{ PH_PY="{sys.executable}"; }}\n'
+        'cxo_mcp_setup() { ALLOWED=Bash; CHROME_ARGS=(); }\n')
+    (root / "scripts" / "lib" / "coo_host.py").write_text("")
+    (root / "scripts" / "hub" / "with-org-db-env.sh").write_text('exec "$@"\n')
+    (root / "claude").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    (root / "claude").chmod(0o755)
+    (root / "org-on").write_text("")
+    return root
+
+
+def ph_claude(root, *args):
+    env = {"PATH": os.environ["PATH"], "HOME": str(root), "ORG_PASEO_HOME": str(root),
+           "ORG_CLAUDE_BIN": str(root / "claude"), "ORG_PASEO_PH": SID, "CXO_ROLE": PH, "CXO_SESSION_ID": SID}
+    r = subprocess.run(["bash", str(root / "scripts" / "paseo" / "org-claude.sh"), *args],
+                       capture_output=True, text=True, env=env, cwd=root, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.splitlines(), r.stderr
+
+
+def efforts(argv):
+    return [a if "=" in a else argv[i + 1] for i, a in enumerate(argv)
+            if a == "--effort" or a.startswith("--effort=")]
+
+
+def role_effort():
+    return spawn_ph._ph_engine()[1]
+
+
+def test_a_missing_effort_becomes_the_roles(ph_repo):
+    argv, stderr = ph_claude(ph_repo, "--model", "claude-x")
+    assert efforts(argv) == [role_effort()] and "effort" not in stderr
+
+
+@pytest.mark.parametrize("args,left", [(("--effort", "low"), ["low"]), (("--effort=low",), ["--effort=low"]),
+                                       (("--thinking=disabled",), []), (("--thinking", "disabled"), [])])
+def test_what_the_chat_chose_wins(ph_repo, args, left):
+    argv, _ = ph_claude(ph_repo, *args)
+    assert efforts(argv) == left
+
+
+def test_a_role_effort_that_cannot_be_read_warns_once_and_starts(ph_repo, tmp_path):
+    root = tmp_path / "repo"
+    shutil.copytree(ph_repo, root)
+    (root / "policies" / "agents.yaml").write_text("roles: {}\n")
+    argv, stderr = ph_claude(root, "--model", "claude-x")
+    assert efforts(argv) == [] and argv[:2] == ["--model", "claude-x"]
+    assert stderr.count("cannot read the role's effort") == 1
+
+
+def test_a_plain_chat_gets_its_arguments_untouched(ph_repo):
+    args = ["--model", "claude-x", "--permission-mode=bypassPermissions", "--verbose"]
+    env = {"PATH": os.environ["PATH"], "HOME": str(ph_repo), "ORG_CLAUDE_BIN": str(ph_repo / "claude")}
+    r = subprocess.run(["bash", str(ph_repo / "scripts" / "paseo" / "org-claude.sh"), *args],
+                       capture_output=True, text=True, env=env, timeout=60)
+    assert r.stdout.splitlines() == args and r.stderr == ""
