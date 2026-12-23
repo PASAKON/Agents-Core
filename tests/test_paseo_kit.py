@@ -384,6 +384,9 @@ def test_mac_round_trip(box):
 
 @needs_node
 def test_contabo_round_trip(box):
+    dropin = box.units / "mooniex-paseo.service.d" / "path.conf"
+    dropin.parent.mkdir()
+    dropin.write_text("[Service]\nEnvironment=PATH=/old\n")
     box.as_contabo()
     box.fake_node_download()
     first = box.run("contabo.sh", "install", *VPS)
@@ -408,6 +411,8 @@ def test_contabo_round_trip(box):
     assert again.returncode == 0 and "kept" in again.stdout
 
     unit = (box.units / "mooniex-paseo.service").read_text()
+    assert "/root/.local/bin" in next(x for x in unit.splitlines() if x.startswith("Environment=PATH="))
+    assert not dropin.parent.exists()     # it would hide the unit's own PATH
     for line in ("MemoryMax=2560M", "MemorySwapMax=256M", "OOMPolicy=continue", "OOMScoreAdjust=500",
                  "TasksMax=512", "CPUWeight=50", "StartLimitIntervalSec=0", "RestartSec=60", "ExecStartPre=/usr/bin/tmux list-sessions"):
         assert line in unit
