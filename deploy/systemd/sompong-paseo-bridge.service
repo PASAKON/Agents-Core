@@ -1,0 +1,29 @@
+[Unit]
+Description=LINE and Telegram messages from the SomPong inbox to the COO's chat in Paseo
+After=sompong-inbox.service mooniex-paseo.service
+
+[Service]
+Type=simple
+# Root, because only root may talk to the Paseo daemon. So it runs the root-owned release that
+# scripts/sompong-inbox-deploy.sh makes, never the SomPong repo, which `sompong` can write.
+# It holds no key. It takes no message until tools/paseo_coo.py has given the chat the COO's role.
+User=root
+Group=root
+WorkingDirectory=/opt/sompong-inbox/current
+StateDirectory=sompong-paseo-bridge
+StateDirectoryMode=0700
+UMask=0077
+Environment=HOME=/var/lib/sompong-paseo-bridge
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=ORG_PASEO_HOME=/opt/mooniex-paseo/home
+Environment=SOMPONG_INBOX_SOCKET=/var/lib/sompong-inbox/inbox.sock
+ExecStart=/usr/bin/python3 -m bridge
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
