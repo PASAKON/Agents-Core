@@ -25,3 +25,24 @@ room_limit() {
   [ -z "$service" ] || ROOM+=(-p "BindsTo=$service" -p "After=$service")
   ROOM+=(--)
 }
+
+# latest_model <claude's arguments>: sets ARGS to them, with the newest model of the same family.
+# Paseo keeps the model a chat was started with and names it again each time the chat opens, and its own list
+# is older than the newest release. claude's aliases follow each release. Any other model stays as it is,
+# and claude ends with an error for one it does not know.
+latest_model() {
+  ARGS=()
+  local a prev="" flag value
+  for a in "$@"; do
+    flag="" value=""
+    case "$a" in --model=*) flag=--model= value="${a#--model=}" ;; esac
+    if [ "$prev" = --model ]; then value="$a"; fi
+    prev="$a"
+    case "$value" in
+      claude-opus-*) a="${flag}opus[1m]" ;;
+      claude-sonnet-*) a="${flag}sonnet" ;;
+      claude-haiku-*) a="${flag}haiku" ;;
+    esac
+    ARGS+=("$a")
+  done
+}
