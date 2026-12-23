@@ -240,8 +240,8 @@ else:
     print('role ' + role + ' is not a C-level role', file=sys.stderr)
     sys.exit(2)
 r = get_role(role)
-model = r.get('model') or 'claude-opus-5-5[1m]'
-fallback = r.get('fallback_model') or 'claude-fable-5'
+model = r.get('model') or 'opus[1m]'
+fallback = r.get('fallback_model') or 'fable'
 effort = r.get('effort') or 'xhigh'
 print(display, model, fallback, effort, sep='\t')
 '@

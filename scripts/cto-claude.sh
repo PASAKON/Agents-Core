@@ -441,7 +441,7 @@ disown $!
 IFS=' ' read -r CTO_MODEL CTO_FALLBACK CTO_EFFORT CTO_NAME <<<"$(source "$ROOT/.venv/bin/activate" 2>/dev/null && python3 -c "
 from lib.config import persona_for, clevel_name, role as get_role
 r = get_role('cto')
-print(r.get('model') or 'claude-opus-5-5[1m]', r.get('fallback_model') or 'claude-fable-5', r.get('effort') or 'medium', clevel_name('cto', persona_for('cto')))
+print(r.get('model') or 'opus[1m]', r.get('fallback_model') or 'fable', r.get('effort') or 'medium', clevel_name('cto', persona_for('cto')))
 ")"
 
 MODEL_ARGS=(--model "$CTO_MODEL" --fallback-model "$CTO_FALLBACK" --effort "$CTO_EFFORT")

@@ -175,7 +175,7 @@ else:
     display = display_for(role)
     name = clevel_name(role, persona_for(role))
 r = get_role(role)
-model = r.get('model') or 'claude-opus-5-5[1m]'
+model = r.get('model') or 'opus[1m]'
 effort = r.get('effort') or 'medium'
 print(display, model, effort, name, sep='\t')   # C-level name last: empty for a PH
 ")"
@@ -718,7 +718,7 @@ fi
 ) >/dev/null 2>&1 </dev/null &
 disown $!
 
-MODEL_ARGS=(--model "$MODEL" --fallback-model 'claude-fable-5' --effort "$EFFORT")
+MODEL_ARGS=(--model "$MODEL" --fallback-model 'fable' --effort "$EFFORT")
 
 # Without --strict-mcp-config the session ALSO loads Agents/.mcp.json,
 # ~/.claude.json and every enabled plugin's servers — ~13 servers and

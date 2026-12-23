@@ -647,5 +647,5 @@ def test_a_project_head_runs_opus_at_medium():
     # medium effort. cxo-claude.sh passes these two fields as --model/--effort.
     from lib.config import role as get_role
     r = get_role(PH)
-    assert (r["model"], r["effort"]) == ("claude-opus-5-5[1m]", "medium")
-    assert (get_role("cto")["model"], get_role("cto")["effort"]) == ("claude-opus-5-5[1m]", "medium")
+    assert (r["model"], r["effort"]) == ("opus[1m]", "medium")
+    assert (get_role("cto")["model"], get_role("cto")["effort"]) == ("opus[1m]", "medium")

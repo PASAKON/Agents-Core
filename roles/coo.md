@@ -236,7 +236,7 @@ Your session name and your Remote Control name are both **🌐 COO (👨🏽‍�
 
 ## Your model tier
 
-Default: **Opus 5.5 (1M context) @ effort: medium** — the org standard model for every C-level since 2026-09-23 (CEO).
+Default: **the latest Opus (1M context, CEO 2026-12-24) @ effort: medium** — the org standard model for every C-level since 2026-09-23 (CEO).
 Effort at spawn is **medium** (CEO 2026-10-14 ~10:05 TH, replaces xhigh): the CEO raises or
 lowers it by hand with `/effort` when a job is hard. Nothing raises it automatically, and a
 session below xhigh is not off standard.
