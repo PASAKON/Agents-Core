@@ -43,7 +43,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from lib import db, mesh, pane_screen, portfolio, wake_backoff
+from lib import db, mesh, org_flags, pane_screen, portfolio, wake_backoff
 from lib.notify import info, success, warn, error
 from lib.config import host as get_host, hosts as all_hosts, self_host
 from tools.worker_reap import (_cleanup_tmux_ttyd, _pid_alive, close_dev,
@@ -856,8 +856,10 @@ def _collect_letters() -> list[dict]:
     dial here (the Mac has no mesh key for Contabo) can only leave the row, as a
     Project Head's reply to its owner does. Local: nothing is dialled. The verb's own
     slot and status check keep a letter from being written twice when the sender dials
-    at the same moment. Off unless ORG_MESH_DISPATCH is on."""
-    if not mesh.enabled():
+    at the same moment. Its own switch, `/etc/org-flags/ORG_LETTER_COLLECT` on the host
+    that collects, default off: ORG_MESH_DISPATCH would also start `_retry_letters`,
+    which dials for every old pending letter."""
+    if not org_flags.on("ORG_LETTER_COLLECT"):
         return []
     here = self_host()
     done = []

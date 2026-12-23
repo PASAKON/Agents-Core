@@ -586,7 +586,9 @@ def test_a_ph_reply_is_refused_when_the_ledger_cannot_say_where_the_owner_is(mon
         sc.send("cmo", "answer")
 
 
-def test_the_watchdog_collects_letters_left_for_this_host(monkeypatch, flag_on):
+def test_the_watchdog_collects_letters_left_for_this_host(monkeypatch):
+    """With the mesh flag off, so nothing old is retried."""
+    monkeypatch.setenv("ORG_LETTER_COLLECT", "1")
     fake = _install(monkeypatch, _ok)
     _as_host(monkeypatch, "contabo")
     left = _letter()
@@ -598,7 +600,7 @@ def test_the_watchdog_collects_letters_left_for_this_host(monkeypatch, flag_on):
     assert watchdog._collect_letters() == []
 
 
-def test_the_watchdog_collects_nothing_with_the_flag_off(monkeypatch):
+def test_the_mesh_flag_alone_collects_nothing(monkeypatch, flag_on):
     _no_mesh(monkeypatch)
     _as_host(monkeypatch, "contabo")
     _letter()
