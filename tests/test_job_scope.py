@@ -89,7 +89,7 @@ time.sleep({hold})'"""
 
 
 @pytest.mark.skipif(_root() is None, reason="needs Linux with systemd and root")
-def test_real_limits_a_job_dies_alone_and_the_room_keeps_answering(tmp_path):
+def test_real_limits_the_biggest_job_dies_and_the_room_keeps_answering(tmp_path):
     root, sid = _root(), uuid.uuid4().hex[:8]
     slice_, room = f"orgjobs-test_{sid}.slice", f"org-test-{sid}"
     ticks = tmp_path / "ticks"
@@ -116,11 +116,12 @@ def test_real_limits_a_job_dies_alone_and_the_room_keeps_answering(tmp_path):
             [*root, "systemd-run", "--scope", "--quiet", "--collect", "--unit", room, "-p", "MemoryHigh=60M",
              "-p", "MemoryMax=100M", "--", "bash", "-c", f"while sleep 0.1; do echo t >>{ticks}; done"]))
         wait_for(ticks)
-        small = job(HOG.format(mb=150, mark=tmp_path / "small", hold=30))
+        # Far below half the limit: the kernel kills the biggest process, which must be the other one.
+        small = job(HOG.format(mb=70, mark=tmp_path / "small", hold=30))
         procs.append(small)
         wait_for(tmp_path / "small")
         cgroup = run("systemctl", "show", "-p", "MemoryCurrent", "--value", slice_).stdout.strip()
-        assert int(cgroup) > 140 * 1048576, "the job is not counted in the slice"
+        assert int(cgroup) > 65 * 1048576, "the job is not counted in the slice"
         before = ticks.read_text().count("t")
         big = job(HOG.format(mb=600, mark=tmp_path / "big", hold=30))
         procs.append(big)
@@ -129,7 +130,7 @@ def test_real_limits_a_job_dies_alone_and_the_room_keeps_answering(tmp_path):
         time.sleep(1)
         assert ticks.read_text().count("t") >= before + 5, "the room stopped answering"
         assert run("systemctl", "is-active", f"{room}.scope").stdout.strip() == "active"
-        assert small.poll() is None, "the other job died too"
+        assert small.poll() is None, "the smaller job died too"
         run("journalctl", "--sync")
         log = run("journalctl", "-b", "--no-pager", "-o", "cat", "_PID=1").stdout
         assert f"org job test_{sid}" in log and "bytearray" not in log, "systemd logged the command"
