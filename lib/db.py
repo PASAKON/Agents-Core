@@ -383,6 +383,8 @@ _HOSTS_JOIN_MIGRATION = [
 # A row written before this column has from_host NULL and is retried by nobody.
 _LETTERS_MIGRATION = [
     ("from_host", "TEXT"),
+    ("kind", "TEXT"),   # the envelope kind and prio the sender gave; NULL = none given
+    ("prio", "TEXT"),
 ]
 
 # live_sessions.verified (M8, 2026-10-14): true when the session's tmux name, not
@@ -1610,18 +1612,35 @@ def create_letter(
     from_role: str | None = None,
     from_session: str | None = None,
     from_host: str | None = None,
+    kind: str | None = None,
+    prio: str | None = None,
 ) -> int:
+    """`kind` and `prio` are dropped while the hub's table has no such columns."""
     ts = now_iso()
+    values = {"to_host": to_host, "to_role": to_role, "to_session": to_session, "from_role": from_role,
+              "from_session": from_session, "from_host": from_host, "body": body, "status": "pending",
+              "created_at": ts, "attempts": 0}
     with get_conn() as conn:
+        if (kind or prio) and _letters_have_kind(conn):
+            values.update(kind=kind, prio=prio)
         row = conn.execute(
-            """INSERT INTO letters
-                 (to_host,to_role,to_session,from_role,from_session,from_host,body,status,created_at,attempts)
-               VALUES (?,?,?,?,?,?,?,?,?,?)
-               RETURNING id""",
-            (to_host, to_role, to_session, from_role, from_session, from_host, body,
-             "pending", ts, 0),
+            f"INSERT INTO letters ({','.join(values)}) VALUES ({','.join('?' * len(values))}) RETURNING id",
+            tuple(values.values()),
         ).fetchone()
     return row["id"]
+
+
+def _letters_have_kind(conn) -> bool:
+    return {"kind", "prio"} <= {r["name"] for r in conn.execute("PRAGMA table_info(letters)").fetchall()}
+
+
+def letters_carry_kind() -> bool:
+    """Whether a letter to another host keeps its kind and prio. Never raises."""
+    try:
+        with get_conn() as conn:
+            return _letters_have_kind(conn)
+    except Exception:  # noqa: BLE001 -- only decides a note to the sender
+        return False
 
 
 def get_letter(letter_id: int) -> dict | None:

@@ -81,7 +81,7 @@ def reconcile(apply: bool = False) -> dict:
                 continue
 
             checked += 1
-            if tmux_lock_live(role, sid) or (role == "project_head" and paseo_ph.alive(sid)):
+            if tmux_lock_live(role, sid) or paseo_ph.alive(sid, role=role):
                 continue
 
             marked.append((role, sid))

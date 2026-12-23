@@ -36,7 +36,11 @@ process ends, so archive it (`paseo archive <agent id>`) before you start the ro
 Stop the Paseo service first, so that no second session can run. Then move
 `state/locks/<role>-<id>.paseo` away and start the role in tmux.
 
-Not built yet: wake and liveness for letters, resume after a reboot, a memory limit per room, handover from the
+Letters reach it like any other C-level, and wake its chat. `live-sessions.sh` lists it only while its claude
+process runs: Paseo closes an idle chat, and the next letter opens it again. SomPong's `read_session` cannot show
+it, because there is no pane.
+
+Not built yet: resume after a reboot, a memory limit per room, handover from the
 old session.
 
 ## From a C-level on another host (Mac only)
