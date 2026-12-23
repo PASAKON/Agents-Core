@@ -1188,7 +1188,7 @@ def _launch_ph_tmux(sid: str, command: str) -> None:
     spawn_ph.dismiss_mcp_screen(name)
 
 
-def verb_spawn_ph(lane: str, owner_sid: str, project: str) -> dict:
+def verb_spawn_ph(lane: str, owner_sid: str, project: str, runner: str = "tmux") -> dict:
     """Start a Project Head for C-level `lane`-`owner_sid` on this host (M13c).
     The gates, the claim and the owner record are tools.spawn_ph.spawn_from_mesh's.
     Windows: the window comes from a one-shot interactive scheduled task, which
@@ -1196,7 +1196,11 @@ def verb_spawn_ph(lane: str, owner_sid: str, project: str) -> dict:
     Mac (ADR 0034): a detached tmux session, `via: "tmux"`; no CEO hold. Linux is
     refused: it spawns locally or by card. The dispatching side's C-level check
     (`python -m tools.spawn_ph mesh`) and the dispatch key are the authority for
-    the owner; the verb takes no text for the brief."""
+    the owner; the verb takes no text for the brief.
+    A 4th argument `paseo` (Mac only) starts it in the Paseo daemon, `via: "paseo"`;
+    a node that predates it refuses the argument count."""
+    if runner == "paseo" and _os_name() != "darwin":
+        raise Refusal("spawn_ph runner paseo runs on the Mac only")
     if _is_windows():
         launch, windows, via = _launch_ph_schtask, True, "schtask"
     elif _os_name() == "darwin":
@@ -1204,6 +1208,9 @@ def verb_spawn_ph(lane: str, owner_sid: str, project: str) -> dict:
     else:
         raise Refusal("spawn_ph over the mesh runs on winbox and the Mac only; Linux spawns locally or by card")
     from tools import spawn_ph
+    how = {"launch": launch, "windows": windows}
+    if runner == "paseo":
+        how, via = {"windows": False, "runner": "paseo"}, "paseo"
     key = f"ph:{_self_host()}:{project.casefold()}:start"
     # This slot is what keeps two calls for one project from both passing the "already
     # held" check on Windows, where spawn_ph's flock is a no-op; on the Mac it also
@@ -1212,7 +1219,7 @@ def verb_spawn_ph(lane: str, owner_sid: str, project: str) -> dict:
     if token is None:
         raise Refusal(f"spawn_ph: another start of project {project} is in progress on this host")
     try:
-        result = spawn_ph.spawn_from_mesh(project, lane, owner_sid, launch=launch, windows=windows)
+        result = spawn_ph.spawn_from_mesh(project, lane, owner_sid, **how)
     except spawn_ph.Refused as e:
         raise Refusal(str(e)) from e
     finally:
@@ -1806,6 +1813,8 @@ def _check_args(verb: str, args: list[str]) -> tuple:
     if verb == "start_clevel":
         return _parse_start_clevel(args)
     spec = _ARGSPEC[verb]
+    if verb == "spawn_ph" and len(args) == 4 and args[3] == "paseo":   # the optional runner
+        spec = (*spec, re.compile("paseo"))
     if len(args) != len(spec):
         raise Refusal(f"{verb} takes {len(spec)} argument(s), got {len(args)}")
     for arg, pattern in zip(args, spec):

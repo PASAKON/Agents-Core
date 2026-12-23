@@ -18,6 +18,16 @@ and ordinary Paseo chats are untouched. Claims that exist stay held until their 
 
 Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` override the daemon home and CLI.
 
+## From a C-level on another host (Mac only)
+
+On Contabo: `bash scripts/spawn-ph.sh --host mac --runner paseo --project <Name> --kind ... --brief ...`, or
+`bash scripts/hub/org-python.sh -m tools.spawn_ph mesh --host mac --project <Name> --runner paseo`.
+
+- Same gates, claim, owner record and fixed brief stub as the tmux mesh spawn; the Paseo preflight runs on
+  the Mac before any claim. winbox is refused. A Mac checkout without this refuses the request and starts
+  nothing.
+- The owner has no route to it from another host: a Paseo chat has no Remote Control row.
+
 ## How it behaves
 
 - Gates: the same claim lock, one PH per project, owner record, brief and resource gate. A spawn is refused
@@ -70,7 +80,7 @@ deny, subagent, swarm). AGY stays off until the `.env` guard is merged. An AGY t
 
 ## Not covered yet
 
-C-levels and workers; spawn over the mesh or by card; Windows; `--resume` of a Paseo PH (reopen its chat
+C-levels and workers; spawn by card; Windows; `--resume` of a Paseo PH (reopen its chat
 instead); SafeRestart (`tools/restart_run.py`) does not see it; no tmux-style session name, tab or Remote
 Control row, and `live-sessions.sh` may show it under another name; per-session memory scope; the session cap
 and `session_gc` count launcher locks only; `escalation_watch._ph_locks` sees launcher locks only;
