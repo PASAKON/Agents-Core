@@ -391,12 +391,12 @@ def _switch(h: Handover, wait_s: float) -> str:
             + _open_row(h))
 
 
-def back(h: Handover, old: bool = False) -> str:
+def back(h: Handover, old: bool = False, wait_s: float = START_WAIT_S) -> str:
     with _only_one(h):
-        return _back(h, old)
+        return _back(h, old, wait_s)
 
 
-def _back(h: Handover, old: bool) -> str:
+def _back(h: Handover, old: bool, wait_s: float) -> str:
     state = h.need("granted", "switching")
     rooms = paseo_clevel.tmux_rooms(h.role)
     if rooms:
@@ -409,6 +409,13 @@ def _back(h: Handover, old: bool) -> str:
             raise Refused("the Paseo chat's conversation is not recorded; use --old") from e
         if not session_digest.UUID_RE.fullmatch(conversation):
             raise Refused("the recorded conversation id is damaged; use --old")
+    # A daemon that just started needs minutes to answer. Without its answer nothing proves the chat closed.
+    end = time.monotonic() + wait_s
+    while not (_answers(state["agent"]) or _gone(state["agent"])):
+        if time.monotonic() >= end:
+            raise Refused(f"{h.name}: Paseo did not answer within {wait_s:g} s; nothing was changed. "
+                          "Start mooniex-paseo.service, then run this again")
+        time.sleep(5)
     h.save({**state, "phase": "switching"})   # the wrapper refuses the chat from here
     _return_to_tmux(h, state, conversation)
     return f"{h.name} is back in tmux with conversation {conversation}" + _open_row(h)
