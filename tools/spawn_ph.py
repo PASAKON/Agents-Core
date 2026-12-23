@@ -870,7 +870,12 @@ def _dispatch_ph(host: str, lane: str, sid: str, project: str, runner: str) -> d
             return mesh.dispatch(host, "spawn_ph", lane, sid, project)
         reply = mesh.dispatch(host, "spawn_ph", lane, sid, project, runner, timeout=PASEO_MESH_TIMEOUT_S)
     except mesh.MeshUnreachable as e:
-        raise Refused(f"{host} did not answer over the mesh: {e}") from e
+        why = f"{host} did not answer over the mesh: {e}"
+        if runner != "tmux":     # the start may outlast the call, and then no owner record exists here
+            why += (f". The Project Head may have started all the same: look for {project} in the chats of "
+                    f"{host} in the Paseo app. If it is there, archive it before starting again, because "
+                    "this host has no record of it and cannot send it a brief")
+        raise Refused(why) from e
     if reply.get("ok"):
         _record_remote_ph(host, lane, sid, str(reply["result"]["session_id"]))
     elif "takes 3 argument(s), got 4" in str(reply.get("error")):

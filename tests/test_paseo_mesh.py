@@ -74,6 +74,15 @@ def test_a_node_that_predates_the_runner_refuses_and_starts_nothing(clevel, monk
                                    timeout=spawn_ph.PASEO_MESH_TIMEOUT_S)
 
 
+@pytest.mark.parametrize("runner, warns", [("paseo", True), ("tmux", False)])
+def test_no_answer_says_that_a_paseo_start_may_have_worked(clevel, monkeypatch, capsys, runner, warns):
+    monkeypatch.setattr(mesh, "dispatch", Mock(side_effect=mesh.MeshUnreachable("timed out")))
+    assert spawn_ph.main(["mesh", "--host", "mac", "--project", "PaseoTest", "--runner", runner]) == 1
+    err = capsys.readouterr().err
+    assert "mac did not answer over the mesh: timed out" in err
+    assert ("may have started" in err and "PaseoTest" in err and "archive it" in err) is warns
+
+
 def test_the_mesh_command_without_a_runner_sends_the_same_request_as_before(clevel):
     assert spawn_ph.main(["mesh", "--host", "mac", "--project", "LuminaSkies", "--runner", "tmux"]) == 0
     clevel.assert_called_once_with("mac", "spawn_ph", "cto", OWNER, "LuminaSkies")
