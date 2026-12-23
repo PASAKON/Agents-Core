@@ -122,3 +122,43 @@ def test_windows_resume_wiring():
     assert '[Console]::Error.WriteLine' in block and 'exit 2' in block
     assert code.index('$RemainingArgs[$i] = $resumeTarget') < code.index('New-Item')
     assert '--fork-session' in code
+
+
+PASEO = '856c6973-1111-4222-8333-ae055787bd8d'      # made by Paseo: does not end in the org id
+
+
+@pytest.mark.parametrize('resume,uuid,env,want', [
+    ('7bc6c57d', PASEO, {}, '7bc6c57d'),
+    ('7bc6c57d', PASEO, {'CXO_SESSION_ID': '7bc6c57d'}, '7bc6c57d'),
+    ('7bc6c57d', PASEO, {'CXO_SESSION_ID': '0badc0de'}, '7bc6c57d'),        # inherited from a parent shell
+    (UUID, UUID, {'CXO_SESSION_ID': '0badc0de'}, 'abcd1234'),               # as before
+    ('abcd1234', UUID, {}, 'abcd1234'),
+    (UUID, UUID, {'CXO_SESSION_ID': 'fresh'}, 'fresh'),
+])
+def test_a_resumed_session_keeps_its_org_id(tmp_path, resume, uuid, env, want):
+    """The launcher's own lines, from the arguments to the flags claude gets."""
+    code = (ROOT / 'scripts/cxo-claude.sh').read_text()
+
+    def part(start, end):
+        return code[code.index(start):code.index(end, code.index(start))]
+
+    (tmp_path / 'scripts').mkdir()
+    (tmp_path / 'scripts/resolve-resume-id.sh').write_text(f'echo {uuid}\n')
+    fork = code[code.index('FORK_ARGS=()'):]
+    script = '\n'.join([
+        'set -euo pipefail', f'ROOT={tmp_path}', 'ROLE=cgo', 'SESSION_OVERRIDE=""', f'ARGS=(--resume {resume})',
+        part('RESUME_UUID=""\n', '# --- SomPong'),
+        part('if [ -n "$SESSION_OVERRIDE" ]; then\n  CXO_SESSION_ID=', 'export CXO_SESSION_ID\n'),
+        part('if [[ "$CXO_SESSION_ID" =~ ^[0-9a-f]{8}$ ]]; then\n  CXO_UUID=', 'if [ "${ORG_PH_SHELL:-0}" = 1 ]'),
+        'for a in "${ARGS[@]}"; do case "$a" in -r|--resume) FORK=--fork-session ;; esac; done',
+        'printf "%s\\n" "$CXO_SESSION_ID" "$CXO_UUID" "${ARGS[1]}" "$FORK"',
+    ])
+    assert '--fork-session' in fork
+    clean = {k: v for k, v in os.environ.items() if k not in ('CXO_SESSION_ID', 'TMUX')}
+    r = subprocess.run(['bash', '-c', script], env={**clean, **env}, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    sid, new, source, _ = r.stdout.split()
+    assert sid == want and source == uuid       # claude resumes the real conversation
+    # The fork gets a uuid that ends in the org id again, so the next resume by uuid is right too.
+    assert new == uuid if want == 'fresh' else new.endswith(want) and new != uuid
+    assert (tmp_path / f'state/locks/cgo-{want}.uuid').read_text().strip() == new
