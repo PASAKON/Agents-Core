@@ -107,7 +107,10 @@ case "${ARGS[0]:-}" in
       echo "  a short id is not a valid 'claude -r' target — refusing rather than silently opening a new session." >&2
       exit 1
     fi
-    CLAUDE_ARGS="-r $RESUME_TARGET"
+    # The org id goes on, not the uuid just checked: cxo-claude.sh resolves it the
+    # same way and keeps it as the session id. The tail of the uuid is that id only
+    # for a conversation the launcher itself made, not for one made by Paseo.
+    if [[ "$RESUME_ID" =~ ^[0-9a-f]{8}$ ]]; then CLAUDE_ARGS="-r $RESUME_ID"; else CLAUDE_ARGS="-r $RESUME_TARGET"; fi
     ;;
   --new|"") CLAUDE_ARGS="" ;;
   *) CLAUDE_ARGS="${ARGS[*]}" ;;

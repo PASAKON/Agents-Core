@@ -109,10 +109,12 @@ fi
 
 # Resolve explicit resume targets before any session or tab side effects.
 RESUME_UUID=""
+RESUME_SID=""      # the org id the caller resumed by, when it was not a conversation uuid
 for ((i=0; i<${#ARGS[@]}; i++)); do
   case "${ARGS[i]}" in
     -r|--resume)
       if ((i+1 < ${#ARGS[@]})) && [[ "${ARGS[i+1]}" != -* ]]; then
+        if [[ "${ARGS[i+1]}" =~ ^[0-9a-f]{8}$ ]]; then RESUME_SID="${ARGS[i+1]}"; else RESUME_SID=""; fi
         ARGS[i+1]="$(bash "$ROOT/scripts/resolve-resume-id.sh" "$ROLE" "${ARGS[i+1]}")" || exit 2
         RESUME_UUID="${ARGS[i+1]}"
         i=$((i+1))
@@ -300,6 +302,10 @@ fi
 # (ADR 2026-05-26, Decision 2) so the CEO's primary tab is never clobbered.
 if [ -n "$SESSION_OVERRIDE" ]; then
   CXO_SESSION_ID="$SESSION_OVERRIDE"
+elif [ -n "$RESUME_SID" ] && [ "${CXO_SESSION_ID:-}" != fresh ]; then
+  # `--resume <org id>` keeps that id. The uuid's tail is the org id only for a
+  # conversation this launcher made; one made by Paseo ends in anything.
+  CXO_SESSION_ID="$RESUME_SID"
 elif [ -n "$RESUME_UUID" ] && [ "${CXO_SESSION_ID:-}" != fresh ]; then
   CXO_SESSION_ID="$(printf '%s' "${RESUME_UUID: -8}" | tr '[:upper:]' '[:lower:]')"
 else
