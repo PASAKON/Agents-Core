@@ -89,6 +89,26 @@ def test_a_re_register_restamps_spawned_at_unless_told_to_keep_it(monkeypatch, k
     assert (row["spawned_at"][:10], row["host"]) == ("2026-01-01" if keep else "2026-01-02", "mac")
 
 
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("end", ["closed", "saved", "force_saved"])
+def test_a_session_that_starts_again_is_open_again(tmp_path, keep, end):
+    from tools import session_status
+    old, new = "11111111-2222-3333-4444-555555555555", "99999999-2222-3333-4444-555555555555"
+    file = tmp_path / "cmo-0a1b2c3d.uuid"
+    db_mod.register_cxo_session("cmo", "0a1b2c3d", host="contabo")
+    file.write_text(old)
+    session_status.record_close("cmo", "0a1b2c3d", end, note="why", locks_dir=tmp_path)
+    file.write_text(new)
+    assert session_status.resume_target("cmo", "0a1b2c3d", locks_dir=tmp_path) == old
+    db_mod.register_cxo_session("cmo", "0a1b2c3d", keep_spawned=keep)
+    row = session_status.get("cmo", "0a1b2c3d")
+    assert (row["status"], row["closed_at"], row["host"], row["note"]) == ("open", None, "contabo", "why")
+    # It may hold another conversation now; without the file the last close still answers.
+    assert session_status.resume_target("cmo", "0a1b2c3d", locks_dir=tmp_path) == new
+    file.unlink()
+    assert session_status.resume_target("cmo", "0a1b2c3d", locks_dir=tmp_path) == old
+
+
 _PRE_MIGRATION_DDL = """
 CREATE TABLE c_level_sessions (
     role             TEXT NOT NULL,

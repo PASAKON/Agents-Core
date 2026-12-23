@@ -44,7 +44,7 @@ class World:
 
 @pytest.fixture
 def world(paseo, monkeypatch, tmp_path):  # noqa: F811
-    from lib import resource_gate
+    from lib import db, resource_gate
     from tools import tmux_session
     monkeypatch.setattr(ho, "HANDOFF", tmp_path / "handoff")
     monkeypatch.setattr(ho, "LOCKS_DIR", paseo.locks)
@@ -81,6 +81,14 @@ def world(paseo, monkeypatch, tmp_path):  # noqa: F811
 
     monkeypatch.setattr(paseo_clevel.paseo_ph, "_run", run)
     monkeypatch.setattr(ho.subprocess, "run", kill)
+    w.rows, w.hub_works = [], True
+
+    def register(role, sid, host=None, keep_spawned=False):
+        if not w.hub_works:
+            raise OSError("hub")
+        w.rows.append((role, sid, keep_spawned))
+
+    monkeypatch.setattr(db, "register_cxo_session", register)
     monkeypatch.setattr(tmux_session, "create", create)
     return w
 
@@ -178,6 +186,73 @@ def test_switch_closes_the_old_one_first_and_keeps_the_id(world):
     assert world.log == ["kill", "reload"] and world.rooms == []
     assert world.claim.read_text() == AID and phase_of(world) == "granted"
     assert world.h.load()["old_uuid"] == OLD and world.uuid.read_text() == NEW
+    assert world.rows == [(ROLE, SID, True)]        # the old room's close had closed the row
+
+
+def test_a_hub_that_does_not_answer_is_said_and_undoes_nothing(world):
+    world.ready()
+    world.hub_works = False
+    assert "WARNING: its hub row is not open" in ho.switch(world.h)
+    assert phase_of(world) == "granted" and world.log == ["kill", "reload"]
+
+
+class Killed(BaseException):
+    """SIGTERM or SIGKILL: no handler of the switch runs."""
+
+
+@pytest.mark.parametrize("at,log", [
+    ("close", ["kill", "reload"]),              # before the old room closed
+    ("digest", ["kill", "reload"]),             # the role is empty
+    ("reload", ["kill", "reload"]),             # granted, the chat not restarted
+    ("tell", ["kill", "reload"]),               # restarted, not told
+    ("wait", ["kill", "reload"]),               # told, still starting: CTO's case of 23 Dec
+])
+def test_a_killed_switch_is_finished_by_running_it_again(world, monkeypatch, at, log):
+    world.ready()
+
+    def die(*a, **k):
+        raise Killed
+
+    with monkeypatch.context() as m:
+        if at == "close":
+            m.setattr(ho, "_close_old", die)
+        if at == "digest":
+            m.setattr(session_digest, "build", die)
+        if at == "reload":
+            real = paseo_clevel.paseo_ph._run
+            m.setattr(paseo_clevel.paseo_ph, "_run", lambda *a, **k: die() if a[1] == "reload" else real(*a, **k))
+        if at == "tell":
+            m.setattr(ho, "_tell", die)
+        if at == "wait":
+            world.starts = False
+            m.setattr(ho.time, "sleep", die)
+        with pytest.raises(Killed):
+            ho.switch(world.h)
+    if at == "wait":
+        world.uuid.write_text(NEW)
+    ho.switch(world.h)
+    told = [c for c in world.paseo.calls if c[:2] == ("agent", "send") or c[0] == "send"]
+    assert world.log == log and len(told) == 1
+    assert phase_of(world) == "granted" and world.rooms == [] and world.uuid.read_text() == NEW
+    assert world.claim.read_text() == AID and world.h.load()["old_uuid"] == OLD
+    assert "already runs" in ho.switch(world.h) and world.log == log
+
+
+def test_two_switches_never_run_at_once(world):
+    world.ready()
+    with ho._only_one(world.h), pytest.raises(ho.Refused, match="still running"):
+        ho.switch(world.h)
+    assert world.log == [] and phase_of(world) == "learning"
+
+
+def test_a_granted_switch_does_not_run_beside_a_tmux_room(world):
+    world.ready()
+    ho.switch(world.h)
+    world.uuid.unlink()
+    world.rooms.append(NAME)
+    with pytest.raises(ho.Refused, match="one session per C-level"):
+        ho.switch(world.h)
+    assert world.log == ["kill", "reload"]
 
 
 def test_an_old_session_that_does_not_close_keeps_the_role(world):
@@ -235,7 +310,7 @@ def test_back_keeps_the_chosen_conversation(world, old, conversation):
     ho.switch(world.h)
     ho.back(world.h, old)
     assert world.log[-2:] == ["archive", "tmux"] and world.uuid.read_text().strip() == conversation
-    assert phase_of(world) == "returned"
+    assert phase_of(world) == "returned" and world.rows == [(ROLE, SID, True)] * 2
     with pytest.raises(ho.Refused):
         ho.back(world.h)
 

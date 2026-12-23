@@ -1488,7 +1488,10 @@ def register_cxo_session(role: str, session_id: str, host: str | None = None,
     given on a re-register it overwrites, when omitted the existing column
     value (if any) is kept rather than clobbered to NULL. A re-register also
     stamps `spawned_at` again, unless `keep_spawned`: Paseo starts the CLI
-    anew inside one session, after a switch of AI or a reopened chat."""
+    anew inside one session, after a switch of AI or a reopened chat.
+    A session that starts again is open again, whatever its last end was:
+    letters, the restart planner and the reconciler look only at open rows.
+    `resume_uuid` stays until the next close (see session_status.resume_target)."""
     ts = now_iso()
     spawned = "c_level_sessions" if keep_spawned else "excluded"
     with get_conn() as conn:
@@ -1497,6 +1500,7 @@ def register_cxo_session(role: str, session_id: str, host: str | None = None,
                VALUES (?, ?, ?, ?)
                ON CONFLICT(role, session_id) DO UPDATE SET
                  spawned_at={spawned}.spawned_at,
+                 status='open', closed_at=NULL,
                  host=COALESCE(excluded.host, c_level_sessions.host)""",
             (role, session_id, ts, host),
         )
