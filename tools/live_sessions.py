@@ -249,6 +249,8 @@ def _ids_from_record(data, name: str, session_id: str) -> tuple[str, str, bool]:
     # Only a listed role: a worker's tmux ("wd-<sid>") says nothing about its role.
     if m and is_listed(m.group(1)) and m.group(1) != "ceo" and session_id.endswith(m.group(2)):
         return m.group(1), m.group(2), True
+    if not tmux and (paseo := _paseo_ids(session_id)):
+        return *paseo, True
     fresh = _fresh_role(tmux, session_id)
     if fresh:
         return fresh, session_id[-8:], True
@@ -263,6 +265,18 @@ def _ids_from_record(data, name: str, session_id: str) -> tuple[str, str, bool]:
     if w and (sid == w.group(1) or (len(sid) == 3 and w.group(1).startswith(sid))):
         return role, w.group(1), True
     return role, sid, False
+
+
+def _paseo_ids(session_id: str) -> tuple[str, str] | None:
+    """(role, short id) of the org session whose Paseo chat this is: it has a claim
+    file, and its .uuid file (scripts/paseo/ph_pointer.py) names this conversation.
+    The short id is not the UUID's tail there: a switch of AI starts a new one."""
+    for claim in LOCKS_DIR.glob("*.paseo"):
+        role, _, sid = claim.stem.partition("-")
+        if (is_listed(role) and role != "ceo" and re.fullmatch(r"[0-9a-f]{8}", sid)
+                and read_lock(claim.with_suffix(".uuid")) == session_id):
+            return role, sid
+    return None
 
 
 def _fresh_role(tmux, session_id):
@@ -520,6 +534,8 @@ def _row_from_data(data, *, check_alive: bool = True) -> dict | None:
     if check_alive and not is_alive(pid, proc_start):
         return None
     name = _clean(data.get("name") or "", MAX_NAME_CHARS)
+    if not name and not data.get("tmux"):
+        name = "-".join(_paseo_ids(session_id) or ())   # Paseo names the chat, not Claude
     if not name:
         return None     # nothing to address it by
     role, sid, verified = _ids_from_record(data, name, session_id)

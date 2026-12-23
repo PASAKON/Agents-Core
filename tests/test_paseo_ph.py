@@ -323,7 +323,7 @@ def test_reconcile_asks_paseo_about_a_project_head(monkeypatch, live, marked):
     monkeypatch.setattr(rec, "get_conn", Conn)
     monkeypatch.setattr(rec, "_this_host", lambda: "mac")
     monkeypatch.setattr(rec, "tmux_lock_live", lambda role, sid: False)
-    monkeypatch.setattr(paseo_ph, "alive", lambda sid, d=None: live)
+    monkeypatch.setattr(paseo_ph, "alive", lambda sid, d=None, role=PH: live)
     assert len(rec.reconcile()["marked"]) == marked
 
 
@@ -604,6 +604,9 @@ def ph_repo(tmp_path_factory):
     (root / "scripts" / "hub" / "with-org-db-env.sh").write_text('exec "$@"\n')
     (root / "claude").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     (root / "claude").chmod(0o755)
+    (root / ".venv" / "bin").mkdir(parents=True)
+    (root / ".venv" / "bin" / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    (root / ".venv" / "bin" / "python").chmod(0o755)
     (root / "org-on").write_text("")
     return root
 

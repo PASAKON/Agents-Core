@@ -786,7 +786,16 @@ def _active_contabo_tmux_session(role: str) -> str | None:
     if not session_id:
         return None
     tmux_name = f"{role}-{session_id}"
-    return tmux_name if tmux_session.has_session(tmux_name) else None
+    return tmux_name if _box_live(role, session_id) else None
+
+
+def _box_live(role: str, session_id: str) -> bool:
+    """The session runs here, in tmux or in Paseo (which has no pane: its wake goes
+    through attempt_wake, and read_session cannot show it)."""
+    if tmux_session.has_session(f"{role}-{session_id}"):
+        return True
+    from tools import paseo_ph
+    return paseo_ph.alive(session_id, role=role)
 
 
 # ---------------------------------------------------------------------------
@@ -921,7 +930,7 @@ def relay_to_session(target_role: str, message: str, wait: bool = False,
         # (task-689fc721: routing through the pointer at all is exactly the
         # fallback this branch must never take).
         tmux_name = f"{target_role}-{target_session_id}"
-        session_id = target_session_id if tmux_session.has_session(tmux_name) else None
+        session_id = target_session_id if _box_live(target_role, target_session_id) else None
         if session_id is None:
             tmux_name = None
     else:

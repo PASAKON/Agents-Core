@@ -1292,10 +1292,9 @@ def _clevel_session_live(role: str, sid: str) -> bool:
     the pid of the PowerShell that runs claude, so that pid is the answer.
     SomPong (coo) is tmux `sompong`, not `coo-<id>`: ask tmux_name()."""
     from tools import send_to_cxo, session_name
-    if role == "project_head":
-        from tools import paseo_ph  # a Paseo session has no pane: ask its daemon
-        if paseo_ph.alive(sid):
-            return True
+    from tools import paseo_ph  # a Paseo session has no pane: ask its daemon
+    if paseo_ph.alive(sid, role=role):
+        return True
     if not _is_windows():
         return _session_live(session_name.tmux_name(role, sid))
     try:
@@ -1380,9 +1379,12 @@ def _write_clevel_letter(letter: dict, role: str) -> dict:
     # runners/mac_agent.do_relay refuses the same way.
     if not _clevel_session_live(role, sid):
         raise ValueError(f"no live session {role}-{sid} on this host")
-    # The letters row carries no kind, so a fyi or report from another host is
-    # known by its body's first word (`fyi · …`); neither wakes a C-level box.
-    kind = mailbox.letter_kind(None, letter["body"])
+    # The sender's kind and prio, where the hub's row has them; a row without a kind is
+    # known by its body's first word (`fyi · …`). Any holder of ORG_DB_URL can write a
+    # row, so "order", the CEO's kind, is never taken from one.
+    sent_kind = letter.get("kind") if letter.get("kind") in send_to_cxo.SENDER_KINDS else None
+    sent_prio = letter.get("prio") if letter.get("prio") in mailbox.PRIOS else None
+    kind = mailbox.letter_kind(sent_kind, letter["body"])
     if not mailbox.envelope_on():
         path = mailbox.send(role, sid, letter["body"], from_role, from_sid)
         if not path.is_file():
@@ -1404,9 +1406,9 @@ def _write_clevel_letter(letter: dict, role: str) -> dict:
     body = letter["body"]
     subject, warning = mailbox.resolve_subject(letter.get("subject"), body)
     ceo = from_role == "secretary" and str(body).startswith("[CEO via SomPong]")
-    prio = "urgent" if ceo or kind in mailbox.URGENT_KINDS else "normal"
+    prio = "urgent" if ceo else sent_prio or ("urgent" if kind in mailbox.URGENT_KINDS else "normal")
     path = mailbox.send(role, sid, body, from_role, from_sid, subject=subject,
-                        kind="message", prio=prio)
+                        kind=sent_kind or "message", prio=prio)
     if not path.is_file():
         raise ValueError(f"letter not on disk after write: {path}")
     out: dict = {"to": f"{role}-{sid}"}

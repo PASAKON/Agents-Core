@@ -155,14 +155,18 @@ def test_cross_host_writes_a_row_and_dispatches(monkeypatch, flag_on):
     assert fake.calls == [("contabo", "deliver_letter", (str(row["id"]),))]
 
 
-def test_cross_host_kind_and_prio_warn_they_do_not_travel(monkeypatch, flag_on):
+def test_cross_host_kind_and_prio_travel_or_the_sender_is_told(monkeypatch, flag_on):
     _remote_session()
     _install(monkeypatch, _ok)
     assert "kind and prio" not in sc.send("cmo", "budget question", kind="ask"), \
         "envelope mail off: nothing is stored anywhere, so nothing to warn about"
     monkeypatch.setenv("ORG_MAIL_ENVELOPE", "1")
     assert "kind and prio" not in sc.send("cmo", "budget question", subject="budget")
+    assert "kind and prio" not in sc.send("cmo", "budget question", subject="budget", kind="ask")
+    assert _letters()[-1]["kind"] == "ask"
+    monkeypatch.setattr(db_mod, "_letters_have_kind", lambda conn: False)   # a hub not migrated yet
     out = sc.send("cmo", "budget question", subject="budget", kind="ask")
+    assert _letters()[-1]["kind"] is None
     assert out.endswith("warning: kind and prio do not reach another host; "
                         "it is filed as message/normal")
 
@@ -480,7 +484,7 @@ def test_an_old_letters_table_gains_from_host_and_its_old_row_belongs_to_nobody(
 def test_postgres_side_uses_the_same_from_host_migration_loop():
     """No PG_SCHEMA change: init_schema() runs the ADD COLUMN loop on top of it for
     both backends (PRAGMA table_info is translated, the ALTER needs no translation)."""
-    assert [c for c, _ in db_mod._LETTERS_MIGRATION] == ["from_host"]
+    assert [c for c, _ in db_mod._LETTERS_MIGRATION] == ["from_host", "kind", "prio"]
     sql = db_mod.db_pg._translate("PRAGMA table_info(letters)")
     assert sql and "information_schema.columns" in sql and "'letters'" in sql
     for col, coltype in db_mod._LETTERS_MIGRATION:

@@ -81,18 +81,19 @@ def enabled() -> bool:
     return (home() / "org-on").exists()
 
 
-def claim_path(sid: str, locks_dir: Path | None = None) -> Path:
-    return Path(locks_dir or LOCKS_DIR) / f"{PH}-{sid}.paseo"
+def claim_path(sid: str, locks_dir: Path | None = None, role: str = PH) -> Path:
+    """`role` is a C-level only for tools/paseo_clevel.py; every other caller means a Project Head."""
+    return Path(locks_dir or LOCKS_DIR) / f"{role}-{sid}.paseo"
 
 
 # A claim file that is there and cannot be read: it cannot be checked, so it is alive.
 UNREADABLE = "?"
 
 
-def read_claim(sid: str, locks_dir: Path | None = None) -> str | None:
+def read_claim(sid: str, locks_dir: Path | None = None, role: str = PH) -> str | None:
     """None only when there is no claim file."""
     try:
-        return claim_path(sid, locks_dir).read_text(encoding="utf-8").strip() or UNREADABLE
+        return claim_path(sid, locks_dir, role).read_text(encoding="utf-8").strip() or UNREADABLE
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError):
@@ -115,8 +116,8 @@ def _find_by_label(sid: str) -> list[str] | None:
             if isinstance(a, dict) and _ID_RE.fullmatch(str(a.get("id"))) and not a.get("archivedAt")]
 
 
-def agent_id(sid: str, locks_dir: Path | None = None) -> str | None:
-    claim = read_claim(sid, locks_dir)
+def agent_id(sid: str, locks_dir: Path | None = None, role: str = PH) -> str | None:
+    claim = read_claim(sid, locks_dir, role)
     if claim is None or claim == UNREADABLE:
         return None
     if _ID_RE.fullmatch(claim):
@@ -125,10 +126,10 @@ def agent_id(sid: str, locks_dir: Path | None = None) -> str | None:
     return found[0] if found else None
 
 
-def alive(sid: str, locks_dir: Path | None = None) -> bool:
+def alive(sid: str, locks_dir: Path | None = None, role: str = PH) -> bool:
     """True when this session holds a Paseo agent that is not known to be gone.
     An idle agent Paseo has closed is alive: a message reopens it."""
-    claim = read_claim(sid, locks_dir)
+    claim = read_claim(sid, locks_dir, role)
     if claim is None:
         return False
     if claim == UNREADABLE:
@@ -149,12 +150,12 @@ def alive(sid: str, locks_dir: Path | None = None) -> bool:
     return True
 
 
-def wake(sid: str, text: str, locks_dir: Path | None = None) -> bool | None:
-    """Queue `text` in the Project Head's Paseo chat. None = not a Paseo session
+def wake(sid: str, text: str, locks_dir: Path | None = None, role: str = PH) -> bool | None:
+    """Queue `text` in the session's Paseo chat. None = not a Paseo session
     (the caller wakes it the usual way)."""
-    if read_claim(sid, locks_dir) is None or not alive(sid, locks_dir):
+    if read_claim(sid, locks_dir, role) is None or not alive(sid, locks_dir, role):
         return None
-    aid = agent_id(sid, locks_dir)
+    aid = agent_id(sid, locks_dir, role)
     if aid is None:
         return False
     r = _run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
@@ -245,13 +246,13 @@ def thinking(model: str | None, effort: str | None) -> str | None:
 
 
 def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
-           effort: str | None = None, locks_dir: Path | None = None) -> str:
+           effort: str | None = None, locks_dir: Path | None = None, role: str = PH) -> str:
     """Start the agent and record it in the claim file. Returns the agent id."""
-    path = claim_path(sid, locks_dir)
+    path = claim_path(sid, locks_dir, role)
     _write_claim(path, f"label:{sid}")
     args = ["run", "--no-wait", "--json", "--cwd", str(ROOT), "--provider", "claude",
             "--mode", "auto", "--title", title,
-            "--label", f"org.sid={sid}", "--label", f"org.role={PH}"]
+            "--label", f"org.sid={sid}", "--label", f"org.role={role}"]
     if model:
         args += ["--model", model]
     if effort:

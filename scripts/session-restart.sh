@@ -102,7 +102,7 @@ if [ "$CURRENT" = "$NAME" ]; then
   echo "session-restart: rebuilding THIS session — pane will end in ${DELAY}s, then verify against $LOG_FILE"
   nohup bash -c "
     sleep $DELAY
-    bash '$ROOT/scripts/session-kill.sh' --status saved --delay 0 '$NAME'
+    ORG_KEEP_JOBS=1 bash '$ROOT/scripts/session-kill.sh' --status saved --delay 0 '$NAME'
     sleep 2
     $SPAWN_CMD
     sleep $VERIFY_DELAY
