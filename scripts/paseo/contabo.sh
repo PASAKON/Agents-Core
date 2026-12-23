@@ -103,7 +103,7 @@ host_prepare_node() {
   fi
   rm -rf "$BASE/node22"
   mkdir -p "$BASE/node22"
-  tar -xJf "$tar" -C "$BASE/node22" --strip-components=1
+  tar --no-same-owner -xJf "$tar" -C "$BASE/node22" --strip-components=1
   rm -f "$tar"
 }
 
