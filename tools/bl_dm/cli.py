@@ -1189,6 +1189,19 @@ def preview_matches_recorded(
     return False
 
 
+# Holds the planner has since learned to answer: the chat is tried again, once. A second hold is
+# recorded as `retried:<reason>`, which no longer matches, so a chat is never re-opened every tick.
+_RETRY_ONCE_HOLD_RE = re.compile(r"unsupported_media|lunar_agno_policy_rejected\(too_many_questions:\d+\).*", re.S)
+
+
+def _hold_is_retryable(conv: Mapping[str, Any] | None) -> bool:
+    return bool(
+        conv
+        and int(conv.get("needs_human") or 0) == 1
+        and _RETRY_ONCE_HOLD_RE.fullmatch(str(conv.get("needs_human_reason") or ""))
+    )
+
+
 def should_inspect_inbox_row(item: Mapping[str, Any], ledger: DMLedger) -> bool:
     """Decide whether `defense --inbox` should open & inspect a visible inbox/requests row."""
     is_unread = bool(
@@ -1225,6 +1238,8 @@ def should_inspect_inbox_row(item: Mapping[str, Any], ledger: DMLedger) -> bool:
             and str(conv.get("needs_human_reason") or "") == "video"
             and str(conv.get("user_handle") or handle).casefold() != "mypasakon"
         ):
+            return True
+        if _hold_is_retryable(conv):
             return True
         # CEO Rule (2026-12-19): in `folder == "requests"` (`คำขอส่งข้อความ`), NEVER require a red
         # unread dot — inspect every non-escalated Message Request with 0 outbound admin replies so
@@ -1626,6 +1641,7 @@ def _handle_opened_defense_thread(
             engine == "lunar"
             and str(existing_conv_before.get("needs_human_reason") or "") == "video"
         )
+        and not (engine == "lunar" and _hold_is_retryable(existing_conv_before))
     )
 
     last_out_texts: list[str] = []
@@ -1891,6 +1907,8 @@ def _handle_opened_defense_thread(
                 }
             if lunar_decision.action == "needs_human":
                 reason = lunar_decision.reason or lunar_decision.stage or "needs_human"
+                if _hold_is_retryable(existing_conv_before):
+                    reason = f"retried:{reason}"
                 hold_parts = [p for b in (lunar_decision.bubbles or ()) for p in split_message(b)]
                 hold_sent = False
                 if hold_parts and not _is_near_duplicate_dm_outbound("\n".join(hold_parts), last_out_joined)[0]:
