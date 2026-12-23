@@ -58,6 +58,27 @@ log = get_logger(ROLE, stdout=False)
 LOCK_DIR = ROOT / "state" / "locks"
 
 
+def check_resume(value: str | None) -> str | None:
+    """Return a session id that is safe to pass to the SDK as `resume`.
+
+    The SDK hands `resume` to the Claude CLI as the value of `--resume`. Before
+    claude-agent-sdk 0.2.121 a value starting with "-" was read by the CLI as a
+    flag of its own (GHSA-h4mw-j7qp-8mwm, issue #1022). The floor in
+    requirements.txt fixes the SDK; this check refuses such a value here too,
+    so an older SDK left in some venv cannot be driven that way.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("resume must be a string session id")
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("-"):
+        raise ValueError(f"refusing resume value that starts with '-': {cleaned[:40]!r}")
+    return cleaned
+
+
 def _lock_path(cto_id: str) -> Path:
     return LOCK_DIR / f"cto-{cto_id}.lock"
 
@@ -125,6 +146,7 @@ def _system_prompt() -> str:
 
 
 def _build_options(*, resume: str | None = None) -> ClaudeAgentOptions:
+    resume = check_resume(resume)
     server = create_sdk_mcp_server(
         name="org-cto",
         version="1.0.0",
@@ -361,7 +383,11 @@ async def chat(initial_session: str | None = None) -> None:
                             if not arg:
                                 warn("usage: /resume <session_id>")
                                 continue
-                            current_id = arg.strip()
+                            try:
+                                current_id = check_resume(arg)
+                            except ValueError as e:
+                                warn(str(e))
+                                continue
                             resumed = True
                             break
                         warn(f"unknown command: {cmd}  (try /help)")
@@ -399,7 +425,10 @@ def main():
 
     initial = None
     if args.resume:
-        initial = args.resume
+        try:
+            initial = check_resume(args.resume)
+        except ValueError as e:
+            ap.error(str(e))
     elif args.last:
         recents = _list_recent_sessions(limit=1)
         if recents:
