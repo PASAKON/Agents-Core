@@ -57,6 +57,13 @@ def test_it_is_woken_once_after_the_reset(room, locks):  # noqa: F811
     assert paseo_limit.tick(now=LATER + 86400) == [] and len(room.sent()) == 1
 
 
+def test_the_coo_is_never_woken_with_untagged_text(room, locks):  # noqa: F811
+    room.add(ANSWER, limit())
+    for end in ("paseo", "uuid"):
+        (locks / f"cmo-e785343f.{end}").rename(locks / f"coo-e785343f.{end}")
+    assert paseo_limit.tick(now=LATER) == [] and room.calls == []
+
+
 def test_messages_nobody_answered_do_not_hide_the_stop(room):
     room.add(limit(), USER, {"type": "system", "subtype": "turn_duration"})
     assert paseo_limit.tick(now=LATER) == ["cmo-e785343f"]
