@@ -68,6 +68,8 @@ deny, subagent, swarm). AGY stays off until the `.env` guard is merged. An AGY t
 - A PH gets no `CTO_SESSION_ID`, so the daemon's own environment must hold none of these and no secret: every
   agent and terminal inherits it.
 - `ORG_DB_URL` stays readable from the session's own shell, as in tmux.
+- Measured on the Mac, 23 Dec: after Claude to AGY to Claude, Paseo starts claude without an effort (shown as
+  `auto`), so the model's default applies, not the role's. Set it again in the chat if it matters.
 - After a switch of AI, Paseo hands over only the tail of the chat (80 rows, 100,000 characters in source commit
   74b33f8). The start of a task is often gone. The session keeps `state/handoff/<role>-<sid>.md`, rewritten
   after each step, with no secrets: goal and who asked; task ids, branch and PR; what is verified and what is
