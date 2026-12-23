@@ -61,6 +61,8 @@ def world(paseo, monkeypatch, tmp_path):  # noqa: F811
             w.log.append(args[1])
         if args[1] == "archive":
             w.paseo.answers.setdefault("inspect", (0, json.dumps({"Archived": True}), ""))
+        if args[1] == "inspect" and "inspect" not in w.paseo.answers:
+            return subprocess.CompletedProcess(args, 0, json.dumps({"Archived": False}), "")
         if args[1] == "reload" and w.starts:
             w.uuid.write_text(NEW)      # what the SessionStart hook does
         return fake(*args, timeout=timeout)
@@ -184,6 +186,16 @@ def test_an_old_session_that_does_not_close_keeps_the_role(world):
     with pytest.raises(ho.Refused, match="keeps the role"):
         ho.switch(world.h)
     assert not world.claim.exists() and world.log == ["kill"] and phase_of(world) == "learning"
+
+
+@pytest.mark.parametrize("inspect", [None, err("DAEMON_NOT_READY"), err("AGENT_NOT_FOUND"),
+                                     (0, json.dumps({"Archived": True}), "")])
+def test_the_old_one_stays_open_while_paseo_does_not_answer(world, inspect):
+    world.ready()
+    world.paseo.answers["inspect"] = inspect
+    with pytest.raises(ho.Refused, match="does not answer"):
+        ho.switch(world.h)
+    assert world.log == [] and world.rooms == [NAME] and phase_of(world) == "learning"
 
 
 @pytest.mark.parametrize("fault", ["reload", "never starts", "claimed elsewhere"])
