@@ -1,4 +1,6 @@
-# Paseo on winbox, for user passg, without admin rights. Keep this file ASCII (PowerShell 5.1).
+# Paseo on winbox, for user passg. Keep this file ASCII (PowerShell 5.1).
+# Paseo itself runs with limited rights. install and uninstall need an admin token (ssh has one)
+# for one Windows Firewall rule of our own, $LockName: only the CEO's iPhones reach the port.
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\paseo\winbox.ps1 plan|install|start|stop|status|uninstall
 #
 # It runs only through its own scheduled task "MooniexPaseo", in the logged-on session, where
@@ -16,6 +18,8 @@ $ErrorActionPreference = "Stop"
 # cmd.exe over ssh keeps single quotes as part of the argument.
 $PasswordHash = $PasswordHash.Trim("'")
 $TaskName = "MooniexPaseo"
+$LockName = "MooniexPaseoPortLock"
+$PhoneCount = 2
 $Kit = $PSScriptRoot
 $Repo = (Resolve-Path (Join-Path $Kit "..\..")).Path
 $Base = Join-Path $env:LOCALAPPDATA "mooniex-paseo"
@@ -51,6 +55,61 @@ function Get-TailscaleIp {
     return [string](& $path ip -4 | Where-Object { $_ -like "100.*" } | Select-Object -First 1)
 }
 
+function ConvertTo-Number([string]$Ip) {
+    $bytes = ([ipaddress]$Ip).GetAddressBytes(); [Array]::Reverse($bytes)
+    return [uint64][BitConverter]::ToUInt32($bytes, 0)
+}
+
+function ConvertTo-Ip([uint64]$Number) {
+    $bytes = [BitConverter]::GetBytes([uint32]$Number); [Array]::Reverse($bytes)
+    return ([ipaddress]$bytes).ToString()
+}
+
+# Every IPv4 range except the iPhones of this tailnet user. A block rule beats every allow rule
+# (node.exe and Tailscale are allowed from anywhere here), so the rule lists who may NOT connect.
+# The daemon listens on IPv4 only. No address is printed or stored outside the rule.
+function Get-BlockedRanges {
+    $exe = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+    if (-not (Test-Path $exe)) { throw "port lock: tailscale.exe not found" }
+    $net = (& $exe status --json | Out-String) | ConvertFrom-Json
+    $phones = @($net.Peer.PSObject.Properties.Value |
+        Where-Object { $_.OS -eq "iOS" -and $_.UserID -eq $net.Self.UserID } |
+        ForEach-Object { $_.TailscaleIPs | Where-Object { $_ -match '^100\.\d+\.\d+\.\d+$' } })
+    if ($phones.Count -ne $PhoneCount) { throw "port lock: expected $PhoneCount iPhones on the tailnet, found $($phones.Count)" }
+    [uint64]$from = 0
+    foreach ($phone in ($phones | ForEach-Object { ConvertTo-Number $_ } | Sort-Object)) {
+        if ($phone -gt $from) { "$(ConvertTo-Ip $from)-$(ConvertTo-Ip ($phone - 1))" }
+        $from = $phone + 1
+    }
+    "$(ConvertTo-Ip $from)-255.255.255.255"
+}
+
+function Test-Admin {
+    $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    return $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# Reads the rule back: ours, on, and exactly the ranges wanted now.
+function Test-PortLock {
+    $rule = Get-NetFirewallRule -Name $LockName -ErrorAction SilentlyContinue
+    if (-not $rule) { return $false }
+    $filter = $rule | Get-NetFirewallPortFilter
+    $have = @(($rule | Get-NetFirewallAddressFilter).RemoteAddress | Sort-Object) -join ","
+    $want = @(Get-BlockedRanges | Sort-Object) -join ","
+    return "$($rule.Enabled)" -eq "True" -and "$($rule.Action)" -eq "Block" -and "$($rule.Direction)" -eq "Inbound" -and
+        "$($rule.Profile)" -eq "Any" -and $filter.Protocol -eq "TCP" -and "$($filter.LocalPort)" -eq "$Port" -and $have -eq $want
+}
+
+function Set-PortLock {
+    if (Test-PortLock) { Write-Output "port lock: already on"; return }
+    $ranges = @(Get-BlockedRanges)
+    Get-NetFirewallRule -Name $LockName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    New-NetFirewallRule -Name $LockName -DisplayName "MoonieX Paseo: port $Port only for the CEO's phones" -Direction Inbound `
+        -Action Block -Protocol TCP -LocalPort $Port -RemoteAddress $ranges -Profile Any | Out-Null
+    if (-not (Test-PortLock)) { throw "port lock: the rule read back is not the one wanted" }
+    Write-Output "port lock: on, $PhoneCount phones may connect"
+}
+
 function Test-PortBusy {
     return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
 }
@@ -81,6 +140,8 @@ function Get-Problems {
     $ramPct = [math]::Floor(100 * ($os.TotalVisibleMemorySize - $os.FreePhysicalMemory) / $os.TotalVisibleMemorySize)
     if ($ramPct -ge $MaxUsed) { $problems += "ram: $ramPct% used, the limit is below $MaxUsed%" }
     if (-not (Get-TailscaleIp)) { $problems += "tailscale: no 100.x address" }
+    if (-not (Test-Admin)) { $problems += "port lock: needs an admin token to add the firewall rule" }
+    try { Get-BlockedRanges | Out-Null } catch { $problems += "$_" }
     if ((Test-Path $Base) -and -not (Test-Path $Manifest) -and (Get-ChildItem $Base -Force)) {
         $problems += "$Base exists and has no manifest from this kit"
     }
@@ -109,8 +170,9 @@ function Show-Plan {
     Write-Output "  npm.cmd ci --ignore-scripts in $App, then run the node-pty and esbuild install scripts"
     Write-Output "  write the hash given with -PasswordHash (an existing password is kept if none is given)"
     Write-Output "  register scheduled task $TaskName (limited rights, below-normal priority; start adds a logon trigger)"
+    Write-Output "  add firewall rule ${LockName}: block TCP $Port in from every address except the CEO's $PhoneCount iPhones"
     Write-Output "  write $Config with listen $(Get-TailscaleIp):$Port, relay off"
-    Write-Output "start would: run the task now and at logon. stop would: remove the logon trigger, stop. No reboot, no firewall change."
+    Write-Output "start would: run the task now and at logon. stop would: remove the logon trigger, stop. No reboot."
     Show-PortNote
     $problems = @(Get-Problems)
     if ($problems.Count -eq 0) { Write-Output "preflight: OK" }
@@ -173,10 +235,11 @@ function Install-App {
 }
 
 function Install-Paseo {
-    if ((Test-Path $Manifest) -and (Test-Running)) { Write-Output "Already installed and running; nothing changed."; return }
+    if ((Test-Path $Manifest) -and (Test-Running)) { Write-Output "Already installed and running; nothing changed. Stop it first to reinstall or rotate the password."; return }
     $problems = @(Get-Problems)
     if ($problems.Count -gt 0) { throw ("REFUSED:`n  - " + ($problems -join "`n  - ")) }
     Show-PortNote
+    Set-PortLock
     $madeBase = -not (Test-Path $Base)
     New-Item -ItemType Directory -Force $Base, $PaseoHome | Out-Null
     Invoke-Kit manifest-init $Manifest winbox $Base
@@ -216,6 +279,7 @@ function Install-Paseo {
 function Start-Paseo {
     if (-not (Test-Path $Manifest)) { throw "not installed; run install first" }
     Invoke-Kit check-config $Config
+    if (-not (Test-PortLock)) { throw "the port lock is missing or wrong; stop, then run install again" }
     if (Test-Running) { Register-PaseoTask -AtLogon; Write-Output "already running"; return }
     if (Test-PortBusy) { throw "port $Port is taken" }
     Register-PaseoTask -AtLogon
@@ -239,6 +303,8 @@ function Stop-Paseo {
     # Also ends a run.cmd that is still waiting for Tailscale or for a retry.
     if ($task) { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue }
     if ($code -ne 0) { throw "paseo daemon stop failed" }
+    foreach ($i in 1..30) { if (-not (Test-Running)) { break }; Start-Sleep -Seconds 1 }
+    if (Test-Running) { throw "Paseo is still shutting down after 30 s; see status" }
     Write-Output "stopped"
 }
 
@@ -246,17 +312,19 @@ function Show-Status {
     if (-not (Test-Path $Manifest)) { Write-Output "not installed ($Base)"; return }
     Write-Output "installed: Paseo $($Pins.PASEO_VERSION) in $Base"
     Invoke-Kit check-config $Config
-    Write-Output "running: $(Test-Running)  port ${Port} listening: $(Test-PortBusy)"
+    Write-Output "running: $(Test-Running)  port ${Port} listening: $(Test-PortBusy)  port lock: $(Test-PortLock)"
 }
 
 function Uninstall-Paseo {
     if (-not (Test-Path $Manifest)) { Write-Output "nothing installed at $Base"; return }
     if (-not $Yes) {
-        Write-Output "uninstall removes what $Manifest lists (including chats in $PaseoHome) and task $TaskName."
+        Write-Output "uninstall removes what $Manifest lists (including chats in $PaseoHome) task $TaskName and firewall rule $LockName."
         Write-Output "Run again with -Yes (add -KeepHome to keep chats, config and password)."
         return
     }
+    if (-not (Test-Admin)) { throw "uninstall needs an admin token to remove the firewall rule; nothing removed" }
     Stop-Paseo
+    Get-NetFirewallRule -Name $LockName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
     Invoke-Kit codex-clean $Manifest $CodexToml $PaseoHome
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false

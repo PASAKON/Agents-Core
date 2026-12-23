@@ -461,6 +461,25 @@ def test_tampered_manifest_removes_nothing(tmp_path):
 
 
 @needs_node
+@pytest.mark.parametrize("held", ["service", "port"])
+def test_mac_stop_waits_for_the_daemon_to_end(box, held):
+    # Measured 2026-12-23: an install right after "stopped" still saw the old daemon and kept the old password.
+    install = ("mac.sh", "install", "--password-hash", HASH)
+    assert box.run(*install).returncode == 0
+    ticks, booted_out = box.tmp / "ticks", box.tmp / "booted-out"
+    busy = f'[ -e {booted_out} ] || exit 0; echo x >> {ticks}; [ $(wc -l < {ticks}) -le 2 ] && exit 0; exit 1'
+    gone = f'[ -e {booted_out} ] && exit 1; exit 0'
+    box.fake("launchctl", f'case "$1" in print) {busy if held == "service" else gone} ;; bootout) touch {booted_out} ;; esac; exit 0')
+    if held == "port":
+        box.fake("lsof", busy)
+    stopped = box.run("mac.sh", "stop")
+    assert stopped.returncode == 0 and "stopped" in stopped.stdout, stopped.stderr
+    assert ticks.read_text().count("x") == 3
+    again = box.run(*install)
+    assert again.returncode == 0 and "nothing changed" not in again.stdout
+
+
+@needs_node
 def test_contabo_stop_keeps_the_lock_when_the_daemon_stays_up(box):
     box.as_contabo()
     box.fake_node_download()
@@ -681,12 +700,12 @@ def test_winbox_ps1_text_only():
     text.encode("ascii")
     code = "\n".join(line for line in text.splitlines() if not line.strip().startswith("#")).lower()
     for banned in ("terminal64", "mooniex-ea", "restart-computer", "shutdown", "stop-process",
-                   "taskkill", "runas", "new-netfirewallrule", "-atstartup", "keychain", "$sink"):
+                   "taskkill", "runas", "set-netfirewall", "disable-netfirewall", "-action allow", "-atstartup", "keychain", "$sink"):
         assert banned not in code, banned
     assert "-runlevel limited" in code and "npm.cmd" in code and "npm.ps1" not in code
     assert code.count("{") == code.count("}") and code.count("(") == code.count(")")
     assert "set-hash" in code and "--cache $npmcache" in code
-    assert "note: something already listens" in code and '$problems += "port' not in code
+    assert "note: something already listens" in code and '$problems += "port:' not in code
     for command in ("plan", "install", "start", "stop", "status", "uninstall"):
         assert f'"{command}"' in code
 
@@ -701,3 +720,17 @@ def test_winbox_ps1_text_only():
     assert stop.index("register-paseotask }") < stop.index("daemon stop") < stop.index("stop-scheduledtask")
     assert 'wait-address `"$config`" 300' in install and "goto retry" in install
     assert "contains($app)" in code
+
+    lock, blocked, check, uninstall = (function(n) for n in ("set-portlock", "get-blockedranges", "test-portlock", "uninstall-paseo"))
+    assert '$lockname = "mooniexpaseoportlock"' in code and "$phonecount = 2" in code
+    assert "$phones.count -ne $phonecount) { throw" in blocked and '$_.os -eq "ios"' in blocked and "$net.self.userid" in blocked
+    assert "write-output" not in blocked and "write-output" not in check       # an address never reaches the output
+    assert code.count("new-netfirewallrule") == 1 and "-direction inbound" in lock and "-action block" in lock
+    assert "-protocol tcp -localport $port" in lock
+    assert lock.index("get-blockedranges") < lock.index("remove-netfirewallrule") < lock.index("new-netfirewallrule") < lock.rindex("test-portlock")
+    # Only our own rule, by name, is ever read or removed.
+    assert code.count("get-netfirewallrule ") == code.count("get-netfirewallrule -name $lockname") == 3
+    assert install.index("$problems.count -gt 0) { throw") < install.index("set-portlock") < install.index("install-app")
+    assert start.index("test-portlock") < start.index("start-scheduledtask")
+    assert stop.index("daemon stop") < stop.index("still shutting down") < stop.index('"stopped"')
+    assert uninstall.index("stop-paseo") < uninstall.index("remove-netfirewallrule")
