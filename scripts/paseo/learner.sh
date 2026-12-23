@@ -25,5 +25,8 @@ for a in "$@"; do
 done
 export DISABLE_AUTOUPDATER=1
 cd "$ROOT" || exit 2
-exec "$REAL" ${ARGV[@]+"${ARGV[@]}"} --settings "$own/settings.json" --strict-mcp-config \
+# shellcheck source=scripts/lib/ph-prepare.sh
+. "$ROOT/scripts/lib/ph-prepare.sh"
+room_limit "learner-${ORG_PASEO_LEARNER%-*}"
+exec ${ROOM[@]+"${ROOM[@]}"} "$REAL" ${ARGV[@]+"${ARGV[@]}"} --settings "$own/settings.json" --strict-mcp-config \
   --tools "Read,Grep,Glob,Write,Edit" --allowed-tools "Read,Grep,Glob,Write,Edit"

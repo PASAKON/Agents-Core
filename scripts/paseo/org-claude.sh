@@ -13,6 +13,9 @@ REAL="${ORG_CLAUDE_BIN:-$(command -v claude)}"
 case "${1:-}" in --version|-v) exec "$REAL" "$@" ;; esac
 [ -n "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_LEARNER:-}" ] || exec "$REAL" "$@"
 
+# shellcheck source=scripts/paseo/room.sh
+. "$ROOT/scripts/paseo/room.sh"
+ORG_PASEO_HOME="$(paseo_home)"; export ORG_PASEO_HOME
 ORG_PY="$ROOT/.venv/bin/python"; [ -x "$ORG_PY" ] || ORG_PY=python3
 # A session that learns a C-level's work (tools/clevel_handover.py). Its state file, which it cannot
 # write, says each time the chat opens whether it still learns or has been given the role.
@@ -40,7 +43,7 @@ if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
 elif [ "$ROLE" != project_head ] || [ "${CXO_SESSION_ID:-}" != "$ORG_PASEO_PH" ]; then
   echo "org-claude: only a Project Head started by spawn_ph runs under Paseo" >&2
   exit 2
-elif [ ! -e "${ORG_PASEO_HOME:-$HOME/.local/share/mooniex-paseo/home}/org-on" ]; then
+elif [ ! -e "$ORG_PASEO_HOME/org-on" ]; then
   echo "org-claude: Project Heads under Paseo are switched off (no org-on file in the Paseo home)" >&2
   exit 2
 fi
@@ -141,8 +144,12 @@ fi
 STRICT_ARGS=()
 if [ "${CXO_STRICT_MCP:-1}" = "1" ]; then STRICT_ARGS=(--strict-mcp-config); fi
 umask "$caller_umask"
+room_limit "$ROLE-$CXO_SESSION_ID"
+# shellcheck source=/dev/null  # its second half runs only as a program
+. "$ROOT/scripts/lib/job-scope.sh"
+job_scope_setup "$ROLE" "$CXO_SESSION_ID" >&2
 # shellcheck disable=SC2086  # ALLOWED is a space-separated list, as in cxo-claude.sh
-exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$REAL" "$@" \
+exec ${ROOM[@]+"${ROOM[@]}"} bash "$ROOT/scripts/hub/with-org-db-env.sh" "$REAL" "$@" \
   --mcp-config "$MCP_CONFIG" ${STRICT_ARGS[@]+"${STRICT_ARGS[@]}"} \
   --settings "$SETTINGS" ${CHROME_ARGS[@]+"${CHROME_ARGS[@]}"} \
   --allowed-tools $ALLOWED

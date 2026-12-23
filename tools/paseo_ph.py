@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -43,8 +44,15 @@ class LaunchUnknown(Exception):
     """An agent may or may not exist; the claim must stay."""
 
 
+SHARED_HOME = Path("/opt/mooniex-paseo/home")   # contabo.sh installs there, mac.sh in the user's home
+
+
 def home() -> Path:
-    return Path(os.environ.get("ORG_PASEO_HOME") or Path.home() / ".local/share/mooniex-paseo/home")
+    """The daemon's home on this host; scripts/paseo/room.sh has the same rule."""
+    if os.environ.get("ORG_PASEO_HOME"):
+        return Path(os.environ["ORG_PASEO_HOME"])
+    mine = Path.home() / ".local/share/mooniex-paseo/home"
+    return SHARED_HOME if not mine.is_dir() and SHARED_HOME.is_dir() else mine
 
 
 def _cli() -> str:
@@ -275,10 +283,38 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
     return aid
 
 
+RESTARTED = ("Paseo was restarted (a reboot, a crash or an update), and your claude process ended with it. Your "
+             "timers, waits and background jobs are gone; nobody will report their results. Read your state file, "
+             "check what was running, and start again what is still needed. Then go on with your work, or stop here "
+             "if there is none.")
+
+
+def tell_restarted(gap_s: float = 20, wait_s: float = 120) -> int:
+    """Wake every org session of this host after the daemon started. One at a time, with a gap: each one
+    starts a claude, and all at once would need all their memory together."""
+    end = time.monotonic() + wait_s
+    while (r := _run("agent", "ls", "--json")) is None or r.returncode != 0:
+        if time.monotonic() >= end:
+            print("[paseo_ph] the daemon does not answer; nobody was told", file=sys.stderr)
+            return 1
+        time.sleep(3)
+    failed = 0
+    for path in sorted(LOCKS_DIR.glob("*.paseo")):
+        role, _, sid = path.stem.rpartition("-")
+        got = wake(sid, RESTARTED, role=role)
+        print(f"[paseo_ph] {role}-{sid}: {'told' if got else 'closed' if got is None else 'NOT told'}")
+        failed += got is False
+        if got:
+            time.sleep(gap_s)
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv == ["restarted"]:
+        return tell_restarted()
     if argv != ["configure"]:
-        print("usage: python -m tools.paseo_ph configure", file=sys.stderr)
+        print("usage: python -m tools.paseo_ph configure | restarted", file=sys.stderr)
         return 2
     path = home() / "config.json"
     cfg = json.loads(path.read_text(encoding="utf-8"))
