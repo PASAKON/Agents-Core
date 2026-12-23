@@ -23,7 +23,9 @@ Restart=always
 RestartSec=5
 NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=true
+# Of all homes it sees one folder, read only: the COO's transcripts say whether the usage limit is on.
+ProtectHome=tmpfs
+BindReadOnlyPaths=-/home/sompong/.claude/projects/-opt-MoonieXHQ-Projects-MoonieX-SomPong
 
 [Install]
 WantedBy=multi-user.target
