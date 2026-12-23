@@ -21,14 +21,24 @@ refuse() {
 # shellcheck source=scripts/paseo/room.sh
 . "$ROOT/scripts/paseo/room.sh"
 home="$(paseo_home)"
+ORG_PY="$ROOT/.venv/bin/python"; [ -x "$ORG_PY" ] || ORG_PY=python3
+# A C-level that came through tools/clevel_handover.py carries only the learner token. As in org-claude.sh,
+# the handover's state file says whether it has the role; one that still learns never leaves Claude.
+if [ -n "${ORG_PASEO_LEARNER:-}" ]; then
+  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_COO:-}" ] || refuse "has two org identities in one chat"
+  phase="$(cd "$ROOT" && ORG_PASEO_HOME="$home" "$ORG_PY" -m tools.clevel_handover phase "$ORG_PASEO_LEARNER")" ||
+    refuse "is not allowed: the handover does not know this chat"
+  [ "$phase" = granted ] || refuse "is not allowed for a session that still learns"
+  who="${ORG_PASEO_LEARNER%-*}"
+  export CXO_SESSION=1 CXO_ROLE="${who%-*}" CXO_SESSION_ID="${who##*-}"
+  export ORG_PASEO_CLEVEL="$CXO_SESSION_ID"
+fi
 ROLE="${CXO_ROLE:-}"
 if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   [ -z "${ORG_PASEO_COO:-}" ] && [ -z "${ORG_PASEO_PH:-}" ] && [ "${cli##*/}" = agy ] &&
     [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_CLEVEL" ] || refuse "is not allowed for a Project Head or C-level session"
   [ -e "$home/org-agy-clevel-on" ] || refuse "is switched off for C-level sessions"
   [ -e "$home/org-clevel-on" ] || refuse "cannot run: C-level under Paseo is switched off"
-  ORG_PY="$ROOT/.venv/bin/python"
-  [ -x "$ORG_PY" ] || ORG_PY=python3
   (cd "$ROOT" && ORG_PASEO_HOME="$home" "$ORG_PY" -m tools.paseo_clevel check --role "$ROLE" --session "$CXO_SESSION_ID") >&2 ||
     refuse "cannot run: C-level check failed"
 else
