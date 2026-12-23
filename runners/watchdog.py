@@ -1477,6 +1477,12 @@ def scan_once() -> dict:
             success(f"watchdog: {name} woken after the usage limit")
     except Exception as e:
         warn(f"watchdog usage limit wake error: {e}")
+    try:
+        from tools import paseo_names
+        for name in paseo_names.tick():
+            success(f"watchdog: the Paseo chat {name} has its name")
+    except Exception as e:
+        warn(f"watchdog Paseo names error: {e}")
 
     # Sixth-d pass — identity for joined nodes (W4.2): provision every
     # pending_identity host. No-op unless ORG_W42_PROVISION=1 on the admin host.
