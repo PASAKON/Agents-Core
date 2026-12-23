@@ -15,6 +15,7 @@ UNIT="${PASEO_KIT_SYSTEMD_DIR:-/etc/systemd/system}/$UNIT_NAME"
 WAKE_NAME=mooniex-paseo-wake.service
 ORG_CODE=/opt/MoonieXHQ/Agents/Core # not REPO_DIR: the kit may run from a temporary copy
 WAKE_UNIT="${UNIT%/*}/$WAKE_NAME"
+PATH_DROPIN="$UNIT.d/path.conf" # added by hand on 2026-12-24; the unit now sets the same PATH
 MEMINFO="${PASEO_KIT_MEMINFO:-/proc/meminfo}"
 NFT_FILE="$BASE/port-lock.nft" # the only copy of the phone address
 NFT_TABLE=mooniex_paseo
@@ -110,7 +111,8 @@ host_prepare_node() {
 # Agents inherit the daemon's environment, so PATH here is what their shells see.
 # node22 must never be on it: `node` has to stay /usr/bin/node (v20) for them.
 service_path() {
-  local out=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin bin dir
+  # /root/.local/bin holds agy. An install from a Run card does not have it on its own PATH.
+  local out=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin bin dir
   for bin in claude codex agy; do
     dir="$(command -v "$bin" 2>/dev/null)" || continue
     dir="$(dirname "$dir")"
@@ -204,6 +206,7 @@ ExecStart=$ORG_CODE/.venv/bin/python -m tools.paseo_ph restarted
 TimeoutStartSec=30min
 EOF
   chmod 644 "$UNIT" "$WAKE_UNIT"
+  remove_path_dropin # it would hide this unit's PATH
   systemctl daemon-reload
 }
 
@@ -234,7 +237,12 @@ host_status() {
   say "log: journalctl -u $UNIT_NAME, $BASE/home/daemon.log"
 }
 
-host_after_remove() { systemctl daemon-reload; }
+remove_path_dropin() {
+  rm -f "$PATH_DROPIN"
+  rmdir "${PATH_DROPIN%/*}" 2>/dev/null || true # another drop-in keeps the folder
+}
+
+host_after_remove() { remove_path_dropin; systemctl daemon-reload; }
 
 # ---- daemon passwords: made here, kept in Infisical, only their hashes are printed ----
 
