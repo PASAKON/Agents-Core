@@ -43,7 +43,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from lib import db, mesh, pane_screen, portfolio, wake_backoff
+from lib import db, mesh, org_flags, pane_screen, portfolio, wake_backoff
 from lib.notify import info, success, warn, error
 from lib.config import host as get_host, hosts as all_hosts, self_host
 from tools.worker_reap import (_cleanup_tmux_ttyd, _pid_alive, close_dev,
@@ -851,6 +851,31 @@ def _retry_letters() -> list[dict]:
     return tried
 
 
+def _collect_letters() -> list[dict]:
+    """Deliver the pending letters other hosts left for THIS host. A host that may not
+    dial here (the Mac has no mesh key for Contabo) can only leave the row, as a
+    Project Head's reply to its owner does. Local: nothing is dialled. The verb's own
+    slot and status check keep a letter from being written twice when the sender dials
+    at the same moment. Its own switch, `/etc/org-flags/ORG_LETTER_COLLECT` on the host
+    that collects, default off: ORG_MESH_DISPATCH would also start `_retry_letters`,
+    which dials for every old pending letter."""
+    if not org_flags.on("ORG_LETTER_COLLECT"):
+        return []
+    here = self_host()
+    done = []
+    for letter in db.pending_letters(here):
+        if not letter["from_host"] or letter["from_host"] == here:
+            continue
+        try:
+            outcome = send_to_cxo.dispatch_letter(letter["id"])
+        except Exception as e:  # one bad letter must not stop the others
+            warn(f"watchdog: letter {letter['id']} not collected: {e}")
+            continue
+        done.append({"letter": letter["id"], "from": letter["from_host"], "outcome": outcome})
+        info(f"watchdog: letter {letter['id']} from {letter['from_host']}: {outcome}")
+    return done
+
+
 def _check_remote_stall(t: dict, host_name: str) -> dict | None:
     """GAP 3 (task-59780ac3): a remote in_progress task whose worker died
     mid-task used to be invisible forever — this box's own process table
@@ -1439,6 +1464,10 @@ def scan_once() -> dict:
         _retry_letters()
     except Exception as e:
         warn(f"watchdog letter retry error: {e}")
+    try:
+        _collect_letters()
+    except Exception as e:
+        warn(f"watchdog letter collection error: {e}")
 
     # Sixth-d pass — identity for joined nodes (W4.2): provision every
     # pending_identity host. No-op unless ORG_W42_PROVISION=1 on the admin host.
