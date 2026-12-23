@@ -4,10 +4,11 @@
     python -m tools.session_digest --transcript <file.jsonl> --out <folder>
 
 A C-level's transcript can be hundreds of MB; loading one whole, or running a regex over it in memory,
-took 1.4 GB of RAM for two hours on 7 Nov 2026. This reads it line by line and writes four files:
+took 1.4 GB of RAM for two hours on 7 Nov 2026. This reads it line by line and writes:
 
     ceo.md      every message from the CEO, word for word, and letters that relay one
-    cards.md    cards raised, and letters that name a card (the CEO's answers come by letter)
+    cards.md    cards raised, and letters that name a card (the CEO's answers come by letter): the newest
+    cards-older.md    the ones before those, to search rather than read
     summary.md  the last compaction summary
     recent.md   the last messages in full, tools as names only
 
@@ -33,6 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LINE_MAX = 8 * 1024 * 1024     # a longer record is an image or a tool dump; it is skipped and counted
 CARD_MAX = 1500                # characters kept of one card's result
 RECENT = 200
+CARDS_BYTES = 60_000            # how much of the cards goes into cards.md
 CARD_RE = re.compile(r"\b(?:Q|QG|RUN)-\d{8}-\d{4}-[0-9a-f]{4}\b")
 UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CEO_RELAY = "[CEO via SomPong"   # runners/relay_mcp_server.RELAY_PREFIX, and the reminder text around it
@@ -189,7 +191,19 @@ def collect(transcript: Path, out: Path) -> dict:
                 count["ceo"] += 1
     (out / "summary.md").write_text(summary, encoding="utf-8")
     (out / "recent.md").write_text("\n".join(recent), encoding="utf-8")
+    _split_cards(out)
     return {**count, "recent": len(recent), "summary": bool(summary), "skipped_long_records": len(skipped)}
+
+
+def _split_cards(out: Path) -> None:
+    """Keep the newest CARDS_BYTES in cards.md, cut between two entries, and move the rest away."""
+    path = out / "cards.md"
+    data = path.read_bytes()
+    if len(data) <= CARDS_BYTES:
+        return
+    cut = data.find(b"\n## 20", len(data) - CARDS_BYTES) + 1 or len(data) - CARDS_BYTES
+    (out / "cards-older.md").write_text(data[:cut].decode("utf-8", "ignore"), encoding="utf-8")
+    path.write_text(data[cut:].decode("utf-8", "ignore"), encoding="utf-8")
 
 
 def _gitleaks(folder: Path) -> list[str]:

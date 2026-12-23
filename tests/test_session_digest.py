@@ -110,6 +110,18 @@ def test_a_card_answer_that_came_by_letter_is_kept(tmp_path, no_scan):
     assert "a long order" in f["ceo.md"]
 
 
+def test_only_the_newest_cards_are_for_reading(tmp_path, no_scan, monkeypatch):
+    monkeypatch.setattr(sd, "CARDS_BYTES", 400)
+    letters = [{"type": "attachment", "timestamp": f"2026-12-{d:02d}T10:00:00Z", "attachment": {
+        "type": "hook_success", "content": f"## Mailbox — 1\nQ-202612{d:02d}-1032-b1e2: คำตอบ {d}"}} for d in range(10, 20)]
+    _, f = digest(tmp_path, *letters)
+    new, old = f["cards.md"], f["cards-older.md"]
+    assert len(new.encode()) <= 400 and new.startswith("## 2026-12-") and "คำตอบ 19" in new and "คำตอบ 10" in old
+    assert all((f"คำตอบ {d}" in new) != (f"คำตอบ {d}" in old) for d in range(10, 20))
+    _, f = digest(tmp_path, letters[0])
+    assert "cards-older.md" not in f
+
+
 @pytest.mark.parametrize("scan", ["missing", "still there"])
 def test_no_clean_scan_no_digest_and_the_old_one_stays(tmp_path, monkeypatch, scan):
     monkeypatch.setattr(sd, "_gitleaks", lambda folder: [])
