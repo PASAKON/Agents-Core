@@ -45,10 +45,12 @@ Read in this order: {root}/roles/coo.md; {dir}/digest/ceo.md in full; cards.md, 
 folder; your own CLAUDE.md and work/memory. Then tell the CEO here, in Thai and in a few lines: the open work with \
 its next step, the CEO's standing orders, who waits for an answer, and what you do not know. The CEO may answer you here."""
 
+# Never write the opening of a channel tag in a note to this chat: the family gate cannot read it as a real
+# message, so it treats the turn, and plain turns for 15 minutes after it, as the family's.
 LIVE = """You are now SomPong, the COO #{sid}. The old session is closed and its id, letters and work are yours. Read \
 {root}/roles/coo.md again. Start again the timers and waits you know of: they ended with the old session. Then tell \
 the CEO in one line that you have taken over. Messages from LINE and Telegram come as messages that start with a \
-<channel source="sompong"> tag."""
+channel tag from sompong."""
 
 
 class Refused(Exception):

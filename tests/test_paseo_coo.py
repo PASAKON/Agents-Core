@@ -101,6 +101,10 @@ def test_only_a_clear_no_means_the_old_coo_is_gone(monkeypatch, active, tmux, ok
     assert (paseo_coo.old_coo() is None) is ok
 
 
+def test_no_note_to_the_chat_looks_like_a_message_to_the_family_gate():
+    assert "<channel" not in (paseo_coo.LEARN + paseo_coo.LIVE).lower()
+
+
 def test_restart_note_skips_the_coo(home, monkeypatch):
     monkeypatch.setattr(paseo_ph, "LOCKS_DIR", home.locks)
     (home.locks / f"coo-{SID}.paseo").write_text(AID)
@@ -161,7 +165,7 @@ def test_live_runs_as_sompong_with_only_the_listed_environment(box):
     assert "runuser sompong" in r.stderr
     env = {line[4:].split("=")[0] for line in r.stdout.splitlines() if line.startswith("ENV ")}
     assert "secret" not in r.stdout and not {e for e in env if e.startswith("PASEO") or e == "ORG_DB_URL"}
-    for want in ("ENV SOMPONG_COO_SESSION=1", "ENV SOMPONG_DELIVERY=paseo", f"ENV CXO_SESSION_ID={SID}",
+    for want in ("ENV SOMPONG_COO_SESSION=1", "ENV SOMPONG_DELIVERY=paseo", "ENV MCP_TIMEOUT=90000", f"ENV CXO_SESSION_ID={SID}",
                  "ENV CLAUDE_CODE_ENTRYPOINT=sdk-ts", "ARG --permission-mode=auto", "ARG --strict-mcp-config",
                  "ARG mcp__sompong__reply", str(box.repo)):
         assert want in r.stdout

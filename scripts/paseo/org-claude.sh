@@ -134,6 +134,8 @@ for pair in WIKI_ROOT_ORG:Rules WIKI_ROOT_MOONIEX:Wikis; do
   done
 done
 export DISABLE_AUTOUPDATER=1
+# On a busy host the org MCP server needs longer than claude's 30 s to connect; without it the chat has no org tools.
+export MCP_TIMEOUT="${MCP_TIMEOUT:-90000}"
 : "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:=300000}"
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW
 
