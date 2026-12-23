@@ -134,7 +134,19 @@ until the CTO decides otherwise.
 
 A C-level chat may run AGY only when `<paseo home>/org-agy-clevel-on` exists and `org-clevel-on` lists its role
 (#1061). This includes a chat that came through `tools/clevel_handover.py`, but only once its phase is `granted`:
-one that still learns stays on Claude. The COO is always refused.
+one that still learns stays on Claude.
+
+The COO may run AGY only when `<paseo home>/org-agy-coo-on` exists (default off). `coo.sh` then starts it as the user
+`sompong`, never as root, with the environment and the tool servers of the Claude chat. That user needs its own AGY
+login. The family gate is a Claude hook, so on AGY there is none; instead no message of the family reaches it:
+- SomPong's message bridge holds each event that is not the CEO's until the chat is on Claude again, and tells the CEO
+  once for each. Install that bridge version before you create the flag.
+- `coo-agy.py`, between Paseo and AGY, asks the inbox who sent each event. It refuses a prompt with a family message
+  and cuts those messages out of the old chat that Paseo adds after a switch. It fails closed.
+- AGY asks in the app before each tool, except `reply` (text only) and `skip` for an event of the CEO's, and `ask_ceo`.
+What Claude wrote about the family before the switch stays in the old chat, and AGY can read it. So can it read the
+COO's own files. After the switch back, the old chat that Paseo adds holds message tags, so the family gate treats
+Claude's first turn as the family's and asks the CEO more often.
 
 A refusal answers Paseo's opening ACP request with an error, so the app shows the reason and asks for Claude
 instead of "ACP connection closed".

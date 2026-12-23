@@ -2,7 +2,9 @@
 # Sourced by org-claude.sh for SomPong, the COO (tools/paseo_coo.py). Paseo runs as root; SomPong never
 # does: claude starts as the unix user `sompong` with an empty environment plus the list below, the one
 # scripts/cxo-claude.sh gives the tmux session. Whatever cannot be confirmed stops the start.
-no() { echo "org-claude (COO): $1" >&2; exit 2; }
+# org-other.sh sources it too, with COO_AGY set to the agy program: then AGY starts, as the same user and in
+# the same environment, behind coo-agy.py, which keeps the family's messages away from it.
+declare -F no >/dev/null || no() { echo "org-claude (COO): $1" >&2; exit 2; }
 [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_LEARNER:-}${CXO_ROLE:-}" ] || no "two org identities in one chat"
 [ "$(id -u)" = 0 ] || no "the Paseo service must run as root to start claude as another user"
 got="$(cd "$ROOT" && "$ORG_PY" -m tools.paseo_coo phase "$ORG_PASEO_COO")" || no "this chat is not the COO now"
@@ -16,6 +18,15 @@ uid="$(id -u "$COO_USER" 2>/dev/null)" || no "unix user $COO_USER does not exist
 COO_HOME="$(getent passwd "$COO_USER" | cut -d: -f6)"
 COO_CLAUDE="$COO_HOME/.local/bin/claude"
 [ -x "$COO_CLAUDE" ] || no "claude is not installed for $COO_USER ($COO_CLAUDE)"
+if [ -n "${COO_AGY:-}" ]; then
+  [ "$phase" = live ] || no "this chat still learns"
+  [ -s "$COO_HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] || no "the user $COO_USER has no AGY login yet"
+  # Root's agy is out of reach for $COO_USER. A hard link costs no disk and follows an update at the next start.
+  # Not in COO_DIR: tools/paseo_coo.py changes the mode of everything in there.
+  agy_dir="${ORG_PASEO_COO_AGY_DIR:-/var/lib/org-paseo-coo-agy}"
+  install -d -m 0755 "$agy_dir" || no "cannot make $agy_dir"
+  [ "$COO_AGY" -ef "$agy_dir/agy" ] || ln -f "$COO_AGY" "$agy_dir/agy" || no "cannot link agy for $COO_USER"
+fi
 cd "$SOMPONG_DIR" || no "no $SOMPONG_DIR"
 
 ARGV=() prev=""
@@ -97,5 +108,11 @@ PY
 fi
 umask 022
 room_limit "coo-$sid"
+if [ -n "${COO_AGY:-}" ]; then
+  # shellcheck disable=SC2154  # org-other.sh sets and checks $guards
+  exec ${ROOM[@]+"${ROOM[@]}"} runuser -u "$COO_USER" -- env -i "${COO_ENV[@]}" "ORG_PASEO=1" \
+    python3 "$ROOT/scripts/paseo/coo-agy.py" "$SOMPONG_DIR" "$COO_DIR/pointer.txt" "$MCP_CONFIG" "$SOMPONG_DIR/.mcp.json" \
+    -- "$agy_dir/agy" ${ARGV[@]+"${ARGV[@]}"} --add-dir "$ROOT" --add-dir "$guards"
+fi
 exec ${ROOM[@]+"${ROOM[@]}"} runuser -u "$COO_USER" -- env -i "${COO_ENV[@]}" "$COO_CLAUDE" \
   ${ARGV[@]+"${ARGV[@]}"} "${EXTRA[@]}"

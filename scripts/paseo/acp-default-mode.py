@@ -55,35 +55,45 @@ def with_pointer(line: bytes, pointer: str) -> bytes:
     return json.dumps(msg).encode() + b"\n"
 
 
-def main() -> int:
-    child = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line: (line, None)) -> int:
+    """Run `cmd`. `to_agent` and `from_agent` see each line and return (the line to pass on or None, the answer
+    to its sender or None)."""
+    child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda n, _f: child.send_signal(n))
-    pointer = ph_pointer.text(agy=True)
-    out, lock = sys.stdout.buffer, threading.Lock()
+    lock = threading.Lock()
 
-    def write(data: bytes) -> None:
-        with lock:
-            out.write(data)
-            out.flush()
+    def write(out, data) -> None:
+        if data is not None:
+            with lock:
+                out.write(data if isinstance(data, bytes) else json.dumps(data).encode() + b"\n")
+                out.flush()
 
     def feed() -> None:
         try:
             for line in sys.stdin.buffer:
                 reply = refused(line)
                 if reply is None:
-                    child.stdin.write(with_pointer(line, pointer))
-                    child.stdin.flush()
-                else:
-                    write(json.dumps(reply).encode() + b"\n")
+                    line, reply = to_agent(with_pointer(line, pointer))
+                    write(child.stdin, line)
+                write(sys.stdout.buffer, reply)
             child.stdin.close()
         except OSError:
             pass
 
     threading.Thread(target=feed, daemon=True).start()
     for line in child.stdout:
-        write(line)
+        line, reply = from_agent(line)
+        try:
+            write(child.stdin, reply)
+        except (OSError, ValueError):      # it has ended
+            pass
+        write(sys.stdout.buffer, line)
     return child.wait()
+
+
+def main() -> int:
+    return run(sys.argv[1:], ph_pointer.text(agy=True))
 
 
 if __name__ == "__main__":
