@@ -3,7 +3,7 @@
 # Never touches /usr/bin/node, Console, org-lunar-* or any other service, and never starts tmux.
 # Firewall: only its own nft table. Never ufw, fail2ban's f2b-table or Tailscale's ts-input.
 # Usage: bash scripts/paseo/contabo.sh plan|install|start|stop|status|uninstall
-#        bash scripts/paseo/contabo.sh make-passwords [mac] [contabo] [winbox] [--rotate] [--phone-ip <address>]
+#        bash scripts/paseo/contabo.sh make-passwords [mac] [contabo] [winbox] [--rotate] [--phone-ip <address>]...
 # shellcheck disable=SC2034  # variables are read by common.sh
 # shellcheck source=scripts/paseo/common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -50,26 +50,38 @@ host_preflight() {
   command -v nft >/dev/null 2>&1 || problem "nft: not found, port $PORT cannot be limited to the phone"
 }
 
-# The phone must be a tailnet address (CGNAT 100.64/10) that is not one of the org's machines.
-# Messages never repeat the address.
+# One to three phones. Each must be a tailnet address (CGNAT 100.64/10) that is not one of the
+# org's machines. Messages give its position, never the address.
+MAX_PHONES=3
 host_check_options() {
   local octet='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])' hosts="$REPO_DIR/config/hosts.yaml"
   local re="^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.$octet\.$octet\$"
-  if [ -z "$PHONE" ]; then
+  local phone n=0 seen=" "
+  if [ "${#PHONES[@]}" -eq 0 ]; then
     problem "phone: --phone-ip <the CEO's phone Tailscale address> is required"
-  elif ! [[ "$PHONE" =~ $re ]]; then
-    problem "phone: --phone-ip is not a Tailscale IPv4 address"
-  elif [ ! -f "$hosts" ]; then
-    problem "phone: config/hosts.yaml is missing, cannot check --phone-ip"
-  elif grep -Eq "(^|[^0-9.])${PHONE//./\\.}([^0-9.]|$)" "$hosts"; then
-    problem "phone: --phone-ip is a machine in config/hosts.yaml, not the phone"
+    return 0
   fi
+  [ "${#PHONES[@]}" -le "$MAX_PHONES" ] || problem "phone: at most $MAX_PHONES --phone-ip addresses"
+  for phone in "${PHONES[@]}"; do
+    n=$((n + 1))
+    if ! [[ "$phone" =~ $re ]]; then
+      problem "phone: --phone-ip number $n is not a Tailscale IPv4 address"
+      continue
+    fi
+    case "$seen" in *" $phone "*) problem "phone: --phone-ip number $n is given twice" ;; esac
+    seen="$seen$phone "
+    if [ ! -f "$hosts" ]; then
+      problem "phone: config/hosts.yaml is missing, cannot check --phone-ip"
+    elif grep -Eq "(^|[^0-9.])${phone//./\\.}([^0-9.]|$)" "$hosts"; then
+      problem "phone: --phone-ip number $n is a machine in config/hosts.yaml, not a phone"
+    fi
+  done
 }
 
 host_plan_changes() {
   say "  download https://nodejs.org/dist/v$NODE_VERSION/$(node_tarball), verify SHA256, unpack to $BASE/node22"
   say "  leave /usr/bin/node and PATH as they are"
-  say "  write $NFT_FILE (root, 0600): nft table inet $NFT_TABLE, port $PORT open to lo and the phone only"
+  say "  write $NFT_FILE (root, 0600): nft table inet $NFT_TABLE, port $PORT open to lo and the phones only"
   say "  write $UNIT (MemoryMax=$MEMORY_MAX MemorySwapMax=$SWAP_MAX OOMScoreAdjust=500), then systemctl daemon-reload"
 }
 
@@ -107,14 +119,19 @@ service_path() {
 # Loaded by the unit before the daemon. One file, one transaction, safe to load again.
 # Priority -10 runs before ufw, so the drop is final; an accept here still passes the later chains.
 write_port_lock() {
-  cat >"$NFT_FILE" <<EOF
+  local phone
+  {
+    cat <<EOF
 add table inet $NFT_TABLE
 flush table inet $NFT_TABLE
 add chain inet $NFT_TABLE input { type filter hook input priority -10; policy accept; }
 add rule inet $NFT_TABLE input iifname "lo" tcp dport $PORT accept
-add rule inet $NFT_TABLE input ip saddr $PHONE tcp dport $PORT accept
-add rule inet $NFT_TABLE input tcp dport $PORT drop
 EOF
+    for phone in "${PHONES[@]}"; do
+      printf 'add rule inet %s input ip saddr %s tcp dport %s accept\n' "$NFT_TABLE" "$phone" "$PORT"
+    done
+    printf 'add rule inet %s input tcp dport %s drop\n' "$NFT_TABLE" "$PORT"
+  } >"$NFT_FILE"
   chmod 600 "$NFT_FILE"
 }
 
@@ -182,7 +199,7 @@ host_stop() {
 host_started_note() {
   say "CHECK the port lock now:"
   say "  from the Mac: nc -vz -G 5 $(tailscale_ip) $PORT   must TIME OUT"
-  say "  from the phone: the Paseo app must connect"
+  say "  from each phone: the Paseo app must connect"
 }
 
 host_port_busy() { [ -n "$(ss -ltnH "sport = :$PORT" 2>/dev/null)" ]; }
@@ -205,14 +222,14 @@ infisical() { python3 "$REPO_DIR/tools/infisical_setup.py" "$@"; }
 
 make_passwords() {
   local rotate=0 hosts=() host name out hash expires
-  PHONE=""
+  PHONES=()
   HASH=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       mac | contabo | winbox) hosts+=("$1") ;;
       --rotate) rotate=1 ;;
-      --phone-ip) PHONE="${2:?--phone-ip needs an address}"; shift ;;
-      *) die "usage: $0 make-passwords [mac] [contabo] [winbox] [--rotate] [--phone-ip <address>]" ;;
+      --phone-ip) PHONES+=("${2:?--phone-ip needs an address}"); shift ;;
+      *) die "usage: $0 make-passwords [mac] [contabo] [winbox] [--rotate] [--phone-ip <address>]..." ;;
     esac
     shift
   done
@@ -222,7 +239,7 @@ make_passwords() {
   check_tailscale
   check_base
   # Checked before anything is made, so a bad address does not cost a second rotation.
-  if [ -n "$PHONE" ]; then host_check_options; fi
+  if [ "${#PHONES[@]}" -gt 0 ]; then host_check_options; fi
   [ -f "$REPO_DIR/tools/infisical_setup.py" ] || problem "password store: tools/infisical_setup.py is missing"
   refuse_if_problems
 

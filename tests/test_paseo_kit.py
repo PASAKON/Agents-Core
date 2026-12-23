@@ -27,6 +27,7 @@ MAC_IP = "100.64.0.11"
 VPS_IP = "100.64.0.22"
 HASH = "$2b$12$" + "Ab1./" * 10 + "xyz"
 PHONE_IP = "100.64.0.33"
+PHONE2_IP = "100.64.0.44"
 VPS = ("--password-hash", HASH, "--phone-ip", PHONE_IP)
 PASSWORD = r"(\w{5}-){3}\w{5}"
 
@@ -471,6 +472,45 @@ def test_contabo_stop_keeps_the_lock_when_the_daemon_stays_up(box):
         assert (box.tmp / "nft-loaded").exists() and box.base.exists()
 
 
+def _phones(*addresses):
+    return [part for address in addresses for part in ("--phone-ip", address)]
+
+
+@needs_node
+@pytest.mark.parametrize("phones", [(PHONE_IP,), (PHONE_IP, PHONE2_IP), (PHONE_IP, PHONE2_IP, "100.64.0.55")])
+def test_one_accept_rule_per_phone(box, phones):
+    box.as_contabo()
+    box.fake_node_download()
+    result = box.run("contabo.sh", "install", "--password-hash", HASH, *_phones(*phones))
+    assert result.returncode == 0, result.stderr
+    rules = (box.base / "port-lock.nft").read_text().splitlines()
+    assert rules[3].endswith('iifname "lo" tcp dport 6767 accept')
+    assert rules[4:] == [
+        *(f"add rule inet mooniex_paseo input ip saddr {p} tcp dport 6767 accept" for p in phones),
+        "add rule inet mooniex_paseo input tcp dport 6767 drop",
+    ]
+    assert not any(p in result.stdout + result.stderr for p in phones)
+
+
+@needs_node
+@pytest.mark.parametrize("phones, why", [
+    ((PHONE_IP, "192.168.1.5"), "number 2 is not a Tailscale IPv4"),
+    ((PHONE_IP, f"{PHONE2_IP} {PHONE_IP}"), "number 2 is not a Tailscale IPv4"),
+    ((PHONE_IP, PHONE_IP), "number 2 is given twice"),
+    ((PHONE_IP, VPS_IP), "number 2 is a machine in config/hosts.yaml"),
+    ((PHONE_IP, PHONE2_IP, "100.64.0.55", "100.64.0.66"), "at most 3"),
+])
+def test_a_bad_phone_among_several_refuses_everything(box, phones, why):
+    box.as_contabo()
+    box.fake_node_download()
+    before = box.snapshot()
+    for command in (("install", "--password-hash", HASH), ("make-passwords",)):
+        result = box.run("contabo.sh", *command, *_phones(*phones))
+        assert result.returncode == 1 and why in result.stderr, (command, result.stderr)
+        assert not any(p in result.stdout + result.stderr for p in phones)
+    assert box.snapshot() == before
+
+
 def _make(box, *args):
     box.as_contabo()
     box.fake_node_download()
@@ -606,7 +646,7 @@ def test_readme_card_runs_as_written(box):
     """The card unpacks only its `git archive` paths into a temp folder that is deleted afterwards."""
     readme = (KIT / "README.md").read_text()
     card = readme.split("## Contabo Run card", 1)[1].split("```\n")[1]
-    card = card.replace("<sha>", "0123abc").replace("<phone-ip>", PHONE_IP)
+    card = card.replace("<sha>", "0123abc").replace("<phone-ip-1>", PHONE_IP).replace("<phone-ip-2>", PHONE2_IP)
     box.as_contabo()
     box.fake_node_download()
     # git archive of the sandbox repo: the paths after the sha
