@@ -377,7 +377,9 @@ def test_dispatch_enforces_three_per_thai_day_limit(monkeypatch):
 
 # --------------------------------------------------------------------------- resume vs fresh paths
 
-def test_dispatch_resumes_most_recent_session_in_detached_tmux(monkeypatch):
+# The second conversation was made by Paseo: its uuid does not end in the session id, which must stay.
+@pytest.mark.parametrize("conversation", [SAMPLE_UUID, "856c6973-1111-4222-8333-ae055787bd8d"])
+def test_dispatch_resumes_most_recent_session_in_detached_tmux(monkeypatch, conversation):
     db_mod.register_cxo_session("cto", "old11111", "contabo")
     with db_mod.get_conn() as conn:
         conn.execute("UPDATE c_level_sessions SET spawned_at='2026-10-25T10:00:00+00:00' WHERE session_id='old11111'")
@@ -385,14 +387,14 @@ def test_dispatch_resumes_most_recent_session_in_detached_tmux(monkeypatch):
     with db_mod.get_conn() as conn:
         conn.execute(
             "UPDATE c_level_sessions SET spawned_at='2026-10-26T08:00:00+00:00', resume_uuid=? WHERE session_id='f69c4825'",
-            (SAMPLE_UUID,),
+            (conversation,),
         )
 
     resolved_calls = []
 
     def fake_resolve(role: str, session_id: str) -> str | None:
         resolved_calls.append((role, session_id))
-        return SAMPLE_UUID
+        return conversation
 
     tmux_calls = []
 
@@ -410,7 +412,7 @@ def test_dispatch_resumes_most_recent_session_in_detached_tmux(monkeypatch):
     assert len(tmux_calls) == 1
     argv = tmux_calls[0]
     assert argv[:5] == [coo_dispatch.TMUX, "new-session", "-d", "-s", "cto-f69c4825"]
-    assert f"scripts/cxo-claude.sh --role cto -r {SAMPLE_UUID}" in argv[-1]
+    assert "scripts/cxo-claude.sh --role cto -r f69c4825" in argv[-1]
 
     done = _done_events()
     assert len(done) == 1
@@ -422,7 +424,7 @@ def test_dispatch_resumes_most_recent_session_in_detached_tmux(monkeypatch):
         "mode": "resume",
         "started": True,
         "sid": "f69c4825",
-        "uuid": SAMPLE_UUID,
+        "uuid": conversation,
         "reason": "resume session started in tmux cto-f69c4825",
     }
 

@@ -641,11 +641,14 @@ def _respawn_checked(req_id, role, host, *, now=None):
     resolved_uuid = resolve_resume_uuid(role, prev_sid) if prev_sid else None
     if resolved_uuid:
         mode = "resume"
-        sid = resolved_uuid.replace("-", "")[-8:].lower()
+        # The session keeps its id. The uuid ends in it only when the launcher made the conversation.
+        known = re.fullmatch(r"[0-9a-f]{8}", prev_sid)
+        sid = prev_sid if known else resolved_uuid.replace("-", "")[-8:].lower()
     else:
         mode = "fresh"
         sid = uuid.uuid4().hex[:8]
-    ok, reason = start_clevel(role, mode=mode, sid=sid, resume_uuid=resolved_uuid)
+    ok, reason = start_clevel(role, mode=mode, sid=sid,
+                              resume_uuid=sid if mode == "resume" and known else resolved_uuid)
     return _respawn_done(
         req_id,
         role=role,
