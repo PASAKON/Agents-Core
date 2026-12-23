@@ -58,7 +58,13 @@ self-repo guard, the inbox drain and the phone-only-command check.
 AGY is refused unless all of this holds: `<paseo home>/org-agy-ph-on` exists (default off) and
 `scripts/paseo/agy-hooks` (PR #1024) is present. It then gets `ORG_PASEO=1`, `--add-dir` and mode `default`
 (`acp-default-mode.py` refuses a change of mode). Its PreToolUse hooks under `agy acp` were tested live (allow,
-deny, subagent, swarm). AGY stays off until the `.env` guard is merged. An AGY turn gets no role pointer.
+deny, subagent, swarm). The same filter adds the role pointer to AGY's system prompt, with the shell commands
+that replace the org MCP tools, which AGY does not get.
+
+Measured on the Mac, 23 Dec 2026, one short test chat, Claude to AGY and back: role, a remembered word, the folder
+guard and letters worked on both. AGY asks before each command that its own allow list lacks, so a Project Head
+there waits until someone answers in Paseo. A long chat and a real task on AGY are not tested. AGY stays off
+until the CTO decides otherwise.
 
 ## Identity, secrets and the switch of AI
 
@@ -70,7 +76,12 @@ deny, subagent, swarm). AGY stays off until the `.env` guard is merged. An AGY t
 - `ORG_DB_URL` stays readable from the session's own shell, as in tmux.
 - After a switch of AI (measured on the Mac, 23 Dec: Claude to AGY to Claude), Paseo starts claude without an
   effort. The wrapper then adds the role's. An effort or "thinking off" chosen in the chat wins; choosing
-  the default (`auto`) also gives the role's effort.
+  the default (`auto`) also gives the role's effort. Paseo shows `auto` after the switch back, while claude runs
+  at the role's effort (`medium`): check the process arguments, not the label. The role's effort does not follow
+  the chat to AGY, which ran at `high`.
+- The hub row keeps its first `spawned_at` through a switch or a reopened chat. `resume_uuid` is filled at close
+  from `state/locks/project_head-<sid>.uuid`, which the SessionStart hook writes: the latest Claude conversation.
+  After a switch that conversation holds only the tail Paseo handed over, and never an AGY turn made after it.
 - After a switch of AI, Paseo hands over only the tail of the chat (80 rows, 100,000 characters in source commit
   74b33f8). The start of a task is often gone. The session keeps `state/handoff/<role>-<sid>.md`, rewritten
   after each step, with no secrets: goal and who asked; task ids, branch and PR; what is verified and what is

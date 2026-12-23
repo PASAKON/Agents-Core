@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""The pointer a Project Head under Paseo starts with: its role, brief and state file.
+
+Claude gets it from the SessionStart hook (session-start.sh runs this file). AGY has no such hook,
+so acp-default-mode.py adds text(agy=True) to the system prompt of each AGY session.
+"""
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SID = re.compile(r"[0-9a-f]{8}")
+UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def text(env=os.environ, agy=False) -> str:
+    sid, lane = env.get("CXO_SESSION_ID", ""), env.get("ORG_PH_LANE", "")
+    out = (f"You are a Project Head #{sid} of lane {lane} for project {env.get('ORG_PH_PROJECT', '')}; "
+           f"you report to {lane}-{env.get('ORG_PH_OWNER', '')}. Before anything else, "
+           f"read roles/project_head.md in full; it is your role and binds you. Your brief is "
+           f"state/ph-briefs/project_head-{sid}.md. Your state file is state/handoff/project_head-{sid}.md: "
+           "if it exists, read it and check it against git status and the task ledger before you act.")
+    if agy:
+        out += (" You have no org MCP tools here. Where your role says send_to_cxo, run this from "
+                f"{ROOT}: bash scripts/hub/org-python.sh -m tools.send_to_cxo --kind report --prio normal "
+                f"--subject \"<subject>\" {lane} \"<message>\". To read your mailbox, run: "
+                "bash scripts/hub/org-python.sh -m tools.letters list")
+    return out
+
+
+def record_uuid(event: dict, env=os.environ, locks: Path = ROOT / "state" / "locks") -> None:
+    """Keep this Claude conversation's id where cxo-claude.sh keeps it for a tmux session, so the
+    close step can copy it to the hub (tools/session_status.py). Paseo picks the id, and a switch
+    back to Claude starts a new conversation: the latest one wins."""
+    sid, uuid = env.get("CXO_SESSION_ID", ""), str(event.get("session_id") or "").lower()
+    if env.get("ORG_PASEO_PH") != sid or not SID.fullmatch(sid) or not UUID.fullmatch(uuid):
+        return
+    path = locks / f"project_head-{sid}.uuid"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(uuid + "\n", encoding="ascii")
+    os.replace(tmp, path)
+
+
+def main() -> int:
+    try:
+        event = json.load(sys.stdin)
+        record_uuid(event if isinstance(event, dict) else {})
+    except (OSError, ValueError) as e:  # the role pointer matters more than the id
+        print(f"ph_pointer: conversation id not recorded: {type(e).__name__}", file=sys.stderr)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text()}}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
