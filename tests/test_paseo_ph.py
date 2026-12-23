@@ -634,6 +634,17 @@ def test_a_missing_effort_becomes_the_roles(ph_repo):
     assert efforts(argv) == [role_effort()] and "effort" not in stderr
 
 
+@pytest.mark.parametrize("stored, runs", [
+    ("claude-opus-5-5", "opus[1m]"), ("claude-opus-5-5[1m]", "opus[1m]"), ("claude-opus-5", "opus[1m]"),
+    ("claude-sonnet-5-5", "sonnet"), ("claude-haiku-4-5", "haiku"),
+    ("opus[1m]", "opus[1m]"), ("claude-fable-5", "claude-fable-5"), ("opus-nope", "opus-nope")])
+def test_an_org_chat_runs_the_newest_model_of_its_family(ph_repo, stored, runs):
+    argv, _ = ph_claude(ph_repo, "--model", stored)
+    assert argv[:2] == ["--model", runs]
+    argv, _ = ph_claude(ph_repo, f"--model={stored}", "--append-system-prompt", "claude-opus-5-5")
+    assert argv[:3] == [f"--model={runs}", "--append-system-prompt", "claude-opus-5-5"]
+
+
 @pytest.mark.parametrize("args,left", [(("--effort", "low"), ["low"]), (("--effort=low",), ["--effort=low"]),
                                        (("--thinking=disabled",), []), (("--thinking", "disabled"), [])])
 def test_what_the_chat_chose_wins(ph_repo, args, left):
@@ -656,14 +667,3 @@ def test_a_plain_chat_gets_its_arguments_untouched(ph_repo):
     r = subprocess.run(["bash", str(ph_repo / "scripts" / "paseo" / "org-claude.sh"), *args],
                        capture_output=True, text=True, env=env, timeout=60)
     assert r.stdout.splitlines() == args and r.stderr == ""
-
-
-@pytest.mark.parametrize("stored, runs", [
-    ("claude-opus-5-5", "opus[1m]"), ("claude-opus-5-5[1m]", "opus[1m]"), ("claude-opus-5", "opus[1m]"),
-    ("claude-sonnet-5-5", "sonnet"), ("claude-haiku-4-5", "haiku"),
-    ("opus[1m]", "opus[1m]"), ("claude-fable-5", "claude-fable-5"), ("opus-nope", "opus-nope")])
-def test_an_org_chat_runs_the_newest_model_of_its_family(ph_repo, stored, runs):
-    argv, _ = ph_claude(ph_repo, "--model", stored)
-    assert argv[:2] == ["--model", runs]
-    argv, _ = ph_claude(ph_repo, f"--model={stored}", "--append-system-prompt", "claude-opus-5-5")
-    assert argv[:3] == [f"--model={runs}", "--append-system-prompt", "claude-opus-5-5"]
