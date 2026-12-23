@@ -247,8 +247,62 @@ def test_other_providers_refuse_org_sessions(tmp_path, env, rc):
 
 def test_session_start_points_at_role_brief_and_state(tmp_path):
     r = wrapper("session-start.sh", [], tmp_path, CXO_SESSION_ID=SID, ORG_PH_PROJECT="Console")
+    assert "tools.send_to_cxo" not in r.stdout  # Claude has the org MCP tools
     text = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
     assert "roles/project_head.md" in text and f"state/handoff/{PH}-{SID}.md" in text
+
+
+sys.path.insert(0, str(ROOT / "scripts" / "paseo"))
+import ph_pointer  # noqa: E402
+
+UUID1, UUID2 = AID, "99999999-2222-3333-4444-555555555555"
+
+
+def test_the_latest_claude_conversation_is_kept_for_the_hub_row(tmp_path):
+    from tools import session_status
+    env = {"ORG_PASEO_PH": SID, "CXO_SESSION_ID": SID}
+    for uuid in (UUID1, UUID2):
+        ph_pointer.record_uuid({"session_id": uuid}, env, tmp_path)
+    assert session_status._read_uuid(tmp_path, PH, SID) == UUID2
+    assert [f.name for f in tmp_path.iterdir()] == [f"{PH}-{SID}.uuid"]
+
+
+@pytest.mark.parametrize("event,env", [
+    ({"session_id": "x"}, {}), ({}, {}), ({"session_id": UUID1}, {"ORG_PASEO_PH": ""}),
+    ({"session_id": UUID1}, {"ORG_PASEO_PH": "../../evil", "CXO_SESSION_ID": "../../evil"})])
+def test_no_id_is_recorded_outside_a_paseo_project_head(tmp_path, event, env):
+    ph_pointer.record_uuid(event, {"ORG_PASEO_PH": SID, "CXO_SESSION_ID": SID, **env}, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def acp_filter(tmp_path, *lines):
+    """What a server behind acp-default-mode.py receives."""
+    env = {"PATH": os.environ["PATH"], "CXO_SESSION_ID": SID, "ORG_PH_LANE": "cto", "ORG_PH_PROJECT": "Console",
+           "ORG_PH_OWNER": "beef0001"}
+    r = subprocess.run([sys.executable, str(ROOT / "scripts" / "paseo" / "acp-default-mode.py"), "cat"],
+                       input="".join(x + "\n" for x in lines), capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0, r.stderr
+    return r.stdout.splitlines()
+
+
+@pytest.mark.parametrize("method", ["session/new", "session/load"])
+@pytest.mark.parametrize("meta,before", [({}, ""), ({"_meta": None}, ""), (
+    {"_meta": {"other": 1, "antigravity": {"systemPrompt": {"append": "HOUSE RULES"}}}}, "HOUSE RULES\n\n")])
+def test_agy_gets_the_role_and_the_letter_command(tmp_path, method, meta, before):
+    msg = {"jsonrpc": "2.0", "id": 1, "method": method, "params": {"cwd": "/x", **meta}}
+    [line] = acp_filter(tmp_path, json.dumps(msg))
+    got = json.loads(line)["params"]
+    append = got["_meta"]["antigravity"]["systemPrompt"]["append"]
+    assert append.startswith(before + "You are a Project Head #" + SID) and got["cwd"] == "/x"
+    assert "roles/project_head.md" in append and "you report to cto-beef0001" in append
+    assert "tools.send_to_cxo" in append and "tools.letters list" in append
+    assert ("other" in got["_meta"]) == bool(before)
+
+
+def test_agy_filter_leaves_other_lines_alone(tmp_path):
+    lines = ['{"jsonrpc": "2.0",  "id": 2, "method": "session/prompt", "params": {"prompt": []}}', "not json",
+             '{"id": 3, "method": "session/new"}']
+    assert acp_filter(tmp_path, *lines) == lines
 
 
 @pytest.mark.parametrize("live,marked", [(True, 0), (False, 1)])
