@@ -110,6 +110,13 @@ def _gone(aid: str) -> bool:
                for e in (paseo_ph._json(r.stderr), paseo_ph._json(r.stdout)))
 
 
+def _answers(aid: str) -> bool:
+    """Paseo answers now, and knows the agent as one that can still open."""
+    r = paseo_ph._run("agent", "inspect", aid, "--json")
+    info = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
+    return isinstance(info, dict) and info.get("Archived") is not True
+
+
 def _archive(aid: str) -> bool:
     paseo_ph._run("agent", "archive", aid, timeout=60)
     return _gone(aid)
@@ -294,6 +301,9 @@ def switch(h: Handover, wait_s: float = START_WAIT_S) -> str:
         why = f"org-clevel-on does not list {h.role}"
     elif h.name not in paseo_clevel.tmux_rooms(h.role):
         why = f"{h.name} has no tmux room; use the launcher or back"
+    elif not _answers(state["agent"]):
+        # Asked before the old room closes: without Paseo there is no successor and no proof for a way back.
+        why = f"Paseo does not answer for the learner {state['agent']} (a daemon that just started needs minutes)"
     if why:
         raise Refused(f"{h.name}: {why}")
     # What the old one said after the digest was made must not be lost to its successor.

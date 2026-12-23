@@ -289,9 +289,10 @@ RESTARTED = ("Paseo was restarted (a reboot, a crash or an update), and your cla
              "if there is none.")
 
 
-def tell_restarted(gap_s: float = 20, wait_s: float = 120) -> int:
+def tell_restarted(gap_s: float = 20, wait_s: float = 900) -> int:
     """Wake every org session of this host after the daemon started. One at a time, with a gap: each one
-    starts a claude, and all at once would need all their memory together."""
+    starts a claude, and all at once would need all their memory together. A loaded host needs about
+    100 s from the start of the service to an answer (Contabo, 2026-12-23)."""
     end = time.monotonic() + wait_s
     while (r := _run("agent", "ls", "--json")) is None or r.returncode != 0:
         if time.monotonic() >= end:
