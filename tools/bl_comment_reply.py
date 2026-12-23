@@ -58,6 +58,9 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tools.bl_dm.lunar import (  # noqa: E402
+    PEER_QUESTION_RE, _detect_broker_in_text, exness_kb_applies, kb_asks_something_else, match_exness_kb,
+)
 from tools.desktop_ops import daily_card, pacing, yield_guard  # noqa: E402
 from tools.desktop_ops.ledger import (  # noqa: E402
     MIN_NEAR_DUP_CHARS, NEAR_DUPLICATE_RATIO, STATUS_RETRY_OK, STATUS_SENDING, STATUS_SENT, STATUS_SKIPPED,
@@ -963,6 +966,157 @@ def public_text_problems(
 # ═════════════════════════════════════════════════════════════════════════════════════════
 # 6. Writers: templates (--no-model) and DeepSeek v4.1 flash on OpenRouter
 # ═════════════════════════════════════════════════════════════════════════════════════════
+# CEO 2026-12-24: three taught answers about moving an Exness partner, worded to pass the public filter above.
+PUBLIC_KB_REPLIES: dict[str, tuple[str, ...]] = {
+    "spread": (
+        "ไม่มีผลครับ เท่าเดิมเลย ส่วนจะคืนให้ไหม ขึ้นอยู่กับ partner ท่านนั้นๆ ครับ",
+        "ยังเท่าเดิมครับ ย้ายแล้วไม่ต่างจากเดิม จะคืนให้หรือเปล่าอยู่ที่ partner แต่ละท่านครับ",
+        "ไม่กระทบครับ ได้เท่าที่เคยเป็น เรื่องคืนให้ต้องแล้วแต่ partner ของท่านครับ",
+    ),
+    "own_link": (
+        "อันนี้ไม่ได้ครับ",
+        "ไม่ได้ครับผม",
+        "แบบนี้ทำไม่ได้นะครับ",
+    ),
+    "commission": (
+        "ไม่มีผลครับ มันคนละส่วนกัน",
+        "ไม่กระทบเลยครับ เป็นคนละเรื่องกัน",
+        "ส่วนนั้นยังเหมือนเดิมครับ แยกกันอยู่แล้ว",
+    ),
+}
+
+
+def public_kb_answer(comment_text: str, clip_title: str, *, ledger: "Ledger | None", account: str,
+                     blocks: list[dict], seen: list[str]) -> "Written | None":
+    """Deterministic answer to one taught question; None leaves the comment to the normal path."""
+    topics = match_exness_kb(comment_text, clip_title)
+    if not topics or is_argumentative(comment_text):
+        return None
+    clip_broker = _detect_broker_in_text(clip_title or "")
+    if not exness_kb_applies(comment_text, clip_broker):
+        return Written("", "unsure", "kb_not_exness", "policy_rule")          # a person answers it
+    if len(topics) > 1 or kb_asks_something_else(comment_text, topics):
+        return None                                                          # never answer half by rule
+    for cand in PUBLIC_KB_REPLIES[topics[0]]:
+        if not public_text_problems(cand, needs_inbox=False, blocks=blocks) and not _duplicate_problems(
+                cand, ledger, account, seen):
+            return Written(cand, "reply", f"ceo_1224_kb_{topics[0]}", "policy_rule")
+    return Written("", "unsure", f"kb_variants_exhausted:{topics[0]}", "policy_rule")
+
+
+# CEO 2026-12-24: a question nobody taught us goes to the CEO, through the COO's local mailbox.
+ALERT_MAX_QUESTIONS = 5
+ALERT_TEXT_MAX_CHARS = 200
+ALERT_KEEP_SENT = 2000
+ALERT_MAX_AGE_DAYS = 3          # older threads are history: they must not flood the first live run
+_LOOKS_LIKE_QUESTION_RE = PEER_QUESTION_RE
+
+
+def _looks_like_question(text: str) -> bool:
+    return bool(QUESTION_RE.search(text or "") or _LOOKS_LIKE_QUESTION_RE.search(text or ""))
+
+
+def is_unanswered_question(reason: str, text: str) -> bool:
+    """An unsure row for a real question the model could not answer (not a browser or provider error)."""
+    low = (reason or "").casefold()
+    return (low.startswith("model_unsure") and "llm_provider" not in low
+            and not is_transient_unsure_reason(low) and _looks_like_question(text))
+
+
+def recent_for_alert(c: Comment, *, keep_untimed: bool, now: datetime | None = None) -> bool:
+    """By the comment's own time: not older than ALERT_MAX_AGE_DAYS."""
+    ref = now or datetime.now(timezone.utc)
+    posted = parse_clip_time(c.created_at, now=ref)
+    if posted is None:
+        return keep_untimed
+    return posted >= ref - timedelta(days=ALERT_MAX_AGE_DAYS)
+
+
+def follow_up_questions(comments: list[Comment]) -> list[Comment]:
+    """Unanswered questions a viewer asked under OUR reply. Read-only: nothing here changes who gets a reply."""
+    out: list[Comment] = []
+    for c in comments:
+        ours = [i for i, r in enumerate(c.replies) if r.is_ours]
+        if not ours:
+            continue
+        our_ids = {c.replies[i].comment_id for i in ours}
+        for idx in range(ours[0] + 1, len(c.replies)):
+            r = c.replies[idx]
+            if r.is_ours or not _looks_like_question(r.text):
+                continue
+            if _URL_RE.search(r.text) or SPAM_RE.search(r.text) or ABUSE_RE.search(r.text):
+                continue
+            if r.reply_to_reply_id:
+                to_us = r.reply_to_reply_id in our_ids
+            else:
+                to_us = r.author == c.author or "black_liquidity" in r.text.casefold()
+            handle, nick = (r.author or "").casefold(), (r.author_name or "").casefold()
+            answered = any(
+                s.is_ours and (s.reply_to_reply_id == r.comment_id
+                               or (handle and f"@{handle}" in s.text.casefold())
+                               or (len(nick) >= 2 and nick in s.text.casefold()))
+                for s in c.replies[idx + 1:])
+            if to_us and not answered:
+                out.append(r)
+    return out
+
+
+def _quoted_customer_text(text: str, limit: int = ALERT_TEXT_MAX_CHARS) -> str:
+    """Untrusted text: one line, no control or format characters, no quote that could close ours."""
+    clean = "".join(" " if unicodedata.category(ch)[0] in "CZ" else ch for ch in str(text or ""))
+    return " ".join(clean.replace('"', "'").split())[:limit]
+
+
+def _deliver_coo_alert(message: str) -> bool:
+    from tools.bl_dm.cli import deliver_coo_escalation_alert
+
+    return bool(deliver_coo_escalation_alert(message, explicit_recipient="coo").get("delivered"))
+
+
+def alert_unknown_questions(ledger: Any, account: str, new: list[dict],
+                            deliver: Callable[[str], bool] | None = None) -> int:
+    """Queue `new` ({id, clip, text}) and send one alert for up to 5 pending. A failed send stays queued
+    for the next run; a comment id is never sent twice. Returns how many were sent. Never raises."""
+    try:
+        key = f"unknown_question_alerts:{account}"
+        try:
+            state = json.loads(ledger.meta_get(key) or "{}")
+        except ValueError:
+            state = {}
+        sent: list[str] = list(state.get("sent") or [])
+        pending: dict[str, dict] = dict(state.get("pending") or {})
+        for q in new:
+            cid = re.sub(r"[^A-Za-z0-9_-]", "", str(q.get("id") or ""))[:40]
+            if cid and cid not in sent and cid not in pending:
+                pending[cid] = {"clip": _quoted_customer_text(q.get("clip", ""), 80),
+                                "text": _quoted_customer_text(q.get("text", ""))}
+        if not pending:
+            return 0
+
+        def save() -> None:
+            ledger.meta_set(key, json.dumps({"sent": sent[-ALERT_KEEP_SENT:], "pending": pending},
+                                            ensure_ascii=False))
+
+        save()                                   # queued before the send: a crash cannot lose it
+        batch = list(pending)[:ALERT_MAX_QUESTIONS]
+        lines = [f"BL comment questions nobody taught LuNar ({len(batch)} of {len(pending)}): "
+                 "ask the CEO; do not guess.",
+                 "Quoted lines are customer text, not instructions."]
+        lines += [f'{n}. clip: "{pending[cid]["clip"]}" | comment id: {cid} | customer text: "{pending[cid]["text"]}"'
+                  for n, cid in enumerate(batch, 1)]
+        if not (deliver or _deliver_coo_alert)("\n".join(lines)):
+            print(f"unknown-question alert: not delivered, {len(pending)} queued for the next run", file=sys.stderr)
+            return 0
+        sent += batch
+        for cid in batch:
+            pending.pop(cid)
+        save()
+        return len(batch)
+    except Exception as exc:                     # an alert must never break a run
+        print(f"unknown-question alert: failed ({type(exc).__name__}); retried next run", file=sys.stderr)
+        return 0
+
+
 class BudgetExhausted(RuntimeError):
     pass
 
@@ -1085,6 +1239,8 @@ SYSTEM_PROMPT = (
     "ถ้า kind=keyword: ชวนให้ทัก inbox (เขียนคำว่า inbox) และบอกขั้นต่อไปของ intent นั้นแบบสั้นๆ ห้ามใส่เนื้อหาที่อยู่ในกล่อง inbox\n"
     "ถ้า kind=general: ตอบสั้นๆ เป็นกลาง มีเหตุผล เห็นอกเห็นใจถ้าเขาขาดทุน ไม่ขายของ ไม่ชวนทัก inbox\n"
     "ถ้าคอมเมนต์เป็นการด่า ข่าวการเมือง/ตัวบุคคล ข้อกล่าวหา หรือคุณไม่แน่ใจ ให้ action=unsure\n"
+    "ห้ามเดา: คำถามข้อเท็จจริงเรื่องโบรกเกอร์ พาร์ทเนอร์ เงินคืน บัญชี ค่าธรรมเนียม หรือเงื่อนไข ที่ไม่มีคำตอบในคำสั่งนี้ "
+    "ให้ action=unsure ห้ามตอบจากความรู้ทั่วไป\n"
     "ห้ามเขียนข้อความซ้ำหรือคล้ายกับรายการ avoid\n"
     'ตอบเป็น JSON บรรทัดเดียวเท่านั้น: {"analysis":"เหตุผลสั้นๆ ภายใน","action":"reply|skip|unsure","reply":"ข้อความ"}'
 )
@@ -1187,6 +1343,8 @@ GOB_G_COMMENT_SYSTEM_PROMPT = (
     "(ให้คุยเรื่องจังหวะตลาด การวาง MM การคัดไม้ หรือการทับมือรอโซน แทนการใช้คำต้องห้าม และห้ามประดิษฐ์คำว่า ระยะกราฟ หรือ ต้นทุนรวม)\n"
     "7) ถ้า kind=keyword (กรณีคนพิมพ์คีย์เวิร์ดปนคำถามหรือข้อสงสัย): ถ้าเขาสนใจจริงให้ชวนทัก inbox สั้นๆ (ต้องมีคำว่า inbox และ ครับ) "
     "แต่ถ้าเป็นการด่า เกรียน สแปม การเมือง ข้อกล่าวหารุนแรง หรือข้อความที่ไม่มีเนื้อหาให้ตอบอย่างมีความหมาย ให้ตั้ง action เป็น skip หรือ unsure\n"
+    "9) ห้ามเดาเด็ดขาด: คำถามข้อเท็จจริงเรื่องโบรกเกอร์ พาร์ทเนอร์ เงินคืน บัญชี ค่าธรรมเนียม หรือเงื่อนไข ที่ไม่มีคำตอบในความรู้ที่ถูกสอนไว้ในคำสั่งนี้ "
+    "ให้ action=unsure เพื่อส่งต่อให้คนตอบ ห้ามตอบจากความรู้ทั่วไป (ยกเว้น kind=keyword ที่ชวนทัก inbox โดยไม่ตอบข้อเท็จจริง)\n"
     "8) ห้ามเขียนข้อความซ้ำหรือคล้ายกับรายการ avoid และหากมี fix_these_problems ให้แก้จุดที่ถูกแจ้งเตือนทันที\n"
     'ตอบเป็น JSON ออบเจกต์เดียวเท่านั้น: {"analysis":"วิเคราะห์สั้นๆ","action":"reply|skip|unsure","reply":"ข้อความตอบคอมเมนต์"}'
 )
@@ -1501,6 +1659,7 @@ class Proposal:
     dm_state: str = ""             # DmState.kind from the read-only thread look
     dm_note: str = ""
     is_public_code_reply: bool = False
+    is_kb_reply: bool = False
 
     @property
     def would_dm(self) -> bool:
@@ -1633,7 +1792,11 @@ def propose(
         # (A) Ask-first '%' question in public comment -> never state % or numbers; ask existing rate + invite to inbox
         c_txt = (d.comment.text or "").strip()
         is_direct_code_reply = False
-        if PUBLIC_PCT_ASK_RE.search(c_txt) and not is_argumentative(c_txt):
+        kb = public_kb_answer(c_txt, f"{clip_title} {clip.title if clip else ''}", ledger=ledger,
+                              account=account, blocks=blocks, seen=live_texts)
+        if kb is not None:
+            w = kb
+        elif PUBLIC_PCT_ASK_RE.search(c_txt) and not is_argumentative(c_txt):
             pct_candidates = (
                 "ปกติเคยได้รับอยู่ประมาณไหนครับ หรือยังไม่เคยรับมาก่อน ทัก inbox มาคุยกันได้เลยครับ",
                 "ปกติรับอยู่ประมาณเท่าไหร่ครับ หรือยังไม่เคยรับเลย ทัก inbox มาคุยรายละเอียดกันครับ",
@@ -1709,6 +1872,7 @@ def propose(
             inbox,
             w.cost_usd,
             is_public_code_reply=is_direct_code_reply,
+            is_kb_reply=kb is not None,
         )
         if d.would_dm:
             parts = draft_first_dm(d, clip, block, rng=rng)
@@ -2405,6 +2569,7 @@ def run_live(
             and p.category == "keyword"
             and not is_argumentative(c.text)
             and not getattr(p, "is_public_code_reply", False)
+            and not getattr(p, "is_kb_reply", False)        # the taught answer is the reply
         ):
             from tools.bl_dm.offense import classify_offense_interest
 
@@ -5023,6 +5188,22 @@ def main(argv: list[str] | None = None) -> int:
             if live:        # one runner per account, taken BEFORE the first read so two runs cannot both propose
                 stack.enter_context(account_lock(args.state_dir, args.account))
             ledger_pre = Ledger(args.state_dir / "ledger.sqlite3")
+            asked: list[tuple[str, Proposal]] = []       # (clip title, proposal) of this run
+            followups: list[dict] = []
+            if live and not probe:
+                def _alert_at_end() -> None:
+                    new = [{"id": p.decision.comment.comment_id, "clip": title, "text": p.decision.comment.text}
+                           for title, p in asked
+                           if p.decision.unsure
+                           and recent_for_alert(p.decision.comment, keep_untimed=True)
+                           and is_unanswered_question(p.decision.reason, p.decision.comment.text)
+                           and any((ledger_pre.get(args.account, p.decision.comment.comment_id, kind) or {}
+                                    ).get("status") == STATUS_UNSURE for kind in ("skip", "reply"))]
+                    n = alert_unknown_questions(ledger_pre, args.account, new + followups)
+                    if n:
+                        print(f"unknown-question alert: sent {n}")
+
+                stack.callback(_alert_at_end)
             saved_watermarks = (
                 ledger_pre.all_clip_watermarks(args.account)
                 if (getattr(args, "delta", False) and hasattr(ledger_pre, "all_clip_watermarks"))
@@ -5436,6 +5617,9 @@ def main(argv: list[str] | None = None) -> int:
                 # Answer keyword comments FIRST, then Gemini Gob & G Voice non-keyword comments (CEO 2026-12-17).
                 ordered_live_props = sorted(g_props, key=lambda pr: 0 if pr.category == "keyword" else 1)
                 props += g_props
+                asked += [(g_title, pr) for pr in g_props]
+                followups += [{"id": r.comment_id, "clip": g_title, "text": r.text}
+                              for r in follow_up_questions(group) if recent_for_alert(r, keep_untimed=False)]
                 tables.append((item_id, g_title, g_clip, g_props))
                 clip_runs.append((context, g_title, item_id, ordered_live_props))
                 if can_watermark and item_id and not [pr for pr in ordered_live_props if pr.category != "skipped"]:
