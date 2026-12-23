@@ -84,6 +84,9 @@ def css(kit: Path) -> str:
     fonts = sorted((kit / "assets/fonts").glob("kanit-800-*.woff2"))
     faces = "".join(f"@font-face{{font-family:K{i};src:url('{f.as_uri()}')}}" for i, f in enumerate(fonts))
     family = ",".join(f"K{i}" for i in range(len(fonts))) + ",sans-serif"
+    f6 = sorted((kit / "assets/fonts").glob("kanit-600-*.woff2"))
+    faces += "".join(f"@font-face{{font-family:S{i};src:url('{f.as_uri()}')}}" for i, f in enumerate(f6))
+    faces += COVER_CSS.replace("SFAM", ",".join(f"S{i}" for i in range(len(f6))) + ",sans-serif")
     return faces + f"""*{{box-sizing:border-box}}html,body{{background:transparent}}
 body{{margin:0;width:1080px;height:1920px;overflow:hidden;font-family:{family};color:#fff}}
 .a{{position:absolute}}.t{{left:0;width:1080px;text-align:center}}
@@ -171,10 +174,29 @@ def card_html(name: str) -> str:
     raise KeyError(name)
 
 
+# Classic BL Hook Cover (Cut skill: stockrichter 1A stack, CEO Q-20261129-0436-1a3d, EP72-76 layout locked)
+COVER_CSS = """.sr-scene{position:absolute;left:80px;top:0;width:824px;height:1920px}
+.sr1-stack{position:absolute;left:0;width:824px;top:858px;display:flex;flex-direction:column;align-items:center;text-align:center;font-family:SFAM}
+.sr1-top-bar{height:71px;padding:0 30px;background:#D6292D;display:inline-flex;align-items:center;font-weight:600;font-size:39px;line-height:1;color:#fff;white-space:nowrap}
+.sr1-h1{margin-top:26px;font-weight:600;font-size:104px;line-height:1.07;color:#fff;text-shadow:0 4px 20px rgba(0,0,0,.88);white-space:nowrap}
+.sr1-h2{margin-top:4px;font-weight:600;font-size:104px;line-height:1.07;color:#EFBE3D;text-shadow:0 4px 20px rgba(0,0,0,.88);white-space:nowrap}
+.sr1-rule{width:598px;height:14px;background:#D6292D;margin-top:32px}
+.sr1-bot{margin-top:42px;height:99px;padding:0 40px;background:#D6292D;display:inline-flex;align-items:center;font-weight:600;font-size:48px;line-height:1;color:#fff;white-space:nowrap}"""
+
+
 def cover_html() -> str:
-    return ("<div class='a t' style='top:560px'><span style='font-size:92px;line-height:1.35;display:inline-block;"
-            "background:rgba(6,8,12,.9);padding:20px 40px;border-radius:28px'>กราฟสวนนิดเดียว<br>"
-            "<b class='r'>หายครึ่งพอร์ต</b></span></div>")
+    return ("<div class='sr-scene'><div class='sr1-stack'><div class='sr1-top-bar'>ทอง XAUUSD</div>"
+            "<div class='sr1-h1'>กราฟสวนนิดเดียว</div><div class='sr1-h2'>หายครึ่งพอร์ต</div>"
+            "<div class='sr1-rule'></div><div class='sr1-bot'>คิดล็อตก่อนกด 3 ขั้น</div></div></div>")
+
+
+def cover_base(img: np.ndarray, y0: int = 560) -> np.ndarray:
+    """Real MT5 frame as the full-bleed hero: soften, dim, fade into near-black under the stack."""
+    out = cv2.GaussianBlur(img, (0, 0), 3.2).astype(np.float32)
+    t = np.linspace(0.0, 1.0, H - y0, dtype=np.float32)
+    alpha = np.clip((t / 0.42) ** 1.25, 0.0, 0.996).reshape(-1, 1, 1)
+    out[y0:] = out[y0:] * (1.0 - alpha) + np.array([3.0, 2.0, 2.0], np.float32) * alpha
+    return np.clip(out * 0.52, 0, 255).astype(np.uint8)
 
 
 class Layer:
@@ -348,7 +370,7 @@ def main() -> None:
 
     def compose(f: int) -> np.ndarray:
         if f < COVER_F:
-            frame = zoom(stills["red"], 1.0 + 0.05 * f / COVER_F)
+            frame = cover_base(zoom(stills["red"], 1.0 + 0.05 * f / COVER_F))
             layers["cover"].paint(frame)
             layers["hud"].paint(frame)
             return frame
