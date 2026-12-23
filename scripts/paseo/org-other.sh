@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cli="${1:?usage: org-other.sh <cli> [args...]}"
 shift
 case "${1:-}" in --version | -v) exec "$cli" "$@" ;; esac
-[ -n "${ORG_PASEO_PH:-}" ] || [ -n "${CXO_ROLE:-}" ] || exec "$cli" "$@"
+[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_LEARNER:-}" ] || [ -n "${CXO_ROLE:-}" ] || exec "$cli" "$@"
 
 refuse() {
   echo "org-other: $cli $1; switch back to Claude" >&2

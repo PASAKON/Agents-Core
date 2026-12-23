@@ -40,8 +40,29 @@ Letters reach it like any other C-level, and wake its chat. `live-sessions.sh` l
 process runs: Paseo closes an idle chat, and the next letter opens it again. SomPong's `read_session` cannot show
 it, because there is no pane.
 
-Not built yet: resume after a reboot, a memory limit per room, handover from the
-old session.
+The check for a live tmux room needs the real tmux socket: never set `PrivateTmp=yes` on the Paseo service. tmux
+would answer "error connecting", which reads as "no room", and two sessions of one C-level could run.
+
+Not built yet: resume after a reboot, a memory limit per room.
+
+### Handover from a live tmux C-level
+
+`python -m tools.clevel_handover <verb> --role <role> --session <id>`, run on that host by the CTO. The new session
+learns first and gets the role last:
+
+1. `begin` writes a digest of the old transcript (`tools/session_digest.py`) and opens a learner chat. It has no org
+   role, no MCP server and four file tools; `learner-guard.py` lets it read this repo without `state/`, the wikis and
+   its own folder, and write only its notes, questions and exam answers.
+2. It asks the old session with `questions/NN.md`, which arrive as letters; the old one replies with `answer`.
+3. The old session writes `background.md` (its timers, waits and running jobs, or "none") and an `exam` of at least
+   8 questions, one or more of them standing orders of the CEO. `grade` fails on one wrong standing order or on more
+   than 2 wrong answers.
+4. `switch` closes the old room, checks that it is gone, and gives the learner the role under the same id. If any
+   step after that fails, the old session opens again in tmux with its own history.
+5. `back` returns the C-level to tmux with the Paseo chat's history, `back --old` with the old session's.
+
+`switch` and `back` never open one side before the other is proven closed. If Paseo cannot confirm it, they stop and
+say so, and then no session of that role may be running: archive the agent by hand and run `back --old`.
 
 ## From a C-level on another host (Mac only)
 

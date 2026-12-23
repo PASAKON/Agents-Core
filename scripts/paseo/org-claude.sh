@@ -11,10 +11,25 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REAL="${ORG_CLAUDE_BIN:-$(command -v claude)}"
 
 case "${1:-}" in --version|-v) exec "$REAL" "$@" ;; esac
-[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}" ] || exec "$REAL" "$@"
+[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_LEARNER:-}" ] || exec "$REAL" "$@"
 
-ROLE="${CXO_ROLE:-}"
 ORG_PY="$ROOT/.venv/bin/python"; [ -x "$ORG_PY" ] || ORG_PY=python3
+# A session that learns a C-level's work (tools/clevel_handover.py). Its state file, which it cannot
+# write, says each time the chat opens whether it still learns or has been given the role.
+if [ -n "${ORG_PASEO_LEARNER:-}" ]; then
+  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}" ] || { echo "org-claude: two org identities in one chat" >&2; exit 2; }
+  phase="$(cd "$ROOT" && "$ORG_PY" -m tools.clevel_handover phase "$ORG_PASEO_LEARNER")" || exit 2
+  case "$phase" in
+    learning) . "$ROOT/scripts/paseo/learner.sh" ;; # does not return
+    granted)
+      who="${ORG_PASEO_LEARNER%-*}"
+      export CXO_SESSION=1 CXO_ROLE="${who%-*}" CXO_SESSION_ID="${who##*-}"
+      export ORG_PASEO_CLEVEL="$CXO_SESSION_ID"
+      ;;
+    *) exit 2 ;;
+  esac
+fi
+ROLE="${CXO_ROLE:-}"
 if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   if [ -n "${ORG_PASEO_PH:-}" ] || [ "${CXO_SESSION_ID:-}" != "$ORG_PASEO_CLEVEL" ]; then
     echo "org-claude: this chat's org identity does not match" >&2
