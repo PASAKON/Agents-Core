@@ -828,8 +828,13 @@ def send(role: str, message: str, sender: str | None = None, *,
         raise ValueError(
             f"{role} is not a C-level role. Known C-level: {', '.join(c_level_roles())}"
         )
-    sid = _ph_owner_session(role) or _active_session_id(role)
-    remote = None
+    sid = _ph_owner_session(role)
+    remote = None if sid else _ph_remote_owner(role)
+    waits = bool(remote) and not mesh.enabled()   # this host may not dial the owner's
+    if remote:
+        sid = remote[1]
+    ended = _ph_recorded_owner(role) if not sid else None
+    sid = sid or _active_session_id(role)
     if not sid:
         remote = _remote_target(role)  # None unless ORG_MESH_DISPATCH names one other host
         if remote is None:
@@ -851,6 +856,9 @@ def send(role: str, message: str, sender: str | None = None, *,
         "send it again as kind blocker (body starting `blocker · `)."
         if mailbox.quiet_for(role, effective_kind) else ""
     )
+    if ended:
+        quiet_note += (f"\nnote: your owner {role}-{ended} is not open on any host, so this went to "
+                       f"{role}-{sid} instead.")
     if remote is not None:
         host = remote[0]
         lid = db.create_letter(host, role, message, to_session=sid,
@@ -860,6 +868,9 @@ def send(role: str, message: str, sender: str | None = None, *,
         # the letters row has no subject column: the far side stands the
         # body's first 80 characters in (node_dispatch._write_clevel_letter)
         note = _subject_note(None, message) + _remote_kind_note(kind, prio) + quiet_note
+        if waits:
+            return (f"queued for {host}, whose watchdog collects it: {target} (letter {lid}): "
+                    f"[{label}] : {message}") + note
         if dispatch_letter(lid) == "delivered":
             return f"delivered to {target} on {host}: [{label}] : {message}" + note
         # Not an error: the row stays pending and the watchdog retries it.
@@ -901,13 +912,41 @@ def _sender_label(identity: Identity, sender: str | None) -> str:
 def _ph_owner_session(role: str) -> str | None:
     """For a Project Head sender writing to its lane: the session that started
     it while that session is still live, else None (the lane's active one)."""
+    owner_sid = _ph_recorded_owner(role)
+    if owner_sid is None:
+        return None
+    from tools import clevel_gate  # noqa: PLC0415
+    return owner_sid if clevel_gate.live_lock(role, owner_sid, LOCKS_DIR) else None
+
+
+def _ph_recorded_owner(role: str) -> str | None:
+    """The session that started this Project Head, when its lane is `role`; else None."""
     if not agent_transport._is_ph_env():
         return None
     owner = _owner_of(current_identity())
-    if owner is None or owner.role != role or not owner.session_id:
+    return owner.session_id if owner and owner.role == role and owner.session_id else None
+
+
+def _ph_remote_owner(role: str) -> tuple[str, str] | None:
+    """(host, session_id) of a Project Head's owner when the ledger has it open on
+    another host. Without this the letter went to whichever `role` session this host
+    had last, which is not the owner (measured 2026-12-23, PaseoTest on the Mac).
+
+    None when the sender is no Project Head, or its owner is not open elsewhere:
+    then the lane's active session here takes it, as before. A ledger that cannot be
+    read raises, because a guess would hand the letter to the wrong session."""
+    owner_sid = _ph_recorded_owner(role)
+    if owner_sid is None:
         return None
-    from tools import clevel_gate  # noqa: PLC0415
-    return owner.session_id if clevel_gate.live_lock(role, owner.session_id, LOCKS_DIR) else None
+    try:
+        with db.get_conn() as conn:
+            row = conn.execute(
+                "SELECT host FROM c_level_sessions WHERE role=? AND session_id=? AND status='open' "
+                "AND host IS NOT NULL AND host<>?", (role, owner_sid, self_host())).fetchone()
+    except Exception as e:
+        raise ValueError(f"cannot look up where your owner {role}-{owner_sid} runs, "
+                         f"so nothing was sent; try again ({type(e).__name__})") from e
+    return (row["host"], owner_sid) if row else None
 
 
 def _send_to_ph(sid: str, message: str, sender: str | None = None, *,

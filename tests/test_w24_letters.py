@@ -511,3 +511,95 @@ def test_scan_once_runs_the_letter_pass_once(monkeypatch, flag_on):
     watchdog.scan_once()
     assert fake.calls == [("contabo", "deliver_letter", (str(lid),))] * 2
     assert db_mod.get_letter(lid)["attempts"] == 2
+
+
+# ---------------------------------------------------------------------------
+# A Project Head started from another host answers its owner, not a local namesake
+# (2026-12-23: PaseoTest's reply on the Mac went to an old CTO session there)
+# ---------------------------------------------------------------------------
+
+PH = "cccc3333"
+
+
+@pytest.fixture(params=["tmux", "paseo"])
+def ph(monkeypatch, request):
+    """This process is Project Head #cccc3333, started by cmo-aaaa1111, in either runner."""
+    if request.param == "paseo":
+        (sc.LOCKS_DIR / f"project_head-{PH}.paseo").write_text(str(uuid.uuid4()))
+    monkeypatch.setenv("CXO_ROLE", "project_head")
+    monkeypatch.setenv("CXO_SESSION_ID", PH)
+    monkeypatch.setenv("ORG_PH_LANE", "cmo")
+    record = sc.LOCKS_DIR / f"project_head-{PH}.spawned_by"
+    record.write_text(f"cxo:cmo:{SID}")
+    record.chmod(0o600)
+    monkeypatch.setattr(sc, "wake_for_letter", lambda *a, **kw: None)
+
+
+def test_a_ph_reply_waits_on_the_hub_for_an_owner_on_another_host(monkeypatch, ph):
+    _no_mesh(monkeypatch)
+    _remote_session()
+    _local_session()
+    assert sc.send("cmo", "answer").startswith("queued for contabo, whose watchdog collects it")
+    [row] = _letters()
+    assert (row["to_host"], row["to_session"], row["from_host"], row["status"]) == ("contabo", SID, "mac", "pending")
+    assert (row["from_role"], row["from_session"]) == ("project_head", PH)
+    assert not list(mailbox.INBOX_ROOT.rglob("*.md"))
+
+
+def test_a_ph_reply_is_dialled_when_the_mesh_is_on(monkeypatch, ph, flag_on):
+    fake = _install(monkeypatch, _ok)
+    _remote_session()
+    _local_session()
+    assert sc.send("cmo", "answer").startswith("delivered to")
+    [row] = _letters()
+    assert fake.calls == [("contabo", "deliver_letter", (str(row["id"]),))]
+
+
+def test_a_ph_whose_owner_has_ended_writes_to_the_lane_as_before(monkeypatch, ph):
+    _no_mesh(monkeypatch)
+    _remote_session()
+    with db_mod.get_conn() as conn:
+        conn.execute("UPDATE c_level_sessions SET status='abandoned'")
+    _local_session()
+    said = sc.send("cmo", "answer")
+    assert "#bbbb2222" in said and _letters() == []
+    assert f"your owner cmo-{SID} is not open on any host, so this went to cmo-bbbb2222" in said
+
+
+def test_an_owners_host_that_does_not_answer_keeps_the_letter_for_the_owner(monkeypatch, ph, flag_on):
+    _install(monkeypatch, _down)
+    _remote_session()
+    _local_session()
+    assert sc.send("cmo", "answer").startswith("queued for contabo")
+    [row] = _letters()
+    assert (row["to_session"], row["status"]) == (SID, "pending")
+    assert not list(mailbox.INBOX_ROOT.rglob("*.md"))
+
+
+def test_a_ph_reply_is_refused_when_the_ledger_cannot_say_where_the_owner_is(monkeypatch, ph):
+    _local_session()
+
+    def boom():
+        raise sqlite3.OperationalError("down")
+    monkeypatch.setattr(sc.db, "get_conn", boom)
+    with pytest.raises(ValueError, match="nothing was sent"):
+        sc.send("cmo", "answer")
+
+
+def test_the_watchdog_collects_letters_left_for_this_host(monkeypatch, flag_on):
+    fake = _install(monkeypatch, _ok)
+    _as_host(monkeypatch, "contabo")
+    left = _letter()
+    _letter(from_host=None)
+    _letter(from_host="contabo")
+    _letter(host="winbox")
+    assert watchdog._collect_letters() == [{"letter": left, "from": "mac", "outcome": "delivered"}]
+    assert fake.calls == [("contabo", "deliver_letter", (str(left),))]
+    assert watchdog._collect_letters() == []
+
+
+def test_the_watchdog_collects_nothing_with_the_flag_off(monkeypatch):
+    _no_mesh(monkeypatch)
+    _as_host(monkeypatch, "contabo")
+    _letter()
+    assert watchdog._collect_letters() == []
