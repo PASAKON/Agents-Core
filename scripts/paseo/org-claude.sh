@@ -104,7 +104,7 @@ export CLAUDE_CODE_AUTO_COMPACT_WINDOW
 HOST_KEY="$("$PH_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
 if [ -n "$HOST_KEY" ]; then
   (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
-      --session "$CXO_SESSION_ID" --host "$HOST_KEY" 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
+      --session "$CXO_SESSION_ID" --host "$HOST_KEY" --keep-spawned 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
 fi
 
 STRICT_ARGS=()

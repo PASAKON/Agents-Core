@@ -78,6 +78,17 @@ def test_create_task_passes_with_charter_cxo_env(monkeypatch):
     assert tid.startswith("task-")
 
 
+@pytest.mark.parametrize("keep", [False, True])
+def test_a_re_register_restamps_spawned_at_unless_told_to_keep_it(monkeypatch, keep):
+    monkeypatch.setattr(db_mod, "now_iso", lambda: "2026-01-01T00:00:00+00:00")
+    db_mod.register_cxo_session("project_head", "0a1b2c3d", host="mac", keep_spawned=keep)
+    monkeypatch.setattr(db_mod, "now_iso", lambda: "2026-01-02T00:00:00+00:00")
+    db_mod.register_cxo_session("project_head", "0a1b2c3d", keep_spawned=keep)
+    with db_mod.get_conn() as conn:
+        row = conn.execute("SELECT spawned_at, host FROM c_level_sessions WHERE session_id=?", ("0a1b2c3d",)).fetchone()
+    assert (row["spawned_at"][:10], row["host"]) == ("2026-01-01" if keep else "2026-01-02", "mac")
+
+
 _PRE_MIGRATION_DDL = """
 CREATE TABLE c_level_sessions (
     role             TEXT NOT NULL,
