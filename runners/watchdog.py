@@ -1469,6 +1469,15 @@ def scan_once() -> dict:
     except Exception as e:
         warn(f"watchdog letter collection error: {e}")
 
+    # Sixth-d pass — org sessions in Paseo that stopped on Claude's usage limit
+    # go on after the reset. Reads nothing on a host without a Paseo claim.
+    try:
+        from tools import paseo_limit
+        for name in paseo_limit.tick():
+            success(f"watchdog: {name} woken after the usage limit")
+    except Exception as e:
+        warn(f"watchdog usage limit wake error: {e}")
+
     # Sixth-d pass — identity for joined nodes (W4.2): provision every
     # pending_identity host. No-op unless ORG_W42_PROVISION=1 on the admin host.
     try:
