@@ -15,6 +15,7 @@ case "${1:-}" in --version|-v) exec "$REAL" "$@" ;; esac
 
 # shellcheck source=scripts/paseo/room.sh
 . "$ROOT/scripts/paseo/room.sh"
+latest_model "$@"; set -- ${ARGS[@]+"${ARGS[@]}"}
 ORG_PASEO_HOME="$(paseo_home)"; export ORG_PASEO_HOME
 ORG_PY="$ROOT/.venv/bin/python"; [ -x "$ORG_PY" ] || ORG_PY=python3
 # SomPong, the COO: another unix user, another environment.
