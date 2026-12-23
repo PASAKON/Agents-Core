@@ -535,6 +535,10 @@ if org_flag ORG_SESSION_SCOPE && [ "$(id -u)" = "0" ] && command -v systemd-run 
   claude() { "${_SCOPE[@]}" "$@"; }
 fi
 
+# Its jobs get a limit of their own, so one cannot throttle the session (host flag ORG_JOB_SCOPE).
+. "$ROOT/scripts/lib/job-scope.sh"
+job_scope_setup cto "$CTO_SESSION_ID"
+
 # `exec` would replace the shell and skip the EXIT trap, leaving a
 # stale lock. Run claude as a child instead and propagate its exit code.
 claude \
