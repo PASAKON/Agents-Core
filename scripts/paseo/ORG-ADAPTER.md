@@ -1,0 +1,94 @@
+# Org sessions inside Paseo: one Project Head (first version)
+
+## Turn it on
+
+On the host that will run the Project Head, with the daemon from this kit installed:
+
+1. `bash scripts/hub/org-python.sh -m tools.paseo_ph configure` writes the providers into Paseo's `config.json`:
+   built-in `claude` runs `org-claude.sh`, `codex` and `antigravity` run `org-other.sh`, the rest are disabled.
+2. Restart the Paseo daemon.
+3. `touch ~/.local/share/mooniex-paseo/home/org-on`. This file is the one switch.
+4. From a C-level session: `bash scripts/spawn-ph.sh --project <Name> --runner paseo --kind ... --brief ...`.
+
+**After every `install` of the kit, run step 1 again.** `install` writes `config.json` anew, without the org
+providers. Until then a spawn is refused.
+
+**Turn it all off:** `rm <paseo home>/org-on`. No Project Head can then start or run under Paseo; tmux sessions
+and ordinary Paseo chats are untouched. Claims that exist stay held until their chat is archived.
+
+Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` override the daemon home and CLI.
+
+## From a C-level on another host (Mac only)
+
+On Contabo: `bash scripts/spawn-ph.sh --host mac --runner paseo --project <Name> --kind ... --brief ...`, or
+`bash scripts/hub/org-python.sh -m tools.spawn_ph mesh --host mac --project <Name> --runner paseo`.
+
+- Same gates, claim, owner record and fixed brief stub as the tmux mesh spawn; the Paseo preflight runs on
+  the Mac before any claim. winbox is refused. A Mac checkout without this refuses the request and starts
+  nothing.
+- Send the brief as a letter: `send_to_cxo` to `project_head-<sid>`. It needs `ORG_MESH_DISPATCH=1` in the
+  sender's environment and works on the host that started the PH (record
+  `state/locks/project_head-<sid>.remote`). The Mac accepts it from the owner's lane only, stores it, then queues
+  a wake in the chat. A tmux Project Head on another host is briefed with `SendMessage` (Remote Control), which
+  a Paseo chat does not have.
+
+## How it behaves
+
+- Gates: the same claim lock, one PH per project, owner record, brief and resource gate. A spawn is refused
+  before any claim when the daemon does not answer or a provider lacks the wrapper.
+- Claim: `state/locks/project_head-<sid>.paseo` holds the agent id. A failed `paseo run` releases the claim.
+  If Paseo cannot say whether an agent was created, the claim stays until it can.
+- Liveness: only an archived or unknown agent is dead. A closed (idle) agent is alive; a stopped daemon
+  counts as alive. **To end a Paseo PH, archive its chat** (`paseo agent archive <id>`).
+- Wake: `lib/mailbox.py` stays the store. Worker reports, `send_to_cxo`, mail wake and cross-host letters queue
+  the marker in the chat (`paseo agent send --behavior queue`), which does not cut off a running turn and reopens
+  a closed chat. `scripts/session_orphans.py` shows such a chat as `paseo` and never reaps it.
+- Role: Paseo replaces the system prompt, so a SessionStart hook points at `roles/project_head.md`, the brief
+  and `state/handoff/project_head-<sid>.md`.
+- Model and effort: the role's, passed to `paseo run`. An effort that Paseo does not offer for the model is
+  left out, with a warning. The wrapper adds the fallback model.
+- Permissions: the wrapper removes Paseo's `--allow-dangerously-skip-permissions`, so bypass mode cannot be
+  chosen in a Project Head chat.
+
+## Providers
+
+Claude. Codex is refused: the repo has no Codex hook file, so it would run without the secret-env guard, the
+self-repo guard, the inbox drain and the phone-only-command check.
+
+AGY is refused unless all of this holds: `<paseo home>/org-agy-ph-on` exists (default off) and
+`scripts/paseo/agy-hooks` (PR #1024) is present. It then gets `ORG_PASEO=1`, `--add-dir` and mode `default`
+(`acp-default-mode.py` refuses a change of mode). Its PreToolUse hooks under `agy acp` were tested live (allow,
+deny, subagent, swarm). AGY stays off until the `.env` guard is merged. An AGY turn gets no role pointer.
+
+## Identity, secrets and the switch of AI
+
+- `--env` values are saved in Paseo's agent record and follow the chat to every provider. So `--env` carries
+  identity only (`ORG_PASEO_PH`, `CXO_*`, `ORG_PH_*`), never `ORG_DB_URL`, a token or a key. The wrapper
+  fetches the database address when the process starts.
+- A PH gets no `CTO_SESSION_ID`, so the daemon's own environment must hold none of these and no secret: every
+  agent and terminal inherits it.
+- `ORG_DB_URL` stays readable from the session's own shell, as in tmux.
+- After a switch of AI (measured on the Mac, 23 Dec: Claude to AGY to Claude), Paseo starts claude without an
+  effort. The wrapper then adds the role's. An effort or "thinking off" chosen in the chat wins; choosing
+  the default (`auto`) also gives the role's effort.
+- After a switch of AI, Paseo hands over only the tail of the chat (80 rows, 100,000 characters in source commit
+  74b33f8). The start of a task is often gone. The session keeps `state/handoff/<role>-<sid>.md`, rewritten
+  after each step, with no secrets: goal and who asked; task ids, branch and PR; what is verified and what is
+  not; the next step and anything half done; open cards and questions; limits that still apply; which AI wrote it.
+
+## tmux and restarts
+
+- A Project Head under Paseo cannot start a tmux server (`scripts/paseo/bin/tmux`). With a server running,
+  tmux works as usual; with none, every command fails as tmux itself would. A tmux binary called by its
+  absolute path is not covered.
+- Restarts (tested): with `agents.resumeOnStartup` false the chat stays listed as closed and answers the next
+  message with its earlier context. With true the daemon sends "Resume working." to every chat that was
+  mid-turn, which re-runs the cut-off step unattended, all chats at once. Keep it false.
+
+## Not covered yet
+
+C-levels and workers; spawn by card; Windows; `--resume` of a Paseo PH (reopen its chat
+instead); SafeRestart (`tools/restart_run.py`) does not see it; no tmux-style session name, tab or Remote
+Control row, and `live-sessions.sh` may show it under another name; per-session memory scope; the session cap
+and `session_gc` count launcher locks only; `escalation_watch._ph_locks` sees launcher locks only;
+ORG_PH_AGY_BRAIN shell mode.

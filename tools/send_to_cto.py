@@ -66,6 +66,13 @@ ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = ROOT / "state"
 
 
+def _paseo_alive(role: str, sid: str) -> bool:
+    if role != PH_ROLE:
+        return False
+    from tools import paseo_ph  # lazy, as handle_ph below
+    return paseo_ph.alive(sid)
+
+
 def resolve_owner(role: str, sid: str) -> str:
     """Prefer the recorded live owner, then the role's active/live session."""
     if role not in live_c_level_roles():
@@ -132,6 +139,8 @@ def _attempt_wake(role: str, session_id: str, label: str) -> None:
                 return
         except Exception:
             pass                             # the fallback never costs the wake it replaces
+    if agent_transport.paseo_wake(role, session_id, label, "send_to_cto") is not None:
+        return
     session = session_name.lock_basename(role, session_id)
     agent_transport.attempt_wake(session, label, "send_to_cto", send_fn=_wake_tmux_send)
 
@@ -251,9 +260,10 @@ def main() -> int:
         print("orphaned (see state/orphan-dev-replies-*.log)")
         return 0
     if cto_id:
-        target = session_name.lock_basename(owner_role, resolve_owner(owner_role, cto_id))
+        sid = resolve_owner(owner_role, cto_id)
+        target = session_name.lock_basename(owner_role, sid)
         try:
-            live = agent_transport.tmux_session.has_session(target)
+            live = _paseo_alive(owner_role, sid) or agent_transport.tmux_session.has_session(target)
         except OSError:
             live = False
         if not live:

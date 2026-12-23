@@ -140,6 +140,10 @@ def live_lock(role: str, session_id: str, locks_dir: Path | None = None) -> int 
     The one liveness test for C-level and Project Head locks (send_to_cxo and
     spawn_ph use it too): the lock file alone outlives a killed session."""
     lock = Path(locks_dir or LOCKS_DIR) / f"{role}-{session_id}.lock"
+    if role == "project_head" and lock.with_suffix(".paseo").exists():
+        from tools import paseo_ph  # a Paseo session has no launcher pid: ask its daemon
+        if paseo_ph.alive(session_id, lock.parent):
+            return paseo_ph.NO_PID
     try:
         pid = int(lock.read_text(encoding="ascii", errors="replace").strip())
     except (OSError, ValueError):
@@ -153,8 +157,10 @@ def live_sessions(role: str, locks_dir: Path | None = None,
     found = []
     prefix = f"{role}-"
     locks_dir = Path(locks_dir or LOCKS_DIR)
-    for lock in sorted(locks_dir.glob(f"{role}-*.lock")):
-        sid = lock.name[len(prefix):-len(".lock")]
+    locks = list(locks_dir.glob(f"{role}-*.lock"))
+    if role == "project_head":
+        locks += locks_dir.glob(f"{role}-*.paseo")
+    for sid in sorted({lock.stem[len(prefix):] for lock in locks}):
         if not sid or sid == exclude:
             continue
         pid = live_lock(role, sid, locks_dir)

@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT))
 from lib.config import self_host  # noqa: E402
 from lib.db import get_conn, now_iso  # noqa: E402
 from scripts.session_list import tmux_lock_live  # noqa: E402
+from tools import paseo_ph  # noqa: E402
 
 
 def _this_host() -> str:
@@ -80,7 +81,7 @@ def reconcile(apply: bool = False) -> dict:
                 continue
 
             checked += 1
-            if tmux_lock_live(role, sid):
+            if tmux_lock_live(role, sid) or (role == "project_head" and paseo_ph.alive(sid)):
                 continue
 
             marked.append((role, sid))

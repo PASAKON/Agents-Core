@@ -226,3 +226,9 @@ state/credits/
 
 # BL comment reply state DB (task-7900916b): never committed
 state/bl-comment-reply/
+
+# Project Heads under Paseo (tools/paseo_ph.py): per-machine state
+state/handoff/
+state/locks/*.paseo
+state/locks/project_head-*.mcp.json
+state/locks/project_head-*.settings.json

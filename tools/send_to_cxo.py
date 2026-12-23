@@ -394,6 +394,9 @@ def attempt_wake(role: str, session_id: str, label: str) -> bool:
     `woke`; every other caller ignores it, and False never means the letter
     was not delivered.
     """
+    woke = agent_transport.paseo_wake(role, session_id, label, "send_to_cxo")
+    if woke is not None:
+        return woke
     session = session_name.tmux_name(role, session_id)
     return agent_transport.attempt_wake(session, label, "send_to_cxo", send_fn=_wake_tmux_send)
 
@@ -730,8 +733,9 @@ def _remote_target(role: str) -> tuple[str, str] | None:
     return rows[0]["host"], rows[0]["session_id"]
 
 
-def dispatch_letter(letter_id: int) -> str:
+def dispatch_letter(letter_id: int, reply_out: dict | None = None) -> str:
     """One `deliver_letter` attempt for a `letters` row, and its bookkeeping.
+    `reply_out`, when given, receives the host's reply.
 
     The one place a cross-host letter is sent, shared by `send()` and the
     watchdog retry so both count attempts the same way. Returns:
@@ -759,6 +763,8 @@ def dispatch_letter(letter_id: int) -> str:
     except ValueError as e:  # a to_host that is not in config/hosts.yaml
         outcome, reason = "refused", f"ValueError: {e}"
     else:
+        if reply_out is not None:
+            reply_out.update(reply)
         if reply.get("ok"):
             db.mark_letter_delivered(letter_id)
             return "delivered"
@@ -908,9 +914,15 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
                 subject: str | None = None, kind: str | None = None,
                 prio: str | None = None) -> str:
     """Queue a letter in a live Project Head's box (org restructure P2).
-    Same-host only: a Project Head runs where its C-level started it."""
+    Same host, except a Paseo PH this host started over the mesh: its
+    `.remote` record names where it runs (tools.spawn_ph._record_remote_ph)."""
     from tools import clevel_gate  # noqa: PLC0415
+    host = None
     if not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
+        record = LOCKS_DIR / f"{PH_ROLE}-{sid}.remote"
+        if mesh.enabled() and record.is_file() and _trusted_record(record):
+            host = record.read_text(encoding="utf-8").strip()
+    if host is None and not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
         raise ValueError(f"no live Project Head #{sid} on this host "
                          f"(bash scripts/live-sessions.sh lists the live ones)")
     sender_identity = current_identity()
@@ -918,6 +930,20 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
     label = _sender_label(sender_identity, sender)
     _log_hop(sender_identity, PH_ROLE, sid)
     from_role, from_sid = _mailbox_identity(sender_identity)
+    if host:
+        lid = db.create_letter(host, PH_ROLE, message, to_session=sid, from_role=from_role,
+                               from_session=from_sid, from_host=self_host())
+        note = _subject_note(None, message) + _remote_kind_note(kind, prio)
+        reply: dict = {}
+        outcome = dispatch_letter(lid, reply)
+        tail = f"Project Head #{sid} (letter {lid}): [{label}] : {message}" + note
+        if outcome == "refused":
+            return f"refused by {host}, kept pending for retry: {reply.get('error') or 'no reason'}: {tail}"
+        if outcome != "delivered":
+            return f"queued for {host}: {tail}"
+        if (reply.get("result") or {}).get("woke") is False:
+            return f"stored, not woken, on {host}: {tail}"
+        return f"delivered on {host}: {tail}"
     chain = _chain_ids(sender_identity) + [f"{PH_ROLE}:{sid}"]
     mailbox.send(PH_ROLE, sid, message, from_role, from_sid, chain=chain,
                  **_envelope_kw(subject, kind=kind, prio=prio))

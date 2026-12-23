@@ -178,3 +178,18 @@ FAILED: none
 Note what the report does not say: it does not say "done". It says what was
 seen, at what time, in which screenshot — because the first two runs of this
 same command returned `OK sent` while nothing had been sent at all.
+
+## Field notes
+
+- 2026-12-18 [COSTLY] Workflow 1/3: a message went to the wrong chat and was unsent. Cause: `send` clicked
+  the composer by window ratio, hit a card at the bottom of the chat, and that opened another chat before the
+  paste. The header was checked before `send`, not after its click. Also: a `-WindowStyle Hidden` PowerShell in
+  the session-1 task still opens a Windows Terminal window that steals clicks; launch it with
+  `conhost.exe --headless`. Rule to promote: photograph the header again immediately before Enter inside
+  `send`, and refuse if it changed · status: pending
+- 2026-12-18 [MISSING] The way that works. Run one session-1 task per step, launched with
+  `conhost.exe --headless powershell.exe`. Click the search-result row, click the composer at its empty far-left
+  edge, paste from the clipboard and take a screenshot. Then run a separate task that only checks that LINE owns
+  the foreground, photographs the header and sends `{ENTER}`, with no click. Files: restore the LINE window and
+  `MoveWindow` it to 1500x960 so the paperclip row is visible, click the paperclip, paste the full path into
+  File name and press Enter. A PDF arrives as a file card (20.4 MB worked, expires after 7 days) · status: pending
