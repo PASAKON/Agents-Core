@@ -163,6 +163,15 @@ if ! tmux has-session -t "$NAME" 2>/dev/null; then
   exit 0
 fi
 
+# The session's jobs run outside its scope (scripts/lib/job-scope.sh, host flag ORG_JOB_SCOPE), so
+# they would outlive it with no owner. A session that ends itself runs this script as such a job:
+# stopping the slice ends the script too, so it is always the last step. session-restart.sh sets
+# ORG_KEEP_JOBS=1, because the job that brings the session back is in the same slice.
+STOP_JOBS=":"
+if [ "${ORG_KEEP_JOBS:-}" != 1 ] && [[ "$NAME" =~ ^[a-z_]+-[A-Za-z0-9_]+$ ]] && command -v systemctl >/dev/null 2>&1; then
+  STOP_JOBS="systemctl stop --no-block orgjobs-${NAME%%-*}_${NAME#*-}.slice"
+fi
+
 # Are we inside the session we're about to kill?
 CURRENT=""
 [ -n "${TMUX:-}" ] && CURRENT="$(tmux display-message -p '#S' 2>/dev/null || true)"
@@ -196,7 +205,7 @@ tell application "iTerm2"
   end repeat
 end tell
 OSA
-  nohup bash -c "sleep $DELAY; tmux kill-session -t '$NAME'; osascript '$_TABCLOSE' >/dev/null 2>&1; rm -f '$_TABCLOSE' '$LOCKS_DIR/$NAME'.lock '$LOCKS_DIR/$NAME'.run '$LOCKS_DIR/$NAME'.tty '$LOCKS_DIR/$NAME'.winid '$LOCKS_DIR/$NAME'.watcher-pid '$LOCKS_DIR/$NAME'.topic" >/dev/null 2>&1 &
+  nohup bash -c "sleep $DELAY; tmux kill-session -t '$NAME'; osascript '$_TABCLOSE' >/dev/null 2>&1; rm -f '$_TABCLOSE' '$LOCKS_DIR/$NAME'.lock '$LOCKS_DIR/$NAME'.run '$LOCKS_DIR/$NAME'.tty '$LOCKS_DIR/$NAME'.winid '$LOCKS_DIR/$NAME'.watcher-pid '$LOCKS_DIR/$NAME'.topic; $STOP_JOBS" >/dev/null 2>&1 &
   disown 2>/dev/null || true
 else
   record_status
@@ -204,4 +213,5 @@ else
   close_own_tab
   reap_locks
   echo "session-kill: ended '$NAME'"
+  $STOP_JOBS 2>/dev/null || true
 fi
