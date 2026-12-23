@@ -177,7 +177,9 @@ def test_ph_send_reaches_its_live_owner_first(locks, inbox, monkeypatch, fake_la
     assert f"-{PH}-{PH_SID}.json" in letter.name  # from = the PH, never "ceo"
 
 
-def test_ph_send_falls_back_to_the_lanes_active_session(locks, inbox, monkeypatch):
+def test_ph_send_falls_back_to_the_lanes_active_session(locks, inbox, monkeypatch, tmp_path):
+    monkeypatch.setattr(sc.db, "DB_PATH", tmp_path / "tasks.db")   # the ledger knows no open owner
+    sc.db.init()
     sc.record_spawn(Identity("cxo", "cto", OWNER), PH, PH_SID)
     (locks / "cto-active").write_text("newer001")
     # The owner's lock outlived it (killed, no cleanup): a lock file is not a session.
