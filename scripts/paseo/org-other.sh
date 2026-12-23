@@ -16,7 +16,9 @@ refuse() {
   echo "org-other: $cli $1; switch back to Claude" >&2
   exit 2
 }
-home="${ORG_PASEO_HOME:-$HOME/.local/share/mooniex-paseo/home}"
+# shellcheck source=scripts/paseo/room.sh
+. "$ROOT/scripts/paseo/room.sh"
+home="$(paseo_home)"
 [ "${cli##*/}" = agy ] && [ -n "${ORG_PASEO_PH:-}" ] && [ "${CXO_ROLE:-}" = project_head ] &&
   [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_PH" ] || refuse "is not allowed for a Project Head or C-level session"
 [ -e "$home/org-on" ] || refuse "cannot run: Project Heads under Paseo are switched off"

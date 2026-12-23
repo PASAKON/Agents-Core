@@ -16,7 +16,8 @@ providers. Until then a spawn is refused.
 **Turn it all off:** `rm <paseo home>/org-on`. No Project Head can then start or run under Paseo; tmux sessions
 and ordinary Paseo chats are untouched. Claims that exist stay held until their chat is archived.
 
-Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` override the daemon home and CLI.
+Without `--runner paseo` nothing changes. The daemon home is `~/.local/share/mooniex-paseo/home`, or
+`/opt/mooniex-paseo/home` when only that exists (Contabo). `ORG_PASEO_HOME` and `ORG_PASEO_CLI` override home and CLI.
 
 ## A C-level in Paseo (first version, off by default)
 
@@ -43,7 +44,19 @@ it, because there is no pane.
 The check for a live tmux room needs the real tmux socket: never set `PrivateTmp=yes` on the Paseo service. tmux
 would answer "error connecting", which reads as "no room", and two sessions of one C-level could run.
 
-Not built yet: resume after a reboot, a memory limit per room.
+### Memory
+
+On a host with the flag `ORG_SESSION_SCOPE`, every org chat runs in a systemd scope of its own
+(`org-paseo-<role>-<id>-<pid>.scope`, the limits of a tmux session), so a heavy one cannot slow the daemon or another
+chat. The scope is bound to the Paseo service: when the service stops, the chats stop too. With `ORG_JOB_SCOPE`, what
+the Bash tool starts gets a limit of its own as well (`scripts/lib/job-scope.sh`). Ordinary chats stay in the service.
+
+### After a reboot or a restart of the daemon (Contabo)
+
+Paseo starts by itself once the shared tmux server is up, and keeps every chat. The chats' claude processes, timers
+and background jobs are gone, so `mooniex-paseo-wake.service` tells each org session, one at a time. The planned
+restart (`tools/restart_plan.py`) leaves these sessions out and warns when one is in the middle of a turn.
+On the Mac nobody is told: a letter or the CEO's next message wakes the chat.
 
 ### Handover from a live tmux C-level
 

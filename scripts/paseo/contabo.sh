@@ -12,11 +12,14 @@ HOST=contabo
 BASE="${PASEO_KIT_BASE:-/opt/mooniex-paseo}"
 UNIT_NAME=mooniex-paseo.service
 UNIT="${PASEO_KIT_SYSTEMD_DIR:-/etc/systemd/system}/$UNIT_NAME"
+WAKE_NAME=mooniex-paseo-wake.service
+ORG_CODE=/opt/MoonieXHQ/Agents/Core # not REPO_DIR: the kit may run from a temporary copy
+WAKE_UNIT="${UNIT%/*}/$WAKE_NAME"
 MEMINFO="${PASEO_KIT_MEMINFO:-/proc/meminfo}"
 NFT_FILE="$BASE/port-lock.nft" # the only copy of the phone address
 NFT_TABLE=mooniex_paseo
 NFT="$(command -v nft || echo /usr/sbin/nft)"
-SERVICE_FILES=("$UNIT" "$NFT_FILE" "$BASE/node22" "$BASE/dl")
+SERVICE_FILES=("$UNIT" "$WAKE_UNIT" "$NFT_FILE" "$BASE/node22" "$BASE/dl")
 NODE_VERSION="$(conf NODE_VERSION)"
 NODE="$BASE/node22/bin/node"
 NPM="$BASE/node22/bin/npm"
@@ -82,6 +85,7 @@ host_plan_changes() {
   say "  download https://nodejs.org/dist/v$NODE_VERSION/$(node_tarball), verify SHA256, unpack to $BASE/node22"
   say "  leave /usr/bin/node and PATH as they are"
   say "  write $NFT_FILE (root, 0600): nft table inet $NFT_TABLE, port $PORT open to lo and the phones only"
+  say "  write $WAKE_UNIT: after each start, tells the org sessions they were cut"
   say "  write $UNIT (MemoryMax=$MEMORY_MAX MemorySwapMax=$SWAP_MAX OOMScoreAdjust=500), then systemctl daemon-reload"
 }
 
@@ -164,6 +168,8 @@ ExecStartPre=/usr/bin/tmux list-sessions
 ExecStartPre=$NODE $BASE/kit.mjs check-config $BASE/home/config.json
 ExecStartPre=$NODE $BASE/kit.mjs wait-address $BASE/home/config.json 60
 ExecStart=$NODE $BASE/app/node_modules/@getpaseo/cli/bin/paseo daemon run --home $BASE/home
+# Each start of the daemon cut every chat, so the org sessions are told. It never holds the start back.
+ExecStartPost=-/usr/bin/systemctl start --no-block $WAKE_NAME
 Restart=on-failure
 RestartSec=60
 TimeoutStopSec=30
@@ -179,7 +185,22 @@ TasksMax=512
 [Install]
 WantedBy=multi-user.target
 EOF
-  chmod 644 "$UNIT"
+  cat >"$WAKE_UNIT" <<EOF
+[Unit]
+Description=Tell the org sessions in Paseo that it was restarted (tools/paseo_ph.py)
+After=$UNIT_NAME
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=$ORG_CODE
+Environment=HOME=/root
+Environment=PATH=$path
+Environment=ORG_PASEO_HOME=$BASE/home
+ExecStart=$ORG_CODE/.venv/bin/python -m tools.paseo_ph restarted
+TimeoutStartSec=30min
+EOF
+  chmod 644 "$UNIT" "$WAKE_UNIT"
   systemctl daemon-reload
 }
 
