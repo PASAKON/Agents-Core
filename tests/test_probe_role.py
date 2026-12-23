@@ -20,7 +20,7 @@ import lib.db as db_mod  # noqa: E402
 
 def test_probe_role_pins_haiku_model():
     role = config.role("probe")
-    assert role["model"] == "claude-haiku-4-5-20251001"
+    assert role["model"] == "haiku"
 
 
 def test_probe_role_is_worker_tier():

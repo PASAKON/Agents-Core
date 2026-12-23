@@ -550,11 +550,11 @@ def main() -> None:
         sys.exit(agy_local.run_agy_task(task, worktree, prompt + "\n\n" + role_doc, role))
 
     try:
-        model = get_role(role).get("model") or "claude-opus-5-5"
+        model = get_role(role).get("model") or "opus"
     except ValueError:
         # role file exists in roles/ but not registered in policies/agents.yaml
         # fall back to worker-tier default
-        model = "claude-opus-5-5"
+        model = "opus"
 
     env = env_without_org_db(os.environ.copy())
     # An "update available" prompt is a startup-level interrupt, not a tool
