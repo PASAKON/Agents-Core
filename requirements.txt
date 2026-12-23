@@ -40,3 +40,6 @@ psycopg[binary]>=3.1,<4
 # packages raise their own floors past these versions.
 idna>=3.15
 python-multipart>=0.0.31
+
+# QR code on the TikTok Story join card (tools/story_cards.py).
+segno>=1.6
