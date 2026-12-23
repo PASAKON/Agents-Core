@@ -190,7 +190,8 @@ function Set-DaemonPassword {
 # The task with or without its logon trigger. Registering again replaces it; no admin rights.
 function Register-PaseoTask {
     param([switch]$AtLogon)
-    $user = "$env:USERDOMAIN\$env:USERNAME"
+    # Over ssh USERDOMAIN is the workgroup, which is no account; the identity always resolves.
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
     $task = @{
         TaskName  = $TaskName
         Action    = New-ScheduledTaskAction -Execute $env:ComSpec -Argument "/d /c `"$RunCmd`""
