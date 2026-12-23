@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.config import live_c_level_roles  # noqa: E402
-from tools import clevel_gate, paseo_ph  # noqa: E402
+from tools import clevel_gate, paseo_names, paseo_ph  # noqa: E402
 
 LOCKS_DIR = ROOT / "state" / "locks"
 # Not coo: SomPong runs as its own unix user with its own environment and channel server.
@@ -134,7 +134,7 @@ def start(role: str, locks_dir: Path | None = None) -> dict:
         env = {"ORG_PASEO_CLEVEL": sid, "CXO_ROLE": role, "CXO_SESSION": "1", "CXO_SESSION_ID": sid}
         try:
             aid = paseo_ph.launch(sid, env=env, model=model, effort=paseo_ph.thinking(model, effort),
-                                  title=f"{role.upper()} #{sid}", prompt=first_prompt(role, sid),
+                                  title=paseo_names.clevel(role), prompt=first_prompt(role, sid),
                                   locks_dir=locks, role=role)
         except paseo_ph.LaunchUnknown as e:
             raise Refused(f"start not confirmed: {e}. The claim of {role}-{sid} is kept until Paseo "

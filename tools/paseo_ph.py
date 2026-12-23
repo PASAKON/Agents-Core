@@ -280,6 +280,8 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
             raise LaunchUnknown("paseo run did not confirm the start and the daemon cannot say whether "
                                 "an agent exists")
     _write_claim(path, aid)
+    from tools import paseo_names
+    paseo_names.give(aid, title)
     return aid
 
 
