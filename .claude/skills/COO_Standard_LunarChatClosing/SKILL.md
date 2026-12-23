@@ -23,6 +23,7 @@ improved_by:
   - {role: coo, date: "2026-12-19", what: "CEO ruling 2026-12-19 19:17 TH: shared-video-only DMs ('แชร์วิดีโอแล้ว' with no typed text) must match the shared video against our Channel Video Catalog (DOM video_id first, or first-frame cover thumbnail Vision match -> read script & CTA); if matched to our channel's video, open directly with that video's CTA ('สนใจรับเงินคืนรีเบต Exness ตามคลิปนี้ใช่ไหมครับ'); if unrelated or uncertain, use the warm safety buffer ('ขอบคุณสำหรับวิดีโอนะครับ อยากให้แอดมินช่วยอะไรสอบถามได้เลยนะครับ')"}
   - {role: coo, date: "2026-12-20", what: "CEO rulings 2026-12-20 00:41-00:42 TH: (1) cut general-reply bubble length by ~50% (target 10-16 syllables / <=60 chars / 1-2 mobile lines, down from 30 syllables / 4.2 lines), allow crisp 1-bubble human replies ('ใช่ครับ', 'ถูกต้องแล้วครับ') + natural follow-up ('ติดปัญหาตรงไหนอีกไหมครับ'), keeping full length ONLY for Explanation Mode; (2) signature final closing after customer thanks/completion: 'ติดปัญหาตรงไหน แจ้งผมได้ตลอดเลยนะครับ' + 'ยินดีช่วยเหลือครับ'; (3) codify Exness found=true=verified + broker cross-check + post-verify follow-up commitment + Phase 5 Proactive Goal Tracking (rebate_cycle_complete)"}
   - {role: coo, date: "2026-12-20", what: "CEO ruling 2026-12-20 00:46 TH (3-Strike Verification Fail Escalation Gate): Strike 1 fail -> guide normally per taught steps; Strike 2 fail -> double-check carefully what step/detail the trader might have missed; Strike 3 fail -> HARD STOP repeating 'not found', reply 'แอดมินขออนุญาตตรวจสอบซักครู่นะครับ ว่าเกิดอะไรขึ้นจริงๆ' and escalate immediately to COO -> CEO (because repeated failures may be our own verification system bug, as in @bounh3 Exness)"}
+  - {role: cto, date: "2026-12-23", what: "CEO ruling 2026-12-23 14:23 TH (via COO): replies inside a group open with a real @mention, any number of bubbles (5 or fewer recommended), account number may be posted in the group"}
 aka: []
 ---
 
@@ -41,6 +42,11 @@ Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboardi
 - **Signature Final Closing (Once the customer says thank you / everything is complete):**
   - Bubble 1: `"ติดปัญหาตรงไหน แจ้งผมได้ตลอดเลยนะครับ"`
   - Bubble 2: `"ยินดีช่วยเหลือครับ"`
+
+### Replies Inside a Group (LINE OpenChat) (CEO `2026-12-23 14:23 TH`)
+- **Address the person with a real mention, `@name`, not `"คุณ <name>"`.** The winbox sender picks the member from LINE's list (`mention` in a `post_once` job, `reply_to_member` in the watcher). A typed `@name` notifies nobody, so never write the name into the text yourself; if LINE does not offer exactly that member, the sender quotes their message instead.
+- **Any number of bubbles is allowed; 5 or fewer is recommended.**
+- **A customer may be told to post their trading account number right there in the group, without worry** (`"แจ้งเลขบัญชีในกลุ่มนี้ได้เลยครับ ไม่ต้องกังวล แอดมินเช็กให้ครับ"`). Only the account number: never ask for a password, an OTP or an ID document in a group.
 
 0. **Phase 0 — Proactive Keyword Offense DM First + Outcome-Aware Comment Reply (CEO 2026-12-18 `02:49 & 20:39 TH`)**
    - **HARD — Strict Opt-In Interest Gate (`ทำเฉพาะเมื่อเขาสนใจเท่านั้น ห้ามรบกวน หรือทำผิดกฎ platform`).** Trigger proactive outbound DM (`ฝ่ายรุก`) **ONLY** when a top-level comment or sub-comment matches an explicit campaign/interest keyword or near-miss typo (fuzzy edit-distance match, e.g. `คืนสเปรด`, `คืนสเปรต`, `คืนสเปด`, `คืนเสปรด`, `รีเบต`, `รีเบท`, `เช็กเหรียญ`). **Never** send unsolicited cold DMs to general commenters, critics, trolls, or viewer-to-viewer sub-comment debates.
