@@ -169,7 +169,7 @@ function Show-Plan {
     Write-Output "  create $Base with manifest.json, kit.mjs, app\, home\, run.cmd"
     Write-Output "  npm.cmd ci --ignore-scripts in $App, then run the node-pty and esbuild install scripts"
     Write-Output "  write the hash given with -PasswordHash (an existing password is kept if none is given)"
-    Write-Output "  register scheduled task $TaskName (limited rights, below-normal priority; start adds a logon trigger)"
+    Write-Output "  register scheduled task $TaskName (limited rights, normal priority; start adds a logon trigger)"
     Write-Output "  add firewall rule ${LockName}: block TCP $Port in from every address except the CEO's $PhoneCount iPhones"
     Write-Output "  write $Config with listen $(Get-TailscaleIp):$Port, relay off"
     Write-Output "start would: run the task now and at logon. stop would: remove the logon trigger, stop. No reboot."
@@ -188,6 +188,8 @@ function Set-DaemonPassword {
 }
 
 # The task with or without its logon trigger. Registering again replaces it; no admin rights.
+# Priority 5, not the default 7: 7 also means low disk priority, and the task could not start its first program
+# for 15 minutes while a Defender scan kept the disk busy (winbox, 2026-12-23).
 function Register-PaseoTask {
     param([switch]$AtLogon)
     # Over ssh USERDOMAIN is the workgroup, which is no account; the identity always resolves.
@@ -196,7 +198,7 @@ function Register-PaseoTask {
         TaskName  = $TaskName
         Action    = New-ScheduledTaskAction -Execute $env:ComSpec -Argument "/d /c `"$RunCmd`""
         Principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-        Settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 7 `
+        Settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 5 `
             -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
     }
     if ($AtLogon) {
@@ -285,7 +287,7 @@ function Start-Paseo {
     if (Test-PortBusy) { throw "port $Port is taken" }
     Register-PaseoTask -AtLogon
     Start-ScheduledTask -TaskName $TaskName
-    foreach ($i in 1..60) {
+    foreach ($i in 1..240) {
         Start-Sleep -Seconds 1
         if (Test-PortBusy) { Write-Output "started on port $Port; it will start again at logon"; return }
     }
