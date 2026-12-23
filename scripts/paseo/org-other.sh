@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cli="${1:?usage: org-other.sh <cli> [args...]}"
 shift
 case "${1:-}" in --version | -v) exec "$cli" "$@" ;; esac
-[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_LEARNER:-}" ] || [ -n "${CXO_ROLE:-}" ] || exec "$cli" "$@"
+[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_LEARNER:-}${ORG_PASEO_COO:-}" ] || [ -n "${CXO_ROLE:-}" ] || exec "$cli" "$@"
 
 refuse() {
   echo "org-other: $cli $1; switch back to Claude" >&2
@@ -19,7 +19,7 @@ refuse() {
 # shellcheck source=scripts/paseo/room.sh
 . "$ROOT/scripts/paseo/room.sh"
 home="$(paseo_home)"
-[ "${cli##*/}" = agy ] && [ -n "${ORG_PASEO_PH:-}" ] && [ "${CXO_ROLE:-}" = project_head ] &&
+[ -z "${ORG_PASEO_COO:-}" ] && [ "${cli##*/}" = agy ] && [ -n "${ORG_PASEO_PH:-}" ] && [ "${CXO_ROLE:-}" = project_head ] &&
   [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_PH" ] || refuse "is not allowed for a Project Head or C-level session"
 [ -e "$home/org-on" ] || refuse "cannot run: Project Heads under Paseo are switched off"
 [ -e "$home/org-agy-ph-on" ] || refuse "is switched off for Project Heads"

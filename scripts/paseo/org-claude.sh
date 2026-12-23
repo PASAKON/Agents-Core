@@ -11,12 +11,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REAL="${ORG_CLAUDE_BIN:-$(command -v claude)}"
 
 case "${1:-}" in --version|-v) exec "$REAL" "$@" ;; esac
-[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_LEARNER:-}" ] || exec "$REAL" "$@"
+[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_LEARNER:-}${ORG_PASEO_COO:-}" ] || exec "$REAL" "$@"
 
 # shellcheck source=scripts/paseo/room.sh
 . "$ROOT/scripts/paseo/room.sh"
 ORG_PASEO_HOME="$(paseo_home)"; export ORG_PASEO_HOME
 ORG_PY="$ROOT/.venv/bin/python"; [ -x "$ORG_PY" ] || ORG_PY=python3
+# SomPong, the COO: another unix user, another environment.
+if [ -n "${ORG_PASEO_COO:-}" ]; then . "$ROOT/scripts/paseo/coo.sh"; fi # does not return
 # A session that learns a C-level's work (tools/clevel_handover.py). Its state file, which it cannot
 # write, says each time the chat opens whether it still learns or has been given the role.
 if [ -n "${ORG_PASEO_LEARNER:-}" ]; then
