@@ -277,3 +277,92 @@ def test_the_hub_row_carries_kind_once_it_has_the_columns(monkeypatch):
     lid = db.create_letter("mac", ROLE, "x", kind="blocker", prio="urgent")
     assert db.letters_carry_kind()
     assert tuple(conn.execute("SELECT kind, prio FROM letters WHERE id=?", (lid,)).fetchone()) == ("blocker", "urgent")
+
+
+# --- steps 3 and 4: the daemon restarts, and one chat cannot slow another ------------
+
+def test_every_org_session_is_told_about_a_restart(paseo, monkeypatch, capsys):
+    monkeypatch.setattr(paseo_ph.time, "sleep", lambda s: None)
+    claim(paseo)
+    (paseo.locks / f"project_head-{SID}.paseo").write_text(AID)
+    assert paseo_ph.main(["restarted"]) == 0
+    sends = [c for c in paseo.calls if c[1] == "send"]
+    assert len(sends) == 2 and all("Paseo was restarted" in c[-1] for c in sends)
+    assert f"{ROLE}-{SID}: told" in capsys.readouterr().out
+    paseo.answers["inspect"] = err("AGENT_NOT_FOUND")
+    paseo.calls.clear()
+    assert paseo_ph.main(["restarted"]) == 0 and not any(c[1] == "send" for c in paseo.calls)
+    paseo.answers["ls"] = None
+    monkeypatch.setattr(paseo_ph.time, "monotonic", iter([0, 1, 999]).__next__)
+    assert paseo_ph.tell_restarted() == 1
+
+
+def test_the_paseo_home_of_this_host(monkeypatch, tmp_path):
+    mine, shared = tmp_path / ".local/share/mooniex-paseo/home", tmp_path / "opt"
+    monkeypatch.delenv("ORG_PASEO_HOME", raising=False)
+    monkeypatch.setattr(paseo_ph.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(paseo_ph, "SHARED_HOME", shared)
+
+    def both():
+        r = subprocess.run(["bash", "-c", f". {ROOT}/scripts/paseo/room.sh; paseo_home"], capture_output=True, text=True,
+                           env={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "ORG_PASEO_SHARED_HOME": str(shared)})
+        assert r.stdout == str(paseo_ph.home())
+        return paseo_ph.home()
+
+    assert both() == mine
+    shared.mkdir()
+    assert both() == shared
+    mine.mkdir(parents=True)
+    assert both() == mine
+
+
+@pytest.mark.parametrize("cgroup,bound", [("0::/system.slice/mooniex-paseo.service\n", True), ("0::/user.slice/x.scope\n", False)])
+def test_a_chat_gets_a_memory_limit_of_its_own(ph_repo, tmp_path, cgroup, bound):  # noqa: F811
+    fakes = tmp_path / "bin"
+    fakes.mkdir()
+    for name, body in (("id", "echo 0"), ("systemctl", "exit 0"),
+                       ("systemd-run", 'echo "scope: $*" >&2; while [ "$1" != -- ]; do shift; done; shift; exec "$@"')):
+        (fakes / name).write_text(f"#!/bin/sh\n{body}\n")
+        (fakes / name).chmod(0o755)
+    prepare = ph_repo / "scripts" / "lib" / "ph-prepare.sh"
+    prepare.write_text(prepare.read_text().replace("org_flag() { false; }", 'org_flag() { [ "${!1:-}" = 1 ]; }'))
+    (ph_repo / "claude").write_text('#!/bin/sh\necho "prefix=${CLAUDE_CODE_SHELL_PREFIX##*/} slice=$ORG_JOB_SLICE"\n')
+    (ph_repo / "org-clevel-on").write_text(ROLE)
+    (ph_repo / "state" / "locks" / f"{ROLE}-{SID}.paseo").write_text(AID)
+    (tmp_path / "cgroup").write_text(cgroup)
+    env = {"PATH": f"{fakes}{os.pathsep}{os.environ['PATH']}", "ORG_CGROUP_FILE": str(tmp_path / "cgroup")}
+    r = _open_chat(ph_repo, ORG_SESSION_SCOPE="1", ORG_JOB_SCOPE="1", **env)
+    assert r.returncode == 0, r.stderr
+    [line] = [x for x in r.stderr.splitlines() if x.startswith("scope: ")]
+    assert f"--unit org-paseo-{ROLE}-{SID}-" in line and "MemoryMax=2560M" in line
+    assert ("BindsTo=mooniex-paseo.service" in line) is bound
+    assert r.stdout == f"prefix=job-scope.sh slice=orgjobs-{ROLE}_{SID}.slice\n"
+    r = _open_chat(ph_repo, **env)
+    assert "scope: " not in r.stderr and r.stdout == "prefix= slice=\n"
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+def test_leftovers_end_before_the_daemon_starts(tmp_path, stubborn):
+    active, log, locks = tmp_path / "active", tmp_path / "log", tmp_path / "locks"
+    for d in (active, locks, tmp_path / "bin"):
+        d.mkdir()
+    chat, ours, tmux = f"org-paseo-{ROLE}-{SID}-77.scope", f"orgjobs-project_head_{SID}.slice", "orgjobs-cto_ffffffff.slice"
+    for unit in (chat, ours, tmux):
+        (active / unit).touch()
+    (locks / f"project_head-{SID}.paseo").write_text(AID)
+    (locks / f"{ROLE}-{SID}.paseo").write_text(AID)       # it has no jobs
+    fake = tmp_path / "bin" / "systemctl"
+    fake.write_text(f'''#!/bin/bash
+cd {active}
+case "$1" in
+  list-units) for u in org-paseo-*.scope; do [ -e "$u" ] && echo "$u loaded active running x"; done; exit 0 ;;
+  is-active) [ -e "$2" ] && echo active || {{ echo inactive; exit 3; }} ;;
+  stop) echo "$2" >> {log}; {":" if stubborn else 'rm "$2"'} ;;
+esac
+''')
+    fake.chmod(0o755)
+    r = subprocess.run(["bash", str(ROOT / "scripts" / "paseo" / "stop-leftovers.sh")], capture_output=True, text=True,
+                       env={"PATH": f"{fake.parent}{os.pathsep}{os.environ['PATH']}", "ORG_LOCKS_DIR": str(locks)}, timeout=30)
+    assert r.returncode == int(stubborn), r.stderr
+    assert log.read_text().split() == [chat, ours]
+    assert (active / tmux).exists()
