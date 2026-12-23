@@ -5,13 +5,14 @@
 # render job kept CMO's scope above MemoryHigh: the kernel throttled every process in it, Claude
 # included, and the room answered nothing for about 50 minutes. Nothing was killed, because
 # MemoryHigh only slows. So a job runs in a slice outside the session's scope, with a hard limit
-# and little swap: a job that wants more is killed, alone, and Claude reads the exit code.
+# and little swap: over it the kernel kills in that slice only, and Claude reads the exit code.
 #
 # Sourced by a launcher: job_scope_setup <role> <session id>, before claude starts.
 # Run by Claude Code as CLAUDE_CODE_SHELL_PREFIX: one argument, the command line. Claude Code
 # sends hooks and MCP servers through the prefix too; those stay in the session's scope.
 #
-# ORG_JOB_MEM_MAX (2048M) and ORG_JOB_SWAP_MAX (512M) are for all jobs of one session together.
+# ORG_JOB_MEM_MAX (2048M) and ORG_JOB_SWAP_MAX (512M) are for all jobs of one session together. The kernel
+# kills the biggest process first, so a new job that runs away can cost an older, bigger one.
 
 JOB_SCOPE_SH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/job-scope.sh"
 
