@@ -706,6 +706,7 @@ def test_winbox_ps1_text_only():
     assert code.count("{") == code.count("}") and code.count("(") == code.count(")")
     assert "set-hash" in code and "--cache $npmcache" in code
     # Over ssh USERDOMAIN is the workgroup, which no task can be registered under.
+    assert "-priority 5" in code   # 7 is low disk priority: starved by a Defender scan
     assert "userdomain" not in code and "windowsidentity]::getcurrent().name" in code
     assert "note: something already listens" in code and '$problems += "port:' not in code
     for command in ("plan", "install", "start", "stop", "status", "uninstall"):
