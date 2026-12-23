@@ -16,7 +16,8 @@ and only then give it the job. Run on the C-level's own host, by the CTO; the ve
 The learner has no org role until `switch`: scripts/paseo/org-claude.sh asks `phase` each time the chat
 opens, and starts it with four file tools, no MCP server and scripts/paseo/learner-guard.py. It takes
 over the old one's id, so letters and tasks find it, and both sides never run at once: `switch` and
-`back` stop with a message when they cannot prove that the other side is closed.
+`back` stop with a message when they cannot prove that the other side is closed. A `switch` that was
+killed is finished by running it again. It can take ten minutes on a busy host: run it in the background.
 
 Folder state/handoff/<role>-<id>/ (git-ignored, owner-only):
     digest/  questions/NN.md  answers/NN.md  notes.md  background.md  exam-answers.md  state.json
@@ -26,6 +27,7 @@ The exam's right answers are in <role>-<id>-exam.json next to the folder, which 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -47,7 +49,7 @@ SID_RE = re.compile(r"[0-9a-f]{8}")
 QUESTION_RE = re.compile(r"\d{2}\.md")
 QUESTION_MAX = 4000
 EXAM_MIN, WRONG_MAX = 8, 2
-START_WAIT_S = 180
+START_WAIT_S = 600     # the first start took about 100 s at load 31 on 4 cores
 
 
 class Refused(Exception):
@@ -255,6 +257,32 @@ def grade(h: Handover, wrong: str, by: str) -> str:
             + "; let it learn more and give a new exam")
 
 
+@contextlib.contextmanager
+def _only_one(h: Handover):
+    """One switch or back at a time: a switch that looks dead may still be running."""
+    import fcntl
+    if not h.dir.is_dir():
+        raise Refused(f"{h.name}: the handover is not begun")
+    with open(h.dir / ".lock", "w", encoding="ascii") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise Refused(f"{h.name}: another switch or back is still running") from e
+        yield
+
+
+def _open_row(h: Handover) -> str:
+    """The old room's close marked the hub row closed, and letters go only to open ones. The launcher opens
+    it too, but in the background and without a word when the hub does not answer. Returns a warning or ''."""
+    try:
+        from lib import db
+        db.register_cxo_session(h.role, h.sid, host=paseo_clevel.clevel_gate._self_host(), keep_spawned=True)
+    except Exception as e:  # noqa: BLE001 -- the session runs; a missing row must not undo that
+        return (f". WARNING: its hub row is not open ({type(e).__name__}); run: bash scripts/hub/org-python.sh "
+                f"-m tools.register_cxo --role {h.role} --session {h.sid} --keep-spawned")
+    return ""
+
+
 def _close_old(h: Handover) -> None:
     r = subprocess.run(["bash", str(ROOT / "scripts" / "session-kill.sh"), "--delay", "0", "--status", "closed",
                         "--note", "handed over to a Paseo session", h.name],
@@ -289,9 +317,20 @@ def _inside_old_room(h: Handover) -> bool:
 
 
 def switch(h: Handover, wait_s: float = START_WAIT_S) -> str:
-    state = h.need("learning")
+    with _only_one(h):
+        return _switch(h, wait_s)
+
+
+def _switch(h: Handover, wait_s: float) -> str:
+    state = h.need("learning", "switching", "granted")
+    started = state["phase"]        # not `learning`: an earlier switch was killed; go on where it stopped
+    rooms = paseo_clevel.tmux_rooms(h.role)
+    if started == "granted" and state.get("told", True) and h.uuid_file.is_file():
+        return f"{h.name} already runs in Paseo (agent {state['agent']})" + _open_row(h)
     why = None
-    if not (state.get("exam") or {}).get("passed"):
+    if started == "granted" and rooms:
+        why = f"tmux session {rooms[0]} exists; one session per C-level"
+    elif not (state.get("exam") or {}).get("passed"):
         why = "the exam is not passed"
     elif not (h.dir / "background.md").is_file():
         why = f"the old session has not written {h.dir / 'background.md'} (its timers, waits and jobs, or \"none\")"
@@ -299,7 +338,7 @@ def switch(h: Handover, wait_s: float = START_WAIT_S) -> str:
         why = "run this from another session: it closes the room it would run in"
     elif not paseo_clevel.switched_on(h.role):
         why = f"org-clevel-on does not list {h.role}"
-    elif h.name not in paseo_clevel.tmux_rooms(h.role):
+    elif started == "learning" and h.name not in rooms:
         why = f"{h.name} has no tmux room; use the launcher or back"
     elif not _answers(state["agent"]):
         # Asked before the old room closes: without Paseo there is no successor and no proof for a way back.
@@ -307,30 +346,37 @@ def switch(h: Handover, wait_s: float = START_WAIT_S) -> str:
     if why:
         raise Refused(f"{h.name}: {why}")
     # What the old one said after the digest was made must not be lost to its successor.
-    old = session_digest.find_transcript(h.role, h.sid, LOCKS_DIR)
-    state = {**state, "phase": "switching", "old_uuid": old.stem}
-    h.save(state)
-    try:
-        _close_old(h)
-    except (Refused, OSError, subprocess.SubprocessError) as e:
-        h.save({**state, "phase": "learning"})
-        raise Refused(f"{e}. The old session keeps the role") from e
+    if started == "learning":
+        old = session_digest.find_transcript(h.role, h.sid, LOCKS_DIR)
+        state = {**state, "phase": "switching", "old_uuid": old.stem, "old_transcript": str(old)}
+        h.save(state)
+    if h.name in rooms:
+        try:
+            _close_old(h)
+        except (Refused, OSError, subprocess.SubprocessError) as e:
+            h.save({**state, "phase": "learning"})
+            raise Refused(f"{e}. The old session keeps the role") from e
     claim = paseo_ph.claim_path(h.sid, LOCKS_DIR, h.role)
     try:
-        session_digest.build(old, h.dir / "digest")
-        with paseo_clevel.start_lock(h.role, LOCKS_DIR):
-            why = paseo_clevel.refusal(h.role, h.sid, LOCKS_DIR)
-            if why:
-                raise Refused(why)
-            h.uuid_file.unlink(missing_ok=True)   # it comes back when the new session starts
-            paseo_ph._write_claim(claim, state["agent"])
-            state["phase"] = "granted"
+        if started != "granted":
+            session_digest.build(Path(state["old_transcript"]), h.dir / "digest")
+            with paseo_clevel.start_lock(h.role, LOCKS_DIR):
+                why = paseo_clevel.refusal(h.role, h.sid, LOCKS_DIR)
+                if why:
+                    raise Refused(why)
+                h.uuid_file.unlink(missing_ok=True)   # it comes back when the new session starts
+                paseo_ph._write_claim(claim, state["agent"])
+                state.update(phase="granted", told=False)
+                h.save(state)
+        if not state.get("told", True):
+            if not h.uuid_file.is_file():
+                r = paseo_ph._run("agent", "reload", state["agent"], timeout=60)
+                if r is None or r.returncode != 0:
+                    raise Refused("Paseo did not restart the chat")
+            paseo_ph._run("agent", "update", state["agent"], "--name", f"{h.role.upper()} #{h.sid}")
+            _tell(state, GRANTED.format(ROLE=h.role.upper(), role=h.role, sid=h.sid, dir=h.dir))
+            state["told"] = True
             h.save(state)
-        r = paseo_ph._run("agent", "reload", state["agent"], timeout=60)
-        if r is None or r.returncode != 0:
-            raise Refused("Paseo did not restart the chat")
-        paseo_ph._run("agent", "update", state["agent"], "--name", f"{h.role.upper()} #{h.sid}")
-        _tell(state, GRANTED.format(ROLE=h.role.upper(), role=h.role, sid=h.sid, dir=h.dir))
         end = time.monotonic() + wait_s
         while not h.uuid_file.is_file():
             if time.monotonic() >= end:
@@ -340,11 +386,17 @@ def switch(h: Handover, wait_s: float = START_WAIT_S) -> str:
         state["phase"] = "switching"
         h.save(state)       # from here the wrapper refuses this chat
         _return_to_tmux(h, state, state["old_uuid"])
-        raise Refused(f"the switch failed ({e}); the old session is open again in tmux") from e
-    return f"{h.name} now runs in Paseo (agent {state['agent']}); its old conversation is {state['old_uuid']}"
+        raise Refused(f"the switch failed ({e}); the old session is open again in tmux{_open_row(h)}") from e
+    return (f"{h.name} now runs in Paseo (agent {state['agent']}); its old conversation is {state['old_uuid']}"
+            + _open_row(h))
 
 
 def back(h: Handover, old: bool = False) -> str:
+    with _only_one(h):
+        return _back(h, old)
+
+
+def _back(h: Handover, old: bool) -> str:
     state = h.need("granted", "switching")
     rooms = paseo_clevel.tmux_rooms(h.role)
     if rooms:
@@ -359,7 +411,7 @@ def back(h: Handover, old: bool = False) -> str:
             raise Refused("the recorded conversation id is damaged; use --old")
     h.save({**state, "phase": "switching"})   # the wrapper refuses the chat from here
     _return_to_tmux(h, state, conversation)
-    return f"{h.name} is back in tmux with conversation {conversation}"
+    return f"{h.name} is back in tmux with conversation {conversation}" + _open_row(h)
 
 
 def cancel(h: Handover) -> str:
