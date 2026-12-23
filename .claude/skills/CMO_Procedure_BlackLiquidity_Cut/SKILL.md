@@ -146,6 +146,7 @@ CEO: "หน้าจอ มือถือ ไม่ตรงใส่กรอ
 
 - Every real photo, screenshot, screen recording and footage clip, phone screens included, fills 1080x1920 edge to edge: crop or zoom to 9:16 on the part being spoken about.
 - No border, card, rounded window, device mockup (the Titanium iPhone module too), shadow box or dimmed backdrop around real material. Titles, subtitles and the brand bug sit on top of it.
+- **No shadow on real material (CEO 2026-12-23, `Q-20261223-0803-f20c`: "ภาพที่ 2 ที่มีเงาๆ อันนั้นเอาออกได้เลยนะ ใช้ footage เต็มแบบไม่มีเงาได้เลย"):** no top or bottom gradient, scrim, dim, `brightness()` filter or drop shadow laid over or around it. The footage is shown at its own brightness, full frame. Readability comes from the text itself (subtitle pill, chip, the bug's own contour shadows); if text is hard to read, move the crop or the text, never darken the picture. A generated background plate that only sits under a full-screen graphic card (§6d `.plate-darkened`) is not footage on show and keeps its treatment.
 - A pre-composed clip that already bakes the screen into a panel is not used: go back to the raw capture, or crop the screen out of it up to full frame.
 - Fallback only when a 9:16 crop would destroy the evidence (a true 16:9 video or a wide chart): §5a.3 item 3 reflected fill, still with no border.
 - Privacy masks still apply before the crop or zoom.
@@ -389,13 +390,13 @@ CEO 2026-12-23: "logo BL มุมบนขวา มือ มันควร�
 
 | Part | Box on 1080x1920 | Style |
 |---|---|---|
-| Anchor `.bug` | `right:150px; top:310px`, column, `align-items:flex-end`, `gap:10px` | right edge of all three parts = x 930 |
-| Logo `assets/bl-logo.png` (698x256, transparent) | x 766 to 930, y 310 to 370 (`height:60px`, width auto 163.59) | original colours, contour drop-shadow only |
-| Red rule `.rl` | x 856 to 930, y 380 to 385 (74x5, radius 3) | `#FF2D40` |
-| Date `.dt2` | right edge x 930, ink about x 823 to 930, y 403 to 422 | Kanit 600, 24px, `#E8EAEC`, letter-spacing .02em, `padding:0`, contour text-shadow only |
+| Anchor `.bug` | `right:125px; top:310px`, column, `align-items:flex-end`, `gap:10px` | right edge of all three parts = x 955 |
+| Logo `assets/bl-logo.png` (698x256, transparent) | x 791 to 955, y 310 to 370 (`height:60px`, width auto 163.59) | original colours, contour drop-shadow only |
+| Red rule `.rl` | x 881 to 955, y 380 to 385 (74x5, radius 3) | `#FF2D40` |
+| Date `.dt2` | right edge x 955, ink about x 848 to 955, y 403 to 422 | Kanit 600, 24px, `#E8EAEC`, letter-spacing .02em, `padding:0`, contour text-shadow only |
 
 ```css
-.bug { position:absolute; right:150px; top:310px; z-index:40;
+.bug { position:absolute; right:125px; top:310px; z-index:40;
        display:flex; flex-direction:column; align-items:flex-end; gap:10px; }
 .bug .logo { height:60px; width:auto; display:block;
   filter: drop-shadow(0 1px 2px rgba(0,0,0,1)) drop-shadow(0 2px 7px rgba(0,0,0,.95)) drop-shadow(0 6px 16px rgba(0,0,0,.75)); }
@@ -407,12 +408,12 @@ CEO 2026-12-23: "logo BL มุมบนขวา มือ มันควร�
 
 - **Nothing behind it.** No box, pill, card, border or darkened pocket behind logo, rule or date.
 - **Never move, resize or recolour it,** in any scene, module, cover or episode. If something collides, move that thing. Any script that draws its own HUD copies these numbers, never invents them.
-- **Same pixels on the Hook Cover** as in the video (x 766 to 930, y from 310), so it does not jump at the cut.
+- **Same pixels on the Hook Cover** as in the video (x 791 to 955, y from 310), so it does not jump at the cut.
 - **Date text:** `DD MMM YY`, English, upper case, e.g. `23 DEC 26`, the day the episode is planned to publish with the 03:00 grace rule, set through `HEADER_DATE` (§5a.3 item 1). `[SUPERSEDED 2026-12-23]` "the date is the day the episode was MADE, Thai short form with the Buddhist year (20 พ.ค. 69)": EP72 onward ships the English publish date and `HEADER_DATE` patches it.
-- **Check before review:** extract one frame from three different scenes plus the cover, crop x 700 to 960, y 290 to 440, and compare side by side: identical position, no backing.
+- **Check before review:** extract one frame from three different scenes plus the cover, crop x 725 to 985, y 290 to 440, and compare side by side: identical position, no backing.
 - Never a CSS text imitation of the logo.
 
-Why this spot (CEO's phone, 2026-09-18/19): TikTok's top nav covered the old `left:84 top:150` bug; at `right:150` it clears the right crop edge by 54px and at `top:310` it clears the nav and search icon. `top:350` was rejected as too low.
+Why this spot: CEO 2026-12-23, `Q-20261223-0802-1a98`, picked `right:125px`. TikTok full screen on a 19.5:9 phone crops x below 97 and above 983: at 125 the whole bug shows (28px spare), at 75 it clips the "K" and the date's "6". `top:310` clears the top nav and search icon; `top:350` was rejected as too low. `[SUPERSEDED 2026-12-23]` `right:150px` (CEO's phone 2026-09-18/19).
 
 Source file and its uncropped original are on Drive in `ALL DRAFT/BLACK LIQUIDITY`, beside the lipsync reference videos.
 
@@ -1129,5 +1130,5 @@ CEO on EP65 v1: "กรอบมันชิดกับภาพและตั
 - 2026-12-18 [MISSING] §5a.3 item 1 & template/index.html — parameterized top-right date stamp (`id="header-date" data-role="header-date"` in `template/index.html` & `cover.html`, plus literal `HEADER_DATE = "DD MMM YY"` followed by `os.environ.get("HEADER_DATE")` override in `Edit Kit/` scripts and `--stamped-date YYYY-MM-DD --edit-kit-dir <path>` on `tools/mooniex_poster.py submit`) so `tools/poster_smart_queue.py::patch_edit_kit_header_date` can re-render shifted publish dates past `03:00 น.` at `$0` · evidence: CEO Q-20261217-2137-16e7, PR #949 d36879ae → §5a.3 item 1, template/index.html · status: promoted
 - 2026-12-18 [WRONG] §5a.4 item 8 — single-call `fal-ai/gemini-3.1-flash-tts` (`Achird`) over `183–208s` (`EP.77` & `EP.78` V1) lost `-8.6` to `-13.2 dB` of `3–10 kHz` high-frequency clarity and `+35 Hz` bass weight in the second half (`"เสียงช่วงท้ายๆ Performance มันครอบลงเรื่อยๆ"`), whereas chunked synthesis (`<= 45s` / `<= 750` spoken chars per call, `3–4` calls + per-chunk active-speech RMS matching) keeps `HF/LF` clarity flat from hook to CTA · evidence: CEO audit 2026-12-18 16:51 TH, Q-20261218-0954-f8b9 → §5a.4 item 8 · status: promoted
 - 2026-12-23 [MISSING] skill reference images that are not in git had no second copy; Drive home BACKUP/MoonieX HQ/skill-reference-images/<skill>/ added (CEO ruling) · evidence: Q-20261222-2118-53c8 · status: promoted
-- 2026-12-23 [MISSING] §6a brand bug on white footage — the transparent mark over a white web page reads muddy with contour shadows only; a full-width top gradient (rgba(6,8,12,.95) to 0 over 560px) keeps it readable without a box · evidence: EP81 ESMA still v2 vs v3, session d9ebb45a · status: pending
+- 2026-12-23 [MISSING] §6a brand bug on white footage — the transparent mark over a white web page reads muddy with contour shadows only; a full-width top gradient (rgba(6,8,12,.95) to 0 over 560px) keeps it readable without a box · evidence: EP81 ESMA still v2 vs v3, session d9ebb45a — rejected: CEO 2026-12-23 wants real footage with no shadow or gradient at all (§5a.0) · status: rejected
 - 2026-12-23 [MISSING] §5a.3 M12 — `tools/bl_evidence_v5.py`, named as the pre-render validator, is not on main (only on branch kit/mac/1ec08f78-bl-ep69-v5-evidence) · evidence: EP81 build, session d9ebb45a · status: pending
