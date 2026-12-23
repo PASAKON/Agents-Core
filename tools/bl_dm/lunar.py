@@ -284,6 +284,106 @@ _PARTNER_COMPARE_OR_CONCERN_GUARD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Taught KB (CEO 2026-12-24): three questions about moving an Exness partner. CEO's words, verbatim.
+EXNESS_KB_ANSWERS = {
+    "spread": (
+        "ไม่มีผล สเปรดเท่าเดิมเลยครับ ปกติแล้ว Exness กักเงินส่วนนี้ไว้คืนให้ลูกค้าอยู่แล้ว "
+        "ขึ้นอยู่กับว่า partner ท่านนั้นๆ จะให้คืนไหม"
+    ),
+    "own_link": "ไม่ได้ครับ",
+    "commission": "ไม่มีผล 100% ครับ มันคนละส่วนกัน",
+}
+# "it depends on whether the partner gives it back" is a statement, not a question to the customer.
+_KB_STATEMENT_MAI_RE = re.compile(r"(ขึ้นอยู่กับ[^\n?？]{0,60}?ให้คืน)ไหม")
+
+_KB_ASK_PAT = (
+    r"(?:ไหม|มั้ย|มั๊ย|หรือเปล่า|รึเปล่า|หรือป่าว|ป่าว|ปะ(?![ก-๙])|หรอ(?![ก-๙])|เหรอ|หรือไม่|\?|？|"
+    r"\b(?:does|will|can|is|would)\b)"
+)
+_KB_ASK_RE = re.compile(_KB_ASK_PAT, re.IGNORECASE)
+_KB_PARTNER_RE = re.compile(rf"(?:{_PARTNER_WORD_PAT}|(?<![a-z])ib(?![a-z]))", re.IGNORECASE)
+_KB_MOVE_RE = re.compile(r"(?:ย้าย|เปลี่ยน|\b(?:mov|chang|switch)(?:e|es|ed|ing)?\b)", re.IGNORECASE)
+_KB_SPREAD_RE = re.compile(r"(?<!คืน)(?<!คืนค่า)(?:สเปรด|เสปรด|สเปรต|สเปด|spread)", re.IGNORECASE)
+_KB_EFFECT_RE = re.compile(
+    r"(?:มีผล|ผลกระทบ|กระทบ|เท่าเดิม|เหมือนเดิม|ต่างจากเดิม|เปลี่ยน(?:ไป)?\s*(?:ไหม|มั้ย|มั๊ย|หรือ|รึ)|"
+    r"เพิ่ม(?:ขึ้น)?\s*(?:ไหม|มั้ย|มั๊ย|หรือ|รึ)|แพงขึ้น|กว้างขึ้น|ถ่างขึ้น|ลดลง|น้อยลง|โดน|\baffect|\bchange[sd]?\b|"
+    r"\bsame\b)",
+    re.IGNORECASE,
+)
+_KB_COMMISSION_RE = re.compile(r"(?:คอมมิ[ชส]ชั[่]?น|ค่าคอม|คอม(?=ผม|ฉัน|ของ|จะ)|commission)", re.IGNORECASE)
+# Commission of an account type is a different (untaught) subject.
+_KB_ACCOUNT_TYPE_RE = re.compile(
+    r"(?<![a-z])(?:zero|raw|pro|standard|cent)(?![a-z])|บัญชีโปร|บัญชีซีโร่", re.IGNORECASE
+)
+_KB_OWN_PAT = r"(?:ตัวเอง|ตนเอง|ผมเอง|ฉันเอง|หนูเอง)"
+_KB_OWN_LINK_TARGET_RE = re.compile(
+    rf"(?:(?:ลิงก์|ลิงค์|ลิ้งก์|ลิ้งค์|ลิ้ง|ลิง|รหัส|โค้ด|link|{_PARTNER_WORD_PAT}|ใต้)"
+    rf"\s*(?:ของ|ให้)?\s*{_KB_OWN_PAT}|\b(?:under\s+)?my\s+own\s+(?:partner|ib|affiliate|referral|link)\b)",
+    re.IGNORECASE,
+)
+_KB_SIGNUP_RE = re.compile(
+    r"(?:สมัคร|ใต้|ย้าย|เปลี่ยน|ผูก|เปิด(?:บัญชี|พอร์ต)|ใช้|เป็น|sign\s*up|regist|\buse\b|\bopen\b|under)",
+    re.IGNORECASE,
+)
+_KB_CAN_RE = re.compile(r"(?:ได้(?:ไหม|มั้ย|มั๊ย|หรือ|รึ|ป่าว|ปะ|บ่|\s*\?|\s*？)|\bcan\b|\?|？)", re.IGNORECASE)
+# Anything else asked in the same message: never answer only half by rule.
+_KB_OTHER_TOPIC_RE = re.compile(
+    r"(?:ถอน|ฝาก|usdt|คริปโต|crypto|ล็อตละ|ต่อ\s*ล็อต|เท่าไหร่|เท่าไร|กี่|leverage|เลเวอเรจ|สวอป|swap|โบนัส|ขั้นต่ำ|"
+    r"ยังไง|อย่างไร|ทำไง|ทำไม|รีเบต|รีเบท|เงินคืน|ได้คืน|\bvip\b)",
+    re.IGNORECASE,
+)
+
+# A deposit or money that disappeared goes to a person, never to LuNar (CEO 2026-12-24).
+MONEY_MISSING_RE = re.compile(
+    r"(?:(?:เงิน|ยอด|ฝาก|โอน|ถอน|รีเบต|รีเบท)[^\n]{0,30}?(?<!จะ)(?<!จะไม่)"
+    r"(?:ไม่เข้า|ไม่ขึ้น|ยังไม่(?:ได้รับ|มา|เข้า|ขึ้น)|หาย(?!(?:ไป)?\s*(?:ไหม|มั้ย|มั๊ย|หรือ|รึ|ป่าว))(?!ใจ|ห่วง|สงสัย))|"
+    r"(?:ฝาก|โอน)[^\n]{0,30}?ไม่ได้รับ|"
+    r"(?:deposit|money|funds?|withdrawal)[^\n]{0,30}?(?:missing|disappear|not\s+(?:arriv|receiv|show|credit)|lost))",
+    re.IGNORECASE,
+)
+
+
+
+def is_money_missing(text: str) -> bool:
+    return bool(MONEY_MISSING_RE.search(text or ""))
+
+
+def match_exness_kb(text: str, context: str = "") -> tuple[str, ...]:
+    """Which of the three taught questions `text` asks; `context` is the thread or clip title."""
+    t = text or ""
+    if not _KB_ASK_RE.search(t) and not _KB_CAN_RE.search(t):
+        return ()
+    partner_talk = bool(_KB_PARTNER_RE.search(t))
+    partner_ctx = bool(_KB_PARTNER_RE.search(context or ""))
+    moved = partner_talk or bool(_KB_MOVE_RE.search(t) and partner_ctx)
+    topics: list[str] = []
+    if _KB_SPREAD_RE.search(t) and _KB_EFFECT_RE.search(t) and moved:
+        topics.append("spread")
+    if _KB_OWN_LINK_TARGET_RE.search(t) and _KB_SIGNUP_RE.search(t) and _KB_CAN_RE.search(t):
+        topics.append("own_link")
+    if (
+        _KB_COMMISSION_RE.search(t)
+        and _KB_EFFECT_RE.search(t)
+        and (partner_talk or partner_ctx)
+        and not _KB_ACCOUNT_TYPE_RE.search(t)
+    ):
+        topics.append("commission")
+    return tuple(topics)
+
+
+def exness_kb_applies(text: str, context_broker: str | None = None) -> bool:
+    """True when the talk is about Exness or names no broker."""
+    t = text or ""
+    if XM_RE.search(t) or OTHER_BROKER_RE.search(t):
+        return False
+    return bool(EXNESS_RE.search(t)) or context_broker not in ("xm", "other")
+
+
+def kb_asks_something_else(text: str, topics: Sequence[str]) -> bool:
+    # Own-link questions often say "สมัคร...ยังไง" only as "can I"; any other topic word still counts.
+    return bool(_KB_OTHER_TOPIC_RE.search(text or "")) or count_questions(text or "") > len(topics)
+
+
 # Taught KB: Direct Partner ID / Link / Wallet Number 1-Round Delivery (CEO Q-20261219-1012-be1e superseding Q-20261218-1614-6191)
 PARTNER_WALLET_NUMBER_QUESTION_RE = re.compile(
     rf"(?:เลขกระเป๋า|รหัสกระเป๋า|หมายเลขกระเป๋า|กระเป๋า(?:ของ)?{_PARTNER_WORD_PAT}|partner\s*wallet)",
@@ -603,8 +703,11 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
                 facts.consecutive_admin_questions = 0
             # Detect if admin already asked about a specific broker (e.g. "มีบัญชี XM อยู่แล้วไหมครับ"),
             # except when admin is asking to confirm whether "เลขกระเป๋า" meant Exness (wait for peer yes/no).
-            if facts.broker is None and not ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(t):
-                b = _detect_broker_in_text(t)
+            if (
+                facts.broker is None
+                and not ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(t)
+            ):
+                b = _detect_broker_in_text(t.replace(EXNESS_KB_ANSWERS["spread"], ""))
                 if b in ("xm", "exness"):
                     facts.broker = b
             if ADMIN_ASKED_HAS_ACCOUNT_RE.search(t) or ADMIN_ASKED_EXNESS_PREF_RE.search(t):
@@ -789,7 +892,8 @@ _BROKER_CHOICE_SAME_QUESTION_RE = re.compile(
 def count_questions(text: str) -> int:
     if not text:
         return 0
-    normalized = _BROKER_CHOICE_SAME_QUESTION_RE.sub(r"\1", text)
+    normalized = _KB_STATEMENT_MAI_RE.sub(r"\1", text)
+    normalized = _BROKER_CHOICE_SAME_QUESTION_RE.sub(r"\1", normalized)
     normalized = _SINGLE_CLAUSE_TRAILING_QMARK_RE.sub(r"\1", normalized)
     return len(QUESTION_CLAUSE_RE.findall(normalized))
 
@@ -829,6 +933,14 @@ def trim_to_one_question(bubbles: Sequence[str]) -> list[str]:
     return out
 
 
+_DM_PCT_RE = re.compile(r"\d\s*(?:%|％|เปอร์เซ็น)")
+
+
+def _states_a_percentage(text: str) -> bool:
+    """A rate is never quoted; the CEO's own "no effect 100%" sentence is not a rate."""
+    return bool(_DM_PCT_RE.search(text.replace(EXNESS_KB_ANSWERS["commission"], "")))
+
+
 def validate_lunar_bubbles(bubbles: Sequence[str]) -> list[str]:
     """Validate 1-4 multi-bubble LuNar Agno replies on TikTok DM (`<=300` chars per bubble, 0 domains, 0 emoji)."""
     clean = [str(b or "").strip() for b in bubbles if str(b or "").strip()]
@@ -841,6 +953,8 @@ def validate_lunar_bubbles(bubbles: Sequence[str]) -> list[str]:
         if len(b) > 300:
             violations.append(f"bubble_{idx}_exceeds_300_chars:{len(b)}")
     joined = "\n".join(clean)
+    if _states_a_percentage(joined):
+        violations.append("states_percentage")
     if EMOJI_RE.search(joined):
         violations.append("contains_emoji")
     if DOMAIN_OR_URL_RE.search(joined):
@@ -884,6 +998,8 @@ def validate_lunar_reply(text: str) -> list[str]:
     max_lines = 4 if (len(lines) == 4 and STANDALONE_COPYABLE_BUBBLE_RE.fullmatch(lines[-1].strip())) else 3
     if len(lines) > max_lines:
         violations.append(f"exceeds_3_lines:{len(lines)}")
+    if _states_a_percentage(text):
+        violations.append("states_percentage")
     if EMOJI_RE.search(text):
         violations.append("contains_emoji")
     if DOMAIN_OR_URL_RE.search(text):
@@ -1066,6 +1182,71 @@ def _build_shared_video_decision(
     )
 
 
+def _money_missing_decision(facts: ConversationFacts | None = None) -> LunarDecision:
+    return LunarDecision(
+        action="needs_human",
+        stage="escalate_money_missing",
+        reason="money_missing",
+        broker=(facts.broker if facts else "") or "",
+        intent=(facts.intent if facts else "") or "",
+    )
+
+
+def _exness_kb_decision(
+    turns: Sequence[Turn], facts: ConversationFacts, facts_summary: dict[str, Any]
+) -> LunarDecision | None:
+    """The three taught answers. None when the latest message is not one of them."""
+    peer_text = turns[-1].text.strip()
+    if _extract_mt5_id(peer_text) or SPONSOR_OR_HUMAN_RE.search(peer_text) or MIGRATION_FAILED_RE.search(peer_text):
+        return None
+    context = "\n".join(t.text for t in turns[:-1] if t.text)
+    topics = list(match_exness_kb(peer_text, context))
+    impact = bool(PARTNER_CHANGE_IMPACT_QUESTION_RE.search(peer_text))
+    if impact and not topics:
+        topics = ["spread"]
+    if not topics:
+        return None
+    # The broker the customer talks about; a broker LuNar only listed in a question does not count.
+    peer_broker = next(
+        (b for t in reversed(turns) if t.direction == "in" and (b := _detect_broker_in_text(t.text or ""))), None
+    )
+    context_broker = peer_broker or facts.broker
+    applies = exness_kb_applies(peer_text, context_broker)
+    if not applies and topics == ["spread"]:
+        return None  # the older partner-impact rule still covers XM
+    half = topics != ["spread"] and kb_asks_something_else(peer_text, topics)
+    if not applies or half:
+        return LunarDecision(
+            action="needs_human",
+            stage="escalate_coo_unknown_question",
+            reason="untaught_question",
+            broker=facts.broker or "",
+            intent=facts.intent or "",
+            facts=facts_summary,
+        )
+    bubbles: list[str] = []
+    for topic in topics:
+        bubbles.append(EXNESS_KB_ANSWERS[topic])
+    if "spread" in topics:
+        if impact:
+            bubbles.append("เงินในพอร์ตและออเดอร์ที่ถืออยู่ไม่กระทบครับ เงื่อนไขบัญชีเดิมทุกอย่าง")
+        bubbles.append(
+            "ปกติแล้วพาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ ถ้าไม่ได้ให้คืน การย้ายมาให้ทีมเราดูแล "
+            "เราช่วยดูแลส่วนเงินคืนตรงนี้ให้ได้ และติดปัญหาอะไรทักสอบถามทีมงานได้ตลอด 24 ชั่วโมงเลย"
+        )
+    stage = {"spread": "kb_partner_change_impact", "own_link": "kb_exness_own_partner_link",
+             "commission": "kb_exness_commission_unaffected"}[topics[0]]
+    return LunarDecision(
+        action="reply",
+        stage=stage,
+        reply_text="\n".join(bubbles),
+        bubbles=tuple(bubbles),
+        broker=facts.broker or "",
+        intent=facts.intent or "rebate",
+        facts=facts_summary,
+    )
+
+
 def plan_lunar_turn(
     messages: Sequence[Any],
     *,
@@ -1099,6 +1280,9 @@ def plan_lunar_turn(
     # Foreign-only text with zero Thai/English intent (e.g. accidental foreign caption)
     if FOREIGN_SCRIPT_RE.search(peer_text) and not re.search(r"[ก-๙a-zA-Z]", peer_text):
         return LunarDecision(action="needs_human", stage="foreign_unmatched", reason="foreign_script")
+
+    if is_money_missing(peer_text):
+        return _money_missing_decision()
 
     v = _resolve_vars(private_vars)
     facts = extract_conversation_facts(turns)
@@ -1186,6 +1370,11 @@ def plan_lunar_turn(
             intent=facts.intent or "",
             facts=facts_summary,
         )
+
+    # 4b. The three taught Exness partner-move answers (CEO 2026-12-24)
+    kb_decision = _exness_kb_decision(turns, facts, facts_summary)
+    if kb_decision is not None:
+        return kb_decision
 
     # 5. Stage 4 — Customer sent an MT4/MT5 Account ID -> VERIFY_MT5_ACCOUNT flow
     all_peer_joined = "\n".join(t.text for t in turns if t.direction == "in" and t.text)
@@ -1318,6 +1507,8 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
+    # A bare broker name that answers our "which broker" question carries the earlier request with it.
+
     # 6. Specific LuNar KB follow-up questions mid-conversation
     # Taught KB: How to check if trader already has a partner ("เคยมีพาร์ทเนอร์ไหม ดูยังไง" — CEO Q-20261219-0952-c021)
     if CHECK_EXISTING_PARTNER_HOWTO_RE.search(peer_text):
@@ -1377,10 +1568,9 @@ def plan_lunar_turn(
         facts_summary["broker"] = "exness"
         facts_summary["has_existing_account"] = True
         facts_summary["exness_route_preference"] = "migrate"
-        xm_note = " (ถ้าใช้ XM พิมพ์บอกผมว่า XM ครับ)" if req_b is None else ""
         reply = "\n".join(
             [
-                f"ส่งวิธีผูก Exness พร้อมเลขให้เลยครับ{xm_note}",
+                "ส่งวิธีผูก Exness พร้อมเลขให้เลยครับ",
                 "1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
                 "2. ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง พออนุมัติเปิดพอร์ต MT5 เพิ่มแล้วส่งเลขมาเช็กครับ",
                 partner_id,
@@ -1396,6 +1586,7 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
+    # Only XM reaches here: the taught Exness answers are handled in step 4b.
     if PARTNER_CHANGE_IMPACT_QUESTION_RE.search(peer_text):
         reply = (
             "ไม่มีผลกระทบกับเงินในพอร์ต ออเดอร์ที่ถืออยู่ หรือค่าสเปรดเลยครับ เงื่อนไขบัญชีเดิมทุกอย่าง\n"
@@ -1564,7 +1755,13 @@ def plan_lunar_turn(
         )
 
     if GOLD_SYMBOL_QUESTION_RE.search(peer_text):
-        reply = "ใน XM ทองคำจะใช้ชื่อสัญลักษณ์ GOLD ครับ ส่วนใน Exness จะใช้ชื่อ XAUUSD ครับ"
+        gold_broker = _detect_broker_in_text(peer_text) or facts.broker
+        if gold_broker == "xm":
+            reply = "ใน XM ทองคำจะใช้ชื่อสัญลักษณ์ GOLD ครับ"
+        elif gold_broker == "exness":
+            reply = "ใน Exness ทองคำจะใช้ชื่อสัญลักษณ์ XAUUSD ครับ"
+        else:
+            reply = "ใน XM ทองคำจะใช้ชื่อสัญลักษณ์ GOLD ครับ ส่วนใน Exness จะใช้ชื่อ XAUUSD ครับ"
         return LunarDecision(
             action="reply",
             stage="kb_gold_symbol",
@@ -1931,7 +2128,11 @@ def plan_lunar_followup(
     last_peer_turns = [t for t in turns if t.direction == "in" and t.text.strip()]
     if last_peer_turns:
         last_peer_text = last_peer_turns[-1].text.strip()
-        if SPONSOR_OR_HUMAN_RE.search(last_peer_text) or THANKS_CLOSURE_RE.match(last_peer_text):
+        if (
+            SPONSOR_OR_HUMAN_RE.search(last_peer_text)
+            or THANKS_CLOSURE_RE.match(last_peer_text)
+            or is_money_missing(last_peer_text)
+        ):
             return LunarDecision(
                 action="skip",
                 stage="closed_or_escalated",
@@ -2037,6 +2238,14 @@ def plan_lunar_turn_or_agno(
                                     had_admin_turn=had_admin_turn)
     if peer_text and FOREIGN_SCRIPT_RE.search(peer_text) and not re.search(r"[ก-๙a-zA-Z]", peer_text):
         return LunarDecision(action="needs_human", stage="foreign_unmatched", reason="foreign_script")
+    if is_money_missing(peer_text):
+        return _money_missing_decision()
+    kb_facts = extract_conversation_facts(turns)
+    kb_decision = _exness_kb_decision(
+        turns, kb_facts, {"intent": kb_facts.intent, "broker": kb_facts.broker, "had_admin_turn": had_admin_turn}
+    )
+    if kb_decision is not None:
+        return kb_decision
 
     eff_url = (
         agno_url
