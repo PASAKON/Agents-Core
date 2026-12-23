@@ -315,6 +315,23 @@ def test_back_keeps_the_chosen_conversation(world, old, conversation):
         ho.back(world.h)
 
 
+def test_back_waits_for_paseo_and_changes_nothing_without_it(world, monkeypatch):
+    world.ready()
+    ho.switch(world.h)
+    world.paseo.answers["inspect"] = None
+    with pytest.raises(ho.Refused, match="nothing was changed"):
+        ho.back(world.h, wait_s=0)
+    assert phase_of(world) == "granted" and world.rooms == []
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        world.paseo.answers.pop("inspect")      # it answers again
+    monkeypatch.setattr(ho.time, "sleep", sleep)
+    ho.back(world.h)
+    assert slept == [5] and world.rooms == [NAME]
+
+
 def test_cancel_leaves_the_old_session_alone(world):
     ho.begin(world.h)
     ho.cancel(world.h)
