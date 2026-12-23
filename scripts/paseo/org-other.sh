@@ -37,8 +37,24 @@ case "${1:-}" in
 esac
 [ -n "${ORG_PASEO_PH:-}${ORG_PASEO_LEARNER:-}${ORG_PASEO_COO:-}" ] || [ -n "${CXO_ROLE:-}" ] || exec "$cli" "$@"
 
+acp=""
+for a in "$@"; do [ "$a" != acp ] || acp=1; done
+# Paseo shows only "ACP connection closed" when the program ends without an answer. So a refusal first answers
+# Paseo's opening request with an error that carries the reason, and the app shows that.
 refuse() {
+  local line=""
   echo "org-other: $cli $1; switch back to Claude" >&2
+  if [ -n "$acp" ] && IFS= read -r -t 10 line; then
+    REASON="${cli##*/} $1" python3 -c '
+import json, os, sys
+try:
+    rid = json.loads(sys.argv[1]).get("id")
+except (ValueError, AttributeError):
+    rid = None
+text = "ห้องนี้ใช้ AI ตัวนี้ไม่ได้ ให้เลือก Claude กลับ (" + os.environ["REASON"] + ")"
+print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": text}}))
+' "$line" || true
+  fi
   exit 2
 }
 home="$(paseo_home)"

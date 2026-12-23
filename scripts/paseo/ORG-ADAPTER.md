@@ -136,6 +136,9 @@ A C-level chat may run AGY only when `<paseo home>/org-agy-clevel-on` exists and
 (#1061). This includes a chat that came through `tools/clevel_handover.py`, but only once its phase is `granted`:
 one that still learns stays on Claude. The COO is always refused.
 
+A refusal answers Paseo's opening ACP request with an error, so the app shows the reason and asks for Claude
+instead of "ACP connection closed".
+
 `clevel_handover back` opens tmux with the latest Claude conversation. Words said on AGY are not in it, so bring
 the state file up to date and switch the chat back to Claude before you run `back`. Paseo then hands over the tail of
 the chat, AGY's part included, once a message starts Claude; without that, only the state file has it.
