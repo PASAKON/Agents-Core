@@ -75,6 +75,18 @@ not in this repo or in `status`. To change them: `stop`, `install` with every ad
 
 After `start`, check both: from the Mac port 6767 must time out; from each phone it must connect.
 
+## Port lock on winbox
+
+`install` adds one Windows Firewall rule, `MooniexPaseoPortLock`: block TCP 6767 in from every IPv4
+address except the CEO's two iPhones. It is a block rule because this machine already allows node.exe
+and Tailscale from anywhere, and a block beats every allow. The phone addresses come from Tailscale on
+winbox (iOS devices of the same user); not exactly two means nothing is changed. They are kept only in
+the rule. `start` reads the rule back and refuses if it is missing or different. `uninstall` removes
+it; no other rule is touched. `install` and `uninstall` need an admin token, which ssh to winbox has.
+After a phone is replaced: `stop`, `install`, `start`.
+
+After `start`, check both: from the Mac and from Contabo port 6767 must time out; each phone must connect.
+
 ## Patched dependencies
 
 `app/package.json` pins these npm overrides: cross-spawn 7.1.2, semver 7.8.6, i18next 26.3.4,
@@ -130,7 +142,7 @@ If an install stops part way, it prints the two commands: run `install` again, o
 ## Not covered
 
 - Tailscale ACL, firewall rules, phone app setup, provider logins, agy on Contabo.
-- winbox: no memory limit on the daemon; no Windows Firewall rule is created (adding one needs admin).
+- winbox: no memory limit on the daemon.
 - Claude transcripts under `~/.claude/projects` and Codex sessions written by agents stay.
 - Org tooling inside Paseo: design note in `ORG-ADAPTER.md`.
 - Upgrades: change `versions.conf`, `app/package.json`, the lockfile, then `install` again.

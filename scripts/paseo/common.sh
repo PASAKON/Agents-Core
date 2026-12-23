@@ -249,8 +249,21 @@ cmd_start() {
   host_started_note
 }
 
+# The daemon needs a few seconds to end; an install right after "stopped" must not find it alive.
+wait_stopped() {
+  local i
+  for ((i = 0; i < 30; i++)); do
+    if ! host_running && ! host_port_busy; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
 cmd_stop() {
+  local was_running=0
+  if host_running; then was_running=1; fi
   host_stop
+  if [ "$was_running" = 1 ]; then wait_stopped || die "Paseo is still shutting down after 30 s; see status"; fi
   say "stopped"
 }
 
