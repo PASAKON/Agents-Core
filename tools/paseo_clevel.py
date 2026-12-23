@@ -25,11 +25,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib.config import live_c_level_roles  # noqa: E402
 from tools import clevel_gate, paseo_ph  # noqa: E402
 
 LOCKS_DIR = ROOT / "state" / "locks"
 # Not coo: SomPong runs as its own unix user with its own environment and channel server.
-ROLES = ("cto", "cmo", "cgo", "cfo")
+ROLES = tuple(r for r in live_c_level_roles() if r != "coo")
 SID_RE = re.compile(r"[0-9a-f]{8}")
 
 
