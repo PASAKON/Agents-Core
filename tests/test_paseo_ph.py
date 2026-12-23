@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -656,3 +657,33 @@ def test_a_plain_chat_gets_its_arguments_untouched(ph_repo):
     r = subprocess.run(["bash", str(ph_repo / "scripts" / "paseo" / "org-claude.sh"), *args],
                        capture_output=True, text=True, env=env, timeout=60)
     assert r.stdout.splitlines() == args and r.stderr == ""
+
+
+def test_agy_version_is_kept_so_a_busy_host_does_not_lose_agy(tmp_path):
+    agy, calls = tmp_path / "bin" / "agy", tmp_path / "calls"
+    agy.parent.mkdir()
+
+    def program(version, sleep=0, code=0):
+        agy.write_text(f"#!/bin/sh\necho x >>'{calls}'\nsleep {sleep}\necho {version}\nexit {code}\n")
+        agy.chmod(0o755)
+
+    def ask(home=tmp_path, **kw):
+        env = {"PATH": f"{agy.parent}:{os.environ['PATH']}", "HOME": str(tmp_path), "ORG_PASEO_HOME": str(home)}
+        return subprocess.Popen(["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), "agy", "--version"],
+                                env=env, stdout=subprocess.PIPE, text=True, **kw)
+
+    program("1.6.3", code=3)
+    failed = ask()
+    failed.communicate(timeout=20)
+    assert failed.returncode == 3 and not (tmp_path / "agy-version.cache").exists()
+    program("1.6.3", sleep=2)
+    late = ask()
+    time.sleep(1)
+    late.terminate()                                    # what Paseo does after 5 s
+    late.communicate(timeout=20)
+    before = len(calls.read_text())
+    assert [ask().communicate(timeout=20)[0] for _ in range(2)] == ["1.6.3\n"] * 2
+    assert len(calls.read_text()) == before             # not asked again
+    program("1.7.10")
+    assert ask().communicate(timeout=20)[0] == "1.7.10\n"
+    assert ask(tmp_path / "missing").communicate(timeout=20)[0] == "1.7.10\n"
