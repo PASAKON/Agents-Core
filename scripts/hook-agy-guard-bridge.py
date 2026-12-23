@@ -12,6 +12,15 @@ Also open on Windows: whether the `python3 ... || python ...` command finds a Py
 
 run_workflow is denied outright: it runs a script no guard sees.
 
+.env files are denied here, not in the secret guard (Claude uses that one too): AGY's own
+permission rules let cat, head, grep and read_file run without a prompt. A file tool or a
+shell command that names .env, .env.<anything> or <name>.env is denied; .env.example,
+.env.sample and .env.template are not. A command that only mentions the name (a commit
+message, a .gitignore line) is denied too.
+Known gaps: a recursive content search (grep -r, grep_search, rg with hidden files on) can
+print lines of a .env file it never names, and denying those would stop normal work. A name
+built at run time (a variable, a glob such as .e*, a script) is not seen either.
+
 The AGY toolCall is rewritten as a Claude hook event and fed to the existing guard
 scripts, unchanged. A guard blocks with exit 2 and a message on stderr; that becomes
 {"decision": "deny"}. Anything else prints {}, and AGY's own permission prompt decides.
@@ -29,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -67,6 +77,12 @@ TOOLS = {
 DENIED = {"run_workflow": "org guard bridge: run_workflow is off in Paseo sessions, its script "
                           "would bypass the org guards. Run the steps as single commands."}
 
+ENV_REASON = ("org guard bridge: .env files are off in Paseo sessions. Secrets live in Infisical, "
+              "ask the project head.")
+ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template"}
+# In a command these are code, not files: grep -n process.env src/app.ts
+ENV_IN_CODE = {"process.env", "import.meta.env", "deno.env"}
+
 # Known tools that none of the guards covers: no log line.
 UNGUARDED = {
     "ask_question", "browser_subagent", "command_status", "finish", "generate_image",
@@ -74,6 +90,8 @@ UNGUARDED = {
     "list_resources", "manage_subagents", "notify_user", "read_resource",
     "read_url_content", "schedule", "search_marketplace", "search_web", "send_message",
     "update_focus", "update_steps", "wait",
+    # sub-agents: what they run goes through this hook too (tested with swarm, invoke_subagent)
+    "define_subagent", "post_message", "read_board", "swarm", "swarm_wait",
 }
 
 # AGY's own browser tools count against the browser guard like Claude in Chrome.
@@ -127,6 +145,30 @@ def translate(name: str, args: dict) -> tuple[str, dict] | None:
     return None
 
 
+def is_env_file(path: str) -> bool:
+    name = re.split(r"[/\\]", path.rstrip("/\\"))[-1].lower()  # the Mac ignores case
+    if name in ENV_EXAMPLES:
+        return False
+    return name.endswith(".env") or re.match(r"\.env($|[.*?\[])", name) is not None
+
+
+def names_env_file(tool: str, tool_input: dict, args: dict) -> bool:
+    if tool == "Bash":
+        text = re.sub(r"[\"']", "", tool_input["command"])  # ".e""nv" is .env to the shell
+        for variant in (text, text.replace("\\", "")):
+            for word in re.split(r"[\s;|&<>()=,:@{}`$]+", variant):
+                if word.lower() not in ENV_IN_CODE and is_env_file(word):
+                    return True
+        return False
+    if tool not in ("Read", "Write", "Edit", "Grep"):
+        return False
+    paths = [*tool_input.values()]
+    if tool == "Grep":
+        includes = args.get("Includes")
+        paths += includes if isinstance(includes, list) else [includes]
+    return any(isinstance(path, str) and is_env_file(path) for path in paths)
+
+
 def applies(tool: str, wired: tuple) -> bool:
     return any(tool == w or (w.endswith("__") and tool.startswith(w)) for w in wired)
 
@@ -173,6 +215,8 @@ def decide(payload: dict, environ: dict) -> dict:
         log(conversation, name, "unknown-tool")
         return {}
     tool, tool_input = translated
+    if names_env_file(tool, tool_input, args):
+        return {"decision": "deny", "reason": ENV_REASON}
     workspaces = payload.get("workspacePaths")
     home = str(payload.get("cwd") or (workspaces[0] if isinstance(workspaces, list) and workspaces else ""))
     cwd = str(args.get("Cwd") or home)
