@@ -56,6 +56,10 @@ Read `_MANIFEST.json` first: `stages.scene_prompts.items[]` gives every script
 line with its true wording and `has_character`; `stages.scenes.items[]` says
 which ones actually rendered (`drive_file_id` present) and which were skipped.
 
+**Reference images not in git** (`assets/icons/`, the `v6_2`, `v6_3` and `v8_0` jpgs in `reference/`): if a host lacks them,
+copy them from Drive `BACKUP/MoonieX HQ/skill-reference-images/CMO_Procedure_BlackLiquidity_Cut/` (same relative paths,
+ID in `CXO_Knowledge_GDrive_FolderMap`) and check md5 before rendering.
+
 ## The pipeline — do these in order
 
 ### 1. Pull the project and read the manifest
