@@ -12,8 +12,8 @@ paseo_home() {
 # room_limit <name>: sets ROOM to the command prefix that gives this chat a memory limit of its own,
 # with the host flag and the values of a tmux session (ORG_SESSION_SCOPE, scripts/cxo-claude.sh).
 # Without it every chat shares the limit of the Paseo service, and one heavy chat slows them all.
-# A scope is outside the service, so it is bound to it: when the daemon ends, the chat ends too, and
-# the daemon can never open a second claude for it. The name has the process id because an old scope
+# A scope is outside the service, so it is bound to it: when the daemon ends, the chat ends too.
+# stop-leftovers.sh makes sure of it before the next start. The name has the process id because an old scope
 # stays while something it started still runs.
 room_limit() {
   ROOM=()

@@ -53,8 +53,10 @@ the Bash tool starts gets a limit of its own as well (`scripts/lib/job-scope.sh`
 
 ### After a reboot or a restart of the daemon (Contabo)
 
-Paseo starts by itself once the shared tmux server is up, and keeps every chat. The chats' claude processes, timers
-and background jobs are gone, so `mooniex-paseo-wake.service` tells each org session, one at a time. The planned
+Paseo starts by itself once the shared tmux server is up, and keeps every chat. Before the daemon starts,
+`stop-leftovers.sh` ends claude processes and background jobs of org chats that outlived the last run; if it cannot,
+the service does not start and tries again. So no chat gets a second claude and no job is started twice. Then
+`mooniex-paseo-wake.service` tells each org session, one at a time, that its timers and jobs are gone. The planned
 restart (`tools/restart_plan.py`) leaves these sessions out and warns when one is in the middle of a turn.
 On the Mac nobody is told: a letter or the CEO's next message wakes the chat.
 

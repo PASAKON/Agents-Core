@@ -165,6 +165,8 @@ UnsetEnvironment=ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY 
 # Port lock first: if it does not load, Paseo does not start.
 ExecStartPre=$NFT -f $NFT_FILE
 ExecStartPre=/usr/bin/tmux list-sessions
+# Before the daemon can open a chat: end what the last run left outside this unit.
+ExecStartPre=/usr/bin/bash $ORG_CODE/scripts/paseo/stop-leftovers.sh
 ExecStartPre=$NODE $BASE/kit.mjs check-config $BASE/home/config.json
 ExecStartPre=$NODE $BASE/kit.mjs wait-address $BASE/home/config.json 60
 ExecStart=$NODE $BASE/app/node_modules/@getpaseo/cli/bin/paseo daemon run --home $BASE/home
@@ -172,6 +174,7 @@ ExecStart=$NODE $BASE/app/node_modules/@getpaseo/cli/bin/paseo daemon run --home
 ExecStartPost=-/usr/bin/systemctl start --no-block $WAKE_NAME
 Restart=on-failure
 RestartSec=60
+TimeoutStartSec=10min
 TimeoutStopSec=30
 KillMode=control-group
 MemoryHigh=$MEMORY_HIGH

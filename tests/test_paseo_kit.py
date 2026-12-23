@@ -414,6 +414,9 @@ def test_contabo_round_trip(box):
     pre = [line.split("=", 1)[1] for line in unit.splitlines() if line.startswith("ExecStartPre=")]
     assert pre[0] == f"{box.bin}/nft -f {lock_file}", "the lock is first and has no '-' prefix"
     assert pre[-1] == f"{box.base}/node22/bin/node {box.base}/kit.mjs wait-address {box.base}/home/config.json 60"
+    leftovers = "/usr/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/paseo/stop-leftovers.sh"
+    assert leftovers in pre, "before the daemon, and a failure stops the start (no '-' prefix)"
+    assert unit.index(leftovers) < unit.index("ExecStart=") < unit.index("ExecStartPost=")
     assert PHONE_IP not in unit + first.stdout + first.stderr
     wake = (box.units / "mooniex-paseo-wake.service").read_text()
     assert "ExecStartPost=-/usr/bin/systemctl start --no-block mooniex-paseo-wake.service" in unit

@@ -339,3 +339,30 @@ def test_a_chat_gets_a_memory_limit_of_its_own(ph_repo, tmp_path, cgroup, bound)
     assert r.stdout == f"prefix=job-scope.sh slice=orgjobs-{ROLE}_{SID}.slice\n"
     r = _open_chat(ph_repo, **env)
     assert "scope: " not in r.stderr and r.stdout == "prefix= slice=\n"
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+def test_leftovers_end_before_the_daemon_starts(tmp_path, stubborn):
+    active, log, locks = tmp_path / "active", tmp_path / "log", tmp_path / "locks"
+    for d in (active, locks, tmp_path / "bin"):
+        d.mkdir()
+    chat, ours, tmux = f"org-paseo-{ROLE}-{SID}-77.scope", f"orgjobs-project_head_{SID}.slice", "orgjobs-cto_ffffffff.slice"
+    for unit in (chat, ours, tmux):
+        (active / unit).touch()
+    (locks / f"project_head-{SID}.paseo").write_text(AID)
+    (locks / f"{ROLE}-{SID}.paseo").write_text(AID)       # it has no jobs
+    fake = tmp_path / "bin" / "systemctl"
+    fake.write_text(f'''#!/bin/bash
+cd {active}
+case "$1" in
+  list-units) for u in org-paseo-*.scope; do [ -e "$u" ] && echo "$u loaded active running x"; done; exit 0 ;;
+  is-active) [ -e "$2" ] && echo active || {{ echo inactive; exit 3; }} ;;
+  stop) echo "$2" >> {log}; {":" if stubborn else 'rm "$2"'} ;;
+esac
+''')
+    fake.chmod(0o755)
+    r = subprocess.run(["bash", str(ROOT / "scripts" / "paseo" / "stop-leftovers.sh")], capture_output=True, text=True,
+                       env={"PATH": f"{fake.parent}{os.pathsep}{os.environ['PATH']}", "ORG_LOCKS_DIR": str(locks)}, timeout=30)
+    assert r.returncode == int(stubborn), r.stderr
+    assert log.read_text().split() == [chat, ours]
+    assert (active / tmux).exists()
