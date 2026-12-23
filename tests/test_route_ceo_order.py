@@ -24,7 +24,7 @@ LIMITS = {
     "agy-gemini": {"plan_usd": 100, "reserve_pct": 10, "min_5h_pct": 10},
     "codex": {"plan_usd": 20, "reserve_pct": 20, "min_5h_pct": 0},
 }
-ARGON, CODEX, SONNET = "agy:gemini-4-neon-high", "codex:", "claude:claude-sonnet-5-5"
+ARGON, CODEX, SONNET = "agy:gemini-4-neon-high", "codex:", "claude:sonnet"
 
 
 @pytest.fixture
