@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import clevel_gate, paseo_clevel, paseo_ph, session_digest  # noqa: E402
+from tools import clevel_gate, paseo_clevel, paseo_names, paseo_ph, session_digest  # noqa: E402
 
 LOCKS_DIR = ROOT / "state" / "locks"
 COO_DIR = Path(os.environ.get("ORG_PASEO_COO_DIR", "/var/lib/org-paseo-coo"))
@@ -163,7 +163,7 @@ def start(sid: str | None = None) -> str:
         state["agent"] = paseo_ph.launch(
             # The folder is for Paseo, which reads the chat's transcript there; coo.sh does not pass it on.
             sid, env={"ORG_PASEO_COO": state["nonce"], "CLAUDE_CONFIG_DIR": str(claude_home)}, model=model, effort=paseo_ph.thinking(model, effort),
-            title=f"COO (SomPong) #{sid} (learning)", prompt=LEARN.format(sid=sid, root=ROOT, dir=COO_DIR),
+            title=paseo_names.clevel("coo", learning=True), prompt=LEARN.format(sid=sid, root=ROOT, dir=COO_DIR),
             locks_dir=COO_DIR, role="coo", cwd=SOMPONG_DIR)
     except Exception as e:
         save({**state, "phase": "failed"})      # a chat that did start is refused by the wrapper
@@ -194,7 +194,7 @@ def live() -> str:
     r = paseo_ph._run("agent", "reload", state["agent"], timeout=60)
     if r is None or r.returncode != 0:
         raise Refused("it is the COO now, but Paseo did not restart the chat; run live again")
-    paseo_ph._run("agent", "update", state["agent"], "--name", f"COO (SomPong) #{sid}")
+    paseo_names.give(state["agent"], paseo_names.clevel("coo"))
     paseo_ph._run("agent", "send", "--no-wait", "--behavior", "queue", state["agent"], "--", LIVE.format(sid=sid, root=ROOT))
     note = ""
     try:
@@ -211,7 +211,7 @@ def end() -> str:
         raise Refused("there is no COO chat")
     save({**state, "phase": "ended"})      # from here the wrapper refuses the chat
     if state.get("agent"):
-        paseo_ph._run("agent", "archive", state["agent"], "--force", timeout=60)
+        paseo_names.close(state["agent"], "--force")
         r = paseo_ph._run("agent", "inspect", state["agent"], "--json")
         info = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
         if not (isinstance(info, dict) and info.get("Archived") is True):
