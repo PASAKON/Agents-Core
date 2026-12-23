@@ -811,6 +811,24 @@ def _format_exness_migrate_4_bubbles(partner_id: str) -> str:
     )
 
 
+def trim_to_one_question(bubbles: Sequence[str]) -> list[str]:
+    """Drop every sentence that asks again after the first question. Only ever removes text."""
+    asked = False
+    out: list[str] = []
+    for bubble in bubbles:
+        pieces = re.split(r"(\n+|(?<=[?？])\s*|(?<=ครับ)\s+|(?<=ค่ะ)\s+|(?<=คะ)\s+)", str(bubble or ""))
+        kept = ""
+        for part, sep in zip(pieces[::2], pieces[1::2] + [""]):
+            n = count_questions(part)
+            if not part.strip() or (n and asked):
+                continue
+            asked = asked or bool(n)
+            kept += part + sep
+        if kept.strip():
+            out.append(kept.strip())
+    return out
+
+
 def validate_lunar_bubbles(bubbles: Sequence[str]) -> list[str]:
     """Validate 1-4 multi-bubble LuNar Agno replies on TikTok DM (`<=300` chars per bubble, 0 domains, 0 emoji)."""
     clean = [str(b or "").strip() for b in bubbles if str(b or "").strip()]
@@ -2137,6 +2155,11 @@ def plan_lunar_turn_or_agno(
             for b in (resp.get("bubbles") or [])
             if clean_bubble_text(str(b))
         )
+        errs = validate_lunar_bubbles(bubbles)
+        if bubbles and errs and all(e.startswith("too_many_questions:") for e in errs):
+            trimmed = tuple(trim_to_one_question(bubbles))
+            if not validate_lunar_bubbles(trimmed):  # the full gate, again
+                bubbles = trimmed
         if bubbles and not validate_lunar_bubbles(bubbles):
             stage_name = (
                 "stage3_lunar_agno_closing"
