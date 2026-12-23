@@ -902,6 +902,10 @@ if org_flag ORG_SESSION_SCOPE && [ "$(id -u)" = "0" ] && command -v systemd-run 
   fi
 fi
 
+# Its jobs get a limit of their own, so one cannot throttle the session (host flag ORG_JOB_SCOPE).
+. "$ROOT/scripts/lib/job-scope.sh"
+[ "$ROLE" = "coo" ] || job_scope_setup "$ROLE" "$CXO_SESSION_ID"
+
 # `exec` would skip the EXIT trap → stale lock. Run claude as child.
 if [ "${ORG_PH_SHELL:-0}" = 1 ]; then
   printf '%s\n' "$CXO_UUID" >"$SHELL_MARKER"
