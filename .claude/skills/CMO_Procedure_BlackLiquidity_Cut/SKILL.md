@@ -24,6 +24,7 @@ improved_by:
   - {role: project_head, date: "2026-12-18", what: "§5a.3 items 1a & 1b: $0 HEADER_DATE top-right date-stamp contract (id='header-date' data-role='header-date' + literal HEADER_DATE = 'DD MMM YY' + --stamped-date/--edit-kit-dir for 03:00 Smart Queue sync, CEO Q-20261217-2137-16e7) and classic EP72..76 cover lock (CEO 2026-12-18 'กลับไปใช้ปกคลิปแบบเก่าดีกว่า แบบที่เคยทำใน EP ก่อนๆ หน้าไม่ปรับแล้ว')"}
   - {role: project_head, date: "2026-12-18", what: "§5a.4 item 8: HARD <=45s / <=750-char chunked fal_tts.py synthesis (3-4 calls per 2-min episode + per-chunk RMS match) eliminating -8.6..-13.2 dB single-call late-clip HF muffling (CEO Q-20261218-0954-f8b9)"}
   - {role: cmo, date: "2026-12-19", what: "§5a.4 item 8 & §5a.6 item 1: HARD Selective Smart Audio Overlap J-Cut (--pace-mode smart-overlap --overlap-ms 135 on Viral Exposé episodes; --pace-mode dead-air / --hold-ranges on Module M15 App Tutorials & 6 Protected Thinking/Countdown/Shock-Number/UI-Tap/CTA Hold Zones, CEO Q-20261219-1234-5a11)"}
+  - {role: cmo, date: "2026-12-23", what: "§5a.0 HARD full-screen no-frame for real photos/screenshots/footage; §6a brand bug rewritten as exact geometry + date format table (CEO chat 2026-12-23); template .dt2 backing box removed"}
 ---
 
 # BLACK LIQUIDITY — cutting an episode
@@ -139,6 +140,18 @@ cuts a censor box off the element it hides. Never add an uncensored copy from
 anywhere else. If a censor looks wrong, stop and report it. Do not fix it in the
 cut.
 
+### 5a.0. HARD: real photos, screenshots and footage go full screen, no frame (CEO 2026-12-23)
+
+CEO: "หน้าจอ มือถือ ไม่ตรงใส่กรอบนะ ทำเต็มจอได้เลย คนดู ชอบเต็มจอมากกว่านะ ... ภาพจริง screen shot หรือ footage เต็มจอไม่มีกรอบดีสุด" (on an EP81 still that showed MT5 inside a boxed panel on a dimmed background).
+
+- Every real photo, screenshot, screen recording and footage clip, phone screens included, fills 1080x1920 edge to edge: crop or zoom to 9:16 on the part being spoken about.
+- No border, card, rounded window, device mockup (the Titanium iPhone module too), shadow box or dimmed backdrop around real material. Titles, subtitles and the brand bug sit on top of it.
+- A pre-composed clip that already bakes the screen into a panel is not used: go back to the raw capture, or crop the screen out of it up to full frame.
+- Fallback only when a 9:16 crop would destroy the evidence (a true 16:9 video or a wide chart): §5a.3 item 3 reflected fill, still with no border.
+- Privacy masks still apply before the crop or zoom.
+- This supersedes, for real material only: the §5a.1 "36 px inner padding" evidence plate, the framed iPhone screen in §6h and any padding-inside-a-frame rule in §6i. Those stay valid for BL's own graphic cards.
+- **Why hard:** a CEO ruling on what viewers like; a boxed screen shrinks the proof to a thumbnail on a phone.
+
 ### 5a.1. Module M11 · #content source hook
 
 When the CEO supplies a screenshot, still, or clip in `#content`, check the original intake attachment before selecting the opening shot. Use it in the first seconds, before or beside the approved Hook Cover, when it immediately shows the claim, event, or object the viewer needs to understand. Use it later at the relevant explanation if that is the first place it makes sense.
@@ -146,7 +159,7 @@ When the CEO supplies a screenshot, still, or clip in `#content`, check the orig
 - Match the attachment to the script and intake note. Record its origin, date, and the exact crop or clip timecode in the episode notes or real-footage manifest. Follow the original post or primary source when available, and check the exact footage, wording, date, numbers, and context. An authentic screenshot verifies what was displayed. Treat any underlying result as unverified until there is independent evidence.
 - When the episode does not cite the poster, crop or cover only identifying parts such as the account name, handle, identifiable avatar or face, and profile link or QR code. Check the CEO's own account and unrelated profiles too. When the episode explicitly cites the public author as a relevant source, keep the credited public identifier visible when permitted. Continue to mask unrelated identifiers and private account details. Preserve relevant figures, units, charts, and visual context.
 - Work from a separate redacted edit asset. Use a crop, or an opaque mask tracked over motion, applied before any zoom, pan, or transition. Inspect the encoded first frame, zoom endpoints, transition frames, and frame edges for leaks.
-- Use the BL evidence plate with 36 px inner padding. Establish the source, then zoom to the exact claim if it helps. Use a short on-screen label such as `ภาพต้นทางจาก #content` or `คำกล่าวอ้างในคลิป · ยังไม่ยืนยันผล`. If the supplied source is missing or unsuitable, use verified same-event material with its own credit, or a clearly labeled illustration.
+- [SUPERSEDED 2026-12-23 by §5a.0 for real material] Use the BL evidence plate with 36 px inner padding. Full screen, no plate. Establish the source, then zoom to the exact claim if it helps. Use a short on-screen label such as `ภาพต้นทางจาก #content` or `คำกล่าวอ้างในคลิป · ยังไม่ยืนยันผล`. If the supplied source is missing or unsuitable, use verified same-event material with its own credit, or a clearly labeled illustration.
 - For a real screen recording or still, frame the part being discussed as a sharp edge-to-edge 9:16 crop. If a single crop would lose key details, use successive focused reframes. Use a blurred or reflected duplicate of the already redacted source only when the essential evidence needs its original proportions and a wider view. Check legibility, labels, and privacy at phone size.
 - When the first shot is real footage, use its first crop as the ImageGen reference for the cover background. Reuse the approved cover's text layout, typography, and copy, and composite the original `assets/bl-logo.png` separately. Hold one visual through the first 1–3 seconds. Use a short dissolve or let the cover title fade over the shot.
 - `[SUPERSEDED 2026-12-13 by CEO EP69 ruling: "ห้ามใส่ Footage ซ้ำ ใน 1 คลิปมากกว่า 1 จุด" -> see §5a.3]` Count a source asset at most twice across the episode, including different crops and excerpts of the same original. **Current HARD rule (2026-12-13):** Each footage clip, web page, code file, or chart (`asset_id`) may appear in **at most ONE contiguous spot (`1 จุด`)** across the entire episode (`validate_ep_shot_plan` in `tools/bl_evidence_v5.py`). A continuous shot that steps, zooms, or updates its caption counts as one spot; cutting away and returning to the same asset later is forbidden — source additional distinct evidence or real moving footage instead.
@@ -370,49 +383,38 @@ case where reuse is right: the task is a re-render of the *same* episode that
 composition was built for — then say so in your report and reuse it. For any
 other episode, author from the template.
 
-### 6a. The brand bug — same logo, same place, every clip
+### 6a. The brand bug: same logo, same place, same date, every clip
 
-The template carries the channel's real logo as an image, `assets/bl-logo.png`
-(698x256, already transparent — do not re-key it, do not recolour it, do not
-substitute a CSS text version):
+CEO 2026-12-23: "logo BL มุมบนขวา มือ มันควรเป็น transparent แบบไม่มีกรอบนะ แบบเดียวกับ ที่ BL ทำมาหลายๆ EP position ตำแหน่ง และ จุกมันควรอยู่จุดเดิมตลอด ไม่ว่าจะ EP ไหน และ วันที่ควรอยู่ที่ position ไหน ขนาดเท่าไรห่". Values below were measured on the EP78 final render (1080x1920) and match `tools/bl_checker.py`.
 
-```html
-<div class="bug" id="bug">
-  <img class="logo" src="assets/bl-logo.png" alt="BLACK LIQUIDITY">
-  <div class="rl"></div>
-  <div class="dt2">D MMM YY</div>
-</div>
+| Part | Box on 1080x1920 | Style |
+|---|---|---|
+| Anchor `.bug` | `right:150px; top:310px`, column, `align-items:flex-end`, `gap:10px` | right edge of all three parts = x 930 |
+| Logo `assets/bl-logo.png` (698x256, transparent) | x 766 to 930, y 310 to 370 (`height:60px`, width auto 163.59) | original colours, contour drop-shadow only |
+| Red rule `.rl` | x 856 to 930, y 380 to 385 (74x5, radius 3) | `#FF2D40` |
+| Date `.dt2` | right edge x 930, ink about x 823 to 930, y 403 to 422 | Kanit 600, 24px, `#E8EAEC`, letter-spacing .02em, `padding:0`, contour text-shadow only |
+
+```css
+.bug { position:absolute; right:150px; top:310px; z-index:40;
+       display:flex; flex-direction:column; align-items:flex-end; gap:10px; }
+.bug .logo { height:60px; width:auto; display:block;
+  filter: drop-shadow(0 1px 2px rgba(0,0,0,1)) drop-shadow(0 2px 7px rgba(0,0,0,.95)) drop-shadow(0 6px 16px rgba(0,0,0,.75)); }
+.bug .rl { width:74px; height:5px; background:#FF2D40; border-radius:3px; }
+.bug .dt2 { font-family:Kanit; font-weight:600; font-size:24px; color:#E8EAEC; letter-spacing:.02em;
+  background:transparent; padding:0; border:0;
+  text-shadow: 0 1px 3px rgba(0,0,0,1), 0 2px 8px rgba(0,0,0,.95), 0 0 14px rgba(0,0,0,.85); }
 ```
 
-`right: 150px; top: 310px`, logo `height: 60px`, date stacked underneath,
-right-aligned. **These numbers do not change between episodes.** The audience
-recognises the mark by where it sits; a bug that drifts reads as a different
-channel. If a text block would collide with it, move the text, never the bug.
-Composite the logo with its original transparency. Keep the logo and date free of any shared backing box. Use the approved logo shadow and choose a clear patch of the underlying shot to preserve contrast.
+- **Nothing behind it.** No box, pill, card, border or darkened pocket behind logo, rule or date.
+- **Never move, resize or recolour it,** in any scene, module, cover or episode. If something collides, move that thing. Any script that draws its own HUD copies these numbers, never invents them.
+- **Same pixels on the Hook Cover** as in the video (x 766 to 930, y from 310), so it does not jump at the cut.
+- **Date text:** `DD MMM YY`, English, upper case, e.g. `23 DEC 26`, the day the episode is planned to publish with the 03:00 grace rule, set through `HEADER_DATE` (§5a.3 item 1). `[SUPERSEDED 2026-12-23]` "the date is the day the episode was MADE, Thai short form with the Buddhist year (20 พ.ค. 69)": EP72 onward ships the English publish date and `HEADER_DATE` patches it.
+- **Check before review:** extract one frame from three different scenes plus the cover, crop x 700 to 960, y 290 to 440, and compare side by side: identical position, no backing.
+- Never a CSS text imitation of the logo.
 
-It used to be `left: 84px; top: 150px` at `height: 118px`. On 2026-09-18 the CEO
-sent a screenshot of a real post and the bug was sitting directly under TikTok's
-own `เพื่อน | กำลังติดตาม | สำหรับคุณ` nav — the app's text and the channel's mark
-overlapping each other. The top right is the one part of the frame the app's
-chrome leaves alone above the rail, so that is where it now lives, at half the
-height. See 6c for the box it has to stay inside.
+Why this spot (CEO's phone, 2026-09-18/19): TikTok's top nav covered the old `left:84 top:150` bug; at `right:150` it clears the right crop edge by 54px and at `top:310` it clears the nav and search icon. `top:350` was rejected as too low.
 
-**Why 150 and not 240** (measured on the CEO's phone, then approved on a render
-of the real cut, 2026-09-19). The 240 margin exists for the like/comment rail,
-and the rail only starts at `y≈960`. Up here the sole obstacle is TikTok's
-search icon at `x 904-946, y 146-186`. At `right: 150` the mark ends at `x 930`
-and still leaves **54px** of visible frame before the crop edge at `x 983` — the
-CEO's words were "จดเกือบชิดขอบจอ แต่ห้ามชิดจนเกินไป ให้มีช่องว่างดูลอดผ่านได้".
-At `top: 310` it clears the nav by 109px. A first attempt at `top: 350` was
-rejected as too low, and 310 is exactly half that move — do not drift back.
-
-**The date is the day the episode was MADE, not the day it is posted.** Posting
-lands zero to two days later, and every other record — the Drive folder, the
-manifest, the file names — references the made-on date. Take it from the
-project's `created_at`, Thai short form with the Buddhist year: `20 พ.ค. 69`.
-
-Source file and its uncropped original are on Drive in `ALL DRAFT/BLACK
-LIQUIDITY`, beside the lipsync reference videos.
+Source file and its uncropped original are on Drive in `ALL DRAFT/BLACK LIQUIDITY`, beside the lipsync reference videos.
 
 ### 6b. The legal label — every clip, no exceptions
 
@@ -1127,3 +1129,5 @@ CEO on EP65 v1: "กรอบมันชิดกับภาพและตั
 - 2026-12-18 [MISSING] §5a.3 item 1 & template/index.html — parameterized top-right date stamp (`id="header-date" data-role="header-date"` in `template/index.html` & `cover.html`, plus literal `HEADER_DATE = "DD MMM YY"` followed by `os.environ.get("HEADER_DATE")` override in `Edit Kit/` scripts and `--stamped-date YYYY-MM-DD --edit-kit-dir <path>` on `tools/mooniex_poster.py submit`) so `tools/poster_smart_queue.py::patch_edit_kit_header_date` can re-render shifted publish dates past `03:00 น.` at `$0` · evidence: CEO Q-20261217-2137-16e7, PR #949 d36879ae → §5a.3 item 1, template/index.html · status: promoted
 - 2026-12-18 [WRONG] §5a.4 item 8 — single-call `fal-ai/gemini-3.1-flash-tts` (`Achird`) over `183–208s` (`EP.77` & `EP.78` V1) lost `-8.6` to `-13.2 dB` of `3–10 kHz` high-frequency clarity and `+35 Hz` bass weight in the second half (`"เสียงช่วงท้ายๆ Performance มันครอบลงเรื่อยๆ"`), whereas chunked synthesis (`<= 45s` / `<= 750` spoken chars per call, `3–4` calls + per-chunk active-speech RMS matching) keeps `HF/LF` clarity flat from hook to CTA · evidence: CEO audit 2026-12-18 16:51 TH, Q-20261218-0954-f8b9 → §5a.4 item 8 · status: promoted
 - 2026-12-23 [MISSING] skill reference images that are not in git had no second copy; Drive home BACKUP/MoonieX HQ/skill-reference-images/<skill>/ added (CEO ruling) · evidence: Q-20261222-2118-53c8 · status: promoted
+- 2026-12-23 [MISSING] §6a brand bug on white footage — the transparent mark over a white web page reads muddy with contour shadows only; a full-width top gradient (rgba(6,8,12,.95) to 0 over 560px) keeps it readable without a box · evidence: EP81 ESMA still v2 vs v3, session d9ebb45a · status: pending
+- 2026-12-23 [MISSING] §5a.3 M12 — `tools/bl_evidence_v5.py`, named as the pre-render validator, is not on main (only on branch kit/mac/1ec08f78-bl-ep69-v5-evidence) · evidence: EP81 build, session d9ebb45a · status: pending

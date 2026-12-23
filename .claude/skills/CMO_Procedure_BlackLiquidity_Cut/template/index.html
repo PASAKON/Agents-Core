@@ -279,13 +279,12 @@
       /* Brand bug — the channel's real logo, same place on every clip.
          `left/top` and the logo height are fixed: the audience recognises the
          mark by where it sits, and a bug that drifts between episodes reads as
-         a different channel. The date is the day the episode was MADE, not the
-         day it is posted — posting lands 0-2 days later and the made-on date is
-         what everything else references. */
+         a different channel. The date is DD MMM YY of the planned publish day
+         (HEADER_DATE, SKILL.md §6a). */
       .bug { position: absolute; right: 150px; top: 310px; z-index: 40;
              display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
       .bug .logo { height: 60px; width: auto; display: block;
-                   filter: drop-shadow(0 3px 10px rgba(0,0,0,.85)); }
+                   filter: drop-shadow(0 1px 2px rgba(0,0,0,1)) drop-shadow(0 2px 7px rgba(0,0,0,.95)) drop-shadow(0 6px 16px rgba(0,0,0,.75)); }
       .bug .b1 { font-family: Archivo, sans-serif; font-weight: 800; font-size: 62px;
                  letter-spacing: .06em; color: #fff; text-shadow: var(--outline); line-height: .92; }
       .bug .b2 { font-family: Archivo, sans-serif; font-weight: 800; font-size: 54px;
@@ -293,11 +292,10 @@
                  text-shadow: var(--outline), var(--glow-s); }
       .bug .rl { width: 74px; height: 5px; background: var(--neon); border-radius: 3px;
                  box-shadow: var(--glow-s); }
+      /* SKILL.md §6a: nothing behind the bug, contour shadow only. */
       .bug .dt2 { font-weight: 600; font-size: 24px; color: #E8EAEC; letter-spacing: .02em;
-                  text-shadow: var(--outline);
-                  /* same contrast gap and same fix as .bl-legal above - the
-                     stroke alone does not pass over a bright real-footage plate. */
-                  background: rgba(7,8,10,.72); padding: 3px 10px; border-radius: 6px; }
+                  background: transparent; padding: 0;
+                  text-shadow: 0 1px 3px rgba(0,0,0,1), 0 2px 8px rgba(0,0,0,.95), 0 0 14px rgba(0,0,0,.85); }
 
       /* y was 1600: that is inside TikTok's own caption + username block
          (measured y 1550-1700 on a real post, 2026-09-18), so the subtitle was
@@ -363,7 +361,7 @@
       <div class="bug" id="bug">
         <img class="logo" src="assets/bl-logo.png" alt="BLACK LIQUIDITY">
         <div class="rl"></div>
-        <div class="dt2">20 พ.ค. 69</div>
+        <div class="dt2">23 DEC 26</div>
       </div>
 
       <div class="caplayer" id="caps"></div>
