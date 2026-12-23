@@ -19,10 +19,17 @@ def text(env=os.environ, agy=False) -> str:
     sid, lane = env.get("CXO_SESSION_ID", ""), env.get("ORG_PH_LANE", "")
     if env.get("ORG_PASEO_CLEVEL"):
         role = env.get("CXO_ROLE", "")
-        return (f"You are {role.upper()} #{sid}, the one {role.upper()} session of this org. Before anything "
-                f"else, read roles/{role}.md in full; it is your role and binds you. Your state file is "
-                f"state/handoff/{role}-{sid}.md: if it exists, read it and check it against the task ledger "
-                "before you act, and keep it current, because a restart or a switch of AI may cut the chat.")
+        out = (f"You are {role.upper()} #{sid}, the one {role.upper()} session of this org. Before anything "
+               f"else, read roles/{role}.md in full; it is your role and binds you. Your state file is "
+               f"state/handoff/{role}-{sid}.md: if it exists, read it and check it against the task ledger "
+               "before you act, and keep it current, because a restart or a switch of AI may cut the chat.")
+        if agy:
+            out += (" You have no org MCP tools here. Where your role says send_to_cxo, run from "
+                    f"{ROOT}: bash scripts/hub/org-python.sh -m tools.send_to_cxo --kind report --prio normal "
+                    "--subject \"<subject>\" <target> \"<message>\". To read your mailbox: "
+                    "bash scripts/hub/org-python.sh -m tools.letters list. "
+                    "For CEO cards/questions: bash scripts/hub/org-python.sh tools/ask_run.py ask|create ...")
+        return out
     out = (f"You are a Project Head #{sid} of lane {lane} for project {env.get('ORG_PH_PROJECT', '')}; "
            f"you report to {lane}-{env.get('ORG_PH_OWNER', '')}. Before anything else, "
            f"read roles/project_head.md in full; it is your role and binds you. Your brief is "
