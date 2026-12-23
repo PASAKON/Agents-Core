@@ -53,9 +53,9 @@ from lib.care.llm_client import (  # noqa: E402
 )
 from lib.care.pipeline import CareGate, TH  # noqa: E402
 from tools import care_inbox, care_outbox  # noqa: E402
+from tools.bl_dm.lunar import trim_to_one_question as _trim_to_one_question  # noqa: E402
 from tools.bl_line_oa.engine import (  # noqa: E402
     BACKPAY_OR_MISSING_REBATE_RE,
-    count_questions,
     plan_bl_line_oa_turn,
     validate_bl_line_oa_bubbles,
 )
@@ -576,24 +576,6 @@ STYLE_FALLBACK_HOLDING_LINE = "เดี๋ยวแอดมินตรวจ�
 def _is_style_only_rejection(err: str | None) -> bool:
     prefix, _, codes = str(err or "").partition("bl_brand_gate:")
     return not prefix and bool(codes) and all(_STYLE_ONLY_RE.fullmatch(c) for c in codes.split(","))
-
-
-def _trim_to_one_question(bubbles: Sequence[str]) -> list[str]:
-    """Drop every sentence that asks again after the first question. Only ever removes text."""
-    asked = False
-    out: list[str] = []
-    for bubble in bubbles:
-        pieces = re.split(r"(\n+|(?<=[?？])\s*|(?<=ครับ)\s+|(?<=ค่ะ)\s+|(?<=คะ)\s+)", str(bubble or ""))
-        kept = ""
-        for part, sep in zip(pieces[::2], pieces[1::2] + [""]):
-            n = count_questions(part)
-            if not part.strip() or (n and asked):
-                continue
-            asked = asked or bool(n)
-            kept += part + sep
-        if kept.strip():
-            out.append(kept.strip())
-    return out
 
 
 def _is_near_duplicate_outbound(
