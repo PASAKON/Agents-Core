@@ -23,7 +23,8 @@ Restart=always
 RestartSec=5
 NoNewPrivileges=true
 ProtectSystem=strict
-ProtectHome=true
+# Read only: the bridge reads in the transcript of the COO whether the usage limit is on.
+ProtectHome=read-only
 
 [Install]
 WantedBy=multi-user.target
