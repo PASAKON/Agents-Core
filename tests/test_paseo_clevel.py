@@ -132,7 +132,7 @@ def _open_chat(repo, role=ROLE, **extra):
 
 def test_the_wrapper_opens_a_claimed_c_level_only(ph_repo):  # noqa: F811
     locks, flag = ph_repo / "state" / "locks", ph_repo / "org-clevel-on"
-    (ph_repo / "claude").write_text('#!/bin/sh\necho "${CTO_SESSION_ID:-none}"\nprintf "%s\\n" "$@"\n')
+    (ph_repo / "claude").write_text('#!/bin/sh\necho "${CTO_SESSION_ID:-none} $MCP_TIMEOUT"\nprintf "%s\\n" "$@"\n')
     r = _open_chat(ph_repo)
     assert r.returncode == 2 and "switched off" in r.stderr
     flag.write_text(f"{ROLE} cto")
@@ -145,7 +145,7 @@ def test_the_wrapper_opens_a_claimed_c_level_only(ph_repo):  # noqa: F811
         r = _open_chat(ph_repo, role)
         assert r.returncode == 0, r.stderr
         argv = r.stdout.splitlines()
-        assert argv[0] == cto_id
+        assert argv[0] == f"{cto_id} 90000"      # and the time claude gives the org MCP server
         assert argv[argv.index("--effort") + 1] == paseo_clevel.engine(role)[1]
         assert (locks / f"{role}-active").read_text().strip() == SID
 
