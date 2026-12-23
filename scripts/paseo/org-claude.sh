@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# The command Paseo starts instead of `claude` (config.json providers.claude).
+# A chat without the ORG_PASEO_PH marker gets plain claude. A Project Head chat
+# (spawn_ph --runner paseo sets the marker with --env, and it survives a provider
+# switch) gets what scripts/cxo-claude.sh gives a tmux one, plus ORG_DB_URL,
+# fetched here at process start. Nothing may print to stdout: Paseo reads it.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REAL="${ORG_CLAUDE_BIN:-$(command -v claude)}"
+
+case "${1:-}" in --version|-v) exec "$REAL" "$@" ;; esac
+[ -n "${ORG_PASEO_PH:-}" ] || exec "$REAL" "$@"
+
+if [ "${CXO_ROLE:-}" != project_head ] || [ "${CXO_SESSION_ID:-}" != "$ORG_PASEO_PH" ]; then
+  echo "org-claude: only a Project Head started by spawn_ph runs under Paseo" >&2
+  exit 2
+fi
+if [ ! -e "${ORG_PASEO_HOME:-$HOME/.local/share/mooniex-paseo/home}/org-on" ]; then
+  echo "org-claude: Project Heads under Paseo are switched off (no org-on file in the Paseo home)" >&2
+  exit 2
+fi
+unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
+# Paseo asks claude to allow switching permissions off. A Project Head never may.
+ARGV=()
+model="" prev="" has_fallback=0
+for a in "$@"; do
+  case "$a" in
+    --model=*) model="${a#--model=}" ;;
+    --fallback-model | --fallback-model=*) has_fallback=1 ;;
+  esac
+  [ "$prev" != --model ] || model="$a"
+  prev="$a"
+  case "$a" in
+    --dangerously-skip-permissions | --allow-dangerously-skip-permissions) ;;
+    --permission-mode=bypassPermissions) ARGV+=(--permission-mode=auto) ;;
+    bypassPermissions) ARGV+=(auto) ;;
+    *) ARGV+=("$a") ;;
+  esac
+done
+# The same fallback cxo-claude.sh gives; claude refuses one equal to the model.
+if [ "$has_fallback" = 0 ] && [ "$model" != claude-fable-5 ]; then ARGV+=(--fallback-model claude-fable-5); fi
+set -- ${ARGV[@]+"${ARGV[@]}"}
+# shellcheck source=scripts/paseo/ph-env.sh
+. "$ROOT/scripts/paseo/ph-env.sh"
+
+# shellcheck source=scripts/lib/ph-prepare.sh
+. "$ROOT/scripts/lib/ph-prepare.sh"
+ROLE=project_head
+PH_LANE="${ORG_PH_LANE:-}"
+PH_PROJECT="${ORG_PH_PROJECT:-}"
+if org_flag ORG_PH_AGY_BRAIN; then
+  echo "org-claude: ORG_PH_AGY_BRAIN is on; this Project Head runs under tmux only" >&2
+  exit 2
+fi
+cxo_ph_gate
+
+LOCKS="$ROOT/state/locks"
+caller_umask="$(umask)"
+umask 077
+MCP_CONFIG="$LOCKS/$ROLE-$CXO_SESSION_ID.mcp.json"
+SETTINGS="$LOCKS/$ROLE-$CXO_SESSION_ID.settings.json"
+cxo_mcp_setup >&2
+# Paseo sets the system prompt itself, so the role goes in through a SessionStart
+# hook. The org hooks load from the project when cwd is this repo; add them only
+# elsewhere, or each would run twice.
+python3 - "$ROOT" "$PWD" "$SETTINGS" <<'PY' >&2
+import json, shlex, sys
+from pathlib import Path
+root, cwd, out = sys.argv[1:4]
+sys.path[:0] = [f"{root}/scripts/lib"]
+from cxo_hooks_settings import hooks_settings
+hooks = {}
+if Path(cwd).resolve() != Path(root).resolve():
+    settings = json.loads(Path(root, ".claude/settings.json").read_text(encoding="utf-8"))
+    hooks = hooks_settings(settings, root)["hooks"]
+start = {"type": "command", "command": f"bash {shlex.quote(root + '/scripts/paseo/session-start.sh')}"}
+hooks.setdefault("SessionStart", []).append({"hooks": [start]})
+Path(out).write_text(json.dumps({"hooks": hooks}, indent=2) + "\n", encoding="utf-8")
+PY
+# The wiki roots off the Mac, as cxo-claude.sh resolves them.
+for pair in WIKI_ROOT_ORG:Rules WIKI_ROOT_MOONIEX:Wikis; do
+  var="${pair%:*}"
+  for d in "/opt/MoonieXHQ/Agents/${pair#*:}" "$HOME/MoonieXHQ/Agents/${pair#*:}"; do
+    if [ -z "${!var:-}" ] && [ -d "$d" ]; then export "$var=$d"; fi
+  done
+done
+export DISABLE_AUTOUPDATER=1
+: "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:=300000}"
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW
+
+HOST_KEY="$("$PH_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
+if [ -n "$HOST_KEY" ]; then
+  (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
+      --session "$CXO_SESSION_ID" --host "$HOST_KEY" 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
+fi
+
+STRICT_ARGS=()
+if [ "${CXO_STRICT_MCP:-1}" = "1" ]; then STRICT_ARGS=(--strict-mcp-config); fi
+umask "$caller_umask"
+# shellcheck disable=SC2086  # ALLOWED is a space-separated list, as in cxo-claude.sh
+exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$REAL" "$@" \
+  --mcp-config "$MCP_CONFIG" ${STRICT_ARGS[@]+"${STRICT_ARGS[@]}"} \
+  --settings "$SETTINGS" ${CHROME_ARGS[@]+"${CHROME_ARGS[@]}"} \
+  --allowed-tools $ALLOWED

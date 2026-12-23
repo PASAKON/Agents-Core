@@ -1285,6 +1285,10 @@ def _clevel_session_live(role: str, sid: str) -> bool:
     the pid of the PowerShell that runs claude, so that pid is the answer.
     SomPong (coo) is tmux `sompong`, not `coo-<id>`: ask tmux_name()."""
     from tools import send_to_cxo, session_name
+    if role == "project_head":
+        from tools import paseo_ph  # a Paseo session has no pane: ask its daemon
+        if paseo_ph.alive(sid):
+            return True
     if not _is_windows():
         return _session_live(session_name.tmux_name(role, sid))
     try:

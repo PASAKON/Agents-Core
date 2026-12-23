@@ -568,7 +568,7 @@ def _write_claim(plan: dict, brief_text: str) -> None:
 
 def _drop_claim(name: str) -> None:
     """Take back the claim and the owner record of a Project Head that did not start."""
-    for p in (LOCKS_DIR / f"{name}.project", LOCKS_DIR / f"{name}.spawned_by"):
+    for p in (LOCKS_DIR / f"{name}.project", LOCKS_DIR / f"{name}.spawned_by", LOCKS_DIR / f"{name}.paseo"):
         p.unlink(missing_ok=True)
 
 
@@ -591,10 +591,15 @@ def ready_schedule(kind=None, due=None, cadence=None):
 
 def spawn(project: str, brief: str = "", *, dry_run: bool = False,
           card: list[str] | None = None, tier: str | None = None,
-          kind=None, due=None, cadence=None, host: str | None = None) -> dict:
+          kind=None, due=None, cadence=None, host: str | None = None,
+          runner: str = "tmux") -> dict:
     """`card`: the argv of a Run Inbox card run (M13b); project and brief must be
     the ones in it."""
     from lib.portfolio import TIERS
+    if runner not in ("tmux", "paseo"):
+        raise Refused(f"unknown runner {runner!r}")
+    if runner == "paseo" and (card is not None or os.name == "nt"):
+        raise Refused("--runner paseo starts a Project Head on this Mac or Linux host only, not by card")
     schedule = ready_schedule(kind, due, cadence)
     if tier is not None and tier not in TIERS:
         raise Refused(f"unknown tier {tier!r}")
@@ -605,6 +610,8 @@ def spawn(project: str, brief: str = "", *, dry_run: bool = False,
         if pick.host is None:
             raise Refused(pick.line)
         if pick.host != config.self_host():
+            if runner == "paseo":
+                raise Refused(f"--runner paseo is local only; the host picker chose {pick.host}")
             call = {"host": pick.host, "verb": "spawn_ph", "args": [lane, sid, project]}
             if dry_run:
                 return {**call, **schedule, "tier": tier, "dry_run": True}
@@ -626,8 +633,11 @@ def spawn(project: str, brief: str = "", *, dry_run: bool = False,
         if (a["kind"], a["due"], a["cadence"]) != (kind, due, str(cadence) if cadence is not None else None):
             raise Refused("the schedule must be the card's")
     if dry_run:
-        return {**_plan(project, brief, card), **schedule, "tier": tier, "dry_run": True}
+        return {**_plan(project, brief, card), **schedule, "tier": tier, "dry_run": True,
+                **({"runner": runner} if runner != "tmux" else {})}
 
+    if runner == "paseo":
+        return _spawn_paseo(project, brief, tier, schedule)
     from tools import tmux_session
 
     with _claim_lock(LOCKS_DIR):
@@ -655,6 +665,53 @@ def spawn(project: str, brief: str = "", *, dry_run: bool = False,
             raise
         raise Refused(f"{'window' if os.name == 'nt' else 'tmux'} spawn failed: {e}") from e
     return {**plan, "mcp_screen_dismissed": dismiss_mcp_screen(name)}
+
+
+def _spawn_paseo(project: str, brief: str, tier: str | None, schedule: dict) -> dict:
+    """spawn() with the last step replaced: the same gates, claim, owner record and
+    brief, then `paseo run` instead of tmux. The launch stays inside the claim
+    lock, so no other start sees a claim whose agent is not recorded."""
+    from lib.roles import PH_ROLE
+    from tools import paseo_ph
+    why = paseo_ph.preflight()
+    if why:
+        raise Refused(why)
+    with _claim_lock(LOCKS_DIR):
+        plan = _plan(project, brief)
+        plan["tier"] = tier
+        plan.update(schedule)
+        name, sid = plan["tmux_session"], plan["session_id"]
+        tier = _register_project(plan)
+        brief_text = brief or f"(no brief given — ask {plan['owner']} for one)\n"
+        brief_text = f"tier: {tier}\n" + re.sub(r"(?m)^tier:.*\n?", "", brief_text)
+        _write_claim(plan, brief_text + paseo_ph.brief_note(sid))
+        del plan["command"], plan["tmux_session"]
+        lane, owner = plan["lane"], plan["owner"].split("-", 1)[1]
+        env = {"ORG_PASEO_PH": sid, "CXO_ROLE": PH_ROLE, "CXO_SESSION": "1", "CXO_SESSION_ID": sid,
+               "ORG_PH_ROLES": "1", "ORG_PH_LANE": lane, "ORG_PH_PROJECT": plan["project"],
+               "ORG_PH_OWNER": owner}
+        try:
+            (ROOT / "state" / "handoff").mkdir(parents=True, exist_ok=True)
+            model, effort = _ph_engine()
+            effort = paseo_ph.thinking(model, effort)
+            agent = paseo_ph.launch(sid, env=env, model=model, effort=effort,
+                                    title=f"{roles.ph_display(lane)} #{sid} {plan['project']}",
+                                    prompt=first_prompt(sid, lane, plan["project"], owner),
+                                    locks_dir=LOCKS_DIR)
+        except paseo_ph.LaunchUnknown as e:
+            raise Refused(f"paseo spawn not confirmed: {e}. The claim of {name} is kept; it frees "
+                          "itself once Paseo answers that no such agent exists") from e
+        except Exception as e:  # noqa: BLE001
+            _drop_claim(name)
+            raise Refused(f"paseo spawn failed: {e}") from e
+    return {**plan, "runner": "paseo", "paseo_agent": agent}
+
+
+def _ph_engine() -> tuple[str | None, str | None]:
+    """(model, effort) of the role, as cxo-claude.sh reads them."""
+    from lib.config import role as get_role
+    r = get_role(roles.PH_ROLE)
+    return r.get("model"), r.get("effort") or "medium"
 
 
 MESH_BRIEF = ("Your owner {owner} sends your brief by message. "
@@ -978,10 +1035,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="run by a Run Inbox card: the card's requester is the owner (M13b)")
     ap.add_argument("--sha", default=None, help="with --from-card: the card's commit")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--runner", choices=("tmux", "paseo"), default="tmux",
+                    help="paseo: start it in this host's Paseo daemon (scripts/paseo/ORG-ADAPTER.md)")
     args = ap.parse_args(argv)
     if args.resume is not None:
         if (args.project is not None or args.brief or args.brief_file or args.from_card or args.sha
-                or args.kind or args.due or args.cadence is not None or args.tier or args.host):
+                or args.kind or args.due or args.cadence is not None or args.tier or args.host
+                or args.runner != "tmux"):
             ap.error("--resume takes only a session id and optional --dry-run")
         try:
             print(json.dumps(resume(args.resume, dry_run=args.dry_run), ensure_ascii=False))
@@ -1002,7 +1062,8 @@ def main(argv: list[str] | None = None) -> int:
             card = argv
             parse_card_args(card)
         print(json.dumps(spawn(args.project, brief, dry_run=args.dry_run, card=card, tier=args.tier,
-                               kind=args.kind, due=args.due, cadence=args.cadence, host=args.host),
+                               kind=args.kind, due=args.due, cadence=args.cadence, host=args.host,
+                               **({"runner": args.runner} if args.runner != "tmux" else {})),
                          ensure_ascii=False, default=str))
     except Refused as e:
         print(f"spawn-ph: {e}", file=sys.stderr)

@@ -394,6 +394,9 @@ def attempt_wake(role: str, session_id: str, label: str) -> bool:
     `woke`; every other caller ignores it, and False never means the letter
     was not delivered.
     """
+    woke = agent_transport.paseo_wake(role, session_id, label, "send_to_cxo")
+    if woke is not None:
+        return woke
     session = session_name.tmux_name(role, session_id)
     return agent_transport.attempt_wake(session, label, "send_to_cxo", send_fn=_wake_tmux_send)
 
