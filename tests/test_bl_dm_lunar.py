@@ -1026,7 +1026,7 @@ def test_partner_change_impact_kb_and_three_bubble_exness_steps_and_untaught_esc
         assert dec_q.facts["exness_route_preference"] is None, q_text
         assert len(dec_q.reply_text.splitlines()) == 3
         assert dec_q.reply_text.startswith("ไม่มีผล สเปรดเท่าเดิมเลยครับ")     # CEO 2026-12-24
-        assert "ออเดอร์ที่ถืออยู่ไม่กระทบครับ" in dec_q.reply_text
+        assert "เงินและออเดอร์ในพอร์ตไม่กระทบครับ" in dec_q.reply_text
         assert "พาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ" in dec_q.reply_text
         assert "ตลอด 24 ชั่วโมง" in dec_q.reply_text
         assert validate_lunar_bubbles(dec_q.bubbles) == []                   # the send path checks per bubble
@@ -1047,7 +1047,7 @@ def test_partner_change_impact_kb_and_three_bubble_exness_steps_and_untaught_esc
     assert dec_mig.facts["exness_route_preference"] == "migrate"
     mig_bubbles = dec_mig.reply_text.splitlines()
     assert len(mig_bubbles) == 4
-    assert mig_bubbles[0].startswith("ได้เลยครับ ยินดีครับ")
+    assert mig_bubbles[0] == "ย้ายพาร์ทเนอร์ Exness ครับ"
     assert mig_bubbles[1].startswith("1. ")
     assert mig_bubbles[2].startswith("2. ")
     assert mig_bubbles[3] == "1076642734510546315"
@@ -1071,8 +1071,8 @@ def test_partner_change_impact_kb_and_three_bubble_exness_steps_and_untaught_esc
     assert dec_plain_new.facts["exness_route_preference"] == "new_account"
     new_bubbles = dec_plain_new.reply_text.splitlines()
     assert len(new_bubbles) == 3
-    assert new_bubbles[0] == "ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ"
-    assert new_bubbles[1].startswith("1. กดลิงก์หน้าโปรไฟล์ช่อง เลือก Exness")
+    assert new_bubbles[0] == "เปิด Exness บัญชีใหม่ครับ"
+    assert new_bubbles[1].startswith("1. ลิงก์หน้าโปรไฟล์ช่อง > Exness")
     assert new_bubbles[2].startswith("2. เปิดพอร์ตจริง MT5 Standard")
     _assert_clean_lunar_reply(dec_plain_new.reply_text)
 
@@ -1298,7 +1298,7 @@ def test_coo_auto_escalation_cropped_cdp_screenshot_dedupe_and_unread_race_fix(
 
         def read_inbox(self, limit: int = 10, *, include_requests: bool = True):
             split_preview = (
-                "2. เปิดพอร์ตจริง MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กสิทธิ์ได้เลย"
+                "2. เปิดพอร์ตจริง MT5 Standard แล้วส่งเลข MT5 มาให้เช็กครับ"
                 if self.split_answered
                 else "เปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"
             )
@@ -1574,8 +1574,8 @@ def test_kb_past_trades_before_partner_and_non_collision() -> None:
         "link_delivery_mode": "bio_link",
     }
     expected_reply = (
-        "ในส่วนออเดอร์เก่าที่เทรดไปแล้วก่อนผูกพาร์ทเนอร์ ทางโบรกเกอร์จะยังไม่สามารถนับย้อนหลังให้ได้นะครับ "
-        "แต่พอผูกพาร์ทเนอร์และเปิดพอร์ตใหม่เรียบร้อยแล้ว ออเดอร์ใหม่ทุกไม้หลังจากนี้จะเริ่มสะสมเงินคืนให้เลยครับ"
+        "ออเดอร์ก่อนผูกพาร์ทเนอร์ โบรกยังนับย้อนหลังไม่ได้ครับ "
+        "พอผูกและเปิดพอร์ตใหม่แล้ว ออเดอร์ใหม่ทุกไม้เริ่มสะสมเงินคืนครับ"
     )
     _assert_clean_lunar_reply(expected_reply)
 
@@ -1681,7 +1681,7 @@ def test_exness_howto_change_partner_question_switches_route_from_new_account_to
             "text": (
                 "ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ\n"
                 "1. กดลิงก์หน้าโปรไฟล์ช่อง เลือก Exness แล้วใช้อีเมลใหม่สมัครได้เลย (ใช้ชื่อ เบอร์ และบัตรเดิมได้ พอร์ตเก่าไม่ต้องปิด)\n"
-                "2. เปิดพอร์ตจริง MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กสิทธิ์ได้เลย"
+                "2. เปิดพอร์ตจริง MT5 Standard แล้วส่งเลข MT5 มาให้เช็กครับ"
             ),
         },
     ]
@@ -1701,9 +1701,9 @@ def test_exness_howto_change_partner_question_switches_route_from_new_account_to
         assert dec.facts["exness_route_preference"] == "migrate", howto_q
         bubbles = dec.reply_text.splitlines()
         assert bubbles == [
-            "ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ",
-            "1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
-            "2. ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง พออนุมัติใน 1 ถึง 3 วัน กดเปิดพอร์ต MT5 เพิ่มแล้วส่งเลขมาให้ผมเช็กครับ",
+            "ย้ายพาร์ทเนอร์ Exness ครับ",
+            '1. หน้าสมาชิก > แชทซัพพอร์ต > พิมพ์ "เปลี่ยน Partner" เหตุผล รีเบท',
+            "2. วางเลขด้านล่างในช่องพาร์ทเนอร์ใหม่ อนุมัติ 1-3 วัน แล้วเปิดพอร์ต MT5 ใหม่ ส่งเลขมาให้เช็กครับ",
             "1076642734510546315",
         ], howto_q
         _assert_clean_lunar_reply(dec.reply_text)
