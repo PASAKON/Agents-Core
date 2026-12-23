@@ -12,6 +12,7 @@ from tools.bl_dm.lunar import (
     count_questions,
     plan_lunar_followup,
     plan_lunar_turn,
+    validate_lunar_bubbles,
     validate_lunar_reply,
 )
 
@@ -1023,11 +1024,12 @@ def test_partner_change_impact_kb_and_three_bubble_exness_steps_and_untaught_esc
         assert dec_q.action == "reply", q_text
         assert dec_q.stage == "kb_partner_change_impact", q_text
         assert dec_q.facts["exness_route_preference"] is None, q_text
-        assert len(dec_q.reply_text.splitlines()) == 2
-        assert "ไม่มีผลกระทบกับเงินในพอร์ต" in dec_q.reply_text
+        assert len(dec_q.reply_text.splitlines()) == 3
+        assert dec_q.reply_text.startswith("ไม่มีผล สเปรดเท่าเดิมเลยครับ")     # CEO 2026-12-24
+        assert "ออเดอร์ที่ถืออยู่ไม่กระทบครับ" in dec_q.reply_text
         assert "พาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ" in dec_q.reply_text
         assert "ตลอด 24 ชั่วโมง" in dec_q.reply_text
-        _assert_clean_lunar_reply(dec_q.reply_text)
+        assert validate_lunar_bubbles(dec_q.bubbles) == []                   # the send path checks per bubble
 
     # 2. Smooth follow-up 'ไม่ได้ให้เลยครับ' after kb_partner_change_impact -> 3-bubble migrate steps
     kb_reply = plan_lunar_turn(
@@ -1645,7 +1647,7 @@ def test_kb_past_trades_before_partner_and_non_collision() -> None:
         private_vars=pvars,
     )
     assert dec_backpay.action == "needs_human"
-    assert dec_backpay.stage == "escalate_coo_unknown_question"
+    assert dec_backpay.stage == "escalate_money_missing"                     # CEO 2026-12-24
 
     dec_open_orders = plan_lunar_turn(
         base_hist + [{"side": "peer", "text": "ติดออเดอร์อยู่ ต้องปิดบัญชีเก่าไหมครับ"}],
@@ -1732,7 +1734,7 @@ def test_exness_howto_change_partner_question_switches_route_from_new_account_to
 def test_exness_partner_wallet_1round_direct_delivery_and_3day_gate_qbe1e() -> None:
     """CEO Q-20261219-1012-be1e + Q-20261219-0952-c021 + Exness 3-Day Partner-Migration Gate:
     1) Direct ask for 'เลขกระเป๋า', 'เลขพาร์ทเนอร์', 'ขอลิ้งพาร์ทเมอร์', 'รหัสพาส' without broker named ->
-       1-round immediate Exness migration steps + standalone `1076642734510546315` + `(ถ้าใช้ XM พิมพ์บอกผมว่า XM ได้เลยครับ)`.
+       1-round immediate Exness migration steps + standalone `1076642734510546315`, no XM line (CEO 2026-12-24).
     2) Asking 'เคยมีพาร์ทเนอร์ไหม ดูยังไง' -> clear self-check instructions + Partner ID.
     3) Exness bot friction ('ไม่ขึ้นเหตุผลรีเบท') -> 2-bubble human agent escape + 5-min new-email option.
     4) Exness 3-day gate: if trader submits MT5 right after requesting Exness partner change without confirming
@@ -1757,7 +1759,7 @@ def test_exness_partner_wallet_1round_direct_delivery_and_3day_gate_qbe1e() -> N
         assert d1.broker == "exness", q_direct
         lines = d1.reply_text.splitlines()
         assert lines[-1] == "1076642734510546315", q_direct
-        assert any("ถ้าใช้ XM" in ln for ln in lines), q_direct
+        assert "XM" not in d1.reply_text, q_direct
         _assert_clean_lunar_reply(d1.reply_text)
 
     # 'เคยมีพาร์ทเนอร์ไหม ดูยังไง' (Q-20261219-0952-c021)
