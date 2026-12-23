@@ -87,6 +87,8 @@ def tick(locks_dir: Path | None = None, now: float | None = None) -> list[str]:
     locks = Path(locks_dir or paseo_ph.LOCKS_DIR)
     for claim in sorted(locks.glob("*.paseo")):
         role, _, sid = claim.stem.rpartition("-")
+        if role == "coo":
+            continue  # untagged text would run with the CEO's rights; its bridge sends the open messages again
         try:
             error = _due(claim, now)
             aid = paseo_ph.agent_id(sid, locks, role) if error else None

@@ -117,6 +117,9 @@ def box(tmp_path):
     shutil.copytree(ROOT / ".claude", root / ".claude", ignore=shutil.ignore_patterns("skills", "worktrees"))
     (root / "tools").mkdir()
     (root / "tools/paseo_coo.py").write_text("import os; print(os.environ['FAKE_PHASE'])")
+    if os.geteuid() == 0:      # the fake runuser stays root, which the check would refuse
+        check = root / "scripts/paseo/coo-gate-check.py"
+        check.write_text(check.read_text().replace("os.geteuid() == 0", "False"))
     # The real one needs the org's venv; it has its own tests.
     (root / "scripts/lib/cxo_mcp_config.py").write_text(
         "import sys\nif '--print-allowed' in sys.argv: print('mcp__org__x')\nelse: open(sys.argv[-1], 'w').write('{}')")
