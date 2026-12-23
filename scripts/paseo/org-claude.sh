@@ -3,6 +3,7 @@
 # A chat without the ORG_PASEO_PH marker gets plain claude. A Project Head chat
 # (spawn_ph --runner paseo sets the marker with --env, and it survives a provider
 # switch) gets what scripts/cxo-claude.sh gives a tmux one, plus ORG_DB_URL,
+# and so does a C-level chat (tools/paseo_clevel.py sets ORG_PASEO_CLEVEL),
 # fetched here at process start. Nothing may print to stdout: Paseo reads it.
 set -euo pipefail
 
@@ -10,13 +11,21 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REAL="${ORG_CLAUDE_BIN:-$(command -v claude)}"
 
 case "${1:-}" in --version|-v) exec "$REAL" "$@" ;; esac
-[ -n "${ORG_PASEO_PH:-}" ] || exec "$REAL" "$@"
+[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}" ] || exec "$REAL" "$@"
 
-if [ "${CXO_ROLE:-}" != project_head ] || [ "${CXO_SESSION_ID:-}" != "$ORG_PASEO_PH" ]; then
+ROLE="${CXO_ROLE:-}"
+ORG_PY="$ROOT/.venv/bin/python"; [ -x "$ORG_PY" ] || ORG_PY=python3
+if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
+  if [ -n "${ORG_PASEO_PH:-}" ] || [ "${CXO_SESSION_ID:-}" != "$ORG_PASEO_CLEVEL" ]; then
+    echo "org-claude: this chat's org identity does not match" >&2
+    exit 2
+  fi
+  # The flag, the claim, and one session per C-level: each time the chat opens.
+  (cd "$ROOT" && "$ORG_PY" -m tools.paseo_clevel check --role "$ROLE" --session "$CXO_SESSION_ID") >&2 || exit 2
+elif [ "$ROLE" != project_head ] || [ "${CXO_SESSION_ID:-}" != "$ORG_PASEO_PH" ]; then
   echo "org-claude: only a Project Head started by spawn_ph runs under Paseo" >&2
   exit 2
-fi
-if [ ! -e "${ORG_PASEO_HOME:-$HOME/.local/share/mooniex-paseo/home}/org-on" ]; then
+elif [ ! -e "${ORG_PASEO_HOME:-$HOME/.local/share/mooniex-paseo/home}/org-on" ]; then
   echo "org-claude: Project Heads under Paseo are switched off (no org-on file in the Paseo home)" >&2
   exit 2
 fi
@@ -48,10 +57,9 @@ set -- ${ARGV[@]+"${ARGV[@]}"}
 
 # shellcheck source=scripts/lib/ph-prepare.sh
 . "$ROOT/scripts/lib/ph-prepare.sh"
-ROLE=project_head
 PH_LANE="${ORG_PH_LANE:-}"
 PH_PROJECT="${ORG_PH_PROJECT:-}"
-if org_flag ORG_PH_AGY_BRAIN; then
+if [ "$ROLE" = project_head ] && org_flag ORG_PH_AGY_BRAIN; then
   echo "org-claude: ORG_PH_AGY_BRAIN is on; this Project Head runs under tmux only" >&2
   exit 2
 fi
@@ -60,7 +68,10 @@ cxo_ph_gate
 # Project Head then runs at its role's (the source spawn_ph uses). An effort or
 # "thinking off" chosen in the chat is in the arguments and wins.
 if [ "$effort_chosen" = 0 ]; then
-  effort="$(cd "$ROOT" && "$PH_PY" -c 'from tools.spawn_ph import _ph_engine; print(_ph_engine()[1])' 2>/dev/null || true)"
+  effort="$(cd "$ROOT" && "$ORG_PY" -c 'import sys
+from tools import paseo_clevel, spawn_ph
+role = sys.argv[1]
+print((spawn_ph._ph_engine() if role == "project_head" else paseo_clevel.engine(role))[1])' "$ROLE" 2>/dev/null || true)"
   case "$effort" in
     low | medium | high | xhigh | max) set -- "$@" --effort "$effort" ;;
     *) echo "org-claude: cannot read the role's effort; starting without one" >&2 ;;
@@ -68,6 +79,11 @@ if [ "$effort_chosen" = 0 ]; then
 fi
 
 LOCKS="$ROOT/state/locks"
+if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
+  if [ "$ROLE" = cto ]; then export CTO_SESSION=1 CTO_SESSION_ID="$CXO_SESSION_ID"; fi
+  # Letters to a role go to its active session (tools/send_to_cxo.py).
+  printf '%s\n' "$CXO_SESSION_ID" >"$LOCKS/$ROLE-active"
+fi
 caller_umask="$(umask)"
 umask 077
 MCP_CONFIG="$LOCKS/$ROLE-$CXO_SESSION_ID.mcp.json"
@@ -101,7 +117,7 @@ export DISABLE_AUTOUPDATER=1
 : "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:=300000}"
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW
 
-HOST_KEY="$("$PH_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
+HOST_KEY="$("$ORG_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
 if [ -n "$HOST_KEY" ]; then
   (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
       --session "$CXO_SESSION_ID" --host "$HOST_KEY" --keep-spawned 2>/dev/null || true) >/dev/null 2>&1 </dev/null &

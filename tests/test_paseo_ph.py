@@ -604,6 +604,9 @@ def ph_repo(tmp_path_factory):
     (root / "scripts" / "hub" / "with-org-db-env.sh").write_text('exec "$@"\n')
     (root / "claude").write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     (root / "claude").chmod(0o755)
+    (root / ".venv" / "bin").mkdir(parents=True)
+    (root / ".venv" / "bin" / "python").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    (root / ".venv" / "bin" / "python").chmod(0o755)
     (root / "org-on").write_text("")
     return root
 
