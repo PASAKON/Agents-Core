@@ -127,6 +127,14 @@ guard and letters worked on both. AGY asks before each command that its own allo
 there waits until someone answers in Paseo. A long chat and a real task on AGY are not tested. AGY stays off
 until the CTO decides otherwise.
 
+A C-level chat may run AGY only when `<paseo home>/org-agy-clevel-on` exists and `org-clevel-on` lists its role
+(#1061). This includes a chat that came through `tools/clevel_handover.py`, but only once its phase is `granted`:
+one that still learns stays on Claude. The COO is always refused.
+
+`clevel_handover back` opens tmux with the latest Claude conversation. Words said on AGY are not in it, so bring
+the state file up to date and switch the chat back to Claude before you run `back`. Paseo then hands over the tail of
+the chat, AGY's part included, once a message starts Claude; without that, only the state file has it.
+
 ## Identity, secrets and the switch of AI
 
 - `--env` values are saved in Paseo's agent record and follow the chat to every provider. So `--env` carries
