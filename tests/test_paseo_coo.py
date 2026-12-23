@@ -146,6 +146,7 @@ def box(tmp_path):
     def run(*args, phase=f"live {SID}", script="org-claude.sh", **env):
         e = {"PATH": f"{bin_}:{os.environ['PATH']}", "HOME": str(tmp_path), "SOMPONG_DIR": str(repo), "FAKE_PHASE": phase,
              "ORG_PASEO_COO_DIR": str(tmp_path / "coo"), "ORG_PASEO_COO": "n1", "ORG_PASEO_HOME": str(tmp_path),
+             "ORG_CLAUDE_BIN": "/nonexistent/root-claude",      # root's claude: never the one that starts
              "ORG_DB_URL": "secret-dsn", "PASEO_PASSWORD": "secret-pw", "PASEO_HOME": "/x", **env}
         return subprocess.run(["bash", str(root / "scripts/paseo" / script), *args], env=e, text=True, capture_output=True)
 
