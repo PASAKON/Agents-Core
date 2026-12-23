@@ -818,8 +818,10 @@ def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path,
                 sent_parts.append(list(parts))
                 return {"conv_id": cid, "handle": "esc_trader", "parts": parts, "sent_parts": len(parts), "status": "sent"}
 
-        # First unsupported non-image attachment -> escalates (`needs_human=1`, 0 bubbles sent)
-        b_esc1 = _StubDmBrowser([DmMessage(direction="in", text="", kind="unsupported", has_image=False)])
+        # A message in a script we do not read -> escalates (`needs_human=1`, 0 bubbles sent). An
+        # unreadable share no longer does: it gets one opening line (tests/test_bl_dm_parked_retry.py).
+        foreign = DmMessage(direction="in", text="请问这个怎么开户", kind="text")
+        b_esc1 = _StubDmBrowser([foreign])
         out1 = run_defense(
             [],
             ledger=ledger,
@@ -827,7 +829,7 @@ def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path,
             browser=b_esc1,  # type: ignore[arg-type]
             private_vars={},
             live=True,
-            conv_targets=[{"conv_id": "c-88", "handle": "esc_trader", "folder": "inbox", "unread": True, "preview_text": "[attachment]"}],
+            conv_targets=[{"conv_id": "c-88", "handle": "esc_trader", "folder": "inbox", "unread": True, "preview_text": "请问这个怎么开户"}],
             engine="lunar",
         )
         assert out1["handled"][0]["action"] == "needs_human"
@@ -836,7 +838,7 @@ def test_bl_dm_typing_settle_and_open_escalation_holding_silence(tmp_path: Path,
         # Customer appends "สนใจ XM ครับ" before COO answers -> MUST NOT auto-reply while escalation open!
         b_esc2 = _StubDmBrowser(
             [
-                DmMessage(direction="in", text="", kind="unsupported", has_image=False),
+                foreign,
                 DmMessage(direction="in", text="สนใจ XM ครับ", kind="text"),
             ]
         )
