@@ -108,6 +108,11 @@ On Contabo: `bash scripts/spawn-ph.sh --host mac --runner paseo --project <Name>
   and `state/handoff/project_head-<sid>.md`.
 - Model and effort: the role's, passed to `paseo run`. An effort that Paseo does not offer for the model is
   left out, with a warning. The wrapper adds the fallback model.
+- Newest model (CEO, 24 Dec 2026): each time an org chat opens, the wrapper turns any `claude-opus-*` into
+  `opus[1m]`, `claude-sonnet-*` into `sonnet` and `claude-haiku-*` into `haiku`. claude's aliases follow each new
+  release; Paseo's own list does not. A model picked in the app while the chat is open runs as picked until the
+  chat opens again. claude ends with an error for a model it does not know. An alias only reaches a model that the
+  installed claude knows, so the claude of each unix user (root, sompong) has to be up to date.
 - Permissions: the wrapper removes Paseo's `--allow-dangerously-skip-permissions`, so bypass mode cannot be
   chosen in a Project Head chat.
 
