@@ -40,7 +40,8 @@ def test_bash_command_runs_in_the_slice_and_keeps_output_and_exit_code(tmp_path)
     env = _bin(tmp_path, systemd_run=RUNS) | {"ORG_JOB_SLICE": "orgjobs-cmo_1.slice"}
     r = _job(env, SNAP + "echo \"it's $((1 + 1))\"; exit 7")
     assert (r.returncode, r.stdout, r.stderr) == (7, "it's 2\n", "")
-    assert "--slice=orgjobs-cmo_1.slice" in (tmp_path / "log").read_text()
+    # Without a description systemd writes the command line, private data included, to the journal.
+    assert "--slice=orgjobs-cmo_1.slice --description=org job cmo_1 -- " in (tmp_path / "log").read_text()
 
 
 def test_hooks_and_mcp_servers_stay_in_the_session(tmp_path):
@@ -129,6 +130,9 @@ def test_real_limits_a_job_dies_alone_and_the_room_keeps_answering(tmp_path):
         assert ticks.read_text().count("t") >= before + 5, "the room stopped answering"
         assert run("systemctl", "is-active", f"{room}.scope").stdout.strip() == "active"
         assert small.poll() is None, "the other job died too"
+        run("journalctl", "--sync")
+        log = run("journalctl", "-b", "--no-pager", "-o", "cat", "_PID=1").stdout
+        assert f"org job test_{sid}" in log and "bytearray" not in log, "systemd logged the command"
     finally:
         run("systemctl", "stop", f"{room}.scope", slice_)
         for p in procs:

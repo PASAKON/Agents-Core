@@ -39,8 +39,10 @@ started=""
 [ -n "$started" ] || exec /bin/bash -c "$1"
 # The job removes the file first. File still there = systemd-run never started it, so it can be
 # run without a limit and cannot run twice.
+# The description is fixed: the default is the whole command line, and systemd logs it.
+job="${ORG_JOB_SLICE#orgjobs-}"
 # shellcheck disable=SC2016
-systemd-run --scope --quiet --collect --slice="$ORG_JOB_SLICE" -- \
+systemd-run --scope --quiet --collect --slice="$ORG_JOB_SLICE" --description="org job ${job%.slice}" -- \
   /bin/bash -c 'rm -f -- "$1"; exec /bin/bash -c "$2"' job "$started" "$1"
 rc=$?
 if [ -e "$started" ]; then
