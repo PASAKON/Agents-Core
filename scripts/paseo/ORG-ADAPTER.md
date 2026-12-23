@@ -18,6 +18,27 @@ and ordinary Paseo chats are untouched. Claims that exist stay held until their 
 
 Without `--runner paseo` nothing changes. `ORG_PASEO_HOME` and `ORG_PASEO_CLI` override the daemon home and CLI.
 
+## A C-level in Paseo (first version, off by default)
+
+CEO decision Q-20261223-1032-b1e2: build it, then try CMO first. Contabo only, Claude only.
+
+1. `echo cmo >> <paseo home>/org-clevel-on`. Its own switch, one role per line; `org-on` does not cover it.
+2. `bash scripts/hub/org-python.sh -m tools.paseo_clevel start --role cmo`.
+
+One session per C-level: the start is refused while a session of that role is live in tmux or in Paseo, or
+when tmux cannot say. The wrapper checks again each time Paseo opens the chat. The tmux launchers refuse a
+role that is live in Paseo when `ORG_SINGLE_CLEVEL` is on (for the CTO always).
+
+**Turn it off:** remove the role from `org-clevel-on`. A chat that is already running goes on until its claude
+process ends, so archive it (`paseo archive <agent id>`) before you start the role in tmux.
+
+**Paseo is broken and the role must come back in tmux:** a claim that Paseo cannot answer for counts as alive.
+Stop the Paseo service first, so that no second session can run. Then move
+`state/locks/<role>-<id>.paseo` away and start the role in tmux.
+
+Not built yet: wake and liveness for letters, resume after a reboot, a memory limit per room, handover from the
+old session.
+
 ## From a C-level on another host (Mac only)
 
 On Contabo: `bash scripts/spawn-ph.sh --host mac --runner paseo --project <Name> --kind ... --brief ...`, or
@@ -98,7 +119,7 @@ until the CTO decides otherwise.
 
 ## Not covered yet
 
-C-levels and workers; spawn by card; Windows; `--resume` of a Paseo PH (reopen its chat
+workers; spawn by card; Windows; `--resume` of a Paseo PH (reopen its chat
 instead); SafeRestart (`tools/restart_run.py`) does not see it; no tmux-style session name, tab or Remote
 Control row, and `live-sessions.sh` may show it under another name; per-session memory scope; the session cap
 and `session_gc` count launcher locks only; `escalation_watch._ph_locks` sees launcher locks only;

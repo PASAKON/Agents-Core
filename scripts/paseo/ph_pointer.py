@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The pointer a Project Head under Paseo starts with: its role, brief and state file.
+"""The pointer an org session under Paseo starts with: its role, brief and state file.
 
 Claude gets it from the SessionStart hook (session-start.sh runs this file). AGY has no such hook,
 so acp-default-mode.py adds text(agy=True) to the system prompt of each AGY session.
@@ -17,6 +17,12 @@ UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 def text(env=os.environ, agy=False) -> str:
     sid, lane = env.get("CXO_SESSION_ID", ""), env.get("ORG_PH_LANE", "")
+    if env.get("ORG_PASEO_CLEVEL"):
+        role = env.get("CXO_ROLE", "")
+        return (f"You are {role.upper()} #{sid}, the one {role.upper()} session of this org. Before anything "
+                f"else, read roles/{role}.md in full; it is your role and binds you. Your state file is "
+                f"state/handoff/{role}-{sid}.md: if it exists, read it and check it against the task ledger "
+                "before you act, and keep it current, because a restart or a switch of AI may cut the chat.")
     out = (f"You are a Project Head #{sid} of lane {lane} for project {env.get('ORG_PH_PROJECT', '')}; "
            f"you report to {lane}-{env.get('ORG_PH_OWNER', '')}. Before anything else, "
            f"read roles/project_head.md in full; it is your role and binds you. Your brief is "
@@ -35,9 +41,11 @@ def record_uuid(event: dict, env=os.environ, locks: Path = ROOT / "state" / "loc
     close step can copy it to the hub (tools/session_status.py). Paseo picks the id, and a switch
     back to Claude starts a new conversation: the latest one wins."""
     sid, uuid = env.get("CXO_SESSION_ID", ""), str(event.get("session_id") or "").lower()
-    if env.get("ORG_PASEO_PH") != sid or not SID.fullmatch(sid) or not UUID.fullmatch(uuid):
+    clevel = env.get("ORG_PASEO_CLEVEL")
+    role = env.get("CXO_ROLE", "") if clevel else "project_head"
+    if (clevel or env.get("ORG_PASEO_PH")) != sid or not re.fullmatch("[a-z_]+", role) or not SID.fullmatch(sid) or not UUID.fullmatch(uuid):
         return
-    path = locks / f"project_head-{sid}.uuid"
+    path = locks / f"{role}-{sid}.uuid"
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(uuid + "\n", encoding="ascii")
     os.replace(tmp, path)

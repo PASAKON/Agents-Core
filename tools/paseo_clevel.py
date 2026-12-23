@@ -1,0 +1,173 @@
+"""Start a C-level inside this host's Paseo daemon (scripts/paseo/ORG-ADAPTER.md).
+
+    bash scripts/hub/org-python.sh -m tools.paseo_clevel start --role cmo
+
+Off by default. The switch is the file <paseo home>/org-clevel-on, apart from the Project Head
+one. It lists the roles that may run there, one per line, so CMO can be tried alone.
+
+One session per C-level: a start is refused while any session of that role is live on this host,
+in tmux or in Paseo. The check and the claim happen under the lock scripts/cxo-claude.sh takes,
+and scripts/paseo/org-claude.sh runs `check` again each time Paseo starts or reopens the chat:
+a chat left over from before a way back to tmux must not come alive as a second C-level.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import re
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from lib.config import live_c_level_roles  # noqa: E402
+from tools import clevel_gate, paseo_ph  # noqa: E402
+
+LOCKS_DIR = ROOT / "state" / "locks"
+# Not coo: SomPong runs as its own unix user with its own environment and channel server.
+ROLES = tuple(r for r in live_c_level_roles() if r != "coo")
+SID_RE = re.compile(r"[0-9a-f]{8}")
+
+
+class Refused(Exception):
+    """No session was started."""
+
+
+def switched_on(role: str) -> bool:
+    try:
+        text = (paseo_ph.home() / "org-clevel-on").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return role in text.lower().split()
+
+
+def tmux_rooms(role: str) -> list[str]:
+    """tmux sessions named <role>-…: a room counts even when its lock file is gone. A tmux that
+    cannot be asked raises: unknown is not free."""
+    try:
+        r = subprocess.run(["tmux", "list-sessions", "-F", "#S"], capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        return []
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refused(f"cannot ask tmux for a live {role.upper()}: {type(e).__name__}") from e
+    if r.returncode != 0:
+        if "no server running" in r.stderr or "error connecting" in r.stderr:
+            return []
+        raise Refused(f"cannot ask tmux for a live {role.upper()} (exit {r.returncode})")
+    return [name for name in r.stdout.split() if name.startswith(f"{role}-")]
+
+
+def refusal(role: str, sid: str | None = None, locks_dir: Path | None = None) -> str | None:
+    """None when `role` may run in Paseo here, as session `sid` when that one is starting."""
+    if role not in ROLES:
+        return f"{role or 'no role'} does not run in Paseo (only {', '.join(ROLES)})"
+    if not switched_on(role):
+        return f"{role.upper()} under Paseo is switched off ({paseo_ph.home() / 'org-clevel-on'} does not list it)"
+    # Both asked here too: the gate skips them on a host without ORG_SINGLE_CLEVEL.
+    host = clevel_gate._self_host()
+    if host != clevel_gate.HOME_HOST and not clevel_gate.emergency():
+        return f"{role.upper()} runs on Contabo only; this host is {host or 'unresolved'}"
+    locks = Path(locks_dir or LOCKS_DIR)
+    live = clevel_gate.live_sessions(role, locks, exclude=sid)
+    if live:
+        return f"{role.upper()} is already live on this host as #{live[0][0]}; one session per C-level"
+    if sid and clevel_gate.live_launcher(role, sid, locks):
+        return f"{role.upper()} #{sid} is live in tmux; one session per C-level"
+    try:
+        rooms = tmux_rooms(role)
+    except Refused as e:
+        return str(e)
+    if rooms:
+        return f"tmux session {rooms[0]} exists; one session per C-level"
+    return clevel_gate.refusal(role, sid, locks_dir=locks)
+
+
+@contextlib.contextmanager
+def start_lock(role: str, locks: Path, wait_s: float = 20):
+    """The flock of scripts/cxo-claude.sh, so a tmux start and a Paseo start cannot both pass."""
+    import fcntl
+    with open(locks / f".single-{role}.flock", "w", encoding="ascii") as fh:
+        end = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if time.monotonic() >= end:
+                    raise Refused(f"another {role.upper()} launcher holds the start lock") from e
+                time.sleep(0.2)
+        yield
+
+
+def engine(role: str) -> tuple[str | None, str | None]:
+    from lib.config import role as get_role
+    r = get_role(role)
+    return r.get("model"), r.get("effort") or "medium"
+
+
+def first_prompt(role: str, sid: str) -> str:
+    return (f"You are {role.upper()} #{sid}, started inside Paseo. Read roles/{role}.md in full, "
+            "run /session-open, then wait for the CEO.")
+
+
+def start(role: str, locks_dir: Path | None = None) -> dict:
+    locks = Path(locks_dir or LOCKS_DIR)
+    locks.mkdir(parents=True, exist_ok=True)
+    why = paseo_ph.config_problem()
+    if why:
+        raise Refused(why)
+    # Before the claim: a claim Paseo cannot answer for counts as alive and holds the role.
+    r = paseo_ph._run("agent", "ls", "--json")
+    if r is None or r.returncode != 0:
+        raise Refused(f"the Paseo daemon at {paseo_ph.home()} does not answer")
+    model, effort = engine(role) if role in ROLES else (None, None)
+    with start_lock(role, locks):
+        why = refusal(role, None, locks)
+        if why:
+            raise Refused(why)
+        sid = uuid.uuid4().hex[:8]
+        env = {"ORG_PASEO_CLEVEL": sid, "CXO_ROLE": role, "CXO_SESSION": "1", "CXO_SESSION_ID": sid}
+        try:
+            aid = paseo_ph.launch(sid, env=env, model=model, effort=paseo_ph.thinking(model, effort),
+                                  title=f"{role.upper()} #{sid}", prompt=first_prompt(role, sid),
+                                  locks_dir=locks, role=role)
+        except paseo_ph.LaunchUnknown as e:
+            raise Refused(f"start not confirmed: {e}. The claim of {role}-{sid} is kept until Paseo "
+                          "answers that no such agent exists") from e
+        except Exception as e:
+            paseo_ph.claim_path(sid, locks, role).unlink(missing_ok=True)
+            raise Refused(f"start failed: {e}") from e
+    return {"role": role, "session_id": sid, "paseo_agent": aid}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m tools.paseo_clevel")
+    ap.add_argument("verb", choices=("start", "check"))
+    ap.add_argument("--role", required=True)
+    ap.add_argument("--session", help="check: the session that is starting")
+    args = ap.parse_args(argv)
+    role = args.role.strip().lower()
+    if args.verb == "check":
+        sid = args.session or ""
+        why = "no session id" if not SID_RE.fullmatch(sid) else refusal(role, sid)
+        if not why and paseo_ph.read_claim(sid, LOCKS_DIR, role) is None:
+            why = f"no claim for {role}-{sid}; start a C-level with tools.paseo_clevel"
+        if why:
+            print(why, file=sys.stderr)
+        return 1 if why else 0
+    try:
+        got = start(role)
+    except Refused as e:
+        print(f"paseo_clevel: {e}", file=sys.stderr)
+        return 1
+    print(f"{got['role']}-{got['session_id']} started in Paseo (agent {got['paseo_agent']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

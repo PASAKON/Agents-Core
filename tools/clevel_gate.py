@@ -140,10 +140,17 @@ def live_lock(role: str, session_id: str, locks_dir: Path | None = None) -> int 
     The one liveness test for C-level and Project Head locks (send_to_cxo and
     spawn_ph use it too): the lock file alone outlives a killed session."""
     lock = Path(locks_dir or LOCKS_DIR) / f"{role}-{session_id}.lock"
-    if role == "project_head" and lock.with_suffix(".paseo").exists():
+    if lock.with_suffix(".paseo").exists():
         from tools import paseo_ph  # a Paseo session has no launcher pid: ask its daemon
-        if paseo_ph.alive(session_id, lock.parent):
+        who = {} if role == "project_head" else {"role": role}
+        if paseo_ph.alive(session_id, lock.parent, **who):
             return paseo_ph.NO_PID
+    return live_launcher(role, session_id, lock.parent)
+
+
+def live_launcher(role: str, session_id: str, locks_dir: Path | None = None) -> int | None:
+    """live_lock for a tmux session only: its launcher pid, whatever Paseo says."""
+    lock = Path(locks_dir or LOCKS_DIR) / f"{role}-{session_id}.lock"
     try:
         pid = int(lock.read_text(encoding="ascii", errors="replace").strip())
     except (OSError, ValueError):
@@ -157,9 +164,7 @@ def live_sessions(role: str, locks_dir: Path | None = None,
     found = []
     prefix = f"{role}-"
     locks_dir = Path(locks_dir or LOCKS_DIR)
-    locks = list(locks_dir.glob(f"{role}-*.lock"))
-    if role == "project_head":
-        locks += locks_dir.glob(f"{role}-*.paseo")
+    locks = [*locks_dir.glob(f"{role}-*.lock"), *locks_dir.glob(f"{role}-*.paseo")]
     for sid in sorted({lock.stem[len(prefix):] for lock in locks}):
         if not sid or sid == exclude:
             continue
@@ -188,8 +193,8 @@ def refusal(role: str, session_id: str | None = None, host: str | None = None,
     live = live_sessions(role, locks_dir, exclude=session_id)
     if live:
         sid, pid = live[0]
-        return (f"{role.upper()} is already live on this host as #{sid} (launcher pid "
-                f"{pid}); one session per C-level (plan §3.1). Write to it instead: "
+        where = f"launcher pid {pid}" if pid > 1 else "in Paseo"
+        return (f"{role.upper()} is already live on this host as #{sid} ({where}); one session per C-level (plan §3.1). Write to it instead: "
                 f"bash scripts/live-sessions.sh, then SendMessage.")
     return None
 
@@ -202,7 +207,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--host", default=None)
     ap.add_argument("--locks-dir", default=str(LOCKS_DIR))
     args = ap.parse_args(argv)
-    why = refusal(args.role, args.session, args.host, Path(args.locks_dir))
+    locks = Path(args.locks_dir)
+    why = refusal(args.role, args.session, args.host, locks)
+    # The tmux launchers ask here. They may resume an id, but not while the same id still
+    # runs in Paseo (tools/paseo_clevel.py): that would be two of one C-level.
+    claimed = args.session and (locks / f"{args.role}-{args.session}.paseo").exists()
+    if not why and claimed and args.role != "project_head":
+        from tools import paseo_ph
+        if paseo_ph.alive(args.session, locks, role=args.role):
+            why = f"{args.role.upper()} #{args.session} is live in Paseo; archive that chat first"
     if why:
         print(why, file=sys.stderr)
         return 1
