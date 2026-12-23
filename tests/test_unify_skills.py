@@ -4,8 +4,10 @@ Every run uses tmp_path for HOME, the kit folder, the origin repo and the checko
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -62,6 +64,15 @@ class World:
                "MOONIE_KIT_CHECKOUT": str(self.checkout)}
         return subprocess.run(["bash", str(SCRIPT), *args], env=env, capture_output=True, text=True)
 
+    def listed(self) -> list:
+        """The path=sha256 lines that plan prints."""
+        return re.findall(r"^    (\S+=[0-9a-f]{64})$", self.run("plan").stdout, re.M)
+
+    def apply_accepting(self) -> subprocess.CompletedProcess:
+        """apply, with every file plan lists accepted by itself. A test shortcut, not a tool option."""
+        return self.run("apply", *[arg for item in self.listed()
+                                   for arg in ("--accept", item, "--reason", "test")])
+
     def snapshot(self) -> dict:
         out = {}
         for p in sorted(self.home.rglob("*")):
@@ -90,7 +101,7 @@ def test_check_and_plan_change_nothing_and_check_reports_drift(world: World) -> 
 
 
 def test_apply_points_every_app_at_the_clone_and_is_safe_twice(world: World) -> None:
-    first = world.run("apply", "--accept-loss")
+    first = world.apply_accepting()
     assert first.returncode == 0, first.stdout + first.stderr
     clone = world.kit / "Agents-Core"
     for name in ("ORG_A", "ORG_B"):
@@ -124,8 +135,8 @@ def test_apply_points_every_app_at_the_clone_and_is_safe_twice(world: World) -> 
 
 def test_undo_restores_the_saved_originals(world: World) -> None:
     before = world.snapshot()
-    assert world.run("apply", "--accept-loss").returncode == 0
-    assert world.run("apply", "--accept-loss").returncode == 0
+    assert world.apply_accepting().returncode == 0
+    assert world.apply_accepting().returncode == 0
     undo = world.run("undo")
     assert undo.returncode == 0, undo.stdout + undo.stderr
     assert world.snapshot() == before
@@ -133,12 +144,12 @@ def test_undo_restores_the_saved_originals(world: World) -> None:
 
 def test_apply_follows_main_and_drops_a_removed_skill(world: World) -> None:
     os.symlink(world.checkout / ".claude/skills/ORG_B", world.home / ".claude/skills/ORG_B")
-    assert world.run("apply", "--accept-loss").returncode == 0
+    assert world.apply_accepting().returncode == 0
     _skill(world.origin / ".claude/skills", "ORG_C", "added")
     shutil.rmtree(world.origin / ".claude/skills/ORG_B")
     _git(world.origin, "add", "-A")
     _git(world.origin, "commit", "-qm", "two")
-    r = world.run("apply", "--accept-loss")
+    r = world.apply_accepting()
     assert r.returncode == 0, r.stdout + r.stderr
     assert (world.home / ".agents/skills/ORG_C/SKILL.md").is_file()
     assert not os.path.lexists(world.home / ".claude/skills/ORG_C")
@@ -149,9 +160,9 @@ def test_apply_follows_main_and_drops_a_removed_skill(world: World) -> None:
 
 
 def test_apply_refuses_a_hand_edited_clone_and_undo_keeps_later_changes(world: World) -> None:
-    assert world.run("apply", "--accept-loss").returncode == 0
+    assert world.apply_accepting().returncode == 0
     (world.home / ".claude/skills/ORG_A/SKILL.md").write_text("edited through the link\n")
-    refused = world.run("apply", "--accept-loss")
+    refused = world.apply_accepting()
     assert refused.returncode == 2 and "edited by hand" in refused.stderr
     world.agy.write_text('{"entries": []}')
     undo = world.run("undo")
@@ -163,7 +174,7 @@ def test_claude_repoints_org_links_by_target_and_adds_none(world: World) -> None
     links = world.home / ".claude/skills"
     os.symlink("/nowhere/Projects/Agents/.claude/skills/ORG_B", links / "alias")  # old path, dangling
     os.symlink("/nowhere/External/takeover", links / "takeover")  # not the org repo
-    assert world.run("apply", "--accept-loss").returncode == 0
+    assert world.apply_accepting().returncode == 0
     assert os.readlink(links / "alias") == str(world.kit / "Agents-Core/.claude/skills/ORG_B")
     assert os.readlink(links / "takeover") == "/nowhere/External/takeover"
     assert sorted(p.name for p in links.iterdir()) == ["LOCAL_ONLY", "ORG_A", "alias", "takeover"]
@@ -184,7 +195,7 @@ def test_codex_gets_no_new_redirect_stub_but_keeps_a_linked_one(world: World) ->
     os.symlink(world.checkout / ".claude/skills/OLD_LINKED", world.home / ".agents/skills/OLD_LINKED")
     plan = world.run("plan")
     assert "codex: 1 redirect stub(s) not linked" in plan.stdout, plan.stdout + plan.stderr
-    assert world.run("apply", "--accept-loss").returncode == 0
+    assert world.apply_accepting().returncode == 0
     assert not os.path.lexists(world.home / ".agents/skills/OLD_NAME")
     assert os.readlink(world.home / ".agents/skills/OLD_LINKED") == str(
         world.kit / "Agents-Core/.claude/skills/OLD_LINKED")
@@ -200,7 +211,6 @@ def test_apply_refuses_while_the_checkout_holds_content_that_is_not_on_main(worl
     assert world.snapshot() == before and not world.kit.exists()
     plan = world.run("plan")
     assert "ORG_A: 1 file(s)" in plan.stdout and "apply will refuse" in plan.stdout
-    assert world.run("check", "--accept-loss").returncode == 2  # only apply takes it
 
 
 def test_gate_counts_local_commits_and_ignores_ignored_files(world: World) -> None:
@@ -247,7 +257,7 @@ def test_gate_fetches_the_source_first(world: World) -> None:
 
 
 def test_gate_is_off_once_nothing_is_moved_off_the_checkout(world: World) -> None:
-    assert world.run("apply", "--accept-loss").returncode == 0
+    assert world.apply_accepting().returncode == 0
     # the checkout is still edited and LOCAL_ONLY still links into it
     again = world.run("apply")
     assert again.returncode == 0, again.stdout + again.stderr
@@ -260,3 +270,89 @@ def test_gate_is_off_once_nothing_is_moved_off_the_checkout(world: World) -> Non
     assert world.run("apply").returncode == 0
     world.agy.write_text(json.dumps({"entries": [{"path": str(world.checkout / ".claude/skills")}]}))
     assert world.run("apply").returncode == 2  # AGY names it again
+
+
+LOCAL = ".claude/skills/LOCAL_ONLY/SKILL.md"
+STALE = ".claude/skills/ORG_A/SKILL.md"
+
+
+def _accept(world: World, path: str, reason: str = "old copy") -> list:
+    sha = hashlib.sha256((world.checkout / path).read_bytes()).hexdigest()
+    return ["--accept", f"{path}={sha}", "--reason", reason]
+
+
+def _checkout_files(world: World) -> dict:
+    return {p.relative_to(world.checkout).as_posix(): p.read_bytes()
+            for p in world.checkout.rglob("*") if p.is_file() and ".git" not in p.parts}
+
+
+def _assert_refused(world: World, args: list, why: str) -> None:
+    before = world.snapshot()
+    result = world.run("apply", *args)
+    assert result.returncode == 2 and why in result.stderr, (args, result.stdout + result.stderr)
+    assert world.snapshot() == before and not world.kit.exists()
+
+
+def test_plan_lists_each_file_with_its_sha256(world: World) -> None:
+    listed = world.listed()
+    assert sorted(listed) == sorted(_accept(world, path)[1] for path in (LOCAL, STALE))
+    refused = world.run("apply")
+    assert all(item in refused.stderr for item in listed)
+
+
+def test_apply_goes_on_when_every_file_is_accepted_and_records_why(world: World) -> None:
+    files, before = _checkout_files(world), world.snapshot()
+    args = _accept(world, LOCAL, "kept in the checkout") + _accept(world, STALE, "stale = older text")
+    result = world.run("apply", *args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _checkout_files(world) == files, "accepting moves and deletes nothing in the checkout"
+    accepted = json.loads((world.kit / "state.json").read_text())["accepted"]
+    assert sorted(accepted) == [LOCAL, STALE]
+    assert accepted[STALE]["sha256"] == args[5].rpartition("=")[2]
+    assert accepted[STALE]["reason"] == "stale = older text" and accepted[STALE]["time"].startswith("20")
+    assert "files accepted with --accept: 2" in world.run("check").stdout
+    assert world.run("undo").returncode == 0
+    assert world.snapshot() == before and _checkout_files(world) == files
+
+
+def test_check_counts_nothing_before_any_accept(world: World) -> None:
+    assert "files accepted with --accept: 0\n" in world.run("check").stdout
+
+
+def test_one_of_two_accepted_is_refused(world: World) -> None:
+    before = world.snapshot()
+    result = world.run("apply", *_accept(world, LOCAL))
+    assert result.returncode == 2 and f"{STALE}=" in result.stderr and f"{LOCAL}=" not in result.stderr
+    assert world.snapshot() == before and not world.kit.exists()
+
+
+def test_a_file_changed_after_review_is_refused(world: World) -> None:
+    args = _accept(world, LOCAL) + _accept(world, STALE)
+    (world.checkout / STALE).write_text("edited after the review\n")
+    _assert_refused(world, args, "changed since it was reviewed")
+
+
+@pytest.mark.parametrize("path", [".claude/skills/ORG_B/SKILL.md", ".claude/skills/nothing.md",
+                                  ".claude/skills/*", ".claude/skills/LOCAL_ONLY"])
+def test_an_unknown_path_or_pattern_is_refused(world: World, path: str) -> None:
+    args = _accept(world, LOCAL) + _accept(world, STALE)
+    _assert_refused(world, args + ["--accept", f"{path}={'0' * 64}", "--reason", "x"],
+                    "not a file that apply refuses on")
+
+
+def test_accept_needs_a_hash_and_its_own_reason(world: World) -> None:
+    good = _accept(world, LOCAL)
+    for args, why in (
+        (good[:2], "needs --reason"),
+        (good[:3], "needs --reason"),
+        (good[:3] + ["  "], "needs --reason"),
+        (good[:2] + _accept(world, STALE), "needs --reason"),
+        (["--accept", LOCAL, "--reason", "x"], "needs <path>=<sha256>"),
+        (["--accept", f"{LOCAL}=abc", "--reason", "x"], "needs <path>=<sha256>"),
+        (["--reason", "x", *good[:2]], "--reason goes directly after"),
+        (good + good, "given twice"),
+        (["--accept-loss"], "usage:"),
+    ):
+        _assert_refused(world, args, why)
+    for command in ("check", "plan", "undo"):
+        assert world.run(command, *good).returncode == 2
