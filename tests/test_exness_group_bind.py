@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from tools import exness_group_bind as gb
 
 CFG = {"default": "100", "channels": {"black_liquidity": "200", "mypasakon": "300"}}
@@ -107,3 +109,27 @@ def test_a_failed_read_moves_nothing_and_a_problem_is_told_once(tmp_path: Path) 
     assert gb.note(ledger, res) == ["sign-in http 401"]
     assert ledger.stat().st_mode & 0o077 == 0 and len(ledger.read_text().splitlines()) == 3
     assert json.loads(ledger.read_text().splitlines()[1])["said"] == []
+
+
+def test_the_daily_check_moves_nothing_and_tells_the_coo_once(tmp_path: Path, monkeypatch) -> None:
+    from tools import lunar_watch
+
+    told: list[str] = []
+    ex = FakeExness({"100": [port("11111", "a")]}, types={"200": "MANUAL"})
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps(CFG))
+    monkeypatch.setattr(gb, "CONFIG", cfg)
+    monkeypatch.setattr(gb, "CHECK_LEDGER", tmp_path / "check.jsonl")
+    monkeypatch.setattr(gb, "crm_claims", lambda: {"11111": {"black_liquidity"}})
+    monkeypatch.setattr(lunar_watch, "tell_coo", told.append)
+    real = gb.run
+    monkeypatch.setattr(gb, "run", lambda *a, **k: real(*a, **{**k, "exness": ex}))
+    assert gb.main(["--check"]) == 0
+    assert ex.added == [] and len(told) == 1
+    assert "1 port(s) of a known channel" in told[0] and "OTP" in told[0] and "11111" not in told[0]
+    assert gb.main(["--check"]) == 0 and len(told) == 1
+
+
+def test_go_and_check_do_not_go_together() -> None:
+    with pytest.raises(SystemExit):
+        gb.main(["--go", "--check"])
