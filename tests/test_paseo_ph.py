@@ -711,3 +711,20 @@ def test_agy_version_is_kept_so_a_busy_host_does_not_lose_agy(tmp_path):
     program("1.7.10")
     assert ask().communicate(timeout=20)[0] == "1.7.10\n"
     assert ask(tmp_path / "missing").communicate(timeout=20)[0] == "1.7.10\n"
+
+
+def test_a_local_worker_launcher_keeps_what_the_tmux_guard_needs(tmp_path, monkeypatch):
+    """#1076: tools/delegate.py ran the launcher with PATH but without ORG_REAL_TMUX, so the guard
+    stopped at its first line and no worker could start on the host of a Paseo chat."""
+    from tools import delegate
+    real = tmp_path / "tmux"
+    real.write_text('#!/bin/sh\necho "real $*"\n')
+    real.chmod(0o755)
+    monkeypatch.setenv("ORG_REAL_TMUX", str(real))
+    monkeypatch.setenv("PATH", f"{ROOT}/scripts/paseo/bin:{os.environ['PATH']}")
+    monkeypatch.setenv("ORG_DB_URL", "x")
+    env = delegate._local_launcher_env()
+    assert "ORG_DB_URL" not in env
+    r = subprocess.run(["bash", "-c", "tmux new-session -d -s w"], env=env,
+                       capture_output=True, text=True, timeout=5)
+    assert (r.returncode, r.stdout.strip()) == (0, "real new-session -d -s w"), r.stderr

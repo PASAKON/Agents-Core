@@ -1311,9 +1311,11 @@ def _render_remote_runner_args(role_name: str, host_name: str, runner: str) -> s
 # a fresh sshd environment; run locally it would inherit the hub's own
 # (ORG_DB_URL, session ids, tokens), and when it starts the first tmux server
 # the codex/agy worker would inherit that too. Keep only what bash, git and
-# tmux need to find binaries, HOME and a locale.
+# tmux need to find binaries, HOME and a locale. ORG_REAL_TMUX goes with PATH:
+# in a Paseo chat the first tmux in PATH is the guard (scripts/paseo/bin/tmux),
+# and it stops at its first line without that name (#1076).
 _LOCAL_LAUNCHER_ENV_KEYS = ("PATH", "HOME", "USER", "LOGNAME", "LANG",
-                            "LC_ALL", "SHELL", "TERM", "TMPDIR")
+                            "LC_ALL", "SHELL", "TERM", "TMPDIR", "ORG_REAL_TMUX")
 
 
 def _local_launcher_env() -> dict[str, str]:
