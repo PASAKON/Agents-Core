@@ -722,3 +722,33 @@ def test_goal_watchdog_without_live_send_changes_nothing_and_the_live_run_still_
     run_goal_watchdog(store, now_iso=now, live_send=True, broker_signal_fn=signal, deliver_fn=deliver)
     assert "@waits_for_mail" in sent
     assert store.list_due_goal_cases(now_iso=now, limit=10) != before
+
+
+def test_goal_watchdog_tells_one_person_with_two_cases_once_and_keeps_to_one_platform() -> None:
+    base = {"customer_id": "same-person", "channel_slug": "black_liquidity", "broker": "exness",
+            "mt5_account_id": "55443322", "stage": "verified_active", "waiting_for": "first_trade",
+            "next_action_type": "silent_api_trade_check", "verified_at": "2026-12-10T00:00:00Z", "followup_count": 0}
+    cases = [{**base, "case_id": "a", "platform": "line_oa", "platform_user_id": "U1"},
+             {**base, "case_id": "b", "platform": "line_oa", "platform_user_id": "U2"},
+             {**base, "case_id": "c", "platform": "tiktok_dm", "platform_user_id": "@x", "customer_id": "other"}]
+    turns: list[dict[str, Any]] = []
+
+    class Store:
+        def list_due_goal_cases(self, **_kw: Any) -> list[dict[str, Any]]:
+            return cases
+
+        def upsert_turn(self, turn: Any) -> dict[str, Any]:
+            turns.append(dict(turn))
+            return {}
+
+    sent: list[str] = []
+
+    def deliver(**kw: Any) -> dict[str, Any]:
+        sent.append(kw["platform_user_id"])
+        return {"ok": True}
+
+    res = run_goal_watchdog(Store(), now_iso="2026-12-20T12:30:00Z", platform="line_oa", live_send=True,
+                            broker_signal_fn=lambda **_kw: {"ok": True, "has_traded": False}, deliver_fn=deliver)
+    assert sent == ["U1"] and res["proactive_messages_sent"] == 1 and res["due_inspected"] == 2
+    # The second case is closed for this nudge too, so it does not go out tomorrow.
+    assert [(t["platform_user_id"], t["followup_count"]) for t in turns] == [("U1", 1), ("U2", 1)]

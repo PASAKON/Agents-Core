@@ -590,6 +590,7 @@ def run_goal_watchdog(
     *,
     now_iso: str | None = None,
     limit: int = 25,
+    platform: str = "",
     live_send: bool = False,
     hold_mooniex_rebate_cases: bool = True,
     broker_signal_fn: Callable[..., dict[str, Any]] = default_broker_trade_rebate_signal,
@@ -614,6 +615,8 @@ def run_goal_watchdog(
         crm_store.list_due_goal_cases(now_iso=ref_iso, limit=limit),
         key=lambda r: (_action_priority.get(str(r.get("next_action_type") or ""), 9), str(r.get("next_action_at") or "")),
     )
+    if platform:
+        due_cases = [r for r in due_cases if str(r.get("platform") or "") == platform]
     messaged_customers: set[str] = set()
 
     stats: dict[str, Any] = {
@@ -712,9 +715,12 @@ def run_goal_watchdog(
                     f"พอร์ต MT5 {mt5_id} ผูกสิทธิ์เรียบร้อยแล้วนะครับ "
                     "ถ้าเริ่มเทรดเมื่อไหร่ระบบจะสะสมเงินคืนให้เลย มีอะไรให้แอดมินช่วยดูเพิ่มเติมแจ้งได้ตลอดครับ"
                 )
-                deliv = _deliver_with_cross_platform_fallback(
-                    crm_store, case, text=nudge_txt, live_send=live_send, deliver_fn=deliver_fn
-                )
+                if str(case.get("customer_id") or "-") in messaged_customers:
+                    deliv = {"ok": False, "code": "same_person_already_messaged"}  # one person with two cases
+                else:
+                    deliv = _deliver_with_cross_platform_fallback(
+                        crm_store, case, text=nudge_txt, live_send=live_send, deliver_fn=deliver_fn
+                    )
                 if deliv.get("ok"):
                     messaged_customers.add(str(case.get("customer_id") or ""))
                     stats["proactive_messages_sent"] += 1
@@ -1073,6 +1079,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="LuNar Proactive Care & Goal Engine Watchdog")
     p.add_argument("--sqlite-db", default="", help="optional SQLite CRM path when ORG_DB_URL is unset")
     p.add_argument("--limit", type=int, default=25)
+    p.add_argument("--platform", choices=("", "line_oa", "tiktok_dm"), default="", help="only the cases of one platform")
     p.add_argument("--live-send", action="store_true")
     p.add_argument("--coo-box", default=os.environ.get("LUNAR_COO_BOX", DEFAULT_COO_AGY_BOX))
     args = p.parse_args(argv)
@@ -1087,6 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
     res = run_goal_watchdog(
         store,
         limit=args.limit,
+        platform=args.platform,
         live_send=bool(args.live_send),
         hold_mooniex_rebate_cases=hold_rebate,
         notify_coo_fn=lambda body: _default_notify_coo(body, coo_box=args.coo_box),
