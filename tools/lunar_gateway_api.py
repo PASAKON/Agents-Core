@@ -1391,6 +1391,8 @@ class LunarGatewayService:
                 wd_res = wf_fn(
                     self.crm_store,
                     limit=limit,
+                    # The LINE and TikTok sweeps already send the follow-ups; a run that sends them too must ask for it.
+                    checks_only=bool(payload.get("checks_only", True)),
                     live_send=live_send,
                     hold_mooniex_rebate_cases=hold_rebate,
                     notify_coo_fn=self.notify_coo_fn,
