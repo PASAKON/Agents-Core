@@ -728,3 +728,47 @@ def test_a_local_worker_launcher_keeps_what_the_tmux_guard_needs(tmp_path, monke
     r = subprocess.run(["bash", "-c", "tmux new-session -d -s w"], env=env,
                        capture_output=True, text=True, timeout=5)
     assert (r.returncode, r.stdout.strip()) == (0, "real new-session -d -s w"), r.stderr
+
+
+def test_initialize_is_answered_at_once_from_the_kept_answer(tmp_path):
+    """Paseo gives `initialize` 10 s; a slow agy got the COO's switch refused (24 Dec). The second start answers
+    from the kept answer before the server does, and the server's own answer does not reach Paseo twice."""
+    slow = tmp_path / "slow.py"
+    slow.write_text(
+        "import json, os, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'initialize':\n"
+        "        time.sleep(float(os.environ['SLOW_DELAY']))\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'protocolVersion': 1, 'n': os.environ['SLOW_N']}}),"
+        " flush=True)\n"
+        "    else:\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'echo': m['method']}}), flush=True)\n")
+    env = {"PATH": os.environ["PATH"], "CXO_SESSION_ID": SID, "ORG_PH_LANE": "cto", "ORG_PH_PROJECT": "Console",
+           "ORG_PH_OWNER": "beef0001", "ORG_ACP_INIT_CACHE": str(tmp_path / "cache")}
+    init = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}) + "\n"
+    nxt = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {}}) + "\n"
+
+    def start(delay, n):
+        p = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "paseo" / "acp-default-mode.py"),
+                              sys.executable, str(slow)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                             env={**env, "SLOW_DELAY": str(delay), "SLOW_N": n})
+        t = time.monotonic()
+        p.stdin.write(init)
+        p.stdin.flush()
+        first = json.loads(p.stdout.readline())
+        took = time.monotonic() - t
+        p.stdin.write(nxt)
+        p.stdin.close()
+        rest = [json.loads(x) for x in p.stdout.read().splitlines()]
+        assert p.wait(30) == 0
+        return first, took, rest
+
+    first, _, rest = start(0, "a")                     # nothing kept yet: the server answers
+    assert first["result"] == {"protocolVersion": 1, "n": "a"} and [m["id"] for m in rest] == [1]
+    assert [p.stat().st_mode & 0o777 for p in (tmp_path / "cache").iterdir()] == [0o600]
+    first, took, rest = start(3, "b")                  # slow server: the kept answer goes at once
+    assert first == {"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": 1, "n": "a"}} and took < 2
+    assert [m["id"] for m in rest] == [1]              # its own answer to id 0 is not passed on
+    first, _, _ = start(0, "c")                        # and it replaced the kept one
+    assert first["result"]["n"] == "b"
