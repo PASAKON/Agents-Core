@@ -172,3 +172,19 @@ def test_both_launchers_gate_before_commit_with_captured_metadata():
     assert "throw 'guard commit gate failed'" in ps
     assert ps.index("agy-browse\\tools\\guard_commit.py") < ps.index('commit -q -m')
     assert 'Use this pinned absolute path for every browser call' in shell
+
+
+def test_guard_runs_when_powershell_drops_the_empty_metadata_argument(tmp_path):
+    """#1078: `... guard_commit.py <repo> <report> ''` reaches Python with two arguments on PS 5.1."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "work.py").write_text("done = True\n")
+    guarded = tmp_path / "windows/new.ps1"
+    guarded.parent.mkdir()
+    guarded.write_text("not authorized")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+    r = subprocess.run([sys.executable, str(ROOT / "tools/guard_commit.py"), str(tmp_path),
+                        str(tmp_path / "REPORT.md")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    staged = subprocess.run(["git", "-C", str(tmp_path), "diff", "--cached", "--name-only"],
+                            capture_output=True, text=True, check=True).stdout.split()
+    assert "work.py" in staged and "windows/new.ps1" not in staged
