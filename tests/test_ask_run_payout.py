@@ -144,6 +144,26 @@ def test_payout_uploads_high_res_qr_png_losslessly_without_jpeg_transcode(tmp_pa
     assert submitted[0]["media"] == [{"id": "M-" + "a" * 24}]
 
 
+def test_payout_in_usd_shows_dollars_and_no_baht(monkeypatch):
+    monkeypatch.setenv("CXO_ROLE", "coo")
+    monkeypatch.setenv("CXO_SESSION_ID", "164a50c1")
+    monkeypatch.setenv("ORG_HOST", "contabo")
+    base = ["payout", "--dry-run", "--payee", "Synth", "--account-no", "990011223",
+            "--bank", "Exness internal transfer", "--account-name", "synth@example.com"]
+
+    rc, out, err = _run_cli([*base, "--amount-usd", "3.94"])
+    assert rc == 0, err
+    body = json.loads(out)
+    assert body["payout"]["amount_usd"] == "3.94" and "amount_thb" not in body["payout"]
+    assert "3.94 USD" in body["question"] and "บาท" not in out
+
+    rc, _out, err = _run_cli([*base, "--amount-usd", "3.9"])
+    assert rc == ask_run.EXIT_REFUSED and "--amount-usd" in err
+    for both_or_none in (["--amount-usd", "3.94", "--amount-thb", "134.00"], []):
+        with pytest.raises(SystemExit):
+            _run_cli([*base, *both_or_none])
+
+
 @pytest.mark.parametrize("bad_amount", ["0.00", "-5.00", "37.6", "37", "abc", ""])
 def test_payout_rejects_invalid_amount_thb(monkeypatch, bad_amount):
     monkeypatch.setenv("CXO_ROLE", "coo")
