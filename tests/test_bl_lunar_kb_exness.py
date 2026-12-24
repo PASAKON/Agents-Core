@@ -111,6 +111,24 @@ def test_dm_missing_money_always_goes_to_a_person(text):
     assert plan_lunar_followup(dm(text) + [{"side": "admin", "text": "ครับ"}], elapsed_hours=30).action == "skip"
 
 
+@pytest.mark.parametrize("text", [
+    "คือ มันไม่กระทบกับลุกทีมผม และค่าคอม ทีผมได้ประจำ\nใช่มัยคัฟ",
+    "ย้ายพาร์ทเนอร์แล้วลูกทีมผมยังอยู่ไหมครับ",
+    "ค่าคอมจากดาวน์ไลน์ผมหายไหม",
+    "will my downline be affected?",
+])
+def test_dm_question_about_the_customers_own_team_goes_to_a_person(text):
+    before = [{"side": "peer", "text": "Ex ย้ายพาร์ทเนอร์ครับ"}, {"side": "admin", "text": "ได้ครับ"}]
+    for msgs in (dm(text), before + dm(text)):
+        for dec in (plan_lunar_turn(msgs), plan_no_model(msgs)):
+            assert (dec.action, dec.stage, dec.reply_text) == ("needs_human", "escalate_coo_unknown_question", "")
+
+
+@pytest.mark.parametrize("text", ["ทีมงานตอบกี่โมงครับ", "เปิดบัญชีลูกค้าใหม่ยังไงครับ", "ย้ายพาร์ทเนอร์แล้วค่าคอมมีผลไหมครับ"])
+def test_dm_ordinary_questions_are_not_about_an_own_team(text):
+    assert plan_lunar_turn(dm(text)).reason != "own_team_income"
+
+
 @pytest.mark.parametrize("text", ["ฝากเงินขั้นต่ำเท่าไหร่ครับ", "ย้ายพาร์ทเนอร์แล้วเงินในพอร์ตจะหายไหมครับ"])
 def test_dm_ordinary_money_questions_are_not_missing_money(text):
     assert plan_lunar_turn(dm(text)).stage != "escalate_money_missing"

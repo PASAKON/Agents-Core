@@ -166,6 +166,11 @@ SEL: dict[str, tuple[str, ...]] = {
         "[class*='DivRequestGroup']",
         "[class*='DivRequestInfo']",
         "[data-e2e*='request' i]",
+        # Since 24 Dec 2026 the classes are hashed (`css-4f7m1m`) and the group has no data-e2e:
+        # only its role and its title are left.
+        "[data-e2e='dm-new-conversation-list'] [role='button']:has(p:text-is('Message requests'))",
+        "[data-e2e='dm-new-conversation-list'] [role='button']:has(p:text-is('คำขอส่งข้อความ'))",
+        "[data-e2e='dm-new-conversation-list'] [role='button']:has(p:text-is('คำขอข้อความ'))",
     ),
     # Live: the row is a div with `data-conv-id` and NO href, so the conversation id — not a handle —
     # is the identity a row carries. The nickname element holds a display name only.
@@ -173,7 +178,8 @@ SEL: dict[str, tuple[str, ...]] = {
     # Live, the row holds THREE elements whose class contains "InfoExtract": the empty
     # `P…InfoExtractTime` placeholder, the preview `…SpanInfoExtract`, and a separate time span. The
     # narrow selector is first so the empty placeholder is never read as the message.
-    "dm_conv_preview": ("[class*='SpanInfoExtract']", "[class*='InfoExtract']", "[class*='preview' i]"),
+    "dm_conv_preview": ("[class*='SpanInfoExtract']", "[class*='InfoExtract']", "[class*='preview' i]",
+                        "p p"),  # hashed classes: the preview is the only <p> inside a <p>
     "dm_conv_unread": (
         "[data-e2e='dm-new-conversation-unread']",
         "[class*='unread' i]",
