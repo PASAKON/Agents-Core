@@ -4,7 +4,7 @@
   "private": true,
   "description": "Pinned Paseo daemon for the org machines",
   "dependencies": {
-    "@getpaseo/cli": "0.22.1"
+    "@getpaseo/cli": "0.22.4"
   },
   "overrides": {
     "cross-spawn": "7.1.2",
