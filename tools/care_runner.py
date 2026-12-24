@@ -59,6 +59,7 @@ from tools.bl_line_oa.engine import (  # noqa: E402
     plan_bl_line_oa_turn,
     validate_bl_line_oa_bubbles,
 )
+from tools.lunar_transcript import fit_transcript  # noqa: E402
 
 WORK_CARE_ROOT = Path("/opt/MoonieXHQ/Work/MoonieXCare")
 STAGED_MEDIA_ROOT = WORK_CARE_ROOT / "round-media"
@@ -1076,7 +1077,7 @@ def _call_lunar_agno_care_turn(
     """Invoke `LuNar Agno` (`POST /v1/chat/turn`) with the complete `[USER]`/`[ADMIN]` thread transcript."""
     if not agno_base_url:
         return None
-    lines = ["[FULL_THREAD_TRANSCRIPT]"]
+    lines: list[str] = []
     latest_in: list[str] = []
     for idx, m in enumerate(chron_messages, 1):
         side = "[ADMIN]" if str(m.get("direction") or "") == "out" else "[USER]"
@@ -1088,9 +1089,7 @@ def _call_lunar_agno_care_turn(
         t = str(m.get("text") or "").strip() or f"[{m.get('kind') or 'media'} attachment]"
         latest_in.append(t)
     latest_in.reverse()
-    lines.append("")
-    lines.append("[LATEST_USER_TURN]")
-    lines.append("\n".join(latest_in) if latest_in else "(greeting)")
+    latest = "[LATEST_USER_TURN]\n" + ("\n".join(latest_in) if latest_in else "(greeting)")
 
     meta: dict[str, Any] = {"stateless_turn": True}
     if extracted_facts:
@@ -1104,7 +1103,7 @@ def _call_lunar_agno_care_turn(
         "channel": profile.account_slug,
         "customer_id": customer_id,
         "display_name": display_name,
-        "message": "\n".join(lines),
+        "message": fit_transcript("[FULL_THREAD_TRANSCRIPT]", lines, latest),
         "deliver_via_winbox": False,
         "dry_run_escalation": True,
         "metadata": meta,
@@ -1146,6 +1145,14 @@ _ONLY_ACK = re.compile(
     r"^\s*(?:(?:ครับผม|ครับ|คับ|คั้บ|ค่ะ|คะ|จ้า|ได้|โอเค|ok|okay|รับทราบ|ขอบคุณ|นะ|มาก|ๆ|[^\w\s\u0E00-\u0E7F])\s*)+$",
     re.IGNORECASE,
 )
+
+
+_PORT_CONFIRMED = re.compile(r"\d{6,12}[^\n]*?(?<!ไม่)ผูก(?:พาร์ทเนอร์|แผน)[^\n]*?(?:เรียบร้อย|สำเร็จ|ถูกต้อง)")
+
+
+def _port_already_confirmed(chron_msgs: Sequence[Mapping[str, Any]]) -> bool:
+    """We told this customer that their port passed, so sign-up and partner-change steps no longer fit."""
+    return any(m.get("direction") == "out" and _PORT_CONFIRMED.search(str(m.get("text") or "")) for m in chron_msgs)
 
 
 def _customer_answered_our_question(chron_msgs: list[dict[str, Any]], bubbles: Any) -> bool:
@@ -1257,6 +1264,14 @@ def invoke_care_llm_turn(
             "_model_used": f"deterministic:bl_lunar:{det_bl.stage}",
         }
 
+    # A canned onboarding reply never goes to a customer whose port already passed: a person answers instead.
+    canned_misfit = bool(
+        det_bl is not None
+        and det_bl.action == "reply"
+        and det_bl.stage.startswith(("stage", "line_handoff_"))
+        and _port_already_confirmed(chron_msgs)
+    )
+
     # Primary: LuNar Agno Multi-Agent Team (`http://127.0.0.1:18791/v1/chat/turn`) for BOTH text and Vision-OCR media turns!
     agno_url = _resolve_lunar_agno_url(env)
     vision_summary = ""
@@ -1300,6 +1315,7 @@ def invoke_care_llm_turn(
                 if (
                     det_bl is not None
                     and det_bl.action == "reply"
+                    and not canned_misfit
                     and not media_files
                     and not gate_error_feedback
                     and _customer_answered_our_question(chron_msgs, det_bl.bubbles)
@@ -1316,6 +1332,15 @@ def invoke_care_llm_turn(
 
     # Fallback deterministic LuNar engine for BLACK LIQUIDITY taught turns when Agno is offline / unit-tested
     if det_bl is not None and not media_files and not gate_error_feedback:
+        if canned_misfit:
+            return {
+                "action": "escalate",
+                "confidence": 1.0,
+                "bubbles": [],
+                "reason": f"port_already_confirmed:{det_bl.stage}",
+                "_provider": "deterministic",
+                "_model_used": f"deterministic:bl_lunar:{det_bl.stage}",
+            }
         if det_bl.action == "reply":
             return {
                 "action": "reply",

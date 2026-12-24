@@ -48,6 +48,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from tools.lunar_transcript import fit_transcript
+
 # ── Sanitizers & Guards (ported from lunar-behavior-checks.js + check-post-text.sh) ──────────
 
 UNSUPPORTED_TIKTOK_MSG_RE = re.compile(
@@ -2351,11 +2353,11 @@ def plan_lunar_turn_or_agno(
             + json.dumps(dict(shared_video_match), ensure_ascii=False)
         )
 
-    full_message_for_agno = (
-        "[FULL_THREAD_TRANSCRIPT]\n"
-        + "\n".join(transcript_lines)
-        + f"\n\n[LATEST_USER_MESSAGE_TO_ANSWER_NOW]\n{latest_user_prompt}"
-    )[:5800]
+    full_message_for_agno = fit_transcript(
+        "[FULL_THREAD_TRANSCRIPT]",
+        transcript_lines,
+        f"[LATEST_USER_MESSAGE_TO_ANSWER_NOW]\n{latest_user_prompt}",
+    )
 
     meta_payload: dict[str, Any] = {
         "conversation_history": "\n".join(transcript_lines),
