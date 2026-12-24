@@ -6,6 +6,8 @@ On the host that will run the Project Head, with the daemon from this kit instal
 
 1. `bash scripts/hub/org-python.sh -m tools.paseo_ph configure` writes the providers into Paseo's `config.json`:
    built-in `claude` runs `org-claude.sh`, `codex` and `antigravity` run `org-other.sh`, the rest are disabled.
+   `claude` and `codex` go through `as/claude` and `as/codex`: Paseo's Usage page skips a login whose command file
+   has any other name.
 2. Restart the Paseo daemon.
 3. `touch ~/.local/share/mooniex-paseo/home/org-on`. This file is the one switch.
 4. From a C-level session: `bash scripts/spawn-ph.sh --project <Name> --runner paseo --kind ... --brief ...`.
