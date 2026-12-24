@@ -293,6 +293,16 @@ EXNESS_KB_ANSWERS = {
     "own_link": "ไม่ได้ครับ",
     "commission": "ไม่มีผล 100% ครับ มันคนละส่วนกัน",
 }
+# CEO 2026-12-24 (Q-20261224-0243-cd6e): "what do I put in these two boxes?" on Exness's email + password page.
+EXNESS_LOGIN_FORM_BUBBLES = (
+    "สองช่องนี้คืออีเมลกับรหัสผ่านสำหรับเข้าใช้งาน Exness ครับ ช่องบนใส่อีเมล ช่องล่างใส่รหัสผ่านครับ",
+    "ถ้ายังไม่มีบัญชี ให้สมัครก่อนผ่านลิงก์หน้าโปรไฟล์ช่องผม เลือก Exness แล้วใส่อีเมลใหม่ และตั้งรหัสผ่านเองได้เลยครับ",
+    "รหัสผ่านต้องยาว 8-15 ตัว มีตัวพิมพ์ใหญ่ ตัวพิมพ์เล็ก ตัวเลข และอักขระพิเศษครับ เก็บไว้เอง ไม่ต้องส่งให้ใครนะครับ",
+)
+_KB_FORM_ASK_RE = re.compile(
+    r"(?:ช่อง|กล่อง|ตรงนี้|หน้านี้|อันนี้)[^\n]{0,25}(?:ใส่|กรอก|พิมพ์)|(?:ใส่|กรอก)\s*(?:อะไร|ยังไง|อย่างไร|ไง|แบบไหน)")
+_KB_EMAIL_RE = re.compile(r"(?:อีเมล|อีเมล์|e-?mail)", re.IGNORECASE)
+_KB_PASSWORD_RE = re.compile(r"(?:รหัสผ่าน|พาสเวิร์ด|password)", re.IGNORECASE)
 # "it depends on whether the partner gives it back" is a statement, not a question to the customer.
 _KB_STATEMENT_MAI_RE = re.compile(r"(ขึ้นอยู่กับ[^\n?？]{0,60}?ให้คืน)ไหม")
 
@@ -369,6 +379,15 @@ def match_exness_kb(text: str, context: str = "") -> tuple[str, ...]:
     ):
         topics.append("commission")
     return tuple(topics)
+
+
+def asks_exness_login_form(text: str) -> bool:
+    """The customer asks what to type into an email + password form. `text` holds the picture's description too,
+    so the form may be named there while the question itself only says "these two boxes"."""
+    t = text or ""
+    if not (_KB_EMAIL_RE.search(t) and _KB_PASSWORD_RE.search(t)) or "ลืม" in t:
+        return False
+    return any(_KB_FORM_ASK_RE.search(line) and not _KB_PARTNER_RE.search(line) for line in t.splitlines())
 
 
 def exness_kb_applies(text: str, context_broker: str | None = None) -> bool:
@@ -1195,10 +1214,25 @@ def _money_missing_decision(facts: ConversationFacts | None = None) -> LunarDeci
 def _exness_kb_decision(
     turns: Sequence[Turn], facts: ConversationFacts, facts_summary: dict[str, Any]
 ) -> LunarDecision | None:
-    """The three taught answers. None when the latest message is not one of them."""
+    """The taught answers. None when the latest message is not one of them."""
     peer_text = turns[-1].text.strip()
     if _extract_mt5_id(peer_text) or SPONSOR_OR_HUMAN_RE.search(peer_text) or MIGRATION_FAILED_RE.search(peer_text):
         return None
+    # The broker the customer talks about; a broker LuNar only listed in a question does not count.
+    peer_broker = next(
+        (b for t in reversed(turns) if t.direction == "in" and (b := _detect_broker_in_text(t.text or ""))), None
+    )
+    context_broker = peer_broker or facts.broker
+    if asks_exness_login_form(peer_text) and context_broker == "exness" and exness_kb_applies(peer_text, context_broker):
+        return LunarDecision(
+            action="reply",
+            stage="kb_exness_login_form",
+            reply_text="\n".join(EXNESS_LOGIN_FORM_BUBBLES),
+            bubbles=EXNESS_LOGIN_FORM_BUBBLES,
+            broker="exness",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
     context = "\n".join(t.text for t in turns[:-1] if t.text)
     topics = list(match_exness_kb(peer_text, context))
     impact = bool(PARTNER_CHANGE_IMPACT_QUESTION_RE.search(peer_text))
@@ -1206,11 +1240,6 @@ def _exness_kb_decision(
         topics = ["spread"]
     if not topics:
         return None
-    # The broker the customer talks about; a broker LuNar only listed in a question does not count.
-    peer_broker = next(
-        (b for t in reversed(turns) if t.direction == "in" and (b := _detect_broker_in_text(t.text or ""))), None
-    )
-    context_broker = peer_broker or facts.broker
     applies = exness_kb_applies(peer_text, context_broker)
     if not applies and topics == ["spread"]:
         return None  # the older partner-impact rule still covers XM

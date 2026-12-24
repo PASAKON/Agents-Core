@@ -9,7 +9,7 @@ import pytest
 
 import tools.bl_comment_reply as m
 from tools.bl_dm.lunar import (
-    EXNESS_KB_ANSWERS, plan_lunar_followup, plan_lunar_turn, plan_lunar_turn_or_agno,
+    EXNESS_KB_ANSWERS, EXNESS_LOGIN_FORM_BUBBLES, plan_lunar_followup, plan_lunar_turn, plan_lunar_turn_or_agno,
     validate_lunar_bubbles, validate_lunar_reply,
 )
 from tools.desktop_ops.ledger import STATUS_UNSURE, Ledger
@@ -419,3 +419,29 @@ def test_main_queues_only_comments_from_the_last_three_days(tmp_path, monkeypatc
     assert "id: q_new " in queued and "id: t_new-f " in queued
     for left_out in ("q_old", "t_old-f", "t_untimed-f"):
         assert left_out not in queued
+
+
+FORM = "ภาพหน้าเปิดบัญชี Exness มีช่องอีเมล ช่องรหัสผ่าน และรหัสพาร์ทเนอร์ (ไม่บังคับ)"
+
+
+def test_dm_login_form_picture_gets_the_ceo_answer():
+    """CEO 2026-12-24, Q-20261224-0243-cd6e."""
+    ask = dm("ผมใช้ Exness ครับ", "ครับผม", "สองช่องนี้ใส่ยังไงครับ")
+    decs = [plan_lunar_turn_or_agno(ask, vision_summary=FORM, agno_url=""),
+            plan_lunar_turn(dm("ผมใช้ Exness ครับ", "ครับผม", "ช่องอีเมลกับรหัสผ่านใส่อะไรครับ"))]
+    for dec in decs:
+        assert (dec.action, dec.stage) == ("reply", "kb_exness_login_form")
+        assert dec.bubbles == EXNESS_LOGIN_FORM_BUBBLES
+    assert not validate_lunar_bubbles(list(EXNESS_LOGIN_FORM_BUBBLES))
+
+
+@pytest.mark.parametrize("texts,seen", [
+    (("ผมใช้ Exness ครับ", "ครับผม", "สองช่องนี้ใส่ยังไงครับ"), ""),                  # no form known
+    (("ผมใช้ Exness ครับ", "ครับผม", "ช่องรหัสพาร์ทเนอร์ใส่อะไรครับ"), FORM),         # the partner code box
+    (("ผมใช้ Exness ครับ", "ครับผม", "ลืมรหัสผ่าน ต้องใส่อีเมลช่องไหนครับ"), FORM),
+    (("ผมใช้ XM ครับ", "ครับผม", "ช่องอีเมลกับรหัสผ่านใส่อะไรครับ"), ""),
+    (("สองช่องนี้ใส่ยังไงครับ",), "ภาพหน้าเข้าสู่ระบบ มีช่องอีเมลและรหัสผ่าน"),          # broker not known
+])
+def test_dm_login_form_answer_is_not_given_for_other_forms(texts, seen):
+    dec = plan_lunar_turn_or_agno(dm(*texts), vision_summary=seen, agno_url="")
+    assert dec.stage != "kb_exness_login_form"
