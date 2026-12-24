@@ -142,19 +142,21 @@ def box(tmp_path):
         bin_ / "runuser": 'echo "runuser $2" >&2; shift 3; exec "$@"',
         bin_ / "chgrp": "exit 0",
         user / ".local/bin/claude": 'env | sed "s/^/ENV /"; printf "ARG %s\\n" "$@"; pwd',
+        bin_ / "agy": 'env | sed "s/^/ENV /"; printf "ARG %s\\n" "$@"; pwd',
     }
     for path, body in fakes.items():
         path.write_text(f"#!/bin/bash\n{body}\n")
         path.chmod(0o755)
 
-    def run(*args, phase=f"live {SID}", script="org-claude.sh", **env):
+    def run(*args, phase=f"live {SID}", script="org-claude.sh", stdin="", **env):
         e = {"PATH": f"{bin_}:{os.environ['PATH']}", "HOME": str(tmp_path), "SOMPONG_DIR": str(repo), "FAKE_PHASE": phase,
              "ORG_PASEO_COO_DIR": str(tmp_path / "coo"), "ORG_PASEO_COO": "n1", "ORG_PASEO_HOME": str(tmp_path),
+             "ORG_PASEO_COO_AGY_DIR": str(tmp_path / "coo-agy"),
              "ORG_CLAUDE_BIN": "/nonexistent/root-claude",      # root's claude: never the one that starts
              "ORG_DB_URL": "secret-dsn", "PASEO_PASSWORD": "secret-pw", "PASEO_HOME": "/x", **env}
-        return subprocess.run(["bash", str(root / "scripts/paseo" / script), *args], env=e, text=True, capture_output=True)
+        return subprocess.run(["bash", str(root / "scripts/paseo" / script), *args], env=e, text=True, capture_output=True, input=stdin)
 
-    run.repo, run.coo = repo, tmp_path / "coo"
+    run.repo, run.coo, run.user, run.root, run.home = repo, tmp_path / "coo", user, root, tmp_path
     return run
 
 
@@ -207,7 +209,47 @@ def test_it_does_not_start_when_something_cannot_be_confirmed(box):
     refused(why="down", phase=f"learning {SID}")
 
 
-@pytest.mark.parametrize("cli", ["codex", "agy"])
+@pytest.mark.parametrize("cli", ["codex", "opencode"])
 def test_no_other_ai(box, cli):
     r = box(cli, "acp", script="org-other.sh")
     assert r.returncode == 2 and "is not allowed" in r.stderr
+
+
+def agy_login(box, name="antigravity-oauth-token"):
+    token = box.user / ".gemini/antigravity-cli" / name
+    token.parent.mkdir(parents=True)
+    token.write_text("x")
+
+
+@pytest.mark.parametrize("login", ["antigravity-oauth-token", "antigravity-oauth-token-unified"])
+def test_agy_starts_as_sompong_behind_the_filter(box, login):
+    (box.home / "org-agy-coo-on").touch()
+    agy_login(box, login)
+    r = box("agy", "acp", script="org-other.sh")
+    assert r.returncode == 0, r.stderr
+    assert "runuser sompong" in r.stderr and "secret" not in r.stdout
+    for want in ("ENV ORG_PASEO=1", "ENV SOMPONG_DELIVERY=paseo", "ENV SOMPONG_COO_SESSION=1", f"ENV CXO_SESSION_ID={SID}",
+                 "ARG acp", f"ARG {box.root}/scripts/paseo/agy-hooks", str(box.repo)):
+        assert want in r.stdout, want
+    assert (box.home / "coo-agy/agy").samefile(box.home / "bin/agy")
+
+
+def test_agy_for_the_coo_needs_the_flag_a_login_the_role_and_the_guards(box):
+    ask = '{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}\n'
+
+    def refused(*args, why, **env):
+        r = box("agy", "acp", *args, script="org-other.sh", stdin=ask, **env)
+        assert r.returncode == 2 and why in r.stderr and "ENV " not in r.stdout, r.stderr
+        answer = json.loads(r.stdout)
+        assert answer["id"] == 7 and "Claude" in answer["error"]["message"]
+
+    refused(why="switched off for the COO")
+    (box.home / "org-agy-coo-on").touch()
+    refused(why="no AGY login")
+    agy_login(box)
+    refused(why="still learns", phase=f"learning {SID}")
+    refused(why="not allowed for the COO", CXO_ROLE="cto")
+    refused("--dangerously-skip-permissions", why="skip permissions")
+    refused("--mode=auto", why="mode default only")
+    (box.root / "scripts/hook-agy-guard-bridge.py").write_text("raise SystemExit(1)")
+    refused(why="guards do not work")

@@ -6,6 +6,8 @@
 #   and <paseo home>/org-clevel-on allow it (default: it does not), in mode default.
 #   The org guards in scripts/paseo/agy-hooks are added with ORG_PASEO=1; without that
 #   folder AGY does not start.
+# - AGY for the COO only when <paseo home>/org-agy-coo-on exists (default: it does not). coo.sh starts it as the
+#   user `sompong` behind coo-agy.py, which keeps the family's messages away from it.
 # - everything else is refused (Codex has no org hooks yet).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -71,7 +73,11 @@ if [ -n "${ORG_PASEO_LEARNER:-}" ]; then
   export ORG_PASEO_CLEVEL="$CXO_SESSION_ID"
 fi
 ROLE="${CXO_ROLE:-}"
-if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
+if [ -n "${ORG_PASEO_COO:-}" ]; then
+  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}$ROLE" ] && [ "${cli##*/}" = agy ] ||
+    refuse "is not allowed for the COO"
+  [ -e "$home/org-agy-coo-on" ] || refuse "is switched off for the COO"
+elif [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   [ -z "${ORG_PASEO_COO:-}" ] && [ -z "${ORG_PASEO_PH:-}" ] && [ "${cli##*/}" = agy ] &&
     [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_CLEVEL" ] || refuse "is not allowed for a Project Head or C-level session"
   [ -e "$home/org-agy-clevel-on" ] || refuse "is switched off for C-level sessions"
@@ -96,6 +102,13 @@ for a in "$@"; do
   [ "$prev" != --mode ] || [ "$a" = default ] || refuse "starts an org session in mode default only"
   prev="$a"
 done
+if [ -n "${ORG_PASEO_COO:-}" ]; then
+  export ORG_PASEO_HOME="$home"
+  no() { refuse "cannot start for the COO: $1"; }
+  COO_AGY="$(readlink -f "$(command -v "$cli")")" || no "agy is not installed"
+  # shellcheck source=scripts/paseo/coo.sh
+  . "$ROOT/scripts/paseo/coo.sh" # does not return
+fi
 unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
 # shellcheck source=scripts/paseo/ph-env.sh
 . "$ROOT/scripts/paseo/ph-env.sh"
