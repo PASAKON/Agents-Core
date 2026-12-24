@@ -66,7 +66,7 @@ WORK_LUNAR_ROOT = Path("/opt/MoonieXHQ/Work/LunarAgent")
 DEFAULT_GATEWAY_KEY_FILE = WORK_LUNAR_ROOT / "gateway.key"
 DEFAULT_PROPOSALS_DB = WORK_LUNAR_ROOT / "state" / "skill_proposals.sqlite3"
 # LUNAR_COO_BOX=coo sends every alert to the COO mailbox on this host instead of an AGY room.
-DEFAULT_COO_AGY_BOX = os.environ.get("LUNAR_COO_BOX") or "mac:project_head-164a50c1"
+DEFAULT_COO_AGY_BOX = os.environ.get("LUNAR_COO_BOX") or "coo"
 CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 
 ALLOWED_SKILLS: tuple[str, ...] = (
