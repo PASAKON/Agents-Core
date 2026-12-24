@@ -1141,6 +1141,28 @@ def _call_lunar_agno_care_turn(
         return None
 
 
+_OUR_QUESTION = re.compile(r"ไหม|มั้ย|หรือ|ไหน|อะไร|\?")
+_ONLY_ACK = re.compile(
+    r"^\s*(?:(?:ครับผม|ครับ|คับ|คั้บ|ค่ะ|คะ|จ้า|ได้|โอเค|ok|okay|รับทราบ|ขอบคุณ|นะ|มาก|ๆ|[^\w\s\u0E00-\u0E7F])\s*)+$",
+    re.IGNORECASE,
+)
+
+
+def _customer_answered_our_question(chron_msgs: list[dict[str, Any]], bubbles: Any) -> bool:
+    """Our last message asked something, the customer answered, and the planned reply is not a repeat.
+
+    On 19 Dec the model chose `skip` on four such turns and the customers got silence.
+    """
+    last_out = max((i for i, m in enumerate(chron_msgs) if m.get("direction") == "out"), default=-1)
+    if last_out < 0 or not _OUR_QUESTION.search(str(chron_msgs[last_out].get("text") or "")):
+        return False
+    answers = [str(m.get("text") or "").strip() for m in chron_msgs[last_out + 1 :]]
+    if not any(a and not _ONLY_ACK.match(a) for a in answers):
+        return False
+    said = {str(m.get("text") or "").strip() for m in chron_msgs if m.get("direction") == "out"}
+    return bool(bubbles) and not any(str(b).strip() in said for b in bubbles)
+
+
 def invoke_care_llm_turn(
     *,
     customer_id: str,
@@ -1274,6 +1296,21 @@ def invoke_care_llm_turn(
                         "confidence": max(float(agno_dec.get("confidence") or 0.0), 0.95),
                         "bubbles": [opener],
                         "reason": "new_friend_first_turn_greeting",
+                    }
+                if (
+                    det_bl is not None
+                    and det_bl.action == "reply"
+                    and not media_files
+                    and not gate_error_feedback
+                    and _customer_answered_our_question(chron_msgs, det_bl.bubbles)
+                ):
+                    return {
+                        "action": "reply",
+                        "confidence": 1.0,
+                        "bubbles": list(det_bl.bubbles),
+                        "reason": f"wrong_skip:{det_bl.stage}",
+                        "_provider": "deterministic",
+                        "_model_used": f"deterministic:bl_lunar:{det_bl.stage}",
                     }
             return agno_dec
 
