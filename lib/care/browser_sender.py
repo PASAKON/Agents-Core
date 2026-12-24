@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Optional, Protocol
+from typing import Any, Callable, Optional, Protocol
 
 from .outbox import DEFAULT_BASIC_ID, Outbox
 from .quota import Http
@@ -922,6 +922,36 @@ def open_chat(pg, *, bot_id: str, chat_id: str, name: str, timeout_ms: int = 800
     return "ambiguous"
 
 
+def resume_line_sso(pg: Any) -> None:
+    """Resume existing LINE SSO session automatically when OAuth bounces to account.line.biz/login."""
+    if pg is None:
+        return
+    cur_url = (pg.url or "").lower()
+    if "account.line.biz/login" not in cur_url:
+        return
+    if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
+        return
+    for sel in (
+        "button:has-text('LINE account')",
+        "a[href*='/login/line']",
+        "button:has-text('บัญชี LINE')",
+        "a:has-text('บัญชี LINE')",
+    ):
+        loc = pg.locator(sel)
+        if loc.count() > 0:
+            loc.first.click(timeout=5000)
+            pg.wait_for_timeout(3500)
+            break
+    if "access.line.me" in (pg.url or "").lower():
+        if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
+            return
+        if pg.locator("input[type='password']:visible").count() == 0:
+            sub = pg.locator("button[type='submit']").first
+            if sub.count() > 0 and sub.is_visible():
+                sub.click(timeout=5000)
+                pg.wait_for_timeout(5500)
+
+
 class WinboxPlaywrightDriver:
     """Live Playwright CDP driver for `winbox:9285` (`line-oa-win` via `127.0.0.1:19285`).
 
@@ -1040,34 +1070,7 @@ class WinboxPlaywrightDriver:
             raise RuntimeError(f"channel_url_mismatch:expected={self.bot_id},actual={cur_url}")
 
     def _try_auto_sso_login(self) -> None:
-        """Resume existing LINE SSO session automatically when OAuth bounces to account.line.biz/login."""
-        pg = self._page
-        if pg is None:
-            return
-        cur_url = (pg.url or "").lower()
-        if "account.line.biz/login" not in cur_url:
-            return
-        if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
-            return
-        for sel in (
-            "button:has-text('LINE account')",
-            "a[href*='/login/line']",
-            "button:has-text('บัญชี LINE')",
-            "a:has-text('บัญชี LINE')",
-        ):
-            loc = pg.locator(sel)
-            if loc.count() > 0:
-                loc.first.click(timeout=5000)
-                pg.wait_for_timeout(3500)
-                break
-        if "access.line.me" in (pg.url or "").lower():
-            if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
-                return
-            if pg.locator("input[type='password']:visible").count() == 0:
-                sub = pg.locator("button[type='submit']").first
-                if sub.count() > 0 and sub.is_visible():
-                    sub.click(timeout=5000)
-                    pg.wait_for_timeout(5500)
+        resume_line_sso(self._page)
 
     def close(self) -> None:
         if getattr(self, "_borrowed_page", False):
