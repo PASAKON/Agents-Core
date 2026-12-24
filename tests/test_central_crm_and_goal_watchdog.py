@@ -689,3 +689,82 @@ def test_ceo_1823_public_comment_code_cap_zero_code_word_1st_strike_and_pct_rule
     assert "สัดส่วนที่สูงมากของค่าสเปรดทั้งหมด" in d_never.reply_text
 
 
+
+
+def test_goal_watchdog_without_live_send_changes_nothing_and_the_live_run_still_sends(tmp_path: Path) -> None:
+    store = CentralCrmStore(sqlite_path=tmp_path / "crm_dry.sqlite3")
+    for uid, patch in (
+        ("@waits_for_mail", {"broker": "exness", "route": "change_partner", "stage": "steps_sent",
+                             "blocker_code": "exness_pending_3d_approval", "exness_approval_status": "pending_3d"}),
+        ("@waits_for_trade", {"broker": "exness", "stage": "verified_active", "mt5_account_id": "55443322"}),
+    ):
+        store.upsert_turn({"ts": "2026-12-15T11:00:00Z", "platform": "tiktok_dm",
+                           "channel_slug": "black_liquidity", "platform_user_id": uid,
+                           "display_name": uid, "crm_patch": patch})
+    now = "2026-12-20T12:30:00Z"
+    before = store.list_due_goal_cases(now_iso=now, limit=10)
+    assert len(before) == 2
+    alerts: list[str] = []
+    signal = lambda **kw: {"ok": True, "lots": 1.0, "traded": True, "rebate_active": False}  # noqa: E731
+    dry = run_goal_watchdog(store, now_iso=now, live_send=False, broker_signal_fn=signal,
+                            notify_coo_fn=lambda body: alerts.append(body) or True)
+    assert dry["ok"] is True and dry["live_send"] is False
+    assert dry["due_inspected"] == 2 and dry["errors"] == 0 and dry["proactive_messages_sent"] >= 1
+    assert store.list_due_goal_cases(now_iso=now, limit=10) == before
+    assert alerts == []
+
+    sent: list[str] = []
+
+    def deliver(**kw: Any) -> dict[str, Any]:
+        sent.append(kw["platform_user_id"])
+        return {"ok": True}
+
+    run_goal_watchdog(store, now_iso=now, live_send=True, broker_signal_fn=signal, deliver_fn=deliver)
+    assert "@waits_for_mail" in sent
+    assert store.list_due_goal_cases(now_iso=now, limit=10) != before
+
+
+def test_goal_watchdog_tells_one_person_with_two_cases_once_and_checks_only_writes_no_followup() -> None:
+    base = {"customer_id": "same-person", "channel_slug": "black_liquidity", "broker": "exness",
+            "mt5_account_id": "55443322", "stage": "verified_active", "waiting_for": "first_trade",
+            "next_action_type": "silent_api_trade_check", "verified_at": "2026-12-10T00:00:00Z", "followup_count": 0}
+    cases = [{**base, "case_id": "a", "platform": "line_oa", "platform_user_id": "U1"},
+             {**base, "case_id": "b", "platform": "line_oa", "platform_user_id": "U2"},
+             {**base, "case_id": "c", "platform": "tiktok_dm", "platform_user_id": "@x", "customer_id": "other",
+              "next_action_type": "dm_followup"}]
+    turns: list[dict[str, Any]] = []
+
+    class Store:
+        def list_due_goal_cases(self, **_kw: Any) -> list[dict[str, Any]]:
+            return cases
+
+        def upsert_turn(self, turn: Any) -> dict[str, Any]:
+            turns.append(dict(turn))
+            return {}
+
+    sent: list[str] = []
+
+    def deliver(**kw: Any) -> dict[str, Any]:
+        sent.append(kw["platform_user_id"])
+        return {"ok": True}
+
+    res = run_goal_watchdog(Store(), now_iso="2026-12-20T12:30:00Z", live_send=True,
+                            broker_signal_fn=lambda **_kw: {"ok": True, "has_traded": False}, deliver_fn=deliver)
+    assert sent == ["U1", "@x"] and res["proactive_messages_sent"] == 2
+    # The second case is closed for this nudge too, so it does not go out tomorrow.
+    assert [(t["platform_user_id"], t["followup_count"]) for t in turns][:2] == [("U1", 1), ("U2", 1)]
+
+    sent.clear()
+    turns.clear()
+    res = run_goal_watchdog(Store(), now_iso="2026-12-20T12:30:00Z", checks_only=True, live_send=True,
+                            broker_signal_fn=lambda **_kw: {"ok": True, "has_traded": False}, deliver_fn=deliver)
+    assert sent == [] and res["due_inspected"] == 2 and res["silent_rescheduled"] == 2
+    assert {t["action"] for t in turns} == {"silent_reschedule"}
+
+
+def test_goal_watchdog_line_message_needs_the_real_record(tmp_path: Path) -> None:
+    from tools.lunar_goal_watchdog import _default_deliver_message
+
+    res = _default_deliver_message(platform="line_oa", channel_slug="black_liquidity", platform_user_id="U1",
+                                   display_name="x", text="สวัสดีครับ", live_send=True, care_state_dir=tmp_path)
+    assert res["code"] == "no_line_record" and list(tmp_path.iterdir()) == []

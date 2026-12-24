@@ -132,7 +132,7 @@ def _open_chat(repo, role=ROLE, **extra):
 
 def test_the_wrapper_opens_a_claimed_c_level_only(ph_repo):  # noqa: F811
     locks, flag = ph_repo / "state" / "locks", ph_repo / "org-clevel-on"
-    (ph_repo / "claude").write_text('#!/bin/sh\necho "${CTO_SESSION_ID:-none}"\nprintf "%s\\n" "$@"\n')
+    (ph_repo / "claude").write_text('#!/bin/sh\necho "${CTO_SESSION_ID:-none} $MCP_TIMEOUT"\nprintf "%s\\n" "$@"\n')
     r = _open_chat(ph_repo)
     assert r.returncode == 2 and "switched off" in r.stderr
     flag.write_text(f"{ROLE} cto")
@@ -145,7 +145,7 @@ def test_the_wrapper_opens_a_claimed_c_level_only(ph_repo):  # noqa: F811
         r = _open_chat(ph_repo, role)
         assert r.returncode == 0, r.stderr
         argv = r.stdout.splitlines()
-        assert argv[0] == cto_id
+        assert argv[0] == f"{cto_id} 90000"      # and the time claude gives the org MCP server
         assert argv[argv.index("--effort") + 1] == paseo_clevel.engine(role)[1]
         assert (locks / f"{role}-active").read_text().strip() == SID
 
@@ -155,20 +155,56 @@ def test_other_ai_stays_refused(tmp_path):
            "ORG_PASEO_CLEVEL": SID, "CXO_ROLE": ROLE, "CXO_SESSION_ID": SID}
     for flag in ("org-on", "org-agy-ph-on", "org-clevel-on"):
         (tmp_path / flag).write_text(ROLE)
+    # Without org-agy-clevel-on, AGY stays refused for C-level.
     r = subprocess.run(["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), "agy", "acp"],
                        capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 2 and "switched off for C-level" in r.stderr
+    # Even with org-agy-clevel-on, Codex stays refused for C-level.
+    (tmp_path / "org-agy-clevel-on").write_text("")
+    r = subprocess.run(["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), "codex", "acp"],
+                       capture_output=True, text=True, env=env, timeout=30)
     assert r.returncode == 2 and "not allowed" in r.stderr
+    # With org-agy-clevel-on and no claim, paseo_clevel check refuses it.
+    r = subprocess.run(["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), "agy", "acp"],
+                       capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 2 and "C-level check failed" in r.stderr
+
+
+def test_clevel_agy_passes_when_opted_in(tmp_path):
+    import shutil
+    repo = tmp_path / "repo"
+    shutil.copytree(ROOT / "scripts" / "paseo", repo / "scripts" / "paseo")
+    (repo / "scripts" / "hub").mkdir(parents=True)
+    wrapper_db = repo / "scripts" / "hub" / "with-org-db-env.sh"
+    wrapper_db.write_text('#!/bin/sh\nexec "$@"\n')
+    wrapper_db.chmod(0o755)
+    (repo / "scripts" / "paseo" / "ph-env.sh").write_text("# noop\n")
+    (repo / "scripts" / "paseo" / "acp-default-mode.py").write_text(
+        "import os, sys; print(os.environ.get('ORG_PASEO'), os.environ.get('CTO_SESSION_ID', 'none'), *sys.argv[1:])\n"
+    )
+    (repo / "tools").mkdir()
+    (repo / "tools" / "paseo_clevel.py").write_text("import sys; sys.exit(0)\n")
+    (tmp_path / "org-clevel-on").write_text("cto\ncmo\n")
+    (tmp_path / "org-agy-clevel-on").write_text("")
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "ORG_PASEO_HOME": str(tmp_path),
+           "ORG_PASEO_CLEVEL": SID, "CXO_ROLE": "cto", "CXO_SESSION_ID": SID}
+    r = subprocess.run(["bash", str(repo / "scripts" / "paseo" / "org-other.sh"), "agy", "acp"],
+                       capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert f"1 {SID} agy acp --add-dir {repo}/scripts/paseo/agy-hooks" == r.stdout.strip()
 
 
 def test_pointer_and_conversation_id(tmp_path):
     script = ROOT / "scripts" / "paseo" / "ph_pointer.py"
     code = ("import runpy, sys; from pathlib import Path; m = runpy.run_path(sys.argv[1]); "
             "env = dict(ORG_PASEO_CLEVEL=sys.argv[2], CXO_ROLE='cgo', CXO_SESSION_ID=sys.argv[2]); "
-            "print(m['text'](env)); m['record_uuid']({'session_id': '11111111-2222-3333-4444-555555555555'}, "
+            "print(m['text'](env)); print('AGY:', m['text'](env, agy=True)); "
+            "m['record_uuid']({'session_id': '11111111-2222-3333-4444-555555555555'}, "
             "env, Path(sys.argv[3]))")
     r = subprocess.run(["python3", "-c", code, str(script), SID, str(tmp_path)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert f"CGO #{SID}" in r.stdout and "roles/cgo.md" in r.stdout and f"state/handoff/cgo-{SID}.md" in r.stdout
+    assert "no org MCP tools here" in r.stdout and "tools.send_to_cxo" in r.stdout
     assert (tmp_path / f"cgo-{SID}.uuid").read_text().strip() == "11111111-2222-3333-4444-555555555555"
 
 

@@ -872,7 +872,7 @@ def check_headline_plate(headline: dict, composition_html: str) -> list[str]:
 #    what a neon rule reads, the mark is not in the video at all and the gate fails on that, not on a ratio.
 #
 #    Geometry is the template's own CSS, measured in the render's Chromium (headless shell 152) on the real template:
-#      arm B  .bug{right:150px;top:310px} column, gap 10, logo 163.59 x 60, rule 74 x 5   -> rule (856, 380, 74, 5)
+#      arm B  .bug{right:125px;top:310px} column, gap 10, logo 163.59 x 60, rule 74 x 5   -> rule (881, 380, 74, 5)
 #      arm A  bug at BUG_LEFT_ORIGIN, row, gap 14, centred, rule 5 x 44                    -> rule (297.59, 198, 5, 44)
 #    The CMO measured arm B at x860-930 y380-385; the sample here is that rule inset by 1 px on every side, whole
 #    pixels only, so codec ringing and 4:2:0 chroma bleed from the neighbouring rows never enter the statistic.
@@ -883,7 +883,7 @@ MARK_STEADY_PERCENTILE = 90                # the steady level = what the mark re
 BRAND_NEON = (255, 45, 64)                 # template --neon #FF2D40
 MARK_STEADY_FLOOR = 0.6                    # steady level below this fraction of the neon's redness = no mark in the video
 MARK_SAMPLE_INSET = 1                      # px, each side of the rule
-BUG_RIGHT_INSET, BUG_RIGHT_TOP = 150, 310  # template `.bug { right: 150px; top: 310px }`
+BUG_RIGHT_INSET, BUG_RIGHT_TOP = 125, 310  # template `.bug { right: 125px; top: 310px }`
 BUG_LOGO_SIZE = (163.59, 60)               # `.bug .logo { height: 60px }`; the width follows assets/bl-logo.png (measured)
 BUG_COLUMN_GAP = 10                        # `.bug { gap: 10px }` (arm B stacks logo, rule, date)
 BUG_RIGHT_RULE_SIZE = (74, 5)              # `.bug .rl`

@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools import paseo_clevel, paseo_ph, session_digest  # noqa: E402
+from tools import paseo_clevel, paseo_names, paseo_ph, session_digest  # noqa: E402
 
 HANDOFF = ROOT / "state" / "handoff"
 LOCKS_DIR = ROOT / "state" / "locks"
@@ -120,7 +120,7 @@ def _answers(aid: str) -> bool:
 
 
 def _archive(aid: str) -> bool:
-    paseo_ph._run("agent", "archive", aid, timeout=60)
+    paseo_names.close(aid)
     return _gone(aid)
 
 
@@ -169,7 +169,7 @@ def begin(h: Handover) -> str:
         # Its claim file goes to the handover folder, so nothing in the org counts it as the C-level.
         state["agent"] = paseo_ph.launch(
             h.sid, env={"ORG_PASEO_LEARNER": f"{h.name}-{nonce}"}, model=model,
-            effort=paseo_ph.thinking(model, effort), title=f"{h.role.upper()} #{h.sid} (learning)",
+            effort=paseo_ph.thinking(model, effort), title=paseo_names.clevel(h.role, learning=True),
             prompt=LEARN.format(ROLE=h.role.upper(), role=h.role, sid=h.sid, dir=h.dir),
             locks_dir=h.dir, role=h.role)
     except Exception as e:
@@ -373,7 +373,7 @@ def _switch(h: Handover, wait_s: float) -> str:
                 r = paseo_ph._run("agent", "reload", state["agent"], timeout=60)
                 if r is None or r.returncode != 0:
                     raise Refused("Paseo did not restart the chat")
-            paseo_ph._run("agent", "update", state["agent"], "--name", f"{h.role.upper()} #{h.sid}")
+            paseo_names.give(state["agent"], paseo_names.clevel(h.role))
             _tell(state, GRANTED.format(ROLE=h.role.upper(), role=h.role, sid=h.sid, dir=h.dir))
             state["told"] = True
             h.save(state)
@@ -391,12 +391,12 @@ def _switch(h: Handover, wait_s: float) -> str:
             + _open_row(h))
 
 
-def back(h: Handover, old: bool = False) -> str:
+def back(h: Handover, old: bool = False, wait_s: float = START_WAIT_S) -> str:
     with _only_one(h):
-        return _back(h, old)
+        return _back(h, old, wait_s)
 
 
-def _back(h: Handover, old: bool) -> str:
+def _back(h: Handover, old: bool, wait_s: float) -> str:
     state = h.need("granted", "switching")
     rooms = paseo_clevel.tmux_rooms(h.role)
     if rooms:
@@ -409,6 +409,13 @@ def _back(h: Handover, old: bool) -> str:
             raise Refused("the Paseo chat's conversation is not recorded; use --old") from e
         if not session_digest.UUID_RE.fullmatch(conversation):
             raise Refused("the recorded conversation id is damaged; use --old")
+    # A daemon that just started needs minutes to answer. Without its answer nothing proves the chat closed.
+    end = time.monotonic() + wait_s
+    while not (_answers(state["agent"]) or _gone(state["agent"])):
+        if time.monotonic() >= end:
+            raise Refused(f"{h.name}: Paseo did not answer within {wait_s:g} s; nothing was changed. "
+                          "Start mooniex-paseo.service, then run this again")
+        time.sleep(5)
     h.save({**state, "phase": "switching"})   # the wrapper refuses the chat from here
     _return_to_tmux(h, state, conversation)
     return f"{h.name} is back in tmux with conversation {conversation}" + _open_row(h)

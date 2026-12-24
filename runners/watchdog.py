@@ -1222,6 +1222,20 @@ def _auto_heal_stalled_workers(stalled_items: list[dict]) -> list[dict]:
         try:
             row = asyncio.run(delegate.delegate_task(tid, host=target_host))
             new_host = (row or {}).get("host") or target_host or src_host
+            status = (row or {}).get("status")
+            if status in ("conflict", "failed", "cancelled"):
+                # delegate_task reports a refused spawn (e.g. a dirty worktree) in the row it returns.
+                # Saying "restarted" then sent the owner to wait for a worker that never ran (#1078).
+                send_to_cto.send(
+                    tid,
+                    f"blocker: worker on {src_host} died and the automatic restart was refused "
+                    f"(status {status}). Nothing is running. Look in its worktree first: "
+                    f"finished work may be there, not committed.",
+                    role=task.get("role"),
+                    cto_id=task.get("owner_cto"),
+                    owner_role=task.get("owner_role") or "cto",
+                )
+                continue
             healed.append({"task": tid, "from_host": src_host, "to_host": new_host})
             try:
                 send_to_cto.send(
@@ -1477,6 +1491,12 @@ def scan_once() -> dict:
             success(f"watchdog: {name} woken after the usage limit")
     except Exception as e:
         warn(f"watchdog usage limit wake error: {e}")
+    try:
+        from tools import paseo_names
+        for name in paseo_names.tick():
+            success(f"watchdog: the Paseo chat {name} has its name")
+    except Exception as e:
+        warn(f"watchdog Paseo names error: {e}")
 
     # Sixth-d pass — identity for joined nodes (W4.2): provision every
     # pending_identity host. No-op unless ORG_W42_PROVISION=1 on the admin host.

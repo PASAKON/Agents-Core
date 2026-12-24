@@ -8,7 +8,7 @@ Architecture:
 - Primary Brain: `claude-sonnet-5-5-high` (AGY lane `agy-claude`)
 - Auto-Fallback 1: `gemini-4-argon-high` (AGY lane `agy-gemini`)
 - Auto-Fallback 2: Codex `gpt-6-luna` high (`c_level_openai` in config/plans.yaml)
-- Auto-Fallback 3 (last): Claude Code `claude-sonnet-5-5`, effort high, plan mode
+- Auto-Fallback 3 (last): Claude Code `sonnet` (always the newest, CEO 2026-12-24), effort high, plan mode
 - All out: the PH waits and its lane C-level gets one blocker letter.
 A non-quota failure or a timeout stops the chain (the next runner would fail the same way).
 
@@ -653,7 +653,7 @@ def invoke_codex(prompt: str, *, model: str, conversation_id=None,
 
 
 # CEO 12 Nov: the very last brain, after both AGY lanes and Codex are out.
-CLAUDE_BRAIN_MODEL = "claude-sonnet-5-5"
+CLAUDE_BRAIN_MODEL = "sonnet"
 CLAUDE_BRAIN_EFFORT = "high"
 
 

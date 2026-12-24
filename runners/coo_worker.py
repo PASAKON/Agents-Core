@@ -263,7 +263,7 @@ def runner_inner(c: Candidate, prompt: str) -> list[str]:
         return [str(AGY_BIN), "-p", prompt, "--model", c.model or "gemini-4-argon-high",
                 "--mode", "plan", "--print-timeout", f"{RUN_TIMEOUT_S - 60}s"]
     if c.runner == "claude":
-        return [str(claude_bin()), "-p", prompt, "--model", c.model or "claude-sonnet-5-5",
+        return [str(claude_bin()), "-p", prompt, "--model", c.model or "sonnet",
                 "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                 "--allowed-tools", "Read,Grep,Glob,WebSearch,WebFetch",
                 "--disallowed-tools", "Bash,Edit,Write,NotebookEdit,Task,Agent"]
@@ -291,7 +291,7 @@ def candidates(brief: str, host: str) -> list[Candidate]:
     except Exception:
         blocked = set()
     usable = [c for c in listed if (c.runner, c.model) not in blocked]
-    return usable or listed or [Candidate("claude", "claude-sonnet-5-5")]
+    return usable or listed or [Candidate("claude", "sonnet")]
 
 
 # ----------------------------------------------------------------------------------- report checks

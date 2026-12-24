@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -243,6 +244,19 @@ def test_claude_wrapper_refuses_without_an_owner_record(tmp_path, env):
 def test_other_providers_refuse_org_sessions(tmp_path, env, rc):
     r = wrapper("org-other.sh", [fake_cli(tmp_path), "acp"], tmp_path, **env)
     assert r.returncode == rc
+
+
+def test_a_refusal_answers_paseo_with_its_reason(tmp_path):
+    """Without an answer the app shows only "ACP connection closed"."""
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "CXO_ROLE": "coo"}
+    cmd = ["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), fake_cli(tmp_path, "agy")]
+    ask = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {}}) + "\n"
+    r = subprocess.run([*cmd, "acp"], input=ask, capture_output=True, text=True, env=env, cwd=ROOT, timeout=60)
+    answer = json.loads(r.stdout)
+    assert r.returncode == 2 and answer["id"] == 7 and "not allowed" in r.stderr
+    assert "Claude" in answer["error"]["message"] and "agy is not allowed" in answer["error"]["message"]
+    r = subprocess.run([*cmd, "models"], input=ask, capture_output=True, text=True, env=env, cwd=ROOT, timeout=60)
+    assert r.returncode == 2 and r.stdout == ""
 
 
 def test_session_start_points_at_role_brief_and_state(tmp_path):
@@ -634,6 +648,17 @@ def test_a_missing_effort_becomes_the_roles(ph_repo):
     assert efforts(argv) == [role_effort()] and "effort" not in stderr
 
 
+@pytest.mark.parametrize("stored, runs", [
+    ("claude-opus-5-5", "opus[1m]"), ("claude-opus-5-5[1m]", "opus[1m]"), ("claude-opus-5", "opus[1m]"),
+    ("claude-sonnet-5-5", "sonnet"), ("claude-haiku-4-5", "haiku"),
+    ("opus[1m]", "opus[1m]"), ("claude-fable-5", "claude-fable-5"), ("opus-nope", "opus-nope")])
+def test_an_org_chat_runs_the_newest_model_of_its_family(ph_repo, stored, runs):
+    argv, _ = ph_claude(ph_repo, "--model", stored)
+    assert argv[:2] == ["--model", runs]
+    argv, _ = ph_claude(ph_repo, f"--model={stored}", "--append-system-prompt", "claude-opus-5-5")
+    assert argv[:3] == [f"--model={runs}", "--append-system-prompt", "claude-opus-5-5"]
+
+
 @pytest.mark.parametrize("args,left", [(("--effort", "low"), ["low"]), (("--effort=low",), ["--effort=low"]),
                                        (("--thinking=disabled",), []), (("--thinking", "disabled"), [])])
 def test_what_the_chat_chose_wins(ph_repo, args, left):
@@ -656,3 +681,94 @@ def test_a_plain_chat_gets_its_arguments_untouched(ph_repo):
     r = subprocess.run(["bash", str(ph_repo / "scripts" / "paseo" / "org-claude.sh"), *args],
                        capture_output=True, text=True, env=env, timeout=60)
     assert r.stdout.splitlines() == args and r.stderr == ""
+
+
+def test_agy_version_is_kept_so_a_busy_host_does_not_lose_agy(tmp_path):
+    agy, calls = tmp_path / "bin" / "agy", tmp_path / "calls"
+    agy.parent.mkdir()
+
+    def program(version, sleep=0, code=0):
+        agy.write_text(f"#!/bin/sh\necho x >>'{calls}'\nsleep {sleep}\necho {version}\nexit {code}\n")
+        agy.chmod(0o755)
+
+    def ask(home=tmp_path, **kw):
+        env = {"PATH": f"{agy.parent}:{os.environ['PATH']}", "HOME": str(tmp_path), "ORG_PASEO_HOME": str(home)}
+        return subprocess.Popen(["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), "agy", "--version"],
+                                env=env, stdout=subprocess.PIPE, text=True, **kw)
+
+    program("1.6.3", code=3)
+    failed = ask()
+    failed.communicate(timeout=20)
+    assert failed.returncode == 3 and not (tmp_path / "agy-version.cache").exists()
+    program("1.6.3", sleep=2)
+    late = ask()
+    time.sleep(1)
+    late.terminate()                                    # what Paseo does after 5 s
+    late.communicate(timeout=20)
+    before = len(calls.read_text())
+    assert [ask().communicate(timeout=20)[0] for _ in range(2)] == ["1.6.3\n"] * 2
+    assert len(calls.read_text()) == before             # not asked again
+    program("1.7.10")
+    assert ask().communicate(timeout=20)[0] == "1.7.10\n"
+    assert ask(tmp_path / "missing").communicate(timeout=20)[0] == "1.7.10\n"
+
+
+def test_a_local_worker_launcher_keeps_what_the_tmux_guard_needs(tmp_path, monkeypatch):
+    """#1076: tools/delegate.py ran the launcher with PATH but without ORG_REAL_TMUX, so the guard
+    stopped at its first line and no worker could start on the host of a Paseo chat."""
+    from tools import delegate
+    real = tmp_path / "tmux"
+    real.write_text('#!/bin/sh\necho "real $*"\n')
+    real.chmod(0o755)
+    monkeypatch.setenv("ORG_REAL_TMUX", str(real))
+    monkeypatch.setenv("PATH", f"{ROOT}/scripts/paseo/bin:{os.environ['PATH']}")
+    monkeypatch.setenv("ORG_DB_URL", "x")
+    env = delegate._local_launcher_env()
+    assert "ORG_DB_URL" not in env
+    r = subprocess.run(["bash", "-c", "tmux new-session -d -s w"], env=env,
+                       capture_output=True, text=True, timeout=5)
+    assert (r.returncode, r.stdout.strip()) == (0, "real new-session -d -s w"), r.stderr
+
+
+def test_initialize_is_answered_at_once_from_the_kept_answer(tmp_path):
+    """Paseo gives `initialize` 10 s; a slow agy got the COO's switch refused (24 Dec). The second start answers
+    from the kept answer before the server does, and the server's own answer does not reach Paseo twice."""
+    slow = tmp_path / "slow.py"
+    slow.write_text(
+        "import json, os, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'initialize':\n"
+        "        time.sleep(float(os.environ['SLOW_DELAY']))\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'protocolVersion': 1, 'n': os.environ['SLOW_N']}}),"
+        " flush=True)\n"
+        "    else:\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'echo': m['method']}}), flush=True)\n")
+    env = {"PATH": os.environ["PATH"], "CXO_SESSION_ID": SID, "ORG_PH_LANE": "cto", "ORG_PH_PROJECT": "Console",
+           "ORG_PH_OWNER": "beef0001", "ORG_ACP_INIT_CACHE": str(tmp_path / "cache")}
+    init = json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}) + "\n"
+    nxt = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/list", "params": {}}) + "\n"
+
+    def start(delay, n):
+        p = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "paseo" / "acp-default-mode.py"),
+                              sys.executable, str(slow)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                             env={**env, "SLOW_DELAY": str(delay), "SLOW_N": n})
+        t = time.monotonic()
+        p.stdin.write(init)
+        p.stdin.flush()
+        first = json.loads(p.stdout.readline())
+        took = time.monotonic() - t
+        p.stdin.write(nxt)
+        p.stdin.close()
+        rest = [json.loads(x) for x in p.stdout.read().splitlines()]
+        assert p.wait(30) == 0
+        return first, took, rest
+
+    first, _, rest = start(0, "a")                     # nothing kept yet: the server answers
+    assert first["result"] == {"protocolVersion": 1, "n": "a"} and [m["id"] for m in rest] == [1]
+    assert [p.stat().st_mode & 0o777 for p in (tmp_path / "cache").iterdir()] == [0o600]
+    first, took, rest = start(3, "b")                  # slow server: the kept answer goes at once
+    assert first == {"jsonrpc": "2.0", "id": 0, "result": {"protocolVersion": 1, "n": "a"}} and took < 2
+    assert [m["id"] for m in rest] == [1]              # its own answer to id 0 is not passed on
+    first, _, _ = start(0, "c")                        # and it replaced the kept one
+    assert first["result"]["n"] == "b"

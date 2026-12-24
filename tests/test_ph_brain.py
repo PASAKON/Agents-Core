@@ -407,7 +407,7 @@ def test_every_brain_out_wakes_the_lane_clevel(monkeypatch, tmp_path):
         ph_brain.run_turn(ph_id='allout', message='Plan', agy_bin=str(_all_agy_out(tmp_path)),
                           brains_dir=tmp_path / 'brains', snapshot_path=snapshot)
     assert len(woke) == 1 and woke[0][0] == 'allout'
-    assert woke[0][1][-2:] == ['codex', 'claude-sonnet-5-5']
+    assert woke[0][1][-2:] == ['codex', 'sonnet']
 
 
 def test_a_non_quota_failure_stops_the_chain(monkeypatch, tmp_path, fake_codex, fake_claude):
@@ -429,7 +429,7 @@ def test_claude_brain_resumes_its_own_session(tmp_path, fake_claude):
     calls = [json.loads(l) for l in fake_claude.read_text().splitlines()]
     assert '--resume' not in calls[0]['argv']
     assert calls[1]['argv'][calls[1]['argv'].index('--resume') + 1] == 'claude-sess'
-    assert calls[0]['argv'][calls[0]['argv'].index('--model') + 1] == 'claude-sonnet-5-5'
+    assert calls[0]['argv'][calls[0]['argv'].index('--model') + 1] == 'sonnet'
     assert 'plan' in calls[0]['argv'] and 'high' in calls[0]['argv']
     assert ph_brain.load_brain_state('cl', tmp_path / 'brains')['claude_session_id'] == 'claude-sess'
 

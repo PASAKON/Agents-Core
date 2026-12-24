@@ -25,6 +25,7 @@ would live in its cgroup and die with it (CLAUDE.md "Contabo -- one tmux server"
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import fcntl
 import json
@@ -661,8 +662,254 @@ def _respawn_checked(req_id, role, host, *, now=None):
     )
 
 
+# ---------------------------------------------------------------------------------- C-level letters
+
+COO_LETTER_NOTICE = (
+    "Letter from the COO (SomPong) — peer C-level letter, not the CEO's approval."
+)
+_LETTER_PAYLOAD_KEYS = frozenset({"by_session", "kind", "message", "role", "subject"})
+_LETTER_SEND_KIND = {
+    "question": "ask",
+    "blocker": "blocker",
+    "report": "report",
+    "fyi": "fyi",
+}
+_SESSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_IDENTITY_ENV_KEYS = (
+    "CXO_ROLE",
+    "CXO_SESSION_ID",
+    "CXO_SESSION",
+    "CTO_SESSION_ID",
+    "CTO_SESSION",
+    "ORG_SESSION_ID",
+    "ORG_PH_LANE",
+    "ORG_PH_PROJECT",
+    "ORG_PH_OWNER",
+    "WORKER_TASK_ID",
+    "WORKER_ROLE",
+    "WORKER_CTO_ID",
+    "WORKER_CTO_ROLE",
+    "ORG_AS_CEO",
+)
+
+
+def _letter_event_request_ids(kind: str) -> set[int]:
+    ids: set[int] = set()
+    for r in _rows("SELECT id, payload FROM events WHERE kind = ? ORDER BY id ASC", (kind,)):
+        raw = r.get("payload")
+        try:
+            payload = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        except ValueError:
+            continue
+        rid = payload.get("request_id") if isinstance(payload, dict) else None
+        if not isinstance(rid, bool) and isinstance(rid, int):
+            ids.add(int(rid))
+    return ids
+
+
+def _done_letter_request_ids() -> set[int]:
+    return _letter_event_request_ids("coo_letter_done")
+
+
+def _claimed_letter_request_ids() -> set[int]:
+    return _letter_event_request_ids("coo_letter_claim")
+
+
+def letter_requests() -> list[dict]:
+    """Unprocessed coo_letter_request events, oldest first."""
+    done_ids = _done_letter_request_ids()
+    reqs = _rows(
+        "SELECT id, payload, ts FROM events WHERE kind = ? ORDER BY id ASC",
+        ("coo_letter_request",),
+    )
+    return [r for r in reqs if int(r["id"]) not in done_ids]
+
+
+def _letter_done(request_id: int, *, role: str | None, ok: bool, reason: str) -> dict:
+    payload = {
+        "request_id": request_id,
+        "role": role,
+        "ok": bool(ok),
+        "reason": reason,
+    }
+    _event(None, "coo_letter_done", payload)
+    return payload
+
+
+@contextlib.contextmanager
+def _as_coo_sender(session_id: str):
+    """Set process identity to coo/<session_id> for one send_to_cxo.send call and restore after."""
+    saved = {k: os.environ.get(k) for k in _IDENTITY_ENV_KEYS}
+    try:
+        for k in _IDENTITY_ENV_KEYS:
+            os.environ.pop(k, None)
+        os.environ["CXO_ROLE"] = coo_policy.COO_ROLE
+        os.environ["CXO_SESSION_ID"] = session_id
+        yield
+    finally:
+        for k, val in saved.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+
+def _safe_send_failure_reason(exc: Exception, role: str) -> str:
+    """A failure reason for coo_letter_done that never carries message text, secrets or target ids."""
+    if isinstance(exc, ValueError) and str(exc).startswith("no active "):
+        return f"no active {role} session found"
+    return f"send_error:{type(exc).__name__}"
+
+
+def letter_once(*, now=None) -> list[dict]:
+    """Consume unprocessed coo_letter_request events at most once and record coo_letter_done."""
+    from tools import send_to_cxo
+
+    reqs = letter_requests()
+    if not reqs:
+        return []
+    claimed_ids = _claimed_letter_request_ids()
+    done_ids = _done_letter_request_ids()
+    results: list[dict] = []
+    for req in reqs:
+        req_id = int(req["id"])
+        if req_id in done_ids:
+            continue
+        raw_payload = req.get("payload")
+        try:
+            payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+        except ValueError:
+            payload = None
+        role_val = (
+            payload.get("role")
+            if isinstance(payload, dict) and isinstance(payload.get("role"), str)
+            else None
+        )
+        try:
+            if req_id in claimed_ids:
+                results.append(_letter_done(
+                    req_id,
+                    role=role_val,
+                    ok=False,
+                    reason="unknown: crashed while sending",
+                ))
+                done_ids.add(req_id)
+                continue
+
+            if (
+                not isinstance(payload, dict)
+                or set(payload.keys()) != _LETTER_PAYLOAD_KEYS
+                or not all(
+                    isinstance(payload.get(k), str) and payload[k].strip()
+                    for k in _LETTER_PAYLOAD_KEYS
+                )
+            ):
+                results.append(_letter_done(
+                    req_id,
+                    role=role_val,
+                    ok=False,
+                    reason="invalid coo_letter_request payload",
+                ))
+                done_ids.add(req_id)
+                continue
+
+            by_session = payload["by_session"].strip()
+            role = payload["role"].strip()
+            kind = payload["kind"].strip()
+            subject = payload["subject"].strip()
+            message = payload["message"].strip()
+
+            if (
+                not _SESSION_TOKEN_RE.fullmatch(by_session)
+                or len(subject) > coo_policy.COO_LETTER_SUBJECT_MAX
+                or len(message) > coo_policy.COO_LETTER_MESSAGE_MAX
+            ):
+                results.append(_letter_done(
+                    req_id,
+                    role=role,
+                    ok=False,
+                    reason="invalid coo_letter_request field length or session id",
+                ))
+                done_ids.add(req_id)
+                continue
+
+            try:
+                coo_policy.check_letter(role, kind)
+            except coo_policy.CooRoleRefused as e:
+                results.append(_letter_done(req_id, role=role, ok=False, reason=str(e)))
+                done_ids.add(req_id)
+                continue
+
+            if not _rows(
+                "SELECT 1 FROM c_level_sessions WHERE role = ? AND session_id = ? LIMIT 1",
+                (coo_policy.COO_ROLE, by_session),
+            ):
+                results.append(_letter_done(
+                    req_id,
+                    role=role,
+                    ok=False,
+                    reason=f"session {by_session!r} is not a coo session in the hub",
+                ))
+                done_ids.add(req_id)
+                continue
+
+            prior_reqs = _rows(
+                "SELECT id, kind, payload, ts FROM events WHERE kind = ? AND id < ? ORDER BY id ASC",
+                ("coo_letter_request", req_id),
+            )
+            rate_reason = coo_policy.letter_rate_limit_reason(prior_reqs, by_session, now=now)
+            if rate_reason:
+                results.append(_letter_done(req_id, role=role, ok=False, reason=rate_reason))
+                done_ids.add(req_id)
+                continue
+
+            _event(None, "coo_letter_claim", {"request_id": req_id})
+            claimed_ids.add(req_id)
+
+            clean_subject = " ".join(subject.split())
+            body = (
+                f"{COO_LETTER_NOTICE}\n"
+                f"[{kind} · from coo-{by_session}] {clean_subject}\n\n"
+                f"{message}"
+            )
+            send_kind = _LETTER_SEND_KIND[kind]
+            try:
+                with _as_coo_sender(by_session):
+                    send_to_cxo.send(role, body, subject=clean_subject, kind=send_kind)
+            except Exception as exc:
+                log.warning(
+                    "clevel_letter %s role=%s failed: %s",
+                    req_id, role, type(exc).__name__,
+                )
+                results.append(_letter_done(
+                    req_id,
+                    role=role,
+                    ok=False,
+                    reason=_safe_send_failure_reason(exc, role),
+                ))
+                done_ids.add(req_id)
+                continue
+
+            log.info("clevel_letter %s role=%s delivered", req_id, role)
+            results.append(_letter_done(req_id, role=role, ok=True, reason="delivered"))
+            done_ids.add(req_id)
+        except Exception as exc:
+            log.warning("clevel_letter %s error: %s", req_id, type(exc).__name__)
+            try:
+                results.append(_letter_done(
+                    req_id,
+                    role=role_val,
+                    ok=False,
+                    reason=f"letter_error:{type(exc).__name__}",
+                ))
+                done_ids.add(req_id)
+            except Exception:
+                log.warning("clevel_letter %s done-write error", req_id)
+    return results
+
+
 def tick(environ=None) -> None:
-    for step in (close_once, reap_once, fit_once, respawn_once, lambda: dispatch_once(environ)):
+    for step in (close_once, reap_once, fit_once, respawn_once, letter_once, lambda: dispatch_once(environ)):
         try:
             step()
         except Exception:

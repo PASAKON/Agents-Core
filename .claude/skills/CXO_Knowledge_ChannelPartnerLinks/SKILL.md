@@ -85,3 +85,4 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 ## Field notes
 
 - 2026-12-17 [MISSING] §1/§2 — Created dedicated XM (`Mooniex (MYPASAKON)` `QPHQ7`, `Mooniex (BlackLiquidity)` `898DY`) and Exness (`campaign=45775` / `111153708`, `campaign=45776` / `111155019`) campaigns and auto-rebate bindings after discovering legacy XM campaigns `Mooniex (Main)` (`MOONIEX`) and `Mooniex (Funds)` (`MNFUNDS`) were mapped to an inactive zero-rebate plan (`Event`) · evidence: Q-20261217-1605-6ee1, Q-20261217-1626-4aa3, Q-20261217-1724-9092 → §1, §2, §3 · status: promoted
+- 2026-12-23 [MISSING] §2.4 — BL OpenChat: answer the Exness "partner link or wallet number" question with the BLACK LIQUIDITY partner link (no wallet number needed), `https://` stripped (§3.3); posted via winbox LINE as "BL Insider" behind a Run card · evidence: RUN-20261223-0706-23d8, posted 14:07 TH and checked in the room screenshot · status: pending

@@ -1451,7 +1451,7 @@ def plan_and_run_drip(
                         dispatches.append(ok_evt)
                     else:
                         had_error = True
-                        err_msg = ((cp.stderr or cp.stdout or "").strip())[:500]
+                        err_msg = ((cp.stderr or cp.stdout or "").strip())[-500:]  # tail: the head is the infisical banner
                         ledger.record_delivery_result(
                             episode_id=ep_id,
                             platform="youtube",
@@ -1566,7 +1566,7 @@ def plan_and_run_drip(
                             dispatches.append(ok_evt)
                         else:
                             had_error = True
-                            err_msg = ((cp.stderr or cp.stdout or "").strip())[:500]
+                            err_msg = ((cp.stderr or cp.stdout or "").strip())[-500:]  # tail: the head is the infisical banner
                             ledger.record_delivery_result(
                                 episode_id=ep_id,
                                 platform="facebook",
@@ -1718,7 +1718,7 @@ def plan_and_run_drip(
                         dispatches.append(unv_evt)
                     else:
                         had_error = True
-                        err_msg = ((cp.stderr or cp.stdout or "").strip())[:500]
+                        err_msg = ((cp.stderr or cp.stdout or "").strip())[-500:]  # tail: the head is the infisical banner
                         ledger.record_delivery_result(
                             episode_id=ep_id,
                             platform="facebook",

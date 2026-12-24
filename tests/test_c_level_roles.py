@@ -269,8 +269,16 @@ def test_every_c_level_runs_the_org_standard_model() -> None:
     # is medium for every C-level since 2026-10-14 ~10:05 TH (CEO, replaces xhigh).
     off = {name: (r.get("model"), r.get("effort")) for name, r in POLICY["roles"].items()
            if r.get("level") == "c" and name != "ceo"
-           and (r.get("model"), r.get("effort")) != ("claude-opus-5-5[1m]", "medium")}
-    assert not off, f"C-level rows off the Opus 5.5 [1m] medium standard: {off}"
+           and (r.get("model"), r.get("effort")) != ("opus[1m]", "medium")}
+    assert not off, f"C-level rows off the latest-Opus [1m] medium standard: {off}"
+
+
+def test_no_role_pins_a_claude_version() -> None:
+    # CEO 2026-12-24: always the latest model. A row names the family; Claude Code
+    # resolves it to the newest release, so no row goes stale at the next one.
+    pinned = {f"{name}.{key}": r[key] for name, r in POLICY["roles"].items()
+              for key in ("model", "fallback_model") if str(r.get(key) or "").startswith("claude-")}
+    assert not pinned, f"roles pinned to a Claude version: {pinned}"
 
 
 @pytest.mark.parametrize("role_name,persona", [

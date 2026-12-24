@@ -692,7 +692,7 @@ def _launch_paseo(plan: dict) -> str:
     _claim_lock. A start Paseo cannot confirm keeps the claim; any other failure
     takes it back. Removes the tmux fields from the plan."""
     from lib.roles import PH_ROLE
-    from tools import paseo_ph
+    from tools import paseo_names, paseo_ph
     name, sid = plan.pop("tmux_session"), plan["session_id"]
     del plan["command"]
     lane, owner = plan["lane"], plan["owner"].split("-", 1)[1]
@@ -704,7 +704,7 @@ def _launch_paseo(plan: dict) -> str:
         model, effort = _ph_engine()
         effort = paseo_ph.thinking(model, effort)
         return paseo_ph.launch(sid, env=env, model=model, effort=effort,
-                               title=f"{roles.ph_display(lane)} #{sid} {plan['project']}",
+                               title=paseo_names.project_head(sid, lane, plan["project"]),
                                prompt=first_prompt(sid, lane, plan["project"], owner),
                                locks_dir=LOCKS_DIR)
     except paseo_ph.LaunchUnknown as e:

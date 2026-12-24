@@ -108,6 +108,11 @@ On Contabo: `bash scripts/spawn-ph.sh --host mac --runner paseo --project <Name>
   and `state/handoff/project_head-<sid>.md`.
 - Model and effort: the role's, passed to `paseo run`. An effort that Paseo does not offer for the model is
   left out, with a warning. The wrapper adds the fallback model.
+- Newest model (CEO, 24 Dec 2026): each time an org chat opens, the wrapper turns any `claude-opus-*` into
+  `opus[1m]`, `claude-sonnet-*` into `sonnet` and `claude-haiku-*` into `haiku`. claude's aliases follow each new
+  release; Paseo's own list does not. A model picked in the app while the chat is open runs as picked until the
+  chat opens again. claude ends with an error for a model it does not know. An alias only reaches a model that the
+  installed claude knows, so the claude of each unix user (root, sompong) has to be up to date.
 - Permissions: the wrapper removes Paseo's `--allow-dangerously-skip-permissions`, so bypass mode cannot be
   chosen in a Project Head chat.
 
@@ -126,6 +131,29 @@ Measured on the Mac, 23 Dec 2026, one short test chat, Claude to AGY and back: r
 guard and letters worked on both. AGY asks before each command that its own allow list lacks, so a Project Head
 there waits until someone answers in Paseo. A long chat and a real task on AGY are not tested. AGY stays off
 until the CTO decides otherwise.
+
+A C-level chat may run AGY only when `<paseo home>/org-agy-clevel-on` exists and `org-clevel-on` lists its role
+(#1061). This includes a chat that came through `tools/clevel_handover.py`, but only once its phase is `granted`:
+one that still learns stays on Claude.
+
+The COO may run AGY only when `<paseo home>/org-agy-coo-on` exists (default off). `coo.sh` then starts it as the user
+`sompong`, never as root, with the environment and the tool servers of the Claude chat. That user needs its own AGY
+login. The family gate is a Claude hook, so on AGY there is none; instead no message of the family reaches it:
+- SomPong's message bridge holds each event that is not the CEO's until the chat is on Claude again, and tells the CEO
+  once for each. Install that bridge version before you create the flag.
+- `coo-agy.py`, between Paseo and AGY, asks the inbox who sent each event. It refuses a prompt with a family message
+  and cuts those messages out of the old chat that Paseo adds after a switch. It fails closed.
+- AGY asks in the app before each tool, except `reply` (text only) and `skip` for an event of the CEO's, and `ask_ceo`.
+What Claude wrote about the family before the switch stays in the old chat, and AGY can read it. So can it read the
+COO's own files. After the switch back, the old chat that Paseo adds holds message tags, so the family gate treats
+Claude's first turn as the family's and asks the CEO more often.
+
+A refusal answers Paseo's opening ACP request with an error, so the app shows the reason and asks for Claude
+instead of "ACP connection closed".
+
+`clevel_handover back` opens tmux with the latest Claude conversation. Words said on AGY are not in it, so bring
+the state file up to date and switch the chat back to Claude before you run `back`. Paseo then hands over the tail of
+the chat, AGY's part included, once a message starts Claude; without that, only the state file has it.
 
 ## Identity, secrets and the switch of AI
 

@@ -315,6 +315,23 @@ def test_back_keeps_the_chosen_conversation(world, old, conversation):
         ho.back(world.h)
 
 
+def test_back_waits_for_paseo_and_changes_nothing_without_it(world, monkeypatch):
+    world.ready()
+    ho.switch(world.h)
+    world.paseo.answers["inspect"] = None
+    with pytest.raises(ho.Refused, match="nothing was changed"):
+        ho.back(world.h, wait_s=0)
+    assert phase_of(world) == "granted" and world.rooms == []
+    slept = []
+
+    def sleep(s):
+        slept.append(s)
+        world.paseo.answers.pop("inspect")      # it answers again
+    monkeypatch.setattr(ho.time, "sleep", sleep)
+    ho.back(world.h)
+    assert slept == [5] and world.rooms == [NAME]
+
+
 def test_cancel_leaves_the_old_session_alone(world):
     ho.begin(world.h)
     ho.cancel(world.h)
@@ -411,3 +428,28 @@ def test_the_wrapper_learner_then_role(ph_repo):  # noqa: F811
     r = open_chat()
     assert r.returncode == 0 and r.stdout.startswith(f"role={ROLE} "), r.stderr
     assert "--tools" not in r.stdout.splitlines()
+
+    # The role also goes along to AGY: only with its own flag, and only while the handover says granted.
+    paseo = ph_repo / "scripts" / "paseo"
+    (paseo / "agy-hooks" / ".agents").mkdir(parents=True, exist_ok=True)
+    (paseo / "agy-hooks" / ".agents" / "hooks.json").write_text("{}")
+    (paseo / "acp-default-mode.py").write_text(
+        "import os, sys; print(os.environ['CXO_ROLE'], os.environ['ORG_PASEO_CLEVEL'], *sys.argv[1:3])\n")
+
+    def open_agy(cli="agy", **extra):
+        env = {"PATH": os.environ["PATH"], "HOME": str(ph_repo), "ORG_PASEO_HOME": str(ph_repo), "ORG_HOST": "contabo",
+               "ORG_SINGLE_CLEVEL": "0", "ORG_DB_URL": "x", "ORG_PASEO_LEARNER": f"{NAME}-0a0a0a0a", **extra}
+        return subprocess.run(["bash", str(paseo / "org-other.sh"), cli, "acp"], capture_output=True, text=True,
+                              env=env, cwd=ph_repo, timeout=60)
+
+    r = open_agy()
+    assert r.returncode == 2 and "switched off for C-level" in r.stderr
+    (ph_repo / "org-agy-clevel-on").touch()
+    r = open_agy()
+    assert r.returncode == 0 and r.stdout.strip() == f"{ROLE} {SID} agy acp", r.stderr
+    assert open_agy("codex").returncode == 2 and open_agy(ORG_PASEO_COO="1").returncode == 2
+    assert open_agy(ORG_PASEO_LEARNER=f"{NAME}-ffffffff").returncode == 2
+    for value in ("learning", "switching", "cancelled"):
+        phase(value)
+        r = open_agy()
+        assert r.returncode == 2 and "not allowed" in r.stderr and not r.stdout

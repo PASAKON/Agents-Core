@@ -872,6 +872,23 @@ def _open_or_reuse_oa_page(
         lock_cm.__exit__(None, None, None)
 
 
+def _goto_signed_in(page: Any, url: str) -> None:
+    """Open the channel; when LINE signed us out, resume the login the browser remembers (never a password)."""
+    from lib.care.browser_sender import resume_line_sso
+
+    page.goto(url, timeout=45000)
+    page.wait_for_timeout(4800)
+    if "account.line.biz/login" not in (page.url or "").lower():
+        return
+    try:
+        resume_line_sso(page)
+    except Exception:  # noqa: BLE001 -- the caller then reports "not signed in"
+        return
+    if "/login" not in (page.url or "").lower():
+        page.goto(url, timeout=45000)
+        page.wait_for_timeout(4800)
+
+
 def fetch_oa_list_local(
     *,
     limit: int = 20,
@@ -895,8 +912,7 @@ def fetch_oa_list_local(
         page.wait_for_timeout(400 if shared_session is not None else 1200)
         body_txt = page.locator("body").inner_text()
         if profile.channel_display_name not in body_txt:
-            page.goto(profile.oa_chat_url, timeout=45000)
-            page.wait_for_timeout(4800)
+            _goto_signed_in(page, profile.oa_chat_url)
             body_txt = page.locator("body").inner_text()
             if profile.channel_display_name not in body_txt:
                 return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel", "threads": []}
@@ -993,8 +1009,7 @@ def _read_oa_chat(
         page.wait_for_timeout(300 if shared_session is not None else 1000)
         body_txt = page.locator("body").inner_text()
         if profile.channel_display_name not in body_txt:
-            page.goto(profile.oa_chat_url, timeout=45000)
-            page.wait_for_timeout(4800)
+            _goto_signed_in(page, profile.oa_chat_url)
             body_txt = page.locator("body").inner_text()
             if profile.channel_display_name not in body_txt:
                 return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel"}

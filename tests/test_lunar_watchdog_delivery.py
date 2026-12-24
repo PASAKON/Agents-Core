@@ -109,7 +109,7 @@ def test_one_bad_case_does_not_stop_the_others(tmp_path, capsys):
             raise TypeError("private " + "words")
         return {"ok": True}
 
-    res = wd.run_goal_watchdog(store, live_send=False, deliver_fn=deliver)
+    res = wd.run_goal_watchdog(store, live_send=True, deliver_fn=deliver)
     assert (res["ok"], res["errors"], res["proactive_messages_sent"]) == (True, 1, 1)
     logged = capsys.readouterr().err
     assert "TypeError" in logged and "private words" not in logged
@@ -119,7 +119,7 @@ def test_one_bad_case_does_not_stop_the_others(tmp_path, capsys):
 def test_unconfirmed_send_is_never_retried(tmp_path):
     store = _crm(tmp_path, ["synth_maybe"])
     letters = []
-    res = wd.run_goal_watchdog(store, live_send=False, notify_coo_fn=letters.append,
+    res = wd.run_goal_watchdog(store, live_send=True, notify_coo_fn=letters.append,
                                deliver_fn=lambda **k: {"ok": False, "code": "send_unconfirmed"})
     assert res["send_unconfirmed"] == 1 and len(letters) == 1
     assert store.list_due_goal_cases(now_iso=_iso(timedelta(days=30)), limit=10) == []

@@ -254,11 +254,11 @@ def thinking(model: str | None, effort: str | None) -> str | None:
 
 
 def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
-           effort: str | None = None, locks_dir: Path | None = None, role: str = PH) -> str:
+           effort: str | None = None, locks_dir: Path | None = None, role: str = PH, cwd: Path = ROOT) -> str:
     """Start the agent and record it in the claim file. Returns the agent id."""
     path = claim_path(sid, locks_dir, role)
     _write_claim(path, f"label:{sid}")
-    args = ["run", "--no-wait", "--json", "--cwd", str(ROOT), "--provider", "claude",
+    args = ["run", "--no-wait", "--json", "--cwd", str(cwd), "--provider", "claude",
             "--mode", "auto", "--title", title,
             "--label", f"org.sid={sid}", "--label", f"org.role={role}"]
     if model:
@@ -280,6 +280,8 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
             raise LaunchUnknown("paseo run did not confirm the start and the daemon cannot say whether "
                                 "an agent exists")
     _write_claim(path, aid)
+    from tools import paseo_names
+    paseo_names.give(aid, title)
     return aid
 
 
@@ -302,6 +304,8 @@ def tell_restarted(gap_s: float = 20, wait_s: float = 900) -> int:
     failed = 0
     for path in sorted(LOCKS_DIR.glob("*.paseo")):
         role, _, sid = path.stem.rpartition("-")
+        if role == "coo":
+            continue  # untagged text would run with the CEO's rights; its bridge sends the open messages again
         got = wake(sid, RESTARTED, role=role)
         print(f"[paseo_ph] {role}-{sid}: {'told' if got else 'closed' if got is None else 'NOT told'}")
         failed += got is False
