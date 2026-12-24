@@ -27,7 +27,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 STATE = Path("/opt/MoonieXHQ/Work/MoonieXCare/approved")
-MAX_BUBBLES = 5
+MAX_BUBBLES = 6
 MAX_CHARS = 1000
 OPENCHATS = ("BLACK LIQUIDITY",)
 WIN_REPO = r"C:\Users\passg\MoonieXHQ\Projects\MoonieX\LineAutomation"
@@ -57,6 +57,8 @@ def problems(a: argparse.Namespace) -> str:
     if a.channel == "openchat":
         if a.group not in OPENCHATS:
             return f"--group is one of {', '.join(OPENCHATS)}"
+        if any("\n" in t for t in texts):
+            return "an OpenChat --text is one line; the poster sends each line as its own bubble"
         if not a.mention.strip():
             return "--mention needs the member's name as OpenChat shows it"
     elif not a.name.strip() or not a.after.strip():
@@ -142,7 +144,7 @@ def run_oa(a: argparse.Namespace, state: Path) -> str:
 def openchat_job(a: argparse.Namespace, win_dir: str, md5: str, now: datetime) -> dict[str, Any]:
     return {
         "mode": "post", "group": a.group, "text_file": win_dir + "\\message.txt", "expect_md5": md5.upper(),
-        "raw": True, "adhoc": True, "screen_guard": True, "on_game": "wait",
+        "raw": True, "split_bubbles": True, "adhoc": True, "screen_guard": True, "on_game": "wait",
         "deadline": (now + timedelta(minutes=40)).isoformat(), "slot_name": "approved reply", "mention": a.mention.strip(),
         "max_attempts": 3, "retry_interval_sec": 60, "post_id": int(now.strftime("%Y%m%d%H%M")),
         "shot_dir": win_dir + "\\shots", "result_json": win_dir + "\\result.json", "env_file": WIN_REPO + "\\.env",

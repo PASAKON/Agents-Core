@@ -100,7 +100,7 @@ def test_the_card_line_carries_every_word_and_parses_back(capsys):
     ["openchat", "--group=BLACK LIQUIDITY", "--mention= ", "--text=x"],
     ["oa", "--account=mooniex", "--name=A", "--after=b", "--text=x\u202ey"],
     ["oa", "--account=mooniex", "--name=A", "--after=b", "--text= x"],
-    ["oa", "--account=mooniex", "--name=A", "--after=b", *["--text=x"] * 6],
+    ["oa", "--account=mooniex", "--name=A", "--after=b", *["--text=x"] * 7],
 ])
 def test_a_reply_that_cannot_be_shown_or_placed_is_refused(argv, tmp_path):
     assert car.main(["card", *argv]) == 2
@@ -143,3 +143,9 @@ def test_openchat_failure_is_said_plainly(tmp_path, monkeypatch, capsys, result,
 def test_the_openchat_job_waits_for_a_free_screen_and_needs_the_mention():
     job = car.openchat_job(car.parse(OPENCHAT), r"C:\j", "ab", datetime(2026, 12, 25, tzinfo=timezone.utc))
     assert job["screen_guard"] is True and job["on_game"] == "wait" and job["mention"] == "สมาชิก" and job["expect_md5"] == "AB"
+
+
+def test_openchat_sends_each_text_as_its_own_bubble_and_refuses_a_line_break():
+    job = car.openchat_job(car.parse(OPENCHAT), r"C:\j", "ab", datetime(2026, 12, 25, tzinfo=timezone.utc))
+    assert job["split_bubbles"] is True
+    assert "one line" in car.problems(car.parse([*OPENCHAT, "--text", "a\nb"]))

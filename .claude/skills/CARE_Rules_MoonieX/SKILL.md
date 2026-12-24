@@ -20,6 +20,7 @@ improved_by:
   - {role: coo, date: "2026-12-19", what: "CEO rulings Q-20261218-1925-e9cd & 2026-12-19 02:34 TH: (1) 75-90s typing-settle debounce + max 1 holding ack per open escalation (stay read-silent on follow-up lines until real verified answer arrives, zero repeated 'ได้รับ... เดี๋ยวแอดมินตรวจสอบ...' bubbles); (2) once CEO approves a customer's net back-pay figure, attach the strictly redacted customer-only breakdown screenshot alongside the QR request (zero IB commission/reward, zero %, zero other clients)"}
   - {role: coo, date: "2026-12-19", what: "CEO governance ruling 2026-12-19 17:47 TH: LuNar Agno may use Exness API and XM API (+ winbox:9286 CDP fallback) strictly in Read-Only redacted scope via org-lunar-gateway; ALL write/partner-move/plan-change/withdrawal/payout actions are strictly forbidden in LuNar and MUST escalate to main C-level sessions (COO Mac AGY or Contabo Claude, plus CFO for any money/payout amounts) -> RunCard for CEO approval"}
   - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 22:30 TH: Rebate-Error & Remediation SOP, steps 0-4; a customer never hears lots, so the lot breakdown in the back-pay flow is superseded"}
+  - {role: cto, date: "2026-12-25", what: "CEO ruling 2026-12-25 (via COO): the answer for a rebate asked for on an old account opened before the partner move"}
 aka: [CARE_Playbook_MoonieX, CARE_Protocol_Playbook, COO_Rules_MoonieXCare]
 ---
 
@@ -59,7 +60,7 @@ the history first.
 ## 1 · Rebates & back-pay (CEO 27–28 Nov 2026)
 
 - **HARD — never state a rebate percentage** (not 50%, not 30%). Say only "เรามีรีเบตคืนให้ครับ". **Why hard:** broker IB compliance and variable campaign tiers forbid quoting public or fixed rebate percentages in OA replies (CEO 27 Nov 2026).
-  Internal, COO/CEO only: MNVIP30 pays the client 50% by default; manual back-pay = 30% of our affiliate commission.
+  The internal figures stay in the COO's private notes: this repo is public.
 - **HARD — never state an amount** (rebate, back-pay, commission) until the CEO has approved that exact amount.
   **Why hard:** quoting a figure and lowering it later breaks trust. Old chats where he quoted amounts or per-lot figures are
   superseded; per-lot figures wait for his ruling.
@@ -126,6 +127,12 @@ approved the refund and the customer has sent the email in the private chat, rai
 USD only: no baht figure, no lots, no `%`. Check first that the MT5 on the card is the port the customer means. He attaches the
 slip and taps; fetch it with `ask_run.py slip <Q-id> --out <path>`, hide his own name, email and account on it, and send it in
 the private chat only. The email appears on the card and nowhere else (no repo, no group, no public log).
+
+**A rebate asked for on an OLD account, opened before the customer moved under us (CEO 2026-12-25).** Check first that the
+number is not under us (`partner_client` or the verify tool returns nothing); never send this on a guess. Then send his text:
+`"ถ้าเป็นบัญชีเก่าก่อนย้าย partner มา แอดมินไม่สามารถตรวจสอบย้อนหลังได้เลยครับ เพราะแอดมินจะมีเฉพาะข้อมูลตั้งแต่เริ่มสมัครหรือย้าย partner มาเท่านั้น ถ้าอยากได้ rebate ย้อนหลังอาจจะต้องติดต่อ partner ท่านเก่าที่ดูแลบัญชีของคุณอยู่ครับ หากต้องการรับรีเบตต่อจากนี้ สามารถโอนเงินภายในมาเทรดในพอร์ตใหม่ที่ผูกกับเราแล้วได้เลยครับ ไม่ต้องสมัครใหม่"`
+The last sentence ("หากต้องการรับรีเบตต่อจากนี้ …") goes out only when the customer already has a port bound to us. With none,
+stop before it and give the partner-change steps. In a group, leave out every account number.
 
 **Step 4 · Stop it happening again.** Move the account into its channel's group (a CEO card, because it changes customer
 money). Fix the cause in the code. Look for other accounts with the same fault. Write the lesson here.
