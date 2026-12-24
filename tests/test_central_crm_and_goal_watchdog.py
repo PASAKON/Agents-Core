@@ -689,3 +689,36 @@ def test_ceo_1823_public_comment_code_cap_zero_code_word_1st_strike_and_pct_rule
     assert "สัดส่วนที่สูงมากของค่าสเปรดทั้งหมด" in d_never.reply_text
 
 
+
+
+def test_goal_watchdog_without_live_send_changes_nothing_and_the_live_run_still_sends(tmp_path: Path) -> None:
+    store = CentralCrmStore(sqlite_path=tmp_path / "crm_dry.sqlite3")
+    for uid, patch in (
+        ("@waits_for_mail", {"broker": "exness", "route": "change_partner", "stage": "steps_sent",
+                             "blocker_code": "exness_pending_3d_approval", "exness_approval_status": "pending_3d"}),
+        ("@waits_for_trade", {"broker": "exness", "stage": "verified_active", "mt5_account_id": "55443322"}),
+    ):
+        store.upsert_turn({"ts": "2026-12-15T11:00:00Z", "platform": "tiktok_dm",
+                           "channel_slug": "black_liquidity", "platform_user_id": uid,
+                           "display_name": uid, "crm_patch": patch})
+    now = "2026-12-20T12:30:00Z"
+    before = store.list_due_goal_cases(now_iso=now, limit=10)
+    assert len(before) == 2
+    alerts: list[str] = []
+    signal = lambda **kw: {"ok": True, "lots": 1.0, "traded": True, "rebate_active": False}  # noqa: E731
+    dry = run_goal_watchdog(store, now_iso=now, live_send=False, broker_signal_fn=signal,
+                            notify_coo_fn=lambda body: alerts.append(body) or True)
+    assert dry["ok"] is True and dry["live_send"] is False
+    assert dry["due_inspected"] == 2 and dry["errors"] == 0 and dry["proactive_messages_sent"] >= 1
+    assert store.list_due_goal_cases(now_iso=now, limit=10) == before
+    assert alerts == []
+
+    sent: list[str] = []
+
+    def deliver(**kw: Any) -> dict[str, Any]:
+        sent.append(kw["platform_user_id"])
+        return {"ok": True}
+
+    run_goal_watchdog(store, now_iso=now, live_send=True, broker_signal_fn=signal, deliver_fn=deliver)
+    assert "@waits_for_mail" in sent
+    assert store.list_due_goal_cases(now_iso=now, limit=10) != before

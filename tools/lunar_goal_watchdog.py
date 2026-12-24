@@ -568,6 +568,23 @@ def _deliver_with_cross_platform_fallback(
     return {**primary, "used_cross_platform_fallback": False}
 
 
+class _ReadOnlyCrm:
+    """The CRM of a run that sends nothing: reads go through, no turn is recorded. A trial run used to
+    record each follow-up as sent, so the customer never got the real one."""
+
+    def __init__(self, store: CentralCrmStore) -> None:
+        self._store = store
+
+    def list_due_goal_cases(self, **kw: Any) -> list[dict[str, Any]]:
+        return self._store.list_due_goal_cases(**kw)
+
+    def get_linked_identities(self, customer_id: str) -> list[dict[str, Any]]:
+        return self._store.get_linked_identities(customer_id)
+
+    def upsert_turn(self, turn: Mapping[str, Any]) -> dict[str, Any]:
+        return {}
+
+
 def run_goal_watchdog(
     crm_store: CentralCrmStore,
     *,
@@ -579,7 +596,12 @@ def run_goal_watchdog(
     deliver_fn: Callable[..., dict[str, Any]] = _default_deliver_message,
     notify_coo_fn: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
-    """Process due Goal Engine cases across the Silent Read-Only Broker API lane and Proactive Care lane."""
+    """Process due Goal Engine cases across the Silent Read-Only Broker API lane and Proactive Care lane.
+
+    With `live_send=False` it only reports: no message, no CRM change, no alert to the COO."""
+    if not live_send:
+        crm_store = _ReadOnlyCrm(crm_store)  # type: ignore[assignment]
+        notify_coo_fn = None
     ref_iso = str(now_iso or _utc_now_iso()).strip()
     ref_dt = _parse_iso_utc(ref_iso) or datetime.now(timezone.utc)
     _action_priority = {
