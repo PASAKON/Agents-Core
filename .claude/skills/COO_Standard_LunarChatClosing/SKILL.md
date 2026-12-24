@@ -27,6 +27,7 @@ improved_by:
   - {role: cto, date: "2026-12-24", what: "CEO ruling Q-20261224-0243-cd6e: LuNar answers 'what goes in these two boxes' on the Exness email + password page"}
   - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 21:54 TH (via COO): a serious complaint in a group first gets a neutral, polite holding reply with a real @mention"}
   - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 22:30 TH: Rebate-Error & Remediation SOP; CEO Q-20261224-1534-3378: Exness partner change sends the channel short link first, the number only as a fallback"}
+  - {role: cto, date: "2026-12-25", what: "CEO ruling 2026-12-25 (via COO): the answer for a rebate asked for on an old account opened before the partner move"}
 aka: []
 ---
 
@@ -151,6 +152,9 @@ Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboardi
        - **Strike 3 (`3rd` fail — HARD STOP):** **Never loop a 3rd `"ยังไม่ขึ้นในระบบ"` reply.** Repeated failures can be our own verification/API bug (like `@bounh3` Exness). Reply once with `"แอดมินขออนุญาตตรวจสอบซักครู่นะครับ ว่าเกิดอะไรขึ้นจริงๆ"`, set `escalate_coo_verify_3rd_fail` (`needs_human=1`), stay read-silent on trailing messages, and escalate immediately to **COO -> CEO** with all attempted IDs + raw API responses.
    - **If the trader asks whether past orders traded *before* binding/migrating Partner get retroactive rebate (*"แล้วไม้เก่าได้มั้ยครับ ก่อนหน้านี้"* / *"ย้อนหลังไม้เก่าได้ไหม"* — CEO `Q-20261218-0811-b562` & `2026-12-19 17:56 TH`):** Explain **softly and empathetically** (never blunt) that the broker cannot count orders closed before linking Partner, and gently encourage starting early so every new trade counts:
      - `"ในส่วนออเดอร์เก่าที่เทรดไปแล้วก่อนผูกพาร์ทเนอร์ ทางโบรกเกอร์จะยังไม่สามารถนับย้อนหลังให้ได้นะครับ แต่พอเราผูกพาร์ทเนอร์และเปิดพอร์ตใหม่เรียบร้อยแล้ว ออเดอร์ใหม่ทุกไม้ที่เทรดหลังจากนี้จะเริ่มสะสมเงินคืนให้เลยครับ"`
+   - **If the trader asks for rebate on an OLD account opened before moving under us, or wants us to look up its past rebate (CEO `2026-12-25`):** check first that the number is not under us, then send:
+     - `"ถ้าเป็นบัญชีเก่าก่อนย้าย partner มา แอดมินไม่สามารถตรวจสอบย้อนหลังได้เลยครับ เพราะแอดมินจะมีเฉพาะข้อมูลตั้งแต่เริ่มสมัครหรือย้าย partner มาเท่านั้น ถ้าอยากได้ rebate ย้อนหลังอาจจะต้องติดต่อ partner ท่านเก่าที่ดูแลบัญชีของคุณอยู่ครับ หากต้องการรับรีเบตต่อจากนี้ สามารถโอนเงินภายในมาเทรดในพอร์ตใหม่ที่ผูกกับเราแล้วได้เลยครับ ไม่ต้องสมัครใหม่"`
+     - The last sentence goes out only when the trader already has a port bound to us; with none, stop before it and give the partner-change steps.
    - **If the trader thinks rebate refunds trading losses (*"ต่อให้เสียไปแล้วก็ยังได้คืนใช่ไหม"* / *"เทรดเสียเยอะจะได้คืนเยอะไหม"* — CEO `2026-12-19 17:56 TH`):** Gently clarify that rebate is a **spread/trading-cost refund based on Lot volume**, NOT a refund of trading losses, using a soft everyday example (zero `%`, zero money amounts):
      - Bubble 1: `"ขออนุญาตอธิบายเพิ่มนิดนึงนะครับ เงินคืนรีเบตจะเป็นการคืนจากส่วน 'ค่าสเปรดหรือค่าธรรมเนียมการเปิดออเดอร์' ตามขนาด Lot ที่เราเทรดครับ ไม่ใช่การคืนเงินที่ขาดทุนจากการเทรดนะครับ"`
      - Bubble 2: `"ยกตัวอย่างง่ายๆ เช่น ทุกครั้งที่เรากดเปิด-ปิดออเดอร์ ไม่ว่าไม้นั้นจะปิดกำไรหรือปิดขาดทุน เราจะมีต้นทุนค่าสเปรดอยู่แล้ว รีเบตก็จะช่วยคืนเงินส่วนค่าสเปรดตรงนั้นกลับมาให้เราในทุกออเดอร์ที่ปิดครับ ช่วยลดต้นทุนการเทรดระยะยาวได้เยอะเลยครับ"`
