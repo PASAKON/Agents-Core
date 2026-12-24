@@ -45,6 +45,8 @@ def _isolated_db(monkeypatch, tmp_path):
     with db_mod.get_conn() as conn:
         conn.execute("CREATE VIEW coo_respawn_events AS SELECT id, kind, payload, ts "
                      "FROM events WHERE kind IN ('coo_respawn_request', 'coo_respawn_done')")
+        conn.execute("CREATE VIEW coo_letter_events AS SELECT id, kind, payload, ts "
+                     "FROM events WHERE kind IN ('coo_letter_request', 'coo_letter_done')")
     for var in ("CTO_SESSION_ID", "CXO_SESSION_ID", "CXO_ROLE"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("ORG_CHARTER_GATE", "off")
@@ -95,6 +97,16 @@ def test_sql_trigger_lists_exactly_the_policy_roles():
     m = re.search(r"NEW\.role NOT IN \(([^)]*)\)", sql)
     assert m, "the tasks guard's role list moved: update this test with it"
     assert tuple(re.findall(r"'([a-z_]+)'", m.group(1))) == coo_policy.COO_WORKER_ROLES
+    start = sql.index("IF NEW.kind = 'coo_letter_request' THEN")
+    letter_block = sql[start:sql.index("RETURN NEW;", start)]
+    role_m = re.search(r"\(NEW\.payload::jsonb ->> 'role'\) IN \(([^)]*)\)", letter_block)
+    assert role_m and tuple(re.findall(r"'([a-z_]+)'", role_m.group(1))) == coo_policy.COO_LETTER_ROLES
+    kind_m = re.search(r"\(NEW\.payload::jsonb ->> 'kind'\) IN \(([^)]*)\)", letter_block)
+    assert kind_m and tuple(re.findall(r"'([a-z_]+)'", kind_m.group(1))) == coo_policy.COO_LETTER_KINDS
+    subj_m = re.search(r"->> 'subject'\), 0\) NOT BETWEEN 1 AND (\d+)", letter_block)
+    assert subj_m and int(subj_m.group(1)) == coo_policy.COO_LETTER_SUBJECT_MAX
+    msg_m = re.search(r"->> 'message'\), 0\) NOT BETWEEN 1 AND (\d+)", letter_block)
+    assert msg_m and int(msg_m.group(1)) == coo_policy.COO_LETTER_MESSAGE_MAX
     assert "PASSWORD '" not in sql.upper()   # never a literal in this file
 
 
@@ -687,7 +699,7 @@ def test_sql_order_mirror_proof_cases_and_privilege_lists():
     assert {f"project_events.{c}:INSERT" for c in EVENT_INSERT_COLS} <= tokens
     assert not {t for t in tokens if t.startswith(("orders.", "project_events.")) and t.endswith(":REFERENCES")}
     assert ("'tasks', 'coo_respawn_events', 'c_level_sessions', 'live_hosts', 'live_sessions', 'orders', "
-            "'projects', 'milestones', 'session_heartbeats', 'project_events')") in flat
+            "'projects', 'milestones', 'session_heartbeats', 'project_events', 'coo_letter_events')") in flat
     assert "session_heartbeats and project_events, nothing destructive" in flat
     # The behavioural proof: a separate block, so the audit / field-note proof above it is untouched.
     proof = sql.split("DO $orders_proof$")[1].split("$orders_proof$;")[0]
@@ -1169,10 +1181,11 @@ def test_field_note_cap_is_per_session_per_hour(skills, monkeypatch):
 
 
 def test_gate_serves_the_two_new_ops_and_no_others_were_added():
-    assert {"audit_append", "field_note"} <= set(coo_gate.OPS)
+    assert {"audit_append", "field_note", "clevel_letter", "letter_status"} <= set(coo_gate.OPS)
     assert set(coo_gate.OPS) == {"ping", "set_charter", "create_task", "delegate_task", "get_task",
                                  "list_tasks", "close_task", "live_sessions", "respawn_clevel",
-                                 "respawn_status", "audit_append", "field_note",
+                                 "respawn_status", "clevel_letter", "letter_status",
+                                 "audit_append", "field_note",
                                  "order_open", "order_close", "portfolio"}
 
 
@@ -1669,3 +1682,436 @@ def test_sql_portfolio_proof_reads_each_table_and_refuses_every_write():
     # The blocks that were here before are as they were: the audit / field-note loop and the orders proof.
     assert "DO $orders_proof$" in sql and sql.index("DO $orders_proof$") < sql.index("DO $portfolio_proof$")
     assert sql.index("$portfolio_proof$;") < sql.index("\\echo org_coo: role, grants and row guards are in place")
+
+
+# --------------------------------------------------------------------------- C-level letters (#1074)
+
+def _letter(**over) -> dict:
+    req = {
+        "op": "clevel_letter",
+        "session_id": SID,
+        "role": "cto",
+        "kind": "question",
+        "subject": "Build check",
+        "message": "Can you review the PR?",
+    }
+    req.update(over)
+    return coo_gate.handle(req, 994)
+
+
+def _letter_events(kind="coo_letter_request") -> list[dict]:
+    with db_mod.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, task_id, actor, kind, payload, ts FROM events WHERE kind=? ORDER BY id ASC",
+            (kind,),
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["payload"] = json.loads(d["payload"]) if isinstance(d["payload"], str) else d["payload"]
+        out.append(d)
+    return out
+
+
+def test_letter_policy_constants_and_checks():
+    assert coo_policy.COO_LETTER_ROLES == ("cto", "cmo", "cfo")
+    assert coo_policy.COO_LETTER_KINDS == ("question", "blocker", "report", "fyi")
+    assert coo_policy.COO_LETTER_SUBJECT_MAX == 120
+    assert coo_policy.COO_LETTER_MESSAGE_MAX == 2000
+    assert coo_policy.COO_LETTER_WINDOW_S == 3600
+    assert coo_policy.COO_LETTER_MAX_PER_WINDOW == 10
+    assert issubclass(coo_policy.CooLetterRefused, coo_policy.CooRoleRefused)
+    for role in coo_policy.COO_LETTER_ROLES:
+        for kind in coo_policy.COO_LETTER_KINDS:
+            coo_policy.check_letter(role, kind)
+    for bad_role in ("cgo", "coo", "ceo", "project_head", "developer", "CTO", ""):
+        with pytest.raises(coo_policy.CooLetterRefused):
+            coo_policy.check_letter(bad_role, "question")
+    for bad_kind in ("order", "ask", "message", "answer", "QUESTION", ""):
+        with pytest.raises(coo_policy.CooLetterRefused):
+            coo_policy.check_letter("cto", bad_kind)
+
+
+@pytest.mark.parametrize("stamp", ["2026-10-26T05:00:01Z", "invalid", "", None])
+def test_letter_rate_limit_fails_closed_on_unparseable_or_future_timestamps(stamp):
+    rows = [
+        {"id": i, "kind": "coo_letter_request", "payload": {"by_session": SID}, "ts": "2026-10-26T03:30:00Z"}
+        for i in range(1, 10)
+    ]
+    rows.append({"id": 10, "kind": "coo_letter_request", "payload": {"by_session": SID}, "ts": stamp})
+    reason = coo_policy.letter_rate_limit_reason(rows, SID, "2026-10-26T04:00:00Z")
+    assert reason is not None and "rate limit" in reason
+    # Rows from another COO session and coo_letter_done rows do not count against SID.
+    other = [
+        {"id": 10, "kind": "coo_letter_request", "payload": {"by_session": "other-coo"}, "ts": stamp},
+        {"id": 11, "kind": "coo_letter_done", "payload": {"request_id": 1, "ok": True}, "ts": stamp},
+    ]
+    assert coo_policy.letter_rate_limit_reason(rows[:9] + other, SID, "2026-10-26T04:00:00Z") is None
+
+
+def test_letter_gate_queues_valid_requests_and_scopes_status_to_same_coo_session():
+    db_mod.register_cxo_session("coo", "cooother", "contabo")
+    db_mod.register_cxo_session("cto", "ctosess1", "contabo")
+    out = _letter(role="cmo", kind="report", subject="Weekly cut", message="All cuts reviewed.")
+    assert out["ok"] is True and out["queued"] is True and out["role"] == "cmo"
+    req_id = out["request_id"]
+    assert isinstance(req_id, int) and req_id >= 1
+    (ev,) = _letter_events("coo_letter_request")
+    assert ev["id"] == req_id and ev["task_id"] is None and ev["actor"] == "coo_gate"
+    assert ev["payload"] == {
+        "by_session": SID,
+        "kind": "report",
+        "message": "All cuts reviewed.",
+        "role": "cmo",
+        "subject": "Weekly cut",
+    }
+
+    pending = coo_gate.handle({"op": "letter_status", "session_id": SID, "request_id": req_id}, 994)
+    assert pending == {"ok": True, "request_id": req_id, "done": False}
+
+    # Another COO session, a non-COO session, missing session_id, or extra keys cannot read it.
+    other_coo = coo_gate.handle({"op": "letter_status", "session_id": "cooother", "request_id": req_id}, 994)
+    assert other_coo["ok"] is False and "not found" in other_coo["error"]
+    non_coo = coo_gate.handle({"op": "letter_status", "session_id": "ctosess1", "request_id": req_id}, 994)
+    assert non_coo["ok"] is False and "not a coo session" in non_coo["error"]
+    no_sid = coo_gate.handle({"op": "letter_status", "request_id": req_id}, 994)
+    assert no_sid["ok"] is False
+    extra_st = coo_gate.handle({"op": "letter_status", "session_id": SID, "request_id": req_id, "host": "mac"}, 994)
+    assert extra_st["ok"] is False and "host" in extra_st["error"]
+
+    with db_mod.get_conn() as conn:
+        db_mod.log_event(
+            conn, None, "coo_dispatch", "coo_letter_done",
+            {"request_id": req_id, "role": "cmo", "ok": True, "reason": "delivered", "sid": "hidden"},
+        )
+    done = coo_gate.handle({"op": "letter_status", "session_id": SID, "request_id": req_id}, 994)
+    assert done == {"ok": True, "request_id": req_id, "done": True, "letter_ok": True, "reason": "delivered"}
+    assert "sid" not in done and "role" not in done and "event" not in done
+
+
+@pytest.mark.parametrize("over,needle", [
+    ({"target_session_id": "abcd1234"}, "target_session_id"),
+    ({"to_session": "abcd1234"}, "to_session"),
+    ({"sid": "abcd1234"}, "sid"),
+    ({"host": "contabo"}, "host"),
+    ({"spawn": True}, "spawn"),
+    ({"prio": "urgent"}, "prio"),
+    ({"priority": "urgent"}, "priority"),
+    ({"from": "ceo"}, "from"),
+    ({"role": "cgo"}, "refused"),
+    ({"role": "coo"}, "refused"),
+    ({"role": "ceo"}, "refused"),
+    ({"role": "developer"}, "refused"),
+    ({"role": "project_head"}, "refused"),
+    ({"role": "CTO"}, "refused"),
+    ({"role": ""}, "role is required"),
+    ({"role": None}, "role is required"),
+    ({"kind": "order"}, "refused"),
+    ({"kind": "ask"}, "refused"),
+    ({"kind": "message"}, "refused"),
+    ({"kind": "answer"}, "refused"),
+    ({"kind": "QUESTION"}, "refused"),
+    ({"kind": ""}, "kind is required"),
+    ({"kind": None}, "kind is required"),
+    ({"subject": "s" * 121}, "longer than 120"),
+    ({"message": "m" * 2001}, "longer than 2000"),
+    ({"subject": "x" * 109 + " password=a"}, "longer than 120"),
+    ({"subject": ""}, "subject is required"),
+    ({"subject": "   "}, "subject is required"),
+    ({"subject": "\x00"}, "subject is required"),
+    ({"message": ""}, "message is required"),
+    ({"message": "   "}, "message is required"),
+    ({"message": "\x00"}, "message is required"),
+    ({"session_id": "nosuchsess"}, "not a coo session"),
+    ({"session_id": ""}, "session_id is required"),
+])
+def test_letter_gate_refuses_bad_requests_and_never_cuts_silently(over, needle):
+    db_mod.register_cxo_session("cto", "ctosess1", "contabo")
+    out = _letter(**over)
+    assert out["ok"] is False and needle in out["error"], (over, out)
+    bad_cto = _letter(session_id="ctosess1")
+    assert bad_cto["ok"] is False and "not a coo session" in bad_cto["error"]
+    assert _letter_events("coo_letter_request") == []
+
+
+def test_letter_gate_accepts_exact_cap_lengths_without_cutting():
+    subj = "s" * 120
+    msg = "m" * 2000
+    out = _letter(subject=subj, message=msg)
+    assert out["ok"] is True
+    (ev,) = _letter_events("coo_letter_request")
+    assert ev["payload"]["subject"] == subj and len(ev["payload"]["subject"]) == 120
+    assert ev["payload"]["message"] == msg and len(ev["payload"]["message"]) == 2000
+
+
+def test_letter_gate_refuses_11th_letter_in_an_hour():
+    db_mod.register_cxo_session("coo", "coo-two", "contabo")
+    t0 = "2026-10-26T04:00:00+00:00"
+    with db_mod.get_conn() as conn:
+        for i in range(10):
+            conn.execute(
+                "INSERT INTO events (task_id, actor, kind, payload, ts) "
+                "VALUES (NULL, 'coo_gate', 'coo_letter_request', ?, ?)",
+                (
+                    json.dumps({
+                        "by_session": SID,
+                        "role": "cto",
+                        "kind": "fyi",
+                        "subject": f"s{i}",
+                        "message": "m",
+                    }),
+                    f"2026-10-26T04:{i:02d}:00+00:00",
+                ),
+            )
+    with pytest.raises(coo_gate.Refused, match="rate limit"):
+        coo_gate.op_clevel_letter(
+            {
+                "op": "clevel_letter",
+                "session_id": SID,
+                "role": "cto",
+                "kind": "fyi",
+                "subject": "s10",
+                "message": "m",
+            },
+            994,
+            now="2026-10-26T04:30:00+00:00",
+        )
+    assert len(_letter_events("coo_letter_request")) == 10
+    # Another COO session has its own 10/hour budget.
+    other = coo_gate.op_clevel_letter(
+        {
+            "op": "clevel_letter",
+            "session_id": "coo-two",
+            "role": "cfo",
+            "kind": "question",
+            "subject": "budget",
+            "message": "status?",
+        },
+        994,
+        now="2026-10-26T04:30:00+00:00",
+    )
+    assert other["queued"] is True
+    # After one hour passes, SID can send again.
+    later = coo_gate.op_clevel_letter(
+        {
+            "op": "clevel_letter",
+            "session_id": SID,
+            "role": "cto",
+            "kind": "fyi",
+            "subject": "aged-out",
+            "message": "ok now",
+        },
+        994,
+        now="2026-10-26T05:15:00+00:00",
+    )
+    assert later["queued"] is True
+
+
+def test_letter_gate_redacts_secret_shaped_text_and_omits_body_from_coo_audit():
+    tok1 = _fake("ghp_", "Ab1" * 13)
+    tok2 = _fake("sk-ant-", "Qq7" * 15)
+    pw = "Sup3rS3cretPw"
+    out = _letter(
+        subject=f"Check token {tok1}",
+        message=f"Found {tok2} and postgresql://org:{pw}@db.example:5432/org in logs",
+    )
+    assert out["ok"] is True
+    (ev,) = _letter_events("coo_letter_request")
+    stored_blob = json.dumps(ev["payload"])
+    for secret in (tok1, tok2, pw):
+        assert secret not in stored_blob
+    assert "<redacted>" in ev["payload"]["subject"]
+    assert "<redacted>" in ev["payload"]["message"] and "***" in ev["payload"]["message"]
+
+    # Audit rows for send_to_clevel never copy the full message text.
+    body_marker = "confidential-peer-letter-body-never-copied-to-audit"
+    audit_in = json.dumps({
+        "role": "cto",
+        "kind": "question",
+        "subject": f"subj {tok1}",
+        "message": body_marker,
+    })
+    assert _audit(tool="mcp__org__send_to_clevel", input=audit_in)["ok"] is True
+    audit_stored = _rows("coo_audit")[-1]["payload"]["input"]
+    assert body_marker not in audit_stored and tok1 not in audit_stored
+    parsed_audit = json.loads(audit_stored)
+    assert parsed_audit["message_chars"] == len(body_marker) and "message" not in parsed_audit
+
+
+def test_letter_dispatch_single_delivery_fixed_sender_env_restore_and_no_spawn(monkeypatch, caplog):
+    from tools import send_to_cxo
+
+    monkeypatch.setattr(send_to_cxo, "spawn", lambda *a, **k: pytest.fail("spawn must never be called"))
+    monkeypatch.setenv("CTO_SESSION_ID", "dispatcher-prior-env")
+    calls = []
+
+    def fake_send(role, message, sender=None, *, subject=None, kind=None, prio=None):
+        # coo_letter_claim must be durable BEFORE send() runs, and coo_letter_done not yet written.
+        claims = _letter_events("coo_letter_claim")
+        dones = _letter_events("coo_letter_done")
+        assert len(claims) == 1 and dones == []
+        calls.append({
+            "role": role,
+            "message": message,
+            "sender": sender,
+            "subject": subject,
+            "kind": kind,
+            "prio": prio,
+            "env_role": os.environ.get("CXO_ROLE"),
+            "env_sid": os.environ.get("CXO_SESSION_ID"),
+            "env_cto": os.environ.get("CTO_SESSION_ID"),
+        })
+        return f"queued to CTO #deadbeef: [COO] : {message}"
+
+    monkeypatch.setattr(send_to_cxo, "send", fake_send)
+    body_text = "unique-letter-body-text-1074"
+    queued = _letter(role="cto", kind="question", subject="Paseo check", message=body_text)
+    req_id = queued["request_id"]
+
+    with caplog.at_level("DEBUG", logger="coo_dispatch"):
+        res = coo_dispatch.letter_once()
+
+    assert len(calls) == 1 and len(res) == 1
+    call = calls[0]
+    assert (call["role"], call["kind"], call["subject"]) == ("cto", "ask", "Paseo check")
+    assert (call["env_role"], call["env_sid"], call["env_cto"]) == ("coo", SID, None)
+    # Dispatcher's own environment is restored after the call.
+    assert os.environ.get("CTO_SESSION_ID") == "dispatcher-prior-env"
+    assert "CXO_ROLE" not in os.environ and "CXO_SESSION_ID" not in os.environ
+    # Message starts with the fixed COO peer-letter / not-CEO-approval notice.
+    first_line = call["message"].splitlines()[0]
+    assert "COO" in first_line and "approval" in first_line.lower()
+    assert call["message"].endswith(body_text)
+
+    (done_ev,) = _letter_events("coo_letter_done")
+    assert done_ev["payload"] == {"request_id": req_id, "role": "cto", "ok": True, "reason": "delivered"}
+    assert body_text not in json.dumps(done_ev["payload"])
+    assert body_text not in caplog.text and "deadbeef" not in json.dumps(done_ev["payload"])
+
+    # Second pass does not deliver again (at-most-once).
+    assert coo_dispatch.letter_once() == []
+    assert len(calls) == 1
+
+
+def test_letter_dispatch_claim_without_done_is_not_resent(monkeypatch):
+    from tools import send_to_cxo
+
+    monkeypatch.setattr(send_to_cxo, "send", lambda *a, **k: pytest.fail("claimed request must not re-send"))
+    monkeypatch.setattr(send_to_cxo, "spawn", lambda *a, **k: pytest.fail("spawn must never be called"))
+    req_id = _letter(role="cmo", kind="blocker", subject="Stuck", message="Crashed mid-send")["request_id"]
+    with db_mod.get_conn() as conn:
+        db_mod.log_event(conn, None, "coo_dispatch", "coo_letter_claim", {"request_id": req_id})
+
+    res = coo_dispatch.letter_once()
+    assert res == [{
+        "request_id": req_id,
+        "role": "cmo",
+        "ok": False,
+        "reason": "unknown: crashed while sending",
+    }]
+    status = coo_gate.handle({"op": "letter_status", "session_id": SID, "request_id": req_id}, 994)
+    assert status == {
+        "ok": True,
+        "request_id": req_id,
+        "done": True,
+        "letter_ok": False,
+        "reason": "unknown: crashed while sending",
+    }
+    assert coo_dispatch.letter_once() == []
+
+
+def test_letter_dispatch_one_failing_letter_does_not_stop_the_next(monkeypatch, caplog):
+    from tools import send_to_cxo
+
+    monkeypatch.setattr(send_to_cxo, "spawn", lambda *a, **k: pytest.fail("spawn must never be called"))
+    monkeypatch.setenv("CTO_SESSION_ID", "keep-after-failure")
+    r1 = _letter(role="cto", kind="question", subject="S1", message="secret-body-one")["request_id"]
+    r2 = _letter(role="cmo", kind="fyi", subject="S2", message="secret-body-two")["request_id"]
+    r3 = _letter(role="cfo", kind="report", subject="S3", message="secret-body-three")["request_id"]
+    delivered = []
+
+    def fake_send(role, message, sender=None, *, subject=None, kind=None, prio=None):
+        if role == "cto":
+            raise ValueError("no active CTO session found. Spawn one first: bash scripts/spawn-cxo.sh --role cto")
+        if role == "cmo":
+            raise RuntimeError(f"boom {message} password=FAKE_PW")
+        delivered.append((role, kind, subject))
+        return "queued"
+
+    monkeypatch.setattr(send_to_cxo, "send", fake_send)
+    with caplog.at_level("DEBUG", logger="coo_dispatch"):
+        out = coo_dispatch.letter_once()
+
+    assert len(out) == 3
+    assert out[0] == {"request_id": r1, "role": "cto", "ok": False, "reason": "no active cto session found"}
+    assert out[1] == {"request_id": r2, "role": "cmo", "ok": False, "reason": "send_error:RuntimeError"}
+    assert out[2] == {"request_id": r3, "role": "cfo", "ok": True, "reason": "delivered"}
+    assert delivered == [("cfo", "report", "S3")]
+    assert os.environ.get("CTO_SESSION_ID") == "keep-after-failure"
+    assert "CXO_ROLE" not in os.environ and "CXO_SESSION_ID" not in os.environ
+    blob = json.dumps(out) + caplog.text
+    for secret in ("secret-body-one", "secret-body-two", "secret-body-three", "FAKE_PW"):
+        assert secret not in blob
+
+
+def test_sql_clevel_letter_view_guard_and_proof_rows():
+    sql = SQL.read_text()
+    b = _sql_block("coo_letter_request")
+    assert "NEW.task_id IS NOT NULL OR NEW.actor IS DISTINCT FROM 'coo_gate'" in b
+    assert "ARRAY['by_session', 'kind', 'message', 'role', 'subject']" in b
+    for field in ("by_session", "kind", "message", "role", "subject"):
+        assert f"jsonb_typeof(NEW.payload::jsonb -> '{field}') IS DISTINCT FROM 'string'" in b
+    assert "->> 'by_session'), 0) NOT BETWEEN 1 AND 64" in b
+    assert "CREATE OR REPLACE VIEW coo_letter_events WITH (security_barrier)" in sql
+    assert "WHERE kind IN ('coo_letter_request','coo_letter_done')" in sql
+    assert "GRANT SELECT ON coo_letter_events TO org_coo;" in sql
+    # Section 6 proves accepted shape + unknown role, unknown kind, extra key, too-long message,
+    # non-null task_id, and coo_letter_done written by org_coo.
+    assert "FOR proof_task_id, proof_kind, proof_actor, proof_payload, proof_accept" in sql
+    assert '"role":"cgo"' in sql and '"kind":"order"' in sql and '"spawn":true' in sql
+    assert "repeat('x', 2001)" in sql and "'task-proof', 'coo_letter_request'" in sql
+    assert "'coo_letter_done', 'coo_gate'" in sql
+
+    with db_mod.get_conn() as conn:
+        db_mod.log_event(conn, None, "test", "private_event", {"private": "secret"})
+        assert conn.execute("SELECT * FROM coo_letter_events").fetchall() == []
+    assert "FROM events" not in (ROOT / "runners/coo_gate.py").read_text()
+
+
+def test_letter_mcp_gate_and_tick_roundtrip(monkeypatch):
+    from tools import send_to_cxo
+
+    for step in ("close_once", "reap_once", "fit_once", "respawn_once", "dispatch_once"):
+        monkeypatch.setattr(coo_dispatch, step, lambda *a, **k: None)
+    monkeypatch.setattr(send_to_cxo, "spawn", lambda *a, **k: pytest.fail("spawn must never be called"))
+    delivered = []
+    monkeypatch.setattr(
+        send_to_cxo,
+        "send",
+        lambda role, message, sender=None, **kw: delivered.append((role, message, kw)) or "queued",
+    )
+    monkeypatch.setenv("CXO_SESSION_ID", SID)
+    monkeypatch.setattr(
+        coo_mcp_server,
+        "call",
+        lambda op, **fields: coo_gate.handle({"op": op, **fields}, 994),
+    )
+
+    queued = coo_mcp_server.send_to_clevel("cfo", "fyi", "Runway note", "Figures checked.")
+    assert queued == {"ok": True, "request_id": queued["request_id"], "role": "cfo", "queued": True}
+    req_id = queued["request_id"]
+    assert coo_mcp_server.send_to_clevel(request_id=req_id) == {
+        "ok": True,
+        "request_id": req_id,
+        "done": False,
+    }
+
+    coo_dispatch.tick({})
+    assert len(delivered) == 1 and delivered[0][0] == "cfo"
+    assert coo_mcp_server.send_to_clevel(request_id=req_id) == {
+        "ok": True,
+        "request_id": req_id,
+        "done": True,
+        "letter_ok": True,
+        "reason": "delivered",
+    }

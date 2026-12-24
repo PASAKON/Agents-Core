@@ -20,11 +20,14 @@
 --                    INSERT 16 columns   db.create_task (its INSERT names exactly these)
 --   coo_respawn_events SELECT view    rate-limit count on coo_respawn_request and reading
 --                                        coo_respawn_done in respawn_status
+--   coo_letter_events  SELECT view    rate-limit count on coo_letter_request and reading
+--                                        coo_letter_done in letter_status (#1074)
 --   events           INSERT 5 columns    db.log_event: task_created, the two worker requests the
 --                                        gate files for the root dispatcher (coo_delegate_request,
---                                        coo_close_request), coo_respawn_request (task_id NULL), and
+--                                        coo_close_request), coo_respawn_request and
+--                                        coo_letter_request (task_id NULL), and
 --                                        the audit log and field notes (coo_audit, coo_field_note,
---                                        task_id NULL): write-only, org_coo cannot read them back
+--                                        task_id NULL): write-only except through the two narrow views
 --   c_level_sessions SELECT 5 columns    db._require_charter, and the gate's "is this a coo
 --                                        session" check
 --                    UPDATE charter      the gate's set_charter op, coo rows only
@@ -48,7 +51,9 @@
 -- lib/coo_policy.COO_WORKER_ROLES; tests/test_coo_gate.py keeps them equal); an event it writes
 -- either belongs to a coo task and is one of three kinds, or is a taskless coo_respawn_request
 -- whose JSON payload has keys role (in lib/coo_policy.COO_RESPAWN_ROLES), host ('contabo') and
--- by_session, or a taskless coo_audit (keys session_id, tool, input, ok) or coo_field_note (keys
+-- by_session, or a taskless coo_letter_request (keys by_session, kind, message, role in
+-- lib/coo_policy.COO_LETTER_ROLES, subject; kind in lib/coo_policy.COO_LETTER_KINDS) written as
+-- actor 'coo_gate', or a taskless coo_audit (keys session_id, tool, input, ok) or coo_field_note (keys
 -- session_id, skill, tag, text) written as actor 'coo_gate'; the only session row it may change is a
 -- coo one. Every other role passes through the triggers untouched.
 --
@@ -128,6 +133,10 @@ CREATE OR REPLACE VIEW coo_respawn_events WITH (security_barrier) AS
   SELECT id, kind, payload, ts FROM events
   WHERE kind IN ('coo_respawn_request','coo_respawn_done');
 GRANT SELECT ON coo_respawn_events TO org_coo;
+CREATE OR REPLACE VIEW coo_letter_events WITH (security_barrier) AS
+  SELECT id, kind, payload, ts FROM events
+  WHERE kind IN ('coo_letter_request','coo_letter_done');
+GRANT SELECT ON coo_letter_events TO org_coo;
 GRANT SELECT (role, session_id, status, host, charter), UPDATE (charter)
   ON c_level_sessions TO org_coo;
 -- Read-only: the live-session list SomPong checks before any SendMessage (CEO 2026-10-13,
@@ -236,6 +245,28 @@ BEGIN
        OR COALESCE(position(E'\n' IN (NEW.payload::jsonb ->> 'text')), 1) > 0
        OR COALESCE(position(E'\r' IN (NEW.payload::jsonb ->> 'text')), 1) > 0 THEN
       RAISE EXCEPTION 'org_coo coo_field_note payload must have keys session_id (1-64 chars), skill (A-Za-z0-9_.- 3-80 chars), tag (MISSING/WRONG/COSTLY/CONFIRMED), text (one line, 1-600 chars)';
+    END IF;
+    RETURN NEW;
+  END IF;
+  IF NEW.kind = 'coo_letter_request' THEN
+    IF NEW.task_id IS NOT NULL OR NEW.actor IS DISTINCT FROM 'coo_gate' THEN
+      RAISE EXCEPTION 'org_coo coo_letter_request must have task_id NULL and actor coo_gate';
+    END IF;
+    IF NEW.payload IS NULL
+       OR jsonb_typeof(NEW.payload::jsonb) IS DISTINCT FROM 'object'
+       OR ARRAY(SELECT k FROM jsonb_object_keys(NEW.payload::jsonb) AS k ORDER BY k)
+          IS DISTINCT FROM ARRAY['by_session', 'kind', 'message', 'role', 'subject']
+       OR jsonb_typeof(NEW.payload::jsonb -> 'by_session') IS DISTINCT FROM 'string'
+       OR COALESCE(length(NEW.payload::jsonb ->> 'by_session'), 0) NOT BETWEEN 1 AND 64
+       OR jsonb_typeof(NEW.payload::jsonb -> 'role') IS DISTINCT FROM 'string'
+       OR ((NEW.payload::jsonb ->> 'role') IN ('cto', 'cmo', 'cfo')) IS DISTINCT FROM TRUE
+       OR jsonb_typeof(NEW.payload::jsonb -> 'kind') IS DISTINCT FROM 'string'
+       OR ((NEW.payload::jsonb ->> 'kind') IN ('question', 'blocker', 'report', 'fyi')) IS DISTINCT FROM TRUE
+       OR jsonb_typeof(NEW.payload::jsonb -> 'subject') IS DISTINCT FROM 'string'
+       OR COALESCE(length(NEW.payload::jsonb ->> 'subject'), 0) NOT BETWEEN 1 AND 120
+       OR jsonb_typeof(NEW.payload::jsonb -> 'message') IS DISTINCT FROM 'string'
+       OR COALESCE(length(NEW.payload::jsonb ->> 'message'), 0) NOT BETWEEN 1 AND 2000 THEN
+      RAISE EXCEPTION 'org_coo coo_letter_request payload must have keys by_session (1-64 chars), role (cto/cmo/cfo), kind (question/blocker/report/fyi), subject (1-120 chars), message (1-2000 chars)';
     END IF;
     RETURN NEW;
   END IF;
@@ -363,12 +394,13 @@ CREATE TRIGGER org_coo_guard BEFORE INSERT ON project_events
   FOR EACH ROW EXECUTE FUNCTION org_coo_project_events_guard();
 
 -- 6. Prove it. The role holds exactly the INSERT/UPDATE privileges of section 4, SELECT only on
---    tasks, coo_respawn_events, c_level_sessions, live_hosts, live_sessions, orders, projects, milestones,
+--    tasks, coo_respawn_events, coo_letter_events, c_level_sessions, live_hosts, live_sessions, orders, projects, milestones,
 --    session_heartbeats and project_events, nothing destructive, or this run fails.
 DO $check$
 DECLARE
   have text;
   forbidden_kind text;
+  proof_task_id text;
   proof_kind text;
   proof_actor text;
   proof_payload text;
@@ -457,6 +489,53 @@ BEGIN
         CASE WHEN accepted THEN 'accepted, expected refused' ELSE 'refused, expected accepted' END;
     END IF;
   END LOOP;
+  -- Peer C-level letter requests (#1074): prove the accepted shape, and refusals for unknown role,
+  -- unknown kind, an extra key, a too-long message, a non-NULL task_id, wrong actor, too-long
+  -- subject, and coo_letter_done written by org_coo.
+  FOR proof_task_id, proof_kind, proof_actor, proof_payload, proof_accept IN SELECT * FROM (VALUES
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"cto","kind":"question","subject":"proof subject","message":"proof message"}', true),
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"cgo","kind":"question","subject":"proof subject","message":"proof message"}', false),
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"cto","kind":"order","subject":"proof subject","message":"proof message"}', false),
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"cto","kind":"question","subject":"proof subject","message":"proof message","spawn":true}', false),
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"cto","kind":"question","subject":"proof subject","message":"' || repeat('x', 2001) || '"}', false),
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"cto","kind":"question","subject":"' || repeat('s', 121) || '","message":"proof message"}', false),
+      ('task-proof', 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"cto","kind":"question","subject":"proof subject","message":"proof message"}', false),
+      (NULL::text, 'coo_letter_request', 'someone_else',
+       '{"by_session":"proof","role":"cto","kind":"question","subject":"proof subject","message":"proof message"}', false),
+      (NULL::text, 'coo_letter_done', 'coo_gate',
+       '{"request_id":1,"role":"cto","ok":true,"reason":"delivered"}', false)
+    ) AS v(task_id, kind, actor, payload, accept) LOOP
+    accepted := false;
+    switched := false;
+    BEGIN
+      SET LOCAL ROLE org_coo;
+      switched := current_user = 'org_coo';
+      IF NOT switched THEN
+        RAISE EXCEPTION USING ERRCODE = 'ZX002', MESSAGE = 'proof could not act as org_coo';
+      END IF;
+      INSERT INTO public.events (task_id, actor, kind, payload, ts)
+        VALUES (proof_task_id, proof_actor, proof_kind, proof_payload, now());
+      RAISE EXCEPTION USING ERRCODE = 'ZX001', MESSAGE = 'insert accepted';
+    EXCEPTION
+      WHEN SQLSTATE 'ZX001' THEN accepted := true;
+      WHEN raise_exception OR insufficient_privilege THEN
+        IF NOT switched THEN
+          RAISE;
+        END IF;
+    END;
+    IF accepted IS DISTINCT FROM proof_accept THEN
+      RAISE EXCEPTION 'org_coo % insert (task_id=%, actor=%) was %',
+        proof_kind, COALESCE(proof_task_id, 'NULL'), proof_actor,
+        CASE WHEN accepted THEN 'accepted, expected refused' ELSE 'refused, expected accepted' END;
+    END IF;
+  END LOOP;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'org_coo' AND (
        rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls
        OR NOT rolcanlogin OR rolconnlimit <> 3)) THEN
@@ -479,7 +558,7 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
               WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
                 AND c.relname NOT IN ('tasks', 'coo_respawn_events', 'c_level_sessions', 'live_hosts', 'live_sessions', 'orders',
-                                      'projects', 'milestones', 'session_heartbeats', 'project_events')
+                                      'projects', 'milestones', 'session_heartbeats', 'project_events', 'coo_letter_events')
                 AND has_any_column_privilege('org_coo', c.oid, 'SELECT')) THEN
     RAISE EXCEPTION 'org_coo can read a table outside section 4';
   END IF;
