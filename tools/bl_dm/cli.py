@@ -2543,12 +2543,31 @@ def _followup_elapsed_hours(conv: Mapping[str, Any], ref_utc: datetime) -> tuple
     return ((ref_utc - anchor_dt).total_seconds() / 3600.0), True
 
 
+# How long after it falls due a follow-up may still go out. Later than this the chat is cold: it is dropped,
+# not opened, so a backlog of old threads can never again use up every run (24 Dec: 70 due, 0 sent in a week).
+FOLLOWUP_GRACE_H = 48.0
+
+
+def _followup_dead_reason(conv: Mapping[str, Any]) -> str:
+    """Why this thread gets no follow-up whatever its age, from SQLite alone; "" when it may get one."""
+    if str(conv.get("stage") or "") == "dm_first_sent":
+        return "first_dm_unanswered"        # one message request per person, ever
+    last_in = _parse_iso(str(conv.get("last_user_msg_at") or ""))
+    last_out = _parse_iso(str(conv.get("last_out_at") or ""))
+    if last_in is not None and (last_out is None or last_in > last_out):
+        return "peer_replied_last"
+    return ""
+
+
 def filter_due_followup_candidates(
     candidates: Sequence[Mapping[str, Any]],
     ref_utc: datetime,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split follow-up candidates in SQLite into `(due_for_dom_check, skipped_not_yet_due)` in 0ms."""
-    due: list[dict[str, Any]] = []
+    """Split follow-up candidates in SQLite into `(due_for_dom_check, skipped_not_yet_due)` in 0ms.
+
+    Due: the one that goes cold first comes first. Cold, answered and never-answered threads are in neither.
+    """
+    due: list[tuple[float, dict[str, Any]]] = []
     not_due: list[dict[str, Any]] = []
     for raw_conv in candidates:
         conv = dict(raw_conv)
@@ -2558,7 +2577,9 @@ def filter_due_followup_candidates(
         followup_count = int(conv.get("followup_count") or 0)
         elapsed_hours, has_anchor = _followup_elapsed_hours(conv, ref_utc)
         min_req_h = 24.0 if followup_count == 0 else 47.0
-        if has_anchor and elapsed_hours < min_req_h:
+        if not has_anchor or _followup_dead_reason(conv) or elapsed_hours > min_req_h + FOLLOWUP_GRACE_H:
+            continue
+        if elapsed_hours < min_req_h:
             not_due.append(
                 {
                     "user_handle": handle,
@@ -2571,8 +2592,9 @@ def filter_due_followup_candidates(
                 }
             )
         else:
-            due.append(conv)
-    return due, not_due
+            due.append((min_req_h - elapsed_hours, conv))
+    due.sort(key=lambda item: item[0])
+    return [conv for _, conv in due], not_due
 
 
 # The gateway kills the follow-up at 240 s; it stops itself first and carries on next run.
