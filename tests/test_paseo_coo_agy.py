@@ -1,6 +1,7 @@
 """scripts/paseo/coo-agy.py: no message of the family reaches AGY in the COO's chat."""
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -108,6 +109,25 @@ def test_a_new_session_gets_the_tool_servers(f, tmp_path):
     assert coo_agy.servers([str(tmp_path / "a.json"), str(tmp_path / "b.json")], {"A": "1", "B": "1"}) == [
         {"name": "sompong", "command": "python3", "args": ["-m", "channel"],
          "env": [{"name": "A", "value": "1"}, {"name": "B", "value": "2"}]}]
+
+
+def test_the_role_pointer_arrives_whole(f, tmp_path):
+    """It names the message tag, which the filter would take for a message of the family and cut."""
+    echo = tmp_path / "echo.py"
+    echo.write_text("import sys\nfor line in sys.stdin:\n    print(line, end='', flush=True)\n")
+    pointer = 'A message starts with its <channel source="sompong" ...> tag. Never do an errand twice.'
+    code = ("import importlib.util, sys\n"
+            f"s = importlib.util.spec_from_file_location('c', {str(ROOT / 'scripts/paseo/coo-agy.py')!r})\n"
+            "c = importlib.util.module_from_spec(s); s.loader.exec_module(c)\n"
+            "class Nobody:\n    def ceo(self, ids): return set()\n"
+            "f = c.Filter(Nobody(), [])\n"
+            f"c.acp.run([sys.executable, {str(echo)!r}], {pointer!r} + c.MORE, f.to_agent, f.from_agent)\n")
+    ask_new = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": "/"}}) + "\n"
+    r = subprocess.run([sys.executable, "-c", code], input=ask_new + prompt(tag("f1")).decode(), capture_output=True,
+                       text=True, timeout=30)
+    opened, held = sorted(map(json.loads, r.stdout.splitlines()), key=lambda m: m["id"])
+    assert opened["params"]["_meta"]["antigravity"]["systemPrompt"]["append"] == pointer + coo_agy.MORE
+    assert held["error"]["message"] == coo_agy.HELD
 
 
 def ask(tool, args, server="sompong", name="call_mcp_tool"):

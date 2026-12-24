@@ -74,8 +74,9 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
             for line in sys.stdin.buffer:
                 reply = refused(line)
                 if reply is None:
-                    line, reply = to_agent(with_pointer(line, pointer))
-                    write(child.stdin, line)
+                    line, reply = to_agent(line)
+                    # The pointer is ours and goes in last: a filter would cut the message tag that the COO's explains.
+                    write(child.stdin, line and with_pointer(line, pointer))
                 write(sys.stdout.buffer, reply)
             child.stdin.close()
         except OSError:
