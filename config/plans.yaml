@@ -47,6 +47,9 @@ agy_skip:
 # Candidate list per job class, in the CEO's order. "runner:model[:effort]".
 # Always the latest model (CEO 2026-12-24): a claude: row names the family (opus, sonnet, fable), never a version.
 # agy: rows need AGY's exact ids; `agy models` still ended at Claude 5.5 that day, so move them when it lists newer.
+# The brain model of one Project Head, when the CEO names it; every other PH uses MODEL_CHAIN in tools/ph_brain.py.
+ph_brain_models:
+  CtoDesk: gemini-helium-medium   # CEO 2026-12-25: "CTO เปิด PH 1 ตัวเอามาทำงานแทนคุณ ใช้ AGY Herilium medium ได้เลย"
 roles:
   # CEO 15 Nov Q-20261115-1304-7ee7: Argon High leads dev (Gemini bucket 90% left vs AGY Claude 67%); Opus is the backup.
   # [SUPERSEDED 2026-11-15] 2026-11-08 CEO: AGY Opus 5.5 Medium first -> auto-swap to Argon High when Opus hits limit.

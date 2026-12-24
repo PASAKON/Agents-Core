@@ -71,6 +71,7 @@ MODEL_TO_BUCKET: dict[str, str] = {
     "gemini-3.8-flash-low": "agy-gemini",
     **{f"gemini-4-{m}-{e}": "agy-gemini" for m in ("hydrogen", "carbon") for e in ("low", "medium", "high")},
     "gemini-4-hydrogen-xhigh": "agy-gemini",
+    **{f"gemini-helium-{e}": "agy-gemini" for e in ("low", "medium", "high", "xhigh")},
 }
 
 LIMIT_PATTERNS: tuple[str, ...] = (
@@ -198,6 +199,18 @@ def get_shared_cooldown_models() -> set[str]:
     except Exception:
         pass
     return out
+
+
+def project_model(project: str | None, plans_path: Path | None = None) -> str | None:
+    """The brain model the CEO named for one project (`ph_brain_models` in config/plans.yaml), else None."""
+    try:
+        import yaml
+        data = yaml.safe_load((plans_path or ROOT / "config" / "plans.yaml").read_text(encoding="utf-8")) or {}
+        models = {str(k).lower(): v for k, v in (data.get("ph_brain_models") or {}).items()}
+    except Exception:
+        return None
+    model = models.get((project or "").strip().lower())
+    return model if model in MODEL_TO_BUCKET else None
 
 
 def select_model_chain(
@@ -783,6 +796,8 @@ def run_turn(
     effective_preferred = preferred_model
     if not effective_preferred and state.get("fallback_events") and state.get("active_model") in MODEL_TO_BUCKET:
         effective_preferred = state["active_model"]
+    if brain == "agy" and not preferred_model:
+        effective_preferred = project_model(state["project"]) or effective_preferred
     models_to_try = select_model_chain(
         effective_preferred,
         snapshot_path=snapshot_path,

@@ -460,3 +460,32 @@ def test_delegate_from_ph_gives_each_runner_its_own_model(runner, model, want):
     res = ph_brain.delegate_from_ph(ph_id="7cf12345", project="VideoPipeline", role="developer",
                                     title="t", brief="b", runner=runner, runner_model=model, dry_run=True)
     assert res["runner_model"] == want
+
+
+def test_project_model_names_the_brain_of_one_project(tmp_path):
+    plans = tmp_path / "plans.yaml"
+    plans.write_text("ph_brain_models:\n  CtoDesk: gemini-helium-medium\n  Typo: gemini-nope\n", encoding="utf-8")
+    assert ph_brain.project_model("ctodesk", plans) == "gemini-helium-medium"
+    assert ph_brain.project_model("Typo", plans) is None
+    assert ph_brain.project_model("LungNote", plans) is None
+    assert ph_brain.project_model("CtoDesk", tmp_path / "missing.yaml") is None
+    assert ph_brain.project_model("CtoDesk") == "gemini-helium-medium"
+
+
+def test_project_model_leads_the_turn_and_falls_back_in_its_own_bucket(tmp_path):
+    seen = []
+
+    def fake(prompt, *, model, **kw):
+        seen.append(model)
+        return {"ok": True, "limit_hit": None, "returncode": 0, "response": "ok", "conversation_id": "c1"}
+
+    chain = ph_brain.select_model_chain("gemini-helium-medium", snapshot_path=tmp_path / "none.json")
+    assert chain[:2] == ["gemini-helium-medium", ph_brain.PRIMARY_MODEL]
+    old = dict(ph_brain.BRAIN_RUNNERS)
+    ph_brain.BRAIN_RUNNERS["agy"] = fake
+    try:
+        ph_brain.run_turn(ph_id="abcd1234", project="CtoDesk", message="hi", brains_dir=tmp_path,
+                          snapshot_path=tmp_path / "none.json")
+    finally:
+        ph_brain.BRAIN_RUNNERS.update(old)
+    assert seen == ["gemini-helium-medium"]

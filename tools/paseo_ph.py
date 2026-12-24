@@ -198,12 +198,26 @@ def config_problem() -> str | None:
     return None
 
 
-def preflight() -> str | None:
-    """None when a Project Head can be started in Paseo now. Run before any claim."""
+def agy_engine(project: str | None) -> tuple[str, str | None] | None:
+    """(model, thinking) when the CEO named an AGY model for this project (`ph_brain_models`), else None.
+    Paseo lists an AGY model and its effort apart: gemini-helium-medium is gemini-helium + medium."""
+    from tools import ph_brain
+    model = ph_brain.project_model(project)
+    if not model:
+        return None
+    base, _, effort = model.rpartition("-")
+    return (base, effort) if effort in EFFORTS else (model, None)
+
+
+def preflight(agy: bool = False) -> str | None:
+    """None when a Project Head can be started in Paseo now. Run before any claim. `agy`: the chat itself runs on
+    AGY, so the shell of ORG_PH_AGY_BRAIN has no part in it; AGY has its own switch (org-other.sh)."""
     from lib import org_flags
     if not enabled():
         return f"Project Heads under Paseo are switched off (turn on: touch {home() / 'org-on'})"
-    if org_flags.on("ORG_PH_AGY_BRAIN"):
+    if agy and not (home() / "org-agy-ph-on").exists():
+        return f"AGY is switched off for Project Heads under Paseo (turn on: touch {home() / 'org-agy-ph-on'})"
+    if not agy and org_flags.on("ORG_PH_AGY_BRAIN"):
         return "ORG_PH_AGY_BRAIN is on: its shell Project Head runs under tmux only"
     why = config_problem()
     if why:
@@ -254,12 +268,13 @@ def thinking(model: str | None, effort: str | None) -> str | None:
 
 
 def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
-           effort: str | None = None, locks_dir: Path | None = None, role: str = PH, cwd: Path = ROOT) -> str:
+           effort: str | None = None, locks_dir: Path | None = None, role: str = PH, cwd: Path = ROOT,
+           provider: str = "claude", mode: str = "auto") -> str:
     """Start the agent and record it in the claim file. Returns the agent id."""
     path = claim_path(sid, locks_dir, role)
     _write_claim(path, f"label:{sid}")
-    args = ["run", "--no-wait", "--json", "--cwd", str(cwd), "--provider", "claude",
-            "--mode", "auto", "--title", title,
+    args = ["run", "--no-wait", "--json", "--cwd", str(cwd), "--provider", provider,
+            "--mode", mode, "--title", title,
             "--label", f"org.sid={sid}", "--label", f"org.role={role}"]
     if model:
         args += ["--model", model]
