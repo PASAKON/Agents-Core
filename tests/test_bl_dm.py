@@ -833,6 +833,17 @@ def test_ledger_needs_human_and_report(tmp_path: Path) -> None:
         assert report["open_no_reply"] == []
 
 
+def test_one_reply_in_several_bubbles_counts_once(tmp_path: Path) -> None:
+    with DMLedger(tmp_path / "state") as ledger:
+        for handle, ts in (("synth_a", "10:00:00"), ("synth_a", "10:00:00"), ("synth_a", "10:00:08"),
+                           ("synth_b", "10:00:05"), ("synth_a", "10:05:00")):
+            conv = ledger.upsert_conversation(handle, intent="rebate")
+            ledger.record_message(conversation_id=conv["id"], user_handle=handle, direction="out", mode="defense",
+                                  text="x", status="sent", ts=f"2026-12-24T{ts}Z")
+        assert ledger.count_outbound_since("2026-12-24T00:00:00Z") == 5
+        assert ledger.count_replies_since("2026-12-24T00:00:00Z") == 3
+
+
 def test_pacing_counters_ignore_dry_runs(tmp_path: Path) -> None:
     with DMLedger(tmp_path / "state") as ledger:
         conv = ledger.upsert_conversation("synth_user_13", intent="rebate")

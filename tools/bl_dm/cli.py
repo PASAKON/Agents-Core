@@ -2809,8 +2809,8 @@ def run_followup(
             continue
 
         allowed, pace_reason, wait_s = browser.check_pace(
-            hour_count=ledger.count_outbound_since(_iso(ref - timedelta(hours=1))),
-            day_count=ledger.count_outbound_since(_iso(ref - timedelta(hours=24))),
+            hour_count=ledger.count_replies_since(_iso(ref - timedelta(hours=1))),
+            day_count=ledger.count_replies_since(_iso(ref - timedelta(hours=24))),
             last_out_at=_parse_iso(ledger.last_outbound_at()),
             now=ref,
         )
