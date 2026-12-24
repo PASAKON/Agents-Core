@@ -158,6 +158,18 @@ CEO, 30 Oct ~02:30 TH: "และ CTO ควรมี อยู่แค่ Cont
   conflict goes to CTO Main.
 - A PH on any host files GitHub issues and writes skills: `roles/project_head.md`, row "Bugs and skills".
 
+## Every C-level hands topics to Project Heads (CEO 2026-12-24, every C-level and PH)
+
+CEO, 24 Dec 05:29 TH, on Q-20261223-2227-709b, option "ใช้แบบนี้".
+1. Every C-level, not only the CTO, opens Project Heads by topic, as many as the hosts can carry (§Which host runs
+   the work). One PH may hold several related topics.
+2. The PH takes its topic to the end: it repairs, tests and merges, then closes. The C-level keeps the overview,
+   settles conflicts and cleans up. It does not review each PR inside a topic.
+3. The CTO still reviews these itself before a merge: permissions, secrets, databases, moves of a C-level session,
+   rules, and files that several lanes share.
+
+The price, named on the card: one reviewer less inside a lane.
+
 ## Saving and closing sessions is the lane C-level's job (CEO 2026-10-30, every C-level and PH)
 
 CEO, 30 Oct 17:42 TH, on Q-20261030-1035-e686: "เรื่อง sessionsave และ session close เป็นหน้าที่ของ CXO ที่ดูแลสายนั้นๆ ดุลพินิตลำดับคสามสำคัญเองได้เลย เขียนเป็กฏชัดเจน save ได้ close ได้ แต่ ถ้าเรียกกลับมา ได้เสมอ อหรืองานนั้นทำต่อได้ หรืองานนั้นปิดไปแล้ว".
