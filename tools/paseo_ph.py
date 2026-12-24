@@ -30,7 +30,8 @@ PH = "project_head"
 # signals the value, callers only test it.
 NO_PID = 1
 _ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-CLAUDE_WRAPPER = ROOT / "scripts" / "paseo" / "org-claude.sh"
+CLAUDE_WRAPPER = ROOT / "scripts" / "paseo" / "as" / "claude"  # runs org-claude.sh
+CODEX_WRAPPER = ROOT / "scripts" / "paseo" / "as" / "codex"  # runs org-other.sh codex
 OTHER_WRAPPER = ROOT / "scripts" / "paseo" / "org-other.sh"
 # Providers a chat could be switched to that have no org wrapper.
 UNWRAPPED = ("copilot", "opencode", "pi", "omp", "muse")
@@ -174,7 +175,7 @@ def providers() -> dict:
     """The `agents.providers` block that puts the org wrappers on the built-in providers."""
     block = {
         "claude": {"command": [str(CLAUDE_WRAPPER)]},
-        "codex": {"command": [str(OTHER_WRAPPER), "codex"]},
+        "codex": {"command": [str(CODEX_WRAPPER)]},
         "antigravity": {"command": [str(OTHER_WRAPPER), "agy", "acp"]},
     }
     block.update({name: {"enabled": False} for name in UNWRAPPED})

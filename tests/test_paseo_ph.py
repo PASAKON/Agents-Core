@@ -284,6 +284,24 @@ def test_a_refusal_answers_paseo_with_its_reason(tmp_path):
     assert r.returncode == 2 and r.stdout == ""
 
 
+def test_usage_page_can_see_the_logins(tmp_path):
+    """Paseo reads a login only when the provider's command file is named exactly like the CLI."""
+    block = paseo_ph.providers()
+    for name in ("claude", "codex"):
+        command = block[name]["command"]
+        assert len(command) == 1 and Path(command[0]).name == name and os.access(command[0], os.X_OK)
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "ORG_CLAUDE_BIN": fake_cli(tmp_path)}
+    r = subprocess.run([*block["claude"]["command"], "--version"], capture_output=True, text=True, env=env, timeout=60)
+    assert r.returncode == 0 and r.stdout.startswith("args=--version")
+    fake_cli(tmp_path, "codex")
+    env["PATH"] = f"{tmp_path}:{env['PATH']}"
+    r = subprocess.run([*block["codex"]["command"], "app-server"], capture_output=True, text=True, env=env, timeout=60)
+    assert r.returncode == 0 and r.stdout.startswith("args=app-server")
+    r = subprocess.run([*block["codex"]["command"], "app-server"], capture_output=True, text=True,
+                       env={**env, "CXO_ROLE": "cmo"}, timeout=60)
+    assert r.returncode == 2 and "args=" not in r.stdout
+
+
 def test_session_start_points_at_role_brief_and_state(tmp_path):
     r = wrapper("session-start.sh", [], tmp_path, CXO_SESSION_ID=SID, ORG_PH_PROJECT="Console")
     assert "tools.send_to_cxo" not in r.stdout  # Claude has the org MCP tools
