@@ -573,6 +573,19 @@ class DMLedger:
         row = self._conn.execute(sql, params).fetchone()
         return int(row[0]) if row else 0
 
+    def count_replies_since(self, since_iso: str) -> int:
+        """Like count_outbound_since, but the bubbles of one reply (same chat, within 60 s) count once."""
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT ts, LAG(ts) OVER (PARTITION BY conversation_id ORDER BY ts, id) AS prev
+                FROM messages WHERE direction = 'out' AND ts >= ? AND status != 'dry_run'
+            ) WHERE prev IS NULL OR (julianday(ts) - julianday(prev)) * 86400 > 60
+            """,
+            (since_iso,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     def last_outbound_at(self, *, mode: str | None = None) -> str | None:
         """The timestamp of the newest outbound message, or None. The min-gap rule reads this."""
         sql = "SELECT MAX(ts) FROM messages WHERE direction = 'out' AND status != 'dry_run'"
