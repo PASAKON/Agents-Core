@@ -94,7 +94,8 @@ def test_not_ready_names_what_is_missing(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("active,tmux,ok", [
-    ("inactive", (1, "", "can't find session: sompong"), True), ("active", (1, "", "can't find session"), False),
+    ("inactive", (1, "", "can't find session: sompong"), True), ("inactive", (1, "", "no current target"), True),
+    ("active", (1, "", "can't find session"), False),
     ("", (1, "", "can't find session"), False), ("inactive", (0, "", ""), False), ("inactive", (1, "", "odd"), False)])
 def test_only_a_clear_no_means_the_old_coo_is_gone(monkeypatch, active, tmux, ok):
     monkeypatch.setattr(paseo_coo, "_out", lambda *c: (3, active, "") if c[0] == "systemctl" else tmux)

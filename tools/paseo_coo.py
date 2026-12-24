@@ -96,7 +96,8 @@ def old_coo() -> str | None:
         return f"cannot check for the tmux COO: {type(e).__name__}"
     if code == 0:
         return "tmux session sompong exists"
-    if not re.search("can't find session|no server running|error connecting", err):
+    # "no current target": the server runs and has no session at all (tmux 3.4).
+    if not re.search("can't find session|no current target|no server running|error connecting", err):
         return "tmux does not say whether session sompong exists"
     return None
 
