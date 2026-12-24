@@ -20,7 +20,10 @@ COO_CLAUDE="$COO_HOME/.local/bin/claude"
 [ -x "$COO_CLAUDE" ] || no "claude is not installed for $COO_USER ($COO_CLAUDE)"
 if [ -n "${COO_AGY:-}" ]; then
   [ "$phase" = live ] || no "this chat still learns"
-  [ -s "$COO_HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] || no "the user $COO_USER has no AGY login yet"
+  # AGY 1.6.3 saves a new login as *-unified.
+  [ -s "$COO_HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] ||
+    [ -s "$COO_HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" ] ||
+    no "the user $COO_USER has no AGY login yet"
   # Root's agy is out of reach for $COO_USER. A hard link costs no disk and follows an update at the next start.
   # Not in COO_DIR: tools/paseo_coo.py changes the mode of everything in there.
   agy_dir="${ORG_PASEO_COO_AGY_DIR:-/var/lib/org-paseo-coo-agy}"

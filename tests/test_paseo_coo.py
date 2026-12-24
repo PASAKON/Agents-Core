@@ -215,15 +215,16 @@ def test_no_other_ai(box, cli):
     assert r.returncode == 2 and "is not allowed" in r.stderr
 
 
-def agy_login(box):
-    token = box.user / ".gemini/antigravity-cli/antigravity-oauth-token"
+def agy_login(box, name="antigravity-oauth-token"):
+    token = box.user / ".gemini/antigravity-cli" / name
     token.parent.mkdir(parents=True)
     token.write_text("x")
 
 
-def test_agy_starts_as_sompong_behind_the_filter(box):
+@pytest.mark.parametrize("login", ["antigravity-oauth-token", "antigravity-oauth-token-unified"])
+def test_agy_starts_as_sompong_behind_the_filter(box, login):
     (box.home / "org-agy-coo-on").touch()
-    agy_login(box)
+    agy_login(box, login)
     r = box("agy", "acp", script="org-other.sh")
     assert r.returncode == 0, r.stderr
     assert "runuser sompong" in r.stderr and "secret" not in r.stdout
