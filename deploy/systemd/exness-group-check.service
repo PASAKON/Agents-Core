@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily read of the Exness rebate groups: strays in the default group, groups that pay nobody. Moves nothing (CEO, Q-20261224-1534-3378)
+[Service]
+Type=oneshot
+TimeoutStartSec=180
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/exness_group_bind.py --check
+Nice=10

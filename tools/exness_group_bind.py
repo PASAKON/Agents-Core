@@ -34,6 +34,7 @@ if str(ROOT) not in sys.path:
 
 CONFIG = Path("/opt/MoonieXHQ/Work/MoonieXCare/exness-groups.json")
 LEDGER = Path("/opt/MoonieXHQ/Work/MoonieXCare/state/exness-group-bind.jsonl")
+CHECK_LEDGER = LEDGER.with_name("exness-group-check.jsonl")
 CLAUDEFLOW = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 NODE = "/opt/node-v22/bin/node"
 MAX_PER_RUN = 10
@@ -89,7 +90,8 @@ def run(cfg: dict[str, Any], claims: dict[str, set[str]], *, go: bool, expect: i
         return {"ok": False, "error": before.get("error") or "read failed"}
     moves, unclear = plan(before["groups"][default]["ports"], claims, channels)
     res: dict[str, Any] = {"ok": True, "in_default": len(before["groups"][default]["ports"]), "to_move": sum(map(len, moves.values())),
-                           "unclear": unclear, "moved": [], "problems": []}
+                           "unclear": unclear, "moved": [], "problems": [],
+                           "not_auto": [g for g in sorted(channels.values()) if before["groups"][g]["type"] != "AUTO"]}
     if expect is not None and expect != res["to_move"]:
         return {**res, "ok": False, "error": f"{res['to_move']} port(s) would move, not {expect}"}
     if not go or not moves:
@@ -116,6 +118,12 @@ def run(cfg: dict[str, Any], claims: dict[str, set[str]], *, go: bool, expect: i
     return res
 
 
+def standing(res: dict[str, Any]) -> list[str]:
+    """What a person has to act on: ports in the default group, and channel groups that pay nobody."""
+    out = [f"{res['to_move']} port(s) of a known channel sit in the default group: move them in one batch"] if res.get("to_move") else []
+    return out + [f"group {g} is not AUTO: Exness pays nobody in it until the owner confirms it with an OTP on the partner site" for g in res.get("not_auto", [])]
+
+
 def note(ledger: Path, res: dict[str, Any]) -> list[str]:
     """Write a run that did or found something; return the problems the last such run did not have."""
     problems = list(res.get("problems", [])) + ([res["error"]] if res.get("error") else [])
@@ -134,15 +142,20 @@ def note(ledger: Path, res: dict[str, Any]) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--go", action="store_true", help="move the ports (default: only count them)")
+    ap.add_argument("--check", action="store_true", help="daily: move nothing, write to the COO when something new needs a person")
     ap.add_argument("--expect", type=int, help="stop unless exactly this many ports would move")
     args = ap.parse_args(argv)
+    if args.go and args.check:
+        ap.error("--go and --check do not go together")
     res = run(json.loads(CONFIG.read_text(encoding="utf-8")), crm_claims(), go=args.go, expect=args.expect)
+    if args.check and res["ok"]:
+        res["problems"] = standing(res)
     print(json.dumps({**res, "moved": len(res.get("moved", [])), "unclear": len(res.get("unclear", []))}))
-    if args.go and (new := note(LEDGER, res)):
+    if (args.go or args.check) and (new := note(CHECK_LEDGER if args.check else LEDGER, res)):
         from tools.lunar_watch import tell_coo
 
-        tell_coo("Exness rebate groups (automatic move of a customer's ports to the channel's group):\n- " + "\n- ".join(new))
-    return 0 if res["ok"] and not res.get("problems") else 1
+        tell_coo("Exness rebate groups (customers' ports and the channel's group):\n- " + "\n- ".join(new))
+    return 0 if res["ok"] and (args.check or not res.get("problems")) else 1
 
 
 if __name__ == "__main__":
