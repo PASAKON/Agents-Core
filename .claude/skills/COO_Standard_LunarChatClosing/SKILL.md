@@ -26,6 +26,7 @@ improved_by:
   - {role: cto, date: "2026-12-23", what: "CEO ruling 2026-12-23 14:23 TH (via COO): replies inside a group open with a real @mention, any number of bubbles (5 or fewer recommended), account number may be posted in the group"}
   - {role: cto, date: "2026-12-24", what: "CEO ruling Q-20261224-0243-cd6e: LuNar answers 'what goes in these two boxes' on the Exness email + password page"}
   - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 21:54 TH (via COO): a serious complaint in a group first gets a neutral, polite holding reply with a real @mention"}
+  - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 22:30 TH: Rebate-Error & Remediation SOP; CEO Q-20261224-1534-3378: Exness partner change sends the channel short link first, the number only as a fallback"}
 aka: []
 ---
 
@@ -88,8 +89,8 @@ Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboardi
        - **If the trader asks *"ย้าย Partner มีผลอะไรไหม"* / *"ย้ายพาร์ทเนอมีผลไรมั้ยครับ"* (fear of hurting existing funds, open orders, or spread):** Never treat a question containing `"ย้ายพาร์ทเนอร์"` as a route choice. Reassure their portfolio safety first, then contrast the value against an inactive old partner and state our daily support hours across **2 short bubbles**:
          - **Bubble 1 (Zero Portfolio Impact):** `"ไม่มีผลกระทบกับเงินในพอร์ต ออเดอร์ที่ถืออยู่ หรือค่าสเปรดเลยครับ เงื่อนไขบัญชีเดิมทุกอย่างครับ"`
          - **Bubble 2 (Value Contrast vs Old Partner + 24/7 Support):** `"ปกติแล้วพาร์ทเนอร์ท่านเก่าได้ให้รีเบตคืนบ้างไหมครับ ถ้าไม่ได้ให้คืนเลย การย้ายมาให้ทีมเราดูแล เราช่วยดูแลส่วนเงินคืนตรงนี้ให้ได้ และติดปัญหาอะไรทักสอบถามทีมงานได้ตลอด 24 ชั่วโมงเลยครับ"`
-       - **If the trader explicitly asks *how* to change Partner (*"ถ้าเปลี่ยนพาร์ทเนอร์จะมีขั้นตอนยังไงบ้างครับ"* / *"ย้ายพาร์ทเนอร์ทำยังไงครับ"*, even after previously choosing `new_account`):** Switch route to `change_partner` and deliver the 4-bubble Exness Partner Migration steps + standalone `1076642734510546315` directly without escalating.
-       - **If a trader explicitly asks for the partner ID / link (*"ขอเลขพาร์ทเนอร์"* / *"ขอเลขพาสเนอร์"* / *"ขอเลขพาทเนอร์"* / *"ขอเลกพาสเน๊อะ"* / *"ขอรหัสพาสเนอร์"* / *"ขอลิงก์พาร์ทเนอร์"* / *"เลขกระเป๋าเอาจากที่ไหนครับ"*, CEO `Q-20261219-1012-be1e` superseding `Q-20261218-1614-6191`):** Do **not** stall them with an extra confirmation turn. Deliver the Exness partner migration steps + standalone `1076642734510546315` bubble in **1 round** (while briefly noting that if they use XM instead, they can reply `"XM"` to get the XM code).
+       - **If the trader explicitly asks *how* to change Partner (*"ถ้าเปลี่ยนพาร์ทเนอร์จะมีขั้นตอนยังไงบ้างครับ"* / *"ย้ายพาร์ทเนอร์ทำยังไงครับ"*, even after previously choosing `new_account`):** Switch route to `change_partner` and deliver the 4-bubble Exness Partner Migration steps + standalone `1076642734510546315` directly without escalating. **On LINE send the channel's short link instead of the number (CEO `Q-20261224-1534-3378`; section "Exness partner change" below).**
+       - **If a trader explicitly asks for the partner ID / link (*"ขอเลขพาร์ทเนอร์"* / *"ขอเลขพาสเนอร์"* / *"ขอเลขพาทเนอร์"* / *"ขอเลกพาสเน๊อะ"* / *"ขอรหัสพาสเนอร์"* / *"ขอลิงก์พาร์ทเนอร์"* / *"เลขกระเป๋าเอาจากที่ไหนครับ"*, CEO `Q-20261219-1012-be1e` superseding `Q-20261218-1614-6191`):** Do **not** stall them with an extra confirmation turn. Deliver the Exness partner migration steps + standalone `1076642734510546315` bubble in **1 round** (while briefly noting that if they use XM instead, they can reply `"XM"` to get the XM code). **On LINE send the channel's short link instead of the number (CEO `Q-20261224-1534-3378`; section "Exness partner change" below).**
        - **If a trader reports Exness partner-change friction (*"ย้ายไม่ได้ครับ"* / *"ไม่ขึ้นเหตุผลรีเบท"* / *"กดเปลี่ยน partner ไม่ได้"*, CEO `Q-20261219-1012-be1e`):** Never repeat the same migration steps. In **2 short bubbles**, (1) advise typing `"ขอคุยกับเจ้าหน้าที่"` in Exness Live Chat to request a partner change directly, and (2) immediately offer the **5-minute shortcut**: `"หรือถ้าไม่อยากรอ 1-3 วัน สามารถกดลิงก์หน้าโปรไฟล์ช่องแล้วเปิดโปรไฟล์ Exness ใหม่ด้วยอีเมลใหม่ได้เลยครับ (ใช้ชื่อ เบอร์ และบัตรเดิมได้ พอร์ตเก่าไม่ต้องปิด ผ่านทันทีใน 5 นาทีครับ)"`.
        - **Incoming TikTok DM screenshots (`[image]`, CEO `Q-20261219-1012-be1e`):** Unblur the TikTok Web sensitive-content overlay, capture the image, and inspect it with Gemini Vision before drafting the reply so screen errors (e.g. Exness bot screens) are answered accurately. If TikTok blocks unblurring, invite the trader to send the screenshot on LINE OA `@484hmkqs`.
        - **If a trader sends the Exness email + password page and asks what to fill in (*"สองช่องนี้ใส่ยังไง"*, CEO 2026-12-24, `Q-20261224-0243-cd6e`):** LuNar answers by itself, no human needed. Say it is the login: email in the top box, password in the bottom box. No account yet: sign up first through the link on the channel profile, choose Exness, use a new email and set a password (8-15 characters with upper case, lower case, a digit and a special character). Tell them to keep the password and never send it to anyone. The exact bubbles are `EXNESS_LOGIN_FORM_BUBBLES` in `tools/bl_dm/lunar.py`. A question about the partner-code box gets the partner number instead.
@@ -117,7 +118,7 @@ Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboardi
      - **Exness Flow & Force-Majeure Buffer (`กันชน` — CEO `Q-20261218-0739-9f95` + Measured TikTok Server-Block `14:52 TH`):**
        - **Bubble 1 (Warm Opener):** `"ได้เลยครับ ยินดีครับ สามารถทำตามขั้นตอนนี้ได้เลยนะครับ"`
        - **Bubble 2 (Step 1):** One clear sentence for Step 1 (`"1. กดลิงก์หน้าโปรไฟล์ช่อง เลือก Exness แล้วใช้อีเมลใหม่สมัครได้เลยครับ (ใช้ชื่อ เบอร์ และบัตรเดิมได้ พอร์ตเก่าไม่ต้องปิดครับ)"` for new-email, or `"1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ"` for partner migration).
-       - **Bubble 3 (Step 2):** `"2. เปิดพอร์ตจริง MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กสิทธิ์ในแชทนี้ได้เลยครับ"` (or for migration: `"2. ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง พออนุมัติใน 1 ถึง 3 วัน กดเปิดพอร์ต MT5 เพิ่มแล้วส่งเลขมาให้ผมเช็กครับ"` followed by Bubble 4 standalone numeric Exness Partner ID `1076642734510546315`).
+       - **Bubble 3 (Step 2):** `"2. เปิดพอร์ตจริง MT5 Standard เสร็จแล้วส่งเลข MT5 มาให้ผมเช็กสิทธิ์ในแชทนี้ได้เลยครับ"` (or for migration: `"2. ช่องพาร์ทเนอร์ใหม่คัดลอกเลขด้านล่างไปวาง พออนุมัติใน 1 ถึง 3 วัน กดเปิดพอร์ต MT5 เพิ่มแล้วส่งเลขมาให้ผมเช็กครับ"` followed by Bubble 4 standalone numeric Exness Partner ID `1076642734510546315`). **On LINE send the channel's short link instead of the number (CEO `Q-20261224-1534-3378`; section "Exness partner change" below).**
        - **Force-Majeure Link Buffer (`กันชน`) & LINE OA Clickable TikTok Clip Rule (CEO `2026-12-18 16:42 TH`):** TikTok DM's backend blocks **even `https://`-stripped `.com/...` strings** server-side with a red `(!)` Community Guidelines violation (`14:52 TH` proof). Therefore, inside **TikTok DM**, never send any `.com/.net/.ee/.me` domain string: when the Bio landing page is temporarily unreachable or the trader needs the direct clickable Exness link, hand off via the channel's isolated LINE OA ID (`@484hmkqs` for `@black_liquidity`) in a **standalone copyable bubble** so they receive the full clickable link safely on LINE; reserve raw copyable URLs solely for channels that permit text domains (LINE / Telegram). **On LINE OA (`@484hmkqs` and `@mooniex`), clickable `https://www.tiktok.com/...` links work natively — always include the matching TikTok tutorial video URL alongside signup/onboarding steps whenever a tutorial clip exists (`ถ้ามีลิงก์ TikTok สามารถส่งได้นะ ให้เขาทำตามคลิปจะง่ายกว่ากันมากๆ`).**
 
 3. **Phase 3 — Post-Setup Verification, Exness 3-Day Migration Timer Gate, Payout Guide & Pre-Partner Past-Trades Question**
@@ -202,6 +203,33 @@ Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboardi
      1. **LuNar Holds & Captures:** When `LuNar` (`tools/bl_dm`) encounters an untaught customer question, it holds the thread (`stage = escalate_coo_unknown_question`), captures a clean cropped PNG screenshot of the right-hand chat pane so every sentence of the conversation is legible, and sends 1 deduplicated mailbox alert to **COO**.
      2. **COO Evaluates & Raises Card:** **COO** reviews the full chat screenshot, drafts 2–3 candidate reply options + COO's recommendation + confidence percentage (`ความมั่นใจกี่ %`), and raises a **Question Card on `terminal.mooniex.com/run`** (`tools/ask_run.py ask --project "SomPong" --lane "coo" --media <cropped_chat.png> ...`) attaching the screenshot.
      3. **Deliver & Codify:** As soon as the CEO answers with the approved reply and reasoning, **COO** sends the reply to the customer AND records the new pattern + reasoning into `COO_Standard_LunarChatClosing/SKILL.md` (and `tools/bl_dm/lunar.py`) in the same turn.
+
+### Rebate-Error & Remediation SOP (CEO Ruling 2026-12-24)
+
+A customer who says a rebate is missing or short leaves the sales flow. The full procedure is in `CARE_Rules_MoonieX` §1
+"Rebate-Error & Remediation SOP". What it means for a chat reply:
+
+0. **Public group:** at once, one neutral line with a REAL `@mention`, before any checking:
+   `@<ชื่อ> แอดมินรับเรื่องเรียบร้อยนะครับ กำลังตรวจสอบให้อย่างละเอียด เดี๋ยวแอดมินกลับมาให้คำตอบนะครับ`
+1. **Signup and record:** check every account under the same `client_uid`, its partner or link code and its `group_id`, and read
+   the whole chat and all images. Never send the signup or partner-change steps again to a customer whose port already passed.
+2. **Trades and payout:** dates, number of trades, already paid or not, pay cycle reached or not. The refund is worked out inside; the CEO approves the exact amount first.
+3. **Apology and refund:** apologise plainly, blame nobody. The customer hears ONLY the trade date(s), the number of trades and the exact refund.
+4. **Prevent it:** the port goes to its channel's group (CEO card), the cause is fixed, other accounts are checked.
+
+- **HARD — never tell a customer lots traded, any `%`, our commission, a rebate group's name, or a partner or group ID; take a QR code or
+  bank details only in a private chat; promise no amount or date before the CEO approves it.** **Why hard:** money, partner terms and the customer's bank data.
+- General teaching stays allowed ("รีเบตคิดตามขนาด Lot ที่เทรด"); the customer's own lot figure does not.
+
+### Exness partner change: the channel's short link first (CEO `Q-20261224-1534-3378`, 2026-12-24)
+
+The account-wide 19-digit number files a new port in the default rebate group, which pays nobody. Three layers, in order:
+
+1. **The channel's short partner link**, alone, wherever links are allowed (LINE).
+2. **The number**, only when the customer says Exness's form refused the link, and in TikTok DMs, where links are banned.
+   The daily rebate-group check then finds that port.
+3. **The batch move:** ports found in the default group are moved together on a CEO card. Adding ports stops the
+   group's automatic pay until the owner confirms it once with an OTP, so never move one port at a time.
 
 ## The check
 

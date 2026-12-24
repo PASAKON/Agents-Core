@@ -457,12 +457,26 @@ def _exness_new_link_bubbles(v: Mapping[str, str]) -> tuple[str, ...]:
 
 
 def _exness_migrate_link_bubbles(v: Mapping[str, str]) -> tuple[str, ...]:
+    # The channel's short link only (CEO Q-20261224-1534-3378): the account-wide number files the
+    # port in the default rebate group. The number is for a customer whose form refuses the link.
     return (
         "ได้เลยครับ 1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ",
         v["exness_partner_link"],
-        "2. วางลิงก์ด้านบนหรือคัดลอกเลขด้านล่างใส่ช่องพาร์ทเนอร์ใหม่ พออนุมัติเปิดพอร์ต MT5 เพิ่มแล้วส่งเลข MT5 มาให้ผมเช็กได้เลยครับ",
-        v["exness_partner_id"],
+        "2. คัดลอกลิงก์ด้านบนไปวางในช่องพาร์ทเนอร์ใหม่ พออนุมัติเปิดพอร์ต MT5 เพิ่มแล้วส่งเลข MT5 มาให้ผมเช็กได้เลยครับ",
     )
+
+
+# Cushion 2: Exness's own form refused the link we already sent. Only then does the number go out;
+# the daily rebate-group check (tools/exness_group_bind.py) picks that port up afterwards.
+LINK_REFUSED_RE = re.compile(
+    r"(?:(?:ลิงก์|ลิงค์|ลิ้งก์|ลิ้งค์|ลิ้ง|link).{0,20}(?:ไม่ได้|ไม่ผ่าน|ไม่รับ|ไม่ถูกต้อง|error)"
+    r"|(?:ใส่|กรอก|วาง)(?:ได้)?(?:แค่|แต่|เป็น)?(?:ตัว)?เลข|ขอ(?:เป็น)?(?:ตัว)?เลข\s*(?:พาร์ท|พาท|พาส|partner))",
+    re.IGNORECASE,
+)
+
+
+def _exness_number_fallback_bubbles(v: Mapping[str, str]) -> tuple[str, ...]:
+    return ("ถ้าช่องนั้นไม่รับลิงก์ คัดลอกเลขด้านล่างไปวางแทนได้เลยครับ", v["exness_partner_id"])
 
 
 def _xm_new_link_bubbles(v: Mapping[str, str]) -> tuple[str, ...]:
@@ -744,6 +758,17 @@ def plan_bl_line_oa_turn(
             ),
             broker=facts.broker or "",
             intent=facts.intent or "",
+            facts=facts_summary,
+        )
+
+    partner_link_sent = any(t.direction == "out" and v["exness_partner_link"] in t.text for t in turns)
+    if partner_link_sent and LINK_REFUSED_RE.search(peer_text):
+        return LineOaDecision(
+            action="reply",
+            stage="exness_link_refused_number",
+            bubbles=_exness_number_fallback_bubbles(v),
+            broker="exness",
+            intent=facts.intent or "rebate",
             facts=facts_summary,
         )
 
