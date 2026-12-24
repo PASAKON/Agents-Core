@@ -333,7 +333,7 @@ def main() -> None:
     ap.add_argument("--sfx-dir", type=Path, default=ASSETS / "sfx-mass-pack/curated-48k")
     ap.add_argument("--no-audio-extras", action="store_true", help="voice only (layout tests)")
     ap.add_argument("--chromium")
-    ap.add_argument("--date", default="23 DEC 26")
+    ap.add_argument("--date", default="24 DEC 26")
     ap.add_argument("--stills", type=float, nargs="*", help="write single frames at these seconds instead of a video")
     a = ap.parse_args()
     a.kit, a.voice, a.out, a.footage = a.kit.resolve(), a.voice.resolve(), a.out.resolve(), a.footage.resolve()
