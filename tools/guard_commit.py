@@ -10,7 +10,7 @@ import sys
 
 GUARDS = (
     "tools/agy_browse.py", "tools/guard_commit.py", "tools/delegate.py",
-    "config/agy-browse.yaml", "config/agy-settings-*.json", "windows/*",
+    "config/agy-browse.yaml", "config/agy-settings-*.json", "tools/agy_contabo_rules.py", "windows/*",
     "scripts/spawn-worker*", "scripts/hook-*", ".claude/settings*.json", ".github/*",
 )
 
