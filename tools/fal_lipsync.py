@@ -50,11 +50,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("/opt/MoonieXHQ/Work")
 ENDPOINT = "fal-ai/sync-lipsync"
-V1, V2, V3 = "lipsync-1.9.0-beta", "lipsync-2", "lipsync-3"
-ENDPOINTS = {V1: ENDPOINT, V2: f"{ENDPOINT}/v2", V3: f"{ENDPOINT}/v3"}
+V1, V2, V2_PRO, V3 = "lipsync-1.9.0-beta", "lipsync-2", "lipsync-2-pro", "lipsync-3"
+ENDPOINTS = {V1: ENDPOINT, V2: f"{ENDPOINT}/v2", V2_PRO: f"{ENDPOINT}/v2/pro", V3: f"{ENDPOINT}/v3"}
 # USD per second of input audio, read off fal-ai/sync-lipsync model page ($0.70/min = $0.0117/s; $3.00/min = $0.05/s).
+# v2/pro page: $5/min = $0.08334/s (rounded up), read 2026-12-24 (CEO Q-20261224-2044-8526).
 # v3 page: $8/min = $0.1333/s (rounded up), read 2026-12-23. MYPASAKON uses v3 (CEO 2026-12-23).
-PRICES = {V1: 0.0117, V2: 0.05, V3: 0.13334}
+PRICES = {V1: 0.0117, V2: 0.05, V2_PRO: 0.08334, V3: 0.13334}
 # cut_off only: it ends the output at the shorter of video and audio, so the audio seconds priced above are an
 # upper bound. loop/bounce/silence/remap can run the output to the video's length, which this tool does not price
 # (CTO review of PR #664, 5 Nov 2026).
