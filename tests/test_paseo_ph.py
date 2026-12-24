@@ -246,6 +246,19 @@ def test_other_providers_refuse_org_sessions(tmp_path, env, rc):
     assert r.returncode == rc
 
 
+def test_a_refusal_answers_paseo_with_its_reason(tmp_path):
+    """Without an answer the app shows only "ACP connection closed"."""
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "CXO_ROLE": "coo"}
+    cmd = ["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), fake_cli(tmp_path, "agy")]
+    ask = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {}}) + "\n"
+    r = subprocess.run([*cmd, "acp"], input=ask, capture_output=True, text=True, env=env, cwd=ROOT, timeout=60)
+    answer = json.loads(r.stdout)
+    assert r.returncode == 2 and answer["id"] == 7 and "not allowed" in r.stderr
+    assert "Claude" in answer["error"]["message"] and "agy is not allowed" in answer["error"]["message"]
+    r = subprocess.run([*cmd, "models"], input=ask, capture_output=True, text=True, env=env, cwd=ROOT, timeout=60)
+    assert r.returncode == 2 and r.stdout == ""
+
+
 def test_session_start_points_at_role_brief_and_state(tmp_path):
     r = wrapper("session-start.sh", [], tmp_path, CXO_SESSION_ID=SID, ORG_PH_PROJECT="Console")
     assert "tools.send_to_cxo" not in r.stdout  # Claude has the org MCP tools
