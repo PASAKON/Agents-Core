@@ -885,7 +885,7 @@ def notify_coo_tiktok_warning(
     """1st-Strike Warning Escalation to COO (CEO 2026-12-19 18:23 TH)."""
     import subprocess
 
-    coo_box = (coo_box or os.environ.get("LUNAR_COO_BOX") or "mac:project_head-164a50c1").strip()
+    coo_box = (coo_box or os.environ.get("LUNAR_COO_BOX") or "coo").strip()
     target_box = coo_box.split(":", 1)[1] if coo_box.startswith("mac:") and sys.platform == "darwin" else coo_box
     msg = (
         f"[1st-STRIKE TIKTOK COMMENT WARNING -> COO · @{account}]\n"

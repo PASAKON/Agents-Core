@@ -56,7 +56,7 @@ from tools.bl_line_oa.ledger import (
 from tools.home_lock import HomeLockHeld
 
 TH_TZ = ZoneInfo("Asia/Bangkok")
-DEFAULT_COO_RECIPIENT = "project_head-164a50c1"
+DEFAULT_COO_RECIPIENT = "coo"
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -567,7 +567,7 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--gear2-seconds", type=int, default=1200, help="Gear-2 active standby window (default 1200s = 20m; 0 disables)")
     rn.add_argument("--gear2-interval", type=float, default=18.0, help="Gear-2 poll interval in seconds (default 18s)")
     rn.add_argument("--max-gear2-ticks", type=int, default=None)
-    rn.add_argument("--coo-recipient", default=None, help=f"COO AGY box (default {DEFAULT_COO_RECIPIENT})")
+    rn.add_argument("--coo-recipient", default=None, help=f"COO mailbox or AGY box (default {DEFAULT_COO_RECIPIENT})")
     rn.add_argument("--ignore-hours", action="store_true", help="bypass 07:00-23:35 TH operating window check")
 
     tt = sub.add_parser("test-text", help="offline classification & bubble plan for one customer message")
