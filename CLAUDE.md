@@ -208,6 +208,10 @@ CEO, 30 Oct 17:42 TH, on Q-20261030-1035-e686: "เรื่อง sessionsave �
 
 ## winbox — a live MT5 EA runs there (CTO Main 2026-10-29, every role, every machine)
 
+**Closed 2026-12-23 (CEO, chat 13:49 TH: "ปิด EA ให้หน่อย").** `ea-live.ps1` mode is `off`, MT5 is not running, and the task
+`MoonieX-EA-Watch` is disabled. The limits below bind again only after the CEO orders an EA back on; nobody starts MT5
+from `C:\Program Files\MetaTrader 5` or enables that task without his order.
+
 - MT5 on winbox runs PH ExpertAdvisor's EA: a dry run from 29 Oct, a real-money account from 30 Oct.
 - Before any winbox reboot (`scripts/winbox-restart.sh`, `shutdown /r`, an update, a card),
   `ssh winbox powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\passg\ea-live\ea-live.ps1 flat` must exit 0.
