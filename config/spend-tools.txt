@@ -70,3 +70,7 @@ scripts/ea/news_bakeoff.py --max-usd
 # argv (never the card's), and keeps the key out of that child's environment. Worst case: OpenRouter's 5.5% credit
 # fee is charged on top-ups, not on usage.cost, so it is not inside the cap.
 scripts/line_autopost/gen_week.py --max-usd
+
+# Champa paid submit (Veo 3.1 Quality, 55 credits a clip, 10 fixed prompts). Reads the price on the create
+# button before each click, stops before the cap, checks the balance drop, ledgers before clicking.
+scripts/champa/champa_paid.py --max-credits
