@@ -119,15 +119,16 @@ def test_tiktok_link_handoff_and_full_clickable_affiliate_closing_flows() -> Non
     assert d_xm.bubbles[2] == "898DY"
     _assert_clean_bl_bubbles(d_xm.bubbles)
 
-    # 3. Exness migration link request -> clickable BL Exness partner link + standalone 1076642734510546315
+    # 3. Exness migration link request -> the channel's short link alone (CEO Q-20261224-1534-3378)
     d_mig = plan_bl_line_oa_turn([{"direction": "in", "text": "ขอลิงก์ย้ายพาร์ทเนอร์ Exness ครับ"}])
     assert d_mig.action == "reply"
     assert d_mig.stage == "line_handoff_exness_migrate_link"
     assert d_mig.bubbles[1] == DEFAULT_BL_EXNESS_PARTNER_URL
-    assert d_mig.bubbles[3] == DEFAULT_BL_EXNESS_PARTNER_ID
+    assert len(d_mig.bubbles) == 3
+    assert not any(DEFAULT_BL_EXNESS_PARTNER_ID in b for b in d_mig.bubbles)
     _assert_clean_bl_bubbles(d_mig.bubbles)
 
-    # 4. Colloquial 'ย้ายก้ได้ครับ' after 2-option Exness prompt -> 4-bubble Exness migration + standalone ID
+    # 4. Colloquial 'ย้ายก้ได้ครับ' after 2-option Exness prompt -> Exness migration steps with the short link
     d_colloq = plan_bl_line_oa_turn(
         [
             {"direction": "in", "text": "Exness ครับ"},
@@ -141,7 +142,8 @@ def test_tiktok_link_handoff_and_full_clickable_affiliate_closing_flows() -> Non
     )
     assert d_colloq.action == "reply"
     assert d_colloq.stage == "stage3a_exness_migrate_steps"
-    assert d_colloq.bubbles[-1] == DEFAULT_BL_EXNESS_PARTNER_ID
+    assert DEFAULT_BL_EXNESS_PARTNER_URL in d_colloq.bubbles
+    assert not any(DEFAULT_BL_EXNESS_PARTNER_ID in b for b in d_colloq.bubbles)
     _assert_clean_bl_bubbles(d_colloq.bubbles)
 
     # 4. Existing XM trader -> @black_liquidity tutorial video + minimal step + standalone 898DY
@@ -508,3 +510,20 @@ def test_live_gate_and_cli_test_text(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert tt_out["stage"] == "line_handoff_exness_signup_link"
     assert tt_out["violations"] == []
     assert DEFAULT_BL_EXNESS_SIGNUP_URL in tt_out["bubbles"]
+
+
+def test_exness_number_only_after_the_form_refused_the_link():
+    """CEO Q-20261224-1534-3378: short link first; the number is the cushion."""
+    asked = [{"direction": "in", "text": "ขอลิงก์ย้ายพาร์ทเนอร์ Exness ครับ"}]
+    sent = asked + [{"direction": "out", "text": t} for t in plan_bl_line_oa_turn(asked).bubbles]
+    for refused in ("วางลิงก์ไม่ได้ครับ", "ลิ้งใช้ไม่ได้", "มันให้ใส่แค่ตัวเลข", "ขอเลขพาร์ทเนอร์ครับ"):
+        d = plan_bl_line_oa_turn(sent + [{"direction": "in", "text": refused}])
+        assert d.stage == "exness_link_refused_number", refused
+        assert d.bubbles[-1] == DEFAULT_BL_EXNESS_PARTNER_ID
+        _assert_clean_bl_bubbles(d.bubbles)
+    for other in ("ส่งคำขอแล้วครับ รอเมล", "โอเคครับ"):
+        d = plan_bl_line_oa_turn(sent + [{"direction": "in", "text": other}])
+        assert not any(DEFAULT_BL_EXNESS_PARTNER_ID in b for b in d.bubbles), other
+    # The link was not sent yet: a request for the number gets the link steps, not the number.
+    d = plan_bl_line_oa_turn([{"direction": "in", "text": "ขอเลขพาร์ทเนอร์ Exness ครับ"}])
+    assert not any(DEFAULT_BL_EXNESS_PARTNER_ID in b for b in d.bubbles)

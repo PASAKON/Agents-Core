@@ -19,6 +19,7 @@ improved_by:
   - {role: coo, date: "2026-12-19", what: "CEO ruling 2026-12-19 01:26 TH: switch @mooniex (and cloned @484hmkqs) Care 2-Gear + 20-min Active Standby from 08:00-22:00 TH to 24/7 Always-On operation (00:00-23:59 TH, no overnight pause)"}
   - {role: coo, date: "2026-12-19", what: "CEO rulings Q-20261218-1925-e9cd & 2026-12-19 02:34 TH: (1) 75-90s typing-settle debounce + max 1 holding ack per open escalation (stay read-silent on follow-up lines until real verified answer arrives, zero repeated 'ได้รับ... เดี๋ยวแอดมินตรวจสอบ...' bubbles); (2) once CEO approves a customer's net back-pay figure, attach the strictly redacted customer-only breakdown screenshot alongside the QR request (zero IB commission/reward, zero %, zero other clients)"}
   - {role: coo, date: "2026-12-19", what: "CEO governance ruling 2026-12-19 17:47 TH: LuNar Agno may use Exness API and XM API (+ winbox:9286 CDP fallback) strictly in Read-Only redacted scope via org-lunar-gateway; ALL write/partner-move/plan-change/withdrawal/payout actions are strictly forbidden in LuNar and MUST escalate to main C-level sessions (COO Mac AGY or Contabo Claude, plus CFO for any money/payout amounts) -> RunCard for CEO approval"}
+  - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 22:30 TH: Rebate-Error & Remediation SOP, steps 0-4; a customer never hears lots, so the lot breakdown in the back-pay flow is superseded"}
 aka: [CARE_Playbook_MoonieX, CARE_Protocol_Playbook, COO_Rules_MoonieXCare]
 ---
 
@@ -77,15 +78,51 @@ the history first.
 3. **Count:** per the back-pay rule. **Large (>$30):** ask for MT history screenshots first and reconcile day by day
    before any number or QR ask.
 4. **CEO card:** raise a dedicated Payout RunCard (`tools/ask_run.py payout --project "SomPong" --lane "coo" ...`) with verified USD + THB at XM's local-bank withdrawal rate (spot −2.0% to −2.5%; −2.5% weekends) + recipient bank/holder/account + QR image if on file. Nothing reaches the customer before the CEO pays and attaches the transfer slip (`tools/ask_run.py slip <Q-id> --out <path>`).
-5. **After the fix, to the customer (CEO `Q-20261218-1925-e9cd`, 19 Dec 2026):** plan fixed, ask for a PromptPay/bank QR **only if none is on file** (§0), and "ถ้าเทรดวันจันทร์ รีเบตจะเข้า MyWallet วันอังคารนะครับ". Once the CEO has reviewed and approved that customer's net back-pay figure, you may attach the **customer-only redacted trade/lot breakdown screenshot** and state the customer's exact net rebate amount right alongside the QR request so the customer sees proof upfront (still strictly hiding our IB commission/reward, hiding every `%`, and hiding all other clients' rows).
+5. **After the fix, to the customer (CEO `Q-20261218-1925-e9cd`, 19 Dec 2026):** plan fixed, ask for a PromptPay/bank QR **only if none is on file** (§0), and "ถ้าเทรดวันจันทร์ รีเบตจะเข้า MyWallet วันอังคารนะครับ". Once the CEO has reviewed and approved that customer's net back-pay figure, you may attach the **customer-only redacted trade screenshot (`Lots` hidden too, CEO 2026-12-24)** and state the customer's exact net rebate amount right alongside the QR request so the customer sees proof upfront (still strictly hiding our IB commission/reward, hiding every `%`, and hiding all other clients' rows).
 6. **Payout & Customer-Only Redacted Breakdown Screenshot (CEO 14 Dec 2026, `Q-20261214-0123-af76`, `Q-20261214-0123-3e9e` & 19 Dec `Q-20261218-1925-e9cd`):**
+   - `[SUPERSEDED 2026-12-24]` by the Remediation SOP below for anything that shows or says lots: the screenshot hides the `Lots` column and total, and the text gives dates and the number of trades only. The rest of this item stands.
    - **HARD — attach a redacted customer-only trade/lot breakdown screenshot + short lot-based explanation alongside every back-pay slip.** Why hard: customers often remember placing many orders without realising each order was `0.01–0.02 Lot` (or that earlier/later dates already auto-credited into MyWallet); showing their own closed trade rows and total `Lots` prevents follow-up doubts about why the amount is small.
-   - **HARD — strict redaction on the breakdown screenshot:** crop strictly to the report card below the partner header and hide all partner-internal columns so the image NEVER exposes other customers' rows, partner ID / balances, campaign codes, affiliate IB commission (`แอฟฟิลิเอตคอมฯ`), or any rebate percentage (`30%` / `50%`). Show ONLY that customer's `MT4/MT5 ID`, ticket `#`, account type/currency, open/close timestamps, Buy/Sell, symbol, `Lots` closed + total `Lots`, and the net payout (`USD` / `บาท`). Visually inspect every pixel before sending. **Why hard:** leaking another client's trading account or our internal IB commission table in a customer chat is an irreversible privacy and partner-agreement breach.
-   - Small (≤$30): check the slip's recipient name + masked account against the customer's QR/bank on file, then send via `winbox:9285` (`chat.line.biz`): (a) the transfer slip image, (b) the redacted customer-only breakdown screenshot, (c) a polite confirmation + apology for the delay, and (d) 1–2 plain sentences explaining the exact unpaid date window, order count / total `Lots` closed, and confirming that the MT account is now on automatic daily MyWallet rebates.
+   - **HARD — strict redaction on the breakdown screenshot:** crop strictly to the report card below the partner header and hide all partner-internal columns so the image NEVER exposes other customers' rows, partner ID / balances, campaign codes, affiliate IB commission (`แอฟฟิลิเอตคอมฯ`), or any rebate percentage (`30%` / `50%`). Show ONLY that customer's `MT4/MT5 ID`, ticket `#`, account type/currency, open/close timestamps, Buy/Sell, symbol, and the net payout (`[SUPERSEDED 2026-12-24]` "`Lots` closed + total `Lots`") (`USD` / `บาท`). Visually inspect every pixel before sending. **Why hard:** leaking another client's trading account or our internal IB commission table in a customer chat is an irreversible privacy and partner-agreement breach.
+   - Small (≤$30): check the slip's recipient name + masked account against the customer's QR/bank on file, then send via `winbox:9285` (`chat.line.biz`): (a) the transfer slip image, (b) the redacted customer-only breakdown screenshot, (c) a polite confirmation + apology for the delay, and (d) 1–2 plain sentences explaining the exact unpaid date window and the order count (never lots, CEO 2026-12-24), and confirming that the MT account is now on automatic daily MyWallet rebates.
    - Large (>$30): once approved and the QR is in: transfer within 3–7 days, slip + redacted customer-only breakdown screenshot when done, exact MT account already fixed ("ไม่ต้องเปลี่ยนรหัสพันธมิตร"), apology; add a dated LungNote payout to-do.
 7. **Tuesday check:** 10:30 TH CTO checks XM read-only that Monday's trades credited; fix first if not.
    ~11:00 TH ask each customer "รีเบตเมื่อวานเข้า MyWallet แล้วไหมครับ". After a customer confirms "เข้าปกติ", the case
    is solved: no more asks (§0).
+
+### Rebate-Error & Remediation SOP (CEO Ruling 2026-12-24)
+
+Starts when a customer says a rebate is missing or short, or when we find an error on our side. In force for every
+channel. It beats any older line in this file that lets a customer see lots or a lot breakdown.
+
+- **HARD — the customer hears three facts only: trade date(s), number of trades, the exact refund.** Never lots, any `%`,
+  our commission (`reward_usd`), a rebate group's name, or a partner or group ID. **Why hard:** money and partner terms; what
+  a customer has read cannot be taken back.
+- **HARD — no refund amount or pay date before the CEO has approved that exact amount**, and no payment before that.
+  **Why hard:** money, and an amount that is lowered later breaks trust.
+- **HARD — a QR code or bank details only in a private chat, never in a group.** **Why hard:** the customer's bank data.
+
+**Step 0 · Acknowledge at once (public group).** Before any checking, one neutral, polite line with a REAL `@mention`
+(picked from the list, shown in blue), because the other members are watching:
+`@<ชื่อ> แอดมินรับเรื่องเรียบร้อยนะครับ กำลังตรวจสอบให้อย่างละเอียด เดี๋ยวแอดมินกลับมาให้คำตอบนะครับ`
+
+**Step 1 · Signup and record.**
+1. Check that the account is under us.
+2. Check EVERY account under the same `client_uid`, not only the number the customer sent. Many people trade in a second account.
+3. Check the partner or link code and the `group_id`: the channel's own group, or the default one (`MANUAL`, pays nobody)?
+4. Read the whole chat and every image before a conclusion. An image you cannot read goes to someone who can.
+
+**Step 2 · Trades and payout.**
+1. Get the trade date(s), the number of trades and our actual commission.
+2. Find out whether it was already paid, and whether the pay cycle has been reached. "Not due yet" is not an error.
+3. Check that the broker will not still pay the same trades by itself: a refund by hand on top is paid twice.
+4. Work out the refund inside the CEO's private channel only, then send him the exact amount to approve.
+
+**Step 3 · Apologise and refund.** After his approval: say plainly what went wrong, apologise, blame nobody. State the three
+facts above. Take payout details in the private chat, pay, keep the slip. A direct transfer into MT5 is not offered: the
+Exness Partner API has no free transfer to a client (checked against its own schema, 2026-12-24).
+
+**Step 4 · Stop it happening again.** Move the account into its channel's group (a CEO card, because it changes customer
+money). Fix the cause in the code. Look for other accounts with the same fault. Write the lesson here.
 
 ## 2 · Service time (24/7 Always-On), 2-Gear Active Standby & escalation (CEO 26–27 Nov, 7 Dec `Q-20261207-0844-4b0a` & 19 Dec 2026 `01:26 TH`)
 
