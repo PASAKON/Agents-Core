@@ -90,9 +90,9 @@ After `start`, check both: from the Mac and from Contabo port 6767 must time out
 ## Patched dependencies
 
 `app/package.json` pins these npm overrides: cross-spawn 7.1.2, semver 7.8.6, i18next 26.3.4,
-@ai-sdk/provider-utils 3.0.28, qs 6.16.3 (under express). Paseo stays 0.22.1. 19 advisories become
-9. The 9 left are in markdown-it, linkify-it, parse5 and uuid, pinned exactly by
-`@getpaseo/server`: eight are denial of service through crafted text and one is a buffer check.
+@ai-sdk/provider-utils 3.0.28, qs 6.16.3 (under express). Paseo is 0.22.4 since 24 Dec 2026: 0.22.1
+had no Opus 5.6 or Sonnet 5.6 in its model list. `npm audit --omit=dev` shows 6 advisories (was 9),
+in markdown-it, linkify-it, parse5 and uuid, pinned exactly by `@getpaseo/server`.
 Check them again at each Paseo upgrade.
 
 ## Contabo Run card
