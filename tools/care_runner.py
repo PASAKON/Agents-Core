@@ -487,6 +487,41 @@ def _filter_typing_settled_queue_rows(
     return settled, len(unsettled_senders)
 
 
+PERSON_REPLIED_REASON = "person_replied_case_open"
+# Older than this, a recorded message missing from the captured thread was scrolled out, not still on its way.
+_THREAD_CAPTURE_LAG_S = 1800.0
+
+
+def _person_replied_since(
+    oa_messages: Sequence[Mapping[str, Any]] | None,
+    *,
+    recorded: Sequence[str],
+    recorded_at: datetime | None,
+    now_utc: datetime,
+) -> bool:
+    """True when the newest message we show in the room was typed by a person: our outbox never recorded it."""
+    norm = lambda t: "".join(str(t or "").split())  # noqa: E731
+    outs = [
+        norm(m.get("text"))
+        for m in (oa_messages or ())
+        if isinstance(m, Mapping) and str(m.get("direction") or "").lower() == "out" and norm(m.get("text"))
+    ]
+    ours = {norm(t) for t in recorded if norm(t)}
+    if not outs or outs[-1] in ours or HOLDING_ACK_RE.search(outs[-1]):
+        return False
+    if not ours or ours & set(outs):
+        return True
+    return recorded_at is None or (now_utc - recorded_at).total_seconds() > _THREAD_CAPTURE_LAG_S
+
+
+def _case_followup_ack(silence_why: str, customer_text: str, *, has_image: bool) -> list[str]:
+    """One short acknowledgement after a person's reply (CEO 2026-12-25); none for a bare "ok, thanks"."""
+    if silence_why != PERSON_REPLIED_REASON or (not has_image and (not (customer_text or "").strip() or _ONLY_ACK.match(customer_text))):
+        return []
+    lead = "ได้รับรูปแล้วครับ" if has_image else "รับเรื่องแล้วครับ"
+    return [f"{lead} แอดมินขอตรวจสอบให้สักครู่นะครับ"]
+
+
 def _recent_customer_outbound_state(
     conn: sqlite3.Connection,
     *,
@@ -502,6 +537,8 @@ def _recent_customer_outbound_state(
       - Our latest outbound reply to this customer within `silence_window_s` (or latest `out` turn in `oa_messages`)
         was already a holding acknowledgement (`เดี๋ยวแอดมินตรวจสอบ...`),
       then follow-up customer bubbles MUST NOT trigger a 2nd/3rd holding ack; they append silently to COO.
+      - Exception (CEO 2026-12-25): a person answered in the room after our last recorded message and the customer
+        wrote back. The reason is then `PERSON_REPLIED_REASON` and the caller sends one acknowledgement.
     """
     last_out_texts: list[str] = []
     last_out_dt: datetime | None = None
@@ -536,6 +573,9 @@ def _recent_customer_outbound_state(
         if not last_out_texts and oa_last_out_texts:
             last_out_texts = oa_last_out_texts
 
+    person_replied = _person_replied_since(
+        oa_messages, recorded=last_out_texts, recorded_at=last_out_dt, now_utc=now_utc
+    )
     last_out_joined = "\n".join(last_out_texts)
     last_out_is_holding = bool(last_out_joined and HOLDING_ACK_RE.search(last_out_joined))
 
@@ -557,9 +597,11 @@ def _recent_customer_outbound_state(
             and not last_out_is_holding
         )
         if within_window and not resolved_after_esc:
+            if person_replied:
+                return True, PERSON_REPLIED_REASON, last_out_texts
             return True, "open_pending_escalation", last_out_texts
 
-    if last_out_is_holding:
+    if last_out_is_holding and not person_replied:
         if last_out_dt is None or (now_utc - last_out_dt).total_seconds() <= float(silence_window_s):
             return True, "recent_holding_ack_within_3h", last_out_texts
 
@@ -1735,7 +1777,10 @@ def run_hourly_batch(
                     _notify_escalation(cid, dname, rebate_hold_reason, shot_path)
             elif silence_hold:
                 silent_reason = f"followup_while_holding({silence_why}) | customer_msg: {latest_customer_text[:280]}".strip()
-                applied = gate.call("escalate", reason=silent_reason, bubbles=[])
+                followup_ack = _case_followup_ack(
+                    silence_why, latest_customer_text, has_image=any(e.get("type") == "image" for e in evs_payload)
+                )
+                applied = gate.call("escalate", reason=silent_reason, bubbles=followup_ack)
                 model_used = f"deterministic:holding_silence:{silence_why}"
                 clear_care_standby(conn, customer_id=cid)
                 shot_path = _capture_escalation_shot(dname, cid)
