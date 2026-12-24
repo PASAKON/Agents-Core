@@ -5,8 +5,15 @@
 for any other mode is answered with an error and never reaches the server.
 A request that opens a session gets the Project Head's pointer (ph_pointer.py) in
 its system prompt. Everything else passes through, one JSON message per line.
+
+Paseo waits 10 s for the answer to `initialize`, a limit it does not let us set. A busy box can start agy slower
+than that (24 Dec: "ACP provider antigravity did not initialize" when the COO switched). So the answer agy gave
+last time, kept per binary and request, goes back at once; agy still gets the request, and its own answer
+replaces the kept one instead of reaching Paseo twice.
 """
+import hashlib
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -55,6 +62,42 @@ def with_pointer(line: bytes, pointer: str) -> bytes:
     return json.dumps(msg).encode() + b"\n"
 
 
+def _init_cache(cmd, line: bytes):
+    """(path of the kept answer, request id) for an `initialize` request, else None."""
+    try:
+        msg = json.loads(line)
+        if not isinstance(msg, dict) or msg.get("method") != "initialize" or "id" not in msg:
+            return None
+        exe = os.path.realpath(cmd[0]) if os.sep in cmd[0] else cmd[0]
+        st = os.stat(exe) if os.path.exists(exe) else None
+        key = json.dumps([exe, st and [st.st_size, st.st_mtime_ns], list(cmd[1:]), msg.get("params")],
+                         sort_keys=True, default=str)
+    except (ValueError, TypeError, OSError):
+        return None
+    base = os.environ.get("ORG_ACP_INIT_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "org-acp-init")
+    return os.path.join(base, hashlib.sha256(key.encode()).hexdigest() + ".json"), msg["id"]
+
+
+def _kept(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            result = json.load(fh)
+        return result if isinstance(result, dict) and result.get("protocolVersion") is not None else None
+    except (OSError, ValueError):
+        return None
+
+
+def _keep(path, result) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as fh:
+            json.dump(result, fh)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line: (line, None)) -> int:
     """Run `cmd`. `to_agent` and `from_agent` see each line and return (the line to pass on or None, the answer
     to its sender or None)."""
@@ -62,6 +105,7 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda n, _f: child.send_signal(n))
     lock = threading.Lock()
+    init = {}      # request id -> (path of the kept answer, whether Paseo already has an answer)
 
     def write(out, data) -> None:
         if data is not None:
@@ -73,6 +117,12 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
         try:
             for line in sys.stdin.buffer:
                 reply = refused(line)
+                cache = _init_cache(cmd, line)
+                if reply is None and cache is not None:
+                    kept = _kept(cache[0])
+                    init[cache[1]] = (cache[0], kept is not None)
+                    if kept is not None:
+                        write(sys.stdout.buffer, {"jsonrpc": "2.0", "id": cache[1], "result": kept})
                 if reply is None:
                     line, reply = to_agent(line)
                     # The pointer is ours and goes in last: a filter would cut the message tag that the COO's explains.
@@ -84,6 +134,17 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
 
     threading.Thread(target=feed, daemon=True).start()
     for line in child.stdout:
+        try:
+            msg = json.loads(line)
+            mid = msg.get("id") if isinstance(msg, dict) and "method" not in msg else None
+        except ValueError:
+            mid = None
+        if mid is not None and mid in init:
+            path, answered = init.pop(mid)
+            if isinstance(msg.get("result"), dict):
+                _keep(path, msg["result"])
+            if answered:
+                continue
         line, reply = from_agent(line)
         try:
             write(child.stdin, reply)
