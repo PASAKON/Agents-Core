@@ -15,12 +15,15 @@ SHOTS = [('EP0_01_EXCH-COUNTER_CU', "Close-up of a currency exchange counter wit
 
 ap = argparse.ArgumentParser(allow_abbrev=False)
 ap.add_argument("--max-credits", type=int, required=True)
+ap.add_argument("--retry-unsent", default="", help="ledgered clip_id to send again, only if its prompt is not on the page")
 ap.add_argument("--count", type=int, default=8)
 args = ap.parse_args()
 out = Path.home() / "MoonieXHQ/Work/mypa-broll/champa"
 out.mkdir(parents=True, exist_ok=True)
 ledger = out / "paid_ledger.jsonl"
 done = {json.loads(x)["clip_id"] for x in ledger.read_text().splitlines() if x} if ledger.exists() else set()
+
+done.discard(args.retry_unsent)
 
 a, (pw, _b) = connect_over_cdp("http://127.0.0.1:9280")
 p = a.page
@@ -60,6 +63,21 @@ def quality():
             return
 
 
+def running():
+    return "\u0e01\u0e33\u0e25\u0e31\u0e07\u0e2a\u0e23\u0e49\u0e32\u0e07\u0e2a\u0e23\u0e23\u0e04\u0e4c" in p.inner_text("body")
+
+
+def wait_idle(limit_s=1500):
+    """The plan runs one job at a time: a click while one is running is ignored."""
+    end = time.time() + limit_s
+    calm = 0
+    while calm < 3:
+        if time.time() > end:
+            stop("a job is still running after the wait limit")
+        p.wait_for_timeout(5000)
+        calm = 0 if running() else calm + 1
+
+
 def stop(why):
     print("STOP:", why)
     pw.stop()
@@ -77,6 +95,9 @@ for clip_id, prompt in SHOTS:
         continue
     if sent >= args.count or spent + PRICE > args.max_credits:
         break
+    wait_idle()
+    if clip_id == args.retry_unsent and prompt[:40] in p.inner_text("body"):
+        stop(f"{clip_id}: its prompt is already on the page")
     a.fill_prompt(prompt)
     p.wait_for_timeout(1200)
     ok, why = verify_settings(a.read_settings(), "Google Veo 3.1", "9:16", "8s", "720p")
