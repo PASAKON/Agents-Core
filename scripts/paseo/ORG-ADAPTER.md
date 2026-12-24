@@ -132,6 +132,10 @@ guard and letters worked on both. AGY asks before each command that its own allo
 there waits until someone answers in Paseo. A long chat and a real task on AGY are not tested. AGY stays off
 until the CTO decides otherwise.
 
+A Project Head starts on AGY when `config/plans.yaml` `ph_brain_models` names a model for its project and
+`org-agy-ph-on` exists (CEO 2026-12-25: PH CtoDesk on Gemini Helium Medium). `spawn-ph.sh --runner paseo` then opens
+the chat on AGY in mode `default`; the flag `ORG_PH_AGY_BRAIN` has no part in it.
+
 A C-level chat may run AGY only when `<paseo home>/org-agy-clevel-on` exists and `org-clevel-on` lists its role
 (#1061). This includes a chat that came through `tools/clevel_handover.py`, but only once its phase is `granted`:
 one that still learns stays on Claude.

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tools import clevel_gate, paseo_ph, send_to_cxo, spawn_ph
+from tools import clevel_gate, paseo_ph, ph_brain, send_to_cxo, spawn_ph
 
 ROOT = Path(__file__).resolve().parent.parent
 PH = "project_head"
@@ -174,6 +174,31 @@ def test_preflight_refusal_claims_nothing(gates, locks, monkeypatch):
     with pytest.raises(spawn_ph.Refused, match="daemon down"):
         spawn()
     assert list(locks.iterdir()) == []
+
+
+def test_a_project_with_an_agy_model_starts_on_agy(gates, locks, monkeypatch):
+    seen = []
+    monkeypatch.setattr(paseo_ph, "preflight", lambda agy=False: seen.append(agy))
+    monkeypatch.setattr(ph_brain, "project_model", lambda p: "gemini-helium-medium" if p == "Console" else None)
+    gates.answers["run"] = (0, json.dumps({"agentId": AID}), "")
+    spawn()
+    run = next(c for c in gates.calls if c[0] == "run")
+    at = {k: run[run.index(k) + 1] for k in ("--provider", "--mode", "--model", "--thinking")}
+    assert at == {"--provider": "antigravity", "--mode": "default", "--model": "gemini-helium", "--thinking": "medium"}
+    assert seen == [True] and paseo_ph.agy_engine("Other") is None
+
+
+def test_an_agy_start_needs_its_own_switch(tmp_path, monkeypatch):
+    from lib import org_flags
+    monkeypatch.setenv("ORG_PASEO_HOME", str(tmp_path))
+    monkeypatch.setattr(org_flags, "on", lambda name: name == "ORG_PH_AGY_BRAIN")
+    monkeypatch.setattr(paseo_ph, "config_problem", lambda: "reached the next check")
+    (tmp_path / "org-on").write_text("")
+    assert "org-agy-ph-on" in paseo_ph.preflight(agy=True)
+    assert "ORG_PH_AGY_BRAIN" in paseo_ph.preflight()
+    (tmp_path / "org-agy-ph-on").write_text("")
+    assert paseo_ph.preflight(agy=True) == "reached the next check"
+    assert "ORG_PH_AGY_BRAIN" in paseo_ph.preflight()
 
 
 def test_spawn_refuses_unknown_runner_and_cards():

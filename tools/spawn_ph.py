@@ -671,7 +671,7 @@ def _spawn_paseo(project: str, brief: str, tier: str | None, schedule: dict) -> 
     brief, then `paseo run` instead of tmux. The launch stays inside the claim
     lock, so no other start sees a claim whose agent is not recorded."""
     from tools import paseo_ph
-    why = paseo_ph.preflight()
+    why = paseo_ph.preflight(agy=True) if paseo_ph.agy_engine(project) else paseo_ph.preflight()
     if why:
         raise Refused(why)
     with _claim_lock(LOCKS_DIR):
@@ -701,9 +701,13 @@ def _launch_paseo(plan: dict) -> str:
            "ORG_PH_OWNER": owner}
     try:
         (ROOT / "state" / "handoff").mkdir(parents=True, exist_ok=True)
-        model, effort = _ph_engine()
-        effort = paseo_ph.thinking(model, effort)
-        return paseo_ph.launch(sid, env=env, model=model, effort=effort,
+        agy = paseo_ph.agy_engine(plan["project"])
+        if agy:
+            (model, effort), on = agy, {"provider": "antigravity", "mode": "default"}
+        else:
+            model, effort = _ph_engine()
+            effort, on = paseo_ph.thinking(model, effort), {}
+        return paseo_ph.launch(sid, env=env, model=model, effort=effort, **on,
                                title=paseo_names.project_head(sid, lane, plan["project"]),
                                prompt=first_prompt(sid, lane, plan["project"], owner),
                                locks_dir=LOCKS_DIR)
