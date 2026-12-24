@@ -25,6 +25,7 @@ improved_by:
   - {role: coo, date: "2026-12-20", what: "CEO ruling 2026-12-20 00:46 TH (3-Strike Verification Fail Escalation Gate): Strike 1 fail -> guide normally per taught steps; Strike 2 fail -> double-check carefully what step/detail the trader might have missed; Strike 3 fail -> HARD STOP repeating 'not found', reply 'แอดมินขออนุญาตตรวจสอบซักครู่นะครับ ว่าเกิดอะไรขึ้นจริงๆ' and escalate immediately to COO -> CEO (because repeated failures may be our own verification system bug, as in @bounh3 Exness)"}
   - {role: cto, date: "2026-12-23", what: "CEO ruling 2026-12-23 14:23 TH (via COO): replies inside a group open with a real @mention, any number of bubbles (5 or fewer recommended), account number may be posted in the group"}
   - {role: cto, date: "2026-12-24", what: "CEO ruling Q-20261224-0243-cd6e: LuNar answers 'what goes in these two boxes' on the Exness email + password page"}
+  - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 21:54 TH (via COO): a serious complaint in a group first gets a neutral, polite holding reply with a real @mention"}
 aka: []
 ---
 
@@ -47,6 +48,7 @@ Use this standard whenever drafting, reviewing, or automating 1-on-1 DM onboardi
 ### Replies Inside a Group (LINE OpenChat) (CEO `2026-12-23 14:23 TH`)
 - **Address the person with a real mention, `@name`, not `"คุณ <name>"`.** The winbox sender picks the member from LINE's list (`mention` in a `post_once` job, `reply_to_member` in the watcher). A typed `@name` notifies nobody, so never write the name into the text yourself; if LINE does not offer exactly that member, the sender quotes their message instead.
 - **Any number of bubbles is allowed; 5 or fewer is recommended.**
+- **A serious complaint or a complaint screenshot in the group gets a holding reply first (CEO `2026-12-24 21:54 TH`, via COO), because everyone in the group is watching.** Real mention, then one neutral, very polite bubble: `"แอดมินรับเรื่องเรียบร้อยนะครับ กำลังตรวจสอบให้อย่างละเอียด เดี๋ยวแอดมินกลับมาให้คำตอบนะครับ"`. Post it before the investigation starts. It carries no cause, no blame, no promise of money, no account number, volume or partner number. Then find the cause and come back with the answer.
 - **A customer may be told to post their trading account number right there in the group, without worry** (`"แจ้งเลขบัญชีในกลุ่มนี้ได้เลยครับ ไม่ต้องกังวล แอดมินเช็กให้ครับ"`). Only the account number: never ask for a password, an OTP or an ID document in a group.
 
 0. **Phase 0 — Proactive Keyword Offense DM First + Outcome-Aware Comment Reply (CEO 2026-12-18 `02:49 & 20:39 TH`)**
