@@ -118,8 +118,14 @@ channel. It beats any older line in this file that lets a customer see lots or a
 4. Work out the refund inside the CEO's private channel only, then send him the exact amount to approve.
 
 **Step 3 · Apologise and refund.** After his approval: say plainly what went wrong, apologise, blame nobody. State the three
-facts above. Take payout details in the private chat, pay, keep the slip. A direct transfer into MT5 is not offered: the
-Exness Partner API has no free transfer to a client (checked against its own schema, 2026-12-24).
+facts above. Take payout details in the private chat, pay, keep the slip. **Exness: the CEO transfers it himself** in the Exness app
+("ไปยังผู้ใช้อื่น"), which needs the customer's Exness email (the Partner API has no transfer to a client). CEO 2026-12-25:
+"พอได้เมล แล้ว ต้องโอนยอดเท่าไหร่เลขอะไรส่ง Card มาให้ได้เลยนะ อันนี้เป็น skill เหมือนกับ QRcode ของ XM". So, once he has
+approved the refund and the customer has sent the email in the private chat, raise the card at once:
+`tools/ask_run.py payout --amount-usd <3.94> --bank "Exness ไปยังผู้ใช้อื่น" --account-no <MT5> --account-name <email> --ref "<trade date · number of trades>"`.
+USD only: no baht figure, no lots, no `%`. Check first that the MT5 on the card is the port the customer means. He attaches the
+slip and taps; fetch it with `ask_run.py slip <Q-id> --out <path>`, hide his own name, email and account on it, and send it in
+the private chat only. The email appears on the card and nowhere else (no repo, no group, no public log).
 
 **Step 4 · Stop it happening again.** Move the account into its channel's group (a CEO card, because it changes customer
 money). Fix the cause in the code. Look for other accounts with the same fault. Write the lesson here.

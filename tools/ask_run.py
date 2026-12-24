@@ -1196,6 +1196,10 @@ def _opt_payout_str(raw: Any, max_len: int, field: str) -> str | None:
     return s
 
 
+def _payout_amount(payout: dict[str, Any]) -> str:
+    return f"{payout['amount_usd']} USD" if payout.get("amount_usd") else f"{payout['amount_thb']} THB"
+
+
 def build_payout_namespace(args: argparse.Namespace) -> argparse.Namespace:
     """Validate `payout` CLI/MCP flags and return a Namespace ready for `prepare_question()`."""
     raw_payee = getattr(args, "payee", None)
@@ -1204,9 +1208,14 @@ def build_payout_namespace(args: argparse.Namespace) -> argparse.Namespace:
     payee = _opt_payout_str(raw_payee, 120, "payout.payee")
     assert payee is not None
 
-    amt = str(getattr(args, "amount_thb", None) or "").strip()
+    thb, usd = getattr(args, "amount_thb", None), getattr(args, "amount_usd", None)
+    if thb is not None and usd is not None:
+        raise Refused("invalid_payout: pass --amount-thb or --amount-usd, not both")
+    amount_key, unit = ("amount_usd", "USD") if usd is not None else ("amount_thb", "บาท")
+    amt = str((usd if usd is not None else thb) or "").strip()
     if not _AMOUNT_THB_RE.match(amt) or not (float(amt) > 0):
-        raise Refused('invalid_payout: --amount-thb must be a positive decimal string with 2 decimals like "37.64"')
+        raise Refused(f'invalid_payout: --{amount_key.replace("_", "-")} must be a positive decimal string '
+                      'with 2 decimals like "37.64"')
 
     bank = _opt_payout_str(getattr(args, "bank", None), 100, "payout.bank")
     account_name = _opt_payout_str(getattr(args, "account_name", None), 120, "payout.account_name")
@@ -1220,7 +1229,7 @@ def build_payout_namespace(args: argparse.Namespace) -> argparse.Namespace:
 
     payout: dict[str, Any] = {
         "payee": payee,
-        "amount_thb": amt,
+        amount_key: amt,
         "qr_mode": bool(qr_path),
     }
     for key, val in (("bank", bank), ("account_name", account_name), ("account_no", account_no), ("ref", ref)):
@@ -1228,10 +1237,10 @@ def build_payout_namespace(args: argparse.Namespace) -> argparse.Namespace:
             payout[key] = val
 
     raw_q = (getattr(args, "question", None) or "").strip()
-    question = raw_q or f"โอนเงิน {amt} บาท ให้ {payee}"[:QUESTION_MAX]
+    question = raw_q or f"โอนเงิน {amt} {unit} ให้ {payee}"[:QUESTION_MAX]
 
     raw_why = (getattr(args, "why", None) or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    why = raw_why or ref or f"รายการโอนเงินลูกค้า {payee} ยอด {amt} บาท"
+    why = raw_why or ref or f"รายการโอนเงินลูกค้า {payee} ยอด {amt} {unit}"
 
     given_opts = getattr(args, "option", None)
     options = list(given_opts) if given_opts else list(PAYOUT_DEFAULT_OPTIONS)
@@ -1239,12 +1248,12 @@ def build_payout_namespace(args: argparse.Namespace) -> argparse.Namespace:
         1 if not given_opts else None
     )
 
-    what = getattr(args, "what", None) or f"โอนเงิน {amt} บาท · {payee}"[:40]
+    what = getattr(args, "what", None) or f"โอนเงิน {amt} {unit} · {payee}"[:40]
     if qr_path:
-        does_default = f"สแกน QR โอน {amt} บาท ({bank})" if bank else f"สแกน QR โอน {amt} บาท"
+        does_default = f"สแกน QR โอน {amt} {unit} ({bank})" if bank else f"สแกน QR โอน {amt} {unit}"
     else:
         dest = " ".join(x for x in (bank, account_no) if x).strip()
-        does_default = f"โอน {amt} บาท เข้า {dest}" if dest else f"โอน {amt} บาท ให้ {payee}"
+        does_default = f"โอน {amt} {unit} เข้า {dest}" if dest else f"โอน {amt} {unit} ให้ {payee}"
     does = getattr(args, "does", None) or does_default[:70]
     impact = getattr(args, "impact", None) or "แนบสลิปในใบนี้แล้วกดโอนแล้ว ส่งสลิปต่อให้ลูกค้าได้ทันที"[:70]
 
@@ -2865,7 +2874,7 @@ def cmd_payout(args: argparse.Namespace) -> int:
     else:
         print(question_id)
         print(resp["url"])
-    _say(f"{resp.get('status', 'pending')} · payout {payload['payout']['amount_thb']} THB -> "
+    _say(f"{resp.get('status', 'pending')} · payout {_payout_amount(payload['payout'])} -> "
          f"{payload['payout']['payee']} · expires {resp.get('expires_at', '?')}. "
          f"Next: python3 tools/ask_run.py wait {question_id} "
          f"(slip: python3 tools/ask_run.py slip {question_id} --out <path>)")
@@ -3576,8 +3585,11 @@ def _parser() -> argparse.ArgumentParser:
     po = sub.add_parser("payout", help="create a Dedicated 1-Payee Payout RunCard (1-tap raw THB copy, "
                                        "1-tap raw account digits copy, lossless QR PNG save, inline slip upload)")
     po.add_argument("--payee", required=True, help="payee label (e.g. 'PxÚś · MT5 322033891', at most 120 chars)")
-    po.add_argument("--amount-thb", required=True, metavar="THB",
-                    help="exact positive THB decimal string with 2 decimals, e.g. '37.64'")
+    po_amt = po.add_mutually_exclusive_group(required=True)
+    po_amt.add_argument("--amount-thb", metavar="THB",
+                        help="exact positive THB decimal string with 2 decimals, e.g. '37.64'")
+    po_amt.add_argument("--amount-usd", metavar="USD",
+                        help="exact USD amount for an Exness internal transfer, e.g. '3.94' (instead of --amount-thb)")
     po.add_argument("--bank", help="bank or PromptPay channel name (at most 100 chars)")
     po.add_argument("--account-name", help="beneficiary account holder name (at most 120 chars)")
     po.add_argument("--account-no", help="bank account number or masked PromptPay ref (at most 64 chars)")
