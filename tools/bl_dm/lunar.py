@@ -358,6 +358,20 @@ def is_money_missing(text: str) -> bool:
     return bool(MONEY_MISSING_RE.search(text or ""))
 
 
+# A customer who runs a team of their own asks what moving does to that team or its income. The taught
+# answer covers the commission alone; on 24 Dec 2026 LuNar stretched it into a promise about the team.
+OWN_TEAM_RE = re.compile(
+    r"(?:ล[ูุ]ก\s*(?:ทีม|ข่าย)|ดาวน์\s*ไลน์|ดาวไลน์|สายงาน(?:ของ)?(?:ผม|ฉัน|หนู|เรา)|"
+    r"(?:ลูกค้า|คน)\s*(?:ใต้สาย|ในทีม|ของ(?:ผม|ฉัน|หนู))|ทีมของ(?:ผม|ฉัน|หนู)|"
+    r"\bdown\s*lines?\b|\bsub[\s-]?(?:ib|affiliate|partner)s?\b|\bmy\s+(?:team|clients|referrals)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_about_own_team(text: str) -> bool:
+    return bool(OWN_TEAM_RE.search(text or ""))
+
+
 def match_exness_kb(text: str, context: str = "") -> tuple[str, ...]:
     """Which of the three taught questions `text` asks; `context` is the thread or clip title."""
     t = text or ""
@@ -1211,6 +1225,16 @@ def _money_missing_decision(facts: ConversationFacts | None = None) -> LunarDeci
     )
 
 
+def _own_team_decision(facts: ConversationFacts | None = None) -> LunarDecision:
+    return LunarDecision(
+        action="needs_human",
+        stage="escalate_coo_unknown_question",
+        reason="own_team_income",
+        broker=(facts.broker if facts else "") or "",
+        intent=(facts.intent if facts else "") or "",
+    )
+
+
 def _exness_kb_decision(
     turns: Sequence[Turn], facts: ConversationFacts, facts_summary: dict[str, Any]
 ) -> LunarDecision | None:
@@ -1312,6 +1336,8 @@ def plan_lunar_turn(
 
     if is_money_missing(peer_text):
         return _money_missing_decision()
+    if is_about_own_team(peer_text):
+        return _own_team_decision()
 
     v = _resolve_vars(private_vars)
     facts = extract_conversation_facts(turns)
@@ -2161,6 +2187,7 @@ def plan_lunar_followup(
             SPONSOR_OR_HUMAN_RE.search(last_peer_text)
             or THANKS_CLOSURE_RE.match(last_peer_text)
             or is_money_missing(last_peer_text)
+            or is_about_own_team(last_peer_text)
         ):
             return LunarDecision(
                 action="skip",
@@ -2269,6 +2296,8 @@ def plan_lunar_turn_or_agno(
         return LunarDecision(action="needs_human", stage="foreign_unmatched", reason="foreign_script")
     if is_money_missing(peer_text):
         return _money_missing_decision()
+    if is_about_own_team(peer_text):
+        return _own_team_decision()
     kb_facts = extract_conversation_facts(turns)
     kb_decision = _exness_kb_decision(
         turns, kb_facts, {"intent": kb_facts.intent, "broker": kb_facts.broker, "had_admin_turn": had_admin_turn}

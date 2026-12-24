@@ -121,6 +121,11 @@ _PART_RE = re.compile(r"\[([^\]]+)\]|\.([\w-]+)|#([\w-]+)")
 
 def _matches(el: _El, selector: str) -> bool:
     """A single compound selector: tag, [attr], [attr=v], [attr*=v i], .class, #id. Enough for SEL."""
+    has = re.search(r":has\((\w+):text-is\('([^']*)'\)\)$", selector)
+    if has:
+        if not any(d.all_text().strip() == has.group(2) for d in _descendants(el, has.group(1))):
+            return False
+        selector = selector[: has.start()]
     match = _COMPOUND_RE.match(selector.strip())
     if not match:
         raise AssertionError(f"the fixture matcher does not support this selector: {selector!r}")
@@ -192,9 +197,9 @@ def _split_chain(selector: str) -> list[str]:
     depth = 0
     current = ""
     for char in selector.strip():
-        if char == "[":
+        if char in "[(":
             depth += 1
-        elif char == "]":
+        elif char in "])":
             depth -= 1
         if char.isspace() and depth == 0:
             if current:
@@ -546,7 +551,7 @@ class FixturePage:
                 return
             req_fix = cur.attrs.get("data-requests-fixture") or (
                 self.request_group_fixture
-                if ("DivRequestGroup" in (cur.attrs.get("class") or ""))
+                if ("DivRequestGroup" in (cur.attrs.get("class") or "") or "e20bn7t0" in cur.classes)
                 else None
             )
             if req_fix:
@@ -2433,6 +2438,47 @@ def test_fix4_message_requests_folder_and_auto_conv_lookup(tmp_path: Path) -> No
     assert main_state.exists is True
     assert main_state.folder == "inbox"
     assert main_state.handle == "synth_friend"
+
+
+def _hashed_row(cid: str, name: str, preview: str, unread: str = "") -> str:
+    """A conversation row as TikTok renders it since 24 Dec 2026: hashed classes, the preview a <p> in a <p>."""
+    return (
+        f"<div data-conv-id='{cid}' data-e2e='dm-new-conversation-item' class='css-ytxcdt ejec83g10'>"
+        "<div class='css-75a2zs ejec83g15'>"
+        f"<p data-e2e='dm-new-conversation-nickname' class='css-1acq3yn'>{name}</p>"
+        f"<p class='css-rzikv3'><p class='css-1mpyb73'>{preview}</p><span class='css-mt6k2s'>07:09</span></p>"
+        "</div>" + (f"<div data-e2e='dm-new-conversation-unread'>{unread}</div>" if unread else "") + "</div>"
+    )
+
+
+def test_hashed_classes_still_open_the_request_folder_and_read_previews(tmp_path: Path) -> None:
+    """TikTok replaced `DivRequestGroup` / `SpanInfoExtract` with hashed names; a first-time customer's
+    request sat unread for 3 hours because the folder looked absent (24 Dec 2026)."""
+    head = "<!doctype html><html><body><div data-e2e='dm-new-conversation-list'>"
+    group = (
+        "<div class='css-4f7m1m e20bn7t0' role='button'><div class='css-15tiulw'>"
+        "<p class='css-1acq3yn'>Message requests</p>"
+        "<p class='css-rzikv3'><p class='css-iwpc87'>You have 3 requests</p></p></div></div>"
+    )
+    page = FixturePage(
+        {
+            "messages": head + group + _hashed_row("0:1:synth_main:self", "Synth Friend", "ขอบคุณครับ") + "</div></body></html>",
+            "requests.html": head + _hashed_row("0:1:synth_req:self", "Synth New", "รับรีเบตยังไง", "1") + "</div></body></html>",
+        },
+        request_group_fixture="requests.html",
+    )
+    rows = _browser(page, state_dir=tmp_path).read_inbox(include_requests=True)
+    assert [(r["conv_id"], r["folder"], r["preview"], r["unread"]) for r in rows] == [
+        ("0:1:synth_main:self", "inbox", "ขอบคุณครับ", False),
+        ("0:1:synth_req:self", "requests", "รับรีเบตยังไง", True),
+    ]
+
+
+def test_a_chat_named_like_the_request_folder_is_not_clicked(tmp_path: Path) -> None:
+    html = ("<!doctype html><html><body><div data-e2e='dm-new-conversation-list'>"
+            + _hashed_row("0:1:synth_main:self", "Message requests", "Message requests") + "</div></body></html>")
+    browser = _browser(FixturePage({"messages": html}), state_dir=tmp_path)
+    assert browser.open_message_requests() is False
 
 
 def test_fix5_reply_conversation_send_dm_allow_existing_and_shared_video_defense(
