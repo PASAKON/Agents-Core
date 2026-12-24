@@ -260,7 +260,7 @@ def load_job(job_path: Path) -> dict:
         seen.add(name)
         audio_path = _media_file(c.get("audio_file"), f"call {i} audio_file", AUDIO_TYPES, MAX_AUDIO)
         seconds = audio_seconds(audio_path)
-        body: dict = {} if model == V3 else {"model": model}  # the v3 endpoint takes no model field
+        body: dict = {} if model in (V2_PRO, V3) else {"model": model}  # these two endpoints take no model field
         if "sync_mode" in c:
             sm = c["sync_mode"]
             if not isinstance(sm, str) or sm not in SYNC_MODES:

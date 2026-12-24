@@ -323,3 +323,12 @@ def test_standard_library_only():
         mods |= {n.module.split(".")[0] for n in ast.walk(tree)
                  if isinstance(n, ast.ImportFrom) and n.module and n.level == 0}
         assert mods - set(sys.stdlib_module_names) - {"tools", "__future__"} == set(), rel
+
+
+def test_lipsync2_pro_prices_per_second_and_sends_no_model_field(work, fal):
+    # 4.0 s WAV * $0.08334/s = $0.33336 per call; the v2/pro endpoint has no model input
+    job = make_job(work, n=2, seconds=4.0, model=fal_lipsync.V2_PRO, wav=True)
+    assert fal_lipsync.main(["--job", str(job), "--max-usd", "0.40"]) == fal_lipsync.EXIT_CAP
+    assert len(fal.submits) == 1 and "model" not in fal.submits[0]
+    assert fal.keyed_urls[0] == fal_lipsync.QUEUE + "fal-ai/sync-lipsync/v2/pro"
+    assert attempts(work)[0]["usd"] == 0.33336
