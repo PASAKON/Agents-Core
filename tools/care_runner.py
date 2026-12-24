@@ -45,6 +45,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from lib.care import case_file  # noqa: E402
 from lib.care.channels import CareChannelProfile, get_channel_profile  # noqa: E402
 from lib.care.llm_client import (  # noqa: E402
     HttpPostJsonFn,
@@ -1695,6 +1696,22 @@ def run_hourly_batch(
                 kw_esc["account_slug"] = profile.account_slug
             if shot_val:
                 kw_esc["screenshot_path"] = shot_val
+            try:
+                kw_esc["case_file"] = str(
+                    case_file.write(
+                        conn,
+                        customer_id=cid_val,
+                        display_name=dname_val,
+                        account_slug=profile.account_slug,
+                        round_id=str(round_id),
+                        reason=reason_val,
+                        oa_messages=crows[-1].get("oa_messages"),
+                        media=[*mfiles, shot_val],
+                        root=None if eff_db_path == care_outbox.DEFAULT_DB_PATH else eff_db_path.parent / "cases",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 -- the letter must go out even without its attachment
+                print(f"case file not written: {type(exc).__name__}", file=sys.stderr)
             care_outbox.notify_coo_escalation(**kw_esc)
 
         for cid, crows in grouped_rows.items():

@@ -93,6 +93,7 @@ def notify_coo_escalation(
     coo_box: str = DEFAULT_COO_BOX,
     account_slug: str = "mooniex",
     screenshot_path: str | None = None,
+    case_file: str | None = None,
 ) -> bool:
     """Deliver escalation letter from Care runner directly to COO."""
     try:
@@ -104,7 +105,9 @@ def notify_coo_escalation(
             header = f"[น้องมูน Care Escalation · {display_name} ({customer_id}) · round {round_id}]"
             subj = f"care escalation: {display_name}"
         shot_line = f"\nChat Screenshot: {screenshot_path}" if screenshot_path else ""
-        msg = f"{header}\n{reason.strip()}{shot_line}"
+        # The case file holds the whole chat and the pictures; the COO's unix user can open it.
+        case_line = f"\nChat history + pictures (you can read these): {case_file}" if case_file else ""
+        msg = f"{header}\n{reason.strip()}{shot_line}{case_line}"
         return _letter_to_coo(subj, msg, "blocker", coo_box)
     except Exception:  # noqa: BLE001
         return False
