@@ -273,25 +273,33 @@ def test_raise_builds_red_and_amber_cards_with_timeouts_and_never_sends(monkeypa
     monkeypatch.setattr(car.subprocess, "run", fake_run)
     monkeypatch.setattr(car, "_run_winbox_job", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("winbox called")))
 
+    from tools import ask_run
+    long_name = "ลูกค้าชื่อยาวมากๆ " * 6
     cases = [
-        (["raise", "oa", "--account=mooniex", "--name=ลูกค้า", "--after=เดิม", "--text=ข้อ 1", "--text=ข้อ 2", "--why=close case"], "red", "300"),
-        (["raise", "openchat", "--group=BLACK LIQUIDITY", "--mention=สมาชิก", "--text=ตอบ", "--why=reply"], "red", "2700"),
-        (["raise", "openchat-replace", "--group=BLACK LIQUIDITY", f"--unsend-key={OLD_KEY}", "--mention=สมาชิก", "--text=ใหม่", "--why=replace"], "red", "5400"),
-        (["raise", "openchat", "--group=BLACK LIQUIDITY", "--mention=สมาชิก", "--text=ตอบ", "--check", "--why=check"], "amber", "2700"),
-        (["raise", "posts", "--why=list old posts"], "amber", "300"),
+        (["raise", "oa", "--account=mooniex", f"--name={long_name}", "--after=เดิม", "--text=ข้อ 1", "--text=ข้อ 2", "--why=close case"], "red", "300", "ลูกค้าเห็นทันที"),
+        (["raise", "openchat", "--group=BLACK LIQUIDITY", "--mention=สมาชิก", "--text=ตอบ", "--why=reply"], "red", "2700", "สมาชิกในกลุ่มเห็นทันที"),
+        (["raise", "openchat-replace", "--group=BLACK LIQUIDITY", f"--unsend-key={OLD_KEY}", "--mention=สมาชิก", "--text=ใหม่", "--why=replace"], "red", "5400", "สมาชิกในกลุ่มเห็นทันที"),
+        (["raise", "openchat", "--group=BLACK LIQUIDITY", "--mention=สมาชิก", "--text=ตอบ", "--check", "--why=check"], "amber", "2700", "ดูอย่างเดียว ไม่ส่ง"),
+        (["raise", "posts", "--why=list old posts"], "amber", "300", "ดูอย่างเดียว ไม่ส่ง"),
     ]
-    for argv, want_risk, want_timeout in cases:
+    for argv, want_risk, want_timeout, want_impact in cases:
         assert car.main(argv) == 0
         assert capsys.readouterr().out.strip() == "RUN-20261225-0900-abcd"
         sent = calls[-1]
         assert sent[sent.index("--risk") + 1] == want_risk
         assert sent[sent.index("--timeout") + 1] == want_timeout
+        for field in ("what", "does", "impact"):
+            assert len(sent[sent.index(f"--{field}") + 1]) <= ask_run.BRIEF_LIMITS[field]
+        assert sent[sent.index("--impact") + 1] == want_impact
         cmd = sent[sent.index("--command") + 1]
         if "--check" in argv:
             assert "--check" in cmd
         if "oa" in argv:
-            does = sent[sent.index("--does") + 1]
-            assert "1. ข้อ 1" in does and "2. ข้อ 2" in does
+            assert "2 ข้อความ · อ่านเต็มในคำสั่งด้านล่าง" == sent[sent.index("--does") + 1]
+
+    # --why with a line break must be refused (exit 2).
+    assert car.main(["raise", "posts", "--why=line1\nline2"]) == 2
+    assert car.main(["raise", "posts", "--why=line1\rline2"]) == 2
 
 
 def test_posts_lists_earlier_openchat_posts_and_handles_permission_error(tmp_path, monkeypatch, capsys):

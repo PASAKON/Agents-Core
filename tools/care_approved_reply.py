@@ -374,6 +374,10 @@ def card_line(a: argparse.Namespace) -> str:
     return f"cd {CORE} && " + " ".join(shlex.quote(w) for w in out)
 
 
+def _fit(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def build_ask_run_argv(a: argparse.Namespace) -> list[str]:
     """Build the `tools/ask_run.py create` argv for `raise` without executing anything."""
     cmd = card_line(a)
@@ -382,23 +386,25 @@ def build_ask_run_argv(a: argparse.Namespace) -> list[str]:
     timeout_s = CARD_TIMEOUTS[a.channel]
     why = (getattr(a, "why", "") or "").strip()
     if a.channel == "posts":
-        what = "List earlier OpenChat posts (read-only)"
-        does = "Reads the root-only approved state folder and prints key, time, group, and bubble count"
-        impact = "Read-only; sends or changes nothing"
-        expected = "Lists earlier OpenChat posts"
+        what = _fit("ดูโพสต์ OpenChat เก่า", 40)
+        does = _fit("แสดง key เวลา กลุ่ม จำนวนข้อความ", 70)
+        impact = _fit("ดูอย่างเดียว ไม่ส่ง", 70)
+        expected = "แสดงรายการโพสต์เก่า"
     else:
-        target = a.group if a.channel in ("openchat", "openchat-replace") else f"{a.account}:{a.name}"
-        numbered = " | ".join(f"{i}. {t}" for i, t in enumerate(a.text, 1))
+        name = a.group if a.channel in ("openchat", "openchat-replace") else a.name
+        n = len(a.text)
+        does = _fit(f"{n} ข้อความ · อ่านเต็มในคำสั่งด้านล่าง", 70)
         if is_check:
-            what = f"Check approved {a.channel} reply ({target})"
-            does = f"Look-only check (--check); sends nothing. Bubbles: {numbered}"
-            impact = "Read-only check; sends or removes nothing"
-            expected = "Prints READY"
+            what = _fit(f"เช็กก่อนส่ง LINE {name}", 40)
+            impact = _fit("ดูอย่างเดียว ไม่ส่ง", 70)
+            expected = "พร้อมส่ง"
         else:
-            what = f"Send approved {a.channel} reply ({target})"
-            does = f"Bubbles: {numbered}"
-            impact = "Customers/members see immediately; irreversible once sent"
-            expected = "Prints SENT/POSTED/REPLACED"
+            what = _fit(f"ส่ง LINE ตอบ {name}", 40)
+            impact = _fit(
+                "สมาชิกในกลุ่มเห็นทันที" if a.channel in ("openchat", "openchat-replace") else "ลูกค้าเห็นทันที",
+                70,
+            )
+            expected = "ส่งครบและยืนยันแล้ว"
     return [
         sys.executable,
         str(CORE / "tools" / "ask_run.py"),
@@ -474,8 +480,9 @@ def main(argv: list[str] | None = None, *, state: Path = STATE) -> int:
         print(card_line(a))
         return 0
     if a.verb == "raise":
-        if not (a.why or "").strip():
-            print("REFUSED: --why must be a non-empty one-line reason")
+        why_raw = a.why or ""
+        if not why_raw.strip() or "\n" in why_raw or "\r" in why_raw:
+            print("REFUSED: --why must be a non-empty single line (no line break)")
             return 2
         try:
             print(raise_card(a))

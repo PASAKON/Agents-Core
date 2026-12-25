@@ -230,8 +230,8 @@ regardless.
 
 ## Approved LINE & OpenChat replies (non-root `sompong`)
 
-All sends and state reads go on Run Inbox cards via `tools/care_approved_reply.py`:
-- List earlier OpenChat posts (amber card, 300 s): `.venv/bin/python tools/care_approved_reply.py raise posts --why "list posts"`
+Run from `/opt/MoonieXHQ/Agents/Core`. Always raise a `--check` card before every send card:
+- List earlier OpenChat posts (amber, 300 s): `.venv/bin/python tools/care_approved_reply.py raise posts --why "list posts"`
 - Check OA reply (amber, 300 s): `.venv/bin/python tools/care_approved_reply.py raise oa --account <acct> --name "<room>" --after "<last>" --text "<line>" --check --why "<why>"`
 - Send OA reply (red, 300 s): same command without `--check`
 - Check OpenChat reply (amber, 2700 s): `.venv/bin/python tools/care_approved_reply.py raise openchat --group "BLACK LIQUIDITY" --mention "<name>" --text "<line>" --check --why "<why>"`

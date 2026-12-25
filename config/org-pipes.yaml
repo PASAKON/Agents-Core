@@ -1,14 +1,17 @@
 # Org-wide pipes registry (public repo: no customer data, IPs, IDs, or URLs).
 # owner_lane: coo | cmo | cto | cfo
 # status:     working | in_repair | missing
+# external:   true when the tool lives outside this repo (reported as not_checked)
+# probe:      optional argv list for a safe read-only check (no shell, never sends/spends/takes winbox)
 
 pipes:
   # --- CMO pipes ---
   - id: cmo-ilag-sync
     name: ILAG Drive sync
     owner_lane: cmo
-    tool: tools/ilag_sync.py
+    tool: scripts/gdrive-bridge/ilag_sync.py
     status: working
+    probe: ["python3", "scripts/gdrive-bridge/ilag_sync.py", "--help"]
     known_faults: ""
 
   - id: cmo-send-to-agy
@@ -16,6 +19,7 @@ pipes:
     owner_lane: cmo
     tool: tools/send_to_agy.py
     status: working
+    probe: ["python3", "tools/send_to_agy.py", "--help"]
     known_faults: ""
 
   - id: cmo-ask-run
@@ -23,6 +27,7 @@ pipes:
     owner_lane: cmo
     tool: tools/ask_run.py
     status: working
+    probe: ["python3", "tools/ask_run.py", "--help"]
     known_faults: ""
 
   - id: cmo-fal-lipsync
@@ -31,6 +36,7 @@ pipes:
     tool: tools/fal_lipsync.py
     args_note: "--max-usd"
     status: working
+    probe: ["python3", "tools/fal_lipsync.py", "--help"]
     known_faults: ""
 
   - id: cmo-winbox-line-send
@@ -38,6 +44,7 @@ pipes:
     owner_lane: cmo
     tool: scripts/winbox-line-send.sh
     status: working
+    probe: ["bash", "-n", "scripts/winbox-line-send.sh"]
     known_faults: ""
 
   - id: cmo-flow-edit-card
@@ -45,6 +52,7 @@ pipes:
     owner_lane: cmo
     tool: tools/flow_edit_card.py
     status: in_repair
+    probe: ["python3", "tools/flow_edit_card.py", "--help"]
     known_faults: "Live tile/search/prompt selectors updated in PR #1122"
 
   - id: cmo-telegram-cover-push
@@ -60,12 +68,14 @@ pipes:
     owner_lane: coo
     tool: tools/care_approved_reply.py
     status: working
+    probe: ["python3", "tools/care_approved_reply.py", "--help"]
     known_faults: ""
 
   - id: coo-partner-client
     name: Broker partner client lookup
     owner_lane: coo
-    tool: tools/partner_client.py
+    tool: partner_client
+    external: true
     status: working
     known_faults: ""
 
@@ -74,8 +84,9 @@ pipes:
     name: Fresh Paseo chat for Project Head
     owner_lane: cto
     tool: tools/ph_fresh.py
-    status: in_repair
-    known_faults: "Awaiting merge of PR #1115"
+    status: working
+    probe: ["python3", "tools/ph_fresh.py", "--help"]
+    known_faults: ""
 
   # --- CFO pipes ---
   - id: cfo-credit-ledger
@@ -83,4 +94,5 @@ pipes:
     owner_lane: cfo
     tool: tools/credit_ledger.py
     status: working
+    probe: ["python3", "tools/credit_ledger.py", "--help"]
     known_faults: ""
