@@ -571,3 +571,15 @@ def test_session_new_replies_before_history_and_load_does_not_duplicate():
 
     bad_mode = srv.handle_message({"jsonrpc": "2.0", "id": 4, "method": "session/set_mode", "params": {"modeId": "auto"}})
     assert bad_mode["error"]["code"] == -32602
+
+
+def test_old_mac_error_is_one_short_line(capsys):
+    fake = FakeMac()
+    fake.send_reply = {"ok": False, "error": "unknown verb 'shadow_send'. Known: probe, kit"}
+    events: list[dict] = []
+    srv = shadow_acp.ShadowACP("578274eb", transport=fake, emit=events.append, sleep=lambda _s: None)
+    srv.handle_prompt("s1", {"prompt": [{"type": "text", "text": "ping"}]})
+    fake.send_reply = {"ok": False, "error": "room refused: long detail"}
+    srv.handle_prompt("s1", {"prompt": [{"type": "text", "text": "ping"}]})
+    assert _emitted_texts(events) == [shadow_acp.MAC_OLD_MSG, shadow_acp.SEND_REFUSED_MSG]
+    assert "Known: probe" in capsys.readouterr().err
