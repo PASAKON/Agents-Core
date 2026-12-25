@@ -61,7 +61,9 @@ def _cli() -> str:
 
 
 def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
-    env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
+    # Both name the caller's own room: with them, a Project Head opened from a Paseo room
+    # becomes a tab inside it instead of a row of its own on the home page.
+    env = {k: v for k, v in os.environ.items() if k not in ("PASEO_AGENT_ID", "PASEO_WORKSPACE_ID")}
     # The CLI is a `#!/usr/bin/env node` script. An ssh forced command (the mesh)
     # has a short PATH without Homebrew; appended, so a node already there wins.
     env["PATH"] = os.pathsep.join(filter(None, (env.get("PATH"), "/opt/homebrew/bin", "/usr/local/bin")))

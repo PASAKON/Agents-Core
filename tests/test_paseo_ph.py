@@ -815,3 +815,12 @@ def test_initialize_is_answered_at_once_from_the_kept_answer(tmp_path):
     assert [m["id"] for m in rest] == [1]              # its own answer to id 0 is not passed on
     first, _, _ = start(0, "c")                        # and it replaced the kept one
     assert first["result"]["n"] == "b"
+
+
+def test_the_cli_never_sees_the_callers_own_room(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("PASEO_AGENT_ID", "a")
+    monkeypatch.setenv("PASEO_WORKSPACE_ID", "wks_caller")
+    monkeypatch.setattr(paseo_ph.subprocess, "run", lambda *a, **k: seen.update(k["env"]))
+    paseo_ph._run("run", "--", "hi")
+    assert "PATH" in seen and not {"PASEO_AGENT_ID", "PASEO_WORKSPACE_ID"} & set(seen)
