@@ -219,7 +219,7 @@ def test_windows_msvcrt_lock_fallback_in_mail_wake(monkeypatch, tmp_path):
 def test_cross_host_shared_quota_cooldown(monkeypatch, mem_locks_db):
     """When one host records a quota cooldown on `claude-opus-5-5-medium`,
     `select_model_chain(..., check_shared_cooldown=True)` immediately places
-    `gemini-4-neon-high` first across all hosts."""
+    `gemini-helium-medium` first across all hosts."""
     ok = ph_brain.record_shared_model_cooldown("claude-opus-5-5-medium", ttl_s=1800)
     assert ok is True
     cooled = ph_brain.get_shared_cooldown_models()
@@ -229,7 +229,7 @@ def test_cross_host_shared_quota_cooldown(monkeypatch, mem_locks_db):
         "claude-opus-5-5-medium",
         check_shared_cooldown=True,
     )
-    assert chain[0] == "gemini-4-neon-high"
+    assert chain[0] == "gemini-helium-medium"
     assert "claude-opus-5-5-medium" in chain  # kept at tail as last-resort fallback
 
 
