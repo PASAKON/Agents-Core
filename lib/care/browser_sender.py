@@ -1682,9 +1682,15 @@ class BrowserSender:
             return f"kill_switch_{insp.page_state}"
 
         if insp.page_state == CUSTOMER_UNREACHABLE_REASON:
+            # Drop only when the open room URL belongs to THIS row's customer; otherwise a stale Unknown
+            # room from an earlier thread could silently drop another customer's reply.
+            if str(row.get("recipient_id") or "") and str(row["recipient_id"]) in (insp.url or ""):
+                if not self.dry_run:
+                    self.outbox.mark_dropped(row_id, CUSTOMER_UNREACHABLE_REASON)
+                return CUSTOMER_UNREACHABLE_REASON
             if not self.dry_run:
-                self.outbox.mark_dropped(row_id, CUSTOMER_UNREACHABLE_REASON)
-            return CUSTOMER_UNREACHABLE_REASON
+                self.outbox.mark_deferred(row_id, "room_not_open")
+            return "deferred_room_not_open"
 
         # 6. Mandatory Channel Check (MoonieX Officials / @mooniex / @587kfqpt).
         ch_ok, _ch_reason = verify_channel(insp, self.cfg, row.get("channel_basic_id"))

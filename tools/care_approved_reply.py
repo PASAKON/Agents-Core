@@ -91,9 +91,6 @@ def send_oa(page: Any, name: str, after: str, texts: list[str], *, check: bool, 
     page.wait_for_timeout(2500)
     hits = page.evaluate(ROWS, name.strip())
     if len(hits) != 1:
-        room_txt = page.evaluate(ROOM_TEXT)
-        if is_customer_unreachable(room_txt):
-            raise Stop(f"{CUSTOMER_UNREACHABLE_REASON}: LINE shows this user cannot receive messages, nothing sent")
         raise Stop(f"{len(hits)} rooms carry that name, nothing sent")
     page.locator(".list-group-item-chat").nth(hits[0]).click(timeout=8000)
     page.wait_for_timeout(3000)
