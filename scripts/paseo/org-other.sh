@@ -98,6 +98,38 @@ else
       [ -e "$home/org-codex-ph-on" ] || refuse "is switched off for Project Heads"
       [ -f "$ROOT/scripts/hook-codex-guard-bridge.py" ] ||
         refuse "cannot run: the Codex org guard bridge is missing"
+      CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+      python3 - "$CODEX_HOME_DIR" "$PWD" "$ROOT" <<'PY' || refuse "cannot run: Codex hooks.json does not wire all 3 guard events"
+import json, re, sys
+from pathlib import Path
+codex_home, cwd, root = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+# Check config.toml did not disable [features] hooks
+cfg = codex_home / "config.toml"
+if cfg.is_file():
+    text = cfg.read_text(encoding="utf-8", errors="replace")
+    if re.search(r"^\s*hooks\s*=\s*false\b", text, re.MULTILINE | re.IGNORECASE):
+        sys.exit(1)
+need = {"PreToolUse", "UserPromptSubmit", "Stop"}
+found = set()
+for cand in (Path("/etc/codex/hooks.json"), codex_home / "hooks.json", cwd / ".codex" / "hooks.json"):
+    if not cand.is_file():
+        continue
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        continue
+    hooks = data.get("hooks", data) if isinstance(data, dict) else {}
+    if not isinstance(hooks, dict):
+        continue
+    for ev in need:
+        entries = hooks.get(ev)
+        if not isinstance(entries, list):
+            continue
+        blob = json.dumps(entries)
+        if "hook-codex-guard-bridge.py" in blob:
+            found.add(ev)
+sys.exit(0 if need.issubset(found) else 1)
+PY
       ;;
     *)
       refuse "is not allowed for a Project Head or C-level session"
@@ -111,11 +143,30 @@ fi
 prev=""
 for a in "$@"; do
   case "$a" in
-    *dangerously-skip-permissions*|*dangerously-bypass-approvals-and-sandbox*|--full-auto)
+    *dangerously-skip-permissions*|*dangerously-bypass-approvals-and-sandbox*|--full-auto|--yolo)
+      refuse "was asked to skip permissions"
+      ;;
+    --ask-for-approval=never|-a=never|--sandbox=danger-full-access|-s=danger-full-access)
       refuse "was asked to skip permissions"
       ;;
     --mode=default) ;;
     --mode=*) refuse "starts an org session in mode default only" ;;
+  esac
+  if [ "$prev" = -a ] || [ "$prev" = --ask-for-approval ]; then
+    [ "$a" != never ] || refuse "was asked to skip permissions"
+  fi
+  if [ "$prev" = -s ] || [ "$prev" = --sandbox ]; then
+    [ "$a" != danger-full-access ] || refuse "was asked to skip permissions"
+  fi
+  if [ "$prev" = -c ] || [ "$prev" = --config ]; then
+    case "$a" in
+      *approval_policy*never*|*sandbox_mode*danger-full-access*) refuse "was asked to skip permissions" ;;
+    esac
+  fi
+  case "$a" in
+    --config=*approval_policy*never*|--config=*sandbox_mode*danger-full-access*|-c=*approval_policy*never*|-c=*sandbox_mode*danger-full-access*)
+      refuse "was asked to skip permissions"
+      ;;
   esac
   [ "$prev" != --mode ] || [ "$a" = default ] || refuse "starts an org session in mode default only"
   prev="$a"

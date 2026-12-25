@@ -8,10 +8,21 @@ guards as Claude:
   3. inbox       (scripts/hook-inbox.py on UserPromptSubmit)
   4. phone-only  (scripts/hook-phone-only-commands.py on Stop)
 
-Acts only when ORG_PASEO=1; otherwise prints {} and exits 0.
-Always exits 0 and emits JSON so a Codex runner fails closed on our reply, never
-silently skips a guard. The log (state/codex-guard-bridge.log) never holds
-command text or secrets.
+Reply formats follow OpenAI Codex CLI hooks semantics:
+  - PreToolUse deny:
+      {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                              "permissionDecision": "deny",
+                              "permissionDecisionReason": "..."}}
+  - UserPromptSubmit context:
+      {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                              "additionalContext": "..."}}
+  - Stop block:
+      {"decision": "block", "reason": "..."}
+  - Internal error on Stop returns {} (no objection) so a broken bridge cannot
+    trap a session in a loop.
+
+Acts only when ORG_PASEO=1; otherwise prints {} and exits 0. Always exits 0.
+The log (state/codex-guard-bridge.log) never holds command text or secrets.
 
 Usage:
     python3 scripts/hook-codex-guard-bridge.py [PreToolUse|UserPromptSubmit|Stop]
@@ -32,11 +43,12 @@ LOG = ROOT / "state" / "codex-guard-bridge.log"
 GUARD_TIMEOUT_S = 5
 
 SECRET = "hook-secret-env-guard.py"
+SELF_REPO = "hook-self-repo-guard.py"
 INBOX = "hook-inbox.py"
 PHONE_ONLY = "hook-phone-only-commands.py"
 PRE_TOOL_GUARDS = (
     (SECRET, ("Bash", "Read", "Grep")),
-    ("hook-self-repo-guard.py", ("Edit", "Write", "Bash")),
+    (SELF_REPO, ("Edit", "Write", "Bash")),
     ("hook-gdrive-skill-gate.py", ("Bash", "Read")),
     ("hook-cwd-guard.py", ("Bash",)),
 )
@@ -54,10 +66,21 @@ TOOLS = {
     "Write": ("Write", {"file_path": ("file_path", "path", "Path")}),
     "edit_file": ("Edit", {"file_path": ("path", "file_path", "Path")}),
     "Edit": ("Edit", {"file_path": ("file_path", "path", "Path")}),
-    "apply_patch": ("Edit", {"file_path": ("path", "file_path", "patch")}),
     "grep": ("Grep", {"path": ("path", "SearchPath")}),
     "Grep": ("Grep", {"path": ("path", "SearchPath")}),
 }
+
+# Short list of harmless Codex planning/read-only tools that never touch shell or files.
+HARMLESS_TOOLS = frozenset({
+    "update_plan",
+    "list_mcp_resources",
+    "read_mcp_resource",
+})
+
+PATCH_HEADER_RE = re.compile(
+    r"^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$",
+    re.MULTILINE,
+)
 
 ENV_REASON = (
     "org codex guard bridge: .env files are off in Paseo sessions. "
@@ -65,6 +88,16 @@ ENV_REASON = (
 )
 ENV_EXAMPLES = {".env.example", ".env.sample", ".env.template"}
 ENV_IN_CODE = {"process.env", "import.meta.env", "deno.env"}
+
+
+def _deny(reason: str) -> dict:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
 
 
 def log(conversation: str, tool: str, what: str) -> None:
@@ -91,6 +124,32 @@ def _extract_command(raw) -> str | None:
     if isinstance(raw, list) and all(isinstance(x, str) for x in raw):
         return " ".join(raw)
     return None
+
+
+def extract_patch_paths(args: dict) -> list[str]:
+    """Extract every path named by Add/Update/Delete/Move headers in an apply_patch payload."""
+    paths: list[str] = []
+    for key in ("path", "file_path"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            paths.append(val.strip())
+    for key in ("patch", "input", "diff", "command"):
+        raw = args.get(key)
+        if isinstance(raw, list) and all(isinstance(x, str) for x in raw):
+            raw = "\n".join(raw)
+        if not isinstance(raw, str):
+            continue
+        for match in PATCH_HEADER_RE.finditer(raw):
+            p = match.group(1).strip()
+            if p:
+                paths.append(p)
+    seen: set[str] = set()
+    out: list[str] = []
+    for p in paths:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
 
 
 def translate_tool(name: str, args: dict) -> tuple[str, dict] | None:
@@ -175,26 +234,10 @@ def run_guard(script: str, event: dict, env: dict) -> tuple[str, str, str]:
     return "crash", "", ""
 
 
-def decide_pre_tool(payload: dict, environ: dict) -> dict:
-    call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else None
-    if call is not None:
-        name = str(call.get("name") or "").strip()
-        args = call.get("args") if isinstance(call.get("args"), dict) else None
-    else:
-        name = str(payload.get("tool_name") or "").strip()
-        args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else None
-    conversation = str(payload.get("conversationId") or payload.get("session_id") or "")
-    if not name or args is None:
-        log(conversation, name or "-", "no-toolcall")
-        return {"decision": "deny", "reason": "org codex guard bridge: tool call could not be read"}
-    translated = translate_tool(name, args)
-    if translated is None:
-        log(conversation, name, "unknown-tool")
-        return {}
-    tool, tool_input = translated
+def _check_single_event(tool: str, tool_input: dict, conversation: str, name: str, payload: dict, environ: dict) -> dict | None:
     if names_env_file(tool, tool_input):
-        return {"decision": "deny", "reason": ENV_REASON}
-    cwd = str(args.get("Cwd") or payload.get("cwd") or "")
+        return _deny(ENV_REASON)
+    cwd = str(payload.get("cwd") or "")
     event = {
         "session_id": conversation or "nosession",
         "cwd": cwd,
@@ -208,15 +251,48 @@ def decide_pre_tool(payload: dict, environ: dict) -> dict:
             continue
         verdict, reason, _ = run_guard(script, event, env)
         if verdict in ("deny", "block"):
-            return {"decision": "deny", "reason": reason}
+            return _deny(reason)
         if verdict in ("crash", "timeout"):
             log(conversation, name, f"{script} {verdict}")
             if script == SECRET:
-                return {
-                    "decision": "deny",
-                    "reason": f"org codex guard bridge: secret guard did not answer ({verdict})",
-                }
-    return {}
+                return _deny(f"org codex guard bridge: secret guard did not answer ({verdict})")
+    return None
+
+
+def decide_pre_tool(payload: dict, environ: dict) -> dict:
+    call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else None
+    if call is not None:
+        name = str(call.get("name") or "").strip()
+        args = call.get("args") if isinstance(call.get("args"), dict) else None
+    else:
+        name = str(payload.get("tool_name") or "").strip()
+        args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else None
+    conversation = str(payload.get("conversationId") or payload.get("session_id") or "")
+    if not name or args is None:
+        log(conversation, name or "-", "no-toolcall")
+        return _deny("org codex guard bridge: tool call could not be read")
+    if name in HARMLESS_TOOLS:
+        return {}
+    if name == "apply_patch":
+        paths = extract_patch_paths(args)
+        if not paths:
+            log(conversation, name, "no-patch-paths")
+            return _deny("org codex guard bridge: apply_patch contained no readable file path")
+        for path in paths:
+            denied = _check_single_event("Edit", {"file_path": path}, conversation, name, payload, environ)
+            if denied is not None:
+                return denied
+        return {}
+    if name not in TOOLS:
+        log(conversation, name, "unknown-tool-denied")
+        return _deny(f"org codex guard bridge: unknown tool {name!r} is not on the allowlist")
+    translated = translate_tool(name, args)
+    if translated is None:
+        log(conversation, name, "unreadable-args-denied")
+        return _deny(f"org codex guard bridge: arguments for {name!r} could not be read")
+    tool, tool_input = translated
+    denied = _check_single_event(tool, tool_input, conversation, name, payload, environ)
+    return denied if denied is not None else {}
 
 
 def decide_prompt(payload: dict, environ: dict) -> dict:
@@ -229,7 +305,12 @@ def decide_prompt(payload: dict, environ: dict) -> dict:
     env = {**environ, "CLAUDE_PROJECT_DIR": str(payload.get("cwd") or ROOT)}
     verdict, _, stdout = run_guard(INBOX, event, env)
     if verdict == "allow" and stdout.strip():
-        return {"additionalContext": stdout.strip()}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": stdout.strip(),
+            }
+        }
     return {}
 
 
@@ -263,12 +344,12 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(payload, dict):
             raise ValueError("payload must be a JSON object")
         reply = decide(payload, dict(os.environ), event_name=event_name)
-    except Exception as exc:  # noqa: BLE001 -- fail closed on PreToolUse
+    except Exception as exc:  # noqa: BLE001
         log("", "-", f"bridge {type(exc).__name__}")
-        if event_name == "UserPromptSubmit":
+        if event_name in ("UserPromptSubmit", "Stop"):
             reply = {}
         else:
-            reply = {"decision": "deny", "reason": "org codex guard bridge failed"}
+            reply = _deny("org codex guard bridge failed")
     print(json.dumps(reply, ensure_ascii=False))
     return 0
 
