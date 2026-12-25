@@ -121,6 +121,7 @@ def box(tmp_path):
     shutil.copytree(ROOT / "scripts", root / "scripts")
     shutil.copytree(ROOT / ".claude", root / ".claude", ignore=shutil.ignore_patterns("skills", "worktrees"))
     (root / "tools").mkdir()
+    shutil.copy2(ROOT / "tools/agy_permit.py", root / "tools")   # acp-default-mode.py reads it
     (root / "tools/paseo_coo.py").write_text("import os; print(os.environ['FAKE_PHASE'])")
     if os.geteuid() == 0:      # the fake runuser stays root, which the check would refuse
         check = root / "scripts/paseo/coo-gate-check.py"
