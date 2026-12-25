@@ -336,3 +336,204 @@ def test_card_main_pins_hashes_and_writes_credit_ledger(tmp_path: Path, monkeypa
     assert credit_row["balance_before"] == 100
     assert credit_row["balance_after"] == 82
     assert (tmp_path / "dest" / "out_1.mp4").read_bytes() == out_bytes
+
+
+def test_connection_lost_after_reserve_keeps_ledger_and_logs_spend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(flow_edit_card, "WORK_ROOT", tmp_path)
+    job_file = tmp_path / "job.json"
+    job_bytes = json.dumps({
+        "clips": [{
+            "input": "in_1.mp4",
+            "input_sha256": SYNTH_SHA,
+            "output": "out_1.mp4",
+            "prompt": "test prompt",
+            "project_id": SYNTH_PROJECT,
+        }]
+    }).encode("utf-8")
+    job_file.write_bytes(job_bytes)
+    job_sha = hashlib.sha256(job_bytes).hexdigest()
+    local_ledger = tmp_path / "ledger.jsonl"
+    live_ledger = tmp_path / "credit-ledger.jsonl"
+    live_ledger.write_text("", encoding="utf-8")
+
+    reserve_row = {"event": "reserve", "output": "out_1.mp4", "price": 18, "balance_before": 100}
+
+    class DropRunner:
+        def call(self, verb: str, on_output=None, **args):
+            if verb == "lock":
+                return True
+            if verb == "put":
+                return hashlib.sha256(base64.b64decode(args["data"])).hexdigest()
+            if verb == "run":
+                if on_output is not None:
+                    on_output("LEDGER_ROW " + json.dumps(reserve_row))
+                raise RuntimeError("remote connection lost")
+            raise AssertionError(verb)
+
+        def close(self) -> None:
+            pass
+
+    rc = flow_edit_card.main([
+        "--max-credits", "24",
+        "--job", str(job_file),
+        "--job-sha256", job_sha,
+        "--ledger", str(local_ledger),
+        "--dest", str(tmp_path / "dest"),
+        "--channel", "ch1",
+        "--purpose", "test",
+        "--task", "t1",
+        "--who", "cto-test",
+    ], runner=DropRunner(), live_path=live_ledger)
+    assert rc == 2
+    saved_rows = [json.loads(ln) for ln in local_ledger.read_text(encoding="utf-8").splitlines()]
+    assert len(saved_rows) == 1 and saved_rows[0]["event"] == "reserve" and saved_rows[0]["output"] == "out_1.mp4"
+    credit_row = json.loads(live_ledger.read_text(encoding="utf-8").strip())
+    assert credit_row["amount"] == 18
+    assert credit_row["balance_before"] == 100
+    assert credit_row["balance_after"] is None
+
+    # Second run reads the persisted local ledger and skips out_1.mp4 without clicking.
+    b2 = FakeBackend(balances=[82], prices=[18])
+    summary2 = flow_edit.run_job(
+        flow_edit.EditJob(clips=(_clip("out_1.mp4", "in_1.mp4"),)),
+        max_credits=24,
+        ledger_path=local_ledger,
+        dry_run=False,
+        resolution="720p",
+        input_dir=tmp_path / "inputs",
+        out_dir=tmp_path / "out",
+        backend=b2,
+    )
+    assert summary2["skipped"] == ["out_1.mp4"]
+    assert b2.clicked == []
+
+
+def test_click_and_download_exceptions_write_unknown_and_do_not_keep_before_balance(tmp_path: Path) -> None:
+    # 1) click_generate raises, balance_after unreadable -> balance_after is None, run_reserved is full price
+    class ClickFailBackend(FakeBackend):
+        def click_generate(self, clip: flow_edit.EditClip) -> None:
+            self.clicked.append(clip.output_name)
+            raise RuntimeError("boom on click")
+
+    b1 = ClickFailBackend(balances=[100, None], prices=[18])
+    s1, l1 = _run_fake(tmp_path / "c1", [_clip()], b1, max_credits=50)
+    assert s1["exit"] == 2
+    assert s1["stop_reason"] == "unknown_result"
+    assert s1["run_reserved"] == 18
+    assert s1["balance_after"] is None
+    rows1 = [json.loads(ln) for ln in l1.read_text(encoding="utf-8").splitlines()]
+    assert [r["event"] for r in rows1] == ["reserve", "unknown"]
+
+    # 2) download_output raises, balance_after unreadable -> balance_after is None, run_reserved is full price
+    class DownloadFailBackend(FakeBackend):
+        def download_output(self, clip: flow_edit.EditClip, out_dir: Path) -> Path:
+            raise RuntimeError("boom on download")
+
+    b2 = DownloadFailBackend(balances=[100, None], prices=[18])
+    s2, l2 = _run_fake(tmp_path / "c2", [_clip()], b2, max_credits=50)
+    assert s2["exit"] == 2
+    assert s2["stop_reason"] == "unknown_result"
+    assert s2["run_reserved"] == 18
+    assert s2["balance_after"] is None
+    rows2 = [json.loads(ln) for ln in l2.read_text(encoding="utf-8").splitlines()]
+    assert [r["event"] for r in rows2] == ["reserve", "unknown"]
+
+
+def test_failed_clip_with_unreadable_balance_after_reports_none(tmp_path: Path) -> None:
+    b = FakeBackend(balances=[100, None], prices=[18], statuses=["failed"])
+    summary, _ = _run_fake(tmp_path, [_clip()], b, max_credits=50)
+    assert summary["exit"] == 5
+    assert summary["balance_before"] == 100
+    assert summary["balance_after"] is None
+    assert summary["run_reserved"] == 18
+
+
+def test_bad_clip_pull_still_saves_valid_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(flow_edit_card, "WORK_ROOT", tmp_path)
+    job_file = tmp_path / "job.json"
+    job_bytes = json.dumps({
+        "clips": [{
+            "input": "in_1.mp4",
+            "input_sha256": SYNTH_SHA,
+            "output": "out_1.mp4",
+            "prompt": "test prompt",
+            "project_id": SYNTH_PROJECT,
+        }]
+    }).encode("utf-8")
+    job_file.write_bytes(job_bytes)
+    job_sha = hashlib.sha256(job_bytes).hexdigest()
+    local_ledger = tmp_path / "ledger.jsonl"
+    live_ledger = tmp_path / "credit-ledger.jsonl"
+    live_ledger.write_text("", encoding="utf-8")
+
+    summary_bytes = json.dumps({
+        "exit": 0, "stop_reason": "", "balance_before": 100, "balance_after": 82, "run_reserved": 18,
+    }).encode("utf-8")
+    ledger_bytes = b'{"event": "reserve", "output": "out_1.mp4", "price": 18}\n'
+    good_out = b"good-bytes"
+
+    class BadClipHashRunner:
+        def call(self, verb: str, on_output=None, **args):
+            if verb == "lock":
+                return True
+            if verb == "put":
+                return hashlib.sha256(base64.b64decode(args["data"])).hexdigest()
+            if verb == "run":
+                return 0
+            if verb == "list":
+                return [
+                    {"name": "summary.json", "size": len(summary_bytes), "sha256": hashlib.sha256(summary_bytes).hexdigest()},
+                    {"name": "edit_ledger.jsonl", "size": len(ledger_bytes), "sha256": hashlib.sha256(ledger_bytes).hexdigest()},
+                    {"name": "out/out_1.mp4", "size": len(good_out), "sha256": hashlib.sha256(good_out).hexdigest()},
+                ]
+            if verb == "get":
+                if args["name"] == "out/out_1.mp4":
+                    return base64.b64encode(b"corrupt").decode()
+                return base64.b64encode({
+                    "summary.json": summary_bytes,
+                    "edit_ledger.jsonl": ledger_bytes,
+                }[args["name"]]).decode()
+            raise AssertionError(verb)
+
+        def close(self) -> None:
+            pass
+
+    rc = flow_edit_card.main([
+        "--max-credits", "24",
+        "--job", str(job_file),
+        "--job-sha256", job_sha,
+        "--ledger", str(local_ledger),
+        "--dest", str(tmp_path / "dest"),
+        "--channel", "ch1",
+        "--purpose", "test",
+        "--task", "t1",
+        "--who", "cto-test",
+    ], runner=BadClipHashRunner(), live_path=live_ledger)
+    assert rc == 2
+    assert local_ledger.read_bytes() == ledger_bytes
+
+
+def test_output_matching_input_sha_is_unknown_and_stops(tmp_path: Path) -> None:
+    raw_input = b"untouched-input-video"
+    input_sha = hashlib.sha256(raw_input).hexdigest()
+    clips = [
+        flow_edit.EditClip("in_1.mp4", input_sha, "out_1.mp4", "edit 1", SYNTH_PROJECT),
+        flow_edit.EditClip("in_2.mp4", input_sha, "out_2.mp4", "edit 2", SYNTH_PROJECT),
+    ]
+
+    class SameAsInputBackend(FakeBackend):
+        def download_output(self, clip: flow_edit.EditClip, out_dir: Path) -> Path:
+            p = out_dir / clip.output_name
+            p.write_bytes(raw_input)
+            return p
+
+    b = SameAsInputBackend(balances=[100, 82], prices=[18, 18])
+    summary, ledger = _run_fake(tmp_path, clips, b, max_credits=60)
+    assert summary["exit"] == 2
+    assert summary["stop_reason"] == "unknown_result"
+    assert b.clicked == ["out_1.mp4"]
+    assert (tmp_path / "out" / "out_1.mp4").read_bytes() == raw_input
+    rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines()]
+    assert [r["event"] for r in rows] == ["reserve", "unknown"]
+    assert rows[-1]["reason"] == "output_matches_input"
+

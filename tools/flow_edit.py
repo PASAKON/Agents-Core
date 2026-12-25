@@ -133,6 +133,16 @@ def _append_ledger_fsync(ledger_path: Path, entry: dict[str, Any]) -> None:
         os.fsync(f.fileno())
 
 
+def _emit_ledger_row(ledger_path: Path, entry: dict[str, Any], *, fail_on_print: bool = False) -> None:
+    """Write and fsync entry to the per-job ledger, then print LEDGER_ROW for live streaming."""
+    _append_ledger_fsync(ledger_path, entry)
+    try:
+        print("LEDGER_ROW " + json.dumps(entry, ensure_ascii=False), flush=True)
+    except Exception:
+        if fail_on_print:
+            raise
+
+
 def _ledger_summary(rows: list[dict[str, Any]]) -> tuple[set[str], int]:
     """Return (outputs already reserved/clicked, total credits reserved-or-spent)."""
     seen: set[str] = set()
@@ -146,6 +156,16 @@ def _ledger_summary(rows: list[dict[str, Any]]) -> tuple[set[str], int]:
             if isinstance(price, int) and price > 0:
                 total += price
     return seen, total
+
+
+def _safe_read_balance(backend: "FlowEditBackend", project_url: str) -> int | None:
+    try:
+        val = backend.read_balance(project_url)
+    except Exception:
+        return None
+    if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+        return None
+    return val
 
 
 class FlowEditBackend(Protocol):
@@ -202,8 +222,8 @@ def run_job(
                 skipped.append(clip.output_name)
                 continue
 
-            bal_before = backend.read_balance(clip.project_url)
-            if bal_before is None or bal_before < 0:
+            bal_before = _safe_read_balance(backend, clip.project_url)
+            if bal_before is None:
                 print(f"ABORT_BALANCE_UNREADABLE {clip.output_name}", flush=True)
                 exit_code = 4
                 stop_reason = "balance_unreadable"
@@ -252,7 +272,8 @@ def run_job(
                 completed.append(clip.output_name)
                 continue
 
-            # Write and fsync the reserve BEFORE the single click site.
+            # Write and fsync the reserve and stream LEDGER_ROW BEFORE the single click site.
+            # If emitting/printing fails, DO NOT click.
             reserve_row = {
                 "event": "reserve",
                 "output": clip.output_name,
@@ -264,22 +285,34 @@ def run_job(
                 "resolution": resolution,
                 "ts": time.time(),
             }
-            _append_ledger_fsync(ledger_path, reserve_row)
+            try:
+                _emit_ledger_row(ledger_path, reserve_row, fail_on_print=True)
+            except Exception as exc:
+                print(f"ABORT_RESERVE_EMIT_FAILED {clip.output_name} error={exc}", flush=True)
+                exit_code = 2
+                stop_reason = "reserve_emit_failed"
+                break
+
             already_seen.add(clip.output_name)
             reserved_total += price
             run_reserved += price
+            # Mark balance_last unknown until re-read after the click.
+            balance_last = None
 
-            # THE SINGLE CLICK SITE. Never retried.
-            backend.click_generate(clip)
-            print(f"SUBMITTED {clip.output_name} price={price}", flush=True)
-
+            # THE SINGLE CLICK SITE. Never retried. Any exception after reserve writes summary & exits 2.
             try:
+                backend.click_generate(clip)
+                print(f"SUBMITTED {clip.output_name} price={price}", flush=True)
                 status = backend.wait_for_result(clip)
             except Exception as exc:
-                _append_ledger_fsync(ledger_path, {
+                bal_after = _safe_read_balance(backend, clip.project_url)
+                balance_last = bal_after
+                _emit_ledger_row(ledger_path, {
                     "event": "unknown",
                     "output": clip.output_name,
                     "price": price,
+                    "balance_before": bal_before,
+                    "balance_after": bal_after,
                     "error": str(exc),
                     "ts": time.time(),
                 })
@@ -289,10 +322,14 @@ def run_job(
                 break
 
             if status != "done":
-                _append_ledger_fsync(ledger_path, {
+                bal_after = _safe_read_balance(backend, clip.project_url)
+                balance_last = bal_after
+                _emit_ledger_row(ledger_path, {
                     "event": "failed",
                     "output": clip.output_name,
                     "price": price,
+                    "balance_before": bal_before,
+                    "balance_after": bal_after,
                     "status": status,
                     "ts": time.time(),
                 })
@@ -301,12 +338,49 @@ def run_job(
                 stop_reason = f"gen_{status}"
                 break
 
-            saved = backend.download_output(clip, out_dir)
-            out_sha = sha256_file(saved) if saved.exists() else ""
+            try:
+                saved = backend.download_output(clip, out_dir)
+                valid_output = saved.is_file() and saved.stat().st_size > 0
+                out_sha = sha256_file(saved) if valid_output else ""
+            except Exception as exc:
+                bal_after = _safe_read_balance(backend, clip.project_url)
+                balance_last = bal_after
+                _emit_ledger_row(ledger_path, {
+                    "event": "unknown",
+                    "output": clip.output_name,
+                    "price": price,
+                    "balance_before": bal_before,
+                    "balance_after": bal_after,
+                    "error": f"download_failed: {exc}",
+                    "ts": time.time(),
+                })
+                print(f"ABORT_DOWNLOAD_FAILED {clip.output_name} error={exc}", flush=True)
+                exit_code = 2
+                stop_reason = "unknown_result"
+                break
 
-            bal_after = backend.read_balance(clip.project_url)
-            drop = (bal_before - bal_after) if (bal_after is not None and bal_after >= 0) else None
-            _append_ledger_fsync(ledger_path, {
+            bal_after = _safe_read_balance(backend, clip.project_url)
+            balance_last = bal_after
+            drop = (bal_before - bal_after) if bal_after is not None else None
+
+            if not valid_output or out_sha == clip.input_sha256:
+                _emit_ledger_row(ledger_path, {
+                    "event": "unknown",
+                    "output": clip.output_name,
+                    "price": price,
+                    "balance_before": bal_before,
+                    "balance_after": bal_after,
+                    "drop": drop,
+                    "sha256": out_sha,
+                    "reason": "missing_or_empty_output" if not valid_output else "output_matches_input",
+                    "ts": time.time(),
+                })
+                print(f"ABORT_UNKNOWN_OUTPUT {clip.output_name} sha256={out_sha}", flush=True)
+                exit_code = 2
+                stop_reason = "unknown_result"
+                break
+
+            _emit_ledger_row(ledger_path, {
                 "event": "done",
                 "output": clip.output_name,
                 "price": price,
@@ -318,12 +392,11 @@ def run_job(
             })
             completed.append(clip.output_name)
 
-            if bal_after is None or bal_after < 0:
+            if bal_after is None:
                 print(f"ABORT_BALANCE_AFTER_UNREADABLE {clip.output_name}", flush=True)
                 exit_code = 4
                 stop_reason = "balance_after_unreadable"
                 break
-            balance_last = bal_after
             print(f"BALANCE_AFTER {clip.output_name}={bal_after} DROP={drop}", flush=True)
             if drop is not None and drop > price:
                 print(
