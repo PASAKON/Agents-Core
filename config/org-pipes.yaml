@@ -10,6 +10,7 @@ pipes:
     name: ILAG Drive sync
     owner_lane: cmo
     tool: scripts/gdrive-bridge/ilag_sync.py
+    card: update
     status: working
     probe: ["python3", "scripts/gdrive-bridge/ilag_sync.py", "--help"]
     known_faults: ""
@@ -18,6 +19,7 @@ pipes:
     name: Wake AGY room
     owner_lane: cmo
     tool: tools/send_to_agy.py
+    card: readonly
     status: working
     probe: ["python3", "tools/send_to_agy.py", "--help"]
     known_faults: ""
@@ -26,6 +28,7 @@ pipes:
     name: Run Inbox cards
     owner_lane: cmo
     tool: tools/ask_run.py
+    card: ask
     status: working
     probe: ["python3", "tools/ask_run.py", "--help"]
     known_faults: ""
@@ -34,6 +37,7 @@ pipes:
     name: Fal lipsync (capped)
     owner_lane: cmo
     tool: tools/fal_lipsync.py
+    card: spend
     args_note: "--max-usd"
     status: working
     probe: ["python3", "tools/fal_lipsync.py", "--help"]
@@ -43,6 +47,7 @@ pipes:
     name: Winbox LINE send
     owner_lane: cmo
     tool: scripts/winbox-line-send.sh
+    card: post
     status: working
     probe: ["bash", "-n", "scripts/winbox-line-send.sh"]
     known_faults: ""
@@ -51,6 +56,7 @@ pipes:
     name: Flow Video Edit card
     owner_lane: cmo
     tool: tools/flow_edit_card.py
+    card: custom
     status: in_repair
     probe: ["python3", "tools/flow_edit_card.py", "--help"]
     known_faults: "Live tile/search/prompt selectors updated in PR #1122"
@@ -59,6 +65,7 @@ pipes:
     name: Telegram cover and description push from Contabo
     owner_lane: cmo
     tool: ""
+    card: post
     status: missing
     known_faults: "Not built yet"
 
@@ -67,6 +74,7 @@ pipes:
     name: Approved LINE OA and OpenChat replies
     owner_lane: coo
     tool: tools/care_approved_reply.py
+    card: reply
     status: working
     probe: ["python3", "tools/care_approved_reply.py", "--help"]
     known_faults: ""
@@ -75,6 +83,7 @@ pipes:
     name: Broker partner client lookup
     owner_lane: coo
     tool: partner_client
+    card: partner
     external: true
     status: working
     known_faults: ""
@@ -93,6 +102,7 @@ pipes:
     name: Fresh Paseo chat for Project Head
     owner_lane: cto
     tool: tools/ph_fresh.py
+    card: update
     status: working
     probe: ["python3", "tools/ph_fresh.py", "--help"]
     known_faults: ""
@@ -102,6 +112,7 @@ pipes:
     owner_lane: cto
     operator: coo
     tool: tools/bl_dm/cli.py
+    card: readonly
     status: working
     probe: ["python3", "-m", "tools.bl_dm", "--help"]
     known_faults: ""
@@ -111,6 +122,7 @@ pipes:
     name: Credit spend ledger
     owner_lane: cfo
     tool: tools/credit_ledger.py
+    card: readonly
     status: working
     probe: ["python3", "tools/credit_ledger.py", "--help"]
     known_faults: ""

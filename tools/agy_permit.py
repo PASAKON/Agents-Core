@@ -10,9 +10,15 @@ a PR; the org's own tools named below; anything at all inside scripts/paseo/box.
 secret and no write access outside those folders. This is a guard against mistakes, not against an attacker:
 tests of a worktree run outside the box, as they did before.
 Whatever cannot be read for certain is refused.
+
+The COO works for the family too, so its chats, their pictures and its memory are closed to every Gemini room. Its own
+room may answer the CEO, read the partner numbers and write drafts; nothing it does reaches another person. A customer
+or a transfer goes on a Run card.
 """
 from __future__ import annotations
 
+import glob
+import json
 import os
 import re
 from pathlib import Path
@@ -26,6 +32,10 @@ READS = (HQ, Path("/tmp"), BRAIN, BRAIN.parent / "builtin", Path("/usr/share"), 
 WRITES = (ROOT / "worktrees", ROOT / "docs" / "plans", ROOT / "state" / "ph-briefs", HQ / "Work", BRAIN)
 KEEP = (HQ / "Work" / "LunarAgent",)       # inside WRITES, but not a room's
 SOMPONG = HQ / "Projects" / "MoonieX" / "SomPong"
+# What people sent to SomPong, and what it remembers of them. work/media/<folder>/ is the COO's own work.
+FAMILY = (SOMPONG / "state", SOMPONG / "work" / "memory", SOMPONG / "work" / "media")
+# Events, files and private chats that are the CEO's own, by the inbox's record (scripts/paseo/coo-agy.py writes it).
+CEO_IDS = Path.home() / ".cache" / "org-coo-ceo-ids"
 BRANCH = re.compile(r"(ctodesk|ctotools|cmo|ph|agent|kit/contabo)/[A-Za-z0-9_][A-Za-z0-9_.-]*")
 SECRET = re.compile(
     r"(^|/)(\.env(?!\.(example|sample|template)$)[^/]*|[^/]*\.env|[^/]*\.(key|pem|p12)|\.ssh|\.aws|\.git-credentials"
@@ -195,12 +205,43 @@ def _in(path: Path, roots) -> bool:
     return any(path == r or r in path.parents for r in (Path(os.path.realpath(r)) for r in roots))
 
 
+def ceo_ids() -> set[str]:
+    try:
+        return set(CEO_IDS.read_text(encoding="utf-8").split())
+    except OSError:
+        return set()
+
+
+def not_family(real: Path) -> None:
+    state, memory, media = (Path(os.path.realpath(f)) for f in FAMILY)
+    if _in(real, (state, memory)) or real == media:
+        raise No("the chats and the memory of SomPong are for Claude only")
+    if media in real.parents:
+        folder = real.relative_to(media).parts[0]
+        if real.parent == media and not real.is_dir():
+            if real.stem not in ceo_ids():
+                raise No("this file did not come from the CEO")
+        elif folder == "mail" and not CEO_IDS.exists():
+            raise No("the CEO's mail is for the COO only")
+
+
+def not_above_family(path: str, cwd: str) -> None:
+    """For a program that goes through a whole folder."""
+    real = _real(path, cwd)
+    if any(real == f or real in f.parents for f in (Path(os.path.realpath(x)) for x in FAMILY)):
+        raise No("the chats of SomPong are below this folder; name a narrower one")
+
+
 def readable(path: str, cwd: str) -> None:
     real = _real(path, cwd)
     if SECRET.search(path) or SECRET.search(str(real)):
         raise No(f"{path} can hold a secret")
     if not _in(real, READS):
         raise No(f"{path} is outside the folders you may read")
+    not_family(real)
+
+
+COO_FILES = {"", ".md", ".txt", ".json", ".csv", ".html", ".jpg", ".jpeg", ".png", ".pdf"}
 
 
 def writable(path: str, cwd: str, role: str = "") -> None:
@@ -211,6 +252,11 @@ def writable(path: str, cwd: str, role: str = "") -> None:
         raise No("a file that is written needs its full name")
     own = role and real.parent == Path(os.path.realpath(ROOT / "state" / "handoff")) and real.name.startswith(f"{role}-")
     if own and real.suffix == ".md":
+        return
+    if role == "coo" and _in(real, (SOMPONG / "docs", SOMPONG / "work")):
+        not_family(real)
+        if real.suffix.lower() not in COO_FILES:
+            raise No(f"{path} is a program; write and run it in the box")
         return
     if _in(real, KEEP):
         raise No(f"{path} belongs to a running service")
@@ -235,6 +281,11 @@ def words_readable(words: list[str], cwd: str, files_only: bool = False) -> None
         there = any(os.path.lexists(os.path.join(cwd, x)) for x in (start, os.path.dirname(start)) if x)
         if start and (start.startswith(("/", "~")) or ".." in start.split("/") or there):
             readable(start, cwd)
+        if start != value:
+            for k, hit in enumerate(glob.iglob(os.path.join(cwd, os.path.expanduser(value)), recursive=True)):
+                if k > 5000:
+                    raise No(f"{value} names too many files")
+                not_family(Path(os.path.realpath(hit)))
 
 
 # ---------------------------------------------------------------- programs
@@ -382,6 +433,8 @@ TOOLS: dict[str, set[str] | None] = {
     "ask_run": {"create", "ask", "wait", "list", "tail", "cancel", "comment-images"},
 }
 CLEVEL_TOOLS: dict[str, set[str] | None] = {"spawn_ph": None}
+COO_TOOLS: dict[str, set[str] | None] = {"care_approved_reply": {"card", "raise", "posts"},
+                                         "ask_run": TOOLS["ask_run"] | {"payout", "slip"}}
 CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo")
 SCRIPTS = {"scripts/live-sessions.sh", "scripts/tab-title.sh", "scripts/session-rename.sh", "scripts/check-post-text.sh"}
 
@@ -397,7 +450,7 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
         if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
             name = path.stem
     rest = words[1:]
-    allowed = {**TOOLS, **(CLEVEL_TOOLS if role in CLEVELS else {})}
+    allowed = {**TOOLS, **(CLEVEL_TOOLS if role in CLEVELS else {}), **(COO_TOOLS if role == "coo" else {})}
     if name not in allowed:
         raise No(f"the org tool {name or 'you named'} is not on the list for rooms")
     if allowed[name] is not None and (not rest or rest[0] not in allowed[name] | {"--help", "-h"}):
@@ -428,6 +481,17 @@ def simple(words: list[str], cwd: str, role: str) -> str:
     if not words:
         return cwd
     prog, rest = words[0], words[1:]
+    if prog in GREPS | {"diff", "cp"} and any(
+            re.match(r"-[A-Za-z]*[rRa]|--(rec|der|dir|arch)", w) or re.match(r"-[A-Za-z]*d", w) for w in rest):
+        starts = [re.split(r"[*?\[]", w)[0] or "." for w in (_no_pattern(rest) if prog in GREPS else rest) if w[:1] != "-"]
+        there = [s for s in starts if os.path.lexists(os.path.join(cwd, os.path.expanduser(s)))]
+        for start in there or ["."]:        # grep without a path takes the folder it runs in
+            not_above_family(start, cwd)
+    if role == "coo" and prog == "python3" and rest and not rest[0].startswith("-"):
+        if _real(rest[0], cwd) == Path(os.path.realpath(SOMPONG / "docs" / "coo" / "lunar-check.py")) and len(rest) == 1:
+            return cwd      # numbers only; the COO's room cannot change this file
+        org_python(rest, cwd, role)
+        return cwd
     if prog == "cd":
         if len(rest) != 1 or not _in(_real(rest[0], cwd), (HQ, BRAIN)):
             raise No("cd goes to one folder inside HQ")
@@ -537,6 +601,27 @@ WRITE_TOOLS = {"write_file": "Path", "edit_file": "Path", "write_to_file": "Targ
 MCP = {"org": {"ask_ceo", "ask_run", "ask_run_wait", "send_to_cxo", "send_to_clevel", "recall", "wiki_read", "wiki_list",
                "wiki_search", "get_task", "list_projects", "check_collisions", "stats"},
        "lungnote": {"search_notes", "read_note", "list_todos", "list_recent"}}
+MCP_COO = {"org": MCP["org"] | {"email_ceo"},
+           "lungnote": MCP["lungnote"] | {"add_todo", "complete_todo", "create_note", "append_note"}}
+SOMPONG_TOOLS = {"ask_ceo", "partner_accounts", "partner_volume", "partner_lookup", "partner_client", "partner_summary",
+                 "mail_list", "mail_read", "mail_attachment", "mail_label", "draft_create", "draft_update", "draft_list"}
+# Allowed when this argument names something of the CEO's.
+SOMPONG_CEO = {"reply": "event_id", "skip": "event_id", "drive_share": "event_id", "media": "message_id",
+               "history": "target", "send": "target"}
+
+
+def sompong(tool: str, args: dict) -> None:
+    if tool in SOMPONG_TOOLS:
+        return
+    if tool not in SOMPONG_CEO:
+        raise No(f"the tool sompong/{tool} is not on the list for rooms")
+    if str(args.get(SOMPONG_CEO[tool])) not in ceo_ids():
+        raise No(f"{tool} works here only for the CEO's own messages; a customer is answered on a Run card, and the "
+                 "family by the COO on Claude")
+    for path in args.get("media_paths") or []:
+        readable(str(path), str(SOMPONG / "work" / "media"))
+    if tool == "drive_share":
+        readable(str(args["path"]), str(SOMPONG / "work"))
 
 
 def refusal(name: str, args: dict, cwd: str, role: str = "") -> str | None:
@@ -549,27 +634,37 @@ def refusal(name: str, args: dict, cwd: str, role: str = "") -> str | None:
             readable(str(args[READ_TOOLS[name]]), cwd)
         elif name in WRITE_TOOLS:
             writable(str(args[WRITE_TOOLS[name]]), cwd, role)
+        elif name == "grep_search":
+            readable(str(args.get("SearchPath") or cwd), cwd)
+            not_above_family(str(args.get("SearchPath") or cwd), cwd)
         elif name == "call_mcp_tool":
-            if args.get("ToolName") not in MCP.get(str(args.get("ServerName")), ()):
+            inner = args.get("Arguments") or {}
+            if role == "coo" and args.get("ServerName") == "sompong":
+                sompong(str(args.get("ToolName")), json.loads(inner) if isinstance(inner, str) else inner)
+            elif args.get("ToolName") not in (MCP_COO if role == "coo" else MCP).get(str(args.get("ServerName")), ()):
                 raise No(f"the tool {args.get('ServerName')}/{args.get('ToolName')} is not on the list for rooms")
         else:
             raise No(f"the tool {name} is not on the list for rooms")
     except No as why:
-        return f"Refused by rule: {why}." + HINT
+        # The COO's room does not start in this repo.
+        hint = re.sub(r"(?<= )(scripts|tools)/", rf"{ROOT}/\1/", HINT) if role == "coo" else HINT
+        return f"Refused by rule: {why}." + hint
     except Exception as why:  # noqa: BLE001 -- not understood is not allowed
         return f"Refused by rule: the call could not be read ({type(why).__name__})." + HINT
     return None
 
 
 def switched_on(environ=os.environ) -> bool:
-    """The rule is in force in this room. The COO has its own list (scripts/paseo/coo-agy.py)."""
+    """The rule is in force in this room. The COO's user cannot read the flag; coo.sh tells it."""
+    if environ.get("CXO_ROLE") == "coo":
+        return environ.get("ORG_AGY_NO_PROMPT") == "1"
     home = Path(environ.get("ORG_PASEO_HOME") or "/opt/mooniex-paseo/home")
-    return environ.get("CXO_ROLE") != "coo" and (home / "org-agy-no-prompt-on").exists()
+    return (home / "org-agy-no-prompt-on").exists()
 
 
 def covers(name: str) -> bool:
-    """The tools AGY asks about. Its other tools (steps, search, sub-agents) never ask."""
-    return name in ("run_command", "call_mcp_tool") or name in READ_TOOLS or name in WRITE_TOOLS
+    """The tools AGY asks about, and its search in files. Its other tools (steps, sub-agents) never ask."""
+    return name in ("run_command", "call_mcp_tool", "grep_search") or name in READ_TOOLS or name in WRITE_TOOLS
 
 
 if __name__ == "__main__":

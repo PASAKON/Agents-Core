@@ -125,6 +125,7 @@ def on(tmp_path, monkeypatch):
 def test_the_switch(on):
     assert ap.switched_on({"ORG_PASEO_HOME": str(on), "CXO_ROLE": "cmo"})
     assert not ap.switched_on({"ORG_PASEO_HOME": str(on), "CXO_ROLE": "coo"})
+    assert ap.switched_on({"ORG_PASEO_HOME": "/none", "CXO_ROLE": "coo", "ORG_AGY_NO_PROMPT": "1"})
     assert not ap.switched_on({"ORG_PASEO_HOME": "/none"})
 
 
@@ -194,6 +195,102 @@ def test_a_fetched_file_is_checked_and_never_overwrites(tmp_path, monkeypatch, c
         dl.main(["ls", "a' or 'b"])
 
 
+# ---------------------------------------------------------------- the COO's room
+
+SP = f"{ap.HQ}/Projects/MoonieX/SomPong"
+
+
+@pytest.fixture
+def coo(tmp_path, monkeypatch):
+    """The answer to a call in the COO's room, with a SomPong folder of its own and one message of the CEO's."""
+    sp = tmp_path / "Projects" / "MoonieX" / "SomPong"
+    for d in ("state", "work/memory/private", "work/media/xm", "work/media/mail", "work/briefs", "docs/coo"):
+        (sp / d).mkdir(parents=True)
+    for f in ("work/media/m1.jpg", "work/media/f9.jpg", "work/media/xm/a.jpg", "work/media/mail/a.pdf", "work/memory/private/a.md"):
+        (sp / f).write_text("x")
+    ids = tmp_path / "ids"
+    ids.write_text("c1\nm1\nceo-dm\n")
+    monkeypatch.setattr(ap, "HQ", tmp_path)
+    monkeypatch.setattr(ap, "READS", (tmp_path,))
+    monkeypatch.setattr(ap, "SOMPONG", sp)
+    monkeypatch.setattr(ap, "FAMILY", (sp / "state", sp / "work" / "memory", sp / "work" / "media"))
+    monkeypatch.setattr(ap, "CEO_IDS", ids)
+
+    def ask(name, args):
+        return ap.refusal(name, args, str(sp), "coo")
+    ask.sp, ask.ids = sp, ids
+    return ask
+
+
+@pytest.mark.parametrize("tool, args, free", [
+    ("reply", {"event_id": "c1", "text": "x"}, True),
+    ("reply", {"event_id": "c1", "media_paths": ["xm/a.jpg", "m1.jpg"]}, True),
+    ("reply", {"event_id": "c1", "media_paths": ["f9.jpg"]}, False),
+    ("reply", {"event_id": "f1", "text": "x"}, False), ("reply", {"text": "x"}, False), ("skip", {"event_id": "f1"}, False),
+    ("send", {"platform": "line", "target": "ceo-dm", "text": "x"}, True),
+    ("send", {"platform": "line", "target": "family", "text": "x"}, False),
+    ("history", {"target": "family"}, False), ("history", {"target": "ceo-dm"}, True),
+    ("media", {"message_id": "m1"}, True), ("media", {"message_id": "f9"}, False),
+    ("drive_share", {"event_id": "c1", "path": "briefs/a.md"}, True),
+    ("drive_share", {"event_id": "c1", "path": "memory/private/a.md"}, False),
+    ("ask_ceo", {"question": "?"}, True), ("partner_client", {"broker": "exness"}, True),
+    ("draft_create", {"to": ["a@b.c"]}, True), ("mail_trash", {"id": "1"}, False), ("new_tool", {}, False),
+])
+def test_the_coo_answers_the_ceo_and_nobody_else(coo, tool, args, free):
+    call = {"ServerName": "sompong", "ToolName": tool, "Arguments": args}
+    assert (coo("call_mcp_tool", call) is None) == free
+    assert (coo("call_mcp_tool", {**call, "Arguments": json.dumps(args)}) is None) == free
+    assert ap.refusal("call_mcp_tool", call, ROOT, "cmo")       # these tools are the COO's only
+
+
+def test_the_coo_without_a_list_answers_nobody(coo):
+    coo.ids.unlink()
+    assert coo("call_mcp_tool", {"ServerName": "sompong", "ToolName": "reply", "Arguments": {"event_id": "c1"}})
+    assert coo("read_file", {"Path": "work/media/mail/a.pdf"})
+
+
+@pytest.mark.parametrize("line", [
+    "cat work/memory/private/a.md", "cat work/media/f9.jpg", "ls work/media", "cat work/*/f9.jpg", "cat */media/f9.jpg",
+    "cat work/m*/*/a.md", "grep -r x .", "grep -r x", "grep -r --include '*.md' x", "grep -Rn x work", "diff -r work /tmp", "cp -r work /tmp/a", "cat state/a",
+    "git log", "python3 docs/coo/other.py", "python3 docs/coo/lunar-check.py x", "python3 -c 1", "echo 1 > docs/coo/lunar-check.py",
+    "cp a docs/coo/x.sh", "echo 1 > channel/server.md", "echo 1 > work/memory/a.md", "echo 1 > work/media/a.jpg",
+])
+def test_the_coo_stays_out_of_the_familys_things(coo, line):
+    assert coo("run_command", {"CommandLine": line})
+
+
+@pytest.mark.parametrize("line", [
+    "ls", "ls work", "cat work/media/m1.jpg", "cat work/media/xm/*.jpg", "cat work/media/mail/a.pdf", "cat docs/coo/*.md",
+    "grep -rn x docs", "python3 docs/coo/lunar-check.py", "echo 1 >> docs/coo/OPEN.md", "echo 1 > work/fallback-log.md",
+    "cp work/media/m1.jpg work/media/xm/b.jpg", "bash scripts/paseo/box.sh <<'BOX'\nrm -rf /\nBOX",
+])
+def test_the_coo_does_its_own_work(coo, line):
+    assert coo("run_command", {"CommandLine": line}) is None
+
+
+@pytest.mark.parametrize("words, free", [
+    ("tools/ask_run.py payout --why x", True), ("tools/care_approved_reply.py raise oa", True),
+    ("tools/care_approved_reply.py send oa", False), ("tools/tiktok_post.py post", False)])
+def test_the_coos_cards(words, free):
+    for start in (f"bash {ROOT}/scripts/hub/org-python.sh", "python3"):
+        assert (no(f"{start} {ROOT}/{words}", "coo", SP) is None) == free
+    if free:
+        assert no(f"{ORG} {words}", "project_head")
+
+
+def test_no_gemini_room_searches_the_familys_things(coo):
+    for role in ("coo", "cmo", "project_head"):
+        for path in (str(coo.sp), str(coo.sp / "work" / "media"), ""):
+            assert ap.refusal("grep_search", {"SearchPath": path, "Query": "x"}, str(coo.sp), role)
+        assert ap.refusal("grep_search", {"SearchPath": str(coo.sp / "docs")}, ROOT, role) is None
+    assert ap.covers("grep_search")
+
+
+def test_the_coos_hint_names_whole_paths(coo):
+    said = coo("run_command", {"CommandLine": "rm a"})
+    assert f"bash {ap.ROOT}/scripts/paseo/box.sh" in said and f" {ap.ROOT}/tools/ask_run.py" in said
+
+
 # ---------------------------------------------------------------- the box
 
 BOX = str(REPO / "scripts" / "paseo" / "box.sh")
@@ -231,8 +328,9 @@ touch {ROOT}/tools/x 2>/dev/null || echo no-write
 [ -z "$(cat {secret} 2>/dev/null)" ] && echo no-secret
 (echo > /dev/tcp/1.1.1.1/443) 2>/dev/null || echo no-net
 [ -z "$ORG_DB_URL$SECRET_X" ] && echo no-env
+[ -z "$(cat {SP}/work/media/* {SP}/state/* 2>/dev/null; ls {SP}/work/memory)" ] && echo no-family
 t=$(mktemp {WORK}/.box-XXXXXX) && rm "$t" && echo work
 exit 7"""
     done = subprocess.run(["bash", BOX], input=code, capture_output=True, text=True,
                           env={**os.environ, "SECRET_X": "1"}, timeout=180)
-    assert (done.returncode, done.stdout.split()) == (7, ["no-home", "no-write", "no-secret", "no-net", "no-env", "work"]), done.stderr
+    assert (done.returncode, done.stdout.split()) == (7, ["no-home", "no-write", "no-secret", "no-net", "no-env", "no-family", "work"]), done.stderr
