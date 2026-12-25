@@ -405,3 +405,32 @@ def test_launchkit_queue_schema_and_drive_md5_staging(tmp_path: Path):
     )
     assert good_live["ok"] is True
     assert [d["event"] for d in good_live["dispatches"]] == ["published_youtube", "published_facebook"]
+
+
+@pytest.mark.parametrize(
+    "bad_title",
+    [
+        "XM vs Exness คืนรีเบตต่างกัน! (V7 Real XM App/MT5 + Minimal Blur)",
+        "โค้ชเถื่อนโชว์กำไรปลอม! 3 สัญญาณเช็กก่อนจ่ายเงินให้ใคร (V2 ภาพข่าวจริง DSI)",
+        "ข่าวด่วน EXNESS ส่งอีเมลเส้นตาย! สั่งเก็บกระเป๋าถาวร 18 ม.ค. 2570 (V2 กราฟแล",
+        "แฉโบรกเถื่อน [v3.1] ถอนเงินไม่ได้",
+        "แฉโบรกเถื่อน DRAFT ก่อนลงจริง",
+    ],
+)
+def test_rejects_leaked_draft_tags_in_title(bad_title: str):
+    ep = _sample_episode("BL_DRAFT_LEAK", title=bad_title)
+    with pytest.raises(drip.ManifestValidationError, match="Leaked internal draft tag"):
+        drip.validate_manifest_item(ep)
+
+
+def test_allows_normal_v_words_and_skips_paused_manifest_items(tmp_path: Path):
+    ok_ep = _sample_episode("BL_OK_VIP", title="ห้อง VIP ปลอมหลอกโอนเงินและปั่น Volume เทียม")
+    parsed = drip.validate_manifest_item(ok_ep)
+    assert parsed.episode_id == "BL_OK_VIP"
+
+    paused_ep = dict(_sample_episode("BL_LOW_EV", title="กลไกสมอง Amygdala (V2 draft)"), paused=True)
+    m_path = tmp_path / "paused_manifest.json"
+    m_path.write_text(json.dumps({"episodes": [paused_ep, ok_ep]}, ensure_ascii=False), encoding="utf-8")
+    loaded = drip.load_manifest(m_path)
+    assert [x.episode_id for x in loaded] == ["BL_OK_VIP"]
+

@@ -590,7 +590,7 @@ class FacebookPageClient:
                         "start_offset": str(start_offset),
                     },
                     files={
-                        "video_file_chunk": (video_path.name, chunk, "application/octet-stream"),
+                        "video_file_chunk": ("chunk.mp4", chunk, "application/octet-stream"),
                     },
                 )
                 tr_res = self.request_json(
@@ -617,7 +617,9 @@ class FacebookPageClient:
             cov_bytes = cover_path.read_bytes()
             if cov_bytes:
                 mime = mimetypes.guess_type(cover_path.name)[0] or "image/jpeg"
-                finish_files["thumb"] = (cover_path.name, cov_bytes, mime)
+                ext = cover_path.suffix.lower()
+                safe_ext = ext if ext in (".jpg", ".jpeg", ".png", ".webp") else ".jpg"
+                finish_files["thumb"] = (f"thumb{safe_ext}", cov_bytes, mime)
 
         if finish_files:
             f_body, f_ctype = _encode_multipart_form(finish_fields, finish_files)

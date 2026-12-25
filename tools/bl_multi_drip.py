@@ -126,6 +126,9 @@ _RULE7_URL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _RULE7_PARTNER_CODE_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:898DY|QPHQ7|111155019|111153708|MNVIP30|MNFUNDS)(?![A-Za-z0-9])"
 )
+_LEAKED_DRAFT_TAG_RE = re.compile(
+    r"(?i)(?:[\(\[\{]\s*v\d+(?:\.\d+)?\b|\b(?:draft|wip)\b|[\(\[\{][^)\]\}]*\b(?:final|draft|wip)\b|\bv\d+(?:\.\d+)?\s*(?:final|draft|real)\b)"
+)
 _INLINE_HASHTAG_RE = re.compile(r"(?<!\S)#([^\s#]+)")
 _SLOT_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
@@ -378,6 +381,14 @@ def check_banned_social_glyphs(text: str, *, field_label: str) -> None:
         )
 
 
+def check_no_leaked_draft_tags(title: str, *, field_label: str) -> None:
+    m = _LEAKED_DRAFT_TAG_RE.search(title or "")
+    if m:
+        raise ManifestValidationError(
+            f"Leaked internal draft tag in {field_label}: {m.group(0)!r} found in {title!r}"
+        )
+
+
 def run_check_post_text(
     text: str,
     *,
@@ -520,7 +531,8 @@ def validate_manifest_item(
     thumb_raw = raw.get("thumbnail_path") or raw.get("cover_path")
     thumbnail_path = str(thumb_raw).strip() if thumb_raw else None
 
-    # Pre-flight HumanVoice social check + Rule 7 zero-link/zero-code guard
+    # Pre-flight HumanVoice social check + Rule 7 zero-link/zero-code + leaked draft-tag guard
+    check_no_leaked_draft_tags(title, field_label=f"[{episode_id}] title")
     check_banned_social_glyphs(title, field_label=f"[{episode_id}] title")
     check_banned_social_glyphs(description, field_label=f"[{episode_id}] description")
     check_rule7_zero_links_and_codes(title, field_label=f"[{episode_id}] title")
@@ -580,6 +592,8 @@ def load_manifest(
     seen_ids: set[str] = set()
     items: list[EpisodeItem] = []
     for raw in raw_items:
+        if isinstance(raw, dict) and raw.get("paused") is True:
+            continue
         ep = validate_manifest_item(
             raw,
             check_script_path=check_script_path,
