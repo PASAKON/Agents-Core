@@ -37,6 +37,13 @@ LOGOUT_ALERT_FLAG = "care_logout_alerted"
 RELAY_URL = "https://terminal.mooniex.com/relay"
 
 KILL_TRIGGERS = ("captcha", "warning", "logout", "ui_selector_missing")
+CUSTOMER_UNREACHABLE_NOTICE = "ไม่สามารถส่งข้อความถึงผู้ใช้นี้ได้"
+CUSTOMER_UNREACHABLE_REASON = "customer_unreachable"
+
+
+def is_customer_unreachable(text: str) -> bool:
+    """True when LINE OA shows the blocked/left-user notice inside the chat room."""
+    return CUSTOMER_UNREACHABLE_NOTICE in str(text or "")
 
 
 @dataclass(frozen=True)
@@ -464,6 +471,14 @@ def inspect_oa_dom(raw_html: str, url: str = "") -> DomInspection:
             page_state="logout",
             url=effective_url,
             hazard_detail="logout_detected",
+        )
+
+    # 3b. Check blocked/deleted ("Unknown") LINE user notice inside the room
+    if is_customer_unreachable(full_text_lower):
+        return DomInspection(
+            page_state=CUSTOMER_UNREACHABLE_REASON,
+            url=effective_url,
+            hazard_detail=CUSTOMER_UNREACHABLE_REASON,
         )
 
     has_oa = parser.oa_header_count == 1
@@ -1665,6 +1680,17 @@ class BrowserSender:
             self._trip_kill_switch(insp.page_state)
             self._fallback_when_off(row, f"kill_switch_{insp.page_state}")
             return f"kill_switch_{insp.page_state}"
+
+        if insp.page_state == CUSTOMER_UNREACHABLE_REASON:
+            # Drop only when the open room URL belongs to THIS row's customer; otherwise a stale Unknown
+            # room from an earlier thread could silently drop another customer's reply.
+            if str(row.get("recipient_id") or "") and str(row["recipient_id"]) in (insp.url or ""):
+                if not self.dry_run:
+                    self.outbox.mark_dropped(row_id, CUSTOMER_UNREACHABLE_REASON)
+                return CUSTOMER_UNREACHABLE_REASON
+            if not self.dry_run:
+                self.outbox.mark_deferred(row_id, "room_not_open")
+            return "deferred_room_not_open"
 
         # 6. Mandatory Channel Check (MoonieX Officials / @mooniex / @587kfqpt).
         ch_ok, _ch_reason = verify_channel(insp, self.cfg, row.get("channel_basic_id"))
