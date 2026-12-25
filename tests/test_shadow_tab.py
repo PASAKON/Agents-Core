@@ -146,6 +146,7 @@ def test_allow_list_reads_whatever_yaml_lists(tmp_path):
     assert nd._shadow_allowed_rooms(tmp_path / "missing.yaml") == frozenset()
     live = nd._shadow_allowed_rooms()
     assert len(live) >= 1 and all(nd.SHADOW_ROOM_RE.fullmatch(r) for r in live)
+    assert "5e00df47" not in live  # never a CEO-owned AGY app room
 
 
 def test_paseo_fixture_contract_keys():
@@ -194,7 +195,7 @@ def test_shadow_verbs_refuse_wrong_room(monkeypatch):
     monkeypatch.setattr(nd, "_self_host", lambda: "mac")
     payload_hex = shadow_acp.encode_payload("hello", "nonce123456")
     with pytest.raises(nd.Refusal, match="not allowed"):
-        nd.verb_shadow_send("b912b709", payload_hex)
+        nd.verb_shadow_send("deadbeef", payload_hex)
     with pytest.raises(nd.Refusal, match="not allowed"):
         nd.verb_shadow_read("deadbeef", "0")
 
@@ -814,6 +815,18 @@ def test_shared_mode_mac_off_returns_jsonrpc_error_and_unbound_never_calls_mac(t
     assert calls == []
 
     (tmp_path / "tabs").mkdir()
+    # A valid 8-hex room ID that is NOT in config/shadow-rooms.yaml must also be refused locally with zero Mac calls
+    (tmp_path / "tabs" / "t_unlisted.json").write_text(json.dumps({"host": "mac", "room_id": "deadbeef"}), encoding="utf-8")
+    unlisted_cwd = tmp_path / "rooms" / "deadbeef"
+    unlisted_cwd.mkdir(parents=True)
+    srv_unlisted = shadow_acp.ShadowACP(
+        host="mac", family="agy", transport=offline_transport,
+        tabs_dir=tmp_path / "tabs", rooms_dir=tmp_path / "rooms", agent_id="t_unlisted",
+    )
+    err_unlisted = srv_unlisted.handle_message({"jsonrpc": "2.0", "id": 99, "method": "session/new", "params": {"cwd": str(unlisted_cwd)}})
+    assert err_unlisted["error"]["code"] == -32602
+    assert calls == []
+
     (tmp_path / "tabs" / "t1.json").write_text(json.dumps({"host": "mac", "room_id": "578274eb"}), encoding="utf-8")
     srv_off = shadow_acp.ShadowACP(
         host="mac", family="agy", transport=offline_transport,

@@ -44,6 +44,22 @@ EFFORT_ORDER = ("default", "low", "medium", "high", "xhigh", "max")
 
 SHADOW_TABS_DIR = Path(ROOT) / "state" / "shadow-tab" / "tabs"
 SHADOW_ROOMS_DIR = Path(ROOT) / "state" / "shadow-tab" / "rooms"
+SHADOW_CONFIG_PATH = Path(ROOT) / "config" / "shadow-rooms.yaml"
+_SHADOW_ID_LINE_RE = re.compile(r"^\s*-\s*id:\s*['\"]?([0-9a-f]{8})['\"]?(?:\s+#.*|\s*)$")
+
+
+def allowed_shadow_rooms(config_path: Path = SHADOW_CONFIG_PATH) -> frozenset[str]:
+    """Read exact 8-hex room IDs permitted by config/shadow-rooms.yaml."""
+    try:
+        lines = config_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return frozenset()
+    out: set[str] = set()
+    for line in lines:
+        m = _SHADOW_ID_LINE_RE.match(line)
+        if m:
+            out.add(m.group(1))
+    return frozenset(out)
 
 POLL_FAST_S = 2.0
 POLL_SLOW_S = 5.0
@@ -195,13 +211,18 @@ def resolve_tab_room(
     *,
     tabs_dir: Path = SHADOW_TABS_DIR,
     rooms_dir: Path = SHADOW_ROOMS_DIR,
+    config_path: Path = SHADOW_CONFIG_PATH,
     agent_id: str | None = None,
 ) -> str | None:
     """Resolve the allowed 8-hex room ID bound to this tab, never from prompts.
 
     1. Binding file state/shadow-tab/tabs/<PASEO_AGENT_ID>.json with {"host", "room_id"}.
     2. Fallback: `cwd` matching state/shadow-tab/rooms/<8-hex>.
+    Every resolved ID must also appear in config/shadow-rooms.yaml.
     """
+    allowed = allowed_shadow_rooms(config_path)
+    if not allowed:
+        return None
     aid = agent_id if agent_id is not None else os.environ.get("PASEO_AGENT_ID", "")
     if aid and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", aid):
         binding_path = tabs_dir / f"{aid}.json"
@@ -212,13 +233,18 @@ def resolve_tab_room(
         if isinstance(data, dict):
             bound_host = data.get("host")
             bound_room = data.get("room_id")
-            if bound_host == host and isinstance(bound_room, str) and ROOM_RE.fullmatch(bound_room):
+            if (
+                bound_host == host
+                and isinstance(bound_room, str)
+                and ROOM_RE.fullmatch(bound_room)
+                and bound_room in allowed
+            ):
                 return bound_room
     if cwd:
         try:
             cwd_path = Path(cwd).resolve()
             rooms_root = rooms_dir.resolve()
-            if cwd_path.parent == rooms_root and ROOM_RE.fullmatch(cwd_path.name):
+            if cwd_path.parent == rooms_root and ROOM_RE.fullmatch(cwd_path.name) and cwd_path.name in allowed:
                 return cwd_path.name
         except OSError:
             pass

@@ -113,12 +113,17 @@ async function main() {
     fail(`failed to import @getpaseo/client: ${err?.message || err}`, 2);
   }
 
+  const connectFn =
+    (typeof mod.connectToDaemon === "function" && mod.connectToDaemon) ||
+    (typeof mod.createDaemonClient === "function" && mod.createDaemonClient) ||
+    (typeof mod.default?.connectToDaemon === "function" && mod.default.connectToDaemon) ||
+    null;
   const ClientCtor = mod.DaemonClient || mod.PaseoClient || mod.default?.DaemonClient || mod.default;
-  if (typeof ClientCtor !== "function") {
-    fail("@getpaseo/client does not export a daemon client constructor", 2);
+  if (!connectFn && typeof ClientCtor !== "function") {
+    fail("@getpaseo/client does not export connectToDaemon or a daemon client constructor", 2);
   }
 
-  const client = new ClientCtor({ home: homeDir });
+  const client = connectFn ? await connectFn({ home: homeDir }) : new ClientCtor({ home: homeDir });
   try {
     if (typeof client.connect === "function") await client.connect();
     const agents = typeof client.listAgents === "function" ? await client.listAgents() : null;

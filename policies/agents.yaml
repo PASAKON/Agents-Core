@@ -63,6 +63,8 @@ roles:
 
   cgo:
     display: CGO
+    persona: Hoo Lee Sheet   # roles/cgo.md (CEO 2026-11-26)
+    persona_emoji: 👴
     level: c
     model: "opus[1m]"
     fallback_model: "fable"
