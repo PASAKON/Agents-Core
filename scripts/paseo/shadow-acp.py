@@ -44,10 +44,20 @@ AMBIGUOUS_SEND_MSG = "ส่งข้อความไปที่ Mac แล�
 TOO_LONG_MSG = "ข้อความยาวเกินไป (เกิน 8,000 ตัวอักษร) จึงยังไม่ได้ส่ง กรุณาแบ่งส่งเป็นส่วนๆ"
 READ_RETRY_MSG = "ติดต่อ Mac ชั่วคราวไม่ได้ กำลังลองอ่านคำตอบต่อ (ไม่ส่งข้อความซ้ำ)"
 STILL_WORKING_MSG = "ห้องบน Mac ยังทำงานอยู่ (รอครบ 30 นาทีแล้ว หยุดติดตามในแท็ปนี้ก่อน สามารถเปิดดูต่อได้)"
-PERMISSION_WAIT_MSG = "ห้องบน Mac กำลังรอการกดอนุญาต (Permission) — แท็ปเงาไม่สามารถกดตอบแทนได้"
+PERMISSION_WAIT_MSG = "ห้องบน Mac ค้างรอปุ่ม Allow อยู่ จะตอบต่อเมื่อปลดแล้ว"
 MEDIA_REFUSED_MSG = "แท็ปเงายังไม่รองรับการส่งรูปภาพหรือไฟล์ จึงยังไม่ได้ส่งข้อความนี้"
 CANCEL_MSG = "หยุดติดตามคำตอบในแท็ปนี้แล้ว (ไม่ได้หยุดห้องบน Mac)"
 REFUSED_MODE_MSG = "shadow tab has no AI model or mode"
+
+MAC_OLD_MSG = "Mac ยังไม่ได้อัปเดต แท็ปนี้จึงยังใช้ไม่ได้"
+SEND_REFUSED_MSG = "Mac ไม่รับข้อความนี้ เช็กห้องบน Mac ก่อนส่งใหม่"
+HISTORY_FAIL_MSG = "อ่านประวัติจากห้องบน Mac ไม่ได้ตอนนี้"
+
+
+def _short_error(err: str, fallback: str) -> str:
+    """One short line for the tab; the raw error goes to stderr only."""
+    print(f"shadow-acp: {err}", file=sys.stderr, flush=True)
+    return MAC_OLD_MSG if "unknown verb" in err else fallback
 
 
 def encode_payload(text: str, nonce: str) -> str:
@@ -168,7 +178,7 @@ class ShadowACP:
         if not res.get("ok"):
             if emit_messages:
                 err = str(res.get("error") or "unknown error")
-                self._emit_text(session_id, f"อ่านประวัติห้องบน Mac ไม่ได้: {err}")
+                self._emit_text(session_id, _short_error(err, HISTORY_FAIL_MSG))
             return
         data = res.get("result") or {}
         if emit_messages:
@@ -228,7 +238,7 @@ class ShadowACP:
         else:
             if not send_res.get("ok"):
                 err = str(send_res.get("error") or "refused")
-                self._emit_text(session_id, f"ส่งข้อความไปห้องบน Mac ไม่ได้: {err}")
+                self._emit_text(session_id, _short_error(err, SEND_REFUSED_MSG))
                 return {"stopReason": "end_turn"}
 
         start = self.clock()

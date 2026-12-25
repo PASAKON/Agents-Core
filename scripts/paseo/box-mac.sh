@@ -74,13 +74,22 @@ profile "$root" "$tmp" $ports > "$tmp/rules.sb"
 case "$PWD/" in "$hq"/*) dir=$PWD ;; *) dir=$root ;; esac
 cd "$dir"
 
+# Without a network, `npx hyperframes` (no version) starts only from a global folder: show it the newest fetched copy.
+prefix=()
+hf=$(ls -td "$HOME"/.npm/_npx/*/node_modules/.bin/hyperframes 2>/dev/null | head -n 1) || true
+if [ -n "$hf" ] && [ ! -e /opt/homebrew/bin/hyperframes ]; then
+  mkdir -p "$tmp/npm/bin" "$tmp/npm/lib"
+  ln -s "$hf" "$tmp/npm/bin/hyperframes"
+  prefix=("npm_config_prefix=$tmp/npm")
+fi
+
 # macOS has no `timeout`. The whole group ends with the time, with this script, and with its first process.
 rc=0
 env -i HOME="$HOME" USER="${USER:-}" LANG=en_US.UTF-8 TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1 \
   PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
   npm_config_offline=true npm_config_update_notifier=false npm_config_logs_max=0 \
   PYTHONNOUSERSITE=1 npm_config_userconfig=/dev/null GIT_CONFIG_GLOBAL=/dev/null \
-  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "GIT_CONFIG_VALUE_0=*" \
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory "GIT_CONFIG_VALUE_0=*" ${prefix[@]+"${prefix[@]}"} \
   perl -e '
     my $s = shift; my $p = fork // exit 69;
     if (!$p) { setpgrp(0, 0); exec @ARGV or exit 69 }
