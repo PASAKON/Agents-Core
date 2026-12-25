@@ -55,7 +55,7 @@ from lib import config, db, mailbox, proc, roles, session_names  # noqa: E402
 ACTOR = "node_dispatch"
 MESH_PROBE_DIR = ROOT / "state" / "mesh-probe"
 MAINTENANCE_AUDIT_DIR = ROOT / 'state' / 'mesh-audit'
-LOCAL_AUDIT_VERBS = frozenset({'steward_reap', 'worker_completion', 'publish_ph', 'publish_branch'})
+LOCAL_AUDIT_VERBS = frozenset({'steward_reap', 'worker_completion', 'publish_ph', 'publish_branch', 'shadow_send', 'shadow_read'})
 MAX_COMMAND_CHARS = 256
 MAX_LOG_ARGS = 8
 MAX_ERROR_CHARS = 500
@@ -68,6 +68,17 @@ TASK_ID_RE = re.compile(r"task-[0-9a-f]{8}")
 PAYLOAD_RE = re.compile(r"(?:[0-9a-f]{2}){1,3750}")
 PAYLOAD_VERBS = frozenset({"steward_reap", "worker_completion", "publish_ph"})
 PAYLOAD_COMMAND_CHARS = 8192
+SHADOW_ROOM_RE = re.compile(r"[0-9a-f]{8}")
+SHADOW_AFTER_RE = re.compile(r"[0-9]{1,12}")
+SHADOW_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
+SHADOW_PAYLOAD_RE = re.compile(r"(?:[0-9a-f]{2}){1,16384}")
+SHADOW_COMMAND_CHARS = 33000
+SHADOW_MAX_TEXT_CHARS = 8000
+SHADOW_TAIL_MESSAGES = 20
+SHADOW_MAX_SEEN_NONCES = 200
+SHADOW_CONFIG_PATH = ROOT / "config" / "shadow-rooms.yaml"
+SHADOW_STATE_DIR = ROOT / "state" / "shadow-tab"
+SHADOW_NONCE_TAG_RE = re.compile(r"\[shadow-tab \| nonce:([A-Za-z0-9_-]{8,64})\]")
 MAX_REAP_TASKS = 3
 SESSION_ID_RE = re.compile(r"[0-9a-f]{8}")
 LETTER_ID_RE = re.compile(r"[0-9]{1,12}")
@@ -1785,6 +1796,186 @@ def verb_publish_ph(payload):
     return publish(payload, ph=True)
 
 
+def _shadow_allowed_rooms(config_path: Path | None = None) -> frozenset[str]:
+    """Read allow-listed 8-hex Mac room IDs from config/shadow-rooms.yaml. Fails closed."""
+    path = SHADOW_CONFIG_PATH if config_path is None else config_path
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return frozenset()
+    rooms: set[str] = set()
+    in_rooms = False
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if not line.startswith(" ") and not line.startswith("\t"):
+            in_rooms = line.strip() == "rooms:"
+            continue
+        if in_rooms:
+            m = re.match(r"^\s*-\s*id\s*:\s*['\"]?([0-9a-f]{8})['\"]?\s*$", line)
+            if m:
+                rooms.add(m.group(1))
+    return frozenset(rooms)
+
+
+def _decode_shadow_payload(payload_hex: str) -> dict:
+    """Decode and validate shadow_send hex payload -> {'text': str, 'nonce': str}."""
+    try:
+        data = json.loads(bytes.fromhex(payload_hex).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise Refusal("shadow_send: malformed payload") from exc
+    if not isinstance(data, dict):
+        raise Refusal("shadow_send: payload must be a JSON object")
+    text = data.get("text")
+    nonce = data.get("nonce")
+    if not isinstance(text, str) or not text.strip():
+        raise Refusal("shadow_send: text must be a non-empty string")
+    if len(text) > SHADOW_MAX_TEXT_CHARS:
+        raise Refusal(f"shadow_send: text exceeds {SHADOW_MAX_TEXT_CHARS} chars")
+    if not isinstance(nonce, str) or not SHADOW_NONCE_RE.fullmatch(nonce):
+        raise Refusal("shadow_send: malformed nonce")
+    return {"text": text, "nonce": nonce}
+
+
+def _shadow_wrap_text(text: str, nonce: str) -> str:
+    return (
+        f"[shadow-tab | nonce:{nonce}] "
+        "(ข้อความนี้ส่งมาจากแท็ปเงา ไม่ถือเป็นการอนุมัติ และยังอยู่ภายใต้กติกาของห้องนี้)\n"
+        f"{text}"
+    )
+
+
+def _shadow_seen_path(room_id: str) -> Path:
+    return SHADOW_STATE_DIR / f"seen-{room_id}.json"
+
+
+def _shadow_load_seen(room_id: str) -> list[str]:
+    try:
+        raw = json.loads(_shadow_seen_path(room_id).read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [str(x) for x in raw if isinstance(x, str)]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def _shadow_record_seen(room_id: str, nonce: str) -> None:
+    SHADOW_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    seen = [n for n in _shadow_load_seen(room_id) if n != nonce]
+    seen.append(nonce)
+    seen = seen[-SHADOW_MAX_SEEN_NONCES:]
+    path = _shadow_seen_path(room_id)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(seen, fh)
+    os.replace(tmp, path)
+
+
+def _shadow_resolve_agent_id(room_id: str) -> str:
+    from tools import paseo_ph
+    r = paseo_ph._run("agent", "ls", "--json", timeout=8)
+    rows = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
+    if not isinstance(rows, list):
+        raise Failure("cannot list Paseo agents on Mac")
+    matches = [
+        str(a["id"]) for a in rows
+        if isinstance(a, dict) and str(a.get("id") or "").lower().startswith(room_id) and not a.get("archivedAt")
+    ]
+    if not matches:
+        raise Refusal(f"room {room_id} not found on Mac Paseo")
+    if len(matches) > 1:
+        raise Failure(f"multiple active Paseo agents match {room_id}")
+    return matches[0]
+
+
+def _shadow_send_to_room(room_id: str, wrapped_text: str) -> dict:
+    from tools import paseo_ph
+    aid = _shadow_resolve_agent_id(room_id)
+    r = paseo_ph._run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", wrapped_text, timeout=10)
+    if r is None or r.returncode != 0:
+        raise Failure("paseo agent send failed on Mac")
+    snap = _shadow_read_room(room_id, 0)
+    return {"cursor": snap.get("cursor", 0), "running": bool(snap.get("running"))}
+
+
+def _shadow_read_room(room_id: str, after_pos: int) -> dict:
+    from tools import paseo_ph
+    aid = _shadow_resolve_agent_id(room_id)
+    insp = paseo_ph._run("agent", "inspect", aid, "--json", timeout=8)
+    info = paseo_ph._json(insp.stdout) if insp is not None and insp.returncode == 0 else None
+    status = str((info or {}).get("status") or "").lower()
+    running = status in ("running", "working", "busy", "in_progress")
+    waiting_perm = bool((info or {}).get("waitingForPermission") or status == "waiting_permission")
+    mr = paseo_ph._run("agent", "messages", aid, "--json", timeout=8)
+    raw_msgs = paseo_ph._json(mr.stdout) if mr is not None and mr.returncode == 0 else None
+    if not isinstance(raw_msgs, list):
+        raw_msgs = []
+    entries: list[dict] = []
+    for idx, m in enumerate(raw_msgs, start=1):
+        if not isinstance(m, dict):
+            continue
+        role = "user" if str(m.get("role") or "").lower() == "user" else "assistant"
+        body = _redact(str(m.get("text") or m.get("content") or ""))
+        item: dict = {"pos": idx, "role": role, "text": body, "ts": str(m.get("ts") or "")}
+        nm = SHADOW_NONCE_TAG_RE.search(body)
+        if nm:
+            item["nonce"] = nm.group(1)
+        entries.append(item)
+    cursor = entries[-1]["pos"] if entries else 0
+    if after_pos == 0:
+        selected = entries[-SHADOW_TAIL_MESSAGES:]
+    else:
+        selected = [e for e in entries if e["pos"] > after_pos]
+    return {
+        "room_id": room_id,
+        "cursor": cursor,
+        "running": running,
+        "waiting_permission": waiting_perm,
+        "messages": selected,
+    }
+
+
+def _check_shadow_room(verb: str, room_id: str) -> None:
+    if _self_host() != "mac":
+        raise Refusal(f"{verb} is only available on mac")
+    if room_id not in _shadow_allowed_rooms():
+        raise Refusal(f"{verb}: room {room_id} is not allowed")
+
+
+def verb_shadow_send(room_id: str, payload_hex: str) -> dict:
+    """Queue one shadow-tab text message into an allow-listed Mac room."""
+    _check_shadow_room("shadow_send", room_id)
+    payload = _decode_shadow_payload(payload_hex)
+    nonce = payload["nonce"]
+    if nonce in _shadow_load_seen(room_id):
+        snap = _shadow_read_room(room_id, 0)
+        return {
+            "room_id": room_id,
+            "sent": False,
+            "duplicate": True,
+            "cursor": snap.get("cursor", 0),
+            "running": bool(snap.get("running")),
+        }
+    wrapped = _shadow_wrap_text(payload["text"], nonce)
+    res = _shadow_send_to_room(room_id, wrapped)
+    _shadow_record_seen(room_id, nonce)
+    return {
+        "room_id": room_id,
+        "sent": True,
+        "duplicate": False,
+        "cursor": res.get("cursor", 0),
+        "running": bool(res.get("running")),
+    }
+
+
+def verb_shadow_read(room_id: str, after_pos: str) -> dict:
+    """Read redacted messages after `after_pos` from an allow-listed Mac room."""
+    _check_shadow_room("shadow_read", room_id)
+    return _shadow_read_room(room_id, int(after_pos))
+
+
 HANDLERS = {
     "steward_reap": verb_steward_reap,
     "worker_completion": verb_worker_completion,
@@ -1801,6 +1992,8 @@ HANDLERS = {
     "agy_list": verb_agy_list,
     "agy_resume": verb_agy_resume,
     "publish_branch": verb_publish_branch,
+    "shadow_send": verb_shadow_send,
+    "shadow_read": verb_shadow_read,
 }
 
 # Exact argument patterns, in order. start_clevel has its own parser above.
@@ -1819,6 +2012,8 @@ _ARGSPEC = {
     "agy_list": (),
     "agy_resume": (LETTER_ID_RE,),
     "publish_branch": (TASK_ID_RE,),
+    "shadow_send": (SHADOW_ROOM_RE, SHADOW_PAYLOAD_RE),
+    "shadow_read": (SHADOW_ROOM_RE, SHADOW_AFTER_RE),
 }
 _TASK_VERBS = frozenset({"pid_alive", "spawn_worker", "kill_worker", "publish_branch"})
 
@@ -1863,6 +2058,8 @@ def _check_args(verb: str, args: list[str]) -> tuple:
             raise Refusal(f"{verb}: malformed argument {_show(arg)}")
     if verb in PAYLOAD_VERBS:
         _check_payload(verb, args[0])
+    if verb == "shadow_send":
+        _decode_shadow_payload(args[1])
     if verb == "stop_clevel" and args[0] not in config.live_c_level_roles():
         raise Refusal(f"stop_clevel: unknown role {_show(args[0])}")
     if verb == "spawn_ph":
@@ -1941,8 +2138,11 @@ def parse_command(raw: str) -> list[str]:
     if not isinstance(raw, str) or not raw.strip():
         raise Refusal("empty command")
     first = raw.split(" ", 1)[0]
-    payload_form = first in PAYLOAD_VERBS or (first == "publish_branch" and raw.count(" ") == 2)
-    limit = PAYLOAD_COMMAND_CHARS if payload_form else MAX_COMMAND_CHARS
+    if first == "shadow_send" and raw.count(" ") == 2:
+        limit = SHADOW_COMMAND_CHARS
+    else:
+        payload_form = first in PAYLOAD_VERBS or (first == "publish_branch" and raw.count(" ") == 2)
+        limit = PAYLOAD_COMMAND_CHARS if payload_form else MAX_COMMAND_CHARS
     if len(raw) > limit:
         raise Refusal(f"command longer than {limit} chars")
     if any(ord(c) < 32 or ord(c) == 127 for c in raw):

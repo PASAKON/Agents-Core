@@ -1,0 +1,6 @@
+# Rooms on the Mac that the Contabo shadow tab may send to and read from.
+# Order O-20261226-0104-10c5 (CEO Q-20261225-1758-de45).
+# Only exact 8-hex room IDs listed here are accepted by node_dispatch shadow_send / shadow_read.
+rooms:
+  - id: 578274eb
+    label: "Editor#578 (CMO) - BlackLiquidity"

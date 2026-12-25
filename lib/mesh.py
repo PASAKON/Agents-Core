@@ -78,6 +78,8 @@ VERB_TIMEOUT_S = {
     "spawn_ph": 120,        # ssh dial + the scheduled task's wait to reach Running (90 s cap)
     "publish_branch": 300,
     "kill_worker": 60,
+    "shadow_send": 15,      # offline notice must appear in <=20s; never auto-resend
+    "shadow_read": 15,      # safe read; retried by shadow-acp.py
     # ssh dial, then the far side's wake (up to WAKE_WORST_CASE_S), then the write.
     "deliver_letter": CONNECT_TIMEOUT_S + round(WAKE_WORST_CASE_S) + LETTER_WRITE_MARGIN_S,
 }
