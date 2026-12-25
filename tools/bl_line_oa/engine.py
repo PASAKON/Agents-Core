@@ -22,11 +22,13 @@ from tools.bl_dm.lunar import (
     ADMIN_ASKED_HAS_ACCOUNT_RE,
     ADMIN_ASKED_OLD_PARTNER_REBATE_RE,
     ADMIN_ASKED_REBATE_HISTORY_RE,
+    B2B_SALES_RE,
     BANNED_SOCIAL_GLYPHS,
     BARE_ACK_RE,
     BROKER_PLATFORM_PATTERNS,
     EA_RE,
     EMOJI_RE,
+    EXPLICIT_HUMAN_RE,
     EXNESS_LOGIN_FORM_BUBBLES,
     EXNESS_MIGRATE_PREF_RE,
     EXNESS_NEW_PREF_RE,
@@ -601,8 +603,8 @@ def plan_bl_line_oa_turn(
         "had_admin_turn": had_admin_turn,
     }
 
-    # 2. Explicit request for real human (non-sponsor) -> escalate immediately
-    if HUMAN_REQUEST_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text):
+    # 2. Explicit request for real human ALWAYS wins (even if it mentions sponsor)
+    if EXPLICIT_HUMAN_RE.search(peer_text) or (B2B_SALES_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text)):
         return LineOaDecision(
             action="needs_human",
             stage="escalate_coo_human_requested",

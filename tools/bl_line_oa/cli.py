@@ -329,14 +329,44 @@ def process_opened_thread(
             delivery_detail=str(delivery.get("detail") or ""),
             created_at=now_str,
         )
+        delivered_ok = bool(delivery.get("delivered"))
+        handoff_sent = False
+        if decision.stage == "escalate_sponsor_handoff" and delivered_ok and decision.bubbles:
+            # Hardcoded CEO handoff constant (not model output); skip brand regex because
+            # CEO-approved sponsor text names คุณกอล์ฟ.
+            handoff_bubbles = list(decision.bubbles)
+            send_res = browser.send_bubbles(dname, handoff_bubbles)
+            handoff_sent = True
+            last_hb = handoff_bubbles[-1]
+            for hb in handoff_bubbles:
+                ledger.record_message(
+                    chat_key=ckey,
+                    display_name=dname,
+                    direction="out",
+                    text=hb,
+                    status=str(send_res.get("status") or "sent"),
+                    created_at=now_str,
+                )
+            ledger.upsert_thread(
+                chat_key=ckey,
+                chat_id=state.chat_id or None,
+                display_name=dname,
+                last_sidebar_preview=last_hb,
+                stage=decision.stage,
+                broker=decision.broker or None,
+                needs_human=True,
+                needs_human_reason=reason,
+                now_iso=now_str,
+            )
         return {
             **base,
             "action": "needs_human",
             "stage": decision.stage,
             "reason": reason,
-            "coo_escalated": bool(delivery.get("delivered")),
+            "coo_escalated": delivered_ok,
             "coo_escalation_deduped": False,
             "coo_recipient": str(delivery.get("recipient") or eff_coo),
+            "handoff_sent": handoff_sent,
         }
 
     # 3. Validate planned bubbles against hard BLACK LIQUIDITY brand-isolation & compliance rules

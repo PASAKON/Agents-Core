@@ -1975,9 +1975,13 @@ def _handle_opened_defense_thread(
                 reason = lunar_decision.reason or lunar_decision.stage or "needs_human"
                 if _hold_is_retryable(existing_conv_before):
                     reason = f"retried:{reason}"
+                is_sponsor_handoff = lunar_decision.stage == "escalate_sponsor_handoff"
                 hold_parts = [p for b in (lunar_decision.bubbles or ()) for p in split_message(b)]
                 hold_sent = False
-                if hold_parts and not _is_near_duplicate_dm_outbound("\n".join(hold_parts), last_out_joined)[0]:
+
+                def _send_hold_parts() -> bool:
+                    if not (hold_parts and not _is_near_duplicate_dm_outbound("\n".join(hold_parts), last_out_joined)[0]):
+                        return False
                     hold_entry: dict[str, Any] = {
                         "user_handle": handle,
                         "conv_id": conv_id,
@@ -1995,32 +1999,19 @@ def _handle_opened_defense_thread(
                                 else browser.send_dm(handle, hold_parts, allow_existing=True)
                             )
                             _record_plan(ledger, hold_entry, mode="defense", first_message=False, status=h_res["status"])
-                            hold_sent = True
+                            return True
                         except (LiveGateBlocked, SignedOut, VerificationWall, NeverClick):
                             raise
                         except DmRefused:
-                            hold_sent = False
-                    else:
-                        _record_plan(ledger, hold_entry, mode="defense", first_message=False)
-                ledger.upsert_conversation(
-                    handle,
-                    external_id=conv_id or None,
-                    intent=lunar_decision.intent or None,
-                    broker=lunar_decision.broker if lunar_decision.broker in ("xm", "exness") else None,
-                    stage="replied" if (incoming or hold_sent) else "commented",
-                )
-                ledger.mark_needs_human(handle, reason)
-                ledger.clear_standby(handle, external_id=conv_id or None)
-                last_hold_preview = hold_parts[-1].strip() if (hold_sent and hold_parts) else (effective_preview or incoming)
-                if last_hold_preview:
-                    ledger.update_last_handled_preview(
-                        handle,
-                        last_hold_preview,
-                        external_id=conv_id or None,
-                    )
+                            return False
+                    _record_plan(ledger, hold_entry, mode="defense", first_message=False)
+                    return False
+
+                if not is_sponsor_handoff:
+                    hold_sent = _send_hold_parts()
 
                 esc_meta: dict[str, Any] = {}
-                if lunar_decision.stage == "escalate_coo_unknown_question":
+                if lunar_decision.stage in ("escalate_coo_unknown_question", "escalate_sponsor_handoff"):
                     conv_key = (conv_id or handle).strip()
                     ikey = inbound_external or _inbound_external_id(handle, incoming or last_msg_text)
                     esc_mode = "live" if (live and not browser.dry_run) else "dry_run"
@@ -2133,6 +2124,26 @@ def _handle_opened_defense_thread(
                             "coo_recipient": str(delivery.get("recipient") or ""),
                             "screenshot_path": screenshot_path,
                         }
+                        # Point 3: sponsor handoff says "แจ้งคุณกอล์ฟเรียบร้อยแล้ว" — send ONLY after COO alert succeeded.
+                        if is_sponsor_handoff and bool(delivery.get("delivered")):
+                            hold_sent = _send_hold_parts()
+
+                ledger.upsert_conversation(
+                    handle,
+                    external_id=conv_id or None,
+                    intent=lunar_decision.intent or None,
+                    broker=lunar_decision.broker if lunar_decision.broker in ("xm", "exness") else None,
+                    stage="replied" if (incoming or hold_sent) else "commented",
+                )
+                ledger.mark_needs_human(handle, reason)
+                ledger.clear_standby(handle, external_id=conv_id or None)
+                last_hold_preview = hold_parts[-1].strip() if (hold_sent and hold_parts) else (effective_preview or incoming)
+                if last_hold_preview:
+                    ledger.update_last_handled_preview(
+                        handle,
+                        last_hold_preview,
+                        external_id=conv_id or None,
+                    )
 
                 return {
                     **base,

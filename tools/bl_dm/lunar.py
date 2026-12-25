@@ -197,13 +197,27 @@ SPONSOR_INQUIRY_RE = re.compile(
     r"เอเจนซี่|agency|ติดต่องาน)",
     re.IGNORECASE,
 )
-HUMAN_REQUEST_RE = re.compile(
-    r"(?:เซลจากโบรค|เซลล์จากโบรค|เป็นเซล|อยากนำเสนอ|ตัวแทนจากโบรค|ฝ่ายการตลาด|ติดต่อเรื่องโบรก|"
-    r"คุยกับคน|คุยกับแอดมินคนจริง|ติดต่อคุณกอล์ฟ|ขอคุยกับคุณกอล์ฟ)",
+EXPLICIT_HUMAN_RE = re.compile(
+    r"(?:คุยกับคน|คุยกับแอดมิน|คุยกับแอดมินคนจริง|ติดต่อคุณกอล์ฟ|ขอคุยกับคุณกอล์ฟ)",
     re.IGNORECASE,
 )
+B2B_SALES_RE = re.compile(
+    r"(?:เซลจากโบรค|เซลล์จากโบรค|เป็นเซล|อยากนำเสนอ|ตัวแทนจากโบรค|ฝ่ายการตลาด|ติดต่อเรื่องโบรก)",
+    re.IGNORECASE,
+)
+HUMAN_REQUEST_RE = re.compile(
+    f"(?:{EXPLICIT_HUMAN_RE.pattern}|{B2B_SALES_RE.pattern})",
+    re.IGNORECASE,
+)
+# Require an actual name token after the keyword; bare words like "เอเจนซี่", "บริษัท", "agency",
+# "โบรคเกอร์", or "จำกัด" alone do NOT count as a company name.
+_COMPANY_NAME_STOP = r"(?:สนใจ|ครับ|ค่ะ|นะ|นะครับ|นะคะ|อยาก|ติดต่อ|จะ|ขอ|เรา|ผม|ฉัน|ที่|ไหน|ที่ไหน|เรื่อง|มา|กับ|ของ|ให้|จ้าง|ได้|ไหม|มั้ย|เป็น|คือ|มี|ไม่|ช่วย)"
 SPONSOR_COMPANY_RE = re.compile(
-    r"(?:บริษัท|เอเจนซี่|agency|มาจาก|จากทีม|จากแบรนด์|แบรนด์|สังกัด|ทีมงาน|corp|co\.,?\s*ltd|จำกัด|โบรคเกอร์|โบรกเกอร์|broker\s+\w+)",
+    r"(?:(?:บริษัท|เอเจนซี่|agency|แบรนด์|brand|สังกัด|โบรคเกอร์|โบรกเกอร์|broker)"
+    r"\s+(?!จำกัด\b)(?!" + _COMPANY_NAME_STOP + r"(?:\s|$|[ก-๙]))[A-Za-z0-9ก-๙][A-Za-z0-9ก-๙._-]{1,}"
+    r"|มาจาก\s+(?!บริษัท(?:\s|$)|เอเจนซี่(?:\s|$)|agency(?:\s|$)|ที่ไหน|ไหน|" + _COMPANY_NAME_STOP + r"(?:\s|$))[A-Za-z0-9ก-๙][A-Za-z0-9ก-๙._-]{1,}"
+    r"|จากทีม\s+(?!" + _COMPANY_NAME_STOP + r"(?:\s|$))[A-Za-z0-9ก-๙][A-Za-z0-9ก-๙._-]{1,}"
+    r"|จากแบรนด์\s+(?!" + _COMPANY_NAME_STOP + r"(?:\s|$))[A-Za-z0-9ก-๙][A-Za-z0-9ก-๙._-]{1,})",
     re.IGNORECASE,
 )
 SPONSOR_REVIEW_TYPE_RE = re.compile(
@@ -222,18 +236,25 @@ def plan_sponsor_intake(turns: Sequence[Any]) -> tuple[str, tuple[str, ...], dic
 
     Never sends personal contact details (LINE ID, phone, email, or price). Asks at most once
     for whichever of (a) company/source and (b) review type is missing, then hands over to COO.
+    Once a handoff bubble has been sent in this room, returns None so later messages are not stuck.
     """
     peer_lines = [t.text.strip() for t in turns if getattr(t, "direction", "") == "in" and str(getattr(t, "text", "") or "").strip()]
     if not peer_lines:
         return None
+    out_texts = [str(getattr(t, "text", "") or "") for t in turns if getattr(t, "direction", "") == "out"]
+    # Point 4: once handoff was already sent in this room, never re-trigger sponsor intake.
+    if any(any(hb in ot for hb in SPONSOR_HANDOFF_BUBBLES) for ot in out_texts):
+        return None
     peer_all = "\n".join(peer_lines)
     latest = peer_lines[-1]
+    # Point 6: explicit ask to speak to a person ALWAYS wins (even if it mentions sponsor).
+    if EXPLICIT_HUMAN_RE.search(latest):
+        return None
     already_asked = any(
-        getattr(t, "direction", "") == "out"
-        and ("มาจากบริษัทไหน" in str(getattr(t, "text", "") or "") or "สนใจให้รีวิวแนวไหน" in str(getattr(t, "text", "") or ""))
-        for t in turns
+        "มาจากบริษัทไหน" in ot or "สนใจให้รีวิวแนวไหน" in ot
+        for ot in out_texts
     )
-    if not already_asked and HUMAN_REQUEST_RE.search(latest) and not SPONSOR_INQUIRY_RE.search(peer_all):
+    if not already_asked and B2B_SALES_RE.search(latest) and not SPONSOR_INQUIRY_RE.search(peer_all):
         return None
     if not already_asked and not SPONSOR_INQUIRY_RE.search(peer_all):
         return None
@@ -1409,7 +1430,7 @@ def plan_lunar_turn(
         return _money_missing_decision()
     if is_about_own_team(peer_text):
         return _own_team_decision()
-    if HUMAN_REQUEST_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text):
+    if EXPLICIT_HUMAN_RE.search(peer_text) or (B2B_SALES_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text)):
         return LunarDecision(action="needs_human", stage="escalate_human", reason="human_requested")
     sponsor = plan_sponsor_intake(turns)
     if sponsor is not None:
@@ -1419,6 +1440,7 @@ def plan_lunar_turn(
                 action="reply",
                 stage="sponsor_intake_ask",
                 reply_text="\n".join(bubbles),
+                bubbles=bubbles,
                 reason="sponsor_intake_ask",
                 intent="sponsor",
                 facts={"sponsor": meta},
@@ -1427,6 +1449,7 @@ def plan_lunar_turn(
             action="needs_human",
             stage="escalate_sponsor_handoff",
             reply_text="\n".join(bubbles),
+            bubbles=bubbles,
             reason=f"sponsor_handoff:company={meta['has_company']},review={meta['has_review_type']}|{meta['summary'][:140]}",
             intent="sponsor",
             facts={"sponsor": meta},
@@ -1447,8 +1470,8 @@ def plan_lunar_turn(
         "had_admin_turn": had_admin_turn,
     }
 
-    # 1. Request for real human (non-sponsor) -> escalate immediately
-    if HUMAN_REQUEST_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text):
+    # 1. Explicit request for real human ALWAYS wins (even if it mentions sponsor)
+    if EXPLICIT_HUMAN_RE.search(peer_text) or (B2B_SALES_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text)):
         return LunarDecision(
             action="needs_human",
             stage="escalate_human",
@@ -1467,6 +1490,7 @@ def plan_lunar_turn(
                 action="reply",
                 stage="sponsor_intake_ask",
                 reply_text="\n".join(bubbles),
+                bubbles=bubbles,
                 reason="sponsor_intake_ask",
                 broker=facts.broker or "",
                 intent="sponsor",
@@ -1476,6 +1500,7 @@ def plan_lunar_turn(
             action="needs_human",
             stage="escalate_sponsor_handoff",
             reply_text="\n".join(bubbles),
+            bubbles=bubbles,
             reason=f"sponsor_handoff:company={meta['has_company']},review={meta['has_review_type']}|{meta['summary'][:140]}",
             broker=facts.broker or "",
             intent="sponsor",
@@ -2408,7 +2433,7 @@ def plan_lunar_turn_or_agno(
         return _money_missing_decision()
     if is_about_own_team(peer_text):
         return _own_team_decision()
-    if HUMAN_REQUEST_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text):
+    if EXPLICIT_HUMAN_RE.search(peer_text) or (B2B_SALES_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text)):
         return LunarDecision(action="needs_human", stage="escalate_human", reason="human_requested")
     sponsor = plan_sponsor_intake(turns)
     if sponsor is not None:
@@ -2418,6 +2443,7 @@ def plan_lunar_turn_or_agno(
                 action="reply",
                 stage="sponsor_intake_ask",
                 reply_text="\n".join(bubbles),
+                bubbles=bubbles,
                 reason="sponsor_intake_ask",
                 intent="sponsor",
                 facts={"sponsor": meta},
@@ -2426,6 +2452,7 @@ def plan_lunar_turn_or_agno(
             action="needs_human",
             stage="escalate_sponsor_handoff",
             reply_text="\n".join(bubbles),
+            bubbles=bubbles,
             reason=f"sponsor_handoff:company={meta['has_company']},review={meta['has_review_type']}|{meta['summary'][:140]}",
             intent="sponsor",
             facts={"sponsor": meta},
