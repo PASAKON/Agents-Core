@@ -22,11 +22,13 @@ from tools.bl_dm.lunar import (
     ADMIN_ASKED_HAS_ACCOUNT_RE,
     ADMIN_ASKED_OLD_PARTNER_REBATE_RE,
     ADMIN_ASKED_REBATE_HISTORY_RE,
+    B2B_SALES_RE,
     BANNED_SOCIAL_GLYPHS,
     BARE_ACK_RE,
     BROKER_PLATFORM_PATTERNS,
     EA_RE,
     EMOJI_RE,
+    EXPLICIT_HUMAN_RE,
     EXNESS_LOGIN_FORM_BUBBLES,
     EXNESS_MIGRATE_PREF_RE,
     EXNESS_NEW_PREF_RE,
@@ -36,6 +38,7 @@ from tools.bl_dm.lunar import (
     GOLD_SYMBOL_QUESTION_RE,
     HAS_ACCOUNT_EXPLICIT_RE,
     HAS_REBATE_HISTORY_EXPLICIT_RE,
+    HUMAN_REQUEST_RE,
     KNOWN_NON_ACCOUNT_NUMBERS,
     MIGRATION_FAILED_RE,
     MT5_ID_RE,
@@ -54,6 +57,7 @@ from tools.bl_dm.lunar import (
     SELF_ID_RE,
     SHORT_NO_RE,
     SHORT_YES_RE,
+    SPONSOR_INQUIRY_RE,
     SPONSOR_OR_HUMAN_RE,
     THANKS_CLOSURE_RE,
     UNTAUGHT_SPECIFIC_QUESTION_RE,
@@ -64,6 +68,7 @@ from tools.bl_dm.lunar import (
     exness_kb_applies,
     is_about_own_team,
     is_money_missing,
+    plan_sponsor_intake,
 )
 
 # Authoritative BLACK LIQUIDITY campaign URLs & codes (`CXO_Knowledge_ChannelPartnerLinks` §1B)
@@ -598,15 +603,39 @@ def plan_bl_line_oa_turn(
         "had_admin_turn": had_admin_turn,
     }
 
-    # 2. Sponsor / B2B / explicit request for real human -> escalate to COO
-    if SPONSOR_OR_HUMAN_RE.search(peer_text):
+    # 2. Explicit request for real human ALWAYS wins (even if it mentions sponsor)
+    if EXPLICIT_HUMAN_RE.search(peer_text) or (B2B_SALES_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text)):
         return LineOaDecision(
             action="needs_human",
             stage="escalate_coo_human_requested",
-            reason="sponsor_or_human_requested",
+            reason="human_requested",
             broker=facts.broker or "",
             intent=facts.intent or "",
             facts=facts_summary,
+        )
+
+    # 2b. Sponsor / agency intake (CEO Q-20261225-0505-f48d): ask missing items once, then hand over to COO
+    sponsor = plan_sponsor_intake(turns)
+    if sponsor is not None:
+        mode, bubbles, meta = sponsor
+        if mode == "ask":
+            return LineOaDecision(
+                action="reply",
+                stage="sponsor_intake_ask",
+                bubbles=bubbles,
+                reason="sponsor_intake_ask",
+                broker=facts.broker or "",
+                intent="sponsor",
+                facts={**facts_summary, "sponsor": meta},
+            )
+        return LineOaDecision(
+            action="needs_human",
+            stage="escalate_sponsor_handoff",
+            bubbles=bubbles,
+            reason=f"sponsor_handoff:company={meta['has_company']},review={meta['has_review_type']}|{meta['summary'][:140]}",
+            broker=facts.broker or "",
+            intent="sponsor",
+            facts={**facts_summary, "sponsor": meta},
         )
 
     if is_about_own_team(peer_text):
