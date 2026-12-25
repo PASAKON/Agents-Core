@@ -409,6 +409,13 @@ def _cap_reason(name: str, row: dict, task: dict, policy: dict,
             pin == name == "contabo" and set(over) == {"cpu"} and bool(task.get("id"))
             and ram is not None and ram < limits["ram"] and disk is not None and disk < limits["disk"]
             and facts["ram_free_gb"] >= (policy.get("cpu_exception") or {}).get("min_free_ram_gb", 1.6))
+        # A named Project Head may open on a host whose disk alone is over the limit (CEO, `ph_disk_exception`).
+        # One PH per project, so the project list is also the cap on how many can be open.
+        ph = (policy.get("ph_disk_exception") or {}).get(name) or {}
+        if (task.get("role") == "project_head" and pin == name and set(over) == {"disk"}
+                and project.casefold() in {str(p).casefold() for p in ph.get("projects") or []}
+                and ph.get("min_free_gb") is not None and facts["free_gb"] >= ph["min_free_gb"]):
+            return None, False
         return (None, True) if exception else (
             f"fill {over[worst]:.1f}% ({worst}) at or above {limits[worst]}%", False)
     if missing and (pct is None or name != policy.get("first_host", "contabo")):

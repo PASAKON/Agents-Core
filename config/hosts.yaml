@@ -39,6 +39,13 @@ router:
   cpu_exception:
     min_free_ram_gb: 1.6
     slot_ttl_s: 600
+  # CEO 2026-12-23 (Q-20261223-0622-7f30): until macOS is reinstalled, at most 2 Project Heads may open on the Mac
+  # over the disk limit, never with under 5 GB free. Workers and renders keep the limit. The two are the Editor PHs
+  # he ordered on 2026-12-25 (O-20261225-0937-668e). Remove this block after the reinstall.
+  ph_disk_exception:
+    mac:
+      min_free_gb: 5
+      projects: [BlackLiquidity, MyPasakon]
 
 hosts:
   mac:

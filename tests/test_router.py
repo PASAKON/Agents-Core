@@ -301,3 +301,16 @@ def test_project_head_needs_no_project_config_row():
     assert choose(reading("contabo", 95), row, project="LituyaTrailer", role="project_head").host == "winbox"
     pick = choose(reading("contabo", 50), project="LituyaTrailer", role="developer")
     assert pick.host is None and pick.rejected["contabo"] == "unknown project LituyaTrailer"
+
+
+def test_mac_ph_disk_exception():
+    """CEO Q-20261223-0622-7f30: the named PHs may open on a full Mac, never under 5 GB, nothing else may."""
+    full = dict(free_gb=6, disk_total_gb=228)
+    ph = dict(project="BlackLiquidity", role="project_head", host="mac")
+    assert choose(reading("mac", **full), **ph).host == "mac"
+    assert choose(reading("mac", free_gb=4.9, disk_total_gb=228), **ph).host is None
+    assert choose(reading("mac", **full), **{**ph, "project": "demo"}).host is None
+    assert choose(reading("mac", **full), **{**ph, "role": "developer"}).host is None
+    assert choose(reading("mac", **full), **{**ph, "host": None}).host is None
+    assert choose(reading("mac", 95, **full), **ph).host is None                 # CPU over as well
+    assert choose(reading("winbox", ceo_hold=False, **full), **{**ph, "host": "winbox"}).host is None
