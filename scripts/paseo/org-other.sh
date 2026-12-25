@@ -185,6 +185,11 @@ if [ -n "${ORG_PASEO_CLEVEL:-}" ] && [ "$ROLE" = cto ]; then
   export CTO_SESSION=1 CTO_SESSION_ID="$CXO_SESSION_ID"
 fi
 export ORG_PASEO=1
+HOST_KEY="$("$ORG_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
+if [ -n "$HOST_KEY" ] && [ -n "$ROLE" ] && [ -n "${CXO_SESSION_ID:-}" ]; then
+  (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
+      --session "$CXO_SESSION_ID" --host "$HOST_KEY" --keep-spawned 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
+fi
 if [ "${cli##*/}" = codex ]; then
   export ORG_CODEX_GUARD_BRIDGE="$ROOT/scripts/hook-codex-guard-bridge.py"
   exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$cli" "$@"
