@@ -137,7 +137,7 @@ def send_oa(page: Any, name: str, after: str, texts: list[str], *, check: bool, 
 
 def run_oa(a: argparse.Namespace, state: Path) -> str:
     from lib.care.channels import get_channel_profile
-    from tools.care_inbox import _open_or_reuse_oa_page
+    from tools.care_inbox import _goto_signed_in, _open_or_reuse_oa_page
 
     pf = get_channel_profile(a.account)
     key = key_of(a)
@@ -146,8 +146,7 @@ def run_oa(a: argparse.Namespace, state: Path) -> str:
     with _open_or_reuse_oa_page(pf, purpose="ceo_card_replies", wait_s=150) as (page, ok):
         if not ok:
             raise Stop("the LINE tab is busy or unreachable, nothing sent")
-        page.goto(pf.oa_chat_url, timeout=45000)
-        page.wait_for_timeout(5000)
+        _goto_signed_in(page, pf.oa_chat_url)
         if pf.channel_display_name not in page.locator("body").inner_text():
             raise Stop("LINE is signed out or shows another channel, nothing sent")
         try:

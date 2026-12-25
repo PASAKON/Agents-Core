@@ -66,9 +66,10 @@ def take_tab(port: int, *, purpose: str, wait_s: float) -> contextlib.AbstractCo
     @contextlib.contextmanager
     def both() -> Iterator[None]:
         with tab_lock(port, wait_s=wait_s):
-            from tools.home_lock import HomeLockHeld, home_lock
+            from tools.home_lock import HomeLockHeld, default_owner, home_lock
 
-            lock = home_lock(f"home:winbox:{port}", purpose=purpose, wait_s=wait_s)
+            lock = home_lock(f"home:winbox:{port}", purpose=purpose, wait_s=wait_s,
+                             owner=default_owner() or f"card-{os.getpid()}")  # a Run card has no session id
             try:
                 lock.__enter__()
             except HomeLockHeld as exc:
