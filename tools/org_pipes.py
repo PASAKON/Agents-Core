@@ -13,8 +13,13 @@ from typing import Any
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from lib.roles import c_level_roles  # noqa: E402
+
 DEFAULT_REGISTRY = ROOT / "config" / "org-pipes.yaml"
-VALID_LANES = frozenset({"coo", "cmo", "cto", "cfo"})
+VALID_LANES = frozenset(c_level_roles())
 VALID_STATUSES = frozenset({"working", "in_repair", "missing"})
 VALID_STATES = frozenset({"probe_ok", "probe_failed", "present_not_probed", "not_checked", "missing"})
 PROBE_TIMEOUT_S = 30
