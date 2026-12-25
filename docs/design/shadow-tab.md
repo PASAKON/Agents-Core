@@ -69,13 +69,10 @@ Both verbs run **only when `_self_host() == "mac"`** and require `<room_id>` to 
 | Secret or token appears in Mac output | Redacted on the Mac before leaving the box (`_redact` + existing redaction patterns). | N/A |
 | Mode switch request in Paseo (`session/set_mode`) | Rejected with JSON-RPC error `-32602` (no AI behind the tab). | N/A |
 
-## 5. Contabo Paseo Provider Config (Reload vs Restart)
+## 5. Contabo Paseo Provider Config (Live Reload)
 
-- Repo docs (`tools/paseo_ph.py:354`, `scripts/paseo/ORG-ADAPTER.md:10`) state that Paseo requires a **daemon restart** to
-  load new entries in `config.json` (`wrote providers to config.json; restart the daemon to load them`). No `paseo reload`
-  command is referenced anywhere in `scripts/paseo/` or `tools/paseo_ph.py`.
-- Direct inspection of `/opt/mooniex-paseo/app` is outside this PH room's read boundary, so the CTO should confirm on
-  Contabo whether Paseo 0.22.4 offers a live reload before planning any restart. Live Paseo is not touched by this PR.
+- Paseo 0.22.4 supports `paseo reload` ("Reload config.json without restarting"). The CTO runs `paseo reload` at release
+  to load the new `shadow-bl` provider without restarting live Paseo or disturbing active CMO/Mac rooms.
 
 ## 6. Rollout
 

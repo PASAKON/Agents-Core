@@ -36,8 +36,12 @@ SLOW_AFTER_S = 120.0
 MAX_WAIT_S = 1800.0
 SEND_TIMEOUT_S = 15.0
 READ_TIMEOUT_S = 15.0
+MAX_TEXT_CHARS = 8000
+MAX_PAYLOAD_HEX = 49152  # 24,576 bytes UTF-8 (covers 8,000 Thai chars)
 
 OFFLINE_SEND_MSG = "Mac ออฟไลน์หรือกำลังหลับอยู่ ส่งข้อความไม่ได้ (ยังไม่ส่งซ้ำ)"
+AMBIGUOUS_SEND_MSG = "ส่งข้อความไปที่ Mac แล้วแต่ยืนยันการรับไม่ได้ กรุณาเช็คในห้องบน Mac ก่อนส่งซ้ำ (กำลังติดตามคำตอบต่อ)"
+TOO_LONG_MSG = "ข้อความยาวเกินไป (เกิน 8,000 ตัวอักษร) จึงยังไม่ได้ส่ง กรุณาแบ่งส่งเป็นส่วนๆ"
 READ_RETRY_MSG = "ติดต่อ Mac ชั่วคราวไม่ได้ กำลังลองอ่านคำตอบต่อ (ไม่ส่งข้อความซ้ำ)"
 STILL_WORKING_MSG = "ห้องบน Mac ยังทำงานอยู่ (รอครบ 30 นาทีแล้ว หยุดติดตามในแท็ปนี้ก่อน สามารถเปิดดูต่อได้)"
 PERMISSION_WAIT_MSG = "ห้องบน Mac กำลังรอการกดอนุญาต (Permission) — แท็ปเงาไม่สามารถกดตอบแทนได้"
@@ -149,33 +153,37 @@ class ShadowACP:
         with self._lock:
             sess = self._sessions.get(session_id)
             if sess is None:
-                sess = {"cursor": 0, "cancel": threading.Event()}
+                sess = {"cursor": "0", "cancel": threading.Event()}
                 self._sessions[session_id] = sess
             return sess
 
-    def _load_history(self, session_id: str) -> None:
+    def _sync_history(self, session_id: str, *, emit_messages: bool) -> None:
         sess = self._get_session(session_id)
         try:
             res = self.transport("shadow_read", self.room_id, "0", timeout=READ_TIMEOUT_S)
         except mesh.MeshUnreachable:
-            self._emit_text(session_id, OFFLINE_SEND_MSG)
+            if emit_messages:
+                self._emit_text(session_id, OFFLINE_SEND_MSG)
             return
         if not res.get("ok"):
-            err = str(res.get("error") or "unknown error")
-            self._emit_text(session_id, f"อ่านประวัติห้องบน Mac ไม่ได้: {err}")
+            if emit_messages:
+                err = str(res.get("error") or "unknown error")
+                self._emit_text(session_id, f"อ่านประวัติห้องบน Mac ไม่ได้: {err}")
             return
         data = res.get("result") or {}
-        messages = data.get("messages") or []
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            text = str(msg.get("text") or "").strip()
-            if text:
-                role = "user" if msg.get("role") == "user" else "assistant"
-                self._emit_text(session_id, text, role=role)
+        if emit_messages:
+            for msg in data.get("messages") or []:
+                if not isinstance(msg, dict):
+                    continue
+                body = str(msg.get("text") or "").strip()
+                if body:
+                    role = "user" if msg.get("role") == "user" else "assistant"
+                    self._emit_text(session_id, body, role=role)
         cursor = data.get("cursor")
-        if isinstance(cursor, int) and cursor >= 0:
+        if isinstance(cursor, str) and cursor:
             sess["cursor"] = cursor
+        elif isinstance(cursor, int) and cursor >= 0:
+            sess["cursor"] = str(cursor)
 
     def handle_cancel(self, session_id: str) -> None:
         """Cancel ONLY the tab's local polling wait. Never contacts the Mac."""
@@ -196,24 +204,38 @@ class ShadowACP:
         if not text:
             return {"stopReason": "end_turn"}
 
+        if len(text) > MAX_TEXT_CHARS:
+            self._emit_text(session_id, TOO_LONG_MSG)
+            return {"stopReason": "end_turn"}
+
         nonce = self._nonce_fn()
         payload_hex = encode_payload(text, nonce)
+        if len(payload_hex) > MAX_PAYLOAD_HEX:
+            self._emit_text(session_id, TOO_LONG_MSG)
+            return {"stopReason": "end_turn"}
+
         # Send EXACTLY ONCE. Never retry shadow_send.
         try:
             send_res = self.transport("shadow_send", self.room_id, payload_hex, timeout=SEND_TIMEOUT_S)
-        except mesh.MeshUnreachable:
+        except mesh.MeshConnectFailed:
+            # Never connected: definitely not delivered.
             self._emit_text(session_id, OFFLINE_SEND_MSG)
             return {"stopReason": "end_turn"}
-        if not send_res.get("ok"):
-            err = str(send_res.get("error") or "refused")
-            self._emit_text(session_id, f"ส่งข้อความไปห้องบน Mac ไม่ได้: {err}")
-            return {"stopReason": "end_turn"}
+        except mesh.MeshUnreachable:
+            # Timed out or garbled reply after connecting: may have arrived.
+            # Warn the user, NEVER resend, and keep polling for the nonce.
+            self._emit_text(session_id, AMBIGUOUS_SEND_MSG)
+        else:
+            if not send_res.get("ok"):
+                err = str(send_res.get("error") or "refused")
+                self._emit_text(session_id, f"ส่งข้อความไปห้องบน Mac ไม่ได้: {err}")
+                return {"stopReason": "end_turn"}
 
         start = self.clock()
         seen_nonce = False
         read_drop_notified = False
         perm_notified = False
-        cursor = int(sess["cursor"])
+        cursor = str(sess.get("cursor") or "0")
 
         while True:
             if cancel.is_set():
@@ -226,7 +248,7 @@ class ShadowACP:
                 return {"stopReason": "end_turn"}
 
             try:
-                res = self.transport("shadow_read", self.room_id, str(cursor), timeout=READ_TIMEOUT_S)
+                res = self.transport("shadow_read", self.room_id, cursor, timeout=READ_TIMEOUT_S)
             except mesh.MeshUnreachable:
                 if not read_drop_notified:
                     self._emit_text(session_id, READ_RETRY_MSG)
@@ -257,13 +279,12 @@ class ShadowACP:
                     body = str(msg.get("text") or "").strip()
                     if body:
                         self._emit_text(session_id, body, role="assistant")
-                pos = msg.get("pos")
-                if isinstance(pos, int) and pos > cursor:
-                    cursor = pos
 
             new_cursor = data.get("cursor")
-            if isinstance(new_cursor, int) and new_cursor > cursor:
+            if isinstance(new_cursor, str) and new_cursor:
                 cursor = new_cursor
+            elif isinstance(new_cursor, int) and new_cursor >= 0:
+                cursor = str(new_cursor)
             sess["cursor"] = cursor
 
             waiting_perm = bool(data.get("waiting_permission"))
@@ -306,12 +327,16 @@ class ShadowACP:
         if method == "session/new":
             sid = f"shadow-{self.room_id}-{secrets.token_hex(4)}"
             self._get_session(sid)
-            self._load_history(sid)
-            return {"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}
+            # Reply with sessionId FIRST so the client can match the history updates that follow.
+            reply = {"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}
+            self._emit(reply)
+            self._sync_history(sid, emit_messages=True)
+            return None
         if method == "session/load":
             sid = str(params.get("sessionId") or f"shadow-{self.room_id}")
             self._get_session(sid)
-            self._load_history(sid)
+            # Paseo already keeps the tab's own history on load; sync cursor silently without duplicating.
+            self._sync_history(sid, emit_messages=False)
             return {"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}}
         if method == "session/cancel":
             sid = str(params.get("sessionId") or "")

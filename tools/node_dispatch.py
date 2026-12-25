@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
+import hashlib
 import json
 import os
 import re
@@ -69,16 +70,20 @@ PAYLOAD_RE = re.compile(r"(?:[0-9a-f]{2}){1,3750}")
 PAYLOAD_VERBS = frozenset({"steward_reap", "worker_completion", "publish_ph"})
 PAYLOAD_COMMAND_CHARS = 8192
 SHADOW_ROOM_RE = re.compile(r"[0-9a-f]{8}")
-SHADOW_AFTER_RE = re.compile(r"[0-9]{1,12}")
+SHADOW_AFTER_RE = re.compile(r"[0-9A-Za-z_:-]{1,80}")
 SHADOW_NONCE_RE = re.compile(r"[A-Za-z0-9_-]{8,64}")
-SHADOW_PAYLOAD_RE = re.compile(r"(?:[0-9a-f]{2}){1,16384}")
-SHADOW_COMMAND_CHARS = 33000
+SHADOW_PAYLOAD_RE = re.compile(r"(?:[0-9a-f]{2}){1,24576}")
+SHADOW_COMMAND_CHARS = 50000
 SHADOW_MAX_TEXT_CHARS = 8000
 SHADOW_TAIL_MESSAGES = 20
+SHADOW_LOG_TAIL = 500
 SHADOW_MAX_SEEN_NONCES = 200
 SHADOW_CONFIG_PATH = ROOT / "config" / "shadow-rooms.yaml"
 SHADOW_STATE_DIR = ROOT / "state" / "shadow-tab"
 SHADOW_NONCE_TAG_RE = re.compile(r"\[shadow-tab \| nonce:([A-Za-z0-9_-]{8,64})\]")
+_SHADOW_USER_TYPES = frozenset({"user_message", "user"})
+_SHADOW_ASSISTANT_TYPES = frozenset({"assistant_message", "assistant"})
+_SHADOW_SAFE_KEY_RE = re.compile(r"[0-9A-Za-z_:-]{1,80}")
 MAX_REAP_TASKS = 3
 SESSION_ID_RE = re.compile(r"[0-9a-f]{8}")
 LETTER_ID_RE = re.compile(r"[0-9]{1,12}")
@@ -1890,44 +1895,80 @@ def _shadow_resolve_agent_id(room_id: str) -> str:
     return matches[0]
 
 
+def _shadow_item_key(item: dict, raw_type: str, ts: str, text: str) -> str:
+    raw_id = item.get("id")
+    if isinstance(raw_id, str) and _SHADOW_SAFE_KEY_RE.fullmatch(raw_id):
+        return raw_id
+    digest = hashlib.sha256(f"{raw_type}|{ts}|{text[:200]}".encode("utf-8")).hexdigest()[:16]
+    return f"h-{digest}"
+
+
 def _shadow_send_to_room(room_id: str, wrapped_text: str) -> dict:
     from tools import paseo_ph
     aid = _shadow_resolve_agent_id(room_id)
     r = paseo_ph._run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", wrapped_text, timeout=10)
     if r is None or r.returncode != 0:
         raise Failure("paseo agent send failed on Mac")
-    snap = _shadow_read_room(room_id, 0)
-    return {"cursor": snap.get("cursor", 0), "running": bool(snap.get("running"))}
+    try:
+        snap = _shadow_read_room(room_id, "0")
+    except Failure:
+        return {"cursor": "0", "running": False}
+    return {"cursor": snap.get("cursor", "0"), "running": bool(snap.get("running"))}
 
 
-def _shadow_read_room(room_id: str, after_pos: int) -> dict:
+def _shadow_read_room(room_id: str, after_key: str) -> dict:
     from tools import paseo_ph
     aid = _shadow_resolve_agent_id(room_id)
     insp = paseo_ph._run("agent", "inspect", aid, "--json", timeout=8)
     info = paseo_ph._json(insp.stdout) if insp is not None and insp.returncode == 0 else None
-    status = str((info or {}).get("status") or "").lower()
+    if not isinstance(info, dict):
+        raise Failure("paseo agent inspect failed or returned invalid JSON on Mac")
+    if info.get("Archived") is True:
+        raise Failure(f"room {room_id} is archived on Mac Paseo")
+    status = str(info.get("Status") or "").lower()
     running = status in ("running", "working", "busy", "in_progress")
-    waiting_perm = bool((info or {}).get("waitingForPermission") or status == "waiting_permission")
-    mr = paseo_ph._run("agent", "messages", aid, "--json", timeout=8)
-    raw_msgs = paseo_ph._json(mr.stdout) if mr is not None and mr.returncode == 0 else None
-    if not isinstance(raw_msgs, list):
-        raw_msgs = []
+    pending = info.get("PendingPermissions")
+    waiting_perm = isinstance(pending, list) and len(pending) > 0
+
+    lr = paseo_ph._run("agent", "logs", aid, "--tail", str(SHADOW_LOG_TAIL), "--json", timeout=8)
+    data = paseo_ph._json(lr.stdout) if lr is not None and lr.returncode == 0 else None
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise Failure("paseo agent logs failed or returned invalid JSON on Mac")
+
+    raw_items = data["items"]
+    last_idx = len(raw_items) - 1
     entries: list[dict] = []
-    for idx, m in enumerate(raw_msgs, start=1):
+    for idx, m in enumerate(raw_items):
         if not isinstance(m, dict):
             continue
-        role = "user" if str(m.get("role") or "").lower() == "user" else "assistant"
-        body = _redact(str(m.get("text") or m.get("content") or ""))
-        item: dict = {"pos": idx, "role": role, "text": body, "ts": str(m.get("ts") or "")}
+        raw_type = str(m.get("type") or "").lower()
+        if raw_type in _SHADOW_USER_TYPES:
+            role = "user"
+        elif raw_type in _SHADOW_ASSISTANT_TYPES:
+            role = "assistant"
+        else:
+            continue
+        raw_text = m.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            continue
+        # Only emit an assistant item once it is finished (a later item exists, or room stopped running).
+        if role == "assistant" and running and idx == last_idx:
+            continue
+        ts = str(m.get("timestamp") or m.get("ts") or "")
+        key = _shadow_item_key(m, raw_type, ts, raw_text)
+        body = _redact(raw_text)
+        item: dict = {"id": key, "role": role, "text": body, "ts": ts}
         nm = SHADOW_NONCE_TAG_RE.search(body)
         if nm:
             item["nonce"] = nm.group(1)
         entries.append(item)
-    cursor = entries[-1]["pos"] if entries else 0
-    if after_pos == 0:
+
+    if after_key == "0":
         selected = entries[-SHADOW_TAIL_MESSAGES:]
     else:
-        selected = [e for e in entries if e["pos"] > after_pos]
+        pos = next((i for i, e in enumerate(entries) if e["id"] == after_key), None)
+        selected = entries[pos + 1:] if pos is not None else entries
+    cursor = selected[-1]["id"] if selected else (entries[-1]["id"] if entries else after_key)
     return {
         "room_id": room_id,
         "cursor": cursor,
@@ -1950,30 +1991,34 @@ def verb_shadow_send(room_id: str, payload_hex: str) -> dict:
     payload = _decode_shadow_payload(payload_hex)
     nonce = payload["nonce"]
     if nonce in _shadow_load_seen(room_id):
-        snap = _shadow_read_room(room_id, 0)
+        try:
+            snap = _shadow_read_room(room_id, "0")
+        except Failure:
+            snap = {"cursor": "0", "running": False}
         return {
             "room_id": room_id,
             "sent": False,
             "duplicate": True,
-            "cursor": snap.get("cursor", 0),
+            "cursor": snap.get("cursor", "0"),
             "running": bool(snap.get("running")),
         }
+    # Record nonce BEFORE sending so an ambiguous timeout can never double-send.
+    _shadow_record_seen(room_id, nonce)
     wrapped = _shadow_wrap_text(payload["text"], nonce)
     res = _shadow_send_to_room(room_id, wrapped)
-    _shadow_record_seen(room_id, nonce)
     return {
         "room_id": room_id,
         "sent": True,
         "duplicate": False,
-        "cursor": res.get("cursor", 0),
+        "cursor": res.get("cursor", "0"),
         "running": bool(res.get("running")),
     }
 
 
-def verb_shadow_read(room_id: str, after_pos: str) -> dict:
-    """Read redacted messages after `after_pos` from an allow-listed Mac room."""
+def verb_shadow_read(room_id: str, after_key: str) -> dict:
+    """Read redacted messages after `after_key` from an allow-listed Mac room."""
     _check_shadow_room("shadow_read", room_id)
-    return _shadow_read_room(room_id, int(after_pos))
+    return _shadow_read_room(room_id, after_key)
 
 
 HANDLERS = {

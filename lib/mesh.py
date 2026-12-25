@@ -131,6 +131,10 @@ class MeshUnreachable(Exception):
     timeout, or output that is not JSON. Says nothing about whether the verb ran."""
 
 
+class MeshConnectFailed(MeshUnreachable):
+    """Could not connect or launch ssh at all (never reached the remote verb)."""
+
+
 def enabled() -> bool:
     """ORG_MESH_DISPATCH is 1/true/on. Default off: see the module docstring."""
     return os.environ.get(ENV_FLAG, "").strip().lower() in ("1", "true", "on")
@@ -212,9 +216,9 @@ def dispatch(host: str, verb: str, *args: str, timeout: float | None = None) -> 
     except subprocess.TimeoutExpired:
         raise MeshUnreachable(f"{verb} on {host}: no reply in {limit}s") from None
     except OSError as e:
-        raise MeshUnreachable(f"{verb} on {host}: cannot run ssh: {e}") from None
+        raise MeshConnectFailed(f"{verb} on {host}: cannot run ssh: {e}") from None
     if r.returncode == _SSH_FAILED:
-        raise MeshUnreachable(f"{verb} on {host}: ssh failed: {(r.stderr or '').strip()[:200]}")
+        raise MeshConnectFailed(f"{verb} on {host}: ssh failed: {(r.stderr or '').strip()[:200]}")
     lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
     try:
         reply = json.loads(lines[-1]) if lines else None
