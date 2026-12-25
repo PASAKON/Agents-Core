@@ -8,7 +8,9 @@
 #   folder AGY does not start.
 # - AGY for the COO only when <paseo home>/org-agy-coo-on exists (default: it does not). coo.sh starts it as the
 #   user `sompong` behind coo-agy.py, which keeps the family's messages away from it.
-# - everything else is refused (Codex has no org hooks yet).
+# - Codex for a Project Head only when <paseo home>/org-codex-ph-on exists
+#   (default: it does not) and scripts/hook-codex-guard-bridge.py is present.
+# - everything else is refused.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cli="${1:?usage: org-other.sh <cli> [args...]}"
@@ -85,17 +87,33 @@ elif [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   (cd "$ROOT" && ORG_PASEO_HOME="$home" "$ORG_PY" -m tools.paseo_clevel check --role "$ROLE" --session "$CXO_SESSION_ID") >&2 ||
     refuse "cannot run: C-level check failed"
 else
-  [ -z "${ORG_PASEO_COO:-}" ] && [ "${cli##*/}" = agy ] && [ -n "${ORG_PASEO_PH:-}" ] && [ "$ROLE" = project_head ] &&
+  [ -z "${ORG_PASEO_COO:-}" ] && [ -n "${ORG_PASEO_PH:-}" ] && [ "$ROLE" = project_head ] &&
     [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_PH" ] || refuse "is not allowed for a Project Head or C-level session"
   [ -e "$home/org-on" ] || refuse "cannot run: Project Heads under Paseo are switched off"
-  [ -e "$home/org-agy-ph-on" ] || refuse "is switched off for Project Heads"
+  case "${cli##*/}" in
+    agy)
+      [ -e "$home/org-agy-ph-on" ] || refuse "is switched off for Project Heads"
+      ;;
+    codex)
+      [ -e "$home/org-codex-ph-on" ] || refuse "is switched off for Project Heads"
+      [ -f "$ROOT/scripts/hook-codex-guard-bridge.py" ] ||
+        refuse "cannot run: the Codex org guard bridge is missing"
+      ;;
+    *)
+      refuse "is not allowed for a Project Head or C-level session"
+      ;;
+  esac
 fi
-guards="$ROOT/scripts/paseo/agy-hooks"
-[ -f "$guards/.agents/hooks.json" ] || refuse "cannot run: the org guards are missing ($guards)"
+if [ "${cli##*/}" = agy ]; then
+  guards="$ROOT/scripts/paseo/agy-hooks"
+  [ -f "$guards/.agents/hooks.json" ] || refuse "cannot run: the org guards are missing ($guards)"
+fi
 prev=""
 for a in "$@"; do
   case "$a" in
-    *dangerously-skip-permissions*) refuse "was asked to skip permissions" ;;
+    *dangerously-skip-permissions*|*dangerously-bypass-approvals-and-sandbox*|--full-auto)
+      refuse "was asked to skip permissions"
+      ;;
     --mode=default) ;;
     --mode=*) refuse "starts an org session in mode default only" ;;
   esac
@@ -116,6 +134,10 @@ if [ -n "${ORG_PASEO_CLEVEL:-}" ] && [ "$ROLE" = cto ]; then
   export CTO_SESSION=1 CTO_SESSION_ID="$CXO_SESSION_ID"
 fi
 export ORG_PASEO=1
+if [ "${cli##*/}" = codex ]; then
+  export ORG_CODEX_GUARD_BRIDGE="$ROOT/scripts/hook-codex-guard-bridge.py"
+  exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$cli" "$@"
+fi
 # agy acp has no mode flag: the filter keeps the session in mode default.
 exec bash "$ROOT/scripts/hub/with-org-db-env.sh" python3 "$ROOT/scripts/paseo/acp-default-mode.py" \
   "$cli" "$@" --add-dir "$guards"
