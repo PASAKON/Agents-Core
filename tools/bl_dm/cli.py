@@ -1343,6 +1343,69 @@ def resolve_coo_recipient(
     return "coo", None
 
 
+def export_dm_case_file(
+    *,
+    user_handle: str,
+    display_name: str,
+    round_id: str,
+    reason: str,
+    messages: Sequence[DmMessage],
+    screenshot_path: str = "",
+    case_root: Path | None = None,
+) -> str:
+    """Export a BL TikTok DM escalation into a group-readable case folder for the COO.
+
+    Uses an in-memory SQLite shim matching the tables `lib.care.case_file.write` queries so
+    `case_file.py` stays untouched for LINE. Never raises: returns "" on any export failure.
+    """
+    import sqlite3
+
+    from lib.care import case_file
+
+    clean_handle = user_handle.lstrip("@").strip()
+    cid = f"tiktok:{clean_handle}"
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute(
+            "CREATE TABLE care_queue (customer_id TEXT, text TEXT, media TEXT, received_at TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE care_outbox (recipient_id TEXT, payload_json TEXT, state TEXT, sent_at TEXT, created_at TEXT)"
+        )
+        for m in messages:
+            ts = str(getattr(m, "timestamp", "") or "")
+            txt = str(m.text or "")
+            if m.direction == "out":
+                payload = json.dumps([{"type": "text", "text": txt}], ensure_ascii=False)
+                conn.execute(
+                    "INSERT INTO care_outbox(recipient_id, payload_json, state, sent_at, created_at) VALUES (?,?,?,?,?)",
+                    (cid, payload, "sent", ts, ts),
+                )
+            else:
+                kinds = [{"type": str(m.kind)}] if getattr(m, "kind", "text") not in ("", "text") else []
+                conn.execute(
+                    "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?,?,?,?)",
+                    (cid, txt, json.dumps(kinds, ensure_ascii=False), ts),
+                )
+        conn.commit()
+        path = case_file.write(
+            conn,
+            customer_id=cid,
+            display_name=display_name,
+            account_slug="bl-dm",
+            round_id=round_id,
+            reason=reason,
+            media=[screenshot_path] if screenshot_path else (),
+            root=case_root,
+        )
+        return str(path)
+    except Exception as exc:  # noqa: BLE001 -- export failure must never stop the escalation
+        print(f"bl_dm: case file not written: {type(exc).__name__}", file=sys.stderr)
+        return ""
+    finally:
+        conn.close()
+
+
 def format_coo_escalation_alert(
     *,
     user_handle: str,
@@ -1355,6 +1418,7 @@ def format_coo_escalation_alert(
     facts: Mapping[str, Any],
     messages: Sequence[DmMessage],
     screenshot_path: str | None,
+    case_file_path: str | None = None,
 ) -> str:
     """Build a structured, human-readable escalation payload for COO."""
     host_tag = (os.environ.get("ORG_HOST") or "").strip()
@@ -1371,6 +1435,7 @@ def format_coo_escalation_alert(
 
     name_part = f" ({display_name})" if display_name and display_name != user_handle else ""
     facts_json = json.dumps(dict(facts or {}), ensure_ascii=False, sort_keys=True)
+    case_line = f"- Case File: {case_file_path}\n" if case_file_path else ""
     return (
         "[BL-DM AUTO-ESCALATION -> COO] Untaught customer question (reply held — zero guessing)\n"
         f"- Customer: @{user_handle.lstrip('@')}{name_part}\n"
@@ -1379,6 +1444,7 @@ def format_coo_escalation_alert(
         f"- Facts: {facts_json}\n"
         f"- Latest Message: {latest_message}\n"
         f"- Chat Screenshot: {shot_display}\n"
+        f"{case_line}"
         "- Recent Thread Transcript:\n"
         f"{transcript}"
     )
@@ -2016,6 +2082,14 @@ def _handle_opened_defense_thread(
                             except Exception as exc:
                                 shot_err = f"screenshot_err:{type(exc).__name__}:{exc}"
 
+                        case_file_path = export_dm_case_file(
+                            user_handle=handle,
+                            display_name=state.display_name,
+                            round_id=ts_slug,
+                            reason=reason,
+                            messages=state.messages,
+                            screenshot_path=screenshot_path,
+                        )
                         alert_text = format_coo_escalation_alert(
                             user_handle=handle,
                             display_name=state.display_name,
@@ -2027,6 +2101,7 @@ def _handle_opened_defense_thread(
                             facts=lunar_decision.facts,
                             messages=state.messages,
                             screenshot_path=screenshot_path or None,
+                            case_file_path=case_file_path or None,
                         )
                         if coo_notifier is not None:
                             delivery = coo_notifier(alert_text)

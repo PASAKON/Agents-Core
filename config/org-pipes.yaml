@@ -88,6 +88,15 @@ pipes:
     probe: ["python3", "tools/ph_fresh.py", "--help"]
     known_faults: ""
 
+  - id: cto-bldm-case-file
+    name: BL TikTok DM escalation case export for COO
+    owner_lane: cto
+    operator: coo
+    tool: tools/bl_dm/cli.py
+    status: working
+    probe: ["python3", "-m", "tools.bl_dm", "--help"]
+    known_faults: ""
+
   # --- CFO pipes ---
   - id: cfo-credit-ledger
     name: Credit spend ledger
