@@ -736,3 +736,339 @@ def test_real_serve_subprocess_ack_and_eof_pipes(tmp_path: Path) -> None:
     assert "CLICKED" not in out_eof
 
 
+# --- find_tile / upload / edit_url tests (fake page, no browser) -------------
+
+EDIT_UUID = "12345678-1234-1234-1234-123456789abc"
+GOOD_EDIT_URL = f"https://flow.google.com/project/{SYNTH_PROJECT}/edit/{EDIT_UUID}"
+
+
+class _FakeLocator:
+    def __init__(self, page: "_FakePage", kind: str, arg: str = "") -> None:
+        self._page = page
+        self._kind = kind
+        self._arg = arg
+
+    @property
+    def first(self) -> "_FakeLocator":
+        return self
+
+    def filter(self, has_text=None) -> "_FakeLocator":
+        return self
+
+    def count(self) -> int:
+        if self._kind == "label":
+            return 1 if self._arg in self._page.visible_labels() else 0
+        if self._kind == "menuitem":
+            return 1
+        return 0
+
+    def bounding_box(self) -> dict[str, float] | None:
+        if self._kind == "label" and self._arg in self._page.visible_labels():
+            return {"x": 100.0, "y": 100.0, "width": 80.0, "height": 60.0}
+        return None
+
+    def click(self) -> None:
+        self._page.clicks.append((self._kind, self._arg))
+        if self._kind == "menuitem":
+            self._page._on_upload_click()
+
+    def fill(self, value: str) -> None:
+        if self._kind == "search":
+            self._page.search_fills.append(value)
+            self._page.search_value = value
+
+
+class _FakeFileChooser:
+    def __init__(self, page: "_FakePage") -> None:
+        self._page = page
+
+    def set_files(self, path: str) -> None:
+        self._page.uploads.append(Path(path).name)
+        if self._page.upload_adds_label:
+            self._page.uploaded_labels.add(Path(path).name)
+
+
+class _FakeFileChooserCtx:
+    def __init__(self, page: "_FakePage") -> None:
+        self.value = _FakeFileChooser(page)
+
+    def __enter__(self) -> "_FakeFileChooserCtx":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+
+class _FakeKeyboard:
+    def press(self, key: str) -> None:
+        pass
+
+
+class _FakeMouse:
+    def __init__(self, page: "_FakePage") -> None:
+        self._page = page
+
+    def click(self, x: float, y: float) -> None:
+        self._page.mouse_clicks.append((x, y))
+        if self._page.click_enters_editor:
+            self._page.url = GOOD_EDIT_URL
+
+
+class _FakePage:
+    def __init__(
+        self,
+        *,
+        on_screen_labels: set[str] | None = None,
+        off_screen_labels: set[str] | None = None,
+        all_mp4_labels: list[str] | None = None,
+        text_only: set[str] | None = None,
+        upload_adds_label: bool = True,
+        click_enters_editor: bool = True,
+        redirect_url: str | None = None,
+    ) -> None:
+        self.on_screen_labels = set(on_screen_labels or ())
+        self.off_screen_labels = set(off_screen_labels or ())
+        self.uploaded_labels: set[str] = set()
+        self.all_mp4_labels = list(all_mp4_labels or ())
+        self.text_only = set(text_only or ())
+        self.upload_adds_label = upload_adds_label
+        self.click_enters_editor = click_enters_editor
+        self.redirect_url = redirect_url
+        self.url = f"https://flow.google.com/project/{SYNTH_PROJECT}"
+        self.gotos: list[str] = []
+        self.search_fills: list[str] = []
+        self.search_value = ""
+        self.clicks: list[tuple[str, str]] = []
+        self.mouse_clicks: list[tuple[float, float]] = []
+        self.uploads: list[str] = []
+        self.keyboard = _FakeKeyboard()
+        self.mouse = _FakeMouse(self)
+
+    def visible_labels(self) -> set[str]:
+        vis = set(self.on_screen_labels) | set(self.uploaded_labels)
+        if self.search_value:
+            for lbl in self.off_screen_labels:
+                if self.search_value == lbl:
+                    vis.add(lbl)
+        return vis
+
+    def goto(self, url: str, **kwargs) -> None:
+        self.gotos.append(url)
+        self.url = self.redirect_url if self.redirect_url is not None else url
+
+    def wait_for_timeout(self, ms: int) -> None:
+        pass
+
+    def evaluate(self, js: str, *args):
+        if ".endsWith('.mp4')" in js:
+            return list(self.all_mp4_labels)
+        return None
+
+    def inner_text(self, sel: str) -> str:
+        return "00:05 ready"
+
+    def get_by_label(self, label: str, exact: bool = False) -> _FakeLocator:
+        return _FakeLocator(self, "label", label)
+
+    def get_by_text(self, text: str, exact: bool = False) -> _FakeLocator:
+        raise AssertionError("loose get_by_text must not be used to detect uploaded clips")
+
+    def locator(self, sel: str) -> _FakeLocator:
+        if 'aria-label="ค้นหา"' in sel:
+            return _FakeLocator(self, "search", sel)
+        if 'menuitem' in sel:
+            return _FakeLocator(self, "menuitem", sel)
+        return _FakeLocator(self, "other", sel)
+
+    def expect_file_chooser(self, timeout: int = 10000) -> _FakeFileChooserCtx:
+        return _FakeFileChooserCtx(self)
+
+    def _on_upload_click(self) -> None:
+        pass
+
+
+def _make_input_file(tmp_path: Path, name: str = "real_part2.mp4", data: bytes = b"video-bytes") -> tuple[Path, str]:
+    inp_dir = tmp_path / "inputs"
+    inp_dir.mkdir(parents=True, exist_ok=True)
+    fp = inp_dir / name
+    fp.write_bytes(data)
+    return inp_dir, hashlib.sha256(data).hexdigest()
+
+
+def _pw_backend(pg: _FakePage) -> flow_edit.PlaywrightFlowEditBackend:
+    b = flow_edit.PlaywrightFlowEditBackend()
+    b._ensure_page = lambda url: pg  # type: ignore[method-assign]
+    b._page = pg
+    return b
+
+
+def test_tile_off_screen_found_by_search_and_search_cleared(tmp_path: Path) -> None:
+    inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
+    pg = _FakePage(off_screen_labels={"real_part2.mp4"})
+    b = _pw_backend(pg)
+    clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT)
+
+    url = b.prepare_editor(clip, inp_dir)
+    assert "/edit/" in url
+    assert pg.uploads == []
+    assert pg.search_fills == ["real_part2.mp4", ""]
+    assert pg.search_value == ""
+
+
+def test_not_in_project_uploaded_once(tmp_path: Path) -> None:
+    inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
+    pg = _FakePage(upload_adds_label=True)
+    b = _pw_backend(pg)
+    clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT)
+
+    url = b.prepare_editor(clip, inp_dir)
+    assert "/edit/" in url
+    assert pg.uploads == ["real_part2.mp4"]
+    assert pg.search_value == ""
+
+
+def test_text_match_without_label_triggers_upload(tmp_path: Path) -> None:
+    inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
+    pg = _FakePage(text_only={"real_part2"}, upload_adds_label=True)
+    b = _pw_backend(pg)
+    clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT)
+
+    url = b.prepare_editor(clip, inp_dir)
+    assert "/edit/" in url
+    assert pg.uploads == ["real_part2.mp4"]
+
+
+def test_tile_not_found_raises_with_mp4_labels_and_clears_search_no_paid_click(tmp_path: Path) -> None:
+    inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
+    labels = [f"other_{i}.mp4" for i in range(25)]
+    pg = _FakePage(all_mp4_labels=labels, upload_adds_label=False)
+    b = _pw_backend(pg)
+    clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT)
+
+    # Simulate tile still missing after upload
+    orig_find = b.find_tile
+    pg_upload_done = [False]
+
+    def _find_missing(page, label, timeout_s=20):
+        # Exercise real find_tile so search is filled & cleared on failure.
+        return orig_find(page, label, timeout_s=1)
+
+    b.find_tile = _find_missing  # type: ignore[method-assign]
+    pg._on_upload_click = lambda: pg_upload_done.__setitem__(0, True)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        b.prepare_editor(clip, inp_dir)
+    # Either upload timeout (no loose match) or clip tile not found; either way search cleared and no click.
+    assert "real_part2.mp4" in str(exc_info.value)
+    assert pg.search_value == ""
+    assert pg.mouse_clicks == []
+
+    # Direct find_tile failure path + mp4 label cap of 20
+    pg2 = _FakePage(all_mp4_labels=labels)
+    b2 = _pw_backend(pg2)
+    assert b2.find_tile(pg2, "real_part2.mp4", timeout_s=1) is None
+    assert pg2.search_fills == ["real_part2.mp4", ""]
+    assert len(b2._mp4_tile_labels(pg2, limit=20)) == 20
+
+
+def test_click_without_edit_url_raises(tmp_path: Path) -> None:
+    inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
+    pg = _FakePage(on_screen_labels={"real_part2.mp4"}, click_enters_editor=False)
+    b = _pw_backend(pg)
+    clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT)
+
+    with pytest.raises(RuntimeError, match="did not enter editor"):
+        b.prepare_editor(clip, inp_dir)
+
+
+def test_edit_url_validation() -> None:
+    good = flow_edit.parse_job_dict({
+        "clips": [{
+            "input": "in_1.mp4",
+            "input_sha256": SYNTH_SHA,
+            "output": "out_1.mp4",
+            "prompt": "test",
+            "project_id": SYNTH_PROJECT,
+            "edit_url": GOOD_EDIT_URL,
+        }]
+    })
+    assert good.clips[0].edit_url == GOOD_EDIT_URL
+    assert good.clips[0].edit_id == EDIT_UUID
+
+    bad_urls = [
+        f"https://flow.google.com/project/other-proj/edit/{EDIT_UUID}",
+        GOOD_EDIT_URL + "?foo=1",
+        GOOD_EDIT_URL + "#bar",
+        f"https://evil.example.com/project/{SYNTH_PROJECT}/edit/{EDIT_UUID}",
+        f"https://flow.google.com/project/{SYNTH_PROJECT}/edit/not-a-uuid",
+    ]
+    for bad in bad_urls:
+        with pytest.raises(ValueError):
+            flow_edit.parse_job_dict({
+                "clips": [{
+                    "input": "in_1.mp4",
+                    "input_sha256": SYNTH_SHA,
+                    "output": "out_1.mp4",
+                    "prompt": "test",
+                    "project_id": SYNTH_PROJECT,
+                    "edit_url": bad,
+                }]
+            })
+
+
+def test_edit_url_skips_search_and_upload_and_checks_sha_and_url(tmp_path: Path) -> None:
+    inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
+    pg = _FakePage()
+    b = _pw_backend(pg)
+    clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT, edit_url=GOOD_EDIT_URL)
+
+    url = b.prepare_editor(clip, inp_dir)
+    assert url == GOOD_EDIT_URL
+    assert pg.gotos == [GOOD_EDIT_URL]
+    assert pg.search_fills == []
+    assert pg.uploads == []
+
+    # Wrong sha256 still refused even with edit_url
+    bad_clip = flow_edit.EditClip("real_part2.mp4", "0" * 64, "out_1.mp4", "prompt", SYNTH_PROJECT, edit_url=GOOD_EDIT_URL)
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        b.prepare_editor(bad_clip, inp_dir)
+
+    # Redirect away from edit_id stops with error
+    pg_redir = _FakePage(redirect_url=f"https://flow.google.com/project/{SYNTH_PROJECT}")
+    b_redir = _pw_backend(pg_redir)
+    with pytest.raises(RuntimeError, match="did not stay"):
+        b_redir.prepare_editor(clip, inp_dir)
+
+
+def test_card_main_refuses_bad_edit_url_before_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(flow_edit_card, "WORK_ROOT", tmp_path)
+    job_file = tmp_path / "bad_edit_url.json"
+    job_bytes = json.dumps({
+        "clips": [{
+            "input": "in_1.mp4",
+            "input_sha256": SYNTH_SHA,
+            "output": "out_1.mp4",
+            "prompt": "test prompt",
+            "project_id": SYNTH_PROJECT,
+            "edit_url": f"https://flow.google.com/project/other-proj/edit/{EDIT_UUID}",
+        }]
+    }).encode("utf-8")
+    job_file.write_bytes(job_bytes)
+    live_ledger = tmp_path / "credit-ledger.jsonl"
+    live_ledger.write_text("", encoding="utf-8")
+
+    rc = flow_edit_card.main([
+        "--max-credits", "20",
+        "--job", str(job_file),
+        "--job-sha256", hashlib.sha256(job_bytes).hexdigest(),
+        "--ledger", str(tmp_path / "ledger.jsonl"),
+        "--dest", str(tmp_path / "dest"),
+        "--channel", "ch1",
+        "--purpose", "test",
+        "--task", "t1",
+        "--who", "cto-test",
+    ], live_path=live_ledger)
+    assert rc == 4
+
+
+
