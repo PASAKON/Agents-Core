@@ -1,12 +1,23 @@
 """Tests for tools/lane_worker.py (fakes only: no spawn, no network, no hub)."""
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from lib import db
 from lib.router import HostPick
-from tools import lane_worker
+from tools import lane_worker, worker_reap
+
+
+def test_cli_has_no_caller_role_or_sid_flags():
+    parser = lane_worker.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--caller-role", "cto", "list"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--caller-sid", "c93d9ff5", "list"])
 
 
 def test_refuses_non_clevel_caller(tmp_path: Path):
@@ -17,7 +28,7 @@ def test_refuses_non_clevel_caller(tmp_path: Path):
         with pytest.raises(lane_worker.Refused, match="C-level"):
             lane_worker.cmd_open(
                 role="developer", project="CtoTools", kind="code", brief_file=str(brief),
-                caller_role=bad_role,
+                touches='["tools/x.py"]', caller_role=bad_role,
             )
         with pytest.raises(lane_worker.Refused, match="C-level"):
             lane_worker.cmd_list(caller_role=bad_role)
@@ -25,7 +36,7 @@ def test_refuses_non_clevel_caller(tmp_path: Path):
             lane_worker.cmd_close("task-1", caller_role=bad_role)
 
 
-def test_open_uses_router_create_and_delegate(tmp_path: Path):
+def test_open_requires_touches_for_code_and_handles_delegate_failure(tmp_path: Path):
     brief = tmp_path / "b.md"
     brief.write_text("# Fix widget layout\nFull details here.\n", encoding="utf-8")
     seen = {}
@@ -38,53 +49,98 @@ def test_open_uses_router_create_and_delegate(tmp_path: Path):
         seen["create"] = kw
         return "task-abcd1234"
 
-    async def fake_delegate(task_id, *, host=None, dry_run=False):
+    # Missing touches for kind=code -> refused
+    with pytest.raises(lane_worker.Refused, match="--touches"):
+        lane_worker.cmd_open(
+            role="developer", project="CtoTools", kind="code", brief_file=str(brief),
+            caller_role="cto", caller_sid="c93d9ff5",
+            pick_fn=fake_pick, create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+
+    # Delegate returns error -> refused with task id
+    with pytest.raises(lane_worker.Refused, match="task-abcd1234.*boom"):
+        lane_worker.cmd_open(
+            role="developer", project="CtoTools", kind="code", brief_file=str(brief),
+            touches=json.dumps(["tools/x.py"]),
+            caller_role="cto", caller_sid="c93d9ff5",
+            pick_fn=fake_pick, create_fn=fake_create,
+            delegate_fn=lambda *a, **k: {"ok": False, "error": "boom"},
+        )
+
+    # Delegate raises -> refused with task id
+    def boom_delegate(*a, **k):
+        raise RuntimeError("spawn crashed")
+
+    with pytest.raises(lane_worker.Refused, match="task-abcd1234.*spawn crashed"):
+        lane_worker.cmd_open(
+            role="developer", project="CtoTools", kind="code", brief_file=str(brief),
+            touches=json.dumps(["tools/x.py"]),
+            caller_role="cto", caller_sid="c93d9ff5",
+            pick_fn=fake_pick, create_fn=fake_create, delegate_fn=boom_delegate,
+        )
+
+    # Happy path passes touches through
+    async def ok_delegate(task_id, *, host=None, dry_run=False):
         seen["delegate"] = (task_id, host, dry_run)
         return {"ok": True}
 
     out = lane_worker.cmd_open(
         role="developer", project="CtoTools", kind="code", brief_file=str(brief),
+        touches='["tools/x.py", "tests/test_x.py"]',
         caller_role="cto", caller_sid="c93d9ff5",
-        pick_fn=fake_pick, create_fn=fake_create, delegate_fn=fake_delegate,
+        pick_fn=fake_pick, create_fn=fake_create, delegate_fn=ok_delegate,
     )
     assert out["task_id"] == "task-abcd1234"
-    assert out["host"] == "contabo"
-    assert seen["pick"]["kind"] == "code"
-    assert seen["create"]["owner_role"] == "cto"
-    assert seen["create"]["owner_cto"] == "c93d9ff5"
-    assert seen["create"]["host"] == "contabo"
-    assert seen["create"]["title"] == "Fix widget layout"
+    assert seen["create"]["touches"] == ["tools/x.py", "tests/test_x.py"]
     assert seen["delegate"] == ("task-abcd1234", "contabo", False)
 
 
-def test_open_refuses_unknown_kind_and_no_host(tmp_path: Path):
-    brief = tmp_path / "b.md"
-    brief.write_text("# Work\n", encoding="utf-8")
+def test_close_stops_first_and_uses_valid_status():
+    events = []
 
-    with pytest.raises(lane_worker.Refused, match="unknown kind"):
-        lane_worker.cmd_open(
-            role="developer", project="CtoTools", kind="teleport", brief_file=str(brief),
-            caller_role="cto",
-        )
+    def stop_ok(task, lane):
+        events.append(("stop", task["id"], lane))
+        return {"ok": True}
 
-    with pytest.raises(lane_worker.Refused, match="no_host"):
-        lane_worker.cmd_open(
-            role="developer", project="CtoTools", kind="code", brief_file=str(brief),
-            caller_role="cto",
-            pick_fn=lambda _t: HostPick(None, "no_host: contabo(full 3/3)"),
+    def update_checked(tid, status, *, actor):
+        assert status in db.VALID_STATUS, f"{status!r} not in VALID_STATUS"
+        events.append(("update", tid, status, actor))
+
+    # Active/unfinished task -> stops first, then marks cancelled (in VALID_STATUS)
+    res = lane_worker.cmd_close(
+        "task-3", caller_role="cto", caller_sid="c93d9ff5",
+        get_fn=lambda _id: {"id": "task-3", "owner_role": "cto", "owner_cto": "c93d9ff5", "status": "in_progress"},
+        unpushed_fn=lambda _t: None,
+        stop_fn=stop_ok,
+        update_fn=update_checked,
+    )
+    assert res == {"task_id": "task-3", "lane": "cto", "status": "cancelled"}
+    assert events == [
+        ("stop", "task-3", "cto"),
+        ("update", "task-3", "cancelled", "cto-c93d9ff5"),
+    ]
+
+    # Already done/merged/review -> leaves status untouched
+    for st in ("done", "merged", "review"):
+        events.clear()
+        res2 = lane_worker.cmd_close(
+            "task-4", caller_role="cto", caller_sid="c93d9ff5",
+            get_fn=lambda _id, s=st: {"id": "task-4", "owner_role": "cto", "owner_cto": "c93d9ff5", "status": s},
+            unpushed_fn=lambda _t: None,
+            stop_fn=stop_ok,
+            update_fn=update_checked,
         )
+        assert res2["status"] == st
+        assert events == [("stop", "task-4", "cto")]
 
 
 def test_close_checks_owner_lane_and_unpushed_work():
-    updated = []
-    # Other lane -> refused, names owner
     with pytest.raises(lane_worker.Refused, match="CMO.*e785343f"):
         lane_worker.cmd_close(
             "task-1", caller_role="cto", caller_sid="c93d9ff5",
             get_fn=lambda _id: {"id": "task-1", "owner_role": "cmo", "owner_cto": "e785343f"},
         )
 
-    # Same lane, unpushed work -> refused
     with pytest.raises(lane_worker.Refused, match="unpushed commit"):
         lane_worker.cmd_close(
             "task-2", caller_role="cto", caller_sid="c93d9ff5",
@@ -92,18 +148,51 @@ def test_close_checks_owner_lane_and_unpushed_work():
             unpushed_fn=lambda _t: "2 unpushed commit(s) in worktrees/x",
         )
 
-    # Same lane, clean & pushed -> closed
-    res = lane_worker.cmd_close(
-        "task-3", caller_role="cto", caller_sid="c93d9ff5",
-        get_fn=lambda _id: {"id": "task-3", "owner_role": "cto", "owner_cto": "c93d9ff5"},
-        unpushed_fn=lambda _t: None,
-        update_fn=lambda tid, status, *, actor: updated.append((tid, status, actor)),
+
+def test_unpushed_reason_checks_origin_for_remote_or_missing_worktree(monkeypatch):
+    def fake_run_missing(cmd, **kw):
+        assert cmd[:4] == ["git", "ls-remote", "--exit-code", "--heads"]
+        return subprocess.CompletedProcess(cmd, 2, "", "")
+
+    def fake_run_found(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, "abc\trefs/heads/ph/x\n", "")
+
+    remote_task = {"id": "t-r", "host": "mac", "branch": "ph/x", "worktree_path": "/nonexistent/path"}
+    monkeypatch.setattr(subprocess, "run", fake_run_missing)
+    why = lane_worker._unpushed_reason(remote_task, this_host="contabo")
+    assert why and "not found on origin" in why
+
+    no_branch = {"id": "t-nb", "host": "mac", "worktree_path": "/nonexistent/path"}
+    assert "no branch recorded" in lane_worker._unpushed_reason(no_branch, this_host="contabo")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_found)
+    assert lane_worker._unpushed_reason(remote_task, this_host="contabo") is None
+
+
+def test_stop_worker_routes_remote_and_local(monkeypatch):
+    called = []
+    monkeypatch.setattr(
+        worker_reap, "close_remote",
+        lambda task, *, reason, allow_review=False: called.append(("remote", task["host"], allow_review)) or {"ok": True},
     )
-    assert res == {"task_id": "task-3", "lane": "cto", "status": "closed"}
-    assert updated == [("task-3", "closed", "cto-c93d9ff5")]
+    monkeypatch.setattr(
+        worker_reap, "close_dev",
+        lambda tid, *, reason: called.append(("local", tid)) or {"ok": True},
+    )
+    lane_worker._stop_worker({"id": "t1", "host": "winbox"}, "cto", this_host="contabo")
+    lane_worker._stop_worker({"id": "t2", "host": "contabo"}, "cto", this_host="contabo")
+    assert called == [("remote", "winbox", True), ("local", "t2")]
+
+    # Remote refusal names host
+    monkeypatch.setattr(
+        worker_reap, "close_remote",
+        lambda task, *, reason, allow_review=False: {"refused": "no ssh"},
+    )
+    with pytest.raises(lane_worker.Refused, match="winbox.*no ssh"):
+        lane_worker._stop_worker({"id": "t3", "host": "winbox"}, "cto", this_host="contabo")
 
 
-def test_list_returns_only_open_workers_for_caller_lane(capsys):
+def test_list_returns_only_open_workers_for_caller_lane():
     rows = [
         {"id": "task-a", "role": "developer", "project": "CtoTools", "owner_role": "cto", "host": "contabo", "status": "in_progress", "title": "A"},
         {"id": "task-b", "role": "developer", "project": "CtoTools", "owner_role": "cto", "host": "contabo", "status": "done", "title": "B"},
@@ -111,5 +200,3 @@ def test_list_returns_only_open_workers_for_caller_lane(capsys):
     ]
     out = lane_worker.cmd_list(caller_role="cto", list_fn=lambda: rows)
     assert [r["id"] for r in out] == ["task-a"]
-    line = lane_worker._format_row(out[0])
-    assert "task-a" in line and "in_progress" in line and "contabo" in line

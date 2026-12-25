@@ -2,10 +2,14 @@
 
 Design: docs/design/worker-placement.md (CEO 2026-12-25, Q-20261225-0752-199c,
 order O-20261225-1451-3d6d). Reuses `lib.router.pick_host` (merged PR #1138),
-`lib.db.create_task`, `lib.db.update_status`, and `tools.delegate.delegate_task`.
+`lib.db.create_task`, `lib.db.update_status`, `tools.delegate.delegate_task`,
+`tools.worker_reap.close_dev` / `close_remote`, and `scripts/session-kill.sh`.
+
+Caller identity comes strictly from environment variables (`CXO_ROLE`,
+`CXO_SESSION_ID` / `CTO_SESSION_ID`) — never from CLI flags.
 
 Usage:
-    bash scripts/hub/org-python.sh -m tools.lane_worker open --role developer --project CtoTools --kind code --brief-file brief.md
+    bash scripts/hub/org-python.sh -m tools.lane_worker open --role developer --project CtoTools --kind code --brief-file brief.md --touches '["tools/x.py"]'
     bash scripts/hub/org-python.sh -m tools.lane_worker list
     bash scripts/hub/org-python.sh -m tools.lane_worker close <task-id>
 """
@@ -13,14 +17,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-from lib import db, roles, router
+from lib import config, db, roles, router
 
+ROOT = Path(__file__).resolve().parent.parent
 CLOSED_STATUSES = frozenset({"done", "merged", "closed", "cancelled", "failed"})
+KEEP_STATUSES = frozenset({"done", "merged", "review"})
 
 
 class Refused(RuntimeError):
@@ -28,14 +35,16 @@ class Refused(RuntimeError):
 
 
 def _caller_identity(caller_role: str | None = None, caller_sid: str | None = None) -> tuple[str, str | None]:
-    role = (caller_role or os.environ.get("CXO_ROLE") or "").strip().lower()
+    role = (caller_role if caller_role is not None else os.environ.get("CXO_ROLE", "")).strip().lower()
     allowed = roles.c_level_roles()
     if role not in allowed:
         raise Refused(
             f"lane_worker requires a C-level caller role ({', '.join(allowed)}; got {role or 'none'!r})"
         )
-    sid = (caller_sid or os.environ.get("CXO_SESSION_ID") or os.environ.get("CTO_SESSION_ID") or "").strip() or None
-    return role, sid
+    sid_raw = caller_sid if caller_sid is not None else (
+        os.environ.get("CXO_SESSION_ID") or os.environ.get("CTO_SESSION_ID") or ""
+    )
+    return role, sid_raw.strip() or None
 
 
 def _derive_title(brief: str, explicit: str | None) -> str:
@@ -53,14 +62,53 @@ def _valid_kinds() -> list[str]:
     return sorted(str(k).strip().lower() for k in place if str(k).strip())
 
 
-def _unpushed_reason(task: dict) -> str | None:
-    """Return a reason string if the task's worktree has uncommitted or unpushed work."""
+def _parse_touches(raw: str | None, kind: str) -> list[str]:
+    if raw is None or not raw.strip():
+        if kind == "code":
+            raise Refused("--touches (JSON list of paths) is required for kind 'code'")
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError as e:
+        raise Refused(f"--touches must be valid JSON list: {e}") from e
+    if not isinstance(parsed, list) or not all(isinstance(x, str) and x.strip() for x in parsed):
+        raise Refused("--touches must be a JSON list of non-empty path strings")
+    items = [x.strip() for x in parsed]
+    if kind == "code" and not items:
+        raise Refused("--touches must be non-empty for kind 'code'")
+    return items
+
+
+def _check_origin_branch(task: dict, host_note: str) -> str | None:
+    branch = (task.get("branch") or "").strip()
+    if not branch:
+        return f"{host_note} and no branch recorded to verify on origin"
+    try:
+        res = subprocess.run(
+            ["git", "ls-remote", "--exit-code", "--heads", "origin", branch],
+            capture_output=True, text=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"cannot verify branch {branch!r} on origin: {e}"
+    if res.returncode != 0:
+        return f"branch {branch!r} not found on origin (work not pushed)"
+    return None
+
+
+def _unpushed_reason(task: dict, *, this_host: str | None = None) -> str | None:
+    """Return a reason string if the task's work is uncommitted, unpushed, or unverifiable."""
+    local_host = (this_host or config.self_host()).strip().lower()
+    task_host = (task.get("host") or "").strip().lower()
+    if task_host and task_host != local_host:
+        return _check_origin_branch(task, f"worktree is on remote host {task_host}")
+
     wt = (task.get("worktree_path") or "").strip()
     if not wt:
-        return None
+        return _check_origin_branch(task, "no local worktree path")
     wt_path = Path(wt)
     if not wt_path.exists():
-        return None
+        return _check_origin_branch(task, f"worktree {wt} is not present on {local_host}")
+
     try:
         st = subprocess.run(
             ["git", "-C", str(wt_path), "status", "--porcelain"],
@@ -90,12 +138,57 @@ def _unpushed_reason(task: dict) -> str | None:
     return None
 
 
+def _stop_worker(task: dict, lane: str, *, this_host: str | None = None) -> dict:
+    """Stop a worker using existing org helpers: close_remote, session-kill.sh, or close_dev."""
+    from tools import worker_reap
+
+    task_id = task["id"]
+    local_host = (this_host or config.self_host()).strip().lower()
+    task_host = (task.get("host") or "").strip().lower()
+    reason = f"lane_worker close by {lane}"
+
+    if task_host and task_host != local_host:
+        res = worker_reap.close_remote(task, reason=reason, allow_review=True)
+        if res.get("refused"):
+            raise Refused(f"cannot stop remote worker {task_id} on {task_host}: {res['refused']}")
+        return res
+
+    tmux_name = (task.get("tmux_session") or "").strip()
+    if tmux_name and not tmux_name.startswith("wd-"):
+        kill_sh = ROOT / "scripts" / "session-kill.sh"
+        proc = subprocess.run(
+            ["bash", str(kill_sh), "--status", "saved", "--note", reason, tmux_name],
+            capture_output=True, text=True, timeout=30,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise Refused(f"session-kill.sh failed for {tmux_name}: {err or proc.returncode}")
+        return {"tmux_killed": True, "tmux_session": tmux_name}
+
+    res = worker_reap.close_dev(task_id, reason=reason)
+    if res.get("refused"):
+        raise Refused(f"cannot stop worker {task_id}: {res['refused']}")
+    return res
+
+
+def _delegate_failed(res) -> str | None:
+    if isinstance(res, dict):
+        if res.get("error"):
+            return str(res["error"])
+        if res.get("ok") is False:
+            return str(res.get("message") or res.get("reason") or "delegate returned ok=False")
+    elif res is False:
+        return "delegate returned False"
+    return None
+
+
 def cmd_open(
     *,
     role: str,
     project: str,
     kind: str,
     brief_file: str,
+    touches: str | None = None,
     title: str | None = None,
     dry_run: bool = False,
     caller_role: str | None = None,
@@ -111,6 +204,7 @@ def cmd_open(
         raise Refused(
             f"unknown kind {kind!r} (expected one of {', '.join(allowed_kinds)})"
         )
+    touches_list = _parse_touches(touches, norm_kind)
     bpath = Path(brief_file)
     if not bpath.is_file():
         raise Refused(f"brief file not found: {brief_file}")
@@ -130,6 +224,7 @@ def cmd_open(
         role=role,
         title=task_title,
         description=brief,
+        touches=touches_list,
         owner_cto=sid,
         owner_role=lane,
         host=pick.host,
@@ -138,9 +233,16 @@ def cmd_open(
     if delegate_fn is None:
         from tools import delegate as delegate_mod
         delegate_fn = delegate_mod.delegate_task
-    res = delegate_fn(task_id, host=pick.host, dry_run=dry_run)
-    if asyncio.iscoroutine(res):
-        res = asyncio.run(res)
+    try:
+        res = delegate_fn(task_id, host=pick.host, dry_run=dry_run)
+        if asyncio.iscoroutine(res):
+            res = asyncio.run(res)
+    except Exception as e:
+        raise Refused(f"delegate failed for {task_id}: {type(e).__name__}: {e}") from e
+    err = _delegate_failed(res)
+    if err:
+        raise Refused(f"delegate failed for {task_id}: {err}")
+
     return {
         "task_id": task_id,
         "lane": lane,
@@ -148,6 +250,7 @@ def cmd_open(
         "kind": norm_kind,
         "role": role,
         "project": project,
+        "touches": touches_list,
         "delegate": res,
     }
 
@@ -160,6 +263,7 @@ def cmd_close(
     get_fn=None,
     update_fn=None,
     unpushed_fn=None,
+    stop_fn=None,
 ) -> dict:
     lane, sid = _caller_identity(caller_role, caller_sid)
     getter = get_fn or db.get_task
@@ -177,9 +281,21 @@ def cmd_close(
     why = checker(task)
     if why:
         raise Refused(f"refused: cannot close {task_id}: {why}")
-    updater = update_fn or db.update_status
-    updater(task_id, "closed", actor=f"{lane}-{sid}" if sid else lane)
-    return {"task_id": task_id, "lane": lane, "status": "closed"}
+
+    # Stop the running worker surface FIRST, then update status if unfinished.
+    stopper = stop_fn or _stop_worker
+    stopper(task, lane)
+
+    current_status = (task.get("status") or "").strip().lower()
+    if current_status in KEEP_STATUSES:
+        final_status = current_status
+    elif current_status == "cancelled":
+        final_status = "cancelled"
+    else:
+        final_status = "cancelled"
+        updater = update_fn or db.update_status
+        updater(task_id, final_status, actor=f"{lane}-{sid}" if sid else lane)
+    return {"task_id": task_id, "lane": lane, "status": final_status}
 
 
 def cmd_list(
@@ -207,8 +323,6 @@ def _format_row(t: dict) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="tools.lane_worker")
-    p.add_argument("--caller-role", default=None, help="C-level role (defaults to CXO_ROLE env)")
-    p.add_argument("--caller-sid", default=None, help="C-level session id (defaults to CXO_SESSION_ID env)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     po = sub.add_parser("open", help="Create and delegate a worker task via lib.router")
@@ -216,6 +330,7 @@ def build_parser() -> argparse.ArgumentParser:
     po.add_argument("--project", required=True)
     po.add_argument("--kind", required=True)
     po.add_argument("--brief-file", required=True)
+    po.add_argument("--touches", default=None, help="JSON list of touched paths (required for kind code)")
     po.add_argument("--title", default=None)
     po.add_argument("--dry-run", action="store_true")
 
@@ -235,26 +350,21 @@ def main(argv: list[str] | None = None) -> int:
                 project=args.project,
                 kind=args.kind,
                 brief_file=args.brief_file,
+                touches=args.touches,
                 title=args.title,
                 dry_run=args.dry_run,
-                caller_role=args.caller_role,
-                caller_sid=args.caller_sid,
             )
             print(
                 f"opened {out['task_id']} · lane {out['lane'].upper()} · host {out['host']} · "
                 f"kind {out['kind']} · role {out['role']} · project {out['project']}"
             )
         elif args.cmd == "close":
-            out = cmd_close(
-                args.task_id,
-                caller_role=args.caller_role,
-                caller_sid=args.caller_sid,
-            )
-            print(f"closed {out['task_id']} · lane {out['lane'].upper()}")
+            out = cmd_close(args.task_id)
+            print(f"closed {out['task_id']} · lane {out['lane'].upper()} · status {out['status']}")
         elif args.cmd == "list":
-            rows = cmd_list(caller_role=args.caller_role, caller_sid=args.caller_sid)
+            rows = cmd_list()
             if not rows:
-                lane, _ = _caller_identity(args.caller_role, args.caller_sid)
+                lane, _ = _caller_identity()
                 print(f"no open workers for lane {lane.upper()}")
             else:
                 for t in rows:
