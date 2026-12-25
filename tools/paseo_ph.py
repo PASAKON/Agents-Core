@@ -183,14 +183,20 @@ def providers() -> dict:
 
 
 def _is_shadow_tab(spec: object) -> bool:
-    """A shadow tab runs no AI: it shows one fixed room of the Mac. Only its exact command counts, with nothing
-    added (an `env` could load other code)."""
+    """A shadow tab runs no AI: it connects to an allowed room on another host.
+    Only its exact command counts, with nothing added (an `env` could load other code).
+    Supports both the legacy `--room <8-hex>` form and the shared `--host <mac|winbox> --family <claude|codex|agy>` form."""
     if not isinstance(spec, dict) or set(spec) - {"extends", "label", "command"} or spec.get("extends") != "acp":
         return False
     cmd = spec.get("command")
-    return (isinstance(cmd, list) and len(cmd) == 4 and all(isinstance(c, str) for c in cmd)
-            and cmd[:3] == [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/paseo/shadow-acp.py"), "--room"]
-            and re.fullmatch(r"[0-9a-f]{8}", cmd[3]) is not None)
+    if not isinstance(cmd, list) or not all(isinstance(c, str) for c in cmd):
+        return False
+    prefix = [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/paseo/shadow-acp.py")]
+    if len(cmd) == 4 and cmd[:3] == [*prefix, "--room"]:
+        return re.fullmatch(r"[0-9a-f]{8}", cmd[3]) is not None
+    if len(cmd) == 6 and cmd[:2] == prefix and cmd[2] == "--host" and cmd[4] == "--family":
+        return cmd[3] in ("mac", "winbox") and cmd[5] in ("claude", "codex", "agy")
+    return False
 
 
 def config_problem() -> str | None:

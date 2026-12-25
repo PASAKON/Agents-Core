@@ -57,7 +57,7 @@ from lib import config, db, mailbox, proc, roles, session_names  # noqa: E402
 ACTOR = "node_dispatch"
 MESH_PROBE_DIR = ROOT / "state" / "mesh-probe"
 MAINTENANCE_AUDIT_DIR = ROOT / 'state' / 'mesh-audit'
-LOCAL_AUDIT_VERBS = frozenset({'steward_reap', 'worker_completion', 'publish_ph', 'publish_branch', 'shadow_send', 'shadow_read'})
+LOCAL_AUDIT_VERBS = frozenset({'steward_reap', 'worker_completion', 'publish_ph', 'publish_branch', 'shadow_send', 'shadow_read', 'shadow_set_model'})
 MAX_COMMAND_CHARS = 256
 MAX_LOG_ARGS = 8
 MAX_ERROR_CHARS = 500
@@ -82,6 +82,14 @@ SHADOW_MAX_SEEN_NONCES = 200
 SHADOW_CONFIG_PATH = ROOT / "config" / "shadow-rooms.yaml"
 SHADOW_STATE_DIR = ROOT / "state" / "shadow-tab"
 SHADOW_NONCE_TAG_RE = re.compile(r"\[shadow-tab \| nonce:([A-Za-z0-9_-]{8,64})\]")
+SHADOW_MODELS_AFTER = "__models__"
+SHADOW_FAMILY_TO_PROVIDER = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
+SHADOW_PROVIDER_TO_FAMILY = {v: k for k, v in SHADOW_FAMILY_TO_PROVIDER.items()}
+SHADOW_FAMILY_RE = re.compile(r"(?:claude|codex|agy)")
+SHADOW_MODEL_RE = re.compile(r"[A-Za-z0-9._:/\[\]-]{1,80}")
+SHADOW_EFFORT_RE = re.compile(r"(?:default|low|medium|high|xhigh|max)")
+SHADOW_BUSY_STATUSES = frozenset({"running", "working", "busy", "in_progress"})
+SHADOW_SET_MODEL_HELPER = ROOT / "scripts" / "paseo" / "shadow-set-model.mjs"
 _SHADOW_USER_TYPES = frozenset({"user_message", "user"})
 _SHADOW_ASSISTANT_TYPES = frozenset({"assistant_message", "assistant"})
 _SHADOW_SAFE_KEY_RE = re.compile(r"[0-9A-Za-z_:-]{1,80}")
@@ -1928,7 +1936,90 @@ def _shadow_send_to_room(room_id: str, wrapped_text: str) -> dict:
     return {"sent": True}
 
 
+def _shadow_provider_models(provider: str) -> list[dict]:
+    """Read live model list + thinkingOptionIds from Paseo CLI for one provider."""
+    from tools import paseo_ph
+    r = paseo_ph._run("provider", "models", provider, "--thinking", "--json", timeout=10)
+    rows = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
+    if not isinstance(rows, list):
+        return []
+    out: list[dict] = []
+    for m in rows:
+        if not isinstance(m, dict):
+            continue
+        mid = m.get("id")
+        if not isinstance(mid, str) or not SHADOW_MODEL_RE.fullmatch(mid):
+            continue
+        name = m.get("name") if isinstance(m.get("name"), str) and m.get("name") else mid
+        raw_opts = m.get("thinkingOptionIds")
+        opts = [str(o) for o in raw_opts if isinstance(o, str) and SHADOW_EFFORT_RE.fullmatch(o)] if isinstance(raw_opts, list) else []
+        out.append({"id": mid, "name": name, "thinking_options": opts})
+    return out
+
+
+def _shadow_room_models(room_id: str) -> dict:
+    """Return room's current provider/model/effort plus live available models per family."""
+    from tools import paseo_ph
+    insp = paseo_ph._run("agent", "inspect", room_id, "--json", timeout=8)
+    info = paseo_ph._json(insp.stdout) if insp is not None and insp.returncode == 0 else None
+    info = _shadow_check_inspect(room_id, info)
+    status = str(info.get("Status") or "").lower()
+    running = status in SHADOW_BUSY_STATUSES
+    pending = info.get("PendingPermissions")
+    waiting_perm = isinstance(pending, list) and len(pending) > 0
+    provider = str(info.get("Provider") or "").lower()
+    model = info.get("Model") if isinstance(info.get("Model"), str) else None
+    effort = info.get("ThinkingOption") if isinstance(info.get("ThinkingOption"), str) else (
+        info.get("Thinking") if isinstance(info.get("Thinking"), str) else None
+    )
+    models: dict[str, list[dict]] = {}
+    for family, prov in SHADOW_FAMILY_TO_PROVIDER.items():
+        models[family] = _shadow_provider_models(prov)
+    return {
+        "room_id": room_id,
+        "running": running,
+        "waiting_permission": waiting_perm,
+        "current": {
+            "provider": provider or None,
+            "family": SHADOW_PROVIDER_TO_FAMILY.get(provider),
+            "model": model,
+            "effort": effort or "default",
+        },
+        "models": models,
+    }
+
+
+def _shadow_apply_model(room_id: str, provider: str, model_id: str, effort: str) -> dict:
+    """Run the fixed-arg node helper using @getpaseo/client beside paseo_ph's CLI."""
+    from tools import paseo_ph
+    node = shutil.which("node")
+    if not node:
+        raise Refusal("shadow_set_model: node is not installed on Mac")
+    if not SHADOW_SET_MODEL_HELPER.is_file():
+        raise Refusal("shadow_set_model: helper shadow-set-model.mjs is missing")
+    cli = paseo_ph._cli()
+    env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
+    env["PATH"] = os.pathsep.join(filter(None, (env.get("PATH"), "/opt/homebrew/bin", "/usr/local/bin")))
+    try:
+        r = subprocess.run(
+            [node, str(SHADOW_SET_MODEL_HELPER), room_id, provider, model_id, effort, "--cli", cli],
+            capture_output=True, text=True, timeout=20, env=env, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Failure(f"shadow_set_model helper failed: {type(exc).__name__}") from exc
+    data = paseo_ph._json(r.stdout) if r.stdout else None
+    if r.returncode == 2:
+        err = (data or {}).get("error") if isinstance(data, dict) else (r.stderr or r.stdout).strip()[:200]
+        raise Refusal(f"shadow_set_model: {err}")
+    if r.returncode != 0 or not isinstance(data, dict) or not data.get("ok"):
+        err = (data or {}).get("error") if isinstance(data, dict) else (r.stderr or r.stdout).strip()[:200]
+        raise Failure(f"shadow_set_model failed: {err}")
+    return data
+
+
 def _shadow_read_room(room_id: str, after_key: str) -> dict:
+    if after_key == SHADOW_MODELS_AFTER:
+        return _shadow_room_models(room_id)
     from tools import paseo_ph
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_insp = pool.submit(paseo_ph._run, "agent", "inspect", room_id, "--json", timeout=8)
@@ -1939,7 +2030,7 @@ def _shadow_read_room(room_id: str, after_key: str) -> dict:
     info = paseo_ph._json(insp.stdout) if insp is not None and insp.returncode == 0 else None
     info = _shadow_check_inspect(room_id, info)
     status = str(info.get("Status") or "").lower()
-    running = status in ("running", "working", "busy", "in_progress")
+    running = status in SHADOW_BUSY_STATUSES
     pending = info.get("PendingPermissions")
     waiting_perm = isinstance(pending, list) and len(pending) > 0
 
@@ -2019,9 +2110,43 @@ def verb_shadow_send(room_id: str, payload_hex: str) -> dict:
 
 
 def verb_shadow_read(room_id: str, after_key: str) -> dict:
-    """Read redacted messages after `after_key` from an allow-listed Mac room."""
+    """Read redacted messages after `after_key` (or live model catalog for `__models__`) from an allow-listed Mac room."""
     _check_shadow_room("shadow_read", room_id)
     return _shadow_read_room(room_id, after_key)
+
+
+def verb_shadow_set_model(room_id: str, family: str, model_id: str, effort: str) -> dict:
+    """Switch provider/model/thinking of an idle allow-listed Mac room via fixed-arg daemon-client helper."""
+    _check_shadow_room("shadow_set_model", room_id)
+    provider = SHADOW_FAMILY_TO_PROVIDER.get(family)
+    if not provider:
+        raise Refusal(f"shadow_set_model: unknown family {_show(family)}")
+    from tools import paseo_ph
+    insp = paseo_ph._run("agent", "inspect", room_id, "--json", timeout=8)
+    info = paseo_ph._json(insp.stdout) if insp is not None and insp.returncode == 0 else None
+    info = _shadow_check_inspect(room_id, info)
+    status = str(info.get("Status") or "").lower()
+    if status in SHADOW_BUSY_STATUSES:
+        raise Refusal("shadow_set_model: room is working; wait until idle")
+    pending = info.get("PendingPermissions")
+    if isinstance(pending, list) and len(pending) > 0:
+        raise Refusal("shadow_set_model: room is waiting for permission")
+    available = _shadow_provider_models(provider)
+    entry = next((m for m in available if m["id"] == model_id), None)
+    if entry is None:
+        raise Refusal(f"shadow_set_model: model {_show(model_id)} is not available for {provider}")
+    if effort != "default" and effort not in entry["thinking_options"]:
+        raise Refusal(f"shadow_set_model: effort {_show(effort)} is not offered for {_show(model_id)}")
+    applied = _shadow_apply_model(room_id, provider, model_id, effort)
+    return {
+        "room_id": room_id,
+        "family": family,
+        "provider": provider,
+        "model": model_id,
+        "effort": effort,
+        "changed": True,
+        "switched_provider": bool(applied.get("switched_provider")),
+    }
 
 
 HANDLERS = {
@@ -2042,6 +2167,7 @@ HANDLERS = {
     "publish_branch": verb_publish_branch,
     "shadow_send": verb_shadow_send,
     "shadow_read": verb_shadow_read,
+    "shadow_set_model": verb_shadow_set_model,
 }
 
 # Exact argument patterns, in order. start_clevel has its own parser above.
@@ -2062,6 +2188,7 @@ _ARGSPEC = {
     "publish_branch": (TASK_ID_RE,),
     "shadow_send": (SHADOW_ROOM_RE, SHADOW_PAYLOAD_RE),
     "shadow_read": (SHADOW_ROOM_RE, SHADOW_AFTER_RE),
+    "shadow_set_model": (SHADOW_ROOM_RE, SHADOW_FAMILY_RE, SHADOW_MODEL_RE, SHADOW_EFFORT_RE),
 }
 _TASK_VERBS = frozenset({"pid_alive", "spawn_worker", "kill_worker", "publish_branch"})
 
@@ -2158,7 +2285,10 @@ def _run(verb: object, args: object) -> tuple[dict, int]:
             raise Refusal("args must be a list of strings")
         args = list(args)
         if verb not in HANDLERS:
-            raise Refusal(f"unknown verb {_show(verb)}. Known: {', '.join(HANDLERS)}")
+            known = ", ".join(HANDLERS)
+            if len(known) > 180:
+                known = known[:177] + "..."
+            raise Refusal(f"unknown verb {_show(verb)}. Known: {known}")
         parsed = _check_args(verb, args)
         if verb in _TASK_VERBS:
             task_id = args[0]
