@@ -29,6 +29,7 @@ from tools import paseo_names, paseo_ph, spawn_ph  # noqa: E402
 
 SID_RE = re.compile(r"[0-9a-f]{8}")
 IDLE_STATUSES = frozenset({"idle", "closed", "error", "stopped"})
+STATUS_MAX_AGE_S = 15 * 60
 _TS_KEYS = (
     "UpdatedAt", "updatedAt",
     "LastActivityAt", "lastActivityAt",
@@ -103,10 +104,10 @@ def _pending_permissions(aid: str, info: dict) -> str | None:
             return f"{int(val)} pending permission(s) on agent"
     r = paseo_ph._run("permit", "ls", "--json")
     if r is None or r.returncode != 0:
-        return None
+        return "unknown pending permissions (permit ls failed)"
     rows = paseo_ph._json(r.stdout)
     if not isinstance(rows, list):
-        return None
+        return "unknown pending permissions (permit ls returned invalid data)"
     for item in rows:
         if not isinstance(item, dict):
             continue
@@ -243,10 +244,10 @@ def fresh(
         raise Refused(f"STATUS file is empty: {resolved_status}")
 
     last_active = _last_activity(info, row)
-    if last_active is not None and st.st_mtime < last_active:
+    if last_active is not None and st.st_mtime < last_active - STATUS_MAX_AGE_S:
         raise Refused(
-            f"STATUS file {resolved_status} is older than the chat's last activity "
-            f"(mtime={int(st.st_mtime)} < last_active={int(last_active)})"
+            f"STATUS file {resolved_status} is older than {STATUS_MAX_AGE_S // 60}m before "
+            f"the chat's last activity (mtime={int(st.st_mtime)} < min={int(last_active - STATUS_MAX_AGE_S)})"
         )
 
     provider, model, thinking, mode = _engine(project, info)
@@ -277,10 +278,30 @@ def fresh(
             locks_dir=locks,
             role=PH_ROLE,
             workspace=workspace,
+            exclude_ids={old},
         )
     except Exception as e:
-        paseo_ph._write_claim(claim_file, old)
-        raise Refused(f"failed to open fresh chat (old chat {old} kept, claim restored): {e}") from e
+        found = paseo_ph._find_by_label(sid)
+        if found is None:
+            paseo_ph._write_claim(claim_file, old)
+            raise Refused(
+                f"failed to open fresh chat and cannot list agents with org.sid={sid} "
+                f"(old chat {old} kept, claim restored): {e}"
+            ) from e
+        others = [aid for aid in found if aid != old]
+        if len(others) == 1:
+            new = others[0]
+            paseo_ph._write_claim(claim_file, new)
+            paseo_names.give(new, title)
+        elif len(others) > 1:
+            paseo_ph._write_claim(claim_file, old)
+            raise Refused(
+                f"multiple agents found with org.sid={sid}: {', '.join(others)} "
+                f"(old chat {old} kept, claim restored, nothing archived)"
+            ) from e
+        else:
+            paseo_ph._write_claim(claim_file, old)
+            raise Refused(f"failed to open fresh chat (old chat {old} kept, claim restored): {e}") from e
 
     if not new or new == old or paseo_ph.read_claim(sid, locks, PH_ROLE) != new:
         paseo_ph._write_claim(claim_file, old)

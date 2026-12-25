@@ -154,13 +154,95 @@ def test_refuses_when_status_missing(env):
     assert not any(c[0] == "run" for c in fake.calls)
 
 
-def test_refuses_when_status_older_than_chat(env):
+def test_status_age_tolerance_both_sides(env):
     fake, locks, root, status, prompt, now = env
-    os.utime(status, (now - 3600, now - 3600))
+    # 14 minutes older than last_active (last_active is now - 60) -> allowed
+    last_active = now - 60
+    os.utime(status, (last_active - 14 * 60, last_active - 14 * 60))
+    out = ph_fresh.fresh(SID, prompt, locks_dir=locks, root=root)
+    assert out["new_agent"] == NEW
 
-    with pytest.raises(ph_fresh.Refused, match="older than"):
+    # Reset claim for second check: 16 minutes older -> refused
+    (locks / f"{PH}-{SID}.paseo").write_text(OLD)
+    fake.calls.clear()
+    os.utime(status, (last_active - 16 * 60, last_active - 16 * 60))
+    with pytest.raises(ph_fresh.Refused, match="older than 15m"):
         ph_fresh.fresh(SID, prompt, locks_dir=locks, root=root)
     assert not any(c[0] == "run" for c in fake.calls)
+
+
+def test_refuses_when_permit_ls_fails(env):
+    fake, locks, root, _, prompt, _ = env
+    fake.answers["permit ls"] = None
+
+    with pytest.raises(ph_fresh.Refused, match="permit ls failed"):
+        ph_fresh.fresh(SID, prompt, locks_dir=locks, root=root)
+    assert not any(c[0] == "run" for c in fake.calls)
+    assert (locks / f"{PH}-{SID}.paseo").read_text() == OLD
+
+
+def test_launch_failure_with_single_new_agent_adopts_it(env):
+    fake, locks, root, _, prompt, _ = env
+    fake.answers["run"] = (1, "", "boom")
+    fake.answers["agent ls"] = (
+        0,
+        json.dumps([
+            {"id": OLD, "workspaceId": WS},
+            {"id": NEW, "workspaceId": WS},
+        ]),
+        "",
+    )
+
+    out = ph_fresh.fresh(SID, prompt, locks_dir=locks, root=root)
+    assert out["new_agent"] == NEW
+    assert (locks / f"{PH}-{SID}.paseo").read_text() == NEW
+    archive_calls = [c for c in fake.calls if c[:2] == ("agent", "archive")]
+    assert len(archive_calls) == 1 and archive_calls[0][2] == OLD
+
+
+def test_launch_failure_with_multiple_new_agents_refuses_and_names_ids(env):
+    fake, locks, root, _, prompt, _ = env
+    extra = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff"
+    fake.answers["run"] = (1, "", "boom")
+    fake.answers["agent ls"] = (
+        0,
+        json.dumps([
+            {"id": OLD, "workspaceId": WS},
+            {"id": NEW, "workspaceId": WS},
+            {"id": extra, "workspaceId": WS},
+        ]),
+        "",
+    )
+
+    with pytest.raises(ph_fresh.Refused) as exc_info:
+        ph_fresh.fresh(SID, prompt, locks_dir=locks, root=root)
+    assert NEW in str(exc_info.value) and extra in str(exc_info.value)
+    assert (locks / f"{PH}-{SID}.paseo").read_text() == OLD
+    assert not any(c[:2] == ("agent", "archive") for c in fake.calls)
+
+
+def test_launch_failure_when_agent_ls_fails_refuses_and_archives_nothing(env):
+    fake, locks, root, _, prompt, _ = env
+    # First agent ls (for workspace lookup) succeeds via inspect; use monkeypatch for _find_by_label failing
+    fake.answers["run"] = None
+    orig_call = fake.__call__
+
+    def call_with_label_fail(*args, timeout=20):
+        if "--label" in args:
+            return None
+        return orig_call(*args, timeout=timeout)
+
+    fake.answers["agent ls"] = (0, json.dumps([{"id": OLD, "workspaceId": WS}]), "")
+    import tools.paseo_ph as p
+    orig_run = p._run
+    p._run = call_with_label_fail
+    try:
+        with pytest.raises(ph_fresh.Refused, match="cannot list agents|claim restored"):
+            ph_fresh.fresh(SID, prompt, locks_dir=locks, root=root)
+    finally:
+        p._run = orig_run
+    assert (locks / f"{PH}-{SID}.paseo").read_text() == OLD
+    assert not any(c[:2] == ("agent", "archive") for c in fake.calls)
 
 
 def test_refuses_when_workspace_unknown(env):
