@@ -46,6 +46,19 @@ router:
     mac:
       min_free_gb: 5
       projects: [BlackLiquidity, MyPasakon]
+  # Worker placement (CEO 2026-12-25, Q-20261225-0752-199c, O-20261225-1451-3d6d).
+  # docs/design/worker-placement.md §1. Hosts are tried in order; no host fits -> wait.
+  # `edit` stays [mac] until the winbox render comparison passes (CEO 23 Dec).
+  # `browser` uses the host whose Browser Home holds the required login.
+  place:
+    clevel: [contabo]
+    code: [contabo]
+    care: [contabo]
+    text: [contabo, winbox]
+    edit: [mac]
+    game: [winbox]
+    trade: [winbox]
+    studio: [mac]
 
 hosts:
   mac:

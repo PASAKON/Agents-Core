@@ -141,6 +141,34 @@ def move_excluded() -> set[str]:
         return set()
 
 
+def task_kind(task: dict) -> str | None:
+    """Placement `kind` for `task`: from the task itself, else its project row in config/projects.yaml."""
+    raw = str(task.get("kind") or "").strip().lower()
+    if raw:
+        return raw
+    project = task.get("project")
+    if project:
+        try:
+            proj = (config.projects() or {}).get(project) or {}
+            pk = str(proj.get("kind") or "").strip().lower()
+            if pk:
+                return pk
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def place_hosts(kind: str | None, policy: dict) -> list[str] | None:
+    """Allowed host order for `kind` from `router.place`, or None when unconstrained."""
+    if not kind:
+        return None
+    table = policy.get("place") or {}
+    if kind not in table:
+        return None
+    hosts = [str(h).strip().lower() for h in (table.get(kind) or []) if str(h).strip()]
+    return hosts or None
+
+
 @dataclass
 class HostPick:
     host: str | None            # None = no host fits; the task stays pending
@@ -484,12 +512,24 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
             h for h in sorted(configured | {r.get("host") or r.get("name") for r in rows})
             if h and h not in excluded
         ]
-        scope = [pin] if pin else all_scope
+        kind = task_kind(task)
+        allowed = place_hosts(kind, policy)
+        if allowed is not None:
+            if pin and pin not in allowed:
+                why = f"kind {kind} runs only on {', '.join(allowed)}"
+                return HostPick(None, f"no_host: {pin}({why})", {pin: why})
+            scope = [pin] if pin else [h for h in allowed if h in all_scope]
+            if not scope:
+                why = f"kind {kind} runs only on {', '.join(allowed)} (none available)"
+                return HostPick(None, f"no_host: {why}", {})
+        else:
+            scope = [pin] if pin else all_scope
     except Exception as e:  # noqa: BLE001 -- see docstring
         return HostPick(None, f"no_host: router error: {type(e).__name__}: {e}")
     first = policy.get("first_host", "contabo")
     can_spillover = bool(
         pin
+        and (allowed is None or len(allowed) > 1)
         and not is_box_bound(task)
         and (
             pin == first
@@ -498,7 +538,7 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
         )
     )
     ctx = dict(task=task, policy=policy, registry=registry, known_project=known_project,
-               now=now, pin=pin, reserve=reserve_exception)
+               now=now, pin=pin, reserve=reserve_exception, place_order=allowed)
     if hosts_rows is not None:
         shaped = [_hub_shape(r, registry, now) for r in rows]
         pick = _decide(shaped, scope, **ctx)
@@ -509,7 +549,9 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
                       and r.get("host") not in no_move]
         if not other_rows:
             return pick
-        spill = _decide(shaped, [h for h in all_scope if h == pin or h not in no_move], **ctx)
+        spill_scope = [h for h in (allowed if allowed is not None else all_scope)
+                       if h == pin or (h in all_scope and h not in no_move)]
+        spill = _decide(shaped, spill_scope, **ctx)
         return spill if spill.host or len(other_rows) > 0 else pick
     timeout = policy.get("probe_timeout_s", 10)
     probeable = [n for n in scope if n in configured]
@@ -528,7 +570,8 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
     pick = pick or _decide(_merge_live(rows, live, registry, now), scope, **ctx)
     if not pick.host and can_spillover and _is_spillover_reason(pick.rejected.get(pin)):
         no_move = move_excluded()
-        spill_scope = [n for n in all_scope if n == pin or n not in no_move]
+        spill_scope = [n for n in (allowed if allowed is not None else all_scope)
+                       if n == pin or (n in all_scope and n not in no_move)]
         extra_stage = [n for n in spill_scope if n in configured and n not in probed]
         if extra_stage:
             live.update(_live_rows(extra_stage, timeout))
@@ -538,7 +581,8 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
 
 
 def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, registry: dict,
-            known_project: bool, now: datetime, pin: str | None, reserve: bool) -> HostPick:
+            known_project: bool, now: datetime, pin: str | None, reserve: bool,
+            place_order: list[str] | None = None) -> HostPick:
     from tools import host_fill
     needs, project = parse_needs(task.get("description")), task.get("project")
     path_project = PH_ORG_PROJECT if task.get("role") == "project_head" else project
@@ -588,12 +632,12 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
     first = policy.get("first_host", "contabo")
 
     def rank(r):
-        # Contabo first while it passes, then the lowest fill (no reading ranks
-        # last: the Windows probe has no loadavg, yet winbox stays pickable),
-        # then the fewest running workers, then the most free RAM, then name.
+        # Placement table order wins when `kind` is set; otherwise Contabo first while
+        # it passes, then lowest fill, fewest running workers, most free RAM, then name.
         pct = host_fill.fill(_fill_facts(r), rounded=False)[0]
         ram = r.get("ram_free_gb")
-        return (r["host"] != first, float("inf") if pct is None else pct,
+        pos = place_order.index(r["host"]) if place_order and r["host"] in place_order else (r["host"] != first)
+        return (pos, float("inf") if pct is None else pct,
                 r["running"], -(ram if ram is not None else -1.0), r["host"])
 
     best = min(survivors, key=rank)
