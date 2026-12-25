@@ -1,6 +1,6 @@
 """Start a C-level inside this host's Paseo daemon (scripts/paseo/ORG-ADAPTER.md).
 
-    bash scripts/hub/org-python.sh -m tools.paseo_clevel start --role cmo
+    bash scripts/hub/org-python.sh -m tools.paseo_clevel start --role cmo [--agy] [--note "..."]
 
 Off by default. The switch is the file <paseo home>/org-clevel-on, apart from the Project Head
 one. It lists the roles that may run there, one per line, so CMO can be tried alone.
@@ -115,7 +115,30 @@ def first_prompt(role: str, sid: str) -> str:
             "run /session-open, then wait for the CEO.")
 
 
-def start(role: str, locks_dir: Path | None = None) -> dict:
+def own_room(title: str) -> str:
+    """The id of an empty workspace called `title`, made when there is none. Started without one, a chat opens
+    as a tab in the workspace of whoever ran the command (CFO and CGO did, 26 Dec 2026); the CEO wants each
+    C-level on its own row of the home page, and only Project Heads as tabs."""
+    chats, rooms = paseo_names._rows("agent"), paseo_names._rows("workspace")
+    if chats is None or rooms is None:
+        raise Refused(f"the Paseo daemon at {paseo_ph.home()} does not answer")
+    used = {c.get("workspaceId") for c in chats}
+    for w in rooms:
+        if w.get("name") == title and w.get("workspaceId") and w["workspaceId"] not in used:
+            return w["workspaceId"]
+    r = paseo_ph._run("workspace", "create", "--isolation", "local", "--path", str(ROOT), "--title", title,
+                      "--no-background", "--json", timeout=60)
+    made = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
+    if not isinstance(made, dict) or not made.get("workspaceId"):
+        raise Refused(f"no room of its own for {title}")
+    return made["workspaceId"]
+
+
+# The general-work engine of the CEO's order of 25 Dec 2026 (O-20261225-1457-c13f), as Paseo names it.
+AGY = {"provider": "antigravity", "mode": "default", "model": "gemini-helium", "effort": "medium"}
+
+
+def start(role: str, locks_dir: Path | None = None, agy: bool = False, note: str = "") -> dict:
     locks = Path(locks_dir or LOCKS_DIR)
     locks.mkdir(parents=True, exist_ok=True)
     why = paseo_ph.config_problem()
@@ -131,11 +154,13 @@ def start(role: str, locks_dir: Path | None = None) -> dict:
         if why:
             raise Refused(why)
         sid = uuid.uuid4().hex[:8]
+        title = paseo_names.clevel(role)
+        room = own_room(title)
+        brain = AGY if agy else {"model": model, "effort": paseo_ph.thinking(model, effort)}
         env = {"ORG_PASEO_CLEVEL": sid, "CXO_ROLE": role, "CXO_SESSION": "1", "CXO_SESSION_ID": sid}
         try:
-            aid = paseo_ph.launch(sid, env=env, model=model, effort=paseo_ph.thinking(model, effort),
-                                  title=paseo_names.clevel(role), prompt=first_prompt(role, sid),
-                                  locks_dir=locks, role=role)
+            aid = paseo_ph.launch(sid, env=env, title=title, prompt=f"{first_prompt(role, sid)} {note}".strip(),
+                                  locks_dir=locks, role=role, workspace=room, **brain)
         except paseo_ph.LaunchUnknown as e:
             raise Refused(f"start not confirmed: {e}. The claim of {role}-{sid} is kept until Paseo "
                           "answers that no such agent exists") from e
@@ -150,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("verb", choices=("start", "check"))
     ap.add_argument("--role", required=True)
     ap.add_argument("--session", help="check: the session that is starting")
+    ap.add_argument("--agy", action="store_true", help="start: on Gemini Helium medium, not on Claude")
+    ap.add_argument("--note", default="", help="start: one more line for the first message")
     args = ap.parse_args(argv)
     role = args.role.strip().lower()
     if args.verb == "check":
@@ -161,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
             print(why, file=sys.stderr)
         return 1 if why else 0
     try:
-        got = start(role)
+        got = start(role, agy=args.agy, note=args.note)
     except Refused as e:
         print(f"paseo_clevel: {e}", file=sys.stderr)
         return 1

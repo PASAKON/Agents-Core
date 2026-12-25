@@ -50,6 +50,8 @@ roles:
 
   cfo:
     display: CFO
+    persona: Luca   # roles/cfo.md (named with the CEO in chat, 2026-12-26)
+    persona_emoji: 🧮
     level: c
     model: "opus[1m]"
     fallback_model: "fable"

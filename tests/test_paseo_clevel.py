@@ -20,6 +20,7 @@ def paseo(monkeypatch, tmp_path):
     f.locks = tmp_path / "locks"
     f.locks.mkdir()
     f.answers["run"] = (0, json.dumps({"agentId": AID}), "")
+    f.answers["create"] = (0, json.dumps({"workspaceId": "wks_own"}), "")
     (tmp_path / "org-clevel-on").write_text(f"{ROLE}\n")
     monkeypatch.setenv("ORG_PASEO_HOME", str(tmp_path))
     monkeypatch.setenv("ORG_SINGLE_CLEVEL", "0")
@@ -53,6 +54,27 @@ def test_start_claims_and_names_the_role(paseo):
     with pytest.raises(paseo_clevel.Refused, match="already live"):
         paseo_clevel.start(ROLE)
     assert sum(c[0] == "run" for c in paseo.calls) == 1
+
+
+def test_each_c_level_opens_in_a_room_of_its_own(paseo, monkeypatch):
+    title = paseo_clevel.paseo_names.clevel(ROLE)
+    rows = {"agent": [{"id": "x", "workspaceId": "wks_busy"}], "workspace": [{"workspaceId": "wks_busy", "name": title}]}
+    monkeypatch.setattr(paseo_clevel.paseo_names, "_rows", lambda kind: rows[kind])
+    assert paseo_clevel.own_room(title) == "wks_own"  # the namesake holds another chat
+    rows["workspace"].append({"workspaceId": "wks_empty", "name": title})
+    paseo_clevel.start(ROLE, agy=True, note="Spend nothing.")
+    run = next(c for c in paseo.calls if c[0] == "run")
+    for flag, want in (("--workspace", "wks_empty"), ("--provider", "antigravity"), ("--model", "gemini-helium"),
+                       ("--thinking", "medium")):
+        assert run[run.index(flag) + 1] == want
+    assert run[-1].endswith("Spend nothing.")
+
+
+def test_no_room_no_start(paseo):
+    paseo.answers["create"] = (1, "", "no")
+    with pytest.raises(paseo_clevel.Refused, match="no room of its own"):
+        paseo_clevel.start(ROLE)
+    assert not list(paseo.locks.glob("*.paseo")) and not any(c[0] == "run" for c in paseo.calls)
 
 
 @pytest.mark.parametrize("role,why", [("cmo", "switched off"), ("coo", "does not run in Paseo"),
