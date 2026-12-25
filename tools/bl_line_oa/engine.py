@@ -27,6 +27,7 @@ from tools.bl_dm.lunar import (
     BROKER_PLATFORM_PATTERNS,
     EA_RE,
     EMOJI_RE,
+    EXNESS_LOGIN_FORM_BUBBLES,
     EXNESS_MIGRATE_PREF_RE,
     EXNESS_NEW_PREF_RE,
     EXNESS_RE,
@@ -58,7 +59,11 @@ from tools.bl_dm.lunar import (
     UNTAUGHT_SPECIFIC_QUESTION_RE,
     VIP_RE,
     XM_RE,
+    asks_exness_login_form,
     count_questions,
+    exness_kb_applies,
+    is_about_own_team,
+    is_money_missing,
 )
 
 # Authoritative BLACK LIQUIDITY campaign URLs & codes (`CXO_Knowledge_ChannelPartnerLinks` §1B)
@@ -583,6 +588,16 @@ def plan_bl_line_oa_turn(
             facts=facts_summary,
         )
 
+    if is_about_own_team(peer_text):
+        return LineOaDecision(
+            action="needs_human",
+            stage="escalate_coo_unknown_question",
+            reason="own_team_income",
+            broker=facts.broker or "",
+            intent=facts.intent or "",
+            facts=facts_summary,
+        )
+
     # 3. Self-identity question ("คุณคือใคร / ชื่ออะไร") — strictly BLACK LIQUIDITY persona!
     if SELF_ID_RE.search(peer_text):
         return LineOaDecision(
@@ -639,6 +654,20 @@ def plan_bl_line_oa_turn(
         )
 
     # 6. Taught KB handlers (checked BEFORE back-pay / untaught-question escalation)
+    peer_broker = next(
+        (b for t in reversed(turns) if t.direction == "in" and (b := _detect_broker(t.text or ""))), None
+    )
+    context_broker = peer_broker or facts.broker
+    if asks_exness_login_form(peer_text) and context_broker == "exness" and exness_kb_applies(peer_text, context_broker):
+        return LineOaDecision(
+            action="reply",
+            stage="kb_exness_login_form",
+            bubbles=EXNESS_LOGIN_FORM_BUBBLES,
+            broker="exness",
+            intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
     if PARTNER_CHANGE_IMPACT_QUESTION_RE.search(peer_text):
         return LineOaDecision(
             action="reply",
@@ -672,6 +701,16 @@ def plan_bl_line_oa_turn(
             reason="backpay_or_missing_rebate",
             broker=facts.broker or "",
             intent=facts.intent or "rebate",
+            facts=facts_summary,
+        )
+
+    if is_money_missing(peer_text):
+        return LineOaDecision(
+            action="needs_human",
+            stage="escalate_money_missing",
+            reason="money_missing",
+            broker=facts.broker or "",
+            intent=facts.intent or "",
             facts=facts_summary,
         )
 
