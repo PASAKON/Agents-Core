@@ -34,8 +34,8 @@ POLL_FAST_S = 2.0
 POLL_SLOW_S = 5.0
 SLOW_AFTER_S = 120.0
 MAX_WAIT_S = 1800.0
-SEND_TIMEOUT_S = 15.0
-READ_TIMEOUT_S = 15.0
+SEND_TIMEOUT_S = 40.0
+READ_TIMEOUT_S = 30.0
 MAX_TEXT_CHARS = 8000
 MAX_PAYLOAD_HEX = 49152  # 24,576 bytes UTF-8 (covers 8,000 Thai chars)
 
@@ -233,6 +233,7 @@ class ShadowACP:
 
         start = self.clock()
         seen_nonce = False
+        idle_after_nonce = 0
         read_drop_notified = False
         perm_notified = False
         cursor = str(sess.get("cursor") or "0")
@@ -270,6 +271,7 @@ class ShadowACP:
             read_drop_notified = False
             data = res.get("result") or {}
             messages = data.get("messages") or []
+            got_new_text = False
             for msg in messages:
                 if not isinstance(msg, dict):
                     continue
@@ -279,6 +281,7 @@ class ShadowACP:
                     body = str(msg.get("text") or "").strip()
                     if body:
                         self._emit_text(session_id, body, role="assistant")
+                        got_new_text = True
 
             new_cursor = data.get("cursor")
             if isinstance(new_cursor, str) and new_cursor:
@@ -295,8 +298,12 @@ class ShadowACP:
                 perm_notified = False
 
             running = bool(data.get("running"))
-            # Stop ONLY after our own message (nonce) has been seen AND the turn after it ended.
-            if seen_nonce and not running:
+            # Stop ONLY after our own message (nonce) has been seen AND two consecutive reads say not running with no new text.
+            if seen_nonce and not running and not got_new_text:
+                idle_after_nonce += 1
+            else:
+                idle_after_nonce = 0
+            if seen_nonce and idle_after_nonce >= 2:
                 return {"stopReason": "end_turn"}
 
             if self._wait(cancel, self._poll_interval(self.clock() - start)):
