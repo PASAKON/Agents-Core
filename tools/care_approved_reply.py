@@ -18,6 +18,7 @@ import re
 import shlex
 import subprocess
 import sys
+import unicodedata
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +44,13 @@ COMPOSER = "textarea-ex#editor textarea, textarea:not([disabled])"
 SEND = ".send-group input.btn-primary, input.btn-primary[type='submit']"
 
 
+def _same_text(want: str, seen: str) -> bool:
+    """LINE draws an emoji as a picture, so the page text lacks it: compare the words, not emoji or spacing."""
+    def words(t: str) -> str:
+        return " ".join("".join(c for c in t if unicodedata.category(c) not in ("So", "Sk", "Cf") and c != "\ufe0f").split())
+    return want == seen or (bool(words(want)) and words(want) == words(seen))
+
+
 class Stop(Exception):
     """Nothing more is sent; the message says what was."""
 
@@ -55,6 +63,8 @@ def problems(a: argparse.Namespace) -> str:
     for t in texts:
         if not t.strip() or t != t.strip() or len(t) > MAX_CHARS:
             return f"each --text is 1-{MAX_CHARS} characters with no space or line break at its ends"
+        if not _same_text(t, t + " "):
+            return "a --text needs words; LINE does not let us confirm a bubble with only emoji"
         if any(ord(c) < 32 and c != "\n" for c in t) or any(0x202A <= ord(c) <= 0x202E or 0x2066 <= ord(c) <= 0x2069 for c in t):
             return "a --text holds a hidden character"
     if a.channel in ("openchat", "openchat-replace"):
@@ -112,8 +122,9 @@ def send_oa(page: Any, name: str, after: str, texts: list[str], *, check: bool, 
         if page.evaluate(HEAD) != name.strip():
             raise Stop(f"another room is open, {sent}")
         last = page.evaluate(LAST)
-        if not last or last[1] != expect or (n and not last[0]):
-            raise Stop(f"the last message in the room changed, {sent}")
+        if not last or not _same_text(expect, last[1]) or (n and not last[0]):
+            seen = f"{'ours' if last[0] else 'theirs'}: {last[1][:80]!r}" if last else "no message"
+            raise Stop(f"the last message in the room changed, {sent} (the room shows {seen})")
         box = page.locator(COMPOSER).first
         if box.count() != 1 or box.input_value() != "":
             raise Stop(f"the composer is missing or holds a draft, {sent}")
@@ -129,7 +140,7 @@ def send_oa(page: Any, name: str, after: str, texts: list[str], *, check: bool, 
         page.locator(SEND).first.click(timeout=8000)
         page.wait_for_timeout(3500)
         now = page.evaluate(LAST)
-        if not (now and now[0] and now[1] == text):
+        if not (now and now[0] and _same_text(text, now[1])):
             raise Stop(f"bubble {n + 1} UNCONFIRMED, read the room, do not resend")
         expect = text
     return f"SENT {len(texts)} of {len(texts)}"

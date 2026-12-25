@@ -88,3 +88,19 @@ def test_a_run_card_without_a_session_still_takes_the_console_lock(monkeypatch):
     monkeypatch.setattr(care_tab_lock, "tab_lock", local)
     care_tab_lock.take_tab(9285, purpose="t", wait_s=0).__exit__(None, None, None)
     assert home_lock.OWNER_RE.match(owners[0])
+
+
+@pytest.mark.parametrize(("want", "seen", "same"), [
+    ("สวัสดีค่ะ 😊\n\nสนใจไหมคะ 🤍", "สวัสดีค่ะ \n\nสนใจไหมคะ", True),
+    ("ok 👍🏽", "ok", True),
+    ("โอนแล้ว 100", "โอนแล้ว 200", False),
+    ("สวัสดี", "สวัสดีค่ะ", False),
+    ("😊", "", False),
+])
+def test_an_emoji_line_draws_as_a_picture_is_not_a_changed_message(want, seen, same):
+    assert car._same_text(want, seen) is same
+
+
+def test_a_bubble_with_only_emoji_is_refused():
+    a = car.parse(["send", "oa", "--account", "mooniex", "--name", "A", "--after", "hi", "--text", "😊"])
+    assert "needs words" in car.problems(a)
