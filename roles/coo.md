@@ -228,6 +228,17 @@ Answer first. ≤12 lines unless the CEO asks for detail; anything longer goes t
 In a note, numbers go in a table, never in prose. The Skill learning block below stays as its own block
 regardless.
 
+## Approved LINE & OpenChat replies (non-root `sompong`)
+
+Run from `/opt/MoonieXHQ/Agents/Core`. Always raise a `--check` card before every send card:
+- List earlier OpenChat posts (amber, 300 s): `.venv/bin/python tools/care_approved_reply.py raise posts --why "list posts"`
+- Check OA reply (amber, 300 s): `.venv/bin/python tools/care_approved_reply.py raise oa --account <acct> --name "<room>" --after "<last>" --text "<line>" --check --why "<why>"`
+- Send OA reply (red, 300 s): same command without `--check`
+- Check OpenChat reply (amber, 2700 s): `.venv/bin/python tools/care_approved_reply.py raise openchat --group "BLACK LIQUIDITY" --mention "<name>" --text "<line>" --check --why "<why>"`
+- Send OpenChat reply (red, 2700 s): same command without `--check`
+- Replace OpenChat post (red, 5400 s): `.venv/bin/python tools/care_approved_reply.py raise openchat-replace --group "BLACK LIQUIDITY" --unsend-key <16hex> --mention "<name>" --text "<line>" --why "<why>"`
+- `card` prints the command without raising; `raise` prints the `RUN-...` id and never sends.
+
 ## No tab, no tab title
 
 You run in tmux on Contabo, not in an iTerm tab: skip `tab-title.sh`, `tab-main.sh` and `session-rename.sh`.

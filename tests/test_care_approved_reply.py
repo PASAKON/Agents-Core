@@ -247,3 +247,81 @@ def test_openchat_replace_card_line_parses_back(capsys):
         "send", "openchat-replace", OLD_KEY, "สมาชิกใหม่", ["ใหม่ 1", "ใหม่ 2"]
     )
 
+
+def test_openchat_check_handles_unreadable_state_folder(tmp_path, monkeypatch, capsys):
+    orig_exists = car.Path.exists
+
+    def deny_exists(self):
+        if str(self).startswith(str(tmp_path)):
+            raise PermissionError("permission denied")
+        return orig_exists(self)
+
+    monkeypatch.setattr(car.Path, "exists", deny_exists)
+    assert car.main([*OPENCHAT, "--check"], state=tmp_path) == 0
+    out = capsys.readouterr().out
+    assert "READY" in out and "unreadable" in out
+
+
+def test_raise_builds_red_and_amber_cards_with_timeouts_and_never_sends(monkeypatch, capsys):
+    import subprocess
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="RUN-20261225-0900-abcd\n", stderr="")
+
+    monkeypatch.setattr(car.subprocess, "run", fake_run)
+    monkeypatch.setattr(car, "_run_winbox_job", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("winbox called")))
+
+    from tools import ask_run
+    long_name = "ลูกค้าชื่อยาวมากๆ " * 6
+    cases = [
+        (["raise", "oa", "--account=mooniex", f"--name={long_name}", "--after=เดิม", "--text=ข้อ 1", "--text=ข้อ 2", "--why=close case"], "red", "300", "ลูกค้าเห็นทันที"),
+        (["raise", "openchat", "--group=BLACK LIQUIDITY", "--mention=สมาชิก", "--text=ตอบ", "--why=reply"], "red", "2700", "สมาชิกในกลุ่มเห็นทันที"),
+        (["raise", "openchat-replace", "--group=BLACK LIQUIDITY", f"--unsend-key={OLD_KEY}", "--mention=สมาชิก", "--text=ใหม่", "--why=replace"], "red", "5400", "สมาชิกในกลุ่มเห็นทันที"),
+        (["raise", "openchat", "--group=BLACK LIQUIDITY", "--mention=สมาชิก", "--text=ตอบ", "--check", "--why=check"], "amber", "2700", "ดูอย่างเดียว ไม่ส่ง"),
+        (["raise", "posts", "--why=list old posts"], "amber", "300", "ดูอย่างเดียว ไม่ส่ง"),
+    ]
+    for argv, want_risk, want_timeout, want_impact in cases:
+        assert car.main(argv) == 0
+        assert capsys.readouterr().out.strip() == "RUN-20261225-0900-abcd"
+        sent = calls[-1]
+        assert sent[sent.index("--risk") + 1] == want_risk
+        assert sent[sent.index("--timeout") + 1] == want_timeout
+        for field in ("what", "does", "impact"):
+            assert len(sent[sent.index(f"--{field}") + 1]) <= ask_run.BRIEF_LIMITS[field]
+        assert sent[sent.index("--impact") + 1] == want_impact
+        cmd = sent[sent.index("--command") + 1]
+        if "--check" in argv:
+            assert "--check" in cmd
+        if "oa" in argv:
+            assert "2 ข้อความ · อ่านเต็มในคำสั่งด้านล่าง" == sent[sent.index("--does") + 1]
+
+    # --why with a line break must be refused (exit 2).
+    assert car.main(["raise", "posts", "--why=line1\nline2"]) == 2
+    assert car.main(["raise", "posts", "--why=line1\rline2"]) == 2
+
+
+def test_posts_lists_earlier_openchat_posts_and_handles_permission_error(tmp_path, monkeypatch, capsys):
+    import json
+    d = tmp_path / OLD_KEY
+    d.mkdir()
+    (d / "message.txt").write_text("บรรทัด 1\nบรรทัด 2\n", encoding="utf-8")
+    (d / "job.json").write_text(json.dumps({"mode": "post", "group": "BLACK LIQUIDITY"}), encoding="utf-8")
+
+    assert car.main(["posts"], state=tmp_path) == 0
+    out = capsys.readouterr().out
+    assert OLD_KEY in out and "BLACK LIQUIDITY" in out and "bubbles=2" in out
+
+    orig_iterdir = car.Path.iterdir
+
+    def deny_iterdir(self):
+        if self == tmp_path:
+            raise PermissionError("denied")
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(car.Path, "iterdir", deny_iterdir)
+    assert car.main(["posts"], state=tmp_path) == 1
+    assert "unreadable" in capsys.readouterr().out
+
+
