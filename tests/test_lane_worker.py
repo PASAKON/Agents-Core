@@ -200,3 +200,24 @@ def test_list_returns_only_open_workers_for_caller_lane():
     ]
     out = lane_worker.cmd_list(caller_role="cto", list_fn=lambda: rows)
     assert [r["id"] for r in out] == ["task-a"]
+
+
+def test_check_origin_branch_asks_the_tasks_own_project_repo(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cwd"] = kw.get("cwd")
+        return subprocess.CompletedProcess(cmd, 0, "abc\trefs/heads/ph/x\n", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(lane_worker.config, "self_host", lambda: "contabo")
+    monkeypatch.setattr(lane_worker.config, "project_path_for_host", lambda p, h: f"/repos/{h}/{p}")
+    assert lane_worker._check_origin_branch({"branch": "ph/x", "project": "console"}, "n") is None
+    assert seen["cwd"] == "/repos/contabo/console"
+
+    def no_path(p, h):
+        raise ValueError("no path configured")
+
+    monkeypatch.setattr(lane_worker.config, "project_path_for_host", no_path)
+    why = lane_worker._check_origin_branch({"branch": "ph/x", "project": "zzz"}, "n")
+    assert why and "no path configured" in why

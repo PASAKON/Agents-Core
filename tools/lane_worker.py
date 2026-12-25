@@ -83,10 +83,17 @@ def _check_origin_branch(task: dict, host_note: str) -> str | None:
     branch = (task.get("branch") or "").strip()
     if not branch:
         return f"{host_note} and no branch recorded to verify on origin"
+    # Ask the task's own project repo: this process stands in Agents-Core, another project's branch is not there.
+    cwd = None
+    if task.get("project"):
+        try:
+            cwd = config.project_path_for_host(task["project"], config.self_host())
+        except Exception as e:  # noqa: BLE001 - unknown project or no checkout here: refuse, never guess
+            return f"cannot verify branch {branch!r} on origin: {e}"
     try:
         res = subprocess.run(
             ["git", "ls-remote", "--exit-code", "--heads", "origin", branch],
-            capture_output=True, text=True, timeout=20,
+            capture_output=True, text=True, timeout=20, cwd=cwd,
         )
     except (OSError, subprocess.SubprocessError) as e:
         return f"cannot verify branch {branch!r} on origin: {e}"
