@@ -697,6 +697,15 @@ def group_turns(messages: Sequence[NormalizedMessage]) -> list[Turn]:
     return turns
 
 
+_BROKER_WORD_PAT = r"(?:exness(?![a-z0-9])|xm(?![a-z0-9])|เอ็กซ์เนส|เอ็กเนส|เอ็กซ์เอ็ม)"
+_ADMIN_CUSTOMER_BROKER_RE = re.compile(
+    rf"(?:มี\s*(?:บัญชี|พอร์ต)\s*(?:ของ)?\s*{_BROKER_WORD_PAT}[^\n]{{0,24}}อยู่แล้ว|"
+    rf"(?:ใช้|เทรด)\s*{_BROKER_WORD_PAT}\s*อยู่|"
+    rf"(?:บัญชี|พอร์ต)\s*(?:ของ)?\s*{_BROKER_WORD_PAT}\s*(?:ของคุณ|ที่ใช้อยู่|นี้))",
+    re.IGNORECASE,
+)
+
+
 def _detect_broker_in_text(text: str) -> str | None:
     has_exness = bool(EXNESS_RE.search(text))
     has_xm = bool(XM_RE.search(text))
@@ -705,10 +714,7 @@ def _detect_broker_in_text(text: str) -> str | None:
     if has_xm and not has_exness:
         return "xm"
     if has_exness and has_xm:
-        # Take whichever broker was named most recently in the text
-        ex_pos = max(m.start() for m in EXNESS_RE.finditer(text))
-        xm_pos = max(m.start() for m in XM_RE.finditer(text))
-        return "exness" if ex_pos > xm_pos else "xm"
+        return None
     if OTHER_BROKER_RE.search(text):
         return "other"
     return None
@@ -736,15 +742,18 @@ def extract_conversation_facts(turns: Sequence[Turn]) -> ConversationFacts:
                 facts.consecutive_admin_questions += 1
             else:
                 facts.consecutive_admin_questions = 0
-            # Detect if admin already asked about a specific broker (e.g. "มีบัญชี XM อยู่แล้วไหมครับ"),
-            # except when admin is asking to confirm whether "เลขกระเป๋า" meant Exness (wait for peer yes/no).
+            # Set broker from an admin turn only when it names exactly one broker as the customer's own
+            # (e.g. "มีบัญชี XM อยู่แล้วไหมครับ"), never from a multi-broker prompt ("Exness หรือ XM"),
+            # wallet-confirmation prompt, or generic broker/KB copy.
             if (
                 facts.broker is None
                 and not ADMIN_ASKED_EXNESS_WALLET_CONFIRM_RE.search(t)
             ):
-                b = _detect_broker_in_text(t.replace(EXNESS_KB_ANSWERS["spread"], ""))
-                if b in ("xm", "exness"):
-                    facts.broker = b
+                cleaned_admin = t.replace(EXNESS_KB_ANSWERS["spread"], "")
+                if _ADMIN_CUSTOMER_BROKER_RE.search(cleaned_admin):
+                    b = _detect_broker_in_text(cleaned_admin)
+                    if b in ("xm", "exness"):
+                        facts.broker = b
             if ADMIN_ASKED_HAS_ACCOUNT_RE.search(t) or ADMIN_ASKED_EXNESS_PREF_RE.search(t):
                 facts.admin_already_passed_rebate_q = True
             if any(
