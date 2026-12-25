@@ -90,6 +90,33 @@ pipes:
     probe: ["python3", "tools/episode_kit.py", "--help"]
     known_faults: ""
 
+  - id: cmo-video-env-doctor
+    name: Cross-host video environment and font lock doctor
+    owner_lane: cmo
+    tool: tools/video_env_doctor.py
+    card: readonly
+    status: working
+    probe: ["python3", "tools/video_env_doctor.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-video-preflight
+    name: Episode spec pre-render validator
+    owner_lane: cmo
+    tool: tools/video_preflight.py
+    card: readonly
+    status: working
+    probe: ["python3", "tools/video_preflight.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-mypasakon-render
+    name: MYPASAKON deterministic video renderer and checker
+    owner_lane: cmo
+    tool: tools/mypasakon_engine.py
+    card: update
+    status: working
+    probe: ["python3", "tools/mypasakon_engine.py", "--help"]
+    known_faults: ""
+
   - id: cmo-telegram-cover-push
     name: Telegram cover and description push from Contabo
     owner_lane: cmo

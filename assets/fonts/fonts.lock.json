@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "note": "Verified Mac font sha256 values supplied by project_head-agy-5e00df47 (2026-12-25T20:52:45Z). Copy the SIL-OFL font files into assets/fonts/mypasakon/ on origin/main for cross-host parity.",
+  "channels": {
+    "mypasakon": [
+      { "family": "Kanit", "weight": 400, "path": "assets/fonts/mypasakon/Kanit-Regular.ttf", "license": "SIL-OFL", "status": "sha256_verified_on_mac", "sha256": "27170c049660b2f962d3ed8441fd20f4c743503ca031fec9c2b4542d6c52736" },
+      { "family": "Kanit", "weight": 500, "path": "assets/fonts/mypasakon/Kanit-Medium.ttf", "license": "SIL-OFL", "status": "sha256_verified_on_mac", "sha256": "50a237034244026a7c63fe55e24e0b4298babe363cde043e032075b764c545a2" },
+      { "family": "Kanit", "weight": 600, "path": "assets/fonts/mypasakon/Kanit-SemiBold.ttf", "license": "SIL-OFL", "status": "sha256_verified_on_mac", "sha256": "67e64baf1a7e6e076435518ff0e6bf25c4d74b98143cd1a2688db906c0abce11" },
+      { "family": "Kanit", "weight": 700, "path": "assets/fonts/mypasakon/Kanit-Bold.ttf", "license": "SIL-OFL", "status": "sha256_verified_on_mac", "sha256": "5dec5b080dab13de9d2295437c0ff3ec05c9e75587dfc31358c005eb4efa5e70" },
+      { "family": "Kanit", "weight": 800, "path": "assets/fonts/mypasakon/Kanit-ExtraBold.ttf", "license": "SIL-OFL", "status": "sha256_verified_on_mac", "sha256": "70082870d1f5bb6ae9faa708572b2c36de3c076caae187edae753f709d0de984" },
+      { "family": "Sacramento", "weight": 400, "path": "assets/fonts/mypasakon/Sacramento-Regular.ttf", "license": "SIL-OFL", "status": "sha256_verified_on_mac", "sha256": "9341fda10adbfeb7efc94302b34507a3e227d7e7f5c432df3f5ac8753ff73d24" },
+      { "family": "Sarabun", "weight": 800, "path": "assets/fonts/mypasakon/Sarabun-ExtraBold.ttf", "license": "SIL-OFL", "status": "source_needed_ofl", "sha256": null }
+    ],
+    "black_liquidity": [
+      { "family": "Kanit", "weight": 600, "dir": ".claude/skills/CMO_Procedure_BlackLiquidity_Cut/template/assets/fonts", "pattern": "kanit-600-*.woff2", "license": "SIL-OFL", "status": "present_in_repo" },
+      { "family": "Kanit", "weight": 800, "dir": ".claude/skills/CMO_Procedure_BlackLiquidity_Cut/template/assets/fonts", "pattern": "kanit-800-*.woff2", "license": "SIL-OFL", "status": "present_in_repo" },
+      { "family": "Archivo", "weight": 800, "dir": ".claude/skills/CMO_Procedure_BlackLiquidity_Cut/template/assets/fonts", "pattern": "archivo-800-*.woff2", "license": "SIL-OFL", "status": "present_in_repo" }
+    ]
+  }
+}

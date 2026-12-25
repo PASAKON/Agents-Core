@@ -67,3 +67,4 @@ sent to AGY project_head-bl-autoqueue (1ec08f78-528c-484f-be60-038384d3be35) on 
 ```
 
 ## Field notes
+- 2026-12-25 [MISSING] §Steps — newly spawned Mac Paseo PH rooms (before their AGY hook registers itself) are NOT woken by `tools/send_to_agy.py`; use `ORG_MESH_DISPATCH=1 bash scripts/hub/org-python.sh tools/send_to_cxo.py --kind ask project_head-<sid> "<msg>"` instead · evidence: O-20261225-0937-668e, letters 800/801/818/819 · status: pending

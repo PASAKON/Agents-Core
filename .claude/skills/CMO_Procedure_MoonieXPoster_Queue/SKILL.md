@@ -36,7 +36,7 @@ CEO: "ไม่ว่าจะเป็น Image หรือ VIdeo การส
 
 ## When NOT to invoke
 
-- Editing or rendering the episode's video/graphics itself: use the channel's own production skill (`CMO_Procedure_BlackLiquidity_RealEventFootage`, `CMO_Procedure_BlackLiquidity_Cut`, `CMO_Standard_MYPASAKON_NeonDNA`, `CMO_Workflow_KhaoHomEpisode`).
+- Editing or rendering the episode's video/graphics itself: use the channel's own production skill (`CMO_Procedure_BlackLiquidity_RealEventFootage`, `CMO_Procedure_BlackLiquidity_Cut`, `CMO_Procedure_MYPASAKON_Cut`, `CMO_Workflow_KhaoHomEpisode`).
 - Publishing multi-language YouTube long-form A/B/C tests: use `CMO_Rules_YouTube_MultiLangAB`.
 
 ## Steps
