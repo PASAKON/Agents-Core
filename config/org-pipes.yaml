@@ -1,0 +1,86 @@
+# Org-wide pipes registry (public repo: no customer data, IPs, IDs, or URLs).
+# owner_lane: coo | cmo | cto | cfo
+# status:     working | in_repair | missing
+
+pipes:
+  # --- CMO pipes ---
+  - id: cmo-ilag-sync
+    name: ILAG Drive sync
+    owner_lane: cmo
+    tool: tools/ilag_sync.py
+    status: working
+    known_faults: ""
+
+  - id: cmo-send-to-agy
+    name: Wake AGY room
+    owner_lane: cmo
+    tool: tools/send_to_agy.py
+    status: working
+    known_faults: ""
+
+  - id: cmo-ask-run
+    name: Run Inbox cards
+    owner_lane: cmo
+    tool: tools/ask_run.py
+    status: working
+    known_faults: ""
+
+  - id: cmo-fal-lipsync
+    name: Fal lipsync (capped)
+    owner_lane: cmo
+    tool: tools/fal_lipsync.py
+    args_note: "--max-usd"
+    status: working
+    known_faults: ""
+
+  - id: cmo-winbox-line-send
+    name: Winbox LINE send
+    owner_lane: cmo
+    tool: scripts/winbox-line-send.sh
+    status: working
+    known_faults: ""
+
+  - id: cmo-flow-edit-card
+    name: Flow Video Edit card
+    owner_lane: cmo
+    tool: tools/flow_edit_card.py
+    status: in_repair
+    known_faults: "Live tile/search/prompt selectors updated in PR #1122"
+
+  - id: cmo-telegram-cover-push
+    name: Telegram cover and description push from Contabo
+    owner_lane: cmo
+    tool: ""
+    status: missing
+    known_faults: "Not built yet"
+
+  # --- COO pipes (to be extended from registry v2) ---
+  - id: coo-care-approved-reply
+    name: Approved LINE OA and OpenChat replies
+    owner_lane: coo
+    tool: tools/care_approved_reply.py
+    status: working
+    known_faults: ""
+
+  - id: coo-partner-client
+    name: Broker partner client lookup
+    owner_lane: coo
+    tool: tools/partner_client.py
+    status: working
+    known_faults: ""
+
+  # --- CTO pipes ---
+  - id: cto-ph-fresh
+    name: Fresh Paseo chat for Project Head
+    owner_lane: cto
+    tool: tools/ph_fresh.py
+    status: in_repair
+    known_faults: "Awaiting merge of PR #1115"
+
+  # --- CFO pipes ---
+  - id: cfo-credit-ledger
+    name: Credit spend ledger
+    owner_lane: cfo
+    tool: tools/credit_ledger.py
+    status: working
+    known_faults: ""
