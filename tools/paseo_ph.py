@@ -182,6 +182,23 @@ def providers() -> dict:
     return block
 
 
+def _is_shadow_tab(spec: object) -> bool:
+    """A shadow tab runs no AI: it connects to an allowed room on another host.
+    Only its exact command counts, with nothing added (an `env` could load other code).
+    Supports both the legacy `--room <8-hex>` form and the shared `--host <mac|winbox> --family <claude|codex|agy>` form."""
+    if not isinstance(spec, dict) or set(spec) - {"extends", "label", "command"} or spec.get("extends") != "acp":
+        return False
+    cmd = spec.get("command")
+    if not isinstance(cmd, list) or not all(isinstance(c, str) for c in cmd):
+        return False
+    prefix = [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/paseo/shadow-acp.py")]
+    if len(cmd) == 4 and cmd[:3] == [*prefix, "--room"]:
+        return re.fullmatch(r"[0-9a-f]{8}", cmd[3]) is not None
+    if len(cmd) == 6 and cmd[:2] == prefix and cmd[2] == "--host" and cmd[4] == "--family":
+        return cmd[3] in ("mac", "winbox") and cmd[5] in ("claude", "codex", "agy")
+    return False
+
+
 def config_problem() -> str | None:
     """Why this daemon's config.json could let a Project Head run without the wrappers."""
     try:
@@ -192,7 +209,7 @@ def config_problem() -> str | None:
     wrong = [name for name, want in providers().items()
              if not all((have.get(name) or {}).get(k) == v for k, v in want.items())]
     wrong += [name for name, spec in have.items()
-              if name not in providers() and (spec or {}).get("enabled") is not False]
+              if name not in providers() and (spec or {}).get("enabled") is not False and not _is_shadow_tab(spec)]
     if wrong:
         return (f"Paseo providers without the org wrapper: {', '.join(sorted(wrong))} "
                 "(run python -m tools.paseo_ph configure, disable any provider of your own, restart the daemon)")

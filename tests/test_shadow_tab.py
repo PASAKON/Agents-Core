@@ -132,10 +132,20 @@ class FakeProc:
 # Config, contract & node_dispatch tests
 # ---------------------------------------------------------------------------
 
-def test_allow_list_has_only_bl_room():
-    rooms = nd._shadow_allowed_rooms()
-    assert rooms == frozenset({"578274eb"})
-    assert "b912b709" not in rooms
+def test_allow_list_reads_whatever_yaml_lists(tmp_path):
+    cfg = tmp_path / "shadow-rooms.yaml"
+    cfg.write_text(
+        "rooms:\n"
+        "  - id: 578274eb\n"
+        "    label: 'Room A'\n"
+        "  - id: b912b709\n"
+        "    label: 'Room B'\n",
+        encoding="utf-8",
+    )
+    assert nd._shadow_allowed_rooms(cfg) == frozenset({"578274eb", "b912b709"})
+    assert nd._shadow_allowed_rooms(tmp_path / "missing.yaml") == frozenset()
+    live = nd._shadow_allowed_rooms()
+    assert len(live) >= 1 and all(nd.SHADOW_ROOM_RE.fullmatch(r) for r in live)
 
 
 def test_paseo_fixture_contract_keys():
@@ -583,3 +593,272 @@ def test_old_mac_error_is_one_short_line(capsys):
     srv.handle_prompt("s1", {"prompt": [{"type": "text", "text": "ping"}]})
     assert _emitted_texts(events) == [shadow_acp.MAC_OLD_MSG, shadow_acp.SEND_REFUSED_MSG]
     assert "Known: probe" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Model groups tests (CEO 26 Dec ~03:00 TH)
+# ---------------------------------------------------------------------------
+
+def _fake_catalog(room_id: str = "578274eb", current_family: str = "agy", current_model: str = "gemini-helium"):
+    return {
+        "ok": True,
+        "verb": "shadow_read",
+        "result": {
+            "room_id": room_id,
+            "running": False,
+            "waiting_permission": False,
+            "current": {
+                "provider": {"claude": "claude", "codex": "codex", "agy": "antigravity"}[current_family],
+                "family": current_family,
+                "model": current_model,
+                "effort": "medium",
+            },
+            "models": {
+                "claude": [{"id": "opus", "name": "Opus", "thinking_options": ["low", "medium", "high"]}],
+                "codex": [{"id": "gpt-5", "name": "GPT-5", "thinking_options": ["low", "high"]}],
+                "agy": [
+                    {"id": "gemini-helium", "name": "Gemini Helium", "thinking_options": ["low", "medium", "high"]},
+                    {"id": "gemini-pro", "name": "Gemini Pro", "thinking_options": ["high"]},
+                ],
+            },
+        },
+    }
+
+
+def test_mesh_timeout_and_argspec_for_shadow_set_model():
+    assert mesh.VERB_TIMEOUT_S["shadow_set_model"] == 30
+    nd._check_args("shadow_set_model", ["578274eb", "claude", "opus", "medium"])
+    with pytest.raises(nd.Refusal):
+        nd._check_args("shadow_set_model", ["578274eb", "claude", "opus"])  # only 3 args
+    with pytest.raises(nd.Refusal):
+        nd._check_args("shadow_set_model", ["578274eb", "invalid", "opus", "medium"])
+    with pytest.raises(nd.Refusal):
+        nd._check_args("shadow_set_model", ["578274eb", "claude", "opus;rm", "medium"])
+    with pytest.raises(nd.Refusal):
+        nd._check_args("shadow_set_model", ["578274eb", "claude", "opus", "turbo"])
+
+
+def test_shadow_set_model_gates(monkeypatch):
+    monkeypatch.setattr(nd, "_shadow_allowed_rooms", lambda _p=None: frozenset({"578274eb", "b912b709"}))
+    monkeypatch.setattr(nd, "_self_host", lambda: "contabo")
+    with pytest.raises(nd.Refusal, match="only available on mac"):
+        nd.verb_shadow_set_model("578274eb", "claude", "opus", "medium")
+
+    monkeypatch.setattr(nd, "_self_host", lambda: "mac")
+    with pytest.raises(nd.Refusal, match="not allowed"):
+        nd.verb_shadow_set_model("deadbeef", "claude", "opus", "medium")
+
+    from tools import paseo_ph
+    models_json = json.dumps([
+        {"id": "opus", "name": "Opus", "thinkingOptionIds": ["low", "medium", "high"]},
+    ])
+
+    def make_fake(status: str = "idle", pending: list | None = None):
+        def fake_run(*args, timeout=8):
+            if args[:2] == ("agent", "inspect"):
+                return FakeProc(json.dumps({
+                    "Id": f"{args[2]}-1",
+                    "Status": status,
+                    "PendingPermissions": pending or [],
+                    "Archived": False,
+                    "Provider": "antigravity",
+                }))
+            if args[:3] == ("provider", "models", "claude"):
+                return FakeProc(models_json)
+            raise AssertionError(args)
+        return fake_run
+
+    monkeypatch.setattr(paseo_ph, "_run", make_fake(status="running"))
+    with pytest.raises(nd.Refusal, match="working"):
+        nd.verb_shadow_set_model("578274eb", "claude", "opus", "medium")
+
+    monkeypatch.setattr(paseo_ph, "_run", make_fake(status="idle", pending=[{"id": "p1"}]))
+    with pytest.raises(nd.Refusal, match="permission"):
+        nd.verb_shadow_set_model("578274eb", "claude", "opus", "medium")
+
+    monkeypatch.setattr(paseo_ph, "_run", make_fake(status="idle"))
+    with pytest.raises(nd.Refusal, match="not available"):
+        nd.verb_shadow_set_model("578274eb", "claude", "unknown-model", "medium")
+    with pytest.raises(nd.Refusal, match="not offered"):
+        nd.verb_shadow_set_model("578274eb", "claude", "opus", "xhigh")
+
+    called_apply: list[tuple] = []
+
+    def fake_apply(room_id, provider, model_id, effort):
+        called_apply.append((room_id, provider, model_id, effort))
+        return {"ok": True, "switched_provider": True}
+
+    monkeypatch.setattr(nd, "_shadow_apply_model", fake_apply)
+    res = nd.verb_shadow_set_model("b912b709", "claude", "opus", "medium")
+    assert called_apply == [("b912b709", "claude", "opus", "medium")]
+    assert res == {
+        "room_id": "b912b709",
+        "family": "claude",
+        "provider": "claude",
+        "model": "opus",
+        "effort": "medium",
+        "changed": True,
+        "switched_provider": True,
+    }
+
+
+def test_shadow_read_models_returns_catalog(monkeypatch):
+    monkeypatch.setattr(nd, "_self_host", lambda: "mac")
+    monkeypatch.setattr(nd, "_shadow_allowed_rooms", lambda _p=None: frozenset({"b912b709"}))
+    from tools import paseo_ph
+
+    def fake_run(*args, timeout=8):
+        if args[:2] == ("agent", "inspect"):
+            return FakeProc(json.dumps({
+                "Id": "b912b709-1",
+                "Status": "idle",
+                "PendingPermissions": [],
+                "Archived": False,
+                "Provider": "antigravity",
+                "Model": "gemini-helium",
+                "ThinkingOption": "medium",
+            }))
+        if args[:2] == ("provider", "models"):
+            prov = args[2]
+            if prov == "antigravity":
+                return FakeProc(json.dumps([{"id": "gemini-helium", "name": "Gemini Helium", "thinkingOptionIds": ["medium"]}]))
+            if prov == "claude":
+                return FakeProc(json.dumps([{"id": "opus", "name": "Opus", "thinkingOptionIds": ["high"]}]))
+            return FakeProc("", returncode=1)
+        raise AssertionError(args)
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    res = nd.verb_shadow_read("b912b709", nd.SHADOW_MODELS_AFTER)
+    assert res["current"] == {"provider": "antigravity", "family": "agy", "model": "gemini-helium", "effort": "medium"}
+    assert res["models"]["agy"][0]["id"] == "gemini-helium"
+    assert res["models"]["claude"][0]["id"] == "opus"
+    assert res["models"]["codex"] == []
+
+
+def test_shared_mode_binding_catalog_no_auto_change_and_explicit_switch(tmp_path):
+    tabs_dir = tmp_path / "tabs"
+    rooms_dir = tmp_path / "rooms"
+    tabs_dir.mkdir()
+    room_cwd = rooms_dir / "b912b709"
+    room_cwd.mkdir(parents=True)
+    (tabs_dir / "tab-abc").with_suffix(".json").write_text(
+        json.dumps({"host": "mac", "room_id": "578274eb"}), encoding="utf-8"
+    )
+
+    calls: list[tuple] = []
+
+    def transport(verb: str, *args: str, timeout: float) -> dict:
+        calls.append((verb, args))
+        if verb == "shadow_read" and args[1] == "__models__":
+            return _fake_catalog(args[0])
+        if verb == "shadow_read":
+            return {"ok": True, "result": {"room_id": args[0], "cursor": "c1", "running": False, "messages": []}}
+        if verb == "shadow_set_model":
+            return {"ok": True, "result": {"changed": True, "switched_provider": True}}
+        raise AssertionError((verb, args))
+
+    events: list[dict] = []
+    srv = shadow_acp.ShadowACP(
+        host="mac",
+        family="claude",
+        transport=transport,
+        emit=events.append,
+        tabs_dir=tabs_dir,
+        rooms_dir=rooms_dir,
+        agent_id="tab-abc",
+    )
+    ret = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
+    assert ret is None
+    opts = events[0]["result"]["configOptions"]
+    assert [o["category"] for o in opts] == ["model", "thought_level"]
+    assert opts[0]["options"] == [{"value": "opus", "name": "Opus"}]
+    # Opening a tab NEVER calls shadow_set_model
+    assert all(v != "shadow_set_model" for v, _ in calls)
+
+    sid = events[0]["result"]["sessionId"]
+    # Explicit choice sends 4 args (room_id, family, model, effort)
+    chg = srv.handle_message({
+        "jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+        "params": {"sessionId": sid, "configId": "model", "value": "opus"},
+    })
+    assert "result" in chg
+    assert ("shadow_set_model", ("578274eb", "claude", "opus", "default")) in calls
+
+    # Unknown option and set_mode are refused
+    assert srv.handle_message({
+        "jsonrpc": "2.0", "id": 3, "method": "session/set_config_option",
+        "params": {"sessionId": sid, "configId": "mode", "value": "auto"},
+    })["error"]["code"] == -32602
+    assert srv.handle_message({
+        "jsonrpc": "2.0", "id": 4, "method": "session/set_mode",
+        "params": {"sessionId": sid, "modeId": "auto"},
+    })["error"]["code"] == -32602
+
+    # Fallback resolution via cwd when agent_id has no binding file
+    assert shadow_acp.resolve_tab_room("mac", str(room_cwd), tabs_dir=tabs_dir, rooms_dir=rooms_dir, agent_id="other") == "b912b709"
+
+
+def test_shared_mode_mac_off_returns_jsonrpc_error_and_unbound_never_calls_mac(tmp_path):
+    calls: list[tuple] = []
+
+    def offline_transport(verb: str, *args: str, timeout: float) -> dict:
+        calls.append((verb, args))
+        raise mesh.MeshConnectFailed("Connection refused")
+
+    srv_unbound = shadow_acp.ShadowACP(
+        host="mac", family="agy", transport=offline_transport,
+        tabs_dir=tmp_path / "tabs", rooms_dir=tmp_path / "rooms", agent_id="nope",
+    )
+    err_new = srv_unbound.handle_message({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
+    assert err_new["error"]["code"] == -32602
+    assert calls == []
+
+    (tmp_path / "tabs").mkdir()
+    (tmp_path / "tabs" / "t1.json").write_text(json.dumps({"host": "mac", "room_id": "578274eb"}), encoding="utf-8")
+    srv_off = shadow_acp.ShadowACP(
+        host="mac", family="agy", transport=offline_transport,
+        tabs_dir=tmp_path / "tabs", rooms_dir=tmp_path / "rooms", agent_id="t1",
+    )
+    err_off = srv_off.handle_message({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {}})
+    assert err_off["error"]["code"] == -32001
+    assert "Mac" in err_off["error"]["message"]
+
+
+def test_replay_chat_history_stripped_and_unclosed_fails_closed():
+    assert shadow_acp.strip_chat_history("<chat-history-summary>old</chat-history-summary>") == ""
+    assert shadow_acp.strip_chat_history("hi <chat-history-summary>old</chat-history-summary> there") == "hi  there"
+    # Unclosed tag: drop everything from opening tag onward (fail closed)
+    assert shadow_acp.strip_chat_history("keep <chat-history-summary>secret old chat") == "keep "
+    assert shadow_acp.strip_chat_history("<chat-history-summary>never closed") == ""
+
+    fake = FakeMac()
+    srv = shadow_acp.ShadowACP("578274eb", transport=fake, sleep=lambda _s: None)
+    # Replay-only prompt -> zero sends
+    assert srv.handle_prompt("s1", {"prompt": [{"type": "text", "text": "<chat-history-summary>old</chat-history-summary>"}]}) == {"stopReason": "end_turn"}
+    assert fake.sent == []
+    # Unclosed replay-only -> zero sends
+    assert srv.handle_prompt("s1", {"prompt": [{"type": "text", "text": "<chat-history-summary>old unclosed"}]}) == {"stopReason": "end_turn"}
+    assert fake.sent == []
+    # Replay + fresh text -> sends ONLY fresh text
+    fake.read_steps = [
+        {"ok": True, "result": {"room_id": "578274eb", "cursor": "c1", "running": False, "messages": [{"id": "c1", "role": "user", "text": "[shadow-tab | nonce:n_fresh1] fresh", "nonce": "n_fresh1"}]}},
+        {"ok": True, "result": {"room_id": "578274eb", "cursor": "c1", "running": False, "messages": []}},
+    ]
+    srv2 = shadow_acp.ShadowACP("578274eb", transport=fake, sleep=lambda _s: None, nonce_fn=lambda: "n_fresh1")
+    srv2.handle_prompt("s1", {"prompt": [
+        {"type": "text", "text": "<chat-history-summary>old chat</chat-history-summary>"},
+        {"type": "text", "text": "fresh"},
+    ]})
+    assert [m["text"] for m in fake.sent] == ["fresh"]
+
+
+def test_is_shadow_tab_legacy_and_shared():
+    from tools import paseo_ph
+    py = str(paseo_ph.ROOT / ".venv/bin/python")
+    script = str(paseo_ph.ROOT / "scripts/paseo/shadow-acp.py")
+    assert paseo_ph._is_shadow_tab({"extends": "acp", "label": "BL", "command": [py, script, "--room", "578274eb"]})
+    assert paseo_ph._is_shadow_tab({"extends": "acp", "label": "Mac AGY", "command": [py, script, "--host", "mac", "--family", "agy"]})
+    assert paseo_ph._is_shadow_tab({"extends": "acp", "label": "Win Codex", "command": [py, script, "--host", "winbox", "--family", "codex"]})
+    assert not paseo_ph._is_shadow_tab({"extends": "acp", "command": [py, script, "--host", "mac", "--family", "agy"], "env": {"X": "1"}})
+    assert not paseo_ph._is_shadow_tab({"extends": "acp", "command": [py, script, "--host", "evil", "--family", "agy"]})
+    assert not paseo_ph._is_shadow_tab({"extends": "acp", "command": [py, script, "--host", "mac", "--family", "other"]})

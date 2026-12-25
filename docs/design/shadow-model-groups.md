@@ -19,13 +19,13 @@ Rules: one shared group per `(machine, family)` (room id belongs to the tab, nev
 
 - **Where the real list comes from:** the remote host's Paseo (`paseo provider models <provider> --thinking --json`, same shape `tools/paseo_ph.py:thinking()` already parses).
 - **Keeping to one new mesh verb:** `shadow_read` (already on Mac) returns optional provider metadata (`available_models` with `id`, `name`, `thinking_options`, plus the room's current `provider`, `model`, `effort`) so we do not add a second read verb. `shadow-acp.py` caches the last answer at `state/shadow-tab/models-<host>-<family>.json` (mode `0600`) only for diagnostics, not for faking availability.
-- **Listing & changing models in ACP:**
-  - On `session/new` and `session/load`, `shadow-acp.py` returns the live `models` / `configOptions` (model + thinking/effort) for that `(host, family)` and the room's current selection.
-  - On `session/set_model` or `session/set_config_option` (`configId` in `{"model", "thinking", "thought_level"}`), `shadow-acp.py` checks the value against the live model list, rejects unknowns with JSON-RPC `-32602`, and calls `mesh.dispatch(host, "shadow_set_model", room_id, model_id, effort)`.
+- **Listing & changing models in ACP (`configOptions`):**
+  - On `session/new` and `session/load`, `shadow-acp.py` returns `configOptions` selects with categories `"model"` and `"thought_level"` for that `(host, family)` and the room's current selection (never changing the Mac on open/load/reload).
+  - On `session/set_config_option` (`configId` in `{"model", "thought_level"}`), `shadow-acp.py` checks the value against the live model list, rejects unknowns with JSON-RPC `-32602`, and calls `mesh.dispatch(host, "shadow_set_model", room_id, family, model_id, effort)`.
   - `shadow-acp.py` remains zero-model (0 tokens); it never spawns `claude`, `codex`, or `agy`.
 - **When the Mac is off or an engine is unavailable:**
-  - If `shadow_read` fails (`MeshConnectFailed` / `MeshUnreachable`), or the engine is not signed in / not installed on that machine, `shadow-acp.py` returns **an empty model list `[]`** (never stale cached models as selectable).
-  - If a provider group has no usable models, it must not appear selectable ("อันไหนเลือกไม่ได้ ไม่ต้องขึ้น").
+  - If `shadow_read` fails (`MeshConnectFailed` / `MeshUnreachable`), `shadow-acp.py` answers the catalog / `session/new` / `session/load` request with a **JSON-RPC error** (`code: -32001`, saying the Mac is off), not an empty list.
+  - A group is added to `config.json` only when that engine works on that machine.
 
 ## 2. Per-Tab Room ID & Tabs With No Allowed Room
 
@@ -45,7 +45,7 @@ Rules: one shared group per `(machine, family)` (room id belongs to the tab, nev
 - **Invariant:** replayed history from a tab switch (`Mac Claude → Mac AGY`, `Mac → Contabo`, etc.) must **never** reach the Mac room via `shadow_send`.
 - **Detection & stripping in `shadow-acp.py`:**
   1. Before sending any prompt, scan every text block in `params.prompt`.
-  2. Drop any block whose trimmed text starts with `<chat-history-summary>`, and strip any inline `<chat-history-summary>...</chat-history-summary>` section (case-insensitive).
+  2. Drop any block whose trimmed text starts with `<chat-history-summary>`, and strip any inline `<chat-history-summary>...</chat-history-summary>` section (case-insensitive). If an opening `<chat-history-summary>` tag has no closing tag, drop everything from the opening tag to the end of the block (fail closed).
   3. If nothing remains after stripping, return `{"stopReason": "end_turn"}` immediately with **zero** `shadow_send` calls.
   4. If fresh user text accompanies a replay block, send **only** the fresh text.
   5. Group switching itself changes no room message; only explicit fresh user prompts call `shadow_send`.
@@ -62,18 +62,16 @@ Added to `tools/node_dispatch.py` (`LOCAL_AUDIT_VERBS`, `HANDLERS`, `_ARGSPEC`) 
 | Property | Contract |
 |---|---|
 | Host gate | `_self_host() == "mac"` only (winbox later). Fails closed elsewhere (`Refusal`, exit 2). |
-| Room gate | `room_id` must match `[0-9a-f]{8}` **and** be listed in `config/shadow-rooms.yaml` (`578274eb` only). |
-| Fixed args (3) | `(room_id, model_id, effort)` — no flags, no JSON blob, no extra keys. `model_id`: `^[A-Za-z0-9._:/\[\]-]{1,80}$` **and** present in live `paseo provider models <provider> --thinking --json`. `effort`: `^(default|low|medium|high|xhigh|max)$` **and** valid for `model_id`. |
+| Room gate | `room_id` must match `[0-9a-f]{8}` **and** be listed in `config/shadow-rooms.yaml` (whatever rooms it lists). |
+| Fixed args (4) | `(room_id, family, model_id, effort)` — no flags, no JSON blob, no extra keys. `family`: `claude\|codex\|agy` (switches provider via `switchAgentProvider` when different from the room's current provider). `model_id`: `^[A-Za-z0-9._:/\[\]-]{1,80}$` **and** present in live `paseo provider models <provider> --thinking --json`. `effort`: `^(default\|low\|medium\|high\|xhigh\|max)$` **and** valid for `model_id`. |
+| Helper | Fixed-arg Node helper `scripts/paseo/shadow-set-model.mjs` using `@getpaseo/client` beside the CLI `paseo_ph` uses (`setAgentModel`, `setAgentThinkingOption`, `switchAgentProvider`). Refuses when missing. |
 | Busy / perm gate | Runs `paseo agent inspect <room_id> --json` first (reuses `_shadow_check_inspect`). Refuses if `Archived` is true (`Failure`), if `Status` in `("running", "working", "busy", "in_progress")` (`Refusal`), or if `PendingPermissions` is non-empty (`Refusal`). |
 | Scope | Fixed argv list (no shell). Cannot change `mode`, `provider`, `env`, `cwd`, or send a prompt. |
 | Audit & reply | Audited locally in `state/mesh-audit/maintenance.jsonl`. Returns `{"room_id", "provider", "model", "effort", "changed": true}`. |
 
 ## 5. Icons
 
-- The app renders `iconSvg` from each provider's snapshot entry (`provider-snapshot-manager.js ~871`); only plugin providers set it.
-- **Primary choice (supported):** add a minimal local Paseo plugin (no network, no new port, no secret) registering `mac-claude`, `mac-codex`, `mac-agy` (and later `win-*`) with inline SVG family icons (Claude, Codex, Antigravity). Survives Paseo upgrades without patching `node_modules`.
-- **Fallback (only if Paseo 0.22.4 plugin API cannot set `iconSvg` for `extends: "acp"`):** a small, idempotent post-install patch wired into `scripts/paseo/contabo.sh` (kept across updates) that attaches `iconSvg` in `provider-snapshot-manager.js` only for our exact connector provider IDs.
-- **Restart:** **Yes — one Contabo Paseo restart** is expected when loading a new plugin or server JS patch. (`config.json` label edits and `extends: "acp"` entries alone can use `paseo reload` without restart.)
+- Out of scope for this PR (CTO decision after checking Paseo 0.22.4: a plugin provider must implement the whole runtime and cannot wrap `extends: "acp"`, and no patch inside `node_modules` is allowed).
 
 ## 6. Cards, Restarts & CTO Review
 
