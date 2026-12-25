@@ -136,9 +136,14 @@ def own_room(title: str) -> str:
 
 # The general-work engine of the CEO's order of 25 Dec 2026 (O-20261225-1457-c13f), as Paseo names it.
 AGY = {"provider": "antigravity", "mode": "default", "model": "gemini-helium", "effort": "medium"}
+CODEX = {"provider": "codex", "mode": "default"}
 
 
-def start(role: str, locks_dir: Path | None = None, agy: bool = False, note: str = "") -> dict:
+def start(role: str, locks_dir: Path | None = None, agy: bool = False, codex: bool = False, note: str = "") -> dict:
+    if agy and codex:
+        raise Refused("pick either --agy or --codex, not both")
+    if codex and not (paseo_ph.home() / "org-codex-clevel-on").exists():
+        raise Refused(f"Codex is switched off for C-level sessions ({paseo_ph.home() / 'org-codex-clevel-on'} missing)")
     locks = Path(locks_dir or LOCKS_DIR)
     locks.mkdir(parents=True, exist_ok=True)
     why = paseo_ph.config_problem()
@@ -156,7 +161,12 @@ def start(role: str, locks_dir: Path | None = None, agy: bool = False, note: str
         sid = uuid.uuid4().hex[:8]
         title = paseo_names.clevel(role)
         room = own_room(title)
-        brain = AGY if agy else {"model": model, "effort": paseo_ph.thinking(model, effort)}
+        if agy:
+            brain = AGY
+        elif codex:
+            brain = CODEX
+        else:
+            brain = {"model": model, "effort": paseo_ph.thinking(model, effort)}
         env = {"ORG_PASEO_CLEVEL": sid, "CXO_ROLE": role, "CXO_SESSION": "1", "CXO_SESSION_ID": sid}
         try:
             aid = paseo_ph.launch(sid, env=env, title=title, prompt=f"{first_prompt(role, sid)} {note}".strip(),
@@ -175,7 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("verb", choices=("start", "check"))
     ap.add_argument("--role", required=True)
     ap.add_argument("--session", help="check: the session that is starting")
-    ap.add_argument("--agy", action="store_true", help="start: on Gemini Helium medium, not on Claude")
+    group = ap.add_mutually_exclusive_group()
+    group.add_argument("--agy", action="store_true", help="start: on Gemini Helium medium, not on Claude")
+    group.add_argument("--codex", action="store_true", help="start: on Codex (requires org-codex-clevel-on)")
     ap.add_argument("--note", default="", help="start: one more line for the first message")
     args = ap.parse_args(argv)
     role = args.role.strip().lower()
@@ -188,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
             print(why, file=sys.stderr)
         return 1 if why else 0
     try:
-        got = start(role, agy=args.agy, note=args.note)
+        got = start(role, agy=args.agy, codex=args.codex, note=args.note)
     except Refused as e:
         print(f"paseo_clevel: {e}", file=sys.stderr)
         return 1

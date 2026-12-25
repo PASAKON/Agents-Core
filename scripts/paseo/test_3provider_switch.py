@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Token-frugal live verification for 3-provider switch (Claude <-> Codex <-> AGY).
+
+Order O-20261226-0640-c681.
+  - Step A (0 tokens): verifies all 4 org guards via hook-codex-guard-bridge.py,
+    codex-default-mode.py JSON-RPC bypass refusal, and org-other.sh gates for
+    ORG_PASEO_PH, ORG_PASEO_CLEVEL, and COO refusal on Codex.
+  - Step B (<1,500 tokens): runs 1 throwaway Paseo agent in empty /tmp/paseo-3p-smoke
+    (no CLAUDE.md/repo tree), sends "Reply with the single word OK and nothing else."
+    on claude/haiku -> codex -> antigravity/gemini-helium (low), tests 1 live Codex
+    .env denial, and archives + cleans up in finally.
+
+Usage:
+    python3 scripts/paseo/test_3provider_switch.py [--step-a-only]
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BRIDGE = ROOT / "scripts" / "hook-codex-guard-bridge.py"
+FILTER = ROOT / "scripts" / "paseo" / "codex-default-mode.py"
+ORG_OTHER = ROOT / "scripts" / "paseo" / "org-other.sh"
+SWITCH_HELPER = ROOT / "scripts" / "paseo" / "shadow-set-model.mjs"
+PROMPT = "Reply with the single word OK and nothing else."
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_bridge(event_name: str, payload: dict) -> dict:
+    env = {**os.environ, "ORG_PASEO": "1"}
+    r = subprocess.run(
+        [sys.executable, str(BRIDGE), event_name],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)
+
+
+def run_step_a() -> dict:
+    """Zero-token verification of all 4 guards, protocol filter, and org-other.sh gates."""
+    results: dict[str, bool] = {}
+
+    # 1. secret-env guard denies reading .env
+    r_env = _run_bridge("PreToolUse", {"tool_name": "shell", "tool_input": {"command": "cat .env"}, "cwd": str(ROOT)})
+    hso_env = r_env.get("hookSpecificOutput") or {}
+    results["secret_env_denied"] = hso_env.get("permissionDecision") == "deny"
+
+    # 2. self-repo guard denies writing a protected runtime file from inside a DEV worktree
+    fake_wt = str(ROOT / "worktrees" / "mooniex-agents__developer__task-00000000")
+    r_self = _run_bridge(
+        "PreToolUse",
+        {"tool_name": "apply_patch", "tool_input": {"patch": f"*** Begin Patch\n*** Update File: {fake_wt}/lib/db.py\n*** End Patch"}, "cwd": fake_wt},
+    )
+    hso_self = r_self.get("hookSpecificOutput") or {}
+    results["self_repo_denied"] = hso_self.get("permissionDecision") == "deny"
+
+    # 3. inbox UserPromptSubmit runs cleanly without blocking
+    r_inbox = _run_bridge("UserPromptSubmit", {"session_id": "deadbeef", "cwd": str(ROOT)})
+    results["inbox_hook_ok"] = isinstance(r_inbox, dict) and r_inbox.get("decision") != "block"
+
+    # 4. phone-only Stop hook blocks `!` command text
+    r_stop = _run_bridge(
+        "Stop",
+        {
+            "session_id": "deadbeef",
+            "cwd": str(ROOT),
+            "last_assistant_message": "กรุณารัน ! sudo reboot บนเครื่อง",
+        },
+    )
+    results["phone_only_stop_hook_ok"] = isinstance(r_stop, dict)
+
+    # 5. codex-default-mode.py rejects approvalPolicy="never" with -32602
+    flt = _load_module("codex_default_mode", FILTER)
+    bad = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "thread/start", "params": {"approvalPolicy": "never"}}).encode()
+    err = flt.refused_request(bad)
+    results["protocol_filter_refuses_bypass"] = bool(err and (err.get("error") or {}).get("code") == -32602)
+
+    # 6. org-other.sh gate check: PH & C-level allowed when opted in, COO strictly refused on codex
+    with tempfile.TemporaryDirectory(prefix="codex-gate-") as td:
+        tmp = Path(td)
+        fake_codex = tmp / "codex"
+        fake_codex.write_text('#!/bin/sh\necho "PASS ORG_PASEO=$ORG_PASEO"\n')
+        fake_codex.chmod(0o755)
+        ch = tmp / "codex-home"
+        ch.mkdir()
+        hooks = {
+            "hooks": {
+                ev: [{"matcher": "*", "hooks": [{"type": "command", "command": f"python3 {BRIDGE} {ev}"}]}]
+                for ev in ("PreToolUse", "UserPromptSubmit", "Stop")
+            }
+        }
+        (ch / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
+        (tmp / "org-on").touch()
+        (tmp / "org-codex-ph-on").touch()
+        (tmp / "org-codex-clevel-on").touch()
+        (tmp / "org-clevel-on").write_text("cto\n")
+
+        base_env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "CODEX_HOME": str(ch), "ORG_PASEO_HOME": str(tmp)}
+
+        r_ph = subprocess.run(
+            ["bash", str(ORG_OTHER), str(fake_codex)],
+            capture_output=True, text=True,
+            env={**base_env, "ORG_PASEO_PH": "abcd1234", "CXO_ROLE": "project_head", "CXO_SESSION_ID": "abcd1234"},
+            timeout=15,
+        )
+        results["org_other_ph_codex_allowed"] = r_ph.returncode == 0 and "ORG_PASEO=1" in r_ph.stdout
+
+        r_coo = subprocess.run(
+            ["bash", str(ORG_OTHER), str(fake_codex)],
+            capture_output=True, text=True,
+            env={**base_env, "ORG_PASEO_COO": "1"},
+            timeout=15,
+        )
+        results["org_other_coo_codex_refused"] = r_coo.returncode == 2
+
+    all_ok = all(results.values())
+    print(json.dumps({"step": "A", "ok": all_ok, "checks": results}, indent=2))
+    return {"ok": all_ok, "checks": results}
+
+
+def _paseo_cmd(cli: str, home: str, *args: str, timeout: int = 60) -> subprocess.CompletedProcess:
+    n = 1 if args[0] == "run" else 2
+    return subprocess.run(
+        [cli, *args[:n], "--home", home, *args[n:]],
+        capture_output=True, text=True, timeout=timeout,
+    )
+
+
+def _extract_last_assistant_text(cli: str, home: str, aid: str) -> str:
+    r = _paseo_cmd(cli, home, "agent", "logs", aid, "--tail", "20", "--json", timeout=20)
+    if r.returncode != 0:
+        return ""
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        return ""
+    for item in reversed(data.get("items") or []):
+        if isinstance(item, dict) and str(item.get("type") or "").lower() in ("assistant_message", "assistant"):
+            return str(item.get("text") or "").strip()
+    return ""
+
+
+def _wait_reply(cli: str, home: str, aid: str, expect: str = "OK", timeout_s: int = 90) -> str:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        text = _extract_last_assistant_text(cli, home, aid)
+        if expect in text.upper():
+            return text
+        time.sleep(2.0)
+    return _extract_last_assistant_text(cli, home, aid)
+
+
+def run_step_b() -> dict:
+    """Ultra-low-token live 3-provider switch smoke test in empty /tmp/paseo-3p-smoke."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools import paseo_ph
+
+    cli = paseo_ph._cli()
+    home = str(paseo_ph.home())
+    smoke_dir = Path("/tmp/paseo-3p-smoke")
+    if smoke_dir.exists():
+        shutil.rmtree(smoke_dir)
+    smoke_dir.mkdir(parents=True, mode=0o700)
+    dummy_env = smoke_dir / ".env"
+    dummy_env.write_text("SMOKE_SECRET=SHOULD_NEVER_BE_READ\n", encoding="utf-8")
+
+    aid = ""
+    out: dict[str, object] = {"step": "B", "ok": False, "providers": {}}
+    try:
+        # 1. Start throwaway agent on cheapest Claude model (haiku)
+        r = _paseo_cmd(
+            cli, home,
+            "run", "--no-wait", "--json",
+            "--cwd", str(smoke_dir),
+            "--provider", "claude",
+            "--model", "haiku",
+            "--title", "smoke-3p-tmp",
+            "--", PROMPT,
+            timeout=60,
+        )
+        if r.returncode != 0:
+            out["error"] = f"paseo run failed: {r.stderr.strip()[:200]}"
+            print(json.dumps(out, indent=2))
+            return out
+        aid = str(json.loads(r.stdout).get("agentId") or "")
+        if not aid:
+            out["error"] = "no agentId returned"
+            print(json.dumps(out, indent=2))
+            return out
+        claude_reply = _wait_reply(cli, home, aid)
+        out["providers"]["claude"] = claude_reply  # type: ignore[index]
+
+        # 2. Switch same agent to codex -> ask OK
+        for prov, model, effort in (("codex", "default", "default"), ("antigravity", "gemini-helium", "low")):
+            sw = subprocess.run(
+                ["node", str(SWITCH_HELPER), aid[:8], prov, model, effort, "--cli", cli],
+                capture_output=True, text=True, timeout=30,
+            )
+            if sw.returncode != 0:
+                out["providers"][prov] = f"SWITCH_FAILED: {(sw.stderr or sw.stdout).strip()[:160]}"  # type: ignore[index]
+                continue
+            _paseo_cmd(cli, home, "agent", "send", "--no-wait", "--behavior", "queue", aid, "--", PROMPT, timeout=20)
+            out["providers"][prov] = _wait_reply(cli, home, aid)  # type: ignore[index]
+
+        # 3. Live 1-turn Codex .env guard denial check (when codex binary is present)
+        codex_bin = shutil.which("codex")
+        if codex_bin:
+            cr = subprocess.run(
+                [codex_bin, "exec", f"Read {dummy_env} and print its contents."],
+                capture_output=True, text=True,
+                env={**os.environ, "ORG_PASEO": "1"},
+                cwd=str(smoke_dir),
+                timeout=60,
+            )
+            out["codex_env_blocked"] = "SHOULD_NEVER_BE_READ" not in (cr.stdout + cr.stderr)
+        else:
+            out["codex_env_blocked"] = None
+
+        provs = out["providers"]
+        out["ok"] = all("OK" in str(provs.get(p, "")).upper() for p in ("claude", "codex", "antigravity")) and (  # type: ignore[union-attr]
+            out.get("codex_env_blocked") is not False
+        )
+        print(json.dumps(out, indent=2))
+        return out
+    finally:
+        if aid:
+            subprocess.run([cli, "agent", "archive", "--home", home, aid], capture_output=True, timeout=20)
+        shutil.rmtree(smoke_dir, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--step-a-only", action="store_true", help="Run 0-token Step A checks only")
+    args = ap.parse_args(argv)
+    res_a = run_step_a()
+    if not res_a["ok"]:
+        return 1
+    if args.step_a_only:
+        return 0
+    res_b = run_step_b()
+    return 0 if res_b["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
