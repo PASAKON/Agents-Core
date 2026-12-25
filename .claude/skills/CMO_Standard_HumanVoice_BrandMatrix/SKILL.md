@@ -55,7 +55,7 @@ Defines the bilingual (**Thai & English**) anti-AI-slop writing standard across 
 ### 3. Medium-Specific Rules (TikTok Video · Facebook Post · Chat · Formal Docs)
 
 1. **On-Screen Video Text (TikTok / Reels / Shorts / YouTube):**
-   - **1 Second = 1 Single Focus (`CMO_Standard_MYPASAKON_NeonDNA`):** max `1` visual focal window + `1` pill tag (`1–3` words) + `1` single-line subtitle (`2–4` words for fast reels; clean lower-third for lakorn). Never stack 5–7 boxes or English paragraphs on a `9:16` screen.
+   - **1 Second = 1 Single Focus (`CMO_Procedure_MYPASAKON_Cut`):** max `1` visual focal window + `1` pill tag (`1–3` words) + `1` single-line subtitle (`2–4` words for fast reels; clean lower-third for lakorn). Never stack 5–7 boxes or English paragraphs on a `9:16` screen.
    - **TTS Script vs Screen Display (`CMO_Standard_BlackLiquidity_Script`):** TTS input scripts transliterate Latin brands (`วิกิเอฟเอ็กซ์`) and close up Thai numbers (`เก้าพันแปดร้อยยี่สิบห้า`); on-screen captions map back to real brand names (`WikiFX`, `Claude Code`, `XAUUSD`) and Arabic numerals (`9,825`).
    - **HTML/HyperFrames/PIL Only:** zero AI-baked text on video/poster plates (`ALL_Rules_HumanVoice` rule 3); measure face/chin safe areas before placing captions.
 2. **Facebook Posts & Public Social Copy:**

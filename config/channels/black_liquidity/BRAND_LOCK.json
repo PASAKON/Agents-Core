@@ -1,0 +1,77 @@
+{
+  "schema_version": "1.0",
+  "channel": "black_liquidity",
+  "engine": "hyperframes",
+  "hyperframes_version": "0.8.40",
+  "canvas": {
+    "w": 1080,
+    "h": 1920,
+    "fps": 30
+  },
+  "palette": {
+    "ink": "#07080A",
+    "red": "#E0202F",
+    "neon": "#FF2D40",
+    "white": "#F4F6F7",
+    "yellow": "#F4DF14",
+    "muted": "#98A0A8"
+  },
+  "fonts": {
+    "template_dir": ".claude/skills/CMO_Procedure_BlackLiquidity_Cut/template/assets/fonts",
+    "primary_family": "Kanit",
+    "display_family": "Archivo",
+    "require_thai_nb_wrap": true
+  },
+  "hud": {
+    "brand_bug_right": 125,
+    "brand_bug_top": 310,
+    "brand_bug_height": 60,
+    "no_shadow_on_real_footage": true,
+    "footer_legal_y": 1430,
+    "footer_legal_text": "เนื้อหาเพื่อการศึกษา ไม่ใช่คำแนะนำหรือการชักชวนลงทุน - การลงทุนมีความเสี่ยง"
+  },
+  "redzone": {
+    "safe_x": [
+      120,
+      840
+    ],
+    "safe_y_top": 252,
+    "right_rail_block": {
+      "x_min": 840,
+      "y_range": [
+        900,
+        1789
+      ]
+    },
+    "bottom_block_y": [
+      1500,
+      1870
+    ]
+  },
+  "audio": {
+    "lufs_range": [
+      -16.5,
+      -11.5
+    ],
+    "target_lufs": -15.4,
+    "max_true_peak_dbtp": -1.0,
+    "tts_model": "fal-ai/gemini-3.8-flash-tts",
+    "tts_max_chunk_s": 45
+  },
+  "hashtags": {
+    "ai_cap": 4,
+    "slot_1": "#BLACKLIQUIDITY"
+  },
+  "global_banned_patterns": [
+    "https?://",
+    "bit\\.ly",
+    "clicks\\.pipaffiliates",
+    "exnessaffiliates",
+    "exnessonelink",
+    "mooniex\\.com",
+    "linktr\\.ee",
+    "\\b898DY\\b",
+    "\\bQPHQ7\\b"
+  ],
+  "notes": "Pending appendix feedback from BL Mac room 1ec08f78 (woken 2026-12-25T20:23Z)."
+}

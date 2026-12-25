@@ -1,6 +1,6 @@
 # MYPASAKON editing modules
 
-Use CMO's HyperFrames project as the implementation reference. On Contabo it lives at `/opt/MoonieXHQ/Work/bitunix-ep34/module-demo/`: `PALETTE.md`, `build.py`, `compositions/` and `MODULE-DEMO.mp4`. For shipped Bitunix adaptations use the `ep3/v5` and `ep4/v5` compositions and compare against EP3 v10 and EP4 v11. The demo labels and placements require reconciliation against those later exports before reuse.
+Use `config/channels/mypasakon/BRAND_LOCK.json`, `config/channels/mypasakon/GOLDEN_CARD.md`, and `tools/mypasakon_engine.py` as the current canonical implementation. *(Verified 2026-12-25: legacy `/opt/MoonieXHQ/Work/bitunix-ep34/module-demo/` does not exist on Contabo; historical EP3 v10 / EP4 v11 masters live on private Drive.)*
 
 | Zone / reference | Choose for | Inputs and checks |
 |---|---|---|

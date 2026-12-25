@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MoonieX Episode Spec v1.0",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "channel",
+    "episode_id",
+    "is_sponsored",
+    "header_date",
+    "presenter_preset_id",
+    "master_audio",
+    "cues_file",
+    "sfx_events",
+    "beats"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "channel": { "enum": ["mypasakon", "black_liquidity"] },
+    "episode_id": { "type": "string", "minLength": 2 },
+    "is_sponsored": { "type": "boolean" },
+    "header_date": { "type": "string", "pattern": "^[0-9]{2} [A-Z]{3} [0-9]{2}$" },
+    "partner_logo": { "type": ["string", "null"] },
+    "presenter_preset_id": { "type": "string", "minLength": 2 },
+    "client_banned_words": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "master_audio": { "type": "string", "minLength": 1 },
+    "bgm_audio": { "type": ["string", "null"] },
+    "cues_file": { "type": "string", "minLength": 1 },
+    "description_file": { "type": ["string", "null"] },
+    "sfx_events": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["t_s", "sfx_id", "anchor"],
+        "properties": {
+          "t_s": { "type": "number", "minimum": 0 },
+          "sfx_id": { "type": "string", "minLength": 1 },
+          "sfx_path": { "type": "string" },
+          "peak_time_ms": { "type": "number", "minimum": 0 },
+          "gain_db": { "type": "number" },
+          "anchor": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "flow_edits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["orig", "edited", "beat_id"],
+        "properties": {
+          "orig": { "type": "string", "minLength": 1 },
+          "edited": { "type": "string", "minLength": 1 },
+          "beat_id": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "beats": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "archetype",
+          "start_s",
+          "end_s",
+          "source",
+          "source_sha256",
+          "source_range_s",
+          "source_type"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "archetype": {
+            "enum": [
+              "torn_paper_hook",
+              "full_bleed_footage",
+              "reflect_narrow_screen",
+              "rvm_shrink_composite",
+              "headroom_card",
+              "smart_zoom_desktop",
+              "bar_chart_motion",
+              "centered_presenter_ring",
+              "centered_cta"
+            ]
+          },
+          "start_s": { "type": "number", "minimum": 0 },
+          "end_s": { "type": "number", "exclusiveMinimum": 0 },
+          "source": { "type": "string", "minLength": 1 },
+          "source_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "source_range_s": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number", "minimum": 0 }
+          },
+          "source_type": {
+            "enum": [
+              "presenter_aroll",
+              "real_footage",
+              "screen_record",
+              "ai_broll",
+              "motion_canvas"
+            ]
+          },
+          "preset_id": { "type": "string" },
+          "privacy_verified_1fps": { "type": "boolean" },
+          "headline": { "type": "string", "maxLength": 48 },
+          "caption_emphasis": { "type": "string", "maxLength": 64 },
+          "chart_data": { "type": "object" },
+          "box_override": {
+            "type": "object",
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "w": { "type": "number" },
+              "h": { "type": "number" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

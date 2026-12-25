@@ -19,7 +19,7 @@ Defines the unified **Global Low-Text Imperial Emerald-Jade & Burnished Gold** v
 ## When to invoke / when NOT to
 
 - **Invoke** whenever building thumbnails/covers, episode `Topics` (`Titles`), channel banners, descriptions, character introduction nameplates, time-jump divider screens, `EP01` Prologue framing, `EP02+` Recap framing, channel watermarks, or endframes for **Jade Tally (`@JadeTally`)**.
-- **Do NOT invoke** for `MYPASAKON` (`CMO_Standard_MYPASAKON_NeonDNA`), `BLACK LIQUIDITY` (`CMO_Workflow_BlackLiquidity`), or `ILAG` moral drama (`CTO_ILAG_LakornTheme`).
+- **Do NOT invoke** for `MYPASAKON` (`CMO_Procedure_MYPASAKON_Cut`), `BLACK LIQUIDITY` (`CMO_Workflow_BlackLiquidity`), or `ILAG` moral drama (`CTO_ILAG_LakornTheme`).
 - **Refusal precondition:** Refuse to ship any Jade Tally cover, metadata pack, or episode overlay if:
   1. Any channel UI element uses **blue/navy** (`#1E2D52`, `#1D54C4`) instead of the **Jade Tally Emerald-Green & Imperial Gold palette**;
   2. Any video overlay or nameplate is Thai-centric or cluttered with long role sentences instead of **Global Low-Text**;

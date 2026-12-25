@@ -147,6 +147,7 @@ person, stop. Do not send. Re-run `open`, or hand it back to the CEO.
 |---|---|---|
 | **Oikill** | editor on «Sorry, Sir» | pinned 2026-09-12. Adds the Higgsfield watermark + packshot himself. |
 | **Mark Thanabodee** | CEO contact | photos of Central Suratthani sent 2026-09-12. |
+| **G.** | CEO's review inbox: he forwards from it | client review clips go here as text + Drive link, not as a video file (CEO 2026-12-24). |
 
 Add a row when a new person is messaged, so the next session does not have to
 guess who a name belongs to.
@@ -193,3 +194,5 @@ same command returned `OK sent` while nothing had been sent at all.
   the foreground, photographs the header and sends `{ENTER}`, with no click. Files: restore the LINE window and
   `MoveWindow` it to 1500x960 so the paperclip row is visible, click the paperclip, paste the full path into
   File name and press Enter. A PDF arrives as a file card (20.4 MB worked, expires after 7 days) · status: pending
+- 2026-12-24 [COSTLY] Workflow 1/3: `open "G."` left an OpenChat group open; typing the name into the chat search with `winbox-desktop.sh paste` and clicking the one result worked. `send` reported "paste did not land" for a 4-line message that had landed; do not re-run it (double text): check by eye, then press Enter alone · evidence: cmo-e785343f, 17:15 TH · status: pending
+- 2026-12-25 [WRONG] §The commands — on winbox 1920x1080 maximized LINE (`1936x1048`), `line-send.ps1 -Mode open` clicks `$W * 0.229` (~435px) which misses the left search box, and row 1 `0.2465` misses the chat list. Verified working: `winbox-desktop.sh paste search_g.txt 200 82 --all && sleep 2 && click 200 168 && winbox-line-send.sh peek` (composer empty center `(427, 932)` / `1386,935`) · evidence: RUN-20261225-1350-f6d8, RUN-20261225-1352-dc8e, line-send.ps1:218-224 · status: pending
