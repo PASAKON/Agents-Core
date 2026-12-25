@@ -143,9 +143,7 @@ def _read_owner(sid: str, locks_dir: Path) -> tuple[str, str]:
         raise Refused(f"invalid owner record in {path.name}: {raw!r}")
     lane, old_sid = parsed
     current_sid = current_lane_clevel(lane, locks_dir)
-    if not current_sid:
-        raise Refused(f"no single current C-level session found for lane {lane} (recorded {old_sid})")
-    return lane, current_sid
+    return lane, current_sid or old_sid
 
 
 def _engine(project: str, info: dict) -> tuple[str, str | None, str | None, str]:
