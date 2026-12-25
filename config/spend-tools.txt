@@ -74,3 +74,11 @@ scripts/line_autopost/gen_week.py --max-usd
 # Champa paid submit (Veo 3.1 Quality, 55 credits a clip, 10 fixed prompts). Reads the price on the create
 # button before each click, stops before the cap, checks the balance drop, ledgers before clicking.
 scripts/champa/champa_paid.py --max-credits
+
+# Flow Video Edit card: edits 1-4 clips from a sha256-pinned job file using this commit's flow_edit.py
+# (sha256-checked on winbox before exec; holds C:\mooniex\flowcard\exclusive.lock). Reads Flow's own
+# live credit cost after typing the prompt, fsyncs the reserve to the per-job ledger before the single
+# click site, counts every clicked clip at its full price even on failure, checks balance before/after,
+# and stops if balance drop > price or cap would be exceeded. Worst case on SIGKILL mid-click: one
+# in-flight clip already clicked may finish on Flow at its quoted price (no retry, no next clip).
+tools/flow_edit_card.py --max-credits
