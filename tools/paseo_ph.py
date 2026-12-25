@@ -270,13 +270,15 @@ def thinking(model: str | None, effort: str | None) -> str | None:
 
 def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
            effort: str | None = None, locks_dir: Path | None = None, role: str = PH, cwd: Path = ROOT,
-           provider: str = "claude", mode: str = "auto") -> str:
+           provider: str = "claude", mode: str = "auto", workspace: str | None = None) -> str:
     """Start the agent and record it in the claim file. Returns the agent id."""
     path = claim_path(sid, locks_dir, role)
     _write_claim(path, f"label:{sid}")
     args = ["run", "--no-wait", "--json", "--cwd", str(cwd), "--provider", provider,
             "--mode", mode, "--title", title,
             "--label", f"org.sid={sid}", "--label", f"org.role={role}"]
+    if workspace:
+        args += ["--workspace", workspace]
     if model:
         args += ["--model", model]
     if effort:
