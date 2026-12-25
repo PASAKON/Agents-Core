@@ -82,3 +82,12 @@ scripts/champa/champa_paid.py --max-credits
 # before/after and stops if balance drop > price or cap would be exceeded. Worst case after a lost
 # connection: the one clip already confirmed may finish on Flow at its quoted price (no retry, no next clip).
 tools/flow_edit_card.py --max-credits
+
+# ElevenLabs TTS card: stdlib-only, starts zero child processes, verifies raw job JSON bytes against
+# --job-sha256 before parsing, prices each chunk at 1 char = 1 credit across an explicit model allowlist,
+# fsyncs the attempt row to <job_stem>.ledger.jsonl and creates <out_dir>/<id>.sent (O_CREAT|O_EXCL) before
+# each POST to api.elevenlabs.io (no redirects, unredirected xi-api-key header). Stops before exceeding
+# --max-credits (exit 3), records any character-cost header overrun as extra_credits, stops immediately on
+# 401/403 or after 2 consecutive HTTP 5xx, and refuses orphan .sent locks without non-empty .mp3.
+# Worst case on a lost connection or overrun: one in-flight chunk may be billed by ElevenLabs (no retry).
+tools/elevenlabs_tts.py --max-credits
