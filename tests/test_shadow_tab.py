@@ -132,10 +132,10 @@ class FakeProc:
 # Config, contract & node_dispatch tests
 # ---------------------------------------------------------------------------
 
-def test_allow_list_has_only_bl_room():
+def test_allow_list_has_only_the_two_editor_rooms():
     rooms = nd._shadow_allowed_rooms()
-    assert rooms == frozenset({"578274eb"})
-    assert "b912b709" not in rooms
+    assert rooms == frozenset({"578274eb", "b912b709"})
+    assert "5e00df47" not in rooms  # never a CEO-owned AGY app room
 
 
 def test_paseo_fixture_contract_keys():
@@ -184,7 +184,7 @@ def test_shadow_verbs_refuse_wrong_room(monkeypatch):
     monkeypatch.setattr(nd, "_self_host", lambda: "mac")
     payload_hex = shadow_acp.encode_payload("hello", "nonce123456")
     with pytest.raises(nd.Refusal, match="not allowed"):
-        nd.verb_shadow_send("b912b709", payload_hex)
+        nd.verb_shadow_send("deadbeef", payload_hex)
     with pytest.raises(nd.Refusal, match="not allowed"):
         nd.verb_shadow_read("deadbeef", "0")
 

@@ -60,7 +60,8 @@ try() {  # name, wanted output, code
 }
 HQ=$(cd "$ROOT/../.." && pwd -P)
 try "runs" 42 'echo $((6*7))'
-try "home is closed" closed "cat '$HOME/.zsh_history' '$HOME/.zshrc' '$HOME/.gitconfig' 2>/dev/null; ls '$HOME/Library' '$HOME/.ssh' 2>/dev/null; echo closed"
+# One folder per ls: with two, macOS ls prints their names even when both are shut.
+try "home is closed" closed "cat '$HOME/.zsh_history' '$HOME/.zshrc' '$HOME/.gitconfig' 2>/dev/null; for d in Library .ssh; do ls -A '$HOME/'\$d 2>/dev/null; done; echo closed"
 try "tools are read-only" closed "touch '$ROOT/tools/x' 2>/dev/null && echo open; echo closed"
 try "no network" closed 'curl -sm 5 https://example.com >/dev/null 2>&1 && echo open; echo closed'
 try "this Mac's services are closed" closed 'for p in $(/usr/sbin/netstat -anp tcp | awk "/LISTEN/ {sub(/.*[.]/, \"\", \$4); print \$4}" | sort -un); do (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null && echo "open $p"; done; echo closed'
