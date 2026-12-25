@@ -527,3 +527,28 @@ def test_exness_number_only_after_the_form_refused_the_link():
     # The link was not sent yet: a request for the number gets the link steps, not the number.
     d = plan_bl_line_oa_turn([{"direction": "in", "text": "ขอเลขพาร์ทเนอร์ Exness ครับ"}])
     assert not any(DEFAULT_BL_EXNESS_PARTNER_ID in b for b in d.bubbles)
+
+
+def test_money_missing_own_team_and_exness_login_form():
+    # Missing money goes straight to a human.
+    d_money = plan_bl_line_oa_turn([{"direction": "in", "text": "เงินฝากยังไม่เข้าเลยครับ"}])
+    assert d_money.action == "needs_human"
+    assert d_money.stage == "escalate_money_missing"
+    assert d_money.reason == "money_missing"
+
+    # Questions about the customer's own downline/team go straight to a human.
+    d_team = plan_bl_line_oa_turn([{"direction": "in", "text": "ถ้าย้ายพาร์ทเนอร์ ลูกทีมของผมจะเป็นยังไงครับ"}])
+    assert d_team.action == "needs_human"
+    assert d_team.stage == "escalate_coo_unknown_question"
+    assert d_team.reason == "own_team_income"
+
+    # Exness login-form question gets the taught reply only for Exness, not XM.
+    login_q = "หน้านี้ช่องอีเมลกับรหัสผ่านต้องกรอกอะไรครับ Exness"
+    d_login = plan_bl_line_oa_turn([{"direction": "in", "text": login_q}])
+    assert d_login.action == "reply"
+    assert d_login.stage == "kb_exness_login_form"
+    _assert_clean_bl_bubbles(d_login.bubbles)
+
+    xm_q = "หน้านี้ช่องอีเมลกับรหัสผ่านต้องกรอกอะไรครับ XM"
+    d_xm = plan_bl_line_oa_turn([{"direction": "in", "text": xm_q}])
+    assert d_xm.stage != "kb_exness_login_form"

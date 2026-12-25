@@ -768,3 +768,35 @@ def test_goal_watchdog_line_message_needs_the_real_record(tmp_path: Path) -> Non
     res = _default_deliver_message(platform="line_oa", channel_slug="black_liquidity", platform_user_id="U1",
                                    display_name="x", text="สวัสดีครับ", live_send=True, care_state_dir=tmp_path)
     assert res["code"] == "no_line_record" and list(tmp_path.iterdir()) == []
+
+
+def test_line_oa_followup_batch_opens_relay_on_logout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bl_db = tmp_path / "care_bl_logout.db"
+    t0 = datetime(2026, 12, 18, 10, 0, tzinfo=timezone.utc)
+    conn, outbox, _ = care_outbox.open_runtime(bl_db, account_slug="black_liquidity")
+    try:
+        care_runner._ensure_auxiliary_tables(conn)
+        outbox.set_flag(care_outbox.SENDER_ENABLED_FLAG, "true")
+        care_runner.record_care_outbound_for_followup(
+            conn,
+            customer_id="U_BL_LOGOUT_1",
+            display_name="BL Logout",
+            out_texts=["สวัสดีครับ"],
+            now_utc=t0,
+        )
+    finally:
+        conn.close()
+
+    relay_calls: list[int] = []
+    monkeypatch.setattr(care_runner, "_auto_open_winbox_oa_relay_request", lambda: relay_calls.append(1))
+    res = care_runner.run_line_oa_followup_batch(
+        db_path=bl_db,
+        account_slug="black_liquidity",
+        live_send=True,
+        force_outside_hours=True,
+        read_oa_fn=lambda *args, **kw: {"ok": True, "last_direction": "out"},
+        drain_fn=lambda **_kw: {"ok": True, "outcomes": {"1": "deferred_logged_out"}},
+        clock_fn=lambda: t0 + timedelta(hours=25),
+    )
+    assert res["followed_up_count"] == 1
+    assert relay_calls == [1]

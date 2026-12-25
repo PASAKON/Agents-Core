@@ -2193,6 +2193,10 @@ def run_line_oa_followup_batch(
             )
         else:
             drain_res = drain_fn(db_path=eff_db_path, live=True, coo_box=coo_box)
+        if isinstance(drain_res, dict) and any(
+            str(v) == "deferred_logged_out" for v in (drain_res.get("outcomes") or {}).values()
+        ):
+            _auto_open_winbox_oa_relay_request()
 
     return {
         "ok": True,
