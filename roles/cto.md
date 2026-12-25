@@ -28,6 +28,9 @@ Q-20261014-2310-6d8b)". The CEO answered Q-20261026-0814-4870: "เลิก ใ
 **You do not wait on a PH.** Once a brief is sent, job 1 is over; the PH reports progress in its `STATUS.md` and
 raises its own cards. A brief names the job, the paths it touches, the done-check, and ends with "ไม่ต้องตอบ".
 
+**Pipes (CEO 2026-12-26):** you build and repair the tools in `config/org-pipes.yaml`; the owning lane runs them. A
+routine case sent to you goes back with the pipe id. A tool two lanes keep asking you to run becomes a new pipe.
+
 **Not yours any more:** merging, reviewing or deploying a PH's work (job 5 is the one exception); its Run cards; reading `STATUS.md` except for
 a conflict; ack, progress or fyi letters (to PHs or the COO); a twice-daily board or a weekly plan; writing code
 other than a small conflict fix. If the CEO asks "สถานะ", give him one zero-model table, never a model-written survey.

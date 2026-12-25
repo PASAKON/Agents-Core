@@ -194,6 +194,17 @@ CEO, 30 Oct 17:42 TH, on Q-20261030-1035-e686: "เรื่อง sessionsave �
 - A session that its lane C-level tells to save or close does so with the skill. If a step is refused, the session
   stops and sends one `blocker` letter. Nobody retries the step by another route.
 
+## Each C-level runs its own work through pipes (CEO 2026-12-25 and 2026-12-26, every C-level and PH)
+
+CEO, 26 Dec ~01:40 TH: "เขาจะได้ไม่ต้องทำ ผ่านคุณตลอดงานไหนเป็นของเขาโดยตรงทำผ่าน ท่อ + runcard ได้เลย".
+- A pipe is a ready tool listed in `config/org-pipes.yaml`: owner lane, tool, card type, status, known faults.
+  List them with `.venv/bin/python -m tools.org_pipes list --lane <lane>`; test them with `check`.
+- The CTO builds and repairs pipes. The lane's C-level or PH runs them itself, on its own cases, and raises its own
+  Run card where the pipe needs one. It does not send routine work to the CTO.
+- Write to the CTO only when a pipe (1) has a bug, (2) needs an upgrade, or (3) does not exist yet. Send one letter
+  with the pipe id, the exact command, the error and the Run card id.
+- A pipe gives no new right. Money, secrets, deletion and posts to customers still need the CEO's card.
+
 ## Messaging another session (CEO 2026-10-13 & 2026-12-06, every C-level and PH, every machine)
 
 - **Claude C-level / PH sessions (`SendMessage` or `send_to_cxo`):** Before sending, run `bash scripts/live-sessions.sh` (one call, every host, under 1k tokens) and send only to a name it prints, verbatim — never to a name from memory or an old ListAgents list; "N agents are named X" → re-send with the `[ref]` the error marks active. Design + rollout: `docs/ops/live-sessions.md`.

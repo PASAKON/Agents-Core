@@ -57,9 +57,38 @@ pipes:
     owner_lane: cmo
     tool: tools/flow_edit_card.py
     card: custom
-    status: in_repair
+    status: working
     probe: ["python3", "tools/flow_edit_card.py", "--help"]
-    known_faults: "Live tile/search/prompt selectors updated in PR #1122"
+    known_faults: "10 of 12 cards failed on 25 Dec before the fixes; the last one finished. Dry-run first"
+
+  - id: cmo-fal-tts
+    name: Fal voice (capped)
+    owner_lane: cmo
+    tool: tools/fal_tts.py
+    card: spend
+    args_note: "--max-usd"
+    status: working
+    probe: ["python3", "tools/fal_tts.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-tiktok-draft
+    name: TikTok upload to Draft
+    owner_lane: cmo
+    tool: tools/tiktok_post.py
+    card: post
+    args_note: "post --draft only; the CEO publishes in the app"
+    status: working
+    probe: ["python3", "tools/tiktok_post.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-episode-kit
+    name: Episode archive to Drive and pull back
+    owner_lane: cmo
+    tool: tools/episode_kit.py
+    card: update
+    status: working
+    probe: ["python3", "tools/episode_kit.py", "--help"]
+    known_faults: ""
 
   - id: cmo-telegram-cover-push
     name: Telegram cover and description push from Contabo
