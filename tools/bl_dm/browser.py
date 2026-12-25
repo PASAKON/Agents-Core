@@ -30,9 +30,11 @@ from typing import Any, Iterable, Sequence
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-DEFAULT_CDP = "http://127.0.0.1:9282"
-DEFAULT_HOME_LOCK_KEY = "home:contabo:9282"
-DEFAULT_STATE_DIR = Path("/opt/MoonieXHQ/Work/bl-dm/state")
+from tools.bl_dm.channel import ChannelSettings, DEFAULT_CHANNEL
+
+DEFAULT_CDP = DEFAULT_CHANNEL.cdp_url
+DEFAULT_HOME_LOCK_KEY = DEFAULT_CHANNEL.home_lock_key
+DEFAULT_STATE_DIR = DEFAULT_CHANNEL.state_dir
 # Direct chat frame URL loads the messages UI without the bloated Business Suite outer shell,
 # while `is_chat_frame_url` and `_resolve_chat_root` still support iframe mode when redirected.
 MESSAGES_URL = "https://www.tiktok.com/messages?allow_label=true&lang=en&scene=business"
@@ -674,14 +676,24 @@ def _json_keys(response: Any) -> list[str]:
         return []
 
 
-def home_lock_key_for(cdp_url: str = DEFAULT_CDP, config: dict[str, Any] | None = None) -> str:
+def home_lock_key_for(
+    cdp_url: str | None = None,
+    config: dict[str, Any] | None = None,
+    *,
+    channel: ChannelSettings | None = None,
+) -> str:
     """Resolve the `home:<host>:<port>` lock key for a CDP endpoint (default `home:contabo:9282`)."""
+    ch = channel or DEFAULT_CHANNEL
     browser_cfg = (config or {}).get("browser") or {}
     configured = str(browser_cfg.get("home_lock_key") or "").strip()
     if configured:
         return configured
-    parsed = urlsplit(cdp_url or DEFAULT_CDP)
-    port = parsed.port or 9282
+    effective_cdp = cdp_url if cdp_url is not None else ch.cdp_url
+    parsed = urlsplit(effective_cdp)
+    if parsed.port is None or parsed.port == ch.cdp_port:
+        if cdp_url is None or effective_cdp == ch.cdp_url:
+            return ch.home_lock_key
+    port = parsed.port or ch.cdp_port
     raw_host = (os.environ.get("ORG_HOST") or "contabo").strip().lower()
     host = re.sub(r"[^a-z0-9]", "", raw_host)[:24] or "contabo"
     return f"home:{host}:{port}"
@@ -691,15 +703,16 @@ class BlDmBrowser:
     """The DM driver. One instance per run; `dry_run=True` (the default) never types and never sends.
 
     `page` is injectable so tests drive the whole class against synthetic HTML with no browser and no
-    network; the live path takes the `tools/home_lock.py` lock (`home:contabo:9282`) before
+    network; the live path takes the `tools/home_lock.py` lock (default `home:contabo:9282`) before
     connecting to the Browser Home over CDP and releases it in `close()` / `__exit__`.
     """
 
     def __init__(
         self,
         *,
-        cdp_url: str = DEFAULT_CDP,
-        state_dir: str | Path = DEFAULT_STATE_DIR,
+        channel: ChannelSettings | None = None,
+        cdp_url: str | None = None,
+        state_dir: str | Path | None = None,
         dry_run: bool = True,
         page: Any = None,
         config: dict[str, Any] | None = None,
@@ -710,18 +723,21 @@ class BlDmBrowser:
         own_tab: bool = False,
         home_lock_key: str | None = None,
         lock_owner: str | None = None,
-        lock_purpose: str = "bl_dm",
+        lock_purpose: str | None = None,
         lock_wait_s: float = 0.0,
     ) -> None:
-        self.cdp_url = cdp_url
-        self.state_dir = Path(state_dir)
+        self.channel = channel or DEFAULT_CHANNEL
+        effective_cdp = cdp_url if cdp_url is not None else self.channel.cdp_url
+        effective_state_dir = state_dir if state_dir is not None else self.channel.state_dir
+        self.cdp_url = effective_cdp
+        self.state_dir = Path(effective_state_dir)
         self.dry_run = bool(dry_run)
         self.page = page
         self.config = config or {}
         browser_cfg = (self.config.get("browser") or {}) if isinstance(self.config, dict) else {}
         self.self_handle = (
-            str(browser_cfg.get("self_handle") or "black_liquidity").strip().lstrip("@")
-            or "black_liquidity"
+            str(browser_cfg.get("self_handle") or self.channel.self_handle).strip().lstrip("@")
+            or self.channel.self_handle
         )
         self.env = os.environ if env is None else env
         self.rng = rng or random.Random(7)
@@ -731,9 +747,9 @@ class BlDmBrowser:
         # when this was added, 2026-12-17). It is never the default: a live send must reuse the tab
         # the human signed in on, and the lock holder decides who drives it.
         self.own_tab = bool(own_tab)
-        self.home_lock_key = home_lock_key or home_lock_key_for(cdp_url, self.config)
+        self.home_lock_key = home_lock_key or home_lock_key_for(effective_cdp, self.config, channel=self.channel)
         self.lock_owner = lock_owner
-        self.lock_purpose = lock_purpose
+        self.lock_purpose = lock_purpose if lock_purpose is not None else self.channel.lock_purpose_prefix
         self.lock_wait_s = float(lock_wait_s or 0.0)
         self._lock_held = False
         self._now = now or (lambda: datetime.now(timezone.utc))
@@ -3335,7 +3351,7 @@ _SELF_MARKER_RE = re.compile(
 )
 
 
-def _bubble_direction(row: Any, self_handle: str = "black_liquidity") -> str:
+def _bubble_direction(row: Any, self_handle: str = DEFAULT_CHANNEL.self_handle) -> str:
     """'out' (self) or 'in' (peer) for a single message bubble.
 
     Checks `data-side` / `data-sender` / `data-is-self` / `_SELF_MARKER_RE` first (synthetic fixtures
@@ -3360,7 +3376,7 @@ def _bubble_direction(row: Any, self_handle: str = "black_liquidity") -> str:
     except Exception:
         pass
 
-    norm_self = (self_handle or "black_liquidity").strip().lstrip("@").casefold()
+    norm_self = (self_handle or DEFAULT_CHANNEL.self_handle).strip().lstrip("@").casefold()
     for sel in (
         "[data-e2e='chat-avatar'] a[href*='/@'], a[href*='/@']",
         "[data-e2e='chat-avatar'] a[href*='/@']",
@@ -3528,9 +3544,9 @@ def _bubble_text(row: Any, ts: str = "", *, media: str = "") -> str:
     return raw
 
 
-def _extract_peer_handle(scope: Any, fallback_scope: Any, *, self_handle: str = "black_liquidity") -> str:
+def _extract_peer_handle(scope: Any, fallback_scope: Any, *, self_handle: str = DEFAULT_CHANNEL.self_handle) -> str:
     """Read the peer's @handle from the opened chat header / profile link. '' when absent."""
-    norm_self = (self_handle or "black_liquidity").strip().lstrip("@").casefold()
+    norm_self = (self_handle or DEFAULT_CHANNEL.self_handle).strip().lstrip("@").casefold()
     for target in (scope, fallback_scope):
         try:
             links = pick(target, "dm_header_profile_link")
@@ -3683,7 +3699,7 @@ def _extract_shared_video_meta(row: Any) -> tuple[str, str, str]:
     return vid, author.lower(), title
 
 
-def _read_bubbles(scope: Any, *, self_handle: str = "black_liquidity") -> tuple[list[DmMessage], str]:
+def _read_bubbles(scope: Any, *, self_handle: str = DEFAULT_CHANNEL.self_handle) -> tuple[list[DmMessage], str]:
     """Read every message bubble in `scope` as DOM text. Returns (messages, error_detail)."""
     try:
         bubbles = pick(scope, "dm_bubble")
