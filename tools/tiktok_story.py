@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""TikTok Story pipe: prepare image drafts (MEDIA_UPLOAD) or post-share CEO cards.
+
+Order O-20261225-2039-afae (CEO 2026-12-25 20:22 TH via COO):
+- TikTok has no Story posting endpoint; phone automation risks a ban.
+- The final tap on "Your Story" is always done by a person.
+- Cap: at most 3 Stories per Thai day (Asia/Bangkok) per account. No flag raises the cap.
+- `image --go` calls `tools.tiktok_post.post_photo(..., draft=True)` (MEDIA_UPLOAD only, never DIRECT_POST).
+- `share --go` sends nothing to TikTok; it raises one Run Inbox question card with the URL and taps.
+- Note: `tools/tiktok_post.py` does not keep a clip-draft history, so TikTok's shared
+  5-drafts/24h limit cannot be auto-counted here; every `image` run prints a warning.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Iterator
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools import tiktok_post
+
+DAILY_CAP = 3
+TH_TZ = ZoneInfo("Asia/Bangkok")
+DEFAULT_LEDGER = ROOT / "state" / "tiktok-story" / "ledger.jsonl"
+
+POST_URL_RE = re.compile(
+    r"^https://www\.tiktok\.com/@(?P<handle>[A-Za-z0-9_.-]+)/(?P<kind>video|photo)/(?P<post_id>[0-9]+)(?:\?.*)?$"
+)
+DRAFT_WARN = (
+    "WARNING: tools/tiktok_post.py does not record clip drafts, so TikTok's shared "
+    "5-drafts/24h limit cannot be auto-counted here. Verify recent clip drafts manually."
+)
+
+
+class Refused(RuntimeError):
+    """Policy, validation, or ledger refusal; exits non-zero cleanly."""
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def thai_day(ts: datetime) -> str:
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(TH_TZ).strftime("%Y-%m-%d")
+
+
+def _parse_iso(raw: str) -> datetime:
+    dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _clean_account(account: str) -> str:
+    acc = (account or "").strip().lstrip("@")
+    try:
+        return tiktok_post.validate_account(acc)
+    except ValueError as e:
+        raise Refused(str(e)) from e
+
+
+def validate_post_url(url: str, account: str) -> str:
+    clean_url = (url or "").strip()
+    m = POST_URL_RE.fullmatch(clean_url)
+    if not m:
+        raise Refused(
+            f"invalid --post-url (expected https://www.tiktok.com/@<handle>/video|photo/<id>): {clean_url!r}"
+        )
+    handle = m.group("handle").lower()
+    if handle != account.lower():
+        raise Refused(
+            f"refused: URL handle @{m.group('handle')} does not match account @{account}"
+        )
+    return clean_url
+
+
+@contextmanager
+def _ledger_lock(ledger_path: Path, write: bool = True) -> Iterator[None]:
+    lock_path = ledger_path.with_suffix(".lock")
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        lf = open(lock_path, "a+", encoding="utf-8")
+    except OSError as e:
+        if write:
+            raise Refused(f"ledger not writable for this user ({ledger_path}): {e}") from e
+        yield       # a user who may only look
+        return
+    with lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _read_ledger(ledger_path: Path) -> list[dict]:
+    """Fail-closed ledger reader: any malformed line refuses the operation."""
+    if not ledger_path.exists():
+        return []
+    try:
+        text = ledger_path.read_text(encoding="utf-8")
+    except OSError as e:
+        raise Refused(f"ledger unreadable ({ledger_path}): {e}") from e
+    rows: list[dict] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError as e:
+            raise Refused(f"ledger corrupt at line {lineno}: {e}") from e
+        if not isinstance(obj, dict) or not obj.get("id") or not obj.get("account") or not obj.get("ts"):
+            raise Refused(f"ledger corrupt at line {lineno}: missing required fields")
+        try:
+            _parse_iso(obj["ts"])
+        except ValueError as e:
+            raise Refused(f"ledger corrupt at line {lineno}: invalid ts ({e})") from e
+        rows.append(obj)
+    return rows
+
+
+def _append_ledger(ledger_path: Path, entry: dict) -> None:
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(ledger_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _collapse_entries(rows: list[dict]) -> list[dict]:
+    """Collapse append-only events by entry id while preserving the original timestamp."""
+    by_id: dict[str, dict] = {}
+    for row in rows:
+        eid = row["id"]
+        if eid not in by_id:
+            by_id[eid] = dict(row)
+        else:
+            created_ts = by_id[eid]["ts"]
+            merged = {**by_id[eid], **row}
+            merged["ts"] = created_ts
+            by_id[eid] = merged
+    return list(by_id.values())
+
+
+def _count_today(rows: list[dict], account: str, day: str) -> int:
+    entries = _collapse_entries(rows)
+    return sum(
+        1 for e in entries
+        if str(e.get("account") or "").lower() == account.lower()
+        and thai_day(_parse_iso(e["ts"])) == day
+    )
+
+
+def _new_entry_id(now: datetime) -> str:
+    return f"story-{now.astimezone(TH_TZ).strftime('%Y%m%d')}-{secrets.token_hex(3)}"
+
+
+def _default_ask_card(account: str, post_url: str, entry_id: str) -> dict:
+    role = (os.environ.get("CXO_ROLE") or "coo").strip().lower()
+    sid = (os.environ.get("CXO_SESSION_ID") or "").strip()
+    session = f"{role}-{sid}" if sid else role
+    question = f"TikTok Story @{account}: แตะ Share -> Add to Story\n{post_url}"
+    cmd = [
+        sys.executable, str(ROOT / "tools" / "ask_run.py"), "ask",
+        "--role", role,
+        "--session", session,
+        "--question", question,
+        "--option", "ลง Story แล้ว",
+        "--option", "ข้ามครั้งนี้",
+        "--why", f"TikTok ไม่มี API สำหรับ Story ({entry_id}): เปิดโพสต์ -> Share -> Add to Story",
+        "--json",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ask_run failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+    return json.loads(proc.stdout)
+
+
+def cmd_image(
+    *,
+    account: str,
+    images: list[str],
+    title: str = "",
+    description: str = "",
+    go: bool = False,
+    ledger_path: Path = DEFAULT_LEDGER,
+    post_photo_fn: Callable | None = None,
+    clock_fn: Callable[[], datetime] = _now_utc,
+) -> dict:
+    acc = _clean_account(account)
+    if not images:
+        raise Refused("at least one --images file is required")
+    for img in images:
+        p = Path(img)
+        if not p.is_file():
+            raise Refused(f"image file not found: {img}")
+
+    now = clock_fn()
+    day = thai_day(now)
+    with _ledger_lock(ledger_path, write=go):
+        rows = _read_ledger(ledger_path)
+        used = _count_today(rows, acc, day)
+        plan = {
+            "mode": "MEDIA_UPLOAD",
+            "account": acc,
+            "images": [str(Path(x)) for x in images],
+            "thai_day": day,
+            "used_today": used,
+            "cap": DAILY_CAP,
+            "warning": DRAFT_WARN,
+            "sent": False,
+        }
+        if not go:
+            return plan
+        if used >= DAILY_CAP:
+            raise Refused(f"daily cap reached for @{acc} on {day} TH ({used}/{DAILY_CAP})")
+
+        entry_id = _new_entry_id(now)
+        ts_iso = now.astimezone(timezone.utc).isoformat()
+        # Reserve BEFORE calling the API so an unknown outcome still counts.
+        _append_ledger(ledger_path, {
+            "id": entry_id,
+            "account": acc,
+            "kind": "image",
+            "target": ",".join(Path(x).name for x in images),
+            "post_mode": "MEDIA_UPLOAD",
+            "status": "reserved",
+            "ts": ts_iso,
+        })
+
+    sender = post_photo_fn or tiktok_post.post_photo
+    try:
+        # Hard-locked draft=True (MEDIA_UPLOAD). Never DIRECT_POST.
+        publish_id, final_data, n_images = sender(
+            acc,
+            images,
+            title=title,
+            description=description,
+            draft=True,
+        )
+    except Exception as exc:
+        with _ledger_lock(ledger_path):
+            _append_ledger(ledger_path, {
+                "id": entry_id,
+                "account": acc,
+                "kind": "image",
+                "status": "unknown_error",
+                "error": str(exc)[:200],
+                "ts": _now_utc().isoformat(),
+            })
+        raise Refused(f"post_photo failed for {entry_id} (counted against cap): {exc}") from exc
+
+    status_str = str((final_data or {}).get("status") or "UNKNOWN")
+    with _ledger_lock(ledger_path):
+        _append_ledger(ledger_path, {
+            "id": entry_id,
+            "account": acc,
+            "kind": "image",
+            "status": "draft_sent" if status_str == "SEND_TO_USER_INBOX" else "unknown_error",
+            "publish_id": publish_id,
+            "tiktok_status": status_str,
+            "n_images": n_images,
+            "ts": _now_utc().isoformat(),
+        })
+    if status_str != "SEND_TO_USER_INBOX":
+        raise Refused(f"TikTok answered {status_str} for {entry_id} (counted against cap)")
+    return {
+        **plan,
+        "id": entry_id,
+        "sent": True,
+        "publish_id": publish_id,
+        "tiktok_status": status_str,
+        "used_today": used + 1,
+    }
+
+
+def cmd_share(
+    *,
+    account: str,
+    post_url: str,
+    go: bool = False,
+    ledger_path: Path = DEFAULT_LEDGER,
+    ask_fn: Callable[[str, str, str], dict] | None = None,
+    clock_fn: Callable[[], datetime] = _now_utc,
+) -> dict:
+    acc = _clean_account(account)
+    clean_url = validate_post_url(post_url, acc)
+    now = clock_fn()
+    day = thai_day(now)
+    with _ledger_lock(ledger_path, write=go):
+        rows = _read_ledger(ledger_path)
+        used = _count_today(rows, acc, day)
+        plan = {
+            "mode": "share_card",
+            "account": acc,
+            "post_url": clean_url,
+            "taps": ["open post", "Share", "Add to Story"],
+            "thai_day": day,
+            "used_today": used,
+            "cap": DAILY_CAP,
+            "card_raised": False,
+        }
+        if not go:
+            return plan
+        if used >= DAILY_CAP:
+            raise Refused(f"daily cap reached for @{acc} on {day} TH ({used}/{DAILY_CAP})")
+
+        entry_id = _new_entry_id(now)
+        ts_iso = now.astimezone(timezone.utc).isoformat()
+        _append_ledger(ledger_path, {
+            "id": entry_id,
+            "account": acc,
+            "kind": "share",
+            "target": clean_url,
+            "status": "reserved",
+            "ts": ts_iso,
+        })
+
+    raiser = ask_fn or _default_ask_card
+    try:
+        card = raiser(acc, clean_url, entry_id)
+    except Exception as exc:
+        with _ledger_lock(ledger_path):
+            _append_ledger(ledger_path, {
+                "id": entry_id,
+                "account": acc,
+                "kind": "share",
+                "status": "unknown_error",
+                "error": str(exc)[:200],
+                "ts": _now_utc().isoformat(),
+            })
+        raise Refused(f"failed to raise question card for {entry_id} (counted against cap): {exc}") from exc
+
+    card_id = str((card or {}).get("id") or "")
+    with _ledger_lock(ledger_path):
+        _append_ledger(ledger_path, {
+            "id": entry_id,
+            "account": acc,
+            "kind": "share",
+            "status": "card_raised",
+            "card_id": card_id,
+            "ts": _now_utc().isoformat(),
+        })
+    return {
+        **plan,
+        "id": entry_id,
+        "card_id": card_id,
+        "card_raised": True,
+        "used_today": used + 1,
+    }
+
+
+def cmd_done(
+    entry_id: str,
+    *,
+    ledger_path: Path = DEFAULT_LEDGER,
+    clock_fn: Callable[[], datetime] = _now_utc,
+) -> dict:
+    with _ledger_lock(ledger_path):
+        rows = _read_ledger(ledger_path)
+        entries = {e["id"]: e for e in _collapse_entries(rows)}
+        if entry_id not in entries:
+            raise Refused(f"story id not found in ledger: {entry_id}")
+        cur = entries[entry_id]
+        _append_ledger(ledger_path, {
+            "id": entry_id,
+            "account": cur["account"],
+            "kind": cur.get("kind", "unknown"),
+            "status": "done",
+            "ts": clock_fn().astimezone(timezone.utc).isoformat(),
+        })
+    return {"id": entry_id, "account": cur["account"], "status": "done"}
+
+
+def cmd_list(
+    *,
+    account: str,
+    ledger_path: Path = DEFAULT_LEDGER,
+    clock_fn: Callable[[], datetime] = _now_utc,
+) -> tuple[list[dict], str]:
+    acc = _clean_account(account)
+    day = thai_day(clock_fn())
+    with _ledger_lock(ledger_path, write=False):
+        rows = _read_ledger(ledger_path)
+    entries = [
+        e for e in _collapse_entries(rows)
+        if str(e.get("account") or "").lower() == acc.lower()
+        and thai_day(_parse_iso(e["ts"])) == day
+    ]
+    return entries, day
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="TikTok Story pipe (draft image or share question card)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pi = sub.add_parser("image", help="Prepare an image Story draft (MEDIA_UPLOAD only, never DIRECT_POST)")
+    pi.add_argument("--account", required=True)
+    pi.add_argument("--images", nargs="+", required=True)
+    pi.add_argument("--title", default="")
+    pi.add_argument("--description", default="")
+    pi.add_argument("--go", action="store_true", help="Actually send the draft (Run card only)")
+
+    ps = sub.add_parser("share", help="Prepare a share-to-Story CEO question card (nothing sent to TikTok)")
+    ps.add_argument("--account", required=True)
+    ps.add_argument("--post-url", required=True)
+    ps.add_argument("--go", action="store_true", help="Actually raise the question card (Run card only)")
+
+    pd = sub.add_parser("done", help="Mark a prepared Story entry as posted")
+    pd.add_argument("id")
+
+    pl = sub.add_parser("list", help="List today's (Thai day) Story entries for an account")
+    pl.add_argument("--account", required=True)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.cmd == "image":
+            print(DRAFT_WARN, file=sys.stderr)
+            out = cmd_image(
+                account=args.account,
+                images=args.images,
+                title=args.title,
+                description=args.description,
+                go=args.go,
+            )
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        elif args.cmd == "share":
+            out = cmd_share(
+                account=args.account,
+                post_url=args.post_url,
+                go=args.go,
+            )
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        elif args.cmd == "done":
+            out = cmd_done(args.id)
+            print(json.dumps(out, ensure_ascii=False))
+        elif args.cmd == "list":
+            entries, day = cmd_list(account=args.account)
+            print(f"@{args.account.lstrip('@')} · {day} TH · {len(entries)}/{DAILY_CAP}")
+            for e in entries:
+                print(f"{e['id']} · {e.get('kind', '?')} · {e.get('status', '?')} · {e.get('target', '')}")
+        return 0
+    except Refused as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
