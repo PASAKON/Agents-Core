@@ -58,6 +58,7 @@ from tools.bl_dm.lunar import trim_to_one_question as _trim_to_one_question  # n
 from tools.bl_line_oa.engine import (  # noqa: E402
     BACKPAY_OR_MISSING_REBATE_RE,
     plan_bl_line_oa_turn,
+    promises_image_send,
     validate_bl_line_oa_bubbles,
 )
 from tools.lunar_transcript import fit_transcript  # noqa: E402
@@ -385,6 +386,8 @@ def _hold_reason(
                 return "money_word:backpay"
         return None
     for t in texts:
+        if promises_image_send(t or ""):
+            return "image_promise"
         m = CARE_PRIVATE_HOLD_RE.search(t or "")
         if m:
             return f"money_word:{m.group(0)}"
@@ -1083,7 +1086,8 @@ def _build_channel_prompts(
             "0 emojis, 0 markdown, 0 `%` or dollar/baht amounts. Standalone partner code/ID goes in its own bubble.\n"
             "4. ZERO GUESSING RULE: If the customer asks an untaught policy question, submits an MT4/MT5 account number for verification, "
             "asks about missing rebate / back-pay, sends an image/slip you cannot deterministically answer from the skill, "
-            "or you are < 0.80 confident, return `action: \"escalate\"` with `confidence: 0.0` and a concise `reason`.\n\n"
+            "or you are < 0.80 confident, return `action: \"escalate\"` with `confidence: 0.0` and a concise `reason`.\n"
+            "5. TEXT-ONLY CHANNEL: NEVER promise to send a picture, screenshot, slip, or review image (e.g. `เดี๋ยวส่งรูปให้ดู`); this automated reply path sends text only.\n\n"
             f"=== LuNar Chat Closing Standard ===\n{rules_md}"
         )
     else:
@@ -1096,7 +1100,8 @@ def _build_channel_prompts(
             "- If the customer gives an MT4/MT5 ID for verification/back-pay (Case B), sends QR/trade screenshots (Case D/E), or asks anything requiring COO/CEO review, return `action: \"escalate\"` WITH 1 polite holding-ack bubble in `bubbles` (e.g. `[\"ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบแผนรีเบตให้นะครับ\"]` or `[\"ขอเช็คให้ก่อนนะครับ\"]`) so the customer is never left in silence.\n"
             "- NEVER return `action: \"skip\"` when Prior Thread History has 0 outbound admin messages (new friend).\n"
             "- Never include `%`, concrete money figures (`$`, `บาท`, `USD`, `THB`), payout promises, or markdown in `bubbles`.\n"
-            "- Format: keep replies phone-readable — 1-2 short lines per bubble, about 55-65 Thai chars max without links, full meaning kept, no filler.\n\n"
+            "- Format: keep replies phone-readable — 1-2 short lines per bubble, about 55-65 Thai chars max without links, full meaning kept, no filler.\n"
+            "- TEXT-ONLY CHANNEL: Never promise to send a picture, screenshot, slip, or review image; this automated reply path sends text only.\n\n"
             f"=== CARE_Rules_MoonieX ===\n{rules_md}"
         )
 
@@ -1872,7 +1877,9 @@ def run_hourly_batch(
                                 shot_path = _capture_escalation_shot(dname, cid)
                                 _notify_escalation(cid, dname, dup_reason, shot_path)
                             else:
-                                long_idxs = find_long_bubbles(cand_bubbles)
+                                # A taught reply (approved words + links) goes out as written; a model rewrite loses the link.
+                                taught = str(model_used or "").startswith("deterministic:")
+                                long_idxs = [] if taught else find_long_bubbles(cand_bubbles)
                                 if long_idxs and not shorten_retried:
                                     shorten_retried = True
                                     last_valid_reply = cand_bubbles
@@ -1909,7 +1916,10 @@ def run_hourly_batch(
 
             if applied is None and last_valid_reply is not None:
                 # Never drop a valid reply just because shortening failed or stayed over 65 chars.
-                applied = gate.call("reply", bubbles=last_valid_reply)
+                try:
+                    applied = gate.call("reply", bubbles=last_valid_reply)
+                except Exception as exc:  # noqa: BLE001 - a refusal escalates below, it never ends the round
+                    err_fb = str(exc)
 
             if applied is None:
                 fallback_reason = f"CareGate rejected model output twice ({err_fb}); auto-escalated safely."

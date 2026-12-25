@@ -106,3 +106,14 @@ def test_run_care_round_shortens_once_and_never_drops_reply(tmp_path: Path, monk
     res2 = _run_with_turn(_turn_still_long, "still_long")
     assert len(seen_still) == 2
     assert res2["threads"][0]["action"] == "reply"
+
+    # Case 3: a taught (deterministic) reply is approved wording and is never sent back to a model.
+    seen_taught: list[str | None] = []
+
+    def _turn_taught(**kw):
+        seen_taught.append(kw.get("gate_error_feedback"))
+        return {"action": "reply", "confidence": 1.0, "bubbles": [long_reply], "reason": "kb", "_model_used": "deterministic:bl_lunar:kb"}
+
+    res3 = _run_with_turn(_turn_taught, "taught")
+    assert seen_taught == [None]
+    assert res3["threads"][0]["action"] == "reply"
