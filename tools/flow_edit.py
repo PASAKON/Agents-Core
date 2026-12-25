@@ -26,6 +26,10 @@ FLOW_URL_BASE = "https://flow.google.com/project/"
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9-]+$")
+EDIT_URL_RE = re.compile(
+    r"^https://flow\.google\.com/project/([A-Za-z0-9-]+)/edit/"
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+)
 MIN_CLIPS = 1
 MAX_CLIPS = 4
 
@@ -49,10 +53,18 @@ class EditClip:
     output_name: str
     prompt: str
     project_id: str
+    edit_url: str | None = None
 
     @property
     def project_url(self) -> str:
         return FLOW_URL_BASE + self.project_id
+
+    @property
+    def edit_id(self) -> str | None:
+        if not self.edit_url:
+            return None
+        m = EDIT_URL_RE.fullmatch(self.edit_url)
+        return m.group(2) if m else None
 
 
 @dataclass(frozen=True)
@@ -65,6 +77,24 @@ def validate_filename(value: Any, field_name: str) -> str:
         raise ValueError(f"invalid {field_name}: {value!r}")
     if ".." in value or "/" in value or "\\" in value:
         raise ValueError(f"invalid {field_name}: {value!r}")
+    return value
+
+
+def validate_edit_url(value: Any, project_id: str, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {field_name}: must be a string")
+    m = EDIT_URL_RE.fullmatch(value)
+    if not m:
+        raise ValueError(
+            f"invalid {field_name}: must be https://flow.google.com/project/{project_id}/edit/<uuid> "
+            "with no query or fragment"
+        )
+    if m.group(1) != project_id:
+        raise ValueError(
+            f"invalid {field_name}: project id {m.group(1)!r} does not match clip project_id {project_id!r}"
+        )
     return value
 
 
@@ -95,12 +125,14 @@ def parse_job_dict(data: Any) -> EditJob:
         prompt = item.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError(f"clip[{idx}].prompt must be a non-empty string")
+        edit_url = validate_edit_url(item.get("edit_url"), pid, f"clip[{idx}].edit_url")
         clips.append(EditClip(
             input_name=inp,
             input_sha256=sha.lower(),
             output_name=out,
             prompt=prompt,
             project_id=pid,
+            edit_url=edit_url,
         ))
     return EditJob(clips=tuple(clips))
 
@@ -300,6 +332,8 @@ def run_job(
                 "resolution": resolution,
                 "ts": time.time(),
             }
+            if clip.edit_url:
+                reserve_row["edit_url"] = clip.edit_url
             try:
                 _emit_ledger_row(ledger_path, reserve_row, fail_on_print=True)
             except Exception as exc:
@@ -502,6 +536,76 @@ class PlaywrightFlowEditBackend:
         m = re.search(r"เครดิต Google Flow\s*([\d,]+)\s*เครดิต", txt)
         return int(m.group(1).replace(",", "")) if m else None
 
+    @staticmethod
+    def _label_pattern(name: str) -> re.Pattern[str]:
+        return re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_.-])")
+
+    def find_tile(self, pg, label: str, timeout_s: int = 20):
+        """Find the tile whose aria-label contains `label` as a whole token, or None.
+
+        Returns None ONLY when search ran properly and no matching tile exists.
+        Raises RuntimeError when the search box is missing/errors, or when the
+        full file name appears as page text during search without a matching tile.
+        Search is cleared when returning None or raising; callers that receive a
+        tile must clear search after clicking it.
+        """
+        pat = self._label_pattern(label)
+        tile = pg.get_by_label(pat)
+        if tile.count() > 0:
+            return tile.first
+        used_search = False
+        try:
+            search = pg.locator('input[aria-label="ค้นหา"]').first
+            search.fill(label)
+            used_search = True
+            for _ in range(timeout_s * 2):
+                if tile.count() > 0:
+                    return tile.first
+                pg.wait_for_timeout(500)
+            body_text = pg.inner_text("body") or ""
+            if pat.search(body_text):
+                labels = self._mp4_tile_labels(pg, limit=20)
+                raise RuntimeError(
+                    f"clip tile not found (text visible, no matching tile): {label}; visible .mp4 labels={labels}"
+                )
+        except RuntimeError:
+            if used_search:
+                self.clear_search(pg)
+            raise
+        except Exception as exc:
+            if used_search:
+                self.clear_search(pg)
+            raise RuntimeError(f"search box failed while looking for {label}: {exc}") from exc
+        if used_search:
+            self.clear_search(pg)
+        return None
+
+    def clear_search(self, pg) -> None:
+        try:
+            pg.locator('input[aria-label="ค้นหา"]').first.fill("")
+            pg.wait_for_timeout(400)
+        except Exception:
+            pass
+
+    def _mp4_tile_labels(self, pg, limit: int = 20) -> list[str]:
+        try:
+            raw = pg.evaluate(
+                "() => [...document.querySelectorAll('[aria-label]')]"
+                ".map(e => e.getAttribute('aria-label') || '')"
+                ".filter(s => s.toLowerCase().endsWith('.mp4'))"
+            )
+        except Exception:
+            return []
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in raw or []:
+            if isinstance(item, str) and item not in seen:
+                seen.add(item)
+                out.append(item)
+                if len(out) >= limit:
+                    break
+        return out
+
     def prepare_editor(self, clip: EditClip, input_dir: Path) -> str:
         fp = input_dir / clip.input_name
         if not fp.is_file():
@@ -510,16 +614,28 @@ class PlaywrightFlowEditBackend:
         if actual_sha != clip.input_sha256:
             raise ValueError(f"input sha256 mismatch for {clip.input_name}: {actual_sha} != {clip.input_sha256}")
 
+        if clip.edit_url:
+            pg = self._ensure_page(clip.project_url)
+            pg.goto(clip.edit_url, wait_until="domcontentloaded", timeout=35000)
+            pg.wait_for_timeout(4500)
+            pg.evaluate(MUTE_JS)
+            for _ in range(45):
+                txt = pg.inner_text("body") or ""
+                if "กำลัง..." not in txt and re.search(r"00:0\d", txt):
+                    break
+                pg.wait_for_timeout(2000)
+            pg.wait_for_timeout(1500)
+            if "/edit/" not in pg.url or (clip.edit_id and clip.edit_id.lower() not in pg.url.lower()):
+                raise RuntimeError(f"edit_url did not stay on {clip.edit_id}: url={pg.url}")
+            return pg.url
+
         pg = self._ensure_page(clip.project_url)
         pg.goto(clip.project_url, wait_until="domcontentloaded", timeout=35000)
         pg.wait_for_timeout(4500)
         pg.evaluate(MUTE_JS)
 
-        # Upload if missing
-        if pg.get_by_label(fp.name).count() == 0 and pg.get_by_text(fp.stem, exact=False).count() == 0:
-            before = set(pg.evaluate(
-                "() => [...document.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label')).filter(Boolean)"
-            ))
+        tile = self.find_tile(pg, fp.name)
+        if tile is None:
             pg.get_by_label("เมนูเพิ่มสื่อ").click()
             pg.wait_for_timeout(800)
             mi = pg.locator('[role="menuitem"]').filter(has_text=re.compile(r"^\s*(?:upload\s+)?อัปโหลด\s*$")).first
@@ -541,22 +657,24 @@ class PlaywrightFlowEditBackend:
                 if acc:
                     pg.mouse.click(acc["x"], acc["y"])
                     pg.wait_for_timeout(1500)
-                if pg.get_by_label(fp.name).count() > 0:
-                    break
-                cur = set(pg.evaluate(
-                    "() => [...document.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label')).filter(Boolean)"
-                ))
-                if any(fp.stem in x or ".mp4" in x.lower() or "วิดีโอ" in x for x in (cur - before)):
+                if pg.get_by_label(self._label_pattern(fp.name)).count() > 0:
                     break
             else:
                 raise RuntimeError(f"upload timeout for {fp.name}")
             pg.wait_for_timeout(4000)
+            tile = self.find_tile(pg, fp.name)
 
-        tile = pg.get_by_label(fp.name).first
-        box = tile.bounding_box()
-        if not box:
-            raise RuntimeError(f"tile has no bounding box: {fp.name}")
-        pg.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        if tile is None:
+            labels = self._mp4_tile_labels(pg, limit=20)
+            raise RuntimeError(f"clip tile not found: {fp.name}; visible .mp4 labels={labels}")
+
+        try:
+            box = tile.bounding_box()
+            if not box:
+                raise RuntimeError(f"tile has no bounding box: {fp.name}")
+            pg.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        finally:
+            self.clear_search(pg)
         pg.wait_for_timeout(3500)
         pg.evaluate(MUTE_JS)
         if "/edit/" not in pg.url:
@@ -574,6 +692,8 @@ class PlaywrightFlowEditBackend:
                 pg.mouse.click(eb["x"], eb["y"])
                 pg.wait_for_timeout(3500)
                 pg.evaluate(MUTE_JS)
+        if "/edit/" not in pg.url:
+            raise RuntimeError(f"did not enter editor for {fp.name}: url={pg.url}")
         for _ in range(45):
             txt = pg.inner_text("body") or ""
             if "กำลัง..." not in txt and re.search(r"00:0\d", txt):

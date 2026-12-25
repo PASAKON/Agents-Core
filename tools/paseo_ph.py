@@ -270,13 +270,16 @@ def thinking(model: str | None, effort: str | None) -> str | None:
 
 def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
            effort: str | None = None, locks_dir: Path | None = None, role: str = PH, cwd: Path = ROOT,
-           provider: str = "claude", mode: str = "auto") -> str:
+           provider: str = "claude", mode: str = "auto", workspace: str | None = None,
+           exclude_ids: set[str] | frozenset[str] = frozenset()) -> str:
     """Start the agent and record it in the claim file. Returns the agent id."""
     path = claim_path(sid, locks_dir, role)
     _write_claim(path, f"label:{sid}")
     args = ["run", "--no-wait", "--json", "--cwd", str(cwd), "--provider", provider,
             "--mode", mode, "--title", title,
             "--label", f"org.sid={sid}", "--label", f"org.role={role}"]
+    if workspace:
+        args += ["--workspace", workspace]
     if model:
         args += ["--model", model]
     if effort:
@@ -288,9 +291,12 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
     aid = str(out.get("agentId")) if isinstance(out, dict) else ""
     if not _ID_RE.fullmatch(aid):
         found = _find_by_label(sid)
-        if found:
-            aid = found[0]
-        elif found == [] and r is not None:
+        others = [x for x in found if x not in exclude_ids] if found is not None else None
+        if others is not None and len(others) == 1:
+            aid = others[0]
+        elif others is not None and len(others) > 1:
+            raise LaunchUnknown(f"multiple agents with org.sid={sid}: {', '.join(others)}")
+        elif others == [] and r is not None:
             raise LaunchFailed(f"paseo run failed (exit {r.returncode})")
         else:
             raise LaunchUnknown("paseo run did not confirm the start and the daemon cannot say whether "
