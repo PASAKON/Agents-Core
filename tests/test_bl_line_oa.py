@@ -535,6 +535,8 @@ def test_outbound_image_promise_is_blocked_without_flagging_customer_requests():
     from lib.care.channels import get_channel_profile
 
     bad_examples = (
+        "เดี๋ยวผมส่งรีวิวบางส่วนให้ดูนะครับ",
+        "เดี๋ยวแอดมินส่งรีวิวให้ชมครับ",
         "เดี๋ยวส่งรูปรีวิวให้ดูนะครับ",
         "ผมจะแนบภาพตัวอย่างให้ครับ",
         "ส่งภาพรีวิวให้ดูนะครับ",
@@ -551,6 +553,8 @@ def test_outbound_image_promise_is_blocked_without_flagging_customer_requests():
 
     ok_examples = (
         "รบกวนส่งรูปสลิปมาให้แอดมินเช็กครับ",
+        "ส่งรูปมาให้ดูหน่อยครับ",
+        "รบกวนส่งภาพหน้าจอมาให้แอดมินครับ",
         "ส่งรูปหน้าจอมาในแชทนี้ได้เลยครับ",
         "ในแชท TikTok ส่งรูปไม่ได้ครับ",
         "ส่งลิงก์สมัคร Exness สำหรับรับรีเบตของช่องให้ด้านล่างนี้เลยครับ",
