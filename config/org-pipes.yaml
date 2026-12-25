@@ -92,6 +92,7 @@ pipes:
     name: TikTok Story prepare (draft or CEO card; --go via Run card)
     owner_lane: coo
     tool: tools/tiktok_story.py
+    card: post
     args_note: "--go runs only from a Run card; cap 3/day TH/account"
     status: working
     probe: ["python3", "tools/tiktok_story.py", "--help"]
