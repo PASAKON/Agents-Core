@@ -60,6 +60,7 @@ def test_payout_dry_run_allows_thb_amounts_and_builds_structured_payout_payload(
         "--bank", "SCB ไทยพาณิชย์",
         "--account-name", "ศิริวรรณ ราวเด็ง",
         "--account-no", "1932481417",
+        "--no-qr", "ลูกค้าส่งแต่เลขบัญชี",
         "--ref", "รีเบตย้อนหลัง 0.45 USD · อนุมัติแล้ว RUN-20261207-0903-bc0f",
     ])
     assert rc == 0, err
@@ -190,6 +191,7 @@ def test_payout_enforces_c_level_gate_command_shape_and_secret_shape(monkeypatch
 
     rc, _out, err = _run_cli([
         "payout", "--dry-run", "--payee", "PxÚś", "--amount-thb", "37.64",
+        "--no-qr", "test", "--account-no", "990011223",
     ])
     assert rc == ask_run.EXIT_REFUSED
     assert "question_needs_c_level" in err or "worker" in err.lower()
@@ -202,6 +204,7 @@ def test_payout_enforces_c_level_gate_command_shape_and_secret_shape(monkeypatch
 
     rc2, _out2, err2 = _run_cli([
         "payout", "--dry-run", "--payee", "rm -rf /tmp/x", "--amount-thb", "37.64",
+        "--no-qr", "test", "--account-no", "990011223",
     ])
     assert rc2 == ask_run.EXIT_REFUSED
     assert "command_shaped" in err2
@@ -210,6 +213,7 @@ def test_payout_enforces_c_level_gate_command_shape_and_secret_shape(monkeypatch
     fake_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
     rc3, _out3, err3 = _run_cli([
         "payout", "--dry-run", "--payee", "PxÚś", "--amount-thb", "37.64", "--ref", fake_tok,
+        "--no-qr", "test", "--account-no", "990011223",
     ])
     assert rc3 == ask_run.EXIT_REFUSED
     assert "secret_shaped_value" in err3
@@ -291,3 +295,28 @@ def test_slip_cli_downloads_image_and_print_question_result_shows_slip(tmp_path,
     # Verify hook-inbox surfaces transfer slip URL when body was hidden in envelope mode
     notes = hook_inbox._ceo_notes(letter_data)
     assert ("transfer slip", "Q-20261214-0815-abcd", "/api/run/questions/Q-20261214-0815-abcd/slip") in notes
+
+
+def test_payout_baht_needs_a_qr_and_every_card_needs_something_to_copy(monkeypatch):
+    monkeypatch.setenv("CXO_ROLE", "coo")
+    monkeypatch.setenv("CXO_SESSION_ID", "164a50c1")
+    monkeypatch.setenv("ORG_HOST", "contabo")
+    base = ["payout", "--dry-run", "--payee", "Synth"]
+
+    rc, _out, err = _run_cli([*base, "--amount-thb", "37.64", "--account-no", "990011223"])
+    assert rc == ask_run.EXIT_REFUSED and "payout_needs_qr" in err
+    rc, _out, err = _run_cli([*base, "--amount-thb", "37.64", "--no-qr", "no app"])
+    assert rc == ask_run.EXIT_REFUSED and "payout_needs_account" in err
+    rc, out, err = _run_cli([*base, "--amount-thb", "37.64", "--no-qr", "no app", "--account-no", "990011223"])
+    assert rc == 0, err
+    assert "ไม่มี QR: no app" in json.loads(out)["why"]
+
+    rc, _out, err = _run_cli([*base, "--amount-usd", "3.94"])
+    assert rc == ask_run.EXIT_REFUSED and "payout_needs_account" in err
+    rc, _out, err = _run_cli([*base, "--amount-usd", "3.94", "--account-name", "synth@example.com"])
+    assert rc == 0, err
+
+
+def test_the_payout_template_points_to_the_payout_command():
+    with pytest.raises(ask_run.Refused, match="payout_needs_question"):
+        ask_run.validate_card_template("payout", {"amount": "1", "unit": "THB", "recipient": "A", "account": "1"})

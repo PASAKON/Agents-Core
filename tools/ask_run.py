@@ -978,6 +978,9 @@ def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict
         return None, None
     if not isinstance(template, str) or template not in CARD_TEMPLATES:
         raise Refused(f"unknown_template: {template!r} (expected one of {', '.join(CARD_TEMPLATES)})")
+    if template == "payout":
+        raise Refused("payout_needs_question: a customer transfer uses `ask_run.py payout` "
+                      "(QR, copy buttons, slip box), not --template payout")
     if isinstance(fields, str):
         try:
             fields = json.loads(fields)
@@ -1299,6 +1302,15 @@ def build_payout_namespace(args: argparse.Namespace) -> argparse.Namespace:
     if qr_path and img_path:
         raise Refused("invalid_payout: pass at most one of --qr or --image (1 Payee = 1 Payout RunCard)")
 
+    # CEO Q-20261225-1308-57e1: a transfer card carries the QR (baht, XM) and copy buttons (every account).
+    no_qr = (getattr(args, "no_qr", None) or "").strip()
+    if amount_key == "amount_thb" and not qr_path and not no_qr:
+        raise Refused("payout_needs_qr: a baht transfer needs --qr <file> (ask the customer for the QR); "
+                      "only when they cannot send one, pass --no-qr \"<reason>\" with --account-no")
+    if not qr_path and not account_no and "@" not in (account_name or ""):
+        raise Refused("payout_needs_account: without a QR pass --account-no (or the email as --account-name), "
+                      "so the card has a copy button")
+
     payout: dict[str, Any] = {
         "payee": payee,
         amount_key: amt,
@@ -1313,6 +1325,8 @@ def build_payout_namespace(args: argparse.Namespace) -> argparse.Namespace:
 
     raw_why = (getattr(args, "why", None) or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     why = raw_why or ref or f"รายการโอนเงินลูกค้า {payee} ยอด {amt} {unit}"
+    if no_qr and not qr_path:
+        why = f"{why}\nไม่มี QR: {no_qr}"
 
     given_opts = getattr(args, "option", None)
     options = list(given_opts) if given_opts else list(PAYOUT_DEFAULT_OPTIONS)
@@ -3679,6 +3693,7 @@ def _parser() -> argparse.ArgumentParser:
     po_img = po.add_mutually_exclusive_group()
     po_img.add_argument("--qr", metavar="PATH", help="lossless QR image (uploaded raw with zero JPEG re-encoding)")
     po_img.add_argument("--image", metavar="PATH", help="lossless account/reference image (uploaded raw)")
+    po.add_argument("--no-qr", metavar="REASON", help="baht only: why the customer has no QR (shown on the card)")
     po.add_argument("--caption", metavar="TEXT", help=f"optional caption under QR/image (at most {CAPTION_MAX} chars)")
     po.add_argument("--question", help=f"override header question line (at most {QUESTION_MAX} chars)")
     po.add_argument("--why", help=f"override context line (at most {WHY_MAX} chars)")

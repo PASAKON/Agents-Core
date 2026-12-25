@@ -45,7 +45,7 @@ Pass `--template <id> --fields '<json>'` on `tools/ask_run.py create|ask` (or `t
 | Deploy / restart | `deploy` | `title`, `before`, `after`, `checks` | `downtime` |
 | Machine / repo update | `update` | `title`, `host`, `duration` | `hosts`, `note` |
 | Delete files | `delete` | `title`, `size`, `checks` | `before`, `after`, `bar_pct`, `bar_fill_pct`, `backup` |
-| Customer payout | `payout` | `amount`, `unit`, `recipient`, `account` | `bank`, `note` |
+| Customer payout | none: `ask_run.py payout` | baht (XM): `--amount-thb` `--qr`; Exness: `--amount-usd` `--account-no` or the email in `--account-name` | `--bank`, `--ref`; no QR from the customer: `--no-qr "<reason>"` + `--account-no` |
 | Partner account change | `partner` | `title`, `before`, `after` | `impact`, `reversible` |
 | Grant permission | `grant` | `title`, `can_do`, `must_ask` | `until` |
 | Login / secret entry | `login` | `title`, `account`, `method` | `note` |

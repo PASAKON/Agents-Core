@@ -32,6 +32,8 @@ def test_all_15_templates_validate() -> None:
     assert len(ask_run.CARD_TEMPLATES) == 15
     assert "custom" in ask_run.CARD_TEMPLATES
     for name, fields in VALID_FIELDS.items():
+        if name == "payout":
+            continue  # a transfer goes through `ask_run.py payout` (tests/test_ask_run_payout.py)
         got_name, got_fields = ask_run.validate_card_template(name, fields)
         assert got_name == name
         assert got_fields == fields
@@ -45,8 +47,8 @@ def test_omitted_template_returns_none() -> None:
 
 
 def test_missing_and_unknown_fields_named() -> None:
-    with pytest.raises(ask_run.Refused, match="missing_template_field: account"):
-        ask_run.validate_card_template("payout", {"amount": "10", "unit": "THB", "recipient": "A"})
+    with pytest.raises(ask_run.Refused, match="missing_template_field: duration"):
+        ask_run.validate_card_template("update", {"title": "Pull Mac", "host": "Mac"})
     with pytest.raises(ask_run.Refused, match="unknown_template_field: extra"):
         ask_run.validate_card_template("readonly", {"title": "Read", "duration": "5 s", "extra": "x"})
     with pytest.raises(ask_run.Refused, match="invalid_custom_pieces"):
