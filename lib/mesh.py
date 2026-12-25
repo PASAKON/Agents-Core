@@ -78,11 +78,18 @@ VERB_TIMEOUT_S = {
     "spawn_ph": 120,        # ssh dial + the scheduled task's wait to reach Running (90 s cap)
     "publish_branch": 300,
     "kill_worker": 60,
+    "shadow_send": 40,      # single inspect + send; ConnectTimeout=10 handles offline quickly
+    "shadow_read": 30,      # parallel inspect + logs; safe read retried by shadow-acp.py
     # ssh dial, then the far side's wake (up to WAKE_WORST_CASE_S), then the write.
     "deliver_letter": CONNECT_TIMEOUT_S + round(WAKE_WORST_CASE_S) + LETTER_WRITE_MARGIN_S,
 }
 
-_SSH_FAILED = 255  # ssh's own exit code: no connection, no auth, no host
+_SSH_FAILED = 255  # ssh's own exit code: no connection, no auth, no host, or dropped mid-flight
+_SSH_CONNECT_FAULT_RE = re.compile(
+    r"(?i)(?:connection timed out|operation timed out|connection refused|"
+    r"no route to host|could not resolve|network is unreachable|"
+    r"host key verification failed|permission denied)"
+)
 
 # W2.7 F4 (task-42fdcda7): the dispatch key and only it, on a fresh
 # connection, with nothing forwarded. Without these, ~/.ssh/config for the
@@ -127,6 +134,10 @@ _MESH_DEST_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,31}@[A-Za-z0-9][A-Za-z0-9
 class MeshUnreachable(Exception):
     """The host did not answer with a node_dispatch reply: no route, ssh error,
     timeout, or output that is not JSON. Says nothing about whether the verb ran."""
+
+
+class MeshConnectFailed(MeshUnreachable):
+    """Could not connect or launch ssh at all (never reached the remote verb)."""
 
 
 def enabled() -> bool:
@@ -210,9 +221,12 @@ def dispatch(host: str, verb: str, *args: str, timeout: float | None = None) -> 
     except subprocess.TimeoutExpired:
         raise MeshUnreachable(f"{verb} on {host}: no reply in {limit}s") from None
     except OSError as e:
-        raise MeshUnreachable(f"{verb} on {host}: cannot run ssh: {e}") from None
+        raise MeshConnectFailed(f"{verb} on {host}: cannot run ssh: {e}") from None
     if r.returncode == _SSH_FAILED:
-        raise MeshUnreachable(f"{verb} on {host}: ssh failed: {(r.stderr or '').strip()[:200]}")
+        err = (r.stderr or "").strip()[:200]
+        if _SSH_CONNECT_FAULT_RE.search(err):
+            raise MeshConnectFailed(f"{verb} on {host}: ssh failed: {err}")
+        raise MeshUnreachable(f"{verb} on {host}: ssh dropped: {err}")
     lines = [ln for ln in (r.stdout or "").splitlines() if ln.strip()]
     try:
         reply = json.loads(lines[-1]) if lines else None
