@@ -51,6 +51,8 @@ agy_skip:
 ph_brain_models:
   CtoDesk: gemini-helium-medium   # CEO 2026-12-25: "CTO เปิด PH 1 ตัวเอามาทำงานแทนคุณ ใช้ AGY Herilium medium ได้เลย"
   CtoTools: gemini-helium-medium   # CEO 2026-12-25, Q-20261225-0048-9557: a second PH for the CTO, same brain
+  BlackLiquidity: gemini-helium-medium   # CEO 2026-12-25 09:31 TH (via CMO): Editor PH in Paseo on the Mac
+  MyPasakon: gemini-helium-medium        # CEO 2026-12-25 09:31 TH (via CMO): Editor PH in Paseo on the Mac
 roles:
   # CEO 15 Nov Q-20261115-1304-7ee7: Argon High leads dev (Gemini bucket 90% left vs AGY Claude 67%); Opus is the backup.
   # [SUPERSEDED 2026-11-15] 2026-11-08 CEO: AGY Opus 5.5 Medium first -> auto-swap to Argon High when Opus hits limit.
