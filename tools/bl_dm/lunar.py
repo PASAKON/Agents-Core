@@ -215,6 +215,8 @@ _COMPANY_NAME_STOP = r"(?:สนใจ|ครับ|ค่ะ|นะ|นะค�
 SPONSOR_COMPANY_RE = re.compile(
     r"(?:(?:บริษัท|เอเจนซี่|agency|แบรนด์|brand|สังกัด|โบรคเกอร์|โบรกเกอร์|broker)"
     r"\s+(?!จำกัด\b)(?!" + _COMPANY_NAME_STOP + r"(?:\s|$|[ก-๙]))[A-Za-z0-9ก-๙][A-Za-z0-9ก-๙._-]{1,}"
+    r"|บริษัท(?!จำกัด|ไหน|อะไร|หนึ่ง|เล็ก|ใหญ่|โฆษณา|การตลาด|เอเจน|โบรค|โบรก|ของ|ต่าง|" + _COMPANY_NAME_STOP + r")[A-Za-z0-9ก-๙][A-Za-z0-9ก-๙._-]{1,}"
+    r"|(?<![A-Za-z])จาก\s*(?!tiktok|youtube|facebook|line\b|agency|broker|brand)[A-Za-z][A-Za-z0-9._-]{1,}"
     r"|มาจาก\s+(?!บริษัท(?:\s|$)|เอเจนซี่(?:\s|$)|agency(?:\s|$)|ที่ไหน|ไหน|" + _COMPANY_NAME_STOP + r"(?:\s|$))[A-Za-z0-9ก-๙][A-Za-z0-9ก-๙._-]{1,}"
     r"|จากทีม\s+(?!" + _COMPANY_NAME_STOP + r"(?:\s|$))[A-Za-z0-9ก-๙][A-Za-z0-9ก-๙._-]{1,}"
     r"|จากแบรนด์\s+(?!" + _COMPANY_NAME_STOP + r"(?:\s|$))[A-Za-z0-9ก-๙][A-Za-z0-9ก-๙._-]{1,})",

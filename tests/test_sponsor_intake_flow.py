@@ -288,3 +288,22 @@ def test_line_oa_cli_sponsor_handoff_alerts_before_send_and_skips_when_undeliver
             assert sent_batches == []
             assert res["handoff_sent"] is False
             assert res["coo_escalated"] is False
+
+
+@pytest.mark.parametrize("channel", ["dm", "line"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "สวัสดีครับ จากบริษัทบลูฟิน อยากจ้างรีวิวคลิปสั้น",  # no space after the keyword
+        "ติดต่องานครับ ผมจาก Bluefin อยากให้รีวิวแอป",  # no keyword, Latin name
+    ],
+)
+def test_company_name_without_a_space_is_not_asked_again(channel: str, text: str) -> None:
+    msgs = [{"direction": "in", "text": text}]
+    d = plan_lunar_turn(msgs) if channel == "dm" else plan_bl_line_oa_turn(msgs)
+    assert d.stage == "escalate_sponsor_handoff"
+
+
+@pytest.mark.parametrize("text", ["เห็นช่องจาก tiktok อยากจ้างรีวิวคลิป", "เราเป็นบริษัทเล็กๆ จ้างรีวิวคลิป"])
+def test_words_after_the_keyword_that_are_not_a_name(text: str) -> None:
+    assert plan_lunar_turn([{"direction": "in", "text": text}]).stage == "sponsor_intake_ask"
