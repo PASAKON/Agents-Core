@@ -127,13 +127,13 @@ def notify(name, days, owner, root):
     from lib import mailbox
     from lib.roles import current_lane_clevel, parse_spawned_by
     parsed = parse_spawned_by(owner)
-    if parsed is None:
-        return
-    lane, _old_sid = parsed
-    sid = current_lane_clevel(lane, root / "state" / "locks")
-    if not sid:
-        return
-    mailbox.send(lane, sid,
+    if parsed is not None:
+        lane, _old_sid = parsed
+        sid = current_lane_clevel(lane, root / "state" / "locks")
+        to = (lane, sid) if sid else ("cto", main_box(root))
+    else:
+        to = ("cto", main_box(root))
+    mailbox.send(to[0], to[1],
                  f"saved {name} (idle {days} d); its worktree/Work stays, yours to clear",
                  "cto", main_box(root), kind="fyi")
 

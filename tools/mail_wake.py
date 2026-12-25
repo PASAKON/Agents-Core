@@ -239,17 +239,18 @@ def _log(msg: str) -> None:
 def _ph_record(sid: str) -> dict | None:
     """{project, lane, owner} of a live Project Head from its lock records, else None.
     The `.spawned_by` records the lane (`cxo:<lane>:<old sid>`); `owner` is resolved to
-    the lane's single current C-level session (or None if 0 or 2+ are open)."""
+    the lane's single current C-level session, falling back to the recorded `<lane>-<old sid>`
+    when 0 or 2+ are open so the PH turn still runs."""
     from lib.roles import current_lane_clevel, parse_spawned_by
     project = live_sessions.read_lock(LOCKS_DIR / f"{PH_ROLE}-{sid}.project")
     parsed = parse_spawned_by(live_sessions.read_lock(LOCKS_DIR / f"{PH_ROLE}-{sid}.spawned_by"))
     if ph_project_refusal(project) or parsed is None:
         return None
-    lane, _old_sid = parsed
+    lane, old_sid = parsed
     if ph_lane_refusal(lane):
         return None
     current_sid = current_lane_clevel(lane, LOCKS_DIR)
-    owner = f"{lane}-{current_sid}" if current_sid else None
+    owner = f"{lane}-{current_sid or old_sid}"
     return {"project": project, "lane": lane, "owner": owner}
 
 
