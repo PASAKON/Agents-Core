@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -54,20 +55,27 @@ def problems(a: argparse.Namespace) -> str:
             return f"each --text is 1-{MAX_CHARS} characters with no space or line break at its ends"
         if any(ord(c) < 32 and c != "\n" for c in t) or any(0x202A <= ord(c) <= 0x202E or 0x2066 <= ord(c) <= 0x2069 for c in t):
             return "a --text holds a hidden character"
-    if a.channel == "openchat":
+    if a.channel in ("openchat", "openchat-replace"):
         if a.group not in OPENCHATS:
             return f"--group is one of {', '.join(OPENCHATS)}"
         if any("\n" in t for t in texts):
             return "an OpenChat --text is one line; the poster sends each line as its own bubble"
         if not a.mention.strip():
             return "--mention needs the member's name as OpenChat shows it"
+        if a.channel == "openchat-replace" and not re.fullmatch(r"[0-9a-f]{16}", a.unsend_key or ""):
+            return "--unsend-key must be a 16-hex key of the earlier OpenChat post"
     elif not a.name.strip() or not a.after.strip():
         return "--name and --after (the last message in the room now) are both needed"
     return ""
 
 
 def key_of(a: argparse.Namespace) -> str:
-    who = [a.group, a.mention] if a.channel == "openchat" else [a.account, a.name, a.after]
+    if a.channel == "openchat-replace":
+        who = [a.group, a.unsend_key, a.mention]
+    elif a.channel == "openchat":
+        who = [a.group, a.mention]
+    else:
+        who = [a.account, a.name, a.after]
     return hashlib.sha256(json.dumps([a.channel, *who, *a.text], ensure_ascii=False).encode()).hexdigest()[:16]
 
 
@@ -151,6 +159,24 @@ def openchat_job(a: argparse.Namespace, win_dir: str, md5: str, now: datetime) -
     }
 
 
+def unsend_job(
+    group: str,
+    win_dir: str,
+    md5: str,
+    max_unsend: int,
+    mention: str,
+    now: datetime,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    return {
+        "mode": "unsend", "group": group, "text_file": win_dir + "\\message.txt", "expect_md5": md5.upper(),
+        "max_unsend": max_unsend, "mention": mention.strip(), "dry_run": bool(dry_run),
+        "screen_guard": True, "on_game": "wait", "deadline": (now + timedelta(minutes=40)).isoformat(),
+        "shot_dir": win_dir + "\\shots", "result_json": win_dir + "\\result.json", "env_file": WIN_REPO + "\\.env",
+    }
+
+
 def _ps(script: str) -> str:
     # winbox closes an ssh call after 60 s, so every call is short and the job runs in a scheduled task.
     r = subprocess.run(["ssh", "winbox", "powershell -NoProfile -Command -"], input=script, text=True,
@@ -164,22 +190,14 @@ def _scp(*args: str) -> None:
     subprocess.run(["scp", "-q", *args], check=True, timeout=58, capture_output=True)
 
 
-def run_openchat(a: argparse.Namespace, state: Path) -> str:
-    key = key_of(a)
-    if a.check:
-        if (state / key).exists():
-            claim(key, state)
-        return "READY as far as Contabo can see; the mention is checked in LINE before anything is posted"
-    d = claim(key, state)
-    win = f"{WIN_REPO}\\state\\jobs\\approved-{key}"
+def _run_winbox_job(job: dict[str, Any], body: bytes, *, win: str, task: str, local_dir: Path) -> dict[str, Any]:
+    """Upload message.txt + job.json to winbox, run post_once in a scheduled task, pull result.json."""
     fwd = win.replace("\\", "/")
-    task = f"ApprovedReply_{key}"
-    body = "\n".join(a.text).encode()
-    (d / "message.txt").write_bytes(body)
-    job = openchat_job(a, win, hashlib.md5(body).hexdigest(), datetime.now(timezone.utc))
-    (d / "job.json").write_text(json.dumps(job))
+    local_dir.mkdir(parents=True, exist_ok=True)
+    (local_dir / "message.txt").write_bytes(body)
+    (local_dir / "job.json").write_text(json.dumps(job), encoding="utf-8")
     _ps(f"New-Item -ItemType Directory -Force '{win}\\shots' | Out-Null\n")
-    _scp(str(d / "message.txt"), str(d / "job.json"), f"winbox:{fwd}/")
+    _scp(str(local_dir / "message.txt"), str(local_dir / "job.json"), f"winbox:{fwd}/")
     _ps(f"""$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'
 $a=New-ScheduledTaskAction -Execute '{WIN_REPO}\\.venv\\Scripts\\pythonw.exe' -Argument '-m agent.post_once --job-json "{win}\\job.json"' -WorkingDirectory '{WIN_REPO}'
 $p=New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive
@@ -197,10 +215,11 @@ Start-ScheduledTask {task}
         if ended:
             break
     if not ended:
-        raise Stop("UNCONFIRMED: the post is still running on winbox, read the OpenChat, do not resend")
+        raise Stop("UNCONFIRMED: the job is still running on winbox, read the OpenChat, do not resend")
+    result_path = local_dir / "result.json"
     try:
-        _scp(f"winbox:{fwd}/result.json", str(d / "result.json"))
-        res = json.loads((d / "result.json").read_text(encoding="utf-8-sig"))
+        _scp(f"winbox:{fwd}/result.json", str(result_path))
+        res = json.loads(result_path.read_text(encoding="utf-8-sig"))
     except (subprocess.SubprocessError, OSError, ValueError):
         raise Stop("UNCONFIRMED: no result from winbox, read the OpenChat, do not resend") from None
     finally:
@@ -208,13 +227,78 @@ Start-ScheduledTask {task}
             _ps(f"Unregister-ScheduledTask {task} -Confirm:$false\n")
         except (RuntimeError, subprocess.TimeoutExpired):
             print(f"note: scheduled task {task} is still registered on winbox")
+    return res
+
+
+def run_openchat(a: argparse.Namespace, state: Path) -> str:
+    key = key_of(a)
+    if a.check:
+        if (state / key).exists():
+            claim(key, state)
+        return "READY as far as Contabo can see; the mention is checked in LINE before anything is posted"
+    d = claim(key, state)
+    body = "\n".join(a.text).encode()
+    win = f"{WIN_REPO}\\state\\jobs\\approved-{key}"
+    job = openchat_job(a, win, hashlib.md5(body).hexdigest(), datetime.now(timezone.utc))
+    res = _run_winbox_job(job, body, win=win, task=f"ApprovedReply_{key}", local_dir=d)
     if not res.get("ok"):
         raise Stop(f"NOT POSTED: {res.get('error')}")
     return "POSTED with the mention"
 
 
+def _load_unsend_source(unsend_key: str, state: Path) -> tuple[bytes, str, str]:
+    """Return (message_bytes, md5_hex, old_mention) for an earlier openchat post, verified against job.json."""
+    old_dir = state / unsend_key
+    msg_path = old_dir / "message.txt"
+    job_path = old_dir / "job.json"
+    if not msg_path.is_file() or not job_path.is_file():
+        raise Stop(f"earlier post {unsend_key} missing message.txt or job.json in {state}")
+    body = msg_path.read_bytes()
+    actual_md5 = hashlib.md5(body).hexdigest().upper()
+    old_job = json.loads(job_path.read_text(encoding="utf-8-sig"))
+    expect_md5 = str(old_job.get("expect_md5") or "").strip().upper()
+    if not expect_md5 or actual_md5 != expect_md5:
+        raise Stop(f"earlier post {unsend_key} md5 mismatch: expected {expect_md5 or '?'}, got {actual_md5}")
+    old_mention = str(old_job.get("mention") or "").strip()
+    return body, actual_md5, old_mention
+
+
+def run_openchat_replace(a: argparse.Namespace, state: Path) -> str:
+    key = key_of(a)
+    body, md5_hex, old_mention = _load_unsend_source(a.unsend_key, state)
+    wanted_lines = [ln.strip() for ln in body.decode("utf-8-sig").splitlines() if ln.strip()]
+    if not wanted_lines:
+        raise Stop(f"earlier post {a.unsend_key} has no lines to unsend")
+    now = datetime.now(timezone.utc)
+    if a.check:
+        win = f"{WIN_REPO}\\state\\jobs\\unsend-check-{key}"
+        job = unsend_job(a.group, win, md5_hex, len(wanted_lines), old_mention, now, dry_run=True)
+        res = _run_winbox_job(job, body, win=win, task=f"ApprovedUnsendChk_{key}", local_dir=state / f"check-{key}")
+        if not res.get("ok"):
+            raise Stop(f"UNSEND CHECK FAILED: {res.get('error')}")
+        return f"READY (unsend dry_run found {res.get('found')}/{res.get('wanted')}), nothing removed or posted"
+    d = claim(key, state)
+    win_u = f"{WIN_REPO}\\state\\jobs\\unsend-{key}"
+    u_job = unsend_job(a.group, win_u, md5_hex, len(wanted_lines), old_mention, now, dry_run=False)
+    u_res = _run_winbox_job(u_job, body, win=win_u, task=f"ApprovedUnsend_{key}", local_dir=d / "unsend")
+    if not u_res.get("ok") or int(u_res.get("removed") or 0) != int(u_res.get("wanted") or len(wanted_lines)):
+        raise Stop(
+            f"UNSEND INCOMPLETE ({u_res.get('removed', 0)}/{u_res.get('wanted', len(wanted_lines))}): "
+            f"{u_res.get('error') or 'not all bubbles removed'}; nothing posted"
+        )
+    new_body = "\n".join(a.text).encode()
+    win_p = f"{WIN_REPO}\\state\\jobs\\approved-{key}"
+    p_job = openchat_job(a, win_p, hashlib.md5(new_body).hexdigest(), datetime.now(timezone.utc))
+    p_res = _run_winbox_job(p_job, new_body, win=win_p, task=f"ApprovedReply_{key}", local_dir=d)
+    if not p_res.get("ok"):
+        raise Stop(f"UNSENT {u_res.get('removed')} but NOT POSTED: {p_res.get('error')}")
+    return f"REPLACED: unsent {u_res.get('removed')} and posted {len(a.text)} with the mention"
+
+
 def card_line(a: argparse.Namespace) -> str:
-    if a.channel == "openchat":
+    if a.channel == "openchat-replace":
+        who = ["--group", a.group, "--unsend-key", a.unsend_key, "--mention", a.mention]
+    elif a.channel == "openchat":
         who = ["--group", a.group, "--mention", a.mention]
     else:
         who = ["--account", a.account, "--name", a.name, "--after", a.after]
@@ -241,7 +325,11 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         oc = channels.add_parser("openchat")
         oc.add_argument("--group", required=True)
         oc.add_argument("--mention", required=True, help="the member's name exactly as OpenChat shows it")
-        for q in (oa, oc):
+        ocr = channels.add_parser("openchat-replace")
+        ocr.add_argument("--group", required=True)
+        ocr.add_argument("--unsend-key", required=True, help="16-hex key of the earlier OpenChat post")
+        ocr.add_argument("--mention", required=True, help="the member's name exactly as OpenChat shows it")
+        for q in (oa, oc, ocr):
             q.add_argument("--text", action="append", required=True, help="one bubble; repeat for more")
             q.add_argument("--check", action="store_true", help="look only, send nothing")
     return p.parse_args(argv)
@@ -257,7 +345,12 @@ def main(argv: list[str] | None = None, *, state: Path = STATE) -> int:
         print(card_line(a))
         return 0
     try:
-        print(run_openchat(a, state) if a.channel == "openchat" else run_oa(a, state))
+        if a.channel == "openchat-replace":
+            print(run_openchat_replace(a, state))
+        elif a.channel == "openchat":
+            print(run_openchat(a, state))
+        else:
+            print(run_oa(a, state))
     except Stop as e:
         print(f"STOP: {e}")
         return 1

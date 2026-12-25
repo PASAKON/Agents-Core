@@ -149,3 +149,101 @@ def test_openchat_sends_each_text_as_its_own_bubble_and_refuses_a_line_break():
     job = car.openchat_job(car.parse(OPENCHAT), r"C:\j", "ab", datetime(2026, 12, 25, tzinfo=timezone.utc))
     assert job["split_bubbles"] is True
     assert "one line" in car.problems(car.parse([*OPENCHAT, "--text", "a\nb"]))
+
+
+OLD_KEY = "a0" * 8
+
+
+def _seed_old_post(state, key=OLD_KEY, text="เก่า 1\nเก่า 2", mention="สมาชิกเก่า", md5_override=None):
+    import hashlib
+    import json
+    d = state / key
+    d.mkdir(parents=True, exist_ok=True)
+    raw = text.encode("utf-8")
+    (d / "message.txt").write_bytes(raw)
+    expect = md5_override if md5_override is not None else hashlib.md5(raw).hexdigest().upper()
+    (d / "job.json").write_text(json.dumps({"expect_md5": expect, "mention": mention}), encoding="utf-8")
+    return key
+
+
+REPLACE = [
+    "send", "openchat-replace",
+    "--group=BLACK LIQUIDITY",
+    f"--unsend-key={OLD_KEY}",
+    "--mention=สมาชิกใหม่",
+    "--text=ใหม่ 1",
+    "--text=ใหม่ 2",
+]
+
+
+def test_openchat_replace_refuses_bad_unsend_key(tmp_path):
+    bad = ["card", "openchat-replace", "--group=BLACK LIQUIDITY", "--unsend-key=nothex", "--mention=A", "--text=x"]
+    assert car.main(bad, state=tmp_path) == 2
+
+
+def test_openchat_replace_md5_mismatch_stops_without_running_winbox(tmp_path, monkeypatch, capsys):
+    _seed_old_post(tmp_path, md5_override="0" * 32)
+    ran = []
+    monkeypatch.setattr(car, "_run_winbox_job", lambda *a, **kw: ran.append(a))
+    assert car.main(REPLACE, state=tmp_path) == 1
+    assert ran == [] and "md5 mismatch" in capsys.readouterr().out
+
+
+def test_openchat_replace_only_posts_when_all_unsent(tmp_path, monkeypatch, capsys):
+    _seed_old_post(tmp_path)
+    jobs = []
+
+    def fake_run(job, body, **kw):
+        jobs.append(job)
+        if job["mode"] == "unsend":
+            return {"ok": True, "wanted": 2, "found": 2, "removed": 2}
+        return {"ok": True}
+
+    monkeypatch.setattr(car, "_run_winbox_job", fake_run)
+    assert car.main(REPLACE, state=tmp_path) == 0
+    assert [j["mode"] for j in jobs] == ["unsend", "post"]
+    assert jobs[0]["mention"] == "สมาชิกเก่า" and jobs[1]["mention"] == "สมาชิกใหม่"
+    assert "REPLACED" in capsys.readouterr().out
+
+    # Second attempt blocked by attempted-once record
+    assert car.main(REPLACE, state=tmp_path) == 1
+    assert len(jobs) == 2 and "already attempted" in capsys.readouterr().out
+
+
+def test_openchat_replace_incomplete_unsend_posts_nothing(tmp_path, monkeypatch, capsys):
+    _seed_old_post(tmp_path)
+    jobs = []
+
+    def fake_run(job, body, **kw):
+        jobs.append(job)
+        return {"ok": False, "wanted": 2, "found": 2, "removed": 1, "error": "stopped"}
+
+    monkeypatch.setattr(car, "_run_winbox_job", fake_run)
+    assert car.main(REPLACE, state=tmp_path) == 1
+    assert [j["mode"] for j in jobs] == ["unsend"]
+    assert "nothing posted" in capsys.readouterr().out
+
+
+def test_openchat_replace_check_runs_dry_unsend_and_posts_nothing(tmp_path, monkeypatch, capsys):
+    _seed_old_post(tmp_path)
+    jobs = []
+
+    def fake_run(job, body, **kw):
+        jobs.append(job)
+        return {"ok": True, "dry_run": True, "wanted": 2, "found": 2, "removed": 0}
+
+    monkeypatch.setattr(car, "_run_winbox_job", fake_run)
+    assert car.main([*REPLACE, "--check"], state=tmp_path) == 0
+    assert [j["mode"] for j in jobs] == ["unsend"] and jobs[0]["dry_run"] is True
+    assert "nothing removed or posted" in capsys.readouterr().out
+
+
+def test_openchat_replace_card_line_parses_back(capsys):
+    assert car.main(["card", "openchat-replace", *REPLACE[2:]]) == 0
+    line = capsys.readouterr().out.strip()
+    words = shlex.split(line.split(" && ", 1)[1])
+    a = car.parse(words[2:])
+    assert (a.verb, a.channel, a.unsend_key, a.mention, a.text) == (
+        "send", "openchat-replace", OLD_KEY, "สมาชิกใหม่", ["ใหม่ 1", "ใหม่ 2"]
+    )
+
