@@ -238,14 +238,19 @@ def _log(msg: str) -> None:
 
 def _ph_record(sid: str) -> dict | None:
     """{project, lane, owner} of a live Project Head from its lock records, else None.
-    The `.spawned_by` reads "cxo:<lane>:<owner sid>"; the owner is the C-level box
-    `<lane>-<owner sid>`, as in tools/owner_relay.py."""
+    The `.spawned_by` records the lane (`cxo:<lane>:<old sid>`); `owner` is resolved to
+    the lane's single current C-level session (or None if 0 or 2+ are open)."""
+    from lib.roles import current_lane_clevel, parse_spawned_by
     project = live_sessions.read_lock(LOCKS_DIR / f"{PH_ROLE}-{sid}.project")
-    parts = live_sessions.read_lock(LOCKS_DIR / f"{PH_ROLE}-{sid}.spawned_by").split(":")
-    if (ph_project_refusal(project) or len(parts) != 3 or parts[0] != "cxo"
-            or ph_lane_refusal(parts[1]) or not OWNER_SID_RE.fullmatch(parts[2])):
+    parsed = parse_spawned_by(live_sessions.read_lock(LOCKS_DIR / f"{PH_ROLE}-{sid}.spawned_by"))
+    if ph_project_refusal(project) or parsed is None:
         return None
-    return {"project": project, "lane": parts[1], "owner": f"{parts[1]}-{parts[2]}"}
+    lane, _old_sid = parsed
+    if ph_lane_refusal(lane):
+        return None
+    current_sid = current_lane_clevel(lane, LOCKS_DIR)
+    owner = f"{lane}-{current_sid}" if current_sid else None
+    return {"project": project, "lane": lane, "owner": owner}
 
 
 def _spawn_runner(sid: str) -> None:

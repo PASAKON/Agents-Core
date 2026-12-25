@@ -132,15 +132,20 @@ def _resolve_status_file(project: str, sid: str, explicit: Path | None, root: Pa
 
 
 def _read_owner(sid: str, locks_dir: Path) -> tuple[str, str]:
+    from lib.roles import current_lane_clevel, parse_spawned_by
     path = locks_dir / f"{PH_ROLE}-{sid}.spawned_by"
     try:
         raw = path.read_text(encoding="utf-8").strip()
     except OSError as e:
         raise Refused(f"cannot read owner record {path.name}") from e
-    parts = raw.split(":")
-    if len(parts) < 3 or not parts[1] or not parts[2]:
+    parsed = parse_spawned_by(raw)
+    if parsed is None:
         raise Refused(f"invalid owner record in {path.name}: {raw!r}")
-    return parts[1], parts[2]
+    lane, old_sid = parsed
+    current_sid = current_lane_clevel(lane, locks_dir)
+    if not current_sid:
+        raise Refused(f"no single current C-level session found for lane {lane} (recorded {old_sid})")
+    return lane, current_sid
 
 
 def _engine(project: str, info: dict) -> tuple[str, str | None, str | None, str]:

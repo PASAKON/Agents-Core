@@ -576,7 +576,8 @@ def _requester_project(session: str, *, conv: str | None = None, env: dict | Non
                 spfile = locks_dir / f"{session}.spawned_by"
                 if spfile.is_file() and "lane" not in out:
                     sp = spfile.read_text(encoding="utf-8").strip().lower()
-                    sp_role = sp.split("-", 1)[0]
+                    sp_parts = sp.split(":")
+                    sp_role = sp_parts[1] if len(sp_parts) == 3 else sp.split("-", 1)[0]
                     if sp_role in {"cto", "cmo", "coo", "cfo", "cgo"}:
                         out["lane"] = sp_role
             except Exception:
