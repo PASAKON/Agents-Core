@@ -103,24 +103,37 @@ from lib.channel_video_catalog import (
     match_shared_dm_video,
 )
 
-BL_TUTORIAL_VIDEO_EXNESS = "https://www.tiktok.com/@black_liquidity/video/7720543953698786581"
-BL_TUTORIAL_VIDEO_XM = "https://www.tiktok.com/@black_liquidity/video/7720336115638652181"
-BL_TUTORIAL_VIDEO_XM_PAYOUT = "https://www.tiktok.com/@black_liquidity/video/7720301193716616468"
-BL_CLIP_TITLE_EXNESS = "วิธีย้ายพาร์ทเนอร์ Exness เพื่อรับเงินคืนสเปรด"
-BL_CLIP_TITLE_XM = "วิธีเปิดบัญชีเทรดเพิ่มเพื่อรับเงินคืนสเปรด"
+from tools.bl_dm.channel import (
+    BL_CLIP_TITLE_EXNESS,
+    BL_CLIP_TITLE_XM,
+    BL_TUTORIAL_VIDEO_EXNESS,
+    BL_TUTORIAL_VIDEO_XM,
+    BL_TUTORIAL_VIDEO_XM_PAYOUT,
+    DEFAULT_CHANNEL,
+    DEFAULT_CHANNEL_SLUG,
+    ChannelSettings,
+    UnknownChannelError,
+    resolve_channel,
+)
 
 
 def _select_tutorial_video_url(
     broker: str,
     reply_kind: str,
     parts: Sequence[str],
+    *,
+    channel: ChannelSettings | None = None,
 ) -> tuple[str, str]:
-    """Return `(video_url, clip_title)` when `reply_kind` / `parts` is a closing or migration-escape turn."""
+    """Return `(video_url, clip_title)` for `channel` ONLY when `reply_kind` / `parts` is closing-like.
+
+    Never falls back to another channel's links.
+    """
+    ch = channel or DEFAULT_CHANNEL
     b_norm = str(broker or "").strip().lower()
     rk = str(reply_kind or "").strip().lower()
     joined = "\n".join(str(p) for p in (parts or ()))
     if rk == "kb_payout_channel" and b_norm == "xm":
-        return BL_TUTORIAL_VIDEO_XM_PAYOUT, "วิธีโอนเงินคืน เข้าพอร์ต MT5"
+        return ch.tutorial_link("xm_payout")
     is_closing_like = (
         rk.startswith("stage3")
         or rk in ("kb_migration_failed_fallback", "stage3_lunar_agno_closing")
@@ -130,9 +143,9 @@ def _select_tutorial_video_url(
     if not is_closing_like:
         return "", ""
     if b_norm == "xm" or re.search(r"(?m)^\s*898DY\s*$", joined, re.IGNORECASE):
-        return BL_TUTORIAL_VIDEO_XM, BL_CLIP_TITLE_XM
+        return ch.tutorial_link("xm")
     if b_norm == "exness" or "1076642734510546315" in joined or "exness" in joined.lower():
-        return BL_TUTORIAL_VIDEO_EXNESS, BL_CLIP_TITLE_EXNESS
+        return ch.tutorial_link("exness")
     return "", ""
 
 # Exit codes beyond the browser's: 6 = pacing refused, 7 = the live gate refused.
@@ -1352,6 +1365,7 @@ def export_dm_case_file(
     messages: Sequence[DmMessage],
     screenshot_path: str = "",
     case_root: Path | None = None,
+    channel: ChannelSettings | None = None,
 ) -> str:
     """Export a BL TikTok DM escalation into a group-readable case folder for the COO.
 
@@ -1388,11 +1402,12 @@ def export_dm_case_file(
                     (cid, txt, json.dumps(kinds, ensure_ascii=False), ts),
                 )
         conn.commit()
+        ch = channel or DEFAULT_CHANNEL
         path = case_file.write(
             conn,
             customer_id=cid,
             display_name=display_name,
-            account_slug="bl-dm",
+            account_slug=ch.account_slug,
             round_id=round_id,
             reason=reason,
             media=[screenshot_path] if screenshot_path else (),
@@ -1656,8 +1671,10 @@ def _handle_opened_defense_thread(
     coo_recipient: str | None = None,
     coo_notifier: Callable[[str], dict[str, Any]] | None = None,
     standby_seconds: int = 1200,
+    channel: ChannelSettings | None = None,
 ) -> dict[str, Any]:
     """Evaluate one opened ThreadState for defense and plan or send its reply."""
+    ch = channel or getattr(browser, "channel", None) or DEFAULT_CHANNEL
     handle = (state.handle or fallback_handle or f"conv:{conv_id}").strip()
     base: dict[str, Any] = {"user_handle": handle, "exists": state.exists, "engine": engine}
     if conv_id:
@@ -1891,7 +1908,7 @@ def _handle_opened_defense_thread(
             # Tier 1 (`0 Token`): match straight from shared-video card DOM attributes / React props
             v_match = match_shared_dm_video(
                 cat_store,
-                channel_slug="black_liquidity",
+                channel_slug=ch.slug,
                 shared_video_id=getattr(latest_vid_msg, "shared_video_id", ""),
                 shared_video_author=getattr(latest_vid_msg, "shared_video_author", ""),
                 shared_video_title=getattr(latest_vid_msg, "shared_video_title", ""),
@@ -1918,7 +1935,7 @@ def _handle_opened_defense_thread(
                 if cover_path:
                     v_match = match_shared_dm_video(
                         cat_store,
-                        channel_slug="black_liquidity",
+                        channel_slug=ch.slug,
                         shared_video_id=getattr(latest_vid_msg, "shared_video_id", ""),
                         shared_video_author=getattr(latest_vid_msg, "shared_video_author", ""),
                         shared_video_title=getattr(latest_vid_msg, "shared_video_title", ""),
@@ -2080,6 +2097,7 @@ def _handle_opened_defense_thread(
                             reason=reason,
                             messages=state.messages,
                             screenshot_path=screenshot_path,
+                            channel=ch,
                         )
                         alert_text = format_coo_escalation_alert(
                             user_handle=handle,
@@ -2251,6 +2269,7 @@ def _handle_opened_defense_thread(
         choice.get("broker", ""),
         choice.get("kind", ""),
         parts,
+        channel=ch,
     )
     video_share_meta: dict[str, Any] | None = None
     if (
@@ -2330,8 +2349,10 @@ def run_defense(
     coo_recipient: str | None = None,
     coo_notifier: Callable[[str], dict[str, Any]] | None = None,
     standby_seconds: int = 1200,
+    channel: ChannelSettings | None = None,
 ) -> dict[str, Any]:
     """Read each thread (by `@handle` or `data-conv-id`), then answer it, escalate it, or leave it."""
+    ch = channel or getattr(browser, "channel", None) or DEFAULT_CHANNEL
     handled: list[dict[str, Any]] = []
     for handle in targets:
         state = browser.read_thread(handle)
@@ -2350,6 +2371,7 @@ def run_defense(
                 coo_recipient=coo_recipient,
                 coo_notifier=coo_notifier,
                 standby_seconds=standby_seconds,
+                channel=ch,
             )
         )
 
@@ -2477,6 +2499,7 @@ def run_defense(
                 coo_recipient=coo_recipient,
                 coo_notifier=coo_notifier,
                 standby_seconds=standby_seconds,
+                channel=ch,
             )
         )
 
@@ -2537,6 +2560,7 @@ def run_two_gear_defense_loop(
     max_gear2_ticks: int | None = None,
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     sleep_fn: Callable[[float], None] = time.sleep,
+    channel: ChannelSettings | None = None,
 ) -> dict[str, Any]:
     """Gear-2 0-token watcher for BL TikTok DM: polls inbox every ~25s while `standby_until > now`
     (or while a burst DM is settling), releasing `home:contabo:9282` during every sleep (24/7 Always-On)."""
@@ -2598,6 +2622,7 @@ def run_two_gear_defense_loop(
                 coo_recipient=coo_recipient,
                 coo_notifier=coo_notifier,
                 standby_seconds=gear2_seconds,
+                channel=channel,
             )
             replied_in_gear2 += sum(
                 1 for h in (tick_out.get("handled") or []) if h.get("action") in ("replied", "would_reply")
@@ -2982,6 +3007,7 @@ def run_video_share_backfill(
     min_gap_s: float = 30.0,
     max_gap_s: float = 65.0,
     sleep_fn: Callable[[float], None] = time.sleep,
+    channel: ChannelSettings | None = None,
 ) -> dict[str, Any]:
     """Paced tutorial video-card / pinned-clip follow-up backfill (Group B `intent_matched` -> Group A `closing_sent`).
 
@@ -2989,6 +3015,7 @@ def run_video_share_backfill(
     live DOM first so if the customer replied (`direction == 'in'`), `_handle_opened_defense_thread`
     (`LuNar Agno`) answers their actual message instead of sending a blind backfill.
     """
+    ch = channel or getattr(browser, "channel", None) or DEFAULT_CHANNEL
     want_set = {h.strip().lstrip("@").casefold() for h in (handles_filter or ()) if h and h.strip()}
     all_convs = ledger.list_conversations()
 
@@ -3025,8 +3052,10 @@ def run_video_share_backfill(
         brk = str(conv.get("broker") or "").strip().lower()
         st = str(conv.get("stage") or "")
         bucket = "B" if st == "intent_matched" else "A"
-        video_url = BL_TUTORIAL_VIDEO_XM if brk == "xm" else BL_TUTORIAL_VIDEO_EXNESS
-        clip_title = BL_CLIP_TITLE_XM if brk == "xm" else BL_CLIP_TITLE_EXNESS
+        video_url, clip_title = ch.tutorial_link("xm" if brk == "xm" else "exness")
+        if not video_url:
+            results.append({"user_handle": handle, "group": bucket, "action": "skipped", "reason": "no_tutorial_link"})
+            continue
 
         if live and sent_count > 0 and max_gap_s > 0:
             gap = random.uniform(max(5.0, float(min_gap_s)), max(float(min_gap_s), float(max_gap_s)))
@@ -3060,6 +3089,7 @@ def run_video_share_backfill(
                 private_vars=private_vars,
                 live=live,
                 engine="lunar",
+                channel=ch,
             )
             if def_res.get("action") in ("replied", "would_reply"):
                 sent_count += 1
@@ -3212,27 +3242,37 @@ def _write_report_out(out_path: str | Path, payload: dict[str, Any]) -> Path:
     return target
 
 
-def _build_browser(args: argparse.Namespace, config: dict[str, Any], *, dry_run: bool | None = None,
-                   own_tab: bool = False) -> BlDmBrowser:
+def _build_browser(
+    args: argparse.Namespace,
+    config: dict[str, Any],
+    *,
+    dry_run: bool | None = None,
+    own_tab: bool = False,
+    channel: ChannelSettings | None = None,
+) -> BlDmBrowser:
+    ch = channel or getattr(args, "_channel", None) or DEFAULT_CHANNEL
     return BlDmBrowser(
-        cdp_url=args.cdp_url or DEFAULT_CDP,
-        state_dir=args.state_dir,
+        channel=ch,
+        cdp_url=args.cdp_url or ch.cdp_url,
+        state_dir=args.state_dir or ch.state_dir,
         dry_run=(not args.live) if dry_run is None else dry_run,
         config=config,
         own_tab=own_tab,
         lock_owner=getattr(args, "lock_owner", None) or None,
-        lock_purpose=f"bl_dm:{getattr(args, 'command', 'run')}",
+        lock_purpose=f"{ch.lock_purpose_prefix}:{getattr(args, 'command', 'run')}",
         lock_wait_s=float(getattr(args, "lock_wait", 0.0) or 0.0),
     )
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--state-dir", default=str(DEFAULT_STATE_DIR),
+    parser.add_argument("--channel", default=None,
+                        help=f"channel slug (default {DEFAULT_CHANNEL_SLUG})")
+    parser.add_argument("--state-dir", default=None,
                         help=f"runtime state + sqlite ledger (default {DEFAULT_STATE_DIR})")
-    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="path to bl-dm.yaml")
+    parser.add_argument("--config", default=None, help="path to bl-dm.yaml (default: channel config)")
     parser.add_argument("--cdp-url", default=None, help="Browser Home CDP endpoint")
     parser.add_argument("--lock-wait", type=float, default=0.0,
-                        help="seconds to wait for the home:contabo:9282 lock (default 0)")
+                        help="seconds to wait for the channel home lock (default 0)")
     parser.add_argument("--lock-owner", default=None,
                         help="override owner id passed to tools/home_lock.py")
 
@@ -3352,7 +3392,7 @@ def _row_report_from_thread(
     }
 
 
-def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any]) -> int:
+def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any], *, channel: ChannelSettings | None = None) -> int:
     """READ ONLY / NO-SEND: classify live inbox rows (or one opened conversation via `--conv-id`,
     or read rows via `--open-read`) and write the template draft reply it WOULD send into JSON.
 
@@ -3728,13 +3768,24 @@ def main(argv: list[str] | None = None) -> int:
     spent_s = _process_age_s() if argv is None else 0.0   # the real CLI: startup counts against the budget
     t_start = time.monotonic() - spent_s
     args = build_parser().parse_args(argv)
+    try:
+        channel = resolve_channel(getattr(args, "channel", None))
+    except UnknownChannelError as exc:
+        _print({"error": str(exc)})
+        return EXIT_ERROR
+    args.state_dir = args.state_dir or str(channel.state_dir)
+    args.config = args.config or str(channel.config_path)
+    args._channel = channel
     config = load_config(args.config)
     if args.cdp_url:
         config = {**config, "cdp_url": args.cdp_url}
 
+    def _open_ledger() -> DMLedger:
+        return DMLedger(args.state_dir, ledger_filename=channel.ledger_filename)
+
     if args.command == "defense-test":
         if args.inbox:
-            return _defense_test_inbox(args, config)
+            return _defense_test_inbox(args, config, channel=channel)
         if not args.text:
             _print({"error": "defense-test needs a text argument, or --inbox to read the live rows"})
             return EXIT_ERROR
@@ -3783,7 +3834,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_OK
 
     if args.command == "report":
-        with DMLedger(args.state_dir) as ledger:
+        with _open_ledger() as ledger:
             _print(ledger.build_report())
         return EXIT_OK
 
@@ -3845,7 +3896,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "offense":
         if getattr(args, "backfill_replies", False):
-            with DMLedger(args.state_dir) as ledger:
+            with _open_ledger() as ledger:
                 try:
                     if args.live:
                         ok, refusal = check_live_gate(args.state_dir)
@@ -3892,7 +3943,7 @@ def main(argv: list[str] | None = None) -> int:
                     _print({"error": f"{type(exc).__name__}: {exc}"})
                     return EXIT_ERROR
 
-        with DMLedger(args.state_dir) as ledger:
+        with _open_ledger() as ledger:
             browser = _build_browser(args, config)
             try:
                 if args.live:
@@ -3936,7 +3987,7 @@ def main(argv: list[str] | None = None) -> int:
                 _print({"mode": "live" if args.live else "dry_run", "skipped": "gear2_already_running",
                         "handled_count": 0, "needs_human_count": 0, "handled": []})
                 return EXIT_OK
-            with DMLedger(args.state_dir) as ledger:
+            with _open_ledger() as ledger:
                 browser = _build_browser(args, config)
                 out: dict[str, Any] | None = None
                 try:
@@ -4010,6 +4061,7 @@ def main(argv: list[str] | None = None) -> int:
                             engine=str(getattr(args, "engine", "template") or "template"),
                             coo_recipient=getattr(args, "coo_recipient", None),
                             standby_seconds=gear2_s if gear2_s > 0 else 0,
+                            channel=channel,
                         )
                 except HomeLockHeld as exc:
                     _print({"error": f"HomeLockHeld: {exc}"})
@@ -4045,13 +4097,14 @@ def main(argv: list[str] | None = None) -> int:
                         gear2_interval_s=float(getattr(args, "gear2_interval", 25.0) or 25.0),
                         typing_settle_seconds=eff_settle_s,
                         max_gear2_ticks=getattr(args, "max_gear2_ticks", None),
+                        channel=channel,
                     )
                     out = {**out, **g2_stats}
                 _print(out or {})
                 return EXIT_OK
 
     if args.command == "followup":
-        with DMLedger(args.state_dir) as ledger:
+        with _open_ledger() as ledger:
             if args.live:
                 ok, refusal = check_live_gate(args.state_dir)
                 if not ok:
@@ -4130,7 +4183,7 @@ def main(argv: list[str] | None = None) -> int:
                 browser.close()
 
     if args.command == "video-backfill":
-        with DMLedger(args.state_dir) as ledger:
+        with _open_ledger() as ledger:
             if args.live:
                 ok, refusal = check_live_gate(args.state_dir)
                 if not ok:
@@ -4154,6 +4207,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_per_run=int(getattr(args, "max_per_run", 30) or 30),
                     min_gap_s=float(getattr(args, "min_gap_s", 30.0) or 30.0),
                     max_gap_s=float(getattr(args, "max_gap_s", 65.0) or 65.0),
+                    channel=channel,
                 )
                 _print(out)
                 return EXIT_OK

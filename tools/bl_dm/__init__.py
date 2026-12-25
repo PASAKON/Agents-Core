@@ -7,6 +7,7 @@ probe). Documentation and the sourced facts: ``docs/ops/bl-dm.md``.
 from __future__ import annotations
 
 __all__ = [
+    "channel",
     "intent",
     "ledger",
     "browser",

@@ -127,10 +127,16 @@ def render_script(template: str, private_vars: dict[str, str] | None = None) -> 
 class DMLedger:
     """SQLite-backed conversation & message ledger for Black Liquidity TikTok DMs."""
 
-    def __init__(self, state_dir: str | Path = DEFAULT_STATE_DIR) -> None:
+    def __init__(
+        self,
+        state_dir: str | Path = DEFAULT_STATE_DIR,
+        *,
+        ledger_filename: str = LEDGER_FILENAME,
+    ) -> None:
         self.state_dir = validate_state_dir(state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.state_dir / LEDGER_FILENAME
+        self.ledger_filename = str(ledger_filename or LEDGER_FILENAME).strip() or LEDGER_FILENAME
+        self.db_path = self.state_dir / self.ledger_filename
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
