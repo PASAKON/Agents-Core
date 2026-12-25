@@ -536,15 +536,21 @@ class PlaywrightFlowEditBackend:
         m = re.search(r"เครดิต Google Flow\s*([\d,]+)\s*เครดิต", txt)
         return int(m.group(1).replace(",", "")) if m else None
 
-    def find_tile(self, pg, label: str, timeout_s: int = 20):
-        """Find the tile whose aria-label is exactly `label`, or None.
+    @staticmethod
+    def _label_pattern(name: str) -> re.Pattern[str]:
+        return re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_.-])")
 
-        Flow virtualises its media grid, so an existing clip may be off screen and
-        absent from the DOM until filtered through the project search box.
-        Search is cleared when the tile is not found or if an error occurs; callers
-        that receive a tile must clear search after clicking it.
+    def find_tile(self, pg, label: str, timeout_s: int = 20):
+        """Find the tile whose aria-label contains `label` as a whole token, or None.
+
+        Returns None ONLY when search ran properly and no matching tile exists.
+        Raises RuntimeError when the search box is missing/errors, or when the
+        full file name appears as page text during search without a matching tile.
+        Search is cleared when returning None or raising; callers that receive a
+        tile must clear search after clicking it.
         """
-        tile = pg.get_by_label(label, exact=True)
+        pat = self._label_pattern(label)
+        tile = pg.get_by_label(pat)
         if tile.count() > 0:
             return tile.first
         used_search = False
@@ -556,10 +562,20 @@ class PlaywrightFlowEditBackend:
                 if tile.count() > 0:
                     return tile.first
                 pg.wait_for_timeout(500)
-        except Exception:
+            body_text = pg.inner_text("body") or ""
+            if pat.search(body_text):
+                labels = self._mp4_tile_labels(pg, limit=20)
+                raise RuntimeError(
+                    f"clip tile not found (text visible, no matching tile): {label}; visible .mp4 labels={labels}"
+                )
+        except RuntimeError:
             if used_search:
                 self.clear_search(pg)
-            return None
+            raise
+        except Exception as exc:
+            if used_search:
+                self.clear_search(pg)
+            raise RuntimeError(f"search box failed while looking for {label}: {exc}") from exc
         if used_search:
             self.clear_search(pg)
         return None
@@ -641,7 +657,7 @@ class PlaywrightFlowEditBackend:
                 if acc:
                     pg.mouse.click(acc["x"], acc["y"])
                     pg.wait_for_timeout(1500)
-                if pg.get_by_label(fp.name, exact=True).count() > 0:
+                if pg.get_by_label(self._label_pattern(fp.name)).count() > 0:
                     break
             else:
                 raise RuntimeError(f"upload timeout for {fp.name}")

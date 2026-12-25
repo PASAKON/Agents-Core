@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import re
 import pytest
 
 from tools import flow_edit
@@ -757,23 +758,25 @@ class _FakeLocator:
 
     def count(self) -> int:
         if self._kind == "label":
-            return 1 if self._arg in self._page.visible_labels() else 0
+            return len(self._page._matching_labels(self._arg))
         if self._kind == "menuitem":
             return 1
         return 0
 
     def bounding_box(self) -> dict[str, float] | None:
-        if self._kind == "label" and self._arg in self._page.visible_labels():
+        if self._kind == "label" and self._page._matching_labels(self._arg):
             return {"x": 100.0, "y": 100.0, "width": 80.0, "height": 60.0}
         return None
 
     def click(self) -> None:
-        self._page.clicks.append((self._kind, self._arg))
+        self._page.clicks.append((self._kind, str(self._arg)))
         if self._kind == "menuitem":
             self._page._on_upload_click()
 
     def fill(self, value: str) -> None:
         if self._kind == "search":
+            if self._page.search_raises is not None:
+                raise self._page.search_raises
             self._page.search_fills.append(value)
             self._page.search_value = value
 
@@ -825,6 +828,8 @@ class _FakePage:
         upload_adds_label: bool = True,
         click_enters_editor: bool = True,
         redirect_url: str | None = None,
+        search_raises: Exception | None = None,
+        body_text: str = "00:05 ready",
     ) -> None:
         self.on_screen_labels = set(on_screen_labels or ())
         self.off_screen_labels = set(off_screen_labels or ())
@@ -834,6 +839,8 @@ class _FakePage:
         self.upload_adds_label = upload_adds_label
         self.click_enters_editor = click_enters_editor
         self.redirect_url = redirect_url
+        self.search_raises = search_raises
+        self.body_text = body_text
         self.url = f"https://flow.google.com/project/{SYNTH_PROJECT}"
         self.gotos: list[str] = []
         self.search_fills: list[str] = []
@@ -848,9 +855,14 @@ class _FakePage:
         vis = set(self.on_screen_labels) | set(self.uploaded_labels)
         if self.search_value:
             for lbl in self.off_screen_labels:
-                if self.search_value == lbl:
+                if self.search_value in lbl:
                     vis.add(lbl)
         return vis
+
+    def _matching_labels(self, matcher) -> list[str]:
+        if isinstance(matcher, re.Pattern):
+            return [lbl for lbl in self.visible_labels() if matcher.search(lbl)]
+        return [lbl for lbl in self.visible_labels() if lbl == matcher]
 
     def goto(self, url: str, **kwargs) -> None:
         self.gotos.append(url)
@@ -865,7 +877,7 @@ class _FakePage:
         return None
 
     def inner_text(self, sel: str) -> str:
-        return "00:05 ready"
+        return self.body_text
 
     def get_by_label(self, label: str, exact: bool = False) -> _FakeLocator:
         return _FakeLocator(self, "label", label)
@@ -1069,6 +1081,57 @@ def test_card_main_refuses_bad_edit_url_before_runner(tmp_path: Path, monkeypatc
         "--who", "cto-test",
     ], live_path=live_ledger)
     assert rc == 4
+
+
+def test_label_with_extra_words_matches_and_near_misses_do_not(tmp_path: Path) -> None:
+    inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
+    # Extra words around whole token match.
+    pg = _FakePage(off_screen_labels={"video real_part2.mp4"})
+    b = _pw_backend(pg)
+    clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT)
+    url = b.prepare_editor(clip, inp_dir)
+    assert "/edit/" in url
+    assert pg.uploads == []
+    assert pg.search_value == ""
+
+    # Near-misses must NOT match.
+    pat = flow_edit.PlaywrightFlowEditBackend._label_pattern("real_part2.mp4")
+    assert pat.search("video real_part2.mp4") is not None
+    assert pat.search("x_real_part2.mp4") is None
+    assert pat.search("real_part2.mp4.bak") is None
+
+
+def test_search_box_missing_raises_and_does_not_upload(tmp_path: Path) -> None:
+    inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
+    pg = _FakePage(search_raises=RuntimeError("search input missing"))
+    b = _pw_backend(pg)
+    clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT)
+
+    with pytest.raises(RuntimeError, match="search input missing"):
+        b.prepare_editor(clip, inp_dir)
+    assert pg.uploads == []
+    assert pg.mouse_clicks == []
+
+
+def test_full_name_as_text_without_tile_raises_and_does_not_upload(tmp_path: Path) -> None:
+    inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
+    pg = _FakePage(
+        all_mp4_labels=["other_1.mp4", "other_2.mp4"],
+        body_text="00:05 ready real_part2.mp4",
+    )
+    b = _pw_backend(pg)
+    orig_find = b.find_tile
+    b.find_tile = lambda page, label, timeout_s=20: orig_find(page, label, timeout_s=1)  # type: ignore[method-assign]
+    clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT)
+
+    with pytest.raises(RuntimeError, match="clip tile not found") as exc_info:
+        b.prepare_editor(clip, inp_dir)
+    assert "real_part2.mp4" in str(exc_info.value)
+    assert "other_1.mp4" in str(exc_info.value)
+    assert pg.uploads == []
+    assert pg.search_value == ""
+    assert pg.mouse_clicks == []
+
 
 
 
