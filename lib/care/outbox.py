@@ -9,14 +9,280 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+
+_LOG = logging.getLogger(__name__)
 
 STATES = ("queued", "sending", "sent", "deferred", "dropped", "failed", "fallback")
 KINDS = ("care_reply", "important_announcement")
 VIAS = ("api_reply", "oa_browser", "api_push")
 DEFAULT_BASIC_ID = "@587kfqpt"
+FOREIGN_ACCOUNT_REASON = "blocked_foreign_account_number"
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_ACCOUNT_NUMBER_RE = re.compile(r"(?<!\d)\d{6,}(?!\d)")
+
+
+def published_partner_numbers() -> frozenset[str]:
+    """Our own published partner IDs and official campaign numbers (always allowed in replies)."""
+    nums: set[str] = {"1371559", "1371560", "111153708", "111155019"}
+    try:
+        from lib.care.channels import CARE_CHANNELS
+
+        for prof in CARE_CHANNELS.values():
+            for val in (prof.partner_config or {}).values():
+                s = str(val or "")
+                if s.lower().startswith("http"):
+                    continue
+                nums.update(_ACCOUNT_NUMBER_RE.findall(s))
+    except Exception:  # noqa: BLE001
+        pass
+    return frozenset(nums)
+
+
+def extract_account_numbers(text: str) -> set[str]:
+    """Extract standalone 6+-digit numbers after stripping URLs (never flags link/video IDs)."""
+    return set(_ACCOUNT_NUMBER_RE.findall(_URL_RE.sub(" ", str(text or ""))))
+
+
+def _payload_texts(payload_json: str) -> list[str]:
+    try:
+        items = json.loads(payload_json or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    return [str(it.get("text") or "") for it in items if isinstance(it, dict) and it.get("type") == "text"]
+
+
+_TS_EARLIEST = "0000-00-00T00:00:00+00:00"
+_TS_LATEST = "9999-99-99T99:99:99+00:00"
+
+
+def _ts_key(raw: str | None, *, default: str = _TS_LATEST) -> str:
+    """Normalise an ISO timestamp for earliest-sighting comparisons; unparseable uses `default`."""
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except ValueError:
+        return default
+
+
+def _record_first(store: dict[str, str], nums: set[str], ts: str | None, *, default: str = _TS_LATEST) -> None:
+    key = _ts_key(ts, default=default)
+    for n in nums:
+        prev = store.get(n)
+        if prev is None or key < prev:
+            store[n] = key
+
+
+def _conn_db_path(conn: Any) -> Path | None:
+    try:
+        for _seq, name, fname in conn.execute("PRAGMA database_list").fetchall():
+            if name == "main" and fname:
+                return Path(str(fname)).resolve()
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _default_sibling_dbs(conn: Any) -> list[Path]:
+    """Other LINE care databases on this host (excludes `conn`'s own file)."""
+    cur = _conn_db_path(conn)
+    if cur is None:
+        return []
+    out: list[Path] = []
+    try:
+        from lib.care.channels import CARE_CHANNELS
+
+        for prof in CARE_CHANNELS.values():
+            p = Path(prof.default_db_path)
+            if p.resolve() != cur and p not in out:
+                out.append(p)
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def _scan_other_db(
+    path: Path,
+    cid: str,
+    wanted: set[str],
+    other_first: dict[str, str],
+) -> None:
+    try:
+        sconn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("account guard could not open sibling db %s: %s", path.name, type(exc).__name__)
+        return
+    try:
+        _scan_other_conn(sconn, cid, wanted, other_first, is_sibling=True)
+    except Exception as exc:  # noqa: BLE001
+        _LOG.warning("account guard failed scanning sibling db %s: %s", path.name, type(exc).__name__)
+    finally:
+        sconn.close()
+
+
+def _is_missing_table(exc: Exception) -> bool:
+    return "no such table" in str(exc).lower()
+
+
+def _scan_other_conn(
+    conn: Any,
+    cid: str,
+    wanted: set[str],
+    other_first: dict[str, str],
+    *,
+    is_sibling: bool = False,
+) -> None:
+    """Record earliest timestamp where any OTHER customer mentions a number in `wanted`.
+
+    On the customer's OWN database (`is_sibling=False`), any query error raises so the caller
+    fails closed and blocks the send (routed to human). On a sibling database, a missing table
+    only logs a warning.
+    """
+    try:
+        for o_cid, txt, ts in conn.execute(
+            "SELECT customer_id, text, received_at FROM care_queue WHERE customer_id != ?",
+            (cid,),
+        ).fetchall():
+            if str(o_cid or "") == cid:
+                continue
+            hit = extract_account_numbers(str(txt or "")) & wanted
+            if hit:
+                _record_first(other_first, hit, str(ts or ""), default=_TS_EARLIEST)
+    except Exception as exc:  # noqa: BLE001
+        if is_sibling and _is_missing_table(exc):
+            _LOG.warning("account guard sibling db missing care_queue")
+        else:
+            raise
+    try:
+        for o_cid, reason, rid in conn.execute(
+            "SELECT customer_id, reason, round_id FROM care_escalations WHERE customer_id != ?",
+            (cid,),
+        ).fetchall():
+            if str(o_cid or "") == cid:
+                continue
+            hit = extract_account_numbers(str(reason or "")) & wanted
+            if hit:
+                # Escalations use round_id (ISO time); unparseable OTHER escalation sorts earliest.
+                _record_first(other_first, hit, str(rid or ""), default=_TS_EARLIEST)
+    except Exception as exc:  # noqa: BLE001
+        if is_sibling and _is_missing_table(exc):
+            _LOG.warning("account guard sibling db missing care_escalations")
+        else:
+            raise
+    try:
+        for o_cid, payload_json, ts in conn.execute(
+            "SELECT recipient_id, payload_json, created_at FROM care_outbox WHERE recipient_id != ?",
+            (cid,),
+        ).fetchall():
+            if str(o_cid or "") == cid:
+                continue
+            nums: set[str] = set()
+            for t in _payload_texts(str(payload_json or "")):
+                nums.update(extract_account_numbers(t))
+            hit = nums & wanted
+            if hit:
+                _record_first(other_first, hit, str(ts or ""), default=_TS_EARLIEST)
+    except Exception as exc:  # noqa: BLE001
+        if is_sibling and _is_missing_table(exc):
+            _LOG.warning("account guard sibling db missing care_outbox")
+        else:
+            raise
+
+
+def _is_picture_row(media: str | None, text: str | None) -> bool:
+    m = str(media or "").strip()
+    if m and m not in ("[]", "{}", "null", "None"):
+        return True
+    t = str(text or "").lower()
+    return "[image" in t or "[photo" in t
+
+
+def find_foreign_account_numbers(
+    row: dict[str, Any],
+    conn: Any,
+    *,
+    extra_allowed: set[str] | None = None,
+    other_db_paths: list[Path] | None = None,
+) -> list[str]:
+    """Return sorted 6+-digit numbers in `row`'s reply blocked by the 4-branch privacy rule.
+
+    For each 6+-digit number N in the reply (outside URLs) that is not one of our published
+    partner numbers (or `extra_allowed`):
+      a) N appears at ANOTHER customer (care_queue.text, care_escalations.reason, or
+         care_outbox payload in either LINE DB) earlier than at this customer, OR this
+         customer never wrote N -> BLOCK.
+      b) else N is in this customer's own care_queue.text or earlier care_escalations -> ALLOW.
+      c) else this customer sent a picture before the reply -> ALLOW (read from picture).
+      d) else -> BLOCK.
+    If the sibling LINE DB cannot be read, logs a warning and still enforces the rule on `conn`.
+    """
+    reply_nums: set[str] = set()
+    for t in _payload_texts(str(row.get("payload_json") or "")):
+        reply_nums.update(extract_account_numbers(t))
+    skip = set(published_partner_numbers())
+    if extra_allowed:
+        skip.update(extra_allowed)
+    candidates = reply_nums - skip
+    if not candidates:
+        return []
+
+    cid = str(row.get("recipient_id") or "").strip()
+    reply_ts = _ts_key(str(row.get("created_at") or "")) if row.get("created_at") else "9999-99-99T99:99:99+00:00"
+    own_first: dict[str, str] = {}
+    own_has_picture = False
+    other_first: dict[str, str] = {}
+
+    if cid and conn is not None:
+        try:
+            for txt, media, ts in conn.execute(
+                "SELECT text, media, received_at FROM care_queue WHERE customer_id=?",
+                (cid,),
+            ).fetchall():
+                hit = extract_account_numbers(str(txt or "")) & candidates
+                if hit:
+                    _record_first(own_first, hit, str(ts or ""), default=_TS_LATEST)
+                if _is_picture_row(media, txt) and _ts_key(str(ts or "")) <= reply_ts:
+                    own_has_picture = True
+            for reason, rid in conn.execute(
+                "SELECT reason, round_id FROM care_escalations WHERE customer_id=?",
+                (cid,),
+            ).fetchall():
+                hit = extract_account_numbers(str(reason or "")) & candidates
+                if hit:
+                    # Escalations use round_id (ISO time); unparseable OWN escalation sorts latest.
+                    _record_first(own_first, hit, str(rid or ""), default=_TS_LATEST)
+            _scan_other_conn(conn, cid, candidates, other_first, is_sibling=False)
+        except Exception as exc:  # noqa: BLE001 -- fail closed on own DB error
+            _LOG.warning("account guard failed scanning own db: %s", type(exc).__name__)
+            return sorted(candidates)
+
+    siblings = other_db_paths if other_db_paths is not None else _default_sibling_dbs(conn)
+    for sp in siblings:
+        _scan_other_db(sp, cid, candidates, other_first)
+
+    blocked: list[str] = []
+    for n in sorted(candidates):
+        if n in other_first and (n not in own_first or other_first[n] < own_first[n]):
+            blocked.append(n)  # (a) known from another customer first, or never written here
+        elif n in own_first:
+            continue  # (b) in this customer's own text or earlier care_escalations
+        elif own_has_picture:
+            continue  # (c) customer sent a picture before the reply
+        else:
+            blocked.append(n)  # (d) unknown origin, no picture
+    return blocked
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS care_outbox (
@@ -109,6 +375,10 @@ class Outbox:
         if r is None:
             raise KeyError(row_id)
         return dict(zip(cols, r))
+
+    def foreign_account_numbers(self, row_or_id: int | dict[str, Any]) -> list[str]:
+        row = self.get(row_or_id) if isinstance(row_or_id, int) else row_or_id
+        return find_foreign_account_numbers(row, self.conn)
 
     def claim_sending(self, row_id: int, via: str) -> bool:
         """Atomic queued/deferred/fallback -> sending. MUST run before any send."""
