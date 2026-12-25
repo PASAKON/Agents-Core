@@ -129,10 +129,16 @@ slip and taps; fetch it with `ask_run.py slip <Q-id> --out <path>`, hide his own
 the private chat only. The email appears on the card and nowhere else (no repo, no group, no public log).
 
 **A rebate asked for on an OLD account, opened before the customer moved under us (CEO 2026-12-25).** Check first that the
-number is not under us (`partner_client` or the verify tool returns nothing); never send this on a guess. Then send his text:
-`"ถ้าเป็นบัญชีเก่าก่อนย้าย partner มา แอดมินไม่สามารถตรวจสอบย้อนหลังได้เลยครับ เพราะแอดมินจะมีเฉพาะข้อมูลตั้งแต่เริ่มสมัครหรือย้าย partner มาเท่านั้น ถ้าอยากได้ rebate ย้อนหลังอาจจะต้องติดต่อ partner ท่านเก่าที่ดูแลบัญชีของคุณอยู่ครับ หากต้องการรับรีเบตต่อจากนี้ สามารถโอนเงินภายในมาเทรดในพอร์ตใหม่ที่ผูกกับเราแล้วได้เลยครับ ไม่ต้องสมัครใหม่"`
-The last sentence ("หากต้องการรับรีเบตต่อจากนี้ …") goes out only when the customer already has a port bound to us. With none,
-stop before it and give the partner-change steps. In a group, leave out every account number.
+number is not under us (`partner_client` or the verify tool returns nothing); never send this on a guess. Then send his text
+as **two short phone-readable bubbles**:
+- Bubble 1: `"บัญชีเก่าก่อนย้าย partner เช็กย้อนหลังไม่ได้ครับ ต้องติดต่อ partner เดิม"`
+- Bubble 2: `"หากอยากรับรีเบตต่อ โอนมาเทรดพอร์ตใหม่ที่ผูกแล้วได้เลยครับ"`
+Bubble 2 goes out only when the customer already has a port bound to us. With none, stop after Bubble 1 and give the
+partner-change steps. In a group, leave out every account number.
+
+**Phone-readable short bubbles (CEO 2026-12-25, via COO).** Keep every outbound reply readable on a phone: **1-2 short
+lines per bubble, about 55-65 Thai characters at most (excluding links)**, full meaning kept, no filler. If a draft
+bubble exceeds 65 characters without links, shorten it once (or split into 2 short bubbles); never drop the reply.
 
 **Step 4 · Stop it happening again.** Move the account into its channel's group (a CEO card, because it changes customer
 money). Fix the cause in the code. Look for other accounts with the same fault. Write the lesson here.

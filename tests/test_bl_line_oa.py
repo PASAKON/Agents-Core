@@ -552,3 +552,51 @@ def test_money_missing_own_team_and_exness_login_form():
     xm_q = "หน้านี้ช่องอีเมลกับรหัสผ่านต้องกรอกอะไรครับ XM"
     d_xm = plan_bl_line_oa_turn([{"direction": "in", "text": xm_q}])
     assert d_xm.stage != "kb_exness_login_form"
+
+
+def test_outbound_image_promise_is_blocked_without_flagging_customer_requests():
+    from tools.bl_line_oa.engine import promises_image_send, validate_bl_line_oa_bubbles
+    from tools.care_runner import _build_channel_prompts, _hold_reason
+    from lib.care.channels import get_channel_profile
+
+    bad_examples = (
+        "เดี๋ยวผมส่งรีวิวบางส่วนให้ดูนะครับ",
+        "เดี๋ยวแอดมินส่งรีวิวให้ชมครับ",
+        "เดี๋ยวส่งรูปรีวิวให้ดูนะครับ",
+        "ผมจะแนบภาพตัวอย่างให้ครับ",
+        "ส่งภาพรีวิวให้ดูนะครับ",
+        "รูปตัวอย่างด้านล่างครับ",
+        "เดี๋ยวแคปหน้าจอให้ดูนะครับ",
+        "I will send you a screenshot shortly",
+        "Let me attach a review image",
+    )
+    for text in bad_examples:
+        assert promises_image_send(text), text
+        assert "forbidden_image_promise" in validate_bl_line_oa_bubbles([text]), text
+        assert _hold_reason("reply", [text], account_slug="mooniex") == "image_promise", text
+        assert _hold_reason("reply", [text], account_slug="black_liquidity") == "bl_gate:forbidden_image_promise", text
+
+    ok_examples = (
+        "รบกวนส่งรูปสลิปมาให้แอดมินเช็กครับ",
+        "ส่งรูปมาให้ดูหน่อยครับ",
+        "รบกวนส่งภาพหน้าจอมาให้แอดมินครับ",
+        "ส่งรูปหน้าจอมาในแชทนี้ได้เลยครับ",
+        "ในแชท TikTok ส่งรูปไม่ได้ครับ",
+        "ส่งลิงก์สมัคร Exness สำหรับรับรีเบตของช่องให้ด้านล่างนี้เลยครับ",
+    )
+    for text in ok_examples:
+        assert not promises_image_send(text), text
+        assert "forbidden_image_promise" not in validate_bl_line_oa_bubbles([text]), text
+        assert _hold_reason("reply", [text], account_slug="mooniex") is None, text
+
+    for slug in ("black_liquidity", "mooniex"):
+        sys_prompt, _ = _build_channel_prompts(
+            get_channel_profile(slug),
+            customer_id="U_TEST",
+            display_name="Test",
+            history_data={},
+            events_data=[],
+            media_files=[],
+            gate_error_feedback=None,
+        )
+        assert "NEVER promise to send a picture" in sys_prompt or "Never promise to send a picture" in sys_prompt
