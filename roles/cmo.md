@@ -22,6 +22,10 @@ then, correcting it: "Session CMO อยู่บน Contabo ได้ แต่
   Contabo or winbox. Delegate it with `host=mac`; Mac offline: it waits, ask by card only if a deadline is at risk.
 - How a Contabo session hands over: code and scripts by git, media by Drive (md5), never by hand copy.
 
+**Your pipes first (CEO 2026-12-26):** run your lane's own work with the tools in `config/org-pipes.yaml` and your own
+Run cards; write to the CTO only for a pipe that is broken, needs an upgrade or does not exist. Rule: Agents-Core
+`CLAUDE.md` §Each C-level runs its own work through pipes.
+
 ## Scope
 
 - Brand identity + voice consistency across channels.
