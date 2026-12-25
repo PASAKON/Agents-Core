@@ -1,4 +1,4 @@
-"""Offline privacy-guard tests: OA room-only read + foreign account-number send block.
+"""Offline privacy-guard tests: OA room-only read + 4-branch foreign account-number guard.
 
 Fake data only. Zero network calls, zero live browser connections.
 """
@@ -8,6 +8,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -19,15 +20,24 @@ from lib.care.sender import CareSender
 from tools import care_inbox
 
 
-def _make_outbox_with_queue(tmp_path) -> tuple[sqlite3.Connection, Outbox]:
-    conn = sqlite3.connect(":memory:")
+def _init_care_db(conn: sqlite3.Connection) -> Outbox:
     outbox = Outbox(conn)
     outbox.init_schema()
     conn.execute(
-        "CREATE TABLE care_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id TEXT, text TEXT)"
+        "CREATE TABLE care_queue ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id TEXT, text TEXT, media TEXT DEFAULT '[]', received_at TEXT DEFAULT '')"
+    )
+    conn.execute(
+        "CREATE TABLE care_escalations ("
+        "round_id TEXT, customer_id TEXT, reason TEXT, state TEXT DEFAULT 'pending')"
     )
     conn.commit()
-    return conn, outbox
+    return outbox
+
+
+def _make_outbox_with_queue() -> tuple[sqlite3.Connection, Outbox]:
+    conn = sqlite3.connect(":memory:")
+    return conn, _init_care_db(conn)
 
 
 class _FakePage:
@@ -97,36 +107,110 @@ def test_read_oa_chat_uses_only_room_bubbles(monkeypatch: pytest.MonkeyPatch) ->
     assert not any("document.body" in s or "main.innerText" in s for s in page.eval_calls)
 
 
-def test_extract_and_find_foreign_account_numbers(tmp_path) -> None:
-    conn, outbox = _make_outbox_with_queue(tmp_path)
-    conn.execute("INSERT INTO care_queue(customer_id, text) VALUES (?, ?)", ("U_CUST_A", "my mt5 11112222"))
-    conn.execute("INSERT INTO care_queue(customer_id, text) VALUES (?, ?)", ("U_CUST_B", "my mt5 99998888"))
+def test_account_guard_rules_a_b_c_d_and_row64_shape(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    conn, _outbox = _make_outbox_with_queue()
+    # Rule (a) + row 64 shape: Customer B's polluted queue text contains 99998888,
+    # but Customer A sent 99998888 FIRST at 10:00Z (before B's 12:00Z scrape).
+    conn.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, '[]', ?)",
+        ("U_CUST_A", "my mt5 99998888", "2026-12-19T10:00:00+00:00"),
+    )
+    conn.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, '[]', ?)",
+        ("U_CUST_B", "sidebar leak 99998888", "2026-12-19T12:00:00+00:00"),
+    )
+    # Rule (b): Customer C sent their own number 11112222 in text.
+    conn.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, '[]', ?)",
+        ("U_CUST_C", "mt5 11112222", "2026-12-19T11:00:00+00:00"),
+    )
+    # Rule (c): Customer D sent a picture before the reply (number only in picture, not text).
+    conn.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, ?, ?)",
+        ("U_CUST_D", "", '["/tmp/fake.png"]', "2026-12-19T11:30:00+00:00"),
+    )
+    # Rule (b) escalation fallback: Customer E has 33334444 in earlier care_escalations.
+    conn.execute(
+        "INSERT INTO care_escalations(round_id, customer_id, reason) VALUES (?, ?, ?)",
+        ("r1", "U_CUST_E", "account_check:exness:33334444"),
+    )
     conn.commit()
 
     # URLs with digits are ignored.
     assert extract_account_numbers("https://clicks.pipaffiliates.com/c?c=1371560&l=th&p=1") == set()
 
-    # Own number + published partner number are allowed.
-    row_ok = {
-        "recipient_id": "U_CUST_A",
-        "payload_json": json.dumps([
-            {"type": "text", "text": "checked 11112222, partner 1076642734510546315"}
-        ]),
+    # (a) row 64 shape: BLOCKED even though 99998888 appears in U_CUST_B's care_queue.text
+    row_64 = {
+        "recipient_id": "U_CUST_B",
+        "created_at": "2026-12-19T12:05:00+00:00",
+        "payload_json": json.dumps([{"type": "text", "text": "checking 99998888"}]),
     }
-    assert find_foreign_account_numbers(row_ok, conn) == []
+    assert find_foreign_account_numbers(row_64, conn, other_db_paths=[]) == ["99998888"]
 
-    # Another customer's number is blocked.
-    row_bad = {
-        "recipient_id": "U_CUST_A",
-        "payload_json": json.dumps([{"type": "text", "text": "account 99998888"}]),
+    # (a) cross-DB: number first seen in sibling LINE DB is also BLOCKED
+    sib_db = tmp_path / "sibling.db"
+    sconn = sqlite3.connect(sib_db)
+    _init_care_db(sconn)
+    sconn.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, '[]', ?)",
+        ("U_OTHER_DB", "my acct 66667777", "2026-12-18T09:00:00+00:00"),
+    )
+    sconn.commit()
+    sconn.close()
+    row_cross = {
+        "recipient_id": "U_CUST_D",
+        "created_at": "2026-12-19T12:00:00+00:00",
+        "payload_json": json.dumps([{"type": "text", "text": "acct 66667777"}]),
     }
-    assert find_foreign_account_numbers(row_bad, conn) == ["99998888"]
+    assert find_foreign_account_numbers(row_cross, conn, other_db_paths=[sib_db]) == ["66667777"]
+
+    # (b) own text + published partner number: ALLOWED
+    row_own_txt = {
+        "recipient_id": "U_CUST_C",
+        "created_at": "2026-12-19T12:00:00+00:00",
+        "payload_json": json.dumps([{"type": "text", "text": "checked 11112222, partner 1076642734510546315"}]),
+    }
+    assert find_foreign_account_numbers(row_own_txt, conn, other_db_paths=[sib_db]) == []
+
+    # (b) own earlier care_escalations: ALLOWED
+    row_own_esc = {
+        "recipient_id": "U_CUST_E",
+        "created_at": "2026-12-19T12:00:00+00:00",
+        "payload_json": json.dumps([{"type": "text", "text": "checked 33334444"}]),
+    }
+    assert find_foreign_account_numbers(row_own_esc, conn, other_db_paths=[sib_db]) == []
+
+    # (c) picture sent before reply, number not seen elsewhere: ALLOWED
+    row_pic = {
+        "recipient_id": "U_CUST_D",
+        "created_at": "2026-12-19T12:00:00+00:00",
+        "payload_json": json.dumps([{"type": "text", "text": "from your image 55556666"}]),
+    }
+    assert find_foreign_account_numbers(row_pic, conn, other_db_paths=[sib_db]) == []
+
+    # (d) unknown number, no picture: BLOCKED
+    row_unknown = {
+        "recipient_id": "U_CUST_C",
+        "created_at": "2026-12-19T12:00:00+00:00",
+        "payload_json": json.dumps([{"type": "text", "text": "acct 77778888"}]),
+    }
+    assert find_foreign_account_numbers(row_unknown, conn, other_db_paths=[sib_db]) == ["77778888"]
+
+    # Unreadable sibling DB: logs a warning and STILL enforces rule on conn
+    missing = tmp_path / "does-not-exist.db"
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert find_foreign_account_numbers(row_64, conn, other_db_paths=[missing]) == ["99998888"]
+    assert any("could not open sibling db" in rec.message for rec in caplog.records)
     conn.close()
 
 
-def test_browser_sender_blocks_foreign_account_number(tmp_path) -> None:
-    conn, outbox = _make_outbox_with_queue(tmp_path)
-    conn.execute("INSERT INTO care_queue(customer_id, text) VALUES (?, ?)", ("U_CUST_A", "mt5 11112222"))
+def test_browser_sender_blocks_foreign_account_number() -> None:
+    conn, outbox = _make_outbox_with_queue()
+    conn.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, '[]', ?)",
+        ("U_CUST_A", "mt5 11112222", "2026-12-19T10:00:00+00:00"),
+    )
     conn.commit()
     rid, _ = outbox.enqueue(
         idempotency_key="k-foreign-bs",
@@ -158,9 +242,12 @@ def test_browser_sender_blocks_foreign_account_number(tmp_path) -> None:
     conn.close()
 
 
-def test_care_sender_blocks_foreign_account_on_reply_and_push(tmp_path) -> None:
-    conn, outbox = _make_outbox_with_queue(tmp_path)
-    conn.execute("INSERT INTO care_queue(customer_id, text) VALUES (?, ?)", ("U_CUST_A", "mt5 11112222"))
+def test_care_sender_blocks_foreign_account_on_reply_and_push() -> None:
+    conn, outbox = _make_outbox_with_queue()
+    conn.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, '[]', ?)",
+        ("U_CUST_A", "mt5 11112222", "2026-12-19T10:00:00+00:00"),
+    )
     conn.commit()
     now = datetime(2026, 12, 25, 0, 0, tzinfo=timezone.utc)
     rid_reply, _ = outbox.enqueue(
