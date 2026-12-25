@@ -81,7 +81,13 @@
   "global_banned_patterns": [
     "https?://",
     "bit\\.ly",
-    "clicks\\.pipaffiliates"
+    "clicks\\.pipaffiliates",
+    "exnessaffiliates",
+    "exnessonelink",
+    "mooniex\\.com",
+    "linktr\\.ee",
+    "\\b898DY\\b",
+    "\\bQPHQ7\\b"
   ],
   "golden_ref": {
     "drive_id": "1Rzd_cn6PQKEJ-SFty6629smZnVwMjwX9",

@@ -28,6 +28,28 @@ from tools.video_check_common import ffprobe_media, sha256_file
 ROOT = Path(__file__).resolve().parents[1]
 ABS_OS_RE = re.compile(r"(^/Users/|^/root/|^[A-Za-z]:\\|^[A-Za-z]:/)")
 PATH_FIELDS = ("master_audio", "bgm_audio", "cues_file", "description_file", "partner_logo")
+BANNED_SOCIAL_GLYPHS = (
+    "\u2014", "\u2013", "\u2026", "\u2192", "\u2190",
+    "\u00b7", "\u00ab", "\u00bb", "\u201c", "\u201d",
+    "\u2018", "\u2019", "\u00d7",
+)
+BANNED_GLYPH_RE = re.compile("[" + "".join(re.escape(g) for g in BANNED_SOCIAL_GLYPHS) + "]")
+DRAFT_SUFFIX_RE = re.compile(
+    r"(?:\(\s*V\d+|\[\s*V\d+|(?:^|[\s\-_])(?:V\d+|DRAFT|WIP)\s*$)",
+    re.IGNORECASE,
+)
+DEFAULT_BANNED_PATTERNS = (
+    "https?://",
+    r"bit\.ly",
+    r"clicks\.pipaffiliates",
+    "exnessaffiliates",
+    "exnessonelink",
+    r"mooniex\.com",
+    r"linktr\.ee",
+    r"\b898DY\b",
+    r"\bQPHQ7\b",
+)
+SLOW_OPENING_LIMIT_S = 10.0
 
 
 def _load_json(path: Path) -> Any:
@@ -38,8 +60,42 @@ def _ranges_overlap(a: list[float], b: list[float]) -> bool:
     return max(float(a[0]), float(b[0])) < min(float(a[1]), float(b[1])) - 0.01
 
 
+def _preamble_duration_s(beats: list[dict[str, Any]]) -> float:
+    """Duration of leading Hook+Pattern preamble beats."""
+    ordered = sorted(
+        (b for b in beats if isinstance(b, dict)),
+        key=lambda b: float(b.get("start_s", 0.0)),
+    )
+    if not ordered:
+        return 0.0
+    end_s: float | None = None
+    start_s: float | None = None
+    for idx, b in enumerate(ordered):
+        ident = f"{b.get('id', '')} {b.get('archetype', '')}".lower()
+        is_preamble = (
+            b.get("archetype") == "torn_paper_hook"
+            or "hook" in ident
+            or "pattern" in ident
+            or "preamble" in ident
+        )
+        if not is_preamble:
+            break
+        b_start = float(b.get("start_s", 0.0))
+        b_end = float(b.get("end_s", b_start))
+        if start_s is None:
+            start_s = b_start
+        end_s = max(end_s or b_end, b_end)
+        if idx == 0 and b_end <= b_start:
+            break
+    if start_s is None or end_s is None:
+        return 0.0
+    return max(0.0, end_s - start_s)
+
+
 def _collect_text_fields(spec: dict[str, Any], base_dir: Path) -> list[tuple[str, str]]:
     texts: list[tuple[str, str]] = []
+    if isinstance(spec.get("title"), str) and spec["title"].strip():
+        texts.append(("title", spec["title"]))
     for beat in spec.get("beats") or []:
         bid = beat.get("id", "?")
         for k in ("headline", "caption_emphasis"):
@@ -191,8 +247,8 @@ def validate_spec(
             except ValueError as exc:
                 err("media_probe_ok", f"master_audio: {exc}")
 
-    # 9. Banned words, partner links, and TikTok hashtag rule
-    banned_patterns = list(brand.get("global_banned_patterns") or ["https?://", r"bit\.ly"])
+    # 9. Banned words, partner links, social glyphs, draft suffixes, and TikTok hashtag rule
+    banned_patterns = list(brand.get("global_banned_patterns") or DEFAULT_BANNED_PATTERNS)
     client_bans = [w for w in (spec.get("client_banned_words") or []) if w.strip()]
     texts = _collect_text_fields(spec, base_dir)
     for loc, txt in texts:
@@ -202,6 +258,20 @@ def validate_spec(
         for word in client_bans:
             if word.lower() in txt.lower():
                 err("client_banned_word", f"{loc} contains banned client word {word!r}")
+        is_caption_or_title = (
+            loc == "description"
+            or loc == "title"
+            or loc.endswith(".headline")
+            or loc.endswith(".caption_emphasis")
+        )
+        if is_caption_or_title:
+            gm = BANNED_GLYPH_RE.search(txt)
+            if gm:
+                ch = gm.group(0)
+                err("banned_social_glyph", f"{loc} contains banned glyph U+{ord(ch):04X} ({ch!r})")
+        if loc == "title" or loc.endswith(".headline"):
+            if DRAFT_SUFFIX_RE.search(txt.strip()):
+                err("draft_title_suffix", f"{loc} contains internal draft/version suffix: {txt!r}")
         if loc == "description":
             tags = re.findall(r"#[^\s#]+", txt)
             cap = int((brand.get("hashtags") or {}).get("ai_cap", 4))
@@ -212,6 +282,14 @@ def validate_spec(
                 err("hashtag_cap", f"description has {len(tags)} #tags > AI cap {cap}")
             if slot1 and tags and tags[0].lower() != slot1.lower():
                 err("hashtag_slot1", f"description tag #1 is {tags[0]!r}, expected {slot1!r}")
+
+    # 11. Slow-opening warning (non-blocking) when Hook+Pattern preamble exceeds 10.0s
+    preamble_s = _preamble_duration_s(spec.get("beats") or [])
+    if preamble_s > SLOW_OPENING_LIMIT_S:
+        warn(
+            "slow_opening",
+            f"Hook+Pattern preamble is {preamble_s:.1f}s > {SLOW_OPENING_LIMIT_S:.1f}s (risk of 3s->5s drop)",
+        )
 
     return {
         "ok": not errors,

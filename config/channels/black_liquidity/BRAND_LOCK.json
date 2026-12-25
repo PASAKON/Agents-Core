@@ -65,7 +65,13 @@
   "global_banned_patterns": [
     "https?://",
     "bit\\.ly",
-    "clicks\\.pipaffiliates"
+    "clicks\\.pipaffiliates",
+    "exnessaffiliates",
+    "exnessonelink",
+    "mooniex\\.com",
+    "linktr\\.ee",
+    "\\b898DY\\b",
+    "\\bQPHQ7\\b"
   ],
   "notes": "Pending appendix feedback from BL Mac room 1ec08f78 (woken 2026-12-25T20:23Z)."
 }

@@ -127,3 +127,57 @@ def test_rejects_empty_sfx_events(tmp_path: Path):
     spec = _base_spec(tmp_path, sfx_events=[])
     res = validate_spec(_write(tmp_path, spec), root=ROOT, probe_media=False)
     assert "sfx_non_empty" in _codes(res)
+
+
+def test_rejects_banned_social_glyphs_in_captions_and_titles(tmp_path: Path):
+    glyphs = [
+        "\u2014", "\u2013", "\u2026", "\u2192", "\u2190",
+        "\u00b7", "\u00ab", "\u00bb", "\u201c", "\u201d",
+        "\u2018", "\u2019", "\u00d7",
+    ]
+    for i, g in enumerate(glyphs):
+        d = tmp_path / f"g{i}"
+        spec = _base_spec(d)
+        spec["beats"][0]["headline"] = f"หัวข้อ{g}ทดสอบ"
+        res = validate_spec(_write(d, spec), root=ROOT, probe_media=False)
+        assert "banned_social_glyph" in _codes(res), f"missed glyph U+{ord(g):04X}"
+
+    d2 = tmp_path / "desc_glyph"
+    spec2 = _base_spec(d2)
+    desc = d2 / "desc.txt"
+    desc.write_text("เนื้อหา — ทดสอบ #MYPASAKON", encoding="utf-8")
+    spec2["description_file"] = "desc.txt"
+    res2 = validate_spec(_write(d2, spec2), root=ROOT, probe_media=False)
+    assert "banned_social_glyph" in _codes(res2)
+
+
+def test_rejects_yt_draft_suffix_in_titles(tmp_path: Path):
+    bad_titles = ["หัวข้อ (V2)", "หัวข้อ [V3]", "หัวข้อ (V4", "หัวข้อ V5", "หัวข้อ DRAFT", "หัวข้อ WIP"]
+    for i, title in enumerate(bad_titles):
+        d = tmp_path / f"t{i}"
+        spec = _base_spec(d)
+        spec["beats"][0]["headline"] = title
+        res = validate_spec(_write(d, spec), root=ROOT, probe_media=False)
+        assert "draft_title_suffix" in _codes(res), f"missed draft suffix in {title!r}"
+
+
+def test_rejects_expanded_global_banned_patterns(tmp_path: Path):
+    bad_tokens = ["exnessaffiliates", "exnessonelink", "mooniex.com", "linktr.ee", "898DY", "QPHQ7"]
+    for ch in ("mypasakon", "black_liquidity"):
+        for i, tok in enumerate(bad_tokens):
+            d = tmp_path / f"{ch}_{i}"
+            spec = _base_spec(d, channel=ch)
+            cues = d / "audio" / "cues.json"
+            cues.write_text(json.dumps([{"start": 0.0, "end": 5.0, "text": f"สมัครที่ {tok}"}]), encoding="utf-8")
+            res = validate_spec(_write(d, spec), root=ROOT, probe_media=False)
+            assert "banned_link_pattern" in _codes(res), f"{ch} missed banned token {tok!r}"
+
+
+def test_warns_slow_opening_over_10s_non_blocking(tmp_path: Path):
+    spec = _base_spec(tmp_path)
+    spec["beats"][0]["start_s"] = 0.0
+    spec["beats"][0]["end_s"] = 10.5
+    spec["beats"][0]["source_range_s"] = [0.0, 10.5]
+    res = validate_spec(_write(tmp_path, spec), root=ROOT, probe_media=False)
+    assert res["ok"] is True, res["errors"]
+    assert any(w["code"] == "slow_opening" for w in res["warnings"])
