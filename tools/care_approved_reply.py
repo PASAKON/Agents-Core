@@ -32,6 +32,7 @@ MAX_BUBBLES = 6
 MAX_CHARS = 1000
 OPENCHATS = ("BLACK LIQUIDITY",)
 WIN_REPO = r"C:\Users\passg\MoonieXHQ\Projects\MoonieX\LineAutomation"
+CARD_TIMEOUTS = {"oa": 300, "openchat": 2700, "openchat-replace": 5400, "posts": 300}
 
 ROWS = """(a)=>[...document.querySelectorAll('.list-group-item-chat')].map((e,i)=>[i,(e.innerText||'').split('\\n').map(s=>s.trim()).filter(Boolean)]).filter(x=>x[1][0]===a).map(x=>x[0])"""
 HEAD = "()=>document.querySelector('#content-secondary h4')?.innerText?.trim()||''"
@@ -233,7 +234,11 @@ Start-ScheduledTask {task}
 def run_openchat(a: argparse.Namespace, state: Path) -> str:
     key = key_of(a)
     if a.check:
-        if (state / key).exists():
+        try:
+            exists = (state / key).exists()
+        except PermissionError:
+            return "READY (note: state folder is unreadable by this user; attempt record checked only on card)"
+        if exists:
             claim(key, state)
         return "READY as far as Contabo can see; the mention is checked in LINE before anything is posted"
     d = claim(key, state)
@@ -295,7 +300,61 @@ def run_openchat_replace(a: argparse.Namespace, state: Path) -> str:
     return f"REPLACED: unsent {u_res.get('removed')} and posted {len(a.text)} with the mention"
 
 
+def list_posts(state: Path) -> list[dict[str, Any]]:
+    """List earlier OpenChat posts recorded in `state` (key, time, group, bubbles)."""
+    try:
+        entries = sorted(state.iterdir())
+    except PermissionError:
+        raise Stop(f"state folder {state} is unreadable by this user; run `posts` on a card") from None
+    except FileNotFoundError:
+        return []
+    rows: list[dict[str, Any]] = []
+    for d in entries:
+        if not d.is_dir() or not re.fullmatch(r"[0-9a-f]{16}", d.name):
+            continue
+        job_path = d / "job.json"
+        if not job_path.is_file():
+            continue
+        try:
+            job = json.loads(job_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if job.get("mode") != "post":
+            continue
+        msg_path = d / "message.txt"
+        bubbles = 0
+        if msg_path.is_file():
+            try:
+                bubbles = len([ln for ln in msg_path.read_text(encoding="utf-8-sig").splitlines() if ln.strip()])
+            except OSError:
+                bubbles = 0
+        ts = datetime.fromtimestamp(job_path.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
+        rows.append({
+            "key": d.name,
+            "time": ts,
+            "group": str(job.get("group") or ""),
+            "bubbles": bubbles,
+        })
+    rows.sort(key=lambda r: r["time"], reverse=True)
+    return rows
+
+
+def format_posts(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "no earlier OpenChat posts found"
+    return "\n".join(
+        f"{r['key']}  {r['time']}  {r['group']}  bubbles={r['bubbles']}"
+        for r in rows
+    )
+
+
+def posts_card_line() -> str:
+    return f"cd {CORE} && .venv/bin/python tools/care_approved_reply.py posts"
+
+
 def card_line(a: argparse.Namespace) -> str:
+    if a.channel == "posts":
+        return posts_card_line()
     if a.channel == "openchat-replace":
         who = ["--group", a.group, "--unsend-key", a.unsend_key, "--mention", a.mention]
     elif a.channel == "openchat":
@@ -310,13 +369,69 @@ def card_line(a: argparse.Namespace) -> str:
     while i < len(words):
         out.append(f"{words[i]}={words[i + 1]}")
         i += 2
+    if getattr(a, "check", False):
+        out.append("--check")
     return f"cd {CORE} && " + " ".join(shlex.quote(w) for w in out)
+
+
+def build_ask_run_argv(a: argparse.Namespace) -> list[str]:
+    """Build the `tools/ask_run.py create` argv for `raise` without executing anything."""
+    cmd = card_line(a)
+    is_check = bool(getattr(a, "check", False)) or a.channel == "posts"
+    risk = "amber" if is_check else "red"
+    timeout_s = CARD_TIMEOUTS[a.channel]
+    why = (getattr(a, "why", "") or "").strip()
+    if a.channel == "posts":
+        what = "List earlier OpenChat posts (read-only)"
+        does = "Reads the root-only approved state folder and prints key, time, group, and bubble count"
+        impact = "Read-only; sends or changes nothing"
+        expected = "Lists earlier OpenChat posts"
+    else:
+        target = a.group if a.channel in ("openchat", "openchat-replace") else f"{a.account}:{a.name}"
+        numbered = " | ".join(f"{i}. {t}" for i, t in enumerate(a.text, 1))
+        if is_check:
+            what = f"Check approved {a.channel} reply ({target})"
+            does = f"Look-only check (--check); sends nothing. Bubbles: {numbered}"
+            impact = "Read-only check; sends or removes nothing"
+            expected = "Prints READY"
+        else:
+            what = f"Send approved {a.channel} reply ({target})"
+            does = f"Bubbles: {numbered}"
+            impact = "Customers/members see immediately; irreversible once sent"
+            expected = "Prints SENT/POSTED/REPLACED"
+    return [
+        sys.executable,
+        str(CORE / "tools" / "ask_run.py"),
+        "create",
+        "--host", "contabo",
+        "--risk", risk,
+        "--timeout", str(timeout_s),
+        "--no-spend", "approved reply or read-only check; spends nothing",
+        "--what", what,
+        "--does", does,
+        "--impact", impact,
+        "--why", why,
+        "--expected", expected,
+        "--command", cmd,
+    ]
+
+
+def raise_card(a: argparse.Namespace) -> str:
+    """Create one Run Inbox card via tools/ask_run.py and return the card id. Never sends."""
+    argv = build_ask_run_argv(a)
+    cp = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+    if cp.returncode != 0:
+        raise Stop(f"ask_run failed ({cp.returncode}): {(cp.stderr or cp.stdout).strip()}")
+    out = (cp.stdout or "").strip()
+    m = re.search(r"RUN-\d{8}-\d{4}-[0-9a-f]{4}", out)
+    return m.group(0) if m else out
 
 
 def parse(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     verbs = p.add_subparsers(dest="verb", required=True)
-    for verb in ("card", "send"):
+    verbs.add_parser("posts", help="list earlier OpenChat posts (key, time, group, bubbles)")
+    for verb in ("card", "send", "raise"):
         channels = verbs.add_parser(verb).add_subparsers(dest="channel", required=True)
         oa = channels.add_parser("oa")
         oa.add_argument("--account", required=True, choices=("mooniex", "black_liquidity", "mypasakon"))
@@ -332,17 +447,41 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
         for q in (oa, oc, ocr):
             q.add_argument("--text", action="append", required=True, help="one bubble; repeat for more")
             q.add_argument("--check", action="store_true", help="look only, send nothing")
+            if verb == "raise":
+                q.add_argument("--why", required=True, help="one-line reason shown on the card")
+        if verb in ("card", "raise"):
+            ps = channels.add_parser("posts")
+            if verb == "raise":
+                ps.add_argument("--why", required=True, help="one-line reason shown on the card")
     return p.parse_args(argv)
 
 
 def main(argv: list[str] | None = None, *, state: Path = STATE) -> int:
     a = parse(argv)
-    why = problems(a)
-    if why:
-        print(f"REFUSED: {why}")
-        return 2
+    if a.verb == "posts":
+        try:
+            print(format_posts(list_posts(state)))
+        except Stop as e:
+            print(f"STOP: {e}")
+            return 1
+        return 0
+    if a.channel != "posts":
+        why = problems(a)
+        if why:
+            print(f"REFUSED: {why}")
+            return 2
     if a.verb == "card":
         print(card_line(a))
+        return 0
+    if a.verb == "raise":
+        if not (a.why or "").strip():
+            print("REFUSED: --why must be a non-empty one-line reason")
+            return 2
+        try:
+            print(raise_card(a))
+        except Stop as e:
+            print(f"STOP: {e}")
+            return 1
         return 0
     try:
         if a.channel == "openchat-replace":
