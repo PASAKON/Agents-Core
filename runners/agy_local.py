@@ -106,7 +106,7 @@ _LIMIT_PATTERNS = (
     "model capacity exhausted",
 )
 _CONV_ID_RE = re.compile(r'"conversation_id"\s*:\s*"([0-9a-fA-F-]{8,64})"')
-FALLBACK_AGY_MODEL = "gemini-4-argon-high"
+FALLBACK_AGY_MODEL = "gemini-helium-high"  # CEO 2026-12-25 14:57 (gemini-4-argon-high no longer listed)
 
 
 def _is_limit_log(text: str) -> bool:
@@ -125,7 +125,7 @@ def run_agy_subprocess(
 ) -> int:
     """Run agy headless with stdout and stderr appended to log_path.
     If the primary model (e.g. claude-opus-5-5-medium) hits a quota limit,
-    automatically swaps to gemini-4-argon-high in the same run and worktree.
+    automatically swaps to gemini-helium-high in the same run and worktree.
     `worker_env` (WORKER_TASK_ID, WORKER_ROLE) goes into the agent's env only:
     the relay role gate marks a worker by them, and an agy worker leaves
     runners/worker_init.py before the claude env block that sets them."""

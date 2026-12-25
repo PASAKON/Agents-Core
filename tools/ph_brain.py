@@ -53,6 +53,7 @@ FALLBACK_MODEL = "claude-sonnet-5-5-high"
 WORKER_AGY_MODEL = "gemini-4-neon-high"
 
 MODEL_CHAIN: tuple[tuple[str, str], ...] = (
+    ("gemini-helium-medium", "agy-gemini"),  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f)
     ("gemini-4-neon-high", "agy-gemini"),
     ("claude-sonnet-5-5-high", "agy-claude"),
 )
@@ -235,7 +236,7 @@ def select_model_chain(
     chain: list[str] = []
 
     if force_fallback:
-        ordered = [MODEL_CHAIN[1], MODEL_CHAIN[0]]
+        ordered = [*MODEL_CHAIN[1:], MODEL_CHAIN[0]]
     else:
         ordered = list(MODEL_CHAIN)
 

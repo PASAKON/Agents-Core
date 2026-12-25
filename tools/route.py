@@ -457,8 +457,11 @@ def plan(
         # (CEO 15 Oct: Flash 3.8 is the fast, cheap one; Argon, the smart one, leads M and L).
         rank_cfg = cfg
         small = (cfg.get("small_first") or {}).get(role_cls)
+        large = (cfg.get("large_first") or {}).get(role_cls)
         if size == "S" and small in (roles.get(role_cls) or []):
             rank_cfg = {**cfg, "roles": {**roles, role_cls: [small] + [c for c in roles[role_cls] if c != small]}}
+        elif size == "L" and large:
+            rank_cfg = {**cfg, "roles": {**roles, role_cls: [large] + [c for c in (roles.get(role_cls) or []) if c != large]}}
         budget = usage_budget.load_rows(now=now) if cfg.get("router", {}).get("order") == "budget" else None
         choices = rank(role_cls, quotas, skill, host=host, cfg=rank_cfg, budget=budget)
         plans: list[Plan] = []
