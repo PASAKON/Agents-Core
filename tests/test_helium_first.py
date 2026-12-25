@@ -26,9 +26,9 @@ def test_plans_yaml_helium_first_order():
 
 
 def test_ph_brain_and_agy_local_defaults():
-    assert ph_brain.MODEL_CHAIN[0] == ("gemini-helium-medium", "agy-gemini")
-    assert ph_brain.MODEL_CHAIN[1:] == (
-        ("gemini-4-neon-high", "agy-gemini"),
+    assert ph_brain.MODEL_CHAIN == (
+        ("gemini-helium-medium", "agy-gemini"),
         ("claude-sonnet-5-5-high", "agy-claude"),
     )
+    assert ph_brain.WORKER_AGY_MODEL == "gemini-helium-medium"
     assert agy_local.FALLBACK_AGY_MODEL == "gemini-helium-high"

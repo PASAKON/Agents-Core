@@ -132,16 +132,16 @@ def test_needs_claude_tool(brief, want):
 
 def test_live_plans_yaml():
     cfg = load_plans()
-    # CEO 15 Nov Q-20261115-1304-7ee7: Argon leads dev, Opus backs it up; Hydrogen takes small and bulk work.
-    assert cfg["roles"]["dev_general"][:2] == ["agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium"]
-    assert cfg["roles"]["dev_shell"][:2] == ["agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium"]
+    # CEO 2026-12-25 O-20261225-1457-c13f: Helium medium leads general work; Neon and Opus follow.
+    assert cfg["roles"]["dev_general"][:3] == ["agy:gemini-helium-medium", "agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium"]
+    assert cfg["roles"]["dev_shell"][:3] == ["agy:gemini-helium-medium", "agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium"]
     assert "agy" in cfg["shell_runners"]
-    assert cfg["roles"]["doc_text"][0] == "agy:gemini-4-neon-high"
+    assert cfg["roles"]["doc_text"][0] == "agy:gemini-helium-medium"
     assert cfg["roles"]["browser_agy"][0] == "agy:gemini-4-hydrogen-medium"
-    assert cfg["small_first"]["dev_general"] == "agy:gemini-4-hydrogen-high"
+    assert cfg["small_first"]["dev_general"] == "agy:gemini-helium-medium"
     assert cfg["role_classes"]["content_strategist"] == "content_text"
     assert cfg["role_classes"]["script_writer"] == "doc_text"
-    assert cfg["roles"]["complex"][0] == "agy:gemini-4-carbon-high"
+    assert cfg["roles"]["complex"][:3] == ["agy:gemini-helium-xhigh", "agy:gemini-helium-high", "agy:gemini-4-carbon-high"]
     # CEO 11 Nov (CMO chat): CMO-lane shell roles route AGY -> codex -> Claude.
     assert cfg["role_classes"]["prompt_engineer"] == "prompt_shell"
     assert cfg["role_classes"]["video_editor"] == "dev_shell"

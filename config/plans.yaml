@@ -54,8 +54,8 @@ ph_brain_models:
   BlackLiquidity: gemini-helium-medium   # CEO 2026-12-25 09:31 TH (via CMO): Editor PH in Paseo on the Mac
   MyPasakon: gemini-helium-medium        # CEO 2026-12-25 09:31 TH (via CMO): Editor PH in Paseo on the Mac
 roles:
-  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f): "ตอนนี้เรื่อง Model ในการเปิด อยากให้ ใช้ Helium medium สำหรับงานทั่วไปก่อนนะ
-  # และงานหนัก มากใช้ High หรือ effort สูงสุดได้เลย เพราะมันประหยัดมากๆ".
+  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f): "ตอนนี้เรื่อง Model ในการเปิด อยากให้ ใช้ Herlium medium สำหรับงานทั่วไปก่อนนะ
+  # และงานหนัก มากใช้ High หรือ excfort สูงสุดได้เลย เพราะมันประหยัดมากๆ".
   # [SUPERSEDED 2026-12-25] CEO 15 Nov Q-20261115-1304-7ee7: Argon High leads dev.
   dev_general:    ["agy:gemini-helium-medium", "agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium", "agy:claude-opus-5-5-high", "agy:claude-sonnet-5-5-high", "agy:gemini-3.8-flash-high", "codex:", "claude:sonnet"]
   # Jobs that must run shell commands (shell_runners only). "codex:" with an empty model = the CLI default;
