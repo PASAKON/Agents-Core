@@ -537,33 +537,57 @@ class PlaywrightFlowEditBackend:
         return int(m.group(1).replace(",", "")) if m else None
 
     @staticmethod
+    def _tile_selector(name: str) -> str:
+        stem = Path(name).stem
+        names = [name] if stem == name else [name, stem]
+        return ", ".join(
+            f'flow-grid-tile-container[role="group"][aria-label="{n}"]'
+            for n in names
+        )
+
+    @staticmethod
+    def _prompt_box(pg):
+        return pg.locator('div[role="textbox"][aria-label^="อธิบายวิธีแก้ไขวิดีโอนี้"]')
+
+    @staticmethod
     def _label_pattern(name: str) -> re.Pattern[str]:
         return re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(name) + r"(?![A-Za-z0-9_.-])")
 
     def find_tile(self, pg, label: str, timeout_s: int = 20):
-        """Find the tile whose aria-label contains `label` as a whole token, or None.
+        """Find the single flow-grid-tile-container[role=group] matching `label` or its stem exactly.
 
         Returns None ONLY when search ran properly and no matching tile exists.
-        Raises RuntimeError when the search box is missing/errors, or when the
-        full file name appears as page text during search without a matching tile.
-        Search is cleared when returning None or raising; callers that receive a
-        tile must clear search after clicking it.
+        Raises RuntimeError when 2+ tiles match, when the search button/input is
+        missing or errors, or when the file name appears as page text during search
+        without a matching tile. Search is cleared when returning None or raising;
+        callers that receive a tile must clear search after clicking it.
         """
-        pat = self._label_pattern(label)
-        tile = pg.get_by_label(pat)
-        if tile.count() > 0:
+        tile = pg.locator(self._tile_selector(label))
+        cnt = tile.count()
+        if cnt > 1:
+            raise RuntimeError(f"multiple tiles matched {label!r}: count={cnt}")
+        if cnt == 1:
             return tile.first
         used_search = False
         try:
-            search = pg.locator('input[aria-label="ค้นหา"]').first
-            search.fill(label)
+            search_input = pg.locator('input[aria-label="ค้นหา"]')
+            if search_input.count() == 0:
+                pg.locator('button[aria-label="ค้นหา"]').first.click()
+                pg.wait_for_timeout(400)
+                search_input = pg.locator('input[aria-label="ค้นหา"]')
+            if search_input.count() == 0:
+                raise RuntimeError(f"search input did not appear for {label}")
+            search_input.first.fill(Path(label).stem)
             used_search = True
             for _ in range(timeout_s * 2):
-                if tile.count() > 0:
+                cnt = tile.count()
+                if cnt > 1:
+                    raise RuntimeError(f"multiple tiles matched {label!r}: count={cnt}")
+                if cnt == 1:
                     return tile.first
                 pg.wait_for_timeout(500)
             body_text = pg.inner_text("body") or ""
-            if pat.search(body_text):
+            if self._label_pattern(label).search(body_text):
                 labels = self._mp4_tile_labels(pg, limit=20)
                 raise RuntimeError(
                     f"clip tile not found (text visible, no matching tile): {label}; visible .mp4 labels={labels}"
@@ -582,8 +606,10 @@ class PlaywrightFlowEditBackend:
 
     def clear_search(self, pg) -> None:
         try:
-            pg.locator('input[aria-label="ค้นหา"]').first.fill("")
-            pg.wait_for_timeout(400)
+            search_input = pg.locator('input[aria-label="ค้นหา"]')
+            if search_input.count() > 0:
+                search_input.first.fill("")
+                pg.wait_for_timeout(400)
         except Exception:
             pass
 
@@ -627,6 +653,8 @@ class PlaywrightFlowEditBackend:
             pg.wait_for_timeout(1500)
             if "/edit/" not in pg.url or (clip.edit_id and clip.edit_id.lower() not in pg.url.lower()):
                 raise RuntimeError(f"edit_url did not stay on {clip.edit_id}: url={pg.url}")
+            if self._prompt_box(pg).count() == 0:
+                raise RuntimeError("edit page is empty: clip deleted or wrong edit_url")
             return pg.url
 
         pg = self._ensure_page(clip.project_url)
@@ -657,7 +685,7 @@ class PlaywrightFlowEditBackend:
                 if acc:
                     pg.mouse.click(acc["x"], acc["y"])
                     pg.wait_for_timeout(1500)
-                if pg.get_by_label(self._label_pattern(fp.name)).count() > 0:
+                if pg.locator(self._tile_selector(fp.name)).count() > 0:
                     break
             else:
                 raise RuntimeError(f"upload timeout for {fp.name}")
@@ -700,11 +728,16 @@ class PlaywrightFlowEditBackend:
                 break
             pg.wait_for_timeout(2000)
         pg.wait_for_timeout(1500)
+        if self._prompt_box(pg).count() == 0:
+            raise RuntimeError("edit page is empty: clip deleted or wrong edit_url")
         return pg.url
 
     def type_prompt(self, clip: EditClip) -> None:
         pg = self._page
-        tb = pg.locator('[contenteditable="true"], [role="textbox"]').last
+        boxes = self._prompt_box(pg)
+        if boxes.count() == 0:
+            raise RuntimeError("edit page is empty: clip deleted or wrong edit_url")
+        tb = boxes.first
         tb.click()
         pg.wait_for_timeout(200)
         pg.keyboard.press("Control+a")

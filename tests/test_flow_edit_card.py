@@ -757,28 +757,50 @@ class _FakeLocator:
         return self
 
     def count(self) -> int:
+        if self._kind == "tile":
+            return len(self._page._matching_tiles(self._arg))
         if self._kind == "label":
             return len(self._page._matching_labels(self._arg))
+        if self._kind == "search_input":
+            return 1 if self._page.search_open else 0
+        if self._kind == "search_btn":
+            return 1 if self._page.has_search_button else 0
+        if self._kind == "prompt_box":
+            return 1 if self._page.has_prompt_box else 0
         if self._kind == "menuitem":
             return 1
         return 0
 
     def bounding_box(self) -> dict[str, float] | None:
+        if self._kind == "tile" and len(self._page._matching_tiles(self._arg)) == 1:
+            return {"x": 100.0, "y": 100.0, "width": 80.0, "height": 60.0}
         if self._kind == "label" and self._page._matching_labels(self._arg):
             return {"x": 100.0, "y": 100.0, "width": 80.0, "height": 60.0}
         return None
 
     def click(self) -> None:
         self._page.clicks.append((self._kind, str(self._arg)))
-        if self._kind == "menuitem":
+        if self._kind == "search_btn":
+            self._page.search_button_clicks += 1
+            if self._page.search_raises is not None:
+                raise self._page.search_raises
+            self._page.search_open = True
+        elif self._kind == "prompt_box":
+            self._page.prompt_clicks += 1
+        elif self._kind == "menuitem":
             self._page._on_upload_click()
 
     def fill(self, value: str) -> None:
-        if self._kind == "search":
+        if self._kind == "search_input":
             if self._page.search_raises is not None:
                 raise self._page.search_raises
             self._page.search_fills.append(value)
             self._page.search_value = value
+
+    def inner_text(self) -> str:
+        if self._kind == "prompt_box":
+            return self._page.prompt_text
+        return ""
 
 
 class _FakeFileChooser:
@@ -803,8 +825,16 @@ class _FakeFileChooserCtx:
 
 
 class _FakeKeyboard:
+    def __init__(self, page: "_FakePage | None" = None) -> None:
+        self._page = page
+
     def press(self, key: str) -> None:
-        pass
+        if key == "Backspace" and self._page is not None:
+            self._page.prompt_text = ""
+
+    def insert_text(self, text: str) -> None:
+        if self._page is not None:
+            self._page.prompt_text += text
 
 
 class _FakeMouse:
@@ -830,6 +860,10 @@ class _FakePage:
         redirect_url: str | None = None,
         search_raises: Exception | None = None,
         body_text: str = "00:05 ready",
+        search_open: bool = False,
+        has_search_button: bool = True,
+        has_prompt_box: bool = True,
+        tile_labels: list[str] | None = None,
     ) -> None:
         self.on_screen_labels = set(on_screen_labels or ())
         self.off_screen_labels = set(off_screen_labels or ())
@@ -841,15 +875,29 @@ class _FakePage:
         self.redirect_url = redirect_url
         self.search_raises = search_raises
         self.body_text = body_text
+        self.search_open = search_open
+        self.has_search_button = has_search_button
+        self.has_prompt_box = has_prompt_box
+        self.tile_labels = list(tile_labels) if tile_labels is not None else None
         self.url = f"https://flow.google.com/project/{SYNTH_PROJECT}"
         self.gotos: list[str] = []
         self.search_fills: list[str] = []
         self.search_value = ""
+        self.search_button_clicks = 0
+        self.prompt_clicks = 0
+        self.prompt_text = ""
         self.clicks: list[tuple[str, str]] = []
         self.mouse_clicks: list[tuple[float, float]] = []
         self.uploads: list[str] = []
-        self.keyboard = _FakeKeyboard()
+        self.keyboard = _FakeKeyboard(self)
         self.mouse = _FakeMouse(self)
+
+    def _matching_tiles(self, selector: str) -> list[str]:
+        wanted = re.findall(r'aria-label="([^"]+)"', selector)
+        if self.tile_labels is not None:
+            return [lbl for lbl in self.tile_labels if lbl in wanted]
+        vis = self.visible_labels()
+        return [lbl for lbl in vis if lbl in wanted]
 
     def visible_labels(self) -> set[str]:
         vis = set(self.on_screen_labels) | set(self.uploaded_labels)
@@ -886,8 +934,14 @@ class _FakePage:
         raise AssertionError("loose get_by_text must not be used to detect uploaded clips")
 
     def locator(self, sel: str) -> _FakeLocator:
-        if 'aria-label="ค้นหา"' in sel:
-            return _FakeLocator(self, "search", sel)
+        if sel.startswith('flow-grid-tile-container[role="group"]'):
+            return _FakeLocator(self, "tile", sel)
+        if sel == 'input[aria-label="ค้นหา"]':
+            return _FakeLocator(self, "search_input", sel)
+        if sel == 'button[aria-label="ค้นหา"]':
+            return _FakeLocator(self, "search_btn", sel)
+        if sel.startswith('div[role="textbox"][aria-label^="อธิบายวิธีแก้ไขวิดีโอนี้"]'):
+            return _FakeLocator(self, "prompt_box", sel)
         if 'menuitem' in sel:
             return _FakeLocator(self, "menuitem", sel)
         return _FakeLocator(self, "other", sel)
@@ -923,7 +977,8 @@ def test_tile_off_screen_found_by_search_and_search_cleared(tmp_path: Path) -> N
     url = b.prepare_editor(clip, inp_dir)
     assert "/edit/" in url
     assert pg.uploads == []
-    assert pg.search_fills == ["real_part2.mp4", ""]
+    assert pg.search_button_clicks == 1
+    assert pg.search_fills == ["real_part2", ""]
     assert pg.search_value == ""
 
 
@@ -979,7 +1034,7 @@ def test_tile_not_found_raises_with_mp4_labels_and_clears_search_no_paid_click(t
     pg2 = _FakePage(all_mp4_labels=labels)
     b2 = _pw_backend(pg2)
     assert b2.find_tile(pg2, "real_part2.mp4", timeout_s=1) is None
-    assert pg2.search_fills == ["real_part2.mp4", ""]
+    assert pg2.search_fills == ["real_part2", ""]
     assert len(b2._mp4_tile_labels(pg2, limit=20)) == 20
 
 
@@ -1085,20 +1140,37 @@ def test_card_main_refuses_bad_edit_url_before_runner(tmp_path: Path, monkeypatc
 
 def test_label_with_extra_words_matches_and_near_misses_do_not(tmp_path: Path) -> None:
     inp_dir, sha = _make_input_file(tmp_path, "real_part2.mp4")
-    # Extra words around whole token match.
-    pg = _FakePage(off_screen_labels={"video real_part2.mp4"})
+    # Real Flow tile carries stem "real_part2" (no extension), found after clicking search button.
+    pg = _FakePage(off_screen_labels={"real_part2"})
     b = _pw_backend(pg)
     clip = flow_edit.EditClip("real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT)
     url = b.prepare_editor(clip, inp_dir)
     assert "/edit/" in url
     assert pg.uploads == []
+    assert pg.search_button_clicks == 1
     assert pg.search_value == ""
 
-    # Near-misses must NOT match.
-    pat = flow_edit.PlaywrightFlowEditBackend._label_pattern("real_part2.mp4")
-    assert pat.search("video real_part2.mp4") is not None
-    assert pat.search("x_real_part2.mp4") is None
-    assert pat.search("real_part2.mp4.bak") is None
+    # Two matching tiles MUST raise RuntimeError naming count (never pick first).
+    pg_dup = _FakePage(tile_labels=["real_part2", "real_part2"])
+    b_dup = _pw_backend(pg_dup)
+    with pytest.raises(RuntimeError, match="count=2"):
+        b_dup.prepare_editor(clip, inp_dir)
+
+    # Deleted / empty edit page (no prompt box) MUST raise before typing or pricing.
+    pg_empty = _FakePage(has_prompt_box=False, body_text="")
+    b_empty = _pw_backend(pg_empty)
+    clip_url = flow_edit.EditClip(
+        "real_part2.mp4", sha, "out_1.mp4", "prompt", SYNTH_PROJECT, edit_url=GOOD_EDIT_URL
+    )
+    with pytest.raises(RuntimeError, match="edit page is empty"):
+        b_empty.prepare_editor(clip_url, inp_dir)
+
+    # type_prompt uses the exact prompt box locator, never a broad .last selector.
+    pg_tp = _FakePage(has_prompt_box=True)
+    b_tp = _pw_backend(pg_tp)
+    b_tp.type_prompt(clip)
+    assert pg_tp.prompt_clicks == 1
+    assert pg_tp.prompt_text == "prompt"
 
 
 def test_search_box_missing_raises_and_does_not_upload(tmp_path: Path) -> None:
