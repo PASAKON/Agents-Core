@@ -2661,3 +2661,83 @@ class TestMultiClipWalk:
                      "--state-dir", str(tmp_path / "st2"), "--json-out", str(out_cap)])
         assert rc == m.EXIT_OK
         assert [r["comment_id"] for r in json.loads(out_cap.read_text(encoding="utf-8"))] == ["c_new"]
+
+
+class TestEp82AndEp83InboxReplies:
+    """EP82 (XM/EXNESS/เอ็กซ์เนส) and EP83 (รีเบต) in the real config/bl-comment-inbox-replies.md."""
+
+    @pytest.fixture(scope="class")
+    def real_blocks(self):
+        return m.parse_inbox_blocks(m.DEFAULT_INBOX.read_text(encoding="utf-8"))
+
+    @pytest.fixture(scope="class")
+    def ep82_ep83_reg(self):
+        return m.Registry(
+            intents=[
+                m.Intent("rebate", ("คืนสเปรด", "รีเบต", "rebate", "XM", "EXNESS", "เอ็กซ์เนส"), "live rule"),
+            ],
+            clips=[
+                m.Clip(72, "โบรกสายมืด กินเงิน 2 ต่อ", "14 Dec", "คืนสเปรด", "rebate"),
+                m.Clip(73, "ประธาน Fed ใหม่ทุบทอง & 4 ข่าวแรง", "15 Dec", "คืนสเปรด", "rebate"),
+                m.Clip(82, "BL EP82 XM Exness", "25 Dec", "XM", "rebate"),
+                m.Clip(83, "BL EP83 รีเบต", "25 Dec", "รีเบต", "rebate"),
+            ],
+        )
+
+    def test_real_inbox_file_has_ep82_and_ep83_and_keeps_ep72_ep73(self, real_blocks):
+        assert [b["eps"] for b in real_blocks] == [[65, 66], [67], [69], [72, 73], [82], [83]]
+        b72 = next(b for b in real_blocks if 72 in b["eps"])
+        assert b72["eps"] == [72, 73] and m.block_body(b72) == ""
+
+    @pytest.mark.parametrize("text", ["XM", "exness", "เอ็กซ์เนส"])
+    def test_ep82_keywords_match_ep82_block(self, ep82_ep83_reg, real_blocks, text):
+        clip82 = next(c for c in ep82_ep83_reg.clips if c.ep == 82)
+        d = m.classify(cm(text=text), reg=ep82_ep83_reg, clip=clip82)
+        assert (d.category, d.intent, d.would_dm) == ("keyword", "rebate", True)
+        blk = m.inbox_block_for(clip82, real_blocks)
+        assert blk is not None and blk["eps"] == [82]
+        body = m.block_body(blk)
+        assert "Note:" not in body and "Exception" not in body
+        assert "พอร์ตใหม่กับพอร์ตเดิมตั้งค่าไม่เหมือนกัน" in body
+        assert "XM" in body and "Exness" in body
+        assert "มีพอร์ตอยู่แล้วหรือยัง" in body
+        assert "MT5 ใหม่ที่ผูกกับเรา" in body and "ไม่ใช่พอร์ตเก่า" in body
+        assert "ครับ" in body and "ค่ะ" not in body
+        assert "%" not in body and "$/lot" not in body
+        assert m._URL_RE.search(body) is None
+        for code in ("1076642734510546315", "898DY", "QPHQ7"):
+            assert code not in body
+        bubbles = [p.strip() for p in body.split("\n\n") if p.strip()]
+        assert all(1 <= len(b.splitlines()) <= 2 for b in bubbles)
+        assert all(len(ln) <= 60 for b in bubbles for ln in b.splitlines())
+
+    def test_ep83_rebate_matches_ep83_block(self, ep82_ep83_reg, real_blocks):
+        clip83 = next(c for c in ep82_ep83_reg.clips if c.ep == 83)
+        d = m.classify(cm(text="รีเบต"), reg=ep82_ep83_reg, clip=clip83)
+        assert (d.category, d.intent, d.would_dm) == ("keyword", "rebate", True)
+        blk = m.inbox_block_for(clip83, real_blocks)
+        assert blk is not None and blk["eps"] == [83]
+        body = m.block_body(blk)
+        assert "Note:" not in body
+        assert "เงินคืนจากค่าสเปรดหรือค่าคอม" in body
+        assert "ได้ทั้งไม้บวกและไม้ลบ" in body
+        assert "ไม่ใช่การคืนเงินที่ขาดทุน" in body
+        assert m.dm_text_problems([body]) == []
+        assert "%" not in body and "$/lot" not in body
+        assert m._URL_RE.search(body) is None
+        for code in ("1076642734510546315", "898DY", "QPHQ7"):
+            assert code not in body
+        bubbles = [p.strip() for p in body.split("\n\n") if p.strip()]
+        assert all(1 <= len(b.splitlines()) <= 2 for b in bubbles)
+        assert all(len(ln) <= 60 for b in bubbles for ln in b.splitlines())
+
+    @pytest.mark.parametrize("ep", [72, 73])
+    def test_ep72_and_ep73_keep_existing_reply(self, ep82_ep83_reg, real_blocks, ep):
+        clip = next(c for c in ep82_ep83_reg.clips if c.ep == ep)
+        d = m.classify(cm(text="คืนสเปรด"), reg=ep82_ep83_reg, clip=clip)
+        assert (d.category, d.intent, d.would_dm) == ("keyword", "rebate", True)
+        blk = m.inbox_block_for(clip, real_blocks)
+        assert blk is not None and blk["eps"] == [72, 73]
+        assert m.block_body(blk) == ""
+        parts = m.draft_first_dm(d, clip, blk, rng=random.Random(1))
+        assert len(parts) == 1 and parts[0].endswith(m.REBATE_QUESTION)
