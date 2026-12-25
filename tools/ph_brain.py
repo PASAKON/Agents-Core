@@ -47,13 +47,13 @@ QUOTA_SNAPSHOT = ROOT / "state" / "quota-snapshot.json"
 # then Codex Luna high (c_level_openai), then Claude Code Sonnet 5.5 high (invoke_claude). Opus/Flash share a lane with Sonnet/Argon, so
 # trying them after a limit only repeats the same 429.
 # CEO 15 Nov Q-20261115-1304-7ee7: Argon High first, AGY Sonnet High second.
-PRIMARY_MODEL = "gemini-4-neon-high"
+PRIMARY_MODEL = "gemini-helium-medium"
 FALLBACK_MODEL = "claude-sonnet-5-5-high"
-# A worker a PH sends to agy with no model: Argon High (the Gemini bucket), whatever the brain runs on.
-WORKER_AGY_MODEL = "gemini-4-neon-high"
+# A worker a PH sends to agy with no model: Helium medium (the Gemini bucket), whatever the brain runs on.
+WORKER_AGY_MODEL = "gemini-helium-medium"  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f)
 
 MODEL_CHAIN: tuple[tuple[str, str], ...] = (
-    ("gemini-4-neon-high", "agy-gemini"),
+    ("gemini-helium-medium", "agy-gemini"),  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f)
     ("claude-sonnet-5-5-high", "agy-claude"),
 )
 

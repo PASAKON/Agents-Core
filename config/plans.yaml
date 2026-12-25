@@ -54,21 +54,23 @@ ph_brain_models:
   BlackLiquidity: gemini-helium-medium   # CEO 2026-12-25 09:31 TH (via CMO): Editor PH in Paseo on the Mac
   MyPasakon: gemini-helium-medium        # CEO 2026-12-25 09:31 TH (via CMO): Editor PH in Paseo on the Mac
 roles:
-  # CEO 15 Nov Q-20261115-1304-7ee7: Argon High leads dev (Gemini bucket 90% left vs AGY Claude 67%); Opus is the backup.
-  # [SUPERSEDED 2026-11-15] 2026-11-08 CEO: AGY Opus 5.5 Medium first -> auto-swap to Argon High when Opus hits limit.
-  dev_general:    ["agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium", "agy:claude-opus-5-5-high", "agy:claude-sonnet-5-5-high", "agy:gemini-3.8-flash-high", "codex:", "claude:sonnet"]
+  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f): "ตอนนี้เรื่อง Model ในการเปิด อยากให้ ใช้ Herlium medium สำหรับงานทั่วไปก่อนนะ
+  # และงานหนัก มากใช้ High หรือ excfort สูงสุดได้เลย เพราะมันประหยัดมากๆ".
+  # [SUPERSEDED 2026-12-25] CEO 15 Nov Q-20261115-1304-7ee7: Argon High leads dev.
+  dev_general:    ["agy:gemini-helium-medium", "agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium", "agy:claude-opus-5-5-high", "agy:claude-sonnet-5-5-high", "agy:gemini-3.8-flash-high", "codex:", "claude:sonnet"]
   # Jobs that must run shell commands (shell_runners only). "codex:" with an empty model = the CLI default;
   # a model label here would reach the launcher as `-m <label>` (H3, 8db9213f).
-  dev_shell:      ["agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium", "codex:", "claude:sonnet"]
+  dev_shell:      ["agy:gemini-helium-medium", "agy:gemini-4-neon-high", "agy:claude-opus-5-5-medium", "codex:", "claude:sonnet"]
   c_level:        ["claude:opus:xhigh"]
   # PH brain's Codex step (CEO 12 Nov: Sonnet 5.5 High -> Argon High -> Codex Luna high -> Claude Code Sonnet 5.5 high).
   c_level_openai: ["codex:luna:high"]
-  complex:        ["agy:gemini-4-carbon-high", "agy:claude-opus-5-5-high", "codex:astra:xhigh", "claude:fable"]
+  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f): heavy work uses Helium xhigh then high.
+  complex:        ["agy:gemini-helium-xhigh", "agy:gemini-helium-high", "agy:gemini-4-carbon-high", "agy:claude-opus-5-5-high", "codex:astra:xhigh", "claude:fable"]
   # GH #188: browser_operator tasks whose brief uses tools/agy_browse.py and names a
   # Browser Home CDP URL (tools/route.class_for). Not a role_classes entry on purpose.
   browser_agy:    ["agy:gemini-4-hydrogen-medium", "agy:gemini-3.8-flash-high"]
   # Docs, copy, scripts and translation (edit-only: no shell). Maps content_strategist and script_writer.
-  doc_text:       ["agy:gemini-4-neon-high", "agy:claude-sonnet-5-5-high", "agy:gemini-3.8-flash-high", "codex:", "claude:sonnet"]
+  doc_text:       ["agy:gemini-helium-medium", "agy:gemini-4-neon-high", "agy:claude-sonnet-5-5-high", "agy:gemini-3.8-flash-high", "codex:", "claude:sonnet"]
   # SomPong's researcher workers (CEO card Q-20261013-1948-4a33): web search + read-only reading inside
   # runners/coo_worker.py's box, report only. codex first (`--search`). ArgonEval 15 Oct (R1, R2): Argon
   # invented quotes and a "verbatim" code block on 2 of 2 jobs; agy Sonnet passed both with every quote
@@ -76,14 +78,14 @@ roles:
   research:       ["agy:claude-sonnet-5-5-high", "agy:gemini-4-carbon-high", "agy:claude-opus-5-5-medium", "codex:", "claude:sonnet"]
   # Tests written edits-only, then run by the reviewer (ArgonEval T1, T2: 2/2 first pass, every seeded
   # revert red). The reviewer MUST run them: Argon cannot (B2 shipped a test with a bad import).
-  tests_edit:     ["agy:gemini-4-neon-medium", "agy:claude-sonnet-5-5-high", "codex:", "claude:sonnet"]
+  tests_edit:     ["agy:gemini-helium-medium", "agy:gemini-4-neon-medium", "agy:claude-sonnet-5-5-high", "codex:", "claude:sonnet"]
   # Numbers from a file or an export the brief hands over (ArgonEval A1, A2: 2/2 first pass, every
   # number re-derived by the reviewer). The reviewer re-derives the headline numbers.
-  analysis:       ["agy:gemini-4-neon-high", "agy:claude-opus-5-5-high", "codex:", "claude:sonnet"]
-  # CEO 15 Nov Q-20261115-1304-7ee7 ("อนุมัติทั้งตาราง"): captions/FB content -> Hydrogen (fast, cheapest Gemini);
-  # bulk image prompts -> Hydrogen with a shell. Veo/Flow prompts and multi-EP structure: pin Argon / Carbon by hand.
-  content_text:   ["agy:gemini-4-hydrogen-high", "agy:gemini-4-neon-medium", "agy:claude-sonnet-5-5-high", "codex:", "claude:sonnet"]
-  prompt_shell:   ["agy:gemini-4-hydrogen-high", "agy:gemini-4-neon-high", "codex:", "claude:sonnet"]
+  analysis:       ["agy:gemini-helium-medium", "agy:gemini-4-neon-high", "agy:claude-opus-5-5-high", "codex:", "claude:sonnet"]
+  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f): Helium medium first for general work.
+  # [SUPERSEDED 2026-12-25] CEO 15 Nov Q-20261115-1304-7ee7: Hydrogen first.
+  content_text:   ["agy:gemini-helium-medium", "agy:gemini-4-hydrogen-high", "agy:gemini-4-neon-medium", "agy:claude-sonnet-5-5-high", "codex:", "claude:sonnet"]
+  prompt_shell:   ["agy:gemini-helium-medium", "agy:gemini-4-hydrogen-high", "agy:gemini-4-neon-high", "codex:", "claude:sonnet"]
 # Worker role (tasks.role) -> router class above. A role not listed stays on claude, no routing.
 # Browser, video, design and security roles need Claude-only tools: never list them here.
 # (A browser_operator brief that uses tools/agy_browse.py routes to browser_agy instead.)
@@ -108,10 +110,19 @@ role_classes:
   # take dev_shell (codex has a shell). A brief that needs a Claude-only tool still falls to Claude (needs_claude_tool).
   prompt_engineer: prompt_shell
   video_editor: dev_shell
-# size-S jobs in these classes put this candidate first (tools/route.plan). CEO 15 Oct: Flash 3.8 is the fast,
-# cheap one, Argon the smart one; Argon leads M and L. doc_text keeps Argon first at every size.
+# size-S jobs in these classes put this candidate first (tools/route.plan).
+# CEO 2026-12-25 14:57 (O-20261225-1457-c13f): Helium medium first for general work.
 small_first:
-  dev_general: "agy:gemini-4-hydrogen-high"
+  dev_general: "agy:gemini-helium-medium"
+# size-L jobs in general classes put Helium high first (CEO 2026-12-25 14:57, O-20261225-1457-c13f).
+large_first:
+  dev_general: "agy:gemini-helium-high"
+  dev_shell: "agy:gemini-helium-high"
+  doc_text: "agy:gemini-helium-high"
+  tests_edit: "agy:gemini-helium-high"
+  analysis: "agy:gemini-helium-high"
+  content_text: "agy:gemini-helium-high"
+  prompt_shell: "agy:gemini-helium-high"
 router:
   # CEO 16 Oct (CTO Main chat): "ใช้ Argon ให้หมดก่อน หลังจากนั้นก็ ChatGPT และสุดท้ายคือ Claude". The roles lists
   # are tried in order; the router moves on only when a candidate's quota is spent (exhausted, or the job would
