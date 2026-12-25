@@ -14,6 +14,9 @@ case "$MODE" in
   *) echo "usage: $0 check|apply" >&2; exit 2 ;;
 esac
 
+# The paseo CLI is a `#!/usr/bin/env node` script; a card's shell may lack Homebrew.
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$ROOT/.venv/bin/python"
 if [ ! -x "$PY" ]; then
@@ -78,7 +81,9 @@ run_check() {
 
   model_state="unknown"
   if [ -n "$AGY_CLI" ] && [ -x "$AGY_CLI" ]; then
-    if "$AGY_CLI" models 2>/dev/null | grep -q "$WANT_MODEL"; then
+    # Read it all first: with pipefail, `grep -q` closing the pipe early reads as "missing".
+    models="$("$AGY_CLI" models 2>/dev/null </dev/null || true)"
+    if printf '%s\n' "$models" | grep "$WANT_MODEL" >/dev/null; then
       model_state="listed"
     else
       model_state="missing"
