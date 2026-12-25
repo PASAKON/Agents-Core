@@ -88,6 +88,21 @@ FORBIDDEN_MONEY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The automated care reply path sends text only (images are enqueued only by trusted operator CLI).
+# Reject outbound promises to send a picture/screenshot/review image so no customer is left waiting.
+IMAGE_PROMISE_RE = re.compile(
+    r"(?:(?:เดี๋ยว|จะ|ขอ|แอดมินจะ|ผมจะ)\s*(?:ส่ง|แนบ|แคป)\s*(?:รูป|ภาพ|สกรีนช็อต|screenshot|รีวิว)"
+    r"|(?:ส่ง|แนบ)\s*(?:รูป|ภาพ)\s*(?:รีวิว|ตัวอย่าง|ขั้นตอน|ประกอบ|ให้ดู|ให้ชม|ด้านล่าง|ข้างล่าง)"
+    r"|แคป\s*(?:รูป|ภาพ|หน้าจอ|จอ)\s*(?:รีวิว|ตัวอย่าง|ขั้นตอน)?\s*ให้ดู"
+    r"|(?:รูป|ภาพ)\s*(?:รีวิว|ตัวอย่าง|ขั้นตอน)\s*(?:ด้านล่าง|ข้างล่าง|ตามนี้)"
+    r"|\b(?:i(?:'ll|\s+will)|we(?:'ll|\s+will)|let\s+me)\s+(?:send|share|attach)\s+(?:you\s+)?(?:a|an|the|some)?\s*(?:review\s+)?(?:image|picture|photo|screenshot)\b)",
+    re.IGNORECASE,
+)
+
+
+def promises_image_send(text: str) -> bool:
+    return bool(IMAGE_PROMISE_RE.search(text or ""))
+
 BACKPAY_OR_MISSING_REBATE_RE = re.compile(
     r"(?:(?:รีเบต|รีเบท|เงินคืน)ไม่เข้า|ยอด(?:รีเบต|รีเบท|เงินคืน)ไม่เข้า|"
     r"เช็คย้อนหลัง|เช็กย้อนหลัง|ขอ(?:รีเบต|รีเบท|เงินคืน)ย้อนหลัง|back[\s-]?pay|"
@@ -302,6 +317,8 @@ def validate_bl_line_oa_bubbles(bubbles: Sequence[str]) -> list[str]:
         violations.append("forbidden_rebate_pct")
     if FORBIDDEN_MONEY_RE.search(joined):
         violations.append("forbidden_money_amount")
+    if promises_image_send(joined):
+        violations.append("forbidden_image_promise")
     if re.search(r"\{\s*[a-zA-Z0-9_]+\s*\}", joined):
         violations.append("unresolved_placeholder")
 
