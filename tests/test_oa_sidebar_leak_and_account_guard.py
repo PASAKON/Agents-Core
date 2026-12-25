@@ -287,3 +287,112 @@ def test_care_sender_blocks_foreign_account_on_reply_and_push() -> None:
     assert len(alerts) == 2
     assert all("99998888" not in a and "Fake A" not in a for a in alerts)
     conn.close()
+
+
+def test_account_guard_escalation_round_id_and_own_db_error(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    conn, _outbox = _make_outbox_with_queue()
+    # Other customer's escalation has an earlier ISO round_id than B's polluted queue text -> BLOCKED.
+    conn.execute(
+        "INSERT INTO care_escalations(round_id, customer_id, reason) VALUES (?, ?, ?)",
+        ("2026-12-19T08:00:00+07:00", "U_ESC_OTHER", "account_check:exness:22223333"),
+    )
+    conn.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, '[]', ?)",
+        ("U_POLLUTED", "leaked 22223333", "2026-12-19T12:00:00+07:00"),
+    )
+    # Other customer's escalation has an unparseable round_id -> sorts earliest -> BLOCKED.
+    conn.execute(
+        "INSERT INTO care_escalations(round_id, customer_id, reason) VALUES (?, ?, ?)",
+        ("not-a-timestamp", "U_ESC_OPAQUE", "account_check:exness:44445555"),
+    )
+    conn.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, '[]', ?)",
+        ("U_POLLUTED", "leaked 44445555", "2026-12-19T12:00:00+07:00"),
+    )
+    conn.commit()
+
+    # Sibling DB missing all care tables -> logs warning, still enforces rule on conn.
+    empty_sib = tmp_path / "empty_sib.db"
+    sqlite3.connect(empty_sib).close()
+
+    row_iso = {
+        "recipient_id": "U_POLLUTED",
+        "created_at": "2026-12-19T12:05:00+07:00",
+        "payload_json": json.dumps([{"type": "text", "text": "acct 22223333 and 44445555"}]),
+    }
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert find_foreign_account_numbers(row_iso, conn, other_db_paths=[empty_sib]) == ["22223333", "44445555"]
+    assert any("sibling db missing" in rec.message for rec in caplog.records)
+    conn.close()
+
+    # Own DB error (e.g. missing care_escalations table) -> MUST fail closed and block.
+    broken = sqlite3.connect(":memory:")
+    Outbox(broken).init_schema()
+    broken.execute(
+        "CREATE TABLE care_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, customer_id TEXT, text TEXT, media TEXT, received_at TEXT)"
+    )
+    broken.execute(
+        "INSERT INTO care_queue(customer_id, text, media, received_at) VALUES (?, ?, '[]', ?)",
+        ("U_CUST_X", "my acct 12345678", "2026-12-19T10:00:00+00:00"),
+    )
+    broken.commit()
+    row_broken = {
+        "recipient_id": "U_CUST_X",
+        "created_at": "2026-12-19T11:00:00+00:00",
+        "payload_json": json.dumps([{"type": "text", "text": "acct 12345678"}]),
+    }
+    assert find_foreign_account_numbers(row_broken, broken, other_db_paths=[]) == ["12345678"]
+    broken.close()
+
+
+def test_care_close_rows_explicit_mooniex_rounds_keeps_excluded_row(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from tools import care_close_rows
+
+    mn_db = tmp_path / "care_runtime.db"
+    conn = sqlite3.connect(mn_db)
+    _init_care_db(conn)
+    to_close_rids = [
+        "2026-12-02T13:00:01+07:00",
+        "2026-12-19T17:22:05+07:00",
+    ]
+    keep_rid = "2026-12-19T03:27:21.005000+07:00"
+    for i, rid in enumerate([*to_close_rids, keep_rid]):
+        conn.execute(
+            "INSERT INTO care_escalations(round_id, customer_id, reason, state) VALUES (?, ?, ?, 'pending')",
+            (rid, f"U_{i}", "fake"),
+        )
+    conn.commit()
+    conn.close()
+
+    # Refuses prefix matching 0 pending rows.
+    rc_bad = care_close_rows.main([
+        "--mooniex-db", str(mn_db),
+        "--mooniex-rounds", "2026-12-02T13:00,2026-12-99T00:00",
+        "--go",
+    ])
+    assert rc_bad == 2
+    bad_out = json.loads(capsys.readouterr().out)
+    assert bad_out["ok"] is False
+
+    # Dry-run prints exact round_ids and keeps all 3 pending.
+    rc_dry = care_close_rows.main([
+        "--mooniex-db", str(mn_db),
+        "--mooniex-rounds", "2026-12-02T13:00,2026-12-19T17:22",
+    ])
+    assert rc_dry == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["mooniex_rounds"]["round_ids"] == to_close_rids
+    assert dry_out["mooniex_rounds"]["would_close"] == 2
+
+    # --go resolves only the 2 explicit rows and keeps 2026-12-19T03:27 pending.
+    rc_go = care_close_rows.main([
+        "--mooniex-db", str(mn_db),
+        "--mooniex-rounds", "2026-12-02T13:00,2026-12-19T17:22",
+        "--go",
+    ])
+    assert rc_go == 0
+    conn = sqlite3.connect(mn_db)
+    still_pending = [r[0] for r in conn.execute("SELECT round_id FROM care_escalations WHERE state='pending'").fetchall()]
+    conn.close()
+    assert still_pending == [keep_rid]

@@ -59,22 +59,26 @@ def _payload_texts(payload_json: str) -> list[str]:
     return [str(it.get("text") or "") for it in items if isinstance(it, dict) and it.get("type") == "text"]
 
 
-def _ts_key(raw: str | None) -> str:
-    """Normalise an ISO timestamp for earliest-sighting comparisons; unknown sorts last."""
+_TS_EARLIEST = "0000-00-00T00:00:00+00:00"
+_TS_LATEST = "9999-99-99T99:99:99+00:00"
+
+
+def _ts_key(raw: str | None, *, default: str = _TS_LATEST) -> str:
+    """Normalise an ISO timestamp for earliest-sighting comparisons; unparseable uses `default`."""
     s = str(raw or "").strip()
     if not s:
-        return "9999-99-99T99:99:99+00:00"
+        return default
     try:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.astimezone(timezone.utc).isoformat()
     except ValueError:
-        return s
+        return default
 
 
-def _record_first(store: dict[str, str], nums: set[str], ts: str | None) -> None:
-    key = _ts_key(ts)
+def _record_first(store: dict[str, str], nums: set[str], ts: str | None, *, default: str = _TS_LATEST) -> None:
+    key = _ts_key(ts, default=default)
     for n in nums:
         prev = store.get(n)
         if prev is None or key < prev:
@@ -121,11 +125,15 @@ def _scan_other_db(
         _LOG.warning("account guard could not open sibling db %s: %s", path.name, type(exc).__name__)
         return
     try:
-        _scan_other_conn(sconn, cid, wanted, other_first)
+        _scan_other_conn(sconn, cid, wanted, other_first, is_sibling=True)
     except Exception as exc:  # noqa: BLE001
         _LOG.warning("account guard failed scanning sibling db %s: %s", path.name, type(exc).__name__)
     finally:
         sconn.close()
+
+
+def _is_missing_table(exc: Exception) -> bool:
+    return "no such table" in str(exc).lower()
 
 
 def _scan_other_conn(
@@ -133,8 +141,15 @@ def _scan_other_conn(
     cid: str,
     wanted: set[str],
     other_first: dict[str, str],
+    *,
+    is_sibling: bool = False,
 ) -> None:
-    """Record earliest timestamp where any OTHER customer mentions a number in `wanted`."""
+    """Record earliest timestamp where any OTHER customer mentions a number in `wanted`.
+
+    On the customer's OWN database (`is_sibling=False`), any query error raises so the caller
+    fails closed and blocks the send (routed to human). On a sibling database, a missing table
+    only logs a warning.
+    """
     try:
         for o_cid, txt, ts in conn.execute(
             "SELECT customer_id, text, received_at FROM care_queue WHERE customer_id != ?",
@@ -144,11 +159,14 @@ def _scan_other_conn(
                 continue
             hit = extract_account_numbers(str(txt or "")) & wanted
             if hit:
-                _record_first(other_first, hit, str(ts or ""))
-    except Exception:  # noqa: BLE001
-        pass
+                _record_first(other_first, hit, str(ts or ""), default=_TS_EARLIEST)
+    except Exception as exc:  # noqa: BLE001
+        if is_sibling and _is_missing_table(exc):
+            _LOG.warning("account guard sibling db missing care_queue")
+        else:
+            raise
     try:
-        for o_cid, reason, _rid in conn.execute(
+        for o_cid, reason, rid in conn.execute(
             "SELECT customer_id, reason, round_id FROM care_escalations WHERE customer_id != ?",
             (cid,),
         ).fetchall():
@@ -156,9 +174,13 @@ def _scan_other_conn(
                 continue
             hit = extract_account_numbers(str(reason or "")) & wanted
             if hit:
-                _record_first(other_first, hit, "")
-    except Exception:  # noqa: BLE001
-        pass
+                # Escalations use round_id (ISO time); unparseable OTHER escalation sorts earliest.
+                _record_first(other_first, hit, str(rid or ""), default=_TS_EARLIEST)
+    except Exception as exc:  # noqa: BLE001
+        if is_sibling and _is_missing_table(exc):
+            _LOG.warning("account guard sibling db missing care_escalations")
+        else:
+            raise
     try:
         for o_cid, payload_json, ts in conn.execute(
             "SELECT recipient_id, payload_json, created_at FROM care_outbox WHERE recipient_id != ?",
@@ -171,9 +193,12 @@ def _scan_other_conn(
                 nums.update(extract_account_numbers(t))
             hit = nums & wanted
             if hit:
-                _record_first(other_first, hit, str(ts or ""))
-    except Exception:  # noqa: BLE001
-        pass
+                _record_first(other_first, hit, str(ts or ""), default=_TS_EARLIEST)
+    except Exception as exc:  # noqa: BLE001
+        if is_sibling and _is_missing_table(exc):
+            _LOG.warning("account guard sibling db missing care_outbox")
+        else:
+            raise
 
 
 def _is_picture_row(media: str | None, text: str | None) -> bool:
@@ -227,22 +252,21 @@ def find_foreign_account_numbers(
             ).fetchall():
                 hit = extract_account_numbers(str(txt or "")) & candidates
                 if hit:
-                    _record_first(own_first, hit, str(ts or ""))
+                    _record_first(own_first, hit, str(ts or ""), default=_TS_LATEST)
                 if _is_picture_row(media, txt) and _ts_key(str(ts or "")) <= reply_ts:
                     own_has_picture = True
-        except Exception:  # noqa: BLE001 -- fail closed when care_queue is absent/unreadable
-            pass
-        try:
-            for (reason,) in conn.execute(
-                "SELECT reason FROM care_escalations WHERE customer_id=?",
+            for reason, rid in conn.execute(
+                "SELECT reason, round_id FROM care_escalations WHERE customer_id=?",
                 (cid,),
             ).fetchall():
                 hit = extract_account_numbers(str(reason or "")) & candidates
                 if hit:
-                    _record_first(own_first, hit, "")
-        except Exception:  # noqa: BLE001
-            pass
-        _scan_other_conn(conn, cid, candidates, other_first)
+                    # Escalations use round_id (ISO time); unparseable OWN escalation sorts latest.
+                    _record_first(own_first, hit, str(rid or ""), default=_TS_LATEST)
+            _scan_other_conn(conn, cid, candidates, other_first, is_sibling=False)
+        except Exception as exc:  # noqa: BLE001 -- fail closed on own DB error
+            _LOG.warning("account guard failed scanning own db: %s", type(exc).__name__)
+            return sorted(candidates)
 
     siblings = other_db_paths if other_db_paths is not None else _default_sibling_dbs(conn)
     for sp in siblings:
