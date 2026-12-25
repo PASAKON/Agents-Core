@@ -79,6 +79,15 @@ pipes:
     status: working
     known_faults: ""
 
+  - id: coo-tiktok-story
+    name: TikTok Story prepare (draft or CEO card; --go via Run card)
+    owner_lane: coo
+    tool: tools/tiktok_story.py
+    args_note: "--go runs only from a Run card; cap 3/day TH/account"
+    status: working
+    probe: ["python3", "tools/tiktok_story.py", "--help"]
+    known_faults: "tiktok_post.py does not record clip drafts, so TikTok's shared 5-drafts/24h limit cannot be auto-counted"
+
   # --- CTO pipes ---
   - id: cto-ph-fresh
     name: Fresh Paseo chat for Project Head
