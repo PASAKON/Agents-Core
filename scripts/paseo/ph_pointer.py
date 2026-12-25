@@ -11,11 +11,25 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import agy_permit  # noqa: E402
+
 SID = re.compile(r"[0-9a-f]{8}")
 UUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
+NO_BUTTON = (" The CEO never gets an Allow button from this room: each command is checked by rule and either runs or is "
+             "refused with a sentence that says what to do instead. Never ask him to allow a command. Write plain "
+             "commands. Any script, test, build or render still runs without a question in the closed box (no network): "
+             "bash scripts/paseo/box.sh <<'BOX' then your lines then BOX. Something really important that has no "
+             "allowed way goes on one Run card.")
+
+
 def text(env=os.environ, agy=False) -> str:
+    return _text(env, agy) + (NO_BUTTON if agy and agy_permit.switched_on(env) else "")
+
+
+def _text(env, agy) -> str:
     sid, lane = env.get("CXO_SESSION_ID", ""), env.get("ORG_PH_LANE", "")
     if env.get("ORG_PASEO_CLEVEL"):
         role = env.get("CXO_ROLE", "")

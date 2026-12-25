@@ -46,6 +46,8 @@ from pathlib import Path
 
 GUARD_DIR = Path(__file__).resolve().parent
 ROOT = GUARD_DIR.parent
+sys.path.insert(0, str(ROOT / "tools"))
+import agy_permit  # noqa: E402
 LOG = ROOT / "state" / "agy-guard-bridge.log"
 GUARD_TIMEOUT_S = 5  # five guards at most; hooks.json allows 40
 
@@ -213,7 +215,7 @@ def decide(payload: dict, environ: dict) -> dict:
     translated = translate(name, args)
     if translated is None:
         log(conversation, name, "unknown-tool")
-        return {}
+        return no_prompt(name, args, str(payload.get("cwd") or ""), environ)
     tool, tool_input = translated
     if names_env_file(tool, tool_input, args):
         return {"decision": "deny", "reason": ENV_REASON}
@@ -234,7 +236,16 @@ def decide(payload: dict, environ: dict) -> dict:
             if script == SECRET:
                 return {"decision": "deny",
                         "reason": f"org guard bridge: the secret guard did not answer ({verdict})"}
-    return {}
+    return no_prompt(name, args, cwd, environ)
+
+
+def no_prompt(name: str, args: dict, cwd: str, environ: dict) -> dict:
+    """Refuses here what AGY would otherwise ask the CEO about (O-20261225-1640-a464). After a refusal by the ACP
+    client the turn of the agent ends without a word; after one by this hook it reads the reason and goes on."""
+    if not agy_permit.switched_on(environ) or not agy_permit.covers(name):
+        return {}
+    reason = agy_permit.refusal(name, args, cwd, environ.get("CXO_ROLE", ""))
+    return {"decision": "deny", "reason": reason} if reason else {}
 
 
 def main() -> int:

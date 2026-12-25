@@ -19,6 +19,8 @@ def _copy_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     )
     (repo / "scripts" / "paseo" / "agy-hooks" / ".agents").mkdir(parents=True)
     (repo / "scripts" / "paseo" / "agy-hooks" / ".agents" / "hooks.json").write_text("{}", encoding="utf-8")
+    (repo / "tools").mkdir()
+    shutil.copy2(ROOT / "tools" / "agy_permit.py", repo / "tools")   # acp-default-mode.py reads it
     (repo / "scripts" / "lib").mkdir(parents=True)
     (repo / "scripts" / "lib" / "coo_host.py").write_text('print("contabo")\n', encoding="utf-8")
     log = tmp_path / "reg.log"

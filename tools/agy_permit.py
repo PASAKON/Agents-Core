@@ -1,0 +1,577 @@
+"""Decides each tool call of a Gemini (AGY) room by rule, so that the CEO never sees an Allow button.
+
+CEO, 25 Dec 2026 (O-20261225-1640-a464): no permission prompt in a room, not even once; only something very
+important comes to him, as a Run card. So a call has two outcomes: it runs, or it is refused with a sentence
+that says what to do instead. Two callers: scripts/hook-agy-guard-bridge.py refuses before AGY asks (the agent
+reads the reason and goes on), and scripts/paseo/acp-default-mode.py answers whatever AGY still asks.
+
+What runs: reading inside HQ; writing in a worktree, in Work/ or in docs/plans; git on our own branches; opening
+a PR; the org's own tools named below; anything at all inside scripts/paseo/box.sh, which has no network, no
+secret and no write access outside those folders. This is a guard against mistakes, not against an attacker:
+tests of a worktree run outside the box, as they did before.
+Whatever cannot be read for certain is refused.
+"""
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+# A worktree has its own copy of this file; the live checkout is what the rules are about.
+ROOT = Path(str(REPO).split("/worktrees/")[0])
+HQ = ROOT.parents[1]
+BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+READS = (HQ, Path("/tmp"), BRAIN, BRAIN.parent / "builtin", Path("/usr/share"), Path.home() / ".fonts")
+WRITES = (ROOT / "worktrees", ROOT / "docs" / "plans", ROOT / "state" / "ph-briefs", HQ / "Work", BRAIN)
+KEEP = (HQ / "Work" / "LunarAgent",)       # inside WRITES, but not a room's
+SOMPONG = HQ / "Projects" / "MoonieX" / "SomPong"
+BRANCH = re.compile(r"(ctodesk|ctotools|cmo|ph|agent|kit/contabo)/[A-Za-z0-9_][A-Za-z0-9_.-]*")
+SECRET = re.compile(
+    r"(^|/)(\.env(?!\.(example|sample|template)$)[^/]*|[^/]*\.env|[^/]*\.(key|pem|p12)|\.ssh|\.aws|\.git-credentials"
+    r"|\.netrc|infisical|rclone\.conf|hosts\.yml|credentials[^/]*\.json|\.credentials\.json|auth\.json"
+    r"|[^/]*oauth-token|org-coo\.json|environ|\.codex|\.claude/projects)(/|$)", re.IGNORECASE)
+
+BOX = "bash scripts/paseo/box.sh <<'BOX'\n<your commands>\nBOX"
+CARD = ("If it is really important and no allowed way exists, raise a Run card: bash scripts/hub/org-python.sh "
+        "tools/ask_run.py create --help. Otherwise go on without it.")
+HINT = (f" Nobody is asked and the CEO sees no button. Any script, test or build runs in the box, without "
+        f"network:\n{BOX}\nDrive is read with: bash scripts/hub/org-python.sh tools/drive_look.py ls|find|get\n{CARD}")
+
+_BOX = re.compile(r"bash (?:%s/)?scripts/paseo/box\.sh <<'BOX'\n(.*)\nBOX" % re.escape(str(ROOT)), re.DOTALL)
+_QUIET = re.compile(r"(2>&1|(?:2|&|1)?>\s?/dev/null)(?=[\s;|&)]|$)")
+_CAT = re.compile(r"\$\(cat ([A-Za-z0-9_./-]+)\)")
+_NEXT = re.compile(r"&&|\|\||;(?!;)|\|(?!&)|\n")
+_VAR = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+_HEREDOC = re.compile(r"<<\s?(?:'([A-Za-z_][A-Za-z0-9_]*)'|\"([A-Za-z_][A-Za-z0-9_]*)\")(?=[\s;|&>]|$)")
+# Names the shell or a program reads itself: setting one changes what a later command does.
+_SHELL_VARS = re.compile(r"(PATH|IFS|HOME|ENV|SHELL|SHELLOPTS|CDPATH|GLOBIGNORE|EDITOR|VISUAL|PAGER|TMPDIR|(BASH|LD|GIT|GH|"
+                         r"PYTHON|NODE|NPM|ORG|CXO|CTO|PASEO|INFISICAL|LC|TAR|GREP|LESS|XDG|SSH|FF)_?\w*)")
+
+
+class No(Exception):
+    """Refused; the text says why."""
+
+
+# ---------------------------------------------------------------- reading a command line
+
+def split(text: str) -> list[tuple[str, list[str], list[str]]]:
+    """The simple commands of a line as (sign in front, words, files it writes with > or >>).
+
+    Raises No for shell syntax that is not plain. NAME=value on its own is remembered and $NAME becomes that value.
+    "$(cat FILE)" stays in its word as \\0FILE\\0, so that the caller can check the file.
+    """
+    out: list[tuple[str, list[str], list[str]]] = []
+    known: dict[str, str] = {}
+    words: list[str] = []
+    files: list[str] = []
+    word: list[str] | None = None
+    sign, i, n = "", 0, len(text)
+    bare = named = False    # every sign of the word so far is unquoted; it starts with an unquoted NAME=
+    into = False            # the next word is the file of a > or >>
+    ends: list[str] = []    # heredocs that start after this line
+    if "\0" in text:
+        raise No("a zero byte")
+
+    def value(at: int, quoted: bool) -> int:
+        if m := _CAT.match(text, at):
+            if not quoted:
+                raise No('$(cat file) needs double quotes around it')
+            word.append(f"\0{m[1]}\0")
+            return m.end()
+        m = _VAR.match(text, at)
+        if not m or (m[1] or m[2]) not in known:
+            raise No("a command with $ or ` cannot be read for certain; write the value itself")
+        got = known[m[1] or m[2]]
+        if not quoted and not re.fullmatch(r"[A-Za-z0-9_./:=@%+,-]+", got):
+            raise No(f"put double quotes around ${m[1] or m[2]}")
+        word.append(got)
+        return m.end()
+
+    def end_word() -> None:
+        nonlocal word, into
+        if word is not None:
+            (files if into else words).append("".join(word))
+            into = False
+        word = None
+
+    def end_command(by: str) -> None:
+        nonlocal words, files, sign, named
+        end_word()
+        if into:
+            raise No("> with no file behind it")
+        if not words and not files:
+            if by not in ("\n", ""):
+                raise No(f"{by} with nothing in front of it")
+            return
+        if len(words) == 1 and named and not files and (m := re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", words[0], re.DOTALL)):
+            # Remembered only where the shell always sets it: not behind a test, not in a pipe.
+            if _SHELL_VARS.fullmatch(m[1]) or m[1] in os.environ or "\0" in m[2]:
+                raise No(f"{m[1]}= cannot be set here")
+            if by in ("|", "||") or sign in ("|", "||") or sign == "&&" and out:
+                raise No(f"{m[1]}=... goes on a line of its own")
+            known[m[1]] = m[2]
+            words, named = [], False
+            return      # `sign` stays: A=1 && B=2 is still the start of the line
+        out.append((sign, words, files))
+        words, files, sign, named = [], [], by, False
+
+    while i < n:
+        c = text[i]
+        bare = c not in "'\"\\$`" and (bare or word is None)
+        if c == "'":
+            j = text.find("'", i + 1)
+            if j < 0:
+                raise No("an open quote")
+            word = (word or []) + [text[i + 1:j]]
+            i = j + 1
+        elif c == '"':
+            word = word or []
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n and text[i + 1] in '"\\$`\n':
+                    word.append("" if text[i + 1] == "\n" else text[i + 1])
+                    i += 2
+                elif text[i] in "$`":
+                    i = value(i, True)
+                else:
+                    word.append(text[i])
+                    i += 1
+            if i >= n:
+                raise No("an open quote")
+            i += 1
+        elif c == "\\":
+            if i + 1 >= n:
+                raise No("a line that ends with \\")
+            if text[i + 1] != "\n":
+                word = (word or []) + [text[i + 1]]
+            i += 2
+        elif c in "$`":
+            word = word or []
+            i = value(i, False)
+        elif c in " \t":
+            end_word()
+            i += 1
+        elif c == "#" and word is None:
+            while i < n and text[i] != "\n":
+                i += 1
+        elif word is None and (m := _QUIET.match(text, i)):
+            i = m.end()
+        elif word is None and (m := _HEREDOC.match(text, i)):
+            ends.append(m[1] or m[2])
+            i = m.end()
+        elif c == ">" and word is None and not into and (m := re.compile(r">>?(?![>&|(])").match(text, i)):
+            into = True
+            i = m.end()
+        elif m := _NEXT.match(text, i):
+            end_command(m[0])
+            i = m.end()
+            if m[0] == "\n":
+                for tag in ends:        # quoted tag: the text below it is only text
+                    k = re.compile(rf"(?:.*\n)*?{re.escape(tag)}(?:\n|\Z)").match(text, i)
+                    if not k:
+                        raise No(f"no line {tag} that ends the text")
+                    i = k.end()
+                ends = []
+        elif c in "&<>(){};|\r":
+            raise No(f"the shell sign {c!r} is not plain")
+        else:
+            named = named or c == "=" and bare and bool(word) and not words
+            word = (word or []) + [c]
+            i += 1
+    if ends:
+        raise No("the text behind << is missing")
+    end_command("")
+    return out
+
+
+# ---------------------------------------------------------------- paths
+
+def _real(path: str, cwd: str) -> Path:
+    return Path(os.path.realpath(os.path.join(cwd, os.path.expanduser(path))))
+
+
+def _in(path: Path, roots) -> bool:
+    return any(path == r or r in path.parents for r in (Path(os.path.realpath(r)) for r in roots))
+
+
+def readable(path: str, cwd: str) -> None:
+    real = _real(path, cwd)
+    if SECRET.search(path) or SECRET.search(str(real)):
+        raise No(f"{path} can hold a secret")
+    if not _in(real, READS):
+        raise No(f"{path} is outside the folders you may read")
+
+
+def writable(path: str, cwd: str, role: str = "") -> None:
+    real = _real(path, cwd)
+    if SECRET.search(path) or SECRET.search(str(real)):
+        raise No(f"{path} can hold a secret")
+    if re.search(r"[*?\[\0]", path):
+        raise No("a file that is written needs its full name")
+    own = role and real.parent == Path(os.path.realpath(ROOT / "state" / "handoff")) and real.name.startswith(f"{role}-")
+    if own and real.suffix == ".md":
+        return
+    if _in(real, KEEP):
+        raise No(f"{path} belongs to a running service")
+    if not _in(real, WRITES) or str(real) in (os.path.realpath(ROOT / "worktrees"), os.path.realpath(HQ / "Work")):
+        raise No(f"{path} is not a folder you write in; use your worktree, Work/ or docs/plans")
+    if ".git" in real.parts:
+        raise No("git's own files are changed with git only")
+
+
+def words_readable(words: list[str], cwd: str, files_only: bool = False) -> None:
+    """Checks each word that names a path. `files_only`: free text, only a "$(cat FILE)" in it is a path."""
+    for w in words:
+        for path in w.split("\0")[1::2]:
+            readable(path, cwd)
+        if files_only or "\0" in w:
+            continue
+        value = w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
+        if SECRET.search(value):
+            raise No(f"{value} can hold a secret")
+        start = re.split(r"[*?\[]", value)[0]       # a glob is judged by the folder it starts in
+        # A plain name, or a folder inside it, can still be a link to a place outside.
+        there = any(os.path.lexists(os.path.join(cwd, x)) for x in (start, os.path.dirname(start)) if x)
+        if start and (start.startswith(("/", "~")) or ".." in start.split("/") or there):
+            readable(start, cwd)
+
+
+# ---------------------------------------------------------------- programs
+
+READERS = set("ls cat head tail wc pwd echo printf true false hostname uniq diff nl cut basename dirname stat file tr "
+              "fc-list df du free column md5sum sha256sum cmp jq which test ffprobe identify".split())
+GREPS = {"grep", "egrep", "fgrep"}
+
+
+def _without(words: list[str], bad: tuple[str, ...], what: str) -> None:
+    for w in words:
+        for b in bad:
+            if w == b or w.startswith(b + "=") or (len(b) == 2 and re.match(rf"-[A-Za-z]*{b[1]}", w)):
+                raise No(f"{what} {w} is not only reading")
+            # GNU programs accept a long option cut short
+            if b.startswith("--") and w.startswith("--") and len(w) > 3 and b.startswith(w.split("=", 1)[0]):
+                raise No(f"{what} {w} is not only reading")
+
+
+def _no_pattern(words: list[str]) -> list[str]:
+    """grep's words without its pattern, which may look like a path."""
+    if any(re.match(r"-[A-Za-z]*[ef]", w) and not w.startswith("--") or w.startswith(("--regexp", "--file")) for w in words):
+        return words
+    k = next((k for k, w in enumerate(words) if not w.startswith("-")), None)
+    return words if k is None else words[:k] + words[k + 1:]
+
+
+def git(words: list[str], cwd: str) -> None:
+    if len(words) > 1 and words[0] == "-C":
+        cwd, words = str(_real(words[1], cwd)), words[2:]
+    if not words or words[0].startswith("-"):
+        raise No("git with a global option")
+    here, verb, rest = Path(os.path.realpath(cwd)), words[0], words[1:]
+    if not _in(here, (HQ,)) or _in(here, (SOMPONG,)):
+        raise No("git runs inside HQ only, and never in the SomPong repo")
+    tree = _in(here, (ROOT / "worktrees",)) and str(here) != os.path.realpath(ROOT / "worktrees")
+    line = " ".join(rest)
+    if verb in ("status", "log", "show", "diff", "rev-parse", "ls-files", "ls-tree", "grep", "blame", "merge-base",
+                "cat-file", "rev-list", "describe", "shortlog", "check-ignore", "name-rev"):
+        _without(rest, ("--output", "--ext-diff", "--textconv", "--no-index", "--filters"), "git")
+        if verb == "grep":
+            _without(rest, ("--open-files-in-pager", "-O"), "git grep")
+            rest = _no_pattern(rest)
+        for w in rest:      # origin/main:path is a path too
+            words_readable([w, w.rsplit(":", 1)[-1]], cwd)
+        return
+    if verb == "ls-remote" and re.fullmatch(r"((--heads|--tags|-q) )*origin( [A-Za-z0-9_./*-]+)*", line):
+        return
+    if verb == "fetch" and re.fullmatch(r"(-q )?origin( main)?( -q)?", line):
+        return
+    if verb == "branch" and re.fullmatch(r"(--show-current|-a|-r|-v|-vv|--list( [^ ]+)?|)", line):
+        return
+    if (verb, line) in (("remote", "-v"), ("worktree", "list"), ("stash", "list"), ("sparse-checkout", "list")):
+        return
+    if verb == "worktree":
+        m = re.fullmatch(r"add( -q)?( --no-checkout)?( -q)? -b (\S+) (\S+) origin/main", line)
+        if m and BRANCH.fullmatch(m[4]) and str(_real(m[5], cwd).parent) == os.path.realpath(ROOT / "worktrees"):
+            return
+        raise No("a new worktree is: git worktree add -q --no-checkout -b ph/<name> worktrees/<name> origin/main")
+    if not tree:
+        raise No(f"git {verb} works only inside your worktree (git -C worktrees/<name> {verb} ...)")
+    if verb == "add" and rest and all(w in ("-A", "-u", "--") or not w.startswith("-") for w in rest):
+        words_readable(rest, cwd)
+        return
+    if verb == "commit" and rest:
+        k = 0
+        while k < len(rest):
+            if rest[k] in ("-m", "-F", "-am", "-qm") and k + 1 < len(rest):
+                if rest[k] == "-F":
+                    readable(rest[k + 1], cwd)
+                words_readable([rest[k + 1]], cwd, files_only=True)
+                k += 2
+            elif rest[k] in ("-q", "-a"):
+                k += 1
+            else:
+                raise No("a commit is: git commit -m '...'")
+        return
+    if verb == "push":
+        names = [w for w in rest if w not in ("-q", "-u")]
+        if len(names) == 2 and names[0] == "origin" and BRANCH.fullmatch(names[1]):
+            return
+        raise No("a push goes to your own branch only: git push -u origin ph/<name>")
+    if verb == "sparse-checkout" and re.fullmatch(r"(set|add)( --(no-)?cone)?( [A-Za-z0-9_.][A-Za-z0-9_./-]*)+", line):
+        return
+    if verb == "update-index" and re.fullmatch(r"--chmod=[+-]x( [A-Za-z0-9_.][A-Za-z0-9_./-]*)+", line):
+        return
+    if verb == "merge" and re.fullmatch(r"((-q|--no-edit) )*origin/main", line):
+        return
+    if verb == "checkout" and line in ("", "-q"):
+        return
+    raise No(f"git {verb} in this form is not on the list")
+
+
+GH_SHORT = {"-R": "--repo", "-B": "--base", "-H": "--head", "-t": "--title", "-b": "--body", "-F": "--body-file"}
+
+
+def gh(words: list[str], cwd: str) -> None:
+    what, opts = " ".join(words[:2]), words[2:]
+    if what in ("pr view", "pr checks", "pr diff", "pr list", "pr status", "run view", "run list", "issue view",
+                "issue list", "repo view"):
+        if "--web" in opts or "-w" in opts:
+            raise No("gh --web opens a browser")
+        return
+    if what not in ("pr create", "pr edit", "issue create"):
+        raise No("gh reads, opens a PR or files an issue; a merge is your C-level's: write one `report` letter")
+    k, seen = 0, {}
+    if what == "pr edit" and opts and opts[0].isdigit():
+        k = 1
+    while k < len(opts):
+        name, eq, value = opts[k].partition("=")
+        name = GH_SHORT.get(name, name)
+        if name == "--draft":
+            k += 1
+            continue
+        if name not in (*GH_SHORT.values(), "--label"):
+            raise No(f"gh {what} with {opts[k]}")
+        if not eq:
+            k += 1
+            if k >= len(opts):
+                raise No(f"gh {what}: {name} has no value")
+            value = opts[k]
+        seen[name] = value
+        k += 1
+    if "--repo" in seen and not re.fullmatch(r"PASAKON/[A-Za-z0-9._-]+", seen["--repo"]):
+        raise No("only our own repos (PASAKON/...)")
+    if seen.get("--base", "main") != "main" or ("--head" in seen and not BRANCH.fullmatch(seen["--head"])):
+        raise No("a PR goes from your own branch to main")
+    if "--body-file" in seen:
+        readable(seen["--body-file"], cwd)
+    words_readable(list(seen.values()), cwd, files_only=True)
+
+
+# The org's own tools: every subcommand, or only the named ones. A tool that spends, deletes, deploys or sends to a
+# customer is not here: it has its own Run card.
+TOOLS: dict[str, set[str] | None] = {
+    "session_charter": None, "letters": {"list", "read"}, "send_to_cxo": None,
+    "send_to_agy": {"list", "send", "reply"}, "host_fill": None, "mesh_check": None, "runner_fit": None,
+    "clip_review": None, "kit_overlap": None,
+    # The one way a room moves an episode to and from Drive (CEO, Q-20261213-1754-0163): it checks each md5 by id, and
+    # it clears a work folder only after that.
+    "episode_kit": {"env", "archive", "pull"}, "drive_look": {"ls", "find", "get"},
+    "portfolio": {"show", "beat", "milestone", "block", "unblock", "report", "monitor", "order", "stage",
+                  "decided", "plan", "replan", "eta-stats", "edit"},
+    # A command card runs nothing by itself: the CEO reads it and taps.
+    "ask_run": {"create", "ask", "wait", "list", "tail", "cancel", "comment-images"},
+}
+CLEVEL_TOOLS: dict[str, set[str] | None] = {"spawn_ph": None}
+CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo")
+SCRIPTS = {"scripts/live-sessions.sh", "scripts/tab-title.sh", "scripts/session-rename.sh", "scripts/check-post-text.sh"}
+
+
+def org_python(words: list[str], cwd: str, role: str) -> None:
+    name = ""
+    if words[:1] == ["-m"]:
+        words = words[1:]
+        if words and words[0].startswith("tools."):
+            name = words[0].removeprefix("tools.")
+    elif words:
+        path = _real(words[0], cwd)
+        if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
+            name = path.stem
+    rest = words[1:]
+    allowed = {**TOOLS, **(CLEVEL_TOOLS if role in CLEVELS else {})}
+    if name not in allowed:
+        raise No(f"the org tool {name or 'you named'} is not on the list for rooms")
+    if allowed[name] is not None and (not rest or rest[0] not in allowed[name] | {"--help", "-h"}):
+        raise No(f"{name} {rest[0] if rest else ''} is not on the list for rooms")
+    if name == "drive_look" and rest[0] == "get" and len(rest) > 2:
+        writable(rest[2], cwd, role)
+    if name == "episode_kit":
+        for k, w in enumerate(rest):
+            opt, eq, value = w.partition("=")
+            if opt.startswith("--") and len(opt) > 3 and ("--clean-local".startswith(opt) or "--dest".startswith(opt)):
+                writable(value if eq else (rest[k + 1] if k + 1 < len(rest) else "/"), cwd, role)
+    # A message may talk about any path; a file that is handed over may not hold a secret.
+    words_readable(rest, cwd, files_only=True)
+    for w in rest:
+        if w.startswith(("/", "~")) and " " not in w or w.startswith("--") and "=/" in w:
+            readable(w.split("=", 1)[-1] if w.startswith("--") else w, cwd)
+
+
+def simple(words: list[str], cwd: str, role: str) -> str:
+    """Raises No, or returns the folder the next command runs in."""
+    words = list(words)
+    if words and words[0].startswith("./scripts/"):
+        words.insert(0, "bash")
+    while words and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        if not re.match(r"(ORG_MESH_DISPATCH|ORG_LIVE_SESSIONS_AGY|TZ|LC_ALL|LANG)=", words[0]):
+            raise No(f"{words[0].split('=')[0]}=... in front of a command is for the box")
+        words.pop(0)
+    if not words:
+        return cwd
+    prog, rest = words[0], words[1:]
+    if prog == "cd":
+        if len(rest) != 1 or not _in(_real(rest[0], cwd), (HQ, BRAIN)):
+            raise No("cd goes to one folder inside HQ")
+        return str(_real(rest[0], cwd))
+    if prog in ("echo", "printf"):
+        words_readable(rest, cwd, files_only=True)
+    elif prog in GREPS:
+        words_readable(_no_pattern(rest), cwd)
+        words_readable(rest, cwd, files_only=True)
+    elif prog in READERS:
+        words_readable(rest, cwd)
+        if prog == "uniq" and len([w for w in rest if not w.startswith("-")]) > 1:
+            raise No("uniq with an output file")
+        if prog == "file":
+            _without(rest, ("-C", "--compile"), prog)
+    elif prog == "date":
+        _without(rest, ("-s", "--set"), prog)
+        if any(w[0] not in "+-" for w in rest if w) and not any(w.startswith(("-d", "--date", "-r")) for w in rest):
+            raise No("date only shows the time")
+    elif prog in ("sort", "tree"):
+        _without(rest, ("-o", "--output", "--compress-program", "-T"), prog)
+        words_readable(rest, cwd)
+    elif prog == "sed":
+        if len(rest) < 2 or rest[0] != "-n" or not re.fullmatch(r"[0-9,$;p ]+", rest[1]) or any(w.startswith("-") for w in rest[2:]):
+            raise No("sed only prints lines here: sed -n 10,20p file")
+        words_readable(rest[2:], cwd)
+    elif prog == "find":
+        for w in rest:
+            if re.match(r"-(exec|ok|delete|fprint|fls)", w):
+                raise No(f"find {w} is not only reading")
+        words_readable(rest, cwd)
+    elif prog in ("mkdir", "touch", "cp"):
+        if any(w.startswith("-") and w not in ("-p", "-r", "-a", "-n", "-v", "-f") for w in rest):
+            raise No(f"{prog} with an option that is not on the list")
+        paths = [w for w in rest if not w.startswith("-")]
+        if len(paths) < (2 if prog == "cp" else 1) or any(re.search(r"[*?\[]", w) for w in paths[-1:]):
+            raise No(f"{prog} needs its paths")
+        for w in paths[:-1] if prog == "cp" else []:
+            words_readable([w], cwd)
+            readable(re.split(r"[*?\[]", w)[0] or ".", cwd)
+        for w in paths[-1:] if prog == "cp" else paths:
+            writable(w, cwd, role)
+    elif prog == "tee":
+        for w in rest:
+            if w != "-a":
+                writable(w, cwd, role)
+    elif prog == "git":
+        git(rest, cwd)
+    elif prog == "gh":
+        gh(rest, cwd)
+    elif prog == "gitleaks" and rest[:1] in (["git"], ["dir"], ["detect"]):
+        _without(rest, ("--report-path", "-r", "--config", "-c"), prog)
+        words_readable(rest, cwd)
+    elif prog in ("codex", "agy", "claude", "node", "python3", "ffmpeg") and rest in (["--version"], ["-version"], ["-V"]):
+        pass
+    elif prog == "bash" and rest:
+        script = str(_real(rest[0], cwd))
+        here = os.path.realpath(ROOT) + "/"
+        name = script.removeprefix(here) if script.startswith(here) else ""
+        if name == "scripts/hub/org-python.sh":
+            org_python(rest[1:], cwd, role)
+        elif name in SCRIPTS:
+            words_readable(rest[1:], cwd, files_only=True)
+        elif rest[0] == "-n" and len(rest) == 2:
+            readable(rest[1], cwd)
+        else:
+            raise No(f"{rest[0]} is not one of the scripts that run directly")
+    # the live checkout's python by its own path; realpath would name the system's
+    elif os.path.normpath(os.path.join(cwd, prog)) == str(ROOT / ".venv/bin/python") and rest[:2] == ["-m", "pytest"]:
+        words_readable(rest[2:], cwd)
+        for w in rest[2:]:
+            if re.match(r"--(basetemp|junit|log-file|rootdir|debug|pastebin)", w):
+                raise No(f"pytest {w} writes a file; use the box")
+    else:
+        raise No(f"`{prog[:40]}` is not on the list of commands that run directly")
+    return cwd
+
+
+def command(text: str, cwd: str, role: str = "") -> None:
+    boxed = _BOX.fullmatch(text.strip())
+    if boxed and "BOX" not in boxed[1].split("\n"):
+        return
+    cmds = split(text)
+    if not cmds:
+        raise No("an empty command")
+    for k, (sign, words, files) in enumerate(cmds):
+        for path in files:
+            writable(path, cwd, role)
+        if not words:
+            continue
+        to = simple(words, cwd, role)
+        if words[0] == "cd":
+            after = [c[0] for c in cmds[k + 1:]]
+            if sign in ("|", "||") or after[:1] in (["|"], ["||"]):
+                raise No("cd stands on its own, not in a pipe or behind ||")
+            # A cd that fails leaves the rest of the line in the old folder.
+            if not os.path.isdir(to) and any(x not in ("&&", "|") for x in after):
+                raise No(f"{to} does not exist yet; use && behind cd")
+        cwd = to
+
+
+# ---------------------------------------------------------------- tool calls
+
+READ_TOOLS = {"read_file": "Path", "view_file": "AbsolutePath"}
+WRITE_TOOLS = {"write_file": "Path", "edit_file": "Path", "write_to_file": "TargetFile",
+               "replace_file_content": "TargetFile", "multi_replace_file_content": "TargetFile"}
+MCP = {"org": {"ask_ceo", "ask_run", "ask_run_wait", "send_to_cxo", "send_to_clevel", "recall", "wiki_read", "wiki_list",
+               "wiki_search", "get_task", "list_projects", "check_collisions", "stats"},
+       "lungnote": {"search_notes", "read_note", "list_todos", "list_recent"}}
+
+
+def refusal(name: str, args: dict, cwd: str, role: str = "") -> str | None:
+    """Why this call is refused, or None when it runs."""
+    try:
+        cwd = str(args.get("Cwd") or cwd or ROOT)
+        if name == "run_command":
+            command(str(args["CommandLine"]), cwd, role)
+        elif name in READ_TOOLS:
+            readable(str(args[READ_TOOLS[name]]), cwd)
+        elif name in WRITE_TOOLS:
+            writable(str(args[WRITE_TOOLS[name]]), cwd, role)
+        elif name == "call_mcp_tool":
+            if args.get("ToolName") not in MCP.get(str(args.get("ServerName")), ()):
+                raise No(f"the tool {args.get('ServerName')}/{args.get('ToolName')} is not on the list for rooms")
+        else:
+            raise No(f"the tool {name} is not on the list for rooms")
+    except No as why:
+        return f"Refused by rule: {why}." + HINT
+    except Exception as why:  # noqa: BLE001 -- not understood is not allowed
+        return f"Refused by rule: the call could not be read ({type(why).__name__})." + HINT
+    return None
+
+
+def switched_on(environ=os.environ) -> bool:
+    """The rule is in force in this room. The COO has its own list (scripts/paseo/coo-agy.py)."""
+    home = Path(environ.get("ORG_PASEO_HOME") or "/opt/mooniex-paseo/home")
+    return environ.get("CXO_ROLE") != "coo" and (home / "org-agy-no-prompt-on").exists()
+
+
+def covers(name: str) -> bool:
+    """The tools AGY asks about. Its other tools (steps, search, sub-agents) never ask."""
+    return name in ("run_command", "call_mcp_tool") or name in READ_TOOLS or name in WRITE_TOOLS
+
+
+if __name__ == "__main__":
+    import sys
+    print(refusal("run_command", {"CommandLine": sys.argv[1]}, os.getcwd(), os.environ.get("CXO_ROLE", "")) or "runs")
