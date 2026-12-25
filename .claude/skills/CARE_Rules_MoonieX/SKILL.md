@@ -21,6 +21,7 @@ improved_by:
   - {role: coo, date: "2026-12-19", what: "CEO governance ruling 2026-12-19 17:47 TH: LuNar Agno may use Exness API and XM API (+ winbox:9286 CDP fallback) strictly in Read-Only redacted scope via org-lunar-gateway; ALL write/partner-move/plan-change/withdrawal/payout actions are strictly forbidden in LuNar and MUST escalate to main C-level sessions (COO Mac AGY or Contabo Claude, plus CFO for any money/payout amounts) -> RunCard for CEO approval"}
   - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 22:30 TH: Rebate-Error & Remediation SOP, steps 0-4; a customer never hears lots, so the lot breakdown in the back-pay flow is superseded"}
   - {role: cto, date: "2026-12-25", what: "CEO ruling 2026-12-25 (via COO): the answer for a rebate asked for on an old account opened before the partner move"}
+  - {role: cto, date: "2026-12-25", what: "CEO Card Q-20261225-0505-f48d: sponsor/agency intake rule (ask company/source + review type if missing, then thank, tell คุณกอล์ฟ, hand over to COO for personal LINE contact)"}
 aka: [CARE_Playbook_MoonieX, CARE_Protocol_Playbook, COO_Rules_MoonieXCare]
 ---
 
@@ -203,6 +204,7 @@ money). Fix the cause in the code. Look for other accounts with the same fault. 
    | E. Trade screenshots | many MT images | already received before → "ได้รับครบแล้วครับ" + the next step; else note the date range, holding line + escalate {customer, mt_id, image_count, date_range} |
    | F. Broker restricted / deposit missing | broker alert | §3 |
    | G. Sticker / thanks after close | sticker, "ขอบคุณค่ะ" | sticker alone → skip; text → "ครับผม ติดปัญหาตรงไหนแจ้งได้ตลอดเลยครับ" |
+   | H. Sponsor / agency inquiry (`Q-20261225-0505-f48d`) | "สปอนเซอร์", "ร่วมงาน", "รีวิว", agency pitch | If missing, ask briefly: (a) which company/where they come from and (b) what kind of review. If both are already given, ask nothing. Then short bubbles: thank them, say คุณกอล์ฟ has been told, and hand over to the COO, who sends the personal LINE contact. Never send a personal LINE ID, phone, email, or price here. |
 
 3. **Pre-send check** (all five, every send):
    1. no %, no unapproved $/฿;
