@@ -29,3 +29,21 @@ Promise: "อธิบายแผนรับมือแบบภาษาค�
 
 ## คืนสเปรด (EP72, EP73: rebate)
 COO's rebate flow is the reply. Open by asking which broker and how many lots a month. Never post a public affiliate link (CEO ruling, CMO_Procedure_BlackLiquidity_Cut §5a.4 #7).
+
+## XM / EXNESS / เอ็กซ์เนส (EP82)
+Note: Exception to "no broker name" above — XM/Exness may be named in EP82 only because the keyword itself is the broker name.
+
+พอร์ตใหม่กับพอร์ตเดิมตั้งค่าไม่เหมือนกันครับ
+ตอนนี้ใช้ XM หรือ Exness และมีพอร์ตอยู่แล้วหรือยังครับ
+
+ถ้าจะใช้งาน ต้องเทรดบน MT5 ใหม่ที่ผูกกับเราแล้วนะครับ
+ไม่ใช่พอร์ตเก่าครับ บอกมาได้เลยเดี๋ยวช่วยดูขั้นถัดไปให้
+
+## รีเบต (EP83: rebate)
+Note: No broker name, no %, no $/lot, no group name, no signup link, and no partner code. LuNar/COO sends codes in the next step.
+
+รีเบตคือเงินคืนจากค่าสเปรดหรือค่าคอมครับ
+ได้ทั้งไม้บวกและไม้ลบ ไม่ใช่การคืนเงินที่ขาดทุน
+
+ตอนนี้เทรดอยู่เป็นประจำไหมครับ
+ถ้าอยากรู้รายละเอียดเพิ่ม คุยต่อกันได้เลยครับ
