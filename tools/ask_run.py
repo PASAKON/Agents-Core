@@ -949,6 +949,65 @@ def _spend_from_args(args: argparse.Namespace) -> dict | None:
     return {k: v for k, v in got.items() if v is not None} or None
 
 
+# Fixed per-template Run card definitions (order O-20261225-1551-cd54; mirrors Console src/run/template.js).
+CARD_KIT_PIECES = ("number_bar", "before_after", "chat", "checks", "media", "table")
+CARD_TEMPLATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "spend": (("title", "use", "cap", "left_after"), ("unit", "balance", "provider", "bar_pct", "bar_fill_pct")),
+    "reply": (("customer_msg", "reply_text", "recipient", "count"), ("channel",)),
+    "post": (("title", "channel", "when", "hashtags"), ("duration", "media_url")),
+    "review": (("title", "duration", "checks"), ("media_url", "round")),
+    "pick": (("options",), ("recommended", "note", "title")),
+    "ask": (("title", "options"), ("recommended", "note")),
+    "deploy": (("title", "before", "after", "checks"), ("downtime",)),
+    "update": (("title", "host", "duration"), ("hosts", "note")),
+    "delete": (("title", "size", "checks"), ("before", "after", "bar_pct", "bar_fill_pct", "backup")),
+    "payout": (("amount", "unit", "recipient", "account"), ("bank", "note")),
+    "partner": (("title", "before", "after"), ("impact", "reversible")),
+    "grant": (("title", "can_do", "must_ask"), ("until",)),
+    "login": (("title", "account", "method"), ("note",)),
+    "readonly": (("title", "duration"), ("note",)),
+    "custom": (("title", "pieces", "reason"), ()),
+}
+
+
+def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict[str, Any] | None]:
+    """Validate optional (template, fields) against CARD_TEMPLATES; returns (None, None) when omitted."""
+    if template is None or template == "":
+        if fields is not None:
+            raise Refused("template_required: fields requires template")
+        return None, None
+    if not isinstance(template, str) or template not in CARD_TEMPLATES:
+        raise Refused(f"unknown_template: {template!r} (expected one of {', '.join(CARD_TEMPLATES)})")
+    if isinstance(fields, str):
+        try:
+            fields = json.loads(fields)
+        except json.JSONDecodeError as e:
+            raise Refused(f"invalid_template_fields: fields must be valid JSON ({e.msg})") from None
+    if not isinstance(fields, dict):
+        raise Refused("invalid_template_fields: fields must be a JSON object")
+    required, optional = CARD_TEMPLATES[template]
+    allowed = set(required) | set(optional)
+    for k in fields:
+        if k not in allowed:
+            raise Refused(f"unknown_template_field: {k} (allowed for {template}: {', '.join(sorted(allowed))})")
+    for req in required:
+        val = fields.get(req)
+        if val is None or val == "":
+            raise Refused(f"missing_template_field: {req} (required for {template})")
+    if template == "custom":
+        if not isinstance(fields.get("reason"), str) or not fields["reason"].strip():
+            raise Refused("missing_template_field: reason (required for custom)")
+        pieces = fields.get("pieces")
+        if not isinstance(pieces, list) or len(pieces) > 2:
+            raise Refused("invalid_custom_pieces: custom pieces must be a list of at most 2 items")
+        for i, p in enumerate(pieces):
+            if not isinstance(p, dict) or p.get("kind") not in CARD_KIT_PIECES:
+                raise Refused(
+                    f"invalid_custom_piece_kind: pieces[{i}].kind must be one of {', '.join(CARD_KIT_PIECES)}"
+                )
+    return template, fields
+
+
 def build_payload(args: argparse.Namespace, script_args: list[str],
                   env: dict | None = None) -> dict:
     """The POST /api/run/asks body, in the contract's field order. Fields the
@@ -1007,6 +1066,12 @@ def build_payload(args: argparse.Namespace, script_args: list[str],
     # A script ask's args are an argv the hub quotes itself, so its cap is read from [path, *args]
     # (the hub renders it as `bash x.sh ...`, which the simple-command rule would refuse).
     argv = [payload["script"]["path"], *script_args] if payload.get("kind") == "script" else None
+    tpl_name, tpl_fields = validate_card_template(
+        getattr(args, "template", None), getattr(args, "fields", None)
+    )
+    if tpl_name is not None:
+        payload["template"] = tpl_name
+        payload["fields"] = tpl_fields
     spent = build_spend(_spend_from_args(args), getattr(args, "no_spend", None),
                         payload.get("command") or "", argv=argv)
     if spent:
@@ -1176,6 +1241,12 @@ def build_question(args: argparse.Namespace, env: dict | None = None) -> dict:
         raise Refused("invalid_media: --caption and --pick go with --media")
     if getattr(args, "payout", None) is not None:
         body["payout"] = args.payout
+    tpl_name, tpl_fields = validate_card_template(
+        getattr(args, "template", None), getattr(args, "fields", None)
+    )
+    if tpl_name is not None:
+        body["template"] = tpl_name
+        body["fields"] = tpl_fields
     return body
 
 
@@ -2596,7 +2667,8 @@ def _mcp_namespace(a: dict) -> tuple[argparse.Namespace, list[str]]:
         env_key=env_keys, task=a.get("task") or None, session=a.get("session") or None,
         role=a.get("role") or None, project=a.get("project") or None, lane=a.get("lane") or None,
         dry_run=bool(a.get("dry_run")), json=False,
-        spend=None, no_spend=(a.get("no_spend") or None))
+        spend=None, no_spend=(a.get("no_spend") or None),
+        template=a.get("template") or None, fields=a.get("fields"))
     spend = a.get("spend") or None
     if spend is not None and not isinstance(spend, dict):
         raise Refused(f"invalid_spend: spend is an object with {', '.join(_SPEND_KEYS)}")
@@ -2659,7 +2731,8 @@ def _mcp_question_namespace(a: dict) -> argparse.Namespace:
         host=a.get("host") or None, task=a.get("task") or None,
         job=None if a.get("job") == "" else a.get("job"),
         dry_run=bool(a.get("dry_run")), json=False,
-        media=paths or None, caption=captions if any(captions) else None, pick=pick)
+        media=paths or None, caption=captions if any(captions) else None, pick=pick,
+        template=a.get("template") or None, fields=a.get("fields"))
 
 
 def _mcp_ask_ceo_group(arguments: dict, env: dict | None) -> dict:
@@ -3514,6 +3587,10 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--spend-budget", metavar="TEXT", help="one line: the budget this comes out of")
     sp.add_argument("--no-spend", metavar="REASON",
                     help="the command looks like spend but is not (e.g. a balance read); shown on the card")
+    c.add_argument("--template", choices=tuple(CARD_TEMPLATES),
+                   help="fixed Run card layout id (14 templates + custom)")
+    c.add_argument("--fields", metavar="JSON",
+                   help="JSON object of structured fields matching --template")
     c.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
     c.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
 
@@ -3554,6 +3631,10 @@ def _parser() -> argparse.ArgumentParser:
     q.add_argument("--role", help="your role (default: project_head on AGY, or CXO_ROLE / WORKER_ROLE)")
     q.add_argument("--project", help="project name shown on the sender pill (e.g. CnDrama)")
     q.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo)")
+    q.add_argument("--template", choices=tuple(CARD_TEMPLATES),
+                   help="fixed Run card layout id (14 templates + custom)")
+    q.add_argument("--fields", metavar="JSON",
+                   help="JSON object of structured fields matching --template")
     q.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
     q.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
 
