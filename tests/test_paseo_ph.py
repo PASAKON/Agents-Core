@@ -408,6 +408,8 @@ def test_agy_switched_on_needs_the_guards_and_adds_them(tmp_path):
                     ignore=shutil.ignore_patterns("app", "agy-hooks"))
     (root / "scripts" / "hub").mkdir()
     shutil.copy2(ROOT / "scripts" / "hub" / "with-org-db-env.sh", root / "scripts" / "hub")
+    (root / "tools").mkdir()
+    shutil.copy2(ROOT / "tools" / "agy_permit.py", root / "tools")
     probe = tmp_path / "probe.env"
     probe.write_text("PROBE=1\nORG_DB_URL=probe-not-a-url\n")
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path), "MOONIEX_ORG_DB_ENV": str(probe),

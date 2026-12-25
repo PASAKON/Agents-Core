@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Runs the script on stdin where it can do no harm, so that nobody has to allow it (CEO, 25 Dec 2026,
+# O-20261225-1640-a464; the rule is tools/agy_permit.py):
+#
+#   bash scripts/paseo/box.sh <<'BOX'
+#   <commands>
+#   BOX
+#
+# Inside: no network, no secret file, no variable of the caller, no other process, its own /tmp. HQ can be read;
+# only worktrees/, docs/plans, state/ph-briefs and Work/ can be written. 9 minutes, 1.5 GB of memory.
+# A missing part of the box is a refusal, never a run without the box.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+ROOT=${here%%/worktrees/*}
+HQ=$(cd "$ROOT/../.." && pwd -P)
+BRAIN=$HOME/.gemini/antigravity-cli/brain
+SHOTS=$HOME/.cache/ms-playwright
+LIMIT=${BOX_SECONDS:-540}
+
+[ $# -eq 0 ] || { echo "box: give the commands on stdin, not as arguments" >&2; exit 64; }
+command -v bwrap >/dev/null && command -v systemd-run >/dev/null || { echo "box: bwrap or systemd-run is missing; nothing ran" >&2; exit 69; }
+code=$(cat)
+[ -n "$code" ] || { echo "box: no commands on stdin" >&2; exit 64; }
+
+args=(
+  --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv
+  --proc /proc --dev /dev --tmpfs /tmp --tmpfs /run
+  --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib --symlink usr/lib64 /lib64
+  --dir /etc --dir /home/box
+  --setenv PATH "/opt/node-v22/bin:/usr/local/bin:/usr/bin:/bin"
+  --setenv HOME /home/box --setenv LANG C.UTF-8 --setenv TZ "${TZ:-Europe/Berlin}"
+  --setenv PLAYWRIGHT_BROWSERS_PATH "$SHOTS" --setenv PYTHONDONTWRITEBYTECODE 1
+  --setenv GIT_CONFIG_COUNT 1 --setenv GIT_CONFIG_KEY_0 safe.directory --setenv GIT_CONFIG_VALUE_0 "*"
+)
+for f in passwd group nsswitch.conf ld.so.cache ld.so.conf ld.so.conf.d alternatives fonts ssl/certs localtime mime.types; do
+  [ -e "/etc/$f" ] && args+=(--ro-bind "/etc/$f" "/etc/$f")
+done
+for d in /opt/node-v22 "$SHOTS" "$HOME/.fonts"; do
+  [ -d "$d" ] && args+=(--ro-bind "$d" "$d")
+done
+
+args+=(--ro-bind "$HQ" "$HQ")
+for d in "$ROOT/worktrees" "$ROOT/docs/plans" "$ROOT/state/ph-briefs" "$HQ/Work" "$BRAIN"; do
+  [ -d "$d" ] && args+=(--bind "$d" "$d")
+done
+for d in "$HQ/Work/LunarAgent"; do
+  [ -d "$d" ] && args+=(--ro-bind "$d" "$d")
+done
+[ -d "$HQ/Archive" ] && args+=(--tmpfs "$HQ/Archive")
+
+# Every file whose name says "secret" reads as empty. The names follow SECRET in tools/agy_permit.py. Left out: a link
+# (what it points to is in this list or not in the box) and a folder of another user that is closed to others, which
+# the box cannot open at all, having no capability.
+secrets() {
+  find "$1" \( -path "$HQ/Archive" -o -name node_modules -o -name .venv -o -name objects -path '*/.git/*' \
+    -o -type d ! -user "$(id -u)" ! -perm -o=x \) -prune -o \
+    -type f \( -iname '.env' -o -iname '.env.*' -o -iname '*.env' -o -iname '*.key' -o -iname '*.pem' -o -iname '*.p12' \
+    -o -iname '.git-credentials' -o -iname '.netrc' -o -iname 'rclone.conf' -o -iname 'credentials*.json' \
+    -o -iname '.credentials.json' -o -iname 'auth.json' -o -iname '*oauth-token' -o -iname 'org-coo.json' \) \
+    ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' -print0
+}
+lists=$(mktemp -d)
+trap 'rm -rf "$lists"' EXIT
+jobs=()
+for d in "$HQ"/* "$HQ"/.[!.]*; do
+  [ -e "$d" ] && [ ! -L "$d" ] || continue
+  secrets "$d" > "$lists/${#jobs[@]}" 2>"$lists/err.${#jobs[@]}" & jobs+=($!)
+done
+for k in "${!jobs[@]}"; do
+  # A file that a running job removes meanwhile is no error; anything else is.
+  wait "${jobs[$k]}" || ! grep -qv 'No such file or directory' "$lists/err.$k" \
+    || { echo "box: the search for secret files failed; nothing ran" >&2; exit 69; }
+done
+while IFS= read -r -d '' f; do
+  [ -e "$f" ] && args+=(--ro-bind /dev/null "$f")
+done < <(cat "$lists"/[0-9]*)
+rm -rf "$lists"
+trap - EXIT
+
+case "$PWD/" in "$HQ"/*) dir=$PWD ;; *) dir=$ROOT ;; esac
+args+=(--chdir "$dir")
+
+exec systemd-run --scope --quiet --collect -p MemoryMax=1500M -p MemorySwapMax=0 -p CPUWeight=20 -p TasksMax=400 -- \
+  timeout --kill-after=5 "$LIMIT" bwrap "${args[@]}" -- /bin/bash -c "$code" </dev/null

@@ -21,6 +21,9 @@ import threading
 
 import ph_pointer
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
+import agy_permit  # noqa: E402
+
 OPENS_SESSION = {"session/new", "session/load", "session/resume", "session/fork"}
 OTHER_MODES = {"accept-edits", "plan", "auto"}
 
@@ -154,8 +157,35 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
     return child.wait()
 
 
+def answered_by_rule(line: bytes):
+    """AGY's question "may I run this?" gets its answer here, by tools/agy_permit.py, and never becomes a button
+    (CEO, O-20261225-1640-a464). The hook has refused before what may not run, so a question that comes here and is
+    refused is one the hook did not see. What cannot be read is refused."""
+    try:
+        msg = json.loads(line)
+        if not isinstance(msg, dict) or msg.get("method") != "session/request_permission":
+            return line, None
+    except ValueError:
+        return line, None
+    if not agy_permit.switched_on():
+        return line, None
+    want, params = "reject_once", msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    try:
+        call = params["toolCall"]
+        why = agy_permit.refusal(str(call.get("name") or ""), call["rawInput"], os.getcwd(), os.environ.get("CXO_ROLE", ""))
+        want = "reject_once" if why else "allow_once"
+        name = str(call.get("name"))
+    except (KeyError, TypeError, AttributeError):
+        name = "?"
+    print(f"agy-permit: {want} {name[:40]}", file=sys.stderr, flush=True)
+    options = params.get("options") if isinstance(params.get("options"), list) else []
+    pick = next((o.get("optionId") for o in options if isinstance(o, dict) and o.get("kind") == want), None)
+    outcome = {"outcome": "selected", "optionId": pick} if pick else {"outcome": "cancelled"}
+    return None, {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"outcome": outcome}}
+
+
 def main() -> int:
-    return run(sys.argv[1:], ph_pointer.text(agy=True))
+    return run(sys.argv[1:], ph_pointer.text(agy=True), from_agent=answered_by_rule)
 
 
 if __name__ == "__main__":

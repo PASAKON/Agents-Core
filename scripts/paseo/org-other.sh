@@ -184,7 +184,7 @@ unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
 if [ -n "${ORG_PASEO_CLEVEL:-}" ] && [ "$ROLE" = cto ]; then
   export CTO_SESSION=1 CTO_SESSION_ID="$CXO_SESSION_ID"
 fi
-export ORG_PASEO=1
+export ORG_PASEO=1 ORG_PASEO_HOME="$home"
 HOST_KEY="$("$ORG_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
 if [ -n "$HOST_KEY" ] && [ -n "$ROLE" ] && [ -n "${CXO_SESSION_ID:-}" ]; then
   (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
