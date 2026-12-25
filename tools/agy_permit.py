@@ -28,7 +28,8 @@ REPO = Path(__file__).resolve().parents[1]
 ROOT = Path(str(REPO).split("/worktrees/")[0])
 HQ = ROOT.parents[1]
 BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
-READS = (HQ, Path("/tmp"), BRAIN, BRAIN.parent / "builtin", Path("/usr/share"), Path.home() / ".fonts")
+APP_BRAIN = Path.home() / ".gemini" / "antigravity" / "brain"      # the AGY app's own rooms, on the Mac: read only
+READS = (HQ, Path("/tmp"), BRAIN, APP_BRAIN, BRAIN.parent / "builtin", Path("/usr/share"), Path.home() / ".fonts")
 WRITES = (ROOT / "worktrees", ROOT / "docs" / "plans", ROOT / "state" / "ph-briefs", HQ / "Work", BRAIN)
 KEEP = (HQ / "Work" / "LunarAgent",)       # inside WRITES, but not a room's
 SOMPONG = HQ / "Projects" / "MoonieX" / "SomPong"
@@ -213,6 +214,8 @@ def ceo_ids() -> set[str]:
 
 
 def not_family(real: Path) -> None:
+    if _in(real, (HQ / "Projects" / "MoonieX" / "ComfyRunpod" / "studio" / "data",)):
+        raise No("the studio's pictures are not for a room to look at")
     state, memory, media = (Path(os.path.realpath(f)) for f in FAMILY)
     if _in(real, (state, memory)) or real == media:
         raise No("the chats and the memory of SomPong are for Claude only")
@@ -493,7 +496,7 @@ def simple(words: list[str], cwd: str, role: str) -> str:
         org_python(rest, cwd, role)
         return cwd
     if prog == "cd":
-        if len(rest) != 1 or not _in(_real(rest[0], cwd), (HQ, BRAIN)):
+        if len(rest) != 1 or not _in(_real(rest[0], cwd), (HQ, BRAIN, APP_BRAIN)):
             raise No("cd goes to one folder inside HQ")
         return str(_real(rest[0], cwd))
     if prog in ("echo", "printf"):

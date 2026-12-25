@@ -334,3 +334,49 @@ exit 7"""
     done = subprocess.run(["bash", BOX], input=code, capture_output=True, text=True,
                           env={**os.environ, "SECRET_X": "1"}, timeout=180)
     assert (done.returncode, done.stdout.split()) == (7, ["no-home", "no-write", "no-secret", "no-net", "no-env", "no-family", "work"]), done.stderr
+
+
+# ---------------------------------------------------------------- the box on the Mac
+
+MAC_BOX = REPO / "scripts" / "paseo" / "box-mac.sh"
+
+
+def _mac_rules(tmp_path, *ports) -> str:
+    core = tmp_path / "HQ" / "Agents" / "Core"
+    core.mkdir(parents=True)
+    done = subprocess.run(["bash", str(MAC_BOX), "--profile", str(core), "/private/t", *ports], capture_output=True, text=True,
+                          env={**os.environ, "HOME": "/Users/x"})
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def test_the_mac_box_rules(tmp_path):
+    rules = _mac_rules(tmp_path, "9223", "18789")
+    assert rules.count("(") == rules.count(")") and "$" not in re.sub(r'#"[^"]*"', "", rules)
+    at = rules.index
+    # The last rule that fits wins: closed first, then what is open, then the secrets.
+    assert at("(deny network*)") < at('(remote ip "localhost:*")') < at("localhost:9223") < at("localhost:18789")
+    assert at('(deny file-read-data (subpath "/Users/x")') < at("(allow file-read-data")
+    assert at("(deny file-write*)") < at("(allow file-write*") < at("(deny file-write-unlink") \
+        < at('(allow file-write* (subpath "/private/t"))') < at("(deny file-read-data file-write*")
+    for closed in ("appleevent-send", "lsopen", "job-creation", "studio/data"):
+        assert closed in rules[at("(deny network*)"):]
+
+
+def test_the_mac_box_hides_what_the_rule_calls_a_secret(tmp_path):
+    rules = _mac_rules(tmp_path)
+    names = re.findall(r'\(regex #"([^"]+)"\)', rules[rules.index("(deny file-read-data file-write*"):])
+    for name in (".env", ".env.local", "a.env", "a.key", "a.pem", "a.p12", ".git-credentials", ".netrc", "rclone.conf",
+                 "credentials-x.json", ".credentials.json", "auth.json", "x-oauth-token", "org-coo.json"):
+        assert any(re.search(n, f"/HQ/x/{name}") for n in names), name
+
+
+def test_the_mac_box_refuses_a_path_that_ends_a_string(tmp_path):
+    core = tmp_path / 'a"b' / "Agents" / "Core"
+    core.mkdir(parents=True)
+    done = subprocess.run(["bash", str(MAC_BOX), "--profile", str(core), "/t"], capture_output=True, text=True)
+    assert done.returncode != 0 and not done.stdout
+
+
+def test_the_studio_is_not_read():
+    assert "studio" in no("cat ../../Projects/MoonieX/ComfyRunpod/studio/data/a.json")
