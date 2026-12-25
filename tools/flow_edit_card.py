@@ -141,6 +141,15 @@ class Runner:
                 if on_output is not None:
                     on_output(out_line)
                 print(out_line, flush=True)
+                # Send ACK for a reserve row ONLY AFTER on_output succeeded (local ledger fsynced).
+                if out_line.startswith("LEDGER_ROW "):
+                    try:
+                        row = json.loads(out_line[len("LEDGER_ROW "):].strip())
+                    except Exception:
+                        row = None
+                    if isinstance(row, dict) and row.get("event") == "reserve":
+                        self.proc.stdin.write(f"ACK {row.get('output', '')}\n")
+                        self.proc.stdin.flush()
                 continue
             if "error" in reply:
                 raise RuntimeError(reply["error"])
@@ -261,6 +270,11 @@ def main(argv: list[str] | None = None, runner=None, live_path: Path = LIVE_LEDG
                     streamed_bal_before[0] = bb
                 # Any new click resets known balance_after until re-read.
                 streamed_bal_after[0] = None
+            elif row.get("event") == "aborted":
+                # Aborted before click: subtract the matching reserve so it is not logged as spent.
+                p = row.get("price")
+                if isinstance(p, int) and p > 0:
+                    live_reserved[0] = max(0, live_reserved[0] - p)
             elif row.get("event") in ("done", "failed", "unknown") and "balance_after" in row:
                 ba = row.get("balance_after")
                 streamed_bal_after[0] = ba if isinstance(ba, int) else None
@@ -272,28 +286,17 @@ def main(argv: list[str] | None = None, runner=None, live_path: Path = LIVE_LEDG
         code = 2
         try:
             # Forward ONLY parsed, validated values; never forward card argv.
-            try:
-                code = int(r.call(
-                    "run",
-                    on_output=_append_local_row,
-                    folder=folder,
-                    script_sha256=script_sha,
-                    max_credits=a.max_credits,
-                    resolution=a.resolution,
-                    dry_run=bool(a.dry_run),
-                    input_dir=a.input_dir,
-                ))
-            except TypeError:
-                # Backwards-compat for simple fakes that do not accept on_output
-                code = int(r.call(
-                    "run",
-                    folder=folder,
-                    script_sha256=script_sha,
-                    max_credits=a.max_credits,
-                    resolution=a.resolution,
-                    dry_run=bool(a.dry_run),
-                    input_dir=a.input_dir,
-                ))
+            # Exactly one run call (no TypeError fallback).
+            code = int(r.call(
+                "run",
+                on_output=_append_local_row,
+                folder=folder,
+                script_sha256=script_sha,
+                max_credits=a.max_credits,
+                resolution=a.resolution,
+                dry_run=bool(a.dry_run),
+                input_dir=a.input_dir,
+            ))
             pulled = r.call("list", folder=folder)
             for entry in pulled:
                 name = entry["name"]

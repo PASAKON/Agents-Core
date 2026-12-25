@@ -144,13 +144,25 @@ def _emit_ledger_row(ledger_path: Path, entry: dict[str, Any], *, fail_on_print:
 
 
 def _ledger_summary(rows: list[dict[str, Any]]) -> tuple[set[str], int]:
-    """Return (outputs already reserved/clicked, total credits reserved-or-spent)."""
+    """Return (outputs already reserved/clicked, total credits reserved-or-spent).
+
+    A reserve row paired with an ``aborted`` row (matching ``reserve_id``) was never
+    confirmed or clicked, so it is neither counted as spent nor marked as seen.
+    """
+    aborted_ids = {
+        str(r.get("reserve_id"))
+        for r in rows
+        if r.get("event") == "aborted" and r.get("reserve_id")
+    }
     seen: set[str] = set()
     total = 0
     for row in rows:
         event = row.get("event")
         output = str(row.get("output") or "")
         if event == "reserve" and output:
+            rid = row.get("reserve_id")
+            if rid and str(rid) in aborted_ids:
+                continue
             seen.add(output)
             price = row.get("price")
             if isinstance(price, int) and price > 0:
@@ -189,6 +201,7 @@ def run_job(
     input_dir: Path,
     out_dir: Path,
     backend: FlowEditBackend,
+    confirm_reserve=None,
 ) -> dict[str, Any]:
     """Run 1..4 Flow Video Edits with strict pre-click pricing, fsync reserve, and balance checks.
 
@@ -274,8 +287,10 @@ def run_job(
 
             # Write and fsync the reserve and stream LEDGER_ROW BEFORE the single click site.
             # If emitting/printing fails, DO NOT click.
+            reserve_id = f"{clip.output_name}:{time.time_ns()}"
             reserve_row = {
                 "event": "reserve",
+                "reserve_id": reserve_id,
                 "output": clip.output_name,
                 "input": clip.input_name,
                 "input_sha256": clip.input_sha256,
@@ -292,6 +307,26 @@ def run_job(
                 exit_code = 2
                 stop_reason = "reserve_emit_failed"
                 break
+
+            # Wait for Contabo's ACK (after local fsync) before clicking.
+            if confirm_reserve is not None:
+                try:
+                    confirmed = bool(confirm_reserve(reserve_row))
+                except Exception:
+                    confirmed = False
+                if not confirmed:
+                    _emit_ledger_row(ledger_path, {
+                        "event": "aborted",
+                        "reserve_id": reserve_id,
+                        "output": clip.output_name,
+                        "price": price,
+                        "reason": "reserve_not_confirmed",
+                        "ts": time.time(),
+                    })
+                    print(f"ABORT_RESERVE_NOT_CONFIRMED {clip.output_name}", flush=True)
+                    exit_code = 2
+                    stop_reason = "reserve_not_confirmed"
+                    break
 
             already_seen.add(clip.output_name)
             reserved_total += price
@@ -664,6 +699,14 @@ def other_flow_job() -> bool:
     return False
 
 
+def _stdin_confirm_reserve(row: dict[str, Any]) -> bool:
+    """Wait for exact ``ACK <output_name>`` on stdin; EOF or mismatch means no click."""
+    line = sys.stdin.readline()
+    if not line:
+        return False
+    return line.rstrip("\r\n") == f"ACK {row.get('output', '')}"
+
+
 def edit_main(argv: list[str]) -> int:
     # argv: [folder, max_credits, resolution, dry_run_flag, input_dir]
     folder = Path(argv[0])
@@ -681,6 +724,7 @@ def edit_main(argv: list[str]) -> int:
         input_dir=input_dir,
         out_dir=folder / "out",
         backend=PlaywrightFlowEditBackend(),
+        confirm_reserve=None if dry_run else _stdin_confirm_reserve,
     )
     (folder / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print("FLOW_EDIT_SUMMARY " + json.dumps(summary, ensure_ascii=False), flush=True)
@@ -734,16 +778,54 @@ def serve() -> None:
             input_dir = str(q["input_dir"])
             child = subprocess.Popen(
                 [sys.executable, "-u", str(script), "edit", str(folder), str(max_credits), resolution, dry_flag, input_dir],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, encoding="utf-8", errors="replace",
                 env=dict(os.environ, PYTHONIOENCODING="utf-8"),
             )
             (folder / "pid").write_text(str(child.pid))
+            conn_broken = False
+
+            def _close_child_stdin() -> None:
+                if child.stdin and not child.stdin.closed:
+                    try:
+                        child.stdin.close()
+                    except OSError:
+                        pass
+
             for line in child.stdout:
-                try:
-                    print(json.dumps({"output": line.rstrip()}), flush=True)
-                except (BrokenPipeError, OSError):
-                    pass
+                stripped = line.rstrip("\r\n")
+                if not conn_broken:
+                    try:
+                        print(json.dumps({"output": stripped}), flush=True)
+                    except (BrokenPipeError, OSError):
+                        conn_broken = True
+                        _close_child_stdin()
+                is_reserve = False
+                if stripped.startswith("LEDGER_ROW "):
+                    try:
+                        row_obj = json.loads(stripped[len("LEDGER_ROW "):].strip())
+                        is_reserve = row_obj.get("event") == "reserve"
+                    except Exception:
+                        is_reserve = False
+                if is_reserve:
+                    if conn_broken:
+                        _close_child_stdin()
+                        continue
+                    try:
+                        ack_line = sys.stdin.readline()
+                    except OSError:
+                        ack_line = ""
+                    if not ack_line:
+                        conn_broken = True
+                        _close_child_stdin()
+                        continue
+                    if child.stdin and not child.stdin.closed:
+                        try:
+                            child.stdin.write(ack_line)
+                            child.stdin.flush()
+                        except (BrokenPipeError, OSError):
+                            _close_child_stdin()
+            _close_child_stdin()
             return child.wait()
         if verb == "list":
             files: dict[str, Path] = {}

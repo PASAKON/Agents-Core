@@ -290,7 +290,7 @@ def test_card_main_pins_hashes_and_writes_credit_ledger(tmp_path: Path, monkeypa
         def __init__(self) -> None:
             self.calls: list[tuple[str, dict]] = []
 
-        def call(self, verb: str, **args):
+        def call(self, verb: str, on_output=None, **args):
             self.calls.append((verb, args))
             if verb == "lock":
                 return True
@@ -536,4 +536,203 @@ def test_output_matching_input_sha_is_unknown_and_stops(tmp_path: Path) -> None:
     rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines()]
     assert [r["event"] for r in rows] == ["reserve", "unknown"]
     assert rows[-1]["reason"] == "output_matches_input"
+
+
+def test_callback_typeerror_causes_exit_2_and_exactly_one_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(flow_edit_card, "WORK_ROOT", tmp_path)
+    job_file = tmp_path / "job.json"
+    job_bytes = json.dumps({
+        "clips": [{
+            "input": "in_1.mp4",
+            "input_sha256": SYNTH_SHA,
+            "output": "out_1.mp4",
+            "prompt": "test prompt",
+            "project_id": SYNTH_PROJECT,
+        }]
+    }).encode("utf-8")
+    job_file.write_bytes(job_bytes)
+    job_sha = hashlib.sha256(job_bytes).hexdigest()
+    live_ledger = tmp_path / "credit-ledger.jsonl"
+    live_ledger.write_text("", encoding="utf-8")
+    run_calls = []
+
+    class TypeErrorRunner:
+        def call(self, verb: str, on_output=None, **args):
+            if verb == "lock":
+                return True
+            if verb == "put":
+                return hashlib.sha256(base64.b64decode(args["data"])).hexdigest()
+            if verb == "run":
+                run_calls.append(args)
+                # Invalid JSON line causes callback error if TypeError raised inside it.
+                raise TypeError("simulated callback TypeError")
+            raise AssertionError(verb)
+
+        def close(self) -> None:
+            pass
+
+    rc = flow_edit_card.main([
+        "--max-credits", "24",
+        "--job", str(job_file),
+        "--job-sha256", job_sha,
+        "--ledger", str(tmp_path / "ledger.jsonl"),
+        "--dest", str(tmp_path / "dest"),
+        "--channel", "ch1",
+        "--purpose", "test",
+        "--task", "t1",
+        "--who", "cto-test",
+    ], runner=TypeErrorRunner(), live_path=live_ledger)
+    assert rc == 2
+    assert len(run_calls) == 1
+
+
+def test_confirm_reserve_ack_and_eof_and_not_counted(tmp_path: Path) -> None:
+    # ACK given -> one click
+    b_ok = FakeBackend(balances=[100, 82], prices=[18])
+    ledger_ok = tmp_path / "ok_ledger.jsonl"
+    s_ok = flow_edit.run_job(
+        flow_edit.EditJob(clips=(_clip(),)),
+        max_credits=50,
+        ledger_path=ledger_ok,
+        dry_run=False,
+        resolution="720p",
+        input_dir=tmp_path / "inputs",
+        out_dir=tmp_path / "out_ok",
+        backend=b_ok,
+        confirm_reserve=lambda row: True,
+    )
+    assert s_ok["exit"] == 0
+    assert b_ok.clicked == ["out_1.mp4"]
+
+    # EOF / False -> no click, aborted row written, NOT counted as spent or seen
+    b_eof = FakeBackend(balances=[100], prices=[18])
+    ledger_eof = tmp_path / "eof_ledger.jsonl"
+    s_eof = flow_edit.run_job(
+        flow_edit.EditJob(clips=(_clip(),)),
+        max_credits=50,
+        ledger_path=ledger_eof,
+        dry_run=False,
+        resolution="720p",
+        input_dir=tmp_path / "inputs",
+        out_dir=tmp_path / "out_eof",
+        backend=b_eof,
+        confirm_reserve=lambda row: False,
+    )
+    assert s_eof["exit"] == 2
+    assert s_eof["stop_reason"] == "reserve_not_confirmed"
+    assert s_eof["run_reserved"] == 0
+    assert s_eof["ledger_reserved_total"] == 0
+    assert b_eof.clicked == []
+    rows = [json.loads(ln) for ln in ledger_eof.read_text(encoding="utf-8").splitlines()]
+    assert [r["event"] for r in rows] == ["reserve", "aborted"]
+
+    # Second run sees the aborted pair and does NOT skip or charge the unclicked clip
+    b_retry = FakeBackend(balances=[100, 82], prices=[18])
+    s_retry = flow_edit.run_job(
+        flow_edit.EditJob(clips=(_clip(),)),
+        max_credits=50,
+        ledger_path=ledger_eof,
+        dry_run=False,
+        resolution="720p",
+        input_dir=tmp_path / "inputs",
+        out_dir=tmp_path / "out_retry",
+        backend=b_retry,
+        confirm_reserve=lambda row: True,
+    )
+    assert s_retry["exit"] == 0
+    assert s_retry["skipped"] == []
+    assert b_retry.clicked == ["out_1.mp4"]
+
+
+def test_real_serve_subprocess_ack_and_eof_pipes(tmp_path: Path) -> None:
+    """Exercise real tools/flow_edit.py serve() pipes with a fake msvcrt and fake edit child."""
+    import subprocess
+    import sys
+
+    serve_src = (flow_edit_card.ROOT / "tools/flow_edit.py").read_text(encoding="utf-8")
+    folder = tmp_path / "jobfolder"
+    (folder / "tools").mkdir(parents=True)
+    fake_child = tmp_path / "fake_child.py"
+    fake_child.write_text(
+        "import json, sys\n"
+        "row = {'event': 'reserve', 'output': 'out_1.mp4', 'price': 18}\n"
+        "print('LEDGER_ROW ' + json.dumps(row), flush=True)\n"
+        "ack = sys.stdin.readline().rstrip('\\r\\n')\n"
+        "if ack == 'ACK out_1.mp4':\n"
+        "    print('CLICKED', flush=True)\n"
+        "    sys.exit(0)\n"
+        "else:\n"
+        "    print('NO_CLICK', flush=True)\n"
+        "    sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    child_bytes = fake_child.read_bytes()
+    child_sha = hashlib.sha256(child_bytes).hexdigest()
+    (folder / "tools" / "flow_edit.py").write_bytes(child_bytes)
+
+    harness = (
+        "import sys, types\n"
+        "from pathlib import Path\n"
+        "import tools.flow_edit as fe\n"
+        "sys.modules['msvcrt'] = types.SimpleNamespace(LK_NBLCK=1, locking=lambda fd, mode, n: None)\n"
+        "fe.other_flow_job = lambda: False\n"
+        f"orig_path = fe.Path\n"
+        f"def _p(x):\n"
+        f"    return orig_path({str(tmp_path / 'lockroot')!r}) if str(x) == r'C:\\mooniex\\flowcard' else orig_path(x)\n"
+        "fe.Path = _p\n"
+        "fe.serve()\n"
+    )
+
+    def _run_case(send_ack: bool) -> tuple[int, list[str]]:
+        proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", harness],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=str(flow_edit_card.ROOT),
+        )
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(json.dumps({"verb": "lock"}) + "\n")
+        proc.stdin.flush()
+        assert json.loads(proc.stdout.readline())["result"] is True
+
+        proc.stdin.write(json.dumps({
+            "verb": "run",
+            "folder": str(folder),
+            "script_sha256": child_sha,
+            "max_credits": 24,
+            "resolution": "720p",
+            "dry_run": False,
+            "input_dir": str(tmp_path / "inputs"),
+        }) + "\n")
+        proc.stdin.flush()
+        outputs: list[str] = []
+        result_code = None
+        while True:
+            msg = json.loads(proc.stdout.readline())
+            if "output" in msg:
+                outputs.append(msg["output"])
+                if msg["output"].startswith("LEDGER_ROW "):
+                    if send_ack:
+                        proc.stdin.write("ACK out_1.mp4\n")
+                        proc.stdin.flush()
+                    else:
+                        proc.stdin.close()
+                        break
+            else:
+                result_code = msg["result"]
+                break
+        if send_ack:
+            proc.stdin.close()
+        rc = proc.wait(timeout=10)
+        assert rc == 0
+        return (result_code if result_code is not None else -1), outputs
+
+    code_ack, out_ack = _run_case(send_ack=True)
+    assert code_ack == 0
+    assert "CLICKED" in out_ack
+
+    code_eof, out_eof = _run_case(send_ack=False)
+    assert "CLICKED" not in out_eof
+
 

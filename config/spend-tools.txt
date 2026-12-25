@@ -77,8 +77,8 @@ scripts/champa/champa_paid.py --max-credits
 
 # Flow Video Edit card: edits 1-4 clips from a sha256-pinned job file using this commit's flow_edit.py
 # (sha256-checked on winbox before exec; holds C:\mooniex\flowcard\exclusive.lock). Reads Flow's own
-# live credit cost after typing the prompt, fsyncs the reserve to the per-job ledger before the single
-# click site, counts every clicked clip at its full price even on failure, checks balance before/after,
-# and stops if balance drop > price or cap would be exceeded. Worst case on SIGKILL mid-click: one
-# in-flight clip already clicked may finish on Flow at its quoted price (no retry, no next clip).
+# live credit cost after typing the prompt, fsyncs the reserve locally on Contabo and sends ACK before
+# the single click site, counts every clicked clip at its full price even on failure, checks balance
+# before/after and stops if balance drop > price or cap would be exceeded. Worst case after a lost
+# connection: the one clip already confirmed may finish on Flow at its quoted price (no retry, no next clip).
 tools/flow_edit_card.py --max-credits
