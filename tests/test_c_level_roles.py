@@ -283,9 +283,9 @@ def test_no_role_pins_a_claude_version() -> None:
 
 @pytest.mark.parametrize("role_name,persona", [
     ("cto", "Kavin"), ("cmo", "Ging"), ("coo", "SomPong"),
-    ("cfo", ""), ("cgo", ""), ("project_head", ""), ("no_such_role", ""),
+    ("cfo", ""), ("cgo", "Hoo Lee Sheet"), ("project_head", ""), ("no_such_role", ""),
 ])
-def test_persona_for_names_the_three_personas_only(role_name: str, persona: str) -> None:
+def test_persona_for_names_the_personas_only(role_name: str, persona: str) -> None:
     # CEO 2026-10-14: session names "<HOST> <ROLE> (<Name>) #<id>"
     assert config.persona_for(role_name) == persona
 
