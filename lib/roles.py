@@ -151,3 +151,51 @@ CHROME_TOOLS: tuple[str, ...] = tuple((
     "mcp__claude-in-chrome__select_browser "
     "mcp__claude-in-chrome__switch_browser"
 ).split())
+
+
+def parse_spawned_by(raw: str) -> tuple[str, str] | None:
+    """Parse `<prefix>:<lane>:<sid>` from a `.spawned_by` file -> (lane, sid), else None."""
+    parts = (raw or "").strip().split(":")
+    if len(parts) != 3 or parts[0] not in ("cxo", "clevel"):
+        return None
+    lane, sid = parts[1].strip().lower(), parts[2].strip()
+    if lane not in c_level_roles() or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", sid):
+        return None
+    return lane, sid
+
+
+def current_lane_clevel(lane: str, locks_dir=None) -> str | None:
+    """Return the single active C-level session id for `lane`, or None.
+
+    Checks `<locks_dir>/<lane>-active` first; otherwise inspects `<lane>-*.lock`
+    and `<lane>-*.paseo`. Returns None when 0 or 2+ sessions of that lane are
+    live. Never falls back to another lane.
+    """
+    from pathlib import Path
+    lane_key = (lane or "").strip().lower()
+    if lane_key not in c_level_roles():
+        return None
+    d = Path(locks_dir) if locks_dir is not None else (Path(__file__).resolve().parent.parent / "state" / "locks")
+    if not d.is_dir():
+        return None
+
+    def _has_marker(sid: str) -> bool:
+        return (d / f"{lane_key}-{sid}.lock").is_file() or (d / f"{lane_key}-{sid}.paseo").is_file()
+
+    active_path = d / f"{lane_key}-active"
+    if active_path.is_file():
+        try:
+            active_sid = active_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            active_sid = ""
+        if active_sid and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", active_sid) and _has_marker(active_sid):
+            return active_sid
+
+    live: set[str] = set()
+    prefix = f"{lane_key}-"
+    for suffix in (".lock", ".paseo"):
+        for path in d.glob(f"{prefix}*{suffix}"):
+            sid = path.name[len(prefix):-len(suffix)]
+            if sid and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", sid):
+                live.add(sid)
+    return next(iter(live)) if len(live) == 1 else None

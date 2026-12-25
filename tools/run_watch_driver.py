@@ -126,9 +126,12 @@ def ph_snapshot(host, now, *, dry_run=False):
                     continue
                 session['project'] = project or session.get('charter') or sid
                 shell_marker = rename_service.LOCKS_DIR / f'project_head-{sid}.shell'
-                owner = rename_service._read(f'project_head-{sid}.spawned_by').split(':')
-                if len(owner) == 3:
-                    session.update(lane=owner[1], owner=f'{owner[1]}-{owner[2]}')
+                from lib.roles import current_lane_clevel, parse_spawned_by
+                parsed_owner = parse_spawned_by(rename_service._read(f'project_head-{sid}.spawned_by'))
+                if parsed_owner is not None:
+                    lane, _old_owner = parsed_owner
+                    cur_owner = current_lane_clevel(lane, rename_service.LOCKS_DIR)
+                    session.update(lane=lane, owner=f'{lane}-{cur_owner}' if cur_owner else None)
                 if any(r['session_id'] == session['session_id'] and r['host'] == host
                        and r['brain'] != 'claude-native' for r in rows):
                     continue

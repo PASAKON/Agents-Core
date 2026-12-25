@@ -383,7 +383,10 @@ if locks_dir.exists():
         except OSError: pass
     for p in locks_dir.glob("project_head-*.spawned_by*"):
         sid = p.name.split("project_head-", 1)[1].split(".")[0]
-        try: owners_map[sid] = p.read_text(encoding="utf-8", errors="replace").strip()
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace").strip()
+            parts = raw.split(":")
+            owners_map[sid] = f"lane: {parts[1].upper()}" if len(parts) == 3 and parts[1] else raw
         except OSError: pass
     for p in locks_dir.glob("*.uuid"):
         try:
