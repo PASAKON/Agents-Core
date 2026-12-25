@@ -8,6 +8,7 @@
 #
 # Inside: no network, no secret file, no variable of the caller, no other process, its own /tmp. HQ can be read;
 # only worktrees/, docs/plans, state/ph-briefs and Work/ can be written. 9 minutes, 1.5 GB of memory.
+# On the Mac: box-mac.sh, up to an hour, for renders.
 # A missing part of the box is a refusal, never a run without the box.
 set -euo pipefail
 
@@ -20,12 +21,13 @@ SHOTS=$HOME/.cache/ms-playwright
 LIMIT=${BOX_SECONDS:-540}
 
 [ $# -eq 0 ] || { echo "box: give the commands on stdin, not as arguments" >&2; exit 64; }
+code=$(cat)
+[ -n "$code" ] || { echo "box: no commands on stdin" >&2; exit 64; }
+[ "$(uname -s)" != Darwin ] || exec /bin/bash "$here/scripts/paseo/box-mac.sh" "$code" "$ROOT" "${BOX_SECONDS:-3600}"
 # The COO's user may not make a scope of its own; its room has a memory limit already.
 limit=(systemd-run --scope --quiet --collect -p MemoryMax=1500M -p MemorySwapMax=0 -p CPUWeight=20 -p TasksMax=400 --)
 [ "$(id -u)" -eq 0 ] || limit=()
 command -v bwrap >/dev/null && command -v "${limit[0]:-bwrap}" >/dev/null || { echo "box: bwrap or systemd-run is missing; nothing ran" >&2; exit 69; }
-code=$(cat)
-[ -n "$code" ] || { echo "box: no commands on stdin" >&2; exit 64; }
 
 args=(
   --unshare-all --die-with-parent --new-session --cap-drop ALL --clearenv
