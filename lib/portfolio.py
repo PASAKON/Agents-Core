@@ -1245,14 +1245,14 @@ def _ph_state(project, row, busy, pending) -> str:
 
 
 def _ph_name_lane(name) -> tuple[str | None, str]:
-    """(project name, lane) from a PH session name `<emoji> PH#<id3> (<LANE>) - <Project>`; (None, "other")
-    for a name that is not one. The lane is a C-level role from lib/roles.py, else "other"."""
+    """(project name, lane) from a PH session name `<emoji> <Position>#<id3> (<LANE>) - <Project>`;
+    (None, "other") for a name that is not one. The lane is a C-level role from lib/roles.py, else "other"."""
     from lib import roles, session_names
-    m = session_names.PH_NAME_RE.match(session_names.split_name(name or "")[2])
+    m = session_names.match_ph_name(session_names.split_name(name or "")[2])
     if not m:
         return None, "other"
     lane = (m.group("lane") or "").lower()
-    proj = _cut((m.group("proj") or m.group("text") or "").strip(), MAX_PH_NAME)
+    proj = _cut((m.group("proj") or m.groupdict().get("text") or "").strip(), MAX_PH_NAME)
     return proj.strip() or None, lane if lane in roles.c_level_roles() else "other"
 
 

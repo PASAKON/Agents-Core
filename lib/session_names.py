@@ -49,6 +49,16 @@ HEAD_MAX = 10
 # lib.config.head_short() reads `short:` in config/projects.yaml first.
 HEAD_SHORT = {"OrgRestructure": "Org", "SpendGuard": "Spend", "BlackLiquidity": "BlackLiq",
               "MimiPage": "Mimi"}
+# Position shown in a Project Head's room name (CEO 2026-12-25, O-20261225-1441-8411).
+# Projects without an entry keep "PH".
+PH_POSITIONS = {
+    "BlackLiquidity": "Editor",
+    "MyPasakon": "Editor",
+    "CtoTools": "Dev",
+    "CtoDesk": "Support",
+}
+PH_POSITION_WORDS = ("PH", "Editor", "Dev", "Researcher", "Support", "Ops")
+_PH_POS_ALT = "|".join(w for w in PH_POSITION_WORDS if w != "PH")
 LIGHTS = ("\U0001F7E2", "\U0001F7E1", "\U0001F534", "⚪")   # Watch: 🟢 running, 🟡 quiet, 🔴 failed or dead, ⚪ idle
 HOST_EMOJI = {"mac": "\U0001F4BB", "contabo": "\U0001F310", "winbox": "\U0001F5A5️"}
 # one leading host emoji, with or without U+FE0F, and the spaces after it; a state
@@ -71,6 +81,34 @@ def windows_safe(text: str, limit: int | None = None) -> str:
 PH_NAME_RE = re.compile(
     r"^[\W_]*PH#(?P<id3>[0-9a-f]{3}) "
     r"(?:\((?P<lane>[A-Z]{3})\)(?: - (?P<proj>.*?))?(?: — (?P<otopic>.*))?|(?P<text>(?!\()\S.*))$")
+# Position form (CEO 2026-12-25): "Editor#1ec (CMO) - BlackLiquidity[ — topic]".
+# Requires "(<LANE>)" so "Dev#49b Org: job" and "Ops#49b ..." still parse as workers.
+PH_POS_NAME_RE = re.compile(
+    rf"^[\W_]*(?P<pos>{_PH_POS_ALT})#(?P<id3>[0-9a-f]{{3}}) "
+    r"\((?P<lane>[A-Z]{3})\)(?: - (?P<proj>.*?))?(?: — (?P<otopic>.*))?$")
+
+
+def match_ph_name(body: str):
+    """Match either the legacy PH#... form or the position <Position>#... (<LANE>) form."""
+    return PH_NAME_RE.match(body) or PH_POS_NAME_RE.match(body)
+
+
+def ph_position(projects) -> str:
+    """Return the configured position for `projects`, or "PH" when none/mixed."""
+    if isinstance(projects, str):
+        items = [projects]
+    else:
+        items = list(projects or [])
+    clean = [str(x).strip() for x in items if str(x).strip()]
+    if not clean:
+        return "PH"
+    lower = {k.casefold(): v for k, v in PH_POSITIONS.items()}
+    found = {PH_POSITIONS.get(p) or lower.get(p.casefold()) for p in clean}
+    if len(found) == 1:
+        pos = next(iter(found))
+        if pos:
+            return pos
+    return "PH"
 # worker: compact "Dev·S#49b Org: job" / "Dev.S#49b …" on Windows / "Dev#49b Org: job" when the model is
 # not Opus, Sonnet or Haiku; old "Dev#49b - Org: job" (no model letter, the rest starts "- ").
 WORKER_NAME_RE = re.compile(
@@ -171,13 +209,17 @@ def upgrade_clevel(name: str, host: str) -> str:
     return lead + with_host(host, body)
 
 
-def ph_session_name(sid: str, lane: str, projects, host: str | None = None) -> str:
-    """"<emoji> PH#<id3> (<LANE>) - <Project> + <Project>"; one project is the usual
-    case, and no `host` (or an unknown one) gives no emoji."""
+def ph_session_name(sid: str, lane: str, projects, host: str | None = None,
+                    position: str | None = None) -> str:
+    """"<emoji> <Position>#<id3> (<LANE>) - <Project> + <Project>"; one project is the usual
+    case, position comes from `position` or PH_POSITIONS (else "PH"), and no `host` (or an
+    unknown one) gives no emoji."""
     if isinstance(projects, str):
         projects = [projects]
-    names = " + ".join(p for p in (str(x).strip() for x in projects) if p)
-    return host_prefix(host) + f"PH#{short_id(sid)} ({lane.upper()}){' - ' + names if names else ''}"
+    clean = [p for p in (str(x).strip() for x in (projects or [])) if p]
+    names = " + ".join(clean)
+    pos = (position or "").strip() or ph_position(clean)
+    return host_prefix(host) + f"{pos}#{short_id(sid)} ({lane.upper()}){' - ' + names if names else ''}"
 
 
 def worker_name(short: str, task_id: str, head: str, job: str, model: str = "",
@@ -222,7 +264,7 @@ def parse_short(name: str) -> tuple[str, str] | None:
     tools/live_sessions takes those ids from the record instead. The long machine form
     ("MAC CTO #671f688f (topic)") gives the first 3 hex of its id."""
     body = split_name(name)[2]
-    m = PH_NAME_RE.match(body)
+    m = match_ph_name(body)
     if m:
         return "project_head", m.group("id3")
     m = WORKER_NAME_RE.match(body)
@@ -264,11 +306,12 @@ def rule_problem(name: str, role: str, sid: str, host: str | None,
     if got and got != want.rstrip("️"):
         return "wrong host emoji" if want else "a host emoji where none belongs"
     if role == "project_head":
-        pm = PH_NAME_RE.match(body)
+        pm = match_ph_name(body)
         if not pm:
             return 'not "PH#<id3> (<LANE>) - <Project>"'
         if sid and pm.group("id3") != sid[:3]:
-            return f"PH#{pm.group('id3')} is not this session (#{sid[:3]})"
+            pos = pm.groupdict().get("pos") or "PH"
+            return f"{pos}#{pm.group('id3')} is not this session (#{sid[:3]})"
         return None
     if is_worker:
         wm = WORKER_NAME_RE.match(body)
