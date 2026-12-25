@@ -17,7 +17,8 @@ esac
 # The paseo CLI is a `#!/usr/bin/env node` script; a card's shell may lack Homebrew.
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# A clone that has no copy of this script yet: git show origin/main:<this file> to a temp file, with ORG_CORE_ROOT set.
+ROOT="${ORG_CORE_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 PY="$ROOT/.venv/bin/python"
 if [ ! -x "$PY" ]; then
   PY="$(command -v python3 || command -v python)"
@@ -113,26 +114,55 @@ if [ "$MODE" = "check" ]; then
 fi
 
 # --- apply ---
-dirty="$(dirty_tracked)"
-if [ -n "$dirty" ]; then
-  echo "REFUSED: tracked files are dirty; will not stash, reset, or overwrite:" >&2
-  printf '%s\n' "$dirty" >&2
-  exit 1
-fi
-
 git -C "$ROOT" fetch -q origin main
 if ! git -C "$ROOT" merge-base --is-ancestor HEAD origin/main; then
   echo "REFUSED: clone cannot fast-forward to origin/main" >&2
   exit 1
 fi
 
+# Locally edited files may stay as they are, unless the pull changes them too. The one exception
+# is the append-only credit ledger: its new local lines are kept and put back after the pull.
+LEDGER="docs/ops/credit-ledger.jsonl"
+ledger_keep=""
+incoming="$(git -C "$ROOT" diff --name-only HEAD origin/main)"
+clash="$(git -C "$ROOT" diff --name-only HEAD | while IFS= read -r f; do
+  printf '%s\n' "$incoming" | grep -Fx -- "$f" || true
+done)"
+if [ "$clash" = "$LEDGER" ] && git -C "$ROOT" diff --cached --quiet -- "$LEDGER" \
+    && [ "$(git -C "$ROOT" diff --numstat HEAD -- "$LEDGER" | cut -f2)" = "0" ]; then
+  ledger_keep="$(mktemp "${TMPDIR:-/tmp}/credit-ledger.XXXXXX")"
+  cp "$ROOT/$LEDGER" "$ledger_keep"
+  git -C "$ROOT" checkout -q HEAD -- "$LEDGER"
+elif [ -n "$clash" ]; then
+  echo "REFUSED: these edited files also change in the pull; will not stash, reset, or overwrite:" >&2
+  printf '%s\n' "$clash" >&2
+  exit 1
+fi
+
+restore_ledger() {
+  [ -n "$ledger_keep" ] || return 0
+  "$PY" - "$ledger_keep" "$ROOT/$LEDGER" <<'PYEOF'
+import sys
+kept = open(sys.argv[1], encoding="utf-8").read().splitlines()
+now = open(sys.argv[2], encoding="utf-8").read()
+have = set(now.splitlines())
+extra = [line for line in kept if line.strip() and line not in have]
+with open(sys.argv[2], "a", encoding="utf-8") as f:
+    f.write(("" if not now or now.endswith("\n") else "\n") + "".join(line + "\n" for line in extra))
+print(f"credit ledger: {len(extra)} local lines kept")
+PYEOF
+  ledger_keep=""
+}
+trap restore_ledger EXIT
+
 changed=0
 head_sha="$(git -C "$ROOT" rev-parse HEAD)"
 origin_sha="$(git -C "$ROOT" rev-parse origin/main)"
 if [ "$head_sha" != "$origin_sha" ]; then
-  git -C "$ROOT" pull --ff-only origin main
+  git -C "$ROOT" merge -q --ff-only origin/main
   changed=1
 fi
+restore_ledger
 
 mkdir -p "$PASEO_HOME"
 cfg_err="$(config_problem 2>/dev/null || echo "check failed")"
