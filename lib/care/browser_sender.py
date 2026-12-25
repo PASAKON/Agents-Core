@@ -937,6 +937,11 @@ def open_chat(pg, *, bot_id: str, chat_id: str, name: str, timeout_ms: int = 800
     return "ambiguous"
 
 
+def _captcha_shown(pg: Any) -> bool:
+    """LINE's login page always carries a hidden reCAPTCHA; only one a person can see stops the login."""
+    return pg.locator("iframe[src*='captcha']:visible, .g-recaptcha:visible, .h-captcha:visible").count() > 0
+
+
 def resume_line_sso(pg: Any) -> None:
     """Resume existing LINE SSO session automatically when OAuth bounces to account.line.biz/login."""
     if pg is None:
@@ -944,7 +949,7 @@ def resume_line_sso(pg: Any) -> None:
     cur_url = (pg.url or "").lower()
     if "account.line.biz/login" not in cur_url:
         return
-    if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
+    if _captcha_shown(pg):
         return
     for sel in (
         "button:has-text('LINE account')",
@@ -958,7 +963,7 @@ def resume_line_sso(pg: Any) -> None:
             pg.wait_for_timeout(3500)
             break
     if "access.line.me" in (pg.url or "").lower():
-        if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
+        if _captcha_shown(pg):
             return
         if pg.locator("input[type='password']:visible").count() == 0:
             sub = pg.locator("button[type='submit']").first
