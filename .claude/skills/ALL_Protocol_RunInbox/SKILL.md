@@ -30,6 +30,30 @@ A blocker that needs the CEO's tap → create the card **now**, then one chat li
 he taps) cost him a turn every time. The card is the question; Deny/cancel is his answer. Every new
 card also emails him as a reminder (Console `scripts/run-mail-sender.mjs`).
 
+## Fixed card templates (order O-20261225-1551-cd54; CEO Q-20261225-0927-6e07)
+
+Pass `--template <id> --fields '<json>'` on `tools/ask_run.py create|ask` (or `template` / `fields` on MCP `ask_run` / `ask_ceo`). Every card uses the 2-row button bar: **Row 1** = main action, full width, 52 px, risk colour; **Row 2** = `ไม่` · `ถามกลับ`, grey, 42 px. Keep today's `run-comment-attach` control as is. A `custom` reason used >3 times in 30 days should become a new template.
+
+| Request | Template | Required fields | Optional fields |
+|---|---|---|---|
+| Credit / API spend | `spend` | `title`, `use`, `cap`, `left_after` | `unit`, `balance`, `provider`, `bar_pct`, `bar_fill_pct` |
+| Reply to customer | `reply` | `customer_msg`, `reply_text`, `recipient`, `count` | `channel` |
+| Public post | `post` | `title`, `channel`, `when`, `hashtags` | `duration`, `media_url` |
+| Clip / audio review | `review` | `title`, `duration`, `checks` | `media_url`, `round` |
+| Pick design / option | `pick` | `options` | `recommended`, `note`, `title` |
+| Ask CEO | `ask` | `title`, `options` | `recommended`, `note` |
+| Deploy / restart | `deploy` | `title`, `before`, `after`, `checks` | `downtime` |
+| Machine / repo update | `update` | `title`, `host`, `duration` | `hosts`, `note` |
+| Delete files | `delete` | `title`, `size`, `checks` | `before`, `after`, `bar_pct`, `bar_fill_pct`, `backup` |
+| Customer payout | none: `ask_run.py payout` | baht (XM): `--amount-thb` `--qr`; Exness: `--amount-usd` `--account-no` or the email in `--account-name` | `--bank`, `--ref`; no QR from the customer: `--no-qr "<reason>"` + `--account-no` |
+| Partner account change | `partner` | `title`, `before`, `after` | `impact`, `reversible` |
+| Grant permission | `grant` | `title`, `can_do`, `must_ask` | `until` |
+| Login / secret entry | `login` | `title`, `account`, `method` | `note` |
+| Read-only check | `readonly` | `title`, `duration` | `note` |
+| Other (max 2 kit pieces) | `custom` | `title`, `pieces`, `reason` | — |
+
+`custom` piece `kind` values: `number_bar`, `before_after`, `chat`, `checks`, `media`, `table`.
+
 ## Hosts (state on 2026-11-02)
 
 | host | runs cards | how |
