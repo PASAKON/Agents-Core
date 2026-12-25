@@ -35,6 +35,7 @@ WIN_REPO = r"C:\Users\passg\MoonieXHQ\Projects\MoonieX\LineAutomation"
 ROWS = """(a)=>[...document.querySelectorAll('.list-group-item-chat')].map((e,i)=>[i,(e.innerText||'').split('\\n').map(s=>s.trim()).filter(Boolean)]).filter(x=>x[1][0]===a).map(x=>x[0])"""
 HEAD = "()=>document.querySelector('#content-secondary h4')?.innerText?.trim()||''"
 LAST = """()=>{const b=[...document.querySelectorAll('#content-secondary .chat-body')].map(e=>[!!e.closest('.chat')?.classList.contains('chat-reverse'),(e.querySelector('.chat-item-text')?.innerText||'').trim()]);return b.length?b[b.length-1]:null}"""
+ROOM_TEXT = "()=>document.querySelector('#content-secondary')?.innerText||''"
 SEARCH = "#chatListSearchInput, input.chatlist-search"
 COMPOSER = "textarea-ex#editor textarea, textarea:not([disabled])"
 SEND = ".send-group input.btn-primary, input.btn-primary[type='submit']"
@@ -84,13 +85,21 @@ def claim(key: str, state: Path) -> Path:
 
 def send_oa(page: Any, name: str, after: str, texts: list[str], *, check: bool, before_send: Any) -> str:
     """Drive one LINE OA room. `before_send()` runs once, right before the first click."""
+    from lib.care.browser_sender import CUSTOMER_UNREACHABLE_REASON, is_customer_unreachable
+
     page.locator(SEARCH).first.fill(name)
     page.wait_for_timeout(2500)
     hits = page.evaluate(ROWS, name.strip())
     if len(hits) != 1:
+        room_txt = page.evaluate(ROOM_TEXT)
+        if is_customer_unreachable(room_txt):
+            raise Stop(f"{CUSTOMER_UNREACHABLE_REASON}: LINE shows this user cannot receive messages, nothing sent")
         raise Stop(f"{len(hits)} rooms carry that name, nothing sent")
     page.locator(".list-group-item-chat").nth(hits[0]).click(timeout=8000)
     page.wait_for_timeout(3000)
+    room_txt = page.evaluate(ROOM_TEXT)
+    if is_customer_unreachable(room_txt):
+        raise Stop(f"{CUSTOMER_UNREACHABLE_REASON}: LINE shows this user cannot receive messages, nothing sent")
     expect = after.strip()
     for n, text in enumerate(texts):
         sent = f"{n} of {len(texts)} sent"

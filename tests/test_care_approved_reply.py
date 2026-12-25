@@ -48,7 +48,7 @@ class Room:
         pass
 
     def evaluate(self, js, _arg=None):
-        return {car.ROWS: self.rooms, car.HEAD: "ลูกค้า", car.LAST: self.messages[-1]}[js]
+        return {car.ROWS: self.rooms, car.HEAD: "ลูกค้า", car.LAST: self.messages[-1], car.ROOM_TEXT: ""}[js]
 
 
 def _send(room, texts=("หนึ่ง", "สอง"), check=False):
