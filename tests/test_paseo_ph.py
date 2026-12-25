@@ -817,3 +817,22 @@ def test_initialize_is_answered_at_once_from_the_kept_answer(tmp_path):
     assert [m["id"] for m in rest] == [1]              # its own answer to id 0 is not passed on
     first, _, _ = start(0, "c")                        # and it replaced the kept one
     assert first["result"]["n"] == "b"
+
+
+@pytest.mark.parametrize("change,ok", [
+    ({}, True),
+    ({"env": {"PYTHONPATH": "/tmp"}}, False),
+    ({"extends": "claude"}, False),
+    ({"command": ["agy", "acp"]}, False),
+    ({"command": ["/usr/bin/python3", str(paseo_ph.ROOT / "scripts/paseo/shadow-acp.py"), "--room", "578274eb"]}, False),
+    ({"command": [str(paseo_ph.ROOT / ".venv/bin/python"), str(paseo_ph.ROOT / "scripts/paseo/shadow-acp.py"),
+                  "--room", "578274eb", "--x"]}, False),
+])
+def test_only_the_exact_shadow_tab_passes_the_config_check(tmp_path, monkeypatch, change, ok):
+    spec = {"extends": "acp", "label": "BL on the Mac",
+            "command": [str(paseo_ph.ROOT / ".venv/bin/python"),
+                        str(paseo_ph.ROOT / "scripts/paseo/shadow-acp.py"), "--room", "578274eb"]} | change
+    cfg = {"agents": {"providers": paseo_ph.providers() | {"shadow-bl": spec}}}
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    monkeypatch.setattr(paseo_ph, "home", lambda: tmp_path)
+    assert (paseo_ph.config_problem() is None) is ok
