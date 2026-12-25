@@ -182,6 +182,17 @@ def providers() -> dict:
     return block
 
 
+def _is_shadow_tab(spec: object) -> bool:
+    """A shadow tab runs no AI: it shows one fixed room of the Mac. Only its exact command counts, with nothing
+    added (an `env` could load other code)."""
+    if not isinstance(spec, dict) or set(spec) - {"extends", "label", "command"} or spec.get("extends") != "acp":
+        return False
+    cmd = spec.get("command")
+    return (isinstance(cmd, list) and len(cmd) == 4 and all(isinstance(c, str) for c in cmd)
+            and cmd[:3] == [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/paseo/shadow-acp.py"), "--room"]
+            and re.fullmatch(r"[0-9a-f]{8}", cmd[3]) is not None)
+
+
 def config_problem() -> str | None:
     """Why this daemon's config.json could let a Project Head run without the wrappers."""
     try:
@@ -192,7 +203,7 @@ def config_problem() -> str | None:
     wrong = [name for name, want in providers().items()
              if not all((have.get(name) or {}).get(k) == v for k, v in want.items())]
     wrong += [name for name, spec in have.items()
-              if name not in providers() and (spec or {}).get("enabled") is not False]
+              if name not in providers() and (spec or {}).get("enabled") is not False and not _is_shadow_tab(spec)]
     if wrong:
         return (f"Paseo providers without the org wrapper: {', '.join(sorted(wrong))} "
                 "(run python -m tools.paseo_ph configure, disable any provider of your own, restart the daemon)")
