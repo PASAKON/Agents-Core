@@ -186,12 +186,73 @@ SCREENSHOT_INTENT_RE = re.compile(
     r"(?:ส่งรูป|ส่งภาพ|แคปหน้าจอ|แคปจอ|screenshot|ขอส่งสลิป|ส่งหลักฐานรูป)",
     re.IGNORECASE,
 )
-SPONSOR_OR_HUMAN_RE = re.compile(
-    r"(?:sponsor|สปอนเซอร์|collab|ร่วมงาน|rate\s*card|เรทการ์ด|ลงโฆษณา|รีวิวโบรค|"
-    r"เซลจากโบรค|เซลล์จากโบรค|เป็นเซล|อยากนำเสนอ|ตัวแทนจากโบรค|ฝ่ายการตลาด|ติดต่อเรื่องโบรก|ติดต่องาน|"
+SPONSOR_ASK_COMPANY = "ขอบคุณที่ทักมานะครับ มาจากบริษัทไหนครับ"
+SPONSOR_ASK_REVIEW_TYPE = "สนใจให้รีวิวแนวไหนครับ"
+SPONSOR_HANDOFF_BUBBLES = (
+    "ขอบคุณครับ แจ้งคุณกอล์ฟเรียบร้อยแล้วครับ",
+    "เดี๋ยวส่งช่องทางติดต่อคุณกอล์ฟให้นะครับ",
+)
+SPONSOR_INQUIRY_RE = re.compile(
+    r"(?:sponsor|สปอนเซอร์|collab|ร่วมงาน|rate\s*card|เรทการ์ด|ลงโฆษณา|จ้างรีวิว|ติดต่อรีวิว|รีวิวโบรค|"
+    r"เอเจนซี่|agency|ติดต่องาน)",
+    re.IGNORECASE,
+)
+HUMAN_REQUEST_RE = re.compile(
+    r"(?:เซลจากโบรค|เซลล์จากโบรค|เป็นเซล|อยากนำเสนอ|ตัวแทนจากโบรค|ฝ่ายการตลาด|ติดต่อเรื่องโบรก|"
     r"คุยกับคน|คุยกับแอดมินคนจริง|ติดต่อคุณกอล์ฟ|ขอคุยกับคุณกอล์ฟ)",
     re.IGNORECASE,
 )
+SPONSOR_COMPANY_RE = re.compile(
+    r"(?:บริษัท|เอเจนซี่|agency|มาจาก|จากทีม|จากแบรนด์|แบรนด์|สังกัด|ทีมงาน|corp|co\.,?\s*ltd|จำกัด|โบรคเกอร์|โบรกเกอร์|broker\s+\w+)",
+    re.IGNORECASE,
+)
+SPONSOR_REVIEW_TYPE_RE = re.compile(
+    r"(?:รีวิว(?:คลิป|สั้น|ยาว|โบรค|แอป|ระบบ|แพลตฟอร์ม|ผลิตภัณฑ์|สินค้า|บริการ|โพสต์|บทความ|ไลฟ์|วิดีโอ)|"
+    r"คลิป(?:สั้น|ยาว|รีวิว|tiktok|youtube)?|reels?|shorts?|tiktok|youtube|โพสต์|ลงเพจ|แบนเนอร์|banner|ไลฟ์|live|บทความ|โปรโมท|โฆษณา|วิดีโอ|video)",
+    re.IGNORECASE,
+)
+SPONSOR_OR_HUMAN_RE = re.compile(
+    f"(?:{SPONSOR_INQUIRY_RE.pattern}|{HUMAN_REQUEST_RE.pattern})",
+    re.IGNORECASE,
+)
+
+
+def plan_sponsor_intake(turns: Sequence[Any]) -> tuple[str, tuple[str, ...], dict[str, Any]] | None:
+    """Return ('ask'|'handoff', bubbles, summary) for sponsor/agency inquiries, or None.
+
+    Never sends personal contact details (LINE ID, phone, email, or price). Asks at most once
+    for whichever of (a) company/source and (b) review type is missing, then hands over to COO.
+    """
+    peer_lines = [t.text.strip() for t in turns if getattr(t, "direction", "") == "in" and str(getattr(t, "text", "") or "").strip()]
+    if not peer_lines:
+        return None
+    peer_all = "\n".join(peer_lines)
+    latest = peer_lines[-1]
+    already_asked = any(
+        getattr(t, "direction", "") == "out"
+        and ("มาจากบริษัทไหน" in str(getattr(t, "text", "") or "") or "สนใจให้รีวิวแนวไหน" in str(getattr(t, "text", "") or ""))
+        for t in turns
+    )
+    if not already_asked and HUMAN_REQUEST_RE.search(latest) and not SPONSOR_INQUIRY_RE.search(peer_all):
+        return None
+    if not already_asked and not SPONSOR_INQUIRY_RE.search(peer_all):
+        return None
+    has_company = bool(SPONSOR_COMPANY_RE.search(peer_all))
+    has_review = bool(SPONSOR_REVIEW_TYPE_RE.search(peer_all))
+    meta = {
+        "has_company": has_company,
+        "has_review_type": has_review,
+        "summary": peer_all[:240],
+        "already_asked": already_asked,
+    }
+    if not already_asked and (not has_company or not has_review):
+        bubbles: list[str] = []
+        if not has_company:
+            bubbles.append(SPONSOR_ASK_COMPANY)
+        if not has_review:
+            bubbles.append(SPONSOR_ASK_REVIEW_TYPE)
+        return ("ask", tuple(bubbles), meta)
+    return ("handoff", SPONSOR_HANDOFF_BUBBLES, meta)
 SELF_ID_RE = re.compile(
     r"(?:คุณชื่ออะไร|ชื่ออะไรครับ|คุณเป็นใคร|คุณคือใคร|เป็นบอทไหม|เป็น\s*ai\s*ไหม|who\s+are\s+you)",
     re.IGNORECASE,
@@ -1348,6 +1409,28 @@ def plan_lunar_turn(
         return _money_missing_decision()
     if is_about_own_team(peer_text):
         return _own_team_decision()
+    if HUMAN_REQUEST_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text):
+        return LunarDecision(action="needs_human", stage="escalate_human", reason="human_requested")
+    sponsor = plan_sponsor_intake(turns)
+    if sponsor is not None:
+        mode, bubbles, meta = sponsor
+        if mode == "ask":
+            return LunarDecision(
+                action="reply",
+                stage="sponsor_intake_ask",
+                reply_text="\n".join(bubbles),
+                reason="sponsor_intake_ask",
+                intent="sponsor",
+                facts={"sponsor": meta},
+            )
+        return LunarDecision(
+            action="needs_human",
+            stage="escalate_sponsor_handoff",
+            reply_text="\n".join(bubbles),
+            reason=f"sponsor_handoff:company={meta['has_company']},review={meta['has_review_type']}|{meta['summary'][:140]}",
+            intent="sponsor",
+            facts={"sponsor": meta},
+        )
 
     v = _resolve_vars(private_vars)
     facts = extract_conversation_facts(turns)
@@ -1364,15 +1447,39 @@ def plan_lunar_turn(
         "had_admin_turn": had_admin_turn,
     }
 
-    # 1. Business / Sponsor / Request for real human -> escalate cleanly
-    if SPONSOR_OR_HUMAN_RE.search(peer_text):
+    # 1. Request for real human (non-sponsor) -> escalate immediately
+    if HUMAN_REQUEST_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text):
         return LunarDecision(
             action="needs_human",
             stage="escalate_human",
-            reason="sponsor_or_human_requested",
+            reason="human_requested",
             broker=facts.broker or "",
             intent=facts.intent or "",
             facts=facts_summary,
+        )
+
+    # 1b. Sponsor / agency intake (CEO Q-20261225-0505-f48d): ask missing items once, then hand over to COO
+    sponsor = plan_sponsor_intake(turns)
+    if sponsor is not None:
+        mode, bubbles, meta = sponsor
+        if mode == "ask":
+            return LunarDecision(
+                action="reply",
+                stage="sponsor_intake_ask",
+                reply_text="\n".join(bubbles),
+                reason="sponsor_intake_ask",
+                broker=facts.broker or "",
+                intent="sponsor",
+                facts={**facts_summary, "sponsor": meta},
+            )
+        return LunarDecision(
+            action="needs_human",
+            stage="escalate_sponsor_handoff",
+            reply_text="\n".join(bubbles),
+            reason=f"sponsor_handoff:company={meta['has_company']},review={meta['has_review_type']}|{meta['summary'][:140]}",
+            broker=facts.broker or "",
+            intent="sponsor",
+            facts={**facts_summary, "sponsor": meta},
         )
 
     # 2. Image / Screenshot fallback rule on TikTok DM -> zero-domain typed MT5 / isolated BL LINE ID
@@ -2301,6 +2408,28 @@ def plan_lunar_turn_or_agno(
         return _money_missing_decision()
     if is_about_own_team(peer_text):
         return _own_team_decision()
+    if HUMAN_REQUEST_RE.search(peer_text) and not SPONSOR_INQUIRY_RE.search(peer_text):
+        return LunarDecision(action="needs_human", stage="escalate_human", reason="human_requested")
+    sponsor = plan_sponsor_intake(turns)
+    if sponsor is not None:
+        mode, bubbles, meta = sponsor
+        if mode == "ask":
+            return LunarDecision(
+                action="reply",
+                stage="sponsor_intake_ask",
+                reply_text="\n".join(bubbles),
+                reason="sponsor_intake_ask",
+                intent="sponsor",
+                facts={"sponsor": meta},
+            )
+        return LunarDecision(
+            action="needs_human",
+            stage="escalate_sponsor_handoff",
+            reply_text="\n".join(bubbles),
+            reason=f"sponsor_handoff:company={meta['has_company']},review={meta['has_review_type']}|{meta['summary'][:140]}",
+            intent="sponsor",
+            facts={"sponsor": meta},
+        )
     kb_facts = extract_conversation_facts(turns)
     kb_decision = _exness_kb_decision(
         turns, kb_facts, {"intent": kb_facts.intent, "broker": kb_facts.broker, "had_admin_turn": had_admin_turn}
