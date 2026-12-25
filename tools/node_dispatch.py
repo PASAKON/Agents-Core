@@ -483,6 +483,11 @@ def _agy_credentials() -> Path:
     return Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
 
 
+def _agy_credential_paths() -> tuple[Path, Path]:
+    cli_dir = Path.home() / ".gemini" / "antigravity-cli"
+    return (cli_dir / "antigravity-oauth-token", cli_dir / "antigravity-oauth-token-unified")
+
+
 # In the order the probe reports them. `os` is handled apart (it always answers).
 _PROVIDES_DETECTORS = (
     ("chrome", _has_chrome),
@@ -492,7 +497,7 @@ _PROVIDES_DETECTORS = (
     ("playwright_chromium", _has_playwright_chromium),
     ("runner_claude", _claude_signed_in),
     ("runner_codex", lambda: _file_has_content(_codex_credentials())),
-    ("runner_agy", lambda: _file_has_content(_agy_credentials())),
+    ("runner_agy", lambda: any(_file_has_content(p) for p in _agy_credential_paths())),
 )
 
 
