@@ -1809,6 +1809,66 @@ def test_exness_partner_wallet_1round_direct_delivery_and_3day_gate_qbe1e() -> N
     _assert_clean_lunar_reply(d_direct.reply_text)
 
 
+def test_detect_broker_returns_none_when_both_brokers_named() -> None:
+    """A message naming both Exness and XM must never guess the last-mentioned broker."""
+    from tools.bl_dm.lunar import _detect_broker_in_text
+
+    assert _detect_broker_in_text("เป็นบัญชีของโบรกไหนครับ Exness หรือ XM ครับ") is None
+    assert _detect_broker_in_text("เป็นบัญชีของโบรกไหนครับ XM หรือ Exness ครับ") is None
+    assert _detect_broker_in_text("ผมเทรดทั้ง Exness และ XM อยู่ครับ") is None
+    assert _detect_broker_in_text("บัญชี Exness ครับ") == "exness"
+    assert _detect_broker_in_text("บัญชี XM ครับ") == "xm"
+
+
+def test_admin_turn_sets_broker_only_when_naming_one_customer_owned_broker() -> None:
+    """Regression: admin disambiguation/generic mentions must not lock facts.broker."""
+    from tools.bl_dm.lunar import Turn, extract_conversation_facts
+
+    def _turn(direction: str, text: str) -> Turn:
+        return Turn(direction=direction, messages=(), text=text)
+
+    # Disambiguation question naming both brokers -> broker stays None
+    facts_both = extract_conversation_facts([
+        _turn("in", "เช็กพอร์ต 99001122 ให้หน่อยครับ"),
+        _turn("out", "เป็นบัญชีของโบรกไหนครับ Exness หรือ XM ครับ"),
+    ])
+    assert facts_both.broker is None
+
+    # Generic admin mention (not framed as customer's own account) -> broker stays None
+    facts_generic = extract_conversation_facts([
+        _turn("in", "สนใจรับรีเบตครับ"),
+        _turn("out", "เรารองรับ Exness ให้บริการลูกค้าทุกคนครับ"),
+    ])
+    assert facts_generic.broker is None
+
+    # Peer turn naming both brokers in a statement -> broker stays None
+    facts_peer_both = extract_conversation_facts([
+        _turn("in", "ตอนนี้ใช้ Exness กับ XM อยู่ครับ"),
+    ])
+    assert facts_peer_both.broker is None
+
+    # Admin explicitly names one broker as the customer's own -> sets that broker
+    facts_admin_own = extract_conversation_facts([
+        _turn("in", "ขอรายละเอียดรีเบตครับ"),
+        _turn("out", "มีบัญชี Exness อยู่แล้วไหมครับ"),
+    ])
+    assert facts_admin_own.broker == "exness"
+
+    facts_admin_own_xm = extract_conversation_facts([
+        _turn("in", "เช็กบัญชีให้หน่อยครับ"),
+        _turn("out", "พอร์ต XM ของคุณอยู่ระหว่างตรวจสอบนะครับ"),
+    ])
+    assert facts_admin_own_xm.broker == "xm"
+
+    # Admin phrasing that looks customer-owned but names both brokers -> broker stays None
+    facts_admin_own_both = extract_conversation_facts([
+        _turn("in", "ขอรายละเอียดรีเบตครับ"),
+        _turn("out", "มีบัญชี Exness หรือ XM อยู่แล้วไหมครับ"),
+    ])
+    assert facts_admin_own_both.broker is None
+
+
+
 
 
 
