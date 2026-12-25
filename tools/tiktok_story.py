@@ -90,10 +90,17 @@ def validate_post_url(url: str, account: str) -> str:
 
 
 @contextmanager
-def _ledger_lock(ledger_path: Path) -> Iterator[None]:
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+def _ledger_lock(ledger_path: Path, write: bool = True) -> Iterator[None]:
     lock_path = ledger_path.with_suffix(".lock")
-    with open(lock_path, "a+", encoding="utf-8") as lf:
+    try:
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        lf = open(lock_path, "a+", encoding="utf-8")
+    except OSError as e:
+        if write:
+            raise Refused(f"ledger not writable for this user ({ledger_path}): {e}") from e
+        yield       # a user who may only look
+        return
+    with lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
             yield
@@ -205,7 +212,7 @@ def cmd_image(
 
     now = clock_fn()
     day = thai_day(now)
-    with _ledger_lock(ledger_path):
+    with _ledger_lock(ledger_path, write=go):
         rows = _read_ledger(ledger_path)
         used = _count_today(rows, acc, day)
         plan = {
@@ -264,12 +271,14 @@ def cmd_image(
             "id": entry_id,
             "account": acc,
             "kind": "image",
-            "status": "draft_sent",
+            "status": "draft_sent" if status_str == "SEND_TO_USER_INBOX" else "unknown_error",
             "publish_id": publish_id,
             "tiktok_status": status_str,
             "n_images": n_images,
             "ts": _now_utc().isoformat(),
         })
+    if status_str != "SEND_TO_USER_INBOX":
+        raise Refused(f"TikTok answered {status_str} for {entry_id} (counted against cap)")
     return {
         **plan,
         "id": entry_id,
@@ -293,7 +302,7 @@ def cmd_share(
     clean_url = validate_post_url(post_url, acc)
     now = clock_fn()
     day = thai_day(now)
-    with _ledger_lock(ledger_path):
+    with _ledger_lock(ledger_path, write=go):
         rows = _read_ledger(ledger_path)
         used = _count_today(rows, acc, day)
         plan = {
@@ -386,7 +395,7 @@ def cmd_list(
 ) -> tuple[list[dict], str]:
     acc = _clean_account(account)
     day = thai_day(clock_fn())
-    with _ledger_lock(ledger_path):
+    with _ledger_lock(ledger_path, write=False):
         rows = _read_ledger(ledger_path)
     entries = [
         e for e in _collapse_entries(rows)

@@ -164,3 +164,23 @@ def test_share_refuses_foreign_handle_and_raises_card_only_with_go(tmp_path: Pat
     assert done["status"] == "done"
     entries, _ = ts.cmd_list(account="black_liquidity", ledger_path=ledger, clock_fn=lambda: t0)
     assert len(entries) == 1 and entries[0]["status"] == "done"
+
+
+def test_a_failed_draft_is_not_reported_as_sent(tmp_path: Path):
+    ledger = tmp_path / "ledger.jsonl"
+    with pytest.raises(ts.Refused, match="FAILED"):
+        ts.cmd_image(account="black_liquidity", images=[_make_img(tmp_path)], go=True, ledger_path=ledger,
+                     post_photo_fn=lambda *a, **kw: ("pub", {"status": "FAILED"}, 1))
+    entries, _ = ts.cmd_list(account="black_liquidity", ledger_path=ledger)
+    assert [e["status"] for e in entries] == ["unknown_error"]
+
+
+def test_a_user_who_cannot_write_may_look_but_not_send(tmp_path: Path):
+    blocked = tmp_path / "file"
+    blocked.write_text("")
+    ledger = blocked / "ledger.jsonl"
+    img = _make_img(tmp_path)
+    assert ts.cmd_image(account="black_liquidity", images=[img], ledger_path=ledger)["sent"] is False
+    with pytest.raises(ts.Refused, match="not writable"):
+        ts.cmd_image(account="black_liquidity", images=[img], go=True, ledger_path=ledger,
+                     post_photo_fn=lambda *a, **kw: pytest.fail("sent"))
