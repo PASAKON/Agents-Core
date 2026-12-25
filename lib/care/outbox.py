@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -17,6 +18,72 @@ STATES = ("queued", "sending", "sent", "deferred", "dropped", "failed", "fallbac
 KINDS = ("care_reply", "important_announcement")
 VIAS = ("api_reply", "oa_browser", "api_push")
 DEFAULT_BASIC_ID = "@587kfqpt"
+FOREIGN_ACCOUNT_REASON = "blocked_foreign_account_number"
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_ACCOUNT_NUMBER_RE = re.compile(r"(?<!\d)\d{6,}(?!\d)")
+
+
+def published_partner_numbers() -> frozenset[str]:
+    """Our own published partner IDs and official campaign numbers (always allowed in replies)."""
+    nums: set[str] = {"1371559", "1371560", "111153708", "111155019"}
+    try:
+        from lib.care.channels import CARE_CHANNELS
+
+        for prof in CARE_CHANNELS.values():
+            for val in (prof.partner_config or {}).values():
+                s = str(val or "")
+                if s.lower().startswith("http"):
+                    continue
+                nums.update(_ACCOUNT_NUMBER_RE.findall(s))
+    except Exception:  # noqa: BLE001
+        pass
+    return frozenset(nums)
+
+
+def extract_account_numbers(text: str) -> set[str]:
+    """Extract standalone 6+-digit numbers after stripping URLs (never flags link/video IDs)."""
+    return set(_ACCOUNT_NUMBER_RE.findall(_URL_RE.sub(" ", str(text or ""))))
+
+
+def _payload_texts(payload_json: str) -> list[str]:
+    try:
+        items = json.loads(payload_json or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    return [str(it.get("text") or "") for it in items if isinstance(it, dict) and it.get("type") == "text"]
+
+
+def find_foreign_account_numbers(
+    row: dict[str, Any],
+    conn: Any,
+    *,
+    extra_allowed: set[str] | None = None,
+) -> list[str]:
+    """Return sorted 6+-digit numbers in `row`'s reply that do not belong to THIS customer.
+
+    Allowed: our own published partner numbers, `extra_allowed`, and numbers occurring in
+    `care_queue.text` for `row['recipient_id']`. Never trusts prior `care_outbox` rows.
+    """
+    reply_nums: set[str] = set()
+    for t in _payload_texts(str(row.get("payload_json") or "")):
+        reply_nums.update(extract_account_numbers(t))
+    if not reply_nums:
+        return []
+    allowed: set[str] = set(published_partner_numbers())
+    if extra_allowed:
+        allowed.update(extra_allowed)
+    cid = str(row.get("recipient_id") or "").strip()
+    if cid and conn is not None:
+        try:
+            for (qtxt,) in conn.execute(
+                "SELECT text FROM care_queue WHERE customer_id=?", (cid,)
+            ).fetchall():
+                allowed.update(extract_account_numbers(str(qtxt or "")))
+        except Exception:  # noqa: BLE001 -- fail closed when care_queue is absent
+            pass
+    return sorted(reply_nums - allowed)
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS care_outbox (
@@ -109,6 +176,10 @@ class Outbox:
         if r is None:
             raise KeyError(row_id)
         return dict(zip(cols, r))
+
+    def foreign_account_numbers(self, row_or_id: int | dict[str, Any]) -> list[str]:
+        row = self.get(row_or_id) if isinstance(row_or_id, int) else row_or_id
+        return find_foreign_account_numbers(row, self.conn)
 
     def claim_sending(self, row_id: int, via: str) -> bool:
         """Atomic queued/deferred/fallback -> sending. MUST run before any send."""

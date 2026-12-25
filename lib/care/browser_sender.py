@@ -1625,6 +1625,13 @@ class BrowserSender:
                 self.outbox.mark_failed(row_id, "invalid_payload")
             return "failed_invalid_payload"
 
+        # Privacy guard: never send a reply containing an account number not in this customer's own record.
+        if self.outbox.foreign_account_numbers(row):
+            if not self.dry_run:
+                self.outbox.mark_failed(row_id, "blocked_foreign_account_number")
+            self.alert_coo(f"care outbox row {row_id} blocked: foreign account number (routed to human)")
+            return "blocked_foreign_account_number"
+
         if hasattr(self.driver, "bind_expected_recipient"):
             self.driver.bind_expected_recipient(row["recipient_id"], row["recipient_display_name"])
 

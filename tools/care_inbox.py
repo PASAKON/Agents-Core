@@ -1038,15 +1038,13 @@ def _read_oa_chat(
         m_cid = re.search(r"/chat/(U[0-9a-f]{32})\b", cur_url, re.IGNORECASE)
         chat_id = m_cid.group(1) if m_cid else ""
 
-        pane_text = page.evaluate(
-            """() => {
-              const main = document.querySelector('#content-secondary, main, .chat-body, [class*="chat-content"]') || document.body;
-              return main.innerText;
-            }"""
-        )
+        has_room = bool(page.evaluate("() => !!document.querySelector('#content-secondary')"))
+        if not has_room:
+            return {"ok": False, "error": "oa_room_container_missing"}
         raw_bubbles = page.evaluate(
             """() => {
-              const container = document.querySelector('#content-secondary') || document.body;
+              const container = document.querySelector('#content-secondary');
+              if (!container) return null;
               const bodies = [...container.querySelectorAll('.chat-body')];
               return bodies.map((el) => {
                 const chatWrap = el.closest('.chat');
@@ -1075,12 +1073,19 @@ def _read_oa_chat(
                 };
               });
             }"""
-        ) or []
+        )
+        if raw_bubbles is None:
+            return {"ok": False, "error": "oa_room_container_missing"}
         messages = [
             dict(b)
             for b in raw_bubbles
             if str(b.get("text") or "").strip() or str(b.get("kind") or "text") != "unknown"
         ]
+        if not messages:
+            return {"ok": False, "error": "oa_room_bubbles_unreadable"}
+        pane_text = "\n".join(
+            str(m.get("text") or "").strip() for m in messages if str(m.get("text") or "").strip()
+        )
         last_direction = str(messages[-1]["direction"]) if messages else ""
         last_mid = ""
         if messages:
