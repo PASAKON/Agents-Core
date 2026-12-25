@@ -234,6 +234,9 @@ def test_agy_starts_as_sompong_behind_the_filter(box, login):
                  "ARG acp", f"ARG {box.root}/scripts/paseo/agy-hooks", str(box.repo)):
         assert want in r.stdout, want
     assert (box.home / "coo-agy/agy").samefile(box.home / "bin/agy")
+    assert "ORG_AGY_NO_PROMPT" not in r.stdout
+    (box.home / "org-agy-no-prompt-on").touch()
+    assert "ENV ORG_AGY_NO_PROMPT=1" in box("agy", "acp", script="org-other.sh").stdout
 
 
 def test_agy_for_the_coo_needs_the_flag_a_login_the_role_and_the_guards(box):

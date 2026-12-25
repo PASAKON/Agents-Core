@@ -112,7 +112,10 @@ fi
 umask 022
 room_limit "coo-$sid"
 if [ -n "${COO_AGY:-}" ]; then
-  # shellcheck disable=SC2154  # org-other.sh sets and checks $guards
+  # No Allow button in the room (O-20261225-1640-a464): tools/agy_permit.py answers. `sompong` cannot see this flag.
+  # shellcheck disable=SC2154  # org-other.sh sets $home, sets and checks $guards
+  [ ! -e "$home/org-agy-no-prompt-on" ] || COO_ENV+=("ORG_AGY_NO_PROMPT=1")
+  # shellcheck disable=SC2154
   exec ${ROOM[@]+"${ROOM[@]}"} runuser -u "$COO_USER" -- env -i "${COO_ENV[@]}" "ORG_PASEO=1" \
     python3 "$ROOT/scripts/paseo/coo-agy.py" "$SOMPONG_DIR" "$COO_DIR/pointer.txt" "$MCP_CONFIG" "$SOMPONG_DIR/.mcp.json" \
     -- "$agy_dir/agy" ${ARGV[@]+"${ARGV[@]}"} --add-dir "$ROOT" --add-dir "$guards"

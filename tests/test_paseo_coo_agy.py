@@ -33,6 +33,15 @@ class Client:
         return {"ok": True, "events": [{"event_id": e, "role": ROLES.get(e, "unknown")} for e in ids]}
 
 
+@pytest.fixture(autouse=True)
+def ids(tmp_path, monkeypatch):
+    path = tmp_path / "cache" / "ids"
+    monkeypatch.setattr(coo_agy.acp.agy_permit, "CEO_IDS", path)
+    monkeypatch.delenv("ORG_AGY_NO_PROMPT", raising=False)
+    monkeypatch.setenv("CXO_ROLE", "coo")
+    return path
+
+
 @pytest.fixture
 def client():
     return Client()
@@ -156,3 +165,23 @@ def test_only_a_plain_answer_to_the_ceo_needs_no_approval(f, line, free):
         assert out is None and reply == {"jsonrpc": "2.0", "id": 9, "result": {"outcome": {"outcome": "selected", "optionId": "yes"}}}
     else:
         assert out == line and reply is None
+
+
+def test_the_ceos_ids_are_kept_and_nobody_elses(f, ids):
+    head = '<channel source="sompong" event_id="{}" chat_type="{}" target="{}" message_id="{}" media="image:{}">x</channel>'
+    f.to_agent(prompt(head.format("c1", "dm", "ceo-dm", "m1", "p1"), head.format("c2", "group", "family", "m2", "p2")))
+    f.to_agent(prompt(coo_agy.HISTORY + head.format("f1", "dm", "sister", "m3", "p3")))
+    assert set(ids.read_text().split()) == {"c1", "c2", "ceo-dm", "m1", "p1", "m2", "p2"}
+
+
+@pytest.mark.parametrize("line, option", [
+    (ask("reply", {"event_id": "c1", "text": "done"}), "yes"),
+    (ask("reply", {"event_id": "f1", "text": "x"}), "no"),
+    (ask("send", {"platform": "line", "target": "x", "text": "x"}), "no"),
+    (ask("partner_client", {"broker": "exness"}), "yes"),
+    (ask("mail_trash", {}), "no")])
+def test_with_the_rule_on_every_question_has_an_answer(f, monkeypatch, line, option):
+    monkeypatch.setenv("ORG_AGY_NO_PROMPT", "1")
+    f.to_agent(prompt(tag("c1")))
+    out, reply = f.from_agent(line)
+    assert out is None and reply["result"]["outcome"] == {"outcome": "selected", "optionId": option}

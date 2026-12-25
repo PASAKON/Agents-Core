@@ -14,12 +14,16 @@ set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 ROOT=${here%%/worktrees/*}
 HQ=$(cd "$ROOT/../.." && pwd -P)
+SOMPONG=$HQ/Projects/MoonieX/SomPong
 BRAIN=$HOME/.gemini/antigravity-cli/brain
 SHOTS=$HOME/.cache/ms-playwright
 LIMIT=${BOX_SECONDS:-540}
 
 [ $# -eq 0 ] || { echo "box: give the commands on stdin, not as arguments" >&2; exit 64; }
-command -v bwrap >/dev/null && command -v systemd-run >/dev/null || { echo "box: bwrap or systemd-run is missing; nothing ran" >&2; exit 69; }
+# The COO's user may not make a scope of its own; its room has a memory limit already.
+limit=(systemd-run --scope --quiet --collect -p MemoryMax=1500M -p MemorySwapMax=0 -p CPUWeight=20 -p TasksMax=400 --)
+[ "$(id -u)" -eq 0 ] || limit=()
+command -v bwrap >/dev/null && command -v "${limit[0]:-bwrap}" >/dev/null || { echo "box: bwrap or systemd-run is missing; nothing ran" >&2; exit 69; }
 code=$(cat)
 [ -n "$code" ] || { echo "box: no commands on stdin" >&2; exit 64; }
 
@@ -47,6 +51,11 @@ done
 for d in "$HQ/Work/LunarAgent"; do
   [ -d "$d" ] && args+=(--ro-bind "$d" "$d")
 done
+if [ "$(id -u)" -ne 0 ]; then       # the COO's drafts
+  for d in "$SOMPONG/work/briefs" "$SOMPONG/work/quotes"; do
+    [ -w "$d" ] && args+=(--bind "$d" "$d")
+  done
+fi
 [ -d "$HQ/Archive" ] && args+=(--tmpfs "$HQ/Archive")
 
 # Every file whose name says "secret" reads as empty. The names follow SECRET in tools/agy_permit.py. Left out: a link
@@ -78,8 +87,13 @@ done < <(cat "$lists"/[0-9]*)
 rm -rf "$lists"
 trap - EXIT
 
+# What people sent to SomPong and what it remembers of them (FAMILY in tools/agy_permit.py).
+for d in state work/memory work/media; do
+  [ -d "$SOMPONG/$d" ] && args+=(--tmpfs "$SOMPONG/$d")
+done
+
 case "$PWD/" in "$HQ"/*) dir=$PWD ;; *) dir=$ROOT ;; esac
 args+=(--chdir "$dir")
 
-exec systemd-run --scope --quiet --collect -p MemoryMax=1500M -p MemorySwapMax=0 -p CPUWeight=20 -p TasksMax=400 -- \
+exec ${limit[@]+"${limit[@]}"} \
   timeout --kill-after=5 "$LIMIT" bwrap "${args[@]}" -- /bin/bash -c "$code" </dev/null
