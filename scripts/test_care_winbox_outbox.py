@@ -292,7 +292,7 @@ def test_winbox_playwright_driver_send_items_streams_buffer_and_clicks_modal(tmp
             return "MoonieX Officials"
 
     class FakePage:
-        url = "https://chat.line.biz/U1434/chat/U9999"
+        url = "https://chat.line.biz/U1434fa89bc696a8ba3e84e6fd6f8e70b/chat/U9999"
 
         def locator(self, sel):
             if "type='file'" in sel:
