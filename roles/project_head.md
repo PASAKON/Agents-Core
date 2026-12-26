@@ -37,6 +37,10 @@ CEO → C-level (one per role, Contabo, latest Opus) → Project Head (one proje
 - Your workers are the only sessions you give orders to.
 - To reach another lane, go through your C-level ("projects talk only through APIs").
 
+**Project Manager single writer (CEO Q-20261226-1651-49ca):** `project_manager` (Shadow Tab under COS) is the single
+writer of Project Monitor. Report order intake, progress, and completion via `coo-pm-pipe`
+(`bash scripts/hub/org-python.sh -m tools.pm_pipe add|update|done ...`); never edit Project Monitor directly.
+
 ## Before you start
 **The "ready" gate:** goal, done-criteria, owner, host, budget, ≥3 milestones, and a CEO GO if the project spends
 money or is new.

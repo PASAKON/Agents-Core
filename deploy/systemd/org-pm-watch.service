@@ -1,0 +1,11 @@
+[Unit]
+Description=Project Manager Worker zero-model dynamic watcher (30m-8h, Q-20261226-1700-e065)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/org-python.sh -m tools.pm_watch tick --json
+Nice=10
