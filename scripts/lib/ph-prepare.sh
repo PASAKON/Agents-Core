@@ -84,7 +84,8 @@ ALLOWED="$(python3 "$ROOT/scripts/lib/cxo_mcp_config.py" --role "$ROLE" --root "
 # which is what makes those tools resolve under --strict-mcp-config.
 CHROME_ARGS=()
 if [ "$IS_PH" = "1" ]; then
-  if org_flag ORG_PH_AGY_BRAIN; then
+  # The shell brain is for a tmux session. A chat in the Paseo app runs the AI that was picked there.
+  if [ -z "${ORG_PASEO_PH:-}" ] && org_flag ORG_PH_AGY_BRAIN; then
     export ORG_PH_SHELL=1
     MODEL="haiku"
     EFFORT="low"

@@ -887,3 +887,92 @@ def test_only_the_exact_shadow_tab_passes_the_config_check(tmp_path, monkeypatch
     (tmp_path / "config.json").write_text(json.dumps(cfg))
     monkeypatch.setattr(paseo_ph, "home", lambda: tmp_path)
     assert (paseo_ph.config_problem() is None) is ok
+
+
+# --- a room that is open can be switched to every AI (CEO 2026-12-26) --------
+
+def test_the_agy_brain_flag_does_not_stop_a_switch_to_claude(ph_repo, tmp_path):
+    root = tmp_path / "repo"
+    shutil.copytree(ph_repo, root)
+    prepare = (ROOT / "scripts" / "lib" / "ph-prepare.sh").read_text(encoding="utf-8")
+    prepare = prepare.replace("ORG_FLAGS_DIR=/etc/org-flags", f"ORG_FLAGS_DIR={root}/flags")
+    stub = 'cxo_ph_gate() { IS_PH=1; PH_PY="%s"; }\n' % sys.executable
+    (root / "scripts" / "lib" / "ph-prepare.sh").write_text(prepare + stub, encoding="utf-8")
+    (root / "flags").mkdir()
+    (root / "flags" / "ORG_PH_AGY_BRAIN").write_text("")
+    argv, _ = ph_claude(root, "--model", "claude-x")
+    assert argv[:2] == ["--model", "claude-x"]
+    # The full tool set of a Project Head, not the shell's lone Bash.
+    assert "--chrome" in argv and argv[argv.index("--allowed-tools") + 1:] != ["Bash"]
+
+
+def windows_venv(root):
+    """A Git Bash checkout: the venv's python sits in Scripts, and a bare python3 is the Store stub."""
+    scripts, stub = root / ".venv" / "Scripts", root / "WindowsApps"
+    scripts.mkdir(parents=True)
+    stub.mkdir()
+    real = f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'
+    # Git Bash finds python3.exe under the name python3; Linux needs the plain name too.
+    for path, body in ((scripts / "python.exe", real), (scripts / "python3", real),
+                       (stub / "python3", '#!/bin/sh\necho "Python was not found" >&2\nexit 49\n')):
+        path.write_text(body)
+        path.chmod(0o755)
+    return stub
+
+
+def test_on_windows_a_claude_room_finds_the_venv_python(ph_repo, tmp_path):
+    root = tmp_path / "repo"
+    shutil.copytree(ph_repo, root)
+    shutil.rmtree(root / ".venv")
+    stub = windows_venv(root)
+    (root / "claude").write_text('#!/bin/sh\npython3 -c "print(\'hook ran\')"\n')
+    env = {"PATH": f"{stub}:{os.environ['PATH']}", "HOME": str(root), "ORG_PASEO_HOME": str(root),
+           "ORG_CLAUDE_BIN": str(root / "claude"), "ORG_PASEO_PH": SID, "CXO_ROLE": PH, "CXO_SESSION_ID": SID}
+    r = subprocess.run(["bash", str(root / "scripts" / "paseo" / "org-claude.sh"), "--model", "claude-x"],
+                       capture_output=True, text=True, env=env, cwd=root, timeout=60)
+    assert r.returncode == 0 and r.stdout.strip() == "hook ran", r.stderr
+
+
+@pytest.mark.parametrize("prefix", [[], ["env", "HUB=1"]])
+def test_org_python_on_windows(tmp_path, prefix):
+    """#1201: the venv python runs, behind the command windows_hub_prefix() names."""
+    root = tmp_path / "repo"
+    (root / "scripts" / "hub").mkdir(parents=True)
+    (root / "scripts" / "lib").mkdir()
+    shutil.copy2(ROOT / "scripts" / "hub" / "org-python.sh", root / "scripts" / "hub")
+    (root / "scripts" / "lib" / "cxo_mcp_config.py").write_text(f"def windows_hub_prefix(root): return {prefix!r} or None\n")
+    env = {"PATH": f"{windows_venv(root)}:{os.environ['PATH']}", "HOME": str(root)}
+    r = subprocess.run(["bash", str(root / "scripts" / "hub" / "org-python.sh"), "-c",
+                        "import os, sys; print(os.environ.get('HUB'), sys.argv[1])", "a b"],
+                       capture_output=True, text=True, env=env, timeout=60)
+    assert r.stdout.strip() == ("1 a b" if prefix else "None a b"), r.stderr
+
+
+def test_codex_guards_are_installed_and_other_hooks_kept(tmp_path):
+    root = tmp_path / "repo"
+    (root / "scripts" / "paseo").mkdir(parents=True)
+    for name in ("paseo/enable-codex-paseo.sh", "paseo/room.sh", "hook-codex-guard-bridge.py"):
+        shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
+    stub = windows_venv(root)
+    (stub / "codex").write_text("#!/bin/sh\necho codex-cli 1\n")
+    (stub / "codex").chmod(0o755)
+    # `pwd -W` is Git Bash's; here the plain path stands in for it.
+    script = root / "scripts" / "paseo" / "enable-codex-paseo.sh"
+    script.write_text(script.read_text(encoding="utf-8").replace("pwd -W", "pwd"), encoding="utf-8")
+    home, codex = root / "paseo-home", root / "codex-home"
+    env = {"PATH": f"{stub}:{os.environ['PATH']}", "HOME": str(root), "ORG_PASEO_HOME": str(home), "CODEX_HOME": str(codex)}
+
+    def apply():
+        return subprocess.run(["bash", str(script), "apply"], capture_output=True, text=True, env=env, timeout=60)
+
+    r = apply()
+    assert r.returncode == 0, r.stderr
+    hooks = json.loads((codex / "hooks.json").read_text())["hooks"]
+    command = hooks["PreToolUse"][0]["hooks"][0]["command"]
+    assert command == f"{root}/.venv/Scripts/python.exe {root}/scripts/hook-codex-guard-bridge.py PreToolUse"
+    assert set(hooks) == {"PreToolUse", "UserPromptSubmit", "Stop"} and (home / "org-codex-ph-on").exists()
+    assert not (home / "org-codex-clevel-on").exists()   # no C-level runs on winbox
+    (codex / "hooks.json").write_text('{"hooks": {"Stop": []}}')
+    r = apply()
+    assert r.returncode == 2 and "REFUSED" in r.stderr
+    assert json.loads((codex / "hooks.json").read_text()) == {"hooks": {"Stop": []}}
