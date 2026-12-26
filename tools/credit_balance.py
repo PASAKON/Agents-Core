@@ -670,7 +670,11 @@ def _read_plans(path: Path) -> dict[str, dict[str, Any] | None]:
         if not isinstance(entry, dict):
             out[plan] = None
             continue
-        out[plan] = {k: entry.get(k) for k in keys if k in entry}
+        entry_dict = {k: entry.get(k) for k in keys if k in entry}
+        nr = _finite_num(entry.get("now_remaining"))
+        if nr is not None:
+            entry_dict["left_pct"] = round(nr * 100.0, 1)
+        out[plan] = entry_dict
     return out
 
 
@@ -866,6 +870,9 @@ def _build_budget_and_7d(
         "week_cap": week_cap,
         "week_room": week_room,
         "daily_target_usd": daily_target,
+        "day": {"spent": round(float(day_spent), 4), "cap": day_cap, "room": day_room},
+        "week": {"spent": round(float(week_spent), 4), "cap": week_cap, "room": week_room},
+        "month": {"spent": round(float(month_spent), 4), "cap": round(float(month_cap), 4), "room": month_room},
     }
 
     today_date = now_bkk.date()
@@ -877,6 +884,7 @@ def _build_budget_and_7d(
         daily_7d.append({
             "date": d_str,
             "dow_th": dow,
+            "label": dow,
             "usd": round(float(by_day.get(d_str, 0.0)), 4),
         })
     return budget, daily_7d
@@ -917,17 +925,27 @@ def _read_collectors(
     for host, label in labels:
         h = health_by_host.get(host)
         if not h:
-            out.append({"host": host, "label": label, "ok": None})
+            out.append({"host": host, "label": label, "ok": None, "status": "no_data"})
             continue
         last_ok = _parse_iso_dt(h.get("last_success_at"))
         last_err = str(h.get("last_error") or "").strip()
         err_dt = _parse_iso_dt(h.get("last_error_at"))
         if last_ok is None:
-            out.append({"host": host, "label": label, "ok": False if last_err else None})
+            st = "error" if last_err else "no_data"
+            out.append({"host": host, "label": label, "ok": False if last_err else None, "status": st})
             continue
         age_s = max(0.0, (now - last_ok).total_seconds())
-        is_ok = age_s <= COLLECTOR_STALE_S and not (last_err and (err_dt is None or err_dt >= last_ok))
-        out.append({"host": host, "label": label, "ok": bool(is_ok)})
+        has_err = bool(last_err and (err_dt is None or err_dt >= last_ok))
+        if age_s > COLLECTOR_STALE_S:
+            st = "stale"
+            is_ok = False
+        elif has_err:
+            st = "error"
+            is_ok = False
+        else:
+            st = "healthy"
+            is_ok = True
+        out.append({"host": host, "label": label, "ok": bool(is_ok), "status": st})
     return out
 
 
@@ -1118,13 +1136,14 @@ def build_snapshot(
             entry["max"] = max_val
         if sub_note:
             entry["sub_note"] = sub_note
+            entry["sub"] = sub_note
         return entry
 
     flow_m = manual.get("flow")
     flow_val = _finite_num(flow_m.get("value")) if flow_m else None
     el_m = manual.get("elevenlabs")
     el_val = _finite_num(el_m.get("value")) if el_m else None
-    cu_m = manual.get("colab_cu")
+    cu_m = manual.get("colab") or manual.get("colab_cu")
     cu_val = _finite_num(cu_m.get("value")) if cu_m else None
     fi_rem, fi_day = _read_flow_image_remaining(root / FLOW_IMAGE_DAILY_REL, now=cur_now)
 
@@ -1157,7 +1176,7 @@ def build_snapshot(
             as_of=fi_day,
         ),
         _sub_row(
-            "colab_cu",
+            "colab",
             "Colab",
             "cu",
             value=_clean_number(cu_val, "cu") if cu_val is not None else None,
@@ -1181,8 +1200,10 @@ def build_snapshot(
         "cash_total_usd": cash_total_usd,
         "low_count": low_count,
         "budget_usd": budget_usd if budget_usd is not None else 80,
+        "daily_target_usd": budget["daily_target_usd"],
         "rows": rows,
         "api_rows": api_rows,
+        "subscription_rows": sub_rows,
         "sub_rows": sub_rows,
         "budget": budget,
         "daily_spend_7d": daily_spend_7d,
