@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-98 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 23 · Standard 18 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
+99 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 23 · Standard 19 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -75,12 +75,12 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Procedure_Blender_Previz` | CMO | cmo, cto | Drive Blender (on winbox) from a Claude session to build free camera-previz for AI film scenes — the proven camera rigs (retreat-lead… |
 | `CMO_Procedure_CharacterSheet` | CMO | cmo, worker | Generate a neutral, reusable AI character reference sheet (white-background emotion grid + one full-body panel) for any film/video project… |
 | `CMO_Procedure_ChatGPTImage_LakornCover` | CMO | cmo, cto, browser_operator | Make the cover of a ละครสั้นคุณธรรม / ILAG drama episode the way the CEO approved on 'จุดจบของเจ้าหนี้นอกระบบ' (2026-09-24): people from… |
-| `CMO_Procedure_ClientScript_Handoff` | CMO | cmo, content_strategist, script_writer, developer | Write, revise, and file client/broker video scripts as shared Google Docs, sending 1 pure Topic/Tags/Script block per clip to Telegram and… |
+| `CMO_Procedure_ClientScript_Handoff` | CMO | cmo, content_strategist, script_writer, developer | Write and revise client/broker scripts as Google Docs, and deliver finished clips via /run client-copy-card (1 EP = 1 quiet card). |
 | `CMO_Procedure_Colab_DirectRender` | CMO | cmo, cto | Render AI video clips (not 18+) on Google Colab straight from Contabo, with no studio and no Mac: write one take spec (JSON: scenes, refs… |
 | `CMO_Procedure_JadeTally_ViralShorts` | CMO | cmo, project_head, video_editor | Re-edit raw uncut 16:9 1080p24 Jade Tally All Scene clips and original 1.0x Thai audio into 0-CU / $0 standalone 9:16 viral YouTube Shorts… |
 | `CMO_Procedure_MYPASAKON_AudioTrim` | CMO | cmo, project_head, video_editor | Identify, select, trim, pace with Selective Smart Audio Overlap J-Cut, and master Golf Pasakon's recorded narration from a MYPASAKON… |
 | `CMO_Procedure_MYPASAKON_Cut` | CMO | cmo, cto, project_head, video_editor, developer | Cut a MYPASAKON (@mypasakon) 9:16 TikTok episode combining the channel's measured viral visual grammar (2-layer RVM cutout Hook, headroom… |
-| `CMO_Procedure_MoonieXPoster_Queue` | CMO | cmo, cto, developer, video_editor | Submit any TikTok channel episode (Black Liquidity, MyPasakon, Trader Uncut, ILAG) into the shared MoonieX Poster 1-Card Auto-Queue API… |
+| `CMO_Procedure_MoonieXPoster_Queue` | CMO | cmo, cto, developer, video_editor | Submit TikTok episodes (BL, MyPasakon, Trader Uncut, ILAG) into MoonieX Poster: Stage 1 Review, Stage 2 Auto Draft, Stage 3 /run copy_post. |
 | `CMO_Procedure_RealFootageCapture` | CMO | cmo, cto, developer, browser_operator, video_editor | Capture real web footage (a company logo, its live site, a WikiFX page) as vertical clips and stills, censored by position so viewers… |
 | `CMO_Procedure_ReelEditor_TH` | CMO | cmo, worker | Turn a talking-head clip (a single person to camera, usually shot on a phone) into a finished vertical 9:16 Thai-subtitled… |
 | `CMO_Procedure_TikTok_CTAMotion` | CMO | cmo, cto, developer, video_editor | Add pixel-locked 1080x1920 TikTok CTA animations (Follow +, Comment + live keyword typing, Save bookmark, Share arrow) with SVG ring draw… |
@@ -98,6 +98,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 |---|---|---|---|
 | `CMO_Standard_BlackLiquidity_Script` | CMO | cmo, cto, script_writer, developer | Write the Thai script for a BLACK LIQUIDITY episode — the AI-avatar TikTok channel that exposes Forex and Ponzi scams. Use this whenever… |
 | `CMO_Standard_ChannelVisualKit` | CMO | cmo, project_head, video_editor, web_designer, browser_operator | Multi-platform channel visual kit (Linktree, YouTube, Facebook, LINE OA, OpenChat 9:16 cover, dual-admin avatars, clip grid safe-zone… |
+| `CMO_Standard_EditorSFX` | CMO | cmo, video_editor, script_writer, developer | Mass-editor free SFX library, situation mapping, pre-roll peak alignment, and -14 LUFS mixing rules for vertical reels and shorts. |
 | `CMO_Standard_Film_PromptFormat` | CMO | cmo, cto, script_writer, prompt_engineer, browser_operator | How a shot prompt file is written, for every video engine: two zones (notes / paste block), the order of the paste block, one name per… |
 | `CMO_Standard_GobAndG_LineVoice` | CMO | all | CEO Mentor.Gob & Mentor.G conversational voice for LINE OpenChat groups (MoonieX VIP, MoonieX TradeTech, TTTM): 1-3 short bubbles, ครับ… |
 | `CMO_Standard_HumanVoice_BrandMatrix` | CMO | all | TH/EN human-writing spec (social, TikTok video text, FB posts, chat, formal docs) and the complete Spoken/On-Screen/Written/Formal Brand… |
@@ -150,7 +151,7 @@ Short names kept on purpose (CEO 2026-09-27); the kind lives in the frontmatter 
 | name | kind | owner | audience | what it is |
 |---|---|---|---|---|
 | `relay-login` | Protocol | CTO | cto, cxo, browser_operator, devops_engineer, developer, tester | Get a login done by the CEO from his phone via the Console login relay. |
-| `session-change-model` | Protocol | CTO | cxo | Put a C-level session back on the org standard model (Opus 5.5 1M; effort is the CEO's own call, medium at spawn) when it is running a… |
+| `session-change-model` | Protocol | CTO | cxo | Put a C-level session back on the org standard model (the latest Opus, 1M; effort is the CEO's own call, medium at spawn) when it is… |
 | `session-close` | Gate | CTO | cxo | Verify a session's Entry Problem is actually solved before closing it 🏁. |
 | `session-list` | Protocol | CTO | cxo | List past CTO/CXO sessions still open, with state, blocker, and age. |
 | `session-merge` | Protocol | CTO | cxo | Carry another session's context into this one, then mark it merged. |
@@ -230,3 +231,4 @@ Delete through `scripts/skill-curator.py archive <old>` once the date has passed
 |---|---|---|---|
 | `CTO_ILAG_LakornTheme` | - | cto, browser_operator, developer | ILAG ละครสั้นคุณธรรม theme: gold, white, black (CEO 2026-10-26); tools/ilag_theme.py still draws old navy. Daily 'รู้หรือไม่?' poster… |
 | `humanizer` | - | - | Rewrite AI-sounding text so it reads like the writer without changing what it says. Use when editing or reviewing prose for AI tells… |
+| `mypasakon-wardrobe` | - | - | Select one approved 4K presenter preset per MYPASAKON clip, check outfit continuity, or prepare reference stills and client shirts. Use… |

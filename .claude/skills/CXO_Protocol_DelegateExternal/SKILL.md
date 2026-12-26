@@ -22,6 +22,12 @@ CLIs fighting over one conversation.
 Claude's job here is **the two ends, not the middle**: specify precisely, then
 verify honestly.
 
+**HARD - Cross-host CXO delegation uses Shadow Tabs only (CEO 2026-12-26, O-20261226-2129-e042):**
+- Only the 5 C-level rooms sit on Paseo's front page (`tools/paseo_clevel.py`).
+- Any CXO delegating cross-host to `winbox` or `mac` MUST use a Paseo Shadow Tab hidden inside that CXO's top-right Workspace tabs drawer (`scripts/spawn-ph.sh --host winbox|mac --runner paseo`) and send orders through `tools/send_to_cxo.py` (enforced by a hard `PermissionError` gate when Paseo is active).
+- Default Winbox PH brain: `Gemini Helium (High)` (`gemini-helium-high`). Close finished Shadow Tab PHs via `tools/paseo_ph.py` (`close-shadow --ph <sid>`) to archive both sides and reclaim disk/RAM.
+- **Why hard:** every cross-host delegation must stay visible to the CEO inside the owning CXO's Shadow Tab drawer, never hidden behind invisible background letters. `[SUPERSEDED 2026-12-26]` old cross-host tmux-only PH delegation.
+
 ---
 
 ## 1. When this is the right move

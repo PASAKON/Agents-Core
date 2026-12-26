@@ -959,7 +959,17 @@ def test_send_to_ph_routes_via_shadow_tab_without_double_send(monkeypatch, tmp_p
     assert tab_msgs == [("9981093b", "[CMO] (EP80): เช็กคลิป EP80")]
     assert created == []
 
-    # Falls back to mesh letter when shadow_tab_send returns None or False
+    # CEO hard rule O-20261226-2129-e042: with Paseo enabled, refuse cross-host send without a live shadow tab
+    monkeypatch.setattr(paseo_ph, "enabled", lambda: True)
+    for ret in (None, False):
+        created.clear()
+        monkeypatch.setattr(paseo_ph, "shadow_tab_send", lambda _s, _t, r=ret: r)
+        with pytest.raises(PermissionError, match="O-20261226-2129-e042"):
+            send_to_cxo._send_to_ph("9981093b", "blocked msg")
+        assert created == []
+
+    # Legacy non-Paseo hosts (paseo_ph.enabled() == False) keep the mesh letter fallback
+    monkeypatch.setattr(paseo_ph, "enabled", lambda: False)
     for ret in (None, False):
         created.clear()
         monkeypatch.setattr(paseo_ph, "shadow_tab_send", lambda _s, _t, r=ret: r)

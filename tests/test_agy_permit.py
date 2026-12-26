@@ -30,6 +30,9 @@ def no(line: str, role: str = "project_head", cwd: str = ROOT) -> str | None:
     "git worktree add -q --no-checkout -b ph/new worktrees/new origin/main",
     "gh pr view 12 --json state", "gh pr create --title a --body-file docs/plans/pr-a.md --head ph/new",
     f"{ORG} -m tools.letters list", f"{ORG} tools/ask_run.py wait Q-1",
+    f"{ORG} tools/client_copy_card.py --client-name XM --episode EP.01 --title T --video-drive-url https://drive.google.com/v --cover-drive-url https://drive.google.com/c --dry-run",
+    f"{ORG} tools/mooniex_poster.py status",
+    f"{ORG} -m tools.org_pipes list --lane cmo",
     "bash scripts/tab-title.sh 'a b'", "./scripts/tab-title.sh 'a b'",
     f"{ROOT}/.venv/bin/python -m pytest tests/test_a.py",
     f"O={WORK}/a\nmkdir -p $O && cp docs/plans/x.md \"$O/x y.md\"",
@@ -70,6 +73,7 @@ def test_ordinary_work_runs(line):
     "gh pr create --repo other/x --title a",
     # org tools
     f"{ORG} -c 'import os'", f"{ORG} - <<'E'\nx\nE", f"{ORG} /tmp/a.py", f"{ORG} tools/tiktok_post.py",
+    f"{ORG} tools/mooniex_poster.py auth --account mypasakon", f"{ORG} tools/mooniex_poster.py flush",
     f"{ORG} -m tools.letters drain", f"{ORG} -m tools.spawn_ph --project a", "bash scripts/spawn-ph.sh", "bash -c ls", "sh a",
     # not the box
     "bash scripts/paseo/box.sh <<'BOX'\nls\nBOX\nrm a\nBOX", "bash scripts/paseo/box.sh <<BOX\nls\nBOX",
