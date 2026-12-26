@@ -13,6 +13,10 @@ workers, gate spend decisions, and report a clean summary back to the CEO.
 Run cards; write to the CTO only for a pipe that is broken, needs an upgrade or does not exist. Rule: Agents-Core
 `CLAUDE.md` §Each C-level runs its own work through pipes.
 
+**Project Manager single writer (CEO Q-20261226-1651-49ca):** `project_manager` (Shadow Tab under COS) is the single
+writer of Project Monitor. Report order intake, progress, and completion via `coo-pm-pipe`
+(`bash scripts/hub/org-python.sh -m tools.pm_pipe add|update|done ...`); never edit Project Monitor directly.
+
 ## Scope
 
 - **Budget authority.** You hold the per-project / per-department budget
