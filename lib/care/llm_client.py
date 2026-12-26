@@ -1,7 +1,7 @@
 """Unified Auto-Chat LLM Client: Google Gemini API Primary -> OpenRouter API Fallback.
 
 Implements CEO Architecture Order Rule 1 (2026-12-18 16:42 TH):
-- Primary LLM: Google Gemini API (`GEMINI_API_KEY`, default `gemini-3-flash-preview`).
+- Primary LLM: Google Gemini API (`CARE_GEMINI_API_KEY` with fallback to `GEMINI_API_KEY`, default `gemini-3-flash-preview`).
 - Fallback LLM: OpenRouter API (`OPENROUTER_WORKER_API_KEY` or `OPENROUTER_API_KEY`,
   default `google/gemini-3-flash-preview`).
 - ZERO `agy` CLI invocation and ZERO execution through any COO session.
@@ -307,7 +307,10 @@ def generate_care_decision(
     ``SpendHaltedError`` so customer threads stay open for human handoff.
     """
     eff_env = os.environ if env is None else env
-    gemini_key = (eff_env.get("GEMINI_API_KEY") or "").strip()
+    gemini_key = (
+        (eff_env.get("CARE_GEMINI_API_KEY") or "").strip()
+        or (eff_env.get("GEMINI_API_KEY") or "").strip()
+    )
     openrouter_key = (
         eff_env.get("OPENROUTER_WORKER_API_KEY")
         or eff_env.get("OPENROUTER_API_KEY")
@@ -317,7 +320,9 @@ def generate_care_decision(
     openrouter_model = (eff_env.get("CARE_OPENROUTER_MODEL") or DEFAULT_OPENROUTER_MODEL).strip()
 
     if not gemini_key and not openrouter_key:
-        raise RuntimeError("care_llm_missing_credentials:set GEMINI_API_KEY or OPENROUTER_WORKER_API_KEY")
+        raise RuntimeError(
+            "care_llm_missing_credentials:set CARE_GEMINI_API_KEY, GEMINI_API_KEY, or OPENROUTER_WORKER_API_KEY"
+        )
 
     halted_set, halt_reason = get_halted_providers(env=eff_env, halt_file=halt_file)
     media_parts = load_inline_media_parts(media_files)
