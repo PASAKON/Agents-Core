@@ -19,9 +19,10 @@ PEOPLE = [
 
 @pytest.mark.parametrize("role,persona,emoji", PEOPLE)
 def test_builder_and_winbox_json(role, persona, emoji):
+    disp = "COS" if role == "coo" else role.upper()
     assert config.persona_emoji_for(role) == emoji
-    assert sn.clevel_name(role, persona, "contabo") == f"\U0001F310 {role.upper()} ({emoji}: {persona})"
-    expected = f"\U0001F5A5\ufe0f {role.upper()} ({emoji}: {persona})"
+    assert sn.clevel_name(role, persona, "contabo") == f"\U0001F310 {disp} ({emoji}: {persona})"
+    expected = f"\U0001F5A5\ufe0f {disp} ({emoji}: {persona})"
     assert sn.clevel_name(role, persona, "winbox") == expected
     proc = subprocess.run(
         [sys.executable, "-m", "lib.session_names", "name", "--host", "winbox",

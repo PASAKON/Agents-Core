@@ -204,7 +204,7 @@ def test_the_coo_needs_its_launcher_uuid_file(box):
     (box.locks / "coo-fde4c4ca.uuid").write_text(U_COO)
     assert box.request("coo-fde4c4ca", "x").startswith("queued")
     rs.once("contabo", box.pending, now=1.0)
-    assert box.sent[0] == ("sompong", f"/rename {CONTABO} COO (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong) — x")
+    assert box.sent[0] == ("sompong", f"/rename {CONTABO} COS (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong) — x")
 
 
 @pytest.mark.parametrize("box_name,body", [
@@ -844,9 +844,9 @@ def test_a_state_glyph_stays_in_front_of_the_emoji(box):
 def test_the_sweep_reaches_the_coo_in_its_fixed_tmux_once_the_launcher_file_names_it(box):
     (box.locks / "coo-fde4c4ca.uuid").write_text(U_COO)
     rs.sweep("contabo", box.pending, 1.0)
-    assert box.pending["coo-fde4c4ca"]["name"] == f"{CONTABO} COO (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong)"
+    assert box.pending["coo-fde4c4ca"]["name"] == f"{CONTABO} COS (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong)"
     rs.once("contabo", box.pending, now=1.0)
-    assert ("sompong", f"/rename {CONTABO} COO (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong)") in box.sent
+    assert ("sompong", f"/rename {CONTABO} COS (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong)") in box.sent
 
 
 @pytest.mark.parametrize("host,emoji,darwin", [("contabo", CONTABO, False), ("mac", MAC, True)])
@@ -1186,7 +1186,7 @@ def test_the_coo_record_without_a_tmux_field_is_found_by_its_pane(box, stranger)
     del box.panes["sompong"]
     assert box.request("coo-fde4c4ca", "x").startswith("queued")
     rs.once("contabo", box.pending, now=1.0)
-    assert ("sompong", f"/rename {CONTABO} COO (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong) — x") in box.sent
+    assert ("sompong", f"/rename {CONTABO} COS (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong) — x") in box.sent
 
 
 def test_a_missing_tmux_field_is_allowed_only_for_a_fixed_tmux_role(box):
