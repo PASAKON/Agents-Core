@@ -151,6 +151,44 @@ def test_shadow_acp_dynamic_rooms_and_winbox_thai_messages(tmp_path: Path, monke
     assert "Mac" not in resp["error"]["message"]
 
 
+def test_a_project_head_gets_its_own_home_row_and_closing_archives_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CEO 27 Dec 2026: a Project Head sits on the home page beside the C-levels; the drawer is for workers."""
+    from tools import paseo_clevel
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    cxo, tab = "cccccccc-1111-4000-8000-000000000001", "dddddddd-2222-4000-8000-000000000002"
+    (locks / "cto-c93d9ff5.paseo").write_text(cxo + "\n", encoding="utf-8")
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(*args: str, **_kw: Any) -> Any:
+        calls.append(args)
+        out: Any = {}
+        if args[:2] == ("agent", "ls"):
+            out = [{"id": cxo, "workspaceId": "ws-cto"}, {"id": tab, "workspaceId": "ws-ea"}]
+        elif args[0] == "run":
+            out = {"agentId": tab}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(out), stderr="")
+
+    rows: list[tuple[str, bool]] = []
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    monkeypatch.setattr(paseo_clevel, "own_room",
+                        lambda title, path=None, *, home_screen_ph=False: rows.append((title, home_screen_ph)) or "ws-ea")
+    paths = {"dynamic_path": tmp_path / "dyn.json", "tabs_dir": tmp_path / "tabs", "rooms_dir": tmp_path / "rooms", "locks_dir": locks}
+    opened = paseo_ph.open_shadow_tab(ph_sid="7d219706", room_id="a1b2c3d4", host="winbox", lane="cto",
+                                      owner_sid="c93d9ff5", project="ExpertAdvisor", **paths)
+    assert opened["workspace_id"] == "ws-ea" and rows == [(opened["title"], True)]
+    assert "PH#7d2 - ExpertAdvisor" in opened["title"]
+    run = next(c for c in calls if c[0] == "run")
+    assert run[run.index("--workspace") + 1] == "ws-ea"
+
+    from lib import mesh
+    monkeypatch.setattr(mesh, "dispatch", lambda *a, **k: {"ok": True})
+    paseo_ph.close_shadow_ph("7d219706", config_path=tmp_path / "none.yaml", **paths)
+    assert ("workspace", "archive", "ws-ea") in calls
+
+
 def test_open_shadow_tab_attaches_to_cxo_workspace_and_close_shadow_cleans_all(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -205,6 +243,7 @@ def test_open_shadow_tab_attaches_to_cxo_workspace_and_close_shadow_cleans_all(
     assert opened["provider"] == "win-agy"
     # Never rename the shared CXO workspace!
     assert not any(c[:2] == ("workspace", "rename") for c in calls)
+    assert json.loads((tabs_dir / f"{tab_aid}.json").read_text())["home_row"] is False
     assert (tabs_dir / f"{tab_aid}.json").is_file()
 
     # Refuses when CXO workspace cannot be found

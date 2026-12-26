@@ -499,7 +499,11 @@ def open_shadow_tab(
     rooms_dir: Path | None = None,
     locks_dir: Path | None = None,
 ) -> dict:
-    """Open a Shadow Tab strictly inside the owning CXO's Contabo Paseo workspace."""
+    """Open the Contabo chat of a remote Project Head or worker.
+
+    A C-level's own helper (a project with a position in session_names.PH_POSITIONS, or a `Cto...` one) is a
+    worker: a tab inside the owning CXO's workspace. Any other project is a Project Head the CEO talks to
+    himself: its own row on the home page, under Projects (CEO 27 Dec 2026, on the app's two screens)."""
     if not re.fullmatch(r"[0-9a-f]{8}", ph_sid or ""):
         raise ValueError(f"invalid ph_sid {ph_sid!r}")
     if not re.fullmatch(r"[0-9a-f]{8}", room_id or ""):
@@ -528,11 +532,16 @@ def open_shadow_tab(
     host_emoji = "🖥️" if host == "winbox" else "💻"
     prov_name = f"{host_short}-{family}"
     pos = session_names.ph_position(project)
-    if pos == "PH":
+    home_row = pos == "PH" and not project.casefold().startswith(lane.casefold())
+    if pos == "PH" and not home_row:
         pos = "Dev"
     short_proj = project[3:] if project.startswith("Cto") and len(project) > 3 else project
     # CEO ruling Q-20261226-1513-4b56: short worker position format per host, e.g. "🖥️ Dev#a1b - Win1"
     title = f"{host_emoji} {pos}#{ph_sid[:3]} - {short_proj}"
+    ws_id = cxo_ws_id
+    if home_row:
+        from tools import paseo_clevel
+        ws_id = paseo_clevel.own_room(title, home_screen_ph=True)
 
     # Write dynamic-rooms.json and create rooms/<room_id> BEFORE `paseo run` so shadow-acp resolves immediately.
     dyn_rooms = [r for r in _load_dynamic_shadow_rooms(dynamic_path) if r.get("id") != room_id and r.get("ph_sid") != ph_sid]
@@ -552,7 +561,7 @@ def open_shadow_tab(
 
     run_res = _run(
         "run", "--no-wait", "--json",
-        "--workspace", cxo_ws_id,
+        "--workspace", ws_id,
         "--cwd", str(rdir),
         "--provider", prov_name,
         "--title", title,
@@ -576,7 +585,8 @@ def open_shadow_tab(
             "host": host,
             "room_id": room_id,
             "ph_sid": ph_sid,
-            "workspace_id": cxo_ws_id,
+            "workspace_id": ws_id,
+            "home_row": home_row,
             "owner_role": lane,
             "owner_sid": owner_sid,
             "project": project,
@@ -589,7 +599,7 @@ def open_shadow_tab(
     _run("agent", "update", tab_aid, "--name", title)
     return {
         "tab_agent_id": tab_aid,
-        "workspace_id": cxo_ws_id,
+        "workspace_id": ws_id,
         "room_id": room_id,
         "ph_sid": ph_sid,
         "provider": prov_name,
@@ -647,7 +657,13 @@ def close_shadow_ph(
                 break
 
     if tab_aid:
+        try:
+            tab = json.loads((tdir / f"{tab_aid}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            tab = {}
         _run("agent", "archive", tab_aid, timeout=60)
+        if isinstance(tab, dict) and tab.get("home_row") is True and tab.get("workspace_id"):
+            _run("workspace", "archive", str(tab["workspace_id"]), timeout=60)   # its own row, never a C-level's
         (tdir / f"{tab_aid}.json").unlink(missing_ok=True)
     if room_id:
         shutil.rmtree(rroot / room_id, ignore_errors=True)

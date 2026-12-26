@@ -1010,3 +1010,26 @@ def test_send_to_ph_routes_via_shadow_tab_without_double_send(monkeypatch, tmp_p
         out2 = send_to_cxo._send_to_ph("9981093b", "fallback msg")
         assert "delivered on mac" in out2
         assert len(created) == 1
+
+
+def test_unbound_catalog_lists_the_models_of_a_room_on_that_host_and_stays_unbound(tmp_path, monkeypatch):
+    tabs = tmp_path / "tabs"
+    tabs.mkdir()
+    (tabs / "t1.json").write_text(json.dumps({"host": "winbox", "room_id": "a1b2c3d4"}))
+    (tabs / "t2.json").write_text(json.dumps({"host": "mac", "room_id": "11111111"}))
+    monkeypatch.setattr(shadow_acp, "allowed_shadow_rooms", lambda *_: frozenset({"a1b2c3d4", "11111111"}))
+    calls, emitted = [], []
+
+    def transport(verb, *args, timeout):
+        calls.append((verb, *args))
+        return {"ok": True, "result": {"models": {"claude": [{"id": "claude-opus-5-6", "name": "Opus 5.6", "thinking_options": ["high"]}]}, "current": {"family": "agy"}}}
+
+    srv = shadow_acp.ShadowACP(host="winbox", family="claude", transport=transport, emit=emitted.append,
+                               tabs_dir=tabs, rooms_dir=tmp_path / "rooms")
+    srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+    assert calls == [("shadow_read", "a1b2c3d4", "__models__")]
+    result = emitted[-1]["result"]
+    assert "claude-opus-5-6" in json.dumps(result["configOptions"])
+    refused = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+                                  "params": {"sessionId": result["sessionId"], "configId": "model", "value": "claude-opus-5-6"}})
+    assert "error" in refused and len(calls) == 1

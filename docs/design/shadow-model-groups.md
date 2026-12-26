@@ -64,9 +64,9 @@ Added to `tools/node_dispatch.py` (`LOCAL_AUDIT_VERBS`, `HANDLERS`, `_ARGSPEC`) 
 | Host gate | `_self_host() == "mac"` only (winbox later). Fails closed elsewhere (`Refusal`, exit 2). |
 | Room gate | `room_id` must match `[0-9a-f]{8}` **and** be listed in `config/shadow-rooms.yaml` (whatever rooms it lists). |
 | Fixed args (4) | `(room_id, family, model_id, effort)` — no flags, no JSON blob, no extra keys. `family`: `claude\|codex\|agy` (switches provider via `switchAgentProvider` when different from the room's current provider). `model_id`: `^[A-Za-z0-9._:/\[\]-]{1,80}$` **and** present in live `paseo provider models <provider> --thinking --json`. `effort`: `^(default\|low\|medium\|high\|xhigh\|max)$` **and** valid for `model_id`. |
-| Helper | Fixed-arg Node helper `scripts/paseo/shadow-set-model.mjs` using `@getpaseo/client` beside the CLI `paseo_ph` uses (`setAgentModel`, `setAgentThinkingOption`, `switchAgentProvider`). Refuses when missing. |
+| Helper | Fixed-arg Node helper `scripts/paseo/shadow-set-model.mjs` using `@getpaseo/client` beside the CLI `paseo_ph` uses (`setAgentModel`, `setAgentThinkingOption`, `switchAgentProvider`). It connects like the CLI: `waitForDaemonReady` of `@getpaseo/server/daemon-files`, then `createHostClient` of `@getpaseo/client/node`. Refuses when missing. |
 | Busy / perm gate | Runs `paseo agent inspect <room_id> --json` first (reuses `_shadow_check_inspect`). Refuses if `Archived` is true (`Failure`), if `Status` in `("running", "working", "busy", "in_progress")` (`Refusal`), or if `PendingPermissions` is non-empty (`Refusal`). |
-| Scope | Fixed argv list (no shell). Cannot change `mode`, `provider`, `env`, `cwd`, or send a prompt. |
+| Scope | Fixed argv list (no shell). Cannot change `env` or `cwd`. A change of provider names the org mode itself (claude `auto`, codex `auto`, antigravity `default`; without one Paseo starts Claude with permissions bypassed) and sends one fixed line, because Paseo starts the new AI on a message. |
 | Audit & reply | Audited locally in `state/mesh-audit/maintenance.jsonl`. Returns `{"room_id", "provider", "model", "effort", "changed": true}`. |
 
 ## 5. Icons
