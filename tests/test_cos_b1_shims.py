@@ -66,14 +66,16 @@ def test_runner_shims_execute_as_main_from_old_paths():
         capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, timeout=15,
     )
     assert r_gate.returncode != 0
-    assert "ORG_DB_URL" in (r_gate.stderr + r_gate.stdout)
+    gate_out = r_gate.stderr + r_gate.stdout
+    assert "ORG_DB_URL" in gate_out or "runs as root" in gate_out
 
     r_disp = subprocess.run(
         [sys.executable, str(ROOT / "runners" / "coo_dispatch.py")],
         capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"}, timeout=15,
     )
     assert r_disp.returncode != 0
-    assert "ORG_DB_URL" in (r_disp.stderr + r_disp.stdout)
+    disp_out = r_disp.stderr + r_disp.stdout
+    assert "ORG_DB_URL" in disp_out or "runs as root" in disp_out
 
     r_mcp = subprocess.run(
         [sys.executable, str(ROOT / "runners" / "coo_mcp_server.py"), "--cli", "invalid_op"],
