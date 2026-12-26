@@ -1,7 +1,7 @@
 ---
 name: CMO_Procedure_ClientScript_Handoff
 kind: procedure
-description: 'PROCEDURE — Write, revise, and file client/broker video scripts as shared Google Docs, and deliver finished client videos+covers to the CEO exclusively via `/run` `client-copy-card` (`tools/client_copy_card.py`, `--template client_copy --quiet`, 1 EP = 1 card, pure payload only; LINE G. and Telegram forwarding retired permanently). Trigger on /CMO_Procedure_ClientScript_Handoff, "ส่งงานลูกค้า", "สคริปต์ลูกค้า", "ส่งให้โบรกตรวจ", "อันนี้จากลูกค้า".'
+description: 'PROCEDURE — Write and revise client/broker scripts as Google Docs, and deliver finished clips via /run client-copy-card (1 EP = 1 quiet card). Trigger on /CMO_Procedure_ClientScript_Handoff, "ส่งงานลูกค้า", "สคริปต์ลูกค้า", "ส่งให้โบรกตรวจ", "อันนี้จากลูกค้า".'
 owner: CMO
 audience: [cmo, content_strategist, script_writer, developer]
 created_by: agent

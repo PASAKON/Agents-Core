@@ -122,6 +122,9 @@ def build_rule(
         _tool("letters") + rf"(list|read)( {ARG})*",
         _tool("portfolio") + rf"(show|beat|milestone|block|unblock|report|monitor)( {ARG})*",
         _tool("ask_run") + rf"(wait|list|tail)( {ARG})*",
+        _tool("client_copy_card") + rf"{ARG}( {ARG})*",
+        _tool("mooniex_poster") + rf"(submit|update-media|status|watch-card)( {ARG})*",
+        _tool("org_pipes") + rf"(list|check)( {ARG})*",
         _tool("send_to_cxo") + rf"(--(from|subject) {ARG} |--kind (message|ask|blocker|report|answer|fyi) "
                                rf"|--prio (normal|urgent) )*(cto|cmo|cgo|cfo|coo) {ARG}",
         rf"bash ({root}/)?scripts/live-sessions\.sh",

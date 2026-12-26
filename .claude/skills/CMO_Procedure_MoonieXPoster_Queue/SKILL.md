@@ -4,7 +4,7 @@ kind: procedure
 owner: CMO
 aka: [mooniex-poster-queue]
 origin: mooniex-org
-description: 'PROCEDURE — Submit any TikTok channel episode (Black Liquidity, MyPasakon, Trader Uncut, ILAG) into the shared MoonieX Poster 3-Stage Auto-Queue API (`tools/mooniex_poster.py`): Stage 1 Video+Cover Review Card -> Stage 2 immediate Auto TikTok Draft (wake CMO on result/error) -> Stage 3 `/run` `copy_post` card (`--quiet`, timing badge + Save Cover + 1-tap Copy caption; Telegram delivery retired permanently) + zero-token Gmail + instant auto-cleanup. Trigger on /CMO_Procedure_MoonieXPoster_Queue, "MoonieX Poster", "ส่งคลิปเข้าคิว TikTok", "คิวโพสต์ TikTok".'
+description: 'PROCEDURE — Submit TikTok episodes (BL, MyPasakon, Trader Uncut, ILAG) into MoonieX Poster: Stage 1 Review, Stage 2 Auto Draft, Stage 3 /run copy_post. Trigger on /CMO_Procedure_MoonieXPoster_Queue, "MoonieX Poster", "ส่งคลิปเข้าคิว TikTok", "คิวโพสต์ TikTok".'
 created_by: agent
 author: {role: project_head, date: "2026-11-22"}
 improved_by:
