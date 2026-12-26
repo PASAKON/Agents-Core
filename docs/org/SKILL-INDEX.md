@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-99 org skills by kind — Rules 12 · Knowledge 20 · Workflow 7 · Procedure 23 · Standard 19 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
+100 org skills by kind — Rules 12 · Knowledge 20 · Workflow 8 · Procedure 23 · Standard 19 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
 
 ## Rules
 
@@ -56,6 +56,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 
 | name | owner | audience | what it is |
 |---|---|---|---|
+| `CGO_Workflow_Experiment` | CGO | cgo, cmo, data_analyst, browser_operator | Pre-registered single-variable video A/B experiment loop from backend pull to CMO formula decision. |
 | `CMO_Workflow_BlackLiquidity` | CMO | cmo, cto, video_editor, browser_operator, developer | One BLACK LIQUIDITY episode end to end as a Flow: script to publish, through ClaudeFlow stages, Jev, compose, checker and editor. |
 | `CMO_Workflow_KhaoHomEpisode` | CMO | cmo, project_head, video_editor, browser_operator, researcher, script_writer, content_strategist | Make one episode of "เอาชีวิตรอดกับข้าวหอม" (vertical 9:16 Short, ข้าวหอม vs a foil) from facts to a posted clip, the way EP1 shipped on… |
 | `CMO_Workflow_LakornSerial` | CMO | cmo, cto | Ordered workflow for a ละครสั้นคุณธรรม Facebook serial (ILAG Studio): 10-20 min EPs, each a complete case with a 15-second hook, twist and… |

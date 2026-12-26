@@ -26,7 +26,7 @@ Turns posted short-video volume (`@black_liquidity`, `@mypasakon`, YouTube Short
 - **HARD — Never call a winner, lose an arm, or edit `CMO_Standard_ViralFormula` from model memory.**
   **Why hard:** irreversible-bad-direction — hallucinated metrics send the entire CMO lane to cut worse videos. Every number in a readout cites its saved JSON/CSV file path from `state/cgo/` (or DB row) and sample size `N` (`O-20261226-0824-263b`).
 - **HARD — Do not log in to a second Chrome profile for the same TikTok account.**
-  **Why hard:** platform revocation — TikTok drops active sessions on multi-profile sign-in (`relay-login` §HARD rule). Reuse the canonical Browser Home lock (`home:contabo:9282` for BL, `home:contabo:9283` for MPK).
+  **Why hard:** platform revocation — TikTok drops active sessions on multi-profile sign-in (`relay-login` §HARD rule). Reuse the canonical Browser Home lock (`home:contabo:9282` for BL, `home:contabo:9292` for MPK).
 - **HARD — Zero spend without a CEO Run card.**
   **Why hard:** money — CGO experiments default to `$0` organic runs (`ALL_Rules_Approvals`).
 - **Code Gates promotion (`Q-20261226-0206-ca69`):** If a worker/subagent misreports a metric or drops a citation twice (`>= 2` independent misses), convert the check into a deterministic CLI validator instead of adding prose here.
