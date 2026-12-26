@@ -1343,6 +1343,10 @@ def run_approved_reply(
         first_message=False,
         status=str(send_res.get("status") or "sent"),
     )
+    # A person has answered: the open escalation is over. Left open, the customer's next message or picture is
+    # filed as `followup_while_open_escalation` and never captured (COO, @cha_kir._, 27 Dec).
+    if str(send_res.get("status") or "sent") == "sent":
+        ledger.clear_needs_human(eff_handle)
     return {
         "channel": channel.slug,
         "key": key,
