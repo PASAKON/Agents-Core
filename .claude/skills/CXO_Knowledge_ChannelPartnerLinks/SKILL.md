@@ -7,7 +7,7 @@ audience: [all]
 created_by: agent
 author: {role: coo, date: "2026-12-17"}
 improved_by:
-  - {role: coo, date: "2026-12-18", what: "Added @black_liquidity tutorial video clip registry (7720336115638652181 & 7720301193716616468), standalone copyable CodeXM bubble rule, and pointer to COS_Standard_LunarChatClosing"}
+  - {role: coo, date: "2026-12-18", what: "Added @black_liquidity tutorial video clip registry (7720336115638652181 & 7720301193716616468), standalone copyable CodeXM bubble rule, and pointer to COO_Standard_LunarChatClosing"}
   - {role: coo, date: "2026-12-18", what: "Registered isolated BLACK LIQUIDITY LINE Official Account (@484hmkqs / https://lin.ee/oROTLsv, 1-on-1 Chat enabled) per CEO Q-20261217-1915-89dc"}
 aka: []
 verified: "2026-12-18"
@@ -42,7 +42,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 | **LINE OA (Isolated)** | `BLACK LIQUIDITY` (1-on-1 Chat ON) | **`@484hmkqs`** | **ทักแชทแอดมินช่อง BL:** `https://lin.ee/oROTLsv` *(แยกแบรนด์ 100% ห้ามส่ง `@mooniex` ในช่อง BL)* |
 | **LINE OpenChat (Isolated)** | `BLACK LIQUIDITY` (`BL Admin`) | — | **เข้ากลุ่มคอมมูนิตี้ช่อง BL:** `https://line.me/ti/g2/e_hX5E5ABIEvvEUbfrtxneiuyajxVTC_E1p9Ww` |
 
-**`@black_liquidity` Favorited Tutorial Clips for 1-on-1 DM Closing (`COS_Standard_LunarChatClosing`):**
+**`@black_liquidity` Favorited Tutorial Clips for 1-on-1 DM Closing (`COO_Standard_LunarChatClosing`):**
 - **เปิดพอร์ตเพิ่ม รับเงินคืนรีเบต (สำหรับคนที่มีบัญชี XM อยู่แล้ว):** `https://www.tiktok.com/@black_liquidity/video/7720336115638652181`
 - **วิธีโอนเงินคืน เข้าพอร์ต MT5 (จาก XM MyWallet):** `https://www.tiktok.com/@black_liquidity/video/7720301193716616468`
 
@@ -79,7 +79,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 
 - Approval and public-repo secrecy rules → `ALL_Rules_Approvals`, `ALL_Rules_Secrets`
 - Customer Care rebate & back-pay rules → `CARE_Rules_MoonieX`
-- 1-on-1 DM 3–5 turn friend-first closing, tutorial video & standalone code bubble → `COS_Standard_LunarChatClosing`
+- 1-on-1 DM 3–5 turn friend-first closing, tutorial video & standalone code bubble → `COO_Standard_LunarChatClosing`
 - Creating or modifying campaigns → `COS_Procedure_PartnerCampaigns`
 
 ## Field notes
