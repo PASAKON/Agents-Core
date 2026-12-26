@@ -33,7 +33,13 @@ from tools import clevel_gate, paseo_clevel, paseo_names, paseo_ph, session_dige
 LOCKS_DIR = ROOT / "state" / "locks"
 COO_DIR = Path(os.environ.get("ORG_PASEO_COO_DIR", "/var/lib/org-paseo-coo"))
 SOMPONG_DIR = Path(os.environ.get("SOMPONG_DIR", "/opt/MoonieXHQ/Projects/MoonieX/SomPong"))
+SUPPORT_LINK = Path(os.environ.get("SOMPONG_SUPPORT_DIR", "/opt/MoonieXHQ/Projects/MoonieX/Support"))
 USER = os.environ.get("SOMPONG_USER", "sompong")
+
+
+def workspace_dir() -> Path:
+    """Prefer Support symlink when present so Paseo groups SomPong under '[S] Support'."""
+    return SUPPORT_LINK if SUPPORT_LINK.exists() else SOMPONG_DIR
 DB_URL_FILE = Path("/run/sompong-coo/org-db.url")
 OLD_UNITS = ("mooniex-sompong.service", "org-sompong-agy-fallback.service")
 SID_RE = re.compile(r"[0-9a-f]{8}")
@@ -165,7 +171,7 @@ def start(sid: str | None = None) -> str:
             # The folder is for Paseo, which reads the chat's transcript there; coo.sh does not pass it on.
             sid, env={"ORG_PASEO_COO": state["nonce"], "CLAUDE_CONFIG_DIR": str(claude_home)}, model=model, effort=paseo_ph.thinking(model, effort),
             title=paseo_names.clevel("coo", learning=True), prompt=LEARN.format(sid=sid, root=ROOT, dir=COO_DIR),
-            locks_dir=COO_DIR, role="coo", cwd=SOMPONG_DIR)
+            locks_dir=COO_DIR, role="coo", cwd=workspace_dir())
     except Exception as e:
         save({**state, "phase": "failed"})      # a chat that did start is refused by the wrapper
         raise Refused(f"the chat did not start: {e}") from e
@@ -221,16 +227,28 @@ def end() -> str:
     return "closed; the tmux COO may start: systemctl enable --now mooniex-sompong.service"
 
 
+def rename_support() -> str:
+    """Update SomPong's live Paseo agent & workspace title to COS display name."""
+    state = load()
+    aid = str(state.get("agent") or "").strip()
+    if not aid:
+        raise Refused("there is no COS/COO Paseo chat")
+    title = paseo_names.clevel("coo")
+    paseo_names.give(aid, title)
+    return f"renamed {aid} to {title}"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m tools.paseo_coo")
     sub = ap.add_subparsers(dest="verb", required=True)
     sub.add_parser("start").add_argument("--session", help="the running COO's id (default: state/locks/coo-active)")
     sub.add_parser("phase").add_argument("token")
-    for verb in ("live", "end", "status"):
+    for verb in ("live", "end", "status", "rename-support"):
         sub.add_parser(verb)
     a = ap.parse_args(argv)
     try:
         print({"start": lambda: start(a.session), "phase": lambda: phase(a.token), "live": live, "end": end,
+               "rename-support": rename_support,
                "status": lambda: json.dumps({k: v for k, v in load().items() if k != "nonce"})}[a.verb]())
     except (Refused, paseo_clevel.Refused, session_digest.DigestError, OSError, ValueError, LookupError,
             subprocess.SubprocessError) as e:

@@ -116,7 +116,7 @@ WORKER_NAME_RE = re.compile(
     r"#(?P<id3>[0-9a-f]{3})(?: (?P<rest>.*))?$")
 # C-level: "CTO (Kavin) — topic" / "CFO" (no id, no topic group), or compact "CTO#c34 Main" / "COO SomPong".
 _C_LEVEL_BODY_RE = re.compile(
-    r"^(?P<role>C[A-Z]O)(?:(?: \((?:(?P<person_emoji>[^\w\s():]+): )?(?P<persona>[A-Za-z]{2,32})\))?(?P<otopic> — .*)?"
+    r"^(?P<role>C[A-Z]O|COS)(?:(?: \((?:(?P<person_emoji>[^\w\s():]+): )?(?P<persona>[A-Za-z]{2,32})\))?(?P<otopic> — .*)?"
     r"|(?:#(?P<id3>[0-9a-f]{3}))? (?P<topic>(?!\()\S.*))$")
 # the first long form: "MAC CTO #671f688f (topic)", "CONTABO COO (SomPong) #a7eb4963" (same shape as
 # tools/live_sessions._NAME_RE, plus the "( )" topic after the id)
@@ -125,7 +125,7 @@ _MACHINE_LONG_RE = re.compile(
     r"(?:\s+\((?:(?P<person_emoji>[^\w\s():]+): )?[A-Za-z]{2,32}\))?\s+#(?P<id>[0-9a-f]{6,12})\b(?:\s*\((?P<topic>.*)\))?")
 # "Watch Runs: 2🟢" (one pinned session per host, 4 Nov); the old "Watch#a1b Runs: 2🟢" is still read
 _WATCH_RE = re.compile(r"^Watch(?:#(?P<id3>[0-9a-f]{3}) \S| Runs: \S)")
-_NO_ID_ROLES = ("COO",)    # SomPong has no org sid
+_NO_ID_ROLES = ("COO", "COS")    # SomPong has no org sid; COS is the display name for internal role coo
 _DOT = "·"           # the "·" between a worker's short word and its model letter
 
 
@@ -185,18 +185,23 @@ def head_short(project: str | None) -> str:
 
 def clevel_name(role: str, persona: str = "", host: str | None = None) -> str:
     """"<host emoji> <ROLE> (<person emoji>: <Name>)", bare ROLE without a persona. session-rename.sh
-    appends " — <topic>" later. Never cut: it is the one name a C-level has."""
+    appends " — <topic>" later. Never cut: it is the one name a C-level has.
+    Internal role "coo" renders as "COS" (CEO 2026-12-26, Q-20261226-1513-4331)."""
     from lib.config import persona_emoji_for
-    emoji = persona_emoji_for(role.lower()) if persona else ""
+    r_low = "coo" if role.lower() == "cos" else role.lower()
+    r_disp = "COS" if r_low == "coo" else role.upper()
+    emoji = persona_emoji_for(r_low) if persona else ""
     label = f"{emoji}: {persona}" if emoji else persona
-    return host_prefix(host) + role.upper() + (f" ({label})" if persona else "")
+    return host_prefix(host) + r_disp + (f" ({label})" if persona else "")
 
 
 def clevel_identity(name: str) -> tuple[str, str] | None:
-    """Role and persona independent of display emoji and topic; not authentication."""
+    """Role and persona independent of display emoji and topic; not authentication.
+    Normalizes display role "COS" to canonical role "coo"."""
     m = re.fullmatch(_C_LEVEL_BODY_RE.pattern, split_name(name)[2], re.IGNORECASE)
     if m and m.group("persona") and m.group("role").upper() != "CEO":
-        return m.group("role").lower(), m.group("persona").casefold()
+        r = m.group("role").lower()
+        return ("coo" if r == "cos" else r), m.group("persona").casefold()
     return None
 
 
@@ -275,13 +280,16 @@ def parse_short(name: str) -> tuple[str, str] | None:
         return "watch", m.group("id3") or ""
     m = _MACHINE_LONG_RE.match(body)
     if m and m.group("role").strip().upper() != "CEO":
-        return m.group("role").strip().lower().replace(" ", "_"), m.group("id")[:3]
+        r = m.group("role").strip().lower().replace(" ", "_")
+        return ("coo" if r == "cos" else r), m.group("id")[:3]
     m = _C_LEVEL_BODY_RE.match(body)
     if m and m.group("role") != "CEO":
+        r = m.group("role").lower()
+        r = "coo" if r == "cos" else r
         if m.group("id3"):
-            return m.group("role").lower(), m.group("id3")
-        if m.group("topic") is None or m.group("role") in _NO_ID_ROLES:   # "CTO (Kavin)", "CFO", "COO SomPong"
-            return m.group("role").lower(), ""
+            return r, m.group("id3")
+        if m.group("topic") is None or m.group("role") in _NO_ID_ROLES:   # "CTO (Kavin)", "CFO", "COS/COO SomPong"
+            return r, ""
     return None
 
 
@@ -327,11 +335,13 @@ def rule_problem(name: str, role: str, sid: str, host: str | None,
         return None
     cm = _C_LEVEL_BODY_RE.match(body)
     no_id = role.upper() in _NO_ID_ROLES
-    if not cm or cm.group("role") != role.upper():
-        return f'not "{role.upper()} ({persona or "<Name>"})"'
+    accepted_roles = ("COO", "COS") if role.lower() == "coo" else (role.upper(),)
+    disp_role = "COS" if role.lower() == "coo" else role.upper()
+    if not cm or cm.group("role") not in accepted_roles:
+        return f'not "{disp_role} ({persona or "<Name>"})"'
     if cm.group("topic") is None:                       # old shape: "CTO (Kavin)[ — topic]"
         if persona and cm.group("persona") != persona:
-            return f'not "{role.upper()} ({persona})"'
+            return f'not "{disp_role} ({persona})"'
         if cm.group("persona"):
             try:
                 from lib.config import persona_emoji_for
@@ -339,10 +349,10 @@ def rule_problem(name: str, role: str, sid: str, host: str | None,
                 return None
             if (cm.group("person_emoji") or "") != persona_emoji_for(role):
                 return "wrong person emoji"
-    elif bool(cm.group("id3")) == no_id:                # compact: "CTO#c34 Main" / the COO's "COO SomPong"
-        return f'not "{role.upper()}{"" if no_id else "#<id3>"} <topic>"'
+    elif bool(cm.group("id3")) == no_id:                # compact: "CTO#c34 Main" / "COS SomPong" / "COO SomPong"
+        return f'not "{disp_role}{"" if no_id else "#<id3>"} <topic>"'
     elif sid and cm.group("id3") and cm.group("id3") != sid[:3]:
-        return f"{role.upper()}#{cm.group('id3')} is not this session (#{sid[:3]})"
+        return f"{disp_role}#{cm.group('id3')} is not this session (#{sid[:3]})"
     return None
 
 
