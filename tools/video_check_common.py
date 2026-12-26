@@ -23,6 +23,105 @@ END_MOTION_DIFF_THRESHOLD = 0.3
 END_MOTION_PIXEL_DELTA = 8.0
 END_MOTION_MIN_CHANGED_PCT = 0.0004  # >=0.04% moving pixels counts as active UI/chart motion on solid bg
 END_MOTION_MIN_FROZEN_RUN = 5  # >=5 consecutive frames (~0.17s @30fps) triggers freeze flag
+FREEZE_DETECT_NOISE_DB = "-50dB"
+FREEZE_DETECT_MIN_DURATION_S = 1.5
+
+_FREEZE_START_RE = re.compile(r"(?:lavfi\.freezedetect\.)?freeze_start[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+_FREEZE_END_RE = re.compile(r"(?:lavfi\.freezedetect\.)?freeze_end[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+_FREEZE_DUR_RE = re.compile(r"(?:lavfi\.freezedetect\.)?freeze_duration[:=]\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+def parse_freezedetect_output(
+    stderr: str,
+    *,
+    duration_s: float = 0.0,
+    min_duration_s: float = FREEZE_DETECT_MIN_DURATION_S,
+) -> list[dict[str, float]]:
+    """Parse ffmpeg ``freezedetect`` stderr into ``[{start_s, end_s, duration_s}, ...]``.
+
+    Catches both closed freeze spans (``freeze_duration >= min_duration_s``) and trailing open
+    ``freeze_start`` intervals running to ``duration_s``.
+    """
+    freezes: list[dict[str, float]] = []
+    cur_start: float | None = None
+    cur_dur: float | None = None
+    for line in (stderr or "").splitlines():
+        ms = _FREEZE_START_RE.search(line)
+        if ms:
+            cur_start = float(ms.group(1))
+            cur_dur = None
+            continue
+        md = _FREEZE_DUR_RE.search(line)
+        if md:
+            cur_dur = float(md.group(1))
+            if cur_start is not None:
+                end_s = cur_start + cur_dur
+                if cur_dur >= min_duration_s:
+                    freezes.append({
+                        "start_s": round(cur_start, 3),
+                        "end_s": round(end_s, 3),
+                        "duration_s": round(cur_dur, 3),
+                    })
+                cur_start = None
+                cur_dur = None
+            continue
+        me = _FREEZE_END_RE.search(line)
+        if me and cur_start is not None:
+            end_s = float(me.group(1))
+            dur = cur_dur if cur_dur is not None else max(0.0, end_s - cur_start)
+            if dur >= min_duration_s:
+                freezes.append({
+                    "start_s": round(cur_start, 3),
+                    "end_s": round(end_s, 3),
+                    "duration_s": round(dur, 3),
+                })
+            cur_start = None
+            cur_dur = None
+    # Trailing open freeze_start running until the end of the clip.
+    if cur_start is not None and duration_s > cur_start:
+        dur = duration_s - cur_start
+        if dur >= min_duration_s:
+            freezes.append({
+                "start_s": round(cur_start, 3),
+                "end_s": round(duration_s, 3),
+                "duration_s": round(dur, 3),
+            })
+    return freezes
+
+
+def detect_fullclip_freezes(
+    video_path: Path,
+    *,
+    duration_s: float | None = None,
+    noise_db: str = FREEZE_DETECT_NOISE_DB,
+    min_duration_s: float = FREEZE_DETECT_MIN_DURATION_S,
+    runner: Any = None,
+) -> list[dict[str, float]]:
+    """Run full-clip ``ffmpeg -vf freezedetect=n=<noise_db>:d=<min_duration_s> -an -f null -``.
+
+    Fails closed (raises RuntimeError) if ffmpeg fails to run or returns non-zero.
+    """
+    dur = float(duration_s) if duration_s is not None else ffprobe_media(video_path)["duration_s"]
+    cmd = [
+        "ffmpeg", "-nostats", "-i", str(video_path),
+        "-vf", f"freezedetect=n={noise_db}:d={min_duration_s}",
+        "-an", "-f", "null", "-",
+    ]
+    run_fn = runner or subprocess.run
+    proc = run_fn(cmd, capture_output=True, text=True, timeout=180)
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "ffmpeg freezedetect failed").strip().splitlines()
+        raise RuntimeError(f"freezedetect failed on {video_path.name}: {tail[-1] if tail else 'unknown'}")
+    return parse_freezedetect_output(proc.stderr or "", duration_s=dur, min_duration_s=min_duration_s)
+
+
+def format_freeze_error(freezes: list[dict[str, float]]) -> str:
+    spans = ", ".join(
+        f"[{f['start_s']:.2f}s..{f['end_s']:.2f}s ({f['duration_s']:.2f}s)]"
+        for f in freezes[:10]
+    )
+    extra = f" (+{len(freezes) - 10} more)" if len(freezes) > 10 else ""
+    return f"fullclip_freeze: {spans}{extra}"
 
 
 def sha256_file(path: Path) -> str:
