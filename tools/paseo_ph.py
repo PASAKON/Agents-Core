@@ -171,6 +171,135 @@ def wake(sid: str, text: str, locks_dir: Path | None = None, role: str = PH) -> 
     return r is not None and r.returncode == 0
 
 
+SHADOW_ROOMS_CONFIG = ROOT / "config" / "shadow-rooms.yaml"
+SHADOW_TABS_DIR = ROOT / "state" / "shadow-tab" / "tabs"
+
+
+def _shadow_rooms_by_ph(config_path: Path | None = None) -> dict[str, dict]:
+    """Parse config/shadow-rooms.yaml (stdlib only) -> {ph_sid: {id, ph_sid, host, label}}."""
+    path = SHADOW_ROOMS_CONFIG if config_path is None else config_path
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    entries: list[dict] = []
+    cur: dict | None = None
+    in_rooms = False
+    for raw in lines:
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if not line.startswith((" ", "\t")):
+            in_rooms = line.strip() == "rooms:"
+            cur = None
+            continue
+        if not in_rooms:
+            continue
+        m_id = re.match(r"^\s*-\s*id\s*:\s*['\"]?([0-9a-f]{8})['\"]?\s*$", line)
+        if m_id:
+            cur = {"id": m_id.group(1)}
+            entries.append(cur)
+            continue
+        if cur is None:
+            continue
+        m_kv = re.match(r"^\s*(ph_sid|host|label)\s*:\s*(.+?)\s*$", line)
+        if m_kv:
+            val = m_kv.group(2).strip().strip("'\"")
+            cur[m_kv.group(1)] = val
+    out: dict[str, dict] = {}
+    for e in entries:
+        ph_sid = e.get("ph_sid", "")
+        if re.fullmatch(r"[0-9a-f]{8}", ph_sid):
+            out[ph_sid] = e
+    return out
+
+
+def _shadow_providers_map() -> dict[str, dict]:
+    """Return {provider_name: spec} for enabled shadow-tab providers in home()/config.json."""
+    try:
+        cfg = json.loads((home() / "config.json").read_text(encoding="utf-8"))
+        provs = cfg.get("agents", {}).get("providers", {})
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if not isinstance(provs, dict):
+        return {}
+    return {name: spec for name, spec in provs.items() if _is_shadow_tab(spec)}
+
+
+def _find_shadow_tab_agent(room_id: str, tabs_dir: Path | None = None) -> str | None:
+    """Locate the live, unarchived Contabo Paseo shadow tab agentId for `room_id`."""
+    r = _run("agent", "ls", "--json")
+    rows = _json(r.stdout) if r is not None and r.returncode == 0 else None
+    if not isinstance(rows, list):
+        return None
+    live = [a for a in rows if isinstance(a, dict) and not a.get("archivedAt") and _ID_RE.fullmatch(str(a.get("id") or ""))]
+    if not live:
+        return None
+    live_ids = {str(a["id"]) for a in live}
+
+    # 1. Recorded tab -> room binding files written by shadow-acp.py.
+    tdir = SHADOW_TABS_DIR if tabs_dir is None else tabs_dir
+    if tdir.is_dir():
+        for p in sorted(tdir.glob("*.json")):
+            if p.stem not in live_ids:
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("room_id") == room_id:
+                return p.stem
+
+    shadow_provs = _shadow_providers_map()
+    pinned_provs = {
+        name for name, spec in shadow_provs.items()
+        if (spec.get("command") or [])[-2:] == ["--room", room_id]
+    }
+    marker = f"Editor#{room_id[:3]}"
+
+    # 2. Label match, legacy pinned provider match, or title + shadow provider match.
+    for a in live:
+        labels = a.get("labels") if isinstance(a.get("labels"), dict) else {}
+        if labels.get("org.shadow_room") == room_id:
+            return str(a["id"])
+    for a in live:
+        prov = str(a.get("provider") or a.get("Provider") or "")
+        if prov in pinned_provs:
+            return str(a["id"])
+    for a in live:
+        prov = str(a.get("provider") or a.get("Provider") or "")
+        title = str(a.get("title") or a.get("name") or a.get("Name") or "")
+        if prov in shadow_provs and marker in title:
+            return str(a["id"])
+    return None
+
+
+def shadow_tab_send(
+    ph_sid: str,
+    text: str,
+    *,
+    config_path: Path | None = None,
+    tabs_dir: Path | None = None,
+) -> bool | None:
+    """Queue `text` into the live Contabo Paseo shadow tab mapped to `ph_sid`.
+
+    Returns:
+      True  - queued into the shadow tab (`shadow-acp.py` forwards to the Mac room).
+      False - a live shadow tab was found, but `paseo agent send` failed.
+      None  - `ph_sid` is not mapped, Paseo is disabled, or no live shadow tab exists.
+    """
+    if not enabled():
+        return None
+    entry = _shadow_rooms_by_ph(config_path).get(ph_sid)
+    if not entry:
+        return None
+    aid = _find_shadow_tab_agent(entry["id"], tabs_dir=tabs_dir)
+    if not aid:
+        return None
+    r = _run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
+    return r is not None and r.returncode == 0
+
+
 def providers() -> dict:
     """The `agents.providers` block that puts the org wrappers on the built-in providers."""
     block = {
