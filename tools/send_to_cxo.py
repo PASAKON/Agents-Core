@@ -970,6 +970,14 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
     _log_hop(sender_identity, PH_ROLE, sid)
     from_role, from_sid = _mailbox_identity(sender_identity)
     if host:
+        from tools import paseo_ph  # noqa: PLC0415
+        tab_prompt = f"[{label}] ({subject}): {message}" if subject else f"[{label}]: {message}"
+        tab_sent = paseo_ph.shadow_tab_send(sid, tab_prompt)
+        if tab_sent is True:
+            return (
+                f"delivered via shadow tab to Project Head #{sid} on {host}: [{label}] : {message}"
+                + _subject_note(subject, message)
+            )
         lid = db.create_letter(host, PH_ROLE, message, to_session=sid, from_role=from_role,
                                from_session=from_sid, from_host=self_host(), kind=kind, prio=prio)
         note = _subject_note(None, message) + _remote_kind_note(kind, prio)

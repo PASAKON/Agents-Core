@@ -3,6 +3,10 @@
 # Only exact 8-hex room IDs listed here are accepted by node_dispatch shadow_send / shadow_read.
 rooms:
   - id: 578274eb
+    ph_sid: 9981093b
+    host: mac
     label: "Editor#578 (CMO) - BlackLiquidity"
   - id: b912b709  # CEO, Q-20261225-2003-8199
+    ph_sid: 30807fdd
+    host: mac
     label: "Editor#b91 (CMO) - MYPASAKON"

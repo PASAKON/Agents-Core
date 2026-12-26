@@ -875,3 +875,94 @@ def test_is_shadow_tab_legacy_and_shared():
     assert not paseo_ph._is_shadow_tab({"extends": "acp", "command": [py, script, "--host", "mac", "--family", "agy"], "env": {"X": "1"}})
     assert not paseo_ph._is_shadow_tab({"extends": "acp", "command": [py, script, "--host", "evil", "--family", "agy"]})
     assert not paseo_ph._is_shadow_tab({"extends": "acp", "command": [py, script, "--host", "mac", "--family", "other"]})
+
+
+def test_shadow_rooms_yaml_with_ph_sid_keeps_both_parsers_working():
+    assert shadow_acp.allowed_shadow_rooms() == frozenset({"578274eb", "b912b709"})
+    assert nd._shadow_allowed_rooms() == frozenset({"578274eb", "b912b709"})
+    from tools import paseo_ph
+    by_ph = paseo_ph._shadow_rooms_by_ph()
+    assert by_ph["9981093b"]["id"] == "578274eb"
+    assert by_ph["30807fdd"]["id"] == "b912b709"
+
+
+def test_shadow_tab_send_legacy_shared_and_unlisted(monkeypatch, tmp_path: Path):
+    from tools import paseo_ph
+    py = str(paseo_ph.ROOT / ".venv/bin/python")
+    script = str(paseo_ph.ROOT / "scripts/paseo/shadow-acp.py")
+    paseo_home = tmp_path / "paseo"
+    paseo_home.mkdir()
+    (paseo_home / "org-on").touch()
+    (paseo_home / "config.json").write_text(json.dumps({
+        "agents": {
+            "providers": {
+                "shadow-bl": {"extends": "acp", "label": "BL", "command": [py, script, "--room", "578274eb"]},
+                "mac-agy": {"extends": "acp", "label": "Mac AGY", "command": [py, script, "--host", "mac", "--family", "agy"]},
+            }
+        }
+    }), encoding="utf-8")
+    monkeypatch.setattr(paseo_ph, "home", lambda: paseo_home)
+
+    aid_bl = "11111111-2222-3333-4444-555555555555"
+    aid_mpk = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    calls: list[tuple] = []
+
+    def fake_run(*args, timeout=20):
+        calls.append(args)
+        if args[:2] == ("agent", "ls"):
+            return FakeProc(json.dumps([
+                {"id": aid_bl, "provider": "shadow-bl", "title": "old", "archivedAt": None},
+                {"id": aid_mpk, "provider": "mac-agy", "title": "💻 Editor#b91 (CMO) - MYPASAKON", "archivedAt": None},
+            ]))
+        if args[:2] == ("agent", "send"):
+            return FakeProc("", returncode=0)
+        raise AssertionError(args)
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+
+    # Legacy pinned shadow-bl matched by provider command
+    assert paseo_ph.shadow_tab_send("9981093b", "[CMO]: hi bl", tabs_dir=tmp_path / "tabs") is True
+    assert ("agent", "send", "--no-wait", "--behavior", "queue", aid_bl, "--", "[CMO]: hi bl") in calls
+
+    # Shared connector matched by title + _is_shadow_tab provider
+    assert paseo_ph.shadow_tab_send("30807fdd", "[CMO]: hi mpk", tabs_dir=tmp_path / "tabs") is True
+    assert ("agent", "send", "--no-wait", "--behavior", "queue", aid_mpk, "--", "[CMO]: hi mpk") in calls
+
+    # Unlisted PH sid returns None without sending
+    calls.clear()
+    assert paseo_ph.shadow_tab_send("deadbeef", "[CMO]: nope", tabs_dir=tmp_path / "tabs") is None
+    assert calls == []
+
+
+def test_send_to_ph_routes_via_shadow_tab_without_double_send(monkeypatch, tmp_path: Path):
+    from tools import clevel_gate, paseo_ph, send_to_cxo
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    (locks / "project_head-9981093b.remote").write_text("mac\n", encoding="utf-8")
+    monkeypatch.setattr(send_to_cxo, "LOCKS_DIR", locks)
+    monkeypatch.setattr(send_to_cxo.mesh, "enabled", lambda: True)
+    monkeypatch.setattr(send_to_cxo, "_trusted_record", lambda _p: True)
+    monkeypatch.setattr(clevel_gate, "live_lock", lambda *_a, **_kw: None)
+    monkeypatch.setattr(send_to_cxo, "current_identity", lambda: send_to_cxo.Identity("cxo", "cmo", "e785343f"))
+    monkeypatch.setattr(send_to_cxo, "authorize", lambda *_a, **_kw: None)
+    monkeypatch.setattr(send_to_cxo, "_log_hop", lambda *_a, **_kw: None)
+    monkeypatch.setattr(send_to_cxo, "_sender_label", lambda *_a: "CMO")
+
+    created: list[tuple] = []
+    tab_msgs: list[tuple] = []
+    monkeypatch.setattr(send_to_cxo.db, "create_letter", lambda *a, **kw: (created.append((a, kw)), 42)[1])
+    monkeypatch.setattr(send_to_cxo, "dispatch_letter", lambda *_a, **_kw: "delivered")
+    monkeypatch.setattr(paseo_ph, "shadow_tab_send", lambda sid, txt: (tab_msgs.append((sid, txt)), True)[1])
+
+    out = send_to_cxo._send_to_ph("9981093b", "เช็กคลิป EP80", subject="EP80")
+    assert "delivered via shadow tab" in out
+    assert tab_msgs == [("9981093b", "[CMO] (EP80): เช็กคลิป EP80")]
+    assert created == []
+
+    # Falls back to mesh letter when shadow_tab_send returns None or False
+    for ret in (None, False):
+        created.clear()
+        monkeypatch.setattr(paseo_ph, "shadow_tab_send", lambda _s, _t, r=ret: r)
+        out2 = send_to_cxo._send_to_ph("9981093b", "fallback msg")
+        assert "delivered on mac" in out2
+        assert len(created) == 1

@@ -20,6 +20,8 @@ from typing import Any, Callable, Mapping, Sequence
 import urllib.error
 import urllib.request
 
+from lib.care.spend_handoff import SpendHaltedError, get_halted_providers
+
 
 DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview"
 DEFAULT_OPENROUTER_MODEL = "google/gemini-3-flash-preview"
@@ -293,11 +295,17 @@ def generate_care_decision(
     user_prompt: str,
     media_files: Sequence[str | Path] = (),
     env: Mapping[str, str] | None = None,
+    halt_file: str | Path | None = None,
     http_post_fn: HttpPostJsonFn = _default_http_post_json,
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
     timeout: float = 45.0,
 ) -> dict[str, Any]:
-    """Run Gemini API primary -> OpenRouter API fallback -> Confidence Gate."""
+    """Run Gemini API primary -> OpenRouter API fallback -> Confidence Gate.
+
+    Respects off-by-default spend-halt switches (``ORG_SPEND_STOP_PROVIDERS`` /
+    ``provider_halt.json``) and HTTP ``402`` responses from the spend gateway by raising
+    ``SpendHaltedError`` so customer threads stay open for human handoff.
+    """
     eff_env = os.environ if env is None else env
     gemini_key = (eff_env.get("GEMINI_API_KEY") or "").strip()
     openrouter_key = (
@@ -311,78 +319,105 @@ def generate_care_decision(
     if not gemini_key and not openrouter_key:
         raise RuntimeError("care_llm_missing_credentials:set GEMINI_API_KEY or OPENROUTER_WORKER_API_KEY")
 
+    halted_set, halt_reason = get_halted_providers(env=eff_env, halt_file=halt_file)
     media_parts = load_inline_media_parts(media_files)
     errors: list[str] = []
+    halted_hits: list[str] = []
+    http_402_hits: list[str] = []
+    other_failures = 0
 
     if gemini_key:
-        try:
-            dec = call_gemini_generate_content(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                api_key=gemini_key,
-                model=gemini_model,
-                media_parts=media_parts,
-                http_post_fn=http_post_fn,
-                timeout=timeout,
-            )
-            return enforce_confidence_gate(dec, min_confidence=min_confidence)
-        except urllib.error.HTTPError as exc:
-            body_snip = ""
+        if "all" in halted_set or "gemini" in halted_set:
+            halted_hits.append("gemini")
+            errors.append(f"gemini_spend_halted:{halt_reason or 'halted'}")
+        else:
             try:
-                body_snip = exc.read().decode("utf-8", errors="replace")[:160]
-            except Exception:  # noqa: BLE001
+                dec = call_gemini_generate_content(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    api_key=gemini_key,
+                    model=gemini_model,
+                    media_parts=media_parts,
+                    http_post_fn=http_post_fn,
+                    timeout=timeout,
+                )
+                return enforce_confidence_gate(dec, min_confidence=min_confidence)
+            except urllib.error.HTTPError as exc:
                 body_snip = ""
-            errors.append(
-                _scrub_secret(
-                    f"gemini_http_{exc.code}:{body_snip}",
-                    gemini_key,
-                    openrouter_key,
+                try:
+                    body_snip = exc.read().decode("utf-8", errors="replace")[:160]
+                except Exception:  # noqa: BLE001
+                    body_snip = ""
+                if exc.code == 402:
+                    http_402_hits.append("gemini")
+                else:
+                    other_failures += 1
+                errors.append(
+                    _scrub_secret(
+                        f"gemini_http_{exc.code}:{body_snip}",
+                        gemini_key,
+                        openrouter_key,
+                    )
                 )
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors.append(
-                _scrub_secret(
-                    f"gemini_err:{type(exc).__name__}:{str(exc)[:160]}",
-                    gemini_key,
-                    openrouter_key,
+            except Exception as exc:  # noqa: BLE001
+                other_failures += 1
+                errors.append(
+                    _scrub_secret(
+                        f"gemini_err:{type(exc).__name__}:{str(exc)[:160]}",
+                        gemini_key,
+                        openrouter_key,
+                    )
                 )
-            )
 
     if openrouter_key:
-        try:
-            dec = call_openrouter_chat_completions(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                api_key=openrouter_key,
-                model=openrouter_model,
-                media_parts=media_parts,
-                http_post_fn=http_post_fn,
-                timeout=timeout,
-            )
-            if errors:
-                dec["_fallback_from"] = errors[0]
-            return enforce_confidence_gate(dec, min_confidence=min_confidence)
-        except urllib.error.HTTPError as exc:
-            body_snip = ""
+        if "all" in halted_set or "openrouter" in halted_set:
+            halted_hits.append("openrouter")
+            errors.append(f"openrouter_spend_halted:{halt_reason or 'halted'}")
+        else:
             try:
-                body_snip = exc.read().decode("utf-8", errors="replace")[:160]
-            except Exception:  # noqa: BLE001
+                dec = call_openrouter_chat_completions(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    api_key=openrouter_key,
+                    model=openrouter_model,
+                    media_parts=media_parts,
+                    http_post_fn=http_post_fn,
+                    timeout=timeout,
+                )
+                if errors:
+                    dec["_fallback_from"] = errors[0]
+                return enforce_confidence_gate(dec, min_confidence=min_confidence)
+            except urllib.error.HTTPError as exc:
                 body_snip = ""
-            errors.append(
-                _scrub_secret(
-                    f"openrouter_http_{exc.code}:{body_snip}",
-                    gemini_key,
-                    openrouter_key,
+                try:
+                    body_snip = exc.read().decode("utf-8", errors="replace")[:160]
+                except Exception:  # noqa: BLE001
+                    body_snip = ""
+                if exc.code == 402:
+                    http_402_hits.append("openrouter")
+                else:
+                    other_failures += 1
+                errors.append(
+                    _scrub_secret(
+                        f"openrouter_http_{exc.code}:{body_snip}",
+                        gemini_key,
+                        openrouter_key,
+                    )
                 )
-            )
-        except Exception as exc:  # noqa: BLE001
-            errors.append(
-                _scrub_secret(
-                    f"openrouter_err:{type(exc).__name__}:{str(exc)[:160]}",
-                    gemini_key,
-                    openrouter_key,
+            except Exception as exc:  # noqa: BLE001
+                other_failures += 1
+                errors.append(
+                    _scrub_secret(
+                        f"openrouter_err:{type(exc).__name__}:{str(exc)[:160]}",
+                        gemini_key,
+                        openrouter_key,
+                    )
                 )
-            )
+
+    if (halted_hits or http_402_hits) and other_failures == 0:
+        blocked = list(dict.fromkeys(halted_hits + http_402_hits))
+        reason = halt_reason if halted_hits else "http_402_budget_exhausted"
+        raise SpendHaltedError(blocked, reason=reason, detail=" | ".join(errors))
 
     raise RuntimeError("care_llm_all_providers_failed:" + " | ".join(errors))
 
@@ -392,6 +427,7 @@ def describe_image_for_lunar(
     *,
     channel_context: str = "TikTok DM (@black_liquidity)",
     env: Mapping[str, str] | None = None,
+    halt_file: str | Path | None = None,
     http_post_fn: HttpPostJsonFn = _default_http_post_json,
     timeout: float = 35.0,
 ) -> str:
@@ -415,10 +451,13 @@ def describe_image_for_lunar(
             user_prompt=usr_prompt,
             media_files=media_files,
             env=env,
+            halt_file=halt_file,
             http_post_fn=http_post_fn,
             min_confidence=0.10,
             timeout=timeout,
         )
+    except SpendHaltedError:
+        raise
     except Exception:
         return ""
     bubbles = [str(b).strip() for b in (dec.get("bubbles") or []) if str(b).strip()]

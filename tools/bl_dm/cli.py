@@ -97,6 +97,7 @@ from tools.bl_dm.offense import (
 )
 from tools.home_lock import HomeLockHeld, HubError as HomeLockHubError
 from lib.care.llm_client import describe_image_for_lunar
+from lib.care.spend_handoff import SpendHaltedError, notify_spend_handoff_once
 from lib.channel_video_catalog import (
     DEFAULT_VIDEO_CATALOG_DB,
     ChannelVideoCatalogStore,
@@ -1889,7 +1890,25 @@ def _handle_opened_defense_thread(
                 except Exception:
                     vision_media_paths = []
             if vision_media_paths:
-                vision_summary = describe_image_for_lunar(vision_media_paths)
+                try:
+                    vision_summary = describe_image_for_lunar(vision_media_paths)
+                except SpendHaltedError as exc:
+                    alert_res = notify_spend_handoff_once(
+                        state_file=Path(ledger.state_dir) / "spend_handoff_alerts.json",
+                        channel=f"tiktok_dm:{ch.slug}",
+                        providers=exc.providers,
+                        reason=exc.reason,
+                        detail=exc.detail,
+                        dry_run=not live,
+                        sender=coo_notifier,
+                    )
+                    return {
+                        **base,
+                        "action": "spend_halted_handoff",
+                        "providers": list(exc.providers),
+                        "reason": exc.reason,
+                        "handoff_alert": alert_res,
+                    }
                 if vision_summary:
                     base["vision_summary"] = vision_summary
 

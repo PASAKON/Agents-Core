@@ -78,9 +78,14 @@ HARMLESS_TOOLS = frozenset({
 })
 
 PATCH_HEADER_RE = re.compile(
-    r"^\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$",
+    r"^[ \t]*\*\*\*\s+(?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$",
     re.MULTILINE,
 )
+PATCH_ANY_FILE_HEADER_RE = re.compile(
+    r"^[ \t]*\*\*\*\s+.*(?:File|Move)\b.*$",
+    re.MULTILINE,
+)
+SHELL_APPLY_PATCH_RE = re.compile(r"\bapply_patch\b")
 
 ENV_REASON = (
     "org codex guard bridge: .env files are off in Paseo sessions. "
@@ -126,8 +131,23 @@ def _extract_command(raw) -> str | None:
     return None
 
 
-def extract_patch_paths(args: dict) -> list[str]:
-    """Extract every path named by Add/Update/Delete/Move headers in an apply_patch payload."""
+def _extract_patch_paths_from_text(raw: str) -> tuple[list[str], str | None]:
+    """Parse patch headers from text; fail closed if any *** ... File/Move line is unparsed."""
+    paths: list[str] = []
+    parsed_spans: set[int] = set()
+    for match in PATCH_HEADER_RE.finditer(raw):
+        parsed_spans.add(match.start())
+        p = match.group(1).strip()
+        if p:
+            paths.append(p)
+    for any_match in PATCH_ANY_FILE_HEADER_RE.finditer(raw):
+        if any_match.start() not in parsed_spans:
+            return paths, "unparsed apply_patch file header"
+    return paths, None
+
+
+def extract_patch_paths_checked(args: dict) -> tuple[list[str], str | None]:
+    """Extract every path named by apply_patch headers, failing closed on unparsed headers."""
     paths: list[str] = []
     for key in ("path", "file_path"):
         val = args.get(key)
@@ -139,17 +159,42 @@ def extract_patch_paths(args: dict) -> list[str]:
             raw = "\n".join(raw)
         if not isinstance(raw, str):
             continue
-        for match in PATCH_HEADER_RE.finditer(raw):
-            p = match.group(1).strip()
-            if p:
-                paths.append(p)
+        found, err = _extract_patch_paths_from_text(raw)
+        if err is not None:
+            return [], err
+        paths.extend(found)
     seen: set[str] = set()
     out: list[str] = []
     for p in paths:
         if p not in seen:
             seen.add(p)
             out.append(p)
-    return out
+    return out, None
+
+
+def extract_patch_paths(args: dict) -> list[str]:
+    """Extract every path named by Add/Update/Delete/Move headers in an apply_patch payload."""
+    paths, err = extract_patch_paths_checked(args)
+    return [] if err is not None else paths
+
+
+def _effective_cwd(args: dict | None, payload: dict) -> str:
+    """Resolve tool-level workdir/cwd against payload cwd (fallback ROOT)."""
+    base = str(payload.get("cwd") or ROOT)
+    if isinstance(args, dict):
+        wd = args.get("workdir") or args.get("cwd")
+        if isinstance(wd, str) and wd.strip():
+            wd = wd.strip()
+            if os.path.isabs(wd):
+                return os.path.normpath(wd)
+            return os.path.normpath(os.path.join(base, wd))
+    return os.path.normpath(base) if base else str(ROOT)
+
+
+def _resolve_path(path: str, effective_cwd: str) -> str:
+    if os.path.isabs(path):
+        return os.path.normpath(path)
+    return os.path.normpath(os.path.join(effective_cwd, path))
 
 
 def translate_tool(name: str, args: dict) -> tuple[str, dict] | None:
@@ -234,10 +279,18 @@ def run_guard(script: str, event: dict, env: dict) -> tuple[str, str, str]:
     return "crash", "", ""
 
 
-def _check_single_event(tool: str, tool_input: dict, conversation: str, name: str, payload: dict, environ: dict) -> dict | None:
+def _check_single_event(
+    tool: str,
+    tool_input: dict,
+    conversation: str,
+    name: str,
+    payload: dict,
+    environ: dict,
+    effective_cwd: str | None = None,
+) -> dict | None:
     if names_env_file(tool, tool_input):
         return _deny(ENV_REASON)
-    cwd = str(payload.get("cwd") or "")
+    cwd = effective_cwd or str(payload.get("cwd") or "")
     event = {
         "session_id": conversation or "nosession",
         "cwd": cwd,
@@ -245,7 +298,7 @@ def _check_single_event(tool: str, tool_input: dict, conversation: str, name: st
         "tool_name": tool,
         "tool_input": tool_input,
     }
-    env = {**environ, "CLAUDE_PROJECT_DIR": str(payload.get("cwd") or ROOT)}
+    env = {**environ, "CLAUDE_PROJECT_DIR": cwd or str(ROOT)}
     for script, wired in PRE_TOOL_GUARDS:
         if not applies(tool, wired):
             continue
@@ -273,13 +326,18 @@ def decide_pre_tool(payload: dict, environ: dict) -> dict:
         return _deny("org codex guard bridge: tool call could not be read")
     if name in HARMLESS_TOOLS:
         return {}
+    eff_cwd = _effective_cwd(args, payload)
     if name == "apply_patch":
-        paths = extract_patch_paths(args)
+        paths, err = extract_patch_paths_checked(args)
+        if err is not None:
+            log(conversation, name, "unparsed-patch-header")
+            return _deny(f"org codex guard bridge: {err}")
         if not paths:
             log(conversation, name, "no-patch-paths")
             return _deny("org codex guard bridge: apply_patch contained no readable file path")
         for path in paths:
-            denied = _check_single_event("Edit", {"file_path": path}, conversation, name, payload, environ)
+            resolved = _resolve_path(path, eff_cwd)
+            denied = _check_single_event("Edit", {"file_path": resolved}, conversation, name, payload, environ, effective_cwd=eff_cwd)
             if denied is not None:
                 return denied
         return {}
@@ -291,7 +349,23 @@ def decide_pre_tool(payload: dict, environ: dict) -> dict:
         log(conversation, name, "unreadable-args-denied")
         return _deny(f"org codex guard bridge: arguments for {name!r} could not be read")
     tool, tool_input = translated
-    denied = _check_single_event(tool, tool_input, conversation, name, payload, environ)
+    if tool in ("Read", "Write", "Edit", "Grep"):
+        for k in ("file_path", "path"):
+            if isinstance(tool_input.get(k), str) and tool_input[k].strip():
+                tool_input[k] = _resolve_path(tool_input[k], eff_cwd)
+    if tool == "Bash":
+        cmd = tool_input.get("command") or ""
+        if SHELL_APPLY_PATCH_RE.search(cmd) or PATCH_ANY_FILE_HEADER_RE.search(cmd) or "*** Begin Patch" in cmd:
+            patch_paths, err = _extract_patch_paths_from_text(cmd)
+            if err is not None:
+                log(conversation, name, "unparsed-shell-patch-header")
+                return _deny(f"org codex guard bridge: {err}")
+            for p in patch_paths:
+                resolved = _resolve_path(p, eff_cwd)
+                denied = _check_single_event("Edit", {"file_path": resolved}, conversation, name, payload, environ, effective_cwd=eff_cwd)
+                if denied is not None:
+                    return denied
+    denied = _check_single_event(tool, tool_input, conversation, name, payload, environ, effective_cwd=eff_cwd)
     return denied if denied is not None else {}
 
 

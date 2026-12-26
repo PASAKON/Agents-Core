@@ -75,40 +75,88 @@ if [ -n "${ORG_PASEO_LEARNER:-}" ]; then
   export ORG_PASEO_CLEVEL="$CXO_SESSION_ID"
 fi
 ROLE="${CXO_ROLE:-}"
-if [ -n "${ORG_PASEO_COO:-}" ]; then
-  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}$ROLE" ] && [ "${cli##*/}" = agy ] ||
-    refuse "is not allowed for the COO"
-  [ -e "$home/org-agy-coo-on" ] || refuse "is switched off for the COO"
-elif [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
-  [ -z "${ORG_PASEO_COO:-}" ] && [ -z "${ORG_PASEO_PH:-}" ] && [ "${cli##*/}" = agy ] &&
-    [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_CLEVEL" ] || refuse "is not allowed for a Project Head or C-level session"
-  [ -e "$home/org-agy-clevel-on" ] || refuse "is switched off for C-level sessions"
-  [ -e "$home/org-clevel-on" ] || refuse "cannot run: C-level under Paseo is switched off"
-  (cd "$ROOT" && ORG_PASEO_HOME="$home" "$ORG_PY" -m tools.paseo_clevel check --role "$ROLE" --session "$CXO_SESSION_ID") >&2 ||
-    refuse "cannot run: C-level check failed"
-else
-  [ -z "${ORG_PASEO_COO:-}" ] && [ -n "${ORG_PASEO_PH:-}" ] && [ "$ROLE" = project_head ] &&
-    [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_PH" ] || refuse "is not allowed for a Project Head or C-level session"
-  [ -e "$home/org-on" ] || refuse "cannot run: Project Heads under Paseo are switched off"
-  case "${cli##*/}" in
-    agy)
-      [ -e "$home/org-agy-ph-on" ] || refuse "is switched off for Project Heads"
-      ;;
-    codex)
-      [ -e "$home/org-codex-ph-on" ] || refuse "is switched off for Project Heads"
-      [ -f "$ROOT/scripts/hook-codex-guard-bridge.py" ] ||
-        refuse "cannot run: the Codex org guard bridge is missing"
-      CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
-      python3 - "$CODEX_HOME_DIR" "$PWD" "$ROOT" <<'PY' || refuse "cannot run: Codex hooks.json does not wire all 3 guard events"
-import json, re, sys
+check_codex_guards() {
+  [ -f "$ROOT/scripts/hook-codex-guard-bridge.py" ] ||
+    refuse "cannot run: the Codex org guard bridge is missing"
+  CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+  python3 - "$CODEX_HOME_DIR" "$PWD" "$ROOT" <<'PY' || refuse "cannot run: Codex hooks.json or config.toml failed org guard check"
+import json, os, re, shlex, sys
 from pathlib import Path
+
 codex_home, cwd, root = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
-# Check config.toml did not disable [features] hooks
-cfg = codex_home / "config.toml"
-if cfg.is_file():
+bridge_real = os.path.realpath(root / "scripts" / "hook-codex-guard-bridge.py")
+
+def _bad_cfg_dict(obj):
+    if not isinstance(obj, dict):
+        return False
+    ap = obj.get("approval_policy")
+    sm = obj.get("sandbox_mode")
+    if isinstance(ap, str) and ap.strip().lower() == "never":
+        return True
+    if isinstance(sm, str) and sm.strip().lower() == "danger-full-access":
+        return True
+    profs = obj.get("profiles")
+    if isinstance(profs, dict):
+        for pval in profs.values():
+            if _bad_cfg_dict(pval):
+                return True
+    return False
+
+for cfg in (Path("/etc/codex/config.toml"), codex_home / "config.toml", cwd / ".codex" / "config.toml"):
+    if not cfg.is_file():
+        continue
     text = cfg.read_text(encoding="utf-8", errors="replace")
     if re.search(r"^\s*hooks\s*=\s*false\b", text, re.MULTILINE | re.IGNORECASE):
         sys.exit(1)
+    parsed = None
+    try:
+        import tomllib
+        parsed = tomllib.loads(text)
+    except Exception:
+        parsed = None
+    if isinstance(parsed, dict):
+        if _bad_cfg_dict(parsed):
+            sys.exit(1)
+        feats = parsed.get("features")
+        if isinstance(feats, dict) and feats.get("hooks") is False:
+            sys.exit(1)
+    else:
+        if re.search(r"""^\s*approval_policy\s*=\s*['"]?never['"]?\b""", text, re.MULTILINE | re.IGNORECASE):
+            sys.exit(1)
+        if re.search(r"""^\s*sandbox_mode\s*=\s*['"]?danger-full-access['"]?\b""", text, re.MULTILINE | re.IGNORECASE):
+            sys.exit(1)
+
+def _cmd_invokes_bridge(cmd_val):
+    if isinstance(cmd_val, str):
+        try:
+            tokens = shlex.split(cmd_val)
+        except ValueError:
+            tokens = cmd_val.split()
+    elif isinstance(cmd_val, list) and all(isinstance(t, str) for t in cmd_val):
+        tokens = list(cmd_val)
+    else:
+        return False
+    for tok in tokens:
+        if not tok.endswith("hook-codex-guard-bridge.py"):
+            continue
+        for base in (Path("/"), root, cwd):
+            cand = Path(tok) if os.path.isabs(tok) else (base / tok)
+            try:
+                if os.path.realpath(cand) == bridge_real:
+                    return True
+            except OSError:
+                continue
+    return False
+
+def _is_enabled(entry):
+    if entry.get("enabled") is False or entry.get("disabled") is True:
+        return False
+    return True
+
+def _matches_all(entry):
+    matcher = entry.get("matcher")
+    return matcher is None or matcher in ("", "*")
+
 need = {"PreToolUse", "UserPromptSubmit", "Stop"}
 found = set()
 for cand in (Path("/etc/codex/hooks.json"), codex_home / "hooks.json", cwd / ".codex" / "hooks.json"):
@@ -125,11 +173,55 @@ for cand in (Path("/etc/codex/hooks.json"), codex_home / "hooks.json", cwd / ".c
         entries = hooks.get(ev)
         if not isinstance(entries, list):
             continue
-        blob = json.dumps(entries)
-        if "hook-codex-guard-bridge.py" in blob:
-            found.add(ev)
+        for entry in entries:
+            if not isinstance(entry, dict) or not _is_enabled(entry) or not _matches_all(entry):
+                continue
+            if "command" in entry and _cmd_invokes_bridge(entry.get("command")):
+                found.add(ev)
+                break
+            inner = entry.get("hooks")
+            if isinstance(inner, list):
+                for h in inner:
+                    if isinstance(h, dict) and _is_enabled(h) and _matches_all(h) and _cmd_invokes_bridge(h.get("command")):
+                        found.add(ev)
+                        break
 sys.exit(0 if need.issubset(found) else 1)
 PY
+}
+
+if [ -n "${ORG_PASEO_COO:-}" ]; then
+  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}$ROLE" ] && [ "${cli##*/}" = agy ] ||
+    refuse "is not allowed for the COO"
+  [ -e "$home/org-agy-coo-on" ] || refuse "is switched off for the COO"
+elif [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
+  [ -z "${ORG_PASEO_COO:-}" ] && [ -z "${ORG_PASEO_PH:-}" ] &&
+    [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_CLEVEL" ] || refuse "is not allowed for a Project Head or C-level session"
+  case "${cli##*/}" in
+    agy)
+      [ -e "$home/org-agy-clevel-on" ] || refuse "is switched off for C-level sessions"
+      ;;
+    codex)
+      [ -e "$home/org-codex-clevel-on" ] || refuse "is switched off for C-level sessions"
+      check_codex_guards
+      ;;
+    *)
+      refuse "is not allowed for a Project Head or C-level session"
+      ;;
+  esac
+  [ -e "$home/org-clevel-on" ] || refuse "cannot run: C-level under Paseo is switched off"
+  (cd "$ROOT" && ORG_PASEO_HOME="$home" "$ORG_PY" -m tools.paseo_clevel check --role "$ROLE" --session "$CXO_SESSION_ID") >&2 ||
+    refuse "cannot run: C-level check failed"
+else
+  [ -z "${ORG_PASEO_COO:-}" ] && [ -n "${ORG_PASEO_PH:-}" ] && [ "$ROLE" = project_head ] &&
+    [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_PH" ] || refuse "is not allowed for a Project Head or C-level session"
+  [ -e "$home/org-on" ] || refuse "cannot run: Project Heads under Paseo are switched off"
+  case "${cli##*/}" in
+    agy)
+      [ -e "$home/org-agy-ph-on" ] || refuse "is switched off for Project Heads"
+      ;;
+    codex)
+      [ -e "$home/org-codex-ph-on" ] || refuse "is switched off for Project Heads"
+      check_codex_guards
       ;;
     *)
       refuse "is not allowed for a Project Head or C-level session"
@@ -146,7 +238,10 @@ for a in "$@"; do
     *dangerously-skip-permissions*|*dangerously-bypass-approvals-and-sandbox*|--full-auto|--yolo)
       refuse "was asked to skip permissions"
       ;;
-    --ask-for-approval=never|-a=never|--sandbox=danger-full-access|-s=danger-full-access)
+    --ask-for-approval=never|-a=never|-anever|--sandbox=danger-full-access|-s=danger-full-access|-sdanger-full-access)
+      refuse "was asked to skip permissions"
+      ;;
+    -c*approval_policy*never*|-c*sandbox_mode*danger-full-access*)
       refuse "was asked to skip permissions"
       ;;
     --mode=default) ;;
@@ -181,8 +276,10 @@ fi
 unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
 # shellcheck source=scripts/paseo/ph-env.sh
 . "$ROOT/scripts/paseo/ph-env.sh"
-if [ -n "${ORG_PASEO_CLEVEL:-}" ] && [ "$ROLE" = cto ]; then
-  export CTO_SESSION=1 CTO_SESSION_ID="$CXO_SESSION_ID"
+if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
+  if [ "$ROLE" = cto ]; then export CTO_SESSION=1 CTO_SESSION_ID="$CXO_SESSION_ID"; fi
+  mkdir -p "$ROOT/state/locks"
+  printf '%s\n' "$CXO_SESSION_ID" >"$ROOT/state/locks/$ROLE-active"
 fi
 export ORG_PASEO=1 ORG_PASEO_HOME="$home"
 HOST_KEY="$("$ORG_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
@@ -192,6 +289,11 @@ if [ -n "$HOST_KEY" ] && [ -n "$ROLE" ] && [ -n "${CXO_SESSION_ID:-}" ]; then
 fi
 if [ "${cli##*/}" = codex ]; then
   export ORG_CODEX_GUARD_BRIDGE="$ROOT/scripts/hook-codex-guard-bridge.py"
+  for a in "$@"; do
+    if [ "$a" = app-server ] || [ "$a" = acp ]; then
+      exec bash "$ROOT/scripts/hub/with-org-db-env.sh" python3 "$ROOT/scripts/paseo/codex-default-mode.py" "$cli" "$@"
+    fi
+  done
   exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$cli" "$@"
 fi
 # agy acp has no mode flag: the filter keeps the session in mode default.

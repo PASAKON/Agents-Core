@@ -181,11 +181,11 @@ def test_other_ai_stays_refused(tmp_path):
     r = subprocess.run(["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), "agy", "acp"],
                        capture_output=True, text=True, env=env, timeout=30)
     assert r.returncode == 2 and "switched off for C-level" in r.stderr
-    # Even with org-agy-clevel-on, Codex stays refused for C-level.
+    # Even with org-agy-clevel-on, Codex stays refused for C-level until org-codex-clevel-on exists.
     (tmp_path / "org-agy-clevel-on").write_text("")
     r = subprocess.run(["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), "codex", "acp"],
                        capture_output=True, text=True, env=env, timeout=30)
-    assert r.returncode == 2 and "not allowed" in r.stderr
+    assert r.returncode == 2 and "switched off for C-level" in r.stderr
     # With org-agy-clevel-on and no claim, paseo_clevel check refuses it.
     r = subprocess.run(["bash", str(ROOT / "scripts" / "paseo" / "org-other.sh"), "agy", "acp"],
                        capture_output=True, text=True, env=env, timeout=30)
