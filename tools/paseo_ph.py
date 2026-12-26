@@ -754,7 +754,9 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
         elif others is not None and len(others) > 1:
             raise LaunchUnknown(f"multiple agents with org.sid={sid}: {', '.join(others)}")
         elif others == [] and r is not None:
-            raise LaunchFailed(f"paseo run failed (exit {r.returncode})")
+            detail = (r.stderr or r.stdout or "").strip()
+            suffix = f": {detail[:240]}" if detail else ""
+            raise LaunchFailed(f"paseo run failed (exit {r.returncode}){suffix}")
         else:
             raise LaunchUnknown("paseo run did not confirm the start and the daemon cannot say whether "
                                 "an agent exists")

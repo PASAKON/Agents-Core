@@ -13,6 +13,7 @@
 # - everything else is refused.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PY_ROOT="$(cd "$ROOT" && pwd -W 2>/dev/null || printf '%s' "$ROOT")"
 cli="${1:?usage: org-other.sh <cli> [args...]}"
 shift
 cli_base="${cli##*/}"
@@ -291,20 +292,21 @@ if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   printf '%s\n' "$CXO_SESSION_ID" >"$ROOT/state/locks/$ROLE-active"
 fi
 export ORG_PASEO=1 ORG_PASEO_HOME="$home"
-HOST_KEY="$("$ORG_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
+HOST_KEY="$("$ORG_PY" "$PY_ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
 if [ -n "$HOST_KEY" ] && [ -n "$ROLE" ] && [ -n "${CXO_SESSION_ID:-}" ]; then
   (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
       --session "$CXO_SESSION_ID" --host "$HOST_KEY" --keep-spawned 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
 fi
 if [ "$cli_base" = codex ]; then
-  export ORG_CODEX_GUARD_BRIDGE="$ROOT/scripts/hook-codex-guard-bridge.py"
+  export ORG_CODEX_GUARD_BRIDGE="$PY_ROOT/scripts/hook-codex-guard-bridge.py"
   for a in "$@"; do
     if [ "$a" = app-server ] || [ "$a" = acp ]; then
-      exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$ROOT/scripts/paseo/codex-default-mode.py" "$cli" "$@"
+      exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$PY_ROOT/scripts/paseo/codex-default-mode.py" "$cli" "$@"
     fi
   done
   exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$cli" "$@"
 fi
 # agy acp has no mode flag: the filter keeps the session in mode default.
-exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$ROOT/scripts/paseo/acp-default-mode.py" \
-  "$cli" "$@" --add-dir "$guards"
+PY_GUARDS="$PY_ROOT/scripts/paseo/agy-hooks"
+exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$PY_ROOT/scripts/paseo/acp-default-mode.py" \
+  "$cli" "$@" --add-dir "$PY_GUARDS"
