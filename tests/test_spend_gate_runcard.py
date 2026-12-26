@@ -446,3 +446,63 @@ def test_spend_guard_yaml_cfo_monthly_caps() -> None:
     data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     assert data["providers"]["openrouter"]["monthly_cap_usd"] == 35.0
     assert data["providers"]["fal"]["monthly_cap_usd"] == 60.0
+
+
+def test_org_flags_and_org_python_rpc_bridge(tmp_path: Path) -> None:
+    import sys
+
+    cfg = _write_cfg(tmp_path, enabled=False, refuse_third_redo=False)
+    flags = tmp_path / "org-flags"
+    flags.mkdir()
+    assert spend_gate.load_policy(cfg, flags_dir=flags).enabled is False
+
+    (flags / "ORG_SPEND_GATE_ON").write_text("1\n", encoding="utf-8")
+    (flags / "ORG_SPEND_REFUSE_THIRD_REDO").write_text("1\n", encoding="utf-8")
+    pol = spend_gate.load_policy(cfg, flags_dir=flags)
+    assert pol.enabled is True
+    assert pol.refuse_third_redo is True
+
+    # Verify _OrgPythonLedgerProxy round-trips allowance/reserve/settle/release + SpendRuleError
+    db_file = tmp_path / "bridge.sqlite3"
+    fake_org_py = tmp_path / "fake-org-python.sh"
+    repo_root = Path(__file__).resolve().parents[1]
+    fake_org_py.write_text(
+        f'#!/usr/bin/env bash\n'
+        f'export PYTHONPATH="{repo_root}"\n'
+        f'export _SPEND_GATE_TEST_DB_PATH="{db_file}"\n'
+        f'exec "{sys.executable}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_org_py.chmod(0o755)
+
+    now = dt.datetime(2026, 12, 10, 12, 0, tzinfo=BKK)
+    proxy = spend_gate._OrgPythonLedgerProxy(org_python_sh=fake_org_py)
+    sid = proxy.reserve(
+        lane="cmo",
+        provider="fal",
+        unit="usd",
+        reserved_amount=2.0,
+        reserved_by="cmo-bridge",
+        now=now,
+        month_cap=80.0,
+        enforce_budget=True,
+        refuse_third_redo=True,
+    )
+    assert sid
+    proxy.settle(sid, 1.5, now=now)
+    snap = proxy.allowance("usd", 80.0, now=now, lane="cmo")
+    assert snap.spent_month == pytest.approx(1.5)
+
+    from lib.spend_ledger import SpendRuleError
+    with pytest.raises(SpendRuleError):
+        proxy.reserve(
+            lane="cmo",
+            provider="fal",
+            unit="usd",
+            reserved_amount=95.0,
+            reserved_by="cmo-bridge",
+            now=now,
+            month_cap=80.0,
+            enforce_budget=True,
+            refuse_third_redo=True,
+        )

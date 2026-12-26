@@ -23,6 +23,7 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = ROOT / "config" / "spend-budgets.yaml"
 DEFAULT_DB_PATH = ROOT / "state" / "spend_ledger.sqlite3"
+ORG_FLAGS_DIR = Path("/etc/org-flags")
 BUDGET_LINE_MAX = 180
 
 _POOL_NAMES = ("usd", "flow_credits", "elevenlabs_chars", "colab_cu")
@@ -82,9 +83,12 @@ def load_policy(
     config_path: str | Path | None = None,
     *,
     env: dict[str, str] | os._Environ[str] | None = None,
+    flags_dir: str | Path | None = None,
 ) -> SpendPolicy:
     path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
     eff_env = os.environ if env is None else env
+    in_pytest = env is None and flags_dir is None and "PYTEST_CURRENT_TEST" in os.environ
+    fdir = Path(flags_dir) if flags_dir is not None else ORG_FLAGS_DIR
     raw: dict[str, Any] = {}
     if path.is_file():
         text = path.read_text(encoding="utf-8")
@@ -97,8 +101,16 @@ def load_policy(
             raw = _parse_yaml_fallback(text)
 
     sc = raw.get("spend_control") if isinstance(raw.get("spend_control"), dict) else {}
-    enabled = bool(sc.get("enabled", False)) or str(eff_env.get("ORG_SPEND_GATE_ON") or "").strip() == "1"
-    refuse_third_redo = bool(sc.get("refuse_third_redo", False))
+    enabled = (
+        bool(sc.get("enabled", False))
+        or str(eff_env.get("ORG_SPEND_GATE_ON") or "").strip() == "1"
+        or (not in_pytest and (fdir / "ORG_SPEND_GATE_ON").is_file())
+    )
+    refuse_third_redo = (
+        bool(sc.get("refuse_third_redo", False))
+        or str(eff_env.get("ORG_SPEND_REFUSE_THIRD_REDO") or "").strip() == "1"
+        or (not in_pytest and (fdir / "ORG_SPEND_REFUSE_THIRD_REDO").is_file())
+    )
 
     pools: dict[str, float] = {}
     raw_pools = raw.get("pools") if isinstance(raw.get("pools"), dict) else {}
@@ -169,6 +181,131 @@ def format_budget_line(pool: str, allowance: Any) -> str:
     return _clean_budget_text(raw)
 
 
+class _OrgPythonLedgerProxy:
+    """Bridge ledger calls via scripts/hub/org-python.sh when caller shell lacks ORG_DB_URL.
+
+    Both bare `.venv/bin/python tools/ask_run.py` calls and paid pipes executed inside a
+    Run Inbox pty (`PATH/HOME/LANG/TERM` only) lack `ORG_DB_URL` in their direct environment;
+    delegating only the ledger RPC into `org-python.sh` keeps `ORG_DB_URL` isolated inside the
+    short-lived hub wrapper subprocess.
+    """
+
+    def __init__(self, org_python_sh: Path | None = None) -> None:
+        self.org_python_sh = org_python_sh or (ROOT / "scripts" / "hub" / "org-python.sh")
+
+    def _call(self, method: str, payload: dict[str, Any]) -> Any:
+        import json
+        import subprocess
+        from lib.spend_ledger import SpendRuleError
+
+        sub_env = {**os.environ, "_SPEND_GATE_SUBPROC": "1"}
+        r = subprocess.run(
+            ["bash", str(self.org_python_sh), "-m", "lib.spend_gate", "--rpc", method],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=sub_env,
+        )
+        raw = (r.stdout or "").strip()
+        last_line = raw.splitlines()[-1] if raw else ""
+        try:
+            resp = json.loads(last_line) if last_line else None
+        except ValueError:
+            resp = None
+        if isinstance(resp, dict):
+            if resp.get("ok") is True:
+                return resp.get("result")
+            err = str(resp.get("error") or "spend_rpc_failed")
+            if resp.get("rule_error"):
+                raise SpendRuleError(err)
+            raise SpendGateRefused(f"spend_ledger_unavailable: {err}")
+        detail = (r.stderr or raw or f"exit {r.returncode}").strip()[:200]
+        raise SpendGateRefused(f"spend_ledger_unavailable: org-python bridge failed ({detail})")
+
+    def allowance(self, unit: str, month_cap: float, *, now: dt.datetime | None = None, lane: str | None = None) -> Any:
+        from lib.spend_ledger import AllowanceSnapshot
+
+        res = self._call(
+            "allowance",
+            {
+                "unit": unit,
+                "month_cap": float(month_cap),
+                "now": now.isoformat() if isinstance(now, dt.datetime) else None,
+                "lane": lane,
+            },
+        )
+        return AllowanceSnapshot(**res)
+
+    def record_grant(
+        self,
+        *,
+        card_id: str,
+        lane: str,
+        unit: str,
+        amount: float,
+        granted_at: dt.datetime,
+        expires_at: dt.datetime,
+        scope: str = "day",
+    ) -> str:
+        return str(
+            self._call(
+                "record_grant",
+                {
+                    "card_id": card_id,
+                    "lane": lane,
+                    "unit": unit,
+                    "amount": float(amount),
+                    "granted_at": granted_at.isoformat(),
+                    "expires_at": expires_at.isoformat(),
+                    "scope": scope,
+                },
+            )
+        )
+
+    def reserve(self, **kwargs: Any) -> str:
+        payload = dict(kwargs)
+        if isinstance(payload.get("now"), dt.datetime):
+            payload["now"] = payload["now"].isoformat()
+        return str(self._call("reserve", payload))
+
+    def settle(self, spend_id: str, settled_amount: float, *, now: dt.datetime | None = None) -> None:
+        self._call(
+            "settle",
+            {
+                "spend_id": spend_id,
+                "settled_amount": float(settled_amount),
+                "now": now.isoformat() if isinstance(now, dt.datetime) else None,
+            },
+        )
+
+    def release(self, spend_id: str, *, now: dt.datetime | None = None) -> None:
+        self._call(
+            "release",
+            {
+                "spend_id": spend_id,
+                "now": now.isoformat() if isinstance(now, dt.datetime) else None,
+            },
+        )
+
+    def close(self) -> None:
+        return None
+
+
+def _can_bridge_via_org_python(env: dict[str, str] | os._Environ[str] | None) -> bool:
+    if env is not None or "PYTEST_CURRENT_TEST" in os.environ:
+        return False
+    if str(os.environ.get("_SPEND_GATE_SUBPROC") or "").strip() == "1":
+        return False
+    if not (ROOT / "scripts" / "hub" / "org-python.sh").is_file():
+        return False
+    return (
+        Path("/etc/infisical/contabo.env").is_file()
+        or (Path.home() / ".config" / "mooniex" / "org-db.env").is_file()
+        or bool(str(os.environ.get("MOONIEX_ORG_DB_URL_FILE") or "").strip())
+    )
+
+
 def _maybe_open_ledger(
     *,
     ledger: Any = None,
@@ -186,6 +323,8 @@ def _maybe_open_ledger(
         return open_spend_ledger(), True
     if DEFAULT_DB_PATH.is_file():
         return open_spend_ledger(DEFAULT_DB_PATH), True
+    if _can_bridge_via_org_python(env):
+        return _OrgPythonLedgerProxy(), True
     return None, False
 
 
@@ -523,3 +662,66 @@ class PipeSpendReservation:
             self.release()
         elif self._closed_state is None:
             self._close_ledger()
+
+
+def _run_rpc_cli(argv: list[str] | None = None) -> int:
+    import argparse
+    from dataclasses import asdict
+    import json
+    import sys
+    from lib.spend_ledger import SpendRuleError, open_spend_ledger
+
+    ap = argparse.ArgumentParser(description="Internal spend_gate RPC bridge for org-python.sh")
+    ap.add_argument("--rpc", required=True, choices=("allowance", "record_grant", "reserve", "settle", "release"))
+    ap.add_argument("--db-path", default=None)
+    args = ap.parse_args(argv)
+
+    payload = json.loads(sys.stdin.read() or "{}")
+    db_arg = args.db_path or os.environ.get("_SPEND_GATE_TEST_DB_PATH") or None
+    led = open_spend_ledger(db_arg) if db_arg else open_spend_ledger()
+    try:
+        if args.rpc == "allowance":
+            snap = led.allowance(
+                payload["unit"],
+                float(payload["month_cap"]),
+                now=_parse_iso_dt(payload.get("now")),
+                lane=payload.get("lane"),
+            )
+            res: Any = asdict(snap)
+        elif args.rpc == "record_grant":
+            res = led.record_grant(
+                card_id=payload["card_id"],
+                lane=payload["lane"],
+                unit=payload["unit"],
+                amount=float(payload["amount"]),
+                granted_at=_parse_iso_dt(payload["granted_at"]) or dt.datetime.now(dt.timezone.utc),
+                expires_at=_parse_iso_dt(payload["expires_at"]) or dt.datetime.now(dt.timezone.utc),
+                scope=payload.get("scope") or "day",
+            )
+        elif args.rpc == "reserve":
+            kw = dict(payload)
+            kw["now"] = _parse_iso_dt(kw.get("now"))
+            res = led.reserve(**kw)
+        elif args.rpc == "settle":
+            led.settle(payload["spend_id"], float(payload["settled_amount"]), now=_parse_iso_dt(payload.get("now")))
+            res = True
+        elif args.rpc == "release":
+            led.release(payload["spend_id"], now=_parse_iso_dt(payload.get("now")))
+            res = True
+        else:
+            raise ValueError(f"unknown rpc {args.rpc}")
+        print(json.dumps({"ok": True, "result": res}))
+        return 0
+    except SpendRuleError as exc:
+        print(json.dumps({"ok": False, "rule_error": True, "error": str(exc)}))
+        return 2
+    except Exception as exc:
+        print(json.dumps({"ok": False, "rule_error": False, "error": str(exc)}))
+        return 1
+    finally:
+        if hasattr(led, "close"):
+            led.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_rpc_cli())

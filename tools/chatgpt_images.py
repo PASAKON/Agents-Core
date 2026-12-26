@@ -1050,7 +1050,10 @@ def check_codex_5h_allowance(
 
 def cmd_run(args) -> int:
     max_codex_5h = getattr(args, "max_codex_5h_pct", None)
-    if max_codex_5h is None and os.environ.get("ORG_CHATGPT_IMAGE_50PCT_CAP") == "1":
+    if max_codex_5h is None and (
+        os.environ.get("ORG_CHATGPT_IMAGE_50PCT_CAP") == "1"
+        or ("PYTEST_CURRENT_TEST" not in os.environ and Path("/etc/org-flags/ORG_CHATGPT_IMAGE_50PCT_CAP").is_file())
+    ):
         max_codex_5h = 50.0
     if max_codex_5h is not None and not getattr(args, "dry_run", False):
         allowed, note = check_codex_5h_allowance(max_pct=float(max_codex_5h))
