@@ -384,3 +384,149 @@ def test_the_mac_box_refuses_a_path_that_ends_a_string(tmp_path):
 
 def test_the_studio_is_not_read():
     assert "studio" in no("cat ../../Projects/MoonieX/ComfyRunpod/studio/data/a.json")
+
+
+# ---------------------------------------------------------------- Windows / winbox hardening
+
+@pytest.fixture
+def win(monkeypatch):
+    import ntpath
+    monkeypatch.setattr(ap, "_is_nt", lambda: True)
+    monkeypatch.setattr(ap, "ROOT", ntpath.normpath(r"C:\Users\passg\mooniex\Agents\Core"))
+    monkeypatch.setattr(ap, "WIN_HQ", r"C:\Users\passg\mooniex")
+    return r"C:\Users\passg\mooniex\Agents\Core"
+
+
+def test_windows_switched_on_matches_paseo_ph_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(ap, "_is_nt", lambda: True)
+    win_home = tmp_path / "mooniex-paseo" / "home"
+    win_home.mkdir(parents=True)
+    env = {"LOCALAPPDATA": str(tmp_path), "CXO_ROLE": "project_head"}
+    assert not ap.switched_on(env)
+    (win_home / "org-agy-no-prompt-on").touch()
+    assert ap.switched_on(env)
+    assert not ap.switched_on({"LOCALAPPDATA": str(tmp_path), "ORG_PASEO_HOME": str(tmp_path / "other")})
+    assert ap.switched_on({"LOCALAPPDATA": str(tmp_path), "CXO_ROLE": "coo", "ORG_AGY_NO_PROMPT": "1"})
+
+
+def test_windows_path_equivalence_and_scope(win):
+    # Equivalent forms C:\, C:/, /c/ with mixed case all normalize identically.
+    for p in (
+        r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\a.py",
+        "C:/Users/passg/mooniex/Agents/Core/worktrees/t1/a.py",
+        "/c/users/PASSG/MoonieX/agents/core/worktrees/t1/a.py",
+    ):
+        assert ap.refusal("read_file", {"Path": p}, win) is None
+        assert ap.refusal("write_file", {"Path": p}, win) is None
+
+    for p in (
+        r"C:\Users\passg\mooniex\Agents\Core\docs\plans\p.md",
+        r"C:\Users\passg\mooniex\Agents\Core\state\ph-briefs\b.md",
+    ):
+        assert ap.refusal("write_file", {"Path": p}, win) is None
+
+    # Outside HQ (user home root) and outside Windows WRITES (Work\) are refused.
+    assert ap.refusal("read_file", {"Path": r"C:\Users\passg\secret.txt"}, win)
+    assert ap.refusal("write_file", {"Path": r"C:\Users\passg\mooniex\Work\x.txt"}, win)
+    assert ap.refusal("read_file", {"Path": r"C:\Users\passg\mooniex\Work\x.txt"}, win) is None
+    assert ap.refusal("write_file", {"Path": r"C:\Users\passg\mooniex\Agents\Core\tools\a.py"}, win)
+
+
+@pytest.mark.parametrize("bad_path", [
+    r"C:\x\.env",
+    "C:/x/.env",
+    "/c/x/.env",
+    r"C:\Users\passg\mooniex\Agents\Core\.env",
+    r"C:\Users\passg\mooniex\Agents\Core\.env.local",
+    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\foo.env",
+    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\a.env::$DATA",
+    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\.env::$DATA",
+    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\.env.",
+    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\a.env.",
+    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\.env ",
+    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\a.txt:hidden",
+    r"\\winbox\c$\Users\passg\mooniex\Agents\Core\a.py",
+    r"//winbox/c$/Users/passg/mooniex/Agents/Core/a.py",
+    r"\\?\C:\Users\passg\mooniex\Agents\Core\a.py",
+    r"\\.\pipe\foo",
+    r"C:\Users\passg\mooniex\Agents\Core\WORKTR~1\t1\a.py",
+    r"C:\PROGRA~1\MetaTrader 5\terminal64.exe",
+    r"C:\Program Files\MetaTrader 5\MQL5\Experts\a.mq5",
+    r"C:\Program Files (x86)\MetaTrader 5\config.ini",
+    r"C:\Users\passg\mt5-bt\config.ini",
+    r"C:\Users\passg\mooniex\Agents\Core\ea-live.ps1",
+    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\ea-live\state.json",
+    r"C:relative.txt",
+])
+def test_windows_denies_env_unc_ads_83_and_mt5(win, bad_path):
+    assert ap.refusal("read_file", {"Path": bad_path}, win)
+    assert ap.refusal("write_file", {"Path": bad_path}, win)
+    assert ap.refusal("run_command", {"CommandLine": f"cat {bad_path}"}, win)
+
+
+def test_windows_allows_env_example_and_bash_git(win):
+    assert ap.refusal("read_file", {"Path": r"C:\Users\passg\mooniex\Agents\Core\.env.example"}, win) is None
+    assert ap.refusal("run_command", {"CommandLine": "git status"}, win) is None
+    wt = r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1"
+    assert ap.refusal("run_command", {"CommandLine": f"git -C {wt} push -u origin ph/t1"}, win) is None
+    assert ap.refusal("run_command", {"CommandLine": "git -C /c/Users/passg/mooniex/Agents/Core/worktrees/t1 status"}, win) is None
+    assert ap.refusal("run_command", {"CommandLine": "bash scripts/hub/org-python.sh -m tools.letters list"}, win) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "powershell -Command ls",
+    "powershell.exe -NoProfile -c 1",
+    "pwsh -c 1",
+    "cmd /c dir",
+    "cmd.exe /c whoami",
+    "taskkill /F /PID 123",
+    "shutdown /s /t 0",
+    "schtasks /query",
+    "reg query HKLM\\Software",
+    "bash scripts/paseo/box.sh <<'BOX'\necho hi\nBOX",
+])
+def test_windows_denies_shell_admin_and_box_with_ci_hint(win, cmd):
+    got = ap.refusal("run_command", {"CommandLine": cmd}, win)
+    assert got and got.startswith("Refused by rule:")
+    assert "push your branch" in got and "CI" in got
+    assert "box.sh <<'BOX'" not in got
+
+
+def test_hook_bridge_blocks_windows_ads_and_trailing_dot_env():
+    bridge = _load("agy_bridge_win", REPO / "scripts" / "hook-agy-guard-bridge.py")
+    assert bridge.is_env_file(r"C:\x\.env")
+    assert bridge.is_env_file(r"C:\x\a.env::$DATA")
+    assert bridge.is_env_file(r"C:\x\.env::$DATA")
+    assert bridge.is_env_file(r"C:\x\.env.")
+    assert bridge.is_env_file(r"C:\x\a.env ")
+    assert bridge.is_env_file(r"C:\x\.env.example::$DATA")
+    assert not bridge.is_env_file(r"C:\x\.env.example")
+    hooks = json.loads((REPO / "scripts" / "paseo" / "agy-hooks" / ".agents" / "hooks.json").read_text(encoding="utf-8"))
+    cmd = hooks["org-agy-claude-guards"]["PreToolUse"][0]["hooks"][0]["command"]
+    assert "python3" in cmd and "|| python" in cmd
+
+
+def test_windows_acp_default_mode_uses_localappdata_switch(tmp_path, monkeypatch, win):
+    win_home = tmp_path / "mooniex-paseo" / "home"
+    win_home.mkdir(parents=True)
+    (win_home / "org-agy-no-prompt-on").touch()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.delenv("ORG_PASEO_HOME", raising=False)
+    monkeypatch.setenv("CXO_ROLE", "project_head")
+    acp = _load("acp_win", REPO / "scripts" / "paseo" / "acp-default-mode.py")
+    monkeypatch.setattr(acp.agy_permit, "_is_nt", lambda: True)
+    monkeypatch.setattr(acp.agy_permit, "ROOT", ap.ROOT)
+    monkeypatch.setattr(acp.agy_permit, "WIN_HQ", ap.WIN_HQ)
+
+    def pick(name, raw_input):
+        raw = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "session/request_permission", "params": {
+            "toolCall": {"name": name, "rawInput": raw_input},
+            "options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}],
+        }}).encode()
+        passed, reply = acp.answered_by_rule(raw)
+        assert passed is None and reply["id"] == 9
+        return reply["result"]["outcome"].get("optionId")
+
+    assert pick("run_command", {"CommandLine": "git status", "Cwd": win}) == "allow"
+    assert pick("run_command", {"CommandLine": "powershell -c ls", "Cwd": win}) == "deny"
+    assert pick("read_file", {"Path": r"C:\x\.env", "Cwd": win}) == "deny"
