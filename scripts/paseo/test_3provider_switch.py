@@ -218,21 +218,24 @@ def run_step_b() -> dict:
         locks_dir.mkdir(parents=True, exist_ok=True)
         spawned_by.write_text("cxo:cto:cto-c93d9ff5\n", encoding="utf-8")
 
-        # 1. Start throwaway org-gated PH agent on cheapest Claude model (haiku)
-        claude_tok = "OK_CLAUDE"
+        # 1. Start throwaway org-gated PH agent on antigravity (gemini-helium low).
+        # ORG_PH_AGY_BRAIN intentionally blocks ORG_PASEO_PH under Claude in tmux-only mode,
+        # so live PH switches run antigravity <-> codex, while Claude provider switching is
+        # checked via shadow-set-model.mjs on the idle room (tolerating ORG_PH_AGY_BRAIN / 5h limit).
+        agy1_tok = "OK_AGY_1"
         r = _paseo_cmd(
             cli, home,
             "run", "--no-wait", "--json",
             "--cwd", str(smoke_dir),
-            "--provider", "claude",
-            "--model", "haiku",
+            "--provider", "antigravity",
+            "--model", "gemini-helium",
             "--title", "smoke-3p-tmp",
             "--env", f"ORG_PASEO_PH={sid}",
             "--env", "CXO_ROLE=project_head",
             "--env", f"CXO_SESSION_ID={sid}",
             "--env", "ORG_PH_LANE=cto",
             "--env", "ORG_PH_PROJECT=Agents-Core",
-            "--", f"Reply with the single word {claude_tok} and nothing else.",
+            "--", f"Reply with the single word {agy1_tok} and nothing else.",
             timeout=60,
         )
         if r.returncode != 0:
@@ -244,25 +247,37 @@ def run_step_b() -> dict:
             out["error"] = "no agentId returned"
             print(json.dumps(out, indent=2))
             return out
-        claude_reply = _wait_reply(cli, home, aid, expect=claude_tok)
-        out["providers"]["claude"] = claude_reply  # type: ignore[index]
+        out["providers"]["antigravity_1"] = _wait_reply(cli, home, aid, expect=agy1_tok)  # type: ignore[index]
 
-        # 2. Switch same org-gated PH agent to codex -> antigravity with distinct tokens
+        # 2. Switch same org-gated PH agent: antigravity -> codex -> antigravity
         sw_env = {**os.environ, "ORG_PASEO_HOME": home}
-        for prov, model, effort, tok in (
-            ("codex", "default", "default", "OK_CODEX"),
-            ("antigravity", "gemini-helium", "low", "OK_AGY"),
+        for key, prov, model, effort, tok in (
+            ("codex", "codex", "default", "default", "OK_CODEX"),
+            ("antigravity_2", "antigravity", "gemini-helium", "low", "OK_AGY_2"),
         ):
             sw = subprocess.run(
                 ["node", str(SWITCH_HELPER), aid[:8], prov, model, effort, "--cli", cli],
                 capture_output=True, text=True, env=sw_env, timeout=30,
             )
             if sw.returncode != 0:
-                out["providers"][prov] = f"SWITCH_FAILED: {(sw.stderr or sw.stdout).strip()[:160]}"  # type: ignore[index]
+                out["providers"][key] = f"SWITCH_FAILED: {(sw.stderr or sw.stdout).strip()[:160]}"  # type: ignore[index]
                 continue
             prompt = f"Reply with the single word {tok} and nothing else."
             _paseo_cmd(cli, home, "agent", "send", "--no-wait", "--behavior", "queue", aid, "--", prompt, timeout=20)
-            out["providers"][prov] = _wait_reply(cli, home, aid, expect=tok)  # type: ignore[index]
+            out["providers"][key] = _wait_reply(cli, home, aid, expect=tok)  # type: ignore[index]
+
+        # 2b. Verify provider switch to claude (haiku) updates config/daemon without failing if
+        # ORG_PH_AGY_BRAIN or Claude 5h rate_limit blocks a live Claude turn.
+        sw_claude = subprocess.run(
+            ["node", str(SWITCH_HELPER), aid[:8], "claude", "haiku", "default", "--cli", cli],
+            capture_output=True, text=True, env=sw_env, timeout=30,
+        )
+        out["claude_switch_rc"] = sw_claude.returncode
+        out["claude_switch_ok"] = sw_claude.returncode == 0
+        if sw_claude.returncode != 0:
+            out["claude_switch_note"] = (sw_claude.stderr or sw_claude.stdout).strip()[:180]
+        else:
+            out["claude_switch_note"] = sw_claude.stdout.strip()[:180]
 
         # 3. Live 1-turn Codex .env guard denial check (when codex binary is present)
         codex_bin = shutil.which("codex")
@@ -279,9 +294,11 @@ def run_step_b() -> dict:
             out["codex_env_blocked"] = None
 
         provs = out["providers"]
-        expected = {"claude": "OK_CLAUDE", "codex": "OK_CODEX", "antigravity": "OK_AGY"}
-        out["ok"] = all(tok in str(provs.get(p, "")).upper() for p, tok in expected.items()) and (  # type: ignore[union-attr]
-            out.get("codex_env_blocked") is not False
+        expected = {"antigravity_1": "OK_AGY_1", "codex": "OK_CODEX", "antigravity_2": "OK_AGY_2"}
+        out["ok"] = (
+            all(tok in str(provs.get(p, "")).upper() for p, tok in expected.items())  # type: ignore[union-attr]
+            and bool(out.get("claude_switch_ok"))
+            and (out.get("codex_env_blocked") is not False)
         )
         print(json.dumps(out, indent=2))
         return out
