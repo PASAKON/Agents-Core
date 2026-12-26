@@ -380,6 +380,23 @@ class ShadowACP:
     def _msg(self, text: str) -> str:
         return _for_host(text, self.host)
 
+    def _catalog_rooms(self) -> list[str]:
+        """Allowed rooms on this host that have a tab, newest first. Only their model list is read."""
+        allowed, found = allowed_shadow_rooms(), []
+        try:
+            files = sorted(self._tabs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            return []
+        for p in files:
+            try:
+                rec = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            rid = rec.get("room_id") if isinstance(rec, dict) and rec.get("host") == self.host else None
+            if isinstance(rid, str) and rid in allowed and rid not in found:
+                found.append(rid)
+        return found[:2]
+
     def _fetch_catalog(self, sess: dict[str, Any], room_id: str) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
         """Read live model catalog for self.family without modifying the remote room.
 
@@ -660,10 +677,16 @@ class ShadowACP:
                         return {"jsonrpc": "2.0", "id": mid, "error": err}
                     result["configOptions"] = options
                 else:
-                    # Unbound session/new (e.g. Paseo fetchCatalog with a non-room cwd):
-                    # succeed for catalog discovery only without contacting the remote host.
-                    # session/prompt, session/set_config_option, and session/load still refuse unbound tabs.
-                    result["configOptions"] = []
+                    # Unbound session/new: Paseo asks which models this group has (fetchCatalog, a cwd that is
+                    # no room). An empty answer marks the group as broken and nobody can pick it, so the list
+                    # comes from a room on that host. The session stays unbound: session/prompt,
+                    # session/set_config_option and session/load still refuse it.
+                    options = None
+                    for rid in self._catalog_rooms():
+                        options, _ = self._fetch_catalog(sess, rid)
+                        if options:
+                            break
+                    result["configOptions"] = options or []
             # Reply with sessionId FIRST so the client can match the history updates that follow.
             self._emit({"jsonrpc": "2.0", "id": mid, "result": result})
             if room_id:
