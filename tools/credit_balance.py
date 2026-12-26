@@ -16,6 +16,7 @@ Ops: docs/ops/credit-balance.md
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import math
 import os
@@ -24,7 +25,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import fcntl
@@ -42,6 +43,16 @@ SPEND_GUARD_REL = Path("state") / "spend_guard" / "snapshots.jsonl"
 DEPOSITS_REL = Path("state") / "credits" / "deposits.jsonl"
 GOOGLE_SPEND_REL = Path("state") / "credits" / "google-spend.jsonl"
 MANUAL_REL = Path("state") / "credits" / "manual.jsonl"
+SPEND_LEDGER_REL = Path("state") / "spend_ledger.sqlite3"
+FLOW_IMAGE_DAILY_REL = Path("state") / "flow_image_daily.json"
+USAGE_BUDGET_REL = Path("state") / "usage-budget" / "usage-budget.json"
+OPENROUTER_CAPS_CONFIG = ROOT / "config" / "openrouter_key_caps.yaml"
+SPEND_BUDGETS_CONFIG = ROOT / "config" / "spend-budgets.yaml"
+COLLECTOR_STALE_S = 900
+DOW_TH = ("จ", "อ", "พ", "พฤ", "ศ", "ส", "อา")  # datetime.weekday(): Mon=0..Sun=6
+DEFAULT_FLOW_MAX = 25000
+DEFAULT_ELEVENLABS_MAX = 40000
+DEFAULT_FLOW_IMAGE_MAX = 600
 
 DEFAULT_CONFIG_DATA: dict[str, Any] = {
     "currency": "USD",
@@ -540,16 +551,417 @@ def _make_row(
     return row
 
 
+def _parse_iso_dt(val: Any) -> datetime | None:
+    if isinstance(val, datetime):
+        return val if val.tzinfo else val.replace(tzinfo=UTC)
+    raw = str(val or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _read_openrouter_cap_usd(path: Path = OPENROUTER_CAPS_CONFIG) -> float | None:
+    """Sum monthly limit_usd from config/openrouter_key_caps.yaml using stdlib only."""
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    total = 0.0
+    found = 0
+    in_keys = False
+    for raw_line in text.splitlines():
+        line = _strip_yaml_comment(raw_line).rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if indent == 0:
+            in_keys = stripped == "keys:"
+            continue
+        if in_keys and stripped.startswith("limit_usd:"):
+            val = _parse_yaml_scalar(stripped.split(":", 1)[1])
+            fval = _finite_num(val)
+            if fval is not None and fval > 0:
+                total += fval
+                found += 1
+    return round(total, 2) if found > 0 else None
+
+
+def _read_usd_month_cap(path: Path = SPEND_BUDGETS_CONFIG, fallback: float = 80.0) -> float:
+    """Read pools.usd.month_cap from config/spend-budgets.yaml using stdlib only."""
+    if not path.is_file():
+        return fallback
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return fallback
+    in_pools = False
+    in_usd = False
+    for raw_line in text.splitlines():
+        line = _strip_yaml_comment(raw_line).rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if indent == 0:
+            in_pools = stripped == "pools:"
+            in_usd = False
+            continue
+        if in_pools and indent == 2:
+            in_usd = stripped == "usd:"
+            continue
+        if in_usd and indent >= 4 and stripped.startswith("month_cap:"):
+            val = _finite_num(_parse_yaml_scalar(stripped.split(":", 1)[1]))
+            if val is not None and val > 0:
+                return float(val)
+    return fallback
+
+
+def _read_flow_image_remaining(path: Path, *, now: datetime) -> tuple[int | None, str]:
+    """Read remaining daily 0-credit nano-banana-3-1k images from state/flow_image_daily.json."""
+    if not path.is_file():
+        return None, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, ""
+    if not isinstance(data, dict) or not isinstance(data.get("day"), str):
+        return None, ""
+    today = _today_thai(now)
+    if data["day"] != today:
+        return DEFAULT_FLOW_IMAGE_MAX, today
+    counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+    used = _finite_num(counts.get("nano-banana-3-1k"))
+    used_i = int(used) if used is not None and used >= 0 else 0
+    return max(0, DEFAULT_FLOW_IMAGE_MAX - used_i), today
+
+
+def _read_plans(path: Path) -> dict[str, dict[str, Any] | None]:
+    """Read agy/claude/chatgpt daily quota & pace summary from usage-budget.json."""
+    empty: dict[str, dict[str, Any] | None] = {"agy": None, "claude": None, "chatgpt": None}
+    if not path.is_file():
+        return empty
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    rows = raw.get("rows") if isinstance(raw, dict) and isinstance(raw.get("rows"), dict) else {}
+    keys = (
+        "bucket",
+        "now_remaining",
+        "used",
+        "target",
+        "pace",
+        "headroom",
+        "state",
+        "days_left",
+        "weekly_resets_at",
+        "bonus",
+    )
+    out: dict[str, dict[str, Any] | None] = {}
+    for plan in ("agy", "claude", "chatgpt"):
+        entry = rows.get(plan)
+        if not isinstance(entry, dict):
+            out[plan] = None
+            continue
+        entry_dict = {k: entry.get(k) for k in keys if k in entry}
+        nr = _finite_num(entry.get("now_remaining"))
+        if nr is not None:
+            entry_dict["left_pct"] = round(nr * 100.0, 1)
+        out[plan] = entry_dict
+    return out
+
+
+def _snapshot_daily_spend(path: Path, *, now: datetime) -> tuple[dict[str, float], float, float, float]:
+    """Estimate USD spend per BKK day from positive balance drops in spend_guard/snapshots.jsonl.
+
+    Top-ups (balance rising between consecutive snapshots) are ignored so spend is never negative.
+    Returns (by_day_map, month_spent, week_spent, day_spent).
+    """
+    by_day: dict[str, float] = {}
+    if not path.is_file():
+        return by_day, 0.0, 0.0, 0.0
+    now_bkk = now.astimezone(THAI)
+    m_start = datetime(now_bkk.year, now_bkk.month, 1, 0, 0, 0, tzinfo=THAI)
+    w_start = max(
+        datetime(now_bkk.year, now_bkk.month, now_bkk.day, 0, 0, 0, tzinfo=THAI) - timedelta(days=now_bkk.weekday()),
+        m_start,
+    )
+    today_str = now_bkk.strftime("%Y-%m-%d")
+
+    prev_bal: dict[str, float] = {}
+    month_spent = 0.0
+    week_spent = 0.0
+    day_spent = 0.0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                ts = _parse_iso_dt(rec.get("at"))
+                if ts is None:
+                    continue
+                ts_bkk = ts.astimezone(THAI)
+                day_key = ts_bkk.strftime("%Y-%m-%d")
+                for prov in ("openrouter", "fal"):
+                    info = rec.get(prov)
+                    if not isinstance(info, dict) or info.get("ok") is not True:
+                        continue
+                    bal = _finite_num(info.get("balance"))
+                    if bal is None:
+                        continue
+                    if prov in prev_bal:
+                        delta = prev_bal[prov] - bal
+                        if delta > 0:
+                            by_day[day_key] = round(by_day.get(day_key, 0.0) + delta, 6)
+                            if ts_bkk >= m_start:
+                                month_spent += delta
+                                if ts_bkk >= w_start:
+                                    week_spent += delta
+                                if day_key == today_str:
+                                    day_spent += delta
+                    prev_bal[prov] = bal
+    except OSError:
+        return {}, 0.0, 0.0, 0.0
+    return by_day, round(month_spent, 4), round(week_spent, 4), round(day_spent, 4)
+
+
+def _ledger_daily_spend(ledger: Any, *, now: datetime) -> tuple[dict[str, float], float, float, float] | None:
+    """Read USD spend per BKK day from spend_entries when ledger is available."""
+    if ledger is None:
+        return None
+    now_bkk = now.astimezone(THAI)
+    days_in_month = calendar.monthrange(now_bkk.year, now_bkk.month)[1]
+    m_start = datetime(now_bkk.year, now_bkk.month, 1, 0, 0, 0, tzinfo=THAI)
+    m_end = (
+        datetime(now_bkk.year + 1, 1, 1, 0, 0, 0, tzinfo=THAI)
+        if now_bkk.month == 12
+        else datetime(now_bkk.year, now_bkk.month + 1, 1, 0, 0, 0, tzinfo=THAI)
+    )
+    _ = days_in_month
+    w_start = max(
+        datetime(now_bkk.year, now_bkk.month, now_bkk.day, 0, 0, 0, tzinfo=THAI) - timedelta(days=now_bkk.weekday()),
+        m_start,
+    )
+    today_str = now_bkk.strftime("%Y-%m-%d")
+    by_day: dict[str, float] = {}
+    month_spent = week_spent = day_spent = 0.0
+    try:
+        with ledger._read_conn() as conn:
+            rows = conn.execute(
+                "SELECT reserved_amount, settled_amount, status, created_at FROM spend_entries WHERE unit=?",
+                ("usd",),
+            ).fetchall()
+    except Exception:
+        return None
+    for row in rows:
+        status = str(row["status"] or "")
+        if status == "released":
+            continue
+        amt = float(
+            row["settled_amount"] if (status == "settled" and row["settled_amount"] is not None) else row["reserved_amount"]
+        )
+        ts = _parse_iso_dt(row["created_at"])
+        if ts is None:
+            continue
+        ts_bkk = ts.astimezone(THAI)
+        day_key = ts_bkk.strftime("%Y-%m-%d")
+        by_day[day_key] = round(by_day.get(day_key, 0.0) + amt, 6)
+        if m_start <= ts_bkk < m_end:
+            month_spent += amt
+            if ts_bkk >= w_start:
+                week_spent += amt
+            if day_key == today_str:
+                day_spent += amt
+    return by_day, round(month_spent, 4), round(week_spent, 4), round(day_spent, 4)
+
+
+def _build_budget_and_7d(
+    *,
+    root: Path,
+    now: datetime,
+    month_cap: float,
+    ledger: Any = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Build Large-widget `budget` and `daily_spend_7d` from ledger (or snapshots.jsonl fallback)."""
+    led = ledger
+    owns = False
+    if led is None:
+        sqlite_path = root / SPEND_LEDGER_REL
+        if os.environ.get("ORG_DB_URL", "").strip() or sqlite_path.is_file():
+            try:
+                if str(ROOT) not in sys.path:
+                    sys.path.insert(0, str(ROOT))
+                from lib.spend_ledger import open_spend_ledger
+
+                led = open_spend_ledger(None if os.environ.get("ORG_DB_URL", "").strip() else sqlite_path)
+                owns = True
+            except Exception:
+                led = None
+
+    by_day: dict[str, float] = {}
+    month_spent = week_spent = day_spent = 0.0
+    allowance: Any = None
+    try:
+        if led is not None:
+            got = _ledger_daily_spend(led, now=now)
+            if got is not None:
+                by_day, month_spent, week_spent, day_spent = got
+            try:
+                allowance = led.allowance("usd", month_cap, now=now)
+            except Exception:
+                allowance = None
+    finally:
+        if owns and led is not None and hasattr(led, "close"):
+            try:
+                led.close()
+            except Exception:
+                pass
+
+    if not by_day and month_spent == 0.0:
+        by_day, month_spent, week_spent, day_spent = _snapshot_daily_spend(root / SPEND_GUARD_REL, now=now)
+
+    now_bkk = now.astimezone(THAI)
+    days_in_month = calendar.monthrange(now_bkk.year, now_bkk.month)[1]
+    daily_target = round(month_cap / days_in_month, 2) if days_in_month > 0 else 0.0
+
+    if allowance is not None:
+        month_room = round(float(allowance.month_room), 4)
+        day_room = round(float(allowance.available_today), 4)
+        week_room = round(float(allowance.week_room), 4)
+        day_cap = round(float(allowance.daily_base) + float(allowance.day_grants), 4)
+        week_cap = round(week_spent + week_room, 4)
+    else:
+        w_start = datetime(now_bkk.year, now_bkk.month, now_bkk.day, 0, 0, 0, tzinfo=THAI) - timedelta(days=now_bkk.weekday())
+        m_start = datetime(now_bkk.year, now_bkk.month, 1, 0, 0, 0, tzinfo=THAI)
+        w_start = max(w_start, m_start)
+        sun = w_start + timedelta(days=6 - w_start.weekday())
+        week_end_day = min(sun.day if sun.month == now_bkk.month else days_in_month, days_in_month)
+        daily_base = month_cap / days_in_month if days_in_month > 0 else 0.0
+        month_room = round(max(0.0, month_cap - month_spent), 4)
+        day_cap = round(daily_base, 4)
+        week_cap = round(daily_base * week_end_day, 4)
+        day_room_raw = max(0.0, daily_base * now_bkk.day - month_spent)
+        week_room_raw = max(0.0, week_cap - month_spent)
+        week_room = round(min(month_room, week_room_raw), 4)
+        day_room = round(min(month_room, day_room_raw, week_room_raw), 4)
+
+    budget = {
+        "month_cap": round(float(month_cap), 4),
+        "month_spent": round(float(month_spent), 4),
+        "month_room": month_room,
+        "day_spent": round(float(day_spent), 4),
+        "day_cap": day_cap,
+        "day_room": day_room,
+        "week_spent": round(float(week_spent), 4),
+        "week_cap": week_cap,
+        "week_room": week_room,
+        "daily_target_usd": daily_target,
+        "day": {"spent": round(float(day_spent), 4), "cap": day_cap, "room": day_room},
+        "week": {"spent": round(float(week_spent), 4), "cap": week_cap, "room": week_room},
+        "month": {"spent": round(float(month_spent), 4), "cap": round(float(month_cap), 4), "room": month_room},
+    }
+
+    today_date = now_bkk.date()
+    daily_7d: list[dict[str, Any]] = []
+    for offset in range(6, -1, -1):
+        d = today_date - timedelta(days=offset)
+        d_str = d.isoformat()
+        dow = "วันนี้" if offset == 0 else DOW_TH[d.weekday()]
+        daily_7d.append({
+            "date": d_str,
+            "dow_th": dow,
+            "label": dow,
+            "usd": round(float(by_day.get(d_str, 0.0)), 4),
+        })
+    return budget, daily_7d
+
+
+def _read_collectors(
+    *,
+    now: datetime,
+    conn_ctx: Callable[[], Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Read token_collector_health freshness (<=900s -> ok=True); offline returns ok=None."""
+    labels = (("contabo", "Contabo"), ("mac", "Mac"), ("winbox", "Winbox"))
+    health_by_host: dict[str, dict[str, Any]] = {}
+    if conn_ctx is not None:
+        try:
+            with conn_ctx() as conn:
+                for h in conn.execute(
+                    "SELECT host, last_success_at, last_error_at, last_error FROM token_collector_health"
+                ).fetchall():
+                    health_by_host[str(h["host"]).strip().lower()] = dict(h)
+        except Exception:
+            pass
+    elif os.environ.get("ORG_DB_URL", "").strip():
+        try:
+            if str(ROOT) not in sys.path:
+                sys.path.insert(0, str(ROOT))
+            from lib import db
+
+            with db.get_conn(readonly=True) as conn:
+                for h in conn.execute(
+                    "SELECT host, last_success_at, last_error_at, last_error FROM token_collector_health"
+                ).fetchall():
+                    health_by_host[str(h["host"]).strip().lower()] = dict(h)
+        except Exception:
+            pass
+
+    out: list[dict[str, Any]] = []
+    for host, label in labels:
+        h = health_by_host.get(host)
+        if not h:
+            out.append({"host": host, "label": label, "ok": None, "status": "no_data"})
+            continue
+        last_ok = _parse_iso_dt(h.get("last_success_at"))
+        last_err = str(h.get("last_error") or "").strip()
+        err_dt = _parse_iso_dt(h.get("last_error_at"))
+        if last_ok is None:
+            st = "error" if last_err else "no_data"
+            out.append({"host": host, "label": label, "ok": False if last_err else None, "status": st})
+            continue
+        age_s = max(0.0, (now - last_ok).total_seconds())
+        has_err = bool(last_err and (err_dt is None or err_dt >= last_ok))
+        if age_s > COLLECTOR_STALE_S:
+            st = "stale"
+            is_ok = False
+        elif has_err:
+            st = "error"
+            is_ok = False
+        else:
+            st = "healthy"
+            is_ok = True
+        out.append({"host": host, "label": label, "ok": bool(is_ok), "status": st})
+    return out
+
+
 def build_snapshot(
     *,
     config_path: Path = DEFAULT_CONFIG,
     data_root: Path | None = None,
     now: datetime | None = None,
+    ledger: Any = None,
+    collectors_conn_ctx: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the credit-balance widget payload from local files only."""
     cfg = load_config(config_path)
     root = data_root or _default_data_root()
-    at_iso = _now_iso(now)
+    cur_now = now or datetime.now(UTC)
+    at_iso = _now_iso(cur_now)
 
     rows: list[dict[str, Any]] = []
 
@@ -654,16 +1066,149 @@ def build_snapshot(
             rows.append(row)
 
     total_usd = round(sum(float(r["value"]) for r in rows if r["unit"] == "usd"), 6)
+    # Honest live cash total excludes unmeasured google_free.
+    cash_total_usd = round(
+        sum(float(r["value"]) for r in rows if r["unit"] == "usd" and r["id"] != "google_free"),
+        6,
+    )
     low_count = sum(1 for r in rows if r["low"])
     budget_usd = _finite_num(cfg.get("budget_usd"))
+    month_cap = _read_usd_month_cap(SPEND_BUDGETS_CONFIG, fallback=float(budget_usd) if budget_usd is not None else 80.0)
+
+    by_id = {r["id"]: r for r in rows}
+    thresholds = cfg.get("thresholds") or {}
+    topup_urls = cfg.get("topup_urls") or {}
+    labels = cfg.get("labels") or {}
+    or_cap = _read_openrouter_cap_usd(OPENROUTER_CAPS_CONFIG)
+
+    def _api_row(row_id: str, default_label: str, *, cap_usd: float | None = None) -> dict[str, Any]:
+        existing = by_id.get(row_id)
+        if existing is not None:
+            entry = dict(existing)
+        else:
+            m_entry = manual.get(row_id)
+            m_val = _finite_num(m_entry.get("value")) if m_entry else None
+            entry = {
+                "id": row_id,
+                "label": str(labels.get(row_id) or default_label),
+                "value": _clean_number(m_val, "usd") if (m_val is not None and m_val >= 0) else None,
+                "unit": "usd",
+                "low": _is_low(float(m_val), thresholds.get(row_id)) if m_val is not None else False,
+                "topup_url": str(topup_urls.get(row_id) or ""),
+                "source": "manual" if m_val is not None else "unmeasured",
+                "estimated": False,
+                "as_of": (m_entry or {}).get("ts") or "",
+            }
+        if cap_usd is not None:
+            entry["cap_usd"] = cap_usd
+        return entry
+
+    api_rows: list[dict[str, Any]] = [
+        _api_row("fal", "fal.ai"),
+        _api_row("openrouter", "OpenRouter", cap_usd=or_cap),
+        _api_row("google_paid", "Google Paid"),
+        _api_row("runpod", "RunPod"),
+    ]
+
+    def _sub_row(
+        row_id: str,
+        default_label: str,
+        unit: str,
+        *,
+        value: int | float | None,
+        max_val: int | float | None = None,
+        sub_note: str = "",
+        source: str = "manual",
+        as_of: str = "",
+    ) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "id": row_id,
+            "label": str(labels.get(row_id) or default_label),
+            "value": value,
+            "unit": unit,
+            "low": _is_low(float(value), thresholds.get(row_id)) if value is not None else False,
+            "topup_url": str(topup_urls.get(row_id) or ""),
+            "source": source if value is not None else "unmeasured",
+            "estimated": False,
+            "as_of": as_of,
+        }
+        if max_val is not None:
+            entry["max"] = max_val
+        if sub_note:
+            entry["sub_note"] = sub_note
+            entry["sub"] = sub_note
+        return entry
+
+    flow_m = manual.get("flow")
+    flow_val = _finite_num(flow_m.get("value")) if flow_m else None
+    el_m = manual.get("elevenlabs")
+    el_val = _finite_num(el_m.get("value")) if el_m else None
+    cu_m = manual.get("colab") or manual.get("colab_cu")
+    cu_val = _finite_num(cu_m.get("value")) if cu_m else None
+    fi_rem, fi_day = _read_flow_image_remaining(root / FLOW_IMAGE_DAILY_REL, now=cur_now)
+
+    sub_rows: list[dict[str, Any]] = [
+        _sub_row(
+            "flow",
+            "Google Flow",
+            "credits",
+            value=_clean_number(flow_val, "credits") if flow_val is not None else None,
+            max_val=DEFAULT_FLOW_MAX,
+            sub_note="+50/วัน",
+            as_of=(flow_m or {}).get("ts") or "",
+        ),
+        _sub_row(
+            "elevenlabs",
+            "ElevenLabs",
+            "chars",
+            value=_clean_number(el_val, "credits") if el_val is not None else None,
+            max_val=DEFAULT_ELEVENLABS_MAX,
+            as_of=(el_m or {}).get("ts") or "",
+        ),
+        _sub_row(
+            "flow_image",
+            "Flow Image",
+            "images",
+            value=fi_rem,
+            max_val=DEFAULT_FLOW_IMAGE_MAX,
+            sub_note="ฟรี/วัน",
+            source="flow_image_daily",
+            as_of=fi_day,
+        ),
+        _sub_row(
+            "colab",
+            "Colab",
+            "cu",
+            value=_clean_number(cu_val, "cu") if cu_val is not None else None,
+            as_of=(cu_m or {}).get("ts") or "",
+        ),
+    ]
+
+    budget, daily_spend_7d = _build_budget_and_7d(
+        root=root,
+        now=cur_now,
+        month_cap=month_cap,
+        ledger=ledger,
+    )
+    plans = _read_plans(root / USAGE_BUDGET_REL)
+    collectors = _read_collectors(now=cur_now, conn_ctx=collectors_conn_ctx)
 
     return {
         "at": at_iso,
         "currency": str(cfg.get("currency") or "USD"),
         "total_usd": total_usd,
+        "cash_total_usd": cash_total_usd,
         "low_count": low_count,
         "budget_usd": budget_usd if budget_usd is not None else 80,
+        "daily_target_usd": budget["daily_target_usd"],
         "rows": rows,
+        "api_rows": api_rows,
+        "subscription_rows": sub_rows,
+        "sub_rows": sub_rows,
+        "budget": budget,
+        "daily_spend_7d": daily_spend_7d,
+        "plans": plans,
+        "collectors": collectors,
     }
 
 
