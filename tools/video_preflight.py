@@ -23,7 +23,15 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from tools.video_check_common import ffprobe_media, sha256_file
+from tools.video_check_common import (
+    FREEZE_DETECT_MIN_DURATION_S,
+    detect_fullclip_freezes,
+    ffprobe_media,
+    format_freeze_error,
+    sha256_file,
+)
+
+VIDEO_EXTS = frozenset({".mp4", ".mov", ".mkv", ".webm", ".m4v"})
 
 ROOT = Path(__file__).resolve().parents[1]
 ABS_OS_RE = re.compile(r"(^/Users/|^/root/|^[A-Za-z]:\\|^[A-Za-z]:/)")
@@ -125,6 +133,7 @@ def validate_spec(
     root: Path | None = None,
     probe_media: bool = True,
     verify_hashes: bool = True,
+    check_freeze: bool = True,
 ) -> dict[str, Any]:
     repo_root = (root or ROOT).resolve()
     base_dir = spec_path.resolve().parent
@@ -177,6 +186,7 @@ def validate_spec(
 
     # 3/4/5/6/7. Beat checks
     seen_ranges: dict[str, list[tuple[str, list[float]]]] = {}
+    freeze_cache: dict[Path, list[dict[str, float]]] = {}
     master_preset = spec.get("presenter_preset_id")
     for b in spec.get("beats") or []:
         bid = b.get("id", "?")
@@ -222,6 +232,20 @@ def validate_spec(
                         err("media_probe_ok", f"beat:{bid} {src_rel} range end {rng[1]}s > dur {info['duration_s']:.2f}s")
                     if info["fps"] and abs(info["fps"] - 30.0) > 0.2:
                         warn("native_fps_normalize", f"beat:{bid} {src_rel} is {info['fps']}fps (engine normalizes CFR 30fps)")
+                    if check_freeze and info["has_video"] and sp.suffix.lower() in VIDEO_EXTS:
+                        resolved_sp = sp.resolve()
+                        if resolved_sp not in freeze_cache:
+                            try:
+                                freeze_cache[resolved_sp] = detect_fullclip_freezes(
+                                    sp,
+                                    duration_s=info["duration_s"],
+                                    min_duration_s=FREEZE_DETECT_MIN_DURATION_S,
+                                )
+                            except Exception as exc:
+                                freeze_cache[resolved_sp] = []
+                                err("fullclip_freeze_error", f"beat:{bid} {src_rel}: {exc}")
+                        if freeze_cache[resolved_sp]:
+                            err("fullclip_freeze", f"beat:{bid} {src_rel}: {format_freeze_error(freeze_cache[resolved_sp])}")
                 except ValueError as exc:
                     err("media_probe_ok", f"beat:{bid}: {exc}")
 
@@ -309,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", default=None, help="Override repo root (for tests)")
     ap.add_argument("--no-probe", action="store_true", help="Skip ffprobe media checks (schema/text only)")
     ap.add_argument("--no-hash", action="store_true", help="Skip sha256 verification of source files")
+    ap.add_argument("--no-freeze", action="store_true", help="Skip full-clip ffmpeg freezedetect checks")
     ap.add_argument("--out", default=None, help="Write JSON report here")
     args = ap.parse_args(argv)
 
@@ -317,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
         root=Path(args.root) if args.root else None,
         probe_media=not args.no_probe,
         verify_hashes=not args.no_hash,
+        check_freeze=not args.no_freeze,
     )
     text = json.dumps(res, ensure_ascii=False, indent=2)
     print(text)

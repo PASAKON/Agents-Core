@@ -21,10 +21,13 @@ from tools.video_check_common import (
     EMPTY_FRAME_H,
     EMPTY_FRAME_W,
     END_MOTION_PIXEL_DELTA,
+    FREEZE_DETECT_MIN_DURATION_S,
     check_redzone_box,
     detect_empty_and_dip_frames,
     detect_end_freeze,
+    detect_fullclip_freezes,
     ffprobe_media,
+    format_freeze_error,
     measure_loudness,
     sha256_file,
 )
@@ -215,6 +218,19 @@ def check_rendered_video(
         if end_freeze_run:
             errors.append(f"end_motion_freeze: {end_freeze_run} consecutive frames < 0.3 diff in last 2s")
 
+    # Full-clip freezedetect gate (CEO Q-20261226-0113-1107): fail closed on any >=1.5s freeze anywhere
+    fullclip_freezes: list[dict[str, float]] = []
+    try:
+        fullclip_freezes = detect_fullclip_freezes(
+            video_path,
+            duration_s=info["duration_s"],
+            min_duration_s=FREEZE_DETECT_MIN_DURATION_S,
+        )
+        if fullclip_freezes:
+            errors.append(format_freeze_error(fullclip_freezes))
+    except Exception as exc:
+        errors.append(f"fullclip_freeze_error: {exc}")
+
     # Manifest checks (RedZone + Font Fallbacks)
     redzone_violations: list[str] = []
     font_fallbacks: list[str] = []
@@ -260,6 +276,7 @@ def check_rendered_video(
         "true_peak_dbtp": round(tp, 2),
         "empty_frames": empty_frames,
         "end_motion_frozen_frames": end_freeze_run,
+        "fullclip_freezes": fullclip_freezes,
         "redzone_violations": redzone_violations,
         "font_fallbacks": font_fallbacks,
         "sheets": sheets,
