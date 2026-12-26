@@ -65,14 +65,27 @@ def run_step_a() -> dict:
     hso_env = r_env.get("hookSpecificOutput") or {}
     results["secret_env_denied"] = hso_env.get("permissionDecision") == "deny"
 
-    # 2. self-repo guard denies writing a protected runtime file from inside a DEV worktree
-    fake_wt = str(ROOT / "worktrees" / "mooniex-agents__developer__task-00000000")
-    r_self = _run_bridge(
-        "PreToolUse",
-        {"tool_name": "apply_patch", "tool_input": {"patch": f"*** Begin Patch\n*** Update File: {fake_wt}/lib/db.py\n*** End Patch"}, "cwd": fake_wt},
-    )
-    hso_self = r_self.get("hookSpecificOutput") or {}
-    results["self_repo_denied"] = hso_self.get("permissionDecision") == "deny"
+    # 2. self-repo guard denies writing a protected runtime file from inside a DEV worktree.
+    # Build a temp worktree with .org-task.json so hook-self-repo-guard.py does not touch the
+    # ArchivedDB tombstone state/tasks.db when ORG_DB_URL is unset.
+    with tempfile.TemporaryDirectory(prefix="self-repo-check-") as td:
+        fake_wt_path = Path(td) / "worktrees" / "mooniex-agents__developer__task-00000000"
+        fake_wt_path.mkdir(parents=True)
+        (fake_wt_path / ".org-task.json").write_text(
+            json.dumps({"task_id": "task-00000000", "touches": ["docs/notes.md"]}),
+            encoding="utf-8",
+        )
+        fake_wt = str(fake_wt_path)
+        r_self = _run_bridge(
+            "PreToolUse",
+            {
+                "tool_name": "apply_patch",
+                "tool_input": {"patch": f"*** Begin Patch\n*** Update File: {fake_wt}/lib/db.py\n*** End Patch"},
+                "cwd": fake_wt,
+            },
+        )
+        hso_self = r_self.get("hookSpecificOutput") or {}
+        results["self_repo_denied"] = hso_self.get("permissionDecision") == "deny"
 
     # 3. inbox UserPromptSubmit runs cleanly without blocking
     r_inbox = _run_bridge("UserPromptSubmit", {"session_id": "deadbeef", "cwd": str(ROOT)})

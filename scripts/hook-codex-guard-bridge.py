@@ -417,6 +417,32 @@ def main(argv: list[str] | None = None) -> int:
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict):
             raise ValueError("payload must be a JSON object")
+        try:
+            conv = str(
+                payload.get("conversationId")
+                or payload.get("thread_id")
+                or payload.get("session_id")
+                or ""
+            ).strip()
+            role = os.environ.get("CXO_ROLE", "").strip()
+            sid = os.environ.get("CXO_SESSION_ID", "").strip()
+            lane = (os.environ.get("ORG_PH_LANE") or role).strip()
+            if conv and role and lane:
+                if str(ROOT) not in sys.path:
+                    sys.path.insert(0, str(ROOT))
+                from lib.token_bindings import record_binding
+                record_binding(
+                    "codex",
+                    conv,
+                    role=role,
+                    lane=lane,
+                    session_id=sid,
+                    host=os.environ.get("ORG_HOST", ""),
+                    task_id=os.environ.get("WORKER_TASK_ID", ""),
+                    project=os.environ.get("ORG_PH_PROJECT", ""),
+                )
+        except Exception:
+            pass
         reply = decide(payload, dict(os.environ), event_name=event_name)
     except Exception as exc:  # noqa: BLE001
         log("", "-", f"bridge {type(exc).__name__}")

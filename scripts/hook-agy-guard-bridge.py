@@ -254,6 +254,27 @@ def main() -> int:
         return 0
     try:
         payload = json.load(sys.stdin)
+        try:
+            conv = str(payload.get("conversationId") or "").strip() if isinstance(payload, dict) else ""
+            role = os.environ.get("CXO_ROLE", "").strip()
+            sid = os.environ.get("CXO_SESSION_ID", "").strip()
+            lane = (os.environ.get("ORG_PH_LANE") or role).strip()
+            if conv and role and lane:
+                if str(ROOT) not in sys.path:
+                    sys.path.insert(0, str(ROOT))
+                from lib.token_bindings import record_binding
+                record_binding(
+                    "agy",
+                    conv,
+                    role=role,
+                    lane=lane,
+                    session_id=sid,
+                    host=os.environ.get("ORG_HOST", ""),
+                    task_id=os.environ.get("WORKER_TASK_ID", ""),
+                    project=os.environ.get("ORG_PH_PROJECT", ""),
+                )
+        except Exception:
+            pass
         reply = decide(payload, dict(os.environ))
     except Exception as exc:  # noqa: BLE001 -- the secret guard may not have run
         log("", "-", f"bridge {type(exc).__name__}")
