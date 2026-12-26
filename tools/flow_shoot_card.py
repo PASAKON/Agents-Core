@@ -206,7 +206,31 @@ def main(argv=None, runner=None, live_path=LIVE_LEDGER):
                 return 2
         for sig in (signal.SIGTERM, signal.SIGINT):
             old_handlers[sig] = signal.signal(sig, stop)
-        code = r.call('run', folder=folder, argv=inner_argv(a, folder))
+        spend_res = None
+        if not a.dry_run:
+            try:
+                if str(ROOT) not in sys.path:
+                    sys.path.insert(0, str(ROOT))
+                from lib.spend_gate import PipeSpendReservation
+                spend_res = PipeSpendReservation(
+                    provider='google-flow',
+                    unit='credits',
+                    amount=a.max_credits,
+                    reserved_by=a.who,
+                    episode_id=a.channel,
+                )
+                spend_res.reserve()
+            except ImportError:
+                spend_res = None
+            except Exception as exc:
+                print(f'spend gate refused: {exc}')
+                return 3
+        try:
+            code = r.call('run', folder=folder, argv=inner_argv(a, folder))
+        except Exception:
+            if spend_res is not None:
+                spend_res.release()
+            raise
         pulled = r.call('list', folder=folder)
         ledger = original
         # Compare-and-swap the run's ledger; preserve concurrent edits.
@@ -284,6 +308,8 @@ def main(argv=None, runner=None, live_path=LIVE_LEDGER):
             spent = before - after
         if a.dry_run:
             spent = 0
+        if spend_res is not None:
+            spend_res.settle(spent)
         sys.path.insert(0, str(ROOT))
         from tools import credit_ledger
         credit_ledger.add(argparse.Namespace(who=a.who, engine='flow', unit='credits',

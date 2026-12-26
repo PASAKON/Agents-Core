@@ -73,6 +73,19 @@ MAX_SERVER_ERRORS = 2
 EXIT_OK, EXIT_FAIL, EXIT_BAD, EXIT_CAP, EXIT_KEY = 0, 1, 2, 3, 4
 
 
+def _open_spend_reservation(amount: float, episode_id: str | None = None):
+    try:
+        import importlib
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        mod = importlib.import_module("lib.spend_gate")
+    except ImportError:
+        return None
+    res = mod.PipeSpendReservation(provider="elevenlabs", unit="credits", amount=amount, episode_id=episode_id)
+    res.reserve()
+    return res
+
+
 class JobError(ValueError):
     """Invalid job file, sha256 mismatch, path, ledger, or CLI arguments; nothing spent."""
 
@@ -423,6 +436,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"spend cap reached: spent {_format_cap(spent)} of {_format_cap(args.max_credits)} credits", flush=True)
                 return EXIT_CAP
 
+            try:
+                spend_res = _open_spend_reservation(chars, episode_id=job_path.stem)
+            except Exception as exc:
+                print(f"spend gate refused {cid}: {exc}", flush=True)
+                return EXIT_CAP
             spent += chars
             write_row(lf, {
                 "what": "attempt",
@@ -434,6 +452,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 _create_sent_lock(sent_lock)
             except FileExistsError:
+                if spend_res is not None:
+                    spend_res.release()
                 fails += 1
                 print(f"FAIL {cid}: {sent_lock.name} already exists; refusing double-bill", flush=True)
                 return EXIT_FAIL
@@ -444,6 +464,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 audio_bytes, reported_cost = post_tts(voice_id, key, payload)
             except ElevenError as exc:
+                if spend_res is not None:
+                    spend_res.settle(chars)
                 write_row(lf, {"what": "result", "id": cid, "ok": False, "code": exc.code})
                 print(f"FAIL {cid}: {redact(str(exc))}", flush=True)
                 fails += 1
@@ -456,6 +478,8 @@ def main(argv: list[str] | None = None) -> int:
                     return EXIT_FAIL
                 continue
             except (OSError, ValueError, http.client.HTTPException) as exc:
+                if spend_res is not None:
+                    spend_res.settle(chars)
                 write_row(lf, {"what": "result", "id": cid, "ok": False, "code": exc.__class__.__name__})
                 print(f"FAIL {cid}: {exc.__class__.__name__}: {redact(str(exc))[:200]}", flush=True)
                 fails += 1
@@ -469,6 +493,8 @@ def main(argv: list[str] | None = None) -> int:
             extra = max(0, reported_cost - chars)
             if extra > 0:
                 spent += extra
+            if spend_res is not None:
+                spend_res.settle(chars + extra)
             res_row: dict = {
                 "what": "result",
                 "id": cid,

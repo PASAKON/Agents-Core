@@ -30,6 +30,20 @@ MAX_BYTES, MAX_ANSWER, POLL_N, POLL_S = 30 << 20, 1 << 20, 150, 2
 MAX_5XX = 2
 MAX_LAYERS = 17  # base image + up to 16 layers; the reserve is always the worst case
 EXIT_FAIL, EXIT_BAD, EXIT_CAP, EXIT_KEY = 1, 2, 3, 4
+
+
+def _open_spend_reservation(amount: float, episode_id: str | None = None):
+    try:
+        import importlib
+        root = Path(__file__).resolve().parent.parent
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        mod = importlib.import_module("lib.spend_gate")
+    except ImportError:
+        return None
+    res = mod.PipeSpendReservation(provider="fal", unit="usd", amount=amount, episode_id=episode_id)
+    res.reserve()
+    return res
 EDIT_BASE = {("1920x1072", "low"): .00441, ("1920x1072", "medium"): .00951,
              ("1920x1072", "high"): .03945, ("1024x1024", "low"): .00588,
              ("1024x1024", "medium"): .01317, ("1024x1024", "high"): .05268}
@@ -241,10 +255,17 @@ def main(argv: list[str] | None = None) -> int:
     server_errors = 0
     try:
         try:
+            spend_res = _open_spend_reservation(cost, episode_id=a.job)
+        except Exception as exc:
+            print(f"spend gate refused: {exc}", file=sys.stderr)
+            return EXIT_CAP
+        called_api = False
+        try:
             urls = [upload(p, key) for p in refs]
             if model == LAYERIZE: body["image_url"] = urls[0]
             else: body["image_urls"] = urls
             lf.seek(0, os.SEEK_END); lf.write(json.dumps({"at":dt.datetime.now(dt.timezone.utc).isoformat(),"what":"attempt","model":model,"usd":cost})+"\n"); lf.flush(); os.fsync(lf.fileno())
+            called_api = True
             rid, res = one_call(model, key, body)
             images = res.get("images")
             if not isinstance(images, list) and isinstance(res.get("layers"), list): images = [x.get("image") for x in res["layers"] if isinstance(x, dict)]
@@ -254,14 +275,22 @@ def main(argv: list[str] | None = None) -> int:
                 if not isinstance(img, dict): raise FalError(0, "invalid image entry")
                 url = img.get("url"); ext = "png"
                 path = out / f"{a.job}-{i:02d}.{ext}"; download(url, path); print(path)
+            if spend_res is not None:
+                spend_res.settle(cost)
             lf.write(json.dumps({"at":dt.datetime.now(dt.timezone.utc).isoformat(),"what":"result","ok":True,"request_id":rid})+"\n"); lf.flush(); os.fsync(lf.fileno())
             return 0
         except FalError as e:
+            if spend_res is not None:
+                spend_res.settle(cost) if called_api else spend_res.release()
             lf.write(json.dumps({"at":dt.datetime.now(dt.timezone.utc).isoformat(),"what":"result","ok":False,"code":e.code})+"\n"); lf.flush(); os.fsync(lf.fileno())
             print(f"FAIL: {str(e).replace(key, '<redacted>')}", file=sys.stderr)
             if e.code >= 500: server_errors += 1
             if server_errors >= MAX_5XX: return 1
             return 1
+        except Exception:
+            if spend_res is not None and not called_api:
+                spend_res.release()
+            raise
     finally: lf.close()
 
 
