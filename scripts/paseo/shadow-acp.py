@@ -45,20 +45,36 @@ EFFORT_ORDER = ("default", "low", "medium", "high", "xhigh", "max")
 SHADOW_TABS_DIR = Path(ROOT) / "state" / "shadow-tab" / "tabs"
 SHADOW_ROOMS_DIR = Path(ROOT) / "state" / "shadow-tab" / "rooms"
 SHADOW_CONFIG_PATH = Path(ROOT) / "config" / "shadow-rooms.yaml"
+DYNAMIC_SHADOW_ROOMS_PATH = Path(ROOT) / "state" / "shadow-tab" / "dynamic-rooms.json"
 _SHADOW_ID_LINE_RE = re.compile(r"^\s*-\s*id:\s*['\"]?([0-9a-f]{8})['\"]?(?:\s+#.*|\s*)$")
 
 
-def allowed_shadow_rooms(config_path: Path = SHADOW_CONFIG_PATH) -> frozenset[str]:
-    """Read exact 8-hex room IDs permitted by config/shadow-rooms.yaml."""
-    try:
-        lines = config_path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return frozenset()
+def allowed_shadow_rooms(
+    config_path: Path | None = None,
+    dynamic_path: Path | None = None,
+) -> frozenset[str]:
+    """Read exact 8-hex room IDs from config/shadow-rooms.yaml UNION dynamic-rooms.json."""
+    cpath = SHADOW_CONFIG_PATH if config_path is None else config_path
+    dpath = DYNAMIC_SHADOW_ROOMS_PATH if dynamic_path is None else dynamic_path
     out: set[str] = set()
+    try:
+        lines = cpath.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
     for line in lines:
         m = _SHADOW_ID_LINE_RE.match(line)
         if m:
             out.add(m.group(1))
+    try:
+        dyn = json.loads(dpath.read_text(encoding="utf-8"))
+        rows = dyn.get("rooms") if isinstance(dyn, dict) else None
+        if isinstance(rows, list):
+            for r in rows:
+                rid = r.get("id") if isinstance(r, dict) else None
+                if isinstance(rid, str) and ROOM_RE.fullmatch(rid):
+                    out.add(rid)
+    except (OSError, ValueError):
+        pass
     return frozenset(out)
 
 POLL_FAST_S = 2.0
@@ -89,10 +105,18 @@ SEND_REFUSED_MSG = "Mac ไม่รับข้อความนี้ เช�
 HISTORY_FAIL_MSG = "อ่านประวัติจากห้องบน Mac ไม่ได้ตอนนี้"
 
 
-def _short_error(err: str, fallback: str) -> str:
+def _host_label(host: str) -> str:
+    return "Winbox" if host == "winbox" else "Mac"
+
+
+def _for_host(msg: str, host: str) -> str:
+    return msg.replace("Mac", _host_label(host)) if host == "winbox" else msg
+
+
+def _short_error(err: str, fallback: str, host: str = "mac") -> str:
     """One short line for the tab; the raw error goes to stderr only."""
     print(f"shadow-acp: {err}", file=sys.stderr, flush=True)
-    return MAC_OLD_MSG if "unknown verb" in err else fallback
+    return _for_host(MAC_OLD_MSG if "unknown verb" in err else fallback, host)
 
 
 def encode_payload(text: str, nonce: str) -> str:
@@ -353,20 +377,23 @@ class ShadowACP:
             return cancel.is_set()
         return cancel.wait(timeout=seconds)
 
-    def _fetch_catalog(self, sess: dict[str, Any], room_id: str) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
-        """Read live model catalog for self.family without modifying the Mac room.
+    def _msg(self, text: str) -> str:
+        return _for_host(text, self.host)
 
-        Returns (config_options, jsonrpc_error). On Mac offline/failure, returns
+    def _fetch_catalog(self, sess: dict[str, Any], room_id: str) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+        """Read live model catalog for self.family without modifying the remote room.
+
+        Returns (config_options, jsonrpc_error). On remote offline/failure, returns
         (None, {"code": -32001, "message": ...}) instead of an empty list.
         """
         assert self.family is not None
         try:
             res = self.transport("shadow_read", room_id, MODELS_AFTER, timeout=READ_TIMEOUT_S)
         except mesh.MeshUnreachable:
-            return None, {"code": -32001, "message": OFFLINE_CATALOG_MSG}
+            return None, {"code": -32001, "message": self._msg(OFFLINE_CATALOG_MSG)}
         if not res.get("ok"):
             err = str(res.get("error") or "unknown error")
-            return None, {"code": -32001, "message": _short_error(err, OFFLINE_CATALOG_MSG)}
+            return None, {"code": -32001, "message": _short_error(err, OFFLINE_CATALOG_MSG, self.host)}
         data = res.get("result") or {}
         all_models = data.get("models") if isinstance(data.get("models"), dict) else {}
         family_models = all_models.get(self.family)
@@ -392,12 +419,12 @@ class ShadowACP:
             res = self.transport("shadow_read", room_id, "0", timeout=READ_TIMEOUT_S)
         except mesh.MeshUnreachable:
             if emit_messages:
-                self._emit_text(session_id, OFFLINE_SEND_MSG)
+                self._emit_text(session_id, self._msg(OFFLINE_SEND_MSG))
             return
         if not res.get("ok"):
             if emit_messages:
                 err = str(res.get("error") or "unknown error")
-                self._emit_text(session_id, _short_error(err, HISTORY_FAIL_MSG))
+                self._emit_text(session_id, _short_error(err, HISTORY_FAIL_MSG, self.host))
             return
         data = res.get("result") or {}
         if emit_messages:
@@ -428,7 +455,7 @@ class ShadowACP:
         sess = self._get_session(session_id)
         room_id = sess.get("room_id") or self._bind_room(sess, params)
         if not room_id:
-            return None, {"code": -32602, "message": UNBOUND_TAB_MSG}
+            return None, {"code": -32602, "message": self._msg(UNBOUND_TAB_MSG)}
 
         config_id = params.get("configId")
         value = params.get("value")
@@ -461,10 +488,10 @@ class ShadowACP:
                 timeout=SET_MODEL_TIMEOUT_S,
             )
         except mesh.MeshUnreachable:
-            return None, {"code": -32001, "message": OFFLINE_SEND_MSG}
+            return None, {"code": -32001, "message": self._msg(OFFLINE_SEND_MSG)}
         if not res.get("ok"):
             err = str(res.get("error") or "refused")
-            return None, {"code": -32602, "message": _short_error(err, SEND_REFUSED_MSG)}
+            return None, {"code": -32602, "message": _short_error(err, SEND_REFUSED_MSG, self.host)}
 
         sess["current_model"] = target_model
         sess["current_effort"] = target_effort
@@ -477,7 +504,7 @@ class ShadowACP:
 
         room_id = sess.get("room_id") or self._bind_room(sess, params)
         if not room_id:
-            self._emit_text(session_id, UNBOUND_TAB_MSG)
+            self._emit_text(session_id, self._msg(UNBOUND_TAB_MSG))
             return {"stopReason": "end_turn"}
 
         text, has_media = _extract_prompt_text(params.get("prompt"))
@@ -502,16 +529,16 @@ class ShadowACP:
             send_res = self.transport("shadow_send", room_id, payload_hex, timeout=SEND_TIMEOUT_S)
         except mesh.MeshConnectFailed:
             # Never connected: definitely not delivered.
-            self._emit_text(session_id, OFFLINE_SEND_MSG)
+            self._emit_text(session_id, self._msg(OFFLINE_SEND_MSG))
             return {"stopReason": "end_turn"}
         except mesh.MeshUnreachable:
             # Timed out or garbled reply after connecting: may have arrived.
             # Warn the user, NEVER resend, and keep polling for the nonce.
-            self._emit_text(session_id, AMBIGUOUS_SEND_MSG)
+            self._emit_text(session_id, self._msg(AMBIGUOUS_SEND_MSG))
         else:
             if not send_res.get("ok"):
                 err = str(send_res.get("error") or "refused")
-                self._emit_text(session_id, _short_error(err, SEND_REFUSED_MSG))
+                self._emit_text(session_id, _short_error(err, SEND_REFUSED_MSG, self.host))
                 return {"stopReason": "end_turn"}
 
         start = self.clock()
@@ -523,31 +550,31 @@ class ShadowACP:
 
         while True:
             if cancel.is_set():
-                self._emit_text(session_id, CANCEL_MSG)
+                self._emit_text(session_id, self._msg(CANCEL_MSG))
                 return {"stopReason": "cancelled"}
 
             elapsed = self.clock() - start
             if elapsed >= self.max_wait_s:
-                self._emit_text(session_id, STILL_WORKING_MSG)
+                self._emit_text(session_id, self._msg(STILL_WORKING_MSG))
                 return {"stopReason": "end_turn"}
 
             try:
                 res = self.transport("shadow_read", room_id, cursor, timeout=READ_TIMEOUT_S)
             except mesh.MeshUnreachable:
                 if not read_drop_notified:
-                    self._emit_text(session_id, READ_RETRY_MSG)
+                    self._emit_text(session_id, self._msg(READ_RETRY_MSG))
                     read_drop_notified = True
                 if self._wait(cancel, self._poll_interval(elapsed)):
-                    self._emit_text(session_id, CANCEL_MSG)
+                    self._emit_text(session_id, self._msg(CANCEL_MSG))
                     return {"stopReason": "cancelled"}
                 continue
 
             if not res.get("ok"):
                 if not read_drop_notified:
-                    self._emit_text(session_id, READ_RETRY_MSG)
+                    self._emit_text(session_id, self._msg(READ_RETRY_MSG))
                     read_drop_notified = True
                 if self._wait(cancel, self._poll_interval(elapsed)):
-                    self._emit_text(session_id, CANCEL_MSG)
+                    self._emit_text(session_id, self._msg(CANCEL_MSG))
                     return {"stopReason": "cancelled"}
                 continue
 
@@ -575,7 +602,7 @@ class ShadowACP:
 
             waiting_perm = bool(data.get("waiting_permission"))
             if waiting_perm and not perm_notified:
-                self._emit_text(session_id, PERMISSION_WAIT_MSG)
+                self._emit_text(session_id, self._msg(PERMISSION_WAIT_MSG))
                 perm_notified = True
             elif not waiting_perm:
                 perm_notified = False
@@ -590,7 +617,7 @@ class ShadowACP:
                 return {"stopReason": "end_turn"}
 
             if self._wait(cancel, self._poll_interval(self.clock() - start)):
-                self._emit_text(session_id, CANCEL_MSG)
+                self._emit_text(session_id, self._msg(CANCEL_MSG))
                 return {"stopReason": "cancelled"}
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
@@ -628,7 +655,7 @@ class ShadowACP:
             result: dict[str, Any] = {"sessionId": sid}
             if self.family is not None:
                 if not room_id:
-                    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": UNBOUND_TAB_MSG}}
+                    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": self._msg(UNBOUND_TAB_MSG)}}
                 options, err = self._fetch_catalog(sess, room_id)
                 if err is not None:
                     return {"jsonrpc": "2.0", "id": mid, "error": err}
@@ -645,7 +672,7 @@ class ShadowACP:
             result = {"sessionId": sid}
             if self.family is not None:
                 if not room_id:
-                    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": UNBOUND_TAB_MSG}}
+                    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": self._msg(UNBOUND_TAB_MSG)}}
                 options, err = self._fetch_catalog(sess, room_id)
                 if err is not None:
                     return {"jsonrpc": "2.0", "id": mid, "error": err}

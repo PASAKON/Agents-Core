@@ -688,7 +688,7 @@ def _spawn_paseo(project: str, brief: str, tier: str | None, schedule: dict) -> 
     return {**plan, "runner": "paseo", "paseo_agent": agent}
 
 
-def _launch_paseo(plan: dict) -> str:
+def _launch_paseo(plan: dict, *, default_model: str | None = None) -> str:
     """`paseo run` for a claimed plan; returns the agent id. Call it under
     _claim_lock. A start Paseo cannot confirm keeps the claim; any other failure
     takes it back. Removes the tmux fields from the plan."""
@@ -702,7 +702,7 @@ def _launch_paseo(plan: dict) -> str:
            "ORG_PH_OWNER": owner}
     try:
         (ROOT / "state" / "handoff").mkdir(parents=True, exist_ok=True)
-        agy = paseo_ph.agy_engine(plan["project"])
+        agy = paseo_ph.agy_engine(plan["project"], default_model=default_model)
         if agy:
             (model, effort), on = agy, {"provider": "antigravity", "mode": "default"}
         else:
@@ -858,15 +858,14 @@ def spawn_from_mesh(project: str, lane: str, owner_sid: str, *, launch=None, win
     if runner not in ("tmux", "paseo"):
         raise Refused(f"unknown runner {runner!r}")
     paseo = runner == "paseo"
-    if paseo and windows:
-        raise Refused("runner paseo is not available on winbox")
+    default_agy = "gemini-helium-high" if (paseo and windows) else None
     why = _flag_refusal() or roles.ph_lane_refusal(lane)
     if not why and not _SID_RE.fullmatch(owner_sid or ""):
         why = f"owner session id must be 8 lowercase hex characters (got {owner_sid!r})"
     why = why or (ceo_hold_refusal() if windows else None)
     if paseo and not why:
         from tools import paseo_ph
-        why = paseo_ph.preflight()
+        why = paseo_ph.preflight(agy=True) if paseo_ph.agy_engine(project, default_model=default_agy) else paseo_ph.preflight()
     if why:
         raise Refused(why)
     # Before any claim: a refusal leaves nothing behind. Only a Paseo chat takes letters as orders.
@@ -883,9 +882,9 @@ def spawn_from_mesh(project: str, lane: str, owner_sid: str, *, launch=None, win
         if paseo:
             _write_claim(plan, brief + note.format(owner=plan["owner"])
                          + paseo_ph.brief_note(plan["session_id"]))
-            agent = _launch_paseo(plan)
+            agent = _launch_paseo(plan, default_model=default_agy)
             return {"session_id": plan["session_id"], "project": project, "owner": plan["owner"],
-                    "runner": "paseo", "paseo_agent": agent}
+                    "runner": "paseo", "paseo_agent": agent, "room_id": agent[:8]}
         _write_claim(plan, brief)
     try:
         launch(plan["session_id"],
@@ -901,7 +900,7 @@ PASEO_MESH_TIMEOUT_S = 180
 
 
 def _paseo_host_refusal(host: str) -> str | None:
-    return None if host == "mac" else f"--runner paseo over the mesh runs on the Mac only, not {host}"
+    return None if host in ("mac", "winbox") else f"--runner paseo over the mesh runs on mac or winbox only, not {host}"
 
 
 def _dispatch_ph(host: str, lane: str, sid: str, project: str, runner: str) -> dict:
@@ -921,7 +920,26 @@ def _dispatch_ph(host: str, lane: str, sid: str, project: str, runner: str) -> d
                     "this host has no record of it and cannot send it a brief")
         raise Refused(why) from e
     if reply.get("ok"):
-        _record_remote_ph(host, lane, sid, str(reply["result"]["session_id"]))
+        res = reply["result"]
+        ph_sid = str(res["session_id"])
+        _record_remote_ph(host, lane, sid, ph_sid)
+        if runner == "paseo":
+            from tools import paseo_ph
+            room_id = str(res.get("room_id") or str(res.get("paseo_agent") or "")[:8])
+            if paseo_ph.enabled() and len(room_id) == 8:
+                try:
+                    res["shadow_tab"] = paseo_ph.open_shadow_tab(
+                        ph_sid=ph_sid,
+                        room_id=room_id,
+                        host=host,
+                        lane=lane,
+                        owner_sid=sid,
+                        project=project,
+                        family="agy",
+                    )
+                except Exception as exc:
+                    print(f"[spawn_ph] shadow tab open warning for {ph_sid}: {exc}", file=sys.stderr)
+                    res["shadow_tab_error"] = str(exc)
     elif "takes 3 argument(s), got 4" in str(reply.get("error")):
         raise Refused(f"{host} does not know --runner paseo (its Agents-Core checkout is older); "
                       "nothing was started")
