@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -193,10 +194,40 @@ def answered_by_rule(line: bytes, *, force_on: bool = False) -> tuple[bytes | No
     return None, {"jsonrpc": "2.0", "id": mid, "result": {"decision": decision}}
 
 
+def _resolve_child_cmd(cmd: list[str]) -> list[str]:
+    if not cmd:
+        return cmd
+    exe = cmd[0]
+    found = shutil.which(exe)
+    if not found and os.name == "nt":
+        app_data = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+        for cand in (
+            os.path.join(app_data, "npm", f"{exe}.cmd"),
+            os.path.join(app_data, "npm", f"{exe}.exe"),
+        ):
+            if os.path.isfile(cand):
+                found = cand
+                break
+    exe = found or exe
+    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+        return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/s", "/c", exe, *cmd[1:]]
+    return [exe, *cmd[1:]]
+
+
 def run(cmd: list[str]) -> int:
-    child = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, lambda n, _f: child.send_signal(n))
+    resolved = _resolve_child_cmd(list(cmd))
+    child = subprocess.Popen(resolved, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def _forward_sig(n, _f):
+        if os.name == "nt":
+            child.terminate()
+        else:
+            child.send_signal(n)
+
+    for sig_name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, _forward_sig)
     lock = threading.Lock()
 
     def write(out, data) -> None:
