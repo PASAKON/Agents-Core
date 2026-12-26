@@ -63,7 +63,7 @@ def _active_session_id(role: str, locks_dir: Path | None = None) -> str | None:
         if sid:
             return sid
     candidates = sorted(
-        base.glob(f"{role}-*.winid"),
+        [*base.glob(f"{role}-*.winid"), *base.glob(f"{role}-*.paseo")],
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )

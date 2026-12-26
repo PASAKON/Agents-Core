@@ -76,7 +76,7 @@ def test_unknown_tool_and_unreadable_args_denied():
 
 def test_apply_patch_checks_every_file_and_move_target(monkeypatch):
     def fake(script, event, env):
-        if script == "hook-self-repo-guard.py" and event["tool_input"]["file_path"] == "tools/secret.py":
+        if script == "hook-self-repo-guard.py" and event["tool_input"]["file_path"].endswith("tools/secret.py"):
             return ("deny", "blocked by self-repo", "")
         return ("allow", "", "")
 
