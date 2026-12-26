@@ -96,8 +96,10 @@ def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
         cmd_prefix = [cli]
     try:
         n = 1 if args[0] == "run" else 2  # --home goes right after the subcommand
+        # The CLI writes UTF-8. Windows would decode it as cp1252, and one Thai byte leaves stdout None.
         return subprocess.run([*cmd_prefix, *args[:n], "--home", str(home()), *args[n:]],
-                              capture_output=True, text=True, timeout=timeout, env=env)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
 
