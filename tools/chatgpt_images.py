@@ -1008,7 +1008,46 @@ def lease_resource(args):
     return f"chatgpt:{host}:{port}"
 
 
+def check_codex_5h_allowance(
+    usage_path: Path = Path("/opt/usage/codex-usage.json"),
+    max_pct: float = 50.0,
+) -> tuple[bool, str]:
+    """Return (allowed, message). Protects Codex coding quota when shared usage >= max_pct."""
+    try:
+        data = json.loads(usage_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True, "codex usage feed unavailable (allowance check skipped)"
+    pct = None
+    if isinstance(data, dict):
+        for key in ("five_hour_pct", "window_5h_pct", "5h_pct", "used_pct_5h"):
+            val = data.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                pct = float(val)
+                break
+        if pct is None and isinstance(data.get("windows"), dict):
+            w5 = data["windows"].get("5h") or data["windows"].get("five_hour")
+            if isinstance(w5, dict) and isinstance(w5.get("used_pct"), (int, float)):
+                pct = float(w5["used_pct"])
+        if pct is None and isinstance(data.get("five_hour"), dict):
+            val = data["five_hour"].get("utilization") or data["five_hour"].get("used_pct")
+            if isinstance(val, (int, float)):
+                pct = float(val)
+    if pct is None:
+        return True, "codex 5h utilization field not found (allowance check skipped)"
+    if pct >= max_pct:
+        return False, f"codex 5h shared usage is {pct:.1f}% >= {max_pct:.1f}% cap; stopping ChatGPT image run"
+    return True, f"codex 5h shared usage is {pct:.1f}% < {max_pct:.1f}% cap"
+
+
 def cmd_run(args) -> int:
+    max_codex_5h = getattr(args, "max_codex_5h_pct", None)
+    if max_codex_5h is None and os.environ.get("ORG_CHATGPT_IMAGE_50PCT_CAP") == "1":
+        max_codex_5h = 50.0
+    if max_codex_5h is not None and not getattr(args, "dry_run", False):
+        allowed, note = check_codex_5h_allowance(max_pct=float(max_codex_5h))
+        if not allowed:
+            print(note, file=sys.stderr)
+            return 5
     if not os.environ.get("LEASE_DB_URL"):
         print("lease: off (LEASE_DB_URL unset)")
         return _cmd_run(args)
@@ -1136,6 +1175,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="per-image generation timeout in seconds (default 360)")
     ap.add_argument("--parallel", type=int, choices=range(1, 5), default=1,
                     help="number of in-flight chats in the same browser context (1..4)")
+    ap.add_argument("--max-codex-5h-pct", type=float, default=None,
+                    help="refuse run when /opt/usage/codex-usage.json 5h window >= this %% (off by default)")
     return ap
 
 
