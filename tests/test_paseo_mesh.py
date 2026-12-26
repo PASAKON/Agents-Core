@@ -112,7 +112,7 @@ def test_a_paseo_start_writes_the_same_claim_and_owner_record(paseo):
     result = started("paseo")
     sid = result["session_id"]
     assert result == {"session_id": sid, "project": "LuminaSkies", "owner": f"cto-{OWNER}",
-                      "runner": "paseo", "paseo_agent": AID, "via": "paseo"}
+                      "runner": "paseo", "paseo_agent": AID, "room_id": AID[:8], "via": "paseo"}
     assert (paseo.locks / f"{PH}-{sid}.spawned_by").read_text() == f"cxo:cto:{OWNER}"
     assert (paseo.locks / f"{PH}-{sid}.project").read_text() == "LuminaSkies"
     assert (paseo.locks / f"{PH}-{sid}.paseo").read_text() == AID
@@ -171,14 +171,22 @@ def test_a_failed_start_takes_the_claim_back(paseo):
 
 # --- 5: winbox ---
 
-def test_winbox_refuses_the_paseo_runner_on_both_sides(box, clevel, capsys):
-    assert spawn_ph.main(["mesh", "--host", "winbox", "--project", "LuminaSkies", "--runner", "paseo"]) == 1
-    assert "Mac only" in capsys.readouterr().err
-    clevel.assert_not_called()
+def test_winbox_supports_the_paseo_runner_on_both_sides(box, clevel, monkeypatch, tmp_path):
+    assert spawn_ph.main(["mesh", "--host", "winbox", "--project", "LuminaSkies", "--runner", "paseo"]) == 0
+    clevel.assert_called_once_with("winbox", "spawn_ph", "cto", OWNER, "LuminaSkies", "paseo",
+                                   timeout=spawn_ph.PASEO_MESH_TIMEOUT_S)
+    fake = Fake()
+    fake.answers.update(run=STARTED, inspect=(0, "{}", ""))
+    monkeypatch.setattr(paseo_ph, "_run", fake)
+    monkeypatch.setattr(paseo_ph, "LOCKS_DIR", box.locks)
+    monkeypatch.setattr(paseo_ph, "preflight", lambda **kw: None)
+    monkeypatch.setattr(spawn_ph, "ROOT", tmp_path)
     out, code = start("paseo")                           # the node itself, a winbox
-    assert code == 2 and "Mac only" in out["error"]
+    assert code == 0, out
+    res = out["result"]
+    assert res["via"] == "paseo" and res["paseo_agent"] == AID and res["room_id"] == AID[:8]
     box.powershell.assert_not_called()
-    assert box.claim_files() == []
+    assert (box.locks / f"{PH}-{res['session_id']}.paseo").read_text() == AID
 
 
 # --- 6: nothing secret travels ---
