@@ -125,6 +125,57 @@ def test_launch_that_timed_out_but_started_is_kept(fake, locks):
     assert launch(locks) == AID
 
 
+def test_launch_timeout_retries_label_lookup_and_writes_claim(monkeypatch, locks):
+    calls = []
+    ls_answers = [(0, "[]", ""), (0, json.dumps([{"id": AID, "archivedAt": None}]), "")]
+
+    def fake_run(*args, timeout=20):
+        calls.append(args)
+        if args[0] == "run":
+            return None
+        rc, out, err_s = ls_answers.pop(0)
+        return subprocess.CompletedProcess(args, rc, out, err_s)
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    monkeypatch.setattr(paseo_ph, "LABEL_RETRY_DELAY_S", 0.0)
+    assert launch(locks) == AID
+    assert (locks / f"{PH}-{SID}.paseo").read_text(encoding="utf-8") == AID
+    assert sum(1 for c in calls if c[0] == "run") == 1
+    assert sum(1 for c in calls if c[:2] == ("agent", "ls")) == 2
+
+
+def test_spawn_from_mesh_retry_recovers_pending_claim_without_second_launch(monkeypatch, locks, tmp_path):
+    monkeypatch.setattr(paseo_ph, "LABEL_RETRY_DELAY_S", 0.0)
+    monkeypatch.setattr(spawn_ph, "_flag_refusal", lambda: None)
+    monkeypatch.setattr(paseo_ph, "preflight", lambda agy=False: None)
+    monkeypatch.setattr(paseo_ph, "agy_engine", lambda project, default_model=None: ("gemini-helium", "high"))
+    monkeypatch.setattr(spawn_ph, "ceo_hold_refusal", lambda: None)
+    monkeypatch.setattr(spawn_ph, "ROLE_DOC", tmp_path / "ph.md")
+    (tmp_path / "ph.md").write_text("role", encoding="utf-8")
+
+    # Simulate a prior timed-out spawn on winbox: claim stuck at label:<SID>, agent actually exists
+    (locks / f"{PH}-{SID}.project").write_text("CtoWin1", encoding="utf-8")
+    (locks / f"{PH}-{SID}.paseo").write_text(f"label:{SID}", encoding="utf-8")
+    (locks / f"{PH}-{SID}.spawned_by").write_text("cxo:cto:c93d9ff5", encoding="utf-8")
+
+    calls = []
+
+    def fake_run(*args, timeout=20):
+        calls.append(args)
+        if args[:2] == ("agent", "ls"):
+            return subprocess.CompletedProcess(args, 0, json.dumps([{"id": AID, "archivedAt": None}]), "")
+        raise AssertionError(f"must not call paseo run on retry recovery: {args}")
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    res = spawn_ph.spawn_from_mesh("CtoWin1", "cto", "c93d9ff5", windows=True, runner="paseo")
+    assert res["recovered"] is True
+    assert res["session_id"] == SID
+    assert res["paseo_agent"] == AID
+    assert res["room_id"] == AID[:8]
+    assert (locks / f"{PH}-{SID}.paseo").read_text(encoding="utf-8") == AID
+    assert not any(c[0] == "run" for c in calls)
+
+
 @pytest.fixture
 def gates(monkeypatch, fake, locks, tmp_path):
     monkeypatch.setattr(paseo_ph, "preflight", lambda: None)

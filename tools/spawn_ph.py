@@ -876,6 +876,27 @@ def spawn_from_mesh(project: str, lane: str, owner_sid: str, *, launch=None, win
         brief = mesh_brief(f"{lane}-{owner_sid}", owner_uuid(lane, owner_sid), lane, windows=windows)
         note = MESH_PASEO_NOTE
     with _claim_lock(LOCKS_DIR):
+        if paseo:
+            from tools import paseo_ph
+            for pfile in sorted(Path(LOCKS_DIR).glob(f"{roles.PH_ROLE}-*.project")):
+                try:
+                    rec_proj = pfile.read_text(encoding="utf-8").strip()
+                except OSError:
+                    continue
+                if rec_proj.casefold() != project.casefold():
+                    continue
+                old_sid = pfile.stem.removeprefix(f"{roles.PH_ROLE}-")
+                recovered = paseo_ph.recover_pending_claim(old_sid, locks_dir=LOCKS_DIR)
+                if recovered:
+                    owner_file = Path(LOCKS_DIR) / f"{roles.PH_ROLE}-{old_sid}.spawned_by"
+                    try:
+                        owner_raw = owner_file.read_text(encoding="utf-8").strip()
+                    except OSError:
+                        owner_raw = f"cxo:{lane}:{owner_sid}"
+                    owner_lbl = owner_raw.removeprefix("cxo:").replace(":", "-")
+                    return {"session_id": old_sid, "project": rec_proj, "owner": owner_lbl,
+                            "runner": "paseo", "paseo_agent": recovered, "room_id": recovered[:8],
+                            "recovered": True}
         why = _project_refusal(project)
         if why:
             raise Refused(why)

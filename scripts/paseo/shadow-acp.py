@@ -654,12 +654,16 @@ class ShadowACP:
             room_id = self._bind_room(sess, params)
             result: dict[str, Any] = {"sessionId": sid}
             if self.family is not None:
-                if not room_id:
-                    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": self._msg(UNBOUND_TAB_MSG)}}
-                options, err = self._fetch_catalog(sess, room_id)
-                if err is not None:
-                    return {"jsonrpc": "2.0", "id": mid, "error": err}
-                result["configOptions"] = options
+                if room_id:
+                    options, err = self._fetch_catalog(sess, room_id)
+                    if err is not None:
+                        return {"jsonrpc": "2.0", "id": mid, "error": err}
+                    result["configOptions"] = options
+                else:
+                    # Unbound session/new (e.g. Paseo fetchCatalog with a non-room cwd):
+                    # succeed for catalog discovery only without contacting the remote host.
+                    # session/prompt, session/set_config_option, and session/load still refuse unbound tabs.
+                    result["configOptions"] = []
             # Reply with sessionId FIRST so the client can match the history updates that follow.
             self._emit({"jsonrpc": "2.0", "id": mid, "result": result})
             if room_id:
