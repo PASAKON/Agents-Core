@@ -75,16 +75,62 @@ def _shorten_title(words: str) -> str:
     return clean if len(clean) <= MAX_TITLE_CHARS else clean[: MAX_TITLE_CHARS - 3].rstrip() + "..."
 
 
+def _is_pm_actor(actor: str | None) -> bool:
+    """True when an event or update was written by PM itself (`project_manager` or `pm_watch`)."""
+    clean = str(actor or "").strip().lower()
+    return (
+        clean == PM_ROLE
+        or clean.startswith(f"{PM_ROLE}-")
+        or clean.startswith(f"{PM_ROLE}/")
+        or clean == "pm_watch"
+        or clean.startswith("pm_watch-")
+    )
+
+
+def _non_pm_changed_task_ids(
+    reg: PMRegistry | PostgresPMRegistry,
+    last_wake_at: datetime | str | None,
+) -> set[str]:
+    """Return `pm_id`s with any `pm_events` row after `last_wake_at` not authored by PM/pm_watch."""
+    wake_dt = _to_utc(last_wake_at)
+    if wake_dt is None:
+        return set()
+    changed: set[str] = set()
+    if isinstance(reg, PMRegistry):
+        wake_iso = _iso(wake_dt)
+        rows = reg._conn.execute(
+            "SELECT pm_id, actor, created_at FROM pm_events WHERE created_at > ?",
+            (wake_iso,),
+        ).fetchall()
+        for r in rows:
+            ev_dt = _to_utc(r["created_at"])
+            if ev_dt is not None and ev_dt > wake_dt and not _is_pm_actor(r["actor"]):
+                changed.add(str(r["pm_id"]))
+        return changed
+    with reg._conn_factory() as conn:
+        cur = conn.execute(
+            "SELECT pm_id, actor, created_at FROM pm_events WHERE created_at > %s",
+            (wake_dt,),
+        )
+        for r in cur.fetchall():
+            d = _row_dict(r, getattr(cur, "description", None))
+            ev_dt = _to_utc(d.get("created_at"))
+            if ev_dt is not None and ev_dt > wake_dt and not _is_pm_actor(d.get("actor")):
+                changed.add(str(d["pm_id"]))
+    return changed
+
+
 def compute_cadence_min(
     tasks: Sequence[Mapping[str, Any]],
     *,
     last_wake_at: datetime | str | None = None,
     has_new_event: bool = False,
+    changed_task_ids: set[str] | frozenset[str] | None = None,
     now: datetime | str | None = None,
 ) -> tuple[int, str]:
     """Compute (cadence_min, reason) per §5 of the PM design spec.
 
-    - 30 min (urgent): new event, open P0, due <= 6h/overdue, or state changed since last_wake_at.
+    - 30 min (urgent): new event, open P0, due <= 6h/overdue, or non-PM state change since last_wake_at.
     - 90 min (steady): active in_progress / not_started / blocked / stale_escalated tasks.
     - 240 min (waiting): only waiting_ceo open tasks.
     - 480 min (idle_heartbeat): zero open tasks.
@@ -103,8 +149,14 @@ def compute_cadence_min(
         if due_dt is not None and (due_dt - ref_now).total_seconds() <= 6 * 3600:
             return (CADENCE_URGENT_MIN, "due_within_6h")
 
-    if last_wake_dt is not None:
+    if changed_task_ids is not None:
+        if any(str(t.get("pm_id") or "") in changed_task_ids for t in open_tasks):
+            return (CADENCE_URGENT_MIN, "state_changed")
+    elif last_wake_dt is not None:
         for t in open_tasks:
+            actor = str(t.get("last_actor") or t.get("updated_by") or "")
+            if actor and _is_pm_actor(actor):
+                continue
             upd_dt = _to_utc(t.get("updated_at")) or _to_utc(t.get("created_at"))
             if upd_dt is not None and upd_dt > last_wake_dt:
                 return (CADENCE_URGENT_MIN, "state_changed")
@@ -525,10 +577,12 @@ def run_tick(
     watch = read_watch_state(reg)
     has_new_event = bool(has_mailbox_letter) or int(sync_res.get("imported") or 0) > 0
 
+    changed_ids = _non_pm_changed_task_ids(reg, watch.get("last_wake_at"))
     cadence_min, reason = compute_cadence_min(
         tasks,
         last_wake_at=watch.get("last_wake_at"),
         has_new_event=has_new_event,
+        changed_task_ids=changed_ids,
         now=now_dt,
     )
     next_wake_dt = _to_utc(watch.get("next_wake_at"))
@@ -584,6 +638,18 @@ def run_tick(
             locks_dir=locks_dir,
             dry_run=dry_run,
         )
+        if not dry_run and (tab_res.get("action") == "error" or not tab_res.get("agent_id")):
+            return {
+                "action": "wake_failed",
+                "cadence_min": cadence_min,
+                "reason": f"ensure_tab_failed:{tab_res.get('error') or 'missing_agent_id'}",
+                "next_wake_at": watch.get("next_wake_at"),
+                "imported": int(sync_res.get("imported") or 0),
+                "tab": tab_res,
+                "wake": None,
+                "nudges_sent": 0,
+                "llm_woken": False,
+            }
 
     new_next = now_dt + timedelta(minutes=cadence_min)
     wake_msg = (
@@ -595,7 +661,23 @@ def run_tick(
     wake_res = None
     if not dry_run:
         eff_waker = waker or _default_waker
-        wake_res = eff_waker(tab_res, wake_msg)
+        try:
+            wake_res = eff_waker(tab_res, wake_msg)
+        except Exception as exc:
+            wake_res = {"woke": False, "error": f"{type(exc).__name__}: {exc}"}
+        woke_ok = bool(wake_res.get("woke")) if isinstance(wake_res, Mapping) else bool(wake_res)
+        if not woke_ok:
+            return {
+                "action": "wake_failed",
+                "cadence_min": cadence_min,
+                "reason": f"waker_failed:{wake_res.get('error') if isinstance(wake_res, Mapping) else 'false'}",
+                "next_wake_at": watch.get("next_wake_at"),
+                "imported": int(sync_res.get("imported") or 0),
+                "tab": tab_res,
+                "wake": wake_res,
+                "nudges_sent": 0,
+                "llm_woken": False,
+            }
         write_watch_state(
             reg,
             cadence_min=cadence_min,

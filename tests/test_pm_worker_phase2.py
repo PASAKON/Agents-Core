@@ -307,3 +307,80 @@ def test_monitor_payload_pm_block_present_and_absent(monkeypatch) -> None:
     assert len(res_present["pm"]["tasks"]) == 3
     assert res_present["pm"]["tasks"][0]["pm_id"] == "PM-20261226-001"
     with_pm.close()
+
+
+def test_pm_own_updates_do_not_trigger_30m_loop_and_failed_wake_keeps_last_wake_at(tmp_path: Path) -> None:
+    db = tmp_path / "pm.sqlite3"
+    t0 = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+
+    with PMRegistry(db) as reg:
+        task = reg.add_task(
+            lane="cto",
+            owner_session="cto-c93d9ff5",
+            title="Steady task",
+            order_example="CEO order",
+            actor="cto-c93d9ff5",
+            now=t0,
+        )
+        pm_watch.write_watch_state(
+            reg,
+            cadence_min=90,
+            last_wake_at=t0 + timedelta(minutes=5),
+            next_wake_at=t0 + timedelta(minutes=95),
+            now=t0 + timedelta(minutes=5),
+        )
+        # PM's own update & nudge must NOT pull cadence down to 30m (no self-wake loop)
+        reg.update_task(task["pm_id"], tags=["infra"], actor="project_manager-abcd1234", now=t0 + timedelta(minutes=10))
+        reg.record_nudge(task["pm_id"], message="check", actor="project_manager", now=t0 + timedelta(minutes=11))
+        res_self = pm_watch.run_tick(
+            reg,
+            ensure_tab=False,
+            waker=lambda *_: {"woke": True},
+            now=t0 + timedelta(minutes=15),
+        )
+        assert res_self["action"] == "skip_not_due"
+        assert res_self["cadence_min"] == 90
+        assert res_self["reason"] == "steady_active"
+
+        # A non-PM owner update DOES count as state_changed -> 30m cadence
+        reg.update_task(task["pm_id"], state="in_progress", pct=50, actor="cto-c93d9ff5", now=t0 + timedelta(minutes=20))
+        cad, rsn = pm_watch.compute_cadence_min(
+            reg.list_tasks(),
+            last_wake_at=t0 + timedelta(minutes=5),
+            changed_task_ids=pm_watch._non_pm_changed_task_ids(reg, t0 + timedelta(minutes=5)),
+            now=t0 + timedelta(minutes=25),
+        )
+        assert (cad, rsn) == (30, "state_changed")
+
+        # Direct compute_cadence_min skips PM-authored last_actor
+        assert pm_watch.compute_cadence_min(
+            [{"pm_id": "PM-1", "state": "in_progress", "priority_rank": "P2", "updated_at": (t0 + timedelta(minutes=10)).isoformat(), "last_actor": "project_manager"}],
+            last_wake_at=t0 + timedelta(minutes=5),
+            now=t0 + timedelta(minutes=25),
+        ) == (90, "steady_active")
+
+        # When ensure_tab fails, last_wake_at MUST NOT advance and action MUST NOT be woke_pm
+        prev_wake = pm_watch.read_watch_state(reg)["last_wake_at"]
+        res_tab_fail = pm_watch.run_tick(
+            reg,
+            ensure_tab=True,
+            paseo_run=lambda *a, timeout=30: SimpleNamespace(returncode=1, stdout="", stderr="down"),
+            coo_state_loader=lambda: {},
+            locks_dir=tmp_path / "locks",
+            waker=lambda *_: (_ for _ in ()).throw(AssertionError("waker must not run when ensure_tab fails")),
+            now=t0 + timedelta(minutes=100),
+        )
+        assert res_tab_fail["action"] == "wake_failed"
+        assert res_tab_fail["llm_woken"] is False
+        assert pm_watch.read_watch_state(reg)["last_wake_at"] == prev_wake
+
+        # When waker fails, last_wake_at MUST NOT advance and action MUST NOT be woke_pm
+        res_wake_fail = pm_watch.run_tick(
+            reg,
+            ensure_tab=False,
+            waker=lambda *_: {"woke": False, "error": "send_failed"},
+            now=t0 + timedelta(minutes=105),
+        )
+        assert res_wake_fail["action"] == "wake_failed"
+        assert res_wake_fail["llm_woken"] is False
+        assert pm_watch.read_watch_state(reg)["last_wake_at"] == prev_wake
