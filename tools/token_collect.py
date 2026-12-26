@@ -213,9 +213,21 @@ class TokenStore:
         if not rows:
             return 0
         placeholders = ", ".join("?" for _ in _ROW_COLS)
-        sql = f"INSERT OR IGNORE INTO token_usage ({', '.join(_ROW_COLS)}) VALUES ({placeholders})"
+        sql = (
+            f"INSERT INTO token_usage ({', '.join(_ROW_COLS)}) VALUES ({placeholders}) "
+            "ON CONFLICT (app, call_id) DO NOTHING"
+        )
         before = self.conn.total_changes
-        self.conn.executemany(sql, [tuple(r.get(c, "") if c in _ROW_COLS[:14] or c == "source_version" else int(r.get(c) or 0) for c in _ROW_COLS) for r in rows])
+        self.conn.executemany(
+            sql,
+            [
+                tuple(
+                    r.get(c, "") if c in _ROW_COLS[:14] or c == "source_version" else int(r.get(c) or 0)
+                    for c in _ROW_COLS
+                )
+                for r in rows
+            ],
+        )
         self.conn.commit()
         return self.conn.total_changes - before
 
@@ -304,6 +316,246 @@ class TokenStore:
         ).fetchone()
         return tuple(int(x) for x in row)
 
+    def list_old_raw_days(self, cutoff: str) -> list[str]:
+        return [
+            str(r[0])
+            for r in self.conn.execute(
+                "SELECT DISTINCT date_bkk FROM token_usage WHERE date_bkk < ? ORDER BY date_bkk",
+                (cutoff,),
+            ).fetchall()
+        ]
+
+    def delete_raw_day(self, date_bkk: str) -> None:
+        self.conn.execute("DELETE FROM token_usage WHERE date_bkk=?", (date_bkk,))
+        self.conn.commit()
+
+    def load_hub_sessions(self) -> dict[str, dict[str, str]]:
+        return {}
+
+
+class PostgresTokenStore:
+    """Postgres hub store wrapping lib.db.get_conn() with standard portable SQL."""
+
+    def __init__(self) -> None:
+        self._schema_ready = False
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> "PostgresTokenStore":
+        return self
+
+    def __exit__(self, *_a) -> None:
+        self.close()
+
+    def _get_conn(self, *, readonly: bool = False):
+        from lib import db
+        return db.get_conn(readonly=readonly)
+
+    def _ensure_schema(self, conn) -> None:
+        if not self._schema_ready:
+            conn.executescript(PG_DDL)
+            self._schema_ready = True
+
+    @staticmethod
+    def _row_tuple(r: dict[str, Any]) -> tuple[Any, ...]:
+        out: list[Any] = []
+        for c in _ROW_COLS:
+            if c == "ts":
+                val = str(r.get(c) or "").strip()
+                out.append(val or None)
+            elif c in _ROW_COLS[:14] or c == "source_version":
+                out.append(str(r.get(c) or ""))
+            else:
+                out.append(int(r.get(c) or 0))
+        return tuple(out)
+
+    def insert_rows(self, rows: list[dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        placeholders = ", ".join("?" for _ in _ROW_COLS)
+        sql = (
+            f"INSERT INTO token_usage ({', '.join(_ROW_COLS)}) VALUES ({placeholders}) "
+            "ON CONFLICT (app, call_id) DO NOTHING"
+        )
+        batch = [self._row_tuple(r) for r in rows]
+        with self._get_conn() as conn:
+            self._ensure_schema(conn)
+            cur = conn.executemany(sql, batch)
+            rc = getattr(cur, "rowcount", None)
+            return int(rc) if isinstance(rc, int) and rc >= 0 else 0
+
+    def record_health(
+        self,
+        host: str,
+        *,
+        success: bool,
+        now: dt.datetime | None = None,
+        error: str | None = None,
+        spool_bytes: int = 0,
+        rows_added: int = 0,
+    ) -> None:
+        stamp = _now_iso(now)
+        with self._get_conn() as conn:
+            self._ensure_schema(conn)
+            cur = conn.execute(
+                "SELECT last_success_at, last_error_at, last_error, rows_written_total "
+                "FROM token_collector_health WHERE host=?",
+                (host,),
+            ).fetchone()
+            prev_ok = cur["last_success_at"] if cur else None
+            prev_err_at = cur["last_error_at"] if cur else None
+            prev_err = cur["last_error"] if cur else None
+            prev_total = int(cur["rows_written_total"]) if cur else 0
+            if success:
+                last_ok, last_err_at, last_err, total = stamp, prev_err_at, prev_err, prev_total + rows_added
+            else:
+                last_ok, last_err_at, last_err, total = prev_ok, stamp, (error or "unknown")[:300], prev_total
+            conn.execute(
+                """
+                INSERT INTO token_collector_health (
+                    host, last_success_at, last_error_at, last_error, spool_bytes, rows_written_total
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(host) DO UPDATE SET
+                    last_success_at=excluded.last_success_at,
+                    last_error_at=excluded.last_error_at,
+                    last_error=excluded.last_error,
+                    spool_bytes=excluded.spool_bytes,
+                    rows_written_total=excluded.rows_written_total
+                """,
+                (host, last_ok, last_err_at, last_err, int(spool_bytes), total),
+            )
+
+    def get_health(self, host: str) -> dict[str, Any] | None:
+        with self._get_conn(readonly=True) as conn:
+            self._ensure_schema(conn)
+            row = conn.execute("SELECT * FROM token_collector_health WHERE host=?", (host,)).fetchone()
+            return dict(row) if row else None
+
+    def rebuild_rollup_for_day(self, date_bkk: str) -> None:
+        with self._get_conn() as conn:
+            self._ensure_schema(conn)
+            conn.execute("DELETE FROM token_daily_rollups WHERE date_bkk=?", (date_bkk,))
+            conn.execute(
+                """
+                INSERT INTO token_daily_rollups (
+                    date_bkk, host, app, surface, plan_or_api, model, lane, role, project, session_id,
+                    calls, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens, thinking_tokens
+                )
+                SELECT
+                    date_bkk, host, app, surface, plan_or_api, model, lane, role, project, session_id,
+                    COUNT(*),
+                    SUM(input_tokens), SUM(cache_write_tokens), SUM(cache_read_tokens),
+                    SUM(output_tokens), SUM(thinking_tokens)
+                FROM token_usage
+                WHERE date_bkk=?
+                GROUP BY date_bkk, host, app, surface, plan_or_api, model, lane, role, project, session_id
+                """,
+                (date_bkk,),
+            )
+
+    def day_raw_sums(self, date_bkk: str) -> tuple[int, int, int, int, int]:
+        with self._get_conn(readonly=True) as conn:
+            self._ensure_schema(conn)
+            row = conn.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+                       COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0)
+                FROM token_usage WHERE date_bkk=?
+                """,
+                (date_bkk,),
+            ).fetchone()
+            return tuple(int(x) for x in row)
+
+    def day_rollup_sums(self, date_bkk: str) -> tuple[int, int, int, int, int]:
+        with self._get_conn(readonly=True) as conn:
+            self._ensure_schema(conn)
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(calls),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+                       COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0)
+                FROM token_daily_rollups WHERE date_bkk=?
+                """,
+                (date_bkk,),
+            ).fetchone()
+            return tuple(int(x) for x in row)
+
+    def list_old_raw_days(self, cutoff: str) -> list[str]:
+        with self._get_conn(readonly=True) as conn:
+            self._ensure_schema(conn)
+            return [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT DISTINCT date_bkk FROM token_usage WHERE date_bkk < ? ORDER BY date_bkk",
+                    (cutoff,),
+                ).fetchall()
+            ]
+
+    def delete_raw_day(self, date_bkk: str) -> None:
+        with self._get_conn() as conn:
+            self._ensure_schema(conn)
+            conn.execute("DELETE FROM token_usage WHERE date_bkk=?", (date_bkk,))
+
+    def load_hub_sessions(self) -> dict[str, dict[str, str]]:
+        """Best-effort SELECT on c_level_sessions and tasks for fallback attribution."""
+        out: dict[str, dict[str, str]] = {}
+        tasks_by_id: dict[str, dict[str, str]] = {}
+        try:
+            with self._get_conn(readonly=True) as conn:
+                try:
+                    t_rows = conn.execute(
+                        "SELECT id, project, role, session_id FROM tasks"
+                    ).fetchall()
+                    for r in t_rows:
+                        tid = str(r["id"] or "").strip()
+                        proj = str(r["project"] or "").strip()
+                        role = str(r["role"] or "").strip()
+                        sid = str(r["session_id"] or "").strip()
+                        if tid:
+                            tasks_by_id[tid] = {"project": proj, "role": role, "session_id": sid}
+                        if sid and role:
+                            out.setdefault(
+                                sid,
+                                {
+                                    "role": role,
+                                    "lane": role,
+                                    "session_id": sid,
+                                    "task_id": tid,
+                                    "project": proj,
+                                },
+                            )
+                except Exception:
+                    pass
+                try:
+                    s_rows = conn.execute(
+                        "SELECT role, session_id, resume_uuid, active_task_id FROM c_level_sessions"
+                    ).fetchall()
+                    for r in s_rows:
+                        role = str(r["role"] or "").strip()
+                        sid = str(r["session_id"] or "").strip()
+                        ruuid = str(r["resume_uuid"] or "").strip()
+                        atid = str(r["active_task_id"] or "").strip()
+                        if not role:
+                            continue
+                        tinfo = tasks_by_id.get(atid, {})
+                        meta = {
+                            "role": role,
+                            "lane": role,
+                            "session_id": sid,
+                            "task_id": atid,
+                            "project": tinfo.get("project", ""),
+                        }
+                        if ruuid:
+                            out[ruuid] = meta
+                        if sid:
+                            out[sid] = meta
+                except Exception:
+                    pass
+        except Exception:
+            return out
+        return out
+
 
 def check_stale_collectors(
     store: TokenStore,
@@ -336,7 +588,7 @@ def check_stale_collectors(
 
 
 def prune_old_raw_rows(
-    store: TokenStore,
+    store: TokenStore | PostgresTokenStore,
     *,
     keep_days: int = 45,
     now: dt.datetime | None = None,
@@ -345,11 +597,7 @@ def prune_old_raw_rows(
     """Delete raw token_usage rows older than `keep_days` ONLY if daily rollup sums strictly match."""
     cur_dt = (now or dt.datetime.now(dt.timezone.utc)).astimezone(BKK).date()
     cutoff = (cur_dt - dt.timedelta(days=keep_days)).isoformat()
-    days = [
-        r[0] for r in store.conn.execute(
-            "SELECT DISTINCT date_bkk FROM token_usage WHERE date_bkk < ? ORDER BY date_bkk", (cutoff,)
-        ).fetchall()
-    ]
+    days = store.list_old_raw_days(cutoff)
     pruned: list[str] = []
     refused: list[dict[str, Any]] = []
     for day in days:
@@ -358,8 +606,7 @@ def prune_old_raw_rows(
         raw_s = store.day_raw_sums(day)
         rol_s = store.day_rollup_sums(day)
         if raw_s == rol_s:
-            store.conn.execute("DELETE FROM token_usage WHERE date_bkk=?", (day,))
-            store.conn.commit()
+            store.delete_raw_day(day)
             pruned.append(day)
         else:
             refused.append({"date_bkk": day, "raw": raw_s, "rollup": rol_s})
@@ -419,6 +666,7 @@ def _resolve_meta(
     bindings: dict[tuple[str, str], dict[str, Any]],
     uuid_locks: dict[str, dict[str, str]],
     agy_sessions: dict[str, dict[str, str]],
+    hub_sessions: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, str]:
     b = bindings.get((app, transcript_id))
     if b:
@@ -450,6 +698,17 @@ def _resolve_meta(
                 "parent_session": "",
                 "task_id": "",
                 "project": "",
+            }
+    if hub_sessions:
+        h = hub_sessions.get(transcript_id)
+        if h:
+            return {
+                "role": str(h.get("role") or "unassigned"),
+                "lane": str(h.get("lane") or "unassigned"),
+                "session_id": str(h.get("session_id") or ""),
+                "parent_session": "",
+                "task_id": str(h.get("task_id") or ""),
+                "project": str(h.get("project") or ""),
             }
     return {
         "role": "unassigned",
@@ -522,8 +781,38 @@ def _append_spool(spool_path: Path, rows: list[dict[str, Any]], max_bytes: int =
     return True, cur_size + len(payload)
 
 
+def _spool_on_offline(
+    store: TokenStore | PostgresTokenStore,
+    *,
+    host: str,
+    spool_path: Path,
+    offsets_path: Path,
+    pending_offsets: dict[str, Any],
+    collected: list[dict[str, Any]],
+    cur_dt: dt.datetime,
+    max_spool_bytes: int,
+    error_tag: str = "db_offline_spooled",
+) -> dict[str, Any]:
+    if collected:
+        ok, spool_bytes = _append_spool(spool_path, collected, max_bytes=max_spool_bytes)
+        if not ok:
+            try:
+                store.record_health(host, success=False, now=cur_dt, error="spool_full", spool_bytes=spool_bytes)
+            except Exception:
+                pass
+            return {"ok": False, "error": "spool_full", "spool_bytes": spool_bytes, "inserted": 0}
+        _save_offsets(offsets_path, pending_offsets)
+    else:
+        spool_bytes = spool_path.stat().st_size if spool_path.exists() else 0
+    try:
+        store.record_health(host, success=False, now=cur_dt, error=error_tag, spool_bytes=spool_bytes)
+    except Exception:
+        pass
+    return {"ok": False, "error": error_tag, "spool_bytes": spool_bytes, "inserted": 0}
+
+
 def collect_once(
-    store: TokenStore,
+    store: TokenStore | PostgresTokenStore,
     *,
     host: str,
     state_dir: Path = DEFAULT_STATE_DIR,
@@ -533,6 +822,7 @@ def collect_once(
     codex_dir: Path | None = None,
     locks_dir: Path | None = None,
     agy_sessions_dir: Path | None = None,
+    hub_sessions: dict[str, dict[str, str]] | None = None,
     now: dt.datetime | None = None,
     max_spool_bytes: int = MAX_SPOOL_BYTES,
     simulate_db_offline: bool = False,
@@ -545,6 +835,10 @@ def collect_once(
     bindings = load_bindings(state_dir)
     uuid_locks = _load_uuid_locks(locks_dir)
     agy_sessions = _load_agy_sessions(agy_sessions_dir)
+    eff_hub_sessions = hub_sessions
+    if eff_hub_sessions is None:
+        loader = getattr(store, "load_hub_sessions", None)
+        eff_hub_sessions = loader() if callable(loader) else {}
 
     pending_offsets = dict(offsets)
     collected: list[dict[str, Any]] = []
@@ -559,7 +853,7 @@ def collect_once(
             )
             pending_offsets[key] = {"offset": new_off, "seen": sorted(seen)}
             for raw in rows:
-                meta = _resolve_meta("claude", raw["transcript_id"], bindings, uuid_locks, agy_sessions)
+                meta = _resolve_meta("claude", raw["transcript_id"], bindings, uuid_locks, agy_sessions, eff_hub_sessions)
                 collected.append(_sanitize_row(raw, host, meta, cur_dt))
 
     # 2. AGY CLI & Desktop App transcript.jsonl
@@ -576,7 +870,7 @@ def collect_once(
             )
             pending_offsets[key] = {"offset": new_off, "seen": sorted(seen)}
             for raw in rows:
-                meta = _resolve_meta("agy", raw["transcript_id"], bindings, uuid_locks, agy_sessions)
+                meta = _resolve_meta("agy", raw["transcript_id"], bindings, uuid_locks, agy_sessions, eff_hub_sessions)
                 collected.append(_sanitize_row(raw, host, meta, cur_dt))
 
     # 3. Codex JSONLs
@@ -597,17 +891,22 @@ def collect_once(
                 "model": model, "event_count": idx,
             }
             for raw in rows:
-                meta = _resolve_meta("codex", raw["transcript_id"], bindings, uuid_locks, agy_sessions)
+                meta = _resolve_meta("codex", raw["transcript_id"], bindings, uuid_locks, agy_sessions, eff_hub_sessions)
                 collected.append(_sanitize_row(raw, host, meta, cur_dt))
 
     # If DB offline: write to spool.jsonl up to max_spool_bytes; NEVER advance offsets on spool_full.
     if simulate_db_offline:
-        ok, spool_bytes = _append_spool(spool_path, collected, max_bytes=max_spool_bytes)
-        if not ok:
-            store.record_health(host, success=False, now=cur_dt, error="spool_full", spool_bytes=spool_bytes)
-            return {"ok": False, "error": "spool_full", "spool_bytes": spool_bytes, "inserted": 0}
-        _save_offsets(offsets_path, pending_offsets)
-        return {"ok": False, "error": "db_offline_spooled", "spool_bytes": spool_bytes, "inserted": 0}
+        return _spool_on_offline(
+            store,
+            host=host,
+            spool_path=spool_path,
+            offsets_path=offsets_path,
+            pending_offsets=pending_offsets,
+            collected=collected,
+            cur_dt=cur_dt,
+            max_spool_bytes=max_spool_bytes,
+            error_tag="db_offline_spooled",
+        )
 
     # Online: drain spool.jsonl first (ON CONFLICT DO NOTHING)
     drained: list[dict[str, Any]] = []
@@ -624,14 +923,51 @@ def collect_once(
 
     inserted = 0
     if drained:
-        inserted += store.insert_rows(drained)
-        spool_path.unlink(missing_ok=True)
+        try:
+            inserted += store.insert_rows(drained)
+            spool_path.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001 — real hub write outage triggers offline spool
+            return _spool_on_offline(
+                store,
+                host=host,
+                spool_path=spool_path,
+                offsets_path=offsets_path,
+                pending_offsets=pending_offsets,
+                collected=collected,
+                cur_dt=cur_dt,
+                max_spool_bytes=max_spool_bytes,
+                error_tag=f"db_offline_spooled: {type(exc).__name__}",
+            )
     if collected:
-        inserted += store.insert_rows(collected)
+        try:
+            inserted += store.insert_rows(collected)
+        except Exception as exc:  # noqa: BLE001 — real hub write outage triggers offline spool
+            return _spool_on_offline(
+                store,
+                host=host,
+                spool_path=spool_path,
+                offsets_path=offsets_path,
+                pending_offsets=pending_offsets,
+                collected=collected,
+                cur_dt=cur_dt,
+                max_spool_bytes=max_spool_bytes,
+                error_tag=f"db_offline_spooled: {type(exc).__name__}",
+            )
     _save_offsets(offsets_path, pending_offsets)
     spool_bytes = spool_path.stat().st_size if spool_path.exists() else 0
-    store.record_health(host, success=True, now=cur_dt, spool_bytes=spool_bytes, rows_added=inserted)
+    try:
+        store.record_health(host, success=True, now=cur_dt, spool_bytes=spool_bytes, rows_added=inserted)
+    except Exception:
+        pass
     return {"ok": True, "inserted": inserted, "collected": len(collected), "spool_bytes": spool_bytes}
+
+
+def _open_store(*, state_dir: Path, db_path: Path | None = None) -> TokenStore | PostgresTokenStore:
+    if db_path is not None:
+        return TokenStore(db_path)
+    if os.environ.get("ORG_DB_URL", "").strip():
+        return PostgresTokenStore()
+    return TokenStore(state_dir / "token_usage.sqlite3")
 
 
 def maybe_tick(
@@ -639,10 +975,12 @@ def maybe_tick(
     min_interval_s: int = DEFAULT_TICK_INTERVAL_S,
     state_dir: Path = DEFAULT_STATE_DIR,
     host: str | None = None,
+    db_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Throttled entry point called by node_dispatch.verb_probe().
 
-    Runs at most once per `min_interval_s`. Never raises so verb_probe() stays healthy.
+    Runs at most once per `min_interval_s`. Uses PostgresTokenStore whenever ORG_DB_URL
+    is set (unless an explicit `db_path` is passed). Never raises so verb_probe() stays healthy.
     """
     stamp_path = state_dir / "last_tick.stamp"
     now_mono = time.time()
@@ -658,9 +996,8 @@ def maybe_tick(
         stamp_path.write_text(f"{now_mono:.3f}\n", encoding="utf-8")
         from lib import config
         eff_host = host or config.self_host()
-        db_path = state_dir / "token_usage.sqlite3"
         home = Path.home()
-        with TokenStore(db_path) as store:
+        with _open_store(state_dir=state_dir, db_path=db_path) as store:
             return collect_once(
                 store,
                 host=eff_host,
@@ -674,8 +1011,31 @@ def maybe_tick(
             )
     except Exception as exc:  # noqa: BLE001 — probe must never fail because of collector
         try:
-            with TokenStore(state_dir / "token_usage.sqlite3") as store:
+            with _open_store(state_dir=state_dir, db_path=db_path) as store:
                 store.record_health(host or "unknown", success=False, error=f"{type(exc).__name__}: {exc}")
         except Exception:
             pass
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Zero-model token usage collector v1")
+    ap.add_argument("--host", default=None, help="Override host name (default: lib.config.self_host())")
+    ap.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
+    ap.add_argument("--db", type=Path, default=None, help="Explicit SQLite DB path (bypasses ORG_DB_URL)")
+    ap.add_argument("--force", action="store_true", help="Ignore min_interval_s throttle")
+    args = ap.parse_args(argv)
+    res = maybe_tick(
+        min_interval_s=0 if args.force else DEFAULT_TICK_INTERVAL_S,
+        state_dir=args.state_dir,
+        host=args.host,
+        db_path=args.db,
+    )
+    print(json.dumps(res or {"ok": True, "skipped": "throttled"}))
+    return 0 if (res is None or res.get("ok")) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

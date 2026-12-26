@@ -263,3 +263,236 @@ def test_token_profile_has_new_model_prices_and_uses_shared_parser():
     for model in ("opus-5-6", "sonnet-5-6", "haiku-5-5", "haiku-4-5"):
         assert model in token_profile.PRICES
     assert token_profile.token_parsers is token_parsers
+
+
+def _make_fake_pg_get_conn(sqlite_conn, seen_sql: list[str] | None = None):
+    """Context manager mimicking lib.db.get_conn() over an in-memory SQLite connection."""
+    from contextlib import contextmanager
+
+    class _FakeCur:
+        def __init__(self, cur, rowcount: int):
+            self._cur = cur
+            self.rowcount = rowcount
+
+        def fetchone(self):
+            return self._cur.fetchone()
+
+        def fetchall(self):
+            return self._cur.fetchall()
+
+    class _FakeConn:
+        def executescript(self, script: str):
+            # Rewrite Postgres types used in PG_DDL to SQLite-compatible syntax for the fake.
+            sql = script.replace("TIMESTAMPTZ", "TEXT").replace("DATE", "TEXT").replace("BIGINT", "INTEGER")
+            sqlite_conn.executescript(sql)
+
+        def execute(self, sql: str, params=()):
+            if seen_sql is not None:
+                seen_sql.append(sql)
+            cur = sqlite_conn.execute(sql, params)
+            return _FakeCur(cur, cur.rowcount)
+
+        def executemany(self, sql: str, seq_of_params):
+            if seen_sql is not None:
+                seen_sql.append(sql)
+            before = sqlite_conn.total_changes
+            cur = sqlite_conn.executemany(sql, seq_of_params)
+            return _FakeCur(cur, sqlite_conn.total_changes - before)
+
+    @contextmanager
+    def _get_conn(*, timeout=None, readonly=False, path=None):
+        yield _FakeConn()
+        if not readonly:
+            sqlite_conn.commit()
+
+    return _get_conn
+
+
+def test_portable_on_conflict_sql_and_postgres_store(monkeypatch, tmp_path: Path):
+    import sqlite3
+    from lib import db as db_mod
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY,
+            project TEXT NOT NULL,
+            role TEXT NOT NULL,
+            session_id TEXT
+        );
+        CREATE TABLE c_level_sessions (
+            role TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            active_task_id TEXT,
+            resume_uuid TEXT,
+            PRIMARY KEY (role, session_id)
+        );
+        """
+    )
+    conn.execute("INSERT INTO tasks (id, project, role, session_id) VALUES (?, ?, ?, ?)",
+                 ("task-1", "CtoTools", "project_head", "sess-hub-task"))
+    conn.execute("INSERT INTO c_level_sessions (role, session_id, active_task_id, resume_uuid) VALUES (?, ?, ?, ?)",
+                 ("cto", "c93d9ff5", "task-1", "sess-claude-1"))
+    conn.commit()
+
+    seen_sql: list[str] = []
+    monkeypatch.setattr(db_mod, "get_conn", _make_fake_pg_get_conn(conn, seen_sql))
+
+    store = tc.PostgresTokenStore()
+    claude_dir, agy_cli, agy_desk, codex_dir = _seed_transcripts(tmp_path)
+    state_dir = tmp_path / "pg-state"
+    now = dt.datetime(2026, 12, 25, 12, 0, tzinfo=dt.timezone.utc)
+
+    # No bindings.jsonl -> sess-claude-1 must resolve via hub c_level_sessions fallback (step 3)!
+    r1 = tc.collect_once(
+        store, host="mac", state_dir=state_dir,
+        claude_dir=claude_dir, agy_cli_dir=agy_cli, agy_desktop_dir=agy_desk, codex_dir=codex_dir, now=now,
+    )
+    assert r1["ok"] is True and r1["inserted"] == 6
+    assert any("ON CONFLICT (app, call_id) DO NOTHING" in s for s in seen_sql)
+    assert not any("INSERT OR IGNORE" in s for s in seen_sql)
+
+    claude_row = dict(conn.execute("SELECT * FROM token_usage WHERE app='claude'").fetchone())
+    assert claude_row["role"] == "cto"
+    assert claude_row["lane"] == "cto"
+    assert claude_row["session_id"] == "c93d9ff5"
+    assert claude_row["project"] == "CtoTools"
+
+    # Re-run with cleared offsets -> ON CONFLICT DO NOTHING inserts 0
+    (state_dir / "offsets.json").unlink()
+    r2 = tc.collect_once(
+        store, host="mac", state_dir=state_dir,
+        claude_dir=claude_dir, agy_cli_dir=agy_cli, agy_desktop_dir=agy_desk, codex_dir=codex_dir, now=now,
+    )
+    assert r2["ok"] is True and r2["inserted"] == 0
+
+    # Empty ts becomes NULL (safe for Postgres TIMESTAMPTZ)
+    assert store.insert_rows([{
+        "app": "codex", "call_id": "empty-ts-1", "ts": "", "date_bkk": "2026-12-25",
+        "host": "mac", "surface": "cli", "plan_or_api": "plan", "model": "gpt-5-codex",
+        "role": "cto", "lane": "cto", "session_id": "c93d9ff5", "parent_session": "",
+        "task_id": "", "project": "", "input_tokens": 10, "cache_write_tokens": 0,
+        "cache_read_tokens": 0, "output_tokens": 5, "thinking_tokens": 0, "source_version": "v1",
+    }]) == 1
+    ts_val = conn.execute("SELECT ts FROM token_usage WHERE call_id='empty-ts-1'").fetchone()[0]
+    assert ts_val is None
+
+    # Health persisted in hub table
+    h = store.get_health("mac")
+    assert h is not None and h["rows_written_total"] == 6
+
+    # Prune works via store methods without store.conn
+    prune_res = tc.prune_old_raw_rows(store, keep_days=1, now=dt.datetime(2026, 12, 28, 12, 0, tzinfo=dt.timezone.utc))
+    assert prune_res["pruned_days"] == ["2026-12-25"]
+    conn.close()
+
+
+def test_real_hub_write_failure_spools_and_keeps_offsets_on_full(tmp_path: Path):
+    class _FailingStore:
+        def insert_rows(self, _rows):
+            raise RuntimeError("hub down")
+
+        def record_health(self, *_a, **_kw):
+            raise RuntimeError("hub still down")
+
+        def load_hub_sessions(self):
+            return {}
+
+    claude_dir, agy_cli, agy_desk, codex_dir = _seed_transcripts(tmp_path)
+    state_dir = tmp_path / "fail-state"
+    now = dt.datetime(2026, 12, 25, 12, 0, tzinfo=dt.timezone.utc)
+
+    # First: spool_full leaves offsets.json absent and does not crash on record_health failure
+    r_full = tc.collect_once(
+        _FailingStore(), host="winbox", state_dir=state_dir,
+        claude_dir=claude_dir, agy_cli_dir=agy_cli, agy_desktop_dir=agy_desk, codex_dir=codex_dir,
+        now=now, max_spool_bytes=50,
+    )
+    assert r_full["ok"] is False and r_full["error"] == "spool_full"
+    assert not (state_dir / "offsets.json").exists()
+
+    # Second: normal outage spools rows and advances offsets
+    r_sp = tc.collect_once(
+        _FailingStore(), host="winbox", state_dir=state_dir,
+        claude_dir=claude_dir, agy_cli_dir=agy_cli, agy_desktop_dir=agy_desk, codex_dir=codex_dir,
+        now=now,
+    )
+    assert r_sp["ok"] is False and "db_offline_spooled" in r_sp["error"]
+    spool_path = state_dir / "spool.jsonl"
+    assert spool_path.is_file() and len(spool_path.read_text(encoding="utf-8").splitlines()) == 6
+
+    # Third: draining still failing retains spool.jsonl intact
+    r_keep = tc.collect_once(
+        _FailingStore(), host="winbox", state_dir=state_dir,
+        claude_dir=claude_dir, agy_cli_dir=agy_cli, agy_desktop_dir=agy_desk, codex_dir=codex_dir,
+        now=now,
+    )
+    assert r_keep["ok"] is False
+    assert spool_path.is_file() and len(spool_path.read_text(encoding="utf-8").splitlines()) == 6
+
+    # Fourth: hub recovers -> drains spool into TokenStore and clears spool.jsonl
+    with tc.TokenStore(":memory:") as ok_store:
+        r_ok = tc.collect_once(
+            ok_store, host="winbox", state_dir=state_dir,
+            claude_dir=claude_dir, agy_cli_dir=agy_cli, agy_desktop_dir=agy_desk, codex_dir=codex_dir,
+            now=now,
+        )
+        assert r_ok["ok"] is True and r_ok["inserted"] == 6
+        assert not spool_path.exists()
+
+
+def test_open_store_prefers_postgres_when_org_db_url_set(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("ORG_DB_URL", "postgresql://example/hub")
+    assert isinstance(tc._open_store(state_dir=tmp_path), tc.PostgresTokenStore)
+    explicit = tmp_path / "local.sqlite3"
+    store = tc._open_store(state_dir=tmp_path, db_path=explicit)
+    assert isinstance(store, tc.TokenStore)
+    store.close()
+    monkeypatch.delenv("ORG_DB_URL", raising=False)
+    store2 = tc._open_store(state_dir=tmp_path)
+    assert isinstance(store2, tc.TokenStore)
+    store2.close()
+
+
+def test_codex_guard_bridge_records_token_binding(tmp_path: Path):
+    import os
+    import subprocess
+
+    bridge = ROOT / "scripts" / "hook-codex-guard-bridge.py"
+    env = {
+        **os.environ,
+        "ORG_PASEO": "1",
+        "CXO_ROLE": "project_head",
+        "CXO_SESSION_ID": "testcodex1",
+        "ORG_PH_LANE": "cto",
+        "ORG_HOST": "contabo",
+        "ORG_PH_PROJECT": "CtoTools",
+    }
+    bindings_file = ROOT / "state" / "token_collect" / "bindings.jsonl"
+    existed = bindings_file.exists()
+    before = bindings_file.read_text(encoding="utf-8") if existed else ""
+    try:
+        payload = {"conversationId": "thread-test-bind-1", "tool_name": "update_plan", "tool_input": {"plan": []}}
+        cp = subprocess.run(
+            [sys.executable, str(bridge), "PreToolUse"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        assert cp.returncode == 0, cp.stderr
+        after_lines = bindings_file.read_text(encoding="utf-8").splitlines()
+        matches = [json.loads(ln) for ln in after_lines if "thread-test-bind-1" in ln]
+        assert len(matches) == 1
+        assert matches[0]["provider"] == "codex"
+        assert matches[0]["lane"] == "cto"
+        assert matches[0]["session_id"] == "testcodex1"
+        assert matches[0]["project"] == "CtoTools"
+    finally:
+        if existed:
+            bindings_file.write_text(before, encoding="utf-8")
+        elif bindings_file.exists():
+            bindings_file.unlink()
