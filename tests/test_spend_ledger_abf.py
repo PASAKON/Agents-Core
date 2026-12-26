@@ -115,29 +115,70 @@ def test_waste_rules_maker_cannot_self_grade_and_third_redo_paid_only():
         assert s3_free.startswith("sp-")
 
 
-def test_grant_prepare_and_record_cli(tmp_path: Path, capsys):
-    db = tmp_path / "ledger.sqlite3"
-    assert cli.main(["--db", str(db), "grant-prepare", "--lane", "cmo", "--unit", "usd", "--amount", "10", "--why", "extra shoot"]) == 0
-    prep = json.loads(capsys.readouterr().out)
-    assert "--template" in prep["argv"] and "grant" in prep["argv"]
+def test_grant_prepare_and_record_cli(tmp_path: Path, capsys, monkeypatch):
+    from tools import ask_run
 
-    # Unverified / non-red / non-done cards refused
-    bad_fetch = lambda cid: {"id": cid, "status": "done", "risk": "amber"}  # noqa: E731
+    db = tmp_path / "ledger.sqlite3"
+    assert cli.main(["--db", str(db), "grant-prepare", "--lane", "cmo", "--unit", "usd", "--amount", "10", "--why", "extra shoot", "--scope", "day"]) == 0
+    prep = json.loads(capsys.readouterr().out)
+    argv = prep["argv"]
+    assert "--template" in argv and "grant" in argv and "--fields" in argv
+    assert "--unit" not in argv and "--amount" not in argv
+
+    # Must parse cleanly through real tools/ask_run.py create --dry-run!
+    ask_args = argv[argv.index("tools/ask_run.py") + 1 :] + ["--dry-run"]
+    monkeypatch.setenv("CXO_ROLE", "cto")
+    monkeypatch.setenv("CXO_SESSION_ID", "c93d9ff5")
+    parsed_body = ask_run.prepare_ask(ask_run._parser().parse_args(ask_args), [])
+    assert parsed_body["template"] == "grant"
+    assert parsed_body["risk"] == "red"
+    assert parsed_body["fields"]["can_do"] == "grant 10 usd for lane=cmo scope=day"
+
+    # Unrelated red card (e.g. disk cleanup) MUST be refused!
+    unrelated_red = lambda cid: {"id": cid, "status": "done", "risk": "red", "template": "delete", "fields": {"title": "disk cleanup"}}  # noqa: E731
+    assert cli.main(
+        ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0107-e3ff",
+         "--lane", "cmo", "--unit", "usd", "--amount", "10", "--scope", "day"],
+        card_fetcher=unrelated_red,
+    ) == 2
+
+    # Grant card with wrong risk, wrong unit, amount overflow, wrong lane, or wrong scope MUST be refused!
+    good_fields = {"title": "Grant 10 usd for cmo (day)", "can_do": "grant 10 usd for lane=cmo scope=day", "must_ask": "cap"}
+    good_fetch = lambda cid: {"id": cid, "status": "done", "risk": "red", "template": "grant", "lane": "cmo", "fields": good_fields}  # noqa: E731
     assert cli.main(
         ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
          "--lane", "cmo", "--unit", "usd", "--amount", "10", "--scope", "day"],
-        card_fetcher=bad_fetch,
+        card_fetcher=lambda cid: {**good_fetch(cid), "risk": "amber"},
+    ) == 2
+    assert cli.main(
+        ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
+         "--lane", "cmo", "--unit", "flow_credits", "--amount", "10", "--scope", "day"],
+        card_fetcher=good_fetch,
+    ) == 2
+    assert cli.main(
+        ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
+         "--lane", "cmo", "--unit", "usd", "--amount", "15", "--scope", "day"],
+        card_fetcher=good_fetch,
+    ) == 2
+    assert cli.main(
+        ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
+         "--lane", "cto", "--unit", "usd", "--amount", "10", "--scope", "day"],
+        card_fetcher=good_fetch,
+    ) == 2
+    assert cli.main(
+        ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
+         "--lane", "cmo", "--unit", "usd", "--amount", "10", "--scope", "week"],
+        card_fetcher=good_fetch,
     ) == 2
 
     # Legacy --expires-end-of-month refused
-    good_fetch = lambda cid: {"id": cid, "status": "done", "risk": "red"}  # noqa: E731
     assert cli.main(
         ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
          "--lane", "cmo", "--unit", "usd", "--amount", "10", "--expires-end-of-month"],
         card_fetcher=good_fetch,
     ) == 2
 
-    # Verified red/done card with --scope day succeeds
+    # Verified matching red/done grant card succeeds once, duplicate card_id replay MUST be refused!
     assert cli.main(
         ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
          "--lane", "cmo", "--unit", "usd", "--amount", "10", "--scope", "day"],
@@ -145,6 +186,24 @@ def test_grant_prepare_and_record_cli(tmp_path: Path, capsys):
     ) == 0
     rec = json.loads(capsys.readouterr().out)
     assert rec["card_id"] == "RUN-20261226-0002-beef" and rec["scope"] == "day"
+    assert cli.main(
+        ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
+         "--lane", "cmo", "--unit", "usd", "--amount", "10", "--scope", "day"],
+        card_fetcher=good_fetch,
+    ) == 2
+
+    # CLI without --db and without ORG_DB_URL persists to DEFAULT_DB (never :memory:)!
+    default_db = tmp_path / "default_ledger.sqlite3"
+    monkeypatch.setattr(cli, "DEFAULT_DB", default_db)
+    monkeypatch.delenv("ORG_DB_URL", raising=False)
+    assert cli.main(["reserve", "--lane", "cmo", "--provider", "fal", "--unit", "usd", "--amount", "2.5", "--by", "cmo-1"]) == 0
+    sid = json.loads(capsys.readouterr().out)["spend_id"]
+    assert default_db.is_file()
+    assert cli.main(["settle", "--spend-id", sid, "--actual", "1.75"]) == 0
+    capsys.readouterr()
+    assert cli.main(["status", "--unit", "usd", "--month-cap", "80"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["spent_month"] == 1.75
 
 
 def test_spend_tools_gate_off_by_default_and_blocks_retirable():
@@ -250,6 +309,7 @@ def test_postgres_spend_ledger_advisory_lock_and_no_read_ddl(monkeypatch):
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     seen_sql: list[str] = []
+    lock_params: list[tuple] = []
 
     class _Cur:
         def __init__(self, cur):
@@ -271,6 +331,7 @@ def test_postgres_spend_ledger_advisory_lock_and_no_read_ddl(monkeypatch):
         def execute(self, sql: str, params=()):
             seen_sql.append(sql)
             if "pg_advisory_xact_lock" in sql:
+                lock_params.append(tuple(params))
                 return _Cur(conn.execute("SELECT 1"))
             return _Cur(conn.execute(sql, params))
 
@@ -289,11 +350,19 @@ def test_postgres_spend_ledger_advisory_lock_and_no_read_ddl(monkeypatch):
     assert led.spent_totals("usd", dt.datetime(2026, 12, 26, 12, 0, tzinfo=BKK)) == (0.0, 0.0)
     assert not any("CREATE TABLE" in s for s in seen_sql)
 
+    now = dt.datetime(2026, 12, 26, 12, 0, tzinfo=BKK)
     sid = led.reserve(
         lane="cmo", provider="fal", unit="usd", reserved_amount=5.0,
-        reserved_by="cmo-1", now=dt.datetime(2026, 12, 26, 12, 0, tzinfo=BKK),
+        reserved_by="cmo-1", now=now,
+    )
+    sid_or = led.reserve(
+        lane="cmo", provider="openrouter", unit="usd", reserved_amount=2.0,
+        reserved_by="cmo-1", now=now,
     )
     assert any("pg_advisory_xact_lock" in s for s in seen_sql)
+    # Different providers on the same unit+month MUST take the exact same shared pool lock!
+    assert lock_params == [("spend_ledger:usd:2026-12",), ("spend_ledger:usd:2026-12",)]
     led.settle(sid, 3.0)
+    led.settle(sid_or, 1.5)
     assert led.get_entry(sid)["settled_amount"] == 3.0
     conn.close()

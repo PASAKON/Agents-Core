@@ -580,13 +580,19 @@ class _BaseSpendLedger:
             raise SpendRuleError("grant expires_at must be after granted_at")
         grant_id = f"gr-{uuid.uuid4().hex[:10]}"
         with self._write_conn() as conn:
-            conn.execute(
-                """
-                INSERT INTO spend_grants (grant_id, card_id, lane, unit, amount, granted_at, expires_at, scope)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (grant_id, card_id, lane, unit, float(amount), _iso_utc(g_at), _iso_utc(eff_exp), eff_scope),
-            )
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO spend_grants (grant_id, card_id, lane, unit, amount, granted_at, expires_at, scope)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (grant_id, card_id, lane, unit, float(amount), _iso_utc(g_at), _iso_utc(eff_exp), eff_scope),
+                )
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "unique" in msg or "duplicate key" in msg or "integrityerror" in type(exc).__name__.lower():
+                    raise SpendRuleError(f"duplicate grant card_id {card_id!r} already recorded") from exc
+                raise
         return grant_id
 
     def get_entry(self, spend_id: str) -> dict[str, Any] | None:
@@ -674,9 +680,12 @@ class PostgresSpendLedger(_BaseSpendLedger):
         return _tx()
 
     def _lock_for_reserve(self, conn, provider: str, scope_key: str) -> None:
+        # Lock on the shared unit+month pool across ALL providers so parallel
+        # jobs on different providers (e.g. fal + openrouter) cannot double-spend.
+        _ = provider
         conn.execute(
-            "SELECT pg_advisory_xact_lock(hashtext(? || ':' || ?))",
-            (provider, scope_key),
+            "SELECT pg_advisory_xact_lock(hashtext(?))",
+            (f"spend_ledger:{scope_key}",),
         )
 
 
