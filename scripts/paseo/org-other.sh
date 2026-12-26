@@ -222,7 +222,8 @@ elif [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   (cd "$ROOT" && ORG_PASEO_HOME="$home" "$ORG_PY" -m tools.paseo_clevel check --role "$ROLE" --session "$CXO_SESSION_ID") >&2 ||
     refuse "cannot run: C-level check failed"
 else
-  [ -z "${ORG_PASEO_COO:-}" ] && [ -n "${ORG_PASEO_PH:-}" ] && [ "$ROLE" = project_head ] &&
+  [ -z "${ORG_PASEO_COO:-}" ] && [ -n "${ORG_PASEO_PH:-}" ] &&
+    { [ "$ROLE" = project_head ] || [ "$ROLE" = project_manager ]; } &&
     [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_PH" ] || refuse "is not allowed for a Project Head or C-level session"
   [ -e "$home/org-on" ] || refuse "cannot run: Project Heads under Paseo are switched off"
   case "$cli_base" in

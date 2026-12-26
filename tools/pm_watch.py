@@ -49,7 +49,7 @@ PM_ROLE = "project_manager"
 PM_TITLE = "🌐 PM (📋: Project Manager)"
 PM_MODEL = "gemini-helium"
 PM_EFFORT = "medium"
-PM_PROVIDER = "agy"
+PM_PROVIDER = "antigravity"
 IDLE_HEARTBEAT_NOTE = "PM 8h check: normal, no pending tasks"
 
 _AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{3,80}$")
@@ -327,11 +327,23 @@ def _write_pm_claim(
     agent_id: str,
     workspace_id: str,
 ) -> Path:
+    """Write plain agent UUID to `<role>-<sid>.paseo` (matching `paseo_ph.agent_id`), JSON metadata
+    to `<role>-<sid>.meta.json`, and ensure `state/inbox/<role>-<sid>` exists."""
     locks_dir.mkdir(parents=True, exist_ok=True)
+    inbox_dir = locks_dir.parent / "inbox" / f"{PM_ROLE}-{sid}"
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+
     claim_path = locks_dir / f"{PM_ROLE}-{sid}.paseo"
-    tmp = claim_path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    tmp_claim = claim_path.with_suffix(".paseo.tmp")
+    fd_c = os.open(tmp_claim, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
+        fh.write(f"{agent_id}\n")
+    os.replace(tmp_claim, claim_path)
+
+    meta_path = locks_dir / f"{PM_ROLE}-{sid}.meta.json"
+    tmp_meta = meta_path.with_suffix(".tmp")
+    fd_m = os.open(tmp_meta, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd_m, "w", encoding="utf-8") as fh:
         json.dump(
             {
                 "role": PM_ROLE,
@@ -342,18 +354,24 @@ def _write_pm_claim(
                 "title": PM_TITLE,
                 "model": PM_MODEL,
                 "effort": PM_EFFORT,
+                "provider": PM_PROVIDER,
                 "shadow_worker": True,
             },
             fh,
             ensure_ascii=False,
             indent=2,
         )
-    os.replace(tmp, claim_path)
+    os.replace(tmp_meta, meta_path)
     return claim_path
 
 
 def _find_coo_workspace(rows: list[dict[str, Any]], coo_state: Mapping[str, Any]) -> str:
-    coo_aid = str(coo_state.get("agent_id") or coo_state.get("live_agent_id") or "").strip()
+    coo_aid = str(
+        coo_state.get("agent")
+        or coo_state.get("agent_id")
+        or coo_state.get("live_agent_id")
+        or ""
+    ).strip()
     if coo_aid:
         ws = next(
             (str(a.get("workspaceId") or "") for a in rows if isinstance(a, dict) and a.get("id") == coo_aid and not a.get("archivedAt")),
@@ -441,7 +459,15 @@ def ensure_pm_shadow_tab(
         "--cwd", str(eff_cwd),
         "--provider", PM_PROVIDER,
         "--model", PM_MODEL,
+        "--mode", "default",
+        "--thinking", PM_EFFORT,
         "--title", PM_TITLE,
+        "--env", f"ORG_PASEO_PH={eff_sid}",
+        "--env", f"CXO_ROLE={PM_ROLE}",
+        "--env", "CXO_SESSION=1",
+        "--env", f"CXO_SESSION_ID={eff_sid}",
+        "--env", "ORG_PH_ROLES=1",
+        "--env", "ORG_PH_LANE=coo",
         "--label", f"org.role={PM_ROLE}",
         "--label", "org.owner_role=coo",
         "--label", "org.shadow_worker=1",

@@ -120,7 +120,17 @@ def test_idle_8h_heartbeat_and_restart_simulation(tmp_path: Path) -> None:
         if args[0] == "run":
             assert "--workspace" in args
             assert args[args.index("--workspace") + 1] == "ws-cos-main"
+            assert args[args.index("--provider") + 1] == "antigravity"
             assert args[args.index("--model") + 1] == "gemini-helium"
+            assert args[args.index("--mode") + 1] == "default"
+            assert args[args.index("--thinking") + 1] == "medium"
+            env_pairs = {args[i + 1] for i, a in enumerate(args) if a == "--env"}
+            assert "CXO_ROLE=project_manager" in env_pairs
+            assert "CXO_SESSION=1" in env_pairs
+            assert "ORG_PH_ROLES=1" in env_pairs
+            assert "ORG_PH_LANE=coo" in env_pairs
+            assert any(e.startswith("ORG_PASEO_PH=") for e in env_pairs)
+            assert any(e.startswith("CXO_SESSION_ID=") for e in env_pairs)
             new_agent = {
                 "id": "pm-agent-respawned-1",
                 "workspaceId": "ws-cos-main",
@@ -133,7 +143,7 @@ def test_idle_8h_heartbeat_and_restart_simulation(tmp_path: Path) -> None:
         return SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
 
     def _coo_loader() -> dict:
-        return {"agent_id": "coo-agent-1"}
+        return {"agent": "coo-agent-1"}
 
     def _fake_waker(tab_info, message: str):
         wakes.append((dict(tab_info), message))
@@ -188,7 +198,15 @@ def test_idle_8h_heartbeat_and_restart_simulation(tmp_path: Path) -> None:
         assert tick_res["tab"]["action"] == "respawned"
         assert tick_res["tab"]["workspace_id"] == "ws-cos-main"
         assert len(wakes) == 1
-        assert list(locks_dir.glob("project_manager-*.paseo"))
+        paseo_claims = list(locks_dir.glob("project_manager-*.paseo"))
+        assert len(paseo_claims) == 1
+        assert paseo_claims[0].read_text(encoding="utf-8") == "pm-agent-respawned-1\n"
+        meta_claims = list(locks_dir.glob("project_manager-*.meta.json"))
+        assert len(meta_claims) == 1
+        meta_obj = json.loads(meta_claims[0].read_text(encoding="utf-8"))
+        assert meta_obj["provider"] == "antigravity"
+        assert meta_obj["workspace_id"] == "ws-cos-main"
+        assert (locks_dir.parent / "inbox" / f"project_manager-{tick_res['tab']['session_id']}").is_dir()
 
         # Subsequent tick before next_wake_at skips waking (no duplicate wake/nudge) and preserves nudge_count
         skip_res = pm_watch.run_tick(
@@ -218,6 +236,13 @@ def test_systemd_units_and_role_docs() -> None:
         text = (ROOT / "roles" / role_file).read_text(encoding="utf-8")
         assert "Q-20261226-1651-49ca" in text, f"missing ruling in {role_file}"
         assert "coo-pm-pipe" in text, f"missing pipe ref in {role_file}"
+
+    sql_text = (ROOT / "deploy" / "hub" / "pm_tasks.sql").read_text(encoding="utf-8")
+    assert "org_coo" in sql_text
+    assert "pm_events_event_id_seq" in sql_text
+
+    org_other = (ROOT / "scripts" / "paseo" / "org-other.sh").read_text(encoding="utf-8")
+    assert '[ "$ROLE" = project_manager ]' in org_other
 
 
 def test_monitor_payload_pm_block_present_and_absent(monkeypatch) -> None:

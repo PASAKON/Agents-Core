@@ -70,3 +70,11 @@ CREATE TABLE IF NOT EXISTS pm_watch_state (
 INSERT INTO pm_watch_state (id, cadence_min)
 VALUES (1, 60)
 ON CONFLICT (id) DO NOTHING;
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'org_coo') THEN
+        GRANT SELECT, INSERT, UPDATE ON TABLE pm_tasks, pm_events, pm_watch_state TO org_coo;
+        GRANT USAGE, SELECT ON SEQUENCE pm_events_event_id_seq TO org_coo;
+    END IF;
+END $$;
