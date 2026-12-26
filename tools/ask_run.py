@@ -678,7 +678,7 @@ SPEND_GUARD_MAX_AGE_S = 3600
 _SPEND_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 _SPEND_MAX = 1e7
 _SPEND_HOW_MAX = 300
-_SPEND_BUDGET_MAX = 200
+_SPEND_BUDGET_MAX = 300
 _SPEND_KEYS = ("provider", "billing", "unit", "estimate", "cap", "balance_after", "how", "budget")
 
 
@@ -869,7 +869,11 @@ def _spend_amount(name: str, value: Any, *, allow_negative: bool = False) -> flo
 
 def build_spend(spend: dict | None, no_spend: str | None, command_text: str,
                 *, argv: list[str] | None = None, root: Path | None = None,
-                now: datetime | None = None) -> tuple[str, Any] | None:
+                now: datetime | None = None, lane: str | None = None,
+                grant_card_id: str | None = None,
+                spend_ledger: Any = None,
+                spend_config_path: Path | None = None,
+                card_fetcher: Any = None) -> tuple[str, Any] | None:
     """('spend', label) | ('no_spend', reason) | None, with the hub's checks run first."""
     if spend and no_spend:
         raise Refused("spend_label_conflict: give a spend label or --no-spend, not both")
@@ -917,11 +921,33 @@ def build_spend(spend: dict | None, no_spend: str | None, command_text: str,
             label["balance_at"] = got[1]
     if label.get("balance_after") is not None and label["balance_after"] < 0:
         raise Refused(f"spend_cap_over_balance: a cap of {cap:g} is more than the {provider} balance")
+    live_budget: str | None = None
+    try:
+        from lib.spend_gate import SpendGateRefused, check_runcard_spend
+        live_budget = check_runcard_spend(
+            provider,
+            unit,
+            cap,
+            grant_card_id=grant_card_id,
+            lane=lane,
+            ledger=spend_ledger,
+            config_path=spend_config_path,
+            now=now,
+            card_fetcher=card_fetcher,
+        )
+    except SpendGateRefused as exc:
+        raise Refused(str(exc)) from exc
     if spend.get("budget"):
-        budget = _one_line("spend budget", str(spend["budget"]))
-        if len(budget) > _SPEND_BUDGET_MAX:
+        user_budget = _one_line("spend budget", str(spend["budget"]))
+        if len(user_budget) > _SPEND_BUDGET_MAX:
             raise Refused(f"invalid_spend: budget is at most {_SPEND_BUDGET_MAX} characters")
-        label["budget"] = budget
+        if live_budget:
+            combined = f"{live_budget} | {user_budget}"
+            label["budget"] = _one_line("spend budget", combined[:_SPEND_BUDGET_MAX])
+        else:
+            label["budget"] = user_budget
+    elif live_budget:
+        label["budget"] = _one_line("spend budget", live_budget[:_SPEND_BUDGET_MAX])
     want = "--max-usd" if unit == "usd" else "--max-credits"
     why = {
         "spend_cap_flag_missing": f"the command must carry {want} {cap:g} (the tool stops there)",
@@ -1076,7 +1102,9 @@ def build_payload(args: argparse.Namespace, script_args: list[str],
         payload["template"] = tpl_name
         payload["fields"] = tpl_fields
     spent = build_spend(_spend_from_args(args), getattr(args, "no_spend", None),
-                        payload.get("command") or "", argv=argv)
+                        payload.get("command") or "", argv=argv,
+                        lane=getattr(args, "lane", None),
+                        grant_card_id=getattr(args, "grant_card", None))
     if spent:
         payload[spent[0]] = spent[1]
     return payload
@@ -3602,6 +3630,8 @@ def _parser() -> argparse.ArgumentParser:
                     help="balance left after (default for openrouter/fal usd: the spend guard's balance - cap)")
     sp.add_argument("--spend-how", metavar="TEXT", help="one line: how the estimate and cap were computed")
     sp.add_argument("--spend-budget", metavar="TEXT", help="one line: the budget this comes out of")
+    sp.add_argument("--grant-card", metavar="RUN_ID",
+                    help="approved red grant card id covering day/week spend room overrun")
     sp.add_argument("--no-spend", metavar="REASON",
                     help="the command looks like spend but is not (e.g. a balance read); shown on the card")
     c.add_argument("--template", choices=tuple(CARD_TEMPLATES),

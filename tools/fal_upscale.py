@@ -425,6 +425,20 @@ def cap_number(s: str) -> float:
     return float(s)
 
 
+def _open_spend_reservation(amount: float, episode_id: str | None = None):
+    try:
+        import importlib
+        root = Path(__file__).resolve().parent.parent
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        mod = importlib.import_module("lib.spend_gate")
+    except ImportError:
+        return None
+    res = mod.PipeSpendReservation(provider="fal", unit="usd", amount=amount, episode_id=episode_id)
+    res.reserve()
+    return res
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
@@ -487,12 +501,19 @@ def main(argv: list[str] | None = None) -> int:
             if a.dry_run:
                 print(f"dry run: {name} ({c['model']}) {seconds:.2f} s ${cost:.4f}, total ${spent:.4f}", flush=True)
                 continue
+            try:
+                spend_res = _open_spend_reservation(cost, episode_id=job_path.stem)
+            except Exception as exc:
+                print(f"spend gate refused {name}: {exc}", flush=True)
+                return EXIT_CAP
             write_row(lf, {"what": "attempt", "name": name, "endpoint": c["endpoint"], "model": c["model"],
                            "seconds": round(seconds, 3), "fps": round(fps, 3), "usd": round(cost, 6)})
+            called_api = False
             try:
                 if video_path not in uploaded:
                     uploaded[video_path] = upload(video_path, key)
                 body = {**c["body"], "video_url": uploaded[video_path]}
+                called_api = True
                 rid, res = one_call(key, c["endpoint"], body)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 (out_dir / f"{name}.json").write_text(json.dumps(res, ensure_ascii=False, indent=1),
@@ -500,6 +521,8 @@ def main(argv: list[str] | None = None) -> int:
                 video_out = out_dir / f"{name}.{video_ext(res.get('video') if isinstance(res, dict) else None)}"
                 download(res["video"]["url"], video_out)
             except FalError as e:
+                if spend_res is not None:
+                    spend_res.settle(cost) if called_api else spend_res.release()
                 write_row(lf, {"what": "result", "name": name, "ok": False, "code": e.code})
                 print(f"FAIL {name}: {redact(str(e))}", flush=True)
                 fails += 1
@@ -513,11 +536,15 @@ def main(argv: list[str] | None = None) -> int:
                     return EXIT_FAIL
                 continue
             except (OSError, ValueError, KeyError, TypeError, RecursionError, http.client.HTTPException) as e:
+                if spend_res is not None:
+                    spend_res.settle(cost) if called_api else spend_res.release()
                 write_row(lf, {"what": "result", "name": name, "ok": False, "code": e.__class__.__name__})
                 print(f"FAIL {name}: {e.__class__.__name__}: {redact(str(e))[:200]}", flush=True)
                 fails += 1
                 server_errors = 0
                 continue
+            if spend_res is not None:
+                spend_res.settle(cost)
             write_row(lf, {"what": "result", "name": name, "ok": True, "request_id": rid})
             saved += 1
             server_errors = 0
