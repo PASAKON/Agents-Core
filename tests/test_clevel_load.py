@@ -107,7 +107,13 @@ def test_an_unreadable_source_is_an_error_and_not_an_empty_queue(world, monkeypa
     assert out.out == "" and "could not count" in out.err and "secret" not in out.err
 
 
-def test_command_line(world, capsys):
+def test_command_line(world, monkeypatch, capsys):
+    real_count = clevel_load.count
+    monkeypatch.setattr(
+        clevel_load,
+        "count",
+        lambda role, sid, now=None: real_count(role, sid, now=NOW if now is None else now),
+    )
     assert clevel_load.main(["--role", "cto", "--session", SID]) == 0 and capsys.readouterr().out == ""
     for _ in range(3):
         world.letter(1)

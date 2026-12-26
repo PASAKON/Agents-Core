@@ -19,14 +19,17 @@ from __future__ import annotations
 
 import glob
 import json
+import ntpath
 import os
+import posixpath
 import re
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 # A worktree has its own copy of this file; the live checkout is what the rules are about.
-ROOT = Path(str(REPO).split("/worktrees/")[0])
+ROOT = Path(str(REPO).replace("\\", "/").split("/worktrees/")[0])
 HQ = ROOT.parents[1]
+WIN_HQ = r"C:\Users\passg\mooniex"
 BRAIN = Path.home() / ".gemini" / "antigravity-cli" / "brain"
 APP_BRAIN = Path.home() / ".gemini" / "antigravity" / "brain"      # the AGY app's own rooms, on the Mac: read only
 READS = (HQ, Path("/tmp"), BRAIN, APP_BRAIN, BRAIN.parent / "builtin", Path("/usr/share"), Path.home() / ".fonts")
@@ -43,11 +46,30 @@ SECRET = re.compile(
     r"|\.netrc|infisical|rclone\.conf|hosts\.yml|credentials[^/]*\.json|\.credentials\.json|auth\.json"
     r"|[^/]*oauth-token|org-coo\.json|environ|\.codex|\.claude/projects)(/|$)", re.IGNORECASE)
 
+WIN_DENIED_PROGS = frozenset({"powershell", "pwsh", "cmd", "taskkill", "shutdown", "schtasks", "reg"})
+_WIN_UNC_RE = re.compile(r"^([\\/]{2}|\\\?\?\\|//\?\?/)")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"^([A-Za-z]):(/|$)")
+_WIN_BARE_DRIVE_RE = re.compile(r"^([A-Za-z]):(?![/\\]|$)")
+_WIN_GITBASH_DRIVE_RE = re.compile(r"^/([A-Za-z])(/|$)")
+_WIN_SHORT_NAME_RE = re.compile(r"[^/\\]+~[0-9]+", re.IGNORECASE)
+_WIN_MT5_RE = re.compile(r"^c:/program files(?:\s*\(x86\))?/metatrader 5(?:/|$)", re.IGNORECASE)
+_WIN_PROTECTED_RE = re.compile(r"(^|/)(mt5-bt|[^/]*ea-live[^/]*)(/|$)", re.IGNORECASE)
+
 BOX = "bash scripts/paseo/box.sh <<'BOX'\n<your commands>\nBOX"
 CARD = ("If it is really important and no allowed way exists, raise a Run card: bash scripts/hub/org-python.sh "
         "tools/ask_run.py create --help. Otherwise go on without it.")
 HINT = (f" Nobody is asked and the CEO sees no button. Any script, test or build runs in the box, without "
         f"network:\n{BOX}\nDrive is read with: bash scripts/hub/org-python.sh tools/drive_look.py ls|find|get\n{CARD}")
+WIN_HINT = (
+    " Nobody is asked and the CEO sees no button. On Windows the shell is PowerShell 5.1 (not bash): "
+    "use ; (not && or ||), use C:/... paths (not /c/...), and write long commit messages to a file "
+    "in your worktree then commit with git commit -F <file>. Example: "
+    "git -C C:/Users/passg/mooniex/org/worktrees/<name> status ; "
+    "there is no box.sh on Windows, so push your branch and let CI run the tests.\n"
+    f"{CARD}"
+)
+_WIN_CURLY_QUOTES_RE = re.compile(r"[\u2018-\u201b\u201c-\u201e]")
+_WIN_GITBASH_IN_CMD_RE = re.compile(r"(?:^|[\s'\"=])/[a-zA-Z]/|^\s*cd\s+/[a-zA-Z](?:\s|$)")
 
 _BOX = re.compile(r"bash (?:%s/)?scripts/paseo/box\.sh <<'BOX'\n(.*)\nBOX" % re.escape(str(ROOT)), re.DOTALL)
 _QUIET = re.compile(r"(2>&1|(?:2|&|1)?>\s?/dev/null)(?=[\s;|&)]|$)")
@@ -62,6 +84,186 @@ _SHELL_VARS = re.compile(r"(PATH|IFS|HOME|ENV|SHELL|SHELLOPTS|CDPATH|GLOBIGNORE|
 
 class No(Exception):
     """Refused; the text says why."""
+
+
+def _is_nt() -> bool:
+    return os.name == "nt"
+
+
+def _hint(role: str = "") -> str:
+    if _is_nt():
+        return WIN_HINT
+    return re.sub(r"(?<= )(scripts|tools)/", rf"{ROOT}/\1/", HINT) if role == "coo" else HINT
+
+
+def _win_check_raw(path: str) -> None:
+    if not path or "\0" in path:
+        raise No("path could not be read on Windows")
+    if _WIN_UNC_RE.match(path):
+        raise No(f"{path} is a UNC or device path and is refused on Windows")
+    if _WIN_BARE_DRIVE_RE.match(path):
+        raise No(f"{path} is a drive-relative path and is refused on Windows")
+    slash = path.replace("\\", "/")
+    if m := _WIN_DRIVE_PREFIX_RE.match(slash):
+        rest = slash[m.end():]
+    elif m := _WIN_GITBASH_DRIVE_RE.match(slash):
+        rest = slash[m.end():]
+    else:
+        rest = slash
+    if ":" in rest:
+        raise No(f"{path} uses an alternate data stream (:) and is refused on Windows")
+    for part in slash.split("/"):
+        if not part or part in (".", ".."):
+            continue
+        if _WIN_SHORT_NAME_RE.search(part):
+            raise No(f"{path} uses an 8.3 short name and is refused on Windows")
+        if part.endswith((".", " ")):
+            raise No(f"{path} ends with a dot or space and is refused on Windows")
+
+
+def _win_check_forbidden(norm: str, raw: str) -> None:
+    if _WIN_MT5_RE.match(norm) or _WIN_PROTECTED_RE.search(norm):
+        raise No(f"{raw} is a protected MT5/EA path on Windows")
+    if SECRET.search(norm):
+        raise No(f"{raw} can hold a secret")
+
+
+def _win_to_posix_abs(path: str) -> str:
+    """Convert a single absolute Windows/Git-Bash path to lowercase `c:/...` form (no cwd join)."""
+    _win_check_raw(path)
+    slash = path.replace("\\", "/")
+    if m := _WIN_GITBASH_DRIVE_RE.match(slash):
+        slash = f"{m[1].lower()}:/{slash[m.end():]}"
+    elif m := _WIN_DRIVE_PREFIX_RE.match(slash):
+        slash = f"{m[1].lower()}:/{slash[m.end():]}"
+    else:
+        raise No(f"{path} is not an absolute Windows path")
+    # ntpath normalizes repeated slashes and .. segments without touching host POSIX semantics.
+    drive, tail = slash[:2], slash[2:]
+    tail_norm = posixpath.normpath("/" + tail.lstrip("/"))
+    norm = (drive + tail_norm).lower()
+    if len(norm) > 3:
+        norm = norm.rstrip("/")
+    return norm
+
+
+def _win_norm(path: str, cwd: str = "") -> str:
+    _win_check_raw(path)
+    if path == "~" or path.startswith(("~/", "~\\")):
+        home = str(Path.home())
+        _win_check_raw(home)
+        raw = ntpath.join(home, path[2:]) if len(path) > 2 else home
+    else:
+        raw = path
+    slash = raw.replace("\\", "/")
+    if _WIN_GITBASH_DRIVE_RE.match(slash) or _WIN_DRIVE_PREFIX_RE.match(slash):
+        joined = slash
+    else:
+        base = cwd or WIN_HQ
+        _win_check_raw(base)
+        base_norm = _win_to_posix_abs(base)
+        if slash.startswith("/"):
+            joined = base_norm[:2] + slash
+        else:
+            joined = base_norm.rstrip("/") + "/" + slash
+    norm = _win_to_posix_abs(joined)
+    _win_check_forbidden(norm, path)
+    if os.path is ntpath:
+        real_raw = os.path.realpath(norm.replace("/", "\\"))
+        real_norm = _win_to_posix_abs(real_raw)
+        _win_check_forbidden(real_norm, path)
+        return real_norm
+    return norm
+
+
+def _win_in(norm: str, roots: tuple[str, ...]) -> bool:
+    for r in roots:
+        rn = r.rstrip("/")
+        if norm == rn or norm.startswith(rn + "/"):
+            return True
+    return False
+
+
+def _win_parent(norm: str) -> str:
+    parent = posixpath.dirname(norm.rstrip("/"))
+    if re.fullmatch(r"[a-z]:", parent):
+        return parent + "/"
+    return parent
+
+
+def _win_hq() -> str:
+    return _win_to_posix_abs(WIN_HQ)
+
+
+def _win_root() -> str:
+    hq_n = _win_hq()
+    try:
+        r_n = _win_to_posix_abs(str(ROOT))
+        if _win_in(r_n, (hq_n,)):
+            return r_n
+    except No:
+        pass
+    return hq_n + "/org"
+
+
+def _win_check_ps51(text: str) -> None:
+    """Fail-closed PowerShell 5.1 pre-check before split() on Windows."""
+    if "\0" in text:
+        raise No("a zero byte")
+    if "\r" in text:
+        raise No("raw CR is refused in PowerShell 5.1")
+    if _WIN_CURLY_QUOTES_RE.search(text):
+        raise No("curly/smart quotes are refused in PowerShell 5.1; use plain ASCII ' or \"")
+    if '\\"' in text:
+        raise No('escaped double quote (\\") is refused in PowerShell 5.1; write long messages to a file and use -F')
+    if "`" in text:
+        raise No("backtick (`) is refused in PowerShell 5.1")
+    if "--%" in text:
+        raise No("stop-parsing token (--%) is refused in PowerShell 5.1")
+    if "''" in text or '""' in text:
+        raise No("doubled quotes ('' or \"\") are refused in PowerShell 5.1")
+    if "&&" in text or "||" in text:
+        raise No("&& and || are not supported in PowerShell 5.1; use ; instead")
+    if "2>/dev/null" in text or "/dev/null" in text:
+        raise No("2>/dev/null is refused in PowerShell 5.1")
+    if "<<" in text:
+        raise No("heredoc (<<) is refused in PowerShell 5.1; write a file in your worktree instead")
+    if _WIN_GITBASH_IN_CMD_RE.search(text):
+        raise No("Git-Bash path /c/... is refused in PowerShell 5.1 run_command; use C:/... instead")
+    quote: str | None = None
+    for ch in text:
+        if quote is None:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "$":
+                raise No("$ is refused outside single quotes in PowerShell 5.1")
+            elif ch == ",":
+                raise No("unquoted comma is refused in PowerShell 5.1")
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+        else:
+            if ch == "$":
+                raise No("$ is refused outside single quotes in PowerShell 5.1")
+            elif ch == '"':
+                quote = None
+    if quote is not None:
+        raise No("an open quote")
+
+
+def _win_reads() -> tuple[str, ...]:
+    out = [_win_hq()]
+    for p in (BRAIN, APP_BRAIN, BRAIN.parent / "builtin"):
+        try:
+            out.append(_win_to_posix_abs(str(p)))
+        except No:
+            continue
+    return tuple(out)
+
+
+def _win_writes() -> tuple[str, ...]:
+    r = _win_root()
+    return (r + "/worktrees", r + "/docs/plans", r + "/state/ph-briefs")
 
 
 # ---------------------------------------------------------------- reading a command line
@@ -116,6 +318,8 @@ def split(text: str) -> list[tuple[str, list[str], list[str]]]:
                 raise No(f"{by} with nothing in front of it")
             return
         if len(words) == 1 and named and not files and (m := re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", words[0], re.DOTALL)):
+            if _is_nt():
+                raise No(f"{m[1]}=... is not supported in PowerShell 5.1")
             # Remembered only where the shell always sets it: not behind a test, not in a pipe.
             if _SHELL_VARS.fullmatch(m[1]) or m[1] in os.environ or "\0" in m[2]:
                 raise No(f"{m[1]}= cannot be set here")
@@ -152,11 +356,15 @@ def split(text: str) -> list[tuple[str, list[str], list[str]]]:
                 raise No("an open quote")
             i += 1
         elif c == "\\":
-            if i + 1 >= n:
-                raise No("a line that ends with \\")
-            if text[i + 1] != "\n":
-                word = (word or []) + [text[i + 1]]
-            i += 2
+            if _is_nt():
+                word = (word or []) + ["\\"]
+                i += 1
+            else:
+                if i + 1 >= n:
+                    raise No("a line that ends with \\")
+                if text[i + 1] != "\n":
+                    word = (word or []) + [text[i + 1]]
+                i += 2
         elif c in "$`":
             word = word or []
             i = value(i, False)
@@ -230,12 +438,23 @@ def not_family(real: Path) -> None:
 
 def not_above_family(path: str, cwd: str) -> None:
     """For a program that goes through a whole folder."""
+    if _is_nt():
+        norm = _win_norm(path, cwd)
+        sp_n = _win_root().rsplit("/", 2)[0] + "/projects/mooniex/sompong"
+        if any(norm == f or f.startswith(norm + "/") for f in (sp_n + "/state", sp_n + "/work/memory", sp_n + "/work/media")):
+            raise No("the chats of SomPong are below this folder; name a narrower one")
+        return
     real = _real(path, cwd)
     if any(real == f or real in f.parents for f in (Path(os.path.realpath(x)) for x in FAMILY)):
         raise No("the chats of SomPong are below this folder; name a narrower one")
 
 
 def readable(path: str, cwd: str) -> None:
+    if _is_nt():
+        norm = _win_norm(path, cwd)
+        if not _win_in(norm, _win_reads()):
+            raise No(f"{path} is outside the folders you may read")
+        return
     real = _real(path, cwd)
     if SECRET.search(path) or SECRET.search(str(real)):
         raise No(f"{path} can hold a secret")
@@ -248,6 +467,22 @@ COO_FILES = {"", ".md", ".txt", ".json", ".csv", ".html", ".jpg", ".jpeg", ".png
 
 
 def writable(path: str, cwd: str, role: str = "") -> None:
+    if _is_nt():
+        norm = _win_norm(path, cwd)
+        if re.search(r"[*?\[\0]", path):
+            raise No("a file that is written needs its full name")
+        r_root = _win_root()
+        handoff = r_root + "/state/handoff"
+        own = role and _win_parent(norm) == handoff and posixpath.basename(norm).startswith(f"{role.lower()}-")
+        if own and norm.endswith(".md"):
+            return
+        if role == PM_ROLE:
+            raise No("project_manager may only write its own state/handoff/project_manager-*.md note; use tools/pm_pipe.py")
+        if not _win_in(norm, _win_writes()) or norm == r_root + "/worktrees":
+            raise No(f"{path} is not a folder you write in; use worktrees, docs/plans or state/ph-briefs under {WIN_HQ}")
+        if "/.git/" in norm or norm.endswith("/.git"):
+            raise No("git's own files are changed with git only")
+        return
     real = _real(path, cwd)
     if SECRET.search(path) or SECRET.search(str(real)):
         raise No(f"{path} can hold a secret")
@@ -279,9 +514,21 @@ def words_readable(words: list[str], cwd: str, files_only: bool = False) -> None
         if files_only or "\0" in w:
             continue
         value = w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
-        if SECRET.search(value):
+        check_val = value.replace("\\", "/") if _is_nt() else value
+        if SECRET.search(check_val) or (_is_nt() and SECRET.search(check_val.rstrip(". "))):
             raise No(f"{value} can hold a secret")
+        if _is_nt():
+            if (_WIN_UNC_RE.match(value) or _WIN_SHORT_NAME_RE.search(value) or _WIN_BARE_DRIVE_RE.match(value)
+                    or any(p.endswith((".", " ")) for p in check_val.split("/") if p and p not in (".", ".."))):
+                _win_check_raw(value)
+            # Check alternate data streams (any ':' outside a single drive letter).
+            if ":" in (_WIN_DRIVE_PREFIX_RE.sub("", check_val, count=1)):
+                _win_check_raw(value)
         start = re.split(r"[*?\[]", value)[0]       # a glob is judged by the folder it starts in
+        win_path_like = _is_nt() and (bool(_WIN_DRIVE_PREFIX_RE.match(start.replace("\\", "/"))) or "\\" in start)
+        if _is_nt() and (start.startswith(("/", "~")) or win_path_like or ".." in start.replace("\\", "/").split("/")):
+            readable(start, cwd)
+            continue
         # A plain name, or a folder inside it, can still be a link to a place outside.
         there = any(os.path.lexists(os.path.join(cwd, x)) for x in (start, os.path.dirname(start)) if x)
         if start and (start.startswith(("/", "~")) or ".." in start.split("/") or there):
@@ -320,13 +567,23 @@ def _no_pattern(words: list[str]) -> list[str]:
 
 def git(words: list[str], cwd: str, role: str = "") -> None:
     if len(words) > 1 and words[0] == "-C":
-        cwd, words = str(_real(words[1], cwd)), words[2:]
+        if _is_nt():
+            cwd, words = _win_norm(words[1], cwd), words[2:]
+        else:
+            cwd, words = str(_real(words[1], cwd)), words[2:]
     if not words or words[0].startswith("-"):
         raise No("git with a global option")
-    here, verb, rest = Path(os.path.realpath(cwd)), words[0], words[1:]
-    if not _in(here, (HQ,)) or _in(here, (SOMPONG,)):
-        raise No("git runs inside HQ only, and never in the SomPong repo")
-    tree = _in(here, (ROOT / "worktrees",)) and str(here) != os.path.realpath(ROOT / "worktrees")
+    verb, rest = words[0], words[1:]
+    if _is_nt():
+        here_n = _win_norm(cwd)
+        if not _win_in(here_n, (_win_hq(),)):
+            raise No("git runs inside HQ only, and never in the SomPong repo")
+        tree = _win_in(here_n, (_win_root() + "/worktrees",)) and here_n != _win_root() + "/worktrees"
+    else:
+        here = Path(os.path.realpath(cwd))
+        if not _in(here, (HQ,)) or _in(here, (SOMPONG,)):
+            raise No("git runs inside HQ only, and never in the SomPong repo")
+        tree = _in(here, (ROOT / "worktrees",)) and str(here) != os.path.realpath(ROOT / "worktrees")
     line = " ".join(rest)
     if verb in ("status", "log", "show", "diff", "rev-parse", "ls-files", "ls-tree", "grep", "blame", "merge-base",
                 "cat-file", "rev-list", "describe", "shortlog", "check-ignore", "name-rev"):
@@ -335,7 +592,10 @@ def git(words: list[str], cwd: str, role: str = "") -> None:
             _without(rest, ("--open-files-in-pager", "-O"), "git grep")
             rest = _no_pattern(rest)
         for w in rest:      # origin/main:path is a path too
-            words_readable([w, w.rsplit(":", 1)[-1]], cwd)
+            if _is_nt() and _WIN_DRIVE_PREFIX_RE.match(w.replace("\\", "/")):
+                words_readable([w], cwd)
+            else:
+                words_readable([w, w.rsplit(":", 1)[-1]], cwd)
         return
     if role == PM_ROLE:
         raise No(f"project_manager is read-only and cannot run git {verb}")
@@ -349,7 +609,11 @@ def git(words: list[str], cwd: str, role: str = "") -> None:
         return
     if verb == "worktree":
         m = re.fullmatch(r"add( -q)?( --no-checkout)?( -q)? -b (\S+) (\S+) origin/main", line)
-        if m and BRANCH.fullmatch(m[4]) and str(_real(m[5], cwd).parent) == os.path.realpath(ROOT / "worktrees"):
+        if _is_nt():
+            ok_dest = m and _win_parent(_win_norm(m[5], cwd)) == _win_root() + "/worktrees"
+        else:
+            ok_dest = m and str(_real(m[5], cwd).parent) == os.path.realpath(ROOT / "worktrees")
+        if m and BRANCH.fullmatch(m[4]) and ok_dest:
             return
         raise No("a new worktree is: git worktree add -q --no-checkout -b ph/<name> worktrees/<name> origin/main")
     if not tree:
@@ -468,9 +732,14 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
         if words and words[0].startswith("tools."):
             name = words[0].removeprefix("tools.")
     elif words:
-        path = _real(words[0], cwd)
-        if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
-            name = path.stem
+        if _is_nt():
+            path_n = _win_norm(words[0], cwd)
+            if _win_parent(path_n) == _win_root() + "/tools" and path_n.endswith(".py"):
+                name = posixpath.basename(path_n)[:-3]
+        else:
+            path = _real(words[0], cwd)
+            if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
+                name = path.stem
     rest = words[1:]
     if role == PM_ROLE:
         allowed = PM_TOOLS
@@ -500,12 +769,22 @@ def simple(words: list[str], cwd: str, role: str) -> str:
     if words and words[0].startswith("./scripts/"):
         words.insert(0, "bash")
     while words and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        if _is_nt():
+            raise No(f"{words[0].split('=')[0]}=... is not supported in PowerShell 5.1")
         if not re.match(r"(ORG_MESH_DISPATCH|ORG_LIVE_SESSIONS_AGY|TZ|LC_ALL|LANG)=", words[0]):
             raise No(f"{words[0].split('=')[0]}=... in front of a command is for the box")
         words.pop(0)
     if not words:
         return cwd
     prog, rest = words[0], words[1:]
+    if _is_nt():
+        prog_base = re.split(r"[/\\]", prog)[-1].lower()
+        for ext in (".exe", ".cmd", ".bat", ".ps1"):
+            if prog_base.endswith(ext):
+                prog_base = prog_base[:-len(ext)]
+                break
+        if prog_base in WIN_DENIED_PROGS:
+            raise No(f"`{prog[:40]}` is refused on Windows")
     if prog in GREPS | {"diff", "cp"} and any(
             re.match(r"-[A-Za-z]*[rRa]|--(rec|der|dir|arch)", w) or re.match(r"-[A-Za-z]*d", w) for w in rest):
         starts = [re.split(r"[*?\[]", w)[0] or "." for w in (_no_pattern(rest) if prog in GREPS else rest) if w[:1] != "-"]
@@ -518,6 +797,13 @@ def simple(words: list[str], cwd: str, role: str) -> str:
         org_python(rest, cwd, role)
         return cwd
     if prog == "cd":
+        if _is_nt():
+            if len(rest) != 1:
+                raise No("cd goes to one folder inside HQ")
+            norm = _win_norm(rest[0], cwd)
+            if not _win_in(norm, _win_reads()):
+                raise No("cd goes to one folder inside HQ")
+            return norm
         if len(rest) != 1 or not _in(_real(rest[0], cwd), (HQ, BRAIN, APP_BRAIN)):
             raise No("cd goes to one folder inside HQ")
         return str(_real(rest[0], cwd))
@@ -577,9 +863,14 @@ def simple(words: list[str], cwd: str, role: str) -> str:
     elif prog in ("codex", "agy", "claude", "node", "python3", "ffmpeg") and rest in (["--version"], ["-version"], ["-V"]):
         pass
     elif prog == "bash" and rest:
-        script = str(_real(rest[0], cwd))
-        here = os.path.realpath(ROOT) + "/"
-        name = script.removeprefix(here) if script.startswith(here) else ""
+        if _is_nt():
+            script_n = _win_norm(rest[0], cwd) if rest[0] != "-n" else ""
+            here_n = _win_root() + "/"
+            name = script_n.removeprefix(here_n) if script_n.startswith(here_n) else ""
+        else:
+            script = str(_real(rest[0], cwd))
+            here = os.path.realpath(ROOT) + "/"
+            name = script.removeprefix(here) if script.startswith(here) else ""
         if name == "scripts/hub/org-python.sh":
             org_python(rest[1:], cwd, role)
         elif name in SCRIPTS:
@@ -602,9 +893,13 @@ def simple(words: list[str], cwd: str, role: str) -> str:
 def command(text: str, cwd: str, role: str = "") -> None:
     boxed = _BOX.fullmatch(text.strip())
     if boxed and "BOX" not in boxed[1].split("\n"):
+        if _is_nt():
+            raise No("box.sh is not available on Windows")
         if role == PM_ROLE:
             raise No("project_manager cannot run shell builds in box.sh; use tools/pm_pipe.py")
         return
+    if _is_nt():
+        _win_check_ps51(text)
     cmds = split(text)
     if not cmds:
         raise No("an empty command")
@@ -680,11 +975,9 @@ def refusal(name: str, args: dict, cwd: str, role: str = "") -> str | None:
         else:
             raise No(f"the tool {name} is not on the list for rooms")
     except No as why:
-        # The COO's room does not start in this repo.
-        hint = re.sub(r"(?<= )(scripts|tools)/", rf"{ROOT}/\1/", HINT) if role == "coo" else HINT
-        return f"Refused by rule: {why}." + hint
+        return f"Refused by rule: {why}." + _hint(role)
     except Exception as why:  # noqa: BLE001 -- not understood is not allowed
-        return f"Refused by rule: the call could not be read ({type(why).__name__})." + HINT
+        return f"Refused by rule: the call could not be read ({type(why).__name__})." + _hint(role)
     return None
 
 
@@ -692,7 +985,11 @@ def switched_on(environ=os.environ) -> bool:
     """The rule is in force in this room. The COO's user cannot read the flag; coo.sh tells it."""
     if environ.get("CXO_ROLE") == "coo":
         return environ.get("ORG_AGY_NO_PROMPT") == "1"
-    home = Path(environ.get("ORG_PASEO_HOME") or "/opt/mooniex-paseo/home")
+    if _is_nt():
+        local_app = environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        home = Path(environ.get("ORG_PASEO_HOME") or Path(local_app) / "mooniex-paseo" / "home")
+    else:
+        home = Path(environ.get("ORG_PASEO_HOME") or "/opt/mooniex-paseo/home")
     return (home / "org-agy-no-prompt-on").exists()
 
 

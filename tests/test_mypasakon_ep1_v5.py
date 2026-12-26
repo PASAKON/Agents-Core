@@ -4,6 +4,10 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
+
+pytest.importorskip("cv2", reason="cv2 is not installed in CI")
+
 
 def _load_module():
     mod_path = Path(__file__).resolve().parents[1] / "prototypes" / "mypasakon-voice" / "assemble_ep1_v5.py"
