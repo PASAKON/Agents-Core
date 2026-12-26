@@ -28,6 +28,7 @@ improved_by:
   - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 21:54 TH (via COO): a serious complaint in a group first gets a neutral, polite holding reply with a real @mention"}
   - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 22:30 TH: Rebate-Error & Remediation SOP; CEO Q-20261224-1534-3378: Exness partner change sends the channel short link first, the number only as a fallback"}
   - {role: cto, date: "2026-12-25", what: "CEO ruling 2026-12-25 (via COO): the answer for a rebate asked for on an old account opened before the partner move"}
+  - {role: cto, date: "2026-12-26", what: "CEO Card Q-20261226-1644-9e5a: API outage holding ack must say our partner check is down (never blame broker); step-by-step usage/MT5 screenshot help (mask password); deposit/withdrawal broker support + copy-paste draft + follow-up; BL TikTok DM approved /run card-reply pipe"}
 aka: []
 ---
 
@@ -237,6 +238,13 @@ The account-wide 19-digit number files a new port in the default rebate group, w
 3. **The batch move:** ports found in the default group are moved together on a CEO card. Adding ports stops the
    group's automatic pay until the owner confirms it once with an OTP, so never move one port at a time.
 
+### Broker Support, MT5 Help & Partner-Check Outage Ack (CEO `Q-20261226-1644-9e5a`, 2026-12-26)
+
+1. **Partner verification API outage:** When our partner-check API errors or times out, never blame the broker. Send `"ระบบเช็กพาร์ทเนอร์ของเราขัดข้องชั่วคราว"` (1 holding ack, then wait for the verified result).
+2. **Usage / MT5 connection issues:** Help step-by-step and invite screenshots of every step, reminding the customer to mask/hide their password first (never ask for a password, OTP, or key).
+3. **Deposit / withdrawal issues:** Direct the customer to official broker support (XM LINE `@xmsupport`, Exness in-app chatbot type `"ติดต่อแอดมิน"`), draft a copy-pasteable message/email asking only strictly necessary info, and follow up on the outcome.
+4. **Approved BL TikTok DM manual reply card (`/run`):** COS prepares and raises one red Run card via `tools/bl_dm/cli.py` (`python3 -m tools.bl_dm card-reply --conv-id <id> --handle <@handle> --after "<last>" --bubble "<text>" [--raise-card --why "<reason>"]`). Execution (`send-reply --live --from-run-card`) runs only from an approved `/run` card with `BL_DM_LIVE=1` and `<state>/LIVE_APPROVED`, with single-attempt idempotency.
+
 ## The check
 
 Run a 60-second read-through check before shipping any DM prompt, template, or live batch:
@@ -283,3 +291,4 @@ Run a 60-second read-through check before shipping any DM prompt, template, or l
 - 2026-12-19 [MISSING] Codified Shared-Video-Only DM handling (`"แชร์วิดีโอแล้ว"` in Message Requests/Inbox): match shared video via DOM `video_id` or first-frame cover thumbnail against Channel Video Catalog (`cover_text`, `script_summary`, `cta_intent`), open directly with the video's CTA if matched, or reply with the warm safety buffer (`"ขอบคุณสำหรับวิดีโอนะครับ อยากให้แอดมินช่วยอะไรสอบถามได้เลยนะครับ"`) if unrelated/uncertain · evidence: CEO screenshot `2026-12-19 19:13 TH` (`แอคที่แปลว่ามาดหมา`, `มาโนช`) & ruling `19:17 TH` → Spec §1 · status: promoted
 - 2026-12-20 [WRONG] Measured last 68 live LuNar prose bubbles averaged `~30 syllables` (`118.4 chars` ≈ `4.2 mobile lines`), with `79%` hitting `>=3` mobile lines due to redundant filler clauses; codified CEO's 50% conciseness rule (`10–16 syllables` / `1–2 mobile lines` for routine replies, crisp `"ใช่ครับ"` / `"ถูกต้องแล้วครับ"` + `"ติดปัญหาตรงไหนอีกไหมครับ"`, full length reserved for Explanation Mode) and signature final closing (`"ติดปัญหาตรงไหน แจ้งผมได้ตลอดเลยนะครับ"` + `"ยินดีช่วยเหลือครับ"`), plus `@bounh3` `found=true`/cross-check verify rule and Phase 5 `rebate_cycle_complete` goal tracking · evidence: CEO rulings `2026-12-20 00:41–00:42 TH` & live DB audit → Spec header, §3, §4B · status: promoted
 - 2026-12-20 [MISSING] Codified 3-Strike Verification Fail Escalation Gate: Strike 1 fail -> standard taught guidance; Strike 2 fail -> careful double-check of missed steps; Strike 3 fail -> hard stop repeating 'not found', send `"แอดมินขออนุญาตตรวจสอบซักครู่นะครับ ว่าเกิดอะไรขึ้นจริงๆ"`, and escalate immediately to `COO -> CEO` (`escalate_coo_verify_3rd_fail`) so system bugs like `@bounh3` are caught instead of blamed on the trader · evidence: CEO ruling `2026-12-20 00:46 TH` → Spec §3 · status: promoted
+- 2026-12-26 [MISSING] Codified CEO Card `Q-20261226-1644-9e5a`: our-side partner API outage wording (`ระบบเช็กพาร์ทเนอร์ของเราขัดข้องชั่วคราว`), step-by-step usage/MT5 screenshot help (mask password), deposit/withdrawal support (XM `@xmsupport`, Exness `ติดต่อแอดมิน`, copy-paste draft asking strictly necessary info only, outcome follow-up), and BL TikTok DM approved `/run` reply card pipe (`card-reply` / `send-reply --live --from-run-card`) · evidence: CEO ruling `Q-20261226-1644-9e5a` (2026-12-26) → Spec §3 · status: promoted

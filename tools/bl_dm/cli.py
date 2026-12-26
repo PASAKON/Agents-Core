@@ -32,7 +32,9 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -77,7 +79,11 @@ from tools.bl_dm.ledger import (
     utc_now_iso,
 )
 from tools.bl_dm.lunar import (
+    BANNED_SOCIAL_GLYPHS,
+    DOMAIN_OR_URL_RE,
+    EMOJI_RE,
     STANDALONE_COPYABLE_BUBBLE_RE,
+    _states_a_percentage,
     clean_bubble_text,
     extract_conversation_facts,
     group_turns,
@@ -1068,9 +1074,284 @@ DEFAULT_DM_TYPING_SETTLE_SECONDS = 75.0
 DM_HOLDING_SILENCE_SECONDS = 3 * 3600
 DM_NEAR_DUPLICATE_RATIO = 0.78
 _DM_HOLDING_ACK_RE = re.compile(
-    r"(?:เดี๋ยวแอดมินตรวจสอบ|ขอเช็คให้ก่อน|ขอเช็กให้ก่อน|กำลังตรวจสอบให้|แอดมินขอตรวจสอบ|แอดมินขออนุญาตตรวจสอบ|รอแอดมินตรวจสอบ|ตรวจสอบการผูกพาร์ทเนอร์แล้วแจ้งผลกลับ)",
+    r"(?:เดี๋ยวแอดมินตรวจสอบ|ขอเช็คให้ก่อน|ขอเช็กให้ก่อน|กำลังตรวจสอบให้|แอดมินขอตรวจสอบ|แอดมินขออนุญาตตรวจสอบ|รอแอดมินตรวจสอบ|ตรวจสอบการผูกพาร์ทเนอร์แล้วแจ้งผลกลับ|ระบบเช็กพาร์ทเนอร์ของเราขัดข้องชั่วคราว)",
     re.IGNORECASE,
 )
+
+
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+# 4b. APPROVED MANUAL REPLY CARD (`card-reply` / `send-reply` for COS via `/run`)
+# ═══════════════════════════════════════════════════════════════════════════════════════════════
+APPROVED_REPLY_MAX_BUBBLES = 6
+APPROVED_REPLY_MAX_CHARS = 300
+APPROVED_REPLY_CARD_TIMEOUT_S = 300
+
+
+def check_approved_reply_args(
+    *,
+    conv_id: str | None,
+    handle: str | None,
+    bubbles: Sequence[str],
+) -> str:
+    """Validate manual approved BL TikTok DM reply inputs (empty string = OK)."""
+    cid = str(conv_id or "").strip()
+    h = _clean_handle(handle)
+    if not cid and not h:
+        return "at least one of --conv-id or --handle is required"
+    if not 1 <= len(bubbles) <= APPROVED_REPLY_MAX_BUBBLES:
+        return f"1 to {APPROVED_REPLY_MAX_BUBBLES} --bubble arguments are required"
+    for idx, raw in enumerate(bubbles, 1):
+        b = str(raw or "")
+        if not b or b != b.strip():
+            return f"bubble {idx} must be non-empty with no leading or trailing whitespace"
+        if "\n" in b or "\r" in b:
+            return f"bubble {idx} must be a single line (use separate --bubble flags for multi-bubble sends)"
+        if len(b) > APPROVED_REPLY_MAX_CHARS:
+            return f"bubble {idx} exceeds {APPROVED_REPLY_MAX_CHARS} chars ({len(b)})"
+        if any(ord(c) < 32 for c in b) or any(0x202A <= ord(c) <= 0x202E or 0x2066 <= ord(c) <= 0x2069 for c in b):
+            return f"bubble {idx} holds a hidden control character"
+        if EMOJI_RE.search(b):
+            return f"bubble {idx} contains an emoji"
+        if DOMAIN_OR_URL_RE.search(b):
+            return f"bubble {idx} contains a URL or domain (blocked server-side in TikTok DM)"
+        if _states_a_percentage(b):
+            return f"bubble {idx} states a percentage rate"
+        for g in BANNED_SOCIAL_GLYPHS:
+            if g in b:
+                return f"bubble {idx} contains banned glyph U+{ord(g):04X}"
+    return ""
+
+
+def approved_reply_key(
+    *,
+    channel_slug: str,
+    conv_id: str | None,
+    handle: str | None,
+    after: str | None,
+    bubbles: Sequence[str],
+) -> str:
+    payload = [
+        str(channel_slug or "").strip().lower(),
+        str(conv_id or "").strip(),
+        _clean_handle(handle),
+        str(after or "").strip(),
+        *[str(b) for b in bubbles],
+    ]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
+def claim_approved_reply(key: str, state_dir: str | Path) -> Path:
+    """Record a single-attempt claim before sending so a retried card never double-sends."""
+    root = Path(state_dir) / "approved_replies"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = root / key
+    try:
+        target.mkdir(mode=0o700)
+    except FileExistsError:
+        raise DmRefused(
+            "already_attempted",
+            f"approved reply {key} was already attempted once; read the thread before writing a new one",
+        ) from None
+    return target
+
+
+def build_send_reply_command(
+    *,
+    channel_slug: str,
+    conv_id: str | None,
+    handle: str | None,
+    after: str | None,
+    bubbles: Sequence[str],
+    folder: str = "auto",
+    allow_after_out: bool = False,
+) -> str:
+    """Render the exact quoted `/run` card command so the CEO inspects every bubble before tapping."""
+    words = [
+        ".venv/bin/python",
+        "-m",
+        "tools.bl_dm",
+        "send-reply",
+        f"--channel={channel_slug}",
+    ]
+    cid = str(conv_id or "").strip()
+    h = _clean_handle(handle)
+    aft = str(after or "").strip()
+    if cid:
+        words.append(f"--conv-id={cid}")
+    if h:
+        words.append(f"--handle={h}")
+    if aft:
+        words.append(f"--after={aft}")
+    if folder and folder != "auto":
+        words.append(f"--folder={folder}")
+    if allow_after_out:
+        words.append("--allow-after-out")
+    for b in bubbles:
+        words.append(f"--bubble={b}")
+    words.extend(["--live", "--from-run-card"])
+    return f"cd {REPO_ROOT} && BL_DM_LIVE=1 " + " ".join(shlex.quote(w) for w in words)
+
+
+def _fit_card_text(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def build_approved_reply_ask_run_argv(
+    *,
+    channel_slug: str,
+    conv_id: str | None,
+    handle: str | None,
+    after: str | None,
+    bubbles: Sequence[str],
+    why: str,
+    folder: str = "auto",
+    allow_after_out: bool = False,
+) -> list[str]:
+    """Build `tools/ask_run.py create` argv for one red TikTok DM reply card without executing it."""
+    cmd = build_send_reply_command(
+        channel_slug=channel_slug,
+        conv_id=conv_id,
+        handle=handle,
+        after=after,
+        bubbles=bubbles,
+        folder=folder,
+        allow_after_out=allow_after_out,
+    )
+    target = f"@{_clean_handle(handle)}" if _clean_handle(handle) else str(conv_id or "").strip()
+    return [
+        sys.executable,
+        str(REPO_ROOT / "tools" / "ask_run.py"),
+        "create",
+        "--host", "contabo",
+        "--risk", "red",
+        "--timeout", str(APPROVED_REPLY_CARD_TIMEOUT_S),
+        "--no-spend", "approved TikTok DM reply; spends nothing",
+        "--what", _fit_card_text(f"ส่ง TikTok DM ตอบ {target}", 40),
+        "--does", _fit_card_text(f"{len(bubbles)} ข้อความ - อ่านเต็มในคำสั่งด้านล่าง", 70),
+        "--impact", _fit_card_text("ลูกค้าเห็นข้อความทันที", 70),
+        "--why", why.strip(),
+        "--expected", "ส่งครบและบันทึกลง ledger แล้ว",
+        "--command", cmd,
+    ]
+
+
+def run_approved_reply(
+    *,
+    channel: ChannelSettings,
+    state_dir: str | Path,
+    ledger: DMLedger,
+    browser: Any,
+    conv_id: str | None,
+    handle: str | None,
+    after: str | None,
+    bubbles: Sequence[str],
+    folder: str = "auto",
+    allow_after_out: bool = False,
+    live: bool = False,
+    from_run_card: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Send ONE approved manual reply on TikTok DM (`dry-run` unless `--live --from-run-card` + live gate)."""
+    err = check_approved_reply_args(conv_id=conv_id, handle=handle, bubbles=bubbles)
+    if err:
+        raise ValueError(err)
+
+    cid = str(conv_id or "").strip()
+    h = _clean_handle(handle)
+    aft = str(after or "").strip()
+    parts = [str(b) for b in bubbles]
+    key = approved_reply_key(
+        channel_slug=channel.slug,
+        conv_id=cid,
+        handle=h,
+        after=aft,
+        bubbles=parts,
+    )
+
+    if live:
+        if not from_run_card:
+            raise LiveGateBlocked("send-reply --live runs ONLY from an approved /run reply card (--from-run-card)")
+        ok, refusal = check_live_gate(state_dir, dict(env) if env is not None else None)
+        if not ok:
+            raise LiveGateBlocked(refusal)
+        claim_path = Path(state_dir) / "approved_replies" / key
+        if claim_path.exists():
+            raise DmRefused(
+                "already_attempted",
+                f"approved reply {key} was already attempted once; read the thread before writing a new one",
+            )
+
+    if aft:
+        state = (
+            browser.read_conversation(cid, allow_unread=bool(live), folder=folder)
+            if cid
+            else browser.read_thread(h)
+        )
+        if state.exists is None:
+            raise DmRefused("unreadable", state.detail or "the thread could not be read")
+        last_txt = (state.messages[-1].text or "").strip() if state.messages else ""
+        if " ".join(last_txt.split()) != " ".join(aft.split()):
+            raise DmRefused(
+                "last_message_changed",
+                f"the last message in the room changed (seen {last_txt[:80]!r}, expected {aft[:80]!r})",
+            )
+
+    if not live or getattr(browser, "dry_run", True):
+        return {
+            "channel": channel.slug,
+            "key": key,
+            "conv_id": cid,
+            "handle": h,
+            "parts": parts,
+            "sent_parts": 0,
+            "status": "dry_run",
+            "command": build_send_reply_command(
+                channel_slug=channel.slug,
+                conv_id=cid,
+                handle=h,
+                after=aft,
+                bubbles=parts,
+                folder=folder,
+                allow_after_out=allow_after_out,
+            ),
+        }
+
+    claim_approved_reply(key, state_dir)
+    send_res = (
+        browser.reply_conversation(cid, parts, folder=folder, allow_after_out=allow_after_out)
+        if cid
+        else browser.send_dm(h, parts, allow_existing=True, allow_after_out=allow_after_out)
+    )
+    eff_handle = _clean_handle(send_res.get("handle") or h) or f"conv:{cid}"
+    _record_plan(
+        ledger,
+        {
+            "user_handle": eff_handle,
+            "conv_id": cid,
+            "intent": "approved_reply",
+            "first_message_text": "\n".join(parts),
+            "parts": parts,
+            "reply_kind": "approved_run_card_reply",
+            "broker": "",
+        },
+        mode="defense",
+        first_message=False,
+        status=str(send_res.get("status") or "sent"),
+    )
+    return {
+        "channel": channel.slug,
+        "key": key,
+        "conv_id": cid,
+        "handle": eff_handle,
+        "parts": parts,
+        "sent_parts": int(send_res.get("sent_parts") or 0),
+        "status": str(send_res.get("status") or "sent"),
+        **(
+            {"blocked_bubbles": list(send_res["blocked_bubbles"])}
+            if send_res.get("blocked_bubbles")
+            else {}
+        ),
+    }
 
 
 def _is_near_duplicate_dm_outbound(
@@ -3954,6 +4235,40 @@ def build_parser() -> argparse.ArgumentParser:
     ec.add_argument("--case-root", default=None, help="override destination root (default: /var/lib/org-care-cases)")
     ec.add_argument("--apply", action="store_true", help="write case folders (default: dry-run)")
 
+    card_reply = sub.add_parser(
+        "card-reply",
+        help="validate and print (or raise) a /run reply card command for a BL TikTok DM (sends nothing)",
+    )
+    _add_common(card_reply)
+    card_reply.add_argument("--conv-id", default="", help="target conversation data-conv-id")
+    card_reply.add_argument("--handle", default="", help="target TikTok handle (@ optional)")
+    card_reply.add_argument("--after", default="", help="expected last message in the room before sending")
+    card_reply.add_argument("--folder", choices=("auto", "inbox", "requests"), default="auto")
+    card_reply.add_argument("--allow-after-out", action="store_true",
+                            help="allow sending even if the last message in the thread is ours")
+    card_reply.add_argument("--bubble", action="append", required=True,
+                            help="one single-line bubble (repeatable, 1-6 bubbles, <=300 chars each)")
+    card_reply.add_argument("--raise-card", action="store_true",
+                            help="raise a red Run Inbox card via tools/ask_run.py (requires --why)")
+    card_reply.add_argument("--why", default="", help="one-line reason shown on the Run card")
+
+    send_reply = sub.add_parser(
+        "send-reply",
+        help="send one approved TikTok DM reply (dry-run by default; --live requires --from-run-card + live gate)",
+    )
+    _add_common(send_reply)
+    send_reply.add_argument("--conv-id", default="", help="target conversation data-conv-id")
+    send_reply.add_argument("--handle", default="", help="target TikTok handle (@ optional)")
+    send_reply.add_argument("--after", default="", help="expected last message in the room before sending")
+    send_reply.add_argument("--folder", choices=("auto", "inbox", "requests"), default="auto")
+    send_reply.add_argument("--allow-after-out", action="store_true",
+                            help="allow sending even if the last message in the thread is ours")
+    send_reply.add_argument("--bubble", action="append", required=True,
+                            help="one single-line bubble (repeatable, 1-6 bubbles, <=300 chars each)")
+    send_reply.add_argument("--from-run-card", action="store_true",
+                            help="must be set when invoked from an approved /run reply card")
+    send_reply.add_argument("--live", action="store_true", help="actually send (needs --from-run-card + live gate)")
+
     return parser
 
 
@@ -4035,6 +4350,111 @@ def main(argv: list[str] | None = None) -> int:
         with _open_ledger() as ledger:
             _print(backfill_broker_labels(ledger, apply=bool(args.apply)))
         return EXIT_OK
+
+    if args.command == "card-reply":
+        err = check_approved_reply_args(
+            conv_id=args.conv_id,
+            handle=args.handle,
+            bubbles=args.bubble,
+        )
+        if err:
+            _print({"error": f"REFUSED: {err}"})
+            return EXIT_ERROR
+        cmd = build_send_reply_command(
+            channel_slug=channel.slug,
+            conv_id=args.conv_id,
+            handle=args.handle,
+            after=args.after,
+            bubbles=args.bubble,
+            folder=args.folder,
+            allow_after_out=bool(args.allow_after_out),
+        )
+        key = approved_reply_key(
+            channel_slug=channel.slug,
+            conv_id=args.conv_id,
+            handle=args.handle,
+            after=args.after,
+            bubbles=args.bubble,
+        )
+        if args.raise_card:
+            why_raw = str(args.why or "")
+            if not why_raw.strip() or "\n" in why_raw or "\r" in why_raw:
+                _print({"error": "REFUSED: --why must be a non-empty single line"})
+                return EXIT_ERROR
+            argv_run = build_approved_reply_ask_run_argv(
+                channel_slug=channel.slug,
+                conv_id=args.conv_id,
+                handle=args.handle,
+                after=args.after,
+                bubbles=args.bubble,
+                why=why_raw,
+                folder=args.folder,
+                allow_after_out=bool(args.allow_after_out),
+            )
+            cp = subprocess.run(argv_run, capture_output=True, text=True, timeout=60, check=False)
+            if cp.returncode != 0:
+                _print({"error": f"ask_run failed ({cp.returncode}): {(cp.stderr or cp.stdout).strip()}"})
+                return EXIT_ERROR
+            out_txt = (cp.stdout or "").strip()
+            m_run = re.search(r"RUN-\d{8}-\d{4}-[0-9a-f]{4}", out_txt)
+            _print({"key": key, "card_id": m_run.group(0) if m_run else out_txt, "command": cmd})
+            return EXIT_OK
+        _print({"key": key, "command": cmd})
+        return EXIT_OK
+
+    if args.command == "send-reply":
+        err = check_approved_reply_args(
+            conv_id=args.conv_id,
+            handle=args.handle,
+            bubbles=args.bubble,
+        )
+        if err:
+            _print({"error": f"REFUSED: {err}"})
+            return EXIT_ERROR
+        if args.live:
+            if not args.from_run_card:
+                _print({"error": "live refused: send-reply --live runs ONLY from an approved /run reply card (--from-run-card)"})
+                return EXIT_LIVE_REFUSED
+            ok, refusal = check_live_gate(args.state_dir)
+            if not ok:
+                _print({"error": f"live refused: {refusal}"})
+                return EXIT_LIVE_REFUSED
+        with _open_ledger() as ledger:
+            browser = _build_browser(args, config)
+            try:
+                out = run_approved_reply(
+                    channel=channel,
+                    state_dir=args.state_dir,
+                    ledger=ledger,
+                    browser=browser,
+                    conv_id=args.conv_id,
+                    handle=args.handle,
+                    after=args.after,
+                    bubbles=args.bubble,
+                    folder=args.folder,
+                    allow_after_out=bool(args.allow_after_out),
+                    live=bool(args.live),
+                    from_run_card=bool(args.from_run_card),
+                )
+                _print(out)
+                return EXIT_OK
+            except HomeLockHeld as exc:
+                _print({"error": f"HomeLockHeld: {exc}"})
+                return EXIT_LOCK_HELD
+            except HomeLockHubError as exc:
+                _print({"error": f"HubError: {exc}"})
+                return EXIT_ERROR
+            except LiveGateBlocked as exc:
+                _print({"error": str(exc)})
+                return EXIT_LIVE_REFUSED
+            except (SignedOut, VerificationWall) as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}"})
+                return EXIT_SIGNED_OUT
+            except (DmRefused, ValueError, NeverClick, PaceBlocked) as exc:
+                _print({"error": f"{type(exc).__name__}: {exc}"})
+                return EXIT_ERROR
+            finally:
+                browser.close()
 
     if args.command == "export-cases":
         case_root = Path(args.case_root) if args.case_root else None
