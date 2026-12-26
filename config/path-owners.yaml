@@ -77,12 +77,10 @@ CookieRun:
   - docs/ops/briefs/cookierun-*                  # hits-overflow cap brief
   - docs/ops/contabo-hq-migration-note-cookierun-teachers.md   # teacher data move note
   - .claude/skills/CTO_Knowledge_CookieRun_Labeling/**   # labelling skill
-  - .claude/skills/cookierun-labeling/**         # labelling skill (short name)
   - state/winbox-blueprint-*/tasks/*CookieRun*   # winbox scheduled tasks of the bot
 
 BlackLiquidity:
   - .claude/skills/*BlackLiquidity*/**           # cut, Jev editor, script, workflow skills
-  - .claude/skills/blackliquidity-*/**           # short-name skills
   - scripts/bl_*.py                              # check, compose, EDL
   - scripts/bl-tiktok/**                         # TikTok ops scripts
   - tests/test_bl_*.py                           # BL tests

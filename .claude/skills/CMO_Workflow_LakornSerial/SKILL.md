@@ -55,12 +55,12 @@ it re-states in dialogue what the viewer needs from earlier EPs (story rules: CM
    while writing, not at the edit: the narrator's six lines (ilag BRAND.md §The hook) with the shot under each line,
    every line paid off later in the EP. Lint: `tools/shotsheet_lint.py`.
    [SUPERSEDED 2026-10-26] Pick the 3-second hook line while writing.
-2. **Pre-scan the dialogue for Flow's filter** before any credit (CTO_Flow_Omni1.1_Ops). Film 5 field data: lines
+2. **Pre-scan the dialogue for Flow's filter** before any credit (CMO_Knowledge_Flow_Omni1.1). Film 5 field data: lines
    with บัญชี / เปิดบัญชี / ยืมชื่อ / ค่าหัว / ค่าแผงค้าง, a scam caller's instructions ("โทรไปบอกว่า…พัวพันคดี"),
    gambling ("ติดพนันบอล") and a stated amount inside a scam call were refused; a refused generation is never
    charged. Rewrite, keep a list, report the rewrites afterwards.
 3. **Plates** (free, ChatGPT on winbox :9224) → **one 360p test round** (≤20 cr) → **shoot 720p** on winbox Flow
-   :9226 with the pc-lease (winbox-pc-lease). Log every spend: `tools/credit_ledger.py`.
+   :9226 with the pc-lease (ALL_Rules_Winbox_PCLease). Log every spend: `tools/credit_ledger.py`.
 4. **QC** each clip: `tools/film_transcript.py <dir> --lang th` (script coverage per shot) +
    `tools/burned_text_scan.py <dir>`; look at frames only to confirm a flagged defect (CMO_Gate_Flow_Omni1.1_FilmQC).
    Keep the **NG bank**: every funny failed take gets one line in the EP folder's `ng-bank.md` (shot id, what the AI got wrong, keep/drop) instead of being thrown away. It feeds the NG gag and the blooper reel.

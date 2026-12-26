@@ -1,6 +1,6 @@
 ---
 name: CTO_ILAG_LakornTheme
-description: "ILAG ละครสั้นคุณธรรม theme: gold, white, black (CEO 2026-10-26); tools/ilag_theme.py still draws old navy. Daily 'รู้หรือไม่?' poster (ChatGPT, 4:5, Page logo footer) and 15-30 s Story/end card. Trigger: /CTO_ILAG_LakornTheme, 'รู้หรือไม่', 'โปสเตอร์ความรู้', 'โพสความรู้', 'Story', 'สตอรี่', 'การ์ดท้ายคลิป', 'end card', 'ธีมช่อง', 'ธีมน้ำเงินทอง', 'Keep Theme'. Do NOT design a new look, local text composite or free-hand image prompt. Episode covers: CTO_ChatGPT-Image_LakornCover."
+description: "ILAG ละครสั้นคุณธรรม theme: gold, white, black (CEO 2026-10-26); tools/ilag_theme.py still draws old navy. Daily 'รู้หรือไม่?' poster (ChatGPT, 4:5, Page logo footer) and 15-30 s Story/end card. Trigger: /CTO_ILAG_LakornTheme, 'รู้หรือไม่', 'โปสเตอร์ความรู้', 'โพสความรู้', 'Story', 'สตอรี่', 'การ์ดท้ายคลิป', 'end card', 'ธีมช่อง', 'ธีมน้ำเงินทอง', 'Keep Theme'. Do NOT design a new look, local text composite or free-hand image prompt. Episode covers: CMO_Procedure_ChatGPTImage_LakornCover."
 created_by: agent
 author: {role: cto, date: "2026-09-28"}
 audience: [cto, browser_operator, developer]
@@ -152,7 +152,7 @@ Comment 2: `อยากฟังเรื่องไหนต่อ คอม�
 
 ## When NOT to invoke
 
-- An episode cover or thumbnail: `CTO_ChatGPT-Image_LakornCover`.
+- An episode cover or thumbnail: `CMO_Procedure_ChatGPTImage_LakornCover`.
 - BLACK LIQUIDITY / MYPASAKON / TRADER UNCUT: other channels, other looks.
 - ILAG festival films (Do Not Disturb, Sorry Sir): their Poster/ rules.
 

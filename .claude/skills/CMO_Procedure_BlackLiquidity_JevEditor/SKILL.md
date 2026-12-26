@@ -177,7 +177,7 @@ labels. More raw data alone does not help; irrelevant detail measured worse (ALL
    default `en` state or for `bl.entry` — `recommend_gate` returned `NONE`
    for both (a maximally-confident 1.00 `bl.entry` answer was still wrong).
    `bl.beat` with `--state-lang=th` has a measured safe gate of **0.95**,
-   not the jev-ops-borrowed 0.7 default — but at 0.95 it flags ~95% of a
+   not the 0.7 default borrowed from ALL_Knowledge_Jev — but at 0.95 it flags ~95% of a
    real episode (RUNLOG.md), and 42% raw accuracy is still well under
    ALL_Knowledge_Jev' own "rewrite criteria if < 90%" bar. `bl.focus_device`/
    `bl.focus_target`/`bl.highlight_word`/`bl.text_slot` remain unmeasured
