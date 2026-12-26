@@ -2722,7 +2722,7 @@ class BlDmBrowser:
                               continue;
                             }
                             const cards = [...it.querySelectorAll('[data-e2e="dm-new-image-card"] img[src]')];
-                            const imgs = cards.length ? cards : [...it.querySelectorAll('img[src]')].filter(im => !/avatar/i.test(im.className || ''));
+                            const imgs = cards.length ? cards : [...it.querySelectorAll('img[src]')].filter(im => !/avatar/i.test(im.className || '') && !im.closest('[data-e2e="chat-avatar"], a[href*="/@"]'));
                             for (const im of imgs) {
                               peerImgs.push(im);
                             }

@@ -333,6 +333,9 @@ def test_send_reply_guards_dry_run_stale_after_and_idempotency(tmp_path: Path, m
                 env={"BL_DM_LIVE": "1"},
             )
 
+        ledger.upsert_conversation("demo_trader", external_id="77001", stage="replied")
+        ledger.mark_needs_human("demo_trader", "account_issue")
+
         # First live send succeeds and records to ledger
         b_live = _FakeReplyBrowser(dry_run=False, last_text="สวัสดีครับ")
         res_live = cli.run_approved_reply(
@@ -351,6 +354,8 @@ def test_send_reply_guards_dry_run_stale_after_and_idempotency(tmp_path: Path, m
         assert res_live["status"] == "sent"
         assert res_live["sent_parts"] == 1
         assert len(b_live.calls) == 1
+        # the human answer closes the escalation, so the customer's next picture is captured again
+        assert ledger.get_conversation(user_handle="demo_trader")["needs_human"] == 0
 
         # Second attempt with same payload is blocked by single-attempt claim
         with pytest.raises(DmRefused, match="already_attempted"):
@@ -393,3 +398,8 @@ def test_lock_refusal_does_not_use_up_the_single_attempt(tmp_path, monkeypatch) 
 def test_card_command_names_a_lock_owner() -> None:
     cmd = cli.build_send_reply_command(channel_slug="black_liquidity", conv_id="0:1:2:3", handle="x", after=None, bubbles=["ok"])
     assert "ORG_SESSION_ID=run-card-bl-dm" in cmd and "--lock-wait=240" in cmd
+
+
+def test_peer_image_capture_skips_the_profile_picture() -> None:
+    src = (Path(cli.__file__).parent / "browser.py").read_text(encoding="utf-8")
+    assert "!im.closest('[data-e2e=\"chat-avatar\"]" in src or 'closest(\'[data-e2e="chat-avatar"]' in src
