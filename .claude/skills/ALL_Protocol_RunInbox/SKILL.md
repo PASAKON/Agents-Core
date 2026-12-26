@@ -7,6 +7,7 @@ description: "PROTOCOL — Run Inbox (terminal.mooniex.com/run): CEO taps one ex
 created_by: agent
 author: {role: cto, date: "2026-09-25"}
 improved_by:
+  - {role: cto, date: "2026-12-26", what: "delivery=wake|quiet (--quiet) per-card callback mode, copy_post & client_copy templates, operator-Cancel=quiet rule, and 5-CXO wake/quiet rulebook (O-20261226-1936-a1a1)"}
   - {role: cto, date: "2026-11-02", what: "Mac Run Inbox P2 live (RUN_PEER_EXECUTOR=1 on Mac, RUN_PEER_DISPATCH=mac-3ecb3784 on Contabo, docs/reports/hostspawn-mac-p2/REPORT.md)"}
   - {role: cto, date: "2026-10-30", what: "question cards at once, even when the CEO is in the chat; a Stop hook enforces it (CEO ruling)"}
   - {role: developer, date: "2026-10-27", what: "waiting on a card is the background wait or the mailbox letter, never a timer (IRON-RULES §64, task-375ec9e9)"}
@@ -50,6 +51,8 @@ Pass `--template <id> --fields '<json>'` on `tools/ask_run.py create|ask` (or `t
 | Grant permission | `grant` | `title`, `can_do`, `must_ask` | `until` |
 | Login / secret entry | `login` | `title`, `account`, `method` | `note` |
 | Read-only check | `readonly` | `title`, `duration` | `note` |
+| TikTok Copy & Post (Stage 3) | `copy_post` | `title`, `channel`, `episode`, `timing_post`, `caption_text` | `publish_id`, `media_url` |
+| Client delivery copy | `client_copy` | `title`, `client_name`, `episode`, `video_drive_url`, `cover_drive_url`, `copy_text` | `media_url` |
 | Other (max 2 kit pieces) | `custom` | `title`, `pieces`, `reason` | — |
 
 `custom` piece `kind` values: `number_bar`, `before_after`, `chat`, `checks`, `media`, `table`.
@@ -193,6 +196,23 @@ card red).
     27 Oct PH#d5e and PH#47c, whose result letters sat unread for hours.
   - winbox and the Mac get no wake from the Contabo Console yet (HostSpawn phase 2), so a session there still
     reads its RUN letter at its next prompt.
+
+### Wake vs Quiet delivery (`--delivery wake|quiet`, `--quiet`) — 5-CXO Rulebook (CEO 2026-12-26)
+
+Pass `--quiet` (or `--delivery quiet`; default is `wake`) on `tools/ask_run.py create` or `tools/ask_run.py ask` when the card's normal completion is an acknowledgement or self-contained step that needs no immediate next LLM turn:
+- **`quiet` (`0` wake tokens):** Console writes the result/answer letter into `state/inbox/<box>/` with `kind: "fyi"` and `quiet: true` (including any comment the CEO wrote on Confirm) without calling `wakeMailbox()`, and `lib/mailbox.py` + `tools/escalation_watch.py` keep the box asleep. `scripts/hook-inbox.py` batch-drains all queued quiet receipts and CEO comments together in one block on the session's next natural wake.
+- **HARD global rules (CEO 2026-12-26, `O-20261226-1936-a1a1`):**
+  1. **Operator Cancel on `/run` is ALWAYS `quiet` (`wake: false`, `kind: "fyi"`, `quiet: true`)** across every template (question, idle command card, and cancelled running command card). Why hard: cancelling an unwanted card needs no immediate LLM wake turn.
+  2. **Safety overrides ALWAYS `wake` even on a `--quiet` card:** command `failed`, command `denied` / `ตอบกลับผู้ส่ง`, operator `ถามกลับ`, and question `ขอรอบใหม่` (`redo: true`) always force `wake: true` so failures, spend-reservation releases, and revision notes never sit silent.
+- **Per-lane default mapping (agreed across CTO, CMO, COO, CFO, CGO on 2026-12-26):**
+
+| Lane | Use `wake` (default — immediate next turn needed) | Use `--quiet` (batch-drained on next turn, `0` wake tokens) |
+|---|---|---|
+| **CTO** | `ask`/`pick` architecture decisions, `login`/`grant` unblocking an active build, `deploy`/`update` when an immediate post-deploy check is chained | Self-contained `delete` (disk cache/worktree sweeps), standalone `update`/`readonly` exiting `0` with no chained step |
+| **CMO** | Stage 1 video/audio `review` (`mooniex_poster.py` Stage 2 TikTok Draft OK/FAIL wakes CMO), `spend`/`grant` paid generation approvals, `ask`/`pick` creative choices | Stage 3 TikTok `copy_post` Confirm (`ยืนยันโพสต์แล้ว`, 2 buttons: Save Cover + Copy Caption), Client `client_copy` Confirm (`ยืนยันส่งแล้ว`, 1 button: pure `1 EP = 1 card` payload, pipe `client-copy-card` in `config/org-pipes.yaml`), completed episode Drive archive cleanup |
+| **COO** | `payout` (ALWAYS `wake` to send customer receipt & close case within SLA), `reply` (`--check` and live cases with next steps), `partner` campaign binding, `ask`/`pick`, pre-step `readonly` | Daily routine `post` finishing in 1 card (e.g. TikTok Story Draft), single-turn final `reply` with no follow-up, self-contained `delete`/`update` housekeeping, status-only `readonly` |
+| **CFO** | `payout` (ALWAYS `wake` to record cash-out & prevent duplicate transfer), `spend`/`grant` unblocking a waiting job, `ask` budget/policy rulings | Routine `readonly` balance/audit pulls, self-contained `update` snapshot/feed refreshes exiting `0` |
+| **CGO** | `ask`/`pick` A/B or topic rulings blocking dispatch, `login`/`grant` Studio/API auth, `readonly` when a live handoff is actively waiting on that JSON | Routine/scheduled `readonly` & `update` metrics pulls writing to `state/cgo/` (`bl_studio_pull`, YouTube snapshots, doc exports), post-experiment archive cards |
 - Error ID = the card id `RUN-YYYYMMDD-HHMM-xxxx`. Details on the hub: Console
   `node scripts/run-error.js RUN-…` (who / when / host / sha256 / exit / stage — never output or stdin).
 
