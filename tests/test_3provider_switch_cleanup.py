@@ -96,9 +96,14 @@ def test_clean_smoke_workspaces_fails_closed_when_list_fails(monkeypatch: pytest
 def test_step_b_finally_cleans_workspace_on_pass_and_on_exception(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    import tools
+    import tools.paseo_ph  # simulate earlier tests having bound tools.paseo_ph
+
     mod = _load_mod()
     fake_paseo_ph = SimpleNamespace(_cli=lambda: "/usr/bin/paseo", home=lambda: tmp_path / "paseo-home")
     monkeypatch.setitem(sys.modules, "tools.paseo_ph", fake_paseo_ph)
+    monkeypatch.setattr(tools, "paseo_ph", fake_paseo_ph, raising=False)
+    monkeypatch.setattr(mod, "ROOT", tmp_path)
     monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
     monkeypatch.setattr(mod, "_wait_reply", lambda _cli, _home, _aid, expect="OK": expect)
 
@@ -142,9 +147,13 @@ def test_step_b_finally_cleans_workspace_on_pass_and_on_exception(
 def test_cli_cleanup_smoke_flag_prints_json_and_exits_0(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
+    import tools
+    import tools.paseo_ph
+
     mod = _load_mod()
     fake_paseo_ph = SimpleNamespace(_cli=lambda: "/usr/bin/paseo", home=lambda: tmp_path / "paseo-home")
     monkeypatch.setitem(sys.modules, "tools.paseo_ph", fake_paseo_ph)
+    monkeypatch.setattr(tools, "paseo_ph", fake_paseo_ph, raising=False)
     monkeypatch.setattr(
         mod,
         "clean_smoke_workspaces",
