@@ -256,6 +256,8 @@ def writable(path: str, cwd: str, role: str = "") -> None:
     own = role and real.parent == Path(os.path.realpath(ROOT / "state" / "handoff")) and real.name.startswith(f"{role}-")
     if own and real.suffix == ".md":
         return
+    if role == PM_ROLE:
+        raise No("project_manager may only write its own state/handoff/project_manager-*.md note; use tools/pm_pipe.py")
     if role == "coo" and _in(real, (SOMPONG / "docs", SOMPONG / "work")):
         not_family(real)
         if real.suffix.lower() not in COO_FILES:
@@ -316,7 +318,7 @@ def _no_pattern(words: list[str]) -> list[str]:
     return words if k is None else words[:k] + words[k + 1:]
 
 
-def git(words: list[str], cwd: str) -> None:
+def git(words: list[str], cwd: str, role: str = "") -> None:
     if len(words) > 1 and words[0] == "-C":
         cwd, words = str(_real(words[1], cwd)), words[2:]
     if not words or words[0].startswith("-"):
@@ -335,6 +337,8 @@ def git(words: list[str], cwd: str) -> None:
         for w in rest:      # origin/main:path is a path too
             words_readable([w, w.rsplit(":", 1)[-1]], cwd)
         return
+    if role == PM_ROLE:
+        raise No(f"project_manager is read-only and cannot run git {verb}")
     if verb == "ls-remote" and re.fullmatch(r"((--heads|--tags|-q) )*origin( [A-Za-z0-9_./*-]+)*", line):
         return
     if verb == "fetch" and re.fullmatch(r"(-q )?origin( main)?( -q)?", line):
@@ -385,13 +389,15 @@ def git(words: list[str], cwd: str) -> None:
 GH_SHORT = {"-R": "--repo", "-B": "--base", "-H": "--head", "-t": "--title", "-b": "--body", "-F": "--body-file"}
 
 
-def gh(words: list[str], cwd: str) -> None:
+def gh(words: list[str], cwd: str, role: str = "") -> None:
     what, opts = " ".join(words[:2]), words[2:]
     if what in ("pr view", "pr checks", "pr diff", "pr list", "pr status", "run view", "run list", "issue view",
                 "issue list", "repo view"):
         if "--web" in opts or "-w" in opts:
             raise No("gh --web opens a browser")
         return
+    if role == PM_ROLE:
+        raise No(f"project_manager is read-only and cannot run gh {what}")
     if what not in ("pr create", "pr edit", "issue create"):
         raise No("gh reads, opens a PR or files an issue; a merge is your C-level's: write one `report` letter")
     k, seen = 0, {}
@@ -437,6 +443,16 @@ TOOLS: dict[str, set[str] | None] = {
     "client_copy_card": None,
     "mooniex_poster": {"submit", "update-media", "status", "watch-card"},
     "org_pipes": {"list", "check"},
+    "pm_pipe": None,
+}
+PM_ROLE = "project_manager"
+PM_TOOLS: dict[str, set[str] | None] = {
+    "pm_pipe": None,
+    "letters": {"list", "read"},
+    "send_to_cxo": None,
+    "host_fill": None,
+    "portfolio": {"show", "report", "monitor", "eta-stats"},
+    "org_pipes": {"list", "check"},
 }
 CLEVEL_TOOLS: dict[str, set[str] | None] = {"spawn_ph": None}
 COO_TOOLS: dict[str, set[str] | None] = {"care_approved_reply": {"card", "raise", "posts"},
@@ -456,7 +472,10 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
         if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
             name = path.stem
     rest = words[1:]
-    allowed = {**TOOLS, **(CLEVEL_TOOLS if role in CLEVELS else {}), **(COO_TOOLS if role == "coo" else {})}
+    if role == PM_ROLE:
+        allowed = PM_TOOLS
+    else:
+        allowed = {**TOOLS, **(CLEVEL_TOOLS if role in CLEVELS else {}), **(COO_TOOLS if role == "coo" else {})}
     if name not in allowed:
         raise No(f"the org tool {name or 'you named'} is not on the list for rooms")
     if allowed[name] is not None and (not rest or rest[0] not in allowed[name] | {"--help", "-h"}):
@@ -530,6 +549,8 @@ def simple(words: list[str], cwd: str, role: str) -> str:
                 raise No(f"find {w} is not only reading")
         words_readable(rest, cwd)
     elif prog in ("mkdir", "touch", "cp"):
+        if role == PM_ROLE:
+            raise No(f"project_manager cannot run {prog}; use tools/pm_pipe.py")
         if any(w.startswith("-") and w not in ("-p", "-r", "-a", "-n", "-v", "-f") for w in rest):
             raise No(f"{prog} with an option that is not on the list")
         paths = [w for w in rest if not w.startswith("-")]
@@ -541,13 +562,15 @@ def simple(words: list[str], cwd: str, role: str) -> str:
         for w in paths[-1:] if prog == "cp" else paths:
             writable(w, cwd, role)
     elif prog == "tee":
+        if role == PM_ROLE:
+            raise No("project_manager cannot run tee; use tools/pm_pipe.py")
         for w in rest:
             if w != "-a":
                 writable(w, cwd, role)
     elif prog == "git":
-        git(rest, cwd)
+        git(rest, cwd, role)
     elif prog == "gh":
-        gh(rest, cwd)
+        gh(rest, cwd, role)
     elif prog == "gitleaks" and rest[:1] in (["git"], ["dir"], ["detect"]):
         _without(rest, ("--report-path", "-r", "--config", "-c"), prog)
         words_readable(rest, cwd)
@@ -579,6 +602,8 @@ def simple(words: list[str], cwd: str, role: str) -> str:
 def command(text: str, cwd: str, role: str = "") -> None:
     boxed = _BOX.fullmatch(text.strip())
     if boxed and "BOX" not in boxed[1].split("\n"):
+        if role == PM_ROLE:
+            raise No("project_manager cannot run shell builds in box.sh; use tools/pm_pipe.py")
         return
     cmds = split(text)
     if not cmds:
@@ -607,6 +632,7 @@ WRITE_TOOLS = {"write_file": "Path", "edit_file": "Path", "write_to_file": "Targ
 MCP = {"org": {"ask_ceo", "ask_run", "ask_run_wait", "send_to_cxo", "send_to_clevel", "recall", "wiki_read", "wiki_list",
                "wiki_search", "get_task", "list_projects", "check_collisions", "stats"},
        "lungnote": {"search_notes", "read_note", "list_todos", "list_recent"}}
+MCP_PM = {"org": {"send_to_cxo", "recall", "wiki_read", "wiki_list", "wiki_search", "get_task", "list_projects", "stats"}}
 MCP_COO = {"org": MCP["org"] | {"email_ceo"},
            "lungnote": MCP["lungnote"] | {"add_todo", "complete_todo", "create_note", "append_note"}}
 SOMPONG_TOOLS = {"ask_ceo", "partner_accounts", "partner_volume", "partner_lookup", "partner_client", "partner_summary",
@@ -647,8 +673,10 @@ def refusal(name: str, args: dict, cwd: str, role: str = "") -> str | None:
             inner = args.get("Arguments") or {}
             if role == "coo" and args.get("ServerName") == "sompong":
                 sompong(str(args.get("ToolName")), json.loads(inner) if isinstance(inner, str) else inner)
-            elif args.get("ToolName") not in (MCP_COO if role == "coo" else MCP).get(str(args.get("ServerName")), ()):
-                raise No(f"the tool {args.get('ServerName')}/{args.get('ToolName')} is not on the list for rooms")
+            else:
+                mcp_table = MCP_PM if role == PM_ROLE else (MCP_COO if role == "coo" else MCP)
+                if args.get("ToolName") not in mcp_table.get(str(args.get("ServerName")), ()):
+                    raise No(f"the tool {args.get('ServerName')}/{args.get('ToolName')} is not on the list for rooms")
         else:
             raise No(f"the tool {name} is not on the list for rooms")
     except No as why:
