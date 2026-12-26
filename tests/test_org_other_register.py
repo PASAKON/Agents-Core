@@ -22,6 +22,7 @@ def _copy_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
     (repo / "tools").mkdir()
     shutil.copy2(ROOT / "tools" / "agy_permit.py", repo / "tools")   # acp-default-mode.py reads it
     (repo / "scripts" / "lib").mkdir(parents=True)
+    (repo / "scripts" / "lib" / "cos_host.py").write_text('print("contabo")\n', encoding="utf-8")
     (repo / "scripts" / "lib" / "coo_host.py").write_text('print("contabo")\n', encoding="utf-8")
     log = tmp_path / "reg.log"
     (repo / "scripts" / "hub").mkdir(parents=True)

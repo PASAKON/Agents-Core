@@ -208,7 +208,7 @@ MY_TTY="$(tty 2>/dev/null || true)"
 # iTerm on the Mac just to be told "no such tty") and keep the pane's own tty,
 # the way Contabo already runs. Anything but a clear 0 keeps the old path.
 _TW_PY="$ROOT/.venv/bin/python"; [ -x "$_TW_PY" ] || _TW_PY=python3
-TERMINAL_WINDOW="$("$_TW_PY" "$ROOT/scripts/lib/coo_host.py" terminal-window 2>/dev/null || echo 1)"
+TERMINAL_WINDOW="$("$_TW_PY" "$ROOT/scripts/lib/cos_host.py" terminal-window 2>/dev/null || echo 1)"
 [ "$TERMINAL_WINDOW" = "0" ] || TERMINAL_WINDOW=1
 
 if [ "$TERMINAL_WINDOW" = "1" ] && [ -n "${TMUX:-}" ]; then
@@ -305,7 +305,7 @@ case "$MACHINE_LABEL" in
   *)       HOST_KEY="$(printf '%s' "$MACHINE_LABEL" | tr '[:upper:]' '[:lower:]')" ;;
 esac
 HOST_PY="$ROOT/.venv/bin/python"; [ -x "$HOST_PY" ] || HOST_PY=python3
-if SELF_HOST="$("$HOST_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null)" && [ -n "$SELF_HOST" ]; then
+if SELF_HOST="$("$HOST_PY" "$ROOT/scripts/lib/cos_host.py" host 2>/dev/null)" && [ -n "$SELF_HOST" ]; then
   HOST_KEY="$SELF_HOST"
 fi
 # The session name starts with this host's emoji (CEO 2026-10-14, lib/session_names.py

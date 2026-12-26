@@ -252,4 +252,4 @@ def test_cxo_claude_and_tab_title_keep_osascript_behind_the_flag() -> None:
     assert 'if [ "$TERMINAL_WINDOW" = "1" ] && [ -n "${TMUX:-}" ]; then' in cxo  # the client_tty wait
     assert 'if [ "$TERMINAL_WINDOW" = "1" ] && [ -n "$MY_TTY" ]; then\n  WINID="$(osascript' in cxo
     title = (SCRIPTS / "tab-title.sh").read_text(encoding="utf-8")
-    assert re.search(r'if \[ "\$_TITLE_SET" != "1" \] && \[ "\$\(.*coo_host\.py" terminal-window.*\)" != "0" \]; then\nosascript', title)
+    assert re.search(r'if \[ "\$_TITLE_SET" != "1" \] && \[ "\$\(.*(?:cos|coo)_host\.py" terminal-window.*\)" != "0" \]; then\nosascript', title)

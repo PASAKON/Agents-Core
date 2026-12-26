@@ -11,15 +11,15 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REAL="${ORG_CLAUDE_BIN:-$(command -v claude)}"
 
 case "${1:-}" in --version|-v) exec "$REAL" "$@" ;; esac
-[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_LEARNER:-}${ORG_PASEO_COO:-}" ] || exec "$REAL" "$@"
+[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_LEARNER:-}${ORG_PASEO_COS:-}${ORG_PASEO_COO:-}" ] || exec "$REAL" "$@"
 
 # shellcheck source=scripts/paseo/room.sh
 . "$ROOT/scripts/paseo/room.sh"
 latest_model "$@"; set -- ${ARGS[@]+"${ARGS[@]}"}
 ORG_PASEO_HOME="$(paseo_home)"; export ORG_PASEO_HOME
 ORG_PY="$ROOT/.venv/bin/python"; [ -x "$ORG_PY" ] || ORG_PY=python3
-# SomPong, the COO: another unix user, another environment.
-if [ -n "${ORG_PASEO_COO:-}" ]; then . "$ROOT/scripts/paseo/coo.sh"; fi # does not return
+# SomPong, the COS/COO: another unix user, another environment.
+if [ -n "${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}" ]; then . "$ROOT/scripts/paseo/cos.sh"; fi # does not return
 # A session that learns a C-level's work (tools/clevel_handover.py). Its state file, which it cannot
 # write, says each time the chat opens whether it still learns or has been given the role.
 if [ -n "${ORG_PASEO_LEARNER:-}" ]; then
@@ -138,7 +138,7 @@ export MCP_TIMEOUT="${MCP_TIMEOUT:-90000}"
 : "${CLAUDE_CODE_AUTO_COMPACT_WINDOW:=300000}"
 export CLAUDE_CODE_AUTO_COMPACT_WINDOW
 
-HOST_KEY="$("$ORG_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
+HOST_KEY="$("$ORG_PY" "$ROOT/scripts/lib/cos_host.py" host 2>/dev/null || true)"
 if [ -n "$HOST_KEY" ]; then
   (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
       --session "$CXO_SESSION_ID" --host "$HOST_KEY" --keep-spawned 2>/dev/null || true) >/dev/null 2>&1 </dev/null &

@@ -131,7 +131,7 @@ done
 SOMPONG_DIR="${SOMPONG_DIR:-/opt/MoonieXHQ/Projects/MoonieX/SomPong}"
 if [ "$ROLE" = "coo" ]; then
   COO_PY="$ROOT/.venv/bin/python"; [ -x "$COO_PY" ] || COO_PY=python3
-  COO_HOST="$("$COO_PY" "$ROOT/scripts/lib/coo_host.py" host)" || COO_HOST=""
+  COO_HOST="$("$COO_PY" "$ROOT/scripts/lib/cos_host.py" host)" || COO_HOST=""
   if [ "$COO_HOST" != "contabo" ]; then
     echo "SomPong (COO) runs on Contabo only — use /spawn-coo" >&2
     exit 1

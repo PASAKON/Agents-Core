@@ -114,6 +114,7 @@ ROLE_SERVERS: dict[str, tuple[str, ...]] = {
     # CTO/CFO lane), no meta-ads (CGO/CMO), no meigen (creative, CMO); and
     # mooniex-coord stays opt-in as for everyone (CXO_EXTRA_MCP).
     "coo": BASE_SERVERS,
+    "cos": BASE_SERVERS,
     # Project Head (org restructure P2): BASE only. The org server itself
     # serves a PH only its allowlist (PH_TOOLS in lib/org_tools_registry.py),
     # and the --allowed-tools list below follows it.
@@ -226,7 +227,9 @@ def _org_tool_names(root: str, role: str = "") -> tuple[str, ...]:
 # only the worker tools CEO card Q-20261013-1948-4a33 gives SomPong (researcher, data_analyst,
 # browser_operator). Its tool names come from the server itself, so the two cannot drift.
 COO_ROLE = "coo"
+COS_ROLE = "cos"
 COO_ORG_MODULE = "runners.coo_mcp_server"
+COS_ORG_MODULE = COO_ORG_MODULE
 
 
 def _coo_tool_names(root: str) -> tuple[str, ...]:
@@ -239,6 +242,9 @@ def _coo_tool_names(root: str) -> tuple[str, ...]:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return tuple(module.TOOL_NAMES)
+
+
+_cos_tool_names = _coo_tool_names
 
 
 WRAPPER_NAME = "with-org-db-env.sh"
@@ -437,7 +443,7 @@ def _build(name: str, root: str, role: str = "") -> dict | None:
         python = _venv_python(root)
         if not python.exists():
             return None
-        if role == COO_ROLE:
+        if role in (COO_ROLE, COS_ROLE):
             # No hub credential anywhere in this process tree: not wrapped (COO_ORG_MODULE above).
             return {
                 "command": str(python),
@@ -558,7 +564,7 @@ def _allowed_for(servers: list[str], root: str, builtins: bool = True,
     for name in servers:
         base = SERVER_TOOLS.get(name, ())
         if name == "org":
-            base = _coo_tool_names(root) if role == COO_ROLE else _org_tool_names(root, role)
+            base = _cos_tool_names(root) if role in (COO_ROLE, COS_ROLE) else _org_tool_names(root, role)
         tools += [f"mcp__{name}__{t}" for t in base]
     if builtins:
         tools += list(BUILTIN_TOOLS)
