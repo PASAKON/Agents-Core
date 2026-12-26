@@ -113,6 +113,7 @@ def send(
     subject: str | None = None,
     kind: str | None = None,
     prio: str | None = None,
+    quiet: bool = False,
 ) -> Path:
     """Write one letter into (to_role, to_session_id)'s box. Returns the
     final path. Delivery == the file exists; nothing is typed anywhere.
@@ -157,6 +158,8 @@ def send(
     }
     if envelope:
         letter.update(envelope)   # before the body: the sweep reads only a letter's first HEAD_BYTES
+    if quiet:
+        letter["quiet"] = True    # before the body: quiet for any role (sweeps and rewake ladder skip it)
     letter["body"] = body
     final = box / f"{_ts()}-{from_role}-{from_session_id}.json"
     fd, tmp = tempfile.mkstemp(dir=str(box), suffix=".tmp")
@@ -782,6 +785,31 @@ _BODY_KIND_RE = re.compile(r"\s*(?:\[[^\]\n]{0,120}\]\s*:\s*)?(" + "|".join(KIND
 # JSON string) never holds a raw newline, so a body cannot forge these lines.
 _KIND_LINE_RE = re.compile(r'^  "kind": "([a-z]+)"', re.MULTILINE)
 _BODY_LINE_RE = re.compile(r'^  "body": "(.{0,200})', re.MULTILINE)
+_QUIET_LINE_RE = re.compile(r'^  "quiet": true\b', re.MULTILINE)
+_QUIET_COMPACT_RE = re.compile(r'(?:^|,|\{)\s*"quiet"\s*:\s*true\b')
+
+
+def head_is_quiet(head: str) -> bool:
+    """True when a letter carries `"quiet": true` in its header (before `body`).
+    Applies to any session role so sweeps and the re-wake ladder never wake on it."""
+    if not head:
+        return False
+    try:
+        letter = json.loads(head)
+    except ValueError:
+        letter = None
+    if isinstance(letter, dict):
+        return letter.get("quiet") is True
+    if _QUIET_LINE_RE.search(head):
+        return True
+    before_body = re.split(r'"body"\s*:', head, maxsplit=1)[0]
+    return bool(_QUIET_COMPACT_RE.search(before_body)) if "\n" not in before_body else False
+
+
+def head_quiet_for(role: str, head: str) -> bool:
+    """True when a letter head must never wake `role`: either `"quiet": true`
+    (any role) or a quiet kind (`fyi`/`report`) to a C-level box."""
+    return head_is_quiet(head) or quiet_for(role, _head_kind(head))
 
 
 def body_kind(body) -> str | None:
@@ -830,12 +858,12 @@ def _head_kind(head: str) -> str | None:
 
 def waiting_since_wake(role: str, session_id: str, *, root: Path | None = None) -> list[float]:
     """Write times (file mtime: sub-second, unlike sent_at) of the unread
-    letters that arrived after the box's last wake. A C-level box does not
-    count its fyi and report letters: they never wake it, so they neither
+    letters that arrived after the box's last wake. Any letter with
+    `"quiet": true` in its header is skipped for every role; a C-level box also
+    skips its fyi and report letters: they never wake it, so they neither
     fill a batch nor start the debounce clock."""
     box = _box(role, session_id, root)
     last = _last_wake(box)
-    skip_quiet = quiet_for(role, "fyi")   # is this a box that does not wake for them
     out = []
     for p in _letters(role, session_id, root):
         try:
@@ -844,7 +872,7 @@ def waiting_since_wake(role: str, session_id: str, *, root: Path | None = None) 
             continue
         if m <= last:
             continue
-        if skip_quiet and _head_kind(_read_regular(p, HEAD_BYTES) or "") in QUIET_KINDS:
+        if head_quiet_for(role, _read_regular(p, HEAD_BYTES) or ""):
             continue
         out.append(m)
     return out
@@ -852,16 +880,18 @@ def waiting_since_wake(role: str, session_id: str, *, root: Path | None = None) 
 
 def wake_due(role: str, session_id: str, prio: str = "normal", *,
              root: Path | None = None, now: float | None = None,
-             sweeping: bool = False, kind: str | None = None) -> bool:
+             sweeping: bool = False, kind: str | None = None,
+             quiet: bool = False) -> bool:
     """Should the box be woken now?
 
-    `kind` (letter_kind of the letter just written) of fyi or report to a
-    C-level box: never, whatever the prio and the flag; the letter waits for
-    the session's next prompt. Otherwise: flag off, an urgent letter, a
-    debounce of 0, or (for a sender) no live sweeper to fire a late wake: yes,
-    every time, as before. Else yes once WAKE_BATCH letters have arrived since
-    the last wake, or the oldest of them has waited debounce_s()."""
-    if quiet_for(role, kind):
+    `quiet=True` (any role) or `kind` (letter_kind of the letter just written)
+    of fyi or report to a C-level box: never, whatever the prio and the flag;
+    the letter waits for the session's next prompt. Otherwise: flag off, an
+    urgent letter, a debounce of 0, or (for a sender) no live sweeper to fire
+    a late wake: yes, every time, as before. Else yes once WAKE_BATCH letters
+    have arrived since the last wake, or the oldest of them has waited
+    debounce_s()."""
+    if quiet or quiet_for(role, kind):
         return False
     if not envelope_on() or prio == "urgent":
         return True

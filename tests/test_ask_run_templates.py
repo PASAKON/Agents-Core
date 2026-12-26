@@ -24,12 +24,27 @@ VALID_FIELDS = {
     "grant": {"title": "Edit room", "can_do": ["render"], "must_ask": ["delete"]},
     "login": {"title": "LINE OA", "account": "BL", "method": "QR"},
     "readonly": {"title": "Disk read", "duration": "20 s"},
+    "copy_post": {
+        "title": "EP.14 Fake Broker Bust",
+        "channel": "Black Liquidity",
+        "episode": "EP.14",
+        "timing_post": "ลง 16:00 น.",
+        "caption_text": "Headline\n#blackliquidity #forex #scam #news",
+    },
+    "client_copy": {
+        "title": "XM Intro",
+        "client_name": "XM",
+        "episode": "EP.01",
+        "video_drive_url": "https://drive.google.com/file/d/v1/view",
+        "cover_drive_url": "https://drive.google.com/file/d/c1/view",
+        "copy_text": "EP.01 - XM Intro\nVideo: https://drive.google.com/file/d/v1/view\nCover: https://drive.google.com/file/d/c1/view",
+    },
     "custom": {"title": "Other", "pieces": [{"kind": "checks", "items": [{"ok": True, "text": "ok"}]}], "reason": "one-off"},
 }
 
 
 def test_all_15_templates_validate() -> None:
-    assert len(ask_run.CARD_TEMPLATES) == 15
+    assert len(ask_run.CARD_TEMPLATES) == 17
     assert "custom" in ask_run.CARD_TEMPLATES
     for name, fields in VALID_FIELDS.items():
         if name == "payout":

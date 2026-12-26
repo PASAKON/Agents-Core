@@ -48,22 +48,31 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
     monkeypatch.setattr(bfm, "MAIL_OUTBOX", mail_outbox)
     monkeypatch.setattr(bfm, "MAIL_CURSOR", mail_cursor)
 
-    tg_media_calls: list[dict[str, Any]] = []
+    stage3_calls: list[dict[str, Any]] = []
+    cmo_wake_calls: list[dict[str, Any]] = []
     tg_text_calls: list[str] = []
     tiktok_calls: list[tuple[str, Path, str]] = []
     ytfb_calls: list[tuple[str, str]] = []
     wake_rerender_calls: list[tuple[str, str]] = []
 
-    def fake_send_media(path: Path, caption: str = "") -> dict[str, Any]:
-        tg_media_calls.append({"path": Path(path), "caption": caption})
-        return {"ok": True}
-
     def fake_send_text(msg: str) -> dict[str, Any]:
         tg_text_calls.append(msg)
         return {"ok": True}
 
-    monkeypatch.setattr(bfm, "send_media_to_ceo", fake_send_media)
+    def fake_stage3(row: dict[str, Any], pub_id: str, timing_post: str) -> str:
+        cpath = queue_dir / row["cover_file"]
+        assert cpath.is_file(), f"Cover file must still exist when Stage 3 copy_post card is created: {cpath}"
+        cid = f"Q-20261226-1936-{len(stage3_calls) + 1:04x}"
+        stage3_calls.append({"ep": row["ep"], "account": row["account"], "publish_id": pub_id, "timing_post": timing_post, "card_id": cid})
+        return cid
+
+    def fake_wake_cmo(row: dict[str, Any], **kw: Any) -> None:
+        cmo_wake_calls.append({"ep": row["ep"], "account": row["account"], **kw})
+
+    assert not hasattr(bfm, "send_media_to_ceo"), "Telegram send_media_to_ceo must be retired from bl_flow_manager"
     monkeypatch.setattr(bfm, "send_to_ceo", fake_send_text)
+    monkeypatch.setattr(bfm, "raise_stage3_copy_post_card", fake_stage3)
+    monkeypatch.setattr(bfm, "wake_cmo_stage2_outcome", fake_wake_cmo)
     monkeypatch.setattr(bfm, "drain_ep_inbox", lambda *_a, **_kw: None)
     monkeypatch.setattr(bfm, "refresh_active_slot_statuses", lambda *_a, **_kw: None)
 
@@ -129,7 +138,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
         "queue_dir": queue_dir,
         "console_db": console_db,
         "mail_outbox": mail_outbox,
-        "tg_media_calls": tg_media_calls,
+        "stage3_calls": stage3_calls,
+        "cmo_wake_calls": cmo_wake_calls,
         "tg_text_calls": tg_text_calls,
         "tiktok_calls": tiktok_calls,
         "ytfb_calls": ytfb_calls,
@@ -232,15 +242,21 @@ def test_future_scheduled_slot_flushes_tiktok_draft_immediately_and_defers_ytfb_
     bfm.tick_once()
 
     assert len(isolated_env["tiktok_calls"]) == 1
-    assert len(isolated_env["tg_media_calls"]) == 1
-    assert "#blackliquidity" in isolated_env["tg_media_calls"][0]["caption"]
-    assert "แนะนำโพสต์" not in isolated_env["tg_media_calls"][0]["caption"]  # pure copy-ready caption!
+    assert len(isolated_env["stage3_calls"]) == 1
+    stage3_cid = isolated_env["stage3_calls"][0]["card_id"]
+    assert isolated_env["stage3_calls"][0]["publish_id"] == "v_inbox_file~v2.7720600000000000001"
+    assert len(isolated_env["cmo_wake_calls"]) == 1
+    assert isolated_env["cmo_wake_calls"][0]["ok"] is True
+    assert isolated_env["cmo_wake_calls"][0]["stage3_card_id"] == stage3_cid
     assert len(isolated_env["ytfb_calls"]) == 0, "YT/FB must NOT fire before scheduled_slot_ts!"
 
     mail_lines = isolated_env["mail_outbox"].read_text(encoding="utf-8").strip().splitlines()
     assert len(mail_lines) == 1
     mail_entry = json.loads(mail_lines[0])
     assert mail_entry["from_name"] == "MoonieX Poster"
+    assert mail_entry["thread_id"] == stage3_cid
+    assert f"/run#{stage3_cid}" in mail_entry["body"]
+    assert "Telegram" not in mail_entry["body"]
     assert "2026-12-19" in mail_entry["body"] or "19 ธ.ค." in mail_entry["body"]
     assert "16:00" in mail_entry["body"]
     assert "คิวโพสต์แนะนำ" in mail_entry["body"]
@@ -272,18 +288,20 @@ def test_future_scheduled_slot_flushes_tiktok_draft_immediately_and_defers_ytfb_
     clock["ts"] += 3600.0
     bfm.tick_once()
     assert len(isolated_env["tiktok_calls"]) == 1
-    assert len(isolated_env["tg_media_calls"]) == 1
+    assert len(isolated_env["stage3_calls"]) == 1
+    assert len(isolated_env["cmo_wake_calls"]) == 1
     assert len(isolated_env["mail_outbox"].read_text(encoding="utf-8").strip().splitlines()) == 1
     assert len(isolated_env["ytfb_calls"]) == 0
     assert vpath.is_file() and cpath.is_file()
 
     # Tick 3 (clock reaches 2026-12-19 16:00:05 BKK >= scheduled_slot_ts):
-    # Must fire YT + FB WITHOUT re-uploading TikTok/Telegram/Gmail, then archive & unlink staged files!
+    # Must fire YT + FB WITHOUT re-uploading TikTok/Stage3/Gmail, then archive & unlink staged files!
     clock["ts"] = slot_dt.timestamp() + 5.0
     bfm.tick_once()
 
     assert len(isolated_env["tiktok_calls"]) == 1
-    assert len(isolated_env["tg_media_calls"]) == 1
+    assert len(isolated_env["stage3_calls"]) == 1
+    assert len(isolated_env["cmo_wake_calls"]) == 1
     assert len(isolated_env["ytfb_calls"]) == 1
     assert isolated_env["ytfb_calls"][0] == ("black_liquidity", "EP78")
     assert not vpath.exists(), "Staged MP4 should be cleaned after YT/FB complete!"
@@ -493,7 +511,8 @@ def test_wait_stage1_approval_in_queue_mode_delivers_tiktok_draft_on_same_tick_a
     bfm.tick_once()
 
     assert len(isolated_env["tiktok_calls"]) == 1
-    assert len(isolated_env["tg_media_calls"]) == 1
+    assert len(isolated_env["stage3_calls"]) == 1
+    assert len(isolated_env["cmo_wake_calls"]) == 1
     assert len(isolated_env["ytfb_calls"]) == 0
     assert vpath.is_file() and cpath.is_file()
 
