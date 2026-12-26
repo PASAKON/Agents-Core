@@ -1897,7 +1897,7 @@ DM_MAX_PARTS = 2        # the 10-messages-in-48h discipline from the COO rules: 
 DM_OPENERS = ("ขอบคุณที่สนใจนะครับ", "สวัสดีครับ ขอบคุณที่คอมเมนต์ไว้นะครับ", "ยินดีครับ ขอบคุณที่ติดตามนะครับ",
               "สวัสดีครับ แอดมินช่อง Black Liquidity ครับ ขอบคุณที่สนใจนะครับ")
 REBATE_QUESTION = "ตอนนี้เทรดกับโบรกเกอร์ไหนอยู่ และเทรดประมาณกี่ lot ต่อเดือนครับ แจ้งมาได้เลย เดี๋ยวทีมงานดูให้ครับ"
-_BLOCK_META_RE = re.compile(r"^\s*(promise|owner|coo's|note)\b", re.I)
+_BLOCK_META_RE = re.compile(r"^\s*(promise|owner|co[os]'s|note)\b", re.I)
 DM_STATES = ("none_found", "thread_exists", "blocked", "unreadable", "not_read")
 
 
@@ -1918,7 +1918,7 @@ class DmRefused(RuntimeError):
 
 def block_body(block: dict | None) -> str:
     """The sendable part of an Inbox block: its internal note paragraphs ("Promise: ...",
-    "COO's rebate flow ...") are for staff and are dropped."""
+    "COS's rebate flow ...") are for staff and are dropped."""
     if not block:
         return ""
     paras = [x.strip() for x in re.split(r"\n\s*\n", block["text"]) if x.strip()]
