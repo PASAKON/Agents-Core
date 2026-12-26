@@ -1019,11 +1019,20 @@ def check_codex_5h_allowance(
         return True, "codex usage feed unavailable (allowance check skipped)"
     pct = None
     if isinstance(data, dict):
-        for key in ("five_hour_pct", "window_5h_pct", "5h_pct", "used_pct_5h"):
-            val = data.get(key)
+        # Match tools/quota.py: /opt/usage/codex-usage.json stores 5h usage at primary.utilization.
+        primary = data.get("primary")
+        if isinstance(primary, dict):
+            val = primary.get("utilization")
+            if val is None:
+                val = primary.get("used_percent")
             if isinstance(val, (int, float)) and not isinstance(val, bool):
                 pct = float(val)
-                break
+        if pct is None:
+            for key in ("five_hour_pct", "window_5h_pct", "5h_pct", "used_pct_5h"):
+                val = data.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    pct = float(val)
+                    break
         if pct is None and isinstance(data.get("windows"), dict):
             w5 = data["windows"].get("5h") or data["windows"].get("five_hour")
             if isinstance(w5, dict) and isinstance(w5.get("used_pct"), (int, float)):

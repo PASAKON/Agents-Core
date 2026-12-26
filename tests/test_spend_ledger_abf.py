@@ -69,12 +69,21 @@ def test_reserve_settle_release_and_grant_expiry():
         led.release(sid2, now=now)
         assert led.spent_totals("usd", now)[0] == 2.5
 
-        # Grant active inside Dec, expired on Jan 1
-        led.record_grant(card_id="RUN-20261210-0001-abcd", lane="cmo", unit="usd", amount=10.0, granted_at=now)
-        mg, _wg = led.active_grants("usd", now, lane="cmo")
-        assert mg == 10.0
-        jan1 = dt.datetime(2027, 1, 1, 0, 1, tzinfo=BKK)
-        assert led.active_grants("usd", jan1, lane="cmo") == (0.0, 0.0)
+        # Day grant expires at midnight BKK; week grant expires Sunday 24:00 BKK (clipped to month end).
+        led.record_grant(card_id="RUN-20261210-0001-abcd", lane="cmo", unit="usd", amount=10.0, granted_at=now, scope="day")
+        dg, wg = led.active_grants("usd", now, lane="cmo")
+        assert dg == 10.0 and wg == 0.0
+        dec11 = dt.datetime(2026, 12, 11, 0, 1, tzinfo=BKK)
+        assert led.active_grants("usd", dec11, lane="cmo") == (0.0, 0.0)
+
+        led.record_grant(card_id="RUN-20261210-0002-abcd", lane="cmo", unit="usd", amount=15.0, granted_at=now, scope="week")
+        assert led.active_grants("usd", dec11, lane="cmo") == (0.0, 15.0)
+        mon_next = dt.datetime(2026, 12, 14, 0, 1, tzinfo=BKK)
+        assert led.active_grants("usd", mon_next, lane="cmo") == (0.0, 0.0)
+
+        # scope='month' strictly refused (month cap is hard)
+        with pytest.raises(SpendRuleError, match="month cap is hard"):
+            led.record_grant(card_id="RUN-20261210-0003-abcd", lane="cmo", unit="usd", amount=50.0, granted_at=now, scope="month")
 
 
 def test_waste_rules_maker_cannot_self_grade_and_third_redo_paid_only():
@@ -111,12 +120,31 @@ def test_grant_prepare_and_record_cli(tmp_path: Path, capsys):
     assert cli.main(["--db", str(db), "grant-prepare", "--lane", "cmo", "--unit", "usd", "--amount", "10", "--why", "extra shoot"]) == 0
     prep = json.loads(capsys.readouterr().out)
     assert "--template" in prep["argv"] and "grant" in prep["argv"]
-    assert cli.main([
-        "--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
-        "--lane", "cmo", "--unit", "usd", "--amount", "10", "--expires-end-of-month",
-    ]) == 0
+
+    # Unverified / non-red / non-done cards refused
+    bad_fetch = lambda cid: {"id": cid, "status": "done", "risk": "amber"}  # noqa: E731
+    assert cli.main(
+        ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
+         "--lane", "cmo", "--unit", "usd", "--amount", "10", "--scope", "day"],
+        card_fetcher=bad_fetch,
+    ) == 2
+
+    # Legacy --expires-end-of-month refused
+    good_fetch = lambda cid: {"id": cid, "status": "done", "risk": "red"}  # noqa: E731
+    assert cli.main(
+        ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
+         "--lane", "cmo", "--unit", "usd", "--amount", "10", "--expires-end-of-month"],
+        card_fetcher=good_fetch,
+    ) == 2
+
+    # Verified red/done card with --scope day succeeds
+    assert cli.main(
+        ["--db", str(db), "grant-record", "--card-id", "RUN-20261226-0002-beef",
+         "--lane", "cmo", "--unit", "usd", "--amount", "10", "--scope", "day"],
+        card_fetcher=good_fetch,
+    ) == 0
     rec = json.loads(capsys.readouterr().out)
-    assert rec["card_id"] == "RUN-20261226-0002-beef"
+    assert rec["card_id"] == "RUN-20261226-0002-beef" and rec["scope"] == "day"
 
 
 def test_spend_tools_gate_off_by_default_and_blocks_retirable():
@@ -156,3 +184,116 @@ def test_chatgpt_images_50pct_codex_guard(tmp_path: Path):
     feed.write_text(json.dumps({"five_hour_pct": 20.0}), encoding="utf-8")
     ok2, _msg2 = chatgpt_images.check_codex_5h_allowance(usage_path=feed, max_pct=50.0)
     assert ok2 is True
+
+    # Real /opt/usage/codex-usage.json payload shape (tools/quota.py: primary.utilization)
+    feed.write_text(json.dumps({"primary": {"utilization": 55.0}}), encoding="utf-8")
+    ok3, msg3 = chatgpt_images.check_codex_5h_allowance(usage_path=feed, max_pct=50.0)
+    assert ok3 is False and "55.0%" in msg3
+
+    feed.write_text(json.dumps({"primary": {"utilization": 12.0}}), encoding="utf-8")
+    ok4, _msg4 = chatgpt_images.check_codex_5h_allowance(usage_path=feed, max_pct=50.0)
+    assert ok4 is True
+
+
+def test_hard_monthly_cap_and_grant_scopes_clip_to_month_room():
+    # Dec 2026 (31 days), Dec 10 is Thursday (week ends Sunday Dec 13).
+    now = dt.datetime(2026, 12, 10, 12, 0, tzinfo=BKK)
+    # Deprecated month_grants MUST NEVER raise month_room or available_today!
+    s_hard = compute_allowance(month_cap=100.0, now=now, spent_month_to_date=100.0, month_grants=50.0)
+    assert s_hard.month_room == 0.0 and s_hard.available_today == 0.0 and s_hard.month_grants == 0.0
+
+    # Day grant raises day_room only; week grant raises day_room + week_room; both clipped to month_room.
+    s_day = compute_allowance(month_cap=310.0, now=now, spent_month_to_date=100.0, day_grants=20.0)
+    assert s_day.month_room == 210.0 and s_day.day_room == 20.0 and s_day.week_room == 30.0
+    assert s_day.available_today == 20.0
+
+    s_wk = compute_allowance(month_cap=310.0, now=now, spent_month_to_date=100.0, week_grants=40.0)
+    assert s_wk.month_room == 210.0 and s_wk.day_room == 40.0 and s_wk.week_room == 70.0
+    assert s_wk.available_today == 40.0
+
+    # Clipped to remaining month_room even when day/week grant exceeds month_room
+    s_clip = compute_allowance(month_cap=110.0, now=now, spent_month_to_date=100.0, week_grants=80.0)
+    assert s_clip.month_room == 10.0 and s_clip.day_room > 10.0 and s_clip.week_room > 10.0
+    assert s_clip.available_today == 10.0
+
+
+def test_redo_ancestor_chain_and_reserved_state_machine():
+    with SpendLedger(":memory:") as led:
+        s1 = led.reserve(lane="cmo", provider="flow", unit="flow_credits", reserved_amount=50.0, reserved_by="maker")
+        led.grade_result(s1, result="rejected", set_by="qc", cause="prompt")
+        s2 = led.reserve(lane="cmo", provider="flow", unit="flow_credits", reserved_amount=50.0, reserved_by="maker", redo_of=s1)
+        led.grade_result(s2, result="rejected", set_by="qc", cause="model_limit")
+
+        # Passing redo_of=s2 (grandchild chain) must see both s1 and s2 rejected and block attempt 3!
+        with pytest.raises(SpendRuleError, match="third attempt refused"):
+            led.reserve(
+                lane="cmo", provider="flow", unit="flow_credits", reserved_amount=50.0,
+                reserved_by="maker", redo_of=s2, refuse_third_redo=True,
+            )
+
+        # settle/release require status='reserved'; releasing a settled row must fail & preserve amount.
+        led.settle(s1, 42.5)
+        with pytest.raises(SpendRuleError, match="cannot release"):
+            led.release(s1)
+        assert led.get_entry(s1)["status"] == "settled"
+        assert led.get_entry(s1)["settled_amount"] == 42.5
+        with pytest.raises(SpendRuleError, match="cannot settle"):
+            led.settle(s1, 10.0)
+
+
+def test_postgres_spend_ledger_advisory_lock_and_no_read_ddl(monkeypatch):
+    import sqlite3
+    from contextlib import contextmanager
+    from lib import db as db_mod
+    from lib.spend_ledger import PostgresSpendLedger, open_spend_ledger
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    seen_sql: list[str] = []
+
+    class _Cur:
+        def __init__(self, cur):
+            self._cur = cur
+            self.rowcount = cur.rowcount
+
+        def fetchone(self):
+            return self._cur.fetchone()
+
+        def fetchall(self):
+            return self._cur.fetchall()
+
+    class _FakeConn:
+        def executescript(self, script: str):
+            sql = script.replace("TIMESTAMPTZ", "TEXT").replace("DOUBLE PRECISION", "REAL")
+            seen_sql.append(sql)
+            conn.executescript(sql)
+
+        def execute(self, sql: str, params=()):
+            seen_sql.append(sql)
+            if "pg_advisory_xact_lock" in sql:
+                return _Cur(conn.execute("SELECT 1"))
+            return _Cur(conn.execute(sql, params))
+
+    @contextmanager
+    def _get_conn(*, timeout=None, readonly=False, path=None):
+        yield _FakeConn()
+        if not readonly:
+            conn.commit()
+
+    monkeypatch.setattr(db_mod, "get_conn", _get_conn)
+    monkeypatch.setenv("ORG_DB_URL", "postgresql://example/hub")
+
+    led = open_spend_ledger()
+    assert isinstance(led, PostgresSpendLedger)
+    # Read before any write does NO DDL
+    assert led.spent_totals("usd", dt.datetime(2026, 12, 26, 12, 0, tzinfo=BKK)) == (0.0, 0.0)
+    assert not any("CREATE TABLE" in s for s in seen_sql)
+
+    sid = led.reserve(
+        lane="cmo", provider="fal", unit="usd", reserved_amount=5.0,
+        reserved_by="cmo-1", now=dt.datetime(2026, 12, 26, 12, 0, tzinfo=BKK),
+    )
+    assert any("pg_advisory_xact_lock" in s for s in seen_sql)
+    led.settle(sid, 3.0)
+    assert led.get_entry(sid)["settled_amount"] == 3.0
+    conn.close()
