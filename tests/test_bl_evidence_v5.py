@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
+
+pytest.importorskip("cv2", reason="cv2 is not installed in CI")
 
 from tools.bl_evidence_v5 import (
     CAMERA_MODES,
