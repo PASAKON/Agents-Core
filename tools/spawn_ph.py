@@ -869,7 +869,8 @@ def spawn_from_mesh(project: str, lane: str, owner_sid: str, *, launch=None, win
     if why:
         raise Refused(why)
     # Before any claim: a refusal leaves nothing behind. Only a Paseo chat takes letters as orders.
-    if paseo and letter_only_owner(lane, owner_sid):
+    # Windows nodes hold no hub DB secret, and a Paseo shadow-tab PH on winbox never uses Claude Remote Control.
+    if paseo and (windows or letter_only_owner(lane, owner_sid)):
         brief, note = MESH_LETTER_ONLY_BRIEF.format(owner=f"{lane}-{owner_sid}"), MESH_LETTER_ONLY_NOTE
     else:
         brief = mesh_brief(f"{lane}-{owner_sid}", owner_uuid(lane, owner_sid), lane, windows=windows)

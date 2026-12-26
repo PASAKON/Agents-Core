@@ -81,6 +81,7 @@ VERB_TIMEOUT_S = {
     "shadow_send": 40,      # single inspect + send; ConnectTimeout=10 handles offline quickly
     "shadow_read": 30,      # parallel inspect + logs; safe read retried by shadow-acp.py
     "shadow_set_model": 30, # inspect + live model check + local daemon-client helper
+    "close_paseo_ph": 60,   # archive remote Paseo PH + remove locks + git worktree prune
     # ssh dial, then the far side's wake (up to WAKE_WORST_CASE_S), then the write.
     "deliver_letter": CONNECT_TIMEOUT_S + round(WAKE_WORST_CASE_S) + LETTER_WRITE_MARGIN_S,
 }
