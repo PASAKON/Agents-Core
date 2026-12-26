@@ -247,7 +247,7 @@ def test_the_cli_prints_only_a_known_hosts_emoji():
     ("CTO#c34 Main", "cto", "c34459eb", "contabo", None, "no host emoji"),
     (CONTABO + " CTO#abc Main", "cto", "c34459eb", "contabo", None, "CTO#abc is not this session (#c34)"),
     (CONTABO + " CTO Main", "cto", "c34459eb", "contabo", None, 'not "CTO#<id3> <topic>"'),
-    (CONTABO + " COO#a7e SomPong", "coo", "a7eb4963", "contabo", None, 'not "COO <topic>"'),
+    (CONTABO + " COO#a7e SomPong", "coo", "a7eb4963", "contabo", None, 'not "COS <topic>"'),
     (CONTABO + " CTO (Kavin)", "cfo", "x", "contabo", None, 'not "CFO (<Name>)"'),
 ])
 def test_rule_problem(name, role, sid, host, persona, why):
@@ -280,7 +280,7 @@ def body(name: str) -> str:
 @pytest.mark.parametrize("made,expect", [
     (lambda: sn.clevel_name("cto", "Kavin", "contabo"), f"{CONTABO} CTO (\U0001F468\u200d\U0001F4BB: Kavin)"),
     (lambda: sn.clevel_name("cmo", "Ging", "mac"), f"{MAC} CMO (\U0001F469\U0001F3FB\u200d\U0001F3A8: Ging)"),
-    (lambda: sn.clevel_name("coo", "SomPong", "contabo"), f"{CONTABO} COO (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong)"),
+    (lambda: sn.clevel_name("coo", "SomPong", "contabo"), f"{CONTABO} COS (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong)"),
     (lambda: sn.clevel_name("cfo", "", "contabo"), f"{CONTABO} CFO"),
     (lambda: sn.clevel_name("cto", "Kavin"), "CTO (\U0001F468\u200d\U0001F4BB: Kavin)"),
     (lambda: sn.ph_session_name("7cf528f0", "cto", "OrgRestructure", "contabo"), f"{CONTABO} PH#7cf (CTO) - OrgRestructure"),

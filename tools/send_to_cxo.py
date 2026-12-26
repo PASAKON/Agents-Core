@@ -260,10 +260,9 @@ def authorize(sender: Identity, target_role: str, target_session_id: str | None,
     the one thing this guard exists to prevent.
     """
     if sender.kind == "cxo" and sender.role == PH_ROLE:
-        # A Project Head (org restructure P2, plan §3.2) never starts a
-        # session and writes only to the lane of the C-level that started it
-        # (scripts/spawn-ph.sh records that). Any session of that role: under
-        # ORG_SINGLE_CLEVEL the lane's session id changes when it restarts.
+        # CEO Q-20261226-1513-4331: a Project Head never starts a session, and
+        # may send to ANY live C-level (cto, cmo, coo/cos, cfo, cgo; never ceo),
+        # never to another lane's PH or worker.
         owner = _owner_of(sender)
         if owner is None:
             raise PermissionError(
@@ -272,11 +271,20 @@ def authorize(sender: Identity, target_role: str, target_session_id: str | None,
                 f"Head reports only to the C-level that started it (scripts/spawn-ph.sh)")
         if spawning:
             raise PermissionError(f"refused: {sender.label()} cannot start a session (plan §3.2)")
-        if target_role != owner.role:
+        if is_c_level(target_role) and target_role != "ceo":
+            if target_session_id is None:
+                return
+            if target_role == owner.role and (owner.session_id is None or target_session_id == owner.session_id):
+                return
+            active_sid = _active_session_id(target_role)
+            if active_sid is None or target_session_id == active_sid:
+                return
             raise PermissionError(
-                f"refused: {sender.label()} writes only to its own C-level "
-                f"({display_for(owner.role)}), not {target_role}. Chain: {_chain_str(sender)}")
-        return
+                f"refused: {sender.label()} may message only the active {display_for(target_role)} "
+                f"session (#{active_sid}), not #{target_session_id}. Chain: {_chain_str(sender)}")
+        raise PermissionError(
+            f"refused: {sender.label()} may message C-level sessions only, "
+            f"not {target_role}. Chain: {_chain_str(sender)}")
     if sender.kind == "secretary":
         # Enforce exactly what the docstring above promises: the CEO's
         # proxy may reach a C-level target, and nothing else — not a DEV
@@ -407,25 +415,32 @@ def attempt_wake(role: str, session_id: str, label: str) -> bool:
 _attempt_wake = attempt_wake
 
 
+def _report_wakes_immediately(sender: Identity, kind: str | None) -> bool:
+    """Workers (Identity kind 'dev'/'worker') and Project Heads reporting back must wake their recipient at once (O-20261226-2230-765f)."""
+    return kind == "report" and (sender.role == PH_ROLE or sender.kind in ("dev", "worker"))
+
+
 def wake_for_letter(role: str, session_id: str, label: str, prio: str = "normal",
-                    kind: str | None = None) -> bool | None:
+                    kind: str | None = None, *, force_wake: bool = False) -> bool | None:
     """The wake for a just-written letter. `kind` is `mailbox.letter_kind` of it:
     fyi and report never wake a C-level box (flag on or off), the letter waits
-    for its next prompt. Flag off, anything else is `_attempt_wake()`, every
-    time. On, `lib.mailbox.wake_due()` decides: an urgent letter wakes at once,
-    a normal one waits until 3 are waiting or the oldest has waited
-    ORG_WAKE_DEBOUNCE_S, and tools/mail_wake_sweep.py fires that late wake.
+    for its next prompt, unless `force_wake=True` (PH/worker `report` senders).
+    Flag off, anything else is `_attempt_wake()`, every time. On,
+    `lib.mailbox.wake_due()` decides: an urgent letter wakes at once, a normal
+    one waits until 3 are waiting or the oldest has waited ORG_WAKE_DEBOUNCE_S,
+    and tools/mail_wake_sweep.py fires that late wake.
     Returns None when the wake was held back; otherwise what `_attempt_wake()`
     returned. Never raises."""
-    try:
-        if not mailbox.wake_due(role, session_id, prio, kind=kind):
-            try:
-                notify.info(f"[send_to_cxo] wake held (debounce or fyi/report): {role}-{session_id}")
-            except Exception:
-                pass
-            return None
-    except Exception:
-        pass
+    if not force_wake:
+        try:
+            if not mailbox.wake_due(role, session_id, prio, kind=kind):
+                try:
+                    notify.info(f"[send_to_cxo] wake held (debounce or fyi/report): {role}-{session_id}")
+                except Exception:
+                    pass
+                return None
+        except Exception:
+            pass
     woke = _attempt_wake(role, session_id, label)
     if mailbox.envelope_on():
         mailbox.note_wake(role, session_id)
@@ -850,11 +865,12 @@ def send(role: str, message: str, sender: str | None = None, *,
     _log_hop(sender_identity, role, sid)
     from_role, from_sid = _mailbox_identity(sender_identity)
     effective_kind = mailbox.letter_kind(kind, message)
+    force_report_wake = _report_wakes_immediately(sender_identity, effective_kind)
     quiet_note = (
         f"\nnote: a {effective_kind} letter never wakes {display_for(role)}; "
         "it waits for the CEO's next prompt. If it must be acted on now, "
         "send it again as kind blocker (body starting `blocker · `)."
-        if mailbox.quiet_for(role, effective_kind) else ""
+        if (not force_report_wake and mailbox.quiet_for(role, effective_kind)) else ""
     )
     if ended:
         quiet_note += (f"\nnote: your owner {role}-{ended} is not open on any host, so this went to "
@@ -881,7 +897,7 @@ def send(role: str, message: str, sender: str | None = None, *,
     if role in SINGLETON_ROLES:
         _share_letter(letter)
     wake_for_letter(role, sid, label, mailbox.letter_prio(kind, prio),
-                    mailbox.letter_kind(kind, message))
+                    effective_kind, force_wake=force_report_wake)
     return (f"queued to {display_for(role)} #{sid}: [{label}] : {message}"
             + _subject_note(subject, message) + quiet_note)
 
@@ -892,9 +908,13 @@ PH_TARGET_RE = re.compile(rf"{PH_ROLE}-([0-9a-f]{{8}})")
 
 
 def resolve_target_role(target: str) -> str:
-    """Accept either display-name generation, checking role plus configured persona."""
+    """Accept either display-name generation, checking role plus configured persona.
+    Maps display role "cos" (Chief of Staff, Q-20261226-1513-4331) to canonical "coo"."""
     from lib import config, session_names
-    identity = session_names.clevel_identity(target)
+    cleaned = (target or "").strip()
+    if cleaned.lower() == "cos":
+        return "coo"
+    identity = session_names.clevel_identity(cleaned)
     if identity and config.persona_for(identity[0]).casefold() == identity[1]:
         return identity[0]
     return target
@@ -1001,8 +1021,9 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
     chain = _chain_ids(sender_identity) + [f"{PH_ROLE}:{sid}"]
     mailbox.send(PH_ROLE, sid, message, from_role, from_sid, chain=chain,
                  **_envelope_kw(subject, kind=kind, prio=prio))
+    ph_effective_kind = mailbox.letter_kind(kind, message)
     wake_for_letter(PH_ROLE, sid, label, mailbox.letter_prio(kind, prio),
-                    mailbox.letter_kind(kind, message))
+                    ph_effective_kind, force_wake=_report_wakes_immediately(sender_identity, ph_effective_kind))
     return (f"queued to Project Head #{sid}: [{label}] : {message}"
             + _subject_note(subject, message))
 

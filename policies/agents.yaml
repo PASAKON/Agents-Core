@@ -106,8 +106,8 @@ roles:
   # reads the roster from there (lib/roles.py); tests/test_c_level_roles.py
   # fails if any spot misses it.
   coo:
-    display: COO
-    persona: SomPong   # session name <HOST> COO (SomPong) #<id> (CEO 2026-10-14)
+    display: COO   # Must stay COO for live Postgres RLS trigger deploy/coo-gate/org_coo_role.sql (actor LIKE 'COO#%'); UI/Paseo renders COS via lib/session_names.py (Q-20261226-1513-4331)
+    persona: SomPong   # session name <HOST> COS (SomPong) (CEO 2026-12-26)
     persona_emoji: 👨🏽‍💼
     level: c
     model: "opus[1m]"

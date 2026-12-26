@@ -157,9 +157,12 @@ def test_ph_writes_only_to_its_own_lane(locks):
     ph = Identity("cxo", PH, PH_SID)
     sc.authorize(ph, "cto", OWNER, spawning=False)
     sc.authorize(ph, "cto", "newer001", spawning=False)  # the lane's restarted session
-    with pytest.raises(PermissionError, match="writes only to its own C-level"):
-        sc.authorize(ph, "cmo", None, spawning=False)
-    with pytest.raises(PermissionError, match="writes only to its own C-level"):
+    # CEO Q-20261226-1513-4331: PH may write to ANY live C-level (cto/cmo/coo/cfo/cgo)
+    sc.authorize(ph, "cmo", None, spawning=False)
+    sc.authorize(ph, "coo", None, spawning=False)
+    sc.authorize(ph, "cfo", None, spawning=False)
+    sc.authorize(ph, "cgo", None, spawning=False)
+    with pytest.raises(PermissionError, match="C-level sessions only"):
         sc.authorize(ph, PH, "ffff0000", spawning=False)
     with pytest.raises(PermissionError, match="cannot start a session"):
         sc.authorize(ph, "cto", None, spawning=True)
@@ -189,13 +192,20 @@ def test_ph_send_falls_back_to_the_lanes_active_session(locks, inbox, monkeypatc
     assert _boxes(inbox) == ["cto-newer001"]
 
 
-def test_ph_send_to_another_lane_writes_nothing(locks, inbox, monkeypatch):
+def test_ph_send_to_another_lane_writes_nothing(locks, inbox, monkeypatch, fake_launcher):
     sc.record_spawn(Identity("cxo", "cto", OWNER), PH, PH_SID)
     (locks / "cmo-active").write_text("cmo00001")
+    other_ph = "ffff0000"
+    sc.record_spawn(Identity("cxo", "cmo", "cmo00001"), PH, other_ph)
+    (locks / f"{PH}-{other_ph}.lock").write_text(str(fake_launcher(PH)))
     _as_ph(monkeypatch)
-    with pytest.raises(PermissionError):
-        sc.send("cmo", "hello")
+    # Cross-lane PH-to-PH remains refused and writes nothing (Q-20261226-1513-4331).
+    with pytest.raises(PermissionError, match="C-level sessions only"):
+        sc.send(f"{PH}-{other_ph}", "hello")
     assert _boxes(inbox) == []
+    # PH sending to another C-level (cmo) IS now allowed (Q-20261226-1513-4331).
+    sc.send("cmo", "hello")
+    assert _boxes(inbox) == ["cmo-cmo00001"]
 
 
 def test_ph_with_no_owner_cannot_send(locks, inbox, monkeypatch):

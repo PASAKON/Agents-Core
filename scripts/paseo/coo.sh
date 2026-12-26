@@ -10,7 +10,12 @@ declare -F no >/dev/null || no() { echo "org-claude (COO): $1" >&2; exit 2; }
 got="$(cd "$ROOT" && "$ORG_PY" -m tools.paseo_coo phase "$ORG_PASEO_COO")" || no "this chat is not the COO now"
 phase="${got% *}" sid="${got#* }"
 
-SOMPONG_DIR="${SOMPONG_DIR:-/opt/MoonieXHQ/Projects/MoonieX/SomPong}"
+SUPPORT_LINK="${SOMPONG_SUPPORT_DIR:-/opt/MoonieXHQ/Projects/MoonieX/Support}"
+if [ -z "${SOMPONG_DIR:-}" ] && [ -e "$SUPPORT_LINK" ]; then
+  SOMPONG_DIR="$SUPPORT_LINK"
+else
+  SOMPONG_DIR="${SOMPONG_DIR:-/opt/MoonieXHQ/Projects/MoonieX/SomPong}"
+fi
 COO_DIR="${ORG_PASEO_COO_DIR:-/var/lib/org-paseo-coo}"
 COO_USER="${SOMPONG_USER:-sompong}"
 uid="$(id -u "$COO_USER" 2>/dev/null)" || no "unix user $COO_USER does not exist"

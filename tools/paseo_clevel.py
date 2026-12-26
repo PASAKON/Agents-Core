@@ -29,9 +29,24 @@ from lib.config import live_c_level_roles  # noqa: E402
 from tools import clevel_gate, paseo_names, paseo_ph  # noqa: E402
 
 LOCKS_DIR = ROOT / "state" / "locks"
+PROJECTS_DIR = Path("/opt/MoonieXHQ/Agents/Projects")
+# Three Paseo home-screen folders (CEO Q-20261226-1513-4331 and Q-20261226-1537-3c9c, 2026-12-26):
+#   [C] Core     - /opt/MoonieXHQ/Agents/Core (C-levels except COS)
+#   [S] Support  - /opt/MoonieXHQ/Projects/MoonieX/Support -> SomPong (COS / SomPong)
+#   [P] Projects - /opt/MoonieXHQ/Agents/Projects (Home-Screen PHs; falls back to ROOT when absent)
+HOME_FOLDERS = {
+    "core": ROOT,
+    "support": Path("/opt/MoonieXHQ/Projects/MoonieX/Support"),
+    "projects": PROJECTS_DIR,
+}
 # Not coo: SomPong runs as its own unix user with its own environment and channel server.
 ROLES = tuple(r for r in live_c_level_roles() if r != "coo")
 SID_RE = re.compile(r"[0-9a-f]{8}")
+
+
+def projects_dir() -> Path:
+    """Return PROJECTS_DIR for Home-Screen PH workspaces ('[P] Projects'), falling back to ROOT when absent."""
+    return PROJECTS_DIR if PROJECTS_DIR.exists() else ROOT
 
 
 class Refused(Exception):
@@ -115,10 +130,11 @@ def first_prompt(role: str, sid: str) -> str:
             "run /session-open, then wait for the CEO.")
 
 
-def own_room(title: str) -> str:
+def own_room(title: str, path: Path | None = None, *, home_screen_ph: bool = False) -> str:
     """The id of an empty workspace called `title`, made when there is none. Started without one, a chat opens
     as a tab in the workspace of whoever ran the command (CFO and CGO did, 26 Dec 2026); the CEO wants each
-    C-level on its own row of the home page, and only Project Heads as tabs."""
+    C-level on its own row under [C] Core (COS under [S] Support), and Home-Screen PHs under [P] Projects
+    (Q-20261226-1537-3c9c)."""
     chats, rooms = paseo_names._rows("agent"), paseo_names._rows("workspace")
     if chats is None or rooms is None:
         raise Refused(f"the Paseo daemon at {paseo_ph.home()} does not answer")
@@ -126,7 +142,8 @@ def own_room(title: str) -> str:
     for w in rooms:
         if w.get("name") == title and w.get("workspaceId") and w["workspaceId"] not in used:
             return w["workspaceId"]
-    r = paseo_ph._run("workspace", "create", "--isolation", "local", "--path", str(ROOT), "--title", title,
+    ws_path = path if path is not None else (projects_dir() if home_screen_ph else ROOT)
+    r = paseo_ph._run("workspace", "create", "--isolation", "local", "--path", str(ws_path), "--title", title,
                       "--no-background", "--json", timeout=60)
     made = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
     if not isinstance(made, dict) or not made.get("workspaceId"):
