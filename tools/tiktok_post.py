@@ -752,6 +752,57 @@ def query_creator_info(
     return data
 
 
+def _record_draft_event(
+    account: str,
+    *,
+    kind: str,
+    publish_id: str,
+    state_dir: Path | None = None,
+) -> None:
+    """Append a zero-PII draft submission record so shared 24h draft counts can include clips."""
+    try:
+        path = _resolve_state_dir(state_dir) / "drafts.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        row = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "account": str(account or "").strip().lower(),
+            "kind": kind,
+            "publish_id": str(publish_id or ""),
+        }
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def verify_creator_account_match(
+    account: str,
+    *,
+    state_dir: Path | None = None,
+    http_fn: HttpFunc | None = None,
+    expected_handles: dict[str, str] | None = None,
+    incident_state_dir: Path | None = None,
+    pipe_id: str = "tiktok_post",
+) -> dict[str, Any]:
+    """P2 guard: check paused state and assert ``creator_username`` matches ``account`` before upload."""
+    from lib.send_incidents import is_pipe_paused, verify_tiktok_creator_handle
+
+    if is_pipe_paused(pipe_id, state_dir=incident_state_dir):
+        raise TikTokAPIError(f"Pipe '{pipe_id}' is paused due to a prior send incident")
+    data = query_creator_info(account, state_dir=state_dir, http_fn=http_fn)
+    returned_username = str(data.get("creator_username") or "")
+    ok, msg = verify_tiktok_creator_handle(
+        account=account,
+        returned_username=returned_username,
+        expected_handles=expected_handles,
+        state_dir=incident_state_dir,
+        pipe_id=pipe_id,
+    )
+    if not ok:
+        raise TikTokAPIError(f"Pre-send creator handle check refused: {msg}")
+    return data
+
+
 # ── 4. post (Direct Post / Inbox Draft, chunk math, status polling) ──────────
 
 def compute_chunks(video_size: int, chunk_size: int = DEFAULT_CHUNK_SIZE) -> ChunkPlan:
@@ -919,14 +970,28 @@ def post_video(
     http_fn: HttpFunc | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     clock_fn: Callable[[], float] | None = None,
+    verify_creator: bool | None = None,
+    expected_handles: dict[str, str] | None = None,
+    incident_state_dir: Path | None = None,
+    pipe_id: str = "tiktok_post",
 ) -> tuple[str, dict[str, Any]]:
     """Initialize video post, upload chunks via PUT, and poll status/fetch.
 
     Returns `(publish_id, final_status_data)`.
     """
+    do_verify = (http_fn is None) if verify_creator is None else bool(verify_creator)
     if http_fn is None:
         http_fn = _http_request
     validate_account(account)
+    if do_verify:
+        verify_creator_account_match(
+            account,
+            state_dir=state_dir,
+            http_fn=http_fn,
+            expected_handles=expected_handles,
+            incident_state_dir=incident_state_dir,
+            pipe_id=pipe_id,
+        )
     video_path = Path(file_path)
     if not video_path.is_file():
         raise FileNotFoundError(f"Video file not found: {video_path}")
@@ -1175,6 +1240,10 @@ def post_photo(
     http_fn: HttpFunc | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     clock_fn: Callable[[], float] | None = None,
+    verify_creator: bool | None = None,
+    expected_handles: dict[str, str] | None = None,
+    incident_state_dir: Path | None = None,
+    pipe_id: str = "tiktok_post",
 ) -> tuple[str, dict[str, Any], int]:
     """Stage images, POST `/v2/post/publish/content/init/`, poll status, and clean up.
 
@@ -1182,6 +1251,7 @@ def post_photo(
     Raises `TikTokUrlOwnershipError` (exit 3 in CLI) without retrying if TikTok
     reports `url_ownership_unverified` (or similar prefix verification error).
     """
+    do_verify = (http_fn is None) if verify_creator is None else bool(verify_creator)
     if http_fn is None:
         http_fn = _http_request
     validate_account(account)
@@ -1203,6 +1273,16 @@ def post_photo(
     refresh_token = str(tokens.get("refresh_token") or "").strip()
     if not access_token:
         raise TikTokConfigError(f"Stored token file for '{account}' has no access_token")
+
+    if do_verify:
+        verify_creator_account_match(
+            account,
+            state_dir=state_dir,
+            http_fn=http_fn,
+            expected_handles=expected_handles,
+            incident_state_dir=incident_state_dir,
+            pipe_id=pipe_id,
+        )
 
     token_dir, photo_urls = stage_photo_images(
         validated_images,

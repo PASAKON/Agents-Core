@@ -89,6 +89,16 @@ def _assert_no_secrets(text: str) -> None:
 
 # ── 1. Staging & cleanup ─────────────────────────────────────────────────────
 
+@pytest.fixture(autouse=True)
+def _mock_creator_handle_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Real creator_username mismatch refusal is tested in tests/test_coo_presend_guards.py.
+    monkeypatch.setattr(
+        tp,
+        "verify_creator_account_match",
+        lambda account, **_kw: {"creator_username": account},
+    )
+
+
 def test_stage_photo_images_copies_never_symlinks_and_sets_modes(tmp_path: Path):
     src_dir = tmp_path / "src"
     media_dir = tmp_path / "tiktok-media"

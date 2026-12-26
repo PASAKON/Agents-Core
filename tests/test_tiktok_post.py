@@ -382,6 +382,11 @@ def test_post_direct_post_multi_chunk_upload_and_status_polling(
     status_calls: list[dict[str, Any]] = []
 
     def fake_http(method: str, url: str, headers: dict[str, str], body: bytes | None = None):
+        if url == tp.CREATOR_INFO_URL:
+            return 200, {}, json.dumps({
+                "data": {"creator_username": "black_liquidity"},
+                "error": {"code": "ok", "message": ""},
+            }).encode("utf-8")
         if url == tp.DIRECT_POST_INIT_URL:
             assert method == "POST"
             assert headers["Authorization"] == f"Bearer {FAKE_ACCESS_TOKEN}"
@@ -495,6 +500,11 @@ def test_post_draft_uses_inbox_endpoint_and_handles_failed_status(
     init_bodies: list[dict[str, Any]] = []
 
     def fake_http(method: str, url: str, headers: dict[str, str], body: bytes | None = None):
+        if url == tp.CREATOR_INFO_URL:
+            return 200, {}, json.dumps({
+                "data": {"creator_username": "black_liquidity"},
+                "error": {"code": "ok", "message": ""},
+            }).encode("utf-8")
         if url == tp.INBOX_VIDEO_INIT_URL:
             init_urls.append(url)
             init_bodies.append(json.loads((body or b"{}").decode("utf-8")))
