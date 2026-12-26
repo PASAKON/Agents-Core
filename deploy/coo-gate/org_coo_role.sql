@@ -259,14 +259,14 @@ BEGIN
        OR jsonb_typeof(NEW.payload::jsonb -> 'by_session') IS DISTINCT FROM 'string'
        OR COALESCE(length(NEW.payload::jsonb ->> 'by_session'), 0) NOT BETWEEN 1 AND 64
        OR jsonb_typeof(NEW.payload::jsonb -> 'role') IS DISTINCT FROM 'string'
-       OR ((NEW.payload::jsonb ->> 'role') IN ('cto', 'cmo', 'cfo')) IS DISTINCT FROM TRUE
+       OR ((NEW.payload::jsonb ->> 'role') IN ('cto', 'cmo', 'cgo', 'cfo', 'project_manager')) IS DISTINCT FROM TRUE
        OR jsonb_typeof(NEW.payload::jsonb -> 'kind') IS DISTINCT FROM 'string'
        OR ((NEW.payload::jsonb ->> 'kind') IN ('question', 'blocker', 'report', 'fyi')) IS DISTINCT FROM TRUE
        OR jsonb_typeof(NEW.payload::jsonb -> 'subject') IS DISTINCT FROM 'string'
        OR COALESCE(length(NEW.payload::jsonb ->> 'subject'), 0) NOT BETWEEN 1 AND 120
        OR jsonb_typeof(NEW.payload::jsonb -> 'message') IS DISTINCT FROM 'string'
        OR COALESCE(length(NEW.payload::jsonb ->> 'message'), 0) NOT BETWEEN 1 AND 2000 THEN
-      RAISE EXCEPTION 'org_coo coo_letter_request payload must have keys by_session (1-64 chars), role (cto/cmo/cfo), kind (question/blocker/report/fyi), subject (1-120 chars), message (1-2000 chars)';
+      RAISE EXCEPTION 'org_coo coo_letter_request payload must have keys by_session (1-64 chars), role (cto/cmo/cgo/cfo/project_manager), kind (question/blocker/report/fyi), subject (1-120 chars), message (1-2000 chars)';
     END IF;
     RETURN NEW;
   END IF;
@@ -496,7 +496,15 @@ BEGIN
       (NULL::text, 'coo_letter_request', 'coo_gate',
        '{"by_session":"proof","role":"cto","kind":"question","subject":"proof subject","message":"proof message"}', true),
       (NULL::text, 'coo_letter_request', 'coo_gate',
-       '{"by_session":"proof","role":"cgo","kind":"question","subject":"proof subject","message":"proof message"}', false),
+       '{"by_session":"proof","role":"cgo","kind":"question","subject":"proof subject","message":"proof message"}', true),
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"project_manager","kind":"question","subject":"proof subject","message":"proof message"}', true),
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"coo","kind":"question","subject":"proof subject","message":"proof message"}', false),
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"ceo","kind":"question","subject":"proof subject","message":"proof message"}', false),
+      (NULL::text, 'coo_letter_request', 'coo_gate',
+       '{"by_session":"proof","role":"project_head","kind":"question","subject":"proof subject","message":"proof message"}', false),
       (NULL::text, 'coo_letter_request', 'coo_gate',
        '{"by_session":"proof","role":"cto","kind":"order","subject":"proof subject","message":"proof message"}', false),
       (NULL::text, 'coo_letter_request', 'coo_gate',
