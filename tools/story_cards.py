@@ -10,6 +10,7 @@ it posts nothing. Each channel shows its own link only: a BL card never carries 
 from __future__ import annotations
 
 import argparse
+import base64
 from dataclasses import dataclass
 from datetime import date, timedelta
 from html import escape
@@ -18,6 +19,29 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts" / "line_autopost"))
+
+FONT_DIR = ROOT / "assets" / "fonts"
+_FONT_FACE_CACHE: str | None = None
+
+
+def _font_face_css() -> str:
+    """Embed local OFL IBM Plex Sans Thai TTFs as base64 data URIs (cached once)."""
+    global _FONT_FACE_CACHE
+    if _FONT_FACE_CACHE is not None:
+        return _FONT_FACE_CACHE
+    reg_b64 = base64.b64encode((FONT_DIR / "IBMPlexSansThai-Regular.ttf").read_bytes()).decode("ascii")
+    semi_b64 = base64.b64encode((FONT_DIR / "IBMPlexSansThai-SemiBold.ttf").read_bytes()).decode("ascii")
+    rules = [
+        f"@font-face{{font-family:'IBMPlexSansThaiLocal';font-style:normal;font-weight:400;"
+        f"src:url(data:font/ttf;base64,{reg_b64}) format('truetype')}}"
+    ]
+    for weight in (600, 700, 800):
+        rules.append(
+            f"@font-face{{font-family:'IBMPlexSansThaiLocal';font-style:normal;font-weight:{weight};"
+            f"src:url(data:font/ttf;base64,{semi_b64}) format('truetype')}}"
+        )
+    _FONT_FACE_CACHE = "".join(rules)
+    return _FONT_FACE_CACHE
 
 W, H = 1080, 1920
 MAX_ROWS = 7
@@ -43,7 +67,7 @@ CHANNELS = {
 
 CSS = """
 *{margin:0;box-sizing:border-box}
-body{width:1080px;height:1920px;background:BG;color:#F4F5F7;font-family:'Noto Sans Thai',sans-serif;
+body{width:1080px;height:1920px;background:BG;color:#F4F5F7;font-family:'IBMPlexSansThaiLocal','Noto Sans Thai',sans-serif;
  display:flex;flex-direction:column;align-items:center;justify-content:center;padding:250px 80px 330px}
 .brand{font-weight:800;font-size:44px;letter-spacing:6px;color:ACCENT}
 h1{font-weight:800;font-size:84px;line-height:1.35;text-align:center;margin-top:14px}
@@ -63,7 +87,7 @@ td{padding:24px 0;border-top:2px solid #ffffff1f;vertical-align:middle}
 
 
 def page(ch: Channel, accent: str, body: str) -> str:
-    css = CSS.replace("BG", ch.background).replace("ACCENT", accent)
+    css = _font_face_css() + CSS.replace("BG", ch.background).replace("ACCENT", accent)
     return f'<!doctype html><html lang="th"><meta charset="utf-8"><style>{css}</style><body>{body}</body></html>'
 
 
@@ -99,11 +123,11 @@ def next_big(events: list, day: date):
 def calendar_html(ch: Channel, events: list, day: date, variant: int = 0) -> str:
     rows = pick_events(events, day)
     holidays = sorted({e.currency for e in events if e.when.date() == day and e.impact == "Holiday"})
-    head = f'<div class="brand">{escape(ch.brand)}</div><h1>ปฏิทินข่าววันนี้</h1><div class="sub">{thai_date(day)} · เวลาไทย</div>'
+    head = f'<div class="brand">{escape(ch.brand)}</div><h1>ปฏิทินข่าววันนี้</h1><div class="sub">{thai_date(day)} | เวลาไทย</div>'
     if rows:
         trs = []
         for e in rows:
-            numbers = " · ".join(f"{k} {escape(v)}" for k, v in (("คาด", e.forecast), ("ครั้งก่อน", e.previous)) if v)
+            numbers = " | ".join(f"{k} {escape(v)}" for k, v in (("คาด", e.forecast), ("ครั้งก่อน", e.previous)) if v)
             color = "#FF3B3B" if e.impact == "High" else "#FF9F1C"
             trs.append(f'<tr><td class="t">{e.when:%H:%M}</td><td class="c">{escape(e.currency)}</td><td class="e">'
                        f'<span class="dot" style="background:{color}"></span>{escape(e.title)}<small>{numbers}</small></td></tr>')
@@ -127,7 +151,7 @@ def render(html: str, out: Path) -> Path:
         try:
             pg = browser.new_page(viewport={"width": W, "height": H})
             pg.set_content(html)
-            pg.evaluate("document.fonts.ready")
+            pg.evaluate("() => document.fonts.ready")
             if pg.evaluate("document.documentElement.scrollHeight") > H:
                 raise RuntimeError(f"the card is taller than {H}px; nothing written")
             pg.screenshot(path=str(out))
