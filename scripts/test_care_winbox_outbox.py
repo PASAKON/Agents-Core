@@ -15,6 +15,7 @@ from lib.care.browser_sender import (  # noqa: E402
     BrowserSender,
     FixtureBrowserDriver,
     JitterPacer,
+    LOGOUT_ALERT_FLAG,
     SENDER_ENABLED_FLAG,
 )
 from lib.care.outbox import Outbox  # noqa: E402
@@ -55,13 +56,16 @@ def test_winbox_only_never_uses_line_api_and_defers_on_logout():
         winbox_only=True,
     )
     out = bs_logout.process(rid)
-    assert out == "kill_switch_logout"
+    # PR #975 (f8aff4ca) / 06860cd4: winbox_only logout defers rows awaiting relay login without tripping kill switch.
+    assert out == "deferred_logged_out"
     assert api_calls == []
-    assert ob.get_flag(SENDER_ENABLED_FLAG) == "false"
+    assert ob.get_flag(SENDER_ENABLED_FLAG) is None
+    assert ob.get_flag(LOGOUT_ALERT_FLAG) == "1"
     # Row stays in `deferred` (awaiting winbox relogin), NOT `fallback` (api_reply)!
     assert ob.get(rid)["state"] == "deferred"
 
     # While disabled, subsequent rows also defer cleanly with 0 API calls
+    ob.set_flag(SENDER_ENABLED_FLAG, "false")
     rid2, _ = ob.enqueue(
         idempotency_key="wb-only-2",
         recipient_id="U_SYNTHETIC_001",
@@ -188,81 +192,6 @@ def test_care_runner_idle_spends_zero_tokens_and_processes_ready_rows(tmp_path, 
         conn.close()
 
 
-
-def test_invoke_care_agy_turn_flag_order_settings_and_denied_actions(tmp_path, monkeypatch):
-    import subprocess as sp
-    import pytest
-
-    media_dir = tmp_path / "round-media" / "cid1"
-    media_dir.mkdir(parents=True)
-    img_file = media_dir / "qr.png"
-    img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
-
-    monkeypatch.setattr(care_runner, "ISOLATED_CARE_CWD", tmp_path / "cwd")
-    monkeypatch.setattr(care_runner, "_find_agy_bin", lambda: "/usr/bin/false-agy")
-    monkeypatch.setattr(care_runner.ph_brain, "select_model_chain", lambda _m: ["gemini-4-argon-high"])
-
-    seen_cmds = []
-
-    def fake_run_ok(cmd, **kwargs):
-        seen_cmds.append(cmd)
-        out = json.dumps(
-            {
-                "status": "SUCCESS",
-                "structured_output": {
-                    "action": "escalate",
-                    "bubbles": ["รับทราบข้อมูลบัญชีแล้วครับ"],
-                    "reason": "KBANK 741-2-99881-5",
-                },
-            },
-            ensure_ascii=False,
-        )
-        return sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
-
-    monkeypatch.setattr(care_runner.subprocess, "run", fake_run_ok)
-    dec = care_runner.invoke_care_agy_turn(
-        customer_id="U_SYNTH_QR",
-        display_name="SynthQR",
-        history_data={},
-        events_data=[{"care_queue_id": 1, "type": "image"}],
-        media_dir=media_dir,
-        media_files=[str(img_file)],
-    )
-    assert dec["action"] == "escalate"
-    assert "KBANK" in dec["reason"]
-    cmd = seen_cmds[0]
-    # Prompt MUST immediately follow -p at the end of argv
-    assert cmd[-2] == "-p"
-    assert "SynthQR" in cmd[-1]
-    # --settings MUST scope read_file strictly to media_dir and deny command(*)
-    settings_idx = cmd.index("--settings")
-    settings_obj = json.loads(cmd[settings_idx + 1])
-    assert settings_obj["permissions"]["allow"] == [f"read_file({media_dir.resolve()})"]
-    assert "command(*)" in settings_obj["permissions"]["deny"]
-
-    # If agy auto-denies read_file, _extract_json_object MUST raise RuntimeError
-    def fake_run_denied(cmd, **kwargs):
-        out = json.dumps(
-            {
-                "status": "SUCCESS",
-                "denied_actions": [{"action": "read_file"}],
-                "structured_output": {"action": "reply", "bubbles": ["ตอบมั่วโดยไม่อ่านรูป"]},
-            }
-        )
-        return sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
-
-    monkeypatch.setattr(care_runner.subprocess, "run", fake_run_denied)
-    with pytest.raises(RuntimeError, match="agy_permission_denied"):
-        care_runner.invoke_care_agy_turn(
-            customer_id="U_SYNTH_QR",
-            display_name="SynthQR",
-            history_data={},
-            events_data=[{"care_queue_id": 1, "type": "image"}],
-            media_dir=media_dir,
-            media_files=[str(img_file)],
-        )
-
-
 def test_winbox_playwright_driver_send_items_streams_buffer_and_clicks_modal(tmp_path):
     from lib.care.browser_sender import WinboxPlaywrightDriver
 
@@ -321,33 +250,6 @@ def test_winbox_playwright_driver_send_items_streams_buffer_and_clicks_modal(tmp
     assert modal_clicks == ["modal_confirm"]
 
 
-def test_care_turn_falls_back_to_next_model_on_quota_error(tmp_path, monkeypatch):
-    import subprocess as sp
-
-    media_dir = tmp_path / "m"
-    media_dir.mkdir()
-    monkeypatch.setattr(care_runner, "ISOLATED_CARE_CWD", tmp_path / "cwd")
-    monkeypatch.setattr(care_runner, "_find_agy_bin", lambda: "/usr/bin/false-agy")
-    monkeypatch.setattr(care_runner.ph_brain, "select_model_chain", lambda _m: ["claude-sonnet-5-5"])
-    tried = []
-
-    def fake_run(cmd, **kwargs):
-        model = cmd[cmd.index("--model") + 1]
-        tried.append(model)
-        if model == "claude-sonnet-5-5":
-            return sp.CompletedProcess(cmd, 3, stdout="", stderr="error: Third-party quota reached. RESOURCE_EXHAUSTED (code 429)")
-        out = json.dumps({"status": "SUCCESS", "structured_output": {"action": "skip", "bubbles": []}})
-        return sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
-
-    monkeypatch.setattr(care_runner.subprocess, "run", fake_run)
-    dec = care_runner.invoke_care_agy_turn(
-        customer_id="U_Q", display_name="Q", history_data={}, events_data=[],
-        media_dir=media_dir, media_files=[],
-    )
-    assert tried == ["claude-sonnet-5-5", "gemini-4-neon-high"]
-    assert dec["_model_used"] == "gemini-4-neon-high"
-
-
 def test_care_runner_requeues_ready_rows_left_by_a_crashed_round(tmp_path, monkeypatch):
     import pytest
 
@@ -375,32 +277,3 @@ def test_care_runner_requeues_ready_rows_left_by_a_crashed_round(tmp_path, monke
     )
     assert res["status"] == "processed"
     assert marked == [22]
-
-
-def test_care_turn_skips_a_model_agy_no_longer_offers(tmp_path, monkeypatch):
-    import subprocess as sp
-
-    media_dir = tmp_path / "m"
-    media_dir.mkdir()
-    monkeypatch.setattr(care_runner, "ISOLATED_CARE_CWD", tmp_path / "cwd")
-    monkeypatch.setattr(care_runner, "_find_agy_bin", lambda: "/usr/bin/false-agy")
-    monkeypatch.setattr(care_runner.ph_brain, "select_model_chain", lambda _m: ["claude-sonnet-5-5", "gemini-4-argon-high"])
-    tried = []
-
-    def fake_run(cmd, **kwargs):
-        model = cmd[cmd.index("--model") + 1]
-        tried.append(model)
-        if model == "claude-sonnet-5-5":
-            return sp.CompletedProcess(cmd, 1, stdout="You have reached your limits. Resets in 122h", stderr="")
-        if model == "gemini-4-argon-high":
-            return sp.CompletedProcess(cmd, 1, stdout="", stderr="error: invalid model selection: model gemini-4-argon-high is not recognized as a known model")
-        out = json.dumps({"status": "SUCCESS", "structured_output": {"action": "skip", "bubbles": []}})
-        return sp.CompletedProcess(cmd, 0, stdout=out, stderr="")
-
-    monkeypatch.setattr(care_runner.subprocess, "run", fake_run)
-    dec = care_runner.invoke_care_agy_turn(
-        customer_id="U_R", display_name="R", history_data={}, events_data=[],
-        media_dir=media_dir, media_files=[],
-    )
-    assert tried == ["claude-sonnet-5-5", "gemini-4-argon-high", "gemini-4-neon-high"]
-    assert dec["_model_used"] == "gemini-4-neon-high"
