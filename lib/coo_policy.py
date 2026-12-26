@@ -31,11 +31,12 @@ COO_RESPAWN_HOST = "contabo"
 RESPAWN_WINDOW_S = 10 * 60
 RESPAWN_MAX_PER_WINDOW = 1
 RESPAWN_MAX_PER_THAI_DAY = 3
-# Peer C-level letters from SomPong (#1074): cto, cmo, or cfo only. Built from the full
-# 5-role C-level roster so runtime code never carries a partial roster literal.
+# Peer C-level + PM Worker letters from SomPong (#1074, COS request 2026-12-27):
+# cto, cmo, cgo, cfo, and project_manager only (never coo, ceo, or project_head).
+# Built from the full 5-role C-level roster so runtime code never carries a partial roster literal.
 COO_LETTER_ROLES = tuple(
-    r for r in ("cto", "cmo", "cgo", "cfo", "coo") if r not in (COO_ROLE, "cgo")
-)
+    r for r in ("cto", "cmo", "cgo", "cfo", "coo") if r != COO_ROLE
+) + ("project_manager",)
 COO_LETTER_KINDS = ("question", "blocker", "report", "fyi")
 COO_LETTER_SUBJECT_MAX = 120
 COO_LETTER_MESSAGE_MAX = 2000

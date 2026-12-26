@@ -1714,7 +1714,7 @@ def _letter_events(kind="coo_letter_request") -> list[dict]:
 
 
 def test_letter_policy_constants_and_checks():
-    assert coo_policy.COO_LETTER_ROLES == ("cto", "cmo", "cfo")
+    assert coo_policy.COO_LETTER_ROLES == ("cto", "cmo", "cgo", "cfo", "project_manager")
     assert coo_policy.COO_LETTER_KINDS == ("question", "blocker", "report", "fyi")
     assert coo_policy.COO_LETTER_SUBJECT_MAX == 120
     assert coo_policy.COO_LETTER_MESSAGE_MAX == 2000
@@ -1724,7 +1724,7 @@ def test_letter_policy_constants_and_checks():
     for role in coo_policy.COO_LETTER_ROLES:
         for kind in coo_policy.COO_LETTER_KINDS:
             coo_policy.check_letter(role, kind)
-    for bad_role in ("cgo", "coo", "ceo", "project_head", "developer", "CTO", ""):
+    for bad_role in ("coo", "ceo", "project_head", "developer", "CTO", ""):
         with pytest.raises(coo_policy.CooLetterRefused):
             coo_policy.check_letter(bad_role, "question")
     for bad_kind in ("order", "ask", "message", "answer", "QUESTION", ""):
@@ -1798,7 +1798,6 @@ def test_letter_gate_queues_valid_requests_and_scopes_status_to_same_coo_session
     ({"prio": "urgent"}, "prio"),
     ({"priority": "urgent"}, "priority"),
     ({"from": "ceo"}, "from"),
-    ({"role": "cgo"}, "refused"),
     ({"role": "coo"}, "refused"),
     ({"role": "ceo"}, "refused"),
     ({"role": "developer"}, "refused"),
@@ -2068,14 +2067,66 @@ def test_sql_clevel_letter_view_guard_and_proof_rows():
     # Section 6 proves accepted shape + unknown role, unknown kind, extra key, too-long message,
     # non-null task_id, and coo_letter_done written by org_coo.
     assert "FOR proof_task_id, proof_kind, proof_actor, proof_payload, proof_accept" in sql
-    assert '"role":"cgo"' in sql and '"kind":"order"' in sql and '"spawn":true' in sql
+    assert '"role":"cgo"' in sql and '"role":"project_manager"' in sql
+    assert '"role":"coo"' in sql and '"role":"ceo"' in sql and '"role":"project_head"' in sql
+    assert '"kind":"order"' in sql and '"spawn":true' in sql
     assert "repeat('x', 2001)" in sql and "'task-proof', 'coo_letter_request'" in sql
     assert "'coo_letter_done', 'coo_gate'" in sql
+    # Standalone idempotent patch function matches org_coo_role.sql verbatim.
+    patch_sql = (ROOT / "deploy" / "coo-gate" / "patch_org_coo_letter_roles.sql").read_text()
+    fn_start = sql.index("CREATE OR REPLACE FUNCTION org_coo_events_guard()")
+    fn_end = sql.index("\n$fn$;", fn_start) + len("\n$fn$;")
+    assert sql[fn_start:fn_end] in patch_sql
 
     with db_mod.get_conn() as conn:
         db_mod.log_event(conn, None, "test", "private_event", {"private": "secret"})
         assert conn.execute("SELECT * FROM coo_letter_events").fetchall() == []
     assert "FROM events" not in (ROOT / "runners/coo_gate.py").read_text()
+
+
+def test_letter_dispatch_delivers_cgo_and_project_manager_without_spawning(tmp_path, monkeypatch):
+    from lib import mailbox
+    from tools import paseo_ph, send_to_cxo
+
+    sent_cxo = []
+    sent_mb = []
+    woken = []
+    monkeypatch.setattr(send_to_cxo, "send", lambda role, body, **kw: sent_cxo.append((role, body, kw)) or "ok")
+    monkeypatch.setattr(mailbox, "send", lambda *a, **kw: sent_mb.append((a, kw)) or {})
+    monkeypatch.setattr(coo_dispatch, "LOCKS_DIR", tmp_path)
+
+    # 1. cgo letter succeeds through send_to_cxo.send.
+    r_cgo = _letter(role="cgo", kind="question", subject="Growth check", message="Status?")
+    assert r_cgo["ok"] is True and r_cgo["role"] == "cgo"
+
+    # 2. project_manager letter with no claim fails closed without spawning.
+    r_pm1 = _letter(role="project_manager", kind="report", subject="PM ping", message="Check tasks")
+    assert r_pm1["ok"] is True and r_pm1["role"] == "project_manager"
+    out1 = coo_dispatch.letter_once()
+    by_id1 = {r["request_id"]: r for r in out1}
+    assert by_id1[r_cgo["request_id"]]["ok"] is True
+    assert by_id1[r_pm1["request_id"]]["ok"] is False
+    assert "no active project_manager session found" in by_id1[r_pm1["request_id"]]["reason"]
+    assert len(sent_cxo) == 1 and sent_cxo[0][0] == "cgo"
+    assert sent_mb == [] and woken == []
+
+    # 3. Existing live project_manager-*.paseo claim receives mailbox + wake.
+    (tmp_path / "project_manager-abcd1234.paseo").write_text("11111111-1111-1111-1111-111111111111\n")
+    monkeypatch.setattr(paseo_ph, "alive", lambda sid, locks_dir=None, role=None: sid == "abcd1234" and role == "project_manager")
+    monkeypatch.setattr(paseo_ph, "wake", lambda sid, text, locks_dir=None, role=None: woken.append((sid, role, text)) or True)
+    r_pm2 = _letter(role="project_manager", kind="blocker", subject="PM urgent", message="Need status")
+    out2 = coo_dispatch.letter_once()
+    assert len(out2) == 1 and out2[0]["request_id"] == r_pm2["request_id"]
+    assert out2[0]["ok"] is True and out2[0]["reason"] == "delivered"
+    assert len(sent_mb) == 1 and sent_mb[0][0][:2] == ("project_manager", "abcd1234")
+    assert len(woken) == 1 and woken[0][:2] == ("abcd1234", "project_manager")
+
+    # 4. Wake failure is reported honestly (ok=False).
+    monkeypatch.setattr(paseo_ph, "wake", lambda sid, text, locks_dir=None, role=None: False)
+    r_pm3 = _letter(role="project_manager", kind="fyi", subject="PM note", message="Note")
+    out3 = coo_dispatch.letter_once()
+    assert len(out3) == 1 and out3[0]["request_id"] == r_pm3["request_id"]
+    assert out3[0]["ok"] is False and out3[0]["reason"] == "project_manager room not woken"
 
 
 def test_letter_mcp_gate_and_tick_roundtrip(monkeypatch):

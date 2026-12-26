@@ -758,7 +758,53 @@ def _safe_send_failure_reason(exc: Exception, role: str) -> str:
     """A failure reason for coo_letter_done that never carries message text, secrets or target ids."""
     if isinstance(exc, ValueError) and str(exc).startswith("no active "):
         return f"no active {role} session found"
+    if isinstance(exc, RuntimeError) and str(exc) == "project_manager room not woken":
+        return "project_manager room not woken"
     return f"send_error:{type(exc).__name__}"
+
+
+def _send_to_pm(
+    body: str,
+    *,
+    subject: str,
+    kind: str,
+    by_session: str,
+    locks_dir: Path | None = None,
+) -> str:
+    """Deliver a COS letter to an existing live project_manager Shadow Tab claim without spawning."""
+    from lib import mailbox
+    from tools import paseo_ph
+
+    eff_locks = locks_dir or LOCKS_DIR
+    claims = sorted(
+        eff_locks.glob("project_manager-*.paseo"),
+        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        reverse=True,
+    )
+    target_sid = ""
+    for claim in claims:
+        sid = claim.stem.removeprefix("project_manager-")
+        if not sid:
+            continue
+        if paseo_ph.alive(sid, locks_dir=eff_locks, role="project_manager"):
+            target_sid = sid
+            break
+    if not target_sid:
+        raise ValueError("no active project_manager session found")
+    mailbox.send(
+        "project_manager",
+        target_sid,
+        body,
+        coo_policy.COO_ROLE,
+        by_session,
+        subject=subject,
+        kind=kind,
+    )
+    wake_text = f"[{kind} from coo-{by_session}] {subject}\n\n{body}"
+    woke = paseo_ph.wake(target_sid, wake_text, locks_dir=eff_locks, role="project_manager")
+    if woke is not True:
+        raise RuntimeError("project_manager room not woken")
+    return target_sid
 
 
 def letter_once(*, now=None) -> list[dict]:
@@ -874,8 +920,11 @@ def letter_once(*, now=None) -> list[dict]:
             )
             send_kind = _LETTER_SEND_KIND[kind]
             try:
-                with _as_coo_sender(by_session):
-                    send_to_cxo.send(role, body, subject=clean_subject, kind=send_kind)
+                if role == "project_manager":
+                    _send_to_pm(body, subject=clean_subject, kind=send_kind, by_session=by_session)
+                else:
+                    with _as_coo_sender(by_session):
+                        send_to_cxo.send(role, body, subject=clean_subject, kind=send_kind)
             except Exception as exc:
                 log.warning(
                     "clevel_letter %s role=%s failed: %s",
