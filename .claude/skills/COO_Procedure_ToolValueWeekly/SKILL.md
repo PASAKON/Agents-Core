@@ -6,7 +6,8 @@ owner: COO
 audience: [coo, cto]
 created_by: agent
 author: {role: cto, date: "2026-10-14"}
-improved_by: []
+improved_by:
+  - {role: cto, date: "2026-12-26", what: "30-day idle flag & 14-day churn freeze for gates/pipes (CEO Q-20261226-0206-ca69, all 5 CXOs)"}
 aka: []
 ---
 
@@ -73,6 +74,11 @@ CEO order 13 Oct 2026; subscription target 14 Oct ($320 → $140 a month).
 | JEV | ≥1 call per wired site a week | jev_lab balance |
 
 They print as `เกณฑ์ที่เสนอ` until the CEO rules. A missing source never trips a floor.
+
+### Gate & pipe lifecycle flags (CEO 2026-12-26, Q-20261226-0206-ca69, all 5 CXOs)
+
+- **30-day idle prune:** any gate or pipe (`config/org-pipes.yaml`) with `0` calls in `30` days surfaces under `ต่ำกว่าเกณฑ์` for CTO consolidation or archive.
+- **14-day churn freeze:** `> 2` engine logic PRs to the same gate or pipe in `14` days triggers a CTO churn freeze (move volatile thresholds/wordlists back into YAML config or `SKILL.md`).
 
 ## Phase gates (CEO 14 Oct 2026, per runner × job type, from runner_fit)
 

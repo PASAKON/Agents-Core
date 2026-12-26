@@ -205,6 +205,14 @@ CEO, 26 Dec ~01:40 TH: "เขาจะได้ไม่ต้องทำ ผ�
   with the pipe id, the exact command, the error and the Run card id.
 - A pipe gives no new right. Money, secrets, deletion and posts to customers still need the CEO's card.
 
+### When a Skill becomes a Code Gate or a Pipe (CEO 2026-12-26, Q-20261226-0206-ca69, all 5 CXOs)
+
+CEO ruling on `Q-20261226-0206-ca69` (`2026-12-26T02:07:14.497Z`): `"ใช้เกณฑ์นี้ทั้ง 5 CXO (ผิดซ้ำ 2 งาน + นิ่ง 7 วัน = ด่าน, ซ้ำเกิน 3 ครั้ง = ท่อ, ร้าง 30 วันยุบ)"`. Plan: `docs/plans/lauren-tan-code-gates-transcripts-and-plan-2026-12-26.md` §5.
+1. **New systems start as `SKILL.md`.** Day-1 safety uses existing shared money, secret, MD5 and pre-send gates, never premature custom pipes.
+2. **Code Gate threshold:** `>= 2` independent misses (ADR 0026) + `100%` deterministic Yes/No check + rule stable `>= 7` days. Remove the duplicated prose ban from `SKILL.md` in the same PR (taste, story and humor stay in `SKILL.md`). Owner CXO proposes → CTO approves and merges.
+3. **Pipe (`config/org-pipes.yaml`) threshold:** `> 3` manual repeats and `>= 4` expected runs/month (or a paid API / external send boundary). Owner CXO requests → CTO decides Go/No-Go (refuses volatile or low-ROI pipes).
+4. **Zero-churn & ROI enforcement:** separate volatile thresholds and wordlists into YAML config (never hardcode them in Python engine code; the owner CXO edits config). Single-Door `PreToolUse` blocks legacy bypass paths once a pipe is `working`. `> 2` engine-code edits in `14` days triggers a CTO churn freeze (move volatile parts back to YAML or `SKILL.md`). `0` uses in `30` days flags `ต่ำกว่าเกณฑ์` in Monday tool-value reporting for consolidation or archive.
+
 ## Messaging another session (CEO 2026-10-13 & 2026-12-06, every C-level and PH, every machine)
 
 - **Claude C-level / PH sessions (`SendMessage` or `send_to_cxo`):** Before sending, run `bash scripts/live-sessions.sh` (one call, every host, under 1k tokens) and send only to a name it prints, verbatim — never to a name from memory or an old ListAgents list; "N agents are named X" → re-send with the `[ref]` the error marks active. Design + rollout: `docs/ops/live-sessions.md`.

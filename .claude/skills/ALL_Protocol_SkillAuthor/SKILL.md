@@ -14,6 +14,7 @@ improved_by:
   - {role: cto, date: "2026-09-27", what: "kinds, naming, create/update/rename procedures, templates (CEO rulings 2026-09-27)"}
   - {role: cto, date: "2026-10-02", what: "Workflow template binds to flow.yaml (references/workflow-flow.md), lint code 18 (CEO ruling 2026-10-02)"}
   - {role: cto, date: "2026-10-30", what: "§4 PH route: a PH writes a skill on a branch, its lane reviewer merges it (CEO 2026-10-30)"}
+  - {role: cto, date: "2026-12-26", what: "§5 Skill-to-Code-Gate promotion & Skill-Diet rule (CEO Q-20261226-0206-ca69, all 5 CXOs)"}
 ---
 
 # Skill Author — how the org makes and keeps a skill
@@ -147,6 +148,7 @@ an existing skill still needs ADR 0026 evidence.
 5. **A second kind creeping in** → §8.
 6. **Change everything the edit contradicts in the same commit** — negatives, examples, the description.
    Commit `skill(<name>): note | rule | flip — <what> — evidence <…>`.
+7. **Promotion to Code Gate & Skill-Diet (`Q-20261226-0206-ca69`, all 5 CXOs).** Promote a rule from `SKILL.md` to a deterministic Code Gate only when all three hold: `>= 2` independent misses (ADR 0026), a `100%` deterministic Yes/No check, and stability `>= 7` days (owner CXO proposes → CTO approves/merges). In the same PR, delete the duplicated mechanical prose ban from `SKILL.md` so the gate is the single source of truth. Do **not** write code gates for unstable (`< 7` days) or taste/story/humor rules — those stay in `SKILL.md`.
 
 ## 6 · Rename — one phase at a time, each skill the same way
 
