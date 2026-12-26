@@ -110,11 +110,16 @@ def test_dual_cli_flags_and_env_precedence(monkeypatch):
     assert bl_dm_cli.resolve_cos_recipient(env={"LUNAR_COO_BOX": "lcoo"})[0] == "lcoo"
 
     # Module reload checks ORG_PASEO_COS_DIR > ORG_PASEO_COO_DIR.
-    monkeypatch.setenv("ORG_PASEO_COS_DIR", "/tmp/cos-dir")
-    monkeypatch.setenv("ORG_PASEO_COO_DIR", "/tmp/coo-dir")
     import tools.paseo_cos as pc
-    importlib.reload(pc)
-    assert str(pc.COS_DIR) == "/tmp/cos-dir"
-    monkeypatch.delenv("ORG_PASEO_COS_DIR", raising=False)
-    importlib.reload(pc)
-    assert str(pc.COS_DIR) == "/tmp/coo-dir"
+    try:
+        monkeypatch.setenv("ORG_PASEO_COS_DIR", "/tmp/cos-dir")
+        monkeypatch.setenv("ORG_PASEO_COO_DIR", "/tmp/coo-dir")
+        importlib.reload(pc)
+        assert str(pc.COS_DIR) == "/tmp/cos-dir"
+        monkeypatch.delenv("ORG_PASEO_COS_DIR", raising=False)
+        importlib.reload(pc)
+        assert str(pc.COS_DIR) == "/tmp/coo-dir"
+    finally:
+        monkeypatch.delenv("ORG_PASEO_COS_DIR", raising=False)
+        monkeypatch.delenv("ORG_PASEO_COO_DIR", raising=False)
+        importlib.reload(pc)
