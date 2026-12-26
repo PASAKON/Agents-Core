@@ -30,6 +30,7 @@ Locked by CEO approval on **`Q-20261216-1812-9393`** (`2026-12-17`, after iterat
    - Every beat's raw video clip group MUST sum to that beat's **exact audio duration** from `unified_6lang_1x_timeline.json` (`0.000s` cumulative drift across beat transitions).
    - Place the speaker's on-mouth close-up raw clip **FIRST at `t = 0.00`** of that beat so mouth movement starts in sync with the voice; follow with reaction/OTS/action/pan shots (`100%` Native `1.0x`, `0` Slow, `0` Freeze).
 4. **HARD — Brand & Duanju Hook Overlay Kit (Style A V3 Approved Layout).**
+   - **Why hard:** CEO ruling `Q-20261216-1812-9393` (V2 rejected for missing top-right logo; V3 locked the brand layout so muted scrollers grasp the conflict in `1.5s` and bottom text stays above YouTube Shorts' UI zone `y > 1580`).
    - **Top-Right Circular `[JT]` Logo (BL Style):** `/opt/MoonieXHQ/Work/cn-series/publish/endframe/jade_tally_real_logo_circle.png`, `104×104px` at `(x=928, y=72)` with emerald `#00E085` + gold `#FFE082` rim and soft drop shadow.
    - **Top Pill Badge:** `พากย์ไทย 10 เสียง · <ชื่อซีรีส์>` (`Kanit-Bold 32px`, emerald pill `#00A86B`, `y=196..248`).
    - **2-Line Duanju 3-Second Viral Hook Headline:** `Kanit-Black` (`74px` white top line at `y=262` + `72px` gold `#FFD740` punchline at `y=346`, `10px` black stroke + drop shadow) so muted scrollers grasp the conflict in `1.5s`.
