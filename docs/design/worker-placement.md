@@ -10,7 +10,7 @@ editing runs on the Mac or winbox. This file fills the gaps between those senten
 
 | kind | Hosts, in order | If none fits |
 |---|---|---|
-| `clevel` (CTO, CMO, COO, CFO rooms) | contabo | always on, never closed by this policy |
+| `clevel` (CTO, CMO, COS, CFO rooms) | contabo | always on, never closed by this policy |
 | `code` (write, test, review, merge) | contabo | wait in the queue; never moves |
 | `care` (LuNar, LINE bots, webhooks) | contabo | wait |
 | `text` (plans, scripts, research without a login) | contabo, winbox | wait |

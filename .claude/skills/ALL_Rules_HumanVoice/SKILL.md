@@ -13,7 +13,7 @@ aka: []
 
 # MoonieX Human Voice & Brand Voice — Org-Wide Binding Rules (TH & EN)
 
-Binds every session and worker (`CMO`, `CTO`, `COO`, `CFO`, `CGO`, `PH`, `care`, `video_editor`, `script_writer`, `web_designer`, `developer`, `browser_operator`) across **every channel, project, and product in MoonieX HQ** — both **retroactively and going forward** (CEO ruling 2026-12-07). Detailed bilingual writing specs, before/after examples, and per-brand voice rows live in `CMO_Standard_HumanVoice_BrandMatrix`; Thai-specific final-pass mechanics live in `CMO_Standard_HumanVoice_TH`; mechanical enforcement lives in `scripts/check-post-text.sh`.
+Binds every session and worker (`CMO`, `CTO`, `COS`, `CFO`, `CGO`, `PH`, `care`, `video_editor`, `script_writer`, `web_designer`, `developer`, `browser_operator`) across **every channel, project, and product in MoonieX HQ** — both **retroactively and going forward** (CEO ruling 2026-12-07). Detailed bilingual writing specs, before/after examples, and per-brand voice rows live in `CMO_Standard_HumanVoice_BrandMatrix`; Thai-specific final-pass mechanics live in `CMO_Standard_HumanVoice_TH`; mechanical enforcement lives in `scripts/check-post-text.sh`.
 
 ## Rules
 
@@ -45,7 +45,7 @@ Binds every session and worker (`CMO`, `CTO`, `COO`, `CFO`, `CGO`, `PH`, `care`,
 
 6. **Proactive Living Governance — AI continuously audits and proposes Human Voice & Brand updates (CEO delegation 2026-12-07).**
    - Every model release shifts default LLM vocabulary and rhythm, and MoonieX HQ continuously launches new channels and products.
-   - Agents (led by `CMO` for brand/copy, `COO` for skill curation and Care, `CGO` for audience retention/comments, and `CTO` for automated gates/UI copy) must actively watch for:
+   - Agents (led by `CMO` for brand/copy, `COS` for skill curation and Care, `CGO` for audience retention/comments, and `CTO` for automated gates/UI copy) must actively watch for:
      1. New recurring TH/EN AI clichés or punctuation habits slipping into drafts;
      2. Viewer comments calling a post/video `"เหมือน AI เขียน"` / `"บอท"` or 3-second hook drop-offs;
      3. CEO hand-edits on drafts, LINE messages, or Run Inbox cards (each CEO edit is ground-truth baseline data);

@@ -175,7 +175,7 @@ Nothing in this feature prints a Remote Control id: tests and the CLI show count
 `ph <project> --session <sid>` sets `projects.ph_session`. `<sid>` is 4 to 16 of `[a-z0-9]` (a `project_head-` prefix is
 accepted and dropped); a bad one is exit 2 and the error does not repeat the value. Who may run it:
 
-- the C-level of the project's lane, the COO, the CEO;
+- the C-level of the project's lane, the COS, the CEO;
 - **never a Project Head**, never a worker, never a C-level of another lane. The refusal is exit 1, is appended to
   `state/reports/portfolio-refusals.jsonl`, and holds **whatever `ORG_PORTFOLIO_ENFORCE` says**: the other verbs let a
   refused caller through while that flag is off, this one has no soft mode.
@@ -199,7 +199,7 @@ approved, change that one constant and the CHECK together.
 
 To go back, unset the variable: the next push is v2 again.
 
-**The COO gate reads the same payload.** `runners/coo_gate.py` `op_portfolio` calls `portfolio_push.build_payload()` as
+**The COS gate reads the same payload.** `runners/coo_gate.py` `op_portfolio` calls `portfolio_push.build_payload()` as
 the database role `org_coo`, which only has SELECT. v3 also reads `live_sessions.bridge_id`, and
 `deploy/coo-gate/org_coo_role.sql` does not grant that column (it lists `host, uuid, sid, role, name, address, status,
 pid, seen_at, verified`). So do not put `PORTFOLIO_MONITOR_V=3` in an environment the gate shares with the pusher until
@@ -217,4 +217,4 @@ is not part of this change. Each process sets the variable on its own, so the pu
 - **`_snapshot_from_hub` is private to `tools/live_sessions.py`.** v3 reuses it so that "stale" is one rule; a rename
   there breaks v3 (a test fails).
 - **`ph_link` rides on `heartbeat_rollup`** (section 7).
-- **`org_coo` cannot read `bridge_id`** (section 8): a v3 read through the COO gate fails until that grant is made.
+- **`org_coo` cannot read `bridge_id`** (section 8): a v3 read through the COS gate fails until that grant is made.

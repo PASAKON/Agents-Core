@@ -15,7 +15,7 @@
 kinds: [rules, knowledge, workflow, procedure, standard, gate, protocol]
 
 # Valid ROLE prefixes of a name and valid `owner:` values. CXO = every C-level.
-c_levels: [CTO, CMO, CGO, CFO, COO, CXO]
+c_levels: [CTO, CMO, CGO, CFO, COS, COO, CXO]
 
 # Imported public skills: not ours, out of scope until the CEO sorts them
 # (CEO 2026-09-27). No kind, no rename, no edit; every guard skips them.

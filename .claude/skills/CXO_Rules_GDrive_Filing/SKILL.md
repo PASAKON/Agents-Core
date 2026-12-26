@@ -1,7 +1,7 @@
 ---
 name: CXO_Rules_GDrive_Filing
 kind: rules
-owner: COO
+owner: COS
 aka: [gdrive-filing]
 origin: mooniex-org
 scope: >-

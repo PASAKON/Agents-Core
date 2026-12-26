@@ -194,7 +194,7 @@ projects:
       - prompt_engineer
       - ads_manager
       - content_strategist
-      - researcher   # SomPong's research worker (Q-20261013-1948-4a33); coo tasks file here
+      - researcher   # SomPong's research worker (Q-20261013-1948-4a33); cos/coo tasks file here
       - video_editor
       - script_writer
       - probe
@@ -395,7 +395,7 @@ projects:
     stack: [python]
     agents_allowed: *default_workers
     # PRIVATE repo, hq.yaml row approved by the CEO 2026-09-26. Since 2026-10-01
-    # the COO session (docs/design/sompong-coo-session.md): sompong-inbox.service
+    # the COS session (docs/design/sompong-cos-session.md): sompong-inbox.service
     # holds the keys; the session reaches LINE/Telegram only through ClaudeFlow's
     # internal API, never through ClaudeFlow's files (IRON §54).
     auto_push: true

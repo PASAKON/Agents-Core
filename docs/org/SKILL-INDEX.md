@@ -8,24 +8,24 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-100 org skills by kind — Rules 12 · Knowledge 20 · Workflow 8 · Procedure 23 · Standard 19 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 40
+100 org skills by kind — Rules 12 · Knowledge 20 · Workflow 8 · Procedure 23 · Standard 19 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 43
 
 ## Rules
 
 | name | owner | audience | what it is |
 |---|---|---|---|
-| `ALL_Rules_Approvals` | COO | all | What needs the CEO and what does not (CEO ruling 2026-09-27) — own-lane work and skills, cross-lane skills without asking, money / secrets… |
+| `ALL_Rules_Approvals` | COS | all | What needs the CEO and what does not (CEO ruling 2026-09-27) — own-lane work and skills, cross-lane skills without asking, money / secrets… |
 | `ALL_Rules_DiskHygiene` | CTO | cxo, worker | Rules for reclaiming disk space without losing data, on the Mac, winbox (Windows) and the Contabo VPS — the Green list (delete now, no… |
-| `ALL_Rules_HQ_Filing` | COO | all | Filing rules for MoonieX HQ — read before creating/moving/cloning/renaming/deleting any project folder on the Mac, before `git clone`… |
+| `ALL_Rules_HQ_Filing` | COS | all | Filing rules for MoonieX HQ — read before creating/moving/cloning/renaming/deleting any project folder on the Mac, before `git clone`… |
 | `ALL_Rules_HumanVoice` | CMO | all | Binding TH/EN anti-AI-slop & brand-voice rules across every MoonieX HQ channel, project, product, chat, and formal doc, plus proactive AI… |
 | `ALL_Rules_Secrets` | CTO | all | One rule set for every credential: where it lives, its name, scope and expiry, how it is read, and what a leak sets off. |
 | `ALL_Rules_Winbox_PCLease` | CTO | cto, cmo, cgo, cfo, browser_operator, developer | Borrow the winbox screen from the job that farms it all night, and give it back. winbox runs an unattended workload around the clock; any… |
-| `CARE_Rules_MoonieX` | COO | care, coo, cto | Rules and procedure for @mooniex (@587kfqpt) LINE OA care: น้องมูน, COO, CTO scripts and cards (history-first, rebates, back-pay… |
+| `CARE_Rules_MoonieX` | COS | care, coo, cto | Rules and procedure for @mooniex (@587kfqpt) LINE OA care: น้องมูน, COS, CTO scripts and cards (history-first, rebates, back-pay… |
 | `CFO_Rules_Finance` | CFO | cfo | The org's finance authority — budget, runway, burn, subscriptions, /admin/finance, and the webapp_cfo_* tables. |
 | `CMO_Rules_JadeTally_Production` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Binding Jade Tally (@JadeTally) rules: back up every shot to Drive with MD5 + clear local disk, EP01 prologue [3B] & EP02+ recap [4B]… |
 | `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 4-hashtag AI cap on TikTok (reserving Slot #5 for CEO manual tag; Slot #1 always #ChannelBrand, Slots #2-#4 viral search-matched… |
 | `CTO_Rules_Bedrock_References` | CTO | cto, worker | Every link, picture, video, pack or data file handed over as a reference for Minecraft Bedrock work is recorded with its URL and our… |
-| `CXO_Rules_GDrive_Filing` | COO | cxo | Filing rules for the CEO's Google Drive — read before ANY Drive action (create/upload/move/rename/delete, rclone, the gdrive-bridge, the… |
+| `CXO_Rules_GDrive_Filing` | COS | cxo | Filing rules for the CEO's Google Drive — read before ANY Drive action (create/upload/move/rename/delete, rclone, the gdrive-bridge, the… |
 
 ## Knowledge
 
@@ -33,7 +33,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 |---|---|---|---|
 | `ALL_Knowledge_Jev` | CTO | all | How to get the most out of Jev for the least money — the decisions it fits, the choice/score/noul question types, the cost formula… |
 | `ALL_Knowledge_RunnerPicks` | CTO | all | Which runner:model:effort to send each job kind to (code, fix, review, research, docs, decision …), read from reviewers' verdicts on real… |
-| `BROWSER_OPERATOR_Knowledge_XmPartners` | COO | cxo, worker | How to navigate the XM Partner Area (mypartners.xm.com) on winbox port 9286 (Browser Home xm-partners) in read-only mode: entry URLs, hash… |
+| `BROWSER_OPERATOR_Knowledge_XmPartners` | COS | cxo, worker | How to navigate the XM Partner Area (mypartners.xm.com) on winbox port 9286 (Browser Home xm-partners) in read-only mode: entry URLs, hash… |
 | `CMO_Knowledge_CinematicPrompts` | CMO | cmo, cto, script_writer, prompt_engineer, browser_operator | Pick ready cinematic video prompts: job -> style -> model -> prompt across 66 verified entries with free weekly source updates. |
 | `CMO_Knowledge_Cinematography_ShortMovie` | CMO | cmo, cto, cxo, script_writer, browser_operator | Sourced cinematography for an AI SHORT MOVIE: lighting setups, contrast, colour temperature, shot sizes, angles, camera movement, lens and… |
 | `CMO_Knowledge_Film_Production` | CMO | cmo, cto, cxo, script_writer | Running a multi-shot AI film on any engine so it stays one film: story gate, CAST.md, reference plates, what to re-shoot after a change… |
@@ -48,9 +48,9 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CTO_Knowledge_Haiku` | CTO | cxo | What Claude Haiku 5.5 is in the org (a learning lane on the Claude subscription, CEO 14 Oct), what its one trial measured, how it is used… |
 | `CTO_Knowledge_Jules` | CTO | cto, cxo | How the org uses Jules — what to give it (a task menu, so the 300/day quota is used), the 8-line brief that measured 7 clean passes vs 3… |
 | `CTO_Knowledge_Winbox_DesktopGUI` | CTO | cto, browser_operator | Driving a real desktop app (LINE, Resolve, Chrome) on the winbox Windows machine from a C-level or operator session: how to reach session… |
-| `CXO_Knowledge_ChannelPartnerLinks` | COO | all | Per-channel XM and Exness affiliate links, CodeXM codes and platform link-delivery rules for MYPASAKON, BLACKLIQUIDITY and MoonieX LINE. |
-| `CXO_Knowledge_GDrive_FolderMap` | COO | cxo, worker | The CEO's Google Drive folder tree and the ID table every Drive action resolves against (IDs are the truth, names are labels). |
-| `CXO_Knowledge_LINE_Messaging` | COO | cxo, cto, browser_operator | Sending a LINE message or file to a real person from the CEO's own LINE account on winbox — why there is no API path, which file types… |
+| `CXO_Knowledge_ChannelPartnerLinks` | COS | all | Per-channel XM and Exness affiliate links, CodeXM codes and platform link-delivery rules for MYPASAKON, BLACKLIQUIDITY and MoonieX LINE. |
+| `CXO_Knowledge_GDrive_FolderMap` | COS | cxo, worker | The CEO's Google Drive folder tree and the ID table every Drive action resolves against (IDs are the truth, names are labels). |
+| `CXO_Knowledge_LINE_Messaging` | COS | cxo, cto, browser_operator | Sending a LINE message or file to a real person from the CEO's own LINE account on winbox — why there is no API path, which file types… |
 
 ## Workflow
 
@@ -86,12 +86,12 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Procedure_ReelEditor_TH` | CMO | cmo, worker | Turn a talking-head clip (a single person to camera, usually shot on a phone) into a finished vertical 9:16 Thai-subtitled… |
 | `CMO_Procedure_TikTok_CTAMotion` | CMO | cmo, cto, developer, video_editor | Add pixel-locked 1080x1920 TikTok CTA animations (Follow +, Comment + live keyword typing, Save bookmark, Share arrow) with SVG ring draw… |
 | `CMO_Procedure_ViralClip` | CMO | cxo, worker | Make one short clip aimed at going viral, on any channel (BLACK LIQUIDITY, MYPASAKON, others): pick the topic, write the script on the… |
-| `COO_Procedure_PartnerCampaigns` | COO | coo, cxo | Create and bind per-channel XM and Exness partner campaigns, affiliate links, CodeXM codes and auto-rebate groups under the Mooniex… |
-| `COO_Procedure_ToolValueWeekly` | COO | coo, cto | Relay the Monday "are our tools worth it" report (tools/tool_value.py) to the CEO unchanged, have a doubted number checked, and turn each… |
+| `COS_Procedure_PartnerCampaigns` | COS | coo, cxo | Create and bind per-channel XM and Exness partner campaigns, affiliate links, CodeXM codes and auto-rebate groups under the Mooniex… |
+| `COS_Procedure_ToolValueWeekly` | COS | coo, cto | Relay the Monday "are our tools worth it" report (tools/tool_value.py) to the CEO unchanged, have a doubted number checked, and turn each… |
 | `CTO_Procedure_Bedrock_SkyScene` | CTO | cto | Make one Minecraft Bedrock sky scene match its concept image in the running game, scored against a 90 target. |
 | `CTO_Procedure_KeyFetch` | CTO | cxo, browser_operator, developer | A worker creates a new API key and pipes it straight into Infisical; the CEO only logs in via the relay; no model ever sees the value. |
 | `CTO_Procedure_RunWatch` | CTO | worker | Answer short CEO run-status questions in the RunWatch session (runwatch-<host>) with tools/run_watch.py only. |
-| `CXO_Procedure_GDrive_BulkTransfer` | COO | cxo, worker | Move gigabytes into the CEO's Google Drive and run moves / renames / deletes through the bridge: batches, md5 verification by file id, the… |
+| `CXO_Procedure_GDrive_BulkTransfer` | COS | cxo, worker | Move gigabytes into the CEO's Google Drive and run moves / renames / deletes through the bridge: batches, md5 verification by file id, the… |
 
 ## Standard
 
@@ -134,10 +134,10 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 |---|---|---|---|
 | `ALL_Protocol_EmailCEO` | CTO | cxo | Email the CEO (pass.gob1@gmail.com) through the org MCP tool `email_ceo` / tools/email_ceo.py, the only sanctioned way. Four kinds only… |
 | `ALL_Protocol_RunInbox` | CTO | cxo, worker | Run Inbox (terminal.mooniex.com/run): CEO taps one exact command/script; results return by mailbox. Trigger: /ALL_Protocol_RunInbox… |
-| `ALL_Protocol_SkillAuthor` | COO | all | Create, update, rename, split or retire an org skill — the 7 kinds, the <ROLE>_<Kind>_<Topic> name, step-by-step procedures and a body… |
+| `ALL_Protocol_SkillAuthor` | COS | all | Create, update, rename, split or retire an org skill — the 7 kinds, the <ROLE>_<Kind>_<Topic> name, step-by-step procedures and a body… |
 | `ALL_Protocol_Takeover` | CTO | cxo, worker | Universal 3-app session takeover between Claude, Antigravity (AGY), and Codex across Mac, Contabo, and Winbox. |
 | `BROWSER_OPERATOR_Protocol_Playbook` | CTO | browser_operator | Cost-disciplined browser driving for the org's `browser_operator` role — the step order that keeps a browser task from burning context… |
-| `COO_Protocol_SkillCurator` | COO | cxo | Review skill telemetry and act on stale/unused skills without touching anyone else's repo. |
+| `COS_Protocol_SkillCurator` | COS | cxo | Review skill telemetry and act on stale/unused skills without touching anyone else's repo. |
 | `CTO_Protocol_SpawnWebDesigner` | CTO | cto | Open the Web Designer surface for the CEO to design directly. |
 | `CXO_Protocol_AGYMessaging` | CTO | cxo, project_head | Discover, message, and wake live Antigravity (AGY) rooms across Mac, Contabo, and Winbox via tools/send_to_agy.py. |
 | `CXO_Protocol_DelegateExternal` | CTO | cxo, worker | Hand a task to an agent that is NOT Claude Code — Codex CLI, Antigravity, or a human — by writing a self-contained brief, shipping only… |
@@ -186,6 +186,9 @@ Delete through `scripts/skill-curator.py archive <old>` once the date has passed
 | old name | new name | remove after |
 |---|---|---|
 | `CARE_Protocol_Playbook` | `CARE_Rules_MoonieX` | 2027-01-02 |
+| `COO_Procedure_PartnerCampaigns` | `COS_Procedure_PartnerCampaigns` | 2027-01-25 |
+| `COO_Procedure_ToolValueWeekly` | `COS_Procedure_ToolValueWeekly` | 2027-01-25 |
+| `COO_Protocol_SkillCurator` | `COS_Protocol_SkillCurator` | 2027-01-25 |
 | `COO_Rules_MoonieXCare` | `CARE_Rules_MoonieX` | 2027-01-02 |
 | `CTO_ChatGPT-Image_LakornCover` | `CMO_Procedure_ChatGPTImage_LakornCover` | 2026-10-27 |
 | `CTO_Film_Production` | `CMO_Knowledge_Film_Production` | 2026-10-27 |
@@ -220,7 +223,7 @@ Delete through `scripts/skill-curator.py archive <old>` once the date has passed
 | `real-footage-capture` | `CMO_Procedure_RealFootageCapture` | 2026-10-27 |
 | `reel-editor-th` | `CMO_Procedure_ReelEditor_TH` | 2026-10-27 |
 | `skill-author` | `ALL_Protocol_SkillAuthor` | 2026-10-27 |
-| `skill-curator` | `COO_Protocol_SkillCurator` | 2026-10-27 |
+| `skill-curator` | `COS_Protocol_SkillCurator` | 2026-10-27 |
 | `spawn-web-designer` | `CTO_Protocol_SpawnWebDesigner` | 2026-10-27 |
 | `tig-scene-engine` | `CMO_Gate_Story_SceneEngine` | 2026-10-27 |
 | `winbox-desktop-gui` | `CTO_Knowledge_Winbox_DesktopGUI` | 2026-10-27 |

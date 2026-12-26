@@ -1,5 +1,5 @@
 # Org-wide pipes registry (public repo: no customer data, IPs, IDs, or URLs).
-# owner_lane: coo | cmo | cto | cfo
+# owner_lane: coo (COS) | cmo | cto | cfo
 # status:     working | in_repair | missing
 # external:   true when the tool lives outside this repo (reported as not_checked)
 # probe:      optional argv list for a safe read-only check (no shell, never sends/spends/takes winbox)
@@ -134,7 +134,7 @@ pipes:
     status: missing
     known_faults: "Retired by O-20261226-1936-a1a1; use Stage 3 /run copy_post card"
 
-  # --- COO pipes (to be extended from registry v2) ---
+  # --- COS pipes (key stays coo until Phase C; to be extended from registry v2) ---
   - id: coo-care-approved-reply
     name: Approved LINE OA and OpenChat replies
     owner_lane: coo
@@ -193,7 +193,7 @@ pipes:
     known_faults: ""
 
   - id: cto-bldm-case-file
-    name: BL TikTok DM escalation case export for COO
+    name: BL TikTok DM escalation case export for COS
     owner_lane: cto
     operator: coo
     tool: tools/bl_dm/cli.py

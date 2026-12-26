@@ -1,7 +1,7 @@
 ---
 name: CARE_Protocol_Playbook
 kind: protocol
-owner: COO
+owner: COS
 description: MOVED to CARE_Rules_MoonieX on 2026-12-03 (one care skill, plan P0). Read that skill; this stub is removed after 2027-01-02.
 disable-model-invocation: true
 created_by: agent

@@ -1,7 +1,7 @@
 ---
 name: CXO_Knowledge_LINE_Messaging
 kind: knowledge
-owner: COO
+owner: COS
 aka: [line-messaging]
 description: "KNOWLEDGE — Sending a LINE message or file to a real person from the CEO's own LINE account on winbox — why there is no API path, which file types LINE refuses, how long a sent file lives, and how to prove it reached the right person. Trigger on /CXO_Knowledge_LINE_Messaging and proactively whenever someone asks to message, DM or send a file to a contact on LINE, pin or find a LINE chat, or says 'ส่ง LINE หา', 'ส่งไฟล์ให้พี่', 'ทักไปบอก', 'แจ้ง editor', 'LINE the editor', 'message him on LINE', 'ปักหมุดแชท'. Do NOT fire for LINE Official Account / Messaging API bot work (mooniex-line-poster, line-automation), which is a different account type and a different pipe entirely."
 created_by: agent

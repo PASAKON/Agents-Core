@@ -35,7 +35,7 @@ session, for 24 hours, not measured billing. Script ticks are not model wakes.
 | Overnight self-wake skill / night plan | ~50 min plus 2 h backup; model | Clock; ~41/day | Change to event-driven script checks; back off checks, preserve both supervision layers |
 | `/loop`, ScheduleWakeup, CronCreate in skills/roles | Session-specific; model when fired | Clock; 24–1,440/day at 60–1 min | Change to event-driven; inspect static candidates before approval |
 | Monitor or background sleep loops / worker state | Commonly 60 s; script until output | Event if quiet; Monitor re-arm may cost 48/day | Keep silent event checks; back off polls; avoid model re-arm turns |
-| Tool-value report / weekly metrics | Weekly; zero-model check | Clock report to COO; 1/week | Change to event-driven actionable finding; do not wake for unchanged metrics |
+| Tool-value report / weekly metrics | Weekly; zero-model check | Clock report to COS; 1/week | Change to event-driven actionable finding; do not wake for unchanged metrics |
 | Secretary waker / reply letters | 60 s; zero-model check | Pending mail; 0 idle | Keep; adjacent secretary scope, not a PH/CXO session |
 | Idle-ping watcher / inactive iTerm pane | 60 s, ping after 5 min; zero-model | Idle clock; up to 288/day if repeatedly reset | Change to evidenced stuck event; Mac source, not verified on Contabo |
 

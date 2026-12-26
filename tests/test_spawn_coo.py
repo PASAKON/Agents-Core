@@ -954,7 +954,7 @@ def test_the_coo_role_file_carries_the_contract_points() -> None:
         "Face ID", "sudo",
         "money", "secrets", "permanent deletion",  # always the CEO's call
         "family",
-        "docs/design/sompong-coo-session.md",
+        "docs/design/sompong-cos-session.md",
         "SKILL LEARNING LOOP",
     ):
         assert needle in text, needle

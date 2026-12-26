@@ -14,11 +14,11 @@ scan_cap: 200
 
 # lane -> words that put a session in that lane: matched as whole words against its title, project,
 # role label, owner and cwd (a PH title looks like "PH#f9dc0412 (CMO) - BlackLiquidity"). The lane
-# word itself (CMO, COO, ...) is also found by tools/takeover.py infer_takeover_lane. A session that
+# word itself (CMO, COS, COO, ...) is also found by tools/takeover.py infer_takeover_lane. A session that
 # names two lanes, or none, is lane "unknown".
 lanes:
   cmo: [CMO, MYPASAKON, BlackLiquidity, "Black Liquidity", JadeTally, "Jade Tally"]
-  coo: [COO, SomPong, "Som Pong", care, "MoonieX Care", "น้องมูน"]
+  coo: [COS, COO, SomPong, "Som Pong", care, "MoonieX Care", "น้องมูน"]
   cto: [CTO, Console, LineAutomation, "Line Automation", ExpertAdvisor, "Expert Advisor"]
   cfo: [CFO]
   cgo: [CGO]
