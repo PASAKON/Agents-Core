@@ -204,3 +204,10 @@ def test_paseo_clevel_codex_flag_and_mutual_exclusion(monkeypatch, tmp_path: Pat
     assert launched["provider"] == "codex"
     assert launched["mode"] == "default"
     assert launched["workspace"] == "wks_codex"
+    assert (locks / "cgo-active").read_text(encoding="utf-8").strip() == res["session_id"]
+
+    # _active_session_id falls back to newest .paseo claim when -active pointer is absent
+    from tools import agent_transport
+    (locks / "cgo-active").unlink()
+    (locks / "cgo-feedbeef.paseo").write_text("11111111-2222-3333-4444-555555555555", encoding="utf-8")
+    assert agent_transport._active_session_id("cgo", locks_dir=locks) == "feedbeef"

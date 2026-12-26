@@ -276,8 +276,10 @@ fi
 unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
 # shellcheck source=scripts/paseo/ph-env.sh
 . "$ROOT/scripts/paseo/ph-env.sh"
-if [ -n "${ORG_PASEO_CLEVEL:-}" ] && [ "$ROLE" = cto ]; then
-  export CTO_SESSION=1 CTO_SESSION_ID="$CXO_SESSION_ID"
+if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
+  if [ "$ROLE" = cto ]; then export CTO_SESSION=1 CTO_SESSION_ID="$CXO_SESSION_ID"; fi
+  mkdir -p "$ROOT/state/locks"
+  printf '%s\n' "$CXO_SESSION_ID" >"$ROOT/state/locks/$ROLE-active"
 fi
 export ORG_PASEO=1 ORG_PASEO_HOME="$home"
 HOST_KEY="$("$ORG_PY" "$ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"

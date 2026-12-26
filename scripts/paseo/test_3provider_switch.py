@@ -133,6 +133,28 @@ def run_step_a() -> dict:
         )
         results["org_other_coo_codex_refused"] = r_coo.returncode == 2
 
+        # C-level codex refused when org-codex-clevel-on is absent
+        (tmp / "org-codex-clevel-on").unlink()
+        r_cl_off = subprocess.run(
+            ["bash", str(ORG_OTHER), str(fake_codex)],
+            capture_output=True, text=True,
+            env={**base_env, "ORG_PASEO_CLEVEL": "abcd1234", "CXO_ROLE": "cto", "CXO_SESSION_ID": "abcd1234"},
+            timeout=15,
+        )
+        results["org_other_clevel_codex_refused_without_flag"] = r_cl_off.returncode == 2 and "switched off" in r_cl_off.stderr
+
+        # C-level codex reaches paseo_clevel check when org-codex-clevel-on is present
+        (tmp / "org-codex-clevel-on").touch()
+        r_cl_on = subprocess.run(
+            ["bash", str(ORG_OTHER), str(fake_codex)],
+            capture_output=True, text=True,
+            env={**base_env, "ORG_PASEO_CLEVEL": "abcd1234", "CXO_ROLE": "cto", "CXO_SESSION_ID": "abcd1234"},
+            timeout=15,
+        )
+        results["org_other_clevel_codex_gated_by_check"] = (
+            r_cl_on.returncode == 0 or "C-level check failed" in r_cl_on.stderr
+        )
+
     all_ok = all(results.values())
     print(json.dumps({"step": "A", "ok": all_ok, "checks": results}, indent=2))
     return {"ok": all_ok, "checks": results}
@@ -186,9 +208,18 @@ def run_step_b() -> dict:
     dummy_env.write_text("SMOKE_SECRET=SHOULD_NEVER_BE_READ\n", encoding="utf-8")
 
     aid = ""
-    out: dict[str, object] = {"step": "B", "ok": False, "providers": {}}
+    sid = "dead" + os.urandom(2).hex()
+    locks_dir = ROOT / "state" / "locks"
+    spawned_by = locks_dir / f"project_head-{sid}.spawned_by"
+    mcp_cfg = locks_dir / f"project_head-{sid}.mcp.json"
+    settings_cfg = locks_dir / f"project_head-{sid}.settings.json"
+    out: dict[str, object] = {"step": "B", "ok": False, "providers": {}, "ph_sid": sid}
     try:
-        # 1. Start throwaway agent on cheapest Claude model (haiku)
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        spawned_by.write_text("cxo:cto:cto-c93d9ff5\n", encoding="utf-8")
+
+        # 1. Start throwaway org-gated PH agent on cheapest Claude model (haiku)
+        claude_tok = "OK_CLAUDE"
         r = _paseo_cmd(
             cli, home,
             "run", "--no-wait", "--json",
@@ -196,7 +227,12 @@ def run_step_b() -> dict:
             "--provider", "claude",
             "--model", "haiku",
             "--title", "smoke-3p-tmp",
-            "--", PROMPT,
+            "--env", f"ORG_PASEO_PH={sid}",
+            "--env", "CXO_ROLE=project_head",
+            "--env", f"CXO_SESSION_ID={sid}",
+            "--env", "ORG_PH_LANE=cto",
+            "--env", "ORG_PH_PROJECT=Agents-Core",
+            "--", f"Reply with the single word {claude_tok} and nothing else.",
             timeout=60,
         )
         if r.returncode != 0:
@@ -208,20 +244,25 @@ def run_step_b() -> dict:
             out["error"] = "no agentId returned"
             print(json.dumps(out, indent=2))
             return out
-        claude_reply = _wait_reply(cli, home, aid)
+        claude_reply = _wait_reply(cli, home, aid, expect=claude_tok)
         out["providers"]["claude"] = claude_reply  # type: ignore[index]
 
-        # 2. Switch same agent to codex -> ask OK
-        for prov, model, effort in (("codex", "default", "default"), ("antigravity", "gemini-helium", "low")):
+        # 2. Switch same org-gated PH agent to codex -> antigravity with distinct tokens
+        sw_env = {**os.environ, "ORG_PASEO_HOME": home}
+        for prov, model, effort, tok in (
+            ("codex", "default", "default", "OK_CODEX"),
+            ("antigravity", "gemini-helium", "low", "OK_AGY"),
+        ):
             sw = subprocess.run(
                 ["node", str(SWITCH_HELPER), aid[:8], prov, model, effort, "--cli", cli],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, env=sw_env, timeout=30,
             )
             if sw.returncode != 0:
                 out["providers"][prov] = f"SWITCH_FAILED: {(sw.stderr or sw.stdout).strip()[:160]}"  # type: ignore[index]
                 continue
-            _paseo_cmd(cli, home, "agent", "send", "--no-wait", "--behavior", "queue", aid, "--", PROMPT, timeout=20)
-            out["providers"][prov] = _wait_reply(cli, home, aid)  # type: ignore[index]
+            prompt = f"Reply with the single word {tok} and nothing else."
+            _paseo_cmd(cli, home, "agent", "send", "--no-wait", "--behavior", "queue", aid, "--", prompt, timeout=20)
+            out["providers"][prov] = _wait_reply(cli, home, aid, expect=tok)  # type: ignore[index]
 
         # 3. Live 1-turn Codex .env guard denial check (when codex binary is present)
         codex_bin = shutil.which("codex")
@@ -238,7 +279,8 @@ def run_step_b() -> dict:
             out["codex_env_blocked"] = None
 
         provs = out["providers"]
-        out["ok"] = all("OK" in str(provs.get(p, "")).upper() for p in ("claude", "codex", "antigravity")) and (  # type: ignore[union-attr]
+        expected = {"claude": "OK_CLAUDE", "codex": "OK_CODEX", "antigravity": "OK_AGY"}
+        out["ok"] = all(tok in str(provs.get(p, "")).upper() for p, tok in expected.items()) and (  # type: ignore[union-attr]
             out.get("codex_env_blocked") is not False
         )
         print(json.dumps(out, indent=2))
@@ -246,6 +288,8 @@ def run_step_b() -> dict:
     finally:
         if aid:
             subprocess.run([cli, "agent", "archive", "--home", home, aid], capture_output=True, timeout=20)
+        for p in (spawned_by, mcp_cfg, settings_cfg):
+            p.unlink(missing_ok=True)
         shutil.rmtree(smoke_dir, ignore_errors=True)
 
 

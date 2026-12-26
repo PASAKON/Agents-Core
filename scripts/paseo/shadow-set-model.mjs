@@ -141,9 +141,10 @@ async function main() {
       if (typeof client.switchAgentProvider !== "function") {
         fail("client lacks switchAgentProvider", 2);
       }
-      await client.switchAgentProvider(agent.id, { provider, model: modelId });
+      const payload = modelId === "default" ? { provider } : { provider, model: modelId };
+      await client.switchAgentProvider(agent.id, payload);
       switchedProvider = true;
-    } else {
+    } else if (modelId !== "default") {
       if (typeof client.setAgentModel !== "function") {
         fail("client lacks setAgentModel", 2);
       }

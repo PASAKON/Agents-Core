@@ -177,6 +177,7 @@ def start(role: str, locks_dir: Path | None = None, agy: bool = False, codex: bo
         except Exception as e:
             paseo_ph.claim_path(sid, locks, role).unlink(missing_ok=True)
             raise Refused(f"start failed: {e}") from e
+        (locks / f"{role}-active").write_text(f"{sid}\n", encoding="utf-8")
     return {"role": role, "session_id": sid, "paseo_agent": aid}
 
 
