@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -48,26 +49,54 @@ class LaunchUnknown(Exception):
 SHARED_HOME = Path("/opt/mooniex-paseo/home")   # contabo.sh installs there, mac.sh in the user's home
 
 
+def _is_nt() -> bool:
+    return os.name == "nt"
+
+
 def home() -> Path:
     """The daemon's home on this host; scripts/paseo/room.sh has the same rule."""
     if os.environ.get("ORG_PASEO_HOME"):
         return Path(os.environ["ORG_PASEO_HOME"])
+    if _is_nt():
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(local_app) / "mooniex-paseo" / "home"
     mine = Path.home() / ".local/share/mooniex-paseo/home"
     return SHARED_HOME if not mine.is_dir() and SHARED_HOME.is_dir() else mine
 
 
 def _cli() -> str:
-    return os.environ.get("ORG_PASEO_CLI") or str(home().parent / "app/node_modules/.bin/paseo")
+    if os.environ.get("ORG_PASEO_CLI"):
+        return os.environ["ORG_PASEO_CLI"]
+    if _is_nt():
+        return str(home().parent / "app/node_modules/@getpaseo/cli/bin/paseo")
+    return str(home().parent / "app/node_modules/.bin/paseo")
 
 
 def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
     env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
-    # The CLI is a `#!/usr/bin/env node` script. An ssh forced command (the mesh)
-    # has a short PATH without Homebrew; appended, so a node already there wins.
-    env["PATH"] = os.pathsep.join(filter(None, (env.get("PATH"), "/opt/homebrew/bin", "/usr/local/bin")))
+    cli = _cli()
+    if _is_nt():
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        app_data = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        env["PATH"] = os.pathsep.join(filter(None, (
+            env.get("PATH"),
+            str(Path(local_app) / "agy" / "bin"),
+            str(Path(app_data) / "npm"),
+            str(Path.home() / ".local" / "bin"),
+            r"C:\Program Files\nodejs",
+        )))
+        cmd_prefix = (
+            [cli] if cli.lower().endswith((".exe", ".cmd", ".bat"))
+            else [shutil.which("node") or "node.exe", cli]
+        )
+    else:
+        # The CLI is a `#!/usr/bin/env node` script. An ssh forced command (the mesh)
+        # has a short PATH without Homebrew; appended, so a node already there wins.
+        env["PATH"] = os.pathsep.join(filter(None, (env.get("PATH"), "/opt/homebrew/bin", "/usr/local/bin")))
+        cmd_prefix = [cli]
     try:
         n = 1 if args[0] == "run" else 2  # --home goes right after the subcommand
-        return subprocess.run([_cli(), *args[:n], "--home", str(home()), *args[n:]],
+        return subprocess.run([*cmd_prefix, *args[:n], "--home", str(home()), *args[n:]],
                               capture_output=True, text=True, timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -172,17 +201,50 @@ def wake(sid: str, text: str, locks_dir: Path | None = None, role: str = PH) -> 
 
 
 SHADOW_ROOMS_CONFIG = ROOT / "config" / "shadow-rooms.yaml"
+DYNAMIC_SHADOW_ROOMS_PATH = ROOT / "state" / "shadow-tab" / "dynamic-rooms.json"
 SHADOW_TABS_DIR = ROOT / "state" / "shadow-tab" / "tabs"
+SHADOW_ROOMS_DIR = ROOT / "state" / "shadow-tab" / "rooms"
 
 
-def _shadow_rooms_by_ph(config_path: Path | None = None) -> dict[str, dict]:
-    """Parse config/shadow-rooms.yaml (stdlib only) -> {ph_sid: {id, ph_sid, host, label}}."""
+def _load_dynamic_shadow_rooms(dynamic_path: Path | None = None) -> list[dict]:
+    """Read state/shadow-tab/dynamic-rooms.json -> list of valid room entry dicts."""
+    path = DYNAMIC_SHADOW_ROOMS_PATH if dynamic_path is None else dynamic_path
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rows = raw.get("rooms") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [
+        r for r in rows
+        if isinstance(r, dict) and isinstance(r.get("id"), str) and re.fullmatch(r"[0-9a-f]{8}", r["id"])
+    ]
+
+
+def _save_dynamic_shadow_rooms(rooms: list[dict], dynamic_path: Path | None = None) -> None:
+    """Write state/shadow-tab/dynamic-rooms.json atomically (0600)."""
+    path = DYNAMIC_SHADOW_ROOMS_PATH if dynamic_path is None else dynamic_path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"rooms": rooms}, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def _shadow_rooms_by_ph(
+    config_path: Path | None = None,
+    dynamic_path: Path | None = None,
+) -> dict[str, dict]:
+    """Merge static config/shadow-rooms.yaml with dynamic-rooms.json -> {ph_sid: entry}."""
     path = SHADOW_ROOMS_CONFIG if config_path is None else config_path
+    entries: list[dict] = []
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
-        return {}
-    entries: list[dict] = []
+        lines = []
     cur: dict | None = None
     in_rooms = False
     for raw in lines:
@@ -211,6 +273,10 @@ def _shadow_rooms_by_ph(config_path: Path | None = None) -> dict[str, dict]:
         ph_sid = e.get("ph_sid", "")
         if re.fullmatch(r"[0-9a-f]{8}", ph_sid):
             out[ph_sid] = e
+    for d in _load_dynamic_shadow_rooms(dynamic_path):
+        ph_sid = str(d.get("ph_sid") or "")
+        if re.fullmatch(r"[0-9a-f]{8}", ph_sid):
+            out[ph_sid] = d
     return out
 
 
@@ -300,15 +366,254 @@ def shadow_tab_send(
     return r is not None and r.returncode == 0
 
 
+def _git_bash_exe() -> str:
+    default_git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+    if default_git_bash.is_file():
+        return str(default_git_bash)
+    return shutil.which("bash") or "bash.exe"
+
+
 def providers() -> dict:
     """The `agents.providers` block that puts the org wrappers on the built-in providers."""
-    block = {
-        "claude": {"command": [str(CLAUDE_WRAPPER)]},
-        "codex": {"command": [str(CODEX_WRAPPER)]},
-        "antigravity": {"command": [str(OTHER_WRAPPER), "agy", "acp"]},
-    }
+    if _is_nt():
+        bash_exe = _git_bash_exe()
+        block = {
+            "claude": {"command": [bash_exe, str(CLAUDE_WRAPPER)]},
+            "codex": {"command": [bash_exe, str(CODEX_WRAPPER)]},
+            "antigravity": {"command": [bash_exe, str(OTHER_WRAPPER), "agy", "acp"]},
+        }
+    else:
+        block = {
+            "claude": {"command": [str(CLAUDE_WRAPPER)]},
+            "codex": {"command": [str(CODEX_WRAPPER)]},
+            "antigravity": {"command": [str(OTHER_WRAPPER), "agy", "acp"]},
+        }
     block.update({name: {"enabled": False} for name in UNWRAPPED})
     return block
+
+
+def shadow_providers(
+    hosts: tuple[str, ...] = ("mac", "winbox"),
+    families: tuple[str, ...] = ("agy", "codex", "claude"),
+) -> dict[str, dict]:
+    """Shared zero-model shadow connector providers for config.json."""
+    venv_py = str(ROOT / ".venv/bin/python")
+    acp = str(ROOT / "scripts/paseo/shadow-acp.py")
+    fam_labels = {"agy": "AGY", "codex": "Codex", "claude": "Claude"}
+    out: dict[str, dict] = {}
+    for h in hosts:
+        if h not in ("mac", "winbox"):
+            continue
+        short = "win" if h == "winbox" else h
+        prefix_label = "Win" if h == "winbox" else "Mac"
+        emoji = "🖥️" if h == "winbox" else "💻"
+        for f in families:
+            if f not in fam_labels:
+                continue
+            out[f"{short}-{f}"] = {
+                "extends": "acp",
+                "label": f"{emoji} {prefix_label} {fam_labels[f]}",
+                "command": [venv_py, acp, "--host", h, "--family", f],
+            }
+    return out
+
+
+def ensure_shadow_providers(
+    hosts: tuple[str, ...] = ("mac", "winbox"),
+    families: tuple[str, ...] = ("agy", "codex", "claude"),
+    *,
+    reload: bool = True,
+) -> dict[str, dict]:
+    """Register shared shadow connector providers in home()/config.json and reload daemon."""
+    path = home() / "config.json"
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    added = shadow_providers(hosts=hosts, families=families)
+    cfg.setdefault("agents", {}).setdefault("providers", {}).update(added)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+    if reload:
+        _run("reload")
+    return added
+
+
+def open_shadow_tab(
+    *,
+    ph_sid: str,
+    room_id: str,
+    host: str,
+    lane: str,
+    owner_sid: str,
+    project: str,
+    family: str = "agy",
+    dynamic_path: Path | None = None,
+    tabs_dir: Path | None = None,
+    rooms_dir: Path | None = None,
+    locks_dir: Path | None = None,
+) -> dict:
+    """Open a Shadow Tab strictly inside the owning CXO's Contabo Paseo workspace."""
+    if not re.fullmatch(r"[0-9a-f]{8}", ph_sid or ""):
+        raise ValueError(f"invalid ph_sid {ph_sid!r}")
+    if not re.fullmatch(r"[0-9a-f]{8}", room_id or ""):
+        raise ValueError(f"invalid room_id {room_id!r}")
+    if host not in ("mac", "winbox"):
+        raise ValueError(f"invalid host {host!r}")
+    if family not in ("agy", "codex", "claude"):
+        raise ValueError(f"invalid family {family!r}")
+
+    owner_aid = agent_id(owner_sid, locks_dir=locks_dir, role=lane)
+    if not owner_aid:
+        raise LaunchFailed(f"owning CXO {lane}-{owner_sid} has no Paseo agent id on Contabo")
+    ls_res = _run("agent", "ls", "--json")
+    rows = _json(ls_res.stdout) if ls_res is not None and ls_res.returncode == 0 else None
+    if not isinstance(rows, list):
+        raise LaunchFailed("cannot list Contabo Paseo agents to locate owning CXO workspace")
+    cxo_ws_id = next(
+        (str(a.get("workspaceId") or "") for a in rows if isinstance(a, dict) and a.get("id") == owner_aid and not a.get("archivedAt")),
+        "",
+    )
+    if not cxo_ws_id:
+        raise LaunchFailed(f"cannot find active workspaceId for owning CXO {lane}-{owner_sid} ({owner_aid})")
+
+    host_short = "win" if host == "winbox" else host
+    host_emoji = "🖥️" if host == "winbox" else "💻"
+    prov_name = f"{host_short}-{family}"
+    title = f"{host_emoji} Dev#{ph_sid[:3]} ({lane.upper()}) - {project}"
+
+    # Write dynamic-rooms.json and create rooms/<room_id> BEFORE `paseo run` so shadow-acp resolves immediately.
+    dyn_rooms = [r for r in _load_dynamic_shadow_rooms(dynamic_path) if r.get("id") != room_id and r.get("ph_sid") != ph_sid]
+    dyn_rooms.append({
+        "id": room_id,
+        "ph_sid": ph_sid,
+        "host": host,
+        "owner_role": lane,
+        "owner_sid": owner_sid,
+        "project": project,
+        "label": title,
+    })
+    _save_dynamic_shadow_rooms(dyn_rooms, dynamic_path)
+
+    rdir = (SHADOW_ROOMS_DIR if rooms_dir is None else rooms_dir) / room_id
+    rdir.mkdir(parents=True, exist_ok=True)
+
+    run_res = _run(
+        "run", "--no-wait", "--json",
+        "--workspace", cxo_ws_id,
+        "--cwd", str(rdir),
+        "--provider", prov_name,
+        "--title", title,
+        "--label", f"org.shadow_room={room_id}",
+        "--label", f"org.ph_sid={ph_sid}",
+        "--", f"เชื่อมต่อกล่องเงา {project} บน {host} พร้อมรับคำสั่ง",
+        timeout=60,
+    )
+    out = _json(run_res.stdout) if run_res is not None and run_res.returncode == 0 else None
+    tab_aid = str(out.get("agentId")) if isinstance(out, dict) else ""
+    if not _ID_RE.fullmatch(tab_aid):
+        raise LaunchFailed(f"paseo run failed for shadow tab {room_id} ({prov_name})")
+
+    tdir = SHADOW_TABS_DIR if tabs_dir is None else tabs_dir
+    tdir.mkdir(parents=True, exist_ok=True)
+    tpath = tdir / f"{tab_aid}.json"
+    tmp = tpath.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({
+            "host": host,
+            "room_id": room_id,
+            "ph_sid": ph_sid,
+            "workspace_id": cxo_ws_id,
+            "owner_role": lane,
+            "owner_sid": owner_sid,
+            "project": project,
+            "family": family,
+        }, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, tpath)
+
+    # Update ONLY the agent name; NEVER rename the owning CXO's shared workspace.
+    _run("agent", "update", tab_aid, "--name", title)
+    return {
+        "tab_agent_id": tab_aid,
+        "workspace_id": cxo_ws_id,
+        "room_id": room_id,
+        "ph_sid": ph_sid,
+        "provider": prov_name,
+        "title": title,
+    }
+
+
+def close_shadow_ph(
+    ph_sid: str,
+    *,
+    dynamic_path: Path | None = None,
+    tabs_dir: Path | None = None,
+    rooms_dir: Path | None = None,
+    locks_dir: Path | None = None,
+    config_path: Path | None = None,
+) -> dict:
+    """Close a remote Paseo PH via mesh, archive its Contabo shadow tab, and reclaim all local state."""
+    if not re.fullmatch(r"[0-9a-f]{8}", ph_sid or ""):
+        raise ValueError(f"invalid ph_sid {ph_sid!r}")
+    ldir = Path(locks_dir or LOCKS_DIR)
+    tdir = SHADOW_TABS_DIR if tabs_dir is None else tabs_dir
+    rroot = SHADOW_ROOMS_DIR if rooms_dir is None else rooms_dir
+
+    entry = _shadow_rooms_by_ph(config_path=config_path, dynamic_path=dynamic_path).get(ph_sid) or {}
+    room_id = str(entry.get("id") or "")
+    host = str(entry.get("host") or "")
+    lane = str(entry.get("owner_role") or "")
+    owner_sid = str(entry.get("owner_sid") or "")
+
+    remote_file = ldir / f"{PH}-{ph_sid}.remote"
+    spawned_file = ldir / f"{PH}-{ph_sid}.spawned_by"
+    if not host and remote_file.is_file():
+        host = remote_file.read_text(encoding="utf-8").strip()
+    if (not lane or not owner_sid) and spawned_file.is_file():
+        sp = spawned_file.read_text(encoding="utf-8").strip()
+        parts = sp.split(":")
+        if len(parts) == 3 and parts[0] == "cxo":
+            lane, owner_sid = lane or parts[1], owner_sid or parts[2]
+
+    remote_res = None
+    if host and lane and owner_sid:
+        from lib import mesh
+        remote_res = mesh.dispatch(host, "close_paseo_ph", lane, owner_sid, ph_sid, timeout=60)
+
+    tab_aid = _find_shadow_tab_agent(room_id, tabs_dir=tdir) if room_id else None
+    if not tab_aid and tdir.is_dir():
+        for p in sorted(tdir.glob("*.json")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and data.get("ph_sid") == ph_sid:
+                tab_aid = p.stem
+                room_id = room_id or str(data.get("room_id") or "")
+                break
+
+    if tab_aid:
+        _run("agent", "archive", tab_aid, timeout=60)
+        (tdir / f"{tab_aid}.json").unlink(missing_ok=True)
+    if room_id:
+        shutil.rmtree(rroot / room_id, ignore_errors=True)
+    remote_file.unlink(missing_ok=True)
+    spawned_file.unlink(missing_ok=True)
+
+    dyn_rooms = [r for r in _load_dynamic_shadow_rooms(dynamic_path) if r.get("ph_sid") != ph_sid and (not room_id or r.get("id") != room_id)]
+    _save_dynamic_shadow_rooms(dyn_rooms, dynamic_path)
+
+    return {
+        "closed": True,
+        "ph_sid": ph_sid,
+        "room_id": room_id or None,
+        "tab_agent_id": tab_aid,
+        "host": host or None,
+        "remote": remote_res,
+    }
 
 
 def _is_shadow_tab(spec: object) -> bool:
@@ -345,11 +650,11 @@ def config_problem() -> str | None:
     return None
 
 
-def agy_engine(project: str | None) -> tuple[str, str | None] | None:
-    """(model, thinking) when the CEO named an AGY model for this project (`ph_brain_models`), else None.
+def agy_engine(project: str | None, default_model: str | None = None) -> tuple[str, str | None] | None:
+    """(model, thinking) when the CEO named an AGY model for this project (`ph_brain_models`), else default_model/env.
     Paseo lists an AGY model and its effort apart: gemini-helium-medium is gemini-helium + medium."""
     from tools import ph_brain
-    model = ph_brain.project_model(project)
+    model = ph_brain.project_model(project) or default_model or (os.environ.get("ORG_PH_DEFAULT_AGY_MODEL") or "").strip() or None
     if not model:
         return None
     base, _, effort = model.rpartition("-")
@@ -486,20 +791,28 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["restarted"]:
         return tell_restarted()
-    if argv != ["configure"]:
-        print("usage: python -m tools.paseo_ph configure | restarted", file=sys.stderr)
-        return 2
-    path = home() / "config.json"
-    cfg = json.loads(path.read_text(encoding="utf-8"))
-    cfg.setdefault("agents", {}).setdefault("providers", {}).update(providers())
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
-    print(f"wrote providers to {path}; restart the daemon to load them")
-    return 0
+    if len(argv) == 3 and argv[0] == "close-shadow" and argv[1] == "--ph":
+        res = close_shadow_ph(argv[2])
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if argv in (["configure"], ["configure", "--with-shadow"]):
+        path = home() / "config.json"
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg.setdefault("agents", {}).setdefault("providers", {}).update(providers())
+        tmp = path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+        if "--with-shadow" in argv:
+            ensure_shadow_providers(reload=True)
+            print(f"wrote providers + shadow connectors to {path} and reloaded daemon")
+        else:
+            print(f"wrote providers to {path}; restart the daemon to load them")
+        return 0
+    print("usage: python -m tools.paseo_ph configure [--with-shadow] | restarted | close-shadow --ph <sid>", file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
