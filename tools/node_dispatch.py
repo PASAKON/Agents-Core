@@ -57,7 +57,7 @@ from lib import config, db, mailbox, proc, roles, session_names  # noqa: E402
 ACTOR = "node_dispatch"
 MESH_PROBE_DIR = ROOT / "state" / "mesh-probe"
 MAINTENANCE_AUDIT_DIR = ROOT / 'state' / 'mesh-audit'
-LOCAL_AUDIT_VERBS = frozenset({'steward_reap', 'worker_completion', 'publish_ph', 'publish_branch', 'shadow_send', 'shadow_read', 'shadow_set_model'})
+LOCAL_AUDIT_VERBS = frozenset({'steward_reap', 'worker_completion', 'publish_ph', 'publish_branch', 'shadow_send', 'shadow_read', 'shadow_set_model', 'close_paseo_ph'})
 MAX_COMMAND_CHARS = 256
 MAX_LOG_ARGS = 8
 MAX_ERROR_CHARS = 500
@@ -1234,8 +1234,8 @@ def verb_spawn_ph(lane: str, owner_sid: str, project: str, runner: str = "tmux")
     the owner; the verb takes no text for the brief.
     A 4th argument `paseo` (Mac only) starts it in the Paseo daemon, `via: "paseo"`;
     a node that predates it refuses the argument count."""
-    if runner == "paseo" and _os_name() != "darwin":
-        raise Refusal("spawn_ph runner paseo runs on the Mac only")
+    if runner == "paseo" and _os_name() != "darwin" and not _is_windows():
+        raise Refusal("spawn_ph runner paseo runs on mac and winbox only")
     if _is_windows():
         launch, windows, via = _launch_ph_schtask, True, "schtask"
     elif _os_name() == "darwin":
@@ -1245,7 +1245,7 @@ def verb_spawn_ph(lane: str, owner_sid: str, project: str, runner: str = "tmux")
     from tools import spawn_ph
     how = {"launch": launch, "windows": windows}
     if runner == "paseo":
-        how, via = {"windows": False, "runner": "paseo"}, "paseo"
+        how, via = {"windows": _is_windows(), "runner": "paseo"}, "paseo"
     key = f"ph:{_self_host()}:{project.casefold()}:start"
     # This slot is what keeps two calls for one project from both passing the "already
     # held" check on Windows, where spawn_ph's flock is a no-op; on the Mac it also
@@ -1815,14 +1815,14 @@ def verb_publish_ph(payload):
     return publish(payload, ph=True)
 
 
-def _shadow_allowed_rooms(config_path: Path | None = None) -> frozenset[str]:
-    """Read allow-listed 8-hex Mac room IDs from config/shadow-rooms.yaml. Fails closed."""
+def _shadow_allowed_rooms(config_path: Path | None = None, locks_dir: Path | None = None) -> frozenset[str]:
+    """Read allow-listed 8-hex room IDs from config/shadow-rooms.yaml UNION live spawned project_head-*.paseo claims. Fails closed."""
     path = SHADOW_CONFIG_PATH if config_path is None else config_path
+    rooms: set[str] = set()
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
-        return frozenset()
-    rooms: set[str] = set()
+        text = ""
     in_rooms = False
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].rstrip()
@@ -1835,6 +1835,16 @@ def _shadow_allowed_rooms(config_path: Path | None = None) -> frozenset[str]:
             m = re.match(r"^\s*-\s*id\s*:\s*['\"]?([0-9a-f]{8})['\"]?\s*$", line)
             if m:
                 rooms.add(m.group(1))
+    from tools import paseo_ph
+    ldir = Path(locks_dir or paseo_ph.LOCKS_DIR)
+    if ldir.is_dir():
+        for claim in ldir.glob("project_head-*.paseo"):
+            try:
+                aid = claim.read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                continue
+            if paseo_ph._ID_RE.fullmatch(aid):
+                rooms.add(aid[:8])
     return frozenset(rooms)
 
 
@@ -1897,13 +1907,13 @@ def _shadow_resolve_agent_id(room_id: str) -> str:
     r = paseo_ph._run("agent", "ls", "--json", timeout=8)
     rows = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
     if not isinstance(rows, list):
-        raise Failure("cannot list Paseo agents on Mac")
+        raise Failure(f"cannot list Paseo agents on {_self_host()}")
     matches = [
         str(a["id"]) for a in rows
         if isinstance(a, dict) and str(a.get("id") or "").lower().startswith(room_id) and not a.get("archivedAt")
     ]
     if not matches:
-        raise Refusal(f"room {room_id} not found on Mac Paseo")
+        raise Refusal(f"room {room_id} not found on {_self_host()} Paseo")
     if len(matches) > 1:
         raise Failure(f"multiple active Paseo agents match {room_id}")
     return matches[0]
@@ -1921,12 +1931,12 @@ def _shadow_item_key(item: dict, raw_type: str, text: str) -> str:
 
 def _shadow_check_inspect(room_id: str, info: object) -> dict:
     if not isinstance(info, dict):
-        raise Failure("paseo agent inspect failed or returned invalid JSON on Mac")
+        raise Failure(f"paseo agent inspect failed or returned invalid JSON on {_self_host()}")
     aid = str(info.get("Id") or info.get("id") or "").lower()
     if aid and not aid.startswith(room_id):
         raise Refusal(f"inspect returned agent {aid!r}, expected prefix {room_id!r}")
     if info.get("Archived") is True:
-        raise Failure(f"room {room_id} is archived on Mac Paseo")
+        raise Failure(f"room {room_id} is archived on {_self_host()} Paseo")
     return info
 
 
@@ -1937,7 +1947,7 @@ def _shadow_send_to_room(room_id: str, wrapped_text: str) -> dict:
     _shadow_check_inspect(room_id, info)
     r = paseo_ph._run("agent", "send", "--no-wait", "--behavior", "queue", room_id, "--", wrapped_text, timeout=15)
     if r is None or r.returncode != 0:
-        raise Failure("paseo agent send failed on Mac")
+        raise Failure(f"paseo agent send failed on {_self_host()}")
     return {"sent": True}
 
 
@@ -1999,7 +2009,7 @@ def _shadow_apply_model(room_id: str, provider: str, model_id: str, effort: str)
     from tools import paseo_ph
     node = shutil.which("node")
     if not node:
-        raise Refusal("shadow_set_model: node is not installed on Mac")
+        raise Refusal(f"shadow_set_model: node is not installed on {_self_host()}")
     if not SHADOW_SET_MODEL_HELPER.is_file():
         raise Refusal("shadow_set_model: helper shadow-set-model.mjs is missing")
     cli = paseo_ph._cli()
@@ -2041,7 +2051,7 @@ def _shadow_read_room(room_id: str, after_key: str) -> dict:
 
     data = paseo_ph._json(lr.stdout) if lr is not None and lr.returncode == 0 else None
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-        raise Failure("paseo agent logs failed or returned invalid JSON on Mac")
+        raise Failure(f"paseo agent logs failed or returned invalid JSON on {_self_host()}")
 
     raw_items = data["items"]
     last_idx = len(raw_items) - 1
@@ -2094,10 +2104,38 @@ def _shadow_read_room(room_id: str, after_key: str) -> dict:
 
 
 def _check_shadow_room(verb: str, room_id: str) -> None:
-    if _self_host() != "mac":
-        raise Refusal(f"{verb} is only available on mac")
+    if _self_host() not in ("mac", "winbox"):
+        raise Refusal(f"{verb} is only available on mac and winbox")
     if room_id not in _shadow_allowed_rooms():
         raise Refusal(f"{verb}: room {room_id} is not allowed")
+
+
+def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
+    """Close a spawned Paseo PH owned by `cxo:<lane>:<owner_sid>`, remove its locks/handoff, and prune git worktrees."""
+    from tools import paseo_names, paseo_ph
+    ldir = Path(paseo_ph.LOCKS_DIR)
+    spawned_path = ldir / f"project_head-{ph_sid}.spawned_by"
+    expected = f"cxo:{lane}:{owner_sid}"
+    try:
+        recorded = spawned_path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise Refusal(f"close_paseo_ph: no owner record for project_head-{ph_sid}") from exc
+    if recorded != expected:
+        raise Refusal(f"close_paseo_ph: owner mismatch for project_head-{ph_sid}")
+
+    aid = paseo_ph.read_claim(ph_sid, locks_dir=ldir)
+    if aid and paseo_ph._ID_RE.fullmatch(aid):
+        paseo_names.close(aid)
+
+    for p in ldir.glob(f"project_head-{ph_sid}.*"):
+        p.unlink(missing_ok=True)
+    handoff = paseo_ph.ROOT / "state" / "handoff" / f"project_head-{ph_sid}.md"
+    handoff.unlink(missing_ok=True)
+    try:
+        subprocess.run(["git", "worktree", "prune"], cwd=str(paseo_ph.ROOT), capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"closed": True, "session_id": ph_sid}
 
 
 def verb_shadow_send(room_id: str, payload_hex: str) -> dict:
@@ -2173,6 +2211,7 @@ HANDLERS = {
     "shadow_send": verb_shadow_send,
     "shadow_read": verb_shadow_read,
     "shadow_set_model": verb_shadow_set_model,
+    "close_paseo_ph": verb_close_paseo_ph,
 }
 
 # Exact argument patterns, in order. start_clevel has its own parser above.
@@ -2194,6 +2233,7 @@ _ARGSPEC = {
     "shadow_send": (SHADOW_ROOM_RE, SHADOW_PAYLOAD_RE),
     "shadow_read": (SHADOW_ROOM_RE, SHADOW_AFTER_RE),
     "shadow_set_model": (SHADOW_ROOM_RE, SHADOW_FAMILY_RE, SHADOW_MODEL_RE, SHADOW_EFFORT_RE),
+    "close_paseo_ph": (_SAFE_TOKEN_RE, SESSION_ID_RE, SESSION_ID_RE),
 }
 _TASK_VERBS = frozenset({"pid_alive", "spawn_worker", "kill_worker", "publish_branch"})
 

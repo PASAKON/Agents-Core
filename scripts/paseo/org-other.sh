@@ -15,8 +15,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cli="${1:?usage: org-other.sh <cli> [args...]}"
 shift
+cli_base="${cli##*/}"
+cli_base="${cli_base%.exe}"
+if [ -n "${LOCALAPPDATA:-}" ]; then
+  agy_win_bin="$(cygpath -u "$LOCALAPPDATA" 2>/dev/null || printf '%s' "$LOCALAPPDATA")/agy/bin"
+  PATH="$PATH:$agy_win_bin"
+  export PATH
+fi
 # shellcheck source=scripts/paseo/room.sh
 . "$ROOT/scripts/paseo/room.sh"
+ORG_PY="$ROOT/.venv/bin/python"
+[ -x "$ORG_PY" ] || ORG_PY="$ROOT/.venv/Scripts/python.exe"
+[ -x "$ORG_PY" ] || ORG_PY="$(command -v python3 2>/dev/null || command -v python)"
 # Paseo gives `agy --version` 5 s and calls AGY "not available" after that. On a busy host agy needs longer, so
 # its answer is kept until the program file changes. TERM is ignored so that a late answer is kept too.
 agy_version() {
@@ -34,7 +44,7 @@ agy_version() {
 }
 case "${1:-}" in
   --version | -v)
-    [ "${cli##*/}" = agy ] || exec "$cli" "$@"
+    [ "$cli_base" = agy ] || exec "$cli" "$@"
     agy_version
     exit
     ;;
@@ -49,7 +59,7 @@ refuse() {
   local line=""
   echo "org-other: $cli $1; switch back to Claude" >&2
   if [ -n "$acp" ] && IFS= read -r -t 10 line; then
-    REASON="${cli##*/} $1" python3 -c '
+    REASON="$cli_base $1" "$ORG_PY" -c '
 import json, os, sys
 try:
     rid = json.loads(sys.argv[1]).get("id")
@@ -62,7 +72,6 @@ print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "messag
   exit 2
 }
 home="$(paseo_home)"
-ORG_PY="$ROOT/.venv/bin/python"; [ -x "$ORG_PY" ] || ORG_PY=python3
 # A C-level that came through tools/clevel_handover.py carries only the learner token. As in org-claude.sh,
 # the handover's state file says whether it has the role; one that still learns never leaves Claude.
 if [ -n "${ORG_PASEO_LEARNER:-}" ]; then
@@ -79,7 +88,7 @@ check_codex_guards() {
   [ -f "$ROOT/scripts/hook-codex-guard-bridge.py" ] ||
     refuse "cannot run: the Codex org guard bridge is missing"
   CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
-  python3 - "$CODEX_HOME_DIR" "$PWD" "$ROOT" <<'PY' || refuse "cannot run: Codex hooks.json or config.toml failed org guard check"
+  "$ORG_PY" - "$CODEX_HOME_DIR" "$PWD" "$ROOT" <<'PY' || refuse "cannot run: Codex hooks.json or config.toml failed org guard check"
 import json, os, re, shlex, sys
 from pathlib import Path
 
@@ -190,13 +199,13 @@ PY
 }
 
 if [ -n "${ORG_PASEO_COO:-}" ]; then
-  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}$ROLE" ] && [ "${cli##*/}" = agy ] ||
+  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}$ROLE" ] && [ "$cli_base" = agy ] ||
     refuse "is not allowed for the COO"
   [ -e "$home/org-agy-coo-on" ] || refuse "is switched off for the COO"
 elif [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   [ -z "${ORG_PASEO_COO:-}" ] && [ -z "${ORG_PASEO_PH:-}" ] &&
     [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_CLEVEL" ] || refuse "is not allowed for a Project Head or C-level session"
-  case "${cli##*/}" in
+  case "$cli_base" in
     agy)
       [ -e "$home/org-agy-clevel-on" ] || refuse "is switched off for C-level sessions"
       ;;
@@ -215,7 +224,7 @@ else
   [ -z "${ORG_PASEO_COO:-}" ] && [ -n "${ORG_PASEO_PH:-}" ] && [ "$ROLE" = project_head ] &&
     [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_PH" ] || refuse "is not allowed for a Project Head or C-level session"
   [ -e "$home/org-on" ] || refuse "cannot run: Project Heads under Paseo are switched off"
-  case "${cli##*/}" in
+  case "$cli_base" in
     agy)
       [ -e "$home/org-agy-ph-on" ] || refuse "is switched off for Project Heads"
       ;;
@@ -228,7 +237,7 @@ else
       ;;
   esac
 fi
-if [ "${cli##*/}" = agy ]; then
+if [ "$cli_base" = agy ]; then
   guards="$ROOT/scripts/paseo/agy-hooks"
   [ -f "$guards/.agents/hooks.json" ] || refuse "cannot run: the org guards are missing ($guards)"
 fi
@@ -287,15 +296,15 @@ if [ -n "$HOST_KEY" ] && [ -n "$ROLE" ] && [ -n "${CXO_SESSION_ID:-}" ]; then
   (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
       --session "$CXO_SESSION_ID" --host "$HOST_KEY" --keep-spawned 2>/dev/null || true) >/dev/null 2>&1 </dev/null &
 fi
-if [ "${cli##*/}" = codex ]; then
+if [ "$cli_base" = codex ]; then
   export ORG_CODEX_GUARD_BRIDGE="$ROOT/scripts/hook-codex-guard-bridge.py"
   for a in "$@"; do
     if [ "$a" = app-server ] || [ "$a" = acp ]; then
-      exec bash "$ROOT/scripts/hub/with-org-db-env.sh" python3 "$ROOT/scripts/paseo/codex-default-mode.py" "$cli" "$@"
+      exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$ROOT/scripts/paseo/codex-default-mode.py" "$cli" "$@"
     fi
   done
   exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$cli" "$@"
 fi
 # agy acp has no mode flag: the filter keeps the session in mode default.
-exec bash "$ROOT/scripts/hub/with-org-db-env.sh" python3 "$ROOT/scripts/paseo/acp-default-mode.py" \
+exec bash "$ROOT/scripts/hub/with-org-db-env.sh" "$ORG_PY" "$ROOT/scripts/paseo/acp-default-mode.py" \
   "$cli" "$@" --add-dir "$guards"

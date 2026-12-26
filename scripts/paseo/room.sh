@@ -3,9 +3,13 @@
 
 # The daemon's home on this host, by the same rule as tools/paseo_ph.home().
 paseo_home() {
-  local mine="$HOME/.local/share/mooniex-paseo/home" shared="${ORG_PASEO_SHARED_HOME:-/opt/mooniex-paseo/home}"
-  if [ -n "${ORG_PASEO_HOME:-}" ]; then printf '%s' "$ORG_PASEO_HOME"
-  elif [ ! -d "$mine" ] && [ -d "$shared" ]; then printf '%s' "$shared"
+  local mine="$HOME/.local/share/mooniex-paseo/home" shared="${ORG_PASEO_SHARED_HOME:-/opt/mooniex-paseo/home}" win_local=""
+  if [ -n "${ORG_PASEO_HOME:-}" ]; then printf '%s' "$ORG_PASEO_HOME"; return; fi
+  if [ -n "${LOCALAPPDATA:-}" ]; then
+    win_local="$(cygpath -u "$LOCALAPPDATA" 2>/dev/null || printf '%s' "$LOCALAPPDATA")/mooniex-paseo/home"
+    if [ -d "$win_local" ]; then printf '%s' "$win_local"; return; fi
+  fi
+  if [ ! -d "$mine" ] && [ -d "$shared" ]; then printf '%s' "$shared"
   else printf '%s' "$mine"; fi
 }
 
