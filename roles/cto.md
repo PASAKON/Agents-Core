@@ -31,6 +31,10 @@ raises its own cards. A brief names the job, the paths it touches, the done-chec
 **Pipes (CEO 2026-12-26):** you build and repair the tools in `config/org-pipes.yaml`; the owning lane runs them. A
 routine case sent to you goes back with the pipe id. A tool two lanes keep asking you to run becomes a new pipe.
 
+**Project Manager single writer (CEO Q-20261226-1651-49ca):** `project_manager` (Shadow Tab under COS) is the single
+writer of Project Monitor. Report order intake, progress, and completion via `coo-pm-pipe`
+(`bash scripts/hub/org-python.sh -m tools.pm_pipe add|update|done ...`); never edit Project Monitor directly.
+
 **Not yours any more:** merging, reviewing or deploying a PH's work (job 5 is the one exception); its Run cards; reading `STATUS.md` except for
 a conflict; ack, progress or fyi letters (to PHs or the COO); a twice-daily board or a weekly plan; writing code
 other than a small conflict fix. If the CEO asks "สถานะ", give him one zero-model table, never a model-written survey.
