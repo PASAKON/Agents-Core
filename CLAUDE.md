@@ -127,7 +127,7 @@ PH HostSpawn's (#a08).
 - **The limit is 90% since 4 Nov** (CEO: "Disk RAM CPU เงื่อนไขเดียวกันนะ ปรับ 90% จะไม่สามารถ สร้างตัวอื่นเพิ่มได้อีก
   กฏใช้รวมกันกับ MAC WINBOX และ CONTABO ได้เลย"; `config/hosts.yaml` `fill_limit_pct: 90`). Read every 80% in
   this section as 90%: RAM, CPU and disk alike, on Contabo, winbox and the Mac.
-- A host at 90% or more is every lane C-level's job (CTO, CMO, COO, CFO), CEO 4 Nov: "เมื่อ Disk 90% ++ หน้าที่
+- A host at 90% or more is every lane C-level's job (CTO, CMO, COS, CFO), CEO 4 Nov: "เมื่อ Disk 90% ++ หน้าที่
   C-Elvel CTO CMO COO CFO เจ้าของ โปรเจค ต้อง เครียรที่ให้คนอื่นด้วย ตามกฏ นะ" · "ถ้า CTO CMO COO CFO เห็น จะต้อง
   ช่วยกันดูแลงานตัวเองในเรื่องนี้ด้วย". Whoever sees it frees what its own lane and projects hold on that host
   (disk by `ALL_Rules_DiskHygiene`; RAM/CPU by saving or closing idle sessions of its lane), in the same turn,
@@ -175,8 +175,8 @@ The price, named on the card: one reviewer less inside a lane.
 CEO verbatim ruling (`O-20261226-2129-e042`, 2026-12-26 21:28 TH):
 > "งั้นเปิด Winbox เพิ่ม 2 ตัว เครียรงานมห้จบและปิดแบะเครียรพืเนที่คืน เพื่อให้งานวัย ขึ้น แนะนำใช้ model helium high นะ และ ต้องเป็นกล่อง แบบเดียวกับ CMO เป็นกล่องเงาสั่งงานผ่าน กล่องเงาให้ฉันเห็นด้วย อันนี้เป็นกฏ ตายตัวเลย cXO ทุกสายงาน delegate worker ข้ามเครื่องต้องผ่าน กล่อง เงาเท่านั้น อยู่อยู่แท็บ มุมบนขวามือ ซ่อนใต้ CXO นั้นๆ ส่วน C level อยู่ ที่หน้า แรกของ แอฟ ถผุดต้องปล้ว"
 
-1. **Paseo Front Page = C-levels ONLY:** Only the 5 C-level rooms (`CTO`, `CMO`, `COO`, `CFO`, `CGO`) sit on Paseo's home screen (`tools/paseo_clevel.py`: `own_room`). Never create a standalone home-screen workspace row for a PH or worker.
-2. **Cross-Host Delegation = Shadow Tab ONLY:** Whenever any CXO (`CTO`, `CMO`, `COO`, `CFO`, `CGO`) delegates work to another machine (`winbox` or `mac`), it MUST spawn/bind a Paseo Shadow Tab hidden inside that CXO's top-right Workspace tabs drawer (`scripts/spawn-ph.sh --host winbox|mac --runner paseo`) and send orders via `tools/send_to_cxo.py` (`project_head-<sid>`). When Paseo is active (`paseo_ph.enabled()`), `tools/send_to_cxo.py` refuses cross-host PH sends without a live Shadow Tab (`PermissionError`). Direct invisible SSH/tmux/mesh delegation bypassing Shadow Tabs is forbidden. `[SUPERSEDED 2026-12-26]` old cross-host tmux-only PH delegation.
+1. **Paseo Front Page = C-levels ONLY:** Only the 5 C-level rooms (`CTO`, `CMO`, `COS`, `CFO`, `CGO`) sit on Paseo's home screen (`tools/paseo_clevel.py`: `own_room`). Never create a standalone home-screen workspace row for a PH or worker.
+2. **Cross-Host Delegation = Shadow Tab ONLY:** Whenever any CXO (`CTO`, `CMO`, `COS`, `CFO`, `CGO`) delegates work to another machine (`winbox` or `mac`), it MUST spawn/bind a Paseo Shadow Tab hidden inside that CXO's top-right Workspace tabs drawer (`scripts/spawn-ph.sh --host winbox|mac --runner paseo`) and send orders via `tools/send_to_cxo.py` (`project_head-<sid>`). When Paseo is active (`paseo_ph.enabled()`), `tools/send_to_cxo.py` refuses cross-host PH sends without a live Shadow Tab (`PermissionError`). Direct invisible SSH/tmux/mesh delegation bypassing Shadow Tabs is forbidden. `[SUPERSEDED 2026-12-26]` old cross-host tmux-only PH delegation.
 3. **Recommended Winbox PH Brain:** Default to **`Gemini Helium (High)`** (`gemini-helium-high`) on Winbox Shadow Tab PHs for fast parallel execution without burning Claude quota.
 4. **Finish, Close & Reclaim Disk/RAM:** Ephemeral cross-host Shadow Tab PHs take their assigned wave to PR/done, and the owning CXO immediately closes them (`bash scripts/hub/org-python.sh -m tools.paseo_ph close-shadow --ph <sid>`) to archive both the Shadow Tab and remote Paseo chat and prune worktrees, returning disk and RAM.
 

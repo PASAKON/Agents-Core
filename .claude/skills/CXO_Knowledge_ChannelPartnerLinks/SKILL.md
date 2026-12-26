@@ -1,13 +1,13 @@
 ---
 name: CXO_Knowledge_ChannelPartnerLinks
 kind: knowledge
-description: 'KNOWLEDGE — Per-channel XM and Exness affiliate links, CodeXM codes and platform link-delivery rules for MYPASAKON, BLACKLIQUIDITY and MoonieX LINE. Trigger on /CXO_Knowledge_ChannelPartnerLinks, "ลิงก์สมัครช่อง", "ส่งลิ้งไหน Code อะไร", "CodeXM แต่ละช่อง", "ลิงก์ Exness ช่อง". Not for creating campaigns (COO_Procedure_PartnerCampaigns).'
-owner: COO
+description: 'KNOWLEDGE — Per-channel XM and Exness affiliate links, CodeXM codes and platform link-delivery rules for MYPASAKON, BLACKLIQUIDITY and MoonieX LINE. Trigger on /CXO_Knowledge_ChannelPartnerLinks, "ลิงก์สมัครช่อง", "ส่งลิ้งไหน Code อะไร", "CodeXM แต่ละช่อง", "ลิงก์ Exness ช่อง". Not for creating campaigns (COS_Procedure_PartnerCampaigns).'
+owner: COS
 audience: [all]
 created_by: agent
 author: {role: coo, date: "2026-12-17"}
 improved_by:
-  - {role: coo, date: "2026-12-18", what: "Added @black_liquidity tutorial video clip registry (7720336115638652181 & 7720301193716616468), standalone copyable CodeXM bubble rule, and pointer to COO_Standard_LunarChatClosing"}
+  - {role: coo, date: "2026-12-18", what: "Added @black_liquidity tutorial video clip registry (7720336115638652181 & 7720301193716616468), standalone copyable CodeXM bubble rule, and pointer to COS_Standard_LunarChatClosing"}
   - {role: coo, date: "2026-12-18", what: "Registered isolated BLACK LIQUIDITY LINE Official Account (@484hmkqs / https://lin.ee/oROTLsv, 1-on-1 Chat enabled) per CEO Q-20261217-1915-89dc"}
 aka: []
 verified: "2026-12-18"
@@ -42,7 +42,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 | **LINE OA (Isolated)** | `BLACK LIQUIDITY` (1-on-1 Chat ON) | **`@484hmkqs`** | **ทักแชทแอดมินช่อง BL:** `https://lin.ee/oROTLsv` *(แยกแบรนด์ 100% ห้ามส่ง `@mooniex` ในช่อง BL)* |
 | **LINE OpenChat (Isolated)** | `BLACK LIQUIDITY` (`BL Admin`) | — | **เข้ากลุ่มคอมมูนิตี้ช่อง BL:** `https://line.me/ti/g2/e_hX5E5ABIEvvEUbfrtxneiuyajxVTC_E1p9Ww` |
 
-**`@black_liquidity` Favorited Tutorial Clips for 1-on-1 DM Closing (`COO_Standard_LunarChatClosing`):**
+**`@black_liquidity` Favorited Tutorial Clips for 1-on-1 DM Closing (`COS_Standard_LunarChatClosing`):**
 - **เปิดพอร์ตเพิ่ม รับเงินคืนรีเบต (สำหรับคนที่มีบัญชี XM อยู่แล้ว):** `https://www.tiktok.com/@black_liquidity/video/7720336115638652181`
 - **วิธีโอนเงินคืน เข้าพอร์ต MT5 (จาก XM MyWallet):** `https://www.tiktok.com/@black_liquidity/video/7720301193716616468`
 
@@ -72,15 +72,15 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
    **Why hard:** safety — TikTok's anti-spam filter flags or shadow-bans accounts that send raw external Forex affiliate redirect URLs in DMs.
 3. **HARD — Strip `https://` when posting any domain inside MoonieX LINE OpenChat groups (`CMO_Standard_GobAndG_LineVoice`, CEO 2026-12-14).** Write `mooniex.com/...` instead of `https://mooniex.com/...`, or type `/แอดมิน` so OpenChat expands the `@mooniex` shortcut cleanly.
    **Why hard:** platform block — MoonieX OpenChat blocks messages containing `https://`.
-4. **HARD — Never mix one channel's link or `CodeXM` into another channel's content, Bio, or DM bot.** If a new channel launches without a row in §1, stop and ask **COO** to mint its campaigns first via `COO_Procedure_PartnerCampaigns`.
+4. **HARD — Never mix one channel's link or `CodeXM` into another channel's content, Bio, or DM bot.** If a new channel launches without a row in §1, stop and ask **COS** to mint its campaigns first via `COS_Procedure_PartnerCampaigns`.
    **Why hard:** irreversible attribution — once a trader binds an account under another campaign's `CodeXM` or `link_code`, historical attribution and auto-rebate plan routing are permanently mixed.
 
 ## Org rules that apply here
 
 - Approval and public-repo secrecy rules → `ALL_Rules_Approvals`, `ALL_Rules_Secrets`
 - Customer Care rebate & back-pay rules → `CARE_Rules_MoonieX`
-- 1-on-1 DM 3–5 turn friend-first closing, tutorial video & standalone code bubble → `COO_Standard_LunarChatClosing`
-- Creating or modifying campaigns → `COO_Procedure_PartnerCampaigns`
+- 1-on-1 DM 3–5 turn friend-first closing, tutorial video & standalone code bubble → `COS_Standard_LunarChatClosing`
+- Creating or modifying campaigns → `COS_Procedure_PartnerCampaigns`
 
 ## Field notes
 

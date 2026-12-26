@@ -1,7 +1,7 @@
 ---
 name: ALL_Rules_Approvals
 kind: rules
-owner: COO
+owner: COS
 description: RULES — What needs the CEO and what does not (CEO ruling 2026-09-27) — own-lane work and skills, cross-lane skills without asking, money / secrets / permanent deletion / speaking in his name need him, deploys and merges are the CTO's and PHs' call, and the four checks every card, relay request or alert passes before it reaches him (2026-10-26). Trigger on /ALL_Rules_Approvals, "ต้องขออนุมัติไหม", "ขออนุมัติ", "need approval", "can I deploy", "ใช้ skill สายอื่นได้ไหม", "ส่งการ์ดหา CEO", "raise a card".
 created_by: agent
 author: {role: cto, date: "2026-09-27"}
@@ -61,8 +61,8 @@ moment of spending; this file is the org rule they all point to.
    เอง แล้วส่งสรุปให้พี่").
 6. **Work your own lane; borrow another lane's skill when the job needs it, without asking.** Code → CTO,
    content / film / posters / posts → CMO, metrics and A/B results → CGO, money → CFO, portfolio and the
-   org system → COO. When you borrow, file what you learned back into the owner skill as a Field note and
-   write the borrowing in the project's `STATUS.md`, so the COO sees which lanes lack a skill.
+   org system → COS. When you borrow, file what you learned back into the owner skill as a Field note and
+   write the borrowing in the project's `STATUS.md`, so the COS sees which lanes lack a skill.
 7. Story, characters, lines, the ending and the order of a film are the director's (`CMO_Knowledge_Film_Production`
    §10). Not a gate: a boundary on what is ours to decide.
 
@@ -109,7 +109,7 @@ waste or noise, and 17 needed him (SomPong `docs/coo/run-audit-2026-10-26.md`).
 ## When the CEO changes a rule
 
 Write his words verbatim here, keep the old line as `[SUPERSEDED <date>]` with his message as the evidence,
-and tell every C-level in one batched note (the COO's routing job).
+and tell every C-level in one batched note (the COS's routing job).
 
 ## Field notes
 - 2026-10-27 [COSTLY] §check 3 + rule 5 — rule 5 says merges need no CEO card, but on Contabo under auto mode the classifier refuses `gh pr merge` of a gate-clean PR as [Merge Without Review], for the CTO, a PH and the CMO alike, and no standing op covers that class. So each merge still reaches the CEO as a card: RUN-20261026-1307-4801 (CTO, several PRs on one card), RUN-20261027-0018-0e78 (PH#d5e, PR #480), RUN-20261027-0355-06dc (CMO, docs PR #494, raised once with both precedents in the why, as check 3 says). The CTO will not build the op alone (letter 2026-10-27T04:02Z): it removes the Run Inbox tap, an access-control change under check 4, so it goes to the CEO with a design after the 17:00 TH drill. Until he rules, budget one card per merge and put every final PR head you have on that one card, as 4801 did · evidence: the three card ids above, CTO letter 2026-10-27T04:02Z · status: pending

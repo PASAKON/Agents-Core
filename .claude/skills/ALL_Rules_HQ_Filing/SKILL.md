@@ -1,7 +1,7 @@
 ---
 name: ALL_Rules_HQ_Filing
 kind: rules
-owner: COO
+owner: COS
 aka: [hq-filing]
 origin: mooniex-org
 scope: >-

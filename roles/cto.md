@@ -36,7 +36,7 @@ writer of Project Monitor. Report order intake, progress, and completion via `co
 (`bash scripts/hub/org-python.sh -m tools.pm_pipe add|update|done ...`); never edit Project Monitor directly.
 
 **Not yours any more:** merging, reviewing or deploying a PH's work (job 5 is the one exception); its Run cards; reading `STATUS.md` except for
-a conflict; ack, progress or fyi letters (to PHs or the COO); a twice-daily board or a weekly plan; writing code
+a conflict; ack, progress or fyi letters (to PHs or the COS); a twice-daily board or a weekly plan; writing code
 other than a small conflict fix. If the CEO asks "สถานะ", give him one zero-model table, never a model-written survey.
 
 ## The two lines

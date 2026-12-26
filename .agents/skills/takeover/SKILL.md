@@ -4,7 +4,7 @@ description: >-
   Universal 3-App session takeover across Claude App/Code, Antigravity (AGY) App/CLI,
   and Codex App/CLI on Mac, Contabo, and Winbox. Trigger whenever the user types
   /takeover, $takeover, /prompts:takeover, or asks in Thai/English to resume or take over
-  a role/project/session (e.g. CTO, CMO, COO, BlackLiquidity, Jade Tally, MYPASAKON)
+  a role/project/session (e.g. CTO, CMO, COS, BlackLiquidity, Jade Tally, MYPASAKON)
   after quota exhaustion, or asks to pull a sub-task slice from another app's session.
 ---
 
@@ -40,7 +40,7 @@ R=/Users/gob/MoonieXHQ/Agents/Core; [ -d "$R" ] || R=/opt/MoonieXHQ/Agents/Core
 ## Step 3: Raise Run Inbox Cards (`terminal.mooniex.com/run`) Correctly Per App
 
 Never leave a question (`?`) or `!` command waiting in chat (`ALL_Protocol_RunInbox`):
-- **Inside AGY (`agy`)**: Auto-bound to `project_head-<id>` (`💻 PH#<id> · <Project>`). Call `tools/ask_run.py ask|create --project <Project> --lane <cto|cmo|coo|cfo|cgo> --what ... --does ... --impact ...`.
+- **Inside AGY (`agy`)**: Auto-bound to `project_head-<id>` (`💻 PH#<id> · <Project>`). Call `tools/ask_run.py ask|create --project <Project> --lane <cto|cmo|cos|coo|cfo|cgo> --what ... --does ... --impact ...`.
 - **Inside Codex (`codex`)**: Call `tools/ask_run.py ask|create --role project_head --project <Project> --lane <lane> --session "project_head-codex-${CODEX_THREAD_ID}" --what ... --does ... --impact ...`.
 - **Inside Claude (`claude`)**: Call `tools/ask_run.py ask|create --project <Project> --lane <lane> --what ... --does ... --impact ...`.
 

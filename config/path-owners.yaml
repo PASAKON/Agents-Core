@@ -128,7 +128,7 @@ shared:
   - tools/email_ceo.py                           # CEO mail
   - tools/pr_owner_check.py                      # this map's PR check
   - runners/cto_mcp_server.py                    # CTO org MCP server
-  - runners/coo_mcp_server.py                    # COO org MCP server
+  - runners/coo_mcp_server.py                    # COS org MCP server
   - windows/spawn-worker.ps1                     # winbox worker spawn (CTO Main and OrgRestructure both edit it)
   - windows/native-args.ps1                      # its argv helper
   - roles/**                                     # role files
