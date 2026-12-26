@@ -1,7 +1,7 @@
 ---
 name: CMO_Procedure_ClientScript_Handoff
 kind: procedure
-description: 'PROCEDURE - Write, revise, and file client/broker video scripts as shared Google Docs, and deliver finished client videos+covers to the CEO exclusively via `/run` `client-copy-card` (`tools/client_copy_card.py`, `--template client_copy --quiet`, 1 EP = 1 card, pure payload only; LINE G. and Telegram forwarding retired permanently). Trigger on /CMO_Procedure_ClientScript_Handoff, "ส่งงานลูกค้า", "สคริปต์ลูกค้า", "ส่งให้โบรกตรวจ", "อันนี้จากลูกค้า".'
+description: 'PROCEDURE — Write, revise, and file client/broker video scripts as shared Google Docs, and deliver finished client videos+covers to the CEO exclusively via `/run` `client-copy-card` (`tools/client_copy_card.py`, `--template client_copy --quiet`, 1 EP = 1 card, pure payload only; LINE G. and Telegram forwarding retired permanently). Trigger on /CMO_Procedure_ClientScript_Handoff, "ส่งงานลูกค้า", "สคริปต์ลูกค้า", "ส่งให้โบรกตรวจ", "อันนี้จากลูกค้า".'
 owner: CMO
 audience: [cmo, content_strategist, script_writer, developer]
 created_by: agent
@@ -96,4 +96,4 @@ Input: Client/broker campaign brief (PDF/images/text), client revision notes, or
 - **2026-12-26:** Winbox LINE `G.` automation repeatedly broke on Announcement popups and `FAIL window geometry` (`RUN-20261226-0851-55e0`, `RUN-20261226-0909-2f95`). CEO permanently retired LINE `G.` and Telegram forwarding in favor of `/run` `client_copy` cards (`O-20261226-1936-a1a1`, `Q-20261226-1225-c8c1`).
 
 ## Field notes
-- 2026-12-26 [WRONG] §Steps-4,5/§Rules-1,2 - Retired LINE `G.` and Telegram forwarding permanently; added pipe `client-copy-card` (`tools/client_copy_card.py`, `--template client_copy --quiet`, 1 EP = 1 card, pure payload validator) per CEO `O-20261226-1936-a1a1` & `Q-20261226-1225-c8c1` (PR #1179/#1180) | evidence: `tools/client_copy_card.py`, `docs/plans/run-quiet-and-copy-cards-2026-12-26.md` -> §Steps-4,5, §Rules-1,2 | status: promoted
+- 2026-12-26 [WRONG] §Steps-4,5/§Rules-1,2 - Retired LINE `G.` and Telegram forwarding permanently; added pipe `client-copy-card` (`tools/client_copy_card.py`, `--template client_copy --quiet`, 1 EP = 1 card, pure payload validator) per CEO `O-20261226-1936-a1a1` & `Q-20261226-1225-c8c1` (PR #1179/#1180) · evidence: `tools/client_copy_card.py`, `docs/plans/run-quiet-and-copy-cards-2026-12-26.md` -> §Steps-4,5, §Rules-1,2 · status: promoted
