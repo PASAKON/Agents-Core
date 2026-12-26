@@ -12,15 +12,22 @@ Usage: python3 tools/token_profile.py [--days 7] [--top 12] [--slug SUBSTR]
 Measured 2026-09-25 (session cto-ce3535eb): see
 Agents/Wikis/research/2026-09-25-token-saving-techniques-caveman-survey.md
 """
-import argparse, collections, datetime, glob, json, os, time
+import argparse, collections, datetime, glob, json, os, sys, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from lib import token_parsers  # noqa: E402
 
 # model -> (input, cache_write_5m, cache_write_1h, cache_read, output) $/MTok
 PRICES = {
     'fable-5-1': (10, 12.5, 20, 0.25, 50), 'fable-5': (10, 12.5, 20, 0.25, 50),
-    'opus-5-5': (4, 5, 8, 0.20, 20), 'opus-5': (5, 6.25, 10, 0.50, 25),
+    'opus-5-6': (4, 5, 8, 0.20, 20), 'opus-5-5': (4, 5, 8, 0.20, 20), 'opus-5': (5, 6.25, 10, 0.50, 25),
     'opus-4-8': (5, 6.25, 10, 0.50, 25), 'opus-4-7': (5, 6.25, 10, 0.50, 25),
-    'sonnet-5-5': (2, 2.5, 4, 0.20, 10), 'sonnet-5': (2, 2.5, 4, 0.20, 10), 'sonnet-4-6': (3, 3.75, 6, 0.30, 15),
-    'haiku-4-5': (1, 1.25, 2, 0.10, 5),
+    'sonnet-5-6': (2, 2.5, 4, 0.20, 10), 'sonnet-5-5': (2, 2.5, 4, 0.20, 10),
+    'sonnet-5': (2, 2.5, 4, 0.20, 10), 'sonnet-4-6': (3, 3.75, 6, 0.30, 15),
+    'haiku-5-5': (1, 1.25, 2, 0.10, 5), 'haiku-4-5': (1, 1.25, 2, 0.10, 5),
 }
 SPIKE = 100_000   # cache_creation tokens in ONE turn that counts as a cache re-write
 

@@ -574,6 +574,11 @@ def verb_probe() -> dict:
         version=facts["version"], cpus=facts["cpus"],
         load_per_core=facts["load_per_core"], runners=facts["runners"],
     )
+    try:
+        from tools import token_collect
+        token_collect.maybe_tick(min_interval_s=300, host=host)
+    except Exception:
+        pass
     return facts
 
 

@@ -298,6 +298,23 @@ def main() -> int:
             print("{}")
         return 0
     role, session_id = box
+    try:
+        claude_sid = str(payload.get("session_id") or "").strip()
+        if not is_agy and claude_sid and role:
+            from lib.token_bindings import record_binding
+            lane = (os.environ.get("ORG_PH_LANE") or role).strip()
+            record_binding(
+                "claude",
+                claude_sid,
+                role=role,
+                lane=lane,
+                session_id=session_id,
+                host=os.environ.get("ORG_HOST", ""),
+                task_id=os.environ.get("WORKER_TASK_ID", ""),
+                project=os.environ.get("ORG_PH_PROJECT", ""),
+            )
+    except Exception:
+        pass
 
     try:
         from lib import mailbox
