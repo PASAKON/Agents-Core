@@ -434,6 +434,9 @@ TOOLS: dict[str, set[str] | None] = {
                   "decided", "plan", "replan", "eta-stats", "edit"},
     # A command card runs nothing by itself: the CEO reads it and taps.
     "ask_run": {"create", "ask", "wait", "list", "tail", "cancel", "comment-images"},
+    "client_copy_card": None,
+    "mooniex_poster": {"submit", "update-media", "status", "watch-card"},
+    "org_pipes": {"list", "check"},
 }
 CLEVEL_TOOLS: dict[str, set[str] | None] = {"spawn_ph": None}
 COO_TOOLS: dict[str, set[str] | None] = {"care_approved_reply": {"card", "raise", "posts"},
