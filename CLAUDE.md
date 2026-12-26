@@ -170,6 +170,16 @@ CEO, 24 Dec 05:29 TH, on Q-20261223-2227-709b, option "ใช้แบบนี�
 
 The price, named on the card: one reviewer less inside a lane.
 
+### HARD - Cross-host delegation goes ONLY through Shadow Tabs under each CXO (CEO 2026-12-26, O-20261226-2129-e042, all 5 CXOs)
+
+CEO verbatim ruling (`O-20261226-2129-e042`, 2026-12-26 21:28 TH):
+> "งั้นเปิด Winbox เพิ่ม 2 ตัว เครียรงานมห้จบและปิดแบะเครียรพืเนที่คืน เพื่อให้งานวัย ขึ้น แนะนำใช้ model helium high นะ และ ต้องเป็นกล่อง แบบเดียวกับ CMO เป็นกล่องเงาสั่งงานผ่าน กล่องเงาให้ฉันเห็นด้วย อันนี้เป็นกฏ ตายตัวเลย cXO ทุกสายงาน delegate worker ข้ามเครื่องต้องผ่าน กล่อง เงาเท่านั้น อยู่อยู่แท็บ มุมบนขวามือ ซ่อนใต้ CXO นั้นๆ ส่วน C level อยู่ ที่หน้า แรกของ แอฟ ถผุดต้องปล้ว"
+
+1. **Paseo Front Page = C-levels ONLY:** Only the 5 C-level rooms (`CTO`, `CMO`, `COO`, `CFO`, `CGO`) sit on Paseo's home screen (`tools/paseo_clevel.py`: `own_room`). Never create a standalone home-screen workspace row for a PH or worker.
+2. **Cross-Host Delegation = Shadow Tab ONLY:** Whenever any CXO (`CTO`, `CMO`, `COO`, `CFO`, `CGO`) delegates work to another machine (`winbox` or `mac`), it MUST spawn/bind a Paseo Shadow Tab hidden inside that CXO's top-right Workspace tabs drawer (`scripts/spawn-ph.sh --host winbox|mac --runner paseo`) and send orders via `tools/send_to_cxo.py` (`project_head-<sid>`). When Paseo is active (`paseo_ph.enabled()`), `tools/send_to_cxo.py` refuses cross-host PH sends without a live Shadow Tab (`PermissionError`). Direct invisible SSH/tmux/mesh delegation bypassing Shadow Tabs is forbidden. `[SUPERSEDED 2026-12-26]` old cross-host tmux-only PH delegation.
+3. **Recommended Winbox PH Brain:** Default to **`Gemini Helium (High)`** (`gemini-helium-high`) on Winbox Shadow Tab PHs for fast parallel execution without burning Claude quota.
+4. **Finish, Close & Reclaim Disk/RAM:** Ephemeral cross-host Shadow Tab PHs take their assigned wave to PR/done, and the owning CXO immediately closes them (`bash scripts/hub/org-python.sh -m tools.paseo_ph close-shadow --ph <sid>`) to archive both the Shadow Tab and remote Paseo chat and prune worktrees, returning disk and RAM.
+
 ## Saving and closing sessions is the lane C-level's job (CEO 2026-10-30, every C-level and PH)
 
 CEO, 30 Oct 17:42 TH, on Q-20261030-1035-e686: "เรื่อง sessionsave และ session close เป็นหน้าที่ของ CXO ที่ดูแลสายนั้นๆ ดุลพินิตลำดับคสามสำคัญเองได้เลย เขียนเป็กฏชัดเจน save ได้ close ได้ แต่ ถ้าเรียกกลับมา ได้เสมอ อหรืองานนั้นทำต่อได้ หรืองานนั้นปิดไปแล้ว".
