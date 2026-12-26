@@ -17,6 +17,13 @@ audience: [cxo, cto]
 
 Required steps every time CTO spawns a DEV. Memory rule (CEO 2026-05-19, IRON-RULES §29): visible animation + mandatory kickoff ping. Skipping any step is a P0.
 
+## HARD - Cross-host delegation uses Shadow Tabs only (CEO 2026-12-26, O-20261226-2129-e042)
+
+- Only the 5 C-level rooms sit on Paseo's front page (`tools/paseo_clevel.py`). Never create a standalone home-screen workspace row for a PH or worker.
+- Any CXO delegating cross-host to `winbox` or `mac` MUST spawn/bind a Shadow Tab under that CXO's top-right Workspace tabs drawer (`scripts/spawn-ph.sh --host winbox|mac --runner paseo`) and send orders via `tools/send_to_cxo.py`. When Paseo is active, `tools/send_to_cxo.py` refuses cross-host PH sends without a live Shadow Tab (`PermissionError`).
+- Default Winbox PH brain: `Gemini Helium (High)` (`gemini-helium-high`). Close ephemeral Shadow Tab PHs when done via `tools/paseo_ph.py` (`close-shadow --ph <sid>`) and reclaim disk/RAM.
+- **Why hard:** visibility and auditability for the CEO - invisible background SSH/tmux/mesh delegation hides active cross-host work from the Paseo UI. `[SUPERSEDED 2026-12-26]` old cross-host tmux-only PH delegation.
+
 ## Pre-spawn
 
 ### 0. Leave the runner to the router; force Claude only when a cheap miss is expensive (CEO 2026-08-10, 2026-09-29)

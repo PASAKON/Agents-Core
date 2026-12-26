@@ -978,6 +978,13 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
                 f"delivered via shadow tab to Project Head #{sid} on {host}: [{label}] : {message}"
                 + _subject_note(subject, message)
             )
+        if paseo_ph.enabled():
+            raise PermissionError(
+                f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): cross-host delegation to "
+                f"Project Head #{sid} on {host} must go through a Shadow Tab hidden under your CXO "
+                f"workspace tabs (top-right drawer), never invisible background letters. "
+                f"Spawn with --runner paseo on {host} or bind its shadow tab first."
+            )
         lid = db.create_letter(host, PH_ROLE, message, to_session=sid, from_role=from_role,
                                from_session=from_sid, from_host=self_host(), kind=kind, prio=prio)
         note = _subject_note(None, message) + _remote_kind_note(kind, prio)
