@@ -80,10 +80,8 @@ set -- ${ARGV[@]+"${ARGV[@]}"}
 . "$ROOT/scripts/lib/ph-prepare.sh"
 PH_LANE="${ORG_PH_LANE:-}"
 PH_PROJECT="${ORG_PH_PROJECT:-}"
-if [ "$ROLE" = project_head ] && org_flag ORG_PH_AGY_BRAIN; then
-  echo "org-claude: ORG_PH_AGY_BRAIN is on; this Project Head runs under tmux only" >&2
-  exit 2
-fi
+# ORG_PH_AGY_BRAIN picks what a new Project Head starts on (tools/paseo_ph.py preflight). It does not stop one
+# that is open from being switched to Claude in the app (CEO 2026-12-26, O-20261226-0640-c681).
 cxo_ph_gate
 # After a switch of AI back to Claude, Paseo starts claude with no effort. A
 # Project Head then runs at its role's (the source spawn_ph uses). An effort or

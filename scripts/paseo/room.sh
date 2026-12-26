@@ -1,5 +1,13 @@
 # shellcheck shell=bash
-# Sourced by org-claude.sh, learner.sh and org-other.sh.
+# Sourced by org-claude.sh, learner.sh and org-other.sh; needs ROOT.
+
+# On Windows (Git Bash) a bare `python3` is the Microsoft Store stub, which only prints "Python was not found".
+# The launchers, the guards and the org hooks call `python3`, so the venv goes first in PATH there, as
+# windows/cxo-claude.ps1 does. Anywhere else this changes nothing.
+if [ -x "${ROOT:-}/.venv/Scripts/python.exe" ]; then
+  [ -x "$ROOT/.venv/Scripts/python3.exe" ] || cp "$ROOT/.venv/Scripts/python.exe" "$ROOT/.venv/Scripts/python3.exe" || true
+  export PATH="$ROOT/.venv/Scripts:$PATH"
+fi
 
 # The daemon's home on this host, by the same rule as tools/paseo_ph.home().
 paseo_home() {

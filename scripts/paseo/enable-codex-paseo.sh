@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Idempotent setup/check script for Codex inside Paseo on Contabo (O-20261226-0640-c681).
+# Idempotent setup/check script for Codex inside Paseo on Contabo and winbox (O-20261226-0640-c681).
+# winbox (Git Bash) has no /etc/codex; there the user's own ~/.codex holds the guards.
 #
 # Usage:
 #   bash scripts/paseo/enable-codex-paseo.sh check
@@ -16,23 +17,31 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/paseo/room.sh
 . "$ROOT/scripts/paseo/room.sh"
 PASEO_HOME="$(paseo_home)"
-CODEX_HOME_DIR="${CODEX_HOME:-/root/.codex}"
+FLAGS=("$PASEO_HOME/org-codex-ph-on" "$PASEO_HOME/org-codex-clevel-on")
+CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
 BRIDGE="$ROOT/scripts/hook-codex-guard-bridge.py"
-ETC_CODEX="/etc/codex"
-FLAG_PH="$PASEO_HOME/org-codex-ph-on"
-FLAG_CLEVEL="$PASEO_HOME/org-codex-clevel-on"
+GUARD_PY=python3
+HOOK_DIRS=(/etc/codex "$CODEX_HOME_DIR")
+if [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
+  # Codex runs a hook outside Git Bash, so it gets Windows paths and the venv's own interpreter.
+  WIN_ROOT="$(cd "$ROOT" && pwd -W)"
+  BRIDGE="$WIN_ROOT/scripts/hook-codex-guard-bridge.py"
+  GUARD_PY="$WIN_ROOT/.venv/Scripts/python.exe"
+  HOOK_DIRS=("$CODEX_HOME_DIR")
+  FLAGS=("$PASEO_HOME/org-codex-ph-on") # no C-level runs on winbox
+fi
 
 hooks_json() {
-  python3 - "$BRIDGE" <<'PY'
+  python3 - "$BRIDGE" "$GUARD_PY" <<'PY'
 import json, sys
-bridge = sys.argv[1]
+bridge, guard_py = sys.argv[1:3]
 data = {
     "hooks": {
         ev: [{
             "matcher": "*",
             "hooks": [{
                 "type": "command",
-                "command": f"python3 {bridge} {ev}",
+                "command": f"{guard_py} {bridge} {ev}",
             }],
         }]
         for ev in ("PreToolUse", "UserPromptSubmit", "Stop")
@@ -82,7 +91,9 @@ check_all() {
     rc=1
   fi
   [ -f "$BRIDGE" ] && echo "bridge: $BRIDGE OK" || { echo "MISSING: $BRIDGE" >&2; rc=1; }
-  for f in "$ETC_CODEX/hooks.json" "$CODEX_HOME_DIR/hooks.json"; do
+  local d f
+  for d in "${HOOK_DIRS[@]}"; do
+    f="$d/hooks.json"
     if [ -f "$f" ] && grep -q "$BRIDGE" "$f"; then
       echo "hooks: $f OK"
     else
@@ -97,7 +108,7 @@ check_all() {
     echo "MISSING: $cfg [features] hooks=true" >&2
     rc=1
   fi
-  for flag in "$FLAG_PH" "$FLAG_CLEVEL"; do
+  for flag in "${FLAGS[@]}"; do
     [ -e "$flag" ] && echo "flag: $flag ON" || { echo "FLAG OFF: $flag" >&2; rc=1; }
   done
   return "$rc"
@@ -110,16 +121,21 @@ fi
 
 # apply
 [ -f "$BRIDGE" ] || { echo "MISSING: $BRIDGE" >&2; exit 2; }
-mkdir -p "$ETC_CODEX" "$CODEX_HOME_DIR" "$PASEO_HOME"
+mkdir -p "${HOOK_DIRS[@]}" "$PASEO_HOME"
 PAYLOAD="$(hooks_json)"
-printf '%s\n' "$PAYLOAD" >"$ETC_CODEX/hooks.json.tmp"
-chmod 0644 "$ETC_CODEX/hooks.json.tmp"
-mv -f "$ETC_CODEX/hooks.json.tmp" "$ETC_CODEX/hooks.json"
-
-printf '%s\n' "$PAYLOAD" >"$CODEX_HOME_DIR/hooks.json.tmp"
-chmod 0600 "$CODEX_HOME_DIR/hooks.json.tmp"
-mv -f "$CODEX_HOME_DIR/hooks.json.tmp" "$CODEX_HOME_DIR/hooks.json"
+for d in "${HOOK_DIRS[@]}"; do
+  # A hooks.json with other hooks in it is somebody's work: stop instead of writing over it.
+  if [ -s "$d/hooks.json" ] && ! grep -q "hook-codex-guard-bridge.py" "$d/hooks.json"; then
+    echo "REFUSED: $d/hooks.json has hooks that are not ours; add the bridge by hand" >&2
+    exit 2
+  fi
+  mode_bits=0600
+  [ "$d" != /etc/codex ] || mode_bits=0644
+  printf '%s\n' "$PAYLOAD" >"$d/hooks.json.tmp"
+  chmod "$mode_bits" "$d/hooks.json.tmp"
+  mv -f "$d/hooks.json.tmp" "$d/hooks.json"
+done
 
 ensure_hooks_enabled_in_toml "$CODEX_HOME_DIR/config.toml"
-touch "$FLAG_PH" "$FLAG_CLEVEL"
+touch "${FLAGS[@]}"
 check_all
