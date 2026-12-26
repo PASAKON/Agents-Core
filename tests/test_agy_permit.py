@@ -392,9 +392,9 @@ def test_the_studio_is_not_read():
 def win(monkeypatch):
     import ntpath
     monkeypatch.setattr(ap, "_is_nt", lambda: True)
-    monkeypatch.setattr(ap, "ROOT", ntpath.normpath(r"C:\Users\passg\mooniex\Agents\Core"))
+    monkeypatch.setattr(ap, "ROOT", ntpath.normpath(r"C:\Users\passg\mooniex\org"))
     monkeypatch.setattr(ap, "WIN_HQ", r"C:\Users\passg\mooniex")
-    return r"C:\Users\passg\mooniex\Agents\Core"
+    return r"C:\Users\passg\mooniex\org"
 
 
 def test_windows_switched_on_matches_paseo_ph_home(tmp_path, monkeypatch):
@@ -410,18 +410,18 @@ def test_windows_switched_on_matches_paseo_ph_home(tmp_path, monkeypatch):
 
 
 def test_windows_path_equivalence_and_scope(win):
-    # Equivalent forms C:\, C:/, /c/ with mixed case all normalize identically.
+    # Equivalent forms C:\, C:/, /c/ with mixed case all normalize identically for file tools.
     for p in (
-        r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\a.py",
-        "C:/Users/passg/mooniex/Agents/Core/worktrees/t1/a.py",
-        "/c/users/PASSG/MoonieX/agents/core/worktrees/t1/a.py",
+        r"C:\Users\passg\mooniex\org\worktrees\t1\a.py",
+        "C:/Users/passg/mooniex/org/worktrees/t1/a.py",
+        "/c/users/PASSG/MoonieX/org/worktrees/t1/a.py",
     ):
         assert ap.refusal("read_file", {"Path": p}, win) is None
         assert ap.refusal("write_file", {"Path": p}, win) is None
 
     for p in (
-        r"C:\Users\passg\mooniex\Agents\Core\docs\plans\p.md",
-        r"C:\Users\passg\mooniex\Agents\Core\state\ph-briefs\b.md",
+        r"C:\Users\passg\mooniex\org\docs\plans\p.md",
+        r"C:\Users\passg\mooniex\org\state\ph-briefs\b.md",
     ):
         assert ap.refusal("write_file", {"Path": p}, win) is None
 
@@ -429,33 +429,33 @@ def test_windows_path_equivalence_and_scope(win):
     assert ap.refusal("read_file", {"Path": r"C:\Users\passg\secret.txt"}, win)
     assert ap.refusal("write_file", {"Path": r"C:\Users\passg\mooniex\Work\x.txt"}, win)
     assert ap.refusal("read_file", {"Path": r"C:\Users\passg\mooniex\Work\x.txt"}, win) is None
-    assert ap.refusal("write_file", {"Path": r"C:\Users\passg\mooniex\Agents\Core\tools\a.py"}, win)
+    assert ap.refusal("write_file", {"Path": r"C:\Users\passg\mooniex\org\tools\a.py"}, win)
 
 
 @pytest.mark.parametrize("bad_path", [
     r"C:\x\.env",
     "C:/x/.env",
     "/c/x/.env",
-    r"C:\Users\passg\mooniex\Agents\Core\.env",
-    r"C:\Users\passg\mooniex\Agents\Core\.env.local",
-    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\foo.env",
-    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\a.env::$DATA",
-    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\.env::$DATA",
-    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\.env.",
-    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\a.env.",
-    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\.env ",
-    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\a.txt:hidden",
-    r"\\winbox\c$\Users\passg\mooniex\Agents\Core\a.py",
-    r"//winbox/c$/Users/passg/mooniex/Agents/Core/a.py",
-    r"\\?\C:\Users\passg\mooniex\Agents\Core\a.py",
+    r"C:\Users\passg\mooniex\org\.env",
+    r"C:\Users\passg\mooniex\org\.env.local",
+    r"C:\Users\passg\mooniex\org\worktrees\t1\foo.env",
+    r"C:\Users\passg\mooniex\org\worktrees\t1\a.env::$DATA",
+    r"C:\Users\passg\mooniex\org\worktrees\t1\.env::$DATA",
+    r"C:\Users\passg\mooniex\org\worktrees\t1\.env.",
+    r"C:\Users\passg\mooniex\org\worktrees\t1\a.env.",
+    r"C:\Users\passg\mooniex\org\worktrees\t1\.env ",
+    r"C:\Users\passg\mooniex\org\worktrees\t1\a.txt:hidden",
+    r"\\winbox\c$\Users\passg\mooniex\org\a.py",
+    r"//winbox/c$/Users/passg/mooniex/org/a.py",
+    r"\\?\C:\Users\passg\mooniex\org\a.py",
     r"\\.\pipe\foo",
-    r"C:\Users\passg\mooniex\Agents\Core\WORKTR~1\t1\a.py",
+    r"C:\Users\passg\mooniex\org\WORKTR~1\t1\a.py",
     r"C:\PROGRA~1\MetaTrader 5\terminal64.exe",
     r"C:\Program Files\MetaTrader 5\MQL5\Experts\a.mq5",
     r"C:\Program Files (x86)\MetaTrader 5\config.ini",
     r"C:\Users\passg\mt5-bt\config.ini",
-    r"C:\Users\passg\mooniex\Agents\Core\ea-live.ps1",
-    r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1\ea-live\state.json",
+    r"C:\Users\passg\mooniex\org\ea-live.ps1",
+    r"C:\Users\passg\mooniex\org\worktrees\t1\ea-live\state.json",
     r"C:relative.txt",
 ])
 def test_windows_denies_env_unc_ads_83_and_mt5(win, bad_path):
@@ -464,13 +464,66 @@ def test_windows_denies_env_unc_ads_83_and_mt5(win, bad_path):
     assert ap.refusal("run_command", {"CommandLine": f"cat {bad_path}"}, win)
 
 
-def test_windows_allows_env_example_and_bash_git(win):
-    assert ap.refusal("read_file", {"Path": r"C:\Users\passg\mooniex\Agents\Core\.env.example"}, win) is None
-    assert ap.refusal("run_command", {"CommandLine": "git status"}, win) is None
-    wt = r"C:\Users\passg\mooniex\Agents\Core\worktrees\t1"
-    assert ap.refusal("run_command", {"CommandLine": f"git -C {wt} push -u origin ph/t1"}, win) is None
-    assert ap.refusal("run_command", {"CommandLine": "git -C /c/Users/passg/mooniex/Agents/Core/worktrees/t1 status"}, win) is None
-    assert ap.refusal("run_command", {"CommandLine": "bash scripts/hub/org-python.sh -m tools.letters list"}, win) is None
+def test_windows_allows_normal_ps51_room_commands(win):
+    assert ap.refusal("read_file", {"Path": r"C:\Users\passg\mooniex\org\.env.example"}, win) is None
+    wt = "C:/Users/passg/mooniex/org/worktrees/t1"
+    for cmd in (
+        "bash scripts/hub/org-python.sh -m tools.letters list",
+        "git status",
+        f"git -C {wt} status",
+        f"git -C {wt} add tools/a.py",
+        f"git -C {wt} commit -m 'x'",
+        f"git -C {wt} commit -F {wt}/msg.txt",
+        f"git -C {wt} push -u origin ph/t1",
+        f"git -C {wt} status ; git -C {wt} log -1",
+        f"gh pr create --repo PASAKON/Agents-Core --base main --head ph/t1 --title 'fix' --body-file {wt}/pr.md",
+    ):
+        assert ap.refusal("run_command", {"CommandLine": cmd}, win) is None, cmd
+    # /c/... is refused in run_command on PowerShell 5.1 with C:/ hint.
+    bad_drive = ap.refusal("run_command", {"CommandLine": "git -C /c/Users/passg/mooniex/org/worktrees/t1 status"}, win)
+    assert bad_drive and "C:/" in bad_drive
+
+
+@pytest.mark.parametrize("ps_bad", [
+    # Two proven winbox PowerShell 5.1 bypasses (03:28 TH):
+    'git -C C:/Users/passg/mooniex/org/worktrees/t1 commit -m "a \\"; Remove-Item x; echo \\" b"',
+    'git -C C:/Users/passg/mooniex/org/worktrees/t1 commit -m "fix a\u201d; Remove-Item x"',
+    # Curly quotes (U+2018-201B, U+201C-201E):
+    "git status ; echo \u2018x\u2019",
+    "git status ; echo \u201cx\u201d",
+    "echo \u201a",
+    "echo \u201b",
+    "echo \u201e",
+    # Escapes, stop-parsing, doubled quotes, unquoted comma, NAME=value, $ outside single quotes:
+    "echo `whoami`",
+    "git --% status",
+    "git -C C:/Users/passg/mooniex/org/worktrees/t1 commit -m 'a''b'",
+    'git -C C:/Users/passg/mooniex/org/worktrees/t1 commit -m "a""b"',
+    "echo a,b",
+    "FOO=bar git status",
+    "git status ; FOO=bar",
+    "echo $env:PATH",
+    'echo "$HOME"',
+    "echo $(ls)",
+    # Unsupported bash syntax on PowerShell 5.1:
+    "git status && git log -1",
+    "git status || git log -1",
+    "git status 2>/dev/null",
+    "cat <<'EOF'\nhi\nEOF",
+    "git -C /c/Users/passg/mooniex/org/worktrees/t1 status",
+    "cd /c/Users/passg/mooniex/org",
+])
+def test_windows_denies_powershell_51_bypasses(win, ps_bad):
+    got = ap.refusal("run_command", {"CommandLine": ps_bad}, win)
+    assert got and got.startswith("Refused by rule:"), (ps_bad, got)
+    assert "PowerShell 5.1" in got
+    assert "C:/Users/passg/mooniex/org/worktrees/" in got
+    assert "commit -F" in got
+
+
+def test_windows_allows_dollar_and_comma_inside_single_quotes(win):
+    wt = "C:/Users/passg/mooniex/org/worktrees/t1"
+    assert ap.refusal("run_command", {"CommandLine": f"git -C {wt} commit -m 'fix: $5, done'"}, win) is None
 
 
 @pytest.mark.parametrize("cmd", [

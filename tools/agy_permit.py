@@ -60,9 +60,16 @@ CARD = ("If it is really important and no allowed way exists, raise a Run card: 
         "tools/ask_run.py create --help. Otherwise go on without it.")
 HINT = (f" Nobody is asked and the CEO sees no button. Any script, test or build runs in the box, without "
         f"network:\n{BOX}\nDrive is read with: bash scripts/hub/org-python.sh tools/drive_look.py ls|find|get\n{CARD}")
-WIN_HINT = (" Nobody is asked and the CEO sees no button. There is no box.sh on Windows: "
-            "push your branch (git -C worktrees/<name> push -u origin ph/<name>) and let CI run the tests.\n"
-            f"{CARD}")
+WIN_HINT = (
+    " Nobody is asked and the CEO sees no button. On Windows the shell is PowerShell 5.1 (not bash): "
+    "use ; (not && or ||), use C:/... paths (not /c/...), and write long commit messages to a file "
+    "in your worktree then commit with git commit -F <file>. Example: "
+    "git -C C:/Users/passg/mooniex/org/worktrees/<name> status ; "
+    "there is no box.sh on Windows, so push your branch and let CI run the tests.\n"
+    f"{CARD}"
+)
+_WIN_CURLY_QUOTES_RE = re.compile(r"[\u2018-\u201b\u201c-\u201e]")
+_WIN_GITBASH_IN_CMD_RE = re.compile(r"(?:^|[\s'\"=])/[a-zA-Z]/|^\s*cd\s+/[a-zA-Z](?:\s|$)")
 
 _BOX = re.compile(r"bash (?:%s/)?scripts/paseo/box\.sh <<'BOX'\n(.*)\nBOX" % re.escape(str(ROOT)), re.DOTALL)
 _QUIET = re.compile(r"(2>&1|(?:2|&|1)?>\s?/dev/null)(?=[\s;|&)]|$)")
@@ -196,7 +203,52 @@ def _win_root() -> str:
             return r_n
     except No:
         pass
-    return hq_n + "/agents/core"
+    return hq_n + "/org"
+
+
+def _win_check_ps51(text: str) -> None:
+    """Fail-closed PowerShell 5.1 pre-check before split() on Windows."""
+    if "\0" in text:
+        raise No("a zero byte")
+    if "\r" in text:
+        raise No("raw CR is refused in PowerShell 5.1")
+    if _WIN_CURLY_QUOTES_RE.search(text):
+        raise No("curly/smart quotes are refused in PowerShell 5.1; use plain ASCII ' or \"")
+    if '\\"' in text:
+        raise No('escaped double quote (\\") is refused in PowerShell 5.1; write long messages to a file and use -F')
+    if "`" in text:
+        raise No("backtick (`) is refused in PowerShell 5.1")
+    if "--%" in text:
+        raise No("stop-parsing token (--%) is refused in PowerShell 5.1")
+    if "''" in text or '""' in text:
+        raise No("doubled quotes ('' or \"\") are refused in PowerShell 5.1")
+    if "&&" in text or "||" in text:
+        raise No("&& and || are not supported in PowerShell 5.1; use ; instead")
+    if "2>/dev/null" in text or "/dev/null" in text:
+        raise No("2>/dev/null is refused in PowerShell 5.1")
+    if "<<" in text:
+        raise No("heredoc (<<) is refused in PowerShell 5.1; write a file in your worktree instead")
+    if _WIN_GITBASH_IN_CMD_RE.search(text):
+        raise No("Git-Bash path /c/... is refused in PowerShell 5.1 run_command; use C:/... instead")
+    quote: str | None = None
+    for ch in text:
+        if quote is None:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "$":
+                raise No("$ is refused outside single quotes in PowerShell 5.1")
+            elif ch == ",":
+                raise No("unquoted comma is refused in PowerShell 5.1")
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+        else:
+            if ch == "$":
+                raise No("$ is refused outside single quotes in PowerShell 5.1")
+            elif ch == '"':
+                quote = None
+    if quote is not None:
+        raise No("an open quote")
 
 
 def _win_reads() -> tuple[str, ...]:
@@ -266,6 +318,8 @@ def split(text: str) -> list[tuple[str, list[str], list[str]]]:
                 raise No(f"{by} with nothing in front of it")
             return
         if len(words) == 1 and named and not files and (m := re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", words[0], re.DOTALL)):
+            if _is_nt():
+                raise No(f"{m[1]}=... is not supported in PowerShell 5.1")
             # Remembered only where the shell always sets it: not behind a test, not in a pipe.
             if _SHELL_VARS.fullmatch(m[1]) or m[1] in os.environ or "\0" in m[2]:
                 raise No(f"{m[1]}= cannot be set here")
@@ -715,6 +769,8 @@ def simple(words: list[str], cwd: str, role: str) -> str:
     if words and words[0].startswith("./scripts/"):
         words.insert(0, "bash")
     while words and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        if _is_nt():
+            raise No(f"{words[0].split('=')[0]}=... is not supported in PowerShell 5.1")
         if not re.match(r"(ORG_MESH_DISPATCH|ORG_LIVE_SESSIONS_AGY|TZ|LC_ALL|LANG)=", words[0]):
             raise No(f"{words[0].split('=')[0]}=... in front of a command is for the box")
         words.pop(0)
@@ -842,6 +898,8 @@ def command(text: str, cwd: str, role: str = "") -> None:
         if role == PM_ROLE:
             raise No("project_manager cannot run shell builds in box.sh; use tools/pm_pipe.py")
         return
+    if _is_nt():
+        _win_check_ps51(text)
     cmds = split(text)
     if not cmds:
         raise No("an empty command")
