@@ -389,6 +389,30 @@ class DMLedger:
         assert updated is not None
         return updated
 
+    def set_broker(
+        self,
+        user_handle: str,
+        broker: str | None,
+        *,
+        now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly set (or clear to None) a conversation's broker label (used by backfill)."""
+        norm = None if broker is None else (str(broker).strip().lower() or None)
+        if norm is not None and norm not in ("xm", "exness"):
+            raise ValueError(f"Unsupported broker label: {broker!r}")
+        conv = self.get_conversation(user_handle=user_handle)
+        if conv is None:
+            raise KeyError(f"Conversation not found for user_handle={user_handle!r}")
+        ts = now_iso or utc_now_iso()
+        self._conn.execute(
+            "UPDATE conversations SET broker = ?, updated_at = ? WHERE id = ?",
+            (norm, ts, conv["id"]),
+        )
+        self._conn.commit()
+        updated = self.get_conversation(user_handle=user_handle)
+        assert updated is not None
+        return updated
+
     def mark_user_message_window(
         self,
         user_handle: str,

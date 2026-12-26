@@ -79,6 +79,9 @@ from tools.bl_dm.ledger import (
 from tools.bl_dm.lunar import (
     STANDALONE_COPYABLE_BUBBLE_RE,
     clean_bubble_text,
+    extract_conversation_facts,
+    group_turns,
+    normalize_messages,
     plan_lunar_followup,
     plan_lunar_turn,
     plan_lunar_turn_or_agno,
@@ -1422,6 +1425,161 @@ def export_dm_case_file(
         conn.close()
 
 
+def backfill_broker_labels(
+    ledger: DMLedger,
+    *,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Idempotently audit/fix pre-PR #1109 `conversations.broker` labels using post-PR #1109 logic.
+
+    Re-runs `extract_conversation_facts(group_turns(normalize_messages(...)))` on non-`dry_run`
+    messages for every conversation that has a stored `broker`:
+      - If facts yield an unambiguous `'xm'` or `'exness'` different from the stored label
+        (e.g. an Exness thread mislabeled `'xm'`), updates it to the verified broker.
+      - If facts yield `None` / `'other'` (e.g. multi-broker disambiguation prompt `"Exness หรือ XM"`
+        or generic admin mention that pre-PR #1109 guessed as `'xm'`), clears `broker` to `NULL`.
+      - Conversations with zero non-`dry_run` messages are left untouched.
+    """
+    conversations = ledger.list_conversations()
+    changes: list[dict[str, Any]] = []
+    unchanged = 0
+    skipped_no_messages = 0
+    scanned = 0
+
+    for conv in conversations:
+        old_raw = str(conv.get("broker") or "").strip().lower()
+        if not old_raw:
+            continue
+        scanned += 1
+        msgs = [
+            m
+            for m in ledger.list_messages(conversation_id=int(conv["id"]))
+            if str(m.get("status") or "") != "dry_run"
+        ]
+        if not msgs:
+            skipped_no_messages += 1
+            continue
+        norm_msgs = normalize_messages(msgs)
+        facts = extract_conversation_facts(group_turns(norm_msgs))
+        verified = facts.broker if facts.broker in ("xm", "exness") else None
+        if verified == old_raw:
+            unchanged += 1
+            continue
+        reason = "reclassified" if verified is not None else "cleared_ambiguous"
+        changes.append(
+            {
+                "user_handle": str(conv["user_handle"]),
+                "old_broker": old_raw,
+                "new_broker": verified,
+                "reason": reason,
+            }
+        )
+        if apply:
+            ledger.set_broker(str(conv["user_handle"]), verified)
+
+    return {
+        "mode": "apply" if apply else "dry_run",
+        "dry_run": not apply,
+        "scanned": scanned,
+        "unchanged": unchanged,
+        "skipped_no_messages": skipped_no_messages,
+        "changed_count": len(changes),
+        "changes": changes,
+    }
+
+
+def export_escalation_cases(
+    ledger: DMLedger,
+    *,
+    case_root: Path | None = None,
+    channel: ChannelSettings | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Idempotently export existing `bl_dm` escalation rows and screenshots into `/var/lib/org-care-cases/`."""
+    ch = channel or DEFAULT_CHANNEL
+    rows = ledger.list_escalations()
+    exported: list[dict[str, Any]] = []
+    with_screenshot = 0
+    missing_screenshot = 0
+    failed_count = 0
+
+    for row in rows:
+        handle = str(row.get("user_handle") or "").strip()
+        if not handle:
+            continue
+        raw_shot = str(row.get("screenshot_path") or "").strip()
+        shot_path = ""
+        if raw_shot:
+            cand = Path(raw_shot)
+            if cand.is_file() and not cand.is_symlink():
+                shot_path = str(cand)
+                with_screenshot += 1
+            else:
+                missing_screenshot += 1
+        conv = ledger.get_conversation(
+            user_handle=handle,
+            external_id=str(row.get("external_id") or "").strip() or None,
+        )
+        dm_messages: list[DmMessage] = []
+        if conv is not None:
+            for m in ledger.list_messages(conversation_id=int(conv["id"])):
+                if str(m.get("status") or "") == "dry_run":
+                    continue
+                direction = "out" if str(m.get("direction") or "") == "out" else "in"
+                dm_messages.append(
+                    DmMessage(
+                        direction=direction,
+                        text=str(m.get("text") or ""),
+                        kind="text",
+                    )
+                )
+        round_id = str(row.get("inbound_key") or row.get("created_at") or "").strip() or "export"
+        reason = str(row.get("reason") or "escalation").strip()
+        if not apply:
+            exported.append(
+                {
+                    "user_handle": handle,
+                    "round_id": round_id,
+                    "has_screenshot": bool(shot_path),
+                    "message_count": len(dm_messages),
+                    "case_file_path": "",
+                }
+            )
+            continue
+        out_path = export_dm_case_file(
+            user_handle=handle,
+            display_name=handle,
+            round_id=round_id,
+            reason=reason,
+            messages=dm_messages,
+            screenshot_path=shot_path,
+            case_root=case_root,
+            channel=ch,
+        )
+        if not out_path:
+            failed_count += 1
+        exported.append(
+            {
+                "user_handle": handle,
+                "round_id": round_id,
+                "has_screenshot": bool(shot_path),
+                "message_count": len(dm_messages),
+                "case_file_path": out_path,
+            }
+        )
+
+    return {
+        "mode": "apply" if apply else "dry_run",
+        "dry_run": not apply,
+        "scanned": len(rows),
+        "with_screenshot": with_screenshot,
+        "missing_screenshot": missing_screenshot,
+        "exported_count": sum(1 for item in exported if item["case_file_path"]) if apply else len(exported),
+        "failed_count": failed_count,
+        "exported": exported,
+    }
+
+
 def format_coo_escalation_alert(
     *,
     user_handle: str,
@@ -2160,6 +2318,7 @@ def _handle_opened_defense_thread(
                             "coo_escalation_deduped": False,
                             "coo_recipient": str(delivery.get("recipient") or ""),
                             "screenshot_path": screenshot_path,
+                            "case_file_path": case_file_path,
                         }
                         # Point 3: sponsor handoff says "แจ้งคุณกอล์ฟเรียบร้อยแล้ว" — send ONLY after COO alert succeeded.
                         if is_sponsor_handoff and bool(delivery.get("delivered")):
@@ -3780,6 +3939,21 @@ def build_parser() -> argparse.ArgumentParser:
     report = sub.add_parser("report", help="funnel stages, first messages, needs_human list")
     _add_common(report)
 
+    bb = sub.add_parser(
+        "backfill-broker",
+        help="idempotently re-check/fix pre-PR #1109 broker labels from stored messages (dry-run by default)",
+    )
+    _add_common(bb)
+    bb.add_argument("--apply", action="store_true", help="write fixes to the ledger (default: dry-run)")
+
+    ec = sub.add_parser(
+        "export-cases",
+        help="idempotently export escalation transcripts and screenshots to /var/lib/org-care-cases/ (dry-run by default)",
+    )
+    _add_common(ec)
+    ec.add_argument("--case-root", default=None, help="override destination root (default: /var/lib/org-care-cases)")
+    ec.add_argument("--apply", action="store_true", help="write case folders (default: dry-run)")
+
     return parser
 
 
@@ -3855,6 +4029,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "report":
         with _open_ledger() as ledger:
             _print(ledger.build_report())
+        return EXIT_OK
+
+    if args.command == "backfill-broker":
+        with _open_ledger() as ledger:
+            _print(backfill_broker_labels(ledger, apply=bool(args.apply)))
+        return EXIT_OK
+
+    if args.command == "export-cases":
+        case_root = Path(args.case_root) if args.case_root else None
+        with _open_ledger() as ledger:
+            _print(
+                export_escalation_cases(
+                    ledger,
+                    case_root=case_root,
+                    channel=channel,
+                    apply=bool(args.apply),
+                )
+            )
         return EXIT_OK
 
     if args.command == "probe":
