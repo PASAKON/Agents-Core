@@ -478,10 +478,16 @@ def open_shadow_tab(
     if not cxo_ws_id:
         raise LaunchFailed(f"cannot find active workspaceId for owning CXO {lane}-{owner_sid} ({owner_aid})")
 
+    from lib import session_names
     host_short = "win" if host == "winbox" else host
     host_emoji = "🖥️" if host == "winbox" else "💻"
     prov_name = f"{host_short}-{family}"
-    title = f"{host_emoji} Dev#{ph_sid[:3]} ({lane.upper()}) - {project}"
+    pos = session_names.ph_position(project)
+    if pos == "PH":
+        pos = "Dev"
+    short_proj = project[3:] if project.startswith("Cto") and len(project) > 3 else project
+    # CEO ruling Q-20261226-1513-4b56: short worker position format per host, e.g. "🖥️ Dev#a1b - Win1"
+    title = f"{host_emoji} {pos}#{ph_sid[:3]} - {short_proj}"
 
     # Write dynamic-rooms.json and create rooms/<room_id> BEFORE `paseo run` so shadow-acp resolves immediately.
     dyn_rooms = [r for r in _load_dynamic_shadow_rooms(dynamic_path) if r.get("id") != room_id and r.get("ph_sid") != ph_sid]
