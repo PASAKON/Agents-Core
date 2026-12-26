@@ -3332,7 +3332,10 @@ def picked_line(rec: dict, answer: dict) -> str | None:
         choice = answer.get("choice")
         who = _plain(answer["label"]) if answer.get("label") else \
             f"option {choice + 1}" if isinstance(choice, int) and not isinstance(choice, bool) else "?"
-    note = _plain(answer["text"]) if answer.get("text") else ""
+    raw_text = str(answer["text"]) if answer.get("text") else ""
+    note = "\n".join(
+        ln for ln in (_plain(part) for part in re.split(r"\r\n|\r|\n|\u2028|\u2029", raw_text)) if ln
+    )
     return f"picked: {who}" + (f" · note: {note}" if note else "")
 
 
