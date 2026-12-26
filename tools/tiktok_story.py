@@ -243,15 +243,26 @@ def cmd_image(
             "ts": ts_iso,
         })
 
+    from lib.send_incidents import is_pipe_paused
+
+    if is_pipe_paused("tiktok_story"):
+        raise Refused("pipe tiktok_story is paused due to a prior send incident")
+
     sender = post_photo_fn or tiktok_post.post_photo
     try:
         # Hard-locked draft=True (MEDIA_UPLOAD). Never DIRECT_POST.
+        send_kw: dict[str, Any] = {
+            "title": title,
+            "description": description,
+            "draft": True,
+        }
+        if post_photo_fn is None:
+            send_kw["pipe_id"] = "tiktok_story"
+            send_kw["verify_creator"] = True
         publish_id, final_data, n_images = sender(
             acc,
             images,
-            title=title,
-            description=description,
-            draft=True,
+            **send_kw,
         )
     except Exception as exc:
         with _ledger_lock(ledger_path):

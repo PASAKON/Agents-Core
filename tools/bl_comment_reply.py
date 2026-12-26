@@ -2623,6 +2623,28 @@ def run_live(
                                    status=STATUS_UNSURE)
                 res.unsure += 1
                 continue
+        # 2b. P3 pre-send (comment_id, item_id, author) lock + paused-pipe check
+        from lib.send_incidents import is_pipe_paused as _is_pipe_paused, verify_comment_target as _verify_comment_target
+
+        if _is_pipe_paused("bl_comment_reply"):
+            res.stopped = "pipe_paused"
+            break
+        _target_ok, _target_msg = _verify_comment_target(
+            expected_comment_id=c.comment_id,
+            expected_item_id=getattr(c, "item_id", ""),
+            expected_author=c.author,
+            live_comment_id=getattr(thread, "comment_id", ""),
+            live_item_id=getattr(thread, "item_id", ""),
+            live_author=getattr(thread, "author", ""),
+            account=account,
+        )
+        if not _target_ok:
+            ledger.record_skip(account, c.comment_id, f"wrong_recipient:{_target_msg}", author=c.author, context=context,
+                               status=STATUS_UNSURE)
+            res.skipped += 1
+            res.stopped = "wrong_recipient_refused"
+            break
+
         # 3. write-ahead: "sending" is committed BEFORE the click
         if not ledger.begin(account, c.comment_id, "reply", text=reply_to_post, author=c.author, context=context):
             res.skipped += 1
