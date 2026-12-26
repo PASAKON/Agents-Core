@@ -16,9 +16,10 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 BKK = timezone(timedelta(hours=7))
 LANES = frozenset({"cto", "cmo", "coo", "cfo", "cgo"})
@@ -632,14 +633,57 @@ class PMRegistry:
         }
 
 
+class _HubCursor:
+    """The psycopg cursor calls used below, on top of `lib.db_pg.Connection`.
+
+    That wrapper has no `cursor().execute`, no `description`, returns rows that are not a `Mapping`, and doubles every
+    `%` when params are given, so SQL written with `%s` must reach it as `?` (none of the PM SQL holds a literal `?`).
+    """
+
+    def __init__(self, conn: Any):
+        self._conn = conn
+        self._cur: Any = None
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> "_HubCursor":
+        self._cur = self._conn.execute(sql.replace("%s", "?"), tuple(params))
+        return self
+
+    def fetchone(self) -> dict[str, Any] | None:
+        row = self._cur.fetchone()
+        return None if row is None else dict(row)
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._cur.fetchall()]
+
+
+class _HubConn:
+    def __init__(self, conn: Any):
+        self._conn = conn
+
+    def cursor(self) -> _HubCursor:
+        return _HubCursor(self._conn)
+
+    def execute(self, sql: str, params: Sequence[Any] = ()) -> _HubCursor:
+        return _HubCursor(self._conn).execute(sql, params)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+
+@contextmanager
+def _hub_conn():
+    from lib import db as db_lib
+
+    with db_lib.get_conn() as conn:
+        yield _HubConn(conn)
+
+
 class PostgresPMRegistry:
     """Postgres Hub backend using `lib.db.get_conn()` (reads ORG_DB_URL from env)."""
 
     def __init__(self, conn_factory: Callable[[], Any] | None = None) -> None:
         if conn_factory is None:
-            from lib import db as db_lib
-
-            conn_factory = db_lib.get_conn
+            conn_factory = _hub_conn
         self._conn_factory = conn_factory
 
     def _next_pm_id(self, cur: Any, now_dt: datetime) -> str:

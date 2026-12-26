@@ -801,30 +801,64 @@ def test_shared_mode_binding_catalog_no_auto_change_and_explicit_switch(tmp_path
 
 def test_shared_mode_mac_off_returns_jsonrpc_error_and_unbound_never_calls_mac(tmp_path):
     calls: list[tuple] = []
+    emitted: list[dict] = []
 
     def offline_transport(verb: str, *args: str, timeout: float) -> dict:
         calls.append((verb, args))
         raise mesh.MeshConnectFailed("Connection refused")
 
     srv_unbound = shadow_acp.ShadowACP(
-        host="mac", family="agy", transport=offline_transport,
+        host="mac", family="agy", transport=offline_transport, emit=emitted.append,
         tabs_dir=tmp_path / "tabs", rooms_dir=tmp_path / "rooms", agent_id="nope",
     )
-    err_new = srv_unbound.handle_message({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
-    assert err_new["error"]["code"] == -32602
+    # Unbound session/new succeeds for catalog discovery ONLY (empty configOptions, zero remote calls)
+    ret_new = srv_unbound.handle_message({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+    assert ret_new is None
+    assert emitted[-1]["id"] == 1
+    assert emitted[-1]["result"]["configOptions"] == []
+    unbound_sid = emitted[-1]["result"]["sessionId"]
+    assert calls == []
+
+    # session/load, session/set_config_option, and session/prompt on unbound tabs still refuse with zero remote calls
+    assert srv_unbound.handle_message({
+        "jsonrpc": "2.0", "id": 10, "method": "session/load",
+        "params": {"sessionId": unbound_sid, "cwd": str(tmp_path)},
+    })["error"]["code"] == -32602
+    assert srv_unbound.handle_message({
+        "jsonrpc": "2.0", "id": 11, "method": "session/set_config_option",
+        "params": {"sessionId": unbound_sid, "configId": "model", "value": "gemini-helium"},
+    })["error"]["code"] == -32602
+    prompt_res = srv_unbound.handle_message({
+        "jsonrpc": "2.0", "id": 12, "method": "session/prompt",
+        "params": {"sessionId": unbound_sid, "prompt": [{"type": "text", "text": "hello"}]},
+    })
+    assert prompt_res["result"]["stopReason"] == "end_turn"
     assert calls == []
 
     (tmp_path / "tabs").mkdir()
-    # A valid 8-hex room ID that is NOT in config/shadow-rooms.yaml must also be refused locally with zero Mac calls
+    # A valid 8-hex room ID that is NOT in config/shadow-rooms.yaml returns empty catalog on session/new
+    # and refuses load/set_config_option/prompt locally with zero remote calls
     (tmp_path / "tabs" / "t_unlisted.json").write_text(json.dumps({"host": "mac", "room_id": "deadbeef"}), encoding="utf-8")
     unlisted_cwd = tmp_path / "rooms" / "deadbeef"
     unlisted_cwd.mkdir(parents=True)
     srv_unlisted = shadow_acp.ShadowACP(
-        host="mac", family="agy", transport=offline_transport,
+        host="mac", family="agy", transport=offline_transport, emit=emitted.append,
         tabs_dir=tmp_path / "tabs", rooms_dir=tmp_path / "rooms", agent_id="t_unlisted",
     )
-    err_unlisted = srv_unlisted.handle_message({"jsonrpc": "2.0", "id": 99, "method": "session/new", "params": {"cwd": str(unlisted_cwd)}})
-    assert err_unlisted["error"]["code"] == -32602
+    assert srv_unlisted.handle_message({
+        "jsonrpc": "2.0", "id": 99, "method": "session/new", "params": {"cwd": str(unlisted_cwd)},
+    }) is None
+    assert emitted[-1]["id"] == 99
+    assert emitted[-1]["result"]["configOptions"] == []
+    unlisted_sid = emitted[-1]["result"]["sessionId"]
+    assert srv_unlisted.handle_message({
+        "jsonrpc": "2.0", "id": 100, "method": "session/load",
+        "params": {"sessionId": unlisted_sid, "cwd": str(unlisted_cwd)},
+    })["error"]["code"] == -32602
+    assert srv_unlisted.handle_message({
+        "jsonrpc": "2.0", "id": 101, "method": "session/set_config_option",
+        "params": {"sessionId": unlisted_sid, "configId": "model", "value": "gemini-helium"},
+    })["error"]["code"] == -32602
     assert calls == []
 
     (tmp_path / "tabs" / "t1.json").write_text(json.dumps({"host": "mac", "room_id": "578274eb"}), encoding="utf-8")

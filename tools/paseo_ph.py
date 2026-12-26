@@ -144,6 +144,10 @@ def _write_claim(path: Path, value: str) -> None:
     os.replace(tmp, path)
 
 
+LABEL_RETRY_ATTEMPTS = 3
+LABEL_RETRY_DELAY_S = 2.0
+
+
 def _find_by_label(sid: str) -> list[str] | None:
     """Ids of the unarchived agents labelled with this session; None = cannot ask."""
     r = _run("agent", "ls", "--label", f"org.sid={sid}", "--json")
@@ -152,6 +156,45 @@ def _find_by_label(sid: str) -> list[str] | None:
         return None
     return [str(a["id"]) for a in rows
             if isinstance(a, dict) and _ID_RE.fullmatch(str(a.get("id"))) and not a.get("archivedAt")]
+
+
+def _find_by_label_with_retry(
+    sid: str,
+    *,
+    attempts: int | None = None,
+    delay_s: float | None = None,
+) -> list[str] | None:
+    """Retry `_find_by_label(sid)` briefly after a launch timeout so a slow daemon registration still resolves."""
+    tries = max(1, LABEL_RETRY_ATTEMPTS if attempts is None else int(attempts))
+    wait_s = LABEL_RETRY_DELAY_S if delay_s is None else float(delay_s)
+    last: list[str] | None = None
+    for i in range(tries):
+        found = _find_by_label(sid)
+        if found:
+            return found
+        last = found
+        if i + 1 < tries and wait_s > 0:
+            time.sleep(wait_s)
+    return last
+
+
+def recover_pending_claim(
+    sid: str,
+    *,
+    locks_dir: Path | None = None,
+    role: str = PH,
+    attempts: int | None = None,
+    delay_s: float | None = None,
+) -> str | None:
+    """If `<role>-<sid>.paseo` is stuck at `label:<sid>`, resolve the live agent via `org.sid` and persist the claim."""
+    if read_claim(sid, locks_dir, role) != f"label:{sid}":
+        return None
+    found = _find_by_label_with_retry(sid, attempts=attempts, delay_s=delay_s)
+    if found is not None and len(found) == 1:
+        aid = found[0]
+        _write_claim(claim_path(sid, locks_dir, role), aid)
+        return aid
+    return None
 
 
 def agent_id(sid: str, locks_dir: Path | None = None, role: str = PH) -> str | None:
@@ -747,7 +790,7 @@ def launch(sid: str, *, env: dict, model: str | None, title: str, prompt: str,
     out = _json(r.stdout) if r is not None and r.returncode == 0 else None
     aid = str(out.get("agentId")) if isinstance(out, dict) else ""
     if not _ID_RE.fullmatch(aid):
-        found = _find_by_label(sid)
+        found = _find_by_label_with_retry(sid) if r is None else _find_by_label(sid)
         others = [x for x in found if x not in exclude_ids] if found is not None else None
         if others is not None and len(others) == 1:
             aid = others[0]
