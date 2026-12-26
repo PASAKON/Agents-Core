@@ -167,3 +167,21 @@ def test_account_profiles_and_env_override(monkeypatch, tmp_path: Path):
     assert rc == sp.EXIT_OK
     saved = json.loads((out_dir / "pull-2026-12-25.json").read_text(encoding="utf-8"))
     assert saved["account"] == "@mypasakon"
+
+
+def test_wait_lock_queues_and_mypasakon_uses_its_own_browser_home(monkeypatch, capsys):
+    from tools import bl_studio_pull as pull
+
+    seen = {}
+
+    def held(key, **kw):
+        seen.update(key=key, **kw)
+        raise pull.home_lock.HomeLockHeld(key, {"owner": "someone"})
+
+    monkeypatch.setattr(pull.home_lock, "acquire", held)
+    monkeypatch.delenv("STUDIO_CDP_URL_MYPASAKON", raising=False)
+    monkeypatch.delenv("STUDIO_CDP_PORT_MYPASAKON", raising=False)
+    assert pull.main(["--account", "mypasakon", "--owner", "cgo-test", "--wait-lock", "900"]) == pull.EXIT_LOCK_ERROR
+    assert seen["key"] == "home:contabo:9292" and seen["wait_s"] == 900
+    pull.main(["--account", "black_liquidity", "--owner", "cgo-test"])
+    assert seen["key"] == "home:contabo:9282" and seen["wait_s"] == 0

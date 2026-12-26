@@ -76,7 +76,7 @@ ACCOUNTS = {
         "handle": "@mypasakon",
         "cdp_env": "STUDIO_CDP_URL_MYPASAKON",
         "port_env": "STUDIO_CDP_PORT_MYPASAKON",
-        "default_port": 9283,
+        "default_port": 9292,
         "out_dir": Path("state/cgo/mpk"),
         "raw_schema_dir": Path("state/cgo/mpk/raw-schema"),
     },
@@ -2234,6 +2234,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Offline replay: build pull JSON + CSV from saved raw-schema JSON files without touching CDP",
     )
     ap.add_argument("--date", default=None, help="Override pull-<YYYY-MM-DD> date stamp")
+    ap.add_argument("--wait-lock", type=float, default=0, metavar="SECONDS",
+                    help="Queue for a held browser lock up to this long (default 0: fail at once)")
     ap.add_argument("--print-table", action="store_true", help="Print the 30-day Markdown table to stdout")
     return ap
 
@@ -2257,7 +2259,7 @@ def main(argv: list[str] | None = None) -> int:
 
     owner = (args.owner or home_lock.default_owner() or "cgo-studio-pull").strip()
     try:
-        home_lock.acquire(lock_key, owner=owner, purpose=args.purpose)
+        home_lock.acquire(lock_key, owner=owner, purpose=args.purpose, wait_s=max(0, args.wait_lock))
     except home_lock.HomeLockHeld as e:
         print(f"LOCK_HELD: {e}", file=sys.stderr)
         return EXIT_LOCK_ERROR
