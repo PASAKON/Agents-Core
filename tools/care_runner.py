@@ -52,6 +52,7 @@ from lib.care.llm_client import (  # noqa: E402
     describe_image_for_lunar,
     generate_care_decision,
 )
+from lib.care.spend_handoff import SpendHaltedError, notify_spend_handoff_once  # noqa: E402
 from lib.care.pipeline import CareGate, TH  # noqa: E402
 from tools import care_inbox, care_outbox  # noqa: E402
 from tools.bl_dm.lunar import trim_to_one_question as _trim_to_one_question  # noqa: E402
@@ -1504,6 +1505,7 @@ def run_hourly_batch(
     fetch_oa_fn: Callable[..., dict[str, Any]] = care_inbox.fetch_oa_list_local,
     read_oa_fn: Callable[..., dict[str, Any]] = care_inbox.read_oa_chat_local,
     screenshot_fn: Callable[..., str] | None = None,
+    spend_handoff_sender: Callable[[str], Any] | None = None,
     clock_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> dict[str, Any]:
     profile = get_channel_profile(account_slug)
@@ -1803,6 +1805,7 @@ def run_hourly_batch(
                 )
             )
 
+            spend_halted_exc: SpendHaltedError | None = None
             if is_mooniex_rebate_thread:
                 # CEO Live Rule (2026-12-19): leave @mooniex Rebate cases completely untouched (0 auto-reply bubbles)!
                 rebate_hold_reason = (
@@ -1838,7 +1841,11 @@ def run_hourly_batch(
                     }
                     if turn_fn is invoke_care_llm_turn:
                         turn_kwargs["account_slug"] = profile.account_slug
-                    dec = turn_fn(**turn_kwargs)
+                    try:
+                        dec = turn_fn(**turn_kwargs)
+                    except SpendHaltedError as exc:
+                        spend_halted_exc = exc
+                        break
                     model_used = dec.get("_model_used")
                     tool_calls_used = list(dec.get("_tool_calls") or [])
                     turn_reason_used = str(dec.get("reason") or "")
@@ -1913,6 +1920,36 @@ def run_hourly_batch(
                         break
                     except Exception as exc:  # noqa: BLE001
                         err_fb = str(exc)
+
+            if spend_halted_exc is not None:
+                # Never silently drop or mark answered when spend control halts a provider.
+                clear_care_standby(conn, customer_id=cid)
+                alert_res = notify_spend_handoff_once(
+                    state_file=eff_db_path.parent / "spend_handoff_alerts.json",
+                    channel=f"line_oa:{profile.account_slug}",
+                    providers=spend_halted_exc.providers,
+                    reason=spend_halted_exc.reason,
+                    detail=spend_halted_exc.detail,
+                    now_ts=now_utc.timestamp(),
+                    dry_run=not live_send,
+                    sender=spend_handoff_sender,
+                )
+                processed_threads.append(
+                    {
+                        "customer_id": cid,
+                        "display_name": dname,
+                        "row_ids": [r["id"] for r in crows],
+                        "action": "spend_halted_handoff",
+                        "providers": list(spend_halted_exc.providers),
+                        "reason": spend_halted_exc.reason,
+                        "handoff_alert": alert_res,
+                        "outbox_id": None,
+                        "model": None,
+                        "tool_calls": [],
+                        "standby_until": None,
+                    }
+                )
+                continue
 
             if applied is None and last_valid_reply is not None:
                 # Never drop a valid reply just because shortening failed or stayed over 65 chars.
