@@ -69,9 +69,9 @@ def _api_call(method: str, endpoint: str, payload: dict | None = None) -> dict:
 
     body_str = json.dumps(payload or {}, ensure_ascii=False)
     py_remote = (
-        "import json, sys, urllib.request, urllib.error; "
-        "body = sys.stdin.buffer.read(); "
-        f"req = urllib.request.Request({url!r}, data=body, headers={{'Content-Type':'application/json'}}, method={method!r}); "
+        "import json, sys, urllib.request, urllib.error\n"
+        "body = sys.stdin.buffer.read()\n"
+        f"req = urllib.request.Request({url!r}, data=body, headers={{'Content-Type':'application/json'}}, method={method!r})\n"
         "try:\n"
         "    resp = urllib.request.urlopen(req, timeout=180)\n"
         "    sys.stdout.buffer.write(resp.read())\n"
@@ -79,7 +79,7 @@ def _api_call(method: str, endpoint: str, payload: dict | None = None) -> dict:
         "    sys.stdout.buffer.write(e.read())"
     )
     proc = subprocess.run(
-        ["ssh", "-o", "IPQoS=none", CONTABO_SSH, "/opt/MoonieXHQ/Agents/Core/.venv/bin/python", "-c", py_remote],
+        ["ssh", "-o", "IPQoS=none", CONTABO_SSH, f"/opt/MoonieXHQ/Agents/Core/.venv/bin/python -c {shlex.quote(py_remote)}"],
         input=body_str.encode("utf-8"),
         capture_output=True,
     )
