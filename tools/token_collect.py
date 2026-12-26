@@ -371,19 +371,34 @@ class PostgresTokenStore:
         return tuple(out)
 
     def insert_rows(self, rows: list[dict[str, Any]]) -> int:
+        """Insert rows with chunked multi-row INSERT ... ON CONFLICT DO NOTHING.
+
+        Using a single multi-row statement per chunk (200 rows) ensures cur.rowcount
+        is the exact count of newly inserted rows in psycopg3 (unlike executemany).
+        """
         if not rows:
             return 0
-        placeholders = ", ".join("?" for _ in _ROW_COLS)
-        sql = (
-            f"INSERT INTO token_usage ({', '.join(_ROW_COLS)}) VALUES ({placeholders}) "
-            "ON CONFLICT (app, call_id) DO NOTHING"
-        )
-        batch = [self._row_tuple(r) for r in rows]
+        cols_sql = ", ".join(_ROW_COLS)
+        row_ph = f"({', '.join('?' for _ in _ROW_COLS)})"
+        chunk_size = 200
+        inserted = 0
         with self._get_conn() as conn:
             self._ensure_schema(conn)
-            cur = conn.executemany(sql, batch)
-            rc = getattr(cur, "rowcount", None)
-            return int(rc) if isinstance(rc, int) and rc >= 0 else 0
+            for i in range(0, len(rows), chunk_size):
+                chunk = rows[i : i + chunk_size]
+                values_sql = ", ".join(row_ph for _ in chunk)
+                sql = (
+                    f"INSERT INTO token_usage ({cols_sql}) VALUES {values_sql} "
+                    "ON CONFLICT (app, call_id) DO NOTHING"
+                )
+                flat_params: list[Any] = []
+                for r in chunk:
+                    flat_params.extend(self._row_tuple(r))
+                cur = conn.execute(sql, tuple(flat_params))
+                rc = getattr(cur, "rowcount", None)
+                if isinstance(rc, int) and rc >= 0:
+                    inserted += rc
+        return inserted
 
     def record_health(
         self,
@@ -427,11 +442,20 @@ class PostgresTokenStore:
                 (host, last_ok, last_err_at, last_err, int(spool_bytes), total),
             )
 
+    @staticmethod
+    def _is_missing_table(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return "no such table" in msg or "does not exist" in msg or "undefinedtable" in type(exc).__name__.lower()
+
     def get_health(self, host: str) -> dict[str, Any] | None:
-        with self._get_conn(readonly=True) as conn:
-            self._ensure_schema(conn)
-            row = conn.execute("SELECT * FROM token_collector_health WHERE host=?", (host,)).fetchone()
-            return dict(row) if row else None
+        try:
+            with self._get_conn(readonly=True) as conn:
+                row = conn.execute("SELECT * FROM token_collector_health WHERE host=?", (host,)).fetchone()
+                return dict(row) if row else None
+        except Exception as exc:
+            if self._is_missing_table(exc):
+                return None
+            raise
 
     def rebuild_rollup_for_day(self, date_bkk: str) -> None:
         with self._get_conn() as conn:
@@ -456,41 +480,53 @@ class PostgresTokenStore:
             )
 
     def day_raw_sums(self, date_bkk: str) -> tuple[int, int, int, int, int]:
-        with self._get_conn(readonly=True) as conn:
-            self._ensure_schema(conn)
-            row = conn.execute(
-                """
-                SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-                       COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0)
-                FROM token_usage WHERE date_bkk=?
-                """,
-                (date_bkk,),
-            ).fetchone()
-            return tuple(int(x) for x in row)
+        try:
+            with self._get_conn(readonly=True) as conn:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+                           COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0)
+                    FROM token_usage WHERE date_bkk=?
+                    """,
+                    (date_bkk,),
+                ).fetchone()
+                return tuple(int(x) for x in row)
+        except Exception as exc:
+            if self._is_missing_table(exc):
+                return (0, 0, 0, 0, 0)
+            raise
 
     def day_rollup_sums(self, date_bkk: str) -> tuple[int, int, int, int, int]:
-        with self._get_conn(readonly=True) as conn:
-            self._ensure_schema(conn)
-            row = conn.execute(
-                """
-                SELECT COALESCE(SUM(calls),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_write_tokens),0),
-                       COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0)
-                FROM token_daily_rollups WHERE date_bkk=?
-                """,
-                (date_bkk,),
-            ).fetchone()
-            return tuple(int(x) for x in row)
+        try:
+            with self._get_conn(readonly=True) as conn:
+                row = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(calls),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_write_tokens),0),
+                           COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0)
+                    FROM token_daily_rollups WHERE date_bkk=?
+                    """,
+                    (date_bkk,),
+                ).fetchone()
+                return tuple(int(x) for x in row)
+        except Exception as exc:
+            if self._is_missing_table(exc):
+                return (0, 0, 0, 0, 0)
+            raise
 
     def list_old_raw_days(self, cutoff: str) -> list[str]:
-        with self._get_conn(readonly=True) as conn:
-            self._ensure_schema(conn)
-            return [
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT DISTINCT date_bkk FROM token_usage WHERE date_bkk < ? ORDER BY date_bkk",
-                    (cutoff,),
-                ).fetchall()
-            ]
+        try:
+            with self._get_conn(readonly=True) as conn:
+                return [
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT DISTINCT date_bkk FROM token_usage WHERE date_bkk < ? ORDER BY date_bkk",
+                        (cutoff,),
+                    ).fetchall()
+                ]
+        except Exception as exc:
+            if self._is_missing_table(exc):
+                return []
+            raise
 
     def delete_raw_day(self, date_bkk: str) -> None:
         with self._get_conn() as conn:
@@ -498,7 +534,7 @@ class PostgresTokenStore:
             conn.execute("DELETE FROM token_usage WHERE date_bkk=?", (date_bkk,))
 
     def load_hub_sessions(self) -> dict[str, dict[str, str]]:
-        """Best-effort SELECT on c_level_sessions and tasks for fallback attribution."""
+        """Best-effort SELECT on tasks, c_level_sessions, and ph_state for fallback attribution."""
         out: dict[str, dict[str, str]] = {}
         tasks_by_id: dict[str, dict[str, str]] = {}
         try:
@@ -550,6 +586,28 @@ class PostgresTokenStore:
                             out[ruuid] = meta
                         if sid:
                             out[sid] = meta
+                except Exception:
+                    pass
+                try:
+                    p_rows = conn.execute(
+                        "SELECT session_id, project, owner, lane FROM ph_state"
+                    ).fetchall()
+                    for r in p_rows:
+                        sid = str(r["session_id"] or "").strip()
+                        proj = str(r["project"] or "").strip()
+                        owner = str(r["owner"] or "").strip()
+                        lane = str(r["lane"] or "").strip() or owner.split("-", 1)[0] or "unassigned"
+                        if not sid:
+                            continue
+                        meta = {
+                            "role": "project_head",
+                            "lane": lane,
+                            "session_id": sid,
+                            "task_id": "",
+                            "project": proj,
+                        }
+                        out.setdefault(sid, meta)
+                        out.setdefault(f"project_head-{sid}", meta)
                 except Exception:
                     pass
         except Exception:
@@ -957,8 +1015,14 @@ def collect_once(
     spool_bytes = spool_path.stat().st_size if spool_path.exists() else 0
     try:
         store.record_health(host, success=True, now=cur_dt, spool_bytes=spool_bytes, rows_added=inserted)
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 — do not report ok=True when DB health write fails
+        return {
+            "ok": False,
+            "error": f"health_write_failed: {type(exc).__name__}",
+            "inserted": inserted,
+            "collected": len(collected),
+            "spool_bytes": spool_bytes,
+        }
     return {"ok": True, "inserted": inserted, "collected": len(collected), "spool_bytes": spool_bytes}
 
 

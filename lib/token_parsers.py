@@ -151,6 +151,10 @@ def parse_codex_jsonl(
 
     Uses `last_token_usage` when present; otherwise computes per-turn deltas from
     cumulative `total_token_usage` (matching tools/tool_value.py).
+    OpenAI/Codex reports `input_tokens` as TOTAL input (including cached tokens),
+    whereas Claude and AGY report `input_tokens` as UNCACHED new input. We subtract
+    `cached_input_tokens` (`uncached_in = max(0, raw_in - raw_cr)`) so `input_tokens`
+    has identical uncached-input semantics across all three providers.
     """
     lines, new_offset = _read_complete_lines(path, start_offset)
     tot = dict(prev_total or {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_output_tokens": 0})
@@ -222,6 +226,8 @@ def parse_codex_jsonl(
         if raw_in == 0 and raw_cr == 0 and raw_out == 0 and raw_th == 0:
             continue
 
+        # Normalize OpenAI/Codex total input_tokens -> uncached new input_tokens.
+        uncached_in = max(0, raw_in - raw_cr)
         idx += 1
         ts = str(rec.get("timestamp") or pl.get("timestamp") or "").strip()
         call_key = str(idx) if not ts else f"{idx}:{ts}"
@@ -233,7 +239,7 @@ def parse_codex_jsonl(
             "surface": "cli",
             "model": ev_model,
             "transcript_id": tid,
-            "input_tokens": raw_in,
+            "input_tokens": uncached_in,
             "cache_write_tokens": 0,
             "cache_read_tokens": raw_cr,
             "output_tokens": raw_out,

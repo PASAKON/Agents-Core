@@ -115,7 +115,7 @@ def _seed_transcripts(tmp_path: Path):
                 "type": "token_count",
                 "info": {
                     "total_token_usage": {
-                        "input_tokens": 120,
+                        "input_tokens": 420,
                         "cached_input_tokens": 300,
                         "output_tokens": 40,
                         "reasoning_output_tokens": 10,
@@ -130,7 +130,7 @@ def _seed_transcripts(tmp_path: Path):
                 "type": "token_count",
                 "info": {
                     "total_token_usage": {
-                        "input_tokens": 200,
+                        "input_tokens": 700,
                         "cached_input_tokens": 500,
                         "output_tokens": 90,
                         "reasoning_output_tokens": 25,
@@ -187,7 +187,9 @@ def test_acceptance_a_b_c_e_f_collector_and_bindings(tmp_path: Path):
 
         assert any(r["model"] == "unknown" and r["input_tokens"] == 30 for r in by_app["agy"])
         assert sum(r["input_tokens"] for r in by_app["agy"]) == 280  # 200 + 30 + 50
-        assert sum(r["input_tokens"] for r in by_app["codex"]) == 200  # 120 + (200-120)
+        # OpenAI/Codex total_input minus cached_input -> uncached new input: (420-300) + (280-200) = 200
+        assert sum(r["input_tokens"] for r in by_app["codex"]) == 200
+        assert sum(r["cache_read_tokens"] for r in by_app["codex"]) == 500
         assert sum(r["output_tokens"] for r in by_app["codex"]) == 90  # 40 + (90-40)
         assert sum(r["thinking_tokens"] for r in by_app["codex"]) == 25  # 10 + (25-10)
 
@@ -496,3 +498,71 @@ def test_codex_guard_bridge_records_token_binding(tmp_path: Path):
             bindings_file.write_text(before, encoding="utf-8")
         elif bindings_file.exists():
             bindings_file.unlink()
+
+
+def test_postgres_read_methods_do_no_ddl_and_partial_conflict_rowcount(monkeypatch):
+    import sqlite3
+    from lib import db as db_mod
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(
+        """
+        CREATE TABLE ph_state (
+            session_id TEXT NOT NULL,
+            project TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            lane TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute("INSERT INTO ph_state (session_id, project, owner, lane) VALUES (?, ?, ?, ?)",
+                 ("42d94121", "CtoTools", "cto-c93d9ff5", "cto"))
+    conn.commit()
+
+    seen_sql: list[str] = []
+    monkeypatch.setattr(db_mod, "get_conn", _make_fake_pg_get_conn(conn, seen_sql))
+    store = tc.PostgresTokenStore()
+
+    # Read methods before any write MUST NOT issue CREATE TABLE DDL and handle missing tables cleanly.
+    assert store.get_health("contabo") is None
+    assert store.day_raw_sums("2026-12-26") == (0, 0, 0, 0, 0)
+    assert store.day_rollup_sums("2026-12-26") == (0, 0, 0, 0, 0)
+    assert store.list_old_raw_days("2026-12-26") == []
+    assert not any("CREATE TABLE" in s for s in seen_sql)
+
+    # ph_state included in load_hub_sessions()
+    hub = store.load_hub_sessions()
+    assert hub["42d94121"]["lane"] == "cto"
+    assert hub["42d94121"]["project"] == "CtoTools"
+    assert hub["project_head-42d94121"]["role"] == "project_head"
+
+    # Multi-row INSERT ... ON CONFLICT DO NOTHING returns exact inserted count on partial conflict
+    def _row(cid: str):
+        return {
+            "app": "claude", "call_id": cid, "ts": "2026-12-26T00:00:00Z", "date_bkk": "2026-12-26",
+            "host": "contabo", "surface": "cli", "plan_or_api": "plan", "model": "opus-5-6",
+            "role": "cto", "lane": "cto", "session_id": "c93d9ff5", "parent_session": "",
+            "task_id": "", "project": "", "input_tokens": 10, "cache_write_tokens": 0,
+            "cache_read_tokens": 0, "output_tokens": 5, "thinking_tokens": 0, "source_version": "v1",
+        }
+
+    assert store.insert_rows([_row("m1"), _row("m2"), _row("m3")]) == 3
+    assert store.insert_rows([_row("m2"), _row("m3"), _row("m4")]) == 1
+    conn.close()
+
+
+def test_collect_once_empty_collected_surfaces_health_failure(tmp_path: Path):
+    class _HealthFailStore:
+        def insert_rows(self, _rows):
+            return 0
+
+        def record_health(self, *_a, **_kw):
+            raise RuntimeError("db unreachable")
+
+        def load_hub_sessions(self):
+            return {}
+
+    r = tc.collect_once(_HealthFailStore(), host="contabo", state_dir=tmp_path / "hf")
+    assert r["ok"] is False
+    assert "health_write_failed" in r["error"]
