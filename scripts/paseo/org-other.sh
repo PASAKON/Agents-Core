@@ -19,8 +19,18 @@ shift
 cli_base="${cli##*/}"
 cli_base="${cli_base%.exe}"
 if [ -n "${LOCALAPPDATA:-}" ]; then
-  agy_win_bin="$(cygpath -u "$LOCALAPPDATA" 2>/dev/null || printf '%s' "$LOCALAPPDATA")/agy/bin"
-  PATH="$PATH:$agy_win_bin"
+  local_app_u="$(cygpath -u "$LOCALAPPDATA" 2>/dev/null || printf '%s' "$LOCALAPPDATA")"
+  PATH="$PATH:$local_app_u/agy/bin"
+  # Prepend Git Bash ahead of WindowsApps\bash.exe (WSL stub with no distro).
+  git_prefix=""
+  for git_bin in "/c/Program Files/Git/bin" "/c/Program Files/Git/usr/bin" "$local_app_u/Programs/Git/bin"; do
+    if [ -d "$git_bin" ]; then
+      git_prefix="${git_prefix:+$git_prefix:}$git_bin"
+    fi
+  done
+  if [ -n "$git_prefix" ]; then
+    PATH="$git_prefix:$PATH"
+  fi
   export PATH
 fi
 # shellcheck source=scripts/paseo/room.sh

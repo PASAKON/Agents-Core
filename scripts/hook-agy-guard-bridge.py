@@ -148,10 +148,14 @@ def translate(name: str, args: dict) -> tuple[str, dict] | None:
 
 
 def is_env_file(path: str) -> bool:
-    name = re.split(r"[/\\]", path.rstrip("/\\"))[-1].lower()  # the Mac ignores case
+    name = re.split(r"[/\\]", path.rstrip("/\\"))[-1].lower()  # the Mac/Windows ignore case
     if name in ENV_EXAMPLES:
         return False
-    return name.endswith(".env") or re.match(r"\.env($|[.*?\[])", name) is not None
+    # Windows alternate data streams (a.env::$DATA) and trailing dots/spaces resolve to the base name.
+    base = name.split(":", 1)[0].rstrip(". ")
+    if base in ENV_EXAMPLES and ":" not in name:
+        return False
+    return base.endswith(".env") or re.match(r"\.env($|[.*?\[])", base) is not None
 
 
 def names_env_file(tool: str, tool_input: dict, args: dict) -> bool:
