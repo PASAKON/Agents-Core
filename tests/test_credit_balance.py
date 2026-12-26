@@ -518,3 +518,152 @@ def test_atomic_write_preserves_existing_file_on_replace_error(
 
     assert json.loads(out_file.read_text(encoding="utf-8")) == {"sentinel": "keep"}
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_large_widget_sections_honest_nulls_and_cash_total(tmp_path: Path):
+    cfg = _write_config(tmp_path)
+    _seed_deposits(tmp_path)  # google_free=50, google_paid=4.30
+    _write_spend_guard(
+        tmp_path,
+        [
+            json.dumps(
+                {
+                    "at": "2026-12-16T08:00:00+00:00",
+                    "openrouter": {"ok": True, "balance": 15.0},
+                    "fal": {"ok": True, "balance": 10.0},
+                }
+            ),
+            json.dumps(
+                {
+                    "at": "2026-12-16T09:45:00+00:00",
+                    "openrouter": {"ok": True, "balance": 12.5},  # -$2.50 spent
+                    "fal": {"ok": True, "balance": 7.25},         # -$2.75 spent
+                }
+            ),
+        ],
+    )
+    payload = cb.build_snapshot(config_path=cfg, data_root=tmp_path, now=FIXED_NOW)
+
+    # Backwards-compat total_usd kept, cash_total_usd drops google_free (12.5 + 7.25 + 4.30 = 24.05)
+    assert payload["total_usd"] == pytest.approx(74.05)
+    assert payload["cash_total_usd"] == pytest.approx(24.05)
+
+    api = {r["id"]: r for r in payload["api_rows"]}
+    assert list(api.keys()) == ["fal", "openrouter", "google_paid", "runpod"]
+    assert "google_free" not in api
+    assert api["openrouter"]["cap_usd"] == pytest.approx(75.0)
+    assert api["runpod"]["value"] is None
+    assert api["runpod"]["source"] == "unmeasured"
+
+    subs = {r["id"]: r for r in payload["sub_rows"]}
+    assert list(subs.keys()) == ["flow", "elevenlabs", "flow_image", "colab_cu"]
+    assert subs["flow"]["max"] == 25000
+    assert subs["flow"]["sub_note"] == "+50/วัน"
+    assert subs["flow"]["value"] is None  # missing manual reading -> null, never 0
+    assert subs["elevenlabs"]["max"] == 40000
+    assert subs["elevenlabs"]["value"] is None
+    assert subs["flow_image"]["max"] == 600
+    assert subs["flow_image"]["sub_note"] == "ฟรี/วัน"
+    assert subs["flow_image"]["value"] is None
+    assert subs["colab_cu"]["value"] is None
+
+    # 7-day BKK spend array derived from snapshots.jsonl deltas (2.5 + 2.75 = 5.25 today)
+    assert len(payload["daily_spend_7d"]) == 7
+    assert payload["daily_spend_7d"][-1]["date"] == "2026-12-16"
+    assert payload["daily_spend_7d"][-1]["dow_th"] == "วันนี้"
+    assert payload["daily_spend_7d"][-1]["usd"] == pytest.approx(5.25)
+    assert payload["budget"]["month_cap"] == pytest.approx(80.0)
+    assert payload["budget"]["day_spent"] == pytest.approx(5.25)
+    assert payload["budget"]["daily_target_usd"] == pytest.approx(round(80.0 / 31, 2))
+
+    # Offline missing usage-budget.json & DB -> graceful None values
+    assert payload["plans"] == {"agy": None, "claude": None, "chatgpt": None}
+    assert payload["collectors"] == [
+        {"host": "contabo", "label": "Contabo", "ok": None},
+        {"host": "mac", "label": "Mac", "ok": None},
+        {"host": "winbox", "label": "Winbox", "ok": None},
+    ]
+
+
+def test_large_widget_reads_flow_image_plans_ledger_and_collectors(tmp_path: Path):
+    from contextlib import nullcontext
+    from lib.spend_ledger import BKK, SpendLedger
+
+    cfg = _write_config(tmp_path)
+    # 2026-12-16 17:00 BKK = 10:00 UTC
+    now = datetime(2026, 12, 16, 17, 0, 0, tzinfo=BKK)
+
+    # Seed flow_image_daily.json for today
+    fi_path = tmp_path / "state" / "flow_image_daily.json"
+    fi_path.parent.mkdir(parents=True, exist_ok=True)
+    fi_path.write_text(
+        json.dumps({"day": "2026-12-16", "counts": {"nano-banana-3-1k": 120}}),
+        encoding="utf-8",
+    )
+
+    # Seed usage-budget.json
+    ub_path = tmp_path / "state" / "usage-budget" / "usage-budget.json"
+    ub_path.parent.mkdir(parents=True, exist_ok=True)
+    ub_path.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-16T10:00:00+00:00",
+                "day": "2026-12-16",
+                "rows": {
+                    "agy": {"bucket": "agy-gemini", "now_remaining": 0.8, "used": 0.2, "target": 0.19, "state": "over"},
+                    "claude": {"bucket": "claude", "now_remaining": 0.5, "used": 0.1, "target": 0.15, "state": "under"},
+                    "chatgpt": {"bucket": "codex", "now_remaining": 1.0, "used": 0.0, "target": 0.12, "state": "under"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Seed fake collector health cursor
+    class _FakeConn:
+        def execute(self, _sql):
+            class _Res:
+                def fetchall(self_inner):
+                    return [
+                        {"host": "contabo", "last_success_at": "2026-12-16T09:55:00+00:00", "last_error_at": None, "last_error": None},
+                        {"host": "mac", "last_success_at": "2026-12-16T09:00:00+00:00", "last_error_at": None, "last_error": None},  # stale >900s
+                    ]
+            return _Res()
+
+    with SpendLedger(":memory:") as led:
+        s1 = led.reserve(lane="cmo", provider="fal", unit="usd", reserved_amount=3.0, reserved_by="cmo-1", now=now)
+        led.settle(s1, 2.2, now=now)
+        payload = cb.build_snapshot(
+            config_path=cfg,
+            data_root=tmp_path,
+            now=now,
+            ledger=led,
+            collectors_conn_ctx=lambda: nullcontext(_FakeConn()),
+        )
+
+    subs = {r["id"]: r for r in payload["sub_rows"]}
+    assert subs["flow_image"]["value"] == 480
+    assert payload["budget"]["month_spent"] == pytest.approx(2.2)
+    assert payload["daily_spend_7d"][-1]["usd"] == pytest.approx(2.2)
+    assert payload["plans"]["agy"]["now_remaining"] == pytest.approx(0.8)
+    assert payload["plans"]["claude"]["state"] == "under"
+    assert payload["plans"]["chatgpt"]["bucket"] == "codex"
+    assert payload["collectors"] == [
+        {"host": "contabo", "label": "Contabo", "ok": True},
+        {"host": "mac", "label": "Mac", "ok": False},
+        {"host": "winbox", "label": "Winbox", "ok": None},
+    ]
+
+
+def test_snapshot_daily_spend_ignores_topups(tmp_path: Path):
+    cfg = _write_config(tmp_path)
+    _write_spend_guard(
+        tmp_path,
+        [
+            json.dumps({"at": "2026-12-16T06:00:00+00:00", "openrouter": {"ok": True, "balance": 5.0}}),
+            json.dumps({"at": "2026-12-16T07:00:00+00:00", "openrouter": {"ok": True, "balance": 25.0}}),  # top-up +20
+            json.dumps({"at": "2026-12-16T08:00:00+00:00", "openrouter": {"ok": True, "balance": 23.5}}),  # spend 1.5
+        ],
+    )
+    payload = cb.build_snapshot(config_path=cfg, data_root=tmp_path, now=FIXED_NOW)
+    assert payload["daily_spend_7d"][-1]["usd"] == pytest.approx(1.5)
