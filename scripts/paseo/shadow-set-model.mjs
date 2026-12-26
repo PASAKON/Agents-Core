@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOM_RE = /^[0-9a-f]{8}$/;
 const PROVIDERS = new Set(["claude", "codex", "antigravity"]);
@@ -84,15 +84,34 @@ function resolveClientPath(cliPath, homeDir) {
   return null;
 }
 
+export function resolveClientEntry(pkg, candDir) {
+  let entry = null;
+  if (typeof pkg.exports === "string") {
+    entry = pkg.exports;
+  } else if (pkg.exports && typeof pkg.exports === "object") {
+    const rootExp = pkg.exports["."];
+    if (typeof rootExp === "string") {
+      entry = rootExp;
+    } else if (rootExp && typeof rootExp === "object") {
+      entry = rootExp.import?.default || rootExp.import || rootExp.default || null;
+    }
+  }
+  if (!entry) entry = pkg.module || pkg.main || null;
+  if (!entry) {
+    entry = fs.existsSync(path.join(candDir, "dist/index.js")) ? "./dist/index.js" : "./index.js";
+  }
+  return entry;
+}
+
 async function loadClientModule(found) {
   const pkg = JSON.parse(fs.readFileSync(found.pkgPath, "utf8"));
   const req = createRequire(import.meta.url);
-  if (pkg.type === "module" || (pkg.exports && typeof pkg.exports === "object" && pkg.exports["."]?.import)) {
-    const entry =
-      (pkg.exports && typeof pkg.exports === "object" && (pkg.exports["."]?.import?.default || pkg.exports["."]?.import)) ||
-      pkg.module ||
-      pkg.main ||
-      "index.js";
+  if (
+    pkg.type === "module" ||
+    typeof pkg.exports === "string" ||
+    (pkg.exports && typeof pkg.exports === "object" && (typeof pkg.exports["."] === "string" || pkg.exports["."]?.import))
+  ) {
+    const entry = resolveClientEntry(pkg, found.cand);
     return await import(pathToFileURL(path.resolve(found.cand, entry)).href);
   }
   return req(found.cand);
@@ -175,4 +194,7 @@ async function main() {
   }
 }
 
-main().catch((err) => fail(err?.message || err, 1));
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main().catch((err) => fail(err?.message || err, 1));
+}
