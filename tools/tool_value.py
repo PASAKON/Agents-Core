@@ -1606,10 +1606,11 @@ def build_report(prev_rows: dict[str, dict], cur_rows: dict[str, dict], pw: Wind
 
 # ---------------------------------------------------------------------------------------------- delivery
 
-COO_SENDER = "CTO tool-value"
+COS_SENDER = "CTO tool-value"
+COO_SENDER = COS_SENDER
 
 
-def send_to_coo(text: str) -> str:
+def send_to_cos(text: str) -> str:
     """One letter to SomPong as the timer's own identity (cto / tool-value), never as the CEO.
 
     Run from a deploy checkout (ORG_ROOT names another tree, deploy/systemd/tool-value-*.service),
@@ -1624,7 +1625,7 @@ def send_to_coo(text: str) -> str:
     os.environ["CXO_SESSION_ID"] = "tool-value"
     os.environ.pop("WORKER_TASK_ID", None)
     try:
-        return send_to_cxo.send("coo", text, sender=COO_SENDER)
+        return send_to_cxo.send("coo", text, sender=COS_SENDER)
     finally:
         for k, v in saved.items():
             if v is None:
@@ -1633,11 +1634,14 @@ def send_to_coo(text: str) -> str:
                 os.environ[k] = v
 
 
+send_to_coo = send_to_cos
+
+
 def _send_via_live_checkout(text: str) -> str:
     env = {k: v for k, v in os.environ.items() if k != "WORKER_TASK_ID"}
     env.update(CXO_ROLE="cto", CXO_SESSION_ID="tool-value", ORG_ROOT=str(DATA_ROOT))
     # subprocess.run is looked up at call time, so the tests' guard on it applies.
-    p = subprocess.run([sys.executable, "-m", "tools.send_to_cxo", "--from", COO_SENDER, "coo", text],
+    p = subprocess.run([sys.executable, "-m", "tools.send_to_cxo", "--from", COS_SENDER, "coo", text],
             cwd=str(DATA_ROOT), env=env, capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
         raise RuntimeError(f"send_to_cxo ({DATA_ROOT}) exit {p.returncode}: {(p.stderr or '').strip()[:300]}")

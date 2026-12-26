@@ -48,8 +48,10 @@ DEFAULT_FALLBACK_LOG = Path(
 )
 TH_TZ = timezone(timedelta(hours=7))
 
-DEFAULT_MAC_COO_UUID = "0a537a88-e534-4d9e-972e-f422137717ab"
-DEFAULT_MAC_COO_BOX = "coo-agy-0a537a88"
+DEFAULT_MAC_COS_UUID = "0a537a88-e534-4d9e-972e-f422137717ab"
+DEFAULT_MAC_COS_BOX = "coo-agy-0a537a88"
+DEFAULT_MAC_COO_UUID = DEFAULT_MAC_COS_UUID
+DEFAULT_MAC_COO_BOX = DEFAULT_MAC_COS_BOX
 SENDER_BOX = "cto-fresh"
 
 QUOTA_IMM_GRACE_S = 5.0
@@ -153,7 +155,7 @@ def _remote_contabo_rpc(payload: dict[str, Any], timeout: float = 60.0) -> dict[
     return json.loads(lines[-1])
 
 
-def check_primary_claude_coo(
+def check_primary_claude_cos(
     *,
     run_cmd: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
@@ -352,10 +354,10 @@ def format_fallback_wake_message(events: list[dict[str, Any]], primary_status: d
     return "\n".join(lines)
 
 
-def deliver_to_mac_coo(
+def deliver_to_mac_cos(
     message: str,
     *,
-    target_box: str = DEFAULT_MAC_COO_BOX,
+    target_box: str = DEFAULT_MAC_COS_BOX,
     send_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if send_fn is not None:
@@ -386,7 +388,7 @@ def run_once(
     db_path: Path = DEFAULT_INBOX_DB,
     state_path: Path = DEFAULT_STATE_FILE,
     now: float | None = None,
-    primary_fn: Callable[[], dict[str, Any]] = check_primary_claude_coo,
+    primary_fn: Callable[[], dict[str, Any]] = check_primary_claude_cos,
     send_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     now_ts = time.time() if now is None else now
@@ -419,9 +421,9 @@ def run_once(
             "target_box": state["target_box"],
         }
 
-    target_box = str(state.get("target_box") or DEFAULT_MAC_COO_BOX)
+    target_box = str(state.get("target_box") or DEFAULT_MAC_COS_BOX)
     msg = format_fallback_wake_message(due, primary, now=now_ts)
-    send_res = deliver_to_mac_coo(msg, target_box=target_box, send_fn=send_fn)
+    send_res = deliver_to_mac_cos(msg, target_box=target_box, send_fn=send_fn)
     if send_res.get("ok"):
         for ev in due:
             eid = str(ev["event_id"])
@@ -492,7 +494,7 @@ def _execute_local_rpc_inner(payload: dict[str, Any]) -> dict[str, Any]:
     op = payload.get("op")
     if op == "status":
         health = sock_json("GET", "/v1/health")
-        primary = check_primary_claude_coo()
+        primary = check_primary_claude_cos()
         state = load_state()
         unanswered = fetch_unanswered_events()
         return {
@@ -689,6 +691,11 @@ def main(argv: list[str] | None = None) -> int:
 
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1
+
+
+# Legacy aliases kept until Phase C completes (O-20261227-0235-6bba).
+check_primary_claude_coo = check_primary_claude_cos
+deliver_to_mac_coo = deliver_to_mac_cos
 
 
 if __name__ == "__main__":

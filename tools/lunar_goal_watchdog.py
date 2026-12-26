@@ -52,7 +52,8 @@ from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
 CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
 # LUNAR_COO_BOX=coo sends every alert to the COO mailbox on this host instead of an AGY room.
-DEFAULT_COO_AGY_BOX = os.environ.get("LUNAR_COO_BOX") or "coo"
+DEFAULT_COS_AGY_BOX = os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX") or "coo"
+DEFAULT_COO_AGY_BOX = DEFAULT_COS_AGY_BOX
 
 
 def _safe_pos_float(val: Any) -> float:
@@ -1084,10 +1085,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int, default=25)
     p.add_argument("--checks-only", action="store_true", help="broker checks, no follow-up messages (the sweeps send them)")
     p.add_argument("--live-send", action="store_true")
-    p.add_argument("--coo-box", default=os.environ.get("LUNAR_COO_BOX", DEFAULT_COO_AGY_BOX))
+    p.add_argument("--cos-box", "--coo-box", dest="cos_box", default=os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX", DEFAULT_COS_AGY_BOX))
     args = p.parse_args(argv)
 
-    from tools.lunar_gateway_api import _default_notify_coo  # noqa: E402
+    from tools.lunar_gateway_api import _default_notify_cos  # noqa: E402
 
     store = CentralCrmStore(
         sqlite_path=Path(args.sqlite_db) if args.sqlite_db else None,
@@ -1100,7 +1101,7 @@ def main(argv: list[str] | None = None) -> int:
         checks_only=bool(args.checks_only),
         live_send=bool(args.live_send),
         hold_mooniex_rebate_cases=hold_rebate,
-        notify_coo_fn=lambda body: _default_notify_coo(body, coo_box=args.coo_box),
+        notify_coo_fn=lambda body: _default_notify_cos(body, coo_box=args.cos_box),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0

@@ -35,7 +35,7 @@ def home(monkeypatch, tmp_path):
     monkeypatch.setattr(paseo_ph, "_run", fake)
     monkeypatch.setattr(paseo_coo, "LOCKS_DIR", locks)
     monkeypatch.setattr(paseo_coo, "ROOT", tmp_path)
-    monkeypatch.setattr(paseo_coo, "old_coo", lambda: None)
+    monkeypatch.setattr(paseo_coo, "old_cos", lambda: None)
     monkeypatch.setattr(clevel_gate, "live_sessions", lambda *a, **k: [])
     monkeypatch.setattr(paseo_coo.shutil, "chown", lambda *a, **k: None)
     fake.locks = locks
@@ -54,7 +54,7 @@ def test_phase_needs_the_switch_the_right_chat_and_no_old_coo(home, monkeypatch)
             paseo_coo.phase(token)
     state(phase="live")
     assert paseo_coo.phase("n1") == f"live {SID}"
-    monkeypatch.setattr(paseo_coo, "old_coo", lambda: "tmux session sompong exists")
+    monkeypatch.setattr(paseo_coo, "old_cos", lambda: "tmux session sompong exists")
     with pytest.raises(paseo_coo.Refused, match="one COO only"):
         paseo_coo.phase("n1")
     state()
@@ -74,7 +74,7 @@ def test_live_refuses_while_anything_old_runs(home, monkeypatch):
 
 def test_not_ready_names_what_is_missing(monkeypatch, tmp_path):
     units = {u: ("inactive", "disabled") for u in paseo_coo.OLD_UNITS}
-    monkeypatch.setattr(paseo_coo, "old_coo", lambda: None)
+    monkeypatch.setattr(paseo_coo, "old_cos", lambda: None)
     monkeypatch.setattr(paseo_coo, "_out", lambda *c: (0, units[c[2]][c[1] == "is-enabled"], ""))
     monkeypatch.setattr(paseo_coo, "SOMPONG_DIR", tmp_path)
     monkeypatch.setattr(paseo_coo, "DB_URL_FILE", tmp_path / "url")

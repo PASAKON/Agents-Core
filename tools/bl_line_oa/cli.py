@@ -56,7 +56,8 @@ from tools.bl_line_oa.ledger import (
 from tools.home_lock import HomeLockHeld
 
 TH_TZ = ZoneInfo("Asia/Bangkok")
-DEFAULT_COO_RECIPIENT = "coo"
+DEFAULT_COS_RECIPIENT = "coo"
+DEFAULT_COO_RECIPIENT = DEFAULT_COS_RECIPIENT
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -120,7 +121,7 @@ def should_inspect_sidebar_row(row: Mapping[str, Any], ledger: BlLineOaLedger) -
     return cur_prev != prev_recorded
 
 
-def format_line_oa_coo_alert(
+def format_line_oa_cos_alert(
     *,
     display_name: str,
     chat_id: str,
@@ -260,8 +261,9 @@ def process_opened_thread(
         esc_mode = "live" if (live and not browser.dry_run) else "dry_run"
         eff_coo = (
             coo_recipient
+            or os.environ.get("BL_LINE_OA_COS_RECIPIENT")
             or os.environ.get("BL_LINE_OA_COO_RECIPIENT")
-            or DEFAULT_COO_RECIPIENT
+            or DEFAULT_COS_RECIPIENT
         ).strip()
 
         if ledger.has_escalation(chat_key=ckey, msg_hash=inbound_hash, mode=esc_mode):
@@ -597,7 +599,7 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--gear2-seconds", type=int, default=1200, help="Gear-2 active standby window (default 1200s = 20m; 0 disables)")
     rn.add_argument("--gear2-interval", type=float, default=18.0, help="Gear-2 poll interval in seconds (default 18s)")
     rn.add_argument("--max-gear2-ticks", type=int, default=None)
-    rn.add_argument("--coo-recipient", default=None, help=f"COO mailbox or AGY box (default {DEFAULT_COO_RECIPIENT})")
+    rn.add_argument("--cos-recipient", "--coo-recipient", dest="cos_recipient", default=None, help=f"COS mailbox or AGY box (default {DEFAULT_COS_RECIPIENT})")
     rn.add_argument("--ignore-hours", action="store_true", help="bypass 07:00-23:35 TH operating window check")
 
     tt = sub.add_parser("test-text", help="offline classification & bubble plan for one customer message")
@@ -707,7 +709,7 @@ def main(argv: list[str] | None = None) -> int:
                         gear2_seconds=args.gear2_seconds,
                         gear2_interval_s=args.gear2_interval,
                         max_gear2_ticks=args.max_gear2_ticks,
-                        coo_recipient=args.coo_recipient,
+                        coo_recipient=args.cos_recipient,
                         ignore_hours=bool(args.ignore_hours),
                     )
                     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -726,6 +728,10 @@ def main(argv: list[str] | None = None) -> int:
                     return EXIT_ERROR
 
     return EXIT_ERROR
+
+
+# Legacy aliases kept until Phase C completes (O-20261227-0235-6bba).
+format_line_oa_coo_alert = format_line_oa_cos_alert
 
 
 if __name__ == "__main__":  # pragma: no cover

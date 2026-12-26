@@ -356,10 +356,13 @@ def _default_paseo_run(*args: str, timeout: float = 30):
     return paseo_ph._run(*args, timeout=timeout)
 
 
-def _default_coo_state() -> dict[str, Any]:
-    from tools import paseo_coo
+def _default_cos_state() -> dict[str, Any]:
+    from tools import paseo_cos
 
-    return paseo_coo.load()
+    return paseo_cos.load()
+
+
+_default_coo_state = _default_cos_state
 
 
 def _parse_paseo_json(text: str) -> Any:
@@ -417,7 +420,7 @@ def _write_pm_claim(
     return claim_path
 
 
-def _find_coo_workspace(rows: list[dict[str, Any]], coo_state: Mapping[str, Any]) -> str:
+def _find_cos_workspace(rows: list[dict[str, Any]], coo_state: Mapping[str, Any]) -> str:
     coo_aid = str(
         coo_state.get("agent")
         or coo_state.get("agent_id")
@@ -439,6 +442,9 @@ def _find_coo_workspace(rows: list[dict[str, Any]], coo_state: Mapping[str, Any]
         if labels.get("org.role") == "coo" and a.get("workspaceId"):
             return str(a["workspaceId"])
     return ""
+
+
+_find_coo_workspace = _find_cos_workspace
 
 
 def _find_live_pm_agent(rows: list[dict[str, Any]], coo_ws_id: str) -> dict[str, Any] | None:

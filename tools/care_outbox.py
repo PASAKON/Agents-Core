@@ -52,7 +52,8 @@ from lib.care.sender import CareSender  # noqa: E402
 DEFAULT_DB_PATH = Path("/opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db")
 # "" = the live COO session (state/locks/coo-active). The old "project_head-fe7a78a0" made send_to_agy route
 # escalations to a Mac AGY App conversation, so the COO never saw them (CTO check 3 Dec 2026, outbox 19).
-DEFAULT_COO_BOX = ""
+DEFAULT_COS_BOX = ""
+DEFAULT_COO_BOX = DEFAULT_COS_BOX
 
 
 def _forbidden_api_http(method: str, url: str, headers: dict, body: Any):
@@ -84,18 +85,18 @@ def open_runtime(
     return conn, outbox, pipeline
 
 
-def notify_coo_escalation(
+def notify_cos_escalation(
     *,
     customer_id: str,
     display_name: str,
     round_id: str,
     reason: str,
-    coo_box: str = DEFAULT_COO_BOX,
+    coo_box: str = DEFAULT_COS_BOX,
     account_slug: str = "mooniex",
     screenshot_path: str | None = None,
     case_file: str | None = None,
 ) -> bool:
-    """Deliver escalation letter from Care runner directly to COO."""
+    """Deliver escalation letter from Care runner directly to COS."""
     try:
         profile = get_channel_profile(account_slug)
         if profile.account_slug == "black_liquidity":
@@ -105,15 +106,18 @@ def notify_coo_escalation(
             header = f"[น้องมูน Care Escalation · {display_name} ({customer_id}) · round {round_id}]"
             subj = f"care escalation: {display_name}"
         shot_line = f"\nChat Screenshot: {screenshot_path}" if screenshot_path else ""
-        # The case file holds the whole chat and the pictures; the COO's unix user can open it.
+        # The case file holds the whole chat and the pictures; the COS's unix user can open it.
         case_line = f"\nChat history + pictures (you can read these): {case_file}" if case_file else ""
         msg = f"{header}\n{reason.strip()}{shot_line}{case_line}"
-        return _letter_to_coo(subj, msg, "blocker", coo_box)
+        return _letter_to_cos(subj, msg, "blocker", coo_box)
     except Exception:  # noqa: BLE001
         return False
 
 
-def _letter_to_coo(subject: str, body: str, kind: str, coo_box: str = DEFAULT_COO_BOX) -> bool:
+notify_coo_escalation = notify_cos_escalation
+
+
+def _letter_to_cos(subject: str, body: str, kind: str, coo_box: str = DEFAULT_COS_BOX) -> bool:
     """A mailbox letter to the live COO session plus a pane wake, sent as `system/care-mooniex`
     (a systemd unit has no org identity, like content_intake_wake). An explicit `coo_box` keeps the
     `send_to_agy` route (supporting `host:box` such as `mac:project_head-164a50c1`); `coo` names the
@@ -155,11 +159,17 @@ def _letter_to_coo(subject: str, body: str, kind: str, coo_box: str = DEFAULT_CO
     return True
 
 
-def notify_coo_alert(message: str, *, coo_box: str = DEFAULT_COO_BOX) -> None:
+_letter_to_coo = _letter_to_cos
+
+
+def notify_cos_alert(message: str, *, coo_box: str = DEFAULT_COS_BOX) -> None:
     try:
-        _letter_to_coo("care sender alert", f"[CARE WINBOX SENDER ALERT] {message}", "blocker", coo_box)
+        _letter_to_cos("care sender alert", f"[CARE WINBOX SENDER ALERT] {message}", "blocker", coo_box)
     except Exception:  # noqa: BLE001
         pass
+
+
+notify_coo_alert = notify_cos_alert
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
@@ -190,7 +200,7 @@ def cmd_gate(args: argparse.Namespace) -> int:
                 display_name=dname,
                 round_id=args.round_id,
                 reason=args.reason,
-                coo_box=args.coo_box,
+                coo_box=args.cos_box,
                 account_slug=acct,
             )
         else:
@@ -490,7 +500,7 @@ def cmd_drain(args: argparse.Namespace) -> int:
         db_path=Path(args.db),
         live=args.live,
         local_cdp_port=args.cdp_port,
-        coo_box=args.coo_box,
+        coo_box=args.cos_box,
         account_slug=args.account,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -533,7 +543,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="MoonieX Care Outbox & CareGate CLI (100% Winbox Outbound, 0 LINE Quota)")
     p.add_argument("--account", default="mooniex", help="Account slug: mooniex or black_liquidity")
     p.add_argument("--db", default=None)
-    p.add_argument("--coo-box", default=DEFAULT_COO_BOX)
+    p.add_argument("--cos-box", "--coo-box", dest="cos_box", default=DEFAULT_COS_BOX)
     sub = p.add_subparsers(dest="subcmd", required=True)
 
     for gcmd in ("history", "skip"):

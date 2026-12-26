@@ -875,17 +875,17 @@ def count_public_codes_for_clip(
     return max(live_cnt, db_cnt)
 
 
-def notify_coo_tiktok_warning(
+def notify_cos_tiktok_warning(
     *,
     account: str,
     warning_text: str,
     screenshot_path: str = "",
     coo_box: str | None = None,
 ) -> bool:
-    """1st-Strike Warning Escalation to COO (CEO 2026-12-19 18:23 TH)."""
+    """1st-Strike Warning Escalation to COS (CEO 2026-12-19 18:23 TH)."""
     import subprocess
 
-    coo_box = (coo_box or os.environ.get("LUNAR_COO_BOX") or "coo").strip()
+    coo_box = (coo_box or os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX") or "coo").strip()
     target_box = coo_box.split(":", 1)[1] if coo_box.startswith("mac:") and sys.platform == "darwin" else coo_box
     msg = (
         f"[1st-STRIKE TIKTOK COMMENT WARNING -> COO · @{account}]\n"
@@ -912,6 +912,9 @@ def notify_coo_tiktok_warning(
         return proc.returncode == 0
     except Exception:
         return False
+
+
+notify_coo_tiktok_warning = notify_cos_tiktok_warning
 
 
 def public_text_problems(
@@ -1067,10 +1070,13 @@ def _quoted_customer_text(text: str, limit: int = ALERT_TEXT_MAX_CHARS) -> str:
     return " ".join(clean.replace('"', "'").split())[:limit]
 
 
-def _deliver_coo_alert(message: str) -> bool:
-    from tools.bl_dm.cli import deliver_coo_escalation_alert
+def _deliver_cos_alert(message: str) -> bool:
+    from tools.bl_dm.cli import deliver_cos_escalation_alert
 
-    return bool(deliver_coo_escalation_alert(message, explicit_recipient="coo").get("delivered"))
+    return bool(deliver_cos_escalation_alert(message, explicit_recipient="coo").get("delivered"))
+
+
+_deliver_coo_alert = _deliver_cos_alert
 
 
 def alert_unknown_questions(ledger: Any, account: str, new: list[dict],
