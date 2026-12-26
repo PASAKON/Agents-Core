@@ -1,10 +1,10 @@
 # SomPong durable reminders
 
-`tools/sompong_reminders.py` is a model-free service independent of the COO
+`tools/sompong_reminders.py` is a model-free service independent of the COS
 session. It reads LungNote every 30 seconds and sends due reminders to the
 durable inbox. SomPong reads the reminder and uses its own `send` tool.
 
-The COO creates an open todo with an explicit timezone-aware `due_at` and
+The COS creates an open todo with an explicit timezone-aware `due_at` and
 text containing `[SomPong` (for example `[SomPong]` or `[SomPong · CEO]`).
 The text must say **which chat to send to**, as well as what to say. All
 examples here are synthetic:
@@ -25,7 +25,7 @@ Repeating reminders that old skip to the next occurrence after now without
 waking. After an accepted repeat, `due_at` and `due_text` advance to the next
 occurrence strictly after the fired deadline. These are the only LungNote
 fields written. Updates compare the original due time and text and require
-the todo to remain open, so a concurrent COO edit is not overwritten.
+the todo to remain open, so a concurrent COS edit is not overwritten.
 
 The event goes to `POST http://172.18.0.1:8644/v1/wake`, authenticated with
 `Authorization: Bearer $SOMPONG_EA_WAKE_KEY`:
@@ -99,7 +99,7 @@ environment and service identity. Output contains only id, due_at and action.
 Uninstall with `sudo bash scripts/install-sompong-reminders.sh uninstall`;
 the account and ledger are retained to prevent replay on reinstall.
 
-## COO acceptance test (deployment operator)
+## COS acceptance test (deployment operator)
 
 1. In a designated test chat, create a synthetic tagged todo due two minutes
    ahead. Its text must instruct SomPong to send a harmless test message to
@@ -114,7 +114,7 @@ the account and ledger are retained to prevent replay on reinstall.
    the test session stopped through the due time, then start it.
 4. Restart `mooniex-sompong-reminders` and confirm no duplicate delivery.
    Test a repeat separately and verify both due fields advance while it stays
-   open. Clean up the synthetic todos through the normal COO workflow.
+   open. Clean up the synthetic todos through the normal COS workflow.
 
 These live checks are deliberately not run by the implementation worker.
 The offline test suite uses synthetic values, fake HTTP and an injected clock.

@@ -12,7 +12,7 @@ aka: []
 
 # Messaging and Waking Live Antigravity (AGY) Rooms
 
-Trigger: whenever a Claude C-level (`CTO`, `CMO`, `COO`, `CFO`, `CGO`) or Project Head needs to discover, message, wake, or check status on an active Antigravity Desktop App or CLI room (such as BlackLiquidity `project_head-bl-autoqueue` / `1ec08f78`, MYPASAKON `5e00df47`, Jade Tally `f22cf62a`, or a taken-over CXO/PH room).
+Trigger: whenever a Claude C-level (`CTO`, `CMO`, `COS`, `CFO`, `CGO`) or Project Head needs to discover, message, wake, or check status on an active Antigravity Desktop App or CLI room (such as BlackLiquidity `project_head-bl-autoqueue` / `1ec08f78`, MYPASAKON `5e00df47`, Jade Tally `f22cf62a`, or a taken-over CXO/PH room).
 
 `scripts/live-sessions.sh` hides AGY rooms by default (`ORG_LIVE_SESSIONS_AGY=0`) to keep routine C-level lists under 1k tokens. Therefore, `SendMessage` and `send_to_cxo` only reach Claude tmux panes — **every message to an AGY room goes through `tools/send_to_agy.py`**, which delivers over the Org Mesh (`agy_resume`) and triggers the open Mac Desktop App window immediately (`<0.2s`) via `language_server agentapi send-message` (auto-discovering the live port from `~/.gemini/antigravity/daemon/hub_*.json`, PR #872 & #873).
 
@@ -49,7 +49,7 @@ Trigger: whenever a Claude C-level (`CTO`, `CMO`, `COO`, `CFO`, `CGO`) or Projec
 
 ## Who is involved
 
-- **Senders:** `CTO`, `CMO`, `COO`, `CFO`, `CGO`, and `project_head` sessions on `contabo`, `mac`, or `winbox`.
+- **Senders:** `CTO`, `CMO`, `COS`, `CFO`, `CGO`, and `project_head` sessions on `contabo`, `mac`, or `winbox`.
 - **Recipients:** Antigravity Desktop App (`App`) and headless (`CLI`) conversations registered in `state/agy-sessions/*.json` across `mac`, `contabo`, and `winbox`.
 
 ## What it never does

@@ -85,12 +85,12 @@ for a script that does it from the Studio inbox. What that means in this tool:
 
 What exists (read: `tools/care_runner.py`, `lib/care/pipeline.py`, skill `CARE_Rules_MoonieX`, `docs/design/mooniex-care.md`):
 - The care system answers **LINE OA @mooniex only** today. Inbound rows come from the ClaudeFlow `public.care_queue` (`account_slug='mooniex'`). Every outbound text goes 100% through `care_outbox` and the winbox OA Manager script. No LINE Push or Reply API.
-- `CareGate` accepts 1 to 5 plain-text bubbles. `HOLD_RE` in `care_runner.py` holds any text with a money word (`รีเบต`, `rebate`, `%`, `บาท`, `$`, `QR`, `เลขบัญชี`, `ถอน`, `ฝาก`, `usd`, `thb`, ...) and escalates it to COO. The BL tool's `MONEY_RE` is the same pattern (a test asserts they are equal).
+- `CareGate` accepts 1 to 5 plain-text bubbles. `HOLD_RE` in `care_runner.py` holds any text with a money word (`รีเบต`, `rebate`, `%`, `บาท`, `$`, `QR`, `เลขบัญชี`, `ถอน`, `ฝาก`, `usd`, `thb`, ...) and escalates it to COS. The BL tool's `MONEY_RE` is the same pattern (a test asserts they are equal).
 - The skill's HARD rules that bind anything we say to a BL lead: never state a rebate percentage or an amount; rebates only under the MoonieX IB network; never advise a second account to dodge a broker restriction; escalate money, plans and promises at once.
 
 How a BL Inbox message reaches it (the shortest connection, a proposal, **not built, not tested**):
 1. The commenter replies to our first DM (or DMs us after the public reply). SendPulse (or the Business Messaging webhook) receives it.
-2. A TikTok conversation is not a LINE conversation, and the care pipeline has no TikTok sender. So the conversation should **move to LINE**: the flow asks the lead for the broker and lots, then invites them to `@mooniex`. The CMO Inbox blocks do **not** do that today (they carry the checklist or table text and no LINE invite), so this step is new copy for the CMO and COO to write, not something already in place. From there the existing pipeline applies unchanged, including `HOLD_RE` and the COO escalation.
+2. A TikTok conversation is not a LINE conversation, and the care pipeline has no TikTok sender. So the conversation should **move to LINE**: the flow asks the lead for the broker and lots, then invites them to `@mooniex`. The CMO Inbox blocks do **not** do that today (they carry the checklist or table text and no LINE invite), so this step is new copy for the CMO and COS to write, not something already in place. From there the existing pipeline applies unchanged, including `HOLD_RE` and the COS escalation.
 3. The alternative, a TikTok platform inside `care_queue` plus a TikTok sender next to `care_outbox`, doubles the number of channels the care bot must obey the CARE rules on. Not recommended before the first 50 real conversations show the volume.
 
 Consequences for this tool: the public comment says only "tap Inbox"; the first DM asks only broker and lots; every word about money happens on LINE under the care rules.
@@ -244,5 +244,5 @@ cannot show it), so `post_reply` stopped betting on one click. Full account, sel
 
 ## Inputs this tool reads (never hardcoded)
 
-- Keywords: `/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/tiktok-keywords.md` (COO's registry; the tool parses it every run). One documented exception: a short list of interest phrases ("สนใจ", "ขอรายละเอียด") lives in code because it is not in the registry. Recommend the COO add an "interest" row there.
+- Keywords: `/opt/MoonieXHQ/Projects/MoonieX/SomPong/docs/coo/tiktok-keywords.md` (COS's registry; the tool parses it every run). One documented exception: a short list of interest phrases ("สนใจ", "ขอรายละเอียด") lives in code because it is not in the registry. Recommend the COS add an "interest" row there.
 - Inbox blocks: `knowledge/brand-knowledge/brands/black-liquidity/inbox-replies.md` (CMO). Only the Inbox column is used. The CMO's staff notes ("Promise: ...") are dropped before anything is shown or sent.

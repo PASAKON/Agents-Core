@@ -896,7 +896,7 @@ def test_real_skill_kinds_config_is_well_formed() -> None:
     rules = skill_lint.load_naming_rules()
     sk = rules.kinds
     assert sk.kinds == ("rules", "knowledge", "workflow", "procedure", "standard", "gate", "protocol")
-    assert set(sk.c_levels) == {"CTO", "CMO", "CGO", "CFO", "COO", "CXO"}
+    assert set(sk.c_levels) == {"CTO", "CMO", "CGO", "CFO", "COS", "COO", "CXO"}
     assert "ai-video-storyboard" in sk.imported and len(sk.imported) == 9
     assert "relay-login" in sk.ceo_commands and len(sk.ceo_commands) == 11
     assert {"ALL", "COO", "BROWSER_OPERATOR", "VIDEO_EDITOR"} <= set(rules.roles)

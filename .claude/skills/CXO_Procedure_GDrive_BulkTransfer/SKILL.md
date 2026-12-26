@@ -1,7 +1,7 @@
 ---
 name: CXO_Procedure_GDrive_BulkTransfer
 kind: procedure
-owner: COO
+owner: COS
 description: >-
   PROCEDURE — Move gigabytes into the CEO's Google Drive and run moves / renames / deletes through the bridge: batches, md5 verification by file id, the gate row, the Contabo path without the bridge. Trigger on /CXO_Procedure_GDrive_BulkTransfer, "อัปโหลดไฟล์ใหญ่ขึ้น Drive", "bulk upload", "rclone copy", "ย้ายไฟล์เยอะใน Drive". Read CXO_Rules_GDrive_Filing first.
 created_by: agent

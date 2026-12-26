@@ -28,7 +28,7 @@ order of work. The channel's own cut skill does the edit (BL: `CMO_Procedure_Bla
    answers the story, keyword CTA. Within the version's length cap. A FACTS table at the end gives every number
    a source.
 5. **Keyword reply first.** The CTA keyword's reply text goes into the brand's `inbox-replies.md` before posting.
-   Register the keyword and intent with COO at post time.
+   Register the keyword and intent with COS at post time.
 6. **Brief the worker** with the fixed script; the worker fact-checks first and cuts any unsourced line, then
    cuts on the channel's cut skill. Spend is capped on one card.
 7. **Gate 2**: the CEO reviews the MP4 on a card. Then TikTok API Draft only.

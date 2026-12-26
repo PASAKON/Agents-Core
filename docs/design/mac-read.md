@@ -53,7 +53,7 @@ fail first.
 ## Access model
 
 **Who may call.** Only a C-level. The tool is in the org tool registry but not in `PH_TOOLS`, so a Project Head is
-not served it and `dispatch` refuses it. On the COO server it is in `TOOL_NAMES`.
+not served it and `dispatch` refuses it. On the COS server it is in `TOOL_NAMES`.
 
 **Whose lane.** The caller's lane comes from the org token the Console authenticates, never from the caller. The client
 strips any `lane` the caller puts in `args`; the Console must overwrite it from the token. `local` rejects a lane
@@ -123,9 +123,9 @@ What a stolen or misused C-level org token can do through this route, and nothin
 * it cannot read `.env`/keys/cookies/browser data, or anything outside
   `/Users/gob/MoonieXHQ` and the AGY brain folders.
 
-What it does **not** change: a Mac session's transcript can hold things its author typed. Customer messages in the COO
+What it does **not** change: a Mac session's transcript can hold things its author typed. Customer messages in the COS
 lane pass through with phone numbers, LINE ids and account numbers masked but names and message text intact. That is the
-COO's own lane data, and the CEO's order is limited to the lane.
+COS's own lane data, and the CEO's order is limited to the lane.
 
 The `local` mode can read whatever the Mac user can. Its only protection is that the Console peer executor runs it with
 fixed argv and the caller never chooses the command line; the Console must pass `--json` as one argv element (no shell).
@@ -149,18 +149,18 @@ Console can log without reading content: `bad_args`, `lane_not_allowed`, `not_fo
 
 ## Wiring status (task-d6bd3b93)
 
-Done and tested: `tools/mac_read.py`, `config/mac-read.yaml`, `tests/test_mac_read.py`, the COO MCP server tool.
+Done and tested: `tools/mac_read.py`, `config/mac-read.yaml`, `tests/test_mac_read.py`, the COS MCP server tool.
 
 Held until the CTO declares the paths (the self-repo guard refused `lib/org_tools_registry.py`, which this task's
 `touches` does not list): the registry entry, the CTO server stub and the expected-name test. They are ready as
 `docs/reports/task-d6bd3b93/registry.patch`, verified on a clean export of the commit
-(`git apply -p1 docs/reports/task-d6bd3b93/registry.patch`). Without it, only the COO has the tool.
+(`git apply -p1 docs/reports/task-d6bd3b93/registry.patch`). Without it, only the COS has the tool.
 
 ## Tests
 
 `tests/test_mac_read.py`: config parsing and fail-closed, redaction, deny list, `file.read` (lane, hide, symlinks,
 `..`, sibling prefix, case, FIFO, binary, bad args, paging, page-boundary secret), lane scope on every verb for every
 lane, the no-oracle answers, paging past the parsers' own 400-turn window, digest, status, `run_local` never raising
-or echoing content, the CLI, the client and the COO server. Each guard was also broken in turn (lane filter, realpath,
+or echoing content, the CLI, the client and the COS server. Each guard was also broken in turn (lane filter, realpath,
 the second deny-list check, `hide`, the brain-folder lane check, reminder stripping, files-touched filter, redaction,
 `lane` stripping, unknown-lane handling) and the suite failed every time.

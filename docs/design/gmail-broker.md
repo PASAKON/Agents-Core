@@ -1,6 +1,6 @@
 # Gmail broker
 
-The COO reads and prepares mail through a Unix socket. The CEO reviews drafts in
+The COS reads and prepares mail through a Unix socket. The CEO reviews drafts in
 Gmail and presses Send. The broker never exposes a sending or permanent-deletion
 operation. This repository contains no credentials or mail fixtures from an account.
 

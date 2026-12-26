@@ -1,7 +1,7 @@
 ---
 name: CXO_Knowledge_GDrive_FolderMap
 kind: knowledge
-owner: COO
+owner: COS
 description: KNOWLEDGE — The CEO's Google Drive folder tree and the ID table every Drive action resolves against (IDs are the truth, names are labels). Trigger on /CXO_Knowledge_GDrive_FolderMap, "folder id", "หา folder", "Drive อยู่ตรงไหน", "folder map". Read CXO_Rules_GDrive_Filing first; it owns every rule.
 created_by: agent
 author: {role: cto, date: "2026-09-27"}

@@ -1,8 +1,8 @@
 ---
 name: CXO_Knowledge_ChannelPartnerLinks
 kind: knowledge
-description: 'KNOWLEDGE — Per-channel XM and Exness affiliate links, CodeXM codes and platform link-delivery rules for MYPASAKON, BLACKLIQUIDITY and MoonieX LINE. Trigger on /CXO_Knowledge_ChannelPartnerLinks, "ลิงก์สมัครช่อง", "ส่งลิ้งไหน Code อะไร", "CodeXM แต่ละช่อง", "ลิงก์ Exness ช่อง". Not for creating campaigns (COO_Procedure_PartnerCampaigns).'
-owner: COO
+description: 'KNOWLEDGE — Per-channel XM and Exness affiliate links, CodeXM codes and platform link-delivery rules for MYPASAKON, BLACKLIQUIDITY and MoonieX LINE. Trigger on /CXO_Knowledge_ChannelPartnerLinks, "ลิงก์สมัครช่อง", "ส่งลิ้งไหน Code อะไร", "CodeXM แต่ละช่อง", "ลิงก์ Exness ช่อง". Not for creating campaigns (COS_Procedure_PartnerCampaigns).'
+owner: COS
 audience: [all]
 created_by: agent
 author: {role: coo, date: "2026-12-17"}
@@ -72,7 +72,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
    **Why hard:** safety — TikTok's anti-spam filter flags or shadow-bans accounts that send raw external Forex affiliate redirect URLs in DMs.
 3. **HARD — Strip `https://` when posting any domain inside MoonieX LINE OpenChat groups (`CMO_Standard_GobAndG_LineVoice`, CEO 2026-12-14).** Write `mooniex.com/...` instead of `https://mooniex.com/...`, or type `/แอดมิน` so OpenChat expands the `@mooniex` shortcut cleanly.
    **Why hard:** platform block — MoonieX OpenChat blocks messages containing `https://`.
-4. **HARD — Never mix one channel's link or `CodeXM` into another channel's content, Bio, or DM bot.** If a new channel launches without a row in §1, stop and ask **COO** to mint its campaigns first via `COO_Procedure_PartnerCampaigns`.
+4. **HARD — Never mix one channel's link or `CodeXM` into another channel's content, Bio, or DM bot.** If a new channel launches without a row in §1, stop and ask **COS** to mint its campaigns first via `COS_Procedure_PartnerCampaigns`.
    **Why hard:** irreversible attribution — once a trader binds an account under another campaign's `CodeXM` or `link_code`, historical attribution and auto-rebate plan routing are permanently mixed.
 
 ## Org rules that apply here
@@ -80,7 +80,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 - Approval and public-repo secrecy rules → `ALL_Rules_Approvals`, `ALL_Rules_Secrets`
 - Customer Care rebate & back-pay rules → `CARE_Rules_MoonieX`
 - 1-on-1 DM 3–5 turn friend-first closing, tutorial video & standalone code bubble → `COO_Standard_LunarChatClosing`
-- Creating or modifying campaigns → `COO_Procedure_PartnerCampaigns`
+- Creating or modifying campaigns → `COS_Procedure_PartnerCampaigns`
 
 ## Field notes
 
