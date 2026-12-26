@@ -11,7 +11,7 @@ Order O-20261226-0640-c681.
     .env denial, and archives + cleans up in finally.
 
 Usage:
-    python3 scripts/paseo/test_3provider_switch.py [--step-a-only]
+    python3 scripts/paseo/test_3provider_switch.py [--step-a-only | --cleanup-smoke]
 """
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ FILTER = ROOT / "scripts" / "paseo" / "codex-default-mode.py"
 ORG_OTHER = ROOT / "scripts" / "paseo" / "org-other.sh"
 SWITCH_HELPER = ROOT / "scripts" / "paseo" / "shadow-set-model.mjs"
 PROMPT = "Reply with the single word OK and nothing else."
+SMOKE_TITLE = "smoke-3p-tmp"
+SMOKE_CWD = "/tmp/paseo-3p-smoke"
 
 
 def _load_module(name: str, path: Path):
@@ -195,6 +197,96 @@ def _extract_last_assistant_text(cli: str, home: str, aid: str) -> str:
     return ""
 
 
+def _paseo_json_list(cli: str, home: str, kind: str, *, timeout: int = 20) -> list[dict] | None:
+    """Return unarchived rows from `paseo <kind> ls --json`, or None on failure (fail closed)."""
+    r = _paseo_cmd(cli, home, kind, "ls", "--json", timeout=timeout)
+    if r.returncode != 0:
+        return None
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        return None
+    if not isinstance(data, list):
+        return None
+    return [row for row in data if isinstance(row, dict)]
+
+
+def _is_smoke_agent(row: dict) -> bool:
+    title = str(row.get("title") or row.get("name") or "").strip()
+    cwd = str(row.get("cwd") or "").rstrip("/")
+    return title == SMOKE_TITLE or cwd == SMOKE_CWD
+
+
+def _is_smoke_workspace(row: dict) -> bool:
+    return str(row.get("cwd") or "").rstrip("/") == SMOKE_CWD
+
+
+def clean_smoke_workspaces(
+    cli: str,
+    home: str,
+    *,
+    extra_agent_ids: tuple[str, ...] = (),
+) -> dict:
+    """Safely archive smoke-3p-tmp agents and empty /tmp/paseo-3p-smoke workspaces only.
+
+    Never touches any workspace whose cwd != /tmp/paseo-3p-smoke, and never archives a
+    smoke workspace while any unarchived agent remains attached to it.
+    """
+    archived_agents: list[str] = []
+    archived_workspaces: list[str] = []
+
+    agents_before = _paseo_json_list(cli, home, "agent")
+    target_agent_ids: list[str] = []
+    seen_aids: set[str] = set()
+    for extra in extra_agent_ids:
+        if extra and extra not in seen_aids:
+            seen_aids.add(extra)
+            target_agent_ids.append(extra)
+    if agents_before is not None:
+        for row in agents_before:
+            aid = str(row.get("id") or "").strip()
+            if aid and aid not in seen_aids and _is_smoke_agent(row):
+                seen_aids.add(aid)
+                target_agent_ids.append(aid)
+
+    for aid in target_agent_ids:
+        r = subprocess.run(
+            [cli, "agent", "archive", "--home", home, aid],
+            capture_output=True, text=True, timeout=20,
+        )
+        if r.returncode == 0:
+            archived_agents.append(aid)
+
+    remaining_agents = _paseo_json_list(cli, home, "agent")
+    workspaces = _paseo_json_list(cli, home, "workspace")
+    if remaining_agents is None or workspaces is None:
+        return {
+            "ok": False,
+            "archived_agents": archived_agents,
+            "archived_workspaces": archived_workspaces,
+            "error": "failed to list agents or workspaces after archiving smoke agents",
+        }
+
+    for ws in workspaces:
+        ws_id = str(ws.get("workspaceId") or ws.get("id") or "").strip()
+        if not ws_id or not _is_smoke_workspace(ws):
+            continue
+        if any(str(a.get("workspaceId") or "").strip() == ws_id for a in remaining_agents):
+            continue
+        r = subprocess.run(
+            [cli, "workspace", "archive", "--home", home, ws_id],
+            capture_output=True, text=True, timeout=20,
+        )
+        if r.returncode == 0:
+            archived_workspaces.append(ws_id)
+
+    return {
+        "ok": agents_before is not None,
+        "archived_agents": archived_agents,
+        "archived_workspaces": archived_workspaces,
+    }
+
+
 def _wait_reply(cli: str, home: str, aid: str, expect: str = "OK", timeout_s: int = 90) -> str:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -316,8 +408,10 @@ def run_step_b() -> dict:
         print(json.dumps(out, indent=2))
         return out
     finally:
-        if aid:
-            subprocess.run([cli, "agent", "archive", "--home", home, aid], capture_output=True, timeout=20)
+        try:
+            clean_smoke_workspaces(cli, home, extra_agent_ids=(aid,) if aid else ())
+        except Exception:
+            pass
         for p in (spawned_by, mcp_cfg, settings_cfg):
             p.unlink(missing_ok=True)
         shutil.rmtree(smoke_dir, ignore_errors=True)
@@ -326,7 +420,19 @@ def run_step_b() -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--step-a-only", action="store_true", help="Run 0-token Step A checks only")
+    ap.add_argument(
+        "--cleanup-smoke",
+        action="store_true",
+        help="Archive any leftover smoke-3p-tmp agents and empty /tmp/paseo-3p-smoke workspaces",
+    )
     args = ap.parse_args(argv)
+    if args.cleanup_smoke:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from tools import paseo_ph
+        res = clean_smoke_workspaces(paseo_ph._cli(), str(paseo_ph.home()))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     res_a = run_step_a()
     if not res_a["ok"]:
         return 1
