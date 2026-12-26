@@ -90,11 +90,70 @@ def _parse_dt(val: Any) -> dt.datetime | None:
         return None
 
 
+_PROVIDER_LABELS = {
+    "fal": "fal.ai",
+    "openrouter": "OpenRouter",
+    "gemini": "Gemini API",
+    "elevenlabs": "ElevenLabs",
+    "runpod": "RunPod",
+}
+_SNAP_META_KEYS = frozenset({"at", "ts", "observed_at", "providers", "provider", "balance", "balance_usd", "label", "unit", "currency"})
+
+
+def _record_provider_entry(
+    latest: dict[str, dict[str, Any]],
+    pid: str,
+    info: dict[str, Any],
+    ts: str | None,
+) -> None:
+    key = str(pid).strip().lower()[:40]
+    if not key:
+        return
+    label = str(info.get("label") or _PROVIDER_LABELS.get(key) or pid)[:80]
+    unit = str(info.get("unit") or info.get("currency") or "usd").strip().lower()[:24] or "usd"
+    if info.get("ok") is False:
+        latest[key] = {
+            "id": key,
+            "label": label,
+            "balance": None,
+            "unit": unit,
+            "freshness": "unknown",
+            "read_at": ts,
+            "note": "snapshots.jsonl (read failed)",
+        }
+        return
+    bal = info.get("balance_usd")
+    if bal is None:
+        bal = info.get("balance")
+    if isinstance(bal, (int, float)) and not isinstance(bal, bool):
+        latest[key] = {
+            "id": key,
+            "label": label,
+            "balance": round(float(bal), 4),
+            "unit": unit,
+            "freshness": "read_at" if ts else "unknown",
+            "read_at": ts,
+            "note": "snapshots.jsonl",
+        }
+    else:
+        latest[key] = {
+            "id": key,
+            "label": label,
+            "balance": None,
+            "unit": unit,
+            "freshness": "unknown",
+            "read_at": ts,
+            "note": "snapshots.jsonl (missing balance)",
+        }
+
+
 def _read_provider_snapshots(snapshots_path: Path) -> list[dict[str, Any]]:
     """Read latest per-provider balance from state/spend_guard/snapshots.jsonl.
 
-    Never emits 0 for an unreadable or missing provider balance: uses balance=None
-    and freshness='unknown' instead.
+    Supports the live top-level shape (`{"at": ..., "openrouter": {"ok": true, "balance": ...},
+    "fal": {"ok": true, "balance": ...}}`) as well as nested `providers` / `provider` entries.
+    Never emits 0 for an unreadable, failed (`ok: false`), or missing provider balance:
+    uses balance=None and freshness='unknown' instead.
     """
     latest: dict[str, dict[str, Any]] = {}
     if snapshots_path.is_file():
@@ -112,39 +171,22 @@ def _read_provider_snapshots(snapshots_path: Path) -> list[dict[str, Any]]:
             if not isinstance(rec, dict):
                 continue
             ts = _iso_z(rec.get("ts") or rec.get("at") or rec.get("observed_at"))
+            matched_nested = False
             providers_map = rec.get("providers") if isinstance(rec.get("providers"), dict) else None
             if providers_map:
+                matched_nested = True
                 for pid, info in providers_map.items():
-                    if not isinstance(info, dict):
-                        continue
-                    bal = info.get("balance_usd")
-                    if bal is None:
-                        bal = info.get("balance")
-                    if isinstance(bal, (int, float)) and not isinstance(bal, bool):
-                        latest[str(pid).lower()[:40]] = {
-                            "id": str(pid).lower()[:40],
-                            "label": str(info.get("label") or pid)[:80],
-                            "balance": round(float(bal), 4),
-                            "unit": str(info.get("unit") or "usd")[:24],
-                            "freshness": "read_at" if ts else "unknown",
-                            "read_at": ts,
-                            "note": "snapshots.jsonl",
-                        }
+                    if isinstance(info, dict):
+                        _record_provider_entry(latest, str(pid), info, ts)
             elif rec.get("provider"):
-                pid = str(rec["provider"]).lower()[:40]
-                bal = rec.get("balance_usd")
-                if bal is None:
-                    bal = rec.get("balance")
-                if isinstance(bal, (int, float)) and not isinstance(bal, bool):
-                    latest[pid] = {
-                        "id": pid,
-                        "label": str(rec.get("label") or pid)[:80],
-                        "balance": round(float(bal), 4),
-                        "unit": str(rec.get("unit") or "usd")[:24],
-                        "freshness": "read_at" if ts else "unknown",
-                        "read_at": ts,
-                        "note": "snapshots.jsonl",
-                    }
+                matched_nested = True
+                _record_provider_entry(latest, str(rec["provider"]), rec, ts)
+            if not matched_nested:
+                for key, val in rec.items():
+                    if key in _SNAP_META_KEYS or not isinstance(val, dict):
+                        continue
+                    if "ok" in val or "balance" in val or "balance_usd" in val:
+                        _record_provider_entry(latest, str(key), val, ts)
     # Ensure core providers always appear explicitly (unknown if no balance feed exists).
     for pid, label in (("fal", "fal.ai"), ("openrouter", "OpenRouter"), ("gemini", "Gemini API")):
         if pid not in latest:
@@ -441,32 +483,35 @@ def _build_tokens(conn, *, now: dt.datetime) -> dict[str, Any]:
         if not _is_missing_table(exc):
             pass
 
-    # Include today's raw token_usage rows if rollups haven't covered today yet.
+    # Include all unrolled raw token_usage days in [d_30..d_today] without double-counting
+    # dates already present in token_daily_rollups.
     rolled_days = {r["date_bkk"] for r in raw_rows}
-    if d_today not in rolled_days:
-        try:
-            r_today = conn.execute(
-                "SELECT host, app, model, lane, COUNT(*) AS calls, "
-                "COALESCE(SUM(input_tokens),0) AS input_tokens, "
-                "COALESCE(SUM(cache_write_tokens),0) AS cache_write_tokens, "
-                "COALESCE(SUM(cache_read_tokens),0) AS cache_read_tokens, "
-                "COALESCE(SUM(output_tokens),0) AS output_tokens, "
-                "COALESCE(SUM(thinking_tokens),0) AS thinking_tokens "
-                "FROM token_usage WHERE date_bkk = ? GROUP BY host, app, model, lane",
-                (d_today,),
-            ).fetchall()
-            ready = True
-            for r in r_today:
-                raw_rows.append({
-                    "date_bkk": d_today,
-                    "host": r["host"], "app": r["app"], "model": r["model"], "lane": r["lane"],
-                    "calls": r["calls"], "input_tokens": r["input_tokens"],
-                    "cache_write_tokens": r["cache_write_tokens"], "cache_read_tokens": r["cache_read_tokens"],
-                    "output_tokens": r["output_tokens"], "thinking_tokens": r["thinking_tokens"],
-                })
-        except Exception as exc:
-            if not _is_missing_table(exc):
-                pass
+    try:
+        r_raw = conn.execute(
+            "SELECT date_bkk, host, app, model, lane, COUNT(*) AS calls, "
+            "COALESCE(SUM(input_tokens),0) AS input_tokens, "
+            "COALESCE(SUM(cache_write_tokens),0) AS cache_write_tokens, "
+            "COALESCE(SUM(cache_read_tokens),0) AS cache_read_tokens, "
+            "COALESCE(SUM(output_tokens),0) AS output_tokens, "
+            "COALESCE(SUM(thinking_tokens),0) AS thinking_tokens "
+            "FROM token_usage WHERE date_bkk >= ? GROUP BY date_bkk, host, app, model, lane",
+            (d_30,),
+        ).fetchall()
+        ready = True
+        for r in r_raw:
+            day_key = str(r["date_bkk"])[:10]
+            if day_key in rolled_days:
+                continue
+            raw_rows.append({
+                "date_bkk": day_key,
+                "host": r["host"], "app": r["app"], "model": r["model"], "lane": r["lane"],
+                "calls": r["calls"], "input_tokens": r["input_tokens"],
+                "cache_write_tokens": r["cache_write_tokens"], "cache_read_tokens": r["cache_read_tokens"],
+                "output_tokens": r["output_tokens"], "thinking_tokens": r["thinking_tokens"],
+            })
+    except Exception as exc:
+        if not _is_missing_table(exc):
+            pass
 
     health_by_host: dict[str, dict[str, Any]] = {}
     try:
