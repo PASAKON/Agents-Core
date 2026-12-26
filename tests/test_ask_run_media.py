@@ -1142,6 +1142,30 @@ def test_wait_strips_hidden_characters_from_names_and_notes(mhub, capsys):
     assert rc == 0 and "picked: A (ab.png) · note: xy\n" in out
 
 
+def test_wait_preserves_multiline_timestamped_review_note(mhub, capsys):
+    raw_note = (
+        "[0:18.6] เสียงเบานิดนึง\n"
+        "[0:43.9] ตัดช่วงเงียบออก\r\n"
+        "\u200b\n"
+        "[1:05.2] ซับ\u200bขึ้นช้า\u2028"
+        "[1:32.0] จบสวยดี"
+    )
+    expected_note = (
+        "[0:18.6] เสียงเบานิดนึง\n"
+        "[0:43.9] ตัดช่วงเงียบออก\n"
+        "[1:05.2] ซับขึ้นช้า\n"
+        "[1:32.0] จบสวยดี"
+    )
+
+    rc1, out1 = _wait(mhub, capsys, _media_record(1, {"choice": 1, "label": "แก้", "text": raw_note}))
+    assert rc1 == 0
+    assert f"picked: แก้ · note: {expected_note}\n" in out1
+
+    rc2, out2 = _wait(mhub, capsys, _media_record(3, {"redo": True, "picks": [], "picked": [], "text": raw_note}))
+    assert rc2 == 0
+    assert f"picked: none · note: {expected_note}\n" in out2
+
+
 def test_wait_json_keeps_picks_picked_names_and_redo(mhub, capsys):
     rec = _media_record(3, {"picks": [1], "picked": ["B"], "picked_names": ["b.png"], "redo": False, "text": None})
     rc, out = _wait(mhub, capsys, rec, "--json")
