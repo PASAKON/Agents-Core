@@ -35,6 +35,9 @@ from tools import tiktok_post
 DAILY_CAP = 3
 TH_TZ = ZoneInfo("Asia/Bangkok")
 DEFAULT_LEDGER = ROOT / "state" / "tiktok-story" / "ledger.jsonl"
+DEFAULT_CONFIG = ROOT / "config" / "tiktok-story.yaml"
+_RELEASED_STATUSES = frozenset({"init_rejected", "released"})
+_INIT_REJECT_CODES = frozenset({400, 401, 403, 404})
 
 POST_URL_RE = re.compile(
     r"^https://www\.tiktok\.com/@(?P<handle>[A-Za-z0-9_.-]+)/(?P<kind>video|photo)/(?P<post_id>[0-9]+)(?:\?.*)?$"
@@ -157,12 +160,60 @@ def _collapse_entries(rows: list[dict]) -> list[dict]:
     return list(by_id.values())
 
 
+def _load_verified_url_prefixes(config_path: Path = DEFAULT_CONFIG) -> set[str]:
+    """Read `verified_url_prefixes` from YAML using stdlib only (no PyYAML dependency)."""
+    if not config_path.is_file():
+        return set()
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError:
+        return set()
+    prefixes: set[str] = set()
+    in_list = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        stripped = line.strip()
+        if stripped.startswith("verified_url_prefixes:"):
+            rest = stripped.split(":", 1)[1].strip()
+            if rest.startswith("[") and rest.endswith("]"):
+                inner = rest[1:-1].strip()
+                if inner:
+                    for item in inner.split(","):
+                        val = item.strip().strip('"').strip("'").rstrip("/")
+                        if val:
+                            prefixes.add(val)
+                in_list = False
+            else:
+                in_list = True
+            continue
+        if in_list:
+            if stripped.startswith("- "):
+                val = stripped[2:].strip().strip('"').strip("'").rstrip("/")
+                if val:
+                    prefixes.add(val)
+            else:
+                in_list = False
+    return prefixes
+
+
+def _is_released_entry(entry: dict) -> bool:
+    status = str(entry.get("status") or "")
+    if status in _RELEASED_STATUSES:
+        return True
+    if status == "unknown_error" and "code=url_ownership_unverified" in str(entry.get("error") or ""):
+        return True
+    return False
+
+
 def _count_today(rows: list[dict], account: str, day: str) -> int:
     entries = _collapse_entries(rows)
     return sum(
         1 for e in entries
         if str(e.get("account") or "").lower() == account.lower()
         and thai_day(_parse_iso(e["ts"])) == day
+        and not _is_released_entry(e)
     )
 
 
@@ -199,6 +250,8 @@ def cmd_image(
     description: str = "",
     go: bool = False,
     ledger_path: Path = DEFAULT_LEDGER,
+    media_base_url: str = tiktok_post.DEFAULT_MEDIA_BASE_URL,
+    config_path: Path | None = None,
     post_photo_fn: Callable | None = None,
     clock_fn: Callable[[], datetime] = _now_utc,
 ) -> dict:
@@ -209,6 +262,10 @@ def cmd_image(
         p = Path(img)
         if not p.is_file():
             raise Refused(f"image file not found: {img}")
+
+    norm_base = str(media_base_url or "").strip().rstrip("/")
+    eff_cfg = config_path if config_path is not None else DEFAULT_CONFIG
+    prefix_verified = norm_base in _load_verified_url_prefixes(eff_cfg)
 
     now = clock_fn()
     day = thai_day(now)
@@ -222,11 +279,16 @@ def cmd_image(
             "thai_day": day,
             "used_today": used,
             "cap": DAILY_CAP,
+            "prefix_verified": prefix_verified,
             "warning": DRAFT_WARN,
             "sent": False,
         }
         if not go:
             return plan
+        if (config_path is not None or post_photo_fn is None) and not prefix_verified:
+            raise Refused(
+                f"media URL prefix is not verified in config/tiktok-story.yaml: {norm_base}"
+            )
         if used >= DAILY_CAP:
             raise Refused(f"daily cap reached for @{acc} on {day} TH ({used}/{DAILY_CAP})")
 
@@ -259,21 +321,33 @@ def cmd_image(
         if post_photo_fn is None:
             send_kw["pipe_id"] = "tiktok_story"
             send_kw["verify_creator"] = True
+            send_kw["base_url"] = norm_base
         publish_id, final_data, n_images = sender(
             acc,
             images,
             **send_kw,
         )
     except Exception as exc:
+        is_init_reject = isinstance(
+            exc,
+            (tiktok_post.TikTokUrlOwnershipError, tiktok_post.TikTokConfigError),
+        ) or (
+            isinstance(exc, tiktok_post.TikTokAPIError)
+            and getattr(exc, "status_code", None) in _INIT_REJECT_CODES
+        )
         with _ledger_lock(ledger_path):
             _append_ledger(ledger_path, {
                 "id": entry_id,
                 "account": acc,
                 "kind": "image",
-                "status": "unknown_error",
+                "status": "init_rejected" if is_init_reject else "unknown_error",
                 "error": str(exc)[:200],
                 "ts": _now_utc().isoformat(),
             })
+        if is_init_reject:
+            raise Refused(
+                f"post_photo rejected at init for {entry_id} (slot released): {exc}"
+            ) from exc
         raise Refused(f"post_photo failed for {entry_id} (counted against cap): {exc}") from exc
 
     status_str = str((final_data or {}).get("status") or "UNKNOWN")
