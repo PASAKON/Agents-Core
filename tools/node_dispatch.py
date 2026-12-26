@@ -2018,7 +2018,8 @@ def _shadow_apply_model(room_id: str, provider: str, model_id: str, effort: str)
     try:
         r = subprocess.run(
             [node, str(SHADOW_SET_MODEL_HELPER), room_id, provider, model_id, effort, "--cli", cli],
-            capture_output=True, text=True, timeout=20, env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, env=env, stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise Failure(f"shadow_set_model helper failed: {type(exc).__name__}") from exc

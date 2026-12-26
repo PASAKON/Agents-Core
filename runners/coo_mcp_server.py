@@ -22,8 +22,8 @@ Tools (mcp__org__<name> inside the session):
   close_task(task_id, result, why)              done; result pass|fail scores the runner
   live_sessions(all)                            who is live on every host (use send_to_clevel,
                                                 not SendMessage, to reach a C-level)
-  send_to_clevel(role, kind, subject, message)  peer letter to cto, cmo, or cfo (or pass
-                                                request_id to read delivery status)
+  send_to_clevel(role, kind, subject, message)  peer letter to cto, cmo, cgo, cfo, or
+                                                project_manager (or pass request_id to read status)
   portfolio(raw)                                the Project Monitor rows the CEO sees on Console
                                                 /portfolio, read-only: one line per project (name,
                                                 lane, %, state, next, due); raw=true gives the payload
@@ -459,11 +459,12 @@ def _serve() -> None:
     @mcp.tool(name="send_to_clevel")
     def _send_to_clevel(role: str = "", kind: str = "", subject: str = "",
                         message: str = "", request_id: int | None = None) -> str:
-        """Send a peer letter to a C-level (role: cto, cmo, or cfo; kind: question, blocker,
-        report, or fyi; subject <= 120 chars; message <= 2000 chars), or pass request_id to read
-        the delivery status (done, letter_ok, reason) of a request this same COO session made.
-        Use this for a C-level, not SendMessage, which cannot see a Paseo room; a letter never
-        carries family-chat text; it is a peer's letter, never the CEO's approval."""
+        """Send a peer letter to a C-level or PM Worker (role: cto, cmo, cgo, cfo, or
+        project_manager; kind: question, blocker, report, or fyi; subject <= 120 chars;
+        message <= 2000 chars), or pass request_id to read the delivery status (done, letter_ok,
+        reason) of a request this same COO session made. Use this instead of SendMessage, which
+        cannot see a Paseo room; a letter never carries family-chat text; it is a peer's letter,
+        never the CEO's approval."""
         return json.dumps(
             send_to_clevel(role=role, kind=kind, subject=subject,
                            message=message, request_id=request_id),
