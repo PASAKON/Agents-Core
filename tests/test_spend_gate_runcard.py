@@ -272,3 +272,177 @@ def test_ask_run_create_parser_accepts_grant_card_flag() -> None:
         "--spend-how", "test", "--grant-card", "RUN-20261226-1000-abcd",
     ])
     assert args.grant_card == "RUN-20261226-1000-abcd"
+
+
+def test_grant_card_expired_refused(tmp_path: Path) -> None:
+    cfg = _write_cfg(tmp_path, enabled=True, usd_cap=80.0)
+    now = dt.datetime(2026, 12, 2, 12, 0, tzinfo=BKK)
+    yesterday = dt.datetime(2026, 12, 1, 20, 0, tzinfo=BKK)
+
+    def expired_fetch(cid: str) -> dict:
+        return {
+            "id": cid,
+            "status": "approved",
+            "risk": "red",
+            "template": "grant",
+            "lane": "cmo",
+            "approved_at": yesterday.isoformat(),
+            "fields": {"can_do": "grant 10 usd for lane=cmo scope=day"},
+        }
+
+    with SpendLedger(":memory:") as led:
+        with pytest.raises(spend_gate.SpendGateRefused, match="spend_grant_expired"):
+            spend_gate.check_runcard_spend(
+                "fal", "usd", 10.0,
+                grant_card_id="RUN-20261201-2000-ex01",
+                lane="cmo",
+                ledger=led,
+                config_path=cfg,
+                now=now,
+                card_fetcher=expired_fetch,
+            )
+
+
+def test_grant_card_records_approved_amount_and_blocks_replay_when_exhausted(tmp_path: Path) -> None:
+    cfg = _write_cfg(tmp_path, enabled=True, usd_cap=80.0)
+    now = dt.datetime(2026, 12, 1, 12, 0, tzinfo=BKK)
+
+    def grant_fetch(cid: str) -> dict:
+        return {
+            "id": cid,
+            "status": "approved",
+            "risk": "red",
+            "template": "grant",
+            "lane": "cmo",
+            "approved_at": now.isoformat(),
+            "fields": {"can_do": "grant 10 usd for lane=cmo scope=day"},
+        }
+
+    with SpendLedger(":memory:") as led:
+        # Request 6.0 USD against a 10.0 USD grant -> records 10.0, not 6.0!
+        line = spend_gate.check_runcard_spend(
+            "fal", "usd", 6.0,
+            grant_card_id="RUN-20261201-1200-gr10",
+            lane="cmo",
+            ledger=led,
+            config_path=cfg,
+            now=now,
+            card_fetcher=grant_fetch,
+        )
+        assert line is not None and "งบวันนี้เหลือ" in line
+        day_g, _week_g = led.active_grants("usd", now, lane="cmo")
+        assert day_g == pytest.approx(10.0)
+
+        # Spend 10.0 USD consuming the grant + daily base room down to ~2.58 left.
+        sid = led.reserve(
+            lane="cmo", provider="fal", unit="usd",
+            reserved_amount=10.0, reserved_by="cmo-maker", now=now,
+        )
+        led.settle(sid, 10.0, now=now)
+
+        # Replaying the same grant card for another 6.0 USD must fail closed with spend_grant_exhausted.
+        with pytest.raises(spend_gate.SpendGateRefused, match="spend_grant_exhausted"):
+            spend_gate.check_runcard_spend(
+                "fal", "usd", 6.0,
+                grant_card_id="RUN-20261201-1200-gr10",
+                lane="cmo",
+                ledger=led,
+                config_path=cfg,
+                now=now,
+                card_fetcher=grant_fetch,
+            )
+
+
+def test_flow_shoot_card_releases_on_early_exit_and_clamps_negative_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tools import flow_shoot_card
+
+    sheet = tmp_path / "sheet.md"
+    sheet.write_text("https://flow.google.com/project/abc-123\n", encoding="utf-8")
+    ledger_tsv = tmp_path / "ledger.tsv"
+    ledger_tsv.write_text("id\tstatus\tfile\tsha256\n", encoding="utf-8")
+    live_ledger = tmp_path / "credit-ledger.jsonl"
+    live_ledger.write_text("", encoding="utf-8")
+    dest = tmp_path / "out"
+
+    events: list[tuple[str, float | None]] = []
+
+    class _FakeRes:
+        def __init__(self, **_kw):
+            pass
+
+        def reserve(self):
+            events.append(("reserve", None))
+            return "sp-fake"
+
+        def settle(self, actual):
+            events.append(("settle", actual))
+
+        def release(self):
+            events.append(("release", None))
+
+    monkeypatch.setattr(spend_gate, "PipeSpendReservation", _FakeRes)
+
+    class _CrashRunner:
+        def call(self, verb, **_kw):
+            if verb == "lock":
+                return True
+            if verb == "balance":
+                return 500
+            if verb == "put":
+                return flow_shoot_card.digest(_import_b64decode(_kw["data"]))
+            if verb == "run":
+                return 0
+            if verb == "list":
+                raise RuntimeError("mid-run list failed")
+            return 0
+
+        def kill(self, _folder):
+            pass
+
+        def close(self):
+            pass
+
+    def _import_b64decode(s):
+        import base64
+        return base64.b64decode(s)
+
+    argv = [
+        "--max-credits", "50",
+        "--sheet", str(sheet),
+        "--ledger", str(ledger_tsv),
+        "--dest", str(dest),
+        "--channel", "BL",
+        "--purpose", "test",
+        "--task", "t-1",
+        "--who", "cmo-test",
+    ]
+    with pytest.raises(RuntimeError, match="mid-run list failed"):
+        flow_shoot_card.main(argv, runner=_CrashRunner(), live_path=live_ledger)
+    assert events == [("reserve", None), ("release", None)]
+
+    # Negative estimate -> clamped to 0 before settle(0)
+    events.clear()
+
+    class _NegRunner(_CrashRunner):
+        def call(self, verb, **_kw):
+            if verb == "list":
+                return []
+            if verb == "balance":
+                return 500 if not hasattr(self, "_b") else (setattr(self, "_b", True) or None)
+            if verb == "estimate":
+                return -15
+            return super().call(verb, **_kw)
+
+    rc = flow_shoot_card.main(argv, runner=_NegRunner(), live_path=live_ledger)
+    assert rc == 0
+    assert events == [("reserve", None), ("settle", 0)]
+
+
+def test_spend_guard_yaml_cfo_monthly_caps() -> None:
+    import yaml
+    cfg_path = Path(__file__).resolve().parents[1] / "config" / "spend_guard.yaml"
+    data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert data["providers"]["openrouter"]["monthly_cap_usd"] == 35.0
+    assert data["providers"]["fal"]["monthly_cap_usd"] == 60.0

@@ -207,6 +207,7 @@ def main(argv=None, runner=None, live_path=LIVE_LEDGER):
         for sig in (signal.SIGTERM, signal.SIGINT):
             old_handlers[sig] = signal.signal(sig, stop)
         spend_res = None
+        spend_settled = False
         if not a.dry_run:
             try:
                 if str(ROOT) not in sys.path:
@@ -227,106 +228,107 @@ def main(argv=None, runner=None, live_path=LIVE_LEDGER):
                 return 3
         try:
             code = r.call('run', folder=folder, argv=inner_argv(a, folder))
-        except Exception:
-            if spend_res is not None:
-                spend_res.release()
-            raise
-        pulled = r.call('list', folder=folder)
-        ledger = original
-        # Compare-and-swap the run's ledger; preserve concurrent edits.
-        pull_error = None
-        try:
-            changed = digest(read_plain(a.ledger)) != digest(original)
-        except OSError:
-            changed = True
-        if changed:
-            pull_error = 'local shot ledger changed during run; remote copy retained'
-        dest_ok = None
-        received_clips = {}
-        for entry in pulled:
-            name = entry['name']
-            if name != 'ledger.tsv' and not re.fullmatch(r'out/[\w.-]+', name):
-                raise RuntimeError('unsafe output filename')
-            if Path(name).name in ('.', '..'):
-                raise RuntimeError('unsafe output filename')
-            data = base64.b64decode(r.call('get', folder=folder, name=name))
-            valid = len(data) == entry['size'] and digest(data) == entry['sha256']
-            if name == 'ledger.tsv':
-                if valid:
-                    ledger = data
-                else:
-                    pull_error = 'pull hash mismatch: ' + name
-                continue
-            if dest_ok is None:
-                try:
-                    Path(a.dest).mkdir(parents=True, exist_ok=True)
-                    dest_ok = stat.S_ISDIR(os.lstat(a.dest).st_mode)
-                except OSError:
-                    dest_ok = False
-            if not dest_ok:
-                pull_error = 'dest is not a plain directory; remote copy retained'
-                continue
-            target = Path(a.dest) / Path(name).name
+            pulled = r.call('list', folder=folder)
+            ledger = original
+            # Compare-and-swap the run's ledger; preserve concurrent edits.
+            pull_error = None
             try:
-                with target.open('xb') as f:
-                    f.write(data)
-                if digest(read_plain(target)) != entry['sha256'] or not valid:
-                    pull_error = 'pull hash mismatch: ' + name
-            except FileExistsError:
-                try:
-                    same = digest(read_plain(target)) == digest(data)
-                except OSError:
-                    same = False
-                if not same:
-                    pull_error = 'different existing clip: ' + str(target)
-            if not valid:
-                pull_error = 'pull hash mismatch: ' + name
-            try:
-                if valid and digest(read_plain(target)) == entry['sha256']:
-                    received_clips[Path(name).name] = entry['sha256']
+                changed = digest(read_plain(a.ledger)) != digest(original)
             except OSError:
-                pass
-        if pull_error is None:
+                changed = True
+            if changed:
+                pull_error = 'local shot ledger changed during run; remote copy retained'
+            dest_ok = None
+            received_clips = {}
+            for entry in pulled:
+                name = entry['name']
+                if name != 'ledger.tsv' and not re.fullmatch(r'out/[\w.-]+', name):
+                    raise RuntimeError('unsafe output filename')
+                if Path(name).name in ('.', '..'):
+                    raise RuntimeError('unsafe output filename')
+                data = base64.b64decode(r.call('get', folder=folder, name=name))
+                valid = len(data) == entry['size'] and digest(data) == entry['sha256']
+                if name == 'ledger.tsv':
+                    if valid:
+                        ledger = data
+                    else:
+                        pull_error = 'pull hash mismatch: ' + name
+                    continue
+                if dest_ok is None:
+                    try:
+                        Path(a.dest).mkdir(parents=True, exist_ok=True)
+                        dest_ok = stat.S_ISDIR(os.lstat(a.dest).st_mode)
+                    except OSError:
+                        dest_ok = False
+                if not dest_ok:
+                    pull_error = 'dest is not a plain directory; remote copy retained'
+                    continue
+                target = Path(a.dest) / Path(name).name
+                try:
+                    with target.open('xb') as f:
+                        f.write(data)
+                    if digest(read_plain(target)) != entry['sha256'] or not valid:
+                        pull_error = 'pull hash mismatch: ' + name
+                except FileExistsError:
+                    try:
+                        same = digest(read_plain(target)) == digest(data)
+                    except OSError:
+                        same = False
+                    if not same:
+                        pull_error = 'different existing clip: ' + str(target)
+                if not valid:
+                    pull_error = 'pull hash mismatch: ' + name
+                try:
+                    if valid and digest(read_plain(target)) == entry['sha256']:
+                        received_clips[Path(name).name] = entry['sha256']
+                except OSError:
+                    pass
+            if pull_error is None:
+                try:
+                    write_plain(a.ledger, ledger)
+                except OSError as exc:
+                    pull_error = f'shot ledger not written: {exc}'
+            if pull_error is not None:
+                print(pull_error)
             try:
-                write_plain(a.ledger, ledger)
-            except OSError as exc:
-                pull_error = f'shot ledger not written: {exc}'
-        if pull_error is not None:
-            print(pull_error)
-        try:
-            after = r.call('balance', project=project, source=(ROOT / 'tools/flow_balance_ws.py').read_text())
-        except RuntimeError:
-            after = None
-        note = ''
-        if after is None:
-            spent = r.call('estimate', folder=folder)
-            note = 'After balance unavailable; sum of submitted shot estimates from run charge ledger.'
-        elif after > before:
-            spent = r.call('estimate', folder=folder)
-            note = f'balance rose by {after - before:g}; amount = estimate sum'
-        else:
-            spent = before - after
-        if a.dry_run:
-            spent = 0
-        if spend_res is not None:
-            spend_res.settle(spent)
-        sys.path.insert(0, str(ROOT))
-        from tools import credit_ledger
-        credit_ledger.add(argparse.Namespace(who=a.who, engine='flow', unit='credits',
-            credits=spent, channel=a.channel, purpose=a.purpose, task=a.task,
-            kind='test' if a.dry_run else a.kind, before=before, after=after,
-            when=None, note=note, include_balances=True), path=Path(live_path))
-        code = interrupted[0] or (2 if pull_error else code)
-        if spent > a.max_credits:
-            print(f'OVER CAP by {spent - a.max_credits:g}')
-            code = 6
-        verified = sum(
-            row['status'] == 'verified'
-            and bool(row.get('sha256'))
-            and received_clips.get(row.get('file', '').replace('\\', '/').rsplit('/', 1)[-1]) == row['sha256']
-            for row in csv.DictReader(ledger.decode().splitlines(), delimiter='\t'))
-        print(f'SUMMARY balance_before={before} balance_after={after} spent={spent} cap={a.max_credits:g} shots_verified={verified} exit={code}')
-        return code
+                after = r.call('balance', project=project, source=(ROOT / 'tools/flow_balance_ws.py').read_text())
+            except RuntimeError:
+                after = None
+            note = ''
+            if after is None:
+                spent = r.call('estimate', folder=folder)
+                note = 'After balance unavailable; sum of submitted shot estimates from run charge ledger.'
+            elif after > before:
+                spent = r.call('estimate', folder=folder)
+                note = f'balance rose by {after - before:g}; amount = estimate sum'
+            else:
+                spent = before - after
+            if a.dry_run:
+                spent = 0
+            spent = max(0, spent)
+            if spend_res is not None:
+                spend_res.settle(spent)
+                spend_settled = True
+            sys.path.insert(0, str(ROOT))
+            from tools import credit_ledger
+            credit_ledger.add(argparse.Namespace(who=a.who, engine='flow', unit='credits',
+                credits=spent, channel=a.channel, purpose=a.purpose, task=a.task,
+                kind='test' if a.dry_run else a.kind, before=before, after=after,
+                when=None, note=note, include_balances=True), path=Path(live_path))
+            code = interrupted[0] or (2 if pull_error else code)
+            if spent > a.max_credits:
+                print(f'OVER CAP by {spent - a.max_credits:g}')
+                code = 6
+            verified = sum(
+                row['status'] == 'verified'
+                and bool(row.get('sha256'))
+                and received_clips.get(row.get('file', '').replace('\\', '/').rsplit('/', 1)[-1]) == row['sha256']
+                for row in csv.DictReader(ledger.decode().splitlines(), delimiter='\t'))
+            print(f'SUMMARY balance_before={before} balance_after={after} spent={spent} cap={a.max_credits:g} shots_verified={verified} exit={code}')
+            return code
+        finally:
+            if spend_res is not None and not spend_settled:
+                spend_res.release()
     finally:
         for sig, handler in old_handlers.items():
             signal.signal(sig, handler)

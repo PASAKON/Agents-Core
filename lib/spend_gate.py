@@ -206,6 +206,83 @@ def _infer_actor(reserved_by: str | None = None, env: dict[str, str] | os._Envir
     return f"{role}-{sid}"
 
 
+def _parse_iso_dt(val: Any) -> dt.datetime | None:
+    if isinstance(val, dt.datetime):
+        return val if val.tzinfo else val.replace(tzinfo=dt.timezone.utc)
+    raw = str(val or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_grant_meta(
+    rec: dict[str, Any],
+    *,
+    fallback_amount: float,
+    fallback_lane: str,
+    fallback_time: dt.datetime,
+) -> tuple[float, str, str, dt.datetime]:
+    """Extract (amount, scope, lane, approved_at) from a verified Run Inbox grant card."""
+    raw_fields = rec.get("fields")
+    fields: dict[str, Any] = {}
+    if isinstance(raw_fields, str):
+        try:
+            import json
+            parsed = json.loads(raw_fields)
+            if isinstance(parsed, dict):
+                fields = parsed
+        except ValueError:
+            fields = {}
+    elif isinstance(raw_fields, dict):
+        fields = raw_fields
+    fields_text = " ".join(str(v) for v in fields.values() if v is not None)
+    command = str(rec.get("command") or "")
+    spend = rec.get("spend") if isinstance(rec.get("spend"), dict) else {}
+
+    amount: float | None = None
+    if spend.get("cap") is not None or spend.get("amount") is not None:
+        raw_amt = spend.get("cap") if spend.get("cap") is not None else spend.get("amount")
+        try:
+            amount = float(raw_amt)
+        except (TypeError, ValueError):
+            amount = None
+    if amount is None:
+        m = re.search(r"\bgrant\s+(\d+(?:\.\d+)?)\s+[a-z_]+\b", f"{fields_text} {command}", re.IGNORECASE)
+        if m:
+            amount = float(m.group(1))
+    if amount is None:
+        m = re.search(r"--(?:amount|cap)\s+(\d+(?:\.\d+)?)\b", command, re.IGNORECASE)
+        if m:
+            amount = float(m.group(1))
+    if amount is None or amount <= 0:
+        amount = float(fallback_amount)
+
+    scope = "day"
+    ms = re.search(r"\bscope=(day|week)\b|--scope\s+(day|week)\b", f"{fields_text} {command}", re.IGNORECASE)
+    if ms:
+        scope = (ms.group(1) or ms.group(2) or "day").lower()
+
+    card_lane = str(rec.get("lane") or "").strip().lower()
+    if not card_lane:
+        ml = re.search(r"\blane=([a-z]+)\b|--lane\s+([a-z]+)\b", f"{fields_text} {command}", re.IGNORECASE)
+        if ml:
+            card_lane = (ml.group(1) or ml.group(2) or "").lower()
+    if card_lane not in ("cto", "cmo", "coo", "cfo", "cgo", "shared"):
+        card_lane = fallback_lane
+
+    approved_at = (
+        _parse_iso_dt(rec.get("approved_at"))
+        or _parse_iso_dt(rec.get("finished_at"))
+        or _parse_iso_dt(rec.get("created_at"))
+        or fallback_time
+    )
+    return amount, scope, card_lane, approved_at
+
+
 def check_runcard_spend(
     provider: str,
     unit: str,
@@ -241,49 +318,85 @@ def check_runcard_spend(
             )
         return None
 
+    cur_now = now or dt.datetime.now(dt.timezone.utc)
     eff_lane = _infer_lane(lane, env=env)
     try:
-        allowance = led.allowance(pool, month_cap, now=now, lane=eff_lane)
+        allowance = led.allowance(pool, month_cap, now=cur_now, lane=eff_lane)
+        budget_line = format_budget_line(pool, allowance)
+        if not policy.enabled:
+            return budget_line
+
+        cap_f = float(cap)
+        if cap_f > allowance.month_room + 1e-9:
+            raise SpendGateRefused(
+                f"spend_over_month_cap: cap {cap_f:g} exceeds remaining month room "
+                f"{allowance.month_room:g} for {pool}"
+            )
+
+        if cap_f > allowance.available_today + 1e-9:
+            gid = str(grant_card_id or "").strip()
+            if gid:
+                from lib.spend_ledger import SpendRuleError, day_end_bkk, week_end_bkk
+                from tools.spend_ledger import verify_grant_card
+
+                try:
+                    rec = verify_grant_card(
+                        gid,
+                        unit=pool,
+                        amount=cap_f,
+                        lane=eff_lane if eff_lane != "shared" else None,
+                        fetcher=card_fetcher,
+                    )
+                except SpendRuleError as exc:
+                    raise SpendGateRefused(
+                        f"spend_needs_grant_card: grant card verification failed ({exc})"
+                    ) from exc
+
+                grant_amount, grant_scope, grant_lane, approved_at = _parse_grant_meta(
+                    rec,
+                    fallback_amount=cap_f,
+                    fallback_lane=eff_lane,
+                    fallback_time=cur_now,
+                )
+                expires_at = day_end_bkk(approved_at) if grant_scope == "day" else week_end_bkk(approved_at)
+                if cur_now >= expires_at:
+                    raise SpendGateRefused(
+                        f"spend_grant_expired: grant card {gid} expired at {expires_at.isoformat()}"
+                    )
+                try:
+                    led.record_grant(
+                        card_id=gid,
+                        lane=grant_lane,
+                        unit=pool,
+                        amount=grant_amount,
+                        granted_at=approved_at,
+                        expires_at=expires_at,
+                        scope=grant_scope,
+                    )
+                except SpendRuleError as exc:
+                    if "duplicate grant" not in str(exc).lower():
+                        raise SpendGateRefused(
+                            f"spend_needs_grant_card: cannot record grant card ({exc})"
+                        ) from exc
+
+                allowance = led.allowance(pool, month_cap, now=cur_now, lane=eff_lane)
+                budget_line = format_budget_line(pool, allowance)
+                if cap_f > allowance.available_today + 1e-9:
+                    raise SpendGateRefused(
+                        f"spend_grant_exhausted: grant card {gid} exhausted or insufficient "
+                        f"(available {allowance.available_today:g}, need {cap_f:g} {pool})"
+                    )
+                return budget_line
+
+            raise SpendGateRefused(
+                "spend_needs_grant_card: day/week room full, raise grant card via "
+                f"tools/spend_ledger.py grant-prepare --lane {eff_lane} --unit {pool} --amount {cap_f:g}"
+            )
+
+        return budget_line
     finally:
         if should_close and hasattr(led, "close"):
             led.close()
-
-    budget_line = format_budget_line(pool, allowance)
-    if not policy.enabled:
-        return budget_line
-
-    cap_f = float(cap)
-    if cap_f > allowance.month_room + 1e-9:
-        raise SpendGateRefused(
-            f"spend_over_month_cap: cap {cap_f:g} exceeds remaining month room "
-            f"{allowance.month_room:g} for {pool}"
-        )
-
-    if cap_f > allowance.available_today + 1e-9:
-        gid = str(grant_card_id or "").strip()
-        if gid:
-            from lib.spend_ledger import SpendRuleError
-            from tools.spend_ledger import verify_grant_card
-
-            try:
-                verify_grant_card(
-                    gid,
-                    unit=pool,
-                    amount=cap_f,
-                    lane=eff_lane if eff_lane != "shared" else None,
-                    fetcher=card_fetcher,
-                )
-                return budget_line
-            except SpendRuleError as exc:
-                raise SpendGateRefused(
-                    f"spend_needs_grant_card: grant card verification failed ({exc})"
-                ) from exc
-        raise SpendGateRefused(
-            "spend_needs_grant_card: day/week room full, raise grant card via "
-            f"tools/spend_ledger.py grant-prepare --lane {eff_lane} --unit {pool} --amount {cap_f:g}"
-        )
-
-    return budget_line
 
 
 class PipeSpendReservation:
