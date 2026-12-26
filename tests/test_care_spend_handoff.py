@@ -248,6 +248,40 @@ def test_notify_spend_handoff_once_dedupes_within_cooldown(tmp_path: Path) -> No
     assert "blocker · urgent" in sent_msgs[0]
 
 
+def test_notify_spend_handoff_once_does_not_cooldown_on_failed_delivery(tmp_path: Path) -> None:
+    sf = tmp_path / "spend_handoff_fail.json"
+    calls: list[str] = []
+
+    def fail_then_ok(msg: str) -> dict[str, Any]:
+        calls.append(msg)
+        return {"ok": len(calls) > 1, "rc": 1 if len(calls) == 1 else 0}
+
+    r1 = notify_spend_handoff_once(
+        state_file=sf,
+        channel="line_oa:mooniex",
+        providers=("gemini",),
+        reason="http_402_budget_exhausted",
+        cooldown_s=3600,
+        now_ts=1000.0,
+        sender=fail_then_ok,
+    )
+    # Delivery failed -> MUST NOT write cooldown state, next call retries immediately
+    assert r1["sent"] is False and r1["deduped"] is False
+    assert not sf.exists()
+
+    r2 = notify_spend_handoff_once(
+        state_file=sf,
+        channel="line_oa:mooniex",
+        providers=("gemini",),
+        reason="http_402_budget_exhausted",
+        cooldown_s=3600,
+        now_ts=1060.0,
+        sender=fail_then_ok,
+    )
+    assert r2["sent"] is True and r2["deduped"] is False
+    assert len(calls) == 2
+
+
 def test_care_runner_leaves_row_pending_and_dedupes_handoff_alert(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -214,6 +214,9 @@ def notify_spend_handoff_once(
 
     send_fn = _default_send_coo_blocker if sender is None else sender
     delivery = send_fn(message)
+    delivered_ok = bool(delivery.get("ok")) if isinstance(delivery, Mapping) else bool(delivery)
+    if not delivered_ok:
+        return {"sent": False, "deduped": False, "key": key, "message": message, "delivery": delivery}
     state[key] = now
     _save_alert_state(sf, state)
     return {"sent": True, "deduped": False, "key": key, "message": message, "delivery": delivery}
