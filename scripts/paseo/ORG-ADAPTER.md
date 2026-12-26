@@ -120,8 +120,10 @@ On Contabo: `bash scripts/spawn-ph.sh --host mac --runner paseo --project <Name>
 
 ## Providers
 
-Claude. Codex is refused: the repo has no Codex hook file, so it would run without the secret-env guard, the
-self-repo guard, the inbox drain and the phone-only-command check.
+Claude. Codex is refused unless `<paseo home>/org-codex-ph-on` exists (`org-codex-clevel-on` for a C-level).
+`enable-codex-paseo.sh apply` sets both only after Codex itself lists the secret-env guard, the self-repo guard, the
+inbox drain and the phone-only-command check as trusted. Codex skips an untrusted hook file in silence, so the hooks
+go in its system folder: `/etc/codex`, on winbox `C:\ProgramData\OpenAI\Codex`.
 
 AGY is refused unless all of this holds: `<paseo home>/org-agy-ph-on` exists (default off) and
 `scripts/paseo/agy-hooks` (PR #1024) is present. It then gets `ORG_PASEO=1`, `--add-dir` and mode `default`
