@@ -62,6 +62,8 @@ TASK_FIELDS = ("id", "role", "title", "status", "runner", "runner_model", "repor
                "delegate_log", "created_at", "updated_at", "owner_cto")
 RESPAWN_FIELDS = frozenset({"op", "session_id", "role", "host"})
 RESPAWN_STATUS_FIELDS = frozenset({"op", "session_id", "request_id"})
+CLEVEL_LETTER_FIELDS = frozenset({"op", "session_id", "role", "kind", "subject", "message"})
+LETTER_STATUS_FIELDS = frozenset({"op", "session_id", "request_id"})
 PORTFOLIO_FIELDS = frozenset({"op", "session_id"})
 # Audit log (#38) and field notes (#24b). The caps here are mirrored in org_coo_role.sql, which
 # checks the same shapes again; tests/test_coo_gate.py reads both and keeps them equal.
@@ -448,6 +450,147 @@ def op_respawn_status(req: dict, uid: int) -> dict:
     }
 
 
+def op_clevel_letter(req: dict, uid: int, *, now=None) -> dict:
+    """Queue a peer C-level letter (#1074) for runners/coo_dispatch.py to deliver at most once.
+
+    Accepts ONLY {op, session_id, role, kind, subject, message}: no target session id, host,
+    spawn or priority. Over-limit text is Refused, never truncated silently."""
+    extra = sorted(set(req) - CLEVEL_LETTER_FIELDS)
+    if extra:
+        raise Refused(
+            "clevel_letter accepts only session_id, role, kind, subject, message "
+            f"(unexpected: {', '.join(extra)})"
+        )
+    session_id = _text(req, "session_id", 64)
+    role = _text(req, "role", 40)
+    kind = _text(req, "kind", 40)
+    raw_subject = _text(req, "subject", coo_policy.COO_LETTER_SUBJECT_MAX)
+    raw_message = _text(req, "message", coo_policy.COO_LETTER_MESSAGE_MAX)
+    try:
+        coo_policy.check_letter(role, kind)
+    except coo_policy.CooRoleRefused as e:
+        raise Refused(str(e)) from e
+    _coo_session(session_id)
+    subject = _redact(_clean(raw_subject)).strip()
+    message = _redact(_clean(raw_message)).strip()
+    if not subject:
+        raise Refused("subject is required (a non-empty string)")
+    if not message:
+        raise Refused("message is required (a non-empty string)")
+    if len(subject) > coo_policy.COO_LETTER_SUBJECT_MAX:
+        raise Refused(f"subject is longer than {coo_policy.COO_LETTER_SUBJECT_MAX} characters")
+    if len(message) > coo_policy.COO_LETTER_MESSAGE_MAX:
+        raise Refused(f"message is longer than {coo_policy.COO_LETTER_MESSAGE_MAX} characters")
+    with db.get_conn() as conn:
+        rows = [
+            dict(r) for r in conn.execute(
+                "SELECT id, kind, payload, ts FROM coo_letter_events",
+            ).fetchall()
+        ]
+        reason = coo_policy.letter_rate_limit_reason(rows, session_id, now=now)
+        if reason:
+            raise Refused(reason)
+        payload = {
+            "by_session": session_id,
+            "kind": kind,
+            "message": message,
+            "role": role,
+            "subject": subject,
+        }
+        db.log_event(conn, None, "coo_gate", "coo_letter_request", payload)
+        request_id = 0
+        for ev in conn.execute(
+            "SELECT id, payload FROM coo_letter_events WHERE kind=? ORDER BY id DESC LIMIT 20",
+            ("coo_letter_request",),
+        ).fetchall():
+            raw = ev["payload"]
+            p = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            if (
+                isinstance(p, dict)
+                and p.get("by_session") == session_id
+                and p.get("role") == role
+                and p.get("kind") == kind
+                and p.get("subject") == subject
+                and p.get("message") == message
+            ):
+                request_id = int(ev["id"])
+                break
+    return {"request_id": request_id, "role": role, "queued": True}
+
+
+def op_letter_status(req: dict, uid: int) -> dict:
+    """Read the dispatcher's coo_letter_done event for a request this same COO session made."""
+    extra = sorted(set(req) - LETTER_STATUS_FIELDS)
+    if extra:
+        raise Refused(
+            f"letter_status accepts only request_id, session_id (unexpected: {', '.join(extra)})"
+        )
+    session_id = _text(req, "session_id", 64)
+    _coo_session(session_id)
+    request_id = req.get("request_id")
+    if isinstance(request_id, bool) or not isinstance(request_id, int) or request_id < 1:
+        raise Refused("request_id must be a positive integer")
+    with db.get_conn() as conn:
+        req_row = conn.execute(
+            "SELECT id, payload, ts FROM coo_letter_events WHERE id=? AND kind=?",
+            (request_id, "coo_letter_request"),
+        ).fetchone()
+        if req_row is None:
+            raise Refused(f"letter request {request_id} not found")
+        raw_req = req_row["payload"]
+        try:
+            req_payload = json.loads(raw_req) if isinstance(raw_req, str) else (raw_req or {})
+        except ValueError:
+            req_payload = {}
+        if not isinstance(req_payload, dict) or req_payload.get("by_session") != session_id:
+            raise Refused(f"letter request {request_id} not found")
+        done_rows = conn.execute(
+            "SELECT id, payload, ts FROM coo_letter_events WHERE kind=? AND id>? ORDER BY id ASC",
+            ("coo_letter_done", request_id),
+        ).fetchall()
+    for row in done_rows:
+        raw_done = row["payload"]
+        try:
+            done_payload = json.loads(raw_done) if isinstance(raw_done, str) else (raw_done or {})
+        except ValueError:
+            continue
+        if not isinstance(done_payload, dict):
+            continue
+        if done_payload.get("request_id") == request_id:
+            return {
+                "request_id": request_id,
+                "done": True,
+                "letter_ok": bool(done_payload.get("ok")),
+                "reason": str(done_payload.get("reason") or ""),
+            }
+    return {
+        "request_id": request_id,
+        "done": False,
+    }
+
+
+_LETTER_AUDIT_TOOLS = frozenset({"send_to_clevel", "mcp__org__send_to_clevel", "clevel_letter"})
+
+
+def _audit_input(tool: str, raw: str) -> str:
+    """Clean, redact and cap a tool input for coo_audit, omitting a C-level letter's message body."""
+    cleaned = _clean(raw)
+    if tool in _LETTER_AUDIT_TOOLS or tool.endswith("__send_to_clevel"):
+        try:
+            parsed = json.loads(cleaned)
+        except ValueError:
+            return "<clevel_letter input omitted>"
+        if isinstance(parsed, dict):
+            slim = {k: v for k, v in parsed.items() if k != "message"}
+            if "message" in parsed:
+                msg = parsed["message"]
+                slim["message_chars"] = len(msg) if isinstance(msg, str) else 0
+            cleaned = json.dumps(slim, ensure_ascii=False, default=str)
+        else:
+            return "<clevel_letter input omitted>"
+    return _redact(cleaned)[:MAX_AUDIT_INPUT]
+
+
 def op_audit_append(req: dict, uid: int, *, now: float | None = None) -> dict:
     """Append one row to the COO's audit log (#38): which tool it ran, with what input, and whether it
     worked. Fed by scripts/coo-audit-hook.py from the COO's own Claude Code settings. Accepts ONLY
@@ -468,9 +611,9 @@ def op_audit_append(req: dict, uid: int, *, now: float | None = None) -> dict:
     if _over_cap("audit", session_id, AUDIT_MAX_PER_HOUR, now):
         raise Refused(f"audit rate cap: at most {AUDIT_MAX_PER_HOUR} rows per session per hour")
     # Redact the whole text and cut after: cutting first could leave half a key at the edge, short
-    # enough to slip under the length rule in _redact.
+    # enough to slip under the length rule in _redact. Full C-level letter bodies are omitted.
     payload = {"session_id": session_id, "tool": tool,
-               "input": _redact(_clean(req["input"]))[:MAX_AUDIT_INPUT], "ok": req["ok"]}
+               "input": _audit_input(tool, req["input"]), "ok": req["ok"]}
     with db.get_conn() as conn:
         db.log_event(conn, None, "coo_gate", "coo_audit", payload)
     _count_row("audit", session_id, now)
@@ -593,6 +736,8 @@ OPS: dict[str, Callable[[dict, int], dict]] = {
     "portfolio": op_portfolio,
     "respawn_clevel": op_respawn_clevel,
     "respawn_status": op_respawn_status,
+    "clevel_letter": op_clevel_letter,
+    "letter_status": op_letter_status,
     "audit_append": op_audit_append,
     "field_note": op_field_note,
     "order_open": op_order_open,

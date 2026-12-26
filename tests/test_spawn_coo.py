@@ -507,7 +507,8 @@ def test_launcher_runs_claude_unprivileged_with_the_channel_flag_and_a_clean_env
     # with no machine and no #id (tools/live_sessions.py reads those from the tmux name).
     # CEO 2026-10-14 (M9): the host's emoji leads it, ORG_HOST=contabo here
     # CEO 2026-10-26: the person emoji goes before the name
-    coo = "\U0001F310 COO (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong)"
+    # CEO 2026-12-26 (Q-20261226-1513-4331): display role renamed COO -> COS (internal key stays coo).
+    coo = "\U0001F310 COS (\U0001F468\U0001F3FD\u200d\U0001F4BC: SomPong)"
     assert after("--remote-control") == coo
     assert after("-n") == coo
     assert after("--add-dir") == str(lroot)
@@ -953,7 +954,7 @@ def test_the_coo_role_file_carries_the_contract_points() -> None:
         "Face ID", "sudo",
         "money", "secrets", "permanent deletion",  # always the CEO's call
         "family",
-        "docs/design/sompong-coo-session.md",
+        "docs/design/sompong-cos-session.md",
         "SKILL LEARNING LOOP",
     ):
         assert needle in text, needle

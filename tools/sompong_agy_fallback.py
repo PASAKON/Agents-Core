@@ -19,7 +19,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 import mimetypes
@@ -42,6 +42,11 @@ if str(ROOT) not in sys.path:
 DEFAULT_INBOX_DB = Path("/var/lib/sompong-inbox/inbox.db")
 DEFAULT_INBOX_SOCK = "/var/lib/sompong-inbox/inbox.sock"
 DEFAULT_STATE_FILE = Path("/var/lib/sompong-inbox/agy_fallback_state.json")
+# One line per fallback action, for the primary COO to read on return (COO 1 Dec).
+DEFAULT_FALLBACK_LOG = Path(
+    os.environ.get("SOMPONG_FALLBACK_LOG", "/opt/MoonieXHQ/Projects/MoonieX/SomPong/work/fallback-log.md")
+)
+TH_TZ = timezone(timedelta(hours=7))
 
 DEFAULT_MAC_COO_UUID = "0a537a88-e534-4d9e-972e-f422137717ab"
 DEFAULT_MAC_COO_BOX = "coo-agy-0a537a88"
@@ -168,6 +173,37 @@ def check_primary_claude_coo(
         if pat in recent_low:
             return {"in_fallback": True, "reason": f"claude_coo_blocked:{pat}", "tail": "\n".join(recent_lines[-6:])}
     return {"in_fallback": False, "reason": "primary_healthy", "tail": "\n".join(recent_lines[-4:])}
+
+
+def _one_line(text: Any, limit: int = 160) -> str:
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+
+
+def append_fallback_log(
+    event: str,
+    did: str,
+    still_open: str = "",
+    *,
+    log_path: Path | None = None,
+    now: float | None = None,
+) -> bool:
+    """Append `- <TH time> · <event> · <did> · open: <still_open>`; never raises."""
+    path = log_path or DEFAULT_FALLBACK_LOG
+    ts = datetime.fromtimestamp(time.time() if now is None else now, TH_TZ)
+    line = f"- {ts:%Y-%m-%d %H:%M} TH · {_one_line(event, 80)} · {_one_line(did)} · open: {_one_line(still_open) or '-'}\n"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new = not path.exists()
+        with open(path, "a", encoding="utf-8") as fh:
+            if new:
+                fh.write("# SomPong fallback log (Mac AGY / Codex COO answered while Claude COO was down)\n\n")
+            fh.write(line)
+        if new:
+            os.chmod(path, 0o644)
+        return True
+    except OSError:
+        return False
 
 
 def load_state(state_path: Path = DEFAULT_STATE_FILE) -> dict[str, Any]:
@@ -310,6 +346,7 @@ def format_fallback_wake_message(events: list[dict[str, Any]], primary_status: d
             f'2) Skip event:      /Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python /Users/gob/MoonieXHQ/Agents/Core/tools/sompong_agy_fallback.py skip --event-id "{first_eid}" --reason "<เหตุผล>"',
             '3) Chat history:    /Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python /Users/gob/MoonieXHQ/Agents/Core/tools/sompong_agy_fallback.py history --target "<target>"',
             '4) Fetch media:     /Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python /Users/gob/MoonieXHQ/Agents/Core/tools/sompong_agy_fallback.py media --message-id "<message_id>" --out "/tmp/sompong-media.bin"',
+            '5) Every reply/skip/send/ask-ceo is logged for the Claude COO. Add --open "<what is still open>" when something is.',
         ]
     )
     return "\n".join(lines)
@@ -388,6 +425,12 @@ def run_once(
     if send_res.get("ok"):
         for ev in due:
             eid = str(ev["event_id"])
+            append_fallback_log(
+                f"{eid} {ev.get('platform')}/{ev.get('sender_name')}",
+                f"relayed to Mac AGY {target_box} ({primary.get('reason')}): {ev.get('text')}",
+                "awaiting fallback answer",
+                now=now_ts,
+            )
             prev = cleaned_relayed.get(eid) or {}
             cleaned_relayed[eid] = {
                 "count": int(prev.get("count") or 0) + 1,
@@ -424,7 +467,28 @@ def _pack_media_files(paths: list[str] | None) -> list[dict[str, str]]:
     return out
 
 
+_LOGGED_OPS = {
+    "reply": lambda p: f"replied: {p.get('text')}",
+    "skip": lambda p: f"skipped: {p.get('reason')}",
+    "send": lambda p: f"sent new message to {p.get('platform')}/{p.get('target')}: {p.get('text')}",
+    "ask_ceo": lambda p: f"asked CEO: {p.get('question')}",
+}
+
+
 def _execute_local_rpc(payload: dict[str, Any]) -> dict[str, Any]:
+    res = _execute_local_rpc_inner(payload)
+    op = payload.get("op")
+    if op in _LOGGED_OPS:
+        what = _LOGGED_OPS[op](payload)
+        if payload.get("media"):
+            what += f" (+{len(payload['media'])} media)"
+        ok = isinstance(res, dict) and res.get("ok")
+        status = "ok" if ok else f"FAILED {_one_line((res or {}).get('error') or (res or {}).get('_http_status'), 60)}"
+        append_fallback_log(str(payload.get("event_id") or op), f"{status} · {what}", str(payload.get("open") or ""))
+    return res
+
+
+def _execute_local_rpc_inner(payload: dict[str, Any]) -> dict[str, Any]:
     op = payload.get("op")
     if op == "status":
         health = sock_json("GET", "/v1/health")
@@ -543,20 +607,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--event-id", required=True)
     p_rep.add_argument("--text", default="")
     p_rep.add_argument("--media", action="append", default=[])
+    p_rep.add_argument("--open", default="", help="What is still open after this (goes to the fallback log)")
 
     p_sk = sub.add_parser("skip", help="Mark a SomPong event skipped without replying")
     p_sk.add_argument("--event-id", required=True)
     p_sk.add_argument("--reason", default="skipped_by_mac_agy_coo")
+    p_sk.add_argument("--open", default="")
 
     p_sd = sub.add_parser("send", help="Send a new message to an allowlisted SomPong Telegram/LINE target")
     p_sd.add_argument("--platform", required=True, help="Platform slug (telegram, line, instagram, facebook, tiktok, ...)")
     p_sd.add_argument("--target", required=True)
     p_sd.add_argument("--text", default="")
     p_sd.add_argument("--media", action="append", default=[])
+    p_sd.add_argument("--open", default="")
 
     p_ac = sub.add_parser("ask-ceo", help="Ask CEO on Telegram via SomPong inbox")
     p_ac.add_argument("--question", required=True)
     p_ac.add_argument("--event-id", default=None)
+    p_ac.add_argument("--open", default="")
 
     p_hi = sub.add_parser("history", help="Read SomPong chat history for target")
     p_hi.add_argument("--target", required=True)
@@ -593,15 +661,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.subcmd == "status":
         res = dispatch_rpc({"op": "status"})
     elif args.subcmd == "reply":
-        res = dispatch_rpc({"op": "reply", "event_id": args.event_id, "text": args.text, "media": _pack_media_files(args.media)})
+        res = dispatch_rpc({"op": "reply", "event_id": args.event_id, "text": args.text, "media": _pack_media_files(args.media), "open": args.open})
     elif args.subcmd == "skip":
-        res = dispatch_rpc({"op": "skip", "event_id": args.event_id, "reason": args.reason})
+        res = dispatch_rpc({"op": "skip", "event_id": args.event_id, "reason": args.reason, "open": args.open})
     elif args.subcmd == "send":
         res = dispatch_rpc(
-            {"op": "send", "platform": args.platform, "target": args.target, "text": args.text, "media": _pack_media_files(args.media)}
+            {"op": "send", "platform": args.platform, "target": args.target, "text": args.text, "media": _pack_media_files(args.media), "open": args.open}
         )
     elif args.subcmd == "ask-ceo":
-        res = dispatch_rpc({"op": "ask_ceo", "question": args.question, "event_id": args.event_id})
+        res = dispatch_rpc({"op": "ask_ceo", "question": args.question, "event_id": args.event_id, "open": args.open})
     elif args.subcmd == "history":
         res = dispatch_rpc({"op": "history", "target": args.target, "since": args.since})
     elif args.subcmd == "media":

@@ -932,17 +932,138 @@ def monitor_rows(now: datetime | None = None, *, conn=None) -> list[dict]:
     return _monitor_all(_utc(now), conn)[:MAX_ROWS]
 
 
-def monitor_payload(now: datetime | None = None, *, conn=None, version=1, attention_cap=10) -> dict:
-    """The whole P3-E v1 response body. `counts` are before the row cap."""
+def _pm_block(now: datetime, *, conn=None) -> dict:
+    """Optional Project Manager (`pm_tasks`) block for monitor_payload (Q-20261226-1700-e065).
+
+    Returns disabled empty payload cleanly if `pm_tasks` DDL has not been applied yet,
+    using a SAVEPOINT on PostgreSQL so callers' open transactions are never aborted.
+    """
+    empty = {
+        "enabled": False,
+        "summary": {"active": 0, "not_started": 0, "waiting_ceo": 0, "blocked": 0, "done_7d": 0},
+        "tasks": [],
+    }
+    def _is_pg(c) -> bool:
+        mod = type(c).__module__
+        return "psycopg" in mod or "db_pg" in mod
+
+    try:
+        with _tx(conn) as c:
+            use_sp = conn is not None and _is_pg(c)
+            if use_sp:
+                c.execute("SAVEPOINT pm_tasks_probe")
+            try:
+                rows = c.execute(
+                    "SELECT pm_id, lane, owner_session, title, state, tags, priority_rank, "
+                    "priority_score, due_at, order_example, done_example, source_ref, pct, "
+                    "nudge_count, last_progress_at, updated_at "
+                    "FROM pm_tasks ORDER BY priority_score DESC, due_at ASC, created_at ASC"
+                ).fetchall()
+                if use_sp:
+                    c.execute("RELEASE SAVEPOINT pm_tasks_probe")
+            except Exception as exc:
+                if use_sp:
+                    try:
+                        c.execute("ROLLBACK TO SAVEPOINT pm_tasks_probe")
+                        c.execute("RELEASE SAVEPOINT pm_tasks_probe")
+                    except Exception:
+                        pass
+                msg = str(exc).lower()
+                if (
+                    type(exc).__name__ in ("UndefinedTable", "OperationalError", "ProgrammingError")
+                    or "no such table" in msg
+                    or "pm_tasks" in msg
+                ):
+                    return empty
+                raise
+    except Exception as exc:
+        msg = str(exc).lower()
+        if (
+            type(exc).__name__ in ("UndefinedTable", "OperationalError", "ProgrammingError")
+            or "no such table" in msg
+            or "pm_tasks" in msg
+        ):
+            return empty
+        raise
+
+    cutoff = now - timedelta(days=7)
+    tasks_out = []
+    summary = {"active": 0, "not_started": 0, "waiting_ceo": 0, "blocked": 0, "done_7d": 0}
+    for raw in rows:
+        r = dict(raw) if isinstance(raw, dict) or hasattr(raw, "keys") else {}
+        if not r:
+            continue
+        state = str(r.get("state") or "")
+        upd = _as_utc(r.get("updated_at"))
+        if state == "in_progress":
+            summary["active"] += 1
+        elif state == "not_started":
+            summary["not_started"] += 1
+        elif state == "waiting_ceo":
+            summary["waiting_ceo"] += 1
+        elif state in ("blocked", "stale_escalated"):
+            summary["blocked"] += 1
+        elif state == "done" and upd is not None and upd >= cutoff:
+            summary["done_7d"] += 1
+        tags_raw = r.get("tags")
+        if isinstance(tags_raw, str):
+            try:
+                parsed = json.loads(tags_raw)
+                tags = [str(t) for t in parsed] if isinstance(parsed, list) else []
+            except ValueError:
+                tags = [t.strip() for t in tags_raw.split(",") if t.strip()]
+        elif isinstance(tags_raw, (list, tuple)):
+            tags = [str(t) for t in tags_raw]
+        else:
+            tags = []
+        tasks_out.append({
+            "pm_id": str(r["pm_id"]),
+            "lane": str(r["lane"]),
+            "owner_session": str(r["owner_session"]),
+            "title": _cut(str(r["title"] or ""), 60),
+            "state": state,
+            "tags": tags,
+            "priority_rank": str(r.get("priority_rank") or "P3"),
+            "priority_score": int(r.get("priority_score") or 0),
+            "due_at": _stamp(r.get("due_at")),
+            "order_example": _cut(str(r.get("order_example") or ""), 120),
+            "done_example": _cut(str(r.get("done_example") or ""), 140),
+            "source_ref": str(r.get("source_ref") or ""),
+            "pct": int(r.get("pct") or 0),
+            "nudge_count": int(r.get("nudge_count") or 0),
+            "updated_at": _stamp(upd),
+        })
+    return {"enabled": True, "summary": summary, "tasks": tasks_out[:40]}
+
+
+def monitor_payload(
+    now: datetime | None = None,
+    *,
+    conn=None,
+    version=1,
+    attention_cap=10,
+    include_pm: bool = False,
+) -> dict:
+    """The whole P3-E v1 response body. `counts` are before the row cap.
+
+    Pass `include_pm=True` to attach the backward-compatible `"pm"` block from `pm_tasks`
+    (Q-20261226-1700-e065); defaults to `False` so v1-v4 exact-key wire contracts stay unchanged.
+    """
     now = _utc(now)
     if version in (2, 3, 4):
-        return _monitor_v2(now, conn=conn, attention_cap=attention_cap, version=version)
+        payload = _monitor_v2(now, conn=conn, attention_cap=attention_cap, version=version)
+        if include_pm:
+            payload["pm"] = _pm_block(now, conn=conn)
+        return payload
     if version != 1:
         raise PortfolioError("monitor version must be 1, 2 or 3, or 4")
     rows = _monitor_all(now, conn)
     counts = {"in_progress": sum(1 for r in rows if not r["parked"]),
               "parked": sum(1 for r in rows if r["parked"])}
-    return {"v": 1, "generated_at": iso(now), "counts": counts, "projects": rows[:MAX_ROWS]}
+    payload = {"v": 1, "generated_at": iso(now), "counts": counts, "projects": rows[:MAX_ROWS]}
+    if include_pm:
+        payload["pm"] = _pm_block(now, conn=conn)
+    return payload
 
 
 def _schedule(kind, due_at, due_set_by, cadence_h):
@@ -1245,14 +1366,14 @@ def _ph_state(project, row, busy, pending) -> str:
 
 
 def _ph_name_lane(name) -> tuple[str | None, str]:
-    """(project name, lane) from a PH session name `<emoji> PH#<id3> (<LANE>) - <Project>`; (None, "other")
-    for a name that is not one. The lane is a C-level role from lib/roles.py, else "other"."""
+    """(project name, lane) from a PH session name `<emoji> <Position>#<id3> (<LANE>) - <Project>`;
+    (None, "other") for a name that is not one. The lane is a C-level role from lib/roles.py, else "other"."""
     from lib import roles, session_names
-    m = session_names.PH_NAME_RE.match(session_names.split_name(name or "")[2])
+    m = session_names.match_ph_name(session_names.split_name(name or "")[2])
     if not m:
         return None, "other"
     lane = (m.group("lane") or "").lower()
-    proj = _cut((m.group("proj") or m.group("text") or "").strip(), MAX_PH_NAME)
+    proj = _cut((m.group("proj") or m.groupdict().get("text") or "").strip(), MAX_PH_NAME)
     return proj.strip() or None, lane if lane in roles.c_level_roles() else "other"
 
 

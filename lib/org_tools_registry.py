@@ -60,6 +60,7 @@ from tools import ask_run as ask_run_tool
 from tools import email_ceo as email_ceo_tool
 from tools import start_clevel_remote as start_clevel_remote_tool
 from tools import decide as decide_tool
+from tools import mac_read as mac_read_tool
 from tools import wiki as wiki_tools
 from tools.inject_prompt import _build_task_md, _write_task_md
 from pathlib import Path
@@ -390,7 +391,8 @@ async def _h_ask_run(*, host: str, why: str, script: str = "", args: list[str] |
                      cwd: str = "", env_keys: list[str] | None = None, session: str = "",
                      role: str = "", task: str = "", dry_run: bool = False,
                      spend: dict | None = None, no_spend: str = "",
-                     what: str = "", does: str = "", impact: str = "") -> str:
+                     what: str = "", does: str = "", impact: str = "",
+                     template: str = "", fields: dict | None = None) -> str:
     arguments = {
         "host": host, "why": why, "script": script, "args": args, "command": command,
         "expected": expected, "risk": risk, "timeout_s": timeout_s,
@@ -398,6 +400,7 @@ async def _h_ask_run(*, host: str, why: str, script: str = "", args: list[str] |
         "session": session, "role": role, "task": task, "dry_run": dry_run,
         "spend": spend, "no_spend": no_spend,
         "what": what, "does": does, "impact": impact,
+        "template": template, "fields": fields,
     }
     result = await asyncio.to_thread(ask_run_tool.mcp_ask, arguments)
     return json.dumps(result, indent=2, ensure_ascii=False)
@@ -408,13 +411,15 @@ async def _h_ask_ceo(*, question: str = "", options: list[str] | None = None, wh
                      session: str = "", role: str = "", host: str = "", task: str = "",
                      dry_run: bool = False, questions: list[dict] | None = None,
                      media: list[dict] | None = None, pick: str = "", job: str = "",
-                     what: str = "", does: str = "", impact: str = "") -> str:
+                     what: str = "", does: str = "", impact: str = "",
+                     template: str = "", fields: dict | None = None) -> str:
     arguments = {
         "question": question, "options": options, "why": why, "recommended": recommended,
         "free_text": free_text, "expires_h": expires_h, "session": session, "role": role,
         "host": host, "task": task, "dry_run": dry_run, "questions": questions,
         "media": media, "pick": pick, "job": job,
         "what": what, "does": does, "impact": impact,
+        "template": template, "fields": fields,
     }
     result = await asyncio.to_thread(ask_run_tool.mcp_ask_ceo, arguments)
     return json.dumps(result, indent=2, ensure_ascii=False)
@@ -425,6 +430,13 @@ async def _h_ask_run_wait(*, id: str, max_wait_s: float = 600.0, interval_s: flo
     result = await asyncio.to_thread(
         ask_run_tool.wait_result, id, max_wait_s=max_wait_s, interval_s=interval_s,
         tail_lines_n=tail_lines)
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+# Mac read-only window (docs/design/mac-read.md): the call, the lane scope and the redaction are in
+# tools/mac_read.py and the Console; this only moves the blocking HTTP call off the event loop.
+async def _h_mac_read(*, verb: str, args: dict | None = None) -> str:
+    result = await asyncio.to_thread(mac_read_tool.mac_read, verb, args or {})
     return json.dumps(result, indent=2, ensure_ascii=False)
 
 
@@ -875,6 +887,7 @@ REGISTRY: tuple[ToolSpec, ...] = (
             Param("role", str, ""), Param("task", str, ""), Param("dry_run", bool, False),
             Param("spend", dict, None), Param("no_spend", str, ""),
             Param("what", str, ""), Param("does", str, ""), Param("impact", str, ""),
+            Param("template", str, ""), Param("fields", dict, None),
         ),
         handler=_h_ask_run,
         is_async=True,
@@ -927,6 +940,7 @@ REGISTRY: tuple[ToolSpec, ...] = (
             Param("dry_run", bool, False), Param("questions", list[dict], None),
             Param("media", list[dict], None), Param("pick", str, ""), Param("job", str, ""),
             Param("what", str, ""), Param("does", str, ""), Param("impact", str, ""),
+            Param("template", str, ""), Param("fields", dict, None),
         ),
         handler=_h_ask_ceo,
         is_async=True,
@@ -952,6 +966,29 @@ REGISTRY: tuple[ToolSpec, ...] = (
             Param("interval_s", float, 5.0), Param("tail_lines", int, 40),
         ),
         handler=_h_ask_run_wait,
+        is_async=True,
+        response_format="text",
+    ),
+    ToolSpec(
+        name="mac_read",
+        description=(
+            "Read the Mac's Claude, Antigravity (AGY) and Codex sessions and files, READ-ONLY and with no "
+            "CEO tap (CEO Q-20261215-1010-3496). C-level only; you see only your own lane's sessions and "
+            "its Project Head sessions (an unlabelled session is the CTO's). Output is redacted: secrets "
+            "become [REDACTED], customer phone numbers and account ids are masked. verb + args:\n"
+            "- sessions.list {since?: '6h'|'3d'|ISO, app?: claude|agy|codex, limit?<=300} -> "
+            "[{app, id, title, lane, cwd, first_ts, last_ts, bytes}]\n"
+            "- session.digest {id, since?} -> what it was asked, its last answers, files touched, "
+            "RUN-/Q- cards, commits and PRs; use it to catch up after a limit-reach\n"
+            "- session.read {id, offset?, limit?<=200, cursor?} -> normalised turns [{ts, role, text}], "
+            "next_offset and (while more) next_cursor; pass both back for the next page, no total cap\n"
+            "- file.read {path, offset?, limit?<=262144} -> text; only under the HQ folder and AGY brain "
+            "folders your lane may read; keys, .env, tokens and browser data are refused\n"
+            "- status {} -> uptime, load, RAM, disk, counts of claude/agy/codex processes\n"
+            "Every call is audited and rate-limited by the Console; an answer {ok:false, error} says why."
+        ),
+        params=(Param("verb", str), Param("args", dict, None)),
+        handler=_h_mac_read,
         is_async=True,
         response_format="text",
     ),

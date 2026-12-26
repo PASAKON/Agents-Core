@@ -1078,9 +1078,9 @@ def _seam_alphas(frames=90, seams=(0, 45)):
 
 
 def test_mark_rect_is_the_template_rule_inside_the_zone_the_empty_frame_gate_masks():
-    assert ck.bug_rule_rect("right") == (856, 380, 74, 5)    # the CMO's x860-930 y380-385, measured in Chromium
+    assert ck.bug_rule_rect("right") == (881, 380, 74, 5)    # right:125px, CEO Q-20261223-0802-1a98
     assert ck.bug_rule_rect("left") == pytest.approx((297.59, 198, 5, 44))
-    assert ck.mark_sample_rect("right") == (857, 381, 72, 3)
+    assert ck.mark_sample_rect("right") == (882, 381, 72, 3)
     assert ck.mark_sample_rect("left") == (299, 199, 2, 42)
     for side in ("right", "left"):
         zx, zy, zw, zh = ck.bug_zone(side)

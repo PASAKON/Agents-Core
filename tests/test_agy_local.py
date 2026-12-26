@@ -504,7 +504,7 @@ def test_work_dir_added_to_agy_workspace(tmp_path, monkeypatch):
 
 def test_run_agy_task_auto_swaps_opus_to_argon_on_limit(tmp_path, monkeypatch):
     """When claude-opus-5-5-medium hits a quota limit, run_agy_task seamlessly
-    swaps to gemini-4-argon-high in the same run, passes --conversation <id>,
+    swaps to gemini-helium-high in the same run, passes --conversation <id>,
     completes the task, and never commits .agy-run.log.pre-swap."""
     worktree = tmp_path / "worktree"
     worktree.mkdir()
@@ -523,7 +523,7 @@ def test_run_agy_task_auto_swaps_opus_to_argon_on_limit(tmp_path, monkeypatch):
         "    echo '{\"conversation_id\":\"aaaa1111-2222-3333-4444-555555555555\",\"status\":\"ERROR\"}'\n"
         "    exit 3\n"
         "    ;;\n"
-        "  *gemini-4-argon-high*)\n"
+        "  *gemini-helium-high*)\n"
         "    echo 'swapped solution' > swapped.py\n"
         "    printf '## Files changed\\n- swapped.py\\n\\n## What was done\\n- Auto-swapped\\n\\n## Blockers\\nNone\\n' > REPORT.md\n"
         "    exit 0\n"
@@ -545,7 +545,7 @@ def test_run_agy_task_auto_swaps_opus_to_argon_on_limit(tmp_path, monkeypatch):
     calls = calls_file.read_text(encoding="utf-8").splitlines()
     assert len(calls) == 2
     assert "--model claude-opus-5-5-medium" in calls[0]
-    assert "--model gemini-4-argon-high" in calls[1]
+    assert "--model gemini-helium-high" in calls[1]
     assert "--conversation aaaa1111-2222-3333-4444-555555555555" in calls[1]
 
     tree_files = subprocess.check_output(

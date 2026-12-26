@@ -98,6 +98,48 @@ pull_shots() {
   done
 }
 
+# Optional P1 pre-send room allowlist guard: --expect-room <slug_or_title> (or LINE_EXPECT_ROOM)
+EXPECT_ROOM="${LINE_EXPECT_ROOM:-}"
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --expect-room)
+      EXPECT_ROOM="${2:?--expect-room needs a room slug or allowlisted title}"
+      shift 2
+      ;;
+    --expect-room=*)
+      EXPECT_ROOM="${1#--expect-room=}"
+      shift
+      ;;
+    *)
+      ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+set -- "${ARGS[@]}"
+
+check_presend_room() {
+  python3 "$HERE/lib/send_incidents.py" check-paused --pipe winbox-line-send \
+    || die "pipe winbox-line-send is paused due to a prior send incident"
+  if [[ -z "$EXPECT_ROOM" ]]; then
+    if [[ "${LINE_STRICT_ROOM:-0}" == "1" ]]; then
+      die "LINE_STRICT_ROOM=1 requires --expect-room <allowlisted_room>"
+    fi
+    return 0
+  fi
+  local peek_res
+  peek_res=$(run_in_session1 peek)
+  local custom_flag=()
+  [[ "${LINE_ALLOW_CUSTOM_ROOM:-0}" == "1" ]] && custom_flag=(--allow-custom)
+  python3 "$HERE/lib/send_incidents.py" check-room \
+    --expected "$EXPECT_ROOM" \
+    --observed "$peek_res" \
+    --pipe winbox-line-send \
+    "${custom_flag[@]}" \
+    || die "pre-send room verification refused (logged zero-PII incident and paused pipe)"
+}
+
 cmd="${1:-peek}"
 case "$cmd" in
   peek)
@@ -125,6 +167,7 @@ case "$cmd" in
 
   send)
     push_runner
+    check_presend_room
     res=$(run_in_session1 send); echo "$res"
     pull_shots msg-pasted msg-sent
     [[ "$res" == OK\ sent* ]] || die "send did not confirm — read the shots and $REMOTE_DIR\\line-send.log"
@@ -137,6 +180,7 @@ case "$cmd" in
     base="$(basename "$src")"
     scp -q "$src" "$HOST:$REMOTE_DIR\\$base"
     push_runner
+    check_presend_room
     res=$(run_in_session1 attach "-AttachFile \\\"$REMOTE_DIR\\$base\\\""); echo "$res"
     stem="${base%.*}"
     pull_shots "attach-$stem-dialog" "attach-$stem-sent"

@@ -289,3 +289,23 @@ def test_no_running_card_no_warning(tmp_path, monkeypatch):
 
 def test_unreadable_cards_fail_closed(tmp_path, monkeypatch):
     assert CARDS_UNAVAILABLE in cards_warnings(tmp_path, monkeypatch, None)
+
+
+@pytest.mark.parametrize('stop,warned', [('tool_use', True), ('end_turn', False)])
+def test_a_session_in_paseo_has_no_room_to_save_or_reopen(tmp_path, monkeypatch, stop, warned):
+    from lib import config
+    monkeypatch.setattr(rp, 'ROOT', tmp_path)
+    monkeypatch.setattr(config, 'self_host', lambda: 'contabo')
+    monkeypatch.setattr(rp, 'session_dirs', lambda host: [tmp_path / 'sessions'])
+    monkeypatch.setattr(rp, 'read_registry', lambda dirs: [
+        {'role': 'cmo', 'sid': '12345678', 'uuid': 'u-12345678', 'name': 'CMO'}])
+    monkeypatch.setattr(rp, 'read_hub', lambda: {'tasks': [], 'c_level_sessions': []})
+    monkeypatch.setattr(rp, 'measure', lambda path, now: {'C': 1, 'last_active': 'x', 'in_turn': stop == 'tool_use'})
+    folder = tmp_path / 'projects' / 'p'
+    folder.mkdir(parents=True)
+    (folder / 'u-12345678.jsonl').write_text('')
+    (tmp_path / 'state' / 'locks').mkdir(parents=True)
+    (tmp_path / 'state' / 'locks' / 'cmo-12345678.paseo').write_text('x')
+    plan = rp.build_plan('contabo', NOW, tmp_path)
+    assert plan['sessions'] == []
+    assert any(w.startswith('Do not cut: cmo-12345678') for w in plan['warnings']) is warned

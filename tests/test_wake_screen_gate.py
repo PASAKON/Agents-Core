@@ -295,3 +295,20 @@ def test_rename_service_reads_the_same_predicates():
     for name in ("pane_waiting", "box_empty", "pane_busy", "prompt_ready", "typed_text", "_squash"):
         assert getattr(rs, name) is getattr(pane_screen, name)
     assert at.pane_waiting is pane_screen.pane_waiting and at.box_empty is pane_screen.box_empty
+
+
+
+def test_concurrent_stacked_wake_markers_do_not_wedge_pane(pane):
+    """6 Dec 2026: `[New message from CTO][New message from project_head-agy-5e00df47]`
+    wedged `cmo-e785343f` when two wakes typed concurrently. Stacked wake markers are
+    submitted cleanly, while any human text beside a marker is still held as a draft."""
+    p = pane(EMPTY)
+    p.box = "[New message from CTO][New message from project_head-agy-5e00df47]"
+    at._wake_tmux_send(SESSION, MARKER)
+    assert len(p.submitted) == 1
+    assert p.box == ""
+
+    p2 = pane(EMPTY)
+    p2.box = "[New message from CTO] wait do not send"
+    assert "draft in the input box" in _held(p2)
+    assert p2.submitted == []

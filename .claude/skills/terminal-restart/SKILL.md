@@ -52,7 +52,7 @@ invocation — reusing the launcher is what keeps MCP config, tool whitelist,
 and tab-title machinery from drifting out of sync with a second copy.
 
 The model comes from the launcher too: it passes `--model` from
-`policies/agents.yaml` (the org standard, Opus 5.5 1M @ xhigh), which outranks
+`policies/agents.yaml` (the org standard, the latest Opus 1M @ medium), which outranks
 settings. So a `/model` pick made in the session — or saved "as your default" —
 is dropped by the restart; re-type it once the pane is back
 ([[session-change-model]]).

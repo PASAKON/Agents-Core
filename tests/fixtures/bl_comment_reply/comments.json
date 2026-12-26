@@ -1,0 +1,87 @@
+{
+ "comments": [
+  {
+   "comment_id": "c01",
+   "unique_id": "user_a",
+   "text": "คืนสเปรด"
+  },
+  {
+   "comment_id": "c02",
+   "unique_id": "user_b",
+   "text": "คืนเสปรด ครับ"
+  },
+  {
+   "comment_id": "c03",
+   "unique_id": "user_c",
+   "text": "คืนสเปรต"
+  },
+  {
+   "comment_id": "c04",
+   "unique_id": "user_d",
+   "text": ":คืนสเปรด"
+  },
+  {
+   "comment_id": "c05",
+   "unique_id": "user_e",
+   "text": "ไม่ว่าจะซื้อ-ขายคือ มันได้% 555"
+  },
+  {
+   "comment_id": "c06",
+   "unique_id": "user_f",
+   "text": "เอ้าละต่างจากในคลิปตรงไหน"
+  },
+  {
+   "comment_id": "c07",
+   "unique_id": "user_g",
+   "text": "เลิกเทรดไปละ ขาดทุน ชิกแนวก็กาก"
+  },
+  {
+   "comment_id": "c08",
+   "unique_id": "user_h",
+   "text": "คืนสเปรด",
+   "reply_count": 1,
+   "replies": [
+    {
+     "comment_id": "c08r1",
+     "parent_comment_id": "c08",
+     "unique_id": "black_liquidity",
+     "text": "ยินดีครับ ทัก inbox แจ้งโบรคที่เทรดได้เลยนะครับ",
+     "is_creator": true
+    }
+   ]
+  },
+  {
+   "comment_id": "c09",
+   "unique_id": "user_i",
+   "text": "ทัก line @abc123 สอนเทรดกำไรวันละ"
+  },
+  {
+   "comment_id": "c10",
+   "unique_id": "user_j",
+   "text": "คืนสเปรดคือหลอกลวงใช่ไหม"
+  },
+  {
+   "comment_id": "c11",
+   "unique_id": "user_k",
+   "text": "👍👍"
+  },
+  {
+   "comment_id": "c12",
+   "unique_id": "user_l",
+   "text": "ตำรวจ ก.ล.ต. ไม่จัดการเหรอ",
+   "reply_count": 0
+  },
+  {
+   "comment_id": "c13",
+   "unique_id": "user_m",
+   "text": "รีเบทยังไงครับ",
+   "liked": true
+  },
+  {
+   "comment_id": "c14",
+   "unique_id": "user_n",
+   "text": "มีคนตอบแล้วแต่โหลดไม่หมด",
+   "reply_count": 3
+  }
+ ]
+}

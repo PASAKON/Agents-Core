@@ -1003,7 +1003,7 @@ def test_agy_launcher_auto_swaps_to_argon_on_quota_limit():
     and resumes the same conversation on gemini-4-argon-high in the same run."""
     code = _code_only()
     assert ".pre-swap" in code
-    assert "gemini-4-argon-high" in code
+    assert "gemini-4-neon-high" in code
     assert "'--conversation', `$swapConv" in code
     assert "[agy-autoswap] Quota limit hit on" in code
 

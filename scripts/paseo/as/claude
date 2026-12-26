@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# The `claude` command of Paseo's config. Paseo's Usage page skips a login whose command has another file name.
+# Not on any PATH: org-claude.sh finds the real claude itself.
+exec bash "$(dirname "${BASH_SOURCE[0]}")/../org-claude.sh" "$@"

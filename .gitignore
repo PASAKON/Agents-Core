@@ -57,6 +57,8 @@ state/locks/*.project
 # Org mailbox (lib/mailbox.py) — one box per live session, drained by
 # scripts/hook-inbox.py. Letters are in-flight runtime state, never content.
 state/inbox/
+state/card-fallback/
+state/card-attachments/
 state/backups/
 state/skill-curator-backups/
 # Decision ledger (lib/decision_ledger.py, tools/decide.py) — append-only
@@ -185,6 +187,8 @@ state/bl-tiktok/
 # TikTok Content Posting API OAuth pending state, callback codes and user tokens (tools/tiktok_post.py)
 state/tiktok/
 state/tiktok/tokens-*.json
+# Temporary staged carousel images served over HTTPS for TikTok PULL_FROM_URL (tools/tiktok_post.py post-photo)
+state/tiktok-media/
 
 # run logs of the Drive leg / doctor on this box (never committed; the ledger is ~/.claude/logs/drive-archive.log)
 state/*.log
@@ -219,3 +223,14 @@ state/agy-sessions/
 state/ph-brains/
 state/ph-brain/
 state/takeover/
+# credit_balance.py ledgers (CEO deposits, spend): private, never in this public repo
+state/credits/
+
+# BL comment reply state DB (task-7900916b): never committed
+state/bl-comment-reply/
+
+# Project Heads under Paseo (tools/paseo_ph.py): per-machine state
+state/handoff/
+state/locks/*.paseo
+state/locks/project_head-*.mcp.json
+state/locks/project_head-*.settings.json

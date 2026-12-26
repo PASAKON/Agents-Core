@@ -1,0 +1,11 @@
+[Unit]
+Description=LuNar error log, silence alarm and token count for the COO, no model (CEO, Q-20261224-1042-1cb2)
+
+[Service]
+Type=oneshot
+TimeoutStartSec=90
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/lunar_watch.py
+Nice=10

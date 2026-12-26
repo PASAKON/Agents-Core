@@ -333,7 +333,7 @@ def test_send_remote_mac_and_winbox_resumes_over_ssh_with_host_map(
 
     def fake_dispatch(host: str, verb: str, *args: str, **kwargs: Any) -> dict[str, Any]:
         mesh_calls.append((host, verb, tuple(args)))
-        assert (host, verb) == ("mac", "deliver_letter")
+        assert (host, verb) == ("mac", "agy_resume")
         assert len(args) == 1 and args[0].isdigit()
         if not mesh_ok:
             return {
@@ -374,7 +374,7 @@ def test_send_remote_mac_and_winbox_resumes_over_ssh_with_host_map(
     monkeypatch.setattr(mesh, "dispatch", fake_dispatch)
     monkeypatch.setattr(send_to_agy.subprocess, "run", fake_run)
 
-    # 1. Send from Contabo to Mac App conversation by UUID -> routed through mesh.dispatch("mac", "deliver_letter")
+    # 1. Send from Contabo to Mac App conversation by UUID -> remote resume.
     res_mac = send_to_agy.send(
         UUID_MAC_APP,
         "Please inspect the Mac Console layout",
@@ -391,7 +391,7 @@ def test_send_remote_mac_and_winbox_resumes_over_ssh_with_host_map(
     assert res_mac["woke"] is True
     assert res_mac["letter_path"] is None
     assert isinstance(res_mac["letter_id"], int)
-    assert mesh_calls == [("mac", "deliver_letter", (str(res_mac["letter_id"]),))]
+    assert mesh_calls == [("mac", "agy_resume", (str(res_mac["letter_id"]),))]
     assert ssh_calls == []
 
     letter_row = db.get_letter(res_mac["letter_id"])
@@ -842,21 +842,30 @@ def test_deliver_mesh_letter_allows_c_level_and_project_head_agy_boxes_only(
     assert ph_row is not None
     assert (ph_row["to_role"], ph_row["to_session"]) == ("project_head", "agy-1a2b3c4d")
 
-    # 2. project_head + bl-autoqueue is still refused
-    res_ph_non_agy = send_to_agy._deliver_mesh_letter(
+    # 2. a named PH box (project_head-bl-autoqueue) passes the sender guard since
+    #    1 Dec 2026; the receiving host's deliver_letter checks its AGY record.
+    #    An unsafe sid is still refused here.
+    res_ph_named = send_to_agy._deliver_mesh_letter(
         target_host="mac",
         to_role="project_head",
         to_sid="bl-autoqueue",
         from_role="cgo",
         from_sid="fresh",
         from_host="contabo",
+        message="named PH box",
+    )
+    assert res_ph_named["ok"] is True
+    res_ph_bad = send_to_agy._deliver_mesh_letter(
+        target_host="mac",
+        to_role="project_head",
+        to_sid="bl autoqueue;id",
+        from_role="cgo",
+        from_sid="fresh",
+        from_host="contabo",
         message="Should be refused",
     )
-    assert res_ph_non_agy["ok"] is False
-    assert res_ph_non_agy["letter_id"] is None
-    assert res_ph_non_agy["woke"] is False
-    assert "requires a <c-level|project_head>-agy-<8 hex> box" in res_ph_non_agy["error"]
-    assert "got project_head-bl-autoqueue" in res_ph_non_agy["error"]
+    assert res_ph_bad["ok"] is False and res_ph_bad["letter_id"] is None
+    assert "got project_head-bl autoqueue;id" in res_ph_bad["error"]
 
     # 3. cgo + agy-… still passes
     res_cgo = send_to_agy._deliver_mesh_letter(
@@ -891,4 +900,4 @@ def test_deliver_mesh_letter_allows_c_level_and_project_head_agy_boxes_only(
     assert "requires a <c-level|project_head>-agy-<8 hex> box" in res_random["error"]
     assert "got random_role-agy-1a2b3c4d" in res_random["error"]
 
-    assert len(dispatched) == 2
+    assert len(dispatched) == 3  # ph agy box, named ph box, cgo

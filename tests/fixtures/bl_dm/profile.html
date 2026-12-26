@@ -1,0 +1,8 @@
+<!doctype html>
+<!-- SYNTHETIC fixture: a profile page with its "Message" control. The fake page in tests/test_bl_dm.py
+     treats data-href as "clicking this opens that page", which is how opening a thread really works:
+     profile -> Message -> the conversation. {handle} is filled from the profile URL. -->
+<html lang="th"><body>
+  <div data-e2e="profile-header"><h1>@synth_profile</h1></div>
+  <button data-e2e="message-button" data-href="/messages/@{handle}" aria-label="Message">Message</button>
+</body></html>

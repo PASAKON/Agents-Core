@@ -8,8 +8,8 @@ what they want — colors, fonts, layout, vibe — and the AI designs the page,
 the way a hired web designer would, instead of handing over a template
 gallery to pick from.
 
-**Positioning line:** "Your link page, art-directed by AI — not picked from
-a template."
+**Positioning line (public-safe, zero em-dash):** "Your link page, art-directed by AI, not picked from a template."
+`[SUPERSEDED 2026-12-07]` `"Your link page, art-directed by AI — not picked from a template."` — replaced em-dash with comma so web/ad copy passes `scripts/check-post-text.sh` (`ALL_Rules_HumanVoice` rule 1 & 5).
 
 **Reference mood image:** watercolor + hand-ink editorial illustration
 (brain/network study), CEO-approved 2026-08-04 for its *texture and

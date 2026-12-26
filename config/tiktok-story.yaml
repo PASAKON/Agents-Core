@@ -1,0 +1,6 @@
+# Verified TikTok URL ownership prefixes for tools/tiktok_story.py (MEDIA_UPLOAD / PULL_FROM_URL).
+# Add a prefix here ONLY after TikTok Developer Portal verifies domain/URL-prefix ownership.
+# Example:
+# verified_url_prefixes:
+#   - https://terminal.mooniex.com/tiktok-media
+verified_url_prefixes: []

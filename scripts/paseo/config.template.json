@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "daemon": {
+    "listen": "__LISTEN__",
+    "relay": { "enabled": false },
+    "mcp": { "injectIntoAgents": false },
+    "enableTerminalAgentHooks": false
+  },
+  "agents": { "resumeOnStartup": false },
+  "features": {
+    "dictation": { "enabled": false },
+    "voiceMode": { "enabled": false },
+    "webUi": { "enabled": false }
+  }
+}

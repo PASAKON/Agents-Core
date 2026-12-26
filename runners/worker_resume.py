@@ -79,9 +79,9 @@ def main() -> None:
         + (ROOT / "roles" / f"{role}.md").read_text()
     )
     try:
-        model = get_role(role).get("model") or "claude-opus-5-5"
+        model = get_role(role).get("model") or "opus"
     except ValueError:
-        model = "claude-opus-5-5"
+        model = "opus"
 
     env = env_without_org_db(os.environ.copy())
     # Mirror worker_init: an update prompt is a startup interrupt that no

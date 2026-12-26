@@ -83,6 +83,7 @@ def box(tmp_path, monkeypatch):
     monkeypatch.setattr(spawn_ph, "WIN_LAUNCHER", LAUNCHER)
     monkeypatch.setattr(spawn_ph.resource_gate, "check", lambda *a, **k: None)
     monkeypatch.setattr(spawn_ph, "owner_uuid", b.owner_uuid)      # the hub's answer; no hub here
+    monkeypatch.setattr(spawn_ph, "letter_only_owner", lambda lane, sid: False)
     monkeypatch.setattr(spawn_ph, "_windows_hub_prefix", lambda: list(WIN_PREFIX))   # winbox's hub route (P8d)
     # Session 0 is where sshd puts this process; the scheduled task is what reaches the desktop.
     monkeypatch.setattr(spawn_ph, "_windows_session_id", lambda: 0)

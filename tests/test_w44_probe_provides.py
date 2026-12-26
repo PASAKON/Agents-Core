@@ -340,8 +340,12 @@ def _agy(box) -> Path:
     return box.home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
 
 
+def _agy_unified(box) -> Path:
+    return box.home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified"
+
+
 @pytest.mark.parametrize("name, where", [
-    ("runner_claude", _claude), ("runner_codex", _codex), ("runner_agy", _agy)])
+    ("runner_claude", _claude), ("runner_codex", _codex), ("runner_agy", _agy), ("runner_agy", _agy_unified)])
 def test_a_runner_is_signed_in_when_its_credential_file_has_bytes(box, name, where):
     assert name not in box.measured()
     box.file(where(box), "")
@@ -350,7 +354,7 @@ def test_a_runner_is_signed_in_when_its_credential_file_has_bytes(box, name, whe
     assert name in box.measured()
 
 
-@pytest.mark.parametrize("where", [_claude, _codex, _agy])
+@pytest.mark.parametrize("where", [_claude, _codex, _agy, _agy_unified])
 def test_a_directory_at_the_credential_path_is_not_a_login(box, where):
     where(box).mkdir(parents=True)
     assert not [n for n in box.measured() if n.startswith("runner_")]
@@ -438,7 +442,7 @@ def test_the_credential_tripwire_itself_fires(box, credential_paths_explode):
 def test_the_detector_source_never_opens_or_reads_a_file():
     tree = ast.parse((ROOT / "tools" / "node_dispatch.py").read_text(encoding="utf-8"))
     names = {"_file_has_content", "_claude_credentials", "_codex_credentials",
-             "_agy_credentials", "_measure_provides"}
+             "_agy_credentials", "_agy_credential_paths", "_measure_provides"}
     funcs = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in names]
     assert {f.name for f in funcs} == names
     table = next(n for n in ast.walk(tree) if isinstance(n, ast.Assign)

@@ -42,6 +42,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -482,6 +483,10 @@ def extract_letter_extras(letter: dict[str, Any], shown_body: str = "") -> str:
             # For an ask-back letter, `question` is the CEO's question; for a Q- card, `body` already holds it
             if letter.get("kind") == "ask_back" or " asks on " in shown_body:
                 notes.append(("question", str(letter.get("id") or "?"), letter["question"]))
+        if isinstance(letter.get("comment"), str) and letter["comment"].strip():
+            notes.append(("note", str(letter.get("card_id") or letter.get("id") or "?"), letter["comment"]))
+        if isinstance(letter.get("cancel_reason"), str) and letter["cancel_reason"].strip():
+            notes.append(("cancel reason", str(letter.get("id") or letter.get("card_id") or "?"), letter["cancel_reason"]))
 
         for what, card, text in notes:
             if text in shown_body:
@@ -491,6 +496,13 @@ def extract_letter_extras(letter: dict[str, Any], shown_body: str = "") -> str:
             lines.extend(f"    > {ln}" for ln in clean.splitlines())
             if len(text) > NOTE_MAX:
                 lines.append(f"    > ...[cut at {NOTE_MAX} of {len(text)} chars]")
+
+    if is_run_inbox:
+        img_paths = ask_run.ensure_record_comment_images(letter, best_effort=True)
+        if img_paths:
+            img_line = ask_run.format_attached_images_line(img_paths)
+            if img_line and img_line not in shown_body:
+                lines.append(f"    {img_line}")
 
     tail = letter.get("tail") or letter.get("output_tail")
     if isinstance(tail, str) and tail.strip() and tail.strip() not in shown_body:
@@ -515,8 +527,9 @@ def format_wake_prompt(box: str, letters: list[dict[str, Any]]) -> str:
             s_box = f"{frm_role}-{frm_sid}"
             if s_box not in peer_senders:
                 peer_senders.append(s_box)
+        tag_prefix = "[RUN-INBOX CARD RESULT] " if frm_role == "run-inbox" else ""
         head = " ".join(
-            f"[{lt.get('id', '?')}] {str(lt.get('kind') or 'message').upper()} from "
+            f"{tag_prefix}[{lt.get('id', '?')}] {str(lt.get('kind') or 'message').upper()} from "
             f"{frm.get('role', '?')} {frm.get('session_id', '?')} · {lt.get('sent_at', '')}".split()
         )
         body = str(lt.get("body") or "")
@@ -548,6 +561,80 @@ def format_wake_prompt(box: str, letters: list[dict[str, Any]]) -> str:
 
 
 DEFAULT_AGENTAPI_EXE_MAC = "/Applications/Antigravity.app/Contents/Resources/bin/language_server"
+DEFAULT_DAEMON_DIR = Path.home() / ".gemini" / "antigravity" / "daemon"
+
+
+def _is_ls_address_listening(ls_address: str, timeout_s: float = 0.25) -> bool:
+    """Return True if `ls_address` (`localhost:<port>` or `127.0.0.1:<port>`) accepts TCP connections."""
+    raw = (ls_address or "").strip()
+    if ":" not in raw:
+        return False
+    host_part, _, port_part = raw.rpartition(":")
+    host = "127.0.0.1" if host_part in ("", "localhost", "127.0.0.1") else host_part
+    try:
+        port = int(port_part)
+    except ValueError:
+        return False
+    if port <= 0 or port > 65535:
+        return False
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(timeout_s)
+            return sock.connect_ex((host, port)) == 0
+    except OSError:
+        return False
+
+
+def discover_live_app_hub(
+    *,
+    daemon_dir: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Auto-discover the currently running Antigravity Desktop App Hub (`hub_<port>.json`),
+    verifying both PID liveness (`os.kill(pid, 0)`) and TCP port readiness so App restarts
+    never leave `state/agy-sessions/*.json` stranded on dead ports."""
+    env_map = os.environ if env is None else env
+    if daemon_dir is None and "PYTEST_CURRENT_TEST" in env_map and not env_map.get("AGY_DISCOVER_HUB_IN_TEST"):
+        return None
+    ddir = Path(daemon_dir or DEFAULT_DAEMON_DIR)
+    if not ddir.is_dir() or ddir.is_symlink():
+        return None
+    try:
+        hub_files = sorted(ddir.glob("hub_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return None
+
+    for hf in hub_files:
+        if hf.is_symlink():
+            continue
+        try:
+            data = json.loads(hf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid = int(data.get("pid") or 0)
+        http_port = int(data.get("httpPort") or 0)
+        csrf = str(data.get("csrfToken") or "").strip()
+        if pid <= 0 or http_port <= 0 or not csrf:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            pass
+        ls_addr = f"localhost:{http_port}"
+        if not _is_ls_address_listening(ls_addr):
+            continue
+        return {
+            "ls_address": ls_addr,
+            "csrf_token": csrf,
+            "pid": pid,
+            "ls_version": str(data.get("lsVersion") or ""),
+            "app_data_dir": str(ddir.parent),
+        }
+    return None
 
 
 def _call_agentapi_send_message(
@@ -652,6 +739,7 @@ def _call_agy_cli(
 
     run_cwd = str(cwd) if cwd and Path(cwd).is_dir() else str(ROOT)
     run_env = dict(os.environ if env is None else env)
+    run_env.setdefault("HOME", os.path.expanduser("~"))
     run_env["AGY_CONVERSATION_ID"] = conversation_id
     if app_data_dir:
         run_env["ANTIGRAVITY_APP_DATA_DIR"] = str(app_data_dir)
@@ -738,39 +826,55 @@ def wake_session(
     prompt = format_wake_prompt(box, letters)
     last_res: dict[str, Any] = {}
 
-    if agy_bin is None and rec.get("ls_address") and rec.get("csrf_token"):
-        api_res = _call_agentapi_send_message(
-            prompt,
-            conversation_id=rec["conversation_id"],
-            ls_address=str(rec["ls_address"]),
-            csrf_token=str(rec["csrf_token"]),
-            agentapi_exe=rec.get("agentapi_exe"),
-            project_id=rec.get("project_id"),
-            app_data_dir=rec.get("app_data_dir"),
-            title=f"CardRun Wake ({box})",
-            timeout_s=min(timeout_s, 30),
-        )
-        last_res = api_res
-        if api_res.get("ok"):
-            rec["last_wake_at"] = _now_iso()
-            rec["last_wake_ok"] = True
-            rec["last_wake_method"] = "agentapi"
-            rec["last_response_preview"] = (api_res.get("response") or "")[:500]
-            try:
-                path = session_path(box, sessions_dir=sessions_dir)
-                path.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            except OSError:
-                pass
-            return {
-                "ok": True,
-                "woke": True,
-                "box": box,
-                "reason": "ok",
-                "method": "agentapi",
-                "model": rec.get("model") or DEFAULT_MODEL,
-                "conversation_id": rec["conversation_id"],
-                "response": api_res.get("response") or "",
-            }
+    if agy_bin is None:
+        candidate_endpoints: list[tuple[str, str]] = []
+        if rec.get("ls_address") and rec.get("csrf_token"):
+            candidate_endpoints.append((str(rec["ls_address"]), str(rec["csrf_token"])))
+        live_hub = discover_live_app_hub()
+        if live_hub:
+            hub_pair = (str(live_hub["ls_address"]), str(live_hub["csrf_token"]))
+            if hub_pair not in candidate_endpoints:
+                # Prefer the verified live Hub first if the saved port is dead!
+                if candidate_endpoints and not _is_ls_address_listening(candidate_endpoints[0][0]):
+                    candidate_endpoints.insert(0, hub_pair)
+                else:
+                    candidate_endpoints.append(hub_pair)
+
+        for cand_ls, cand_csrf in candidate_endpoints:
+            api_res = _call_agentapi_send_message(
+                prompt,
+                conversation_id=rec["conversation_id"],
+                ls_address=cand_ls,
+                csrf_token=cand_csrf,
+                agentapi_exe=rec.get("agentapi_exe"),
+                project_id=rec.get("project_id"),
+                app_data_dir=rec.get("app_data_dir"),
+                title=f"CardRun Wake ({box})",
+                timeout_s=min(timeout_s, 30),
+            )
+            last_res = api_res
+            if api_res.get("ok"):
+                rec["ls_address"] = cand_ls
+                rec["csrf_token"] = cand_csrf
+                rec["last_wake_at"] = _now_iso()
+                rec["last_wake_ok"] = True
+                rec["last_wake_method"] = "agentapi"
+                rec["last_response_preview"] = (api_res.get("response") or "")[:500]
+                try:
+                    path = session_path(box, sessions_dir=sessions_dir)
+                    path.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                except OSError:
+                    pass
+                return {
+                    "ok": True,
+                    "woke": True,
+                    "box": box,
+                    "reason": "ok",
+                    "method": "agentapi",
+                    "model": rec.get("model") or DEFAULT_MODEL,
+                    "conversation_id": rec["conversation_id"],
+                    "response": api_res.get("response") or "",
+                }
 
     models = ph_brain.select_model_chain(
         rec.get("model") or DEFAULT_MODEL,
@@ -846,30 +950,56 @@ def record_to_letter(card_id: str, rec: dict[str, Any], box: str, *, inbox_root:
             except (OSError, ValueError):
                 continue
 
+    local_imgs = ask_run.ensure_record_comment_images(rec, best_effort=True)
+    comment_imgs = ask_run.extract_comment_image_items(rec)
     status = str(rec.get("status") or "done")
+    cancel_reason = rec.get("cancel_reason").strip() if isinstance(rec.get("cancel_reason"), str) else ""
     if card_id.startswith("Q-"):
         ans = rec.get("answer") if isinstance(rec.get("answer"), dict) else {}
-        label = ans.get("label") or f"option {(ans.get('choice') or 0) + 1}"
-        note = ans.get("text") or ""
-        body = f"{card_id} {status}: {label}" + (f" — \"{note[:120]}\"" if note else "")
-        extra = {"kind": "question", "question": rec.get("question"), "answer": ans}
+        if status == "cancelled":
+            reason_bit = f" — reason: \"{cancel_reason[:120]}\"" if cancel_reason else ""
+            body = f"{card_id} cancelled by the CEO on /run{reason_bit} — {rec.get('question') or ''}".strip()
+        else:
+            ch = ans.get("choice")
+            label = ans.get("label") or (f"option {int(ch) + 1}" if ch is not None else "(comment only — no option selected)")
+            note = ans.get("text") or ""
+            slip = ans.get("slip") if isinstance(ans.get("slip"), dict) else None
+            slip_bit = f" [slip: {slip['url']}]" if slip and slip.get("url") else ""
+            body = f"{card_id} {status}: {label}" + (f" — \"{note[:120]}\"" if note else "") + slip_bit
+        extra = {"kind": "question", "status": status, "question": rec.get("question"), "answer": ans}
+        if isinstance(rec.get("payout"), dict):
+            extra["payout"] = rec["payout"]
     elif card_id.startswith("QG-"):
         qs = rec.get("questions") if isinstance(rec.get("questions"), list) else []
         answered = sum(1 for q in qs if isinstance(q, dict) and q.get("status") == "answered")
         body = f"{card_id} {status}: {answered}/{len(qs)} answered"
-        extra = {"kind": "question_batch", "questions": qs}
+        extra = {"kind": "question_batch", "status": status, "questions": qs}
     else:
         exit_code = rec.get("exit_code")
         tail = rec.get("output_tail") or ""
         code_str = f" (exit {exit_code})" if exit_code is not None else ""
-        body = f"{card_id} {status}{code_str}: {rec.get('why') or rec.get('command') or ''}".strip()
+        reason_bit = f" — reason: \"{cancel_reason[:120]}\"" if status == "cancelled" and cancel_reason else ""
+        body = f"{card_id} {status}{code_str}{reason_bit}: {rec.get('why') or rec.get('command') or ''}".strip()
         extra = {"kind": "result", "status": status, "exit_code": exit_code, "tail": tail}
+        if isinstance(rec.get("comment"), str) and rec["comment"].strip():
+            extra["comment"] = rec["comment"].strip()
+    if comment_imgs:
+        extra["comment_images"] = comment_imgs
+    if local_imgs:
+        extra["local_comment_images"] = local_imgs
+    if cancel_reason:
+        extra["cancel_reason"] = cancel_reason
+    if status == "cancelled":
+        extra["silent_cancel"] = True
 
     letter_path = mailbox.send(role, sid, body, "run-inbox", "hub", root=root)
     try:
         payload = json.loads(letter_path.read_text(encoding="utf-8"))
         payload.update(extra)
         payload["card_id"] = card_id
+        for key in ("requester", "lane", "role", "agy_conversation_id", "conversation_id"):
+            if key in rec:
+                payload[key] = rec[key]
         letter_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except (OSError, ValueError):
         pass
@@ -898,13 +1028,31 @@ def watch_card(
             return {"ok": False, "card_id": card_id, "box": box, "reason": f"wait_error: {e}"}
         last_rec = res
         if res.get("terminal"):
-            record_to_letter(card_id, res, box, inbox_root=inbox_root)
+            letter_path = record_to_letter(card_id, res, box, inbox_root=inbox_root)
+            if str(res.get("status") or "") == "cancelled":
+                # Silent cancel: deposit letter for next user prompt/wake without waking the AI immediately
+                return {
+                    "ok": True,
+                    "card_id": card_id,
+                    "box": box,
+                    "status": "cancelled",
+                    "silent_cancel": True,
+                    "wake": {"ok": True, "woke": False, "box": box, "reason": "silent-cancel"},
+                }
+            try:
+                letter = json.loads(letter_path.read_text(encoding="utf-8")) if letter_path else None
+            except (OSError, ValueError):  # another inbox consumer may already have read it
+                letter = None
             wake_res = wake_session(
                 box,
                 sessions_dir=sessions_dir,
                 inbox_root=inbox_root,
                 agy_bin=agy_bin,
             )
+            if not wake_res.get("woke") and letter:
+                from tools import card_answer_fallback
+
+                wake_res["fallback"] = card_answer_fallback.deliver(box, [letter])
             return {
                 "ok": bool(wake_res.get("ok")),
                 "card_id": card_id,

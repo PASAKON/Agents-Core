@@ -32,7 +32,7 @@ try {
   // risky ones asked as before, each with what the command is for and what the risk is.
   emit(
     `ALLOWLIST CANDIDATES detected (Bash patterns used more than 3 times, not in the allowlist):\n${lines}\n\n` +
-    `RULE (CEO 2026-10-07): only a C-level session (CTO/CMO/CGO/CFO/COO) edits permissions.allow; a worker ` +
+    `RULE (CEO 2026-10-07): only a C-level session (CTO/CMO/CGO/CFO/COS) edits permissions.allow; a worker ` +
     `leaves this notice alone. For each pattern:\n` +
     `  - SAFE and lasting (a real command or project script that only reads, or writes inside a repo or ` +
     `scratchpad; no delete, no push/deploy, no other machine, no secret, no money, no install; and it will ` +

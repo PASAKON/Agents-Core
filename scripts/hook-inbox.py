@@ -89,13 +89,21 @@ def _ceo_notes(letter: dict) -> list[tuple[str, str, str]]:
     if not isinstance(frm, dict) or frm.get("role") != NOTE_SENDER:
         return []
     found: list[tuple[str, object, str | None]] = []
+    card_ref = letter.get("card_id") or letter.get("id")
     if isinstance(letter.get("answer"), dict):          # one question (Console kind "question")
-        found.append(("note", letter.get("id"), _answer_text(letter)))
+        found.append(("note", card_ref, _answer_text(letter)))
+        slip = letter["answer"].get("slip")
+        if isinstance(slip, dict) and isinstance(slip.get("url"), str) and slip["url"].strip():
+            found.append(("transfer slip", card_ref, slip["url"].strip()))
     questions = letter.get("questions")
     for q in questions if isinstance(questions, list) else []:   # "question_batch"
         found.append(("note", q.get("id") if isinstance(q, dict) else None, _answer_text(q)))
     if isinstance(letter.get("question"), str):         # an ask-back, the card still pending
         found.append(("question", letter.get("id"), letter.get("question")))
+    if isinstance(letter.get("comment"), str):          # operator note on approved RUN-... card
+        found.append(("note", letter.get("card_id") or letter.get("id"), letter.get("comment")))
+    if isinstance(letter.get("cancel_reason"), str):    # silent cancel reason on RUN-... or Q-...
+        found.append(("cancel reason", letter.get("card_id") or letter.get("id"), letter.get("cancel_reason")))
     return [(what, _one_line(card or "?", 96), text) for what, card, text in found
             if text and text.strip()]
 
@@ -116,6 +124,22 @@ def _note_lines(letter: dict, shown: str) -> list[str]:
             out.extend(f"    > {ln}" for ln in full.splitlines())
             if len(text) > NOTE_MAX:
                 out.append(f"    > ...[cut at {NOTE_MAX} of {len(text)} chars]")
+        frm = letter.get("from")
+        if isinstance(frm, dict) and frm.get("role") == NOTE_SENDER:
+            has_imgs = bool(
+                letter.get("comment_images")
+                or letter.get("local_comment_images")
+                or (isinstance(letter.get("answer"), dict) and letter["answer"].get("comment_images"))
+                or (isinstance(letter.get("questions"), list) and any(
+                    isinstance(q, dict) and (q.get("comment_images") or (isinstance(q.get("answer"), dict) and q["answer"].get("comment_images")))
+                    for q in letter["questions"]
+                ))
+            )
+            if has_imgs:
+                from tools import ask_run
+                paths = ask_run.ensure_record_comment_images(letter, best_effort=True)
+                if paths:
+                    out.append(f"    > {ask_run.format_attached_images_line(paths)}")
         return out
     except Exception:
         return []
@@ -274,6 +298,23 @@ def main() -> int:
             print("{}")
         return 0
     role, session_id = box
+    try:
+        claude_sid = str(payload.get("session_id") or "").strip()
+        if not is_agy and claude_sid and role:
+            from lib.token_bindings import record_binding
+            lane = (os.environ.get("ORG_PH_LANE") or role).strip()
+            record_binding(
+                "claude",
+                claude_sid,
+                role=role,
+                lane=lane,
+                session_id=session_id,
+                host=os.environ.get("ORG_HOST", ""),
+                task_id=os.environ.get("WORKER_TASK_ID", ""),
+                project=os.environ.get("ORG_PH_PROJECT", ""),
+            )
+    except Exception:
+        pass
 
     try:
         from lib import mailbox

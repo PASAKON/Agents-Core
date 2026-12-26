@@ -1,0 +1,97 @@
+{
+  "schema_version": "1.0",
+  "channel": "mypasakon",
+  "engine": "pillow_opencv_ffmpeg",
+  "canvas": {
+    "w": 1080,
+    "h": 1920,
+    "fps": 30
+  },
+  "palette": {
+    "bg": "#191410",
+    "ink": "#FFF9ED",
+    "gold": "#E4C68B",
+    "red": "#E85448",
+    "green": "#6EC878",
+    "yellow": "#FFDB56"
+  },
+  "fonts": {
+    "primary": "assets/fonts/mypasakon/Kanit-Bold.ttf",
+    "weights_dir": "assets/fonts/mypasakon",
+    "signature": "assets/fonts/mypasakon/Sacramento-Regular.ttf",
+    "cover_headline": "assets/fonts/mypasakon/Sarabun-ExtraBold.ttf",
+    "forbid_fallback": [
+      "NotoSansThai",
+      "Arial",
+      "DejaVuSans"
+    ]
+  },
+  "hud": {
+    "signature_pos": {
+      "x": 108,
+      "y": 248
+    },
+    "rule_bar_px": {
+      "w": 82,
+      "h": 4.5,
+      "color": "#E4C68B"
+    },
+    "partner_logo_pos": {
+      "right": 108,
+      "top": 248
+    },
+    "header_height_px": 71,
+    "footer_legal_y": 1430,
+    "footer_legal_text": "เนื้อหาเพื่อการศึกษา ไม่ใช่คำแนะนำหรือการชักชวนลงทุน - การลงทุนมีความเสี่ยง"
+  },
+  "redzone": {
+    "safe_x": [
+      108,
+      972
+    ],
+    "safe_y_top": 240,
+    "right_rail_block": {
+      "x_min": 845,
+      "y_range": [
+        940,
+        1710
+      ]
+    },
+    "bottom_block_y": [
+      1455,
+      1870
+    ]
+  },
+  "audio": {
+    "lufs_range": [
+      -16.5,
+      -11.5
+    ],
+    "target_lufs": -14.0,
+    "max_true_peak_dbtp": -1.5,
+    "sponsor_track": "real_voice_only",
+    "organic_ai_voice": "eleven_v4_turbo",
+    "lipsync_model": "lipsync-3",
+    "tts_max_chunk_s": 45
+  },
+  "hashtags": {
+    "ai_cap": 4,
+    "slot_1": "#MYPASAKON"
+  },
+  "global_banned_patterns": [
+    "https?://",
+    "bit\\.ly",
+    "clicks\\.pipaffiliates",
+    "exnessaffiliates",
+    "exnessonelink",
+    "mooniex\\.com",
+    "linktr\\.ee",
+    "\\b898DY\\b",
+    "\\bQPHQ7\\b"
+  ],
+  "golden_ref": {
+    "drive_id": "1Rzd_cn6PQKEJ-SFty6629smZnVwMjwX9",
+    "md5": "02059145306d44a6120dd2076c72de99",
+    "label": "FXTM [1] V17 approved Q-20261225-1331-78be"
+  }
+}

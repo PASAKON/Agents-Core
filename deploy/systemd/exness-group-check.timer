@@ -1,0 +1,7 @@
+[Unit]
+Description=Read the Exness rebate groups once a day at 09:30 Thai time
+[Timer]
+OnCalendar=*-*-* 09:30:00 Asia/Bangkok
+Persistent=true
+[Install]
+WantedBy=timers.target

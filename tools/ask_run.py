@@ -171,6 +171,10 @@ ASKS_PATH = "/api/run/asks"
 QUESTIONS_PATH = "/api/run/questions"
 GROUPS_PATH = "/api/run/question-groups"   # QUESTIONS.md §10
 MEDIA_PATH = "/api/run/question-media"     # QUESTIONS.md §11: one raw upload per file
+COMMENT_IMAGES_MAX = 5
+CARD_ATTACHMENTS_DIR = ROOT / "state" / "card-attachments"
+_COMMENT_EXT = {"jpeg": "jpg", "png": "png", "webp": "webp", "gif": "gif"}
+_MIME_TO_EXT = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif"}
 GROUP_MAX = 6                              # questions in one group (§10)
 GROUP_TERMINAL_STATES = ("done",)          # a group is done when none of its questions is pending
 GROUP_ITEM_KEYS = ("question", "why", "options", "recommended", "free_text", "what", "does", "impact")
@@ -572,7 +576,8 @@ def _requester_project(session: str, *, conv: str | None = None, env: dict | Non
                 spfile = locks_dir / f"{session}.spawned_by"
                 if spfile.is_file() and "lane" not in out:
                     sp = spfile.read_text(encoding="utf-8").strip().lower()
-                    sp_role = sp.split("-", 1)[0]
+                    sp_parts = sp.split(":")
+                    sp_role = sp_parts[1] if len(sp_parts) == 3 else sp.split("-", 1)[0]
                     if sp_role in {"cto", "cmo", "coo", "cfo", "cgo"}:
                         out["lane"] = sp_role
             except Exception:
@@ -673,7 +678,7 @@ SPEND_GUARD_MAX_AGE_S = 3600
 _SPEND_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 _SPEND_MAX = 1e7
 _SPEND_HOW_MAX = 300
-_SPEND_BUDGET_MAX = 200
+_SPEND_BUDGET_MAX = 300
 _SPEND_KEYS = ("provider", "billing", "unit", "estimate", "cap", "balance_after", "how", "budget")
 
 
@@ -864,7 +869,11 @@ def _spend_amount(name: str, value: Any, *, allow_negative: bool = False) -> flo
 
 def build_spend(spend: dict | None, no_spend: str | None, command_text: str,
                 *, argv: list[str] | None = None, root: Path | None = None,
-                now: datetime | None = None) -> tuple[str, Any] | None:
+                now: datetime | None = None, lane: str | None = None,
+                grant_card_id: str | None = None,
+                spend_ledger: Any = None,
+                spend_config_path: Path | None = None,
+                card_fetcher: Any = None) -> tuple[str, Any] | None:
     """('spend', label) | ('no_spend', reason) | None, with the hub's checks run first."""
     if spend and no_spend:
         raise Refused("spend_label_conflict: give a spend label or --no-spend, not both")
@@ -912,11 +921,33 @@ def build_spend(spend: dict | None, no_spend: str | None, command_text: str,
             label["balance_at"] = got[1]
     if label.get("balance_after") is not None and label["balance_after"] < 0:
         raise Refused(f"spend_cap_over_balance: a cap of {cap:g} is more than the {provider} balance")
+    live_budget: str | None = None
+    try:
+        from lib.spend_gate import SpendGateRefused, check_runcard_spend
+        live_budget = check_runcard_spend(
+            provider,
+            unit,
+            cap,
+            grant_card_id=grant_card_id,
+            lane=lane,
+            ledger=spend_ledger,
+            config_path=spend_config_path,
+            now=now,
+            card_fetcher=card_fetcher,
+        )
+    except SpendGateRefused as exc:
+        raise Refused(str(exc)) from exc
     if spend.get("budget"):
-        budget = _one_line("spend budget", str(spend["budget"]))
-        if len(budget) > _SPEND_BUDGET_MAX:
+        user_budget = _one_line("spend budget", str(spend["budget"]))
+        if len(user_budget) > _SPEND_BUDGET_MAX:
             raise Refused(f"invalid_spend: budget is at most {_SPEND_BUDGET_MAX} characters")
-        label["budget"] = budget
+        if live_budget:
+            combined = f"{live_budget} | {user_budget}"
+            label["budget"] = _one_line("spend budget", combined[:_SPEND_BUDGET_MAX])
+        else:
+            label["budget"] = user_budget
+    elif live_budget:
+        label["budget"] = _one_line("spend budget", live_budget[:_SPEND_BUDGET_MAX])
     want = "--max-usd" if unit == "usd" else "--max-credits"
     why = {
         "spend_cap_flag_missing": f"the command must carry {want} {cap:g} (the tool stops there)",
@@ -942,6 +973,143 @@ def _spend_from_args(args: argparse.Namespace) -> dict | None:
         return args.spend
     got = {k: getattr(args, f"spend_{k}", None) for k in _SPEND_KEYS}
     return {k: v for k, v in got.items() if v is not None} or None
+
+
+# Fixed per-template Run card definitions (order O-20261225-1551-cd54; mirrors Console src/run/template.js).
+CARD_KIT_PIECES = ("number_bar", "before_after", "chat", "checks", "media", "table")
+CARD_TEMPLATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "spend": (("title", "use", "cap", "left_after"), ("unit", "balance", "provider", "bar_pct", "bar_fill_pct")),
+    "reply": (("customer_msg", "reply_text", "recipient", "count"), ("channel",)),
+    "post": (("title", "channel", "when", "hashtags"), ("duration", "media_url")),
+    "copy_post": (("title", "channel", "episode", "timing_post", "caption_text"), ("publish_id", "media_url")),
+    "client_copy": (("title", "client_name", "episode", "video_drive_url", "cover_drive_url", "copy_text"), ("media_url",)),
+    "review": (("title", "duration", "checks"), ("media_url", "round")),
+    "pick": (("options",), ("recommended", "note", "title")),
+    "ask": (("title", "options"), ("recommended", "note")),
+    "deploy": (("title", "before", "after", "checks"), ("downtime",)),
+    "update": (("title", "host", "duration"), ("hosts", "note")),
+    "delete": (("title", "size", "checks"), ("before", "after", "bar_pct", "bar_fill_pct", "backup")),
+    "payout": (("amount", "unit", "recipient", "account"), ("bank", "note")),
+    "partner": (("title", "before", "after"), ("impact", "reversible")),
+    "grant": (("title", "can_do", "must_ask"), ("until",)),
+    "login": (("title", "account", "method"), ("note",)),
+    "readonly": (("title", "duration"), ("note",)),
+    "custom": (("title", "pieces", "reason"), ()),
+}
+DELIVERY_MODES = ("wake", "quiet")
+COPY_POST_CAPTION_MAX = 2200
+CLIENT_COPY_TEXT_MAX = 1500
+CLIENT_COPY_URL_MAX = 500
+CLIENT_COPY_FILLER_PHRASES = (
+    "คลิปเสร็จแล้ว",
+    "ส่งคลิปให้ตรวจ",
+    "ส่งงานครับ",
+    "ส่งงานค่ะ",
+    "แก้ไขเรียบร้อย",
+    "สวัสดีครับ",
+    "สวัสดีค่ะ",
+    "รบกวนตรวจ",
+    "ฝากตรวจ",
+    "ขอบคุณครับ",
+    "ขอบคุณค่ะ",
+)
+_EP_RANGE_RE = re.compile(r"\bEP\.?\s*\d{1,4}\s*(?:[-–,/]|to|ถึง)\s*(?:EP\.?\s*)?\d{1,4}\b", re.IGNORECASE)
+_EP_NUM_RE = re.compile(r"\bEP\.?\s*(\d{1,4})\b", re.IGNORECASE)
+
+
+def check_client_copy_fields(fields: dict[str, Any]) -> None:
+    """Validate client_copy Code Gates (1 EP = 1 card, zero conversational filler, valid https Drive URLs)."""
+    for url_key in ("video_drive_url", "cover_drive_url"):
+        val = fields.get(url_key)
+        if not isinstance(val, str) or not val.strip().startswith("https://") or len(val.strip()) > CLIENT_COPY_URL_MAX:
+            raise Refused(
+                f"invalid_template_field: {url_key} must be an https:// URL up to {CLIENT_COPY_URL_MAX} chars"
+            )
+    copy_text = fields.get("copy_text")
+    if not isinstance(copy_text, str) or not copy_text.strip() or len(copy_text) > CLIENT_COPY_TEXT_MAX:
+        raise Refused(f"invalid_template_field: copy_text must be 1..{CLIENT_COPY_TEXT_MAX} chars")
+    episode = str(fields.get("episode") or "")
+    for field_name, text in (("episode", episode), ("copy_text", copy_text)):
+        if _EP_RANGE_RE.search(text):
+            raise Refused(
+                f"multi_ep_not_allowed: {field_name} contains an episode range (strict rule: 1 EP = 1 card)"
+            )
+        ep_nums = {int(n) for n in _EP_NUM_RE.findall(text)}
+        if len(ep_nums) >= 2:
+            raise Refused(
+                f"multi_ep_not_allowed: {field_name} references {len(ep_nums)} distinct episodes "
+                "(strict rule: 1 EP = 1 card)"
+            )
+    for phrase in CLIENT_COPY_FILLER_PHRASES:
+        if phrase in copy_text:
+            raise Refused(
+                f"conversational_filler_in_copy_text: remove conversational filler {phrase!r}; "
+                "copy_text holds only pure EP/Title and Drive links"
+            )
+
+
+def resolve_delivery(args: argparse.Namespace) -> str | None:
+    """Return explicit delivery mode ('wake'|'quiet') or None when omitted."""
+    raw = getattr(args, "delivery", None)
+    quiet_flag = bool(getattr(args, "quiet", False))
+    if raw is not None and raw != "" and raw not in DELIVERY_MODES:
+        raise Refused(f"invalid_delivery: --delivery must be one of {', '.join(DELIVERY_MODES)} (got {raw!r})")
+    if quiet_flag and raw == "wake":
+        raise Refused("invalid_delivery: pass --quiet or --delivery wake, not both")
+    if quiet_flag:
+        return "quiet"
+    if raw in DELIVERY_MODES:
+        return str(raw)
+    return None
+
+
+def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict[str, Any] | None]:
+    """Validate optional (template, fields) against CARD_TEMPLATES; returns (None, None) when omitted."""
+    if template is None or template == "":
+        if fields is not None:
+            raise Refused("template_required: fields requires template")
+        return None, None
+    if not isinstance(template, str) or template not in CARD_TEMPLATES:
+        raise Refused(f"unknown_template: {template!r} (expected one of {', '.join(CARD_TEMPLATES)})")
+    if template == "payout":
+        raise Refused("payout_needs_question: a customer transfer uses `ask_run.py payout` "
+                      "(QR, copy buttons, slip box), not --template payout")
+    if isinstance(fields, str):
+        try:
+            fields = json.loads(fields)
+        except json.JSONDecodeError as e:
+            raise Refused(f"invalid_template_fields: fields must be valid JSON ({e.msg})") from None
+    if not isinstance(fields, dict):
+        raise Refused("invalid_template_fields: fields must be a JSON object")
+    required, optional = CARD_TEMPLATES[template]
+    allowed = set(required) | set(optional)
+    for k in fields:
+        if k not in allowed:
+            raise Refused(f"unknown_template_field: {k} (allowed for {template}: {', '.join(sorted(allowed))})")
+    for req in required:
+        val = fields.get(req)
+        if val is None or val == "":
+            raise Refused(f"missing_template_field: {req} (required for {template})")
+    if template == "copy_post":
+        cap = fields.get("caption_text")
+        if not isinstance(cap, str) or not cap.strip() or len(cap) > COPY_POST_CAPTION_MAX:
+            raise Refused(
+                f"invalid_template_field: caption_text must be 1..{COPY_POST_CAPTION_MAX} chars"
+            )
+    if template == "client_copy":
+        check_client_copy_fields(fields)
+    if template == "custom":
+        if not isinstance(fields.get("reason"), str) or not fields["reason"].strip():
+            raise Refused("missing_template_field: reason (required for custom)")
+        pieces = fields.get("pieces")
+        if not isinstance(pieces, list) or len(pieces) > 2:
+            raise Refused("invalid_custom_pieces: custom pieces must be a list of at most 2 items")
+        for i, p in enumerate(pieces):
+            if not isinstance(p, dict) or p.get("kind") not in CARD_KIT_PIECES:
+                raise Refused(
+                    f"invalid_custom_piece_kind: pieces[{i}].kind must be one of {', '.join(CARD_KIT_PIECES)}"
+                )
+    return template, fields
 
 
 def build_payload(args: argparse.Namespace, script_args: list[str],
@@ -1002,8 +1170,19 @@ def build_payload(args: argparse.Namespace, script_args: list[str],
     # A script ask's args are an argv the hub quotes itself, so its cap is read from [path, *args]
     # (the hub renders it as `bash x.sh ...`, which the simple-command rule would refuse).
     argv = [payload["script"]["path"], *script_args] if payload.get("kind") == "script" else None
+    tpl_name, tpl_fields = validate_card_template(
+        getattr(args, "template", None), getattr(args, "fields", None)
+    )
+    if tpl_name is not None:
+        payload["template"] = tpl_name
+        payload["fields"] = tpl_fields
+    delivery = resolve_delivery(args)
+    if delivery is not None:
+        payload["delivery"] = delivery
     spent = build_spend(_spend_from_args(args), getattr(args, "no_spend", None),
-                        payload.get("command") or "", argv=argv)
+                        payload.get("command") or "", argv=argv,
+                        lane=getattr(args, "lane", None),
+                        grant_card_id=getattr(args, "grant_card", None))
     if spent:
         payload[spent[0]] = spent[1]
     return payload
@@ -1054,6 +1233,8 @@ _MONEY_SHAPES = (
 # and format characters (zero-width, bidi overrides), line / paragraph
 # separators. A newline is the one allowed exception, and only inside `why`.
 _HIDDEN_CATEGORIES = ("Cc", "Cf", "Cs", "Zl", "Zp")
+_AMOUNT_THB_RE = re.compile(r"^(?:0|[1-9]\d{0,6})\.\d{2}\Z")
+PAYOUT_DEFAULT_OPTIONS = ("โอนแล้ว", "ยังไม่โอนตอนนี้")
 
 
 def _ascii_spaces(text: str) -> str:
@@ -1167,7 +1348,144 @@ def build_question(args: argparse.Namespace, env: dict | None = None) -> dict:
             body["pick"] = args.pick
     elif captions or getattr(args, "pick", None) is not None:
         raise Refused("invalid_media: --caption and --pick go with --media")
+    if getattr(args, "payout", None) is not None:
+        body["payout"] = args.payout
+    tpl_name, tpl_fields = validate_card_template(
+        getattr(args, "template", None), getattr(args, "fields", None)
+    )
+    if tpl_name is not None:
+        body["template"] = tpl_name
+        body["fields"] = tpl_fields
+    delivery = resolve_delivery(args)
+    if delivery is not None:
+        body["delivery"] = delivery
     return body
+
+
+def _opt_payout_str(raw: Any, max_len: int, field: str) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw)
+    if not s.strip():
+        return None
+    if "\n" in s or "\r" in s or _has_hidden_char(s):
+        raise Refused(f"invalid_payout: {field} is one line with no hidden characters")
+    s = s.strip()
+    if len(s) > max_len:
+        raise Refused(f"invalid_payout: {field} is at most {max_len} characters (got {len(s)})")
+    rule = command_shaped(s)
+    if rule:
+        raise Refused(f"command_shaped: {field} looks like a command ({rule}); a payout card carries "
+                      "only transfer metadata, never a command")
+    return s
+
+
+def _payout_amount(payout: dict[str, Any]) -> str:
+    return f"{payout['amount_usd']} USD" if payout.get("amount_usd") else f"{payout['amount_thb']} THB"
+
+
+def build_payout_namespace(args: argparse.Namespace) -> argparse.Namespace:
+    """Validate `payout` CLI/MCP flags and return a Namespace ready for `prepare_question()`."""
+    raw_payee = getattr(args, "payee", None)
+    if raw_payee is None or not str(raw_payee).strip():
+        raise Refused("invalid_payout: --payee is required")
+    payee = _opt_payout_str(raw_payee, 120, "payout.payee")
+    assert payee is not None
+
+    thb, usd = getattr(args, "amount_thb", None), getattr(args, "amount_usd", None)
+    if thb is not None and usd is not None:
+        raise Refused("invalid_payout: pass --amount-thb or --amount-usd, not both")
+    amount_key, unit = ("amount_usd", "USD") if usd is not None else ("amount_thb", "บาท")
+    amt = str((usd if usd is not None else thb) or "").strip()
+    if not _AMOUNT_THB_RE.match(amt) or not (float(amt) > 0):
+        raise Refused(f'invalid_payout: --{amount_key.replace("_", "-")} must be a positive decimal string '
+                      'with 2 decimals like "37.64"')
+
+    bank = _opt_payout_str(getattr(args, "bank", None), 100, "payout.bank")
+    account_name = _opt_payout_str(getattr(args, "account_name", None), 120, "payout.account_name")
+    account_no = _opt_payout_str(getattr(args, "account_no", None), 64, "payout.account_no")
+    ref = _opt_payout_str(getattr(args, "ref", None), 180, "payout.ref")
+
+    qr_path = getattr(args, "qr", None)
+    img_path = getattr(args, "image", None)
+    if qr_path and img_path:
+        raise Refused("invalid_payout: pass at most one of --qr or --image (1 Payee = 1 Payout RunCard)")
+
+    # CEO Q-20261225-1308-57e1: a transfer card carries the QR (baht, XM) and copy buttons (every account).
+    no_qr = (getattr(args, "no_qr", None) or "").strip()
+    if amount_key == "amount_thb" and not qr_path and not no_qr:
+        raise Refused("payout_needs_qr: a baht transfer needs --qr <file> (ask the customer for the QR); "
+                      "only when they cannot send one, pass --no-qr \"<reason>\" with --account-no")
+    if not qr_path and not account_no and "@" not in (account_name or ""):
+        raise Refused("payout_needs_account: without a QR pass --account-no (or the email as --account-name), "
+                      "so the card has a copy button")
+
+    payout: dict[str, Any] = {
+        "payee": payee,
+        amount_key: amt,
+        "qr_mode": bool(qr_path),
+    }
+    for key, val in (("bank", bank), ("account_name", account_name), ("account_no", account_no), ("ref", ref)):
+        if val is not None:
+            payout[key] = val
+
+    raw_q = (getattr(args, "question", None) or "").strip()
+    question = raw_q or f"โอนเงิน {amt} {unit} ให้ {payee}"[:QUESTION_MAX]
+
+    raw_why = (getattr(args, "why", None) or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    why = raw_why or ref or f"รายการโอนเงินลูกค้า {payee} ยอด {amt} {unit}"
+    if no_qr and not qr_path:
+        why = f"{why}\nไม่มี QR: {no_qr}"
+
+    given_opts = getattr(args, "option", None)
+    options = list(given_opts) if given_opts else list(PAYOUT_DEFAULT_OPTIONS)
+    recommended = args.recommended if getattr(args, "recommended", None) is not None else (
+        1 if not given_opts else None
+    )
+
+    what = getattr(args, "what", None) or f"โอนเงิน {amt} {unit} · {payee}"[:40]
+    if qr_path:
+        does_default = f"สแกน QR โอน {amt} {unit} ({bank})" if bank else f"สแกน QR โอน {amt} {unit}"
+    else:
+        dest = " ".join(x for x in (bank, account_no) if x).strip()
+        does_default = f"โอน {amt} {unit} เข้า {dest}" if dest else f"โอน {amt} {unit} ให้ {payee}"
+    does = getattr(args, "does", None) or does_default[:70]
+    impact = getattr(args, "impact", None) or "แนบสลิปในใบนี้แล้วกดโอนแล้ว ส่งสลิปต่อให้ลูกค้าได้ทันที"[:70]
+
+    media_path = qr_path or img_path
+    media = [media_path] if media_path else None
+    raw_cap = getattr(args, "caption", None)
+    if isinstance(raw_cap, list):
+        captions = raw_cap if media else None
+    elif isinstance(raw_cap, str) and raw_cap.strip() and media:
+        captions = [raw_cap.strip()]
+    else:
+        captions = None
+
+    return argparse.Namespace(
+        question=question,
+        option=options,
+        recommended=recommended,
+        why=why,
+        no_free_text=False,
+        what=what,
+        does=does,
+        impact=impact,
+        expires_h=getattr(args, "expires_h", EXPIRES_DEFAULT_H),
+        session=getattr(args, "session", None),
+        role=getattr(args, "role", None),
+        project=getattr(args, "project", None),
+        lane=getattr(args, "lane", None),
+        host=getattr(args, "host", None),
+        task=getattr(args, "task", None),
+        job=getattr(args, "job", None),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        json=bool(getattr(args, "json", False)),
+        media=media,
+        caption=captions,
+        pick=None,
+        payout=payout,
+    )
 
 
 def check_question_role_gate(body: dict) -> None:
@@ -1234,11 +1552,12 @@ def check_question(body: dict, args: argparse.Namespace) -> None:
             raise Refused(f"command_shaped: {field} looks like a command ({rule}); a question is not a "
                           "command. Anything that runs a command, spends money or touches a secret "
                           "goes on a command card (ask_run create, Face ID).")
-    for field, text in fields:
-        rule = money_shaped(text)
-        if rule:
-            raise Refused(f"money_needs_command_card: {field} names an amount ({rule}); a question never "
-                          "approves spend. Money goes on a command card (ask_run create, Face ID).")
+    if not body.get("payout"):
+        for field, text in fields:
+            rule = money_shaped(text)
+            if rule:
+                raise Refused(f"money_needs_command_card: {field} names an amount ({rule}); a question never "
+                              "approves spend. Money goes on a command card (ask_run create, Face ID).")
 
 
 def check_ceo_text(fields: Any) -> None:
@@ -1575,9 +1894,26 @@ def _stage_source(fd: int, size: int, copy: Path, kind: str, refuse: Callable[[s
     return copied
 
 
-def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str]) -> Staged:
-    """One file -> a Staged item in `work_dir`, or a Refused naming the item and the rule."""
-    ffmpeg, ffprobe = tools
+def _png_dimensions(path: Path) -> tuple[int, int] | None:
+    """Pure-stdlib IHDR width/height reader for lossless PNG staging when ffprobe is optional."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(24)
+    except OSError:
+        return None
+    if len(head) == 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        w = int.from_bytes(head[16:20], "big")
+        h = int.from_bytes(head[20:24], "big")
+        return (w, h) if w > 0 and h > 0 else None
+    return None
+
+
+def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str] | None,
+              *, lossless_image: bool = False) -> Staged:
+    """One file -> a Staged item in `work_dir`, or a Refused naming the item and the rule.
+    When `lossless_image=True` (Payout RunCard QR / account image), only images are accepted and
+    they are NEVER re-encoded to lossy JPEG so QR edges stay razor-sharp."""
+    ffmpeg, ffprobe = tools if tools is not None else (None, None)
     path = os.path.abspath(src)
     name = media_name(src) or f"item {index + 1}"
 
@@ -1593,39 +1929,59 @@ def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str]) -> S
                                               "WebM) or audio (MP3, M4A, AAC, WAV, OGG): its first bytes "
                                               "say something else (the file name is not looked at)")
         kind, ext, _demux = MEDIA_FORMATS[fmt]
+        if lossless_image and kind != "image":
+            raise refuse("invalid_media", "must be an image (PNG, JPEG, WebP, GIF) on a Payout RunCard")
         size = _stage_source(fd, size, src_copy, kind, refuse)
         if _sniff_file(src_copy) != fmt:
             raise refuse("invalid_media", "changed while it was being read; try again")
-        info = _probe(ffprobe, str(src_copy), fmt, refuse)
         how: str | None = None           # None = upload the file as it is
         out_fmt, note = fmt, ""
-        if kind == "image":
-            v = _media_stream(info, "video")
-            w, h = (_int(v.get("width")), _int(v.get("height"))) if v else (0, 0)
-            if w <= 0 or h <= 0:
-                raise refuse("invalid_media", "is a picture ffprobe cannot measure")
-            if w * h > MAX_PIXELS:
-                raise refuse("invalid_media", f"is {w}x{h} px, over {MAX_PIXELS // 1_000_000} megapixels; "
-                                              "cut it down first")
-            if max(w, h) > IMAGE_EDGE:
-                how, out_fmt = "image", "webp" if fmt == "webp" else "jpeg"
-                note = f"{w}x{h} shrunk to {IMAGE_EDGE} px"
-        elif kind == "video":
-            v, a = _media_stream(info, "video"), _media_stream(info, "audio")
-            if v is None:
-                raise refuse("invalid_media", "has no picture track")
-            if _int(v.get("width")) * _int(v.get("height")) > MAX_PIXELS:
-                raise refuse("invalid_media", f"has a frame over {MAX_PIXELS // 1_000_000} megapixels")
-            copy = (fmt in ("mp4", "mov") and v.get("codec_name") == "h264" and v.get("pix_fmt") == "yuv420p"
-                    and 0 < _int(v.get("height")) <= VIDEO_HEIGHT
-                    and (a is None or a.get("codec_name") == "aac"))
-            how, out_fmt = ("copy" if copy else "video"), "mp4"
-            note = "re-wrapped as MP4" if copy else f"shrunk to {VIDEO_HEIGHT}p H.264"
+        if lossless_image:
+            dims = None
+            if ffprobe:
+                info = _probe(ffprobe, str(src_copy), fmt, refuse)
+                v = _media_stream(info, "video")
+                dims = (_int(v.get("width")), _int(v.get("height"))) if v else (0, 0)
+            elif fmt == "png":
+                dims = _png_dimensions(src_copy)
+            if dims is not None:
+                w, h = dims
+                if w <= 0 or h <= 0:
+                    raise refuse("invalid_media", "is a picture whose dimensions could not be measured")
+                if w * h > MAX_PIXELS:
+                    raise refuse("invalid_media", f"is {w}x{h} px, over {MAX_PIXELS // 1_000_000} megapixels; "
+                                                  "cut it down first")
+            note = "lossless raw upload"
         else:
-            if _media_stream(info, "audio") is None:
-                raise refuse("invalid_media", "has no sound track")
-            if fmt not in ("mp3", "aac", "m4a"):
-                how, out_fmt, note = "audio", "m4a", "converted to M4A AAC 128k"
+            assert ffmpeg is not None and ffprobe is not None
+            info = _probe(ffprobe, str(src_copy), fmt, refuse)
+            if kind == "image":
+                v = _media_stream(info, "video")
+                w, h = (_int(v.get("width")), _int(v.get("height"))) if v else (0, 0)
+                if w <= 0 or h <= 0:
+                    raise refuse("invalid_media", "is a picture ffprobe cannot measure")
+                if w * h > MAX_PIXELS:
+                    raise refuse("invalid_media", f"is {w}x{h} px, over {MAX_PIXELS // 1_000_000} megapixels; "
+                                                  "cut it down first")
+                if max(w, h) > IMAGE_EDGE:
+                    how, out_fmt = "image", "webp" if fmt == "webp" else "jpeg"
+                    note = f"{w}x{h} shrunk to {IMAGE_EDGE} px"
+            elif kind == "video":
+                v, a = _media_stream(info, "video"), _media_stream(info, "audio")
+                if v is None:
+                    raise refuse("invalid_media", "has no picture track")
+                if _int(v.get("width")) * _int(v.get("height")) > MAX_PIXELS:
+                    raise refuse("invalid_media", f"has a frame over {MAX_PIXELS // 1_000_000} megapixels")
+                copy = (fmt in ("mp4", "mov") and v.get("codec_name") == "h264" and v.get("pix_fmt") == "yuv420p"
+                        and 0 < _int(v.get("height")) <= VIDEO_HEIGHT
+                        and (a is None or a.get("codec_name") == "aac"))
+                how, out_fmt = ("copy" if copy else "video"), "mp4"
+                note = "re-wrapped as MP4" if copy else f"shrunk to {VIDEO_HEIGHT}p H.264"
+            else:
+                if _media_stream(info, "audio") is None:
+                    raise refuse("invalid_media", "has no sound track")
+                if fmt not in ("mp3", "aac", "m4a"):
+                    how, out_fmt, note = "audio", "m4a", "converted to M4A AAC 128k"
         dst = work_dir / f"{index}{MEDIA_FORMATS[out_fmt][1]}"
         if how is None:
             if size > MEDIA_CAPS[kind]:
@@ -1633,23 +1989,29 @@ def stage_one(src: str, work_dir: Path, index: int, tools: tuple[str, str]) -> S
             os.replace(src_copy, dst)        # the bytes that were probed are the bytes that go out
             out_size = dst.stat().st_size
         else:
+            assert ffmpeg is not None
             out_size = _convert(ffmpeg, _convert_args(how, str(src_copy), fmt, out_fmt), dst, kind, out_fmt, refuse)
     finally:
         os.close(fd)
         src_copy.unlink(missing_ok=True)
     staged = Staged(index, name, kind, dst, out_size, _sha256_file(dst), size, note)
     if kind == "video":
+        assert ffmpeg is not None
         poster = work_dir / f"{index}.poster.jpg"
         staged.poster_size = _poster(ffmpeg, dst, poster, refuse)
         staged.poster, staged.poster_sha256 = poster, _sha256_file(poster)
     return staged
 
 
-def stage_media(paths: list[str], work_dir: Path) -> list[Staged]:
+def stage_media(paths: list[str], work_dir: Path, *, lossless_image: bool = False) -> list[Staged]:
     """Stage every file in order, or raise on the first that cannot go. The tools are looked for
-    once, first: no ffmpeg is the refusal whatever the files are."""
-    tools = find_ffmpeg()
-    return [stage_one(p, work_dir, i, tools) for i, p in enumerate(paths)]
+    once, first (for lossless_image, ffprobe is used if installed and optional for valid PNGs)."""
+    if lossless_image:
+        ffprobe = shutil.which("ffprobe")
+        tools = (shutil.which("ffmpeg") or "", ffprobe) if ffprobe else None
+    else:
+        tools = find_ffmpeg()
+    return [stage_one(p, work_dir, i, tools, lossless_image=lossless_image) for i, p in enumerate(paths)]
 
 
 def _name_header(name: str) -> str:
@@ -1687,12 +2049,13 @@ def _staged_line(s: Staged) -> str:
     return out + (" + poster" if s.poster else "")
 
 
-def send_media_question(payload: dict, paths: list[str], *, dry_run: bool) -> tuple[dict, dict | None, list[str]]:
+def send_media_question(payload: dict, paths: list[str], *, dry_run: bool,
+                        lossless_image: bool = False) -> tuple[dict, dict | None, list[str]]:
     """Stage every file, upload them (and the video posters), then POST the question with the
     media ids in (QUESTIONS.md §11). (body, hub's answer or None for a dry run, one line per item).
     The temp dir is gone before this returns; the hub drops an upload nobody attaches within 1 h."""
     with tempfile.TemporaryDirectory(prefix="ask-run-media-") as tmp:
-        staged = stage_media(paths, Path(tmp))
+        staged = stage_media(paths, Path(tmp), lossless_image=lossless_image)
         lines = [_staged_line(s) for s in staged]
         entries = []
         for s, m in zip(staged, payload["media"]):
@@ -1728,9 +2091,9 @@ def check_media(body: dict, args: argparse.Namespace) -> None:
         raise Refused(f"invalid_pick: --pick is one or many (got {str(pick)[:20]!r})")
     if n == 1 and pick == "many":
         raise Refused("invalid_pick: one item has nothing to pick many of; use --pick one or leave it out")
-    if n >= 2 and pick is None:
+    if n >= 2 and pick is None and body.get("template") != "review":
         raise Refused(f"pick_required: {n} items need --pick one (he taps one) or --pick many (he ticks any)")
-    if n >= 2 and options:
+    if n >= 2 and options and body.get("template") != "review":
         raise Refused("options_not_allowed: a card with 2 or more items has no options; the items are "
                       "the choices (A, B, C ...)")
     if not options and args.recommended is not None:
@@ -1752,11 +2115,12 @@ def check_media(body: dict, args: argparse.Namespace) -> None:
             what = "rename the file" if "file name" in field else "reword it"
             raise Refused(f"command_shaped: {field} looks like a command ({rule}); {what}. Anything that "
                           "runs a command, spends money or touches a secret goes on a command card.")
-    for field, text in texts:
-        rule = money_shaped(text)
-        if rule:
-            raise Refused(f"money_needs_command_card: {field} names an amount ({rule}); a question never "
-                          "approves spend. Money goes on a command card (ask_run create, Face ID).")
+    if not body.get("payout"):
+        for field, text in texts:
+            rule = money_shaped(text)
+            if rule:
+                raise Refused(f"money_needs_command_card: {field} names an amount ({rule}); a question never "
+                              "approves spend. Money goes on a command card (ask_run create, Face ID).")
     hits = find_secret_shapes({f"media[{i}] file name": media_name(p) for i, p in enumerate(paths)})
     if hits:
         raise Refused("secret_shaped_value; nothing was sent: " + "; ".join(hits)
@@ -2085,6 +2449,10 @@ def print_result(rec: dict, *, lines: int = TAIL_LINES, as_json: bool = False) -
         print(f"Error ID {rec['error_id']} (full record on the hub: node scripts/run-error.js {rec['error_id']})")
     if rec.get("deny_reason"):
         print(f"denied: {rec['deny_reason']}")
+    if rec.get("comment"):
+        print(f"note: {rec['comment']}")
+    if rec.get("local_comment_images"):
+        print(format_attached_images_line(rec["local_comment_images"]))
     shown, total = tail_lines(rec, lines)
     if total:
         print(f"--- output tail ({len(shown)} of {total} lines) ---")
@@ -2422,7 +2790,8 @@ def _mcp_namespace(a: dict) -> tuple[argparse.Namespace, list[str]]:
         env_key=env_keys, task=a.get("task") or None, session=a.get("session") or None,
         role=a.get("role") or None, project=a.get("project") or None, lane=a.get("lane") or None,
         dry_run=bool(a.get("dry_run")), json=False,
-        spend=None, no_spend=(a.get("no_spend") or None))
+        spend=None, no_spend=(a.get("no_spend") or None),
+        template=a.get("template") or None, fields=a.get("fields"))
     spend = a.get("spend") or None
     if spend is not None and not isinstance(spend, dict):
         raise Refused(f"invalid_spend: spend is an object with {', '.join(_SPEND_KEYS)}")
@@ -2485,7 +2854,8 @@ def _mcp_question_namespace(a: dict) -> argparse.Namespace:
         host=a.get("host") or None, task=a.get("task") or None,
         job=None if a.get("job") == "" else a.get("job"),
         dry_run=bool(a.get("dry_run")), json=False,
-        media=paths or None, caption=captions if any(captions) else None, pick=pick)
+        media=paths or None, caption=captions if any(captions) else None, pick=pick,
+        template=a.get("template") or None, fields=a.get("fields"))
 
 
 def _mcp_ask_ceo_group(arguments: dict, env: dict | None) -> dict:
@@ -2581,6 +2951,8 @@ def wait_result(ask_id: str, *, max_wait_s: float = WAIT_DEFAULT_S,
         rec["output_tail"] = "\n".join(shown)
         rec["output_tail_shown"] = f"last {len(shown)} of {total} lines"
     out.update(rec)
+    if ended:
+        ensure_record_comment_images(out, best_effort=True)
     return out
 
 
@@ -2668,6 +3040,343 @@ def cmd_ask_batch(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_payout(args: argparse.Namespace) -> int:
+    """Create a Dedicated 1-Payee Payout RunCard (`POST /api/run/questions` with `payout` + lossless QR/image)."""
+    ns = build_payout_namespace(args)
+    payload = prepare_question(ns)
+    base = question_base_url()
+    if payload.get("media"):
+        body, resp, lines = send_media_question(payload, list(ns.media), dry_run=ns.dry_run, lossless_image=True)
+        for line in lines:
+            _say(line)
+        if resp is None:
+            if not ns.dry_run:
+                raise HubError("payout card submission returned no result")
+            print(json.dumps(body, indent=2, ensure_ascii=False))
+            sys.stdout.flush()
+            _say(f"dry run: nothing sent (would upload {len(lines)} lossless image to {base}{MEDIA_PATH}, "
+                 f"then POST {base}{QUESTIONS_PATH})")
+            return EXIT_OK
+    elif ns.dry_run:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        sys.stdout.flush()
+        _say(f"dry run: nothing sent (would POST {base}{QUESTIONS_PATH})")
+        return EXIT_OK
+    else:
+        resp = submit_question(payload)
+    question_id = resp["id"]
+    _auto_bind_agy_session(payload, question_id)
+    if ns.json:
+        print(json.dumps(resp, indent=2, ensure_ascii=False))
+    else:
+        print(question_id)
+        print(resp["url"])
+    _say(f"{resp.get('status', 'pending')} · payout {_payout_amount(payload['payout'])} -> "
+         f"{payload['payout']['payee']} · expires {resp.get('expires_at', '?')}. "
+         f"Next: python3 tools/ask_run.py wait {question_id} "
+         f"(slip: python3 tools/ask_run.py slip {question_id} --out <path>)")
+    return EXIT_OK
+
+
+def download_question_slip(question_id: str, out_path: str | Path) -> dict[str, Any]:
+    """Download the operator-attached transfer slip from `GET /api/run/questions/<Q-id>/slip`."""
+    qid = normalize_id(question_id)
+    if not is_question_id(qid):
+        raise Refused(f"invalid_id: slip requires a question card id (Q-...), got {qid!r}")
+    dest = Path(out_path)
+    if dest.exists() and dest.is_symlink():
+        raise Refused(f"invalid_out: refusing to write slip through symlink {dest}")
+    resp = _request("GET", _question_path(qid, "/slip"), accept="image/*, application/json",
+                    timeout=UPLOAD_TIMEOUT_S)
+    cap = MEDIA_CAPS["image"]
+    try:
+        content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() if resp.headers else ""
+        with resp:
+            raw = resp.read(cap + 1)
+    except OSError as e:
+        raise HubError(f"hub connection dropped while downloading slip: {e}", transient=True) from None
+    if not raw:
+        raise HubError(f"{qid}: hub returned an empty transfer slip")
+    if len(raw) > cap:
+        raise HubError(f"{qid}: transfer slip exceeds {_mb(cap)} cap")
+    fmt = sniff_media(raw[:64])
+    if fmt is None or MEDIA_FORMATS[fmt][0] != "image":
+        raise HubError(f"{qid}: downloaded slip is not a recognized image (JPEG/PNG/GIF/WebP)")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.part-{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        with os.fdopen(os.open(tmp, flags, 0o600), "wb") as f:
+            f.write(raw)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+    sha = hashlib.sha256(raw).hexdigest()
+    return {
+        "id": qid,
+        "path": str(dest),
+        "bytes": len(raw),
+        "format": fmt,
+        "mime": content_type or f"image/{fmt}",
+        "sha256": sha,
+    }
+
+
+def cmd_slip(args: argparse.Namespace) -> int:
+    info = download_question_slip(args.id, args.out)
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print(f"{info['path']} ({info['bytes']} bytes, sha256 {info['sha256'][:16]}...)")
+    return EXIT_OK
+
+
+def _comment_image_path(card_id: str, index: int) -> str:
+    if is_group_id(card_id):
+        raise Refused(f"invalid_id: comment-images requires a Q-... or RUN-... card id, got {card_id!r}")
+    if isinstance(index, bool) or not isinstance(index, int) or not (0 <= index < COMMENT_IMAGES_MAX):
+        raise Refused(f"invalid_index: comment image index must be 0..{COMMENT_IMAGES_MAX - 1}, got {index!r}")
+    return (
+        _question_path(card_id, f"/comment-images/{index}")
+        if is_question_id(card_id)
+        else _ask_path(card_id, f"/comment-images/{index}")
+    )
+
+
+def download_card_comment_image(
+    card_id: str,
+    index: int,
+    out_path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Download one operator-attached comment image (`0..4`) from `GET /api/run/(questions|asks)/<id>/comment-images/<index>`."""
+    cid = normalize_id(card_id)
+    api_path = _comment_image_path(cid, index)
+    dest = Path(out_path)
+    if dest.is_symlink() or (dest.parent.exists() and dest.parent.is_symlink()):
+        raise Refused(f"invalid_out: refusing to write comment image through symlink {dest}")
+    resp = _request("GET", api_path, accept="image/*, application/json", timeout=UPLOAD_TIMEOUT_S)
+    cap = MEDIA_CAPS["image"]
+    try:
+        content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() if resp.headers else ""
+        with resp:
+            raw = resp.read(cap + 1)
+    except OSError as e:
+        raise HubError(f"hub connection dropped while downloading comment image {index}: {e}", transient=True) from None
+    if not raw:
+        raise HubError(f"{cid}: hub returned an empty comment image at index {index}")
+    if len(raw) > cap:
+        raise HubError(f"{cid}: comment image {index} exceeds {_mb(cap)} cap")
+    fmt = sniff_media(raw[:64])
+    if fmt is None or MEDIA_FORMATS[fmt][0] != "image":
+        raise HubError(f"{cid}: downloaded comment image {index} is not a recognized image (JPEG/PNG/GIF/WebP)")
+    sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 and isinstance(expected_sha256, str) and len(expected_sha256) == 64:
+        if sha.lower() != expected_sha256.lower():
+            raise HubError(f"{cid}: comment image {index} sha256 mismatch (expected {expected_sha256[:12]}..., got {sha[:12]}...)")
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if dest.parent.is_symlink():
+        raise Refused(f"invalid_out: refusing symlinked parent directory {dest.parent}")
+    tmp = dest.parent / f".{dest.name}.part-{os.getpid()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        with os.fdopen(os.open(tmp, flags, 0o600), "wb") as f:
+            f.write(raw)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+        os.chmod(dest, 0o600)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {
+        "id": cid,
+        "index": index,
+        "path": str(dest.resolve()),
+        "bytes": len(raw),
+        "format": fmt,
+        "ext": _COMMENT_EXT.get(fmt, fmt),
+        "mime": content_type or f"image/{fmt}",
+        "sha256": sha,
+    }
+
+
+def extract_comment_image_items(rec: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract normalized `comment_images` metadata list (`0..5` items) from a card record or mailbox letter."""
+    if not isinstance(rec, dict):
+        return []
+    raw = rec.get("comment_images")
+    if not isinstance(raw, list):
+        ans = rec.get("answer")
+        raw = ans.get("comment_images") if isinstance(ans, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return []
+    items: list[dict[str, Any]] = []
+    for pos, item in enumerate(raw[:COMMENT_IMAGES_MAX]):
+        if not isinstance(item, dict):
+            continue
+        idx = item.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < COMMENT_IMAGES_MAX):
+            idx = pos
+        items.append({**item, "index": idx})
+    items.sort(key=lambda x: int(x["index"]))
+    return items[:COMMENT_IMAGES_MAX]
+
+
+def download_card_comment_images(
+    card_id: str,
+    items: list[dict[str, Any]] | None = None,
+    *,
+    out_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Download all (`1..5`) attached comment images of `card_id` into `<Agents-Core>/state/card-attachments/<card_id>/img_1.<ext>...` (mode 0600)."""
+    cid = normalize_id(card_id)
+    if is_group_id(cid):
+        raise Refused(f"invalid_id: comment-images requires a Q-... or RUN-... card id, got {cid!r}")
+    if items is None:
+        rec = _unwrap(_call("GET", _record_path(cid)))
+        items = extract_comment_image_items(rec)
+    else:
+        items = extract_comment_image_items({"comment_images": items})
+    if not items:
+        return []
+
+    target_dir = Path(out_dir) if out_dir is not None else (CARD_ATTACHMENTS_DIR / cid)
+    if target_dir.exists() and target_dir.is_symlink():
+        raise Refused(f"invalid_out: refusing symlinked attachment directory {target_dir}")
+    target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if target_dir.is_symlink():
+        raise Refused(f"invalid_out: refusing symlinked attachment directory {target_dir}")
+
+    results: list[dict[str, Any]] = []
+    for item in items:
+        if item.get("gone") is True:
+            continue
+        idx = int(item["index"])
+        expected_sha = item.get("sha256") if isinstance(item.get("sha256"), str) else None
+        mime_hint = str(item.get("mime") or "").lower().strip()
+        ext_hint = _MIME_TO_EXT.get(mime_hint, "png")
+        candidate = target_dir / f"img_{idx + 1}.{ext_hint}"
+
+        if expected_sha and candidate.is_file() and not candidate.is_symlink():
+            try:
+                raw_existing = candidate.read_bytes()
+                if hashlib.sha256(raw_existing).hexdigest().lower() == expected_sha.lower():
+                    os.chmod(candidate, 0o600)
+                    fmt_existing = sniff_media(raw_existing[:64]) or ext_hint
+                    results.append({
+                        "id": cid,
+                        "index": idx,
+                        "path": str(candidate.resolve()),
+                        "bytes": len(raw_existing),
+                        "format": fmt_existing,
+                        "ext": ext_hint,
+                        "mime": mime_hint or f"image/{fmt_existing}",
+                        "sha256": expected_sha.lower(),
+                        "display_name": item.get("display_name"),
+                    })
+                    continue
+            except OSError:
+                pass
+
+        info = download_card_comment_image(cid, idx, candidate, expected_sha256=expected_sha)
+        real_ext = info["ext"]
+        final_dest = target_dir / f"img_{idx + 1}.{real_ext}"
+        if final_dest != candidate:
+            if final_dest.exists() and final_dest.is_symlink():
+                raise Refused(f"invalid_out: refusing symlinked destination {final_dest}")
+            os.replace(candidate, final_dest)
+            os.chmod(final_dest, 0o600)
+            info["path"] = str(final_dest.resolve())
+        info["display_name"] = item.get("display_name")
+        results.append(info)
+    return results
+
+
+def format_attached_images_line(paths: Iterable[str]) -> str:
+    clean = [str(p).strip() for p in paths if p and str(p).strip()]
+    if not clean:
+        return ""
+    return f"Attached images ({len(clean)}): {' '.join(clean)} — use read_file to inspect"
+
+
+def ensure_record_comment_images(
+    rec: dict[str, Any] | None,
+    *,
+    out_dir: str | Path | None = None,
+    best_effort: bool = True,
+) -> list[str]:
+    """Ensure any `comment_images` on `rec` (or `questions` in a group/batch) are downloaded locally to `0600` files,
+    populating `rec['local_comment_images']` and returning their absolute paths."""
+    if not isinstance(rec, dict):
+        return []
+    questions = rec.get("questions")
+    if isinstance(questions, list) and questions:
+        all_paths: list[str] = []
+        for q in questions:
+            if isinstance(q, dict):
+                q_dir = (Path(out_dir) / str(q.get("id"))) if (out_dir is not None and q.get("id")) else None
+                all_paths.extend(ensure_record_comment_images(q, out_dir=q_dir, best_effort=best_effort))
+        if all_paths:
+            rec["local_comment_images"] = all_paths
+        return all_paths
+
+    existing = rec.get("local_comment_images")
+    if isinstance(existing, list) and existing:
+        valid_existing = [str(p) for p in existing if p and Path(str(p)).is_file() and not Path(str(p)).is_symlink()]
+        items_check = extract_comment_image_items(rec)
+        non_gone = [it for it in items_check if not it.get("gone")]
+        if valid_existing and (not non_gone or len(valid_existing) >= len(non_gone)):
+            rec["local_comment_images"] = valid_existing
+            return valid_existing
+
+    items = extract_comment_image_items(rec)
+    if not items:
+        return []
+
+    raw_cid = str(rec.get("card_id") or rec.get("id") or "").strip()
+    try:
+        cid = normalize_id(raw_cid)
+    except Refused:
+        m = re.search(r"\b(?:Q-\d{8}-\d{4}-[0-9a-f]{4}|RUN-[A-Za-z0-9][A-Za-z0-9-]{3,63})\b", str(rec.get("body") or ""))
+        if not m:
+            if best_effort:
+                return []
+            raise
+        cid = m.group(0)
+
+    try:
+        downloaded = download_card_comment_images(cid, items, out_dir=out_dir)
+    except (Refused, HubError, OSError) as e:
+        if best_effort:
+            _say(f"ask_run: warning: could not auto-download comment images for {cid}: {e}")
+            return []
+        raise
+
+    paths = [d["path"] for d in downloaded]
+    if paths:
+        rec["local_comment_images"] = paths
+        by_idx = {d["index"]: d["path"] for d in downloaded}
+        for container in (rec.get("comment_images"), (rec.get("answer") or {}).get("comment_images") if isinstance(rec.get("answer"), dict) else None):
+            if isinstance(container, list):
+                for pos, it in enumerate(container):
+                    if isinstance(it, dict):
+                        idx = it.get("index") if isinstance(it.get("index"), int) else pos
+                        if idx in by_idx:
+                            it["local_path"] = by_idx[idx]
+    return paths
+
+
+def cmd_comment_images(args: argparse.Namespace) -> int:
+    downloaded = download_card_comment_images(args.id, out_dir=args.out_dir)
+    if args.json:
+        print(json.dumps(downloaded, indent=2, ensure_ascii=False))
+    elif not downloaded:
+        print(f"{normalize_id(args.id)}: (no comment images attached)")
+    else:
+        print(format_attached_images_line([d["path"] for d in downloaded]))
+    return EXIT_OK
+
+
 def cmd_ask(args: argparse.Namespace) -> int:
     if args.batch:
         return cmd_ask_batch(args)
@@ -2732,7 +3441,10 @@ def picked_line(rec: dict, answer: dict) -> str | None:
         choice = answer.get("choice")
         who = _plain(answer["label"]) if answer.get("label") else \
             f"option {choice + 1}" if isinstance(choice, int) and not isinstance(choice, bool) else "?"
-    note = _plain(answer["text"]) if answer.get("text") else ""
+    raw_text = str(answer["text"]) if answer.get("text") else ""
+    note = "\n".join(
+        ln for ln in (_plain(part) for part in re.split(r"\r\n|\r|\n|\u2028|\u2029", raw_text)) if ln
+    )
     return f"picked: {who}" + (f" · note: {note}" if note else "")
 
 
@@ -2757,6 +3469,12 @@ def print_question_result(rec: dict, *, as_json: bool = False) -> None:
         print(f"question: {rec['question']}")
     if answer and picked_line(rec, answer):
         print(picked_line(rec, answer))
+        slip = answer.get("slip")
+        if isinstance(slip, dict) and slip.get("url"):
+            sname = _plain(slip.get("display_name") or "")
+            sbytes = slip.get("bytes")
+            meta = ", ".join(x for x in (sname, f"{sbytes} bytes" if isinstance(sbytes, int) else "") if x)
+            print(f"slip: {slip['url']}" + (f" ({meta})" if meta else ""))
         if rec.get("sha256"):
             print(f"sha256: {rec['sha256']}")
     elif answer:
@@ -2765,10 +3483,18 @@ def print_question_result(rec: dict, *, as_json: bool = False) -> None:
             print(f"answer: option {choice + 1} \"{answer.get('label')}\"")
         if answer.get("text"):
             print(f"note: {answer['text']}")
+        slip = answer.get("slip")
+        if isinstance(slip, dict) and slip.get("url"):
+            sname = _plain(slip.get("display_name") or "")
+            sbytes = slip.get("bytes")
+            meta = ", ".join(x for x in (sname, f"{sbytes} bytes" if isinstance(sbytes, int) else "") if x)
+            print(f"slip: {slip['url']}" + (f" ({meta})" if meta else ""))
         if rec.get("sha256"):
             print(f"sha256: {rec['sha256']}")
     elif rec.get("status") == "expired":
         print(f"nobody answered before {rec.get('expires_at', '?')}")
+    if rec.get("local_comment_images"):
+        print(format_attached_images_line(rec["local_comment_images"]))
 
 
 def print_group_result(rec: dict, *, as_json: bool = False) -> None:
@@ -2794,6 +3520,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
         last = (rec or {}).get("status") or "unknown"
         _say(f"{ask_id} still {last} after {args.max_wait:g} s; run wait again later")
         return EXIT_STILL_WAITING
+    ensure_record_comment_images(rec, best_effort=True)
     if is_question_id(ask_id):
         verify_question_record(rec)
         print_question_result(rec, as_json=args.json)
@@ -2984,8 +3711,18 @@ def _parser() -> argparse.ArgumentParser:
                     help="balance left after (default for openrouter/fal usd: the spend guard's balance - cap)")
     sp.add_argument("--spend-how", metavar="TEXT", help="one line: how the estimate and cap were computed")
     sp.add_argument("--spend-budget", metavar="TEXT", help="one line: the budget this comes out of")
+    sp.add_argument("--grant-card", metavar="RUN_ID",
+                    help="approved red grant card id covering day/week spend room overrun")
     sp.add_argument("--no-spend", metavar="REASON",
                     help="the command looks like spend but is not (e.g. a balance read); shown on the card")
+    c.add_argument("--template", choices=tuple(CARD_TEMPLATES),
+                   help="fixed Run card layout id (16 templates + custom)")
+    c.add_argument("--fields", metavar="JSON",
+                   help="JSON object of structured fields matching --template")
+    c.add_argument("--delivery", choices=DELIVERY_MODES,
+                   help="callback wake mode: wake (default) or quiet (fyi receipt, no wake)")
+    c.add_argument("--quiet", action="store_true",
+                   help="shorthand for --delivery quiet (normal completion queues quietly)")
     c.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
     c.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
 
@@ -3026,6 +3763,14 @@ def _parser() -> argparse.ArgumentParser:
     q.add_argument("--role", help="your role (default: project_head on AGY, or CXO_ROLE / WORKER_ROLE)")
     q.add_argument("--project", help="project name shown on the sender pill (e.g. CnDrama)")
     q.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo)")
+    q.add_argument("--template", choices=tuple(CARD_TEMPLATES),
+                   help="fixed Run card layout id (16 templates + custom)")
+    q.add_argument("--fields", metavar="JSON",
+                   help="JSON object of structured fields matching --template")
+    q.add_argument("--delivery", choices=DELIVERY_MODES,
+                   help="callback wake mode: wake (default) or quiet (fyi receipt, no wake)")
+    q.add_argument("--quiet", action="store_true",
+                   help="shorthand for --delivery quiet (normal Confirm queues quietly)")
     q.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
     q.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
 
@@ -3054,6 +3799,51 @@ def _parser() -> argparse.ArgumentParser:
     t.add_argument("id")
     t.add_argument("--idle-timeout", type=float, default=None, metavar="SECONDS",
                    help="give up when nothing arrives for this long (default: never)")
+
+    po = sub.add_parser("payout", help="create a Dedicated 1-Payee Payout RunCard (1-tap raw THB copy, "
+                                       "1-tap raw account digits copy, lossless QR PNG save, inline slip upload)")
+    po.add_argument("--payee", required=True, help="payee label (e.g. 'PxÚś · MT5 322033891', at most 120 chars)")
+    po_amt = po.add_mutually_exclusive_group(required=True)
+    po_amt.add_argument("--amount-thb", metavar="THB",
+                        help="exact positive THB decimal string with 2 decimals, e.g. '37.64'")
+    po_amt.add_argument("--amount-usd", metavar="USD",
+                        help="exact USD amount for an Exness internal transfer, e.g. '3.94' (instead of --amount-thb)")
+    po.add_argument("--bank", help="bank or PromptPay channel name (at most 100 chars)")
+    po.add_argument("--account-name", help="beneficiary account holder name (at most 120 chars)")
+    po.add_argument("--account-no", help="bank account number or masked PromptPay ref (at most 64 chars)")
+    po.add_argument("--ref", help="approved payout reason / reference card ID (at most 180 chars)")
+    po_img = po.add_mutually_exclusive_group()
+    po_img.add_argument("--qr", metavar="PATH", help="lossless QR image (uploaded raw with zero JPEG re-encoding)")
+    po_img.add_argument("--image", metavar="PATH", help="lossless account/reference image (uploaded raw)")
+    po.add_argument("--no-qr", metavar="REASON", help="baht only: why the customer has no QR (shown on the card)")
+    po.add_argument("--caption", metavar="TEXT", help=f"optional caption under QR/image (at most {CAPTION_MAX} chars)")
+    po.add_argument("--question", help=f"override header question line (at most {QUESTION_MAX} chars)")
+    po.add_argument("--why", help=f"override context line (at most {WHY_MAX} chars)")
+    po.add_argument("--option", action="append", metavar="LABEL",
+                    help="override options (default: 'โอนแล้ว' [recommended], 'ยังไม่โอนตอนนี้')")
+    po.add_argument("--recommended", type=int, metavar="N", help="1-based recommended option index")
+    po.add_argument("--job", help="stable job key; replaces this requester's pending payout card for that job")
+    for key in BRIEF_LIMITS:
+        po.add_argument(f"--{key}", help="short CEO brief (auto-filled if omitted)")
+    po.add_argument("--expires-h", type=float, default=EXPIRES_DEFAULT_H, metavar="HOURS",
+                    help="how long the payout card waits (default 24, up to 168)")
+    po.add_argument("--host", help="the machine this session runs on: contabo | mac | winbox")
+    po.add_argument("--session", help="target mailbox <role>-<id> to wake when answered")
+    po.add_argument("--role", help="requester role (default: project_head on AGY, or CXO_ROLE)")
+    po.add_argument("--project", help="project name shown on the sender pill (e.g. SomPong)")
+    po.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo)")
+    po.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
+    po.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
+
+    sl = sub.add_parser("slip", help="download the transfer slip image attached by the CEO on a Payout RunCard")
+    sl.add_argument("id", help="payout card id (Q-YYYYMMDD-HHMM-xxxx or its /run#Q-... URL)")
+    sl.add_argument("--out", required=True, metavar="PATH", help="destination file path to save the slip image")
+    sl.add_argument("--json", action="store_true", help="print saved slip metadata as JSON")
+
+    ci = sub.add_parser("comment-images", help="download the 1..5 comment images attached by the CEO on a Q-... or RUN-... card")
+    ci.add_argument("id", help="card id (Q-... or RUN-... or its /run#<id> URL)")
+    ci.add_argument("--out-dir", metavar="DIR", help="destination folder (default: state/card-attachments/<card_id>)")
+    ci.add_argument("--json", action="store_true", help="print saved comment image metadata as JSON")
     return p
 
 
@@ -3088,6 +3878,12 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_create(args, script_args)
         if args.verb == "ask":
             return cmd_ask(args)
+        if args.verb == "payout":
+            return cmd_payout(args)
+        if args.verb == "slip":
+            return cmd_slip(args)
+        if args.verb == "comment-images":
+            return cmd_comment_images(args)
         if args.verb == "wait":
             return cmd_wait(args)
         if args.verb == "list":

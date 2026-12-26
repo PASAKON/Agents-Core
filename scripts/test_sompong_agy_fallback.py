@@ -11,6 +11,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools import sompong_agy_fallback as fb  # noqa: E402
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolated_fallback_log(tmp_path, monkeypatch):
+    log = tmp_path / "fallback-log.md"
+    monkeypatch.setattr(fb, "DEFAULT_FALLBACK_LOG", log)
+    return log
 
 
 def _make_inbox_db(db_path: Path, rows: list[tuple]) -> None:
@@ -166,3 +174,40 @@ def test_orphan_queued_rows_past_190s_rescued_if_inbox_flusher_stalls(tmp_path):
     )
     assert res["relayed_count"] == 1
     assert res["relayed_event_ids"] == ["tg-302"]
+
+
+def test_relay_and_fallback_actions_are_logged_for_the_primary_coo(tmp_path, monkeypatch, _isolated_fallback_log):
+    db_file = tmp_path / "inbox.db"
+    now = 1_800_000_000.0
+    _make_inbox_db(
+        db_file,
+        [("ln-301", "line", "dm", "U1", "U1", "BUA", "customer", "11", "รีเบตเข้าแล้ว", "[]", int(now - 8), now - 8.0, "delivered")],
+    )
+    prim = {"in_fallback": True, "reason": "claude_coo_blocked:hit your limit"}
+    res = fb.run_once(
+        db_path=db_file,
+        state_path=tmp_path / "state.json",
+        now=now,
+        primary_fn=lambda: prim,
+        send_fn=lambda box, msg, **kw: {"ok": True},
+    )
+    assert res["relayed_count"] == 1
+    monkeypatch.setattr(fb, "sock_json", lambda *a, **kw: {"ok": True})
+    fb._execute_local_rpc({"op": "reply", "event_id": "ln-301", "text": "ขอบคุณครับ", "open": "ask for trade screenshots"})
+    monkeypatch.setattr(fb, "sock_json", lambda *a, **kw: {"ok": False, "error": "line_429"})
+    fb._execute_local_rpc({"op": "skip", "event_id": "ln-302", "reason": "duplicate"})
+    fb._execute_local_rpc({"op": "history", "target": "U1"})
+
+    lines = [ln for ln in _isolated_fallback_log.read_text(encoding="utf-8").splitlines() if ln.startswith("- ")]
+    assert len(lines) == 3
+    assert "ln-301 line/BUA" in lines[0] and "relayed to Mac AGY" in lines[0] and "รีเบตเข้าแล้ว" in lines[0]
+    assert "ok · replied: ขอบคุณครับ" in lines[1] and lines[1].endswith("open: ask for trade screenshots")
+    assert "FAILED line_429 · skipped: duplicate" in lines[2] and lines[2].endswith("open: -")
+
+
+def test_fallback_log_write_failure_never_breaks_the_action(tmp_path, monkeypatch):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    monkeypatch.setattr(fb, "DEFAULT_FALLBACK_LOG", blocker / "sub" / "log.md")
+    monkeypatch.setattr(fb, "sock_json", lambda *a, **kw: {"ok": True})
+    assert fb._execute_local_rpc({"op": "reply", "event_id": "e1", "text": "hi"}) == {"ok": True}

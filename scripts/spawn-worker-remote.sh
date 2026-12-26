@@ -337,10 +337,10 @@ run_sparse_step() {
     [ -n "$sp_py" ] && [ -x "$sp_py" ] || continue
     if command -v timeout >/dev/null 2>&1; then
       SPARSE_OUT=$(cd "$AGENTS_ROOT" && timeout 120 "$sp_py" -m tools.worktree apply-sparse \
-        --repo "$REPO_PATH" --wt "$WT" --start-point "origin/$BASE" --role "$ROLE")
+        --repo "$REPO_PATH" --wt "$WT" --start-point "$START" --role "$ROLE")
     else
       SPARSE_OUT=$(cd "$AGENTS_ROOT" && "$sp_py" -m tools.worktree apply-sparse \
-        --repo "$REPO_PATH" --wt "$WT" --start-point "origin/$BASE" --role "$ROLE")
+        --repo "$REPO_PATH" --wt "$WT" --start-point "$START" --role "$ROLE")
     fi
     case "$SPARSE_OUT" in
       *SPARSE_APPLIED*) echo "spawn-worker-remote.sh: $SPARSE_OUT"; return 0 ;;
@@ -349,11 +349,18 @@ run_sparse_step() {
   return 1
 }
 
+# A re-spawn continues the task's own pushed branch (CTO 17 Dec: re-delegating task-8e071ee4 and
+# task-b6a79000 to AGY rebuilt both from origin/main and dropped their work).
+START="origin/$BASE"
+if git -C "$REPO_PATH" rev-parse --verify -q "origin/$BRANCH^{commit}" >/dev/null 2>&1; then
+  START="origin/$BRANCH"
+  echo "spawn-worker-remote.sh: continuing $START"
+fi
 WT_ADDED=0
 if [ "$SPARSE" -eq 1 ]; then
-  git -C "$REPO_PATH" worktree add --no-checkout -b "$BRANCH" "$WT" "origin/$BASE" && WT_ADDED=1
+  git -C "$REPO_PATH" worktree add --no-checkout -b "$BRANCH" "$WT" "$START" && WT_ADDED=1
 else
-  git -C "$REPO_PATH" worktree add -b "$BRANCH" "$WT" "origin/$BASE" && WT_ADDED=1
+  git -C "$REPO_PATH" worktree add -b "$BRANCH" "$WT" "$START" && WT_ADDED=1
 fi
 if [ "$WT_ADDED" -ne 1 ]; then
   echo "spawn-worker-remote.sh: git worktree add failed ($WT on $BRANCH from origin/$BASE)" >&2
@@ -834,15 +841,15 @@ elif [ "$RUNNER" = "agy" ]; then
       "$AGY_ADD_DIRS" \
       "$(sh_quote "$AGY_LOG")"
     printf 'runner_pid=$!\nwait "$runner_pid"\nCLI_RC=$?\nrunner_pid=\n'
-    if [ "$AGY_MODEL" != "gemini-4-argon-high" ]; then
+    if [ "$AGY_MODEL" != "gemini-4-neon-high" ]; then
       printf 'if grep -Eiq "exhausted your quota|Individual quota reached|RESOURCE_EXHAUSTED|AI: Out of credits|model capacity exhausted" %s 2>/dev/null; then\n' "$(sh_quote "$AGY_LOG")"
       printf '  SWAP_CONV=$(sed -n '\''s/.*"conversation_id":"\([0-9a-fA-F-]*\)".*/\1/p'\'' %s | tail -n 1)\n' "$(sh_quote "$AGY_LOG")"
       printf '  mv -f %s %s 2>/dev/null || true\n' "$(sh_quote "$AGY_LOG")" "$(sh_quote "${AGY_LOG}.pre-swap")"
-      printf '  printf "[agy-autoswap] Quota limit hit on %s; swapping seamlessly to gemini-4-argon-high...\\n" > %s\n' "$AGY_MODEL" "$(sh_quote "$AGY_LOG")"
+      printf '  printf "[agy-autoswap] Quota limit hit on %s; swapping seamlessly to gemini-4-neon-high...\\n" > %s\n' "$AGY_MODEL" "$(sh_quote "$AGY_LOG")"
       printf '  if [ -n "$SWAP_CONV" ]; then\n'
-      printf '    %s -p "$(cat TASK.md)" --model gemini-4-argon-high --conversation "$SWAP_CONV" --mode accept-edits %s < /dev/null >> %s 2>&1 &\n' "$(sh_quote "$AGY_BIN")" "$AGY_ADD_DIRS" "$(sh_quote "$AGY_LOG")"
+      printf '    %s -p "$(cat TASK.md)" --model gemini-4-neon-high --conversation "$SWAP_CONV" --mode accept-edits %s < /dev/null >> %s 2>&1 &\n' "$(sh_quote "$AGY_BIN")" "$AGY_ADD_DIRS" "$(sh_quote "$AGY_LOG")"
       printf '  else\n'
-      printf '    %s -p "$(cat TASK.md)" --model gemini-4-argon-high --mode accept-edits %s < /dev/null >> %s 2>&1 &\n' "$(sh_quote "$AGY_BIN")" "$AGY_ADD_DIRS" "$(sh_quote "$AGY_LOG")"
+      printf '    %s -p "$(cat TASK.md)" --model gemini-4-neon-high --mode accept-edits %s < /dev/null >> %s 2>&1 &\n' "$(sh_quote "$AGY_BIN")" "$AGY_ADD_DIRS" "$(sh_quote "$AGY_LOG")"
       printf '  fi\n'
       printf '  runner_pid=$!\n  wait "$runner_pid"\n  CLI_RC=$?\n  runner_pid=\nfi\n'
     fi

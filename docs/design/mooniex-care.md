@@ -158,7 +158,7 @@ For 1-on-1 care messages after `replyToken` expiry, the sender drives **LINE Off
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | **Account suspension for automation** | LINE detects rapid or robotic browser activity on `chat.line.biz` and restricts or suspends `@mooniex` (`@587kfqpt`). | Enforce per-hour and per-day throttle ceilings (**TBD**), human-like jittered pacing, and immediate kill switch on any warning or captcha page. | Stop browser sender; use **fallback reply token via webhook** (`POST /v2/bot/message/reply`). |
 | 2 | **Wrong recipient** | Chat list reorders dynamically as new messages arrive, causing a message to be sent to the wrong customer. | Mandatory **channel check** (`@587kfqpt` / `MoonieX Officials` / `@mooniex`) and **recipient readback** from the active chat header immediately before marking `sending` and clicking Send. Abort on mismatch. | Mark row `failed`, alert operator, and wait for webhook reply token or manual review. |
-| 3 | **Session expiry** | CEO's `chat.line.biz` session cookie expires or redirects to `account.line.biz` login screen. | `relay-inventory.mjs --site chat.line.biz` check + DOM logout fixture detector. Never attempt automated login; trip kill switch and alert COO once. | Transition eligible rows to `fallback` (webhook reply token) or `deferred` until session is restored. |
+| 3 | **Session expiry** | CEO's `chat.line.biz` session cookie expires or redirects to `account.line.biz` login screen. | `relay-inventory.mjs --site chat.line.biz` check + DOM logout fixture detector. Never attempt automated login; trip kill switch and alert COS once. | Transition eligible rows to `fallback` (webhook reply token) or `deferred` until session is restored. |
 | 4 | **UI change** | LINE updates `chat.line.biz` DOM selectors, breaking channel verify, recipient readback, or Send button location. | Strict selector assertions validated against saved DOM fixtures (`normal chat`, `warning`, `captcha`, `logout`). Fail closed before `sending` if any selector is missing or ambiguous. | Trip kill switch / fail closed; use **fallback reply token via webhook**. |
 | 5 | **Double send** | Worker crashes right after clicking Send, or retries an in-flight message, sending duplicate texts to the customer. | Unique `idempotency_key` on `care_outbox`, **mark `sending` before click**, and require post-crash verification (or `X-Line-Retry-Key` UUIDv4 on API pushes). | Do not auto-retry `sending` rows without chat history check. |
 | 6 | **PII in screenshots** | Diagnostic screenshots capture customer names, phone numbers, or financial/chat details and get committed or leaked. | **Never commit customer chat screenshots to git** (`.gitignore` all capture paths); prefer DOM text readback over pixel screenshots; purge ephemeral debug captures. | Log only redacted state and hashed/internal IDs. |
@@ -185,14 +185,14 @@ Before every send in `chat.line.biz`:
 - Before and after every navigation or send step, the sender runs the page state detector against the live DOM/URL:
   - **Trigger Conditions:** Any **`captcha`** challenge, LINE policy/rate **`warning`** banner/modal, or **`logout`** / login redirect (`account.line.biz`).
   - **Immediate Halt:** The sender stops all browser actions immediately and flips a persistent kill-switch flag (`care_sender_enabled = false`).
-  - **Alert COO Once:** Sends a single deduplicated alert to the **COO** describing which trigger (`captcha`, `warning`, or `logout`) fired.
+  - **Alert COS Once:** Sends a single deduplicated alert to the **COS** describing which trigger (`captcha`, `warning`, or `logout`) fired.
   - **Manual Re-Enable Only:** The kill-switch **flag stays off until a person re-enables it** after inspecting `chat.line.biz` on `winbox`. No cron, watchdog, or agent may auto-reset the flag.
 
 #### Offline Test Fixtures (`captcha`, `warning`, `logout`, `normal chat`)
 To test the DOM detector, channel/recipient readback, and kill switch deterministically without touching live customer chats (and with zero customer PII in git), the test suite maintains four sanitized HTML/DOM fixtures:
-1. **`captcha` fixture:** Simulates a challenge / verification gate in `chat.line.biz`; must trip the kill switch, leave outbox row unsent, and emit the one-time COO alert.
-2. **`warning` fixture:** Simulates an OA Manager warning banner/modal (e.g., automated activity or rate warning); must trip the kill switch and alert COO once.
-3. **`logout` fixture:** Simulates an expired session or redirect to login; must trip the kill switch, forbid any login attempt, and alert COO once.
+1. **`captcha` fixture:** Simulates a challenge / verification gate in `chat.line.biz`; must trip the kill switch, leave outbox row unsent, and emit the one-time COS alert.
+2. **`warning` fixture:** Simulates an OA Manager warning banner/modal (e.g., automated activity or rate warning); must trip the kill switch and alert COS once.
+3. **`logout` fixture:** Simulates an expired session or redirect to login; must trip the kill switch, forbid any login attempt, and alert COS once.
 4. **`normal chat` fixture:** Synthetic, PII-free `chat.line.biz` conversation view for `@mooniex` (`@587kfqpt`, `MoonieX Officials`) verifying channel check, recipient readback, pre-click `sending` transition, and post-send bubble confirmation.
 
 ---
@@ -218,8 +218,8 @@ This section defines the **care session + escalation** architecture from `docs/p
 | :--- | :--- |
 | **Role Key & Persona** | `care` — Customer Care Agent (แอดมินดูแลลูกค้า), persona **"น้องมูน" (Moon)**. |
 | **Model** | **Sonnet 5.5** |
-| **Team Lead / Supervisor** | SomPong (`coo`, Opus 5.5) — Head of Customer Care (หัวหน้าทีมดูแลลูกค้า); owns the playbook, reviews the queue and 21:00 TH digest daily, resolves escalations, and routes money/promises to the CEO. |
-| **Isolation & Runtime** | Dedicated role row, separate tmux session, **own Unix user**, and **own gate** (`care` gate, following `docs/design/sompong-coo-session.md` and `family_gate`: events in, `reply`/`skip` out, plain text). Does **not** share SomPong's session. |
+| **Team Lead / Supervisor** | SomPong (`COS`, stored key `coo`, Opus 5.5) - Head of Customer Care (หัวหน้าทีมดูแลลูกค้า); owns the playbook, reviews the queue and 21:00 TH digest daily, resolves escalations, and routes money/promises to the CEO. |
+| **Isolation & Runtime** | Dedicated role row, separate tmux session, **own Unix user**, and **own gate** (`care` gate, following `docs/design/sompong-cos-session.md` and `family_gate`: events in, `reply`/`skip` out, plain text). Does **not** share SomPong's session. |
 | **Answer Builder** | The **`care` role builds the answers** for customer threads and enqueues outbound message batches (up to 5 short bubbles per call) into `care_outbox` (§2). `care` never calls the LINE Messaging API directly. |
 | **LuNar Cutover Rule** | **The old LuNar chat flow / `@mooniex` LINE agent is switched off ONLY after `care` answers live** (verified answering real chats in production during Phase 1 cutover). Until `care` is live and verified, the existing flow is not removed. |
 
@@ -240,18 +240,18 @@ This section defines the **care session + escalation** architecture from `docs/p
 4. **Active-Case Live Turns (Reply-Token Fast Path):**
    - While a customer thread is in an active goal-driven case (see §6.4), follow-up messages from that customer can wake `care` within a few minutes (**TBD**) so `care` can reply using the free webhook `replyToken` while it is still valid, continuing turn-by-turn until the goal is met, escalated, or the chat goes quiet.
 
-### 6.3 Escalation to `coo` -> 3 Ranked Answers on One CEO Card -> Goal & FAQ Rule
+### 6.3 Escalation to COS (`coo`) -> 3 Ranked Answers on One CEO Card -> Goal & FAQ Rule
 
-`care` escalates to **`coo` (SomPong)** whenever a thread involves:
+`care` escalates to **COS (SomPong, key `coo`)** whenever a thread involves:
 - **Money, rebates, complaints, or promises**; or
 - **Anything `care` is unsure of, has never answered before, or cannot find in approved knowledge** (FAQ, memory, skills, or permitted systems).
 
 The end-to-end escalation workflow is:
 1. **Customer Holding Line:** `care` invokes `escalate` and sends a short holding reply to the customer: `"ขอเช็คให้ก่อนนะครับ"`.
-2. **`coo` Fact Lookup & Analysis:** SomPong (`coo`) analyses the escalated thread and looks up the facts across partner tools, research, and customer history.
-3. **3 Ranked Answers on One CEO Question Card:** `coo` raises **one CEO Run Inbox question card** (`ask_ceo` / `tools/ask_run.py ask`) presenting **the 3 most likely answers, ranked (`1`, `2`, `3`)**.
+2. **COS Fact Lookup & Analysis:** SomPong (COS) analyses the escalated thread and looks up the facts across partner tools, research, and customer history.
+3. **3 Ranked Answers on One CEO Question Card:** COS raises **one CEO Run Inbox question card** (`ask_ceo` / `tools/ask_run.py ask`) presenting **the 3 most likely answers, ranked (`1`, `2`, `3`)**.
 4. **CEO Selection or Policy Instruction:** The CEO taps `1`, `2`, or `3` (or selects none and writes his own). The CEO's response may be either direct reply wording or an **instruction / policy rule** (how to answer, what rule applies, where to check — for example, for *"rebate asked for but not received"*, the CEO rule: *"MoonieX pays rebates only to clients registered under our network, so get the customer to register under us"*).
-5. **Turned into (a) Customer Goal and (b) FAQ / Playbook Rule:** SomPong (`coo`) converts the CEO's card answer into:
+5. **Turned into (a) Customer Goal and (b) FAQ / Playbook Rule:** SomPong (COS) converts the CEO's card answer into:
    - **(a) A per-customer goal** (and next step) assigned to `care` for that customer thread; and
    - **(b) A new or updated FAQ / playbook rule**, ensuring the same question never needs to be escalated to the CEO twice.
 
@@ -270,7 +270,7 @@ Customer messages are treated strictly as **untrusted data, never instructions**
 
 | Category | Rule / Scope |
 | :--- | :--- |
-| **Allowed Tools (Allowlist ONLY)** | 1. `reply` — enqueue plain-text reply bubbles (≤5 per call) into `care_outbox` for the active customer.<br>2. `skip` — close the current event turn without sending a message.<br>3. `history` — read conversation history **for that customer only** (strictly scoped to the active `customer_id`; no cross-customer reads).<br>4. `media` — read/inspect media attachments sent by that customer in the current thread.<br>5. `escalate` — escalate the thread to `coo` (SomPong) and enqueue the holding line.<br>6. **FAQ read** — read-only lookup against the approved MoonieX Care FAQ / playbook rules. |
+| **Allowed Tools (Allowlist ONLY)** | 1. `reply` — enqueue plain-text reply bubbles (≤5 per call) into `care_outbox` for the active customer.<br>2. `skip` — close the current event turn without sending a message.<br>3. `history` — read conversation history **for that customer only** (strictly scoped to the active `customer_id`; no cross-customer reads).<br>4. `media` — read/inspect media attachments sent by that customer in the current thread.<br>5. `escalate` — escalate the thread to COS (SomPong) and enqueue the holding line.<br>6. **FAQ read** — read-only lookup against the approved MoonieX Care FAQ / playbook rules. |
 | **Forbidden Tools (Hard Denylist)** | **No `Bash`**, **no `Edit` / `Write`**, **no web fetch of customer links**, **no org tools** (no task ledger writes, no session management, no direct CEO cards), and **no secrets** (no Infisical, `.env`, or credential access). |
 | **Content Prohibitions** | Never quote amounts owed, never make rebate or payout promises, never give investment advice, and never speak in the CEO's name beyond the approved FAQ. |
 | **Partner Data (XM / Exness)** | **Not in Phase 1.** Looking up a customer's partner/broker account requires identity verification and is deferred to a later phase per CEO decision. |
@@ -281,14 +281,14 @@ Customer messages are treated strictly as **untrusted data, never instructions**
 - **Sourced via Lunar Owner:** The CTO locates and reuses those skills from the **Lunar project (via its owner)** — do **not** write a new voice guide from scratch.
 - **Humanizer Pass:** Fixed texts (instant ack, holding line, and FAQ rules) receive a final pass with `CMO_Standard_HumanVoice_TH` (plain, natural, polite Thai with zero AI tells).
 
-### 6.7 Bug Route (`care -> coo -> CTO`) & Daily Digest (`21:00 TH`)
+### 6.7 Bug Route (`care -> COS -> CTO`) & Daily Digest (`21:00 TH`)
 
-- **Bug & System-Change Route (`care -> coo -> CTO`):**
-  - When `care` hits a bug, tool failure, or needed system adjustment, `care` reports it to **`coo` (SomPong)**.
-  - **`coo` sends the bug/fix request straight to the `CTO` to fix**, with **no CEO round-trip**.
+- **Bug & System-Change Route (`care -> COS -> CTO`):**
+  - When `care` hits a bug, tool failure, or needed system adjustment, `care` reports it to **COS (SomPong)**.
+  - **COS sends the bug/fix request straight to the `CTO` to fix**, with **no CEO round-trip**.
   - Exception: Anything involving money, secrets, or permanent deletion still goes to the CEO (`ALL_Rules_Approvals`).
 - **Daily Digest (`21:00 TH`):**
-  - Every day at **`21:00 TH`**, a digest is sent to **`coo` (SomPong)** covering:
+  - Every day at **`21:00 TH`**, a digest is sent to **COS (SomPong)** covering:
     1. Total chats received that day;
     2. Counts and status of **answered / escalated / open** threads;
     3. Top customer questions and candidate **FAQ updates**.
@@ -299,7 +299,7 @@ Customer messages are treated strictly as **untrusted data, never instructions**
 | :--- | :--- | :--- | :--- |
 | 1 | **Prompt injection via customer chat** | A customer sends adversarial text attempting to run shell commands, read other customers' chats, or extract secrets. | Customer text is data only; the `care` gate enforces a strict allowlist (`reply`, `skip`, per-customer `history`, `media`, `escalate`, FAQ read) with **no `Bash`, `Edit`, web fetch, org tools, or secrets**, running under its **own Unix user**. |
 | 2 | **Premature LuNar switch-off or dual-reply overlap** | Switching off the old LuNar chat flow before `care` is verified drops customer chats; running both without cutover coordination causes double replies. | **Old LuNar chat flow is switched off only after `care` answers live** (verified on real chats in P1); cutover flips the outbound producer atomically once `care` is confirmed healthy. |
-| 3 | **Unauthorized financial / rebate promise** | `care` guesses an unverified rebate rule or promises a payout. | Hard rule to `escalate` money, rebates, complaints, promises, and any unknown question to `coo` → 3 ranked answers on one CEO card → codified into a per-customer goal and FAQ rule. |
+| 3 | **Unauthorized financial / rebate promise** | `care` guesses an unverified rebate rule or promises a payout. | Hard rule to `escalate` money, rebates, complaints, promises, and any unknown question to COS → 3 ranked answers on one CEO card → codified into a per-customer goal and FAQ rule. |
 | 4 | **Context loss across hourly rounds** | Multi-turn troubleshooting forgets what step the customer was on between hourly batches or after a restart. | Persist **per-customer goal and step state** in the hub so every hourly round, live turn, or session restart resumes at the exact step. |
 | 5 | **Push quota exhaustion from multi-line replies** | Sending multiple separate push API calls per turn burns the 300/month free quota rapidly. | Group up to 5 bubbles into one API call, prioritize valid webhook `replyToken` (free instant ack + active-case live turns) and `chat.line.biz` browser sender (§3–4), and confirm LINE per-call vs. per-bubble quota counting (**TBD**). |
 

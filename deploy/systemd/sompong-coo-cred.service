@@ -1,0 +1,19 @@
+[Unit]
+Description=Hub database address of the COO's limited role, for a COO that runs in Paseo
+# mooniex-sompong.service owns the same folder and removes it when it stops: start this one after that.
+Conflicts=mooniex-sompong.service
+After=network-online.target mooniex-sompong.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Environment=ORG_HOST=contabo
+Environment=HOME=/root
+RuntimeDirectory=sompong-coo
+RuntimeDirectoryMode=0711
+ExecStart=/usr/bin/python3 /opt/MoonieXHQ/Agents/Core/tools/infisical_setup.py run Org-Coo prod --as contabo -- /bin/bash /opt/MoonieXHQ/Agents/Core/scripts/coo-org-db-cred.sh
+
+[Install]
+WantedBy=multi-user.target

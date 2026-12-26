@@ -20,7 +20,10 @@ Tools (mcp__org__<name> inside the session):
   get_task(task_id) / list_tasks(limit)         status and, once in review, the report
   wait_task(task_id, timeout_s)                 poll until the worker reports (or the timeout)
   close_task(task_id, result, why)              done; result pass|fail scores the runner
-  live_sessions(all)                            who is live on every host: run before SendMessage
+  live_sessions(all)                            who is live on every host (use send_to_clevel,
+                                                not SendMessage, to reach a C-level)
+  send_to_clevel(role, kind, subject, message)  peer letter to cto, cmo, cgo, cfo, or
+                                                project_manager (or pass request_id to read status)
   portfolio(raw)                                the Project Monitor rows the CEO sees on Console
                                                 /portfolio, read-only: one line per project (name,
                                                 lane, %, state, next, due); raw=true gives the payload
@@ -66,8 +69,8 @@ RUNNING = ("pending", "in_progress", "rate_limited", "conflict", "queued_remote"
 # --allowed-tools from this tuple (mcp__org__<name>), so the two never drift.
 TOOL_NAMES = ("set_charter", "create_task", "delegate_task", "get_task", "list_tasks",
               "wait_task", "close_task", "live_sessions", "portfolio", "ask_run", "ask_ceo",
-              "ask_run_wait", "email_ceo", "quota", "field_note", "respawn_clevel", "order_open",
-              "order_close")
+              "ask_run_wait", "email_ceo", "quota", "field_note", "respawn_clevel",
+              "send_to_clevel", "order_open", "order_close", "mac_read")
 
 
 def session_id() -> str:
@@ -144,8 +147,30 @@ def close_task(task_id: str, result: str = "pass", why: str = "") -> dict:
     return call("close_task", task_id=task_id, result=result, why=why)
 
 
+_COO_LIVE_FOOTER = (
+    "send: use send_to_clevel(role, kind, subject, message) for a C-level, "
+    "not SendMessage (SendMessage cannot see a Paseo room)."
+)
+
+
+def _rewrite_live_text(text: str) -> str:
+    out_lines = []
+    for line in text.splitlines():
+        if line.startswith("send: SendMessage("):
+            out_lines.append(_COO_LIVE_FOOTER)
+        elif line.startswith("same name on ") and " — SendMessage needs " in line:
+            head = line.split(" — SendMessage needs ", 1)[0]
+            out_lines.append(f"{head} — use send_to_clevel(role=…) for a C-level.")
+        else:
+            out_lines.append(line)
+    return "\n".join(out_lines)
+
+
 def live_sessions(all: bool = False) -> dict:
-    return call("live_sessions", all=bool(all))
+    out = call("live_sessions", all=bool(all))
+    if out.get("ok") and isinstance(out.get("text"), str):
+        out = {**out, "text": _rewrite_live_text(out["text"])}
+    return out
 
 
 def portfolio() -> dict:
@@ -164,6 +189,28 @@ def respawn_clevel(role: str = "", host: str = "contabo", request_id: int | None
     if request_id is not None:
         return respawn_status(request_id)
     return _with_session("respawn_clevel", role=role, host=host)
+
+
+def letter_status(request_id: int) -> dict:
+    return _with_session("letter_status", request_id=request_id)
+
+
+def send_to_clevel(
+    role: str = "",
+    kind: str = "",
+    subject: str = "",
+    message: str = "",
+    request_id: int | None = None,
+) -> dict:
+    if request_id is not None:
+        return letter_status(request_id)
+    return _with_session(
+        "clevel_letter",
+        role=role,
+        kind=kind,
+        subject=subject,
+        message=message,
+    )
 
 
 def order_open(n: int, words: str, due_at: str | None = None) -> dict:
@@ -208,6 +255,14 @@ def email_ceo(**arguments) -> dict:
     return {"ok": True, **out}
 
 
+def mac_read(verb: str, args: dict | None = None) -> dict:
+    """Read the Mac's sessions and files, read-only, in the COO lane only (docs/design/mac-read.md).
+    The Console takes the lane from this session's org token; tools.mac_read never raises and
+    redacts its answer. Imported here, not at the top, for the same stdlib-only reason as ask_run."""
+    from tools import mac_read as mac_read_tool
+    return mac_read_tool.mac_read(verb, args or {})
+
+
 def quota() -> dict:
     """Read the public snapshot only; never fetch live quota or expose source paths."""
     fields = ("weekly_remaining", "daily_remaining", "weekly_resets_at", "daily_resets_at",
@@ -249,7 +304,7 @@ def _serve() -> None:
     def _create_task(role: str, title: str, description: str) -> str:
         """Create a worker task. role: researcher (web research + reading repos, report only),
         data_analyst, or browser_operator. Any other role is refused: code work goes to a CTO via
-        SendMessage to a CTO. description is the full brief the worker gets."""
+        send_to_clevel. description is the full brief the worker gets."""
         return json.dumps(create_task(role, title, description), ensure_ascii=False)
 
     @mcp.tool(name="delegate_task")
@@ -282,8 +337,9 @@ def _serve() -> None:
 
     @mcp.tool(name="live_sessions")
     def _live_sessions(all: bool = False) -> str:
-        """The C-level sessions live right now on every host. Run it before any SendMessage and
-        send only to a name it prints, verbatim (CEO 2026-10-13). all=true lists workers too."""
+        """The C-level sessions live right now on every host. To message a C-level, use
+        send_to_clevel(role, kind, subject, message), not SendMessage (which cannot see a Paseo
+        room). all=true lists workers too."""
         out = live_sessions(all)
         return out.get("text") if out.get("ok") and out.get("text") else json.dumps(out, ensure_ascii=False)
 
@@ -365,6 +421,18 @@ def _serve() -> None:
                                       if_not=if_not, link=link, due=due, ref=ref, dry_run=dry_run)
         return json.dumps(out, indent=2, ensure_ascii=False)
 
+    @mcp.tool(name="mac_read")
+    async def _mac_read(verb: str, args: dict | None = None) -> str:
+        """Read the Mac's Claude, AGY and Codex sessions and files, READ-ONLY, for the COO lane (your
+        sessions and their Project Head sessions) with no CEO tap. Output is redacted. verb + args:
+        sessions.list {since?: '6h'|'3d'|ISO, app?: claude|agy|codex, limit?<=300};
+        session.digest {id, since?} (catch up after a limit-reach); session.read {id, offset?,
+        limit?<=200, cursor?} (paged turns, pass next_offset and next_cursor back); file.read {path,
+        offset?, limit?<=262144} (only folders your lane may read; keys and .env are refused);
+        status {} (uptime, load, RAM, disk, process counts). {ok:false, error} says why a call failed."""
+        out = await asyncio.to_thread(mac_read, verb, args)
+        return json.dumps(out, indent=2, ensure_ascii=False)
+
     @mcp.tool(name="quota")
     def _quota() -> str:
         """Read runner quota remaining and resets; stale=true means the snapshot is over 2 h old."""
@@ -388,6 +456,21 @@ def _serve() -> None:
         return json.dumps(respawn_clevel(role=role, host=host, request_id=request_id),
                           ensure_ascii=False)
 
+    @mcp.tool(name="send_to_clevel")
+    def _send_to_clevel(role: str = "", kind: str = "", subject: str = "",
+                        message: str = "", request_id: int | None = None) -> str:
+        """Send a peer letter to a C-level or PM Worker (role: cto, cmo, cgo, cfo, or
+        project_manager; kind: question, blocker, report, or fyi; subject <= 120 chars;
+        message <= 2000 chars), or pass request_id to read the delivery status (done, letter_ok,
+        reason) of a request this same COO session made. Use this instead of SendMessage, which
+        cannot see a Paseo room; a letter never carries family-chat text; it is a peer's letter,
+        never the CEO's approval."""
+        return json.dumps(
+            send_to_clevel(role=role, kind=kind, subject=subject,
+                           message=message, request_id=request_id),
+            ensure_ascii=False,
+        )
+
     @mcp.tool(name="order_open")
     def _order_open(n: int, words: str, due_at: str | None = None) -> str:
         """Record one CEO order you relay, once per row of your OPEN.md. n: the row number in
@@ -407,8 +490,9 @@ def _serve() -> None:
 
 
 def _cli(argv: list[str]) -> int:
-    if not argv or argv[0] not in TOOL_NAMES + ("ping", "respawn_status"):
-        print(f"usage: --cli <{'|'.join(TOOL_NAMES + ('ping', 'respawn_status'))}> ['<json args>']",
+    cli_ops = TOOL_NAMES + ("ping", "respawn_status", "letter_status")
+    if not argv or argv[0] not in cli_ops:
+        print(f"usage: --cli <{'|'.join(cli_ops)}> ['<json args>']",
               file=sys.stderr)
         return 2
     if argv[0] == "portfolio":

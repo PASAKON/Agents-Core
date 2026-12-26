@@ -91,9 +91,14 @@ class CareSender:
         return self._do_push(row)
 
     def _do_reply(self, row: dict) -> str:
+        rid = row["id"]
+        if self.outbox.foreign_account_numbers(row):
+            if not self.dry_run:
+                self.outbox.mark_failed(rid, "blocked_foreign_account_number")
+            self.alert_coo(f"care outbox row {rid} blocked: foreign account number (routed to human)")
+            return "blocked_foreign_account_number"
         if self.dry_run:
             return "would_reply"
-        rid = row["id"]
         if not self.outbox.claim_sending(rid, "api_reply"):
             return "skip_claimed"
         try:
@@ -113,6 +118,11 @@ class CareSender:
 
     def _do_push(self, row: dict) -> str:
         rid = row["id"]
+        if self.outbox.foreign_account_numbers(row):
+            if not self.dry_run:
+                self.outbox.mark_failed(rid, "blocked_foreign_account_number")
+            self.alert_coo(f"care outbox row {rid} blocked: foreign account number (routed to human)")
+            return "blocked_foreign_account_number"
         halted = self.outbox.get_flag(self._halted_key()) is not None
         if halted:
             dec = GateDecision(False, "monthly_halt")

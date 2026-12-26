@@ -8,7 +8,7 @@ Architecture:
 - Primary Brain: `claude-sonnet-5-5-high` (AGY lane `agy-claude`)
 - Auto-Fallback 1: `gemini-4-argon-high` (AGY lane `agy-gemini`)
 - Auto-Fallback 2: Codex `gpt-6-luna` high (`c_level_openai` in config/plans.yaml)
-- Auto-Fallback 3 (last): Claude Code `claude-sonnet-5-5`, effort high, plan mode
+- Auto-Fallback 3 (last): Claude Code `sonnet` (always the newest, CEO 2026-12-24), effort high, plan mode
 - All out: the PH waits and its lane C-level gets one blocker letter.
 A non-quota failure or a timeout stops the chain (the next runner would fail the same way).
 
@@ -47,13 +47,13 @@ QUOTA_SNAPSHOT = ROOT / "state" / "quota-snapshot.json"
 # then Codex Luna high (c_level_openai), then Claude Code Sonnet 5.5 high (invoke_claude). Opus/Flash share a lane with Sonnet/Argon, so
 # trying them after a limit only repeats the same 429.
 # CEO 15 Nov Q-20261115-1304-7ee7: Argon High first, AGY Sonnet High second.
-PRIMARY_MODEL = "gemini-4-argon-high"
+PRIMARY_MODEL = "gemini-helium-medium"
 FALLBACK_MODEL = "claude-sonnet-5-5-high"
-# A worker a PH sends to agy with no model: Argon High (the Gemini bucket), whatever the brain runs on.
-WORKER_AGY_MODEL = "gemini-4-argon-high"
+# A worker a PH sends to agy with no model: Helium medium (the Gemini bucket), whatever the brain runs on.
+WORKER_AGY_MODEL = "gemini-helium-medium"  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f)
 
 MODEL_CHAIN: tuple[tuple[str, str], ...] = (
-    ("gemini-4-argon-high", "agy-gemini"),
+    ("gemini-helium-medium", "agy-gemini"),  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f)
     ("claude-sonnet-5-5-high", "agy-claude"),
 )
 
@@ -65,12 +65,13 @@ MODEL_TO_BUCKET: dict[str, str] = {
     "claude-opus-5-5-low": "agy-claude",
     "claude-sonnet-5-5-medium": "agy-claude",
     "claude-sonnet-5-5-low": "agy-claude",
-    "gemini-4-argon-medium": "agy-gemini",
-    "gemini-4-argon-low": "agy-gemini",
+    "gemini-4-neon-medium": "agy-gemini",
+    "gemini-4-neon-low": "agy-gemini",
     "gemini-3.8-flash-medium": "agy-gemini",
     "gemini-3.8-flash-low": "agy-gemini",
     **{f"gemini-4-{m}-{e}": "agy-gemini" for m in ("hydrogen", "carbon") for e in ("low", "medium", "high")},
     "gemini-4-hydrogen-xhigh": "agy-gemini",
+    **{f"gemini-helium-{e}": "agy-gemini" for e in ("low", "medium", "high", "xhigh")},
 }
 
 LIMIT_PATTERNS: tuple[str, ...] = (
@@ -200,6 +201,18 @@ def get_shared_cooldown_models() -> set[str]:
     return out
 
 
+def project_model(project: str | None, plans_path: Path | None = None) -> str | None:
+    """The brain model the CEO named for one project (`ph_brain_models` in config/plans.yaml), else None."""
+    try:
+        import yaml
+        data = yaml.safe_load((plans_path or ROOT / "config" / "plans.yaml").read_text(encoding="utf-8")) or {}
+        models = {str(k).lower(): v for k, v in (data.get("ph_brain_models") or {}).items()}
+    except Exception:
+        return None
+    model = models.get((project or "").strip().lower())
+    return model if model in MODEL_TO_BUCKET else None
+
+
 def select_model_chain(
     preferred_model: str | None = None,
     *,
@@ -256,6 +269,28 @@ def is_quota_limit_text(text: str) -> str | None:
         if pat in low:
             return pat
     return None
+
+
+def is_lost_conversation_text(text: str) -> bool:
+    """Return True if `text` indicates agy could not find the requested conversation locally."""
+    if not text:
+        return False
+    if re.search(r'conversation\s+"[^"]+"\s+not\s+found', text, re.IGNORECASE):
+        return True
+    low = text.lower()
+    return "not found locally" in low and ("getconversationdetail" in low or "conversation" in low)
+
+
+def _is_lost_conversation_result(res: dict[str, Any]) -> bool:
+    """Return True if a failed AGY result indicates the passed conversation_id no longer exists."""
+    if res.get("ok") or res.get("timed_out"):
+        return False
+    if res.get("conversation_not_found"):
+        return True
+    combined = "\n".join(
+        str(part) for part in (res.get("raw_stdout"), res.get("raw_stderr"), res.get("response")) if part
+    )
+    return is_lost_conversation_text(combined)
 
 
 def _validate_ph_id(ph_id: str) -> str:
@@ -378,6 +413,37 @@ def build_initial_prompt(
     )
 
 
+def build_reseed_prompt(
+    *,
+    ph_id: str,
+    project: str,
+    lane: str,
+    owner: str | None,
+    message: str,
+    last_summary: str | None = None,
+    lost_conversation_id: str | None = None,
+) -> str:
+    """Build a fresh prompt with a re-seed preamble when a prior AGY conversation was lost."""
+    summary = str(last_summary or "").strip()[:2000]
+    summary_line = f"Last summary: {summary}\n" if summary else ""
+    lost_note = f" ({lost_conversation_id})" if lost_conversation_id else ""
+    preamble = (
+        f"[Conversation Re-seed: previous AGY conversation{lost_note} was not found locally. "
+        f"Starting fresh.]\n"
+        f"Project: {project}\n"
+        f"Lane: {lane}\n"
+        f"{summary_line}"
+        f"Please re-read your STATUS.md before continuing.\n"
+    )
+    return build_initial_prompt(
+        ph_id=ph_id,
+        project=project,
+        lane=lane,
+        owner=owner,
+        message=f"{preamble}\n{message}",
+    )
+
+
 def ensure_browser_agy_brief(brief: str, *, port: int = 9280) -> str:
     """Ensure a browser_operator brief targeting AGY carries the exact tokens tools/route.py requires."""
     text = (brief or "").strip()
@@ -471,6 +537,7 @@ def invoke_agy(
             "conversation_id": conversation_id,
             "response": f"brain timed out after {timeout_s}s; retry once with a shorter message",
             "limit_hit": None,
+            "conversation_not_found": False,
             "timed_out": True,
             "raw_stdout": "",
             "raw_stderr": "",
@@ -493,19 +560,29 @@ def invoke_agy(
     # model (e.g. gemini-4-argon-high) succeeds with returncode == 0 and a non-empty response.
     # Only treat this turn as limit_hit when it actually failed or emitted AGY_ERROR / limit text in response.
     has_agy_error_banner = "AGY_ERROR:" in (proc.stdout or "") or "AGY_ERROR:" in (proc.stderr or "")
-    if (
+    valid_json_reply = (
         isinstance(parsed, dict)
         and proc.returncode == 0
         and bool((response_text or "").strip())
         and not has_agy_error_banner
-    ):
+    )
+    if valid_json_reply:
         limit_hit = is_quota_limit_text("\n".join(part for part in (proc.stderr, response_text) if part))
     else:
         limit_hit = is_quota_limit_text(combined_text)
 
+    conversation_not_found = (
+        bool(conversation_id)
+        and not valid_json_reply
+        and is_lost_conversation_text(combined_text)
+    )
+    if conversation_not_found:
+        conv_id = None
+
     ok = (
         proc.returncode == 0
         and limit_hit is None
+        and not conversation_not_found
         and bool((response_text or "").strip())
         and "jetski: no output produced" not in combined_text
     )
@@ -516,6 +593,7 @@ def invoke_agy(
         "conversation_id": conv_id,
         "response": response_text,
         "limit_hit": limit_hit,
+        "conversation_not_found": conversation_not_found,
         "raw_stdout": proc.stdout,
         "raw_stderr": proc.stderr,
     }
@@ -588,7 +666,7 @@ def invoke_codex(prompt: str, *, model: str, conversation_id=None,
 
 
 # CEO 12 Nov: the very last brain, after both AGY lanes and Codex are out.
-CLAUDE_BRAIN_MODEL = "claude-sonnet-5-5"
+CLAUDE_BRAIN_MODEL = "sonnet"
 CLAUDE_BRAIN_EFFORT = "high"
 
 
@@ -718,6 +796,8 @@ def run_turn(
     effective_preferred = preferred_model
     if not effective_preferred and state.get("fallback_events") and state.get("active_model") in MODEL_TO_BUCKET:
         effective_preferred = state["active_model"]
+    if brain == "agy" and not preferred_model:
+        effective_preferred = project_model(state["project"]) or effective_preferred
     models_to_try = select_model_chain(
         effective_preferred,
         snapshot_path=snapshot_path,
@@ -726,6 +806,7 @@ def run_turn(
     attempted: list[dict[str, Any]] = []
     last_res: dict[str, Any] = {}
     telemetry_warning = {}
+    lost_conv_retried = False
 
     for idx, model in enumerate(models_to_try):
         runner = brain
@@ -756,6 +837,7 @@ def run_turn(
             else:
                 prompt = message
         fallback_triggered = idx > 0 or (force_fallback and model != PRIMARY_MODEL)
+        retried_lost_this_step = False
         with ph_state.turn(session_id=ph_id, project=state['project'],
                            warning_state=telemetry_warning,
                            brain=runner, model=model, doing=message,
@@ -766,6 +848,32 @@ def run_turn(
                     prompt, model=model, conversation_id=conv_id,
                     add_dirs=effective_dirs, timeout_s=timeout_s, agy_bin=agy_bin,
                 )
+                if (
+                    runner == "agy"
+                    and conv_id
+                    and not lost_conv_retried
+                    and _is_lost_conversation_result(res)
+                ):
+                    lost_conv_retried = True
+                    retried_lost_this_step = True
+                    old_conv_id = conv_id
+                    state["lost_conversation_id"] = old_conv_id
+                    state["conversation_id"] = None
+                    conv_id = None
+                    save_brain_state(state, brains_dir=brains_dir)
+                    prompt = build_reseed_prompt(
+                        ph_id=state["ph_id"],
+                        project=state["project"],
+                        lane=state.get("lane") or "cto",
+                        owner=state.get("owner"),
+                        message=message,
+                        last_summary=state.get("last_summary"),
+                        lost_conversation_id=old_conv_id,
+                    )
+                    res = BRAIN_RUNNERS[runner](
+                        prompt, model=model, conversation_id=None,
+                        add_dirs=effective_dirs, timeout_s=timeout_s, agy_bin=agy_bin,
+                    )
                 code = res.get('returncode')
                 outcome.update(returncode=code if code is not None else
                                (124 if res.get('timed_out') else 1))
@@ -837,6 +945,8 @@ def run_turn(
                 "response": res["response"],
                 "claude_code_tokens_used": 0 if runner != 'claude' else None,
             }
+        if retried_lost_this_step and not res.get("limit_hit"):
+            break
 
     summary = '; '.join(f"{a['model']} rc={a['returncode']} limit={a['limit_hit']} err={a['error'][:80]}"
                         for a in attempted)

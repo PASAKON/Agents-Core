@@ -70,7 +70,9 @@ if locks_dir.exists():
     for p in locks_dir.glob("project_head-*.spawned_by*"):
         sid = p.name.split("project_head-", 1)[1].split(".")[0]
         try:
-            owners_map[sid] = p.read_text(encoding="utf-8", errors="replace").strip()
+            raw = p.read_text(encoding="utf-8", errors="replace").strip()
+            parts = raw.split(":")
+            owners_map[sid] = f"lane: {parts[1].upper()}" if len(parts) == 3 and parts[1] else raw
         except OSError:
             pass
     for p in locks_dir.glob("*.uuid"):
@@ -273,7 +275,7 @@ def _run_probe_on_host(host: str, mode: str, arg: str = "", max_turns: int = 10)
             cmd = [
                 "ssh",
                 "-o",
-                "ConnectTimeout=6",
+                "ConnectTimeout=10",
                 "-o",
                 "BatchMode=yes",
                 "mooniex-vps",
@@ -283,12 +285,12 @@ def _run_probe_on_host(host: str, mode: str, arg: str = "", max_turns: int = 10)
                 str(arg),
                 str(max_turns),
             ]
-            proc = subprocess.run(cmd, input=_REMOTE_PROBE_PY, capture_output=True, text=True, timeout=20)
+            proc = subprocess.run(cmd, input=_REMOTE_PROBE_PY, capture_output=True, text=True, timeout=22)
         elif host == "winbox":
             cmd = [
                 "ssh",
                 "-o",
-                "ConnectTimeout=6",
+                "ConnectTimeout=8",
                 "-o",
                 "BatchMode=yes",
                 "winbox",
@@ -298,7 +300,7 @@ def _run_probe_on_host(host: str, mode: str, arg: str = "", max_turns: int = 10)
                 str(arg),
                 str(max_turns),
             ]
-            proc = subprocess.run(cmd, input=_REMOTE_PROBE_PY, capture_output=True, text=True, timeout=20)
+            proc = subprocess.run(cmd, input=_REMOTE_PROBE_PY, capture_output=True, text=True, timeout=22)
         else:
             return {"host": host, "ok": False, "error": f"unknown host {host!r}"}
 
@@ -519,8 +521,29 @@ def main(argv: list[str] | None = None) -> int:
     p_hand.add_argument("--host", choices=("mac", "contabo", "winbox"))
     p_hand.add_argument("--message", default="สรุปงานค้างจาก Claude Code session นี้ แล้วบอก Step ถัดไปที่ต้องทำต่อทันที")
 
+    p_auto = sub.add_parser("auto", help="Universal 3-app (Claude/AGY/Codex) smart takeover")
+    p_auto.add_argument("prompt", nargs="*", help="Freeform takeover request")
+    p_auto.add_argument("--self-app", choices=("auto", "claude", "agy", "codex"), default="auto")
+    p_auto.add_argument("--from-app", choices=("auto", "claude", "agy", "codex"), default="auto")
+    p_auto.add_argument("--host", choices=("all", "mac", "contabo", "winbox"), default="all")
+    p_auto.add_argument("--focus", default="")
+    p_auto.add_argument("--turns", type=int, default=15)
+    p_auto.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     try:
+        if args.cmd == "auto":
+            from tools import takeover
+            return takeover.main([
+                "auto",
+                *args.prompt,
+                "--self-app", args.self_app,
+                "--from-app", args.from_app,
+                "--host", args.host,
+                "--focus", args.focus,
+                "--turns", str(args.turns),
+                *(["--json"] if args.json else []),
+            ])
         if args.cmd == "scan":
             hosts = HOSTS if args.host == "all" else (args.host,)
             data = scan_all_hosts(hosts=hosts, limit_per_host=args.limit)

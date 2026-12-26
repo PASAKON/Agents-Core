@@ -20,12 +20,11 @@ Owner: CMO. Written 27 Oct 2026 from PH CnDrama #3511068d's EP01 (v2 26 Oct, v3 
 - **The premise of ลูกคิดประเมินฟ้า:** หลัวอี้, a tea server at the Qinglan auction house, carries a cracked jade abacus
   that appraises anything. Every appraisal costs him something from his own life.
 
-## The picture
-- 3D donghua-style animation: clearly animated, never photoreal.
-- **No text is burned into an episode (CEO 2026-10-26, Q-20261026-0804-62e3: no on-screen text at all).** One
-  picture serves every audio language; captions, titles and descriptions live in YouTube's per-language fields. A
-  fact the viewer needs is spoken by the narrator: v3 added narrator lines for the six facts v2 lost with its
-  overlays (`/opt/MoonieXHQ/Work/cn-series/cut/EP01_v2_lost_hud_facts.md`).
+## The picture & Channel UI/UX (Updated 2026-12-06, CEO ruling)
+- 3D donghua-style animation: clearly animated, never photoreal; **100% literal clause-synced moving 3D video** (`CMO_Rules_JadeTally_Production` rule 4).
+- **Channel UI/UX Color Lock = 100% Signature Emerald-Jade Green (`#0D6B50` / `#00C875` / `#8CE0BD` + Gold `#D4A237`), NEVER Blue (CEO 2026-12-06, modeled on `@iQIYIAnimeThailand`, `CMO_Standard_JadeTally_ChannelDNA`).** All channel UI overlays — top-left `พากย์ไทย` pill, top-right `JT` seal, `EP01` Opening Prologue (`บทนำปฐมบท`) letterbox pill, `EP02+` Recap (`ความเดิมตอนที่แล้ว`) letterbox pill, once-per-series Character Introduction Nameplates, `FULL` compilation badge, and `8s` Endframe — use Emerald-Jade Green + Gold across every series.
+- **Spoken dialogue captions are never burned into video frames:** captions, titles, and descriptions live in YouTube's 6 per-language tracks (`TH, VI, EN, ZH-TW, ZH-CN, ES`). `[SUPERSEDED 2026-12-06 for Channel UI Kit only]` "No text is burned into an episode (CEO 2026-10-26, Q-20261026-0804-62e3: no on-screen text at all)" — superseded strictly for the CEO-ordered Jade Tally UI/UX Kit (`บทนำปฐมบท`, `ความเดิมตอนที่แล้ว`, and Emerald Character Nameplates); dialogue subtitles remain 0% burned-in.
+- **Every rendered shot (`ทุก Shot`) is backed up to Google Drive (`ALL DRAFT/YT: คลิปจีน/EP<nn>/All Scene/`) with `md5Checksum` verification immediately upon render completion**, and local media staging is cleared once verified (`CMO_Rules_JadeTally_Production` rule 1).
 - Loudness: -14 LUFS for the master and for every audio track.
 
 ## The voice

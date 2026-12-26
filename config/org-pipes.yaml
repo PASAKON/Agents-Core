@@ -1,0 +1,213 @@
+# Org-wide pipes registry (public repo: no customer data, IPs, IDs, or URLs).
+# owner_lane: coo (COS) | cmo | cto | cfo
+# status:     working | in_repair | missing
+# external:   true when the tool lives outside this repo (reported as not_checked)
+# probe:      optional argv list for a safe read-only check (no shell, never sends/spends/takes winbox)
+
+pipes:
+  # --- CMO pipes ---
+  - id: cmo-ilag-sync
+    name: ILAG Drive sync
+    owner_lane: cmo
+    tool: scripts/gdrive-bridge/ilag_sync.py
+    card: update
+    status: working
+    probe: ["python3", "scripts/gdrive-bridge/ilag_sync.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-send-to-agy
+    name: Wake AGY room
+    owner_lane: cmo
+    tool: tools/send_to_agy.py
+    card: readonly
+    status: working
+    probe: ["python3", "tools/send_to_agy.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-ask-run
+    name: Run Inbox cards
+    owner_lane: cmo
+    tool: tools/ask_run.py
+    card: ask
+    status: working
+    probe: ["python3", "tools/ask_run.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-fal-lipsync
+    name: Fal lipsync (capped)
+    owner_lane: cmo
+    tool: tools/fal_lipsync.py
+    card: spend
+    args_note: "--max-usd"
+    status: working
+    probe: ["python3", "tools/fal_lipsync.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-winbox-line-send
+    name: Winbox LINE send
+    owner_lane: cmo
+    tool: scripts/winbox-line-send.sh
+    card: post
+    status: working
+    probe: ["bash", "-n", "scripts/winbox-line-send.sh"]
+    known_faults: ""
+
+  - id: cmo-flow-edit-card
+    name: Flow Video Edit card
+    owner_lane: cmo
+    tool: tools/flow_edit_card.py
+    card: custom
+    status: working
+    probe: ["python3", "tools/flow_edit_card.py", "--help"]
+    known_faults: "10 of 12 cards failed on 25 Dec before the fixes; the last one finished. Dry-run first"
+
+  - id: cmo-fal-tts
+    name: Fal voice (capped)
+    owner_lane: cmo
+    tool: tools/fal_tts.py
+    card: spend
+    args_note: "--max-usd"
+    status: working
+    probe: ["python3", "tools/fal_tts.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-tiktok-draft
+    name: TikTok upload to Draft
+    owner_lane: cmo
+    tool: tools/tiktok_post.py
+    card: post
+    args_note: "post --draft only; the CEO publishes in the app"
+    status: working
+    probe: ["python3", "tools/tiktok_post.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-episode-kit
+    name: Episode archive to Drive and pull back
+    owner_lane: cmo
+    tool: tools/episode_kit.py
+    card: update
+    status: working
+    probe: ["python3", "tools/episode_kit.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-video-env-doctor
+    name: Cross-host video environment and font lock doctor
+    owner_lane: cmo
+    tool: tools/video_env_doctor.py
+    card: readonly
+    status: working
+    probe: ["python3", "tools/video_env_doctor.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-video-preflight
+    name: Episode spec pre-render validator
+    owner_lane: cmo
+    tool: tools/video_preflight.py
+    card: readonly
+    status: working
+    probe: ["python3", "tools/video_preflight.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-mypasakon-render
+    name: MYPASAKON deterministic video renderer and checker
+    owner_lane: cmo
+    tool: tools/mypasakon_engine.py
+    card: update
+    status: working
+    probe: ["python3", "tools/mypasakon_engine.py", "--help"]
+    known_faults: ""
+
+  - id: client-copy-card
+    name: Client Delivery Copy Card (/run quiet)
+    owner_lane: cmo
+    tool: tools/client_copy_card.py
+    card: client_copy
+    status: working
+    probe: ["python3", "tools/client_copy_card.py", "--help"]
+    known_faults: ""
+
+  - id: cmo-telegram-cover-push
+    name: Telegram cover and description push from Contabo
+    owner_lane: cmo
+    tool: ""
+    card: post
+    status: missing
+    known_faults: "Retired by O-20261226-1936-a1a1; use Stage 3 /run copy_post card"
+
+  # --- COS pipes (key stays coo until Phase C; to be extended from registry v2) ---
+  - id: coo-care-approved-reply
+    name: Approved LINE OA and OpenChat replies
+    owner_lane: coo
+    tool: tools/care_approved_reply.py
+    card: reply
+    status: working
+    probe: ["python3", "tools/care_approved_reply.py", "--help"]
+    known_faults: ""
+
+  - id: coo-bl-dm-approved-reply
+    name: Approved BL TikTok DM replies (via /run card)
+    owner_lane: coo
+    tool: tools/bl_dm/cli.py
+    card: reply
+    args_note: "card-reply prints/raises /run card; send-reply --live requires --from-run-card + BL_DM_LIVE=1 + LIVE_APPROVED"
+    status: working
+    probe: ["python3", "-m", "tools.bl_dm", "send-reply", "--help"]
+    known_faults: ""
+
+  - id: coo-partner-client
+    name: Broker partner client lookup
+    owner_lane: coo
+    tool: partner_client
+    card: partner
+    external: true
+    status: working
+    known_faults: ""
+
+  - id: coo-tiktok-story
+    name: TikTok Story prepare (draft or CEO card; --go via Run card)
+    owner_lane: coo
+    tool: tools/tiktok_story.py
+    card: post
+    args_note: "--go runs only from a Run card; cap 3/day TH/account"
+    status: working
+    probe: ["python3", "tools/tiktok_story.py", "--help"]
+    known_faults: "tiktok_post.py does not record clip drafts, so TikTok's shared 5-drafts/24h limit cannot be auto-counted"
+
+  - id: coo-pm-pipe
+    name: Project Manager Registry CLI pipe
+    owner_lane: coo
+    tool: tools/pm_pipe.py
+    card: update
+    status: working
+    probe: ["python3", "tools/pm_pipe.py", "--help"]
+    known_faults: ""
+
+  # --- CTO pipes ---
+  - id: cto-ph-fresh
+    name: Fresh Paseo chat for Project Head
+    owner_lane: cto
+    tool: tools/ph_fresh.py
+    card: update
+    status: working
+    probe: ["python3", "tools/ph_fresh.py", "--help"]
+    known_faults: ""
+
+  - id: cto-bldm-case-file
+    name: BL TikTok DM escalation case export for COS
+    owner_lane: cto
+    operator: coo
+    tool: tools/bl_dm/cli.py
+    card: readonly
+    status: working
+    probe: ["python3", "-m", "tools.bl_dm", "--help"]
+    known_faults: ""
+
+  # --- CFO pipes ---
+  - id: cfo-credit-ledger
+    name: Credit spend ledger
+    owner_lane: cfo
+    tool: tools/credit_ledger.py
+    card: readonly
+    status: working
+    probe: ["python3", "tools/credit_ledger.py", "--help"]
+    known_faults: ""

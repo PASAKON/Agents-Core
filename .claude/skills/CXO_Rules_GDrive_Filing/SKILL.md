@@ -1,7 +1,7 @@
 ---
 name: CXO_Rules_GDrive_Filing
 kind: rules
-owner: COO
+owner: COS
 aka: [gdrive-filing]
 origin: mooniex-org
 scope: >-
@@ -147,6 +147,11 @@ history when possible (don't guess) — e.g. the mooniex-claudeflow
 `videolib.js` `VIDEO_MODEL_T2V`/`VIDEO_MODEL_I2V` constants + git history
 pinned "Kling V3 Pro" (`fal-ai/kling-video/v3/pro/...`) as the model for
 every file generated 2026-04-10 through at least 2026-05-19.
+
+### Shared iOS App Icons naming & 30-day freshness check (confirmed 2026-12-17, `Q-20261217-1500-3f68`)
+Official unmodified `512×512` iOS App Store icons shared across every channel (`MYPASAKON`, `BLACK LIQUIDITY`, etc.) live in **`ALL DRAFT/ASSETS/ALL Assets/iOS App Icons/`** (`1K-_F6j-2MobWCBYL9F8aBWiLu7thUmPD`, mirrored locally at `Assets/MoonieX/IOSAppIcons/`) so editors never scrape the web repeatedly (`CMO_Standard_IOSAppIcons`):
+1. **Dated filename with brand name (`ต้องมีวันที่ และ ชื่อ Logo`):** every icon is named `(<AppName>-iOS-512)_(<DD-MM-YYYY>).jpg` — e.g. `(XM-iOS-512)_(17-12-2026).jpg`, `(MT5-iOS-512)_(17-12-2026).jpg` — paired with `IOS_ICONS_MANIFEST.json` recording Apple `track_id`, `seller_name`, `md5`, `verified_date`, `refresh_after` (`+30` days), and `drive_file_id`.
+2. **30-day freshness check (`ทุกๆ 1 เดือนเมื่อตัดต่อ เช็คว่า Logo ถูกเปลี่ยนไปแล้วหรือยัง`):** whenever an episode uses a cached icon whose `verified_date` is `>= 30` days old, run `tools/ios_app_icons.py check <App...>`. If the live Apple App Store `artworkUrl512` MD5 is unchanged, only `verified_date` / `refresh_after` is bumped. If the brand changed its icon, upload the new dated file `(<AppName>-iOS-512)_(<DD-MM-YYYY>).jpg` to `ALL Assets/iOS App Icons/`, verify MD5 by ID (Rule 12), and **never delete the previous dated file** (Rule 11).
 
 ### External auto-backups landing in Drive (Facebook, etc.)
 Meta's "Export your information → Google Drive" recurring-transfer feature
@@ -589,6 +594,28 @@ working copy, and both are correct" — the first story's `Element/Character|Loc
 listed 0 files (2026-09-23), so the Mac folder was the only copy; a disk clear-up
 deleted it and it came back from the iCloud Trash, 23/23 by md5.
 
+## TikTok & Client Episodes (`MYPASAKON`, `BLACK LIQUIDITY`, per-clip channels): Standard `Edit Kit/` & Post-Draft Disk Cleanup (CEO 2026-12-14, `Q-20261213-1754-0163`)
+
+CEO ruling (`Q-20261213-1754-0163`, co-designed across `MYPASAKON` & `BLACK LIQUIDITY`): *"เมื่อส่งลง Tiktok Draft แล้ว ให้เคลียร์พื้นที่และสำรองไฟล์ลง GDrive ได้เลย แล้วถ้าลูกค้าต้องแก้ ก็ค่อยโหลดมาปรับแก้"* + *"อนุมัติแผนร่วมทั้งหมด + สำรอง Edit Kit"*.
+
+1. **Standard 4-Subfolder Episode Layout (`ALL DRAFT/<CHANNEL>/<Episode Title>/`, pre-approved for every episode without re-asking):**
+   - `Script` (Google Doc) + `_MANIFEST.json` at the episode root.
+   - `Audio/` — Raw voice + approved master (`voice-approved-master.mp3`/`.wav`) + phrase/TTS takes & timings (`edl_spec.json`, `cues-approved.json`, `whisper-segments.json`, `voice-takes.tar.gz`) so revising 1 spoken sentence never requires re-generating or re-trimming the whole episode.
+   - `AI Drafts/` — Paid Lipsync clips (`lipsync/*.mp4`) and episode-specific screen captures (`footage/*.mp4`).
+   - **`Edit Kit/`** — The complete portable code & plate package required to re-render a targeted revision in 1–2 minutes across `Mac`, `Contabo`, or `Winbox` with `$0.00` extra AI spend:
+     - Render & timeline code (`render.py` / `build.py`, `edit.tsv` / `beats.json`, `graphics.cjs` / `cmo-art.mjs`, `compose.html`, `styles.css`, `PALETTE.md`, `EDIT-HANDOFF.md`, `BUILD.md`).
+     - **`Pure-Art.jpg` + `cover.html`** (clean cover background art *before* text compositing, so cover copy edits render in 2 seconds without new ImageGen spend).
+     - **`plates.tar.gz` + `plates.manifest.json`** (episode web/news captures, redacted evidence stills, DOM `highlights.json` rects, fonts, and trimmed non-catalogue inserts packed as one tarball `~15–250 MB` to avoid Drive per-file rate limits and live-webpage drift; folds `real/` captures inside `Edit Kit/`).
+     - **`SHARED_ASSETS.json`** (records `drive_id`, `md5`, and `local_rel_path` for shared `ALL Assets` / `AI Assets` / `SFX` items — **never** re-upload central library B-roll or BGM into per-episode folders).
+   - `Finals/` — Clean deliverables ONLY (`<Episode>-Final.mp4`, `<Episode>-Cover.jpg`, `description.txt`). Never mix `.py`/`.cjs`/`.tsv` code into `Finals/`.
+2. **Mandatory Cross-OS Portability in `Edit Kit/`:**
+   - Never hardcode host-specific binary or module paths (`/Users/gob/...`, `/Applications/Google Chrome.app/...`, `/tmp/bl-...`, `winbox:ep*-render`). Resolve `CHROME_BIN` and `PUPPETEER_MODULE_PATH` via `python3 Agents/Core/tools/episode_kit.py env --export` and use relative media paths (`../Audio/`, `../AI Drafts/`, `./plates/`).
+3. **Trigger — Immediate Archive, MD5 Read-Back, and Disk Cleanup on the Host That Holds the Folder (`tools/episode_kit.py`):**
+   - Immediately after an episode reaches **TikTok Draft (`SEND_TO_USER_INBOX`)** OR **client review link delivery** (`Bitunix`, broker campaigns):
+     1. Run `python3 Agents/Core/tools/episode_kit.py archive --drive-episode <folder_id> ...` to upload `Audio/`, `AI Drafts/`, `Edit Kit/`, and `Finals/`, verifying **every** uploaded file's `md5Checksum` read back directly by Drive `file_id` (Rule 12) and keeping prior versions under `_v2`, `_v3` suffixes (Rule 11).
+     2. Put `--clean-local <folder>` in that same `archive` command, run on the host that holds the folder (`Mac` or `Contabo` `Work/<ep>`, `Winbox` `<ep>-render/`): the tool only trusts files it read back from Drive in that run, so a folder on a second host needs its own full `archive` run there. It removes the folder once 100% of MD5s verify, and the tool logs to `~/.claude/logs/drive-archive.log`. Never delete an episode work folder any other way. If the tool refuses, stop and tell the owner of the work. Never stage multi-hundred-MB render folders in Contabo `/tmp/`.
+   - If the client or CEO later requests a revision, restore on demand with `python3 Agents/Core/tools/episode_kit.py pull --drive-episode <folder_id> --dest Work/<ep>`, apply the targeted edit, and upload the new revision as `_v2` / `-V2` with a full `archive` run that has `--clean-local <folder>` in the same command, on the host that holds the folder.
+
 ### When the CEO defines a new folder or gives a new rule
 1. A rule goes in this file (the Hard rules list or its branch section); a
    folder's row and tree line go in the map, same turn (rule 6).
@@ -620,3 +647,4 @@ deleted it and it came back from the iCloud Trash, 23/23 by md5.
 - 2026-10-02 [MISSING] §ilag_rest helper — `ilag_rest.upload(path,name,parent)` returns `(info, created)`, not a file id, and `flink(fid)` is the FOLDER url while `link(fid)` is the file url; a bulk uploader that logged `flink(upload(...))` wrote ~5–7 malformed-link ADD lines into the EP1 `logs.txt` (append-only, so they stay; the re-run appended correct lines marked as superseding). Unpack the tuple and use `link()` for files before the first log line · evidence: cmo-c7879552, drive_up.log 110/110 failed [] · status: pending
 - 2026-10-10 [MISSING] §Film work — no rule said when takes go to Drive while a film is still being shot; THE LAST BELL ran 5 days with 150 takes on the Mac and none on Drive, and the CEO asked to clear old takes. CEO ruling the same day: back up every take automatically with md5, never ask; local keeps only the takes the edit uses · evidence: session cto-671f688f, lb_drive_backup.py + lb_queue_guard.py, Drive All Scene 1pT0rGcZqnbWE6-fTEdt5nkibzViGfkoV · status: promoted
 - 2026-10-11 [COSTLY] §Hard rules 3 + §Film work — second sighting of the 09-27 miss: The Old Telling EP1 (CMO) ran 2 days and 6 ACTs, about 460 MB of takes (ACT 1 to 6, retakes included), with no Drive folder asked for, so the "back up every take automatically" rule (10-10) had nothing to write to and rule 3 forbids creating one unasked. The ask (full path + sub-folders) goes out when the FIRST ACT is fired, not at the cut. Prevented by: one line in the story-start checklist of the film workflow skill · evidence: cmo-f76492bf, docs/prompts/the-old-telling-ep1/PLAN.md 2026-10-11, clips1..6 in the session scratchpad · status: pending
+- 2026-12-17 [MISSING] §ALL Assets — CEO approved (`Q-20261217-1500-3f68`) shared `ALL DRAFT/ASSETS/ALL Assets/iOS App Icons/` (`1K-_F6j-2MobWCBYL9F8aBWiLu7thUmPD`) with dated `(<AppName>-iOS-512)_(DD-MM-YYYY).jpg` naming and mandatory 30-day App Store icon change checks (`tools/ios_app_icons.py check`), keeping superseded dated icons on Drive per Rule 11 · evidence: Q-20261217-1500-3f68, Drive 1K-_F6j-2MobWCBYL9F8aBWiLu7thUmPD → §Shared iOS App Icons naming · status: promoted

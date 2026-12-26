@@ -113,6 +113,19 @@ CAP_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")  # the hub's own cap number (tools
 EXIT_FAIL, EXIT_BAD, EXIT_CAP, EXIT_KEY = 1, 2, 3, 4
 
 
+def _open_spend_reservation(amount: float, episode_id: str | None = None):
+    try:
+        import importlib
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        mod = importlib.import_module("lib.spend_gate")
+    except ImportError:
+        return None
+    res = mod.PipeSpendReservation(provider="fal", unit="usd", amount=amount, episode_id=episode_id)
+    res.reserve()
+    return res
+
+
 class JobError(ValueError):
     """The job file, a path in it or its ledger is not usable; nothing was spent."""
 
@@ -484,9 +497,15 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"dry run: {name} {c['chars']} chars ${cost:.4f}, total ${spent:.4f}", flush=True)
                     break
                 voice_label = body.get("voice") or c["ref"].name
+                try:
+                    spend_res = _open_spend_reservation(cost, episode_id=job_path.stem)
+                except Exception as exc:
+                    print(f"spend gate refused {name}: {exc}", flush=True)
+                    return EXIT_CAP
                 write_row(lf, {"what": "attempt", "name": name, "model": model, "chars": c["chars"],
                                "usd": round(cost, 6), "voice": voice_label,
                                "timestamps": bool(body.get("timestamps"))})
+                called_api = False
                 try:
                     call_body = body
                     if "ref" in c:
@@ -494,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
                         if ref_path not in uploaded:
                             uploaded[ref_path] = upload(ref_path, key)
                         call_body = {**body, "audio_urls": [uploaded[ref_path]]}
+                    called_api = True
                     rid, res = one_call(model, key, call_body)
                     out_dir.mkdir(parents=True, exist_ok=True)
                     (out_dir / f"{name}.json").write_text(json.dumps(res, ensure_ascii=False, indent=1),
@@ -501,6 +521,8 @@ def main(argv: list[str] | None = None) -> int:
                     audio = out_dir / f"{name}.{audio_ext(res.get('audio') if isinstance(res, dict) else None)}"
                     download(res["audio"]["url"], audio)
                 except FalError as e:
+                    if spend_res is not None:
+                        spend_res.settle(cost) if called_api else spend_res.release()
                     write_row(lf, {"what": "result", "name": name, "ok": False, "code": e.code})
                     print(f"FAIL {name}: {redact(str(e))}", flush=True)
                     if e.code == 422 and body.get("timestamps"):
@@ -518,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
                         return EXIT_FAIL
                     break
                 except (OSError, ValueError, KeyError, TypeError, RecursionError, http.client.HTTPException) as e:
+                    if spend_res is not None:
+                        spend_res.settle(cost) if called_api else spend_res.release()
                     write_row(lf, {"what": "result", "name": name, "ok": False, "code": e.__class__.__name__})
                     print(f"FAIL {name}: {e.__class__.__name__}: {redact(str(e))[:200]}", flush=True)
                     fails += 1
@@ -531,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
                     if actual > cost:
                         extra = actual - cost
                         spent += extra
+                if spend_res is not None:
+                    spend_res.settle(cost + extra)
                 res_row: dict = {"what": "result", "name": name, "ok": True, "request_id": rid}
                 if extra > 0:
                     res_row["extra_usd"] = round(extra, 6)

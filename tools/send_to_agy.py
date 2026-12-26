@@ -60,7 +60,7 @@ from lib import config as org_config  # noqa: E402
 from lib import db, mailbox, mesh, notify  # noqa: E402
 from lib.config import display_for, is_c_level  # noqa: E402
 from lib.roles import PH_ROLE, c_level_roles  # noqa: E402
-from tools import agent_transport, agy_card_run, live_sessions, mail_wake, ph_brain, send_to_cxo  # noqa: E402
+from tools import agent_transport, agy_card_run, agy_resume_queue, live_sessions, mail_wake, ph_brain, send_to_cxo  # noqa: E402
 
 HOSTS: tuple[str, ...] = ("contabo", "mac", "winbox")
 
@@ -638,7 +638,7 @@ elif mode in ("send", "resume"):
     message = payload["message"]
     prompt = payload["prompt"]
     conv_id = payload["conversation_id"]
-    model = payload.get("model") or "gemini-4-argon-high"
+    model = payload.get("model") or "gemini-4-neon-high"
     agy_mode = payload.get("mode") or "accept-edits"
     cwd = payload.get("cwd") or str(agents_root)
     surface = payload.get("app_vs_cli") or "CLI"
@@ -717,9 +717,11 @@ elif mode == "reply":
     from_box = payload["from_box"]
     message = payload["message"]
     from lib import mailbox
-    from tools import mail_wake, send_to_cxo
+    from tools import mail_wake, send_to_cto, send_to_cxo
     if to_sid == "active" or not to_sid:
         to_sid = send_to_cxo._active_session_id(to_role) or "fresh"
+    else:
+        to_sid = send_to_cto.resolve_owner(to_role, to_sid)
     to_box = f"{to_role}-{to_sid}"
     letter_path = mailbox.send(
         to_role, to_sid, message, from_role, from_sid,
@@ -1055,6 +1057,29 @@ def resolve_sender(
         raise
 
 
+def _has_local_brain_or_conv(
+    cid: str,
+    *,
+    home_dir: Path | None = None,
+    brains_dir: Path | None = None,
+) -> bool:
+    """Return True if `cid` has a real trajectory/brain file on the current host."""
+    if not cid:
+        return False
+    hdir = Path(home_dir) if home_dir else Path.home()
+    for sub in ("antigravity", "antigravity-cli"):
+        base = hdir / ".gemini" / sub
+        if (base / "brain" / cid).is_dir() or (base / "conversations" / f"{cid}.pb").is_file():
+            return True
+    bdir = Path(brains_dir) if brains_dir else (ROOT / "state" / "ph-brains")
+    if bdir.is_dir():
+        for pf in bdir.glob("*.json"):
+            with contextlib.suppress(OSError, ValueError):
+                if cid in pf.read_text(encoding="utf-8", errors="replace").lower():
+                    return True
+    return False
+
+
 def resolve_target(
     target: str,
     *,
@@ -1070,16 +1095,31 @@ def resolve_target(
         raise TargetNotFoundError("target box or conversation UUID cannot be empty")
     needle_low = needle.lower()
 
+    here = current_host(env)
     sdir = Path(sessions_dir or agy_card_run.AGY_SESSIONS_DIR)
+
+    def _valid_local_session_record(data: dict[str, Any]) -> bool:
+        if not isinstance(data, dict) or data.get("parked") is True:
+            return False
+        cid_v = str(data.get("conversation_id") or "").strip().lower()
+        if not cid_v:
+            return False
+        rec_host = str(host or data.get("host") or here).lower()
+        # In live runtime (`sessions_dir is None`), ignore ghost local records whose UUID
+        # does not exist on this host so Step 2 (`scan_host`) finds the real host (e.g. Mac App).
+        if sessions_dir is None and rec_host == here and not _has_local_brain_or_conv(cid_v, home_dir=home_dir, brains_dir=brains_dir):
+            return False
+        return True
+
     # 1. Check local state/agy-sessions/<box>.json directly
     if sdir.is_dir() and not sdir.is_symlink():
         direct = sdir / f"{needle}.json"
         if direct.is_file() and not direct.is_symlink():
             with contextlib.suppress(OSError, ValueError):
                 data = json.loads(direct.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("conversation_id"):
+                if _valid_local_session_record(data):
                     cid = str(data["conversation_id"]).strip().lower()
-                    thost = (host or data.get("host") or current_host(env)).lower()
+                    thost = (host or data.get("host") or here).lower()
                     surf = _detect_surface(False, False, data)
                     return {
                         **data,
@@ -1096,7 +1136,7 @@ def resolve_target(
                 continue
             with contextlib.suppress(OSError, ValueError):
                 data = json.loads(f.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
+                if not _valid_local_session_record(data):
                     continue
                 cid = str(data.get("conversation_id") or "").strip().lower()
                 box_name = str(data.get("box") or f.stem).strip()
@@ -1105,7 +1145,7 @@ def resolve_target(
                     or cid == needle_low
                     or (len(needle_low) >= 8 and cid.startswith(needle_low))
                 ):
-                    thost = (host or data.get("host") or current_host(env)).lower()
+                    thost = (host or data.get("host") or here).lower()
                     surf = _detect_surface(False, False, data)
                     return {
                         **data,
@@ -1118,7 +1158,6 @@ def resolve_target(
                     }
 
     # 2. Scan hosts (local host first, then remote hosts)
-    here = current_host(env)
     search_hosts: tuple[str, ...]
     if host and host.lower() in HOSTS:
         search_hosts = (host.lower(),)
@@ -1224,8 +1263,14 @@ def _spawn_detached_local_agy(
     sessions_dir: Path | None = None,
     agy_bin: str | None = None,
     env: dict[str, str] | None = None,
+    skip_permissions: bool = False,
 ) -> int | None:
-    """Start `agy -p <prompt> --conversation <uuid>` detached on the local host."""
+    """Start `agy -p <prompt> --conversation <uuid>` detached on the local host.
+
+    skip_permissions: the Mac App rooms only (CEO Q-20261203-1758-c9f2, 4 Dec
+    2026 01:07 TH: "สิทธิ์เต็มที่ แบบที่ AGY APP ทำได้"). In print mode agy
+    otherwise refuses every unsandboxed command, so a room cannot cut or raise a card.
+    """
     sdir = Path(sessions_dir or agy_card_run.AGY_SESSIONS_DIR)
     sdir.mkdir(parents=True, exist_ok=True)
     log_path = sdir / f"send-{box}.log"
@@ -1247,6 +1292,8 @@ def _spawn_detached_local_agy(
         "--output-format",
         "json",
     ]
+    if skip_permissions:
+        cmd.append("--dangerously-skip-permissions")
     dirs = list(add_dirs or [run_cwd, str(ROOT)])
     seen_dirs: list[str] = []
     for d in dirs:
@@ -1255,6 +1302,7 @@ def _spawn_detached_local_agy(
             cmd.extend(["--add-dir", str(d)])
 
     child_env = dict(os.environ if env is None else env)
+    child_env.setdefault("HOME", os.path.expanduser("~"))
     child_env["AGY_CONVERSATION_ID"] = conversation_id
     child_env["AGY_BOX"] = box
     child_env["CXO_ROLE"] = "cto" if to_role == "project_head" else (to_role if to_role in c_level_roles() else "cto")
@@ -1286,6 +1334,135 @@ def _spawn_detached_local_agy(
         return getattr(proc, "pid", None)
     finally:
         os.close(fd)
+
+
+def _agy_turn_marker(conversation_id: str, surface: str) -> tuple:
+    """Observe transcript activity, not merely a successfully allocated PID."""
+    store = "antigravity" if surface == "App" else "antigravity-cli"
+    brain = Path.home() / ".gemini" / store / "brain" / conversation_id
+    paths = [brain / ".system_generated" / "logs" / name
+             for name in ("transcript.jsonl", "transcript_full.jsonl")]
+    paths.append(brain / "transcript.jsonl")
+    markers = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            markers.append((str(path), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            pass
+    return tuple(markers)
+
+
+def _resume_registered_agy(letter: dict, rec: dict) -> dict[str, Any]:
+    """Resume on the receiving Mac using trusted local registration metadata."""
+    import time
+
+    role, sid = letter["to_role"], letter["to_session"]
+    box = f"{role}-{sid}"
+    conv_id = str(rec["conversation_id"])
+    if not _UUID_RE.fullmatch(conv_id):
+        raise ValueError("invalid registered conversation UUID")
+    surface = rec.get("app_vs_cli") or rec.get("surface")
+    if not surface:
+        app_store = Path.home() / ".gemini" / "antigravity"
+        is_app = ((app_store / "brain" / conv_id).exists()
+                  or (app_store / "conversations" / f"{conv_id}.pb").exists())
+        surface = "App" if is_app else "CLI"
+
+    # Primary instant path for Desktop App conversations: deliver straight into the running
+    # Antigravity Hub via `language_server agentapi send-message` over localhost HTTP!
+    # Works even inside sshd (`SSH_CONNECTION`) with zero Keychain prompt, zero zombie CLI
+    # processes, and triggers the open Desktop App window immediately in <0.1s.
+    if surface == "App":
+        live_ls = str(rec.get("ls_address") or "").strip()
+        live_csrf = str(rec.get("csrf_token") or "").strip()
+        if not (live_ls and live_csrf and agy_card_run._is_ls_address_listening(live_ls)):
+            hub = agy_card_run.discover_live_app_hub()
+            if hub:
+                live_ls = str(hub["ls_address"])
+                live_csrf = str(hub["csrf_token"])
+            else:
+                live_ls, live_csrf = "", ""
+        if live_ls and live_csrf:
+            drained = mailbox._drain_envelope(role, sid, None)
+            api_prompt = (
+                agy_card_run.format_wake_prompt(box, drained)
+                if drained
+                else format_send_prompt(
+                    box=box,
+                    from_box=f"{letter['from_role']}-{letter['from_session']}",
+                    message=letter["body"],
+                    from_host=letter.get("from_host") or "unknown",
+                    target_host="mac",
+                )
+            )
+            api_res = agy_card_run._call_agentapi_send_message(
+                api_prompt,
+                conversation_id=conv_id,
+                ls_address=live_ls,
+                csrf_token=live_csrf,
+                agentapi_exe=rec.get("agentapi_exe"),
+                project_id=rec.get("project_id"),
+                app_data_dir=rec.get("app_data_dir") or str(Path.home() / ".gemini" / "antigravity"),
+                title=f"Message from {letter['from_role']}-{letter['from_session']}",
+                timeout_s=20,
+            )
+            if api_res.get("ok"):
+                rec["ls_address"] = live_ls
+                rec["csrf_token"] = live_csrf
+                rec["last_wake_at"] = _now_iso()
+                rec["last_wake_ok"] = True
+                rec["last_wake_method"] = "agentapi"
+                rec["last_response_preview"] = (api_res.get("response") or "")[:500]
+                with contextlib.suppress(OSError):
+                    spath = agy_card_run.session_path(box)
+                    if spath.is_file():
+                        spath.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                return {"woke": True, "method": "agentapi", "ls_address": live_ls}
+            # Restore drained letters before falling through to CLI queue if HTTP call failed
+            if drained:
+                with contextlib.suppress(Exception):
+                    mailbox.send(role, sid, letter["body"], letter["from_role"], letter["from_session"], kind="message")
+
+    model = rec.get("model") or agy_card_run.DEFAULT_MODEL
+    chain = ph_brain.select_model_chain(model)
+    chosen = chain[0] if chain else model
+    before = _agy_turn_marker(conv_id, surface)
+    # Under sshd (the forced command) agy cannot read its macOS login and exits
+    # with "Authentication required"; the GUI LaunchAgent starts it instead.
+    if os.environ.get("SSH_CONNECTION") and agy_resume_queue.agent_installed():
+        job = agy_resume_queue.enqueue({
+            "prompt": format_send_prompt(
+                box=box, from_box=f"{letter['from_role']}-{letter['from_session']}",
+                message=letter["body"], from_host=letter.get("from_host") or "unknown",
+                target_host="mac"),
+            "box": box, "to_role": role, "to_sid": sid, "conversation_id": conv_id,
+            "model": chosen, "mode": rec.get("mode") or agy_card_run.DEFAULT_MODE,
+            "cwd": str(rec.get("cwd") or ROOT), "add_dirs": rec.get("add_dirs"),
+            "surface": surface, "app_data_dir": rec.get("app_data_dir"),
+        })
+        for _ in range(16):
+            time.sleep(0.25)
+            if _agy_turn_marker(conv_id, surface) != before:
+                return {"woke": True, "queued": True, "model": chosen}
+        return {"woke": False, "queued": True, "job": job.name, "model": chosen, "why": "queued_gui"}
+    pid = _spawn_detached_local_agy(
+        format_send_prompt(box=box,
+                           from_box=f"{letter['from_role']}-{letter['from_session']}",
+                           message=letter["body"], from_host=letter.get("from_host") or "unknown",
+                           target_host="mac"),
+        box=box, to_role=role, to_sid=sid, conversation_id=conv_id,
+        model=chosen, mode=rec.get("mode") or agy_card_run.DEFAULT_MODE,
+        cwd=rec.get("cwd") or ROOT, add_dirs=rec.get("add_dirs"),
+        surface=surface, app_data_dir=rec.get("app_data_dir"),
+    )
+    # A detached runner may exit immediately (quota/auth/trajectory errors).
+    # Report only observed activity; a slow start remains explicitly unconfirmed.
+    for _ in range(8 if pid else 0):
+        time.sleep(0.25)
+        if _agy_turn_marker(conv_id, surface) != before:
+            return {"woke": True, "pid": pid, "model": chosen}
+    return {"woke": False, "pid": pid, "model": chosen, "why": "room_idle"}
 
 
 def _resume_remote_agy(
@@ -1386,11 +1563,13 @@ def _deliver_mesh_letter(
     from_host: str,
     message: str,
     require_agy_box: bool = True,
+    resume_agy: bool = False,
 ) -> dict[str, Any]:
-    """Create a hub `letters` row and deliver it via `lib.mesh.dispatch(target_host, 'deliver_letter', str(lid))`."""
+    """Create a hub letter and dispatch delivery, or explicit AGY resume."""
     if require_agy_box and (
         (to_role != "project_head" and to_role not in org_config.live_c_level_roles())
-        or not _MESH_AGY_SID_RE.fullmatch(to_sid)
+        or not (_MESH_AGY_SID_RE.fullmatch(to_sid)
+                or (to_role == "project_head" and _MESH_SAFE_TOKEN_RE.fullmatch(to_sid)))
     ):
         return {
             "ok": False,
@@ -1418,7 +1597,7 @@ def _deliver_mesh_letter(
         from_host=from_host,
     )
     try:
-        reply = mesh.dispatch(target_host, "deliver_letter", str(lid))
+        reply = mesh.dispatch(target_host, "agy_resume" if resume_agy else "deliver_letter", str(lid))
     except Exception as exc:  # noqa: BLE001 — includes mesh.MeshUnreachable
         return {
             "ok": False,
@@ -1438,7 +1617,9 @@ def _deliver_mesh_letter(
     return {
         "ok": True,
         "letter_id": lid,
-        "woke": bool(res_payload.get("woke", True)),
+        "woke": res_payload.get("woke") is True,
+        "method": res_payload.get("method"),
+        "delivered": bool(res_payload.get("delivered") or res_payload.get("already_delivered")),
         "why": res_payload.get("why"),
         "result": res_payload,
     }
@@ -1514,9 +1695,15 @@ def send(
             from_host=here,
             message=message,
             require_agy_box=True,
+            resume_agy=True,
         )
+        queued = (mesh_res.get("result") or {}).get("queued") is True
+        method = mesh_res.get("method") or (mesh_res.get("result") or {}).get("method")
         out: dict[str, Any] = {
-            "ok": bool(mesh_res.get("ok")),
+            "ok": bool(mesh_res.get("ok") and (mesh_res.get("woke") or queued)),
+            "delivered": bool(mesh_res.get("delivered")),
+            "status": "woke" if mesh_res.get("woke") else ("queued_gui" if queued else "room_idle"),
+            "method": method or ("queued_gui" if queued else None),
             "box": box,
             "to_role": to_role,
             "to_sid": to_sid,
@@ -1530,11 +1717,11 @@ def send(
             "letter_path": None,
             "woke": mesh_res.get("woke"),
             "prompt": prompt,
-            "pid": None,
+            "pid": mesh_res.get("result", {}).get("pid"),
             "remote": True,
         }
         if not out["ok"]:
-            out["error"] = mesh_res.get("error") or "deliver_letter refused"
+            out["error"] = mesh_res.get("error") or mesh_res.get("why") or "room_idle"
         elif mesh_res.get("why"):
             out["why"] = mesh_res["why"]
         return out
@@ -1635,8 +1822,13 @@ def send(
         )
         pid = remote_res.get("pid") if isinstance(remote_res, dict) else None
 
+    local_woke = bool(woke_via_app or pid or (isinstance(remote_res, dict) and remote_res.get("ok")))
+    local_method = "agentapi" if woke_via_app else ("ssh" if route != "local" else "cli")
     return {
         "ok": True,
+        "status": "woke" if local_woke else "room_idle",
+        "woke": local_woke,
+        "method": local_method,
         "box": box,
         "to_role": to_role,
         "to_sid": to_sid,
@@ -1780,6 +1972,12 @@ def reply_to_claude(
 
     route = route_for(target_host, here=here, env=env_map)
     if route == "local":
+        if not _claude_box_live_locally(to_role, to_sid, locks_dir=locks_dir):
+            ldir = Path(locks_dir or send_to_cxo.LOCKS_DIR)
+            active_sid = agent_transport._active_session_id(to_role, ldir)
+            if active_sid and active_sid != to_sid and _claude_box_live_locally(to_role, active_sid, locks_dir=ldir):
+                to_sid = active_sid
+                to_box = f"{to_role}-{to_sid}"
         chain = [f"{from_role}:{from_sid}", f"{to_role}:{to_sid}"]
         letter_path = mailbox.send(
             to_role,
@@ -1813,10 +2011,11 @@ def reply_to_claude(
             message=message,
             require_agy_box=False,
         )
+        delivered_to = str((mesh_res.get("result") or {}).get("to") or to_box)
         out: dict[str, Any] = {
             "ok": bool(mesh_res.get("ok")),
             "from_box": resolved_from_box,
-            "to_box": to_box,
+            "to_box": delivered_to,
             "host": target_host,
             "remote": True,
             "letter_id": mesh_res.get("letter_id"),
@@ -1867,17 +2066,20 @@ def reply_to_claude(
         raise RuntimeError(f"remote reply to {to_box} on {target_host} ({cfg['ssh']}) failed: {detail}")
 
     wake_res = {}
+    delivered_box = to_box
     out_lines = [ln for ln in (proc.stdout or "").splitlines() if ln.strip()]
     if out_lines:
         with contextlib.suppress(ValueError):
             parsed = json.loads(out_lines[-1])
             if isinstance(parsed, dict):
                 wake_res = parsed.get("wake") or {}
+                if isinstance(parsed.get("to_box"), str) and parsed["to_box"].strip():
+                    delivered_box = parsed["to_box"].strip()
 
     return {
         "ok": True,
         "from_box": resolved_from_box,
-        "to_box": to_box,
+        "to_box": delivered_box,
         "host": target_host,
         "remote": True,
         "wake": wake_res,
@@ -2085,9 +2287,11 @@ def main(argv: list[str] | None = None) -> int:
             if not res.get("ok", True):
                 print(f"send_to_agy error: {res.get('error') or 'delivery failed'}", file=sys.stderr)
                 return 1
+            woke_flag = bool(res.get("woke"))
+            via = res.get("method") or res.get("status") or ("ok" if woke_flag else "unconfirmed")
             print(
                 f"sent to AGY {res['box']} ({res['conversation_id']}) on {res['host']} "
-                f"[{res['app_vs_cli']}]: [{res['from_box']}] : {args.message}"
+                f"[{res['app_vs_cli']}] [woke={woke_flag} · {via}]: [{res['from_box']}] : {args.message}"
             )
             return 0
 
@@ -2104,8 +2308,16 @@ def main(argv: list[str] | None = None) -> int:
             if not res.get("ok", True):
                 print(f"send_to_agy error: {res.get('error') or 'reply delivery failed'}", file=sys.stderr)
                 return 1
+            wake_info = res.get("wake") if isinstance(res.get("wake"), dict) else {}
+            woke_val = wake_info.get("woke")
+            why = wake_info.get("reason") or wake_info.get("why") or ""
+            wake_badge = (
+                f" [woke={bool(woke_val)}{f' · {why}' if why and not woke_val else ''}]"
+                if woke_val is not None
+                else ""
+            )
             print(
-                f"replied to {res['to_box']} on {res['host']}: [{res['from_box']}] : {args.message}"
+                f"replied to {res['to_box']} on {res['host']}{wake_badge}: [{res['from_box']}] : {args.message}"
             )
             return 0
     except PermissionError as exc:

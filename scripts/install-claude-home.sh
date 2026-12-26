@@ -32,6 +32,7 @@ MODE="install"
 TS="$(date +%Y%m%dT%H%M%S)"
 BACKUP="$HOME_DIR/backups/claude-home-$TS"
 DRIFT=0
+KIT="${MOONIE_KIT_DIR:-$HOME/.local/share/moonie-kit}/Agents-Core"   # scripts/kit/unify-skills.sh
 ENTRIES=(CLAUDE.md settings.json hooks commands mcp/mooniex-coord tools)
 
 say()  { printf '  %s\n' "$*"; }
@@ -99,6 +100,7 @@ if [ -f "$SRC/skills.txt" ]; then
     fi
     if [ -L "$live" ]; then
       if same_target "$live" "$want"; then ok "linked   skills/$name"
+      elif [[ "$(readlink "$live")" == "$KIT"/* ]] && [ -e "$live" ]; then ok "linked   skills/$name (kit copy)"
       elif [ "$MODE" = check ]; then bad "DRIFT    skills/$name -> $(readlink "$live") (want $want)"
       else ln -sfn "$want" "$live"; ok "relinked skills/$name"; fi
     elif [ -e "$live" ]; then

@@ -581,5 +581,50 @@ def test_takeover_auto_bind_and_card_v2_ph_identity(tmp_path, monkeypatch):
     }
 
 
+def test_watch_card_silent_cancel_deposits_letter_without_waking_session(tmp_path, monkeypatch):
+    sdir = tmp_path / "agy-sessions"
+    inbox = tmp_path / "inbox"
+    box = "project_head-agy-aced3034"
+
+    wakes_called = []
+    monkeypatch.setattr(
+        agy_card_run,
+        "wake_session",
+        lambda *a, **kw: wakes_called.append((a, kw)) or {"ok": True, "woke": True},
+    )
+    monkeypatch.setattr(
+        ask_run,
+        "wait_result",
+        lambda cid, **kw: {
+            "id": cid,
+            "terminal": True,
+            "status": "cancelled",
+            "question": "เลือกแนวทางไหนดี?",
+            "cancel_reason": "เปลี่ยนแผนแล้ว เดี๋ยวคุยกันใหม่ตอนเช้า",
+        },
+    )
+
+    res = agy_card_run.watch_card(
+        "Q-20261214-0700-abcd",
+        box,
+        sessions_dir=sdir,
+        inbox_root=inbox,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "cancelled"
+    assert res["silent_cancel"] is True
+    assert res["wake"]["woke"] is False
+    assert wakes_called == []
+
+    unread = list((inbox / box).glob("*.json"))
+    assert len(unread) == 1
+    saved = json.loads(unread[0].read_text(encoding="utf-8"))
+    assert saved["status"] == "cancelled"
+    assert saved["silent_cancel"] is True
+    assert saved["cancel_reason"] == "เปลี่ยนแผนแล้ว เดี๋ยวคุยกันใหม่ตอนเช้า"
+    assert "cancelled" in saved["body"]
+
+
+
 
 

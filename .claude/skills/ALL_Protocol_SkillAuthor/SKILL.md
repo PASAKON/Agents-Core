@@ -1,7 +1,7 @@
 ---
 name: ALL_Protocol_SkillAuthor
 kind: protocol
-owner: COO
+owner: COS
 aka: [skill-author]
 origin: mooniex-org
 scope: >-
@@ -14,6 +14,7 @@ improved_by:
   - {role: cto, date: "2026-09-27", what: "kinds, naming, create/update/rename procedures, templates (CEO rulings 2026-09-27)"}
   - {role: cto, date: "2026-10-02", what: "Workflow template binds to flow.yaml (references/workflow-flow.md), lint code 18 (CEO ruling 2026-10-02)"}
   - {role: cto, date: "2026-10-30", what: "§4 PH route: a PH writes a skill on a branch, its lane reviewer merges it (CEO 2026-10-30)"}
+  - {role: cto, date: "2026-12-26", what: "§5 Skill-to-Code-Gate promotion & Skill-Diet rule (CEO Q-20261226-0206-ca69, all 5 CXOs)"}
 ---
 
 # Skill Author — how the org makes and keeps a skill
@@ -22,7 +23,7 @@ A skill is worth having only when an agent can tell from its **name and descript
 it, and when opening it tells the agent exactly what to do. This file is the procedure. The decisions behind
 it: `docs/org/SKILL-KINDS-2026-09-27.md` (the CEO approved the seven kinds, the naming and the rename phases on
 2026-09-27), ADR 0022 (governance: audience, authorship, the frontmatter contract), ADR 0026 (Field notes and
-evidence tiers), ADR 0018 (lifecycle and the curator). The owner of this process is the COO.
+evidence tiers), ADR 0018 (lifecycle and the curator). The owner of this process is the COS.
 
 ## 0 · Is it ours?
 
@@ -49,7 +50,7 @@ content genuinely serves two kinds is two skills, or falls under §8.
 ## 2 · The name: `<ROLE>_<Kind>_<Topic>`
 
 - **ROLE** — the lane that owns and mainly uses it: `CTO` (code, infra, deploy), `CMO` (content, film, posters,
-  posts), `CGO` (metrics, A/B, funnels), `CFO` (money), `COO` (portfolio, routing, the org system).
+  posts), `CGO` (metrics, A/B, funnels), `CFO` (money), `COS` (portfolio, routing, the org system).
   `CXO` = every C-level uses it. `ALL` = everyone, workers included. A worker role in capitals
   (`BROWSER_OPERATOR`, `VIDEO_EDITOR`) only for that role's own playbook.
 - **Kind** — exactly one of the seven words above, capitalised as shown.
@@ -70,7 +71,7 @@ content genuinely serves two kinds is two skills, or falls under §8.
 name: <exactly the directory name>
 kind: <rules | knowledge | workflow | procedure | standard | gate | protocol>
 description: <KIND IN CAPITALS> — <one-sentence purpose>. Trigger on /<name> and on "<phrase>", "<phrase>", ... <Do NOT … when a sibling competes>.
-owner: <CTO | CMO | CGO | CFO | COO>
+owner: <CTO | CMO | CGO | CFO | COS>
 audience: [<role keys from policies/agents.yaml, or all | cxo | worker>]
 created_by: agent            # exactly human | agent
 author: {role: <role>, date: "<YYYY-MM-DD>"}
@@ -83,7 +84,7 @@ refresh_after: "<YYYY-MM-DD>"  # Knowledge only: when they must be checked again
 
 `skill-lint` checks this contract and **reports; it never blocks** — ADR 0022 records the CEO's decisions 4
 and 10 (no approval gate in any form), so the pre-commit hook ignores its exit code on purpose. Reading the
-report is the COO's job. The naming contract is codes 11–16 (lists in `config/skill-kinds.yaml`): 11 `kind:`
+report is the COS's job. The naming contract is codes 11–16 (lists in `config/skill-kinds.yaml`): 11 `kind:`
 missing or not one of the seven · 12 name not `<ROLE>_<Kind>_<Topic>` or Kind ≠ `kind:` (CEO commands exempt) ·
 13 `owner:` not a C-level · 14 description not `<KIND> — ` · 15 redirect stub past its removal date · 16
 `docs/org/SKILL-INDEX.md` stale. Imported skills, stubs (except 15) and archived skills are skipped. Code 17:
@@ -147,6 +148,7 @@ an existing skill still needs ADR 0026 evidence.
 5. **A second kind creeping in** → §8.
 6. **Change everything the edit contradicts in the same commit** — negatives, examples, the description.
    Commit `skill(<name>): note | rule | flip — <what> — evidence <…>`.
+7. **Promotion to Code Gate & Skill-Diet (`Q-20261226-0206-ca69`, all 5 CXOs).** Promote a rule from `SKILL.md` to a deterministic Code Gate only when all three hold: `>= 2` independent misses (ADR 0026), a `100%` deterministic Yes/No check, and stability `>= 7` days (owner CXO proposes → CTO approves/merges). In the same PR, delete the duplicated mechanical prose ban from `SKILL.md` so the gate is the single source of truth. Do **not** write code gates for unstable (`< 7` days) or taste/story/humor rules — those stay in `SKILL.md`.
 
 ## 6 · Rename — one phase at a time, each skill the same way
 

@@ -31,6 +31,16 @@ into a relay Chrome was refused by the auto-mode classifier as a bypass
 (cto-3156a56c, 2026-09-27). Those go through `ALL_Protocol_RunInbox`
 (`--expects-input`); on the Mac or winbox before its P2, its §Hosts route.
 
+## HARD rule — click first; a relay only for a password, OTP or QR (CEO 2026-12-10, via COS)
+
+The CEO is tired of relays that only needed a click. When a Browser Home whose profile keeps the password shows its
+login page (XM Partner `winbox:9286`, LINE on winbox), the session clicks the site's Login / LINE Login button itself:
+`python scripts/browser/relogin_click.py xm|line [--port N]` on that host (never types, reads or prints a credential).
+1. Exit 0: signed in. Carry on; no request, no card.
+2. Cannot run it from where you are: ONE Run card (`ask_run`, `--host contabo`, line runs the script over `ssh winbox`).
+3. Exit 3, or a real password / OTP / QR / captcha screen: only then open a relay-login request (below).
+LINE logins stay on winbox only.
+
 ## HARD rule — reuse the signed-in browser; never ask for a new login while one exists (CEO 2026-11-26)
 
 CEO, 26 Nov 2026 (O-20261126-1955-9b90): "ใช้เป็นมาตรฐานสำหรับทุก การใช้งาน Relay ใช้งาน ใน Broser ที่มีการ Login
@@ -138,7 +148,7 @@ Data / Local Storage / IndexedDB / Session Storage without asking him first;
 only its `Cache`, `Code Cache`, `GPUCache` are free (rule owner:
 `ALL_Rules_DiskHygiene`).
 
-**HARD — One canonical Browser Home per account; NEVER create a throwaway Chrome profile (`Work/<task>/tmp/chrome-profile` or an ad-hoc port) to ask for a login, and always locate the most recent login first (CEO 2026-11-22, IRON-RULES §60 amendment):**
+**HARD — One canonical Browser Home per account; NEVER create a throwaway Chrome profile (`Work/<task>/tmp/chrome-profile` or an ad-hoc port) to ask for a login, and always locate the most recent login first (CEO 2026-11-22, IRON-RULES §60 amendment):** **Why hard:** signing into the same account across multiple Chrome profiles triggers platform rate-limit blocks (*"Maximum number of attempts reached / Maximum of Signin"*) and revokes live sessions on other jobs.
 1. **Locate the latest login across all boxes before opening a request:** Run `node scripts/relay-inventory.mjs --site <site>` AND `node scripts/relay-request.mjs list --all` to see which Browser Home on which host (`contabo`, `mac`, `winbox`) last completed a `done` login for that account.
 2. **Verify the session in the canonical Browser Home directly:** Because `relay-inventory.mjs` reads only the current tab title/path (and marks a home `unknown` when parked on another domain like `developers.tiktok.com`, or `signed OUT` when parked on its initial `/login/qrcode` tab), open or navigate a tab in that canonical Browser Home to a non-login authenticated page first and check if the session is still active.
 3. **If active and idle (`no lock in tools/home_lock.py`, no active phone relay), continue in that exact Browser Home session:** Acquire `tools/home_lock.py acquire home:<host>:<port>`, run your task against that Browser Home (or export its `storageState` / cookies if Playwright `recordVideo` is needed), and release the lock when done. Never spawn a new profile (`Work/<task>/tmp/chrome-profile`) or another Browser Home for the same account — logging in to the same TikTok account across multiple profiles (`9282`, `9292`, `9260`) triggers TikTok's *"Maximum number of attempts reached / Maximum of Signin"* block and revokes existing sessions.

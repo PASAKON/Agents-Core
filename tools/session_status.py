@@ -168,8 +168,16 @@ def resume_target(
     Prefers ``resume_uuid`` (captured at close time, survives ``.uuid`` file
     removal); falls back to the ``.uuid`` file for pre-rollout rows whose
     column is still NULL. None when neither source has a value.
+
+    An open row is the other way round: a session that was closed and started
+    again keeps the column of its last close, and may hold another conversation
+    by now (a C-level handed over to Paseo does). The file names the current one.
     """
     row = get(role, session_id)
+    if row and row.get("status") == "open":
+        current = _read_uuid(Path(locks_dir) if locks_dir else LOCKS, role, session_id)
+        if looks_like_uuid(current):
+            return current
     uuid = row.get("resume_uuid") if row else None
     if uuid:
         return uuid

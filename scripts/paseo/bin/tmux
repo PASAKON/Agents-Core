@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# First in PATH for a Project Head under Paseo. A tmux server started from inside
+# the Paseo service would live in it and die with it. With a server running every
+# command passes through. With none, only -V does: anything else (no command, a
+# shortened name, `ls ; new`) gets what tmux itself says about the missing server.
+real="${ORG_REAL_TMUX:?}"
+if ! path="$(command -v "$real" 2>/dev/null)" || [ "$path" -ef "$0" ]; then
+  echo "tmux: no real tmux found behind the Paseo guard" >&2
+  exit 127
+fi
+socket=()
+# tmux's own options come before the command; -S after it means something else.
+while getopts ':2c:CDf:lL:NS:T:uUvV' opt; do
+  case "$opt" in
+    L | S) socket=("-$opt" "$OPTARG") ;;
+    V) exec "$path" -V ;;
+    *) ;;
+  esac
+done
+command_at=$((OPTIND - 1))
+if said="$("$path" ${socket[@]+"${socket[@]}"} list-sessions 2>&1 >/dev/null)"; then
+  exec "$path" "$@"
+fi
+printf '%s\n' "$said" >&2
+shift "$command_at"
+case "${1:-new}" in
+  new* | start*) echo "tmux: a server must not be started from the Paseo service; ask your C-level" >&2 ;;
+esac
+exit 1

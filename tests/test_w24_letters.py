@@ -155,14 +155,18 @@ def test_cross_host_writes_a_row_and_dispatches(monkeypatch, flag_on):
     assert fake.calls == [("contabo", "deliver_letter", (str(row["id"]),))]
 
 
-def test_cross_host_kind_and_prio_warn_they_do_not_travel(monkeypatch, flag_on):
+def test_cross_host_kind_and_prio_travel_or_the_sender_is_told(monkeypatch, flag_on):
     _remote_session()
     _install(monkeypatch, _ok)
     assert "kind and prio" not in sc.send("cmo", "budget question", kind="ask"), \
         "envelope mail off: nothing is stored anywhere, so nothing to warn about"
     monkeypatch.setenv("ORG_MAIL_ENVELOPE", "1")
     assert "kind and prio" not in sc.send("cmo", "budget question", subject="budget")
+    assert "kind and prio" not in sc.send("cmo", "budget question", subject="budget", kind="ask")
+    assert _letters()[-1]["kind"] == "ask"
+    monkeypatch.setattr(db_mod, "_letters_have_kind", lambda conn: False)   # a hub not migrated yet
     out = sc.send("cmo", "budget question", subject="budget", kind="ask")
+    assert _letters()[-1]["kind"] is None
     assert out.endswith("warning: kind and prio do not reach another host; "
                         "it is filed as message/normal")
 
@@ -480,7 +484,7 @@ def test_an_old_letters_table_gains_from_host_and_its_old_row_belongs_to_nobody(
 def test_postgres_side_uses_the_same_from_host_migration_loop():
     """No PG_SCHEMA change: init_schema() runs the ADD COLUMN loop on top of it for
     both backends (PRAGMA table_info is translated, the ALTER needs no translation)."""
-    assert [c for c, _ in db_mod._LETTERS_MIGRATION] == ["from_host"]
+    assert [c for c, _ in db_mod._LETTERS_MIGRATION] == ["from_host", "kind", "prio"]
     sql = db_mod.db_pg._translate("PRAGMA table_info(letters)")
     assert sql and "information_schema.columns" in sql and "'letters'" in sql
     for col, coltype in db_mod._LETTERS_MIGRATION:
@@ -511,3 +515,97 @@ def test_scan_once_runs_the_letter_pass_once(monkeypatch, flag_on):
     watchdog.scan_once()
     assert fake.calls == [("contabo", "deliver_letter", (str(lid),))] * 2
     assert db_mod.get_letter(lid)["attempts"] == 2
+
+
+# ---------------------------------------------------------------------------
+# A Project Head started from another host answers its owner, not a local namesake
+# (2026-12-23: PaseoTest's reply on the Mac went to an old CTO session there)
+# ---------------------------------------------------------------------------
+
+PH = "cccc3333"
+
+
+@pytest.fixture(params=["tmux", "paseo"])
+def ph(monkeypatch, request):
+    """This process is Project Head #cccc3333, started by cmo-aaaa1111, in either runner."""
+    if request.param == "paseo":
+        (sc.LOCKS_DIR / f"project_head-{PH}.paseo").write_text(str(uuid.uuid4()))
+    monkeypatch.setenv("CXO_ROLE", "project_head")
+    monkeypatch.setenv("CXO_SESSION_ID", PH)
+    monkeypatch.setenv("ORG_PH_LANE", "cmo")
+    record = sc.LOCKS_DIR / f"project_head-{PH}.spawned_by"
+    record.write_text(f"cxo:cmo:{SID}")
+    record.chmod(0o600)
+    monkeypatch.setattr(sc, "wake_for_letter", lambda *a, **kw: None)
+
+
+def test_a_ph_reply_waits_on_the_hub_for_an_owner_on_another_host(monkeypatch, ph):
+    _no_mesh(monkeypatch)
+    _remote_session()
+    _local_session()
+    assert sc.send("cmo", "answer").startswith("queued for contabo, whose watchdog collects it")
+    [row] = _letters()
+    assert (row["to_host"], row["to_session"], row["from_host"], row["status"]) == ("contabo", SID, "mac", "pending")
+    assert (row["from_role"], row["from_session"]) == ("project_head", PH)
+    assert not list(mailbox.INBOX_ROOT.rglob("*.md"))
+
+
+def test_a_ph_reply_is_dialled_when_the_mesh_is_on(monkeypatch, ph, flag_on):
+    fake = _install(monkeypatch, _ok)
+    _remote_session()
+    _local_session()
+    assert sc.send("cmo", "answer").startswith("delivered to")
+    [row] = _letters()
+    assert fake.calls == [("contabo", "deliver_letter", (str(row["id"]),))]
+
+
+def test_a_ph_whose_owner_has_ended_writes_to_the_lane_as_before(monkeypatch, ph):
+    _no_mesh(monkeypatch)
+    _remote_session()
+    with db_mod.get_conn() as conn:
+        conn.execute("UPDATE c_level_sessions SET status='abandoned'")
+    _local_session()
+    said = sc.send("cmo", "answer")
+    assert "#bbbb2222" in said and _letters() == []
+    assert f"your owner cmo-{SID} is not open on any host, so this went to cmo-bbbb2222" in said
+
+
+def test_an_owners_host_that_does_not_answer_keeps_the_letter_for_the_owner(monkeypatch, ph, flag_on):
+    _install(monkeypatch, _down)
+    _remote_session()
+    _local_session()
+    assert sc.send("cmo", "answer").startswith("queued for contabo")
+    [row] = _letters()
+    assert (row["to_session"], row["status"]) == (SID, "pending")
+    assert not list(mailbox.INBOX_ROOT.rglob("*.md"))
+
+
+def test_a_ph_reply_is_refused_when_the_ledger_cannot_say_where_the_owner_is(monkeypatch, ph):
+    _local_session()
+
+    def boom():
+        raise sqlite3.OperationalError("down")
+    monkeypatch.setattr(sc.db, "get_conn", boom)
+    with pytest.raises(ValueError, match="nothing was sent"):
+        sc.send("cmo", "answer")
+
+
+def test_the_watchdog_collects_letters_left_for_this_host(monkeypatch):
+    """With the mesh flag off, so nothing old is retried."""
+    monkeypatch.setenv("ORG_LETTER_COLLECT", "1")
+    fake = _install(monkeypatch, _ok)
+    _as_host(monkeypatch, "contabo")
+    left = _letter()
+    _letter(from_host=None)
+    _letter(from_host="contabo")
+    _letter(host="winbox")
+    assert watchdog._collect_letters() == [{"letter": left, "from": "mac", "outcome": "delivered"}]
+    assert fake.calls == [("contabo", "deliver_letter", (str(left),))]
+    assert watchdog._collect_letters() == []
+
+
+def test_the_mesh_flag_alone_collects_nothing(monkeypatch, flag_on):
+    _no_mesh(monkeypatch)
+    _as_host(monkeypatch, "contabo")
+    _letter()
+    assert watchdog._collect_letters() == []

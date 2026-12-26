@@ -21,8 +21,11 @@ def main() -> int:
     p.add_argument("--host", default=None,
                    help="config/hosts.yaml key (mac/winbox/contabo) this "
                         "session was spawned on")
+    p.add_argument("--keep-spawned", action="store_true",
+                   help="leave spawned_at of an existing row alone (Paseo)")
     args = p.parse_args()
-    register_cxo_session(args.role, args.session, host=args.host)
+    register_cxo_session(args.role, args.session, host=args.host,
+                         keep_spawned=args.keep_spawned)
     return 0
 
 

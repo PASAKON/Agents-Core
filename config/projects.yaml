@@ -194,7 +194,7 @@ projects:
       - prompt_engineer
       - ads_manager
       - content_strategist
-      - researcher   # SomPong's research worker (Q-20261013-1948-4a33); coo tasks file here
+      - researcher   # SomPong's research worker (Q-20261013-1948-4a33); cos/coo tasks file here
       - video_editor
       - script_writer
       - probe
@@ -395,7 +395,7 @@ projects:
     stack: [python]
     agents_allowed: *default_workers
     # PRIVATE repo, hq.yaml row approved by the CEO 2026-09-26. Since 2026-10-01
-    # the COO session (docs/design/sompong-coo-session.md): sompong-inbox.service
+    # the COS session (docs/design/sompong-cos-session.md): sompong-inbox.service
     # holds the keys; the session reaches LINE/Telegram only through ClaudeFlow's
     # internal API, never through ClaudeFlow's files (IRON §54).
     auto_push: true
@@ -450,14 +450,17 @@ projects:
     default_branch: main
     stack: [mql5]
     agents_allowed: *default_workers
-    # Private. MT5 runs only on winbox (scp + ssh, no git there); never a broker login,
-    # account number, third-party EA file or tick data in the repo. Live money waits
-    # for the CEO's card (CEO 2026-10-27, order O-20261027-1310-d49c).
+    # Private. CEO 2026-12-07 (~00:20 TH): moved EA work and backtests onto winbox
+    # (isolated portable MT5 C:\Users\passg\mt5-bt, demo login; never C:\Program Files\MetaTrader 5 / live EA pid).
+    # [SUPERSEDED 2026-12-07] "MT5 runs only on winbox (scp + ssh, no git there)".
+    # Never a broker login, account number, third-party EA file or tick data in the repo.
+    # Live money waits for the CEO's card (CEO 2026-10-27, order O-20261027-1310-d49c).
     auto_push: false
     review_required: true
     paths:
       mac: /Users/gob/MoonieXHQ/Projects/MoonieX/ExpertAdvisor
       contabo: /opt/MoonieXHQ/Projects/MoonieX/ExpertAdvisor
+      winbox: 'C:\Users\passg\mooniex\repo\MoonieX-ExpertAdvisor'
     spawn_backend: tmux
 
   - key: mooniex-screenbooking

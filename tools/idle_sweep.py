@@ -125,9 +125,15 @@ def save_session(name, status, note, root):
 
 def notify(name, days, owner, root):
     from lib import mailbox
-    match = re.fullmatch(r"cxo:([^:]+):([^:]+)", owner)
-    role, sid = match.groups() if match else ("cto", main_box(root))
-    mailbox.send(role, sid,
+    from lib.roles import current_lane_clevel, parse_spawned_by
+    parsed = parse_spawned_by(owner)
+    if parsed is not None:
+        lane, _old_sid = parsed
+        sid = current_lane_clevel(lane, root / "state" / "locks")
+        to = (lane, sid) if sid else ("cto", main_box(root))
+    else:
+        to = ("cto", main_box(root))
+    mailbox.send(to[0], to[1],
                  f"saved {name} (idle {days} d); its worktree/Work stays, yours to clear",
                  "cto", main_box(root), kind="fyi")
 

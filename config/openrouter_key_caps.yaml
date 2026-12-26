@@ -1,0 +1,30 @@
+# OpenRouter per-key monthly USD caps (Spend Control §11 Part C)
+# CEO Q-20261225-2345-1e4a ("ไม่พัก แต่ใส่เพดานให้ทุกตัว")
+# Owner: CFO / CTO · Edit caps here (never hardcode in tools/openrouter_apply_caps.py, Q-20261226-0206-ca69).
+# Hard ceiling enforced in code: sum(monthly caps) <= 80.0 USD.
+max_total_monthly_usd: 80.0
+keys:
+  MoonieX:
+    limit_usd: 20.0
+    limit_reset: monthly
+  agents-core-prod-dsworker-exp2027-01-16:
+    limit_usd: 15.0
+    limit_reset: monthly
+  agents-core-prod-rw-exp2027-06-16:
+    limit_usd: 10.0
+    limit_reset: monthly
+  mooniex-claudeflow-prod-rw-exp2027-06-16:
+    limit_usd: 10.0
+    limit_reset: monthly
+  mooniex-option-prod-rw-exp2027-06-16:
+    limit_usd: 5.0
+    limit_reset: monthly
+  LungNote:
+    limit_usd: 5.0
+    limit_reset: monthly
+  WarpClip:
+    limit_usd: 5.0
+    limit_reset: monthly
+  NO-HUNMAN:
+    limit_usd: 5.0
+    limit_reset: monthly

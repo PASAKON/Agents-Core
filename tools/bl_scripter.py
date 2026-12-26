@@ -517,7 +517,7 @@ def run_scripter_claude_p(lines: list[dict], frames: dict[str, Any], workdir: Pa
 
     usage_out = {
         "backend": "claude-p",
-        "model": "claude-sonnet-5-5",  # what the CLI alias "sonnet" resolves to on 2.1.284
+        "model": next(iter(wrapper.get("modelUsage") or {}), "sonnet"),  # the release that ran
         "session_id": session_id,
         "transcript": str(transcript) if transcript else None,
         "turns": turns,

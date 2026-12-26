@@ -1,0 +1,31 @@
+# Spend Control Policy Configuration (state/cfo/spend-control-plan-2026-12-26.md §11-§13)
+# ALL enforcement gates default to OFF until the CEO taps the Face ID budget card.
+spend_control:
+  enabled: false
+  refuse_third_redo: false
+  timezone: "Asia/Bangkok"  # UTC+7 day, Mon-Sun week, calendar month reset
+  big_job_fraction_of_day: 0.5
+
+# Proposed starting pools (NOT in force until enabled: true on a CEO card)
+pools:
+  usd:
+    month_cap: 80.0
+    big_job_cap: 1.29
+    note: "Production pay-per-use USD pool (fal + OpenRouter + non-credit Gemini); customer chat uses separate Google credit bucket."
+  flow_credits:
+    month_cap: 25000.0
+    daily_free_credits: 50.0
+    note: "Google AI Ultra $200/mo plan carries 25,000 Flow credits/mo (no carry-over past billing reset)."
+  elevenlabs_chars:
+    month_cap: 40000.0
+    note: "ElevenLabs Starter monthly character quota."
+  colab_cu:
+    month_cap: 0.0
+    note: "0 unless an approved project card opens a Colab CU budget."
+
+# 0-credit Google Flow image daily caps (reset 24h / Bangkok day; NO paid API fallback)
+flow_image_daily_caps:
+  nano-banana-3-1k: 600
+  nano-banana-3-2k: 300
+  nano-banana-2.1: 1000
+  nano-banana-2-lite: 1000

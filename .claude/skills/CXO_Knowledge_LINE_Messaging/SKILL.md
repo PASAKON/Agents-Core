@@ -1,7 +1,7 @@
 ---
 name: CXO_Knowledge_LINE_Messaging
 kind: knowledge
-owner: COO
+owner: COS
 aka: [line-messaging]
 description: "KNOWLEDGE — Sending a LINE message or file to a real person from the CEO's own LINE account on winbox — why there is no API path, which file types LINE refuses, how long a sent file lives, and how to prove it reached the right person. Trigger on /CXO_Knowledge_LINE_Messaging and proactively whenever someone asks to message, DM or send a file to a contact on LINE, pin or find a LINE chat, or says 'ส่ง LINE หา', 'ส่งไฟล์ให้พี่', 'ทักไปบอก', 'แจ้ง editor', 'LINE the editor', 'message him on LINE', 'ปักหมุดแชท'. Do NOT fire for LINE Official Account / Messaging API bot work (mooniex-line-poster, line-automation), which is a different account type and a different pipe entirely."
 created_by: agent
@@ -147,6 +147,7 @@ person, stop. Do not send. Re-run `open`, or hand it back to the CEO.
 |---|---|---|
 | **Oikill** | editor on «Sorry, Sir» | pinned 2026-09-12. Adds the Higgsfield watermark + packshot himself. |
 | **Mark Thanabodee** | CEO contact | photos of Central Suratthani sent 2026-09-12. |
+| **G.** | CEO's review inbox: he forwards from it | client review clips go here as text + Drive link, not as a video file (CEO 2026-12-24). |
 
 Add a row when a new person is messaged, so the next session does not have to
 guess who a name belongs to.
@@ -178,3 +179,20 @@ FAILED: none
 Note what the report does not say: it does not say "done". It says what was
 seen, at what time, in which screenshot — because the first two runs of this
 same command returned `OK sent` while nothing had been sent at all.
+
+## Field notes
+
+- 2026-12-18 [COSTLY] Workflow 1/3: a message went to the wrong chat and was unsent. Cause: `send` clicked
+  the composer by window ratio, hit a card at the bottom of the chat, and that opened another chat before the
+  paste. The header was checked before `send`, not after its click. Also: a `-WindowStyle Hidden` PowerShell in
+  the session-1 task still opens a Windows Terminal window that steals clicks; launch it with
+  `conhost.exe --headless`. Rule to promote: photograph the header again immediately before Enter inside
+  `send`, and refuse if it changed · status: pending
+- 2026-12-18 [MISSING] The way that works. Run one session-1 task per step, launched with
+  `conhost.exe --headless powershell.exe`. Click the search-result row, click the composer at its empty far-left
+  edge, paste from the clipboard and take a screenshot. Then run a separate task that only checks that LINE owns
+  the foreground, photographs the header and sends `{ENTER}`, with no click. Files: restore the LINE window and
+  `MoveWindow` it to 1500x960 so the paperclip row is visible, click the paperclip, paste the full path into
+  File name and press Enter. A PDF arrives as a file card (20.4 MB worked, expires after 7 days) · status: pending
+- 2026-12-24 [COSTLY] Workflow 1/3: `open "G."` left an OpenChat group open; typing the name into the chat search with `winbox-desktop.sh paste` and clicking the one result worked. `send` reported "paste did not land" for a 4-line message that had landed; do not re-run it (double text): check by eye, then press Enter alone · evidence: cmo-e785343f, 17:15 TH · status: pending
+- 2026-12-25 [WRONG] §The commands — on winbox 1920x1080 maximized LINE (`1936x1048`), `line-send.ps1 -Mode open` clicks `$W * 0.229` (~435px) which misses the left search box, and row 1 `0.2465` misses the chat list. Verified working: `winbox-desktop.sh paste search_g.txt 200 82 --all && sleep 2 && click 200 168 && winbox-line-send.sh peek` (composer empty center `(427, 932)` / `1386,935`) · evidence: RUN-20261225-1350-f6d8, RUN-20261225-1352-dc8e, line-send.ps1:218-224 · status: pending

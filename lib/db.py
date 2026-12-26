@@ -383,6 +383,8 @@ _HOSTS_JOIN_MIGRATION = [
 # A row written before this column has from_host NULL and is retried by nobody.
 _LETTERS_MIGRATION = [
     ("from_host", "TEXT"),
+    ("kind", "TEXT"),   # the envelope kind and prio the sender gave; NULL = none given
+    ("prio", "TEXT"),
 ]
 
 # live_sessions.verified (M8, 2026-10-14): true when the session's tmux name, not
@@ -1479,18 +1481,26 @@ db_conn = get_conn
 # c_level_sessions helpers
 # ---------------------------------------------------------------------------
 
-def register_cxo_session(role: str, session_id: str, host: str | None = None) -> None:
+def register_cxo_session(role: str, session_id: str, host: str | None = None,
+                         keep_spawned: bool = False) -> None:
     """Upsert a c_level_sessions row at spawn. `host` (config/hosts.yaml key)
     is optional so every pre-existing caller keeps working unchanged; when
     given on a re-register it overwrites, when omitted the existing column
-    value (if any) is kept rather than clobbered to NULL."""
+    value (if any) is kept rather than clobbered to NULL. A re-register also
+    stamps `spawned_at` again, unless `keep_spawned`: Paseo starts the CLI
+    anew inside one session, after a switch of AI or a reopened chat.
+    A session that starts again is open again, whatever its last end was:
+    letters, the restart planner and the reconciler look only at open rows.
+    `resume_uuid` stays until the next close (see session_status.resume_target)."""
     ts = now_iso()
+    spawned = "c_level_sessions" if keep_spawned else "excluded"
     with get_conn() as conn:
         conn.execute(
-            """INSERT INTO c_level_sessions (role, session_id, spawned_at, host)
+            f"""INSERT INTO c_level_sessions (role, session_id, spawned_at, host)
                VALUES (?, ?, ?, ?)
                ON CONFLICT(role, session_id) DO UPDATE SET
-                 spawned_at=excluded.spawned_at,
+                 spawned_at={spawned}.spawned_at,
+                 status='open', closed_at=NULL,
                  host=COALESCE(excluded.host, c_level_sessions.host)""",
             (role, session_id, ts, host),
         )
@@ -1606,18 +1616,35 @@ def create_letter(
     from_role: str | None = None,
     from_session: str | None = None,
     from_host: str | None = None,
+    kind: str | None = None,
+    prio: str | None = None,
 ) -> int:
+    """`kind` and `prio` are dropped while the hub's table has no such columns."""
     ts = now_iso()
+    values = {"to_host": to_host, "to_role": to_role, "to_session": to_session, "from_role": from_role,
+              "from_session": from_session, "from_host": from_host, "body": body, "status": "pending",
+              "created_at": ts, "attempts": 0}
     with get_conn() as conn:
+        if (kind or prio) and _letters_have_kind(conn):
+            values.update(kind=kind, prio=prio)
         row = conn.execute(
-            """INSERT INTO letters
-                 (to_host,to_role,to_session,from_role,from_session,from_host,body,status,created_at,attempts)
-               VALUES (?,?,?,?,?,?,?,?,?,?)
-               RETURNING id""",
-            (to_host, to_role, to_session, from_role, from_session, from_host, body,
-             "pending", ts, 0),
+            f"INSERT INTO letters ({','.join(values)}) VALUES ({','.join('?' * len(values))}) RETURNING id",
+            tuple(values.values()),
         ).fetchone()
     return row["id"]
+
+
+def _letters_have_kind(conn) -> bool:
+    return {"kind", "prio"} <= {r["name"] for r in conn.execute("PRAGMA table_info(letters)").fetchall()}
+
+
+def letters_carry_kind() -> bool:
+    """Whether a letter to another host keeps its kind and prio. Never raises."""
+    try:
+        with get_conn() as conn:
+            return _letters_have_kind(conn)
+    except Exception:  # noqa: BLE001 -- only decides a note to the sender
+        return False
 
 
 def get_letter(letter_id: int) -> dict | None:

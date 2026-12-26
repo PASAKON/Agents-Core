@@ -166,6 +166,9 @@ def test_launchers_derive_allowed() -> None:
     print("G1: neither launcher hardcodes a tool list any more")
     for rel in LAUNCHERS:
         text = (ROOT / rel).read_text()
+        # cxo-claude.sh takes the shared part from ph-prepare.sh, which it sources.
+        if '. "$ROOT/scripts/lib/ph-prepare.sh"' in text:
+            text += (ROOT / "scripts/lib/ph-prepare.sh").read_text()
         # Capture to end-of-line, not to the next quote: the derived form nests
         # quotes ("$ROOT/...") and a [^"]* group would truncate before the flag
         # this test is looking for, passing the "no hand-copied names" check for

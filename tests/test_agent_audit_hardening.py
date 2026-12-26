@@ -155,6 +155,30 @@ def test_watchdog_auto_self_heal_dead_worker_once(monkeypatch):
     assert healed_again == []
 
 
+def test_watchdog_auto_heal_says_so_when_the_restart_is_refused(monkeypatch):
+    """#1078: delegate_task returned the row as `conflict`; the owner was told "restarted"."""
+    monkeypatch.setenv("ORG_WATCHDOG_AUTO_HEAL", "1")
+    row = {"id": "task-dead02", "role": "developer", "status": "stalled", "host": "winbox",
+           "branch": "agent/x", "description": "Build", "owner_cto": "cto-main",
+           "owner_role": "cto", "review": "{}"}
+    monkeypatch.setattr(watchdog.db, "get_task", lambda tid: row)
+    monkeypatch.setattr(watchdog.db, "update_status", lambda tid, status, **kw: None)
+    from tools import relocate_task as relocate_mod
+    monkeypatch.setattr(relocate_mod, "checkpoint_source_worktree", lambda t, dst: {"checkpointed": False})
+
+    async def refused(tid, host=None):
+        return {"id": tid, "status": "conflict", "host": "winbox"}
+
+    monkeypatch.setattr(watchdog.delegate, "delegate_task", refused)
+    notes: list[str] = []
+    monkeypatch.setattr(watchdog.send_to_cto, "send", lambda tid, msg, **kw: notes.append(msg))
+
+    assert watchdog._auto_heal_stalled_workers([{"task": "task-dead02", "pid_alive": False}]) == []
+    assert len(notes) == 1
+    assert notes[0].startswith("blocker") and "Nothing is running" in notes[0]
+    assert "restarted on" not in notes[0]
+
+
 def test_watchdog_auto_heal_skips_a_task_closed_since_the_scan(monkeypatch):
     """The stalled list is read earlier in the pass. A task merged (or cancelled, or in review) since
     then is not re-spawned: task-67800805 was healed two minutes after its CTO merged it."""
@@ -195,7 +219,7 @@ def test_windows_msvcrt_lock_fallback_in_mail_wake(monkeypatch, tmp_path):
 def test_cross_host_shared_quota_cooldown(monkeypatch, mem_locks_db):
     """When one host records a quota cooldown on `claude-opus-5-5-medium`,
     `select_model_chain(..., check_shared_cooldown=True)` immediately places
-    `gemini-4-argon-high` first across all hosts."""
+    `gemini-helium-medium` first across all hosts."""
     ok = ph_brain.record_shared_model_cooldown("claude-opus-5-5-medium", ttl_s=1800)
     assert ok is True
     cooled = ph_brain.get_shared_cooldown_models()
@@ -205,7 +229,7 @@ def test_cross_host_shared_quota_cooldown(monkeypatch, mem_locks_db):
         "claude-opus-5-5-medium",
         check_shared_cooldown=True,
     )
-    assert chain[0] == "gemini-4-argon-high"
+    assert chain[0] == "gemini-helium-medium"
     assert "claude-opus-5-5-medium" in chain  # kept at tail as last-resort fallback
 
 

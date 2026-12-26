@@ -146,7 +146,7 @@ def _org_flags_off(tmp_path, monkeypatch):
     from lib import org_flags
     monkeypatch.setattr(org_flags, "FLAGS_DIR", tmp_path / "no-org-flags")
     for var in ("ORG_SINGLE_CLEVEL", "ORG_PH_ROLES", "ORG_SPAWN_GATE", "ORG_SESSION_SCOPE",
-                "ORG_WORKER_TOKEN_ONLY"):
+                "ORG_WORKER_TOKEN_ONLY", "ORG_LETTER_COLLECT"):
         monkeypatch.delenv(var, raising=False)
 
 

@@ -16,11 +16,12 @@ from __future__ import annotations
 import html
 import json
 import random
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Optional, Protocol
+from typing import Any, Callable, Optional, Protocol
 
 from .outbox import DEFAULT_BASIC_ID, Outbox
 from .quota import Http
@@ -32,8 +33,17 @@ DEFAULT_ACCOUNT_NAME = "@mooniex"
 SENDER_ENABLED_FLAG = "care_sender_enabled"
 KILL_REASON_FLAG = "care_sender_kill_reason"
 KILL_ALERT_FLAG = "care_sender_kill_alerted"
+LOGOUT_ALERT_FLAG = "care_logout_alerted"
+RELAY_URL = "https://terminal.mooniex.com/relay"
 
 KILL_TRIGGERS = ("captcha", "warning", "logout", "ui_selector_missing")
+CUSTOMER_UNREACHABLE_NOTICE = "ไม่สามารถส่งข้อความถึงผู้ใช้นี้ได้"
+CUSTOMER_UNREACHABLE_REASON = "customer_unreachable"
+
+
+def is_customer_unreachable(text: str) -> bool:
+    """True when LINE OA shows the blocked/left-user notice inside the chat room."""
+    return CUSTOMER_UNREACHABLE_NOTICE in str(text or "")
 
 
 @dataclass(frozen=True)
@@ -463,6 +473,14 @@ def inspect_oa_dom(raw_html: str, url: str = "") -> DomInspection:
             hazard_detail="logout_detected",
         )
 
+    # 3b. Check blocked/deleted ("Unknown") LINE user notice inside the room
+    if is_customer_unreachable(full_text_lower):
+        return DomInspection(
+            page_state=CUSTOMER_UNREACHABLE_REASON,
+            url=effective_url,
+            hazard_detail=CUSTOMER_UNREACHABLE_REASON,
+        )
+
     has_oa = parser.oa_header_count == 1
     has_chat = parser.chat_header_count == 1
     has_composer = parser.composer_count == 1
@@ -675,6 +693,285 @@ def _extract_outbox_items(payload_json: str) -> Optional[list[dict]]:
     return items
 
 
+_OA_BOT_URL_RE = re.compile(r"chat\.line\.biz/(U[0-9a-f]{32})\b", re.IGNORECASE)
+
+
+def _is_other_oa_bot_url(url: str, target_bot_id: str) -> bool:
+    """Return True when `url` is a `chat.line.biz/U...` page belonging to a different `botId`."""
+    m = _OA_BOT_URL_RE.search(url or "")
+    if not m:
+        return False
+    return m.group(1).lower() != (target_bot_id or "").strip().lower()
+
+
+def select_or_open_oa_tab(
+    ctx,
+    *,
+    bot_id: str,
+    oa_chat_url: str,
+    activate: bool = True,
+) -> tuple[object, bool]:
+    """Attach to an existing pinned tab for `bot_id` or open a dedicated tab without ever hijacking
+    another OA channel's tab (1 channel = 1 permanent tab; switch via `bring_to_front()`)."""
+    target_low = bot_id.strip().lower()
+    pages = list(getattr(ctx, "pages", None) or [])
+    matching = []
+    blank_page = None
+    for pg in pages:
+        cur_u = str(getattr(pg, "url", "") or "")
+        if _is_other_oa_bot_url(cur_u, bot_id):
+            continue
+        if target_low and target_low in cur_u.lower():
+            matching.append(pg)
+        elif blank_page is None and cur_u in ("", "about:blank"):
+            blank_page = pg
+
+    if matching:
+        chosen = matching[0]
+        for extra in matching[1:]:
+            try:
+                extra.close()
+            except Exception:
+                pass
+        if activate and hasattr(chosen, "bring_to_front"):
+            chosen.bring_to_front()
+        try:
+            chosen.set_viewport_size({"width": 1400, "height": 900})
+        except Exception:
+            pass
+        return chosen, False
+
+    if blank_page is not None:
+        if activate and hasattr(blank_page, "bring_to_front"):
+            blank_page.bring_to_front()
+        try:
+            blank_page.set_viewport_size({"width": 1400, "height": 900})
+        except Exception:
+            pass
+        blank_page.goto(oa_chat_url, timeout=45000)
+        blank_page.wait_for_timeout(4800)
+        return blank_page, False
+
+    created = ctx.new_page()
+    if activate and hasattr(created, "bring_to_front"):
+        created.bring_to_front()
+    try:
+        created.set_viewport_size({"width": 1400, "height": 900})
+    except Exception:
+        pass
+    created.goto(oa_chat_url, timeout=45000)
+    created.wait_for_timeout(4800)
+    return created, True
+
+
+def _probe_cdp_page_responsive(ws_url: str, *, timeout_s: float = 1.5) -> bool:
+    """Return False ONLY when a page's CDP WebSocket connects or stalls and fails `Runtime.evaluate('1')`
+    within `timeout_s` (detecting frozen background renderers that hang Playwright `connect_over_cdp`)."""
+    if not ws_url:
+        return True
+    try:
+        from websockets.sync.client import connect as ws_connect  # type: ignore
+    except Exception:
+        return True
+    try:
+        with ws_connect(ws_url, open_timeout=timeout_s, close_timeout=0.4) as ws:
+            ws.send('{"id":1,"method":"Runtime.evaluate","params":{"expression":"1"}}')
+            raw = ws.recv(timeout=timeout_s)
+            return '"id":1' in str(raw).replace(" ", "")
+    except TimeoutError:
+        return False
+    except Exception as exc:
+        # Only treat explicit socket/handshake timeout as a frozen renderer
+        if "timed out" in str(exc).lower() or "timeout" in type(exc).__name__.lower():
+            return False
+        return True
+
+
+def close_chrome_browser_ui_targets(
+    cdp_port_or_url: int | str,
+    *,
+    probe_frozen_pages: bool = True,
+    probe_timeout_s: float = 1.5,
+) -> int:
+    """Close Chrome 158+ `type=='browser_ui'` targets AND recycle any frozen-renderer `type=='page'` tab
+    before `connect_over_cdp` so Playwright connects in ~1-3s instead of hanging 180s."""
+    import urllib.parse
+    import urllib.request
+
+    closed = 0
+    raw_spec = str(cdp_port_or_url).strip()
+    if "://" in raw_spec:
+        parsed = urllib.parse.urlsplit(raw_spec)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 9222
+        base = f"{parsed.scheme or 'http'}://{host}:{port}"
+    else:
+        base = f"http://127.0.0.1:{int(raw_spec)}"
+    try:
+        raw = urllib.request.urlopen(f"{base}/json/list", timeout=2.5).read().decode("utf-8", errors="ignore")
+        targets = json.loads(raw)
+        if not isinstance(targets, list):
+            return 0
+        page_targets: list[dict] = []
+        for item in targets:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id") or "").strip()
+            ttype = str(item.get("type") or "").strip().lower()
+            turl = str(item.get("url") or "").strip().lower()
+            if tid and (
+                ttype == "browser_ui"
+                or turl.startswith(("chrome://omnibox-popup", "chrome://webui-toolbar"))
+            ):
+                try:
+                    urllib.request.urlopen(f"{base}/json/close/{tid}", timeout=2.0).read()
+                    closed += 1
+                except Exception:
+                    pass
+            elif tid and ttype == "page":
+                page_targets.append(item)
+
+        if probe_frozen_pages and page_targets:
+            frozen_ids: list[str] = []
+            for pt in page_targets:
+                ws_u = str(pt.get("webSocketDebuggerUrl") or "").strip()
+                if ws_u and not _probe_cdp_page_responsive(ws_u, timeout_s=probe_timeout_s):
+                    frozen_ids.append(str(pt["id"]))
+            if frozen_ids:
+                if len(frozen_ids) >= len(page_targets):
+                    try:
+                        req_new = urllib.request.Request(
+                            f"{base}/json/new?https://chat.line.biz/",
+                            method="PUT",
+                        )
+                        urllib.request.urlopen(req_new, timeout=3.0).read()
+                    except Exception:
+                        pass
+                for fid in frozen_ids:
+                    try:
+                        urllib.request.urlopen(f"{base}/json/close/{fid}", timeout=2.0).read()
+                        closed += 1
+                    except Exception:
+                        pass
+    except Exception:
+        return closed
+    return closed
+
+
+def connect_over_cdp_resilient(
+    pw,
+    cdp_port_or_url: int | str,
+    *,
+    timeout_ms: int = 30000,
+):
+    """Connect Playwright over CDP with pre-connect UI/frozen-tab auto-heal, 30s cap, and 1 retry."""
+    raw_spec = str(cdp_port_or_url).strip()
+    endpoint = raw_spec if "://" in raw_spec else f"http://127.0.0.1:{int(raw_spec)}"
+    close_chrome_browser_ui_targets(endpoint, probe_frozen_pages=True)
+    try:
+        return pw.chromium.connect_over_cdp(endpoint, timeout=timeout_ms)
+    except Exception:
+        close_chrome_browser_ui_targets(endpoint, probe_frozen_pages=True, probe_timeout_s=1.0)
+        return pw.chromium.connect_over_cdp(endpoint, timeout=timeout_ms)
+
+
+_LINE_ID_RE = re.compile(r"U[0-9a-f]{32}")
+
+
+def open_chat(pg, *, bot_id: str, chat_id: str, name: str, timeout_ms: int = 8000) -> str:
+    """Open one customer's room and say how: "id", "name", "ambiguous" or "blocked".
+
+    The display name comes first, and only if exactly one chat in the list carries it. LINE has two ids for
+    one person: the webhook's user id (what care_queue and the outbox store) and the id in a chat.line.biz
+    URL. They differ (both accounts, 23 Dec), so a room whose URL id is not `chat_id` proves nothing. The URL
+    is still tried when the name gives no single room: a `chat_id` read from the OA list does open there.
+    """
+    def blocked() -> bool:
+        url = str(pg.url or "").lower()
+        return "account.line.biz" in url or "/login" in url or "/captcha" in url
+
+    def by_name() -> str:
+        search = pg.locator("#chatListSearchInput, input.chatlist-search").first
+        searching = search.count() > 0
+        if searching:
+            search.fill(name)
+            pg.wait_for_timeout(1800)
+        try:
+            if pg.locator(".list-group-item-chat").get_by_text(name, exact=True).count() > 1:
+                return "ambiguous"
+            pg.get_by_text(name, exact=True).first.click(timeout=timeout_ms)
+            pg.wait_for_timeout(2500)
+        finally:
+            if searching:
+                search.fill("")
+                pg.wait_for_timeout(400)
+        return "name"
+
+    if blocked():
+        return "blocked"
+    usable_id = bool(_LINE_ID_RE.fullmatch(chat_id or ""))
+    how, missing = "", None
+    if name.strip() and name != chat_id:
+        try:
+            how = by_name()
+        except Exception as exc:
+            if blocked():
+                return "blocked"
+            if not usable_id:
+                raise
+            missing = exc
+    if how == "name" or not usable_id:
+        return how or "ambiguous"
+
+    pg.goto(f"https://chat.line.biz/{bot_id}/chat/{chat_id}", timeout=45000)
+    pg.wait_for_timeout(2600)
+    if blocked():
+        return "blocked"
+    header = pg.evaluate("() => document.querySelector('#content-secondary h4')?.innerText?.trim() || ''")
+    if chat_id in str(pg.url or "") and header:
+        return "id"
+    pg.goto(f"https://chat.line.biz/{bot_id}", timeout=45000)       # leave the empty room
+    pg.wait_for_timeout(2600)
+    if missing is not None:
+        raise missing
+    return "ambiguous"
+
+
+def _captcha_shown(pg: Any) -> bool:
+    """LINE's login page always carries a hidden reCAPTCHA; only one a person can see stops the login."""
+    return pg.locator("iframe[src*='captcha']:visible, .g-recaptcha:visible, .h-captcha:visible").count() > 0
+
+
+def resume_line_sso(pg: Any) -> None:
+    """Resume existing LINE SSO session automatically when OAuth bounces to account.line.biz/login."""
+    if pg is None:
+        return
+    cur_url = (pg.url or "").lower()
+    if "account.line.biz/login" not in cur_url:
+        return
+    if _captcha_shown(pg):
+        return
+    for sel in (
+        "button:has-text('LINE account')",
+        "a[href*='/login/line']",
+        "button:has-text('บัญชี LINE')",
+        "a:has-text('บัญชี LINE')",
+    ):
+        loc = pg.locator(sel)
+        if loc.count() > 0:
+            loc.first.click(timeout=5000)
+            pg.wait_for_timeout(3500)
+            break
+    if "access.line.me" in (pg.url or "").lower():
+        if _captcha_shown(pg):
+            return
+        if pg.locator("input[type='password']:visible").count() == 0:
+            sub = pg.locator("button[type='submit']").first
+            if sub.count() > 0 and sub.is_visible():
+                sub.click(timeout=5000)
+                pg.wait_for_timeout(5500)
+
+
 class WinboxPlaywrightDriver:
     """Live Playwright CDP driver for `winbox:9285` (`line-oa-win` via `127.0.0.1:19285`).
 
@@ -686,28 +983,38 @@ class WinboxPlaywrightDriver:
     """
 
     OA_CHAT_URL = "https://chat.line.biz/U1434fa89bc696a8ba3e84e6fd6f8e70b"
+    DEFAULT_BOT_ID = "U1434fa89bc696a8ba3e84e6fd6f8e70b"
 
     def __init__(
         self,
         *,
         local_cdp_port: int = 19285,
         winbox_cdp_port: int = 9285,
+        bot_id: str = DEFAULT_BOT_ID,
         channel_basic_id: str = DEFAULT_BASIC_ID,
         channel_display_name: str = DEFAULT_DISPLAY_NAME,
         channel_account_name: str = DEFAULT_ACCOUNT_NAME,
+        keep_tab_warm: bool = True,
+        prebound_page: object | None = None,
     ):
         self.local_cdp_port = local_cdp_port
         self.winbox_cdp_port = winbox_cdp_port
+        self.bot_id = bot_id.strip() or self.DEFAULT_BOT_ID
+        self.oa_chat_url = f"https://chat.line.biz/{self.bot_id}"
         self.channel_basic_id = channel_basic_id
         self.channel_display_name = channel_display_name
         self.channel_account_name = channel_account_name
+        self.keep_tab_warm = bool(keep_tab_warm)
         self._pw = None
         self._browser = None
-        self._page = None
+        self._page = prebound_page
+        self._borrowed_page = prebound_page is not None
+        self._owns_page = False
         self._lock_cm = None
         self._expected_recipient_id: str = ""
         self._expected_recipient_name: str = ""
         self._confirmed_bubbles: list[str] = []
+        self._opened_how: str = ""
 
     def _ensure_tunnel(self) -> bool:
         import subprocess
@@ -744,73 +1051,59 @@ class WinboxPlaywrightDriver:
             return False
 
     def open(self) -> "WinboxPlaywrightDriver":
+        if getattr(self, "_borrowed_page", False) and self._page is not None:
+            self._try_auto_sso_login()
+            self._assert_channel_bot_url()
+            return self
         if not self._ensure_tunnel():
             raise RuntimeError("winbox_9285_tunnel_unreachable")
+        from tools.care_tab_lock import take_tab
+
+        self._lock_cm = take_tab(self.winbox_cdp_port, purpose="mooniex_care_outbox", wait_s=120)
         try:
-            from tools.home_lock import home_lock
+            from playwright.sync_api import sync_playwright
 
-            self._lock_cm = home_lock(
-                f"home:winbox:{self.winbox_cdp_port}",
-                purpose="mooniex_care_outbox",
-                wait_s=120,
+            self._pw = sync_playwright().start()
+            self._browser = connect_over_cdp_resilient(self._pw, self.local_cdp_port, timeout_ms=30000)
+            ctx = self._browser.contexts[0]
+            self._page, self._owns_page = select_or_open_oa_tab(
+                ctx,
+                bot_id=self.bot_id,
+                oa_chat_url=self.oa_chat_url,
+                activate=True,
             )
-            self._lock_cm.__enter__()
-        except Exception:
-            self._lock_cm = None
-
-        from playwright.sync_api import sync_playwright
-
-        self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.local_cdp_port}")
-        ctx = self._browser.contexts[0]
-        if ctx.pages:
-            self._page = ctx.pages[0]
-            self._owns_page = False
-            if "chat.line.biz" not in (self._page.url or ""):
-                self._page.goto(self.OA_CHAT_URL, timeout=45000)
-                self._page.wait_for_timeout(4500)
-        else:
-            self._page = ctx.new_page()
-            self._owns_page = True
-            self._page.goto(self.OA_CHAT_URL, timeout=45000)
-            self._page.wait_for_timeout(5500)
-        self._try_auto_sso_login()
+            self._try_auto_sso_login()
+        except BaseException:
+            self.close()  # a failed open must not keep the tab locked
+            raise
         return self
 
-    def _try_auto_sso_login(self) -> None:
-        """Resume existing LINE SSO session automatically when OAuth bounces to account.line.biz/login."""
+    def _assert_channel_bot_url(self) -> None:
+        """Hard Pre-Send Channel Assert: verify active page URL contains expected `bot_id` before typing/sending."""
         pg = self._page
         if pg is None:
+            raise RuntimeError("oa_page_not_initialized")
+        cur_url = str(getattr(pg, "url", "") or "")
+        if "account.line.biz" in cur_url.lower() or "/login" in cur_url.lower():
             return
-        cur_url = (pg.url or "").lower()
-        if "account.line.biz/login" not in cur_url:
-            return
-        if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
-            return
-        for sel in (
-            "button:has-text('LINE account')",
-            "a[href*='/login/line']",
-            "button:has-text('บัญชี LINE')",
-            "a:has-text('บัญชี LINE')",
-        ):
-            loc = pg.locator(sel)
-            if loc.count() > 0:
-                loc.first.click(timeout=5000)
-                pg.wait_for_timeout(3500)
-                break
-        if "access.line.me" in (pg.url or "").lower():
-            if pg.locator("iframe[src*='captcha'], .g-recaptcha, .h-captcha").count() > 0:
-                return
-            if pg.locator("input[type='password']:visible").count() == 0:
-                sub = pg.locator("button[type='submit']").first
-                if sub.count() > 0 and sub.is_visible():
-                    sub.click(timeout=5000)
-                    pg.wait_for_timeout(5500)
+        if self.bot_id.lower() not in cur_url.lower():
+            raise RuntimeError(f"channel_url_mismatch:expected={self.bot_id},actual={cur_url}")
+
+    def _try_auto_sso_login(self) -> None:
+        resume_line_sso(self._page)
 
     def close(self) -> None:
+        if getattr(self, "_borrowed_page", False):
+            return
         try:
-            if self._page is not None and getattr(self, "_owns_page", False):
-                self._page.close()
+            if (
+                self._page is not None
+                and getattr(self, "_owns_page", False)
+                and not getattr(self, "keep_tab_warm", False)
+            ):
+                cur_u = str(getattr(self._page, "url", "") or "")
+                if not _is_other_oa_bot_url(cur_u, self.bot_id) and self.bot_id.lower() not in cur_u.lower():
+                    self._page.close()
         except Exception:
             pass
         try:
@@ -885,8 +1178,24 @@ class WinboxPlaywrightDriver:
             })()"""
         ) or ""
         ta_count = pg.locator("textarea-ex#editor textarea, textarea:not([disabled])").count()
+        if ta_count == 0:
+            ta_count = int(
+                pg.evaluate(
+                    "() => { const h = document.querySelector('textarea-ex#editor'); return (h && h.shadowRoot && h.shadowRoot.querySelector('textarea')) ? 1 : 0; }"
+                )
+                or 0
+            )
         send_count = pg.locator(".send-group input.btn-primary:not([disabled]), input.btn-primary:not([disabled]), button[type='submit']:not([disabled])").count()
-        rec_id_out = self._expected_recipient_id if active_name == self._expected_recipient_name else "MISMATCH"
+        expected_id = self._expected_recipient_id
+        matched = active_name == self._expected_recipient_name
+        if self._opened_how == "id":
+            # The URL names the customer. A missing display name has nothing more to compare.
+            matched = expected_id in cur_url and (matched or self._expected_recipient_name in ("", expected_id))
+        elif self._opened_how == "ambiguous":
+            matched = False
+        rec_id_out = expected_id if matched else "MISMATCH"
+        if matched and self._opened_how == "id":
+            active_name = self._expected_recipient_name
         bubbles_html = "".join(
             f'<div class="chat-bubble-outbound" data-outbound-bubble="true">{html.escape(b)}</div>'
             for b in self._confirmed_bubbles
@@ -916,44 +1225,77 @@ class WinboxPlaywrightDriver:
     def select_thread(self, recipient_id: str) -> PageSnapshot:
         pg = self._page
         assert pg is not None
-        target_name = self._expected_recipient_name or recipient_id
-        cur_h4 = pg.evaluate("() => document.querySelector('#content-secondary h4')?.innerText?.trim() || ''") or ""
-        if cur_h4 != target_name:
-            item = pg.locator(".list-group-item-chat").filter(has_text=target_name)
-            if item.count() > 0:
-                pg.get_by_text(target_name, exact=True).first.click(timeout=10000)
-                pg.wait_for_timeout(2500)
-            else:
-                search_inp = pg.locator("#chatListSearchInput, input.chatlist-search").first
-                if search_inp.count() > 0:
-                    search_inp.fill(target_name)
-                    pg.wait_for_timeout(1800)
-                    pg.get_by_text(target_name, exact=True).first.click(timeout=10000)
-                    pg.wait_for_timeout(2500)
-                    search_inp.fill("")
-                    pg.wait_for_timeout(400)
-                else:
-                    pg.get_by_text(target_name, exact=True).first.click(timeout=10000)
-                    pg.wait_for_timeout(2500)
+        self._assert_channel_bot_url()
+        self._opened_how = ""
+        self._opened_how = open_chat(
+            pg,
+            bot_id=self.bot_id,
+            chat_id=recipient_id,
+            name=self._expected_recipient_name or recipient_id,
+            timeout_ms=10000,
+        )
         return self._build_snapshot(require_thread=True)
+
+    def _fill_composer_text(self, text: str) -> None:
+        pg = self._page
+        assert pg is not None
+        comp = self._composer()
+        if comp.count() > 0:
+            comp.fill(text)
+            return
+        ok = pg.evaluate(
+            """(val) => {
+                const host = document.querySelector('textarea-ex#editor');
+                const ta = (host && host.shadowRoot && host.shadowRoot.querySelector('textarea'))
+                    || document.querySelector('textarea:not([disabled])');
+                if (!ta) return false;
+                ta.focus();
+                ta.value = val;
+                ta.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+                ta.dispatchEvent(new Event('change', {bubbles: true, composed: true}));
+                return true;
+            }""",
+            text,
+        )
+        if not ok:
+            raise RuntimeError("oa_composer_textarea_missing")
+
+    def _read_composer_value(self) -> str:
+        pg = self._page
+        assert pg is not None
+        comp = self._composer()
+        if comp.count() > 0:
+            return str(comp.input_value() or "")
+        return str(
+            pg.evaluate(
+                """() => {
+                    const host = document.querySelector('textarea-ex#editor');
+                    const ta = (host && host.shadowRoot && host.shadowRoot.querySelector('textarea'))
+                        || document.querySelector('textarea:not([disabled])');
+                    return ta ? (ta.value || '') : '';
+                }"""
+            )
+            or ""
+        )
 
     def stage_text(self, text: str) -> PageSnapshot:
         pg = self._page
         assert pg is not None
-        self._composer().fill(text)
+        self._assert_channel_bot_url()
+        self._fill_composer_text(text)
         pg.wait_for_timeout(400)
         return self._build_snapshot(require_thread=True)
 
     def click_send(self) -> PageSnapshot:
         pg = self._page
         assert pg is not None
-        comp = self._composer()
-        staged = comp.input_value()
+        self._assert_channel_bot_url()
+        staged = self._read_composer_value()
         self._send_button().click(timeout=8000)
         pg.wait_for_timeout(3200)
         body_now = pg.locator("body").inner_text(timeout=5000)
         probe = staged.strip()[:24]
-        if probe and probe in body_now and comp.input_value() == "":
+        if probe and probe in body_now and self._read_composer_value().strip() == "":
             self._confirmed_bubbles.append(staged.strip())
         return self._build_snapshot(require_thread=True)
 
@@ -963,12 +1305,13 @@ class WinboxPlaywrightDriver:
 
         pg = self._page
         assert pg is not None
-        comp = self._composer()
+        self._assert_channel_bot_url()
         for idx, item in enumerate(items):
+            self._assert_channel_bot_url()
             if item["type"] == "text":
                 txt = item["text"]
                 pacer.pause_stage_typing(len(txt))
-                comp.fill(txt)
+                self._fill_composer_text(txt)
                 pg.wait_for_timeout(500)
                 snap_mid = self._build_snapshot(require_thread=True)
                 if inspect_oa_dom(snap_mid.html, snap_mid.url).page_state in KILL_TRIGGERS:
@@ -978,7 +1321,7 @@ class WinboxPlaywrightDriver:
                 pacer.pause_cooldown()
                 body_now = pg.locator("body").inner_text(timeout=5000)
                 probe = txt[:24]
-                if not (probe in body_now and comp.input_value() == ""):
+                if not (probe in body_now and self._read_composer_value().strip() == ""):
                     return False, self._build_snapshot(require_thread=True), f"bubble_{idx+1}_unconfirmed"
                 self._confirmed_bubbles.append(txt)
             elif item["type"] == "image":
@@ -1002,6 +1345,163 @@ class WinboxPlaywrightDriver:
                 pg.wait_for_timeout(4500)
                 pacer.pause_cooldown()
         return True, self._build_snapshot(require_thread=True), "ok"
+
+
+class PinnedMultiTabLineOaSession:
+    """Single-Writer Pinned Multi-Tab Playwright session for `winbox:9285` (`@mooniex`, `@BL`, `MYPASAKON`).
+
+    - Acquires `home_lock('home:winbox:9285')` and opens ONE Playwright CDP connection per batch cycle.
+    - Maintains 1 permanent pinned tab per `bot_id` and switches channels via `page.bring_to_front()` (`<200ms`).
+    - Never closes pinned channel tabs and enforces Pre-Send `bot_id` URL assertions on every switch & send.
+    """
+
+    def __init__(
+        self,
+        *,
+        local_cdp_port: int = 19285,
+        winbox_cdp_port: int = 9285,
+        pw_factory: Optional[Callable[[], object]] = None,
+    ) -> None:
+        self.local_cdp_port = local_cdp_port
+        self.winbox_cdp_port = winbox_cdp_port
+        self._pw_factory = pw_factory
+        self._pw = None
+        self._browser = None
+        self._ctx = None
+        self._lock_cm = None
+        self.pinned_tabs: dict[str, object] = {}
+        self.active_slug: str = ""
+        self.active_bot_id: str = ""
+        self.switch_events: list[dict] = []
+
+    def open(self) -> "PinnedMultiTabLineOaSession":
+        if self._ctx is not None:
+            return self
+        if self._pw_factory is None:
+            probe_drv = WinboxPlaywrightDriver(
+                local_cdp_port=self.local_cdp_port,
+                winbox_cdp_port=self.winbox_cdp_port,
+            )
+            if not probe_drv._ensure_tunnel():
+                raise RuntimeError("winbox_9285_tunnel_unreachable")
+            from tools.care_tab_lock import take_tab
+
+            self._lock_cm = take_tab(self.winbox_cdp_port, purpose="lunar_single_writer_line_oa", wait_s=90)
+            try:
+                from playwright.sync_api import sync_playwright
+
+                self._pw = sync_playwright().start()
+                self._browser = connect_over_cdp_resilient(self._pw, self.local_cdp_port, timeout_ms=30000)
+            except BaseException:
+                self.close()
+                raise
+        else:
+            self._pw = self._pw_factory()
+            self._browser = self._pw.chromium.connect_over_cdp(f"http://127.0.0.1:{self.local_cdp_port}")
+        self._ctx = self._browser.contexts[0]
+        return self
+
+    def detect_foreground_channel_slug(self, profiles: list) -> str:
+        """Inspect existing tabs to find which configured channel is already loaded so we batch it first."""
+        if self._ctx is None:
+            return ""
+        pages = list(getattr(self._ctx, "pages", None) or [])
+        for prof in profiles:
+            bid = (getattr(prof, "bot_id", "") or "").strip().lower()
+            if not bid:
+                continue
+            for pg in pages:
+                if bid in str(getattr(pg, "url", "") or "").lower():
+                    return str(prof.account_slug)
+        return ""
+
+    def switch_channel(self, profile) -> tuple[WinboxPlaywrightDriver, float]:
+        """Switch to `profile`'s pinned tab via `bring_to_front()` and return `(driver, switch_ms)`."""
+        import time
+
+        if self._ctx is None:
+            self.open()
+        bot_id = (profile.bot_id or "").strip()
+        if not bot_id:
+            raise ValueError(f"channel {profile.account_slug!r} has no configured bot_id")
+
+        t0 = time.perf_counter()
+        cached = self.pinned_tabs.get(bot_id)
+        reused_cached = False
+        if cached is not None:
+            try:
+                cur_u = str(getattr(cached, "url", "") or "")
+                if bot_id.lower() in cur_u.lower():
+                    if hasattr(cached, "bring_to_front"):
+                        cached.bring_to_front()
+                    page = cached
+                    reused_cached = True
+                else:
+                    page = None
+            except Exception:
+                page = None
+        else:
+            page = None
+
+        if page is None:
+            page, _ = select_or_open_oa_tab(
+                self._ctx,
+                bot_id=bot_id,
+                oa_chat_url=profile.oa_chat_url,
+                activate=True,
+            )
+        self.pinned_tabs[bot_id] = page
+        switch_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        prev_slug = self.active_slug
+        if prev_slug != profile.account_slug:
+            self.switch_events.append(
+                {
+                    "from_channel": prev_slug or None,
+                    "to_channel": profile.account_slug,
+                    "bot_id": bot_id,
+                    "reused_pinned_tab": reused_cached or (bot_id.lower() in str(getattr(page, "url", "") or "").lower()),
+                    "switch_ms": switch_ms,
+                }
+            )
+        self.active_slug = profile.account_slug
+        self.active_bot_id = bot_id
+
+        drv = WinboxPlaywrightDriver(
+            local_cdp_port=self.local_cdp_port,
+            winbox_cdp_port=self.winbox_cdp_port,
+            bot_id=bot_id,
+            channel_basic_id=profile.channel_basic_id,
+            channel_display_name=profile.channel_display_name,
+            channel_account_name=profile.channel_account_name,
+            keep_tab_warm=True,
+            prebound_page=page,
+        )
+        drv.open()
+        return drv, switch_ms
+
+    def close(self) -> None:
+        # Pinned tabs are intentionally left open in Chrome on winbox:9285 (`<200ms` switching on next cycle).
+        try:
+            if self._pw is not None and hasattr(self._pw, "stop"):
+                self._pw.stop()
+        except Exception:
+            pass
+        self._pw = None
+        self._browser = None
+        self._ctx = None
+        if self._lock_cm is not None:
+            try:
+                self._lock_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._lock_cm = None
+
+    def __enter__(self) -> "PinnedMultiTabLineOaSession":
+        return self.open()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def manual_reenable_sender(outbox: Outbox, *, operator_id: str) -> None:
@@ -1062,11 +1562,23 @@ class BrowserSender:
             return True
         return self.clock() < datetime.fromisoformat(exp)
 
+    def _defer_logged_out(self, row_id: int) -> str:
+        """Hold the row, and tell the COO once per logout rather than once per row."""
+        if not self.dry_run:
+            self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
+            if self.outbox.set_flag_once(LOGOUT_ALERT_FLAG, "1"):
+                self.alert_coo(
+                    "care browser sender logged out on winbox:9285; pending outbox rows preserved until relay login "
+                    f"at {RELAY_URL}"
+                )
+        return "deferred_logged_out"
+
     def _trip_kill_switch(self, trigger: str) -> None:
-        self.outbox.set_flag(SENDER_ENABLED_FLAG, "false")
-        self.outbox.set_flag(KILL_REASON_FLAG, trigger)
+        # Already off: keep the reason, a person may have stopped it while we were in the chat.
+        if self.outbox.get_flag(SENDER_ENABLED_FLAG) != "false":
+            self.outbox.set_flags({SENDER_ENABLED_FLAG: "false", KILL_REASON_FLAG: trigger})
         if self.outbox.set_flag_once(KILL_ALERT_FLAG, trigger):
-            self.alert_coo(f"care browser sender kill switch tripped: {trigger}")
+            self.alert_coo(f"care browser sender kill switch tripped: {trigger}. Log in or clear it at {RELAY_URL}")
 
     def _fallback_when_off(self, row: dict, reason: str) -> str:
         rid = row["id"]
@@ -1133,6 +1645,13 @@ class BrowserSender:
                 self.outbox.mark_failed(row_id, "invalid_payload")
             return "failed_invalid_payload"
 
+        # Privacy guard: never send a reply containing an account number not in this customer's own record.
+        if self.outbox.foreign_account_numbers(row):
+            if not self.dry_run:
+                self.outbox.mark_failed(row_id, "blocked_foreign_account_number")
+            self.alert_coo(f"care outbox row {row_id} blocked: foreign account number (routed to human)")
+            return "blocked_foreign_account_number"
+
         if hasattr(self.driver, "bind_expected_recipient"):
             self.driver.bind_expected_recipient(row["recipient_id"], row["recipient_display_name"])
 
@@ -1146,19 +1665,37 @@ class BrowserSender:
         # 4. Pre-navigation page inspection for captcha / warning / logout.
         snap = self.driver.get_page()
         pre_insp = inspect_oa_dom(snap.html, snap.url)
+        if pre_insp.page_state in ("logout", "logged_out") and self.winbox_only:
+            return self._defer_logged_out(row_id)
         if pre_insp.page_state in KILL_TRIGGERS:
             self._trip_kill_switch(pre_insp.page_state)
             self._fallback_when_off(row, f"kill_switch_{pre_insp.page_state}")
             return f"kill_switch_{pre_insp.page_state}"
 
+        if not self.dry_run:  # the page is usable again, so a later logout is a new event
+            self.outbox.clear_flag(LOGOUT_ALERT_FLAG)
+
         # 5. Human-like jittered pause before selecting/opening thread.
         self.pacer.pause_pre_open()
         snap = self.driver.select_thread(row["recipient_id"])
         insp = inspect_oa_dom(snap.html, snap.url)
+        if insp.page_state in ("logout", "logged_out") and self.winbox_only:
+            return self._defer_logged_out(row_id)
         if insp.page_state in KILL_TRIGGERS:
             self._trip_kill_switch(insp.page_state)
             self._fallback_when_off(row, f"kill_switch_{insp.page_state}")
             return f"kill_switch_{insp.page_state}"
+
+        if insp.page_state == CUSTOMER_UNREACHABLE_REASON:
+            # Drop only when the open room URL belongs to THIS row's customer; otherwise a stale Unknown
+            # room from an earlier thread could silently drop another customer's reply.
+            if str(row.get("recipient_id") or "") and str(row["recipient_id"]) in (insp.url or ""):
+                if not self.dry_run:
+                    self.outbox.mark_dropped(row_id, CUSTOMER_UNREACHABLE_REASON)
+                return CUSTOMER_UNREACHABLE_REASON
+            if not self.dry_run:
+                self.outbox.mark_deferred(row_id, "room_not_open")
+            return "deferred_room_not_open"
 
         # 6. Mandatory Channel Check (MoonieX Officials / @mooniex / @587kfqpt).
         ch_ok, _ch_reason = verify_channel(insp, self.cfg, row.get("channel_basic_id"))

@@ -222,6 +222,7 @@ def build_plan(host, now, out_dir):
         row['live'] = True  # read_registry includes only live local processes
         if live.get('verified') and live.get('launcher_id') == 'fresh':
             row['launcher_id'] = 'fresh'
+        fresh = 'launcher_id' in row
         pane = f"{row['role']}-{row['session_id']}"
         row['parked'] = any((ROOT / 'state/locks' / f'{pane}.{suffix}.parked').exists()
                             for suffix in ('project', 'spawned_by'))
@@ -255,6 +256,12 @@ def build_plan(host, now, out_dir):
             row['only_waiting_on_ceo'] = bool(row['open_tasks']) and all(
                 t['kind'] == 'ceo_card' for t in row['open_tasks'])
         row['override'] = overrides.get(row['session_id'])
+        if not fresh and (ROOT / 'state/locks' / f'{pane}.paseo').exists():
+            # No room to type into or to open again: Paseo keeps the chat, and its start tells the
+            # session that it was cut (tools/paseo_ph.tell_restarted).
+            if row['in_turn']:
+                warnings.append(f'Do not cut: {pane} is in the middle of a turn in Paseo')
+            continue
         row['action'], row['reason'] = decide(row, now)
         c = (row['C'] or 0) / 1e6
         row['est_cost_M'] = {'resume_full': 2*c, 'compact_then_resume': .1*c+.05+.22,

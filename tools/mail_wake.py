@@ -168,7 +168,20 @@ def _has_unread(box_path: Path) -> bool:
 def wake(box: str, label: str = DEFAULT_LABEL) -> dict:
     """Wake `box`'s session if it has an unread letter. Never raises."""
     try:
-        return _wake(box, label)
+        result = _wake(box, label)
+        if not result["woke"] and result["reason"] not in {
+            "invalid box name", "box is a symlink, refused", "no unread letter",
+        }:
+            from tools import card_answer_fallback
+
+            with mailbox._BoxView(mailbox.INBOX_ROOT / box) as view:
+                letters = [letter for _, letter in view.letters()]
+            routes = card_answer_fallback.deliver(box, letters)
+            # Report only routes that delivered; failed lookups stay out of the wake result.
+            delivered = [r for r in routes if "error" not in r]
+            if delivered:
+                result["fallback"] = delivered
+        return result
     except Exception as e:  # best effort: a broken wake must never fail the Console's call
         return _result(box, False, f"error: {type(e).__name__}")
 
@@ -225,14 +238,20 @@ def _log(msg: str) -> None:
 
 def _ph_record(sid: str) -> dict | None:
     """{project, lane, owner} of a live Project Head from its lock records, else None.
-    The `.spawned_by` reads "cxo:<lane>:<owner sid>"; the owner is the C-level box
-    `<lane>-<owner sid>`, as in tools/owner_relay.py."""
+    The `.spawned_by` records the lane (`cxo:<lane>:<old sid>`); `owner` is resolved to
+    the lane's single current C-level session, falling back to the recorded `<lane>-<old sid>`
+    when 0 or 2+ are open so the PH turn still runs."""
+    from lib.roles import current_lane_clevel, parse_spawned_by
     project = live_sessions.read_lock(LOCKS_DIR / f"{PH_ROLE}-{sid}.project")
-    parts = live_sessions.read_lock(LOCKS_DIR / f"{PH_ROLE}-{sid}.spawned_by").split(":")
-    if (ph_project_refusal(project) or len(parts) != 3 or parts[0] != "cxo"
-            or ph_lane_refusal(parts[1]) or not OWNER_SID_RE.fullmatch(parts[2])):
+    parsed = parse_spawned_by(live_sessions.read_lock(LOCKS_DIR / f"{PH_ROLE}-{sid}.spawned_by"))
+    if ph_project_refusal(project) or parsed is None:
         return None
-    return {"project": project, "lane": parts[1], "owner": f"{parts[1]}-{parts[2]}"}
+    lane, old_sid = parsed
+    if ph_lane_refusal(lane):
+        return None
+    current_sid = current_lane_clevel(lane, LOCKS_DIR)
+    owner = f"{lane}-{current_sid or old_sid}"
+    return {"project": project, "lane": lane, "owner": owner}
 
 
 def _spawn_runner(sid: str) -> None:

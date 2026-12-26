@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- SYNTHETIC fixture: the shape of the Business Suite conversation list, MEASURED live on
+     2026-12-17 and rebuilt here with invented data only. No real conversation, no real handle, no
+     real text from any account.
+
+     What the live read-only probe found, and what this fixture copies:
+     - the row is `div[data-e2e='dm-new-conversation-item']`, NOT `chat-list-item` / `ConversationItem`
+       (those match nothing at all, which is why a probe read 0 rows while the frame rendered 26);
+     - the row is a div with NO href; its identity is the `data-conv-id` attribute;
+     - the nickname element holds a display name, and it carries no user handle;
+     - the unread badge is `data-e2e='dm-new-conversation-unread'`;
+     - the last-message preview sits in a `…InfoExtract…` element and the time in a `…InfoTime…` one.
+     Drives tests/test_bl_dm.py. -->
+<html lang="th"><body>
+  <div data-e2e="dm-new-conversation-list" class="DivConversationList">
+    <div data-e2e="dm-new-conversation-item" data-conv-id="0:1:synth_conv_01:synth_self"
+         aria-selected="false" tabindex="0" class="DivItemWrapper">
+      <div class="DivItemInfo">
+        <div data-e2e="dm-new-conversation-avatar" class="DivInfoAvatarWrapper">
+          <span class="SpanAvatar"><img src="https://example.invalid/synth_avatar_01.png" alt=""></span>
+        </div>
+        <div class="DivInfoTextWrapper">
+          <p data-e2e="dm-new-conversation-nickname" class="PInfoNickname">Synth User One</p>
+          <p class="PInfoExtractTime"></p>
+          <p class="SpanInfoExtract">สนใจรีเบตครับ</p>
+          <span class="SpanInfoTime">10:24</span>
+        </div>
+      </div>
+      <div data-e2e="dm-new-conversation-unread" class="SpanNewMessage">2</div>
+      <svg data-e2e="conversation-more-action" role="button" aria-haspopup="true"><path d="M5 24"></path></svg>
+    </div>
+    <div data-e2e="dm-new-conversation-item" data-conv-id="0:1:synth_conv_02:synth_self"
+         aria-selected="false" tabindex="0" class="DivItemWrapper">
+      <div class="DivItemInfo">
+        <div data-e2e="dm-new-conversation-avatar" class="DivInfoAvatarWrapper">
+          <span class="SpanAvatar"><img src="https://example.invalid/synth_avatar_02.png" alt=""></span>
+        </div>
+        <div class="DivInfoTextWrapper">
+          <p data-e2e="dm-new-conversation-nickname" class="PInfoNickname">Synth User Two</p>
+          <p class="PInfoExtractTime"></p>
+          <p class="SpanInfoExtract">ขอบคุณครับ</p>
+          <span class="SpanInfoTime">09:02</span>
+        </div>
+      </div>
+      <svg data-e2e="conversation-more-action" role="button" aria-haspopup="true"><path d="M5 24"></path></svg>
+    </div>
+  </div>
+</body></html>

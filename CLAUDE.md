@@ -127,7 +127,7 @@ PH HostSpawn's (#a08).
 - **The limit is 90% since 4 Nov** (CEO: "Disk RAM CPU เงื่อนไขเดียวกันนะ ปรับ 90% จะไม่สามารถ สร้างตัวอื่นเพิ่มได้อีก
   กฏใช้รวมกันกับ MAC WINBOX และ CONTABO ได้เลย"; `config/hosts.yaml` `fill_limit_pct: 90`). Read every 80% in
   this section as 90%: RAM, CPU and disk alike, on Contabo, winbox and the Mac.
-- A host at 90% or more is every lane C-level's job (CTO, CMO, COO, CFO), CEO 4 Nov: "เมื่อ Disk 90% ++ หน้าที่
+- A host at 90% or more is every lane C-level's job (CTO, CMO, COS, CFO), CEO 4 Nov: "เมื่อ Disk 90% ++ หน้าที่
   C-Elvel CTO CMO COO CFO เจ้าของ โปรเจค ต้อง เครียรที่ให้คนอื่นด้วย ตามกฏ นะ" · "ถ้า CTO CMO COO CFO เห็น จะต้อง
   ช่วยกันดูแลงานตัวเองในเรื่องนี้ด้วย". Whoever sees it frees what its own lane and projects hold on that host
   (disk by `ALL_Rules_DiskHygiene`; RAM/CPU by saving or closing idle sessions of its lane), in the same turn,
@@ -135,7 +135,7 @@ PH HostSpawn's (#a08).
 - One exception (CEO 30 Oct, Q-20261030-0315-9f03): work that can run only on Contabo may start while Contabo is at
   80% or more from CPU alone, if its RAM used is under 80% (`ram_free_gb` ≥ 1.6 in `tools/host_fill.py --json`).
   Only one such job runs at a time, across every lane; a worker, a render and a Flow card each count as one.
-- A task or a PH that names its host keeps it, except: ExpertAdvisor never runs on winbox; winbox has no fixed RAM
+- A task or a PH that names its host keeps it (CEO 2026-12-07 moved ExpertAdvisor onto winbox in isolated portable MT5 `C:\Users\passg\mt5-bt`, never `C:\Program Files\MetaTrader 5`; `[SUPERSEDED 2026-12-07]` "ExpertAdvisor never runs on winbox"); winbox has no fixed RAM
   reserve; work starts there while RAM, CPU and disk are each under 90% (CEO 11 Nov, Q-20261111-0524-640c);
   renders stay on Contabo until the winbox render test has passed.
 - The router is switched on (`config/hosts.yaml` `router.enabled: true`, 2026-11-02): when `host=` is omitted,
@@ -143,6 +143,11 @@ PH HostSpawn's (#a08).
   when a task or PH must be pinned to a specific host.
 - Code comes back only through git: branch, PR, merge. Media never goes in git: it goes to Drive, is checked by
   md5 and is then deleted on the host that made it. Nothing is copied between hosts by hand.
+
+## CMO renders run only on the Mac (CEO 2026-12-23)
+
+CMO sessions may stay on Contabo; every CMO video render runs on the Mac (`host=mac`), never on Contabo or winbox.
+This beats the host router above and "renders stay on Contabo" for the CMO lane. `roles/cmo.md` has the CEO quote.
 
 ## The CTO runs only on Contabo (CEO 2026-10-30, every role, every machine)
 
@@ -152,6 +157,28 @@ CEO, 30 Oct ~02:30 TH: "และ CTO ควรมี อยู่แค่ Cont
 - A C-level may open a PH on any host. A PH still merges its own project's PRs (IRON §62); a shared file or a
   conflict goes to CTO Main.
 - A PH on any host files GitHub issues and writes skills: `roles/project_head.md`, row "Bugs and skills".
+
+## Every C-level hands topics to Project Heads (CEO 2026-12-24, every C-level and PH)
+
+CEO, 24 Dec 05:29 TH, on Q-20261223-2227-709b, option "ใช้แบบนี้".
+1. Every C-level, not only the CTO, opens Project Heads by topic, as many as the hosts can carry (§Which host runs
+   the work). One PH may hold several related topics.
+2. The PH takes its topic to the end: it repairs, tests and merges, then closes. The C-level keeps the overview,
+   settles conflicts and cleans up. It does not review each PR inside a topic.
+3. The CTO still reviews these itself before a merge: permissions, secrets, databases, moves of a C-level session,
+   rules, and files that several lanes share.
+
+The price, named on the card: one reviewer less inside a lane.
+
+### HARD - Cross-host delegation goes ONLY through Shadow Tabs under each CXO (CEO 2026-12-26, O-20261226-2129-e042, all 5 CXOs)
+
+CEO verbatim ruling (`O-20261226-2129-e042`, 2026-12-26 21:28 TH):
+> "งั้นเปิด Winbox เพิ่ม 2 ตัว เครียรงานมห้จบและปิดแบะเครียรพืเนที่คืน เพื่อให้งานวัย ขึ้น แนะนำใช้ model helium high นะ และ ต้องเป็นกล่อง แบบเดียวกับ CMO เป็นกล่องเงาสั่งงานผ่าน กล่องเงาให้ฉันเห็นด้วย อันนี้เป็นกฏ ตายตัวเลย cXO ทุกสายงาน delegate worker ข้ามเครื่องต้องผ่าน กล่อง เงาเท่านั้น อยู่อยู่แท็บ มุมบนขวามือ ซ่อนใต้ CXO นั้นๆ ส่วน C level อยู่ ที่หน้า แรกของ แอฟ ถผุดต้องปล้ว"
+
+1. **Paseo Front Page = the 5 C-levels and the Project Heads (CEO 27 Dec 2026):** "ถ้า PH จะอยู่ หน้าเดียวกับ C level". The 5 C-level rooms (`CTO`, `CMO`, `COS`, `CFO`, `CGO`) and each Project Head of an independent project the CEO talks to himself (ExpertAdvisor, CookieRun) have their own row on the home page (`tools/paseo_clevel.py`: `own_room`). What sits in a C-level's Workspace tabs drawer is a **worker**, not a PH: CtoDesk, CtoTools, CtoWin1/2, BlackLiquidity, MYPASAKON. `tools/paseo_ph.py open_shadow_tab` picks the place from the project name. `[SUPERSEDED 2026-12-27]` "C-levels ONLY … never a standalone home-screen row for a PH".
+2. **Cross-Host Delegation = Shadow Tab ONLY:** Whenever any CXO (`CTO`, `CMO`, `COS`, `CFO`, `CGO`) delegates work to another machine (`winbox` or `mac`), it MUST spawn/bind a Paseo Shadow Tab (a worker: hidden inside that CXO's top-right Workspace tabs drawer; a Project Head: its own home-page row) (`scripts/spawn-ph.sh --host winbox|mac --runner paseo`) and send orders via `tools/send_to_cxo.py` (`project_head-<sid>`). When Paseo is active (`paseo_ph.enabled()`), `tools/send_to_cxo.py` refuses cross-host PH sends without a live Shadow Tab (`PermissionError`). Direct invisible SSH/tmux/mesh delegation bypassing Shadow Tabs is forbidden. `[SUPERSEDED 2026-12-26]` old cross-host tmux-only PH delegation.
+3. **Recommended Winbox PH Brain:** Default to **`Gemini Helium (High)`** (`gemini-helium-high`) on Winbox Shadow Tab PHs for fast parallel execution without burning Claude quota.
+4. **Finish, Close & Reclaim Disk/RAM:** Ephemeral cross-host Shadow Tab PHs take their assigned wave to PR/done, and the owning CXO immediately closes them (`bash scripts/hub/org-python.sh -m tools.paseo_ph close-shadow --ph <sid>`) to archive both the Shadow Tab and remote Paseo chat and prune worktrees, returning disk and RAM.
 
 ## Saving and closing sessions is the lane C-level's job (CEO 2026-10-30, every C-level and PH)
 
@@ -177,9 +204,31 @@ CEO, 30 Oct 17:42 TH, on Q-20261030-1035-e686: "เรื่อง sessionsave �
 - A session that its lane C-level tells to save or close does so with the skill. If a step is refused, the session
   stops and sends one `blocker` letter. Nobody retries the step by another route.
 
-## Messaging another session (CEO 2026-10-13, every C-level, every machine)
+## Each C-level runs its own work through pipes (CEO 2026-12-25 and 2026-12-26, every C-level and PH)
 
-Before any `SendMessage` or `send_to_cxo`, run `bash scripts/live-sessions.sh` (one call, every host, under 1k tokens) and send only to a name it prints, verbatim — never to a name from memory or an old ListAgents list; "N agents are named X" → re-send with the `[ref]` the error marks active. Design + rollout: `docs/ops/live-sessions.md`.
+CEO, 26 Dec ~01:40 TH: "เขาจะได้ไม่ต้องทำ ผ่านคุณตลอดงานไหนเป็นของเขาโดยตรงทำผ่าน ท่อ + runcard ได้เลย".
+- A pipe is a ready tool listed in `config/org-pipes.yaml`: owner lane, tool, card type, status, known faults.
+  List them with `.venv/bin/python -m tools.org_pipes list --lane <lane>`; test them with `check`.
+- The CTO builds and repairs pipes. The lane's C-level or PH runs them itself, on its own cases, and raises its own
+  Run card where the pipe needs one. It does not send routine work to the CTO.
+- Write to the CTO only when a pipe (1) has a bug, (2) needs an upgrade, or (3) does not exist yet. Send one letter
+  with the pipe id, the exact command, the error and the Run card id.
+- A pipe gives no new right. Money, secrets, deletion and posts to customers still need the CEO's card.
+
+### When a Skill becomes a Code Gate or a Pipe (CEO 2026-12-26, Q-20261226-0206-ca69, all 5 CXOs)
+
+CEO ruling on `Q-20261226-0206-ca69` (`2026-12-26T02:07:14.497Z`): `"ใช้เกณฑ์นี้ทั้ง 5 CXO (ผิดซ้ำ 2 งาน + นิ่ง 7 วัน = ด่าน, ซ้ำเกิน 3 ครั้ง = ท่อ, ร้าง 30 วันยุบ)"`. Plan: `docs/plans/lauren-tan-code-gates-transcripts-and-plan-2026-12-26.md` §5.
+1. **New systems start as `SKILL.md`.** Day-1 safety uses existing shared money, secret, MD5 and pre-send gates, never premature custom pipes.
+2. **Code Gate threshold:** `>= 2` independent misses (ADR 0026) + `100%` deterministic Yes/No check + rule stable `>= 7` days. Remove the duplicated prose ban from `SKILL.md` in the same PR (taste, story and humor stay in `SKILL.md`). Owner CXO proposes → CTO approves and merges.
+3. **Pipe (`config/org-pipes.yaml`) threshold:** `> 3` manual repeats and `>= 4` expected runs/month (or a paid API / external send boundary). Owner CXO requests → CTO decides Go/No-Go (refuses volatile or low-ROI pipes).
+4. **Zero-churn & ROI enforcement:** separate volatile thresholds and wordlists into YAML config (never hardcode them in Python engine code; the owner CXO edits config). Single-Door `PreToolUse` blocks legacy bypass paths once a pipe is `working`. `> 2` engine-code edits in `14` days triggers a CTO churn freeze (move volatile parts back to YAML or `SKILL.md`). `0` uses in `30` days flags `ต่ำกว่าเกณฑ์` in Monday tool-value reporting for consolidation or archive.
+
+## Messaging another session (CEO 2026-10-13 & 2026-12-06, every C-level and PH, every machine)
+
+- **Claude C-level / PH sessions (`SendMessage` or `send_to_cxo`):** Before sending, run `bash scripts/live-sessions.sh` (one call, every host, under 1k tokens) and send only to a name it prints, verbatim — never to a name from memory or an old ListAgents list; "N agents are named X" → re-send with the `[ref]` the error marks active. Design + rollout: `docs/ops/live-sessions.md`.
+- **Antigravity (AGY) rooms on Mac / Contabo / Winbox (e.g. BlackLiquidity `project_head-bl-autoqueue` / `1ec08f78`, MYPASAKON `5e00df47`, Jade Tally `f22cf62a`):** `live-sessions.sh` hides AGY rows by default (`ORG_LIVE_SESSIONS_AGY=0`), and `SendMessage`/`send_to_cxo` cannot wake AGY rooms. Always discover and wake AGY rooms via `tools/send_to_agy.py` (skill `CXO_Protocol_AGYMessaging`):
+  1. List AGY rooms: `bash scripts/hub/org-python.sh tools/send_to_agy.py list --host mac` (or `ORG_LIVE_SESSIONS_AGY=1 bash scripts/live-sessions.sh`).
+  2. Send & wake immediately (`<0.2s` via `agentapi`): `bash scripts/hub/org-python.sh tools/send_to_agy.py send <box|uuid> "<message>" --from <role>-<sid> --host mac` — verify `[woke=True · agentapi]` on stdout. Never spawn raw `agy -p` over SSH against an open Desktop App room, and never ask the CEO to relay messages by hand.
 
 ## Contabo — one tmux server holds every session
 
@@ -199,6 +248,10 @@ Before any `SendMessage` or `send_to_cxo`, run `bash scripts/live-sessions.sh` (
   `user@0.service`, outside the server's scope.
 
 ## winbox — a live MT5 EA runs there (CTO Main 2026-10-29, every role, every machine)
+
+**Closed 2026-12-23 (CEO, chat 13:49 TH: "ปิด EA ให้หน่อย").** `ea-live.ps1` mode is `off`, MT5 is not running, and the task
+`MoonieX-EA-Watch` is disabled. The limits below bind again only after the CEO orders an EA back on; nobody starts MT5
+from `C:\Program Files\MetaTrader 5` or enables that task without his order.
 
 - MT5 on winbox runs PH ExpertAdvisor's EA: a dry run from 29 Oct, a real-money account from 30 Oct.
 - Before any winbox reboot (`scripts/winbox-restart.sh`, `shutdown /r`, an update, a card),

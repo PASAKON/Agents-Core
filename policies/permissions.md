@@ -14,22 +14,22 @@ job title — and pinned models two generations out of date.
 | Role                | Level | Model             | Wiki Write | Create Task | Merge | Push | Delete Branch | Workspace Only |
 |---------------------|-------|-------------------|:----------:|:-----------:|:-----:|:----:|:-------------:|:--------------:|
 | ceo                 | C     | (human)           | yes        | yes         | yes   | yes  | yes           | no             |
-| cto                 | C     | claude-sonnet-5   | yes        | yes         | yes   | yes  | yes           | no             |
-| cfo                 | C     | claude-sonnet-5   | yes        | yes         | yes   | yes  | yes           | no             |
-| cgo                 | C     | claude-sonnet-5   | yes        | yes         | yes   | yes  | yes           | no             |
-| cmo                 | C     | claude-sonnet-5   | yes        | yes         | yes   | yes  | yes           | no             |
-| developer           | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
-| tester              | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
-| web_designer        | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
-| browser_operator    | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
-| video_editor        | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
-| devops_engineer     | W     | claude-opus-5     | no         | no          | no    | no   | no            | yes            |
-| security_engineer   | W     | claude-opus-5     | no         | no          | no    | no   | no            | yes            |
-| data_analyst        | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
-| prompt_engineer     | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
-| ads_manager         | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
-| content_strategist  | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
-| script_writer       | W     | claude-sonnet-5-5 | no         | no          | no    | no   | no            | yes            |
+| cto                 | C     | opus[1m]          | yes        | yes         | yes   | yes  | yes           | no             |
+| cfo                 | C     | opus[1m]          | yes        | yes         | yes   | yes  | yes           | no             |
+| cgo                 | C     | opus[1m]          | yes        | yes         | yes   | yes  | yes           | no             |
+| cmo                 | C     | opus[1m]          | yes        | yes         | yes   | yes  | yes           | no             |
+| developer           | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
+| tester              | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
+| web_designer        | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
+| browser_operator    | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
+| video_editor        | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
+| devops_engineer     | W     | opus              | no         | no          | no    | no   | no            | yes            |
+| security_engineer   | W     | opus              | no         | no          | no    | no   | no            | yes            |
+| data_analyst        | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
+| prompt_engineer     | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
+| ads_manager         | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
+| content_strategist  | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
+| script_writer       | W     | sonnet            | no         | no          | no    | no   | no            | yes            |
 
 Level: C = C-level (`config.agents()["c_level"]`), W = Worker.
 

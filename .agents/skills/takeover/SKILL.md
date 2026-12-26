@@ -1,75 +1,50 @@
 ---
 name: takeover
 description: >-
-  Emergency Claude Code to AGY session takeover across Mac, Contabo, and Winbox.
-  Use this skill whenever the user types /takeover, asks to pick up stalled or
-  quota-stopped Claude Code work, or wants to continue a previous Claude Code
-  session (Project Head, C-level, or Worker) on Mac, Contabo, or Winbox using
-  AGY and existing Claude skills.
+  Universal 3-App session takeover across Claude App/Code, Antigravity (AGY) App/CLI,
+  and Codex App/CLI on Mac, Contabo, and Winbox. Trigger whenever the user types
+  /takeover, $takeover, /prompts:takeover, or asks in Thai/English to resume or take over
+  a role/project/session (e.g. CTO, CMO, COS, BlackLiquidity, Jade Tally, MYPASAKON)
+  after quota exhaustion, or asks to pull a sub-task slice from another app's session.
 ---
 
-# Emergency Claude Code -> AGY Takeover (`/takeover`)
+# Universal 3-App Session Takeover (`/takeover` · `$takeover`)
 
-When Claude Code hits its weekly/5-hour quota limit (or login expires), follow these exact steps to take over any in-progress session from **Mac**, **Contabo (`mooniex-vps`)**, or **Winbox (`winbox`)** using 100% AGY and the repo's existing Claude skills (`.claude/skills/`).
+Use `tools/takeover.py` to seamlessly continue work in **any** of the 3 apps (**Claude App / Claude Code**, **Antigravity (AGY) App / CLI**, or **Codex App / CLI**) when another app hits its usage/quota limit or when the CEO splits a sub-task into a new session.
 
-## Step 1: Scan All Hosts (`mac`, `contabo`, `winbox`)
+### Trigger Syntax Per App
+- **Claude App / Claude Code:** `/takeover <anything>` (via `claude-home/commands/takeover.md`) or natural language
+- **Antigravity (AGY) App / CLI:** `/takeover <anything>` or natural language
+- **Codex App / CLI:** `$takeover <anything>`, `/prompts:takeover <anything>`, or natural language (e.g. `takeover CTO หน่อย`)
 
-If the user did not specify a project or session ID (e.g. they just typed `/takeover`), scan all 3 hosts immediately:
-
-```bash
-/Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python /Users/gob/MoonieXHQ/Agents/Core/tools/agy_takeover.py scan --limit 10
-```
-*(On Contabo, use `/opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/agy_takeover.py scan --limit 10`.)*
-
-Present the stalled/quota-stopped sessions (`🚨 LIMIT`) clearly and ask which session/project they want to take over (or proceed immediately to Step 2 if they already named a project/session/host).
-
-## Step 2: Inspect & Extract the Previous Claude Session's Full State
-
-Run `inspect --save` with the target project name (e.g. `CnDrama`, `KhaoHomSurvival`, `ChampaVeo`, `SafeRestart`), short session ID (e.g. `3511068d`, `4ae68058`), or task ID (`task-xxxx`):
+## Step 1: Run `tools/takeover.py auto` Immediately
 
 ```bash
-/Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python /Users/gob/MoonieXHQ/Agents/Core/tools/agy_takeover.py inspect "<target>" --turns 12 --save
+R=/Users/gob/MoonieXHQ/Agents/Core; [ -d "$R" ] || R=/opt/MoonieXHQ/Agents/Core
+"$R/.venv/bin/python" "$R/tools/takeover.py" auto "<คำสั่งหรือชื่อเซสชันที่ CEO พิมพ์>" --turns 15
 ```
 
-This extracts:
-1. **Original Session Brief** (`state/ph-briefs/project_head-<id>.md`)
-2. **Drained Mailbox Messages** (`UserPromptSubmit` hook notifications that arrived on the exact turn Claude hit its limit and were never acted upon)
-3. **Last 12 Conversation Turns** (user prompts, assistant replies, and tool calls from the host's `.claude/projects/**/*.jsonl`)
-4. **Active Claude Skills** (`SKILL.md` paths in `.claude/skills/<SkillName>/SKILL.md`)
+*(If the CEO typed bare `/takeover` in an already-named tab like `CTO (Kavin)` or `MYPASAKON`, run `"$R/.venv/bin/python" "$R/tools/takeover.py" auto` — it infers the target from your tab's title automatically, and safely refuses blind takeover if the tab is brand-new/untitled.)*
 
-## Step 3: Load the Matching Claude Skills (`SKILL.md`)
+## Step 2: Check All 6 Built-In Safety Guards in the Brief
 
-Read every `SKILL.md` listed under **Active Claude Skills** in the inspect output (located in `/Users/gob/MoonieXHQ/Agents/Core/.claude/skills/<SkillName>/SKILL.md` or `/opt/MoonieXHQ/Agents/Core/.claude/skills/<SkillName>/SKILL.md`). Follow their gates and procedures exactly as Claude Code would.
+1. **`⚠️ UNREACHABLE HOSTS DURING SCAN`**: If `contabo` or `winbox` was offline/unreachable during the scan, tell the CEO in one line if the target normally lives on that host.
+2. **`🛑 SPLIT-BRAIN WARNING`**: If another app claimed full takeover of the exact same session within the last 45 minutes (`state/takeover/active-claims.json`), do not run duplicate deploys or outbound messages.
+3. **`🚨 Live Pending / Running Cards on /run` & `📬 Unread Letters in Source Mailbox`**:
+   - In **AGY**, `takeover.py` automatically re-attaches detached watchers for live pending cards.
+   - In **Codex / Claude**, poll pending cards explicitly via `ask_run.py wait <card_id> --json` or re-issue under your current session.
+4. **`🔄 Secondary Recent Session Across Apps (Runner-Up)`**: Read the 3-turn Runner-Up preview whenever shown — it prevents a brief 1-line touch in one app from hiding deeper work done in another app.
+5. **`⚠️ SHARED CHECKOUT SAFETY GUARD`**: Whenever `cwd` is a shared checkout with dirty files from other sessions (e.g. `/Users/gob/MoonieXHQ/Agents/Core`), **NEVER** run `git reset`, `git checkout .`, `git stash`, or `git commit -a` on the root checkout. Always create a dedicated sparse `git worktree` first.
+6. **`🖼️ Referenced Media & Visual Assets` + `Active Org Skills`**: Read every listed `SKILL.md` and inspect referenced image/video files on disk before acting.
 
-## Step 4: Execute the Remaining Work on 100% AGY
+## Step 3: Raise Run Inbox Cards (`terminal.mooniex.com/run`) Correctly Per App
 
-Depending on which host owns the session:
-- **Mac (`mac`)**: Work directly in `/Users/gob/MoonieXHQ/Agents/Core` or the task's worktree.
-- **Contabo (`contabo`)**: Run commands over `ssh mooniex-vps 'cd /opt/MoonieXHQ/Agents/Core && ...'` or hand the session to the persistent AGY PH Brain:
-  ```bash
-  /Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python /Users/gob/MoonieXHQ/Agents/Core/tools/agy_takeover.py handoff-to-brain "<target>"
-  ```
-- **Winbox (`winbox`)**: Run commands over `ssh winbox` (using `C:\Users\passg\AppData\Local\Programs\Python\Python311\python.exe -` or PowerShell in `C:\Users\passg\mooniex\repo\MoonieX-Agents`).
+Never leave a question (`?`) or `!` command waiting in chat (`ALL_Protocol_RunInbox`):
+- **Inside AGY (`agy`)**: Auto-bound to `project_head-<id>` (`💻 PH#<id> · <Project>`). Call `tools/ask_run.py ask|create --project <Project> --lane <cto|cmo|cos|coo|cfo|cgo> --what ... --does ... --impact ...`.
+- **Inside Codex (`codex`)**: Call `tools/ask_run.py ask|create --role project_head --project <Project> --lane <lane> --session "project_head-codex-${CODEX_THREAD_ID}" --what ... --does ... --impact ...`.
+- **Inside Claude (`claude`)**: Call `tools/ask_run.py ask|create --project <Project> --lane <lane> --what ... --does ... --impact ...`.
 
-## Step 5: Raising CardRun v2 (`RUN-...` / `Q-...`) as `💻 PH#<id> · <Project>`
+## Step 4: Confirm Readiness & Execute Immediately
 
-Per CEO rule (2026-11-16), AGY sessions **never** send cards in the name of `CTO` or `CMO`. They always send as `role="project_head"` with the taken-over project name (`--project <ProjectName>`) and lane (`--lane <cto|cmo|coo|cfo|cgo>`), displaying **`💻 PH#<id> · <ProjectName>`** on `terminal.mooniex.com/run`.
-Running `agy_takeover.py inspect "<target>"` automatically binds this AGY session to `project_head-<short_id>` with its `project` and `lane`.
-
-```bash
-# Explicitly bind or update a taken-over project identity on this AGY conversation:
-.venv/bin/python tools/agy_card_run.py register \
-  --session project_head-<sid> --role project_head --project <ProjectName> --lane <cto|cmo>
-
-# Raise a Command Card v2 (auto-registers session + auto-triggers AGY when CEO taps Hold-to-Run):
-.venv/bin/python tools/ask_run.py create --host contabo \
-  --project <ProjectName> --lane <cto|cmo> \
-  --what "<หัวข้อ ≤40 ตัวอักษร>" --does "<คำสั่งนี้ทำอะไร ≤70 ตัวอักษร>" --impact "<ผลกระทบ ≤70 ตัวอักษร>" \
-  --command "<command>" --why "<reason>" --expected "<expected>" --risk amber
-
-# Raise a Question Card v2 (auto-registers session + auto-triggers AGY when CEO taps Answer):
-.venv/bin/python tools/ask_run.py ask \
-  --project <ProjectName> --lane <cto|cmo> \
-  --what "<หัวข้อ ≤40 ตัวอักษร>" --does "<สิ่งที่ต้องการตัดสินใจ ≤70 ตัวอักษร>" --impact "<ผลกระทบ ≤70 ตัวอักษร>" \
-  --question "<question>" --option "<opt1>" --option "<opt2>" --recommended 1 --why "<why>"
-```
+- If **Takeover Scope** is `SUBTASK SLICE`, execute **only** that sub-task without modifying unrelated work in the source session.
+- If the CEO included an actionable instruction after `takeover`, start executing immediately; otherwise report a concise 4–6 line Thai summary (selected source app/host, current state, any pending cards, and immediate next step).

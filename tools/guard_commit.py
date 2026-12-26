@@ -10,7 +10,7 @@ import sys
 
 GUARDS = (
     "tools/agy_browse.py", "tools/guard_commit.py", "tools/delegate.py",
-    "config/agy-browse.yaml", "config/agy-settings-*.json", "windows/*",
+    "config/agy-browse.yaml", "config/agy-settings-*.json", "tools/agy_contabo_rules.py", "windows/*",
     "scripts/spawn-worker*", "scripts/hook-*", ".claude/settings*.json", ".github/*",
 )
 
@@ -54,4 +54,6 @@ def gate(repo: Path, report: Path, metadata_b64: str) -> list[str]:
 
 
 if __name__ == "__main__":
-    gate(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
+    # Windows PowerShell 5.1 drops an empty '' argument, so a launch without metadata arrives here
+    # one argument short; that crash left finished work uncommitted on winbox (#1078).
+    gate(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "")

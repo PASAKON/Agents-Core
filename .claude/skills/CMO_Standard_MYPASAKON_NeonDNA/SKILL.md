@@ -10,6 +10,10 @@ improved_by: []
 aka: []
 ---
 
+# [DEPRECATED 2026-12-13 — DO NOT USE] MYPASAKON Neon Green DNA
+
+> **STOP — RETIRED THEME (CEO 2026-12-13):** Neon Green (`#7CFF00`) was replaced by Warm Brown/Gold (`CMO_Standard_MYPASAKON_BrownGold` + `CMO_Procedure_MYPASAKON_Cut` + `config/channels/mypasakon/GOLDEN_CARD.md`). Queued for `scripts/skill-curator.py archive CMO_Standard_MYPASAKON_NeonDNA` (ADR 0018).
+
 # What a good MYPASAKON (`@mypasakon`) Neon Green video is
 
 This standard defines the **Minimalist Luxury Neon Green (`#040A07` Obsidian × `#7CFF00` Acid Neon)** visual identity, the proprietary **`Style A: RAZOR CHAMFER`** thick-to-thin frame architecture, the **`@keanu.visuals` single-focus progressive pacing**, and the **Google Flow `Omni 1.2 Flash`** content-matched B-roll workflow for **`MYPASAKON` (`@mypasakon`)** `9:16` (`1080x1920`, `30fps`) short-form videos. Approved and locked by the CEO across five iterative rulings on 2026-11-09 (`Q-20261109-0447-822a`, `Q-20261109-0458-5221`, `Q-20261109-0513-4cd4`, `Q-20261109-0547-41a6`, and `Q-20261109-0646-e1b5`).

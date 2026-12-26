@@ -66,16 +66,25 @@ ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = ROOT / "state"
 
 
+def _paseo_alive(role: str, sid: str) -> bool:
+    from tools import paseo_ph  # lazy, as handle_ph below
+    return paseo_ph.alive(sid, role=role)
+
+
 def resolve_owner(role: str, sid: str) -> str:
     """Prefer the recorded live owner, then the role's active/live session."""
     if role not in live_c_level_roles():
         return sid
     tmux = agent_transport.tmux_session
+    if _paseo_alive(role, sid):
+        return sid
     try:
         if sid != 'fresh' and tmux.has_session(session_name.lock_basename(role, sid)):
             return sid
         active = agent_transport._active_session_id(role, STATE_DIR / 'locks')
         if active and active != 'fresh' and tmux.has_session(session_name.lock_basename(role, active)):
+            return active
+        if active and _paseo_alive(role, active):
             return active
         # Lock files name every launched session; keep only the ones whose
         # tmux session is still up (no shell-out from this module).
@@ -132,6 +141,8 @@ def _attempt_wake(role: str, session_id: str, label: str) -> None:
                 return
         except Exception:
             pass                             # the fallback never costs the wake it replaces
+    if agent_transport.paseo_wake(role, session_id, label, "send_to_cto") is not None:
+        return
     session = session_name.lock_basename(role, session_id)
     agent_transport.attempt_wake(session, label, "send_to_cto", send_fn=_wake_tmux_send)
 
@@ -171,40 +182,26 @@ def _envelope_kw(subject: str | None, kind: str | None, prio: str | None) -> dic
     return {"subject": subject, "kind": kind, "prio": prio}
 
 
-def send(from_id: str, message: str, role: str | None = None,
-         cto_id: str | None = None, owner_role: str = "cto", *,
+_ROLE_NAME_RE = re.compile(r"[a-z][a-z_]*")
+
+
+def send(from_id: str, message: str, *, role: str | None = None,
+         cto_id: str | None = None, owner_role: str = "cto",
          subject: str | None = None, kind: str | None = None,
          prio: str | None = None, wake: bool = True) -> bool:
     """Queue `message` into the owning C-level's mailbox, then attempt a
     wake. Returns `True` once the letter is queued.
 
-    `role` is the DEV's role key (e.g. `web_designer`); its display label
-    (e.g. `Web Designer`) names the sender in the wake marker. Falls back
-    to `Dev` when role is missing or unknown.
-
-    `wake=False` queues the letter without sending any pane keys.
-
-    `cto_id` + `owner_role`: retain a live owner; a fresh or gone C-level
-    owner resolves to the role's live active pointer or tmux session. If none
-    is live, queue to the recorded mailbox and print that fact. A known
-    owner always queues; this call either returns `True` or raises
-    whatever `lib.mailbox.send()` raises (disk full, permission denied --
-    no silent partial failure).
-
-    `cto_id=None` (ownerless task): unchanged from before this task -- the
-    message is dropped to `state/orphan-dev-replies-unowned.log` and
-    `False` is returned, no broadcast, unless `SEND_TO_CTO_BROADCAST=1` is
-    set, in which case it queues+wakes every live C-level session instead
-    of the old broadcast-by-typing.
-
-    `subject` / `kind` / `prio`: envelope mail only (ORG_MAIL_ENVELOPE on);
-    stored on the letter, and the letter's prio drives the debounced wake
-    (`_wake`): an ask or blocker with no prio is urgent, as it is stored
-    (`mailbox.letter_prio`). Off, they are ignored, except that a fyi or
-    report letter (the `kind`, else the body's first word, as in
-    `report · normal · …`) never wakes a C-level box, flag on or off: it waits
-    for the session's next prompt (`mailbox.quiet_for`).
+    `role`, `cto_id`, and `owner_role` are keyword-only so callers can never
+    accidentally swap `(cto_id, owner_role)` with `(to_role, to_sid)`.
     """
+    bad = [f"{n}={v!r}" for n, v in (("owner_role", owner_role), ("role", role))
+           if v and not _ROLE_NAME_RE.fullmatch(v)]
+    if bad:
+        raise ValueError(
+            f"refused: {', '.join(bad)} is not a role name (lowercase, no '-' or id). "
+            f"Pass keyword args owner_role='<role>', cto_id='<sid>'."
+        )
     label = display_for(role) if role else "Dev"
     from_role = role or "dev"
     wake_label = f"{label} {from_id}"
@@ -265,9 +262,10 @@ def main() -> int:
         print("orphaned (see state/orphan-dev-replies-*.log)")
         return 0
     if cto_id:
-        target = session_name.lock_basename(owner_role, resolve_owner(owner_role, cto_id))
+        sid = resolve_owner(owner_role, cto_id)
+        target = session_name.lock_basename(owner_role, sid)
         try:
-            live = agent_transport.tmux_session.has_session(target)
+            live = _paseo_alive(owner_role, sid) or agent_transport.tmux_session.has_session(target)
         except OSError:
             live = False
         if not live:

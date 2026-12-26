@@ -1,4 +1,4 @@
-"""Lipsync on fal (fal-ai/sync-lipsync: lipsync-1.9.0-beta and lipsync-2) that stops at its own spend cap:
+"""Lipsync on fal (fal-ai/sync-lipsync: lipsync-1.9.0-beta, lipsync-2 and lipsync-3) that stops at its own spend cap:
 a declared spend tool for Run Inbox script cards (Console docs/run.md §Spend label, config/spend-tools.txt).
 CMO Ging, 2026-11-05.
 
@@ -50,10 +50,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("/opt/MoonieXHQ/Work")
 ENDPOINT = "fal-ai/sync-lipsync"
-V1, V2 = "lipsync-1.9.0-beta", "lipsync-2"
-ENDPOINTS = {V1: ENDPOINT, V2: f"{ENDPOINT}/v2"}
+V1, V2, V2_PRO, V3 = "lipsync-1.9.0-beta", "lipsync-2", "lipsync-2-pro", "lipsync-3"
+ENDPOINTS = {V1: ENDPOINT, V2: f"{ENDPOINT}/v2", V2_PRO: f"{ENDPOINT}/v2/pro", V3: f"{ENDPOINT}/v3"}
 # USD per second of input audio, read off fal-ai/sync-lipsync model page ($0.70/min = $0.0117/s; $3.00/min = $0.05/s).
-PRICES = {V1: 0.0117, V2: 0.05}
+# v2/pro page: $5/min = $0.08334/s (rounded up), read 2026-12-24 (CEO Q-20261224-2044-8526).
+# v3 page: $8/min = $0.1333/s (rounded up), read 2026-12-23. MYPASAKON uses v3 (CEO 2026-12-23).
+PRICES = {V1: 0.0117, V2: 0.05, V2_PRO: 0.08334, V3: 0.13334}
 # cut_off only: it ends the output at the shorter of video and audio, so the audio seconds priced above are an
 # upper bound. loop/bounce/silence/remap can run the output to the video's length, which this tool does not price
 # (CTO review of PR #664, 5 Nov 2026).
@@ -258,7 +260,7 @@ def load_job(job_path: Path) -> dict:
         seen.add(name)
         audio_path = _media_file(c.get("audio_file"), f"call {i} audio_file", AUDIO_TYPES, MAX_AUDIO)
         seconds = audio_seconds(audio_path)
-        body: dict = {"model": model}
+        body: dict = {} if model in (V2_PRO, V3) else {"model": model}  # these two endpoints take no model field
         if "sync_mode" in c:
             sm = c["sync_mode"]
             if not isinstance(sm, str) or sm not in SYNC_MODES:
@@ -396,8 +398,8 @@ def video_ext(video: object) -> str:
     return suffix if suffix in VIDEO_EXTS else "mp4"
 
 
-def one_call(key: str, body: dict) -> tuple[str | None, dict]:
-    sub = http_json(QUEUE + ENDPOINTS[body["model"]], key, body)
+def one_call(key: str, model: str, body: dict) -> tuple[str | None, dict]:
+    sub = http_json(QUEUE + ENDPOINTS[model], key, body)
     for _ in range(POLL_N):
         if http_json(sub["status_url"], key).get("status") == "COMPLETED":
             break
@@ -411,6 +413,20 @@ def cap_number(s: str) -> float:
     if not CAP_RE.fullmatch(s):
         raise argparse.ArgumentTypeError("a plain number such as 1.50")
     return float(s)
+
+
+def _open_spend_reservation(amount: float, episode_id: str | None = None):
+    try:
+        import importlib
+        root = Path(__file__).resolve().parent.parent
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        mod = importlib.import_module("lib.spend_gate")
+    except ImportError:
+        return None
+    res = mod.PipeSpendReservation(provider="fal", unit="usd", amount=amount, episode_id=episode_id)
+    res.reserve()
+    return res
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -473,8 +489,14 @@ def main(argv: list[str] | None = None) -> int:
             if a.dry_run:
                 print(f"dry run: {name} {c['seconds']:.2f} s ${cost:.4f}, total ${spent:.4f}", flush=True)
                 continue
+            try:
+                spend_res = _open_spend_reservation(cost, episode_id=job_path.stem)
+            except Exception as exc:
+                print(f"spend gate refused {name}: {exc}", flush=True)
+                return EXIT_CAP
             write_row(lf, {"what": "attempt", "name": name, "model": model, "seconds": round(c["seconds"], 3),
                            "usd": round(cost, 6)})
+            called_api = False
             try:
                 if video_path not in uploaded:
                     uploaded[video_path] = upload(video_path, key)
@@ -482,13 +504,16 @@ def main(argv: list[str] | None = None) -> int:
                 if audio_path not in uploaded:
                     uploaded[audio_path] = upload(audio_path, key)
                 body = {**c["body"], "video_url": uploaded[video_path], "audio_url": uploaded[audio_path]}
-                rid, res = one_call(key, body)
+                called_api = True
+                rid, res = one_call(key, model, body)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 (out_dir / f"{name}.json").write_text(json.dumps(res, ensure_ascii=False, indent=1),
                                                       encoding="utf-8")
                 video_out = out_dir / f"{name}.{video_ext(res.get('video') if isinstance(res, dict) else None)}"
                 download(res["video"]["url"], video_out)
             except FalError as e:
+                if spend_res is not None:
+                    spend_res.settle(cost) if called_api else spend_res.release()
                 write_row(lf, {"what": "result", "name": name, "ok": False, "code": e.code})
                 print(f"FAIL {name}: {redact(str(e))}", flush=True)
                 fails += 1
@@ -502,11 +527,15 @@ def main(argv: list[str] | None = None) -> int:
                     return EXIT_FAIL
                 continue
             except (OSError, ValueError, KeyError, TypeError, RecursionError, http.client.HTTPException) as e:
+                if spend_res is not None:
+                    spend_res.settle(cost) if called_api else spend_res.release()
                 write_row(lf, {"what": "result", "name": name, "ok": False, "code": e.__class__.__name__})
                 print(f"FAIL {name}: {e.__class__.__name__}: {redact(str(e))[:200]}", flush=True)
                 fails += 1
                 server_errors = 0
                 continue
+            if spend_res is not None:
+                spend_res.settle(cost)
             write_row(lf, {"what": "result", "name": name, "ok": True, "request_id": rid})
             saved += 1
             server_errors = 0

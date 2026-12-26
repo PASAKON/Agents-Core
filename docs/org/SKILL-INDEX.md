@@ -8,23 +8,24 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-79 org skills by kind — Rules 11 · Knowledge 19 · Workflow 7 · Procedure 16 · Standard 9 · Gate 6 · Protocol 11 · commands the CEO types 11 · imported 9 · redirect stubs 38
+100 org skills by kind — Rules 12 · Knowledge 20 · Workflow 8 · Procedure 23 · Standard 19 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 43
 
 ## Rules
 
 | name | owner | audience | what it is |
 |---|---|---|---|
-| `ALL_Rules_Approvals` | COO | all | What needs the CEO and what does not (CEO ruling 2026-09-27) — own-lane work and skills, cross-lane skills without asking, money / secrets… |
+| `ALL_Rules_Approvals` | COS | all | What needs the CEO and what does not (CEO ruling 2026-09-27) — own-lane work and skills, cross-lane skills without asking, money / secrets… |
 | `ALL_Rules_DiskHygiene` | CTO | cxo, worker | Rules for reclaiming disk space without losing data, on the Mac, winbox (Windows) and the Contabo VPS — the Green list (delete now, no… |
-| `ALL_Rules_HQ_Filing` | COO | all | Filing rules for MoonieX HQ — read before creating/moving/cloning/renaming/deleting any project folder on the Mac, before `git clone`… |
+| `ALL_Rules_HQ_Filing` | COS | all | Filing rules for MoonieX HQ — read before creating/moving/cloning/renaming/deleting any project folder on the Mac, before `git clone`… |
+| `ALL_Rules_HumanVoice` | CMO | all | Binding TH/EN anti-AI-slop & brand-voice rules across every MoonieX HQ channel, project, product, chat, and formal doc, plus proactive AI… |
 | `ALL_Rules_Secrets` | CTO | all | One rule set for every credential: where it lives, its name, scope and expiry, how it is read, and what a leak sets off. |
 | `ALL_Rules_Winbox_PCLease` | CTO | cto, cmo, cgo, cfo, browser_operator, developer | Borrow the winbox screen from the job that farms it all night, and give it back. winbox runs an unattended workload around the clock; any… |
-| `CARE_Rules_MoonieX` | COO | care, coo | Binding CEO rules for น้องมูน (role=care) and COO when answering @mooniex ("MoonieX Officials" @587kfqpt) customer chats — rebates… |
+| `CARE_Rules_MoonieX` | COS | care, coo, cto | Rules and procedure for @mooniex (@587kfqpt) LINE OA care: น้องมูน, COS, CTO scripts and cards (history-first, rebates, back-pay… |
 | `CFO_Rules_Finance` | CFO | cfo | The org's finance authority — budget, runway, burn, subscriptions, /admin/finance, and the webapp_cfo_* tables. |
-| `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 5-hashtag rule for every TikTok clip, script, and client brief: max 5 #tags, Slot #1 is always our channel/brand tag… |
-| `COO_Rules_MoonieXCare` | COO | worker | How น้องมูน (role `care`) answers @mooniex customers on LINE OA "MoonieX Officials" (@587kfqpt): CEO rulings on rebates, amounts, service… |
+| `CMO_Rules_JadeTally_Production` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Binding Jade Tally (@JadeTally) rules: back up every shot to Drive with MD5 + clear local disk, EP01 prologue [3B] & EP02+ recap [4B]… |
+| `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 4-hashtag AI cap on TikTok (reserving Slot #5 for CEO manual tag; Slot #1 always #ChannelBrand, Slots #2-#4 viral search-matched… |
 | `CTO_Rules_Bedrock_References` | CTO | cto, worker | Every link, picture, video, pack or data file handed over as a reference for Minecraft Bedrock work is recorded with its URL and our… |
-| `CXO_Rules_GDrive_Filing` | COO | cxo | Filing rules for the CEO's Google Drive — read before ANY Drive action (create/upload/move/rename/delete, rclone, the gdrive-bridge, the… |
+| `CXO_Rules_GDrive_Filing` | COS | cxo | Filing rules for the CEO's Google Drive — read before ANY Drive action (create/upload/move/rename/delete, rclone, the gdrive-bridge, the… |
 
 ## Knowledge
 
@@ -32,7 +33,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 |---|---|---|---|
 | `ALL_Knowledge_Jev` | CTO | all | How to get the most out of Jev for the least money — the decisions it fits, the choice/score/noul question types, the cost formula… |
 | `ALL_Knowledge_RunnerPicks` | CTO | all | Which runner:model:effort to send each job kind to (code, fix, review, research, docs, decision …), read from reviewers' verdicts on real… |
-| `BROWSER_OPERATOR_Knowledge_XmPartners` | COO | cxo, worker | How to navigate the XM Partner Area (mypartners.xm.com) on winbox port 9224 in read-only mode: entry URLs, hash routes, exact CSS… |
+| `BROWSER_OPERATOR_Knowledge_XmPartners` | COS | cxo, worker | How to navigate the XM Partner Area (mypartners.xm.com) on winbox port 9286 (Browser Home xm-partners) in read-only mode: entry URLs, hash… |
 | `CMO_Knowledge_CinematicPrompts` | CMO | cmo, cto, script_writer, prompt_engineer, browser_operator | Pick ready cinematic video prompts: job -> style -> model -> prompt across 66 verified entries with free weekly source updates. |
 | `CMO_Knowledge_Cinematography_ShortMovie` | CMO | cmo, cto, cxo, script_writer, browser_operator | Sourced cinematography for an AI SHORT MOVIE: lighting setups, contrast, colour temperature, shot sizes, angles, camera movement, lens and… |
 | `CMO_Knowledge_Film_Production` | CMO | cmo, cto, cxo, script_writer | Running a multi-shot AI film on any engine so it stays one film: story gate, CAST.md, reference plates, what to re-shoot after a change… |
@@ -47,17 +48,19 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CTO_Knowledge_Haiku` | CTO | cxo | What Claude Haiku 5.5 is in the org (a learning lane on the Claude subscription, CEO 14 Oct), what its one trial measured, how it is used… |
 | `CTO_Knowledge_Jules` | CTO | cto, cxo | How the org uses Jules — what to give it (a task menu, so the 300/day quota is used), the 8-line brief that measured 7 clean passes vs 3… |
 | `CTO_Knowledge_Winbox_DesktopGUI` | CTO | cto, browser_operator | Driving a real desktop app (LINE, Resolve, Chrome) on the winbox Windows machine from a C-level or operator session: how to reach session… |
-| `CXO_Knowledge_GDrive_FolderMap` | COO | cxo, worker | The CEO's Google Drive folder tree and the ID table every Drive action resolves against (IDs are the truth, names are labels). |
-| `CXO_Knowledge_LINE_Messaging` | COO | cxo, cto, browser_operator | Sending a LINE message or file to a real person from the CEO's own LINE account on winbox — why there is no API path, which file types… |
+| `CXO_Knowledge_ChannelPartnerLinks` | COS | all | Per-channel XM and Exness affiliate links, CodeXM codes and platform link-delivery rules for MYPASAKON, BLACKLIQUIDITY and MoonieX LINE. |
+| `CXO_Knowledge_GDrive_FolderMap` | COS | cxo, worker | The CEO's Google Drive folder tree and the ID table every Drive action resolves against (IDs are the truth, names are labels). |
+| `CXO_Knowledge_LINE_Messaging` | COS | cxo, cto, browser_operator | Sending a LINE message or file to a real person from the CEO's own LINE account on winbox — why there is no API path, which file types… |
 
 ## Workflow
 
 | name | owner | audience | what it is |
 |---|---|---|---|
+| `CGO_Workflow_Experiment` | CGO | cgo, cmo, data_analyst, browser_operator | Pre-registered single-variable video A/B experiment loop from backend pull to CMO formula decision. |
 | `CMO_Workflow_BlackLiquidity` | CMO | cmo, cto, video_editor, browser_operator, developer | One BLACK LIQUIDITY episode end to end as a Flow: script to publish, through ClaudeFlow stages, Jev, compose, checker and editor. |
 | `CMO_Workflow_KhaoHomEpisode` | CMO | cmo, project_head, video_editor, browser_operator, researcher, script_writer, content_strategist | Make one episode of "เอาชีวิตรอดกับข้าวหอม" (vertical 9:16 Short, ข้าวหอม vs a foil) from facts to a posted clip, the way EP1 shipped on… |
 | `CMO_Workflow_LakornSerial` | CMO | cmo, cto | Ordered workflow for a ละครสั้นคุณธรรม Facebook serial (ILAG Studio): 10-20 min EPs, each a complete case with a 15-second hook, twist and… |
-| `CMO_Workflow_MYPASAKON` | CMO | cmo, cto, project_head, video_editor, developer | End-to-end MYPASAKON (@mypasakon) TikTok episode loop: script & client handoff -> raw CEO voice (.mp4/.mov) Dead-Air & retake trim -> Gate… |
+| `CMO_Workflow_MYPASAKON` | CMO | cmo, cto, project_head, video_editor, developer | End-to-end MYPASAKON (@mypasakon) TikTok episode loop with Dual-Voice routing (CEO real voice for client/sponsored work; ElevenLabs… |
 | `CMO_Workflow_MimiPage_Weekly` | CMO | cmo, script_writer, content_strategist, browser_operator, video_editor | Weekly rhythm of the Mimi page "บ้านนี้มีมีมี่": 3 video episodes Fri/Sat/Sun and one poster post Mon–Thu, all at 19:30, prepared and… |
 | `CMO_Workflow_PromptFormula` | CMO | cmo, project_head, script_writer, prompt_engineer, browser_operator, video_editor, web_designer | How every CMO-lane prompt is born and how a hit becomes a formula: look up the channel's formula index first; with no formula, search… |
 | `CMO_Workflow_ShortFilm` | CMO | cmo, cto, cxo, script_writer, prompt_engineer, browser_operator, video_editor | Day-by-day workflow for an ILAG festival short film on Seedance 2.5, MiniMax H3 and Wan 3.0: brief → idea → story → plates → shot plan →… |
@@ -68,32 +71,49 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 |---|---|---|---|
 | `ALL_Procedure_UseALease` | CTO | all | Acquire, check and release an org resource lease. |
 | `CMO_Procedure_BlackLiquidity_Cut` | CMO | cmo, video_editor | Cut a BLACK LIQUIDITY episode — an AI-avatar talking-head video for the channel's TikTok — from a delivered Drive project folder into a… |
+| `CMO_Procedure_BlackLiquidity_HookCover` | CMO | cmo, cto, video_editor, developer | Make a BLACK LIQUIDITY 1080x1920 opening Hook Cover in the Hollywood theatrical movie-poster style (world cityscape, teal-and-gold… |
 | `CMO_Procedure_BlackLiquidity_JevEditor` | CMO | cmo, video_editor, cto | Run Jev (ALL_Knowledge_Jev) per BLACK LIQUIDITY script line for the editorial calls an editor made by eye: beat, plate entry, focus… |
 | `CMO_Procedure_Blender_Previz` | CMO | cmo, cto | Drive Blender (on winbox) from a Claude session to build free camera-previz for AI film scenes — the proven camera rigs (retreat-lead… |
 | `CMO_Procedure_CharacterSheet` | CMO | cmo, worker | Generate a neutral, reusable AI character reference sheet (white-background emotion grid + one full-body panel) for any film/video project… |
 | `CMO_Procedure_ChatGPTImage_LakornCover` | CMO | cmo, cto, browser_operator | Make the cover of a ละครสั้นคุณธรรม / ILAG drama episode the way the CEO approved on 'จุดจบของเจ้าหนี้นอกระบบ' (2026-09-24): people from… |
-| `CMO_Procedure_ClientScript_Handoff` | CMO | cmo, content_strategist, script_writer, developer | Write, revise, and file client/broker video scripts as shared Google Docs, sending 1 pure Topic/Tags/Script block per clip to Telegram and… |
+| `CMO_Procedure_ClientScript_Handoff` | CMO | cmo, content_strategist, script_writer, developer | Write and revise client/broker scripts as Google Docs, and deliver finished clips via /run client-copy-card (1 EP = 1 quiet card). |
 | `CMO_Procedure_Colab_DirectRender` | CMO | cmo, cto | Render AI video clips (not 18+) on Google Colab straight from Contabo, with no studio and no Mac: write one take spec (JSON: scenes, refs… |
+| `CMO_Procedure_JadeTally_ViralShorts` | CMO | cmo, project_head, video_editor | Re-edit raw uncut 16:9 1080p24 Jade Tally All Scene clips and original 1.0x Thai audio into 0-CU / $0 standalone 9:16 viral YouTube Shorts… |
+| `CMO_Procedure_MYPASAKON_AudioTrim` | CMO | cmo, project_head, video_editor | Identify, select, trim, pace with Selective Smart Audio Overlap J-Cut, and master Golf Pasakon's recorded narration from a MYPASAKON… |
 | `CMO_Procedure_MYPASAKON_Cut` | CMO | cmo, cto, project_head, video_editor, developer | Cut a MYPASAKON (@mypasakon) 9:16 TikTok episode combining the channel's measured viral visual grammar (2-layer RVM cutout Hook, headroom… |
+| `CMO_Procedure_MoonieXPoster_Queue` | CMO | cmo, cto, developer, video_editor | Submit TikTok episodes (BL, MyPasakon, Trader Uncut, ILAG) into MoonieX Poster: Stage 1 Review, Stage 2 Auto Draft, Stage 3 /run copy_post. |
 | `CMO_Procedure_RealFootageCapture` | CMO | cmo, cto, developer, browser_operator, video_editor | Capture real web footage (a company logo, its live site, a WikiFX page) as vertical clips and stills, censored by position so viewers… |
 | `CMO_Procedure_ReelEditor_TH` | CMO | cmo, worker | Turn a talking-head clip (a single person to camera, usually shot on a phone) into a finished vertical 9:16 Thai-subtitled… |
-| `COO_Procedure_ToolValueWeekly` | COO | coo, cto | Relay the Monday "are our tools worth it" report (tools/tool_value.py) to the CEO unchanged, have a doubted number checked, and turn each… |
+| `CMO_Procedure_TikTok_CTAMotion` | CMO | cmo, cto, developer, video_editor | Add pixel-locked 1080x1920 TikTok CTA animations (Follow +, Comment + live keyword typing, Save bookmark, Share arrow) with SVG ring draw… |
+| `CMO_Procedure_ViralClip` | CMO | cxo, worker | Make one short clip aimed at going viral, on any channel (BLACK LIQUIDITY, MYPASAKON, others): pick the topic, write the script on the… |
+| `COS_Procedure_PartnerCampaigns` | COS | coo, cxo | Create and bind per-channel XM and Exness partner campaigns, affiliate links, CodeXM codes and auto-rebate groups under the Mooniex… |
+| `COS_Procedure_ToolValueWeekly` | COS | coo, cto | Relay the Monday "are our tools worth it" report (tools/tool_value.py) to the CEO unchanged, have a doubted number checked, and turn each… |
 | `CTO_Procedure_Bedrock_SkyScene` | CTO | cto | Make one Minecraft Bedrock sky scene match its concept image in the running game, scored against a 90 target. |
 | `CTO_Procedure_KeyFetch` | CTO | cxo, browser_operator, developer | A worker creates a new API key and pipes it straight into Infisical; the CEO only logs in via the relay; no model ever sees the value. |
 | `CTO_Procedure_RunWatch` | CTO | worker | Answer short CEO run-status questions in the RunWatch session (runwatch-<host>) with tools/run_watch.py only. |
-| `CXO_Procedure_GDrive_BulkTransfer` | COO | cxo, worker | Move gigabytes into the CEO's Google Drive and run moves / renames / deletes through the bridge: batches, md5 verification by file id, the… |
+| `CXO_Procedure_GDrive_BulkTransfer` | COS | cxo, worker | Move gigabytes into the CEO's Google Drive and run moves / renames / deletes through the bridge: batches, md5 verification by file id, the… |
 
 ## Standard
 
 | name | owner | audience | what it is |
 |---|---|---|---|
 | `CMO_Standard_BlackLiquidity_Script` | CMO | cmo, cto, script_writer, developer | Write the Thai script for a BLACK LIQUIDITY episode — the AI-avatar TikTok channel that exposes Forex and Ponzi scams. Use this whenever… |
+| `CMO_Standard_ChannelVisualKit` | CMO | cmo, project_head, video_editor, web_designer, browser_operator | Multi-platform channel visual kit (Linktree, YouTube, Facebook, LINE OA, OpenChat 9:16 cover, dual-admin avatars, clip grid safe-zone… |
+| `CMO_Standard_EditorSFX` | CMO | cmo, video_editor, script_writer, developer | Mass-editor free SFX library, situation mapping, pre-roll peak alignment, and -14 LUFS mixing rules for vertical reels and shorts. |
 | `CMO_Standard_Film_PromptFormat` | CMO | cmo, cto, script_writer, prompt_engineer, browser_operator | How a shot prompt file is written, for every video engine: two zones (notes / paste block), the order of the paste block, one name per… |
-| `CMO_Standard_HumanVoice_TH` | CMO | cmo, content_strategist, script_writer, browser_operator | Final pass on Thai text we publish for outsiders (captions, first comments, comment replies, LINE groups, chatbot templates): Thai AI… |
+| `CMO_Standard_GobAndG_LineVoice` | CMO | all | CEO Mentor.Gob & Mentor.G conversational voice for LINE OpenChat groups (MoonieX VIP, MoonieX TradeTech, TTTM): 1-3 short bubbles, ครับ… |
+| `CMO_Standard_HumanVoice_BrandMatrix` | CMO | all | TH/EN human-writing spec (social, TikTok video text, FB posts, chat, formal docs) and the complete Spoken/On-Screen/Written/Formal Brand… |
+| `CMO_Standard_HumanVoice_TH` | CMO | all | Final pass on Thai text we publish for outsiders (captions, first comments, comment replies, LINE groups, chatbot templates): Thai AI… |
+| `CMO_Standard_IOSAppIcons` | CMO | cmo, cto, project_head, video_editor, developer | Render trademark-safe official iOS App Store squircle icons (XM, Exness, Bitunix, MT5, TikTok, LINE, Facebook, TradingView) in MYPASAKON… |
+| `CMO_Standard_JadeTally_ChannelDNA` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Global Low-Text Emerald-Jade UI/UX, Chinese-first floating brush nameplates, English-primary emerald time-jump screens, full-frame… |
+| `CMO_Standard_MYPASAKON_BrownGold` | CMO | cmo, project_head, video_editor | Current warm brown and gold visual identity and Concept-Art-to-Veo3 B-roll standard for all MYPASAKON videos. Use the shipped EP3, EP4… |
+| `CMO_Standard_MYPASAKON_Draft` | CMO | cmo, project_head, script_writer, video_editor | Write and revise MYPASAKON Google Docs scripts in live-camera Spoken PASAKON Voice (measured from 16 viral clips via ElevenLabs scribe_v2)… |
 | `CMO_Standard_MYPASAKON_NeonDNA` | CMO | cmo, video_editor, script_writer, developer | Minimalist luxury Neon Green DNA for MYPASAKON (@mypasakon) 9:16 videos: Style A Razor Chamfer frame (12px-4px-1px), @keanu.visuals… |
 | `CMO_Standard_Story_FamilyDogSeries` | CMO | cmo, script_writer, content_strategist, browser_operator | The story bible and writing rules for the real-family dog series on the FB page 'บ้านนี้มีมีมี่' — who Mimi the black dog is, the CEO's… |
 | `CMO_Standard_Story_ThaiMoralDrama` | CMO | cmo, cto, script_writer | Story format for the ILAG page "ละครสั้นคุณธรรม": Thai moral short films (ฟ้ามีตา), one complete story per EP: beat structure, who the… |
 | `CMO_Standard_TheOldTelling_Script` | CMO | cmo, cto, script_writer | The road map for writing the script of a The Old Telling episode (the mythology and folklore series on the ILAG Studio YouTube channel) in… |
+| `CMO_Standard_ViralFormula` | CMO | cxo, worker | The org's versioned viral-clip formula (V1.0, V1.1 … V2.0), shared by BLACK LIQUIDITY, MYPASAKON and every other short-video channel, each… |
+| `COO_Standard_LunarChatClosing` | COO | all | Close 1-on-1 rebate chats on TikTok DM and LINE via the LuNar 3-5 turn friend-first flow, minimal 1-line steps, tutorial video clips, and… |
 | `CTO_Standard_Bedrock_WorkLayout` | CTO | cto | How to lay out Minecraft Bedrock add-on work for workers: split, brief, runner, evidence, review. |
 | `CTO_Standard_SomPongChannelGateway` | CTO | cxo, developer, devops_engineer | Connect any external chat platform to SomPong via the Omni-Channel Gateway API with Adaptive Buffer (60s/180s) and all-format file support. |
 
@@ -114,11 +134,12 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 |---|---|---|---|
 | `ALL_Protocol_EmailCEO` | CTO | cxo | Email the CEO (pass.gob1@gmail.com) through the org MCP tool `email_ceo` / tools/email_ceo.py, the only sanctioned way. Four kinds only… |
 | `ALL_Protocol_RunInbox` | CTO | cxo, worker | Run Inbox (terminal.mooniex.com/run): CEO taps one exact command/script; results return by mailbox. Trigger: /ALL_Protocol_RunInbox… |
-| `ALL_Protocol_SkillAuthor` | COO | all | Create, update, rename, split or retire an org skill — the 7 kinds, the <ROLE>_<Kind>_<Topic> name, step-by-step procedures and a body… |
+| `ALL_Protocol_SkillAuthor` | COS | all | Create, update, rename, split or retire an org skill — the 7 kinds, the <ROLE>_<Kind>_<Topic> name, step-by-step procedures and a body… |
+| `ALL_Protocol_Takeover` | CTO | cxo, worker | Universal 3-app session takeover between Claude, Antigravity (AGY), and Codex across Mac, Contabo, and Winbox. |
 | `BROWSER_OPERATOR_Protocol_Playbook` | CTO | browser_operator | Cost-disciplined browser driving for the org's `browser_operator` role — the step order that keeps a browser task from burning context… |
-| `CARE_Protocol_Playbook` | COO | care, coo | Autonomous turn-by-turn operating playbook for น้องมูน (role=care) on LINE OA @mooniex — reading full chat + every media attachment… |
-| `COO_Protocol_SkillCurator` | COO | cxo | Review skill telemetry and act on stale/unused skills without touching anyone else's repo. |
+| `COS_Protocol_SkillCurator` | COS | cxo | Review skill telemetry and act on stale/unused skills without touching anyone else's repo. |
 | `CTO_Protocol_SpawnWebDesigner` | CTO | cto | Open the Web Designer surface for the CEO to design directly. |
+| `CXO_Protocol_AGYMessaging` | CTO | cxo, project_head | Discover, message, and wake live Antigravity (AGY) rooms across Mac, Contabo, and Winbox via tools/send_to_agy.py. |
 | `CXO_Protocol_DelegateExternal` | CTO | cxo, worker | Hand a task to an agent that is NOT Claude Code — Codex CLI, Antigravity, or a human — by writing a self-contained brief, shipping only… |
 | `CXO_Protocol_DevSpawn` | CTO | cxo, cto | Required steps when CTO spawns a DEV agent. |
 | `CXO_Protocol_OvernightSelfWake` | CTO | cxo | Keep a C-level session working and waking itself while the CEO sleeps: decide alone what is yours, wake on events (worker letters, card… |
@@ -131,7 +152,7 @@ Short names kept on purpose (CEO 2026-09-27); the kind lives in the frontmatter 
 | name | kind | owner | audience | what it is |
 |---|---|---|---|---|
 | `relay-login` | Protocol | CTO | cto, cxo, browser_operator, devops_engineer, developer, tester | Get a login done by the CEO from his phone via the Console login relay. |
-| `session-change-model` | Protocol | CTO | cxo | Put a C-level session back on the org standard model (Opus 5.5 1M; effort is the CEO's own call, medium at spawn) when it is running a… |
+| `session-change-model` | Protocol | CTO | cxo | Put a C-level session back on the org standard model (the latest Opus, 1M; effort is the CEO's own call, medium at spawn) when it is… |
 | `session-close` | Gate | CTO | cxo | Verify a session's Entry Problem is actually solved before closing it 🏁. |
 | `session-list` | Protocol | CTO | cxo | List past CTO/CXO sessions still open, with state, blocker, and age. |
 | `session-merge` | Protocol | CTO | cxo | Carry another session's context into this one, then mark it merged. |
@@ -164,6 +185,11 @@ Delete through `scripts/skill-curator.py archive <old>` once the date has passed
 
 | old name | new name | remove after |
 |---|---|---|
+| `CARE_Protocol_Playbook` | `CARE_Rules_MoonieX` | 2027-01-02 |
+| `COO_Procedure_PartnerCampaigns` | `COS_Procedure_PartnerCampaigns` | 2027-01-25 |
+| `COO_Procedure_ToolValueWeekly` | `COS_Procedure_ToolValueWeekly` | 2027-01-25 |
+| `COO_Protocol_SkillCurator` | `COS_Protocol_SkillCurator` | 2027-01-25 |
+| `COO_Rules_MoonieXCare` | `CARE_Rules_MoonieX` | 2027-01-02 |
 | `CTO_ChatGPT-Image_LakornCover` | `CMO_Procedure_ChatGPTImage_LakornCover` | 2026-10-27 |
 | `CTO_Film_Production` | `CMO_Knowledge_Film_Production` | 2026-10-27 |
 | `CTO_Film_PromptFormat` | `CMO_Standard_Film_PromptFormat` | 2026-10-27 |
@@ -197,7 +223,7 @@ Delete through `scripts/skill-curator.py archive <old>` once the date has passed
 | `real-footage-capture` | `CMO_Procedure_RealFootageCapture` | 2026-10-27 |
 | `reel-editor-th` | `CMO_Procedure_ReelEditor_TH` | 2026-10-27 |
 | `skill-author` | `ALL_Protocol_SkillAuthor` | 2026-10-27 |
-| `skill-curator` | `COO_Protocol_SkillCurator` | 2026-10-27 |
+| `skill-curator` | `COS_Protocol_SkillCurator` | 2026-10-27 |
 | `spawn-web-designer` | `CTO_Protocol_SpawnWebDesigner` | 2026-10-27 |
 | `tig-scene-engine` | `CMO_Gate_Story_SceneEngine` | 2026-10-27 |
 | `winbox-desktop-gui` | `CTO_Knowledge_Winbox_DesktopGUI` | 2026-10-27 |
@@ -209,3 +235,4 @@ Delete through `scripts/skill-curator.py archive <old>` once the date has passed
 |---|---|---|---|
 | `CTO_ILAG_LakornTheme` | - | cto, browser_operator, developer | ILAG ละครสั้นคุณธรรม theme: gold, white, black (CEO 2026-10-26); tools/ilag_theme.py still draws old navy. Daily 'รู้หรือไม่?' poster… |
 | `humanizer` | - | - | Rewrite AI-sounding text so it reads like the writer without changing what it says. Use when editing or reviewing prose for AI tells… |
+| `mypasakon-wardrobe` | - | - | Select one approved 4K presenter preset per MYPASAKON clip, check outfit continuity, or prepare reference stills and client shirts. Use… |

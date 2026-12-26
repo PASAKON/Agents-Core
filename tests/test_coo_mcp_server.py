@@ -289,3 +289,89 @@ def test_portfolio_mcp_tool_answers_with_the_lines_or_the_payload(monkeypatch):
     empty = {"ok": True, "payload": {"v": 2, "projects": []}, "text": []}
     monkeypatch.setattr(server, "portfolio", lambda: empty)
     assert json.loads(registered["portfolio"]()) == empty              # no lines: the payload, not an empty string
+
+
+# --------------------------------------------------------------------------- send_to_clevel (#1074)
+
+def test_send_to_clevel_and_status_send_gate_ops_with_this_session(monkeypatch):
+    assert "send_to_clevel" in server.TOOL_NAMES
+    assert server.TOOL_NAMES.count("send_to_clevel") == 1
+    monkeypatch.setenv("CXO_SESSION_ID", "c0de0001")
+    sent = []
+    monkeypatch.setattr(server, "call", lambda op, **fields: sent.append({"op": op, **fields}) or {"ok": True})
+    assert server.send_to_clevel("cto", "question", "Paseo room", "Need review") == {"ok": True}
+    assert server.send_to_clevel(request_id=42) == {"ok": True}
+    assert sent == [
+        {
+            "op": "clevel_letter",
+            "session_id": "c0de0001",
+            "role": "cto",
+            "kind": "question",
+            "subject": "Paseo room",
+            "message": "Need review",
+        },
+        {"op": "letter_status", "session_id": "c0de0001", "request_id": 42},
+    ]
+
+
+def test_send_to_clevel_needs_a_session(monkeypatch):
+    monkeypatch.delenv("CXO_SESSION_ID", raising=False)
+    monkeypatch.delenv("COO_SESSION_ID", raising=False)
+    monkeypatch.setattr(server, "call", lambda *a, **k: pytest.fail("sent without a session"))
+    for out in (server.send_to_clevel("cto", "fyi", "s", "m"), server.send_to_clevel(request_id=9)):
+        assert out["ok"] is False and "CXO_SESSION_ID" in out["error"]
+
+
+def test_send_to_clevel_cli_and_docstrings_replace_sendmessage(monkeypatch, capsys):
+    registered = {}
+
+    class MCP:
+        def __init__(self, name):
+            pass
+
+        def tool(self, name):
+            def register(fn):
+                registered[name] = fn
+                return fn
+            return register
+
+        def run(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", types.SimpleNamespace(FastMCP=MCP))
+    server._serve()
+    assert set(inspect.signature(registered["send_to_clevel"]).parameters) == {
+        "role", "kind", "subject", "message", "request_id",
+    }
+    doc = registered["send_to_clevel"].__doc__ or ""
+    assert "SendMessage" in doc and "Paseo" in doc
+    assert "family" in doc.lower() and "approval" in doc.lower()
+    live_doc = registered["live_sessions"].__doc__ or ""
+    assert "send_to_clevel" in live_doc and "Run it before any SendMessage" not in live_doc
+
+    monkeypatch.setattr(
+        server,
+        "call",
+        lambda op, **f: {
+            "ok": True,
+            "text": (
+                "live 12:00 TH · contabo 1 (2s)\n"
+                "running  CTO (Kavin)\n"
+                'send: SendMessage(to=<text>, verbatim). "N agents are named X" -> re-send.\n'
+                'same name on 2 rows: "CTO (Kavin)" (contabo #1, mac #2) — SendMessage needs "<name> [ref]"'
+            ),
+        },
+    )
+    rewritten = server.live_sessions()["text"]
+    assert "send_to_clevel" in rewritten
+    assert "send: SendMessage(" not in rewritten
+    assert "SendMessage needs" not in rewritten
+
+    monkeypatch.setenv("CXO_SESSION_ID", "c0de0001")
+    monkeypatch.setattr(server, "call", lambda op, **f: {"ok": True, "op": op, **f})
+    assert server._cli(["send_to_clevel", json.dumps({
+        "role": "cfo", "kind": "fyi", "subject": "Note", "message": "FYI",
+    })]) == 0
+    assert json.loads(capsys.readouterr().out)["op"] == "clevel_letter"
+    assert server._cli(["send_to_clevel", json.dumps({"request_id": 5})]) == 0
+    assert json.loads(capsys.readouterr().out)["op"] == "letter_status"

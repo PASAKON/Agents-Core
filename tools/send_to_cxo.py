@@ -260,10 +260,9 @@ def authorize(sender: Identity, target_role: str, target_session_id: str | None,
     the one thing this guard exists to prevent.
     """
     if sender.kind == "cxo" and sender.role == PH_ROLE:
-        # A Project Head (org restructure P2, plan §3.2) never starts a
-        # session and writes only to the lane of the C-level that started it
-        # (scripts/spawn-ph.sh records that). Any session of that role: under
-        # ORG_SINGLE_CLEVEL the lane's session id changes when it restarts.
+        # CEO Q-20261226-1513-4331: a Project Head never starts a session, and
+        # may send to ANY live C-level (cto, cmo, coo/cos, cfo, cgo; never ceo),
+        # never to another lane's PH or worker.
         owner = _owner_of(sender)
         if owner is None:
             raise PermissionError(
@@ -272,11 +271,20 @@ def authorize(sender: Identity, target_role: str, target_session_id: str | None,
                 f"Head reports only to the C-level that started it (scripts/spawn-ph.sh)")
         if spawning:
             raise PermissionError(f"refused: {sender.label()} cannot start a session (plan §3.2)")
-        if target_role != owner.role:
+        if is_c_level(target_role) and target_role != "ceo":
+            if target_session_id is None:
+                return
+            if target_role == owner.role and (owner.session_id is None or target_session_id == owner.session_id):
+                return
+            active_sid = _active_session_id(target_role)
+            if active_sid is None or target_session_id == active_sid:
+                return
             raise PermissionError(
-                f"refused: {sender.label()} writes only to its own C-level "
-                f"({display_for(owner.role)}), not {target_role}. Chain: {_chain_str(sender)}")
-        return
+                f"refused: {sender.label()} may message only the active {display_for(target_role)} "
+                f"session (#{active_sid}), not #{target_session_id}. Chain: {_chain_str(sender)}")
+        raise PermissionError(
+            f"refused: {sender.label()} may message C-level sessions only, "
+            f"not {target_role}. Chain: {_chain_str(sender)}")
     if sender.kind == "secretary":
         # Enforce exactly what the docstring above promises: the CEO's
         # proxy may reach a C-level target, and nothing else — not a DEV
@@ -394,6 +402,9 @@ def attempt_wake(role: str, session_id: str, label: str) -> bool:
     `woke`; every other caller ignores it, and False never means the letter
     was not delivered.
     """
+    woke = agent_transport.paseo_wake(role, session_id, label, "send_to_cxo")
+    if woke is not None:
+        return woke
     session = session_name.tmux_name(role, session_id)
     return agent_transport.attempt_wake(session, label, "send_to_cxo", send_fn=_wake_tmux_send)
 
@@ -404,25 +415,32 @@ def attempt_wake(role: str, session_id: str, label: str) -> bool:
 _attempt_wake = attempt_wake
 
 
+def _report_wakes_immediately(sender: Identity, kind: str | None) -> bool:
+    """Workers (Identity kind 'dev'/'worker') and Project Heads reporting back must wake their recipient at once (O-20261226-2230-765f)."""
+    return kind == "report" and (sender.role == PH_ROLE or sender.kind in ("dev", "worker"))
+
+
 def wake_for_letter(role: str, session_id: str, label: str, prio: str = "normal",
-                    kind: str | None = None) -> bool | None:
+                    kind: str | None = None, *, force_wake: bool = False) -> bool | None:
     """The wake for a just-written letter. `kind` is `mailbox.letter_kind` of it:
     fyi and report never wake a C-level box (flag on or off), the letter waits
-    for its next prompt. Flag off, anything else is `_attempt_wake()`, every
-    time. On, `lib.mailbox.wake_due()` decides: an urgent letter wakes at once,
-    a normal one waits until 3 are waiting or the oldest has waited
-    ORG_WAKE_DEBOUNCE_S, and tools/mail_wake_sweep.py fires that late wake.
+    for its next prompt, unless `force_wake=True` (PH/worker `report` senders).
+    Flag off, anything else is `_attempt_wake()`, every time. On,
+    `lib.mailbox.wake_due()` decides: an urgent letter wakes at once, a normal
+    one waits until 3 are waiting or the oldest has waited ORG_WAKE_DEBOUNCE_S,
+    and tools/mail_wake_sweep.py fires that late wake.
     Returns None when the wake was held back; otherwise what `_attempt_wake()`
     returned. Never raises."""
-    try:
-        if not mailbox.wake_due(role, session_id, prio, kind=kind):
-            try:
-                notify.info(f"[send_to_cxo] wake held (debounce or fyi/report): {role}-{session_id}")
-            except Exception:
-                pass
-            return None
-    except Exception:
-        pass
+    if not force_wake:
+        try:
+            if not mailbox.wake_due(role, session_id, prio, kind=kind):
+                try:
+                    notify.info(f"[send_to_cxo] wake held (debounce or fyi/report): {role}-{session_id}")
+                except Exception:
+                    pass
+                return None
+        except Exception:
+            pass
     woke = _attempt_wake(role, session_id, label)
     if mailbox.envelope_on():
         mailbox.note_wake(role, session_id)
@@ -454,10 +472,10 @@ def check_kind_prio(kind: str | None, prio: str | None) -> None:
 
 
 def _remote_kind_note(kind: str | None, prio: str | None) -> str:
-    """The warning a sender sees when a kind or prio cannot travel: a letter to
-    another host is a hub `letters` row, which has no kind or prio column, and
-    the far side files it as message/normal (node_dispatch._write_clevel_letter)."""
-    if not mailbox.envelope_on() or not (kind or prio):
+    """The warning a sender sees when a kind or prio cannot travel: the hub's
+    `letters` table has no kind and prio columns yet (lib/db._LETTERS_MIGRATION),
+    so the far side files it as message/normal (node_dispatch._write_clevel_letter)."""
+    if not mailbox.envelope_on() or not (kind or prio) or db.letters_carry_kind():
         return ""
     return "\nwarning: kind and prio do not reach another host; it is filed as message/normal"
 
@@ -730,8 +748,9 @@ def _remote_target(role: str) -> tuple[str, str] | None:
     return rows[0]["host"], rows[0]["session_id"]
 
 
-def dispatch_letter(letter_id: int) -> str:
+def dispatch_letter(letter_id: int, reply_out: dict | None = None) -> str:
     """One `deliver_letter` attempt for a `letters` row, and its bookkeeping.
+    `reply_out`, when given, receives the host's reply.
 
     The one place a cross-host letter is sent, shared by `send()` and the
     watchdog retry so both count attempts the same way. Returns:
@@ -759,6 +778,8 @@ def dispatch_letter(letter_id: int) -> str:
     except ValueError as e:  # a to_host that is not in config/hosts.yaml
         outcome, reason = "refused", f"ValueError: {e}"
     else:
+        if reply_out is not None:
+            reply_out.update(reply)
         if reply.get("ok"):
             db.mark_letter_delivered(letter_id)
             return "delivered"
@@ -822,8 +843,13 @@ def send(role: str, message: str, sender: str | None = None, *,
         raise ValueError(
             f"{role} is not a C-level role. Known C-level: {', '.join(c_level_roles())}"
         )
-    sid = _ph_owner_session(role) or _active_session_id(role)
-    remote = None
+    sid = _ph_owner_session(role)
+    remote = None if sid else _ph_remote_owner(role)
+    waits = bool(remote) and not mesh.enabled()   # this host may not dial the owner's
+    if remote:
+        sid = remote[1]
+    ended = _ph_recorded_owner(role) if not sid else None
+    sid = sid or _active_session_id(role)
     if not sid:
         remote = _remote_target(role)  # None unless ORG_MESH_DISPATCH names one other host
         if remote is None:
@@ -839,21 +865,28 @@ def send(role: str, message: str, sender: str | None = None, *,
     _log_hop(sender_identity, role, sid)
     from_role, from_sid = _mailbox_identity(sender_identity)
     effective_kind = mailbox.letter_kind(kind, message)
+    force_report_wake = _report_wakes_immediately(sender_identity, effective_kind)
     quiet_note = (
         f"\nnote: a {effective_kind} letter never wakes {display_for(role)}; "
         "it waits for the CEO's next prompt. If it must be acted on now, "
         "send it again as kind blocker (body starting `blocker · `)."
-        if mailbox.quiet_for(role, effective_kind) else ""
+        if (not force_report_wake and mailbox.quiet_for(role, effective_kind)) else ""
     )
+    if ended:
+        quiet_note += (f"\nnote: your owner {role}-{ended} is not open on any host, so this went to "
+                       f"{role}-{sid} instead.")
     if remote is not None:
         host = remote[0]
         lid = db.create_letter(host, role, message, to_session=sid,
                                from_role=from_role, from_session=from_sid,
-                               from_host=self_host())
+                               from_host=self_host(), kind=kind, prio=prio)
         target = f"{display_for(role)} #{sid}"
         # the letters row has no subject column: the far side stands the
         # body's first 80 characters in (node_dispatch._write_clevel_letter)
         note = _subject_note(None, message) + _remote_kind_note(kind, prio) + quiet_note
+        if waits:
+            return (f"queued for {host}, whose watchdog collects it: {target} (letter {lid}): "
+                    f"[{label}] : {message}") + note
         if dispatch_letter(lid) == "delivered":
             return f"delivered to {target} on {host}: [{label}] : {message}" + note
         # Not an error: the row stays pending and the watchdog retries it.
@@ -864,7 +897,7 @@ def send(role: str, message: str, sender: str | None = None, *,
     if role in SINGLETON_ROLES:
         _share_letter(letter)
     wake_for_letter(role, sid, label, mailbox.letter_prio(kind, prio),
-                    mailbox.letter_kind(kind, message))
+                    effective_kind, force_wake=force_report_wake)
     return (f"queued to {display_for(role)} #{sid}: [{label}] : {message}"
             + _subject_note(subject, message) + quiet_note)
 
@@ -875,9 +908,13 @@ PH_TARGET_RE = re.compile(rf"{PH_ROLE}-([0-9a-f]{{8}})")
 
 
 def resolve_target_role(target: str) -> str:
-    """Accept either display-name generation, checking role plus configured persona."""
+    """Accept either display-name generation, checking role plus configured persona.
+    Maps display role "cos" (Chief of Staff, Q-20261226-1513-4331) to canonical "coo"."""
     from lib import config, session_names
-    identity = session_names.clevel_identity(target)
+    cleaned = (target or "").strip()
+    if cleaned.lower() == "cos":
+        return "coo"
+    identity = session_names.clevel_identity(cleaned)
     if identity and config.persona_for(identity[0]).casefold() == identity[1]:
         return identity[0]
     return target
@@ -895,22 +932,56 @@ def _sender_label(identity: Identity, sender: str | None) -> str:
 def _ph_owner_session(role: str) -> str | None:
     """For a Project Head sender writing to its lane: the session that started
     it while that session is still live, else None (the lane's active one)."""
+    owner_sid = _ph_recorded_owner(role)
+    if owner_sid is None:
+        return None
+    from tools import clevel_gate  # noqa: PLC0415
+    return owner_sid if clevel_gate.live_lock(role, owner_sid, LOCKS_DIR) else None
+
+
+def _ph_recorded_owner(role: str) -> str | None:
+    """The session that started this Project Head, when its lane is `role`; else None."""
     if not agent_transport._is_ph_env():
         return None
     owner = _owner_of(current_identity())
-    if owner is None or owner.role != role or not owner.session_id:
+    return owner.session_id if owner and owner.role == role and owner.session_id else None
+
+
+def _ph_remote_owner(role: str) -> tuple[str, str] | None:
+    """(host, session_id) of a Project Head's owner when the ledger has it open on
+    another host. Without this the letter went to whichever `role` session this host
+    had last, which is not the owner (measured 2026-12-23, PaseoTest on the Mac).
+
+    None when the sender is no Project Head, or its owner is not open elsewhere:
+    then the lane's active session here takes it, as before. A ledger that cannot be
+    read raises, because a guess would hand the letter to the wrong session."""
+    owner_sid = _ph_recorded_owner(role)
+    if owner_sid is None:
         return None
-    from tools import clevel_gate  # noqa: PLC0415
-    return owner.session_id if clevel_gate.live_lock(role, owner.session_id, LOCKS_DIR) else None
+    try:
+        with db.get_conn() as conn:
+            row = conn.execute(
+                "SELECT host FROM c_level_sessions WHERE role=? AND session_id=? AND status='open' "
+                "AND host IS NOT NULL AND host<>?", (role, owner_sid, self_host())).fetchone()
+    except Exception as e:
+        raise ValueError(f"cannot look up where your owner {role}-{owner_sid} runs, "
+                         f"so nothing was sent; try again ({type(e).__name__})") from e
+    return (row["host"], owner_sid) if row else None
 
 
 def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
                 subject: str | None = None, kind: str | None = None,
                 prio: str | None = None) -> str:
     """Queue a letter in a live Project Head's box (org restructure P2).
-    Same-host only: a Project Head runs where its C-level started it."""
+    Same host, except a Paseo PH this host started over the mesh: its
+    `.remote` record names where it runs (tools.spawn_ph._record_remote_ph)."""
     from tools import clevel_gate  # noqa: PLC0415
+    host = None
     if not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
+        record = LOCKS_DIR / f"{PH_ROLE}-{sid}.remote"
+        if mesh.enabled() and record.is_file() and _trusted_record(record):
+            host = record.read_text(encoding="utf-8").strip()
+    if host is None and not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
         raise ValueError(f"no live Project Head #{sid} on this host "
                          f"(bash scripts/live-sessions.sh lists the live ones)")
     sender_identity = current_identity()
@@ -918,11 +989,41 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
     label = _sender_label(sender_identity, sender)
     _log_hop(sender_identity, PH_ROLE, sid)
     from_role, from_sid = _mailbox_identity(sender_identity)
+    if host:
+        from tools import paseo_ph  # noqa: PLC0415
+        tab_prompt = f"[{label}] ({subject}): {message}" if subject else f"[{label}]: {message}"
+        tab_sent = paseo_ph.shadow_tab_send(sid, tab_prompt)
+        if tab_sent is True:
+            return (
+                f"delivered via shadow tab to Project Head #{sid} on {host}: [{label}] : {message}"
+                + _subject_note(subject, message)
+            )
+        if paseo_ph.enabled():
+            raise PermissionError(
+                f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): cross-host delegation to "
+                f"Project Head #{sid} on {host} must go through a Shadow Tab hidden under your CXO "
+                f"workspace tabs (top-right drawer), never invisible background letters. "
+                f"Spawn with --runner paseo on {host} or bind its shadow tab first."
+            )
+        lid = db.create_letter(host, PH_ROLE, message, to_session=sid, from_role=from_role,
+                               from_session=from_sid, from_host=self_host(), kind=kind, prio=prio)
+        note = _subject_note(None, message) + _remote_kind_note(kind, prio)
+        reply: dict = {}
+        outcome = dispatch_letter(lid, reply)
+        tail = f"Project Head #{sid} (letter {lid}): [{label}] : {message}" + note
+        if outcome == "refused":
+            return f"refused by {host}, kept pending for retry: {reply.get('error') or 'no reason'}: {tail}"
+        if outcome != "delivered":
+            return f"queued for {host}: {tail}"
+        if (reply.get("result") or {}).get("woke") is False:
+            return f"stored, not woken, on {host}: {tail}"
+        return f"delivered on {host}: {tail}"
     chain = _chain_ids(sender_identity) + [f"{PH_ROLE}:{sid}"]
     mailbox.send(PH_ROLE, sid, message, from_role, from_sid, chain=chain,
                  **_envelope_kw(subject, kind=kind, prio=prio))
+    ph_effective_kind = mailbox.letter_kind(kind, message)
     wake_for_letter(PH_ROLE, sid, label, mailbox.letter_prio(kind, prio),
-                    mailbox.letter_kind(kind, message))
+                    ph_effective_kind, force_wake=_report_wakes_immediately(sender_identity, ph_effective_kind))
     return (f"queued to Project Head #{sid}: [{label}] : {message}"
             + _subject_note(subject, message))
 

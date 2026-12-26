@@ -158,7 +158,8 @@ def seed(store, now, *, hours=8 * 24, rate=0.1, last_hour=None, credits=1000.0, 
 
 def test_cfo_fixture_runway_fires_and_the_key_cap_does_not(store, capsys):
     fake, hub = Providers(), Hub()
-    code, summary = check(store, fake, hub, CFO_AT)
+    cfg = config(providers={"openrouter": {"monthly_cap_usd": None}})  # test runway in isolation
+    code, summary = check(store, fake, hub, CFO_AT, cfg=cfg)
     assert code == sg.EXIT_OK
     assert summary["providers"]["openrouter"]["balance"] == pytest.approx(6.746, abs=0.001)
     # 30.7 % of the $10 key limit: under 50, so no cap line for the key
@@ -197,7 +198,7 @@ def key_with(remaining, limit=10.0):
 
 def test_key_cap_alerts_once_per_level_and_100_would_pause(store, capsys):
     hub, now = Hub(), CFO_AT
-    cfg = config(runway={"days": 0.0})            # runway out of the way: this test is about the cap
+    cfg = config(runway={"days": 0.0}, providers={"openrouter": {"monthly_cap_usd": None}})            # runway/monthly out of the way: this test is about the cap
     steps = [(5.0, ["openrouter/key/%s/cap" % H1]),   # 50 %
              (4.0, []),                               # 60 %: same level, quiet
              (1.9, ["openrouter/key/%s/cap" % H1]),   # 81 %

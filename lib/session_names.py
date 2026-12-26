@@ -40,6 +40,7 @@ WORKER_SHORT = {
     "security_engineer": "Sec", "data_analyst": "Data", "researcher": "Res",
     "prompt_engineer": "Prompt", "ads_manager": "Ads", "content_strategist": "Content",
     "script_writer": "Script", "probe": "Probe", "care": "Care",
+    "project_manager": "PM",
 }
 SHORT_TO_ROLE = {v: k for k, v in WORKER_SHORT.items()}
 WORKER_JOB_MAX = 40       # callers cut a free-text title this far before windows_safe(); fit() does the rest
@@ -49,6 +50,16 @@ HEAD_MAX = 10
 # lib.config.head_short() reads `short:` in config/projects.yaml first.
 HEAD_SHORT = {"OrgRestructure": "Org", "SpendGuard": "Spend", "BlackLiquidity": "BlackLiq",
               "MimiPage": "Mimi"}
+# Position shown in a Project Head's room name (CEO 2026-12-25, O-20261225-1441-8411).
+# Projects without an entry keep "PH".
+PH_POSITIONS = {
+    "BlackLiquidity": "Editor",
+    "MyPasakon": "Editor",
+    "CtoTools": "Dev",
+    "CtoDesk": "Support",
+}
+PH_POSITION_WORDS = ("PH", "Editor", "Dev", "Researcher", "Support", "Ops")
+_PH_POS_ALT = "|".join(w for w in PH_POSITION_WORDS if w != "PH")
 LIGHTS = ("\U0001F7E2", "\U0001F7E1", "\U0001F534", "⚪")   # Watch: 🟢 running, 🟡 quiet, 🔴 failed or dead, ⚪ idle
 HOST_EMOJI = {"mac": "\U0001F4BB", "contabo": "\U0001F310", "winbox": "\U0001F5A5️"}
 # one leading host emoji, with or without U+FE0F, and the spaces after it; a state
@@ -71,6 +82,34 @@ def windows_safe(text: str, limit: int | None = None) -> str:
 PH_NAME_RE = re.compile(
     r"^[\W_]*PH#(?P<id3>[0-9a-f]{3}) "
     r"(?:\((?P<lane>[A-Z]{3})\)(?: - (?P<proj>.*?))?(?: — (?P<otopic>.*))?|(?P<text>(?!\()\S.*))$")
+# Position form (CEO 2026-12-25): "Editor#1ec (CMO) - BlackLiquidity[ — topic]".
+# Requires "(<LANE>)" so "Dev#49b Org: job" and "Ops#49b ..." still parse as workers.
+PH_POS_NAME_RE = re.compile(
+    rf"^[\W_]*(?P<pos>{_PH_POS_ALT})#(?P<id3>[0-9a-f]{{3}}) "
+    r"\((?P<lane>[A-Z]{3})\)(?: - (?P<proj>.*?))?(?: — (?P<otopic>.*))?$")
+
+
+def match_ph_name(body: str):
+    """Match either the legacy PH#... form or the position <Position>#... (<LANE>) form."""
+    return PH_NAME_RE.match(body) or PH_POS_NAME_RE.match(body)
+
+
+def ph_position(projects) -> str:
+    """Return the configured position for `projects`, or "PH" when none/mixed."""
+    if isinstance(projects, str):
+        items = [projects]
+    else:
+        items = list(projects or [])
+    clean = [str(x).strip() for x in items if str(x).strip()]
+    if not clean:
+        return "PH"
+    lower = {k.casefold(): v for k, v in PH_POSITIONS.items()}
+    found = {PH_POSITIONS.get(p) or lower.get(p.casefold()) for p in clean}
+    if len(found) == 1:
+        pos = next(iter(found))
+        if pos:
+            return pos
+    return "PH"
 # worker: compact "Dev·S#49b Org: job" / "Dev.S#49b …" on Windows / "Dev#49b Org: job" when the model is
 # not Opus, Sonnet or Haiku; old "Dev#49b - Org: job" (no model letter, the rest starts "- ").
 WORKER_NAME_RE = re.compile(
@@ -78,7 +117,7 @@ WORKER_NAME_RE = re.compile(
     r"#(?P<id3>[0-9a-f]{3})(?: (?P<rest>.*))?$")
 # C-level: "CTO (Kavin) — topic" / "CFO" (no id, no topic group), or compact "CTO#c34 Main" / "COO SomPong".
 _C_LEVEL_BODY_RE = re.compile(
-    r"^(?P<role>C[A-Z]O)(?:(?: \((?:(?P<person_emoji>[^\w\s():]+): )?(?P<persona>[A-Za-z]{2,32})\))?(?P<otopic> — .*)?"
+    r"^(?P<role>C[A-Z]O|COS)(?:(?: \((?:(?P<person_emoji>[^\w\s():]+): )?(?P<persona>[A-Za-z]{2,32})\))?(?P<otopic> — .*)?"
     r"|(?:#(?P<id3>[0-9a-f]{3}))? (?P<topic>(?!\()\S.*))$")
 # the first long form: "MAC CTO #671f688f (topic)", "CONTABO COO (SomPong) #a7eb4963" (same shape as
 # tools/live_sessions._NAME_RE, plus the "( )" topic after the id)
@@ -87,7 +126,7 @@ _MACHINE_LONG_RE = re.compile(
     r"(?:\s+\((?:(?P<person_emoji>[^\w\s():]+): )?[A-Za-z]{2,32}\))?\s+#(?P<id>[0-9a-f]{6,12})\b(?:\s*\((?P<topic>.*)\))?")
 # "Watch Runs: 2🟢" (one pinned session per host, 4 Nov); the old "Watch#a1b Runs: 2🟢" is still read
 _WATCH_RE = re.compile(r"^Watch(?:#(?P<id3>[0-9a-f]{3}) \S| Runs: \S)")
-_NO_ID_ROLES = ("COO",)    # SomPong has no org sid
+_NO_ID_ROLES = ("COO", "COS")    # SomPong has no org sid; COS is the display name for internal role coo
 _DOT = "·"           # the "·" between a worker's short word and its model letter
 
 
@@ -147,18 +186,23 @@ def head_short(project: str | None) -> str:
 
 def clevel_name(role: str, persona: str = "", host: str | None = None) -> str:
     """"<host emoji> <ROLE> (<person emoji>: <Name>)", bare ROLE without a persona. session-rename.sh
-    appends " — <topic>" later. Never cut: it is the one name a C-level has."""
+    appends " — <topic>" later. Never cut: it is the one name a C-level has.
+    Internal role "coo" renders as "COS" (CEO 2026-12-26, Q-20261226-1513-4331)."""
     from lib.config import persona_emoji_for
-    emoji = persona_emoji_for(role.lower()) if persona else ""
+    r_low = "coo" if role.lower() == "cos" else role.lower()
+    r_disp = "COS" if r_low == "coo" else role.upper()
+    emoji = persona_emoji_for(r_low) if persona else ""
     label = f"{emoji}: {persona}" if emoji else persona
-    return host_prefix(host) + role.upper() + (f" ({label})" if persona else "")
+    return host_prefix(host) + r_disp + (f" ({label})" if persona else "")
 
 
 def clevel_identity(name: str) -> tuple[str, str] | None:
-    """Role and persona independent of display emoji and topic; not authentication."""
+    """Role and persona independent of display emoji and topic; not authentication.
+    Normalizes display role "COS" to canonical role "coo"."""
     m = re.fullmatch(_C_LEVEL_BODY_RE.pattern, split_name(name)[2], re.IGNORECASE)
     if m and m.group("persona") and m.group("role").upper() != "CEO":
-        return m.group("role").lower(), m.group("persona").casefold()
+        r = m.group("role").lower()
+        return ("coo" if r == "cos" else r), m.group("persona").casefold()
     return None
 
 
@@ -171,13 +215,17 @@ def upgrade_clevel(name: str, host: str) -> str:
     return lead + with_host(host, body)
 
 
-def ph_session_name(sid: str, lane: str, projects, host: str | None = None) -> str:
-    """"<emoji> PH#<id3> (<LANE>) - <Project> + <Project>"; one project is the usual
-    case, and no `host` (or an unknown one) gives no emoji."""
+def ph_session_name(sid: str, lane: str, projects, host: str | None = None,
+                    position: str | None = None) -> str:
+    """"<emoji> <Position>#<id3> (<LANE>) - <Project> + <Project>"; one project is the usual
+    case, position comes from `position` or PH_POSITIONS (else "PH"), and no `host` (or an
+    unknown one) gives no emoji."""
     if isinstance(projects, str):
         projects = [projects]
-    names = " + ".join(p for p in (str(x).strip() for x in projects) if p)
-    return host_prefix(host) + f"PH#{short_id(sid)} ({lane.upper()}){' - ' + names if names else ''}"
+    clean = [p for p in (str(x).strip() for x in (projects or [])) if p]
+    names = " + ".join(clean)
+    pos = (position or "").strip() or ph_position(clean)
+    return host_prefix(host) + f"{pos}#{short_id(sid)} ({lane.upper()}){' - ' + names if names else ''}"
 
 
 def worker_name(short: str, task_id: str, head: str, job: str, model: str = "",
@@ -222,7 +270,7 @@ def parse_short(name: str) -> tuple[str, str] | None:
     tools/live_sessions takes those ids from the record instead. The long machine form
     ("MAC CTO #671f688f (topic)") gives the first 3 hex of its id."""
     body = split_name(name)[2]
-    m = PH_NAME_RE.match(body)
+    m = match_ph_name(body)
     if m:
         return "project_head", m.group("id3")
     m = WORKER_NAME_RE.match(body)
@@ -233,13 +281,16 @@ def parse_short(name: str) -> tuple[str, str] | None:
         return "watch", m.group("id3") or ""
     m = _MACHINE_LONG_RE.match(body)
     if m and m.group("role").strip().upper() != "CEO":
-        return m.group("role").strip().lower().replace(" ", "_"), m.group("id")[:3]
+        r = m.group("role").strip().lower().replace(" ", "_")
+        return ("coo" if r == "cos" else r), m.group("id")[:3]
     m = _C_LEVEL_BODY_RE.match(body)
     if m and m.group("role") != "CEO":
+        r = m.group("role").lower()
+        r = "coo" if r == "cos" else r
         if m.group("id3"):
-            return m.group("role").lower(), m.group("id3")
-        if m.group("topic") is None or m.group("role") in _NO_ID_ROLES:   # "CTO (Kavin)", "CFO", "COO SomPong"
-            return m.group("role").lower(), ""
+            return r, m.group("id3")
+        if m.group("topic") is None or m.group("role") in _NO_ID_ROLES:   # "CTO (Kavin)", "CFO", "COS/COO SomPong"
+            return r, ""
     return None
 
 
@@ -264,11 +315,12 @@ def rule_problem(name: str, role: str, sid: str, host: str | None,
     if got and got != want.rstrip("️"):
         return "wrong host emoji" if want else "a host emoji where none belongs"
     if role == "project_head":
-        pm = PH_NAME_RE.match(body)
+        pm = match_ph_name(body)
         if not pm:
             return 'not "PH#<id3> (<LANE>) - <Project>"'
         if sid and pm.group("id3") != sid[:3]:
-            return f"PH#{pm.group('id3')} is not this session (#{sid[:3]})"
+            pos = pm.groupdict().get("pos") or "PH"
+            return f"{pos}#{pm.group('id3')} is not this session (#{sid[:3]})"
         return None
     if is_worker:
         wm = WORKER_NAME_RE.match(body)
@@ -284,11 +336,13 @@ def rule_problem(name: str, role: str, sid: str, host: str | None,
         return None
     cm = _C_LEVEL_BODY_RE.match(body)
     no_id = role.upper() in _NO_ID_ROLES
-    if not cm or cm.group("role") != role.upper():
-        return f'not "{role.upper()} ({persona or "<Name>"})"'
+    accepted_roles = ("COO", "COS") if role.lower() == "coo" else (role.upper(),)
+    disp_role = "COS" if role.lower() == "coo" else role.upper()
+    if not cm or cm.group("role") not in accepted_roles:
+        return f'not "{disp_role} ({persona or "<Name>"})"'
     if cm.group("topic") is None:                       # old shape: "CTO (Kavin)[ — topic]"
         if persona and cm.group("persona") != persona:
-            return f'not "{role.upper()} ({persona})"'
+            return f'not "{disp_role} ({persona})"'
         if cm.group("persona"):
             try:
                 from lib.config import persona_emoji_for
@@ -296,10 +350,10 @@ def rule_problem(name: str, role: str, sid: str, host: str | None,
                 return None
             if (cm.group("person_emoji") or "") != persona_emoji_for(role):
                 return "wrong person emoji"
-    elif bool(cm.group("id3")) == no_id:                # compact: "CTO#c34 Main" / the COO's "COO SomPong"
-        return f'not "{role.upper()}{"" if no_id else "#<id3>"} <topic>"'
+    elif bool(cm.group("id3")) == no_id:                # compact: "CTO#c34 Main" / "COS SomPong" / "COO SomPong"
+        return f'not "{disp_role}{"" if no_id else "#<id3>"} <topic>"'
     elif sid and cm.group("id3") and cm.group("id3") != sid[:3]:
-        return f"{role.upper()}#{cm.group('id3')} is not this session (#{sid[:3]})"
+        return f"{disp_role}#{cm.group('id3')} is not this session (#{sid[:3]})"
     return None
 
 
