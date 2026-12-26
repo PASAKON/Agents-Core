@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-100 org skills by kind — Rules 12 · Knowledge 20 · Workflow 8 · Procedure 23 · Standard 19 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 43
+103 org skills by kind — Rules 13 · Knowledge 20 · Workflow 8 · Procedure 24 · Standard 20 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 43
 
 ## Rules
 
@@ -24,6 +24,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CFO_Rules_Finance` | CFO | cfo | The org's finance authority — budget, runway, burn, subscriptions, /admin/finance, and the webapp_cfo_* tables. |
 | `CMO_Rules_JadeTally_Production` | CMO | cmo, cto, project_head, video_editor, script_writer, developer | Binding Jade Tally (@JadeTally) rules: back up every shot to Drive with MD5 + clear local disk, EP01 prologue [3B] & EP02+ recap [4B]… |
 | `CMO_Rules_TikTok_Hashtags` | CMO | cmo, content_strategist, script_writer, video_editor, developer | Mandatory 4-hashtag AI cap on TikTok (reserving Slot #5 for CEO manual tag; Slot #1 always #ChannelBrand, Slots #2-#4 viral search-matched… |
+| `CMO_Rules_YouTube_MultiLangAB` | CMO | cmo, cto, cgo | Mandatory YouTube multi-language publish & A/B/C test rules for Jade Tally (YT: คลิปจีน): 3 universal covers (A/B/C), 3 A/B/C titles per… |
 | `CTO_Rules_Bedrock_References` | CTO | cto, worker | Every link, picture, video, pack or data file handed over as a reference for Minecraft Bedrock work is recorded with its URL and our… |
 | `CXO_Rules_GDrive_Filing` | COS | cxo | Filing rules for the CEO's Google Drive — read before ANY Drive action (create/upload/move/rename/delete, rclone, the gdrive-bridge, the… |
 
@@ -73,6 +74,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Procedure_BlackLiquidity_Cut` | CMO | cmo, video_editor | Cut a BLACK LIQUIDITY episode — an AI-avatar talking-head video for the channel's TikTok — from a delivered Drive project folder into a… |
 | `CMO_Procedure_BlackLiquidity_HookCover` | CMO | cmo, cto, video_editor, developer | Make a BLACK LIQUIDITY 1080x1920 opening Hook Cover in the Hollywood theatrical movie-poster style (world cityscape, teal-and-gold… |
 | `CMO_Procedure_BlackLiquidity_JevEditor` | CMO | cmo, video_editor, cto | Run Jev (ALL_Knowledge_Jev) per BLACK LIQUIDITY script line for the editorial calls an editor made by eye: beat, plate entry, focus… |
+| `CMO_Procedure_BlackLiquidity_RealEventFootage` | CMO | cmo, cto, developer, browser_operator, video_editor | Build 9:16 Mobile View real-event news broadcast & live web footage REFs for BLACK LIQUIDITY (Script-First, fact-checked, 0.00px centered… |
 | `CMO_Procedure_Blender_Previz` | CMO | cmo, cto | Drive Blender (on winbox) from a Claude session to build free camera-previz for AI film scenes — the proven camera rigs (retreat-lead… |
 | `CMO_Procedure_CharacterSheet` | CMO | cmo, worker | Generate a neutral, reusable AI character reference sheet (white-background emotion grid + one full-body panel) for any film/video project… |
 | `CMO_Procedure_ChatGPTImage_LakornCover` | CMO | cmo, cto, browser_operator | Make the cover of a ละครสั้นคุณธรรม / ILAG drama episode the way the CEO approved on 'จุดจบของเจ้าหนี้นอกระบบ' (2026-09-24): people from… |
@@ -101,6 +103,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Standard_ChannelVisualKit` | CMO | cmo, project_head, video_editor, web_designer, browser_operator | Multi-platform channel visual kit (Linktree, YouTube, Facebook, LINE OA, OpenChat 9:16 cover, dual-admin avatars, clip grid safe-zone… |
 | `CMO_Standard_EditorSFX` | CMO | cmo, video_editor, script_writer, developer | Mass-editor free SFX library, situation mapping, pre-roll peak alignment, and -14 LUFS mixing rules for vertical reels and shorts. |
 | `CMO_Standard_Film_PromptFormat` | CMO | cmo, cto, script_writer, prompt_engineer, browser_operator | How a shot prompt file is written, for every video engine: two zones (notes / paste block), the order of the paste block, one name per… |
+| `CMO_Standard_GhostChannel_DNA` | CMO | cmo, video_editor, script_writer, developer | Story-synced beat-by-beat visual DNA, episode-specific cast generation, Hook-to-Full-Bleed framing, -14 LUFS horror SFX, and… |
 | `CMO_Standard_GobAndG_LineVoice` | CMO | all | CEO Mentor.Gob & Mentor.G conversational voice for LINE OpenChat groups (MoonieX VIP, MoonieX TradeTech, TTTM): 1-3 short bubbles, ครับ… |
 | `CMO_Standard_HumanVoice_BrandMatrix` | CMO | all | TH/EN human-writing spec (social, TikTok video text, FB posts, chat, formal docs) and the complete Spoken/On-Screen/Written/Formal Brand… |
 | `CMO_Standard_HumanVoice_TH` | CMO | all | Final pass on Thai text we publish for outsiders (captions, first comments, comment replies, LINE groups, chatbot templates): Thai AI… |
