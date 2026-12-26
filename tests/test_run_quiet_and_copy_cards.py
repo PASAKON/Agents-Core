@@ -293,7 +293,7 @@ def test_client_copy_pipe_registered_and_valid(capsys: pytest.CaptureFixture[str
     assert row["tool"] == "tools/client_copy_card.py"
     raw_pipes = yaml.safe_load((ROOT / "config" / "org-pipes.yaml").read_text(encoding="utf-8"))["pipes"]
     raw_row = next(p for p in raw_pipes if p["id"] == "client-copy-card")
-    assert raw_row["card"] == "question"
+    assert raw_row["card"] == "client_copy"
 
     rc = client_copy_card.main([
         "--client-name", "XM",

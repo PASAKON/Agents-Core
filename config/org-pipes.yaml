@@ -121,7 +121,7 @@ pipes:
     name: Client Delivery Copy Card (/run quiet)
     owner_lane: cmo
     tool: tools/client_copy_card.py
-    card: question
+    card: client_copy
     status: working
     probe: ["python3", "tools/client_copy_card.py", "--help"]
     known_faults: ""
