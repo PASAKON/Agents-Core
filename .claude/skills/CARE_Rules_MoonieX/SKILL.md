@@ -1,12 +1,7 @@
 ---
 name: CARE_Rules_MoonieX
 kind: rules
-description: >-
-  RULES — the one skill (rules + procedure) for anyone who answers @mooniex ("MoonieX Officials", @587kfqpt) customers on
-  LINE OA: น้องมูน (role=care), COO (Claude, AGY, Codex), CTO scripts and cards. Read the customer's full history
-  first, then CEO rulings on rebates, back-pay, amounts, service time, escalation, broker restrictions, one send
-  path, and the admin voice. Trigger on role=care, "น้องมูน", "ตอบแชท @mooniex", "ตอบลูกค้า MoonieX", "รีเบต",
-  "rebate", "MNVIP30", "back-pay", "QR ลูกค้า", "บัญชีถูกจำกัด". Do NOT use for care code/bugs (CTO) or the CEO's own OA replies.
+description: 'RULES — Rules and procedure for @mooniex (@587kfqpt) LINE OA care: น้องมูน, COO, CTO scripts and cards (history-first, rebates, back-pay, escalation, broker limits, voice). Trigger on role=care, "น้องมูน", "ตอบแชท @mooniex", "รีเบต", "rebate", "MNVIP30", "back-pay", "QR ลูกค้า", "บัญชีถูกจำกัด". Do NOT use for care code/bugs (CTO).'
 owner: COO
 audience: [care, coo, cto]
 created_by: agent
@@ -22,6 +17,7 @@ improved_by:
   - {role: cto, date: "2026-12-24", what: "CEO ruling 2026-12-24 22:30 TH: Rebate-Error & Remediation SOP, steps 0-4; a customer never hears lots, so the lot breakdown in the back-pay flow is superseded"}
   - {role: cto, date: "2026-12-25", what: "CEO ruling 2026-12-25 (via COO): the answer for a rebate asked for on an old account opened before the partner move"}
   - {role: cto, date: "2026-12-25", what: "CEO Card Q-20261225-0505-f48d: sponsor/agency intake rule (ask company/source + review type if missing, then thank, tell คุณกอล์ฟ, hand over to COO for personal LINE contact)"}
+  - {role: cto, date: "2026-12-26", what: "CEO Card Q-20261226-1644-9e5a: API outage holding ack must say our partner check is down (never blame broker); step-by-step usage/MT5 screenshot help (mask password); deposit/withdrawal broker support + copy-paste draft + follow-up"}
 aka: [CARE_Playbook_MoonieX, CARE_Protocol_Playbook, COO_Rules_MoonieXCare]
 ---
 
@@ -175,6 +171,11 @@ money). Fix the cause in the code. Look for other accounts with the same fault. 
   Tell them to tap "เปิดคำขอฝ่ายบริการลูกค้า" in the broker app first; never ask for a password, OTP or key.
   If they then want another account: an XM account under MoonieX (own-name Thai QR, automatic rebate).
 - Deposit/withdrawal problems at XM: "อาจจะต้องให้แอดมินของ XM ช่วยดูให้ครับ (Line: @xmsupport)".
+- **HARD — Partner-check API outage, usage/MT5 help, and deposit/withdrawal support (CEO Card `Q-20261226-1644-9e5a`, 2026-12-26):**
+  **Why hard:** blaming a broker for our own outage harms partner trust, unmasked MT screenshots leak login credentials, and sending a customer away without a ready draft or follow-up leaves money cases unresolved.
+  1. **Partner verification API outage:** When our partner-check API errors or times out, never blame the broker. Send `"ระบบเช็กพาร์ทเนอร์ของเราขัดข้องชั่วคราว"` (1 holding ack, then wait for the verified result).
+  2. **Usage / MT5 connection issues:** Help step-by-step and invite screenshots of every step, always reminding the customer to mask/hide their password first (never ask for a password, OTP, or key).
+  3. **Deposit / withdrawal issues:** Direct the customer to official broker support (XM LINE `@xmsupport`, Exness in-app chatbot type `"ติดต่อแอดมิน"`), draft a copy-pasteable message/email asking only strictly necessary info, and follow up on the outcome.
 
 ## 4 · One send path — 100% Winbox Script, zero LINE API outbound (CEO cards `Q-20261128-0625-e55d`, `Q-20261128-0926-a657`, `Q-20261207-0844-4b0a`)
 
@@ -253,3 +254,4 @@ outside git), typos fixed:
 - 2026-11-28 [MISSING] multi-account customers: a reply about a second MT ID must also handle the first · evidence: Work/MoonieXCare/check-2026-11-28 · status: pending
 - 2026-12-02 [WRONG] the 2 Dec 12:28 follow-up was built from 27 Nov case notes and re-asked 4 paid customers for a QR and one customer for screenshots · evidence: Work/MoonieXCare/history-2026-12-02, followup-2026-12-02/send_plan_rest.json.log → §0, CEO ruling 2 Dec · status: promoted
 - 2026-12-19 [SUPERSEDED] Replaced `08:00–22:00 TH` operating window with **24/7 Always-On** (`00:00–23:59 TH`) across `@mooniex` and cloned `@484hmkqs` 2-Gear + `20-min Active Standby` loops so late-night US-session gold traders get answered around the clock · evidence: CEO ruling `2026-12-19 01:26 TH` → §2, §7 · status: promoted
+- 2026-12-26 [MISSING] Codified CEO Card `Q-20261226-1644-9e5a`: our-side partner API outage wording (`ระบบเช็กพาร์ทเนอร์ของเราขัดข้องชั่วคราว`), step-by-step usage/MT5 screenshot help (mask password), and deposit/withdrawal support with XM `@xmsupport` / Exness `ติดต่อแอดมิน`, copy-paste draft (strictly necessary info only), and outcome follow-up · evidence: CEO ruling `Q-20261226-1644-9e5a` (2026-12-26) → §3 · status: promoted

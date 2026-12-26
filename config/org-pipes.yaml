@@ -144,6 +144,16 @@ pipes:
     probe: ["python3", "tools/care_approved_reply.py", "--help"]
     known_faults: ""
 
+  - id: coo-bl-dm-approved-reply
+    name: Approved BL TikTok DM replies (via /run card)
+    owner_lane: coo
+    tool: tools/bl_dm/cli.py
+    card: reply
+    args_note: "card-reply prints/raises /run card; send-reply --live requires --from-run-card + BL_DM_LIVE=1 + LIVE_APPROVED"
+    status: working
+    probe: ["python3", "-m", "tools.bl_dm", "send-reply", "--help"]
+    known_faults: ""
+
   - id: coo-partner-client
     name: Broker partner client lookup
     owner_lane: coo

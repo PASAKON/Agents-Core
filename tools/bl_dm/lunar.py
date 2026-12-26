@@ -1320,6 +1320,119 @@ def _money_missing_decision(facts: ConversationFacts | None = None) -> LunarDeci
     )
 
 
+# CEO Q-20261226-1644-9e5a (2026-12-26): when our partner verification API is down/unavailable,
+# never blame the broker; send one non-blaming holding ack and hand off.
+PARTNER_API_OUTAGE_HOLDING_ACK_BUBBLES = (
+    "ระบบเช็กพาร์ทเนอร์ของเราขัดข้องชั่วคราวครับ",
+    "เดี๋ยวแอดมินเช็กให้แล้วแจ้งกลับครับ",
+)
+PARTNER_API_OUTAGE_HOLDING_ACK = " ".join(PARTNER_API_OUTAGE_HOLDING_ACK_BUBBLES)
+
+# CEO Q-20261226-1644-9e5a (2026-12-26): usage / MT5 connection help & official broker support channels.
+XM_OFFICIAL_SUPPORT_LINE = "@xmsupport"
+EXNESS_OFFICIAL_SUPPORT_KEYWORD = "ติดต่อแอดมิน"
+
+MT5_USAGE_SUPPORT_BUBBLES = (
+    "เดี๋ยวแอดมินช่วยดูให้ทีละขั้นตอนครับ",
+    "แคปหน้าจอส่งมาได้ทุกขั้นตอนครับ ปิดรหัสผ่านไว้ก่อนนะครับ",
+)
+
+USAGE_OR_MT5_ISSUE_RE = re.compile(
+    r"(?:(?:เชื่อม|เชื่อมต่อ|ล็อกอิน|ล็อคอิน|เข้า|ติดตั้ง|ใช้|ใช้งาน)\s*mt\s?[45]\s*"
+    r"(?:ไม่ได้|ไม่เป็น|ไม่ติด|ล่ม|หลุด|ยังไง|อย่างไร)?|"
+    r"mt\s?[45]\s*(?:เชื่อมไม่ได้|เข้าไม่ได้|ล็อกอินไม่ได้|ล็อคอินไม่ได้|ไม่เชื่อม|"
+    r"invalid\s*account|no\s*connection|connection\s*fail(?:ed)?|authorization\s*fail(?:ed)?)|"
+    r"เชื่อมต่อเซิร์ฟเวอร์ไม่ได้|ล็อกอินแอปไม่ได้|ล็อคอินแอปไม่ได้|เข้าแอปเทรดไม่ได้|"
+    r"ใช้งานแอปไม่เป็น|กดเปิดออเดอร์ไม่ได้)",
+    re.IGNORECASE,
+)
+
+DEPOSIT_WITHDRAWAL_SUPPORT_ASK_RE = re.compile(
+    r"(?:(?:ฝาก|ถอน)(?:เงิน)?[^\n]{0,20}(?:ติดต่อ|ทัก|แจ้ง|ซัพพอร์ต|แอดมิน)(?:ใคร|ที่ไหน|ช่องทางไหน|ยังไง|อย่างไร)?|"
+    r"(?:ติดต่อ|ทัก|แจ้ง|ซัพพอร์ต|แอดมิน)[^\n]{0,20}(?:ฝาก|ถอน)(?:เงิน)?|"
+    r"(?:ปัญหา|ติดปัญหา)(?:เรื่อง)?(?:ฝาก|ถอน)(?:เงิน)?)",
+    re.IGNORECASE,
+)
+
+_DEPOSIT_WITHDRAW_NON_SUPPORT_GUARD_RE = re.compile(
+    r"(?:ขั้นต่ำ|ค่าธรรมเนียม|usdt|คริปโต|crypto|เชนไหน|กี่วัน|กี่ชั่วโมง|กี่นาที|เท่าไหร่|เท่าไร|ลิงก์ตัวเอง)",
+    re.IGNORECASE,
+)
+
+
+def build_usage_mt5_support_bubbles() -> tuple[str, ...]:
+    """Step-by-step usage / MT5 connection help (CEO Q-20261226-1644-9e5a)."""
+    return MT5_USAGE_SUPPORT_BUBBLES
+
+
+def build_deposit_withdrawal_support_bubbles(broker: str | None = None) -> tuple[str, ...]:
+    """Official broker support guidance for deposit/withdrawal issues (CEO Q-20261226-1644-9e5a).
+
+    Directs customers to official support, offers a copy-pasteable draft asking only strictly
+    necessary info, and commits to following up on the outcome.
+    """
+    b = str(broker or "").strip().lower()
+    if b == "xm":
+        return (
+            f"เรื่องฝากถอนติดต่อแอดมิน XM ที่ LINE {XM_OFFICIAL_SUPPORT_LINE} ได้โดยตรงครับ",
+            "เดี๋ยวผมร่างข้อความให้คัดลอกส่ง ใช้เฉพาะข้อมูลที่จำเป็นครับ",
+            "ส่งแล้วติดตรงไหนหรือได้ผลยังไง แจ้งผมได้เลยครับ เดี๋ยวตามให้",
+        )
+    if b == "exness":
+        return (
+            f"เรื่องฝากถอนเปิดแชทในแอป Exness พิมพ์ {EXNESS_OFFICIAL_SUPPORT_KEYWORD} ได้เลยครับ",
+            "เดี๋ยวผมร่างข้อความให้คัดลอกส่ง ใช้เฉพาะข้อมูลที่จำเป็นครับ",
+            "ส่งแล้วติดตรงไหนหรือได้ผลยังไง แจ้งผมได้เลยครับ เดี๋ยวตามให้",
+        )
+    return (
+        f"เรื่องฝากถอน XM ทัก LINE {XM_OFFICIAL_SUPPORT_LINE} ครับ",
+        f"ถ้า Exness เปิดแชทในแอปแล้วพิมพ์ {EXNESS_OFFICIAL_SUPPORT_KEYWORD} ได้เลยครับ",
+        "บอกโบรกมาได้ครับ ผมร่างข้อความให้ส่งและตามผลให้ครับ",
+    )
+
+
+def _support_guidance_decision(
+    peer_text: str,
+    facts: ConversationFacts,
+    facts_summary: dict[str, Any],
+) -> LunarDecision | None:
+    """Deterministic support rules under CEO Q-20261226-1644-9e5a (never overrides missing-money escalation)."""
+    if (
+        is_money_missing(peer_text)
+        or _extract_mt5_id(peer_text)
+        or SPONSOR_OR_HUMAN_RE.search(peer_text)
+        or MIGRATION_FAILED_RE.search(peer_text)
+    ):
+        return None
+    if USAGE_OR_MT5_ISSUE_RE.search(peer_text):
+        bubbles = build_usage_mt5_support_bubbles()
+        return LunarDecision(
+            action="reply",
+            stage="kb_mt5_usage_support",
+            reply_text="\n".join(bubbles),
+            bubbles=bubbles,
+            broker=_detect_broker_in_text(peer_text) or (facts.broker or ""),
+            intent=facts.intent or "support",
+            facts=facts_summary,
+        )
+    if (
+        DEPOSIT_WITHDRAWAL_SUPPORT_ASK_RE.search(peer_text)
+        and not _DEPOSIT_WITHDRAW_NON_SUPPORT_GUARD_RE.search(peer_text)
+    ):
+        brk = _detect_broker_in_text(peer_text) or (facts.broker or "")
+        bubbles = build_deposit_withdrawal_support_bubbles(brk or None)
+        return LunarDecision(
+            action="reply",
+            stage="kb_deposit_withdrawal_support",
+            reply_text="\n".join(bubbles),
+            bubbles=bubbles,
+            broker=brk,
+            intent=facts.intent or "support",
+            facts=facts_summary,
+        )
+    return None
+
+
 def _own_team_decision(facts: ConversationFacts | None = None) -> LunarDecision:
     return LunarDecision(
         action="needs_human",
@@ -1695,10 +1808,12 @@ def plan_lunar_turn(
                 mt5_id=latest_mt5,
                 facts=facts_summary,
             )
-        # Partner API unavailable / dry-run -> hand off for verification without faking confirmation
+        # Partner API unavailable / dry-run -> hand off with our-side holding ack (CEO Q-20261226-1644-9e5a)
         return LunarDecision(
             action="needs_human",
             stage="stage4_verify_pending_api",
+            reply_text="\n".join(PARTNER_API_OUTAGE_HOLDING_ACK_BUBBLES),
+            bubbles=PARTNER_API_OUTAGE_HOLDING_ACK_BUBBLES,
             reason=f"verify_mt5:{facts.broker}:{latest_mt5}",
             broker=facts.broker,
             intent=facts.intent or "rebate",
@@ -2021,6 +2136,10 @@ def plan_lunar_turn(
             intent=facts.intent or "rebate",
             facts=facts_summary,
         )
+
+    support_decision = _support_guidance_decision(peer_text, facts, facts_summary)
+    if support_decision is not None:
+        return support_decision
 
     # 6b. Untaught-question escalation guard (CEO 2026-12-18):
     # Never guess and never loop-repeat a funnel stage when the peer asks a question or raises a
@@ -2465,6 +2584,11 @@ def plan_lunar_turn_or_agno(
     )
     if kb_decision is not None:
         return kb_decision
+    support_decision = _support_guidance_decision(
+        peer_text, kb_facts, {"intent": kb_facts.intent, "broker": kb_facts.broker, "had_admin_turn": had_admin_turn}
+    )
+    if support_decision is not None:
+        return support_decision
 
     eff_url = (
         agno_url
