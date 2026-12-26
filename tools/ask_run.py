@@ -981,6 +981,8 @@ CARD_TEMPLATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "spend": (("title", "use", "cap", "left_after"), ("unit", "balance", "provider", "bar_pct", "bar_fill_pct")),
     "reply": (("customer_msg", "reply_text", "recipient", "count"), ("channel",)),
     "post": (("title", "channel", "when", "hashtags"), ("duration", "media_url")),
+    "copy_post": (("title", "channel", "episode", "timing_post", "caption_text"), ("publish_id", "media_url")),
+    "client_copy": (("title", "client_name", "episode", "video_drive_url", "cover_drive_url", "copy_text"), ("media_url",)),
     "review": (("title", "duration", "checks"), ("media_url", "round")),
     "pick": (("options",), ("recommended", "note", "title")),
     "ask": (("title", "options"), ("recommended", "note")),
@@ -994,6 +996,71 @@ CARD_TEMPLATES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "readonly": (("title", "duration"), ("note",)),
     "custom": (("title", "pieces", "reason"), ()),
 }
+DELIVERY_MODES = ("wake", "quiet")
+COPY_POST_CAPTION_MAX = 2200
+CLIENT_COPY_TEXT_MAX = 1500
+CLIENT_COPY_URL_MAX = 500
+CLIENT_COPY_FILLER_PHRASES = (
+    "คลิปเสร็จแล้ว",
+    "ส่งคลิปให้ตรวจ",
+    "ส่งงานครับ",
+    "ส่งงานค่ะ",
+    "แก้ไขเรียบร้อย",
+    "สวัสดีครับ",
+    "สวัสดีค่ะ",
+    "รบกวนตรวจ",
+    "ฝากตรวจ",
+    "ขอบคุณครับ",
+    "ขอบคุณค่ะ",
+)
+_EP_RANGE_RE = re.compile(r"\bEP\.?\s*\d{1,4}\s*(?:[-–,/]|to|ถึง)\s*(?:EP\.?\s*)?\d{1,4}\b", re.IGNORECASE)
+_EP_NUM_RE = re.compile(r"\bEP\.?\s*(\d{1,4})\b", re.IGNORECASE)
+
+
+def check_client_copy_fields(fields: dict[str, Any]) -> None:
+    """Validate client_copy Code Gates (1 EP = 1 card, zero conversational filler, valid https Drive URLs)."""
+    for url_key in ("video_drive_url", "cover_drive_url"):
+        val = fields.get(url_key)
+        if not isinstance(val, str) or not val.strip().startswith("https://") or len(val.strip()) > CLIENT_COPY_URL_MAX:
+            raise Refused(
+                f"invalid_template_field: {url_key} must be an https:// URL up to {CLIENT_COPY_URL_MAX} chars"
+            )
+    copy_text = fields.get("copy_text")
+    if not isinstance(copy_text, str) or not copy_text.strip() or len(copy_text) > CLIENT_COPY_TEXT_MAX:
+        raise Refused(f"invalid_template_field: copy_text must be 1..{CLIENT_COPY_TEXT_MAX} chars")
+    episode = str(fields.get("episode") or "")
+    for field_name, text in (("episode", episode), ("copy_text", copy_text)):
+        if _EP_RANGE_RE.search(text):
+            raise Refused(
+                f"multi_ep_not_allowed: {field_name} contains an episode range (strict rule: 1 EP = 1 card)"
+            )
+        ep_nums = {int(n) for n in _EP_NUM_RE.findall(text)}
+        if len(ep_nums) >= 2:
+            raise Refused(
+                f"multi_ep_not_allowed: {field_name} references {len(ep_nums)} distinct episodes "
+                "(strict rule: 1 EP = 1 card)"
+            )
+    for phrase in CLIENT_COPY_FILLER_PHRASES:
+        if phrase in copy_text:
+            raise Refused(
+                f"conversational_filler_in_copy_text: remove conversational filler {phrase!r}; "
+                "copy_text holds only pure EP/Title and Drive links"
+            )
+
+
+def resolve_delivery(args: argparse.Namespace) -> str | None:
+    """Return explicit delivery mode ('wake'|'quiet') or None when omitted."""
+    raw = getattr(args, "delivery", None)
+    quiet_flag = bool(getattr(args, "quiet", False))
+    if raw is not None and raw != "" and raw not in DELIVERY_MODES:
+        raise Refused(f"invalid_delivery: --delivery must be one of {', '.join(DELIVERY_MODES)} (got {raw!r})")
+    if quiet_flag and raw == "wake":
+        raise Refused("invalid_delivery: pass --quiet or --delivery wake, not both")
+    if quiet_flag:
+        return "quiet"
+    if raw in DELIVERY_MODES:
+        return str(raw)
+    return None
 
 
 def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict[str, Any] | None]:
@@ -1023,6 +1090,14 @@ def validate_card_template(template: Any, fields: Any) -> tuple[str | None, dict
         val = fields.get(req)
         if val is None or val == "":
             raise Refused(f"missing_template_field: {req} (required for {template})")
+    if template == "copy_post":
+        cap = fields.get("caption_text")
+        if not isinstance(cap, str) or not cap.strip() or len(cap) > COPY_POST_CAPTION_MAX:
+            raise Refused(
+                f"invalid_template_field: caption_text must be 1..{COPY_POST_CAPTION_MAX} chars"
+            )
+    if template == "client_copy":
+        check_client_copy_fields(fields)
     if template == "custom":
         if not isinstance(fields.get("reason"), str) or not fields["reason"].strip():
             raise Refused("missing_template_field: reason (required for custom)")
@@ -1101,6 +1176,9 @@ def build_payload(args: argparse.Namespace, script_args: list[str],
     if tpl_name is not None:
         payload["template"] = tpl_name
         payload["fields"] = tpl_fields
+    delivery = resolve_delivery(args)
+    if delivery is not None:
+        payload["delivery"] = delivery
     spent = build_spend(_spend_from_args(args), getattr(args, "no_spend", None),
                         payload.get("command") or "", argv=argv,
                         lane=getattr(args, "lane", None),
@@ -1278,6 +1356,9 @@ def build_question(args: argparse.Namespace, env: dict | None = None) -> dict:
     if tpl_name is not None:
         body["template"] = tpl_name
         body["fields"] = tpl_fields
+    delivery = resolve_delivery(args)
+    if delivery is not None:
+        body["delivery"] = delivery
     return body
 
 
@@ -2010,9 +2091,9 @@ def check_media(body: dict, args: argparse.Namespace) -> None:
         raise Refused(f"invalid_pick: --pick is one or many (got {str(pick)[:20]!r})")
     if n == 1 and pick == "many":
         raise Refused("invalid_pick: one item has nothing to pick many of; use --pick one or leave it out")
-    if n >= 2 and pick is None:
+    if n >= 2 and pick is None and body.get("template") != "review":
         raise Refused(f"pick_required: {n} items need --pick one (he taps one) or --pick many (he ticks any)")
-    if n >= 2 and options:
+    if n >= 2 and options and body.get("template") != "review":
         raise Refused("options_not_allowed: a card with 2 or more items has no options; the items are "
                       "the choices (A, B, C ...)")
     if not options and args.recommended is not None:
@@ -3635,9 +3716,13 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-spend", metavar="REASON",
                     help="the command looks like spend but is not (e.g. a balance read); shown on the card")
     c.add_argument("--template", choices=tuple(CARD_TEMPLATES),
-                   help="fixed Run card layout id (14 templates + custom)")
+                   help="fixed Run card layout id (16 templates + custom)")
     c.add_argument("--fields", metavar="JSON",
                    help="JSON object of structured fields matching --template")
+    c.add_argument("--delivery", choices=DELIVERY_MODES,
+                   help="callback wake mode: wake (default) or quiet (fyi receipt, no wake)")
+    c.add_argument("--quiet", action="store_true",
+                   help="shorthand for --delivery quiet (normal completion queues quietly)")
     c.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
     c.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
 
@@ -3679,9 +3764,13 @@ def _parser() -> argparse.ArgumentParser:
     q.add_argument("--project", help="project name shown on the sender pill (e.g. CnDrama)")
     q.add_argument("--lane", help="C-level lane shown on the sender pill (cto | cmo | coo | cfo | cgo)")
     q.add_argument("--template", choices=tuple(CARD_TEMPLATES),
-                   help="fixed Run card layout id (14 templates + custom)")
+                   help="fixed Run card layout id (16 templates + custom)")
     q.add_argument("--fields", metavar="JSON",
                    help="JSON object of structured fields matching --template")
+    q.add_argument("--delivery", choices=DELIVERY_MODES,
+                   help="callback wake mode: wake (default) or quiet (fyi receipt, no wake)")
+    q.add_argument("--quiet", action="store_true",
+                   help="shorthand for --delivery quiet (normal Confirm queues quietly)")
     q.add_argument("--dry-run", action="store_true", help="print the JSON body, send nothing")
     q.add_argument("--json", action="store_true", help="print the hub's answer as JSON")
 

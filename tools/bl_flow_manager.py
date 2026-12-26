@@ -57,7 +57,7 @@ _REPO_CANDIDATE = Path(__file__).resolve().parents[1]
 AGENTS_CORE = _REPO_CANDIDATE if (_REPO_CANDIDATE / 'tools' / 'poster_smart_queue.py').is_file() else Path('/opt/MoonieXHQ/Agents/Core')
 if str(AGENTS_CORE) not in sys.path:
     sys.path.insert(0, str(AGENTS_CORE))
-from lib.telegram_out import send_media_to_ceo, send_to_ceo
+from lib.telegram_out import send_to_ceo
 from tools.poster_smart_queue import (
     ASK_AGAIN_DATE_OPTIONS,
     BANGKOK_TZ,
@@ -246,6 +246,9 @@ def get_db() -> sqlite3.Connection:
         ('date_confirm_card_id', "TEXT DEFAULT ''"),
         ('rerender_woken_for_date', "TEXT DEFAULT ''"),
         ('tiktok_notified', 'INTEGER DEFAULT 0'),
+        ('stage3_card_id', "TEXT DEFAULT ''"),
+        ('stage1_note', "TEXT DEFAULT ''"),
+        ('stage1_comment_images', "TEXT DEFAULT ''"),
     ]
     for col_name, col_spec in migrations:
         if col_name not in cols:
@@ -497,6 +500,7 @@ def enrich_episode_for_api(row: dict, sched: dict | None, active_used: int) -> d
     out['active_slots_used'] = active_used
     out['slot_summary_th'] = build_slot_summary_for_row(row)
     out['publish_id'] = pub_id or None
+    out['stage3_card_id'] = str(row.get('stage3_card_id') or '').strip() or None
     out['tiktok_draft_delivered'] = bool(pub_id)
     if should_cross_publish_ytfb(row) and slot_ts > now_f:
         out['ytfb_scheduled_bkk'] = slot_bkk_str or ts_to_thai_bkk(slot_ts)
@@ -553,7 +557,7 @@ def send_mooniex_poster_gmail(
         subject = f'พร้อมโพสต์! [{channel_name}] {ep_disp} {title}'
     lines = [
         f'ช่อง: {channel_name} (@{account})',
-        f'คลิป: {ep_disp} — {title}',
+        f'คลิป: {ep_disp} - {title}',
         f'กำหนดลง: {date_label}',
     ]
     if recommended_slot_bkk:
@@ -566,10 +570,13 @@ def send_mooniex_poster_gmail(
             ytfb_parts.append(f'YouTube ({yt_url})')
         if fb_url:
             ytfb_parts.append(f'Facebook ({fb_url})')
-        lines.append('สถานะ Auto-Post YT/FB: โพสต์อัตโนมัติเรียบร้อย — ' + ' · '.join(ytfb_parts))
+        lines.append('สถานะ Auto-Post YT/FB: โพสต์อัตโนมัติเรียบร้อย - ' + ' | '.join(ytfb_parts))
     elif ytfb_deferred_bkk:
         lines.append(f'สถานะ Auto-Post YT/FB: รอโพสต์อัตโนมัติตามคิว {ytfb_deferred_bkk} น.')
-    lines.append('สถานะ TikTok: ส่ง Video เข้า TikTok Draft + ส่งปกและ Description ล้วน (4 #tags) ใน Telegram แล้ว')
+    if card_id:
+        lines.append(f'สถานะ TikTok: ส่ง Video เข้า TikTok Draft แล้ว | คัดลอกโพสต์และปกได้ที่ https://terminal.mooniex.com/run#{card_id}')
+    else:
+        lines.append('สถานะ TikTok: ส่ง Video เข้า TikTok Draft แล้ว')
     body = '\n'.join(lines)
 
     thread_id = card_id or f'POSTER-{account}-{ep_disp}-{int(time.time())}'
@@ -616,8 +623,71 @@ def send_mooniex_poster_gmail(
 _STAGE1_LOCK = threading.RLock()
 
 
+def resolve_cmo_active_box() -> str:
+    """Resolve CMO active mailbox name from state/locks/cmo-active (empty string if missing)."""
+    p = AGENTS_CORE / 'state' / 'locks' / 'cmo-active'
+    if not p.is_file() or p.is_symlink():
+        return ''
+    try:
+        raw = p.read_text(encoding='utf-8').strip()
+    except OSError:
+        return ''
+    if not raw:
+        return ''
+    return raw if raw.startswith('cmo-') else f'cmo-{raw}'
+
+
+def format_timing_post_th(row: dict, now_dt: datetime | None = None) -> str:
+    """Short Thai target-time badge for Stage 3 copy_post card (e.g. 'ลง 16:00 น.', 'ลง 19 ธ.ค. 16:00 น.', 'ลงวันนี้ทันที')."""
+    slot_ts = float(row.get('scheduled_slot_ts') or 0.0)
+    app_mode = str(row.get('approval_mode') or '').strip()
+    if slot_ts <= 0:
+        return 'ลงวันนี้ทันที'
+    cur = now_dt or now_bkk()
+    dt_bkk = datetime.fromtimestamp(slot_ts, tz=BANGKOK_TZ)
+    if dt_bkk.date() == cur.date():
+        if app_mode == 'urgent' and slot_ts <= cur.timestamp():
+            return 'ลงวันนี้ทันที'
+        return f'ลง {dt_bkk.strftime("%H:%M")} น.'
+    return f'ลง {dt_bkk.day} {THAI_MONTHS[dt_bkk.month]} {dt_bkk.strftime("%H:%M")} น.'
+
+
+def build_stage3_caption_text(row: dict) -> str:
+    """Combine Title + Description + 4 Hashtags cleanly (max 2200 chars, no duplicate title)."""
+    title = str(row.get('title') or '').strip()
+    desc = str(row.get('description') or '').strip()
+    if title and desc and not desc.startswith(title):
+        combined = f'{title}\n\n{desc}'
+    else:
+        combined = desc or title
+    return combined[:2200]
+
+
+def build_stage1_why(row: dict) -> str:
+    """Format Title + Description + 4 Hashtags in <=4 lines of <=90 chars for Stage 1 review card."""
+    title = str(row.get('title') or '').strip()[:88]
+    desc = str(row.get('description') or '').strip()
+    tags = re.findall(r'#[A-Za-z0-9_\u0E00-\u0E7F]+', desc)
+    tags_line = ' '.join(tags[:4])[:88]
+    body_lines = [
+        ln.strip() for ln in desc.splitlines()
+        if ln.strip() and not ln.strip().startswith('#')
+    ]
+    desc_text = ' '.join(body_lines)
+    if desc_text.startswith(title):
+        desc_text = desc_text[len(title):].strip()
+    out = [title] if title else []
+    if desc_text:
+        out.append(desc_text[:88])
+        if len(desc_text) > 88:
+            out.append(desc_text[88:176])
+    if tags_line:
+        out.append(tags_line)
+    return '\n'.join(out[:4]) or title
+
+
 def raise_stage1_card(row: dict) -> str:
-    """Raise the 4-Option Final Video Review Card (CEO Q-20261217-2137-16e7)."""
+    """Raise the 4-Option Final Video Review Card with BOTH video and cover attached (O-20261226-1936-a1a1)."""
     ep = row['ep']
     account = row.get('account') or 'black_liquidity'
     project = re.sub(r'[^A-Za-z0-9_-]+', '', row.get('project') or 'BlackLiquidity') or 'BlackLiquidity'
@@ -625,9 +695,15 @@ def raise_stage1_card(row: dict) -> str:
     ep_disp = format_ep_label(ep)
     sdate = row['short_date']
     vpath = QUEUE_DIR / row['video_file']
+    cpath = QUEUE_DIR / row['cover_file']
     if not vpath.is_file():
         raise FileNotFoundError(f'Missing video file: {vpath}')
 
+    review_fields = {
+        'title': str(row['title'])[:120],
+        'duration': sdate,
+        'checks': ['Video + Cover attached', '4 hashtags validated'],
+    }
     env = os.environ.copy()
     env['AGY_NO_WATCH'] = '1'
     env['RUN_INBOX_URL'] = 'https://terminal.mooniex.com:8443'
@@ -638,19 +714,25 @@ def raise_stage1_card(row: dict) -> str:
         '--role', 'project_head',
         '--project', project,
         '--lane', 'cmo',
+        '--template', 'review',
+        '--fields', json.dumps(review_fields, ensure_ascii=False),
         '--what', f'ตรวจคลิป [{ch_name}] {ep_disp} ({sdate})'[:40],
         '--does', 'เลือกโหมดโพสต์: ทันทีวันนี้ / ต่อคิว 16:00 น. / พิมพ์เลขวัน 1-31'[:70],
-        '--impact', 'YT/FB ยิง API ตามสล็อต · TikTok ส่ง Draft + ปก/Desc เข้า Telegram'[:70],
+        '--impact', 'YT/FB ยิง API ตามสล็อต | TikTok ส่ง Draft + การ์ดคัดลอกโพสต์ /run'[:70],
         '--question', f'ตรวจคลิป [{ch_name}] {ep_disp} ({sdate}): เลือกโหมดอนุมัติโพสต์ได้เลยครับ'[:88],
         '--media', str(vpath),
+    ]
+    if cpath.is_file():
+        cmd.extend(['--media', str(cpath)])
+    cmd.extend([
         '--option', REVIEW_CARD_OPTIONS[0],
         '--option', REVIEW_CARD_OPTIONS[1],
         '--option', REVIEW_CARD_OPTIONS[2],
         '--option', REVIEW_CARD_OPTIONS[3],
         '--recommended', '2',
-        '--why', str(row['title'])[:85],
+        '--why', build_stage1_why(row),
         '--expires-h', '168',
-    ]
+    ])
     last_err = ''
     with _STAGE1_LOCK:
         for attempt in range(3):
@@ -665,6 +747,127 @@ def raise_stage1_card(row: dict) -> str:
     if not m:
         raise RuntimeError(f'No Q-id in ask_run output: {proc.stdout}')
     return m.group(1)
+
+
+def raise_stage3_copy_post_card(row: dict, pub_id: str, timing_post: str) -> str:
+    """Create quiet Stage 3 `copy_post` card on /run BEFORE cover file cleanup (Q-20261226-1225-9c93 / 78b1)."""
+    ep = row['ep']
+    account = row.get('account') or 'black_liquidity'
+    project = re.sub(r'[^A-Za-z0-9_-]+', '', row.get('project') or 'BlackLiquidity') or 'BlackLiquidity'
+    ch_name = channel_display_name(row)
+    ep_disp = format_ep_label(ep)
+    cpath = QUEUE_DIR / row['cover_file']
+    cmo_box = resolve_cmo_active_box() or (row.get('wake_box') or '').strip() or session_for_ep(account, ep)
+    req_role = 'cmo' if cmo_box.startswith('cmo-') else 'project_head'
+
+    fields: dict[str, str] = {
+        'title': str(row['title'])[:120],
+        'channel': ch_name,
+        'episode': ep_disp,
+        'timing_post': timing_post,
+        'caption_text': build_stage3_caption_text(row),
+    }
+    if pub_id:
+        fields['publish_id'] = pub_id
+
+    env = os.environ.copy()
+    env['AGY_NO_WATCH'] = '1'
+    env['RUN_INBOX_URL'] = 'https://terminal.mooniex.com:8443'
+    cmd = [
+        'bash', ORG_PYTHON, ASK_RUN, 'ask',
+        '--host', 'contabo',
+        '--session', cmo_box,
+        '--role', req_role,
+        '--project', project,
+        '--lane', 'cmo',
+        '--template', 'copy_post',
+        '--fields', json.dumps(fields, ensure_ascii=False),
+        '--quiet',
+        '--what', f'โพสต์ [{ch_name}] {ep_disp} ({timing_post})'[:40],
+        '--does', 'บันทึกรูปปก + คัดลอกข้อความโพสต์ TikTok แล้วกดยืนยัน'[:70],
+        '--impact', 'ยืนยันโพสต์แล้วปิดการ์ดแบบเงียบ ไม่ปลุก CMO'[:70],
+        '--question', f'พร้อมโพสต์ [{ch_name}] {ep_disp} ({timing_post})'[:88],
+        '--why', str(row['title'])[:85],
+        '--expires-h', '168',
+    ]
+    if cpath.is_file():
+        cmd.extend(['--media', str(cpath)])
+    else:
+        cmd.extend(['--option', 'ยืนยันโพสต์แล้ว', '--option', 'ยังไม่โพสต์ตอนนี้', '--recommended', '1'])
+
+    with _STAGE1_LOCK:
+        proc = subprocess.run(cmd, cwd=str(AGENTS_CORE), env=env, text=True, capture_output=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f'ask_run stage3 copy_post failed ({proc.returncode}): {proc.stderr} {proc.stdout}')
+    m = re.search(r'\b(Q-\d{8}-\d{4}-[0-9a-f]{4})\b', proc.stdout)
+    if not m:
+        raise RuntimeError(f'No Q-id in ask_run stage3 output: {proc.stdout}')
+    return m.group(1)
+
+
+def wake_cmo_stage2_outcome(
+    row: dict,
+    *,
+    ok: bool,
+    publish_id: str = '',
+    stage3_card_id: str = '',
+    timing_post: str = '',
+    error: str = '',
+) -> None:
+    """Wake CMO (and distinct wake_box) immediately on Stage 2 TikTok Draft OK or FAIL."""
+    account = (row.get('account') or 'black_liquidity').strip().lower()
+    ch_name = channel_display_name(row)
+    ep_disp = format_ep_label(row['ep'])
+    cmo_box = resolve_cmo_active_box()
+    wake_box = (row.get('wake_box') or '').strip()
+
+    targets: list[str] = []
+    for box in (cmo_box, wake_box):
+        if box and box not in targets:
+            targets.append(box)
+
+    if ok:
+        lines = [
+            f'[MoonieX Poster STAGE2 DRAFT OK | {ch_name} {ep_disp}]',
+            f'account: @{account}',
+            f'publish_id: {publish_id}',
+            f'stage3_card_id: {stage3_card_id} (https://terminal.mooniex.com/run#{stage3_card_id})',
+            f'timing_post: {timing_post}',
+        ]
+        s1_note = str(row.get('stage1_note') or '').strip()
+        if s1_note:
+            lines.append(f'stage1_ceo_note: {s1_note}')
+        s1_imgs = str(row.get('stage1_comment_images') or '').strip()
+        if s1_imgs:
+            lines.append(f'stage1_comment_images: {s1_imgs}')
+        msg = '\n'.join(lines)
+    else:
+        msg = '\n'.join([
+            f'[MoonieX Poster STAGE2 DRAFT FAIL | {ch_name} {ep_disp}]',
+            f'account: @{account}',
+            f'error: {error}',
+            'action: please inspect, fix, and resubmit via tools/mooniex_poster.py',
+        ])
+
+    for box in targets:
+        role, sep, sid = box.partition('-')
+        if sep and role and sid:
+            try:
+                from lib import mailbox
+                mailbox.send(role, sid, msg, 'poster-daemon', 'stage2', kind='blocker', prio='urgent')
+            except Exception as exc:
+                print(f'[poster] stage2 mailbox send error ({box}): {exc}', flush=True)
+            try:
+                from tools import send_to_cxo
+                send_to_cxo._attempt_wake(role, sid, 'POSTER-STAGE2')
+            except Exception as exc:
+                print(f'[poster] stage2 wake error ({box}): {exc}', flush=True)
+
+    if wake_box or (row.get('wake_target') or '').strip():
+        try:
+            _send_agy_message(row, msg)
+        except Exception as exc:
+            print(f'[poster] stage2 agy wake error: {exc}', flush=True)
 
 
 def raise_date_confirm_card(row: dict, question_text: str, why_text: str) -> str:
@@ -935,13 +1138,23 @@ def complete_delivery_and_clean(qcon: sqlite3.Connection, row: dict, pub_id: str
     if (not should_cross_publish_ytfb(row)) or (not is_future_slot):
         ensure_ytfb_cross_publish(qcon, row)
 
-    # 3. Send Cover + 100% PURE 4-Hashtag Description to Telegram + MoonieX Poster Gmail ONCE (idempotent)
+    # 3. Create Stage 3 /run copy_post (--quiet) card BEFORE file cleanup, send Gmail, and wake CMO ONCE (idempotent)
     already_notified = bool(int(row.get('tiktok_notified') or 0))
     if not already_notified:
-        print(f'[poster] {account}/{ep}: TikTok upload OK ({pub_id}) -> Telegram Pure Cover+Desc + MoonieX Poster Gmail', flush=True)
-        if cpath.is_file():
-            tg_res = send_media_to_ceo(cpath, caption=row['description'])
-            print(f'[poster] {account}/{ep}: Telegram result: {tg_res}', flush=True)
+        timing_post = format_timing_post_th(row, datetime.fromtimestamp(now_f, tz=BANGKOK_TZ))
+        stage3_card_id = str(row.get('stage3_card_id') or '').strip()
+        if not stage3_card_id:
+            stage3_card_id = raise_stage3_copy_post_card(row, pub_id, timing_post)
+            qcon.execute(
+                'UPDATE bl_episodes SET stage3_card_id=?, updated_at=? WHERE account=? AND ep=?',
+                (stage3_card_id, now_iso(), account, ep),
+            )
+            qcon.commit()
+            row['stage3_card_id'] = stage3_card_id
+        print(
+            f'[poster] {account}/{ep}: TikTok upload OK ({pub_id}) -> Stage 3 copy_post {stage3_card_id} + Gmail + wake CMO (Telegram retired)',
+            flush=True,
+        )
 
         slot_summary = build_slot_summary_for_row(row)
         s_date = str(row.get('slot_date_bkk') or '').strip()
@@ -965,10 +1178,17 @@ def complete_delivery_and_clean(qcon: sqlite3.Connection, row: dict, pub_id: str
             ytfb_deferred_bkk=deferred_ytfb,
             yt_url=str(row.get('yt_url') or ''),
             fb_url=str(row.get('fb_url') or ''),
-            card_id=None,
+            card_id=stage3_card_id,
             replace_card_mail=False,
         )
         print(f'[poster] {account}/{ep}: MoonieX Poster Gmail result: {mail_res}', flush=True)
+        wake_cmo_stage2_outcome(
+            row,
+            ok=True,
+            publish_id=pub_id,
+            stage3_card_id=stage3_card_id,
+            timing_post=timing_post,
+        )
         qcon.execute(
             'UPDATE bl_episodes SET tiktok_notified=1, updated_at=? WHERE account=? AND ep=?',
             (now_iso(), account, ep),
@@ -1341,19 +1561,23 @@ def execute_due_scheduled_episode(qcon: sqlite3.Connection, row: dict) -> None:
         qcon.commit()
     else:
         next_ts = time.time() + 300.0
+        err_sig = detail[-240:]
         qcon.execute(
             'UPDATE bl_episodes SET state=?, next_retry_ts=?, updated_at=? WHERE account=? AND ep=?',
             ('SCHEDULED_SLOT', next_ts, now_iso(), account, ep),
         )
         qcon.commit()
-        send_to_ceo(f'⚠️ ส่ง TikTok Draft [{ch_name}] {ep} ติดข้อผิดพลาดชั่วคราว (จะลองใหม่อัตโนมัติใน 5 นาที): {detail[-180:]}')
+        wake_cmo_stage2_outcome(row, ok=False, error=err_sig)
+        send_to_ceo(f'ส่ง TikTok Draft [{ch_name}] {ep} ติดข้อผิดพลาด (จะลองใหม่อัตโนมัติใน 5 นาที): {err_sig}')
 
 
 def fetch_question_row(con_ro: sqlite3.Connection, qid: str) -> dict | None:
     if not qid:
         return None
+    cols = {r[1] for r in con_ro.execute('PRAGMA table_info(run_questions)').fetchall()}
+    extra_sel = ', comment_images' if 'comment_images' in cols else ''
     r = con_ro.execute(
-        'SELECT id, status, answer_choice, answer_label, answer_text, answered_at FROM run_questions WHERE id = ?',
+        f'SELECT id, status, answer_choice, answer_label, answer_text, answered_at{extra_sel} FROM run_questions WHERE id = ?',
         (qid,),
     ).fetchone()
     return dict(r) if r else None
@@ -1603,6 +1827,19 @@ def tick_once() -> None:
                 if not q:
                     continue
                 if q['status'] == 'answered':
+                    s1_note = (q.get('answer_text') or '').strip()
+                    s1_imgs_raw = q.get('comment_images')
+                    s1_imgs = (
+                        s1_imgs_raw if isinstance(s1_imgs_raw, str)
+                        else json.dumps(s1_imgs_raw, ensure_ascii=False) if s1_imgs_raw else ''
+                    )
+                    qcon.execute(
+                        'UPDATE bl_episodes SET stage1_note=?, stage1_comment_images=?, updated_at=? WHERE account=? AND ep=?',
+                        (s1_note, s1_imgs, now_iso(), account, ep),
+                    )
+                    qcon.commit()
+                    row['stage1_note'] = s1_note
+                    row['stage1_comment_images'] = s1_imgs
                     decision = parse_review_card_decision(q, True)
                     if decision.action == 'revision':
                         qcon.execute(
@@ -1760,11 +1997,12 @@ def tick_once() -> None:
                 else:
                     next_ts = time.time() + FALLBACK_BACKOFF_S
                     if 'spam_risk_too_many_pending_share' not in detail:
-                        err_sig = detail[-140:]
+                        err_sig = detail[-240:]
                         prev_note = (qrow.get('revision_note') or '').strip()
                         if prev_note != err_sig:
                             qcon.execute('UPDATE bl_episodes SET revision_note=? WHERE account=? AND ep=?', (err_sig, acc, ep))
-                            send_to_ceo(f'⚠️ [MoonieX Poster Alert] คิว @{acc} ({ep}) พบข้อผิดพลาดที่ไม่ใช่โควต้าเต็ม:\n{err_sig}')
+                            wake_cmo_stage2_outcome(qrow, ok=False, error=err_sig)
+                            send_to_ceo(f'[MoonieX Poster Alert] คิว @{acc} ({ep}) พบข้อผิดพลาดที่ไม่ใช่โควต้าเต็ม:\n{err_sig}')
                     qcon.execute(
                         'UPDATE bl_episodes SET state=?, next_retry_ts=?, updated_at=? WHERE account=? AND ep=?',
                         ('QUEUED_FOR_TIKTOK_SLOT', next_ts, now_iso(), acc, ep),

@@ -117,13 +117,22 @@ pipes:
     probe: ["python3", "tools/mypasakon_engine.py", "--help"]
     known_faults: ""
 
+  - id: client-copy-card
+    name: Client Delivery Copy Card (/run quiet)
+    owner_lane: cmo
+    tool: tools/client_copy_card.py
+    card: question
+    status: working
+    probe: ["python3", "tools/client_copy_card.py", "--help"]
+    known_faults: ""
+
   - id: cmo-telegram-cover-push
     name: Telegram cover and description push from Contabo
     owner_lane: cmo
     tool: ""
     card: post
     status: missing
-    known_faults: "Not built yet"
+    known_faults: "Retired by O-20261226-1936-a1a1; use Stage 3 /run copy_post card"
 
   # --- COO pipes (to be extended from registry v2) ---
   - id: coo-care-approved-reply
