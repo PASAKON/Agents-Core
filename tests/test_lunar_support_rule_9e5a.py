@@ -368,3 +368,28 @@ def test_send_reply_guards_dry_run_stale_after_and_idempotency(tmp_path: Path, m
                 env={"BL_DM_LIVE": "1"},
             )
         assert len(b_live.calls) == 1
+
+
+def test_lock_refusal_does_not_use_up_the_single_attempt(tmp_path, monkeypatch) -> None:
+    class LockedBrowser:
+        dry_run = False
+
+        def _acquire_home_lock(self):
+            raise ValueError("owner must be a session or task id")
+
+        def reply_conversation(self, *_a, **_k):
+            raise AssertionError("must not send without the browser lock")
+
+    monkeypatch.setattr(cli, "check_live_gate", lambda *_a, **_k: (True, ""))
+    with pytest.raises(ValueError, match="owner must be"):
+        cli.run_approved_reply(
+            channel=cli.DEFAULT_CHANNEL if hasattr(cli, "DEFAULT_CHANNEL") else __import__("tools.bl_dm.channel", fromlist=["x"]).DEFAULT_CHANNEL,
+            state_dir=tmp_path, ledger=None, browser=LockedBrowser(), conv_id="0:1:2:3", handle="x",
+            after=None, bubbles=["สวัสดีครับ"], live=True, from_run_card=True,
+        )
+    assert not list((tmp_path / "approved_replies").glob("*")) if (tmp_path / "approved_replies").exists() else True
+
+
+def test_card_command_names_a_lock_owner() -> None:
+    cmd = cli.build_send_reply_command(channel_slug="black_liquidity", conv_id="0:1:2:3", handle="x", after=None, bubbles=["ok"])
+    assert "ORG_SESSION_ID=run-card-bl-dm" in cmd and "--lock-wait=240" in cmd

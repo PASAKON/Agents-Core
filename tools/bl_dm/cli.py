@@ -1084,7 +1084,7 @@ _DM_HOLDING_ACK_RE = re.compile(
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
 APPROVED_REPLY_MAX_BUBBLES = 6
 APPROVED_REPLY_MAX_CHARS = 300
-APPROVED_REPLY_CARD_TIMEOUT_S = 300
+APPROVED_REPLY_CARD_TIMEOUT_S = 900
 
 
 def check_approved_reply_args(
@@ -1188,8 +1188,9 @@ def build_send_reply_command(
         words.append("--allow-after-out")
     for b in bubbles:
         words.append(f"--bubble={b}")
-    words.extend(["--live", "--from-run-card"])
-    return f"cd {REPO_ROOT} && BL_DM_LIVE=1 " + " ".join(shlex.quote(w) for w in words)
+    words.extend(["--lock-wait=240", "--live", "--from-run-card"])
+    # A Run card has no session of its own; without an owner id the browser lock refuses it.
+    return f"cd {REPO_ROOT} && BL_DM_LIVE=1 ORG_SESSION_ID=run-card-bl-dm " + " ".join(shlex.quote(w) for w in words)
 
 
 def _fit_card_text(text: str, limit: int) -> str:
@@ -1316,6 +1317,10 @@ def run_approved_reply(
             ),
         }
 
+    # Take the browser lock first: a lock refusal sends nothing, so it must not use up the single attempt.
+    acquire = getattr(browser, "_acquire_home_lock", None)
+    if callable(acquire):
+        acquire()
     claim_approved_reply(key, state_dir)
     send_res = (
         browser.reply_conversation(cid, parts, folder=folder, allow_after_out=allow_after_out)
