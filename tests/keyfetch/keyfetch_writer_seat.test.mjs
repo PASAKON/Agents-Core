@@ -48,7 +48,7 @@ test('dry run prints complete plan without writes', async () => {
   assert.equal(writes(f).length, 0);
   assert.match(f.lines.join('\n'), /after=5 cap=5/);
   assert.match(f.lines.join('\n'), /create org role=no-access/);
-  assert.equal(f.lines.filter(l => l.includes('role=member')).length, 3);
+  assert.equal(f.lines.filter(l => l.includes('role=member')).length, projects.length);
   if (process.env.SEAT_SAMPLE) console.log(f.lines.join('\n'));
 });
 test('go revokes and deletes setup before no-access create, then attaches and adds member', async () => {
@@ -59,8 +59,8 @@ test('go revokes and deletes setup before no-access create, then attaches and ad
   assert.equal(w[2].path, '/api/v1/identities');
   assert.deepEqual(w[2].body, { name: 'keyfetch-writer', organizationId: 'org-long-123456789', role: 'no-access' });
   assert.deepEqual(w[3].body, { accessTokenTTL: 3600, accessTokenMaxTTL: 3600 }, 'attach sets a one-hour token, not the 30-day default');
-  assert.equal(w.length, 7);
-  assert.equal(w.filter(c => c.body?.role === 'member').length, 3);
+  assert.equal(w.length, 4 + projects.length);
+  assert.equal(w.filter(c => c.body?.role === 'member').length, projects.length);
   assert.ok(!w.some(c => c.body?.role === 'admin' || c.path.endsWith('/client-secrets')));
   f.calls.length = 0; await f.run(true);
   assert.equal(writes(f).length, 0, 'completed migration reruns without writes');
@@ -87,7 +87,7 @@ test('already complete sends no writes', async () => {
 });
 test('resume after create attaches missing auth and memberships only', async () => {
   const f = fake({ setup: false, writer: true, attached: false, members: false }); await f.run(true);
-  assert.equal(writes(f).length, 4); assert.ok(!writes(f).some(c => c.path === '/api/v1/identities'));
+  assert.equal(writes(f).length, 1 + projects.length); assert.ok(!writes(f).some(c => c.path === '/api/v1/identities'));
 });
 test('attached writer whose token outlives an hour: dry run reports it, go sends one PATCH', async () => {
   const f = fake({ setup: false, writer: true, ttl: 2592000 });
