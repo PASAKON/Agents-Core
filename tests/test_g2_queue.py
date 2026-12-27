@@ -44,7 +44,7 @@ def test_add_refuses_a_clip_outside_the_roots(box, tmp_path):
 
 @pytest.mark.parametrize("rc,state", [(0, "done"), (1, "failed")])
 def test_run_one_records_and_tells_the_room(box, rc, state):
-    add("--clip", str(box / "a b.mp4"), "--quick")
+    add("--clip", str(box / "a b.mp4"))
     sent, seen = [], []
 
     def runner(cmd, **kw):
@@ -56,6 +56,11 @@ def test_run_one_records_and_tells_the_room(box, rc, state):
     assert "--skip-ocr" in seen[0] and "none_external" in seen[0]
     assert not inbox() and len(list((q.WORK / "queue" / state).glob("*.json"))) == 1
     assert sent[0][0] == "cmo" and ("boom" in sent[0][2]) is (rc == 1)
+
+
+def test_text_is_read_only_on_request(box):
+    add("--clip", str(box / "a b.mp4"), "--text")
+    assert "--skip-ocr" not in q.command(q.check(json.loads(inbox()[0].read_text())))
 
 
 def test_runner_refuses_a_hand_written_job(box):
