@@ -529,6 +529,7 @@ def ensure_pm_shadow_tab(
         "--label", f"org.role={PM_ROLE}",
         "--label", "org.owner_role=coo",
         "--label", "org.shadow_worker=1",
+        "--label", f"org.sid={eff_sid}",
         "--label", f"org.session_id={eff_sid}",
         "--", _BOOT_PROMPT,
         timeout=60,

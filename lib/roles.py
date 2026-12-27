@@ -73,6 +73,7 @@ def c_level_displays() -> tuple[str, ...]:
 # docs/design/org-restructure-p2.md is the contract. Nothing here is live
 # unless the host flag ORG_PH_ROLES is on (lib/org_flags).
 PH_ROLE = "project_head"
+PM_ROLE = "project_manager"
 # Anchored as well as used with fullmatch: a later .match() must not accept "Name;x".
 PH_PROJECT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,39}\Z")
 
