@@ -19,7 +19,6 @@ def test_install_script_uses_official_https_and_pinned_versions_and_sha256():
         )
         assert "/releases/latest/" not in url, f"unpinned latest release URL: {url}"
 
-    # scrcpy, platform-tools, auto-editor, Temurin JDK 17, cmdline-tools
     hashes = re.findall(r'Sha256\s*=\s*"([0-9a-f]{64})"', text)
     assert len(hashes) >= 5
     assert "Get-FileHash" in text
@@ -28,19 +27,25 @@ def test_install_script_uses_official_https_and_pinned_versions_and_sha256():
     assert "temurin17-binaries" in text
 
 
+def test_install_script_never_mutates_user_env_or_path():
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert "SetEnvironmentVariable(" not in text
+    assert "Add-UserPathEntries" not in text
+    assert "Remove-UserPathEntries" not in text
+    assert "prev_env" not in text
+    assert "executables" in text
+
+
 def test_install_script_undo_and_install_root_are_hardened():
     text = SCRIPT.read_text(encoding="utf-8")
     assert "$InstallRoot" in text
-    # Must NOT accept InstallRoot as a caller parameter
     param_block = re.search(r"param\((.*?)\)", text, flags=re.DOTALL)
     assert param_block is not None
     assert "InstallRoot" not in param_block.group(1)
-    assert 'C:\\mooniex\\capture-tools' in text
+    assert r"C:\mooniex\capture-tools" in text
     assert "ReparsePoint" in text
     assert ".capture-tools-marker" in text
     assert "missing marker file" in text
-    assert "prev_env" in text
-    assert "Restored user env" in text
 
 
 def test_install_script_checks_exit_codes_license_and_emulator_switches():
@@ -63,8 +68,6 @@ def test_install_script_checks_exit_codes_license_and_emulator_switches():
     ):
         assert check in text
     assert "-accel-check" in text
-    # Must never set JAVA_HOME at User or Machine scope
-    assert 'SetEnvironmentVariable("JAVA_HOME"' not in text
     assert "$DiskLimitPct        = 90.0" in text
     assert 'uiautomator2==$Uiautomator2Version' in text
 

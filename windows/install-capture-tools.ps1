@@ -1,12 +1,16 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   Install or undo the Capture Operator Phase 1 toolchain on winbox (Q-20261227-0459-1343).
 
 .DESCRIPTION
   Installs into the fixed path C:\mooniex\capture-tools only (never touches ea-live,
-  MT5 in Program Files, or the org repo .venv). Uses official HTTPS download sources
-  with pinned versions and strict SHA-256 verification (fail-closed on mismatch).
+  MT5 in Program Files, the org repo .venv, or user PATH / environment variables).
+  Uses official HTTPS download sources with pinned versions and strict SHA-256
+  verification (fail-closed on mismatch).
+
+  All full executable paths are written to C:\mooniex\capture-tools\install-manifest.json
+  so callers invoke them directly without mutating user PATH or ANDROID_*.
 
   Default (light tools):
     1. scrcpy v5.2 (Genymobile/scrcpy GitHub Releases)
@@ -18,7 +22,8 @@
     5. Eclipse Temurin JDK 17.0.21.1+2 zip inside C:\mooniex\capture-tools\jdk
        (JAVA_HOME set for this process only, never system/user-wide)
     6. Android SDK command-line tools 13114758 + emulator + Android 35 x86_64 AVD
-       (checks emulator -accel-check; never enables Windows features or drivers)
+       (ANDROID_* set for this process only; checks emulator -accel-check;
+        never enables Windows features or drivers)
 
   CTO reviews and runs this script; agents MUST NOT execute it.
 
@@ -78,8 +83,6 @@ $JdkDir       = Join-Path $InstallRoot "jdk"
 $SdkDir       = Join-Path $InstallRoot "android-sdk"
 $AvdDir       = Join-Path $InstallRoot "avd"
 $VenvDir      = Join-Path $InstallRoot "venv"
-
-$AndroidEnvVars = @("ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_AVD_HOME")
 
 function Assert-SafeInstallRoot {
     $full = [System.IO.Path]::GetFullPath($InstallRoot).TrimEnd("\")
@@ -154,32 +157,6 @@ function Assert-DiskUnderLimit {
     }
 }
 
-function Add-UserPathEntries {
-    param([string[]]$Entries)
-    $current = [Environment]::GetEnvironmentVariable("Path", "User")
-    $parts = @()
-    if ($current) {
-        $parts = @($current -split ";" | Where-Object { $_ -ne "" })
-    }
-    $added = @()
-    foreach ($entry in $Entries) {
-        if ($parts -notcontains $entry) {
-            $parts += $entry
-            $added += $entry
-        }
-    }
-    [Environment]::SetEnvironmentVariable("Path", ($parts -join ";"), "User")
-    return $added
-}
-
-function Remove-UserPathEntries {
-    param([string[]]$Entries)
-    $current = [Environment]::GetEnvironmentVariable("Path", "User")
-    if (-not $current) { return }
-    $parts = @($current -split ";" | Where-Object { $_ -ne "" -and ($Entries -notcontains $_) })
-    [Environment]::SetEnvironmentVariable("Path", ($parts -join ";"), "User")
-}
-
 function Invoke-Undo {
     Assert-SafeInstallRoot
     if (-not (Test-Path -LiteralPath $InstallRoot)) {
@@ -189,43 +166,6 @@ function Invoke-Undo {
     if (-not (Test-Path -LiteralPath $MarkerPath)) {
         throw "Refusing undo: missing marker file $MarkerPath"
     }
-
-    Write-Host "[undo] Removing Capture Operator tools under $InstallRoot"
-    $pathEntries = @()
-    $prevEnv = $null
-    if (Test-Path -LiteralPath $ManifestPath) {
-        $manifest = Get-Content -LiteralPath $ManifestPath -Raw | ConvertFrom-Json
-        if ($manifest.added_path_entries) {
-            $pathEntries = @($manifest.added_path_entries)
-        }
-        if ($manifest.prev_env) {
-            $prevEnv = $manifest.prev_env
-        }
-    } else {
-        $pathEntries = @(
-            (Join-Path $ScrcpyDir "scrcpy-win64-v$ScrcpyVersion"),
-            (Join-Path $SdkDir "platform-tools"),
-            (Join-Path $SdkDir "emulator"),
-            $ToolsDir,
-            (Join-Path $VenvDir "Scripts")
-        )
-    }
-    Remove-UserPathEntries -Entries $pathEntries
-
-    foreach ($varName in $AndroidEnvVars) {
-        if ($null -ne $prevEnv -and ($prevEnv.PSObject.Properties.Name -contains $varName)) {
-            $oldVal = $prevEnv.$varName
-            [Environment]::SetEnvironmentVariable($varName, $oldVal, "User")
-            Write-Host "[undo] Restored user env $varName"
-        } else {
-            $curVal = [Environment]::GetEnvironmentVariable($varName, "User")
-            if ($curVal -and $curVal.StartsWith($InstallRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-                [Environment]::SetEnvironmentVariable($varName, $null, "User")
-                Write-Host "[undo] Cleared user env $varName"
-            }
-        }
-    }
-
     Remove-Item -LiteralPath $InstallRoot -Recurse -Force
     Write-Host "[undo] Removed $InstallRoot"
 }
@@ -245,12 +185,6 @@ Assert-DiskUnderLimit
 
 New-Item -ItemType Directory -Path $DownloadsDir, $ScrcpyDir, $ToolsDir, $SdkDir, $AvdDir -Force | Out-Null
 Set-Content -LiteralPath $MarkerPath -Value "capture-tools-v1" -Encoding ASCII
-
-# Record previous user env values BEFORE modifying anything
-$prevEnv = @{}
-foreach ($varName in $AndroidEnvVars) {
-    $prevEnv[$varName] = [Environment]::GetEnvironmentVariable($varName, "User")
-}
 
 # 1. scrcpy v5.2
 $scrcpyZip = Join-Path $DownloadsDir "scrcpy-win64-v$ScrcpyVersion.zip"
@@ -280,8 +214,10 @@ Assert-LastExitOk "pip install uiautomator2"
 
 $emulatorInstalled = $false
 $accelCheckOutput = ""
+$javaExe = $null
+$emulatorExe = $null
 
-# 5. Optional Android emulator + pinned Temurin JDK 17 (process-only JAVA_HOME)
+# 5. Optional Android emulator + pinned Temurin JDK 17 (process-only JAVA_HOME and ANDROID_*)
 if ($WithEmulator) {
     New-Item -ItemType Directory -Path $JdkDir -Force | Out-Null
     $jdkZip = Join-Path $DownloadsDir "temurin-jdk-17.zip"
@@ -291,6 +227,7 @@ if ($WithEmulator) {
     if (-not $jdkHome -or -not (Test-Path -LiteralPath (Join-Path $jdkHome.FullName "bin\java.exe"))) {
         throw "Extracted Temurin JDK 17 missing bin\java.exe under $JdkDir"
     }
+    $javaExe = Join-Path $jdkHome.FullName "bin\java.exe"
     $env:JAVA_HOME = $jdkHome.FullName
     $env:Path = (Join-Path $jdkHome.FullName "bin") + ";" + $env:Path
 
@@ -304,12 +241,10 @@ if ($WithEmulator) {
     Move-Item -Path (Join-Path $cliExtract "cmdline-tools") -Destination $cliLatest
     Remove-Item -LiteralPath $cliExtract -Recurse -Force
 
+    # Current process only — never mutate user/system environment variables.
     $env:ANDROID_HOME = $SdkDir
     $env:ANDROID_SDK_ROOT = $SdkDir
     $env:ANDROID_AVD_HOME = $AvdDir
-    [Environment]::SetEnvironmentVariable("ANDROID_HOME", $SdkDir, "User")
-    [Environment]::SetEnvironmentVariable("ANDROID_SDK_ROOT", $SdkDir, "User")
-    [Environment]::SetEnvironmentVariable("ANDROID_AVD_HOME", $AvdDir, "User")
 
     $sdkManager = Join-Path $cliLatest "bin\sdkmanager.bat"
     $avdManager = Join-Path $cliLatest "bin\avdmanager.bat"
@@ -336,17 +271,6 @@ if ($WithEmulator) {
     $emulatorInstalled = $true
 }
 
-$pathEntries = @(
-    (Join-Path $ScrcpyDir "scrcpy-win64-v$ScrcpyVersion"),
-    (Join-Path $SdkDir "platform-tools"),
-    $ToolsDir,
-    (Join-Path $VenvDir "Scripts")
-)
-if ($emulatorInstalled) {
-    $pathEntries += (Join-Path $SdkDir "emulator")
-}
-$addedPath = Add-UserPathEntries -Entries $pathEntries
-
 # Smoke-check installed binaries before printing [done]
 $adbExe    = Join-Path $SdkDir "platform-tools\adb.exe"
 $scrcpyExe = Join-Path $ScrcpyDir "scrcpy-win64-v$ScrcpyVersion\scrcpy.exe"
@@ -357,9 +281,17 @@ Assert-LastExitOk "scrcpy --version"
 & $aeExe --version
 Assert-LastExitOk "auto-editor --version"
 if ($emulatorInstalled) {
-    $emulatorExe = Join-Path $SdkDir "emulator\emulator.exe"
     & $emulatorExe -list-avds
     Assert-LastExitOk "emulator -list-avds"
+}
+
+$executables = @{
+    adb         = $adbExe
+    scrcpy      = $scrcpyExe
+    auto_editor = $aeExe
+    python_venv = $venvPy
+    emulator    = $emulatorExe
+    java        = $javaExe
 }
 
 $manifest = @{
@@ -379,8 +311,7 @@ $manifest = @{
     with_emulator      = $emulatorInstalled
     accel_check        = $accelCheckOutput
     avd_name           = if ($emulatorInstalled -and -not $SkipAvd) { $AvdName } else { $null }
-    added_path_entries = $addedPath
-    prev_env           = $prevEnv
+    executables        = $executables
 } | ConvertTo-Json -Depth 4
 Set-Content -LiteralPath $ManifestPath -Value $manifest -Encoding UTF8
 
