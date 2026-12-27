@@ -509,18 +509,113 @@ def _attempt_wake_windows(session: str, label: str, log_prefix: str) -> bool:
     return woke
 
 
+def _stuck_alert_path(role: str, session_id: str, locks_dir: Path | None = None) -> Path:
+    base = locks_dir if locks_dir is not None else LOCKS_DIR
+    return base / f".stuck-alert-{role}-{session_id}.json"
+
+
+def _clear_stuck_room_alert(role: str, session_id: str, *, locks_dir: Path | None = None) -> None:
+    try:
+        _stuck_alert_path(role, session_id, locks_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _notify_cto_stuck_room_once(
+    role: str,
+    session_id: str,
+    aid: str | None,
+    stuck_since: str,
+    *,
+    locks_dir: Path | None = None,
+    sender_fn=None,
+) -> bool:
+    """Send ONE blocker letter to CTO per room per stall (never auto-reloads the room)."""
+    marker = _stuck_alert_path(role, session_id, locks_dir)
+    key = {"agent_id": aid or "", "since": stuck_since}
+    try:
+        if marker.is_file():
+            existing = json.loads(marker.read_text(encoding="utf-8"))
+            if existing == key:
+                return False
+    except (OSError, ValueError):
+        pass
+
+    sent = False
+    subj = f"Paseo room looks stuck: {role}-{session_id}"
+    body = (
+        f"Room {role}-{session_id} (agent {aid or 'unknown'}) was already 'running' "
+        f"with updatedAt={stuck_since} (>20 min old) when a wake was queued.\n"
+        "The wake message was queued only; the room was NOT reloaded automatically "
+        "(a long tool call can look the same). Please inspect manually."
+    )
+    if sender_fn is not None:
+        sent = bool(sender_fn("cto", subj, body))
+    else:
+        try:
+            from lib import mailbox
+            from tools import mail_wake
+            cto_sid = _active_session_id("cto", locks_dir)
+            if cto_sid:
+                mailbox.send("cto", cto_sid, body, "system", "paseo-wake", kind="blocker", subject=subj)
+                try:
+                    mail_wake.wake(f"cto-{cto_sid}", "PASEO-STUCK")
+                except Exception:
+                    pass
+                sent = True
+        except Exception as exc:  # noqa: BLE001
+            try:
+                notify.info(f"[paseo_wake] stuck-room alert failed: {type(exc).__name__}")
+            except Exception:
+                pass
+    if sent:
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            tmp = marker.with_suffix(".tmp")
+            tmp.write_text(json.dumps(key), encoding="utf-8")
+            tmp.replace(marker)
+        except OSError:
+            pass
+    return sent
+
+
 def paseo_wake(role: str, session_id: str, label: str, log_prefix: str) -> bool | None:
     """The wake of a session that runs inside Paseo: it has no pane, so the marker
     is queued in its chat. None for every other session (no claim file, nothing is
-    asked): wake it as before. Every wake path asks this first. Never raises."""
+    asked): wake it as before. Every wake path asks this first. Never raises.
+
+    If the room was already 'running' with updatedAt older than 20 min, logs
+    `queued, room looks stuck since <time>` instead of `wake succeeded` and sends
+    ONE blocker letter to CTO per room per stall (never reloads automatically).
+    """
+    msg = _WAKE_MARKER_TEMPLATE.format(label=_safe_label(label))
+    stuck_since: str | None = None
+    aid: str | None = None
     try:
         from tools import paseo_ph  # noqa: PLC0415
-        woke = paseo_ph.wake(session_id, _WAKE_MARKER_TEMPLATE.format(label=_safe_label(label)), role=role)
+        # Respect tests that monkeypatch paseo_ph.wake directly.
+        if hasattr(paseo_ph, "wake_detail") and getattr(paseo_ph, "wake", None) is getattr(paseo_ph, "_DEFAULT_WAKE", None):
+            detail = paseo_ph.wake_detail(session_id, msg, role=role)
+            if detail is None:
+                return None
+            woke = bool(detail.get("woke"))
+            stuck_since = detail.get("stuck_since")
+            aid = detail.get("agent_id")
+        else:
+            woke = paseo_ph.wake(session_id, msg, role=role)
     except Exception:  # noqa: BLE001
         return None
     if woke is not None:
         try:
-            notify.info(f"[{log_prefix}] wake {'succeeded' if woke else 'failed'} (paseo): {role}-{session_id}")
+            if woke and stuck_since:
+                notify.info(
+                    f"[{log_prefix}] queued, room looks stuck since {stuck_since}: {role}-{session_id}"
+                )
+                _notify_cto_stuck_room_once(role, session_id, aid, stuck_since)
+            else:
+                if woke:
+                    _clear_stuck_room_alert(role, session_id)
+                notify.info(f"[{log_prefix}] wake {'succeeded' if woke else 'failed'} (paseo): {role}-{session_id}")
         except Exception:
             pass
     return woke

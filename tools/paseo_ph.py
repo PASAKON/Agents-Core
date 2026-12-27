@@ -233,16 +233,113 @@ def alive(sid: str, locks_dir: Path | None = None, role: str = PH) -> bool:
     return True
 
 
-def wake(sid: str, text: str, locks_dir: Path | None = None, role: str = PH) -> bool | None:
-    """Queue `text` in the session's Paseo chat. None = not a Paseo session
-    (the caller wakes it the usual way)."""
-    if read_claim(sid, locks_dir, role) is None or not alive(sid, locks_dir, role):
+STUCK_ROOM_THRESHOLD_S = 1200.0
+
+
+def _parse_iso_or_epoch(val) -> float | None:
+    if isinstance(val, (int, float)) and val > 0:
+        return val / 1000.0 if val > 1e12 else float(val)
+    if isinstance(val, str) and val.strip():
+        from datetime import datetime, timezone
+        s = val.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def check_room_stall(
+    info: dict | None,
+    *,
+    now: float | None = None,
+    threshold_s: float = STUCK_ROOM_THRESHOLD_S,
+) -> str | None:
+    """Return UTC ISO timestamp if room status is 'running' and updatedAt is older than threshold_s."""
+    if not isinstance(info, dict):
+        return None
+    status = str(info.get("Status") or info.get("status") or "").strip().lower()
+    if status != "running":
+        return None
+    raw_upd = (
+        info.get("UpdatedAt")
+        or info.get("updatedAt")
+        or info.get("statusUpdatedAt")
+        or info.get("StatusUpdatedAt")
+    )
+    upd_ts = _parse_iso_or_epoch(raw_upd)
+    if upd_ts is None:
+        return None
+    now_ts = time.time() if now is None else float(now)
+    if (now_ts - upd_ts) > threshold_s:
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(upd_ts, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return None
+
+
+def wake_detail(
+    sid: str,
+    text: str,
+    locks_dir: Path | None = None,
+    role: str = PH,
+    *,
+    now: float | None = None,
+) -> dict | None:
+    """Queue `text` in the session's Paseo chat and report whether the room looks stuck.
+
+    Returns None when not a Paseo session. Never reloads or restarts the room.
+    """
+    claim = read_claim(sid, locks_dir, role)
+    if claim is None:
+        return None
+    info: dict | None = None
+    if claim == UNREADABLE:
+        is_alive = True
+    elif not _ID_RE.fullmatch(claim):
+        found = _find_by_label(sid)
+        is_alive = found is None or bool(found)
+    else:
+        r_insp = _run("agent", "inspect", claim, "--json")
+        if r_insp is None:
+            is_alive = True
+        elif r_insp.returncode == 0:
+            parsed = _json(r_insp.stdout)
+            info = parsed if isinstance(parsed, dict) else None
+            is_alive = not (isinstance(info, dict) and info.get("Archived") is True)
+        else:
+            is_alive = True
+            for body in (r_insp.stderr, r_insp.stdout):
+                err = _json(body)
+                if isinstance(err, dict) and (err.get("error") or {}).get("code") == "AGENT_NOT_FOUND":
+                    is_alive = False
+                    break
+    if not is_alive:
         return None
     aid = agent_id(sid, locks_dir, role)
     if aid is None:
-        return False
+        return {"woke": False, "stuck_since": None, "agent_id": None}
+    stuck_since = check_room_stall(info, now=now)
     r = _run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
-    return r is not None and r.returncode == 0
+    return {
+        "woke": r is not None and r.returncode == 0,
+        "stuck_since": stuck_since,
+        "agent_id": aid,
+    }
+
+
+def wake(sid: str, text: str, locks_dir: Path | None = None, role: str = PH) -> bool | None:
+    """Queue `text` in the session's Paseo chat. None = not a Paseo session
+    (the caller wakes it the usual way)."""
+    detail = wake_detail(sid, text, locks_dir=locks_dir, role=role)
+    return None if detail is None else bool(detail["woke"])
+
+
+_DEFAULT_WAKE = wake
 
 
 SHADOW_ROOMS_CONFIG = ROOT / "config" / "shadow-rooms.yaml"
