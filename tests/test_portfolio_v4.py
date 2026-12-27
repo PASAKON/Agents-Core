@@ -211,7 +211,7 @@ def test_pusher_versions(monkeypatch, tmp_path, value, want):
     monkeypatch.delenv("PORTFOLIO_MONITOR_V", raising=False)
     if value:
         monkeypatch.setenv("PORTFOLIO_MONITOR_V", value)
-    monkeypatch.setattr(pf, "monitor_payload", lambda version=1, **_kw: version)
+    monkeypatch.setattr(pf, "monitor_payload", lambda version=1: version)
     assert portfolio_push.build_payload() == want
 
 
@@ -247,7 +247,7 @@ def version_file(monkeypatch, tmp_path):
     path = tmp_path / "portfolio_monitor.version"
     monkeypatch.setattr(portfolio_push, "VERSION_FILE", path)
     monkeypatch.setattr(portfolio_push, "_version_warned", False)
-    monkeypatch.setattr(pf, "monitor_payload", lambda version=1, **_kw: version)
+    monkeypatch.setattr(pf, "monitor_payload", lambda version=1: version)
     monkeypatch.setenv("PORTFOLIO_MONITOR_V", "3")
     return path
 

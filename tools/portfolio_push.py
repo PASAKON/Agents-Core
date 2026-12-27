@@ -308,12 +308,27 @@ def build_payload() -> dict:
     # (docs/design/portfolio-monitor-v3.md): only after the Console that accepts v3 is deployed, or
     # the page goes stale.
     version = monitor_version()
-    # The host strip is on since Console 2272da2 accepts it (27 Dec 2026); PORTFOLIO_INCLUDE_HOSTS=0 turns it off.
-    include_hosts = os.environ.get("PORTFOLIO_INCLUDE_HOSTS", "").strip() != "0"
+    include_hosts = os.environ.get("PORTFOLIO_INCLUDE_HOSTS", "").strip() == "1"
     kwargs = {"include_hosts": True} if include_hosts else {}
     if version == "1":
         return portfolio.monitor_payload(**kwargs)
     return portfolio.monitor_payload(version=int(version) if version in ("3", "4") else 2, **kwargs)
+
+
+def publisher_payload() -> dict:
+    """build_payload for Console, with the host strip on (Console 2272da2 accepts it, 27 Dec 2026).
+
+    Only the publisher turns it on: runners/cos_gate.py calls build_payload as org_coo, which has no
+    grant on `hosts`, so a default inside build_payload breaks the COS's portfolio read.
+    PORTFOLIO_INCLUDE_HOSTS=0 turns the strip off.
+    """
+    if os.environ.get("PORTFOLIO_INCLUDE_HOSTS", "").strip():
+        return build_payload()
+    os.environ["PORTFOLIO_INCLUDE_HOSTS"] = "1"
+    try:
+        return build_payload()
+    finally:
+        del os.environ["PORTFOLIO_INCLUDE_HOSTS"]
 
 
 def _post(url: str, token: str, body: bytes) -> int:
@@ -354,7 +369,7 @@ def main(argv=None) -> int:
             return EXIT_REFUSED
         return EXIT_OK
     try:
-        payload = build_payload()
+        payload = publisher_payload()
     except Exception as exc:
         _log(f"no payload ({type(exc.__cause__ or exc).__name__}), nothing sent")
         return EXIT_NO_PAYLOAD
