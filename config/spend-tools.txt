@@ -91,3 +91,8 @@ tools/flow_edit_card.py --max-credits
 # 401/403 or after 2 consecutive HTTP 5xx, and refuses orphan .sent locks without non-empty .mp3.
 # Worst case on a lost connection or overrun: one in-flight chunk may be billed by ElevenLabs (no retry).
 tools/elevenlabs_tts.py --max-credits
+
+# LuNar A/B replay (CTO review 27 Dec 2026): 10 made-up chats, two Gemini calls each, no send path. Before every
+# call it adds the call's worst case (full output + thinking tokens) to the real spend so far and stops above the
+# cap; every call is reserved and settled in the spend ledger. Only the priced model may run.
+tools/lunar_replay_ab.py --max-usd

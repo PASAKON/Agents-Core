@@ -513,3 +513,29 @@ def test_shared_config_turns_the_gate_on_for_every_host(tmp_path):
 
     policy = spend_gate.load_policy(env={}, flags_dir=tmp_path)
     assert policy.enabled and policy.refuse_third_redo
+
+
+def test_ledger_bridge_uses_the_host_checkout_from_a_run_card_tree(tmp_path, monkeypatch):
+    # A --script card's temp tree holds no .sh file, so every paid call was refused (spend_ledger_unavailable).
+    import subprocess
+
+    live = tmp_path / "live"
+    (live / "scripts" / "hub").mkdir(parents=True)
+    (live / "scripts" / "hub" / "org-python.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(spend_gate, "ROOT", tmp_path / "tree")
+    monkeypatch.setattr(spend_gate, "LIVE_CHECKOUTS", (tmp_path / "absent", live))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "tree"))
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen.update(argv=argv, **kw)
+        return subprocess.CompletedProcess(argv, 0, stdout='{"ok": true, "result": "sp-1"}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert spend_gate._OrgPythonLedgerProxy().reserve(lane="coo") == "sp-1"
+    assert seen["argv"][1] == str(live / "scripts" / "hub" / "org-python.sh")
+    assert seen["cwd"] == live
+    assert "PYTHONPATH" not in seen["env"]
+
+    monkeypatch.setattr(spend_gate, "LIVE_CHECKOUTS", (tmp_path / "absent",))
+    assert spend_gate.org_checkout_root() is None

@@ -295,3 +295,29 @@ def test_execute_reads_key_from_infisical_when_env_has_none(monkeypatch, capsys)
     assert lr.main(["--execute"]) == 2
     out = capsys.readouterr()
     assert "RuntimeError" in out.err and "fake-key-value" not in out.err + out.out
+
+
+@pytest.mark.parametrize("cap", [float("nan"), float("inf"), 0.0, -1.0])
+def test_a_cap_that_cannot_stop_anything_is_refused(cap):
+    with pytest.raises(ValueError, match="max-usd"):
+        lr.run_replay_ab(arm_a_instructions="x", api_key="k", max_usd=cap, http_post_fn=lambda *a: pytest.fail("called"))
+
+
+def test_unpriced_model_and_abbreviated_cap_flag_are_refused():
+    with pytest.raises(ValueError, match="priced"):
+        lr.run_replay_ab(arm_a_instructions="x", api_key="k", model="gemini-other", http_post_fn=lambda *a: pytest.fail("called"))
+    with pytest.raises(SystemExit):
+        lr.main(["--dry-run", "--max-u", "9"])
+
+
+def test_missing_skill_stops_instead_of_comparing_empty_prompts(tmp_path):
+    with pytest.raises(FileNotFoundError, match="no skill text"):
+        lr.build_arm_prompts(lr.REPLAY_CASES[0], arm="B", arm_a_instructions="x", root=tmp_path)
+
+
+def test_run_card_tree_without_md_files_reads_skills_from_the_checkout(tmp_path, monkeypatch):
+    monkeypatch.setattr(lr, "ROOT", tmp_path / "tree")
+    monkeypatch.setattr(lr, "org_checkout_root", lambda: tmp_path / "live")
+    assert lr.default_skill_root() == tmp_path / "live"
+    (tmp_path / "tree" / ".claude" / "skills").mkdir(parents=True)
+    assert lr.default_skill_root() == tmp_path / "tree"

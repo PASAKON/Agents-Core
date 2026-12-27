@@ -30,7 +30,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.care.llm_client import GEMINI_RESPONSE_SCHEMA, parse_care_decision_json  # noqa: E402
-from lib.spend_gate import PipeSpendReservation, SpendGateRefused  # noqa: E402
+from lib.spend_gate import PipeSpendReservation, SpendGateRefused, org_checkout_root  # noqa: E402
 
 # Published gemini-3-flash-preview list pricing (USD per 1M tokens, verified 2026-12-27).
 DEFAULT_MODEL = "gemini-3-flash-preview"
@@ -227,6 +227,13 @@ def _infisical_gemini_api_key() -> str:
         return ""
 
 
+def default_skill_root() -> Path:
+    """Where the .md skills are: this tree, or the host's checkout when a Run card's temp tree has no .md files."""
+    if (ROOT / ".claude" / "skills").is_dir():
+        return ROOT
+    return org_checkout_root() or ROOT
+
+
 def _load_skill_text(relpath: str, root: Path = ROOT) -> str:
     p = root / relpath
     return p.read_text(encoding="utf-8") if p.is_file() else ""
@@ -292,6 +299,8 @@ def build_arm_prompts(
         if not raw_skill:
             raw_skill = _load_skill_text(".claude/skills/COO_Standard_LunarChatClosing/SKILL.md", root=root)
     skill_text = compact_skill(raw_skill, max_chars=max_skill_chars)
+    if not skill_text:
+        raise FileNotFoundError(f"no skill text for channel {ch!r} under {root}: the comparison would mean nothing")
 
     if arm == "A":
         sys_prompt = f"{arm_a_instructions.strip()}\n\n# Compacted Skill Reference\n{skill_text}"
@@ -566,8 +575,10 @@ def run_replay_ab(
     card_id: str | None = None,
 ) -> dict[str, Any]:
     """Run Arm A ('Agno prompt, one call') then Arm B per case, enforcing real spend + next worst case <= max_usd."""
-    if max_usd <= 0:
-        raise ValueError("--max-usd must be > 0")
+    if not math.isfinite(max_usd) or max_usd <= 0:
+        raise ValueError("--max-usd must be a finite number > 0")
+    if model != DEFAULT_MODEL:
+        raise ValueError(f"only {DEFAULT_MODEL} is priced here; the cap would be wrong for another model")
     if not api_key:
         raise ValueError("Gemini API key missing (CARE_GEMINI_API_KEY or GEMINI_API_KEY)")
 
@@ -670,7 +681,7 @@ def run_replay_ab(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
     ap.add_argument("--dry-run", action="store_true", help="Estimate worst-case USD without calling any API")
     ap.add_argument("--execute", action="store_true", help="Run live Gemini direct comparison (requires CEO spend card)")
     ap.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD, help="Hard cumulative cap in USD (default 0.10)")
@@ -698,9 +709,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         arm_a_instructions = load_agno_lead_instructions(args.lunar_repo)
 
+    skill_root = default_skill_root()
     if not args.execute:
         bounds = estimate_bounds(
             cases,
+            root=skill_root,
             arm_a_instructions=arm_a_instructions,
             max_output_tokens=args.max_output_tokens,
         )
@@ -725,6 +738,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     report = run_replay_ab(
         cases=cases,
+        root=skill_root,
         arm_a_instructions=arm_a_instructions,
         api_key=api_key,
         model=args.model,

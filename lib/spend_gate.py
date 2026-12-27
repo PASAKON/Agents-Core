@@ -23,6 +23,7 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = ROOT / "config" / "spend-budgets.yaml"
 DEFAULT_DB_PATH = ROOT / "state" / "spend_ledger.sqlite3"
+LIVE_CHECKOUTS = (Path("/opt/MoonieXHQ/Agents/Core"), Path.home() / "MoonieXHQ" / "Agents" / "Core")
 ORG_FLAGS_DIR = Path("/etc/org-flags")
 BUDGET_LINE_MAX = 180
 
@@ -183,6 +184,18 @@ def format_budget_line(pool: str, allowance: Any) -> str:
     return _clean_budget_text(raw)
 
 
+def org_checkout_root() -> Path | None:
+    """The checkout that holds scripts/hub/org-python.sh, or None.
+
+    A `--script` Run card runs from a temp tree with only the commit's .py/.yaml/.toml files, so ROOT
+    has no shell wrapper there. The ledger then goes through this host's own checkout.
+    """
+    for root in (ROOT, *LIVE_CHECKOUTS):
+        if (root / "scripts" / "hub" / "org-python.sh").is_file():
+            return root
+    return None
+
+
 class _OrgPythonLedgerProxy:
     """Bridge ledger calls via scripts/hub/org-python.sh when caller shell lacks ORG_DB_URL.
 
@@ -193,7 +206,8 @@ class _OrgPythonLedgerProxy:
     """
 
     def __init__(self, org_python_sh: Path | None = None) -> None:
-        self.org_python_sh = org_python_sh or (ROOT / "scripts" / "hub" / "org-python.sh")
+        self.cwd = None if org_python_sh else (org_checkout_root() or ROOT)
+        self.org_python_sh = org_python_sh or (self.cwd / "scripts" / "hub" / "org-python.sh")
 
     def _call(self, method: str, payload: dict[str, Any]) -> Any:
         import json
@@ -201,6 +215,8 @@ class _OrgPythonLedgerProxy:
         from lib.spend_ledger import SpendRuleError
 
         sub_env = {**os.environ, "_SPEND_GATE_SUBPROC": "1"}
+        if self.cwd is not None:
+            sub_env.pop("PYTHONPATH", None)  # the RPC runs that checkout's code, never the card's temp tree
         r = subprocess.run(
             ["bash", str(self.org_python_sh), "-m", "lib.spend_gate", "--rpc", method],
             input=json.dumps(payload),
@@ -208,6 +224,7 @@ class _OrgPythonLedgerProxy:
             text=True,
             timeout=30,
             env=sub_env,
+            cwd=self.cwd,
         )
         raw = (r.stdout or "").strip()
         last_line = raw.splitlines()[-1] if raw else ""
@@ -299,7 +316,7 @@ def _can_bridge_via_org_python(env: dict[str, str] | os._Environ[str] | None) ->
         return False
     if str(os.environ.get("_SPEND_GATE_SUBPROC") or "").strip() == "1":
         return False
-    if not (ROOT / "scripts" / "hub" / "org-python.sh").is_file():
+    if org_checkout_root() is None:
         return False
     return (
         Path("/etc/infisical/contabo.env").is_file()
