@@ -367,6 +367,10 @@ def test_care_runner_leaves_row_pending_and_dedupes_handoff_alert(
 
 @pytest.mark.parametrize("message,handoff", [
     ("Your project has exceeded its monthly spending cap. RESOURCE_EXHAUSTED", True),
+    ("Quota exceeded: GenerateRequestsPerDayPerProjectPerModel. Check your plan and billing details.", True),
+    ("Quota exceeded: GenerateRequestsPerMinutePerProjectPerModel. Check your plan and billing details. RESOURCE_EXHAUSTED",
+     False),
+    ("Resource has been exhausted (e.g. check quota). RESOURCE_EXHAUSTED", False),
     ("The model is overloaded", False),
 ])
 def test_gemini_cap_answers_429_and_openrouter_402_hands_over(tmp_path: Path, message: str, handoff: bool) -> None:

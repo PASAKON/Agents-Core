@@ -290,12 +290,21 @@ def call_openrouter_chat_completions(
     return decision
 
 
-_GEMINI_BUDGET_RE = re.compile(r"RESOURCE_EXHAUSTED|quota|spend(?:ing)?[ _-]?(?:cap|limit)|billing", re.IGNORECASE)
+_GEMINI_CAP_RE = re.compile(r"spend(?:ing)?[ _-]?(?:cap|limit)", re.IGNORECASE)
+_GEMINI_BURST_RE = re.compile(r"per[ _-]?minute|rate[ _-]?limit", re.IGNORECASE)
+_GEMINI_QUOTA_RE = re.compile(r"billing|(?:per[ _-]?(?:day|month)|daily|monthly)", re.IGNORECASE)
 
 
 def _gemini_out_of_budget(code: int, body: str) -> bool:
-    """Google answers 429 (or 403), never 402, when the project's spending cap or quota is used up."""
-    return code in (403, 429) and bool(_GEMINI_BUDGET_RE.search(body))
+    """Google answers 429 (or 403), never 402, when the project's spending cap or daily quota is used up.
+
+    A per-minute limit is also 429 RESOURCE_EXHAUSTED, and its text names billing; it clears by itself, so it is not one.
+    """
+    if code not in (403, 429):
+        return False
+    if _GEMINI_CAP_RE.search(body):
+        return True
+    return not _GEMINI_BURST_RE.search(body) and bool(_GEMINI_QUOTA_RE.search(body))
 
 
 def generate_care_decision(
