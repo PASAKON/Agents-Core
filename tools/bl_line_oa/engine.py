@@ -526,7 +526,78 @@ def _xm_existing_bubbles(v: Mapping[str, str]) -> tuple[str, ...]:
     )
 
 
+def _apply_line_oa_facts_gate(
+    decision: LineOaDecision,
+    messages: Sequence[Any],
+    *,
+    channel_slug: str = "black_liquidity",
+    author: str | None = None,
+    facts_mode: str | None = None,
+    row_id: int | str | None = None,
+) -> LineOaDecision:
+    if not decision.bubbles or (decision.action != "reply" and not decision.bubbles):
+        return decision
+    from lib.care.outbound_facts import evaluate_outbound_facts
+
+    customer_text = "\n".join(
+        m.text for m in normalize_line_messages(messages) if m.direction == "in" and m.text
+    )
+    gate = evaluate_outbound_facts(
+        channel_slug,
+        decision.bubbles,
+        customer_text=customer_text,
+        row_id=row_id,
+        author=author,
+        mode=facts_mode,
+    )
+    if not gate["blocked"]:
+        return decision
+    reason = f"outbound_facts_blocked:{','.join(gate['safe_reasons'])}"
+    if decision.action == "reply":
+        return LineOaDecision(
+            action="needs_human",
+            stage="escalate_outbound_facts",
+            bubbles=(),
+            reason=reason,
+            broker=decision.broker,
+            intent=decision.intent,
+            mt5_id=decision.mt5_id,
+            facts=decision.facts,
+        )
+    return LineOaDecision(
+        action="needs_human",
+        stage=decision.stage,
+        bubbles=(),
+        reason=f"{decision.reason}|{reason}" if decision.reason else reason,
+        broker=decision.broker,
+        intent=decision.intent,
+        mt5_id=decision.mt5_id,
+        facts=decision.facts,
+    )
+
+
 def plan_bl_line_oa_turn(
+    messages: Sequence[Any],
+    *,
+    private_vars: Mapping[str, str] | None = None,
+    channel_slug: str = "black_liquidity",
+    author: str | None = None,
+    facts_mode: str | None = None,
+    row_id: int | str | None = None,
+) -> LineOaDecision:
+    """Plan the next BLACK LIQUIDITY LINE OA LuNar reply or COS escalation (gated by outbound_facts)."""
+    dec = _plan_bl_line_oa_turn_inner(messages, private_vars=private_vars)
+    return _apply_line_oa_facts_gate(
+        dec,
+        messages,
+        channel_slug=channel_slug,
+        author=author,
+        facts_mode=facts_mode,
+        row_id=row_id,
+    )
+
+
+def _plan_bl_line_oa_turn_inner(
     messages: Sequence[Any],
     *,
     private_vars: Mapping[str, str] | None = None,

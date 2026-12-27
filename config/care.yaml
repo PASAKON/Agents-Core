@@ -26,3 +26,5 @@ browser_sender:                    # S2 OA Manager browser sender (docs/design/m
     per_char_seconds: [0.018, 0.045]
     min_stage_seconds: [0.30, 0.90]
     cooldown_seconds: [1.20, 2.80]
+outbound_facts_gate:
+  mode: log_only # log_only | enforce (default log_only; flip to enforce after reviewing logs)
