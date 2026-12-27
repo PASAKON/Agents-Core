@@ -141,7 +141,7 @@ def format_line_oa_cos_alert(
     chat_url = f"https://chat.line.biz/{BL_BOT_ID}/chat/{chat_id}" if chat_id else f"https://chat.line.biz/{BL_BOT_ID}"
 
     return (
-        f"[BL LINE OA AUTO-ESCALATION -> COO] {BL_DISPLAY_NAME} ({BL_BASIC_ID}) — reply held (zero guessing)\n"
+        f"[BL LINE OA AUTO-ESCALATION -> COS] {BL_DISPLAY_NAME} ({BL_BASIC_ID}) — reply held (zero guessing)\n"
         f"- Customer Display Name: {display_name}\n"
         f"- Chat ID / URL: {chat_id or '(sidebar)'} · {chat_url}\n"
         f"- Stage / Reason: {stage} ({reason})\n"
@@ -165,7 +165,7 @@ def process_opened_thread(
     coo_notifier: Callable[[str], dict[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Evaluate one opened `LineOaThreadState`: seed/skip if already answered, reply, or escalate to COO."""
+    """Evaluate one opened `LineOaThreadState`: seed/skip if already answered, reply, or escalate to COS."""
     ref_now = (now or utc_now()).astimezone(timezone.utc)
     now_str = utc_iso(ref_now)
     dname = state.display_name.strip()
@@ -185,7 +185,7 @@ def process_opened_thread(
     eff_preview = (sidebar_preview or last_msg.text or f"[{last_msg.kind}]").strip()
 
     # 1. Existing chat safety: if the latest message in the thread is ALREADY from our OA admin
-    #    (e.g. COO manually answered the trader), record watermark and NEVER double-reply!
+    #    (e.g. COS manually answered the trader), record watermark and NEVER double-reply!
     if last_msg.direction == "out":
         ledger.upsert_thread(
             chat_key=ckey,

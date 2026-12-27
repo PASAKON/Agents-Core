@@ -102,4 +102,4 @@ def test_shell_wrappers_syntax_and_org_other_cos_refusal(tmp_path):
         capture_output=True, text=True, timeout=15,
     )
     assert r_cos.returncode == 2
-    assert "not allowed for the COO" in r_cos.stderr
+    assert "not allowed for the COS" in r_cos.stderr

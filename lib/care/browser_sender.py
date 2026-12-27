@@ -7,7 +7,7 @@ Strictly offline implementation:
 - Per-hour and per-day rolling throttle ceilings from config (`null` placeholders stay `None`).
 - Human-like jittered pacing across pre-open, proportional typing/staging, and post-send cooldown.
 - Kill switch on `captcha`, `warning`, or `logout` (and broken UI selectors): halts immediately,
-  flips `care_sender_enabled` to `"false"`, alerts COO once, never auto re-enables.
+  flips `care_sender_enabled` to `"false"`, alerts COS once, never auto re-enables.
 - Fallback to webhook reply-token path (`api_reply` / `state='fallback'`) when sender is off.
 - Never logs or persists tokens or customer PII/text in error strings or alerts.
 """
@@ -1572,7 +1572,7 @@ class BrowserSender:
         return self.clock() < datetime.fromisoformat(exp)
 
     def _defer_logged_out(self, row_id: int) -> str:
-        """Hold the row, and tell the COO once per logout rather than once per row."""
+        """Hold the row, and tell the COS once per logout rather than once per row."""
         if not self.dry_run:
             self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
             if self.outbox.set_flag_once(LOGOUT_ALERT_FLAG, "1"):

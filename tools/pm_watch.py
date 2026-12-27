@@ -434,7 +434,7 @@ def _find_cos_workspace(rows: list[dict[str, Any]], coo_state: Mapping[str, Any]
         )
         if ws:
             return ws
-    # Fallback: locate active agent carrying org.role=coo label or COO display prefix.
+    # Fallback: locate active agent carrying org.role=coo label or COS display prefix.
     for a in rows:
         if not isinstance(a, dict) or a.get("archivedAt"):
             continue

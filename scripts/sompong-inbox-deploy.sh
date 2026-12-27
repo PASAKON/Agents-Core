@@ -140,7 +140,7 @@ if ! healthy; then
   die "release $SHA did not come up and there is no previous release to roll back to"
 fi
 
-# The bridge to the COO's Paseo chat runs the same release; nothing happens when it is not running.
+# The bridge to the COS's Paseo chat runs the same release; nothing happens when it is not running.
 "$SYSTEMCTL" try-restart sompong-paseo-bridge.service 2>/dev/null || echo "sompong-paseo-bridge was not restarted" >&2
 
 # 6. prune, never the live one

@@ -930,7 +930,7 @@ REGISTRY: tuple[ToolSpec, ...] = (
             "ใช้ได้/แก้/ไม่เอา by default; ask_run_wait prints 'picked: B (name) · "
             "note: ...' (QUESTIONS.md §11). "
             "Not the same tool as mcp__sompong__ask_ceo (SomPong's Telegram/LINE "
-            "question in the COO session)."
+            "question in the COS session)."
         ),
         params=(
             Param("question", str, ""), Param("options", list[str], None), Param("why", str, ""),

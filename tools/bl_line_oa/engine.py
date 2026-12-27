@@ -8,7 +8,7 @@ BLACK LIQUIDITY affiliate URLs (`CXO_Knowledge_ChannelPartnerLinks` §1B) while 
    total per turn, zero emojis, zero banned AI glyphs, zero `%` or currency/per-lot amounts.
 3. Zero-guessing rule: any media/image attachment, MT4/MT5 account verification request,
    back-pay/missing-rebate inquiry, or untaught/ambiguous question returns `action='needs_human'`
-   for deduplicated auto-escalation to COO (`project_head-164a50c1`).
+   for deduplicated auto-escalation to COS (`project_head-164a50c1`).
 """
 from __future__ import annotations
 
@@ -531,7 +531,7 @@ def plan_bl_line_oa_turn(
     *,
     private_vars: Mapping[str, str] | None = None,
 ) -> LineOaDecision:
-    """Plan the next BLACK LIQUIDITY LINE OA LuNar reply or COO escalation."""
+    """Plan the next BLACK LIQUIDITY LINE OA LuNar reply or COS escalation."""
     norm = normalize_line_messages(messages)
     turns = group_line_turns(norm)
     if not turns:
@@ -569,7 +569,7 @@ def plan_bl_line_oa_turn(
             reason="bare_sticker",
         )
 
-    # 1b. Any image / video / audio / file attachment in the latest peer turn -> escalate to COO (unless Vision handles image)!
+    # 1b. Any image / video / audio / file attachment in the latest peer turn -> escalate to COS (unless Vision handles image)!
     if non_sticker_media:
         media_kind = "image" if "image" in non_sticker_media else non_sticker_media[-1]
         return LineOaDecision(
@@ -614,7 +614,7 @@ def plan_bl_line_oa_turn(
             facts=facts_summary,
         )
 
-    # 2b. Sponsor / agency intake (CEO Q-20261225-0505-f48d): ask missing items once, then hand over to COO
+    # 2b. Sponsor / agency intake (CEO Q-20261225-0505-f48d): ask missing items once, then hand over to COS
     sponsor = plan_sponsor_intake(turns)
     if sponsor is not None:
         mode, bubbles, meta = sponsor
@@ -690,7 +690,7 @@ def plan_bl_line_oa_turn(
             facts=facts_summary,
         )
 
-    # 5. Account-check (`MT4/MT5 ID` sent) -> NEVER fake verification; escalate to COO for Partner check!
+    # 5. Account-check (`MT4/MT5 ID` sent) -> NEVER fake verification; escalate to COS for Partner check!
     latest_mt5 = _extract_mt5_id(peer_text)
     if latest_mt5:
         return LineOaDecision(
@@ -743,7 +743,7 @@ def plan_bl_line_oa_turn(
             facts=facts_summary,
         )
 
-    # Post-partner back-pay / missing-rebate dispute -> escalate immediately to COO
+    # Post-partner back-pay / missing-rebate dispute -> escalate immediately to COS
     if BACKPAY_OR_MISSING_REBATE_RE.search(peer_text):
         return LineOaDecision(
             action="needs_human",

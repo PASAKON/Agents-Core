@@ -4,9 +4,9 @@ Implements CEO Architecture Order Rule 1 (2026-12-18 16:42 TH):
 - Primary LLM: Google Gemini API (`CARE_GEMINI_API_KEY` with fallback to `GEMINI_API_KEY`, default `gemini-3-flash-preview`).
 - Fallback LLM: OpenRouter API (`OPENROUTER_WORKER_API_KEY` or `OPENROUTER_API_KEY`,
   default `google/gemini-3-flash-preview`).
-- ZERO `agy` CLI invocation and ZERO execution through any COO session.
+- ZERO `agy` CLI invocation and ZERO execution through any COS session.
 - Strict Confidence & Zero-Guessing Gate: any reply below `min_confidence` (default `0.80`)
-  is converted into `action='escalate'` so untaught or ambiguous turns wake COO instead of guessing.
+  is converted into `action='escalate'` so untaught or ambiguous turns wake COS instead of guessing.
 - Never includes API keys or raw secrets in error strings or logs.
 """
 from __future__ import annotations

@@ -16,12 +16,12 @@ A finding is an EPISODE: it starts the first run it is seen and ends the first r
 it is gone. Each episode gets one letter and at most one reminder (REMIND_S later),
 then nothing until it ends (§2b review of #292, B-2):
 
-  waiting   → the COO, and a PH's owner. Never the waiting session itself: it cannot
+  waiting   → the COS, and a PH's owner. Never the waiting session itself: it cannot
               read a letter while a prompt holds it, and a wake would press Enter on
               that prompt (B-1). Sent at once, kind blocker.
-  blocker   → the C-level holding it and the COO, at once, only while the PH is live.
-  idle      → the COO's digest only (kind fyi, one letter per DIGEST_S, no reminder).
-  host      → the digest of the COO and every live C-level, once per stale period; a
+  blocker   → the C-level holding it and the COS, at once, only while the PH is live.
+  idle      → the COS's digest only (kind fyi, one letter per DIGEST_S, no reminder).
+  host      → the digest of the COS and every live C-level, once per stale period; a
               host stale longer than HOST_RETIRED_S is a note, not a finding.
 
 A wake follows only a letter sent at once, and only when the recipient's own screen
@@ -304,7 +304,7 @@ def open_work() -> set[str] | None:
 
 def tier_of(box: str) -> str:
     """The tier that paces timed letters to `box`: a PH's projects row (normal when it has
-    none or the hub is unreadable), critical for every C-level and the COO."""
+    none or the hub is unreadable), critical for every C-level and the COS."""
     if not box.startswith("project_head-"):
         return "critical"
     return portfolio.tier_for({"owner_cto": box})
@@ -374,8 +374,8 @@ def recipients(f: dict, live_c_levels: list[str]) -> list[str]:
     if f["kind"] == "host":
         to = list(live_c_levels) + [coo]
     elif f["kind"] == "idle":
-        # An idle PH that owns open work: its lane C-level's digest too, not the COO's
-        # alone (C4: nobody drains the COO box). Still fyi, so no clock wake.
+        # An idle PH that owns open work: its lane C-level's digest too, not the COS's
+        # alone (C4: nobody drains the COS box). Still fyi, so no clock wake.
         owner = owner_box(f["box"].split("-", 1)[1]) if f["box"].startswith("project_head-") and f.get("work") else None
         to = [owner, coo]
     elif f["kind"] == "waiting":
@@ -551,7 +551,7 @@ def rewake_scan(sessions, now: float, state: dict, *, budget=None, tier_of=tier_
     """Phase 1 of the re-wake ladder (W2, design C3), before owner_relay.run on the same
     tick. Zero model calls. Returns (owner lines, boxes due a try).
 
-    Every live local C-level (not the COO: SomPong has no inbox hook, so a wake never
+    Every live local C-level (not the COS: SomPong has no inbox hook, so a wake never
     drains its box) and PH whose box holds an unread letter that is not fyi or report
     (those wait for the next prompt, token rule 2) is due a try at 5, 15 and 45 min of
     the oldest such letter's age, each x wake_interval (None, a low tier: no re-wake),
@@ -691,7 +691,7 @@ def with_lock_boxes(sessions) -> list[dict]:
     box's entry with its own status, and a busy record wins over an idle one for the same
     box. A live C-level box with no record at all is added with status idle: its status
     is unknown, so its screen gates a wake (a running turn there is "busy" and spends no
-    ladder try; prompt_ready refuses a choice prompt and a draft). Never the COO."""
+    ladder try; prompt_ready refuses a choice prompt and a draft). Never the COS."""
     lock_boxes = [b for b in live_c_levels() if not b.startswith("coo-")]
     merged: dict[str, dict] = {}
     for s in sessions:

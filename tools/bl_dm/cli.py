@@ -647,7 +647,7 @@ def format_offense_circuit_breaker_alert(
 ) -> str:
     host_tag = (os.environ.get("ORG_HOST") or "contabo").strip()
     return (
-        "[BL-DM OFFENSE CIRCUIT BREAKER -> COO] 24-Hour Offense DM Pause Tripped!\n"
+        "[BL-DM OFFENSE CIRCUIT BREAKER -> COS] 24-Hour Offense DM Pause Tripped!\n"
         f"- Host: {host_tag}\n"
         f"- Target Handle: @{user_handle.lstrip('@')}\n"
         f"- Trigger: {kind} ({detail})\n"
@@ -1597,7 +1597,7 @@ def resolve_cos_recipient(
        mailbox, never an AGY room).
     2. Local `state/agy-sessions/*.json` with `lane == 'coo'` or `role == 'coo'`.
     3. Cross-host `tools.send_to_agy.list_conversations(hosts=('contabo', 'mac'))` matching
-       `lane == 'coo'`, `role == 'coo'`, `coo-*`, or `project_head-*` with `COS`/`COO` in title.
+       `lane == 'coo'`, `role == 'coo'`, `coo-*`, or `project_head-*` with `COS`/`COS` in title.
     4. Fallback `('coo', None)` (local Claude `coo` mailbox + `mail_wake`).
     """
     eff_env = os.environ if env is None else env
@@ -1671,7 +1671,7 @@ def export_dm_case_file(
     case_root: Path | None = None,
     channel: ChannelSettings | None = None,
 ) -> str:
-    """Export a BL TikTok DM escalation into a group-readable case folder for the COO.
+    """Export a BL TikTok DM escalation into a group-readable case folder for the COS.
 
     Uses an in-memory SQLite shim matching the tables `lib.care.case_file.write` queries so
     `case_file.py` stays untouched for LINE. Never raises: returns "" on any export failure.
@@ -1894,7 +1894,7 @@ def format_cos_escalation_alert(
     screenshot_path: str | None,
     case_file_path: str | None = None,
 ) -> str:
-    """Build a structured, human-readable escalation payload for COO."""
+    """Build a structured, human-readable escalation payload for COS."""
     host_tag = (os.environ.get("ORG_HOST") or "").strip()
     shot_display = "(not captured)"
     if screenshot_path:
@@ -1911,7 +1911,7 @@ def format_cos_escalation_alert(
     facts_json = json.dumps(dict(facts or {}), ensure_ascii=False, sort_keys=True)
     case_line = f"- Case File: {case_file_path}\n" if case_file_path else ""
     return (
-        "[BL-DM AUTO-ESCALATION -> COO] Untaught customer question (reply held — zero guessing)\n"
+        "[BL-DM AUTO-ESCALATION -> COS] Untaught customer question (reply held — zero guessing)\n"
         f"- Customer: @{user_handle.lstrip('@')}{name_part}\n"
         f"- Conv ID / Folder: {conv_id or '(handle)'} ({folder})\n"
         f"- Stage / Reason: {stage} ({reason})\n"
@@ -1930,7 +1930,7 @@ def deliver_cos_escalation_alert(
     explicit_recipient: str | None = None,
     snippet: str = "",
 ) -> dict[str, Any]:
-    """Deliver an escalation alert to the active COO AGY room (cross-host Mac/Contabo via
+    """Deliver an escalation alert to the active COS AGY room (cross-host Mac/Contabo via
     `tools.send_to_agy.send`), falling back to local Claude `coo` mailbox + `mail_wake`.
 
     The fallback says `delivered` only when the session it wakes can read the letter: a box on
@@ -1938,7 +1938,7 @@ def deliver_cos_escalation_alert(
     Anything else is `delivered: False` with the reason, also printed to stderr."""
     if not (alert_text or "").strip():
         detail = "empty alert text: nothing sent"
-        print(f"bl_dm: COO escalation NOT delivered: {detail}", file=sys.stderr)
+        print(f"bl_dm: COS escalation NOT delivered: {detail}", file=sys.stderr)
         return {"delivered": False, "recipient": "", "channel": "refused", "detail": detail}
     target_box, target_host = resolve_coo_recipient(explicit_recipient, allow_remote_scan=True)
     recipient_label = f"{target_host}:{target_box}" if target_host else target_box
@@ -1969,7 +1969,7 @@ def deliver_cos_escalation_alert(
 
     def failed(why: str) -> dict[str, Any]:
         detail = "; ".join([why, *errors])[:500]
-        print(f"bl_dm: COO escalation NOT delivered: {detail}", file=sys.stderr)
+        print(f"bl_dm: COS escalation NOT delivered: {detail}", file=sys.stderr)
         return {"delivered": False, "recipient": recipient_label, "channel": "failed", "detail": detail}
 
     fallback_role, fallback_sid = "coo", ""
@@ -1991,7 +1991,7 @@ def deliver_cos_escalation_alert(
             fallback_role = "coo"
             fallback_sid = send_to_cxo._active_session_id("coo") or ""
             if not fallback_sid or fallback_sid == "fresh":
-                return failed("mailbox fallback refused: no live COO session to read the letter")
+                return failed("mailbox fallback refused: no live COS session to read the letter")
         fallback_box = f"{fallback_role}-{fallback_sid}"
 
         from lib import mailbox
@@ -2229,7 +2229,7 @@ def _handle_opened_defense_thread(
 
     # CEO UX Rule (ข): One-Holding-Ack / Pending-Escalation Silence — if the thread already has an open
     # escalation (`needs_human == 1`) or we already sent a holding ack within 3h, NEVER send a 2nd holding/auto
-    # bubble when the customer types follow-up lines; append silently for COO and wait for human reply!
+    # bubble when the customer types follow-up lines; append silently for COS and wait for human reply!
     if had_open_needs_human or recent_holding_within_3h:
         hold_reason = (
             f"followup_while_open_escalation:{existing_conv_before.get('needs_human_reason') or 'pending'}"
@@ -2620,7 +2620,7 @@ def _handle_opened_defense_thread(
                             "screenshot_path": screenshot_path,
                             "case_file_path": case_file_path,
                         }
-                        # Point 3: sponsor handoff says "แจ้งคุณกอล์ฟเรียบร้อยแล้ว" — send ONLY after COO alert succeeded.
+                        # Point 3: sponsor handoff says "แจ้งคุณกอล์ฟเรียบร้อยแล้ว" — send ONLY after COS alert succeeded.
                         if is_sponsor_handoff and bool(delivery.get("delivered")):
                             hold_sent = _send_hold_parts()
 

@@ -8,7 +8,7 @@ CEO 1 Dec 2026 ~23:4x TH (via COO), plan A-D:
   C) Chrome down -> alert (the CEO taps "เปิด" on the relay; relaunch over ssh dies, see relay-login).
   D) no saved passwords, no typed credentials.
 Still signed out, or Chrome down -> one relay request on winbox's Console + one urgent letter
-to the COO, at most once per 6 h per Chrome.
+to the COS, at most once per 6 h per Chrome.
 
 Unattended and gentle on winbox (the CookieRun bot may be running): everything goes through
 CDP over an ssh tunnel -- no window is activated, nothing is clicked on the desktop, one page

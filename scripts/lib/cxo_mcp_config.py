@@ -222,8 +222,8 @@ def _org_tool_names(root: str, role: str = "") -> tuple[str, ...]:
     return names
 
 
-# The COO session (SomPong, unix user `sompong`) gets its own "org" server: runners/
-# coo_mcp_server.py holds no hub credential and only talks to the COO gate's socket, and it serves
+# The COS session (SomPong, unix user `sompong`) gets its own "org" server: runners/
+# coo_mcp_server.py holds no hub credential and only talks to the COS gate's socket, and it serves
 # only the worker tools CEO card Q-20261013-1948-4a33 gives SomPong (researcher, data_analyst,
 # browser_operator). Its tool names come from the server itself, so the two cannot drift.
 COO_ROLE = "coo"

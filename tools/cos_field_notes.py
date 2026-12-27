@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Read the field notes SomPong filed through the COO gate (#24b), so a CTO or PH can fold them into
+"""Read the field notes SomPong filed through the COS gate (#24b), so a CTO or PH can fold them into
 the skill by hand.
 
     bash scripts/hub/org-python.sh tools/coo_field_notes.py list [--since ISO]
 
 Prints one line per note, oldest first: `skill · tag · ts · text`. Runs as root with ORG_DB_URL, the
-hub owner's connection: the COO's own role (org_coo) can write a note but never read one back.
+hub owner's connection: the COS's own role (org_coo) can write a note but never read one back.
 
 "Pending" is every note at or after --since. A note has no folded flag (events are append-only), so
 write down the ts of the last note you folded and pass it next time, or you read the same notes
-again. The skill file is changed by hand and never by this tool, by the gate or by the COO.
+again. The skill file is changed by hand and never by this tool, by the gate or by the COS.
 
-The text was written by the COO's tools: control characters are replaced before anything is printed,
+The text was written by the COS's tools: control characters are replaced before anything is printed,
 so a note cannot move the cursor or paint over a line of a CTO's terminal.
 """
 from __future__ import annotations

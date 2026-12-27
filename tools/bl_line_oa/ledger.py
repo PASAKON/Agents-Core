@@ -1,4 +1,4 @@
-"""SQLite ledger for BLACK LIQUIDITY LINE OA (@484hmkqs) idempotency, 2-gear standby, and COO dedupe.
+"""SQLite ledger for BLACK LIQUIDITY LINE OA (@484hmkqs) idempotency, 2-gear standby, and COS dedupe.
 
 Runtime state lives strictly outside git (default `/opt/MoonieXHQ/Work/bl-line-oa/state`).
 """

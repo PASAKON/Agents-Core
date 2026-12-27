@@ -930,7 +930,7 @@ class DMLedger:
         delivery_detail: str | None = None,
         created_at: str | None = None,
     ) -> int:
-        """Idempotently record an escalation row (`INSERT OR IGNORE`) so repeated ticks never spam COO."""
+        """Idempotently record an escalation row (`INSERT OR IGNORE`) so repeated ticks never spam COS."""
         if mode not in ("live", "dry_run"):
             raise ValueError(f"mode must be 'live' or 'dry_run', got {mode!r}")
         ts = created_at or utc_now_iso()

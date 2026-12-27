@@ -335,7 +335,7 @@ def ph_sid(session) -> str:
 def link_ph(project_id: str, session: str, *, actor: str, now: datetime | None = None, conn=None) -> dict:
     """Make `session` the Project Head of a project (projects.ph_session): how a lane's C-level binds a PH
     that was opened after the project row, or hands the project to a new PH. Who may call it is decided by
-    tools/portfolio.py (a C-level of the lane, the COO, the CEO; never a PH). Writes one event, kind
+    tools/portfolio.py (a C-level of the lane, the COS, the CEO; never a PH). Writes one event, kind
     PH_LINK_EVENT_KIND, body {"op": "ph_link", "from": <old or null>, "to": <new>}.
     Returns {project, ph_session, from}."""
     now, actor, sid = _utc(now), _actor(actor), ph_sid(session)
@@ -578,7 +578,7 @@ def lock_take(resource: str, until: datetime, *, holder: str, project_id: str | 
 
 
 def lock_release(resource: str, *, holder: str, force: bool = False, conn=None) -> bool:
-    """Release a lock. Only its holder may, unless `force` (the COO or the CEO). False when the
+    """Release a lock. Only its holder may, unless `force` (the COS or the CEO). False when the
     resource was not locked."""
     holder = _actor(holder)
     with _tx(conn) as c:
