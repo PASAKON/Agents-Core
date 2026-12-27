@@ -23,10 +23,13 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
+
+from lib import org_flags
 
 PROJECT_MOONIEX_ID = "1NjXdmQM2Fx0Payd-rqL5hW7B1DDQJSXY"
 CUSTOMERS_FOLDER_NAME = "CUSTOMERS"
+FILING_FLAG = "CARE_DRIVE_FILING_ENABLED"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 ALLOWED_KINDS = ("media", "payment")
 KIND_SUBFOLDER = {"media": "Media", "payment": "Payments"}
@@ -380,6 +383,46 @@ def file_care_media(
         "created_folders": created_folders,
         "results": results,
     }
+
+
+def maybe_file_care_media(
+    *,
+    customer_id: str,
+    display_name: str | None,
+    paths: list[str | Path],
+    caller: str,
+    kind: str = "media",
+    dry_run: bool = False,
+    drive: DriveOps | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any] | None:
+    """Best-effort hook for care ingest and send paths, gated by CARE_DRIVE_FILING_ENABLED.
+
+    Off by default. Failures are swallowed and logged with caller, count, and error class only;
+    customer display name, customer ID, local paths, and raw exception text never reach any log line.
+    """
+    if not org_flags.on(FILING_FLAG):
+        return None
+    items: list[FilingItem] = []
+    for raw in paths or ():
+        p = Path(raw)
+        if p.is_file() and not p.is_symlink():
+            items.append(FilingItem(local_path=p, kind=kind))
+    if not items:
+        return None
+    emit = log_fn if log_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    try:
+        return file_care_media(
+            customer_id=customer_id,
+            display_name=display_name,
+            items=items,
+            caller=caller,
+            dry_run=dry_run,
+            drive=drive,
+        )
+    except Exception as exc:  # noqa: BLE001 -- Drive failure must never stop or delay a reply
+        emit(f"care_drive_file failed caller={caller} count={len(items)} err={type(exc).__name__}")
+        return None
 
 
 def parse_row_json(row: dict[str, Any], default_kind: str = "media") -> tuple[str, str, list[FilingItem]]:

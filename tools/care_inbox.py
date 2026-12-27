@@ -775,6 +775,15 @@ def read_db_chat_local(
             line_token=line_tok,
             http_bytes=http_bytes,
         )
+        if saved_media:
+            from tools.care_drive_file import maybe_file_care_media
+
+            maybe_file_care_media(
+                customer_id=sender_id,
+                display_name=display_name,
+                paths=saved_media,
+                caller="ingest",
+            )
 
     return {
         "ok": True,
