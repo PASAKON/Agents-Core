@@ -40,7 +40,9 @@ if str(ROOT) not in sys.path:
 from lib import db as db_lib  # noqa: E402
 from lib import db_pg  # noqa: E402
 
-EVENTS_WINDOW_DAYS = 30
+# 7, not 30: 30 days had grown to 372k rows, and copying them every 15 minutes took 800 MB of RAM
+# and 35 s of CPU on Contabo (2026-12-27). The fallback only needs recent events.
+EVENTS_WINDOW_DAYS = 7
 
 
 def _events_cutoff() -> str:
