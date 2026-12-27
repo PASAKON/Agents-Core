@@ -10,7 +10,7 @@ Implements CEO-approved `lunar_proactive_goal_engine_spec.md`:
       * `silent_api_rebate_check` (D+1 11:00 TH): confirms partner commission + client rebate ->
         `rebate_cycle_complete` + 1 congratulation message; if traded (`lots > 0`) and `rebate == 0` ->
         sets `blocker_code = 'traded_but_no_rebate'` and Auto-Alerts COS immediately (0 write actions!).
-  - Proactive Care Lane (`ALL_Rules_HumanVoice` + `COO_Standard_LunarChatClosing`):
+  - Proactive Care Lane (`ALL_Rules_HumanVoice` + `COS_Standard_LunarChatClosing`):
       * `exness_72h_checkin` (+72h Exness partner-change approval email check-in).
       * Problem-aware `blocker_resolution` / `mt5_id` follow-ups (max 2, anti-duplicate across ledgers).
       * Cross-platform fallback: if TikTok DM 48h window is closed, automatically delivers via linked

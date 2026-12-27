@@ -1032,7 +1032,7 @@ STANDALONE_COPYABLE_BUBBLE_RE = re.compile(
 
 
 def _format_exness_migrate_4_bubbles(partner_id: str) -> str:
-    """CEO-approved 4-bubble Exness Partner Migration sequence (COO_Standard_LunarChatClosing §2)."""
+    """CEO-approved 4-bubble Exness Partner Migration sequence (COS_Standard_LunarChatClosing §2)."""
     return "\n".join(
         [
             "ย้ายพาร์ทเนอร์ Exness ครับ",

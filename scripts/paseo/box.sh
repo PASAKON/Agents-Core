@@ -24,7 +24,7 @@ LIMIT=${BOX_SECONDS:-540}
 code=$(cat)
 [ -n "$code" ] || { echo "box: no commands on stdin" >&2; exit 64; }
 [ "$(uname -s)" != Darwin ] || exec /bin/bash "$here/scripts/paseo/box-mac.sh" "$code" "$ROOT" "${BOX_SECONDS:-3600}"
-# The COO's user may not make a scope of its own; its room has a memory limit already.
+# The COS's user may not make a scope of its own; its room has a memory limit already.
 limit=(systemd-run --scope --quiet --collect -p MemoryMax=1500M -p MemorySwapMax=0 -p CPUWeight=20 -p TasksMax=400 --)
 [ "$(id -u)" -eq 0 ] || limit=()
 command -v bwrap >/dev/null && command -v "${limit[0]:-bwrap}" >/dev/null || { echo "box: bwrap or systemd-run is missing; nothing ran" >&2; exit 69; }
@@ -53,7 +53,7 @@ done
 for d in "$HQ/Work/LunarAgent"; do
   [ -d "$d" ] && args+=(--ro-bind "$d" "$d")
 done
-if [ "$(id -u)" -ne 0 ]; then       # the COO's drafts
+if [ "$(id -u)" -ne 0 ]; then       # the COS's drafts
   for d in "$SOMPONG/work/briefs" "$SOMPONG/work/quotes"; do
     [ -w "$d" ] && args+=(--bind "$d" "$d")
   done

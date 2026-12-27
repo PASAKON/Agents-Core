@@ -1,0 +1,54 @@
+# Real job resource footprints (peak usage per job kind and host).
+# Loaded by lib/footprints.py and used by the peak-fit host router.
+# A `default` host entry under a job kind applies to any host without its own
+# measurement (e.g. mac). Missing kind/host falls back to top-level `default`.
+# basis: measured | estimated
+
+default:
+  peak_ram_gb: 1.5
+  peak_cpu_cores: 1.0
+  peak_disk_gb: 1.0
+  basis: estimated
+
+jobs:
+  session:
+    contabo:
+      peak_ram_gb: 0.5
+      peak_cpu_cores: 0.25
+      peak_disk_gb: 0.2
+      basis: measured
+  agy_room:
+    contabo:
+      peak_ram_gb: 0.35
+      peak_cpu_cores: 0.2
+      peak_disk_gb: 0.0
+      basis: measured
+    winbox:
+      peak_ram_gb: 0.26
+      peak_cpu_cores: 0.2
+      peak_disk_gb: 0.0
+      basis: measured
+  code:
+    default:
+      peak_ram_gb: 1.5
+      peak_cpu_cores: 1.0
+      peak_disk_gb: 0.9
+      basis: estimated
+  text:
+    default:
+      peak_ram_gb: 0.5
+      peak_cpu_cores: 0.25
+      peak_disk_gb: 0.1
+      basis: estimated
+  render:
+    contabo:
+      peak_ram_gb: 1.5
+      peak_cpu_cores: 3.0
+      peak_disk_gb: 3.1
+      basis: estimated
+  backtest:
+    winbox:
+      peak_ram_gb: 0.51
+      peak_cpu_cores: 1.0
+      peak_disk_gb: 0.2
+      basis: measured
