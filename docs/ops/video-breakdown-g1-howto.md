@@ -1,5 +1,7 @@
 # Video Breakdown Pipeline (G1 Approved Stack) — How To Run (CMO / CGO)
 
+> **G1 test tools; the one-command version for any clip is G2.** (The winbox runners below take `--s2`/`--s1`/`--s3` and `--script-tsv` for the G1 benchmark harness; G2 is COS's call.)
+
 Locked decisions from G1 (`Q-20261227-1840-31bb`, `$0` cash / `0` Colab CU / `0` paid API calls):
 
 | Part | Approved Engine | Measured Score | Host |
