@@ -2638,7 +2638,7 @@ def plan_lunar_turn_or_agno(
         channel_slug=channel_slug,
         author=author,
         facts_mode=facts_mode,
-        row_id=customer_id or None,
+        row_id=None,
     )
 
 

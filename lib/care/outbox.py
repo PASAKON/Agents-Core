@@ -330,9 +330,10 @@ def make_idempotency_key(channel_id: str, recipient_id: str, source_event_id: st
 
 
 class Outbox:
-    def __init__(self, conn, clock=_now):
+    def __init__(self, conn, clock=_now, notify_fn=None):
         self.conn = conn
         self.clock = clock
+        self.notify_fn = notify_fn
 
     def init_schema(self) -> None:
         self.conn.executescript(SQLITE_SCHEMA)
@@ -424,9 +425,31 @@ class Outbox:
         row = self.get(row_or_id) if isinstance(row_or_id, int) else row_or_id
         return find_foreign_account_numbers(row, self.conn)
 
+    def _notify_outbound_facts_blocked(self, row_id: int, channel: str, reasons: list[str]) -> None:
+        """Notify COS once per blocked outbox row (channel, row_id, sanitized reason only)."""
+        try:
+            first_time = self.set_flag_once(f"outbound_facts_alerted:{row_id}", "1")
+        except Exception:  # noqa: BLE001 -- minimal DBs may omit care_state
+            first_time = True
+        if not first_time:
+            return
+        body = (
+            f"outbound_facts blocked outbox row_id={row_id} "
+            f"channel={channel} reasons={','.join(reasons) or 'unknown'}"
+        )
+        try:
+            if self.notify_fn is not None:
+                self.notify_fn(body)
+            else:
+                from tools import care_outbox
+
+                care_outbox._letter_to_cos("outbound_facts blocked", body, "blocker")
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("outbound_facts notify failed row_id=%s err=%s", row_id, type(exc).__name__)
+
     def claim_sending(self, row_id: int, via: str, *, author: Optional[str] = None,
                       customer_text: str = "", allowed_extra_numbers: tuple[str, ...] | list[str] = (),
-                      facts_mode: Optional[str] = None) -> bool:
+                      facts_mode: Optional[str] = None, notify_fn=None) -> bool:
         """Atomic queued/deferred/fallback -> sending. MUST run before any send."""
         if via not in VIAS:
             raise ValueError("bad via")
@@ -464,6 +487,15 @@ class Outbox:
                         f"outbound_facts_blocked:{','.join(gate['safe_reasons'])}",
                         from_states=allowed_states,
                     )
+                    if notify_fn is not None:
+                        prev = self.notify_fn
+                        self.notify_fn = notify_fn
+                        try:
+                            self._notify_outbound_facts_blocked(row_id, gate["channel"], gate["safe_reasons"])
+                        finally:
+                            self.notify_fn = prev
+                    else:
+                        self._notify_outbound_facts_blocked(row_id, gate["channel"], gate["safe_reasons"])
                     return False
         ts = self._ts()
         marks = ",".join("?" * len(allowed_states))

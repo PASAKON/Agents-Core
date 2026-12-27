@@ -1141,8 +1141,6 @@ class LunarGatewayService:
             bubbles = [str(b).strip() for b in (payload.get("bubbles") or []) if str(b).strip()]
             drain_live = bool(payload.get("drain_live", False))
             check_dota2 = bool(payload.get("respect_dota2", False))
-            author = str(payload.get("author") or "").strip() or None
-            facts_mode = str(payload.get("facts_mode") or "").strip() or None
 
             if not cid or not bubbles or len(bubbles) > 5:
                 return 422, {"ok": False, "error": "customer_id and 1..5 non-empty bubbles required", "code": "invalid_bubbles"}
@@ -1188,13 +1186,14 @@ class LunarGatewayService:
                     customer_text = "\n".join(str(r[0] or "") for r in in_rows if r and r[0])
                 except Exception:  # noqa: BLE001
                     customer_text = ""
+                # Gateway caller is ALWAYS the agent: never read author or facts_mode from payload.
                 facts_res = evaluate_outbound_facts(
                     channel,
                     bubbles,
                     customer_text=customer_text,
-                    row_id="gateway",
-                    author=author,
-                    mode=facts_mode,
+                    row_id=None,
+                    author=None,
+                    mode=None,
                 )
                 if facts_res["blocked"]:
                     self.notify_coo_fn(
@@ -1222,9 +1221,9 @@ class LunarGatewayService:
                         payload=[{"type": "text", "text": b} for b in bubbles],
                         reply_token=None,
                         channel_basic_id=profile.channel_basic_id,
-                        author=author,
+                        author=None,
                         customer_text=customer_text,
-                        facts_mode=facts_mode,
+                        facts_mode=None,
                     )
                 except OutboundFactsBlockedError as exc:
                     self.notify_coo_fn(

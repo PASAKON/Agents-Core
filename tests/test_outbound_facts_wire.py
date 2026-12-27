@@ -39,8 +39,19 @@ def _no_pii_in_logs(caplog: pytest.LogCaptureFixture, *forbidden: str) -> None:
         assert bad not in joined, f"PII leaked into logs: {bad!r}"
 
 
-def test_default_config_mode_is_log_only():
+def test_default_config_mode_is_log_only_and_warns_on_bad_or_unreadable(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.WARNING, logger="lib.care.outbound_facts")
     assert obf.outbound_facts_mode() == "log_only"
+
+    bad_cfg = tmp_path / "bad.yaml"
+    bad_cfg.write_text("outbound_facts_gate:\n  mode: typo_mode\n", encoding="utf-8")
+    assert obf.outbound_facts_mode(bad_cfg) == "log_only"
+    assert "typo_mode" in caplog.text
+
+    caplog.clear()
+    missing_cfg = tmp_path / "does-not-exist.yaml"
+    assert obf.outbound_facts_mode(missing_cfg) == "log_only"
+    assert "FileNotFoundError" in caplog.text
 
 
 def test_outbox_enqueue_and_claim_sending_all_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture):
@@ -91,6 +102,8 @@ def test_outbox_enqueue_and_claim_sending_all_rules(tmp_path: Path, monkeypatch:
     assert "unverified_url" in exc_info.value.reasons
 
     # Blocked at claim_sending in enforce mode (row enqueued under log_only, then flipped to enforce)
+    # Also notifies COS ONCE per row (channel, row_id, sanitized reason only; zero customer text).
+    cos_alerts: list[str] = []
     rid_block_claim, _ = ob.enqueue(
         idempotency_key="k-block-claim",
         recipient_id="U4",
@@ -100,10 +113,18 @@ def test_outbox_enqueue_and_claim_sending_all_rules(tmp_path: Path, monkeypatch:
         channel_basic_id="@484hmkqs",
         facts_mode="log_only",
     )
-    assert ob.claim_sending(rid_block_claim, "oa_browser", facts_mode="enforce") is False
+    assert ob.claim_sending(rid_block_claim, "oa_browser", facts_mode="enforce", notify_fn=cos_alerts.append) is False
     row = ob.get(rid_block_claim)
     assert row["state"] == "failed"
     assert str(row["last_error"]).startswith("outbound_facts_blocked:unverified_url")
+    assert len(cos_alerts) == 1
+    assert f"row_id={rid_block_claim}" in cos_alerts[0]
+    assert "unverified_url" in cos_alerts[0]
+    assert secret_name not in cos_alerts[0]
+    assert bad_url not in cos_alerts[0]
+    # Repeated claim_sending must NOT send a duplicate COS alert for the same row.
+    ob._notify_outbound_facts_blocked(rid_block_claim, "black_liquidity", ["unverified_url"])
+    assert len(cos_alerts) == 1
 
     # Human reply (CEO/COS) is NEVER blocked even in enforce mode (enqueue + claim_sending)
     rid_human, _ = ob.enqueue(
@@ -157,8 +178,11 @@ def test_outbox_enqueue_and_claim_sending_all_rules(tmp_path: Path, monkeypatch:
             facts_mode="log_only",
         )
     assert "gate_error:RuntimeError" in exc_enq.value.reasons
-    assert ob.claim_sending(rid_exc, "oa_browser", facts_mode="log_only") is False
+    exc_alerts: list[str] = []
+    assert ob.claim_sending(rid_exc, "oa_browser", facts_mode="log_only", notify_fn=exc_alerts.append) is False
     assert ob.get(rid_exc)["last_error"] == "outbound_facts_blocked:gate_error:RuntimeError"
+    assert len(exc_alerts) == 1
+    assert f"row_id={rid_exc}" in exc_alerts[0]
     _no_pii_in_logs(caplog, secret_name, "SECRET_PATH_TOKEN", bad_url)
 
 
@@ -169,13 +193,15 @@ def test_lunar_gateway_chat_action_all_rules(tmp_path: Path, monkeypatch: pytest
     bad_code = "FAKECODE999"
     secret_name = "GW_CUSTOMER_SECRET_NAME"
 
+    # Enforce mode comes ONLY from config (outbound_facts_mode), never from request payload.
+    monkeypatch.setattr(obf, "outbound_facts_mode", lambda _p=None: "enforce")
+
     # Allowed
     code, body = svc.dispatch("POST", "/internal/lunar/winbox/chat-action", hdrs, {
         "channel": "black_liquidity",
         "customer_id": "U100",
         "display_name": secret_name,
         "bubbles": ["898DY"],
-        "facts_mode": "enforce",
     })
     assert code == 200 and body["ok"] is True
 
@@ -185,23 +211,23 @@ def test_lunar_gateway_chat_action_all_rules(tmp_path: Path, monkeypatch: pytest
         "customer_id": "U101",
         "display_name": secret_name,
         "bubbles": [f"รหัสพาร์ทเนอร์ {bad_code}"],
-        "facts_mode": "enforce",
     })
     assert code == 422 and body["code"] == "outbound_facts_blocked"
     assert len(alerts) == 1
     assert "unverified_code" in alerts[0]
     assert secret_name not in alerts[0]
 
-    # Human reply (CEO) -> allowed even in enforce mode
-    code, body = svc.dispatch("POST", "/internal/lunar/winbox/chat-action", hdrs, {
-        "channel": "black_liquidity",
-        "customer_id": "U102",
-        "display_name": secret_name,
-        "bubbles": [f"รหัสพาร์ทเนอร์ {bad_code}"],
-        "author": "ceo",
-        "facts_mode": "enforce",
-    })
-    assert code == 200 and body["ok"] is True
+    # Bypass attempts via payload author=ceo|cos|human and facts_mode=log_only MUST still be blocked!
+    for spoof_author in ("ceo", "cos", "human"):
+        code, body = svc.dispatch("POST", "/internal/lunar/winbox/chat-action", hdrs, {
+            "channel": "black_liquidity",
+            "customer_id": f"U102-{spoof_author}",
+            "display_name": secret_name,
+            "bubbles": [f"รหัสพาร์ทเนอร์ {bad_code}"],
+            "author": spoof_author,
+            "facts_mode": "log_only",
+        })
+        assert code == 422 and body["code"] == "outbound_facts_blocked", f"bypass succeeded for author={spoof_author}"
 
     # Unknown channel -> 422
     code, body = svc.dispatch("POST", "/internal/lunar/winbox/chat-action", hdrs, {
@@ -212,14 +238,14 @@ def test_lunar_gateway_chat_action_all_rules(tmp_path: Path, monkeypatch: pytest
     })
     assert code == 422
 
-    # Gate exception -> ALWAYS blocked even in log_only
+    # Gate exception -> ALWAYS blocked even in log_only config mode
+    monkeypatch.setattr(obf, "outbound_facts_mode", lambda _p=None: "log_only")
     monkeypatch.setattr(obf, "check_outbound_facts", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
     code, body = svc.dispatch("POST", "/internal/lunar/winbox/chat-action", hdrs, {
         "channel": "black_liquidity",
         "customer_id": "U104",
         "display_name": secret_name,
         "bubbles": ["สวัสดีครับ"],
-        "facts_mode": "log_only",
     })
     assert code == 422 and body["code"] == "outbound_facts_blocked"
     assert "gate_error:RuntimeError" in body["reasons"]
@@ -240,10 +266,11 @@ def test_bl_dm_lunar_all_rules(monkeypatch: pytest.MonkeyPatch, caplog: pytest.L
         "action": "reply",
         "bubbles": ["รหัสพาร์ทเนอร์ FAKE777 ครับ"],
     }
-    blk = bl_lunar.plan_lunar_turn_or_agno(msgs, customer_id="C1", agno_transport=bad_agno, facts_mode="enforce")
+    blk = bl_lunar.plan_lunar_turn_or_agno(msgs, customer_id="CUST_ID_SHOULD_NOT_LOG", agno_transport=bad_agno, facts_mode="enforce")
     assert blk.action == "needs_human"
     assert blk.bubbles == ()
     assert blk.reason.startswith("outbound_facts_blocked:unverified_code")
+    _no_pii_in_logs(caplog, "CUST_ID_SHOULD_NOT_LOG")
 
     # Human author allowed even in enforce mode
     hum = bl_lunar.plan_lunar_turn_or_agno(msgs, customer_id="C1", agno_transport=bad_agno, author="cos", facts_mode="enforce")

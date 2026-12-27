@@ -347,9 +347,13 @@ def outbound_facts_mode(config_path: Path | None = None) -> str:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         section = data.get("outbound_facts_gate") or {}
-        raw = str(section.get("mode") or "log_only").strip().lower()
-        return raw if raw in _VALID_MODES else "log_only"
-    except Exception:  # noqa: BLE001 -- unreadable config falls back to default log_only
+        raw = str(section.get("mode") if section.get("mode") is not None else "log_only").strip().lower()
+        if raw in _VALID_MODES:
+            return raw
+        _LOG.warning("outbound_facts invalid config mode=%r; defaulting to log_only", raw)
+        return "log_only"
+    except Exception as exc:  # noqa: BLE001 -- unreadable config falls back to default log_only
+        _LOG.warning("outbound_facts unreadable config (%s); defaulting to log_only", type(exc).__name__)
         return "log_only"
 
 
