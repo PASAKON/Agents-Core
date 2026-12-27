@@ -15,6 +15,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
@@ -289,6 +290,23 @@ def call_openrouter_chat_completions(
     return decision
 
 
+_GEMINI_CAP_RE = re.compile(r"spend(?:ing)?[ _-]?(?:cap|limit)", re.IGNORECASE)
+_GEMINI_BURST_RE = re.compile(r"per[ _-]?minute|rate[ _-]?limit", re.IGNORECASE)
+_GEMINI_QUOTA_RE = re.compile(r"billing|(?:per[ _-]?(?:day|month)|daily|monthly)", re.IGNORECASE)
+
+
+def _gemini_out_of_budget(code: int, body: str) -> bool:
+    """Google answers 429 (or 403), never 402, when the project's spending cap or daily quota is used up.
+
+    A per-minute limit is also 429 RESOURCE_EXHAUSTED, and its text names billing; it clears by itself, so it is not one.
+    """
+    if code not in (403, 429):
+        return False
+    if _GEMINI_CAP_RE.search(body):
+        return True
+    return not _GEMINI_BURST_RE.search(body) and bool(_GEMINI_QUOTA_RE.search(body))
+
+
 def generate_care_decision(
     *,
     system_prompt: str,
@@ -350,16 +368,16 @@ def generate_care_decision(
             except urllib.error.HTTPError as exc:
                 body_snip = ""
                 try:
-                    body_snip = exc.read().decode("utf-8", errors="replace")[:160]
+                    body_snip = exc.read().decode("utf-8", errors="replace")[:600]
                 except Exception:  # noqa: BLE001
                     body_snip = ""
-                if exc.code == 402:
+                if exc.code == 402 or _gemini_out_of_budget(exc.code, body_snip):
                     http_402_hits.append("gemini")
                 else:
                     other_failures += 1
                 errors.append(
                     _scrub_secret(
-                        f"gemini_http_{exc.code}:{body_snip}",
+                        f"gemini_http_{exc.code}:{body_snip[:160]}",
                         gemini_key,
                         openrouter_key,
                     )

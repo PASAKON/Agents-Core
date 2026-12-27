@@ -363,3 +363,27 @@ def test_care_runner_leaves_row_pending_and_dedupes_handoff_alert(
     assert res2["threads"][0]["action"] == "spend_halted_handoff"
     assert res2["threads"][0]["handoff_alert"]["deduped"] is True
     assert len(coo_alerts) == 1
+
+
+@pytest.mark.parametrize("message,handoff", [
+    ("Your project has exceeded its monthly spending cap. RESOURCE_EXHAUSTED", True),
+    ("Quota exceeded: GenerateRequestsPerDayPerProjectPerModel. Check your plan and billing details.", True),
+    ("Quota exceeded: GenerateRequestsPerMinutePerProjectPerModel. Check your plan and billing details. RESOURCE_EXHAUSTED",
+     False),
+    ("Resource has been exhausted (e.g. check quota). RESOURCE_EXHAUSTED", False),
+    ("The model is overloaded", False),
+])
+def test_gemini_cap_answers_429_and_openrouter_402_hands_over(tmp_path: Path, message: str, handoff: bool) -> None:
+    """CEO Q-20261227-0248-f4f8: no OpenRouter top-up; a person takes over when Gemini is used up."""
+    def fake(url: str, _headers: Any, _payload: Any, _timeout: float) -> dict[str, Any]:
+        if "googleapis" in url:
+            raise urllib.error.HTTPError(url, 429, "x", {}, io.BytesIO(message.encode()))
+        raise _http_402(url)
+
+    with pytest.raises(SpendHaltedError if handoff else RuntimeError) as got:
+        llm_client.generate_care_decision(
+            system_prompt="s", user_prompt="u",
+            env={"CARE_GEMINI_API_KEY": "g", "OPENROUTER_WORKER_API_KEY": "o"},
+            halt_file=tmp_path / "none.json", http_post_fn=fake,
+        )
+    assert isinstance(got.value, SpendHaltedError) is handoff
