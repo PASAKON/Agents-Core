@@ -53,6 +53,39 @@ agy_version() {
   fi
   printf '%s\n' "$out"
 }
+# Paseo's antigravity usage plugin gives `<cmd> -p /usage --output-format json` 18 s and sets refresh=manual.
+# tools/quota.py already refreshes every 10 min and writes the raw SUCCESS stdout into Paseo home.
+# Serve that cache when it is valid JSON (status=SUCCESS) and at most 15 min old; otherwise run real agy.
+agy_usage_cache() {
+  [ "$#" -ge 4 ] || return 1
+  local cache
+  local -a args=("$@")
+  local n="${#args[@]}"
+  [ "${args[$((n - 4))]}" = "-p" ] &&
+    [ "${args[$((n - 3))]}" = "/usage" ] &&
+    [ "${args[$((n - 2))]}" = "--output-format" ] &&
+    [ "${args[$((n - 1))]}" = "json" ] || return 1
+  cache="$(paseo_home)/agy-usage.cache.json"
+  [ -f "$cache" ] && [ ! -L "$cache" ] || return 1
+  "$ORG_PY" - "$cache" <<'PY'
+import json, os, sys, time
+from pathlib import Path
+
+p = Path(sys.argv[1])
+try:
+    st = p.stat()
+    age = time.time() - st.st_mtime
+    if age < -60 or age > 900:
+        sys.exit(1)
+    raw = p.read_text(encoding="utf-8")
+    obj = json.loads(raw)
+    if not isinstance(obj, dict) or obj.get("status") != "SUCCESS":
+        sys.exit(1)
+except Exception:
+    sys.exit(1)
+sys.stdout.write(raw)
+PY
+}
 case "${1:-}" in
   --version | -v)
     [ "$cli_base" = agy ] || exec "$cli" "$@"
@@ -60,6 +93,9 @@ case "${1:-}" in
     exit
     ;;
 esac
+if [ "$cli_base" = agy ] && agy_usage_cache "$@"; then
+  exit 0
+fi
 [ -n "${ORG_PASEO_PH:-}${ORG_PASEO_LEARNER:-}${ORG_PASEO_COS:-}${ORG_PASEO_COO:-}" ] || [ -n "${CXO_ROLE:-}" ] || exec "$cli" "$@"
 
 acp=""

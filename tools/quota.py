@@ -655,6 +655,57 @@ def fetch_codex(cfg: dict | None = None) -> Quota:
         )
 
 
+AGY_USAGE_CACHE_NAME = "agy-usage.cache.json"
+
+
+def _agy_usage_cache_path() -> Path | None:
+    """Return `<paseo home>/agy-usage.cache.json` using the same rule as scripts/paseo/room.sh."""
+    try:
+        from tools import paseo_ph
+
+        return paseo_ph.home() / AGY_USAGE_CACHE_NAME
+    except Exception:
+        return None
+
+
+def _write_agy_usage_cache(raw_stdout: str, cache_path: Path | None = None) -> bool:
+    """Atomically store raw `agy -p /usage --output-format json` stdout (mode 0600) when status is SUCCESS."""
+    if not raw_stdout:
+        return False
+    try:
+        obj = json.loads(raw_stdout)
+    except ValueError:
+        return False
+    if not isinstance(obj, dict) or obj.get("status") != "SUCCESS":
+        return False
+    target = cache_path if cache_path is not None else _agy_usage_cache_path()
+    if target is None:
+        return False
+    tmp_name = ""
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".agy-usage.cache.", dir=str(target.parent))
+        try:
+            os.chmod(tmp_name, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(raw_stdout)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        os.replace(tmp_name, target)
+        tmp_name = ""
+        return True
+    except OSError:
+        return False
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def fetch_agy(cfg: dict | None = None) -> dict[str, Quota]:
     """Fetch agy usage via `agy -p /usage --output-format json`."""
     cfg = cfg or load_plans()
@@ -672,6 +723,8 @@ def fetch_agy(cfg: dict | None = None) -> dict[str, Quota]:
         res = subprocess.run(full_cmd, capture_output=True, text=True, timeout=30)
         if res.returncode != 0:
             raise RuntimeError(f"agy exit {res.returncode}: {res.stderr.strip()[:200]}")
+        if not ssh:
+            _write_agy_usage_cache(res.stdout)
         return {
             "agy-gemini": parse_agy(res.stdout, source=src_label, group="Gemini Models"),
             "agy-claude": parse_agy(res.stdout, source=src_label, group="Claude and GPT models"),
