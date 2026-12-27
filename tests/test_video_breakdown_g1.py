@@ -291,3 +291,8 @@ def test_g1_whisper_winbox_helpers_and_remote_syntax(tmp_path: Path):
     assert s_off["cer_norm_pct"] == 0.0
     assert s_on["cer_norm_pct"] > s_off["cer_norm_pct"]
     assert ww.pick_best_s2([s_on, s_off])["label"] == "small_vad_off"
+
+
+def test_g1_ocr_winbox_remote_syntax():
+    from tools import g1_ocr_winbox as ow
+    compile(ow.REMOTE_WORKER, "ocr_worker.py", "exec")
