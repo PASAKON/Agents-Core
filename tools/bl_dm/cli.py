@@ -1597,7 +1597,7 @@ def resolve_cos_recipient(
        mailbox, never an AGY room).
     2. Local `state/agy-sessions/*.json` with `lane == 'coo'` or `role == 'coo'`.
     3. Cross-host `tools.send_to_agy.list_conversations(hosts=('contabo', 'mac'))` matching
-       `lane == 'coo'`, `role == 'coo'`, `coo-*`, or `project_head-*` with `COS`/`COS` in title.
+       `lane == 'coo'`, `role == 'coo'`, `coo-*`, or `project_head-*` with `COO`/`COS` in title.
     4. Fallback `('coo', None)` (local Claude `coo` mailbox + `mail_wake`).
     """
     eff_env = os.environ if env is None else env
