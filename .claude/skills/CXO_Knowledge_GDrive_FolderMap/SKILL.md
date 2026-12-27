@@ -98,9 +98,14 @@ Google Drive (root) — pass.gob1@gmail.com
 │   │                             cto-f39cb080): MoonieX Minecraft Bedrock add-on builds (.mcaddon)
 │   │                             handed to testers, one file per V (lumina_skies_V2.5.mcaddon …),
 │   │                             flat, each shared anyone-with-the-link view. No sub-folders.
-│   │   └── LINE Sticker/         NEW 2026-10-30 (CEO Q-20261030-0525-ac9c via CMO, PH#254a2152):
-│   │                             MoonieX LINE sticker sets. V1 (สำเนา)/ = flat copy of the shared
-│   │                             Moon/ V1 (66 files, original untouched); V2/ V3/ V4/ = new sets.
+│   │   ├── LINE Sticker/         NEW 2026-10-30 (CEO Q-20261030-0525-ac9c via CMO, PH#254a2152):
+│   │   │                         MoonieX LINE sticker sets. V1 (สำเนา)/ = flat copy of the shared
+│   │   │                         Moon/ V1 (66 files, original untouched); V2/ V3/ V4/ = new sets.
+│   │   └── CUSTOMERS/            APPROVED 2026-12-02 (PM-20261227-039; not created yet):
+│   │                             private to CEO Drive, zero sharing links. Written ONLY by
+│   │                             care_send / ingest (`tools/care_drive_file.py`). Per customer:
+│   │                             `<display name> · <LINE id last 6>/{Media,Payments}/`.
+│   │                             Never list real customer names or IDs in this public repo.
 │   ├── LUNGNOTE/
 │   ├── BRAND PROMPT/
 │   ├── WARPCLIP/
@@ -557,6 +562,7 @@ Google Drive (root) — pass.gob1@gmail.com
 | `PROJECT/MOONIEX/LINE Sticker/V2` | `1JZiF40NZjX1zqBimIESBKJG1qpnDvXcG` | V2 set (40), CEO-picked, flat. |
 | `PROJECT/MOONIEX/LINE Sticker/V3` | `1_CqaW38LpnY6ln-z4UE0KLLQepns4je9` | V3 set, flat. |
 | `PROJECT/MOONIEX/LINE Sticker/V4` | `1rzkgB5qT9Xl2DOxOsrSOIbaqZgqEuxwE` | V4 set, flat. |
+| `PROJECT/MOONIEX/CUSTOMERS` | *(pending first real run)* | APPROVED 2026-12-02 (PM-20261227-039): MoonieX Care customer folders `<display name> · <LINE id last 6>/` with `Media/` and `Payments/`. Private to CEO Drive, no sharing links; written only by `care_send` / `ingest` (`tools/care_drive_file.py`, `--dry-run` default, md5 read back by id, never deletes). Fill real Drive ID on the first live run. |
 | `PROJECT/LUNGNOTE` | `113iaRrHorZ7Z8be2bAGbw59tIPbdoWjB` | Empty, awaiting first files. |
 | `PROJECT/BRAND PROMPT` | `1A306O59m-X20MrqCsT_bZocAJ73RNAWT` | Empty, awaiting first files. |
 | `PROJECT/WARPCLIP` | `1K4d6daPrWr_IGiqMYM8KIEE4X8lOMueF` | Empty, awaiting first files. |
