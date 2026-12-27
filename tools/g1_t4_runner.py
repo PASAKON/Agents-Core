@@ -206,19 +206,30 @@ def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.ru
         import easyocr
         ocr = easyocr.Reader(["th", "en"], gpu=use_cuda)
         step = max(1, int(round(fps)))
+        half = max(1, int(round(fps / 2)))
         text_ev = []
+        boxes = []
         idx = 0
         while True:
             ok, fr = cap.read()
             if not ok:
                 break
-            if idx % step == 0:
+            if idx % half == 0 or idx % step == 0:  # 25 fps: half=12 never meets step=25
                 t = round(idx / fps, 3)
-                res = ocr.readtext(fr, detail=0)
-                txt = " ".join(x.strip() for x in res if x.strip())
-                if txt:
+                h, w = fr.shape[:2]
+                res = ocr.readtext(fr, detail=1)
+                for box, x, conf in res:
+                    if x.strip():
+                        xs = [float(q[0]) / w for q in box]
+                        ys = [float(q[1]) / h for q in box]
+                        boxes.append({{"t": t, "box": [round(v, 3) for v in (min(xs), min(ys), max(xs), max(ys))], "text": x.strip()[:200], "conf": round(float(conf), 3)}})
+                txt = " ".join(x.strip() for _b, x, _c in res if x.strip())
+                if txt and idx % step == 0:
                     text_ev.append({{"start_s": t, "end_s": round(t + 1.0, 3), "text": txt[:200]}})
             idx += 1
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        # 2 fps with positions (0..1), so subtitles can be separated from charts later without a GPU.
+        out_json.with_suffix(".ocr.json").write_text(json.dumps(boxes, ensure_ascii=False), encoding="utf-8")
         rec["text"] = text_ev
         measured.append("text")
     except Exception as exc:
@@ -499,6 +510,12 @@ def run_t4(
         rec = json.loads(dst.read_text(encoding="utf-8"))
         _validate_record(rec, schema_path)
         downloaded.append(str(dst))
+        side = out_dir / f"{clip.stem}.ocr.json"
+        try:  # optional side file: never fails the clip
+            ds = runner(["download", "-s", name, f"/content/g1_out/{clip.stem}.ocr.json", str(side)], colab_bin=colab_bin, timeout=90)
+            print(f"[OCR BOXES] {clip.stem} {'saved' if ds.returncode == 0 and side.is_file() else 'missing'}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[OCR BOXES] {clip.stem} {type(exc).__name__}", flush=True)
         return rec
 
     try:

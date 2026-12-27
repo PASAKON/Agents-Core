@@ -448,3 +448,40 @@ def test_speech_uses_decoded_audio_and_falls_back_to_cpu(tmp_path: Path, monkeyp
     rec = json.loads(out.read_text(encoding="utf-8"))
     assert seen == [("cuda", "ndarray", 16000), ("cpu", "ndarray", 16000)]
     assert "speech" in rec["measured_parts"] and rec["speech"][0]["text"] == "hi"
+
+
+@pytest.mark.parametrize("fps", [30.0, 25.0])
+def test_ocr_keeps_positions_at_two_fps(tmp_path: Path, monkeypatch, fps):
+    frames = [types.SimpleNamespace(shape=(200, 100, 3))] * int(2 * fps)
+
+    class Cap:
+        def __init__(self):
+            self.left = list(frames)
+
+        def get(self, key):
+            return fps if key == 5 else int(2 * fps)
+
+        def read(self):
+            return (True, self.left.pop()) if self.left else (False, None)
+
+        def release(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "cv2", types.SimpleNamespace(CAP_PROP_FPS=5, CAP_PROP_FRAME_COUNT=7, VideoCapture=lambda _p: Cap()))
+    reader = types.SimpleNamespace(readtext=lambda _f, detail: [([[10, 100], [50, 100], [50, 120], [10, 120]], "sub", 0.9)])
+    monkeypatch.setitem(sys.modules, "easyocr", types.SimpleNamespace(Reader=lambda *_a, **_k: reader))
+    ns: dict = {}
+    exec(compile(t4.REMOTE_SCRIPT, "g1_t4_remote.py", "exec"), ns)
+    clip = tmp_path / "S2.mp4"
+    clip.write_bytes(b"x")
+    out = tmp_path / "out" / "S2.json"
+
+    def no_audio(*_a, **_k):
+        raise RuntimeError("no audio")
+
+    ns["process_clip"](clip, out, demucs_runner=lambda *_a, **_k: _cp("", returncode=1), ffmpeg_runner=no_audio)
+    rec = json.loads(out.read_text(encoding="utf-8"))
+    boxes = json.loads((tmp_path / "out" / "S2.ocr.json").read_text(encoding="utf-8"))
+    assert [e["start_s"] for e in rec["text"]] == [0.0, 1.0]
+    assert {0.0, 1.0} <= {b["t"] for b in boxes} and len(boxes) >= 4
+    assert boxes[0]["box"] == [0.1, 0.5, 0.5, 0.6]
