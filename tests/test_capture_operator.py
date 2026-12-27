@@ -124,10 +124,15 @@ def test_live_element_guard_refuses_hidden_submit_and_sensitive_fields():
 def test_live_element_js_real_chromium():
     pw_mod = pytest.importorskip("playwright.sync_api")
     with pw_mod.sync_playwright() as pw:
-        try:
-            browser = pw.chromium.launch(headless=True)
-        except Exception as exc:
-            pytest.skip(f"Chromium unavailable: {exc}")
+        browser = None
+        for kwargs in ({}, {"channel": "chromium"}):  # headless shell, else the full build
+            try:
+                browser = pw.chromium.launch(headless=True, **kwargs)
+                break
+            except Exception as exc:  # noqa: BLE001
+                why = str(exc).splitlines()[0]
+        if browser is None:
+            pytest.skip(f"Chromium unavailable: {why}")
         try:
             page = browser.new_page()
             page.set_content(
@@ -136,10 +141,12 @@ def test_live_element_js_real_chromium():
                 '<button id="b2">Next</button>'
                 '<input type="image" id="img1" alt="ok">'
                 '<label for="b1" id="lbl1"><span>Click me</span></label>'
+                '<button type="submit"><span onclick="void 0" id="nested">Go</span></button>'
+                '<label for="b1"><span onclick="void 0" id="nestedlbl">Go</span></label>'
                 '</form>'
                 '<a href="/docs" id="lnk">Read docs</a>'
             )
-            for sel in ("#b1 span", "#b2", "#img1", "#lbl1 span"):
+            for sel in ("#b1 span", "#b2", "#img1", "#lbl1 span", "#nested", "#nestedlbl"):
                 info = page.locator(sel).evaluate(co.LIVE_ELEMENT_JS)
                 with pytest.raises(co.ActionRefused):
                     co.check_live_element_allowed("click", info)

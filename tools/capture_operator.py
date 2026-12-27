@@ -125,8 +125,12 @@ LIVE_ELEMENT_JS = """el => {
   const info = readOne(target);
   const r = target.getBoundingClientRect ? target.getBoundingClientRect() : null;
   info.has_box = Boolean(r && r.width > 0 && r.height > 0);
-  if (info.tag === 'label' && target.control) {
-    info.control = readOne(target.control);
+  // A click bubbles: `target` may be a plain [onclick] node inside a submit button or a label.
+  const button = el.closest ? el.closest('button, input') : null;
+  const label = el.closest ? el.closest('label') : null;
+  const control = (button && button !== target) ? button : (label && label.control);
+  if (control && control !== target) {
+    info.control = readOne(control);
   }
   return info;
 }"""
