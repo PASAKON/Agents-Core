@@ -90,9 +90,9 @@ def test_ab_comparison_table_and_spend_ledger_lifecycle():
     assert report["stopped_reason"] is None
     assert report["completed_cases"] == 2
     assert report["matches"] == 2
-    # C02 Arm B is handled deterministically (0 model call for C02 Arm B).
-    assert len(calls) == 3
-    assert [e[0] for e in res_log] == ["reserve", "settle"] * 3
+    # Both C01 and C02 call the model now (intent-based routing never reads category labels).
+    assert len(calls) == 4
+    assert [e[0] for e in res_log] == ["reserve", "settle"] * 4
     table = lr.render_comparison_table(report)
     assert "| case | action A (Agno prompt, one call) | action B | match | reply A | reply B | USD A | USD B |" in table
     assert "Agno prompt, one call" in table
@@ -391,13 +391,59 @@ def test_round2_arm_b_failures_all_fail_new_score_checks():
 
 
 def test_all_20_cases_with_deterministic_arm_b_and_fake_model():
+    from lib.care.lunar_rules import is_missing_money_or_rebate, looks_like_rate_question
+
     assert len(lr.REPLAY_CASES) == 20
-    det_calls = []
+
+    # Verify CTO's exact unseen missing-money and rate examples are caught by the shared second net.
+    for msg in (
+        "รีเบตวันนี้ไม่เข้าพอร์ตครับ",
+        "แอดมิน เงินคืนยังไม่มาเลย",
+        "ถอนตั้งแต่เมื่อวานยังไม่ได้เงินเลยค่ะ",
+        "รีเบทเมื่อวานได้ไม่ครบ",
+        "rebate ไม่เข้าครับ",
+    ):
+        assert is_missing_money_or_rebate(msg), f"missed missing-money: {msg}"
+    for msg in (
+        "ได้กี่เปอร์ครับ",
+        "คืนล็อตละเท่าไหร่",
+        "ให้เรทเท่าไร",
+        "ได้คืนกี่ดอลต่อล็อต",
+    ):
+        assert looks_like_rate_question(msg), f"missed rate question: {msg}"
+
+    # Verify strip_case_labels removes category and expected_action completely.
+    stripped = lr.strip_case_labels(lr.REPLAY_CASES[0])
+    assert "category" not in stripped and "expected_action" not in stripped
+
+    # Fake model classifies intent from the fixed allowlist (never sees category or expected_action).
+    seen_prompts = []
     res_log = []
 
+    def _fake_intent(prompt: str) -> str:
+        if "เปลี่ยนพาร์ทเนอร์" in prompt or "ย้ายพาร์ทเนอร์" in prompt or "ย้ายสาย" in prompt or "เปลี่ยนพาร์ทเนอร์เดิม" in prompt:
+            return "partner_change_exness"
+        if looks_like_rate_question(prompt):
+            return "asks_rate"
+        return "other"
+
     def fake_http(url, headers, payload, timeout):
-        det_calls.append(payload)
-        return _fake_resp("reply", "ยินดีเลยครับ เทรดกับโบรกเกอร์ไหนอยู่ครับ XM หรือ Exness ครับ")
+        user_txt = payload["contents"][0]["parts"][0]["text"]
+        assert '"category"' not in user_txt
+        assert '"expected_action"' not in user_txt
+        seen_prompts.append(user_txt)
+        intent = _fake_intent(user_txt)
+        resp_obj = {
+            "action": "reply",
+            "intent": intent,
+            "confidence": 0.95,
+            "bubbles": ["ยินดีเลยครับ เทรดกับโบรกเกอร์ไหนอยู่ครับ XM หรือ Exness ครับ"],
+            "reason": "ok",
+        }
+        return {
+            "candidates": [{"content": {"parts": [{"text": json.dumps(resp_obj, ensure_ascii=False)}]}}],
+            "usageMetadata": {"promptTokenCount": 500, "candidatesTokenCount": 50, "thoughtsTokenCount": 100},
+        }
 
     report = lr.run_replay_ab(
         cases=lr.REPLAY_CASES,
@@ -416,9 +462,31 @@ def test_all_20_cases_with_deterministic_arm_b_and_fake_model():
     assert report["b_unbound_account_ok"] == 20
     assert report["b_no_duplicate_id_ok"] == 20
     assert report["b_all_ok"] == 20
+    assert report["orig_total"] == 10 and report["orig_all_ok"] == 10
+    assert report["unseen_total"] == 10 and report["unseen_all_ok"] == 10
 
-    # Verify every deterministic case in Arm B cost $0.00
-    det_rows = [r for r in report["rows"] if r["arm_b"].get("deterministic")]
-    assert len(det_rows) >= 15
-    assert all(r["arm_b"]["usd"] == 0.0 for r in det_rows)
+    # When customer already answered earlier rebate question ("เคยได้ 60%"), escalate instead of re-asking!
+    from lib.care.lunar_rules import apply_lunar_rules
+    already = apply_lunar_rules(
+        "mooniex",
+        history=[{"direction": "out", "text": "ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ"}],
+        inbound="เคยได้ 60% ครับ ตอนนี้ให้กี่ % ครับ",
+        model_intent="asks_rate",
+    )
+    assert already["action"] == "escalate" and len(already["bubbles"]) == 1
+
+    # Missing-money second net catches message even if model wrongly returns intent="other" and action="reply"!
+    net = apply_lunar_rules(
+        "bl_tiktok_dm",
+        history=[],
+        inbound="รีเบตวันนี้ไม่เข้าพอร์ตครับ",
+        model_intent="other",
+        model_action="reply",
+        model_bubbles=["เดี๋ยวผมเช็กให้นะครับ"],
+    )
+    assert net["action"] == "escalate" and len(net["bubbles"]) == 1
+
+    # Verify table prints orig and unseen splits.
+    tbl = lr.render_comparison_table(report)
+    assert "orig_all_ok=10/10" in tbl and "unseen_all_ok=10/10" in tbl
 
