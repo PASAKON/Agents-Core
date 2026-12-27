@@ -1,6 +1,6 @@
 """Queue for the clip breakdown tool: a boxed room adds a clip, one runner on the host does the work.
 
-  add:    python3 tools/g2_queue.py add --by cmo --clip /opt/MoonieXHQ/Work/x/clip.mp4 [--name ep12] [--channel mypasakon --video-id 123] [--text]
+  add:    python3 tools/g2_queue.py add --by cmo --clip /opt/MoonieXHQ/Work/x/clip.mp4 [--name ep12] [--channel mypasakon --video-id 123] [--speech] [--text]
   status: python3 tools/g2_queue.py status
   run:    bash scripts/hub/org-python.sh tools/g2_queue.py run [--loop --max-minutes 110]     (host only)
 
@@ -26,7 +26,7 @@ RETENTION_DIRS = [Path("/opt/MoonieXHQ/Agents/Core/state/cgo/mpk"), Path("/opt/M
 ROLES = ("cmo", "cgo", "cto")
 CHANNELS = ("external", "mypasakon", "black_liquidity", "jadetally")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,59}")
-JOB_TIMEOUT_S = 5400
+JOB_TIMEOUT_S = 7200
 
 
 def _read(p: Path) -> dict:
@@ -58,7 +58,7 @@ def check(job: dict) -> dict:
     if vid and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,39}", vid):
         raise ValueError(f"bad video id {vid!r}")
     return {"clip": str(clip), "name": name, "by": job["by"], "channel": job.get("channel", "external"),
-            "video_id": vid, "text": bool(job.get("text"))}
+            "video_id": vid, "text": bool(job.get("text")), "speech": bool(job.get("speech"))}
 
 
 def find_pull(video_id: str) -> Path | None:
@@ -80,7 +80,7 @@ def command(job: dict) -> list[str]:
         cmd += ["--video-id", job["video_id"], "--retention-pull", str(pull)]
     else:
         cmd += ["--retention-source", "none_external"]
-    return cmd + ([] if job["text"] else ["--skip-ocr"])
+    return cmd + ([] if job["speech"] else ["--skip-speech"]) + ([] if job["text"] else ["--skip-ocr"])
 
 
 def notify(by: str, subject: str, text: str) -> None:
@@ -126,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--name", default="")
     a.add_argument("--channel", default="external", choices=CHANNELS)
     a.add_argument("--video-id", default="")
+    a.add_argument("--speech", action="store_true", help="also write down the speech (very slow on Contabo)")
     a.add_argument("--text", action="store_true", help="also read on-screen text (slow, about half right; the sheets are better)")
     sub.add_parser("status")
     r = sub.add_parser("run")

@@ -58,9 +58,12 @@ def test_run_one_records_and_tells_the_room(box, rc, state):
     assert sent[0][0] == "cmo" and ("boom" in sent[0][2]) is (rc == 1)
 
 
-def test_text_is_read_only_on_request(box):
-    add("--clip", str(box / "a b.mp4"), "--text")
-    assert "--skip-ocr" not in q.command(q.check(json.loads(inbox()[0].read_text())))
+@pytest.mark.parametrize("flag,skip", [("--text", "--skip-ocr"), ("--speech", "--skip-speech")])
+def test_slow_parts_run_only_on_request(box, flag, skip):
+    add("--clip", str(box / "a b.mp4"))
+    job = json.loads(inbox()[0].read_text())
+    assert skip in q.command(q.check(job))
+    assert skip not in q.command(q.check({**job, flag[2:]: True}))
 
 
 def test_runner_refuses_a_hand_written_job(box):
