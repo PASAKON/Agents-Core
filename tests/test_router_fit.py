@@ -67,9 +67,10 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(host_queue, "QUEUE_PATH", tmp_path / "queue.jsonl")
 
 
-def test_hosts_yaml_defaults_to_percent():
-    assert router.settings()["fit"] == "percent"
-    assert router.fit_mode() == "percent"
+def test_hosts_yaml_runs_peak():
+    """CEO 2026-12-27, Q-20261227-0111-438d."""
+    assert router.settings()["fit"] == "peak"
+    assert router.fit_mode() == "peak"
 
 
 def test_peak_ram_headroom_and_floor():

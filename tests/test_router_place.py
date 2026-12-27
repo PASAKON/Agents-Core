@@ -33,9 +33,13 @@ def _row(host: str, *, ram_pct: float = 40.0, cpu_pct: float = 20.0, disk_pct: f
 def test_hosts_yaml_has_router_place_table():
     place = router.settings()["place"]
     assert place["clevel"] == ["contabo"]
-    assert place["code"] == ["contabo"]
+    assert place["code"] == ["contabo", "winbox", "mac"]  # CEO Q-20261227-0024-5c5f
+    assert place["deploy"] == ["contabo"]
+    assert place["merge"] == ["contabo"]
+    assert router.settings()["fit"] == "peak"  # CEO Q-20261227-0111-438d
+    assert router.move_excluded() == set()
     assert place["care"] == ["contabo"]
-    assert place["text"] == ["contabo", "winbox"]
+    assert place["text"] == ["contabo", "winbox", "mac"]
     assert place["edit"] == ["mac"]
     assert place["game"] == ["winbox"]
     assert place["trade"] == ["winbox"]
@@ -54,14 +58,17 @@ def test_pick_host_respects_place_and_does_not_spill_single_host(monkeypatch):
         "proj": {"paths": {"contabo": "/opt/proj", "mac": "/Users/gob/proj", "winbox": "C:/proj"}}
     })
     rows = [_row("contabo", ram_pct=95.0), _row("mac"), _row("winbox")]
-    # code is contabo only -> waits, never spills to mac/winbox
-    p = router.pick_host({"id": "t1", "role": "developer", "project": "proj", "kind": "code"},
+    # deploy is contabo only -> waits; code moves on (CEO Q-20261227-0024-5c5f)
+    p = router.pick_host({"id": "t0", "role": "developer", "project": "proj", "kind": "code"},
+                         hosts_rows=rows, now=NOW)
+    assert p.host in ("winbox", "mac")
+    p = router.pick_host({"id": "t1", "role": "developer", "project": "proj", "kind": "deploy"},
                          hosts_rows=rows, now=NOW)
     assert p.host is None
     assert "contabo" in p.rejected
 
-    # pinned to mac for kind=code -> refused before probing
-    p2 = router.pick_host({"id": "t2", "role": "developer", "project": "proj", "kind": "code", "host": "mac"},
+    # pinned to mac for kind=deploy -> refused before probing
+    p2 = router.pick_host({"id": "t2", "role": "developer", "project": "proj", "kind": "deploy", "host": "mac"},
                           hosts_rows=rows, now=NOW)
     assert p2.host is None
     assert "runs only on contabo" in p2.line
@@ -71,10 +78,10 @@ def test_pick_host_respects_place_and_does_not_spill_single_host(monkeypatch):
                           hosts_rows=rows, now=NOW)
     assert p3.host == "mac"
 
-    # text -> contabo full, falls through to winbox
+    # text -> contabo full, falls through to winbox or the Mac
     p4 = router.pick_host({"id": "t4", "role": "developer", "project": "proj", "kind": "text"},
                           hosts_rows=rows, now=NOW)
-    assert p4.host == "winbox"
+    assert p4.host in ("winbox", "mac")
 
     # game -> winbox
     p5 = router.pick_host({"id": "t5", "role": "developer", "project": "proj", "kind": "game"},
