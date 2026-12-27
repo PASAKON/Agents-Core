@@ -66,7 +66,9 @@ def test_paseo_wake_logs_error_queues_retry_and_alerts_cto_once_without_resendin
 
     monkeypatch.setattr(paseo_ph.subprocess, "run", _fail_run)
 
-    # Initial wake fails -> logs exact error + creates ONE retry file (no letter written!)
+    mailbox.send("cfo", "c88f28f3", "original letter", "coo", "4da7cfa6", root=inbox)
+
+    # Initial wake fails -> logs exact error + creates ONE retry file (no duplicate letter!)
     assert agent_transport.paseo_wake("cfo", "c88f28f3", "COO", "send_to_cxo") is False
     assert any("wake failed (paseo): cfo-c88f28f3: timeout after 20s" in ln for ln in logs)
     assert agent_transport.last_wake_error() == "timeout after 20s"
@@ -76,31 +78,141 @@ def test_paseo_wake_logs_error_queues_retry_and_alerts_cto_once_without_resendin
 
     t0 = json.loads(retry_file.read_text(encoding="utf-8"))["first_failed_at"]
     # Before 30s backoff: no retry yet
-    assert agent_transport.process_wake_retries(locks_dir=locks, now=t0 + 10) == []
+    assert agent_transport.process_wake_retries(locks_dir=locks, inbox_root=inbox, now=t0 + 10) == []
 
     # Retry 1 (+30s): fails -> schedules +90s
-    r1 = agent_transport.process_wake_retries(locks_dir=locks, now=t0 + 31)
+    r1 = agent_transport.process_wake_retries(locks_dir=locks, inbox_root=inbox, now=t0 + 31)
     assert len(r1) == 1 and r1[0]["outcome"] == "retrying" and r1[0]["attempts"] == 1
     assert mailbox.peek("cto", "c93d9ff5", root=inbox) == []
 
     # Retry 2 (+121s): fails -> schedules +270s
-    r2 = agent_transport.process_wake_retries(locks_dir=locks, now=t0 + 122)
+    r2 = agent_transport.process_wake_retries(locks_dir=locks, inbox_root=inbox, now=t0 + 122)
     assert len(r2) == 1 and r2[0]["outcome"] == "retrying" and r2[0]["attempts"] == 2
     assert mailbox.peek("cto", "c93d9ff5", root=inbox) == []
 
     # Retry 3 (+392s): exhausted -> sends EXACTLY ONE blocker letter to CTO
-    r3 = agent_transport.process_wake_retries(locks_dir=locks, now=t0 + 393)
+    r3 = agent_transport.process_wake_retries(locks_dir=locks, inbox_root=inbox, now=t0 + 393)
     assert len(r3) == 1 and r3[0]["outcome"] == "exhausted" and r3[0]["alerted_cto"] is True
     cto_letters = mailbox.peek("cto", "c93d9ff5", root=inbox)
     assert len(cto_letters) == 1
     assert "cfo-c88f28f3" in json.dumps(cto_letters[0])
 
     # Subsequent ticks do NOT spam CTO again
-    assert agent_transport.process_wake_retries(locks_dir=locks, now=t0 + 2000) == []
+    assert agent_transport.process_wake_retries(locks_dir=locks, inbox_root=inbox, now=t0 + 2000) == []
     assert len(mailbox.peek("cto", "c93d9ff5", root=inbox)) == 1
 
-    # No duplicate letters dropped in CFO's mailbox
-    assert mailbox.peek("cfo", "c88f28f3", root=inbox) == []
+    # No duplicate letters dropped in CFO's mailbox (still only the original 1)
+    assert len(mailbox.peek("cfo", "c88f28f3", root=inbox)) == 1
+
+
+def test_wake_retry_resets_round_after_1h_post_alert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    monkeypatch.setattr(agent_transport, "LOCKS_DIR", locks)
+    monkeypatch.setattr(notify, "info", lambda *_: None)
+
+    path = locks / ".wake-retry-cfo-c88f28f3.json"
+    path.write_text(json.dumps({
+        "role": "cfo",
+        "sid": "c88f28f3",
+        "label": "COO",
+        "attempts": 3,
+        "max_attempts": 3,
+        "first_failed_at": 100.0,
+        "next_retry_at": 500.0,
+        "last_error": "timeout after 20s",
+        "alerted_cto": True,
+        "alerted_at": 500.0,
+    }), encoding="utf-8")
+
+    # Within 1h cooldown: stays alerted, does NOT reset
+    r_within = agent_transport.record_wake_failure(
+        "cfo", "c88f28f3", "COO", error="still down", locks_dir=locks, now=500.0 + 1800
+    )
+    assert r_within is not None and r_within["alerted_cto"] is True and r_within["attempts"] == 3
+    assert r_within["last_error"] == "still down"
+
+    # Past 1h cooldown: starts a fresh retry round (attempts=0, alerted_cto=False)
+    r_reset = agent_transport.record_wake_failure(
+        "cfo", "c88f28f3", "COO", error="new letter fail", locks_dir=locks, now=500.0 + 3601
+    )
+    assert r_reset is not None
+    assert r_reset["alerted_cto"] is False
+    assert r_reset["attempts"] == 0
+    assert r_reset["alerted_at"] is None
+    assert r_reset["next_retry_at"] == 500.0 + 3601 + agent_transport.WAKE_RETRY_BACKOFF_S[0]
+
+
+def test_wake_retry_clears_when_inbox_empty_and_retries_when_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    inbox = tmp_path / "inbox"
+    monkeypatch.setattr(agent_transport, "LOCKS_DIR", locks)
+    monkeypatch.setattr(notify, "info", lambda *_: None)
+
+    # 1. Empty inbox -> clears marker without calling wake_fn
+    agent_transport.record_wake_failure("cfo", "c88f28f3", "COO", error="timeout", locks_dir=locks, now=100.0)
+    wakes_empty: list[str] = []
+    out_empty = agent_transport.process_wake_retries(
+        locks_dir=locks,
+        inbox_root=inbox,
+        now=131.0,
+        wake_fn=lambda r, s, _l: wakes_empty.append(f"{r}-{s}") or True,
+    )
+    assert out_empty == [{"target": "cfo-c88f28f3", "outcome": "cleared_empty", "attempts": 0, "error": "", "alerted_cto": False}]
+    assert wakes_empty == []
+    assert not (locks / ".wake-retry-cfo-c88f28f3.json").exists()
+
+    # 2. Unreadable inbox -> retries wake normally
+    agent_transport.record_wake_failure("cmo", "e785343f", "CTO", error="timeout", locks_dir=locks, now=100.0)
+    monkeypatch.setattr(mailbox, "peek", lambda *a, **kw: (_ for _ in ()).throw(OSError("perm denied")))
+    wakes_unreadable: list[str] = []
+    out_unreadable = agent_transport.process_wake_retries(
+        locks_dir=locks,
+        inbox_root=inbox,
+        now=131.0,
+        wake_fn=lambda r, s, _l: wakes_unreadable.append(f"{r}-{s}") or True,
+    )
+    assert wakes_unreadable == ["cmo-e785343f"]
+    assert out_unreadable[0]["outcome"] == "recovered"
+
+
+def test_wake_retry_caps_to_2_per_tick_oldest_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    monkeypatch.setattr(agent_transport, "LOCKS_DIR", locks)
+    monkeypatch.setattr(notify, "info", lambda *_: None)
+
+    for role, sid, next_at in (
+        ("cgo", "a5da7403", 120.0),
+        ("cfo", "c88f28f3", 100.0),
+        ("cmo", "e785343f", 110.0),
+    ):
+        (locks / f".wake-retry-{role}-{sid}.json").write_text(json.dumps({
+            "role": role,
+            "sid": sid,
+            "label": "CTO",
+            "attempts": 0,
+            "max_attempts": 3,
+            "first_failed_at": next_at - 30.0,
+            "next_retry_at": next_at,
+            "last_error": "timeout",
+            "alerted_cto": False,
+        }), encoding="utf-8")
+
+    called: list[str] = []
+    out = agent_transport.process_wake_retries(
+        locks_dir=locks,
+        now=200.0,
+        has_unread_fn=lambda *_: True,
+        wake_fn=lambda r, s, _l: called.append(f"{r}-{s}") or False,
+    )
+    assert called == ["cfo-c88f28f3", "cmo-e785343f"]
+    assert [x["target"] for x in out] == ["cfo-c88f28f3", "cmo-e785343f"]
+    # Oldest 2 retried; 3rd waits for next tick
+    assert json.loads((locks / ".wake-retry-cgo-a5da7403.json").read_text(encoding="utf-8"))["attempts"] == 0
 
 
 def test_wake_retry_recovers_and_clears_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -114,7 +226,9 @@ def test_wake_retry_recovers_and_clears_marker(tmp_path: Path, monkeypatch: pyte
     rec2 = agent_transport.record_wake_failure("cfo", "c88f28f3", "CTO", error="rc=1: busy", locks_dir=locks, now=115.0)
     assert rec2 is not None and rec2["next_retry_at"] == 130.0 and rec2["last_error"] == "rc=1: busy"
 
-    out = agent_transport.process_wake_retries(locks_dir=locks, now=131.0, wake_fn=lambda *_: True)
+    out = agent_transport.process_wake_retries(
+        locks_dir=locks, now=131.0, has_unread_fn=lambda *_: True, wake_fn=lambda *_: True
+    )
     assert out == [{"target": "cfo-c88f28f3", "outcome": "recovered", "attempts": 1, "error": "", "alerted_cto": False}]
     assert not (locks / ".wake-retry-cfo-c88f28f3.json").exists()
 

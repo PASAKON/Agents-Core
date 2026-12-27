@@ -581,6 +581,8 @@ def _notify_cto_stuck_room_once(
 
 
 WAKE_RETRY_BACKOFF_S = (30, 90, 270)
+WAKE_RETRY_REALERT_COOLDOWN_S = 3600
+WAKE_RETRY_MAX_PER_TICK = 2
 _WAKE_LOCAL = threading.local()
 _SAFE_TARGET_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
@@ -642,10 +644,19 @@ def record_wake_failure(
         if path.is_file():
             existing = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(existing, dict):
-                existing["last_error"] = clean_err
-                existing["label"] = clean_label
-                _write_json_atomic(path, existing)
-                return existing
+                if existing.get("alerted_cto") is True:
+                    alerted_at = float(existing.get("alerted_at") or existing.get("first_failed_at") or 0.0)
+                    if (now_ts - alerted_at) < WAKE_RETRY_REALERT_COOLDOWN_S:
+                        existing["last_error"] = clean_err
+                        existing["label"] = clean_label
+                        _write_json_atomic(path, existing)
+                        return existing
+                    # After 1h cooldown, a new failed wake starts a fresh retry round.
+                else:
+                    existing["last_error"] = clean_err
+                    existing["label"] = clean_label
+                    _write_json_atomic(path, existing)
+                    return existing
     except (OSError, ValueError):
         pass
     rec = {
@@ -658,6 +669,7 @@ def record_wake_failure(
         "next_retry_at": now_ts + WAKE_RETRY_BACKOFF_S[0],
         "last_error": clean_err,
         "alerted_cto": False,
+        "alerted_at": None,
     }
     try:
         _write_json_atomic(path, rec)
@@ -705,19 +717,33 @@ def _notify_cto_wake_failed_once(
         return False
 
 
+def _has_unread_letters(role: str, sid: str, *, inbox_root: Path | None = None) -> bool | None:
+    """Return True if unread letters exist, False if empty (already read), None if unreadable."""
+    try:
+        from lib import mailbox
+        letters = mailbox.peek(role, sid, root=inbox_root) if inbox_root is not None else mailbox.peek(role, sid)
+        return bool(letters)
+    except Exception:  # noqa: BLE001 -- unreadable mailbox retries normally
+        return None
+
+
 def process_wake_retries(
     *,
     locks_dir: Path | None = None,
+    inbox_root: Path | None = None,
     now: float | None = None,
+    max_per_tick: int = WAKE_RETRY_MAX_PER_TICK,
     wake_fn=None,
     alert_fn=None,
+    has_unread_fn=None,
 ) -> list[dict]:
-    """Retry due failed wakes with bounded backoff; send ONE CTO blocker on exhaustion."""
+    """Retry due failed wakes with bounded backoff (oldest next_retry_at first, capped per tick);
+    skip and clear if recipient inbox is already empty; send ONE CTO blocker on exhaustion."""
     base = locks_dir if locks_dir is not None else LOCKS_DIR
     if not base.is_dir():
         return []
     now_ts = time.time() if now is None else float(now)
-    outcomes: list[dict] = []
+    due: list[tuple[float, Path, dict]] = []
     for path in sorted(base.glob(".wake-retry-*.json")):
         try:
             rec = json.loads(path.read_text(encoding="utf-8"))
@@ -727,12 +753,44 @@ def process_wake_retries(
             continue
         role = str(rec.get("role") or "")
         sid = str(rec.get("sid") or "")
-        label = str(rec.get("label") or "MAIL")
         if not role or not sid:
             continue
         next_at = float(rec.get("next_retry_at") or 0.0)
         if now_ts < next_at:
             continue
+        due.append((next_at, path, rec))
+    due.sort(key=lambda item: (item[0], str(item[1])))
+
+    outcomes: list[dict] = []
+    wakes_attempted = 0
+    cap = max(1, int(max_per_tick))
+    for _next_at, path, rec in due:
+        role = str(rec.get("role") or "")
+        sid = str(rec.get("sid") or "")
+        label = str(rec.get("label") or "MAIL")
+
+        # Skip retry if the recipient already read the letter (e.g., timed-out send actually queued).
+        unread = (
+            has_unread_fn(role, sid)
+            if has_unread_fn is not None
+            else _has_unread_letters(role, sid, inbox_root=inbox_root)
+        )
+        if unread is False:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                notify.info(f"[wake_retry] cleared (inbox empty): {role}-{sid}")
+            except Exception:
+                pass
+            outcomes.append({"target": f"{role}-{sid}", "outcome": "cleared_empty", "attempts": int(rec.get("attempts") or 0), "error": "", "alerted_cto": False})
+            continue
+
+        if wakes_attempted >= cap:
+            break
+        wakes_attempted += 1
+
         _WAKE_LOCAL.in_retry = True
         _set_last_wake_error("")
         try:
@@ -771,6 +829,7 @@ def process_wake_retries(
                 role, sid, attempts, err, locks_dir=base, sender_fn=alert_fn
             )
             rec["alerted_cto"] = alerted
+            rec["alerted_at"] = now_ts if alerted else None
             rec["next_retry_at"] = now_ts + WAKE_RETRY_BACKOFF_S[-1]
             try:
                 _write_json_atomic(path, rec)
