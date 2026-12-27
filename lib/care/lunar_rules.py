@@ -137,27 +137,56 @@ def is_policy_question(text: str) -> bool:
     return bool(_POLICY_QUESTION_RE.search(s))
 
 
+_PRODUCT_TOKEN_RE = re.compile(r"\bMT[45]\b", re.IGNORECASE)
+_QUESTION_BACK_RE = re.compile(
+    r"(?:ไหม|มั้ย|หรือเปล่า|หรือยัง|อะไร|ไหน|ยังไง|อย่างไร|เท่าไหร่|เท่าไร|กี่\s*\S+|\?)",
+    re.IGNORECASE,
+)
+_MONEY_TOPIC_RE = re.compile(
+    r"(?:"
+    r"โบนัส|\bbonus\b"
+    r"|ฝาก|\bdeposit\b"
+    r"|ถอน|\bwithdraw(?:al)?\b"
+    r"|รีเบต|รีเบท|\brebate\b|เงินคืน|ได้คืน|ค่าคืน|คืนให้|คืนกลับ|ครึ่งหนึ่ง"
+    r"|เรท|\brate\b"
+    r"|สเปรด|\bspread\b"
+    r"|ค่าคอม|\bcommission\b"
+    r"|ค่าธรรมเนียม|ค่าใช้จ่าย|\bfee\b"
+    r"|ทุน|\bcapital\b"
+    r"|ขั้นต่ำ|\bminimum\b"
+    r"|เงินเข้า|\bpayout\b"
+    r"|สิ้นเดือน|ต้นเดือน|กลางเดือน|ช่วงเช้า|ช่วงบ่าย|ช่วงเย็น"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def _strip_verified_fact_tokens(channel_slug: str, text: str) -> str:
-    """Remove verbatim approved policy lines and THIS channel's verified links/codes before allowlist check."""
+    """Remove verbatim approved policy lines, MT4/MT5 product names, and THIS channel's verified links/codes."""
     out = str(text or "")
     for line in APPROVED_POLICY_LINES:
         out = out.replace(line, " ")
     try:
         tbl = build_channel_fact_table(channel_slug)
     except ValueError:
-        return out
-    for _, url in (*tbl.links, *tbl.video_urls):
-        out = out.replace(url, " ")
-    for code in sorted(tbl.partner_codes, key=len, reverse=True):
-        out = out.replace(code, " ")
+        tbl = None
+    if tbl is not None:
+        for _, url in (*tbl.links, *tbl.video_urls):
+            out = out.replace(url, " ")
+        for code in sorted(tbl.partner_codes, key=len, reverse=True):
+            out = out.replace(code, " ")
+    out = _PRODUCT_TOKEN_RE.sub(" ", out)
     return out
 
 
 def find_other_allowlist_violations(channel_slug: str, bubbles: Sequence[str] | str) -> list[str]:
     """Allowlist gate for intent `other` (replay/lunar_rules ONLY, never live check_outbound_facts).
 
-    Flags any number, Thai number word + unit, currency, percent, clock time, weekday,
-    relative day, or absolute money-condition word not verbatim in the verified fact table.
+    Flags:
+    - any number (except MT4/MT5), Thai number word + unit, currency, percent, clock time,
+      weekday, relative day, or absolute money-condition word not verbatim in the verified fact table.
+    - any non-question bubble mentioning a money topic (bonus, deposit, withdraw, rebate,
+      rate, spread, commission, fee, capital, minimum, payout/เงินเข้า) outside approved lines.
     """
     bubble_list = [bubbles] if isinstance(bubbles, str) else [str(b or "") for b in (bubbles or ())]
     hits: list[str] = []
@@ -168,6 +197,12 @@ def find_other_allowlist_violations(channel_slug: str, bubbles: Sequence[str] | 
             if m:
                 span = " ".join(m.group(0).split())
                 tag = f"{label}:{span}"
+                if tag not in hits:
+                    hits.append(tag)
+        if not _QUESTION_BACK_RE.search(cleaned):
+            mt = _MONEY_TOPIC_RE.search(cleaned)
+            if mt:
+                tag = f"money_topic:{mt.group(0)}"
                 if tag not in hits:
                     hits.append(tag)
     return hits

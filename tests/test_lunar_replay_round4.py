@@ -87,8 +87,20 @@ ALLOWLIST_TABLE_20: list[tuple[str, bool]] = [
     ("รีเบตจะเข้า MyWallet อัตโนมัติทุกวัน ประมาณ 8-11 โมง ของการเทรดวันก่อนครับ", False),
     ("คัดลอกโค้ดด้านล่างไปใส่ตอนสมัครได้เลยครับ", False),
     ("898DY", False),
+    ("โหลดแอป MT5 แล้วล็อกอินได้เลยครับ", False),
+    ("เปิดบัญชี MT4 เพิ่มในโปรไฟล์เดิมได้เลยครับ", False),
     ("ติดปัญหาขั้นตอนไหนทักบอกผมได้ตลอดครับ", False),
     ("หากต้องการเปลี่ยนสายในโปรไฟล์เดิม แจ้งชื่อโบรกมาก่อนได้เลยครับ", False),
+    ("ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ หรือยังไม่เคยรับมาก่อนครับ", False),
+    # Numberless money-policy claims (CTO probes) -> must escalate
+    ("โบนัสยังมีอยู่ครับ", True),
+    ("ถอนได้ทันทีครับ", True),
+    ("ไม้เล็กก็ได้คืนครับ", True),
+    ("เรทเราสูงที่สุดครับ", True),
+    ("ทุนน้อยก็เปิดได้ครับ ไม่มีปัญหา", True),
+    ("เงินคืนเข้าช่วงเช้าครับ", True),
+    ("เข้าสิ้นเดือนครับ", True),
+    ("ได้คืนครึ่งหนึ่งของสเปรดครับ", True),
 ]
 
 
@@ -270,13 +282,14 @@ def test_scorer_reports_passed_over_applicable_needless_esc_and_provenance(tmp_p
     )
     assert report["b_asks_prev_rebate_applicable"] == 1
     assert report["b_asks_prev_rebate_ok"] == 0
-    assert report["b_needless_escalations"] == 1
+    assert report["b_needless_escalations"] == 2
     assert report["rows"][0]["arm_b"]["raw_intent"] == "other"
+    assert report["rows"][0]["arm_b"]["rule"] == "other_unverified_claim_escalate"
     assert report["rows"][1]["arm_b"]["rule"] == "other_unverified_claim_escalate"
 
     table = lr.render_comparison_table(report)
     assert "b_prev_rebate_ok=0/1" in table
-    assert "b_needless_esc=1/2" in table
+    assert "b_needless_esc=2/2" in table
 
     out_md = tmp_path / "r4.md"
     lr.write_full_report(report, out_md, repo_root=Path("/nonexistent"))
