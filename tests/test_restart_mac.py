@@ -158,6 +158,7 @@ printf '%s\\n' "$*" >> "$SSH_LOG"
 case "$last" in
   *"git rev-parse HEAD"*) [ "${HEAD_RC:-0}" -eq 0 ] || exit 255; echo "$STUB_HEAD"; exit 0 ;;
   *" prep "*) echo prep-stub-output; exit "${PREP_RC:-0}" ;;
+  *"--host mac resume &&"*) echo resume-stub-output; exit "${RESUME_RC:-0}" ;;
   *"shutdown -r +1"*) exit "${SUDO_RC:-0}" ;;
 esac
 exit 99
@@ -230,6 +231,50 @@ def test_restart_dry_run_still_checks_the_sha(tmp_path):
     result, calls = run_restart(tmp_path, '--sha', SHA, '--dry-run', STUB_HEAD=OTHER_SHA)
     assert result.returncode == 4
     assert len(calls) == 1
+
+
+def test_restart_sessions_only_resumes_and_reports_without_shutdown(tmp_path):
+    result, calls = run_restart(tmp_path, '--sha', SHA, '--sessions-only')
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 3
+    assert 'git rev-parse HEAD' in calls[0]
+    assert 'tools/restart_run.py --host mac prep --wait-max 600' in calls[1]
+    assert '--dry-run' not in calls[1]
+    assert 'tools/restart_run.py --host mac resume && bash scripts/hub/org-python.sh tools/restart_run.py --host mac report --notify' in calls[2]
+    assert not any('shutdown' in c or 'sudo' in c for c in calls)
+    assert 'No reboot.' in result.stdout
+
+
+def test_restart_sessions_only_dry_run_never_resumes_or_shuts_down(tmp_path):
+    result, calls = run_restart(tmp_path, '--sha', SHA, '--sessions-only', '--dry-run')
+    assert result.returncode == 0, result.stderr
+    assert len(calls) == 2
+    assert calls[1].endswith('prep --wait-max 600 --dry-run')
+    assert not any('resume' in c or 'shutdown' in c or 'sudo' in c for c in calls)
+    assert 'dry run' in result.stdout and 'no shutdown' in result.stdout
+
+
+def test_restart_sessions_only_stops_when_prep_fails(tmp_path):
+    result, calls = run_restart(tmp_path, '--sha', SHA, '--sessions-only', PREP_RC='3')
+    assert result.returncode == 3
+    assert len(calls) == 2
+    assert not any('resume' in c or 'shutdown' in c for c in calls)
+
+
+def test_restart_sessions_only_surfaces_resume_failure(tmp_path):
+    result, calls = run_restart(tmp_path, '--sha', SHA, '--sessions-only', RESUME_RC='4')
+    assert result.returncode == 4
+    assert len(calls) == 3
+    assert not any('shutdown' in c for c in calls)
+    assert 'resume or report exited 4' in result.stderr
+    assert 'restart_run.py --host mac resume' in result.stderr
+
+
+def test_restart_rejects_sessions_only_with_detach(tmp_path):
+    result, calls = run_restart(tmp_path, '--sha', SHA, '--detach', '--sessions-only')
+    assert result.returncode == 2
+    assert calls == []
+    assert 'not supported with --detach' in result.stderr
 
 
 @pytest.mark.parametrize('alias, target', [
