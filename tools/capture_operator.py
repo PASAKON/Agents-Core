@@ -98,24 +98,37 @@ _WS_RE = re.compile(r"\s+")
 
 LIVE_ELEMENT_JS = """el => {
   if (!el) return null;
-  const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-  const form = el.closest ? el.closest('form') : null;
-  return {
-    tag: (el.tagName || '').toLowerCase(),
-    type: (el.getAttribute && el.getAttribute('type')) || el.type || '',
-    autocomplete: (el.getAttribute && el.getAttribute('autocomplete')) || '',
-    text: (el.innerText || el.textContent || '').trim().slice(0, 200),
-    aria_label: (el.getAttribute && el.getAttribute('aria-label')) || '',
-    value: (el.value !== undefined && el.value !== null ? String(el.value) : '').slice(0, 200),
-    name: (el.getAttribute && el.getAttribute('name')) || '',
-    id: el.id || '',
-    form_id: form ? (form.id || '') : '',
-    form_name: form ? ((form.getAttribute && form.getAttribute('name')) || '') : '',
-    form_aria_label: form ? ((form.getAttribute && form.getAttribute('aria-label')) || '') : '',
-    form_action: form ? ((form.getAttribute && form.getAttribute('action')) || '') : '',
-    form_text: form ? ((form.innerText || form.textContent || '').trim().slice(0, 200)) : '',
-    has_box: Boolean(r && r.width > 0 && r.height > 0),
+  const readOne = node => {
+    if (!node) return null;
+    const form = node.closest ? node.closest('form') : null;
+    const tag = (node.tagName || '').toLowerCase();
+    const domType = (node.type !== undefined && node.type !== null && String(node.type) !== '')
+      ? String(node.type)
+      : ((node.getAttribute && node.getAttribute('type')) || '');
+    return {
+      tag,
+      type: domType.toLowerCase(),
+      autocomplete: (node.getAttribute && node.getAttribute('autocomplete')) || '',
+      text: (node.innerText || node.textContent || '').trim().slice(0, 200),
+      aria_label: (node.getAttribute && node.getAttribute('aria-label')) || '',
+      value: (node.value !== undefined && node.value !== null ? String(node.value) : '').slice(0, 200),
+      name: (node.getAttribute && node.getAttribute('name')) || '',
+      id: node.id || '',
+      form_id: form ? (form.id || '') : '',
+      form_name: form ? ((form.getAttribute && form.getAttribute('name')) || '') : '',
+      form_aria_label: form ? ((form.getAttribute && form.getAttribute('aria-label')) || '') : '',
+      form_action: form ? ((form.getAttribute && form.getAttribute('action')) || '') : '',
+      form_text: form ? ((form.innerText || form.textContent || '').trim().slice(0, 200)) : '',
+    };
   };
+  const target = (el.closest && el.closest('button, input, a, label, [role=button], [onclick]')) || el;
+  const info = readOne(target);
+  const r = target.getBoundingClientRect ? target.getBoundingClientRect() : null;
+  info.has_box = Boolean(r && r.width > 0 && r.height > 0);
+  if (info.tag === 'label' && target.control) {
+    info.control = readOne(target.control);
+  }
+  return info;
 }"""
 
 
@@ -204,8 +217,8 @@ def check_live_element_allowed(action: str, el: dict[str, Any] | None) -> None:
         raise ActionRefused(f"unreadable_element:{act}")
 
     el_type = str(el.get("type") or "").strip().lower()
-    if el_type == "submit":
-        raise ActionRefused(f"forbidden_type:submit:{act}")
+    if el_type in ("submit", "image"):
+        raise ActionRefused(f"forbidden_type:{el_type}:{act}")
 
     if act == "fill_then_clear":
         if el_type == "password":
@@ -221,6 +234,10 @@ def check_live_element_allowed(action: str, el: dict[str, Any] | None) -> None:
         hit = find_forbidden_word(val)
         if hit:
             raise ActionRefused(f"forbidden_live_element:{act}:{key}:{hit}")
+
+    control = el.get("control")
+    if isinstance(control, dict) and control:
+        check_live_element_allowed(act, control)
 
 
 def ease_in_out_cubic(t: float) -> float:

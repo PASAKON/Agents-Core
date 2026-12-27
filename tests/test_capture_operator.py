@@ -106,11 +106,47 @@ def test_live_element_guard_refuses_hidden_submit_and_sensitive_fields():
         co.check_live_element_allowed("fill_then_clear", {"tag": "input", "autocomplete": "one-time-code"})
     with pytest.raises(co.ActionRefused):
         co.check_live_element_allowed("fill_then_clear", {"tag": "input", "autocomplete": "cc-number"})
+    # Input type=image and label wrapping submit control
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed("click", {"tag": "input", "type": "image"})
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed(
+            "click",
+            {"tag": "label", "text": "Go", "control": {"tag": "button", "type": "submit", "text": "Go"}},
+        )
     # Benign search input passes
     co.check_live_element_allowed(
         "fill_then_clear",
         {"tag": "input", "type": "search", "name": "q", "aria_label": "Search docs", "form_text": "Search"},
     )
+
+
+def test_live_element_js_real_chromium():
+    pw_mod = pytest.importorskip("playwright.sync_api")
+    with pw_mod.sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch(headless=True)
+        except Exception as exc:
+            pytest.skip(f"Chromium unavailable: {exc}")
+        try:
+            page = browser.new_page()
+            page.set_content(
+                '<form id="f">'
+                '<button type="submit" id="b1"><span>Go</span></button>'
+                '<button id="b2">Next</button>'
+                '<input type="image" id="img1" alt="ok">'
+                '<label for="b1" id="lbl1"><span>Click me</span></label>'
+                '</form>'
+                '<a href="/docs" id="lnk">Read docs</a>'
+            )
+            for sel in ("#b1 span", "#b2", "#img1", "#lbl1 span"):
+                info = page.locator(sel).evaluate(co.LIVE_ELEMENT_JS)
+                with pytest.raises(co.ActionRefused):
+                    co.check_live_element_allowed("click", info)
+            lnk_info = page.locator("#lnk").evaluate(co.LIVE_ELEMENT_JS)
+            co.check_live_element_allowed("click", lnk_info)
+        finally:
+            browser.close()
 
 
 def test_censor_boxes_fail_closed():
