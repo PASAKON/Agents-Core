@@ -124,6 +124,8 @@ class LunarShadowConfig:
 def load_shadow_config(config_path: Path | None = None) -> LunarShadowConfig:
     """Read `lunar_shadow` section from `config/care.yaml`. Fails closed to `enabled=False`."""
     path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    if os.environ.get("PYTEST_CURRENT_TEST") and path == ROOT / "config" / "care.yaml":
+        return LunarShadowConfig(enabled=False)  # a test run must never write to the live store or spend
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         if not isinstance(raw, dict):
