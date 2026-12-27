@@ -196,7 +196,12 @@ def test_footprints_learn_min_runs_window_and_clamping(tmp_path):
     fl.apply_updates(updates, path=cfg)
     saved = yaml.safe_load(cfg.read_text(encoding="utf-8"))
     assert saved["jobs"]["code"]["contabo"] == {
-        "peak_ram_gb": 2.0, "peak_cpu_cores": 0.5, "peak_disk_gb": 2.7, "basis": "measured"
+        "peak_ram_gb": 2.0,
+        "peak_cpu_cores": 0.5,
+        "peak_disk_gb": 2.7,
+        "basis": "measured",
+        "learned": ["peak_ram_gb", "peak_cpu_cores", "peak_disk_gb"],
+        "seed": {"peak_ram_gb": 1.5, "peak_cpu_cores": 1.0, "peak_disk_gb": 0.9},
     }
 
 
