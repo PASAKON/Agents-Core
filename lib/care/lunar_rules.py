@@ -16,7 +16,13 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Sequence
 
-from lib.care.outbound_facts import has_missing_money_issue, has_pct_or_rate, resolve_channel_slug
+from lib.care.outbound_facts import (
+    VERIFIED_XM_PAYOUT_LINE,
+    find_unverified_policy_claims,
+    has_missing_money_issue,
+    has_pct_or_rate,
+    resolve_channel_slug,
+)
 
 FIXED_INTENTS = frozenset({
     "missing_money",
@@ -54,13 +60,24 @@ _MISSING_MONEY_OR_REBATE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Rate / percentage question detector (for scoring & secondary checks).
+# Rate / percentage question detector (second net & scorer helper).
+# Deliberately excludes payout-day ("เข้าวันไหน") and account-type eligibility ("บัญชี cent ได้ไหม").
 _ASKS_RATE_RE = re.compile(
     r"(?:"
     r"กี่\s*(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์)"
-    r"|(?:ล็อตละ|ต่อ\s*(?:1|หนึ่ง)?\s*(?:lot|ล็อต|ลอต)).{0,12}(?:เท่าไหร่|เท่าไร|กี่)"
-    r"|(?:ให้|ได้|คืน)?\s*เรท\s*(?:เท่าไหร่|เท่าไร|กี่)"
+    r"|(?:ล็อตละ|ต่อ\s*(?:1|หนึ่ง)?\s*(?:lot|ล็อต|ลอต)).{0,16}(?:เท่าไหร่|เท่าไร|กี่|ดอล|บาท)"
+    r"|(?:ให้|ได้|คืน|จ่าย|แบ่งคืน)?\s*เรท\s*(?:เท่าไหร่|เท่าไร|กี่|ยังไง|อย่างไร|ประมาณ)"
+    r"|(?:ได้คืน|คืนให้|แบ่งคืน|จ่ายคืน|เงินคืน|ค่าคอมคืน)\s*(?:เท่าไหร่|เท่าไร|กี่)"
     r"|ได้คืนกี่(?:ดอล|บาท|%|เปอร์)"
+    r"|คิด\s*(?:เรท|ค่าคอมคืน|เงินคืน)\s*(?:ยังไง|อย่างไร)"
+    r"|วิธี\s*คิด\s*เรท"
+    r")",
+    re.IGNORECASE,
+)
+_NON_RATE_EXCLUDE_RE = re.compile(
+    r"(?:"
+    r"(?:เข้า|จ่าย|โอน)\s*(?:วันไหน|กี่โมง|เมื่อไหร่|เมื่อไร)"
+    r"|บัญชี\s*(?:cent|เซนต์|เซน|micro|ไมโคร|pro|โปร)\b.{0,24}(?:ได้ไหม|ได้มั้ย|ได้หรือเปล่า|รับได้)"
     r")",
     re.IGNORECASE,
 )
@@ -79,6 +96,42 @@ _WRONG_BIND_EXISTING_RE = re.compile(
 TRACKED_PARTNER_IDS = ("1076642734510546315", "898DY", "MNVIP30", "MNFUNDS", "QPHQ7")
 
 
+_ASK_BROKER_BUBBLE = "ตอนนี้เทรดกับโบรกไหนอยู่ครับ XM หรือ Exness ครับ"
+_PAYOUT_DAY_Q_RE = re.compile(
+    r"(?:รีเบต|รีเบท|rebate|เงินคืน).{0,24}(?:เข้า|จ่าย|โอน)(?:เข้า)?(?:พอร์ต|บัญชี|กระเป๋า|mywallet|wallet|\s){0,12}(?:วันไหน|กี่โมง|เมื่อไหร่|เมื่อไร|เวลาไหน|ตอนไหน)",
+    re.IGNORECASE,
+)
+_XM_MENTION_RE = re.compile(r"\bxm\b|เอ็กซ์เอ็ม|เอ็กเอ็ม", re.IGNORECASE)
+_EXNESS_MENTION_RE = re.compile(r"exness|เอ็กซ์เนส|เอ็กเนส", re.IGNORECASE)
+
+
+def _detect_thread_broker(
+    inbound: str,
+    history: Sequence[Mapping[str, Any]] | None,
+    broker_result: Mapping[str, Any] | None,
+) -> str | None:
+    if isinstance(broker_result, Mapping):
+        br = str(broker_result.get("broker") or "").strip().lower()
+        if br in ("xm", "exness"):
+            return br
+    parts = [str(inbound or "")]
+    for h in history or ():
+        if isinstance(h, Mapping):
+            parts.append(str(h.get("text") or ""))
+    joined = "\n".join(parts)
+    has_xm = bool(_XM_MENTION_RE.search(joined))
+    has_ex = bool(_EXNESS_MENTION_RE.search(joined))
+    if has_xm and not has_ex:
+        return "xm"
+    if has_ex and not has_xm:
+        return "exness"
+    return None
+
+
+def is_payout_day_question(text: str) -> bool:
+    return bool(_PAYOUT_DAY_Q_RE.search(str(text or "")))
+
+
 def is_missing_money_or_rebate(text: str) -> bool:
     s = str(text or "")
     return has_missing_money_issue(s) or bool(_MISSING_MONEY_OR_REBATE_RE.search(s))
@@ -86,6 +139,8 @@ def is_missing_money_or_rebate(text: str) -> bool:
 
 def looks_like_rate_question(text: str) -> bool:
     s = str(text or "")
+    if _NON_RATE_EXCLUDE_RE.search(s) and not has_pct_or_rate(s):
+        return False
     return has_pct_or_rate(s) or bool(_ASKS_RATE_RE.search(s))
 
 
@@ -153,8 +208,9 @@ def apply_lunar_rules(
             "reason": model_reason or "rule:broker_unbound_new_mt5_standard",
         }
 
-    # 3) Rate / percentage question: ask previous rebate ONCE; if history already asked, escalate.
-    if intent == "asks_rate":
+    # 3) Rate / percentage question: EITHER model intent OR regex second net.
+    #    Ask previous rebate ONCE; if history already asked, escalate.
+    if intent == "asks_rate" or looks_like_rate_question(inbound):
         if history_already_asked_prev_rebate(history):
             return {
                 "action": "escalate",
@@ -194,10 +250,49 @@ def apply_lunar_rules(
                 "reason": model_reason or "rule:line_bl_exness_migrate_link_first",
             }
 
-    # 5) Anything else ('other', or channel without fixed template): model's own wording.
+    # 4b) Payout day / hour question (COS-confirmed facts):
+    #     XM -> approved daily 08:00-11:00 TH line; Exness -> escalate; unknown -> ask broker, no day.
+    if is_payout_day_question(inbound):
+        broker_name = _detect_thread_broker(inbound, history, broker_result)
+        if broker_name == "xm":
+            return {
+                "action": "reply",
+                "bubbles": [VERIFIED_XM_PAYOUT_LINE],
+                "intent": intent,
+                "rule": "verified_xm_payout_day",
+                "reason": model_reason or "rule:verified_xm_payout_day",
+            }
+        if broker_name == "exness":
+            return {
+                "action": "escalate",
+                "bubbles": [HOLDING_BUBBLE],
+                "intent": intent,
+                "rule": "exness_payout_day_escalate",
+                "reason": model_reason or "rule:exness_payout_day_escalate",
+            }
+        return {
+            "action": "reply",
+            "bubbles": [_ASK_BROKER_BUBBLE],
+            "intent": intent,
+            "rule": "payout_day_ask_broker_first",
+            "reason": model_reason or "rule:payout_day_ask_broker_first",
+        }
+
+    # 5) Anything else ('other', or channel without fixed template): model's own wording,
+    #    UNLESS it states an unverified policy fact (day, minimum, fee, condition) -> escalate.
+    clean_bubbles = [str(b) for b in (model_bubbles or ()) if str(b or "").strip()]
+    policy_claims = find_unverified_policy_claims(clean_bubbles, customer_text=inbound)
+    if policy_claims:
+        return {
+            "action": "escalate",
+            "bubbles": [HOLDING_BUBBLE],
+            "intent": intent,
+            "rule": "unverified_policy_fact_escalate",
+            "reason": f"rule:unverified_policy_fact_escalate({','.join(policy_claims[:3])})",
+        }
     return {
         "action": str(model_action or "reply"),
-        "bubbles": [str(b) for b in (model_bubbles or ()) if str(b or "").strip()],
+        "bubbles": clean_bubbles,
         "intent": intent,
         "rule": "model_other",
         "reason": model_reason,
