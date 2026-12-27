@@ -71,6 +71,6 @@ def test_old_cases_go_and_links_and_other_customers_stay_out(tmp_path):
 
 def test_the_letter_text_names_the_file(monkeypatch):
     sent = []
-    monkeypatch.setattr(care_outbox, "_letter_to_coo", lambda subj, body, *a: sent.append(body) or True)
+    monkeypatch.setattr(care_outbox, "_letter_to_cos", lambda subj, body, *a: sent.append(body) or True)
     care_outbox.notify_coo_escalation(customer_id="U", display_name="T", round_id="r", reason="x", case_file="/c/case.json")
     assert "/c/case.json" in sent[0]
