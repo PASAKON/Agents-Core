@@ -173,6 +173,7 @@ def test_regroup_thai_words_from_real_winbox_output():
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
 def test_measure_baseline_and_a_cpu_on_synthetic_video(tmp_path: Path):
+    pytest.importorskip("cv2")  # OpenCV is a local-only dependency, absent in CI
     src = tmp_path / "synth.mp4"
     args = ["ffmpeg", "-v", "error", "-nostdin", "-y"]
     for color in ("black", "white", "red"):
