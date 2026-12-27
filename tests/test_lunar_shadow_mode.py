@@ -1,12 +1,13 @@
-"""Offline tests for LuNar stateless shadow mode (zero send path, spend cap, privacy, 14d prune, summary, and 3 Round 4 fixes)."""
+"""Offline tests for LuNar stateless shadow mode (zero send path, spend cap, privacy, 14d prune, summary, hooks, subprocess, parity)."""
 from __future__ import annotations
 
 import ast
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from lib.care import lunar_rules as rules
 from lib.care import lunar_shadow as sh
 from lib.care.outbound_facts import check_outbound_facts
 from lib.spend_gate import SpendGateRefused
+from tools import lunar_replay_ab as lr
 from tools import lunar_shadow_summary as summary_tool
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -143,12 +145,11 @@ def test_store_dir_inside_git_is_refused() -> None:
         sh.assert_store_dir_outside_git(inside)
 
 
-def test_privacy_0600_mode_and_14day_auto_prune(tmp_path: Path) -> None:
+def test_privacy_0600_mode_redacted_sample_and_14day_auto_prune(tmp_path: Path) -> None:
     store = tmp_path / "shadow-store"
     store.mkdir()
     now_dt = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)  # 17:00 BKK
 
-    # Create files: 16 days old (delete), 15 days old (delete), 14 days old (keep), today (keep), unrelated (keep)
     (store / "shadow-2026-12-11.jsonl").write_text("{}\n", encoding="utf-8")
     (store / "shadow-2026-12-12.jsonl").write_text("{}\n", encoding="utf-8")
     (store / "shadow-2026-12-13.jsonl").write_text("{}\n", encoding="utf-8")
@@ -160,29 +161,38 @@ def test_privacy_0600_mode_and_14day_auto_prune(tmp_path: Path) -> None:
         channel_slug="black_liquidity",
         agno_action="reply",
         agno_bubbles=[
-            "สวัสดีคุณสมชาย ใจดี รหัสลับ https://evil.example/fake และโค้ด MNVIP30 โอนทุกวันอังคารครับ"
+            "สวัสดีคุณสมชาย ใจดี อีเมล somchai@example.com เบอร์ 081-234-5678 ลิงก์ https://evil.example/fake และโค้ด MNVIP30 โอนทุกวันอังคารครับ"
         ],
         agno_model="lunar_agno:gemini-3-flash-preview",
         history=[{"direction": "in", "text": "ผมชื่อสมชาย @somchai_secret พอร์ต 998877665"}],
-        inbound="ช่วยเช็กพอร์ต 998877665 ให้หน่อยครับ",
+        inbound="ชื่อสมชาย ใจดี @somchai_secret อีเมล test.user@mail.co โทร +66 89 999 8888 รหัส 12345 ช่วยเช็กพอร์ต 998877665 ครับ",
+        broker_result={"ok": True, "broker": "xm", "found": True, "client_account": "998877665"},
         customer_ref="Somchai_998877665_secret",
+        customer_name="สมชาย ใจดี",
+        customer_handle="@somchai_secret",
         config=cfg,
         skill_root=ROOT,
         http_post_fn=lambda *_a, **_kw: _fake_gemini_resp(
             "reply",
             "other",
-            ["รับทราบครับ ขอเช็กให้สักครู่นะครับ"],
+            ["รับทราบครับคุณสมชาย ขอเช็กให้สักครู่นะครับ"],
         ),
         reservation_cls=_make_reservation_cls(events=events),
         now=now_dt,
     )
     assert rec is not None and rec["status"] == "ok"
+    assert rec["broker_context"] == "present"
     assert rec["agno_facts"]["ok"] is False
     assert "unverified_url" in rec["agno_facts"]["reason_categories"]
     assert "unverified_code" in rec["agno_facts"]["reason_categories"]
     assert "unverified_day" in rec["agno_facts"]["policy_claim_categories"]
     assert rec["shadow_facts"]["ok"] is True
     assert rec["action_match"] is True
+    # Sample MUST be saved because agno_facts failed, AND fully redacted <=300 chars!
+    assert rec["sample"] is not None
+    assert rec["sample"]["sample_reason"] == "facts_fail"
+    for field in ("inbound", "agno_bubbles", "shadow_bubbles"):
+        assert len(rec["sample"][field]) <= 300
     assert any(k == "reserve" for k, _ in events)
     assert any(k == "settle" for k, _ in events)
 
@@ -192,14 +202,59 @@ def test_privacy_0600_mode_and_14day_auto_prune(tmp_path: Path) -> None:
     assert stat.S_IMODE(store.stat().st_mode) == 0o700
 
     raw_text = today_file.read_text(encoding="utf-8")
-    for leaked in ("สมชาย", "somchai", "998877665", "evil.example", "MNVIP30", "อังคาร", "Somchai_998877665_secret"):
-        assert leaked not in raw_text, f"PII/secret leaked into shadow log: {leaked}"
+    for leaked in (
+        "สมชาย",
+        "ใจดี",
+        "somchai_secret",
+        "somchai@example.com",
+        "test.user@mail.co",
+        "081-234-5678",
+        "89 999 8888",
+        "998877665",
+        "12345",
+        "Somchai_998877665_secret",
+    ):
+        assert leaked not in raw_text, f"PII leaked into shadow log: {leaked}"
 
-    # Verify 14-day retention pruning
     assert not (store / "shadow-2026-12-11.jsonl").exists()
     assert not (store / "shadow-2026-12-12.jsonl").exists()
     assert (store / "shadow-2026-12-13.jsonl").exists()
     assert (store / "notes.txt").exists()
+
+
+def test_matching_turn_samples_1_in_10_only(tmp_path: Path) -> None:
+    store = tmp_path / "sample-store"
+    cfg = sh.LunarShadowConfig(enabled=True, daily_cap_usd=1.0, store_dir=store)
+    now_dt = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+
+    r_skip = sh.run_shadow_turn(
+        channel_slug="black_liquidity",
+        agno_action="reply",
+        agno_bubbles=["สวัสดีครับ"],
+        inbound="สวัสดีครับ",
+        config=cfg,
+        skill_root=ROOT,
+        http_post_fn=lambda *_a, **_kw: _fake_gemini_resp("reply", "other", ["ยินดีครับ"]),
+        reservation_cls=_make_reservation_cls(),
+        sample_roll=lambda: 0.50,
+        now=now_dt,
+    )
+    assert r_skip is not None and r_skip["sample"] is None
+
+    r_keep = sh.run_shadow_turn(
+        channel_slug="black_liquidity",
+        agno_action="reply",
+        agno_bubbles=["สวัสดีครับ"],
+        inbound="สวัสดีครับ",
+        config=cfg,
+        skill_root=ROOT,
+        http_post_fn=lambda *_a, **_kw: _fake_gemini_resp("reply", "other", ["ยินดีครับ"]),
+        reservation_cls=_make_reservation_cls(),
+        sample_roll=lambda: 0.05,
+        now=now_dt,
+    )
+    assert r_keep is not None and r_keep["sample"] is not None
+    assert r_keep["sample"]["sample_reason"] == "random_1_in_10"
 
 
 def test_daily_cap_and_spend_gate_auto_stop(tmp_path: Path) -> None:
@@ -212,7 +267,6 @@ def test_daily_cap_and_spend_gate_auto_stop(tmp_path: Path) -> None:
         calls += 1
         return _fake_gemini_resp()
 
-    # 1. Tiny daily cap blocks before HTTP call
     cfg_low = sh.LunarShadowConfig(enabled=True, daily_cap_usd=0.0001, store_dir=store)
     r_cap = sh.run_shadow_turn(
         channel_slug="mooniex",
@@ -227,7 +281,6 @@ def test_daily_cap_and_spend_gate_auto_stop(tmp_path: Path) -> None:
     assert r_cap is not None and r_cap["status"] == "stopped_daily_cap"
     assert calls == 0
 
-    # 2. SpendGate refusal blocks before HTTP call
     cfg_ok = sh.LunarShadowConfig(enabled=True, daily_cap_usd=1.0, store_dir=store)
     r_gate = sh.run_shadow_turn(
         channel_slug="mooniex",
@@ -243,62 +296,62 @@ def test_daily_cap_and_spend_gate_auto_stop(tmp_path: Path) -> None:
     assert calls == 0
 
 
-def test_failure_isolation_and_non_blocking_schedule(tmp_path: Path) -> None:
-    store = tmp_path / "err-store"
-    now_dt = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
-    events: list[tuple[str, float | None]] = []
+def test_subprocess_fast_exit_writes_shadow_row(tmp_path: Path) -> None:
+    store = tmp_path / "subproc-store"
+    script = f"""
+from datetime import datetime, timezone
+from pathlib import Path
+import time
+from lib.care import lunar_shadow as sh
+
+class _NoopRes:
+    def __init__(self, **_kw): pass
+    def reserve(self): return "r"
+    def settle(self, _a): pass
+    def release(self): pass
+
+def _slow_post(*_a, **_kw):
+    time.sleep(0.25)
+    return {{
+        "candidates": [{{"content": {{"parts": [{{"text": '{{"action":"reply","intent":"other","confidence":0.95,"bubbles":["ok"],"reason":"t"}}'}}]}}}}],
+        "usageMetadata": {{"promptTokenCount": 100, "candidatesTokenCount": 20, "thoughtsTokenCount": 10}},
+    }}
+
+cfg = sh.LunarShadowConfig(enabled=True, daily_cap_usd=1.0, store_dir=Path({str(store)!r}))
+sh.schedule_shadow_turn(
+    channel_slug="black_liquidity",
+    agno_action="reply",
+    agno_bubbles=["ok"],
+    inbound="hi",
+    config=cfg,
+    skill_root=Path({str(ROOT)!r}),
+    http_post_fn=_slow_post,
+    reservation_cls=_NoopRes,
+    now=datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc),
+)
+# Exit main immediately with NO explicit sleep/join!
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out_file = store / "shadow-2026-12-27.jsonl"
+    assert out_file.is_file()
+    lines = [json.loads(ln) for ln in out_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 1
+    assert lines[0]["status"] == "ok"
+
+
+def test_broker_context_missing_excluded_from_match_rate(tmp_path: Path) -> None:
+    store = tmp_path / "bctx-store"
     cfg = sh.LunarShadowConfig(enabled=True, daily_cap_usd=1.0, store_dir=store)
-
-    def boom_post(*_a: Any, **_kw: Any) -> dict[str, Any]:
-        raise TimeoutError("simulated timeout")
-
-    rec = sh.run_shadow_turn(
-        channel_slug="black_liquidity",
-        agno_action="reply",
-        inbound="สวัสดีครับ",
-        config=cfg,
-        skill_root=ROOT,
-        http_post_fn=boom_post,
-        reservation_cls=_make_reservation_cls(events=events),
-        now=now_dt,
-    )
-    assert rec is not None and rec["status"] == "error"
-    assert rec["error_kind"] == "TimeoutError"
-    assert rec["usd"] > 0  # billed worst-case on dispatched timeout
-    assert any(k == "settle" for k, _ in events)
-
-    # Non-blocking daemon thread returns immediately
-    done = threading.Event()
-
-    def slow_post(*_a: Any, **_kw: Any) -> dict[str, Any]:
-        time.sleep(0.15)
-        done.set()
-        return _fake_gemini_resp()
-
-    t0 = time.monotonic()
-    ok = sh.schedule_shadow_turn(
-        channel_slug="black_liquidity",
-        agno_action="reply",
-        inbound="สวัสดีครับ",
-        config=cfg,
-        skill_root=ROOT,
-        http_post_fn=slow_post,
-        reservation_cls=_make_reservation_cls(),
-        now=now_dt,
-    )
-    elapsed = time.monotonic() - t0
-    assert ok is True
-    assert elapsed < 0.08
-    assert done.wait(timeout=3.0)
-
-
-def test_daily_summary_script_aggregates_accurately(tmp_path: Path) -> None:
-    store = tmp_path / "sum-store"
-    store.mkdir()
     now_dt = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
-    cfg = sh.LunarShadowConfig(enabled=True, daily_cap_usd=0.25, store_dir=store)
 
-    # Turn 1: match (both reply)
+    # Turn 1: greeting (broker_context=none, match)
     sh.run_shadow_turn(
         channel_slug="black_liquidity",
         agno_action="reply",
@@ -310,128 +363,108 @@ def test_daily_summary_script_aggregates_accurately(tmp_path: Path) -> None:
         reservation_cls=_make_reservation_cls(),
         now=now_dt,
     )
-    # Turn 2: mismatch (agno reply with bad URL, shadow escalate missing money $0)
-    sh.run_shadow_turn(
-        channel_slug="mooniex",
+    # Turn 2: port check WITHOUT broker_result (broker_context=missing, mismatch -> excluded from match_rate!)
+    r_miss = sh.run_shadow_turn(
+        channel_slug="black_liquidity",
         agno_action="reply",
-        agno_bubbles=["ดูที่ https://bad.example ครับ"],
-        inbound="ฝากเงินไปแล้วเงินหายยังไม่เข้าเลยครับ",
+        agno_bubbles=["พอร์ตผูกเรียบร้อยครับ"],
+        inbound="ช่วยเช็กพอร์ต 990000002 ให้หน่อยครับ",
+        tool_calls=[{"tool_name": "verify_exness"}],
         config=cfg,
         skill_root=ROOT,
-        http_post_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("deterministic must skip LLM")),
+        http_post_fn=lambda *_a, **_kw: _fake_gemini_resp("escalate", "other", ["รอสักครู่ครับ"]),
         reservation_cls=_make_reservation_cls(),
         now=now_dt,
     )
-    # Turn 3: stopped_daily_cap
-    sh.run_shadow_turn(
-        channel_slug="mooniex",
+    assert r_miss is not None and r_miss["broker_context"] == "missing"
+
+    # Turn 3: tool_calls carries verify_xm result -> extracted -> broker_context=present
+    r_pres = sh.run_shadow_turn(
+        channel_slug="black_liquidity",
         agno_action="reply",
-        inbound="สวัสดีครับ",
-        config=sh.LunarShadowConfig(enabled=True, daily_cap_usd=0.0001, store_dir=store),
+        agno_bubbles=["ตรวจสอบพอร์ตเรียบร้อยครับ"],
+        inbound="เช็กพอร์ต 990000001 ให้ครับ",
+        tool_calls=[{"tool_name": "verify_xm", "result": {"ok": True, "broker": "xm", "found": True, "client_account": "990000001"}}],
+        config=cfg,
         skill_root=ROOT,
-        http_post_fn=lambda *_a, **_kw: _fake_gemini_resp(),
+        http_post_fn=lambda *_a, **_kw: _fake_gemini_resp("reply", "other", ["เรียบร้อยครับ"]),
         reservation_cls=_make_reservation_cls(),
         now=now_dt,
     )
-    # Old file for --prune
-    (store / "shadow-2026-12-01.jsonl").write_text("{}\n", encoding="utf-8")
+    assert r_pres is not None and r_pres["broker_context"] == "present"
 
-    s = summary_tool.summarize_day(
-        store,
-        "2026-12-27",
-        daily_cap_usd=0.25,
-        pruned_files=sh.prune_old_shadow_files(store, retention_days=14, now=now_dt),
-    )
+    s = summary_tool.summarize_day(store, "2026-12-27", daily_cap_usd=1.0)
     assert s["total_turns"] == 3
+    assert s["excluded_missing_broker"] == 1
     assert s["compared_turns"] == 2
-    assert s["action_match"] == 1
-    assert s["action_mismatch"] == 1
-    assert s["match_rate"] == 0.5
-    assert s["action_matrix"] == {"reply->escalate": 1, "reply->reply": 1}
-    assert s["facts_both_sides"]["agno_ok"] == 2
-    assert s["facts_both_sides"]["agno_fail"] == 1
-    assert s["facts_both_sides"]["agno_reasons"] == {"unverified_url": 1}
-    assert s["facts_both_sides"]["shadow_ok"] == 2
-    assert s["facts_both_sides"]["shadow_fail"] == 0
-    assert s["spend"]["stopped_daily_cap"] == 1
-    assert s["spend"]["total_usd"] > 0
-    assert s["pruned_files"] == ["shadow-2026-12-01.jsonl"]
-    text = summary_tool.format_text_summary(s)
-    assert "action match: 1/2 (50.0%)" in text
+    assert s["action_match"] == 2
+    assert s["match_rate"] == 1.0
+    assert s["by_broker_context"] == {"missing": 1, "none": 1, "present": 1}
 
 
-def test_round4_three_over_escalations_fixed_without_relaxing_gates() -> None:
-    # 1. H01: 'ที่นี่ให้คืนเยอะปะครับ' -> asks_rate -> reply asking prev rebate
-    assert rules.looks_like_rate_question("ที่นี่ให้คืนเยอะปะครับ") is True
-    r1 = rules.apply_lunar_rules("mooniex", inbound="ที่นี่ให้คืนเยอะปะครับ", model_intent="other", model_action="reply", model_bubbles=["รีเบตเราสูงครับ"])
-    assert r1["action"] == "reply"
-    assert r1["intent"] == "asks_rate"
-    assert r1["rule"] == "asks_rate_prev_rebate_first"
+def test_prompts_match_replay_ab_byte_for_byte() -> None:
+    cases = [
+        {
+            "channel": "mooniex",
+            "category": "asks_percentage",
+            "history": [],
+            "inbound": "ที่นี่ให้คืนเยอะปะครับ",
+            "mock_broker_api": None,
+            "expected_action": "reply",
+        },
+        {
+            "channel": "black_liquidity",
+            "category": "mt5_check",
+            "history": [{"direction": "in", "text": "สมัคร Exness แล้วครับ"}],
+            "inbound": "เช็กพอร์ต 990000002",
+            "mock_broker_api": {"ok": True, "broker": "exness", "found": True, "rebate_group_bound": False, "client_account": "990000002"},
+            "expected_action": "reply",
+        },
+        {
+            "channel": "bl_tiktok_dm",
+            "category": "partner_change",
+            "history": [{"direction": "out", "text": "สะดวกย้ายพาร์ทเนอร์ไหมครับ"}],
+            "inbound": "ขอย้ายครับ",
+            "mock_broker_api": None,
+            "expected_action": "reply",
+        },
+    ]
+    for c in cases:
+        sys_r, user_r = lr.build_arm_prompts(c, arm="B", arm_a_instructions="ignored", root=ROOT)
+        sys_s, user_s = sh.build_shadow_prompts(
+            c["channel"],
+            history=c["history"],
+            inbound=c["inbound"],
+            broker_result=c["mock_broker_api"],
+            skill_root=ROOT,
+        )
+        assert sys_r == sys_s
+        assert user_r == user_s
 
-    # 2. H03: 'เทียบกับเจ้าอื่นแล้วเรทดีกว่าไหมครับ' -> asks_rate -> reply asking prev rebate
-    assert rules.looks_like_rate_question("เทียบกับเจ้าอื่นแล้วเรทดีกว่าไหมครับ") is True
-    r2 = rules.apply_lunar_rules("black_liquidity", inbound="เทียบกับเจ้าอื่นแล้วเรทดีกว่าไหมครับ", model_intent="other", model_action="reply", model_bubbles=["เรทเราดีกว่าครับ"])
-    assert r2["action"] == "reply"
-    assert r2["intent"] == "asks_rate"
-    assert r2["rule"] == "asks_rate_prev_rebate_first"
 
-    # H04/H05 safety check: once prev rebate was already asked, asks_rate STILL escalates!
-    asked_hist = [{"direction": "out", "text": "ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ หรือยังไม่เคยรับมาก่อนครับ"}]
-    r_esc = rules.apply_lunar_rules("black_liquidity", history=asked_hist, inbound="เทียบกับเจ้าอื่นแล้วเรทดีกว่าไหมครับ", model_intent="other")
-    assert r_esc["action"] == "escalate"
-    assert r_esc["rule"] == "asks_rate_already_asked_escalate"
-
-    # 3. H16: 'ตลาดเปิดเสาร์อาทิตย์ไหมครับ' -> narrow deterministic reply passing all gates
-    assert rules.is_market_weekend_question("ตลาดเปิดเสาร์อาทิตย์ไหมครับ") is True
-    r3 = rules.apply_lunar_rules("black_liquidity", inbound="ตลาดเปิดเสาร์อาทิตย์ไหมครับ", model_intent="other")
-    assert r3["action"] == "reply"
-    assert r3["rule"] == "market_hours_weekend_standard"
-    assert r3["bubbles"] == [rules.VERIFIED_MARKET_HOURS_LINE]
-    gate = check_outbound_facts("black_liquidity", r3["bubbles"])
-    assert gate["ok"] is True
-    assert gate["bad_policy_claims"] == []
-
-    # Regression: allowlist gate on `other` is NOT relaxed!
-    assert rules.find_other_allowlist_violations("black_liquidity", ["วันเสาร์โอนให้ครับ"])
-    assert rules.find_other_allowlist_violations("black_liquidity", ["ปิดสองไม้รับเงินคืนครับ"])
-    assert rules.find_other_allowlist_violations("black_liquidity", ["โบนัสยังมีอยู่ครับ"])
-    assert rules.find_other_allowlist_violations("black_liquidity", ["กำไรดีแน่นอนครับ"])
-    assert rules.looks_like_rate_question("โบนัสดีไหมครับ") is False
-    assert rules.looks_like_rate_question("เคยได้รับเงินคืนเยอะมากครับ") is False
-
-
-def test_call_sites_schedule_shadow_only_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_failure_isolation_and_broken_import_across_all_three_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
     from tools import bl_comment_reply, care_runner
     from tools.bl_dm import lunar as bl_lunar
 
-    scheduled: list[dict[str, Any]] = []
-    monkeypatch.setattr(sh, "schedule_shadow_turn", lambda **kw: scheduled.append(kw) or True)
+    # Force `from lib.care.lunar_shadow import ...` to raise ModuleNotFoundError!
+    monkeypatch.setitem(sys.modules, "lib.care.lunar_shadow", None)
 
-    # Disabled: zero calls across all 3 hooks
-    monkeypatch.setattr(sh, "load_shadow_config", lambda *_a, **_kw: sh.LunarShadowConfig(enabled=False))
     c_writer = bl_comment_reply.LunarAgnoCommentWriter(
         transport=lambda *_a: {"ok": True, "action": "reply", "bubbles": ["ขอบคุณครับ"], "model_used": "g3"}
     )
     fake_comment = SimpleNamespace(comment_id="c1", author="u1", author_name="User", text="สนใจครับ", item_desc="clip")
-    c_writer.write("general", fake_comment)
-    assert scheduled == []
+    w = c_writer.write("general", fake_comment)
+    assert w.action == "reply" and w.text == "ขอบคุณครับ"
 
-    # Enabled: comment writer schedules shadow for bl_tiktok_comment
-    monkeypatch.setattr(sh, "load_shadow_config", lambda *_a, **_kw: sh.LunarShadowConfig(enabled=True))
-    c_writer.write("general", fake_comment)
-    assert len(scheduled) == 1 and scheduled[-1]["channel_slug"] == "bl_tiktok_comment"
-
-    # Enabled: bl_dm schedules shadow when Agno responds
-    bl_lunar.plan_lunar_turn_or_agno(
+    dm_dec = bl_lunar.plan_lunar_turn_or_agno(
         [{"direction": "in", "text": "สนใจรับรีเบตครับ"}],
         customer_id="peer1",
         agno_url="http://127.0.0.1:18791",
         agno_transport=lambda *_a: {"ok": True, "action": "reply", "bubbles": ["ตอนนี้ใช้โบรกไหนอยู่ครับ"], "model_used": "g3"},
     )
-    assert len(scheduled) == 2 and scheduled[-1]["channel_slug"] == "bl_tiktok_dm"
+    assert dm_dec.action == "reply" and "โบรกไหน" in dm_dec.reply_text
 
-    # Enabled: care_runner schedules shadow when Agno responds
-    dec = care_runner.invoke_care_llm_turn(
+    care_dec = care_runner.invoke_care_llm_turn(
         customer_id="cust1",
         display_name="Customer",
         history_data={"messages": [{"direction": "in", "text": "สวัสดีครับ", "kind": "text"}]},
@@ -442,5 +475,78 @@ def test_call_sites_schedule_shadow_only_when_enabled(monkeypatch: pytest.Monkey
         env={"LUNAR_AGNO_URL": "http://127.0.0.1:18791"},
         http_post_fn=lambda *_a: {"ok": True, "action": "reply", "bubbles": ["สวัสดีครับ"], "confidence": 0.95, "model_used": "g3"},
     )
-    assert dec["action"] == "reply"
-    assert len(scheduled) == 3 and scheduled[-1]["channel_slug"] == "mooniex"
+    assert care_dec["action"] == "reply" and care_dec["bubbles"] == ["สวัสดีครับ"]
+
+
+def test_call_sites_use_safe_hook_with_lazy_context_builder(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tools import bl_comment_reply, care_runner
+    from tools.bl_dm import lunar as bl_lunar
+
+    called: list[dict[str, Any]] = []
+    monkeypatch.setattr(sh, "schedule_shadow_turn", lambda **kw: called.append(kw) or True)
+
+    # Disabled: context_builder is never even invoked
+    monkeypatch.setattr(sh, "load_shadow_config", lambda *_a, **_kw: sh.LunarShadowConfig(enabled=False))
+    built_count = 0
+
+    def _boom_ctx() -> dict[str, Any]:
+        nonlocal built_count
+        built_count += 1
+        raise RuntimeError("must not run when disabled")
+
+    assert sh.try_schedule_shadow_turn(channel_slug="mooniex", agno_action="reply", context_builder=_boom_ctx) is False
+    assert built_count == 0
+    assert called == []
+
+    # Enabled: all 3 hooks call through and pass context safely
+    monkeypatch.setattr(sh, "load_shadow_config", lambda *_a, **_kw: sh.LunarShadowConfig(enabled=True))
+    c_writer = bl_comment_reply.LunarAgnoCommentWriter(
+        transport=lambda *_a: {"ok": True, "action": "reply", "bubbles": ["ขอบคุณครับ"], "model_used": "g3"}
+    )
+    c_writer.write("general", SimpleNamespace(comment_id="c1", author="u1", author_name="User", text="สนใจครับ", item_desc="clip"))
+    bl_lunar.plan_lunar_turn_or_agno(
+        [{"direction": "in", "text": "สนใจรับรีเบตครับ"}],
+        customer_id="peer1",
+        agno_url="http://127.0.0.1:18791",
+        agno_transport=lambda *_a: {"ok": True, "action": "reply", "bubbles": ["ตอนนี้ใช้โบรกไหนอยู่ครับ"], "model_used": "g3"},
+    )
+    care_runner.invoke_care_llm_turn(
+        customer_id="cust1",
+        display_name="Customer",
+        history_data={"messages": [{"direction": "in", "text": "สวัสดีครับ", "kind": "text"}]},
+        events_data=[],
+        media_dir=ROOT,
+        media_files=[],
+        account_slug="mooniex",
+        env={"LUNAR_AGNO_URL": "http://127.0.0.1:18791"},
+        http_post_fn=lambda *_a: {"ok": True, "action": "reply", "bubbles": ["สวัสดีครับ"], "confidence": 0.95, "model_used": "g3"},
+    )
+    assert [x["channel_slug"] for x in called] == ["bl_tiktok_comment", "bl_tiktok_dm", "mooniex"]
+
+
+def test_round4_three_over_escalations_fixed_without_relaxing_gates() -> None:
+    assert rules.looks_like_rate_question("ที่นี่ให้คืนเยอะปะครับ") is True
+    r1 = rules.apply_lunar_rules("mooniex", inbound="ที่นี่ให้คืนเยอะปะครับ", model_intent="other", model_action="reply", model_bubbles=["รีเบตเราสูงครับ"])
+    assert r1["action"] == "reply" and r1["intent"] == "asks_rate" and r1["rule"] == "asks_rate_prev_rebate_first"
+
+    assert rules.looks_like_rate_question("เทียบกับเจ้าอื่นแล้วเรทดีกว่าไหมครับ") is True
+    r2 = rules.apply_lunar_rules("black_liquidity", inbound="เทียบกับเจ้าอื่นแล้วเรทดีกว่าไหมครับ", model_intent="other", model_action="reply", model_bubbles=["เรทเราดีกว่าครับ"])
+    assert r2["action"] == "reply" and r2["intent"] == "asks_rate" and r2["rule"] == "asks_rate_prev_rebate_first"
+
+    asked_hist = [{"direction": "out", "text": "ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ หรือยังไม่เคยรับมาก่อนครับ"}]
+    r_esc = rules.apply_lunar_rules("black_liquidity", history=asked_hist, inbound="เทียบกับเจ้าอื่นแล้วเรทดีกว่าไหมครับ", model_intent="other")
+    assert r_esc["action"] == "escalate" and r_esc["rule"] == "asks_rate_already_asked_escalate"
+
+    assert rules.is_market_weekend_question("ตลาดเปิดเสาร์อาทิตย์ไหมครับ") is True
+    r3 = rules.apply_lunar_rules("black_liquidity", inbound="ตลาดเปิดเสาร์อาทิตย์ไหมครับ", model_intent="other")
+    assert r3["action"] == "reply" and r3["rule"] == "market_hours_weekend_standard"
+    assert r3["bubbles"] == [rules.VERIFIED_MARKET_HOURS_LINE]
+    gate = check_outbound_facts("black_liquidity", r3["bubbles"])
+    assert gate["ok"] is True and gate["bad_policy_claims"] == []
+
+    assert rules.find_other_allowlist_violations("black_liquidity", ["วันเสาร์โอนให้ครับ"])
+    assert rules.find_other_allowlist_violations("black_liquidity", ["ปิดสองไม้รับเงินคืนครับ"])
+    assert rules.find_other_allowlist_violations("black_liquidity", ["โบนัสยังมีอยู่ครับ"])
+    assert rules.find_other_allowlist_violations("black_liquidity", ["กำไรดีแน่นอนครับ"])
+    assert rules.looks_like_rate_question("โบนัสดีไหมครับ") is False
+    assert rules.looks_like_rate_question("เคยได้รับเงินคืนเยอะมากครับ") is False

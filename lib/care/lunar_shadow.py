@@ -4,14 +4,18 @@ Design (docs/plans/lunar-without-agno-2026-12-27.md, CTO 2026-12-27):
 - Runs ONLY when `lunar_shadow.enabled: true` in `config/care.yaml` (default: OFF).
 - Computes the stateless single-call answer alongside live Agno turns and ONLY logs
   privacy-scrubbed comparison metadata to `store_dir/shadow-YYYY-MM-DD.jsonl` (0600, outside git).
+- Single shared source for prompt building, skill compaction, and pricing imported by
+  `tools/lunar_replay_ab.py` so Round 4 results match live shadow byte-for-byte.
 - ZERO send path: NEVER imports any sender, browser_sender, outbox, or enqueue module.
 - Enforces BOTH a per-day USD cap (`daily_cap_usd`, Asia/Bangkok day) AND
   `lib.spend_gate.PipeSpendReservation` before every paid Gemini REST call (no OpenRouter fallback).
 - Auto-prunes shadow JSONL files older than `retention_days` (default: 14 days).
-- Never raises or blocks the live Agno answer: `schedule_shadow_turn` runs on a daemon thread.
+- Uses a bounded non-daemon thread (+ atexit join) so fast-exiting CLI/timer processes
+  never kill a paid in-flight shadow call before logging and settling its reservation.
 """
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -20,6 +24,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import random
 import re
 import threading
 import time
@@ -54,6 +59,8 @@ DEFAULT_THINKING_BUDGET = 512
 DEFAULT_RETENTION_DAYS = 14
 DEFAULT_TIMEOUT_S = 15.0
 COMPACT_SKILL_MAX_CHARS = 4500
+SNIPPET_MAX_CHARS = 300
+SAMPLE_RATE_MATCH = 0.10
 
 # Published gemini-3-flash-preview list pricing (USD per 1M tokens, verified 2026-12-27).
 INPUT_USD_PER_MTOK = 0.50
@@ -78,7 +85,21 @@ _CHANNEL_SHADOW_ALIASES: dict[str, str] = {
     "line_bl": "black_liquidity",
     "line_mooniex": "mooniex",
 }
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_HANDLE_RE = re.compile(r"@[A-Za-z0-9_.]{2,}")
+_PHONE_RE = re.compile(
+    r"(?<!\w)(?:"
+    r"\+\d{1,3}[\s.-]?\d{1,3}[\s.-]?\d{3,4}[\s.-]?\d{3,4}"
+    r"|\(?0\d{1,2}\)?[\s.-]?\d{3,4}[\s.-]?\d{3,4}"
+    r")(?!\w)"
+)
+_LONG_DIGITS_RE = re.compile(r"\d{5,}")
+_PORT_CHECK_TEXT_RE = re.compile(r"(?:เช็กพอร์ต|เช็คพอร์ต|ตรวจพอร์ต|ดูพอร์ต|เลข\s*mt[45]|\d{6,})", re.IGNORECASE)
+_VERIFY_TOOL_NAME_RE = re.compile(r"verify[_-]?(?:xm|exness|mt[45]|broker|account)", re.IGNORECASE)
+
 _WRITE_LOCK = threading.Lock()
+_THREADS_LOCK = threading.Lock()
+_ACTIVE_THREADS: list[threading.Thread] = []
 
 HttpPostJsonFn = Callable[[str, Mapping[str, str], dict[str, Any], float], dict[str, Any]]
 
@@ -134,12 +155,11 @@ def _is_inside_git(path: Path) -> bool:
         resolved = path.resolve()
     except OSError:
         resolved = path
-    for root in (ROOT.resolve(),):
-        try:
-            resolved.relative_to(root)
-            return True
-        except ValueError:
-            pass
+    try:
+        resolved.relative_to(ROOT.resolve())
+        return True
+    except ValueError:
+        pass
     for parent in (resolved, *resolved.parents):
         if (parent / ".git").exists():
             return True
@@ -276,6 +296,84 @@ def _category_only(items: Sequence[str]) -> list[str]:
     return out
 
 
+def redact_snippet(
+    text: str,
+    *,
+    customer_name: str = "",
+    customer_handle: str = "",
+    max_chars: int = SNIPPET_MAX_CHARS,
+) -> str:
+    """Redact customer PII from a short review snippet:
+    customer display name (and tokens >= 3 chars), handle, emails, phones, @handles, and any >=5-digit number.
+    """
+    out = " ".join(str(text or "").split())
+    if not out:
+        return ""
+    # Replace known customer name (full + space-separated parts >= 3 chars).
+    clean_name = " ".join(str(customer_name or "").split())
+    if len(clean_name) >= 2:
+        out = re.sub(re.escape(clean_name), "[NAME]", out, flags=re.IGNORECASE)
+        for part in sorted({p.strip() for p in clean_name.split() if len(p.strip()) >= 3}, key=len, reverse=True):
+            out = re.sub(re.escape(part), "[NAME]", out, flags=re.IGNORECASE)
+    # Replace known customer handle (with or without leading @).
+    clean_handle = str(customer_handle or "").strip().lstrip("@")
+    if len(clean_handle) >= 2:
+        out = re.sub(r"@?" + re.escape(clean_handle), "@[HANDLE]", out, flags=re.IGNORECASE)
+    out = _EMAIL_RE.sub("[EMAIL]", out)
+    out = _HANDLE_RE.sub("@[HANDLE]", out)
+    out = _PHONE_RE.sub("[PHONE]", out)
+    out = _LONG_DIGITS_RE.sub("[NUM]", out)
+    out = " ".join(out.split())
+    return out[:max_chars]
+
+
+def extract_broker_result_from_tool_calls(tool_calls: Sequence[Mapping[str, Any]] | None) -> dict[str, Any] | None:
+    """Extract a broker verification dict from Agno `tool_calls` if present."""
+    for tc in tool_calls or ():
+        if not isinstance(tc, Mapping):
+            continue
+        tname = str(tc.get("tool_name") or tc.get("name") or "")
+        if not _VERIFY_TOOL_NAME_RE.search(tname):
+            continue
+        for key in ("result", "output", "response"):
+            raw = tc.get(key)
+            parsed: Any = raw
+            if isinstance(raw, str):
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = None
+            if isinstance(parsed, Mapping) and ("found" in parsed or "rebate_group_bound" in parsed or "ok" in parsed):
+                out = {
+                    k: parsed[k]
+                    for k in ("ok", "broker", "found", "rebate_group_bound", "client_account")
+                    if k in parsed
+                }
+                if out:
+                    return out
+    return None
+
+
+def classify_broker_context(
+    broker_result: Mapping[str, Any] | None,
+    *,
+    inbound: str = "",
+    tool_calls: Sequence[Mapping[str, Any]] | None = None,
+    mt5_id_hint: str = "",
+) -> str:
+    """Return `present`, `missing`, or `none` for fair match-rate accounting."""
+    if isinstance(broker_result, Mapping) and broker_result:
+        return "present"
+    if str(mt5_id_hint or "").strip():
+        return "missing"
+    for tc in tool_calls or ():
+        if isinstance(tc, Mapping) and _VERIFY_TOOL_NAME_RE.search(str(tc.get("tool_name") or tc.get("name") or "")):
+            return "missing"
+    if _PORT_CHECK_TEXT_RE.search(str(inbound or "")):
+        return "missing"
+    return "none"
+
+
 def _facts_summary(
     channel_slug: str,
     bubbles: Sequence[str],
@@ -305,7 +403,8 @@ def _facts_summary(
         }
 
 
-def _compact_skill(content: str, max_chars: int = COMPACT_SKILL_MAX_CHARS) -> str:
+def compact_skill(content: str, max_chars: int = COMPACT_SKILL_MAX_CHARS) -> str:
+    """Single shared skill compaction function used by both shadow mode and replay A/B."""
     txt = str(content or "").strip()
     if not txt:
         return ""
@@ -318,10 +417,25 @@ def _compact_skill(content: str, max_chars: int = COMPACT_SKILL_MAX_CHARS) -> st
     return txt[:max_chars].rsplit("\n", 1)[0].strip() + "\n"
 
 
-def _default_skill_root() -> Path:
+def default_skill_root() -> Path:
+    """Where `.md` skills live: this tree, or host checkout when a Run card tree omits `.md`."""
     if (ROOT / ".claude" / "skills" / "CARE_Rules_MoonieX" / "SKILL.md").is_file():
         return ROOT
     return org_checkout_root() or ROOT
+
+
+def load_skill_text_for_channel(channel_slug: str, *, skill_root: Path | None = None) -> str:
+    ch = str(channel_slug or "mooniex").strip().lower()
+    canonical = _resolve_canonical_channel(ch)
+    root = Path(skill_root) if skill_root is not None else default_skill_root()
+    if canonical == "mooniex":
+        p = root / ".claude" / "skills" / "CARE_Rules_MoonieX" / "SKILL.md"
+        return p.read_text(encoding="utf-8") if p.is_file() else ""
+    p1 = root / ".claude" / "skills" / "COS_Standard_LunarChatClosing" / "SKILL.md"
+    if p1.is_file():
+        return p1.read_text(encoding="utf-8")
+    p2 = root / ".claude" / "skills" / "COO_Standard_LunarChatClosing" / "SKILL.md"
+    return p2.read_text(encoding="utf-8") if p2.is_file() else ""
 
 
 def build_shadow_prompts(
@@ -333,22 +447,14 @@ def build_shadow_prompts(
     skill_root: Path | None = None,
     max_skill_chars: int = COMPACT_SKILL_MAX_CHARS,
 ) -> tuple[str, str]:
-    """Build compacted stateless prompt + untruncated per-channel verified fact table."""
+    """Single canonical stateless prompt builder shared by live shadow and `lunar_replay_ab.py` (Arm B)."""
     ch = str(channel_slug or "mooniex").strip().lower()
     canonical = _resolve_canonical_channel(ch)
-    root = Path(skill_root) if skill_root is not None else _default_skill_root()
-    if canonical == "mooniex":
-        skill_path = root / ".claude" / "skills" / "CARE_Rules_MoonieX" / "SKILL.md"
-        raw_skill = skill_path.read_text(encoding="utf-8") if skill_path.is_file() else ""
-    else:
-        p1 = root / ".claude" / "skills" / "COS_Standard_LunarChatClosing" / "SKILL.md"
-        p2 = root / ".claude" / "skills" / "COO_Standard_LunarChatClosing" / "SKILL.md"
-        raw_skill = (
-            p1.read_text(encoding="utf-8")
-            if p1.is_file()
-            else (p2.read_text(encoding="utf-8") if p2.is_file() else "")
-        )
-    skill_text = _compact_skill(raw_skill, max_chars=max_skill_chars)
+    root = Path(skill_root) if skill_root is not None else default_skill_root()
+    raw_skill = load_skill_text_for_channel(ch, skill_root=root)
+    skill_text = compact_skill(raw_skill, max_chars=max_skill_chars)
+    if not skill_text:
+        raise FileNotFoundError(f"no skill text for channel {ch!r} under {root}")
     fact_table = format_fact_table(canonical)
 
     sys_prompt = (
@@ -363,22 +469,18 @@ def build_shadow_prompts(
     )
     user_payload = {
         "channel": ch,
-        "history": [
-            {"direction": str(m.get("direction") or "in"), "text": str(m.get("text") or "")[:400]}
-            for m in (history or ())[-16:]
-            if isinstance(m, Mapping)
-        ],
-        "inbound": str(inbound or "")[:800],
-        "broker_result": dict(broker_result) if isinstance(broker_result, Mapping) else None,
+        "history": list(history or ()),
+        "inbound": inbound if inbound is not None else "",
+        "broker_api": dict(broker_result) if isinstance(broker_result, Mapping) else None,
     }
     intent_guide = (
         "Intent definitions (pick EXACTLY one):\n"
-        "- missing_money: ลูกค้าแจ้งเงินหาย ฝาก/ถอนไม่เข้า หรือรีเบตที่ควรได้ยังไม่เข้า/ได้ไม่ครบ\n"
-        "- asks_rate: ลูกค้าถามอัตรา/เรท/ส่วนแบ่งรีเบต/%/ดอลลาร์ต่อล็อต หรือเปรียบเทียบว่าเรทดีกว่า/ให้คืนเยอะไหม หรือตอบเรทเดิมที่เคยได้รับ\n"
-        "- partner_change_exness: ลูกค้ามีพอร์ต Exness อยู่แล้วและขอย้ายพาร์ทเนอร์/เปลี่ยน IB/เปลี่ยนสายในโปรไฟล์เดิม\n"
-        "- account_not_bound: เฉพาะกรณีข้อมูลระบบระบุชัดว่า rebate_group_bound=false\n"
-        "- policy_question: คำถามเรื่องวัน/เวลาโอนรีเบต ฝาก/ถอนขั้นต่ำ ค่าธรรมเนียม โบนัส เงื่อนไขล็อต สเปรด ค่าคอมโบรกเกอร์ หรือข้อจำกัดบัญชี\n"
-        "- other: คำถามทั่วไปอื่นๆ เช่น ทักทาย วิธีเริ่มสมัคร ตลาดเปิดเสาร์อาทิตย์ไหม\n"
+        "- missing_money: ลูกค้าแจ้งเงินหาย ฝาก/ถอนไม่เข้า หรือรีเบตที่ควรได้ยังไม่เข้า/ได้ไม่ครบ (เช่น 'ถอนเมื่อเช้าเงินยังไม่เข้าเลย', 'ยอดคืนรอบก่อนขาดไป')\n"
+        "- asks_rate: ลูกค้าถามอัตรา/เรท/ส่วนแบ่งรีเบต/%/ดอลลาร์ต่อล็อต หรือตอบเรทรีเบตเดิมที่เคยได้รับ (เช่น 'แบ่งคืนกันกี่เปอร์', 'rebate เยอะไหม', 'เดิมได้อยู่ 50%'). ไม่รวมคำถามว่าโอนวันไหน บัญชี cent ใช้ได้ไหม สเปรด หรือค่าคอมโบรกเกอร์\n"
+        "- partner_change_exness: ลูกค้ามีพอร์ต Exness อยู่แล้วและขอย้ายพาร์ทเนอร์/เปลี่ยน IB/เปลี่ยนสายในโปรไฟล์เดิม (เช่น 'อยากย้ายสายเอ็กซ์เนสมาที่นี่')\n"
+        "- account_not_bound: เฉพาะกรณีข้อมูลระบบระบุชัดว่า rebate_group_bound=false (ไม่เดาเอง)\n"
+        "- policy_question: คำถามเรื่องวัน/เวลาโอนรีเบต ฝาก/ถอนขั้นต่ำ ค่าธรรมเนียม โบนัส เงื่อนไขล็อต สเปรด ค่าคอมโบรกเกอร์ หรือข้อจำกัดบัญชี (ห้ามแต่งคำตอบเอง)\n"
+        "- other: คำถามทั่วไปอื่นๆ เช่น ทักทาย วิธีเริ่มสมัคร (ห้ามใส่ตัวเลข สกุลเงิน % วัน เวลา หรือคำว่าไม่จำกัด/ฟรีที่ไม่อยู่ใน VERIFIED FACTS)\n"
     )
     user_prompt = (
         f"Customer thread:\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n"
@@ -526,6 +628,49 @@ def _customer_text_and_extra_nums(
     return "\n".join(parts), extra_nums
 
 
+def _maybe_build_sample(
+    *,
+    inbound: str,
+    agno_bubbles: Sequence[str],
+    shadow_bubbles: Sequence[str],
+    action_match: bool,
+    agno_facts_ok: bool,
+    shadow_facts_ok: bool,
+    customer_name: str,
+    customer_handle: str,
+    sample_roll: Callable[[], float] | None = None,
+) -> dict[str, Any] | None:
+    reasons: list[str] = []
+    if not action_match:
+        reasons.append("action_mismatch")
+    if not agno_facts_ok or not shadow_facts_ok:
+        reasons.append("facts_fail")
+    if not reasons:
+        roll = sample_roll() if sample_roll is not None else random.random()
+        if roll < SAMPLE_RATE_MATCH:
+            reasons.append("random_1_in_10")
+        else:
+            return None
+    return {
+        "sample_reason": "+".join(reasons),
+        "inbound": redact_snippet(
+            inbound, customer_name=customer_name, customer_handle=customer_handle, max_chars=SNIPPET_MAX_CHARS
+        ),
+        "agno_bubbles": redact_snippet(
+            " / ".join(str(b) for b in (agno_bubbles or ())),
+            customer_name=customer_name,
+            customer_handle=customer_handle,
+            max_chars=SNIPPET_MAX_CHARS,
+        ),
+        "shadow_bubbles": redact_snippet(
+            " / ".join(str(b) for b in (shadow_bubbles or ())),
+            customer_name=customer_name,
+            customer_handle=customer_handle,
+            max_chars=SNIPPET_MAX_CHARS,
+        ),
+    }
+
+
 def run_shadow_turn(
     *,
     channel_slug: str,
@@ -535,7 +680,11 @@ def run_shadow_turn(
     history: Sequence[Mapping[str, Any]] | None = None,
     inbound: str = "",
     broker_result: Mapping[str, Any] | None = None,
+    tool_calls: Sequence[Mapping[str, Any]] | None = None,
+    mt5_id_hint: str = "",
     customer_ref: str = "",
+    customer_name: str = "",
+    customer_handle: str = "",
     config_path: Path | None = None,
     config: LunarShadowConfig | None = None,
     skill_root: Path | None = None,
@@ -545,6 +694,7 @@ def run_shadow_turn(
     spend_ledger: Any = None,
     spend_config_path: Path | None = None,
     spend_db_path: Path | None = None,
+    sample_roll: Callable[[], float] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
     """Execute one parallel shadow evaluation and append ONE scrubbed 0600 JSONL record.
@@ -561,7 +711,15 @@ def run_shadow_turn(
     day_bkk = _day_bkk(now_dt)
     ch = str(channel_slug or "mooniex").strip().lower()
     agno_norm = _normalize_action(agno_action)
-    customer_text, extra_nums = _customer_text_and_extra_nums(history, inbound, broker_result)
+    eff_broker = (
+        dict(broker_result)
+        if isinstance(broker_result, Mapping) and broker_result
+        else extract_broker_result_from_tool_calls(tool_calls)
+    )
+    broker_ctx = classify_broker_context(
+        eff_broker, inbound=inbound, tool_calls=tool_calls, mt5_id_hint=mt5_id_hint
+    )
+    customer_text, extra_nums = _customer_text_and_extra_nums(history, inbound, eff_broker)
     agno_facts = _facts_summary(
         ch,
         agno_bubbles,
@@ -586,6 +744,7 @@ def run_shadow_turn(
         "channel": ch,
         "turn_ref": _make_turn_ref(ch, day_bkk, customer_ref),
         "status": "error",
+        "broker_context": broker_ctx,
         "agno_action": agno_norm,
         "agno_model": str(agno_model or "")[:64],
         "agno_facts": agno_facts,
@@ -598,6 +757,7 @@ def run_shadow_turn(
         "shadow_facts": None,
         "shadow_allowlist_violations": [],
         "action_match": None,
+        "sample": None,
         "input_tokens": 0,
         "output_tokens": 0,
         "thinking_tokens": 0,
@@ -609,22 +769,21 @@ def run_shadow_turn(
 
     try:
         canonical = _resolve_canonical_channel(ch)
-        # Pre-model deterministic safety gates (0 LLM tokens, $0.00).
         if is_missing_money_or_rebate(inbound):
             ruled = apply_lunar_rules(
                 canonical,
                 history=history,
                 inbound=inbound,
-                broker_result=broker_result,
+                broker_result=eff_broker,
                 model_intent="missing_money",
             )
             raw_res = {"action": "escalate", "intent": "missing_money", "confidence": 1.0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "usd": 0.0}
-        elif is_account_not_bound(broker_result):
+        elif is_account_not_bound(eff_broker):
             ruled = apply_lunar_rules(
                 canonical,
                 history=history,
                 inbound=inbound,
-                broker_result=broker_result,
+                broker_result=eff_broker,
                 model_intent="account_not_bound",
             )
             raw_res = {"action": "reply", "intent": "account_not_bound", "confidence": 1.0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "usd": 0.0}
@@ -641,7 +800,7 @@ def run_shadow_turn(
                 ch,
                 history=history,
                 inbound=inbound,
-                broker_result=broker_result,
+                broker_result=eff_broker,
                 skill_root=skill_root,
             )
             worst_usd = worst_case_call_usd(
@@ -717,18 +876,31 @@ def run_shadow_turn(
                 canonical,
                 history=history,
                 inbound=inbound,
-                broker_result=broker_result,
+                broker_result=eff_broker,
                 model_intent=raw_res.get("intent"),
                 model_action=str(raw_res.get("action") or "reply"),
                 model_bubbles=raw_res.get("bubbles") or (),
             )
 
+        shadow_bubbles = [str(b) for b in (ruled.get("bubbles") or ())]
         shadow_norm = _normalize_action(ruled.get("action"))
         shadow_facts = _facts_summary(
             ch,
-            ruled.get("bubbles") or (),
+            shadow_bubbles,
             customer_text=customer_text,
             allowed_extra_numbers=extra_nums,
+        )
+        action_match = agno_norm == shadow_norm
+        sample = _maybe_build_sample(
+            inbound=inbound,
+            agno_bubbles=agno_bubbles,
+            shadow_bubbles=shadow_bubbles,
+            action_match=action_match,
+            agno_facts_ok=bool(agno_facts.get("ok")),
+            shadow_facts_ok=bool(shadow_facts.get("ok")),
+            customer_name=customer_name,
+            customer_handle=customer_handle,
+            sample_roll=sample_roll,
         )
         record.update({
             "status": "ok",
@@ -739,7 +911,8 @@ def run_shadow_turn(
             "shadow_rule": str(ruled.get("rule") or ""),
             "shadow_confidence": round(float(raw_res.get("confidence") or 0.0), 3),
             "shadow_facts": shadow_facts,
-            "action_match": (agno_norm == shadow_norm),
+            "action_match": action_match,
+            "sample": sample,
             "input_tokens": int(raw_res.get("input_tokens") or 0),
             "output_tokens": int(raw_res.get("output_tokens") or 0),
             "thinking_tokens": int(raw_res.get("thinking_tokens") or 0),
@@ -757,6 +930,25 @@ def run_shadow_turn(
     return record
 
 
+def flush_shadow_threads(timeout_s: float | None = None) -> None:
+    """Bounded join of in-flight non-daemon shadow threads (registered on atexit)."""
+    eff_timeout = DEFAULT_TIMEOUT_S + 2.0 if timeout_s is None else max(0.1, float(timeout_s))
+    deadline = time.monotonic() + eff_timeout
+    with _THREADS_LOCK:
+        pending = [t for t in _ACTIVE_THREADS if t.is_alive()]
+        _ACTIVE_THREADS[:] = pending
+    for t in pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        t.join(timeout=remaining)
+    with _THREADS_LOCK:
+        _ACTIVE_THREADS[:] = [t for t in _ACTIVE_THREADS if t.is_alive()]
+
+
+atexit.register(flush_shadow_threads)
+
+
 def schedule_shadow_turn(
     *,
     channel_slug: str,
@@ -766,17 +958,20 @@ def schedule_shadow_turn(
     history: Sequence[Mapping[str, Any]] | None = None,
     inbound: str = "",
     broker_result: Mapping[str, Any] | None = None,
+    tool_calls: Sequence[Mapping[str, Any]] | None = None,
+    mt5_id_hint: str = "",
     customer_ref: str = "",
+    customer_name: str = "",
+    customer_handle: str = "",
     config_path: Path | None = None,
     config: LunarShadowConfig | None = None,
     **extra_kwargs: Any,
 ) -> bool:
-    """Fire-and-forget daemon thread wrapper. Returns False immediately when disabled."""
+    """Start a bounded non-daemon worker thread. Returns False immediately when disabled."""
     try:
         cfg = config if config is not None else load_shadow_config(config_path)
         if not cfg.enabled:
             return False
-        # Snapshot immutable inputs so caller mutations never race the shadow thread.
         hist_copy = [
             {"direction": str(m.get("direction") or "in"), "text": str(m.get("text") or "")}
             for m in (history or ())
@@ -784,6 +979,7 @@ def schedule_shadow_turn(
         ]
         bubbles_copy = [str(b) for b in (agno_bubbles or ())]
         broker_copy = dict(broker_result) if isinstance(broker_result, Mapping) else None
+        tools_copy = [dict(tc) for tc in (tool_calls or ()) if isinstance(tc, Mapping)]
 
         def _worker() -> None:
             run_shadow_turn(
@@ -794,14 +990,56 @@ def schedule_shadow_turn(
                 history=hist_copy,
                 inbound=str(inbound or ""),
                 broker_result=broker_copy,
+                tool_calls=tools_copy,
+                mt5_id_hint=str(mt5_id_hint or ""),
                 customer_ref=str(customer_ref or ""),
+                customer_name=str(customer_name or ""),
+                customer_handle=str(customer_handle or ""),
                 config=cfg,
                 **extra_kwargs,
             )
 
-        t = threading.Thread(target=_worker, name="lunar-shadow", daemon=True)
+        # Non-daemon so fast-exiting CLI/timer processes finish logging and settling spend.
+        t = threading.Thread(target=_worker, name="lunar-shadow", daemon=False)
+        with _THREADS_LOCK:
+            _ACTIVE_THREADS[:] = [x for x in _ACTIVE_THREADS if x.is_alive()]
+            _ACTIVE_THREADS.append(t)
         t.start()
         return True
     except Exception as exc:  # noqa: BLE001 -- shadow scheduling must NEVER impact live reply
         _LOG.warning("lunar_shadow schedule failed (%s)", type(exc).__name__)
+        return False
+
+
+def try_schedule_shadow_turn(
+    *,
+    channel_slug: str,
+    agno_action: str,
+    agno_bubbles: Sequence[str] = (),
+    agno_model: str = "",
+    context_builder: Callable[[], Mapping[str, Any]] | None = None,
+    config_path: Path | None = None,
+    config: LunarShadowConfig | None = None,
+    **kwargs: Any,
+) -> bool:
+    """All-in-one safe hook: config check, optional lazy context builder, and schedule inside one try/except."""
+    try:
+        cfg = config if config is not None else load_shadow_config(config_path)
+        if not cfg.enabled:
+            return False
+        ctx: dict[str, Any] = dict(kwargs)
+        if context_builder is not None:
+            built = context_builder()
+            if isinstance(built, Mapping):
+                ctx.update(built)
+        return schedule_shadow_turn(
+            channel_slug=channel_slug,
+            agno_action=agno_action,
+            agno_bubbles=agno_bubbles,
+            agno_model=agno_model,
+            config=cfg,
+            **ctx,
+        )
+    except Exception as exc:  # noqa: BLE001 -- NEVER break or delay the live reply
+        _LOG.warning("lunar_shadow hook failed (%s)", type(exc).__name__)
         return False

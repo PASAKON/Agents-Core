@@ -1580,18 +1580,25 @@ class LunarAgnoCommentWriter:
         reason = (str(resp.get("reason") or "")[:160] + tool_tag)[:220]
         bubbles = [str(b).strip() for b in (resp.get("bubbles") or []) if str(b).strip()]
 
-        from lib.care.lunar_shadow import load_shadow_config, schedule_shadow_turn
+        try:
+            from lib.care.lunar_shadow import try_schedule_shadow_turn
 
-        if load_shadow_config().enabled:
-            schedule_shadow_turn(
+            try_schedule_shadow_turn(
                 channel_slug="bl_tiktok_comment",
                 agno_action=raw_action,
                 agno_bubbles=bubbles,
                 agno_model=writer_label,
-                history=[],
-                inbound=(c.text or "").strip()[:400],
-                customer_ref=str(getattr(c, "comment_id", "") or ""),
+                context_builder=lambda: {
+                    "history": [],
+                    "inbound": (c.text or "").strip()[:400],
+                    "tool_calls": list(tcalls),
+                    "customer_ref": str(getattr(c, "comment_id", "") or ""),
+                    "customer_name": str(getattr(c, "author_name", "") or ""),
+                    "customer_handle": str(getattr(c, "author", "") or ""),
+                },
             )
+        except Exception:  # noqa: BLE001 -- shadow must never break live reply
+            pass
 
         if raw_action == "reply" and bubbles:
             return Written(sanitize_gob_g_reply(bubbles[0]), "reply", reason, writer_label, cost)

@@ -43,6 +43,8 @@ def summarize_day(
     path = Path(store_dir) / f"shadow-{day_bkk}.jsonl"
     by_status: Counter[str] = Counter()
     by_channel: Counter[str] = Counter()
+    by_broker_context: Counter[str] = Counter()
+    samples_by_reason: Counter[str] = Counter()
     action_matrix: Counter[str] = Counter()
     shadow_rules: Counter[str] = Counter()
     agno_reasons: Counter[str] = Counter()
@@ -53,6 +55,7 @@ def summarize_day(
 
     total_turns = 0
     compared = 0
+    excluded_missing_broker = 0
     match_count = 0
     mismatch_count = 0
     agno_ok = 0
@@ -97,14 +100,11 @@ def summarize_day(
                 if st == "ok":
                     ok_count += 1
                     ok_usd += usd
-                    compared += 1
-                    if rec.get("action_match") is True:
-                        match_count += 1
-                    else:
-                        mismatch_count += 1
-                    aa = str(rec.get("agno_action") or "unknown")
-                    sa = str(rec.get("shadow_action") or "unknown")
-                    action_matrix[f"{aa}->{sa}"] += 1
+                    bctx = str(rec.get("broker_context") or "none")
+                    by_broker_context[bctx] += 1
+                    sample = rec.get("sample")
+                    if isinstance(sample, dict) and sample.get("sample_reason"):
+                        samples_by_reason[str(sample["sample_reason"])] += 1
                     if rec.get("shadow_rule"):
                         shadow_rules[str(rec["shadow_rule"])] += 1
                     sf = rec.get("shadow_facts")
@@ -117,6 +117,17 @@ def summarize_day(
                             shadow_reasons[str(r)] += 1
                         for p in sf.get("policy_claim_categories") or ():
                             shadow_policy[str(p)] += 1
+                    if bctx == "missing":
+                        excluded_missing_broker += 1
+                    else:
+                        compared += 1
+                        if rec.get("action_match") is True:
+                            match_count += 1
+                        else:
+                            mismatch_count += 1
+                        aa = str(rec.get("agno_action") or "unknown")
+                        sa = str(rec.get("shadow_action") or "unknown")
+                        action_matrix[f"{aa}->{sa}"] += 1
                 elif rec.get("error_kind"):
                     errors[str(rec["error_kind"])] += 1
 
@@ -126,11 +137,14 @@ def summarize_day(
         "total_turns": total_turns,
         "by_status": dict(sorted(by_status.items())),
         "by_channel": dict(sorted(by_channel.items())),
+        "by_broker_context": dict(sorted(by_broker_context.items())),
+        "excluded_missing_broker": excluded_missing_broker,
         "compared_turns": compared,
         "action_match": match_count,
         "action_mismatch": mismatch_count,
         "match_rate": round(match_count / compared, 4) if compared else None,
         "action_matrix": dict(sorted(action_matrix.items())),
+        "samples_saved": dict(sorted(samples_by_reason.items())),
         "facts_both_sides": {
             "agno_ok": agno_ok,
             "agno_fail": agno_fail,
@@ -161,7 +175,8 @@ def format_text_summary(summary: dict[str, Any]) -> str:
     lines = [
         f"LuNar Shadow Summary ({summary['date']})",
         f"- turns: {summary['total_turns']} (status={summary['by_status']}, channels={summary['by_channel']})",
-        f"- action match: {summary['action_match']}/{summary['compared_turns']} ({mr}), mismatch={summary['action_mismatch']}, matrix={summary['action_matrix']}",
+        f"- action match: {summary['action_match']}/{summary['compared_turns']} ({mr}), mismatch={summary['action_mismatch']}, excluded_missing_broker={summary['excluded_missing_broker']}, matrix={summary['action_matrix']}",
+        f"- broker_context: {summary['by_broker_context']} samples={summary['samples_saved']}",
         f"- facts (agno): ok={fb['agno_ok']} fail={fb['agno_fail']} reasons={fb['agno_reasons']} policy={fb['agno_policy_claims']}",
         f"- facts (shadow): ok={fb['shadow_ok']} fail={fb['shadow_fail']} reasons={fb['shadow_reasons']} policy={fb['shadow_policy_claims']}",
         f"- spend: total=${sp['total_usd']:.5f} avg=${sp['avg_usd_per_ok_turn']:.5f}/ok cap_stops={sp['stopped_daily_cap']} gate_stops={sp['stopped_spend_gate']}",

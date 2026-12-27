@@ -2641,26 +2641,35 @@ def plan_lunar_turn_or_agno(
         row_id=None,
     )
     if dec.model_used:
-        from lib.care.lunar_shadow import load_shadow_config, schedule_shadow_turn
+        try:
+            from lib.care.lunar_shadow import try_schedule_shadow_turn
 
-        if load_shadow_config().enabled:
-            _sh_norm = normalize_messages(messages)
-            _sh_turns = group_turns(_sh_norm)
-            _sh_in = _sh_turns[-1].text.strip() if _sh_turns else ""
-            _sh_hist = [
-                {"direction": m.direction, "text": m.text}
-                for m in _sh_norm[:-1]
-                if (m.text or "").strip()
-            ]
-            schedule_shadow_turn(
+            def _build_dm_shadow_ctx() -> dict[str, Any]:
+                _sh_norm = normalize_messages(messages)
+                _sh_turns = group_turns(_sh_norm)
+                return {
+                    "history": [
+                        {"direction": m.direction, "text": m.text}
+                        for m in _sh_norm[:-1]
+                        if (m.text or "").strip()
+                    ],
+                    "inbound": _sh_turns[-1].text.strip() if _sh_turns else "",
+                    "tool_calls": list(dec.tool_calls or ()),
+                    "mt5_id_hint": str(dec.mt5_id or (dec.facts or {}).get("mt5_id") or ""),
+                    "customer_ref": str(customer_id or ""),
+                    "customer_name": str(display_name or ""),
+                    "customer_handle": str(user_handle or ""),
+                }
+
+            try_schedule_shadow_turn(
                 channel_slug="bl_tiktok_dm",
                 agno_action=str(dec.action or "escalate"),
                 agno_bubbles=list(dec.bubbles or ()),
                 agno_model=str(dec.model_used or ""),
-                history=_sh_hist,
-                inbound=_sh_in,
-                customer_ref=str(customer_id or ""),
+                context_builder=_build_dm_shadow_ctx,
             )
+        except Exception:  # noqa: BLE001 -- shadow must never break live reply
+            pass
     return gated
 
 
