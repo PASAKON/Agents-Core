@@ -41,19 +41,52 @@ def _sqlite_conn(tmp_path: Path):
     return getter
 
 
+def _write_proc_stat(proc_root: Path, pid: int, ppid: int, comm: str = "worker") -> None:
+    d = proc_root / str(pid)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "stat").write_text(f"{pid} ({comm}) S {ppid} 0 0 0 0\n", encoding="utf-8")
+
+
 def test_read_cgroup_memory_peak_gb(tmp_path):
     cg = tmp_path / "cgroup" / "system.slice" / "org-worker.scope"
-    cg.mkdir(parents=True)
+    child = cg / "sub"
+    child.mkdir(parents=True)
     (cg / "memory.peak").write_text(f"{2 * 1024 ** 3}\n", encoding="utf-8")
+    (cg / "cgroup.procs").write_text("4242\n", encoding="utf-8")
+    (child / "cgroup.procs").write_text("4243\n", encoding="utf-8")
 
-    proc = tmp_path / "proc" / "4242"
-    proc.mkdir(parents=True)
-    (proc / "cgroup").write_text("0::/system.slice/org-worker.scope\n", encoding="utf-8")
+    proc_root = tmp_path / "proc"
+    (proc_root / "4242").mkdir(parents=True)
+    (proc_root / "4242" / "cgroup").write_text("0::/system.slice/org-worker.scope\n", encoding="utf-8")
+    _write_proc_stat(proc_root, 4242, 1, "claude (main)")
+    _write_proc_stat(proc_root, 4243, 4242, "python child")
 
+    # Worker pid + descendant only -> accepted
     assert job_samples.read_cgroup_memory_peak_gb(
-        4242, proc_root=tmp_path / "proc", cgroup_root=tmp_path / "cgroup"
+        4242, proc_root=proc_root, cgroup_root=tmp_path / "cgroup"
     ) == 2.0
-    assert job_samples.read_cgroup_memory_peak_gb(9999, proc_root=tmp_path / "proc") is None
+    assert job_samples.read_cgroup_memory_peak_gb(9999, proc_root=proc_root) is None
+
+    # Shared unit: unrelated sibling PID in subtree -> rejected (returns None)
+    _write_proc_stat(proc_root, 7777, 1, "other-session")
+    (child / "cgroup.procs").write_text("4243\n7777\n", encoding="utf-8")
+    assert job_samples.read_cgroup_memory_peak_gb(
+        4242, proc_root=proc_root, cgroup_root=tmp_path / "cgroup"
+    ) is None
+
+    # Shared unit: unrelated PID in root cgroup.procs -> rejected
+    (child / "cgroup.procs").write_text("4243\n", encoding="utf-8")
+    (cg / "cgroup.procs").write_text("4242\n7777\n", encoding="utf-8")
+    assert job_samples.read_cgroup_memory_peak_gb(
+        4242, proc_root=proc_root, cgroup_root=tmp_path / "cgroup"
+    ) is None
+
+    # Missing cgroup.procs -> fail closed (None)
+    (cg / "cgroup.procs").unlink()
+    (child / "cgroup.procs").unlink()
+    assert job_samples.read_cgroup_memory_peak_gb(
+        4242, proc_root=proc_root, cgroup_root=tmp_path / "cgroup"
+    ) is None
 
 
 def test_read_windows_peak_ws_gb():
@@ -186,10 +219,45 @@ def test_cli_dry_run_and_write(monkeypatch, capsys, tmp_path):
     assert payload["wrote"] is False
     assert cfg.read_text(encoding="utf-8") == original
 
+    # Only peak_ram_gb had >= 5 samples; cpu/disk did not -> row stays estimated with learned=["peak_ram_gb"]
     assert fl.main(["--config", str(cfg), "--write"]) == 0
     out = capsys.readouterr().out
     assert "WROTE" in out
-    assert "measured" in cfg.read_text(encoding="utf-8")
+    saved = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    row = saved["jobs"]["code"]["winbox"]
+    assert row["peak_ram_gb"] == 1.2
+    assert row["learned"] == ["peak_ram_gb"]
+    assert row["basis"] == "estimated"
+    assert row["seed"] == {"peak_ram_gb": 1.5, "peak_cpu_cores": 1.0, "peak_disk_gb": 1.0}
+
+
+def test_ten_write_runs_with_p95_100gb_stay_at_3x_seed(monkeypatch, tmp_path):
+    cfg = tmp_path / "job-footprints.yaml"
+    cfg.write_text(
+        "default:\n  peak_ram_gb: 1.5\n  peak_cpu_cores: 1.0\n  peak_disk_gb: 1.0\n  basis: estimated\n"
+        "jobs:\n  code:\n    default:\n      peak_ram_gb: 1.5\n      peak_cpu_cores: 1.0\n"
+        "      peak_disk_gb: 0.9\n      basis: estimated\n",
+        encoding="utf-8",
+    )
+    samples = [
+        {"job_kind": "code", "host": "contabo", "status": "done",
+         "peak_ram_gb": 100.0, "peak_cpu_cores": 10.0, "peak_disk_gb": 20.0,
+         "sampled_at": f"2026-12-27T01:0{i}:00Z"}
+        for i in range(6)
+    ]
+    monkeypatch.setattr(fl, "fetch_samples", lambda: samples)
+
+    for _ in range(10):
+        assert fl.main(["--config", str(cfg), "--write"]) == 0
+
+    saved = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    row = saved["jobs"]["code"]["contabo"]
+    assert row["seed"] == {"peak_ram_gb": 1.5, "peak_cpu_cores": 1.0, "peak_disk_gb": 0.9}
+    assert row["peak_ram_gb"] == 4.5
+    assert row["peak_cpu_cores"] == 3.0
+    assert row["peak_disk_gb"] == 2.7
+    assert row["basis"] == "measured"
+    assert row["learned"] == ["peak_ram_gb", "peak_cpu_cores", "peak_disk_gb"]
 
 
 def test_sql_file_is_idempotent_with_grants():

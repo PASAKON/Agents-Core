@@ -62,6 +62,27 @@ def _finite_nonneg(val: Any) -> float | None:
     return num if (math.isfinite(num) and num >= 0.0) else None
 
 
+def _existing_row(data: dict[str, Any], kind: str, host: str) -> dict[str, Any] | None:
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict):
+        return None
+    by_host = jobs.get(kind)
+    if not isinstance(by_host, dict):
+        return None
+    row = by_host.get(host)
+    return row if isinstance(row, dict) else None
+
+
+def _row_seed(raw_row: dict[str, Any] | None, current: dict[str, Any]) -> dict[str, float]:
+    """Return the fixed seed for clamping; falls back to current table values on first learn."""
+    seed_block = raw_row.get("seed") if isinstance(raw_row, dict) else None
+    out: dict[str, float] = {}
+    for m in METRICS:
+        val = _finite_nonneg(seed_block.get(m)) if isinstance(seed_block, dict) else None
+        out[m] = val if val is not None else float(current[m])
+    return out
+
+
 def compute_updates(
     samples: list[dict[str, Any]],
     *,
@@ -70,7 +91,14 @@ def compute_updates(
     min_runs: int = MIN_RUNS,
     pct: float = PERCENTILE,
 ) -> list[dict[str, Any]]:
-    """Compute bounded p95 updates per (job_kind, host) from sample rows."""
+    """Compute bounded p95 updates per (job_kind, host) from sample rows.
+
+    Values are clamped against each row's fixed `seed` (written on first learn),
+    never against the drifting current value. `learned` lists only metrics that
+    met `min_runs`; the row's `basis` becomes 'measured' only when all metrics
+    have been learned.
+    """
+    data = footprints.load(table_path)
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in samples:
         status = str(row.get("status") or "").strip().lower()
@@ -91,11 +119,14 @@ def compute_updates(
         )[: max(1, int(window))]
 
         current = footprints.peak(kind, host, path=table_path)
+        raw_row = _existing_row(data, kind, host)
+        seed = _row_seed(raw_row, current)
+        prev_learned = raw_row.get("learned") if isinstance(raw_row, dict) and isinstance(raw_row.get("learned"), list) else []
         new_row = {m: float(current[m]) for m in METRICS}
         raw_p95: dict[str, float | None] = {}
         clamped_flags: dict[str, bool] = {}
         counts: dict[str, int] = {}
-        any_learned = False
+        learned_now: list[str] = []
 
         for metric in METRICS:
             vals = [v for r in rows if (v := _finite_nonneg(r.get(metric))) is not None]
@@ -104,27 +135,37 @@ def compute_updates(
                 raw_p95[metric] = None
                 clamped_flags[metric] = False
                 continue
-            any_learned = True
+            learned_now.append(metric)
             p_val = percentile(vals, pct)
-            c_val = clamp(p_val, float(current[metric]))
+            c_val = clamp(p_val, seed[metric])
             raw_p95[metric] = round(p_val, 3)
             clamped_flags[metric] = abs(c_val - p_val) > 1e-9
             new_row[metric] = round(c_val, 3)
 
-        if not any_learned:
+        if not learned_now:
             continue
 
+        learned = [m for m in METRICS if m in set(prev_learned) | set(learned_now)]
+        after_basis = "measured" if len(learned) == len(METRICS) else str(current.get("basis", "estimated"))
         before = {m: float(current[m]) for m in METRICS}
-        changed = any(abs(new_row[m] - before[m]) > 1e-6 for m in METRICS) or current.get("basis") != "measured"
+        changed = (
+            any(abs(new_row[m] - before[m]) > 1e-6 for m in METRICS)
+            or after_basis != current.get("basis")
+            or raw_row is None
+            or not isinstance(raw_row.get("seed"), dict)
+            or raw_row.get("learned") != learned
+        )
         updates.append({
             "kind": kind,
             "host": host,
             "runs_considered": len(rows),
             "counts": counts,
+            "seed": seed,
             "before": before,
             "before_basis": current.get("basis", "estimated"),
             "after": new_row,
-            "after_basis": "measured",
+            "after_basis": after_basis,
+            "learned": learned,
             "raw_p95": raw_p95,
             "clamped": clamped_flags,
             "changed": changed,
@@ -150,11 +191,17 @@ def apply_updates(updates: list[dict[str, Any]], *, path: Path | None = None) ->
         if not isinstance(by_host, dict):
             by_host = {}
             jobs[kind] = by_host
+        existing = by_host.get(host)
+        seed = upd["seed"]
+        if isinstance(existing, dict) and isinstance(existing.get("seed"), dict):
+            seed = _row_seed(existing, upd["before"])
         by_host[host] = {
             "peak_ram_gb": upd["after"]["peak_ram_gb"],
             "peak_cpu_cores": upd["after"]["peak_cpu_cores"],
             "peak_disk_gb": upd["after"]["peak_disk_gb"],
-            "basis": "measured",
+            "basis": upd["after_basis"],
+            "learned": list(upd["learned"]),
+            "seed": {m: round(float(seed[m]), 3) for m in METRICS},
         }
 
     target.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")

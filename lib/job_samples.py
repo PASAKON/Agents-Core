@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -28,6 +29,63 @@ def _finite_nonneg(value) -> float | None:
     return num if (math.isfinite(num) and num >= 0.0) else None
 
 
+def _read_ppid(pid: int, proc_root: Path) -> int | None:
+    """Parse parent PID from Linux /proc/<pid>/stat (safe for spaces/parens in comm)."""
+    try:
+        text = (proc_root / str(pid) / "stat").read_text(encoding="utf-8")
+        end = text.rfind(")")
+        if end < 0:
+            return None
+        rest = text[end + 1:].split()
+        # rest[0] is state, rest[1] is ppid
+        if len(rest) < 2:
+            return None
+        ppid = int(rest[1])
+        return ppid if ppid >= 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_same_or_descendant(candidate: int, root_pid: int, proc_root: Path,
+                           ppid_cache: dict[int, int | None]) -> bool:
+    cur = candidate
+    seen: set[int] = set()
+    while cur > 0 and cur not in seen:
+        if cur == root_pid:
+            return True
+        seen.add(cur)
+        if cur not in ppid_cache:
+            ppid_cache[cur] = _read_ppid(cur, proc_root)
+        nxt = ppid_cache[cur]
+        if nxt is None or nxt <= 0:
+            return False
+        cur = nxt
+    return False
+
+
+def _cgroup_belongs_solely_to_pid(target: Path, pid: int, proc_root: Path) -> bool:
+    """True only when every PID in target's cgroup.procs (subtree included) is pid or a descendant."""
+    pids: set[int] = set()
+    found_procs_file = False
+    try:
+        for dirpath, _dirnames, filenames in os.walk(target):
+            if "cgroup.procs" not in filenames:
+                continue
+            found_procs_file = True
+            raw = (Path(dirpath) / "cgroup.procs").read_text(encoding="utf-8")
+            for line in raw.splitlines():
+                token = line.strip()
+                if not token:
+                    continue
+                pids.add(int(token))
+    except (OSError, ValueError):
+        return False
+    if not found_procs_file or not pids:
+        return False
+    ppid_cache: dict[int, int | None] = {}
+    return all(_is_same_or_descendant(p, pid, proc_root, ppid_cache) for p in pids)
+
+
 def read_cgroup_memory_peak_gb(
     pid: int | None = None,
     *,
@@ -35,13 +93,14 @@ def read_cgroup_memory_peak_gb(
     cgroup_root: Path = CGROUP_ROOT,
     cgroup_path: Path | None = None,
 ) -> float | None:
-    """Read cgroup v2 memory.peak in GB; return None on any error."""
+    """Read cgroup v2 memory.peak in GB only if the cgroup belongs solely to `pid`."""
     try:
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        proc_dir = Path(proc_root)
         target = Path(cgroup_path) if cgroup_path is not None else None
         if target is None:
-            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-                return None
-            raw_cg = (Path(proc_root) / str(pid) / "cgroup").read_text(encoding="utf-8")
+            raw_cg = (proc_dir / str(pid) / "cgroup").read_text(encoding="utf-8")
             lines = [ln.strip() for ln in raw_cg.splitlines() if ln.strip()]
             if not lines:
                 return None
@@ -49,6 +108,8 @@ def read_cgroup_memory_peak_gb(
             if not rel:
                 return None
             target = Path(cgroup_root) / rel
+        if not _cgroup_belongs_solely_to_pid(target, pid, proc_dir):
+            return None
         peak_bytes = int((target / "memory.peak").read_text(encoding="utf-8").strip())
         if peak_bytes < 0:
             return None
