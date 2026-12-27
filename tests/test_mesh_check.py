@@ -1368,7 +1368,7 @@ def test_l7_red_when_a_stale_winbox_still_gets_the_task(hub, monkeypatch):
     rows = _hosts_rows()
     _with_rows(monkeypatch, rows)
     monkeypatch.setattr(router, "pick_host",
-                        lambda task, hosts_rows=None, now=None: router.HostPick("winbox", "host: winbox"))
+                        lambda task, hosts_rows=None, now=None, fit=None: router.HostPick("winbox", "host: winbox"))
     cell = m.l7_probe()["winbox"]
     assert cell["ok"] is False and "expected no_host" in cell["reason"]
 
