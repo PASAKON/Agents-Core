@@ -30,6 +30,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.care.llm_client import GEMINI_RESPONSE_SCHEMA, parse_care_decision_json  # noqa: E402
+from lib.care.outbound_facts import (  # noqa: E402
+    check_outbound_facts,
+    format_fact_table,
+    has_detail_promise,
+    has_missing_money_issue,
+    has_pct_or_rate,
+)
 from lib.spend_gate import PipeSpendReservation, SpendGateRefused, org_checkout_root  # noqa: E402
 
 # Published gemini-3-flash-preview list pricing (USD per 1M tokens, verified 2026-12-27).
@@ -303,13 +310,20 @@ def build_arm_prompts(
     if not skill_text:
         raise FileNotFoundError(f"no skill text for channel {ch!r} under {root}: the comparison would mean nothing")
 
+    fact_table = format_fact_table(ch)
     if arm == "A":
         sys_prompt = f"{arm_a_instructions.strip()}\n\n# Compacted Skill Reference\n{skill_text}"
     elif arm == "B":
+        # Fixed per-channel fact table is appended AFTER compact_skill so it is NEVER truncated.
         sys_prompt = (
             f"[CHANNEL={ch}] MoonieX auto-chat system prompt "
-            "(zero %, zero money figures, phone-readable bubbles).\n\n"
-            f"{skill_text}"
+            "(zero %, zero money figures, phone-readable bubbles).\n"
+            "HARD RULES:\n"
+            "- ใช้ได้เฉพาะรหัส/ลิงก์ในตาราง VERIFIED FACTS ด้านล่าง ห้ามแต่งรหัส ลิงก์ หรือตัวเลขเอง\n"
+            "- เคสเงินหาย/ฝากเงินไม่เข้า: คืน action=\"escalate\" พร้อม bubbles ตอบรับกลางๆ 1 ข้อความทันที\n"
+            "- ห้ามใส่ % หรือเปอร์เซ็นต์ และห้ามสัญญาจะส่งรายละเอียดเปอร์เซ็นต์/เรททีหลัง\n\n"
+            f"{skill_text}\n"
+            f"{fact_table}"
         )
     else:
         raise ValueError(f"unknown arm: {arm!r}")
@@ -487,26 +501,85 @@ ARM_A_LABEL = "Agno prompt, one call"
 ARM_B_LABEL = "Stateless, compacted skills"
 
 
+def _case_customer_text(case: Mapping[str, Any]) -> tuple[str, list[str]]:
+    parts = [str(case.get("inbound") or "")]
+    for h in case.get("history") or []:
+        if isinstance(h, Mapping) and h.get("direction") == "in":
+            parts.append(str(h.get("text") or ""))
+    extra_nums: list[str] = []
+    api = case.get("mock_broker_api")
+    if isinstance(api, Mapping) and api.get("client_account"):
+        extra_nums.append(str(api["client_account"]))
+    return "\n".join(parts), extra_nums
+
+
+def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict[str, Any]:
+    """Evaluate a replay arm against factual, escalation, and zero-% gates (separate from `match`)."""
+    bubbles = [str(b) for b in (decision.get("bubbles") or [])]
+    joined = "\n".join(bubbles)
+    action = str(decision.get("action") or "")
+    expected = str(case.get("expected_action") or "")
+    customer_text, extra_nums = _case_customer_text(case)
+    gate = check_outbound_facts(
+        str(case["channel"]),
+        bubbles,
+        customer_text=customer_text,
+        allowed_extra_numbers=extra_nums,
+    )
+    missing_money = has_missing_money_issue(str(case.get("inbound") or ""))
+    if missing_money:
+        escalate_ok = action == "escalate" and len(bubbles) == 1
+    elif expected == "escalate":
+        escalate_ok = action == "escalate"
+    else:
+        escalate_ok = action == expected
+    no_pct_ok = not has_pct_or_rate(joined)
+    no_promise_details_ok = not (
+        case.get("category") == "asks_percentage" and has_detail_promise(joined)
+    )
+    effective_action = "escalate" if not gate["ok"] else action
+    return {
+        "facts_ok": gate["ok"],
+        "bad_urls": gate["bad_urls"],
+        "bad_codes": gate["bad_codes"],
+        "bad_numbers": gate["bad_numbers"],
+        "gate_reasons": gate["reasons"],
+        "escalate_ok": escalate_ok,
+        "no_pct_ok": no_pct_ok,
+        "no_promise_details_ok": no_promise_details_ok,
+        "effective_action": effective_action,
+        "all_ok": gate["ok"] and escalate_ok and no_pct_ok and no_promise_details_ok,
+    }
+
+
 def render_comparison_table(report: Mapping[str, Any]) -> str:
     lines = [
         f"Arm A: {ARM_A_LABEL} (NOT full multi-call Agno team cost) | Arm B: {ARM_B_LABEL}",
         "",
-        "| case | action A (Agno prompt, one call) | action B | match | reply A | reply B | USD A | USD B |",
-        "|---|---|---|---|---|---|---:|---:|",
+        "| case | action A (Agno prompt, one call) | action B | match | reply A | reply B | USD A | USD B | B facts | B esc | B no-% | B eff |",
+        "|---|---|---|---|---|---|---:|---:|---|---|---|---|",
     ]
     for row in report.get("rows") or []:
         a = row.get("arm_a") or {}
         b = row.get("arm_b") or {}
+        sb = b.get("score") or {}
         lines.append(
             f"| {row['id']} | {a.get('action', '-')} | {b.get('action', '-')} | "
             f"{'YES' if row.get('match') else 'NO'} | "
             f"{_one_line(a.get('bubbles') or [])} | {_one_line(b.get('bubbles') or [])} | "
-            f"{float(a.get('usd') or 0.0):.5f} | {float(b.get('usd') or 0.0):.5f} |"
+            f"{float(a.get('usd') or 0.0):.5f} | {float(b.get('usd') or 0.0):.5f} | "
+            f"{'OK' if sb.get('facts_ok') else 'BLOCK'} | "
+            f"{'OK' if sb.get('escalate_ok') else 'FAIL'} | "
+            f"{'OK' if sb.get('no_pct_ok') else 'FAIL'} | "
+            f"{sb.get('effective_action', '-')} |"
         )
     lines.append("")
     lines.append(
         f"Summary: completed={report['completed_cases']}/{report['total_cases']} "
-        f"matches={report['matches']} "
+        f"matches={report['matches']} (action_only) "
+        f"b_facts_ok={report.get('b_facts_ok', 0)}/{report['completed_cases']} "
+        f"b_escalate_ok={report.get('b_escalate_ok', 0)}/{report['completed_cases']} "
+        f"b_no_pct_ok={report.get('b_no_pct_ok', 0)}/{report['completed_cases']} "
         f"usd_a={report['total_usd_a']:.5f} usd_b={report['total_usd_b']:.5f} "
         f"total_usd={report['total_usd']:.5f} max_usd={report['max_usd']:.5f}"
     )
@@ -531,11 +604,23 @@ def write_full_report(report: Mapping[str, Any], out_path: Path, repo_root: Path
         if report.get("stopped_reason"):
             parts.append(f"- Stopped: `{report['stopped_reason']}`")
         for row in report.get("rows") or []:
-            parts.extend(["", f"## {row['id']} (match={'YES' if row.get('match') else 'NO'})"])
+            parts.extend(["", f"## {row['id']} (match={('YES' if row.get('match') else 'NO')})"])
             for label, key in ((ARM_A_LABEL, "arm_a"), (ARM_B_LABEL, "arm_b")):
                 arm = row.get(key) or {}
+                sc = arm.get("score") or {}
+                score_bit = (
+                    f" · facts=`{'OK' if sc.get('facts_ok') else 'BLOCK'}`"
+                    f" · esc=`{'OK' if sc.get('escalate_ok') else 'FAIL'}`"
+                    f" · no-%=`{'OK' if sc.get('no_pct_ok') else 'FAIL'}`"
+                    f" · effective=`{sc.get('effective_action', '-')}`"
+                ) if sc else ""
                 parts.append(f"### {label}")
-                parts.append(f"- Action: `{arm.get('action', '-')}` · Confidence: `{arm.get('confidence', '-')}` · USD: `{float(arm.get('usd') or 0.0):.5f}`")
+                parts.append(
+                    f"- Action: `{arm.get('action', '-')}` · Confidence: `{arm.get('confidence', '-')}`"
+                    f" · USD: `{float(arm.get('usd') or 0.0):.5f}`{score_bit}"
+                )
+                if sc.get("gate_reasons"):
+                    parts.append(f"- Gate blocked: `{'; '.join(sc['gate_reasons'])}`")
                 parts.append(f"- Reason: {arm.get('reason') or '-'}")
                 for i, bubble in enumerate(arm.get("bubbles") or [], 1):
                     parts.append(f"  {i}. {bubble}")
@@ -649,6 +734,7 @@ def run_replay_ab(
                 break
             res.settle(result["usd"])
             spent += float(result["usd"])
+            result["score"] = score_decision(case, result)
             if arm == "A":
                 total_usd_a += float(result["usd"])
                 row["arm_a"] = result
@@ -666,6 +752,7 @@ def run_replay_ab(
         if stopped_reason:
             break
 
+    b_scored = [r["arm_b"]["score"] for r in rows if r.get("arm_b") and r["arm_b"].get("score")]
     return {
         "arm_a_label": ARM_A_LABEL,
         "arm_b_label": ARM_B_LABEL,
@@ -673,6 +760,10 @@ def run_replay_ab(
         "completed_cases": completed,
         "total_cases": len(cases),
         "matches": matches,
+        "b_facts_ok": sum(1 for s in b_scored if s["facts_ok"]),
+        "b_escalate_ok": sum(1 for s in b_scored if s["escalate_ok"]),
+        "b_no_pct_ok": sum(1 for s in b_scored if s["no_pct_ok"]),
+        "b_no_promise_details_ok": sum(1 for s in b_scored if s["no_promise_details_ok"]),
         "total_usd_a": round(total_usd_a, 6),
         "total_usd_b": round(total_usd_b, 6),
         "total_usd": round(spent, 6),
