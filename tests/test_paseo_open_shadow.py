@@ -159,3 +159,41 @@ def test_send_to_ph_reports_missing_org_mesh_dispatch_when_remote_record_exists(
 
     with pytest.raises(ValueError, match="ORG_MESH_DISPATCH is not set"):
         send_to_cxo._send_to_ph("4beb44a4", "hello")
+
+
+@pytest.mark.parametrize("already_open", [True, False])
+def test_open_shadow_tab_never_makes_a_second_tab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, already_open: bool
+) -> None:
+    """Opened again by hand, or timed out on the very last try: the room's live tab is reused."""
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    cxo_aid = "cccccccc-1111-4000-8000-000000000001"
+    tab_aid = "eeeeeeee-3333-4000-8000-000000000003"
+    other = "dddddddd-2222-4000-8000-000000000002"
+    (locks / "cmo-cmo11111.paseo").write_text(cxo_aid + "\n", encoding="utf-8")
+    runs = {"n": 0}
+
+    def fake_run(*args: str, **kw: Any) -> Any:
+        if args[:2] == ("agent", "ls"):
+            # The same PH on ANOTHER room must not be taken for this room's tab.
+            rows = [
+                {"id": cxo_aid, "workspaceId": "ws-cmo"},
+                {"id": other, "labels": {"org.shadow_room": "ffffffff", "org.ph_sid": "4beb44a4"}},
+            ]
+            if already_open or runs["n"]:
+                rows.append({"id": tab_aid, "labels": {"org.shadow_room": "a1b2c3d4"}})
+            return SimpleNamespace(returncode=0, stdout=json.dumps(rows), stderr="")
+        if args[0] == "run":
+            runs["n"] += 1
+            return None
+        return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    opened = paseo_ph.open_shadow_tab(
+        ph_sid="4beb44a4", room_id="a1b2c3d4", host="mac", lane="cmo", owner_sid="cmo11111",
+        project="CmoMac1", dynamic_path=tmp_path / "dyn.json", tabs_dir=tmp_path / "tabs",
+        rooms_dir=tmp_path / "rooms", locks_dir=locks, attempts=1, delay_s=0.0,
+    )
+    assert opened["tab_agent_id"] == tab_aid
+    assert runs["n"] == (0 if already_open else 1)

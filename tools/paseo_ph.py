@@ -497,7 +497,9 @@ def _write_shadow_tab_binding(tdir: Path, tab_aid: str, payload: dict) -> Path:
     return tpath
 
 
-def _find_existing_shadow_tab(rows: list, room_id: str, ph_sid: str) -> str | None:
+def _find_existing_shadow_tab(rows: list, room_id: str) -> str | None:
+    """The live tab of this room. Matched on the room only: a tab of the same PH on another room
+    has that other room as its cwd, so reusing it would wire the letters to the wrong chat."""
     for a in rows:
         if not isinstance(a, dict) or a.get("archivedAt"):
             continue
@@ -505,7 +507,7 @@ def _find_existing_shadow_tab(rows: list, room_id: str, ph_sid: str) -> str | No
         if not _ID_RE.fullmatch(aid):
             continue
         labels = a.get("labels") if isinstance(a.get("labels"), dict) else {}
-        if labels.get("org.shadow_room") == room_id or labels.get("org.ph_sid") == ph_sid:
+        if labels.get("org.shadow_room") == room_id:
             return aid
     return None
 
@@ -617,16 +619,12 @@ def open_shadow_tab(
         bfh.write("\n")
     os.replace(btmp, bpath)
 
-    tab_aid = ""
+    # A room that already has a live tab keeps it: a second open must not make a duplicate.
+    tab_aid = _find_existing_shadow_tab(rows, room_id) or ""
     tries = max(1, int(attempts))
     for i in range(tries):
-        if i > 0:
-            check_rows = _retry_agent_ls(attempts=1, delay_s=0.0, timeout=60)
-            if isinstance(check_rows, list):
-                existing = _find_existing_shadow_tab(check_rows, room_id, ph_sid)
-                if existing:
-                    tab_aid = existing
-                    break
+        if tab_aid:
+            break
         run_res = _run(
             "run", "--no-wait", "--json",
             "--workspace", ws_id,
@@ -643,8 +641,13 @@ def open_shadow_tab(
         if _ID_RE.fullmatch(cand):
             tab_aid = cand
             break
-        if i + 1 < tries and delay_s > 0:
+        if delay_s > 0:
             time.sleep(delay_s)
+        # The call may have timed out here while the daemon still made the tab, the last try included.
+        check_rows = _retry_agent_ls(attempts=attempts, delay_s=delay_s, timeout=60)
+        if not isinstance(check_rows, list):
+            break  # cannot tell whether it exists: running again could make a duplicate
+        tab_aid = _find_existing_shadow_tab(check_rows, room_id) or ""
 
     if not _ID_RE.fullmatch(tab_aid):
         raise LaunchFailed(f"paseo run failed for shadow tab {room_id} ({prov_name})")
