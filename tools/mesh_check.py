@@ -1626,7 +1626,9 @@ def check_l7(host: str, need: str, check_stale: bool, rows: list[dict]) -> dict:
     from lib import router
     now = datetime.now(timezone.utc)
     task = _l7_task(need)
-    pick = router.pick_host(task, hosts_rows=rows, now=now)
+    # The stored rows carry no disk reading, so the peak rule would refuse every host. L7 tests `needs` and
+    # freshness, not capacity.
+    pick = router.pick_host(task, hosts_rows=rows, now=now, fit="percent")
     if pick.host != host:
         return _red(f"needs {need}: picked {pick.host!r}, expected {host!r}: {pick.line[:200]}")
     if not check_stale:
@@ -1636,7 +1638,7 @@ def check_l7(host: str, need: str, check_stale: bool, rows: list[dict]) -> dict:
     for r in stale_rows:
         if r.get("host") == host:
             r["probed_at"] = old
-    pick = router.pick_host(task, hosts_rows=stale_rows, now=now)
+    pick = router.pick_host(task, hosts_rows=stale_rows, now=now, fit="percent")
     if pick.host is not None or not pick.line.startswith("no_host"):
         return _red(f"needs {need} with {host} stale: expected no_host, got "
                     f"{pick.host!r}: {pick.line[:200]}")
