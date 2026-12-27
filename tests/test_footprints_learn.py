@@ -265,6 +265,46 @@ def test_ten_write_runs_with_p95_100gb_stay_at_3x_seed(monkeypatch, tmp_path):
     assert row["learned"] == ["peak_ram_gb", "peak_cpu_cores", "peak_disk_gb"]
 
 
+def test_dedupe_by_task_id_keeps_highest_peak_and_anonymous_rows(tmp_path):
+    cfg = tmp_path / "job-footprints.yaml"
+    cfg.write_text(
+        "default:\n  peak_ram_gb: 1.5\n  peak_cpu_cores: 1.0\n  peak_disk_gb: 1.0\n  basis: estimated\n",
+        encoding="utf-8",
+    )
+    samples = []
+    # 10 tasks each sampled twice (low + high peak per metric) -> 10 unique runs, not 20
+    for i in range(10):
+        samples.append({
+            "task_id": f"task-{i:02d}", "job_kind": "code", "host": "contabo", "status": "done",
+            "peak_ram_gb": 1.0, "peak_cpu_cores": 0.9, "peak_disk_gb": None,
+            "sampled_at": f"2026-12-27T01:{i:02d}:00Z",
+        })
+        samples.append({
+            "task_id": f"task-{i:02d}", "job_kind": "code", "host": "contabo", "status": "done",
+            "peak_ram_gb": 2.0, "peak_cpu_cores": 0.4, "peak_disk_gb": 0.5,
+            "sampled_at": f"2026-12-27T02:{i:02d}:00Z",
+        })
+    # 2 rows without task_id stay unchanged as 2 separate runs -> total 12 runs considered
+    samples.append({
+        "task_id": None, "job_kind": "code", "host": "contabo", "status": "done",
+        "peak_ram_gb": 2.0, "peak_cpu_cores": 0.9, "peak_disk_gb": 0.5,
+        "sampled_at": "2026-12-27T03:00:00Z",
+    })
+    samples.append({
+        "task_id": "   ", "job_kind": "code", "host": "contabo", "status": "done",
+        "peak_ram_gb": 2.0, "peak_cpu_cores": 0.9, "peak_disk_gb": 0.5,
+        "sampled_at": "2026-12-27T03:01:00Z",
+    })
+
+    updates = fl.compute_updates(samples, table_path=cfg)
+    assert len(updates) == 1
+    u = updates[0]
+    assert u["runs_considered"] == 12
+    assert u["counts"] == {"peak_ram_gb": 12, "peak_cpu_cores": 12, "peak_disk_gb": 12}
+    # Highest peak per metric survived dedupe
+    assert u["after"] == {"peak_ram_gb": 2.0, "peak_cpu_cores": 0.9, "peak_disk_gb": 0.5}
+
+
 def test_sql_file_is_idempotent_with_grants():
     sql_path = Path(__file__).resolve().parents[1] / "deploy" / "hub" / "job_resource_samples.sql"
     sql = sql_path.read_text(encoding="utf-8")

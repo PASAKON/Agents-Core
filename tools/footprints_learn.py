@@ -85,6 +85,36 @@ def _row_seed(raw_row: dict[str, Any] | None, current: dict[str, Any]) -> dict[s
     return out
 
 
+def _dedupe_by_task(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep one row per non-empty task_id using the highest peak per metric.
+
+    Rows without a task_id stay unchanged as separate entries.
+    """
+    by_task: dict[str, dict[str, Any]] = {}
+    anonymous: list[dict[str, Any]] = []
+    for row in rows:
+        raw_tid = row.get("task_id")
+        tid = str(raw_tid).strip() if raw_tid is not None else ""
+        if not tid:
+            anonymous.append(row)
+            continue
+        ts = str(row.get("sampled_at") or "")
+        existing = by_task.get(tid)
+        if existing is None:
+            merged = dict(row)
+            merged["task_id"] = tid
+            by_task[tid] = merged
+            continue
+        if ts > str(existing.get("sampled_at") or ""):
+            existing["sampled_at"] = row.get("sampled_at")
+        for m in METRICS:
+            cur_v = _finite_nonneg(existing.get(m))
+            new_v = _finite_nonneg(row.get(m))
+            if new_v is not None and (cur_v is None or new_v > cur_v):
+                existing[m] = new_v
+    return list(by_task.values()) + anonymous
+
+
 def compute_updates(
     samples: list[dict[str, Any]],
     *,
@@ -95,10 +125,12 @@ def compute_updates(
 ) -> list[dict[str, Any]]:
     """Compute bounded p95 updates per (job_kind, host) from sample rows.
 
-    Values are clamped against each row's fixed `seed` (written on first learn),
-    never against the drifting current value. `learned` lists only metrics that
-    met `min_runs`; the row's `basis` becomes 'measured' only when all metrics
-    have been learned.
+    Deduplicates rows by non-empty `task_id` (highest peak per metric) before
+    taking the last `window` runs so double-sampled tasks do not halve the
+    window; rows without `task_id` remain unchanged. Values are clamped against
+    each row's fixed `seed` (written on first learn), never against the drifting
+    current value. `learned` lists only metrics that met `min_runs`; the row's
+    `basis` becomes 'measured' only when all metrics have been learned.
     """
     data = footprints.load(table_path)
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
@@ -115,7 +147,7 @@ def compute_updates(
     updates: list[dict[str, Any]] = []
     for (kind, host) in sorted(groups):
         rows = sorted(
-            groups[(kind, host)],
+            _dedupe_by_task(groups[(kind, host)]),
             key=lambda r: str(r.get("sampled_at") or ""),
             reverse=True,
         )[: max(1, int(window))]
@@ -214,7 +246,7 @@ def fetch_samples(*, conn_fn=None) -> list[dict[str, Any]]:
     getter = conn_fn or db.get_conn
     placeholders = ", ".join("?" for _ in SUCCESS_STATUSES)
     sql = (
-        "SELECT job_kind, host, peak_ram_gb, peak_cpu_cores, peak_disk_gb, status, sampled_at "
+        "SELECT task_id, job_kind, host, peak_ram_gb, peak_cpu_cores, peak_disk_gb, status, sampled_at "
         f"FROM job_resource_samples WHERE LOWER(status) IN ({placeholders}) "
         "ORDER BY sampled_at DESC"
     )
