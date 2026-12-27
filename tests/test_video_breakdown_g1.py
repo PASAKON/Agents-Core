@@ -150,6 +150,27 @@ def test_per_second_tsv_and_missing_ref_cuts_is_not_measured():
     assert lines[2].endswith("\tzoom_in\tnot measured")
 
 
+def test_regroup_thai_words_from_real_winbox_output():
+    # Exact token shape returned by faster-whisper==1.2.1 on RUN-20261227-1431-6162
+    words = [
+        {"start_s": 0.0, "end_s": 0.04, "word": "ศ"},
+        {"start_s": 0.04, "end_s": 0.1, "word": "ั"},
+        {"start_s": 0.1, "end_s": 0.1, "word": "ก"},
+        {"start_s": 0.1, "end_s": 0.22, "word": "ร"},
+        {"start_s": 0.22, "end_s": 0.3, "word": "ย"},
+        {"start_s": 0.3, "end_s": 0.48, "word": "าน"},
+        {"start_s": 6.2, "end_s": 6.44, "word": "เด"},
+        {"start_s": 6.44, "end_s": 6.6, "word": "ิ"},
+        {"start_s": 6.6, "end_s": 6.7, "word": "น"},
+        {"start_s": 8.64, "end_s": 9.0, "word": "45"},
+    ]
+    grouped = g1.regroup_thai_words(words)
+    assert len(grouped) == 3
+    assert grouped[0]["word"] == "ศักรยาน"
+    assert grouped[1]["word"] == "เดิน"
+    assert grouped[2]["word"] == "45"
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
 def test_measure_baseline_and_a_cpu_on_synthetic_video(tmp_path: Path):
     src = tmp_path / "synth.mp4"

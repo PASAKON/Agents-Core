@@ -341,6 +341,38 @@ def score_breakdown(pred: dict[str, Any], ref: dict[str, Any], *, parts: tuple[s
     }
 
 
+_THAI_COMBINING_RE = re.compile(r"^[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]+$")
+
+
+def regroup_thai_words(words: list[dict[str, Any]], *, max_gap_s: float = 0.25) -> list[dict[str, Any]]:
+    """Regroup faster-whisper's single-character Thai tokens into readable timed chunks (pure code).
+
+    Combining marks/vowels always attach to the preceding token; adjacent non-space tokens
+    within `max_gap_s` merge into one phrase chunk so per-second tables stay readable.
+    """
+    out: list[dict[str, Any]] = []
+    for raw in words or []:
+        tok = str(raw.get("word") or "")
+        if not tok:
+            continue
+        t0 = float(raw.get("start_s") or 0.0)
+        t1 = float(raw.get("end_s") or t0)
+        if not out:
+            out.append({"start_s": round(t0, 3), "end_s": round(t1, 3), "word": tok})
+            continue
+        prev = out[-1]
+        gap = t0 - float(prev["end_s"])
+        if tok.isspace():
+            continue
+        if _THAI_COMBINING_RE.match(tok) or gap <= max_gap_s:
+            # Preserve a space if the token started with explicit whitespace or ASCII boundary after Thai
+            prev["word"] = prev["word"] + ("" if _THAI_COMBINING_RE.match(tok) or not (tok[0].isascii() and not prev["word"][-1].isascii()) else " ") + tok
+            prev["end_s"] = round(max(float(prev["end_s"]), t1), 3)
+        else:
+            out.append({"start_s": round(t0, 3), "end_s": round(t1, 3), "word": tok})
+    return out
+
+
 def render_per_second_tsv(record: dict[str, Any]) -> str:
     """Pure-code per-second timeline TSV for CGO retention alignment (zero AI calls).
 
@@ -371,11 +403,18 @@ def render_per_second_tsv(record: dict[str, Any]) -> str:
         if speech is None:
             sp_col = NOT_MEASURED
         else:
-            sp_col = _clean(" ".join(
-                str(x.get("text", ""))
-                for x in speech
-                if float(x["end_s"]) > t0 and float(x["start_s"]) < t1
-            ))
+            bits: list[str] = []
+            for x in speech:
+                if not (float(x["end_s"]) > t0 and float(x["start_s"]) < t1):
+                    continue
+                if x.get("words"):
+                    grouped = regroup_thai_words(x["words"])
+                    hit_words = [g["word"] for g in grouped if float(g["end_s"]) > t0 and float(g["start_s"]) < t1]
+                    if hit_words:
+                        bits.append(" ".join(hit_words))
+                        continue
+                bits.append(str(x.get("text", "")))
+            sp_col = _clean(" ".join(bits))
 
         if text is None:
             tx_col = NOT_MEASURED
