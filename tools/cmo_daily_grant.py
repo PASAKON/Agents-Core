@@ -3,15 +3,22 @@
 
 Spec: docs/plans/cmo-daily-standing-grant-2026-12-28.md.
 Reuses existing org primitives:
-  - lib/spend_gate.py (PipeSpendReservation) — enforces hub spend ledger + config/spend-budgets.yaml
-  - tools/flow_shoot_card.py — Flow generation with winbox lock + balance/cap guard
-  - tools/fal_tts.py — fal TTS with per-call pricing + redirect refusal + Infisical key fetch
-  - tools/care_drive_file.py — RestDriveOps, file_md5, _pick_target_name (_vN clash, md5 read-back by id,
-    BROKEN- rename on mismatch, never deletes, never shares)
+  - tools/flow_shoot_card.py — Flow generation (child owns PipeSpendReservation + ledger row)
+  - tools/fal_tts.py — fal TTS (child owns PipeSpendReservation + ledger row + Infisical key fetch)
+  - tools/care_drive_file.py — RestDriveOps, file_md5, _pick_target_name (_vN clash, md5 read-back
+    by id, BROKEN- rename on mismatch, never deletes, never shares)
 
-Nothing runs unless a root-owned grant file exists at /etc/org-flags/cmo-daily-grant.yaml
-(written only by the CEO's separate red card). This tool never edits config/spend-budgets.yaml,
-never creates the grant file, never prints or reads secret values, and never retries a paid call.
+Nothing runs unless:
+  1. /etc/org-flags/cmo-daily-grant.yaml exists as a regular single-link root-owned file (no
+     group/world write), unexpired in Asia/Bangkok.
+  2. Its card_id verifies in the Run Inbox hub as a RED card, status=done, exit_code=0,
+     approved_by=CEO, whose card text contains the exact SHA-256 hex digest of the grant file.
+  3. Every guarded file matches origin/main's blob SHA-256 with no local modifications
+     (HEAD may be a local merge commit as long as every guarded file blob matches origin/main).
+
+Limitations (documented honestly): a root session that edits this service file itself can still
+bypass these checks. This tool never edits config/spend-budgets.yaml, never creates the grant
+file, never prints or reads secret values, and never retries a paid call.
 """
 from __future__ import annotations
 
@@ -34,7 +41,6 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lib.spend_gate import PipeSpendReservation, SpendGateRefused  # noqa: E402
 from tools import care_drive_file as cdf  # noqa: E402
 from tools import fal_tts  # noqa: E402
 
@@ -48,15 +54,37 @@ DEFAULT_REFUSED_DIR = Path("/opt/MoonieXHQ/Work/cmo-daily-grant/refused")
 DEFAULT_SPEND_SNAPSHOTS = ROOT / "state" / "spend_guard" / "snapshots.jsonl"
 
 ALLOWED_KINDS = ("flow_shoot", "bl_tts", "drive_archive")
+ALLOWED_DRIVE_EXTS = frozenset({".mp4", ".mov", ".png", ".jpg", ".webp", ".wav", ".mp3"})
 FLOW_MODELS = ("Omni 1.1 Flash", "Omni 1.2 Flash")
 FLOW_RESOLUTIONS = ("720p", "360p")
 FLOW_ASPECTS = ("9:16", "16:9")
 FLOW_KINDS = ("test", "production", "reshoot", "setup", "other")
+CHILD_TIMEOUT_S = 1800
+
+# Every file whose code or policy governs execution, spend, keys, or Drive filing.
+# Checked by blob SHA-256 against origin/main (and clean working tree) before every run.
 GUARDED_FILES = (
     "tools/cmo_daily_grant.py",
     "tools/flow_shoot_card.py",
+    "tools/flow_shoot_card_remote.py",
+    "tools/flow_shoot.py",
+    "tools/flow_cdp.py",
+    "tools/flow_tabs_health.py",
+    "tools/flow_ledger.py",
+    "tools/clip_review.py",
+    "tools/decide.py",
+    "tools/storage_policy.py",
     "tools/fal_tts.py",
     "tools/care_drive_file.py",
+    "lib/spend_gate.py",
+    "lib/spend_ledger.py",
+    "lib/org_flags.py",
+    "lib/config.py",
+    "lib/decision_ledger.py",
+    "lib/session_names.py",
+    "config/spend-budgets.yaml",
+    "scripts/hub/with-org-db-env.sh",
+    "scripts/gdrive-bridge/ilag_rest.py",
 )
 
 _CARD_ID_RE = re.compile(r"^RUN-\d{8}-\d{4}-[0-9a-f]{4}$")
@@ -67,8 +95,8 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _TEXT_META_RE = re.compile(r"^[\w .,:()/\-]{1,300}$")
 _ONLY_RE = re.compile(r"^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$")
 _WHO_RE = re.compile(r"^[\w.-]{1,100}$")
+_SHOT_HDR_RE = re.compile(r"^###\s+SHOT\s+(\d+)\b", re.IGNORECASE | re.MULTILINE)
 
-# Strictly forbidden keys inside any submitted job (no commands, no self-caps, no raw folder ids).
 _FORBIDDEN_JOB_KEYS = frozenset({
     "command", "cmd", "argv", "shell", "env", "max_credits", "max_usd", "cap",
     "budget", "folder_id", "drive_folder_id", "grant", "grant_path", "card_id",
@@ -98,7 +126,7 @@ _CLIP_ID_RE = re.compile(r"\b(shot-\d+[\w.-]*\.mp4|[\w.-]+\.mp4)\b")
 
 
 class GrantRefused(ValueError):
-    """Raised on any policy, permission, cap, hash, duplicate, or breaker refusal."""
+    """Raised on any policy, permission, cap, hash, hub-card, duplicate, or breaker refusal."""
 
     def __init__(self, code: str, detail: str = "") -> None:
         self.code = code
@@ -109,6 +137,7 @@ class GrantRefused(ValueError):
 @dataclass(frozen=True)
 class Grant:
     card_id: str
+    grant_sha256: str
     start_date: dt.date
     end_date: dt.date
     flow_week1_end_date: dt.date
@@ -116,6 +145,7 @@ class Grant:
     flow_daily_credits: float
     flow_week1_weekly_credits: float
     flow_weekly_credits: float
+    flow_credit_per_shot: dict[str, float]
     bl_tts_daily_usd: float
     bl_tts_weekly_usd: float
     bl_tts_call_max_usd: float
@@ -145,6 +175,10 @@ def bkk_today(now: dt.datetime | None = None) -> dt.date:
     return ts.astimezone(BKK).date()
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def _parse_iso_date(val: Any, name: str) -> dt.date:
     s = str(val or "").strip()
     if not _DATE_RE.fullmatch(s):
@@ -156,7 +190,7 @@ def _parse_iso_date(val: Any, name: str) -> dt.date:
 
 
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
-    """Use PyYAML when available; minimal stdlib fallback for simple key/value + 1-level map."""
+    """Use PyYAML when available; minimal stdlib fallback for simple key/value + 1-level maps."""
     try:
         import yaml  # noqa: PLC0415
 
@@ -176,7 +210,7 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
             if ":" not in s:
                 raise GrantRefused("grant_invalid", f"bad yaml line: {s[:60]}")
             k, v = s.split(":", 1)
-            k = k.strip()
+            k = k.strip().strip('"').strip("'")
             v = v.strip().strip('"').strip("'")
             if indent == 0:
                 if not v:
@@ -222,6 +256,54 @@ def _open_plain_checked(
             os.close(fd)
 
 
+def _fetch_hub_card(card_id: str) -> dict[str, Any]:
+    from tools import spend_ledger
+
+    return spend_ledger._fetch_hub_card(card_id)
+
+
+def verify_grant_in_hub(
+    grant: Grant,
+    *,
+    card_fetcher: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Verify the grant's card_id in Run Inbox hub: red, done, exit_code=0, approved_by=CEO,
+    and card text contains the exact SHA-256 hex digest of the grant file."""
+    fetch = card_fetcher or _fetch_hub_card
+    try:
+        rec = fetch(grant.card_id)
+    except Exception as exc:
+        raise GrantRefused("grant_hub_unverified", f"hub lookup failed for {grant.card_id}: {exc}") from exc
+    if not isinstance(rec, dict) or str(rec.get("id") or "") != grant.card_id:
+        raise GrantRefused("grant_hub_unverified", f"card {grant.card_id} not found")
+    if str(rec.get("risk") or "").strip().lower() != "red":
+        raise GrantRefused("grant_hub_unverified", f"card {grant.card_id} risk must be red")
+    if str(rec.get("status") or "").strip().lower() != "done":
+        raise GrantRefused("grant_hub_unverified", f"card {grant.card_id} status must be done")
+    if rec.get("exit_code") != 0:
+        raise GrantRefused("grant_hub_unverified", f"card {grant.card_id} exit_code must be 0")
+    if str(rec.get("approved_by") or "").strip().upper() != "CEO":
+        raise GrantRefused("grant_hub_unverified", f"card {grant.card_id} approved_by must be CEO")
+
+    # Gather every human-visible text field on the card (never ignore fields JSON string).
+    parts = [
+        str(rec.get(k) or "")
+        for k in ("command", "why", "what", "does", "impact", "expected", "note")
+    ]
+    raw_fields = rec.get("fields")
+    if isinstance(raw_fields, dict):
+        parts.extend(str(v) for v in raw_fields.values())
+    elif isinstance(raw_fields, str):
+        parts.append(raw_fields)
+    combined = "\n".join(parts).lower()
+    if grant.grant_sha256.lower() not in combined:
+        raise GrantRefused(
+            "grant_hub_sha_mismatch",
+            f"card {grant.card_id} text does not contain grant sha256 {grant.grant_sha256}",
+        )
+    return rec
+
+
 def load_grant(
     grant_path: Path = DEFAULT_GRANT_PATH,
     *,
@@ -235,6 +317,7 @@ def load_grant(
         forbid_group_world_write=True,
         missing_code="grant_missing",
     )
+    grant_sha = _sha256_bytes(raw)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -247,6 +330,7 @@ def load_grant(
         "card_id", "end_date",
         "flow_week1_daily_credits", "flow_daily_credits",
         "flow_week1_weekly_credits", "flow_weekly_credits",
+        "flow_credit_per_shot",
         "bl_tts_daily_usd", "bl_tts_weekly_usd", "bl_tts_call_max_usd",
         "fal_min_balance_usd", "fal_balance_max_age_min",
         "drive_folders",
@@ -276,24 +360,22 @@ def load_grant(
     if today < start_d:
         raise GrantRefused("grant_not_started", f"today={today.isoformat()} < start_date={start_d.isoformat()}")
 
-    def _pos_float(key: str) -> float:
+    def _pos_float(key: str, raw_val: Any = None) -> float:
+        val = data[key] if raw_val is None else raw_val
         try:
-            v = float(data[key])
+            v = float(val)
         except (TypeError, ValueError) as exc:
             raise GrantRefused("grant_invalid", f"{key} must be numeric") from exc
-        if v <= 0 or v != v:  # reject <= 0 and NaN
+        if v <= 0 or v != v:
             raise GrantRefused("grant_invalid", f"{key} must be > 0")
         return v
 
-    fw1 = _pos_float("flow_week1_daily_credits")
-    fd = _pos_float("flow_daily_credits")
-    fw1_w = _pos_float("flow_week1_weekly_credits")
-    fd_w = _pos_float("flow_weekly_credits")
-    tts = _pos_float("bl_tts_daily_usd")
-    tts_w = _pos_float("bl_tts_weekly_usd")
-    tts_call = _pos_float("bl_tts_call_max_usd")
-    fal_min = _pos_float("fal_min_balance_usd")
-    fal_age = _pos_float("fal_balance_max_age_min")
+    raw_prices = data["flow_credit_per_shot"]
+    if not isinstance(raw_prices, dict) or not raw_prices:
+        raise GrantRefused("grant_invalid", "flow_credit_per_shot must be a non-empty mapping")
+    prices: dict[str, float] = {}
+    for pk, pv in raw_prices.items():
+        prices[str(pk).strip()] = _pos_float(f"flow_credit_per_shot.{pk}", pv)
 
     raw_folders = data["drive_folders"]
     if not isinstance(raw_folders, dict) or len(raw_folders) != 2:
@@ -310,18 +392,20 @@ def load_grant(
 
     return Grant(
         card_id=card_id,
+        grant_sha256=grant_sha,
         start_date=start_d,
         end_date=end_d,
         flow_week1_end_date=fw1_end_d,
-        flow_week1_daily_credits=fw1,
-        flow_daily_credits=fd,
-        flow_week1_weekly_credits=fw1_w,
-        flow_weekly_credits=fd_w,
-        bl_tts_daily_usd=tts,
-        bl_tts_weekly_usd=tts_w,
-        bl_tts_call_max_usd=tts_call,
-        fal_min_balance_usd=fal_min,
-        fal_balance_max_age_min=fal_age,
+        flow_week1_daily_credits=_pos_float("flow_week1_daily_credits"),
+        flow_daily_credits=_pos_float("flow_daily_credits"),
+        flow_week1_weekly_credits=_pos_float("flow_week1_weekly_credits"),
+        flow_weekly_credits=_pos_float("flow_weekly_credits"),
+        flow_credit_per_shot=prices,
+        bl_tts_daily_usd=_pos_float("bl_tts_daily_usd"),
+        bl_tts_weekly_usd=_pos_float("bl_tts_weekly_usd"),
+        bl_tts_call_max_usd=_pos_float("bl_tts_call_max_usd"),
+        fal_min_balance_usd=_pos_float("fal_min_balance_usd"),
+        fal_balance_max_age_min=_pos_float("fal_balance_max_age_min"),
         drive_folders=folders,
         path=grant_path,
     )
@@ -393,7 +477,7 @@ def check_live_fal_balance(
         if not isinstance(fal, dict) or fal.get("ok") is not True:
             raise GrantRefused("fal_balance_unreadable", "fal.ok is not true")
         bal = float(fal["balance"])
-        if bal != bal:  # NaN
+        if bal != bal:
             raise GrantRefused("fal_balance_unreadable", "fal.balance is NaN")
     except GrantRefused:
         raise
@@ -402,6 +486,41 @@ def check_live_fal_balance(
     if bal < grant.fal_min_balance_usd:
         raise GrantRefused("fal_balance_too_low", f"balance=${bal:.2f} < floor=${grant.fal_min_balance_usd:.2f}")
     return bal
+
+
+def _expand_only_spec(only: str) -> set[int]:
+    nums: set[int] = set()
+    for part in only.split(","):
+        if "-" in part:
+            a, b = part.split("-", 1)
+            lo, hi = int(a), int(b)
+            if hi < lo:
+                raise GrantRefused("job_invalid", f"invalid --only range {part!r}")
+            nums.update(range(lo, hi + 1))
+        else:
+            nums.add(int(part))
+    return nums
+
+
+def estimate_flow_credits(sheet_text: str, model: str, resolution: str, only: str | None, grant: Grant) -> tuple[int, float]:
+    """Count selected shots in sheet.md and price via the grant YAML's flow_credit_per_shot table."""
+    shots = [int(m.group(1)) for m in _SHOT_HDR_RE.finditer(sheet_text or "")]
+    if not shots:
+        raise GrantRefused("shot_count_unknown", "no '### SHOT <n>' headers found in sheet")
+    if only:
+        wanted = _expand_only_spec(only)
+        selected = [s for s in shots if s in wanted]
+    else:
+        selected = shots
+    if not selected:
+        raise GrantRefused("shot_count_unknown", f"no shots matched --only {only!r}")
+    key_exact = f"{model}|{resolution}"
+    unit_price = grant.flow_credit_per_shot.get(key_exact)
+    if unit_price is None:
+        unit_price = grant.flow_credit_per_shot.get(model)
+    if unit_price is None:
+        raise GrantRefused("model_price_missing", f"no flow_credit_per_shot price for {key_exact!r}")
+    return len(selected), round(len(selected) * unit_price, 6)
 
 
 def _check_under_work(path_val: Any, what: str, *, work_root: Path = WORK_ROOT, must_exist_file: bool = False) -> Path:
@@ -422,44 +541,39 @@ def _check_under_work(path_val: Any, what: str, *, work_root: Path = WORK_ROOT, 
     return real
 
 
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def _verify_code_matches_origin_main(repo_root: Path = ROOT) -> None:
-    """Refuse to run if HEAD != origin/main or guarded files are dirty/mismatched."""
-    def _git(*args: str) -> str:
-        r = subprocess.run(
-            ["git", "-C", str(repo_root), *args],
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-        if r.returncode != 0:
-            raise GrantRefused("code_hash_mismatch", f"git {' '.join(args)} failed: {r.stderr.strip()[:120]}")
-        return r.stdout.strip()
+    """Compare every guarded file's bytes against origin/main:<rel> and ensure clean status.
 
-    head_sha = _git("rev-parse", "HEAD")
-    main_sha = _git("rev-parse", "origin/main")
-    if not head_sha or head_sha != main_sha:
-        raise GrantRefused("code_hash_mismatch", f"HEAD={head_sha[:12]} != origin/main={main_sha[:12]}")
-    dirty = _git("status", "--porcelain", "--", *GUARDED_FILES)
-    if dirty:
-        raise GrantRefused("code_hash_mismatch", f"guarded files dirty: {dirty[:120]}")
+    Intentionally does NOT require HEAD == origin/main, because Contabo's live checkout HEAD
+    is a local merge commit while every guarded file matches origin/main byte-for-byte.
+    """
+    dirty = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain", "--", *GUARDED_FILES],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    if dirty.returncode != 0:
+        raise GrantRefused("code_hash_mismatch", f"git status failed: {dirty.stderr.strip()[:120]}")
+    if dirty.stdout.strip():
+        raise GrantRefused("code_hash_mismatch", f"guarded files dirty: {dirty.stdout.strip()[:120]}")
     for rel in GUARDED_FILES:
-        local = (repo_root / rel).read_bytes()
+        local_path = repo_root / rel
+        if not local_path.is_file():
+            raise GrantRefused("code_hash_mismatch", f"missing guarded file {rel}")
+        local_bytes = local_path.read_bytes()
         remote = subprocess.run(
             ["git", "-C", str(repo_root), "show", f"origin/main:{rel}"],
             capture_output=True, timeout=15, check=False,
         )
-        if remote.returncode != 0 or _sha256_bytes(local) != _sha256_bytes(remote.stdout):
+        if remote.returncode != 0 or _sha256_bytes(local_bytes) != _sha256_bytes(remote.stdout):
             raise GrantRefused("code_hash_mismatch", f"hash mismatch on {rel}")
 
 
 def _state_default() -> dict[str, Any]:
     return {
-        "seen_hashes": {},      # content_hash -> {job_id, kind, day, status, at}
-        "redo_counts": {},      # root_job_id -> int attempts
-        "daily": {},            # YYYY-MM-DD -> {kind: {runs, spent, fails_streak, stopped, stop_reason, alerted}}
-        "cfo_sent_days": [],    # YYYY-MM-DD list
+        "seen_hashes": {},
+        "redo_counts": {},
+        "daily": {},
+        "cfo_sent_days": [],
     }
 
 
@@ -542,12 +656,16 @@ def validate_and_build_job(
         raise GrantRefused("job_invalid", f"bad job_id: {job_id!r}")
 
     redo_of = raw_job.get("redo_of")
+    redo_counts = state.get("redo_counts") or {}
     if redo_of is not None:
         redo_of = str(redo_of).strip()
         if not _NAME_RE.fullmatch(redo_of):
             raise GrantRefused("job_invalid", f"bad redo_of: {redo_of!r}")
-        if int((state.get("redo_counts") or {}).get(redo_of, 0)) >= 2:
+        if int(redo_counts.get(redo_of, 0)) >= 2:
             raise GrantRefused("third_redo_requires_card", f"{redo_of} already attempted >=2 times")
+    # Also count on job_id itself so reusing job_id with new content cannot bypass the 3rd-redo rule.
+    if int(redo_counts.get(job_id, 0)) >= 2:
+        raise GrantRefused("third_redo_requires_card", f"{job_id} already attempted >=2 times")
 
     day_str = bkk_today(now).isoformat()
     bucket = _day_bucket(state, day_str, kind)
@@ -562,7 +680,6 @@ def validate_and_build_job(
     remaining_today = max(0.0, daily_cap - float(bucket.get("spent", 0.0)))
     weekly_cap = weekly_cap_for_kind(grant, kind, now=now)
     remaining_week = max(0.0, weekly_cap - weekly_spent_for_kind(state, kind, now=now))
-    effective_remaining = min(remaining_today, remaining_week)
 
     if kind == "flow_shoot":
         sheet = _check_under_work(raw_job.get("sheet"), "sheet", work_root=work_root, must_exist_file=True)
@@ -590,7 +707,8 @@ def validate_and_build_job(
             if not _TEXT_META_RE.fullmatch(mv):
                 raise GrantRefused("job_invalid", f"bad {mk}={mv!r}")
 
-        sheet_sha = _sha256_bytes(_open_plain_checked(sheet, missing_code="input_missing"))
+        sheet_bytes = _open_plain_checked(sheet, missing_code="input_missing")
+        sheet_sha = _sha256_bytes(sheet_bytes)
         fields = {
             "sheet": str(sheet), "sheet_sha256": sheet_sha, "ledger": str(ledger), "dest": str(dest),
             "model": model, "resolution": resolution, "aspect": aspect, "only": only,
@@ -601,12 +719,15 @@ def validate_and_build_job(
         chash = _sha256_bytes(canon)
         if chash in (state.get("seen_hashes") or {}):
             raise GrantRefused("duplicate_job", f"content_hash={chash[:12]} already processed")
-        if remaining_today <= 0:
-            raise GrantRefused("daily_cap_exceeded", f"flow_shoot remaining={remaining_today:g} of {daily_cap:g}")
-        if remaining_week <= 0:
-            raise GrantRefused("weekly_cap_exceeded", f"flow_shoot week remaining={remaining_week:g} of {weekly_cap:g}")
 
-        reserve_amount = effective_remaining
+        # Reserve ONLY the estimate for the chosen shots (never the whole day's remainder).
+        _shot_n, est_credits = estimate_flow_credits(sheet_bytes.decode("utf-8"), model, resolution, only, grant)
+        if est_credits > remaining_today + 1e-9:
+            raise GrantRefused("daily_cap_exceeded", f"flow_shoot need {est_credits:g} > remaining {remaining_today:g} of {daily_cap:g}")
+        if est_credits > remaining_week + 1e-9:
+            raise GrantRefused("weekly_cap_exceeded", f"flow_shoot need {est_credits:g} > week remaining {remaining_week:g} of {weekly_cap:g}")
+
+        reserve_amount = est_credits
         argv = [
             python_bin, str(repo_root / "tools" / "flow_shoot_card.py"),
             "--max-credits", f"{reserve_amount:g}",
@@ -686,12 +807,20 @@ def validate_and_build_job(
 
     else:  # drive_archive
         src_file = _check_under_work(raw_job.get("file"), "file", work_root=work_root, must_exist_file=True)
+        # Refuse customer care files explicitly (MoonieXCare).
+        care_root = Path(os.path.realpath(work_root / "MoonieXCare"))
+        if src_file == care_root or care_root in src_file.parents:
+            raise GrantRefused("customer_path_refused", f"cannot archive customer file: {src_file}")
+        if src_file.suffix.lower() not in ALLOWED_DRIVE_EXTS:
+            raise GrantRefused("extension_not_allowed", f"suffix={src_file.suffix.lower()!r} not in {sorted(ALLOWED_DRIVE_EXTS)}")
         slot = str(raw_job.get("folder_slot") or "").strip()
         if slot not in grant.drive_folders:
             raise GrantRefused("folder_not_allowed", f"folder_slot={slot!r} not in {sorted(grant.drive_folders)}")
         target_name = str(raw_job.get("target_name") or src_file.name).strip()
         if not _NAME_RE.fullmatch(target_name) or Path(target_name).name != target_name:
             raise GrantRefused("job_invalid", f"bad target_name: {target_name!r}")
+        if Path(target_name).suffix.lower() not in ALLOWED_DRIVE_EXTS:
+            raise GrantRefused("extension_not_allowed", f"target_name suffix not allowed: {target_name!r}")
         file_md5 = cdf.file_md5(src_file)
         reserve_amount = 0.0
         argv = []
@@ -747,24 +876,39 @@ def _parse_actual_cost(kind: str, output: str) -> float | None:
         return None
 
 
-def _default_notify(recipient: str, subject: str, body: str) -> None:
-    subprocess.run(
-        ["bash", str(ROOT / "scripts" / "hub" / "org-python.sh"), "-m", "tools.send_to_cxo",
-         "--kind", "blocker", "--prio", "high", "--subject", subject, recipient, body],
-        capture_output=True, text=True, timeout=30, check=False,
+def _build_notify_cmd(recipient: str, subject: str, body: str, *, kind: str = "blocker", prio: str = "urgent", sender: str = "cto") -> list[str]:
+    return [
+        "bash", str(ROOT / "scripts" / "hub" / "org-python.sh"), "-m", "tools.send_to_cxo",
+        "--from", sender, "--kind", kind, "--prio", prio, "--subject", subject, recipient, body,
+    ]
+
+
+def _default_notify(recipient: str, subject: str, body: str) -> bool:
+    env = {**os.environ, "CXO_ROLE": "cto", "CXO_SESSION_ID": "cmo-daily-grant"}
+    proc = subprocess.run(
+        _build_notify_cmd(recipient, subject, body, kind="blocker", prio="urgent", sender="cto"),
+        env=env, capture_output=True, text=True, timeout=30, check=False,
     )
+    if proc.returncode != 0:
+        print(f"ALERT DELIVERY FAILED to {recipient} (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:200]}", file=sys.stderr)
+        return False
+    return True
 
 
-def _default_cfo_notify(recipient: str, subject: str, body: str) -> None:
-    subprocess.run(
-        ["bash", str(ROOT / "scripts" / "hub" / "org-python.sh"), "-m", "tools.send_to_cxo",
-         "--kind", "fyi", "--prio", "normal", "--subject", subject, recipient, body],
-        capture_output=True, text=True, timeout=30, check=False,
+def _default_cfo_notify(recipient: str, subject: str, body: str) -> bool:
+    env = {**os.environ, "CXO_ROLE": "cto", "CXO_SESSION_ID": "cmo-daily-grant"}
+    proc = subprocess.run(
+        _build_notify_cmd(recipient, subject, body, kind="fyi", prio="normal", sender="cto"),
+        env=env, capture_output=True, text=True, timeout=30, check=False,
     )
+    if proc.returncode != 0:
+        print(f"CFO DIGEST FAILED (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()[:200]}", file=sys.stderr)
+        return False
+    return True
 
 
-def _default_cmd_runner(argv: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=1800, check=False)
+def _default_cmd_runner(argv: list[str], child_env: dict[str, str]) -> tuple[int, str]:
+    proc = subprocess.run(argv, env=child_env, capture_output=True, text=True, timeout=CHILD_TIMEOUT_S, check=False)
     return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
 
 
@@ -773,16 +917,23 @@ def _trip_breaker(
     kind: str,
     reason: str,
     day_str: str,
-    notify: Callable[[str, str, str], None],
-) -> None:
+    notify: Callable[[str, str, str], Any],
+) -> bool:
+    """Stop kind for the Bangkok day; returns True iff all alerts delivered (or already sent)."""
     bucket["stopped"] = True
     bucket["stop_reason"] = reason
-    if not bucket.get("alerted"):
+    if bucket.get("alerted"):
+        return True
+    subj = f"CMO daily grant STOPPED: {kind} ({day_str})"
+    body = f"Auto-stopped {kind} for Bangkok day {day_str}. Reason: {reason}. Manual check required."
+    all_ok = True
+    for role in ("cmo", "cto"):
+        res = notify(role, subj, body)
+        if res is False:
+            all_ok = False
+    if all_ok:
         bucket["alerted"] = True
-        subj = f"CMO daily grant STOPPED: {kind} ({day_str})"
-        body = f"Auto-stopped {kind} for Bangkok day {day_str}. Reason: {reason}. Manual check required."
-        for role in ("cmo", "cto"):
-            notify(role, subj, body)
+    return all_ok
 
 
 def execute_job(
@@ -796,14 +947,19 @@ def execute_job(
     require_root_owner: bool = True,
     dry_run: bool = False,
     code_verifier: Callable[[Path], None] | None = _verify_code_matches_origin_main,
-    cmd_runner: Callable[[list[str]], tuple[int, str]] | None = None,
+    card_fetcher: Callable[[str], dict[str, Any]] | None = None,
+    skip_hub_verify: bool = False,
+    cmd_runner: Callable[..., tuple[int, str]] | None = None,
     drive: Any = None,
-    ledger: Any = None,
-    budget_config_path: Path | None = None,
     snapshots_path: Path = DEFAULT_SPEND_SNAPSHOTS,
-    notify: Callable[[str, str, str], None] = _default_notify,
+    notify: Callable[[str, str, str], Any] = _default_notify,
 ) -> dict[str, Any]:
-    """Check grant, code hash, job allowlist, caps, duplicate hash, and run (or refuse)."""
+    """Check grant, hub card SHA-256, code hashes, job allowlist, caps, duplicate hash, and run (or refuse).
+
+    One run = one hub spend-ledger row: the child (flow_shoot_card.py / fal_tts.py) owns
+    PipeSpendReservation; this parent receives RUN_CARD_ID + ORG_PH_LANE in child_env and
+    enforces only the grant's daily & weekly caps (charging full reservation BEFORE start).
+    """
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_file = state_dir / "runner.lock"
     state_file = state_dir / "state.json"
@@ -812,11 +968,12 @@ def execute_job(
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
         try:
             grant = load_grant(grant_path, now=now, require_root_owner=require_root_owner)
+            if not skip_hub_verify:
+                verify_grant_in_hub(grant, card_fetcher=card_fetcher)
             if code_verifier is not None:
                 code_verifier(repo_root)
             state = _load_state(state_file)
             job = validate_and_build_job(raw_job, grant, state, now=now, work_root=work_root, repo_root=repo_root)
-            # CFO ruling: refuse ALL fal jobs when live balance < floor or unreadable (no fallback provider).
             if job.kind == "bl_tts":
                 check_live_fal_balance(grant, snapshots_path=snapshots_path, now=now)
             day_str = bkk_today(now).isoformat()
@@ -833,35 +990,21 @@ def execute_job(
                     "argv": job.argv,
                 }
 
-            spend_res: PipeSpendReservation | None = None
-            if job.unit and job.provider and job.reserve_amount > 0:
-                spend_res = PipeSpendReservation(
-                    provider=job.provider,
-                    unit=job.unit,
-                    amount=job.reserve_amount,
-                    reserved_by="cmo-daily-grant",
-                    lane="cmo",
-                    card_id=grant.card_id,
-                    episode_id=job.job_id,
-                    redo_of=job.redo_of,
-                    ledger=ledger,
-                    config_path=budget_config_path,
-                    now=now,
-                )
-                try:
-                    spend_res.reserve()
-                except SpendGateRefused as exc:
-                    raise GrantRefused("spend_ledger_refused", str(exc)) from exc
-
-            # Record hash & redo attempt BEFORE running so a crash cannot allow silent duplicate reruns.
+            # Charge FULL reservation BEFORE start so a crash or kill cannot forget the spend.
             root_id = job.redo_of or job.job_id
             state["redo_counts"][root_id] = int(state["redo_counts"].get(root_id, 0)) + 1
+            if root_id != job.job_id:
+                state["redo_counts"][job.job_id] = int(state["redo_counts"].get(job.job_id, 0)) + 1
+            bucket["runs"] = int(bucket.get("runs", 0)) + 1
+            bucket["spent"] = round(float(bucket.get("spent", 0.0)) + job.reserve_amount, 6)
             state["seen_hashes"][job.content_hash] = {
                 "job_id": job.job_id, "kind": job.kind, "day": day_str, "status": "started",
+                "reserved": job.reserve_amount, "spent": job.reserve_amount,
                 "at": (now or dt.datetime.now(dt.timezone.utc)).isoformat(),
             }
             _save_state(state_file, state)
 
+            timed_out = False
             if job.kind == "drive_archive":
                 res = _archive_to_drive(job, drive=drive)
                 ok = bool(res.get("ok"))
@@ -869,49 +1012,53 @@ def execute_job(
                 out_text = json.dumps(res, ensure_ascii=False)
                 rc = 0 if ok else 1
             else:
+                child_env = {**os.environ, "RUN_CARD_ID": grant.card_id, "ORG_PH_LANE": "cmo", "CXO_ROLE": "cmo"}
                 runner = cmd_runner or _default_cmd_runner
-                argv = [*job.argv]
-                rc, out_text = runner(argv)
+                try:
+                    rc, out_text = runner([*job.argv], child_env)
+                except subprocess.TimeoutExpired as exc:
+                    timed_out = True
+                    rc = 124
+                    out_text = f"timeout after {CHILD_TIMEOUT_S}s: {exc}"
                 parsed = _parse_actual_cost(job.kind, out_text)
-                # Unknown cost on a paid run counts at FULL reservation (never zero/release).
-                actual_cost = job.reserve_amount if parsed is None else parsed
+                # Unknown cost (crash/timeout/missing SUMMARY) keeps the FULL reservation charged.
+                actual_cost = job.reserve_amount if (timed_out or parsed is None) else parsed
                 ok = (rc == 0)
 
-            if spend_res is not None:
-                spend_res.settle(actual_cost)
-
-            bucket["runs"] = int(bucket.get("runs", 0)) + 1
-            bucket["spent"] = round(float(bucket.get("spent", 0.0)) + actual_cost, 6)
+            # Reconcile daily spent from pre-charged reservation to actual_cost.
+            bucket["spent"] = round(max(0.0, float(bucket.get("spent", 0.0)) + (actual_cost - job.reserve_amount)), 6)
             clip_ids = sorted(set(_CLIP_ID_RE.findall(out_text or ""))) if job.kind == "flow_shoot" else []
             state["seen_hashes"][job.content_hash]["status"] = "ok" if ok else "failed"
             state["seen_hashes"][job.content_hash]["spent"] = actual_cost
             if clip_ids:
                 state["seen_hashes"][job.content_hash]["clip_ids"] = clip_ids
 
-            # Auto circuit-breaker checks (stops that kind for the rest of the Bangkok day; zero auto-retry).
+            alert_ok = True
             if job.unit and actual_cost > job.reserve_amount + 1e-9:
-                _trip_breaker(bucket, job.kind, f"over_reservation ({actual_cost:g} > {job.reserve_amount:g})", day_str, notify)
+                alert_ok = _trip_breaker(bucket, job.kind, f"over_reservation ({actual_cost:g} > {job.reserve_amount:g})", day_str, notify)
             elif _LOGIN_CAPTCHA_RE.search(out_text or ""):
-                _trip_breaker(bucket, job.kind, "login_or_captcha_detected", day_str, notify)
+                alert_ok = _trip_breaker(bucket, job.kind, "login_or_captcha_detected", day_str, notify)
             elif not ok:
                 bucket["fails_streak"] = int(bucket.get("fails_streak", 0)) + 1
                 if bucket["fails_streak"] >= 2:
-                    _trip_breaker(bucket, job.kind, "two_failures_in_a_row", day_str, notify)
+                    alert_ok = _trip_breaker(bucket, job.kind, "two_failures_in_a_row", day_str, notify)
             else:
                 bucket["fails_streak"] = 0
 
             _save_state(state_file, state)
             return {
-                "ok": ok,
+                "ok": ok and alert_ok,
                 "kind": job.kind,
                 "job_id": job.job_id,
                 "content_hash": job.content_hash,
                 "rc": rc,
                 "reserved": job.reserve_amount,
                 "spent": actual_cost,
+                "timed_out": timed_out,
                 "clip_ids": clip_ids,
                 "stopped_today": bool(bucket.get("stopped")),
                 "stop_reason": bucket.get("stop_reason") or "",
+                "alert_delivered": alert_ok,
             }
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
@@ -941,7 +1088,7 @@ def maybe_send_cfo_daily(
     state_dir: Path = DEFAULT_STATE_DIR,
     now: dt.datetime | None = None,
     require_root_owner: bool = True,
-    cfo_notify: Callable[[str, str, str], None] = _default_cfo_notify,
+    cfo_notify: Callable[[str, str, str], Any] = _default_cfo_notify,
 ) -> str | None:
     grant = load_grant(grant_path, now=now, require_root_owner=require_root_owner)
     state_file = state_dir / "state.json"
@@ -951,7 +1098,8 @@ def maybe_send_cfo_daily(
     if day_str in sent:
         return None
     line = format_cfo_daily_line(grant, state, now=now)
-    cfo_notify("cfo", f"CMO daily grant {day_str}", line)
+    if cfo_notify("cfo", f"CMO daily grant {day_str}", line) is False:
+        raise RuntimeError("CFO daily digest delivery failed")
     sent.append(day_str)
     _save_state(state_file, state)
     return line
@@ -965,30 +1113,42 @@ def process_queue(
     grant_path: Path = DEFAULT_GRANT_PATH,
     state_dir: Path = DEFAULT_STATE_DIR,
     dry_run: bool = False,
+    **exec_kwargs: Any,
 ) -> dict[str, Any]:
+    """Process every *.json job in queue_dir; ANY bad/malformed file moves to refused/ and loop continues."""
     if not queue_dir.is_dir():
-        return {"ok": True, "processed": 0, "ran": 0, "refused": 0}
+        return {"ok": True, "processed": 0, "ran": 0, "refused": 0, "alert_failed": False}
     ran = refused = 0
+    alert_failed = False
     for jf in sorted(queue_dir.glob("*.json")):
         try:
             raw = json.loads(_open_plain_checked(jf, missing_code="job_missing").decode("utf-8"))
-            res = execute_job(raw, grant_path=grant_path, state_dir=state_dir, dry_run=dry_run)
+            res = execute_job(raw, grant_path=grant_path, state_dir=state_dir, dry_run=dry_run, **exec_kwargs)
             ran += 1
+            if res.get("alert_delivered") is False:
+                alert_failed = True
             if not dry_run:
                 archive_dir.mkdir(parents=True, exist_ok=True)
                 os.replace(jf, archive_dir / jf.name)
-                (archive_dir / f"{jf.stem}.result.json").write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        except GrantRefused as exc:
+                (archive_dir / f"{jf.stem}.result.json").write_text(
+                    json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+        except Exception as exc:  # noqa: BLE001 — one bad file must never block the rest of the queue
             refused += 1
-            print(f"REFUSED {jf.name}: {exc}", flush=True)
+            code = exc.code if isinstance(exc, GrantRefused) else type(exc).__name__
+            detail = exc.detail if isinstance(exc, GrantRefused) else str(exc)
+            print(f"REFUSED {jf.name}: {code}: {detail}", flush=True)
             if not dry_run:
                 refused_dir.mkdir(parents=True, exist_ok=True)
-                os.replace(jf, refused_dir / jf.name)
+                try:
+                    os.replace(jf, refused_dir / jf.name)
+                except OSError:
+                    pass
                 (refused_dir / f"{jf.stem}.refused.json").write_text(
-                    json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}, ensure_ascii=False, indent=2) + "\n",
+                    json.dumps({"ok": False, "code": code, "detail": detail}, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
-    return {"ok": refused == 0, "processed": ran + refused, "ran": ran, "refused": refused}
+    return {"ok": refused == 0 and not alert_failed, "processed": ran + refused, "ran": ran, "refused": refused, "alert_failed": alert_failed}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1023,6 +1183,9 @@ def main(argv: list[str] | None = None) -> int:
     except GrantRefused as exc:
         print(json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}, ensure_ascii=False), file=sys.stderr)
         return 2
+    except Exception as exc:
+        print(json.dumps({"ok": False, "code": type(exc).__name__, "detail": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
     return 2
 
 

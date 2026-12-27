@@ -17,7 +17,7 @@ Environment=ORG_HOST=contabo
 Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
 Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.cmo_daily_grant --process-queue
-TimeoutStartSec=30min
+TimeoutStartSec=40min
 Nice=10
 CPUQuota=50%
 MemoryHigh=512M
