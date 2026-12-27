@@ -491,6 +491,7 @@ PEAK_RAM_FLOOR_GB = 1.0
 PEAK_DISK_FLOOR_PCT = 10.0
 PEAK_CONTABO_LOAD_MAX = 0.70
 PEAK_WARN_PCT = 85.0
+PEAK_YOUNG_JOB_S = 600.0
 CONTABO_ONLY_KINDS = frozenset({"clevel", "care", "deploy", "merge"})
 
 
@@ -510,35 +511,102 @@ def _finite_nonneg(value) -> float | None:
     return num if (math.isfinite(num) and num >= 0.0) else None
 
 
-def _running_ram_headroom(facts: dict, name: str) -> tuple[float, str]:
-    """RAM GB that already-running jobs may still claim above their current use (never < 0)."""
+def _job_age_seconds(job: dict, now: datetime) -> float | None:
+    for key in ("spawned_at", "started_at", "created_at"):
+        raw = job.get(key)
+        if not raw:
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(raw).strip())
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        age = (now - stamp).total_seconds()
+        if math.isfinite(age):
+            return max(0.0, age)
+    return None
+
+
+def _running_jobs_by_host() -> dict[str, list[dict]] | None:
+    """Read in-progress hub tasks once per pick, grouped by host. Returns None on failure."""
+    try:
+        tasks = db.list_tasks(status="in_progress", limit=500)
+    except Exception:  # noqa: BLE001 -- caller falls back to running * default peak
+        return None
+    by_host: dict[str, list[dict]] = {}
+    for t in tasks:
+        host = str(t.get("host") or "").strip().lower()
+        if not host:
+            continue
+        by_host.setdefault(host, []).append({
+            "kind": task_kind(t),
+            "project": t.get("project"),
+            "spawned_at": t.get("spawned_at") or t.get("updated_at") or t.get("created_at"),
+        })
+    return by_host
+
+
+def _running_ram_headroom(facts: dict, name: str, *, running: int | None = None,
+                          now: datetime | None = None) -> tuple[float, str]:
+    """RAM GB that already-running jobs may still claim above their current use (never < 0).
+
+    When a job's current RAM is unknown, reserve its full peak while under 10 min old
+    and half its peak after that. When running_jobs is unavailable (hub read failed),
+    reserve running * default peak with basis 'count' (never 0 while running > 0).
+    """
     explicit = _finite_nonneg(facts.get("running_ram_headroom_gb"))
     if explicit is not None:
         return explicit, "explicit"
+
+    ref_now = now or datetime.now(timezone.utc)
+    default_peak = footprints.peak("default", name)["peak_ram_gb"]
+    running_n = 0
+    if isinstance(running, int) and not isinstance(running, bool) and running > 0:
+        running_n = running
+
     jobs = facts.get("running_jobs")
     if isinstance(jobs, list):
         total = 0.0
+        seen = 0
         for job in jobs:
             if not isinstance(job, dict):
                 continue
+            seen += 1
             job_peak = _finite_nonneg(job.get("peak_ram_gb"))
             if job_peak is None:
                 job_peak = footprints.peak(job.get("kind"), name)["peak_ram_gb"]
             job_now = _finite_nonneg(job.get("ram_now_gb"))
             if job_now is None:
                 job_now = _finite_nonneg(job.get("ram_gb"))
-            if job_now is None:
-                job_now = 0.0
-            total += max(0.0, job_peak - job_now)
+            if job_now is not None:
+                total += max(0.0, job_peak - job_now)
+            else:
+                age_s = _job_age_seconds(job, ref_now)
+                if age_s is None or age_s < PEAK_YOUNG_JOB_S:
+                    total += job_peak
+                else:
+                    total += 0.5 * job_peak
+        if running_n > seen:
+            extra = (running_n - seen) * default_peak
+            return total + extra, ("count" if seen == 0 else "jobs+count")
+        if seen == 0:
+            return 0.0, "none"
         return total, "jobs"
+
+    if running_n > 0:
+        return running_n * default_peak, "count"
     return 0.0, "none"
 
 
 def evaluate_peak(name: str, row: dict | None, task: dict, policy: dict,
-                  pin: str | None = None, *, now: datetime | None = None) -> dict:
+                  pin: str | None = None, *, now: datetime | None = None,
+                  running_jobs: list[dict] | None = None) -> dict:
     """Evaluate every peak-fit check for one host; never mutates state."""
     from tools import host_fill
     facts = _fill_facts(row) if row else {}
+    if running_jobs is not None and "running_jobs" not in facts and "running_ram_headroom_gb" not in facts:
+        facts = {**facts, "running_jobs": running_jobs}
     kind = task_kind(task)
     project = str(task.get("project") or "")
     fp = footprints.peak(kind, name)
@@ -550,7 +618,9 @@ def evaluate_peak(name: str, row: dict | None, task: dict, policy: dict,
         disk_free = _finite_nonneg(facts.get("free_gb"))
     disk_total = _finite_nonneg(facts.get("disk_total_gb"))
     sens = host_fill.sensors(facts)
-    headroom_gb, headroom_basis = _running_ram_headroom(facts, name)
+    headroom_gb, headroom_basis = _running_ram_headroom(
+        facts, name, running=(row or {}).get("running"), now=now
+    )
 
     out = {
         "host": name,
@@ -756,8 +826,10 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
             or "override: spillover" in header(str(task.get("description") or "")).lower()
         )
     )
+    running_jobs_map = _running_jobs_by_host() if mode == "peak" else None
     ctx = dict(task=task, policy=policy, registry=registry, known_project=known_project,
-               now=now, pin=pin, reserve=reserve_exception, place_order=allowed, fit=mode)
+               now=now, pin=pin, reserve=reserve_exception, place_order=allowed, fit=mode,
+               running_jobs_by_host=running_jobs_map)
     if hosts_rows is not None:
         shaped = [_hub_shape(r, registry, now) for r in rows]
         pick = _decide(shaped, scope, **ctx)
@@ -801,7 +873,8 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
 
 def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, registry: dict,
             known_project: bool, now: datetime, pin: str | None, reserve: bool,
-            place_order: list[str] | None = None, fit: str = "percent") -> HostPick:
+            place_order: list[str] | None = None, fit: str = "percent",
+            running_jobs_by_host: dict[str, list[dict]] | None = None) -> HostPick:
     from tools import host_fill
     needs, project = parse_needs(task.get("description")), task.get("project")
     path_project = PH_ORG_PROJECT if task.get("role") == "project_head" else project
@@ -819,7 +892,8 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
                else _reject_reason(name, row, needs, path_project, known_project, now))
         if not why and name in configured:
             if fit == "peak":
-                ev = evaluate_peak(name, row, task, policy, pin, now=now)
+                rjobs = running_jobs_by_host.get(name) if running_jobs_by_host is not None else None
+                ev = evaluate_peak(name, row, task, policy, pin, now=now, running_jobs=rjobs)
                 peak_evals[name] = ev
                 why = ev["reason"]
                 if ev["cpu_exception"]:

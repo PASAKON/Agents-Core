@@ -29,6 +29,7 @@ def compare(
     rows = host_fill.collect() if hosts_rows is None else list(hosts_rows)
     shaped = [router._hub_shape(r, registry, now) for r in rows]
     task = {"id": None, "project": project, "role": role, "kind": kind}
+    running_jobs_map = router._running_jobs_by_host()
 
     pick_percent = router.pick_host(task, hosts_rows=shaped, now=now, reserve_exception=False, fit="percent")
     pick_peak = router.pick_host(task, hosts_rows=shaped, now=now, reserve_exception=False, fit="peak")
@@ -38,7 +39,8 @@ def compare(
         name = row["host"]
         facts = router._fill_facts(row)
         pct, highest, missing = host_fill.fill(facts, rounded=True)
-        ev = router.evaluate_peak(name, row, task, policy, pin=None, now=now)
+        rjobs = running_jobs_map.get(name) if running_jobs_map is not None else None
+        ev = router.evaluate_peak(name, row, task, policy, pin=None, now=now, running_jobs=rjobs)
         host_reports.append({
             "host": name,
             "percent": {

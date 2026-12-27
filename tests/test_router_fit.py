@@ -63,6 +63,7 @@ def isolated(monkeypatch, tmp_path):
     })
     monkeypatch.setattr(router.config, "project_path_for_host", lambda *args: "/fake")
     monkeypatch.setattr(router.config, "projects", lambda: {"demo": {}, "mooniex-agents": {}})
+    monkeypatch.setattr(router.db, "list_tasks", lambda **kwargs: [])
     monkeypatch.setattr(host_queue, "QUEUE_PATH", tmp_path / "queue.jsonl")
 
 
@@ -231,3 +232,81 @@ def test_host_fit_cli_side_by_side(monkeypatch, capsys):
     text = capsys.readouterr().out
     assert "percent -> contabo" in text
     assert "peak    -> winbox" in text
+
+
+def test_three_recent_code_jobs_push_fourth_off_contabo(monkeypatch):
+    one_min_ago = (NOW - timedelta(minutes=1)).isoformat()
+    twelve_min_ago = (NOW - timedelta(minutes=12)).isoformat()
+    calls = []
+
+    def fake_list_tasks(status=None, limit=500):
+        calls.append((status, limit))
+        return [
+            {"id": "t1", "host": "contabo", "project": "demo", "kind": "code", "spawned_at": one_min_ago},
+            {"id": "t2", "host": "contabo", "project": "demo", "kind": "code", "spawned_at": one_min_ago},
+            {"id": "t3", "host": "contabo", "project": "demo", "kind": "code", "spawned_at": one_min_ago},
+        ]
+
+    monkeypatch.setattr(router.db, "list_tasks", fake_list_tasks)
+    rows = [
+        _row("contabo", ram_free=4.0, ram_total=16.0, load_per_core=0.30, cpu_pct=30.0, running=3, max_workers=5),
+        _row("winbox", ram_free=12.0, ram_total=16.0, load_per_core=0.20, cpu_pct=20.0, running=0, max_workers=5),
+    ]
+    # Read once per pick (not once per host); 3 recent code jobs reserve 3 * 1.5 = 4.5 GB -> 4.0 - 4.5 - 1.5 = -2.0
+    pick = router.pick_host(
+        {"id": "t4", "project": "demo", "role": "developer", "kind": "text"},
+        hosts_rows=rows, now=NOW, fit="peak",
+    )
+    assert len(calls) == 1
+    assert pick.host == "winbox"
+    assert "RAM after peak" in pick.rejected["contabo"]
+
+    # Jobs older than 10 min reserve half peak (0.75 GB each)
+    ev = router.evaluate_peak(
+        "contabo",
+        _row("contabo", ram_free=4.0, ram_total=16.0, running=2, max_workers=5),
+        {"id": "t5", "project": "demo", "role": "developer", "kind": "text"},
+        router.settings(),
+        now=NOW,
+        running_jobs=[
+            {"kind": "code", "spawned_at": twelve_min_ago},
+            {"kind": "code", "spawned_at": twelve_min_ago},
+        ],
+    )
+    assert ev["ram_headroom_gb"] == 1.5
+    assert ev["ram_headroom_basis"] == "jobs"
+    assert ev["ram_after_gb"] == 2.0
+    assert ev["fits"] is True
+
+
+def test_hub_read_failure_falls_back_to_count_and_percent_unchanged(monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("hub unreachable")
+
+    monkeypatch.setattr(router.db, "list_tasks", boom)
+    rows = [
+        _row("contabo", ram_free=4.0, ram_total=16.0, load_per_core=0.30, cpu_pct=30.0, running=2, max_workers=5),
+        _row("winbox", ram_free=12.0, ram_total=16.0, load_per_core=0.20, cpu_pct=20.0, running=0, max_workers=5),
+    ]
+    # Peak mode: hub read fails -> 2 * 1.5 (default peak) = 3.0 GB headroom -> 4.0 - 3.0 - 0.5 = 0.5 < 1.0 -> winbox
+    ev = router.evaluate_peak(
+        "contabo", rows[0], {"id": "t1", "project": "demo", "role": "developer", "kind": "text"},
+        router.settings(), now=NOW,
+    )
+    assert ev["ram_headroom_gb"] == 3.0
+    assert ev["ram_headroom_basis"] == "count"
+    assert ev["fits"] is False
+
+    pick_peak = router.pick_host(
+        {"id": "t1", "project": "demo", "role": "developer", "kind": "text"},
+        hosts_rows=rows, now=NOW, fit="peak",
+    )
+    assert pick_peak.host == "winbox"
+    assert "RAM after peak 0.50 GB" in pick_peak.rejected["contabo"]
+
+    # Percent mode: ignores hub running_jobs entirely and gives the same pick as before (contabo)
+    pick_pct = router.pick_host(
+        {"id": "t1", "project": "demo", "role": "developer", "kind": "text"},
+        hosts_rows=rows, now=NOW, fit="percent",
+    )
+    assert pick_pct.host == "contabo"
