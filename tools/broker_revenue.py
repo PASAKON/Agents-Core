@@ -154,6 +154,10 @@ class RouteRefused(ValueError):
     """Raised when a URL is forbidden or outside the read-only report allowlist."""
 
 
+class PeriodNotApplied(Exception):
+    """Raised when the report period picker could not be confirmed or generated."""
+
+
 def parse_month(month: str) -> tuple[int, int]:
     """Validate YYYY-MM and return (year, month)."""
     m = MONTH_RE.fullmatch((month or "").strip())
@@ -316,7 +320,7 @@ class _ReportHTMLParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.metrics: dict[str, str] = {}
         self.pairs: list[tuple[str, str]] = []
-        self.input_values: list[str] = []
+        self.row_dates: list[str] = []
         self._in_ignored = 0
         self._cur_metric: str | None = None
         self._metric_buf: list[str] = []
@@ -346,11 +350,6 @@ class _ReportHTMLParser(HTMLParser):
             return
         if self._in_ignored:
             return
-
-        if t == "input":
-            val = _norm_text(attr_map.get("value", ""))
-            if val:
-                self.input_values.append(val)
 
         metric_name = attr_map.get("data-metric") or attr_map.get("data-field")
         if metric_name:
@@ -404,6 +403,14 @@ class _ReportHTMLParser(HTMLParser):
                     self._body_rows.append(self._cur_row)
                     if len(self._cur_row) == 2:
                         self.pairs.append((self._cur_row[0], self._cur_row[1]))
+                    first = _norm_label(self._cur_row[0]) if self._cur_row else ""
+                    if first not in ("total", "summary", "รวม", "ยอดรวม", "data as of", "as of", "updated", "ข้อมูล ณ วันที่", "อัปเดตล่าสุด"):
+                        for cell in self._cur_row:
+                            if parse_period_range(cell) != (None, None):
+                                continue
+                            iso_d = parse_as_of_date(cell)
+                            if iso_d is not None:
+                                self.row_dates.append(iso_d)
             self._in_row = False
             self._cur_row = []
         elif t == "dt" and self._in_dt:
@@ -494,21 +501,29 @@ def _empty_result(reason: str, *, period_from: str | None = None, period_to: str
     }
 
 
-def _extract_period(parser: _ReportHTMLParser, raw: dict[str, str]) -> tuple[str | None, str | None]:
+def _extract_period(
+    parser: _ReportHTMLParser,
+    raw: dict[str, str],
+    *,
+    month: str | None = None,
+) -> tuple[str | None, str | None, bool]:
+    """Read period from rendered report metadata/labels (never filled <input> boxes).
+
+    Returns (period_from, period_to, from_rows). When no explicit period banner is
+    present and row dates exist, returns (min_row_date, max_row_date, True).
+    """
     p_from = parse_as_of_date(parser.metrics.get("period_from"))
     p_to = parse_as_of_date(parser.metrics.get("period_to"))
     if p_from and p_to:
-        return p_from, p_to
-    candidates = [
-        parser.metrics.get("period"),
-        raw.get("period"),
-        *parser.input_values,
-    ]
-    for cand in candidates:
+        return p_from, p_to, False
+    for cand in (parser.metrics.get("period"), raw.get("period")):
         f_iso, t_iso = parse_period_range(cand)
         if f_iso and t_iso:
-            return f_iso, t_iso
-    return p_from, p_to
+            return f_iso, t_iso, False
+    if parser.row_dates:
+        ordered = sorted(parser.row_dates)
+        return ordered[0], ordered[-1], True
+    return p_from, p_to, False
 
 
 def parse_broker_html(
@@ -552,7 +567,11 @@ def parse_broker_html(
         if field and field not in raw:
             raw[field] = value
 
-    period_from, period_to = observed_period if observed_period is not None else _extract_period(parser, raw)
+    if observed_period is not None:
+        period_from, period_to = observed_period
+        period_from_rows = False
+    else:
+        period_from, period_to, period_from_rows = _extract_period(parser, raw, month=month)
     as_of = parse_as_of_date(raw.get("data_as_of"))
 
     if month is not None:
@@ -571,7 +590,12 @@ def parse_broker_html(
                     "net_after_rebate_usd": "period_not_found",
                 },
             }
-        if (period_from, period_to) != (exp_from, exp_to):
+        period_ok = (
+            (exp_from <= period_from and period_to <= exp_to)
+            if period_from_rows
+            else ((period_from, period_to) == (exp_from, exp_to))
+        )
+        if not period_ok:
             return {
                 "gross_commission_usd": None,
                 "rebate_paid_usd": None,
@@ -669,30 +693,70 @@ def _ssh_tunnel(host_alias: str, local_port: int, remote_port: int) -> Iterator[
             proc.kill()
 
 
-def _apply_xm_period(page: Any, broker_cfg: dict[str, Any], period_from: str, period_to: str) -> tuple[str | None, str | None]:
-    """Set XM custom period picker (per BROWSER_OPERATOR_Knowledge_XmPartners) and read it back."""
+def _report_snapshot(page: Any) -> str:
+    """Read a lightweight snapshot of the rendered report table/summary text (never logged)."""
+    try:
+        return str(page.evaluate(
+            "()=>{const el=document.querySelector('table, .report-summary, .period-picker-filter__display');"
+            "return el?el.innerText:'';}"
+        ) or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _wait_for_report_change(page: Any, before_sig: str, *, timeout_ms: int = 15000, poll_ms: int = 250) -> bool:
+    """Wait until rendered report text changes after clicking generate (bounded poll)."""
+    elapsed = 0
+    while elapsed < timeout_ms:
+        page.wait_for_timeout(poll_ms)
+        elapsed += poll_ms
+        if _report_snapshot(page) != before_sig:
+            return True
+    return False
+
+
+def _apply_xm_period(page: Any, broker_cfg: dict[str, Any], period_from: str, period_to: str) -> tuple[str | None, str | None] | None:
+    """Set XM custom period picker and wait for the rendered report to update.
+
+    Raises PeriodNotApplied if the confirm or generate button is missing. Never
+    reads the filled input box back as proof of the rendered period: returns the
+    picker's freshly-located display label if it holds a date range, else None
+    so parse_broker_html checks the rendered report period or row dates.
+    """
     custom_val = str(broker_cfg.get("custom_period_value") or "3")
     d1, d2 = _iso_to_dmy(period_from), _iso_to_dmy(period_to)
     target_range = f"{d1} - {d2}"
+    before_sig = _report_snapshot(page)
+
     page.select_option("select.period-picker-filter__display", custom_val)
-    page.wait_for_timeout(600)
+    page.wait_for_timeout(300)
     date_input = page.locator("ux-dialog input, input.form-control.au-target").first
     date_input.fill(target_range)
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(200)
+
     confirm = page.locator("button.period-modal-decision-holder__button--confirm")
-    if confirm.count() > 0:
-        confirm.first.click()
-        page.wait_for_timeout(500)
+    if confirm.count() == 0:
+        raise PeriodNotApplied("period_not_applied")
+    confirm.first.click()
+    page.wait_for_timeout(300)
+
     gen = page.locator('button:has-text("สร้างรายงาน")')
-    if gen.count() > 0:
-        gen.first.click()
-        page.wait_for_timeout(4000)
-    readback = ""
+    if gen.count() == 0:
+        raise PeriodNotApplied("period_not_applied")
+    gen.first.click()
+
+    if not _wait_for_report_change(page, before_sig):
+        raise PeriodNotApplied("period_not_applied")
+
+    # Freshly locate a rendered period summary/label (never the input we filled).
     try:
-        readback = str(date_input.input_value() or "")
+        label_text = str(page.locator("[data-metric='period'], .period-picker-label, .report-period").first.inner_text() or "")
     except Exception:  # noqa: BLE001
-        readback = ""
-    return parse_period_range(readback)
+        label_text = ""
+    f_iso, t_iso = parse_period_range(label_text)
+    if f_iso and t_iso:
+        return f_iso, t_iso
+    return None
 
 
 def _default_browser_fetcher(
@@ -779,6 +843,8 @@ def collect_broker(
             )
     except LoginNeeded:
         raise
+    except PeriodNotApplied:
+        return _empty_result("period_not_applied")
     except RouteRefused as exc:
         return _empty_result(str(exc) or "route_refused")
     except Exception as exc:  # noqa: BLE001 -- return fixed code, never page text or secrets

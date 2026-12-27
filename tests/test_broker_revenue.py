@@ -16,7 +16,7 @@ XM_OK_HTML = """
 <html><head><title>Trader Transactions</title></head><body>
   <div>Client Name: Somchai SecretPerson</div>
   <div>MT5 ID: 99887766</div>
-  <input class="form-control" value="01/12/2026 - 31/12/2026" />
+  <div data-metric="period">01/12/2026 - 31/12/2026</div>
   <table>
     <tr><td>แอฟฟิลิเอตคอมฯ</td><td>$1,234.56</td></tr>
     <tr><td>ค่าคอมรีเบตสำหรับนักเทรด</td><td>$234.56</td></tr>
@@ -28,11 +28,36 @@ XM_OK_HTML = """
 
 XM_WRONG_MONTH_HTML = """
 <html><head><title>Trader Transactions</title></head><body>
-  <input class="form-control" value="01/11/2026 - 30/11/2026" />
+  <input class="form-control" value="01/12/2026 - 31/12/2026" />
+  <div data-metric="period">01/11/2026 - 30/11/2026</div>
   <table>
     <tr><td>แอฟฟิลิเอตคอมฯ</td><td>$9,999.00</td></tr>
     <tr><td>ค่าคอมรีเบตสำหรับนักเทรด</td><td>$999.00</td></tr>
     <tr><td>ข้อมูล ณ วันที่</td><td>2026-12-01</td></tr>
+  </table>
+</body></html>
+"""
+
+XM_INPUT_RIGHT_ROWS_WRONG_HTML = """
+<html><head><title>Trader Transactions</title></head><body>
+  <input class="form-control" value="01/12/2026 - 31/12/2026" />
+  <table>
+    <tr><td>แอฟฟิลิเอตคอมฯ</td><td>$9,999.00</td></tr>
+    <tr><td>ค่าคอมรีเบตสำหรับนักเทรด</td><td>$999.00</td></tr>
+    <tr><td>Trade Close</td><td>15/11/2026</td></tr>
+    <tr><td>ข้อมูล ณ วันที่</td><td>2026-12-01</td></tr>
+  </table>
+</body></html>
+"""
+
+XM_ROWS_INSIDE_MONTH_HTML = """
+<html><head><title>Trader Transactions</title></head><body>
+  <table>
+    <tr><td>แอฟฟิลิเอตคอมฯ</td><td>$400.00</td></tr>
+    <tr><td>ค่าคอมรีเบตสำหรับนักเทรด</td><td>$100.00</td></tr>
+    <tr><td>Trade Close</td><td>05/12/2026</td></tr>
+    <tr><td>Trade Close</td><td>20/12/2026</td></tr>
+    <tr><td>ข้อมูล ณ วันที่</td><td>2026-12-27</td></tr>
   </table>
 </body></html>
 """
@@ -64,7 +89,7 @@ EXNESS_BARE_LABELS_HTML = """
 
 XM_PARTIAL_HTML = """
 <html><head><title>Report</title></head><body>
-  <input class="form-control" value="01/12/2026 - 31/12/2026" />
+  <div data-metric="period">01/12/2026 - 31/12/2026</div>
   <table>
     <tr><td>Affiliate Commission</td><td>$250.00</td></tr>
     <tr><td>Trader Rebate</td><td></td></tr>
@@ -129,6 +154,103 @@ def test_wrong_month_returns_null_with_period_mismatch():
     )
     assert no_period["gross_commission_usd"] is None
     assert no_period["reasons"]["gross_commission_usd"] == "period_not_found"
+
+
+def test_input_holds_right_month_but_report_rows_wrong_month_returns_null():
+    # Filled input says Dec, but table row date is Nov -> must return null with period_mismatch
+    res = br.parse_broker_html(
+        "xm",
+        XM_INPUT_RIGHT_ROWS_WRONG_HTML,
+        url="https://mypartners.xm.com/#/reports/traders-trades",
+        month="2026-12",
+    )
+    assert res["gross_commission_usd"] is None
+    assert res["rebate_paid_usd"] is None
+    assert res["net_after_rebate_usd"] is None
+    assert res["period_from"] == "2026-11-15"
+    assert res["period_to"] == "2026-11-15"
+    assert res["reasons"]["gross_commission_usd"] == "period_mismatch"
+
+    # When no banner exists and all row dates fall inside the month -> accepted
+    ok = br.parse_broker_html(
+        "xm",
+        XM_ROWS_INSIDE_MONTH_HTML,
+        url="https://mypartners.xm.com/#/reports/traders-trades",
+        month="2026-12",
+    )
+    assert ok["gross_commission_usd"] == 400.0
+    assert ok["rebate_paid_usd"] == 100.0
+    assert ok["net_after_rebate_usd"] == 300.0
+    assert ok["period_from"] == "2026-12-05"
+    assert ok["period_to"] == "2026-12-20"
+
+
+def test_xm_missing_generate_or_confirm_button_returns_period_not_applied():
+    class _FakeLoc:
+        def __init__(self, n: int, on_click=None):
+            self._n = n
+            self._on_click = on_click
+            self.first = self
+
+        def count(self) -> int:
+            return self._n
+
+        def fill(self, value: str) -> None:
+            pass
+
+        def click(self) -> None:
+            if self._on_click:
+                self._on_click()
+
+        def inner_text(self) -> str:
+            return ""
+
+    class _FakePage:
+        def __init__(self, *, confirm_count: int = 1, gen_count: int = 1):
+            self._confirm = confirm_count
+            self._gen = gen_count
+            self._snap = "before"
+
+        def select_option(self, sel: str, val: str) -> None:
+            pass
+
+        def wait_for_timeout(self, ms: int) -> None:
+            pass
+
+        def evaluate(self, js: str) -> str:
+            return self._snap
+
+        def locator(self, sel: str) -> _FakeLoc:
+            if "confirm" in sel:
+                return _FakeLoc(self._confirm)
+            if "สร้างรายงาน" in sel:
+                return _FakeLoc(self._gen, on_click=lambda: setattr(self, "_snap", "after"))
+            return _FakeLoc(1)
+
+    with pytest.raises(br.PeriodNotApplied):
+        br._apply_xm_period(_FakePage(confirm_count=0), {"custom_period_value": "3"}, "2026-12-01", "2026-12-31")
+    with pytest.raises(br.PeriodNotApplied):
+        br._apply_xm_period(_FakePage(gen_count=0), {"custom_period_value": "3"}, "2026-12-01", "2026-12-31")
+
+    # End-to-end through collect_broker -> null money fields with 'period_not_applied'
+    @contextmanager
+    def fake_lock(key, purpose):
+        yield
+
+    def fake_raise(broker, cfg, month):
+        raise br.PeriodNotApplied("period_not_applied")
+
+    out = br.collect_broker(
+        "xm",
+        br.load_config()["brokers"]["xm"],
+        "2026-12",
+        lock_factory=fake_lock,
+        browser_fetcher=fake_raise,
+    )
+    assert out["gross_commission_usd"] is None
+    assert out["rebate_paid_usd"] is None
+    assert out["net_after_rebate_usd"] is None
+    assert out["reasons"]["gross_commission_usd"] == "period_not_applied"
 
 
 def test_parse_exness_computes_net_and_flags_mismatch():
