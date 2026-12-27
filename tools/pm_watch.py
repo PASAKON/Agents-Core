@@ -389,10 +389,16 @@ def _write_pm_claim(
     inbox_dir.mkdir(parents=True, exist_ok=True)
 
     claim_path = locks_dir / f"{PM_ROLE}-{sid}.paseo"
+    if claim_path.is_file() and not claim_path.is_symlink():
+        try:
+            os.chmod(claim_path, 0o644)
+        except OSError:
+            pass
     tmp_claim = claim_path.with_suffix(".paseo.tmp")
-    fd_c = os.open(tmp_claim, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd_c = os.open(tmp_claim, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
         fh.write(f"{agent_id}\n")
+    os.chmod(tmp_claim, 0o644)
     os.replace(tmp_claim, claim_path)
 
     meta_path = locks_dir / f"{PM_ROLE}-{sid}.meta.json"

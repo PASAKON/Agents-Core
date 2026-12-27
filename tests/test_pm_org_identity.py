@@ -251,3 +251,55 @@ def test_pm_watch_sets_org_sid_and_session_env_for_pm_room(tmp_path: Path) -> No
     assert f"CXO_SESSION_ID={PM_SID}" in run_cmd
     assert f"org.sid={PM_SID}" in run_cmd
     assert f"org.session_id={PM_SID}" in run_cmd
+
+    claim_file = tmp_path / "locks" / f"{PM_ROLE}-{PM_SID}.paseo"
+    meta_file = tmp_path / "locks" / f"{PM_ROLE}-{PM_SID}.meta.json"
+    assert (claim_file.stat().st_mode & 0o777) == 0o644
+    assert (meta_file.stat().st_mode & 0o777) == 0o600
+
+    # Existing 0600 claim must be corrected to 0644 on next alive pass; meta stays 0600.
+    import os
+    os.chmod(claim_file, 0o600)
+    assert (claim_file.stat().st_mode & 0o777) == 0o600
+
+    def alive_run(*args: str, timeout: float = 30) -> Any:
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                '[{"id": "cos-agent-1", "workspaceId": "ws-cos", "labels": {"org.role": "coo"}},'
+                ' {"id": "pm-agent-99", "workspaceId": "ws-cos", "labels": {"org.role": "project_manager"}}]'
+            ),
+            stderr="",
+        )
+
+    res2 = pm_watch.ensure_pm_shadow_tab(
+        paseo_run=alive_run,
+        coo_state_loader=lambda: {"agent": "cos-agent-1"},
+        locks_dir=tmp_path / "locks",
+        sid=PM_SID,
+        dry_run=False,
+    )
+    assert res2["action"] == "alive"
+    assert (claim_file.stat().st_mode & 0o777) == 0o644
+    assert (meta_file.stat().st_mode & 0o777) == 0o600
+
+
+def test_send_to_pm_reports_unreadable_claim_honestly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_identity_env(monkeypatch)
+    locks = tmp_path / "locks"
+    claim = _write_claim(locks, PM_SID)
+    monkeypatch.setattr(agent_transport, "LOCKS_DIR", locks)
+    monkeypatch.setattr(send_to_cxo, "LOCKS_DIR", locks)
+    monkeypatch.setenv("CXO_ROLE", "coo")
+    monkeypatch.setenv("CXO_SESSION_ID", "f00dbabe")
+
+    orig_read_text = Path.read_text
+
+    def deny_read(self: Path, *a: Any, **kw: Any) -> str:
+        if self == claim:
+            raise PermissionError("Permission denied")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", deny_read)
+    with pytest.raises(ValueError, match="unreadable"):
+        send_to_cxo.send(PM_ROLE, "ping from cos")

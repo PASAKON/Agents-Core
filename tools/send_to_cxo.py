@@ -1050,7 +1050,14 @@ def _send_to_pm(sid: str | None, message: str, sender: str | None = None, *,
                 prio: str | None = None) -> str:
     """Queue a letter in the live `project_manager` inbox and wake its Paseo room."""
     target_sid = sid or _active_session_id(PM_ROLE)
-    if not target_sid or not agent_transport._trusted_pm_claim(target_sid, LOCKS_DIR):
+    if not target_sid:
+        raise ValueError(f"no active {PM_ROLE} session found")
+    claim_status = agent_transport._pm_claim_status(target_sid, LOCKS_DIR)
+    if claim_status == "unreadable":
+        raise ValueError(
+            f"{PM_ROLE} claim {PM_ROLE}-{target_sid}.paseo is unreadable (check permissions)"
+        )
+    if claim_status != "valid":
         raise ValueError(f"no active {PM_ROLE} session found")
     sender_identity = current_identity()
     authorize(sender_identity, PM_ROLE, target_sid, spawning=False)

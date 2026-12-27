@@ -91,21 +91,32 @@ def _is_pm_env() -> bool:
     return (os.environ.get("CXO_ROLE") or "").strip().lower() == PM_ROLE
 
 
-def _trusted_pm_claim(sid: str, locks_dir: Path | None = None) -> bool:
-    """True only when `project_manager-<sid>.paseo` is a non-symlink, trusted, non-empty claim."""
+def _pm_claim_status(sid: str, locks_dir: Path | None = None) -> str:
+    """Return 'valid' | 'missing' | 'invalid_sid' | 'symlink' | 'untrusted' | 'empty' | 'unreadable'."""
     if not _PM_SID_RE.fullmatch(sid or ""):
-        return False
+        return "invalid_sid"
     base = locks_dir if locks_dir is not None else LOCKS_DIR
     claim = base / f"{PM_ROLE}-{sid}.paseo"
     try:
-        if claim.is_symlink() or not claim.is_file():
-            return False
+        if claim.is_symlink():
+            return "symlink"
+        if not claim.exists():
+            return "missing"
+        if not claim.is_file():
+            return "unreadable"
         geteuid = getattr(os, "geteuid", None)
         if geteuid is not None and claim.stat().st_uid not in (0, geteuid()):
-            return False
-        return bool(claim.read_text(encoding="utf-8").strip())
+            return "untrusted"
+        return "valid" if claim.read_text(encoding="utf-8").strip() else "empty"
+    except PermissionError:
+        return "unreadable"
     except OSError:
-        return False
+        return "unreadable"
+
+
+def _trusted_pm_claim(sid: str, locks_dir: Path | None = None) -> bool:
+    """True only when `project_manager-<sid>.paseo` is a non-symlink, trusted, non-empty claim."""
+    return _pm_claim_status(sid, locks_dir) == "valid"
 
 
 # The CEO is never the default. A process whose env named no session used to
