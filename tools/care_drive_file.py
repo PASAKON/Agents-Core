@@ -424,10 +424,11 @@ def _atomic_write_queue(path: Path, jobs: list[dict[str, Any]]) -> None:
         raise
 
 
-def _queue_sidecars(qpath: Path) -> tuple[Path, Path, Path]:
-    """Return `(lock_path, inflight_path, failed_path)` sharing one lock file."""
+def _queue_sidecars(qpath: Path) -> tuple[Path, Path, Path, Path]:
+    """Return `(lock_path, drain_lock_path, inflight_path, failed_path)`."""
     return (
         qpath.with_suffix(".lock"),
+        qpath.with_suffix(".drain.lock"),
         qpath.with_suffix(".inflight.jsonl"),
         qpath.with_suffix(".failed.jsonl"),
     )
@@ -502,7 +503,7 @@ def enqueue_care_media(
         "attempts": 0,
     }
     qpath = Path(queue_path)
-    lock_path, _, _ = _queue_sidecars(qpath)
+    lock_path, _, _, _ = _queue_sidecars(qpath)
     _ensure_private_file(lock_path)
     with lock_path.open("a+", encoding="utf-8") as lfh:
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
@@ -556,30 +557,24 @@ def maybe_file_care_media(
         return None
 
 
-def drain_care_drive_queue(
+def _drain_care_drive_queue_locked(
     *,
-    queue_path: Path = DEFAULT_QUEUE_PATH,
-    dry_run: bool = True,
-    drive: DriveOps | None = None,
-    customers_folder_id: str | None = None,
-    max_jobs: int = 20,
-    max_attempts: int = MAX_QUEUE_ATTEMPTS,
-    log_fn: Callable[[str], None] | None = None,
+    qpath: Path,
+    lock_path: Path,
+    inflight_path: Path,
+    failed_path: Path,
+    dry_run: bool,
+    drive: DriveOps | None,
+    customers_folder_id: str | None,
+    max_jobs: int,
+    max_attempts: int,
+    log_fn: Callable[[str], None] | None,
 ) -> dict[str, Any]:
-    """Process queued care Drive uploads outside the send/read path.
-
-    1. Shares `qpath.with_suffix('.lock')` with `enqueue_care_media` so no job is ever lost across `os.replace`.
-    2. Recovers any leftover `inflight` jobs from a prior crash and moves the active batch to
-       `drive-queue.inflight.jsonl` (0600) before releasing the lock for slow Drive uploads.
-    3. Writes malformed lines and jobs exceeding `max_attempts` (or missing files) to
-       `drive-queue.failed.jsonl` (0600); `ok` stays False whenever any failed entries exist.
-    """
-    qpath = Path(queue_path)
-    lock_path, inflight_path, failed_path = _queue_sidecars(qpath)
     if not qpath.is_file() and not inflight_path.is_file():
         failed_total = _count_nonempty_lines(failed_path)
         return {
             "ok": failed_total == 0,
+            "busy": False,
             "dry_run": dry_run,
             "processed": 0,
             "succeeded": 0,
@@ -680,6 +675,7 @@ def drain_care_drive_queue(
     failed_total = _count_nonempty_lines(failed_path) + (malformed_count if dry_run else 0)
     return {
         "ok": failed_total == 0 and len(failed_jobs) == 0 and len(retry_jobs) == 0 and malformed_count == 0,
+        "busy": False,
         "dry_run": dry_run,
         "processed": len(batch),
         "succeeded": succeeded,
@@ -687,6 +683,56 @@ def drain_care_drive_queue(
         "failed": len(failed_jobs) + malformed_count,
         "failed_total": failed_total,
     }
+
+
+def drain_care_drive_queue(
+    *,
+    queue_path: Path = DEFAULT_QUEUE_PATH,
+    dry_run: bool = True,
+    drive: DriveOps | None = None,
+    customers_folder_id: str | None = None,
+    max_jobs: int = 20,
+    max_attempts: int = MAX_QUEUE_ATTEMPTS,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Process queued care Drive uploads outside the send/read path.
+
+    Holds a dedicated `drive-queue.drain.lock` (`LOCK_EX | LOCK_NB`) for the entire drain so two
+    drains never overlap on `inflight`. When already held, returns immediately with `busy: True`
+    and touches nothing.
+    """
+    qpath = Path(queue_path)
+    lock_path, drain_lock_path, inflight_path, failed_path = _queue_sidecars(qpath)
+    _ensure_private_file(drain_lock_path)
+    with drain_lock_path.open("a+", encoding="utf-8") as dfh:
+        try:
+            fcntl.flock(dfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {
+                "ok": True,
+                "busy": True,
+                "dry_run": dry_run,
+                "processed": 0,
+                "succeeded": 0,
+                "requeued": 0,
+                "failed": 0,
+                "failed_total": _count_nonempty_lines(failed_path),
+            }
+        try:
+            return _drain_care_drive_queue_locked(
+                qpath=qpath,
+                lock_path=lock_path,
+                inflight_path=inflight_path,
+                failed_path=failed_path,
+                dry_run=dry_run,
+                drive=drive,
+                customers_folder_id=customers_folder_id,
+                max_jobs=max_jobs,
+                max_attempts=max_attempts,
+                log_fn=log_fn,
+            )
+        finally:
+            fcntl.flock(dfh.fileno(), fcntl.LOCK_UN)
 
 
 def parse_row_json(row: dict[str, Any], default_kind: str = "media") -> tuple[str, str, list[FilingItem]]:

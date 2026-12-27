@@ -119,7 +119,7 @@ def test_drain_queue_succeeds_retries_and_moves_failures_to_failed_jsonl_without
     monkeypatch.setattr(cdf, "file_care_media", fail_once)
     r1 = cdf.drain_care_drive_queue(queue_path=qpath, dry_run=False, max_attempts=2, log_fn=logs.append)
     assert r1 == {
-        "ok": False, "dry_run": False, "processed": 1, "succeeded": 0,
+        "ok": False, "busy": False, "dry_run": False, "processed": 1, "succeeded": 0,
         "requeued": 1, "failed": 0, "failed_total": 0,
     }
     assert inflight_path.read_text(encoding="utf-8").strip() == ""
@@ -129,7 +129,7 @@ def test_drain_queue_succeeds_retries_and_moves_failures_to_failed_jsonl_without
     # Second live attempt fails -> written to 0600 .failed.jsonl (never dropped silently)
     r2 = cdf.drain_care_drive_queue(queue_path=qpath, dry_run=False, max_attempts=2, log_fn=logs.append)
     assert r2 == {
-        "ok": False, "dry_run": False, "processed": 1, "succeeded": 0,
+        "ok": False, "busy": False, "dry_run": False, "processed": 1, "succeeded": 0,
         "requeued": 0, "failed": 1, "failed_total": 1,
     }
     assert qpath.read_text(encoding="utf-8").strip() == ""
@@ -196,6 +196,41 @@ def test_drain_recovers_inflight_after_crash_and_quarantines_malformed_lines(mon
     assert inflight_path.read_text(encoding="utf-8").strip() == ""
     assert (os.stat(failed_path).st_mode & 0o777) == 0o600
     assert "malformed_raw" in failed_path.read_text(encoding="utf-8")
+
+
+def test_second_drain_during_upload_returns_busy_and_touches_nothing(monkeypatch, tmp_path):
+    f1 = tmp_path / "slip1.jpg"
+    f2 = tmp_path / "slip2.jpg"
+    f1.write_bytes(b"1")
+    f2.write_bytes(b"2")
+    qpath = tmp_path / "queue.jsonl"
+    inflight_path = qpath.with_suffix(".inflight.jsonl")
+    cdf.enqueue_care_media(customer_id="U111111", display_name="One", paths=[f1], caller="ingest", queue_path=qpath)
+    cdf.enqueue_care_media(customer_id="U222222", display_name="Two", paths=[f2], caller="ingest", queue_path=qpath)
+
+    filed = []
+    second_result = []
+    snapshots = {}
+
+    def upload_with_overlapping_drain(**kw):
+        filed.append(str(kw["items"][0].local_path))
+        if len(filed) == 1:
+            q_before = qpath.read_text(encoding="utf-8")
+            inf_before = inflight_path.read_text(encoding="utf-8")
+            second_result.append(cdf.drain_care_drive_queue(queue_path=qpath, dry_run=False, max_jobs=10))
+            snapshots["q_same"] = qpath.read_text(encoding="utf-8") == q_before
+            snapshots["inf_same"] = inflight_path.read_text(encoding="utf-8") == inf_before
+        return {"ok": True}
+
+    monkeypatch.setattr(cdf, "file_care_media", upload_with_overlapping_drain)
+    first = cdf.drain_care_drive_queue(queue_path=qpath, dry_run=False, max_jobs=1)
+    assert first["busy"] is False and first["succeeded"] == 1
+    assert len(second_result) == 1
+    assert second_result[0]["busy"] is True
+    assert second_result[0]["processed"] == 0
+    assert second_result[0]["succeeded"] == 0
+    assert snapshots == {"q_same": True, "inf_same": True}
+    assert filed == [str(f1)]
 
 
 def test_care_inbox_calls_ingest_hook_with_saved_files_only(monkeypatch, tmp_path):
