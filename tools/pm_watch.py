@@ -46,6 +46,7 @@ CADENCE_STEADY_MIN = 90
 CADENCE_WAITING_MIN = 240
 CADENCE_IDLE_MIN = 480
 REVIEW_EVERY_S = CADENCE_IDLE_MIN * 60
+NUDGE_INTERVAL_MIN = 240  # 4h between reminders per task (>= CADENCE_URGENT_MIN)
 
 PM_ROLE = "project_manager"
 PM_TITLE = "🌐 PM (📋: Project Manager)"
@@ -192,6 +193,7 @@ def _empty_metrics() -> dict[str, Any]:
         "ticks_total": 0,
         "skipped_0llm": 0,
         "wakes_llm": {},
+        "nudge_wakes": {},
     }
 
 
@@ -208,6 +210,12 @@ def read_watch_metrics(path: Path) -> dict[str, Any]:
     out["skipped_0llm"] = int(raw.get("skipped_0llm") or 0)
     wakes = raw.get("wakes_llm")
     out["wakes_llm"] = {str(k): int(v) for k, v in wakes.items() if isinstance(v, (int, float))} if isinstance(wakes, dict) else {}
+    nudge_wakes = raw.get("nudge_wakes")
+    out["nudge_wakes"] = (
+        {str(k): str(v) for k, v in nudge_wakes.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(nudge_wakes, dict)
+        else {}
+    )
     return out
 
 
@@ -221,10 +229,20 @@ def write_watch_metrics(path: Path, data: Mapping[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def count_nudges_due(tasks: Sequence[Mapping[str, Any]], *, now: datetime | str | None = None) -> int:
-    """Count open active tasks due within 6h/overdue that still have nudges remaining."""
+def due_nudge_task_ids(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime | str | None = None,
+    nudge_wakes: Mapping[str, str] | None = None,
+    interval_min: int = NUDGE_INTERVAL_MIN,
+) -> list[str]:
+    """Sorted `pm_id`s of active tasks due within 6h/overdue, with nudges left,
+    whose `last_nudge_at` is empty or older than `interval_min` and that have not
+    already woken PM for a nudge within the same interval."""
     ref_now = _to_utc(now) or utc_now()
-    count = 0
+    interval_s = max(CADENCE_URGENT_MIN, int(interval_min)) * 60
+    wakes = nudge_wakes or {}
+    due_ids: list[str] = []
     for t in tasks:
         state = str(t.get("state") or "")
         if state in INACTIVE_STATES or state in ("waiting_ceo", "stale_escalated"):
@@ -232,18 +250,37 @@ def count_nudges_due(tasks: Sequence[Mapping[str, Any]], *, now: datetime | str 
         if int(t.get("nudge_count") or 0) >= MAX_NUDGES:
             continue
         due_dt = _to_utc(t.get("due_at"))
-        if due_dt is not None and (due_dt - ref_now).total_seconds() <= 6 * 3600:
-            count += 1
-    return count
+        if due_dt is None or (due_dt - ref_now).total_seconds() > 6 * 3600:
+            continue
+        last_nudge_dt = _to_utc(t.get("last_nudge_at"))
+        if last_nudge_dt is not None and (ref_now - last_nudge_dt).total_seconds() < interval_s:
+            continue
+        pm_id = str(t.get("pm_id") or "")
+        last_wake_dt = _to_utc(wakes.get(pm_id)) if pm_id else None
+        if last_wake_dt is not None and (ref_now - last_wake_dt).total_seconds() < interval_s:
+            continue
+        if pm_id:
+            due_ids.append(pm_id)
+    return sorted(set(due_ids))
+
+
+def count_nudges_due(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime | str | None = None,
+    nudge_wakes: Mapping[str, str] | None = None,
+    interval_min: int = NUDGE_INTERVAL_MIN,
+) -> int:
+    """Count open active tasks truly due for a nudge right now."""
+    return len(due_nudge_task_ids(tasks, now=now, nudge_wakes=nudge_wakes, interval_min=interval_min))
 
 
 def compute_watch_digest(
     tasks: Sequence[Mapping[str, Any]],
     *,
-    imported: int = 0,
-    nudges_due: int = 0,
+    nudges_due_ids: Sequence[str] = (),
 ) -> str:
-    """Stable SHA-256 over open tasks (pm_id, state, pct, priority_rank, due_at) + imported + nudges_due."""
+    """Stable SHA-256 over open tasks (pm_id, state, pct, priority_rank, due_at) + sorted nudges_due_ids."""
     open_rows = sorted(
         (
             str(t.get("pm_id") or ""),
@@ -257,8 +294,7 @@ def compute_watch_digest(
     )
     payload = {
         "open": open_rows,
-        "imported": int(imported),
-        "nudges_due": int(nudges_due),
+        "nudges_due_ids": sorted({str(pid) for pid in nudges_due_ids if pid}),
     }
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -705,11 +741,13 @@ def run_tick(
         "ticks_total": int(watch.get("ticks_total") or 0) + 1,
         "skipped_0llm": int(watch.get("skipped_0llm") or 0),
         "wakes_llm": dict(watch.get("wakes_llm") or {}),
+        "nudge_wakes": dict(watch.get("nudge_wakes") or {}),
     }
 
     has_new_event = bool(has_mailbox_letter) or imported > 0
-    nudges_due = count_nudges_due(tasks, now=now_dt)
-    digest = compute_watch_digest(tasks, imported=imported, nudges_due=nudges_due)
+    due_nudge_ids = due_nudge_task_ids(tasks, now=now_dt, nudge_wakes=metrics["nudge_wakes"])
+    nudges_due = len(due_nudge_ids)
+    digest = compute_watch_digest(tasks, nudges_due_ids=due_nudge_ids)
     changed_ids = _non_pm_changed_task_ids(reg, watch.get("last_wake_at"))
     prev_digest = metrics.get("last_digest")
     last_wake_dt = _to_utc(watch.get("last_wake_at"))
@@ -865,7 +903,14 @@ def run_tick(
                 "llm_woken": False,
                 "counters": {k: metrics[k] for k in ("ticks_total", "skipped_0llm", "wakes_llm")},
             }
-        metrics["last_digest"] = digest
+        now_iso = _iso(now_dt) or ""
+        open_ids = {str(t.get("pm_id") or "") for t in tasks if str(t.get("state") or "") not in INACTIVE_STATES}
+        nudge_wakes = {pid: ts for pid, ts in metrics["nudge_wakes"].items() if pid in open_ids}
+        for pid in due_nudge_ids:
+            nudge_wakes[pid] = now_iso
+        metrics["nudge_wakes"] = nudge_wakes
+        post_due_ids = due_nudge_task_ids(tasks, now=now_dt, nudge_wakes=nudge_wakes)
+        metrics["last_digest"] = compute_watch_digest(tasks, nudges_due_ids=post_due_ids)
         metrics["wakes_llm"][reason] = int(metrics["wakes_llm"].get(reason) or 0) + 1
         write_watch_metrics(mpath, metrics)
         write_watch_state(

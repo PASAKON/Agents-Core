@@ -98,10 +98,83 @@ def test_pm_watch_imported_order_wakes_with_new_event(tmp_path: Path) -> None:
     hub.execute("CREATE TABLE orders (id TEXT PRIMARY KEY, words TEXT, taken_by TEXT, project_id TEXT, due_at TEXT, closed_at TEXT)")
     hub.execute("INSERT INTO orders VALUES ('O-1', 'Check queue', 'cto-c93d9ff5', NULL, NULL, NULL)")
     t0 = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+    wakes: list[str] = []
+
+    def fake_waker(_tab: Any, msg: str) -> dict[str, Any]:
+        wakes.append(msg)
+        return {"woke": True}
 
     with PMRegistry(db) as reg:
-        r = pm_watch.run_tick(reg, hub_conn=hub, ensure_tab=False, waker=lambda *_: {"woke": True}, metrics_path=mpath, now=t0)
-        assert r["action"] == "woke_pm" and r["reason"] == "new_event" and r["imported"] == 1
+        r1 = pm_watch.run_tick(reg, hub_conn=hub, ensure_tab=False, waker=fake_waker, metrics_path=mpath, now=t0)
+        assert r1["action"] == "woke_pm" and r1["reason"] == "new_event" and r1["imported"] == 1
+        # Next 3 ticks (imported 1 -> 0): must NOT wake again
+        for i in range(1, 4):
+            ri = pm_watch.run_tick(
+                reg, hub_conn=hub, ensure_tab=False, waker=fake_waker, metrics_path=mpath,
+                now=t0 + timedelta(minutes=15 * i),
+            )
+            assert ri["action"] == "skip_not_due" and ri["llm_woken"] is False and ri["imported"] == 0
+        assert len(wakes) == 1
+        state = pm_watch.read_watch_state(reg, metrics_path=mpath)
+        assert state["ticks_total"] == 4
+        assert state["skipped_0llm"] == 3
+        assert state["wakes_llm"] == {"new_event": 1}
+
+
+def test_pm_watch_overdue_untouched_32_ticks_8h(tmp_path: Path) -> None:
+    db = tmp_path / "pm.sqlite3"
+    mpath = tmp_path / "pm.watch.json"
+    t0 = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    wakes: list[datetime] = []
+
+    with PMRegistry(db) as reg:
+        task = reg.add_task(
+            lane="cto",
+            owner_session="cto-c93d9ff5",
+            title="Overdue untouched task",
+            tags=["urgent"],
+            due_at=(t0 - timedelta(hours=1)).isoformat(),
+            order_example="fix overdue",
+            actor="coo-11111111",
+            now=t0 - timedelta(hours=2),
+        )
+
+        def make_waker(ts: datetime):
+            def _waker(_tab: Any, _msg: str) -> dict[str, Any]:
+                wakes.append(ts)
+                return {"woke": True}
+            return _waker
+
+        # 32 ticks x 15 min = 8h span (t=0m .. t=7h45m); NUDGE_INTERVAL_MIN = 240 (4h)
+        for i in range(32):
+            now_i = t0 + timedelta(minutes=15 * i)
+            pm_watch.run_tick(reg, ensure_tab=False, waker=make_waker(now_i), metrics_path=mpath, now=now_i)
+
+        # Wakes only at tick 0 (t=0h) and tick 16 (t=4h) -> 2 wakes out of 32 ticks
+        assert len(wakes) == 2
+        assert wakes == [t0, t0 + timedelta(hours=4)]
+        state = pm_watch.read_watch_state(reg, metrics_path=mpath)
+        assert state["ticks_total"] == 32
+        assert state["skipped_0llm"] == 30
+        assert state["wakes_llm"] == {"nudges_due": 2}
+
+        # last_nudge_at within 4h also suppresses even with empty nudge_wakes
+        reg.record_nudge(task["pm_id"], message="nudge 1", now=t0 + timedelta(hours=4, minutes=5))
+        assert pm_watch.due_nudge_task_ids(
+            reg.list_tasks(), now=t0 + timedelta(hours=7, minutes=59), nudge_wakes={}
+        ) == []
+        assert pm_watch.due_nudge_task_ids(
+            reg.list_tasks(), now=t0 + timedelta(hours=8, minutes=6), nudge_wakes={}
+        ) == [task["pm_id"]]
+
+
+def test_compute_watch_digest_uses_due_ids_set() -> None:
+    tasks = [{"pm_id": "PM-1", "state": "in_progress", "pct": 0, "priority_rank": "P0", "due_at": "2026-12-27T10:00:00Z"}]
+    d1 = pm_watch.compute_watch_digest(tasks, nudges_due_ids=["PM-2", "PM-1"])
+    d2 = pm_watch.compute_watch_digest(tasks, nudges_due_ids=["PM-1", "PM-2", "PM-1"])
+    d3 = pm_watch.compute_watch_digest(tasks, nudges_due_ids=["PM-1"])
+    assert d1 == d2
+    assert d1 != d3
 
 
 def test_check_room_stall_thresholds() -> None:
