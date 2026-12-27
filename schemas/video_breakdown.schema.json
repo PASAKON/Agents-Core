@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mooniex.local/schemas/video_breakdown.schema.json",
+  "title": "Video Breakdown G1 Record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "clip_id",
+    "tool",
+    "result",
+    "clock_fps",
+    "duration_s",
+    "source_sha256",
+    "measured_parts",
+    "runtime_min"
+  ],
+  "properties": {
+    "schema_version": { "const": "g1.v1" },
+    "clip_id": { "type": "string", "minLength": 1 },
+    "tool": { "type": "string", "minLength": 1 },
+    "result": { "const": "test" },
+    "key_source": { "enum": ["project", "hand"] },
+    "clock_fps": { "const": 30 },
+    "duration_s": { "type": "number", "minimum": 0 },
+    "source_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "runtime_min": { "type": "number", "minimum": 0 },
+    "notes": { "type": "string" },
+    "measured_parts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "cuts",
+          "camera_move",
+          "subject_motion",
+          "text",
+          "speech",
+          "sfx_beats",
+          "layers",
+          "color_framing"
+        ]
+      }
+    },
+    "cuts": {
+      "type": "array",
+      "items": { "type": "number", "minimum": 0 }
+    },
+    "camera_move": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start_s", "end_s", "move_type"],
+        "properties": {
+          "start_s": { "type": "number", "minimum": 0 },
+          "end_s": { "type": "number", "minimum": 0 },
+          "move_type": {
+            "enum": ["static", "pan_left", "pan_right", "tilt_up", "tilt_down", "zoom_in", "zoom_out", "shake", "mixed"]
+          },
+          "speed": { "type": "number", "minimum": 0 },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    },
+    "subject_motion": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start_s", "end_s", "level"],
+        "properties": {
+          "start_s": { "type": "number", "minimum": 0 },
+          "end_s": { "type": "number", "minimum": 0 },
+          "level": { "enum": ["static", "low", "medium", "high"] },
+          "score": { "type": "number", "minimum": 0 },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    },
+    "text": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start_s", "end_s"],
+        "properties": {
+          "start_s": { "type": "number", "minimum": 0 },
+          "end_s": { "type": "number", "minimum": 0 },
+          "text": { "type": "string" },
+          "box": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0, "maximum": 1 },
+            "minItems": 4,
+            "maxItems": 4
+          },
+          "animation": { "type": "string" },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+        }
+      }
+    },
+    "speech": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start_s", "end_s", "text"],
+        "properties": {
+          "start_s": { "type": "number", "minimum": 0 },
+          "end_s": { "type": "number", "minimum": 0 },
+          "text": { "type": "string" },
+          "lang": { "type": "string" },
+          "words": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["start_s", "end_s", "word"],
+              "properties": {
+                "start_s": { "type": "number", "minimum": 0 },
+                "end_s": { "type": "number", "minimum": 0 },
+                "word": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "sfx_beats": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "beats_s": { "type": "array", "items": { "type": "number", "minimum": 0 } },
+        "sfx_s": { "type": "array", "items": { "type": "number", "minimum": 0 } },
+        "loudness_lufs": { "type": "number" }
+      }
+    },
+    "layers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "start_s", "end_s"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "type": "string", "minLength": 1 },
+          "start_s": { "type": "number", "minimum": 0 },
+          "end_s": { "type": "number", "minimum": 0 },
+          "position": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+          "scale": { "type": "number", "minimum": 0 },
+          "rotation_deg": { "type": "number" },
+          "tilt_deg": { "type": "number" },
+          "easing": { "type": "string" },
+          "blur": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "color_framing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mean_rgb": { "type": "array", "items": { "type": "number", "minimum": 0, "maximum": 255 }, "minItems": 3, "maxItems": 3 },
+        "shot_sizes": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "freezes_s": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["start_s", "end_s"],
+        "properties": {
+          "start_s": { "type": "number", "minimum": 0 },
+          "end_s": { "type": "number", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

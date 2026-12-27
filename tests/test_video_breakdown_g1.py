@@ -1,0 +1,154 @@
+"""Offline unit tests for G1 video breakdown harness, schema, and scorer."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools import video_breakdown_g1 as g1  # noqa: E402
+
+ZERO_SHA = "0" * 64
+
+
+def _base_rec(clip_id: str, tool: str, *, key_source: str | None = None, measured=None, **extra) -> dict:
+    rec = {
+        "schema_version": "g1.v1",
+        "clip_id": clip_id,
+        "tool": tool,
+        "result": "test",
+        "clock_fps": 30,
+        "duration_s": 10.0,
+        "source_sha256": ZERO_SHA,
+        "runtime_min": 0.1,
+        "measured_parts": list(measured or []),
+    }
+    if key_source is not None:
+        rec["key_source"] = key_source
+    rec.update(extra)
+    return rec
+
+
+def test_unmeasured_parts_are_never_zero_or_omitted():
+    ref = _base_rec(
+        "S3", "key", key_source="hand",
+        measured=g1.ALL_PARTS,
+        cuts=[2.0, 5.0],
+        camera_move=[{"start_s": 0.0, "end_s": 5.0, "move_type": "static"}],
+        subject_motion=[{"start_s": 0.0, "end_s": 5.0, "level": "medium"}],
+        text=[{"start_s": 1.0, "end_s": 3.0, "text": "ทดสอบ"}],
+        speech=[{"start_s": 0.0, "end_s": 4.0, "text": "สวัสดีครับ"}],
+        sfx_beats={"beats_s": [1.0, 2.0], "sfx_s": [1.5], "loudness_lufs": -14.0},
+        layers=[{"id": "l1", "kind": "cutout", "start_s": 0.0, "end_s": 5.0}],
+    )
+    pred = _base_rec("S3", "baseline", measured=["cuts"], cuts=[2.05, 5.08])
+    g1.validate_record(ref)
+    g1.validate_record(pred)
+
+    res = g1.score_breakdown(pred, ref)
+    assert res["scores"]["cuts"] == 100.0
+    for part in ("camera_move", "subject_motion", "text", "speech", "sfx_beats", "layers"):
+        assert res["scores"][part] == "not measured"
+        assert res["scores"][part] != 0
+    assert res["weighted_ex_color"] == "not measured"
+    assert res["key_source"] == "hand"
+    md = g1.render_score_table([res])
+    assert md.count("not measured") == 6
+
+
+def test_cut_0_1s_tolerance_and_freeze_publish_check():
+    ref = _base_rec(
+        "S1", "key", key_source="project",
+        measured=["cuts"],
+        cuts=[2.0, 6.0],
+        freezes_s=[{"start_s": 4.0, "end_s": 6.0}],
+    )
+    # 0.09 s passes; 0.15 s misses
+    pred_ok = _base_rec(
+        "S1", "A", measured=["cuts"],
+        cuts=[2.09, 5.91],
+        freezes_s=[{"start_s": 4.1, "end_s": 6.0}],  # intentional hold in reference -> allowed
+    )
+    pred_miss = _base_rec(
+        "S1", "B", measured=["cuts"],
+        cuts=[2.15, 6.0],
+        freezes_s=[{"start_s": 0.5, "end_s": 2.2}],  # unexpected freeze >= 1.5s -> flagged
+    )
+    r_ok = g1.score_breakdown(pred_ok, ref)
+    r_miss = g1.score_breakdown(pred_miss, ref)
+    assert r_ok["scores"]["cuts"] == 100.0 and r_ok["publish_freeze_ok"] is True
+    assert r_miss["scores"]["cuts"] == 50.0 and r_miss["publish_freeze_ok"] is False
+    assert len(r_miss["unexpected_freezes"]) == 1
+
+
+def test_full_scoring_and_layers_and_thai_speech_digits():
+    ref = _base_rec(
+        "S3", "key", key_source="hand",
+        measured=g1.ALL_PARTS,
+        cuts=[2.0, 4.0],
+        camera_move=[{"start_s": 0.0, "end_s": 2.0, "move_type": "zoom_in"}],
+        subject_motion=[{"start_s": 0.0, "end_s": 2.0, "level": "high"}],
+        text=[{"start_s": 1.0, "end_s": 2.0, "text": "ราคา 5 บาท"}],
+        speech=[{"start_s": 0.0, "end_s": 3.0, "text": "กำไร 2 เท่า"}],
+        sfx_beats={"beats_s": [1.0, 2.0], "sfx_s": [1.5], "loudness_lufs": -14.0},
+        layers=[{"id": "a", "kind": "cutout", "start_s": 0.0, "end_s": 4.0}],
+    )
+    pred = _base_rec(
+        "S3", "tool_x",
+        measured=g1.ALL_PARTS,
+        cuts=[2.02, 4.02],
+        camera_move=[{"start_s": 0.0, "end_s": 2.0, "move_type": "zoom_in"}],
+        subject_motion=[{"start_s": 0.0, "end_s": 2.0, "level": "high"}],
+        text=[{"start_s": 1.1, "end_s": 2.0, "text": "ราคา ห้า บาท"}],
+        speech=[{"start_s": 0.0, "end_s": 3.0, "text": "กำไร สอง เท่า"}],
+        sfx_beats={"beats_s": [1.05, 1.98], "sfx_s": [1.65], "loudness_lufs": -14.0},
+        layers=[{"id": "b", "kind": "cutout", "start_s": 0.0, "end_s": 4.0}],
+    )
+    res = g1.score_breakdown(pred, ref)
+    for part in g1.ALL_PARTS:
+        assert res["scores"][part] == 100.0
+    assert res["weighted_ex_color"] == 100.0
+
+
+def test_pinned_ffmpeg_commands_are_deterministic_30fps():
+    src, dst = Path("/in/clip.mp4"), Path("/out/clip.mp4")
+    norm = g1.pinned_normalize_cmd(src, dst)
+    reenc = g1.pinned_reencode_cmd(src, dst)
+    assert "fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2" in norm
+    assert "fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2" in reenc
+    assert "-fps_mode" in norm and "cfr" in norm
+    assert "28" in reenc and "18" in norm
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+def test_measure_baseline_and_a_cpu_on_synthetic_video(tmp_path: Path):
+    src = tmp_path / "synth.mp4"
+    args = ["ffmpeg", "-v", "error", "-nostdin", "-y"]
+    for color in ("black", "white", "red"):
+        args += ["-f", "lavfi", "-i", f"color={color}:s=160x120:r=30:d=1.5"]
+    args += ["-f", "lavfi", "-i", "sine=frequency=440:duration=4.5"]
+    subprocess.run(
+        args + [
+            "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map", "[v]", "-map", "3:a",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-threads", "1", str(src),
+        ],
+        check=True,
+    )
+    base = g1.measure_baseline(src, "SYN", tmp_path / "base")
+    a_cpu = g1.measure_a_cpu(src, "SYN", tmp_path / "a_cpu")
+    assert base["measured_parts"] == ["cuts"]
+    assert len(base["cuts"]) == 2
+    assert base["cuts"] == pytest.approx([1.5, 3.0], abs=0.1)
+    assert "camera_move" in a_cpu["measured_parts"]
+    assert "subject_motion" in a_cpu["measured_parts"]
+    assert "layers" not in a_cpu["measured_parts"]
+    assert a_cpu["sfx_beats"]["loudness_lufs"] is not None
