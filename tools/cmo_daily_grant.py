@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -43,6 +44,7 @@ if str(ROOT) not in sys.path:
 
 from tools import care_drive_file as cdf  # noqa: E402
 from tools import fal_tts  # noqa: E402
+from tools import write_cmo_daily_grant as wgrant  # noqa: E402
 
 BKK = dt.timezone(dt.timedelta(hours=7))
 WORK_ROOT = Path("/opt/MoonieXHQ/Work")
@@ -61,10 +63,11 @@ FLOW_ASPECTS = ("9:16", "16:9")
 FLOW_KINDS = ("test", "production", "reshoot", "setup", "other")
 CHILD_TIMEOUT_S = 1800
 
-# Every file whose code or policy governs execution, spend, keys, or Drive filing.
+# Every file whose code or policy governs execution, spend, keys, hub checks, alerts, or Drive filing.
 # Checked by blob SHA-256 against origin/main (and clean working tree) before every run.
 GUARDED_FILES = (
     "tools/cmo_daily_grant.py",
+    "tools/write_cmo_daily_grant.py",
     "tools/flow_shoot_card.py",
     "tools/flow_shoot_card_remote.py",
     "tools/flow_shoot.py",
@@ -76,16 +79,54 @@ GUARDED_FILES = (
     "tools/storage_policy.py",
     "tools/fal_tts.py",
     "tools/care_drive_file.py",
+    "tools/spend_ledger.py",
+    "tools/ask_run.py",
+    "tools/send_to_cxo.py",
+    "tools/credit_ledger.py",
+    "tools/infisical_setup.py",
+    "tools/agent_transport.py",
+    "tools/clevel_gate.py",
+    "tools/session_name.py",
     "lib/spend_gate.py",
     "lib/spend_ledger.py",
     "lib/org_flags.py",
     "lib/config.py",
     "lib/decision_ledger.py",
     "lib/session_names.py",
+    "lib/db.py",
+    "lib/db_pg.py",
+    "lib/cos_policy.py",
+    "lib/mailbox.py",
+    "lib/mesh.py",
+    "lib/roles.py",
     "config/spend-budgets.yaml",
     "scripts/hub/with-org-db-env.sh",
     "scripts/gdrive-bridge/ilag_rest.py",
 )
+
+# Short, explicit exceptions for direct project imports NOT on the guarded execution/gate path.
+GUARDED_IMPORT_EXCEPTIONS = (
+    "lib/ceo_text.py",         # text sanitizer helper used only by ask_run display formatting
+    "lib/notify.py",           # best-effort log helper
+    "lib/portfolio.py",        # unrelated read-only portfolio payload helper
+    "lib/proc.py",             # generic process helper imported by clevel_gate
+    "lib/wake_backoff.py",     # mailbox wake timing helper
+    "lib/pane_screen.py",      # tmux pane text reader for wake nudge
+    "tools/agy_card_run.py",   # unrelated AGY card runner import inside send_to_cxo wake path
+    "tools/mail_wake.py",      # mailbox wake nudge helper
+    "tools/node_dispatch.py",  # remote mesh wake helper
+    "tools/paseo_ph.py",       # Paseo wake-routing helper
+    "tools/tmux_session.py",   # tmux wake-routing helper
+)
+
+_TRANSIENT_REFUSAL_CODES = frozenset({
+    "daily_cap_exceeded",
+    "weekly_cap_exceeded",
+    "kind_stopped_today",
+    "fal_balance_unreadable",
+    "fal_balance_too_low",
+})
+_PAID_KINDS = frozenset({"flow_shoot", "bl_tts"})
 
 _CARD_ID_RE = re.compile(r"^RUN-\d{8}-\d{4}-[0-9a-f]{4}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -317,7 +358,9 @@ def load_grant(
         forbid_group_world_write=True,
         missing_code="grant_missing",
     )
-    grant_sha = _sha256_bytes(raw)
+    # Canonical hash excludes the top-level `card_id:` line so card text can hold the hash
+    # before the hub assigns card_id (breaks the circularity).
+    grant_sha = wgrant.canonical_grant_sha256(raw)
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -574,6 +617,7 @@ def _state_default() -> dict[str, Any]:
         "redo_counts": {},
         "daily": {},
         "cfo_sent_days": [],
+        "global_alerts": {},  # day_str -> [reason_code, ...]
     }
 
 
@@ -908,8 +952,32 @@ def _default_cfo_notify(recipient: str, subject: str, body: str) -> bool:
 
 
 def _default_cmd_runner(argv: list[str], child_env: dict[str, str]) -> tuple[int, str]:
-    proc = subprocess.run(argv, env=child_env, capture_output=True, text=True, timeout=CHILD_TIMEOUT_S, check=False)
-    return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
+    """Run child in its own process group so timeout kills the entire subtree (never orphaned)."""
+    proc = subprocess.Popen(
+        argv,
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=CHILD_TIMEOUT_S)
+        return proc.returncode, (stdout or "") + "\n" + (stderr or "")
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=5)
+        raise
 
 
 def _trip_breaker(
@@ -1034,7 +1102,10 @@ def execute_job(
                 state["seen_hashes"][job.content_hash]["clip_ids"] = clip_ids
 
             alert_ok = True
-            if job.unit and actual_cost > job.reserve_amount + 1e-9:
+            if timed_out:
+                # First timeout immediately trips breaker so no second shoot starts on the same tab.
+                alert_ok = _trip_breaker(bucket, job.kind, "child_timeout", day_str, notify)
+            elif job.unit and actual_cost > job.reserve_amount + 1e-9:
                 alert_ok = _trip_breaker(bucket, job.kind, f"over_reservation ({actual_cost:g} > {job.reserve_amount:g})", day_str, notify)
             elif _LOGIN_CAPTCHA_RE.search(out_text or ""):
                 alert_ok = _trip_breaker(bucket, job.kind, "login_or_captcha_detected", day_str, notify)
@@ -1090,19 +1161,76 @@ def maybe_send_cfo_daily(
     require_root_owner: bool = True,
     cfo_notify: Callable[[str, str, str], Any] = _default_cfo_notify,
 ) -> str | None:
+    """Take runner.lock only for load/check and reload/save — NEVER hold it during network send."""
     grant = load_grant(grant_path, now=now, require_root_owner=require_root_owner)
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_file = state_dir / "runner.lock"
     state_file = state_dir / "state.json"
-    state = _load_state(state_file)
     day_str = bkk_today(now).isoformat()
-    sent = state.setdefault("cfo_sent_days", [])
-    if day_str in sent:
-        return None
-    line = format_cfo_daily_line(grant, state, now=now)
+
+    with lock_file.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            state = _load_state(state_file)
+            if day_str in (state.get("cfo_sent_days") or []):
+                return None
+            line = format_cfo_daily_line(grant, state, now=now)
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+    # Send WITHOUT holding runner.lock so concurrent 5-minute runner ticks never block or lose state.
     if cfo_notify("cfo", f"CMO daily grant {day_str}", line) is False:
         raise RuntimeError("CFO daily digest delivery failed")
-    sent.append(day_str)
-    _save_state(state_file, state)
+
+    with lock_file.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            fresh = _load_state(state_file)
+            sent = fresh.setdefault("cfo_sent_days", [])
+            if day_str not in sent:
+                sent.append(day_str)
+            _save_state(state_file, fresh)
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     return line
+
+
+def _record_global_alert(state_dir: Path, day_str: str, reason: str, detail: str, notify: Callable[[str, str, str], Any]) -> bool:
+    """Send 1 alert per Bangkok day per global failure reason without touching any queued job."""
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_file = state_dir / "runner.lock"
+    state_file = state_dir / "state.json"
+    should_send = False
+    with lock_file.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            state = _load_state(state_file)
+            ga = state.setdefault("global_alerts", {})
+            seen = ga.setdefault(day_str, [])
+            if reason not in seen:
+                should_send = True
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    if not should_send:
+        return True
+    subj = f"CMO daily grant PAUSED: {reason} ({day_str})"
+    body = f"Queue left untouched for Bangkok day {day_str}. Global check failed: {reason}: {detail}"
+    ok = True
+    for role in ("cmo", "cto"):
+        if notify(role, subj, body) is False:
+            ok = False
+    if ok:
+        with lock_file.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                fresh = _load_state(state_file)
+                seen = fresh.setdefault("global_alerts", {}).setdefault(day_str, [])
+                if reason not in seen:
+                    seen.append(reason)
+                _save_state(state_file, fresh)
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    return ok
 
 
 def process_queue(
@@ -1115,29 +1243,58 @@ def process_queue(
     dry_run: bool = False,
     **exec_kwargs: Any,
 ) -> dict[str, Any]:
-    """Process every *.json job in queue_dir; ANY bad/malformed file moves to refused/ and loop continues."""
+    """Process queued *.json jobs safely:
+      - Check global preconditions ONCE before loop (missing grant, hub down, code hash mismatch):
+        on failure leave ALL jobs in queue/, exit non-zero, and send 1 alert/day/reason.
+      - Run at most ONE paid job (flow_shoot or bl_tts) per start; drive_archive may follow it.
+      - Transient per-job refusals (caps, kind stopped, fal balance) stay in queue/.
+      - Only faults of the job itself move to refused/; CMO gets ONE letter per run listing them.
+    """
     if not queue_dir.is_dir():
-        return {"ok": True, "processed": 0, "ran": 0, "refused": 0, "alert_failed": False}
-    ran = refused = 0
+        return {"ok": True, "processed": 0, "ran": 0, "deferred": 0, "refused": 0, "alert_failed": False}
+    queued_files = sorted(queue_dir.glob("*.json"))
+    if not queued_files:
+        return {"ok": True, "processed": 0, "ran": 0, "deferred": 0, "refused": 0, "alert_failed": False}
+
+    now = exec_kwargs.get("now")
+    day_str = bkk_today(now).isoformat()
+    notify = exec_kwargs.get("notify", _default_notify)
+    req_root = exec_kwargs.get("require_root_owner", True)
+    skip_hub = exec_kwargs.get("skip_hub_verify", False)
+    card_fetcher = exec_kwargs.get("card_fetcher")
+    code_verifier = exec_kwargs.get("code_verifier", _verify_code_matches_origin_main)
+    repo_root = exec_kwargs.get("repo_root", ROOT)
+
+    # Global preconditions ONCE before touching any job file.
+    try:
+        grant = load_grant(grant_path, now=now, require_root_owner=req_root)
+        if not skip_hub:
+            verify_grant_in_hub(grant, card_fetcher=card_fetcher)
+        if code_verifier is not None:
+            code_verifier(repo_root)
+    except Exception as exc:  # noqa: BLE001 — never drain queue on a global fault
+        code = exc.code if isinstance(exc, GrantRefused) else type(exc).__name__
+        detail = exc.detail if isinstance(exc, GrantRefused) else str(exc)
+        alert_ok = True if dry_run else _record_global_alert(state_dir, day_str, code, detail, notify)
+        return {
+            "ok": False, "global_error": code, "detail": detail,
+            "processed": 0, "ran": 0, "deferred": len(queued_files), "refused": 0,
+            "alert_failed": not alert_ok,
+        }
+
+    ran = deferred = refused = 0
+    paid_ran = False
     alert_failed = False
-    for jf in sorted(queue_dir.glob("*.json")):
+    refused_items: list[tuple[str, str]] = []
+
+    for jf in queued_files:
         try:
             raw = json.loads(_open_plain_checked(jf, missing_code="job_missing").decode("utf-8"))
-            res = execute_job(raw, grant_path=grant_path, state_dir=state_dir, dry_run=dry_run, **exec_kwargs)
-            ran += 1
-            if res.get("alert_delivered") is False:
-                alert_failed = True
-            if not dry_run:
-                archive_dir.mkdir(parents=True, exist_ok=True)
-                os.replace(jf, archive_dir / jf.name)
-                (archive_dir / f"{jf.stem}.result.json").write_text(
-                    json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-                )
-        except Exception as exc:  # noqa: BLE001 — one bad file must never block the rest of the queue
+        except Exception as exc:  # noqa: BLE001 — broken JSON moves to refused/, never blocks queue
             refused += 1
             code = exc.code if isinstance(exc, GrantRefused) else type(exc).__name__
             detail = exc.detail if isinstance(exc, GrantRefused) else str(exc)
-            print(f"REFUSED {jf.name}: {code}: {detail}", flush=True)
+            refused_items.append((jf.name, code))
             if not dry_run:
                 refused_dir.mkdir(parents=True, exist_ok=True)
                 try:
@@ -1148,7 +1305,74 @@ def process_queue(
                     json.dumps({"ok": False, "code": code, "detail": detail}, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
-    return {"ok": refused == 0 and not alert_failed, "processed": ran + refused, "ran": ran, "refused": refused, "alert_failed": alert_failed}
+            continue
+
+        job_kind = str(raw.get("kind") or "").strip() if isinstance(raw, dict) else ""
+        if paid_ran and job_kind in _PAID_KINDS:
+            deferred += 1
+            continue
+
+        try:
+            res = execute_job(raw, grant_path=grant_path, state_dir=state_dir, dry_run=dry_run, **exec_kwargs)
+            ran += 1
+            if job_kind in _PAID_KINDS:
+                paid_ran = True
+            if res.get("alert_delivered") is False:
+                alert_failed = True
+            if not dry_run:
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                os.replace(jf, archive_dir / jf.name)
+                (archive_dir / f"{jf.stem}.result.json").write_text(
+                    json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                )
+        except GrantRefused as exc:
+            if exc.code in _TRANSIENT_REFUSAL_CODES:
+                deferred += 1
+                print(f"DEFERRED {jf.name}: {exc.code}: {exc.detail}", flush=True)
+                continue
+            refused += 1
+            refused_items.append((jf.name, exc.code))
+            print(f"REFUSED {jf.name}: {exc}", flush=True)
+            if not dry_run:
+                refused_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.replace(jf, refused_dir / jf.name)
+                except OSError:
+                    pass
+                (refused_dir / f"{jf.stem}.refused.json").write_text(
+                    json.dumps({"ok": False, "code": exc.code, "detail": exc.detail}, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+        except Exception as exc:  # noqa: BLE001 — isolate unexpected job fault, continue loop
+            refused += 1
+            code = type(exc).__name__
+            detail = str(exc)
+            refused_items.append((jf.name, code))
+            if not dry_run:
+                refused_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.replace(jf, refused_dir / jf.name)
+                except OSError:
+                    pass
+                (refused_dir / f"{jf.stem}.refused.json").write_text(
+                    json.dumps({"ok": False, "code": code, "detail": detail}, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+
+    if refused_items and not dry_run:
+        listing = ", ".join(f"{name} ({code})" for name, code in refused_items)
+        if notify("cmo", f"CMO daily grant refused {len(refused_items)} job(s)", f"Refused jobs: {listing}") is False:
+            alert_failed = True
+
+    return {
+        "ok": refused == 0 and not alert_failed,
+        "processed": ran + refused,
+        "ran": ran,
+        "deferred": deferred,
+        "refused": refused,
+        "refused_items": [{"file": n, "code": c} for n, c in refused_items],
+        "alert_failed": alert_failed,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

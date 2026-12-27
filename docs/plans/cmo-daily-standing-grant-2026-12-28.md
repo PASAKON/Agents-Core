@@ -13,23 +13,31 @@ One root service on Contabo with no AI in it. The CMO files a job; the service c
 2. **Grant verification (revised 28 Dec 2026 after CTO review):** C-level rooms on Contabo run as root too, so a
    root-owned file `/etc/org-flags/cmo-daily-grant.yaml` is NOT a security wall by itself. At every run, the service
    also looks up `card_id` in the Run Inbox hub and requires: `risk=red`, `status=done`, `exit_code=0`,
-   `approved_by=CEO`, and the card text contains the exact SHA-256 hex digest of the grant file. Missing, unreadable,
-   symlink/hardlink, non-root, group/world-writable, past its end date, or unverified in the hub = refuse.
-   **What this still does not stop:** a root session that edits the service code itself.
+   `approved_by=CEO`, and the card text contains the canonical SHA-256 hex digest of the grant file **WITHOUT the
+   `card_id` line** (breaks the circularity between `card_id` and its own hash). `tools/write_cmo_daily_grant.py`
+   computes that hash in `--dry-run`, takes `start_date`/`flow_week1_end_date`/`end_date` from arguments, injects
+   `card_id` from `RUN_CARD_ID` at apply time, verifies `--expected-sha256`, and writes root-owned `0644` atomically.
+   Missing, unreadable, symlink/hardlink, non-root, group/world-writable, past its end date, or unverified in the hub =
+   refuse. **What this still does not stop:** a root session that edits the service code itself.
 3. **Caps in code (single ledger row per run):** the child (`flow_shoot_card.py` / `fal_tts.py`) owns
    `PipeSpendReservation` and the hub's spend ledger row (receiving `RUN_CARD_ID` + `ORG_PH_LANE=cmo`). The parent
    enforces the grant's daily and weekly caps (Bangkok day/week) and charges the full reservation BEFORE starting the
    child so a crash or timeout (`TimeoutExpired`) never forgets spend; it reconciles to the real reported cost after.
+   `process_queue()` runs **at most one paid job per start** (`drive_archive` may follow), checks global preconditions
+   once (leaving the whole queue untouched and sending 1 alert/day/reason on failure), leaves transient cap/balance/
+   stopped-kind refusals queued, moves only job-level faults to `refused/`, and sends the CMO 1 summary letter per run.
+   `maybe_send_cfo_daily()` holds `runner.lock` only for load/check and reload/save — never during network send.
    Flow reserves only the selected-shot estimate from the grant's `flow_credit_per_shot` table (never the whole day's
    remainder). The month caps in `config/spend-budgets.yaml` still apply on top.
 4. **Same job twice** (same content hash) is refused; a third redo (by `redo_of` OR `job_id`) needs a normal card.
-5. **Stops itself:** 2 failures in a row, a login or captcha, or any cost above its reservation stops that kind for the
-   day and sends one urgent alert to the CMO and one to the CTO (exit non-zero if alert delivery fails). It never
+5. **Stops itself:** 2 failures in a row, **the FIRST timeout** (child runs in its own process group so the whole
+   subtree is killed on timeout), a login or captcha, or any cost above its reservation stops that kind for the day
+   and sends one urgent alert to the CMO and one to the CTO (exit non-zero if alert delivery fails). It never
    retries a paid call by itself.
-6. **Code it runs:** compares every guarded file (service, children, spend libs, `config/spend-budgets.yaml`,
-   `with-org-db-env.sh`, `ilag_rest.py`, and every repo module bundled by `flow_shoot_card.py`) byte-for-byte against
-   `origin/main` with a clean working tree. Does not require `HEAD == origin/main` because Contabo's live checkout
-   HEAD may be a local merge commit.
+6. **Code it runs:** compares every guarded file (service, grant writer, children, spend libs, hub/alert tools
+   `spend_ledger.py`, `ask_run.py`, `send_to_cxo.py`, `config/spend-budgets.yaml`, `with-org-db-env.sh`, `ilag_rest.py`,
+   and direct project imports) byte-for-byte against `origin/main` with a clean working tree. Does not require
+   `HEAD == origin/main` because Contabo's live checkout HEAD may be a local merge commit.
 7. **Off switch & CFO digest:** delete the grant file, or one tap on the rollback script. A daily systemd timer
    (`23:30 TH` = `16:30 UTC`) runs `--cfo-report` to send the CFO one line a day: runs, spend, room left.
 

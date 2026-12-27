@@ -56,6 +56,7 @@ preflight() {
     "$REPO_ROOT/deploy/systemd/$CFO_TMR" \
     "$REPO_ROOT/scripts/hub/with-org-db-env.sh" \
     "$REPO_ROOT/tools/cmo_daily_grant.py" \
+    "$REPO_ROOT/tools/write_cmo_daily_grant.py" \
     "$REPO_ROOT/tools/flow_shoot_card.py" \
     "$REPO_ROOT/tools/fal_tts.py" \
     "$REPO_ROOT/tools/care_drive_file.py" \

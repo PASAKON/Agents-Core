@@ -71,14 +71,14 @@ def _write_grant(path: Path, **overrides: Any) -> Path:
 
 
 def _valid_hub_card(grant_path: Path, **overrides: Any) -> dict[str, Any]:
-    sha = hashlib.sha256(grant_path.read_bytes()).hexdigest()
+    sha = cdg.wgrant.canonical_grant_sha256(grant_path.read_bytes())
     rec: dict[str, Any] = {
         "id": "RUN-20261228-0100-abcd",
         "risk": "red",
         "status": "done",
         "exit_code": 0,
         "approved_by": "CEO",
-        "command": f"install grant sha256={sha}",
+        "command": f"write_cmo_daily_grant.py --expected-sha256 {sha}",
         "why": "CEO approved CMO daily standing grant",
     }
     rec.update(overrides)
@@ -463,3 +463,188 @@ def test_dry_run_against_real_contabo_sample_jobs(tmp_path: Path):
         }, grant_path=gp, state_dir=sd, now=NOW_W1, require_root_owner=False, dry_run=True,
            code_verifier=lambda _r: None, skip_hub_verify=True)
         assert r_drv["ok"] is True and r_drv["argv"] == []
+
+
+# Round 2 fix 1: end-to-end non-circular grant writer -> hub verify -> 1-byte tamper refused.
+def test_r2_1_grant_writer_end_to_end_and_tamper_refused(tmp_path: Path):
+    tpl = ROOT / "config" / "cmo-daily-grant.example.yaml"
+    dry = cdg.wgrant.write_grant(
+        template_path=tpl, start_date="2027-01-01", flow_week1_end_date="2027-01-07",
+        end_date="2027-01-31", out_path=tmp_path / "grant.yaml", dry_run=True,
+    )
+    digest = dry["canonical_sha256"]
+    assert len(digest) == 64
+
+    # Missing/bad RUN_CARD_ID refused
+    with pytest.raises(ValueError, match="RUN_CARD_ID"):
+        cdg.wgrant.write_grant(
+            template_path=tpl, start_date="2027-01-01", flow_week1_end_date="2027-01-07",
+            end_date="2027-01-31", out_path=tmp_path / "grant.yaml",
+            expected_sha256=digest, card_id="",
+        )
+    # Wrong expected hash refused
+    with pytest.raises(ValueError, match="hash mismatch"):
+        cdg.wgrant.write_grant(
+            template_path=tpl, start_date="2027-01-01", flow_week1_end_date="2027-01-07",
+            end_date="2027-01-31", out_path=tmp_path / "grant.yaml",
+            expected_sha256="0" * 64, card_id="RUN-20270101-0001-beef",
+        )
+    # Assign hub card_id -> write file -> load + verify_grant_in_hub PASSES!
+    gp = tmp_path / "grant.yaml"
+    cid = "RUN-20270101-0001-beef"
+    cdg.wgrant.write_grant(
+        template_path=tpl, start_date="2027-01-01", flow_week1_end_date="2027-01-07",
+        end_date="2027-01-31", out_path=gp, expected_sha256=digest, card_id=cid,
+    )
+    grant = cdg.load_grant(gp, now=NOW_W1, require_root_owner=False)
+    assert grant.card_id == cid and grant.start_date == dt.date(2027, 1, 1) and grant.flow_week1_end_date == dt.date(2027, 1, 7)
+    card = {"id": cid, "risk": "red", "status": "done", "exit_code": 0, "approved_by": "CEO",
+            "command": f"write_cmo_daily_grant.py --expected-sha256 {digest}"}
+    cdg.verify_grant_in_hub(grant, card_fetcher=lambda _c: card)
+
+    # Flip 1 byte in the grant -> REFUSED!
+    tampered = gp.read_text(encoding="utf-8").replace("bl_tts_daily_usd: 0.50", "bl_tts_daily_usd: 0.51")
+    gp.write_text(tampered, encoding="utf-8")
+    grant_bad = cdg.load_grant(gp, now=NOW_W1, require_root_owner=False)
+    with pytest.raises(cdg.GrantRefused, match="grant_hub_sha_mismatch"):
+        cdg.verify_grant_in_hub(grant_bad, card_fetcher=lambda _c: card)
+
+
+# Round 2 fix 2: maybe_send_cfo_daily never holds lock while sending and never clobbers concurrent spend.
+def test_r2_2_cfo_daily_does_not_clobber_concurrent_spend(tmp_path: Path):
+    gp = _write_grant(tmp_path / "g.yaml")
+    sd = tmp_path / "sd"
+    st = cdg._state_default()
+    cdg._day_bucket(st, "2027-01-02", "flow_shoot")["spent"] = 24.0
+    cdg._save_state(sd / "state.json", st)
+
+    def concurrent_notify(_r: str, _s: str, _b: str) -> bool:
+        # Simulate the 5-minute runner acquiring runner.lock & charging 48 credits during the send!
+        import fcntl
+        with (sd / "runner.lock").open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)  # MUST NOT deadlock!
+            cur = cdg._load_state(sd / "state.json")
+            cdg._day_bucket(cur, "2027-01-02", "flow_shoot")["spent"] = 72.0
+            cdg._save_state(sd / "state.json", cur)
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+        return True
+
+    cdg.maybe_send_cfo_daily(grant_path=gp, state_dir=sd, now=NOW_W1, require_root_owner=False, cfo_notify=concurrent_notify)
+    after = cdg._load_state(sd / "state.json")
+    assert after["daily"]["2027-01-02"]["flow_shoot"]["spent"] == 72.0
+    assert "2027-01-02" in after["cfo_sent_days"]
+
+
+# Round 2 fix 3: at most ONE paid job per start; drive jobs may follow; 2nd paid job stays queued.
+def test_r2_3_one_paid_job_per_start_drive_follows(tmp_path: Path):
+    gp = _write_grant(tmp_path / "g.yaml")
+    w = _make_work(tmp_path)
+    q, arch, ref, sd = tmp_path / "q", tmp_path / "arch", tmp_path / "ref", tmp_path / "sd"
+    q.mkdir()
+    sheet2 = w["work"] / "ep1" / "sheet2.md"
+    sheet2.write_text("https://flow.google.com/project/abc-123\n\n### SHOT 1\n\n```x```\n", encoding="utf-8")
+    (q / "01_paid_a.json").write_text(json.dumps(_flow_job(w, job_id="paid-a")), encoding="utf-8")
+    (q / "02_paid_b.json").write_text(json.dumps(_flow_job(w, job_id="paid-b", sheet=str(sheet2))), encoding="utf-8")
+    (q / "03_drive.json").write_text(json.dumps(_drive_job(w, job_id="drv-after")), encoding="utf-8")
+    drv = FakeDrive()
+    out = cdg.process_queue(
+        queue_dir=q, archive_dir=arch, refused_dir=ref, grant_path=gp, state_dir=sd,
+        work_root=w["work"], now=NOW_W1, require_root_owner=False, code_verifier=lambda _r: None,
+        skip_hub_verify=True, drive=drv,
+        cmd_runner=lambda _a, _e: (0, "SUMMARY balance_before=500 balance_after=452 spent=48 cap=48"),
+    )
+    assert out["ran"] == 2 and out["deferred"] == 1 and out["refused"] == 0
+    assert (arch / "01_paid_a.json").is_file()
+    assert (arch / "03_drive.json").is_file()
+    assert (q / "02_paid_b.json").is_file()
+
+
+# Round 2 fix 4: global faults leave queue untouched + 1 alert/day/reason; transient cap stays queued;
+# refused job-level faults send ONE letter to CMO naming files & codes.
+def test_r2_4_global_fault_transient_defer_and_cmo_refusal_letter(tmp_path: Path):
+    gp = _write_grant(tmp_path / "g.yaml")
+    w = _make_work(tmp_path)
+    q, arch, ref, sd = tmp_path / "q", tmp_path / "arch", tmp_path / "ref", tmp_path / "sd"
+    q.mkdir()
+    (q / "01_good.json").write_text(json.dumps(_drive_job(w, job_id="drv-1")), encoding="utf-8")
+    alerts: list[tuple[str, str, str]] = []
+
+    def bad_code(_r: Path) -> None:
+        raise cdg.GrantRefused("code_hash_mismatch", "syncing")
+
+    r1 = cdg.process_queue(queue_dir=q, archive_dir=arch, refused_dir=ref, grant_path=gp, state_dir=sd,
+                           work_root=w["work"], now=NOW_W1, require_root_owner=False,
+                           code_verifier=bad_code, skip_hub_verify=True, notify=lambda *a: alerts.append(a) or True)
+    r2 = cdg.process_queue(queue_dir=q, archive_dir=arch, refused_dir=ref, grant_path=gp, state_dir=sd,
+                           work_root=w["work"], now=NOW_W1, require_root_owner=False,
+                           code_verifier=bad_code, skip_hub_verify=True, notify=lambda *a: alerts.append(a) or True)
+    assert r1["ok"] is False and r1["global_error"] == "code_hash_mismatch" and (q / "01_good.json").is_file()
+    assert r2["ok"] is False and len(alerts) == 2  # sent ONCE (cmo+cto) on r1, deduped on r2!
+
+    # Transient cap leaves job queued; bad job goes to refused/ with 1 CMO letter naming it.
+    (q / "02_bad.json").write_text("{broken", encoding="utf-8")
+    (q / "03_flow.json").write_text(json.dumps(_flow_job(w, job_id="flow-wait")), encoding="utf-8")
+    st = cdg._load_state(sd / "state.json")
+    cdg._day_bucket(st, "2027-01-02", "flow_shoot")["spent"] = 280.0
+    cdg._save_state(sd / "state.json", st)
+    cmo_alerts: list[tuple[str, str, str]] = []
+    out = cdg.process_queue(queue_dir=q, archive_dir=arch, refused_dir=ref, grant_path=gp, state_dir=sd,
+                            work_root=w["work"], now=NOW_W1, require_root_owner=False,
+                            code_verifier=lambda _r: None, skip_hub_verify=True, drive=FakeDrive(),
+                            notify=lambda *a: cmo_alerts.append(a) or True)
+    assert out["ran"] == 1 and out["deferred"] == 1 and out["refused"] == 1
+    assert (q / "03_flow.json").is_file() and (ref / "02_bad.json").is_file()
+    assert len(cmo_alerts) == 1 and cmo_alerts[0][0] == "cmo" and "02_bad.json" in cmo_alerts[0][2]
+
+
+# Round 2 fix 5: first timeout kills process group and immediately trips breaker for the day.
+def test_r2_5_first_timeout_trips_breaker_and_kills_process_group(tmp_path: Path, monkeypatch):
+    gp = _write_grant(tmp_path / "g.yaml")
+    w = _make_work(tmp_path)
+    sd = tmp_path / "sd"
+    alerts: list[tuple[str, str, str]] = []
+    res = cdg.execute_job(
+        _flow_job(w, job_id="flow-to"), grant_path=gp, state_dir=sd, work_root=w["work"], now=NOW_W1,
+        require_root_owner=False, code_verifier=lambda _r: None, skip_hub_verify=True,
+        cmd_runner=lambda _a, _e: (_ for _ in ()).throw(subprocess.TimeoutExpired(_a, 1800)),
+        notify=lambda *a: alerts.append(a) or True,
+    )
+    assert res["timed_out"] is True and res["stopped_today"] is True and res["stop_reason"] == "child_timeout"
+    assert [a[0] for a in alerts] == ["cmo", "cto"]
+
+    # Verify real _default_cmd_runner kills the entire process group on TimeoutExpired.
+    monkeypatch.setattr(cdg, "CHILD_TIMEOUT_S", 1)
+    with pytest.raises(subprocess.TimeoutExpired):
+        cdg._default_cmd_runner([sys.executable, "-c", "import time; time.sleep(30)"], dict(os.environ))
+
+
+# Round 2 fix 6: AST audit of direct project imports across all guarded tools.
+def test_r2_6_guarded_files_cover_all_direct_project_imports():
+    import ast
+    guarded = set(cdg.GUARDED_FILES)
+    exceptions = set(cdg.GUARDED_IMPORT_EXCEPTIONS)
+    for required in ("tools/spend_ledger.py", "tools/ask_run.py", "tools/send_to_cxo.py", "tools/write_cmo_daily_grant.py"):
+        assert required in guarded
+    unaccounted: list[str] = []
+    for rel in sorted(guarded):
+        if not rel.endswith(".py"):
+            continue
+        p = ROOT / rel
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            cands: list[str] = []
+            if isinstance(node, ast.Import):
+                for n in node.names:
+                    if n.name.split(".")[0] in ("lib", "tools"):
+                        cands.append(n.name.replace(".", "/") + ".py")
+            elif isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in ("lib", "tools"):
+                base = node.module.replace(".", "/")
+                if (ROOT / f"{base}.py").is_file():
+                    cands.append(f"{base}.py")
+                else:
+                    for n in node.names:
+                        cands.append(f"{base}/{n.name}.py")
+            for c in cands:
+                if (ROOT / c).is_file() and c not in guarded and c not in exceptions:
+                    unaccounted.append(f"{rel} -> {c}")
+    assert unaccounted == [], f"unguarded direct imports: {sorted(set(unaccounted))}"
