@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""File a MoonieX Care row's media into the customer's private Google Drive folder (PM-20261227-039).
+
+Path (CEO ruling 2026-12-02, CXO_Rules_GDrive_Filing):
+    PROJECT/MOONIEX/CUSTOMERS/<display name> · <LINE id last 6>/{Media|Payments}/
+
+Invariants:
+- Dry-run by default (`--dry-run`); pass `--go` to create folders or upload.
+- Private to the CEO's Drive: NEVER creates sharing permissions or share links.
+- Only `care_send` / `ingest` callers may write here (`--caller`).
+- Never deletes or trashes anything on Drive or on local disk.
+- Idempotent: same name + same md5 in target folder is skipped.
+- Versioned (Rule 11): same name + different md5 uploads as `<stem>_v2<suffix>`, `_v3`, ...
+- Proof by id (Rule 12): reads `md5Checksum` back by Drive `file_id` after every upload.
+- Broken upload (Rule 10): md5 mismatch renames the uploaded object `BROKEN-<name>` and never trashes it.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any, Protocol
+
+PROJECT_MOONIEX_ID = "1NjXdmQM2Fx0Payd-rqL5hW7B1DDQJSXY"
+CUSTOMERS_FOLDER_NAME = "CUSTOMERS"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+ALLOWED_KINDS = ("media", "payment")
+KIND_SUBFOLDER = {"media": "Media", "payment": "Payments"}
+ALLOWED_CALLERS = ("care_send", "ingest")
+MAX_DISPLAY_NAME_LEN = 60
+
+_BAD_NAME_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]+')
+_WHITESPACE_RE = re.compile(r"\s+")
+_LAST6_RE = re.compile(r"^[A-Za-z0-9]{6}$")
+
+
+class FilingError(RuntimeError):
+    """Refused before any destructive or ambiguous Drive action."""
+
+
+class DriveOps(Protocol):
+    def list_children(self, parent_id: str) -> list[dict[str, Any]]: ...
+    def create_folder(self, parent_id: str, name: str) -> str: ...
+    def upload_file(self, local_path: Path, name: str, parent_id: str) -> dict[str, Any]: ...
+    def get_file_meta(self, file_id: str) -> dict[str, Any]: ...
+    def rename_file(self, file_id: str, new_name: str) -> dict[str, Any]: ...
+
+
+class RestDriveOps:
+    """Lazy wrapper around scripts/gdrive-bridge/ilag_rest.py (Contabo Drive REST, private only)."""
+
+    def __init__(self) -> None:
+        bridge_dir = Path(__file__).resolve().parent.parent / "scripts" / "gdrive-bridge"
+        if str(bridge_dir) not in sys.path:
+            sys.path.insert(0, str(bridge_dir))
+        import ilag_rest  # noqa: PLC0415
+
+        self._rest = ilag_rest
+
+    def list_children(self, parent_id: str) -> list[dict[str, Any]]:
+        return self._rest.ls(parent_id)
+
+    def create_folder(self, parent_id: str, name: str) -> str:
+        fid, _ = self._rest.mkfolder(parent_id, name)
+        return fid
+
+    def upload_file(self, local_path: Path, name: str, parent_id: str) -> dict[str, Any]:
+        # Upload directly via ilag_sync so this module controls md5 read-back and BROKEN- rename (Rule 10).
+        return self._rest.s.upload(local_path, name, parent_id)
+
+    def get_file_meta(self, file_id: str) -> dict[str, Any]:
+        return self._rest.s.api(
+            f"{self._rest.s.DRIVE_FILES}/{file_id}",
+            params={"fields": "id,name,mimeType,size,md5Checksum"},
+        )
+
+    def rename_file(self, file_id: str, new_name: str) -> dict[str, Any]:
+        return self._rest.rename(file_id, new_name)
+
+
+def sanitize_display_name(raw: str | None) -> str:
+    """Sanitize a LINE display name for use as a Drive folder label."""
+    text = _BAD_NAME_CHARS_RE.sub(" ", str(raw or ""))
+    text = _WHITESPACE_RE.sub(" ", text).strip(" .")
+    if not text:
+        return "Customer"
+    if len(text) > MAX_DISPLAY_NAME_LEN:
+        text = text[:MAX_DISPLAY_NAME_LEN].rstrip(" .")
+    return text or "Customer"
+
+
+def line_id_last6(customer_id: str) -> str:
+    """Return the last 6 alphanumeric characters of a LINE user id."""
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", str(customer_id or "").strip())
+    if len(cleaned) < 6:
+        raise FilingError("customer_id must have at least 6 alphanumeric characters")
+    last6 = cleaned[-6:]
+    if not _LAST6_RE.fullmatch(last6):
+        raise FilingError("invalid LINE id suffix")
+    return last6
+
+
+def customer_folder_name(display_name: str | None, customer_id: str) -> str:
+    return f"{sanitize_display_name(display_name)} · {line_id_last6(customer_id)}"
+
+
+def file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _versioned_name(name: str, version: int) -> str:
+    if version <= 1:
+        return name
+    p = Path(name)
+    return f"{p.stem}_v{version}{p.suffix}"
+
+
+def _pick_target_name(base_name: str, local_md5: str, existing_files: list[dict[str, Any]]) -> tuple[str, dict[str, Any] | None]:
+    """Return `(name, existing_match_or_None)` enforcing idempotency + Rule 11 `_vN` versioning."""
+    by_name: dict[str, dict[str, Any]] = {}
+    for item in existing_files:
+        if item.get("mimeType") == FOLDER_MIME:
+            continue
+        iname = str(item.get("name") or "")
+        if iname and iname not in by_name:
+            by_name[iname] = item
+        elif iname and item.get("md5Checksum") == local_md5:
+            by_name[iname] = item
+
+    # If any existing version already matches local_md5, skip without creating a duplicate.
+    for v in range(1, 1000):
+        cand = _versioned_name(base_name, v)
+        match = by_name.get(cand)
+        if match is None:
+            return cand, None
+        if str(match.get("md5Checksum") or "").lower() == local_md5.lower():
+            return cand, match
+    raise FilingError(f"too many versions for {base_name}")
+
+
+def _find_folder_by_name(children: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    for item in children:
+        if item.get("mimeType") == FOLDER_MIME and item.get("name") == name:
+            return item
+    return None
+
+
+def _find_customer_folder(children: list[dict[str, Any]], target_name: str, last6: str) -> dict[str, Any] | None:
+    exact = _find_folder_by_name(children, target_name)
+    if exact is not None:
+        return exact
+    suffix = f" · {last6}"
+    matches = [
+        item
+        for item in children
+        if item.get("mimeType") == FOLDER_MIME and str(item.get("name") or "").endswith(suffix)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise FilingError(f"ambiguous customer folders matching suffix {suffix!r}: {len(matches)} found")
+    return None
+
+
+@dataclass(frozen=True)
+class FilingItem:
+    local_path: Path
+    kind: str  # "media" | "payment"
+    target_name: str | None = None
+
+
+def file_care_media(
+    *,
+    customer_id: str,
+    display_name: str | None,
+    items: list[FilingItem],
+    caller: str = "ingest",
+    dry_run: bool = True,
+    drive: DriveOps | None = None,
+    project_mooniex_id: str = PROJECT_MOONIEX_ID,
+    customers_folder_id: str | None = None,
+) -> dict[str, Any]:
+    """Plan or execute filing of a care row's media into Drive. Never deletes, never shares."""
+    if caller not in ALLOWED_CALLERS:
+        raise FilingError(f"caller {caller!r} denied; only {ALLOWED_CALLERS} may write customer folders")
+    if not items:
+        return {"ok": True, "dry_run": dry_run, "results": [], "folder_path": "", "customer_folder_id": None}
+
+    for item in items:
+        if item.kind not in ALLOWED_KINDS:
+            raise FilingError(f"unsupported kind {item.kind!r}; expected one of {ALLOWED_KINDS}")
+        if not item.local_path.is_file() or item.local_path.is_symlink():
+            raise FilingError(f"missing or symlinked local file: {item.local_path}")
+
+    last6 = line_id_last6(customer_id)
+    cust_name = customer_folder_name(display_name, customer_id)
+    rel_base = f"PROJECT/MOONIEX/{CUSTOMERS_FOLDER_NAME}/{cust_name}"
+
+    if dry_run and drive is None:
+        planned = []
+        for item in items:
+            sub = KIND_SUBFOLDER[item.kind]
+            tname = Path(item.target_name).name if item.target_name else item.local_path.name
+            planned.append(
+                {
+                    "status": "dry_run",
+                    "local_path": str(item.local_path),
+                    "md5": file_md5(item.local_path),
+                    "bytes": item.local_path.stat().st_size,
+                    "subfolder": sub,
+                    "target_name": tname,
+                    "target_path": f"{rel_base}/{sub}/{tname}",
+                }
+            )
+        return {
+            "ok": True,
+            "dry_run": True,
+            "caller": caller,
+            "folder_path": rel_base,
+            "customers_folder_id": customers_folder_id,
+            "customer_folder_id": None,
+            "results": planned,
+        }
+
+    ops = drive if drive is not None else RestDriveOps()
+    created_folders: list[str] = []
+
+    # 1. Resolve (or create on --go) PROJECT/MOONIEX/CUSTOMERS
+    if customers_folder_id:
+        cust_root_id = customers_folder_id
+    else:
+        root_children = ops.list_children(project_mooniex_id)
+        found_root = _find_folder_by_name(root_children, CUSTOMERS_FOLDER_NAME)
+        if found_root is not None:
+            cust_root_id = str(found_root["id"])
+        elif dry_run:
+            cust_root_id = ""
+        else:
+            cust_root_id = ops.create_folder(project_mooniex_id, CUSTOMERS_FOLDER_NAME)
+            created_folders.append(f"PROJECT/MOONIEX/{CUSTOMERS_FOLDER_NAME}")
+
+    # 2. Resolve (or create on --go) customer folder
+    cust_folder_id = ""
+    if cust_root_id:
+        cust_children = ops.list_children(cust_root_id)
+        found_cust = _find_customer_folder(cust_children, cust_name, last6)
+        if found_cust is not None:
+            cust_folder_id = str(found_cust["id"])
+            cust_name = str(found_cust.get("name") or cust_name)
+            rel_base = f"PROJECT/MOONIEX/{CUSTOMERS_FOLDER_NAME}/{cust_name}"
+        elif not dry_run:
+            cust_folder_id = ops.create_folder(cust_root_id, cust_name)
+            created_folders.append(rel_base)
+
+    # 3. Resolve subfolders and upload / verify / skip per file
+    sub_ids: dict[str, str] = {}
+    sub_listings: dict[str, list[dict[str, Any]]] = {}
+    results: list[dict[str, Any]] = []
+    all_ok = True
+
+    for item in items:
+        sub = KIND_SUBFOLDER[item.kind]
+        base_name = item.target_name or item.local_path.name
+        base_name = Path(base_name).name
+        if not base_name:
+            raise FilingError(f"empty target filename for {item.local_path}")
+        local_md5 = file_md5(item.local_path)
+        size = item.local_path.stat().st_size
+
+        if sub not in sub_listings:
+            if cust_folder_id:
+                parent_children = ops.list_children(cust_folder_id)
+                found_sub = _find_folder_by_name(parent_children, sub)
+                if found_sub is not None:
+                    sub_ids[sub] = str(found_sub["id"])
+                    sub_listings[sub] = ops.list_children(sub_ids[sub])
+                elif not dry_run:
+                    sub_ids[sub] = ops.create_folder(cust_folder_id, sub)
+                    created_folders.append(f"{rel_base}/{sub}")
+                    sub_listings[sub] = []
+                else:
+                    sub_ids[sub] = ""
+                    sub_listings[sub] = []
+            else:
+                sub_ids[sub] = ""
+                sub_listings[sub] = []
+
+        target_name, match = _pick_target_name(base_name, local_md5, sub_listings[sub])
+        if match is not None:
+            results.append(
+                {
+                    "status": "skipped_same_md5",
+                    "file_id": str(match.get("id") or ""),
+                    "md5": local_md5,
+                    "bytes": size,
+                    "subfolder": sub,
+                    "target_name": target_name,
+                    "target_path": f"{rel_base}/{sub}/{target_name}",
+                }
+            )
+            continue
+
+        if dry_run:
+            results.append(
+                {
+                    "status": "dry_run_upload",
+                    "md5": local_md5,
+                    "bytes": size,
+                    "subfolder": sub,
+                    "target_name": target_name,
+                    "target_path": f"{rel_base}/{sub}/{target_name}",
+                }
+            )
+            continue
+
+        meta = ops.upload_file(item.local_path, target_name, sub_ids[sub])
+        file_id = str(meta.get("id") or "")
+        if not file_id:
+            all_ok = False
+            results.append(
+                {
+                    "status": "error_no_file_id",
+                    "md5": local_md5,
+                    "subfolder": sub,
+                    "target_name": target_name,
+                    "target_path": f"{rel_base}/{sub}/{target_name}",
+                }
+            )
+            continue
+
+        read_back = ops.get_file_meta(file_id)
+        remote_md5 = str(read_back.get("md5Checksum") or "").lower()
+        if remote_md5 != local_md5.lower():
+            broken_name = target_name if target_name.startswith("BROKEN-") else f"BROKEN-{target_name}"
+            ops.rename_file(file_id, broken_name)
+            all_ok = False
+            sub_listings[sub].append({"id": file_id, "name": broken_name, "md5Checksum": remote_md5, "mimeType": ""})
+            results.append(
+                {
+                    "status": "broken_md5_mismatch",
+                    "file_id": file_id,
+                    "local_md5": local_md5,
+                    "remote_md5": remote_md5,
+                    "renamed_to": broken_name,
+                    "subfolder": sub,
+                    "target_name": target_name,
+                }
+            )
+            continue
+
+        entry = {"id": file_id, "name": target_name, "md5Checksum": remote_md5, "mimeType": ""}
+        sub_listings[sub].append(entry)
+        results.append(
+            {
+                "status": "uploaded_verified",
+                "file_id": file_id,
+                "md5": remote_md5,
+                "bytes": size,
+                "subfolder": sub,
+                "target_name": target_name,
+                "target_path": f"{rel_base}/{sub}/{target_name}",
+            }
+        )
+
+    return {
+        "ok": all_ok,
+        "dry_run": dry_run,
+        "caller": caller,
+        "folder_path": rel_base,
+        "customers_folder_id": cust_root_id or None,
+        "customer_folder_id": cust_folder_id or None,
+        "created_folders": created_folders,
+        "results": results,
+    }
+
+
+def parse_row_json(row: dict[str, Any], default_kind: str = "media") -> tuple[str, str, list[FilingItem]]:
+    """Parse a care row dict (`customer_id`/`sender_id`, `display_name`, `media`/`files`)."""
+    cid = str(row.get("customer_id") or row.get("sender_id") or row.get("line_user_id") or "").strip()
+    dname = str(row.get("display_name") or "").strip()
+    raw_media = row.get("media_files") or row.get("media") or []
+    items: list[FilingItem] = []
+    for entry in raw_media:
+        if isinstance(entry, str):
+            items.append(FilingItem(local_path=Path(entry), kind=default_kind))
+        elif isinstance(entry, dict):
+            path_val = entry.get("path") or entry.get("local_path") or ""
+            if not path_val:
+                continue
+            kind = str(entry.get("kind") or default_kind).strip().lower()
+            tname = entry.get("target_name") or entry.get("name")
+            items.append(FilingItem(local_path=Path(str(path_val)), kind=kind, target_name=str(tname) if tname else None))
+    return cid, dname, items
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="File a MoonieX Care row's media into Drive (dry-run by default).")
+    ap.add_argument("--row-json", help="Path to a care row JSON file (or '-' for stdin)")
+    ap.add_argument("--customer-id", help="LINE user id (uses last 6 alphanumeric chars)")
+    ap.add_argument("--display-name", default="", help="Customer display name")
+    ap.add_argument("--kind", choices=ALLOWED_KINDS, default="media", help="Default subfolder (media=Media/, payment=Payments/)")
+    ap.add_argument("--file", dest="files", action="append", default=[], help="Local media file path (repeatable)")
+    ap.add_argument("--caller", choices=ALLOWED_CALLERS, default="ingest", help="Authorized writer (care_send or ingest)")
+    ap.add_argument("--customers-folder-id", default=None, help="Override PROJECT/MOONIEX/CUSTOMERS Drive folder id")
+    ap.add_argument("--dry-run", action="store_true", default=True, help="Plan only; do not write to Drive (default)")
+    ap.add_argument("--go", action="store_true", help="Actually create missing folders and upload (overrides --dry-run)")
+    args = ap.parse_args(argv)
+
+    if args.row_json:
+        raw = sys.stdin.read() if args.row_json == "-" else Path(args.row_json).read_text(encoding="utf-8")
+        row = json.loads(raw)
+        if not isinstance(row, dict):
+            raise SystemExit("row JSON must be an object")
+        cid, dname, items = parse_row_json(row, default_kind=args.kind)
+        if args.customer_id:
+            cid = args.customer_id
+        if args.display_name:
+            dname = args.display_name
+        for f in args.files:
+            items.append(FilingItem(local_path=Path(f), kind=args.kind))
+    else:
+        cid = args.customer_id or ""
+        dname = args.display_name
+        items = [FilingItem(local_path=Path(f), kind=args.kind) for f in args.files]
+
+    try:
+        report = file_care_media(
+            customer_id=cid,
+            display_name=dname,
+            items=items,
+            caller=args.caller,
+            dry_run=not args.go,
+            customers_folder_id=args.customers_folder_id,
+        )
+    except FilingError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

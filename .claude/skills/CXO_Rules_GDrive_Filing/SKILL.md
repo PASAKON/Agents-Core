@@ -622,6 +622,16 @@ CEO ruling (`Q-20261213-1754-0163`, co-designed across `MYPASAKON` & `BLACK LIQU
 2. If it's a brand-new folder that doesn't exist in Drive yet, create it with
    `create_folder` (after asking), then record the returned ID in the map.
 
+## MoonieX Care — customer folders (CEO 2026-12-02, PM-20261227-039)
+
+Approved by the CEO on 2026-12-02 for MoonieX Care customer media and payment evidence:
+
+- **Path:** `PROJECT/MOONIEX/CUSTOMERS/<display name> · <LINE id last 6>/` with `Media/` (inbound screenshots, trade images, attachments) and `Payments/` (payout slips, QR receipts, payment evidence).
+- **Private only:** stays strictly private to the CEO's Drive. Never create sharing permissions or public/link-share URLs.
+- **Writers:** only `care_send` / `ingest` may write here (enforced by `tools/care_drive_file.py --caller care_send|ingest`, which defaults to `--dry-run`).
+- **Safety:** never delete or trash anything on Drive or local disk; re-runs skip matching md5s; changed bytes under the same name take `_v2`, `_v3` (Rule 11); every upload reads `md5Checksum` back by file id (Rule 12) and renames a mismatch `BROKEN-<name>` (Rule 10).
+- **Public-repo privacy:** never write real customer names, display names, handles, or LINE ids in git, tests, or PRs.
+
 ## Field notes
 
 - 2026-09-23 [WRONG] §Film work — the «บัญชี» row says the Element plates live on Drive AND on the Mac ("Drive is the archive, ~/Desktop/banchi-plates/ is the working copy"). The bridge lists Element/Character, /Location, /Prop as EMPTY, so the Mac folder was the only copy; it was deleted in a disk clear-up and tools/build_shotsheet.py then refused every sheet. Fix: after the re-harvest, upload the plates to Element/<kind>/ and verify by name+size before trusting the row again. · evidence: session cto-8c06958c, drive_get.find on 1mQ5Hx…/1DlzY…/1ZgN1F… → 0 files, task-f78ca70e → §«บัญชี» loop (merged into the 2026-09-24 note) · status: promoted
