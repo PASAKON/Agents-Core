@@ -252,3 +252,84 @@ def test_refuses_active_assignments_and_non_t4(tmp_path: Path):
 
     res_l4 = t4.run_t4([], tmp_path, max_credits=0.6, runner=fake_l4, sleep_fn=lambda _s: None, tail_wait_s=0, session_name="my-t4", install_signals=False)
     assert res_l4["exit_code"] == t4.EXIT_WRONG_GPU and res_l4["runtime_deleted"] is True
+
+
+def test_late_appearing_vm_after_new_timeout_is_deleted_after_tail_wait(tmp_path: Path):
+    """CTO follow-up: `new` times out, first `sessions` is empty, post-tail `sessions` shows our VM -> must delete it."""
+    import pytest
+
+    calls: list[list[str]] = []
+    sess_n = {"n": 0}
+    stopped = {"done": False}
+    slept: list[float] = []
+
+    def fake(args, **_kw):
+        calls.append(args)
+        if args[0] == "usage":
+            return _cp("Current balance: 2499.86\nUsage rate: 0.00\nActive assignments: 0\n")
+        if args[0] == "new":
+            return _cp("timed out", returncode=124)
+        if args[0] == "sessions":
+            sess_n["n"] += 1
+            # 1: pre-flight (empty), 2: finally check right after timeout (still empty!),
+            # 3: post-tail check (VM appeared late!), 4+: gone after stop.
+            if sess_n["n"] == 3 and not stopped["done"]:
+                return _cp("[my-t4] ep-late | Hardware: T4 | Shape: std | Variant: GPU\n")
+            return _cp("No active sessions found on server.\n")
+        if args[0] == "stop" and args == ["stop", "-s", "my-t4"]:
+            stopped["done"] = True
+            return _cp("stopped")
+        return _cp("")
+
+    res = t4.run_t4(
+        [], tmp_path, max_credits=0.6, runner=fake,
+        sleep_fn=lambda s: slept.append(s), tail_wait_s=180, session_name="my-t4", install_signals=False,
+    )
+    assert slept == [180]
+    assert stopped["done"] is True
+    assert ["stop", "-s", "my-t4"] in calls
+    assert res["runtime_deleted"] is True
+    assert res["ok"] is False
+
+    # Post-run active != 0 or unreadable usage must never exit 0.
+    clip = tmp_path / "S2.mp4"
+    clip.write_bytes(b"ok")
+    for mode in ("active_nonzero", "unreadable"):
+        u_n = {"n": 0}
+        st = {"done": False}
+        c_log: list[list[str]] = []
+
+        def fake_post(args, **kw):
+            c_log.append(args)
+            if args[0] == "usage":
+                u_n["n"] += 1
+                if u_n["n"] == 1:
+                    return _cp("Current balance: 2499.86\nUsage rate: 0.00\nActive assignments: 0\n")
+                if mode == "active_nonzero":
+                    return _cp("Current balance: 2499.86\nUsage rate: 0.00\nActive assignments: 1\n")
+                return _cp("garbled", returncode=1)
+            if args[0] == "sessions":
+                if st["done"] or not any(c[0] == "new" for c in c_log):
+                    return _cp("No active sessions found on server.\n")
+                return _cp("[my-t4] ep-1 | Hardware: T4 | Shape: std | Variant: GPU\n")
+            if args[0] == "exec":
+                st_in = kw.get("stdin") or ""
+                if "MKDIR_OK" in st_in:
+                    return _cp("MKDIR_OK\n")
+                if "--setup" in st_in:
+                    return _cp("G1_SETUP_DONE\n")
+                return _cp("G1_CLIP_DONE S2 cuts\n")
+            if args[0] == "download":
+                Path(args[-1]).write_text(_valid_rec("S2"), encoding="utf-8")
+                return _cp("ok")
+            if args[0] == "stop":
+                st["done"] = True
+                return _cp("stopped")
+            return _cp("ok")
+
+        r = t4.run_t4([clip], tmp_path / mode, max_credits=0.6, runner=fake_post, sleep_fn=lambda _s: None, tail_wait_s=0, session_name="my-t4", install_signals=False)
+        assert r["ok"] is False and r["exit_code"] != 0
+
+    # CLI must NOT expose --no-tail-wait.
+    with pytest.raises(SystemExit):
+        t4.main(["--clips", str(clip), "--out", str(tmp_path / "cli"), "--max-credits", "0.6", "--no-tail-wait"])

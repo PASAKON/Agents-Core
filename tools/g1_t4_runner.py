@@ -536,16 +536,43 @@ def run_t4(
             for sig, handler in prev_handlers.items():
                 signal.signal(sig, handler)
 
-    # Guard 10: Read balance after delete (+ optional 3-minute billing tail re-read) and compare against --max-credits.
+    # Guard 10: Read balance after delete (+ 180s billing tail re-read), re-verify runtime is gone AFTER tail wait
+    # (catches a late-appearing VM after `colab new` timeout), and refuse exit 0 if usage is unreadable or active != 0.
     if tail_wait_s > 0:
         sleep_fn(tail_wait_s)
-    u_after = runner(["usage"], colab_bin=colab_bin, timeout=60)
-    if u_after.returncode == 0:
+    if might_exist:
+        deleted2, ep_final2 = _stop_and_verify(
+            name, endpoint, runner=runner, colab_bin=colab_bin, unassign_fn=unassign_fn,
+        )
+        result_summary["runtime_deleted"] = bool(result_summary.get("runtime_deleted", True) and deleted2)
+        result_summary["endpoint"] = ep_final2 or endpoint
+        if not deleted2:
+            print(f"RUNTIME STILL ALIVE session={name} endpoint={ep_final2 or endpoint or 'unknown'}", file=sys.stderr, flush=True)
+            result_summary["ok"] = False
+            result_summary["exit_code"] = EXIT_STILL_ALIVE
+        else:
+            print(f"[POST-TAIL VERIFIED] session={name} endpoint={ep_final2 or endpoint or '?'} deleted=True", flush=True)
+
+    try:
+        u_after = runner(["usage"], colab_bin=colab_bin, timeout=60)
+        if u_after.returncode != 0:
+            raise RuntimeError(f"post-run colab usage failed ({u_after.returncode})")
         usage_end = parse_usage((u_after.stdout or "") + "\n" + (u_after.stderr or ""))
+    except Exception as exc:  # noqa: BLE001 -- unreadable post-run usage must never exit 0
+        result_summary["usage_end_error"] = f"{type(exc).__name__}: {exc}"
+        result_summary["ok"] = False
+        if result_summary.get("exit_code") == EXIT_OK:
+            result_summary["exit_code"] = EXIT_FAIL
+    else:
         drop = round(usage_start["balance"] - usage_end["balance"], 4)
         result_summary["usage_end"] = usage_end
         result_summary["balance_drop_cu"] = drop
         print(f"[AFTER] balance={usage_end['balance']:.2f} CU active={usage_end['active']} drop={drop:.4f} CU cap={max_credits:.2f}", flush=True)
+        if usage_end["active"] != 0:
+            result_summary["ok"] = False
+            result_summary["reason_active_after"] = f"post-run active assignments={usage_end['active']}"
+            if result_summary.get("exit_code") in (EXIT_OK, EXIT_OVER_CAP):
+                result_summary["exit_code"] = EXIT_STILL_ALIVE
         if drop > max_credits:
             result_summary["over_cap"] = True
             if result_summary.get("exit_code") == EXIT_OK:
@@ -556,11 +583,11 @@ def run_t4(
 
 def main(argv: list[str] | None = None) -> int:
     # Guard 9: allow_abbrev=False, single mandatory --max-credits flag, no short alias, no second cap flag.
+    # CLI always waits TAIL_WAIT_S before post-tail verify + balance read (no --no-tail-wait flag on CLI).
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--clips", nargs="+", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--max-credits", type=float, required=True)
-    ap.add_argument("--no-tail-wait", action="store_true")
     ap.add_argument("--print-remote-sha256", action="store_true")
     args = ap.parse_args(argv)
     if args.print_remote_sha256:
@@ -570,7 +597,7 @@ def main(argv: list[str] | None = None) -> int:
         args.clips,
         args.out,
         max_credits=args.max_credits,
-        tail_wait_s=0.0 if args.no_tail_wait else TAIL_WAIT_S,
+        tail_wait_s=TAIL_WAIT_S,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return int(res.get("exit_code", EXIT_FAIL))
