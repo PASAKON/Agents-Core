@@ -414,7 +414,7 @@ def test_ea_backtest_ps1_static_safety_checks():
 ])
 def test_cfo_allows_exact_spend_ledger_status(unit, cap):
     cmd = f"bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit {unit} --month-cap {cap}"
-    assert ap.refusal("run_command", {"CommandLine": cmd}, "/opt/MoonieXHQ/Agents/Core", "cfo") is None
+    assert ap.refusal("run_command", {"CommandLine": cmd}, str(ap.ROOT), "cfo") is None
 
 
 @pytest.mark.parametrize("cmd", [
@@ -434,10 +434,10 @@ def test_cfo_allows_exact_spend_ledger_status(unit, cap):
     "bash scripts/hub/org-python.sh -m tools.spend_ledger --help",
 ])
 def test_cfo_refuses_other_spend_ledger_verbs_and_forms(cmd):
-    assert ap.refusal("run_command", {"CommandLine": cmd}, "/opt/MoonieXHQ/Agents/Core", "cfo")
+    assert ap.refusal("run_command", {"CommandLine": cmd}, str(ap.ROOT), "cfo")
 
 
 @pytest.mark.parametrize("role", ["cto", "cmo", "coo", "cgo", "project_head", "project_manager", ""])
 def test_other_roles_refused_spend_ledger_status(role):
     cmd = "bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit usd --month-cap 80"
-    assert ap.refusal("run_command", {"CommandLine": cmd}, "/opt/MoonieXHQ/Agents/Core", role)
+    assert ap.refusal("run_command", {"CommandLine": cmd}, str(ap.ROOT), role)
