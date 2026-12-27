@@ -1069,12 +1069,12 @@ def test_mcp_media_refusals(mhub, tools, stage, tmp_path, media, extra, code):
 
 
 def test_the_coo_ask_ceo_tool_takes_media_and_pick():
-    tree = ast.parse((ROOT / "runners" / "coo_mcp_server.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "runners" / "cos_mcp_server.py").read_text(encoding="utf-8"))
     fns = [n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_ask_ceo"]
     assert len(fns) == 1
     names = [a.arg for a in fns[0].args.args]
     assert "media" in names and "pick" in names
-    assert "media=media" in ast.get_source_segment((ROOT / "runners" / "coo_mcp_server.py").read_text(encoding="utf-8"), fns[0])
+    assert "media=media" in ast.get_source_segment((ROOT / "runners" / "cos_mcp_server.py").read_text(encoding="utf-8"), fns[0])
 
 
 # ================================================================== wait: the picked: line

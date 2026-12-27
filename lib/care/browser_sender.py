@@ -1525,18 +1525,19 @@ class BrowserSender:
         outbox: Outbox,
         driver: BrowserDriver,
         cfg: BrowserSenderConfig = BrowserSenderConfig(),
-        alert_coo: Callable[[str], None] = lambda _msg: None,
+        alert_cos: Callable[[str], None] | None = None,
         pacer: Optional[JitterPacer] = None,
         http: Optional[Http] = None,
         token: Optional[str] = None,
         dry_run: bool = False,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         winbox_only: bool = False,
+        alert_coo: Callable[[str], None] | None = None,
     ):
         self.outbox = outbox
         self.driver = driver
         self.cfg = cfg
-        self.alert_coo = alert_coo
+        self.alert_cos = alert_cos if alert_cos is not None else (alert_coo if alert_coo is not None else (lambda _msg: None))
         self.pacer = pacer if pacer is not None else JitterPacer(cfg.pacing)
         self.dry_run = dry_run
         self.clock = clock
@@ -1545,6 +1546,14 @@ class BrowserSender:
         self._reply_backend = (
             None if winbox_only else (ReplyBackend(http, token) if (http is not None and token) else None)
         )
+
+    @property
+    def alert_coo(self) -> Callable[[str], None]:
+        return self.alert_cos
+
+    @alert_coo.setter
+    def alert_coo(self, fn: Callable[[str], None]) -> None:
+        self.alert_cos = fn
 
     def is_enabled(self) -> bool:
         flag = self.outbox.get_flag(SENDER_ENABLED_FLAG)
@@ -1567,7 +1576,7 @@ class BrowserSender:
         if not self.dry_run:
             self.outbox.mark_deferred(row_id, "oa_logged_out_awaiting_relay")
             if self.outbox.set_flag_once(LOGOUT_ALERT_FLAG, "1"):
-                self.alert_coo(
+                self.alert_cos(
                     "care browser sender logged out on winbox:9285; pending outbox rows preserved until relay login "
                     f"at {RELAY_URL}"
                 )
@@ -1578,7 +1587,7 @@ class BrowserSender:
         if self.outbox.get_flag(SENDER_ENABLED_FLAG) != "false":
             self.outbox.set_flags({SENDER_ENABLED_FLAG: "false", KILL_REASON_FLAG: trigger})
         if self.outbox.set_flag_once(KILL_ALERT_FLAG, trigger):
-            self.alert_coo(f"care browser sender kill switch tripped: {trigger}. Log in or clear it at {RELAY_URL}")
+            self.alert_cos(f"care browser sender kill switch tripped: {trigger}. Log in or clear it at {RELAY_URL}")
 
     def _fallback_when_off(self, row: dict, reason: str) -> str:
         rid = row["id"]
@@ -1649,7 +1658,7 @@ class BrowserSender:
         if self.outbox.foreign_account_numbers(row):
             if not self.dry_run:
                 self.outbox.mark_failed(row_id, "blocked_foreign_account_number")
-            self.alert_coo(f"care outbox row {row_id} blocked: foreign account number (routed to human)")
+            self.alert_cos(f"care outbox row {row_id} blocked: foreign account number (routed to human)")
             return "blocked_foreign_account_number"
 
         if hasattr(self.driver, "bind_expected_recipient"):
@@ -1702,7 +1711,7 @@ class BrowserSender:
         if not ch_ok:
             if not self.dry_run:
                 self.outbox.mark_failed(row_id, "channel_check_mismatch")
-            self.alert_coo("care browser sender channel check mismatch")
+            self.alert_cos("care browser sender channel check mismatch")
             return "failed_channel_check"
 
         # 7. Mandatory Recipient Readback before marking sending.
@@ -1710,7 +1719,7 @@ class BrowserSender:
         if not rec_ok:
             if not self.dry_run:
                 self.outbox.mark_failed(row_id, "recipient_readback_mismatch")
-            self.alert_coo("care browser sender recipient readback mismatch")
+            self.alert_cos("care browser sender recipient readback mismatch")
             return "failed_recipient_readback"
 
         if self.dry_run:

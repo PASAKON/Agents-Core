@@ -44,14 +44,24 @@ class CareSender:
     announcements after expiry, else defer for the S2 browser sender."""
 
     def __init__(self, outbox: Outbox, http: Http, token: str, cfg: QuotaConfig,
-                 alert_coo: Callable[[str], None] = lambda msg: None,
+                 alert_cos: Callable[[str], None] | None = None,
                  dry_run: bool = True, clock=lambda: datetime.now(timezone.utc),
-                 browser_sender=None):
+                 browser_sender=None,
+                 alert_coo: Callable[[str], None] | None = None):
         self.outbox, self.http, self._token, self.cfg = outbox, http, token, cfg
-        self.alert_coo, self.dry_run, self.clock = alert_coo, dry_run, clock
+        self.alert_cos = alert_cos if alert_cos is not None else (alert_coo if alert_coo is not None else (lambda msg: None))
+        self.dry_run, self.clock = dry_run, clock
         self.browser_sender = browser_sender
         self.reply = ReplyBackend(http, token)
         self.push = PushBackend(http, token)
+
+    @property
+    def alert_coo(self) -> Callable[[str], None]:
+        return self.alert_cos
+
+    @alert_coo.setter
+    def alert_coo(self, fn: Callable[[str], None]) -> None:
+        self.alert_cos = fn
 
     def _token_valid(self, row: dict) -> bool:
         if not row["reply_token"]:
@@ -95,7 +105,7 @@ class CareSender:
         if self.outbox.foreign_account_numbers(row):
             if not self.dry_run:
                 self.outbox.mark_failed(rid, "blocked_foreign_account_number")
-            self.alert_coo(f"care outbox row {rid} blocked: foreign account number (routed to human)")
+            self.alert_cos(f"care outbox row {rid} blocked: foreign account number (routed to human)")
             return "blocked_foreign_account_number"
         if self.dry_run:
             return "would_reply"
@@ -121,7 +131,7 @@ class CareSender:
         if self.outbox.foreign_account_numbers(row):
             if not self.dry_run:
                 self.outbox.mark_failed(rid, "blocked_foreign_account_number")
-            self.alert_coo(f"care outbox row {rid} blocked: foreign account number (routed to human)")
+            self.alert_cos(f"care outbox row {rid} blocked: foreign account number (routed to human)")
             return "blocked_foreign_account_number"
         halted = self.outbox.get_flag(self._halted_key()) is not None
         if halted:
@@ -136,7 +146,7 @@ class CareSender:
             dec = decide_push(self.cfg, used, 1, bool(row["critical"]))
             if dec.alert and self.outbox.set_flag_once(
                     f"alert240:{self.cfg.channel_id}:{month_key(self.clock())}", "1"):
-                self.alert_coo(f"care push quota at {dec.used + 1}/{self.cfg.monthly_limit}")
+                self.alert_cos(f"care push quota at {dec.used + 1}/{self.cfg.monthly_limit}")
         if not dec.allowed:
             if not self.dry_run:
                 self.outbox.mark_deferred(rid, f"push_blocked_{dec.reason}")

@@ -137,7 +137,7 @@ def format_spend_handoff_alert(
     return line
 
 
-def _default_send_coo_blocker(message: str) -> dict[str, Any]:
+def _default_send_cos_blocker(message: str) -> dict[str, Any]:
     cmd = [
         "bash",
         str(REPO_ROOT / "scripts" / "hub" / "org-python.sh"),
@@ -154,6 +154,9 @@ def _default_send_coo_blocker(message: str) -> dict[str, Any]:
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
     return {"ok": proc.returncode == 0, "rc": proc.returncode}
+
+
+_default_send_coo_blocker = _default_send_cos_blocker
 
 
 def _load_alert_state(state_file: Path) -> dict[str, float]:
@@ -212,7 +215,7 @@ def notify_spend_handoff_once(
     if dry_run and sender is None:
         return {"sent": False, "deduped": False, "dry_run": True, "key": key, "message": message}
 
-    send_fn = _default_send_coo_blocker if sender is None else sender
+    send_fn = _default_send_cos_blocker if sender is None else sender
     delivery = send_fn(message)
     delivered_ok = bool(delivery.get("ok")) if isinstance(delivery, Mapping) else bool(delivery)
     if not delivered_ok:

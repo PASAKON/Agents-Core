@@ -332,6 +332,7 @@ def test_cxo_config_gives_coo_the_gate_server_and_only_its_tools(tmp_path):
     (tmp_path / ".venv" / "bin").mkdir(parents=True)
     (tmp_path / ".venv" / "bin" / "python").write_text("")
     (tmp_path / "runners").mkdir()
+    shutil.copy(ROOT / "runners" / "cos_mcp_server.py", tmp_path / "runners" / "cos_mcp_server.py")
     shutil.copy(ROOT / "runners" / "coo_mcp_server.py", tmp_path / "runners" / "coo_mcp_server.py")
     entry = cxo_mcp_config._build("org", str(tmp_path), "coo")
     assert entry["args"] == ["-m", "runners.coo_mcp_server"]
@@ -794,7 +795,7 @@ def test_respawn_view_excludes_unrelated_payloads():
     with db_mod.get_conn() as conn:
         db_mod.log_event(conn, None, "test", "private_event", {"private": "secret"})
         assert conn.execute("SELECT * FROM coo_respawn_events").fetchall() == []
-    assert "FROM events" not in (ROOT / "runners/coo_gate.py").read_text()
+    assert "FROM events" not in (ROOT / "runners/cos_gate.py").read_text()
 
 
 def _respawn_at(now, role):
@@ -1977,9 +1978,9 @@ def test_letter_dispatch_single_delivery_fixed_sender_env_restore_and_no_spawn(m
     # Dispatcher's own environment is restored after the call.
     assert os.environ.get("CTO_SESSION_ID") == "dispatcher-prior-env"
     assert "CXO_ROLE" not in os.environ and "CXO_SESSION_ID" not in os.environ
-    # Message starts with the fixed COO peer-letter / not-CEO-approval notice.
+    # Message starts with the fixed COS peer-letter / not-CEO-approval notice.
     first_line = call["message"].splitlines()[0]
-    assert "COO" in first_line and "approval" in first_line.lower()
+    assert "COS" in first_line and "approval" in first_line.lower()
     assert call["message"].endswith(body_text)
 
     (done_ev,) = _letter_events("coo_letter_done")
@@ -2081,7 +2082,7 @@ def test_sql_clevel_letter_view_guard_and_proof_rows():
     with db_mod.get_conn() as conn:
         db_mod.log_event(conn, None, "test", "private_event", {"private": "secret"})
         assert conn.execute("SELECT * FROM coo_letter_events").fetchall() == []
-    assert "FROM events" not in (ROOT / "runners/coo_gate.py").read_text()
+    assert "FROM events" not in (ROOT / "runners/cos_gate.py").read_text()
 
 
 def test_letter_dispatch_delivers_cgo_and_project_manager_without_spawning(tmp_path, monkeypatch):
