@@ -604,7 +604,8 @@ def test_loop_answers_the_startup_prompts_then_reports_up(sim: Sim) -> None:
     sim.put("ps", "100 1 bash\n101 100 claude\n")
     # (the fake screen does not change on Enter, so the second look finds the prompt again
     # and the answer budget holds it back: one Down + one Enter, then "leaving the pane alone")
-    r = _loop(sim, SOMPONG_START_TIMEOUT_S="1", FAKE_SLEEP_LIMIT="6")
+    # 8 s of real clock: with 1 s a busy CI machine ran out of time before the first look (27 Dec, twice).
+    r = _loop(sim, SOMPONG_START_TIMEOUT_S="8", FAKE_SLEEP_LIMIT="6")
     assert r.returncode == 0, r.stderr
     assert "starting SomPong" in r.stderr
     assert "answered startup prompt: trust" in r.stderr
