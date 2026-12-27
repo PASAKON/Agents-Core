@@ -1363,6 +1363,23 @@ def invoke_care_llm_turn(
             http_post_fn=http_post_fn,
         )
         if agno_dec is not None:
+            from lib.care.lunar_shadow import load_shadow_config, schedule_shadow_turn
+
+            if load_shadow_config().enabled:
+                _sh_hist = [
+                    {"direction": str(m.get("direction") or "in"), "text": str(m.get("text") or "")}
+                    for m in chron_msgs[:-1]
+                ]
+                _sh_in = str(chron_msgs[-1].get("text") or "") if chron_msgs else ""
+                schedule_shadow_turn(
+                    channel_slug=profile.account_slug,
+                    agno_action=str(agno_dec.get("action") or "escalate"),
+                    agno_bubbles=list(agno_dec.get("bubbles") or ()),
+                    agno_model=str(agno_dec.get("_model_used") or ""),
+                    history=_sh_hist,
+                    inbound=_sh_in,
+                    customer_ref=str(customer_id or ""),
+                )
             if agno_dec.get("action") == "skip":
                 had_admin_out = any(str(m.get("direction") or "") == "out" for m in chron_msgs)
                 if not had_admin_out:

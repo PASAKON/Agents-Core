@@ -28,3 +28,12 @@ browser_sender:                    # S2 OA Manager browser sender (docs/design/m
     cooldown_seconds: [1.20, 2.80]
 outbound_facts_gate:
   mode: log_only # log_only | enforce (default log_only; flip to enforce after reviewing logs)
+lunar_shadow:
+  enabled: false                  # default OFF; flip only after CEO approves daily cost
+  daily_cap_usd: 0.25             # hard daily USD cap for shadow mode (Asia/Bangkok day)
+  max_output_tokens: 4096         # matches production stateless replay
+  thinking_budget: 512            # matches Arm B replay
+  model: gemini-3-flash-preview   # Gemini direct REST only (never OpenRouter fallback)
+  retention_days: 14              # auto-delete shadow JSONL logs older than 14 days
+  timeout_seconds: 15.0           # bounded HTTP timeout on shadow daemon thread
+  store_dir: /opt/MoonieXHQ/Work/MoonieXCare/state/lunar-shadow # outside git, chmod 0600

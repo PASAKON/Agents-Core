@@ -1580,6 +1580,19 @@ class LunarAgnoCommentWriter:
         reason = (str(resp.get("reason") or "")[:160] + tool_tag)[:220]
         bubbles = [str(b).strip() for b in (resp.get("bubbles") or []) if str(b).strip()]
 
+        from lib.care.lunar_shadow import load_shadow_config, schedule_shadow_turn
+
+        if load_shadow_config().enabled:
+            schedule_shadow_turn(
+                channel_slug="bl_tiktok_comment",
+                agno_action=raw_action,
+                agno_bubbles=bubbles,
+                agno_model=writer_label,
+                history=[],
+                inbound=(c.text or "").strip()[:400],
+                customer_ref=str(getattr(c, "comment_id", "") or ""),
+            )
+
         if raw_action == "reply" and bubbles:
             return Written(sanitize_gob_g_reply(bubbles[0]), "reply", reason, writer_label, cost)
         if raw_action == "skip":

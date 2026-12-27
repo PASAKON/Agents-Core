@@ -2632,7 +2632,7 @@ def plan_lunar_turn_or_agno(
         agno_url=agno_url,
         agno_transport=agno_transport,
     )
-    return _apply_outbound_facts_gate(
+    gated = _apply_outbound_facts_gate(
         dec,
         messages,
         channel_slug=channel_slug,
@@ -2640,6 +2640,28 @@ def plan_lunar_turn_or_agno(
         facts_mode=facts_mode,
         row_id=None,
     )
+    if dec.model_used:
+        from lib.care.lunar_shadow import load_shadow_config, schedule_shadow_turn
+
+        if load_shadow_config().enabled:
+            _sh_norm = normalize_messages(messages)
+            _sh_turns = group_turns(_sh_norm)
+            _sh_in = _sh_turns[-1].text.strip() if _sh_turns else ""
+            _sh_hist = [
+                {"direction": m.direction, "text": m.text}
+                for m in _sh_norm[:-1]
+                if (m.text or "").strip()
+            ]
+            schedule_shadow_turn(
+                channel_slug="bl_tiktok_dm",
+                agno_action=str(dec.action or "escalate"),
+                agno_bubbles=list(dec.bubbles or ()),
+                agno_model=str(dec.model_used or ""),
+                history=_sh_hist,
+                inbound=_sh_in,
+                customer_ref=str(customer_id or ""),
+            )
+    return gated
 
 
 def _plan_lunar_turn_or_agno_inner(
