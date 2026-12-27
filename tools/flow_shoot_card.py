@@ -93,7 +93,7 @@ def write_plain(path, data):
 
 def bundle():
     names = ['tools/' + n + '.py' for n in (
-        'flow_shoot', 'flow_cdp', 'flow_ledger', 'clip_review', 'decide',
+        'flow_shoot', 'flow_cdp', 'flow_tabs_health', 'flow_ledger', 'clip_review', 'decide',
         'storage_policy', 'flow_shoot_card_remote')]
     names += ['lib/config.py', 'lib/decision_ledger.py', 'lib/session_names.py']
     names += [n for n in ('tools/__init__.py', 'lib/__init__.py') if (ROOT / n).exists()]
