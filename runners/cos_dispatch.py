@@ -731,13 +731,25 @@ def letter_requests() -> list[dict]:
     return [r for r in reqs if int(r["id"]) not in done_ids]
 
 
-def _letter_done(request_id: int, *, role: str | None, ok: bool, reason: str) -> dict:
-    payload = {
+def _letter_done(
+    request_id: int,
+    *,
+    role: str | None,
+    ok: bool,
+    reason: str,
+    wake: str | None = None,
+    wake_error: str | None = None,
+) -> dict:
+    payload: dict = {
         "request_id": request_id,
         "role": role,
         "ok": bool(ok),
         "reason": reason,
     }
+    if wake in ("ok", "held", "failed"):
+        payload["wake"] = wake
+    if wake_error:
+        payload["wake_error"] = " ".join(str(wake_error).split())[:160]
     _event(None, "coo_letter_done", payload)
     return payload
 
@@ -928,13 +940,25 @@ def letter_once(*, now=None) -> list[dict]:
                 f"{message}"
             )
             send_kind = _LETTER_SEND_KIND[kind]
+            wake_state: str | None = None
+            wake_err = ""
             try:
                 if role == "project_manager":
                     _send_to_pm(body, subject=clean_subject, kind=send_kind, by_session=by_session)
+                    wake_state = "ok"
                 else:
+                    if hasattr(send_to_cxo, "_set_last_wake_status"):
+                        send_to_cxo._set_last_wake_status(None, "")
                     with _as_cos_sender(by_session):
                         send_to_cxo.send(role, body, subject=clean_subject, kind=send_kind)
+                    if hasattr(send_to_cxo, "last_wake_status"):
+                        wake_state, wake_err = send_to_cxo.last_wake_status()
             except Exception as exc:
+                pm_wake_fail = (
+                    role == "project_manager"
+                    and isinstance(exc, RuntimeError)
+                    and str(exc) == "project_manager room not woken"
+                )
                 log.warning(
                     "clevel_letter %s role=%s failed: %s",
                     req_id, role, type(exc).__name__,
@@ -944,12 +968,32 @@ def letter_once(*, now=None) -> list[dict]:
                     role=role,
                     ok=False,
                     reason=_safe_send_failure_reason(exc, role),
+                    wake="failed" if pm_wake_fail else None,
+                    wake_error=(str(exc) if pm_wake_fail else None),
                 ))
                 done_ids.add(req_id)
                 continue
 
-            log.info("clevel_letter %s role=%s delivered", req_id, role)
-            results.append(_letter_done(req_id, role=role, ok=True, reason="delivered"))
+            if wake_state == "failed":
+                done_reason = "delivered (wake failed; retrying)"
+                log.warning(
+                    "clevel_letter %s role=%s delivered wake=failed: %s",
+                    req_id, role, wake_err or "unknown",
+                )
+            elif wake_state == "held":
+                done_reason = "delivered (wake held)"
+                log.info("clevel_letter %s role=%s delivered wake=held", req_id, role)
+            else:
+                done_reason = "delivered"
+                log.info("clevel_letter %s role=%s delivered%s", req_id, role, " wake=ok" if wake_state == "ok" else "")
+            results.append(_letter_done(
+                req_id,
+                role=role,
+                ok=True,
+                reason=done_reason,
+                wake=wake_state,
+                wake_error=(wake_err if wake_state == "failed" else None),
+            ))
             done_ids.add(req_id)
         except Exception as exc:
             log.warning("clevel_letter %s error: %s", req_id, type(exc).__name__)
@@ -966,8 +1010,13 @@ def letter_once(*, now=None) -> list[dict]:
     return results
 
 
+def wake_retry_once() -> None:
+    from tools import agent_transport
+    agent_transport.process_wake_retries()
+
+
 def tick(environ=None) -> None:
-    for step in (close_once, reap_once, fit_once, respawn_once, letter_once, lambda: dispatch_once(environ)):
+    for step in (close_once, reap_once, fit_once, respawn_once, letter_once, wake_retry_once, lambda: dispatch_once(environ)):
         try:
             step()
         except Exception:

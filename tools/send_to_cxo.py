@@ -76,6 +76,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -430,6 +431,20 @@ def _report_wakes_immediately(sender: Identity, kind: str | None) -> bool:
     return kind == "report" and (sender.role == PH_ROLE or sender.kind in ("dev", "worker"))
 
 
+_LAST_WAKE_LOCAL = threading.local()
+
+
+def _set_last_wake_status(status: str | None, error: str = "") -> None:
+    _LAST_WAKE_LOCAL.status = status
+    _LAST_WAKE_LOCAL.error = " ".join(str(error or "").split())[:160]
+
+
+def last_wake_status() -> tuple[str | None, str]:
+    """Return `(status, error)` from this thread's last `wake_for_letter()` call.
+    `status` is `'ok'`, `'held'`, `'failed'`, or `None` when no local wake ran."""
+    return getattr(_LAST_WAKE_LOCAL, "status", None), str(getattr(_LAST_WAKE_LOCAL, "error", "") or "")
+
+
 def wake_for_letter(role: str, session_id: str, label: str, prio: str = "normal",
                     kind: str | None = None, *, force_wake: bool = False) -> bool | None:
     """The wake for a just-written letter. `kind` is `mailbox.letter_kind` of it:
@@ -444,6 +459,7 @@ def wake_for_letter(role: str, session_id: str, label: str, prio: str = "normal"
     if not force_wake:
         try:
             if not mailbox.wake_due(role, session_id, prio, kind=kind):
+                _set_last_wake_status("held", "debounce or fyi/report")
                 try:
                     notify.info(f"[send_to_cxo] wake held (debounce or fyi/report): {role}-{session_id}")
                 except Exception:
@@ -452,6 +468,10 @@ def wake_for_letter(role: str, session_id: str, label: str, prio: str = "normal"
         except Exception:
             pass
     woke = _attempt_wake(role, session_id, label)
+    if woke:
+        _set_last_wake_status("ok", "")
+    else:
+        _set_last_wake_status("failed", agent_transport.last_wake_error() or "wake failed")
     if mailbox.envelope_on():
         mailbox.note_wake(role, session_id)
     return woke
@@ -912,6 +932,7 @@ def send(role: str, message: str, sender: str | None = None, *,
                           **_envelope_kw(subject, kind=kind, prio=prio))
     if role in SINGLETON_ROLES:
         _share_letter(letter)
+    _set_last_wake_status(None, "")
     wake_for_letter(role, sid, label, mailbox.letter_prio(kind, prio),
                     effective_kind, force_wake=force_report_wake)
     return (f"queued to {display_for(role)} #{sid}: [{label}] : {message}"
@@ -1045,6 +1066,7 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
     mailbox.send(PH_ROLE, sid, message, from_role, from_sid, chain=chain,
                  **_envelope_kw(subject, kind=kind, prio=prio))
     ph_effective_kind = mailbox.letter_kind(kind, message)
+    _set_last_wake_status(None, "")
     wake_for_letter(PH_ROLE, sid, label, mailbox.letter_prio(kind, prio),
                     ph_effective_kind, force_wake=_report_wakes_immediately(sender_identity, ph_effective_kind))
     return (f"queued to Project Head #{sid}: [{label}] : {message}"
@@ -1074,6 +1096,7 @@ def _send_to_pm(sid: str | None, message: str, sender: str | None = None, *,
     mailbox.send(PM_ROLE, target_sid, message, from_role, from_sid, chain=chain,
                  **_envelope_kw(subject, kind=kind, prio=prio))
     pm_effective_kind = mailbox.letter_kind(kind, message)
+    _set_last_wake_status(None, "")
     wake_for_letter(PM_ROLE, target_sid, label, mailbox.letter_prio(kind, prio),
                     pm_effective_kind, force_wake=True)
     return (f"queued to {PM_ROLE} #{target_sid}: [{label}] : {message}"
