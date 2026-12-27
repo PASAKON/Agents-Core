@@ -1,0 +1,47 @@
+# Daily zero-model CGO viral-loop pipeline config (shared CGO + CMO pipeline).
+# Schedule: pull + digest at 06:30 Asia/Bangkok; wake CGO at 08:50 Asia/Bangkok.
+# Competitor channels and rebate_leads.json are intentionally out of scope until CEO/COS confirm.
+timezone: Asia/Bangkok
+pull_schedule: "06:30"
+wake_schedule: "08:50"
+cgo_target_role: cgo
+cgo_preferred_sid: a5da7403
+
+state_dir: state/cgo
+daily_dir_template: state/cgo/daily/{date}
+digest_path_template: state/cgo/daily-digest-{date}.json
+alerts_path_template: state/cgo/alerts-{date}.json
+retention_map_filename: retention_map.csv
+
+tiktok_accounts:
+  - name: black_liquidity
+    out_dir: state/cgo/bl
+    wait_lock_seconds: 1800
+  - name: mypasakon
+    out_dir: state/cgo/mpk
+    wait_lock_seconds: 1800
+
+youtube_channels:
+  - name: jadetally
+    configured_in_yt_jadetally: true
+    lookback_days: 28
+  - name: blackliquidity
+    configured_in_yt_jadetally: true
+    lookback_days: 28
+  - name: mypasakon
+    configured_in_yt_jadetally: false
+    reason: not_configured_in_yt_jadetally
+
+thresholds:
+  recent_hours: 24
+  d3_age_days: 3
+  d7_age_days: 7
+  d30_age_days: 30
+  d3_pass_views: 1000
+  max_drop_3s_to_5s_pts: 15.0
+  min_yt_zero_view_streak: 2
+  max_tiktok_hashtags: 5
+  top_drop_seconds: 3
+  step_timeout_seconds: 2700
+  term_grace_seconds: 30
+  yt_timeout_seconds: 120

@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""Zero-model daily CGO viral-loop pipeline (pull -> digest -> conditional 08:50 wake).
+
+Shared pipeline for CGO (`state/cgo/daily-digest-YYYY-MM-DD.json`) and CMO
+(`state/cgo/daily/YYYY-MM-DD/`). Zero AI tokens. All thresholds come from `config/cgo-daily.yaml`.
+
+Subcommands:
+    python -m tools.cgo_daily pull   [--date YYYY-MM-DD] [--config <yaml>] [--dry-run] [--json]
+    python -m tools.cgo_daily digest [--date YYYY-MM-DD] [--config <yaml>] [--json]
+    python -m tools.cgo_daily wake   [--date YYYY-MM-DD] [--config <yaml>] [--dry-run] [--json]
+
+Safety invariants:
+- Never solves a captcha (exit 3) and never signs in (exit 4); alerts CGO once per issue per day.
+- Never requests extra YouTube OAuth scopes or writes Reporting API jobs (strictly read-only).
+- Every missing metric is written as `null` plus an explicit `reason` (never fabricated as 0).
+- Pull failures always wake CGO at 08:50 (never treated as "no changes").
+- Uses existing browser locks inside `tools/bl_studio_pull.py` (`--wait-lock 1800`).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Any, Callable, Mapping, Sequence
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+DEFAULT_CONFIG_PATH = ROOT / "config" / "cgo-daily.yaml"
+BKK = timezone(timedelta(hours=7))
+
+EXIT_CAPTCHA = 3
+EXIT_SIGNED_OUT = 4
+
+_HASHTAG_TOKEN_RE = re.compile(r"#[^\s#]+")
+_GLUED_HASHTAG_RE = re.compile(r"#[A-Za-z0-9_\u0E00-\u0E7F]+#[A-Za-z0-9_\u0E00-\u0E7F]+")
+_MALFORMED_HASHTAG_RE = re.compile(r"#(?:$|[!?,.:;()\[\]{}\"']|[^\s#]*[!@$%^&*()+=\\|<>/]+)")
+
+
+def load_config(config_path: Path | None = None) -> dict[str, Any]:
+    path = Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"invalid YAML config at {path}")
+    return raw
+
+
+def _today_bkk(now: datetime | None = None) -> str:
+    return (now or datetime.now(timezone.utc)).astimezone(BKK).strftime("%Y-%m-%d")
+
+
+def _parse_utc(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _resolve_path(root: Path, raw: str) -> Path:
+    p = Path(raw)
+    return p if p.is_absolute() else (root / p)
+
+
+def _write_json_atomic(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(dict(data), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _load_alerts_state(path: Path) -> dict[str, Any]:
+    obj = _read_json(path) or {}
+    if not isinstance(obj.get("sent_keys"), list):
+        obj["sent_keys"] = []
+    return obj
+
+
+def _save_alerts_state(path: Path, state: Mapping[str, Any]) -> None:
+    _write_json_atomic(path, state)
+
+
+def _default_send_cgo_letter(subject: str, body: str, *, role: str = "cgo", preferred_sid: str = "") -> bool:
+    """Deliver a system letter directly to CGO's mailbox + wake (zero C-level spoofing)."""
+    from lib import mailbox
+    from tools import agent_transport, mail_wake
+
+    locks_dir = ROOT / "state" / "locks"
+    sid = ""
+    active_file = locks_dir / f"{role}-active"
+    if active_file.is_file():
+        sid = active_file.read_text(encoding="utf-8", errors="ignore").strip()
+    if not sid and preferred_sid:
+        if (locks_dir / f"{role}-{preferred_sid}.paseo").is_file() or (locks_dir / f"{role}-{preferred_sid}.lock").is_file():
+            sid = preferred_sid
+    if not sid:
+        return False
+    mailbox.send(role, sid, body, "system", "cgo-daily", kind="report", subject=subject)
+    woke = agent_transport.paseo_wake(role, sid, "CGO-DAILY", "cgo_daily")
+    if woke is None:
+        try:
+            mail_wake.wake(f"{role}-{sid}", "CGO-DAILY")
+        except Exception:
+            pass
+    return True
+
+
+def _send_alert_once(
+    alerts_path: Path,
+    dedupe_key: str,
+    subject: str,
+    body: str,
+    *,
+    role: str = "cgo",
+    preferred_sid: str = "",
+    sender_fn: Callable[[str, str], bool] | None = None,
+) -> bool:
+    state = _load_alerts_state(alerts_path)
+    sent_keys = set(str(k) for k in state.get("sent_keys") or ())
+    if dedupe_key in sent_keys:
+        return False
+    ok = (
+        bool(sender_fn(subject, body))
+        if sender_fn is not None
+        else _default_send_cgo_letter(subject, body, role=role, preferred_sid=preferred_sid)
+    )
+    if ok:
+        sent_keys.add(dedupe_key)
+        state["sent_keys"] = sorted(sent_keys)
+        _save_alerts_state(alerts_path, state)
+    return ok
+
+
+def _normalize_retention_curve(raw_curve: Any, duration_s: float | None = None) -> list[tuple[float, float]]:
+    """Return sorted `[(t_seconds, pct), ...]`; handles both seconds and milliseconds `t_s`."""
+    if not isinstance(raw_curve, list) or not raw_curve:
+        return []
+    pts: list[tuple[float, float]] = []
+    for entry in raw_curve:
+        if not isinstance(entry, Mapping):
+            continue
+        t_val = entry.get("t_s")
+        p_val = entry.get("pct")
+        if t_val is None or p_val is None:
+            continue
+        try:
+            t_f = float(t_val)
+            p_f = float(p_val)
+        except (TypeError, ValueError):
+            continue
+        pts.append((t_f, p_f))
+    if not pts:
+        return []
+    max_t = max(t for t, _ in pts)
+    is_ms = max_t > 1000.0 or (duration_s is not None and duration_s > 0 and max_t > duration_s * 10.0)
+    if is_ms:
+        pts = [(t / 1000.0, p) for t, p in pts]
+    pts.sort(key=lambda x: x[0])
+    return pts
+
+
+def _pct_at_second(pts: list[tuple[float, float]], target_s: float) -> float | None:
+    if not pts:
+        return None
+    best = min(pts, key=lambda x: abs(x[0] - target_s))
+    return best[1] if abs(best[0] - target_s) <= 0.6 else None
+
+
+def _video_retention_metrics(video: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract hold_3s_pct, hold_5s_pct, hold_10s_pct, and positive drop_3s_to_5s_pts (or None + reason)."""
+    dur = video.get("duration_s")
+    dur_f = float(dur) if isinstance(dur, (int, float)) else None
+    pts = _normalize_retention_curve(video.get("retention_curve"), duration_s=dur_f)
+
+    h3 = video.get("hold_3s_pct")
+    if not isinstance(h3, (int, float)):
+        h3 = _pct_at_second(pts, 3.0)
+    h5 = video.get("hold_5s_pct")
+    if not isinstance(h5, (int, float)):
+        h5 = _pct_at_second(pts, 5.0)
+    h10 = video.get("hold_10s_pct")
+    if not isinstance(h10, (int, float)):
+        h10 = _pct_at_second(pts, 10.0)
+
+    drop_raw = video.get("drop_3s_to_5s_pts")
+    if isinstance(drop_raw, (int, float)):
+        # Live bl_studio_pull stores hold_5s - hold_3s (negative means drop); convert to positive drop pts.
+        drop_pts = round(max(0.0, -float(drop_raw)) if float(drop_raw) <= 0 else float(drop_raw), 2)
+        if h3 is not None and h5 is not None:
+            drop_pts = round(float(h3) - float(h5), 2)
+    elif h3 is not None and h5 is not None:
+        drop_pts = round(float(h3) - float(h5), 2)
+    else:
+        drop_pts = None
+
+    hold_10_over_3 = (
+        round(float(h10) / float(h3), 4)
+        if (isinstance(h10, (int, float)) and isinstance(h3, (int, float)) and float(h3) > 0)
+        else None
+    )
+    return {
+        "hold_3s_pct": round(float(h3), 2) if isinstance(h3, (int, float)) else None,
+        "hold_5s_pct": round(float(h5), 2) if isinstance(h5, (int, float)) else None,
+        "hold_10s_pct": round(float(h10), 2) if isinstance(h10, (int, float)) else None,
+        "drop_3s_to_5s_pts": drop_pts,
+        "hold_10s_over_3s": hold_10_over_3,
+    }
+
+
+def _check_hashtags(text: str, *, max_tags: int) -> list[str]:
+    issues: list[str] = []
+    if not text:
+        return issues
+    if _GLUED_HASHTAG_RE.search(text):
+        issues.append("glued_hashtags")
+    # Ignore trailing incomplete hashtag when text is truncated at caption_80 (80 chars).
+    scan_text = text
+    if len(text) == 80 and "#" in text.rsplit(" ", 1)[-1]:
+        scan_text = text.rsplit("#", 1)[0]
+    tags = _HASHTAG_TOKEN_RE.findall(scan_text)
+    if len(tags) > max_tags:
+        issues.append(f"too_many_hashtags:{len(tags)}>{max_tags}")
+    if _MALFORMED_HASHTAG_RE.search(scan_text):
+        issues.append("malformed_hashtag")
+    return issues
+
+
+def _find_latest_pull(out_dir: Path, target_date: str) -> Path | None:
+    exact = out_dir / f"pull-{target_date}.json"
+    if exact.is_file():
+        return exact
+    return None
+
+
+def _find_d3_views_snapshot(out_dir: Path, video_id: str, post_dt: datetime, d3_age_days: int) -> int | None:
+    """Look up a video's views from its historical D+3 pull JSON if present."""
+    d3_date = (post_dt.astimezone(BKK).date() + timedelta(days=d3_age_days)).isoformat()
+    cand = out_dir / f"pull-{d3_date}.json"
+    data = _read_json(cand)
+    if not data:
+        return None
+    for v in data.get("videos") or ():
+        if isinstance(v, Mapping) and str(v.get("video_id") or "") == video_id:
+            vw = v.get("views")
+            if isinstance(vw, (int, float)):
+                return int(vw)
+    return None
+
+
+def parse_retention_map_csv(path: Path, *, top_n: int = 3) -> dict[str, Any]:
+    """Find the steepest 1-second drops in `retention_map.csv` (or return `null` + reason)."""
+    if not path.is_file():
+        return {"items": None, "reason": "missing_retention_map_csv"}
+    rows: list[tuple[float, float]] = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                t_raw = row.get("t_s") or row.get("second") or row.get("time_s")
+                p_raw = row.get("pct") or row.get("retention_pct") or row.get("avg_pct")
+                if t_raw is None or p_raw is None:
+                    continue
+                try:
+                    rows.append((float(t_raw), float(p_raw)))
+                except ValueError:
+                    continue
+    except OSError as exc:
+        return {"items": None, "reason": f"retention_map_read_error:{type(exc).__name__}"}
+    if len(rows) < 2:
+        return {"items": None, "reason": "retention_map_insufficient_rows"}
+    rows.sort(key=lambda x: x[0])
+    drops: list[dict[str, Any]] = []
+    for (t0, p0), (t1, p1) in zip(rows, rows[1:]):
+        drop = round(p0 - p1, 2)
+        if drop > 0:
+            drops.append({
+                "second": t0,
+                "next_second": t1,
+                "from_pct": round(p0, 2),
+                "to_pct": round(p1, 2),
+                "drop_pct": drop,
+            })
+    drops.sort(key=lambda d: (-d["drop_pct"], d["second"]))
+    return {"items": drops[:max(1, int(top_n))], "reason": None}
+
+
+def _check_yt_shorts_zero_streak(yt_data: Mapping[str, Any] | None, *, min_streak: int) -> tuple[dict[str, Any] | None, str | None]:
+    """Detect >= `min_streak` consecutive YouTube Shorts with 0 views when per-video data is present."""
+    if not isinstance(yt_data, Mapping):
+        return None, "missing_yt_data"
+    videos = yt_data.get("shorts") or yt_data.get("videos")
+    if not isinstance(videos, list):
+        return None, "yt_analytics_has_no_per_video_shorts_list"
+    ordered = sorted(
+        (v for v in videos if isinstance(v, Mapping)),
+        key=lambda x: str(x.get("published_at") or x.get("post_time_utc") or ""),
+        reverse=True,
+    )
+    streak = 0
+    zero_ids: list[str] = []
+    for v in ordered:
+        vw = v.get("views")
+        if not isinstance(vw, (int, float)):
+            break
+        if int(vw) == 0:
+            streak += 1
+            zero_ids.append(str(v.get("video_id") or v.get("id") or ""))
+        else:
+            break
+    if streak >= min_streak:
+        return {"streak": streak, "video_ids": zero_ids}, None
+    return None, None
+
+
+def _load_step_statuses_from_manifest(daily_dir: Path, date_str: str) -> dict[str, dict[str, Any]]:
+    """Read `step_statuses` from the day's manifest.json; missing manifest counts as a failed step."""
+    manifest = _read_json(daily_dir / "manifest.json")
+    if isinstance(manifest, dict) and isinstance(manifest.get("step_statuses"), dict):
+        return {str(k): dict(v) for k, v in manifest["step_statuses"].items() if isinstance(v, Mapping)}
+    return {
+        "manifest": {
+            "status": "failed",
+            "exit_code": None,
+            "reason": f"missing_manifest_json:{date_str}",
+        }
+    }
+
+
+def build_daily_digest(
+    *,
+    date_str: str,
+    cfg: Mapping[str, Any],
+    step_statuses: Mapping[str, Mapping[str, Any]] | None = None,
+    root: Path = ROOT,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Pure-Python digest generator writing zero fabricated numbers (`null` + `reason` on missing)."""
+    th = cfg.get("thresholds") or {}
+    recent_h = float(th.get("recent_hours", 24))
+    d3_age = int(th.get("d3_age_days", 3))
+    d7_age = int(th.get("d7_age_days", 7))
+    d30_age = int(th.get("d30_age_days", 30))
+    d3_pass_views = int(th.get("d3_pass_views", 1000))
+    max_drop_pts = float(th.get("max_drop_3s_to_5s_pts", 15.0))
+    min_yt_streak = int(th.get("min_yt_zero_view_streak", 2))
+    max_hashtags = int(th.get("max_tiktok_hashtags", 5))
+    top_drop_n = int(th.get("top_drop_seconds", 3))
+
+    ref_now = now or datetime.now(timezone.utc)
+    daily_dir = _resolve_path(root, str(cfg["daily_dir_template"]).format(date=date_str))
+    digest_path = _resolve_path(root, str(cfg["digest_path_template"]).format(date=date_str))
+    ret_map_path = daily_dir / str(cfg.get("retention_map_filename") or "retention_map.csv")
+
+    statuses = (
+        {str(k): dict(v) for k, v in step_statuses.items()}
+        if step_statuses is not None
+        else _load_step_statuses_from_manifest(daily_dir, date_str)
+    )
+    failed_steps = [
+        {"step": k, "status": v.get("status"), "reason": v.get("reason"), "exit_code": v.get("exit_code")}
+        for k, v in sorted(statuses.items())
+        if v.get("status") == "failed"
+    ]
+
+    anomalies: list[dict[str, Any]] = []
+    new_clips: list[dict[str, Any]] = []
+    d3_due: list[dict[str, Any]] = []
+    d7_due: list[dict[str, Any]] = []
+    d30_due: list[dict[str, Any]] = []
+    missing_data: list[dict[str, str]] = []
+    accounts_summary: dict[str, Any] = {}
+
+    for acct in cfg.get("tiktok_accounts") or ():
+        name = str(acct["name"])
+        out_dir = _resolve_path(root, str(acct["out_dir"]))
+        pull_path = _find_latest_pull(out_dir, date_str)
+        pull_data = _read_json(pull_path) if pull_path is not None else None
+        if pull_data is None:
+            missing_data.append({"source": f"tiktok_{name}", "field": "pull_json", "reason": f"missing pull-{date_str}.json"})
+            accounts_summary[name] = {"available": False, "reason": f"missing pull-{date_str}.json", "video_count": None}
+            continue
+        videos = [v for v in (pull_data.get("videos") or ()) if isinstance(v, Mapping)]
+        accounts_summary[name] = {"available": True, "pull_path": str(pull_path), "video_count": len(videos)}
+
+        for v in videos:
+            vid = str(v.get("video_id") or "")
+            post_dt = _parse_utc(v.get("post_time_utc"))
+            age_h = ((ref_now - post_dt).total_seconds() / 3600.0) if post_dt is not None else None
+            age_days = ((ref_now.astimezone(BKK).date() - post_dt.astimezone(BKK).date()).days) if post_dt is not None else None
+            views = int(v["views"]) if isinstance(v.get("views"), (int, float)) else None
+            caption = str(v.get("caption") or v.get("caption_80") or "")
+            ret = _video_retention_metrics(v)
+            traffic = v.get("traffic_sources") if isinstance(v.get("traffic_sources"), Mapping) else {}
+            search_pct = float(traffic["search"]) if isinstance(traffic.get("search"), (int, float)) else None
+            new_followers = int(v["new_followers"]) if isinstance(v.get("new_followers"), (int, float)) else None
+            saves = int(v["saves"]) if isinstance(v.get("saves"), (int, float)) else None
+
+            if age_h is not None and 0 <= age_h <= recent_h:
+                new_clips.append({"account": name, "video_id": vid, "views": views, "post_time_utc": v.get("post_time_utc")})
+                # [a] 24h anomalies
+                for h_issue in _check_hashtags(caption, max_tags=max_hashtags):
+                    anomalies.append({
+                        "source": "tiktok",
+                        "account": name,
+                        "video_id": vid,
+                        "kind": "hashtag_issue",
+                        "detail": h_issue,
+                        "value": caption,
+                        "threshold": max_hashtags,
+                    })
+                if v.get("fyp_ineligible") is True or v.get("penalty"):
+                    anomalies.append({
+                        "source": "tiktok",
+                        "account": name,
+                        "video_id": vid,
+                        "kind": "fyp_ineligible",
+                        "detail": str(v.get("fyp_ineligible_reason") or "penalty_or_fyp_ineligible"),
+                        "value": True,
+                        "threshold": False,
+                    })
+                if ret["drop_3s_to_5s_pts"] is not None and ret["drop_3s_to_5s_pts"] > max_drop_pts:
+                    anomalies.append({
+                        "source": "tiktok",
+                        "account": name,
+                        "video_id": vid,
+                        "kind": "drop_3s_to_5s",
+                        "detail": f"drop {ret['drop_3s_to_5s_pts']} pts > {max_drop_pts}",
+                        "value": ret["drop_3s_to_5s_pts"],
+                        "threshold": max_drop_pts,
+                    })
+
+            # [b] D+3
+            if age_days == d3_age:
+                verdict = ("PASS" if views >= d3_pass_views else "FAIL") if views is not None else None
+                follows_1k = (
+                    round((new_followers / views) * 1000.0, 2)
+                    if (new_followers is not None and views is not None and views > 0)
+                    else None
+                )
+                d3_due.append({
+                    "account": name,
+                    "video_id": vid,
+                    "age_days": age_days,
+                    "views": views,
+                    "verdict": verdict,
+                    "verdict_reason": None if verdict is not None else "missing_views",
+                    "hold_10s_over_3s": ret["hold_10s_over_3s"],
+                    "hold_10s_over_3s_reason": None if ret["hold_10s_over_3s"] is not None else "missing_hold_3s_or_10s",
+                    "drop_3s_to_5s_pts": ret["drop_3s_to_5s_pts"],
+                    "drop_reason": None if ret["drop_3s_to_5s_pts"] is not None else "missing_hold_3s_or_5s",
+                    "follows_per_1k": follows_1k,
+                    "follows_reason": None if follows_1k is not None else "missing_new_followers_or_zero_views",
+                })
+
+            # [c] D+7 and D+30
+            if age_days in (d7_age, d30_age):
+                saves_1k = (
+                    round((saves / views) * 1000.0, 2)
+                    if (saves is not None and views is not None and views > 0)
+                    else None
+                )
+                d3_views = _find_d3_views_snapshot(out_dir, vid, post_dt, d3_age) if post_dt is not None else None
+                ratio_30_3 = (
+                    round(views / d3_views, 3)
+                    if (age_days == d30_age and views is not None and d3_views is not None and d3_views > 0)
+                    else None
+                )
+                older_than_30 = bool(v.get("older_than_30d") is True)
+                if age_days == d30_age and older_than_30 and search_pct is None:
+                    search_reason = "outside_bl_studio_pull_30d_analytics_window"
+                    missing_data.append({
+                        "source": f"tiktok_{name}",
+                        "field": "d30_per_video_analytics",
+                        "reason": "bl_studio_pull_skips_per_video_analytics_when_older_than_30d",
+                    })
+                else:
+                    search_reason = None if search_pct is not None else "missing_traffic_search_pct"
+                entry = {
+                    "account": name,
+                    "video_id": vid,
+                    "age_days": age_days,
+                    "views": views,
+                    "ratio_30d_over_3d": ratio_30_3,
+                    "ratio_reason": (
+                        None if ratio_30_3 is not None
+                        else ("not_d30_yet" if age_days != d30_age else "missing_d3_snapshot")
+                    ),
+                    "search_pct": search_pct,
+                    "search_reason": search_reason,
+                    "saves_per_1k": saves_1k,
+                    "saves_reason": None if saves_1k is not None else "missing_saves_or_zero_views",
+                }
+                if age_days == d7_age:
+                    d7_due.append(entry)
+                else:
+                    d30_due.append(entry)
+
+    # YouTube read-only check (streak anomaly if per-video Shorts list is present).
+    yt_summary: dict[str, Any] = {}
+    for ych in cfg.get("youtube_channels") or ():
+        ch_name = str(ych["name"])
+        if not ych.get("configured_in_yt_jadetally"):
+            reason = str(ych.get("reason") or "not_configured_in_yt_jadetally")
+            yt_summary[ch_name] = {"available": False, "reason": reason}
+            missing_data.append({"source": f"yt_{ch_name}", "field": "analytics", "reason": reason})
+            continue
+        yt_path = daily_dir / f"yt-{ch_name}.json"
+        yt_data = _read_json(yt_path)
+        if yt_data is None:
+            yt_summary[ch_name] = {"available": False, "reason": f"missing yt-{ch_name}.json"}
+            missing_data.append({"source": f"yt_{ch_name}", "field": "analytics", "reason": f"missing yt-{ch_name}.json"})
+            continue
+        yt_summary[ch_name] = {"available": True, "path": str(yt_path), "summary": yt_data.get("summary")}
+        streak, streak_reason = _check_yt_shorts_zero_streak(yt_data, min_streak=min_yt_streak)
+        if streak is not None:
+            anomalies.append({
+                "source": "youtube",
+                "account": ch_name,
+                "video_id": ",".join(streak["video_ids"]),
+                "kind": "yt_shorts_zero_views_streak",
+                "detail": f"{streak['streak']} consecutive Shorts with 0 views",
+                "value": streak["streak"],
+                "threshold": min_yt_streak,
+            })
+        elif streak_reason:
+            missing_data.append({"source": f"yt_{ch_name}", "field": "shorts_zero_streak", "reason": streak_reason})
+
+    # [d] Top 3 retention drop seconds from retention_map.csv
+    top_drops = parse_retention_map_csv(ret_map_path, top_n=top_drop_n)
+    if top_drops["items"] is None:
+        missing_data.append({"source": "retention_map", "field": "top_drop_seconds", "reason": str(top_drops["reason"])})
+
+    digest: dict[str, Any] = {
+        "schema_version": "cgo-daily-digest.v1",
+        "date": date_str,
+        "generated_at_utc": ref_now.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "daily_dir": str(daily_dir),
+        "step_statuses": statuses,
+        "failed_steps": failed_steps,
+        "accounts": accounts_summary,
+        "youtube": yt_summary,
+        "new_clips": new_clips,
+        "anomalies": anomalies,
+        "d3_due": d3_due,
+        "d7_due": d7_due,
+        "d30_due": d30_due,
+        "top_retention_drops": top_drops,
+        "missing_data": missing_data,
+        "out_of_scope": {
+            "competitor_channels": "pending_ceo_list_and_g1",
+            "rebate_leads": "pending_cos_source_confirmation",
+        },
+    }
+    _write_json_atomic(digest_path, digest)
+    return digest
+
+
+def _default_run_cmd(cmd: Sequence[str], *, timeout: float, grace_s: float = 30.0) -> subprocess.CompletedProcess:
+    """Run subprocess with graceful SIGTERM -> grace_s wait -> SIGKILL on timeout so child finally blocks release locks."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(ROOT),
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        raise
+
+
+def run_pull_pipeline(
+    *,
+    date_str: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    config_path: Path | None = None,
+    root: Path = ROOT,
+    run_cmd: Callable[..., Any] | None = None,
+    alert_sender: Callable[[str, str], bool] | None = None,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Run all daily read-only pulls (failures never abort later steps), then write the digest.
+    When `dry_run=True`, writes NO directories or files at all (safe to run after 06:30 TH)."""
+    eff_cfg = dict(cfg) if cfg is not None else load_config(config_path)
+    eff_date = date_str or _today_bkk(now)
+    th = eff_cfg.get("thresholds") or {}
+    step_timeout = float(th.get("step_timeout_seconds", 2700))
+    term_grace = float(th.get("term_grace_seconds", 30))
+    yt_timeout = float(th.get("yt_timeout_seconds", 120))
+    cgo_role = str(eff_cfg.get("cgo_target_role") or "cgo")
+    cgo_sid = str(eff_cfg.get("cgo_preferred_sid") or "")
+
+    daily_dir = _resolve_path(root, str(eff_cfg["daily_dir_template"]).format(date=eff_date))
+    digest_path = _resolve_path(root, str(eff_cfg["digest_path_template"]).format(date=eff_date))
+    alerts_path = _resolve_path(root, str(eff_cfg["alerts_path_template"]).format(date=eff_date))
+    runner = run_cmd or _default_run_cmd
+    py_bin = sys.executable
+
+    step_statuses: dict[str, dict[str, Any]] = {}
+
+    if not dry_run:
+        daily_dir.mkdir(parents=True, exist_ok=True)
+
+    def _exec(cmd: Sequence[str], timeout: float) -> Any:
+        if run_cmd is not None:
+            return runner(cmd, timeout=timeout)
+        return _default_run_cmd(cmd, timeout=timeout, grace_s=term_grace)
+
+    # 1. TikTok Studio pulls (sequential, respects existing home_lock via --wait-lock).
+    for acct in eff_cfg.get("tiktok_accounts") or ():
+        name = str(acct["name"])
+        wait_lock = int(acct.get("wait_lock_seconds", 1800))
+        step_key = f"tiktok_{name}"
+        cmd = [
+            py_bin, "-m", "tools.bl_studio_pull",
+            "--account", name,
+            "--wait-lock", str(wait_lock),
+            "--date", eff_date,
+        ]
+        if dry_run:
+            step_statuses[step_key] = {"status": "dry_run", "cmd": cmd, "exit_code": None, "reason": None}
+            continue
+        try:
+            proc = _exec(cmd, step_timeout)
+            rc = int(getattr(proc, "returncode", 1))
+            if rc == 0:
+                step_statuses[step_key] = {"status": "ok", "exit_code": 0, "reason": None}
+            elif rc in (EXIT_CAPTCHA, EXIT_SIGNED_OUT):
+                kind = "captcha" if rc == EXIT_CAPTCHA else "signed_out"
+                step_statuses[step_key] = {"status": "failed", "exit_code": rc, "reason": kind}
+                _send_alert_once(
+                    alerts_path,
+                    f"{step_key}:{kind}",
+                    f"CGO pull blocked ({kind}): {name} {eff_date}",
+                    (
+                        f"bl_studio_pull for {name} exited {rc} ({kind}) on {eff_date}.\n"
+                        "Pipeline did NOT attempt to solve captcha or sign in; please resolve manually. "
+                        "Remaining daily pull steps continued."
+                    ),
+                    role=cgo_role,
+                    preferred_sid=cgo_sid,
+                    sender_fn=alert_sender,
+                )
+            else:
+                tail = " ".join(str(getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").split())[:160]
+                step_statuses[step_key] = {"status": "failed", "exit_code": rc, "reason": tail or f"exit_{rc}"}
+        except subprocess.TimeoutExpired:
+            step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": f"timeout_after_{int(step_timeout)}s"}
+        except Exception as exc:  # noqa: BLE001 -- never abort subsequent steps
+            step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": f"{type(exc).__name__}"}
+
+    # 2. YouTube read-only Analytics via tools/yt_jadetally.py (never writes Reporting jobs or requests scopes).
+    end_d = datetime.strptime(eff_date, "%Y-%m-%d").date()
+    for ych in eff_cfg.get("youtube_channels") or ():
+        ch_name = str(ych["name"])
+        step_key = f"yt_{ch_name}"
+        if not ych.get("configured_in_yt_jadetally"):
+            step_statuses[step_key] = {
+                "status": "skipped",
+                "exit_code": None,
+                "reason": str(ych.get("reason") or "not_configured_in_yt_jadetally"),
+            }
+            continue
+        lookback = int(ych.get("lookback_days", 28))
+        start_d = end_d - timedelta(days=lookback)
+        cmd = [
+            py_bin, "-m", "tools.yt_jadetally",
+            "--channel", ch_name,
+            "analytics",
+            "--start-date", start_d.isoformat(),
+            "--end-date", end_d.isoformat(),
+        ]
+        if dry_run:
+            step_statuses[step_key] = {"status": "dry_run", "cmd": cmd, "exit_code": None, "reason": None}
+            continue
+        try:
+            proc = _exec(cmd, yt_timeout)
+            rc = int(getattr(proc, "returncode", 1))
+            if rc == 0:
+                raw_out = str(getattr(proc, "stdout", "") or "")
+                parsed = json.loads(raw_out)
+                if not isinstance(parsed, dict):
+                    raise ValueError("non_dict_yt_output")
+                _write_json_atomic(daily_dir / f"yt-{ch_name}.json", parsed)
+                step_statuses[step_key] = {"status": "ok", "exit_code": 0, "reason": None}
+            else:
+                tail = " ".join(str(getattr(proc, "stderr", "") or "").split())[:160]
+                step_statuses[step_key] = {"status": "failed", "exit_code": rc, "reason": tail or f"exit_{rc}"}
+        except subprocess.TimeoutExpired:
+            step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": f"timeout_after_{int(yt_timeout)}s"}
+        except Exception as exc:  # noqa: BLE001
+            step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": f"{type(exc).__name__}"}
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "date": eff_date,
+            "daily_dir": str(daily_dir),
+            "digest_path": str(digest_path),
+            "step_statuses": step_statuses,
+        }
+
+    digest = build_daily_digest(
+        date_str=eff_date,
+        cfg=eff_cfg,
+        step_statuses=step_statuses,
+        root=root,
+        now=now,
+    )
+    _write_json_atomic(
+        daily_dir / "manifest.json",
+        {
+            "date": eff_date,
+            "digest_path": str(digest_path),
+            "step_statuses": step_statuses,
+        },
+    )
+    return digest
+
+
+def evaluate_wake_decision(digest: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
+    """Return `(should_wake, reasons)`. Missing digest or failed pull ALWAYS wakes CGO."""
+    if not isinstance(digest, Mapping):
+        return True, ["digest_missing"]
+    reasons: list[str] = []
+    if digest.get("failed_steps"):
+        reasons.append(f"failed_steps={len(digest['failed_steps'])}")
+    if digest.get("anomalies"):
+        reasons.append(f"anomalies={len(digest['anomalies'])}")
+    if digest.get("new_clips"):
+        reasons.append(f"new_clips={len(digest['new_clips'])}")
+    if digest.get("d3_due"):
+        reasons.append(f"d3_due={len(digest['d3_due'])}")
+    if digest.get("d7_due"):
+        reasons.append(f"d7_due={len(digest['d7_due'])}")
+    if digest.get("d30_due"):
+        reasons.append(f"d30_due={len(digest['d30_due'])}")
+    return (len(reasons) > 0), reasons
+
+
+def run_wake(
+    *,
+    date_str: str | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    config_path: Path | None = None,
+    root: Path = ROOT,
+    sender_fn: Callable[[str, str], bool] | None = None,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    eff_cfg = dict(cfg) if cfg is not None else load_config(config_path)
+    eff_date = date_str or _today_bkk(now)
+    digest_path = _resolve_path(root, str(eff_cfg["digest_path_template"]).format(date=eff_date))
+    alerts_path = _resolve_path(root, str(eff_cfg["alerts_path_template"]).format(date=eff_date))
+    digest = _read_json(digest_path)
+    should_wake, reasons = evaluate_wake_decision(digest)
+    if not should_wake:
+        return {"date": eff_date, "action": "skipped_quiet", "woken": False, "reasons": [], "exit_code": 0}
+    if dry_run:
+        return {"date": eff_date, "action": "would_wake", "woken": False, "reasons": reasons, "exit_code": 0}
+    state = _load_alerts_state(alerts_path)
+    wake_key = f"daily_wake:{eff_date}"
+    if wake_key in {str(k) for k in state.get("sent_keys") or ()}:
+        return {"date": eff_date, "action": "skipped_already_sent", "woken": False, "reasons": reasons, "exit_code": 0}
+    failed_summary = ""
+    if isinstance(digest, Mapping) and digest.get("failed_steps"):
+        failed_summary = ", ".join(
+            f"{fs.get('step')}({fs.get('reason')})" for fs in digest["failed_steps"]
+        )
+    subj = f"CGO daily digest {eff_date}: {', '.join(reasons)}"
+    body_lines = [
+        f"Daily digest ready: {digest_path}",
+        f"Triggers: {', '.join(reasons)}",
+    ]
+    if failed_summary:
+        body_lines.append(f"Pull failures (do NOT treat as no change): {failed_summary}")
+    if isinstance(digest, Mapping) and digest.get("missing_data"):
+        body_lines.append(f"Missing data items: {len(digest['missing_data'])} (all marked null + reason)")
+    sent = _send_alert_once(
+        alerts_path,
+        wake_key,
+        subj,
+        "\n".join(body_lines),
+        role=str(eff_cfg.get("cgo_target_role") or "cgo"),
+        preferred_sid=str(eff_cfg.get("cgo_preferred_sid") or ""),
+        sender_fn=sender_fn,
+    )
+    if sent:
+        return {"date": eff_date, "action": "woke_cgo", "woken": True, "reasons": reasons, "exit_code": 0}
+    return {"date": eff_date, "action": "cgo_unavailable", "woken": False, "reasons": reasons, "exit_code": 1}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Zero-model daily CGO viral-loop pipeline")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    for name, hlp in (
+        ("pull", "run daily read-only TikTok + YouTube pulls and write daily digest"),
+        ("digest", "rebuild daily-digest-YYYY-MM-DD.json offline from existing pulls"),
+        ("wake", "conditionally wake CGO once per day (08:50 TH)"),
+    ):
+        sp = sub.add_parser(name, help=hlp)
+        sp.add_argument("--date", default=None, help="Bangkok date YYYY-MM-DD (default: today BKK)")
+        sp.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="path to config/cgo-daily.yaml")
+        sp.add_argument("--json", action="store_true", help="output JSON")
+        if name in ("pull", "wake"):
+            sp.add_argument("--dry-run", action="store_true", help="plan only, no pulls or sends")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = load_config(args.config)
+    if args.command == "pull":
+        out = run_pull_pipeline(date_str=args.date, cfg=cfg, dry_run=bool(args.dry_run))
+    elif args.command == "digest":
+        eff_date = args.date or _today_bkk()
+        out = build_daily_digest(date_str=eff_date, cfg=cfg)
+    elif args.command == "wake":
+        out = run_wake(date_str=args.date, cfg=cfg, dry_run=bool(args.dry_run))
+    else:
+        raise ValueError(f"unknown command: {args.command}")
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return int(out.get("exit_code", 0)) if args.command == "wake" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
