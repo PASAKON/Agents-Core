@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -126,8 +127,15 @@ def test_item3_sigterm_unwinds_and_deletes_runtime(tmp_path: Path):
     assert res["runtime_deleted"] is True
 
 
-def test_item5_demucs_failure_omits_sfx_beats_from_measured_parts(tmp_path: Path):
+def test_item5_demucs_failure_omits_sfx_beats_from_measured_parts(tmp_path: Path, monkeypatch):
     """CTO #5: when demucs fails, sfx_beats MUST NOT be added to measured_parts."""
+    # CI has no OpenCV; process_clip only reads fps and frame count from it here.
+    fake_cv2 = types.SimpleNamespace(
+        CAP_PROP_FPS=5,
+        CAP_PROP_FRAME_COUNT=7,
+        VideoCapture=lambda _p: types.SimpleNamespace(get=lambda _k: 30.0, release=lambda: None),
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
     ns: dict = {}
     exec(compile(t4.REMOTE_SCRIPT, "g1_t4_remote.py", "exec"), ns)
     clip = tmp_path / "S2.mp4"
