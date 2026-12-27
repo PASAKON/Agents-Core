@@ -922,8 +922,10 @@ def build_spend(spend: dict | None, no_spend: str | None, command_text: str,
     if label.get("balance_after") is not None and label["balance_after"] < 0:
         raise Refused(f"spend_cap_over_balance: a cap of {cap:g} is more than the {provider} balance")
     live_budget: str | None = None
+    if str(ROOT) not in sys.path:      # `python3 tools/ask_run.py` starts with tools/ on the path, not the repo
+        sys.path.append(str(ROOT))
+    from lib.spend_gate import SpendGateRefused, check_runcard_spend
     try:
-        from lib.spend_gate import SpendGateRefused, check_runcard_spend
         live_budget = check_runcard_spend(
             provider,
             unit,
