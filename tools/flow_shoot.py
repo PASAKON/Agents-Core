@@ -732,13 +732,94 @@ class FlowBrowser:
         # the live page to /edit/<uuid>; later shots must navigate back here,
         # not reload the clip editor.
         self._project_url: str | None = None
+        # Tab IDs that failed Runtime.evaluate even after /json/activate/<id>.
+        self._unresponsive_tab_ids: list[str] = []
 
     def _on_response(self, response) -> None:
         if CDN_VIDEO_RE.search(response.url):
             self._captured_video_urls.append(response.url)
 
+    def _wake_frozen_flow_tabs(
+        self,
+        *,
+        list_tabs_fn=None,
+        ping_fn=None,
+        activate_fn=None,
+        sleep_fn=time.sleep,
+        ping_timeout_s: float = 3.0,
+        wait_after_activate_s: float = 3.0,
+    ) -> list[str]:
+        """Ping flow.google.com page tabs before connect_over_cdp; activate frozen ones (never close)."""
+        import urllib.request
+        base = str(self.cdp_url or CDP).rstrip("/")
+
+        def _default_list():
+            with urllib.request.urlopen(f"{base}/json/list", timeout=8) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+        def _default_ping(ws_url: str, timeout: float):
+            from tools import flow_tabs_health
+            return flow_tabs_health.ping(ws_url, timeout)
+
+        def _default_activate(tab_id: str) -> None:
+            with urllib.request.urlopen(f"{base}/json/activate/{tab_id}", timeout=5) as resp:
+                resp.read()
+
+        list_fn = list_tabs_fn or _default_list
+        p_fn = ping_fn or _default_ping
+        act_fn = activate_fn or _default_activate
+
+        try:
+            tabs = list_fn()
+        except Exception as exc:
+            _log(f"flow tab health pre-check skipped: {type(exc).__name__}: {exc}")
+            self._unresponsive_tab_ids = []
+            return []
+        if not isinstance(tabs, list):
+            self._unresponsive_tab_ids = []
+            return []
+
+        flow_tabs = [
+            t for t in tabs
+            if isinstance(t, dict)
+            and t.get("type") == "page"
+            and "flow.google.com" in str(t.get("url") or "")
+            and t.get("id")
+            and t.get("webSocketDebuggerUrl")
+        ]
+
+        def _answers(ws_url: str) -> bool:
+            try:
+                res = p_fn(ws_url, ping_timeout_s)
+                if isinstance(res, tuple) and len(res) >= 2:
+                    return bool(res[1])
+                return bool(res)
+            except Exception:
+                return False
+
+        activated: list[dict] = []
+        for t in flow_tabs:
+            if not _answers(str(t["webSocketDebuggerUrl"])):
+                tid = str(t["id"])
+                try:
+                    act_fn(tid)
+                except Exception as exc:
+                    _log(f"activate tab {tid} failed: {type(exc).__name__}: {exc}")
+                activated.append(t)
+
+        still_frozen: list[str] = []
+        if activated:
+            sleep_fn(wait_after_activate_s)
+            for t in activated:
+                if not _answers(str(t["webSocketDebuggerUrl"])):
+                    still_frozen.append(str(t["id"]))
+
+        self._unresponsive_tab_ids = still_frozen
+        return still_frozen
+
     def attach(self):
         flow_cdp.enforce_platform()
+        self._wake_frozen_flow_tabs()
         from playwright.sync_api import sync_playwright
         self._pw = sync_playwright().start()
         self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url)
@@ -1764,8 +1845,11 @@ def cmd_run(args: argparse.Namespace, browser_factory=FlowBrowser) -> int:
         try:
             browser.attach()
             browser.mute_all_media()
-        except Exception:
-            _log("cannot attach to Chrome")
+        except Exception as exc:
+            _log(f"cannot attach to Chrome: {type(exc).__name__}: {exc}")
+            unresp = getattr(browser, "_unresponsive_tab_ids", None) or []
+            if unresp:
+                _log(f"unresponsive flow tab id(s): {', '.join(unresp)}")
             _log("is windows/flow-chrome-debug.cmd running on winbox, "
                  "logged in, with the project tab open?")
             return 1
@@ -2030,8 +2114,11 @@ def cmd_pull(args: argparse.Namespace) -> int:
         try:
             browser.attach()
             browser.mute_all_media()
-        except Exception:
-            _log("cannot attach to Chrome")
+        except Exception as exc:
+            _log(f"cannot attach to Chrome: {type(exc).__name__}: {exc}")
+            unresp = getattr(browser, "_unresponsive_tab_ids", None) or []
+            if unresp:
+                _log(f"unresponsive flow tab id(s): {', '.join(unresp)}")
             _log("is windows/flow-chrome-debug.cmd running on winbox, "
                  "logged in, with the project tab open?")
             return 1
