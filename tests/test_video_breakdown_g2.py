@@ -68,6 +68,7 @@ def test_retention_map_21_columns_external_and_owned():
         "shares": 6,
         "new_followers": 3,
         "avg_watch_time_s": 3.1,
+        "traffic_sources": {"for_you": 95.4, "search": 1.2, "following": 1.9, "profile": None},
         "retention_curve": [
             {"t_s": 0, "pct": 100.0},
             {"t_s": 1, "pct": 80.0},
@@ -85,8 +86,10 @@ def test_retention_map_21_columns_external_and_owned():
     rows_own = list(csv.DictReader(io.StringIO(csv_own)))
     assert rows_own[1]["delta_1s_pct"] == "-20.00" and rows_own[1]["drop_flag"] == "KILL_DROP"
     assert rows_own[2]["edit_event"] == "cut" and rows_own[2]["shot_id"] == "S02"
-    assert sum_own["pass_3d_1k"] is True and sum_own["hold_3s"] == 55.0 and sum_own["drop_3s_to_5s"] == 7.0
+    assert sum_own["pass_3d_1k"] is True and sum_own["hold_3s"] == 55.0 and sum_own["drop_3s_to_5s"] == -7.0
+    assert sum_own["search_pct"] == 1.2 and sum_own["for_you_pct"] == 95.4 and sum_own["following_pct"] == 1.9
     assert sum_own["top_3_drop_seconds"][0]["t_s"] in (1, 2)
+    assert sum_ext["search_pct"] == "not measured" and sum_ext["for_you_pct"] == "not measured" and sum_ext["following_pct"] == "not measured"
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")

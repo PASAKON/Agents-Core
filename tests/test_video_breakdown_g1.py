@@ -255,8 +255,8 @@ def test_shot_summary_wire_speech_duration_guard_and_drop_pts():
     ret = {0: 100.0, 1: 95.0, 2: 90.0, 3: 85.0, 4: 80.0, 5: 75.0, 6: 70.0, 7: 65.0, 8: 62.0, 9: 60.0}
     tsv = g1.render_shot_summary_tsv(merged, retention_by_sec=ret)
     rows = tsv.strip().splitlines()
-    assert rows[1].split("\t")[4] == "15.0"  # sec 0 (100) -> sec 3 (85)
-    assert rows[2].split("\t")[4] == "20.0"  # sec 4 (80) -> sec 9 (60)
+    assert rows[1].split("\t")[4] == "-15.0"  # sec 0 (100) -> sec 3 (85)
+    assert rows[2].split("\t")[4] == "-20.0"  # sec 4 (80) -> sec 9 (60)
     assert "ช่วงแรก" in rows[1] and "ช่วงสอง" in rows[2]
 
     # 3. duration_match guard fails loudly on > 2.0s mismatch
@@ -267,6 +267,23 @@ def test_shot_summary_wire_speech_duration_guard_and_drop_pts():
     bad = dict(merged, transcript_duration_s=15.0)
     with pytest.raises(ValueError, match="duration_match"):
         g1.render_shot_summary_tsv(bad)
+
+
+def test_audio_onsets_and_lufs_uses_vn_flag(monkeypatch, tmp_path: Path):
+    seen_cmds = []
+
+    class _R:
+        stderr = "Summary:\n  I: -14.4 LUFS\n"
+        stdout = b""
+
+    def fake_run(cmd, **kw):
+        seen_cmds.append(cmd)
+        return _R()
+
+    monkeypatch.setattr(g1.subprocess, "run", fake_run)
+    res = g1._audio_onsets_and_lufs(tmp_path / "clip.mp4")
+    assert res["loudness_lufs"] == -14.4
+    assert seen_cmds and "-vn" in seen_cmds[0] and "-af" in seen_cmds[0]
 
 
 @pytest.mark.parametrize("sub_y0,sub_y1", [(0.70, 0.78), (0.18, 0.26)])

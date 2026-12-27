@@ -699,7 +699,16 @@ def build_retention_outputs(
     shares = int(retention_entry["shares"]) if (retention_entry and retention_entry.get("shares") is not None) else None
     follows = int(retention_entry["new_followers"]) if (retention_entry and retention_entry.get("new_followers") is not None) else None
     traffic = (retention_entry or {}).get("traffic_sources") or {}
-    search_pct = traffic.get("search_pct") if isinstance(traffic, dict) else None
+
+    def _traffic_val(key: str) -> float | str:
+        if not isinstance(traffic, dict):
+            return g1.NOT_MEASURED
+        val = traffic.get(key)
+        return float(val) if val is not None else g1.NOT_MEASURED
+
+    search_pct = _traffic_val("search")
+    for_you_pct = _traffic_val("for_you")
+    following_pct = _traffic_val("following")
     top_3 = sorted(drop_candidates, key=lambda x: x["delta_1s_pct"])[:3]
 
     h3 = ret_map.get(3) if ret_map is not None else None
@@ -718,9 +727,11 @@ def build_retention_outputs(
         "hold_5s": _hold(5),
         "hold_10s": _hold(10),
         "hold_30s": _hold(30),
-        "drop_3s_to_5s": round(h3 - h5, 2) if (h3 is not None and h5 is not None) else g1.NOT_MEASURED,
+        "drop_3s_to_5s": round(h5 - h3, 2) if (h3 is not None and h5 is not None) else g1.NOT_MEASURED,
         "avg_watch_s": retention_entry.get("avg_watch_time_s") if (retention_entry and retention_entry.get("avg_watch_time_s") is not None) else g1.NOT_MEASURED,
-        "search_pct": search_pct if search_pct is not None else g1.NOT_MEASURED,
+        "search_pct": search_pct,
+        "for_you_pct": for_you_pct,
+        "following_pct": following_pct,
         "saves_1k": round(1000.0 * saves / views, 2) if (saves is not None and views and views > 0) else g1.NOT_MEASURED,
         "shares_1k": round(1000.0 * shares / views, 2) if (shares is not None and views and views > 0) else g1.NOT_MEASURED,
         "follows_1k": round(1000.0 * follows / views, 2) if (follows is not None and views and views > 0) else g1.NOT_MEASURED,

@@ -580,11 +580,11 @@ def render_shot_summary_tsv(
         k0 = int(math.floor(s0))
         k1 = int(math.floor(max(s0, s1 - 1e-6)))
         if k0 in ret_map and k1 in ret_map:
-            return f"{ret_map[k0] - ret_map[k1]:.1f}"
+            return f"{ret_map[k1] - ret_map[k0]:.1f}"
         # Fall back to nearest covered boundary inside the shot only if both endpoints are absent
         avail = sorted(k for k in ret_map if k0 <= k <= k1)
         if len(avail) >= 2:
-            return f"{ret_map[avail[0]] - ret_map[avail[-1]]:.1f}"
+            return f"{ret_map[avail[-1]] - ret_map[avail[0]]:.1f}"
         return NOT_MEASURED
 
     lines = ["shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"]
@@ -1102,7 +1102,7 @@ def _audio_onsets_and_lufs(video: Path) -> dict[str, Any]:
         [
             "ffmpeg", "-nostdin", "-hide_banner", "-threads", "1", "-filter_threads", "1",
             "-protocol_whitelist", "file,pipe", "-i", str(video),
-            "-af", "ebur128=framelog=quiet", "-f", "null", "-",
+            "-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-",
         ],
         capture_output=True, text=True, check=False,
     )
