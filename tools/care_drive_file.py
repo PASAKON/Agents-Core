@@ -424,6 +424,57 @@ def _atomic_write_queue(path: Path, jobs: list[dict[str, Any]]) -> None:
         raise
 
 
+def _queue_sidecars(qpath: Path) -> tuple[Path, Path, Path]:
+    """Return `(lock_path, inflight_path, failed_path)` sharing one lock file."""
+    return (
+        qpath.with_suffix(".lock"),
+        qpath.with_suffix(".inflight.jsonl"),
+        qpath.with_suffix(".failed.jsonl"),
+    )
+
+
+def _read_queue_entries(path: Path, *, emit: Callable[[str], None]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Read valid JSON object jobs plus any malformed raw lines (never raises on bad JSON)."""
+    if not path.is_file():
+        return [], []
+    jobs: list[dict[str, Any]] = []
+    malformed: list[str] = []
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not ln.strip():
+            continue
+        try:
+            parsed = json.loads(ln)
+        except ValueError:
+            malformed.append(ln)
+            emit("care_drive_queue failed malformed_json")
+            continue
+        if isinstance(parsed, dict):
+            jobs.append(parsed)
+        else:
+            malformed.append(ln)
+            emit("care_drive_queue failed malformed_entry")
+    return jobs, malformed
+
+
+def _count_nonempty_lines(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    return sum(1 for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+
+
+def _append_failed(failed_path: Path, entries: list[dict[str, Any]], raw_lines: list[str] = ()) -> None:
+    if not entries and not raw_lines:
+        return
+    _ensure_private_file(failed_path)
+    with failed_path.open("a", encoding="utf-8") as fh:
+        for entry in entries:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        for raw in raw_lines:
+            fh.write(json.dumps({"malformed_raw": raw, "failed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def enqueue_care_media(
     *,
     customer_id: str,
@@ -433,7 +484,7 @@ def enqueue_care_media(
     kind: str = "media",
     queue_path: Path = DEFAULT_QUEUE_PATH,
 ) -> dict[str, Any]:
-    """Append a filing job to the private 0600 JSONL spool queue (zero Drive network I/O)."""
+    """Append a filing job to the private 0600 JSONL spool queue under the shared .lock."""
     if caller not in ALLOWED_CALLERS:
         raise FilingError(f"caller {caller!r} denied; only {ALLOWED_CALLERS} may write customer folders")
     if kind not in ALLOWED_KINDS:
@@ -451,14 +502,18 @@ def enqueue_care_media(
         "attempts": 0,
     }
     qpath = Path(queue_path)
-    _ensure_private_file(qpath)
-    with qpath.open("a", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    lock_path, _, _ = _queue_sidecars(qpath)
+    _ensure_private_file(lock_path)
+    with lock_path.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
         try:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            fh.flush()
+            _ensure_private_file(qpath)
+            with qpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
         finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
     return {"ok": True, "queued": True, "count": len(valid_paths), "caller": caller}
 
 
@@ -513,44 +568,80 @@ def drain_care_drive_queue(
 ) -> dict[str, Any]:
     """Process queued care Drive uploads outside the send/read path.
 
-    Pops up to `max_jobs` entries under flock, releases the lock before uploading,
-    and re-queues transient failures up to `max_attempts`. Logs zero customer PII.
+    1. Shares `qpath.with_suffix('.lock')` with `enqueue_care_media` so no job is ever lost across `os.replace`.
+    2. Recovers any leftover `inflight` jobs from a prior crash and moves the active batch to
+       `drive-queue.inflight.jsonl` (0600) before releasing the lock for slow Drive uploads.
+    3. Writes malformed lines and jobs exceeding `max_attempts` (or missing files) to
+       `drive-queue.failed.jsonl` (0600); `ok` stays False whenever any failed entries exist.
     """
     qpath = Path(queue_path)
-    if not qpath.is_file():
-        return {"ok": True, "dry_run": dry_run, "processed": 0, "succeeded": 0, "requeued": 0, "dropped": 0}
+    lock_path, inflight_path, failed_path = _queue_sidecars(qpath)
+    if not qpath.is_file() and not inflight_path.is_file():
+        failed_total = _count_nonempty_lines(failed_path)
+        return {
+            "ok": failed_total == 0,
+            "dry_run": dry_run,
+            "processed": 0,
+            "succeeded": 0,
+            "requeued": 0,
+            "failed": 0,
+            "failed_total": failed_total,
+        }
     emit = log_fn if log_fn is not None else (lambda msg: print(msg, file=sys.stderr))
-    lock_path = qpath.with_suffix(".lock")
     _ensure_private_file(lock_path)
+    malformed_count = 0
     with lock_path.open("a+", encoding="utf-8") as lfh:
         fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
         try:
-            raw_lines = [ln for ln in qpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            jobs: list[dict[str, Any]] = []
-            for ln in raw_lines:
-                try:
-                    parsed = json.loads(ln)
-                    if isinstance(parsed, dict):
-                        jobs.append(parsed)
-                except ValueError:
-                    emit("care_drive_queue dropped malformed_json")
-            batch = jobs[: max(0, int(max_jobs))]
-            rest = jobs[len(batch) :]
+            recovered, bad_inflight = _read_queue_entries(inflight_path, emit=emit)
+            queued, bad_queued = _read_queue_entries(qpath, emit=emit)
+            all_jobs = recovered + queued
+            batch = all_jobs[: max(0, int(max_jobs))]
+            rest = all_jobs[len(batch) :]
             if not dry_run:
+                if bad_inflight or bad_queued:
+                    _append_failed(failed_path, [], bad_inflight + bad_queued)
+                    malformed_count = len(bad_inflight) + len(bad_queued)
+                _atomic_write_queue(inflight_path, batch)
                 _atomic_write_queue(qpath, rest)
+            else:
+                malformed_count = len(bad_inflight) + len(bad_queued)
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
     succeeded = 0
     retry_jobs: list[dict[str, Any]] = []
-    dropped = 0
+    failed_jobs: list[dict[str, Any]] = []
+    remaining_inflight = list(batch)
+
+    def _finish_inflight_one(done_job: dict[str, Any], *, requeue: dict[str, Any] | None = None, dead: dict[str, Any] | None = None) -> None:
+        if dry_run:
+            return
+        if done_job in remaining_inflight:
+            remaining_inflight.remove(done_job)
+        with lock_path.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                if requeue is not None:
+                    cur_jobs, cur_bad = _read_queue_entries(qpath, emit=emit)
+                    if cur_bad:
+                        _append_failed(failed_path, [], cur_bad)
+                    _atomic_write_queue(qpath, cur_jobs + [requeue])
+                if dead is not None:
+                    _append_failed(failed_path, [dead])
+                _atomic_write_queue(inflight_path, remaining_inflight)
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
     for job in batch:
         caller = str(job.get("caller") or "ingest")
         kind = str(job.get("kind") or "media")
         paths = [Path(p) for p in (job.get("paths") or []) if Path(p).is_file() and not Path(p).is_symlink()]
         if not paths:
-            dropped += 1
-            emit(f"care_drive_queue dropped caller={caller} count=0 err=missing_files")
+            dead = {**job, "failed_reason": "missing_files", "failed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+            failed_jobs.append(dead)
+            emit(f"care_drive_queue failed caller={caller} count=0 err=missing_files")
+            _finish_inflight_one(job, dead=dead)
             continue
         items = [FilingItem(local_path=p, kind=kind) for p in paths]
         try:
@@ -565,34 +656,36 @@ def drain_care_drive_queue(
             )
             if res.get("ok"):
                 succeeded += 1
+                _finish_inflight_one(job)
             else:
                 raise RuntimeError("filing_incomplete")
         except Exception as exc:  # noqa: BLE001 -- drain continues cleanly
             attempts = int(job.get("attempts") or 0) + 1
             if not dry_run and attempts < max_attempts:
-                retry_jobs.append({**job, "attempts": attempts})
+                retry_entry = {**job, "attempts": attempts}
+                retry_jobs.append(retry_entry)
                 emit(f"care_drive_queue retry caller={caller} count={len(items)} attempt={attempts} err={type(exc).__name__}")
+                _finish_inflight_one(job, requeue=retry_entry)
             else:
-                dropped += 1
-                emit(f"care_drive_queue dropped caller={caller} count={len(items)} attempt={attempts} err={type(exc).__name__}")
+                dead = {
+                    **job,
+                    "attempts": attempts,
+                    "failed_reason": type(exc).__name__,
+                    "failed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                }
+                failed_jobs.append(dead)
+                emit(f"care_drive_queue failed caller={caller} count={len(items)} attempt={attempts} err={type(exc).__name__}")
+                _finish_inflight_one(job, dead=dead)
 
-    if retry_jobs and not dry_run:
-        with lock_path.open("a+", encoding="utf-8") as lfh:
-            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-            try:
-                cur_lines = [ln for ln in qpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
-                cur_jobs = [json.loads(ln) for ln in cur_lines]
-                _atomic_write_queue(qpath, retry_jobs + cur_jobs)
-            finally:
-                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
-
+    failed_total = _count_nonempty_lines(failed_path) + (malformed_count if dry_run else 0)
     return {
-        "ok": dropped == 0 and len(retry_jobs) == 0,
+        "ok": failed_total == 0 and len(failed_jobs) == 0 and len(retry_jobs) == 0 and malformed_count == 0,
         "dry_run": dry_run,
         "processed": len(batch),
         "succeeded": succeeded,
         "requeued": len(retry_jobs),
-        "dropped": dropped,
+        "failed": len(failed_jobs) + malformed_count,
+        "failed_total": failed_total,
     }
 
 
