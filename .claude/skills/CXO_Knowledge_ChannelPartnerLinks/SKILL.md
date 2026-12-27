@@ -42,7 +42,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 | **LINE OA (Isolated)** | `BLACK LIQUIDITY` (1-on-1 Chat ON) | **`@484hmkqs`** | **ทักแชทแอดมินช่อง BL:** `https://lin.ee/oROTLsv` *(แยกแบรนด์ 100% ห้ามส่ง `@mooniex` ในช่อง BL)* |
 | **LINE OpenChat (Isolated)** | `BLACK LIQUIDITY` (`BL Admin`) | — | **เข้ากลุ่มคอมมูนิตี้ช่อง BL:** `https://line.me/ti/g2/e_hX5E5ABIEvvEUbfrtxneiuyajxVTC_E1p9Ww` |
 
-**`@black_liquidity` Favorited Tutorial Clips for 1-on-1 DM Closing (`COO_Standard_LunarChatClosing`):**
+**`@black_liquidity` Favorited Tutorial Clips for 1-on-1 DM Closing (`COS_Standard_LunarChatClosing`):**
 - **เปิดพอร์ตเพิ่ม รับเงินคืนรีเบต (สำหรับคนที่มีบัญชี XM อยู่แล้ว):** `https://www.tiktok.com/@black_liquidity/video/7720336115638652181`
 - **วิธีโอนเงินคืน เข้าพอร์ต MT5 (จาก XM MyWallet):** `https://www.tiktok.com/@black_liquidity/video/7720301193716616468`
 
@@ -79,7 +79,7 @@ Internal rebate percentages, plan/group IDs, and Partner Account IDs are stored 
 
 - Approval and public-repo secrecy rules → `ALL_Rules_Approvals`, `ALL_Rules_Secrets`
 - Customer Care rebate & back-pay rules → `CARE_Rules_MoonieX`
-- 1-on-1 DM 3–5 turn friend-first closing, tutorial video & standalone code bubble → `COO_Standard_LunarChatClosing`
+- 1-on-1 DM 3–5 turn friend-first closing, tutorial video & standalone code bubble → `COS_Standard_LunarChatClosing`
 - Creating or modifying campaigns → `COS_Procedure_PartnerCampaigns`
 
 ## Field notes

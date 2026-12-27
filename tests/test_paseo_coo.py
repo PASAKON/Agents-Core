@@ -55,7 +55,7 @@ def test_phase_needs_the_switch_the_right_chat_and_no_old_coo(home, monkeypatch)
     state(phase="live")
     assert paseo_coo.phase("n1") == f"live {SID}"
     monkeypatch.setattr(paseo_coo, "old_cos", lambda: "tmux session sompong exists")
-    with pytest.raises(paseo_coo.Refused, match="one COO only"):
+    with pytest.raises(paseo_coo.Refused, match="one COS only"):
         paseo_coo.phase("n1")
     state()
     assert paseo_coo.phase("n1") == f"learning {SID}"      # it learns while the old one works
@@ -248,12 +248,12 @@ def test_agy_for_the_coo_needs_the_flag_a_login_the_role_and_the_guards(box):
         answer = json.loads(r.stdout)
         assert answer["id"] == 7 and "Claude" in answer["error"]["message"]
 
-    refused(why="switched off for the COO")
+    refused(why="switched off for the COS")
     (box.home / "org-agy-coo-on").touch()
     refused(why="no AGY login")
     agy_login(box)
     refused(why="still learns", phase=f"learning {SID}")
-    refused(why="not allowed for the COO", CXO_ROLE="cto")
+    refused(why="not allowed for the COS", CXO_ROLE="cto")
     refused("--dangerously-skip-permissions", why="skip permissions")
     refused("--mode=auto", why="mode default only")
     (box.root / "scripts/hook-agy-guard-bridge.py").write_text("raise SystemExit(1)")

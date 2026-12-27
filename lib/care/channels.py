@@ -76,7 +76,7 @@ BLACK_LIQUIDITY_PROFILE = CareChannelProfile(
     default_db_path=WORK_CARE_STATE_DIR / "care_bl_runtime.db",
     operating_start_hm=(0, 0),
     operating_end_hm=(23, 59),
-    skill_relpath=".claude/skills/COO_Standard_LunarChatClosing/SKILL.md",
+    skill_relpath=".claude/skills/COS_Standard_LunarChatClosing/SKILL.md",
     brand_isolated=True,
     partner_config={
         "xm_code": "898DY",
@@ -99,7 +99,7 @@ MYPASAKON_PROFILE = CareChannelProfile(
     default_db_path=WORK_CARE_STATE_DIR / "care_mypasakon_runtime.db",
     operating_start_hm=(0, 0),
     operating_end_hm=(23, 59),
-    skill_relpath=".claude/skills/COO_Standard_LunarChatClosing/SKILL.md",
+    skill_relpath=".claude/skills/COS_Standard_LunarChatClosing/SKILL.md",
     brand_isolated=True,
     partner_config={
         "xm_code": "QPHQ7",

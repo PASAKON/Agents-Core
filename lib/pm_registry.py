@@ -5,7 +5,7 @@ Design spec: SomPong/docs/coo/project-manager-design-2026-12-26.md (§3, §4, §
 
 Provides:
   - Deterministic priority scoring (`compute_priority`) matching §4.
-  - Strict anti-spam nudge ladder (`MAX_NUDGES = 2` -> `stale_escalated` + COO escalation).
+  - Strict anti-spam nudge ladder (`MAX_NUDGES = 2` -> `stale_escalated` + COS escalation).
   - SQLite backend (`PMRegistry`) for offline tests and local development.
   - Postgres hub backend (`PostgresPMRegistry`) via `lib.db.get_conn()` when `ORG_DB_URL` is set.
   - Idempotent DDL matching `deploy/hub/pm_tasks.sql`.
@@ -570,7 +570,7 @@ class PMRegistry:
         actor: str = "project_manager",
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Enforce max 2 nudges per task; on 3rd attempt refuse C-level send and escalate to COO."""
+        """Enforce max 2 nudges per task; on 3rd attempt refuse C-level send and escalate to COS."""
         task = self.get_task(pm_id)
         if task is None:
             raise KeyError(f"PM task not found: {pm_id}")

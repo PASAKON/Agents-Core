@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Root dispatcher for SomPong's workers: acts on the requests the COO gate files (CEO card
+"""Root dispatcher for SomPong's workers: acts on the requests the COS gate files (CEO card
 Q-20261013-1948-4a33; workers run as root, CEO card Q-20261013-2010-091c).
 
 The gate (runners/coo_gate.py, user org-coo-gate, hub role org_coo) can only INSERT pending coo
@@ -267,7 +267,7 @@ def fit_once() -> None:
                    + ",".join("?" * len(ENDED)) + ") AND NOT EXISTS (SELECT 1 FROM events e "
                    "WHERE e.task_id = t.id AND e.kind = 'runner_fit')", (coo_policy.COO_ROLE, *ENDED)):
         if t["status"] == "done":
-            record_fit(t["id"], result="pass", why="closed by the COO")
+            record_fit(t["id"], result="pass", why="closed by the COS")
         else:
             record_fit(t["id"], result="fail", fail_reason="other", why=f"ended {t['status']}")
 

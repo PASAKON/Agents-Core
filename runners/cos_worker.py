@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one `researcher` task for SomPong (the COO) in a read-only box, and file its report.
+"""Run one `researcher` task for SomPong (the COS) in a read-only box, and file its report.
 
 CEO card Q-20261013-1948-4a33: SomPong may delegate research workers; a researcher searches the web,
 reads research/ and repos read-only, and writes ONE markdown report -- no code edits, no PRs, no

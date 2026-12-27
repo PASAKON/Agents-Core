@@ -11,7 +11,7 @@ secret and no write access outside those folders. This is a guard against mistak
 tests of a worktree run outside the box, as they did before.
 Whatever cannot be read for certain is refused.
 
-The COO works for the family too, so its chats, their pictures and its memory are closed to every Gemini room. Its own
+The COS works for the family too, so its chats, their pictures and its memory are closed to every Gemini room. Its own
 room may answer the CEO, read the partner numbers and write drafts; nothing it does reaches another person. A customer
 or a transfer goes on a Run card.
 """
@@ -36,7 +36,7 @@ READS = (HQ, Path("/tmp"), BRAIN, APP_BRAIN, BRAIN.parent / "builtin", Path("/us
 WRITES = (ROOT / "worktrees", ROOT / "docs" / "plans", ROOT / "state" / "ph-briefs", HQ / "Work", BRAIN)
 KEEP = (HQ / "Work" / "LunarAgent",)       # inside WRITES, but not a room's
 SOMPONG = HQ / "Projects" / "MoonieX" / "SomPong"
-# What people sent to SomPong, and what it remembers of them. work/media/<folder>/ is the COO's own work.
+# What people sent to SomPong, and what it remembers of them. work/media/<folder>/ is the COS's own work.
 FAMILY = (SOMPONG / "state", SOMPONG / "work" / "memory", SOMPONG / "work" / "media")
 # Events, files and private chats that are the CEO's own, by the inbox's record (scripts/paseo/coo-agy.py writes it).
 CEO_IDS = Path.home() / ".cache" / "org-coo-ceo-ids"
@@ -433,7 +433,7 @@ def not_family(real: Path) -> None:
             if real.stem not in ceo_ids():
                 raise No("this file did not come from the CEO")
         elif folder == "mail" and not CEO_IDS.exists():
-            raise No("the CEO's mail is for the COO only")
+            raise No("the CEO's mail is for the COS only")
 
 
 def not_above_family(path: str, cwd: str) -> None:
@@ -793,7 +793,7 @@ def simple(words: list[str], cwd: str, role: str) -> str:
             not_above_family(start, cwd)
     if role == "coo" and prog == "python3" and rest and not rest[0].startswith("-"):
         if _real(rest[0], cwd) == Path(os.path.realpath(SOMPONG / "docs" / "coo" / "lunar-check.py")) and len(rest) == 1:
-            return cwd      # numbers only; the COO's room cannot change this file
+            return cwd      # numbers only; the COS's room cannot change this file
         org_python(rest, cwd, role)
         return cwd
     if prog == "cd":
@@ -944,7 +944,7 @@ def sompong(tool: str, args: dict) -> None:
         raise No(f"the tool sompong/{tool} is not on the list for rooms")
     if str(args.get(SOMPONG_CEO[tool])) not in ceo_ids():
         raise No(f"{tool} works here only for the CEO's own messages; a customer is answered on a Run card, and the "
-                 "family by the COO on Claude")
+                 "family by the COS on Claude")
     for path in args.get("media_paths") or []:
         readable(str(path), str(SOMPONG / "work" / "media"))
     if tool == "drive_share":
@@ -982,7 +982,7 @@ def refusal(name: str, args: dict, cwd: str, role: str = "") -> str | None:
 
 
 def switched_on(environ=os.environ) -> bool:
-    """The rule is in force in this room. The COO's user cannot read the flag; coo.sh tells it."""
+    """The rule is in force in this room. The COS's user cannot read the flag; coo.sh tells it."""
     if environ.get("CXO_ROLE") == "coo":
         return environ.get("ORG_AGY_NO_PROMPT") == "1"
     if _is_nt():

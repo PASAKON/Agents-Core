@@ -10,7 +10,7 @@ PyYAML (spawn-cxo.sh's `python3 -m tools.session_gc`, cxo-claude.sh's
 There it falls back to STATIC_C_LEVEL_ROLES.
 
 Every tuple of C-level roles the code used to hardcode now comes from here, so
-adding a C-level is one line in policies/agents.yaml. Wiring the COO (CEO
+adding a C-level is one line in policies/agents.yaml. Wiring the COS (CEO
 2026-09-27) took a grep across twenty files because it was not;
 tests/test_c_level_roles.py fails if any collection misses a role again.
 """
@@ -38,7 +38,7 @@ def singleton_refusal(role: str) -> str | None:
     if role not in SINGLETON_ROLES:
         return None
     return (
-        "SomPong (COO) is ONE always-on session on Contabo and is never spawned "
+        "SomPong (COS) is ONE always-on session on Contabo and is never spawned "
         "per request. If it is down, run /spawn-coo (bash scripts/spawn-coo.sh); "
         "then send the letter with send_to_cxo, without --spawn."
     )
@@ -112,7 +112,7 @@ def ph_project_refusal(project: str) -> str | None:
 # CTO #e106b78b). Still narrower than the full Chrome surface: no gif_creator, no
 # shortcuts_execute. select_browser/switch_browser stay (see the note at the end
 # of the list); which Chrome a PH may use (one browser home per PH) is its role
-# doc's rule, roles/project_head.md, written by the COO.
+# doc's rule, roles/project_head.md, written by the COS.
 #
 # Upload was withheld at first on exfiltration grounds and granted 2026-08-10
 # (CEO) because reference images are the job — the C-level names the path in

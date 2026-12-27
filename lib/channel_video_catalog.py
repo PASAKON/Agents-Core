@@ -7,7 +7,7 @@ Implements CEO Architecture Order (2026-12-19 19:17 TH):
      and `cta_intent` (end-of-clip CTA goal) for each channel (`black_liquidity`, `mypasakon`, etc.).
   2. Multi-source Sync (`sync_channel_videos`):
      - Canonical pinned tutorial & flagship clip seeds
-     - COO keyword registry (`SomPong/docs/coo/tiktok-keywords.md`)
+     - COS keyword registry (`SomPong/docs/coo/tiktok-keywords.md`)
      - Comment ledger watermarks (`state/bl-comment-reply/ledger.sqlite3`)
      - Live TikTok Studio Content table (`https://www.tiktok.com/tiktokstudio/content` on `contabo:9282`)
      - One-time Gemini Multimodal Vision OCR on new cover thumbnails (`cover_text`)
@@ -228,7 +228,7 @@ def classify_video_metadata(
     elif _REBATE_OR_SPREAD_RE.search(combined) or (
         video_id.isdigit() and int(video_id) >= 7_719_000_000_000_000_000
     ):
-        # Per COO tiktok-keywords.md: "From EP72 on, every BL clip ends with พิมพ์ 'คืนสเปรด'"
+        # Per COS tiktok-keywords.md: "From EP72 on, every BL clip ends with พิมพ์ 'คืนสเปรด'"
         cta_intent = existing_cta_intent or "ขอรับเงินคืนค่าสเปรด"
         cta_keyword = existing_cta_keyword or "คืนสเปรด"
     else:
@@ -248,7 +248,7 @@ def classify_video_metadata(
 
 
 def parse_sompong_keywords_md(md_path: Path = DEFAULT_SOMPONG_KEYWORDS_MD) -> list[dict[str, str]]:
-    """Parse COO's `tiktok-keywords.md` clip table (`| EP | Title on TikTok | Posted | Keyword | Intent |`)."""
+    """Parse COS's `tiktok-keywords.md` clip table (`| EP | Title on TikTok | Posted | Keyword | Intent |`)."""
     if not md_path.is_file():
         return []
     rows: list[dict[str, str]] = []
@@ -798,7 +798,7 @@ def sync_channel_videos(
     vision_ocr_fn: Callable[..., dict[str, str]] = extract_cover_text_via_vision,
     cdp_url: str = "http://127.0.0.1:9282",
 ) -> dict[str, Any]:
-    """Synchronize `channel_videos` from canonical seeds, comment watermarks, COO keyword table,
+    """Synchronize `channel_videos` from canonical seeds, comment watermarks, COS keyword table,
     TikTok Studio `/tiktokstudio/content`, and Gemini Vision cover OCR."""
     slug = channel_slug.strip().lower()
     expected_handle = CHANNEL_HANDLES.get(slug, slug)

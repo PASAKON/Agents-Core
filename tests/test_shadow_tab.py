@@ -799,7 +799,9 @@ def test_shared_mode_binding_catalog_no_auto_change_and_explicit_switch(tmp_path
     assert shadow_acp.resolve_tab_room("mac", str(room_cwd), tabs_dir=tabs_dir, rooms_dir=rooms_dir, agent_id="other") == "b912b709"
 
 
-def test_shared_mode_mac_off_returns_jsonrpc_error_and_unbound_never_calls_mac(tmp_path):
+def test_shared_mode_mac_off_returns_jsonrpc_error_and_unbound_never_calls_mac(tmp_path, monkeypatch):
+    # No fixed room here: reading a fixed room's model list has its own test.
+    monkeypatch.setattr(shadow_acp, "_config_rooms_on", lambda host: [])
     calls: list[tuple] = []
     emitted: list[dict] = []
 
@@ -1033,3 +1035,28 @@ def test_unbound_catalog_lists_the_models_of_a_room_on_that_host_and_stays_unbou
     refused = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
                                   "params": {"sessionId": result["sessionId"], "configId": "model", "value": "claude-opus-5-6"}})
     assert "error" in refused and len(calls) == 1
+
+
+def test_unbound_catalog_falls_back_to_the_fixed_rooms_of_that_host(tmp_path, monkeypatch):
+    cfg = tmp_path / "shadow-rooms.yaml"
+    cfg.write_text("rooms:\n  - id: a1b2c3d4  # note\n    ph_sid: 11112222\n    host: mac\n"
+                   "  - id: 99999999\n    host: winbox\n  - id: 88888888\n")
+    monkeypatch.setattr(shadow_acp, "SHADOW_CONFIG_PATH", cfg)
+    monkeypatch.setattr(shadow_acp, "allowed_shadow_rooms", lambda *_: frozenset({"a1b2c3d4", "99999999", "88888888"}))
+    srv = shadow_acp.ShadowACP(host="mac", family="claude", transport=lambda *a, **k: {}, emit=lambda m: None,
+                               tabs_dir=tmp_path / "none", rooms_dir=tmp_path / "rooms")
+    assert srv._catalog_rooms() == ["a1b2c3d4"]
+
+    def off(verb, *args, timeout):
+        raise mesh.MeshConnectFailed("Connection refused")
+
+    out = []
+    srv = shadow_acp.ShadowACP(host="mac", family="claude", transport=off, emit=out.append,
+                               tabs_dir=tmp_path / "none", rooms_dir=tmp_path / "rooms")
+    srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
+    assert out[-1]["result"]["configOptions"] == []
+    # The list is read only: a prompt from the unbound tab is still not sent anywhere.
+    sid = out[-1]["result"]["sessionId"]
+    refused = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+                                  "params": {"sessionId": sid, "configId": "model", "value": "x"}})
+    assert refused["error"]["code"] == -32602

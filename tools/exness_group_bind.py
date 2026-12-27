@@ -142,7 +142,7 @@ def note(ledger: Path, res: dict[str, Any]) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--go", action="store_true", help="move the ports (default: only count them)")
-    ap.add_argument("--check", action="store_true", help="daily: move nothing, write to the COO when something new needs a person")
+    ap.add_argument("--check", action="store_true", help="daily: move nothing, write to the COS when something new needs a person")
     ap.add_argument("--expect", type=int, help="stop unless exactly this many ports would move")
     args = ap.parse_args(argv)
     if args.go and args.check:

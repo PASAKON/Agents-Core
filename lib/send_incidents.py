@@ -1,6 +1,6 @@
 """Zero-PII outbound send-incident logger and pre-send recipient verification guards.
 
-Implements COO ranked P1-P3 pre-send guards + CFO §13 rule 6 / §14.1 incident log:
+Implements COS ranked P1-P3 pre-send guards + CFO §13 rule 6 / §14.1 incident log:
 - Strict zero-PII: NEVER stores customer names, phone numbers, emails, chat text, or raw tokens.
   Only opaque account/room tags, ``pipe_id``, ``kind``, UTC timestamp, ``cause: null``, and ``incident_id``.
 - Atomic ``0600`` writes to ``state/send_incidents/incidents.jsonl`` and ``paused_pipes.json``.

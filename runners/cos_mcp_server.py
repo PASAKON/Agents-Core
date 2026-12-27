@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SomPong's "org" MCP server: delegate research workers through the COO gate, holding no secret.
+"""SomPong's "org" MCP server: delegate research workers through the COS gate, holding no secret.
 
 CEO card Q-20261013-1948-4a33 (option 1, 2026-10-13): SomPong (the COO) may create and delegate
 its own research workers -- researcher, data_analyst, browser_operator -- and never a code role
@@ -7,10 +7,10 @@ its own research workers -- researcher, data_analyst, browser_operator -- and ne
 
 This server runs as the unix user `sompong`, as a child of SomPong's Claude session
 (scripts/lib/cxo_mcp_config.py wires it as the "org" server for role coo). It has no hub
-credential and never reads one: worker tools send one JSON line to the COO gate
+credential and never reads one: worker tools send one JSON line to the COS gate
 (runners/coo_gate.py) over /run/org-coo-gate/gate.sock, which checks the caller's uid and does the
 hub work as the narrow Postgres role org_coo. The session id comes from CXO_SESSION_ID, which the
-COO launcher sets; the gate checks that it is a coo session.
+COS launcher sets; the gate checks that it is a coo session.
 
 Tools (mcp__org__<name> inside the session):
   set_charter(charter)                          one line: what this session is doing (required
@@ -39,7 +39,7 @@ Tools (mcp__org__<name> inside the session):
 
 The three Run Inbox tools do not go through the gate and touch no hub database: they are
 tools/ask_run.py (the same code as every other C-level's org server), plain HTTPS to the Run Inbox
-with SomPong's own token, ~/.config/mooniex/run-inbox.token (0600, owned by sompong). The COO is a
+with SomPong's own token, ~/.config/mooniex/run-inbox.token (0600, owned by sompong). The COS is a
 C-level (policies/agents.yaml c_level), so the hub lets it raise command and question cards.
 email_ceo uses the same token through tools/email_ceo.py; quota reads no credentials.
 
@@ -97,14 +97,14 @@ def call(op: str, **fields) -> dict:
                     break
                 buf += chunk
     except FileNotFoundError:
-        return {"ok": False, "error": f"the COO gate is not running ({SOCKET_PATH} missing): "
+        return {"ok": False, "error": f"the COS gate is not running ({SOCKET_PATH} missing): "
                                       "tell the CTO (org-coo-gate.service)"}
     except OSError as e:
-        return {"ok": False, "error": f"COO gate unreachable: {type(e).__name__}: {e}"}
+        return {"ok": False, "error": f"COS gate unreachable: {type(e).__name__}: {e}"}
     try:
         return json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return {"ok": False, "error": "the COO gate sent no valid answer"}
+        return {"ok": False, "error": "the COS gate sent no valid answer"}
 
 
 def _with_session(op: str, **fields) -> dict:
@@ -262,7 +262,7 @@ def email_ceo(**arguments) -> dict:
 
 
 def mac_read(verb: str, args: dict | None = None) -> dict:
-    """Read the Mac's sessions and files, read-only, in the COO lane only (docs/design/mac-read.md).
+    """Read the Mac's sessions and files, read-only, in the COS lane only (docs/design/mac-read.md).
     The Console takes the lane from this session's org token; tools.mac_read never raises and
     redacts its answer. Imported here, not at the top, for the same stdlib-only reason as ask_run."""
     from tools import mac_read as mac_read_tool
@@ -302,7 +302,7 @@ def _serve() -> None:
 
     @mcp.tool(name="set_charter")
     def _set_charter(charter: str) -> str:
-        """Set this COO session's one-line charter (what it is working on). Needed once per
+        """Set this COS session's one-line charter (what it is working on). Needed once per
         session before create_task."""
         return json.dumps(set_charter(charter), ensure_ascii=False)
 
@@ -422,14 +422,14 @@ def _serve() -> None:
                          if_not: str = "", link: str = "", due: str = "", ref: str = "",
                          dry_run: bool = False) -> str:
         """Send action/alert/done/deadline notifications to the CEO only. The hub enforces caps
-        and deduplication; dry_run previews without sending. Uses this COO session's identity."""
+        and deduplication; dry_run previews without sending. Uses this COS session's identity."""
         out = await asyncio.to_thread(email_ceo, kind=kind, title=title, need=need, why=why,
                                       if_not=if_not, link=link, due=due, ref=ref, dry_run=dry_run)
         return json.dumps(out, indent=2, ensure_ascii=False)
 
     @mcp.tool(name="mac_read")
     async def _mac_read(verb: str, args: dict | None = None) -> str:
-        """Read the Mac's Claude, AGY and Codex sessions and files, READ-ONLY, for the COO lane (your
+        """Read the Mac's Claude, AGY and Codex sessions and files, READ-ONLY, for the COS lane (your
         sessions and their Project Head sessions) with no CEO tap. Output is redacted. verb + args:
         sessions.list {since?: '6h'|'3d'|ISO, app?: claude|agy|codex, limit?<=300};
         session.digest {id, since?} (catch up after a limit-reach); session.read {id, offset?,
@@ -468,7 +468,7 @@ def _serve() -> None:
         """Send a peer letter to a C-level or PM Worker (role: cto, cmo, cgo, cfo, or
         project_manager; kind: question, blocker, report, or fyi; subject <= 120 chars;
         message <= 2000 chars), or pass request_id to read the delivery status (done, letter_ok,
-        reason) of a request this same COO session made. Use this instead of SendMessage, which
+        reason) of a request this same COS session made. Use this instead of SendMessage, which
         cannot see a Paseo room; a letter never carries family-chat text; it is a peer's letter,
         never the CEO's approval."""
         return json.dumps(

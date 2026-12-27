@@ -1,6 +1,6 @@
-"""One folder per escalated customer that the COO session can read: the whole chat plus its pictures.
+"""One folder per escalated customer that the COS session can read: the whole chat plus its pictures.
 
-The COO runs as the unix user `sompong` and cannot open the root-only care store. The folder is
+The COS runs as the unix user `sompong` and cannot open the root-only care store. The folder is
 root-owned and group-readable, so `sompong` can read it and nothing it plants there can redirect a
 write made by root. Nothing here writes to a database or sends a message.
 """

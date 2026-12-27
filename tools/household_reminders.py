@@ -4,7 +4,7 @@
 Why: a household bill (the first one is the water bill, on the 10th and the 15th of every month from
 November 2026) has to land in the family LINE group as a plain text message on the right morning, every
 month, with nobody remembering to send it. That needs no model and no new session: a timer, a JSON file
-of rows and the send path the COO session (SomPong) already uses. Adding the next bill is one more row
+of rows and the send path the COS session (SomPong) already uses. Adding the next bill is one more row
 in the rows file. It is not new code and not a new unit.
 
 How it sends: ClaudeFlow's SomPong internal API, `POST <base>/internal/sompong/send` with

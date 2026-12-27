@@ -662,7 +662,7 @@ def launcher(row, host):
         return ['bash', 'scripts/spawn-cto.sh', '--resume', sid, '--id', sid]
     if role in roles.c_level_roles() and role != 'coo':
         return ['bash', 'scripts/spawn-cxo.sh', '--role', role, '--resume', sid, '--id', sid]
-    raise ValueError(f'{role}: launcher cannot preserve session id (COO is service_managed)')
+    raise ValueError(f'{role}: launcher cannot preserve session id (COS is service_managed)')
 
 
 def pending_since(marker, manifest_path):

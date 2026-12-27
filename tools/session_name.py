@@ -23,7 +23,7 @@ own narrower ROLES (it deliberately does not count ``cgo``); the wider set
 here covers every role the spawn machinery can produce, so a ``cgo`` orphan is
 still detectable by the GC even though it is invisible to the cap.
 
-One exception to "the two names are the same string": SomPong, the COO, runs
+One exception to "the two names are the same string": SomPong, the COS, runs
 in tmux session ``sompong`` (one per world, CEO 2026-10-01) while its lock
 files stay ``coo-<id>.*``. ``tmux_name()`` / ``tmux_name_for_stem()`` below
 are the only place that knows it; anything that means "the tmux session"

@@ -108,7 +108,7 @@ PROJECTS: dict[str, list[str]] = {
     "MoonieX-AlphaTrader": ["dev", "prod"],
     "MoonieX-LineAutomation": ["dev", "prod"],
     "MoonieX-SomPong": ["dev", "prod"],  # the COO session inbox (CEO 2026-10-01)
-    # What the COO session (unix user `sompong`, not root) may hold: ORG_DB_URL of the limited
+    # What the COS session (unix user `sompong`, not root) may hold: ORG_DB_URL of the limited
     # Postgres role org_coo (deploy/hub/org_coo_role.sql), never the hub superuser in Agents-Core.
     # Read by `contabo` when mooniex-sompong.service starts and handed over as one file in /run
     # (scripts/coo-org-db-cred.sh); `sompong` has no identity of its own (CEO 2026-10-02).

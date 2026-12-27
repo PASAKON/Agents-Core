@@ -55,10 +55,22 @@ def fill(facts: dict, *, rounded: bool = True) -> tuple[float | None, str | None
 def probe(host: str, timeout: int = 10) -> dict:
     row = {"name": host, "online": False, "fill_pct": None, "highest": None,
            "running": None, "max_workers": config.host(host)["max_workers"],
-           "ram_free_gb": None, "missing": ["ram", "cpu", "disk"]}
+           "ram_free_gb": None, "ram_total_gb": None,
+           "disk_free_gb": None, "disk_total_gb": None,
+           "cores": None, "load_per_core": None,
+           "missing": ["ram", "cpu", "disk"]}
     try:
         if host == config.self_host():
-            facts = node_dispatch._fill_facts()
+            facts = dict(node_dispatch._fill_facts())
+            if facts.get("cpus") is None or facts.get("load_per_core") is None:
+                try:
+                    cpus, load_per_core = node_dispatch._cpu_facts()
+                    if facts.get("cpus") is None:
+                        facts["cpus"] = cpus
+                    if facts.get("load_per_core") is None:
+                        facts["load_per_core"] = load_per_core
+                except Exception:
+                    pass
             facts["runners"] = node_dispatch._installed_runners()
             if config.host(host).get("os") == "windows":
                 from tools.spawn_ph import ceo_hold_refusal
@@ -73,8 +85,14 @@ def probe(host: str, timeout: int = 10) -> dict:
                 return row
             facts = reply["result"]
         pct, highest, missing = fill(facts)
+        cores = facts.get("cores") if facts.get("cores") is not None else facts.get("cpus")
+        disk_free_gb = (facts.get("disk_free_gb") if facts.get("disk_free_gb") is not None
+                        else facts.get("free_gb"))
         row.update(facts=facts, online=True, fill_pct=pct, highest=highest, missing=missing,
-                   running=facts.get("running"), ram_free_gb=facts.get("ram_free_gb"))
+                   running=facts.get("running"), ram_free_gb=facts.get("ram_free_gb"),
+                   ram_total_gb=facts.get("ram_total_gb"),
+                   disk_free_gb=disk_free_gb, disk_total_gb=facts.get("disk_total_gb"),
+                   cores=cores, load_per_core=facts.get("load_per_core"))
     except (mesh.MeshUnreachable, OSError, ValueError):
         pass
     return row

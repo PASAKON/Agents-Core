@@ -160,7 +160,7 @@ def run(cmd, pointer, to_agent=lambda line: (line, None), from_agent=lambda line
                         write(sys.stdout.buffer, {"jsonrpc": "2.0", "id": cache[1], "result": kept})
                 if reply is None:
                     line, reply = to_agent(line)
-                    # The pointer is ours and goes in last: a filter would cut the message tag that the COO's explains.
+                    # The pointer is ours and goes in last: a filter would cut the message tag that the COS's explains.
                     write(child.stdin, line and with_pointer(line, pointer))
                 write(sys.stdout.buffer, reply)
             child.stdin.close()

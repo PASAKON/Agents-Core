@@ -196,7 +196,7 @@ def notify_spend_handoff_once(
     dry_run: bool = False,
     sender: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
-    """Emit at most one urgent COO handoff alert per ``(channel, providers)`` within ``cooldown_s``."""
+    """Emit at most one urgent COS handoff alert per ``(channel, providers)`` within ``cooldown_s``."""
     prov_key = ",".join(sorted({str(p).strip().lower() for p in (providers or ("all",)) if str(p).strip()}))
     key = f"{channel}:{prov_key}"
     now = time.time() if now_ts is None else float(now_ts)

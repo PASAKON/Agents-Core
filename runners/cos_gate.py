@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""COO gate -- the only process that holds SomPong's hub credential (CEO card Q-20261013-1948-4a33).
+"""COS gate -- the only process that holds SomPong's hub credential (CEO card Q-20261013-1948-4a33).
 
-SomPong (the COO, unix user `sompong`) may create and delegate its own research workers --
+SomPong (the COS, unix user `sompong`) may create and delegate its own research workers --
 researcher, data_analyst, browser_operator -- and never a code role. Its "org" MCP server
 (runners/coo_mcp_server.py) holds no secret; it sends one JSON line per call to this gate over a
 unix socket, and the gate does the hub work as the Postgres role `org_coo`.
@@ -79,7 +79,7 @@ SKILLS_DIR = ROOT / ".claude" / "skills"
 RATE_WINDOW_S = 3600
 AUDIT_MAX_PER_HOUR = 600
 FIELD_NOTE_MAX_PER_HOUR = 30
-# CEO orders the COO relays (ProjectTrack P6): one hub `orders` row per row of the COO's OPEN.md.
+# CEO orders the COS relays (ProjectTrack P6): one hub `orders` row per row of the COS's OPEN.md.
 # The shapes are the ones org_coo_orders_guard checks again in org_coo_role.sql.
 ORDER_OPEN_FIELDS = frozenset({"op", "session_id", "n", "words", "due_at"})
 ORDER_CLOSE_FIELDS = frozenset({"op", "session_id", "order_id", "outcome"})
@@ -194,7 +194,7 @@ def _mask_run(m: re.Match) -> str:
 def _redact(text: str) -> str:
     """`text` with what looks like a credential masked. Best effort by shape, not a guarantee: a
     secret in a form none of these match (a bare short password, `curl -u user:pass`) passes.
-    Linear time: this runs inside the gate's one request loop on text the COO's tools wrote."""
+    Linear time: this runs inside the gate's one request loop on text the COS's tools wrote."""
     text = _PRIVATE_KEY.sub(_REDACTED, text)
     for rx in _TOKEN_SHAPES:
         text = rx.sub(_REDACTED, text)
@@ -306,7 +306,7 @@ def op_close_task(req: dict, uid: int) -> dict:
     task = _coo_task(tid)
     if task.get("status") not in CLOSABLE:
         raise Refused(f"{tid} is {task.get('status')}; close works from {', '.join(CLOSABLE)}")
-    # The COO's verdict on the report becomes the job's runner_fit (tools/runner_fit.py).
+    # The COS's verdict on the report becomes the job's runner_fit (tools/runner_fit.py).
     result = req.get("result", "pass")
     if result not in ("pass", "fail"):
         raise Refused("result must be pass or fail")
@@ -365,7 +365,7 @@ def op_portfolio(req: dict, uid: int) -> dict:
 def op_respawn_clevel(req: dict, uid: int, *, now=None) -> dict:
     """Queue a C-level respawn request on Contabo (CEO pick #18, 2026-10-26).
 
-    Accepts ONLY {op, session_id, role, host}: no prompt, brief, argv, id or uuid from the COO may
+    Accepts ONLY {op, session_id, role, host}: no prompt, brief, argv, id or uuid from the COS may
     reach the new session. Rate-limited here and again in runners/coo_dispatch.py."""
     extra = sorted(set(req) - RESPAWN_FIELDS)
     if extra:
@@ -530,7 +530,7 @@ def op_clevel_letter(req: dict, uid: int, *, now=None) -> dict:
 
 
 def op_letter_status(req: dict, uid: int) -> dict:
-    """Read the dispatcher's coo_letter_done event for a request this same COO session made."""
+    """Read the dispatcher's coo_letter_done event for a request this same COS session made."""
     extra = sorted(set(req) - LETTER_STATUS_FIELDS)
     if extra:
         raise Refused(
@@ -603,8 +603,8 @@ def _audit_input(tool: str, raw: str) -> str:
 
 
 def op_audit_append(req: dict, uid: int, *, now: float | None = None) -> dict:
-    """Append one row to the COO's audit log (#38): which tool it ran, with what input, and whether it
-    worked. Fed by scripts/coo-audit-hook.py from the COO's own Claude Code settings. Accepts ONLY
+    """Append one row to the COS's audit log (#38): which tool it ran, with what input, and whether it
+    worked. Fed by scripts/coo-audit-hook.py from the COS's own Claude Code settings. Accepts ONLY
     {op, session_id, tool, input, ok}. The input is redacted, cut to MAX_AUDIT_INPUT, and kept as text."""
     extra = sorted(set(req) - AUDIT_FIELDS)
     if extra:
@@ -685,8 +685,8 @@ def _order_due(value: Any) -> datetime | None:
 
 
 def op_order_open(req: dict, uid: int) -> dict:
-    """Record one CEO order the COO relays, as a hub `orders` row with channel coo:<n> (n = the row in
-    the COO's OPEN.md). Idempotent per n: while a COO-taken order for coo:<n> is open, the same call
+    """Record one CEO order the COS relays, as a hub `orders` row with channel coo:<n> (n = the row in
+    the COS's OPEN.md). Idempotent per n: while a COO-taken order for coo:<n> is open, the same call
     returns its id and writes nothing. project_id stays NULL; a C-level links it later. Accepts ONLY
     {op, session_id, n, words, due_at}; a given due_at is the CEO's date (due_set_by 'ceo')."""
     extra = sorted(set(req) - ORDER_OPEN_FIELDS)
@@ -712,8 +712,8 @@ def op_order_open(req: dict, uid: int) -> dict:
 
 
 def op_order_close(req: dict, uid: int) -> dict:
-    """Close one open order a COO session opened, with a one-line outcome. A missing order and one a
-    COO did not take get the same answer, so the gate does not confirm other orders exist. Accepts
+    """Close one open order a COS session opened, with a one-line outcome. A missing order and one a
+    COS did not take get the same answer, so the gate does not confirm other orders exist. Accepts
     ONLY {op, session_id, order_id, outcome}."""
     extra = sorted(set(req) - ORDER_CLOSE_FIELDS)
     if extra:
@@ -728,7 +728,7 @@ def op_order_close(req: dict, uid: int) -> dict:
     with portfolio._tx() as c:
         row = c.execute("SELECT taken_by, closed_at FROM orders WHERE id=?", (order_id,)).fetchone()
         if row is None or not COO_TAKEN_BY.fullmatch(row["taken_by"] or ""):
-            raise Refused(f"no open COO order {order_id}")
+            raise Refused(f"no open COS order {order_id}")
         if row["closed_at"] is not None:
             raise Refused(f"order {order_id} is already closed")
         portfolio.order_close(order_id, outcome, actor=f"COO#{session_id}", now=now, conn=c)
@@ -800,7 +800,7 @@ def serve_one(conn: socket.socket, uids: frozenset[int]) -> None:
     uid = peer_uid(conn)
     if uid not in uids:
         log.warning("refused connection from uid %s", uid)
-        conn.sendall(b'{"ok": false, "error": "this uid may not use the COO gate"}\n')
+        conn.sendall(b'{"ok": false, "error": "this uid may not use the COS gate"}\n')
         return
     try:
         line = _read_line(conn)

@@ -6,9 +6,9 @@ Every run (deploy/systemd/lunar-watch.timer, 5 minutes) reads the ledgers LuNar 
 - logs tokens per AI turn, by feature (Agno stores them per run; its own table can be pruned, this one is not);
 - opens a problem when a feature fails three times in a row, goes silent, leaves a customer without an answer,
   cannot send, or has its sender switched off;
-- sends the COO one letter with the problems that are new, and again after a day if they are still open.
+- sends the COS one letter with the problems that are new, and again after a day if they are still open.
 
-A letter names row ids and TikTok handles, never what a customer wrote. The numbers for the COO are in
+A letter names row ids and TikTok handles, never what a customer wrote. The numbers for the COS are in
 coo-report/lunar-health.json.
 """
 from __future__ import annotations
