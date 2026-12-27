@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_events_kind_id ON events(kind, id);
 
 CREATE TABLE IF NOT EXISTS locks (
     key         TEXT PRIMARY KEY,
