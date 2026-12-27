@@ -98,6 +98,11 @@ def submit_report(report: str) -> str:
     if not TASK_ID:
         return "ERROR: WORKER_TASK_ID env var not set"
     db.update_status(TASK_ID, "review", report=report, actor=ROLE)
+    try:
+        from lib import job_samples
+        job_samples.record_for_task_id(TASK_ID, status="review", fallback_pid=os.getppid())
+    except Exception:  # noqa: BLE001 -- sample write must never affect report submission
+        pass
     summary_line = report.strip().splitlines()[0][:200] if report.strip() else "(empty)"
     info(f"submitted report — {summary_line}")
     log.info(f"REPORT submitted ({len(report)} chars)")

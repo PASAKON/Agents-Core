@@ -339,6 +339,14 @@ def run_once(c: Candidate, work: Path, *, runner=subprocess.run) -> tuple[int, s
     return rc, out, err
 
 
+def _record_sample_safely(task: dict, status: str) -> None:
+    try:
+        from lib import job_samples
+        job_samples.record_sample({**task, "pid": task.get("pid") or os.getpid()}, status=status)
+    except Exception:  # noqa: BLE001 -- sample write must never affect the job
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("task_id")
@@ -374,13 +382,16 @@ def main(argv: list[str] | None = None) -> int:
                                  report=("report withheld: it holds a secret-shaped value ("
                                          + "; ".join(hits) + "). The CTO can read it on Contabo in "
                                          + str(work / "WITHHELD.md")))
+                _record_sample_safely(task, "failed")
                 return 1
             header = f"<!-- runner: {c.runner}:{c.model or ''} · tried: {', '.join(tried)} -->\n"
             db.update_status(tid, "review", actor="coo_worker", report=header + report)
+            _record_sample_safely(task, "review")
             return 0
     db.update_status(tid, "failed", actor="coo_worker",
                      report="no runner produced a report: " + "; ".join(tried)
                             + f". Logs on Contabo in {work}.")
+    _record_sample_safely(task, "failed")
     return 1
 
 
