@@ -1,6 +1,6 @@
 """Proactive Offense DM engine for BLACK LIQUIDITY (@black_liquidity) TikTok comments.
 
-Implements CEO & COO Order (2026-12-18 20:39 TH, `COO_Standard_LunarChatClosing` §0):
+Implements CEO & COO Order (2026-12-18 20:39 TH, `COS_Standard_LunarChatClosing` §0):
 1. Interest-Only Gate: Offense DM ONLY for genuine interest keywords / close typos (`tiktok-keywords.md`).
    NEVER DM general comments, casual viewers, critics, or debates.
 2. 0 Follow: NEVER click Follow to unlock chat.

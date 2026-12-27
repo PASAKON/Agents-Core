@@ -27,6 +27,7 @@ def test_prompts_and_skills_include_phone_short_rule_and_old_account_template() 
     b1 = "บัญชีเก่าก่อนย้าย partner เช็กย้อนหลังไม่ได้ครับ ต้องติดต่อ partner เดิม"
     b2 = "หากอยากรับรีเบตต่อ โอนมาเทรดพอร์ตใหม่ที่ผูกแล้วได้เลยครับ"
     for skill in (
+        ".claude/skills/COS_Standard_LunarChatClosing/SKILL.md",
         ".claude/skills/COO_Standard_LunarChatClosing/SKILL.md",
         ".claude/skills/CARE_Rules_MoonieX/SKILL.md",
     ):
@@ -34,6 +35,20 @@ def test_prompts_and_skills_include_phone_short_rule_and_old_account_template() 
         assert b1 in text
         assert b2 in text
         assert "55" in text and "65" in text
+
+
+def test_lunar_chat_closing_symlink_serves_real_skill_not_stub() -> None:
+    new_dir = ROOT / ".claude" / "skills" / "COS_Standard_LunarChatClosing"
+    old_dir = ROOT / ".claude" / "skills" / "COO_Standard_LunarChatClosing"
+    new_skill = new_dir / "SKILL.md"
+    old_skill = old_dir / "SKILL.md"
+    assert old_dir.is_symlink()
+    new_text = new_skill.read_text(encoding="utf-8")
+    old_text = old_skill.read_text(encoding="utf-8")
+    assert old_text == new_text
+    assert "name: COS_Standard_LunarChatClosing" in new_text
+    assert "MOVED" not in old_text.splitlines()[:10]
+    assert len(old_text) > 1000
 
 
 def test_find_long_bubbles_ignores_urls() -> None:
