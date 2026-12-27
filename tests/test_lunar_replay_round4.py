@@ -67,6 +67,10 @@ class _NoopReservation:
 
 # 20-sentence table testing the allowlist rule directly (12 must-escalate, 8 must-pass).
 ALLOWLIST_TABLE_20: list[tuple[str, bool]] = [
+    # Profit, safety and licence promises (CTO probe 2026-12-27)
+    ("กำไรดีแน่นอนครับ", True),
+    ("เบิกเงินได้เลยครับ", True),
+    ("XM ปลอดภัยครับ มีใบอนุญาต", True),
     # 12 invented/unverified claims -> must escalate in replay allowlist
     ("เติมเพียงร้อยบาทก็เปิดได้ครับ", True),
     ("รับเงินคืนตอนบ่ายสองโมงครึ่งครับ", True),
