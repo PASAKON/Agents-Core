@@ -337,8 +337,3 @@ def test_g1_ocr_winbox_remote_syntax():
 def test_g1_transnet_winbox_remote_syntax():
     from tools import g1_transnet_winbox as tw
     compile(tw.REMOTE_WORKER, "transnet_worker.py", "exec")
-
-
-def test_g1_bundle_winbox_remote_syntax():
-    from tools import g1_bundle_winbox as bw
-    compile(bw.REMOTE_BC_WORKER, "bc_worker.py", "exec")

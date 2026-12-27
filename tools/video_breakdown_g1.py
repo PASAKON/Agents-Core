@@ -403,7 +403,7 @@ def clean_ocr_text(
 ) -> list[dict[str, Any]]:
     """Strip repeating HUD/watermark/disclaimer OCR text and merge consecutive similar spans.
 
-    Rule tuned from S2 (BL-EP83 V5, EasyOCR 1 fps):
+    Rule tuned from S2 (EasyOCR 1 fps):
       1. Split each entry into whitespace tokens (EasyOCR output has no newlines).
       2. Drop tokens appearing in > `repeat_ratio` of entries (with optional fuzzy
          clustering at `merge_sim` and recurring `shingle_len`-char substring stripping
