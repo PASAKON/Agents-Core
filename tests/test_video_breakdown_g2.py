@@ -126,6 +126,8 @@ def test_pipeline_resumable_and_loud_failures(tmp_path: Path):
         assert (out_ok / fn).is_file()
     brief = (out_ok / "EDIT-BRIEF.md").read_text(encoding="utf-8")
     assert "unverified" in brief and "not measured" in brief
+    assert "## Pictures: fill in from sheets/" in brief
+    assert "- `S01` `0.00–2.00s`: " in brief and "- `S02` `2.00–4.00s`: " in brief
     # When only loudness_lufs is present, sfx_n and beat_n MUST print "not measured", never "0"
     shot_rows = (out_ok / "shot_summary.tsv").read_text(encoding="utf-8").strip().splitlines()
     cols = shot_rows[1].split("\t")
@@ -149,10 +151,167 @@ def test_local_guarded_command_uses_flock_and_memory_cap(monkeypatch, tmp_path: 
     g2._run_local_guarded(["echo", "ok"])
     assert seen
     cmd = seen[0]
-    assert cmd[0] == "flock" and cmd[1] == "/tmp/g2-heavy.lock"
+    assert cmd[0] == "flock" and cmd[1] == "/opt/MoonieXHQ/Work/video-breakdown-g2/heavy.lock"
     assert "systemd-run" in cmd and "MemoryMax=2500M" in cmd and "MemorySwapMax=0" in cmd
     assert "nice" in cmd and "-n" in cmd and "15" in cmd
 
     # Missing venv fails loudly
     with pytest.raises(RuntimeError, match="local venv missing"):
         g2._run_local_worker("cuts", tmp_path / "x.mp4", tmp_path / "o.json", venv_py=tmp_path / "no_venv")
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+def test_stage_order_early_brief_skip_ocr_rerun_and_single_pass_sheets(monkeypatch, tmp_path: Path):
+    clip = tmp_path / "s.mp4"
+    _make_synth_clip(clip, dur_s=4.0)
+    cuts_j = tmp_path / "cuts.json"
+    speech_j = tmp_path / "speech.json"
+    ocr_j = tmp_path / "ocr.json"
+    cuts_j.write_text(json.dumps({"duration_s": 4.0, "cuts": [2.0]}), encoding="utf-8")
+    speech_j.write_text(json.dumps({"duration_s": 4.0, "segs": [{"start_s": 0.1, "end_s": 3.5, "text": "ทดสอบ"}]}), encoding="utf-8")
+    ocr_j.write_text(json.dumps({"boxes": [{"t": 1.0, "box": [0.1, 0.7, 0.9, 0.78], "text": "คำโปรย", "conf": 0.95}]}), encoding="utf-8")
+
+    # 1. Stage order: cuts, contact_sheets, camera_loudness BEFORE speech; early brief written with "still running"
+    assert g2.ALL_STAGES.index("cuts") < g2.ALL_STAGES.index("contact_sheets") < g2.ALL_STAGES.index("camera_loudness") < g2.ALL_STAGES.index("speech") < g2.ALL_STAGES.index("subtitle_band")
+
+    out_early = tmp_path / "out_early"
+    # Omit --whisper-json so speech fails loudly AFTER sheets + camera_loudness + early brief
+    rc_early = g2._cli([str(clip), "--out", str(out_early), "--clip-id", "ERL", "--cuts-json", str(cuts_j), "--skip-ocr"])
+    assert rc_early != 0
+    assert (out_early / "sheets" / "ERL_sheet_01.jpg").is_file()
+    assert (out_early / "shot_summary.tsv").is_file()
+    assert (out_early / "EDIT-BRIEF.md").is_file()
+    assert "still running" in (out_early / "EDIT-BRIEF.md").read_text(encoding="utf-8")
+    assert not (out_early / "retention_map.csv").exists()
+
+    # 2. --skip-ocr marks subtitle_band skipped; a later run WITHOUT --skip-ocr MUST re-run it
+    out_sk = tmp_path / "out_sk"
+    rc_sk1 = g2._cli([
+        str(clip), "--out", str(out_sk), "--clip-id", "SK",
+        "--channel", "external", "--video-id", "sk1",
+        "--cuts-json", str(cuts_j), "--whisper-json", str(speech_j), "--skip-ocr",
+    ])
+    assert rc_sk1 == 0
+    st1 = json.loads((out_sk / "state.json").read_text(encoding="utf-8"))
+    assert st1["parts"]["subtitle_band"].get("skipped") is True
+    assert "skipped by --skip-ocr" in (out_sk / "EDIT-BRIEF.md").read_text(encoding="utf-8")
+
+    rc_sk2 = g2._cli([
+        str(clip), "--out", str(out_sk), "--clip-id", "SK",
+        "--channel", "external", "--video-id", "sk1",
+        "--ocr-json", str(ocr_j),
+    ])
+    assert rc_sk2 == 0
+    st2 = json.loads((out_sk / "state.json").read_text(encoding="utf-8"))
+    assert not st2["parts"]["subtitle_band"].get("skipped")
+    sb2 = json.loads((out_sk / "parts" / "subtitle_band.json").read_text(encoding="utf-8"))
+    assert "unverified" in sb2["status"]
+    assert "unverified" in (out_sk / "EDIT-BRIEF.md").read_text(encoding="utf-8")
+
+    # 3. Single-pass contact sheets must NOT shell out to ffmpeg per shot
+    ff_calls = []
+    real_run = g2.subprocess.run
+    def spy_run(cmd, *a, **kw):
+        if isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "ffmpeg":
+            ff_calls.append(cmd)
+        return real_run(cmd, *a, **kw)
+    monkeypatch.setattr(g2.subprocess, "run", spy_run)
+    meta = g2.generate_contact_sheets(clip, [2.0], 4.0, tmp_path / "one_pass_sheets", clip_id="OP")
+    assert ff_calls == []
+    assert meta["shots"] == 2 and Path(meta["sheets"][0]).is_file()
+
+
+def test_unmeasured_parts_never_fake_silence_or_zero_and_skip_speech_reruns(monkeypatch, tmp_path: Path):
+    # 1. Pure data check: unmeasured cuts/speech/text/camera_move -> "not measured" everywhere (never "silence", never "0")
+    bd_sparse = {
+        "schema_version": "g1.v1",
+        "clip_id": "SP",
+        "tool": "g2.s1",
+        "result": "test",
+        "clock_fps": 30,
+        "duration_s": 4.0,
+        "source_duration_s": 4.0,
+        "source_sha256": "a" * 64,
+        "runtime_min": 0.1,
+        "measured_parts": [],
+        "cuts": [],
+    }
+    csv_sp, sum_sp, _ = g2.build_retention_outputs(
+        breakdown=bd_sparse, platform="tiktok", channel="external", video_id="sp1",
+        retention_entry=None, retention_source="none_external",
+    )
+    rows_sp = list(csv.DictReader(io.StringIO(csv_sp)))
+    assert all(r["audio_event"] == "not measured" for r in rows_sp)
+    assert all(r["transcript_text"] == "not measured" for r in rows_sp)
+    assert all(r["edit_event"] == "not measured" for r in rows_sp)
+    assert all(r["visual_beat"] == "not measured" for r in rows_sp)
+    assert all(r["on_screen_text"] == "not measured" for r in rows_sp)
+    brief_sp = g2.render_edit_brief_md(
+        breakdown=bd_sparse,
+        shot_summary_tsv="shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample\n",
+        retention_summary=sum_sp,
+        text_status="not measured (skipped)",
+        tuning_note="test",
+        part_minutes={},
+        speech_status="not measured (skipped)",
+        cuts_engine="TransNetV2 (winbox CPU)",
+        speech_engine="faster-whisper turbo (local)",
+        text_engine="—",
+    )
+    assert "Freezes (>=1.5 s detected):** `not measured`" in brief_sp
+    assert "subject_motion=`not measured`" in brief_sp
+    assert "TransNetV2 (winbox CPU)" in brief_sp
+    assert "faster-whisper turbo (local)" in brief_sp
+
+    # 2. Fast local speech settings: cpu_threads=3, beam_size=1, temperature=0.0, condition_on_previous_text=False
+    seen_cmd = []
+    def fake_guarded(cmd, **kw):
+        seen_cmd.append(cmd)
+        Path(cmd[-1]).write_text(json.dumps({"ok": True, "segs": [], "duration_s": 4.0}), encoding="utf-8")
+    monkeypatch.setattr(g2, "_run_local_guarded", fake_guarded)
+    g2._run_local_speech_turbo(tmp_path / "x.mp4", tmp_path / "sp.json")
+    py_src = seen_cmd[0][2]
+    assert "cpu_threads=3" in py_src
+    assert "beam_size=1" in py_src
+    assert "temperature=0.0" in py_src
+    assert "condition_on_previous_text=False" in py_src
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+def test_skip_speech_flag_and_later_rerun(tmp_path: Path):
+    clip = tmp_path / "ss.mp4"
+    _make_synth_clip(clip, dur_s=4.0)
+    cuts_j = tmp_path / "cuts.json"
+    speech_j = tmp_path / "speech.json"
+    cuts_j.write_text(json.dumps({"duration_s": 4.0, "cuts": [2.0]}), encoding="utf-8")
+    speech_j.write_text(json.dumps({"duration_s": 4.0, "model": "turbo", "segs": [{"start_s": 0.1, "end_s": 3.5, "text": "สวัสดีครับ"}]}), encoding="utf-8")
+
+    out = tmp_path / "out_ss"
+    rc1 = g2._cli([
+        str(clip), "--out", str(out), "--clip-id", "SS",
+        "--channel", "external", "--video-id", "ss1",
+        "--cuts-json", str(cuts_j), "--skip-speech", "--skip-ocr",
+    ])
+    assert rc1 == 0
+    st1 = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert st1["parts"]["speech"].get("skipped") is True
+    assert "not measured (skipped)" in (out / "EDIT-BRIEF.md").read_text(encoding="utf-8")
+    tsv1 = (out / "shot_summary.tsv").read_text(encoding="utf-8").strip().splitlines()
+    assert tsv1[1].split("\t")[7] == "not measured"
+    rows1 = list(csv.DictReader((out / "retention_map.csv").open(encoding="utf-8")))
+    assert all(r["audio_event"] == "not measured" and r["transcript_text"] == "not measured" for r in rows1)
+
+    # Later run WITHOUT --skip-speech MUST re-run speech and rewrite outputs
+    rc2 = g2._cli([
+        str(clip), "--out", str(out), "--clip-id", "SS",
+        "--channel", "external", "--video-id", "ss1",
+        "--whisper-json", str(speech_j), "--skip-ocr",
+    ])
+    assert rc2 == 0
+    st2 = json.loads((out / "state.json").read_text(encoding="utf-8"))
+    assert not st2["parts"]["speech"].get("skipped")
+    brief2 = (out / "EDIT-BRIEF.md").read_text(encoding="utf-8")
+    assert "measured (unverified transcript" in brief2
+    assert "faster-whisper turbo (whisper-json)" in brief2
+    tsv2 = (out / "shot_summary.tsv").read_text(encoding="utf-8").strip().splitlines()
+    assert "สวัสดีครับ" in tsv2[1].split("\t")[7]

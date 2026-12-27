@@ -40,10 +40,10 @@ from tools import video_breakdown_g1 as g1  # noqa: E402
 
 SCHEMA_VERSION = "g2.s1"
 DURATION_TOL_S = 2.0
-ALL_STAGES = ("probe", "cuts", "speech", "camera_loudness", "subtitle_band", "contact_sheets", "duration_guard", "outputs")
+ALL_STAGES = ("probe", "cuts", "contact_sheets", "camera_loudness", "speech", "subtitle_band", "duration_guard", "outputs")
 
 LOCAL_VENV_PY = Path("/opt/MoonieXHQ/Work/video-breakdown-g2/venv/bin/python")
-LOCAL_LOCK = "/tmp/g2-heavy.lock"
+LOCAL_LOCK = "/opt/MoonieXHQ/Work/video-breakdown-g2/heavy.lock"
 LOCAL_MAX_MEM = "2500M"
 
 # Exact 21 columns: 17 CGO (RETENTION-MAP-SPEC-92.md) + 4 CMO (plan v3.3 §4).
@@ -293,22 +293,43 @@ def _load_state(state_path: Path, source_sha256: str) -> dict[str, Any]:
     return {"schema_version": SCHEMA_VERSION, "source_sha256": source_sha256, "parts": {}}
 
 
-def _part_ok(state: dict[str, Any], name: str, required_file: Path | None = None) -> bool:
+def _part_ok(
+    state: dict[str, Any],
+    name: str,
+    required_file: Path | None = None,
+    *,
+    allow_skipped: bool = True,
+) -> bool:
     info = (state.get("parts") or {}).get(name) or {}
     if info.get("status") != "ok":
+        return False
+    detail = str(info.get("detail") or "")
+    if not allow_skipped and (info.get("skipped") or "--skip-ocr" in detail or "--skip-speech" in detail):
         return False
     if required_file is not None and not required_file.is_file():
         return False
     return True
 
 
-def _mark_part(state: dict[str, Any], state_path: Path, name: str, status: str, *, runtime_min: float = 0.0, detail: str = "") -> None:
-    state.setdefault("parts", {})[name] = {
+def _mark_part(
+    state: dict[str, Any],
+    state_path: Path,
+    name: str,
+    status: str,
+    *,
+    runtime_min: float = 0.0,
+    detail: str = "",
+    skipped: bool = False,
+) -> None:
+    rec: dict[str, Any] = {
         "status": status,
         "runtime_min": round(float(runtime_min), 4),
         "detail": detail,
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if skipped:
+        rec["skipped"] = True
+    state.setdefault("parts", {})[name] = rec
     _save_json(state_path, state)
 
 
@@ -339,10 +360,10 @@ def _run_local_speech_turbo(clip: Path, dst_json: Path) -> dict[str, Any]:
         "raw = subprocess.run(['ffmpeg','-v','error','-nostdin','-threads','1','-i',str(clip),'-vn','-ac','1','-ar','16000','-f','f32le','-'], capture_output=True, check=True).stdout\n"
         "audio = np.frombuffer(raw, dtype=np.float32).copy()\n"
         "t0 = time.monotonic()\n"
-        "m = WhisperModel('turbo', device='cpu', compute_type='int8', cpu_threads=2)\n"
-        "segs, _ = m.transcribe(audio, language='th', vad_filter=False, beam_size=5, word_timestamps=False)\n"
+        "m = WhisperModel('turbo', device='cpu', compute_type='int8', cpu_threads=3)\n"
+        "segs, _ = m.transcribe(audio, language='th', vad_filter=False, beam_size=1, temperature=0.0, condition_on_previous_text=False, word_timestamps=False)\n"
         "items = [{'start_s': round(float(s.start),3), 'end_s': round(float(s.end),3), 'text': (s.text or '').strip()} for s in segs]\n"
-        "res = {'ok': True, 'model': 'turbo', 'compute_type': 'int8', 'vad_filter': False, 'duration_s': round(dur,3), 'segs': items, 'runtime_min': round((time.monotonic()-t0)/60.0,3)}\n"
+        "res = {'ok': True, 'engine': 'faster-whisper turbo int8 vad=False (local, beam=1, temp=0)', 'model': 'turbo', 'compute_type': 'int8', 'vad_filter': False, 'duration_s': round(dur,3), 'segs': items, 'runtime_min': round((time.monotonic()-t0)/60.0,3)}\n"
         "out.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\\n', encoding='utf-8')\n"
     )
     _run_local_guarded([sys.executable, "-c", code, str(clip), str(dst_json)], timeout=1800)
@@ -370,26 +391,72 @@ def generate_contact_sheets(
     tw: int = 216,
     th: int = 384,
 ) -> dict[str, Any]:
-    """Build numbered contact sheets (3 frames/shot: start, mid, end; 12 shots/sheet) + measured hex palette."""
+    """Build numbered contact sheets (3 frames/shot: start, mid, end; 12 shots/sheet) in ONE decode pass at 216x384."""
     from collections import Counter
-    import numpy as np
+    import cv2
     from PIL import Image, ImageDraw, ImageFont
+
+    cv2.setNumThreads(1)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     bounds = [0.0, *sorted(c for c in cuts if 0.0 < c < duration_s), duration_s] if duration_s > 0 else [0.0, 0.0]
     shots = [(i + 1, b0, b1) for i, (b0, b1) in enumerate(zip(bounds, bounds[1:]))]
 
-    def grab(ts: float) -> Image.Image:
-        ts = max(0.0, min(max(0.0, duration_s - 0.05), ts))
-        raw = subprocess.run(
-            ["ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-ss", f"{ts:.3f}",
-             "-i", str(clip), "-frames:v", "1", "-vf", f"scale={tw}:{th}",
-             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-            capture_output=True, check=False,
-        ).stdout
-        if len(raw) != tw * th * 3:
-            return Image.new("RGB", (tw, th), (20, 20, 24))
-        return Image.fromarray(np.frombuffer(raw, dtype=np.uint8).reshape((th, tw, 3)))
+    cap = cv2.VideoCapture(str(clip))
+    if not cap.isOpened():
+        raise RuntimeError(f"cannot open video for contact sheets: {clip}")
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not math.isfinite(fps) or fps <= 0.0:
+            fps = 30.0
+        n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        max_idx = (n_frames - 1) if n_frames > 0 else None
+
+        targets: dict[int, list[tuple[int, int]]] = {}
+        max_needed = 0
+        for sid, s0, s1 in shots:
+            eps = min(0.15, max(0.02, (s1 - s0) * 0.15))
+            ts_list = (s0 + eps, 0.5 * (s0 + s1), s1 - eps)
+            for slot, ts in enumerate(ts_list):
+                ts_c = max(0.0, min(max(0.0, duration_s - 0.05), ts))
+                fidx = max(0, int(round(ts_c * fps)))
+                if max_idx is not None:
+                    fidx = min(fidx, max_idx)
+                targets.setdefault(fidx, []).append((sid, slot))
+                if fidx > max_needed:
+                    max_needed = fidx
+
+        grabbed: dict[tuple[int, int], Image.Image] = {}
+        last_img: Image.Image | None = None
+        idx = 0
+        while idx <= max_needed or not grabbed:
+            ok = cap.grab()
+            if not ok:
+                break
+            if idx in targets or idx == 0:
+                ret_ok, bgr = cap.retrieve()
+                if ret_ok and bgr is not None:
+                    small = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
+                    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+                    im = Image.fromarray(rgb)
+                    last_img = im
+                    for key in targets.get(idx, ()):
+                        grabbed[key] = im
+            idx += 1
+            if idx > max_needed and len(grabbed) > 0:
+                break
+    finally:
+        cap.release()
+
+    blank = Image.new("RGB", (tw, th), (20, 20, 24))
+
+    def frame_for(sid: int, slot: int) -> Image.Image:
+        if (sid, slot) in grabbed:
+            return grabbed[(sid, slot)]
+        for alt in (1, 0, 2):
+            if (sid, alt) in grabbed:
+                return grabbed[(sid, alt)]
+        return last_img if last_img is not None else blank
 
     def dom_hex(img: Image.Image, k: int = 4) -> list[str]:
         q = img.quantize(colors=k, method=Image.Quantize.MEDIANCUT)
@@ -412,8 +479,7 @@ def generate_contact_sheets(
         for k, (sid, s0, s1) in enumerate(chunk):
             r, c = divmod(k, per_row)
             ox, oy = pad + c * (cell_w + pad), pad + r * (cell_h + pad)
-            eps = min(0.15, max(0.02, (s1 - s0) * 0.15))
-            f_s, f_m, f_e = grab(s0 + eps), grab(0.5 * (s0 + s1)), grab(s1 - eps)
+            f_s, f_m, f_e = frame_for(sid, 0), frame_for(sid, 1), frame_for(sid, 2)
             pal = dom_hex(f_m, 4)
             palettes[f"S{sid:02d}"] = {"start_s": round(s0, 2), "end_s": round(s1, 2), "dur_s": round(s1 - s0, 2), "palette": pal}
             draw.text((ox + 4, oy + 4), f"S{sid:02d} {s0:.2f}-{s1:.2f}s ({s1-s0:.2f}s) {' '.join(pal[:3])}", fill=(255, 225, 110), font=fnt)
@@ -537,6 +603,13 @@ def build_retention_outputs(
     def _clean(s: str) -> str:
         return re.sub(r"[\t\r\n]+", " ", s or "").strip()
 
+    has_mp = "measured_parts" in breakdown
+    mp = set(breakdown.get("measured_parts") or ())
+    cuts_measured = ("cuts" in mp) if has_mp else ("cuts" in breakdown)
+    speech_measured = ("speech" in mp) if has_mp else ("speech" in breakdown)
+    text_measured = ("text" in mp) if has_mp else ("text" in breakdown)
+    cam_measured = ("camera_move" in mp) if has_mp else ("camera_move" in breakdown)
+
     rows: list[dict[str, Any]] = []
     drop_candidates: list[dict[str, Any]] = []
     for t_s in range(n_secs):
@@ -554,11 +627,19 @@ def build_retention_outputs(
             d1_s = ""
             df = ""
 
-        sp_hits = [_clean(str(s.get("text") or "")) for s in speech if float(s["end_s"]) > t0 and float(s["start_s"]) < t1]
-        sp_txt = " ".join(x for x in sp_hits if x)
-        audio_ev = "speech" if sp_txt else "silence"
-        has_cut = any(t0 <= c < t1 for c in cuts)
-        edit_ev = "cut" if has_cut else "none"
+        if speech_measured:
+            sp_hits = [_clean(str(s.get("text") or "")) for s in speech if float(s["end_s"]) > t0 and float(s["start_s"]) < t1]
+            sp_txt = " ".join(x for x in sp_hits if x)
+            audio_ev = "speech" if sp_txt else "silence"
+        else:
+            sp_txt = g1.NOT_MEASURED
+            audio_ev = g1.NOT_MEASURED
+
+        if cuts_measured:
+            has_cut = any(t0 <= c < t1 for c in cuts)
+            edit_ev = "cut" if has_cut else "none"
+        else:
+            edit_ev = g1.NOT_MEASURED
 
         shot_idx = 1
         for i, (b0, b1) in enumerate(zip(bounds, bounds[1:]), start=1):
@@ -566,8 +647,11 @@ def build_retention_outputs(
                 shot_idx = i
                 break
 
-        tx_hits = [_clean(str(x.get("text") or "")) for x in text_segs if float(x["end_s"]) > t0 and float(x["start_s"]) < t1]
-        tx_txt = " | ".join(x for x in tx_hits if x)
+        if text_measured:
+            tx_hits = [_clean(str(x.get("text") or "")) for x in text_segs if float(x["end_s"]) > t0 and float(x["start_s"]) < t1]
+            tx_txt = " | ".join(x for x in tx_hits if x)
+        else:
+            tx_txt = g1.NOT_MEASURED
 
         row = {
             "platform": platform,
@@ -582,7 +666,7 @@ def build_retention_outputs(
             "drop_flag": df,
             "transcript_text": sp_txt,
             "audio_event": audio_ev,
-            "visual_beat": "",
+            "visual_beat": ("" if cam_measured else g1.NOT_MEASURED),
             "edit_event": edit_ev,
             "shot_id": f"S{shot_idx:02d}",
             "on_screen_text": tx_txt,
@@ -653,16 +737,37 @@ def render_edit_brief_md(
     text_status: str,
     tuning_note: str,
     part_minutes: dict[str, float],
+    speech_status: str = "measured (unverified transcript; verify brand names)",
+    cuts_engine: str = "TransNetV2 (unspecified host)",
+    speech_engine: str = "faster-whisper (unspecified model/host)",
+    text_engine: str = "EasyOCR 1 fps + locked subtitle-band v2",
+    camera_status: str | None = None,
 ) -> str:
     """Render EDIT-BRIEF.md strictly from measured facts (zero answer-key or render-script leaks)."""
     dur = float(breakdown.get("duration_s") or 0.0)
     cuts = breakdown.get("cuts") or []
     cam = breakdown.get("camera_move") or []
     subj = breakdown.get("subject_motion") or []
+    mp = set(breakdown.get("measured_parts") or ())
+    has_mp = "measured_parts" in breakdown
+    cam_measured = ("camera_move" in mp) if has_mp else bool(cam)
+    subj_measured = ("subject_motion" in mp) if has_mp else bool(subj)
     lufs = (breakdown.get("sfx_beats") or {}).get("loudness_lufs")
+    freezes_measured = cam_measured or ("freezes_s" in breakdown)
     freezes = breakdown.get("freezes_s") or []
     n_shots = len(cuts) + 1
     avg_shot = (dur / n_shots) if n_shots else 0.0
+    cam_status = camera_status or (
+        "measured (coarse move class, inferred from pixel flow)"
+        if cam_measured
+        else (f"loudness measured; camera_move/subject_motion {g1.NOT_MEASURED}" if lufs is not None else g1.NOT_MEASURED)
+    )
+    freezes_line = (
+        f"- **Freezes (>=1.5 s detected):** `{len(freezes)}`"
+        + (f" ({', '.join(f'{f['start_s']:.2f}-{f['end_s']:.2f}s' for f in freezes)})" if freezes else "")
+        if freezes_measured
+        else f"- **Freezes (>=1.5 s detected):** `{g1.NOT_MEASURED}`"
+    )
 
     lines = [
         f"# EDIT-BRIEF — `{breakdown['clip_id']}` (Measured Facts Only)",
@@ -671,24 +776,27 @@ def render_edit_brief_md(
         f"- **Source SHA-256:** `{breakdown['source_sha256']}`",
         f"- **Setting note:** {tuning_note}",
         f"- **Loudness (integrated):** `{lufs:.1f} LUFS`" if lufs is not None else "- **Loudness (integrated):** `not measured`",
-        f"- **Freezes (>=1.5 s detected):** `{len(freezes)}`" + (f" ({', '.join(f'{f['start_s']:.2f}-{f['end_s']:.2f}s' for f in freezes)})" if freezes else ""),
+        freezes_line,
         f"- **Retention source:** `{retention_summary['retention_source']}` · **Views:** `{retention_summary['views']}` · **Hold 3s/5s/10s:** `{retention_summary['hold_3s']} / {retention_summary['hold_5s']} / {retention_summary['hold_10s']}`",
         "",
         "## Measurement Status & Confidence",
         "| Part | Engine | Status / Confidence | Minutes |",
         "| --- | --- | --- | --- |",
-        f"| Cuts | TransNetV2 (winbox CPU) | measured (high on hard cuts; dissolves may drift +-0.1–0.2s) | {part_minutes.get('cuts', 0.0):.2f} |",
-        f"| Speech | faster-whisper large-v3 int8 vad=False (no prompt) | measured (unverified transcript; verify brand names) | {part_minutes.get('speech', 0.0):.2f} |",
-        f"| Camera move / loudness | Farneback 160px optical flow + ffmpeg ebur128 | measured (coarse move class, inferred from pixel flow) | {part_minutes.get('camera_loudness', 0.0):.2f} |",
-        f"| On-screen text | EasyOCR 1 fps + locked subtitle-band v2 | **{text_status}** | {part_minutes.get('subtitle_band', 0.0):.2f} |",
+        f"| Cuts | {cuts_engine} | measured (high on hard cuts; dissolves may drift +-0.1–0.2s) | {part_minutes.get('cuts', 0.0):.2f} |",
+        f"| Speech | {speech_engine} | {speech_status} | {part_minutes.get('speech', 0.0):.2f} |",
+        f"| Camera move / loudness | Farneback 160px optical flow + ffmpeg ebur128 | {cam_status} | {part_minutes.get('camera_loudness', 0.0):.2f} |",
+        f"| On-screen text | {text_engine} | **{text_status}** | {part_minutes.get('subtitle_band', 0.0):.2f} |",
         "| SFX hits | — | **not measured** | — |",
         "| Layers (S3-style cutouts/tilt/blur) | — | **not measured** | — |",
         "",
         "## Camera & Motion Summary (per shot, optical flow)",
     ]
-    for idx, c in enumerate(cam, start=1):
-        lv = subj[idx - 1]["level"] if (idx - 1) < len(subj) else g1.NOT_MEASURED
-        lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`: camera=`{c['move_type']}` (speed={c.get('speed', 0.0):.2f}), subject_motion=`{lv}`")
+    if cam_measured and cam:
+        for idx, c in enumerate(cam, start=1):
+            lv = subj[idx - 1]["level"] if (subj_measured and (idx - 1) < len(subj)) else g1.NOT_MEASURED
+            lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`: camera=`{c['move_type']}` (speed={c.get('speed', 0.0):.2f}), subject_motion=`{lv}`")
+    else:
+        lines.append(f"- `{g1.NOT_MEASURED}` (subject_motion=`{g1.NOT_MEASURED}`)")
 
     if retention_summary.get("top_3_drop_seconds"):
         lines += ["", "## Top 3 Retention Drop Seconds"]
@@ -702,6 +810,17 @@ def render_edit_brief_md(
         shot_summary_tsv.rstrip("\n"),
         "```",
         "",
+        "## Pictures: fill in from sheets/",
+    ]
+    for idx, c in enumerate(cam, start=1):
+        lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`: ")
+    if not cam:
+        bounds = [0.0, *sorted(float(x) for x in cuts), dur] if dur > 0 else [0.0, 0.0]
+        for idx, (b0, b1) in enumerate(zip(bounds, bounds[1:]), start=1):
+            lines.append(f"- `S{idx:02d}` `{b0:.2f}–{b1:.2f}s`: ")
+
+    lines += [
+        "",
         "## What the Editor Still Has to Guess",
         "- Exact SFX cues, BGM ducking/drop points, and beat alignment (`SFX = not measured`).",
         "- Per-layer composition, z-order, 3D tilt, easing curves, and motion blur (`Layers = not measured`).",
@@ -709,6 +828,90 @@ def render_edit_brief_md(
         "- Exact spoken brand/term spelling where Whisper transcribed phonetically.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def _write_early_brief(
+    *,
+    out: Path,
+    clip_id: str,
+    dur: float,
+    probe: dict[str, Any],
+    cuts_data: dict[str, Any],
+    cam_data: dict[str, Any],
+    state: dict[str, Any],
+    args: argparse.Namespace,
+    speech_data: dict[str, Any] | None = None,
+    text_status: str = "still running",
+    speech_status_override: str | None = None,
+    cuts_engine: str = "TransNetV2 (unspecified host)",
+    speech_engine: str = "—",
+    text_engine: str = "EasyOCR 1 fps + locked subtitle-band v2",
+) -> None:
+    """Write EDIT-BRIEF.md + shot_summary.tsv early (speech marked 'still running' until speech finishes)."""
+    measured = ["cuts", "camera_move", "subject_motion", "color_framing"]
+    if cam_data.get("loudness_lufs") is not None:
+        measured.append("sfx_beats")
+    bd: dict[str, Any] = {
+        "schema_version": "g1.v1",
+        "clip_id": clip_id,
+        "tool": SCHEMA_VERSION,
+        "result": "test",
+        "clock_fps": 30,
+        "duration_s": round(dur, 3),
+        "source_duration_s": round(dur, 3),
+        "source_sha256": probe["source_sha256"],
+        "runtime_min": round(sum(float(v.get("runtime_min") or 0.0) for v in (state.get("parts") or {}).values()), 4),
+        "measured_parts": measured,
+        "cuts": [round(float(c), 3) for c in (cuts_data.get("cuts") or [])],
+        "camera_move": cam_data["camera_move"],
+        "subject_motion": cam_data["subject_motion"],
+        "color_framing": {"mean_rgb": cam_data["mean_rgb"]},
+        "freezes_s": cam_data["freezes_s"],
+        "notes": f"G2-S1 early brief; speech={'measured' if speech_data is not None else (speech_status_override or 'still running')}; text={text_status}.",
+    }
+    if cam_data.get("loudness_lufs") is not None:
+        bd["sfx_beats"] = {"loudness_lufs": cam_data["loudness_lufs"]}
+    if speech_data is not None:
+        bd = g1.merge_whisper_transcript(
+            bd,
+            speech_data.get("segs") or [],
+            source_duration_s=speech_data.get("duration_s"),
+            duration_tol_s=DURATION_TOL_S,
+        )
+        speech_status = speech_status_override or "measured (unverified transcript; verify brand names)"
+    else:
+        speech_status = speech_status_override or "still running"
+    eff_source = args.retention_source if args.video_id and args.channel != "external" else ("none_external" if args.channel == "external" else "not_available")
+    placeholder_summary = {
+        "retention_source": eff_source,
+        "views": g1.NOT_MEASURED,
+        "hold_3s": g1.NOT_MEASURED,
+        "hold_5s": g1.NOT_MEASURED,
+        "hold_10s": g1.NOT_MEASURED,
+        "top_3_drop_seconds": [],
+    }
+    shot_tsv = g1.render_shot_summary_tsv(
+        bd,
+        clean_text=False,
+        expected_duration_s=dur,
+        duration_tol_s=DURATION_TOL_S,
+        retention_by_sec=None,
+    )
+    part_minutes = {k: float((state.get("parts") or {}).get(k, {}).get("runtime_min") or 0.0) for k in ALL_STAGES}
+    brief = render_edit_brief_md(
+        breakdown=bd,
+        shot_summary_tsv=shot_tsv,
+        retention_summary=placeholder_summary,
+        text_status=text_status,
+        tuning_note=args.tuning_note,
+        part_minutes=part_minutes,
+        speech_status=speech_status,
+        cuts_engine=cuts_engine,
+        speech_engine=speech_engine,
+        text_engine=text_engine,
+    )
+    (out / "shot_summary.tsv").write_text(shot_tsv, encoding="utf-8")
+    (out / "EDIT-BRIEF.md").write_text(brief, encoding="utf-8")
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
@@ -756,13 +959,16 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     hit = next((r for r in raw_c["results"] if r.get("clip_id") == clip_id), None)
                     if not hit:
                         raise ValueError(f"clip_id {clip_id!r} not in {args.cuts_json}")
-                    cuts_data = {"engine": "transnetv2_cpu", "duration_s": hit["duration_s"], "cuts": hit["cuts"], "runtime_min": hit.get("runtime_min", 0.0)}
+                    cuts_data = {"engine": "transnetv2 (winbox CPU, cached)", "duration_s": hit["duration_s"], "cuts": hit["cuts"], "runtime_min": hit.get("runtime_min", 0.0)}
                 else:
-                    cuts_data = raw_c
+                    cuts_data = dict(raw_c)
+                    cuts_data.setdefault("engine", "transnetv2 (cuts-json)")
             elif args.local:
                 cuts_data = _run_local_worker("cuts", clip, cuts_file, venv_py=args.local_venv_py)
+                cuts_data.setdefault("engine", "TransNetV2 (local CPU)")
             elif args.winbox:
                 cuts_data = _run_winbox_mode(clip, "cuts", cuts_file)
+                cuts_data.setdefault("engine", "TransNetV2 (winbox CPU)")
             else:
                 raise RuntimeError("pass --local, --winbox, or --cuts-json (refusing silent fallback)")
             _save_json(cuts_file, cuts_data)
@@ -774,37 +980,24 @@ def run_pipeline(args: argparse.Namespace) -> int:
             print(f"PART cuts: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
             return 1
 
-    # 3. speech (large-v3 int8 vad=False, no prompt)
-    speech_file = part_dir / "speech.json"
-    if _part_ok(state, "speech", speech_file):
-        print("PART speech: SKIP (already ok)", flush=True)
-        speech_data = _load_json(speech_file)
+    # 3. contact_sheets (single decode pass at 216x384; 3 frames/shot; 12 shots/sheet)
+    sheets_meta_file = part_dir / "contact_sheets.json"
+    if _part_ok(state, "contact_sheets", sheets_meta_file):
+        print("PART contact_sheets: SKIP (already ok)", flush=True)
+        sheets_meta = _load_json(sheets_meta_file)
+    elif args.skip_sheets:
+        sheets_meta = {"sheets": [], "top_palette_hex": [], "status": "skipped"}
     else:
         t0 = time.monotonic()
         try:
-            if args.whisper_json:
-                raw_w = _load_json(args.whisper_json)
-                if "s2_results" in raw_w and clip_id == "S2":
-                    speech_data = next(r for r in raw_w["s2_results"] if r.get("label") == "large_v3_int8_vad_off")
-                elif "s3_result" in raw_w and clip_id == "S3":
-                    speech_data = raw_w["s3_result"]
-                elif "segs" in raw_w:
-                    speech_data = raw_w
-                else:
-                    raise ValueError(f"cannot locate speech segments for {clip_id!r} in {args.whisper_json}")
-            elif args.local:
-                speech_data = _run_local_speech_turbo(clip, speech_file)
-            elif args.winbox:
-                speech_data = _run_winbox_mode(clip, "speech", speech_file)
-            else:
-                raise RuntimeError("pass --local, --winbox, or --whisper-json (refusing silent gap)")
-            _save_json(speech_file, speech_data)
-            rmin = float(speech_data.get("runtime_min") or (time.monotonic() - t0) / 60.0)
-            _mark_part(state, state_path, "speech", "ok", runtime_min=rmin)
-            print(f"PART speech: OK segs={len(speech_data.get('segs') or [])} min={rmin:.2f}", flush=True)
+            sheets_meta = generate_contact_sheets(clip, cuts_data.get("cuts") or [], dur, out / "sheets", clip_id=clip_id)
+            _save_json(sheets_meta_file, sheets_meta)
+            rmin = (time.monotonic() - t0) / 60.0
+            _mark_part(state, state_path, "contact_sheets", "ok", runtime_min=rmin)
+            print(f"PART contact_sheets: OK sheets={len(sheets_meta['sheets'])} shots={sheets_meta['shots']} min={rmin:.2f}", flush=True)
         except Exception as exc:
-            _mark_part(state, state_path, "speech", "failed", detail=str(exc))
-            print(f"PART speech: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+            _mark_part(state, state_path, "contact_sheets", "failed", detail=str(exc))
+            print(f"PART contact_sheets: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
             return 1
 
     # 4. camera_loudness (local lightweight Farneback + ebur128)
@@ -833,12 +1026,119 @@ def run_pipeline(args: argparse.Namespace) -> int:
             print(f"PART camera_loudness: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
             return 1
 
-    # 5. subtitle_band (EasyOCR 1 fps + locked v2; always flagged unverified)
+    # 4b. Early EDIT-BRIEF.md + shot_summary.tsv (speech shown as 'still running' or 'not measured (skipped)')
+    cuts_engine = str(cuts_data.get("engine") or "TransNetV2 (unspecified host)")
+    speech_file = part_dir / "speech.json"
     sb_file = part_dir / "subtitle_band.json"
-    if _part_ok(state, "subtitle_band", sb_file):
+    speech_already_done = _part_ok(state, "speech", speech_file, allow_skipped=bool(args.skip_speech))
+    sb_already_done = _part_ok(state, "subtitle_band", sb_file, allow_skipped=bool(args.skip_ocr))
+    if not speech_already_done:
+        try:
+            if cuts_data.get("duration_s") is not None:
+                g1.check_duration_match(dur, float(cuts_data["duration_s"]), tol_s=DURATION_TOL_S, label="cuts duration_match")
+            _write_early_brief(
+                out=out,
+                clip_id=clip_id,
+                dur=dur,
+                probe=probe,
+                cuts_data=cuts_data,
+                cam_data=cam_data,
+                state=state,
+                args=args,
+                speech_data=None,
+                text_status=("not measured (skipped by --skip-ocr)" if args.skip_ocr else "still running"),
+                speech_status_override=("not measured (skipped)" if args.skip_speech else "still running"),
+                cuts_engine=cuts_engine,
+                speech_engine=("—" if args.skip_speech else "faster-whisper (pending)"),
+                text_engine=("—" if args.skip_ocr else "EasyOCR 1 fps + locked subtitle-band v2"),
+            )
+            print(f"PART early_brief: OK (speech={'not measured (skipped)' if args.skip_speech else 'still running'}) -> {out / 'EDIT-BRIEF.md'}", flush=True)
+        except Exception as exc:
+            print(f"PART early_brief: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+            return 1
+
+    # 5. speech (faster-whisper int8 vad=False, no prompt; skipped ok re-runs when --skip-speech is absent)
+    speech_rerun = False
+    if speech_already_done:
+        print("PART speech: SKIP (already ok)", flush=True)
+        speech_data = _load_json(speech_file)
+    else:
+        speech_rerun = True
+        t0 = time.monotonic()
+        try:
+            was_sp_skipped = False
+            if args.whisper_json:
+                raw_w = _load_json(args.whisper_json)
+                if "s2_results" in raw_w and clip_id == "S2":
+                    speech_data = dict(next(r for r in raw_w["s2_results"] if r.get("label") == "large_v3_int8_vad_off"))
+                    speech_data.setdefault("engine", "faster-whisper large-v3 int8 vad=False (winbox, cached)")
+                elif "s3_result" in raw_w and clip_id == "S3":
+                    speech_data = dict(raw_w["s3_result"])
+                    speech_data.setdefault("engine", "faster-whisper large-v3 int8 vad=False (winbox, cached)")
+                elif "segs" in raw_w:
+                    speech_data = dict(raw_w)
+                    model_lbl = str(speech_data.get("model") or "whisper-json")
+                    speech_data.setdefault("engine", f"faster-whisper {model_lbl} (whisper-json)")
+                else:
+                    raise ValueError(f"cannot locate speech segments for {clip_id!r} in {args.whisper_json}")
+            elif args.skip_speech:
+                speech_data = {"segs": [], "duration_s": None, "status": "not measured (skipped)", "engine": "—", "skipped": True, "runtime_min": 0.0}
+                was_sp_skipped = True
+            elif args.local:
+                speech_data = _run_local_speech_turbo(clip, speech_file)
+                speech_data.setdefault("engine", "faster-whisper turbo int8 vad=False (local, beam=1, temp=0)")
+            elif args.winbox:
+                speech_data = _run_winbox_mode(clip, "speech", speech_file)
+                speech_data.setdefault("engine", "faster-whisper large-v3 int8 vad=False (winbox CPU)")
+            else:
+                raise RuntimeError("pass --local, --winbox, --whisper-json, or explicit --skip-speech")
+            _save_json(speech_file, speech_data)
+            rmin = float(speech_data.get("runtime_min") or (time.monotonic() - t0) / 60.0)
+            _mark_part(
+                state,
+                state_path,
+                "speech",
+                "ok",
+                runtime_min=rmin,
+                detail=("skipped (--skip-speech)" if was_sp_skipped else ""),
+                skipped=was_sp_skipped,
+            )
+            print(f"PART speech: OK segs={len(speech_data.get('segs') or [])} min={rmin:.2f} ({speech_data.get('status') or 'measured'})", flush=True)
+        except Exception as exc:
+            _mark_part(state, state_path, "speech", "failed", detail=str(exc))
+            print(f"PART speech: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+            return 1
+
+        # Rewrite EDIT-BRIEF.md + shot_summary.tsv right after speech ends (before potentially slow OCR)
+        if not sb_already_done and not speech_data.get("skipped"):
+            try:
+                _write_early_brief(
+                    out=out,
+                    clip_id=clip_id,
+                    dur=dur,
+                    probe=probe,
+                    cuts_data=cuts_data,
+                    cam_data=cam_data,
+                    state=state,
+                    args=args,
+                    speech_data=speech_data,
+                    text_status=("not measured (skipped by --skip-ocr)" if args.skip_ocr else "still running"),
+                    cuts_engine=cuts_engine,
+                    speech_engine=str(speech_data.get("engine") or "faster-whisper (unspecified model/host)"),
+                    text_engine=("—" if args.skip_ocr else "EasyOCR 1 fps + locked subtitle-band v2"),
+                )
+            except ValueError as exc:
+                _mark_part(state, state_path, "duration_guard", "failed", detail=str(exc))
+                print(f"PART duration_guard: FAILED ({exc})", file=sys.stderr)
+                return 1
+
+    # 6. subtitle_band (EasyOCR 1 fps + locked v2; always flagged unverified; skipped ok re-runs when --skip-ocr is absent)
+    ocr_rerun = False
+    if sb_already_done:
         print("PART subtitle_band: SKIP (already ok)", flush=True)
         sb_data = _load_json(sb_file)
     else:
+        ocr_rerun = True
         t0 = time.monotonic()
         try:
             if args.ocr_json:
@@ -846,52 +1146,47 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 boxes = raw_o["boxes"] if isinstance(raw_o, dict) and "boxes" in raw_o else raw_o
                 sb_data = g1.detect_subtitle_band(boxes)
                 sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
+                sb_data["engine"] = "EasyOCR 1 fps + locked subtitle-band v2 (ocr-json)"
                 sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0) if isinstance(raw_o, dict) else 0.0
+                was_skipped = False
             elif args.skip_ocr:
-                sb_data = {"band": None, "text": [], "status": "not measured (skipped by --skip-ocr)", "runtime_min": 0.0}
+                sb_data = {"band": None, "text": [], "status": "not measured (skipped by --skip-ocr)", "engine": "—", "skipped": True, "runtime_min": 0.0}
+                was_skipped = True
             elif args.local:
                 raw_o = _run_local_worker("ocr", clip, part_dir / "ocr_raw.json", venv_py=args.local_venv_py)
                 boxes = raw_o["boxes"] if isinstance(raw_o, dict) and "boxes" in raw_o else raw_o
                 sb_data = g1.detect_subtitle_band(boxes)
                 sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
+                sb_data["engine"] = "EasyOCR 1 fps + locked subtitle-band v2 (local CPU)"
                 sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0) if isinstance(raw_o, dict) else 0.0
+                was_skipped = False
             elif args.winbox:
                 raw_o = _run_winbox_mode(clip, "ocr", part_dir / "ocr_raw.json", extra_arg="1.0")
                 sb_data = g1.detect_subtitle_band(raw_o["boxes"])
                 sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
+                sb_data["engine"] = "EasyOCR 1 fps + locked subtitle-band v2 (winbox CPU)"
                 sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0)
+                was_skipped = False
             else:
                 raise RuntimeError("pass --local, --winbox, --ocr-json, or explicit --skip-ocr")
             _save_json(sb_file, sb_data)
             rmin = float(sb_data.get("runtime_min") or (time.monotonic() - t0) / 60.0)
-            _mark_part(state, state_path, "subtitle_band", "ok", runtime_min=rmin)
+            _mark_part(
+                state,
+                state_path,
+                "subtitle_band",
+                "ok",
+                runtime_min=rmin,
+                detail=("skipped (--skip-ocr)" if was_skipped else ""),
+                skipped=was_skipped,
+            )
             print(f"PART subtitle_band: OK band={sb_data.get('band')} segs={len(sb_data.get('text') or [])} ({sb_data['status']})", flush=True)
         except Exception as exc:
             _mark_part(state, state_path, "subtitle_band", "failed", detail=str(exc))
             print(f"PART subtitle_band: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
             return 1
 
-    # 5b. contact_sheets (3 frames/shot: start, mid, end; 12 shots/sheet; measured hex palette)
-    sheets_meta_file = part_dir / "contact_sheets.json"
-    if _part_ok(state, "contact_sheets", sheets_meta_file):
-        print("PART contact_sheets: SKIP (already ok)", flush=True)
-        sheets_meta = _load_json(sheets_meta_file)
-    elif args.skip_sheets:
-        sheets_meta = {"sheets": [], "top_palette_hex": [], "status": "skipped"}
-    else:
-        t0 = time.monotonic()
-        try:
-            sheets_meta = generate_contact_sheets(clip, cuts_data.get("cuts") or [], dur, out / "sheets", clip_id=clip_id)
-            _save_json(sheets_meta_file, sheets_meta)
-            rmin = (time.monotonic() - t0) / 60.0
-            _mark_part(state, state_path, "contact_sheets", "ok", runtime_min=rmin)
-            print(f"PART contact_sheets: OK sheets={len(sheets_meta['sheets'])} shots={sheets_meta['shots']} min={rmin:.2f}", flush=True)
-        except Exception as exc:
-            _mark_part(state, state_path, "contact_sheets", "failed", detail=str(exc))
-            print(f"PART contact_sheets: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
-            return 1
-
-    # 6. duration_guard (+-2.0 s across probe, cuts, speech, retention)
+    # 7. duration_guard (+-2.0 s across probe, cuts, speech, retention)
     try:
         if cuts_data.get("duration_s") is not None:
             g1.check_duration_match(dur, float(cuts_data["duration_s"]), tol_s=DURATION_TOL_S, label="cuts duration_match")
@@ -907,7 +1202,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         print(f"PART duration_guard: FAILED ({exc})", file=sys.stderr)
         return 1
 
-    # 7. outputs (breakdown.json, shot_summary.tsv, retention_map.csv, retention_summary.json, EDIT-BRIEF.md)
+    # 8. outputs (breakdown.json, shot_summary.tsv, retention_map.csv, retention_summary.json, EDIT-BRIEF.md)
     out_files = [
         out / "breakdown.json",
         out / "shot_summary.tsv",
@@ -915,15 +1210,17 @@ def run_pipeline(args: argparse.Namespace) -> int:
         out / "retention_summary.json",
         out / "EDIT-BRIEF.md",
     ]
-    if _part_ok(state, "outputs") and all(p.is_file() for p in out_files):
+    if not speech_rerun and not ocr_rerun and _part_ok(state, "outputs") and all(p.is_file() for p in out_files):
         print("PART outputs: SKIP (already ok)", flush=True)
         return 0
 
     try:
-        measured = ["cuts", "speech", "camera_move", "subject_motion", "color_framing"]
+        speech_skipped = bool(speech_data.get("skipped")) or str(speech_data.get("status") or "").startswith("not measured")
+        text_skipped = bool(sb_data.get("skipped")) or str(sb_data.get("status") or "").startswith("not measured")
+        measured = ["cuts", "camera_move", "subject_motion", "color_framing"]
         if cam_data.get("loudness_lufs") is not None:
             measured.append("sfx_beats")
-        if sb_data.get("text"):
+        if not text_skipped and sb_data.get("text"):
             measured.append("text")
 
         breakdown: dict[str, Any] = {
@@ -942,19 +1239,23 @@ def run_pipeline(args: argparse.Namespace) -> int:
             "subject_motion": cam_data["subject_motion"],
             "color_framing": {"mean_rgb": cam_data["mean_rgb"]},
             "freezes_s": cam_data["freezes_s"],
-            "notes": f"G2-S1 measured-only breakdown; text={sb_data['status']}; SFX hits and layers=not measured.",
+            "notes": f"G2-S1 measured-only breakdown; speech={'not measured (skipped)' if speech_skipped else 'measured'}; text={sb_data['status']}; SFX hits and layers=not measured.",
         }
         if cam_data.get("loudness_lufs") is not None:
             breakdown["sfx_beats"] = {"loudness_lufs": cam_data["loudness_lufs"]}
-        if sb_data.get("text"):
+        if not text_skipped and sb_data.get("text"):
             breakdown["text"] = [{"start_s": float(x["start_s"]), "end_s": float(x["end_s"]), "text": str(x["text"])} for x in sb_data["text"]]
 
-        breakdown = g1.merge_whisper_transcript(
-            breakdown,
-            speech_data.get("segs") or [],
-            source_duration_s=speech_data.get("duration_s"),
-            duration_tol_s=DURATION_TOL_S,
-        )
+        if not speech_skipped:
+            breakdown = g1.merge_whisper_transcript(
+                breakdown,
+                speech_data.get("segs") or [],
+                source_duration_s=speech_data.get("duration_s"),
+                duration_tol_s=DURATION_TOL_S,
+            )
+            speech_status_out = "measured (unverified transcript; verify brand names)"
+        else:
+            speech_status_out = "not measured (skipped)"
         g1.validate_record(breakdown)
 
         ret_csv, ret_summary, ret_map = build_retention_outputs(
@@ -980,6 +1281,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
             text_status=sb_data["status"],
             tuning_note=args.tuning_note,
             part_minutes=part_minutes,
+            speech_status=speech_status_out,
+            cuts_engine=cuts_engine,
+            speech_engine=("—" if speech_skipped else str(speech_data.get("engine") or "faster-whisper (unspecified model/host)")),
+            text_engine=("—" if text_skipped else str(sb_data.get("engine") or "EasyOCR 1 fps + locked subtitle-band v2")),
         )
 
         _save_json(out / "breakdown.json", breakdown)
@@ -1034,6 +1339,7 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--cuts-json", type=Path, help="Precomputed TransNetV2 cuts JSON")
     ap.add_argument("--whisper-json", type=Path, help="Precomputed Whisper large-v3 int8 vad=False JSON")
     ap.add_argument("--ocr-json", type=Path, help="Precomputed EasyOCR 1 fps JSON")
+    ap.add_argument("--skip-speech", action="store_true", help="Explicitly mark speech as not measured (never silent)")
     ap.add_argument("--skip-ocr", action="store_true", help="Explicitly mark text as not measured (never silent)")
     ap.add_argument("--skip-sheets", action="store_true", help="Skip contact sheet generation")
     ap.add_argument("--local", action="store_true", help="Run missing speech (turbo int8) and cuts/ocr (g2_local_worker.py) on Contabo under flock + MemoryMax=2500M")
