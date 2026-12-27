@@ -3,14 +3,16 @@
 # Paseo runs as root; SomPong never does: claude starts as the unix user `sompong` with an empty
 # environment plus the list below, the one scripts/cxo-claude.sh gives the tmux session. Whatever
 # cannot be confirmed stops the start.
-# org-other.sh sources it too, with COS_AGY (or COO_AGY) set to the agy program: then AGY starts,
-# as the same user and in the same environment, behind cos-agy.py, which keeps the family's messages
-# away from it.
+# org-other.sh sources it too, with COS_AGY (or COO_AGY) set to the agy program, or COS_CODEX set
+# to the codex program: then AGY or Codex starts as the same user and in the same environment behind
+# cos-agy.py / cos-codex.py, which keeps the family's messages away from it.
 declare -F no >/dev/null || no() { echo "org-claude (COS): $1" >&2; exit 2; }
 [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_LEARNER:-}${CXO_ROLE:-}" ] || no "two org identities in one chat"
 [ "$(id -u)" = 0 ] || no "the Paseo service must run as root to start claude as another user"
 _COS_TOKEN="${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}"
 _COS_AGY="${COS_AGY:-${COO_AGY:-}}"
+_COS_CODEX="${COS_CODEX:-}"
+[ -z "$_COS_AGY" ] || [ -z "$_COS_CODEX" ] || no "cannot start both agy and codex"
 got="$(cd "$ROOT" && "$ORG_PY" -m tools.paseo_coo phase "$_COS_TOKEN")" || no "this chat is not the COS now"
 phase="${got% *}" sid="${got#* }"
 
@@ -38,6 +40,20 @@ if [ -n "$_COS_AGY" ]; then
   agy_dir="${ORG_PASEO_COS_AGY_DIR:-${ORG_PASEO_COO_AGY_DIR:-/var/lib/org-paseo-coo-agy}}"
   install -d -m 0755 "$agy_dir" || no "cannot make $agy_dir"
   [ "$_COS_AGY" -ef "$agy_dir/agy" ] || ln -f "$_COS_AGY" "$agy_dir/agy" || no "cannot link agy for $COO_USER"
+fi
+if [ -n "$_COS_CODEX" ]; then
+  [ "$phase" = live ] || no "this chat still learns"
+  # Strictly use sompong's own Codex login — never root's ~/.codex.
+  [ -s "$COO_HOME/.codex/auth.json" ] || no "the user $COO_USER has no Codex login yet"
+  if runuser -u "$COO_USER" -- test -x "$_COS_CODEX" 2>/dev/null; then
+    codex_bin="$_COS_CODEX"
+  else
+    codex_dir="${ORG_PASEO_COS_CODEX_DIR:-${ORG_PASEO_COO_CODEX_DIR:-/var/lib/org-paseo-coo-codex}}"
+    install -d -m 0755 "$codex_dir" || no "cannot make $codex_dir"
+    [ "$_COS_CODEX" -ef "$codex_dir/codex" ] || ln -f "$_COS_CODEX" "$codex_dir/codex" || no "cannot link codex for $COO_USER"
+    runuser -u "$COO_USER" -- test -x "$codex_dir/codex" 2>/dev/null || no "codex is not executable by $COO_USER"
+    codex_bin="$codex_dir/codex"
+  fi
 fi
 cd "$SOMPONG_DIR" || no "no $SOMPONG_DIR"
 
@@ -128,6 +144,15 @@ if [ -n "$_COS_AGY" ]; then
   exec ${ROOM[@]+"${ROOM[@]}"} runuser -u "$COO_USER" -- env -i "${COO_ENV[@]}" "ORG_PASEO=1" \
     python3 "$ROOT/scripts/paseo/cos-agy.py" "$SOMPONG_DIR" "$COO_DIR/pointer.txt" "$MCP_CONFIG" "$SOMPONG_DIR/.mcp.json" \
     -- "$agy_dir/agy" ${ARGV[@]+"${ARGV[@]}"} --add-dir "$ROOT" --add-dir "$guards"
+fi
+if [ -n "$_COS_CODEX" ]; then
+  # shellcheck disable=SC2154  # org-other.sh sets $home
+  [ ! -e "$home/org-agy-no-prompt-on" ] || COO_ENV+=("ORG_AGY_NO_PROMPT=1")
+  COO_ENV+=("CODEX_HOME=$COO_HOME/.codex" "ORG_CODEX_GUARD_BRIDGE=$ROOT/scripts/hook-codex-guard-bridge.py")
+  # shellcheck disable=SC2154
+  exec ${ROOM[@]+"${ROOM[@]}"} runuser -u "$COO_USER" -- env -i "${COO_ENV[@]}" "ORG_PASEO=1" \
+    python3 "$ROOT/scripts/paseo/cos-codex.py" "$SOMPONG_DIR" "$COO_DIR/pointer.txt" "$MCP_CONFIG" "$SOMPONG_DIR/.mcp.json" \
+    -- "$codex_bin" ${ARGV[@]+"${ARGV[@]}"}
 fi
 exec ${ROOM[@]+"${ROOM[@]}"} runuser -u "$COO_USER" -- env -i "${COO_ENV[@]}" "$COO_CLAUDE" \
   ${ARGV[@]+"${ARGV[@]}"} "${EXTRA[@]}"
