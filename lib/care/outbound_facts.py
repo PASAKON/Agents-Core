@@ -1,0 +1,315 @@
+"""Per-channel outbound fact table & pre-send code gate for MoonieX Care / LuNar.
+
+Single shared helper (zero network, zero model tokens) ensuring every outbound
+URL, partner code, and 6+-digit number in a reply either:
+  1. Belongs to THIS channel's verified fact table (`lib/care/channels.py` +
+     `lib/channel_video_catalog.py`), OR
+  2. Was typed by this customer (or returned for this customer by the broker API).
+
+Anything else MUST NOT be sent (`ok=False`, `action="escalate"` to a human admin).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from typing import Any, Mapping, Sequence
+
+from lib.care.channels import ACCOUNT_ALIASES, CARE_CHANNELS
+from lib.channel_video_catalog import CANONICAL_CHANNEL_VIDEOS, CHANNEL_HANDLES
+
+_EXTRA_CHANNEL_ALIASES: dict[str, str] = {
+    "bl_tiktok_dm": "black_liquidity",
+    "bl_dm": "black_liquidity",
+    "bl_line_oa": "black_liquidity",
+    "line_bl": "black_liquidity",
+    "line_mooniex": "mooniex",
+}
+
+_URL_RE = re.compile(r"https?://[^\s<>()\"'\]]+", re.IGNORECASE)
+# Any web address written without a scheme, on any domain: a list of known link sites misses the next one.
+_BARE_LINK_RE = re.compile(
+    r"(?<![/@\w.-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}(?![a-z0-9])(?:/[^\s<>()\"'\]]*)?",
+    re.IGNORECASE,
+)
+_DATE_RE = re.compile(r"(?<!\d)\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?!\d)")
+_DIGIT_GAP_RE = re.compile(r"(?<=\d)[ ,-](?=\d)")
+# A token that mixes capitals and digits looks like a partner code, wherever it stands.
+_MIXED_CODE_RE = re.compile(r"(?<![A-Za-z0-9_-])(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*[0-9])[A-Z0-9]{5,24}(?![A-Za-z0-9_-])")
+_INSTRUMENTS = frozenset({"US100", "US500", "NAS100", "SPX500", "GER30", "GER40", "UK100", "JP225", "USTEC100"})
+_TRAILING_PUNCT = ".,;:!?)}\"]'"
+_LONG_NUMBER_RE = re.compile(r"(?<!\d)\d{6,}(?!\d)")
+_STANDALONE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,24}$")
+_CODE_PROMPT_TAIL_RE = re.compile(
+    r"(?:รหัสพาร์ทเนอร์|รหัสพันธมิตร|เลขพาร์ทเนอร์|พาร์ทเนอร์โค้ด|โค้ดพาร์ทเนอร์|โค้ด|"
+    r"partner\s*code|partner\s*id|affiliate\s*code|code)\s*(?:คือ|เป็น|:|=|\s)*$",
+    re.IGNORECASE,
+)
+_UPPER_CODE_RE = re.compile(r"^(?=.*[A-Z])[A-Z0-9]{4,24}$")
+_LABELED_CODE_RE = re.compile(
+    r"(?:รหัสพาร์ทเนอร์|รหัสพันธมิตร|เลขพาร์ทเนอร์|พาร์ทเนอร์โค้ด|โค้ดพาร์ทเนอร์|โค้ด|"
+    r"partner\s*code|partner\s*id|affiliate\s*code|code)(?:[\u0E00-\u0E7F ]{0,20}(?:คือ|เป็น|:|=)|\s)\s*"
+    r"([A-Za-z0-9][A-Za-z0-9_-]{2,24})",
+    re.IGNORECASE,
+)
+_MISSING_MONEY_RE = re.compile(
+    r"(?:เงินหาย|ฝากเงิน.{0,20}(?:ไม่เข้า|หาย)|ถอนเงิน.{0,20}(?:ไม่เข้า|หาย)|ยอดเงิน.{0,12}ไม่เข้า)",
+    re.IGNORECASE,
+)
+_PCT_RE = re.compile(r"(?:%|เปอร์เซ็นต์|เปอร์เซ็น|percent)", re.IGNORECASE)
+_DETAIL_PROMISE_RE = re.compile(
+    r"(?:เดี๋ยว.{0,16}ส่งรายละเอียด|จะส่งรายละเอียด|ส่งรายละเอียด.{0,12}ให้(?:เช็ก|ดู))",
+    re.IGNORECASE,
+)
+# Words after "code" / "โค้ด" that are normal prose labels, not partner codes.
+_PROSE_CODE_WORDS = frozenset({"mt4", "mt5", "xm", "exness", "usd", "thb", "lot", "lots", "vip", "ib"})
+
+
+@dataclass(frozen=True)
+class ChannelFactTable:
+    channel: str
+    display_name: str
+    partner_codes: tuple[str, ...]
+    links: tuple[tuple[str, str], ...]       # (key, url)
+    video_urls: tuple[tuple[str, str], ...]  # (title, url)
+    long_numbers: frozenset[str]
+
+    @property
+    def allowed_urls(self) -> frozenset[str]:
+        return frozenset(_url_key(u) for _, u in (*self.links, *self.video_urls))
+
+    @property
+    def allowed_codes_upper(self) -> frozenset[str]:
+        return frozenset(c.upper() for c in self.partner_codes)
+
+
+def resolve_channel_slug(channel_slug: str) -> str:
+    key = (channel_slug or "mooniex").strip().lower()
+    if key in _EXTRA_CHANNEL_ALIASES:
+        return _EXTRA_CHANNEL_ALIASES[key]
+    if key in ACCOUNT_ALIASES:
+        return ACCOUNT_ALIASES[key]
+    raise ValueError(f"unknown channel_slug: {channel_slug!r}")
+
+
+def _norm_url(url: str) -> str:
+    s = str(url or "").strip().rstrip(_TRAILING_PUNCT)
+    # Strip a single trailing slash only when there is no query or fragment.
+    if "?" not in s and "#" not in s and s.endswith("/"):
+        s = s[:-1]
+    return s
+
+
+def _url_key(url: str) -> str:
+    """What two spellings of one address share: no scheme, host in small letters, path untouched."""
+    host, slash, rest = re.sub(r"^https?://", "", _norm_url(url), flags=re.IGNORECASE).partition("/")
+    return host.lower() + slash + rest
+
+
+def _strip_trailing_thai_punct(url: str) -> str:
+    s = str(url or "").strip().rstrip(_TRAILING_PUNCT)
+    # Keep URLs clean if followed immediately by Thai particles without whitespace.
+    m = re.match(r"^(https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+)", s, re.IGNORECASE)
+    return _norm_url(m.group(1) if m else s)
+
+
+def build_channel_fact_table(channel_slug: str) -> ChannelFactTable:
+    canonical = resolve_channel_slug(channel_slug)
+    prof = CARE_CHANNELS[canonical]
+    codes: list[str] = []
+    links: list[tuple[str, str]] = []
+    long_nums: set[str] = set()
+    for k, raw_val in (prof.partner_config or {}).items():
+        val = str(raw_val or "").strip()
+        if not val:
+            continue
+        if val.lower().startswith("http"):
+            links.append((k, val))
+        else:
+            codes.append(val)
+            long_nums.update(_LONG_NUMBER_RE.findall(val))
+
+    videos: list[tuple[str, str]] = []
+    handle = CHANNEL_HANDLES.get(canonical, "")
+    for entry in CANONICAL_CHANNEL_VIDEOS:
+        if entry.get("channel_slug") != canonical:
+            continue
+        vid = str(entry.get("video_id") or "").strip()
+        eh = str(entry.get("author_handle") or handle).strip()
+        if vid and eh:
+            url = f"https://www.tiktok.com/@{eh}/video/{vid}"
+            if any(u == url for _, u in links) or any(u == url for _, u in videos):
+                continue
+            videos.append((str(entry.get("title") or vid), url))
+
+    # Deduplicate video URLs also listed inside partner_config.links (keep both readable).
+    link_url_set = {_norm_url(u) for _, u in links}
+    extra_videos = [(t, u) for t, u in videos if _norm_url(u) not in link_url_set]
+    return ChannelFactTable(
+        channel=canonical,
+        display_name=prof.channel_display_name,
+        partner_codes=tuple(dict.fromkeys(codes)),
+        links=tuple(links),
+        video_urls=tuple(extra_videos),
+        long_numbers=frozenset(long_nums),
+    )
+
+
+def _all_other_channel_codes(canonical: str) -> frozenset[str]:
+    own = build_channel_fact_table(canonical).allowed_codes_upper
+    others: set[str] = set()
+    for slug in CARE_CHANNELS:
+        if slug == canonical:
+            continue
+        others.update(build_channel_fact_table(slug).allowed_codes_upper)
+    return frozenset(others - own)
+
+
+def format_fact_table(channel_slug: str) -> str:
+    """Compact, UNTRUNCATED verified fact table injected into the Arm B prompt."""
+    tbl = build_channel_fact_table(channel_slug)
+    lines = [
+        f"## VERIFIED FACTS — channel={tbl.channel} ({tbl.display_name})",
+        "ใช้ได้เฉพาะรหัสและลิงก์ด้านล่างนี้เท่านั้น ห้ามแต่งลิงก์ ห้ามแต่งรหัส ห้ามเดาตัวเลขเอง ถ้าข้อมูลไม่อยู่ในตาราง ให้ escalate ส่งต่อคน:",
+    ]
+    if tbl.partner_codes:
+        lines.append("- Partner codes / IDs (ใช้ได้เฉพาะค่านี้):")
+        prof = CARE_CHANNELS[tbl.channel]
+        for k, v in (prof.partner_config or {}).items():
+            s = str(v or "").strip()
+            if s and not s.lower().startswith("http"):
+                lines.append(f"  - {k}: `{s}`")
+    if tbl.links:
+        lines.append("- Verified links (คัดลอกให้ตรงทุกตัวอักษร):")
+        for k, u in tbl.links:
+            lines.append(f"  - {k}: {u}")
+    if tbl.video_urls:
+        lines.append("- Verified tutorial/channel videos:")
+        for title, u in tbl.video_urls:
+            lines.append(f"  - {u} ({title[:70]})")
+    if not tbl.partner_codes and not tbl.links and not tbl.video_urls:
+        lines.append("- (ไม่มีรหัสหรือลิงก์สำหรับช่องนี้)")
+    return "\n".join(lines) + "\n"
+
+
+def _extract_urls(text: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _URL_RE.findall(text):
+        u = _strip_trailing_thai_punct(m)
+        if u and u not in seen:
+            seen.add(u)
+            found.append(u)
+    stripped = _URL_RE.sub(" ", text)
+    for m in _BARE_LINK_RE.findall(stripped):
+        u = _norm_url(m)
+        if u and u not in seen:
+            seen.add(u)
+            found.append(u)
+    return found
+
+
+def check_outbound_facts(
+    channel_slug: str,
+    bubbles: Sequence[str] | str,
+    *,
+    customer_text: str = "",
+    allowed_extra_numbers: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Deterministic pre-send gate: block unverified URLs, partner codes, and long numbers.
+
+    Returns `{ok, action, channel, bad_urls, bad_codes, bad_numbers, reasons}`.
+    On failure `ok=False` and `action="escalate"` (DO NOT send; hand off to a human).
+    """
+    tbl = build_channel_fact_table(channel_slug)
+    bubble_list = [bubbles] if isinstance(bubbles, str) else [str(b or "") for b in (bubbles or ())]
+    allowed_urls = tbl.allowed_urls
+    allowed_codes = tbl.allowed_codes_upper
+    other_codes = _all_other_channel_codes(tbl.channel)
+    customer_nums = set(_LONG_NUMBER_RE.findall(str(customer_text or "")))
+    extra_nums = {str(n).strip() for n in (allowed_extra_numbers or ()) if str(n).strip()}
+    allowed_nums = tbl.long_numbers | customer_nums | extra_nums
+
+    bad_urls: list[str] = []
+    bad_codes: list[str] = []
+    bad_numbers: list[str] = []
+    reasons: list[str] = []
+
+    prev_asked_code = False
+    for bubble in bubble_list:
+        for u in _extract_urls(bubble):
+            if _url_key(u) not in allowed_urls and u not in bad_urls:
+                bad_urls.append(u)
+
+        no_urls = _BARE_LINK_RE.sub(" ", _URL_RE.sub(" ", bubble))
+
+        joined = _DIGIT_GAP_RE.sub("", _DATE_RE.sub(" ", no_urls))
+        for num in dict.fromkeys(_LONG_NUMBER_RE.findall(no_urls) + _LONG_NUMBER_RE.findall(joined)):
+            if num not in allowed_nums and num not in bad_numbers:
+                bad_numbers.append(num)
+
+        # Standalone copyable code bubble: uppercase code (e.g. "898DY", "MNVIP30"),
+        # or ANY token immediately following a bubble ending in a code prompt ("รหัสพาร์ทเนอร์คือ" -> "mooniex").
+        stripped = no_urls.strip()
+        if _STANDALONE_CODE_RE.match(stripped) and stripped.lower() not in _PROSE_CODE_WORDS:
+            is_code_candidate = (
+                prev_asked_code
+                or bool(_UPPER_CODE_RE.match(stripped))
+                or stripped.isdigit()
+            )
+            if is_code_candidate:
+                if stripped.upper() not in allowed_codes and stripped not in allowed_nums and stripped not in bad_codes:
+                    if not (stripped.isdigit() and stripped in bad_numbers):
+                        bad_codes.append(stripped)
+
+        # Labeled partner code inside prose (e.g. "รหัสพาร์ทเนอร์: 1000000").
+        for cand in _LABELED_CODE_RE.findall(no_urls):
+            if cand.lower() in _PROSE_CODE_WORDS:
+                continue
+            if cand.upper() not in allowed_codes and cand not in bad_codes:
+                # Avoid double-counting a purely numeric ID already flagged in bad_numbers.
+                if not (cand.isdigit() and cand in bad_numbers):
+                    bad_codes.append(cand)
+
+        for tok in _MIXED_CODE_RE.findall(no_urls):
+            if (
+                tok not in allowed_codes and tok not in _INSTRUMENTS and tok not in bad_codes
+                and tok not in str(customer_text or "")
+            ):
+                bad_codes.append(tok)
+
+        # Cross-channel code leak anywhere in the bubble.
+        for tok in re.findall(r"[A-Za-z0-9]{4,24}", no_urls):
+            if tok.upper() in other_codes and tok not in bad_codes:
+                bad_codes.append(tok)
+
+        prev_asked_code = bool(_CODE_PROMPT_TAIL_RE.search(stripped))
+
+    if bad_urls:
+        reasons.append(f"unverified_url:{','.join(bad_urls[:3])}")
+    if bad_codes:
+        reasons.append(f"unverified_code:{','.join(bad_codes[:3])}")
+    if bad_numbers:
+        reasons.append(f"unverified_number:{','.join(bad_numbers[:3])}")
+
+    ok = not (bad_urls or bad_codes or bad_numbers)
+    return {
+        "ok": ok,
+        "action": "allow" if ok else "escalate",
+        "channel": tbl.channel,
+        "bad_urls": bad_urls,
+        "bad_codes": bad_codes,
+        "bad_numbers": bad_numbers,
+        "reasons": reasons,
+    }
+
+
+def has_missing_money_issue(text: str) -> bool:
+    return bool(_MISSING_MONEY_RE.search(str(text or "")))
+
+
+def has_pct_or_rate(text: str) -> bool:
+    return bool(_PCT_RE.search(str(text or "")))
+
+
+def has_detail_promise(text: str) -> bool:
+    return bool(_DETAIL_PROMISE_RE.search(str(text or "")))
