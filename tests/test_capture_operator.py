@@ -1,11 +1,13 @@
 """Offline tests for tools/capture_operator.py (no Playwright or ffmpeg needed)."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from PIL import Image
 import pytest
 
+from tools import bl_realfootage as br
 from tools import capture_operator as co
 
 
@@ -14,7 +16,6 @@ def test_cursor_path_smooth_and_bounded():
     assert len(pts) == 20
     assert pts[0] == (0.0, 0.0)
     assert pts[-1] == (100.0, 200.0)
-    # Monotonic in y along a gentle arc
     ys = [p[1] for p in pts]
     assert all(b >= a for a, b in zip(ys, ys[1:]))
 
@@ -25,6 +26,15 @@ def test_overlay_cursor_draws_on_copy():
     assert drawn.size == (200, 200)
     assert base.getpixel((100, 100)) == (10, 10, 10)
     assert drawn.getpixel((100, 100)) != (10, 10, 10)
+
+
+def test_viewports_and_cursor_scaling():
+    assert co.VIEWPORTS["vertical"]["css"] == (360, 640)
+    assert co.VIEWPORTS["vertical"]["device_scale_factor"] == 3
+    assert co.VIEWPORTS["horizontal"]["css"] == (1280, 720)
+    assert co.VIEWPORTS["horizontal"]["device_scale_factor"] == 1.5
+    assert co.css_to_image_pos(180, 320, (360, 640), (1080, 1920)) == (540.0, 960.0)
+    assert co.css_to_image_pos(640, 360, (1280, 720), (1920, 1080)) == (960.0, 540.0)
 
 
 def test_build_ffmpeg_args_cfr_h264_both_formats(tmp_path):
@@ -39,33 +49,140 @@ def test_build_ffmpeg_args_cfr_h264_both_formats(tmp_path):
         assert f"pad={w}:{h}" in cmd[cmd.index("-vf") + 1]
 
 
-def test_forbidden_actions_refused(tmp_path):
+def test_forbidden_actions_and_normalization_refused(tmp_path):
     for bad_step in (
         {"action": "click", "selector": "button#submit"},
+        {"action": "click", "selector": "#btn_submit"},
+        {"action": "click", "selector": ".submitBtn"},
         {"action": "click", "label": "Confirm KYC"},
         {"action": "click", "text": "Withdraw funds"},
+        {"action": "click", "text": "ยืนยัน"},
+        {"action": "click", "text": "สมัครสมาชิก"},
+        {"action": "click", "text": "ฝากเงิน"},
+        {"action": "click", "text": "ถอนเงิน"},
+        {"action": "click", "text": "ส่งข้อมูล"},
+        {"action": "click", "text": "บันทึก"},
+        {"action": "click", "text": "ชำระเงิน"},
         {"action": "fill_then_clear", "selector": "input[name=password]", "value": "x"},
         {"action": "post", "selector": "#x"},
     ):
         with pytest.raises(co.ActionRefused):
             co.check_step_allowed(bad_step)
 
-    # Safe shots.yaml loads cleanly
     shots_file = tmp_path / "shots.yaml"
     shots_file.write_text(
         "formats: [vertical, horizontal]\n"
         "shots:\n"
         "  - id: demo-1\n"
-        "    url: https://example.com/demo\n"
+        "    url: https://example.com/demo?token=secret123\n"
         "    steps:\n"
         "      - {action: move, to: [100, 120]}\n"
-        "      - {action: fill_then_clear, selector: 'input.search', value: 'hello'}\n"
+        "      - {action: fill_then_clear, selector: 'input.search', value: 'my_demo_val'}\n"
         "      - {action: wait, ms: 300}\n",
         encoding="utf-8",
     )
     shots = co.load_capture_shots(shots_file)
     assert len(shots) == 1
     assert shots[0].formats == ["vertical", "horizontal"]
+
+
+def test_live_element_guard_refuses_hidden_submit_and_sensitive_fields():
+    # Unreadable element fails closed
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed("click", None)
+    # Generic selector hiding real submit / Thai label
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed("click", {"tag": "button", "type": "submit", "text": "Go"})
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed("click", {"tag": "button", "type": "button", "text": "ยืนยัน"})
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed("click", {"tag": "a", "aria_label": "withdrawNow"})
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed("click", {"tag": "button", "form_text": "payment form"})
+    # Sensitive fills
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed("fill_then_clear", {"tag": "input", "type": "password"})
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed("fill_then_clear", {"tag": "input", "autocomplete": "one-time-code"})
+    with pytest.raises(co.ActionRefused):
+        co.check_live_element_allowed("fill_then_clear", {"tag": "input", "autocomplete": "cc-number"})
+    # Benign search input passes
+    co.check_live_element_allowed(
+        "fill_then_clear",
+        {"tag": "input", "type": "search", "name": "q", "aria_label": "Search docs", "form_text": "Search"},
+    )
+
+
+def test_censor_boxes_fail_closed():
+    rule = br.CensorRule(label="account_badge", selector=".acct")
+    shot = br.Shot(id="s1", url="https://example.com", covers=[], censor=[rule])
+    helper = object()
+    # Target not ok -> raises CensorTargetMissing
+    with pytest.raises(co.CensorTargetMissing, match="censor_target_missing:account_badge"):
+        co.resolve_censor_boxes_strict(
+            helper,
+            {"scrollX": 0, "scrollY": 0, "dpr": 1, "targets": [{"ok": False, "boxes": []}]},
+            shot, 1080, 1920,
+        )
+    # Target ok with empty boxes -> still raises
+    with pytest.raises(co.CensorTargetMissing, match="censor_target_missing:account_badge"):
+        co.resolve_censor_boxes_strict(
+            helper,
+            {"scrollX": 0, "scrollY": 0, "dpr": 1, "targets": [{"ok": True, "boxes": []}]},
+            shot, 1080, 1920,
+        )
+    # Valid box succeeds
+    boxes = co.resolve_censor_boxes_strict(
+        helper,
+        {"scrollX": 0, "scrollY": 0, "dpr": 1,
+         "targets": [{"ok": True, "boxes": [{"x": 10, "y": 20, "width": 100, "height": 40}]}]},
+        shot, 1080, 1920,
+    )
+    assert len(boxes) == 1
+
+
+def test_wait_and_duration_frame_counts():
+    assert co.frames_for_ms(500, 15) == 8
+    assert co.frames_for_ms(600, 15) == 9
+    assert co.frames_for_ms(1000, 15) == 15
+    assert co.frames_to_pad_duration(10, 3.0, 15) == 35
+    assert co.frames_to_pad_duration(50, 3.0, 15) == 0
+
+
+def test_contact_keyframes_include_events_and_min_six():
+    idx = co.select_contact_keyframes(45, event_frames=[12, 27, 33], min_frames=6)
+    assert len(idx) >= 6
+    assert 0 in idx and 44 in idx
+    assert {12, 27, 33}.issubset(set(idx))
+    assert idx == sorted(set(idx))
+
+
+def test_manifest_and_dry_run_strip_value_and_query(tmp_path, capsys):
+    shots_file = tmp_path / "shots.yaml"
+    shots_file.write_text(
+        "shots:\n"
+        "  - id: s1\n"
+        "    url: https://example.com/page?api_key=TOPSECRET&foo=bar#frag\n"
+        "    steps:\n"
+        "      - {action: fill_then_clear, selector: 'input.q', value: 'ULTRA_PRIVATE'}\n",
+        encoding="utf-8",
+    )
+    shots = co.load_capture_shots(shots_file)
+    entry = co.build_manifest_entry(
+        shots[0], "vertical", tmp_path / "s1.mp4", [tmp_path / "kf_0.png"], frame_count=45, in_fps=15
+    )
+    dumped = json.dumps(entry)
+    assert "TOPSECRET" not in dumped
+    assert "foo=bar" not in dumped
+    assert "ULTRA_PRIVATE" not in dumped
+    assert entry["url"] == "https://example.com/page"
+
+    rc = co.main(["run", "--shots", str(shots_file), "--out", str(tmp_path / "out"), "--dry-run"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "TOPSECRET" not in out
+    assert "ULTRA_PRIVATE" not in out
+    assert "https://example.com/page" in out
 
 
 def test_build_contact_sheet(tmp_path):
