@@ -373,6 +373,168 @@ def regroup_thai_words(words: list[dict[str, Any]], *, max_gap_s: float = 0.25) 
     return out
 
 
+def _strip_common_shingles(text: str, shingles: set[str], shingle_len: int) -> str:
+    """Remove character ranges covered by any recurring N-char non-whitespace shingle."""
+    if not shingles or shingle_len <= 0:
+        return text
+    chars: list[str] = []
+    idx_map: list[int] = []
+    for i, ch in enumerate(text):
+        if not ch.isspace():
+            chars.append(ch.lower())
+            idx_map.append(i)
+    ns = "".join(chars)
+    kill = [False] * len(text)
+    for i in range(0, max(0, len(ns) - shingle_len + 1)):
+        if ns[i : i + shingle_len] in shingles:
+            for j in range(i, i + shingle_len):
+                kill[idx_map[j]] = True
+    out = "".join(ch for i, ch in enumerate(text) if not kill[i])
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def clean_ocr_text(
+    entries: list[dict[str, Any]],
+    *,
+    repeat_ratio: float = 0.6,
+    merge_sim: float = 0.8,
+    fuzzy_tokens: bool = True,
+    shingle_len: int = 12,
+) -> list[dict[str, Any]]:
+    """Strip repeating HUD/watermark/disclaimer OCR text and merge consecutive similar spans.
+
+    Rule tuned from S2 (BL-EP83 V5, EasyOCR 1 fps):
+      1. Split each entry into whitespace tokens (EasyOCR output has no newlines).
+      2. Drop tokens appearing in > `repeat_ratio` of entries (with optional fuzzy
+         clustering at `merge_sim` and recurring `shingle_len`-char substring stripping
+         to handle 1-char OCR jitter and unspaced Thai disclaimers).
+      3. Merge consecutive non-empty entries whose normalized similarity >= `merge_sim`.
+    """
+    if not entries:
+        return []
+    n_sec = len(entries)
+    thresh = repeat_ratio * n_sec
+    drop_tokens: set[str] = set()
+    common_shingles: set[str] = set()
+
+    if not fuzzy_tokens:
+        counts: dict[str, int] = {}
+        for x in entries:
+            for t in {tok.strip() for tok in re.split(r"\s+", str(x.get("text") or "")) if tok.strip()}:
+                counts[t] = counts.get(t, 0) + 1
+        drop_tokens = {t for t, c in counts.items() if c > thresh}
+    else:
+        clusters: list[tuple[str, set[str], set[int]]] = []
+        for idx, x in enumerate(entries):
+            for t in re.split(r"\s+", str(x.get("text") or "")):
+                t = t.strip()
+                if not t:
+                    continue
+                nt = _thai_norm(t) or t.lower()
+                if len(nt) < 2:
+                    continue
+                placed = False
+                for rep, members, secs in clusters:
+                    if difflib.SequenceMatcher(None, nt, rep).ratio() >= merge_sim:
+                        members.add(t)
+                        secs.add(idx)
+                        placed = True
+                        break
+                if not placed:
+                    clusters.append((nt, {t}, {idx}))
+        for _rep, members, secs in clusters:
+            if len(secs) > thresh:
+                drop_tokens.update(members)
+
+        if shingle_len > 0:
+            shingle_secs: dict[str, set[int]] = {}
+            for idx, x in enumerate(entries):
+                ns = re.sub(r"\s+", "", str(x.get("text") or "")).lower()
+                seen: set[str] = set()
+                for i in range(0, max(0, len(ns) - shingle_len + 1)):
+                    sh = ns[i : i + shingle_len]
+                    if sh not in seen:
+                        seen.add(sh)
+                        shingle_secs.setdefault(sh, set()).add(idx)
+            common_shingles = {sh for sh, ss in shingle_secs.items() if len(ss) > thresh}
+
+    cleaned: list[dict[str, Any]] = []
+    for x in entries:
+        toks = [t for t in re.split(r"\s+", str(x.get("text") or "").strip()) if t and t not in drop_tokens]
+        txt = " ".join(toks)
+        if common_shingles:
+            txt = _strip_common_shingles(txt, common_shingles, shingle_len)
+        txt = re.sub(r"[\s+*=•|]+$", "", re.sub(r"^[\s+*=•|]+", "", txt)).strip()
+        if txt:
+            cleaned.append({
+                "start_s": float(x.get("start_s") or 0.0),
+                "end_s": float(x.get("end_s") or 0.0),
+                "text": txt,
+            })
+
+    merged: list[dict[str, Any]] = []
+    for item in cleaned:
+        if merged:
+            prev_n = _thai_norm(merged[-1]["text"])
+            cur_n = _thai_norm(item["text"])
+            if prev_n and cur_n and difflib.SequenceMatcher(None, prev_n, cur_n).ratio() >= merge_sim:
+                merged[-1]["end_s"] = item["end_s"]
+                if len(item["text"]) > len(merged[-1]["text"]):
+                    merged[-1]["text"] = item["text"]
+                continue
+        merged.append(dict(item))
+    return merged
+
+
+def render_shot_summary_tsv(
+    record: dict[str, Any],
+    *,
+    clean_text: bool = True,
+    max_ocr_chars: int = 140,
+) -> str:
+    """Compact 1-row-per-shot TSV — primary CMO/CGO Read file (much smaller than per_second.tsv)."""
+    measured = set(record.get("measured_parts") or [])
+    dur = float(record.get("duration_s") or 0.0)
+    cuts = sorted(c for c in (float(x) for x in (record.get("cuts") or [])) if 0.0 < c < dur) if "cuts" in measured else []
+    bounds = [0.0, *cuts, dur] if dur > 0 else [0.0, 0.0]
+
+    sb = (record.get("sfx_beats") or {}) if "sfx_beats" in measured else None
+    speech = (record.get("speech") or []) if "speech" in measured else None
+    raw_text = (record.get("text") or []) if "text" in measured else None
+    text_segs = clean_ocr_text(raw_text) if (raw_text is not None and clean_text) else raw_text
+
+    def _one_line(val: str, limit: int | None = None) -> str:
+        s = re.sub(r"[\t\r\n]+", " ", val or "").strip()
+        return s[:limit] if (limit and len(s) > limit) else s
+
+    lines = ["shot\tstart\tend\tdur\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"]
+    for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
+        if sb is None:
+            sfx_col = NOT_MEASURED
+            beat_col = NOT_MEASURED
+        else:
+            sfx_col = str(sum(1 for t in (sb.get("sfx_s") or []) if s0 <= float(t) < s1))
+            beat_col = str(sum(1 for t in (sb.get("beats_s") or []) if s0 <= float(t) < s1))
+
+        if speech is None:
+            sp_col = NOT_MEASURED
+        else:
+            sp_hits = [str(x.get("text", "")) for x in speech if float(x["end_s"]) > s0 and float(x["start_s"]) < s1]
+            sp_col = _one_line(" ".join(sp_hits), max_ocr_chars)
+
+        if text_segs is None:
+            tx_col = NOT_MEASURED
+        else:
+            mid = 0.5 * (s0 + s1)
+            mid_hits = [str(x.get("text", "")) for x in text_segs if float(x["start_s"]) <= mid < float(x["end_s"])]
+            if not mid_hits:
+                mid_hits = [str(x.get("text", "")) for x in text_segs if float(x["end_s"]) > s0 and float(x["start_s"]) < s1]
+            tx_col = _one_line(" | ".join(mid_hits), max_ocr_chars)
+
+        lines.append(f"{idx}\t{s0:.2f}\t{s1:.2f}\t{s1 - s0:.2f}\t{sfx_col}\t{beat_col}\t{sp_col}\t{tx_col}")
+    return "\n".join(lines) + "\n"
+
+
 def render_per_second_tsv(record: dict[str, Any]) -> str:
     """Pure-code per-second timeline TSV for CGO retention alignment (zero AI calls).
 
@@ -768,6 +930,11 @@ def _cli(argv: list[str] | None = None) -> int:
     p_ps.add_argument("--breakdown", type=Path, required=True)
     p_ps.add_argument("--out", type=Path)
 
+    p_ss = sub.add_parser("shot-summary", help="Render compact 1-row-per-shot TSV (primary CMO/CGO Read file)")
+    p_ss.add_argument("--breakdown", type=Path, required=True)
+    p_ss.add_argument("--raw-text", action="store_true", help="Disable repeating HUD/watermark OCR cleanup")
+    p_ss.add_argument("--out", type=Path)
+
     args = ap.parse_args(argv)
     if args.cmd in ("normalize", "reencode"):
         args.dst.parent.mkdir(parents=True, exist_ok=True)
@@ -811,6 +978,15 @@ def _cli(argv: list[str] | None = None) -> int:
         rec = json.loads(args.breakdown.read_text(encoding="utf-8"))
         validate_record(rec)
         tsv = render_per_second_tsv(rec)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(tsv, encoding="utf-8")
+        sys.stdout.write(tsv)
+        return 0
+    if args.cmd == "shot-summary":
+        rec = json.loads(args.breakdown.read_text(encoding="utf-8"))
+        validate_record(rec)
+        tsv = render_shot_summary_tsv(rec, clean_text=not args.raw_text)
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(tsv, encoding="utf-8")

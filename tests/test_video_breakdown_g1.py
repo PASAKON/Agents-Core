@@ -196,3 +196,37 @@ def test_measure_baseline_and_a_cpu_on_synthetic_video(tmp_path: Path):
     assert "subject_motion" in a_cpu["measured_parts"]
     assert "layers" not in a_cpu["measured_parts"]
     assert a_cpu["sfx_beats"]["loudness_lufs"] is not None
+
+
+def test_clean_ocr_text_and_shot_summary_tsv():
+    entries = [
+        {"start_s": 0.0, "end_s": 1.0, "text": "black lioulbit 26 dec เฉลยความจริงเรื่องรีเบต คำเตือนความเสี่ยงสูงมาก"},
+        {"start_s": 1.0, "end_s": 2.0, "text": "black lloulbitv 26 dec เฉลยความจริงเรื่องรีเบต คำเตือนความเสี่ยงสูงมาก"},
+        {"start_s": 2.0, "end_s": 3.0, "text": "black liouibitv 26 dec พอร์ตแตกเคลมไม่ได้ คำเตือนความเสี่ยงสูงมาก"},
+        {"start_s": 3.0, "end_s": 4.0, "text": "black lioulbitx 26 dec พอร์ตแตกเคลมไม่ได้ คำเตือนความเสี่ยงสูงมาก"},
+    ]
+    cleaned = g1.clean_ocr_text(entries, repeat_ratio=0.6, merge_sim=0.8, fuzzy_tokens=True, shingle_len=12)
+    assert len(cleaned) == 2
+    assert cleaned[0]["start_s"] == 0.0 and cleaned[0]["end_s"] == 2.0
+    assert cleaned[1]["start_s"] == 2.0 and cleaned[1]["end_s"] == 4.0
+    assert "black" not in cleaned[0]["text"]
+    assert "lioulbit" not in cleaned[0]["text"]
+    assert "คำเตือนความเสี่ยงสูงมาก" not in cleaned[0]["text"]
+    assert "เฉลยความจริงเรื่องรีเบต" in cleaned[0]["text"]
+    assert "พอร์ตแตกเคลมไม่ได้" in cleaned[1]["text"]
+
+    rec = _base_rec(
+        "S2", "A_t4", duration_s=4.0,
+        measured=["cuts", "text", "sfx_beats"],
+        cuts=[2.0],
+        text=entries,
+        sfx_beats={"beats_s": [0.5, 2.5], "sfx_s": [1.0]},
+    )
+    ss = g1.render_shot_summary_tsv(rec)
+    rows = ss.strip().splitlines()
+    assert rows[0] == "shot\tstart\tend\tdur\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"
+    assert len(rows) == 3  # header + 2 shots
+    assert "not measured" in rows[1]
+    assert "black" not in rows[1]
+    assert "เฉลยความจริงเรื่องรีเบต" in rows[1]
+    assert "พอร์ตแตกเคลมไม่ได้" in rows[2]
