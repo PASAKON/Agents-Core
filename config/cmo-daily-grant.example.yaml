@@ -1,0 +1,27 @@
+# EXAMPLE ONLY — NOT ACTIVE. Copy/write to /etc/org-flags/cmo-daily-grant.yaml
+# ONLY via the CEO's separate red Run card whose card text contains the sha256 of this file.
+# Verified Drive folder IDs against CXO_Knowledge_GDrive_FolderMap/SKILL.md:
+#   - mypasakon: ALL DRAFT/AI Assets/MYPASAKON (9:16) (line 584)
+#   - bl:        ALL DRAFT/AI Assets/BLACK LIQUIDITY (9:16) (line 582)
+# Spec: docs/plans/cmo-daily-standing-grant-2026-12-28.md (CFO ruling 28 Dec 01:22 TH)
+card_id: "RUN-00000000-0000-0000"
+start_date: "2026-12-28"
+end_date: "2027-01-31"
+flow_week1_end_date: "2027-01-03"
+flow_week1_daily_credits: 280
+flow_daily_credits: 145
+flow_week1_weekly_credits: 1960
+flow_weekly_credits: 1015
+flow_credit_per_shot:
+  "Omni 1.1 Flash|720p": 24
+  "Omni 1.1 Flash|360p": 12
+  "Omni 1.2 Flash|720p": 24
+  "Omni 1.2 Flash|360p": 12
+bl_tts_daily_usd: 0.50
+bl_tts_weekly_usd: 4.20
+bl_tts_call_max_usd: 0.95
+fal_min_balance_usd: 3.00
+fal_balance_max_age_min: 60
+drive_folders:
+  mypasakon: "1TYQbXsEduH-gWMtfpwrMZq2r6x0PiU51"
+  bl: "1vg8j7DY_hPE-X3yyTsp6ZrM8Gf72cfVG"
