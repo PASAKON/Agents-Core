@@ -67,3 +67,41 @@ def test_parallel_offline_and_output(monkeypatch, capsys):
     rows = json.loads(capsys.readouterr().out)
     assert rows[2]["online"] is False
     assert rows[1]["missing"] == ["ram", "disk"]
+    for key in ("load_per_core", "cores", "ram_total_gb", "disk_free_gb", "disk_total_gb"):
+        assert key in rows[0]
+        assert key in rows[1]
+        assert key in rows[2]
+
+
+def test_json_includes_peak_fit_fields(monkeypatch, capsys):
+    monkeypatch.setattr(hf.config, "self_host", lambda: "contabo")
+    monkeypatch.setattr(nd, "_fill_facts", lambda: {
+        "ram_total_gb": 16.0, "ram_free_gb": 6.0,
+        "disk_total_gb": 200.0, "free_gb": 80.0, "cpu_pct": 40.0,
+    })
+    monkeypatch.setattr(nd, "_cpu_facts", lambda: (4, 0.4))
+    monkeypatch.setattr(nd, "_installed_runners", lambda: ["claude"])
+    monkeypatch.setattr(nd, "_running_workers", lambda host: 1)
+
+    def remote(host, verb, timeout):
+        if host == "winbox":
+            return {"ok": True, "result": {
+                "ram_total_gb": 32.0, "ram_free_gb": 20.0,
+                "disk_total_gb": 500.0, "free_gb": 300.0,
+                "cpu_pct": 15.0, "cpus": 12, "load_per_core": None, "running": 0,
+            }}
+        raise hf.mesh.MeshUnreachable("offline")
+
+    monkeypatch.setattr(hf.mesh, "dispatch", remote)
+    assert hf.main(["--json"]) == 0
+    by_name = {r["name"]: r for r in json.loads(capsys.readouterr().out)}
+    assert by_name["contabo"]["cores"] == 4
+    assert by_name["contabo"]["load_per_core"] == 0.4
+    assert by_name["contabo"]["ram_total_gb"] == 16.0
+    assert by_name["contabo"]["disk_free_gb"] == 80.0
+    assert by_name["contabo"]["disk_total_gb"] == 200.0
+    assert by_name["winbox"]["cores"] == 12
+    assert by_name["winbox"]["load_per_core"] is None
+    assert by_name["winbox"]["disk_free_gb"] == 300.0
+    assert by_name["mac"]["cores"] is None
+    assert by_name["mac"]["disk_free_gb"] is None
