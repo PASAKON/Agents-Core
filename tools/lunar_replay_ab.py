@@ -348,6 +348,41 @@ def estimate_bounds(
     return out
 
 
+class GeminiCallFailed(RuntimeError):
+    """Raised after an HTTP request was dispatched so the caller settles worst-case or usageMetadata USD."""
+
+    def __init__(self, reason: str, billed_usd: float) -> None:
+        super().__init__(reason)
+        self.billed_usd = float(billed_usd)
+
+
+def _usage_cost_or_worst(
+    usage: Mapping[str, Any] | None,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    max_output_tokens: int,
+    thinking_budget: int,
+) -> tuple[int, int, int, float]:
+    u = usage if isinstance(usage, Mapping) else {}
+    in_tok = int(u.get("promptTokenCount") or 0)
+    cand_tok = int(u.get("candidatesTokenCount") or 0)
+    think_tok = int(u.get("thoughtsTokenCount") or 0)
+    if in_tok == 0 and cand_tok == 0 and think_tok == 0:
+        return (
+            0,
+            0,
+            0,
+            worst_case_call_usd(
+                system_prompt,
+                user_prompt,
+                max_output_tokens=max_output_tokens,
+                thinking_budget=thinking_budget,
+            ),
+        )
+    return in_tok, cand_tok, think_tok, round(cost_usd(in_tok, cand_tok + think_tok), 6)
+
+
 def call_gemini_direct_with_usage(
     *,
     system_prompt: str,
@@ -372,10 +407,27 @@ def call_gemini_direct_with_usage(
             "thinkingConfig": {"thinkingBudget": int(thinking_budget)},
         },
     }
-    resp = http_post_fn(url, {"x-goog-api-key": api_key}, payload, timeout)
-    candidates = resp.get("candidates") or []
+    worst_usd = worst_case_call_usd(
+        system_prompt,
+        user_prompt,
+        max_output_tokens=max_output_tokens,
+        thinking_budget=thinking_budget,
+    )
+    try:
+        resp = http_post_fn(url, {"x-goog-api-key": api_key}, payload, timeout)
+    except Exception as exc:  # noqa: BLE001 -- timeout/5xx may have been billed by Google
+        raise GeminiCallFailed(type(exc).__name__, worst_usd) from exc
+
+    in_tok, cand_tok, think_tok, billed_usd = _usage_cost_or_worst(
+        resp.get("usageMetadata") if isinstance(resp, dict) else None,
+        system_prompt,
+        user_prompt,
+        max_output_tokens=max_output_tokens,
+        thinking_budget=thinking_budget,
+    )
+    candidates = (resp.get("candidates") if isinstance(resp, dict) else None) or []
     if not candidates or not isinstance(candidates[0], dict):
-        raise RuntimeError("gemini_empty_candidates")
+        raise GeminiCallFailed("gemini_empty_candidates", billed_usd)
     parts = (candidates[0].get("content") or {}).get("parts") or []
     text = "\n".join(
         str(p.get("text") or "")
@@ -383,23 +435,11 @@ def call_gemini_direct_with_usage(
         if isinstance(p, dict) and p.get("text") and not p.get("thought")
     ).strip()
     if not text:
-        raise RuntimeError(f"gemini_empty_text:finishReason={candidates[0].get('finishReason')}")
-    decision = parse_care_decision_json(text)
-
-    usage = resp.get("usageMetadata") or {}
-    in_tok = int(usage.get("promptTokenCount") or 0)
-    cand_tok = int(usage.get("candidatesTokenCount") or 0)
-    think_tok = int(usage.get("thoughtsTokenCount") or 0)
-    # If provider omits usageMetadata, fall back to worst-case input + max output so cap never under-counts.
-    if in_tok == 0 and cand_tok == 0 and think_tok == 0:
-        actual_usd = worst_case_call_usd(
-            system_prompt,
-            user_prompt,
-            max_output_tokens=max_output_tokens,
-            thinking_budget=thinking_budget,
-        )
-    else:
-        actual_usd = round(cost_usd(in_tok, cand_tok + think_tok), 6)
+        raise GeminiCallFailed(f"gemini_empty_text:finishReason={candidates[0].get('finishReason')}", billed_usd)
+    try:
+        decision = parse_care_decision_json(text)
+    except Exception as exc:  # noqa: BLE001 -- billed once response arrived
+        raise GeminiCallFailed(f"parse_error:{type(exc).__name__}", billed_usd) from exc
     return {
         "action": decision["action"],
         "confidence": decision["confidence"],
@@ -408,7 +448,7 @@ def call_gemini_direct_with_usage(
         "input_tokens": in_tok,
         "output_tokens": cand_tok,
         "thinking_tokens": think_tok,
-        "usd": actual_usd,
+        "usd": billed_usd,
     }
 
 
@@ -417,9 +457,15 @@ def _one_line(bubbles: list[str], limit: int = 80) -> str:
     return (joined[:limit] + "...") if len(joined) > limit else (joined or "-")
 
 
+ARM_A_LABEL = "Agno prompt, one call"
+ARM_B_LABEL = "Stateless, compacted skills"
+
+
 def render_comparison_table(report: Mapping[str, Any]) -> str:
     lines = [
-        "| case | action A | action B | match | reply A | reply B | USD A | USD B |",
+        f"Arm A: {ARM_A_LABEL} (NOT full multi-call Agno team cost) | Arm B: {ARM_B_LABEL}",
+        "",
+        "| case | action A (Agno prompt, one call) | action B | match | reply A | reply B | USD A | USD B |",
         "|---|---|---|---|---|---|---:|---:|",
     ]
     for row in report.get("rows") or []:
@@ -443,11 +489,48 @@ def render_comparison_table(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def write_full_report(report: Mapping[str, Any], out_path: Path, repo_root: Path = ROOT) -> Path:
+    """Write full untruncated replies and reasons of both arms to a file outside the git repo."""
+    safe = _check_cases_outside_repo(out_path, repo_root=repo_root)
+    safe.parent.mkdir(parents=True, exist_ok=True)
+    if safe.suffix.lower() == ".md":
+        parts = [
+            f"# LuNar A/B Replay Full Output",
+            "",
+            f"- Arm A: **{ARM_A_LABEL}** (single call with lead prompt, NOT full multi-call Agno team cost)",
+            f"- Arm B: **{ARM_B_LABEL}**",
+            f"- Totals: `usd_a={report['total_usd_a']:.5f}`, `usd_b={report['total_usd_b']:.5f}`, "
+            f"`total_usd={report['total_usd']:.5f}`, `max_usd={report['max_usd']:.5f}`",
+        ]
+        if report.get("stopped_reason"):
+            parts.append(f"- Stopped: `{report['stopped_reason']}`")
+        for row in report.get("rows") or []:
+            parts.extend(["", f"## {row['id']} (match={'YES' if row.get('match') else 'NO'})"])
+            for label, key in ((ARM_A_LABEL, "arm_a"), (ARM_B_LABEL, "arm_b")):
+                arm = row.get(key) or {}
+                parts.append(f"### {label}")
+                parts.append(f"- Action: `{arm.get('action', '-')}` · Confidence: `{arm.get('confidence', '-')}` · USD: `{float(arm.get('usd') or 0.0):.5f}`")
+                parts.append(f"- Reason: {arm.get('reason') or '-'}")
+                for i, bubble in enumerate(arm.get("bubbles") or [], 1):
+                    parts.append(f"  {i}. {bubble}")
+                if not (arm.get("bubbles") or []):
+                    parts.append("  (no bubbles)")
+        safe.write_text("\n".join(parts) + "\n", encoding="utf-8")
+    else:
+        payload = {
+            "arm_a_label": ARM_A_LABEL,
+            "arm_b_label": ARM_B_LABEL,
+            **report,
+        }
+        safe.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return safe
+
+
 def _check_cases_outside_repo(path: Path, repo_root: Path = ROOT) -> Path:
     resolved = path.resolve()
     root_resolved = repo_root.resolve()
     if resolved == root_resolved or root_resolved in resolved.parents:
-        raise ValueError(f"--cases-json must live outside the git repo ({root_resolved})")
+        raise ValueError(f"path must live outside the git repo ({root_resolved})")
     return resolved
 
 
@@ -466,7 +549,7 @@ def run_replay_ab(
     lane: str = "coo",
     card_id: str | None = None,
 ) -> dict[str, Any]:
-    """Run Arm A then Arm B per case, enforcing real spend + next worst case <= max_usd."""
+    """Run Arm A ('Agno prompt, one call') then Arm B per case, enforcing real spend + next worst case <= max_usd."""
     if max_usd <= 0:
         raise ValueError("--max-usd must be > 0")
     if not api_key:
@@ -516,9 +599,25 @@ def run_replay_ab(
                     max_output_tokens=max_output_tokens,
                     http_post_fn=http_post_fn,
                 )
-            except Exception as exc:  # noqa: BLE001 -- stop immediately, never fall back to OpenRouter
-                res.release()
-                stopped_reason = f"gemini_error_{case['id']}_arm_{arm}: {type(exc).__name__}"
+            except GeminiCallFailed as exc:
+                # Request was dispatched and Google may have billed it: settle at usageMetadata or worst case.
+                billed = max(0.0, float(exc.billed_usd))
+                res.settle(billed)
+                spent += billed
+                if arm == "A":
+                    total_usd_a += billed
+                else:
+                    total_usd_b += billed
+                stopped_reason = f"gemini_error_{case['id']}_arm_{arm}: {exc} (settled={billed:.6f})"
+                break
+            except Exception as exc:  # noqa: BLE001 -- unexpected local error before/around send
+                res.settle(next_worst)
+                spent += next_worst
+                if arm == "A":
+                    total_usd_a += next_worst
+                else:
+                    total_usd_b += next_worst
+                stopped_reason = f"gemini_error_{case['id']}_arm_{arm}: {type(exc).__name__} (settled={next_worst:.6f})"
                 break
             res.settle(result["usd"])
             spent += float(result["usd"])
@@ -540,6 +639,8 @@ def run_replay_ab(
             break
 
     return {
+        "arm_a_label": ARM_A_LABEL,
+        "arm_b_label": ARM_B_LABEL,
         "rows": rows,
         "completed_cases": completed,
         "total_cases": len(cases),
@@ -562,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--lunar-repo", type=Path, default=DEFAULT_LUNAR_REPO)
     ap.add_argument("--arm-a-prompt-file", type=Path, default=None)
     ap.add_argument("--cases-json", type=Path, default=None, help="Pre-anonymized cases file outside the git repo")
+    ap.add_argument("--out", type=Path, default=None, help="Write full untruncated replies/reasons (.json or .md) outside git repo")
     args = ap.parse_args(argv)
 
     if args.cases_json is not None:
@@ -571,6 +673,9 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--cases-json must contain a non-empty JSON list")
     else:
         cases = REPLAY_CASES
+
+    if args.out is not None:
+        _check_cases_outside_repo(args.out)
 
     if args.arm_a_prompt_file is not None:
         arm_a_instructions = args.arm_a_prompt_file.read_text(encoding="utf-8")
@@ -583,7 +688,19 @@ def main(argv: list[str] | None = None) -> int:
             arm_a_instructions=arm_a_instructions,
             max_output_tokens=args.max_output_tokens,
         )
-        print(json.dumps({"mode": "dry_run", "model": args.model, "max_usd": args.max_usd, **bounds}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "mode": "dry_run",
+                    "arm_a_label": ARM_A_LABEL,
+                    "arm_b_label": ARM_B_LABEL,
+                    "model": args.model,
+                    "max_usd": args.max_usd,
+                    **bounds,
+                },
+                indent=2,
+            )
+        )
         return 0
 
     api_key = _resolve_gemini_api_key()
@@ -598,6 +715,8 @@ def main(argv: list[str] | None = None) -> int:
         max_usd=args.max_usd,
         max_output_tokens=args.max_output_tokens,
     )
+    if args.out is not None:
+        write_full_report(report, args.out)
     print(render_comparison_table(report))
     return 0 if report["stopped_reason"] is None else 1
 

@@ -95,9 +95,47 @@ def test_ab_comparison_table_and_spend_ledger_lifecycle():
     assert len(calls) == 4
     assert [e[0] for e in res_log] == ["reserve", "settle"] * 4
     table = lr.render_comparison_table(report)
-    assert "| case | action A | action B | match | reply A | reply B | USD A | USD B |" in table
+    assert "| case | action A (Agno prompt, one call) | action B | match | reply A | reply B | USD A | USD B |" in table
+    assert "Agno prompt, one call" in table
     assert "C01_bl_dm_easy" in table
     assert "C02_bl_dm_partner_change" in table
+
+
+def test_write_full_report_outside_repo_keeps_untruncated_replies(tmp_path):
+    long_reply = "คำตอบยาวมาก " * 20
+    report = {
+        "completed_cases": 1,
+        "total_cases": 1,
+        "matches": 1,
+        "total_usd_a": 0.01,
+        "total_usd_b": 0.005,
+        "total_usd": 0.015,
+        "max_usd": 0.1,
+        "stopped_reason": None,
+        "rows": [
+            {
+                "id": "C01",
+                "match": True,
+                "arm_a": {"action": "reply", "confidence": 0.9, "bubbles": [long_reply], "reason": "full reason A", "usd": 0.01},
+                "arm_b": {"action": "reply", "confidence": 0.9, "bubbles": [long_reply], "reason": "full reason B", "usd": 0.005},
+            }
+        ],
+    }
+    out_md = tmp_path / "replay-full.md"
+    lr.write_full_report(report, out_md)
+    md = out_md.read_text(encoding="utf-8")
+    assert long_reply in md
+    assert "full reason A" in md and "full reason B" in md
+    assert "Agno prompt, one call" in md
+
+    out_json = tmp_path / "replay-full.json"
+    lr.write_full_report(report, out_json)
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert data["arm_a_label"] == "Agno prompt, one call"
+    assert data["rows"][0]["arm_a"]["bubbles"][0] == long_reply
+
+    with pytest.raises(ValueError, match="outside the git repo"):
+        lr.write_full_report(report, lr.ROOT / "leak.json")
 
 
 def test_cap_stops_mid_run_before_next_call():
@@ -131,13 +169,14 @@ def test_cap_stops_mid_run_before_next_call():
     assert [e[0] for e in res_log] == ["reserve", "settle"]
 
 
-def test_gemini_error_releases_reservation_and_never_falls_back():
+def test_gemini_error_settles_worst_case_or_usage_and_never_falls_back():
     calls = []
     res_log = []
 
+    # 1. Timeout / transport exception -> settle at worst case, add to spent
     def boom(url, headers, payload, timeout):
         calls.append(url)
-        raise RuntimeError("http 500")
+        raise TimeoutError("timed out")
 
     report = lr.run_replay_ab(
         cases=lr.REPLAY_CASES[:2],
@@ -150,7 +189,55 @@ def test_gemini_error_releases_reservation_and_never_falls_back():
     assert len(calls) == 1
     assert report["stopped_reason"] is not None
     assert "gemini_error_C01_bl_dm_easy_arm_A" in report["stopped_reason"]
-    assert [e[0] for e in res_log] == ["reserve", "release"]
+    assert [e[0] for e in res_log] == ["reserve", "settle"]
+    assert res_log[1][1] == res_log[0][1]
+    assert report["total_usd"] == round(res_log[0][1], 6)
+
+    # 2. Empty text with usageMetadata -> settle at real usageMetadata USD
+    res_log2 = []
+
+    def empty_text_resp(url, headers, payload, timeout):
+        return {
+            "candidates": [{"content": {"parts": []}, "finishReason": "MAX_TOKENS"}],
+            "usageMetadata": {"promptTokenCount": 2000, "candidatesTokenCount": 0, "thoughtsTokenCount": 300},
+        }
+
+    report2 = lr.run_replay_ab(
+        cases=lr.REPLAY_CASES[:1],
+        arm_a_instructions="Lead prompt",
+        api_key="fake-key",
+        max_usd=1.0,
+        http_post_fn=empty_text_resp,
+        reservation_factory=lambda **kw: FakeReservation(res_log2, **kw),
+    )
+    want_usd = round(lr.cost_usd(2000, 300), 6)
+    assert "gemini_empty_text" in (report2["stopped_reason"] or "")
+    assert [e[0] for e in res_log2] == ["reserve", "settle"]
+    assert res_log2[1][1] == want_usd
+    assert report2["total_usd"] == want_usd
+
+    # 3. Malformed JSON with usageMetadata -> settle at usageMetadata USD
+    res_log3 = []
+
+    def bad_json_resp(url, headers, payload, timeout):
+        return {
+            "candidates": [{"content": {"parts": [{"text": "not json"}]}}],
+            "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 50, "thoughtsTokenCount": 100},
+        }
+
+    report3 = lr.run_replay_ab(
+        cases=lr.REPLAY_CASES[:1],
+        arm_a_instructions="Lead prompt",
+        api_key="fake-key",
+        max_usd=1.0,
+        http_post_fn=bad_json_resp,
+        reservation_factory=lambda **kw: FakeReservation(res_log3, **kw),
+    )
+    want_usd3 = round(lr.cost_usd(1000, 150), 6)
+    assert "parse_error" in (report3["stopped_reason"] or "")
+    assert [e[0] for e in res_log3] == ["reserve", "settle"]
+    assert res_log3[1][1] == want_usd3
+    assert report3["total_usd"] == want_usd3
 
 
 def test_spend_gate_refusal_stops_before_http_call():
