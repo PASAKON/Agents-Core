@@ -1036,6 +1036,183 @@ def _pm_block(now: datetime, *, conn=None) -> dict:
     return {"enabled": True, "summary": summary, "tasks": tasks_out[:40]}
 
 
+HOST_STALE_S = 600                           # host reading older than 10 min is marked stale
+HOST_FUTURE_SKEW_S = 300                     # future-dated host reading beyond 5 min is marked stale
+HOST_TOP3_WINDOW_S = 24 * 3600               # job_resource_samples lookback window for per-host top3
+HOST_STRIP_ORDER = ("contabo", "winbox", "mac")
+HOST_OFFLINE_STATUSES = ("offline", "unreachable", "left", "dead")
+
+
+def _finite_nonneg(value) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) and num >= 0.0 else None
+
+
+def _is_pg_conn(c) -> bool:
+    mod = type(c).__module__
+    return "psycopg" in mod or "db_pg" in mod
+
+
+def _host_missing_table_error(exc: Exception, table: str) -> bool:
+    msg = str(exc).lower()
+    return (
+        type(exc).__name__ in ("UndefinedTable", "OperationalError", "ProgrammingError")
+        or "no such table" in msg
+        or table in msg
+    )
+
+
+def _safe_host_query(conn, savepoint: str, table: str, sql: str, params=()) -> list[dict]:
+    try:
+        with _tx(conn) as c:
+            use_sp = conn is not None and _is_pg_conn(c)
+            if use_sp:
+                c.execute(f"SAVEPOINT {savepoint}")
+            try:
+                rows = c.execute(sql, params).fetchall()
+                if use_sp:
+                    c.execute(f"RELEASE SAVEPOINT {savepoint}")
+            except Exception as exc:
+                if use_sp:
+                    try:
+                        c.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        c.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    except Exception:
+                        pass
+                if _host_missing_table_error(exc, table):
+                    return []
+                raise
+    except Exception as exc:
+        if _host_missing_table_error(exc, table):
+            return []
+        raise
+    out: list[dict] = []
+    for raw in rows:
+        if isinstance(raw, dict) or hasattr(raw, "keys"):
+            out.append(dict(raw))
+    return out
+
+
+def _host_highest_fill_pct(row: dict, load_per_core: float | None,
+                           free_ram_gb: float | None, free_disk_gb: float | None) -> float | None:
+    """Highest used % from readings already stored on the hub row (never invents totals)."""
+    cfg = row.get("config_json")
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg)
+        except ValueError:
+            cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+
+    def _total(key: str) -> float | None:
+        return _finite_nonneg(row.get(key)) if row.get(key) is not None else _finite_nonneg(cfg.get(key))
+
+    pcts: list[float] = []
+    if load_per_core is not None:
+        pcts.append(load_per_core * 100.0)
+    ram_total = _total("ram_total_gb")
+    if free_ram_gb is not None and ram_total is not None and ram_total > 0 and free_ram_gb <= ram_total:
+        pcts.append(100.0 * (1.0 - free_ram_gb / ram_total))
+    disk_total = _total("disk_total_gb")
+    if free_disk_gb is not None and disk_total is not None and disk_total > 0 and free_disk_gb <= disk_total:
+        pcts.append(100.0 * (1.0 - free_disk_gb / disk_total))
+    if not pcts:
+        return None
+    return min(999.0, round(max(pcts), 1))
+
+
+def _host_strip_block(now: datetime, *, conn=None) -> dict:
+    """Hub-only host strip + per-host top 3 projects (Phase 3 host allocator).
+
+    Reads only `hosts` and `job_resource_samples` already stored in the hub.
+    Never triggers a mesh probe, never calls an AI model, never reads customer data.
+    Readings older than HOST_STALE_S (600 s) or future-skewed beyond HOST_FUTURE_SKEW_S
+    are marked `stale: True`.
+    """
+    host_rows = _safe_host_query(conn, "host_strip_hosts_probe", "hosts", "SELECT * FROM hosts ORDER BY host")
+    by_host: dict[str, dict] = {}
+    for r in host_rows:
+        name = _wire_host(str(r.get("host") or "").strip().lower())
+        if name is not None:
+            by_host[name] = r
+
+    since = now - timedelta(seconds=HOST_TOP3_WINDOW_S)
+    sample_rows = _safe_host_query(
+        conn,
+        "host_strip_samples_probe",
+        "job_resource_samples",
+        "SELECT host, project, MAX(peak_ram_gb) AS ram_gb "
+        "FROM job_resource_samples "
+        "WHERE peak_ram_gb IS NOT NULL AND TRIM(project) <> '' AND sampled_at >= ? "
+        "GROUP BY host, project",
+        (since.isoformat(timespec="seconds"),),
+    )
+    top_buckets: dict[str, list[dict]] = {}
+    for r in sample_rows:
+        hname = _wire_host(str(r.get("host") or "").strip().lower())
+        ram = _finite_nonneg(r.get("ram_gb"))
+        pname = _v4_text(str(r.get("project") or "").strip(), 40).strip()
+        if hname is None or ram is None or not pname:
+            continue
+        top_buckets.setdefault(hname, []).append({"project_name": pname, "ram_gb": round(ram, 2)})
+
+    ordered = list(HOST_STRIP_ORDER) + sorted(n for n in by_host if n not in HOST_STRIP_ORDER)
+    hosts_out: list[dict] = []
+    for name in ordered[:5]:
+        r = by_host.get(name)
+        top3 = sorted(
+            top_buckets.get(name, []),
+            key=lambda item: (-item["ram_gb"], item["project_name"]),
+        )[:3]
+        if r is None:
+            hosts_out.append({
+                "name": name,
+                "online": False,
+                "stale": True,
+                "age_s": None,
+                "load_per_core": None,
+                "free_ram_gb": None,
+                "free_disk_gb": None,
+                "highest_fill_pct": None,
+                "top3": top3,
+            })
+            continue
+        probed = _as_utc(r.get("probed_at"))
+        if probed is None:
+            age_s, stale = None, True
+        else:
+            delta = (now - probed).total_seconds()
+            if delta < -HOST_FUTURE_SKEW_S:
+                age_s, stale = None, True
+            else:
+                age_s = max(0, int(delta))
+                stale = delta > HOST_STALE_S
+        status = str(r.get("status") or "").strip().lower()
+        online = (status not in HOST_OFFLINE_STATUSES) if status else (probed is not None)
+        lpc = _finite_nonneg(r.get("load_per_core"))
+        ram_free = _finite_nonneg(r.get("ram_free_gb"))
+        disk_free = _finite_nonneg(r.get("free_gb") if r.get("free_gb") is not None else r.get("disk_free_gb"))
+        highest = _host_highest_fill_pct(r, lpc, ram_free, disk_free)
+        hosts_out.append({
+            "name": name,
+            "online": bool(online),
+            "stale": bool(stale),
+            "age_s": age_s,
+            "load_per_core": round(lpc, 2) if lpc is not None else None,
+            "free_ram_gb": round(ram_free, 1) if ram_free is not None else None,
+            "free_disk_gb": round(disk_free, 1) if disk_free is not None else None,
+            "highest_fill_pct": highest,
+            "top3": top3,
+        })
+    return {"stale_after_s": HOST_STALE_S, "hosts": hosts_out}
+
+
 def monitor_payload(
     now: datetime | None = None,
     *,
@@ -1043,17 +1220,22 @@ def monitor_payload(
     version=1,
     attention_cap=10,
     include_pm: bool = False,
+    include_hosts: bool = False,
 ) -> dict:
     """The whole P3-E v1 response body. `counts` are before the row cap.
 
     Pass `include_pm=True` to attach the backward-compatible `"pm"` block from `pm_tasks`
-    (Q-20261226-1700-e065); defaults to `False` so v1-v4 exact-key wire contracts stay unchanged.
+    (Q-20261226-1700-e065); pass `include_hosts=True` to attach `"host_strip"` from hub
+    `hosts` + `job_resource_samples` (no live probe, no AI call). Both default to `False`
+    so v1-v4 exact-key wire contracts stay unchanged.
     """
     now = _utc(now)
     if version in (2, 3, 4):
         payload = _monitor_v2(now, conn=conn, attention_cap=attention_cap, version=version)
         if include_pm:
             payload["pm"] = _pm_block(now, conn=conn)
+        if include_hosts:
+            payload["host_strip"] = _host_strip_block(now, conn=conn)
         return payload
     if version != 1:
         raise PortfolioError("monitor version must be 1, 2 or 3, or 4")
@@ -1063,6 +1245,8 @@ def monitor_payload(
     payload = {"v": 1, "generated_at": iso(now), "counts": counts, "projects": rows[:MAX_ROWS]}
     if include_pm:
         payload["pm"] = _pm_block(now, conn=conn)
+    if include_hosts:
+        payload["host_strip"] = _host_strip_block(now, conn=conn)
     return payload
 
 
