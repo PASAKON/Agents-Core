@@ -353,6 +353,7 @@ def c_level_roles(path: Path | None = None) -> tuple[str, ...]:
 # (src/run/create.js: via operator|clevel), and the CEO's tap stays the authority. Kept as a
 # literal so this tool needs nothing beyond the stdlib (lib.roles.PH_ROLE).
 PH_ROLE = "project_head"
+PM_ROLE = "project_manager"
 
 
 def card_roles(path: Path | None = None) -> tuple[str, ...]:
@@ -361,10 +362,14 @@ def card_roles(path: Path | None = None) -> tuple[str, ...]:
 
 
 def check_role_gate(payload: dict) -> None:
+    role = payload["requester"]["role"]
+    if role == PM_ROLE:
+        raise Refused(
+            f"{PM_ROLE} cannot raise Run cards (use tools/pm_pipe.py or send_to_cxo)."
+        )
     if payload["kind"] != "command":
         return
     roles = card_roles()
-    role = payload["requester"]["role"]
     if role not in roles:
         raise Refused(
             f"freeform_needs_c_level: --command is for C-level sessions ({'/'.join(roles)}, "

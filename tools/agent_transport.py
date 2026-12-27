@@ -36,6 +36,7 @@ from pathlib import Path
 from lib import notify
 from lib.config import display_for, is_c_level
 from lib.pane_screen import _squash, box_empty, pane_waiting, typed_text
+from lib.roles import PM_ROLE
 from tools import session_name, tmux_session
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -79,10 +80,43 @@ def _active_session_id(role: str, locks_dir: Path | None = None) -> str | None:
 # "CEO" here and to CEO_IDENTITY in current_identity(): its letters went out as
 # the CEO's and passed authorize() as root.
 PH_ROLE = "project_head"  # lib/roles.PH_ROLE
+_PM_SID_RE = re.compile(r"\A[0-9a-f]{8}\Z")
 
 
 def _is_ph_env() -> bool:
     return (os.environ.get("CXO_ROLE") or "").strip().lower() == PH_ROLE
+
+
+def _is_pm_env() -> bool:
+    return (os.environ.get("CXO_ROLE") or "").strip().lower() == PM_ROLE
+
+
+def _pm_claim_status(sid: str, locks_dir: Path | None = None) -> str:
+    """Return 'valid' | 'missing' | 'invalid_sid' | 'symlink' | 'untrusted' | 'empty' | 'unreadable'."""
+    if not _PM_SID_RE.fullmatch(sid or ""):
+        return "invalid_sid"
+    base = locks_dir if locks_dir is not None else LOCKS_DIR
+    claim = base / f"{PM_ROLE}-{sid}.paseo"
+    try:
+        if claim.is_symlink():
+            return "symlink"
+        if not claim.exists():
+            return "missing"
+        if not claim.is_file():
+            return "unreadable"
+        geteuid = getattr(os, "geteuid", None)
+        if geteuid is not None and claim.stat().st_uid not in (0, geteuid()):
+            return "untrusted"
+        return "valid" if claim.read_text(encoding="utf-8").strip() else "empty"
+    except PermissionError:
+        return "unreadable"
+    except OSError:
+        return "unreadable"
+
+
+def _trusted_pm_claim(sid: str, locks_dir: Path | None = None) -> bool:
+    """True only when `project_manager-<sid>.paseo` is a non-symlink, trusted, non-empty claim."""
+    return _pm_claim_status(sid, locks_dir) == "valid"
 
 
 # The CEO is never the default. A process whose env named no session used to
@@ -135,6 +169,13 @@ def _resolve_sender_role() -> str:
         lane = (os.environ.get("ORG_PH_LANE") or "").strip().upper()
         sid = (os.environ.get("CXO_SESSION_ID") or "").strip()
         return f"Project Head ({lane or '?'}) #{sid or '?'}"
+    if _is_pm_env():
+        sid = (os.environ.get("CXO_SESSION_ID") or "").strip()
+        if not sid or not _trusted_pm_claim(sid):
+            raise PermissionError(
+                f"refused: {PM_ROLE} session {sid!r} has no valid claim in state/locks; cannot send"
+            )
+        return f"{PM_ROLE}#{sid}"
     if os.environ.get("CTO_SESSION_ID"):
         return display_for("cto")
     task_id = os.environ.get("WORKER_TASK_ID")
@@ -156,7 +197,9 @@ class Identity:
     def label(self) -> str:
         if self.kind == "ceo":
             return "CEO"
-        if self.kind == "cxo" and self.role == PH_ROLE:
+        if self.role == PM_ROLE:
+            disp = PM_ROLE
+        elif self.kind == "cxo" and self.role == PH_ROLE:
             disp = "Project Head"
         else:
             disp = display_for(self.role) if self.kind == "cxo" else self.role
@@ -182,6 +225,13 @@ def current_identity() -> Identity:
             raise PermissionError("a Project Head session with no CXO_SESSION_ID cannot "
                                   "send: it would have no identity (org restructure P2)")
         return Identity("cxo", PH_ROLE, sid)
+    if _is_pm_env():
+        sid = (os.environ.get("CXO_SESSION_ID") or "").strip()
+        if not sid or not _trusted_pm_claim(sid):
+            raise PermissionError(
+                f"refused: {PM_ROLE} session {sid!r} has no valid claim in state/locks; cannot send"
+            )
+        return Identity("pm", PM_ROLE, sid)
     task_id = os.environ.get("WORKER_TASK_ID")
     if task_id:
         return Identity("dev", os.environ.get("WORKER_ROLE", "dev"), task_id)
