@@ -1,12 +1,12 @@
 # Spend Control Policy Configuration (state/cfo/spend-control-plan-2026-12-26.md §11-§13)
-# ALL enforcement gates default to OFF until the CEO taps the Face ID budget card.
+# ON for every host since the CEO budget card of 2026-12-26 (RUN-20261226-1154-45e7).
 spend_control:
-  enabled: false
-  refuse_third_redo: false
+  enabled: true
+  refuse_third_redo: true
   timezone: "Asia/Bangkok"  # UTC+7 day, Mon-Sun week, calendar month reset
   big_job_fraction_of_day: 0.5
 
-# Proposed starting pools (NOT in force until enabled: true on a CEO card)
+# Pools in force
 pools:
   usd:
     month_cap: 80.0

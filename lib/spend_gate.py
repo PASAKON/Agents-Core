@@ -453,7 +453,7 @@ def check_runcard_spend(
     if led is None:
         if policy.enabled:
             raise SpendGateRefused(
-                "spend_ledger_unavailable: set ORG_DB_URL or provide spend ledger DB when spend control is enabled"
+                "spend_ledger_unavailable: no ORG_DB_URL here; run it as: bash scripts/hub/org-python.sh <script> <args>"
             )
         return None
 
