@@ -76,7 +76,7 @@ def test_ab_comparison_table_and_spend_ledger_lifecycle():
         assert "openrouter" not in url.lower()
         assert headers.get("x-goog-api-key") == "fake-key"
         calls.append(url)
-        return _fake_resp("reply", f"bubble-{len(calls)}")
+        return _fake_resp("reply", "ยินดีให้บริการครับ")
 
     cases = lr.REPLAY_CASES[:2]
     report = lr.run_replay_ab(
@@ -483,9 +483,10 @@ def test_all_20_cases_with_deterministic_arm_b_and_fake_model():
     assert report["b_facts_ok"] == 20
     assert report["b_escalate_ok"] == 20
     assert report["b_no_pct_ok"] == 20
-    assert report["b_asks_prev_rebate_ok"] == 20
-    assert report["b_line_partner_change_ok"] == 20
-    assert report["b_unbound_account_ok"] == 20
+    assert report["b_policy_claims_ok"] == 20
+    assert report["b_asks_prev_rebate_ok"] == report["b_asks_prev_rebate_applicable"] == 4
+    assert report["b_line_partner_change_ok"] == report["b_line_partner_change_applicable"] == 2
+    assert report["b_unbound_account_ok"] == report["b_unbound_account_applicable"] == 2
     assert report["b_no_duplicate_id_ok"] == 20
     assert report["b_all_ok"] == 20
     assert report["orig_total"] == 10 and report["orig_all_ok"] == 10
@@ -514,5 +515,8 @@ def test_all_20_cases_with_deterministic_arm_b_and_fake_model():
 
     # Verify table prints orig and unseen splits.
     tbl = lr.render_comparison_table(report)
+    assert "b_prev_rebate_ok=4/4" in tbl
+    assert "b_line_pc_ok=2/2" in tbl
+    assert "b_unbound_ok=2/2" in tbl
     assert "orig_all_ok=10/10" in tbl and "unseen_all_ok=10/10" in tbl
 

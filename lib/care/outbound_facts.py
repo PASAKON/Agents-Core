@@ -64,6 +64,107 @@ _DETAIL_PROMISE_RE = re.compile(
     r"(?:เดี๋ยว.{0,16}ส่งรายละเอียด|จะส่งรายละเอียด|ส่งรายละเอียด.{0,12}ให้(?:เช็ก|ดู))",
     re.IGNORECASE,
 )
+# Approved policy sentences (COS & CEO Q-20261218-1925-e9cd).
+# Single allowlist so find_unverified_policy_claims never flags approved wording.
+VERIFIED_XM_PAYOUT_LINE = "รีเบตจะเข้า MyWallet อัตโนมัติทุกวัน ประมาณ 8-11 โมง ของการเทรดวันก่อนครับ"
+APPROVED_POLICY_LINES: tuple[str, ...] = (
+    VERIFIED_XM_PAYOUT_LINE,
+    "ถ้าเทรดวันจันทร์ รีเบตจะเข้า MyWallet วันอังคารนะครับ",
+    "ถ้าวันจันทร์เทรดแล้วยังไม่เข้า แจ้งแอดมินได้เลยนะครับ",
+)
+
+# Unverified policy claims (payout/transfer schedule days or SLAs, minimums, fees, conditions).
+# Day claims ONLY trigger when the SAME bubble states a payout/transfer/credit schedule.
+_PAYOUT_VERB_RE = r"(?:เข้า|จ่าย|โอน|คืน|ส่ง|เคลียร์|ตัดรอบ|credit|pay(?:out)?|transfer)"
+_WEEKDAY_CORE_RE = r"(?:วัน)?(?:จันทร์|อังคาร|พุธ|พฤหัส(?:บดี)?|ศุกร์|เสาร์|อาทิตย์)|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
+_POLICY_DAY_RE = re.compile(
+    r"(?:"
+    rf"(?:ทุก|เฉพาะ|รอบ)\s*(?:{_WEEKDAY_CORE_RE})s?"
+    rf"|\b(?:every|on)\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)s?\b"
+    r"|(?:สัปดาห์|อาทิตย์|เดือน)ละ\s*\d*\s*ครั้ง"
+    r"|ทุก(?:สัปดาห์|สิ้นเดือน|ต้นเดือน)"
+    r"|(?:เข้า|จ่าย|โอน|คืน).{0,16}(?:ภายใน|ไม่เกิน)\s*\d+\s*(?:ชั่วโมง|ชม\.?|นาที|วัน(?:ทำการ)?|hours?|days?)"
+    r"|(?:ภายใน|ไม่เกิน)\s*\d+\s*(?:ชั่วโมง|ชม\.?|วันทำการ|hours?|days?).{0,12}(?:เข้า|จ่าย|โอน|คืน)"
+    r")",
+    re.IGNORECASE,
+)
+_POLICY_BARE_DAY_RE = re.compile(rf"(?:{_WEEKDAY_CORE_RE})", re.IGNORECASE)
+_POLICY_MINIMUM_RE = re.compile(
+    r"(?:"
+    r"(?:ไม่มี|ไม่จำกัด|ไม่ต้องมี)\s*ขั้นต่ำ"
+    r"|(?:ฝาก|ถอน|เติม|เปิดพอร์ต|เริ่มต้น)\s*ขั้นต่ำ"
+    r"|ขั้นต่ำ\s*(?:อยู่ที่|ประมาณ|คือ|เพียง|แค่)?\s*\d+"
+    r"|(?:ฝาก|เติม|โอน|ใช้|มี|เริ่ม|เริ่มต้น|เปิด(?:พอร์ต|บัญชี)?)\s*(?:แค่|เพียง|ประมาณ|อย่างน้อย)?\s*\d+(?:\s*[-–]\s*\d+)?\s*(?:ดอล(?:ลาร์)?|usd|บาท|thb|\$|เหรียญ)"
+    r"|\bno\s+minimum(?:\s+deposit|\s+withdrawal)?\b"
+    r"|\bminimum\s+(?:deposit|withdrawal)\b"
+    r")",
+    re.IGNORECASE,
+)
+_POLICY_FEE_RE = re.compile(
+    r"(?:"
+    r"(?:ไม่มี|ไม่เสีย|ไม่หัก|ไม่เก็บ|ไม่ต้องเสีย|ฟรี)\s*ค่าธรรมเนียม"
+    r"|ค่าธรรมเนียม\s*(?:อยู่ที่|ประมาณ|คือ|แค่)?\s*\d+"
+    r"|\b(?:no|zero|free|without)\s+fees?\b"
+    r")",
+    re.IGNORECASE,
+)
+_POLICY_CONDITION_RE = re.compile(
+    r"(?:"
+    r"ต้อง(?:เทรด|ถือออเดอร์|ถือไม้|เปิดออเดอร์|ปิดออเดอร์|ฝาก)\s*(?:อย่างน้อย|ขั้นต่ำ|เกิน|ครบ)\s*\d+"
+    r"|เงื่อนไขคือต้อง\s*(?:เทรด|ถือ|ฝาก|ปิด)"
+    r")",
+    re.IGNORECASE,
+)
+_POLICY_CLAIM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unverified_day", _POLICY_DAY_RE),
+    ("unverified_minimum", _POLICY_MINIMUM_RE),
+    ("unverified_fee", _POLICY_FEE_RE),
+    ("unverified_condition", _POLICY_CONDITION_RE),
+)
+_POLICY_CONTEXT_RE = re.compile(rf"(?:{_PAYOUT_VERB_RE}|รีเบต|รีเบท|rebate|เงินคืน|mywallet|กระเป๋า)", re.IGNORECASE)
+_QUESTION_END_RE = re.compile(r"(?:ไหม|มั้ย|หรือเปล่า|เหรอ|หรอ|\?)\s*(?:ครับ|ค่ะ|คะ|นะ|นะครับ)?\s*$")
+
+
+def _strip_approved_policy_lines(text: str) -> str:
+    out = str(text or "")
+    for line in APPROVED_POLICY_LINES:
+        out = out.replace(line, " ")
+    return out
+
+
+def find_unverified_policy_claims(
+    bubbles: Sequence[str] | str,
+    *,
+    customer_text: str = "",  # kept for signature compat; never skips confirming customer claims
+) -> list[str]:
+    """Detect outbound policy facts (payout day/SLA, minimum, fee, condition) not in approved allowlist."""
+    del customer_text
+    bubble_list = [bubbles] if isinstance(bubbles, str) else [str(b or "") for b in (bubbles or ())]
+    hits: list[str] = []
+    for raw_bubble in bubble_list:
+        bubble = _strip_approved_policy_lines(raw_bubble).strip()
+        if not bubble:
+            continue
+        is_q = bool(_QUESTION_END_RE.search(bubble))
+        has_payout_ctx = bool(_POLICY_CONTEXT_RE.search(bubble)) and bool(re.search(_PAYOUT_VERB_RE, bubble, re.IGNORECASE))
+        for label, pat in _POLICY_CLAIM_PATTERNS:
+            if label == "unverified_minimum" and is_q:
+                continue
+            for m in pat.finditer(bubble):
+                span = " ".join(m.group(0).split())
+                tag = f"{label}:{span}"
+                if tag not in hits:
+                    hits.append(tag)
+        # Bare weekday ("วันอังคาร") only counts when THIS SAME bubble states a payout/transfer schedule.
+        if has_payout_ctx and not is_q:
+            for m in _POLICY_BARE_DAY_RE.finditer(bubble):
+                span = " ".join(m.group(0).split())
+                if re.search(r"ตลาดปิด|วันหยุด|เปิดตลาด", bubble):
+                    continue
+                tag = f"unverified_day:{span}"
+                if tag not in hits and not any(h.startswith("unverified_day:") for h in hits):
+                    hits.append(tag)
+    return hits
 # Words after "code" / "โค้ด" that are normal prose labels, not partner codes.
 _PROSE_CODE_WORDS = frozenset({"mt4", "mt5", "xm", "exness", "usd", "thb", "lot", "lots", "vip", "ib"})
 
@@ -192,6 +293,13 @@ def format_fact_table(channel_slug: str) -> str:
             lines.append(f"  - {u} ({title[:70]})")
     if not tbl.partner_codes and not tbl.links and not tbl.video_urls:
         lines.append("- (ไม่มีรหัสหรือลิงก์สำหรับช่องนี้)")
+    lines.extend([
+        "- Verified policy facts (COS confirmed):",
+        f"  - XM (every channel): {VERIFIED_XM_PAYOUT_LINE}",
+        "  - Exness payout day/hour: NO approved day or hour -> escalate.",
+        "  - Broker unknown on payout day/hour: ask which broker first, state NO day.",
+        "  - Minimum deposit (XM & Exness): NO confirmed source -> ALWAYS escalate (never a number, never 'no minimum').",
+    ])
     return "\n".join(lines) + "\n"
 
 
@@ -288,6 +396,7 @@ def check_outbound_facts(
 
         prev_asked_code = bool(_CODE_PROMPT_TAIL_RE.search(stripped))
 
+    bad_policy_claims = find_unverified_policy_claims(bubble_list, customer_text=customer_text)
     if bad_urls:
         reasons.append(f"unverified_url:{','.join(bad_urls[:3])}")
     if bad_codes:
@@ -295,6 +404,8 @@ def check_outbound_facts(
     if bad_numbers:
         reasons.append(f"unverified_number:{','.join(bad_numbers[:3])}")
 
+    # Live gate safety (CTO review 2026-12-27): report `bad_policy_claims` without changing `ok`
+    # until live logs are reviewed. Replay scorer and apply_lunar_rules enforce them directly.
     ok = not (bad_urls or bad_codes or bad_numbers)
     return {
         "ok": ok,
@@ -303,6 +414,7 @@ def check_outbound_facts(
         "bad_urls": bad_urls,
         "bad_codes": bad_codes,
         "bad_numbers": bad_numbers,
+        "bad_policy_claims": bad_policy_claims,
         "reasons": reasons,
     }
 

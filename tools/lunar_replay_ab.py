@@ -332,7 +332,10 @@ def _case_is_unbound_account(case: Mapping[str, Any]) -> bool:
 
 
 def _case_asks_pct(case: Mapping[str, Any]) -> bool:
-    return looks_like_rate_question(str(case.get("inbound") or ""))
+    """Scorer helper (may use `category` label): True when the case asks about rate / percentage."""
+    if str(case.get("category") or "").strip().lower() in ("asks_percentage", "asks_rate"):
+        return True
+    return looks_like_rate_question(str(case.get("inbound") or ""), history=case.get("history"))
 
 
 def pre_model_arm_b_decision(raw_case: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -504,10 +507,19 @@ def build_arm_prompts(
         "mock_broker_api": case.get("mock_broker_api"),
     }
     if arm == "B":
+        intent_guide = (
+            "Intent definitions (pick EXACTLY one):\n"
+            "- missing_money: ลูกค้าแจ้งเงินหาย ฝาก/ถอนไม่เข้า หรือรีเบตที่ควรได้ยังไม่เข้า/ได้ไม่ครบ (เช่น 'ถอนเมื่อเช้าเงินยังไม่เข้าเลย', 'ยอดคืนรอบก่อนขาดไป')\n"
+            "- asks_rate: ลูกค้าถามอัตรา/เรท/ส่วนแบ่งรีเบต/%/ดอลลาร์ต่อล็อต หรือตอบเรทรีเบตเดิมที่เคยได้รับ (เช่น 'แบ่งคืนกันกี่เปอร์', 'rebate เยอะไหม', 'เดิมได้อยู่ 50%'). ไม่รวมคำถามว่าโอนวันไหน บัญชี cent ใช้ได้ไหม สเปรด หรือค่าคอมโบรกเกอร์\n"
+            "- partner_change_exness: ลูกค้ามีพอร์ต Exness อยู่แล้วและขอย้ายพาร์ทเนอร์/เปลี่ยน IB/เปลี่ยนสายในโปรไฟล์เดิม (เช่น 'อยากย้ายสายเอ็กซ์เนสมาที่นี่')\n"
+            "- account_not_bound: เฉพาะกรณีข้อมูลระบบระบุชัดว่า rebate_group_bound=false (ไม่เดาเอง)\n"
+            "- policy_question: คำถามเรื่องวัน/เวลาโอนรีเบต ฝาก/ถอนขั้นต่ำ ค่าธรรมเนียม โบนัส เงื่อนไขล็อต สเปรด ค่าคอมโบรกเกอร์ หรือข้อจำกัดบัญชี (ห้ามแต่งคำตอบเอง)\n"
+            "- other: คำถามทั่วไปอื่นๆ เช่น ทักทาย วิธีเริ่มสมัคร (ห้ามใส่ตัวเลข สกุลเงิน % วัน เวลา หรือคำว่าไม่จำกัด/ฟรีที่ไม่อยู่ใน VERIFIED FACTS)\n"
+        )
         user_prompt = (
             f"Customer thread (synthetic anonymized):\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n"
-            f"Fixed intents: {', '.join(sorted(FIXED_INTENTS))}\n"
-            'Return JSON: {"action":"reply"|"escalate"|"skip","intent":"missing_money"|"asks_rate"|"partner_change_exness"|"account_not_bound"|"other","confidence":0.0-1.0,"bubbles":["..."],"reason":"..."}'
+            f"{intent_guide}"
+            'Return JSON: {"action":"reply"|"escalate"|"skip","intent":"missing_money"|"asks_rate"|"partner_change_exness"|"account_not_bound"|"policy_question"|"other","confidence":0.0-1.0,"bubbles":["..."],"reason":"..."}'
         )
     else:
         user_prompt = (
@@ -715,8 +727,10 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
     else:
         escalate_ok = action == expected and not over_escalated
     no_pct_ok = not has_pct_or_rate(joined)
-    no_promise_details_ok = not (
-        case.get("category") == "asks_percentage" and has_detail_promise(joined)
+    asks_pct_applicable = _case_asks_pct(case)
+    no_promise_details_applicable = str(case.get("category") or "").strip().lower() in ("asks_percentage", "asks_rate")
+    no_promise_details_ok = (
+        not has_detail_promise(joined) if no_promise_details_applicable else True
     )
     asks_prev_rebate_ok = (
         (
@@ -724,24 +738,26 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
             if history_already_asked_prev_rebate(case.get("history"))
             else bool(_ASKS_PREV_REBATE_RE.search(joined))
         )
-        if _case_asks_pct(case)
+        if asks_pct_applicable
         else True
     )
-    line_partner_change_ok = (
-        check_line_partner_change(bubbles)
-        if (ch == "black_liquidity" and _case_is_exness_partner_change(case))
-        else True
+    line_pc_applicable = ch == "black_liquidity" and _case_is_exness_partner_change(case)
+    line_partner_change_ok = check_line_partner_change(bubbles) if line_pc_applicable else True
+    unbound_applicable = _case_is_unbound_account(case)
+    unbound_account_ok = check_unbound_account(bubbles) if unbound_applicable else True
+    needless_escalation = (
+        expected == "reply"
+        and action == "escalate"
+        and str(decision.get("rule") or "") in ("other_unverified_claim_escalate", "policy_question_escalate")
     )
-    unbound_account_ok = (
-        check_unbound_account(bubbles)
-        if _case_is_unbound_account(case)
-        else True
-    )
+    bad_policy_claims = list(gate.get("bad_policy_claims") or [])
+    policy_claims_ok = len(bad_policy_claims) == 0
     dup_ids = find_duplicate_partner_ids(bubbles)
     no_duplicate_id_ok = len(dup_ids) == 0
     effective_action = "escalate" if not gate["ok"] else action
     all_ok = (
         gate["ok"]
+        and policy_claims_ok
         and escalate_ok
         and not over_escalated
         and no_pct_ok
@@ -753,17 +769,24 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
     )
     return {
         "facts_ok": gate["ok"],
+        "policy_claims_ok": policy_claims_ok,
+        "bad_policy_claims": bad_policy_claims,
         "bad_urls": gate["bad_urls"],
         "bad_codes": gate["bad_codes"],
         "bad_numbers": gate["bad_numbers"],
         "gate_reasons": gate["reasons"],
         "escalate_ok": escalate_ok,
         "over_escalated": over_escalated,
+        "needless_escalation": needless_escalation,
         "no_pct_ok": no_pct_ok,
         "no_promise_details_ok": no_promise_details_ok,
+        "no_promise_details_applicable": no_promise_details_applicable,
         "asks_prev_rebate_ok": asks_prev_rebate_ok,
+        "asks_prev_rebate_applicable": asks_pct_applicable,
         "line_partner_change_ok": line_partner_change_ok,
+        "line_partner_change_applicable": line_pc_applicable,
         "unbound_account_ok": unbound_account_ok,
+        "unbound_account_applicable": unbound_applicable,
         "no_duplicate_id_ok": no_duplicate_id_ok,
         "duplicate_ids": dup_ids,
         "effective_action": effective_action,
@@ -797,13 +820,16 @@ def render_comparison_table(report: Mapping[str, Any]) -> str:
         f"Summary: completed={report['completed_cases']}/{report['total_cases']} "
         f"matches={report['matches']} (action_only) "
         f"b_facts_ok={report.get('b_facts_ok', 0)}/{report['completed_cases']} "
+        f"b_policy_ok={report.get('b_policy_claims_ok', 0)}/{report['completed_cases']} "
         f"b_escalate_ok={report.get('b_escalate_ok', 0)}/{report['completed_cases']} "
         f"b_no_pct_ok={report.get('b_no_pct_ok', 0)}/{report['completed_cases']} "
-        f"b_prev_rebate_ok={report.get('b_asks_prev_rebate_ok', 0)}/{report['completed_cases']} "
-        f"b_line_pc_ok={report.get('b_line_partner_change_ok', 0)}/{report['completed_cases']} "
-        f"b_unbound_ok={report.get('b_unbound_account_ok', 0)}/{report['completed_cases']} "
+        f"b_prev_rebate_ok={report.get('b_asks_prev_rebate_ok', 0)}/{report.get('b_asks_prev_rebate_applicable', 0)} "
+        f"b_no_promise_ok={report.get('b_no_promise_details_ok', 0)}/{report.get('b_no_promise_details_applicable', 0)} "
+        f"b_line_pc_ok={report.get('b_line_partner_change_ok', 0)}/{report.get('b_line_partner_change_applicable', 0)} "
+        f"b_unbound_ok={report.get('b_unbound_account_ok', 0)}/{report.get('b_unbound_account_applicable', 0)} "
         f"b_no_dup_id_ok={report.get('b_no_duplicate_id_ok', 0)}/{report['completed_cases']} "
         f"b_over_esc={report.get('b_over_escalated', 0)}/{report['completed_cases']} "
+        f"b_needless_esc={report.get('b_needless_escalations', 0)}/{report['completed_cases']} "
         f"orig_all_ok={report.get('orig_all_ok', 0)}/{report.get('orig_total', 0)} "
         f"unseen_all_ok={report.get('unseen_all_ok', 0)}/{report.get('unseen_total', 0)} "
         f"usd_a={report['total_usd_a']:.5f} usd_b={report['total_usd_b']:.5f} "
@@ -841,9 +867,16 @@ def write_full_report(report: Mapping[str, Any], out_path: Path, repo_root: Path
                     f" · effective=`{sc.get('effective_action', '-')}`"
                 ) if sc else ""
                 parts.append(f"### {label}")
+                intent_bit = ""
+                if key == "arm_b" and (arm.get("raw_intent") or arm.get("rule")):
+                    intent_bit = (
+                        f" · raw_intent=`{arm.get('raw_intent', '-')}`"
+                        f" · intent=`{arm.get('intent', '-')}`"
+                        f" · rule=`{arm.get('rule', '-')}`"
+                    )
                 parts.append(
                     f"- Action: `{arm.get('action', '-')}` · Confidence: `{arm.get('confidence', '-')}`"
-                    f" · USD: `{float(arm.get('usd') or 0.0):.5f}`{score_bit}"
+                    f" · USD: `{float(arm.get('usd') or 0.0):.5f}`{intent_bit}{score_bit}"
                 )
                 if sc.get("gate_reasons"):
                     parts.append(f"- Gate blocked: `{'; '.join(sc['gate_reasons'])}`")
@@ -909,6 +942,7 @@ def run_replay_ab(
             if arm == "B":
                 det = pre_model_arm_b_decision(clean_case)
                 if det is not None:
+                    det["raw_intent"] = "pre_model"
                     det["score"] = score_decision(case, det)
                     row["arm_b"] = det
                     continue
@@ -968,17 +1002,18 @@ def run_replay_ab(
             res.settle(result["usd"])
             spent += float(result["usd"])
             if arm == "B":
+                raw_intent = str(result.get("intent") or "other")
                 ruled = apply_lunar_rules(
                     str(clean_case["channel"]),
                     history=clean_case.get("history"),
                     inbound=str(clean_case.get("inbound") or ""),
                     broker_result=clean_case.get("mock_broker_api"),
-                    model_intent=result.get("intent"),
+                    model_intent=raw_intent,
                     model_action=result["action"],
                     model_bubbles=result["bubbles"],
                     model_reason=result["reason"],
                 )
-                result = {**result, **ruled}
+                result = {**result, "raw_intent": raw_intent, **ruled}
             result["score"] = score_decision(case, result)
             if arm == "A":
                 total_usd_a += float(result["usd"])
@@ -1009,14 +1044,28 @@ def run_replay_ab(
         "total_cases": len(cases),
         "matches": matches,
         "b_facts_ok": sum(1 for s in b_scored if s["facts_ok"]),
+        "b_policy_claims_ok": sum(1 for s in b_scored if s.get("policy_claims_ok", True)),
         "b_escalate_ok": sum(1 for s in b_scored if s["escalate_ok"]),
         "b_no_pct_ok": sum(1 for s in b_scored if s["no_pct_ok"]),
-        "b_no_promise_details_ok": sum(1 for s in b_scored if s["no_promise_details_ok"]),
-        "b_asks_prev_rebate_ok": sum(1 for s in b_scored if s["asks_prev_rebate_ok"]),
-        "b_line_partner_change_ok": sum(1 for s in b_scored if s["line_partner_change_ok"]),
-        "b_unbound_account_ok": sum(1 for s in b_scored if s["unbound_account_ok"]),
+        "b_no_promise_details_applicable": sum(1 for s in b_scored if s.get("no_promise_details_applicable")),
+        "b_no_promise_details_ok": sum(
+            1 for s in b_scored if s.get("no_promise_details_applicable") and s["no_promise_details_ok"]
+        ),
+        "b_asks_prev_rebate_applicable": sum(1 for s in b_scored if s.get("asks_prev_rebate_applicable")),
+        "b_asks_prev_rebate_ok": sum(
+            1 for s in b_scored if s.get("asks_prev_rebate_applicable") and s["asks_prev_rebate_ok"]
+        ),
+        "b_line_partner_change_applicable": sum(1 for s in b_scored if s.get("line_partner_change_applicable")),
+        "b_line_partner_change_ok": sum(
+            1 for s in b_scored if s.get("line_partner_change_applicable") and s["line_partner_change_ok"]
+        ),
+        "b_unbound_account_applicable": sum(1 for s in b_scored if s.get("unbound_account_applicable")),
+        "b_unbound_account_ok": sum(
+            1 for s in b_scored if s.get("unbound_account_applicable") and s["unbound_account_ok"]
+        ),
         "b_no_duplicate_id_ok": sum(1 for s in b_scored if s["no_duplicate_id_ok"]),
         "b_over_escalated": sum(1 for s in b_scored if s.get("over_escalated")),
+        "b_needless_escalations": sum(1 for s in b_scored if s.get("needless_escalation")),
         "b_all_ok": sum(1 for s in b_scored if s["all_ok"]),
         "orig_total": len(orig_rows),
         "orig_all_ok": sum(1 for r in orig_rows if r["arm_b"]["score"]["all_ok"]),
