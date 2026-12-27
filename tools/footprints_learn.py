@@ -26,7 +26,9 @@ PERCENTILE = 95.0
 MIN_MULT = 0.5
 MAX_MULT = 3.0
 METRICS = ("peak_ram_gb", "peak_cpu_cores", "peak_disk_gb")
-SUCCESS_STATUSES = ("done", "merged", "success", "completed")
+# Workers flip to 'review' right when they finish (while peak RAM is readable),
+# before merge_task/close_dev runs on a possibly exited process.
+SUCCESS_STATUSES = ("review", "done", "merged", "success", "completed")
 
 
 def percentile(values: list[float], p: float = PERCENTILE) -> float:

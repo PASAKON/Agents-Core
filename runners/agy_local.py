@@ -187,6 +187,14 @@ def run_agy_subprocess(
     return rc
 
 
+def _record_sample_safely(task: dict, status: str) -> None:
+    try:
+        from lib import job_samples
+        job_samples.record_sample({**task, "pid": task.get("pid") or os.getpid()}, status=status)
+    except Exception:  # noqa: BLE001 -- sample write must never affect the run
+        pass
+
+
 def run_agy_task(task: dict, worktree: str, prompt: str, role: str) -> int:
     """Execute an agy worker task in worktree and manage git lifecycle and status."""
     task_id = task.get("id") or ""
@@ -222,6 +230,7 @@ def run_agy_task(task: dict, worktree: str, prompt: str, role: str) -> int:
         prefix = f"agy produced no file changes (exit {exit_code})"
         report = f"{prefix}\n\n{tail}" if tail else prefix
         _update_status(task_id, "failed", report=report, actor=role)
+        _record_sample_safely(task, "failed")
         return 6
 
     # Otherwise commit
@@ -238,6 +247,7 @@ def run_agy_task(task: dict, worktree: str, prompt: str, role: str) -> int:
     if commit_res.returncode != 0:
         report = f"agy edited files but git commit failed:\n{commit_res.stderr[-2000:]}"
         _update_status(task_id, "failed", report=report, actor=role)
+        _record_sample_safely(task, "failed")
         return 7
 
     # Read REPORT.md
@@ -254,4 +264,5 @@ def run_agy_task(task: dict, worktree: str, prompt: str, role: str) -> int:
     tail = tail_log(log_path, 40)
     review_report = f"{report_text}\n\n--- agy log tail ---\n{tail}"
     _update_status(task_id, "review", report=review_report, actor=role)
+    _record_sample_safely(task, "review")
     return 0

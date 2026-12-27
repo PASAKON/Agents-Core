@@ -636,6 +636,11 @@ def check_task(task: dict) -> None:
             db.update_status(task_id, "review", report=report, actor="branch_poller")
             _log().info("task %s -> review (REPORT.md on %s)", task_id, branch)
             if local_run:
+                try:
+                    from lib import job_samples
+                    job_samples.record_for_task_id(task_id, status="review")
+                except Exception:  # noqa: BLE001 -- sample write must never affect polling
+                    pass
                 _maybe_close_finished_local_launcher(task_id, repo_path, branch)
             else:
                 _maybe_close_finished_remote_worker(task_id, repo_path, branch)

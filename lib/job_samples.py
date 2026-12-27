@@ -193,18 +193,20 @@ def record_sample(
         pid = task.get("pid")
         pid_int = int(pid) if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
 
+        job_kind = router.task_kind(task) or "default"
+        self_name = str(config.self_host() or "").strip().lower()
+        sample_host = str(host or task.get("host") or self_name).strip().lower()
+        if not sample_host:
+            return False
+
         ram = _finite_nonneg(peak_ram_gb)
-        if ram is None:
+        if ram is None and sample_host == self_name:
             ram = measure_peak_ram_gb(pid_int)
         cpu = _finite_nonneg(peak_cpu_cores)
         disk = _finite_nonneg(peak_disk_gb)
         if ram is None and cpu is None and disk is None:
             return False
 
-        job_kind = router.task_kind(task) or "default"
-        sample_host = str(host or task.get("host") or config.self_host() or "").strip().lower()
-        if not sample_host:
-            return False
         project = str(task.get("project") or "")
         sample_status = str(status or task.get("status") or "unknown").strip().lower() or "unknown"
         dur = _finite_nonneg(duration_s)
@@ -223,5 +225,27 @@ def record_sample(
                 (task_id, job_kind, sample_host, project, ram, cpu, disk, dur, sample_status, sampled_at),
             )
         return True
+    except Exception:  # noqa: BLE001 -- contract: never affect the job
+        return False
+
+
+def record_for_task_id(
+    task_id: str,
+    *,
+    status: str | None = None,
+    fallback_pid: int | None = None,
+    **kwargs,
+) -> bool:
+    """Fetch a task row by id and call record_sample(); never raises."""
+    try:
+        if not task_id:
+            return False
+        task = db.get_task(task_id)
+        if not isinstance(task, dict):
+            return False
+        row = dict(task)
+        if not row.get("pid") and fallback_pid is not None:
+            row["pid"] = fallback_pid
+        return record_sample(row, status=status, **kwargs)
     except Exception:  # noqa: BLE001 -- contract: never affect the job
         return False
