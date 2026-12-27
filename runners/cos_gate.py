@@ -568,12 +568,17 @@ def op_letter_status(req: dict, uid: int) -> dict:
         if not isinstance(done_payload, dict):
             continue
         if done_payload.get("request_id") == request_id:
-            return {
+            out = {
                 "request_id": request_id,
                 "done": True,
                 "letter_ok": bool(done_payload.get("ok")),
                 "reason": str(done_payload.get("reason") or ""),
             }
+            if done_payload.get("wake") in ("ok", "held", "failed"):
+                out["wake"] = done_payload["wake"]
+            if done_payload.get("wake_error"):
+                out["wake_error"] = str(done_payload["wake_error"])[:160]
+            return out
     return {
         "request_id": request_id,
         "done": False,

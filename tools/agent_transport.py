@@ -29,6 +29,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -579,6 +580,281 @@ def _notify_cto_stuck_room_once(
     return sent
 
 
+WAKE_RETRY_BACKOFF_S = (30, 90, 270)
+WAKE_RETRY_REALERT_COOLDOWN_S = 3600
+WAKE_RETRY_MAX_PER_TICK = 2
+_WAKE_LOCAL = threading.local()
+_SAFE_TARGET_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+
+
+def last_wake_error() -> str:
+    return str(getattr(_WAKE_LOCAL, "last_error", "") or "")
+
+
+def _set_last_wake_error(msg: str | None) -> None:
+    _WAKE_LOCAL.last_error = " ".join(str(msg or "").split())[:200]
+
+
+def _wake_retry_path(role: str, session_id: str, locks_dir: Path | None = None) -> Path | None:
+    r = str(role or "").strip()
+    s = str(session_id or "").strip()
+    if not _SAFE_TARGET_TOKEN_RE.fullmatch(r) or not _SAFE_TARGET_TOKEN_RE.fullmatch(s):
+        return None
+    base = locks_dir if locks_dir is not None else LOCKS_DIR
+    return base / f".wake-retry-{r}-{s}.json"
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    tmp.replace(path)
+
+
+def clear_wake_retry(role: str, session_id: str, *, locks_dir: Path | None = None) -> None:
+    path = _wake_retry_path(role, session_id, locks_dir)
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def record_wake_failure(
+    role: str,
+    session_id: str,
+    label: str,
+    *,
+    error: str = "",
+    locks_dir: Path | None = None,
+    now: float | None = None,
+) -> dict | None:
+    """Queue a bounded-backoff wake retry without ever re-depositing a letter."""
+    if getattr(_WAKE_LOCAL, "in_retry", False):
+        return None
+    path = _wake_retry_path(role, session_id, locks_dir)
+    if path is None:
+        return None
+    now_ts = time.time() if now is None else float(now)
+    clean_err = " ".join(str(error or "").split())[:200] or "wake failed"
+    clean_label = _safe_label(label)
+    try:
+        if path.is_file():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                if existing.get("alerted_cto") is True:
+                    alerted_at = float(existing.get("alerted_at") or existing.get("first_failed_at") or 0.0)
+                    if (now_ts - alerted_at) < WAKE_RETRY_REALERT_COOLDOWN_S:
+                        existing["last_error"] = clean_err
+                        existing["label"] = clean_label
+                        _write_json_atomic(path, existing)
+                        return existing
+                    # After 1h cooldown, a new failed wake starts a fresh retry round.
+                else:
+                    existing["last_error"] = clean_err
+                    existing["label"] = clean_label
+                    _write_json_atomic(path, existing)
+                    return existing
+    except (OSError, ValueError):
+        pass
+    rec = {
+        "role": role,
+        "sid": session_id,
+        "label": clean_label,
+        "attempts": 0,
+        "max_attempts": len(WAKE_RETRY_BACKOFF_S),
+        "first_failed_at": now_ts,
+        "next_retry_at": now_ts + WAKE_RETRY_BACKOFF_S[0],
+        "last_error": clean_err,
+        "alerted_cto": False,
+        "alerted_at": None,
+    }
+    try:
+        _write_json_atomic(path, rec)
+    except OSError:
+        return None
+    return rec
+
+
+def _notify_cto_wake_failed_once(
+    role: str,
+    session_id: str,
+    attempts: int,
+    last_error: str,
+    *,
+    locks_dir: Path | None = None,
+    sender_fn=None,
+) -> bool:
+    """Send ONE blocker letter to CTO after bounded wake retries are exhausted."""
+    subj = f"Wake failed after {attempts} retries: {role}-{session_id}"
+    body = (
+        f"Automatic wake retries for {role}-{session_id} failed {attempts} time(s) "
+        f"(last error: {last_error or 'unknown'}).\n"
+        "The original letter is already safely in the recipient mailbox (not duplicated). "
+        "Please check the target session and host load."
+    )
+    if sender_fn is not None:
+        return bool(sender_fn("cto", subj, body))
+    try:
+        from lib import mailbox
+        from tools import mail_wake
+        cto_sid = _active_session_id("cto", locks_dir)
+        if not cto_sid:
+            return False
+        mailbox.send("cto", cto_sid, body, "system", "wake-retry", kind="blocker", subject=subj)
+        try:
+            mail_wake.wake(f"cto-{cto_sid}", "WAKE-RETRY")
+        except Exception:
+            pass
+        return True
+    except Exception as exc:  # noqa: BLE001
+        try:
+            notify.info(f"[wake_retry] blocker alert failed: {type(exc).__name__}")
+        except Exception:
+            pass
+        return False
+
+
+def _has_unread_letters(role: str, sid: str, *, inbox_root: Path | None = None) -> bool | None:
+    """Return True if unread letters exist, False if empty (already read), None if unreadable."""
+    try:
+        from lib import mailbox
+        letters = mailbox.peek(role, sid, root=inbox_root) if inbox_root is not None else mailbox.peek(role, sid)
+        return bool(letters)
+    except Exception:  # noqa: BLE001 -- unreadable mailbox retries normally
+        return None
+
+
+def process_wake_retries(
+    *,
+    locks_dir: Path | None = None,
+    inbox_root: Path | None = None,
+    now: float | None = None,
+    max_per_tick: int = WAKE_RETRY_MAX_PER_TICK,
+    wake_fn=None,
+    alert_fn=None,
+    has_unread_fn=None,
+) -> list[dict]:
+    """Retry due failed wakes with bounded backoff (oldest next_retry_at first, capped per tick);
+    skip and clear if recipient inbox is already empty; send ONE CTO blocker on exhaustion."""
+    base = locks_dir if locks_dir is not None else LOCKS_DIR
+    if not base.is_dir():
+        return []
+    now_ts = time.time() if now is None else float(now)
+    due: list[tuple[float, Path, dict]] = []
+    for path in sorted(base.glob(".wake-retry-*.json")):
+        try:
+            rec = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or rec.get("alerted_cto") is True:
+            continue
+        role = str(rec.get("role") or "")
+        sid = str(rec.get("sid") or "")
+        if not role or not sid:
+            continue
+        next_at = float(rec.get("next_retry_at") or 0.0)
+        if now_ts < next_at:
+            continue
+        due.append((next_at, path, rec))
+    due.sort(key=lambda item: (item[0], str(item[1])))
+
+    outcomes: list[dict] = []
+    wakes_attempted = 0
+    cap = max(1, int(max_per_tick))
+    for _next_at, path, rec in due:
+        role = str(rec.get("role") or "")
+        sid = str(rec.get("sid") or "")
+        label = str(rec.get("label") or "MAIL")
+
+        # Skip retry if the recipient already read the letter (e.g., timed-out send actually queued).
+        unread = (
+            has_unread_fn(role, sid)
+            if has_unread_fn is not None
+            else _has_unread_letters(role, sid, inbox_root=inbox_root)
+        )
+        if unread is False:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                notify.info(f"[wake_retry] cleared (inbox empty): {role}-{sid}")
+            except Exception:
+                pass
+            outcomes.append({"target": f"{role}-{sid}", "outcome": "cleared_empty", "attempts": int(rec.get("attempts") or 0), "error": "", "alerted_cto": False})
+            continue
+
+        if wakes_attempted >= cap:
+            break
+        wakes_attempted += 1
+
+        _WAKE_LOCAL.in_retry = True
+        _set_last_wake_error("")
+        try:
+            if wake_fn is not None:
+                ok = bool(wake_fn(role, sid, label))
+            elif role == PM_ROLE:
+                ok = bool(paseo_wake(role, sid, label, "wake_retry"))
+            else:
+                from tools import send_to_cxo
+                ok = bool(send_to_cxo.attempt_wake(role, sid, label))
+        except Exception as exc:  # noqa: BLE001
+            _set_last_wake_error(f"{type(exc).__name__}: {str(exc)[:120]}")
+            ok = False
+        finally:
+            _WAKE_LOCAL.in_retry = False
+
+        attempts = int(rec.get("attempts") or 0) + 1
+        max_attempts = max(1, int(rec.get("max_attempts") or len(WAKE_RETRY_BACKOFF_S)))
+        if ok:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                notify.info(f"[wake_retry] recovered: {role}-{sid} after {attempts} retry(ies)")
+            except Exception:
+                pass
+            outcomes.append({"target": f"{role}-{sid}", "outcome": "recovered", "attempts": attempts, "error": "", "alerted_cto": False})
+            continue
+
+        err = last_wake_error() or str(rec.get("last_error") or "wake failed")
+        rec["attempts"] = attempts
+        rec["last_error"] = err
+        if attempts >= max_attempts:
+            alerted = _notify_cto_wake_failed_once(
+                role, sid, attempts, err, locks_dir=base, sender_fn=alert_fn
+            )
+            rec["alerted_cto"] = alerted
+            rec["alerted_at"] = now_ts if alerted else None
+            rec["next_retry_at"] = now_ts + WAKE_RETRY_BACKOFF_S[-1]
+            try:
+                _write_json_atomic(path, rec)
+            except OSError:
+                pass
+            try:
+                notify.info(f"[wake_retry] exhausted ({attempts}/{max_attempts}): {role}-{sid}: {err}; alerted_cto={alerted}")
+            except Exception:
+                pass
+            outcomes.append({"target": f"{role}-{sid}", "outcome": "exhausted", "attempts": attempts, "error": err, "alerted_cto": alerted})
+        else:
+            delay = WAKE_RETRY_BACKOFF_S[min(attempts, len(WAKE_RETRY_BACKOFF_S) - 1)]
+            rec["next_retry_at"] = now_ts + delay
+            try:
+                _write_json_atomic(path, rec)
+            except OSError:
+                pass
+            try:
+                notify.info(f"[wake_retry] retry {attempts}/{max_attempts} failed: {role}-{sid}: {err} (next in {delay}s)")
+            except Exception:
+                pass
+            outcomes.append({"target": f"{role}-{sid}", "outcome": "retrying", "attempts": attempts, "error": err, "alerted_cto": False})
+    return outcomes
+
+
 def paseo_wake(role: str, session_id: str, label: str, log_prefix: str) -> bool | None:
     """The wake of a session that runs inside Paseo: it has no pane, so the marker
     is queued in its chat. None for every other session (no claim file, nothing is
@@ -591,6 +867,7 @@ def paseo_wake(role: str, session_id: str, label: str, log_prefix: str) -> bool 
     msg = _WAKE_MARKER_TEMPLATE.format(label=_safe_label(label))
     stuck_since: str | None = None
     aid: str | None = None
+    wake_err: str | None = None
     try:
         from tools import paseo_ph  # noqa: PLC0415
         # Respect tests that monkeypatch paseo_ph.wake directly.
@@ -601,21 +878,32 @@ def paseo_wake(role: str, session_id: str, label: str, log_prefix: str) -> bool 
             woke = bool(detail.get("woke"))
             stuck_since = detail.get("stuck_since")
             aid = detail.get("agent_id")
+            wake_err = detail.get("error")
         else:
             woke = paseo_ph.wake(session_id, msg, role=role)
+            if woke is False:
+                wake_err = "paseo wake returned False"
     except Exception:  # noqa: BLE001
         return None
     if woke is not None:
         try:
             if woke and stuck_since:
+                _set_last_wake_error("")
+                clear_wake_retry(role, session_id)
                 notify.info(
                     f"[{log_prefix}] queued, room looks stuck since {stuck_since}: {role}-{session_id}"
                 )
                 _notify_cto_stuck_room_once(role, session_id, aid, stuck_since)
+            elif woke:
+                _set_last_wake_error("")
+                clear_wake_retry(role, session_id)
+                _clear_stuck_room_alert(role, session_id)
+                notify.info(f"[{log_prefix}] wake succeeded (paseo): {role}-{session_id}")
             else:
-                if woke:
-                    _clear_stuck_room_alert(role, session_id)
-                notify.info(f"[{log_prefix}] wake {'succeeded' if woke else 'failed'} (paseo): {role}-{session_id}")
+                err_txt = " ".join(str(wake_err or "paseo send failed").split())[:200]
+                _set_last_wake_error(err_txt)
+                notify.info(f"[{log_prefix}] wake failed (paseo): {role}-{session_id}: {err_txt}")
+                record_wake_failure(role, session_id, label, error=err_txt)
         except Exception:
             pass
     return woke

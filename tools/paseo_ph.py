@@ -72,7 +72,7 @@ def _cli() -> str:
     return str(home().parent / "app/node_modules/.bin/paseo")
 
 
-def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
+def _run_detail(*args: str, timeout: float = 20) -> tuple[subprocess.CompletedProcess | None, str | None]:
     env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
     cli = _cli()
     if _is_nt():
@@ -97,11 +97,23 @@ def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
     try:
         n = 1 if args[0] == "run" else 2  # --home goes right after the subcommand
         # The CLI writes UTF-8. Windows would decode it as cp1252, and one Thai byte leaves stdout None.
-        return subprocess.run([*cmd_prefix, *args[:n], "--home", str(home()), *args[n:]],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout, env=env)
-    except (OSError, subprocess.SubprocessError):
-        return None
+        return (
+            subprocess.run([*cmd_prefix, *args[:n], "--home", str(home()), *args[n:]],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, env=env),
+            None,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"timeout after {timeout:g}s"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"{type(exc).__name__}: {' '.join(str(exc).split())[:120]}"
+
+
+def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
+    return _run_detail(*args, timeout=timeout)[0]
+
+
+_DEFAULT_RUN = _run
 
 
 def _json(text: str):
@@ -294,6 +306,12 @@ def wake_detail(
 
     Returns None when not a Paseo session. Never reloads or restarts the room.
     """
+    def _call_run(*args: str, timeout: float = 20) -> tuple[subprocess.CompletedProcess | None, str | None]:
+        if _run is _DEFAULT_RUN:
+            return _run_detail(*args, timeout=timeout)
+        res = _run(*args, timeout=timeout)
+        return res, (None if res is not None else f"command returned None (timeout>{timeout:g}s or spawn error)")
+
     claim = read_claim(sid, locks_dir, role)
     if claim is None:
         return None
@@ -304,7 +322,7 @@ def wake_detail(
         found = _find_by_label(sid)
         is_alive = found is None or bool(found)
     else:
-        r_insp = _run("agent", "inspect", claim, "--json")
+        r_insp, _ = _call_run("agent", "inspect", claim, "--json")
         if r_insp is None:
             is_alive = True
         elif r_insp.returncode == 0:
@@ -322,13 +340,22 @@ def wake_detail(
         return None
     aid = agent_id(sid, locks_dir, role)
     if aid is None:
-        return {"woke": False, "stuck_since": None, "agent_id": None}
+        return {"woke": False, "stuck_since": None, "agent_id": None, "error": "missing agent_id"}
     stuck_since = check_room_stall(info, now=now)
-    r = _run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
+    r, run_err = _call_run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
+    woke = r is not None and r.returncode == 0
+    error: str | None = None
+    if not woke:
+        if r is None:
+            error = run_err or "paseo agent send returned None"
+        else:
+            tail = " ".join(str(r.stderr or r.stdout or "").split())[:160]
+            error = f"rc={r.returncode}: {tail}" if tail else f"rc={r.returncode}"
     return {
-        "woke": r is not None and r.returncode == 0,
+        "woke": woke,
         "stuck_since": stuck_since,
         "agent_id": aid,
+        "error": error,
     }
 
 
