@@ -78,7 +78,10 @@ def test_stdlib_yaml_fallback_matches_real_config() -> None:
     assert parsed["pools"]["usd"]["month_cap"] == 80.0
     assert parsed["pools"]["flow_credits"]["month_cap"] == 25000.0
     assert parsed["pools"]["elevenlabs_chars"]["month_cap"] == 40000.0
-    assert parsed["pools"]["colab_cu"]["month_cap"] == 0.0
+    # Opened per approved job and closed again, so compare with the file instead of a fixed number.
+    yaml = pytest.importorskip("yaml")
+    real = yaml.safe_load(real_cfg.read_text(encoding="utf-8"))
+    assert parsed["pools"]["colab_cu"]["month_cap"] == real["pools"]["colab_cu"]["month_cap"]
 
 
 def test_ask_run_build_spend_injects_live_budget_and_prepends_user_budget(tmp_path: Path) -> None:
