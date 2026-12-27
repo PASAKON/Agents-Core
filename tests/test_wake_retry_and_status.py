@@ -245,10 +245,19 @@ def test_wake_for_letter_reports_ok_held_failed(monkeypatch: pytest.MonkeyPatch)
     assert send_to_cxo.wake_for_letter("cfo", "c88f28f3", "COO", "urgent", "ask") is True
     assert send_to_cxo.last_wake_status() == ("ok", "")
 
-    monkeypatch.setattr(send_to_cxo, "_attempt_wake", lambda *a, **kw: False)
-    agent_transport._set_last_wake_error("timeout after 20s")
+    def _fail_wake(*_a: Any, **_kw: Any) -> bool:
+        agent_transport._set_last_wake_error("timeout after 20s")
+        return False
+
+    monkeypatch.setattr(send_to_cxo, "_attempt_wake", _fail_wake)
     assert send_to_cxo.wake_for_letter("cfo", "c88f28f3", "COO", "urgent", "ask") is False
     assert send_to_cxo.last_wake_status() == ("failed", "timeout after 20s")
+
+    # Stale Paseo error must NOT leak onto a tmux wake failure that writes no last_wake_error
+    agent_transport._set_last_wake_error("stale paseo error")
+    monkeypatch.setattr(send_to_cxo, "_attempt_wake", lambda *a, **kw: False)
+    assert send_to_cxo.wake_for_letter("cfo", "c88f28f3", "COO", "urgent", "ask") is False
+    assert send_to_cxo.last_wake_status() == ("failed", "wake failed")
 
 
 def test_coo_letter_done_and_letter_status_expose_wake_field(monkeypatch: pytest.MonkeyPatch) -> None:

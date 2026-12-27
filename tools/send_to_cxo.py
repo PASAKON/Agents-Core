@@ -467,6 +467,7 @@ def wake_for_letter(role: str, session_id: str, label: str, prio: str = "normal"
                 return None
         except Exception:
             pass
+    agent_transport._set_last_wake_error("")
     woke = _attempt_wake(role, session_id, label)
     if woke:
         _set_last_wake_status("ok", "")

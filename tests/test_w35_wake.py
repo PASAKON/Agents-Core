@@ -186,11 +186,7 @@ def test_nothing_in_python_registers_the_wake_task():
 # line types `_safe_label(label)`, so a sender's label can carry no CR or bracket
 # into a pane. That one line is the only change. Was
 # 57f3750deaf1475da905c867b6e049025dbdf39073815208caa596b9b8f50d5f.
-# Re-pinned 2026-12-28 (wake retry, PR #1281): additive only. attempt_wake records
-# the error, queues a bounded retry on a failure and clears it on a success; the
-# keys typed and the bool returned are unchanged. Was
-# ad3f00dd37a00ef378553c9213fe525997fcb4b3bf7f26317a95a9137073804f.
-_ATTEMPT_WAKE_POSIX_SHA = "7fd90e94c964c2e2329f524c6b67923b954c6dc5a57cbe445725cbe56e319f6c"
+_ATTEMPT_WAKE_POSIX_SHA = "ad3f00dd37a00ef378553c9213fe525997fcb4b3bf7f26317a95a9137073804f"
 # Re-pinned 2026-10-14 (wake screen gate): _wake_tmux_send reads the pane before
 # the typing and before each Enter and raises WakeHeld over a choice prompt, a
 # draft or a failed capture; the type / 0.4 / Enter / 0.3 / Enter sequence is

@@ -950,7 +950,6 @@ def attempt_wake(session: str | None, label: str, log_prefix: str, *,
     # end W3.5 win32 branch
     try:
         if not tmux_session.has_session(session):
-            _set_last_wake_error("no live session")
             try:
                 notify.info(f"[{log_prefix}] wake skipped (no live session): {session}")
             except Exception:
@@ -962,21 +961,12 @@ def attempt_wake(session: str | None, label: str, log_prefix: str, *,
             pass
         marker = _WAKE_MARKER_TEMPLATE.format(label=_safe_label(label))
         send_fn(session, marker)
-        _set_last_wake_error("")
-        m_ok = session_name.ROLE_RE.match(session or "")
-        if m_ok:
-            clear_wake_retry(m_ok.group(1), m_ok.group(2))
         try:
             notify.info(f"[{log_prefix}] wake succeeded: {session}")
         except Exception:
             pass
         return True
     except Exception as e:
-        err_txt = f"{type(e).__name__}: {str(e)[:160]}"
-        _set_last_wake_error(err_txt)
-        m_fail = session_name.ROLE_RE.match(session or "")
-        if m_fail:
-            record_wake_failure(m_fail.group(1), m_fail.group(2), label, error=err_txt)
         try:
             notify.info(f"[{log_prefix}] wake failed: {session}: {e}")
         except Exception:
