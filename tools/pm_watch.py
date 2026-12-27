@@ -558,9 +558,14 @@ def _default_waker(tab_info: Mapping[str, Any], message: str) -> dict[str, Any]:
     aid = str(tab_info.get("agent_id") or "").strip()
     if not aid:
         return {"woke": False, "error": "missing agent_id"}
-    res = _default_paseo_run("agent", "send", aid, message, timeout=30)
+    # Without --no-wait the CLI returns only when the PM's whole turn ends, so a delivered wake timed out
+    # at 30 s, was logged as wake_failed and was sent again 15 min later. Same flags as paseo_ph.wake().
+    res = _default_paseo_run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", message, timeout=30)
     ok = res is not None and res.returncode == 0
-    return {"woke": ok, "agent_id": aid, "rc": getattr(res, "returncode", None)}
+    out = {"woke": ok, "agent_id": aid, "rc": getattr(res, "returncode", None)}
+    if not ok:
+        out["error"] = f"paseo agent send rc={out['rc']}" if res is not None else "paseo agent send timed out or did not start"
+    return out
 
 
 def run_tick(
