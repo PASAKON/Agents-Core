@@ -1,0 +1,896 @@
+#!/usr/bin/env python3
+"""G2-S1: One-command, resumable video breakdown pipe (approved G1 stack, $0 cash).
+
+Wraps the G1-approved engines without touching third-party repos or paid APIs:
+  - Cuts: TransNetV2 on winbox CPU (BELOW_NORMAL, unchanged G1 settings).
+  - Speech: faster-whisper large-v3 int8 vad_filter=False, NO initial_prompt.
+  - Camera move + loudness: lightweight single-threaded OpenCV Farneback + ffmpeg ebur128.
+  - Text: EasyOCR 1 fps + locked subtitle-band v2 (always flagged "unverified").
+  - SFX / layers: explicitly printed "not measured" (never 0, never guessed).
+  - Outputs: breakdown.json, shot_summary.tsv, retention_map.csv (21 cols),
+    retention_summary.json, EDIT-BRIEF.md (measured facts only, usable blind).
+
+Failure & resume contract:
+  - Each stage records status in <out>/state.json keyed by source_sha256.
+  - Re-running skips every stage already marked ok for the same clip hash.
+  - Any stage that fails prints "PART <name>: FAILED (<reason>)" and exits non-zero.
+    There are never silent gaps or fabricated fallbacks.
+  - Duration guard (+-2.0 s) across probe, cuts, speech, and retention fails loudly
+    before writing retention_map.csv or shot_summary.tsv.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools import video_breakdown_g1 as g1  # noqa: E402
+
+SCHEMA_VERSION = "g2.s1"
+DURATION_TOL_S = 2.0
+ALL_STAGES = ("probe", "cuts", "speech", "camera_loudness", "subtitle_band", "duration_guard", "outputs")
+
+# Exact 21 columns: 17 CGO (RETENTION-MAP-SPEC-92.md) + 4 CMO (plan v3.3 §4).
+RETENTION_MAP_COLS = (
+    "platform",
+    "channel",
+    "video_id",
+    "duration_s",
+    "t_s",
+    "retention_pct",
+    "delta_1s_pct",
+    "rel_retention",
+    "retention_source",
+    "drop_flag",
+    "transcript_text",
+    "audio_event",
+    "visual_beat",
+    "edit_event",
+    "shot_id",
+    "on_screen_text",
+    "ab_zone",
+    "preset_id",
+    "layout_template",
+    "sfx_name",
+    "hook_type",
+)
+
+WINBOX_HOST = "winbox"
+WINBOX_PY = r"C:\Users\passg\g1-cpu-proof\venv\Scripts\python.exe"
+WINBOX_JOB = r"C:\Users\passg\g1-cpu-proof\g2_job"
+
+# Self-contained single-clip winbox worker (BELOW_NORMAL, OMP_NUM_THREADS=4, zero MT5 touch).
+REMOTE_SINGLE_WORKER = r'''
+import ctypes, gc, json, os, shutil, subprocess, sys, time
+from pathlib import Path
+import numpy as np
+
+ROOT = Path(r"C:\Users\passg\g1-cpu-proof")
+JOB = Path(__file__).resolve().parent
+LOW = 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS
+
+os.environ.update({
+    "PYTHONUTF8": "1",
+    "OMP_NUM_THREADS": "4",
+    "MKL_NUM_THREADS": "4",
+    "HF_HOME": str(ROOT / "cache" / "hf"),
+    "TORCH_HOME": str(ROOT / "cache" / "torch"),
+    "EASYOCR_MODULE_PATH": str(ROOT / "cache" / "ocr"),
+    "NUMBA_CACHE_DIR": str(ROOT / "cache" / "numba"),
+    "PATH": str(ROOT / "venv" / "Scripts") + os.pathsep + os.environ.get("PATH", ""),
+})
+try:
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), LOW)
+except Exception:
+    pass
+
+
+class MEM(ctypes.Structure):
+    _fields_ = [("len", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+        (n, ctypes.c_ulonglong) for n in ("tot", "avail", "tp", "ap", "tv", "av", "ae")
+    ]
+
+
+def gate(label, min_ram_gb=3.0, max_disk_pct=88.0):
+    m = MEM()
+    m.len = ctypes.sizeof(m)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    d = shutil.disk_usage(ROOT)
+    ram_gb = m.avail / 2**30
+    disk_pct = 100.0 * d.used / d.total
+    print(f"[gate {label}] ram_free={ram_gb:.2f} GB disk={disk_pct:.1f}%", flush=True)
+    if ram_gb < min_ram_gb or disk_pct > max_disk_pct:
+        sys.exit(f"STOP: host too full ram={ram_gb:.2f} GB disk={disk_pct:.1f}%")
+
+
+def run_cuts(clip: Path, out: Path):
+    import cv2, torch
+    from transnetv2_pytorch import TransNetV2
+    gate("cuts")
+    torch.set_num_threads(4)
+    cap = cv2.VideoCapture(str(clip))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    dur_s = (n_frames / fps) if fps > 0 else 0.0
+    cap.release()
+    t0 = time.monotonic()
+    tn = TransNetV2().cpu().eval()
+    _, single, _ = tn.predict_video(str(clip))
+    single_np = single.cpu().detach().numpy() if hasattr(single, "cpu") else single
+    scenes = tn.predictions_to_scenes(single_np)
+    cuts = [round(float(s[0]) / fps, 3) for s in scenes[1:]]
+    res = {"ok": True, "engine": "transnetv2_cpu", "fps": round(fps, 3), "duration_s": round(dur_s, 3), "cuts": cuts, "runtime_min": round((time.monotonic() - t0) / 60.0, 3)}
+    out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    del tn
+    gc.collect()
+
+
+def run_speech(clip: Path, out: Path):
+    from faster_whisper import WhisperModel
+    gate("speech", min_ram_gb=4.0)
+    dur_out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(clip)],
+        text=True,
+    ).strip()
+    dur_s = float(dur_out) if dur_out else 0.0
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-threads", "4", "-i", str(clip),
+         "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+        capture_output=True, check=True,
+    ).stdout
+    audio = np.frombuffer(raw, dtype=np.float32).copy()
+    t0 = time.monotonic()
+    model = WhisperModel("large-v3", device="cpu", compute_type="int8", cpu_threads=4)
+    segments, _info = model.transcribe(audio, language="th", vad_filter=False, beam_size=5, word_timestamps=False)
+    segs = [{"start_s": round(float(s.start), 3), "end_s": round(float(s.end), 3), "text": (s.text or "").strip()} for s in segments]
+    res = {"ok": True, "model": "large-v3", "compute_type": "int8", "vad_filter": False, "duration_s": round(dur_s, 3), "segs": segs, "runtime_min": round((time.monotonic() - t0) / 60.0, 3)}
+    out.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    del model
+    gc.collect()
+
+
+def run_ocr(clip: Path, out: Path, sample_fps: float = 1.0):
+    import cv2, easyocr
+    gate("ocr")
+    t0 = time.monotonic()
+    cap = cv2.VideoCapture(str(clip))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    step = max(1, int(round(fps / sample_fps)))
+    ocr = easyocr.Reader(["th", "en"], gpu=False)
+    boxes = []
+    idx = 0
+    while True:
+        ok, fr = cap.read()
+        if not ok:
+            break
+        if idx % step == 0:
+            t = round(idx / fps, 3)
+            h, w = fr.shape[:2]
+            if w > 540:
+                nh = max(2, int(round(h * 540.0 / w)))
+                fr = cv2.resize(fr, (540, nh))
+                h, w = fr.shape[:2]
+            for box, txt, conf in ocr.readtext(fr, detail=1):
+                s = txt.strip()
+                if s:
+                    xs = [float(q[0]) / w for q in box]
+                    ys = [float(q[1]) / h for q in box]
+                    boxes.append({"t": t, "box": [round(v, 3) for v in (min(xs), min(ys), max(xs), max(ys))], "text": s[:200], "conf": round(float(conf), 3)})
+        idx += 1
+    cap.release()
+    out.write_text(json.dumps({"boxes": boxes, "runtime_min": round((time.monotonic() - t0) / 60.0, 3)}, ensure_ascii=False), encoding="utf-8")
+
+
+def run_reenc_cuts(clip: Path, out: Path):
+    gate("reenc_cuts")
+    reenc = JOB / "clip_reenc.mp4"
+    t0 = time.monotonic()
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-nostdin", "-hide_banner", "-v", "error",
+            "-threads", "4", "-filter_threads", "4",
+            "-protocol_whitelist", "file,pipe",
+            "-i", str(clip),
+            "-vf", "fps=30,scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-fps_mode", "cfr",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "28", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+            "-movflags", "+faststart",
+            str(reenc),
+        ],
+        check=True,
+    )
+    reenc_min = round((time.monotonic() - t0) / 60.0, 3)
+    run_cuts(reenc, out)
+    res = json.loads(out.read_text(encoding="utf-8"))
+    res["reencode_min"] = reenc_min
+    res["reencode_crf"] = 28
+    out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    reenc.unlink(missing_ok=True)
+
+
+def main():
+    mode = sys.argv[1]
+    clip = JOB / "clip.mp4"
+    out = JOB / f"{mode}.json"
+    if mode == "cuts":
+        run_cuts(clip, out)
+    elif mode == "reenc_cuts":
+        run_reenc_cuts(clip, out)
+    elif mode == "speech":
+        run_speech(clip, out)
+    elif mode == "ocr":
+        run_ocr(clip, out, float(sys.argv[2]) if len(sys.argv) > 2 else 1.0)
+    else:
+        sys.exit(f"unknown mode: {mode}")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def _load_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _probe_video(clip: Path) -> dict[str, Any]:
+    raw = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+            "-show_entries", "format=duration:stream=index,codec_type,width,height,r_frame_rate,avg_frame_rate",
+            "-of", "json", str(clip),
+        ],
+        text=True,
+    )
+    info = json.loads(raw)
+    streams = info.get("streams") or []
+    vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not vstream:
+        raise RuntimeError("no video stream found")
+    fr = vstream.get("avg_frame_rate") or vstream.get("r_frame_rate") or "30/1"
+    num, den = (int(x) for x in fr.split("/")) if "/" in fr else (int(fr), 1)
+    fps = (num / den) if den else 30.0
+    dur = float((info.get("format") or {}).get("duration") or 0.0)
+    if dur <= 0:
+        raise RuntimeError("invalid video duration <= 0")
+    return {
+        "duration_s": round(dur, 3),
+        "fps": round(fps, 3),
+        "width": int(vstream.get("width") or 0),
+        "height": int(vstream.get("height") or 0),
+        "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+        "source_sha256": g1.sha256_file(clip),
+    }
+
+
+def _load_state(state_path: Path, source_sha256: str) -> dict[str, Any]:
+    if state_path.is_file():
+        st = _load_json(state_path)
+        if st.get("source_sha256") == source_sha256:
+            return st
+    return {"schema_version": SCHEMA_VERSION, "source_sha256": source_sha256, "parts": {}}
+
+
+def _part_ok(state: dict[str, Any], name: str, required_file: Path | None = None) -> bool:
+    info = (state.get("parts") or {}).get(name) or {}
+    if info.get("status") != "ok":
+        return False
+    if required_file is not None and not required_file.is_file():
+        return False
+    return True
+
+
+def _mark_part(state: dict[str, Any], state_path: Path, name: str, status: str, *, runtime_min: float = 0.0, detail: str = "") -> None:
+    state.setdefault("parts", {})[name] = {
+        "status": status,
+        "runtime_min": round(float(runtime_min), 4),
+        "detail": detail,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    _save_json(state_path, state)
+
+
+def _run_winbox_mode(clip: Path, mode: str, dst_json: Path, *, extra_arg: str = "") -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as td:
+        worker_py = Path(td) / "g2_worker.py"
+        worker_py.write_text(REMOTE_SINGLE_WORKER, encoding="utf-8")
+        if subprocess.run(["ssh", "-o", "ConnectTimeout=15", WINBOX_HOST, f'if not exist "{WINBOX_JOB}" mkdir "{WINBOX_JOB}"'], check=False).returncode != 0:
+            raise RuntimeError(f"ssh mkdir {WINBOX_JOB} failed")
+        scp_dir = f"{WINBOX_HOST}:C:/Users/passg/g1-cpu-proof/g2_job/"
+        for src, name in [(worker_py, "g2_worker.py"), (clip, "clip.mp4")]:
+            if subprocess.run(["scp", "-q", str(src), scp_dir + name], check=False).returncode != 0:
+                raise RuntimeError(f"scp {name} failed")
+        try:
+            arg_tail = f" {extra_arg}" if extra_arg else ""
+            r = subprocess.run(
+                ["ssh", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", WINBOX_HOST,
+                 f'set PYTHONUTF8=1&& "{WINBOX_PY}" "{WINBOX_JOB}\\g2_worker.py" {mode}{arg_tail}'],
+                check=False, timeout=1800,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(f"winbox {mode} failed rc={r.returncode}")
+            if subprocess.run(["scp", "-q", scp_dir + f"{mode}.json", str(dst_json)], check=False).returncode != 0:
+                raise RuntimeError(f"scp {mode}.json failed")
+        finally:
+            subprocess.run(["ssh", "-o", "ConnectTimeout=15", WINBOX_HOST, f'del /Q "{WINBOX_JOB}\\clip.mp4" 2>nul'], check=False)
+    return _load_json(dst_json)
+
+
+def _ab_zone(t_s: int, duration_s: float) -> str:
+    if t_s < 3:
+        return "hook_0_3s"
+    if t_s < 6:
+        return "bridge_3_5s"
+    if t_s < 11:
+        return "prove_6_10s"
+    if duration_s > 0 and t_s >= max(11, int(math.floor(duration_s)) - 15):
+        return "close_tail"
+    if t_s < 46:
+        return "body_11_45s"
+    if t_s < 76:
+        return "mid_46_75s"
+    return "body_76_plus"
+
+
+def _drop_flag(t_s: int, delta_1s: float | None) -> str:
+    if delta_1s is None:
+        return ""
+    if 1 <= t_s <= 3 and delta_1s <= -15.0:
+        return "KILL_DROP"
+    if 4 <= t_s <= 10 and delta_1s <= -5.0:
+        return "KILL_DROP"
+    if delta_1s <= -5.0:
+        return "WARN_DROP"
+    return "STEADY"
+
+
+def _load_retention_entry(
+    retention_pull: Path | None,
+    video_id: str,
+) -> dict[str, Any] | None:
+    if retention_pull is None:
+        return None
+    data = _load_json(retention_pull)
+    if isinstance(data, dict) and "videos" in data:
+        vids = data.get("videos") or []
+        hit = next((v for v in vids if str(v.get("video_id") or v.get("id") or "") == str(video_id)), None)
+        if hit is None:
+            raise ValueError(f"video_id {video_id!r} not found in {retention_pull}")
+        return hit
+    if isinstance(data, dict) and "retention_curve" in data:
+        return data
+    raise ValueError(f"unrecognized retention pull shape in {retention_pull}")
+
+
+def build_retention_outputs(
+    *,
+    breakdown: dict[str, Any],
+    platform: str,
+    channel: str,
+    video_id: str,
+    retention_entry: dict[str, Any] | None,
+    retention_source: str,
+) -> tuple[str, dict[str, Any], dict[int, float] | None]:
+    """Build exact 21-column retention_map.csv and retention_summary.json.
+
+    Outside clips use retention_source='none_external' and empty retention columns (never estimated).
+    """
+    dur = float(breakdown.get("duration_s") or 0.0)
+    n_secs = max(0, int(math.floor(dur)) + 1)
+    cuts = sorted(float(c) for c in (breakdown.get("cuts") or []))
+    speech = breakdown.get("speech") or []
+    text_segs = breakdown.get("text") or []
+    bounds = [0.0, *cuts, dur] if dur > 0 else [0.0, 0.0]
+
+    ret_map: dict[int, float] | None = None
+    if retention_entry is not None and retention_entry.get("retention_curve"):
+        ret_map = {}
+        for pt in retention_entry["retention_curve"]:
+            if "t_s" in pt and pt.get("pct") is not None:
+                ret_map[int(pt["t_s"])] = float(pt["pct"])
+        if not ret_map:
+            ret_map = None
+
+    eff_source = retention_source if ret_map is not None else ("none_external" if channel == "external" else "not_available")
+
+    def _clean(s: str) -> str:
+        return re.sub(r"[\t\r\n]+", " ", s or "").strip()
+
+    rows: list[dict[str, Any]] = []
+    drop_candidates: list[dict[str, Any]] = []
+    for t_s in range(n_secs):
+        t0, t1 = float(t_s), float(t_s + 1)
+        if ret_map is not None and t_s in ret_map:
+            rp = ret_map[t_s]
+            prev = ret_map.get(t_s - 1)
+            d1 = 0.0 if t_s == 0 else (round(rp - prev, 2) if prev is not None else None)
+            rp_s = f"{rp:.2f}"
+            d1_s = f"{d1:.2f}" if d1 is not None else ""
+            df = _drop_flag(t_s, d1)
+        else:
+            d1 = None
+            rp_s = ""
+            d1_s = ""
+            df = ""
+
+        sp_hits = [_clean(str(s.get("text") or "")) for s in speech if float(s["end_s"]) > t0 and float(s["start_s"]) < t1]
+        sp_txt = " ".join(x for x in sp_hits if x)
+        audio_ev = "speech" if sp_txt else "silence"
+        has_cut = any(t0 <= c < t1 for c in cuts)
+        edit_ev = "cut" if has_cut else "none"
+
+        shot_idx = 1
+        for i, (b0, b1) in enumerate(zip(bounds, bounds[1:]), start=1):
+            if b0 <= t0 < b1 or (i == len(bounds) - 1 and t0 >= b0):
+                shot_idx = i
+                break
+
+        tx_hits = [_clean(str(x.get("text") or "")) for x in text_segs if float(x["end_s"]) > t0 and float(x["start_s"]) < t1]
+        tx_txt = " | ".join(x for x in tx_hits if x)
+
+        row = {
+            "platform": platform,
+            "channel": channel,
+            "video_id": video_id,
+            "duration_s": f"{dur:.3f}",
+            "t_s": str(t_s),
+            "retention_pct": rp_s,
+            "delta_1s_pct": d1_s,
+            "rel_retention": "",
+            "retention_source": eff_source,
+            "drop_flag": df,
+            "transcript_text": sp_txt,
+            "audio_event": audio_ev,
+            "visual_beat": "",
+            "edit_event": edit_ev,
+            "shot_id": f"S{shot_idx:02d}",
+            "on_screen_text": tx_txt,
+            "ab_zone": _ab_zone(t_s, dur),
+            "preset_id": "",
+            "layout_template": "",
+            "sfx_name": "",
+            "hook_type": "",
+        }
+        rows.append(row)
+        if d1 is not None and t_s >= 1:
+            drop_candidates.append({
+                "t_s": t_s,
+                "delta_1s_pct": d1,
+                "transcript_text": sp_txt,
+                "edit_event": edit_ev,
+            })
+
+    import io
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=list(RETENTION_MAP_COLS), lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+
+    def _hold(k: int) -> float | str:
+        return round(ret_map[k], 2) if (ret_map is not None and k in ret_map) else g1.NOT_MEASURED
+
+    views = int(retention_entry["views"]) if (retention_entry and retention_entry.get("views") is not None) else None
+    saves = int(retention_entry["saves"]) if (retention_entry and retention_entry.get("saves") is not None) else None
+    shares = int(retention_entry["shares"]) if (retention_entry and retention_entry.get("shares") is not None) else None
+    follows = int(retention_entry["new_followers"]) if (retention_entry and retention_entry.get("new_followers") is not None) else None
+    traffic = (retention_entry or {}).get("traffic_sources") or {}
+    search_pct = traffic.get("search_pct") if isinstance(traffic, dict) else None
+    top_3 = sorted(drop_candidates, key=lambda x: x["delta_1s_pct"])[:3]
+
+    h3 = ret_map.get(3) if ret_map is not None else None
+    h5 = ret_map.get(5) if ret_map is not None else None
+    summary: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "platform": platform,
+        "channel": channel,
+        "video_id": video_id,
+        "retention_source": eff_source,
+        "duration_s": round(dur, 3),
+        "views": views if views is not None else g1.NOT_MEASURED,
+        "pass_3d_1k": (views >= 1000) if views is not None else g1.NOT_MEASURED,
+        "hold_1s": _hold(1),
+        "hold_3s": _hold(3),
+        "hold_5s": _hold(5),
+        "hold_10s": _hold(10),
+        "hold_30s": _hold(30),
+        "drop_3s_to_5s": round(h3 - h5, 2) if (h3 is not None and h5 is not None) else g1.NOT_MEASURED,
+        "avg_watch_s": retention_entry.get("avg_watch_time_s") if (retention_entry and retention_entry.get("avg_watch_time_s") is not None) else g1.NOT_MEASURED,
+        "search_pct": search_pct if search_pct is not None else g1.NOT_MEASURED,
+        "saves_1k": round(1000.0 * saves / views, 2) if (saves is not None and views and views > 0) else g1.NOT_MEASURED,
+        "shares_1k": round(1000.0 * shares / views, 2) if (shares is not None and views and views > 0) else g1.NOT_MEASURED,
+        "follows_1k": round(1000.0 * follows / views, 2) if (follows is not None and views and views > 0) else g1.NOT_MEASURED,
+        "top_3_drop_seconds": top_3,
+    }
+    return buf.getvalue(), summary, ret_map
+
+
+def render_edit_brief_md(
+    *,
+    breakdown: dict[str, Any],
+    shot_summary_tsv: str,
+    retention_summary: dict[str, Any],
+    text_status: str,
+    tuning_note: str,
+    part_minutes: dict[str, float],
+) -> str:
+    """Render EDIT-BRIEF.md strictly from measured facts (zero answer-key or render-script leaks)."""
+    dur = float(breakdown.get("duration_s") or 0.0)
+    cuts = breakdown.get("cuts") or []
+    cam = breakdown.get("camera_move") or []
+    subj = breakdown.get("subject_motion") or []
+    lufs = (breakdown.get("sfx_beats") or {}).get("loudness_lufs")
+    freezes = breakdown.get("freezes_s") or []
+    n_shots = len(cuts) + 1
+    avg_shot = (dur / n_shots) if n_shots else 0.0
+
+    lines = [
+        f"# EDIT-BRIEF — `{breakdown['clip_id']}` (Measured Facts Only)",
+        "",
+        f"- **Duration:** `{dur:.3f} s` · **Clock:** `30 fps` · **Shots:** `{n_shots}` (`{len(cuts)}` cuts, avg `{avg_shot:.2f} s/shot`)",
+        f"- **Source SHA-256:** `{breakdown['source_sha256']}`",
+        f"- **Setting note:** {tuning_note}",
+        f"- **Loudness (integrated):** `{lufs:.1f} LUFS`" if lufs is not None else "- **Loudness (integrated):** `not measured`",
+        f"- **Freezes (>=1.5 s detected):** `{len(freezes)}`" + (f" ({', '.join(f'{f['start_s']:.2f}-{f['end_s']:.2f}s' for f in freezes)})" if freezes else ""),
+        f"- **Retention source:** `{retention_summary['retention_source']}` · **Views:** `{retention_summary['views']}` · **Hold 3s/5s/10s:** `{retention_summary['hold_3s']} / {retention_summary['hold_5s']} / {retention_summary['hold_10s']}`",
+        "",
+        "## Measurement Status & Confidence",
+        "| Part | Engine | Status / Confidence | Minutes |",
+        "| --- | --- | --- | --- |",
+        f"| Cuts | TransNetV2 (winbox CPU) | measured (high on hard cuts; dissolves may drift +-0.1–0.2s) | {part_minutes.get('cuts', 0.0):.2f} |",
+        f"| Speech | faster-whisper large-v3 int8 vad=False (no prompt) | measured (unverified transcript; verify brand names) | {part_minutes.get('speech', 0.0):.2f} |",
+        f"| Camera move / loudness | Farneback 160px optical flow + ffmpeg ebur128 | measured (coarse move class, inferred from pixel flow) | {part_minutes.get('camera_loudness', 0.0):.2f} |",
+        f"| On-screen text | EasyOCR 1 fps + locked subtitle-band v2 | **{text_status}** | {part_minutes.get('subtitle_band', 0.0):.2f} |",
+        "| SFX hits | — | **not measured** | — |",
+        "| Layers (S3-style cutouts/tilt/blur) | — | **not measured** | — |",
+        "",
+        "## Camera & Motion Summary (per shot, optical flow)",
+    ]
+    for idx, c in enumerate(cam, start=1):
+        lv = subj[idx - 1]["level"] if (idx - 1) < len(subj) else g1.NOT_MEASURED
+        lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`: camera=`{c['move_type']}` (speed={c.get('speed', 0.0):.2f}), subject_motion=`{lv}`")
+
+    if retention_summary.get("top_3_drop_seconds"):
+        lines += ["", "## Top 3 Retention Drop Seconds"]
+        for d in retention_summary["top_3_drop_seconds"]:
+            lines.append(f"- `t={d['t_s']}s` (`delta={d['delta_1s_pct']:+.2f}%`, edit=`{d['edit_event']}`): {d['transcript_text']}")
+
+    lines += [
+        "",
+        "## Shot-by-Shot Table (`shot_summary.tsv`)",
+        "```tsv",
+        shot_summary_tsv.rstrip("\n"),
+        "```",
+        "",
+        "## What the Editor Still Has to Guess",
+        "- Exact SFX cues, BGM ducking/drop points, and beat alignment (`SFX = not measured`).",
+        "- Per-layer composition, z-order, 3D tilt, easing curves, and motion blur (`Layers = not measured`).",
+        "- Exact font family, colours, outline/shadow, and animation style (`Text = unverified`).",
+        "- Exact spoken brand/term spelling where Whisper transcribed phonetically.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def run_pipeline(args: argparse.Namespace) -> int:
+    t_total = time.monotonic()
+    clip: Path = args.clip
+    out: Path = args.out
+    if not clip.is_file():
+        print(f"PART probe: FAILED (clip not found: {clip})", file=sys.stderr)
+        return 2
+    out.mkdir(parents=True, exist_ok=True)
+    state_path = out / "state.json"
+    part_dir = out / "parts"
+    part_dir.mkdir(exist_ok=True)
+
+    # 1. probe
+    try:
+        probe = _probe_video(clip)
+    except Exception as exc:
+        print(f"PART probe: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+        return 1
+    state = _load_state(state_path, probe["source_sha256"])
+    probe_file = part_dir / "probe.json"
+    if _part_ok(state, "probe", probe_file):
+        print("PART probe: SKIP (already ok)", flush=True)
+        probe = _load_json(probe_file)
+    else:
+        _save_json(probe_file, probe)
+        _mark_part(state, state_path, "probe", "ok")
+        print(f"PART probe: OK dur={probe['duration_s']}s fps={probe['fps']}", flush=True)
+
+    clip_id = args.clip_id or clip.stem
+    dur = float(probe["duration_s"])
+
+    # 2. cuts (TransNetV2)
+    cuts_file = part_dir / "cuts.json"
+    if _part_ok(state, "cuts", cuts_file):
+        print("PART cuts: SKIP (already ok)", flush=True)
+        cuts_data = _load_json(cuts_file)
+    else:
+        t0 = time.monotonic()
+        try:
+            if args.cuts_json:
+                raw_c = _load_json(args.cuts_json)
+                if "results" in raw_c:
+                    hit = next((r for r in raw_c["results"] if r.get("clip_id") == clip_id), None)
+                    if not hit:
+                        raise ValueError(f"clip_id {clip_id!r} not in {args.cuts_json}")
+                    cuts_data = {"engine": "transnetv2_cpu", "duration_s": hit["duration_s"], "cuts": hit["cuts"], "runtime_min": hit.get("runtime_min", 0.0)}
+                else:
+                    cuts_data = raw_c
+            elif args.winbox:
+                cuts_data = _run_winbox_mode(clip, "cuts", cuts_file)
+            else:
+                raise RuntimeError("pass --winbox or --cuts-json (refusing silent fallback)")
+            _save_json(cuts_file, cuts_data)
+            rmin = float(cuts_data.get("runtime_min") or (time.monotonic() - t0) / 60.0)
+            _mark_part(state, state_path, "cuts", "ok", runtime_min=rmin)
+            print(f"PART cuts: OK count={len(cuts_data.get('cuts') or [])} min={rmin:.2f}", flush=True)
+        except Exception as exc:
+            _mark_part(state, state_path, "cuts", "failed", detail=str(exc))
+            print(f"PART cuts: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+            return 1
+
+    # 3. speech (large-v3 int8 vad=False, no prompt)
+    speech_file = part_dir / "speech.json"
+    if _part_ok(state, "speech", speech_file):
+        print("PART speech: SKIP (already ok)", flush=True)
+        speech_data = _load_json(speech_file)
+    else:
+        t0 = time.monotonic()
+        try:
+            if args.whisper_json:
+                raw_w = _load_json(args.whisper_json)
+                if "s2_results" in raw_w and clip_id == "S2":
+                    speech_data = next(r for r in raw_w["s2_results"] if r.get("label") == "large_v3_int8_vad_off")
+                elif "s3_result" in raw_w and clip_id == "S3":
+                    speech_data = raw_w["s3_result"]
+                elif "segs" in raw_w:
+                    speech_data = raw_w
+                else:
+                    raise ValueError(f"cannot locate speech segments for {clip_id!r} in {args.whisper_json}")
+            elif args.winbox:
+                speech_data = _run_winbox_mode(clip, "speech", speech_file)
+            else:
+                raise RuntimeError("pass --winbox or --whisper-json (refusing silent gap)")
+            _save_json(speech_file, speech_data)
+            rmin = float(speech_data.get("runtime_min") or (time.monotonic() - t0) / 60.0)
+            _mark_part(state, state_path, "speech", "ok", runtime_min=rmin)
+            print(f"PART speech: OK segs={len(speech_data.get('segs') or [])} min={rmin:.2f}", flush=True)
+        except Exception as exc:
+            _mark_part(state, state_path, "speech", "failed", detail=str(exc))
+            print(f"PART speech: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+            return 1
+
+    # 4. camera_loudness (local lightweight Farneback + ebur128)
+    cam_file = part_dir / "camera_loudness.json"
+    if _part_ok(state, "camera_loudness", cam_file):
+        print("PART camera_loudness: SKIP (already ok)", flush=True)
+        cam_data = _load_json(cam_file)
+    else:
+        t0 = time.monotonic()
+        try:
+            cam, subj, freezes, mean_rgb = g1._classify_camera_and_motion(clip, cuts_data.get("cuts") or [], dur)
+            audio_info = g1._audio_onsets_and_lufs(clip)
+            cam_data = {
+                "camera_move": cam,
+                "subject_motion": subj,
+                "freezes_s": freezes,
+                "mean_rgb": mean_rgb,
+                "loudness_lufs": audio_info.get("loudness_lufs"),
+                "runtime_min": round((time.monotonic() - t0) / 60.0, 4),
+            }
+            _save_json(cam_file, cam_data)
+            _mark_part(state, state_path, "camera_loudness", "ok", runtime_min=cam_data["runtime_min"])
+            print(f"PART camera_loudness: OK lufs={cam_data['loudness_lufs']} min={cam_data['runtime_min']:.2f}", flush=True)
+        except Exception as exc:
+            _mark_part(state, state_path, "camera_loudness", "failed", detail=str(exc))
+            print(f"PART camera_loudness: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+            return 1
+
+    # 5. subtitle_band (EasyOCR 1 fps + locked v2; always flagged unverified)
+    sb_file = part_dir / "subtitle_band.json"
+    if _part_ok(state, "subtitle_band", sb_file):
+        print("PART subtitle_band: SKIP (already ok)", flush=True)
+        sb_data = _load_json(sb_file)
+    else:
+        t0 = time.monotonic()
+        try:
+            if args.ocr_json:
+                raw_o = _load_json(args.ocr_json)
+                boxes = raw_o["boxes"] if isinstance(raw_o, dict) and "boxes" in raw_o else raw_o
+                sb_data = g1.detect_subtitle_band(boxes)
+                sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
+                sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0) if isinstance(raw_o, dict) else 0.0
+            elif args.skip_ocr:
+                sb_data = {"band": None, "text": [], "status": "not measured (skipped by --skip-ocr)", "runtime_min": 0.0}
+            elif args.winbox:
+                raw_o = _run_winbox_mode(clip, "ocr", part_dir / "ocr_raw.json", extra_arg="1.0")
+                sb_data = g1.detect_subtitle_band(raw_o["boxes"])
+                sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
+                sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0)
+            else:
+                raise RuntimeError("pass --winbox, --ocr-json, or explicit --skip-ocr")
+            _save_json(sb_file, sb_data)
+            rmin = float(sb_data.get("runtime_min") or (time.monotonic() - t0) / 60.0)
+            _mark_part(state, state_path, "subtitle_band", "ok", runtime_min=rmin)
+            print(f"PART subtitle_band: OK band={sb_data.get('band')} segs={len(sb_data.get('text') or [])} ({sb_data['status']})", flush=True)
+        except Exception as exc:
+            _mark_part(state, state_path, "subtitle_band", "failed", detail=str(exc))
+            print(f"PART subtitle_band: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+            return 1
+
+    # 6. duration_guard (+-2.0 s across probe, cuts, speech, retention)
+    try:
+        if cuts_data.get("duration_s") is not None:
+            g1.check_duration_match(dur, float(cuts_data["duration_s"]), tol_s=DURATION_TOL_S, label="cuts duration_match")
+        if speech_data.get("duration_s") is not None:
+            g1.check_duration_match(dur, float(speech_data["duration_s"]), tol_s=DURATION_TOL_S, label="speech duration_match")
+        retention_entry = _load_retention_entry(args.retention_pull, args.video_id)
+        if retention_entry and retention_entry.get("duration_s") is not None:
+            g1.check_duration_match(dur, float(retention_entry["duration_s"]), tol_s=DURATION_TOL_S, label="retention duration_match")
+        _mark_part(state, state_path, "duration_guard", "ok")
+        print("PART duration_guard: OK (+-2.0s)", flush=True)
+    except Exception as exc:
+        _mark_part(state, state_path, "duration_guard", "failed", detail=str(exc))
+        print(f"PART duration_guard: FAILED ({exc})", file=sys.stderr)
+        return 1
+
+    # 7. outputs (breakdown.json, shot_summary.tsv, retention_map.csv, retention_summary.json, EDIT-BRIEF.md)
+    out_files = [
+        out / "breakdown.json",
+        out / "shot_summary.tsv",
+        out / "retention_map.csv",
+        out / "retention_summary.json",
+        out / "EDIT-BRIEF.md",
+    ]
+    if _part_ok(state, "outputs") and all(p.is_file() for p in out_files):
+        print("PART outputs: SKIP (already ok)", flush=True)
+        return 0
+
+    try:
+        measured = ["cuts", "speech", "camera_move", "subject_motion", "color_framing"]
+        if cam_data.get("loudness_lufs") is not None:
+            measured.append("sfx_beats")
+        if sb_data.get("text"):
+            measured.append("text")
+
+        breakdown: dict[str, Any] = {
+            "schema_version": "g1.v1",
+            "clip_id": clip_id,
+            "tool": SCHEMA_VERSION,
+            "result": "test",
+            "clock_fps": 30,
+            "duration_s": round(dur, 3),
+            "source_duration_s": round(dur, 3),
+            "source_sha256": probe["source_sha256"],
+            "runtime_min": round(sum(float(v.get("runtime_min") or 0.0) for v in (state.get("parts") or {}).values()), 4),
+            "measured_parts": measured,
+            "cuts": [round(float(c), 3) for c in (cuts_data.get("cuts") or [])],
+            "camera_move": cam_data["camera_move"],
+            "subject_motion": cam_data["subject_motion"],
+            "color_framing": {"mean_rgb": cam_data["mean_rgb"]},
+            "freezes_s": cam_data["freezes_s"],
+            "notes": f"G2-S1 measured-only breakdown; text={sb_data['status']}; SFX hits and layers=not measured.",
+        }
+        if cam_data.get("loudness_lufs") is not None:
+            breakdown["sfx_beats"] = {"loudness_lufs": cam_data["loudness_lufs"]}
+        if sb_data.get("text"):
+            breakdown["text"] = [{"start_s": float(x["start_s"]), "end_s": float(x["end_s"]), "text": str(x["text"])} for x in sb_data["text"]]
+
+        breakdown = g1.merge_whisper_transcript(
+            breakdown,
+            speech_data.get("segs") or [],
+            source_duration_s=speech_data.get("duration_s"),
+            duration_tol_s=DURATION_TOL_S,
+        )
+        g1.validate_record(breakdown)
+
+        ret_csv, ret_summary, ret_map = build_retention_outputs(
+            breakdown=breakdown,
+            platform=args.platform,
+            channel=args.channel,
+            video_id=args.video_id,
+            retention_entry=retention_entry,
+            retention_source=args.retention_source,
+        )
+        shot_tsv = g1.render_shot_summary_tsv(
+            breakdown,
+            clean_text=False,
+            expected_duration_s=dur,
+            duration_tol_s=DURATION_TOL_S,
+            retention_by_sec=ret_map,
+        )
+        part_minutes = {k: float((state.get("parts") or {}).get(k, {}).get("runtime_min") or 0.0) for k in ALL_STAGES}
+        edit_brief = render_edit_brief_md(
+            breakdown=breakdown,
+            shot_summary_tsv=shot_tsv,
+            retention_summary=ret_summary,
+            text_status=sb_data["status"],
+            tuning_note=args.tuning_note,
+            part_minutes=part_minutes,
+        )
+
+        _save_json(out / "breakdown.json", breakdown)
+        (out / "shot_summary.tsv").write_text(shot_tsv, encoding="utf-8")
+        (out / "retention_map.csv").write_text(ret_csv, encoding="utf-8")
+        _save_json(out / "retention_summary.json", ret_summary)
+        (out / "EDIT-BRIEF.md").write_text(edit_brief, encoding="utf-8")
+        _mark_part(state, state_path, "outputs", "ok", runtime_min=(time.monotonic() - t_total) / 60.0)
+        print(f"PART outputs: OK -> {out}", flush=True)
+    except Exception as exc:
+        _mark_part(state, state_path, "outputs", "failed", detail=str(exc))
+        print(f"PART outputs: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+        return 1
+    return 0
+
+
+def run_winbox_jobs(spec_path: Path) -> int:
+    """Run a sequential JSON list of winbox CPU jobs (BELOW_NORMAL, one at a time, resumable)."""
+    jobs = _load_json(spec_path)
+    failed = 0
+    for job in jobs:
+        jid = job["id"]
+        mode = job["mode"]
+        clip = Path(job["clip"])
+        dst = Path(job["out"])
+        extra = str(job.get("extra_arg") or "")
+        if dst.is_file() and dst.stat().st_size > 10:
+            print(f"JOB {jid}: SKIP (already exists: {dst})", flush=True)
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        print(f"JOB {jid}: START mode={mode}", flush=True)
+        try:
+            res = _run_winbox_mode(clip, mode, dst, extra_arg=extra)
+            print(f"JOB {jid}: OK min={res.get('runtime_min', 0.0)} -> {dst}", flush=True)
+        except Exception as exc:
+            failed += 1
+            print(f"JOB {jid}: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
+    return 1 if failed else 0
+
+
+def _cli(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("clip", type=Path, nargs="?", help="Input video file (.mp4)")
+    ap.add_argument("--winbox-jobs", type=Path, help="Run a sequential JSON list of winbox CPU jobs")
+    ap.add_argument("--out", type=Path, help="Output directory (resumable)")
+    ap.add_argument("--clip-id", default="", help="Short clip ID (default: file stem)")
+    ap.add_argument("--platform", default="tiktok", choices=("tiktok", "youtube"))
+    ap.add_argument("--channel", default="external", help="mypasakon | black_liquidity | jadetally | external")
+    ap.add_argument("--video-id", default="", help="Platform video ID for retention join")
+    ap.add_argument("--retention-pull", type=Path, help="Pull JSON (bl_studio_pull.py format)")
+    ap.add_argument("--retention-source", default="tiktok_studio_cdp", choices=("tiktok_studio_cdp", "yt_analytics_api", "none_external"))
+    ap.add_argument("--cuts-json", type=Path, help="Precomputed TransNetV2 cuts JSON")
+    ap.add_argument("--whisper-json", type=Path, help="Precomputed Whisper large-v3 int8 vad=False JSON")
+    ap.add_argument("--ocr-json", type=Path, help="Precomputed EasyOCR 1 fps JSON")
+    ap.add_argument("--skip-ocr", action="store_true", help="Explicitly mark text as not measured (never silent)")
+    ap.add_argument("--winbox", action="store_true", help="Run missing cuts/speech/ocr parts on winbox CPU (BELOW_NORMAL)")
+    ap.add_argument("--tuning-note", default="un-tuned (G1 locked defaults)")
+    args = ap.parse_args(argv)
+    if args.winbox_jobs:
+        return run_winbox_jobs(args.winbox_jobs)
+    if not args.clip or not args.out:
+        ap.error("clip and --out are required unless --winbox-jobs is set")
+    return run_pipeline(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())

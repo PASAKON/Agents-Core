@@ -590,11 +590,13 @@ def render_shot_summary_tsv(
     lines = ["shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"]
     for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
         drop_col = _drop_pts(s0, s1)
-        if sb is None:
+        if sb is None or "sfx_s" not in sb:
             sfx_col = NOT_MEASURED
-            beat_col = NOT_MEASURED
         else:
             sfx_col = str(sum(1 for t in (sb.get("sfx_s") or []) if s0 <= float(t) < s1))
+        if sb is None or "beats_s" not in sb:
+            beat_col = NOT_MEASURED
+        else:
             beat_col = str(sum(1 for t in (sb.get("beats_s") or []) if s0 <= float(t) < s1))
 
         if speech is None:
