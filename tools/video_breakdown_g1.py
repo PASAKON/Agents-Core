@@ -587,8 +587,21 @@ def render_shot_summary_tsv(
             return f"{ret_map[avail[-1]] - ret_map[avail[0]]:.1f}"
         return NOT_MEASURED
 
-    lines = ["shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"]
-    for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
+    FLASH_FADE_MAX_S = 0.4
+    shots_bounds = list(zip(bounds, bounds[1:]))
+    speech_by_shot: dict[int, list[str]] = {i: [] for i in range(1, len(shots_bounds) + 1)}
+    if speech is not None and shots_bounds:
+        for seg in speech:
+            mid = 0.5 * (float(seg["start_s"]) + float(seg["end_s"]))
+            target_idx = len(shots_bounds)
+            for idx, (b0, b1) in enumerate(shots_bounds, start=1):
+                if mid < b1 or idx == len(shots_bounds):
+                    target_idx = idx
+                    break
+            speech_by_shot[target_idx].append(str(seg.get("text", "")))
+
+    lines = ["shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample\ttag"]
+    for idx, (s0, s1) in enumerate(shots_bounds, start=1):
         drop_col = _drop_pts(s0, s1)
         if sb is None or "sfx_s" not in sb:
             sfx_col = NOT_MEASURED
@@ -602,8 +615,7 @@ def render_shot_summary_tsv(
         if speech is None:
             sp_col = NOT_MEASURED
         else:
-            sp_hits = [str(x.get("text", "")) for x in speech if float(x["end_s"]) > s0 and float(x["start_s"]) < s1]
-            sp_col = _one_line(" ".join(sp_hits), max_ocr_chars)
+            sp_col = _one_line(" ".join(speech_by_shot.get(idx, ())), max_ocr_chars)
 
         if text_segs is None:
             tx_col = NOT_MEASURED
@@ -614,7 +626,8 @@ def render_shot_summary_tsv(
                 mid_hits = [str(x.get("text", "")) for x in text_segs if float(x["end_s"]) > s0 and float(x["start_s"]) < s1]
             tx_col = _one_line(" | ".join(mid_hits), max_ocr_chars)
 
-        lines.append(f"{idx}\t{s0:.2f}\t{s1:.2f}\t{s1 - s0:.2f}\t{drop_col}\t{sfx_col}\t{beat_col}\t{sp_col}\t{tx_col}")
+        tag_col = "flash/fade" if (s1 - s0) < FLASH_FADE_MAX_S else ""
+        lines.append(f"{idx}\t{s0:.2f}\t{s1:.2f}\t{s1 - s0:.2f}\t{drop_col}\t{sfx_col}\t{beat_col}\t{sp_col}\t{tx_col}\t{tag_col}")
     return "\n".join(lines) + "\n"
 
 

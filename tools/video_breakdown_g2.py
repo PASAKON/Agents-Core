@@ -380,6 +380,59 @@ def _run_local_worker(mode: str, clip: Path, dst_json: Path, *, venv_py: Path = 
     return _load_json(dst_json)
 
 
+def shot_sample_times(s0: float, s1: float) -> list[float]:
+    """Return frame timestamps for one shot: 3 frames if <=4s; else 1 every ~2s (max 6)."""
+    d = max(0.0, s1 - s0)
+    eps = min(0.15, max(0.02, d * 0.15))
+    lo = s0 + eps
+    hi = s1 - eps
+    if hi <= lo:
+        mid = 0.5 * (s0 + s1)
+        return [mid, mid, mid]
+    if d > 4.0:
+        n = min(6, max(3, int(math.floor(d / 2.0)) + 1))
+        return [lo + (hi - lo) * i / (n - 1) for i in range(n)]
+    return [lo, 0.5 * (s0 + s1), hi]
+
+
+def saturated_accent_hex(img: Any) -> str | None:
+    """Pick one dominant saturated accent colour (#RRGGBB) from an RGB PIL image, or None if grayscale."""
+    import numpy as np
+
+    hsv = np.asarray(img.convert("HSV"), dtype=np.uint8)
+    rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
+    s_ch = hsv[:, :, 1]
+    v_ch = hsv[:, :, 2]
+    mask = (s_ch >= 90) & (v_ch >= 60)
+    if not np.any(mask):
+        return None
+    h_vals = hsv[:, :, 0][mask].astype(np.int32)
+    weights = s_ch[mask].astype(np.float64) * v_ch[mask].astype(np.float64)
+    bins = (h_vals * 24) // 256
+    bin_weights = np.bincount(bins, weights=weights, minlength=24)
+    best_bin = int(np.argmax(bin_weights))
+    sel = bins == best_bin
+    med_rgb = np.median(rgb[mask][sel], axis=0).astype(int)
+    return f"#{med_rgb[0]:02X}{med_rgb[1]:02X}{med_rgb[2]:02X}"
+
+
+def draw_left_ruler(img: Any) -> Any:
+    """Draw a faint 10% vertical grid ruler on the left edge of a frame copy."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    base = img.convert("RGBA")
+    w, h = base.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(overlay)
+    fnt = ImageFont.load_default()
+    color = (215, 220, 225, 115)
+    for pct in range(10, 100, 10):
+        y = int(round(h * pct / 100.0))
+        dr.line([(0, y), (12, y)], fill=color, width=1)
+        dr.text((14, max(0, min(h - 10, y - 5))), str(pct), fill=color, font=fnt)
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
 def generate_contact_sheets(
     clip: Path,
     cuts: list[float],
@@ -391,7 +444,7 @@ def generate_contact_sheets(
     tw: int = 216,
     th: int = 384,
 ) -> dict[str, Any]:
-    """Build numbered contact sheets (3 frames/shot: start, mid, end; 12 shots/sheet) in ONE decode pass at 216x384."""
+    """Build numbered contact sheets (3 frames if <=4s, else 1 every ~2s max 6; 12 shots/sheet) in ONE decode pass at 216x384."""
     from collections import Counter
     import cv2
     from PIL import Image, ImageDraw, ImageFont
@@ -401,6 +454,7 @@ def generate_contact_sheets(
     out_dir.mkdir(parents=True, exist_ok=True)
     bounds = [0.0, *sorted(c for c in cuts if 0.0 < c < duration_s), duration_s] if duration_s > 0 else [0.0, 0.0]
     shots = [(i + 1, b0, b1) for i, (b0, b1) in enumerate(zip(bounds, bounds[1:]))]
+    shot_ts: dict[int, list[float]] = {sid: shot_sample_times(s0, s1) for sid, s0, s1 in shots}
 
     cap = cv2.VideoCapture(str(clip))
     if not cap.isOpened():
@@ -414,10 +468,8 @@ def generate_contact_sheets(
 
         targets: dict[int, list[tuple[int, int]]] = {}
         max_needed = 0
-        for sid, s0, s1 in shots:
-            eps = min(0.15, max(0.02, (s1 - s0) * 0.15))
-            ts_list = (s0 + eps, 0.5 * (s0 + s1), s1 - eps)
-            for slot, ts in enumerate(ts_list):
+        for sid, _s0, _s1 in shots:
+            for slot, ts in enumerate(shot_ts[sid]):
                 ts_c = max(0.0, min(max(0.0, duration_s - 0.05), ts))
                 fidx = max(0, int(round(ts_c * fps)))
                 if max_idx is not None:
@@ -450,10 +502,11 @@ def generate_contact_sheets(
 
     blank = Image.new("RGB", (tw, th), (20, 20, 24))
 
-    def frame_for(sid: int, slot: int) -> Image.Image:
+    def frame_for(sid: int, slot: int, n_slots: int) -> Image.Image:
         if (sid, slot) in grabbed:
             return grabbed[(sid, slot)]
-        for alt in (1, 0, 2):
+        mid = n_slots // 2
+        for alt in (mid, 0, n_slots - 1):
             if (sid, alt) in grabbed:
                 return grabbed[(sid, alt)]
         return last_img if last_img is not None else blank
@@ -466,27 +519,51 @@ def generate_contact_sheets(
 
     fnt = ImageFont.load_default()
     per_row = 2
+    cols_per_shot = 3
     pad, lbl_h = 8, 24
-    cell_w, cell_h = tw * 3 + pad * 2, th + lbl_h + pad
+    cell_w = tw * cols_per_shot + pad * (cols_per_shot - 1)
     palettes: dict[str, Any] = {}
     sheet_files: list[str] = []
 
     for si in range(0, len(shots), shots_per_sheet):
         chunk = shots[si : si + shots_per_sheet]
-        n_rows = (len(chunk) + per_row - 1) // per_row
-        canvas = Image.new("RGB", (per_row * (cell_w + pad) + pad, n_rows * (cell_h + pad) + pad), (18, 18, 22))
+        row_groups = [chunk[i : i + per_row] for i in range(0, len(chunk), per_row)]
+        row_heights = []
+        for rg in row_groups:
+            max_sub = max((len(shot_ts[sid]) + cols_per_shot - 1) // cols_per_shot for sid, _s0, _s1 in rg)
+            row_heights.append(lbl_h + max_sub * th + (max_sub - 1) * pad + pad)
+        canvas_w = per_row * (cell_w + pad) + pad
+        canvas_h = sum(row_heights) + pad * (len(row_heights) + 1)
+        canvas = Image.new("RGB", (canvas_w, canvas_h), (18, 18, 22))
         draw = ImageDraw.Draw(canvas)
-        for k, (sid, s0, s1) in enumerate(chunk):
-            r, c = divmod(k, per_row)
-            ox, oy = pad + c * (cell_w + pad), pad + r * (cell_h + pad)
-            f_s, f_m, f_e = frame_for(sid, 0), frame_for(sid, 1), frame_for(sid, 2)
-            pal = dom_hex(f_m, 4)
-            palettes[f"S{sid:02d}"] = {"start_s": round(s0, 2), "end_s": round(s1, 2), "dur_s": round(s1 - s0, 2), "palette": pal}
-            draw.text((ox + 4, oy + 4), f"S{sid:02d} {s0:.2f}-{s1:.2f}s ({s1-s0:.2f}s) {' '.join(pal[:3])}", fill=(255, 225, 110), font=fnt)
-            canvas.paste(f_s, (ox, oy + lbl_h))
-            canvas.paste(f_m, (ox + tw + pad, oy + lbl_h))
-            canvas.paste(f_e, (ox + (tw + pad) * 2, oy + lbl_h))
-            draw.rectangle([ox, oy, ox + cell_w, oy + cell_h - 2], outline=(90, 90, 100), width=1)
+        oy = pad
+        for rg, rh in zip(row_groups, row_heights):
+            for c, (sid, s0, s1) in enumerate(rg):
+                ox = pad + c * (cell_w + pad)
+                ts_list = shot_ts[sid]
+                frames = [frame_for(sid, slot, len(ts_list)) for slot in range(len(ts_list))]
+                mid_frame = frames[len(frames) // 2]
+                pal = dom_hex(mid_frame, 4)
+                accent = saturated_accent_hex(mid_frame)
+                is_flash = (s1 - s0) < 0.4
+                palettes[f"S{sid:02d}"] = {
+                    "start_s": round(s0, 2),
+                    "end_s": round(s1, 2),
+                    "dur_s": round(s1 - s0, 2),
+                    "palette": pal,
+                    "accent": accent if accent is not None else "none",
+                    "sample_times_s": [round(t, 2) for t in ts_list],
+                    **({"tag": "flash/fade"} if is_flash else {}),
+                }
+                acc_lbl = f" acc:{accent}" if accent else ""
+                flash_lbl = " [flash/fade]" if is_flash else ""
+                draw.text((ox + 4, oy + 4), f"S{sid:02d} {s0:.2f}-{s1:.2f}s ({s1-s0:.2f}s){flash_lbl} {' '.join(pal[:3])}{acc_lbl}", fill=(255, 225, 110), font=fnt)
+                for slot, fr in enumerate(frames):
+                    sr, sc = divmod(slot, cols_per_shot)
+                    tile = draw_left_ruler(fr) if slot == 0 else fr
+                    canvas.paste(tile, (ox + sc * (tw + pad), oy + lbl_h + sr * (th + pad)))
+                draw.rectangle([ox, oy, ox + cell_w, oy + rh - 2], outline=(90, 90, 100), width=1)
+            oy += rh + pad
         sp = out_dir / f"{clip_id}_sheet_{si // shots_per_sheet + 1:02d}.jpg"
         canvas.save(sp, quality=85)
         sheet_files.append(str(sp))
@@ -805,7 +882,8 @@ def render_edit_brief_md(
     if cam_measured and cam:
         for idx, c in enumerate(cam, start=1):
             lv = subj[idx - 1]["level"] if (subj_measured and (idx - 1) < len(subj)) else g1.NOT_MEASURED
-            lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`: camera=`{c['move_type']}` (speed={c.get('speed', 0.0):.2f}), subject_motion=`{lv}`")
+            tag = " `flash/fade`" if (float(c["end_s"]) - float(c["start_s"])) < 0.4 else ""
+            lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`{tag}: camera=`{c['move_type']}` (speed={c.get('speed', 0.0):.2f}), subject_motion=`{lv}`")
     else:
         lines.append(f"- `{g1.NOT_MEASURED}` (subject_motion=`{g1.NOT_MEASURED}`)")
 
@@ -824,11 +902,13 @@ def render_edit_brief_md(
         "## Pictures: fill in from sheets/",
     ]
     for idx, c in enumerate(cam, start=1):
-        lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`: ")
+        tag = " `flash/fade`" if (float(c["end_s"]) - float(c["start_s"])) < 0.4 else ""
+        lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`{tag}: ")
     if not cam:
         bounds = [0.0, *sorted(float(x) for x in cuts), dur] if dur > 0 else [0.0, 0.0]
         for idx, (b0, b1) in enumerate(zip(bounds, bounds[1:]), start=1):
-            lines.append(f"- `S{idx:02d}` `{b0:.2f}–{b1:.2f}s`: ")
+            tag = " `flash/fade`" if (b1 - b0) < 0.4 else ""
+            lines.append(f"- `S{idx:02d}` `{b0:.2f}–{b1:.2f}s`{tag}: ")
 
     lines += [
         "",

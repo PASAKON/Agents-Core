@@ -318,3 +318,59 @@ def test_skip_speech_flag_and_later_rerun(tmp_path: Path):
     assert "faster-whisper turbo (whisper-json)" in brief2
     tsv2 = (out / "shot_summary.tsv").read_text(encoding="utf-8").strip().splitlines()
     assert "สวัสดีครับ" in tsv2[1].split("\t")[7]
+
+
+def test_cmo_sheet_sampling_accent_ruler_and_flash_fade_tag(tmp_path: Path):
+    from PIL import Image
+
+    # 1. Sampling rule: <=4s -> 3 frames; >4s -> ~1 frame every 2s (max 6)
+    ts_short = g2.shot_sample_times(0.0, 3.5)
+    assert len(ts_short) == 3
+    ts_s03 = g2.shot_sample_times(4.43, 12.53)  # 8.10s -> 5 frames (~2s apart)
+    assert len(ts_s03) == 5 and all(4.43 < t < 12.53 for t in ts_s03)
+    ts_long = g2.shot_sample_times(0.0, 30.0)
+    assert len(ts_long) == 6
+
+    # 2. Saturated accent colour picks vivid red/gold on dark background; grayscale -> None
+    dark_with_red = Image.new("RGB", (60, 60), (10, 12, 14))
+    for x in range(20, 35):
+        for y in range(20, 35):
+            dark_with_red.putpixel((x, y), (235, 30, 45))
+    acc = g2.saturated_accent_hex(dark_with_red)
+    assert acc is not None and acc.startswith("#") and int(acc[1:3], 16) > 180
+    assert g2.saturated_accent_hex(Image.new("RGB", (20, 20), (30, 30, 30))) is None
+
+    # 3. Faint 10% left-edge ruler alters left edge pixels of copy without mutating original
+    solid = Image.new("RGB", (216, 384), (10, 10, 12))
+    ruled = g2.draw_left_ruler(solid)
+    assert solid.getpixel((4, int(round(384 * 0.1)))) == (10, 10, 12)
+    assert ruled.getpixel((4, int(round(384 * 0.1)))) != (10, 10, 12)
+    assert ruled.getpixel((180, int(round(384 * 0.1)))) == (10, 10, 12)
+
+    # 4. EDIT-BRIEF tags shots < 0.4s as flash/fade while keeping the cut
+    bd_fl = {
+        "schema_version": "g1.v1",
+        "clip_id": "FL",
+        "tool": "g2.s1",
+        "result": "test",
+        "clock_fps": 30,
+        "duration_s": 5.0,
+        "source_duration_s": 5.0,
+        "source_sha256": "b" * 64,
+        "runtime_min": 0.1,
+        "measured_parts": ["cuts"],
+        "cuts": [2.0, 2.25],
+    }
+    tsv_fl = g2.g1.render_shot_summary_tsv(bd_fl)
+    brief_fl = g2.render_edit_brief_md(
+        breakdown=bd_fl,
+        shot_summary_tsv=tsv_fl,
+        retention_summary={"retention_source": "none_external", "views": "not measured", "hold_3s": "not measured", "hold_5s": "not measured", "hold_10s": "not measured", "top_3_drop_seconds": []},
+        text_status="not measured (skipped)",
+        tuning_note="test",
+        part_minutes={},
+        speech_status="not measured (skipped)",
+    )
+    assert "`S02` `2.00–2.25s` `flash/fade`" in brief_fl
+    assert tsv_fl.strip().splitlines()[2].split("\t")[9] == "flash/fade"
+    assert len(tsv_fl.strip().splitlines()) == 4  # header + 3 shots (cut kept)

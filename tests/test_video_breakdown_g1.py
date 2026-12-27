@@ -225,7 +225,7 @@ def test_clean_ocr_text_and_shot_summary_tsv():
     )
     ss = g1.render_shot_summary_tsv(rec)
     rows = ss.strip().splitlines()
-    assert rows[0] == "shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"
+    assert rows[0] == "shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample\ttag"
     assert len(rows) == 3  # header + 2 shots
     assert "\tnot measured\t" in rows[1]
     assert "black" not in rows[1]
@@ -284,6 +284,28 @@ def test_audio_onsets_and_lufs_uses_vn_flag(monkeypatch, tmp_path: Path):
     res = g1._audio_onsets_and_lufs(tmp_path / "clip.mp4")
     assert res["loudness_lufs"] == -14.4
     assert seen_cmds and "-vn" in seen_cmds[0] and "-af" in seen_cmds[0]
+
+
+def test_shot_summary_speech_assigned_by_midpoint_and_flash_fade_tag():
+    rec = _base_rec(
+        "S2", "A_mid", duration_s=10.0,
+        measured=["cuts"],
+        cuts=[3.0, 3.3, 6.0],  # S02 = 3.00-3.30 (0.30s -> flash/fade)
+    )
+    # Segment spans shots 1, 2, 3 (1.0..5.0s); midpoint = 3.0s -> S02? Use 0.5..4.5 (mid=2.5 -> S01) and 3.5..8.5 (mid=6.0 -> S04)
+    merged = g1.merge_whisper_transcript(
+        rec,
+        [
+            {"start_s": 0.5, "end_s": 4.5, "text": "ประโยคแรก"},
+            {"start_s": 3.5, "end_s": 8.5, "text": "ประโยคหลัง"},
+        ],
+        source_duration_s=10.0,
+    )
+    rows = g1.render_shot_summary_tsv(merged).rstrip("\n").splitlines()
+    assert len(rows) == 5  # header + 4 shots (no cut merged/deleted)
+    r1, r2, r3, r4 = [r.split("\t") for r in rows[1:]]
+    assert r1[7] == "ประโยคแรก" and r2[7] == "" and r3[7] == "" and r4[7] == "ประโยคหลัง"
+    assert r1[9] == "" and r2[9] == "flash/fade" and r3[9] == "" and r4[9] == ""
 
 
 @pytest.mark.parametrize("sub_y0,sub_y1", [(0.70, 0.78), (0.18, 0.26)])
