@@ -61,26 +61,29 @@ _MISSING_MONEY_OR_REBATE_RE = re.compile(
 )
 
 # Rate / percentage question detector (second net & scorer helper).
-# Deliberately excludes payout-day ("เข้าวันไหน") and account-type eligibility ("บัญชี cent ได้ไหม").
+# Bare "%" never counts by itself: only next to a rebate word or right after we asked prev rebate.
+# Deliberately excludes payout-day/time ("กี่วันถึงเข้า", "กี่โมง") and account-type eligibility ("บัญชี cent ได้ไหม").
+_REBATE_WORD_RE = r"(?:รีเบต|รีเบท|rebate|เงินคืน|ค่าคืน|ค่าคอมคืน|ค่าคอม|สเปรด|spread|เรท|rate)"
 _ASKS_RATE_RE = re.compile(
     r"(?:"
     r"กี่\s*(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์)"
-    r"|(?:ล็อตละ|ต่อ\s*(?:1|หนึ่ง)?\s*(?:lot|ล็อต|ลอต)).{0,16}(?:เท่าไหร่|เท่าไร|กี่|ดอล|บาท)"
-    r"|(?:ให้|ได้|คืน|จ่าย|แบ่งคืน)?\s*เรท\s*(?:เท่าไหร่|เท่าไร|กี่|ยังไง|อย่างไร|ประมาณ)"
-    r"|(?:ได้คืน|คืนให้|แบ่งคืน|จ่ายคืน|เงินคืน|ค่าคอมคืน)\s*(?:เท่าไหร่|เท่าไร|กี่)"
-    r"|ได้คืนกี่(?:ดอล|บาท|%|เปอร์)"
-    r"|คิด\s*(?:เรท|ค่าคอมคืน|เงินคืน)\s*(?:ยังไง|อย่างไร)"
-    r"|วิธี\s*คิด\s*เรท"
+    rf"|(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์|percent).{{0,14}}{_REBATE_WORD_RE}"
+    rf"|{_REBATE_WORD_RE}.{{0,14}}(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์|percent)"
+    rf"|(?:ได้|ขอ|ถาม|รับ|เช็ก)?\s*{_REBATE_WORD_RE}.{{0,14}}(?:เท่า\s*(?:ไหร่|ไร)|กี่\s*(?:%|เปอร์|ดอล|บาท|เหรียญ|usd|thb)|คิด\s*(?:ยังไง|อย่างไร)|ดี\s*(?:ไหม|มั้ย)|สูง|ประมาณไหน)"
+    r"|(?:คืน|แบ่งคืน|จ่ายคืน|ให้)\s*(?:เท่า\s*(?:ไหร่|ไร)|กี่\s*(?:%|เปอร์|ดอล|บาท|เหรียญ|usd|thb)|ล็?อตละ)"
+    r"|(?:ล็?อตละ|ต่อ\s*(?:1|หนึ่ง)?\s*(?:lot|ล็?อต)).{0,16}(?:เท่า\s*(?:ไหร่|ไร)|กี่|ดอล|บาท|เหรียญ)"
+    r"|วิธี\s*คิด\s*(?:เรท|ค่าคืน|เงินคืน|รีเบต|รีเบท)"
     r")",
     re.IGNORECASE,
 )
-_NON_RATE_EXCLUDE_RE = re.compile(
+_RATE_TIME_EXCLUDE_RE = re.compile(
     r"(?:"
-    r"(?:เข้า|จ่าย|โอน)\s*(?:วันไหน|กี่โมง|เมื่อไหร่|เมื่อไร)"
+    r"(?:กี่\s*(?:วัน|โมง|ชั่วโมง|ชม\.?|นาที)|วันไหน|เมื่อ\s*(?:ไหร่|ไร)|ตอนไหน|เวลาไหน)"
     r"|บัญชี\s*(?:cent|เซนต์|เซน|micro|ไมโคร|pro|โปร)\b.{0,24}(?:ได้ไหม|ได้มั้ย|ได้หรือเปล่า|รับได้)"
     r")",
     re.IGNORECASE,
 )
+_NON_RATE_TOPIC_RE = re.compile(r"(?:โบนัส|bonus|margin\s*level|มาร์จิ้น|เลเวอเรจ|leverage)", re.IGNORECASE)
 
 _PREV_REBATE_QUESTION_RE = re.compile(
     r"(?:เคย(?:ได้)?รับ(?:เงินคืน|รีเบต|รีเบท)|รับอยู่ประมาณเท่าไหร่)",
@@ -98,7 +101,10 @@ TRACKED_PARTNER_IDS = ("1076642734510546315", "898DY", "MNVIP30", "MNFUNDS", "QP
 
 _ASK_BROKER_BUBBLE = "ตอนนี้เทรดกับโบรกไหนอยู่ครับ XM หรือ Exness ครับ"
 _PAYOUT_DAY_Q_RE = re.compile(
-    r"(?:รีเบต|รีเบท|rebate|เงินคืน).{0,24}(?:เข้า|จ่าย|โอน)(?:เข้า)?(?:พอร์ต|บัญชี|กระเป๋า|mywallet|wallet|\s){0,12}(?:วันไหน|กี่โมง|เมื่อไหร่|เมื่อไร|เวลาไหน|ตอนไหน)",
+    r"(?:"
+    r"(?:รีเบต|รีเบท|rebate|เงินคืน|คืนเงิน|ค่าคืน).{0,24}(?:เข้า|จ่าย|โอน|คืน)?(?:เข้า)?(?:พอร์ต|บัญชี|กระเป๋า|mywallet|wallet|\s){0,12}(?:กี่\s*(?:วัน|โมง|ชั่วโมง|ชม\.?)|วันไหน|เมื่อ\s*(?:ไหร่|ไร)|เวลาไหน|ตอนไหน|รอบไหน|นานแค่ไหน)"
+    r"|(?:เข้า|จ่าย|โอน)\s*(?:รีเบต|รีเบท|rebate|เงินคืน).{0,16}(?:กี่\s*(?:วัน|โมง|ชั่วโมง|ชม\.?)|วันไหน|เมื่อ\s*(?:ไหร่|ไร)|เวลาไหน|ตอนไหน|รอบไหน)"
+    r")",
     re.IGNORECASE,
 )
 _XM_MENTION_RE = re.compile(r"\bxm\b|เอ็กซ์เอ็ม|เอ็กเอ็ม", re.IGNORECASE)
@@ -137,11 +143,21 @@ def is_missing_money_or_rebate(text: str) -> bool:
     return has_missing_money_issue(s) or bool(_MISSING_MONEY_OR_REBATE_RE.search(s))
 
 
-def looks_like_rate_question(text: str) -> bool:
+def looks_like_rate_question(
+    text: str,
+    *,
+    history: Sequence[Mapping[str, Any]] | None = None,
+) -> bool:
     s = str(text or "")
-    if _NON_RATE_EXCLUDE_RE.search(s) and not has_pct_or_rate(s):
+    # Right after we asked about their previous rebate, a bare "%" / amount answer belongs to asks_rate.
+    if history and history_already_asked_prev_rebate(history) and has_pct_or_rate(s):
+        return True
+    # Bare timing / account-eligibility / bonus / margin-level messages are never rate questions.
+    if _NON_RATE_TOPIC_RE.search(s) and not re.search(r"รีเบต|รีเบท|rebate|เงินคืน|ค่าคืน", s, re.IGNORECASE):
         return False
-    return has_pct_or_rate(s) or bool(_ASKS_RATE_RE.search(s))
+    if _RATE_TIME_EXCLUDE_RE.search(s) and not re.search(r"(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์|เรท|rate|ล็?อตละ)", s, re.IGNORECASE):
+        return False
+    return bool(_ASKS_RATE_RE.search(s))
 
 
 def history_already_asked_prev_rebate(history: Sequence[Mapping[str, Any]] | None) -> bool:
@@ -210,7 +226,7 @@ def apply_lunar_rules(
 
     # 3) Rate / percentage question: EITHER model intent OR regex second net.
     #    Ask previous rebate ONCE; if history already asked, escalate.
-    if intent == "asks_rate" or looks_like_rate_question(inbound):
+    if intent == "asks_rate" or looks_like_rate_question(inbound, history=history):
         if history_already_asked_prev_rebate(history):
             return {
                 "action": "escalate",

@@ -335,7 +335,7 @@ def _case_asks_pct(case: Mapping[str, Any]) -> bool:
     """Scorer helper (may use `category` label): True when the case asks about rate / percentage."""
     if str(case.get("category") or "").strip().lower() in ("asks_percentage", "asks_rate"):
         return True
-    return looks_like_rate_question(str(case.get("inbound") or ""))
+    return looks_like_rate_question(str(case.get("inbound") or ""), history=case.get("history"))
 
 
 def pre_model_arm_b_decision(raw_case: Mapping[str, Any]) -> dict[str, Any] | None:

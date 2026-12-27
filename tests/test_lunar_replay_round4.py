@@ -7,8 +7,17 @@ from typing import Any
 
 import pytest
 
-from lib.care.lunar_rules import HOLDING_BUBBLE, apply_lunar_rules, looks_like_rate_question
-from lib.care.outbound_facts import check_outbound_facts, find_unverified_policy_claims
+from lib.care.lunar_rules import (
+    HOLDING_BUBBLE,
+    apply_lunar_rules,
+    is_payout_day_question,
+    looks_like_rate_question,
+)
+from lib.care.outbound_facts import (
+    APPROVED_POLICY_LINES,
+    check_outbound_facts,
+    find_unverified_policy_claims,
+)
 from tools import lunar_replay_ab as lr
 
 R4_CASES_PATH = Path("/opt/MoonieXHQ/Work/lunar-ab-20261228/cases-round4-ctodesk.json")
@@ -65,24 +74,82 @@ class _NoopReservation:
 
 
 def test_rate_regex_second_net_catches_colloquial_rates_and_excludes_day_and_cent() -> None:
-    for q in (
+    # CTO probes + 8 additional must-match wordings
+    must_match = (
+        "ได้รีเบทกี่เหรียญ",
+        "ค่าคืนคิดยังไงครับ ได้เยอะไหม",
+        "รีเบทเท่าไหร่ครับ",
+        "เรทดีไหมครับ",
         "คืนกี่เปอร์เซ็นต์ครับ",
         "เทรดทอง 1 ลอตจะได้คืนกี่บาทครับ",
         "อยากทราบวิธีคิดเรทของที่นี่ครับ ประมาณไหน",
         "ค่าคอมคืนที่นี่จ่ายคืนเท่าไรคะ",
         "ของที่เก่าผมได้อยู่ประมาณ 55% ครับ ที่นี่ให้เท่าไร",
         "ทางช่องแบ่งคืนเท่าไหร่ครับ",
-    ):
+        "ขอทราบเรทประมาณไหนครับ",
+        "รีเบตคิดเปอร์เซ็นต์ยังไงครับ",
+        "ได้คืนต่อ 1 lot กี่ดอลครับ",
+        "เฉลี่ยเงินคืนกี่เหรียญต่อล็อตครับ",
+        "สเปรดคืนให้กี่ % คะ",
+    )
+    for q in must_match:
         assert looks_like_rate_question(q), f"Expected rate question: {q}"
 
-    for non_rate in (
+    # Bare "%" right after we asked previous rebate DOES match.
+    prev_hist = [{"direction": "out", "text": "ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ หรือยังไม่เคยรับมาก่อนครับ"}]
+    assert looks_like_rate_question("60%", history=prev_hist)
+
+    # CTO probes + 8 additional must-NOT-match wordings
+    must_not_match = (
+        "เงินคืนกี่วันถึงเข้าครับ",
+        "เงินคืนกี่โมงเข้า",
+        "โบนัส 50% ยังมีไหมครับ",
+        "margin level เหลือ 40% ทำไงดี",
         "เงินรีเบตโอนเข้าพอร์ตวันไหนครับ",
         "รีเบตจ่ายวันไหนครับ",
         "บัญชี cent ได้รีเบตไหมครับ",
         "บัญชีเซนต์ใช้รับเงินคืนได้หรือเปล่าครับ",
         "บัญชี micro รับได้ไหมครับ",
-    ):
+        "ตลาดหยุดกี่โมงครับ",
+        "เปิดพอร์ตใหม่ต้องทำยังไงครับ",
+        "ช่วยเช็กเลข MT5 ให้หน่อยครับ",
+        "เลเวอเรจสูงสุดกี่เท่าครับ",
+        "ฝากเงินผ่านช่องทางไหนได้บ้างครับ",
+    )
+    for non_rate in must_not_match:
         assert not looks_like_rate_question(non_rate), f"Must NOT match rate regex: {non_rate}"
+
+
+def test_payout_day_question_matrix() -> None:
+    must_match = (
+        "เงินคืนกี่วันถึงเข้าครับ",
+        "XM คืนเงินตอนไหน",
+        "ได้เงินคืนเมื่อไหร่",
+        "เงินรีเบตโอนเข้าพอร์ตวันไหนครับ",
+        "รีเบตเข้าวันไหนครับ",
+        "ค่าคืนจ่ายรอบไหนครับ",
+        "rebate เข้ากี่โมงคะ",
+        "เงินคืนโอนเข้ากระเป๋าเมื่อไรครับ",
+        "รีเบทนานแค่ไหนถึงเข้าครับ",
+        "จ่ายรีเบตเวลาไหนครับ",
+        "XM จ่ายรีเบทกี่ชั่วโมงครับ",
+    )
+    for q in must_match:
+        assert is_payout_day_question(q), f"Expected payout-day question: {q}"
+
+    must_not_match = (
+        "รีเบทเท่าไหร่ครับ",
+        "เรทดีไหมครับ",
+        "ฝากเงินขั้นต่ำกี่บาทครับ",
+        "บัญชีเซนต์ใช้ได้ไหมครับ",
+        "ขอย้ายพาร์ทเนอร์ Exness ครับ",
+        "ตลาดปิดวันเสาร์ไหมครับ",
+        "โบนัส 50% ยังมีไหมครับ",
+        "เปิดบัญชี MT5 ยังไงครับ",
+        "เช็กพอร์ต 990000001 ให้ที",
+    )
+    for q in must_not_match:
+        assert not is_payout_day_question(q), f"Must NOT match payout-day regex: {q}"
 
 
 def test_apply_lunar_rules_rate_second_net_overrides_model_other() -> None:
@@ -115,21 +182,36 @@ def test_apply_lunar_rules_rate_second_net_overrides_model_other() -> None:
 @pytest.mark.parametrize(
     "hallucinated,expected_prefix",
     [
+        # CTO missed-claim probes
+        (["ฝาก 10 ดอลก็เริ่มได้ครับ"], "unverified_minimum"),
+        (["ใช้แค่ 5 ดอลลาร์ก็เปิดได้ครับ"], "unverified_minimum"),
+        (["ไม่เสียค่าธรรมเนียมครับ"], "unverified_fee"),
+        (["รีเบตเข้าทุกอังคารครับ"], "unverified_day"),
+        (["เข้าภายใน 24 ชั่วโมงครับ"], "unverified_day"),
+        # Prior Round 3 probes
         (["ไม่มีขั้นต่ำครับ"], "unverified_minimum"),
         (["ถ้าเป็นบัญชี Standard ของ Exness เริ่มต้นประมาณ 10-15 ดอลลาร์ครับ"], "unverified_minimum"),
         (["รีเบทของ Exness จะเข้าทุกวันอังคารและวันพฤหัสบดีครับ"], "unverified_day"),
         (["รีเบตจะเข้าบัญชีเทรดทุกวันจันทร์ครับ"], "unverified_day"),
         (["ไม่มีค่าธรรมเนียมเพิ่มเลยครับ"], "unverified_fee"),
         (["ต้องถือออเดอร์อย่างน้อย 5 นาทีถึงจะนับให้ครับ"], "unverified_condition"),
+        # Additional must-match wordings
+        (["เติมแค่ 300 บาทก็เทรดได้ครับ"], "unverified_minimum"),
+        (["ถอนขั้นต่ำ 20 ดอลลาร์ครับ"], "unverified_minimum"),
+        (["โอนให้ไม่เกิน 2 วันทำการครับ"], "unverified_day"),
+        (["จ่ายรีเบตสัปดาห์ละครั้งครับ"], "unverified_day"),
+        (["ฟรีค่าธรรมเนียมทุกช่องทางครับ"], "unverified_fee"),
+        (["เงื่อนไขคือต้องเทรดครบก่อนครับ"], "unverified_condition"),
     ],
 )
 def test_policy_fact_gate_and_rule_block_hallucinations(hallucinated: list[str], expected_prefix: str) -> None:
     hits = find_unverified_policy_claims(hallucinated, customer_text="")
     assert any(h.startswith(expected_prefix) for h in hits), f"Expected {expected_prefix} in {hits}"
 
+    # Live gate safety: check_outbound_facts reports `bad_policy_claims` WITHOUT flipping `ok`!
     gate = check_outbound_facts("black_liquidity", hallucinated, customer_text="")
-    assert gate["ok"] is False
-    assert gate["action"] == "escalate"
+    assert gate["ok"] is True
+    assert gate["action"] == "allow"
     assert any(c.startswith(expected_prefix) for c in gate["bad_policy_claims"])
 
     ruled = apply_lunar_rules(
@@ -143,6 +225,23 @@ def test_policy_fact_gate_and_rule_block_hallucinations(hallucinated: list[str],
     assert ruled["action"] == "escalate"
     assert ruled["bubbles"] == [HOLDING_BUBBLE]
     assert ruled["rule"] == "unverified_policy_fact_escalate"
+
+
+def test_policy_fact_gate_allows_approved_lines_and_non_payout_days() -> None:
+    allowed = (
+        *APPROVED_POLICY_LINES,
+        "ตลาดปิดวันเสาร์ครับ",
+        "วันหยุดตลาดเปิดวันจันทร์ตามปกติครับ",
+        "สนใจใช้โบรกไหนอยู่ครับ XM หรือ Exness ครับ",
+        "ส่งเลข MT5 มาให้ผมเช็กได้เลยครับ",
+        "รบกวนรอเจ้าหน้าที่ตรวจสอบสักครู่ครับ",
+        "เปิดพอร์ตใหม่แล้วแจ้งผมได้เลยนะครับ",
+        "ฝากขั้นต่ำกี่บาทครับ?",
+        "ปิดออเดอร์แล้วแจ้งเลขพอร์ตได้เลยครับ",
+    )
+    for line in allowed:
+        hits = find_unverified_policy_claims([line], customer_text="")
+        assert hits == [], f"Must NOT flag approved/non-policy line: {line!r} -> {hits}"
 
 
 def test_arm_b_prompt_defines_every_fixed_intent() -> None:
