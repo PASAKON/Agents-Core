@@ -122,7 +122,15 @@ def _bad_cfg_dict(obj):
                 return True
     return False
 
-for cfg in (Path("/etc/codex/config.toml"), codex_home / "config.toml", cwd / ".codex" / "config.toml"):
+# Codex skips a hook file in the user's own folder until somebody trusts it by hand; the system folder counts
+# as managed. On Windows only that one is accepted (27 Dec: the user file was there and no guard ran).
+windows = os.name == "nt"
+system_dir = Path(os.environ.get("ProgramData", "C:/ProgramData"), "OpenAI", "Codex") if windows else Path("/etc/codex")
+hook_files = [system_dir / "hooks.json"]
+if not windows:
+    hook_files += [codex_home / "hooks.json", cwd / ".codex" / "hooks.json"]
+
+for cfg in (system_dir / "config.toml", codex_home / "config.toml", cwd / ".codex" / "config.toml"):
     if not cfg.is_file():
         continue
     text = cfg.read_text(encoding="utf-8", errors="replace")
@@ -179,7 +187,7 @@ def _matches_all(entry):
 
 need = {"PreToolUse", "UserPromptSubmit", "Stop"}
 found = set()
-for cand in (Path("/etc/codex/hooks.json"), codex_home / "hooks.json", cwd / ".codex" / "hooks.json"):
+for cand in hook_files:
     if not cand.is_file():
         continue
     try:

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Idempotent setup/check script for Codex inside Paseo on Contabo and winbox (O-20261226-0640-c681).
-# winbox (Git Bash) has no /etc/codex; there the user's own ~/.codex holds the guards.
+# Codex runs only hooks it trusts, and it trusts the system folder: /etc/codex, on winbox
+# C:\ProgramData\OpenAI\Codex. The flags go on only after Codex itself says that all three guards are trusted.
 #
 # Usage:
 #   bash scripts/paseo/enable-codex-paseo.sh check
@@ -27,7 +28,7 @@ if [ -x "$ROOT/.venv/Scripts/python.exe" ]; then
   WIN_ROOT="$(cd "$ROOT" && pwd -W)"
   BRIDGE="$WIN_ROOT/scripts/hook-codex-guard-bridge.py"
   GUARD_PY="$WIN_ROOT/.venv/Scripts/python.exe"
-  HOOK_DIRS=("$CODEX_HOME_DIR")
+  HOOK_DIRS=("$(cygpath -u "${PROGRAMDATA:-C:\\ProgramData}")/OpenAI/Codex")
   FLAGS=("$PASEO_HOME/org-codex-ph-on") # no C-level runs on winbox
 fi
 
@@ -82,6 +83,52 @@ tmp.replace(p)
 PY
 }
 
+# Asks Codex which hooks it would run. A hooks.json on disk proves nothing: an untrusted one is skipped in silence.
+guards_trusted() {
+  python3 - "$BRIDGE" "$ROOT" <<'PY'
+import json, shutil, subprocess, sys, threading
+bridge, cwd = sys.argv[1:3]
+cli = shutil.which("codex.cmd") or shutil.which("codex")
+if not cli:
+    sys.exit("MISSING: codex CLI")
+p = subprocess.Popen([cli, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                     text=True, encoding="utf-8")
+timer = threading.Timer(40, p.kill)
+timer.start()
+def send(msg):
+    p.stdin.write(json.dumps(msg) + "\n")
+    p.stdin.flush()
+trusted = set()
+try:
+    send({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "org-guard-check", "version": "1"},
+                                                      "capabilities": {"experimentalApi": True}}})
+    for line in p.stdout:
+        msg = json.loads(line)
+        if msg.get("id") == 1:
+            send({"method": "initialized"})
+            send({"id": 2, "method": "hooks/list", "params": {"cwds": [cwd]}})
+        elif msg.get("id") == 2:
+            for entry in msg.get("result", {}).get("data", []):
+                for h in entry["hooks"]:
+                    if h["enabled"] and h["trustStatus"] in ("managed", "trusted") and bridge in (h.get("command") or ""):
+                        trusted.add(h["eventName"])
+            break
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    print(f"codex hooks/list: {type(exc).__name__}", file=sys.stderr)
+finally:
+    timer.cancel()
+    try:
+        p.stdin.close()
+        p.wait(10)
+    except (OSError, subprocess.TimeoutExpired):
+        p.kill()
+missing = {"preToolUse", "userPromptSubmit", "stop"} - trusted
+if missing:
+    sys.exit("NOT TRUSTED by codex: " + ", ".join(sorted(missing)))
+print("trust: codex runs all three guards OK")
+PY
+}
+
 check_all() {
   local rc=0
   if command -v codex >/dev/null 2>&1; then
@@ -108,6 +155,7 @@ check_all() {
     echo "MISSING: $cfg [features] hooks=true" >&2
     rc=1
   fi
+  guards_trusted || rc=1
   for flag in "${FLAGS[@]}"; do
     [ -e "$flag" ] && echo "flag: $flag ON" || { echo "FLAG OFF: $flag" >&2; rc=1; }
   done
@@ -137,5 +185,10 @@ for d in "${HOOK_DIRS[@]}"; do
 done
 
 ensure_hooks_enabled_in_toml "$CODEX_HOME_DIR/config.toml"
+if ! guards_trusted; then
+  rm -f "${FLAGS[@]}"
+  echo "REFUSED: codex would skip the org guards, so Codex stays off for org sessions" >&2
+  exit 2
+fi
 touch "${FLAGS[@]}"
 check_all

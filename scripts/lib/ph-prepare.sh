@@ -23,6 +23,7 @@ if [ "$ROLE" = "project_head" ]; then
   if ! PH_PROBLEM="$(cd "$ROOT" && PH_LANE="$PH_LANE" PH_PROJECT="$PH_PROJECT" \
         PH_SID="${CXO_SESSION_ID:-}" PH_LOCKS="$ROOT/state/locks" "$PH_PY" -c '
 import os, re, sys
+my_uid = getattr(os, "geteuid", lambda: 0)()  # Windows has no uids: st_uid is 0 there
 from lib.roles import ph_lane_refusal, ph_project_refusal
 lane, sid = os.environ["PH_LANE"], os.environ["PH_SID"]
 why = ph_lane_refusal(lane) or ph_project_refusal(os.environ["PH_PROJECT"])
@@ -36,7 +37,7 @@ if not why:
     except (OSError, ValueError):
         kind = owner_lane = owner = ""
         st = None
-    if st is None or st.st_uid not in (0, os.geteuid()) or kind != "cxo" or owner_lane != lane or not owner:
+    if st is None or st.st_uid not in (0, my_uid) or kind != "cxo" or owner_lane != lane or not owner:
         why = (f"no owner record for project_head-{sid} naming lane {lane}; "
                "start a Project Head with scripts/spawn-ph.sh")
 print(why or "")
