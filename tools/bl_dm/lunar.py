@@ -2632,7 +2632,7 @@ def plan_lunar_turn_or_agno(
         agno_url=agno_url,
         agno_transport=agno_transport,
     )
-    return _apply_outbound_facts_gate(
+    gated = _apply_outbound_facts_gate(
         dec,
         messages,
         channel_slug=channel_slug,
@@ -2640,6 +2640,37 @@ def plan_lunar_turn_or_agno(
         facts_mode=facts_mode,
         row_id=None,
     )
+    if dec.model_used:
+        try:
+            from lib.care.lunar_shadow import try_schedule_shadow_turn
+
+            def _build_dm_shadow_ctx() -> dict[str, Any]:
+                _sh_norm = normalize_messages(messages)
+                _sh_turns = group_turns(_sh_norm)
+                return {
+                    "history": [
+                        {"direction": m.direction, "text": m.text}
+                        for m in _sh_norm[:-1]
+                        if (m.text or "").strip()
+                    ],
+                    "inbound": _sh_turns[-1].text.strip() if _sh_turns else "",
+                    "tool_calls": list(dec.tool_calls or ()),
+                    "mt5_id_hint": str(dec.mt5_id or (dec.facts or {}).get("mt5_id") or ""),
+                    "customer_ref": str(customer_id or ""),
+                    "customer_name": str(display_name or ""),
+                    "customer_handle": str(user_handle or ""),
+                }
+
+            try_schedule_shadow_turn(
+                channel_slug="bl_tiktok_dm",
+                agno_action=str(dec.action or "escalate"),
+                agno_bubbles=list(dec.bubbles or ()),
+                agno_model=str(dec.model_used or ""),
+                context_builder=_build_dm_shadow_ctx,
+            )
+        except Exception:  # noqa: BLE001 -- shadow must never break live reply
+            pass
+    return gated
 
 
 def _plan_lunar_turn_or_agno_inner(

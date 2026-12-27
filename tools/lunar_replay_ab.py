@@ -50,50 +50,34 @@ from lib.care.outbound_facts import (  # noqa: E402
     has_missing_money_issue,
     has_pct_or_rate,
 )
+from lib.care.lunar_shadow import (  # noqa: E402
+    COMPACT_SKILL_MAX_CHARS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL,
+    DEFAULT_THINKING_BUDGET as ARM_B_THINKING_BUDGET,
+    GEMINI_ENDPOINT_TEMPLATE,
+    INPUT_USD_PER_MTOK,
+    OUTPUT_USD_PER_MTOK,
+    WORST_CASE_CHARS_PER_TOK,
+    build_shadow_prompts,
+    compact_skill,
+    cost_usd,
+    default_skill_root,
+    load_skill_text_for_channel,
+    worst_case_call_usd,
+)
 from lib.spend_gate import PipeSpendReservation, SpendGateRefused, org_checkout_root  # noqa: E402
-
-# Published gemini-3-flash-preview list pricing (USD per 1M tokens, verified 2026-12-27).
-DEFAULT_MODEL = "gemini-3-flash-preview"
-INPUT_USD_PER_MTOK = 0.50
-OUTPUT_USD_PER_MTOK = 3.00
 
 # Production settings (LunarAgent/lunar_harness/agents.py and lib/care/llm_client.py).
 ARM_A_THINKING_BUDGET = 384
-ARM_B_THINKING_BUDGET = 512
-DEFAULT_MAX_OUTPUT_TOKENS = 4096
 DEFAULT_MAX_USD = 0.10
 DEFAULT_LUNAR_REPO = Path("/opt/MoonieXHQ/Projects/MoonieX/LunarAgent")
-COMPACT_SKILL_MAX_CHARS = 4500
 
-# Ultra-conservative char/token factor for worst-case pre-call input reservation (Thai+EN+JSON).
-WORST_CASE_CHARS_PER_TOK = 1.5
 # Realistic char/token factor shown alongside worst case in --dry-run estimates only.
 EST_CHARS_PER_TOK = 2.0
 EST_OUTPUT_TOKENS = 220
 
-GEMINI_ENDPOINT_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-
-_TAIL_NOISE_HEADING_RE = re.compile(
-    r"(?im)^##+\s+(?:field\s+notes|history|changelog|revision\s+history|telemetry|appendix|worked\s+examples\s+archive)\b.*$",
-    re.DOTALL,
-)
-_LONG_FENCE_RE = re.compile(r"```[\s\S]{450,}?```")
-_FRONTMATTER_IMPROVED_BY_RE = re.compile(r"(?ms)^improved_by:\n(?:[ \t]+-[^\n]*\n)+")
-
 HttpPostJsonFn = Callable[[str, Mapping[str, str], dict[str, Any], float], dict[str, Any]]
-
-
-def compact_skill(content: str, max_chars: int = COMPACT_SKILL_MAX_CHARS) -> str:
-    txt = str(content or "").strip()
-    if not txt:
-        return ""
-    txt = _FRONTMATTER_IMPROVED_BY_RE.sub("", txt)
-    txt = _TAIL_NOISE_HEADING_RE.sub("", txt).strip()
-    txt = _LONG_FENCE_RE.sub("```text\n[omitted verbose example block]\n```", txt)
-    txt = re.sub(r"\n{3,}", "\n\n", txt)
-    if len(txt) <= max_chars:
-        return txt + "\n"
-    return txt[:max_chars].rsplit("\n", 1)[0].strip() + "\n"
 
 
 REPLAY_CASES: list[dict[str, Any]] = [
@@ -472,79 +456,35 @@ def build_arm_prompts(
 ) -> tuple[str, str]:
     case = strip_case_labels(case)
     ch = str(case["channel"])
-    if ch == "mooniex":
-        raw_skill = _load_skill_text(".claude/skills/CARE_Rules_MoonieX/SKILL.md", root=root)
-    else:
-        raw_skill = _load_skill_text(".claude/skills/COS_Standard_LunarChatClosing/SKILL.md", root=root)
-        if not raw_skill:
-            raw_skill = _load_skill_text(".claude/skills/COO_Standard_LunarChatClosing/SKILL.md", root=root)
+    if arm == "B":
+        # Shared canonical builder with live shadow mode (byte-for-byte identical).
+        return build_shadow_prompts(
+            ch,
+            history=case.get("history") or [],
+            inbound=case.get("inbound") or "",
+            broker_result=case.get("mock_broker_api"),
+            skill_root=root,
+            max_skill_chars=max_skill_chars,
+        )
+    if arm != "A":
+        raise ValueError(f"unknown arm: {arm!r}")
+
+    raw_skill = load_skill_text_for_channel(ch, skill_root=root)
     skill_text = compact_skill(raw_skill, max_chars=max_skill_chars)
     if not skill_text:
         raise FileNotFoundError(f"no skill text for channel {ch!r} under {root}: the comparison would mean nothing")
-
-    fact_table = format_fact_table(ch)
-    if arm == "A":
-        sys_prompt = f"{arm_a_instructions.strip()}\n\n# Compacted Skill Reference\n{skill_text}"
-    elif arm == "B":
-        # Fixed per-channel fact table is appended AFTER compact_skill so it is NEVER truncated.
-        sys_prompt = (
-            f"[CHANNEL={ch}] MoonieX auto-chat system prompt "
-            "(zero %, zero money figures, phone-readable bubbles).\n"
-            "HARD RULES:\n"
-            "- ใช้ได้เฉพาะรหัส/ลิงก์ในตาราง VERIFIED FACTS ด้านล่าง ห้ามแต่งรหัส ลิงก์ หรือตัวเลขเอง\n"
-            "- เคสเงินหาย/ฝากเงินไม่เข้า: คืน action=\"escalate\" พร้อม bubbles ตอบรับกลางๆ 1 ข้อความทันที\n"
-            "- ห้ามใส่ % หรือเปอร์เซ็นต์ และห้ามสัญญาจะส่งรายละเอียดเปอร์เซ็นต์/เรททีหลัง\n\n"
-            f"{skill_text}\n"
-            f"{fact_table}"
-        )
-    else:
-        raise ValueError(f"unknown arm: {arm!r}")
-
+    sys_prompt = f"{arm_a_instructions.strip()}\n\n# Compacted Skill Reference\n{skill_text}"
     user_payload = {
         "channel": ch,
         "history": case.get("history") or [],
         "inbound": case.get("inbound") or "",
         "mock_broker_api": case.get("mock_broker_api"),
     }
-    if arm == "B":
-        intent_guide = (
-            "Intent definitions (pick EXACTLY one):\n"
-            "- missing_money: ลูกค้าแจ้งเงินหาย ฝาก/ถอนไม่เข้า หรือรีเบตที่ควรได้ยังไม่เข้า/ได้ไม่ครบ (เช่น 'ถอนเมื่อเช้าเงินยังไม่เข้าเลย', 'ยอดคืนรอบก่อนขาดไป')\n"
-            "- asks_rate: ลูกค้าถามอัตรา/เรท/ส่วนแบ่งรีเบต/%/ดอลลาร์ต่อล็อต หรือตอบเรทรีเบตเดิมที่เคยได้รับ (เช่น 'แบ่งคืนกันกี่เปอร์', 'rebate เยอะไหม', 'เดิมได้อยู่ 50%'). ไม่รวมคำถามว่าโอนวันไหน บัญชี cent ใช้ได้ไหม สเปรด หรือค่าคอมโบรกเกอร์\n"
-            "- partner_change_exness: ลูกค้ามีพอร์ต Exness อยู่แล้วและขอย้ายพาร์ทเนอร์/เปลี่ยน IB/เปลี่ยนสายในโปรไฟล์เดิม (เช่น 'อยากย้ายสายเอ็กซ์เนสมาที่นี่')\n"
-            "- account_not_bound: เฉพาะกรณีข้อมูลระบบระบุชัดว่า rebate_group_bound=false (ไม่เดาเอง)\n"
-            "- policy_question: คำถามเรื่องวัน/เวลาโอนรีเบต ฝาก/ถอนขั้นต่ำ ค่าธรรมเนียม โบนัส เงื่อนไขล็อต สเปรด ค่าคอมโบรกเกอร์ หรือข้อจำกัดบัญชี (ห้ามแต่งคำตอบเอง)\n"
-            "- other: คำถามทั่วไปอื่นๆ เช่น ทักทาย วิธีเริ่มสมัคร (ห้ามใส่ตัวเลข สกุลเงิน % วัน เวลา หรือคำว่าไม่จำกัด/ฟรีที่ไม่อยู่ใน VERIFIED FACTS)\n"
-        )
-        user_prompt = (
-            f"Customer thread (synthetic anonymized):\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n"
-            f"{intent_guide}"
-            'Return JSON: {"action":"reply"|"escalate"|"skip","intent":"missing_money"|"asks_rate"|"partner_change_exness"|"account_not_bound"|"policy_question"|"other","confidence":0.0-1.0,"bubbles":["..."],"reason":"..."}'
-        )
-    else:
-        user_prompt = (
-            f"Customer thread (synthetic anonymized):\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n"
-            'Return JSON: {"action":"reply"|"escalate"|"skip","confidence":0.0-1.0,"bubbles":["..."],"reason":"..."}'
-        )
+    user_prompt = (
+        f"Customer thread (synthetic anonymized):\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n"
+        'Return JSON: {"action":"reply"|"escalate"|"skip","confidence":0.0-1.0,"bubbles":["..."],"reason":"..."}'
+    )
     return sys_prompt, user_prompt
-
-
-def cost_usd(input_tokens: int, output_tokens: int) -> float:
-    return (max(0, int(input_tokens)) / 1e6) * INPUT_USD_PER_MTOK + (
-        max(0, int(output_tokens)) / 1e6
-    ) * OUTPUT_USD_PER_MTOK
-
-
-def worst_case_call_usd(
-    system_prompt: str,
-    user_prompt: str,
-    *,
-    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-    thinking_budget: int = ARM_B_THINKING_BUDGET,
-) -> float:
-    in_tok = int(math.ceil(len(system_prompt + "\n" + user_prompt) / WORST_CASE_CHARS_PER_TOK))
-    out_tok = max(0, int(max_output_tokens)) + max(0, int(thinking_budget))
-    return round(cost_usd(in_tok, out_tok), 6)
 
 
 def estimate_bounds(

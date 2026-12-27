@@ -35,6 +35,9 @@ FIXED_INTENTS = frozenset({
 })
 
 HOLDING_BUBBLE = "แอดมินรับเรื่องตรวจสอบให้นะครับ รบกวนรอสักครู่ครับ"
+VERIFIED_MARKET_HOURS_LINE = (
+    "ปกติตลาดทองคำและคู่เงินปิดวันเสาร์-อาทิตย์ และจะเปิดตลาดอีกครั้งเช้าวันจันทร์ครับ"
+)
 ASKS_PREV_REBATE_TEMPLATE = (
     "ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ หรือยังไม่เคยรับมาก่อนครับ",
 )
@@ -71,8 +74,8 @@ _ASKS_RATE_RE = re.compile(
     r"กี่\s*(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์)"
     rf"|(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์|percent).{{0,14}}{_REBATE_WORD_RE}"
     rf"|{_REBATE_WORD_RE}.{{0,14}}(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์|percent)"
-    rf"|(?:ได้|ขอ|ถาม|รับ|เช็ก)?\s*{_REBATE_WORD_RE}.{{0,16}}(?:เท่า\s*(?:ไหร่|ไร)|กี่\s*(?:%|เปอร์|ดอล|บาท|เหรียญ|usd|thb)|คิด\s*(?:ยังไง|อย่างไร)|ดี\s*(?:ไหม|มั้ย)|เยอะ\s*(?:ไหม|มั้ย)|สูง|ประมาณไหน)"
-    r"|(?:คืน|แบ่งคืน|จ่ายคืน|ให้)\s*(?:เท่า\s*(?:ไหร่|ไร)|กี่\s*(?:%|เปอร์|ดอล|บาท|เหรียญ|usd|thb)|ล็?อตละ)"
+    rf"|(?:ได้|ขอ|ถาม|รับ|เช็ก)?\s*{_REBATE_WORD_RE}.{{0,16}}(?:เท่า\s*(?:ไหร่|ไร)|กี่\s*(?:%|เปอร์|ดอล|บาท|เหรียญ|usd|thb)|คิด\s*(?:ยังไง|อย่างไร)|(?:ดี|เยอะ)(?:กว่า)?\s*(?:ไหม|มั้ย|ปะ|ป่ะ|หรือเปล่า|เปล่า|เหรอ|หรอ)|สูง(?:กว่า)?\s*(?:ไหม|มั้ย|ปะ|ป่ะ|หรือเปล่า|เปล่า)?|ประมาณไหน)"
+    r"|(?:คืน|แบ่งคืน|จ่ายคืน|ให้(?:คืน)?)\s*(?:เท่า\s*(?:ไหร่|ไร)|กี่\s*(?:%|เปอร์|ดอล|บาท|เหรียญ|usd|thb)|ล็?อตละ|(?:ดี|เยอะ|สูง)(?:กว่า)?\s*(?:ไหม|มั้ย|ปะ|ป่ะ|หรือเปล่า|เปล่า|เหรอ|หรอ))"
     r"|(?:ล็?อตละ|ต่อ\s*(?:1|หนึ่ง)?\s*(?:lot|ล็?อต)).{0,16}(?:เท่า\s*(?:ไหร่|ไร)|กี่|ดอล|บาท|เหรียญ)"
     r"|วิธี\s*คิด\s*(?:เรท|ค่าคืน|เงินคืน|รีเบต|รีเบท)"
     r")",
@@ -230,6 +233,13 @@ _PAYOUT_DAY_Q_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_MARKET_WEEKEND_Q_RE = re.compile(
+    r"(?:"
+    r"ตลาด.{0,14}(?:เปิด|ปิด).{0,16}(?:เสาร์|อาทิตย์|วันหยุด)"
+    r"|(?:เสาร์|อาทิตย์|วันหยุด).{0,14}ตลาด.{0,14}(?:เปิด|ปิด)"
+    r")",
+    re.IGNORECASE,
+)
 _XM_MENTION_RE = re.compile(r"\bxm\b|เอ็กซ์เอ็ม|เอ็กเอ็ม", re.IGNORECASE)
 _EXNESS_MENTION_RE = re.compile(r"exness|เอ็กซ์เนส|เอ็กเนส", re.IGNORECASE)
 
@@ -259,6 +269,10 @@ def _detect_thread_broker(
 
 def is_payout_day_question(text: str) -> bool:
     return bool(_PAYOUT_DAY_Q_RE.search(str(text or "")))
+
+
+def is_market_weekend_question(text: str) -> bool:
+    return bool(_MARKET_WEEKEND_Q_RE.search(str(text or "")))
 
 
 def is_missing_money_or_rebate(text: str) -> bool:
@@ -401,6 +415,16 @@ def apply_lunar_rules(
             "intent": "asks_rate",
             "rule": "asks_rate_prev_rebate_first",
             "reason": model_reason or "rule:asks_rate_prev_rebate_first",
+        }
+
+    # 3b) Standard weekend market hours (narrow deterministic reply; never relaxes allowlist gate).
+    if is_market_weekend_question(inbound):
+        return {
+            "action": "reply",
+            "bubbles": [VERIFIED_MARKET_HOURS_LINE],
+            "intent": "other",
+            "rule": "market_hours_weekend_standard",
+            "reason": model_reason or "rule:market_hours_weekend_standard",
         }
 
     # 4) Exness partner change: channel-specific 3-bubble template (never duplicates ID).
