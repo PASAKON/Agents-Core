@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-103 org skills by kind — Rules 13 · Knowledge 20 · Workflow 8 · Procedure 24 · Standard 20 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 43
+103 org skills by kind — Rules 13 · Knowledge 20 · Workflow 8 · Procedure 24 · Standard 20 · Gate 6 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 5
 
 ## Rules
 
@@ -193,44 +193,6 @@ Delete through `scripts/skill-curator.py archive <old>` once the date has passed
 | `COO_Procedure_ToolValueWeekly` | `COS_Procedure_ToolValueWeekly` | 2027-01-25 |
 | `COO_Protocol_SkillCurator` | `COS_Protocol_SkillCurator` | 2027-01-25 |
 | `COO_Rules_MoonieXCare` | `CARE_Rules_MoonieX` | 2027-01-02 |
-| `CTO_ChatGPT-Image_LakornCover` | `CMO_Procedure_ChatGPTImage_LakornCover` | 2026-10-27 |
-| `CTO_Film_Production` | `CMO_Knowledge_Film_Production` | 2026-10-27 |
-| `CTO_Film_PromptFormat` | `CMO_Standard_Film_PromptFormat` | 2026-10-27 |
-| `CTO_Film_Workflow` | `CMO_Workflow_ShortFilm` | 2026-10-27 |
-| `CTO_Flow_Omni1.1_Continuity` | `CMO_Gate_Flow_Omni1.1_Continuity` | 2026-10-27 |
-| `CTO_Flow_Omni1.1_FilmQC` | `CMO_Gate_Flow_Omni1.1_FilmQC` | 2026-10-27 |
-| `CTO_Flow_Omni1.1_Ops` | `CMO_Knowledge_Flow_Omni1.1` | 2026-10-27 |
-| `CTO_MiniMax_H3` | `CMO_Knowledge_MiniMax_H3` | 2026-10-27 |
-| `CTO_Seedance2.5_Higgsfield` | `CMO_Knowledge_Seedance2.5_Higgsfield` | 2026-10-27 |
-| `CTO_Story_ThaiMoralDrama` | `CMO_Standard_Story_ThaiMoralDrama` | 2026-10-27 |
-| `CTO_Wan3.0_TopView` | `CMO_Knowledge_Wan3.0_TopView` | 2026-10-27 |
-| `CXO_Run_Inbox` | `ALL_Protocol_RunInbox` | 2026-10-27 |
-| `VIDEO_EDITOR_jev-editor-helper` | `CMO_Procedure_BlackLiquidity_JevEditor` | 2026-10-27 |
-| `blackliquidity-cut` | `CMO_Procedure_BlackLiquidity_Cut` | 2026-10-27 |
-| `blackliquidity-script` | `CMO_Standard_BlackLiquidity_Script` | 2026-10-27 |
-| `blender-previz` | `CMO_Procedure_Blender_Previz` | 2026-10-27 |
-| `browser-operator` | `BROWSER_OPERATOR_Protocol_Playbook` | 2026-10-27 |
-| `character-reference-sheet` | `CMO_Procedure_CharacterSheet` | 2026-10-27 |
-| `cookierun-labeling` | `CTO_Knowledge_CookieRun_Labeling` | 2026-10-27 |
-| `cto-merge-checklist` | `CTO_Gate_MergeChecklist` | 2026-10-27 |
-| `delegate-external-agent` | `CXO_Protocol_DelegateExternal` | 2026-10-27 |
-| `dev-spawn-protocol` | `CXO_Protocol_DevSpawn` | 2026-10-27 |
-| `disk-hygiene` | `ALL_Rules_DiskHygiene` | 2026-10-27 |
-| `gdrive-filing` | `CXO_Rules_GDrive_Filing` | 2026-10-27 |
-| `hq-filing` | `ALL_Rules_HQ_Filing` | 2026-10-27 |
-| `jev-ops` | `ALL_Knowledge_Jev` | 2026-10-27 |
-| `jules-ops` | `CTO_Knowledge_Jules` | 2026-10-27 |
-| `line-messaging` | `CXO_Knowledge_LINE_Messaging` | 2026-10-27 |
-| `mooniex-finance` | `CFO_Rules_Finance` | 2026-10-27 |
-| `mooniex-video-editor` | `VIDEO_EDITOR_Protocol_Playbook` | 2026-10-27 |
-| `real-footage-capture` | `CMO_Procedure_RealFootageCapture` | 2026-10-27 |
-| `reel-editor-th` | `CMO_Procedure_ReelEditor_TH` | 2026-10-27 |
-| `skill-author` | `ALL_Protocol_SkillAuthor` | 2026-10-27 |
-| `skill-curator` | `COS_Protocol_SkillCurator` | 2026-10-27 |
-| `spawn-web-designer` | `CTO_Protocol_SpawnWebDesigner` | 2026-10-27 |
-| `tig-scene-engine` | `CMO_Gate_Story_SceneEngine` | 2026-10-27 |
-| `winbox-desktop-gui` | `CTO_Knowledge_Winbox_DesktopGUI` | 2026-10-27 |
-| `winbox-pc-lease` | `ALL_Rules_Winbox_PCLease` | 2026-10-27 |
 
 ## Not tagged (skill-lint code 11)
 
