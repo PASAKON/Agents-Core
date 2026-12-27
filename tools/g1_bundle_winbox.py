@@ -232,7 +232,7 @@ def run_candidate_c(sha: str, repo_url: str):
             if ev.exists():
                 shutil.rmtree(ev, ignore_errors=True)
             t0 = time.monotonic()
-            rf = run_cmd([vpy, str(scripts / "fetch.py"), str(clip), "--out", str(ev)], cwd=str(work), env=env, timeout=300)
+            rf = run_cmd([vpy, str(scripts / "fetch.py"), str(ev), str(clip)], cwd=str(work), env=env, timeout=300)
             if rf.returncode != 0:
                 out["clips"][cid] = {"ok": False, "stage": "fetch", "error": (rf.stderr or rf.stdout)[-600:]}
                 print(f"[C {cid}] fetch FAILED rc={rf.returncode}", flush=True)
@@ -267,11 +267,13 @@ def run_candidate_c(sha: str, repo_url: str):
 
 def main():
     b_sha, b_repo, c_sha, c_repo = sys.argv[1:5]
-    res_b = run_candidate_b(b_sha, b_repo)
-    (BC / "res_b.json").write_text(json.dumps(res_b, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    mode = sys.argv[5] if len(sys.argv) > 5 else "all"
+    if mode != "c_only":
+        res_b = run_candidate_b(b_sha, b_repo)
+        (BC / "res_b.json").write_text(json.dumps(res_b, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     res_c = run_candidate_c(c_sha, c_repo)
     (BC / "res_c.json").write_text(json.dumps(res_c, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print("[saved] res_b.json and res_c.json", flush=True)
+    print(f"[saved] mode={mode}", flush=True)
 
 
 if __name__ == "__main__":
@@ -300,40 +302,46 @@ def _run_step(name: str, cmd: list[str]) -> bool:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--work-dir", type=Path, default=Path("/opt/MoonieXHQ/Work/video-breakdown-g1"))
+    ap.add_argument("--c-only", action="store_true", help="Rerun only Candidate C (reav) S2/S1 cuts and clean g1-bc-proof after saving res_c.json")
+    ap.add_argument("--cleanup-bc", action="store_true", help="Delete C:\\Users\\passg\\g1-bc-proof after res_c.json is verified locally")
     args = ap.parse_args(argv)
 
     s1 = args.work_dir / "raw" / "S1" / "MYPASAKON_BITUNIX7_V14_Full_1080p.mp4"
     s2 = args.work_dir / "raw" / "S2" / "BL-EP83-V5-Final.mp4"
     s3 = args.work_dir / "raw" / "S3" / "noob_editor100-7705453712654765333.mp4"
     s2_tsv = args.work_dir / "raw" / "S2" / "SCRIPT_v2.tsv"
-    for p in (s1, s2, s3, s2_tsv):
+    need = (s1, s2) if args.c_only else (s1, s2, s3, s2_tsv)
+    for p in need:
         if not p.is_file():
             sys.exit(f"STOP: missing input {p}")
 
     tools_dir = Path(__file__).resolve().parent
     py = sys.executable
 
-    # Step 1: TransNetV2 on winbox CPU (S2, then S1 dissolves) — zero setting changes
-    _run_step("1_transnetv2_s2_s1", [
-        py, str(tools_dir / "g1_transnet_winbox.py"),
-        "--s2", str(s2), "--s1", str(s1),
-        "--out", str(args.work_dir / "runs" / "winbox_transnet"),
-    ])
+    if not args.c_only:
+        # Step 1: TransNetV2 on winbox CPU (S2, then S1 dissolves) — zero setting changes
+        _run_step("1_transnetv2_s2_s1", [
+            py, str(tools_dir / "g1_transnet_winbox.py"),
+            "--s2", str(s2), "--s1", str(s1),
+            "--out", str(args.work_dir / "runs" / "winbox_transnet"),
+        ])
 
-    # Step 2: Whisper large-v3 int8 vad=False with Thai trading glossary prompt (S2 + untouched S3)
-    _run_step("2_whisper_glossary_s2_s3", [
-        py, str(tools_dir / "g1_whisper_winbox.py"),
-        "--s2", str(s2), "--s3", str(s3),
-        "--script-tsv", str(s2_tsv),
-        "--out", str(args.work_dir / "runs" / "winbox_whisper"),
-        "--initial-prompt", GLOSSARY,
-        "--glossary-only",
-    ])
+        # Step 2: Whisper large-v3 int8 vad=False with Thai trading glossary prompt (S2 + untouched S3)
+        _run_step("2_whisper_glossary_s2_s3", [
+            py, str(tools_dir / "g1_whisper_winbox.py"),
+            "--s2", str(s2), "--s3", str(s3),
+            "--script-tsv", str(s2_tsv),
+            "--out", str(args.work_dir / "runs" / "winbox_whisper"),
+            "--initial-prompt", GLOSSARY,
+            "--glossary-only",
+        ])
 
-    # Step 3 & 4: Candidates B and C in isolated folders/venvs under g1-bc-proof, stripped env, pinned SHAs
-    print("\n========== STEP: 3_and_4_candidates_b_c ==========", flush=True)
+    # Step 3 & 4: Candidates B and C (or C only) in isolated folders/venvs under g1-bc-proof, stripped env, pinned SHAs
+    mode = "c_only" if args.c_only else "all"
+    print(f"\n========== STEP: candidates ({mode}) ==========", flush=True)
     bc_out = args.work_dir / "runs" / "bc_isolated"
     bc_out.mkdir(parents=True, exist_ok=True)
+    saved_c = False
     with tempfile.TemporaryDirectory() as td:
         worker_py = Path(td) / "bc_worker.py"
         worker_py.write_text(REMOTE_BC_WORKER, encoding="utf-8")
@@ -349,14 +357,24 @@ def main(argv: list[str] | None = None) -> int:
         try:
             r = _run_ssh(
                 f'set PYTHONUTF8=1&& "{WINBOX_CPU_PY}" "{WINBOX_BC_ROOT}\\bc_worker.py" '
-                f'{REA_VIDEO_SHA} {REA_VIDEO_REPO} {REAV_SHA} {REAV_REPO}',
+                f'{REA_VIDEO_SHA} {REA_VIDEO_REPO} {REAV_SHA} {REAV_REPO} {mode}',
                 timeout=2400,
             )
             print(f"bc_worker rc={r.returncode}", flush=True)
-            for fname in ("res_b.json", "res_c.json"):
+            fetch_names = ("res_c.json",) if args.c_only else ("res_b.json", "res_c.json")
+            for fname in fetch_names:
                 _run_scp(win_dir_scp + fname, str(bc_out / fname))
+            rc_path = bc_out / "res_c.json"
+            if rc_path.is_file() and rc_path.stat().st_size > 10:
+                json.loads(rc_path.read_text(encoding="utf-8"))
+                saved_c = True
         finally:
             _run_ssh(f'del /Q "{WINBOX_BC_ROOT}\\S2.mp4" "{WINBOX_BC_ROOT}\\S1.mp4" 2>nul', timeout=60)
+            if args.cleanup_bc and saved_c:
+                # Only remove our own throwaway g1-bc-proof AFTER res_c.json is verified on Contabo.
+                # NEVER touch C:\Users\passg\g1-cpu-proof.
+                _run_ssh(f'rmdir /S /Q "{WINBOX_BC_ROOT}" 2>nul', timeout=120)
+                print("[cleanup] removed C:\\Users\\passg\\g1-bc-proof (g1-cpu-proof kept)", flush=True)
     print("========== BUNDLE COMPLETE ==========", flush=True)
     return 0
 
