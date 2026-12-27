@@ -9,8 +9,8 @@ Implements CEO-approved `lunar_proactive_goal_engine_spec.md`:
         D+1 11:00 TH `silent_api_rebate_check`; sends at most 1 gentle reassurance nudge at >=72h if 0 lots.
       * `silent_api_rebate_check` (D+1 11:00 TH): confirms partner commission + client rebate ->
         `rebate_cycle_complete` + 1 congratulation message; if traded (`lots > 0`) and `rebate == 0` ->
-        sets `blocker_code = 'traded_but_no_rebate'` and Auto-Alerts COO immediately (0 write actions!).
-  - Proactive Care Lane (`ALL_Rules_HumanVoice` + `COO_Standard_LunarChatClosing`):
+        sets `blocker_code = 'traded_but_no_rebate'` and Auto-Alerts COS immediately (0 write actions!).
+  - Proactive Care Lane (`ALL_Rules_HumanVoice` + `COS_Standard_LunarChatClosing`):
       * `exness_72h_checkin` (+72h Exness partner-change approval email check-in).
       * Problem-aware `blocker_resolution` / `mt5_id` follow-ups (max 2, anti-duplicate across ledgers).
       * Cross-platform fallback: if TikTok DM 48h window is closed, automatically delivers via linked
@@ -51,7 +51,7 @@ from tools.bl_line_oa.engine import validate_bl_line_oa_bubbles  # noqa: E402
 
 CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
-# LUNAR_COO_BOX=coo sends every alert to the COO mailbox on this host instead of an AGY room.
+# LUNAR_COO_BOX=coo sends every alert to the COS mailbox on this host instead of an AGY room.
 DEFAULT_COS_AGY_BOX = os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX") or "coo"
 DEFAULT_COO_AGY_BOX = DEFAULT_COS_AGY_BOX
 
@@ -130,7 +130,7 @@ def sanitize_exness_trade_rebate_signal(
     partner_comm_ok = reward_sum > 0.0 or paid_hist_rebate
     client_rebate_ok = paid_hist_rebate or (partner_comm_ok and ar_positive_plan and len(hist_rows) == 0 and bool(group_name))
     if hist_rows and not paid_hist_rebate:
-        # History rows exist for traded account, none approved/paid -> flag for COO audit
+        # History rows exist for traded account, none approved/paid -> flag for COS audit
         client_rebate_ok = False
 
     return {
@@ -601,7 +601,7 @@ def run_goal_watchdog(
 ) -> dict[str, Any]:
     """Process due Goal Engine cases across the Silent Read-Only Broker API lane and Proactive Care lane.
 
-    With `live_send=False` it only reports: no message, no CRM change, no alert to the COO.
+    With `live_send=False` it only reports: no message, no CRM change, no alert to the COS.
     With `checks_only=True` it does the broker checks and leaves the "how is it going" messages alone: the LINE care
     sweep and the TikTok DM sweep already send those, 24 h and 48 h after the last word, so both would write."""
     if not live_send:
@@ -845,7 +845,7 @@ def run_goal_watchdog(
                 stats["items"].append({"case_id": case["case_id"], "event": "rebate_cycle_complete", "mt5": mt5_id})
                 return
 
-            # Traded, but client_rebate_active == False -> Proactive Anomaly Catch! Alert COO immediately!
+            # Traded, but client_rebate_active == False -> Proactive Anomaly Catch! Alert COS immediately!
             plan_note = str(sig.get("rebate_plan") or "unknown")
             detail = f"ตรวจพบพอร์ต MT5 {mt5_id} ({broker}) มีออเดอร์เทรดแล้วแต่ยอดรีเบตลูกค้าเป็น 0 (plan={plan_note})"
             crm_store.upsert_turn(
@@ -874,7 +874,7 @@ def run_goal_watchdog(
             )
             if notify_coo_fn is not None:
                 alert_msg = (
-                    f"[LuNar Goal Watchdog -> COO ALERT · traded_but_no_rebate]\n"
+                    f"[LuNar Goal Watchdog -> COS ALERT · traded_but_no_rebate]\n"
                     f"- ลูกค้า: {dname} ({plat}/{c_slug} · {puid})\n"
                     f"- โบรกเกอร์ / พอร์ต: {broker.upper()} MT5 {mt5_id} (plan={plan_note})\n"
                     f"- สิ่งที่ตรวจพบ: ลูกค้าเทรดแล้ว แต่ยอดเงินคืนรีเบตลูกค้า = 0 (ห้าม LuNar แก้แผนเองตามกฎ Read-Only — กรุณาตรวจแผนและส่ง RunCard ให้ CEO แก้ก่อนลูกค้ารู้ตัวครับ)"

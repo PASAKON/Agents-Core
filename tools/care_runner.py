@@ -5,8 +5,8 @@ Implements CEO Architecture Order (2026-12-18 16:42 TH):
   1. Hard LLM Engine Rule:
      - Primary LLM: Google Gemini API (`GEMINI_API_KEY`, `gemini-3-flash-preview`).
      - Fallback LLM: OpenRouter API (`OPENROUTER_WORKER_API_KEY` / `OPENROUTER_API_KEY`).
-     - ZERO `agy` CLI subprocess calls and ZERO execution through any COO session.
-     - Escalates to COO (`project_head-164a50c1`) ONLY on untaught / low-confidence / back-pay /
+     - ZERO `agy` CLI subprocess calls and ZERO execution through any COS session.
+     - Escalates to COS (`project_head-164a50c1`) ONLY on untaught / low-confidence / back-pay /
        account-check / payout cases, attaching a cropped `chat.line.biz` chat-pane PNG screenshot.
   2. Unified Multi-Account Care Codebase (`account_slug` in `{'mooniex', 'black_liquidity'}`):
      - Inbound: Supabase `public.care_queue` (`account_slug`) + `chat.line.biz` (`winbox:9285`)
@@ -120,7 +120,7 @@ CARE_PRIVATE_HOLD_RE = re.compile(
 
 # On BLACK LIQUIDITY (`account_slug='black_liquidity'`), general rebate onboarding words ("รีเบต", "เงินคืน")
 # are normal LuNar affiliate onboarding replies, while currency amounts, `%`, QR/slips, back-pay promises,
-# and cross-brand leaks are strictly held for COO.
+# and cross-brand leaks are strictly held for COS.
 BL_HOLD_RE = re.compile(
     r"บาท|ดอลลาร์|\$|฿|back.?pay|\bQR\b|คิวอาร์|บัญชีธนาคาร|สลิป|%|เปอร์เซ็นต์|\busd\b|\bthb\b",
     re.IGNORECASE,
@@ -302,7 +302,7 @@ def mark_care_standby(
 
 
 def clear_care_standby(conn: sqlite3.Connection, *, customer_id: str) -> None:
-    """Immediately exit Gear-2 active standby upon COO escalation, @mooniex rebate hold, or closing completion."""
+    """Immediately exit Gear-2 active standby upon COS escalation, @mooniex rebate hold, or closing completion."""
     _ensure_auxiliary_tables(conn)
     with conn:
         conn.execute("DELETE FROM care_standby WHERE customer_id=?", (customer_id.strip(),))
@@ -368,11 +368,11 @@ def _hold_reason(
     *,
     account_slug: str = "mooniex",
 ) -> str | None:
-    """Why a draft must be held for the COO, or None when it may be sent.
+    """Why a draft must be held for the COS, or None when it may be sent.
 
     Per CEO Card `Q-20261207-0844-4b0a` (`CARE_Rules_MoonieX` §4): safe holding acks on `status == 'escalate'`
     (e.g. 'ได้รับเลขบัญชีแล้วครับ เดี๋ยวแอดมินตรวจสอบแผนรีเบตให้นะครับ') MUST be delivered to the customer
-    while COO investigates, rather than leaving the customer in silence.
+    while COS investigates, rather than leaving the customer in silence.
     """
     del status
     if account_slug == "black_liquidity":
@@ -541,7 +541,7 @@ def _recent_customer_outbound_state(
       - If the customer has an unresolved `care_escalations` (`state='pending'`) within `silence_window_s` (3h), OR
       - Our latest outbound reply to this customer within `silence_window_s` (or latest `out` turn in `oa_messages`)
         was already a holding acknowledgement (`เดี๋ยวแอดมินตรวจสอบ...`),
-      then follow-up customer bubbles MUST NOT trigger a 2nd/3rd holding ack; they append silently to COO.
+      then follow-up customer bubbles MUST NOT trigger a 2nd/3rd holding ack; they append silently to COS.
       - Exception (CEO 2026-12-25): a person answered in the room after our last recorded message and the customer
         wrote back. The reason is then `PERSON_REPLIED_REASON` and the caller sends one acknowledgement.
     """
@@ -852,7 +852,7 @@ def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[...,
         )
 
         # Existing-chat safety: if the latest bubble in `chat.line.biz` is ALREADY an outbound
-        # admin reply (e.g. manual COO reply), watermark it in `care_processed_threads` and skip!
+        # admin reply (e.g. manual COS reply), watermark it in `care_processed_threads` and skip!
         if last_dir == "out":
             with conn:
                 for k_item in {key, name}:
@@ -1254,7 +1254,7 @@ def invoke_care_llm_turn(
     profile = get_channel_profile(account_slug)
     chron_msgs = _history_to_bl_messages(history_data, events_data)
 
-    # Bare follow-up sticker after admin reply (no text, no image/file media) -> stay read-silent across ALL channels (0 tokens, 0 COO noise)
+    # Bare follow-up sticker after admin reply (no text, no image/file media) -> stay read-silent across ALL channels (0 tokens, 0 COS noise)
     has_prior_out = (
         any(m.get("direction") == "out" for m in chron_msgs)
         or bool(history_data.get("outbound") or history_data.get("outbound_timed"))

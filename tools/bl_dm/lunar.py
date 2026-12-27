@@ -237,7 +237,7 @@ def plan_sponsor_intake(turns: Sequence[Any]) -> tuple[str, tuple[str, ...], dic
     """Return ('ask'|'handoff', bubbles, summary) for sponsor/agency inquiries, or None.
 
     Never sends personal contact details (LINE ID, phone, email, or price). Asks at most once
-    for whichever of (a) company/source and (b) review type is missing, then hands over to COO.
+    for whichever of (a) company/source and (b) review type is missing, then hands over to COS.
     Once a handoff bubble has been sent in this room, returns None so later messages are not stuck.
     """
     peer_lines = [t.text.strip() for t in turns if getattr(t, "direction", "") == "in" and str(getattr(t, "text", "") or "").strip()]
@@ -1032,7 +1032,7 @@ STANDALONE_COPYABLE_BUBBLE_RE = re.compile(
 
 
 def _format_exness_migrate_4_bubbles(partner_id: str) -> str:
-    """CEO-approved 4-bubble Exness Partner Migration sequence (COO_Standard_LunarChatClosing §2)."""
+    """CEO-approved 4-bubble Exness Partner Migration sequence (COS_Standard_LunarChatClosing §2)."""
     return "\n".join(
         [
             "ย้ายพาร์ทเนอร์ Exness ครับ",
@@ -1596,7 +1596,7 @@ def plan_lunar_turn(
             facts=facts_summary,
         )
 
-    # 1b. Sponsor / agency intake (CEO Q-20261225-0505-f48d): ask missing items once, then hand over to COO
+    # 1b. Sponsor / agency intake (CEO Q-20261225-0505-f48d): ask missing items once, then hand over to COS
     sponsor = plan_sponsor_intake(turns)
     if sponsor is not None:
         mode, bubbles, meta = sponsor

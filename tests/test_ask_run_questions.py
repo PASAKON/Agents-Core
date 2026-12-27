@@ -772,7 +772,7 @@ def test_org_server_exposes_ask_ceo_with_the_one_rule_in_plain_words(srv):
     assert "never use it to run a command, spend money or touch a secret" in text
     assert "command card (ask_run, face id)" in text
     assert ("not the same tool as mcp__sompong__ask_ceo (sompong's telegram/line question in the "
-            "coo session).") in text
+            "cos session).") in text
     # one card (question/options/why) or one group (questions): neither set is required by the schema,
     # the tool refuses a call that gives neither or both (test_ask_ceo_takes_one_card_or_one_group)
     assert not tool.inputSchema.get("required")

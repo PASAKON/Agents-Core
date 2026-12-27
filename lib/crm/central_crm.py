@@ -322,7 +322,7 @@ def resolve_active_skill_version(
     env: Mapping[str, str] | None = None,
     now_utc: datetime | None = None,
 ) -> str:
-    """Determine the active A/B `skill_version` tag for `COO_Standard_LunarChatClosing`."""
+    """Determine the active A/B `skill_version` tag for `COS_Standard_LunarChatClosing`."""
     eff_env = os.environ if env is None else env
     explicit = (eff_env.get("LUNAR_SKILL_VERSION") or "").strip()
     if explicit:
@@ -331,7 +331,9 @@ def resolve_active_skill_version(
     ref = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     iso_y, iso_w, _ = ref.isocalendar()
     if skills_root is not None:
-        sp = Path(skills_root) / "COO_Standard_LunarChatClosing" / "SKILL.md"
+        sp = Path(skills_root) / "COS_Standard_LunarChatClosing" / "SKILL.md"
+        if not sp.is_file():
+            sp = Path(skills_root) / "COO_Standard_LunarChatClosing" / "SKILL.md"
         if sp.is_file():
             raw = sp.read_text(encoding="utf-8", errors="replace")
             m = _FRONTMATTER_VER_RE.search(raw[:1200])

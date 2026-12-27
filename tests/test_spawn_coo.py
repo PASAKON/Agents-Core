@@ -43,7 +43,7 @@ sys.path.insert(0, str(ROOT))
 SPAWN_COO = ROOT / "scripts" / "spawn-coo.sh"
 LAUNCHER = ROOT / "scripts" / "cxo-claude.sh"
 CONTABO_COMMAND = "bash /opt/MoonieXHQ/Agents/Core/scripts/spawn-coo.sh"
-REFUSAL = "SomPong (COO) runs on Contabo only — use /spawn-coo\n"
+REFUSAL = "SomPong (COS) runs on Contabo only — use /spawn-coo\n"
 
 # The supervisor's fakes (tmux that enforces exact targets, ps, sleep) are shared, not copied.
 _spec = importlib.util.spec_from_file_location("_sompong_sim", Path(__file__).with_name("test_sompong_supervise.py"))
@@ -476,7 +476,7 @@ def test_launcher_names_what_is_missing(lroot: Path, tmp_path: Path, sompong, ca
         (sompong["repo"] / ".mcp.json").write_text(mcp, encoding="utf-8")
     r = _launch(lroot, tmp_path, "--role", "coo", "--dry-run", **_coo_env(sompong, **extra))
     assert r.returncode == 1, (case, r.stdout)
-    assert "SomPong (COO) cannot start:" in r.stderr and reason in r.stderr
+    assert "SomPong (COS) cannot start:" in r.stderr and reason in r.stderr
     assert not list(tmp_path.glob("cxo-mcp-*"))
 
 
@@ -565,7 +565,7 @@ def test_launcher_refuses_a_second_live_coo_launcher(lroot: Path, tmp_path: Path
         time.sleep(0.2)
         r = _launch(lroot, tmp_path, "--role", "coo", **_coo_env(sompong))
         assert r.returncode == 1
-        assert "SomPong (COO) is already running" in r.stderr and "one session only" in r.stderr
+        assert "SomPong (COS) is already running" in r.stderr and "one session only" in r.stderr
         assert not sompong["out"].exists()  # claude was never started
     finally:
         other.send_signal(signal.SIGTERM)
@@ -601,7 +601,7 @@ def test_launcher_keeps_the_session_users_home_and_warns_once_without_the_run_in
     assert r.returncode == 0, r.stderr  # a missing token never stops the session: only ask_run fails
     assert sompong["out"].exists()  # claude was started
     warning = [line for line in r.stderr.splitlines() if "run-inbox.token" in line]
-    assert len(warning) == 1 and warning[0].startswith("SomPong (COO) warning: ")
+    assert len(warning) == 1 and warning[0].startswith("SomPong (COS) warning: ")
     assert str(home / ".config" / "mooniex" / "run-inbox.token") in warning[0] and "ask_run" in warning[0]
     got = sompong["out"].read_text(encoding="utf-8").splitlines()
     assert f"ENV=HOME={home}" in got  # ask_run reads ~/.config/mooniex/run-inbox.token from THIS home

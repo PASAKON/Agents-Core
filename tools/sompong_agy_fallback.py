@@ -2,13 +2,13 @@
 """SomPong Automatic Fallback Bridge -> Mac AGY COO Session (CEO 2026-11-29).
 
 Architecture:
-  - Primary brain remains the always-on Claude COO session (`tmux sompong` on Contabo).
-  - Whenever Primary Claude COO is in fallback (hit Claude weekly quota limit, session down,
+  - Primary brain remains the always-on Claude COS session (`tmux sompong` on Contabo).
+  - Whenever Primary Claude COS is in fallback (hit Claude weekly quota limit, session down,
     or an inbound Telegram/LINE event in `/var/lib/sompong-inbox/inbox.db` waits unanswered
     past `FALLBACK_AFTER_S`), this bridge forwards the unanswered `<channel source="sompong">`
-    event(s) over the Org Mesh (`send_to_agy.send`) to the live **COO (SomPong) Mac AGY
+    event(s) over the Org Mesh (`send_to_agy.send`) to the live **COS (SomPong) Mac AGY
     Desktop App session** (`coo-agy-0a537a88`, UUID `0a537a88-e534-4d9e-972e-f422137717ab`).
-  - Zero Secrets Exposed: Mac AGY COO answers straight back to Telegram (`@SSomPongBot`) or
+  - Zero Secrets Exposed: Mac AGY COS answers straight back to Telegram (`@SSomPongBot`) or
     LINE (`สมพงษ์`) by calling `tools/sompong_agy_fallback.py reply|skip|send|history|media`,
     which proxies over SSH to Contabo `/var/lib/sompong-inbox/inbox.sock` (`LocalApi`).
     `sompong-inbox.service` keeps `SOMPONG_INTERNAL_KEY` in root memory only and marks the
@@ -159,7 +159,7 @@ def check_primary_claude_cos(
     *,
     run_cmd: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
-    """Inspect `tmux =sompong:` on Contabo to see whether Primary Claude COO is healthy or in fallback."""
+    """Inspect `tmux =sompong:` on Contabo to see whether Primary Claude COS is healthy or in fallback."""
     runner = run_cmd or (
         lambda cmd: subprocess.run(cmd, capture_output=True, text=True, timeout=5)
     )
@@ -199,7 +199,7 @@ def append_fallback_log(
         new = not path.exists()
         with open(path, "a", encoding="utf-8") as fh:
             if new:
-                fh.write("# SomPong fallback log (Mac AGY / Codex COO answered while Claude COO was down)\n\n")
+                fh.write("# SomPong fallback log (Mac AGY / Codex COS answered while Claude COS was down)\n\n")
             fh.write(line)
         if new:
             os.chmod(path, 0o644)
@@ -316,8 +316,8 @@ def select_events_for_fallback(
 def format_fallback_wake_message(events: list[dict[str, Any]], primary_status: dict[str, Any], now: float | None = None) -> str:
     now_ts = time.time() if now is None else now
     lines = [
-        f"[SOMPONG FALLBACK -> MAC AGY COO · reason={primary_status.get('reason', 'timeout')} · {len(events)} unanswered event(s)]",
-        "Primary Claude COO (`tmux sompong` on Contabo) cannot answer right now, so these live SomPong events are routed to you as backup COO.",
+        f"[SOMPONG FALLBACK -> MAC AGY COS · reason={primary_status.get('reason', 'timeout')} · {len(events)} unanswered event(s)]",
+        "Primary Claude COS (`tmux sompong` on Contabo) cannot answer right now, so these live SomPong events are routed to you as backup COS.",
         "IMPORTANT: Typing in chat is NOT seen on Telegram/LINE. Answer or close EVERY event below using `tools/sompong_agy_fallback.py`:",
         "",
     ]
@@ -348,7 +348,7 @@ def format_fallback_wake_message(events: list[dict[str, Any]], primary_status: d
             f'2) Skip event:      /Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python /Users/gob/MoonieXHQ/Agents/Core/tools/sompong_agy_fallback.py skip --event-id "{first_eid}" --reason "<เหตุผล>"',
             '3) Chat history:    /Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python /Users/gob/MoonieXHQ/Agents/Core/tools/sompong_agy_fallback.py history --target "<target>"',
             '4) Fetch media:     /Users/gob/MoonieXHQ/Agents/Core/.venv/bin/python /Users/gob/MoonieXHQ/Agents/Core/tools/sompong_agy_fallback.py media --message-id "<message_id>" --out "/tmp/sompong-media.bin"',
-            '5) Every reply/skip/send/ask-ceo is logged for the Claude COO. Add --open "<what is still open>" when something is.',
+            '5) Every reply/skip/send/ask-ceo is logged for the Claude COS. Add --open "<what is still open>" when something is.',
         ]
     )
     return "\n".join(lines)
@@ -369,7 +369,7 @@ def deliver_to_mac_cos(
         to_role, to_sid = "project_head", target_box
     if is_contabo():
         # Deliver directly via Org Mesh (`deliver_letter`) so worker brain churn (>25 sessions on Mac)
-        # never hides the persistent Mac COO window from `scan_host(limit=25)`.
+        # never hides the persistent Mac COS window from `scan_host(limit=25)`.
         return send_to_agy._deliver_mesh_letter(
             target_host="mac",
             to_role=to_role,
@@ -596,10 +596,10 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="SomPong Fallback Bridge -> Mac AGY COO Session")
+    p = argparse.ArgumentParser(description="SomPong Fallback Bridge -> Mac AGY COS Session")
     sub = p.add_subparsers(dest="subcmd", required=True)
 
-    sub.add_parser("status", help="Show Primary Claude COO status, inbox health, and Mac AGY fallback target")
+    sub.add_parser("status", help="Show Primary Claude COS status, inbox health, and Mac AGY fallback target")
     sub.add_parser("once", help="Run one fallback check & relay pass on Contabo")
 
     p_dm = sub.add_parser("daemon", help="Run continuous fallback watcher on Contabo")
@@ -636,7 +636,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_me.add_argument("--message-id", required=True)
     p_me.add_argument("--out", required=True)
 
-    p_bi = sub.add_parser("bind", help="Bind Mac AGY COO target box/UUID")
+    p_bi = sub.add_parser("bind", help="Bind Mac AGY COS target box/UUID")
     p_bi.add_argument("--box", default=None)
     p_bi.add_argument("--uuid", default=None)
 

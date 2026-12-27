@@ -46,7 +46,7 @@ from lib.roles import c_level_roles  # noqa: E402
 def _newest_sender(box: Path) -> str:
     """Upper-case role of the newest unread letter's sender, for the wake
     marker. Read no-follow (`mailbox._read_regular`: this runs as root over
-    the COO's writable box) and cut to a plain token, because the label is
+    the COS's writable box) and cut to a plain token, because the label is
     typed into the session's pane."""
     for p in sorted(box.glob("*.json"), reverse=True):
         try:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified 3-Tier Dual-Path CLI for MoonieX Customer Care (@mooniex / น้องมูน & COO SomPong).
+"""Unified 3-Tier Dual-Path CLI for MoonieX Customer Care (@mooniex / น้องมูน & COS SomPong).
 
 Implements CEO ruling Q-20261128-0625-e55d (2026-11-28) + COO SomPong headless DB fallback:
   - Tier 1 (`auto` — Primary): reads `public.care_queue` from MoonieX-ClaudeFlow's
@@ -1135,7 +1135,7 @@ def capture_oa_chat_screenshot_local(
     chat_id: str = "",
 ) -> str:
     """Capture a cropped PNG screenshot of `#content-secondary` (right chat pane, excluding customer list)
-    for COO escalation context (`0o600` permissions)."""
+    for COS escalation context (`0o600` permissions)."""
     from lib.care.channels import get_channel_profile
 
     profile = get_channel_profile(account_slug)

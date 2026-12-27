@@ -335,3 +335,24 @@ def test_fb_page_profiles_include_mypasakon_and_mooniex() -> None:
     assert info["id"] == "108371167413108"
     assert info["username"] == "mypasakon"
 
+
+def test_fit_video_title_counts_bytes_not_letters() -> None:
+    import unicodedata
+
+    from tools.fb_page_api import VIDEO_TITLE_MAX_BYTES, fit_video_title
+
+    short = "ผ่าแก๊งโบรกเถื่อน 17,000 ล้าน"
+    assert fit_video_title(short) == short
+
+    long_title = "ป้ายเขียวกำกับดูแลแต่มีร้องเรียนถอนเงิน " * 3
+    fitted = fit_video_title(long_title)
+    assert len(fitted.encode("utf-8")) <= VIDEO_TITLE_MAX_BYTES
+    assert long_title.startswith(fitted + " ")
+
+    # No space to cut at: no vowel or tone mark is split from its consonant, whatever the limit.
+    word = "ที่น้ำกี่" * 20
+    for limit in range(30, 90):
+        out = fit_video_title(word, limit)
+        assert 0 < len(out.encode("utf-8")) <= limit
+        assert word.startswith(out)
+        assert unicodedata.category(word[len(out)]) != "Mn"

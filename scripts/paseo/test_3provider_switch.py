@@ -4,7 +4,7 @@
 Order O-20261226-0640-c681.
   - Step A (0 tokens): verifies all 4 org guards via hook-codex-guard-bridge.py,
     codex-default-mode.py JSON-RPC bypass refusal, and org-other.sh gates for
-    ORG_PASEO_PH, ORG_PASEO_CLEVEL, and COO refusal on Codex.
+    ORG_PASEO_PH, ORG_PASEO_CLEVEL, and COS refusal on Codex.
   - Step B (<1,500 tokens): runs 1 throwaway Paseo agent in empty /tmp/paseo-3p-smoke
     (no CLAUDE.md/repo tree), sends "Reply with the single word OK and nothing else."
     on claude/haiku -> codex -> antigravity/gemini-helium (low), tests 1 live Codex
@@ -110,7 +110,7 @@ def run_step_a() -> dict:
     err = flt.refused_request(bad)
     results["protocol_filter_refuses_bypass"] = bool(err and (err.get("error") or {}).get("code") == -32602)
 
-    # 6. org-other.sh gate check: PH & C-level allowed when opted in, COO strictly refused on codex
+    # 6. org-other.sh gate check: PH & C-level allowed when opted in, COS strictly refused on codex
     with tempfile.TemporaryDirectory(prefix="codex-gate-") as td:
         tmp = Path(td)
         fake_codex = tmp / "codex"

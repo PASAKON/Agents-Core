@@ -11,7 +11,7 @@ from pathlib import Path
 
 def problem(repo: Path, phase: str) -> str | None:
     if os.environ.get("SOMPONG_COO_SESSION") != "1" or os.geteuid() == 0:
-        return "not the COO's own user and environment"
+        return "not the COS's own user and environment"
     settings = [repo / ".claude/settings.json", repo / ".claude/settings.local.json", Path.home() / ".claude/settings.json"]
     for path in settings:
         try:

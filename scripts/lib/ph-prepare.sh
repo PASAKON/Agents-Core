@@ -47,7 +47,7 @@ sys.exit(1 if why else 0)
     exit 2
   fi
   if [ ! -f "$ROOT/roles/project_head.md" ]; then
-    echo "project_head: roles/project_head.md does not exist yet — the COO writes it (plan §13)" >&2
+    echo "project_head: roles/project_head.md does not exist yet — the COS writes it (plan §13)" >&2
     exit 2
   fi
 fi
