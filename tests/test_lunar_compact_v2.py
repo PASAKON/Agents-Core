@@ -1,6 +1,8 @@
 """Tests for LuNar compact v2 fact table, pre-send gate, and replay scoring (fake model only, $0)."""
 from __future__ import annotations
 
+import pytest
+
 import json
 import sys
 from pathlib import Path
@@ -152,3 +154,26 @@ def test_replay_reports_match_separately_from_fact_scores():
     assert "(action_only)" in table
     assert "BLOCK" in table
     assert "b_facts_ok=0/1" in table
+
+
+@pytest.mark.parametrize("bubble", [
+    "exness.com/register?a=1", "สมัครที่ mooniex-vip.com ครับ", "www.xm.com/th", "lin.ee/abc", "t.me/foo",
+    "HTTPS://EVIL.example/x", "ใส่ ABC123 ในช่องพาร์ทเนอร์", "รหัสพันธมิตรของเราคือ xyz-9", "เลข 1 000 000",
+    "เลข 100-0000",
+])
+def test_gate_blocks_made_up_facts_in_any_spelling(bubble):
+    assert not check_outbound_facts("black_liquidity", bubble)["ok"]
+
+
+@pytest.mark.parametrize("bubble", [
+    "https://clicks.pipaffiliates.com/c?c=1371560&l=th&p=1", "clicks.pipaffiliates.com/c?c=1371560&l=th&p=1",
+    "https://mooniex.com/c/@blackliquidityครับ", "รหัสพาร์ทเนอร์คือ 898DY ครับ", "เปิด MT5 เวอร์ชัน 5.0 ครับ",
+    "เวลา 20.00 น. วันที่ 28-12-2026", "โค้ดนี้ใช้ได้ครับ", "เทรด NAS100 กับ XAUUSD ได้ครับ", "ชื่อ.นามสกุล ครับ",
+])
+def test_gate_lets_true_facts_and_plain_words_pass(bubble):
+    assert check_outbound_facts("black_liquidity", bubble)["ok"]
+
+
+def test_a_code_the_customer_typed_may_be_repeated_but_not_named_as_ours():
+    assert check_outbound_facts("mooniex", "เห็นว่าใส่ ABC123 ไว้ครับ", customer_text="ผมใส่ ABC123")["ok"]
+    assert not check_outbound_facts("mooniex", "รหัสพาร์ทเนอร์คือ ABC123", customer_text="ผมใส่ ABC123")["ok"]

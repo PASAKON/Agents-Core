@@ -26,11 +26,16 @@ _EXTRA_CHANNEL_ALIASES: dict[str, str] = {
 }
 
 _URL_RE = re.compile(r"https?://[^\s<>()\"'\]]+", re.IGNORECASE)
+# Any web address written without a scheme, on any domain: a list of known link sites misses the next one.
 _BARE_LINK_RE = re.compile(
-    r"(?<![/@\w])(?:bit\.ly|tinyurl\.com|vimeo\.com|youtu\.be|t\.co|"
-    r"one\.exnessonelink\.com|clicks\.pipaffiliates\.com|(?:www\.)?tiktok\.com)/[^\s<>()\"'\]]+",
+    r"(?<![/@\w.-])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}(?![a-z0-9])(?:/[^\s<>()\"'\]]*)?",
     re.IGNORECASE,
 )
+_DATE_RE = re.compile(r"(?<!\d)\d{1,2}[-/]\d{1,2}[-/]\d{2,4}(?!\d)")
+_DIGIT_GAP_RE = re.compile(r"(?<=\d)[ ,-](?=\d)")
+# A token that mixes capitals and digits looks like a partner code, wherever it stands.
+_MIXED_CODE_RE = re.compile(r"(?<![A-Za-z0-9_-])(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*[0-9])[A-Z0-9]{5,24}(?![A-Za-z0-9_-])")
+_INSTRUMENTS = frozenset({"US100", "US500", "NAS100", "SPX500", "GER30", "GER40", "UK100", "JP225", "USTEC100"})
 _TRAILING_PUNCT = ".,;:!?)}\"]'"
 _LONG_NUMBER_RE = re.compile(r"(?<!\d)\d{6,}(?!\d)")
 _STANDALONE_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,24}$")
@@ -42,7 +47,7 @@ _CODE_PROMPT_TAIL_RE = re.compile(
 _UPPER_CODE_RE = re.compile(r"^(?=.*[A-Z])[A-Z0-9]{4,24}$")
 _LABELED_CODE_RE = re.compile(
     r"(?:รหัสพาร์ทเนอร์|รหัสพันธมิตร|เลขพาร์ทเนอร์|พาร์ทเนอร์โค้ด|โค้ดพาร์ทเนอร์|โค้ด|"
-    r"partner\s*code|partner\s*id|affiliate\s*code|code)\s*(?:คือ|เป็น|:|=|\s)+\s*"
+    r"partner\s*code|partner\s*id|affiliate\s*code|code)(?:[\u0E00-\u0E7F ]{0,20}(?:คือ|เป็น|:|=)|\s)\s*"
     r"([A-Za-z0-9][A-Za-z0-9_-]{2,24})",
     re.IGNORECASE,
 )
@@ -70,7 +75,7 @@ class ChannelFactTable:
 
     @property
     def allowed_urls(self) -> frozenset[str]:
-        return frozenset(_norm_url(u) for _, u in (*self.links, *self.video_urls))
+        return frozenset(_url_key(u) for _, u in (*self.links, *self.video_urls))
 
     @property
     def allowed_codes_upper(self) -> frozenset[str]:
@@ -92,6 +97,12 @@ def _norm_url(url: str) -> str:
     if "?" not in s and "#" not in s and s.endswith("/"):
         s = s[:-1]
     return s
+
+
+def _url_key(url: str) -> str:
+    """What two spellings of one address share: no scheme, host in small letters, path untouched."""
+    host, slash, rest = re.sub(r"^https?://", "", _norm_url(url), flags=re.IGNORECASE).partition("/")
+    return host.lower() + slash + rest
 
 
 def _strip_trailing_thai_punct(url: str) -> str:
@@ -226,12 +237,13 @@ def check_outbound_facts(
     prev_asked_code = False
     for bubble in bubble_list:
         for u in _extract_urls(bubble):
-            if u not in allowed_urls and u not in bad_urls:
+            if _url_key(u) not in allowed_urls and u not in bad_urls:
                 bad_urls.append(u)
 
         no_urls = _BARE_LINK_RE.sub(" ", _URL_RE.sub(" ", bubble))
 
-        for num in _LONG_NUMBER_RE.findall(no_urls):
+        joined = _DIGIT_GAP_RE.sub("", _DATE_RE.sub(" ", no_urls))
+        for num in dict.fromkeys(_LONG_NUMBER_RE.findall(no_urls) + _LONG_NUMBER_RE.findall(joined)):
             if num not in allowed_nums and num not in bad_numbers:
                 bad_numbers.append(num)
 
@@ -257,6 +269,13 @@ def check_outbound_facts(
                 # Avoid double-counting a purely numeric ID already flagged in bad_numbers.
                 if not (cand.isdigit() and cand in bad_numbers):
                     bad_codes.append(cand)
+
+        for tok in _MIXED_CODE_RE.findall(no_urls):
+            if (
+                tok not in allowed_codes and tok not in _INSTRUMENTS and tok not in bad_codes
+                and tok not in str(customer_text or "")
+            ):
+                bad_codes.append(tok)
 
         # Cross-channel code leak anywhere in the bubble.
         for tok in re.findall(r"[A-Za-z0-9]{4,24}", no_urls):
