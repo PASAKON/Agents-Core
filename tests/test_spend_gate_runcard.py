@@ -73,8 +73,8 @@ def test_pool_mapping_and_budget_line_formatting_zero_banned_chars() -> None:
 def test_stdlib_yaml_fallback_matches_real_config() -> None:
     real_cfg = Path(__file__).resolve().parents[1] / "config" / "spend-budgets.yaml"
     parsed = spend_gate._parse_yaml_fallback(real_cfg.read_text(encoding="utf-8"))
-    assert parsed["spend_control"]["enabled"] is False
-    assert parsed["spend_control"]["refuse_third_redo"] is False
+    assert parsed["spend_control"]["enabled"] is True
+    assert parsed["spend_control"]["refuse_third_redo"] is True
     assert parsed["pools"]["usd"]["month_cap"] == 80.0
     assert parsed["pools"]["flow_credits"]["month_cap"] == 25000.0
     assert parsed["pools"]["elevenlabs_chars"]["month_cap"] == 40000.0
@@ -506,3 +506,10 @@ def test_org_flags_and_org_python_rpc_bridge(tmp_path: Path) -> None:
             enforce_budget=True,
             refuse_third_redo=True,
         )
+
+
+def test_shared_config_turns_the_gate_on_for_every_host(tmp_path):
+    from lib import spend_gate
+
+    policy = spend_gate.load_policy(env={}, flags_dir=tmp_path)
+    assert policy.enabled and policy.refuse_third_redo

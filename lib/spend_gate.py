@@ -101,6 +101,8 @@ def load_policy(
             raw = _parse_yaml_fallback(text)
 
     sc = raw.get("spend_control") if isinstance(raw.get("spend_control"), dict) else {}
+    if in_pytest and config_path is None:
+        sc = {}  # a test that names no config must not depend on the live switch, as with the flag files
     enabled = (
         bool(sc.get("enabled", False))
         or str(eff_env.get("ORG_SPEND_GATE_ON") or "").strip() == "1"
