@@ -42,7 +42,7 @@ def test_build_ffmpeg_args_cfr_h264_both_formats(tmp_path):
         cmd = co.build_ffmpeg_args(
             tmp_path / "f_%04d.png", 15, tmp_path / f"{fmt}.mp4", width=w, height=h, out_fps=30
         )
-        assert "-vsync" in cmd and cmd[cmd.index("-vsync") + 1] == "cfr"
+        assert "-fps_mode" in cmd and cmd[cmd.index("-fps_mode") + 1] == "cfr"
         assert "-r" in cmd and cmd[cmd.index("-r") + 1] == "30"
         assert "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "libx264"
         assert f"scale={w}:{h}" in cmd[cmd.index("-vf") + 1]
@@ -238,3 +238,22 @@ def test_build_contact_sheet(tmp_path):
     assert out.is_file()
     with Image.open(out) as im:
         assert im.size == (2 * 160 + 3 * 12, 2 * 160 + 3 * 12)
+
+
+def test_launch_browser_uses_installed_chrome_only_when_chromium_is_missing():
+    from types import SimpleNamespace
+
+    calls = []
+
+    def launch(error):
+        def _launch(**kw):
+            calls.append(kw)
+            if "channel" not in kw:
+                raise RuntimeError(error)
+            return "chrome"
+        return SimpleNamespace(chromium=SimpleNamespace(launch=_launch))
+
+    assert co.launch_browser(launch("Executable doesn't exist at /x")) == "chrome"
+    assert calls == [{"headless": True}, {"headless": True, "channel": "chrome"}]
+    with pytest.raises(RuntimeError, match="crashed"):
+        co.launch_browser(launch("crashed"))

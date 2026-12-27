@@ -441,7 +441,7 @@ def build_ffmpeg_args(
         "-framerate", str(int(in_fps)),
         "-i", str(frame_glob),
         "-vf", vf,
-        "-vsync", "cfr",
+        "-fps_mode", "cfr",
         "-r", str(int(out_fps)),
         "-c:v", "libx264",
         "-pix_fmt", "yuv420p",
@@ -753,6 +753,16 @@ def _execute_shot_on_page(page: Any, shot: CaptureShot, out_dir: Path, fmt: str,
             shutil.rmtree(frame_dir, ignore_errors=True)
 
 
+def launch_browser(pw):
+    """Playwright's own Chromium, or the installed Chrome (a fresh empty profile) where it was never downloaded."""
+    try:
+        return pw.chromium.launch(headless=True)
+    except Exception as exc:  # noqa: BLE001 -- playwright's Error type is only importable when it is installed
+        if "Executable doesn't exist" not in str(exc):
+            raise
+    return pw.chromium.launch(headless=True, channel="chrome")
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     shots = load_capture_shots(Path(args.shots))
     selected_formats = resolve_formats(args.format) if args.format else None
@@ -769,7 +779,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     from playwright.sync_api import sync_playwright  # lazy: offline tests need no browser
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
+        browser = launch_browser(pw)
         try:
             for s in shots:
                 fmts = selected_formats or s.formats
