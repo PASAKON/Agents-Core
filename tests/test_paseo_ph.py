@@ -954,25 +954,46 @@ def test_codex_guards_are_installed_and_other_hooks_kept(tmp_path):
     for name in ("paseo/enable-codex-paseo.sh", "paseo/room.sh", "hook-codex-guard-bridge.py"):
         shutil.copy2(ROOT / "scripts" / name, root / "scripts" / name)
     stub = windows_venv(root)
-    (stub / "codex").write_text("#!/bin/sh\necho codex-cli 1\n")
-    (stub / "codex").chmod(0o755)
+    # Codex as it answers hooks/list: whatever the system folder holds, with the trust the test names.
+    (stub / "codex").write_text(f"""#!{sys.executable}
+import json, os, sys
+if "app-server" not in sys.argv:
+    sys.exit(print("codex-cli 1"))
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("id") == 1:
+        print(json.dumps({{"id": 1, "result": {{}}}}), flush=True)
+    if msg.get("id") == 2:
+        hooks = json.load(open(os.environ["PROGRAMDATA"] + "/OpenAI/Codex/hooks.json"))["hooks"]
+        print(json.dumps({{"id": 2, "result": {{"data": [{{"hooks": [
+            {{"eventName": ev[0].lower() + ev[1:], "enabled": True, "trustStatus": os.environ["TRUST"],
+              "command": v[0]["hooks"][0]["command"]}} for ev, v in hooks.items()]}}]}}}}), flush=True)
+""")
+    (stub / "cygpath").write_text('#!/bin/sh\necho "$2"\n')
+    for name in ("codex", "cygpath"):
+        (stub / name).chmod(0o755)
     # `pwd -W` is Git Bash's; here the plain path stands in for it.
     script = root / "scripts" / "paseo" / "enable-codex-paseo.sh"
     script.write_text(script.read_text(encoding="utf-8").replace("pwd -W", "pwd"), encoding="utf-8")
-    home, codex = root / "paseo-home", root / "codex-home"
-    env = {"PATH": f"{stub}:{os.environ['PATH']}", "HOME": str(root), "ORG_PASEO_HOME": str(home), "CODEX_HOME": str(codex)}
+    home, codex, system = root / "paseo-home", root / "codex-home", root / "pd" / "OpenAI" / "Codex"
+    env = {"PATH": f"{stub}:{os.environ['PATH']}", "HOME": str(root), "ORG_PASEO_HOME": str(home), "CODEX_HOME": str(codex),
+           "PROGRAMDATA": str(root / "pd"), "TRUST": "managed"}
 
     def apply():
         return subprocess.run(["bash", str(script), "apply"], capture_output=True, text=True, env=env, timeout=60)
 
     r = apply()
     assert r.returncode == 0, r.stderr
-    hooks = json.loads((codex / "hooks.json").read_text())["hooks"]
+    hooks = json.loads((system / "hooks.json").read_text())["hooks"]
     command = hooks["PreToolUse"][0]["hooks"][0]["command"]
     assert command == f"{root}/.venv/Scripts/python.exe {root}/scripts/hook-codex-guard-bridge.py PreToolUse"
     assert set(hooks) == {"PreToolUse", "UserPromptSubmit", "Stop"} and (home / "org-codex-ph-on").exists()
     assert not (home / "org-codex-clevel-on").exists()   # no C-level runs on winbox
-    (codex / "hooks.json").write_text('{"hooks": {"Stop": []}}')
+    assert not (codex / "hooks.json").exists()   # Codex skips the user's own file until somebody trusts it
+    env["TRUST"] = "untrusted"
+    r = apply()
+    assert r.returncode == 2 and "NOT TRUSTED" in r.stderr and not (home / "org-codex-ph-on").exists()
+    (system / "hooks.json").write_text('{"hooks": {"Stop": []}}')
     r = apply()
     assert r.returncode == 2 and "REFUSED" in r.stderr
-    assert json.loads((codex / "hooks.json").read_text()) == {"hooks": {"Stop": []}}
+    assert json.loads((system / "hooks.json").read_text()) == {"hooks": {"Stop": []}}
