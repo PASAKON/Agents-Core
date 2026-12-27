@@ -258,6 +258,7 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
             payload=payload,
             reply_token=None,
             channel_basic_id=profile.channel_basic_id,
+            author="cos",
         )
         with conn:
             conn.execute(

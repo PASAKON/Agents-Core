@@ -344,7 +344,10 @@ class Outbox:
     def enqueue(self, *, idempotency_key: str, recipient_id: str, recipient_display_name: str,
                 message_kind: str, payload: Any, reply_token: Optional[str] = None,
                 reply_token_expires_at: Optional[datetime] = None, critical: bool = False,
-                channel_basic_id: str = DEFAULT_BASIC_ID, commit: bool = True) -> tuple[int, bool]:
+                channel_basic_id: str = DEFAULT_BASIC_ID, commit: bool = True,
+                author: Optional[str] = None, customer_text: str = "",
+                allowed_extra_numbers: tuple[str, ...] | list[str] = (),
+                facts_mode: Optional[str] = None) -> tuple[int, bool]:
         """Insert once per key; return (row_id, created).
 
         commit=False lets a trusted caller include this write in its own
@@ -352,6 +355,23 @@ class Outbox:
         """
         if message_kind not in KINDS:
             raise ValueError("bad message_kind")
+        payload_json = json.dumps(payload)
+        texts = _payload_texts(payload_json)
+        if texts:
+            from lib.care.outbound_facts import OutboundFactsBlockedError, evaluate_outbound_facts
+
+            eff_customer_text = customer_text or self._customer_inbound_text(recipient_id)
+            gate = evaluate_outbound_facts(
+                channel_basic_id,
+                texts,
+                customer_text=eff_customer_text,
+                allowed_extra_numbers=allowed_extra_numbers,
+                row_id="enqueue",
+                author=author,
+                mode=facts_mode,
+            )
+            if gate["blocked"]:
+                raise OutboundFactsBlockedError(gate["safe_reasons"], channel=gate["channel"], row_id=None)
         ts = self._ts()
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO care_outbox (idempotency_key, channel_basic_id, recipient_id,"
@@ -359,14 +379,38 @@ class Outbox:
             " reply_token_expires_at, state, created_at, updated_at)"
             " VALUES (?,?,?,?,?,?,?,?,?, 'queued', ?, ?)",
             (idempotency_key, channel_basic_id, recipient_id, recipient_display_name,
-             message_kind, 1 if critical else 0, json.dumps(payload), reply_token,
+             message_kind, 1 if critical else 0, payload_json, reply_token,
              _iso(reply_token_expires_at), ts, ts))
         created = cur.rowcount == 1
-        if commit:
-            self.conn.commit()
         row = self.conn.execute("SELECT id FROM care_outbox WHERE idempotency_key=?",
                                 (idempotency_key,)).fetchone()
+        if created and author:
+            from lib.care.outbound_facts import is_human_author
+
+            if is_human_author(author):
+                try:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO care_state (key, value, updated_at) VALUES (?, '1', ?)",
+                        (f"human_outbox:{row[0]}", ts),
+                    )
+                except Exception:  # noqa: BLE001 -- minimal DBs may omit care_state
+                    pass
+        if commit:
+            self.conn.commit()
         return row[0], created
+
+    def _customer_inbound_text(self, recipient_id: str) -> str:
+        cid = str(recipient_id or "").strip()
+        if not cid:
+            return ""
+        try:
+            rows = self.conn.execute(
+                "SELECT text FROM care_queue WHERE customer_id=?",
+                (cid,),
+            ).fetchall()
+            return "\n".join(str(r[0] or "") for r in rows if r and r[0])
+        except Exception:  # noqa: BLE001 -- minimal DBs may omit care_queue
+            return ""
 
     def get(self, row_id: int) -> dict:
         cur = self.conn.execute("SELECT * FROM care_outbox WHERE id=?", (row_id,))
@@ -380,12 +424,48 @@ class Outbox:
         row = self.get(row_or_id) if isinstance(row_or_id, int) else row_or_id
         return find_foreign_account_numbers(row, self.conn)
 
-    def claim_sending(self, row_id: int, via: str) -> bool:
+    def claim_sending(self, row_id: int, via: str, *, author: Optional[str] = None,
+                      customer_text: str = "", allowed_extra_numbers: tuple[str, ...] | list[str] = (),
+                      facts_mode: Optional[str] = None) -> bool:
         """Atomic queued/deferred/fallback -> sending. MUST run before any send."""
         if via not in VIAS:
             raise ValueError("bad via")
-        ts = self._ts()
         allowed_states = ("queued", "deferred", "fallback") if via == "api_reply" else ("queued", "deferred")
+        try:
+            row = self.get(row_id)
+        except KeyError:
+            return False
+        if row.get("state") in allowed_states:
+            texts = _payload_texts(str(row.get("payload_json") or ""))
+            if texts:
+                from lib.care.outbound_facts import evaluate_outbound_facts
+
+                eff_author = author
+                if not eff_author:
+                    try:
+                        if self.get_flag(f"human_outbox:{row_id}") == "1":
+                            eff_author = "human"
+                    except Exception:  # noqa: BLE001
+                        pass
+                eff_customer_text = customer_text or self._customer_inbound_text(str(row.get("recipient_id") or ""))
+                gate = evaluate_outbound_facts(
+                    str(row.get("channel_basic_id") or ""),
+                    texts,
+                    customer_text=eff_customer_text,
+                    allowed_extra_numbers=allowed_extra_numbers,
+                    row_id=row_id,
+                    author=eff_author,
+                    mode=facts_mode,
+                )
+                if gate["blocked"]:
+                    self._finish(
+                        row_id,
+                        "failed",
+                        f"outbound_facts_blocked:{','.join(gate['safe_reasons'])}",
+                        from_states=allowed_states,
+                    )
+                    return False
+        ts = self._ts()
         marks = ",".join("?" * len(allowed_states))
         cur = self.conn.execute(
             "UPDATE care_outbox SET state='sending', delivery_via=?, sending_started_at=?,"

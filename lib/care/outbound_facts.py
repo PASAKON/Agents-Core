@@ -11,8 +11,12 @@ Anything else MUST NOT be sent (`ok=False`, `action="escalate"` to a human admin
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
+
+import yaml
 
 from lib.care.channels import ACCOUNT_ALIASES, CARE_CHANNELS
 from lib.channel_video_catalog import CANONICAL_CHANNEL_VIDEOS, CHANNEL_HANDLES
@@ -313,3 +317,161 @@ def has_pct_or_rate(text: str) -> bool:
 
 def has_detail_promise(text: str) -> bool:
     return bool(_DETAIL_PROMISE_RE.search(str(text or "")))
+
+
+_LOG = logging.getLogger(__name__)
+OUTBOUND_FACTS_CONFIG_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "care.yaml"
+_HUMAN_AUTHORS = frozenset({"ceo", "cos", "coo", "human"})
+_VALID_MODES = frozenset({"log_only", "enforce"})
+_KNOWN_CHANNELS = frozenset(CARE_CHANNELS)
+
+
+class OutboundFactsBlockedError(ValueError):
+    """Raised when the outbound facts gate blocks a reply from being queued."""
+
+    def __init__(self, reasons: Sequence[str], *, channel: str, row_id: int | str | None = None) -> None:
+        self.reasons = tuple(reasons)
+        self.channel = channel
+        self.row_id = row_id
+        super().__init__(f"outbound_facts_blocked:{','.join(self.reasons)}")
+
+
+def is_human_author(author: str | None) -> bool:
+    """True for replies written directly by the CEO or COS (logged, never blocked)."""
+    return str(author or "").strip().lower() in _HUMAN_AUTHORS
+
+
+def outbound_facts_mode(config_path: Path | None = None) -> str:
+    """Read the single outbound facts switch from config/care.yaml (default: log_only)."""
+    path = config_path or OUTBOUND_FACTS_CONFIG_PATH
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        section = data.get("outbound_facts_gate") or {}
+        raw = str(section.get("mode") or "log_only").strip().lower()
+        return raw if raw in _VALID_MODES else "log_only"
+    except Exception:  # noqa: BLE001 -- unreadable config falls back to default log_only
+        return "log_only"
+
+
+def _sanitize_reasons(reasons: Sequence[str]) -> list[str]:
+    """Keep only category names / exception class names so logs never hold customer text."""
+    out: list[str] = []
+    for raw in reasons or ():
+        s = str(raw or "")
+        if not s:
+            continue
+        if s.startswith("gate_error:"):
+            out.append(s)
+        else:
+            out.append(s.split(":", 1)[0])
+    return out
+
+
+def evaluate_outbound_facts(
+    channel_slug: str,
+    bubbles: Sequence[str] | str,
+    *,
+    customer_text: str = "",
+    allowed_extra_numbers: Sequence[str] = (),
+    row_id: int | str | None = None,
+    author: str | None = None,
+    config_path: Path | None = None,
+    mode: str | None = None,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Fail-closed wrapper around check_outbound_facts enforcing all 5 org rules.
+
+    - Unverified URL/code/number: blocked in enforce mode, logged in log_only mode.
+    - Exception inside the gate or unknown channel: ALWAYS blocked (do not send) for non-human replies.
+    - Human replies (CEO/COS): logged, never blocked.
+    - Logs only channel, reason category, and row_id (zero customer text or names).
+    """
+    eff_mode = mode if mode in _VALID_MODES else outbound_facts_mode(config_path)
+    human = is_human_author(author)
+    log = logger or _LOG
+    fail_closed_err = False
+    try:
+        res = check_outbound_facts(
+            channel_slug,
+            bubbles,
+            customer_text=customer_text,
+            allowed_extra_numbers=allowed_extra_numbers,
+        )
+        raw_ch = str(res.get("channel") or "").strip().lower()
+        safe_channel = raw_ch if raw_ch in _KNOWN_CHANNELS else "unknown"
+        if safe_channel == "unknown":
+            res = {
+                "ok": False,
+                "action": "escalate",
+                "channel": "unknown",
+                "bad_urls": [],
+                "bad_codes": [],
+                "bad_numbers": [],
+                "reasons": ["unknown_channel"],
+            }
+            fail_closed_err = True
+    except ValueError:
+        safe_channel = "unknown"
+        res = {
+            "ok": False,
+            "action": "escalate",
+            "channel": "unknown",
+            "bad_urls": [],
+            "bad_codes": [],
+            "bad_numbers": [],
+            "reasons": ["unknown_channel"],
+        }
+        fail_closed_err = True
+    except Exception as exc:  # noqa: BLE001 -- any gate exception fails closed
+        try:
+            cand = resolve_channel_slug(channel_slug)
+            safe_channel = cand if cand in _KNOWN_CHANNELS else "unknown"
+        except Exception:  # noqa: BLE001
+            safe_channel = "unknown"
+        res = {
+            "ok": False,
+            "action": "escalate",
+            "channel": safe_channel,
+            "bad_urls": [],
+            "bad_codes": [],
+            "bad_numbers": [],
+            "reasons": [f"gate_error:{type(exc).__name__}"],
+        }
+        fail_closed_err = True
+
+    safe_reasons = _sanitize_reasons(res.get("reasons") or ())
+    ok = bool(res.get("ok"))
+    if ok:
+        blocked = False
+        decision_action = "allow"
+    elif human:
+        blocked = False
+        decision_action = "log_only_human"
+    elif fail_closed_err or eff_mode == "enforce":
+        blocked = True
+        decision_action = "escalate"
+    else:
+        blocked = False
+        decision_action = "log_only"
+
+    if not ok:
+        log.warning(
+            "outbound_facts channel=%s row_id=%s mode=%s action=%s blocked=%s human=%s reasons=%s",
+            safe_channel,
+            row_id if row_id is not None else "-",
+            eff_mode,
+            decision_action,
+            blocked,
+            human,
+            ",".join(safe_reasons) or "unknown",
+        )
+
+    return {
+        **res,
+        "channel": safe_channel,
+        "mode": eff_mode,
+        "blocked": blocked,
+        "human": human,
+        "safe_reasons": safe_reasons,
+        "decision_action": decision_action,
+    }

@@ -45,6 +45,7 @@ if str(ROOT) not in sys.path:
 
 from lib.care.browser_sender import PinnedMultiTabLineOaSession  # noqa: E402
 from lib.care.channels import CARE_CHANNELS, CareChannelProfile, get_channel_profile  # noqa: E402
+from lib.care.outbound_facts import OutboundFactsBlockedError, evaluate_outbound_facts  # noqa: E402
 from lib.care.outbox import make_idempotency_key  # noqa: E402
 from lib.channel_video_catalog import (  # noqa: E402
     ChannelVideoCatalogStore,
@@ -1140,6 +1141,8 @@ class LunarGatewayService:
             bubbles = [str(b).strip() for b in (payload.get("bubbles") or []) if str(b).strip()]
             drain_live = bool(payload.get("drain_live", False))
             check_dota2 = bool(payload.get("respect_dota2", False))
+            author = str(payload.get("author") or "").strip() or None
+            facts_mode = str(payload.get("facts_mode") or "").strip() or None
 
             if not cid or not bubbles or len(bubbles) > 5:
                 return 422, {"ok": False, "error": "customer_id and 1..5 non-empty bubbles required", "code": "invalid_bubbles"}
@@ -1177,21 +1180,63 @@ class LunarGatewayService:
                         "error": f"duplicate_outbound_blocked:{dup_why}",
                         "code": "duplicate_outbound",
                     }
+                try:
+                    in_rows = conn.execute(
+                        "SELECT text FROM care_queue WHERE customer_id=?",
+                        (cid,),
+                    ).fetchall()
+                    customer_text = "\n".join(str(r[0] or "") for r in in_rows if r and r[0])
+                except Exception:  # noqa: BLE001
+                    customer_text = ""
+                facts_res = evaluate_outbound_facts(
+                    channel,
+                    bubbles,
+                    customer_text=customer_text,
+                    row_id="gateway",
+                    author=author,
+                    mode=facts_mode,
+                )
+                if facts_res["blocked"]:
+                    self.notify_coo_fn(
+                        f"[LuNar outbound_facts BLOCKED -> COS · channel={facts_res['channel']}] "
+                        f"reasons={','.join(facts_res['safe_reasons'])}"
+                    )
+                    return 422, {
+                        "ok": False,
+                        "error": "outbound_facts_blocked:" + ",".join(facts_res["safe_reasons"]),
+                        "code": "outbound_facts_blocked",
+                        "reasons": facts_res["safe_reasons"],
+                    }
                 idem = str(payload.get("idempotency_key") or "").strip() or make_idempotency_key(
                     profile.channel_basic_id,
                     cid,
                     hashlib.sha256("\n".join(bubbles).encode("utf-8")).hexdigest()[:16],
                     utc_now_iso()[:16],
                 )
-                out_id, created = outbox.enqueue(
-                    idempotency_key=idem,
-                    recipient_id=cid,
-                    recipient_display_name=dname,
-                    message_kind="care_reply",
-                    payload=[{"type": "text", "text": b} for b in bubbles],
-                    reply_token=None,
-                    channel_basic_id=profile.channel_basic_id,
-                )
+                try:
+                    out_id, created = outbox.enqueue(
+                        idempotency_key=idem,
+                        recipient_id=cid,
+                        recipient_display_name=dname,
+                        message_kind="care_reply",
+                        payload=[{"type": "text", "text": b} for b in bubbles],
+                        reply_token=None,
+                        channel_basic_id=profile.channel_basic_id,
+                        author=author,
+                        customer_text=customer_text,
+                        facts_mode=facts_mode,
+                    )
+                except OutboundFactsBlockedError as exc:
+                    self.notify_coo_fn(
+                        f"[LuNar outbound_facts BLOCKED -> COS · channel={exc.channel}] "
+                        f"reasons={','.join(exc.reasons)}"
+                    )
+                    return 422, {
+                        "ok": False,
+                        "error": str(exc),
+                        "code": "outbound_facts_blocked",
+                        "reasons": list(exc.reasons),
+                    }
                 care_runner.mark_care_standby(
                     conn,
                     customer_id=cid,
