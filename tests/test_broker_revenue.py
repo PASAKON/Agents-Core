@@ -13,9 +13,10 @@ from tools import org_pipes
 ROOT = Path(__file__).resolve().parent.parent
 
 XM_OK_HTML = """
-<html><head><title>Lot Rebate Statistics</title></head><body>
+<html><head><title>Trader Transactions</title></head><body>
   <div>Client Name: Somchai SecretPerson</div>
   <div>MT5 ID: 99887766</div>
+  <input class="form-control" value="01/12/2026 - 31/12/2026" />
   <table>
     <tr><td>แอฟฟิลิเอตคอมฯ</td><td>$1,234.56</td></tr>
     <tr><td>ค่าคอมรีเบตสำหรับนักเทรด</td><td>$234.56</td></tr>
@@ -25,9 +26,21 @@ XM_OK_HTML = """
 </body></html>
 """
 
+XM_WRONG_MONTH_HTML = """
+<html><head><title>Trader Transactions</title></head><body>
+  <input class="form-control" value="01/11/2026 - 30/11/2026" />
+  <table>
+    <tr><td>แอฟฟิลิเอตคอมฯ</td><td>$9,999.00</td></tr>
+    <tr><td>ค่าคอมรีเบตสำหรับนักเทรด</td><td>$999.00</td></tr>
+    <tr><td>ข้อมูล ณ วันที่</td><td>2026-12-01</td></tr>
+  </table>
+</body></html>
+"""
+
 EXNESS_MISMATCH_HTML = """
 <html><head><title>Partner Rewards</title></head><body>
   <dl>
+    <dt>Period</dt><dd>2026-12-01 - 2026-12-31</dd>
     <dt>Gross Commission</dt><dd>$500.00</dd>
     <dt>Rebate Paid</dt><dd>$100.00</dd>
     <dt>Net After Rebate</dt><dd>$390.00</dd>
@@ -37,8 +50,21 @@ EXNESS_MISMATCH_HTML = """
 </body></html>
 """
 
+EXNESS_BARE_LABELS_HTML = """
+<html><head><title>Partner Rewards</title></head><body>
+  <dl>
+    <dt>Period</dt><dd>2026-12-01 - 2026-12-31</dd>
+    <dt>Commission</dt><dd>$999.00</dd>
+    <dt>Reward</dt><dd>$888.00</dd>
+    <dt>Rebate</dt><dd>$777.00</dd>
+    <dt>Net</dt><dd>$111.00</dd>
+  </dl>
+</body></html>
+"""
+
 XM_PARTIAL_HTML = """
 <html><head><title>Report</title></head><body>
+  <input class="form-control" value="01/12/2026 - 31/12/2026" />
   <table>
     <tr><td>Affiliate Commission</td><td>$250.00</td></tr>
     <tr><td>Trader Rebate</td><td></td></tr>
@@ -54,12 +80,19 @@ XM_LOGIN_HTML = """
 
 
 def test_parse_xm_and_no_pii_leak():
-    res = br.parse_broker_html("xm", XM_OK_HTML, url="https://mypartners.xm.com/#/reports/lot-rebate-statistics")
+    res = br.parse_broker_html(
+        "xm",
+        XM_OK_HTML,
+        url="https://mypartners.xm.com/#/reports/traders-trades",
+        month="2026-12",
+    )
     assert res == {
         "gross_commission_usd": 1234.56,
         "rebate_paid_usd": 234.56,
         "net_after_rebate_usd": 1000.0,
         "data_as_of": "2026-12-27",
+        "period_from": "2026-12-01",
+        "period_to": "2026-12-31",
         "page_net_usd": 1000.0,
         "net_matches_page": True,
     }
@@ -69,8 +102,42 @@ def test_parse_xm_and_no_pii_leak():
     assert "99887766" not in dump
 
 
+def test_wrong_month_returns_null_with_period_mismatch():
+    res = br.parse_broker_html(
+        "xm",
+        XM_WRONG_MONTH_HTML,
+        url="https://mypartners.xm.com/#/reports/traders-trades",
+        month="2026-12",
+    )
+    assert res["gross_commission_usd"] is None
+    assert res["rebate_paid_usd"] is None
+    assert res["net_after_rebate_usd"] is None
+    assert res["period_from"] == "2026-11-01"
+    assert res["period_to"] == "2026-11-30"
+    assert res["reasons"] == {
+        "gross_commission_usd": "period_mismatch",
+        "rebate_paid_usd": "period_mismatch",
+        "net_after_rebate_usd": "period_mismatch",
+    }
+
+    # Missing period on page fails closed too
+    no_period = br.parse_broker_html(
+        "xm",
+        "<html><body><table><tr><td>Affiliate Commission</td><td>$100.00</td></tr></table></body></html>",
+        url="https://mypartners.xm.com/#/reports/traders-trades",
+        month="2026-12",
+    )
+    assert no_period["gross_commission_usd"] is None
+    assert no_period["reasons"]["gross_commission_usd"] == "period_not_found"
+
+
 def test_parse_exness_computes_net_and_flags_mismatch():
-    res = br.parse_broker_html("exness", EXNESS_MISMATCH_HTML, url="https://my.exnessaffiliates.com/reports/rewards")
+    res = br.parse_broker_html(
+        "exness",
+        EXNESS_MISMATCH_HTML,
+        url="https://my.exnessaffiliates.com/reports/rewards",
+        month="2026-12",
+    )
     assert res["gross_commission_usd"] == 500.0
     assert res["rebate_paid_usd"] == 100.0
     assert res["net_after_rebate_usd"] == 400.0
@@ -78,11 +145,31 @@ def test_parse_exness_computes_net_and_flags_mismatch():
     assert res["net_matches_page"] is False
     assert res["net_diff_usd"] == 10.0
     assert res["data_as_of"] == "2026-12-27"
+    assert res["period_from"] == "2026-12-01"
+    assert res["period_to"] == "2026-12-31"
     assert "1234567890" not in json.dumps(res)
 
 
+def test_exness_rejects_bare_labels():
+    res = br.parse_broker_html(
+        "exness",
+        EXNESS_BARE_LABELS_HTML,
+        url="https://my.exnessaffiliates.com/reports/rewards",
+        month="2026-12",
+    )
+    assert res["gross_commission_usd"] is None
+    assert res["rebate_paid_usd"] is None
+    assert res["net_after_rebate_usd"] is None
+    assert "page_net_usd" not in res
+
+
 def test_missing_number_is_null_with_reason_never_zero():
-    res = br.parse_broker_html("xm", XM_PARTIAL_HTML, url="https://mypartners.xm.com/#/reports/traders-trades")
+    res = br.parse_broker_html(
+        "xm",
+        XM_PARTIAL_HTML,
+        url="https://mypartners.xm.com/#/reports/traders-trades",
+        month="2026-12",
+    )
     assert res["gross_commission_usd"] == 250.0
     assert res["rebate_paid_usd"] is None
     assert res["net_after_rebate_usd"] is None
@@ -96,12 +183,12 @@ def test_missing_number_is_null_with_reason_never_zero():
 
 def test_route_allowlist_and_forbidden_refusals():
     cfg = br.load_config()["brokers"]
-    assert br.validate_route("xm", "https://mypartners.xm.com/#/reports/lot-rebate-statistics", cfg["xm"]) == "#/reports/lot-rebate-statistics"
-    assert br.validate_route("exness", "https://my.exnessaffiliates.com/reports/rewards", cfg["exness"]) == "/reports/rewards"
+    assert br.validate_route("xm", "https://mypartners.xm.com/#/reports/traders-trades", cfg["xm"]) == "#/reports/traders-trades"
+    assert br.validate_route("exness", "https://my.exnessaffiliates.com/reports/rewards?from=2026-12-01&to=2026-12-31", cfg["exness"]) == "/reports/rewards"
 
     for bad_url in (
-        "http://mypartners.xm.com/#/reports/lot-rebate-statistics",
-        "https://evil.example/#/reports/lot-rebate-statistics",
+        "http://mypartners.xm.com/#/reports/traders-trades",
+        "https://evil.example/#/reports/traders-trades",
         "https://mypartners.xm.com/#/payments/request-payments",
         "https://mypartners.xm.com/#/auto-rebate/editV2",
         "https://mypartners.xm.com/#/auto-rebate/addV2",
@@ -134,16 +221,16 @@ def test_lock_acquired_and_released_on_success_and_login_needed(monkeypatch, cap
 
     def fake_fetch_ok(broker, cfg, month):
         assert broker == "xm"
-        return "https://mypartners.xm.com/#/reports/lot-rebate-statistics", XM_OK_HTML
+        return "https://mypartners.xm.com/#/reports/traders-trades", XM_OK_HTML
 
     out = br.collect_month("2026-12", lock_factory=fake_lock, browser_fetcher=fake_fetch_ok)
     assert events == [("acquire", "home:winbox:9286"), ("release", "home:winbox:9286")]
     assert out["xm"]["net_after_rebate_usd"] == 1000.0
-    # Exness port is unconfigured -> null with reason, no lock touched
+    assert out["xm"]["period_from"] == "2026-12-01"
+    assert out["xm"]["period_to"] == "2026-12-31"
     assert out["exness"]["gross_commission_usd"] is None
     assert out["exness"]["reasons"]["gross_commission_usd"] == "exness_home_not_configured"
 
-    # Login page -> lock still released, CLI prints 'login_needed' and nothing else, exit 3
     events.clear()
     monkeypatch.setattr(br, "_default_lock_ctx", fake_lock)
     monkeypatch.setattr(
@@ -186,9 +273,9 @@ def test_bad_month_rejected(capsys):
     assert "invalid_month" in capsys.readouterr().err
 
 
-def test_org_pipes_has_cfo_broker_revenue():
+def test_org_pipes_has_cfo_broker_revenue_building():
     pipes = {p["id"]: p for p in org_pipes.load_registry(ROOT / "config" / "org-pipes.yaml")}
     row = pipes["cfo-broker-revenue"]
     assert row["owner_lane"] == "cfo"
     assert row["tool"] == "tools/broker_revenue.py"
-    assert row["status"] == "working"
+    assert row["status"] == "building"

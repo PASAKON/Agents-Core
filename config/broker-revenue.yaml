@@ -7,9 +7,11 @@ brokers:
   xm:
     home: xm-partners
     port: 9286
+    local_tunnel_port: 29386
     host: mypartners.xm.com
     entry_route: "#/"
-    report_route: "#/reports/lot-rebate-statistics"
+    report_route: "#/reports/traders-trades"
+    custom_period_value: "3"
     allowed_routes:
       - "#/"
       - "#/reports/lot-rebate-statistics"

@@ -1,13 +1,26 @@
 """Read-only monthly XM and Exness partner revenue pipe: tools/broker_revenue.py --month YYYY-MM.
 
+Runs on Contabo (where tools/home_lock.py holds the fcntl-backed Browser Home lock) and
+reaches winbox's Chrome CDP port over an SSH port-forward tunnel, matching
+tools/relay_keepalive.py.
+
 Output is JSON only:
   {
-    "xm": {"gross_commission_usd": ..., "rebate_paid_usd": ..., "net_after_rebate_usd": ..., "data_as_of": ...},
-    "exness": {"gross_commission_usd": ..., "rebate_paid_usd": ..., "net_after_rebate_usd": ..., "data_as_of": ...}
+    "xm": {
+      "gross_commission_usd": ...,
+      "rebate_paid_usd": ...,
+      "net_after_rebate_usd": ...,
+      "data_as_of": ...,
+      "period_from": ...,
+      "period_to": ...
+    },
+    "exness": { ... }
   }
 
 Guardrails:
-- Takes the Browser Home lock (home:<host>:<port>) before touching a browser and releases it on exit.
+- Takes the Browser Home lock (home:<host>:<port>) on Contabo before touching the browser and releases it on exit.
+- Sets the requested --month period picker on the page, reads the period back, and returns null with 'period_mismatch'
+  (or 'period_not_found') unless the displayed period matches --month exactly.
 - GET-only navigation to an explicit allowlist of report routes; payout, rebate-edit, and settings routes are refused.
 - Never prints or logs client names, account numbers, raw URLs, or page text.
 - Missing numbers are always null with a fixed reason code, never 0.
@@ -17,6 +30,7 @@ Guardrails:
 from __future__ import annotations
 
 import argparse
+import calendar
 from contextlib import contextmanager
 from datetime import date
 from html.parser import HTMLParser
@@ -24,7 +38,10 @@ import json
 import math
 from pathlib import Path
 import re
+import socket
+import subprocess
 import sys
+import time
 from typing import Any, Callable, Iterator
 from urllib.parse import urlsplit
 
@@ -45,7 +62,13 @@ _PASSWORD_INPUT_RE = re.compile(r"<input\b[^>]*\btype\s*=\s*['\"]?password\b", r
 _TITLE_LOGIN_RE = re.compile(r"<title[^>]*>[^<]*(?:login|sign\s*in)[^<]*</title>", re.IGNORECASE)
 _ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 _DMY_DATE_RE = re.compile(r"\b(\d{2})/(\d{2})/(\d{4})\b")
-_AMOUNT_RE = re.compile(r"^\(?-?\$?\s*(?:USD\s*)?-?\d{1,3}(?:,\d{3})*(?:\.\d+)?\)?$|^\(?-?\$?\s*(?:USD\s*)?-?\d+(?:\.\d+)?\)?$", re.IGNORECASE)
+_RANGE_ISO_RE = re.compile(r"(\d{4}-\d{2}-\d{2})\s*(?:-|to|–|—)\s*(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
+_RANGE_DMY_RE = re.compile(r"(\d{2}/\d{2}/\d{4})\s*(?:-|to|–|—)\s*(\d{2}/\d{2}/\d{4})", re.IGNORECASE)
+_AMOUNT_RE = re.compile(
+    r"^\(?-?\$?\s*(?:USD\s*)?-?\d{1,3}(?:,\d{3})*(?:\.\d+)?\)?$"
+    r"|^\(?-?\$?\s*(?:USD\s*)?-?\d+(?:\.\d+)?\)?$",
+    re.IGNORECASE,
+)
 _BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f]")
 
 _METRIC_LABELS: dict[str, dict[str, tuple[str, ...]]] = {
@@ -81,15 +104,20 @@ _METRIC_LABELS: dict[str, dict[str, tuple[str, ...]]] = {
             "ข้อมูล ณ วันที่",
             "อัปเดตล่าสุด",
         ),
+        "period": (
+            "period",
+            "date range",
+            "กรอบระยะเวลา",
+            "ช่วงเวลา",
+        ),
     },
     "exness": {
+        # Explicit full labels only (never bare "commission", "reward", "rebate", or "net").
         "gross_commission_usd": (
             "gross commission",
             "total commission",
             "partner reward",
             "total reward",
-            "commission",
-            "reward",
         ),
         "rebate_paid_usd": (
             "rebate paid",
@@ -97,19 +125,22 @@ _METRIC_LABELS: dict[str, dict[str, tuple[str, ...]]] = {
             "client rebate",
             "auto rebate",
             "auto-rebate",
-            "rebate",
         ),
         "page_net_usd": (
             "net after rebate",
             "net commission",
             "net reward",
-            "net",
         ),
         "data_as_of": (
             "data as of",
             "as of",
             "updated",
             "period end",
+        ),
+        "period": (
+            "period",
+            "date range",
+            "report period",
         ),
     },
 }
@@ -134,6 +165,18 @@ def parse_month(month: str) -> tuple[int, int]:
     return year, mon
 
 
+def month_bounds(month: str) -> tuple[str, str]:
+    """Return (YYYY-MM-01, YYYY-MM-DD) for the requested month."""
+    year, mon = parse_month(month)
+    last_day = calendar.monthrange(year, mon)[1]
+    return f"{year:04d}-{mon:02d}-01", f"{year:04d}-{mon:02d}-{last_day:02d}"
+
+
+def _iso_to_dmy(iso_date: str) -> str:
+    y, m, d = iso_date.split("-")
+    return f"{d}/{m}/{y}"
+
+
 def load_config(path: Path | None = None) -> dict[str, Any]:
     target = DEFAULT_CONFIG if path is None else Path(path)
     data = yaml.safe_load(target.read_text(encoding="utf-8"))
@@ -153,7 +196,8 @@ def _norm_label(raw: str) -> str:
 
 def _norm_route(path: str, fragment: str) -> str:
     if fragment:
-        frag = fragment if fragment.startswith("/") else "/" + fragment
+        frag_path = fragment.split("?", 1)[0]
+        frag = frag_path if frag_path.startswith("/") else "/" + frag_path
         return "#" + frag.rstrip("/") if frag != "/" else "#/"
     clean = (path or "/").rstrip("/")
     return clean if clean else "/"
@@ -251,13 +295,28 @@ def parse_as_of_date(raw: str | None) -> str | None:
     return None
 
 
+def parse_period_range(raw: str | None) -> tuple[str | None, str | None]:
+    """Extract (period_from, period_to) as ISO YYYY-MM-DD dates from a range string."""
+    text = _norm_text(raw or "")
+    if not text:
+        return None, None
+    m_iso = _RANGE_ISO_RE.search(text)
+    if m_iso:
+        return parse_as_of_date(m_iso.group(1)), parse_as_of_date(m_iso.group(2))
+    m_dmy = _RANGE_DMY_RE.search(text)
+    if m_dmy:
+        return parse_as_of_date(m_dmy.group(1)), parse_as_of_date(m_dmy.group(2))
+    return None, None
+
+
 class _ReportHTMLParser(HTMLParser):
-    """Stdlib HTML extractor capturing data-metric attributes, table rows, dt/dd, and label/value pairs."""
+    """Stdlib HTML extractor capturing data-metric attributes, input values, table rows, dt/dd, and label/value pairs."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.metrics: dict[str, str] = {}
         self.pairs: list[tuple[str, str]] = []
+        self.input_values: list[str] = []
         self._in_ignored = 0
         self._cur_metric: str | None = None
         self._metric_buf: list[str] = []
@@ -287,6 +346,11 @@ class _ReportHTMLParser(HTMLParser):
             return
         if self._in_ignored:
             return
+
+        if t == "input":
+            val = _norm_text(attr_map.get("value", ""))
+            if val:
+                self.input_values.append(val)
 
         metric_name = attr_map.get("data-metric") or attr_map.get("data-field")
         if metric_name:
@@ -362,7 +426,11 @@ class _ReportHTMLParser(HTMLParser):
                     left, right = txt.split(":", 1)
                     if left.strip() and right.strip():
                         self.pairs.append((left.strip(), right.strip()))
-                if self._last_label and (parse_usd_amount(txt) is not None or parse_as_of_date(txt) is not None):
+                if self._last_label and (
+                    parse_usd_amount(txt) is not None
+                    or parse_as_of_date(txt) is not None
+                    or parse_period_range(txt) != (None, None)
+                ):
                     self.pairs.append((self._last_label, txt))
                     self._last_label = None
                 else:
@@ -381,11 +449,10 @@ class _ReportHTMLParser(HTMLParser):
             self._span_buf.append(data)
 
     def column_totals(self) -> list[tuple[str, str]]:
-        """Pair header labels with a single total/summary row when present."""
+        """Pair header labels with an explicit total/summary row (or single body row)."""
         if not self._header_rows or not self._body_rows:
             return []
         headers = self._header_rows[-1]
-        # Prefer an explicit total row; otherwise use the single summary row.
         total_row = None
         for row in reversed(self._body_rows):
             first = _norm_label(row[0]) if row else ""
@@ -410,12 +477,14 @@ def _match_field(broker: str, label: str) -> str | None:
     return None
 
 
-def _empty_result(reason: str) -> dict[str, Any]:
+def _empty_result(reason: str, *, period_from: str | None = None, period_to: str | None = None) -> dict[str, Any]:
     return {
         "gross_commission_usd": None,
         "rebate_paid_usd": None,
         "net_after_rebate_usd": None,
         "data_as_of": None,
+        "period_from": period_from,
+        "period_to": period_to,
         "reasons": {
             "gross_commission_usd": reason,
             "rebate_paid_usd": reason,
@@ -425,11 +494,37 @@ def _empty_result(reason: str) -> dict[str, Any]:
     }
 
 
-def parse_broker_html(broker: str, html: str, *, url: str = "") -> dict[str, Any]:
+def _extract_period(parser: _ReportHTMLParser, raw: dict[str, str]) -> tuple[str | None, str | None]:
+    p_from = parse_as_of_date(parser.metrics.get("period_from"))
+    p_to = parse_as_of_date(parser.metrics.get("period_to"))
+    if p_from and p_to:
+        return p_from, p_to
+    candidates = [
+        parser.metrics.get("period"),
+        raw.get("period"),
+        *parser.input_values,
+    ]
+    for cand in candidates:
+        f_iso, t_iso = parse_period_range(cand)
+        if f_iso and t_iso:
+            return f_iso, t_iso
+    return p_from, p_to
+
+
+def parse_broker_html(
+    broker: str,
+    html: str,
+    *,
+    url: str = "",
+    month: str | None = None,
+    observed_period: tuple[str | None, str | None] | None = None,
+) -> dict[str, Any]:
     """Parse saved partner-report HTML into sanitized monthly totals.
 
-    Raises LoginNeeded on sign-in pages. Missing values are None with fixed reason
-    codes, never 0. Never includes page text, names, or account numbers.
+    When `month` is supplied, verifies that the displayed report period matches
+    `month_bounds(month)` exactly; otherwise returns null money fields with
+    reason 'period_mismatch' (or 'period_not_found'). Raises LoginNeeded on
+    sign-in pages. Never includes page text, names, or account numbers.
     """
     if is_login_page(url, html):
         raise LoginNeeded("login_needed")
@@ -444,6 +539,7 @@ def parse_broker_html(broker: str, html: str, *, url: str = "") -> dict[str, Any
         "rebate_paid_usd": ("rebate_paid_usd", "rebate_paid", "rebate"),
         "page_net_usd": ("page_net_usd", "net_after_rebate_usd", "net_after_rebate", "net"),
         "data_as_of": ("data_as_of", "as_of", "updated_at"),
+        "period": ("period", "date_range"),
     }
     for field, keys in attr_aliases.items():
         for k in keys:
@@ -456,10 +552,43 @@ def parse_broker_html(broker: str, html: str, *, url: str = "") -> dict[str, Any
         if field and field not in raw:
             raw[field] = value
 
+    period_from, period_to = observed_period if observed_period is not None else _extract_period(parser, raw)
+    as_of = parse_as_of_date(raw.get("data_as_of"))
+
+    if month is not None:
+        exp_from, exp_to = month_bounds(month)
+        if period_from is None or period_to is None:
+            return {
+                "gross_commission_usd": None,
+                "rebate_paid_usd": None,
+                "net_after_rebate_usd": None,
+                "data_as_of": as_of,
+                "period_from": period_from,
+                "period_to": period_to,
+                "reasons": {
+                    "gross_commission_usd": "period_not_found",
+                    "rebate_paid_usd": "period_not_found",
+                    "net_after_rebate_usd": "period_not_found",
+                },
+            }
+        if (period_from, period_to) != (exp_from, exp_to):
+            return {
+                "gross_commission_usd": None,
+                "rebate_paid_usd": None,
+                "net_after_rebate_usd": None,
+                "data_as_of": as_of,
+                "period_from": period_from,
+                "period_to": period_to,
+                "reasons": {
+                    "gross_commission_usd": "period_mismatch",
+                    "rebate_paid_usd": "period_mismatch",
+                    "net_after_rebate_usd": "period_mismatch",
+                },
+            }
+
     gross = parse_usd_amount(raw.get("gross_commission_usd"))
     rebate = parse_usd_amount(raw.get("rebate_paid_usd"))
     page_net = parse_usd_amount(raw.get("page_net_usd"))
-    as_of = parse_as_of_date(raw.get("data_as_of"))
 
     reasons: dict[str, str] = {}
     if gross is None:
@@ -481,6 +610,8 @@ def parse_broker_html(broker: str, html: str, *, url: str = "") -> dict[str, Any
         "rebate_paid_usd": rebate,
         "net_after_rebate_usd": net,
         "data_as_of": as_of,
+        "period_from": period_from,
+        "period_to": period_to,
     }
     if page_net is not None:
         result["page_net_usd"] = page_net
@@ -498,42 +629,114 @@ def parse_broker_html(broker: str, html: str, *, url: str = "") -> dict[str, Any
 
 @contextmanager
 def _default_lock_ctx(lock_key: str, purpose: str) -> Iterator[None]:
-    """Acquire and release the org Browser Home lock (tools/home_lock.py)."""
-    from tools import home_lock  # lazy: home_lock imports fcntl (Unix-only)
+    """Acquire and release the org Browser Home lock (tools/home_lock.py, Contabo/POSIX)."""
+    from tools import home_lock  # lazy: uses fcntl on Contabo
     with home_lock.home_lock(lock_key, purpose=purpose, wait_s=0):
         yield
 
 
-def _default_browser_fetcher(broker: str, broker_cfg: dict[str, Any], month: str) -> tuple[str, str]:
-    """Fetch report page HTML over CDP via GET-only navigation (lazy Playwright import)."""
-    port = int(broker_cfg["port"])
+@contextmanager
+def _ssh_tunnel(host_alias: str, local_port: int, remote_port: int) -> Iterator[int]:
+    """Forward 127.0.0.1:<local_port> on Contabo to 127.0.0.1:<remote_port> on winbox."""
+    cmd = [
+        "ssh", "-N", "-S", "none",
+        "-o", "ControlMaster=no",
+        "-o", "ConnectTimeout=10",
+        "-o", "ExitOnForwardFailure=yes",
+        "-o", "ServerAliveInterval=15",
+        "-L", f"{local_port}:127.0.0.1:{remote_port}",
+        host_alias,
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise OSError("ssh_tunnel_failed")
+            try:
+                with socket.create_connection(("127.0.0.1", local_port), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            raise OSError("ssh_tunnel_timeout")
+        yield local_port
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def _apply_xm_period(page: Any, broker_cfg: dict[str, Any], period_from: str, period_to: str) -> tuple[str | None, str | None]:
+    """Set XM custom period picker (per BROWSER_OPERATOR_Knowledge_XmPartners) and read it back."""
+    custom_val = str(broker_cfg.get("custom_period_value") or "3")
+    d1, d2 = _iso_to_dmy(period_from), _iso_to_dmy(period_to)
+    target_range = f"{d1} - {d2}"
+    page.select_option("select.period-picker-filter__display", custom_val)
+    page.wait_for_timeout(600)
+    date_input = page.locator("ux-dialog input, input.form-control.au-target").first
+    date_input.fill(target_range)
+    page.wait_for_timeout(300)
+    confirm = page.locator("button.period-modal-decision-holder__button--confirm")
+    if confirm.count() > 0:
+        confirm.first.click()
+        page.wait_for_timeout(500)
+    gen = page.locator('button:has-text("สร้างรายงาน")')
+    if gen.count() > 0:
+        gen.first.click()
+        page.wait_for_timeout(4000)
+    readback = ""
+    try:
+        readback = str(date_input.input_value() or "")
+    except Exception:  # noqa: BLE001
+        readback = ""
+    return parse_period_range(readback)
+
+
+def _default_browser_fetcher(
+    broker: str,
+    broker_cfg: dict[str, Any],
+    month: str,
+    *,
+    host_name: str = "winbox",
+) -> tuple[str, str, tuple[str | None, str | None] | None]:
+    """Fetch report page HTML over Contabo->winbox SSH tunnel using GET-only navigation."""
+    remote_port = int(broker_cfg["port"])
+    local_port = int(broker_cfg.get("local_tunnel_port") or (remote_port + 20100))
     host = str(broker_cfg["host"])
+    period_from, period_to = month_bounds(month)
     entry_route = str(broker_cfg.get("entry_route") or "/")
     report_route = str(broker_cfg.get("report_route") or entry_route)
     entry_url = f"https://{host}{entry_route}" if entry_route.startswith("/") else f"https://{host}/{entry_route}"
     report_url = f"https://{host}{report_route}" if report_route.startswith("/") else f"https://{host}/{report_route}"
+    if broker == "exness":
+        sep = "&" if "?" in report_url else "?"
+        report_url = f"{report_url}{sep}from={period_from}&to={period_to}"
 
     validate_route(broker, entry_url, broker_cfg)
     validate_route(broker, report_url, broker_cfg)
 
     from playwright.sync_api import sync_playwright  # lazy: not required offline
 
-    with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
-        page = browser.contexts[0].new_page()
-        try:
-            page.goto(entry_url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(3000)
-            cur_url = page.url
-            if is_login_page(cur_url, page.content()):
-                raise LoginNeeded("login_needed")
-            page.goto(report_url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(4000)
-            final_url = page.url
-            html = page.content()
-            return final_url, html
-        finally:
-            page.close()
+    with _ssh_tunnel(host_name, local_port, remote_port) as cdp_port:
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            page = browser.contexts[0].new_page()
+            try:
+                page.goto(entry_url, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(3000)
+                if is_login_page(page.url, page.content()):
+                    raise LoginNeeded("login_needed")
+                page.goto(report_url, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(4000)
+                observed = None
+                if broker == "xm":
+                    observed = _apply_xm_period(page, broker_cfg, period_from, period_to)
+                return page.url, page.content(), observed
+            finally:
+                page.close()
 
 
 def collect_broker(
@@ -543,9 +746,9 @@ def collect_broker(
     *,
     host_name: str = "winbox",
     lock_factory: Callable[[str, str], Any] | None = None,
-    browser_fetcher: Callable[[str, dict[str, Any], str], tuple[str, str]] | None = None,
+    browser_fetcher: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Acquire Browser Home lock, fetch report HTML via GET allowlist, parse sanitized totals."""
+    """Acquire Browser Home lock, fetch report HTML via GET allowlist, verify period, parse totals."""
     port = broker_cfg.get("port")
     if port is None:
         return _empty_result(f"{broker}_home_not_configured")
@@ -561,12 +764,19 @@ def collect_broker(
 
     try:
         with ctx:
-            url, html = fetcher(broker, broker_cfg, month)
+            fetched = fetcher(broker, broker_cfg, month)
+            if len(fetched) == 3:
+                url, html, observed_period = fetched
+            else:
+                url, html = fetched
+                observed_period = None
             if is_login_page(url, html):
                 raise LoginNeeded("login_needed")
             if url:
                 validate_route(broker, url, broker_cfg)
-            return parse_broker_html(broker, html, url=url)
+            return parse_broker_html(
+                broker, html, url=url, month=month, observed_period=observed_period
+            )
     except LoginNeeded:
         raise
     except RouteRefused as exc:
@@ -585,7 +795,7 @@ def collect_month(
     *,
     config_path: Path | None = None,
     lock_factory: Callable[[str, str], Any] | None = None,
-    browser_fetcher: Callable[[str, dict[str, Any], str], tuple[str, str]] | None = None,
+    browser_fetcher: Callable[..., Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Collect monthly totals for XM and Exness; raises LoginNeeded on sign-in page."""
     parse_month(month)
