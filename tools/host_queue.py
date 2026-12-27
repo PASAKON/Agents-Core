@@ -4,6 +4,7 @@ The watchdog runs as root and state/ is group-writable, so every open here goes 
 a FIFO or a second hard link at either file name is refused, never followed and never waited on.
 """
 from contextlib import contextmanager
+import contextvars
 import fcntl
 import json
 import os
@@ -16,6 +17,24 @@ _DEFAULT_QUEUE_PATH = Path(__file__).resolve().parents[1] / "state" / "host_queu
 QUEUE_PATH = _DEFAULT_QUEUE_PATH
 QUEUE_LIMIT = 1024 * 1024    # bytes read back; a few thousand entries
 _HUB_KEY_PREFIX = "host_queue:"
+
+
+# The task a drain is retrying now. A drain takes the entry out of the queue before it calls delegate_task, so the
+# queue alone cannot tell a retry from a new entry (#890).
+retrying: contextvars.ContextVar[str | None] = contextvars.ContextVar("host_queue_retrying", default=None)
+
+
+async def _retry(delegate, tid: str, host):
+    token = retrying.set(tid)
+    try:
+        return await delegate.delegate_task(tid, host=host)
+    finally:
+        retrying.reset(token)
+
+
+def is_queued(task_id: str) -> bool:
+    """`task_id` waits in the queue already, or a drain is retrying it."""
+    return retrying.get() == task_id or any(e.get("task_id") == task_id for e in load())
 
 
 def _hub_sync_enabled() -> bool:
@@ -184,7 +203,7 @@ async def drain(max_spawns: int = 3):
             _hub_delete(tid)
             continue
         try:
-            row = await delegate.delegate_task(tid, host=entry.get("host"))
+            row = await _retry(delegate, tid, entry.get("host"))
         except Exception:
             enqueue(tid, entry.get("owner_cto"), host=entry.get("host"))
             raise
@@ -212,7 +231,7 @@ async def _drain_hub(max_spawns):
             task = db.get_task(tid)
             if not task or task["status"] != "pending":
                 continue
-            last_row = await delegate.delegate_task(tid, host=entry.get("host"))
+            last_row = await _retry(delegate, tid, entry.get("host"))
         except Exception:
             org_queue.enqueue("host", entry)
             raise
