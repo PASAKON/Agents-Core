@@ -48,6 +48,9 @@ REEL_MAX_DURATION_SEC = 90.0
 VIDEO_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MB resumable transfer chunk
 MAX_FB_HASHTAGS = 8
 CAPTION_MAX_CHARS = 2200
+# Facebook counts bytes, not letters: a 280-byte Thai title (94 letters) was refused as "file name too
+# long" (error 1363143), every title up to 253 bytes passed (2026-12-27).
+VIDEO_TITLE_MAX_BYTES = 255
 
 PAGE_PROFILES: dict[str, dict[str, Any]] = {
     "blackliquidity": {
@@ -250,6 +253,21 @@ def sanitize_facebook_public_text(
             f"{field_name} contains {len(hashtags)} #hashtags (max {max_hashtags} for moderate FB tagging)"
         )
     return s
+
+
+def fit_video_title(title: str, max_bytes: int = VIDEO_TITLE_MAX_BYTES) -> str:
+    """Shorten a video title to Facebook's byte limit, at a space where one is near the end."""
+    if len(title.encode("utf-8")) <= max_bytes:
+        return title
+    cut = title.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+    if " " in cut[len(cut) // 2 :]:
+        return cut.rsplit(" ", 1)[0].rstrip()
+    # No space: never leave a Thai vowel or tone mark without its consonant.
+    if unicodedata.category(title[len(cut)]) == "Mn":
+        while cut and unicodedata.category(cut[-1]) == "Mn":
+            cut = cut[:-1]
+        cut = cut[:-1]
+    return cut.rstrip()
 
 
 def probe_video_duration_sec(video_path: Path) -> float | None:
@@ -549,7 +567,9 @@ class FacebookPageClient:
         page_id = page["id"]
         clean_caption = sanitize_facebook_public_text(caption, field_name="video description", page_key=self.page_key)
         clean_title = (
-            sanitize_facebook_public_text(title, field_name="video title", page_key=self.page_key, max_chars=255)
+            fit_video_title(
+                sanitize_facebook_public_text(title, field_name="video title", page_key=self.page_key, max_chars=255)
+            )
             if title
             else None
         )
