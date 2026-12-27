@@ -229,7 +229,8 @@ def _infisical_gemini_api_key() -> str:
 
 def default_skill_root() -> Path:
     """Where the .md skills are: this tree, or the host's checkout when a Run card's temp tree has no .md files."""
-    if (ROOT / ".claude" / "skills").is_dir():
+    # The folder itself proves nothing: other skills keep .py files, so the card's tree has it without any .md.
+    if (ROOT / ".claude" / "skills" / "CARE_Rules_MoonieX" / "SKILL.md").is_file():
         return ROOT
     return org_checkout_root() or ROOT
 

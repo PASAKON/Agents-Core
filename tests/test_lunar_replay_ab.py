@@ -319,5 +319,9 @@ def test_run_card_tree_without_md_files_reads_skills_from_the_checkout(tmp_path,
     monkeypatch.setattr(lr, "ROOT", tmp_path / "tree")
     monkeypatch.setattr(lr, "org_checkout_root", lambda: tmp_path / "live")
     assert lr.default_skill_root() == tmp_path / "live"
-    (tmp_path / "tree" / ".claude" / "skills").mkdir(parents=True)
+    skill = tmp_path / "tree" / ".claude" / "skills" / "CARE_Rules_MoonieX"
+    skill.mkdir(parents=True)
+    (skill / "helper.py").write_text("", encoding="utf-8")
+    assert lr.default_skill_root() == tmp_path / "live"
+    (skill / "SKILL.md").write_text("x", encoding="utf-8")
     assert lr.default_skill_root() == tmp_path / "tree"
