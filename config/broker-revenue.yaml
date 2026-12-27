@@ -1,0 +1,71 @@
+# Read-only monthly broker partner revenue pipe config (cfo-broker-revenue).
+# No secrets, client names, account numbers, or IP addresses.
+
+host: winbox
+
+brokers:
+  xm:
+    home: xm-partners
+    port: 9286
+    host: mypartners.xm.com
+    entry_route: "#/"
+    report_route: "#/reports/lot-rebate-statistics"
+    allowed_routes:
+      - "#/"
+      - "#/reports/lot-rebate-statistics"
+      - "#/reports/traders-trades"
+      - "#/reports/adjustments"
+      - "#/all-time-earnings-breakdown"
+      - "#/auto-rebate/report"
+      - "#/payments/payment-history"
+    forbidden_substrings:
+      - request-payments
+      - addv2
+      - editv2
+      - move-traders
+      - /auto-rebate/campaigns
+      - /v2/campaign-rebate
+      - assign-campaign-handlers
+      - /v2/campaign-rebate/history
+      - settings
+      - profile
+      - password
+      - 2fa
+      - payout
+      - withdraw
+      - e-wallet
+      - ewallet
+      - transfer
+
+  exness:
+    # Exness Browser Home port is not configured yet in config/agy-browse.yaml.
+    # Leave null until the Browser Home is registered; the tool reports null + reason.
+    home: null
+    port: null
+    host: my.exnessaffiliates.com
+    entry_route: "/"
+    report_route: "/reports/rewards"
+    allowed_routes:
+      - "/"
+      - "/dashboard"
+      - "/reports"
+      - "/reports/clients"
+      - "/reports/commission"
+      - "/reports/rewards"
+      - "/reports/rebates"
+    forbidden_substrings:
+      - payout
+      - withdraw
+      - transfer
+      - rebates/groups
+      - rebate-edit
+      - /edit
+      - /create
+      - /delete
+      - settings
+      - profile
+      - password
+      - 2fa
+      - security
+      - api-keys
+      - wallet
