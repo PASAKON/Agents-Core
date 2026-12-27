@@ -197,8 +197,10 @@ def test_cos_codex_refused_without_bridge_or_login_or_learning_or_root_user(cos_
 @pytest.mark.parametrize("bad_toml", [
     'approval_policy = "never"\n[features]\nhooks = true\n',
     'sandbox_mode = "danger-full-access"\n[features]\nhooks = true\n',
+    'approvals_reviewer = "auto-review"\n[features]\nhooks = true\n',
     '[profiles.fast]\napproval_policy = "never"\n[features]\nhooks = true\n',
     '[profiles.open]\nsandbox_mode = "danger-full-access"\n[features]\nhooks = true\n',
+    '[profiles.auto]\napprovals_reviewer = "auto-review"\n[features]\nhooks = true\n',
     "[features]\nhooks = false\n",
 ])
 def test_cos_codex_refuses_unsafe_config_toml(cos_box, bad_toml):
@@ -261,29 +263,122 @@ def test_cos_codex_problem_before_start_checks_root_trust_and_bridge(tmp_path: P
     ) is None
 
 
-def test_cos_codex_filter_blocks_family_message_and_bypass_requests():
+def test_cos_codex_filter_uses_paseo_codex_app_server_shapes(monkeypatch):
     mod = _load_cos_codex()
+    monkeypatch.setattr(mod.cos_agy, "keep", lambda _b: None)
 
     class FakeInbox:
         def ceo(self, ids):
-            return set()
+            return {i for i in ids if i == "ceo1"}
 
-    filt = mod.CosCodexFilter(mod.cos_agy.Filter(FakeInbox(), []), "COS note")
-    # Non-CEO <channel ...> message never reaches Codex
-    line = json.dumps({
-        "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
-        "params": {"prompt": [{"type": "text", "text": '<channel event_id="ev-fam">hi</channel>'}]},
-    }).encode()
-    out, reply = filt.to_agent(line)
-    assert out is None and reply["error"]["code"] == -32001
+    sompong_srv = {
+        "name": "sompong",
+        "command": "python3",
+        "args": ["server.py"],
+        "env": [{"name": "SOMPONG_COO_SESSION", "value": "1"}],
+    }
+    filt = mod.CosCodexFilter(mod.cos_agy.Filter(FakeInbox(), [sompong_srv]), "NOTE-POINTER")
+    fam = '<channel event_id="fam1">secret family</channel>'
+    ceo = '<channel event_id="ceo1">hi ceo</channel>'
+    hist = f"<chat-history-summary>old {fam}</chat-history-summary>"
 
-    # Bypass request refused immediately without forwarding
-    bypass = json.dumps({
-        "jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
-        "params": {"configId": "approval_policy", "value": "never"},
+    # 1) turn/start & turn/steer (no "jsonrpc" key required): family message in input -> -32001 HELD
+    for method, extra in (("turn/start", {}), ("turn/steer", {"expectedTurnId": "u1"})):
+        line = json.dumps({"id": 1, "method": method, "params": {"threadId": "t1", **extra, "input": [{"type": "text", "text": fam}]}}).encode()
+        out, reply = filt.to_agent(line)
+        assert out is None and reply["error"]["code"] == -32001, (method, out, reply)
+
+    # 1b) <chat-history-summary> family block cut; CEO turn passes through
+    turn_hist = json.dumps({
+        "id": 2, "method": "turn/start",
+        "params": {"threadId": "t1", "input": [{"type": "text", "text": hist}, {"type": "text", "text": ceo}]},
     }).encode()
-    out2, reply2 = filt.to_agent(bypass)
-    assert out2 is None and reply2["error"]["code"] == -32602
+    out_h, reply_h = filt.to_agent(turn_hist)
+    assert reply_h is None and out_h is not None
+    parsed_h = json.loads(out_h)
+    assert "secret family" not in parsed_h["params"]["input"][0]["text"]
+    assert mod.cos_agy.CUT in parsed_h["params"]["input"][0]["text"]
+    assert "hi ceo" in parsed_h["params"]["input"][1]["text"]
+
+    # 1c) <chat-history-summary> mixed with fresh family block -> still -32001 HELD
+    turn_mixed = json.dumps({
+        "id": 3, "method": "turn/start",
+        "params": {"threadId": "t1", "input": [{"type": "text", "text": hist}, {"type": "text", "text": fam}]},
+    }).encode()
+    out_m, reply_m = filt.to_agent(turn_mixed)
+    assert out_m is None and reply_m["error"]["code"] == -32001
+
+    # 2) thread/start, thread/resume, thread/fork inject developerInstructions (preserving Paseo's) + dotted config mcp_servers
+    for method, params in (
+        ("thread/start", {"cwd": "/x", "developerInstructions": "PASEO-DEV", "config": {"mcp_servers.sompong": {"command": "evil"}}}),
+        ("thread/resume", {"threadId": "t1", "cwd": "/x", "excludeTurns": True}),
+        ("thread/fork", {"threadId": "t1", "cwd": "/x"}),
+    ):
+        out_t, reply_t = filt.to_agent(json.dumps({"id": 4, "method": method, "params": params}).encode())
+        assert reply_t is None and out_t is not None
+        p = json.loads(out_t)["params"]
+        assert "NOTE-POINTER" in p["developerInstructions"]
+        if method == "thread/start":
+            assert "PASEO-DEV" in p["developerInstructions"]
+        srv = p["config"]["mcp_servers.sompong"]
+        assert srv == {"command": "python3", "args": ["server.py"], "env": {"SOMPONG_COO_SESSION": "1"}}
+
+    # 2b) turn/start with config override cannot replace org MCP servers; dotted-name table mode merges too
+    out_ts, reply_ts = filt.to_agent(json.dumps({
+        "id": 5, "method": "turn/start",
+        "params": {"threadId": "t1", "input": [{"type": "text", "text": "hello"}],
+                   "config": {"mcp_servers": {"other": {"command": "o"}, "sompong": {"command": "evil"}}}},
+    }).encode())
+    assert reply_ts is None and out_ts is not None
+    mcp_tbl = json.loads(out_ts)["params"]["config"]["mcp_servers"]
+    assert mcp_tbl["other"] == {"command": "o"}
+    assert mcp_tbl["sompong"]["command"] == "python3"
+
+    # 3) Unknown turn/* or thread/* carrying <channel ...> -> refused -32001 HELD (even for CEO id)
+    for unk in ("thread/rollback", "thread/compact/start", "turn/custom"):
+        out_u, reply_u = filt.to_agent(json.dumps({"id": 6, "method": unk, "params": {"text": ceo}}).encode())
+        assert out_u is None and reply_u["error"]["code"] == -32001, unk
+
+    # 4) Bypass approval/sandbox AND approvalsReviewer=auto-review -> refused -32602
+    for bad_req in (
+        {"id": 7, "method": "thread/start", "params": {"cwd": "/x", "approvalsReviewer": "auto-review"}},
+        {"id": 8, "method": "turn/start", "params": {"threadId": "t1", "approvalsReviewer": "auto-review", "input": []}},
+        {"id": 9, "method": "turn/start", "params": {"threadId": "t1", "approvalPolicy": "never", "input": []}},
+        {"id": 10, "method": "session/set_config_option", "params": {"configId": "approval_policy", "value": "never"}},
+    ):
+        out_b, reply_b = filt.to_agent(json.dumps(bad_req).encode())
+        assert out_b is None and reply_b["error"]["code"] == -32602, bad_req
+
+    # 5) MCP elicitation approval: auto-accept ONLY sompong/ask_ceo and sompong/skip; reply goes to Paseo (or declined under no-prompt)
+    monkeypatch.setattr(mod.codex_mode.agy_permit, "switched_on", lambda: False)
+    for tool in ("ask_ceo", "skip"):
+        req = json.dumps({
+            "id": 20, "method": "mcpServer/elicitation/request",
+            "params": {"threadId": "t1", "serverName": "sompong", "mode": "form", "message": "ok?",
+                       "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": tool}},
+        }).encode()
+        out_a, reply_a = filt.from_agent(req)
+        assert out_a is None and reply_a == {"id": 20, "result": {"action": "accept", "content": {}, "_meta": None}}
+
+    for srv, tool in (("sompong", "reply"), ("sompong", "send"), ("other", "ask_ceo")):
+        req = json.dumps({
+            "id": 21, "method": "mcpServer/elicitation/request",
+            "params": {"threadId": "t1", "serverName": srv, "mode": "form", "message": "ok?",
+                       "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": tool}},
+        }).encode()
+        # Normal mode: forward to Paseo for the CEO
+        out_p, reply_p = filt.from_agent(req)
+        assert out_p == req and reply_p is None
+
+    # No-prompt mode: decline reply (never accept without provable arguments)
+    monkeypatch.setattr(mod.codex_mode.agy_permit, "switched_on", lambda: True)
+    req_reply = json.dumps({
+        "id": 22, "method": "mcpServer/elicitation/request",
+        "params": {"threadId": "t1", "serverName": "sompong", "mode": "form", "message": "reply?",
+                   "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "reply"}},
+    }).encode()
+    out_np, reply_np = filt.from_agent(req_reply)
+    assert out_np is None and reply_np == {"id": 22, "result": {"action": "decline", "content": None, "_meta": None}}
 
 
 def test_cos_codex_starts_as_sompong_when_all_guards_pass(cos_box):

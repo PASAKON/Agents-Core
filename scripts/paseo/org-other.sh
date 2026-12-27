@@ -149,9 +149,12 @@ def _bad_cfg_dict(obj):
         return False
     ap = obj.get("approval_policy")
     sm = obj.get("sandbox_mode")
+    ar = obj.get("approvals_reviewer")
     if isinstance(ap, str) and ap.strip().lower() == "never":
         return True
     if isinstance(sm, str) and sm.strip().lower() == "danger-full-access":
+        return True
+    if isinstance(ar, str) and ar.strip() and ar.strip().lower() != "user":
         return True
     profs = obj.get("profiles")
     if isinstance(profs, dict):
@@ -190,6 +193,9 @@ for cfg in (system_dir / "config.toml", codex_home / "config.toml", cwd / ".code
         if re.search(r"""^\s*approval_policy\s*=\s*['"]?never['"]?\b""", text, re.MULTILINE | re.IGNORECASE):
             sys.exit(1)
         if re.search(r"""^\s*sandbox_mode\s*=\s*['"]?danger-full-access['"]?\b""", text, re.MULTILINE | re.IGNORECASE):
+            sys.exit(1)
+        m_ar = re.search(r"""^\s*approvals_reviewer\s*=\s*['"]?([^'"\s#]+)['"]?""", text, re.MULTILINE | re.IGNORECASE)
+        if m_ar and m_ar.group(1).strip().lower() != "user":
             sys.exit(1)
 
 def _cmd_invokes_bridge(cmd_val):
