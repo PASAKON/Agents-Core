@@ -1,0 +1,24 @@
+# Root service for CMO daily production under a CEO-approved standing grant file.
+# Refuses all jobs if /etc/org-flags/cmo-daily-grant.yaml is missing, unreadable,
+# non-root, writable, or expired. Secrets arrive via with-org-db-env.sh (infisical run).
+[Unit]
+Description=CMO Daily Standing Grant Runner (no AI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python -m tools.cmo_daily_grant --process-queue
+TimeoutStartSec=30min
+Nice=10
+CPUQuota=50%
+MemoryHigh=512M
+MemoryMax=768M

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run CMO Daily Standing Grant queue check every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
