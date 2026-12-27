@@ -1068,8 +1068,10 @@ def run_offense_backfill(
 # 4. DEFENSE — answer a thread the user opened, or escalate it
 # ═══════════════════════════════════════════════════════════════════════════════════════════════
 _OUTBOUND_PREVIEW_RE = re.compile(r"^\s*(?:you|คุณ)\s*[:：]\s*", re.IGNORECASE)
-_COO_TITLE_RE = re.compile(r"(?:^|[^a-z0-9])coo(?:$|[^a-z0-9])", re.IGNORECASE)
-_COO_SENDER_BOX = "project_head-bl-dm"
+_COS_TITLE_RE = re.compile(r"(?:^|[^a-z0-9])(?:coo|cos)(?:$|[^a-z0-9])", re.IGNORECASE)
+_COS_SENDER_BOX = "project_head-bl-dm"
+_COO_TITLE_RE = _COS_TITLE_RE
+_COO_SENDER_BOX = _COS_SENDER_BOX
 DEFAULT_DM_TYPING_SETTLE_SECONDS = 75.0
 DM_HOLDING_SILENCE_SECONDS = 3 * 3600
 DM_NEAR_DUPLICATE_RATIO = 0.78
@@ -1582,23 +1584,31 @@ def _parse_recipient_spec(spec: str) -> tuple[str, str | None]:
     return raw, None
 
 
-def resolve_coo_recipient(
+def resolve_cos_recipient(
     explicit: str | None = None,
     *,
     env: Mapping[str, str] | None = None,
     allow_remote_scan: bool = True,
     agy_sessions_dir: Path | None = None,
 ) -> tuple[str, str | None]:
-    """Discover the active COO session (`(box, host)`), prioritizing:
-    1. `--coo-recipient` CLI option, `BL_DM_COO_RECIPIENT` or `LUNAR_COO_BOX` env var (supports
-       `mac:project_head-...`; `coo` is the local mailbox, never an AGY room).
+    """Discover the active COS session (`(box, host)`), prioritizing:
+    1. `--cos-recipient` / `--coo-recipient` CLI option, `BL_DM_COS_RECIPIENT`/`BL_DM_COO_RECIPIENT`
+       or `LUNAR_COS_BOX`/`LUNAR_COO_BOX` env var (supports `mac:project_head-...`; `coo` is the local
+       mailbox, never an AGY room).
     2. Local `state/agy-sessions/*.json` with `lane == 'coo'` or `role == 'coo'`.
     3. Cross-host `tools.send_to_agy.list_conversations(hosts=('contabo', 'mac'))` matching
-       `lane == 'coo'`, `role == 'coo'`, `coo-*`, or `project_head-*` with `COO` in title.
+       `lane == 'coo'`, `role == 'coo'`, `coo-*`, or `project_head-*` with `COS`/`COO` in title.
     4. Fallback `('coo', None)` (local Claude `coo` mailbox + `mail_wake`).
     """
     eff_env = os.environ if env is None else env
-    configured = (explicit or eff_env.get("BL_DM_COO_RECIPIENT") or eff_env.get("LUNAR_COO_BOX") or "").strip()
+    configured = (
+        explicit
+        or eff_env.get("BL_DM_COS_RECIPIENT")
+        or eff_env.get("BL_DM_COO_RECIPIENT")
+        or eff_env.get("LUNAR_COS_BOX")
+        or eff_env.get("LUNAR_COO_BOX")
+        or ""
+    ).strip()
     if configured:
         return _parse_recipient_spec(configured)
 
@@ -1870,7 +1880,7 @@ def export_escalation_cases(
     }
 
 
-def format_coo_escalation_alert(
+def format_cos_escalation_alert(
     *,
     user_handle: str,
     display_name: str,
@@ -1914,7 +1924,7 @@ def format_coo_escalation_alert(
     )
 
 
-def deliver_coo_escalation_alert(
+def deliver_cos_escalation_alert(
     alert_text: str,
     *,
     explicit_recipient: str | None = None,
@@ -4144,8 +4154,8 @@ def build_parser() -> argparse.ArgumentParser:
                          help=f"with --backfill-replies: max inter-DM delay seconds (default {DEFAULT_OFFENSE_GAP_MAX_S})")
     offense.add_argument("--no-model", action="store_true",
                          help="with --backfill-replies: use deterministic template pool instead of Gemini/OpenRouter")
-    offense.add_argument("--coo-recipient", default=None,
-                         help="override COO AGY recipient for 24h circuit breaker alerts")
+    offense.add_argument("--cos-recipient", "--coo-recipient", dest="coo_recipient", default=None,
+                         help="override COS AGY recipient for 24h circuit breaker alerts")
     offense.add_argument("--live", action="store_true", help="actually send (needs the live gate)")
 
     defense = sub.add_parser("defense", help="answer incoming DMs (handle, conv-id, or every unread thread)")
@@ -4163,9 +4173,9 @@ def build_parser() -> argparse.ArgumentParser:
                          help="in dry-run mode: allow opening unread conversations to read full thread")
     defense.add_argument("--engine", choices=("template", "lunar"), default="template",
                          help="reply engine: 'lunar' (MoonieX LuNar Agent multi-turn) or 'template'")
-    defense.add_argument("--coo-recipient", default=None,
-                         help="override COO AGY box / host:box for untaught-question auto-escalation "
-                              "(default: env BL_DM_COO_RECIPIENT or auto-discovered active lane=coo session)")
+    defense.add_argument("--cos-recipient", "--coo-recipient", dest="coo_recipient", default=None,
+                         help="override COS AGY box / host:box for untaught-question auto-escalation "
+                              "(default: env BL_DM_COS_RECIPIENT/BL_DM_COO_RECIPIENT or active lane=coo session)")
     defense.add_argument("--limit", type=int, default=10, help="max threads from --inbox")
     defense.add_argument("--gear2-seconds", type=int, default=0,
                          help="enable Gear-2 20m holdtime watcher after Gear-1 sweep (e.g. 1200; 0 disables)")
@@ -4860,6 +4870,12 @@ def main(argv: list[str] | None = None) -> int:
 def _print(payload: dict[str, Any]) -> None:
     json.dump(payload, sys.stdout, ensure_ascii=False, indent=2, default=str)
     sys.stdout.write("\n")
+
+
+# Legacy aliases kept until Phase C completes (O-20261227-0235-6bba).
+resolve_coo_recipient = resolve_cos_recipient
+format_coo_escalation_alert = format_cos_escalation_alert
+deliver_coo_escalation_alert = deliver_cos_escalation_alert
 
 
 if __name__ == "__main__":  # pragma: no cover

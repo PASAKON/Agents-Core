@@ -2492,9 +2492,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--live-send", action="store_true", help="Send via Winbox OA Manager when care_sender_enabled=true")
     p.add_argument("--force-hours", action="store_true", help="Run even outside channel operating hours")
     p.add_argument(
+        "--cos-box",
         "--coo-box",
-        default=os.environ.get("CARE_COO_BOX", care_outbox.DEFAULT_COO_BOX),
-        help="Explicit COO box (e.g. mac:project_head-164a50c1) or empty for live COO mailbox",
+        dest="cos_box",
+        default=os.environ.get("CARE_COS_BOX") or os.environ.get("CARE_COO_BOX", care_outbox.DEFAULT_COS_BOX),
+        help="Explicit COS box (e.g. mac:project_head-164a50c1) or empty for live COS mailbox",
     )
     p.add_argument(
         "--standby-seconds",
@@ -2515,7 +2517,7 @@ def main(argv: list[str] | None = None) -> int:
             account_slug=profile.account_slug,
             live_send=args.live_send,
             force_outside_hours=args.force_hours,
-            coo_box=args.coo_box,
+            coo_box=args.cos_box,
             standby_seconds=args.standby_seconds,
             standby_interval_s=args.standby_interval,
             max_standby_ticks=args.max_standby_ticks,
@@ -2526,7 +2528,7 @@ def main(argv: list[str] | None = None) -> int:
             account_slug=profile.account_slug,
             live_send=args.live_send,
             force_outside_hours=args.force_hours,
-            coo_box=args.coo_box,
+            coo_box=args.cos_box,
         )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0 if res.get("ok") else 1

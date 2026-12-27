@@ -66,7 +66,8 @@ WORK_LUNAR_ROOT = Path("/opt/MoonieXHQ/Work/LunarAgent")
 DEFAULT_GATEWAY_KEY_FILE = WORK_LUNAR_ROOT / "gateway.key"
 DEFAULT_PROPOSALS_DB = WORK_LUNAR_ROOT / "state" / "skill_proposals.sqlite3"
 # LUNAR_COO_BOX=coo sends every alert to the COO mailbox on this host instead of an AGY room.
-DEFAULT_COO_AGY_BOX = os.environ.get("LUNAR_COO_BOX") or "coo"
+DEFAULT_COS_AGY_BOX = os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX") or "coo"
+DEFAULT_COO_AGY_BOX = DEFAULT_COS_AGY_BOX
 CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 
 ALLOWED_SKILLS: tuple[str, ...] = (
@@ -486,8 +487,11 @@ def _default_check_winbox_dota2() -> bool:
     return "dota2.exe" in (proc.stdout or "").lower()
 
 
-def _default_notify_coo(body: str, *, coo_box: str = DEFAULT_COO_AGY_BOX) -> bool:
-    return care_outbox._letter_to_coo("lunar gateway alert", body, "blocker", coo_box)
+def _default_notify_cos(body: str, *, coo_box: str = DEFAULT_COS_AGY_BOX) -> bool:
+    return care_outbox._letter_to_cos("lunar gateway alert", body, "blocker", coo_box)
+
+
+_default_notify_coo = _default_notify_cos
 
 
 def _hold_mooniex_rebate_env_default() -> bool:
@@ -530,7 +534,7 @@ def _default_run_sweep(target: str, *, live_send: bool) -> dict[str, Any]:
         "ORG_HOST": os.environ.get("ORG_HOST", "contabo"),
         "ORG_SESSION_ID": f"lunar-agno-{target}",
         "LUNAR_AGNO_URL": os.environ.get("LUNAR_AGNO_URL", "http://127.0.0.1:18791"),
-        "BL_DM_COO_RECIPIENT": os.environ.get("BL_DM_COO_RECIPIENT", DEFAULT_COO_AGY_BOX),
+        "BL_DM_COO_RECIPIENT": os.environ.get("BL_DM_COS_RECIPIENT") or os.environ.get("BL_DM_COO_RECIPIENT", DEFAULT_COS_AGY_BOX),
     }
     if target == "bl_tiktok_dm_defense":
         cmd = [
@@ -1462,7 +1466,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=int(os.environ.get("LUNAR_GATEWAY_PORT", "18790")))
     p.add_argument("--key-file", default=str(DEFAULT_GATEWAY_KEY_FILE))
     p.add_argument("--proposals-db", default=str(DEFAULT_PROPOSALS_DB))
-    p.add_argument("--coo-box", default=os.environ.get("LUNAR_COO_BOX", DEFAULT_COO_AGY_BOX))
+    p.add_argument("--cos-box", "--coo-box", dest="cos_box", default=os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX", DEFAULT_COS_AGY_BOX))
     args = p.parse_args(argv)
 
     if args.host not in ("127.0.0.1", "localhost", "::1"):
@@ -1472,7 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
     svc = LunarGatewayService(
         api_key=api_key,
         proposals_db=Path(args.proposals_db),
-        coo_box=args.coo_box,
+        coo_box=args.cos_box,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_http_handler(svc))
     sys.stderr.write(f"[lunar-gateway] listening on http://{args.host}:{args.port} (coo={args.coo_box})\n")

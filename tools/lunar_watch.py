@@ -260,14 +260,17 @@ def run(log_path: Path, *, agent: Path, care: Path, dm: Path, now: datetime,
         }
 
 
-def tell_coo(body: str) -> bool:
-    from tools.care_outbox import _letter_to_coo
+def tell_cos(body: str) -> bool:
+    from tools.care_outbox import _letter_to_cos
 
     try:
-        return _letter_to_coo("lunar watch", body, "blocker", "coo")
+        return _letter_to_cos("lunar watch", body, "blocker", "coo")
     except Exception as exc:  # noqa: BLE001 -- not told means the next run tries again
         print(f"letter failed: {type(exc).__name__}", file=sys.stderr)
         return False
+
+
+tell_coo = tell_cos
 
 
 def main(argv: list[str] | None = None) -> int:

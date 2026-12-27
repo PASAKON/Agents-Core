@@ -310,9 +310,12 @@ def tier_of(box: str) -> str:
     return portfolio.tier_for({"owner_cto": box})
 
 
-def coo_box() -> str | None:
+def cos_box() -> str | None:
     sid = ls.read_lock(LOCKS_DIR / "coo-active")
     return f"coo-{sid}" if re.fullmatch(r"[0-9a-f]{8}", sid) else None
+
+
+coo_box = cos_box
 
 
 # --- findings ----------------------------------------------------------------------
