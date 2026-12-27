@@ -34,6 +34,9 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(router.db, "list_hosts", lambda: [])    # hub table: nothing stored
     monkeypatch.setattr(host_fill, "probe", Mock(side_effect=AssertionError("unexpected probe")))
     monkeypatch.setattr(host_queue, "QUEUE_PATH", tmp_path / "queue.jsonl")
+    # These cases are the percent rule's. The live config runs `fit: peak` since 2026-12-27; tests/test_host_fit*.py own it.
+    live = router.settings
+    monkeypatch.setattr(router, "settings", lambda: {**live(), "fit": "percent"})
 
 
 TASK = dict(id="task-one", project="demo", role="developer")

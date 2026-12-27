@@ -26,7 +26,7 @@
 
 router:
   enabled: true
-  fit: percent          # percent | peak (Q-20261227-0111-438d; off until CTO enables)
+  fit: peak             # percent | peak. Peak since 2026-12-27 (CEO Q-20261227-0111-438d, tools/host_fit.py); percent = the old rule
   fill_limit_pct: 90    # CEO 2026-11-04: RAM, CPU and disk all stop new work at 90% (was 80)
   first_host: contabo
   probe_timeout_s: 10
@@ -34,9 +34,9 @@ router:
   min_free_ram_gb: {}
   # [SUPERSEDED 2026-12-07] mooniex-expertadvisor: [winbox] — CEO chat 2026-12-07 ~00:20 TH moved EA work & backtests onto winbox
   never_on: {}
-  # CEO 2026-11-10 (Q-20261110-1300-f6ba): a spillover or relocation (AGY's #687) may not move a task
-  # onto these hosts until that code is reviewed. A task routed or pinned there directly is unchanged.
-  move_exclude: [winbox]
+  # Hosts a spillover or relocation may not move a task onto. Empty since 2026-12-27 (CEO Q-20261227-0111-438d).
+  # [SUPERSEDED 2026-12-27] winbox was listed until the move code was reviewed (CEO 2026-11-10, Q-20261110-1300-f6ba).
+  move_exclude: []
   cpu_exception:
     min_free_ram_gb: 1.6
     slot_ttl_s: 600
@@ -53,9 +53,13 @@ router:
   # `browser` uses the host whose Browser Home holds the required login.
   place:
     clevel: [contabo]
-    code: [contabo]
+    # CEO 2026-12-27 (Q-20261227-0024-5c5f): code runs on winbox and the Mac too; deploy and merge stay on Contabo.
+    # [SUPERSEDED 2026-12-27] code: [contabo] (Q-20261225-0752-199c)
+    code: [contabo, winbox, mac]
+    deploy: [contabo]
+    merge: [contabo]
     care: [contabo]
-    text: [contabo, winbox]
+    text: [contabo, winbox, mac]
     edit: [mac]
     game: [winbox]
     trade: [winbox]

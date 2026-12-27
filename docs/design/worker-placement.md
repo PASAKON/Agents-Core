@@ -11,16 +11,17 @@ editing runs on the Mac or winbox. This file fills the gaps between those senten
 | kind | Hosts, in order | If none fits |
 |---|---|---|
 | `clevel` (CTO, CMO, COS, CFO rooms) | contabo | always on, never closed by this policy |
-| `code` (write, test, review, merge) | contabo | wait in the queue; never moves |
+| `code` (write, test, review) | contabo, winbox, mac (CEO 2026-12-27, Q-20261227-0024-5c5f) | wait; comes back by git only |
+| `deploy`, `merge` | contabo | wait; never moves |
 | `care` (LuNar, LINE bots, webhooks) | contabo | wait |
-| `text` (plans, scripts, research without a login) | contabo, winbox | wait |
+| `text` (plans, scripts, research without a login) | contabo, winbox, mac | wait |
 | `edit` (cut, motion, render) | mac, winbox | wait |
 | `game` (CookieRun) | winbox | wait |
 | `trade` (MT5 tests) | winbox | wait; MT5 itself stays closed until the CEO orders it |
 | `browser` (a site that needs a login) | the host whose Browser Home holds that login | wait for its lock |
 | `studio` (H3 studio) | mac | wait |
 
-- "Code on Contabo only" is about writing. A program for winbox or the Mac is written on Contabo, comes over by git, and
+- [SUPERSEDED 2026-12-27] "Code on Contabo only" is about writing. A program for winbox or the Mac is written on Contabo, comes over by git, and
   is run and checked on its own host.
 - Until now a CMO render ran only on the Mac (CEO, 23 Dec). `edit` on winbox starts after one real clip has been rendered
   on both hosts and compared by eye. Until then `edit` means the Mac.
@@ -31,7 +32,8 @@ editing runs on the Mac or winbox. This file fills the gaps between those senten
 All of these, read at the moment of opening:
 
 1. Online and answering.
-2. RAM, CPU and disk each under 90 % (CEO, 4 Nov). The Mac's disk exception (two Editor rooms, at least 5 GB free) stays
+2. The job fits: RAM and disk left after its measured peak, CPU per core (`router.fit: peak`, `tools/host_fit.py`, CEO
+   27 Dec, Q-20261227-0111-438d), and RAM, CPU and disk each under 90 % (CEO, 4 Nov). The Mac's disk exception (two Editor rooms, at least 5 GB free) stays
    until macOS is reinstalled.
 3. Under its worker limit: Contabo 3, winbox 3, Mac 2.
 4. At most one render per host at a time.

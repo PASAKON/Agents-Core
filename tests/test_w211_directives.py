@@ -121,6 +121,8 @@ def test_pasted_block_with_needs_does_not_pin_a_host(monkeypatch):
     line. It must not reject every host that lacks the named capability."""
     monkeypatch.setattr(config, "hosts", lambda: {"mac": {}, "winbox": {}})
     monkeypatch.setattr(config, "projects", lambda: {"proj": {"path": "/m", "paths": {"winbox": "/w"}}})
+    live = router.settings
+    monkeypatch.setattr(router, "settings", lambda: {**live(), "fit": "percent"})  # rows carry no disk facts
     monkeypatch.setattr(router, "role_runners", lambda t: ["claude"])
     from datetime import datetime, timedelta, timezone
     now = datetime(2026, 9, 30, 12, 0, 0, tzinfo=timezone.utc)

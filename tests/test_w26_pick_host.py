@@ -44,6 +44,13 @@ PROJECTS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _percent_rule(monkeypatch):
+    """These cases are the percent rule's: their rows carry no disk facts. The live config runs `fit: peak`."""
+    live = router.settings
+    monkeypatch.setattr(router, "settings", lambda: {**live(), "fit": "percent"})
+
+
 def row(name, **kw):
     """A healthy, freshly probed hosts row; override any field."""
     base = {
