@@ -381,31 +381,47 @@ def _classify_camera_and_motion(
     *,
     sample_fps: float = 5.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[float]]:
-    """Lightweight single-threaded OpenCV Farneback optical flow on 160px-wide frames."""
+    """Lightweight single-threaded OpenCV Farneback optical flow on <=160px frames decoded via ffmpeg."""
     import cv2
     import numpy as np
 
     cv2.setNumThreads(1)
-    cap = cv2.VideoCapture(str(video))
-    fps = cap.get(cv2.CAP_PROP_FPS) or float(CLOCK_FPS)
-    step = max(1, int(round(fps / sample_fps)))
+    probe = json.loads(
+        subprocess.check_output(
+            [
+                "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+                "-select_streams", "v:0", "-show_entries", "stream=width,height",
+                "-of", "json", str(video),
+            ],
+            text=True,
+        )
+    )
+    sw = int(probe["streams"][0]["width"])
+    sh = int(probe["streams"][0]["height"])
+    if sw >= sh:
+        nw = 160
+        nh = max(2, (int(round(sh * 160 / max(sw, 1))) // 2) * 2)
+    else:
+        nh = 160
+        nw = max(2, (int(round(sw * 160 / max(sh, 1))) // 2) * 2)
+
+    raw = subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
+            "-protocol_whitelist", "file,pipe", "-i", str(video),
+            "-vf", f"fps={sample_fps},scale={nw}:{nh}",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ],
+        capture_output=True, check=False,
+    ).stdout
+    size = nw * nh * 3
     frames: list[tuple[float, np.ndarray]] = []
     rgb_means: list[np.ndarray] = []
-    idx = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        if idx % step == 0:
-            h, w = frame.shape[:2]
-            nw = 160
-            nh = max(2, int(round(h * nw / max(w, 1))))
-            small = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA)
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            frames.append((idx / fps, gray))
-            rgb_means.append(small[:, :, ::-1].mean(axis=(0, 1)))
-        idx += 1
-    cap.release()
+    for k in range(len(raw) // size):
+        rgb = np.frombuffer(raw, dtype=np.uint8, count=size, offset=k * size).reshape((nh, nw, 3))
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        frames.append((k / sample_fps, gray))
+        rgb_means.append(rgb.mean(axis=(0, 1)))
 
     pairs: list[tuple[float, str, float, float]] = []
     freezes: list[dict[str, Any]] = []

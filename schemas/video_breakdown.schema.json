@@ -20,7 +20,7 @@
     "clip_id": { "type": "string", "minLength": 1 },
     "tool": { "type": "string", "minLength": 1 },
     "result": { "const": "test" },
-    "key_source": { "enum": ["project", "hand"] },
+    "key_source": { "enum": ["project", "hand", "derived"] },
     "clock_fps": { "const": 30 },
     "duration_s": { "type": "number", "minimum": 0 },
     "source_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
