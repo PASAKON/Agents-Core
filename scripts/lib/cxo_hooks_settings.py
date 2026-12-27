@@ -3,7 +3,7 @@
 
 Why: Agents-Core's hooks live in <root>/.claude/settings.json and are written as
 "${CLAUDE_PROJECT_DIR:-$PWD}/scripts/hook-*.py". Claude Code only reads that file
-for a session whose project is Agents-Core. SomPong (the COO) runs with cwd =
+for a session whose project is Agents-Core. SomPong (the COS) runs with cwd =
 the SomPong repo, so none of them load there: no mailbox drain (`send_to_cxo`
 letters would pile up unread), no secret-env guard, no browser/research gates.
 Measured 2026-10-01 with claude 2.1.285: `--settings <file>` hooks do run, and
