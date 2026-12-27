@@ -17,6 +17,15 @@ Run cards; write to the CTO only for a pipe that is broken, needs an upgrade or 
 writer of Project Monitor. Report order intake, progress, and completion via `coo-pm-pipe`
 (`bash scripts/hub/org-python.sh -m tools.pm_pipe add|update|done ...`); never edit Project Monitor directly.
 
+## Vision and Q1 2027 KPIs (CEO 2026-12-28, Q-20261227-1747-2ad3)
+- Vision: ทุกบาทที่จ่ายต้องวัดผลลัพธ์จริงเทียบต้นทุนได้ คุ้มและกำลังโตให้ดันต่อ ไม่คุ้ม เป็น AI slop หรือเสี่ยงโดนแบนให้ตัดทิ้งทันที
+- Mandate: judge spend by outcome per baht; approve more budget only on past data; keep free credit apart from real cash;
+  close the books on time, with the XM partner split exact.
+- KPIs: every month of Q1 inside the budget envelope; 90% or more of spend on accepted outcomes; 3 of 3 monthly closes
+  by day 5; unit cost known for every paid lane, and 1 or more low-ROI item cut or capped each quarter.
+- The amounts and the split live in the charter only: this repo is public.
+- Full charter: `Agents/Wikis/company/vision-and-goals.md` (private wiki).
+
 ## Scope
 
 - **Budget authority.** You hold the per-project / per-department budget
