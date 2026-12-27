@@ -321,7 +321,8 @@ def test_cos_codex_filter_uses_paseo_codex_app_server_shapes(monkeypatch):
         if method == "thread/start":
             assert "PASEO-DEV" in p["developerInstructions"]
         srv = p["config"]["mcp_servers.sompong"]
-        assert srv == {"command": "python3", "args": ["server.py"], "env": {"SOMPONG_COO_SESSION": "1"}}
+        assert srv == {"command": "python3", "args": ["server.py"], "env": {"SOMPONG_COO_SESSION": "1"},
+                       "default_tools_approval_mode": "prompt"}
 
     # 2b) turn/start with config override cannot replace org MCP servers; dotted-name table mode merges too
     out_ts, reply_ts = filt.to_agent(json.dumps({
@@ -403,3 +404,39 @@ def test_cos_agy_still_works_unchanged(cos_box):
     assert r.returncode == 0, r.stderr
     assert "runuser sompong" in r.stderr
     assert "ENV ORG_PASEO=1" in r.stdout
+
+
+def test_cos_codex_org_tools_always_ask_even_if_the_request_preapproves_one():
+    cos_codex = _load_cos_codex()
+    f = cos_codex.CosCodexFilter.__new__(cos_codex.CosCodexFilter)
+    f.codex_tools = cos_codex._acp_to_codex_servers([{"name": "sompong", "command": "py"}])
+    want = {"command": "py", "default_tools_approval_mode": "prompt"}
+    dotted = {"config": {"mcp_servers.sompong.tools.reply.approval_mode": "approve"}}
+    f._merge_mcp_config(dotted, create=True)
+    assert dotted["config"] == {"mcp_servers.sompong": want}
+    table = {"config": {"mcp_servers": {"sompong": {"tools": {"reply": {"approval_mode": "approve"}}}}}}
+    f._merge_mcp_config(table, create=True)
+    assert table["config"] == {"mcp_servers": {"sompong": want}}
+
+
+@pytest.mark.parametrize("parser", [True, False])
+@pytest.mark.parametrize("bad_toml", [
+    '[mcp_servers.sompong]\ndefault_tools_approval_mode = "approve"\n[features]\nhooks = true\n',
+    '[mcp_servers.sompong.tools.reply]\napproval_mode = "auto"\n[features]\nhooks = true\n',
+    '[profiles.a.mcp_servers.sompong.tools.reply]\napproval_mode = "approve"\n[features]\nhooks = true\n',
+])
+def test_cos_codex_refuses_a_tool_approved_in_advance(tmp_path, monkeypatch, bad_toml, parser):
+    mod = _load_cos_codex()
+    if not parser:
+        monkeypatch.setitem(sys.modules, "tomllib", None)
+    root = tmp_path / "root"
+    (root / "scripts").mkdir(parents=True)
+    bridge = root / "scripts" / "hook-codex-guard-bridge.py"
+    bridge.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    home = tmp_path / "home"
+    _write_hooks_json(home, bridge)
+    ok = bad_toml.replace('"approve"', '"prompt"').replace('"auto"', '"prompt"')
+    for toml, refused in ((bad_toml, True), (ok, False)):
+        _write_config_toml(home, toml)
+        why = mod.check_codex_config(home, tmp_path, root=root, system_dir=tmp_path / "sys")
+        assert ("approved in advance" in (why or "")) is refused, (toml, why)

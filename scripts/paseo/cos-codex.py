@@ -53,6 +53,8 @@ AUTO_ACCEPT_MCP_TOOLS = frozenset({"ask_ceo", "skip"})
 APPROVALS_REVIEWER_KEYS = frozenset({"approvalsReviewer", "approvals_reviewer"})
 ASKS_CODEX = """Each tool except sompong ask_ceo and skip waits until the CEO approves it in the Paseo \
 app (including reply, because Codex MCP approval requests do not carry arguments), so use few and say what each is for."""
+# Codex: auto | prompt | writes | approve. Anything but prompt lets a tool of ours run without the CEO.
+TOOL_APPROVAL_KEYS = frozenset({"approval_mode", "default_tools_approval_mode"})
 MORE_CODEX = """
 
 You run on Codex now, not on Claude. Messages of the family and of others wait until the chat is on Claude again; \
@@ -77,6 +79,19 @@ def _has_bad_approvals_reviewer(obj: object) -> str | None:
             nested = _has_bad_approvals_reviewer(item)
             if nested:
                 return nested
+    return None
+
+
+def _tool_preapproved(obj: object, path: str = "") -> str | None:
+    """The first tool approval setting that is not `prompt`, anywhere in a parsed config."""
+    items = obj.items() if isinstance(obj, dict) else enumerate(obj) if isinstance(obj, list) else ()
+    for k, v in items:
+        here = f"{path}.{k}" if path else str(k)
+        if str(k).rsplit(".", 1)[-1] in TOOL_APPROVAL_KEYS and v != "prompt":
+            return f"{here}={v!r} is refused (a tool may not be approved in advance)"
+        nested = _tool_preapproved(v, here)
+        if nested:
+            return nested
     return None
 
 
@@ -146,7 +161,7 @@ def check_codex_config(codex_home: Path, cwd: Path, root: Path = ROOT, system_di
         except Exception:
             parsed = None
         if isinstance(parsed, dict):
-            bad = _bad_cfg_dict(parsed)
+            bad = _bad_cfg_dict(parsed) or _tool_preapproved(parsed)
             if bad:
                 return f"{cfg}: {bad}"
             feats = parsed.get("features")
@@ -160,6 +175,8 @@ def check_codex_config(codex_home: Path, cwd: Path, root: Path = ROOT, system_di
             m_ar = re.search(r"""^\s*approvals_reviewer\s*=\s*['"]?([^'"\s#]+)['"]?""", text, re.MULTILINE | re.IGNORECASE)
             if m_ar and _bad_reviewer(m_ar.group(1)):
                 return f"{cfg}: approvals_reviewer={m_ar.group(1)!r} is refused (model approvals are not allowed)"
+            if re.search(r"""\b(?:default_tools_)?approval_mode['"]?\s*=(?!\s*['"]prompt['"])""", text):
+                return f"{cfg}: a tool may not be approved in advance"
 
     found: set[str] = set()
     for cand in hook_files:
@@ -340,6 +357,7 @@ def _acp_to_codex_servers(tools: list[dict]) -> dict[str, dict]:
             }
         elif isinstance(env, dict):
             entry["env"] = dict(env)
+        entry["default_tools_approval_mode"] = "prompt"
         out[str(s["name"])] = entry
     return out
 
@@ -365,10 +383,13 @@ class CosCodexFilter:
             merged_mcp = dict(cfg["mcp_servers"]) if isinstance(cfg.get("mcp_servers"), dict) else {}
             for name, spec in self.codex_tools.items():
                 merged_mcp[name] = dict(spec)
-                cfg.pop(f"mcp_servers.{name}", None)
+                for key in [k for k in cfg if k == f"mcp_servers.{name}" or k.startswith(f"mcp_servers.{name}.")]:
+                    del cfg[key]
             cfg["mcp_servers"] = merged_mcp
         else:
             for name, spec in self.codex_tools.items():
+                for key in [k for k in cfg if k.startswith(f"mcp_servers.{name}.")]:
+                    del cfg[key]
                 cfg[f"mcp_servers.{name}"] = dict(spec)
         return True
 
