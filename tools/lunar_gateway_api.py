@@ -1528,7 +1528,7 @@ def main(argv: list[str] | None = None) -> int:
         coo_box=args.cos_box,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_http_handler(svc))
-    sys.stderr.write(f"[lunar-gateway] listening on http://{args.host}:{args.port} (coo={args.coo_box})\n")
+    sys.stderr.write(f"[lunar-gateway] listening on http://{args.host}:{args.port} (cos={args.cos_box})\n")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
