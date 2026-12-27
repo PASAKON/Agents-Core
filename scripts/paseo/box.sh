@@ -71,23 +71,36 @@ secrets() {
     -o -iname '.credentials.json' -o -iname 'auth.json' -o -iname '*oauth-token' -o -iname 'org-coo.json' \) \
     ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' -print0
 }
-lists=$(mktemp -d)
-trap 'rm -rf "$lists"' EXIT
-jobs=()
-for d in "$HQ"/* "$HQ"/.[!.]*; do
-  [ -e "$d" ] && [ ! -L "$d" ] || continue
-  secrets "$d" > "$lists/${#jobs[@]}" 2>"$lists/err.${#jobs[@]}" & jobs+=($!)
-done
-for k in "${!jobs[@]}"; do
-  # A file that a running job removes meanwhile is no error; anything else is.
-  wait "${jobs[$k]}" || ! grep -qv 'No such file or directory' "$lists/err.$k" \
-    || { echo "box: the search for secret files failed; nothing ran" >&2; exit 69; }
-done
+# One search at a time (27 Dec 2026: three rooms searched HQ in parallel and the disk stood still). A caller that waited
+# takes the list of a search that began after it asked, so a list is never older than the command it serves.
+asked=$(date +%s%N)
+cache=$HOME/.cache/org-box
+mkdir -p -m 700 "$cache" && [ -O "$cache" ] && exec 9>"$cache/lock" && flock -w 300 9 \
+  || { echo "box: the search for secret files could not start; nothing ran" >&2; exit 69; }
+if ! { [ -f "$cache/list" ] && [ "$(cat "$cache/began" 2>/dev/null || echo 0)" -gt "$asked" ]; }; then
+  lists=$(mktemp -d)
+  trap 'rm -rf "$lists"' EXIT
+  rm -f "$cache/list" "$cache/began"
+  began=$(date +%s%N)
+  jobs=()
+  for d in "$HQ"/* "$HQ"/.[!.]*; do
+    [ -e "$d" ] && [ ! -L "$d" ] || continue
+    secrets "$d" > "$lists/${#jobs[@]}" 2>"$lists/err.${#jobs[@]}" 9>&- & jobs+=($!)
+  done
+  for k in "${!jobs[@]}"; do
+    # A file that a running job removes meanwhile is no error; anything else is.
+    wait "${jobs[$k]}" || ! grep -qv 'No such file or directory' "$lists/err.$k" \
+      || { echo "box: the search for secret files failed; nothing ran" >&2; exit 69; }
+  done
+  cat "$lists"/[0-9]* > "$cache/list"
+  echo "$began" > "$cache/began"
+  rm -rf "$lists"
+  trap - EXIT
+fi
 while IFS= read -r -d '' f; do
   [ -e "$f" ] && args+=(--ro-bind /dev/null "$f")
-done < <(cat "$lists"/[0-9]*)
-rm -rf "$lists"
-trap - EXIT
+done < "$cache/list"
+exec 9>&-
 
 # What people sent to SomPong and what it remembers of them (FAMILY in tools/agy_permit.py).
 for d in state work/memory work/media; do
