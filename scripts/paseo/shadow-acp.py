@@ -288,6 +288,24 @@ def resolve_tab_room(
             cwd_path = Path(cwd).resolve()
             rooms_root = rooms_dir.resolve()
             if cwd_path.parent == rooms_root and ROOM_RE.fullmatch(cwd_path.name) and cwd_path.name in allowed:
+                bpath = cwd_path / "binding.json"
+                if bpath.is_file():
+                    try:
+                        bdata = json.loads(bpath.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        bdata = None
+                    if isinstance(bdata, dict) and bdata.get("host") == host and bdata.get("room_id") == cwd_path.name:
+                        if aid and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", aid):
+                            tabs_dir.mkdir(parents=True, exist_ok=True)
+                            tpath = tabs_dir / f"{aid}.json"
+                            if not tpath.is_file():
+                                tmp = tpath.with_suffix(".tmp")
+                                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                                    json.dump(bdata, fh, ensure_ascii=False, indent=2)
+                                    fh.write("\n")
+                                os.replace(tmp, tpath)
+                        return cwd_path.name
                 return cwd_path.name
         except OSError:
             pass

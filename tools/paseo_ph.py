@@ -72,7 +72,7 @@ def _cli() -> str:
     return str(home().parent / "app/node_modules/.bin/paseo")
 
 
-def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
+def _run_detail(*args: str, timeout: float = 20) -> tuple[subprocess.CompletedProcess | None, str | None]:
     env = {k: v for k, v in os.environ.items() if k != "PASEO_AGENT_ID"}
     cli = _cli()
     if _is_nt():
@@ -97,11 +97,23 @@ def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
     try:
         n = 1 if args[0] == "run" else 2  # --home goes right after the subcommand
         # The CLI writes UTF-8. Windows would decode it as cp1252, and one Thai byte leaves stdout None.
-        return subprocess.run([*cmd_prefix, *args[:n], "--home", str(home()), *args[n:]],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=timeout, env=env)
-    except (OSError, subprocess.SubprocessError):
-        return None
+        return (
+            subprocess.run([*cmd_prefix, *args[:n], "--home", str(home()), *args[n:]],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, env=env),
+            None,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"timeout after {timeout:g}s"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"{type(exc).__name__}: {' '.join(str(exc).split())[:120]}"
+
+
+def _run(*args: str, timeout: float = 20) -> subprocess.CompletedProcess | None:
+    return _run_detail(*args, timeout=timeout)[0]
+
+
+_DEFAULT_RUN = _run
 
 
 def _json(text: str):
@@ -233,16 +245,128 @@ def alive(sid: str, locks_dir: Path | None = None, role: str = PH) -> bool:
     return True
 
 
-def wake(sid: str, text: str, locks_dir: Path | None = None, role: str = PH) -> bool | None:
-    """Queue `text` in the session's Paseo chat. None = not a Paseo session
-    (the caller wakes it the usual way)."""
-    if read_claim(sid, locks_dir, role) is None or not alive(sid, locks_dir, role):
+STUCK_ROOM_THRESHOLD_S = 1200.0
+
+
+def _parse_iso_or_epoch(val) -> float | None:
+    if isinstance(val, (int, float)) and val > 0:
+        return val / 1000.0 if val > 1e12 else float(val)
+    if isinstance(val, str) and val.strip():
+        from datetime import datetime, timezone
+        s = val.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def check_room_stall(
+    info: dict | None,
+    *,
+    now: float | None = None,
+    threshold_s: float = STUCK_ROOM_THRESHOLD_S,
+) -> str | None:
+    """Return UTC ISO timestamp if room status is 'running' and updatedAt is older than threshold_s."""
+    if not isinstance(info, dict):
+        return None
+    status = str(info.get("Status") or info.get("status") or "").strip().lower()
+    if status != "running":
+        return None
+    raw_upd = (
+        info.get("UpdatedAt")
+        or info.get("updatedAt")
+        or info.get("statusUpdatedAt")
+        or info.get("StatusUpdatedAt")
+    )
+    upd_ts = _parse_iso_or_epoch(raw_upd)
+    if upd_ts is None:
+        return None
+    now_ts = time.time() if now is None else float(now)
+    if (now_ts - upd_ts) > threshold_s:
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(upd_ts, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return None
+
+
+def wake_detail(
+    sid: str,
+    text: str,
+    locks_dir: Path | None = None,
+    role: str = PH,
+    *,
+    now: float | None = None,
+) -> dict | None:
+    """Queue `text` in the session's Paseo chat and report whether the room looks stuck.
+
+    Returns None when not a Paseo session. Never reloads or restarts the room.
+    """
+    def _call_run(*args: str, timeout: float = 20) -> tuple[subprocess.CompletedProcess | None, str | None]:
+        if _run is _DEFAULT_RUN:
+            return _run_detail(*args, timeout=timeout)
+        res = _run(*args, timeout=timeout)
+        return res, (None if res is not None else f"command returned None (timeout>{timeout:g}s or spawn error)")
+
+    claim = read_claim(sid, locks_dir, role)
+    if claim is None:
+        return None
+    info: dict | None = None
+    if claim == UNREADABLE:
+        is_alive = True
+    elif not _ID_RE.fullmatch(claim):
+        found = _find_by_label(sid)
+        is_alive = found is None or bool(found)
+    else:
+        r_insp, _ = _call_run("agent", "inspect", claim, "--json")
+        if r_insp is None:
+            is_alive = True
+        elif r_insp.returncode == 0:
+            parsed = _json(r_insp.stdout)
+            info = parsed if isinstance(parsed, dict) else None
+            is_alive = not (isinstance(info, dict) and info.get("Archived") is True)
+        else:
+            is_alive = True
+            for body in (r_insp.stderr, r_insp.stdout):
+                err = _json(body)
+                if isinstance(err, dict) and (err.get("error") or {}).get("code") == "AGENT_NOT_FOUND":
+                    is_alive = False
+                    break
+    if not is_alive:
         return None
     aid = agent_id(sid, locks_dir, role)
     if aid is None:
-        return False
-    r = _run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
-    return r is not None and r.returncode == 0
+        return {"woke": False, "stuck_since": None, "agent_id": None, "error": "missing agent_id"}
+    stuck_since = check_room_stall(info, now=now)
+    r, run_err = _call_run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
+    woke = r is not None and r.returncode == 0
+    error: str | None = None
+    if not woke:
+        if r is None:
+            error = run_err or "paseo agent send returned None"
+        else:
+            tail = " ".join(str(r.stderr or r.stdout or "").split())[:160]
+            error = f"rc={r.returncode}: {tail}" if tail else f"rc={r.returncode}"
+    return {
+        "woke": woke,
+        "stuck_since": stuck_since,
+        "agent_id": aid,
+        "error": error,
+    }
+
+
+def wake(sid: str, text: str, locks_dir: Path | None = None, role: str = PH) -> bool | None:
+    """Queue `text` in the session's Paseo chat. None = not a Paseo session
+    (the caller wakes it the usual way)."""
+    detail = wake_detail(sid, text, locks_dir=locks_dir, role=role)
+    return None if detail is None else bool(detail["woke"])
+
+
+_DEFAULT_WAKE = wake
 
 
 SHADOW_ROOMS_CONFIG = ROOT / "config" / "shadow-rooms.yaml"
@@ -485,6 +609,46 @@ def ensure_shadow_providers(
     return added
 
 
+def _write_shadow_tab_binding(tdir: Path, tab_aid: str, payload: dict) -> Path:
+    tdir.mkdir(parents=True, exist_ok=True)
+    tpath = tdir / f"{tab_aid}.json"
+    tmp = tpath.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, tpath)
+    return tpath
+
+
+def _find_existing_shadow_tab(rows: list, room_id: str) -> str | None:
+    """The live tab of this room. Matched on the room only: a tab of the same PH on another room
+    has that other room as its cwd, so reusing it would wire the letters to the wrong chat."""
+    for a in rows:
+        if not isinstance(a, dict) or a.get("archivedAt"):
+            continue
+        aid = str(a.get("id") or "")
+        if not _ID_RE.fullmatch(aid):
+            continue
+        labels = a.get("labels") if isinstance(a.get("labels"), dict) else {}
+        if labels.get("org.shadow_room") == room_id:
+            return aid
+    return None
+
+
+def _retry_agent_ls(*, attempts: int = 3, delay_s: float = 2.0, timeout: float = 60) -> list | None:
+    """List Contabo Paseo agents with retries for slow daemon timeouts (20s -> 60s)."""
+    tries = max(1, int(attempts))
+    for i in range(tries):
+        r = _run("agent", "ls", "--json", timeout=timeout)
+        rows = _json(r.stdout) if r is not None and r.returncode == 0 else None
+        if isinstance(rows, list):
+            return rows
+        if i + 1 < tries and delay_s > 0:
+            time.sleep(delay_s)
+    return None
+
+
 def open_shadow_tab(
     *,
     ph_sid: str,
@@ -498,6 +662,8 @@ def open_shadow_tab(
     tabs_dir: Path | None = None,
     rooms_dir: Path | None = None,
     locks_dir: Path | None = None,
+    attempts: int = 3,
+    delay_s: float = 2.0,
 ) -> dict:
     """Open the Contabo chat of a remote Project Head or worker.
 
@@ -516,8 +682,7 @@ def open_shadow_tab(
     owner_aid = agent_id(owner_sid, locks_dir=locks_dir, role=lane)
     if not owner_aid:
         raise LaunchFailed(f"owning CXO {lane}-{owner_sid} has no Paseo agent id on Contabo")
-    ls_res = _run("agent", "ls", "--json")
-    rows = _json(ls_res.stdout) if ls_res is not None and ls_res.returncode == 0 else None
+    rows = _retry_agent_ls(attempts=attempts, delay_s=delay_s, timeout=60)
     if not isinstance(rows, list):
         raise LaunchFailed("cannot list Contabo Paseo agents to locate owning CXO workspace")
     cxo_ws_id = next(
@@ -543,7 +708,8 @@ def open_shadow_tab(
         from tools import paseo_clevel
         ws_id = paseo_clevel.own_room(title, home_screen_ph=True)
 
-    # Write dynamic-rooms.json and create rooms/<room_id> BEFORE `paseo run` so shadow-acp resolves immediately.
+    # Write dynamic-rooms.json, rooms/<room_id>/binding.json BEFORE `paseo run` so shadow-acp
+    # binds on the very first prompt even before `tabs/<agent_id>.json` exists.
     dyn_rooms = [r for r in _load_dynamic_shadow_rooms(dynamic_path) if r.get("id") != room_id and r.get("ph_sid") != ph_sid]
     dyn_rooms.append({
         "id": room_id,
@@ -558,42 +724,60 @@ def open_shadow_tab(
 
     rdir = (SHADOW_ROOMS_DIR if rooms_dir is None else rooms_dir) / room_id
     rdir.mkdir(parents=True, exist_ok=True)
+    binding_payload = {
+        "host": host,
+        "room_id": room_id,
+        "ph_sid": ph_sid,
+        "workspace_id": ws_id,
+        "home_row": home_row,
+        "owner_role": lane,
+        "owner_sid": owner_sid,
+        "project": project,
+        "family": family,
+    }
+    bpath = rdir / "binding.json"
+    btmp = bpath.with_suffix(".tmp")
+    bfd = os.open(btmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(bfd, "w", encoding="utf-8") as bfh:
+        json.dump(binding_payload, bfh, ensure_ascii=False, indent=2)
+        bfh.write("\n")
+    os.replace(btmp, bpath)
 
-    run_res = _run(
-        "run", "--no-wait", "--json",
-        "--workspace", ws_id,
-        "--cwd", str(rdir),
-        "--provider", prov_name,
-        "--title", title,
-        "--label", f"org.shadow_room={room_id}",
-        "--label", f"org.ph_sid={ph_sid}",
-        "--", f"เชื่อมต่อกล่องเงา {project} บน {host} พร้อมรับคำสั่ง",
-        timeout=60,
-    )
-    out = _json(run_res.stdout) if run_res is not None and run_res.returncode == 0 else None
-    tab_aid = str(out.get("agentId")) if isinstance(out, dict) else ""
+    # A room that already has a live tab keeps it: a second open must not make a duplicate.
+    tab_aid = _find_existing_shadow_tab(rows, room_id) or ""
+    tries = max(1, int(attempts))
+    for i in range(tries):
+        if tab_aid:
+            break
+        run_res = _run(
+            "run", "--no-wait", "--json",
+            "--workspace", ws_id,
+            "--cwd", str(rdir),
+            "--provider", prov_name,
+            "--title", title,
+            "--label", f"org.shadow_room={room_id}",
+            "--label", f"org.ph_sid={ph_sid}",
+            "--", f"เชื่อมต่อกล่องเงา {project} บน {host} พร้อมรับคำสั่ง",
+            timeout=60,
+        )
+        out = _json(run_res.stdout) if run_res is not None and run_res.returncode == 0 else None
+        cand = str(out.get("agentId")) if isinstance(out, dict) else ""
+        if _ID_RE.fullmatch(cand):
+            tab_aid = cand
+            break
+        if delay_s > 0:
+            time.sleep(delay_s)
+        # The call may have timed out here while the daemon still made the tab, the last try included.
+        check_rows = _retry_agent_ls(attempts=attempts, delay_s=delay_s, timeout=60)
+        if not isinstance(check_rows, list):
+            break  # cannot tell whether it exists: running again could make a duplicate
+        tab_aid = _find_existing_shadow_tab(check_rows, room_id) or ""
+
     if not _ID_RE.fullmatch(tab_aid):
         raise LaunchFailed(f"paseo run failed for shadow tab {room_id} ({prov_name})")
 
     tdir = SHADOW_TABS_DIR if tabs_dir is None else tabs_dir
-    tdir.mkdir(parents=True, exist_ok=True)
-    tpath = tdir / f"{tab_aid}.json"
-    tmp = tpath.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump({
-            "host": host,
-            "room_id": room_id,
-            "ph_sid": ph_sid,
-            "workspace_id": ws_id,
-            "home_row": home_row,
-            "owner_role": lane,
-            "owner_sid": owner_sid,
-            "project": project,
-            "family": family,
-        }, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, tpath)
+    _write_shadow_tab_binding(tdir, tab_aid, binding_payload)
 
     # Update ONLY the agent name; NEVER rename the owning CXO's shared workspace.
     _run("agent", "update", tab_aid, "--name", title)
@@ -864,6 +1048,48 @@ def main(argv: list[str] | None = None) -> int:
         res = close_shadow_ph(argv[2])
         print(json.dumps(res, ensure_ascii=False))
         return 0
+    if argv and argv[0] == "open-shadow":
+        import argparse
+        ap = argparse.ArgumentParser(prog="paseo_ph open-shadow")
+        ap.add_argument("--ph", required=True)
+        ap.add_argument("--room", required=True)
+        ap.add_argument("--project", required=True)
+        ap.add_argument("--host", default=None)
+        ap.add_argument("--lane", default=None)
+        ap.add_argument("--owner-sid", default=None)
+        ap.add_argument("--family", default="agy")
+        args = ap.parse_args(argv[1:])
+        host = args.host
+        lane = args.lane
+        owner_sid = args.owner_sid
+        if not host:
+            rem = LOCKS_DIR / f"{PH}-{args.ph}.remote"
+            if rem.is_file():
+                host = rem.read_text(encoding="utf-8").strip()
+        if not lane or not owner_sid:
+            sp = LOCKS_DIR / f"{PH}-{args.ph}.spawned_by"
+            if sp.is_file():
+                parts = sp.read_text(encoding="utf-8").strip().split(":", 2)
+                if len(parts) == 3:
+                    lane = lane or parts[1]
+                    owner_sid = owner_sid or parts[2]
+        if not host or not lane or not owner_sid:
+            print(
+                "open-shadow needs --host, --lane, --owner-sid (or existing .remote and .spawned_by records)",
+                file=sys.stderr,
+            )
+            return 2
+        res = open_shadow_tab(
+            ph_sid=args.ph,
+            room_id=args.room,
+            host=host,
+            lane=lane,
+            owner_sid=owner_sid,
+            project=args.project,
+            family=args.family,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
     if argv in (["configure"], ["configure", "--with-shadow"]):
         path = home() / "config.json"
         cfg = json.loads(path.read_text(encoding="utf-8"))
@@ -880,7 +1106,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"wrote providers to {path}; restart the daemon to load them")
         return 0
-    print("usage: python -m tools.paseo_ph configure [--with-shadow] | restarted | close-shadow --ph <sid>", file=sys.stderr)
+    print(
+        "usage: python -m tools.paseo_ph configure [--with-shadow] | restarted | "
+        "open-shadow --ph <sid> --room <id> --project <name> [--host mac|winbox] [--lane <role>] [--owner-sid <sid>] [--family agy|codex|claude] | "
+        "close-shadow --ph <sid>",
+        file=sys.stderr,
+    )
     return 2
 
 

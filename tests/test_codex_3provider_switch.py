@@ -160,7 +160,7 @@ def test_org_other_short_flags_profiles_structural_hooks_and_clevel_codex(tmp_pa
         r = subprocess.run(["bash", script, str(fake_codex), *argv], capture_output=True, text=True, env=base_env)
         assert r.returncode == 2 and "skip permissions" in r.stderr, (argv, r.stderr)
 
-    # COO strictly refused on codex even with all flags on
+    # COS refused on codex when org-codex-cos-on is off even with PH/C-level flags on
     (tmp_path / "org-codex-clevel-on").touch()
     (tmp_path / "org-clevel-on").write_text("cto\n")
     r_coo = subprocess.run(
@@ -168,7 +168,7 @@ def test_org_other_short_flags_profiles_structural_hooks_and_clevel_codex(tmp_pa
         capture_output=True, text=True,
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "CODEX_HOME": str(codex_home), "ORG_PASEO_HOME": str(tmp_path), "ORG_PASEO_COO": "1"},
     )
-    assert r_coo.returncode == 2 and "not allowed for the COS" in r_coo.stderr
+    assert r_coo.returncode == 2 and "switched off for the COS" in r_coo.stderr
 
 
 def test_smoke_script_step_a_passes():

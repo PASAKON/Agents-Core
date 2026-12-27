@@ -83,7 +83,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from lib import claude_quota, mailbox, org_flags  # noqa: E402
-from lib.roles import (PH_ROLE, c_level_roles, ph_lane_refusal,  # noqa: E402
+from lib.roles import (PH_ROLE, PM_ROLE, c_level_roles, ph_lane_refusal,  # noqa: E402
                        ph_project_refusal)
 from tools import live_sessions  # noqa: E402
 
@@ -198,7 +198,7 @@ def _wake(box: str, label: str) -> dict:
     role, _, sid = box.partition("-")
     if sid and role == PH_ROLE and (fallback := handle_ph(sid)) is not None:
         return _result(box, fallback["woke"], fallback["reason"])
-    if sid and (role in c_level_roles() or role == PH_ROLE):
+    if sid and (role in c_level_roles() or role in (PH_ROLE, PM_ROLE)):
         # A standalone `<role>-agy-<id>` box has no Claude pane, and while Claude is
         # spent a takeover marker is live: both still go to AGY first. Only a
         # Claude with quota left gets the pane first (and parks a stale marker).

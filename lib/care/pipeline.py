@@ -96,15 +96,29 @@ class CarePipeline:
                 "INSERT INTO care_threads VALUES (?,?,?) ON CONFLICT(customer_id) DO UPDATE SET last_received=excluded.last_received,last_ack=excluded.last_ack",
                 (customer_id, now.isoformat(), now.isoformat() if ack else (previous[1] if previous else None)))
             if ack:
+                from lib.care.outbound_facts import OutboundFactsBlockedError
+
                 self.conn.execute("UPDATE care_queue SET reply_token=NULL WHERE event_id=?", (event_id,))
                 local = now.astimezone(TH)
                 wording = DAY_ACK if 8 <= local.hour < 22 else NIGHT_ACK
-                rid, _ = self.outbox.enqueue(
-                    idempotency_key=make_idempotency_key(self.channel_basic_id, customer_id, event_id, "ack"),
-                    recipient_id=customer_id, recipient_display_name=display_name,
-                    message_kind="care_reply", payload=[{"type": "text", "text": wording}],
-                    reply_token=reply_token, channel_basic_id=self.channel_basic_id, commit=False)
-                self.conn.execute("INSERT INTO care_acks VALUES (?,?)", (rid, event_id))
+                try:
+                    rid, _ = self.outbox.enqueue(
+                        idempotency_key=make_idempotency_key(self.channel_basic_id, customer_id, event_id, "ack"),
+                        recipient_id=customer_id, recipient_display_name=display_name,
+                        message_kind="care_reply", payload=[{"type": "text", "text": wording}],
+                        reply_token=reply_token, channel_basic_id=self.channel_basic_id, commit=False)
+                    self.conn.execute("INSERT INTO care_acks VALUES (?,?)", (rid, event_id))
+                    ack_blocked = None
+                except OutboundFactsBlockedError as exc:
+                    ack = False
+                    ack_blocked = exc
+            else:
+                ack_blocked = None
+        if ack_blocked is not None:
+            from lib.care.outbound_facts import notify_enqueue_blocked
+
+            notify_enqueue_blocked("pipeline_ack", ack_blocked, outbox=self.outbox, dedupe_key=event_id)
+            return None
         if not ack:
             return None
         result = self.sender.process(rid)
@@ -214,28 +228,44 @@ class CareGate:
         if op == "escalate" and (not isinstance(args["reason"], str) or not 1 <= len(args["reason"].strip()) <= 2000):
             raise ValueError("bounded escalation reason required")
         p.conn.execute("BEGIN IMMEDIATE")
+        blocked_exc = None
         try:
-            result = self._act(op, args, bubbles)
+            result, blocked_exc = self._act(op, args, bubbles)
             p.conn.commit()
-            return result
         except BaseException:
             p.conn.rollback()
             raise
+        if blocked_exc is not None:
+            from lib.care.outbound_facts import notify_enqueue_blocked
+
+            notify_enqueue_blocked("pipeline_gate", blocked_exc, outbox=p.outbox, dedupe_key=f"{rid}:{cid}")
+        return result
 
     def _act(self, op, args, bubbles):
         p, cid, rid = self.pipeline, self.customer_id, self.round_id
         prior = p.conn.execute("SELECT action FROM care_turns WHERE round_id=? AND customer_id=?", (rid, cid)).fetchone()
         if prior:
-            return {"status": "already_closed", "action": prior[0]}
+            return {"status": "already_closed", "action": prior[0]}, None
         if op == "escalate":
             p.conn.execute("INSERT OR IGNORE INTO care_escalations(round_id,customer_id,reason) VALUES (?,?,?)", (rid, cid, args["reason"]))
         out_id = None
         if op != "skip" and bubbles:
+            from lib.care.outbound_facts import OutboundFactsBlockedError
+
             name = p.conn.execute("SELECT display_name FROM care_queue WHERE round_id=? AND customer_id=? ORDER BY received_at DESC LIMIT 1", (rid, cid)).fetchone()[0]
-            out_id, _ = p.outbox.enqueue(
-                idempotency_key=make_idempotency_key(p.channel_basic_id, cid, rid, "answer"),
-                recipient_id=cid, recipient_display_name=name, message_kind="care_reply",
-                payload=[{"type": "text", "text": b} for b in bubbles],
-                channel_basic_id=p.channel_basic_id, commit=False)
+            try:
+                out_id, _ = p.outbox.enqueue(
+                    idempotency_key=make_idempotency_key(p.channel_basic_id, cid, rid, "answer"),
+                    recipient_id=cid, recipient_display_name=name, message_kind="care_reply",
+                    payload=[{"type": "text", "text": b} for b in bubbles],
+                    channel_basic_id=p.channel_basic_id, commit=False)
+            except OutboundFactsBlockedError as exc:
+                reason = f"outbound_facts_blocked:{','.join(exc.reasons)}"
+                p.conn.execute(
+                    "INSERT OR IGNORE INTO care_escalations(round_id,customer_id,reason) VALUES (?,?,?)",
+                    (rid, cid, reason),
+                )
+                p.conn.execute("INSERT OR IGNORE INTO care_turns VALUES (?,?,?)", (rid, cid, "escalate"))
+                return {"status": "escalate", "outbox_id": None, "code": "outbound_facts_blocked", "reasons": list(exc.reasons)}, exc
         p.conn.execute("INSERT OR IGNORE INTO care_turns VALUES (?,?,?)", (rid, cid, op))
-        return {"status": op, "outbox_id": out_id}
+        return {"status": op, "outbox_id": out_id}, None

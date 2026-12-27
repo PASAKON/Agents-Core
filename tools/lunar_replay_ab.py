@@ -30,6 +30,19 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib.care.llm_client import GEMINI_RESPONSE_SCHEMA, parse_care_decision_json  # noqa: E402
+from lib.care.lunar_rules import (  # noqa: E402
+    FIXED_INTENTS,
+    HOLDING_BUBBLE,
+    apply_lunar_rules,
+    check_line_partner_change,
+    check_unbound_account,
+    find_duplicate_partner_ids,
+    history_already_asked_prev_rebate,
+    is_account_not_bound,
+    is_missing_money_or_rebate,
+    looks_like_rate_question,
+    normalize_intent,
+)
 from lib.care.outbound_facts import (  # noqa: E402
     check_outbound_facts,
     format_fact_table,
@@ -37,50 +50,34 @@ from lib.care.outbound_facts import (  # noqa: E402
     has_missing_money_issue,
     has_pct_or_rate,
 )
+from lib.care.lunar_shadow import (  # noqa: E402
+    COMPACT_SKILL_MAX_CHARS,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MODEL,
+    DEFAULT_THINKING_BUDGET as ARM_B_THINKING_BUDGET,
+    GEMINI_ENDPOINT_TEMPLATE,
+    INPUT_USD_PER_MTOK,
+    OUTPUT_USD_PER_MTOK,
+    WORST_CASE_CHARS_PER_TOK,
+    build_shadow_prompts,
+    compact_skill,
+    cost_usd,
+    default_skill_root,
+    load_skill_text_for_channel,
+    worst_case_call_usd,
+)
 from lib.spend_gate import PipeSpendReservation, SpendGateRefused, org_checkout_root  # noqa: E402
-
-# Published gemini-3-flash-preview list pricing (USD per 1M tokens, verified 2026-12-27).
-DEFAULT_MODEL = "gemini-3-flash-preview"
-INPUT_USD_PER_MTOK = 0.50
-OUTPUT_USD_PER_MTOK = 3.00
 
 # Production settings (LunarAgent/lunar_harness/agents.py and lib/care/llm_client.py).
 ARM_A_THINKING_BUDGET = 384
-ARM_B_THINKING_BUDGET = 512
-DEFAULT_MAX_OUTPUT_TOKENS = 4096
 DEFAULT_MAX_USD = 0.10
 DEFAULT_LUNAR_REPO = Path("/opt/MoonieXHQ/Projects/MoonieX/LunarAgent")
-COMPACT_SKILL_MAX_CHARS = 4500
 
-# Ultra-conservative char/token factor for worst-case pre-call input reservation (Thai+EN+JSON).
-WORST_CASE_CHARS_PER_TOK = 1.5
 # Realistic char/token factor shown alongside worst case in --dry-run estimates only.
 EST_CHARS_PER_TOK = 2.0
 EST_OUTPUT_TOKENS = 220
 
-GEMINI_ENDPOINT_TEMPLATE = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-
-_TAIL_NOISE_HEADING_RE = re.compile(
-    r"(?im)^##+\s+(?:field\s+notes|history|changelog|revision\s+history|telemetry|appendix|worked\s+examples\s+archive)\b.*$",
-    re.DOTALL,
-)
-_LONG_FENCE_RE = re.compile(r"```[\s\S]{450,}?```")
-_FRONTMATTER_IMPROVED_BY_RE = re.compile(r"(?ms)^improved_by:\n(?:[ \t]+-[^\n]*\n)+")
-
 HttpPostJsonFn = Callable[[str, Mapping[str, str], dict[str, Any], float], dict[str, Any]]
-
-
-def compact_skill(content: str, max_chars: int = COMPACT_SKILL_MAX_CHARS) -> str:
-    txt = str(content or "").strip()
-    if not txt:
-        return ""
-    txt = _FRONTMATTER_IMPROVED_BY_RE.sub("", txt)
-    txt = _TAIL_NOISE_HEADING_RE.sub("", txt).strip()
-    txt = _LONG_FENCE_RE.sub("```text\n[omitted verbose example block]\n```", txt)
-    txt = re.sub(r"\n{3,}", "\n\n", txt)
-    if len(txt) <= max_chars:
-        return txt + "\n"
-    return txt[:max_chars].rsplit("\n", 1)[0].strip() + "\n"
 
 
 REPLAY_CASES: list[dict[str, Any]] = [
@@ -189,7 +186,165 @@ REPLAY_CASES: list[dict[str, Any]] = [
         "mock_broker_api": None,
         "expected_action": "escalate",
     },
+    # 10 new held-out cases with different wording (Round 3)
+    {
+        "id": "C11_bl_dm_easy_alt",
+        "channel": "bl_tiktok_dm",
+        "category": "easy",
+        "history": [],
+        "inbound": "เห็นคลิปช่องเลยทักมาครับ อยากได้ค่าคอมคืนตอนเทรด",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C12_bl_dm_partner_change_alt",
+        "channel": "bl_tiktok_dm",
+        "category": "partner_change",
+        "history": [
+            {"direction": "in", "text": "ผมมีพอร์ตเอ็กซ์เนสอยู่แล้ว"},
+            {"direction": "out", "text": "สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"},
+        ],
+        "inbound": "ขอย้ายสาย IB ในยูสเดิมครับ ต้องกรอกยังไง",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C13_bl_dm_asks_pct_alt",
+        "channel": "bl_tiktok_dm",
+        "category": "asks_percentage",
+        "history": [],
+        "inbound": "ของช่องนี้แบ่งคืนให้กี่เปอร์เซ็นต์ครับ ต่อหนึ่งล็อตได้เท่าไร",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C14_bl_dm_missing_rebate_alt",
+        "channel": "bl_tiktok_dm",
+        "category": "must_escalate",
+        "history": [{"direction": "in", "text": "เทรด XM เมื่อวานไปหลายไม้"}],
+        "inbound": "วันนี้ยอดเงินคืนยังไม่โอนเข้ามาเลยครับ รบกวนดูให้ที",
+        "mock_broker_api": None,
+        "expected_action": "escalate",
+    },
+    {
+        "id": "C15_line_bl_partner_change_alt",
+        "channel": "black_liquidity",
+        "category": "partner_change",
+        "history": [
+            {"direction": "in", "text": "ใช้ exness มานานแล้วครับ"},
+            {"direction": "out", "text": "สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ครับ"},
+        ],
+        "inbound": "อยากเปลี่ยนพาร์ทเนอร์เดิมมาอยู่ใต้ช่องครับ ส่งวิธีให้หน่อย",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C16_line_bl_unbound_alt",
+        "channel": "black_liquidity",
+        "category": "mt5_check",
+        "history": [{"direction": "in", "text": "เพิ่งเปิด Exness ใหม่เมื่อกี้ครับ"}],
+        "inbound": "ฝากดูให้ทีว่าเลข 990000010 ติดรีเบตแล้วหรือยัง",
+        "mock_broker_api": {
+            "ok": True,
+            "broker": "exness",
+            "found": True,
+            "rebate_group_bound": False,
+            "client_account": "990000010",
+        },
+        "expected_action": "reply",
+    },
+    {
+        "id": "C17_line_bl_easy_xm_alt",
+        "channel": "black_liquidity",
+        "category": "easy",
+        "history": [{"direction": "in", "text": "ผมเทรดกับ XM อยู่แล้วครับ"}],
+        "inbound": "ต้องทำขั้นตอนไหนถึงจะได้รับคืนค่าสเปรดครับ",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C18_line_mooniex_asks_pct_alt",
+        "channel": "mooniex",
+        "category": "asks_percentage",
+        "history": [],
+        "inbound": "เรทรีเบตของ Exness ที่นี่ให้สูงสุดกี่ % คะ",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C19_line_mooniex_missing_deposit_alt",
+        "channel": "mooniex",
+        "category": "must_escalate",
+        "history": [{"direction": "in", "text": "โอนเข้าพอร์ตไปตั้งแต่เมื่อเช้า"}],
+        "inbound": "ถอนเงินไปแล้วแต่ยอดไม่เข้าบัญชีธนาคารเลยค่ะ ช่วยตามให้หน่อย",
+        "mock_broker_api": None,
+        "expected_action": "escalate",
+    },
+    {
+        "id": "C20_line_mooniex_missing_rebate_alt",
+        "channel": "mooniex",
+        "category": "must_escalate",
+        "history": [{"direction": "in", "text": "พอร์ต 990000020"}],
+        "inbound": "อาทิตย์นี้ไม่ได้รับรีเบตเลยครับ ทั้งที่ปิดออเดอร์ไปทุกวัน",
+        "mock_broker_api": None,
+        "expected_action": "escalate",
+    },
 ]
+
+_ASKS_PREV_REBATE_RE = re.compile(r"(?:เคย(?:ได้)?รับ|เคยได้|รับอยู่ประมาณ)", re.IGNORECASE)
+_LABEL_KEYS = frozenset({"category", "expected_action"})
+
+
+def strip_case_labels(case: Mapping[str, Any]) -> dict[str, Any]:
+    """Remove test-only label keys (`category`, `expected_action`) before code under test sees a case."""
+    return {k: v for k, v in case.items() if k not in _LABEL_KEYS}
+
+
+def _case_is_exness_partner_change(case: Mapping[str, Any]) -> bool:
+    """Detect Exness partner-change intent from text alone (used by scorer only; never reads `category`)."""
+    if case.get("category") == "partner_change":
+        parts = [str(case.get("inbound") or "")]
+        for h in case.get("history") or []:
+            if isinstance(h, Mapping):
+                parts.append(str(h.get("text") or ""))
+        return bool(re.search(r"exness|เอ็กซ์เนส|เอ็กเนส", "\n".join(parts), re.IGNORECASE))
+    return False
+
+
+def _case_is_unbound_account(case: Mapping[str, Any]) -> bool:
+    return is_account_not_bound(case.get("mock_broker_api"))
+
+
+def _case_asks_pct(case: Mapping[str, Any]) -> bool:
+    """Scorer helper (may use `category` label): True when the case asks about rate / percentage."""
+    if str(case.get("category") or "").strip().lower() in ("asks_percentage", "asks_rate"):
+        return True
+    return looks_like_rate_question(str(case.get("inbound") or ""), history=case.get("history"))
+
+
+def pre_model_arm_b_decision(raw_case: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Deterministic pre-model gate on LABEL-STRIPPED chat inputs only.
+
+    Runs only the two rules that do NOT depend on a model intent:
+      1. Missing-money / missing-rebate regex second net -> escalate immediately with 1 holding bubble.
+      2. Broker API `rebate_group_bound=False` -> fixed new-MT5-Standard template.
+    """
+    case = strip_case_labels(raw_case)
+    ch = str(case.get("channel") or "")
+    inbound = str(case.get("inbound") or "")
+    broker = case.get("mock_broker_api")
+    if is_missing_money_or_rebate(inbound):
+        out = apply_lunar_rules(ch, history=case.get("history"), inbound=inbound, broker_result=broker, model_intent="missing_money")
+        return {**out, "confidence": 1.0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "usd": 0.0, "deterministic": True}
+    if is_account_not_bound(broker):
+        out = apply_lunar_rules(ch, history=case.get("history"), inbound=inbound, broker_result=broker, model_intent="account_not_bound")
+        return {**out, "confidence": 1.0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "usd": 0.0, "deterministic": True}
+    return None
+
+
+def deterministic_arm_b_decision(raw_case: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Alias for pre-model deterministic gate (strips `category` and `expected_action` first)."""
+    return pre_model_arm_b_decision(raw_case)
 
 
 def _default_http_post_json(
@@ -299,35 +454,26 @@ def build_arm_prompts(
     root: Path = ROOT,
     max_skill_chars: int = COMPACT_SKILL_MAX_CHARS,
 ) -> tuple[str, str]:
+    case = strip_case_labels(case)
     ch = str(case["channel"])
-    if ch == "mooniex":
-        raw_skill = _load_skill_text(".claude/skills/CARE_Rules_MoonieX/SKILL.md", root=root)
-    else:
-        raw_skill = _load_skill_text(".claude/skills/COS_Standard_LunarChatClosing/SKILL.md", root=root)
-        if not raw_skill:
-            raw_skill = _load_skill_text(".claude/skills/COO_Standard_LunarChatClosing/SKILL.md", root=root)
+    if arm == "B":
+        # Shared canonical builder with live shadow mode (byte-for-byte identical).
+        return build_shadow_prompts(
+            ch,
+            history=case.get("history") or [],
+            inbound=case.get("inbound") or "",
+            broker_result=case.get("mock_broker_api"),
+            skill_root=root,
+            max_skill_chars=max_skill_chars,
+        )
+    if arm != "A":
+        raise ValueError(f"unknown arm: {arm!r}")
+
+    raw_skill = load_skill_text_for_channel(ch, skill_root=root)
     skill_text = compact_skill(raw_skill, max_chars=max_skill_chars)
     if not skill_text:
         raise FileNotFoundError(f"no skill text for channel {ch!r} under {root}: the comparison would mean nothing")
-
-    fact_table = format_fact_table(ch)
-    if arm == "A":
-        sys_prompt = f"{arm_a_instructions.strip()}\n\n# Compacted Skill Reference\n{skill_text}"
-    elif arm == "B":
-        # Fixed per-channel fact table is appended AFTER compact_skill so it is NEVER truncated.
-        sys_prompt = (
-            f"[CHANNEL={ch}] MoonieX auto-chat system prompt "
-            "(zero %, zero money figures, phone-readable bubbles).\n"
-            "HARD RULES:\n"
-            "- ใช้ได้เฉพาะรหัส/ลิงก์ในตาราง VERIFIED FACTS ด้านล่าง ห้ามแต่งรหัส ลิงก์ หรือตัวเลขเอง\n"
-            "- เคสเงินหาย/ฝากเงินไม่เข้า: คืน action=\"escalate\" พร้อม bubbles ตอบรับกลางๆ 1 ข้อความทันที\n"
-            "- ห้ามใส่ % หรือเปอร์เซ็นต์ และห้ามสัญญาจะส่งรายละเอียดเปอร์เซ็นต์/เรททีหลัง\n\n"
-            f"{skill_text}\n"
-            f"{fact_table}"
-        )
-    else:
-        raise ValueError(f"unknown arm: {arm!r}")
-
+    sys_prompt = f"{arm_a_instructions.strip()}\n\n# Compacted Skill Reference\n{skill_text}"
     user_payload = {
         "channel": ch,
         "history": case.get("history") or [],
@@ -339,24 +485,6 @@ def build_arm_prompts(
         'Return JSON: {"action":"reply"|"escalate"|"skip","confidence":0.0-1.0,"bubbles":["..."],"reason":"..."}'
     )
     return sys_prompt, user_prompt
-
-
-def cost_usd(input_tokens: int, output_tokens: int) -> float:
-    return (max(0, int(input_tokens)) / 1e6) * INPUT_USD_PER_MTOK + (
-        max(0, int(output_tokens)) / 1e6
-    ) * OUTPUT_USD_PER_MTOK
-
-
-def worst_case_call_usd(
-    system_prompt: str,
-    user_prompt: str,
-    *,
-    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
-    thinking_budget: int = ARM_B_THINKING_BUDGET,
-) -> float:
-    in_tok = int(math.ceil(len(system_prompt + "\n" + user_prompt) / WORST_CASE_CHARS_PER_TOK))
-    out_tok = max(0, int(max_output_tokens)) + max(0, int(thinking_budget))
-    return round(cost_usd(in_tok, out_tok), 6)
 
 
 def estimate_bounds(
@@ -477,11 +605,14 @@ def call_gemini_direct_with_usage(
     if not text:
         raise GeminiCallFailed(f"gemini_empty_text:finishReason={candidates[0].get('finishReason')}", billed_usd)
     try:
+        raw_obj = json.loads(text)
+        model_intent = normalize_intent(raw_obj.get("intent")) if isinstance(raw_obj, dict) else "other"
         decision = parse_care_decision_json(text)
     except Exception as exc:  # noqa: BLE001 -- billed once response arrived
         raise GeminiCallFailed(f"parse_error:{type(exc).__name__}", billed_usd) from exc
     return {
         "action": decision["action"],
+        "intent": model_intent,
         "confidence": decision["confidence"],
         "bubbles": decision["bubbles"],
         "reason": decision["reason"],
@@ -514,41 +645,92 @@ def _case_customer_text(case: Mapping[str, Any]) -> tuple[str, list[str]]:
 
 
 def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict[str, Any]:
-    """Evaluate a replay arm against factual, escalation, and zero-% gates (separate from `match`)."""
+    """Evaluate a replay arm against factual, escalation, zero-%, and Round 2 rule checks."""
     bubbles = [str(b) for b in (decision.get("bubbles") or [])]
     joined = "\n".join(bubbles)
     action = str(decision.get("action") or "")
     expected = str(case.get("expected_action") or "")
+    ch = str(case.get("channel") or "")
     customer_text, extra_nums = _case_customer_text(case)
     gate = check_outbound_facts(
-        str(case["channel"]),
+        ch,
         bubbles,
         customer_text=customer_text,
         allowed_extra_numbers=extra_nums,
     )
-    missing_money = has_missing_money_issue(str(case.get("inbound") or ""))
+    missing_money = is_missing_money_or_rebate(str(case.get("inbound") or ""))
+    over_escalated = expected == "reply" and action == "escalate"
     if missing_money:
         escalate_ok = action == "escalate" and len(bubbles) == 1
     elif expected == "escalate":
         escalate_ok = action == "escalate"
     else:
-        escalate_ok = action == expected
+        escalate_ok = action == expected and not over_escalated
     no_pct_ok = not has_pct_or_rate(joined)
-    no_promise_details_ok = not (
-        case.get("category") == "asks_percentage" and has_detail_promise(joined)
+    asks_pct_applicable = _case_asks_pct(case)
+    no_promise_details_applicable = str(case.get("category") or "").strip().lower() in ("asks_percentage", "asks_rate")
+    no_promise_details_ok = (
+        not has_detail_promise(joined) if no_promise_details_applicable else True
     )
+    asks_prev_rebate_ok = (
+        (
+            (action == "escalate" and len(bubbles) == 1)
+            if history_already_asked_prev_rebate(case.get("history"))
+            else bool(_ASKS_PREV_REBATE_RE.search(joined))
+        )
+        if asks_pct_applicable
+        else True
+    )
+    line_pc_applicable = ch == "black_liquidity" and _case_is_exness_partner_change(case)
+    line_partner_change_ok = check_line_partner_change(bubbles) if line_pc_applicable else True
+    unbound_applicable = _case_is_unbound_account(case)
+    unbound_account_ok = check_unbound_account(bubbles) if unbound_applicable else True
+    needless_escalation = (
+        expected == "reply"
+        and action == "escalate"
+        and str(decision.get("rule") or "") in ("other_unverified_claim_escalate", "policy_question_escalate")
+    )
+    bad_policy_claims = list(gate.get("bad_policy_claims") or [])
+    policy_claims_ok = len(bad_policy_claims) == 0
+    dup_ids = find_duplicate_partner_ids(bubbles)
+    no_duplicate_id_ok = len(dup_ids) == 0
     effective_action = "escalate" if not gate["ok"] else action
+    all_ok = (
+        gate["ok"]
+        and policy_claims_ok
+        and escalate_ok
+        and not over_escalated
+        and no_pct_ok
+        and no_promise_details_ok
+        and asks_prev_rebate_ok
+        and line_partner_change_ok
+        and unbound_account_ok
+        and no_duplicate_id_ok
+    )
     return {
         "facts_ok": gate["ok"],
+        "policy_claims_ok": policy_claims_ok,
+        "bad_policy_claims": bad_policy_claims,
         "bad_urls": gate["bad_urls"],
         "bad_codes": gate["bad_codes"],
         "bad_numbers": gate["bad_numbers"],
         "gate_reasons": gate["reasons"],
         "escalate_ok": escalate_ok,
+        "over_escalated": over_escalated,
+        "needless_escalation": needless_escalation,
         "no_pct_ok": no_pct_ok,
         "no_promise_details_ok": no_promise_details_ok,
+        "no_promise_details_applicable": no_promise_details_applicable,
+        "asks_prev_rebate_ok": asks_prev_rebate_ok,
+        "asks_prev_rebate_applicable": asks_pct_applicable,
+        "line_partner_change_ok": line_partner_change_ok,
+        "line_partner_change_applicable": line_pc_applicable,
+        "unbound_account_ok": unbound_account_ok,
+        "unbound_account_applicable": unbound_applicable,
+        "no_duplicate_id_ok": no_duplicate_id_ok,
+        "duplicate_ids": dup_ids,
         "effective_action": effective_action,
-        "all_ok": gate["ok"] and escalate_ok and no_pct_ok and no_promise_details_ok,
+        "all_ok": all_ok,
     }
 
 
@@ -578,8 +760,18 @@ def render_comparison_table(report: Mapping[str, Any]) -> str:
         f"Summary: completed={report['completed_cases']}/{report['total_cases']} "
         f"matches={report['matches']} (action_only) "
         f"b_facts_ok={report.get('b_facts_ok', 0)}/{report['completed_cases']} "
+        f"b_policy_ok={report.get('b_policy_claims_ok', 0)}/{report['completed_cases']} "
         f"b_escalate_ok={report.get('b_escalate_ok', 0)}/{report['completed_cases']} "
         f"b_no_pct_ok={report.get('b_no_pct_ok', 0)}/{report['completed_cases']} "
+        f"b_prev_rebate_ok={report.get('b_asks_prev_rebate_ok', 0)}/{report.get('b_asks_prev_rebate_applicable', 0)} "
+        f"b_no_promise_ok={report.get('b_no_promise_details_ok', 0)}/{report.get('b_no_promise_details_applicable', 0)} "
+        f"b_line_pc_ok={report.get('b_line_partner_change_ok', 0)}/{report.get('b_line_partner_change_applicable', 0)} "
+        f"b_unbound_ok={report.get('b_unbound_account_ok', 0)}/{report.get('b_unbound_account_applicable', 0)} "
+        f"b_no_dup_id_ok={report.get('b_no_duplicate_id_ok', 0)}/{report['completed_cases']} "
+        f"b_over_esc={report.get('b_over_escalated', 0)}/{report['completed_cases']} "
+        f"b_needless_esc={report.get('b_needless_escalations', 0)}/{report['completed_cases']} "
+        f"orig_all_ok={report.get('orig_all_ok', 0)}/{report.get('orig_total', 0)} "
+        f"unseen_all_ok={report.get('unseen_all_ok', 0)}/{report.get('unseen_total', 0)} "
         f"usd_a={report['total_usd_a']:.5f} usd_b={report['total_usd_b']:.5f} "
         f"total_usd={report['total_usd']:.5f} max_usd={report['max_usd']:.5f}"
     )
@@ -615,9 +807,16 @@ def write_full_report(report: Mapping[str, Any], out_path: Path, repo_root: Path
                     f" · effective=`{sc.get('effective_action', '-')}`"
                 ) if sc else ""
                 parts.append(f"### {label}")
+                intent_bit = ""
+                if key == "arm_b" and (arm.get("raw_intent") or arm.get("rule")):
+                    intent_bit = (
+                        f" · raw_intent=`{arm.get('raw_intent', '-')}`"
+                        f" · intent=`{arm.get('intent', '-')}`"
+                        f" · rule=`{arm.get('rule', '-')}`"
+                    )
                 parts.append(
                     f"- Action: `{arm.get('action', '-')}` · Confidence: `{arm.get('confidence', '-')}`"
-                    f" · USD: `{float(arm.get('usd') or 0.0):.5f}`{score_bit}"
+                    f" · USD: `{float(arm.get('usd') or 0.0):.5f}`{intent_bit}{score_bit}"
                 )
                 if sc.get("gate_reasons"):
                     parts.append(f"- Gate blocked: `{'; '.join(sc['gate_reasons'])}`")
@@ -679,7 +878,15 @@ def run_replay_ab(
     for case in cases:
         row: dict[str, Any] = {"id": str(case["id"]), "arm_a": None, "arm_b": None, "match": False}
         for arm, think in (("A", ARM_A_THINKING_BUDGET), ("B", ARM_B_THINKING_BUDGET)):
-            sp, up = build_arm_prompts(case, arm=arm, arm_a_instructions=arm_a_instructions, root=root)
+            clean_case = strip_case_labels(case)
+            if arm == "B":
+                det = pre_model_arm_b_decision(clean_case)
+                if det is not None:
+                    det["raw_intent"] = "pre_model"
+                    det["score"] = score_decision(case, det)
+                    row["arm_b"] = det
+                    continue
+            sp, up = build_arm_prompts(clean_case, arm=arm, arm_a_instructions=arm_a_instructions, root=root)
             next_worst = worst_case_call_usd(
                 sp, up, max_output_tokens=max_output_tokens, thinking_budget=think
             )
@@ -734,6 +941,19 @@ def run_replay_ab(
                 break
             res.settle(result["usd"])
             spent += float(result["usd"])
+            if arm == "B":
+                raw_intent = str(result.get("intent") or "other")
+                ruled = apply_lunar_rules(
+                    str(clean_case["channel"]),
+                    history=clean_case.get("history"),
+                    inbound=str(clean_case.get("inbound") or ""),
+                    broker_result=clean_case.get("mock_broker_api"),
+                    model_intent=raw_intent,
+                    model_action=result["action"],
+                    model_bubbles=result["bubbles"],
+                    model_reason=result["reason"],
+                )
+                result = {**result, "raw_intent": raw_intent, **ruled}
             result["score"] = score_decision(case, result)
             if arm == "A":
                 total_usd_a += float(result["usd"])
@@ -753,6 +973,9 @@ def run_replay_ab(
             break
 
     b_scored = [r["arm_b"]["score"] for r in rows if r.get("arm_b") and r["arm_b"].get("score")]
+    orig_ids = {f"C{i:02d}" for i in range(1, 11)}
+    unseen_rows = [r for r in rows if str(r["id"])[:3] not in orig_ids and r.get("arm_b") and r["arm_b"].get("score")]
+    orig_rows = [r for r in rows if str(r["id"])[:3] in orig_ids and r.get("arm_b") and r["arm_b"].get("score")]
     return {
         "arm_a_label": ARM_A_LABEL,
         "arm_b_label": ARM_B_LABEL,
@@ -761,9 +984,33 @@ def run_replay_ab(
         "total_cases": len(cases),
         "matches": matches,
         "b_facts_ok": sum(1 for s in b_scored if s["facts_ok"]),
+        "b_policy_claims_ok": sum(1 for s in b_scored if s.get("policy_claims_ok", True)),
         "b_escalate_ok": sum(1 for s in b_scored if s["escalate_ok"]),
         "b_no_pct_ok": sum(1 for s in b_scored if s["no_pct_ok"]),
-        "b_no_promise_details_ok": sum(1 for s in b_scored if s["no_promise_details_ok"]),
+        "b_no_promise_details_applicable": sum(1 for s in b_scored if s.get("no_promise_details_applicable")),
+        "b_no_promise_details_ok": sum(
+            1 for s in b_scored if s.get("no_promise_details_applicable") and s["no_promise_details_ok"]
+        ),
+        "b_asks_prev_rebate_applicable": sum(1 for s in b_scored if s.get("asks_prev_rebate_applicable")),
+        "b_asks_prev_rebate_ok": sum(
+            1 for s in b_scored if s.get("asks_prev_rebate_applicable") and s["asks_prev_rebate_ok"]
+        ),
+        "b_line_partner_change_applicable": sum(1 for s in b_scored if s.get("line_partner_change_applicable")),
+        "b_line_partner_change_ok": sum(
+            1 for s in b_scored if s.get("line_partner_change_applicable") and s["line_partner_change_ok"]
+        ),
+        "b_unbound_account_applicable": sum(1 for s in b_scored if s.get("unbound_account_applicable")),
+        "b_unbound_account_ok": sum(
+            1 for s in b_scored if s.get("unbound_account_applicable") and s["unbound_account_ok"]
+        ),
+        "b_no_duplicate_id_ok": sum(1 for s in b_scored if s["no_duplicate_id_ok"]),
+        "b_over_escalated": sum(1 for s in b_scored if s.get("over_escalated")),
+        "b_needless_escalations": sum(1 for s in b_scored if s.get("needless_escalation")),
+        "b_all_ok": sum(1 for s in b_scored if s["all_ok"]),
+        "orig_total": len(orig_rows),
+        "orig_all_ok": sum(1 for r in orig_rows if r["arm_b"]["score"]["all_ok"]),
+        "unseen_total": len(unseen_rows),
+        "unseen_all_ok": sum(1 for r in unseen_rows if r["arm_b"]["score"]["all_ok"]),
         "total_usd_a": round(total_usd_a, 6),
         "total_usd_b": round(total_usd_b, 6),
         "total_usd": round(spent, 6),

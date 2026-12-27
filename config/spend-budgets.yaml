@@ -20,7 +20,7 @@ pools:
     month_cap: 40000.0
     note: "ElevenLabs Starter monthly character quota."
   colab_cu:
-    month_cap: 0.0
+    month_cap: 1.0  # one clip-reader T4 test (job cap 0.6), CEO Q-20261227-1524-d98e; back to 0.0 on 2027-01-01
     note: "0 unless an approved project card opens a Colab CU budget."
 
 # 0-credit Google Flow image daily caps (reset 24h / Bangkok day; NO paid API fallback)

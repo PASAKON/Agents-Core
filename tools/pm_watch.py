@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
 from lib.pm_registry import (
     INACTIVE_STATES,
     LANES,
+    MAX_NUDGES,
     MAX_TITLE_CHARS,
     PMRegistry,
     PostgresPMRegistry,
@@ -44,6 +45,8 @@ CADENCE_URGENT_MIN = 30
 CADENCE_STEADY_MIN = 90
 CADENCE_WAITING_MIN = 240
 CADENCE_IDLE_MIN = 480
+REVIEW_EVERY_S = CADENCE_IDLE_MIN * 60
+NUDGE_INTERVAL_MIN = 240  # 4h between reminders per task (>= CADENCE_URGENT_MIN)
 
 PM_ROLE = "project_manager"
 PM_TITLE = "🌐 PM (📋: Project Manager)"
@@ -170,8 +173,142 @@ def compute_cadence_min(
     return (CADENCE_STEADY_MIN, "steady_active")
 
 
-def read_watch_state(reg: PMRegistry | PostgresPMRegistry) -> dict[str, Any]:
-    """Read singleton row `id = 1` from `pm_watch_state`."""
+def default_metrics_path(reg: PMRegistry | PostgresPMRegistry) -> Path:
+    db_path = getattr(reg, "_db_path", None)
+    if db_path:
+        return Path(db_path).with_suffix(".watch.json")
+    if isinstance(reg, PMRegistry):
+        try:
+            rows = reg._conn.execute("PRAGMA database_list").fetchall()
+            if rows and rows[0][2]:
+                return Path(str(rows[0][2])).with_suffix(".watch.json")
+        except Exception:
+            pass
+    return ROOT / "state" / "pm-watch-metrics.json"
+
+
+def _empty_metrics() -> dict[str, Any]:
+    return {
+        "last_digest": None,
+        "ticks_total": 0,
+        "skipped_0llm": 0,
+        "wakes_llm": {},
+        "nudge_wakes": {},
+    }
+
+
+def read_watch_metrics(path: Path) -> dict[str, Any]:
+    out = _empty_metrics()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    if not isinstance(raw, dict):
+        return out
+    out["last_digest"] = raw.get("last_digest") if isinstance(raw.get("last_digest"), str) else None
+    out["ticks_total"] = int(raw.get("ticks_total") or 0)
+    out["skipped_0llm"] = int(raw.get("skipped_0llm") or 0)
+    wakes = raw.get("wakes_llm")
+    out["wakes_llm"] = {str(k): int(v) for k, v in wakes.items() if isinstance(v, (int, float))} if isinstance(wakes, dict) else {}
+    nudge_wakes = raw.get("nudge_wakes")
+    out["nudge_wakes"] = (
+        {str(k): str(v) for k, v in nudge_wakes.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(nudge_wakes, dict)
+        else {}
+    )
+    return out
+
+
+def write_watch_metrics(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(dict(data), fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def due_nudge_task_ids(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime | str | None = None,
+    nudge_wakes: Mapping[str, str] | None = None,
+    interval_min: int = NUDGE_INTERVAL_MIN,
+) -> list[str]:
+    """Sorted `pm_id`s of active tasks due within 6h/overdue, with nudges left,
+    whose `last_nudge_at` is empty or older than `interval_min` and that have not
+    already woken PM for a nudge within the same interval."""
+    ref_now = _to_utc(now) or utc_now()
+    interval_s = max(CADENCE_URGENT_MIN, int(interval_min)) * 60
+    wakes = nudge_wakes or {}
+    due_ids: list[str] = []
+    for t in tasks:
+        state = str(t.get("state") or "")
+        if state in INACTIVE_STATES or state in ("waiting_ceo", "stale_escalated"):
+            continue
+        if int(t.get("nudge_count") or 0) >= MAX_NUDGES:
+            continue
+        due_dt = _to_utc(t.get("due_at"))
+        if due_dt is None or (due_dt - ref_now).total_seconds() > 6 * 3600:
+            continue
+        last_nudge_dt = _to_utc(t.get("last_nudge_at"))
+        if last_nudge_dt is not None and (ref_now - last_nudge_dt).total_seconds() < interval_s:
+            continue
+        pm_id = str(t.get("pm_id") or "")
+        last_wake_dt = _to_utc(wakes.get(pm_id)) if pm_id else None
+        if last_wake_dt is not None and (ref_now - last_wake_dt).total_seconds() < interval_s:
+            continue
+        if pm_id:
+            due_ids.append(pm_id)
+    return sorted(set(due_ids))
+
+
+def count_nudges_due(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime | str | None = None,
+    nudge_wakes: Mapping[str, str] | None = None,
+    interval_min: int = NUDGE_INTERVAL_MIN,
+) -> int:
+    """Count open active tasks truly due for a nudge right now."""
+    return len(due_nudge_task_ids(tasks, now=now, nudge_wakes=nudge_wakes, interval_min=interval_min))
+
+
+def compute_watch_digest(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    nudges_due_ids: Sequence[str] = (),
+) -> str:
+    """Stable SHA-256 over open tasks (pm_id, state, pct, priority_rank, due_at) + sorted nudges_due_ids."""
+    open_rows = sorted(
+        (
+            str(t.get("pm_id") or ""),
+            str(t.get("state") or ""),
+            int(t.get("pct") or 0),
+            str(t.get("priority_rank") or ""),
+            _iso(t.get("due_at")) or "",
+        )
+        for t in tasks
+        if str(t.get("state") or "") not in INACTIVE_STATES
+    )
+    payload = {
+        "open": open_rows,
+        "nudges_due_ids": sorted({str(pid) for pid in nudges_due_ids if pid}),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def read_watch_state(
+    reg: PMRegistry | PostgresPMRegistry,
+    *,
+    metrics_path: Path | None = None,
+) -> dict[str, Any]:
+    """Read singleton row `id = 1` from `pm_watch_state` plus tool_value metrics."""
+    mpath = metrics_path if metrics_path is not None else default_metrics_path(reg)
+    metrics = read_watch_metrics(mpath)
     default = {
         "id": 1,
         "last_wake_at": None,
@@ -180,6 +317,7 @@ def read_watch_state(reg: PMRegistry | PostgresPMRegistry) -> dict[str, Any]:
         "last_heartbeat_at": None,
         "last_heartbeat_note": "",
         "updated_at": None,
+        **metrics,
     }
     if isinstance(reg, PMRegistry):
         row = reg._conn.execute("SELECT * FROM pm_watch_state WHERE id = 1").fetchone()
@@ -194,6 +332,7 @@ def read_watch_state(reg: PMRegistry | PostgresPMRegistry) -> dict[str, Any]:
             "last_heartbeat_at": _iso(d.get("last_heartbeat_at")),
             "last_heartbeat_note": str(d.get("last_heartbeat_note") or ""),
             "updated_at": _iso(d.get("updated_at")),
+            **metrics,
         }
     with reg._conn_factory() as conn:
         cur = conn.execute("SELECT * FROM pm_watch_state WHERE id = 1")
@@ -213,6 +352,7 @@ def read_watch_state(reg: PMRegistry | PostgresPMRegistry) -> dict[str, Any]:
             "last_heartbeat_at": _iso(d.get("last_heartbeat_at")),
             "last_heartbeat_note": str(d.get("last_heartbeat_note") or ""),
             "updated_at": _iso(d.get("updated_at")),
+            **metrics,
         }
 
 
@@ -389,10 +529,16 @@ def _write_pm_claim(
     inbox_dir.mkdir(parents=True, exist_ok=True)
 
     claim_path = locks_dir / f"{PM_ROLE}-{sid}.paseo"
+    if claim_path.is_file() and not claim_path.is_symlink():
+        try:
+            os.chmod(claim_path, 0o644)
+        except OSError:
+            pass
     tmp_claim = claim_path.with_suffix(".paseo.tmp")
-    fd_c = os.open(tmp_claim, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd_c = os.open(tmp_claim, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     with os.fdopen(fd_c, "w", encoding="utf-8") as fh:
         fh.write(f"{agent_id}\n")
+    os.chmod(tmp_claim, 0o644)
     os.replace(tmp_claim, claim_path)
 
     meta_path = locks_dir / f"{PM_ROLE}-{sid}.meta.json"
@@ -529,6 +675,7 @@ def ensure_pm_shadow_tab(
         "--label", f"org.role={PM_ROLE}",
         "--label", "org.owner_role=coo",
         "--label", "org.shadow_worker=1",
+        "--label", f"org.sid={eff_sid}",
         "--label", f"org.session_id={eff_sid}",
         "--", _BOOT_PROMPT,
         timeout=60,
@@ -558,9 +705,14 @@ def _default_waker(tab_info: Mapping[str, Any], message: str) -> dict[str, Any]:
     aid = str(tab_info.get("agent_id") or "").strip()
     if not aid:
         return {"woke": False, "error": "missing agent_id"}
-    res = _default_paseo_run("agent", "send", aid, message, timeout=30)
+    # Without --no-wait the CLI returns only when the PM's whole turn ends, so a delivered wake timed out
+    # at 30 s, was logged as wake_failed and was sent again 15 min later. Same flags as paseo_ph.wake().
+    res = _default_paseo_run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", message, timeout=30)
     ok = res is not None and res.returncode == 0
-    return {"woke": ok, "agent_id": aid, "rc": getattr(res, "returncode", None)}
+    out = {"woke": ok, "agent_id": aid, "rc": getattr(res, "returncode", None)}
+    if not ok:
+        out["error"] = f"paseo agent send rc={out['rc']}" if res is not None else "paseo agent send timed out or did not start"
+    return out
 
 
 def run_tick(
@@ -573,18 +725,40 @@ def run_tick(
     coo_state_loader: Callable[[], dict[str, Any]] | None = None,
     locks_dir: Path | None = None,
     waker: Callable[[Mapping[str, Any], str], Any] | None = None,
+    metrics_path: Path | None = None,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Run one zero-model watcher tick."""
+    """Run one zero-model watcher tick (wakes LLM only on change, due nudge, event, or 8h review)."""
     now_dt = _to_utc(now) or utc_now()
+    mpath = metrics_path if metrics_path is not None else default_metrics_path(reg)
     sync_res = sync_hub_orders(reg, conn=hub_conn, now=now_dt) if not dry_run else {"imported": 0, "skipped": 0, "source_missing": False, "pm_ids": []}
+    imported = int(sync_res.get("imported") or 0)
     tasks = reg.list_tasks()
-    watch = read_watch_state(reg)
-    has_new_event = bool(has_mailbox_letter) or int(sync_res.get("imported") or 0) > 0
+    watch = read_watch_state(reg, metrics_path=mpath)
+    metrics = {
+        "last_digest": watch.get("last_digest"),
+        "ticks_total": int(watch.get("ticks_total") or 0) + 1,
+        "skipped_0llm": int(watch.get("skipped_0llm") or 0),
+        "wakes_llm": dict(watch.get("wakes_llm") or {}),
+        "nudge_wakes": dict(watch.get("nudge_wakes") or {}),
+    }
 
+    has_new_event = bool(has_mailbox_letter) or imported > 0
+    due_nudge_ids = due_nudge_task_ids(tasks, now=now_dt, nudge_wakes=metrics["nudge_wakes"])
+    nudges_due = len(due_nudge_ids)
+    digest = compute_watch_digest(tasks, nudges_due_ids=due_nudge_ids)
     changed_ids = _non_pm_changed_task_ids(reg, watch.get("last_wake_at"))
-    cadence_min, reason = compute_cadence_min(
+    prev_digest = metrics.get("last_digest")
+    last_wake_dt = _to_utc(watch.get("last_wake_at"))
+    if prev_digest is None and last_wake_dt is not None:
+        has_changed = bool(changed_ids)
+    else:
+        # PM's own re-tagging moves the digest too; only another actor's change may wake it,
+        # or every review would wake the next tick.
+        has_changed = (prev_digest is None) or (digest != prev_digest and bool(changed_ids))
+    review_due = (last_wake_dt is None) or ((now_dt - last_wake_dt).total_seconds() >= REVIEW_EVERY_S)
+    cadence_min, cadence_reason = compute_cadence_min(
         tasks,
         last_wake_at=watch.get("last_wake_at"),
         has_new_event=has_new_event,
@@ -592,29 +766,30 @@ def run_tick(
         now=now_dt,
     )
     next_wake_dt = _to_utc(watch.get("next_wake_at"))
-    prev_cadence = int(watch.get("cadence_min") or 0)
-    woke_from_idle = prev_cadence == CADENCE_IDLE_MIN and reason in ("new_event", "p0_open", "due_within_6h", "state_changed")
-    is_due = (next_wake_dt is None) or (now_dt >= next_wake_dt) or has_new_event or woke_from_idle
-
-    if not is_due:
-        candidate_next = now_dt + timedelta(minutes=cadence_min)
-        eff_next = min(next_wake_dt, candidate_next) if next_wake_dt is not None else candidate_next
-        if not dry_run:
-            write_watch_state(reg, cadence_min=cadence_min, next_wake_at=eff_next, now=now_dt)
-        return {
-            "action": "skip_not_due",
-            "cadence_min": cadence_min,
-            "reason": reason,
-            "next_wake_at": _iso(eff_next),
-            "imported": int(sync_res.get("imported") or 0),
-            "nudges_sent": 0,
-            "llm_woken": False,
-        }
 
     # Mandatory 8h quiet heartbeat when truly idle (0 open tasks, 0 new events, 0 mailbox letters).
     if cadence_min == CADENCE_IDLE_MIN and not has_new_event:
+        if next_wake_dt is not None and now_dt < next_wake_dt:
+            metrics["skipped_0llm"] += 1
+            if not dry_run:
+                write_watch_metrics(mpath, metrics)
+                write_watch_state(reg, cadence_min=cadence_min, next_wake_at=next_wake_dt, now=now_dt)
+            return {
+                "action": "skip_not_due",
+                "cadence_min": cadence_min,
+                "reason": cadence_reason,
+                "next_wake_at": _iso(next_wake_dt),
+                "imported": imported,
+                "nudges_due": nudges_due,
+                "nudges_sent": 0,
+                "llm_woken": False,
+                "counters": {k: metrics[k] for k in ("ticks_total", "skipped_0llm", "wakes_llm")},
+            }
         new_next = now_dt + timedelta(minutes=CADENCE_IDLE_MIN)
+        metrics["last_digest"] = digest
+        metrics["skipped_0llm"] += 1
         if not dry_run:
+            write_watch_metrics(mpath, metrics)
             write_watch_state(
                 reg,
                 cadence_min=CADENCE_IDLE_MIN,
@@ -627,14 +802,56 @@ def run_tick(
         return {
             "action": "idle_heartbeat",
             "cadence_min": CADENCE_IDLE_MIN,
-            "reason": reason,
+            "reason": cadence_reason,
             "last_heartbeat_at": _iso(now_dt),
             "next_wake_at": _iso(new_next),
             "note": IDLE_HEARTBEAT_NOTE,
             "imported": 0,
+            "nudges_due": 0,
             "nudges_sent": 0,
             "llm_woken": False,
+            "counters": {k: metrics[k] for k in ("ticks_total", "skipped_0llm", "wakes_llm")},
         }
+
+    # Active tasks present: wake PM model ONLY when something changed, a nudge is due,
+    # a new event arrived, or the 8h full review interval has elapsed.
+    # An unchanged p0_open does NOT wake the model.
+    should_wake = has_new_event or (nudges_due > 0) or has_changed or review_due
+    if not should_wake:
+        eff_next = (
+            last_wake_dt + timedelta(seconds=REVIEW_EVERY_S)
+            if last_wake_dt is not None
+            else now_dt + timedelta(minutes=cadence_min)
+        )
+        if prev_digest is None:
+            metrics["last_digest"] = digest
+        metrics["skipped_0llm"] += 1
+        if not dry_run:
+            write_watch_metrics(mpath, metrics)
+            write_watch_state(reg, cadence_min=cadence_min, next_wake_at=eff_next, now=now_dt)
+        return {
+            "action": "skip_not_due",
+            "cadence_min": cadence_min,
+            "reason": "unchanged" if prev_digest == digest else cadence_reason,
+            "digest": digest,
+            "next_wake_at": _iso(eff_next),
+            "imported": imported,
+            "nudges_due": nudges_due,
+            "nudges_sent": 0,
+            "llm_woken": False,
+            "counters": {k: metrics[k] for k in ("ticks_total", "skipped_0llm", "wakes_llm")},
+        }
+
+    if has_new_event:
+        reason = "new_event"
+    elif nudges_due > 0:
+        reason = "nudges_due"
+    elif has_changed and prev_digest is not None:
+        reason = "digest_changed"
+    elif review_due and prev_digest is not None:
+        reason = "review_8h"
+    else:
+        reason = cadence_reason
 
     tab_res: dict[str, Any] = {"action": "skipped"}
     if ensure_tab:
@@ -650,18 +867,20 @@ def run_tick(
                 "cadence_min": cadence_min,
                 "reason": f"ensure_tab_failed:{tab_res.get('error') or 'missing_agent_id'}",
                 "next_wake_at": watch.get("next_wake_at"),
-                "imported": int(sync_res.get("imported") or 0),
+                "imported": imported,
+                "nudges_due": nudges_due,
                 "tab": tab_res,
                 "wake": None,
                 "nudges_sent": 0,
                 "llm_woken": False,
+                "counters": {k: metrics[k] for k in ("ticks_total", "skipped_0llm", "wakes_llm")},
             }
 
-    new_next = now_dt + timedelta(minutes=cadence_min)
+    new_next = now_dt + timedelta(seconds=REVIEW_EVERY_S)
     wake_msg = (
         f"[PM Watch] reason={reason} cadence={cadence_min}m "
         f"open_tasks={sum(1 for t in tasks if t['state'] not in INACTIVE_STATES)} "
-        f"imported={int(sync_res.get('imported') or 0)}. "
+        f"imported={imported} nudges_due={nudges_due}. "
         "Review pm_pipe.py list, update tags/priority, and send due nudges (max 2/task)."
     )
     wake_res = None
@@ -678,12 +897,24 @@ def run_tick(
                 "cadence_min": cadence_min,
                 "reason": f"waker_failed:{wake_res.get('error') if isinstance(wake_res, Mapping) else 'false'}",
                 "next_wake_at": watch.get("next_wake_at"),
-                "imported": int(sync_res.get("imported") or 0),
+                "imported": imported,
+                "nudges_due": nudges_due,
                 "tab": tab_res,
                 "wake": wake_res,
                 "nudges_sent": 0,
                 "llm_woken": False,
+                "counters": {k: metrics[k] for k in ("ticks_total", "skipped_0llm", "wakes_llm")},
             }
+        now_iso = _iso(now_dt) or ""
+        open_ids = {str(t.get("pm_id") or "") for t in tasks if str(t.get("state") or "") not in INACTIVE_STATES}
+        nudge_wakes = {pid: ts for pid, ts in metrics["nudge_wakes"].items() if pid in open_ids}
+        for pid in due_nudge_ids:
+            nudge_wakes[pid] = now_iso
+        metrics["nudge_wakes"] = nudge_wakes
+        post_due_ids = due_nudge_task_ids(tasks, now=now_dt, nudge_wakes=nudge_wakes)
+        metrics["last_digest"] = compute_watch_digest(tasks, nudges_due_ids=post_due_ids)
+        metrics["wakes_llm"][reason] = int(metrics["wakes_llm"].get(reason) or 0) + 1
+        write_watch_metrics(mpath, metrics)
         write_watch_state(
             reg,
             cadence_min=cadence_min,
@@ -695,12 +926,15 @@ def run_tick(
         "action": "would_wake_pm" if dry_run else "woke_pm",
         "cadence_min": cadence_min,
         "reason": reason,
+        "digest": digest,
         "next_wake_at": _iso(new_next),
-        "imported": int(sync_res.get("imported") or 0),
+        "imported": imported,
+        "nudges_due": nudges_due,
         "tab": tab_res,
         "wake": wake_res,
         "nudges_sent": 0,
         "llm_woken": not dry_run,
+        "counters": {k: metrics[k] for k in ("ticks_total", "skipped_0llm", "wakes_llm")},
     }
 
 

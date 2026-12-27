@@ -76,6 +76,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -86,7 +87,7 @@ from lib import mailbox
 from lib import mesh
 from lib import notify
 from lib.config import display_for, is_c_level, self_host
-from lib.roles import PH_ROLE, SINGLETON_ROLES, c_level_roles, singleton_refusal
+from lib.roles import PH_ROLE, PM_ROLE, SINGLETON_ROLES, c_level_roles, singleton_refusal
 from tools import agent_transport, session_name, tmux_session
 from tools.agent_transport import (
     CEO_IDENTITY,
@@ -259,6 +260,14 @@ def authorize(sender: Identity, target_role: str, target_session_id: str | None,
     its own branch, never a dressed-up C-level identity: impersonation is
     the one thing this guard exists to prevent.
     """
+    if sender.kind == "pm" and sender.role == PM_ROLE:
+        if spawning:
+            raise PermissionError(f"refused: {sender.label()} cannot start a session")
+        if is_c_level(target_role) and target_role != "ceo":
+            return
+        raise PermissionError(
+            f"refused: {sender.label()} may message C-level sessions only, not {target_role}"
+        )
     if sender.kind == "cxo" and sender.role == PH_ROLE:
         # CEO Q-20261226-1513-4331: a Project Head never starts a session, and
         # may send to ANY live C-level (cto, cmo, coo/cos, cfo, cgo; never ceo),
@@ -271,7 +280,9 @@ def authorize(sender: Identity, target_role: str, target_session_id: str | None,
                 f"Head reports only to the C-level that started it (scripts/spawn-ph.sh)")
         if spawning:
             raise PermissionError(f"refused: {sender.label()} cannot start a session (plan §3.2)")
-        if is_c_level(target_role) and target_role != "ceo":
+        if (is_c_level(target_role) and target_role != "ceo") or target_role == PM_ROLE:
+            if target_role == PM_ROLE:
+                return
             if target_session_id is None:
                 return
             if target_role == owner.role and (owner.session_id is None or target_session_id == owner.session_id):
@@ -420,6 +431,20 @@ def _report_wakes_immediately(sender: Identity, kind: str | None) -> bool:
     return kind == "report" and (sender.role == PH_ROLE or sender.kind in ("dev", "worker"))
 
 
+_LAST_WAKE_LOCAL = threading.local()
+
+
+def _set_last_wake_status(status: str | None, error: str = "") -> None:
+    _LAST_WAKE_LOCAL.status = status
+    _LAST_WAKE_LOCAL.error = " ".join(str(error or "").split())[:160]
+
+
+def last_wake_status() -> tuple[str | None, str]:
+    """Return `(status, error)` from this thread's last `wake_for_letter()` call.
+    `status` is `'ok'`, `'held'`, `'failed'`, or `None` when no local wake ran."""
+    return getattr(_LAST_WAKE_LOCAL, "status", None), str(getattr(_LAST_WAKE_LOCAL, "error", "") or "")
+
+
 def wake_for_letter(role: str, session_id: str, label: str, prio: str = "normal",
                     kind: str | None = None, *, force_wake: bool = False) -> bool | None:
     """The wake for a just-written letter. `kind` is `mailbox.letter_kind` of it:
@@ -434,6 +459,7 @@ def wake_for_letter(role: str, session_id: str, label: str, prio: str = "normal"
     if not force_wake:
         try:
             if not mailbox.wake_due(role, session_id, prio, kind=kind):
+                _set_last_wake_status("held", "debounce or fyi/report")
                 try:
                     notify.info(f"[send_to_cxo] wake held (debounce or fyi/report): {role}-{session_id}")
                 except Exception:
@@ -441,7 +467,12 @@ def wake_for_letter(role: str, session_id: str, label: str, prio: str = "normal"
                 return None
         except Exception:
             pass
+    agent_transport._set_last_wake_error("")
     woke = _attempt_wake(role, session_id, label)
+    if woke:
+        _set_last_wake_status("ok", "")
+    else:
+        _set_last_wake_status("failed", agent_transport.last_wake_error() or "wake failed")
     if mailbox.envelope_on():
         mailbox.note_wake(role, session_id)
     return woke
@@ -835,7 +866,13 @@ def send(role: str, message: str, sender: str | None = None, *,
     """
     check_kind_prio(kind, prio)
     role = resolve_target_role(role)
-    ph_target = PH_TARGET_RE.fullmatch((role or "").strip().lower())
+    cleaned_target = (role or "").strip().lower()
+    if cleaned_target == PM_ROLE:
+        return _send_to_pm(None, message, sender, subject=subject, kind=kind, prio=prio)
+    pm_target = PM_TARGET_RE.fullmatch(cleaned_target)
+    if pm_target:
+        return _send_to_pm(pm_target.group(1), message, sender, subject=subject, kind=kind, prio=prio)
+    ph_target = PH_TARGET_RE.fullmatch(cleaned_target)
     if ph_target:
         return _send_to_ph(ph_target.group(1), message, sender, subject=subject,
                            kind=kind, prio=prio)
@@ -896,6 +933,7 @@ def send(role: str, message: str, sender: str | None = None, *,
                           **_envelope_kw(subject, kind=kind, prio=prio))
     if role in SINGLETON_ROLES:
         _share_letter(letter)
+    _set_last_wake_status(None, "")
     wake_for_letter(role, sid, label, mailbox.letter_prio(kind, prio),
                     effective_kind, force_wake=force_report_wake)
     return (f"queued to {display_for(role)} #{sid}: [{label}] : {message}"
@@ -905,6 +943,7 @@ def send(role: str, message: str, sender: str | None = None, *,
 # Org restructure P2: a C-level briefs a Project Head as role
 # "project_head-<id>" (the name bash scripts/live-sessions.sh prints it under).
 PH_TARGET_RE = re.compile(rf"{PH_ROLE}-([0-9a-f]{{8}})")
+PM_TARGET_RE = re.compile(rf"{PM_ROLE}-([0-9a-f]{{8}})")
 
 
 def resolve_target_role(target: str) -> str:
@@ -924,7 +963,7 @@ def _sender_label(identity: Identity, sender: str | None) -> str:
     """The name in the recipient's `[New message from …]` line. A Project Head
     cannot choose it: `--from` is free text, typed into the owner's pane, and
     a PH must not read as the CEO there (security review 2026-10-13)."""
-    if identity.kind == "cxo" and identity.role == PH_ROLE:
+    if (identity.kind == "cxo" and identity.role == PH_ROLE) or (identity.kind == "pm" and identity.role == PM_ROLE):
         return _resolve_sender_role()
     return sender or _resolve_sender_role()
 
@@ -979,8 +1018,14 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
     host = None
     if not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
         record = LOCKS_DIR / f"{PH_ROLE}-{sid}.remote"
-        if mesh.enabled() and record.is_file() and _trusted_record(record):
-            host = record.read_text(encoding="utf-8").strip()
+        if record.is_file() and _trusted_record(record):
+            remote_host = record.read_text(encoding="utf-8").strip()
+            if not mesh.enabled():
+                raise ValueError(
+                    f"Project Head #{sid} is remote on {remote_host}, "
+                    "but ORG_MESH_DISPATCH is not set in this shell"
+                )
+            host = remote_host
     if host is None and not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
         raise ValueError(f"no live Project Head #{sid} on this host "
                          f"(bash scripts/live-sessions.sh lists the live ones)")
@@ -1022,9 +1067,40 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
     mailbox.send(PH_ROLE, sid, message, from_role, from_sid, chain=chain,
                  **_envelope_kw(subject, kind=kind, prio=prio))
     ph_effective_kind = mailbox.letter_kind(kind, message)
+    _set_last_wake_status(None, "")
     wake_for_letter(PH_ROLE, sid, label, mailbox.letter_prio(kind, prio),
                     ph_effective_kind, force_wake=_report_wakes_immediately(sender_identity, ph_effective_kind))
     return (f"queued to Project Head #{sid}: [{label}] : {message}"
+            + _subject_note(subject, message))
+
+
+def _send_to_pm(sid: str | None, message: str, sender: str | None = None, *,
+                subject: str | None = None, kind: str | None = None,
+                prio: str | None = None) -> str:
+    """Queue a letter in the live `project_manager` inbox and wake its Paseo room."""
+    target_sid = sid or _active_session_id(PM_ROLE)
+    if not target_sid:
+        raise ValueError(f"no active {PM_ROLE} session found")
+    claim_status = agent_transport._pm_claim_status(target_sid, LOCKS_DIR)
+    if claim_status == "unreadable":
+        raise ValueError(
+            f"{PM_ROLE} claim {PM_ROLE}-{target_sid}.paseo is unreadable (check permissions)"
+        )
+    if claim_status != "valid":
+        raise ValueError(f"no active {PM_ROLE} session found")
+    sender_identity = current_identity()
+    authorize(sender_identity, PM_ROLE, target_sid, spawning=False)
+    label = _sender_label(sender_identity, sender)
+    _log_hop(sender_identity, PM_ROLE, target_sid)
+    from_role, from_sid = _mailbox_identity(sender_identity)
+    chain = _chain_ids(sender_identity) + [f"{PM_ROLE}:{target_sid}"]
+    mailbox.send(PM_ROLE, target_sid, message, from_role, from_sid, chain=chain,
+                 **_envelope_kw(subject, kind=kind, prio=prio))
+    pm_effective_kind = mailbox.letter_kind(kind, message)
+    _set_last_wake_status(None, "")
+    wake_for_letter(PM_ROLE, target_sid, label, mailbox.letter_prio(kind, prio),
+                    pm_effective_kind, force_wake=True)
+    return (f"queued to {PM_ROLE} #{target_sid}: [{label}] : {message}"
             + _subject_note(subject, message))
 
 

@@ -880,3 +880,29 @@ def test_default_run_sweep_releases_home_lock_on_timeout_and_flags_lock_held_for
     assert body_disp["ok"] is False
     assert body_disp["lock_held"] is True
 
+
+
+def test_main_starts_and_logs_box_name(tmp_path, monkeypatch, capsys):
+    """main() must reach serve_forever: a renamed argparse dest once crashed it on the log line."""
+    from tools import lunar_gateway_api as gw
+
+    served = []
+
+    class FakeServer:
+        def __init__(self, addr, handler):
+            self.addr = addr
+
+        def serve_forever(self):
+            served.append(self.addr)
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(gw, "ThreadingHTTPServer", FakeServer)
+    rc = gw.main([
+        "--port", "1", "--key-file", str(tmp_path / "key"),
+        "--proposals-db", str(tmp_path / "p.db"), "--coo-box", "box-x",
+    ])
+    assert rc == 0
+    assert served == [("127.0.0.1", 1)]
+    assert "cos=box-x" in capsys.readouterr().err

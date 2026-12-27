@@ -11,8 +11,12 @@ Anything else MUST NOT be sent (`ok=False`, `action="escalate"` to a human admin
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
+from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
+
+import yaml
 
 from lib.care.channels import ACCOUNT_ALIASES, CARE_CHANNELS
 from lib.channel_video_catalog import CANONICAL_CHANNEL_VIDEOS, CHANNEL_HANDLES
@@ -60,6 +64,107 @@ _DETAIL_PROMISE_RE = re.compile(
     r"(?:เดี๋ยว.{0,16}ส่งรายละเอียด|จะส่งรายละเอียด|ส่งรายละเอียด.{0,12}ให้(?:เช็ก|ดู))",
     re.IGNORECASE,
 )
+# Approved policy sentences (COS & CEO Q-20261218-1925-e9cd).
+# Single allowlist so find_unverified_policy_claims never flags approved wording.
+VERIFIED_XM_PAYOUT_LINE = "รีเบตจะเข้า MyWallet อัตโนมัติทุกวัน ประมาณ 8-11 โมง ของการเทรดวันก่อนครับ"
+APPROVED_POLICY_LINES: tuple[str, ...] = (
+    VERIFIED_XM_PAYOUT_LINE,
+    "ถ้าเทรดวันจันทร์ รีเบตจะเข้า MyWallet วันอังคารนะครับ",
+    "ถ้าวันจันทร์เทรดแล้วยังไม่เข้า แจ้งแอดมินได้เลยนะครับ",
+)
+
+# Unverified policy claims (payout/transfer schedule days or SLAs, minimums, fees, conditions).
+# Day claims ONLY trigger when the SAME bubble states a payout/transfer/credit schedule.
+_PAYOUT_VERB_RE = r"(?:เข้า|จ่าย|โอน|คืน|ส่ง|เคลียร์|ตัดรอบ|credit|pay(?:out)?|transfer)"
+_WEEKDAY_CORE_RE = r"(?:วัน)?(?:จันทร์|อังคาร|พุธ|พฤหัส(?:บดี)?|ศุกร์|เสาร์|อาทิตย์)|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
+_POLICY_DAY_RE = re.compile(
+    r"(?:"
+    rf"(?:ทุก|เฉพาะ|รอบ)\s*(?:{_WEEKDAY_CORE_RE})s?"
+    rf"|\b(?:every|on)\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)s?\b"
+    r"|(?:สัปดาห์|อาทิตย์|เดือน)ละ\s*\d*\s*ครั้ง"
+    r"|ทุก(?:สัปดาห์|สิ้นเดือน|ต้นเดือน)"
+    r"|(?:เข้า|จ่าย|โอน|คืน).{0,16}(?:ภายใน|ไม่เกิน)\s*\d+\s*(?:ชั่วโมง|ชม\.?|นาที|วัน(?:ทำการ)?|hours?|days?)"
+    r"|(?:ภายใน|ไม่เกิน)\s*\d+\s*(?:ชั่วโมง|ชม\.?|วันทำการ|hours?|days?).{0,12}(?:เข้า|จ่าย|โอน|คืน)"
+    r")",
+    re.IGNORECASE,
+)
+_POLICY_BARE_DAY_RE = re.compile(rf"(?:{_WEEKDAY_CORE_RE})", re.IGNORECASE)
+_POLICY_MINIMUM_RE = re.compile(
+    r"(?:"
+    r"(?:ไม่มี|ไม่จำกัด|ไม่ต้องมี)\s*ขั้นต่ำ"
+    r"|(?:ฝาก|ถอน|เติม|เปิดพอร์ต|เริ่มต้น)\s*ขั้นต่ำ"
+    r"|ขั้นต่ำ\s*(?:อยู่ที่|ประมาณ|คือ|เพียง|แค่)?\s*\d+"
+    r"|(?:ฝาก|เติม|โอน|ใช้|มี|เริ่ม|เริ่มต้น|เปิด(?:พอร์ต|บัญชี)?)\s*(?:แค่|เพียง|ประมาณ|อย่างน้อย)?\s*\d+(?:\s*[-–]\s*\d+)?\s*(?:ดอล(?:ลาร์)?|usd|บาท|thb|\$|เหรียญ)"
+    r"|\bno\s+minimum(?:\s+deposit|\s+withdrawal)?\b"
+    r"|\bminimum\s+(?:deposit|withdrawal)\b"
+    r")",
+    re.IGNORECASE,
+)
+_POLICY_FEE_RE = re.compile(
+    r"(?:"
+    r"(?:ไม่มี|ไม่เสีย|ไม่หัก|ไม่เก็บ|ไม่ต้องเสีย|ฟรี)\s*ค่าธรรมเนียม"
+    r"|ค่าธรรมเนียม\s*(?:อยู่ที่|ประมาณ|คือ|แค่)?\s*\d+"
+    r"|\b(?:no|zero|free|without)\s+fees?\b"
+    r")",
+    re.IGNORECASE,
+)
+_POLICY_CONDITION_RE = re.compile(
+    r"(?:"
+    r"ต้อง(?:เทรด|ถือออเดอร์|ถือไม้|เปิดออเดอร์|ปิดออเดอร์|ฝาก)\s*(?:อย่างน้อย|ขั้นต่ำ|เกิน|ครบ)\s*\d+"
+    r"|เงื่อนไขคือต้อง\s*(?:เทรด|ถือ|ฝาก|ปิด)"
+    r")",
+    re.IGNORECASE,
+)
+_POLICY_CLAIM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unverified_day", _POLICY_DAY_RE),
+    ("unverified_minimum", _POLICY_MINIMUM_RE),
+    ("unverified_fee", _POLICY_FEE_RE),
+    ("unverified_condition", _POLICY_CONDITION_RE),
+)
+_POLICY_CONTEXT_RE = re.compile(rf"(?:{_PAYOUT_VERB_RE}|รีเบต|รีเบท|rebate|เงินคืน|mywallet|กระเป๋า)", re.IGNORECASE)
+_QUESTION_END_RE = re.compile(r"(?:ไหม|มั้ย|หรือเปล่า|เหรอ|หรอ|\?)\s*(?:ครับ|ค่ะ|คะ|นะ|นะครับ)?\s*$")
+
+
+def _strip_approved_policy_lines(text: str) -> str:
+    out = str(text or "")
+    for line in APPROVED_POLICY_LINES:
+        out = out.replace(line, " ")
+    return out
+
+
+def find_unverified_policy_claims(
+    bubbles: Sequence[str] | str,
+    *,
+    customer_text: str = "",  # kept for signature compat; never skips confirming customer claims
+) -> list[str]:
+    """Detect outbound policy facts (payout day/SLA, minimum, fee, condition) not in approved allowlist."""
+    del customer_text
+    bubble_list = [bubbles] if isinstance(bubbles, str) else [str(b or "") for b in (bubbles or ())]
+    hits: list[str] = []
+    for raw_bubble in bubble_list:
+        bubble = _strip_approved_policy_lines(raw_bubble).strip()
+        if not bubble:
+            continue
+        is_q = bool(_QUESTION_END_RE.search(bubble))
+        has_payout_ctx = bool(_POLICY_CONTEXT_RE.search(bubble)) and bool(re.search(_PAYOUT_VERB_RE, bubble, re.IGNORECASE))
+        for label, pat in _POLICY_CLAIM_PATTERNS:
+            if label == "unverified_minimum" and is_q:
+                continue
+            for m in pat.finditer(bubble):
+                span = " ".join(m.group(0).split())
+                tag = f"{label}:{span}"
+                if tag not in hits:
+                    hits.append(tag)
+        # Bare weekday ("วันอังคาร") only counts when THIS SAME bubble states a payout/transfer schedule.
+        if has_payout_ctx and not is_q:
+            for m in _POLICY_BARE_DAY_RE.finditer(bubble):
+                span = " ".join(m.group(0).split())
+                if re.search(r"ตลาดปิด|วันหยุด|เปิดตลาด", bubble):
+                    continue
+                tag = f"unverified_day:{span}"
+                if tag not in hits and not any(h.startswith("unverified_day:") for h in hits):
+                    hits.append(tag)
+    return hits
 # Words after "code" / "โค้ด" that are normal prose labels, not partner codes.
 _PROSE_CODE_WORDS = frozenset({"mt4", "mt5", "xm", "exness", "usd", "thb", "lot", "lots", "vip", "ib"})
 
@@ -188,6 +293,13 @@ def format_fact_table(channel_slug: str) -> str:
             lines.append(f"  - {u} ({title[:70]})")
     if not tbl.partner_codes and not tbl.links and not tbl.video_urls:
         lines.append("- (ไม่มีรหัสหรือลิงก์สำหรับช่องนี้)")
+    lines.extend([
+        "- Verified policy facts (COS confirmed):",
+        f"  - XM (every channel): {VERIFIED_XM_PAYOUT_LINE}",
+        "  - Exness payout day/hour: NO approved day or hour -> escalate.",
+        "  - Broker unknown on payout day/hour: ask which broker first, state NO day.",
+        "  - Minimum deposit (XM & Exness): NO confirmed source -> ALWAYS escalate (never a number, never 'no minimum').",
+    ])
     return "\n".join(lines) + "\n"
 
 
@@ -284,6 +396,7 @@ def check_outbound_facts(
 
         prev_asked_code = bool(_CODE_PROMPT_TAIL_RE.search(stripped))
 
+    bad_policy_claims = find_unverified_policy_claims(bubble_list, customer_text=customer_text)
     if bad_urls:
         reasons.append(f"unverified_url:{','.join(bad_urls[:3])}")
     if bad_codes:
@@ -291,6 +404,8 @@ def check_outbound_facts(
     if bad_numbers:
         reasons.append(f"unverified_number:{','.join(bad_numbers[:3])}")
 
+    # Live gate safety (CTO review 2026-12-27): report `bad_policy_claims` without changing `ok`
+    # until live logs are reviewed. Replay scorer and apply_lunar_rules enforce them directly.
     ok = not (bad_urls or bad_codes or bad_numbers)
     return {
         "ok": ok,
@@ -299,6 +414,7 @@ def check_outbound_facts(
         "bad_urls": bad_urls,
         "bad_codes": bad_codes,
         "bad_numbers": bad_numbers,
+        "bad_policy_claims": bad_policy_claims,
         "reasons": reasons,
     }
 
@@ -313,3 +429,201 @@ def has_pct_or_rate(text: str) -> bool:
 
 def has_detail_promise(text: str) -> bool:
     return bool(_DETAIL_PROMISE_RE.search(str(text or "")))
+
+
+_LOG = logging.getLogger(__name__)
+OUTBOUND_FACTS_CONFIG_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "care.yaml"
+_HUMAN_AUTHORS = frozenset({"ceo", "cos", "coo", "human"})
+_VALID_MODES = frozenset({"log_only", "enforce"})
+_KNOWN_CHANNELS = frozenset(CARE_CHANNELS)
+
+
+class OutboundFactsBlockedError(ValueError):
+    """Raised when the outbound facts gate blocks a reply from being queued."""
+
+    def __init__(self, reasons: Sequence[str], *, channel: str, row_id: int | str | None = None) -> None:
+        self.reasons = tuple(reasons)
+        self.channel = channel
+        self.row_id = row_id
+        super().__init__(f"outbound_facts_blocked:{','.join(self.reasons)}")
+
+
+def notify_enqueue_blocked(
+    site: str,
+    exc: OutboundFactsBlockedError,
+    *,
+    outbox: Any = None,
+    notify_fn: Any = None,
+    dedupe_key: str | None = None,
+    coo_box: str | None = None,
+) -> bool:
+    """Notify COS once per blocked enqueue (site, channel, sanitized reason only; zero customer text)."""
+    if outbox is not None and dedupe_key:
+        try:
+            if not outbox.set_flag_once(f"outbound_facts_enqueue_alerted:{dedupe_key}", "1"):
+                return False
+        except Exception:  # noqa: BLE001 -- minimal DBs may omit care_state
+            pass
+    reasons_str = ",".join(exc.reasons) or "unknown"
+    body = f"outbound_facts blocked at enqueue site={site} channel={exc.channel} reasons={reasons_str}"
+    try:
+        if notify_fn is not None:
+            notify_fn(body)
+        elif outbox is not None and getattr(outbox, "notify_fn", None) is not None:
+            outbox.notify_fn(body)
+        else:
+            from tools import care_outbox
+
+            if coo_box:
+                care_outbox._letter_to_cos("outbound_facts blocked", body, "blocker", coo_box)
+            else:
+                care_outbox._letter_to_cos("outbound_facts blocked", body, "blocker")
+        return True
+    except Exception as nexc:  # noqa: BLE001 -- never fail a turn due to alert delivery
+        _LOG.warning("outbound_facts enqueue notify failed site=%s err=%s", site, type(nexc).__name__)
+        return False
+
+
+def is_human_author(author: str | None) -> bool:
+    """True for replies written directly by the CEO or COS (logged, never blocked)."""
+    return str(author or "").strip().lower() in _HUMAN_AUTHORS
+
+
+def outbound_facts_mode(config_path: Path | None = None) -> str:
+    """Read the single outbound facts switch from config/care.yaml (default: log_only)."""
+    path = config_path or OUTBOUND_FACTS_CONFIG_PATH
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        section = data.get("outbound_facts_gate") or {}
+        raw = str(section.get("mode") if section.get("mode") is not None else "log_only").strip().lower()
+        if raw in _VALID_MODES:
+            return raw
+        _LOG.warning("outbound_facts invalid config mode=%r; defaulting to log_only", raw)
+        return "log_only"
+    except Exception as exc:  # noqa: BLE001 -- unreadable config falls back to default log_only
+        _LOG.warning("outbound_facts unreadable config (%s); defaulting to log_only", type(exc).__name__)
+        return "log_only"
+
+
+def _sanitize_reasons(reasons: Sequence[str]) -> list[str]:
+    """Keep only category names / exception class names so logs never hold customer text."""
+    out: list[str] = []
+    for raw in reasons or ():
+        s = str(raw or "")
+        if not s:
+            continue
+        if s.startswith("gate_error:"):
+            out.append(s)
+        else:
+            out.append(s.split(":", 1)[0])
+    return out
+
+
+def evaluate_outbound_facts(
+    channel_slug: str,
+    bubbles: Sequence[str] | str,
+    *,
+    customer_text: str = "",
+    allowed_extra_numbers: Sequence[str] = (),
+    row_id: int | str | None = None,
+    author: str | None = None,
+    config_path: Path | None = None,
+    mode: str | None = None,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Fail-closed wrapper around check_outbound_facts enforcing all 5 org rules.
+
+    - Unverified URL/code/number: blocked in enforce mode, logged in log_only mode.
+    - Exception inside the gate or unknown channel: ALWAYS blocked (do not send) for non-human replies.
+    - Human replies (CEO/COS): logged, never blocked.
+    - Logs only channel, reason category, and row_id (zero customer text or names).
+    """
+    eff_mode = mode if mode in _VALID_MODES else outbound_facts_mode(config_path)
+    human = is_human_author(author)
+    log = logger or _LOG
+    fail_closed_err = False
+    try:
+        res = check_outbound_facts(
+            channel_slug,
+            bubbles,
+            customer_text=customer_text,
+            allowed_extra_numbers=allowed_extra_numbers,
+        )
+        raw_ch = str(res.get("channel") or "").strip().lower()
+        safe_channel = raw_ch if raw_ch in _KNOWN_CHANNELS else "unknown"
+        if safe_channel == "unknown":
+            res = {
+                "ok": False,
+                "action": "escalate",
+                "channel": "unknown",
+                "bad_urls": [],
+                "bad_codes": [],
+                "bad_numbers": [],
+                "reasons": ["unknown_channel"],
+            }
+            fail_closed_err = True
+    except ValueError:
+        safe_channel = "unknown"
+        res = {
+            "ok": False,
+            "action": "escalate",
+            "channel": "unknown",
+            "bad_urls": [],
+            "bad_codes": [],
+            "bad_numbers": [],
+            "reasons": ["unknown_channel"],
+        }
+        fail_closed_err = True
+    except Exception as exc:  # noqa: BLE001 -- any gate exception fails closed
+        try:
+            cand = resolve_channel_slug(channel_slug)
+            safe_channel = cand if cand in _KNOWN_CHANNELS else "unknown"
+        except Exception:  # noqa: BLE001
+            safe_channel = "unknown"
+        res = {
+            "ok": False,
+            "action": "escalate",
+            "channel": safe_channel,
+            "bad_urls": [],
+            "bad_codes": [],
+            "bad_numbers": [],
+            "reasons": [f"gate_error:{type(exc).__name__}"],
+        }
+        fail_closed_err = True
+
+    safe_reasons = _sanitize_reasons(res.get("reasons") or ())
+    ok = bool(res.get("ok"))
+    if ok:
+        blocked = False
+        decision_action = "allow"
+    elif human:
+        blocked = False
+        decision_action = "log_only_human"
+    elif fail_closed_err or eff_mode == "enforce":
+        blocked = True
+        decision_action = "escalate"
+    else:
+        blocked = False
+        decision_action = "log_only"
+
+    if not ok:
+        log.warning(
+            "outbound_facts channel=%s row_id=%s mode=%s action=%s blocked=%s human=%s reasons=%s",
+            safe_channel,
+            row_id if row_id is not None else "-",
+            eff_mode,
+            decision_action,
+            blocked,
+            human,
+            ",".join(safe_reasons) or "unknown",
+        )
+
+    return {
+        **res,
+        "channel": safe_channel,
+        "mode": eff_mode,
+        "blocked": blocked,
+        "human": human,
+        "safe_reasons": safe_reasons,
+        "decision_action": decision_action,
+    }

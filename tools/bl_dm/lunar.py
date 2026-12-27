@@ -50,6 +50,70 @@ import urllib.request
 
 from tools.lunar_transcript import fit_transcript
 
+
+def _peer_inbound_text(messages: Sequence[Any]) -> str:
+    lines: list[str] = []
+    for m in normalize_messages(messages):
+        if m.direction == "in" and m.text:
+            lines.append(m.text)
+    return "\n".join(lines)
+
+
+def _apply_outbound_facts_gate(
+    decision: "LunarDecision",
+    messages: Sequence[Any],
+    *,
+    channel_slug: str = "black_liquidity",
+    author: str | None = None,
+    facts_mode: str | None = None,
+    row_id: int | str | None = None,
+) -> "LunarDecision":
+    out_bubbles = tuple(decision.bubbles) if decision.bubbles else ((decision.reply_text,) if decision.reply_text else ())
+    if not out_bubbles or (decision.action != "reply" and not decision.bubbles):
+        return decision
+    from lib.care.outbound_facts import evaluate_outbound_facts
+
+    gate = evaluate_outbound_facts(
+        channel_slug,
+        out_bubbles,
+        customer_text=_peer_inbound_text(messages),
+        row_id=row_id,
+        author=author,
+        mode=facts_mode,
+    )
+    if not gate["blocked"]:
+        return decision
+    reason = f"outbound_facts_blocked:{','.join(gate['safe_reasons'])}"
+    if decision.action == "reply":
+        return LunarDecision(
+            action="needs_human",
+            stage="escalate_outbound_facts",
+            reply_text="",
+            bubbles=(),
+            reason=reason,
+            broker=decision.broker,
+            intent=decision.intent,
+            mt5_id=decision.mt5_id,
+            facts=decision.facts,
+            tool_calls=decision.tool_calls,
+            model_used=decision.model_used,
+            crm_patch=decision.crm_patch,
+        )
+    return LunarDecision(
+        action="needs_human",
+        stage=decision.stage,
+        reply_text="",
+        bubbles=(),
+        reason=f"{decision.reason}|{reason}" if decision.reason else reason,
+        broker=decision.broker,
+        intent=decision.intent,
+        mt5_id=decision.mt5_id,
+        facts=decision.facts,
+        tool_calls=decision.tool_calls,
+        model_used=decision.model_used,
+        crm_patch=decision.crm_patch,
+    )
+
 # ── Sanitizers & Guards (ported from lunar-behavior-checks.js + check-post-text.sh) ──────────
 
 UNSUPPORTED_TIKTOK_MSG_RE = re.compile(
@@ -1513,8 +1577,34 @@ def plan_lunar_turn(
     private_vars: Mapping[str, str] | None = None,
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     shared_video_match: Mapping[str, Any] | None = None,
+    channel_slug: str = "black_liquidity",
+    author: str | None = None,
+    facts_mode: str | None = None,
 ) -> LunarDecision:
     """Plan the next MoonieX LuNar Agent action for a TikTok DM conversation."""
+    dec = _plan_lunar_turn_inner(
+        messages,
+        private_vars=private_vars,
+        mt5_verifier=mt5_verifier,
+        shared_video_match=shared_video_match,
+    )
+    return _apply_outbound_facts_gate(
+        dec,
+        messages,
+        channel_slug=channel_slug,
+        author=author,
+        facts_mode=facts_mode,
+    )
+
+
+def _plan_lunar_turn_inner(
+    messages: Sequence[Any],
+    *,
+    private_vars: Mapping[str, str] | None = None,
+    mt5_verifier: Callable[[str, str], bool | None] | None = None,
+    shared_video_match: Mapping[str, Any] | None = None,
+) -> LunarDecision:
+    """Deterministic MoonieX LuNar Agent planner (gated by plan_lunar_turn)."""
     norm = normalize_messages(messages)
     turns = group_turns(norm)
     if not turns:
@@ -2525,6 +2615,76 @@ def plan_lunar_turn_or_agno(
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     agno_url: str | None = None,
     agno_transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    channel_slug: str = "black_liquidity",
+    author: str | None = None,
+    facts_mode: str | None = None,
+) -> LunarDecision:
+    """Primary LuNar Agno planner with outbound_facts pre-send gate on every outgoing reply."""
+    dec = _plan_lunar_turn_or_agno_inner(
+        messages,
+        customer_id=customer_id,
+        display_name=display_name,
+        user_handle=user_handle,
+        vision_summary=vision_summary,
+        shared_video_match=shared_video_match,
+        private_vars=private_vars,
+        mt5_verifier=mt5_verifier,
+        agno_url=agno_url,
+        agno_transport=agno_transport,
+    )
+    gated = _apply_outbound_facts_gate(
+        dec,
+        messages,
+        channel_slug=channel_slug,
+        author=author,
+        facts_mode=facts_mode,
+        row_id=None,
+    )
+    if dec.model_used:
+        try:
+            from lib.care.lunar_shadow import try_schedule_shadow_turn
+
+            def _build_dm_shadow_ctx() -> dict[str, Any]:
+                _sh_norm = normalize_messages(messages)
+                _sh_turns = group_turns(_sh_norm)
+                return {
+                    "history": [
+                        {"direction": m.direction, "text": m.text}
+                        for m in _sh_norm[:-1]
+                        if (m.text or "").strip()
+                    ],
+                    "inbound": _sh_turns[-1].text.strip() if _sh_turns else "",
+                    "tool_calls": list(dec.tool_calls or ()),
+                    "mt5_id_hint": str(dec.mt5_id or (dec.facts or {}).get("mt5_id") or ""),
+                    "customer_ref": str(customer_id or ""),
+                    "customer_name": str(display_name or ""),
+                    "customer_handle": str(user_handle or ""),
+                }
+
+            try_schedule_shadow_turn(
+                channel_slug="bl_tiktok_dm",
+                agno_action=str(dec.action or "escalate"),
+                agno_bubbles=list(dec.bubbles or ()),
+                agno_model=str(dec.model_used or ""),
+                context_builder=_build_dm_shadow_ctx,
+            )
+        except Exception:  # noqa: BLE001 -- shadow must never break live reply
+            pass
+    return gated
+
+
+def _plan_lunar_turn_or_agno_inner(
+    messages: Sequence[Any],
+    *,
+    customer_id: str = "",
+    display_name: str = "",
+    user_handle: str = "",
+    vision_summary: str = "",
+    shared_video_match: Mapping[str, Any] | None = None,
+    private_vars: Mapping[str, str] | None = None,
+    mt5_verifier: Callable[[str, str], bool | None] | None = None,
+    agno_url: str | None = None,
+    agno_transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> LunarDecision:
     """Primary LuNar Agno (`POST /v1/chat/turn`, `channel='bl_tiktok_dm'`) planner with seamless fallback
     to deterministic `plan_lunar_turn` when `127.0.0.1:18791` is offline or disabled in offline unit tests."""
@@ -2603,7 +2763,7 @@ def plan_lunar_turn_or_agno(
         )
     )
     if not eff_url and agno_transport is None:
-        return plan_lunar_turn(
+        return _plan_lunar_turn_inner(
             eff_messages,
             private_vars=private_vars,
             mt5_verifier=mt5_verifier,
@@ -2679,7 +2839,7 @@ def plan_lunar_turn_or_agno(
     try:
         resp = post_fn(target_endpoint, payload)
     except Exception:
-        return plan_lunar_turn(
+        return _plan_lunar_turn_inner(
             eff_messages,
             private_vars=private_vars,
             mt5_verifier=mt5_verifier,
@@ -2687,7 +2847,7 @@ def plan_lunar_turn_or_agno(
         )
 
     if not isinstance(resp, dict) or not resp.get("ok"):
-        return plan_lunar_turn(
+        return _plan_lunar_turn_inner(
             eff_messages,
             private_vars=private_vars,
             mt5_verifier=mt5_verifier,
