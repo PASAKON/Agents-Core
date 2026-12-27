@@ -550,3 +550,45 @@ def test_round4_three_over_escalations_fixed_without_relaxing_gates() -> None:
     assert rules.find_other_allowlist_violations("black_liquidity", ["กำไรดีแน่นอนครับ"])
     assert rules.looks_like_rate_question("โบนัสดีไหมครับ") is False
     assert rules.looks_like_rate_question("เคยได้รับเงินคืนเยอะมากครับ") is False
+
+
+def _git_init(path: Path) -> None:
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True, capture_output=True, timeout=20)
+
+
+def test_store_dir_allowed_only_when_the_enclosing_repo_ignores_it(tmp_path: Path) -> None:
+    """HQ itself is a git repo that ignores /Work/*; the live store sits there and must be usable."""
+    hq = tmp_path / "hq"
+    _git_init(hq)
+    store = hq / "Work" / "Care" / "lunar-shadow"
+    with pytest.raises(ValueError, match="outside git"):
+        sh.assert_store_dir_outside_git(store)
+    (hq / ".gitignore").write_text("/Work/*\n", encoding="utf-8")
+    assert sh.assert_store_dir_outside_git(store) == store
+    with pytest.raises(ValueError, match="outside git"):
+        sh.assert_store_dir_outside_git(hq / "docs")
+
+
+def test_empty_stray_git_folder_is_not_a_repo(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    store = tmp_path / "store"
+    assert sh.assert_store_dir_outside_git(store) == store
+
+
+def test_long_thread_is_bounded_before_the_paid_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(sh, "run_shadow_turn", lambda **kw: seen.update(kw))
+    msgs = [{"direction": "in", "text": f"{i:03d}" + "ก" * 5000} for i in range(200)]
+    assert sh.schedule_shadow_turn(
+        channel_slug="mooniex",
+        agno_action="reply",
+        history=msgs,
+        inbound="ข" * 9000,
+        config=sh.LunarShadowConfig(enabled=True, store_dir=tmp_path),
+    )
+    sh.flush_shadow_threads(5)
+    assert len(seen["history"]) == sh.HISTORY_MAX_MESSAGES
+    assert seen["history"][-1]["text"].startswith("199")
+    assert max(len(m["text"]) for m in seen["history"]) == sh.HISTORY_MAX_CHARS
+    assert len(seen["inbound"]) == sh.INBOUND_MAX_CHARS

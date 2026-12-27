@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import random
 import re
+import subprocess
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -60,6 +61,10 @@ DEFAULT_RETENTION_DAYS = 14
 DEFAULT_TIMEOUT_S = 15.0
 COMPACT_SKILL_MAX_CHARS = 4500
 SNIPPET_MAX_CHARS = 300
+# Live threads can be very long; the replay cases are short, so these limits leave Round 4 prompts unchanged.
+HISTORY_MAX_MESSAGES = 16
+HISTORY_MAX_CHARS = 400
+INBOUND_MAX_CHARS = 800
 SAMPLE_RATE_MATCH = 0.10
 
 # Published gemini-3-flash-preview list pricing (USD per 1M tokens, verified 2026-12-27).
@@ -161,9 +166,25 @@ def _is_inside_git(path: Path) -> bool:
     except ValueError:
         pass
     for parent in (resolved, *resolved.parents):
-        if (parent / ".git").exists():
-            return True
+        git = parent / ".git"
+        # A worktree has a .git file; a real repo has .git/HEAD. An empty stray `.git` folder is not a repo.
+        if git.is_file() or (git / "HEAD").is_file():
+            return not _git_ignores(parent, resolved)
     return False
+
+
+def _git_ignores(repo: Path, path: Path) -> bool:
+    """True only when git itself says files in `path` are ignored (e.g. HQ's `/Work/*`). Any doubt = False."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo), "check-ignore", "-q", "--", str(path / "shadow-2000-01-01.jsonl")],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0
 
 
 def assert_store_dir_outside_git(store_dir: Path) -> Path:
@@ -973,8 +994,8 @@ def schedule_shadow_turn(
         if not cfg.enabled:
             return False
         hist_copy = [
-            {"direction": str(m.get("direction") or "in"), "text": str(m.get("text") or "")}
-            for m in (history or ())
+            {"direction": str(m.get("direction") or "in"), "text": str(m.get("text") or "")[:HISTORY_MAX_CHARS]}
+            for m in list(history or ())[-HISTORY_MAX_MESSAGES:]
             if isinstance(m, Mapping)
         ]
         bubbles_copy = [str(b) for b in (agno_bubbles or ())]
@@ -988,7 +1009,7 @@ def schedule_shadow_turn(
                 agno_bubbles=bubbles_copy,
                 agno_model=agno_model,
                 history=hist_copy,
-                inbound=str(inbound or ""),
+                inbound=str(inbound or "")[:INBOUND_MAX_CHARS],
                 broker_result=broker_copy,
                 tool_calls=tools_copy,
                 mt5_id_hint=str(mt5_id_hint or ""),
