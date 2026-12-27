@@ -95,3 +95,10 @@ def test_cli_json_and_text(monkeypatch, capsys, tmp_path):
     assert payload["available"] is False
     assert host_top.main([]) == 0
     assert "unavailable" in capsys.readouterr().out
+
+
+def test_clevel_rooms_get_a_readable_name():
+    assert host_top.scope_to_project("org-cmo-e785343f.scope") == "room-cmo"
+    assert host_top.scope_to_project("org-paseo-coo-4da7cfa6.scope") == "room-cos"
+    assert host_top.scope_to_project("mooniex-paseo.service") == "paseo"
+    assert host_top.scope_to_project("org-coo-dispatch.service") == "org-coo"

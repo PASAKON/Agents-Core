@@ -31,7 +31,11 @@ SCOPE_PROJECTS: dict[str, str] = {
     "org-lunar-gateway.service": "mooniex-lunar",
     "org-coo-dispatch.service": "org-coo",
     "org-join.service": "org-join",
+    "mooniex-paseo.service": "paseo",
 }
+
+# One scope per C-level room: org-cmo-….scope, org-paseo-coo-….scope ("coo" is the old id of the COS).
+_ROOM_RE = re.compile(r"^org-(?:paseo-)?(cto|cmo|cos|coo|cfo|cgo)-.+\.scope$")
 
 _PREFIX_PROJECTS: tuple[tuple[str, str], ...] = (
     ("org-console", "mooniex-console"),
@@ -56,6 +60,9 @@ def scope_to_project(scope: str, project_map: dict[str, str] | None = None) -> s
         return SCOPE_PROJECTS[scope]
     if _TMUX_SCOPE_RE.match(scope):
         return "sessions"
+    room = _ROOM_RE.match(scope)
+    if room:
+        return "room-" + {"coo": "cos"}.get(room.group(1), room.group(1))
     for prefix, project in _PREFIX_PROJECTS:
         if scope.startswith(prefix):
             return project
@@ -227,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--top", type=int, default=DEFAULT_TOP)
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S)
     args = parser.parse_args(argv)
-    report = collect(interval_s=args.interval, top=args.top)
+    report = collect(cgroup_root=CGROUP_ROOT, interval_s=args.interval, top=args.top)
     if args.json:
         print(json.dumps(report, allow_nan=False))
     else:
