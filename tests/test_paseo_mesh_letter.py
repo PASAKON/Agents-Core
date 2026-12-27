@@ -118,5 +118,5 @@ def test_another_lane_or_a_switched_off_mesh_cannot_send(contabo, monkeypatch):
     with pytest.raises(PermissionError, match="own lane"):
         send_to_cxo.send(f"{PH}-{SID}", "x")
     monkeypatch.setenv("ORG_MESH_DISPATCH", "0")
-    with pytest.raises(ValueError, match="no live Project Head"):
+    with pytest.raises(ValueError, match="ORG_MESH_DISPATCH is not set"):
         send_to_cxo.send(f"{PH}-{SID}", "x")
