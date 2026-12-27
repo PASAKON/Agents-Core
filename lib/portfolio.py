@@ -1058,16 +1058,19 @@ def _is_pg_conn(c) -> bool:
     return "psycopg" in mod or "db_pg" in mod
 
 
-def _host_missing_table_error(exc: Exception, table: str) -> bool:
+def _host_missing_table_error(exc: Exception) -> bool:
+    """True ONLY when the error means a table/relation does not exist (never permission/connection)."""
+    if type(exc).__name__ == "UndefinedTable":
+        return True
+    if getattr(exc, "sqlstate", None) == "42P01":
+        return True
     msg = str(exc).lower()
-    return (
-        type(exc).__name__ in ("UndefinedTable", "OperationalError", "ProgrammingError")
-        or "no such table" in msg
-        or table in msg
-    )
+    if "no such table:" in msg:
+        return True
+    return "relation " in msg and "does not exist" in msg
 
 
-def _safe_host_query(conn, savepoint: str, table: str, sql: str, params=()) -> list[dict]:
+def _safe_host_query(conn, savepoint: str, sql: str, params=()) -> list[dict]:
     try:
         with _tx(conn) as c:
             use_sp = conn is not None and _is_pg_conn(c)
@@ -1084,11 +1087,11 @@ def _safe_host_query(conn, savepoint: str, table: str, sql: str, params=()) -> l
                         c.execute(f"RELEASE SAVEPOINT {savepoint}")
                     except Exception:
                         pass
-                if _host_missing_table_error(exc, table):
+                if _host_missing_table_error(exc):
                     return []
                 raise
     except Exception as exc:
-        if _host_missing_table_error(exc, table):
+        if _host_missing_table_error(exc):
             return []
         raise
     out: list[dict] = []
@@ -1100,7 +1103,9 @@ def _safe_host_query(conn, savepoint: str, table: str, sql: str, params=()) -> l
 
 def _host_highest_fill_pct(row: dict, load_per_core: float | None,
                            free_ram_gb: float | None, free_disk_gb: float | None) -> float | None:
-    """Highest used % from readings already stored on the hub row (never invents totals)."""
+    """Highest used % using tools.host_fill.sensors(); None unless RAM, CPU and disk are ALL known."""
+    from tools import host_fill
+
     cfg = row.get("config_json")
     if isinstance(cfg, str):
         try:
@@ -1110,21 +1115,21 @@ def _host_highest_fill_pct(row: dict, load_per_core: float | None,
     if not isinstance(cfg, dict):
         cfg = {}
 
-    def _total(key: str) -> float | None:
+    def _opt(key: str) -> float | None:
         return _finite_nonneg(row.get(key)) if row.get(key) is not None else _finite_nonneg(cfg.get(key))
 
-    pcts: list[float] = []
-    if load_per_core is not None:
-        pcts.append(load_per_core * 100.0)
-    ram_total = _total("ram_total_gb")
-    if free_ram_gb is not None and ram_total is not None and ram_total > 0 and free_ram_gb <= ram_total:
-        pcts.append(100.0 * (1.0 - free_ram_gb / ram_total))
-    disk_total = _total("disk_total_gb")
-    if free_disk_gb is not None and disk_total is not None and disk_total > 0 and free_disk_gb <= disk_total:
-        pcts.append(100.0 * (1.0 - free_disk_gb / disk_total))
-    if not pcts:
+    facts = {
+        "ram_free_gb": free_ram_gb,
+        "ram_total_gb": _opt("ram_total_gb"),
+        "free_gb": free_disk_gb,
+        "disk_total_gb": _opt("disk_total_gb"),
+        "cpu_pct": _opt("cpu_pct"),
+        "load_per_core": load_per_core,
+    }
+    values = host_fill.sensors(facts)
+    if set(values) != {"ram", "cpu", "disk"}:
         return None
-    return min(999.0, round(max(pcts), 1))
+    return min(999.0, round(max(values.values()), 1))
 
 
 def _host_strip_block(now: datetime, *, conn=None) -> dict:
@@ -1132,12 +1137,16 @@ def _host_strip_block(now: datetime, *, conn=None) -> dict:
 
     Reads only `hosts` and `job_resource_samples` already stored in the hub.
     Never triggers a mesh probe, never calls an AI model, never reads customer data.
-    Readings older than HOST_STALE_S (600 s) or future-skewed beyond HOST_FUTURE_SKEW_S
-    are marked `stale: True`.
+    Hosts with status `left` are excluded. Readings older than HOST_STALE_S (600 s)
+    or future-skewed beyond HOST_FUTURE_SKEW_S are marked `stale: True`.
+    `highest_fill_pct` is `None` unless RAM, CPU and disk used % are all known.
     """
-    host_rows = _safe_host_query(conn, "host_strip_hosts_probe", "hosts", "SELECT * FROM hosts ORDER BY host")
+    host_rows = _safe_host_query(conn, "host_strip_hosts_probe", "SELECT * FROM hosts ORDER BY host")
     by_host: dict[str, dict] = {}
     for r in host_rows:
+        status = str(r.get("status") or "").strip().lower()
+        if status == "left":
+            continue
         name = _wire_host(str(r.get("host") or "").strip().lower())
         if name is not None:
             by_host[name] = r
@@ -1146,7 +1155,6 @@ def _host_strip_block(now: datetime, *, conn=None) -> dict:
     sample_rows = _safe_host_query(
         conn,
         "host_strip_samples_probe",
-        "job_resource_samples",
         "SELECT host, project, MAX(peak_ram_gb) AS ram_gb "
         "FROM job_resource_samples "
         "WHERE peak_ram_gb IS NOT NULL AND TRIM(project) <> '' AND sampled_at >= ? "
