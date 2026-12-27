@@ -23,6 +23,8 @@
     "key_source": { "enum": ["project", "hand", "derived"] },
     "clock_fps": { "const": 30 },
     "duration_s": { "type": "number", "minimum": 0 },
+    "source_duration_s": { "type": "number", "minimum": 0 },
+    "transcript_duration_s": { "type": "number", "minimum": 0 },
     "source_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "runtime_min": { "type": "number", "minimum": 0 },
     "notes": { "type": "string" },

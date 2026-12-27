@@ -110,25 +110,28 @@ def union_duration(segs):
     return total + (cur1 - cur0)
 
 
-def run_one(model_name, compute_type, vad_filter, audio, dur_s, label):
+def run_one(model_name, compute_type, vad_filter, audio, dur_s, label, initial_prompt=None):
     from faster_whisper import WhisperModel
     min_ram = 4.0 if "large" in model_name else 3.0
     ok, note = host_gate(label, min_ram_gb=min_ram)
     if not ok:
         return {"label": label, "model": model_name, "compute_type": compute_type,
-                "vad_filter": vad_filter, "ok": False, "error": f"gate_blocked: {note}"}
+                "vad_filter": vad_filter, "initial_prompt": initial_prompt,
+                "ok": False, "error": f"gate_blocked: {note}"}
     t0 = time.monotonic()
-    print(f"[start {label}] model={model_name} compute={compute_type} vad={vad_filter}", flush=True)
+    print(f"[start {label}] model={model_name} compute={compute_type} vad={vad_filter} prompt={bool(initial_prompt)}", flush=True)
     model = WhisperModel(model_name, device="cpu", compute_type=compute_type, cpu_threads=4)
     load_min = (time.monotonic() - t0) / 60.0
     t1 = time.monotonic()
-    segments, _info = model.transcribe(
-        audio,
+    kwargs = dict(
         language="th",
         vad_filter=vad_filter,
         beam_size=5,
         word_timestamps=False,
     )
+    if initial_prompt:
+        kwargs["initial_prompt"] = initial_prompt
+    segments, _info = model.transcribe(audio, **kwargs)
     segs = []
     for s in segments:
         txt = (s.text or "").strip()
@@ -146,6 +149,7 @@ def run_one(model_name, compute_type, vad_filter, audio, dur_s, label):
         "model": model_name,
         "compute_type": compute_type,
         "vad_filter": vad_filter,
+        "initial_prompt": initial_prompt,
         "ok": True,
         "duration_s": round(dur_s, 3),
         "speech_s": round(cov_s, 3),
@@ -169,6 +173,8 @@ def main():
 
     # Read optional winner override or evaluate all 3 on S2
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
+    prompt_file = BENCH / "initial_prompt.txt"
+    initial_prompt = prompt_file.read_text(encoding="utf-8").strip() if prompt_file.is_file() else None
     out_path = BENCH / f"out_{mode}.json"
     if mode == "s2":
         configs = [
@@ -179,15 +185,20 @@ def main():
         results = []
         for label, mname, ctype, vad in configs:
             try:
-                results.append(run_one(mname, ctype, vad, a2, d2, label))
+                results.append(run_one(mname, ctype, vad, a2, d2, label, initial_prompt=initial_prompt))
             except Exception as exc:
                 results.append({"label": label, "model": mname, "compute_type": ctype,
                                 "vad_filter": vad, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
         out_path.write_text(json.dumps({"s2": results}, ensure_ascii=False, indent=2), encoding="utf-8")
     elif mode == "s3":
         mname, ctype, vad = sys.argv[2], sys.argv[3], sys.argv[4].lower() == "true"
-        res = run_one(mname, ctype, vad, a3, d3, f"s3_{mname}_{'vad_on' if vad else 'vad_off'}")
+        res = run_one(mname, ctype, vad, a3, d3, f"s3_{mname}_{'vad_on' if vad else 'vad_off'}", initial_prompt=initial_prompt)
         out_path.write_text(json.dumps({"s3": res}, ensure_ascii=False, indent=2), encoding="utf-8")
+    elif mode == "glossary":
+        mname, ctype, vad = sys.argv[2], sys.argv[3], sys.argv[4].lower() == "true"
+        s2_res = run_one(mname, ctype, vad, a2, d2, f"s2_{mname}_prompt", initial_prompt=initial_prompt)
+        s3_res = run_one(mname, ctype, vad, a3, d3, f"s3_{mname}_prompt", initial_prompt=initial_prompt)
+        out_path.write_text(json.dumps({"s2": s2_res, "s3": s3_res}, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"[saved] {out_path}", flush=True)
 
 
@@ -273,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--s3", type=Path, required=True)
     ap.add_argument("--script-tsv", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--initial-prompt", type=str, default=None, help="Optional Whisper initial_prompt glossary")
+    ap.add_argument("--glossary-only", action="store_true", help="Run only large-v3 int8 vad=False with initial_prompt on S2 + S3")
     args = ap.parse_args(argv)
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -282,18 +295,52 @@ def main(argv: list[str] | None = None) -> int:
         tmp = Path(td)
         worker_py = tmp / "worker.py"
         worker_py.write_text(REMOTE_WORKER, encoding="utf-8")
+        prompt_file = tmp / "initial_prompt.txt"
 
         # 1) Create isolated speech_bench subfolder inside existing g1-cpu-proof (leave venv/caches untouched).
         r = _run_ssh(f'if not exist "{WINBOX_BENCH}" mkdir "{WINBOX_BENCH}"', timeout=60)
         if r.returncode != 0:
             sys.exit(f"STOP: failed to mkdir {WINBOX_BENCH}")
 
-        # 2) Copy worker + S2/S3 clips into speech_bench
+        # 2) Copy worker + S2/S3 clips (and optional initial_prompt.txt) into speech_bench
         win_dir_scp = f"{WINBOX_HOST}:C:/Users/passg/g1-cpu-proof/speech_bench/"
-        for src, dst_name in [(worker_py, "worker.py"), (args.s2, "S2.mp4"), (args.s3, "S3.mp4")]:
+        uploads = [(worker_py, "worker.py"), (args.s2, "S2.mp4"), (args.s3, "S3.mp4")]
+        if args.initial_prompt:
+            prompt_file.write_text(args.initial_prompt.strip(), encoding="utf-8")
+            uploads.append((prompt_file, "initial_prompt.txt"))
+        else:
+            _run_ssh(f'del /Q "{WINBOX_BENCH}\\initial_prompt.txt" 2>nul', timeout=60)
+        for src, dst_name in uploads:
             rc = _run_scp(str(src), win_dir_scp + dst_name)
             if rc.returncode != 0:
                 sys.exit(f"STOP: scp failed for {dst_name}")
+
+        if args.glossary_only:
+            rg = _run_ssh(
+                f'set PYTHONUTF8=1&& "{WINBOX_PY}" "{WINBOX_BENCH}\\worker.py" glossary large-v3 int8 false',
+                timeout=2400,
+            )
+            _run_ssh(f'del /Q "{WINBOX_BENCH}\\S2.mp4" "{WINBOX_BENCH}\\S3.mp4" "{WINBOX_BENCH}\\initial_prompt.txt" 2>nul', timeout=60)
+            if rg.returncode != 0:
+                sys.exit(f"STOP: winbox glossary run failed rc={rg.returncode}")
+            local_g = tmp / "out_glossary.json"
+            if _run_scp(win_dir_scp + "out_glossary.json", str(local_g)).returncode != 0:
+                sys.exit("STOP: scp out_glossary.json failed")
+            raw_g = json.loads(local_g.read_text(encoding="utf-8"))
+            s2_scored_g = score_s2_speech(raw_g["s2"], ref_raw)
+            s3_res_g = raw_g["s3"]
+            report = {
+                "winbox_venv": WINBOX_PY,
+                "initial_prompt": args.initial_prompt,
+                "s2_glossary": s2_scored_g,
+                "s3_glossary": s3_res_g,
+            }
+            out_file = args.out / "glossary_results.json"
+            out_file.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(f"S2 glossary: cov={s2_scored_g.get('coverage_pct')}% CER_norm={s2_scored_g.get('cer_norm_pct')}% CER_raw={s2_scored_g.get('cer_raw_pct')}% seq={s2_scored_g.get('seq_score_pct')}% time={s2_scored_g.get('runtime_min')}m", flush=True)
+            print(f"S3 glossary: cov={s3_res_g.get('coverage_pct')}% time={s3_res_g.get('runtime_min')}m segs={s3_res_g.get('seg_count')}", flush=True)
+            print(f"Saved: {out_file}", flush=True)
+            return 0
 
         # 3) Run S2 3-setting benchmark on winbox CPU
         r2 = _run_ssh(f'set PYTHONUTF8=1&& "{WINBOX_PY}" "{WINBOX_BENCH}\\worker.py" s2', timeout=1500)

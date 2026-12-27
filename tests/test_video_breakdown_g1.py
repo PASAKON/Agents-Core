@@ -224,12 +224,48 @@ def test_clean_ocr_text_and_shot_summary_tsv():
     )
     ss = g1.render_shot_summary_tsv(rec)
     rows = ss.strip().splitlines()
-    assert rows[0] == "shot\tstart\tend\tdur\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"
+    assert rows[0] == "shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"
     assert len(rows) == 3  # header + 2 shots
-    assert "not measured" in rows[1]
+    assert "\tnot measured\t" in rows[1]
     assert "black" not in rows[1]
     assert "เฉลยความจริงเรื่องรีเบต" in rows[1]
     assert "พอร์ตแตกเคลมไม่ได้" in rows[2]
+
+
+def test_shot_summary_wire_speech_duration_guard_and_drop_pts():
+    rec = _base_rec(
+        "S2", "A_t4b", duration_s=10.0,
+        measured=["cuts", "text", "sfx_beats"],
+        cuts=[4.0],
+        text=[{"start_s": 0.0, "end_s": 10.0, "text": "ทดสอบ"}],
+        sfx_beats={"beats_s": [1.0], "sfx_s": [2.0]},
+    )
+    # 1. merge_whisper_transcript wires speech and passes within ±2s
+    merged = g1.merge_whisper_transcript(
+        rec,
+        [{"start_s": 0.5, "end_s": 3.5, "text": "ช่วงแรก"}, {"start_s": 4.5, "end_s": 9.0, "text": "ช่วงสอง"}],
+        source_duration_s=10.4,
+    )
+    g1.validate_record(merged)
+    assert "speech" in merged["measured_parts"]
+    assert merged["transcript_duration_s"] == 10.4
+
+    # 2. drop_pts calculated from per-second retention curve when provided
+    ret = {0: 100.0, 1: 95.0, 2: 90.0, 3: 85.0, 4: 80.0, 5: 75.0, 6: 70.0, 7: 65.0, 8: 62.0, 9: 60.0}
+    tsv = g1.render_shot_summary_tsv(merged, retention_by_sec=ret)
+    rows = tsv.strip().splitlines()
+    assert rows[1].split("\t")[4] == "15.0"  # sec 0 (100) -> sec 3 (85)
+    assert rows[2].split("\t")[4] == "20.0"  # sec 4 (80) -> sec 9 (60)
+    assert "ช่วงแรก" in rows[1] and "ช่วงสอง" in rows[2]
+
+    # 3. duration_match guard fails loudly on > 2.0s mismatch
+    with pytest.raises(ValueError, match="duration_match"):
+        g1.merge_whisper_transcript(rec, [], source_duration_s=12.5)
+    with pytest.raises(ValueError, match="duration_match"):
+        g1.render_shot_summary_tsv(merged, expected_duration_s=13.0)
+    bad = dict(merged, transcript_duration_s=15.0)
+    with pytest.raises(ValueError, match="duration_match"):
+        g1.render_shot_summary_tsv(bad)
 
 
 @pytest.mark.parametrize("sub_y0,sub_y1", [(0.70, 0.78), (0.18, 0.26)])
@@ -296,3 +332,8 @@ def test_g1_whisper_winbox_helpers_and_remote_syntax(tmp_path: Path):
 def test_g1_ocr_winbox_remote_syntax():
     from tools import g1_ocr_winbox as ow
     compile(ow.REMOTE_WORKER, "ocr_worker.py", "exec")
+
+
+def test_g1_transnet_winbox_remote_syntax():
+    from tools import g1_transnet_winbox as tw
+    compile(tw.REMOTE_WORKER, "transnet_worker.py", "exec")

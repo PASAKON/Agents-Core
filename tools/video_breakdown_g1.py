@@ -486,15 +486,82 @@ def clean_ocr_text(
     return merged
 
 
+def check_duration_match(
+    actual_duration_s: float,
+    expected_duration_s: float,
+    *,
+    tol_s: float = 2.0,
+    label: str = "duration_match",
+) -> None:
+    """Fail loudly if two durations disagree by more than `tol_s` seconds."""
+    diff = abs(float(actual_duration_s) - float(expected_duration_s))
+    if diff > tol_s:
+        raise ValueError(
+            f"{label} failed: actual={float(actual_duration_s):.3f}s vs "
+            f"expected={float(expected_duration_s):.3f}s (diff={diff:.3f}s > {tol_s:.1f}s)"
+        )
+
+
+def merge_whisper_transcript(
+    record: dict[str, Any],
+    segments: list[dict[str, Any]],
+    *,
+    source_duration_s: float | None = None,
+    duration_tol_s: float = 2.0,
+) -> dict[str, Any]:
+    """Return a copy of `record` with Whisper transcript segments wired into `speech`."""
+    rec_dur = float(record.get("duration_s") or 0.0)
+    if source_duration_s is not None:
+        check_duration_match(rec_dur, source_duration_s, tol_s=duration_tol_s, label="transcript duration_match")
+    out = dict(record)
+    out["speech"] = [
+        {
+            "start_s": round(float(s["start_s"]), 3),
+            "end_s": round(float(s["end_s"]), 3),
+            "text": str(s.get("text") or "").strip(),
+            "lang": str(s.get("lang") or "th"),
+        }
+        for s in (segments or [])
+    ]
+    measured = list(out.get("measured_parts") or [])
+    if "speech" not in measured:
+        measured.append("speech")
+    out["measured_parts"] = measured
+    if source_duration_s is not None:
+        out["transcript_duration_s"] = round(float(source_duration_s), 3)
+    return out
+
+
 def render_shot_summary_tsv(
     record: dict[str, Any],
     *,
     clean_text: bool = True,
     max_ocr_chars: int = 140,
+    expected_duration_s: float | None = None,
+    duration_tol_s: float = 2.0,
+    retention_by_sec: dict[int, float] | list[float] | None = None,
 ) -> str:
-    """Compact 1-row-per-shot TSV — primary CMO/CGO Read file (much smaller than per_second.tsv)."""
+    """Compact 1-row-per-shot TSV — primary CMO/CGO Read file (much smaller than per_second.tsv).
+
+    Enforces `duration_match` (±`duration_tol_s` s) when `expected_duration_s`,
+    `record['source_duration_s']`, or `record['transcript_duration_s']` is present;
+    mismatches raise ValueError loudly rather than emitting a misaligned table.
+    """
     measured = set(record.get("measured_parts") or [])
     dur = float(record.get("duration_s") or 0.0)
+    if expected_duration_s is not None:
+        check_duration_match(dur, expected_duration_s, tol_s=duration_tol_s, label="shot-summary duration_match")
+    for dk in ("source_duration_s", "transcript_duration_s"):
+        if record.get(dk) is not None:
+            check_duration_match(dur, float(record[dk]), tol_s=duration_tol_s, label=f"shot-summary {dk} duration_match")
+
+    ret_src = retention_by_sec if retention_by_sec is not None else record.get("retention_by_sec")
+    ret_map: dict[int, float] | None = None
+    if isinstance(ret_src, dict):
+        ret_map = {int(k): float(v) for k, v in ret_src.items()}
+    elif isinstance(ret_src, list) and ret_src:
+        ret_map = {i: float(v) for i, v in enumerate(ret_src)}
+
     cuts = sorted(c for c in (float(x) for x in (record.get("cuts") or [])) if 0.0 < c < dur) if "cuts" in measured else []
     bounds = [0.0, *cuts, dur] if dur > 0 else [0.0, 0.0]
 
@@ -507,8 +574,22 @@ def render_shot_summary_tsv(
         s = re.sub(r"[\t\r\n]+", " ", val or "").strip()
         return s[:limit] if (limit and len(s) > limit) else s
 
-    lines = ["shot\tstart\tend\tdur\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"]
+    def _drop_pts(s0: float, s1: float) -> str:
+        if not ret_map:
+            return NOT_MEASURED
+        k0 = int(math.floor(s0))
+        k1 = int(math.floor(max(s0, s1 - 1e-6)))
+        if k0 in ret_map and k1 in ret_map:
+            return f"{ret_map[k0] - ret_map[k1]:.1f}"
+        # Fall back to nearest covered boundary inside the shot only if both endpoints are absent
+        avail = sorted(k for k in ret_map if k0 <= k <= k1)
+        if len(avail) >= 2:
+            return f"{ret_map[avail[0]] - ret_map[avail[-1]]:.1f}"
+        return NOT_MEASURED
+
+    lines = ["shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"]
     for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
+        drop_col = _drop_pts(s0, s1)
         if sb is None:
             sfx_col = NOT_MEASURED
             beat_col = NOT_MEASURED
@@ -531,7 +612,7 @@ def render_shot_summary_tsv(
                 mid_hits = [str(x.get("text", "")) for x in text_segs if float(x["end_s"]) > s0 and float(x["start_s"]) < s1]
             tx_col = _one_line(" | ".join(mid_hits), max_ocr_chars)
 
-        lines.append(f"{idx}\t{s0:.2f}\t{s1:.2f}\t{s1 - s0:.2f}\t{sfx_col}\t{beat_col}\t{sp_col}\t{tx_col}")
+        lines.append(f"{idx}\t{s0:.2f}\t{s1:.2f}\t{s1 - s0:.2f}\t{drop_col}\t{sfx_col}\t{beat_col}\t{sp_col}\t{tx_col}")
     return "\n".join(lines) + "\n"
 
 
@@ -1141,7 +1222,14 @@ def _cli(argv: list[str] | None = None) -> int:
     p_ss = sub.add_parser("shot-summary", help="Render compact 1-row-per-shot TSV (primary CMO/CGO Read file)")
     p_ss.add_argument("--breakdown", type=Path, required=True)
     p_ss.add_argument("--raw-text", action="store_true", help="Disable repeating HUD/watermark OCR cleanup")
+    p_ss.add_argument("--expected-duration", type=float, help="Fail loudly if breakdown duration differs by >2s")
+    p_ss.add_argument("--retention-json", type=Path, help="Optional JSON mapping second -> retention pct for drop_pts")
     p_ss.add_argument("--out", type=Path)
+
+    p_ms = sub.add_parser("merge-speech", help="Wire a Whisper transcript JSON into a breakdown JSON (with ±2s duration guard)")
+    p_ms.add_argument("--breakdown", type=Path, required=True)
+    p_ms.add_argument("--transcript", type=Path, required=True)
+    p_ms.add_argument("--out", type=Path, required=True)
 
     p_sb = sub.add_parser("subtitle-band", help="Auto-detect subtitle band from 2 fps <clip>.ocr.json (zero GPU)")
     p_sb.add_argument("--ocr", type=Path, required=True)
@@ -1200,11 +1288,28 @@ def _cli(argv: list[str] | None = None) -> int:
     if args.cmd == "shot-summary":
         rec = json.loads(args.breakdown.read_text(encoding="utf-8"))
         validate_record(rec)
-        tsv = render_shot_summary_tsv(rec, clean_text=not args.raw_text)
+        ret = json.loads(args.retention_json.read_text(encoding="utf-8")) if args.retention_json else None
+        tsv = render_shot_summary_tsv(
+            rec,
+            clean_text=not args.raw_text,
+            expected_duration_s=args.expected_duration,
+            retention_by_sec=ret,
+        )
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(tsv, encoding="utf-8")
         sys.stdout.write(tsv)
+        return 0
+    if args.cmd == "merge-speech":
+        rec = json.loads(args.breakdown.read_text(encoding="utf-8"))
+        tr = json.loads(args.transcript.read_text(encoding="utf-8"))
+        segs = tr.get("segs") if isinstance(tr, dict) and "segs" in tr else tr.get("speech", tr)
+        tr_dur = tr.get("duration_s") if isinstance(tr, dict) else None
+        merged = merge_whisper_transcript(rec, segs, source_duration_s=tr_dur)
+        validate_record(merged)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"ok": True, "out": str(args.out), "speech_segs": len(merged["speech"]), "duration_s": merged["duration_s"]}))
         return 0
     if args.cmd == "subtitle-band":
         boxes = json.loads(args.ocr.read_text(encoding="utf-8"))
