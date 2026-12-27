@@ -754,7 +754,9 @@ def run_tick(
     if prev_digest is None and last_wake_dt is not None:
         has_changed = bool(changed_ids)
     else:
-        has_changed = (prev_digest is None) or (digest != prev_digest)
+        # PM's own re-tagging moves the digest too; only another actor's change may wake it,
+        # or every review would wake the next tick.
+        has_changed = (prev_digest is None) or (digest != prev_digest and bool(changed_ids))
     review_due = (last_wake_dt is None) or ((now_dt - last_wake_dt).total_seconds() >= REVIEW_EVERY_S)
     cadence_min, cadence_reason = compute_cadence_min(
         tasks,

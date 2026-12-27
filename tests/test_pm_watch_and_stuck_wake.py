@@ -53,8 +53,13 @@ def test_pm_watch_skips_unchanged_p0_and_tracks_counters(tmp_path: Path) -> None
         assert r3["action"] == "skip_not_due" and r3["llm_woken"] is False
         assert len(wakes) == 1
 
-        # Tick 4 (+7h10m): pct changes -> digest changed -> wakes!
-        reg.update_task(task["pm_id"], pct=40, actor="project_manager-955699f1", now=t0 + timedelta(hours=7, minutes=5))
+        # PM's own edit moves the digest but must not wake PM again.
+        reg.update_task(task["pm_id"], pct=20, actor="project_manager-955699f1", now=t0 + timedelta(hours=7, minutes=1))
+        own = pm_watch.run_tick(reg, ensure_tab=False, waker=fake_waker, metrics_path=mpath, now=t0 + timedelta(hours=7, minutes=2))
+        assert own["action"] == "skip_not_due" and len(wakes) == 1
+
+        # Tick 4 (+7h10m): the owner changes pct -> digest changed -> wakes!
+        reg.update_task(task["pm_id"], pct=40, actor="cto-c93d9ff5", now=t0 + timedelta(hours=7, minutes=5))
         r4 = pm_watch.run_tick(reg, ensure_tab=False, waker=fake_waker, metrics_path=mpath, now=t0 + timedelta(hours=7, minutes=10))
         assert r4["action"] == "woke_pm" and r4["reason"] == "digest_changed"
         assert len(wakes) == 2
@@ -79,8 +84,8 @@ def test_pm_watch_skips_unchanged_p0_and_tracks_counters(tmp_path: Path) -> None
         assert len(wakes) == 5
 
         state = pm_watch.read_watch_state(reg, metrics_path=mpath)
-        assert state["ticks_total"] == 7
-        assert state["skipped_0llm"] == 2
+        assert state["ticks_total"] == 8
+        assert state["skipped_0llm"] == 3
         assert state["wakes_llm"] == {
             "p0_open": 1,
             "digest_changed": 1,
