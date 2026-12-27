@@ -55,6 +55,34 @@ _WIN_SHORT_NAME_RE = re.compile(r"[^/\\]+~[0-9]+", re.IGNORECASE)
 _WIN_MT5_RE = re.compile(r"^c:/program files(?:\s*\(x86\))?/metatrader 5(?:/|$)", re.IGNORECASE)
 _WIN_PROTECTED_RE = re.compile(r"(^|/)(mt5-bt|[^/]*ea-live[^/]*)(/|$)", re.IGNORECASE)
 
+# Scoped exception strictly for project_head-7d219706 on winbox (CEO card Q-20261227-0209-58ba).
+EA_WINBOX_SESSION = "7d219706"
+EA_WINBOX_HOST = "winbox"
+EA_WINBOX_ROOT = r"C:\Users\passg\ea-v846"
+EA_WINBOX_WRAPPER = "scripts/windows/ea-backtest.ps1"
+EA_PUBLIC_REPO_DENIED_EXTS = (".mq5", ".mqh", ".ex5", ".set")
+_EA_SAFE_NAME_RE = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+_EA_CMD_RE = re.compile(
+    rf"powershell -NoProfile -ExecutionPolicy Bypass -File "
+    rf"(?P<abs>C:/Users/passg/mooniex/org/)?scripts/windows/ea-backtest\.ps1 "
+    rf"(?:compile (?P<mq5>{_EA_SAFE_NAME_RE}\.mq5)|backtest (?P<ini>{_EA_SAFE_NAME_RE}\.ini))\Z"
+)
+_INI_FORBIDDEN_KEY_RE = re.compile(
+    r"^\s*(?:login|password|server|certpassword|proxylogin|proxypassword)\s*=",
+    re.IGNORECASE | re.MULTILINE,
+)
+_INI_ALLOW_DLL_RE = re.compile(r"^\s*allowdllimport\s*=\s*(?!0\s*$).+", re.IGNORECASE | re.MULTILINE)
+_INI_ALLOW_LIVE_RE = re.compile(r"^\s*allowlivetrading\s*=\s*(?!0\s*$).+", re.IGNORECASE | re.MULTILINE)
+_INI_EXPERT_LINE_RE = re.compile(r"^\s*expert\s*=\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+_INI_EXPERT_SAFE_RE = re.compile(r"^V846\\[A-Za-z0-9][A-Za-z0-9_.-]*(?:\.ex5)?$", re.IGNORECASE)
+_MQL_DLL_IMPORT_RE = re.compile(r"#\s*import\s+[\"'][^\"']*\.dll", re.IGNORECASE)
+_INI_MT5_RE = re.compile(r"program files(?:\s*\(x86\))?/metatrader 5", re.IGNORECASE)
+_EA_SECRET_NAME_RE = re.compile(r"\.env($|\.)|\.(key|pem|p12)\b", re.IGNORECASE)
+
+# CFO read-only spend_ledger status (exact form only).
+_SPEND_LEDGER_UNITS = frozenset({"usd", "flow_credits", "colab_cu", "elevenlabs_chars", "flow_images"})
+_SPEND_LEDGER_CAP_RE = re.compile(r"\d+(?:\.\d+)?")
+
 BOX = "bash scripts/paseo/box.sh <<'BOX'\n<your commands>\nBOX"
 CARD = ("If it is really important and no allowed way exists, raise a Run card: bash scripts/hub/org-python.sh "
         "tools/ask_run.py create --help. Otherwise go on without it.")
@@ -204,6 +232,109 @@ def _win_root() -> str:
     except No:
         pass
     return hq_n + "/org"
+
+
+def _win_ea_root() -> str:
+    return _win_to_posix_abs(EA_WINBOX_ROOT)
+
+
+def session_id_from_env(environ) -> str:
+    """Session id from env; fails closed if CXO_SESSION_ID and ORG_PASEO_PH disagree."""
+    sid = (environ.get("CXO_SESSION_ID") or "").strip()
+    ph_sid = (environ.get("ORG_PASEO_PH") or "").strip()
+    if sid and ph_sid and sid.lower() != ph_sid.lower():
+        return ""
+    return sid or ph_sid
+
+
+def _is_ea_winbox_ph(role: str = "", session_id: str = "", host: str = "") -> bool:
+    """True only for project_head-7d219706 running on winbox (Windows)."""
+    if not _is_nt():
+        return False
+    if (role or "").strip().lower() != "project_head":
+        return False
+    if (session_id or "").strip().lower() != EA_WINBOX_SESSION:
+        return False
+    h = (host or "").strip().lower()
+    if h and h != EA_WINBOX_HOST:
+        return False
+    return True
+
+
+def _ea_backtest_command_ok(text: str, cwd: str) -> bool:
+    """Exact command form only for scripts/windows/ea-backtest.ps1 (Q-20261227-0209-58ba)."""
+    if "\0" in text or "\r" in text or "\n" in text:
+        return False
+    m = _EA_CMD_RE.match(text)
+    if not m:
+        return False
+    name = m.group("mq5") or m.group("ini") or ""
+    if ".." in name or "/" in name or "\\" in name:
+        return False
+    if _WIN_SHORT_NAME_RE.search(name) or _WIN_PROTECTED_RE.search(name) or SECRET.search(name) or _EA_SECRET_NAME_RE.search(name):
+        return False
+    if not m.group("abs"):
+        try:
+            if _win_norm(cwd) != _win_root():
+                return False
+        except No:
+            return False
+    else:
+        try:
+            if _win_norm("C:/Users/passg/mooniex/org/" + EA_WINBOX_WRAPPER, cwd) != _win_root() + "/" + EA_WINBOX_WRAPPER:
+                return False
+        except No:
+            return False
+    return True
+
+
+def _extract_write_texts(args: dict) -> list[str]:
+    out: list[str] = []
+    for key in ("Content", "Target", "Replacement", "CodeContent", "ReplacementContent"):
+        val = args.get(key)
+        if isinstance(val, str):
+            out.append(val)
+    for list_key in ("Edits", "ReplacementChunks"):
+        items = args.get(list_key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    for k in ("Target", "Replacement", "TargetContent", "ReplacementContent"):
+                        v = item.get(k)
+                        if isinstance(v, str):
+                            out.append(v)
+    return out
+
+
+def _check_ea_write_content(path: str, args: dict, cwd: str) -> None:
+    norm = _win_norm(path, cwd)
+    texts = _extract_write_texts(args)
+    if norm.endswith(".ini"):
+        for t in texts:
+            if _INI_FORBIDDEN_KEY_RE.search(t):
+                raise No("real account/login/password/server settings are refused in .ini files")
+            if _INI_ALLOW_DLL_RE.search(t):
+                raise No("AllowDllImport must be 0 in .ini files")
+            if _INI_ALLOW_LIVE_RE.search(t):
+                raise No("AllowLiveTrading must be 0 in .ini files")
+            for m in _INI_EXPERT_LINE_RE.finditer(t):
+                val = m.group(1).strip()
+                if ".." in val or "/" in val or ":" in val or "~" in val or not _INI_EXPERT_SAFE_RE.match(val):
+                    raise No(f"Expert path must be directly under V846\\ ({val})")
+            if _INI_MT5_RE.search(t.replace("\\", "/")):
+                raise No("Program Files MetaTrader 5 is refused in .ini files")
+            if re.search(r"(?i)ea-live", t):
+                raise No("ea-live is refused in .ini files")
+            if re.search(r"(?i)(\.env($|\.)|\.(key|pem|p12)\b)", t):
+                raise No("secret file references are refused in .ini files")
+    if norm.endswith((".mq5", ".mqh")):
+        for t in texts:
+            if _MQL_DLL_IMPORT_RE.search(t):
+                raise No("EA source #import of a .dll is refused")
+    if _win_in(norm, (_win_root(),)):
+        for t in texts:
+            if _INI_FORBIDDEN_KEY_RE.search(t):
+                raise No("account/login/password/server secrets are refused in the public org repo")
 
 
 def _win_check_ps51(text: str) -> None:
@@ -449,12 +580,14 @@ def not_above_family(path: str, cwd: str) -> None:
         raise No("the chats of SomPong are below this folder; name a narrower one")
 
 
-def readable(path: str, cwd: str) -> None:
+def readable(path: str, cwd: str, role: str = "", *, session_id: str = "", host: str = "") -> None:
     if _is_nt():
         norm = _win_norm(path, cwd)
-        if not _win_in(norm, _win_reads()):
-            raise No(f"{path} is outside the folders you may read")
-        return
+        if _win_in(norm, _win_reads()):
+            return
+        if _is_ea_winbox_ph(role, session_id, host) and _win_in(norm, (_win_ea_root(),)):
+            return
+        raise No(f"{path} is outside the folders you may read")
     real = _real(path, cwd)
     if SECRET.search(path) or SECRET.search(str(real)):
         raise No(f"{path} can hold a secret")
@@ -466,11 +599,17 @@ def readable(path: str, cwd: str) -> None:
 COO_FILES = {"", ".md", ".txt", ".json", ".csv", ".html", ".jpg", ".jpeg", ".png", ".pdf"}
 
 
-def writable(path: str, cwd: str, role: str = "") -> None:
+def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host: str = "") -> None:
     if _is_nt():
         norm = _win_norm(path, cwd)
         if re.search(r"[*?\[\0]", path):
             raise No("a file that is written needs its full name")
+        if _is_ea_winbox_ph(role, session_id, host):
+            ea_root = _win_ea_root()
+            if _win_in(norm, (ea_root,)) and norm != ea_root:
+                return
+            if _win_in(norm, (_win_root(),)) and norm.endswith(EA_PUBLIC_REPO_DENIED_EXTS):
+                raise No(f"{path} is an EA source/binary file and may not be written in the public org repo")
         r_root = _win_root()
         handoff = r_root + "/state/handoff"
         own = role and _win_parent(norm) == handoff and posixpath.basename(norm).startswith(f"{role.lower()}-")
@@ -726,6 +865,7 @@ SCRIPTS = {"scripts/live-sessions.sh", "scripts/tab-title.sh", "scripts/session-
 
 
 def org_python(words: list[str], cwd: str, role: str) -> None:
+    is_module_spend = (words[:2] == ["-m", "tools.spend_ledger"])
     name = ""
     if words[:1] == ["-m"]:
         words = words[1:]
@@ -741,6 +881,19 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
             if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
                 name = path.stem
     rest = words[1:]
+    if name == "spend_ledger":
+        if (
+            role == "cfo"
+            and is_module_spend
+            and len(rest) == 5
+            and rest[0] == "status"
+            and rest[1] == "--unit"
+            and rest[2] in _SPEND_LEDGER_UNITS
+            and rest[3] == "--month-cap"
+            and _SPEND_LEDGER_CAP_RE.fullmatch(rest[4])
+        ):
+            return
+        raise No("spend_ledger runs only as cfo: bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit <unit> --month-cap <n>")
     if role == PM_ROLE:
         allowed = PM_TOOLS
     else:
@@ -890,7 +1043,9 @@ def simple(words: list[str], cwd: str, role: str) -> str:
     return cwd
 
 
-def command(text: str, cwd: str, role: str = "") -> None:
+def command(text: str, cwd: str, role: str = "", *, session_id: str = "", host: str = "") -> None:
+    if _is_ea_winbox_ph(role, session_id, host) and _ea_backtest_command_ok(text, cwd):
+        return
     boxed = _BOX.fullmatch(text.strip())
     if boxed and "BOX" not in boxed[1].split("\n"):
         if _is_nt():
@@ -951,18 +1106,21 @@ def sompong(tool: str, args: dict) -> None:
         readable(str(args["path"]), str(SOMPONG / "work"))
 
 
-def refusal(name: str, args: dict, cwd: str, role: str = "") -> str | None:
+def refusal(name: str, args: dict, cwd: str, role: str = "", *, session_id: str = "", host: str = "") -> str | None:
     """Why this call is refused, or None when it runs."""
     try:
         cwd = str(args.get("Cwd") or cwd or ROOT)
         if name == "run_command":
-            command(str(args["CommandLine"]), cwd, role)
+            command(str(args["CommandLine"]), cwd, role, session_id=session_id, host=host)
         elif name in READ_TOOLS:
-            readable(str(args[READ_TOOLS[name]]), cwd)
+            readable(str(args[READ_TOOLS[name]]), cwd, role, session_id=session_id, host=host)
         elif name in WRITE_TOOLS:
-            writable(str(args[WRITE_TOOLS[name]]), cwd, role)
+            target = str(args[WRITE_TOOLS[name]])
+            writable(target, cwd, role, session_id=session_id, host=host)
+            if _is_ea_winbox_ph(role, session_id, host):
+                _check_ea_write_content(target, args, cwd)
         elif name == "grep_search":
-            readable(str(args.get("SearchPath") or cwd), cwd)
+            readable(str(args.get("SearchPath") or cwd), cwd, role, session_id=session_id, host=host)
             not_above_family(str(args.get("SearchPath") or cwd), cwd)
         elif name == "call_mcp_tool":
             inner = args.get("Arguments") or {}

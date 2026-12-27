@@ -204,7 +204,11 @@ def answered_by_rule(line: bytes):
     want, params = "reject_once", msg.get("params") if isinstance(msg.get("params"), dict) else {}
     try:
         call = params["toolCall"]
-        why = agy_permit.refusal(str(call.get("name") or ""), call["rawInput"], os.getcwd(), os.environ.get("CXO_ROLE", ""))
+        why = agy_permit.refusal(
+            str(call.get("name") or ""), call["rawInput"], os.getcwd(), os.environ.get("CXO_ROLE", ""),
+            session_id=agy_permit.session_id_from_env(os.environ),
+            host=os.environ.get("ORG_HOST", ""),
+        )
         want = "reject_once" if why else "allow_once"
         name = str(call.get("name"))
     except (KeyError, TypeError, AttributeError):
