@@ -266,3 +266,28 @@ def test_detect_subtitle_band_is_data_driven_not_hardcoded(sub_y0: float, sub_y1
     assert [(s["start_s"], s["end_s"]) for s in res["text"]] == [
         (0.0, 2.0), (2.0, 4.0), (4.0, 6.0), (6.0, 8.0), (8.0, 10.0),
     ]
+
+
+def test_g1_whisper_winbox_helpers_and_remote_syntax(tmp_path: Path):
+    from tools import g1_whisper_winbox as ww
+    # Ensure embedded winbox worker compiles cleanly before raising a Run card.
+    compile(ww.REMOTE_WORKER, "winbox_worker.py", "exec")
+    tsv = tmp_path / "SCRIPT_v2.tsv"
+    tsv.write_text("cue\tspoken_th\n1\tสวัสดี 2 ครั้ง\n2\tรีเบตคืนทุกวัน\n", encoding="utf-8")
+    ref = ww.load_script_tsv_text(tsv)
+    assert "สวัสดี 2 ครั้ง" in ref
+    s_on = ww.score_s2_speech(
+        {"label": "small_vad_on", "model": "small", "compute_type": "int8", "vad_filter": True,
+         "ok": True, "coverage_pct": 25.0, "runtime_min": 1.0,
+         "segs": [{"start_s": 0.0, "end_s": 1.0, "text": "สวัสดี สอง ครั้ง"}]},
+        ref,
+    )
+    s_off = ww.score_s2_speech(
+        {"label": "small_vad_off", "model": "small", "compute_type": "int8", "vad_filter": False,
+         "ok": True, "coverage_pct": 95.0, "runtime_min": 1.5,
+         "segs": [{"start_s": 0.0, "end_s": 4.0, "text": "สวัสดี สอง ครั้ง รีเบตคืนทุกวัน"}]},
+        ref,
+    )
+    assert s_off["cer_norm_pct"] == 0.0
+    assert s_on["cer_norm_pct"] > s_off["cer_norm_pct"]
+    assert ww.pick_best_s2([s_on, s_off])["label"] == "small_vad_off"

@@ -669,10 +669,12 @@ def detect_subtitle_band(
         if uniq < 2 or transitions < 1:
             score = 0.0
         else:
-            # Rewards frequent sentence/line changes with readable hold (>=0.8s), letter text, width.
+            # Observed & tuned on S2: use unique_clusters (not raw transition count, which
+            # lets a flickering top section banner beat the subtitle band) and uncapped
+            # mean_width (subtitles span more horizontal width than banners/badges).
             hold_factor = min(1.0, avg_hold_s / 0.8)
-            width_factor = min(1.0, mean_w / 0.25)
-            score = round(transitions * hold_factor * width_factor * alpha_ratio, 3)
+            width_factor = max(0.05, mean_w)
+            score = round(uniq * hold_factor * width_factor * alpha_ratio, 3)
 
         bin_stats.append({
             "bin": bi, "y0": y0_b, "y1": y1_b,
@@ -699,6 +701,7 @@ def detect_subtitle_band(
     band = [round(lo / n_bins, 3), round((hi + 1) / n_bins, 3)]
 
     # Step 3: Extract merged timed subtitle segments from boxes inside [band[0], band[1]].
+    # Drop individual static HUD tokens even inside the winning band.
     per_t: dict[float, list[dict[str, Any]]] = {}
     for b in valid:
         raw = str(b["text"]).strip()
