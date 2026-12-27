@@ -1524,7 +1524,7 @@ def render(prev: dict, cur: dict, pw: Window, cw: Window, idle: list[dict], *, f
             value = _fmt(sample["used_pct"]) + "%" if sample else "ไม่มีข้อมูล"
             line += f" · {label} {value}"
         lines.append(line)
-    lines += ["", "runner-fit (cell = runner × ประเภทงาน · เกณฑ์ร่าง COO: first-pass ≥80% ใน 10 งานล่าสุด และ skill ไม่เปลี่ยน rule 14 วัน):"]
+    lines += ["", "runner-fit (cell = runner × ประเภทงาน · เกณฑ์ร่าง COS: first-pass ≥80% ใน 10 งานล่าสุด และ skill ไม่เปลี่ยน rule 14 วัน):"]
     fit = _org_src(sources, "runner_fit")
     cells, org = fit_cells(fit["records"] if fit is not None else [], _org_src(sources, "skill_commits"), cw)
     if fit is None:

@@ -133,11 +133,11 @@ if [ "$ROLE" = "coo" ]; then
   COO_PY="$ROOT/.venv/bin/python"; [ -x "$COO_PY" ] || COO_PY=python3
   COO_HOST="$("$COO_PY" "$ROOT/scripts/lib/cos_host.py" host)" || COO_HOST=""
   if [ "$COO_HOST" != "contabo" ]; then
-    echo "SomPong (COO) runs on Contabo only — use /spawn-coo" >&2
+    echo "SomPong (COS) runs on Contabo only — use /spawn-coo" >&2
     exit 1
   fi
   if [ -n "$SESSION_OVERRIDE" ]; then
-    echo "SomPong (COO) is one always-on session, never spawned per request — use /spawn-coo" >&2
+    echo "SomPong (COS) is one always-on session, never spawned per request — use /spawn-coo" >&2
     exit 1
   fi
 fi
@@ -147,7 +147,7 @@ fi
 # lib/roles.py (the same rules spawn-ph.sh applies). The session must have been
 # started by scripts/spawn-ph.sh: its owner record (state/locks/project_head-<id>
 # .spawned_by, written by root or this user before tmux started) names the lane.
-# The role doc is the COO's to write (plan §13); until it exists a Project Head
+# The role doc is the COS's to write (plan §13); until it exists a Project Head
 # does not start.
 cxo_ph_gate
 
@@ -218,7 +218,7 @@ if [ "$ROLE" = "coo" ]; then
     # Root work goes through a Run Inbox card (org tools ask_run / ask_run_wait), which read the hub
     # token from the session user's HOME. Missing = warn once and start anyway: only that path fails.
     if [ -z "$COO_PROBLEM" ] && [ ! -f "$COO_HOME/.config/mooniex/run-inbox.token" ]; then
-      echo "SomPong (COO) warning: $COO_HOME/.config/mooniex/run-inbox.token is missing - ask_run (root work through the Run Inbox) will fail until it is installed (mode 0600, owned by $COO_UNIX_USER)" >&2
+      echo "SomPong (COS) warning: $COO_HOME/.config/mooniex/run-inbox.token is missing - ask_run (root work through the Run Inbox) will fail until it is installed (mode 0600, owned by $COO_UNIX_USER)" >&2
     fi
   fi
   if [ -z "$COO_PROBLEM" ]; then
@@ -230,7 +230,7 @@ if [ "$ROLE" = "coo" ]; then
   fi
   if [ -n "$COO_PROBLEM" ]; then
     rm -f "$MCP_CONFIG" "$COO_SETTINGS"
-    echo "SomPong (COO) cannot start: $COO_PROBLEM" >&2
+    echo "SomPong (COS) cannot start: $COO_PROBLEM" >&2
     exit 1
   fi
   # Channel flag: a custom server is not on the channel allowlist, so it needs the
@@ -318,7 +318,7 @@ else
     # stderr line and falls back to a fresh 8-hex uuid. Only a <role>-<other>
     # name (cto-fresh) is then renamed to <role>-<id>. Any other name belongs to
     # whoever made it: mooniex-sompong.service watches tmux "sompong" and answers
-    # its startup prompts by that name, so renaming it left the COO stuck on the
+    # its startup prompts by that name, so renaming it left the COS stuck on the
     # dev-channels prompt (26 Oct 2026).
     _RENAME=""
     if [ -n "${TMUX:-}" ]; then
@@ -430,7 +430,7 @@ if [ "$ROLE" = "coo" ]; then
     if [ -n "$opid" ] && [ "$opid" != "$$" ] && kill -0 "$opid" 2>/dev/null \
        && tr '\0' ' ' <"/proc/$opid/cmdline" 2>/dev/null | grep -q 'cxo-claude'; then
       rm -f "$MCP_CONFIG" "$COO_SETTINGS"
-      echo "SomPong (COO) is already running (launcher pid $opid, $(basename "$other" .lock)) — one session only; use /spawn-coo to check on it" >&2
+      echo "SomPong (COS) is already running (launcher pid $opid, $(basename "$other" .lock)) — one session only; use /spawn-coo to check on it" >&2
       exit 1
     fi
   done

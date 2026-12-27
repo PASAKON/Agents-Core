@@ -6,12 +6,12 @@
 # org-other.sh sources it too, with COS_AGY (or COO_AGY) set to the agy program: then AGY starts,
 # as the same user and in the same environment, behind cos-agy.py, which keeps the family's messages
 # away from it.
-declare -F no >/dev/null || no() { echo "org-claude (COO): $1" >&2; exit 2; }
+declare -F no >/dev/null || no() { echo "org-claude (COS): $1" >&2; exit 2; }
 [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_LEARNER:-}${CXO_ROLE:-}" ] || no "two org identities in one chat"
 [ "$(id -u)" = 0 ] || no "the Paseo service must run as root to start claude as another user"
 _COS_TOKEN="${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}"
 _COS_AGY="${COS_AGY:-${COO_AGY:-}}"
-got="$(cd "$ROOT" && "$ORG_PY" -m tools.paseo_coo phase "$_COS_TOKEN")" || no "this chat is not the COO now"
+got="$(cd "$ROOT" && "$ORG_PY" -m tools.paseo_coo phase "$_COS_TOKEN")" || no "this chat is not the COS now"
 phase="${got% *}" sid="${got#* }"
 
 SUPPORT_LINK="${SOMPONG_SUPPORT_DIR:-/opt/MoonieXHQ/Projects/MoonieX/Support}"
@@ -84,7 +84,7 @@ runuser -u "$COO_USER" -- env -i "${COO_ENV[@]}" python3 "$ROOT/scripts/paseo/co
 # shellcheck source=scripts/lib/ph-prepare.sh
 . "$ROOT/scripts/lib/ph-prepare.sh"
 if [ "$phase" = learning ]; then
-  # No MCP server: a second channel server would take the messages from the COO that still works.
+  # No MCP server: a second channel server would take the messages from the COS that still works.
   EXTRA=(--strict-mcp-config --tools "Read,Grep,Glob" --allowed-tools "Read,Grep,Glob")
 else
   ROLE=coo IS_PH=0
@@ -99,7 +99,7 @@ sys.path[:0] = [f"{root}/scripts/lib"]
 from cxo_hooks_settings import hooks_settings
 hooks = hooks_settings(json.loads(Path(root, ".claude/settings.json").read_text(encoding="utf-8")), root)["hooks"]
 Path(pointer).write_text(
-    f"You are SomPong, COO #{sid}, the one COO session of this org, inside Paseo. Before anything else, read "
+    f"You are SomPong, COS #{sid}, the one COS session of this org, inside Paseo. Before anything else, read "
     f"{root}/roles/coo.md in full; it binds you. Two things differ from it: you run in Paseo, not in tmux, and a "
     "person's message reaches you as a normal message that starts with its <channel source=\"sompong\" ...> tag. "
     "repeat=\"1\" in the tag means it was sent before and not answered: look at history first, never do an errand "

@@ -16,7 +16,7 @@ Implements CEO & COO Order (2026-12-18 20:39 TH, `COS_Standard_LunarChatClosing`
    `OPENROUTER_API_KEY`) fallback -> curated human template pool, with `< 0.85` similarity guard.
 6. 24-Hour Offense Circuit Breaker: trips immediately on rate-limit toast, red `(!)` delivery failure,
    or any CAPTCHA / verification wall (NEVER solves or clicks any CAPTCHA), pausing Offense DM for 24h
-   and alerting COO.
+   and alerting COS.
 7. Step 2A / Step 2B Comment Replies (going forward) & Zero-Double-Comment Backfill for existing
    `kind='reply', status='sent'` keyword commenters.
 """

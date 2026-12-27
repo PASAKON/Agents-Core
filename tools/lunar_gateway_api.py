@@ -3,7 +3,7 @@
 
 Enforces the hard security & HQ project-isolation boundary between:
   - `Projects/MoonieX/LunarAgent` (`agno` Chat Administrator + `APScheduler` + `SqliteDb`), and
-  - `Agents/Core` (CTO's broker credentials, Winbox CDP/Computer-Use runners, org `SKILL.md`, and COO bridge).
+  - `Agents/Core` (CTO's broker credentials, Winbox CDP/Computer-Use runners, org `SKILL.md`, and COS bridge).
 
 Hard Security Invariants:
   1. Loopback-only binding (`127.0.0.1` by default; refuses `0.0.0.0` unless explicitly overridden in test).
@@ -12,7 +12,7 @@ Hard Security Invariants:
   4. Hard redaction at the API seam: `verify-exness` and `verify-xm` strip 100% of IB Reward, Partner
      Commission, `%` share, partner balances, and other clients' records before returning JSON to LuNar.
   5. Controlled Skill Updates (`Stage -> COO Review`): LuNar can only stage `SKILL.md` proposals into SQLite
-     and notify `COO AGY + COO Claude`; live `SKILL.md` files are never overwritten directly by LuNar.
+     and notify `COS AGY + COS Claude`; live `SKILL.md` files are never overwritten directly by LuNar.
 """
 from __future__ import annotations
 
@@ -65,7 +65,7 @@ BL_DM_STATE_DIR_CONTABO = Path("/opt/MoonieXHQ/Work/bl-dm/state")
 WORK_LUNAR_ROOT = Path("/opt/MoonieXHQ/Work/LunarAgent")
 DEFAULT_GATEWAY_KEY_FILE = WORK_LUNAR_ROOT / "gateway.key"
 DEFAULT_PROPOSALS_DB = WORK_LUNAR_ROOT / "state" / "skill_proposals.sqlite3"
-# LUNAR_COO_BOX=coo sends every alert to the COO mailbox on this host instead of an AGY room.
+# LUNAR_COO_BOX=coo sends every alert to the COS mailbox on this host instead of an AGY room.
 DEFAULT_COS_AGY_BOX = os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX") or "coo"
 DEFAULT_COO_AGY_BOX = DEFAULT_COS_AGY_BOX
 CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
@@ -1238,7 +1238,7 @@ class LunarGatewayService:
             res = self.sweep_fn(target, live_send=live_send)
             return (200 if res.get("ok") else 502), res
 
-        # 6. COO Supervision: Escalation & Staged Skill Proposals (`COO AGY + COO Claude`)
+        # 6. COS Supervision: Escalation & Staged Skill Proposals (`COS AGY + COS Claude`)
         if m == "POST" and path == "/internal/lunar/coo/escalate":
             channel = str(payload.get("channel") or "mooniex").strip()
             cid = str(payload.get("customer_id") or "").strip()
@@ -1249,7 +1249,7 @@ class LunarGatewayService:
             if not cid or not reason:
                 return 422, {"ok": False, "error": "customer_id and reason required", "code": "missing_fields"}
             alert_body = (
-                f"[LuNar Agno Escalation -> COO · channel={channel} · {dname} ({cid})]\n"
+                f"[LuNar Agno Escalation -> COS · channel={channel} · {dname} ({cid})]\n"
                 f"Reason: {reason[:500]}\n"
                 + (f"Customer Message: {latest_msg[:400]}\n" if latest_msg else "")
                 + (f"Screenshot: {shot}\n" if shot else "")
@@ -1284,7 +1284,7 @@ class LunarGatewayService:
                 f"- Channel: {channel}\n"
                 f"- Customer Question: {cquestion[:300]}\n"
                 f"- Proposed Rule: {prule[:500]}\n"
-                f"- Status: pending_coo_review (live SKILL.md untouched until COO approves)"
+                f"- Status: pending_coo_review (live SKILL.md untouched until COS approves)"
             )
             notified = bool(self.notify_coo_fn(notify_body))
             return 201, {

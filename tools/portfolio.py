@@ -23,7 +23,7 @@ caller's identity (`<role>-<session>`, `ceo` for the CEO); `edit` is the excepti
 kind for it), it prints the old and the new value of each field it changed.
 
 `ph <project> --session <sid>` sets projects.ph_session (4 to 16 lowercase letters or digits). It is for
-the C-level of the project's lane, the COO and the CEO. A Project Head is refused, and so is anyone else
+the C-level of the project's lane, the COS and the CEO. A Project Head is refused, and so is anyone else
 `authorize` stops, whatever ORG_PORTFOLIO_ENFORCE says: the verb is new, so it has no soft mode.
 
 `--import-status` reads a STATUS.md milestone table into a project with no milestones yet, once.
@@ -35,7 +35,7 @@ done milestone, never adds one, and `--reimport --dry-run` shows what it would m
 the hub; the plain `--dry-run` does not).
 
 Who may write comes from tools.agent_transport.current_identity(), never from a flag:
-- the CEO and the COO: every project;
+- the CEO and the COS: every project;
 - a C-level: projects of its own lane (`open` needs --lane equal to its role);
 - a Project Head: its own project only (it is found by ph_session, or by the name in
   state/locks/project_head-<sid>.project); it cannot `open` a project or record a CEO GO,

@@ -190,7 +190,7 @@ def test_another_project_is_not_blocked_by_a_held_one(box):
 def test_a_missing_role_doc_and_the_resource_gate_refuse(box, monkeypatch, tmp_path):
     monkeypatch.setattr(spawn_ph, "ROLE_DOC", tmp_path / "missing.md")
     out, code = run("cto", OWNER, "LuminaSkies")
-    assert code == 2 and "COO writes it" in out["error"]
+    assert code == 2 and "COS writes it" in out["error"]
     monkeypatch.setattr(spawn_ph, "ROLE_DOC", tmp_path / "project_head.md")
     monkeypatch.setattr(spawn_ph.resource_gate, "check", lambda *a, **k: "RAM is low")
     out, code = run("cto", OWNER, "LuminaSkies")

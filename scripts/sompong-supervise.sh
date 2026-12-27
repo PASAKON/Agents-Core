@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sompong-supervise.sh — keep SomPong (the COO) alive in tmux session `sompong`.
+# sompong-supervise.sh — keep SomPong (the COS) alive in tmux session `sompong`.
 #
 # Run by deploy/systemd/mooniex-sompong.service (Type=simple). Contabo only: the
 # launcher it starts (cxo-claude.sh --role coo) refuses every other host.

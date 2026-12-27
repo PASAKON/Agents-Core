@@ -15,7 +15,7 @@ session, which has only CTO_SESSION_ID, qualifies. Refused unless:
 - no Project Head holds that project on this host, ignoring case: a live one,
   or a claim younger than CLAIM_GRACE_S whose launcher has not written its lock
   yet. The check and the claim are one step under a flock;
-- roles/project_head.md exists (the COO writes it, plan §13);
+- roles/project_head.md exists (the COS writes it, plan §13);
 - the resource gate passes (lib/resource_gate, ORG_SPAWN_GATE).
 
 On success it starts tmux `project_head-<id>`, which runs `cxo-claude.sh --role
@@ -337,7 +337,7 @@ def _project_refusal(project: str, *, locks_dir: Path | None = None,
         return (f"project {project} already has a live Project Head #{held}; brief it instead "
                 f"(send_to_cxo role=project_head-{held})")
     if not role_doc.is_file():
-        return f"roles/{role_doc.name} does not exist yet — the COO writes it (plan §13)"
+        return f"roles/{role_doc.name} does not exist yet — the COS writes it (plan §13)"
     return resource_gate.check()
 
 

@@ -713,7 +713,7 @@ def compose(box_lines: list[dict]) -> tuple[str, str, int]:
 
 def _addressed(l: dict) -> str | None:
     """The box of a line that names its own (`to`: a ladder line for a PH's owner), when it
-    is a C-level box that is not the COO's; else None."""
+    is a C-level box that is not the COS's; else None."""
     to = l.get("to")
     return to if isinstance(to, str) and _BOX_RE.fullmatch(to) and not to.startswith(("coo-", "project_head-")) \
         else None

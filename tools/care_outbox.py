@@ -10,7 +10,7 @@ Implements CEO ruling Q-20261128-0926-a657:
     `127.0.0.1:19285 -> winbox:9285` (`WinboxPlaywrightDriver` + `home_lock`),
     verifying `MoonieX Officials` (`@587kfqpt`) + exact recipient display name
     before sending, and halting via kill-switch (`care_sender_enabled='false'`)
-    with an alert to COO if `winbox:9285` logs out or hits a captcha.
+    with an alert to COS if `winbox:9285` logs out or hits a captcha.
 """
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ from lib.care.quota import QuotaConfig  # noqa: E402
 from lib.care.sender import CareSender  # noqa: E402
 
 DEFAULT_DB_PATH = Path("/opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db")
-# "" = the live COO session (state/locks/coo-active). The old "project_head-fe7a78a0" made send_to_agy route
+# "" = the live COS session (state/locks/coo-active). The old "project_head-fe7a78a0" made send_to_agy route
 # escalations to a Mac AGY App conversation, so the COO never saw them (CTO check 3 Dec 2026, outbox 19).
 DEFAULT_COS_BOX = ""
 DEFAULT_COO_BOX = DEFAULT_COS_BOX
@@ -118,7 +118,7 @@ notify_coo_escalation = notify_cos_escalation
 
 
 def _letter_to_cos(subject: str, body: str, kind: str, coo_box: str = DEFAULT_COS_BOX) -> bool:
-    """A mailbox letter to the live COO session plus a pane wake, sent as `system/care-mooniex`
+    """A mailbox letter to the live COS session plus a pane wake, sent as `system/care-mooniex`
     (a systemd unit has no org identity, like content_intake_wake). An explicit `coo_box` keeps the
     `send_to_agy` route (supporting `host:box` such as `mac:project_head-164a50c1`); `coo` names the
     local mailbox and never reaches an AGY room."""
@@ -340,7 +340,7 @@ def sender_housekeeping(
 
     1. A row left in `sending` may already have arrived: fail it for a person to check.
     2. Re-enable a sender that stopped itself, once the tab is confirmed back.
-    3. Tell the COO once about each row that has waited over 15 minutes.
+    3. Tell the COS once about each row that has waited over 15 minutes.
     """
     now = now or datetime.now(timezone.utc)
     result: dict[str, Any] = {"stale_sending": [], "unlocked": False, "waiting_alerted": []}

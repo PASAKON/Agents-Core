@@ -173,7 +173,7 @@ def test_gate_answers_only_allowed_uids():
     with a, b:
         b.sendall(b'{"op": "ping"}\n')
         coo_gate.serve_one(a, frozenset({os.getuid() + 12345}))
-        assert json.loads(b.recv(4096))["error"] == "this uid may not use the COO gate"
+        assert json.loads(b.recv(4096))["error"] == "this uid may not use the COS gate"
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with a, b:
         b.sendall(b'{"op": "ping"}\n')
@@ -1433,7 +1433,7 @@ def test_order_close_of_a_linked_order_files_the_project_event_as_the_closing_co
 def test_order_close_refuses_an_order_no_coo_session_took(orders, taken_by):
     oid = pf.order_take("not the COO's", "sompong:5", actor=taken_by, now=T)
     out = _close(oid)
-    assert out == {"ok": False, "error": f"no open COO order {oid}"}
+    assert out == {"ok": False, "error": f"no open COS order {oid}"}
     assert [r["closed_at"] for r in _order_rows(orders)] == [None]
 
 
@@ -1441,7 +1441,7 @@ def test_order_close_gives_the_same_answer_for_a_missing_order_and_a_closed_fore
     foreign = pf.order_take("x", "sompong:5", actor="sompong", now=T)
     pf.order_close(foreign, "done", actor="sompong", now=T)
     for oid in (foreign, "O-20261027-1403-ab12"):
-        assert _close(oid) == {"ok": False, "error": f"no open COO order {oid}"}
+        assert _close(oid) == {"ok": False, "error": f"no open COS order {oid}"}
 
 
 def test_order_close_twice_is_refused_and_keeps_the_first_outcome(orders):

@@ -58,7 +58,7 @@ fi
 # for a live one first) -- never an iTerm window here. cxo-claude.sh refuses it
 # off Contabo too; this stops it before any AppleScript work.
 if [ "$ROLE" = "coo" ] || [ "$ROLE" = "cos" ]; then
-  echo "SomPong (COO) runs on Contabo only — use /spawn-coo" >&2
+  echo "SomPong (COS) runs on Contabo only — use /spawn-coo" >&2
   exit 1
 fi
 
@@ -127,7 +127,7 @@ HOST_PY="$ROOT/.venv/bin/python"; [ -x "$HOST_PY" ] || HOST_PY=python3
 TERMINAL_WINDOW="$("$HOST_PY" "$ROOT/scripts/lib/cos_host.py" terminal-window 2>/dev/null || echo 1)"
 [ "$TERMINAL_WINDOW" = "0" ] || TERMINAL_WINDOW=1
 
-# Resolve display name (CTO / CMO / CGO / CFO / COO) for tab title + log file.
+# Resolve display name (CTO / CMO / CGO / CFO / COS) for tab title + log file.
 DISPLAY="$(cd "$ROOT" && source .venv/bin/activate && python3 -c "
 from lib.config import display_for, is_c_level
 import sys

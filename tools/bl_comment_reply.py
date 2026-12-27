@@ -19,7 +19,7 @@ sends. Live mode replies and likes through Playwright over CDP and is NOT to be 
 approves the dry-run card.
 
 Rules the code keeps (plan "Guards", CEO 2026-12-15):
-  * keywords load from the COO registry file, never from code; Inbox blocks load from the CMO
+  * keywords load from the COS registry file, never from code; Inbox blocks load from the CMO
     file and appear ONLY in the Inbox column, never in a public comment;
   * the public comment only invites the commenter to the Inbox; no %, amount, promise, link,
     broker name; Admin MoonieX voice, ครับ, at most one emoji;
@@ -177,7 +177,7 @@ def fuzzy_contains(text_norm: str, kw_norm: str) -> int | None:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════
-# 2. Registries: keywords (COO) and Inbox blocks (CMO). Both are data files, never code.
+# 2. Registries: keywords (COS) and Inbox blocks (CMO). Both are data files, never code.
 # ═════════════════════════════════════════════════════════════════════════════════════════
 @dataclass(frozen=True)
 class Intent:
@@ -260,7 +260,7 @@ def _table_rows(lines: list[str]) -> list[list[str]]:
 
 
 def parse_registry(md: str) -> Registry:
-    """Read the COO keyword registry (docs/coo/tiktok-keywords.md): the intents table and the
+    """Read the COS keyword registry (docs/coo/tiktok-keywords.md): the intents table and the
     clips table. Header rows are skipped by their first cell."""
     reg = Registry()
     section = ""
@@ -508,7 +508,7 @@ SPAM_RE = re.compile(r"ทัก\s*line|แอด\s*line|add\s*line|@[a-z0-9._]{
 
 
 # "Clearly shows interest" (CEO ruling 2026-12-15): a short, explicit list kept in code on purpose
-# so a general comment can never become a DM by a loose match. Keywords still come from the COO
+# so a general comment can never become a DM by a loose match. Keywords still come from the COS
 # registry; this list only covers the interest phrases the registry has no row for (the ruling
 # names "สนใจครับ"). A negated phrase never counts.
 INTEREST_RE = re.compile(r"สนใจ|ขอรายละเอียด|ขอข้อมูล|อยากรู้เพิ่ม|อยากสมัคร|ขอสมัคร|ทักไปแล้ว|ทักได้ไหม|ขอทราบรายละเอียด|interested", re.I)
@@ -517,7 +517,7 @@ NEG_INTEREST_RE = re.compile(r"(?:ไม่|ม่าย|ไม่ค่อย|�
 
 # A QUESTION about the rebate, the spread or a broker is interest too (CTO iter 1b, 2026-12-15: "Exness มีคืน space
 # ด้วยหรอครับ" was classed general). Topic AND question marker are both required, so a bare statement or a bare
-# broker name never becomes a DM. Short on purpose; the COO registry stays the place for keywords.
+# broker name never becomes a DM. Short on purpose; the COS registry stays the place for keywords.
 TOPIC_RE = re.compile(
     r"rebate|รีเบต|รีเบท|คืน\s*(?:space|spread|สเปรด|สเปรต|เสปรด|สเปด|ส่วนต่าง)|spread|สเปรด|เสปรด|สเปรต|"
     r"โบรก|broker|\bxm\b|exness|ic\s?markets|pepperstone|\bfbs\b|tickmill|\bhfm\b|vantage|octafx|\baxi\b|fxtm", re.I)
@@ -888,14 +888,14 @@ def notify_cos_tiktok_warning(
     coo_box = (coo_box or os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX") or "coo").strip()
     target_box = coo_box.split(":", 1)[1] if coo_box.startswith("mac:") and sys.platform == "darwin" else coo_box
     msg = (
-        f"[1st-STRIKE TIKTOK COMMENT WARNING -> COO · @{account}]\n"
+        f"[1st-STRIKE TIKTOK COMMENT WARNING -> COS · @{account}]\n"
         f"- Warning Detected: {warning_text[:300]}\n"
         f"- Action Taken: ปิดการส่งเลข Partner/XM ในคอมเมนต์สาธารณะทันที (public_code_disabled=1) + หยุดรันวันนี้\n"
         + (f"- Screenshot: {screenshot_path}\n" if screenshot_path else "")
     ).strip()
     send_script = ROOT / "tools" / "send_to_agy.py"
     try:
-        if coo_box == "coo":                      # the local COO mailbox: never an AGY room
+        if coo_box == "coo":                      # the local COS mailbox: never an AGY room
             from tools.bl_dm.cli import deliver_coo_escalation_alert
 
             return bool(deliver_coo_escalation_alert(msg, explicit_recipient="coo").get("delivered"))
@@ -1868,7 +1868,7 @@ def propose(
             elif block:
                 inbox = f"{block['heading']}: ask which broker and roughly how many lots a month"[:140]
             else:
-                inbox = f"{d.intent}: COO flow (ask which broker and roughly how many lots a month)"
+                inbox = f"{d.intent}: COS flow (ask which broker and roughly how many lots a month)"
         prop = Proposal(
             d,
             w.text,
@@ -1895,11 +1895,11 @@ def propose(
 # 7b. First DM (CEO ruling 2026-12-15; CTO addendum). DRY RUN here: draft + read thread state only.
 # ═════════════════════════════════════════════════════════════════════════════════════════
 # A comment that matches a registered keyword or clearly shows interest may be sent ONE first DM,
-# the Inbox block for its clip plus the one rebate question (COO rule 2). Never to a general,
+# the Inbox block for its clip plus the one rebate question (COS rule 2). Never to a general,
 # negative, troll, spam, already-answered or skipped comment. Zero model: the DM text is built from
 # the CMO block and fixed lines, so a model can never widen who gets a DM or what it says.
 DM_MAX_CHARS = 600      # per message. UNVERIFIED TikTok limit; the longest CMO block + opener is ~540
-DM_MAX_PARTS = 2        # the 10-messages-in-48h discipline from the COO rules: never spend more
+DM_MAX_PARTS = 2        # the 10-messages-in-48h discipline from the COS rules: never spend more
 DM_OPENERS = ("ขอบคุณที่สนใจนะครับ", "สวัสดีครับ ขอบคุณที่คอมเมนต์ไว้นะครับ", "ยินดีครับ ขอบคุณที่ติดตามนะครับ",
               "สวัสดีครับ แอดมินช่อง Black Liquidity ครับ ขอบคุณที่สนใจนะครับ")
 REBATE_QUESTION = "ตอนนี้เทรดกับโบรกเกอร์ไหนอยู่ และเทรดประมาณกี่ lot ต่อเดือนครับ แจ้งมาได้เลย เดี๋ยวทีมงานดูให้ครับ"
@@ -4792,7 +4792,7 @@ class StudioDriver:
         return " ".join(txt.split()) if has_limit_marker(txt) else None
 
     def capture_warning_screenshot(self, out_path: Path) -> str:
-        """Capture full visible TikTok warning screen for immediate 1st-strike escalation to COO."""
+        """Capture full visible TikTok warning screen for immediate 1st-strike escalation to COS."""
         try:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             self.page.screenshot(path=str(out_path))
@@ -4930,7 +4930,7 @@ def parse_clip_time(raw: Any, *, now: datetime | None = None) -> datetime | None
 def clip_posted_at(item_id: str, title: str, comments: list[Comment], *, reg: Registry | None = None,
                    now: datetime | None = None) -> datetime | None:
     """Best available posted timestamp for a clip: item.createTime, TikTok Snowflake item_id,
-    COO registry posted date, or newest comment createTime."""
+    COS registry posted date, or newest comment createTime."""
     for c in comments:
         dt = parse_clip_time(c.item_created_at, now=now)
         if dt is not None:

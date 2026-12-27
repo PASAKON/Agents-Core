@@ -257,7 +257,7 @@ def test_portfolio_cli_when_the_gate_is_not_running(monkeypatch, tmp_path, capsy
     monkeypatch.setattr(server, "SOCKET_PATH", str(tmp_path / "missing.sock"))
     assert server._cli(["portfolio"]) == 1
     out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is False and "COO gate is not running" in out["error"]
+    assert out["ok"] is False and "COS gate is not running" in out["error"]
 
 
 def test_portfolio_mcp_tool_answers_with_the_lines_or_the_payload(monkeypatch):

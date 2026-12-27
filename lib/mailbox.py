@@ -281,7 +281,7 @@ _ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,96}")
 _READ_CAP = 1 << 20           # a marker or letter read by a root process, at most
 
 # Root processes (a C-level sender, the wake sweep) touch the files below in
-# boxes the unprivileged COO user can write (its box is group/ACL-writable).
+# boxes the unprivileged COS user can write (its box is group/ACL-writable).
 # So every such read or write is no-follow and non-blocking: a planted symlink
 # or FIFO named `.last_wake`, `read` or `*.json` must never make root write,
 # delete or hang outside the box.
@@ -343,7 +343,7 @@ def _open_read_dir_at(bfd: int, *, create: bool, owned: bool = True) -> int | No
 
 def _open_read_dir(box: Path, *, create: bool, owned: bool = True) -> int | None:
     """`_open_read_dir_at` from a path: the box is opened no-follow first (the
-    COO user's ACL reaches every box and the inbox root, so a box could be
+    COS user's ACL reaches every box and the inbox root, so a box could be
     swapped for a link too)."""
     bfd = _open_dir(box)
     if bfd is None:
@@ -417,7 +417,7 @@ def _iter_paths(paths):
 class _BoxView:
     """One box's unread letters, read and archived without following a link:
     relative to the box opened no-follow, so swapping the box for a symlink
-    mid-pass changes nothing (a root drain of a box the COO can rename).
+    mid-pass changes nothing (a root drain of a box the COS can rename).
     `ok` is False for a missing box or one that is a symlink."""
 
     def __init__(self, box: Path) -> None:
@@ -584,7 +584,7 @@ def prune(box: Path, *, now: float | None = None) -> int:
     """Delete read letters older than RETAIN_DAYS (by the time they were
     read: the archive file's mtime). Returns how many went. Never raises.
 
-    The wake sweep runs this as root over every box, the COO's included, so
+    The wake sweep runs this as root over every box, the COS's included, so
     `read/` is opened no-follow and every entry is stat'ed and unlinked
     relative to that open directory: a `read` symlink planted in the box
     points the prune nowhere, and swapping it mid-pass changes nothing."""
