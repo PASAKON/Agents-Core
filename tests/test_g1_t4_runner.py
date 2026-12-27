@@ -396,3 +396,20 @@ def test_cto_round2_fixes_mkdir_retry_partial_exit_and_tensor_numpy(tmp_path: Pa
     assert res["partial_clips"]["S2"] == ["sfx_beats", "speech", "text"]
     assert (out_dir / "S2.json").is_file()
     assert res["runtime_deleted"] is True
+
+
+def test_missing_schema_stops_before_any_colab_call(tmp_path: Path):
+    """A Run card ships only the script: no schema means exit 2 at 0 CU (RUN-20261227-1559-b939)."""
+    def never(*_a, **_k):
+        raise AssertionError("must not call colab")
+
+    res = t4.run_t4([], tmp_path / "out", max_credits=0.6, runner=never, schema_path=tmp_path / "none.json", install_signals=False)
+    assert res["exit_code"] == t4.EXIT_BAD_ARGS and "--schema" in res["reason"]
+    assert t4.schema_problem(t4.SCHEMA_PATH) == ""
+
+
+def test_cli_passes_schema_path(tmp_path: Path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(t4, "run_t4", lambda *_a, **k: seen.update(k) or {"exit_code": 0})
+    assert t4.main(["--clips", "a.mp4", "--out", str(tmp_path), "--max-credits", "0.6", "--schema", "/x/s.json"]) == 0
+    assert str(seen["schema_path"]) == "/x/s.json"

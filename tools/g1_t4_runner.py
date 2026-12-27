@@ -271,6 +271,18 @@ def _validate_record(rec: dict[str, Any], schema_path: Path = SCHEMA_PATH) -> No
     jsonschema.validate(instance=rec, schema=schema)
 
 
+def schema_problem(schema_path: Path) -> str:
+    """Why records could not be validated here ('' = fine). A Run card ships this one file
+    without schemas/, so this must be known before a runtime is paid for."""
+    try:
+        import jsonschema
+        schema = json.loads(Path(schema_path).read_text(encoding="utf-8"))
+        jsonschema.validators.validator_for(schema).check_schema(schema)
+    except Exception as exc:  # noqa: BLE001 -- any failure means "do not rent"
+        return f"schema unusable, pass --schema <path>: {type(exc).__name__}: {str(exc)[:200]}"
+    return ""
+
+
 def _run_colab(args: list[str], *, colab_bin: str, timeout: float = 120, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8"}
     return subprocess.run(
@@ -401,6 +413,10 @@ def run_t4(
             "exit_code": EXIT_BAD_ARGS,
             "reason": f"--max-credits {max_credits} leaves {max_wall_s:.0f}s (< {MIN_WORK_WALL_S:.0f}s) after {TEARDOWN_MARGIN_S:.0f}s teardown margin",
         }
+
+    problem = schema_problem(schema_path)
+    if problem:
+        return {"ok": False, "exit_code": EXIT_BAD_ARGS, "reason": problem}
 
     out_dir.mkdir(parents=True, exist_ok=True)
     name = session_name or f"g1-t4-{uuid.uuid4().hex[:8]}"
@@ -668,6 +684,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--clips", nargs="+", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--max-credits", type=float, required=True)
+    ap.add_argument("--schema", type=Path, default=SCHEMA_PATH, help="record schema; a Run card must pass it")
     ap.add_argument("--print-remote-sha256", action="store_true")
     args = ap.parse_args(argv)
     if args.print_remote_sha256:
@@ -678,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
         args.out,
         max_credits=args.max_credits,
         tail_wait_s=TAIL_WAIT_S,
+        schema_path=args.schema,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return int(res.get("exit_code", EXIT_FAIL))
