@@ -67,7 +67,9 @@ EXIT_BAD_ARGS = 2
 EXIT_BUSY = 3
 EXIT_WRONG_GPU = 4
 EXIT_OVER_CAP = 5
+EXIT_PARTIAL = 6
 EXIT_STILL_ALIVE = 7
+REQUIRED_PARTS = ("sfx_beats", "speech", "text", "cuts")
 
 PINNED_PIP_PKGS = (
     "faster-whisper==1.2.1",
@@ -88,6 +90,7 @@ SESSION_RE = re.compile(
 NO_SESSIONS_LINE = "No active sessions found on server."
 
 # Self-contained remote worker (no Drive mount, no secrets, MIT/Apache-2.0 weights only, pinned pip versions).
+# Auto-selects cuda vs cpu so the exact same script can be verified end-to-end on CPU before T4 spend.
 # Invoked once per clip: `python /content/g1_t4_remote.py <clip_path> <out_json>`
 # (or `--setup` once to install pinned dependencies before processing clips).
 REMOTE_SCRIPT = f'''
@@ -95,19 +98,34 @@ import hashlib, json, subprocess, sys, time
 from pathlib import Path
 
 PINNED_PKGS = {list(PINNED_PIP_PKGS)!r}
+REQUIRED_PARTS = {list(REQUIRED_PARTS)!r}
 
 def install_once():
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *PINNED_PKGS], check=True)
     print("G1_SETUP_DONE", flush=True)
 
+def _has_cuda() -> bool:
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+def _err_msg(exc: BaseException) -> str:
+    return f"{{type(exc).__name__}}: {{str(exc)[:300]}}"
+
 def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.run):
     t0 = time.monotonic()
     cid = clip_path.stem
     measured = []
+    errors = {{}}
+    use_cuda = _has_cuda()
+    device = "cuda" if use_cuda else "cpu"
+    compute_type = "float16" if use_cuda else "int8"
     rec = {{
         "schema_version": "g1.v1",
         "clip_id": cid,
-        "tool": "A_t4",
+        "tool": "A_t4" if use_cuda else "A_cpu_real",
         "result": "test",
         "clock_fps": 30,
         "duration_s": 0.0,
@@ -116,14 +134,17 @@ def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.ru
         "measured_parts": measured,
     }}
 
-    # 1. Audio stem split via htdemucs (MIT): ONLY mark sfx_beats measured when demucs succeeds AND no_vocals.wav exists.
+    # 1. Audio stem split via htdemucs (MIT) using --mp3 (avoids torchaudio/torchcodec wav issue);
+    # ONLY mark sfx_beats measured when demucs succeeds AND no_vocals.mp3/wav exists.
     stems = out_json.parent / f"stems_{{cid}}"
     try:
         dr = demucs_runner(
-            ["demucs", "--two-stems=vocals", "-n", "htdemucs", "-o", str(stems), str(clip_path)],
+            ["demucs", "--two-stems=vocals", "-n", "htdemucs", "--mp3", "-o", str(stems), str(clip_path)],
             capture_output=True, text=True, check=False,
         )
-        no_voc = next(stems.rglob("no_vocals.wav"), None) if dr.returncode == 0 else None
+        no_voc = None
+        if dr.returncode == 0 and stems.exists():
+            no_voc = next(stems.rglob("no_vocals.mp3"), None) or next(stems.rglob("no_vocals.wav"), None)
         if dr.returncode == 0 and no_voc is not None and no_voc.is_file():
             import librosa
             y, sr = librosa.load(str(no_voc), sr=22050, mono=True)
@@ -134,14 +155,17 @@ def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.ru
             rec["sfx_beats"] = {{"beats_s": beats_s, "sfx_s": sfx_s}}
             measured.append("sfx_beats")
         else:
-            print(f"demucs failed rc={{dr.returncode}} for {{cid}}; sfx_beats not measured", file=sys.stderr, flush=True)
+            tail_err = ((dr.stderr or "") + " " + (dr.stdout or "")).strip()[-300:]
+            errors["sfx_beats"] = f"demucs rc={{dr.returncode}} no_voc={{bool(no_voc)}} {{tail_err}}"
+            print(f"sfx_beats error for {{cid}}: {{errors['sfx_beats']}}", file=sys.stderr, flush=True)
     except Exception as exc:
-        print(f"sfx_beats skipped for {{cid}}: {{type(exc).__name__}}", file=sys.stderr, flush=True)
+        errors["sfx_beats"] = _err_msg(exc)
+        print(f"sfx_beats error for {{cid}}: {{errors['sfx_beats']}}", file=sys.stderr, flush=True)
 
     # 2. Thai speech with word timestamps via faster-whisper small (MIT).
     try:
         from faster_whisper import WhisperModel
-        wm = WhisperModel("small", device="cuda", compute_type="float16")
+        wm = WhisperModel("small", device=device, compute_type=compute_type)
         segs, _info = wm.transcribe(str(clip_path), language="th", word_timestamps=True, vad_filter=True)
         speech = []
         for s in segs:
@@ -150,7 +174,8 @@ def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.ru
         rec["speech"] = speech
         measured.append("speech")
     except Exception as exc:
-        print(f"speech skipped for {{cid}}: {{type(exc).__name__}}", file=sys.stderr, flush=True)
+        errors["speech"] = _err_msg(exc)
+        print(f"speech error for {{cid}}: {{errors['speech']}}", file=sys.stderr, flush=True)
 
     # 3. Full-frame OCR at 1 fps via EasyOCR (Apache-2.0).
     import cv2
@@ -159,7 +184,7 @@ def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.ru
     rec["duration_s"] = round((cap.get(cv2.CAP_PROP_FRAME_COUNT) / fps) if fps else 0.0, 3)
     try:
         import easyocr
-        ocr = easyocr.Reader(["th", "en"], gpu=True)
+        ocr = easyocr.Reader(["th", "en"], gpu=use_cuda)
         step = max(1, int(round(fps)))
         text_ev = []
         idx = 0
@@ -177,25 +202,37 @@ def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.ru
         rec["text"] = text_ev
         measured.append("text")
     except Exception as exc:
-        print(f"text skipped for {{cid}}: {{type(exc).__name__}}", file=sys.stderr, flush=True)
+        errors["text"] = _err_msg(exc)
+        print(f"text error for {{cid}}: {{errors['text']}}", file=sys.stderr, flush=True)
     finally:
         cap.release()
 
-    # 4. Shot cuts via TransNetV2 (MIT).
+    # 4. Shot cuts via TransNetV2 (MIT): convert torch.Tensor -> numpy before predictions_to_scenes!
     try:
         from transnetv2_pytorch import TransNetV2
-        tn = TransNetV2().cuda().eval()
+        tn = TransNetV2()
+        tn = tn.cuda().eval() if use_cuda else tn.eval()
         _, single, _ = tn.predict_video(str(clip_path))
-        scenes = tn.predictions_to_scenes(single)
+        single_np = single.cpu().detach().numpy() if hasattr(single, "detach") else single
+        scenes = tn.predictions_to_scenes(single_np)
         rec["cuts"] = [round(float(s[0]) / fps, 3) for s in scenes[1:]]
         measured.append("cuts")
     except Exception as exc:
-        print(f"cuts skipped for {{cid}}: {{type(exc).__name__}}", file=sys.stderr, flush=True)
+        errors["cuts"] = _err_msg(exc)
+        print(f"cuts error for {{cid}}: {{errors['cuts']}}", file=sys.stderr, flush=True)
 
+    missing = [p for p in REQUIRED_PARTS if p not in measured]
+    if errors:
+        rec["notes"] = f"device={{device}} missing={{','.join(missing)}} errors=" + json.dumps(errors, ensure_ascii=False)[:600]
+    else:
+        rec["notes"] = f"device={{device}} all_parts_ok"
     rec["runtime_min"] = round((time.monotonic() - t0) / 60.0, 4)
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
-    print(f"G1_CLIP_DONE {{cid}} parts={{','.join(measured)}}", flush=True)
+    if missing:
+        print(f"G1_CLIP_PARTIAL {{cid}} parts={{','.join(measured)}} missing={{','.join(missing)}}", flush=True)
+    else:
+        print(f"G1_CLIP_DONE {{cid}} parts={{','.join(measured)}}", flush=True)
 
 if __name__ == "__main__":
     if len(sys.argv) == 2 and sys.argv[1] == "--setup":
@@ -403,6 +440,7 @@ def run_t4(
     might_exist = False
     endpoint = ""
     completed_remote: list[str] = []
+    partial_clips: dict[str, list[str]] = {}
     downloaded: list[str] = []
     result_summary: dict[str, Any] = {
         "ok": False,
@@ -412,19 +450,20 @@ def run_t4(
         "max_wall_s": round(max_wall_s, 1),
         "usage_start": usage_start,
         "downloaded": downloaded,
+        "partial_clips": partial_clips,
     }
 
-    def _try_download_clip(clip: Path) -> bool:
+    def _try_download_clip(clip: Path) -> dict[str, Any] | None:
         dst = out_dir / f"{clip.stem}.json"
-        if str(dst) in downloaded:
-            return True
+        if str(dst) in downloaded and dst.is_file():
+            return json.loads(dst.read_text(encoding="utf-8"))
         dl = runner(["download", "-s", name, f"/content/g1_out/{clip.stem}.json", str(dst)], colab_bin=colab_bin, timeout=90)
         if dl.returncode != 0 or not dst.is_file():
-            return False
+            return None
         rec = json.loads(dst.read_text(encoding="utf-8"))
         _validate_record(rec, schema_path)
         downloaded.append(str(dst))
-        return True
+        return rec
 
     try:
         # Guard 1 (orphan safety): mark might_exist=True BEFORE calling `colab new`!
@@ -451,14 +490,26 @@ def run_t4(
             })
             return result_summary
 
-        # Guard 4: Check returncode of mkdir, upload, and setup.
-        mk = runner(
-            ["exec", "-s", name, "--timeout", "30"],
-            colab_bin=colab_bin, timeout=min(60.0, rem()),
-            stdin="import pathlib; pathlib.Path('/content/g1_in').mkdir(parents=True, exist_ok=True); pathlib.Path('/content/g1_out').mkdir(parents=True, exist_ok=True); print('MKDIR_OK')",
-        )
-        if mk.returncode != 0 or "MKDIR_OK" not in (mk.stdout or ""):
-            raise RuntimeError(f"remote mkdir failed ({mk.returncode}): {_tail(mk)}")
+        # Guard 4 (CTO #4): retry first `exec` (mkdir) up to 3 times (30s kernel + 40s grace) within rem().
+        mkdir_ok = False
+        last_mk = None
+        for attempt in range(1, 4):
+            left = rem()
+            call_to = min(70.0, left)
+            try:
+                mk = runner(
+                    ["exec", "-s", name, "--timeout", "30"],
+                    colab_bin=colab_bin, timeout=call_to,
+                    stdin="import pathlib; pathlib.Path('/content/g1_in').mkdir(parents=True, exist_ok=True); pathlib.Path('/content/g1_out').mkdir(parents=True, exist_ok=True); print('MKDIR_OK')",
+                )
+                last_mk = mk
+                if mk.returncode == 0 and "MKDIR_OK" in (mk.stdout or ""):
+                    mkdir_ok = True
+                    break
+            except Exception as exc:  # noqa: BLE001 -- retry transient first-exec hang/error
+                print(f"[mkdir try {attempt}/3] {type(exc).__name__}: {exc}", flush=True)
+        if not mkdir_ok:
+            raise RuntimeError(f"remote mkdir failed after 3 tries: {_tail(last_mk)}")
 
         script_file = out_dir / "_g1_t4_remote.py"
         script_file.write_text(REMOTE_SCRIPT, encoding="utf-8")
@@ -471,39 +522,68 @@ def run_t4(
             if up_c.returncode != 0:
                 raise RuntimeError(f"clip upload failed for {clip.name} ({up_c.returncode}): {_tail(up_c)}")
 
+        # CTO #2: capture stdout + stderr tail inside the cell and print G1_RC rc=<n> (never rely on colab exec exit code / sys.exit).
+        su_code = (
+            "import subprocess, sys\n"
+            "r = subprocess.run([sys.executable, '/content/g1_t4_remote.py', '--setup'], capture_output=True, text=True)\n"
+            "print(r.stdout or '', end='')\n"
+            "if r.stderr: print('STDERR_TAIL:', r.stderr[-2000:])\n"
+            "print(f'G1_SETUP_RC rc={r.returncode}', flush=True)\n"
+        )
         su = runner(
             ["exec", "-s", name, "--timeout", str(int(max(30, min(300.0, rem()))))],
             colab_bin=colab_bin, timeout=max(60.0, min(330.0, rem())),
-            stdin="import subprocess, sys; r = subprocess.run([sys.executable, '/content/g1_t4_remote.py', '--setup'], text=True); sys.exit(r.returncode)",
+            stdin=su_code,
         )
-        if su.returncode != 0 or "G1_SETUP_DONE" not in (su.stdout or ""):
-            raise RuntimeError(f"remote setup failed ({su.returncode}): {_tail(su)}")
+        su_out = su.stdout or ""
+        if su.returncode != 0 or "G1_SETUP_DONE" not in su_out or "G1_SETUP_RC rc=0" not in su_out:
+            raise RuntimeError(f"remote setup failed ({su.returncode}): {_tail(su, 2000)}")
 
         # Guard 7: Run and download ONE CLIP AT A TIME so partial progress survives timeout.
         for clip in clips:
             left = rem()
+            clip_code = (
+                "import subprocess, sys\n"
+                f"r = subprocess.run([sys.executable, '/content/g1_t4_remote.py', '/content/g1_in/{clip.name}', '/content/g1_out/{clip.stem}.json'], capture_output=True, text=True)\n"
+                "print(r.stdout or '', end='')\n"
+                "if r.stderr: print('STDERR_TAIL:', r.stderr[-2000:])\n"
+                f"print(f'G1_CLIP_RC {clip.stem} rc={{r.returncode}}', flush=True)\n"
+            )
             ex = runner(
                 ["exec", "-s", name, "--timeout", str(int(max(30, left)))],
                 colab_bin=colab_bin,
                 timeout=max(60.0, left),
-                stdin=(
-                    "import subprocess, sys\n"
-                    f"r = subprocess.run([sys.executable, '/content/g1_t4_remote.py', '/content/g1_in/{clip.name}', '/content/g1_out/{clip.stem}.json'], text=True)\n"
-                    "sys.exit(r.returncode)\n"
-                ),
+                stdin=clip_code,
             )
-            marker = f"G1_CLIP_DONE {clip.stem}"
-            if ex.returncode != 0 or marker not in (ex.stdout or ""):
-                raise RuntimeError(f"remote clip {clip.stem} failed ({ex.returncode}): {_tail(ex)}")
+            ex_out = ex.stdout or ""
+            rc_marker = f"G1_CLIP_RC {clip.stem} rc=0"
+            done_marker = f"G1_CLIP_DONE {clip.stem}"
+            part_marker = f"G1_CLIP_PARTIAL {clip.stem}"
+            if ex.returncode != 0 or rc_marker not in ex_out or (done_marker not in ex_out and part_marker not in ex_out):
+                raise RuntimeError(f"remote clip {clip.stem} failed ({ex.returncode}): {_tail(ex, 2000)}")
             completed_remote.append(clip.stem)
-            if not _try_download_clip(clip):
+            rec = _try_download_clip(clip)
+            if rec is None:
                 raise RuntimeError(f"download/validation failed for {clip.stem}")
+            # CTO #3: require ALL 4 parts to count as success; keep JSON and report partial otherwise.
+            missing = [p for p in REQUIRED_PARTS if p not in (rec.get("measured_parts") or [])]
+            if missing:
+                partial_clips[clip.stem] = missing
+                print(f"[PARTIAL] {clip.stem} missing={missing} notes={rec.get('notes', '')}", file=sys.stderr, flush=True)
 
         # Guard 6: Confirm all expected clips completed & downloaded.
         if len(downloaded) != len(clips):
             raise RuntimeError(f"incomplete outputs: downloaded {len(downloaded)} of {len(clips)}")
-        print(f"G1_T4_DONE {len(downloaded)}", flush=True)
-        result_summary.update({"ok": True, "exit_code": EXIT_OK, "completed_remote": completed_remote})
+        if partial_clips:
+            result_summary.update({
+                "ok": False,
+                "exit_code": EXIT_PARTIAL,
+                "reason": f"partial outputs (missing parts): {partial_clips}",
+                "completed_remote": completed_remote,
+            })
+        else:
+            print(f"G1_T4_DONE {len(downloaded)}", flush=True)
+            result_summary.update({"ok": True, "exit_code": EXIT_OK, "completed_remote": completed_remote})
     except _StopRequested as exc:
         result_summary.update({"ok": False, "exit_code": EXIT_FAIL, "reason": f"interrupted: {exc}", "completed_remote": completed_remote})
     except Exception as exc:  # noqa: BLE001 -- must always reach finally to clean up VM

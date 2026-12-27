@@ -21,8 +21,8 @@ def _cp(stdout: str = "", returncode: int = 0, stderr: str = "") -> subprocess.C
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
-def _valid_rec(cid: str, measured=("cuts",)) -> str:
-    return json.dumps({
+def _valid_rec(cid: str, measured=t4.REQUIRED_PARTS) -> str:
+    rec = {
         "schema_version": "g1.v1",
         "clip_id": cid,
         "tool": "A_t4",
@@ -32,8 +32,16 @@ def _valid_rec(cid: str, measured=("cuts",)) -> str:
         "source_sha256": ZERO_SHA,
         "runtime_min": 0.1,
         "measured_parts": list(measured),
-        "cuts": [2.0],
-    })
+    }
+    if "cuts" in measured:
+        rec["cuts"] = [2.0]
+    if "speech" in measured:
+        rec["speech"] = []
+    if "text" in measured:
+        rec["text"] = []
+    if "sfx_beats" in measured:
+        rec["sfx_beats"] = {"beats_s": [], "sfx_s": []}
+    return json.dumps(rec)
 
 
 def test_item1_colab_new_failure_still_looks_up_and_deletes_orphan(tmp_path: Path):
@@ -75,7 +83,7 @@ def test_item2_unconfirmed_delete_forces_nonzero_and_prints_still_alive(tmp_path
             fake.started = True
             return _cp("ok")
         if args[0] == "exec":
-            return _cp("MKDIR_OK\nG1_SETUP_DONE\n")
+            return _cp("MKDIR_OK\nG1_SETUP_DONE\nG1_SETUP_RC rc=0\n")
         return _cp("ok")
     fake.started = False  # type: ignore[attr-defined]
 
@@ -159,11 +167,11 @@ def test_item7_partial_clip_output_saved_before_timeout_on_second_clip(tmp_path:
             if "MKDIR_OK" in stdin:
                 return _cp("MKDIR_OK\n")
             if "--setup" in stdin:
-                return _cp("G1_SETUP_DONE\n")
+                return _cp("G1_SETUP_DONE\nG1_SETUP_RC rc=0\n")
             if "S2.mp4" in stdin:
-                return _cp("G1_CLIP_DONE S2 cuts\n")
+                return _cp("G1_CLIP_DONE S2 cuts,speech,text,sfx_beats\nG1_CLIP_RC S2 rc=0\n")
             if "S3.mp4" in stdin:
-                return _cp("timeout on S3", returncode=124)
+                return _cp("timeout on S3\nG1_CLIP_RC S3 rc=124\n", returncode=0)
         if args[0] == "download" and "S2.json" in args[3]:
             Path(args[-1]).write_text(_valid_rec("S2"), encoding="utf-8")
             return _cp("ok")
@@ -207,8 +215,8 @@ def test_item9_and_10_max_credits_gate_and_happy_path(tmp_path: Path):
             if "MKDIR_OK" in stdin:
                 return _cp("MKDIR_OK\n")
             if "--setup" in stdin:
-                return _cp("G1_SETUP_DONE\n")
-            return _cp("G1_CLIP_DONE S2 cuts\n")
+                return _cp("G1_SETUP_DONE\nG1_SETUP_RC rc=0\n")
+            return _cp("G1_CLIP_DONE S2 cuts,speech,text,sfx_beats\nG1_CLIP_RC S2 rc=0\n")
         if args[0] == "download":
             Path(args[-1]).write_text(_valid_rec("S2"), encoding="utf-8")
             return _cp("ok")
@@ -333,3 +341,50 @@ def test_late_appearing_vm_after_new_timeout_is_deleted_after_tail_wait(tmp_path
     # CLI must NOT expose --no-tail-wait.
     with pytest.raises(SystemExit):
         t4.main(["--clips", str(clip), "--out", str(tmp_path / "cli"), "--max-credits", "0.6", "--no-tail-wait"])
+
+
+def test_cto_round2_fixes_mkdir_retry_partial_exit_and_tensor_numpy(tmp_path: Path):
+    """Covers CTO round-2 items 1-4: tensor->numpy in REMOTE_SCRIPT, colab exec rc=0 marker, EXIT_PARTIAL=6, mkdir 3x retry."""
+    assert "single.cpu().detach().numpy()" in t4.REMOTE_SCRIPT
+    assert "--mp3" in t4.REMOTE_SCRIPT and "no_vocals.mp3" in t4.REMOTE_SCRIPT
+
+    clip = tmp_path / "S2.mp4"
+    clip.write_bytes(b"ok")
+    mkdir_tries = {"n": 0}
+    stopped = {"done": False}
+    calls: list[list[str]] = []
+
+    def fake_partial(args, **kw):
+        calls.append(args)
+        if args[0] == "usage":
+            return _cp("Current balance: 2499.86\nUsage rate: 0.00\nActive assignments: 0\n")
+        if args[0] == "sessions":
+            if stopped["done"] or not any(c[0] == "new" for c in calls):
+                return _cp("No active sessions found on server.\n")
+            return _cp("[my-t4] ep-r2 | Hardware: T4 | Shape: std | Variant: GPU\n")
+        if args[0] == "exec":
+            st_in = kw.get("stdin") or ""
+            if "MKDIR_OK" in st_in:
+                mkdir_tries["n"] += 1
+                if mkdir_tries["n"] < 3:
+                    raise TimeoutError("first exec hung")
+                return _cp("MKDIR_OK\n")
+            if "--setup" in st_in:
+                return _cp("G1_SETUP_DONE\nG1_SETUP_RC rc=0\n")
+            return _cp("G1_CLIP_PARTIAL S2 parts=cuts missing=sfx_beats,speech,text\nG1_CLIP_RC S2 rc=0\n")
+        if args[0] == "download":
+            Path(args[-1]).write_text(_valid_rec("S2", measured=("cuts",)), encoding="utf-8")
+            return _cp("ok")
+        if args[0] == "stop":
+            stopped["done"] = True
+            return _cp("stopped")
+        return _cp("ok")
+
+    out_dir = tmp_path / "partial"
+    res = t4.run_t4([clip], out_dir, max_credits=0.6, runner=fake_partial, sleep_fn=lambda _s: None, tail_wait_s=0, session_name="my-t4", install_signals=False)
+    assert mkdir_tries["n"] == 3
+    assert res["ok"] is False
+    assert res["exit_code"] == t4.EXIT_PARTIAL
+    assert res["partial_clips"]["S2"] == ["sfx_beats", "speech", "text"]
+    assert (out_dir / "S2.json").is_file()
+    assert res["runtime_deleted"] is True
