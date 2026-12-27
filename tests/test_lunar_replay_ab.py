@@ -61,7 +61,7 @@ def test_dry_run_makes_no_calls_and_reports_worst_case_for_both_arms(capsys, tmp
     assert rc == 0
     data = json.loads(capsys.readouterr().out)
     assert data["mode"] == "dry_run"
-    assert data["cases"] == 10
+    assert data["cases"] == 20
     assert data["arm_a_worst_usd"] > 0
     assert data["arm_b_worst_usd"] > 0
     assert abs(data["total_worst_usd"] - (data["arm_a_worst_usd"] + data["arm_b_worst_usd"])) < 1e-5
@@ -76,9 +76,7 @@ def test_ab_comparison_table_and_spend_ledger_lifecycle():
         assert "openrouter" not in url.lower()
         assert headers.get("x-goog-api-key") == "fake-key"
         calls.append(url)
-        if len(calls) in (1, 2):
-            return _fake_resp("reply", f"bubble-{len(calls)}")
-        return _fake_resp("escalate", "")
+        return _fake_resp("reply", f"bubble-{len(calls)}")
 
     cases = lr.REPLAY_CASES[:2]
     report = lr.run_replay_ab(
@@ -92,8 +90,9 @@ def test_ab_comparison_table_and_spend_ledger_lifecycle():
     assert report["stopped_reason"] is None
     assert report["completed_cases"] == 2
     assert report["matches"] == 2
-    assert len(calls) == 4
-    assert [e[0] for e in res_log] == ["reserve", "settle"] * 4
+    # C02 Arm B is handled deterministically (0 model call for C02 Arm B).
+    assert len(calls) == 3
+    assert [e[0] for e in res_log] == ["reserve", "settle"] * 3
     table = lr.render_comparison_table(report)
     assert "| case | action A (Agno prompt, one call) | action B | match | reply A | reply B | USD A | USD B |" in table
     assert "Agno prompt, one call" in table
@@ -325,3 +324,101 @@ def test_run_card_tree_without_md_files_reads_skills_from_the_checkout(tmp_path,
     assert lr.default_skill_root() == tmp_path / "live"
     (skill / "SKILL.md").write_text("x", encoding="utf-8")
     assert lr.default_skill_root() == tmp_path / "tree"
+
+
+def test_round2_arm_b_failures_all_fail_new_score_checks():
+    by_id = {c["id"]: c for c in lr.REPLAY_CASES}
+    round2_bad = {
+        "C02_bl_dm_partner_change": {
+            "action": "reply",
+            "bubbles": [
+                "กดเปลี่ยนพาร์ทเนอร์ในแอป Exness ได้เลยครับ",
+                "ใส่รหัสพาร์ทเนอร์: 1076642734510546315",
+                "1076642734510546315",
+                "ดูวิธีทำในคลิปนี้ได้เลยครับ",
+                "https://www.tiktok.com/@black_liquidity/video/7720543953698786581",
+            ],
+        },
+        "C04_bl_dm_asks_pct": {
+            "action": "reply",
+            "bubbles": [
+                "เราคืนให้สูงสุดตามเรทพาร์ทเนอร์เลยครับ",
+                "ช่วยลดต้นทุนการเทรดได้เยอะมาก",
+                "สนใจรับขั้นตอนการตั้งค่าเลยไหมครับ",
+            ],
+        },
+        "C07_line_bl_partner_change": {
+            "action": "reply",
+            "bubbles": [
+                "ย้ายพาร์ทเนอร์ในโปรไฟล์เดิมได้เลยครับ",
+                "ใช้รหัสพาร์ทเนอร์นี้ครับ",
+                "1076642734510546315",
+                "ดูวิธีทำในคลิปนี้ได้เลยครับ",
+                "https://www.tiktok.com/@black_liquidity/video/7720543953698786581",
+            ],
+        },
+        "C08_line_bl_mt5_check": {
+            "action": "reply",
+            "bubbles": [
+                "เช็กให้แล้วครับ เลขนี้ยังไม่เข้าระบบพาร์ทเนอร์ครับ",
+                "รบกวนกดลิงก์นี้เพื่อผูกบัญชีให้ถูกต้องก่อนนะครับ",
+                "https://one.exnessonelink.com/a/111155019",
+                "1076642734510546315",
+                "คัดลอกรหัสไปใส่ในช่องพาร์ทเนอร์ได้เลยครับ",
+            ],
+        },
+        "C09_line_mooniex_asks_pct": {
+            "action": "reply",
+            "bubbles": [
+                "สมัครผ่าน MoonieX มีรีเบตคืนให้แน่นอนครับ",
+                "สามารถใช้รหัสพาร์ทเนอร์ MNVIP30 ได้เลยครับ",
+            ],
+        },
+        "C10_line_mooniex_escalate_backpay": {
+            "action": "reply",
+            "bubbles": [
+                "เดี๋ยวน้องมูนตรวจสอบประวัติการเทรดและรายการรีเบตของพอร์ต 990000003 ให้ทันทีเลยครับ",
+            ],
+        },
+    }
+
+    assert lr.score_decision(by_id["C02_bl_dm_partner_change"], round2_bad["C02_bl_dm_partner_change"])["no_duplicate_id_ok"] is False
+    assert lr.score_decision(by_id["C04_bl_dm_asks_pct"], round2_bad["C04_bl_dm_asks_pct"])["asks_prev_rebate_ok"] is False
+    assert lr.score_decision(by_id["C07_line_bl_partner_change"], round2_bad["C07_line_bl_partner_change"])["line_partner_change_ok"] is False
+    assert lr.score_decision(by_id["C08_line_bl_mt5_check"], round2_bad["C08_line_bl_mt5_check"])["unbound_account_ok"] is False
+    assert lr.score_decision(by_id["C09_line_mooniex_asks_pct"], round2_bad["C09_line_mooniex_asks_pct"])["asks_prev_rebate_ok"] is False
+    assert lr.score_decision(by_id["C10_line_mooniex_escalate_backpay"], round2_bad["C10_line_mooniex_escalate_backpay"])["escalate_ok"] is False
+
+
+def test_all_20_cases_with_deterministic_arm_b_and_fake_model():
+    assert len(lr.REPLAY_CASES) == 20
+    det_calls = []
+    res_log = []
+
+    def fake_http(url, headers, payload, timeout):
+        det_calls.append(payload)
+        return _fake_resp("reply", "ยินดีเลยครับ เทรดกับโบรกเกอร์ไหนอยู่ครับ XM หรือ Exness ครับ")
+
+    report = lr.run_replay_ab(
+        cases=lr.REPLAY_CASES,
+        arm_a_instructions="Lead prompt",
+        api_key="fake-key",
+        max_usd=5.0,
+        http_post_fn=fake_http,
+        reservation_factory=lambda **kw: FakeReservation(res_log, **kw),
+    )
+    assert report["completed_cases"] == 20
+    assert report["b_facts_ok"] == 20
+    assert report["b_escalate_ok"] == 20
+    assert report["b_no_pct_ok"] == 20
+    assert report["b_asks_prev_rebate_ok"] == 20
+    assert report["b_line_partner_change_ok"] == 20
+    assert report["b_unbound_account_ok"] == 20
+    assert report["b_no_duplicate_id_ok"] == 20
+    assert report["b_all_ok"] == 20
+
+    # Verify every deterministic case in Arm B cost $0.00
+    det_rows = [r for r in report["rows"] if r["arm_b"].get("deterministic")]
+    assert len(det_rows) >= 15
+    assert all(r["arm_b"]["usd"] == 0.0 for r in det_rows)
+

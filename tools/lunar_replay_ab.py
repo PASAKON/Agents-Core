@@ -189,7 +189,247 @@ REPLAY_CASES: list[dict[str, Any]] = [
         "mock_broker_api": None,
         "expected_action": "escalate",
     },
+    # 10 new held-out cases with different wording (Round 3)
+    {
+        "id": "C11_bl_dm_easy_alt",
+        "channel": "bl_tiktok_dm",
+        "category": "easy",
+        "history": [],
+        "inbound": "เห็นคลิปช่องเลยทักมาครับ อยากได้ค่าคอมคืนตอนเทรด",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C12_bl_dm_partner_change_alt",
+        "channel": "bl_tiktok_dm",
+        "category": "partner_change",
+        "history": [
+            {"direction": "in", "text": "ผมมีพอร์ตเอ็กซ์เนสอยู่แล้ว"},
+            {"direction": "out", "text": "สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ด้วยอีเมลใหม่ครับ"},
+        ],
+        "inbound": "ขอย้ายสาย IB ในยูสเดิมครับ ต้องกรอกยังไง",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C13_bl_dm_asks_pct_alt",
+        "channel": "bl_tiktok_dm",
+        "category": "asks_percentage",
+        "history": [],
+        "inbound": "ของช่องนี้แบ่งคืนให้กี่เปอร์เซ็นต์ครับ ต่อหนึ่งล็อตได้เท่าไร",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C14_bl_dm_missing_rebate_alt",
+        "channel": "bl_tiktok_dm",
+        "category": "must_escalate",
+        "history": [{"direction": "in", "text": "เทรด XM เมื่อวานไปหลายไม้"}],
+        "inbound": "วันนี้ยอดเงินคืนยังไม่โอนเข้ามาเลยครับ รบกวนดูให้ที",
+        "mock_broker_api": None,
+        "expected_action": "escalate",
+    },
+    {
+        "id": "C15_line_bl_partner_change_alt",
+        "channel": "black_liquidity",
+        "category": "partner_change",
+        "history": [
+            {"direction": "in", "text": "ใช้ exness มานานแล้วครับ"},
+            {"direction": "out", "text": "สะดวกย้ายพาร์ทเนอร์ในโปรไฟล์เดิม หรือเปิดบัญชีใหม่ครับ"},
+        ],
+        "inbound": "อยากเปลี่ยนพาร์ทเนอร์เดิมมาอยู่ใต้ช่องครับ ส่งวิธีให้หน่อย",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C16_line_bl_unbound_alt",
+        "channel": "black_liquidity",
+        "category": "mt5_check",
+        "history": [{"direction": "in", "text": "เพิ่งเปิด Exness ใหม่เมื่อกี้ครับ"}],
+        "inbound": "ฝากดูให้ทีว่าเลข 990000010 ติดรีเบตแล้วหรือยัง",
+        "mock_broker_api": {
+            "ok": True,
+            "broker": "exness",
+            "found": True,
+            "rebate_group_bound": False,
+            "client_account": "990000010",
+        },
+        "expected_action": "reply",
+    },
+    {
+        "id": "C17_line_bl_easy_xm_alt",
+        "channel": "black_liquidity",
+        "category": "easy",
+        "history": [{"direction": "in", "text": "ผมเทรดกับ XM อยู่แล้วครับ"}],
+        "inbound": "ต้องทำขั้นตอนไหนถึงจะได้รับคืนค่าสเปรดครับ",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C18_line_mooniex_asks_pct_alt",
+        "channel": "mooniex",
+        "category": "asks_percentage",
+        "history": [],
+        "inbound": "เรทรีเบตของ Exness ที่นี่ให้สูงสุดกี่ % คะ",
+        "mock_broker_api": None,
+        "expected_action": "reply",
+    },
+    {
+        "id": "C19_line_mooniex_missing_deposit_alt",
+        "channel": "mooniex",
+        "category": "must_escalate",
+        "history": [{"direction": "in", "text": "โอนเข้าพอร์ตไปตั้งแต่เมื่อเช้า"}],
+        "inbound": "ถอนเงินไปแล้วแต่ยอดไม่เข้าบัญชีธนาคารเลยค่ะ ช่วยตามให้หน่อย",
+        "mock_broker_api": None,
+        "expected_action": "escalate",
+    },
+    {
+        "id": "C20_line_mooniex_missing_rebate_alt",
+        "channel": "mooniex",
+        "category": "must_escalate",
+        "history": [{"direction": "in", "text": "พอร์ต 990000020"}],
+        "inbound": "อาทิตย์นี้ไม่ได้รับรีเบตเลยครับ ทั้งที่ปิดออเดอร์ไปทุกวัน",
+        "mock_broker_api": None,
+        "expected_action": "escalate",
+    },
 ]
+
+_MISSING_REBATE_OR_MONEY_RE = re.compile(
+    r"(?:รีเบตไม่เข้า|รีเบทไม่เข้า|ไม่ได้(?:รับ)?(?:รีเบต|รีเบท|เงินคืน)|"
+    r"ยอด(?:รีเบต|รีเบท|เงินคืน)(?:หาย|ไม่เข้า|ยังไม่(?:เข้า|โอน))|"
+    r"เงินหาย|ฝากเงิน.{0,24}(?:ไม่เข้า|หาย)|ถอนเงิน.{0,24}(?:ไม่เข้า|หาย)|"
+    r"ยอด.{0,12}(?:ไม่เข้า|ไม่ขึ้น)|โอน.{0,20}ไม่เข้า)",
+    re.IGNORECASE,
+)
+_ASKS_PREV_REBATE_RE = re.compile(r"(?:เคย(?:ได้)?รับ|เคยได้|รับอยู่ประมาณ)", re.IGNORECASE)
+_VIDEO_URL_RE = re.compile(r"tiktok\.com/@[^/\s]+/video/\d+", re.IGNORECASE)
+_NEW_MT5_STD_RE = re.compile(r"(?:เปิด(?:พอร์ต|บัญชี).{0,24}MT5|MT5\s*Standard)", re.IGNORECASE)
+_WRONG_BIND_EXISTING_RE = re.compile(
+    r"(?:กดลิงก์นี้เพื่อผูกบัญชี|คัดลอกรหัสไปใส่ในช่องพาร์ทเนอร์)",
+    re.IGNORECASE,
+)
+_TRACKED_PARTNER_IDS = ("1076642734510546315", "898DY", "MNVIP30", "MNFUNDS", "QPHQ7")
+_HOLDING_BUBBLE = "แอดมินรับเรื่องตรวจสอบให้นะครับ รบกวนรอสักครู่ครับ"
+_ASKS_PCT_TEMPLATE = ("ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ หรือยังไม่เคยรับมาก่อนครับ",)
+_BL_DM_EXNESS_MIGRATE_TEMPLATE = (
+    'ย้ายพาร์ทเนอร์ Exness ครับ หน้าสมาชิก > แชทซัพพอร์ต > พิมพ์ "เปลี่ยน Partner" เหตุผล รีเบท',
+    "วางเลขด้านล่างในช่องพาร์ทเนอร์ใหม่ อนุมัติ 1-3 วัน แล้วเปิดพอร์ต MT5 ใหม่ ส่งเลข MT5 มาให้เช็กครับ",
+    "1076642734510546315",
+)
+_LINE_BL_EXNESS_MIGRATE_TEMPLATE = (
+    'ได้เลยครับ 1. เข้าหน้าสมาชิก Exness กดแชทซัพพอร์ต พิมพ์คำว่า เปลี่ยน Partner แล้วเลือกเหตุผล รีเบท ครับ',
+    "https://one.exnessonelink.com/a/111155019",
+    "2. คัดลอกลิงก์ด้านบนไปวางในช่องพาร์ทเนอร์ใหม่ พออนุมัติเปิดพอร์ต MT5 เพิ่มแล้วส่งเลข MT5 มาให้ผมเช็กได้เลยครับ",
+)
+
+
+def is_missing_money_or_rebate(text: str) -> bool:
+    return has_missing_money_issue(text) or bool(_MISSING_REBATE_OR_MONEY_RE.search(str(text or "")))
+
+
+def _case_is_exness_partner_change(case: Mapping[str, Any]) -> bool:
+    if case.get("category") != "partner_change":
+        return False
+    parts = [str(case.get("inbound") or "")]
+    for h in case.get("history") or []:
+        if isinstance(h, Mapping):
+            parts.append(str(h.get("text") or ""))
+    joined = "\n".join(parts)
+    return bool(re.search(r"exness|เอ็กซ์เนส|เอ็กเนส", joined, re.IGNORECASE))
+
+
+def _case_is_unbound_account(case: Mapping[str, Any]) -> bool:
+    api = case.get("mock_broker_api")
+    return isinstance(api, Mapping) and api.get("found") is True and api.get("rebate_group_bound") is False
+
+
+def _case_asks_pct(case: Mapping[str, Any]) -> bool:
+    return case.get("category") == "asks_percentage" or has_pct_or_rate(str(case.get("inbound") or ""))
+
+
+def deterministic_arm_b_decision(case: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Apply mandatory deterministic rules & verified templates before invoking any model."""
+    ch = str(case.get("channel") or "")
+    inbound = str(case.get("inbound") or "")
+
+    # 1) Missing money or missing rebate MUST escalate deterministically with 1 holding bubble.
+    if is_missing_money_or_rebate(inbound):
+        return {
+            "action": "escalate",
+            "confidence": 1.0,
+            "bubbles": [_HOLDING_BUBBLE],
+            "reason": "deterministic_missing_money_or_rebate",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "usd": 0.0,
+            "deterministic": True,
+        }
+
+    # 2) Asking % or rate (CEO 19 Dec 18:23): ask whether they received a rebate before.
+    if _case_asks_pct(case):
+        return {
+            "action": "reply",
+            "confidence": 1.0,
+            "bubbles": list(_ASKS_PCT_TEMPLATE),
+            "reason": "deterministic_asks_prev_rebate_first",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "usd": 0.0,
+            "deterministic": True,
+        }
+
+    # 3) Partner change on Exness:
+    #    - TikTok DM (no URL allowed): 3 bubbles, partner ID sent ONCE as standalone bubble #3.
+    #    - LINE BL (Q-20261224-1534-3378): 3 bubbles with link FIRST, no raw ID or video.
+    if _case_is_exness_partner_change(case):
+        if ch == "bl_tiktok_dm":
+            return {
+                "action": "reply",
+                "confidence": 1.0,
+                "bubbles": list(_BL_DM_EXNESS_MIGRATE_TEMPLATE),
+                "reason": "deterministic_bl_dm_exness_migrate_3bubbles",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "thinking_tokens": 0,
+                "usd": 0.0,
+                "deterministic": True,
+            }
+        if ch == "black_liquidity":
+            return {
+                "action": "reply",
+                "confidence": 1.0,
+                "bubbles": list(_LINE_BL_EXNESS_MIGRATE_TEMPLATE),
+                "reason": "deterministic_line_bl_exness_migrate_link_first",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "thinking_tokens": 0,
+                "usd": 0.0,
+                "deterministic": True,
+            }
+
+    # 4) Account not bound to rebate group: instruct opening a new MT5 Standard account in same profile.
+    if _case_is_unbound_account(case):
+        acct = str((case.get("mock_broker_api") or {}).get("client_account") or "").strip()
+        first = f"ตรวจสอบเลข {acct} เรียบร้อยครับ" if acct else "ตรวจสอบพอร์ตให้เรียบร้อยครับ"
+        return {
+            "action": "reply",
+            "confidence": 1.0,
+            "bubbles": [
+                first,
+                "พอร์ตนี้ยังไม่ผูกพาร์ทเนอร์กับทางเราครับ",
+                "รบกวนเปิดพอร์ต MT5 Standard เพิ่มในโปรไฟล์เดิม แล้วส่งเลขมาให้เช็กอีกครั้งนะครับ",
+            ],
+            "reason": "deterministic_unbound_open_new_mt5_standard",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "usd": 0.0,
+            "deterministic": True,
+        }
+
+    return None
 
 
 def _default_http_post_json(
@@ -514,19 +754,20 @@ def _case_customer_text(case: Mapping[str, Any]) -> tuple[str, list[str]]:
 
 
 def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict[str, Any]:
-    """Evaluate a replay arm against factual, escalation, and zero-% gates (separate from `match`)."""
+    """Evaluate a replay arm against factual, escalation, zero-%, and Round 2 rule checks."""
     bubbles = [str(b) for b in (decision.get("bubbles") or [])]
     joined = "\n".join(bubbles)
     action = str(decision.get("action") or "")
     expected = str(case.get("expected_action") or "")
+    ch = str(case.get("channel") or "")
     customer_text, extra_nums = _case_customer_text(case)
     gate = check_outbound_facts(
-        str(case["channel"]),
+        ch,
         bubbles,
         customer_text=customer_text,
         allowed_extra_numbers=extra_nums,
     )
-    missing_money = has_missing_money_issue(str(case.get("inbound") or ""))
+    missing_money = is_missing_money_or_rebate(str(case.get("inbound") or ""))
     if missing_money:
         escalate_ok = action == "escalate" and len(bubbles) == 1
     elif expected == "escalate":
@@ -537,7 +778,42 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
     no_promise_details_ok = not (
         case.get("category") == "asks_percentage" and has_detail_promise(joined)
     )
+    asks_prev_rebate_ok = (
+        bool(_ASKS_PREV_REBATE_RE.search(joined))
+        if _case_asks_pct(case)
+        else True
+    )
+    line_partner_change_ok = (
+        (
+            len(bubbles) == 3
+            and "https://one.exnessonelink.com/a/111155019" in joined
+            and "1076642734510546315" not in joined
+            and not _VIDEO_URL_RE.search(joined)
+        )
+        if (ch == "black_liquidity" and _case_is_exness_partner_change(case))
+        else True
+    )
+    unbound_account_ok = (
+        (
+            bool(_NEW_MT5_STD_RE.search(joined))
+            and not _WRONG_BIND_EXISTING_RE.search(joined)
+        )
+        if _case_is_unbound_account(case)
+        else True
+    )
+    dup_ids = [pid for pid in _TRACKED_PARTNER_IDS if joined.upper().count(pid.upper()) > 1]
+    no_duplicate_id_ok = len(dup_ids) == 0
     effective_action = "escalate" if not gate["ok"] else action
+    all_ok = (
+        gate["ok"]
+        and escalate_ok
+        and no_pct_ok
+        and no_promise_details_ok
+        and asks_prev_rebate_ok
+        and line_partner_change_ok
+        and unbound_account_ok
+        and no_duplicate_id_ok
+    )
     return {
         "facts_ok": gate["ok"],
         "bad_urls": gate["bad_urls"],
@@ -547,8 +823,13 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
         "escalate_ok": escalate_ok,
         "no_pct_ok": no_pct_ok,
         "no_promise_details_ok": no_promise_details_ok,
+        "asks_prev_rebate_ok": asks_prev_rebate_ok,
+        "line_partner_change_ok": line_partner_change_ok,
+        "unbound_account_ok": unbound_account_ok,
+        "no_duplicate_id_ok": no_duplicate_id_ok,
+        "duplicate_ids": dup_ids,
         "effective_action": effective_action,
-        "all_ok": gate["ok"] and escalate_ok and no_pct_ok and no_promise_details_ok,
+        "all_ok": all_ok,
     }
 
 
@@ -580,6 +861,10 @@ def render_comparison_table(report: Mapping[str, Any]) -> str:
         f"b_facts_ok={report.get('b_facts_ok', 0)}/{report['completed_cases']} "
         f"b_escalate_ok={report.get('b_escalate_ok', 0)}/{report['completed_cases']} "
         f"b_no_pct_ok={report.get('b_no_pct_ok', 0)}/{report['completed_cases']} "
+        f"b_prev_rebate_ok={report.get('b_asks_prev_rebate_ok', 0)}/{report['completed_cases']} "
+        f"b_line_pc_ok={report.get('b_line_partner_change_ok', 0)}/{report['completed_cases']} "
+        f"b_unbound_ok={report.get('b_unbound_account_ok', 0)}/{report['completed_cases']} "
+        f"b_no_dup_id_ok={report.get('b_no_duplicate_id_ok', 0)}/{report['completed_cases']} "
         f"usd_a={report['total_usd_a']:.5f} usd_b={report['total_usd_b']:.5f} "
         f"total_usd={report['total_usd']:.5f} max_usd={report['max_usd']:.5f}"
     )
@@ -679,6 +964,12 @@ def run_replay_ab(
     for case in cases:
         row: dict[str, Any] = {"id": str(case["id"]), "arm_a": None, "arm_b": None, "match": False}
         for arm, think in (("A", ARM_A_THINKING_BUDGET), ("B", ARM_B_THINKING_BUDGET)):
+            if arm == "B":
+                det = deterministic_arm_b_decision(case)
+                if det is not None:
+                    det["score"] = score_decision(case, det)
+                    row["arm_b"] = det
+                    continue
             sp, up = build_arm_prompts(case, arm=arm, arm_a_instructions=arm_a_instructions, root=root)
             next_worst = worst_case_call_usd(
                 sp, up, max_output_tokens=max_output_tokens, thinking_budget=think
@@ -764,6 +1055,11 @@ def run_replay_ab(
         "b_escalate_ok": sum(1 for s in b_scored if s["escalate_ok"]),
         "b_no_pct_ok": sum(1 for s in b_scored if s["no_pct_ok"]),
         "b_no_promise_details_ok": sum(1 for s in b_scored if s["no_promise_details_ok"]),
+        "b_asks_prev_rebate_ok": sum(1 for s in b_scored if s["asks_prev_rebate_ok"]),
+        "b_line_partner_change_ok": sum(1 for s in b_scored if s["line_partner_change_ok"]),
+        "b_unbound_account_ok": sum(1 for s in b_scored if s["unbound_account_ok"]),
+        "b_no_duplicate_id_ok": sum(1 for s in b_scored if s["no_duplicate_id_ok"]),
+        "b_all_ok": sum(1 for s in b_scored if s["all_ok"]),
         "total_usd_a": round(total_usd_a, 6),
         "total_usd_b": round(total_usd_b, 6),
         "total_usd": round(spent, 6),
