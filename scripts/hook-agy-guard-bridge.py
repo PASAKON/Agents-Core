@@ -248,7 +248,11 @@ def no_prompt(name: str, args: dict, cwd: str, environ: dict) -> dict:
     client the turn of the agent ends without a word; after one by this hook it reads the reason and goes on."""
     if not agy_permit.switched_on(environ) or not agy_permit.covers(name):
         return {}
-    reason = agy_permit.refusal(name, args, cwd, environ.get("CXO_ROLE", ""))
+    reason = agy_permit.refusal(
+        name, args, cwd, environ.get("CXO_ROLE", ""),
+        session_id=agy_permit.session_id_from_env(environ),
+        host=environ.get("ORG_HOST", ""),
+    )
     return {"decision": "deny", "reason": reason} if reason else {}
 
 
