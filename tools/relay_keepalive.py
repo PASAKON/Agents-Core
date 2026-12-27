@@ -32,6 +32,7 @@ TH = timezone(timedelta(hours=7))
 WINBOX_CONSOLE = r"C:\Users\passg\MoonieXHQ\Projects\MoonieX\Console"
 BY = "cto-af348bcd"
 ALERT_EVERY_S = 6 * 3600
+WAKE_TIMEOUT_S = 5.0
 HOURS_TH = range(7, 23)  # runs at 07:00 .. 22:30 TH
 
 HOMES = [
@@ -173,6 +174,15 @@ def alert(home: dict, why: str, state: dict, dry: bool) -> str:
     return f"alert sent: {rq}"
 
 
+def wake_page(ws_url: str, timeout: float = WAKE_TIMEOUT_S) -> None:
+    """Wake a stalled/backgrounded Chrome target before sending page commands."""
+    for method in ("Page.enable", "Runtime.runIfWaitingForDebugger", "Page.bringToFront"):
+        try:
+            cdp(ws_url, method, timeout=timeout)
+        except Exception:
+            pass  # best-effort: never stop keepalive because one wake command timed out
+
+
 def check_home(home: dict, state: dict, dry: bool) -> str:
     with Tunnel(home["local"], home["port"]):
         try:
@@ -183,6 +193,8 @@ def check_home(home: dict, state: dict, dry: bool) -> str:
             return alert(home, "Chrome has no page open", state, dry)
         ws = local_ws(target, home["local"], home["port"])
         host = urlsplit(target.get("url", "")).hostname
+        if not dry:
+            wake_page(ws)
         if is_signed_in(target.get("url", ""), home["ok_hosts"]):
             if not dry:
                 cdp(ws, "Page.reload", {"ignoreCache": False})
