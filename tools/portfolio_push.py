@@ -308,9 +308,11 @@ def build_payload() -> dict:
     # (docs/design/portfolio-monitor-v3.md): only after the Console that accepts v3 is deployed, or
     # the page goes stale.
     version = monitor_version()
+    include_hosts = os.environ.get("PORTFOLIO_INCLUDE_HOSTS", "").strip() == "1"
+    kwargs = {"include_hosts": True} if include_hosts else {}
     if version == "1":
-        return portfolio.monitor_payload()
-    return portfolio.monitor_payload(version=int(version) if version in ("3", "4") else 2)
+        return portfolio.monitor_payload(**kwargs)
+    return portfolio.monitor_payload(version=int(version) if version in ("3", "4") else 2, **kwargs)
 
 
 def _post(url: str, token: str, body: bytes) -> int:
