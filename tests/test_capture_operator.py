@@ -238,3 +238,23 @@ def test_build_contact_sheet(tmp_path):
     assert out.is_file()
     with Image.open(out) as im:
         assert im.size == (2 * 160 + 3 * 12, 2 * 160 + 3 * 12)
+
+
+def test_launch_browser_uses_installed_chrome_only_when_chromium_is_missing():
+    from types import SimpleNamespace
+
+
+    calls = []
+
+    def launch(error):
+        def _launch(**kw):
+            calls.append(kw)
+            if "channel" not in kw:
+                raise RuntimeError(error)
+            return "chrome"
+        return SimpleNamespace(chromium=SimpleNamespace(launch=_launch))
+
+    assert co.launch_browser(launch("Executable doesn't exist at /x")) == "chrome"
+    assert calls == [{"headless": True}, {"headless": True, "channel": "chrome"}]
+    with pytest.raises(RuntimeError, match="crashed"):
+        co.launch_browser(launch("crashed"))
