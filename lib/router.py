@@ -48,6 +48,7 @@ only (see `header` below): a `needs:` pasted further down is text, not a directi
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -55,7 +56,7 @@ import yaml
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from lib import config, db
+from lib import config, db, footprints
 
 ENV_FLAG = "ORG_HOST_ROUTER"
 PROBE_MAX_AGE_S = 60
@@ -245,6 +246,9 @@ def _is_spillover_reason(why: str | None) -> bool:
         why.startswith("full ")
         or why.startswith("fill ")
         or why.startswith("free RAM ")
+        or why.startswith("RAM after peak ")
+        or why.startswith("disk after peak ")
+        or why.startswith("missing facts ")
         or why.startswith("CPU exception slot")
         or why.startswith("status ")
         or why.startswith("no probe")
@@ -483,13 +487,297 @@ def _merge_live(rows: list[dict], live: dict[str, dict], registry: dict, now: da
     return list(by.values())
 
 
+PEAK_RAM_FLOOR_GB = 1.0
+PEAK_DISK_FLOOR_PCT = 10.0
+PEAK_CONTABO_LOAD_MAX = 0.70
+PEAK_WARN_PCT = 85.0
+PEAK_YOUNG_JOB_S = 600.0
+CONTABO_ONLY_KINDS = frozenset({"clevel", "care", "deploy", "merge"})
+
+
+def fit_mode(policy: dict | None = None) -> str:
+    """Return 'peak' when router.fit is set to peak, else 'percent' (default)."""
+    raw = str((policy if policy is not None else settings()).get("fit") or "percent").strip().lower()
+    return "peak" if raw == "peak" else "percent"
+
+
+def _finite_nonneg(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if (math.isfinite(num) and num >= 0.0) else None
+
+
+def _job_age_seconds(job: dict, now: datetime) -> float | None:
+    for key in ("spawned_at", "started_at", "created_at"):
+        raw = job.get(key)
+        if not raw:
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(raw).strip())
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        age = (now - stamp).total_seconds()
+        if math.isfinite(age):
+            return max(0.0, age)
+    return None
+
+
+def _running_jobs_by_host() -> dict[str, list[dict]] | None:
+    """Read in-progress hub tasks once per pick, grouped by host. Returns None on failure."""
+    try:
+        tasks = db.list_tasks(status="in_progress", limit=500)
+    except Exception:  # noqa: BLE001 -- caller falls back to running * default peak
+        return None
+    by_host: dict[str, list[dict]] = {}
+    for t in tasks:
+        host = str(t.get("host") or "").strip().lower()
+        if not host:
+            continue
+        by_host.setdefault(host, []).append({
+            "kind": task_kind(t),
+            "project": t.get("project"),
+            "spawned_at": t.get("spawned_at") or t.get("updated_at") or t.get("created_at"),
+        })
+    return by_host
+
+
+def _running_ram_headroom(facts: dict, name: str, *, running: int | None = None,
+                          now: datetime | None = None) -> tuple[float, str]:
+    """RAM GB that already-running jobs may still claim above their current use (never < 0).
+
+    When a job's current RAM is unknown, reserve its full peak while under 10 min old
+    and half its peak after that. When running_jobs is unavailable (hub read failed),
+    reserve running * default peak with basis 'count' (never 0 while running > 0).
+    """
+    explicit = _finite_nonneg(facts.get("running_ram_headroom_gb"))
+    if explicit is not None:
+        return explicit, "explicit"
+
+    ref_now = now or datetime.now(timezone.utc)
+    default_peak = footprints.peak("default", name)["peak_ram_gb"]
+    running_n = 0
+    if isinstance(running, int) and not isinstance(running, bool) and running > 0:
+        running_n = running
+
+    jobs = facts.get("running_jobs")
+    if isinstance(jobs, list):
+        total = 0.0
+        seen = 0
+        for job in jobs:
+            if not isinstance(job, dict):
+                continue
+            seen += 1
+            job_peak = _finite_nonneg(job.get("peak_ram_gb"))
+            if job_peak is None:
+                job_peak = footprints.peak(job.get("kind"), name)["peak_ram_gb"]
+            job_now = _finite_nonneg(job.get("ram_now_gb"))
+            if job_now is None:
+                job_now = _finite_nonneg(job.get("ram_gb"))
+            if job_now is not None:
+                total += max(0.0, job_peak - job_now)
+            else:
+                age_s = _job_age_seconds(job, ref_now)
+                if age_s is None or age_s < PEAK_YOUNG_JOB_S:
+                    total += job_peak
+                else:
+                    total += 0.5 * job_peak
+        if running_n > seen:
+            extra = (running_n - seen) * default_peak
+            return total + extra, ("count" if seen == 0 else "jobs+count")
+        if seen == 0:
+            return 0.0, "none"
+        return total, "jobs"
+
+    if running_n > 0:
+        return running_n * default_peak, "count"
+    return 0.0, "none"
+
+
+def evaluate_peak(name: str, row: dict | None, task: dict, policy: dict,
+                  pin: str | None = None, *, now: datetime | None = None,
+                  running_jobs: list[dict] | None = None) -> dict:
+    """Evaluate every peak-fit check for one host; never mutates state."""
+    from tools import host_fill
+    facts = _fill_facts(row) if row else {}
+    if running_jobs is not None and "running_jobs" not in facts and "running_ram_headroom_gb" not in facts:
+        facts = {**facts, "running_jobs": running_jobs}
+    kind = task_kind(task)
+    project = str(task.get("project") or "")
+    fp = footprints.peak(kind, name)
+    load_per_core = _finite_nonneg(facts.get("load_per_core"))
+    ram_free = _finite_nonneg(facts.get("ram_free_gb"))
+    ram_total = _finite_nonneg(facts.get("ram_total_gb"))
+    disk_free = _finite_nonneg(facts.get("disk_free_gb"))
+    if disk_free is None:
+        disk_free = _finite_nonneg(facts.get("free_gb"))
+    disk_total = _finite_nonneg(facts.get("disk_total_gb"))
+    sens = host_fill.sensors(facts)
+    headroom_gb, headroom_basis = _running_ram_headroom(
+        facts, name, running=(row or {}).get("running"), now=now
+    )
+
+    out = {
+        "host": name,
+        "kind": kind,
+        "fits": False,
+        "warn": False,
+        "reason": None,
+        "ram_free_gb": ram_free,
+        "ram_total_gb": ram_total,
+        "ram_headroom_gb": round(headroom_gb, 3),
+        "ram_headroom_basis": headroom_basis,
+        "new_peak_ram_gb": fp["peak_ram_gb"],
+        "ram_after_gb": None,
+        "ram_min_gb": PEAK_RAM_FLOOR_GB,
+        "ram_ok": False,
+        "disk_free_gb": disk_free,
+        "disk_total_gb": disk_total,
+        "new_peak_disk_gb": fp["peak_disk_gb"],
+        "disk_after_gb": None,
+        "disk_floor_gb": None,
+        "disk_ok": False,
+        "new_peak_cpu_cores": fp["peak_cpu_cores"],
+        "peak_basis": fp["basis"],
+        "load_per_core": load_per_core,
+        "sensors_pct": {k: round(v, 1) for k, v in sens.items()},
+        "cap_ok": False,
+        "cpu_exception": False,
+        "ph_disk_exception": False,
+        "ceo_hold_ok": True,
+    }
+
+    if not row or row.get("unanswered"):
+        out["reason"] = "status offline (no answer to the live probe)"
+        return out
+    if now is not None:
+        stale = _probe_problem(row, now)
+        if stale:
+            out["reason"] = stale
+            return out
+    status = (row.get("status") or "").strip().lower()
+    if status in _NOT_ONLINE:
+        out["reason"] = f"status {status}"
+        return out
+
+    if name in (policy.get("never_on") or {}).get(project.casefold(), []):
+        out["reason"] = f"{project} never runs on {name}"
+        return out
+
+    if name == "winbox" and (
+        facts.get("ceo_hold") is True
+        or (task.get("role") == "project_head" and facts.get("ceo_hold", True))
+    ):
+        out["ceo_hold_ok"] = False
+        out["reason"] = "PC lease held or unknown"
+        return out
+
+    missing: list[str] = []
+    if ram_free is None or ram_total is None or ram_total <= 0 or ram_free > ram_total:
+        missing.append("ram")
+    if disk_free is None or disk_total is None or disk_total <= 0 or disk_free > disk_total:
+        missing.append("disk")
+    if "cpu" not in sens:
+        missing.append("cpu")
+    if missing:
+        out["reason"] = f"missing facts ({', '.join(missing)})"
+        return out
+
+    ram_after = ram_free - headroom_gb - fp["peak_ram_gb"]
+    disk_after = disk_free - fp["peak_disk_gb"]
+    disk_floor = disk_total * (PEAK_DISK_FLOOR_PCT / 100.0)
+    out.update(
+        ram_after_gb=round(ram_after, 3),
+        ram_ok=ram_after >= PEAK_RAM_FLOOR_GB,
+        disk_after_gb=round(disk_after, 3),
+        disk_floor_gb=round(disk_floor, 3),
+        disk_ok=disk_after >= disk_floor,
+    )
+
+    limit = policy.get("fill_limit_pct", 90)
+    limits = {"ram": limit, "cpu": limit, "disk": policy.get("disk_limit_pct", limit)}
+    over = {k: v for k, v in sens.items() if v >= limits[k]}
+
+    ph = (policy.get("ph_disk_exception") or {}).get(name) or {}
+    ph_disk_allowed = (
+        task.get("role") == "project_head"
+        and pin == name
+        and project.casefold() in {str(p).casefold() for p in ph.get("projects") or []}
+        and ph.get("min_free_gb") is not None
+        and disk_free >= float(ph["min_free_gb"])
+    )
+    cpu_exc_floor = float((policy.get("cpu_exception") or {}).get("min_free_ram_gb", 1.6))
+    cpu_exc_eligible = name == "contabo" and (
+        kind in CONTABO_ONLY_KINDS or (pin == "contabo" and bool(task.get("id")))
+    )
+
+    cap_ok = True
+    cap_reason = None
+    if over:
+        worst = max(over, key=lambda k: over[k] - limits[k])
+        ram_pct = sens.get("ram")
+        disk_pct = sens.get("disk")
+        if (
+            set(over) == {"cpu"}
+            and cpu_exc_eligible
+            and ram_pct is not None and ram_pct < limits["ram"]
+            and disk_pct is not None and disk_pct < limits["disk"]
+            and ram_free >= cpu_exc_floor
+        ):
+            out["cpu_exception"] = True
+        elif set(over) == {"disk"} and ph_disk_allowed:
+            out["ph_disk_exception"] = True
+        else:
+            cap_ok = False
+            cap_reason = f"fill {over[worst]:.1f}% ({worst}) at or above {limits[worst]}%"
+    out["cap_ok"] = cap_ok
+
+    if not out["disk_ok"] and ph_disk_allowed and cap_ok and out["ram_ok"]:
+        out["ph_disk_exception"] = True
+
+    post_ram_used_pct = 100.0 * (1.0 - ram_after / ram_total)
+    post_disk_used_pct = 100.0 * (1.0 - disk_after / disk_total)
+    out["warn"] = bool(
+        any(v >= PEAK_WARN_PCT for v in sens.values())
+        or post_ram_used_pct >= PEAK_WARN_PCT
+        or post_disk_used_pct >= PEAK_WARN_PCT
+        or (load_per_core is not None and load_per_core >= PEAK_WARN_PCT / 100.0)
+    )
+
+    if not cap_ok:
+        out["reason"] = cap_reason
+        return out
+    if not out["ram_ok"]:
+        out["reason"] = (
+            f"RAM after peak {ram_after:.2f} GB under {PEAK_RAM_FLOOR_GB:.1f} GB floor "
+            f"(free {ram_free:.2f} - headroom {headroom_gb:.2f} - peak {fp['peak_ram_gb']:.2f})"
+        )
+        return out
+    if not out["disk_ok"] and not out["ph_disk_exception"]:
+        out["reason"] = (
+            f"disk after peak {disk_after:.2f} GB under {PEAK_DISK_FLOOR_PCT:.0f}% floor "
+            f"{disk_floor:.2f} GB (free {disk_free:.2f} - peak {fp['peak_disk_gb']:.2f})"
+        )
+        return out
+
+    out["fits"] = True
+    return out
+
+
 def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
               now: datetime | None = None, reserve_exception: bool = False,
-              exclude_hosts: set[str] | list[str] | None = None) -> HostPick:
+              exclude_hosts: set[str] | list[str] | None = None,
+              fit: str | None = None) -> HostPick:
     """Choose a host for `task` (a tasks row), or say why none fits.
 
     `hosts_rows` and `now` exist for tests and mesh_check; without rows the hub
     table is read and the hosts are probed live (module docstring).
+    `fit` selects 'percent' (default) or 'peak' without editing config/hosts.yaml.
     When `pin` is `first_host` (e.g. `contabo`) or `task.get("allow_spillover")`
     is True and `not is_box_bound(task)`, a full/overloaded `pin` automatically
     spills over to the remaining configured hosts (`mac`, `winbox`).
@@ -503,6 +791,7 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
         pin = None
     try:
         policy, registry = settings(), config.hosts()
+        mode = fit_mode(policy) if fit is None else ("peak" if str(fit).strip().lower() == "peak" else "percent")
         rows = db.list_hosts() if hosts_rows is None else list(hosts_rows)
         configured = set(registry)
         # A Project Head runs in the org checkout (verb_spawn_ph), not in its project's repo:
@@ -537,8 +826,10 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
             or "override: spillover" in header(str(task.get("description") or "")).lower()
         )
     )
+    running_jobs_map = _running_jobs_by_host() if mode == "peak" else None
     ctx = dict(task=task, policy=policy, registry=registry, known_project=known_project,
-               now=now, pin=pin, reserve=reserve_exception, place_order=allowed)
+               now=now, pin=pin, reserve=reserve_exception, place_order=allowed, fit=mode,
+               running_jobs_by_host=running_jobs_map)
     if hosts_rows is not None:
         shaped = [_hub_shape(r, registry, now) for r in rows]
         pick = _decide(shaped, scope, **ctx)
@@ -582,28 +873,40 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
 
 def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, registry: dict,
             known_project: bool, now: datetime, pin: str | None, reserve: bool,
-            place_order: list[str] | None = None) -> HostPick:
+            place_order: list[str] | None = None, fit: str = "percent",
+            running_jobs_by_host: dict[str, list[dict]] | None = None) -> HostPick:
     from tools import host_fill
     needs, project = parse_needs(task.get("description")), task.get("project")
     path_project = PH_ORG_PROJECT if task.get("role") == "project_head" else project
+    kind = task_kind(task)
     by_name = {r["host"]: r for r in rows if "host" in r}
     configured = set(registry)
     rejected: dict[str, str] = {}
     alive: list[dict] = []
     cpu_exception: set[str] = set()
+    peak_evals: dict[str, dict] = {}
     fills: list[str] = []
     for name in names:
         row = by_name.get(name)
         why = ("not in config/hosts.yaml" if name not in configured
                else _reject_reason(name, row, needs, path_project, known_project, now))
         if not why and name in configured:
-            why, used = _cap_reason(name, row, task, policy, pin)
-            if used:
-                cpu_exception.add(name)
+            if fit == "peak":
+                rjobs = running_jobs_by_host.get(name) if running_jobs_by_host is not None else None
+                ev = evaluate_peak(name, row, task, policy, pin, now=now, running_jobs=rjobs)
+                peak_evals[name] = ev
+                why = ev["reason"]
+                if ev["cpu_exception"]:
+                    cpu_exception.add(name)
+            else:
+                why, used = _cap_reason(name, row, task, policy, pin)
+                if used:
+                    cpu_exception.add(name)
         if row and any(k in _fill_facts(row) for k in _FILL_KEYS):
             pct, highest, _ = host_fill.fill(_fill_facts(row), rounded=False)
             if pct is not None:
-                fills.append(f"{name} {pct:.1f}% ({highest})")
+                warn_tag = " warn" if (peak_evals.get(name) or {}).get("warn") else ""
+                fills.append(f"{name} {pct:.1f}% ({highest}){warn_tag}")
         if why:
             rejected[name] = why
         else:
@@ -632,6 +935,15 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
     first = policy.get("first_host", "contabo")
 
     def rank(r):
+        if fit == "peak":
+            ev = peak_evals[r["host"]]
+            lpc = ev["load_per_core"]
+            # Contabo first while its load_per_core is under 0.70 and it fits;
+            # otherwise most RAM room after peak, then fewest running jobs.
+            preferred = 0 if (r["host"] == first and lpc is not None and lpc < PEAK_CONTABO_LOAD_MAX) else 1
+            ram_after = ev["ram_after_gb"] if ev["ram_after_gb"] is not None else -1.0
+            disk_after = ev["disk_after_gb"] if ev["disk_after_gb"] is not None else -1.0
+            return (preferred, -ram_after, r["running"], -disk_after, r["host"])
         # Placement table order wins when `kind` is set; otherwise Contabo first while
         # it passes, then lowest fill, fewest running workers, most free RAM, then name.
         pct = host_fill.fill(_fill_facts(r), rounded=False)[0]
@@ -641,7 +953,8 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
                 r["running"], -(ram if ram is not None else -1.0), r["host"])
 
     best = min(survivors, key=rank)
-    if best["host"] in cpu_exception:
+    skip_slot = fit == "peak" and best["host"] == "contabo" and kind in CONTABO_ONLY_KINDS
+    if best["host"] in cpu_exception and not skip_slot:
         try:
             free = _exception_slot(task.get("id"), reserve,
                                    (policy.get("cpu_exception") or {}).get("slot_ttl_s", 600))
@@ -653,11 +966,13 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
             rej = " ".join(f"{h}({rejected[h]})" for h in names if h in rejected)
             return HostPick(None, f"no_host: {rej}{seen}", rejected)
     cap = best["max_workers"]
+    warn_suffix = " · warn" if (fit == "peak" and peak_evals.get(best["host"], {}).get("warn")) else ""
     line = (f"host: {best['host']} · load {_num(best.get('load_per_core'), '.2f')}/core"
             f" · ram {_num(best.get('ram_free_gb'), '.1f')} GB"
             f" · running {best['running']}/{cap}"
             f" · rejected: {rej or 'none'}{seen}"
-            + (" · CPU exception" if best["host"] in cpu_exception else ""))
+            + (" · CPU exception" if best["host"] in cpu_exception else "")
+            + warn_suffix)
     return HostPick(best["host"], line, rejected)
 
 
