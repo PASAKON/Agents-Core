@@ -280,9 +280,12 @@ def score_breakdown(pred: dict[str, Any], ref: dict[str, Any], *, parts: tuple[s
             scores[part] = NOT_MEASURED
             continue
         if part == "cuts":
-            pr, rf = pred.get("cuts") or [], ref.get("cuts") or []
-            tp, fp, fn = _match_events(pr, rf, CUT_TOL_S)
-            scores[part] = _f1_pct(tp, fp, fn, both_empty=(not pr and not rf))
+            if "cuts" not in ref:
+                scores[part] = NOT_MEASURED
+            else:
+                pr, rf = pred.get("cuts") or [], ref.get("cuts") or []
+                tp, fp, fn = _match_events(pr, rf, CUT_TOL_S)
+                scores[part] = _f1_pct(tp, fp, fn, both_empty=(not pr and not rf))
         elif part == "camera_move":
             if "camera_move" not in ref:
                 scores[part] = NOT_MEASURED
@@ -336,6 +339,79 @@ def score_breakdown(pred: dict[str, Any], ref: dict[str, Any], *, parts: tuple[s
         "unexpected_freezes": unexpected,
         "publish_freeze_ok": len(unexpected) == 0,
     }
+
+
+def render_per_second_tsv(record: dict[str, Any]) -> str:
+    """Pure-code per-second timeline TSV for CGO retention alignment (zero AI calls).
+
+    Columns: second, cut, speech, on_screen_text, sfx_or_beat, camera_move, subject_motion
+    Unmeasured parts print "not measured" rather than blank or 0.
+    """
+    measured = set(record.get("measured_parts") or [])
+    dur = max(0, int(math.ceil(float(record.get("duration_s") or 0.0))))
+    cuts = [float(x) for x in (record.get("cuts") or [])] if "cuts" in measured else None
+    speech = (record.get("speech") or []) if "speech" in measured else None
+    text = (record.get("text") or []) if "text" in measured else None
+    sb = (record.get("sfx_beats") or {}) if "sfx_beats" in measured else None
+    cam = (record.get("camera_move") or []) if "camera_move" in measured else None
+    subj = (record.get("subject_motion") or []) if "subject_motion" in measured else None
+
+    def _clean(val: str) -> str:
+        return re.sub(r"[\t\r\n]+", " ", val or "").strip()
+
+    lines = ["second\tcut\tspeech\ton_screen_text\tsfx_or_beat\tcamera_move\tsubject_motion"]
+    for sec in range(dur):
+        t0, t1 = float(sec), float(sec + 1)
+        if cuts is None:
+            c_col = NOT_MEASURED
+        else:
+            hits = [round(c, 2) for c in cuts if t0 <= c < t1]
+            c_col = ",".join(f"{h:.2f}" for h in hits) if hits else ""
+
+        if speech is None:
+            sp_col = NOT_MEASURED
+        else:
+            sp_col = _clean(" ".join(
+                str(x.get("text", ""))
+                for x in speech
+                if float(x["end_s"]) > t0 and float(x["start_s"]) < t1
+            ))
+
+        if text is None:
+            tx_col = NOT_MEASURED
+        else:
+            tx_col = _clean(" | ".join(
+                str(x.get("text", ""))
+                for x in text
+                if float(x["end_s"]) > t0 and float(x["start_s"]) < t1
+            ))
+
+        if sb is None:
+            au_col = NOT_MEASURED
+        else:
+            evs: list[str] = []
+            for ev in (sb.get("sfx_s") or []):
+                if t0 <= float(ev) < t1:
+                    evs.append(f"sfx@{float(ev):.2f}")
+            for ev in (sb.get("beats_s") or []):
+                if t0 <= float(ev) < t1:
+                    evs.append(f"beat@{float(ev):.2f}")
+            au_col = ",".join(evs)
+
+        if cam is None:
+            cm_col = NOT_MEASURED
+        else:
+            mvs = [str(x.get("move_type", "")) for x in cam if float(x["end_s"]) > t0 and float(x["start_s"]) < t1]
+            cm_col = mvs[0] if mvs else ""
+
+        if subj is None:
+            sj_col = NOT_MEASURED
+        else:
+            lvs = [str(x.get("level", "")) for x in subj if float(x["end_s"]) > t0 and float(x["start_s"]) < t1]
+            sj_col = lvs[0] if lvs else ""
+
+        lines.append(f"{sec}\t{c_col}\t{sp_col}\t{tx_col}\t{au_col}\t{cm_col}\t{sj_col}")
+    return "\n".join(lines) + "\n"
 
 
 def render_score_table(rows: list[dict[str, Any]], *, parts: tuple[str, ...] = ALL_PARTS) -> str:
@@ -649,6 +725,10 @@ def _cli(argv: list[str] | None = None) -> int:
     p_t.add_argument("scores", nargs="+", type=Path)
     p_t.add_argument("--out", type=Path)
 
+    p_ps = sub.add_parser("per-second", help="Render a pure-code per-second TSV for CGO retention alignment")
+    p_ps.add_argument("--breakdown", type=Path, required=True)
+    p_ps.add_argument("--out", type=Path)
+
     args = ap.parse_args(argv)
     if args.cmd in ("normalize", "reencode"):
         args.dst.parent.mkdir(parents=True, exist_ok=True)
@@ -687,6 +767,15 @@ def _cli(argv: list[str] | None = None) -> int:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(md, encoding="utf-8")
         sys.stdout.write(md)
+        return 0
+    if args.cmd == "per-second":
+        rec = json.loads(args.breakdown.read_text(encoding="utf-8"))
+        validate_record(rec)
+        tsv = render_per_second_tsv(rec)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(tsv, encoding="utf-8")
+        sys.stdout.write(tsv)
         return 0
     return 2
 

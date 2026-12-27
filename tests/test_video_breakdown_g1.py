@@ -127,6 +127,29 @@ def test_pinned_ffmpeg_commands_are_deterministic_30fps():
     assert "28" in reenc and "18" in norm
 
 
+def test_per_second_tsv_and_missing_ref_cuts_is_not_measured():
+    ref = _base_rec("S3", "key", key_source="hand", measured=["layers"], layers=[{"id": "l1", "kind": "cutout", "start_s": 0.0, "end_s": 2.0}])
+    pred = _base_rec("S3", "baseline", measured=["cuts"], cuts=[1.5], duration_s=3.0)
+    res = g1.score_breakdown(pred, ref)
+    assert res["scores"]["cuts"] == "not measured"
+
+    full = _base_rec(
+        "S2", "A_t4", duration_s=3.0,
+        measured=["cuts", "speech", "text", "sfx_beats", "camera_move"],
+        cuts=[1.25],
+        speech=[{"start_s": 0.5, "end_s": 2.2, "text": "สวัสดีครับ"}],
+        text=[{"start_s": 1.0, "end_s": 2.0, "text": "รีเบต"}],
+        sfx_beats={"beats_s": [0.5], "sfx_s": [1.2]},
+        camera_move=[{"start_s": 0.0, "end_s": 3.0, "move_type": "zoom_in"}],
+    )
+    tsv = g1.render_per_second_tsv(full)
+    lines = tsv.strip().splitlines()
+    assert lines[0] == "second\tcut\tspeech\ton_screen_text\tsfx_or_beat\tcamera_move\tsubject_motion"
+    assert len(lines) == 4  # header + seconds 0, 1, 2
+    assert "1.25" in lines[2] and "รีเบต" in lines[2] and "sfx@1.20" in lines[2]
+    assert lines[2].endswith("\tzoom_in\tnot measured")
+
+
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
 def test_measure_baseline_and_a_cpu_on_synthetic_video(tmp_path: Path):
     src = tmp_path / "synth.mp4"
