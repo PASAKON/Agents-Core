@@ -66,8 +66,7 @@ def test_gateway_auth_and_allowlisted_skills(tmp_path: Path) -> None:
     code_list, skills_list = svc.dispatch("GET", "/internal/lunar/skills", hdr)
     assert code_list == 200
     assert [s["name"] for s in skills_list["data"]] == [
-        "COS_Standard_LunarChatClosing",
-        "COO_Standard_LunarChatClosing",
+        "COS_Standard_LunarChatClosing",  # the old name is still served below, but not listed twice
     ]
 
     code_new, skill_new = svc.dispatch("GET", "/internal/lunar/skills/COS_Standard_LunarChatClosing", hdr)

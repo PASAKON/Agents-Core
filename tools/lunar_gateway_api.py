@@ -77,6 +77,8 @@ ALLOWED_SKILLS: tuple[str, ...] = (
     "CXO_Knowledge_ChannelPartnerLinks",
     "ALL_Rules_HumanVoice",
 )
+# Old name of a skill, still served by name but left out of the list: LuNar loads every listed skill into its prompt.
+SKILL_ALIASES: frozenset[str] = frozenset({"COO_Standard_LunarChatClosing"})
 ALLOWED_SWEEP_TARGETS: frozenset[str] = frozenset(
     {
         "care_mooniex",
@@ -1042,6 +1044,8 @@ class LunarGatewayService:
         if m == "GET" and path == "/internal/lunar/skills":
             items: list[dict[str, Any]] = []
             for sname in ALLOWED_SKILLS:
+                if sname in SKILL_ALIASES:
+                    continue
                 sp = self.skills_root / sname / "SKILL.md"
                 if sp.is_file():
                     raw_md = sp.read_text(encoding="utf-8")
