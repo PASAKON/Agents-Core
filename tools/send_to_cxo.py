@@ -979,8 +979,14 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
     host = None
     if not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
         record = LOCKS_DIR / f"{PH_ROLE}-{sid}.remote"
-        if mesh.enabled() and record.is_file() and _trusted_record(record):
-            host = record.read_text(encoding="utf-8").strip()
+        if record.is_file() and _trusted_record(record):
+            remote_host = record.read_text(encoding="utf-8").strip()
+            if not mesh.enabled():
+                raise ValueError(
+                    f"Project Head #{sid} is remote on {remote_host}, "
+                    "but ORG_MESH_DISPATCH is not set in this shell"
+                )
+            host = remote_host
     if host is None and not clevel_gate.live_lock(PH_ROLE, sid, LOCKS_DIR):
         raise ValueError(f"no live Project Head #{sid} on this host "
                          f"(bash scripts/live-sessions.sh lists the live ones)")
