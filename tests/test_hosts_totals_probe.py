@@ -80,3 +80,40 @@ def test_verb_probe_retries_without_totals_on_undefined_column_race(monkeypatch)
     assert len(seen) == 2
     assert "ram_total_gb" in seen[0][1]
     assert "ram_total_gb" not in seen[1][1]
+
+
+def test_router_cap_reason_ignores_none_totals_and_holds_winbox_ph_without_ceo_hold():
+    from lib import router
+
+    policy = {"fill_limit_pct": 90}
+    ph_task = {"role": "project_head", "project": "CtoDesk"}
+
+    # Row with the 3 new columns present as None must NOT be treated as sensor-capable.
+    empty_totals_row = {
+        "host": "winbox",
+        "ram_free_gb": 8.0,
+        "free_gb": 85.0,
+        "load_per_core": 0.90,
+        "ram_total_gb": None,
+        "disk_total_gb": None,
+        "cpu_pct": None,
+    }
+    assert router._cap_reason("winbox", empty_totals_row, ph_task, policy, pin=None) == (None, False)
+
+    # Row with real totals and NO ceo_hold IS sensor-capable; fail-closed gate refuses a winbox PH.
+    real_totals_row = {
+        "host": "winbox",
+        "ram_free_gb": 8.0,
+        "ram_total_gb": 16.0,
+        "free_gb": 85.0,
+        "disk_total_gb": 475.0,
+        "cpu_pct": 10.0,
+        "load_per_core": 0.10,
+    }
+    assert router._cap_reason("winbox", real_totals_row, ph_task, policy, pin=None) == (
+        "PC lease held or unknown",
+        False,
+    )
+    # A non-PH task passes on the same row when ceo_hold is absent.
+    worker_task = {"role": "developer", "project": "CtoDesk"}
+    assert router._cap_reason("winbox", real_totals_row, worker_task, policy, pin=None) == (None, False)
