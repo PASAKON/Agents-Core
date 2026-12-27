@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""Safe, single-shot T4-only Colab runner for G1 video breakdown (plan v3.2 §7).
+
+All 10 CTO review guards (PR #1261-era review on @bf4546430):
+  1. `might_exist = True` BEFORE `colab new`: even if `colab new` times out or returns
+     non-zero after allocating a VM, `finally` looks up our session name in
+     `colab sessions`, stops it, and falls back to `unassign_endpoint(endpoint)`.
+  2. Deletion verification: after `stop` / `unassign_endpoint`, re-reads `colab sessions`
+     strictly; if our session is still present or `colab sessions` fails/is unreadable,
+     prints `RUNTIME STILL ALIVE ...` with endpoint and forces non-zero exit code 7.
+  3. Catches SIGTERM and SIGINT, raising `_StopRequested` so Python unwinds through
+     `finally` and deletes our runtime on card timeout or cancel.
+  4. Checks returncode of `mkdir`, every `upload`, and every `exec` call.
+  5. Remote script records `measured_parts` strictly per succeeding stage: if `demucs`
+     fails or `no_vocals.wav` is missing, `sfx_beats` is NOT claimed as measured.
+  6. Requires `G1_T4_DONE <n>` completion marker AND `len(downloaded) == len(clips)`
+     for full success; on failure prints the tail of remote stdout/stderr.
+  7. Processes and downloads clips one at a time inside the loop, and attempts to
+     save any already-finished clip JSONs in `finally` before deleting the VM.
+  8. All remote pip dependencies are pinned to exact versions.
+  9. Mandatory `--max-credits N` parsed with `argparse.ArgumentParser(allow_abbrev=False)`,
+     no short alias, no second cap flag. Derives hard wall time from
+     `N / MAX_T4_RATE_CU_HR * 3600 - TEARDOWN_MARGIN_S`, capped at 900 s (15 min).
+     Exit 2 (0 CU) if `--max-credits` is too small for at least 60 s of work + teardown.
+ 10. Uses `--max-credits` (not a conflicting 0.1 CU constant) as the post-run balance
+     drop gate (exit 5 if `balance_drop_cu > max_credits`).
+
+Exit codes:
+  0 = all clips done, schema-valid, runtime confirmed deleted, drop <= --max-credits
+  1 = remote/runner error (runtime still cleaned up)
+  2 = invalid --max-credits / args (0 CU)
+  3 = refused: active assignments != 0 or existing sessions on account (0 CU)
+  4 = non-T4 GPU assigned (aborted and deleted immediately)
+  5 = balance drop exceeded --max-credits
+  7 = RUNTIME STILL ALIVE (deletion could not be confirmed via colab sessions)
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCHEMA_PATH = REPO_ROOT / "schemas" / "video_breakdown.schema.json"
+
+COLAB_BIN = os.environ.get("COLAB_BIN") or "/root/.local/bin/colab"
+MAX_WALL_S = 900.0  # 15 minutes hard ceiling
+MAX_T4_RATE_CU_HR = 1.9  # conservative upper bound for Colab T4 (1.1-1.9 CU/hr)
+TEARDOWN_MARGIN_S = 120.0  # reserved for stop + verify before cap
+MIN_WORK_WALL_S = 60.0
+TAIL_WAIT_S = 180.0  # 3 minutes billing-tail re-read
+REQUIRED_GPU = "T4"
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_BAD_ARGS = 2
+EXIT_BUSY = 3
+EXIT_WRONG_GPU = 4
+EXIT_OVER_CAP = 5
+EXIT_STILL_ALIVE = 7
+
+PINNED_PIP_PKGS = (
+    "faster-whisper==1.2.1",
+    "demucs==4.0.1",
+    "easyocr==1.7.2",
+    "transnetv2-pytorch==1.0.5",
+    "opencv-python-headless==4.10.0.84",
+    "librosa==0.10.2.post1",
+)
+
+BALANCE_RE = re.compile(r"Current balance:\s*([0-9.]+)")
+RATE_RE = re.compile(r"Usage rate:\s*([0-9.]+)")
+ACTIVE_RE = re.compile(r"Active assignments:\s*([0-9]+)")
+SESSION_RE = re.compile(
+    r"^\[(?P<name>[^\]]+)\] (?P<endpoint>\S+) \| Hardware: (?P<hardware>\S+)"
+    r" \| Shape: (?P<shape>.+?) \| Variant: (?P<variant>\S+)"
+)
+NO_SESSIONS_LINE = "No active sessions found on server."
+
+# Self-contained remote worker (no Drive mount, no secrets, MIT/Apache-2.0 weights only, pinned pip versions).
+# Invoked once per clip: `python /content/g1_t4_remote.py <clip_path> <out_json>`
+# (or `--setup` once to install pinned dependencies before processing clips).
+REMOTE_SCRIPT = f'''
+import hashlib, json, subprocess, sys, time
+from pathlib import Path
+
+PINNED_PKGS = {list(PINNED_PIP_PKGS)!r}
+
+def install_once():
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", *PINNED_PKGS], check=True)
+    print("G1_SETUP_DONE", flush=True)
+
+def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.run):
+    t0 = time.monotonic()
+    cid = clip_path.stem
+    measured = []
+    rec = {{
+        "schema_version": "g1.v1",
+        "clip_id": cid,
+        "tool": "A_t4",
+        "result": "test",
+        "clock_fps": 30,
+        "duration_s": 0.0,
+        "source_sha256": hashlib.sha256(clip_path.read_bytes()).hexdigest(),
+        "runtime_min": 0.0,
+        "measured_parts": measured,
+    }}
+
+    # 1. Audio stem split via htdemucs (MIT): ONLY mark sfx_beats measured when demucs succeeds AND no_vocals.wav exists.
+    stems = out_json.parent / f"stems_{{cid}}"
+    try:
+        dr = demucs_runner(
+            ["demucs", "--two-stems=vocals", "-n", "htdemucs", "-o", str(stems), str(clip_path)],
+            capture_output=True, text=True, check=False,
+        )
+        no_voc = next(stems.rglob("no_vocals.wav"), None) if dr.returncode == 0 else None
+        if dr.returncode == 0 and no_voc is not None and no_voc.is_file():
+            import librosa
+            y, sr = librosa.load(str(no_voc), sr=22050, mono=True)
+            _tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
+            beats_s = [round(float(t), 3) for t in librosa.frames_to_time(beat_frames, sr=sr)]
+            onsets = librosa.onset.onset_detect(y=y, sr=sr, units="time")
+            sfx_s = [round(float(t), 3) for t in onsets]
+            rec["sfx_beats"] = {{"beats_s": beats_s, "sfx_s": sfx_s}}
+            measured.append("sfx_beats")
+        else:
+            print(f"demucs failed rc={{dr.returncode}} for {{cid}}; sfx_beats not measured", file=sys.stderr, flush=True)
+    except Exception as exc:
+        print(f"sfx_beats skipped for {{cid}}: {{type(exc).__name__}}", file=sys.stderr, flush=True)
+
+    # 2. Thai speech with word timestamps via faster-whisper small (MIT).
+    try:
+        from faster_whisper import WhisperModel
+        wm = WhisperModel("small", device="cuda", compute_type="float16")
+        segs, _info = wm.transcribe(str(clip_path), language="th", word_timestamps=True, vad_filter=True)
+        speech = []
+        for s in segs:
+            words = [{{"start_s": round(w.start, 3), "end_s": round(w.end, 3), "word": w.word.strip()}} for w in (s.words or [])]
+            speech.append({{"start_s": round(s.start, 3), "end_s": round(s.end, 3), "text": s.text.strip(), "lang": "th", "words": words}})
+        rec["speech"] = speech
+        measured.append("speech")
+    except Exception as exc:
+        print(f"speech skipped for {{cid}}: {{type(exc).__name__}}", file=sys.stderr, flush=True)
+
+    # 3. Full-frame OCR at 1 fps via EasyOCR (Apache-2.0).
+    import cv2
+    cap = cv2.VideoCapture(str(clip_path))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    rec["duration_s"] = round((cap.get(cv2.CAP_PROP_FRAME_COUNT) / fps) if fps else 0.0, 3)
+    try:
+        import easyocr
+        ocr = easyocr.Reader(["th", "en"], gpu=True)
+        step = max(1, int(round(fps)))
+        text_ev = []
+        idx = 0
+        while True:
+            ok, fr = cap.read()
+            if not ok:
+                break
+            if idx % step == 0:
+                t = round(idx / fps, 3)
+                res = ocr.readtext(fr, detail=0)
+                txt = " ".join(x.strip() for x in res if x.strip())
+                if txt:
+                    text_ev.append({{"start_s": t, "end_s": round(t + 1.0, 3), "text": txt[:200]}})
+            idx += 1
+        rec["text"] = text_ev
+        measured.append("text")
+    except Exception as exc:
+        print(f"text skipped for {{cid}}: {{type(exc).__name__}}", file=sys.stderr, flush=True)
+    finally:
+        cap.release()
+
+    # 4. Shot cuts via TransNetV2 (MIT).
+    try:
+        from transnetv2_pytorch import TransNetV2
+        tn = TransNetV2().cuda().eval()
+        _, single, _ = tn.predict_video(str(clip_path))
+        scenes = tn.predictions_to_scenes(single)
+        rec["cuts"] = [round(float(s[0]) / fps, 3) for s in scenes[1:]]
+        measured.append("cuts")
+    except Exception as exc:
+        print(f"cuts skipped for {{cid}}: {{type(exc).__name__}}", file=sys.stderr, flush=True)
+
+    rec["runtime_min"] = round((time.monotonic() - t0) / 60.0, 4)
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\\n", encoding="utf-8")
+    print(f"G1_CLIP_DONE {{cid}} parts={{','.join(measured)}}", flush=True)
+
+if __name__ == "__main__":
+    if len(sys.argv) == 2 and sys.argv[1] == "--setup":
+        install_once()
+    elif len(sys.argv) == 3:
+        process_clip(Path(sys.argv[1]), Path(sys.argv[2]))
+    else:
+        print("usage: g1_t4_remote.py --setup | <clip.mp4> <out.json>", file=sys.stderr)
+        sys.exit(2)
+'''
+
+
+class _StopRequested(BaseException):
+    """Raised on SIGTERM/SIGINT so Python unwinds straight into finally and deletes the VM."""
+
+
+def max_wall_for_credits(max_credits: float) -> float:
+    """Derive max work wall time (seconds) from --max-credits, reserving teardown latency."""
+    if not math.isfinite(max_credits) or max_credits <= 0:
+        return 0.0
+    raw = (max_credits / MAX_T4_RATE_CU_HR) * 3600.0 - TEARDOWN_MARGIN_S
+    return max(0.0, min(MAX_WALL_S, raw))
+
+
+def _tail(proc: subprocess.CompletedProcess[str] | None, n: int = 800) -> str:
+    if proc is None:
+        return ""
+    s = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    s = re.sub(r"(ya29\.|eyJ|4/0)[A-Za-z0-9._\-]+", "<redacted>", s)
+    return s[-n:]
+
+
+def _validate_record(rec: dict[str, Any], schema_path: Path = SCHEMA_PATH) -> None:
+    import jsonschema
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    jsonschema.validate(instance=rec, schema=schema)
+
+
+def _run_colab(args: list[str], *, colab_bin: str, timeout: float = 120, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/root", "LANG": "C.UTF-8"}
+    return subprocess.run(
+        [colab_bin, *args],
+        input=stdin,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def parse_usage(text: str) -> dict[str, Any]:
+    m_bal = BALANCE_RE.search(text or "")
+    m_act = ACTIVE_RE.search(text or "")
+    m_rate = RATE_RE.search(text or "")
+    if not m_bal or not m_act:
+        raise RuntimeError("unreadable colab usage output (missing balance or active assignments)")
+    return {
+        "balance": float(m_bal.group(1)),
+        "active": int(m_act.group(1)),
+        "rate_per_hr": float(m_rate.group(1)) if m_rate else None,
+    }
+
+
+def parse_sessions(text: str, *, strict: bool = True) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for line in (text or "").splitlines():
+        m = SESSION_RE.match(line.strip())
+        if m:
+            out.append(m.groupdict())
+    if strict and not out and NO_SESSIONS_LINE not in (text or ""):
+        raise RuntimeError("unreadable colab sessions output")
+    return out
+
+
+def _unassign_endpoint_fallback(endpoint: str) -> bool:
+    colab_py = Path.home() / ".local/share/uv/tools/google-colab-cli/bin/python"
+    if not colab_py.exists() or not endpoint:
+        return False
+    code = (
+        "import sys\n"
+        "from colab_cli.common import state\n"
+        "from colab_cli.auth import AuthProvider\n"
+        "state.auth_provider = AuthProvider()\n"
+        "state.client.unassign(sys.argv[1])\n"
+        "print('unassigned')\n"
+    )
+    try:
+        r = subprocess.run([str(colab_py), "-c", code, endpoint], capture_output=True, text=True, timeout=60)
+        return r.returncode == 0 and "unassigned" in r.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _stop_and_verify(
+    name: str,
+    known_endpoint: str,
+    *,
+    runner,
+    colab_bin: str,
+    unassign_fn,
+) -> tuple[bool, str]:
+    """Delete ONLY our session by name (and endpoint fallback), then verify via strict colab sessions."""
+    ep = known_endpoint
+    try:
+        s_pre = runner(["sessions"], colab_bin=colab_bin, timeout=60)
+        if s_pre.returncode == 0:
+            hits = [x for x in parse_sessions(s_pre.stdout or "", strict=True) if x["name"] == name]
+            if hits:
+                ep = ep or hits[0]["endpoint"]
+            else:
+                return True, ep
+    except Exception:  # noqa: BLE001 -- proceed to blind stop by exact session name
+        pass
+
+    try:
+        runner(["stop", "-s", name], colab_bin=colab_bin, timeout=120)
+    except Exception:  # noqa: BLE001
+        pass
+
+    def _still_there() -> tuple[bool | None, str]:
+        try:
+            s_chk = runner(["sessions"], colab_bin=colab_bin, timeout=60)
+            if s_chk.returncode != 0:
+                return None, ep
+            rows = parse_sessions(s_chk.stdout or "", strict=True)
+            hits = [x for x in rows if x["name"] == name]
+            if hits:
+                return True, hits[0]["endpoint"] or ep
+            return False, ep
+        except Exception:  # noqa: BLE001
+            return None, ep
+
+    alive, ep = _still_there()
+    if alive is False:
+        return True, ep
+    if ep:
+        try:
+            unassign_fn(ep)
+        except Exception:  # noqa: BLE001
+            pass
+        alive, ep = _still_there()
+        if alive is False:
+            return True, ep
+    return False, ep
+
+
+def run_t4(
+    clips: list[Path],
+    out_dir: Path,
+    *,
+    max_credits: float,
+    colab_bin: str = COLAB_BIN,
+    runner=_run_colab,
+    unassign_fn=_unassign_endpoint_fallback,
+    sleep_fn=time.sleep,
+    clock_fn=time.monotonic,
+    tail_wait_s: float = TAIL_WAIT_S,
+    session_name: str | None = None,
+    schema_path: Path = SCHEMA_PATH,
+    install_signals: bool = True,
+) -> dict[str, Any]:
+    max_wall_s = max_wall_for_credits(max_credits)
+    if max_wall_s < MIN_WORK_WALL_S:
+        return {
+            "ok": False,
+            "exit_code": EXIT_BAD_ARGS,
+            "reason": f"--max-credits {max_credits} leaves {max_wall_s:.0f}s (< {MIN_WORK_WALL_S:.0f}s) after {TEARDOWN_MARGIN_S:.0f}s teardown margin",
+        }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = session_name or f"g1-t4-{uuid.uuid4().hex[:8]}"
+    deadline = clock_fn() + max_wall_s
+
+    def rem() -> float:
+        r = deadline - clock_fn()
+        if r <= 0:
+            raise TimeoutError(f"G1 T4 hard cap reached ({max_wall_s:.0f}s)")
+        return r
+
+    # Guard 1 (pre-flight): Check balance & active assignments == 0 (never collide with CMO!)
+    u_before = runner(["usage"], colab_bin=colab_bin, timeout=60)
+    if u_before.returncode != 0:
+        raise RuntimeError(f"colab usage failed ({u_before.returncode}): {_tail(u_before)}")
+    usage_start = parse_usage((u_before.stdout or "") + "\n" + (u_before.stderr or ""))
+    print(f"[BEFORE] balance={usage_start['balance']:.2f} CU active={usage_start['active']} max_credits={max_credits:.2f} max_wall_s={max_wall_s:.0f}", flush=True)
+    if usage_start["active"] != 0:
+        return {"ok": False, "exit_code": EXIT_BUSY, "reason": f"active assignments={usage_start['active']} (must be 0)", "usage_start": usage_start}
+
+    s_before = runner(["sessions"], colab_bin=colab_bin, timeout=60)
+    if s_before.returncode != 0:
+        raise RuntimeError(f"colab sessions failed ({s_before.returncode}): {_tail(s_before)}")
+    existing = parse_sessions(s_before.stdout or "", strict=True)
+    if existing:
+        return {"ok": False, "exit_code": EXIT_BUSY, "reason": f"existing sessions present: {[x['name'] for x in existing]}", "usage_start": usage_start}
+
+    # Guard 3: Catch SIGTERM/SIGINT so cleanup ALWAYS runs in finally.
+    prev_handlers: dict[int, Any] = {}
+    if install_signals:
+        def _on_sig(signum, _frame):
+            raise _StopRequested(f"signal {signum}")
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_sig)
+
+    might_exist = False
+    endpoint = ""
+    completed_remote: list[str] = []
+    downloaded: list[str] = []
+    result_summary: dict[str, Any] = {
+        "ok": False,
+        "exit_code": EXIT_FAIL,
+        "session": name,
+        "max_credits": max_credits,
+        "max_wall_s": round(max_wall_s, 1),
+        "usage_start": usage_start,
+        "downloaded": downloaded,
+    }
+
+    def _try_download_clip(clip: Path) -> bool:
+        dst = out_dir / f"{clip.stem}.json"
+        if str(dst) in downloaded:
+            return True
+        dl = runner(["download", "-s", name, f"/content/g1_out/{clip.stem}.json", str(dst)], colab_bin=colab_bin, timeout=90)
+        if dl.returncode != 0 or not dst.is_file():
+            return False
+        rec = json.loads(dst.read_text(encoding="utf-8"))
+        _validate_record(rec, schema_path)
+        downloaded.append(str(dst))
+        return True
+
+    try:
+        # Guard 1 (orphan safety): mark might_exist=True BEFORE calling `colab new`!
+        might_exist = True
+        rn = runner(["new", "-s", name, "--gpu", REQUIRED_GPU], colab_bin=colab_bin, timeout=min(300.0, rem()))
+        if rn.returncode != 0:
+            raise RuntimeError(f"colab new T4 failed ({rn.returncode}): {_tail(rn)}")
+
+        s_now = runner(["sessions"], colab_bin=colab_bin, timeout=min(60.0, rem()))
+        if s_now.returncode != 0:
+            raise RuntimeError(f"colab sessions after new failed ({s_now.returncode}): {_tail(s_now)}")
+        ours = [x for x in parse_sessions(s_now.stdout or "", strict=True) if x["name"] == name]
+        if not ours:
+            raise RuntimeError(f"created session {name} not found in colab sessions")
+        endpoint = ours[0]["endpoint"]
+        hw = ours[0]["hardware"].upper()
+        result_summary["endpoint"] = endpoint
+        result_summary["hardware"] = hw
+        if hw != REQUIRED_GPU:
+            result_summary.update({
+                "ok": False,
+                "exit_code": EXIT_WRONG_GPU,
+                "reason": f"non-T4 GPU assigned ({hw}); aborting immediately",
+            })
+            return result_summary
+
+        # Guard 4: Check returncode of mkdir, upload, and setup.
+        mk = runner(
+            ["exec", "-s", name, "--timeout", "30"],
+            colab_bin=colab_bin, timeout=min(60.0, rem()),
+            stdin="import pathlib; pathlib.Path('/content/g1_in').mkdir(parents=True, exist_ok=True); pathlib.Path('/content/g1_out').mkdir(parents=True, exist_ok=True); print('MKDIR_OK')",
+        )
+        if mk.returncode != 0 or "MKDIR_OK" not in (mk.stdout or ""):
+            raise RuntimeError(f"remote mkdir failed ({mk.returncode}): {_tail(mk)}")
+
+        script_file = out_dir / "_g1_t4_remote.py"
+        script_file.write_text(REMOTE_SCRIPT, encoding="utf-8")
+        up_s = runner(["upload", "-s", name, str(script_file), "/content/g1_t4_remote.py"], colab_bin=colab_bin, timeout=min(120.0, rem()))
+        if up_s.returncode != 0:
+            raise RuntimeError(f"remote script upload failed ({up_s.returncode}): {_tail(up_s)}")
+
+        for clip in clips:
+            up_c = runner(["upload", "-s", name, str(clip), f"/content/g1_in/{clip.name}"], colab_bin=colab_bin, timeout=min(180.0, rem()))
+            if up_c.returncode != 0:
+                raise RuntimeError(f"clip upload failed for {clip.name} ({up_c.returncode}): {_tail(up_c)}")
+
+        su = runner(
+            ["exec", "-s", name, "--timeout", str(int(max(30, min(300.0, rem()))))],
+            colab_bin=colab_bin, timeout=max(60.0, min(330.0, rem())),
+            stdin="import subprocess, sys; r = subprocess.run([sys.executable, '/content/g1_t4_remote.py', '--setup'], text=True); sys.exit(r.returncode)",
+        )
+        if su.returncode != 0 or "G1_SETUP_DONE" not in (su.stdout or ""):
+            raise RuntimeError(f"remote setup failed ({su.returncode}): {_tail(su)}")
+
+        # Guard 7: Run and download ONE CLIP AT A TIME so partial progress survives timeout.
+        for clip in clips:
+            left = rem()
+            ex = runner(
+                ["exec", "-s", name, "--timeout", str(int(max(30, left)))],
+                colab_bin=colab_bin,
+                timeout=max(60.0, left),
+                stdin=(
+                    "import subprocess, sys\n"
+                    f"r = subprocess.run([sys.executable, '/content/g1_t4_remote.py', '/content/g1_in/{clip.name}', '/content/g1_out/{clip.stem}.json'], text=True)\n"
+                    "sys.exit(r.returncode)\n"
+                ),
+            )
+            marker = f"G1_CLIP_DONE {clip.stem}"
+            if ex.returncode != 0 or marker not in (ex.stdout or ""):
+                raise RuntimeError(f"remote clip {clip.stem} failed ({ex.returncode}): {_tail(ex)}")
+            completed_remote.append(clip.stem)
+            if not _try_download_clip(clip):
+                raise RuntimeError(f"download/validation failed for {clip.stem}")
+
+        # Guard 6: Confirm all expected clips completed & downloaded.
+        if len(downloaded) != len(clips):
+            raise RuntimeError(f"incomplete outputs: downloaded {len(downloaded)} of {len(clips)}")
+        print(f"G1_T4_DONE {len(downloaded)}", flush=True)
+        result_summary.update({"ok": True, "exit_code": EXIT_OK, "completed_remote": completed_remote})
+    except _StopRequested as exc:
+        result_summary.update({"ok": False, "exit_code": EXIT_FAIL, "reason": f"interrupted: {exc}", "completed_remote": completed_remote})
+    except Exception as exc:  # noqa: BLE001 -- must always reach finally to clean up VM
+        result_summary.update({"ok": False, "exit_code": EXIT_FAIL, "reason": f"{type(exc).__name__}: {exc}", "completed_remote": completed_remote})
+    finally:
+        # Best-effort salvage of any completed clip JSONs not yet downloaded (only if runtime exists).
+        if might_exist and endpoint:
+            for clip in clips:
+                if clip.stem in completed_remote and str(out_dir / f"{clip.stem}.json") not in downloaded:
+                    try:
+                        _try_download_clip(clip)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        # Guard 1 & 2: ALWAYS stop ONLY our session AND verify via strict colab sessions.
+        if might_exist:
+            deleted, ep_final = _stop_and_verify(
+                name, endpoint, runner=runner, colab_bin=colab_bin, unassign_fn=unassign_fn,
+            )
+            result_summary["runtime_deleted"] = deleted
+            result_summary["endpoint"] = ep_final
+            if not deleted:
+                print(f"RUNTIME STILL ALIVE session={name} endpoint={ep_final or 'unknown'}", file=sys.stderr, flush=True)
+                result_summary["ok"] = False
+                result_summary["exit_code"] = EXIT_STILL_ALIVE
+            else:
+                print(f"[STOP VERIFIED] session={name} endpoint={ep_final or '?'} deleted=True", flush=True)
+
+        if install_signals:
+            for sig, handler in prev_handlers.items():
+                signal.signal(sig, handler)
+
+    # Guard 10: Read balance after delete (+ optional 3-minute billing tail re-read) and compare against --max-credits.
+    if tail_wait_s > 0:
+        sleep_fn(tail_wait_s)
+    u_after = runner(["usage"], colab_bin=colab_bin, timeout=60)
+    if u_after.returncode == 0:
+        usage_end = parse_usage((u_after.stdout or "") + "\n" + (u_after.stderr or ""))
+        drop = round(usage_start["balance"] - usage_end["balance"], 4)
+        result_summary["usage_end"] = usage_end
+        result_summary["balance_drop_cu"] = drop
+        print(f"[AFTER] balance={usage_end['balance']:.2f} CU active={usage_end['active']} drop={drop:.4f} CU cap={max_credits:.2f}", flush=True)
+        if drop > max_credits:
+            result_summary["over_cap"] = True
+            if result_summary.get("exit_code") == EXIT_OK:
+                result_summary["exit_code"] = EXIT_OVER_CAP
+                result_summary["ok"] = False
+    return result_summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Guard 9: allow_abbrev=False, single mandatory --max-credits flag, no short alias, no second cap flag.
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    ap.add_argument("--clips", nargs="+", type=Path, required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--max-credits", type=float, required=True)
+    ap.add_argument("--no-tail-wait", action="store_true")
+    ap.add_argument("--print-remote-sha256", action="store_true")
+    args = ap.parse_args(argv)
+    if args.print_remote_sha256:
+        print(hashlib.sha256(REMOTE_SCRIPT.encode("utf-8")).hexdigest())
+        return 0
+    res = run_t4(
+        args.clips,
+        args.out,
+        max_credits=args.max_credits,
+        tail_wait_s=0.0 if args.no_tail_wait else TAIL_WAIT_S,
+    )
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return int(res.get("exit_code", EXIT_FAIL))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
