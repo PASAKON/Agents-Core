@@ -116,7 +116,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Standard_Story_ThaiMoralDrama` | CMO | cmo, cto, script_writer | Story format for the ILAG page "ละครสั้นคุณธรรม": Thai moral short films (ฟ้ามีตา), one complete story per EP: beat structure, who the… |
 | `CMO_Standard_TheOldTelling_Script` | CMO | cmo, cto, script_writer | The road map for writing the script of a The Old Telling episode (the mythology and folklore series on the ILAG Studio YouTube channel) in… |
 | `CMO_Standard_ViralFormula` | CMO | cxo, worker | The org's versioned viral-clip formula (V1.0, V1.1 … V2.0), shared by BLACK LIQUIDITY, MYPASAKON and every other short-video channel, each… |
-| `COO_Standard_LunarChatClosing` | COO | all | Close 1-on-1 rebate chats on TikTok DM and LINE via the LuNar 3-5 turn friend-first flow, minimal 1-line steps, tutorial video clips, and… |
+| `COS_Standard_LunarChatClosing` | COS | all | Close 1-on-1 rebate chats on TikTok DM and LINE via the LuNar 3-5 turn friend-first flow, minimal 1-line steps, tutorial video clips, and… |
 | `CTO_Standard_Bedrock_WorkLayout` | CTO | cto | How to lay out Minecraft Bedrock add-on work for workers: split, brief, runner, evidence, review. |
 | `CTO_Standard_SomPongChannelGateway` | CTO | cxo, developer, devops_engineer | Connect any external chat platform to SomPong via the Omni-Channel Gateway API with Adaptive Buffer (60s/180s) and all-format file support. |
 

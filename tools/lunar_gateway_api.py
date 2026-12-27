@@ -71,6 +71,7 @@ DEFAULT_COO_AGY_BOX = DEFAULT_COS_AGY_BOX
 CLAUDEFLOW_DIR_CONTABO = Path("/opt/MoonieXHQ/Projects/MoonieX/ClaudeFlow")
 
 ALLOWED_SKILLS: tuple[str, ...] = (
+    "COS_Standard_LunarChatClosing",
     "COO_Standard_LunarChatClosing",
     "CARE_Rules_MoonieX",
     "CXO_Knowledge_ChannelPartnerLinks",

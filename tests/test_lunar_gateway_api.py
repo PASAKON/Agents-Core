@@ -25,11 +25,12 @@ TEST_KEY = "lgw_unit_test_secret_key_0123456789"
 
 def _make_service(tmp_path: Path, **overrides: Any) -> tuple[LunarGatewayService, list[str]]:
     skills_dir = tmp_path / "skills"
-    (skills_dir / "COO_Standard_LunarChatClosing").mkdir(parents=True)
-    (skills_dir / "COO_Standard_LunarChatClosing" / "SKILL.md").write_text(
+    (skills_dir / "COS_Standard_LunarChatClosing").mkdir(parents=True)
+    (skills_dir / "COS_Standard_LunarChatClosing" / "SKILL.md").write_text(
         "# LuNar Standard\nAsk 1 question per turn.\n",
         encoding="utf-8",
     )
+    (skills_dir / "COO_Standard_LunarChatClosing").symlink_to("COS_Standard_LunarChatClosing")
     (skills_dir / "ALL_Rules_Secrets").mkdir(parents=True)
     (skills_dir / "ALL_Rules_Secrets" / "SKILL.md").write_text("SECRET RULES", encoding="utf-8")
 
@@ -64,11 +65,17 @@ def test_gateway_auth_and_allowlisted_skills(tmp_path: Path) -> None:
     hdr = {"X-Lunar-Gateway-Key": TEST_KEY}
     code_list, skills_list = svc.dispatch("GET", "/internal/lunar/skills", hdr)
     assert code_list == 200
-    assert [s["name"] for s in skills_list["data"]] == ["COO_Standard_LunarChatClosing"]
+    assert [s["name"] for s in skills_list["data"]] == [
+        "COS_Standard_LunarChatClosing",
+        "COO_Standard_LunarChatClosing",
+    ]
 
-    code_one, skill_doc = svc.dispatch("GET", "/internal/lunar/skills/COO_Standard_LunarChatClosing", hdr)
-    assert code_one == 200
-    assert "Ask 1 question per turn." in skill_doc["data"]["content"]
+    code_new, skill_new = svc.dispatch("GET", "/internal/lunar/skills/COS_Standard_LunarChatClosing", hdr)
+    code_old, skill_old = svc.dispatch("GET", "/internal/lunar/skills/COO_Standard_LunarChatClosing", hdr)
+    assert code_new == 200 and code_old == 200
+    assert "Ask 1 question per turn." in skill_new["data"]["content"]
+    assert skill_old["data"]["content"] == skill_new["data"]["content"]
+    assert skill_old["data"]["sha256"] == skill_new["data"]["sha256"]
 
     # Non-allowlisted skill or path traversal -> 403
     code_forbid, _ = svc.dispatch("GET", "/internal/lunar/skills/ALL_Rules_Secrets", hdr)
@@ -218,7 +225,7 @@ def test_controlled_skill_proposal_requires_coo_review(tmp_path: Path) -> None:
         "/internal/lunar/coo/propose-skill",
         hdr,
         {
-            "skill_name": "COO_Standard_LunarChatClosing",
+            "skill_name": "COS_Standard_LunarChatClosing",
             "channel": "black_liquidity",
             "customer_question": "บัญชี Standard Cent ได้รีเบตเท่า Standard ปกติไหม",
             "proposed_rule": "แจ้งลูกค้าว่าบัญชี Standard Cent คำนวณตามปริมาณ USC Lot จริงของโบรกเกอร์โดยไม่เดาตัวเลข %",
@@ -230,7 +237,7 @@ def test_controlled_skill_proposal_requires_coo_review(tmp_path: Path) -> None:
     assert len(coo_alerts) == 1 and "COO Review Required" in coo_alerts[0]
 
     # Live SKILL.md was NOT overwritten by LuNar
-    _, skill_doc = svc.dispatch("GET", "/internal/lunar/skills/COO_Standard_LunarChatClosing", hdr)
+    _, skill_doc = svc.dispatch("GET", "/internal/lunar/skills/COS_Standard_LunarChatClosing", hdr)
     assert "Standard Cent" not in skill_doc["data"]["content"]
 
     # COO lists & approves the proposal
