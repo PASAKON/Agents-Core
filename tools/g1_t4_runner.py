@@ -114,7 +114,7 @@ def _has_cuda() -> bool:
 def _err_msg(exc: BaseException) -> str:
     return f"{{type(exc).__name__}}: {{str(exc)[:300]}}"
 
-def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.run):
+def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.run, ffmpeg_runner=subprocess.run):
     t0 = time.monotonic()
     cid = clip_path.stem
     measured = []
@@ -164,11 +164,31 @@ def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.ru
 
     # 2. Thai speech with word timestamps via faster-whisper small (MIT).
     try:
+        import numpy as np
         from faster_whisper import WhisperModel
-        wm = WhisperModel("small", device=device, compute_type=compute_type)
-        segs, _info = wm.transcribe(str(clip_path), language="th", word_timestamps=True, vad_filter=True)
+        # Decode with ffmpeg ourselves: Colab's PyAV rejects faster-whisper's av.open(metadata_errors=...).
+        pcm = ffmpeg_runner(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(clip_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+            capture_output=True, check=True,
+        ).stdout
+        audio = np.frombuffer(pcm, dtype=np.float32).copy()
+        if audio.size == 0:
+            raise RuntimeError("ffmpeg decoded no audio")
+
+        def _segments(dev, ctype):
+            wm = WhisperModel("small", device=dev, compute_type=ctype)
+            segs, _info = wm.transcribe(audio, language="th", word_timestamps=True, vad_filter=True)
+            return list(segs)
+
+        try:
+            seg_list = _segments(device, compute_type)
+        except Exception as exc:
+            if not use_cuda:
+                raise
+            print(f"speech on cuda failed for {{cid}}, using cpu: {{_err_msg(exc)}}", file=sys.stderr, flush=True)
+            seg_list = _segments("cpu", "int8")
         speech = []
-        for s in segs:
+        for s in seg_list:
             words = [{{"start_s": round(w.start, 3), "end_s": round(w.end, 3), "word": w.word.strip()}} for w in (s.words or [])]
             speech.append({{"start_s": round(s.start, 3), "end_s": round(s.end, 3), "text": s.text.strip(), "lang": "th", "words": words}})
         rec["speech"] = speech

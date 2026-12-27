@@ -7,6 +7,8 @@ import signal
 import subprocess
 import sys
 import types
+
+import pytest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -413,3 +415,36 @@ def test_cli_passes_schema_path(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(t4, "run_t4", lambda *_a, **k: seen.update(k) or {"exit_code": 0})
     assert t4.main(["--clips", "a.mp4", "--out", str(tmp_path), "--max-credits", "0.6", "--schema", "/x/s.json"]) == 0
     assert str(seen["schema_path"]) == "/x/s.json"
+
+
+def test_speech_uses_decoded_audio_and_falls_back_to_cpu(tmp_path: Path, monkeypatch):
+    """Whisper gets samples, never a path (Colab's PyAV broke av.open), and a CUDA failure retries on CPU."""
+    np = pytest.importorskip("numpy")
+    monkeypatch.setitem(sys.modules, "cv2", types.SimpleNamespace(
+        CAP_PROP_FPS=5, CAP_PROP_FRAME_COUNT=7,
+        VideoCapture=lambda _p: types.SimpleNamespace(get=lambda _k: 30.0, release=lambda: None),
+    ))
+    seen: list = []
+
+    class FakeModel:
+        def __init__(self, _size, device, compute_type):
+            self.device = device
+
+        def transcribe(self, audio, **_kw):
+            seen.append((self.device, type(audio).__name__, getattr(audio, "size", None)))
+            if self.device == "cuda":
+                raise RuntimeError("libcudnn missing")
+            return iter([types.SimpleNamespace(start=0.0, end=1.0, text=" hi ", words=[])]), None
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=FakeModel))
+    ns: dict = {}
+    exec(compile(t4.REMOTE_SCRIPT, "g1_t4_remote.py", "exec"), ns)
+    ns["_has_cuda"] = lambda: True
+    clip = tmp_path / "S2.mp4"
+    clip.write_bytes(b"x")
+    out = tmp_path / "S2.json"
+    pcm = types.SimpleNamespace(stdout=np.zeros(16000, dtype=np.float32).tobytes())
+    ns["process_clip"](clip, out, demucs_runner=lambda *_a, **_k: _cp("", returncode=1), ffmpeg_runner=lambda *_a, **_k: pcm)
+    rec = json.loads(out.read_text(encoding="utf-8"))
+    assert seen == [("cuda", "ndarray", 16000), ("cpu", "ndarray", 16000)]
+    assert "speech" in rec["measured_parts"] and rec["speech"][0]["text"] == "hi"
