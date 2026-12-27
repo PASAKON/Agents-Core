@@ -6,8 +6,10 @@
 #   and <paseo home>/org-clevel-on allow it (default: it does not), in mode default.
 #   The org guards in scripts/paseo/agy-hooks are added with ORG_PASEO=1; without that
 #   folder AGY does not start.
-# - AGY for the COS only when <paseo home>/org-agy-coo-on exists (default: it does not). coo.sh starts it as the
-#   user `sompong` behind coo-agy.py, which keeps the family's messages away from it.
+# - AGY for the COS only when <paseo home>/org-agy-coo-on exists (default: it does not). cos.sh starts it as the
+#   user `sompong` behind cos-agy.py, which keeps the family's messages away from it.
+# - Codex for the COS only when <paseo home>/org-codex-cos-on exists (default: it does not) and the Codex org guard
+#   bridge + hooks check pass for `sompong`. cos.sh starts it as `sompong` behind cos-codex.py.
 # - Codex for a Project Head only when <paseo home>/org-codex-ph-on exists
 #   (default: it does not) and scripts/hook-codex-guard-bridge.py is present.
 # - everything else is refused.
@@ -254,9 +256,25 @@ PY
 }
 
 if [ -n "${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}" ]; then
-  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}$ROLE" ] && [ "$cli_base" = agy ] ||
-    refuse "is not allowed for the COS"
-  [ -e "$home/org-agy-cos-on" ] || [ -e "$home/org-agy-coo-on" ] || refuse "is switched off for the COS"
+  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}$ROLE" ] || refuse "is not allowed for the COS"
+  case "$cli_base" in
+    agy)
+      [ -e "$home/org-agy-cos-on" ] || [ -e "$home/org-agy-coo-on" ] || refuse "is switched off for the COS"
+      ;;
+    codex)
+      [ -e "$home/org-codex-cos-on" ] || refuse "is switched off for the COS"
+      _cos_user="${SOMPONG_USER:-sompong}"
+      _cos_uid="$(id -u "$_cos_user" 2>/dev/null || true)"
+      [ -n "$_cos_uid" ] || refuse "cannot run: unix user $_cos_user does not exist"
+      [ "$_cos_uid" != 0 ] || refuse "cannot run: $_cos_user is root"
+      _cos_home="$(getent passwd "$_cos_user" 2>/dev/null | cut -d: -f6 || true)"
+      [ -n "$_cos_home" ] || refuse "cannot run: unix user $_cos_user has no home directory"
+      CODEX_HOME="$_cos_home/.codex" check_codex_guards
+      ;;
+    *)
+      refuse "is not allowed for the COS"
+      ;;
+  esac
 elif [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   [ -z "${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}" ] && [ -z "${ORG_PASEO_PH:-}" ] &&
     [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_CLEVEL" ] || refuse "is not allowed for a Project Head or C-level session"
@@ -334,8 +352,12 @@ done
 if [ -n "${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}" ]; then
   export ORG_PASEO_HOME="$home"
   no() { refuse "cannot start for the COS: $1"; }
-  COS_AGY="$(readlink -f "$(command -v "$cli")")" || no "agy is not installed"
-  COO_AGY="$COS_AGY"
+  if [ "$cli_base" = codex ]; then
+    COS_CODEX="$(readlink -f "$(command -v "$cli")")" || no "codex is not installed"
+  else
+    COS_AGY="$(readlink -f "$(command -v "$cli")")" || no "agy is not installed"
+    COO_AGY="$COS_AGY"
+  fi
   # shellcheck source=scripts/paseo/cos.sh
   . "$ROOT/scripts/paseo/cos.sh" # does not return
 fi
