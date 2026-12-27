@@ -107,6 +107,136 @@ TIKTOK_WINDOW_S = 86400 + 5
 MAX_PENDING_SHARES = 5
 STATUS_CHECK_INTERVAL_S = 1200.0
 FALLBACK_BACKOFF_S = 1800.0
+TIKTOK_ERROR_TAIL_CHARS = 300
+TIKTOK_RETRY_BASE_S = 300.0
+TIKTOK_RETRY_MAX_S = 1800.0
+TIKTOK_BLOCKER_THRESHOLD = 3
+TIKTOK_BLOCKER_ROLES = ('cmo', 'cto')
+
+_SECRET_PATTERNS = (
+    (re.compile(r'(?i)(authorization\s*:\s*bearer\s+)\S+'), r'\1[REDACTED]'),
+    (re.compile(r'(?i)(authorization\s*:\s*)\S+'), r'\1[REDACTED]'),
+    (re.compile(r'(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+'), r'\1[REDACTED]'),
+    (re.compile(r'\bbot\d+:[A-Za-z0-9_-]{10,}'), 'bot[REDACTED]'),
+    (re.compile(r'\b(?:act|rft)\.[A-Za-z0-9._~+/=-]+'), '[REDACTED_TOKEN]'),
+    (
+        re.compile(
+            r'(?i)("(?:access_token|refresh_token|id_token|client_secret|api_key|apikey|secret|password|token|key)"\s*:\s*")[^"]*(")'
+        ),
+        r'\1[REDACTED]\2',
+    ),
+    (
+        re.compile(
+            r'(?i)\b(access_token|refresh_token|id_token|client_secret|api_key|apikey|secret|password|token|key)(\s*[:=]\s*["\']?)[^\s"\'&,;}]+'
+        ),
+        r'\1\2[REDACTED]',
+    ),
+)
+
+
+def redact_tiktok_error(text: str, max_chars: int = TIKTOK_ERROR_TAIL_CHARS) -> str:
+    """Redact tokens/secrets before returning the trailing max_chars of a TikTok error detail."""
+    cleaned = str(text or '')
+    for pattern, repl in _SECRET_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    if max_chars > 0 and len(cleaned) > max_chars:
+        return cleaned[-max_chars:]
+    return cleaned
+
+
+def compute_tiktok_retry_delay(fail_count: int) -> float:
+    """300s for failures 1-2; exponential backoff after 3rd failure capped at 1800s (30m)."""
+    if fail_count < TIKTOK_BLOCKER_THRESHOLD:
+        return TIKTOK_RETRY_BASE_S
+    delay = TIKTOK_RETRY_BASE_S * (2 ** (fail_count - TIKTOK_BLOCKER_THRESHOLD + 1))
+    return min(TIKTOK_RETRY_MAX_S, delay)
+
+
+def _send_blocker_via_mailbox(role: str, subject: str, body: str) -> bool:
+    """Write a `system/tiktok-poster` blocker letter directly and wake the active session.
+
+    Mirrors tools/content_intake_wake.py: never calls send_to_cxo and never spoofs a role.
+    Raises ImportError if org modules cannot be imported in the caller's environment.
+    """
+    if str(AGENTS_CORE) not in sys.path:
+        sys.path.insert(0, str(AGENTS_CORE))
+    from lib import mailbox
+    from tools import agent_transport, mail_wake
+
+    sid = agent_transport._active_session_id(role)
+    if not sid:
+        print(f'[poster] blocker letter -> {role}: no active session', flush=True)
+        return False
+    try:
+        mailbox.send(
+            role,
+            sid,
+            body,
+            'system',
+            'tiktok-poster',
+            kind='blocker',
+            subject=subject,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f'[poster] blocker letter -> {role} write failed: {type(exc).__name__}', flush=True)
+        return False
+    try:
+        mail_wake.wake(f'{role}-{sid}', 'TIKTOK-POSTER')
+    except Exception as exc:  # noqa: BLE001
+        print(f'[poster] blocker letter -> {role} wake failed: {type(exc).__name__}', flush=True)
+    return True
+
+
+def send_blocker_letter(role: str, subject: str, body: str) -> bool:
+    """Deliver one sanitized blocker letter as `system/tiktok-poster` (daemon-safe).
+
+    Tries in-process mailbox.send + mail_wake.wake first. If importing org modules fails
+    in the daemon environment (e.g. missing venv deps or path), falls back to invoking this
+    script's `send-blocker` subcommand via ORG_PYTHON with the body on stdin.
+    """
+    if role not in TIKTOK_BLOCKER_ROLES:
+        print(f'[poster] blocker letter refused invalid role: {role!r}', flush=True)
+        return False
+    try:
+        return _send_blocker_via_mailbox(role, subject, body)
+    except ImportError as exc:
+        print(
+            f'[poster] blocker letter -> {role}: in-process import failed '
+            f'({type(exc).__name__}: {exc}), falling back to ORG_PYTHON',
+            flush=True,
+        )
+    env = os.environ.copy()
+    env.setdefault('HOME', '/root')
+    cmd = [
+        'bash',
+        ORG_PYTHON,
+        str(Path(__file__).resolve()),
+        'send-blocker',
+        '--role',
+        role,
+        '--subject',
+        subject,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(AGENTS_CORE),
+            env=env,
+            input=body,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        ok = proc.returncode == 0
+        print(
+            f'[poster] blocker letter fallback -> {role}: rc={proc.returncode} '
+            f'out={proc.stdout.strip()[:120]} err={proc.stderr.strip()[:120]}',
+            flush=True,
+        )
+        return ok
+    except Exception as exc:  # noqa: BLE001
+        print(f'[poster] blocker letter fallback -> {role} failed: {type(exc).__name__}', flush=True)
+        return False
 
 STATUS_FETCH_URL = 'https://open.tiktokapis.com/v2/post/publish/status/fetch/'
 BKK_TZ = timezone(timedelta(hours=7))
@@ -249,6 +379,9 @@ def get_db() -> sqlite3.Connection:
         ('stage3_card_id', "TEXT DEFAULT ''"),
         ('stage1_note', "TEXT DEFAULT ''"),
         ('stage1_comment_images', "TEXT DEFAULT ''"),
+        ('tiktok_fail_count', 'INTEGER DEFAULT 0'),
+        ('tiktok_blocker_cmo_sent', 'INTEGER DEFAULT 0'),
+        ('tiktok_blocker_cto_sent', 'INTEGER DEFAULT 0'),
     ]
     for col_name, col_spec in migrations:
         if col_name not in cols:
@@ -842,10 +975,11 @@ def wake_cmo_stage2_outcome(
             lines.append(f'stage1_comment_images: {s1_imgs}')
         msg = '\n'.join(lines)
     else:
+        safe_err = redact_tiktok_error(error, TIKTOK_ERROR_TAIL_CHARS)
         msg = '\n'.join([
             f'[MoonieX Poster STAGE2 DRAFT FAIL | {ch_name} {ep_disp}]',
             f'account: @{account}',
-            f'error: {error}',
+            f'error: {safe_err}',
             'action: please inspect, fix, and resubmit via tools/mooniex_poster.py',
         ])
 
@@ -1126,12 +1260,17 @@ def complete_delivery_and_clean(qcon: sqlite3.Connection, row: dict, pub_id: str
     # 1. Persist publish_id + record exact TikTok server slot timestamp immediately (idempotent)
     record_tiktok_slot(qcon, account, pub_id, ep)
     qcon.execute(
-        'UPDATE bl_episodes SET state=?, publish_id=?, next_retry_ts=0, updated_at=? WHERE account=? AND ep=?',
+        'UPDATE bl_episodes SET state=?, publish_id=?, next_retry_ts=0, '
+        'tiktok_fail_count=0, tiktok_blocker_cmo_sent=0, tiktok_blocker_cto_sent=0, '
+        'updated_at=? WHERE account=? AND ep=?',
         ('DELIVERED_CLEANING', pub_id, now_iso(), account, ep),
     )
     qcon.commit()
     row['publish_id'] = pub_id
     row['state'] = 'DELIVERED_CLEANING'
+    row['tiktok_fail_count'] = 0
+    row['tiktok_blocker_cmo_sent'] = 0
+    row['tiktok_blocker_cto_sent'] = 0
 
     # 2. Run YT/FB cross-publish immediately ONLY if tiktok_only/non-cross-publish OR scheduled_slot_ts has arrived!
     #    When scheduled_slot_ts > now, hold staged files and defer YT/FB until scheduled_slot_ts!
@@ -1560,15 +1699,60 @@ def execute_due_scheduled_episode(qcon: sqlite3.Connection, row: dict) -> None:
         )
         qcon.commit()
     else:
-        next_ts = time.time() + 300.0
-        err_sig = detail[-240:]
+        prev_fail = int(row.get('tiktok_fail_count') or 0)
+        fail_count = prev_fail + 1
+        cmo_sent = int(row.get('tiktok_blocker_cmo_sent') or 0)
+        cto_sent = int(row.get('tiktok_blocker_cto_sent') or 0)
+        retry_delay_s = compute_tiktok_retry_delay(fail_count)
+        next_ts = time.time() + retry_delay_s
+        tail = redact_tiktok_error(detail, TIKTOK_ERROR_TAIL_CHARS)
+
+        print(
+            f'[poster] {account}/{ep}: TikTok Draft upload failed '
+            f'(count={fail_count}, retry_in={int(retry_delay_s)}s): {tail}',
+            flush=True,
+        )
         qcon.execute(
-            'UPDATE bl_episodes SET state=?, next_retry_ts=?, updated_at=? WHERE account=? AND ep=?',
-            ('SCHEDULED_SLOT', next_ts, now_iso(), account, ep),
+            'UPDATE bl_episodes SET state=?, next_retry_ts=?, tiktok_fail_count=?, '
+            'updated_at=? WHERE account=? AND ep=?',
+            ('SCHEDULED_SLOT', next_ts, fail_count, now_iso(), account, ep),
         )
         qcon.commit()
-        wake_cmo_stage2_outcome(row, ok=False, error=err_sig)
-        send_to_ceo(f'ส่ง TikTok Draft [{ch_name}] {ep} ติดข้อผิดพลาด (จะลองใหม่อัตโนมัติใน 5 นาที): {err_sig}')
+        row['tiktok_fail_count'] = fail_count
+
+        if fail_count < TIKTOK_BLOCKER_THRESHOLD:
+            wake_cmo_stage2_outcome(row, ok=False, error=tail)
+            tg_tail = redact_tiktok_error(detail, 180)
+            send_to_ceo(f'ส่ง TikTok Draft [{ch_name}] {ep} ติดข้อผิดพลาด (จะลองใหม่อัตโนมัติใน 5 นาที): {tg_tail}')
+        else:
+            subj = f'TikTok Draft upload failing {fail_count}x: {account}/{ep}'
+            body = (
+                f'Episode {account}/{ep} ({ch_name}) failed TikTok Draft upload '
+                f'{fail_count} consecutive times.\n'
+                f'Retry backoff is now {int(retry_delay_s)}s '
+                f'(capped at {int(TIKTOK_RETRY_MAX_S)}s).\n'
+                f'Redacted error tail ({TIKTOK_ERROR_TAIL_CHARS} chars max):\n{tail}'
+            )
+            sent_flags = {'cmo': cmo_sent, 'cto': cto_sent}
+            for target_role in TIKTOK_BLOCKER_ROLES:
+                if sent_flags[target_role]:
+                    continue
+                if send_blocker_letter(target_role, subj, body):
+                    sent_flags[target_role] = 1
+                    col = f'tiktok_blocker_{target_role}_sent'
+                    qcon.execute(
+                        f'UPDATE bl_episodes SET {col}=1, updated_at=? WHERE account=? AND ep=?',
+                        (now_iso(), account, ep),
+                    )
+                    qcon.commit()
+                    row[col] = 1
+            if not sent_flags['cmo'] and not sent_flags['cto']:
+                tg_tail = redact_tiktok_error(detail, 180)
+                retry_min = max(1, int(retry_delay_s // 60))
+                send_to_ceo(
+                    f'ส่ง TikTok Draft [{ch_name}] {ep} ล้มเหลว {fail_count} ครั้ง '
+                    f'(ส่งจดหมายเตือนทีมไม่สำเร็จ จะลองใหม่อีกครั้งใน {retry_min} นาที): {tg_tail}'
+                )
 
 
 def fetch_question_row(con_ro: sqlite3.Connection, qid: str) -> dict | None:
@@ -1997,7 +2181,7 @@ def tick_once() -> None:
                 else:
                     next_ts = time.time() + FALLBACK_BACKOFF_S
                     if 'spam_risk_too_many_pending_share' not in detail:
-                        err_sig = detail[-240:]
+                        err_sig = redact_tiktok_error(detail, 240)
                         prev_note = (qrow.get('revision_note') or '').strip()
                         if prev_note != err_sig:
                             qcon.execute('UPDATE bl_episodes SET revision_note=? WHERE account=? AND ep=?', (err_sig, acc, ep))
@@ -2211,6 +2395,12 @@ def cmd_test_mail(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_send_blocker(args: argparse.Namespace) -> int:
+    body = sys.stdin.read()
+    ok = _send_blocker_via_mailbox(args.role, args.subject, body)
+    return 0 if ok else 1
+
+
 def cmd_daemon(_args: argparse.Namespace) -> int:
     get_db()
     start_api_server()
@@ -2248,6 +2438,11 @@ def main() -> int:
 
     p_dm = sub.add_parser('daemon')
     p_dm.set_defaults(func=cmd_daemon)
+
+    p_sb = sub.add_parser('send-blocker')
+    p_sb.add_argument('--role', choices=TIKTOK_BLOCKER_ROLES, required=True)
+    p_sb.add_argument('--subject', required=True)
+    p_sb.set_defaults(func=cmd_send_blocker)
 
     args = ap.parse_args()
     return int(args.func(args))
