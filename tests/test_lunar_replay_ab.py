@@ -272,3 +272,26 @@ def test_refuses_cases_json_inside_repo_and_has_no_openrouter_or_send_imports():
         assert f"import {banned}" not in src
         assert f"from tools.{banned}" not in src
         assert f"from lib.care.{banned}" not in src
+
+
+def test_execute_reads_key_from_infisical_when_env_has_none(monkeypatch, capsys):
+    from tools import infisical_setup as inf
+
+    monkeypatch.delenv("CARE_GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    asked = []
+    monkeypatch.setattr(inf, "self_host", lambda: "contabo")
+    monkeypatch.setattr(inf, "Org", lambda host: "org")
+    monkeypatch.setattr(inf, "_project", lambda org, name: {"id": f"id-{name}"})
+    monkeypatch.setattr(inf, "_get_secret", lambda *a: asked.append(a) or {"secretValue": " fake-key-value "})
+    assert lr._infisical_gemini_api_key() == "fake-key-value"
+    assert asked == [("org", "id-Agents-Core", "prod", "GEMINI_API_KEY", "/")]
+
+    def boom(*a):
+        raise RuntimeError("fake-key-value")
+
+    monkeypatch.setattr(inf, "_get_secret", boom)
+    monkeypatch.setattr(lr, "load_agno_lead_instructions", lambda repo: "Lead prompt")
+    assert lr.main(["--execute"]) == 2
+    out = capsys.readouterr()
+    assert "RuntimeError" in out.err and "fake-key-value" not in out.err + out.out
