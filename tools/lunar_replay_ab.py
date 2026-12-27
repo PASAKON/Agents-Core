@@ -211,6 +211,22 @@ def _resolve_gemini_api_key(env: Mapping[str, str] | None = None) -> str:
     return str(e.get("CARE_GEMINI_API_KEY") or e.get("GEMINI_API_KEY") or "").strip()
 
 
+def _infisical_gemini_api_key() -> str:
+    """Read GEMINI_API_KEY from Infisical Agents-Core/prod into memory (never printed).
+
+    A spend card runs one simple command, so it cannot wrap this tool in `infisical run`.
+    """
+    try:
+        from tools import infisical_setup as inf
+
+        org = inf.Org(inf.self_host())
+        secret = inf._get_secret(org, inf._project(org, "Agents-Core")["id"], "prod", "GEMINI_API_KEY", "/")
+        return str((secret or {}).get("secretValue") or "").strip()
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 -- only the class name may be shown
+        print(f"no key: Infisical lookup failed ({type(exc).__name__})", file=sys.stderr)
+        return ""
+
+
 def _load_skill_text(relpath: str, root: Path = ROOT) -> str:
     p = root / relpath
     return p.read_text(encoding="utf-8") if p.is_file() else ""
@@ -703,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    api_key = _resolve_gemini_api_key()
+    api_key = _resolve_gemini_api_key() or _infisical_gemini_api_key()
     if not api_key:
         print("missing CARE_GEMINI_API_KEY / GEMINI_API_KEY", file=sys.stderr)
         return 2
