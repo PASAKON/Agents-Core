@@ -310,6 +310,13 @@ Every new request also emails him (pass.gob1@gmail.com) as a reminder. What a ca
 unchanged (no secret values, exact bytes, red risk for root).
 
 
+## The key `coo` in code means the COS (CEO 2026-12-27, Q-20261227-0252-9ad7)
+
+The COO post became COS on 26 Dec. The stored key stays `coo` (hub rows, mailbox, units, `coo_*` tools and file names),
+and `cos` is accepted as the same role. Write "COS" in text. Do not rename the stored key piece by piece.
+Nobody opens a new COO post while the key stands: its letters and rights would land on the COS. The CTO first renames
+the key everywhere, in one planned stop on the CEO's card (runbook on Contabo: `docs/plans/cos-rename-phase-c-runbook.md`).
+
 ## Emailing the CEO: one tool, four kinds (CEO 2026-10-02, C-level only)
 
 The only way to email the CEO is the org MCP tool `email_ceo` (CLI `tools/email_ceo.py`). Read skill
