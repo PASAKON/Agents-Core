@@ -441,7 +441,7 @@ def build_ffmpeg_args(
         "-framerate", str(int(in_fps)),
         "-i", str(frame_glob),
         "-vf", vf,
-        "-vsync", "cfr",
+        "-fps_mode", "cfr",
         "-r", str(int(out_fps)),
         "-c:v", "libx264",
         "-pix_fmt", "yuv420p",

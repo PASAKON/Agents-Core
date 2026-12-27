@@ -42,7 +42,7 @@ def test_build_ffmpeg_args_cfr_h264_both_formats(tmp_path):
         cmd = co.build_ffmpeg_args(
             tmp_path / "f_%04d.png", 15, tmp_path / f"{fmt}.mp4", width=w, height=h, out_fps=30
         )
-        assert "-vsync" in cmd and cmd[cmd.index("-vsync") + 1] == "cfr"
+        assert "-fps_mode" in cmd and cmd[cmd.index("-vsync") + 1] == "cfr"
         assert "-r" in cmd and cmd[cmd.index("-r") + 1] == "30"
         assert "-c:v" in cmd and cmd[cmd.index("-c:v") + 1] == "libx264"
         assert f"scale={w}:{h}" in cmd[cmd.index("-vf") + 1]
@@ -242,7 +242,6 @@ def test_build_contact_sheet(tmp_path):
 
 def test_launch_browser_uses_installed_chrome_only_when_chromium_is_missing():
     from types import SimpleNamespace
-
 
     calls = []
 
