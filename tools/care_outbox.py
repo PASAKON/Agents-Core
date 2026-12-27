@@ -250,16 +250,29 @@ def cmd_enqueue_operator(args: argparse.Namespace) -> int:
             args.display_name,
             datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
         )
-        rid, created = outbox.enqueue(
-            idempotency_key=idem,
-            recipient_id=args.customer_id,
-            recipient_display_name=args.display_name,
-            message_kind="care_reply",
-            payload=payload,
-            reply_token=None,
-            channel_basic_id=profile.channel_basic_id,
-            author="cos",
-        )
+        from lib.care.outbound_facts import OutboundFactsBlockedError, notify_enqueue_blocked
+
+        try:
+            rid, created = outbox.enqueue(
+                idempotency_key=idem,
+                recipient_id=args.customer_id,
+                recipient_display_name=args.display_name,
+                message_kind="care_reply",
+                payload=payload,
+                reply_token=None,
+                channel_basic_id=profile.channel_basic_id,
+                author="cos",
+            )
+        except OutboundFactsBlockedError as exc:
+            notify_enqueue_blocked("care_outbox_operator", exc, outbox=outbox, dedupe_key=idem)
+            print(
+                json.dumps(
+                    {"ok": False, "error": str(exc), "code": "outbound_facts_blocked", "reasons": list(exc.reasons)},
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+            )
+            return 2
         with conn:
             conn.execute(
                 "UPDATE care_escalations SET state='resolved' WHERE customer_id=? AND state='pending'",

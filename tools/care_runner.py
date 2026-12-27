@@ -2222,15 +2222,35 @@ def run_line_oa_followup_batch(
                 f"{stage_tag}:{fu_cnt + 1}",
                 now_utc.isoformat()[:13],
             )
-            out_id, _ = outbox.enqueue(
-                idempotency_key=idem,
-                recipient_id=cid,
-                recipient_display_name=dname,
-                message_kind="care_reply",
-                payload=[{"type": "text", "text": text}],
-                reply_token=None,
-                channel_basic_id=profile.channel_basic_id,
-            )
+            from lib.care.outbound_facts import OutboundFactsBlockedError, notify_enqueue_blocked
+
+            try:
+                out_id, _ = outbox.enqueue(
+                    idempotency_key=idem,
+                    recipient_id=cid,
+                    recipient_display_name=dname,
+                    message_kind="care_reply",
+                    payload=[{"type": "text", "text": text}],
+                    reply_token=None,
+                    channel_basic_id=profile.channel_basic_id,
+                )
+            except OutboundFactsBlockedError as exc:
+                notify_enqueue_blocked(
+                    "care_runner_followup",
+                    exc,
+                    outbox=outbox,
+                    dedupe_key=idem,
+                    coo_box=coo_box,
+                )
+                checked.append(
+                    {
+                        **item,
+                        "action": "blocked_outbound_facts",
+                        "stage": stage_tag,
+                        "reasons": list(exc.reasons),
+                    }
+                )
+                continue
             now_iso = now_utc.isoformat()
             with conn:
                 conn.execute(

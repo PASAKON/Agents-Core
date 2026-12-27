@@ -441,6 +441,7 @@ def _default_deliver_message(
     care_state_dir: Path | None = None,
     bl_dm_state_dir: Path = BL_DM_STATE_DIR_CONTABO,
     coo_box: str = DEFAULT_COO_AGY_BOX,
+    notify_coo_fn: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Deliver 1 proactive care bubble on `line_oa` or `tiktok_dm` with strict brand & anti-duplicate gates."""
     if "%" in text:
@@ -481,15 +482,35 @@ def _default_deliver_message(
                 "goal-watchdog-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],
                 _utc_now_iso()[:13],
             )
-            out_id, _ = outbox.enqueue(
-                idempotency_key=idem,
-                recipient_id=platform_user_id,
-                recipient_display_name=display_name,
-                message_kind="care_reply",
-                payload=[{"type": "text", "text": text}],
-                reply_token=None,
-                channel_basic_id=prof.channel_basic_id,
-            )
+            from lib.care.outbound_facts import OutboundFactsBlockedError, notify_enqueue_blocked
+
+            try:
+                out_id, _ = outbox.enqueue(
+                    idempotency_key=idem,
+                    recipient_id=platform_user_id,
+                    recipient_display_name=display_name,
+                    message_kind="care_reply",
+                    payload=[{"type": "text", "text": text}],
+                    reply_token=None,
+                    channel_basic_id=prof.channel_basic_id,
+                )
+            except OutboundFactsBlockedError as exc:
+                notify_enqueue_blocked(
+                    "lunar_goal_watchdog",
+                    exc,
+                    outbox=outbox,
+                    notify_fn=notify_coo_fn,
+                    dedupe_key=idem,
+                    coo_box=coo_box,
+                )
+                return {
+                    "ok": False,
+                    "platform": "line_oa",
+                    "channel_slug": channel_slug,
+                    "error": str(exc),
+                    "code": "outbound_facts_blocked",
+                    "reasons": list(exc.reasons),
+                }
         finally:
             conn.close()
         try:
