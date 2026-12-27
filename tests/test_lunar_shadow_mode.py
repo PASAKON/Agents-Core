@@ -116,7 +116,7 @@ def test_shadow_modules_have_zero_send_or_enqueue_imports() -> None:
                 assert node.attr != "enqueue", f"{rel} calls .enqueue"
 
 
-def test_repo_default_config_is_off_and_no_side_effects(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_repo_config_is_never_live_inside_pytest(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = sh.load_shadow_config(ROOT / "config" / "care.yaml")
     assert cfg.enabled is False
     assert cfg.retention_days == 14
@@ -592,3 +592,23 @@ def test_long_thread_is_bounded_before_the_paid_call(tmp_path: Path, monkeypatch
     assert seen["history"][-1]["text"].startswith("199")
     assert max(len(m["text"]) for m in seen["history"]) == sh.HISTORY_MAX_CHARS
     assert len(seen["inbound"]) == sh.INBOUND_MAX_CHARS
+
+
+@pytest.mark.parametrize(
+    ("until", "expected"),
+    [('until: "2099-01-01"', True), ('until: "2020-01-01"', False), ("", False), ("until: soon", False)],
+)
+def test_enabled_needs_an_end_date_that_has_not_passed(tmp_path: Path, until: str, expected: bool) -> None:
+    cfg = tmp_path / "care.yaml"
+    cfg.write_text(f"lunar_shadow:\n  enabled: true\n  {until}\n", encoding="utf-8")
+    assert sh.load_shadow_config(cfg).enabled is expected
+
+
+def test_live_trial_matches_what_the_ceo_approved() -> None:
+    """Q-20261227-1709-7b98: 7 days, hard cap $0.25 a day, 14 days of redacted logs."""
+    import yaml
+
+    sec = yaml.safe_load((ROOT / "config" / "care.yaml").read_text(encoding="utf-8"))["lunar_shadow"]
+    assert sec["until"] == "2027-01-03"
+    assert sec["daily_cap_usd"] <= 0.25
+    assert sec["retention_days"] <= 14
