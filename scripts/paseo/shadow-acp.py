@@ -77,6 +77,25 @@ def allowed_shadow_rooms(
         pass
     return frozenset(out)
 
+
+def _config_rooms_on(host: str) -> list[str]:
+    """Room IDs in config/shadow-rooms.yaml whose own `host:` line names this host."""
+    try:
+        lines = SHADOW_CONFIG_PATH.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: list[str] = []
+    rid = None
+    for line in lines:
+        m = _SHADOW_ID_LINE_RE.match(line)
+        if m:
+            rid = m.group(1)
+        elif rid and re.fullmatch(rf"\s+host:\s*{re.escape(host)}\s*", line):
+            out.append(rid)
+            rid = None
+    return out
+
+
 POLL_FAST_S = 2.0
 POLL_SLOW_S = 5.0
 SLOW_AFTER_S = 120.0
@@ -395,6 +414,8 @@ class ShadowACP:
             rid = rec.get("room_id") if isinstance(rec, dict) and rec.get("host") == self.host else None
             if isinstance(rid, str) and rid in allowed and rid not in found:
                 found.append(rid)
+        # The Mac's fixed rooms have no tab file, so without them its model list was always empty.
+        found += [rid for rid in _config_rooms_on(self.host) if rid in allowed and rid not in found]
         return found[:2]
 
     def _fetch_catalog(self, sess: dict[str, Any], room_id: str) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
