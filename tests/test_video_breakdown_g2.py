@@ -134,3 +134,25 @@ def test_pipeline_resumable_and_loud_failures(tmp_path: Path):
     # Second run works even without re-passing --cuts-json/--whisper-json (resumes from state.json)
     rc2 = g2._cli([str(clip), "--out", str(out_ok), "--clip-id", "SYN", "--channel", "external", "--video-id", "syn1"])
     assert rc2 == 0
+    assert (out_ok / "sheets" / "SYN_sheet_01.jpg").is_file()
+    assert (out_ok / "sheets" / "shot_palettes.json").is_file()
+
+
+def test_local_guarded_command_uses_flock_and_memory_cap(monkeypatch, tmp_path: Path):
+    seen = []
+    class _R:
+        returncode = 0
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        return _R()
+    monkeypatch.setattr(g2.subprocess, "run", fake_run)
+    g2._run_local_guarded(["echo", "ok"])
+    assert seen
+    cmd = seen[0]
+    assert cmd[0] == "flock" and cmd[1] == "/tmp/g2-heavy.lock"
+    assert "systemd-run" in cmd and "MemoryMax=2500M" in cmd and "MemorySwapMax=0" in cmd
+    assert "nice" in cmd and "-n" in cmd and "15" in cmd
+
+    # Missing venv fails loudly
+    with pytest.raises(RuntimeError, match="local venv missing"):
+        g2._run_local_worker("cuts", tmp_path / "x.mp4", tmp_path / "o.json", venv_py=tmp_path / "no_venv")

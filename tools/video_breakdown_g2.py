@@ -40,7 +40,11 @@ from tools import video_breakdown_g1 as g1  # noqa: E402
 
 SCHEMA_VERSION = "g2.s1"
 DURATION_TOL_S = 2.0
-ALL_STAGES = ("probe", "cuts", "speech", "camera_loudness", "subtitle_band", "duration_guard", "outputs")
+ALL_STAGES = ("probe", "cuts", "speech", "camera_loudness", "subtitle_band", "contact_sheets", "duration_guard", "outputs")
+
+LOCAL_VENV_PY = Path("/opt/MoonieXHQ/Work/video-breakdown-g2/venv/bin/python")
+LOCAL_LOCK = "/tmp/g2-heavy.lock"
+LOCAL_MAX_MEM = "2500M"
 
 # Exact 21 columns: 17 CGO (RETENTION-MAP-SPEC-92.md) + 4 CMO (plan v3.3 §4).
 RETENTION_MAP_COLS = (
@@ -306,6 +310,125 @@ def _mark_part(state: dict[str, Any], state_path: Path, name: str, status: str, 
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     _save_json(state_path, state)
+
+
+def _run_local_guarded(cmd: list[str], *, timeout: int = 1800) -> None:
+    """Run one heavy local part under flock + systemd-run MemoryMax=2500M + nice -n 15."""
+    wrapped = [
+        "flock", LOCAL_LOCK,
+        "systemd-run", "--scope", "--quiet",
+        "-p", f"MemoryMax={LOCAL_MAX_MEM}",
+        "-p", "MemorySwapMax=0",
+        "-p", "CPUQuota=200%",
+        "--", "nice", "-n", "15",
+        *cmd,
+    ]
+    r = subprocess.run(wrapped, check=False, timeout=timeout)
+    if r.returncode != 0:
+        raise RuntimeError(f"local guarded command failed rc={r.returncode}: {' '.join(cmd[:4])}")
+
+
+def _run_local_speech_turbo(clip: Path, dst_json: Path) -> dict[str, Any]:
+    """Run faster-whisper turbo (large-v3-turbo) int8 vad=False no-prompt under flock + MemoryMax=2500M."""
+    code = (
+        "import json, subprocess, sys, time, numpy as np\n"
+        "from pathlib import Path\n"
+        "from faster_whisper import WhisperModel\n"
+        "clip, out = Path(sys.argv[1]), Path(sys.argv[2])\n"
+        "dur = float(subprocess.check_output(['ffprobe','-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1',str(clip)], text=True).strip())\n"
+        "raw = subprocess.run(['ffmpeg','-v','error','-nostdin','-threads','1','-i',str(clip),'-vn','-ac','1','-ar','16000','-f','f32le','-'], capture_output=True, check=True).stdout\n"
+        "audio = np.frombuffer(raw, dtype=np.float32).copy()\n"
+        "t0 = time.monotonic()\n"
+        "m = WhisperModel('turbo', device='cpu', compute_type='int8', cpu_threads=2)\n"
+        "segs, _ = m.transcribe(audio, language='th', vad_filter=False, beam_size=5, word_timestamps=False)\n"
+        "items = [{'start_s': round(float(s.start),3), 'end_s': round(float(s.end),3), 'text': (s.text or '').strip()} for s in segs]\n"
+        "res = {'ok': True, 'model': 'turbo', 'compute_type': 'int8', 'vad_filter': False, 'duration_s': round(dur,3), 'segs': items, 'runtime_min': round((time.monotonic()-t0)/60.0,3)}\n"
+        "out.write_text(json.dumps(res, ensure_ascii=False, indent=2) + '\\n', encoding='utf-8')\n"
+    )
+    _run_local_guarded([sys.executable, "-c", code, str(clip), str(dst_json)], timeout=1800)
+    return _load_json(dst_json)
+
+
+def _run_local_worker(mode: str, clip: Path, dst_json: Path, *, venv_py: Path = LOCAL_VENV_PY) -> dict[str, Any]:
+    worker = REPO_ROOT / "tools" / "g2_local_worker.py"
+    if not venv_py.is_file():
+        raise RuntimeError(f"local venv missing: {venv_py}")
+    if not worker.is_file():
+        raise RuntimeError(f"local worker missing: {worker}")
+    _run_local_guarded([str(venv_py), str(worker), "--mode", mode, "--clip", str(clip), "--out", str(dst_json)], timeout=1800)
+    return _load_json(dst_json)
+
+
+def generate_contact_sheets(
+    clip: Path,
+    cuts: list[float],
+    duration_s: float,
+    out_dir: Path,
+    *,
+    clip_id: str = "clip",
+    shots_per_sheet: int = 12,
+    tw: int = 216,
+    th: int = 384,
+) -> dict[str, Any]:
+    """Build numbered contact sheets (3 frames/shot: start, mid, end; 12 shots/sheet) + measured hex palette."""
+    from collections import Counter
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bounds = [0.0, *sorted(c for c in cuts if 0.0 < c < duration_s), duration_s] if duration_s > 0 else [0.0, 0.0]
+    shots = [(i + 1, b0, b1) for i, (b0, b1) in enumerate(zip(bounds, bounds[1:]))]
+
+    def grab(ts: float) -> Image.Image:
+        ts = max(0.0, min(max(0.0, duration_s - 0.05), ts))
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-ss", f"{ts:.3f}",
+             "-i", str(clip), "-frames:v", "1", "-vf", f"scale={tw}:{th}",
+             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True, check=False,
+        ).stdout
+        if len(raw) != tw * th * 3:
+            return Image.new("RGB", (tw, th), (20, 20, 24))
+        return Image.fromarray(np.frombuffer(raw, dtype=np.uint8).reshape((th, tw, 3)))
+
+    def dom_hex(img: Image.Image, k: int = 4) -> list[str]:
+        q = img.quantize(colors=k, method=Image.Quantize.MEDIANCUT)
+        pal = q.getpalette()[: k * 3]
+        counts = sorted(q.getcolors() or [], reverse=True)
+        return [f"#{pal[idx*3]:02X}{pal[idx*3+1]:02X}{pal[idx*3+2]:02X}" for _c, idx in counts[:k]]
+
+    fnt = ImageFont.load_default()
+    per_row = 2
+    pad, lbl_h = 8, 24
+    cell_w, cell_h = tw * 3 + pad * 2, th + lbl_h + pad
+    palettes: dict[str, Any] = {}
+    sheet_files: list[str] = []
+
+    for si in range(0, len(shots), shots_per_sheet):
+        chunk = shots[si : si + shots_per_sheet]
+        n_rows = (len(chunk) + per_row - 1) // per_row
+        canvas = Image.new("RGB", (per_row * (cell_w + pad) + pad, n_rows * (cell_h + pad) + pad), (18, 18, 22))
+        draw = ImageDraw.Draw(canvas)
+        for k, (sid, s0, s1) in enumerate(chunk):
+            r, c = divmod(k, per_row)
+            ox, oy = pad + c * (cell_w + pad), pad + r * (cell_h + pad)
+            eps = min(0.15, max(0.02, (s1 - s0) * 0.15))
+            f_s, f_m, f_e = grab(s0 + eps), grab(0.5 * (s0 + s1)), grab(s1 - eps)
+            pal = dom_hex(f_m, 4)
+            palettes[f"S{sid:02d}"] = {"start_s": round(s0, 2), "end_s": round(s1, 2), "dur_s": round(s1 - s0, 2), "palette": pal}
+            draw.text((ox + 4, oy + 4), f"S{sid:02d} {s0:.2f}-{s1:.2f}s ({s1-s0:.2f}s) {' '.join(pal[:3])}", fill=(255, 225, 110), font=fnt)
+            canvas.paste(f_s, (ox, oy + lbl_h))
+            canvas.paste(f_m, (ox + tw + pad, oy + lbl_h))
+            canvas.paste(f_e, (ox + (tw + pad) * 2, oy + lbl_h))
+            draw.rectangle([ox, oy, ox + cell_w, oy + cell_h - 2], outline=(90, 90, 100), width=1)
+        sp = out_dir / f"{clip_id}_sheet_{si // shots_per_sheet + 1:02d}.jpg"
+        canvas.save(sp, quality=85)
+        sheet_files.append(str(sp))
+
+    top_hex = [h for h, _n in Counter(hx for v in palettes.values() for hx in v["palette"][:2]).most_common(10)]
+    pal_file = out_dir / "shot_palettes.json"
+    _save_json(pal_file, palettes)
+    return {"sheets": sheet_files, "palettes_file": str(pal_file), "top_palette_hex": top_hex, "shots": len(shots)}
 
 
 def _run_winbox_mode(clip: Path, mode: str, dst_json: Path, *, extra_arg: str = "") -> dict[str, Any]:
@@ -636,10 +759,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     cuts_data = {"engine": "transnetv2_cpu", "duration_s": hit["duration_s"], "cuts": hit["cuts"], "runtime_min": hit.get("runtime_min", 0.0)}
                 else:
                     cuts_data = raw_c
+            elif args.local:
+                cuts_data = _run_local_worker("cuts", clip, cuts_file, venv_py=args.local_venv_py)
             elif args.winbox:
                 cuts_data = _run_winbox_mode(clip, "cuts", cuts_file)
             else:
-                raise RuntimeError("pass --winbox or --cuts-json (refusing silent fallback)")
+                raise RuntimeError("pass --local, --winbox, or --cuts-json (refusing silent fallback)")
             _save_json(cuts_file, cuts_data)
             rmin = float(cuts_data.get("runtime_min") or (time.monotonic() - t0) / 60.0)
             _mark_part(state, state_path, "cuts", "ok", runtime_min=rmin)
@@ -667,10 +792,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
                     speech_data = raw_w
                 else:
                     raise ValueError(f"cannot locate speech segments for {clip_id!r} in {args.whisper_json}")
+            elif args.local:
+                speech_data = _run_local_speech_turbo(clip, speech_file)
             elif args.winbox:
                 speech_data = _run_winbox_mode(clip, "speech", speech_file)
             else:
-                raise RuntimeError("pass --winbox or --whisper-json (refusing silent gap)")
+                raise RuntimeError("pass --local, --winbox, or --whisper-json (refusing silent gap)")
             _save_json(speech_file, speech_data)
             rmin = float(speech_data.get("runtime_min") or (time.monotonic() - t0) / 60.0)
             _mark_part(state, state_path, "speech", "ok", runtime_min=rmin)
@@ -722,13 +849,19 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0) if isinstance(raw_o, dict) else 0.0
             elif args.skip_ocr:
                 sb_data = {"band": None, "text": [], "status": "not measured (skipped by --skip-ocr)", "runtime_min": 0.0}
+            elif args.local:
+                raw_o = _run_local_worker("ocr", clip, part_dir / "ocr_raw.json", venv_py=args.local_venv_py)
+                boxes = raw_o["boxes"] if isinstance(raw_o, dict) and "boxes" in raw_o else raw_o
+                sb_data = g1.detect_subtitle_band(boxes)
+                sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
+                sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0) if isinstance(raw_o, dict) else 0.0
             elif args.winbox:
                 raw_o = _run_winbox_mode(clip, "ocr", part_dir / "ocr_raw.json", extra_arg="1.0")
                 sb_data = g1.detect_subtitle_band(raw_o["boxes"])
                 sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
                 sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0)
             else:
-                raise RuntimeError("pass --winbox, --ocr-json, or explicit --skip-ocr")
+                raise RuntimeError("pass --local, --winbox, --ocr-json, or explicit --skip-ocr")
             _save_json(sb_file, sb_data)
             rmin = float(sb_data.get("runtime_min") or (time.monotonic() - t0) / 60.0)
             _mark_part(state, state_path, "subtitle_band", "ok", runtime_min=rmin)
@@ -736,6 +869,26 @@ def run_pipeline(args: argparse.Namespace) -> int:
         except Exception as exc:
             _mark_part(state, state_path, "subtitle_band", "failed", detail=str(exc))
             print(f"PART subtitle_band: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr)
+            return 1
+
+    # 5b. contact_sheets (3 frames/shot: start, mid, end; 12 shots/sheet; measured hex palette)
+    sheets_meta_file = part_dir / "contact_sheets.json"
+    if _part_ok(state, "contact_sheets", sheets_meta_file):
+        print("PART contact_sheets: SKIP (already ok)", flush=True)
+        sheets_meta = _load_json(sheets_meta_file)
+    elif args.skip_sheets:
+        sheets_meta = {"sheets": [], "top_palette_hex": [], "status": "skipped"}
+    else:
+        t0 = time.monotonic()
+        try:
+            sheets_meta = generate_contact_sheets(clip, cuts_data.get("cuts") or [], dur, out / "sheets", clip_id=clip_id)
+            _save_json(sheets_meta_file, sheets_meta)
+            rmin = (time.monotonic() - t0) / 60.0
+            _mark_part(state, state_path, "contact_sheets", "ok", runtime_min=rmin)
+            print(f"PART contact_sheets: OK sheets={len(sheets_meta['sheets'])} shots={sheets_meta['shots']} min={rmin:.2f}", flush=True)
+        except Exception as exc:
+            _mark_part(state, state_path, "contact_sheets", "failed", detail=str(exc))
+            print(f"PART contact_sheets: FAILED ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
             return 1
 
     # 6. duration_guard (+-2.0 s across probe, cuts, speech, retention)
@@ -882,6 +1035,9 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--whisper-json", type=Path, help="Precomputed Whisper large-v3 int8 vad=False JSON")
     ap.add_argument("--ocr-json", type=Path, help="Precomputed EasyOCR 1 fps JSON")
     ap.add_argument("--skip-ocr", action="store_true", help="Explicitly mark text as not measured (never silent)")
+    ap.add_argument("--skip-sheets", action="store_true", help="Skip contact sheet generation")
+    ap.add_argument("--local", action="store_true", help="Run missing speech (turbo int8) and cuts/ocr (g2_local_worker.py) on Contabo under flock + MemoryMax=2500M")
+    ap.add_argument("--local-venv-py", type=Path, default=LOCAL_VENV_PY, help="Python executable inside local torch/easyocr venv")
     ap.add_argument("--winbox", action="store_true", help="Run missing cuts/speech/ocr parts on winbox CPU (BELOW_NORMAL)")
     ap.add_argument("--tuning-note", default="un-tuned (G1 locked defaults)")
     args = ap.parse_args(argv)
