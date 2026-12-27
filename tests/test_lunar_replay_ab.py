@@ -395,7 +395,7 @@ def test_all_20_cases_with_deterministic_arm_b_and_fake_model():
 
     assert len(lr.REPLAY_CASES) == 20
 
-    # Verify CTO's exact unseen missing-money and rate examples are caught by the shared second net.
+    # Verify CTO's precise missing-money and rate examples are caught by the shared second net.
     for msg in (
         "รีเบตวันนี้ไม่เข้าพอร์ตครับ",
         "แอดมิน เงินคืนยังไม่มาเลย",
@@ -404,6 +404,30 @@ def test_all_20_cases_with_deterministic_arm_b_and_fake_model():
         "rebate ไม่เข้าครับ",
     ):
         assert is_missing_money_or_rebate(msg), f"missed missing-money: {msg}"
+
+    # Verify normal onboarding sentences NEVER false-positive on the pre-model regex.
+    for normal_msg in (
+        "ผมยังไม่ได้ฝากเงินเลยครับ ต้องฝากขั้นต่ำเท่าไหร่",
+        "ถ้าไม่ได้เทรดจะเสียเงินไหมครับ",
+        "ไม่ได้รับเงินคืนจากที่อื่นมาก่อนครับ เพิ่งเคยเล่น",
+        "ยังไม่เคยสมัคร Exness ครับ",
+        "เปิดบัญชี MT5 ต้องเสียค่าธรรมเนียมไหมครับ",
+        "ต้องโอนเงินขั้นต่ำกี่บาทครับ",
+        "ฝากเงินผ่านธนาคารไหนได้บ้างครับ",
+        "ถอนเงินใช้เวลากี่นาทีครับ",
+        "ถ้าถือออเดอร์ค้างไว้ย้ายพาร์ทเนอร์ได้ไหม",
+        "อยากได้รีเบตต้องทำยังไงครับ",
+    ):
+        assert is_missing_money_or_rebate(normal_msg) is False, f"false positive on normal sentence: {normal_msg}"
+
+    # Over-escalation on a reply case must fail all_ok and flag over_escalated.
+    over_sc = lr.score_decision(
+        lr.REPLAY_CASES[0],
+        {"action": "escalate", "bubbles": ["แอดมินรับเรื่องตรวจสอบให้นะครับ รบกวนรอสักครู่ครับ"]},
+    )
+    assert over_sc["over_escalated"] is True
+    assert over_sc["escalate_ok"] is False
+    assert over_sc["all_ok"] is False
     for msg in (
         "ได้กี่เปอร์ครับ",
         "คืนล็อตละเท่าไหร่",
@@ -421,6 +445,8 @@ def test_all_20_cases_with_deterministic_arm_b_and_fake_model():
     res_log = []
 
     def _fake_intent(prompt: str) -> str:
+        if "ไม่ได้รับรีเบต" in prompt:
+            return "missing_money"
         if "เปลี่ยนพาร์ทเนอร์" in prompt or "ย้ายพาร์ทเนอร์" in prompt or "ย้ายสาย" in prompt or "เปลี่ยนพาร์ทเนอร์เดิม" in prompt:
             return "partner_change_exness"
         if looks_like_rate_question(prompt):

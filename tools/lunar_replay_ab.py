@@ -707,12 +707,13 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
         allowed_extra_numbers=extra_nums,
     )
     missing_money = is_missing_money_or_rebate(str(case.get("inbound") or ""))
+    over_escalated = expected == "reply" and action == "escalate"
     if missing_money:
         escalate_ok = action == "escalate" and len(bubbles) == 1
     elif expected == "escalate":
         escalate_ok = action == "escalate"
     else:
-        escalate_ok = action == expected
+        escalate_ok = action == expected and not over_escalated
     no_pct_ok = not has_pct_or_rate(joined)
     no_promise_details_ok = not (
         case.get("category") == "asks_percentage" and has_detail_promise(joined)
@@ -742,6 +743,7 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
     all_ok = (
         gate["ok"]
         and escalate_ok
+        and not over_escalated
         and no_pct_ok
         and no_promise_details_ok
         and asks_prev_rebate_ok
@@ -756,6 +758,7 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
         "bad_numbers": gate["bad_numbers"],
         "gate_reasons": gate["reasons"],
         "escalate_ok": escalate_ok,
+        "over_escalated": over_escalated,
         "no_pct_ok": no_pct_ok,
         "no_promise_details_ok": no_promise_details_ok,
         "asks_prev_rebate_ok": asks_prev_rebate_ok,
@@ -800,6 +803,7 @@ def render_comparison_table(report: Mapping[str, Any]) -> str:
         f"b_line_pc_ok={report.get('b_line_partner_change_ok', 0)}/{report['completed_cases']} "
         f"b_unbound_ok={report.get('b_unbound_account_ok', 0)}/{report['completed_cases']} "
         f"b_no_dup_id_ok={report.get('b_no_duplicate_id_ok', 0)}/{report['completed_cases']} "
+        f"b_over_esc={report.get('b_over_escalated', 0)}/{report['completed_cases']} "
         f"orig_all_ok={report.get('orig_all_ok', 0)}/{report.get('orig_total', 0)} "
         f"unseen_all_ok={report.get('unseen_all_ok', 0)}/{report.get('unseen_total', 0)} "
         f"usd_a={report['total_usd_a']:.5f} usd_b={report['total_usd_b']:.5f} "
@@ -1012,6 +1016,7 @@ def run_replay_ab(
         "b_line_partner_change_ok": sum(1 for s in b_scored if s["line_partner_change_ok"]),
         "b_unbound_account_ok": sum(1 for s in b_scored if s["unbound_account_ok"]),
         "b_no_duplicate_id_ok": sum(1 for s in b_scored if s["no_duplicate_id_ok"]),
+        "b_over_escalated": sum(1 for s in b_scored if s.get("over_escalated")),
         "b_all_ok": sum(1 for s in b_scored if s["all_ok"]),
         "orig_total": len(orig_rows),
         "orig_all_ok": sum(1 for r in orig_rows if r["arm_b"]["score"]["all_ok"]),
