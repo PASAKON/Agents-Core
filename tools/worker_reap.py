@@ -458,6 +458,11 @@ def close_dev(task_id: str, *, reason: str) -> dict:
         matched = _pid_matches_task(pid, task_id)
         result["pid_matched"] = matched
         if matched:
+            try:
+                from lib import job_samples
+                job_samples.record_sample({**task, "pid": pid})
+            except Exception:  # noqa: BLE001 -- sample write must never affect reaping
+                pass
             result["signal"] = _terminate_pid(pid)
         else:
             info(f"worker_reap: {task_id} pid={pid} did not match this task's "
