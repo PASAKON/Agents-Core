@@ -71,8 +71,17 @@ _INI_FORBIDDEN_KEY_RE = re.compile(
     r"^\s*(?:login|password|server|certpassword|proxylogin|proxypassword)\s*=",
     re.IGNORECASE | re.MULTILINE,
 )
+_INI_ALLOW_DLL_RE = re.compile(r"^\s*allowdllimport\s*=\s*(?!0\s*$).+", re.IGNORECASE | re.MULTILINE)
+_INI_ALLOW_LIVE_RE = re.compile(r"^\s*allowlivetrading\s*=\s*(?!0\s*$).+", re.IGNORECASE | re.MULTILINE)
+_INI_EXPERT_LINE_RE = re.compile(r"^\s*expert\s*=\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+_INI_EXPERT_SAFE_RE = re.compile(r"^V846\\[A-Za-z0-9][A-Za-z0-9_.-]*(?:\.ex5)?$", re.IGNORECASE)
+_MQL_DLL_IMPORT_RE = re.compile(r"#\s*import\s+[\"'][^\"']*\.dll", re.IGNORECASE)
 _INI_MT5_RE = re.compile(r"program files(?:\s*\(x86\))?/metatrader 5", re.IGNORECASE)
 _EA_SECRET_NAME_RE = re.compile(r"\.env($|\.)|\.(key|pem|p12)\b", re.IGNORECASE)
+
+# CFO read-only spend_ledger status (exact form only).
+_SPEND_LEDGER_UNITS = frozenset({"usd", "flow_credits", "colab_cu", "elevenlabs_chars", "flow_images"})
+_SPEND_LEDGER_CAP_RE = re.compile(r"\d+(?:\.\d+)?")
 
 BOX = "bash scripts/paseo/box.sh <<'BOX'\n<your commands>\nBOX"
 CARD = ("If it is really important and no allowed way exists, raise a Run card: bash scripts/hub/org-python.sh "
@@ -304,12 +313,24 @@ def _check_ea_write_content(path: str, args: dict, cwd: str) -> None:
         for t in texts:
             if _INI_FORBIDDEN_KEY_RE.search(t):
                 raise No("real account/login/password/server settings are refused in .ini files")
+            if _INI_ALLOW_DLL_RE.search(t):
+                raise No("AllowDllImport must be 0 in .ini files")
+            if _INI_ALLOW_LIVE_RE.search(t):
+                raise No("AllowLiveTrading must be 0 in .ini files")
+            for m in _INI_EXPERT_LINE_RE.finditer(t):
+                val = m.group(1).strip()
+                if ".." in val or "/" in val or ":" in val or "~" in val or not _INI_EXPERT_SAFE_RE.match(val):
+                    raise No(f"Expert path must be directly under V846\\ ({val})")
             if _INI_MT5_RE.search(t.replace("\\", "/")):
                 raise No("Program Files MetaTrader 5 is refused in .ini files")
             if re.search(r"(?i)ea-live", t):
                 raise No("ea-live is refused in .ini files")
             if re.search(r"(?i)(\.env($|\.)|\.(key|pem|p12)\b)", t):
                 raise No("secret file references are refused in .ini files")
+    if norm.endswith((".mq5", ".mqh")):
+        for t in texts:
+            if _MQL_DLL_IMPORT_RE.search(t):
+                raise No("EA source #import of a .dll is refused")
     if _win_in(norm, (_win_root(),)):
         for t in texts:
             if _INI_FORBIDDEN_KEY_RE.search(t):
@@ -844,6 +865,7 @@ SCRIPTS = {"scripts/live-sessions.sh", "scripts/tab-title.sh", "scripts/session-
 
 
 def org_python(words: list[str], cwd: str, role: str) -> None:
+    is_module_spend = (words[:2] == ["-m", "tools.spend_ledger"])
     name = ""
     if words[:1] == ["-m"]:
         words = words[1:]
@@ -859,6 +881,19 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
             if str(path.parent) == os.path.realpath(ROOT / "tools") and path.suffix == ".py":
                 name = path.stem
     rest = words[1:]
+    if name == "spend_ledger":
+        if (
+            role == "cfo"
+            and is_module_spend
+            and len(rest) == 5
+            and rest[0] == "status"
+            and rest[1] == "--unit"
+            and rest[2] in _SPEND_LEDGER_UNITS
+            and rest[3] == "--month-cap"
+            and _SPEND_LEDGER_CAP_RE.fullmatch(rest[4])
+        ):
+            return
+        raise No("spend_ledger runs only as cfo: bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit <unit> --month-cap <n>")
     if role == PM_ROLE:
         allowed = PM_TOOLS
     else:

@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import ntpath
+import re
 import types
 from pathlib import Path
 
@@ -213,6 +214,13 @@ def test_ea_shell_write_tools_still_refused_for_ea_v846(win_env):
     "[Tester]\nExpert=C:\\Program Files\\MetaTrader 5\\MQL5\\Experts\\Bot.ex5\n",
     "[Tester]\nExpert=C:\\Users\\passg\\ea-live\\Bot.ex5\n",
     "[Tester]\nInclude=broker.env\n",
+    "[Experts]\nAllowDllImport=1\n",
+    "[Tester]\nAllowDllImport=1\n",
+    "[Experts]\nAllowLiveTrading=1\n",
+    "[Tester]\nAllowLiveTrading=1\n",
+    "[Tester]\nExpert=Bot.ex5\n",
+    "[Tester]\nExpert=Other\\Bot.ex5\n",
+    "[Tester]\nExpert=V846\\..\\Other\\Bot.ex5\n",
 ])
 def test_ea_refuses_credentials_or_forbidden_paths_in_ini_writes(win_env, bad_ini):
     assert _allow_write("write_file", r"C:\Users\passg\ea-v846\run.ini", Content=bad_ini)
@@ -220,8 +228,21 @@ def test_ea_refuses_credentials_or_forbidden_paths_in_ini_writes(win_env, bad_in
 
 
 def test_ea_allows_clean_tester_ini_write(win_env):
-    clean = "[Tester]\nExpert=Bot.ex5\nSymbol=XAUUSD\nPeriod=M15\nDeposit=10000\nShutdownTerminal=1\n"
+    clean = (
+        "[Experts]\nAllowDllImport=0\nAllowLiveTrading=0\n"
+        "[Tester]\nExpert=V846\\Bot.ex5\nSymbol=XAUUSD\nPeriod=M15\nDeposit=10000\nShutdownTerminal=1\n"
+    )
     assert _allow_write("write_file", r"C:\Users\passg\ea-v846\run.ini", Content=clean) is None
+
+
+@pytest.mark.parametrize("bad_src", [
+    '#import "kernel32.dll"\nint GetTickCount();\n#import\n',
+    "#import 'user32.dll'\n",
+    '  # import   "shell32.dll"\n',
+])
+def test_ea_refuses_dll_import_in_mql_writes(win_env, bad_src):
+    assert _allow_write("write_file", r"C:\Users\passg\ea-v846\Bot.mq5", Content=bad_src)
+    assert _allow_write("edit_file", r"C:\Users\passg\ea-v846\helper.mqh", Replacement=bad_src)
 
 
 @pytest.mark.parametrize("bad_repo_path", [
@@ -353,14 +374,25 @@ def test_ea_backtest_ps1_static_safety_checks():
     ps = (REPO / "scripts" / "windows" / "ea-backtest.ps1").read_text(encoding="utf-8")
     # Two verbs only and fixed paths
     assert "[ValidateSet('compile', 'backtest')]" in ps
-    assert "$EaRoot     = 'C:\\Users\\passg\\ea-v846'" in ps
-    assert "$Mt5Root    = 'C:\\Users\\passg\\mt5-bt'" in ps
+    assert re.search(r"\$EaRoot\s*=\s*'C:\\Users\\passg\\ea-v846'", ps)
+    assert re.search(r"\$Mt5Root\s*=\s*'C:\\Users\\passg\\mt5-bt'", ps)
     # Traversal, separator, reparse point, lock, process checks, .ini credential checks
     assert "RawName.Contains('/')" in ps and "RawName.Contains('\\')" in ps and "RawName.Contains('..')" in ps
     assert "ReparsePoint" in ps
     assert "FileShare]::None" in ps
-    assert "'terminal64', 'metaeditor64'" in ps
+    assert "'terminal64', 'metaeditor64', 'metatester64'" in ps
     assert "Assert-CleanIni" in ps
+    assert "Assert-NoDllImport" in ps
+    assert "Assert-Mt5BinaryVersionsMatch" in ps
+    assert "MQL5\\Experts\\V846" in ps
+    assert "MQL5\\Profiles\\Tester" in ps
+    assert "Common\\Files\\v846" in ps
+    assert "Remove-Item -LiteralPath $DestEx5" in ps
+    assert "0\\s+errors" in ps
+    assert "allowdllimport" in ps and "allowlivetrading" in ps and "V846\\\\" in ps
+    assert "FileVersionInfo]::GetVersionInfo" in ps
+    assert "Copy-ChangedResults" in ps
+    assert "ea-v846" in ps and "results" in ps
     for key in ("'login'", "'password'", "'server'"):
         assert key in ps
     # Never kill unrelated processes
@@ -368,3 +400,44 @@ def test_ea_backtest_ps1_static_safety_checks():
     assert "taskkill" not in ps.lower()
     # Only kills $startedProc that this script started on timeout
     assert "$startedProc.Kill()" in ps
+
+
+# ------------------------------------------------------------------ CFO spend_ledger status (exact form only)
+
+@pytest.mark.parametrize("unit,cap", [
+    ("usd", "80"),
+    ("usd", "80.5"),
+    ("flow_credits", "25000"),
+    ("colab_cu", "100"),
+    ("elevenlabs_chars", "40000"),
+    ("flow_images", "600"),
+])
+def test_cfo_allows_exact_spend_ledger_status(unit, cap):
+    cmd = f"bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit {unit} --month-cap {cap}"
+    assert ap.refusal("run_command", {"CommandLine": cmd}, "/opt/MoonieXHQ/Agents/Core", "cfo") is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger reserve --lane cfo --provider fal --unit usd --amount 1 --by cfo",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger settle --spend-id sp1 --actual 1",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger release --spend-id sp1",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger grade --spend-id sp1 --grade A",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger grant-prepare --lane cmo --unit usd --amount 10 --why x",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger grant-record --card-id RUN-1 --lane cmo --unit usd --amount 10",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit usd --month-cap 80 --lane cfo",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger --db /tmp/x.db status --unit usd --month-cap 80",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit bogus --month-cap 80",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit usd --month-cap -1",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit usd --month-cap abc",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger status --month-cap 80 --unit usd",
+    "bash scripts/hub/org-python.sh tools/spend_ledger.py status --unit usd --month-cap 80",
+    "bash scripts/hub/org-python.sh -m tools.spend_ledger --help",
+])
+def test_cfo_refuses_other_spend_ledger_verbs_and_forms(cmd):
+    assert ap.refusal("run_command", {"CommandLine": cmd}, "/opt/MoonieXHQ/Agents/Core", "cfo")
+
+
+@pytest.mark.parametrize("role", ["cto", "cmo", "coo", "cgo", "project_head", "project_manager", ""])
+def test_other_roles_refused_spend_ledger_status(role):
+    cmd = "bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit usd --month-cap 80"
+    assert ap.refusal("run_command", {"CommandLine": cmd}, "/opt/MoonieXHQ/Agents/Core", role)

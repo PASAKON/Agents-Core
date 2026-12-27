@@ -7,9 +7,17 @@
       - compile <name.mq5>
       - backtest <name.ini>
     Uses fixed paths C:\Users\passg\ea-v846 and C:\Users\passg\mt5-bt.
-    Refuses path traversal, separators, reparse points, .ini credentials,
-    running terminal64/metaeditor64 outside mt5-bt, and concurrent runs.
-    Never kills any process it did not start.
+    - compile copies <name.mq5> to mt5-bt\MQL5\Experts\V846\, deletes old .ex5,
+      refuses #import of any .dll, compiles there with /portable, and succeeds
+      ONLY when a new .ex5 exists AND the compile log reports 0 errors
+      (never trusts MetaEditor's exit code).
+    - backtest refuses AllowDllImport!=0, AllowLiveTrading!=0, Expert outside V846\,
+      and any [Common]/credential key; copies <name>.set (if present) to
+      mt5-bt\MQL5\Profiles\Tester; copies changed files from Common\Files\v846
+      to ea-v846\results after the run.
+    - Refuses when terminal64.exe and metatester64.exe versions differ.
+    - Refuses when any terminal64, metaeditor64, or metatester64 is already running
+      or outside mt5-bt. Never kills any process it did not start.
 #>
 [CmdletBinding(PositionalBinding = $true)]
 param(
@@ -25,11 +33,16 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # Fixed paths - never configurable via arguments or environment.
-$EaRoot     = 'C:\Users\passg\ea-v846'
-$Mt5Root    = 'C:\Users\passg\mt5-bt'
-$MetaEditor = Join-Path $Mt5Root 'metaeditor64.exe'
-$Terminal   = Join-Path $Mt5Root 'terminal64.exe'
-$LockFile   = Join-Path $Mt5Root '.ea-backtest.lock'
+$EaRoot         = 'C:\Users\passg\ea-v846'
+$Mt5Root        = 'C:\Users\passg\mt5-bt'
+$ExpertsV846    = Join-Path $Mt5Root 'MQL5\Experts\V846'
+$TesterProfiles = Join-Path $Mt5Root 'MQL5\Profiles\Tester'
+$CommonV846     = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'MetaQuotes\Terminal\Common\Files\v846'
+$ResultsDir     = Join-Path $EaRoot 'results'
+$MetaEditor     = Join-Path $Mt5Root 'metaeditor64.exe'
+$MetaTester     = Join-Path $Mt5Root 'metatester64.exe'
+$Terminal       = Join-Path $Mt5Root 'terminal64.exe'
+$LockFile       = Join-Path $Mt5Root '.ea-backtest.lock'
 
 $CompileTimeoutMs  = 120000
 $BacktestTimeoutMs = 1800000
@@ -106,6 +119,13 @@ function Assert-SafeName([string]$RawName, [string]$ExpectedVerb) {
     }
 }
 
+function Assert-NoDllImport([string]$SourcePath) {
+    $raw = Get-Content -LiteralPath $SourcePath -Raw -ErrorAction Stop
+    if ($raw -match '(?i)#\s*import\s+["''][^"'']*\.dll') {
+        Fail "source file contains forbidden #import of a .dll: $SourcePath"
+    }
+}
+
 function Assert-CleanIni([string]$IniPath) {
     $lines = Get-Content -LiteralPath $IniPath -ErrorAction Stop
     $section = ''
@@ -132,11 +152,22 @@ function Assert-CleanIni([string]$IniPath) {
         if ($trimmed -match '^([^=]+?)\s*=\s*(.*)$') {
             $key = $Matches[1].Trim().ToLowerInvariant()
             $val = $Matches[2].Trim()
-            if ($section -eq 'common' -and $key -in @('login', 'password', 'server', 'certpassword', 'proxylogin', 'proxypassword')) {
-                Fail "ini line $lineNo sets forbidden [Common] key '$key'"
-            }
             if ($key -in @('login', 'password', 'server', 'certpassword', 'proxylogin', 'proxypassword')) {
                 Fail "ini line $lineNo sets forbidden credential key '$key'"
+            }
+            if ($key -eq 'allowdllimport' -and $val -ne '0') {
+                Fail "ini line $lineNo sets AllowDllImport=$val (must be 0)"
+            }
+            if ($key -eq 'allowlivetrading' -and $val -ne '0') {
+                Fail "ini line $lineNo sets AllowLiveTrading=$val (must be 0)"
+            }
+            if ($key -eq 'expert') {
+                if ($val.Contains('..') -or $val.Contains('/') -or $val.Contains(':') -or $val.Contains('~')) {
+                    Fail "ini line $lineNo has unsafe Expert path: $val"
+                }
+                if ($val -notmatch '(?i)^V846\\[A-Za-z0-9][A-Za-z0-9_.-]*(\.ex5)?$') {
+                    Fail "ini line $lineNo Expert must be directly under V846\\: $val"
+                }
             }
             if ($val.Contains('..')) {
                 Fail "ini line $lineNo contains '..' path traversal"
@@ -145,9 +176,28 @@ function Assert-CleanIni([string]$IniPath) {
     }
 }
 
+function Assert-Mt5BinaryVersionsMatch {
+    Assert-NoReparsePoint -FullPath $Terminal -StopAtRoot $Mt5Root
+    Assert-NoReparsePoint -FullPath $MetaTester -StopAtRoot $Mt5Root
+    if (-not (Test-Path -LiteralPath $Terminal -PathType Leaf)) {
+        Fail "terminal64.exe not found in $Mt5Root"
+    }
+    if (-not (Test-Path -LiteralPath $MetaTester -PathType Leaf)) {
+        Fail "metatester64.exe not found in $Mt5Root"
+    }
+    $termVer = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Terminal).FileVersion
+    $testVer = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($MetaTester).FileVersion
+    if ([string]::IsNullOrWhiteSpace($termVer) -or [string]::IsNullOrWhiteSpace($testVer)) {
+        Fail "could not read FileVersion from terminal64.exe or metatester64.exe"
+    }
+    if ($termVer.Trim() -ne $testVer.Trim()) {
+        Fail "version mismatch between terminal64.exe ($($termVer.Trim())) and metatester64.exe ($($testVer.Trim()))"
+    }
+}
+
 function Assert-NoForeignMt5Process {
     $mt5Prefix = ([System.IO.Path]::GetFullPath($Mt5Root)).TrimEnd('\').ToLowerInvariant() + '\'
-    $procs = @(Get-Process -Name 'terminal64', 'metaeditor64' -ErrorAction SilentlyContinue)
+    $procs = @(Get-Process -Name 'terminal64', 'metaeditor64', 'metatester64' -ErrorAction SilentlyContinue)
     foreach ($p in $procs) {
         $pPath = $null
         try {
@@ -166,8 +216,52 @@ function Assert-NoForeignMt5Process {
     }
 }
 
+function Snapshot-CommonFiles([string]$Dir) {
+    $snap = @{}
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) {
+        return $snap
+    }
+    Assert-NoReparsePoint -FullPath $Dir -StopAtRoot $Dir
+    foreach ($f in Get-ChildItem -LiteralPath $Dir -File -Recurse -ErrorAction Stop) {
+        if (($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        $snap[$f.FullName.ToLowerInvariant()] = "$($f.LastWriteTimeUtc.Ticks)|$($f.Length)"
+    }
+    return $snap
+}
+
+function Copy-ChangedResults([string]$CommonDir, [string]$OutDir, [hashtable]$Before) {
+    if (-not (Test-Path -LiteralPath $CommonDir -PathType Container)) {
+        return 0
+    }
+    Assert-NoReparsePoint -FullPath $CommonDir -StopAtRoot $CommonDir
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+    Assert-NoReparsePoint -FullPath $OutDir -StopAtRoot $EaRoot
+
+    $prefix = ([System.IO.Path]::GetFullPath($CommonDir)).TrimEnd('\') + '\'
+    $copied = 0
+    foreach ($f in Get-ChildItem -LiteralPath $CommonDir -File -Recurse -ErrorAction Stop) {
+        if (($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        $full = [System.IO.Path]::GetFullPath($f.FullName)
+        if (-not $full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $key = $full.ToLowerInvariant()
+        $sig = "$($f.LastWriteTimeUtc.Ticks)|$($f.Length)"
+        if ($Before.ContainsKey($key) -and $Before[$key] -eq $sig) { continue }
+        $rel = $full.Substring($prefix.Length)
+        if ($rel.Contains('..') -or $rel -match '(?i)(\.env($|\.)|\.(key|pem|p12)$|ea-live)') { continue }
+        $dest = [System.IO.Path]::GetFullPath((Join-Path $OutDir $rel))
+        Assert-NoReparsePoint -FullPath $dest -StopAtRoot $EaRoot
+        $destParent = Split-Path -Path $dest -Parent
+        New-Item -ItemType Directory -Force -Path $destParent | Out-Null
+        Assert-NoReparsePoint -FullPath $destParent -StopAtRoot $EaRoot
+        Copy-Item -LiteralPath $full -Destination $dest -Force
+        $copied++
+    }
+    return $copied
+}
+
 # 1. Validate name and fixed directories.
 Assert-SafeName -RawName $Name -ExpectedVerb $Verb
+$BaseName = [System.IO.Path]::GetFileNameWithoutExtension($Name)
 
 if (-not (Test-Path -LiteralPath $EaRoot -PathType Container)) {
     Fail "fixed EA root does not exist: $EaRoot"
@@ -199,21 +293,37 @@ try {
 
 $startedProc = $null
 try {
-    # 3. Refuse any foreign or already-active terminal64/metaeditor64 (never kill it).
+    # 3. Refuse any foreign or already-active terminal64/metaeditor64/metatester64 (never kill it).
     Assert-NoForeignMt5Process
 
     if ($Verb -eq 'compile') {
+        Assert-NoDllImport -SourcePath $TargetPath
         Assert-NoReparsePoint -FullPath $MetaEditor -StopAtRoot $Mt5Root
         if (-not (Test-Path -LiteralPath $MetaEditor -PathType Leaf)) {
             Fail "metaeditor64.exe not found in $Mt5Root"
         }
 
-        $LogPath = [System.IO.Path]::GetFullPath((Join-Path $EaRoot ($Name + '.compile.log')))
+        New-Item -ItemType Directory -Force -Path $ExpertsV846 | Out-Null
+        Assert-NoReparsePoint -FullPath $ExpertsV846 -StopAtRoot $Mt5Root
+
+        $DestMq5 = [System.IO.Path]::GetFullPath((Join-Path $ExpertsV846 $Name))
+        $DestEx5 = [System.IO.Path]::GetFullPath((Join-Path $ExpertsV846 ($BaseName + '.ex5')))
+        $LogPath = [System.IO.Path]::GetFullPath((Join-Path $EaRoot ($BaseName + '.compile.log')))
+        Assert-NoReparsePoint -FullPath $DestMq5 -StopAtRoot $Mt5Root
+        Assert-NoReparsePoint -FullPath $DestEx5 -StopAtRoot $Mt5Root
         Assert-NoReparsePoint -FullPath $LogPath -StopAtRoot $EaRoot
+
+        Copy-Item -LiteralPath $TargetPath -Destination $DestMq5 -Force
+        if (Test-Path -LiteralPath $DestEx5) {
+            Remove-Item -LiteralPath $DestEx5 -Force
+        }
+        if (Test-Path -LiteralPath $LogPath) {
+            Remove-Item -LiteralPath $LogPath -Force
+        }
 
         $startedProc = Start-Process `
             -FilePath $MetaEditor `
-            -ArgumentList @("/compile:`"$TargetPath`"", "/log:`"$LogPath`"", '/portable') `
+            -ArgumentList @('/portable', "/compile:`"$DestMq5`"", "/log:`"$LogPath`"") `
             -WorkingDirectory $Mt5Root `
             -PassThru
 
@@ -223,16 +333,42 @@ try {
             }
             Fail "compile timed out after ${CompileTimeoutMs}ms (stopped only PID $($startedProc.Id) started by this wrapper)"
         }
-        Write-Output "compile done: name=$Name exit=$($startedProc.ExitCode) log=$LogPath"
-        exit $startedProc.ExitCode
+
+        # Do NOT trust MetaEditor's exit code: require a brand-new .ex5 AND '0 errors' in the log.
+        if (-not (Test-Path -LiteralPath $LogPath -PathType Leaf)) {
+            Fail "compile log not written: $LogPath"
+        }
+        $logText = Get-Content -LiteralPath $LogPath -Raw -ErrorAction Stop
+        $hasZeroErrors = ($logText -match '(?i)\b0\s+errors\b') -and ($logText -notmatch '(?i)\b[1-9]\d*\s+errors\b')
+        if (-not (Test-Path -LiteralPath $DestEx5 -PathType Leaf)) {
+            Get-Content -LiteralPath $LogPath | Select-String 'error' | Select-Object -First 10 | ForEach-Object { [Console]::Error.WriteLine($_) }
+            Fail "compile failed: no .ex5 produced at $DestEx5"
+        }
+        Assert-NoReparsePoint -FullPath $DestEx5 -StopAtRoot $Mt5Root
+        if (-not $hasZeroErrors) {
+            Get-Content -LiteralPath $LogPath | Select-String 'error' | Select-Object -First 10 | ForEach-Object { [Console]::Error.WriteLine($_) }
+            Fail "compile failed: log did not report 0 errors ($LogPath)"
+        }
+        Write-Output "compile ok: name=$Name ex5=$DestEx5 log=$LogPath"
+        exit 0
     }
 
     # Verb == 'backtest'
     Assert-CleanIni -IniPath $TargetPath
-    Assert-NoReparsePoint -FullPath $Terminal -StopAtRoot $Mt5Root
-    if (-not (Test-Path -LiteralPath $Terminal -PathType Leaf)) {
-        Fail "terminal64.exe not found in $Mt5Root"
+    Assert-Mt5BinaryVersionsMatch
+
+    New-Item -ItemType Directory -Force -Path $TesterProfiles | Out-Null
+    Assert-NoReparsePoint -FullPath $TesterProfiles -StopAtRoot $Mt5Root
+
+    $SrcSet = [System.IO.Path]::GetFullPath((Join-Path $EaRoot ($BaseName + '.set')))
+    if (Test-Path -LiteralPath $SrcSet -PathType Leaf) {
+        Assert-NoReparsePoint -FullPath $SrcSet -StopAtRoot $EaRoot
+        $DestSet = [System.IO.Path]::GetFullPath((Join-Path $TesterProfiles ($BaseName + '.set')))
+        Assert-NoReparsePoint -FullPath $DestSet -StopAtRoot $Mt5Root
+        Copy-Item -LiteralPath $SrcSet -Destination $DestSet -Force
     }
+
+    $beforeSnap = Snapshot-CommonFiles -Dir $CommonV846
 
     $startedProc = Start-Process `
         -FilePath $Terminal `
@@ -246,7 +382,9 @@ try {
         }
         Fail "backtest timed out after ${BacktestTimeoutMs}ms (stopped only PID $($startedProc.Id) started by this wrapper)"
     }
-    Write-Output "backtest done: name=$Name exit=$($startedProc.ExitCode)"
+
+    $copiedResults = Copy-ChangedResults -CommonDir $CommonV846 -OutDir $ResultsDir -Before $beforeSnap
+    Write-Output "backtest done: name=$Name exit=$($startedProc.ExitCode) results_copied=$copiedResults results_dir=$ResultsDir"
     exit $startedProc.ExitCode
 } finally {
     if ($null -ne $lockStream) {
