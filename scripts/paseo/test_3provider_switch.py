@@ -146,7 +146,13 @@ def run_step_a() -> dict:
             env={**base_env, "ORG_PASEO_COO": "1"},
             timeout=15,
         )
-        results["org_other_coo_codex_refused"] = r_coo.returncode == 2
+        r_cos = subprocess.run(
+            ["bash", str(ORG_OTHER), str(fake_codex)],
+            capture_output=True, text=True,
+            env={**base_env, "ORG_PASEO_COS": "1"},
+            timeout=15,
+        )
+        results["org_other_coo_codex_refused"] = r_coo.returncode == 2 and r_cos.returncode == 2
 
         # C-level codex refused when org-codex-clevel-on is absent
         (tmp / "org-codex-clevel-on").unlink()

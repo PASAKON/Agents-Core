@@ -50,14 +50,14 @@ for a in "$@"; do
 done
 
 if [ -z "$ROLE" ]; then
-  echo "usage: spawn-cxo.sh --role <cto|cmo|cgo|cfo|coo> [--new|--last|--resume <id>|--with-logs|--id <id>]" >&2
+  echo "usage: spawn-cxo.sh --role <cto|cmo|cgo|cfo|cos|coo> [--new|--last|--resume <id>|--with-logs|--id <id>]" >&2
   exit 2
 fi
 
-# SomPong (coo) is one session, on Contabo, started by /spawn-coo (which checks
+# SomPong (cos/coo) is one session, on Contabo, started by /spawn-coo (which checks
 # for a live one first) -- never an iTerm window here. cxo-claude.sh refuses it
 # off Contabo too; this stops it before any AppleScript work.
-if [ "$ROLE" = "coo" ]; then
+if [ "$ROLE" = "coo" ] || [ "$ROLE" = "cos" ]; then
   echo "SomPong (COO) runs on Contabo only — use /spawn-coo" >&2
   exit 1
 fi
@@ -124,7 +124,7 @@ fi
 # Window or no window: same lookup as spawn-cto.sh (config/hosts.yaml
 # `terminal_window` for THIS host). Anything but a clear 0 opens the window.
 HOST_PY="$ROOT/.venv/bin/python"; [ -x "$HOST_PY" ] || HOST_PY=python3
-TERMINAL_WINDOW="$("$HOST_PY" "$ROOT/scripts/lib/coo_host.py" terminal-window 2>/dev/null || echo 1)"
+TERMINAL_WINDOW="$("$HOST_PY" "$ROOT/scripts/lib/cos_host.py" terminal-window 2>/dev/null || echo 1)"
 [ "$TERMINAL_WINDOW" = "0" ] || TERMINAL_WINDOW=1
 
 # Resolve display name (CTO / CMO / CGO / CFO / COO) for tab title + log file.

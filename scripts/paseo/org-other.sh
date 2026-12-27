@@ -60,7 +60,7 @@ case "${1:-}" in
     exit
     ;;
 esac
-[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_LEARNER:-}${ORG_PASEO_COO:-}" ] || [ -n "${CXO_ROLE:-}" ] || exec "$cli" "$@"
+[ -n "${ORG_PASEO_PH:-}${ORG_PASEO_LEARNER:-}${ORG_PASEO_COS:-}${ORG_PASEO_COO:-}" ] || [ -n "${CXO_ROLE:-}" ] || exec "$cli" "$@"
 
 acp=""
 for a in "$@"; do [ "$a" != acp ] || acp=1; done
@@ -86,7 +86,7 @@ home="$(paseo_home)"
 # A C-level that came through tools/clevel_handover.py carries only the learner token. As in org-claude.sh,
 # the handover's state file says whether it has the role; one that still learns never leaves Claude.
 if [ -n "${ORG_PASEO_LEARNER:-}" ]; then
-  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_COO:-}" ] || refuse "has two org identities in one chat"
+  [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}${ORG_PASEO_COS:-}${ORG_PASEO_COO:-}" ] || refuse "has two org identities in one chat"
   phase="$(cd "$ROOT" && ORG_PASEO_HOME="$home" "$ORG_PY" -m tools.clevel_handover phase "$ORG_PASEO_LEARNER")" ||
     refuse "is not allowed: the handover does not know this chat"
   [ "$phase" = granted ] || refuse "is not allowed for a session that still learns"
@@ -217,12 +217,12 @@ sys.exit(0 if need.issubset(found) else 1)
 PY
 }
 
-if [ -n "${ORG_PASEO_COO:-}" ]; then
+if [ -n "${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}" ]; then
   [ -z "${ORG_PASEO_PH:-}${ORG_PASEO_CLEVEL:-}$ROLE" ] && [ "$cli_base" = agy ] ||
     refuse "is not allowed for the COO"
-  [ -e "$home/org-agy-coo-on" ] || refuse "is switched off for the COO"
+  [ -e "$home/org-agy-cos-on" ] || [ -e "$home/org-agy-coo-on" ] || refuse "is switched off for the COO"
 elif [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
-  [ -z "${ORG_PASEO_COO:-}" ] && [ -z "${ORG_PASEO_PH:-}" ] &&
+  [ -z "${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}" ] && [ -z "${ORG_PASEO_PH:-}" ] &&
     [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_CLEVEL" ] || refuse "is not allowed for a Project Head or C-level session"
   case "$cli_base" in
     agy)
@@ -240,7 +240,7 @@ elif [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   (cd "$ROOT" && ORG_PASEO_HOME="$home" "$ORG_PY" -m tools.paseo_clevel check --role "$ROLE" --session "$CXO_SESSION_ID") >&2 ||
     refuse "cannot run: C-level check failed"
 else
-  [ -z "${ORG_PASEO_COO:-}" ] && [ -n "${ORG_PASEO_PH:-}" ] &&
+  [ -z "${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}" ] && [ -n "${ORG_PASEO_PH:-}" ] &&
     { [ "$ROLE" = project_head ] || [ "$ROLE" = project_manager ]; } &&
     [ "${CXO_SESSION_ID:-}" = "$ORG_PASEO_PH" ] || refuse "is not allowed for a Project Head or C-level session"
   [ -e "$home/org-on" ] || refuse "cannot run: Project Heads under Paseo are switched off"
@@ -295,12 +295,13 @@ for a in "$@"; do
   [ "$prev" != --mode ] || [ "$a" = default ] || refuse "starts an org session in mode default only"
   prev="$a"
 done
-if [ -n "${ORG_PASEO_COO:-}" ]; then
+if [ -n "${ORG_PASEO_COS:-${ORG_PASEO_COO:-}}" ]; then
   export ORG_PASEO_HOME="$home"
   no() { refuse "cannot start for the COO: $1"; }
-  COO_AGY="$(readlink -f "$(command -v "$cli")")" || no "agy is not installed"
-  # shellcheck source=scripts/paseo/coo.sh
-  . "$ROOT/scripts/paseo/coo.sh" # does not return
+  COS_AGY="$(readlink -f "$(command -v "$cli")")" || no "agy is not installed"
+  COO_AGY="$COS_AGY"
+  # shellcheck source=scripts/paseo/cos.sh
+  . "$ROOT/scripts/paseo/cos.sh" # does not return
 fi
 unset CTO_SESSION CTO_SESSION_ID WORKER_TASK_ID ORG_PH_SHELL
 # shellcheck source=scripts/paseo/ph-env.sh
@@ -311,7 +312,7 @@ if [ -n "${ORG_PASEO_CLEVEL:-}" ]; then
   printf '%s\n' "$CXO_SESSION_ID" >"$ROOT/state/locks/$ROLE-active"
 fi
 export ORG_PASEO=1 ORG_PASEO_HOME="$home"
-HOST_KEY="$("$ORG_PY" "$PY_ROOT/scripts/lib/coo_host.py" host 2>/dev/null || true)"
+HOST_KEY="$("$ORG_PY" "$PY_ROOT/scripts/lib/cos_host.py" host 2>/dev/null || true)"
 if [ -n "$HOST_KEY" ] && [ -n "$ROLE" ] && [ -n "${CXO_SESSION_ID:-}" ]; then
   (cd "$ROOT" && bash scripts/hub/org-python.sh -m tools.register_cxo --role "$ROLE" \
       --session "$CXO_SESSION_ID" --host "$HOST_KEY" --keep-spawned 2>/dev/null || true) >/dev/null 2>&1 </dev/null &

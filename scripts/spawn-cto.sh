@@ -100,7 +100,7 @@ fi
 # that will not resolve, a Python that will not run — keeps the old behaviour
 # and opens the window.
 HOST_PY="$ROOT/.venv/bin/python"; [ -x "$HOST_PY" ] || HOST_PY=python3
-TERMINAL_WINDOW="$("$HOST_PY" "$ROOT/scripts/lib/coo_host.py" terminal-window 2>/dev/null || echo 1)"
+TERMINAL_WINDOW="$("$HOST_PY" "$ROOT/scripts/lib/cos_host.py" terminal-window 2>/dev/null || echo 1)"
 [ "$TERMINAL_WINDOW" = "0" ] || TERMINAL_WINDOW=1
 
 # Generate a short CTO session ID so DEV reports route only to this CTO.

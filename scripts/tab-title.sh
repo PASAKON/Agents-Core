@@ -124,7 +124,7 @@ fi
 #    (config/hosts.yaml, CEO 2026-10-15): there is no iTerm window to retitle,
 #    and osascript would only launch iTerm. Anything but a clear 0 keeps it.
 _TW_PY="$ROOT/.venv/bin/python"; [ -x "$_TW_PY" ] || _TW_PY=python3
-if [ "$_TITLE_SET" != "1" ] && [ "$("$_TW_PY" "$ROOT/scripts/lib/coo_host.py" terminal-window 2>/dev/null || echo 1)" != "0" ]; then
+if [ "$_TITLE_SET" != "1" ] && [ "$("$_TW_PY" "$ROOT/scripts/lib/cos_host.py" terminal-window 2>/dev/null || echo 1)" != "0" ]; then
 osascript - "$TITLE" "$BASE" "#$SID" "${WINID:-0}" <<'APPLEEOF' >/dev/null 2>&1 || true
 on run argv
   set newTitle to item 1 of argv
