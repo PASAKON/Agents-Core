@@ -1160,6 +1160,10 @@ def build_payload(args: argparse.Namespace, script_args: list[str],
         raise Refused("--timeout must be a positive number of seconds")
     payload["risk"] = args.risk
     payload["timeout_s"] = args.timeout
+    if getattr(args, "expires_h", None) is not None:
+        payload["expires_in_s"] = _expires_s(args.expires_h)
+        if payload["expires_in_s"] < EXPIRES_MIN_S:
+            raise Refused(f"invalid_expires_in_s: --expires-h is at least {EXPIRES_MIN_S / 3600:.2g} hours")
     payload["expects_input"] = bool(args.expects_input)
     payload["requester"] = resolve_requester(
         args.session,
@@ -3691,6 +3695,9 @@ def _parser() -> argparse.ArgumentParser:
                    help="your claim (default amber); the hub can only raise it")
     c.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S, metavar="SECONDS",
                    help="run timeout once approved (default 300)")
+    c.add_argument("--expires-h", type=float, metavar="HOURS",
+                   help="how long the CEO can tap it (default: green 24, amber 8, red 1; "
+                        "the hub's ceiling: green 168, amber 24, red 4)")
     c.add_argument("--expects-input", action="store_true",
                    help="the process will wait on stdin (e.g. a login code typed on the phone)")
     c.add_argument("--shell", choices=SHELLS, help="override the host's default shell")

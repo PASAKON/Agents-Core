@@ -186,6 +186,13 @@ def test_dry_run_prints_the_contract_body_and_calls_nothing(hub, monkeypatch, ca
     assert hub.requests == []
 
 
+def test_expires_h_sets_how_long_a_command_card_lives(hub, capsys):
+    assert ask_run.main(_create("--dry-run", "--risk", "red", "--expires-h", "4")) == 0
+    assert json.loads(capsys.readouterr().out)["expires_in_s"] == 14400
+    assert ask_run.main(_create("--dry-run", "--expires-h", "0.05")) != 0
+    assert hub.requests == []
+
+
 def test_dry_run_needs_no_token():
     assert ask_run.main(_create("--dry-run")) == 0
 
