@@ -44,6 +44,7 @@ import csv
 import json
 import os
 import re
+import signal
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -2267,6 +2268,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"LOCK_ERROR: {e}", file=sys.stderr)
         return EXIT_LOCK_ERROR
 
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        raise SystemExit(143)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         payload, json_path, csv_path = run_live_pull(
             cdp_url=cdp_url,
@@ -2289,6 +2294,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"CAPTCHA_OR_VERIFY_WALL: {e}", file=sys.stderr)
         return EXIT_CAPTCHA
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
         try:
             home_lock.release(lock_key, owner=owner)
         except Exception as e:

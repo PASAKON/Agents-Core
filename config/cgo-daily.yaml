@@ -42,5 +42,6 @@ thresholds:
   min_yt_zero_view_streak: 2
   max_tiktok_hashtags: 5
   top_drop_seconds: 3
-  step_timeout_seconds: 2100
+  step_timeout_seconds: 2700
+  term_grace_seconds: 30
   yt_timeout_seconds: 120

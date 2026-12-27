@@ -283,3 +283,104 @@ def test_systemd_units_and_installer_lifecycle(tmp_path: Path) -> None:
     assert (sd / "org-cgo-daily.timer").is_file() and (sd / "org-cgo-daily-wake.timer").is_file()
     assert subprocess.run(["bash", str(installer), "--rollback"], env=env, capture_output=True, text=True).returncode == 0
     assert not (sd / "org-cgo-daily.timer").exists() and not (sd / "org-cgo-daily-wake.timer").exists()
+
+
+def test_pull_dry_run_writes_zero_files_even_over_existing_digest(tmp_path: Path) -> None:
+    cfg = _cfg()
+    date_str = "2026-12-28"
+    digest_path = tmp_path / "state" / "cgo" / f"daily-digest-{date_str}.json"
+    original = {"date": date_str, "failed_steps": [{"step": "tiktok_black_liquidity", "reason": "captcha"}]}
+    _write_json(digest_path, original)
+
+    def snapshot(root: Path) -> dict[str, bytes]:
+        return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+    dirs_before = {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_dir()}
+    before = snapshot(tmp_path)
+
+    plan = cgo_daily.run_pull_pipeline(date_str=date_str, cfg=cfg, root=tmp_path, dry_run=True)
+    assert plan["dry_run"] is True
+    assert snapshot(tmp_path) == before
+    dirs_after = {str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_dir()}
+    assert dirs_after == dirs_before
+    assert json.loads(digest_path.read_text(encoding="utf-8")) == original
+
+
+def test_digest_reads_step_statuses_from_manifest_and_flags_missing_manifest(tmp_path: Path) -> None:
+    cfg = _cfg()
+    date_str = "2026-12-28"
+    # 1. No manifest.json -> recorded as failed step
+    d_no_manifest = cgo_daily.build_daily_digest(date_str=date_str, cfg=cfg, root=tmp_path)
+    assert any(fs["step"] == "manifest" and "missing_manifest_json" in str(fs["reason"]) for fs in d_no_manifest["failed_steps"])
+
+    # 2. manifest.json with failed pull -> preserved when digest rebuilds
+    _write_json(tmp_path / "state" / "cgo" / "daily" / date_str / "manifest.json", {
+        "date": date_str,
+        "step_statuses": {
+            "tiktok_black_liquidity": {"status": "failed", "exit_code": 3, "reason": "captcha"},
+            "tiktok_mypasakon": {"status": "ok", "exit_code": 0, "reason": None},
+        },
+    })
+    d_with_manifest = cgo_daily.build_daily_digest(date_str=date_str, cfg=cfg, root=tmp_path)
+    assert len(d_with_manifest["failed_steps"]) == 1
+    assert d_with_manifest["failed_steps"][0]["step"] == "tiktok_black_liquidity"
+    assert d_with_manifest["failed_steps"][0]["reason"] == "captcha"
+
+
+def test_wake_splits_already_sent_and_unavailable_exit_codes(tmp_path: Path) -> None:
+    cfg = _cfg()
+    # 1. Unavailable CGO room -> exit_code 1
+    r_unavail = cgo_daily.run_wake(date_str="2026-12-28", cfg=cfg, root=tmp_path, sender_fn=lambda *_: False)
+    assert r_unavail["action"] == "cgo_unavailable"
+    assert r_unavail["woken"] is False
+    assert r_unavail["exit_code"] == 1
+
+    # 2. Success then repeat same day -> skipped_already_sent with exit_code 0
+    r_ok = cgo_daily.run_wake(date_str="2026-12-28", cfg=cfg, root=tmp_path, sender_fn=lambda *_: True)
+    assert r_ok["action"] == "woke_cgo" and r_ok["exit_code"] == 0
+    r_dup = cgo_daily.run_wake(date_str="2026-12-28", cfg=cfg, root=tmp_path, sender_fn=lambda *_: True)
+    assert r_dup["action"] == "skipped_already_sent" and r_dup["exit_code"] == 0
+
+
+def test_timeout_sends_sigterm_first_and_releases_lock(tmp_path: Path) -> None:
+    lock_file = tmp_path / "browser.lock"
+    child_code = (
+        "import pathlib, signal, time\n"
+        f"lf = pathlib.Path({str(lock_file)!r})\n"
+        "lf.write_text('held')\n"
+        "def on_term(_s, _f):\n"
+        "    raise SystemExit(143)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "try:\n"
+        "    time.sleep(30)\n"
+        "finally:\n"
+        "    lf.unlink(missing_ok=True)\n"
+    )
+    raised = False
+    try:
+        cgo_daily._default_run_cmd([sys.executable, "-c", child_code], timeout=0.4, grace_s=5.0)
+    except subprocess.TimeoutExpired:
+        raised = True
+    assert raised is True
+    assert not lock_file.exists(), "child SIGTERM handler must release lock before exit"
+
+
+def test_d30_older_than_30d_records_explicit_analytics_window_reason(tmp_path: Path) -> None:
+    cfg = _cfg()
+    date_str = "2026-12-28"
+    now = datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc)
+    _write_json(tmp_path / "state" / "cgo" / "bl" / f"pull-{date_str}.json", {
+        "videos": [{
+            "video_id": "v_d30_old",
+            "post_time_utc": (now - timedelta(days=30, hours=2)).isoformat().replace("+00:00", "Z"),
+            "views": 5000,
+            "saves": 50,
+            "older_than_30d": True,
+            "within_30d": False,
+        }],
+    })
+    d = cgo_daily.build_daily_digest(date_str=date_str, cfg=cfg, root=tmp_path, now=now)
+    assert len(d["d30_due"]) == 1
+    assert d["d30_due"][0]["search_pct"] is None
+    assert d["d30_due"][0]["search_reason"] == "outside_bl_studio_pull_30d_analytics_window"
+    assert any(m["field"] == "d30_per_video_analytics" for m in d["missing_data"])

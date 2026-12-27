@@ -334,6 +334,20 @@ def _check_yt_shorts_zero_streak(yt_data: Mapping[str, Any] | None, *, min_strea
     return None, None
 
 
+def _load_step_statuses_from_manifest(daily_dir: Path, date_str: str) -> dict[str, dict[str, Any]]:
+    """Read `step_statuses` from the day's manifest.json; missing manifest counts as a failed step."""
+    manifest = _read_json(daily_dir / "manifest.json")
+    if isinstance(manifest, dict) and isinstance(manifest.get("step_statuses"), dict):
+        return {str(k): dict(v) for k, v in manifest["step_statuses"].items() if isinstance(v, Mapping)}
+    return {
+        "manifest": {
+            "status": "failed",
+            "exit_code": None,
+            "reason": f"missing_manifest_json:{date_str}",
+        }
+    }
+
+
 def build_daily_digest(
     *,
     date_str: str,
@@ -359,7 +373,11 @@ def build_daily_digest(
     digest_path = _resolve_path(root, str(cfg["digest_path_template"]).format(date=date_str))
     ret_map_path = daily_dir / str(cfg.get("retention_map_filename") or "retention_map.csv")
 
-    statuses = {str(k): dict(v) for k, v in (step_statuses or {}).items()}
+    statuses = (
+        {str(k): dict(v) for k, v in step_statuses.items()}
+        if step_statuses is not None
+        else _load_step_statuses_from_manifest(daily_dir, date_str)
+    )
     failed_steps = [
         {"step": k, "status": v.get("status"), "reason": v.get("reason"), "exit_code": v.get("exit_code")}
         for k, v in sorted(statuses.items())
@@ -469,6 +487,16 @@ def build_daily_digest(
                     if (age_days == d30_age and views is not None and d3_views is not None and d3_views > 0)
                     else None
                 )
+                older_than_30 = bool(v.get("older_than_30d") is True)
+                if age_days == d30_age and older_than_30 and search_pct is None:
+                    search_reason = "outside_bl_studio_pull_30d_analytics_window"
+                    missing_data.append({
+                        "source": f"tiktok_{name}",
+                        "field": "d30_per_video_analytics",
+                        "reason": "bl_studio_pull_skips_per_video_analytics_when_older_than_30d",
+                    })
+                else:
+                    search_reason = None if search_pct is not None else "missing_traffic_search_pct"
                 entry = {
                     "account": name,
                     "video_id": vid,
@@ -480,7 +508,7 @@ def build_daily_digest(
                         else ("not_d30_yet" if age_days != d30_age else "missing_d3_snapshot")
                     ),
                     "search_pct": search_pct,
-                    "search_reason": None if search_pct is not None else "missing_traffic_search_pct",
+                    "search_reason": search_reason,
                     "saves_per_1k": saves_1k,
                     "saves_reason": None if saves_1k is not None else "missing_saves_or_zero_views",
                 }
@@ -549,8 +577,26 @@ def build_daily_digest(
     return digest
 
 
-def _default_run_cmd(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=str(ROOT))
+def _default_run_cmd(cmd: Sequence[str], *, timeout: float, grace_s: float = 30.0) -> subprocess.CompletedProcess:
+    """Run subprocess with graceful SIGTERM -> grace_s wait -> SIGKILL on timeout so child finally blocks release locks."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(ROOT),
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.communicate(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        raise
 
 
 def run_pull_pipeline(
@@ -564,22 +610,32 @@ def run_pull_pipeline(
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Run all daily read-only pulls (failures never abort later steps), then write the digest."""
+    """Run all daily read-only pulls (failures never abort later steps), then write the digest.
+    When `dry_run=True`, writes NO directories or files at all (safe to run after 06:30 TH)."""
     eff_cfg = dict(cfg) if cfg is not None else load_config(config_path)
     eff_date = date_str or _today_bkk(now)
     th = eff_cfg.get("thresholds") or {}
-    step_timeout = float(th.get("step_timeout_seconds", 2100))
+    step_timeout = float(th.get("step_timeout_seconds", 2700))
+    term_grace = float(th.get("term_grace_seconds", 30))
     yt_timeout = float(th.get("yt_timeout_seconds", 120))
     cgo_role = str(eff_cfg.get("cgo_target_role") or "cgo")
     cgo_sid = str(eff_cfg.get("cgo_preferred_sid") or "")
 
     daily_dir = _resolve_path(root, str(eff_cfg["daily_dir_template"]).format(date=eff_date))
+    digest_path = _resolve_path(root, str(eff_cfg["digest_path_template"]).format(date=eff_date))
     alerts_path = _resolve_path(root, str(eff_cfg["alerts_path_template"]).format(date=eff_date))
-    daily_dir.mkdir(parents=True, exist_ok=True)
     runner = run_cmd or _default_run_cmd
     py_bin = sys.executable
 
     step_statuses: dict[str, dict[str, Any]] = {}
+
+    if not dry_run:
+        daily_dir.mkdir(parents=True, exist_ok=True)
+
+    def _exec(cmd: Sequence[str], timeout: float) -> Any:
+        if run_cmd is not None:
+            return runner(cmd, timeout=timeout)
+        return _default_run_cmd(cmd, timeout=timeout, grace_s=term_grace)
 
     # 1. TikTok Studio pulls (sequential, respects existing home_lock via --wait-lock).
     for acct in eff_cfg.get("tiktok_accounts") or ():
@@ -596,7 +652,7 @@ def run_pull_pipeline(
             step_statuses[step_key] = {"status": "dry_run", "cmd": cmd, "exit_code": None, "reason": None}
             continue
         try:
-            proc = runner(cmd, timeout=step_timeout)
+            proc = _exec(cmd, step_timeout)
             rc = int(getattr(proc, "returncode", 1))
             if rc == 0:
                 step_statuses[step_key] = {"status": "ok", "exit_code": 0, "reason": None}
@@ -649,7 +705,7 @@ def run_pull_pipeline(
             step_statuses[step_key] = {"status": "dry_run", "cmd": cmd, "exit_code": None, "reason": None}
             continue
         try:
-            proc = runner(cmd, timeout=yt_timeout)
+            proc = _exec(cmd, yt_timeout)
             rc = int(getattr(proc, "returncode", 1))
             if rc == 0:
                 raw_out = str(getattr(proc, "stdout", "") or "")
@@ -666,6 +722,15 @@ def run_pull_pipeline(
         except Exception as exc:  # noqa: BLE001
             step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": f"{type(exc).__name__}"}
 
+    if dry_run:
+        return {
+            "dry_run": True,
+            "date": eff_date,
+            "daily_dir": str(daily_dir),
+            "digest_path": str(digest_path),
+            "step_statuses": step_statuses,
+        }
+
     digest = build_daily_digest(
         date_str=eff_date,
         cfg=eff_cfg,
@@ -677,7 +742,7 @@ def run_pull_pipeline(
         daily_dir / "manifest.json",
         {
             "date": eff_date,
-            "digest_path": str(_resolve_path(root, str(eff_cfg["digest_path_template"]).format(date=eff_date))),
+            "digest_path": str(digest_path),
             "step_statuses": step_statuses,
         },
     )
@@ -721,9 +786,13 @@ def run_wake(
     digest = _read_json(digest_path)
     should_wake, reasons = evaluate_wake_decision(digest)
     if not should_wake:
-        return {"date": eff_date, "action": "skipped_quiet", "woken": False, "reasons": []}
+        return {"date": eff_date, "action": "skipped_quiet", "woken": False, "reasons": [], "exit_code": 0}
     if dry_run:
-        return {"date": eff_date, "action": "would_wake", "woken": False, "reasons": reasons}
+        return {"date": eff_date, "action": "would_wake", "woken": False, "reasons": reasons, "exit_code": 0}
+    state = _load_alerts_state(alerts_path)
+    wake_key = f"daily_wake:{eff_date}"
+    if wake_key in {str(k) for k in state.get("sent_keys") or ()}:
+        return {"date": eff_date, "action": "skipped_already_sent", "woken": False, "reasons": reasons, "exit_code": 0}
     failed_summary = ""
     if isinstance(digest, Mapping) and digest.get("failed_steps"):
         failed_summary = ", ".join(
@@ -740,19 +809,16 @@ def run_wake(
         body_lines.append(f"Missing data items: {len(digest['missing_data'])} (all marked null + reason)")
     sent = _send_alert_once(
         alerts_path,
-        f"daily_wake:{eff_date}",
+        wake_key,
         subj,
         "\n".join(body_lines),
         role=str(eff_cfg.get("cgo_target_role") or "cgo"),
         preferred_sid=str(eff_cfg.get("cgo_preferred_sid") or ""),
         sender_fn=sender_fn,
     )
-    return {
-        "date": eff_date,
-        "action": "woke_cgo" if sent else "skipped_already_sent_or_unavailable",
-        "woken": sent,
-        "reasons": reasons,
-    }
+    if sent:
+        return {"date": eff_date, "action": "woke_cgo", "woken": True, "reasons": reasons, "exit_code": 0}
+    return {"date": eff_date, "action": "cgo_unavailable", "woken": False, "reasons": reasons, "exit_code": 1}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -786,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raise ValueError(f"unknown command: {args.command}")
     print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
+    return int(out.get("exit_code", 0)) if args.command == "wake" else 0
 
 
 if __name__ == "__main__":
