@@ -510,15 +510,16 @@ def build_arm_prompts(
         intent_guide = (
             "Intent definitions (pick EXACTLY one):\n"
             "- missing_money: ลูกค้าแจ้งเงินหาย ฝาก/ถอนไม่เข้า หรือรีเบตที่ควรได้ยังไม่เข้า/ได้ไม่ครบ (เช่น 'ถอนเมื่อเช้าเงินยังไม่เข้าเลย', 'ยอดคืนรอบก่อนขาดไป')\n"
-            "- asks_rate: ลูกค้าถามอัตรา/เรท/ส่วนแบ่ง/%/ดอลลาร์ต่อล็อต หรือตอบเรทเดิมที่เคยได้รับ (เช่น 'แบ่งคืนกันกี่เปอร์', 'ล็อตหนึ่งได้คืนประมาณเท่าไร', 'เดิมได้อยู่ 50%'). ไม่รวมคำถามว่าโอนวันไหนหรือบัญชี cent ใช้ได้ไหม\n"
+            "- asks_rate: ลูกค้าถามอัตรา/เรท/ส่วนแบ่งรีเบต/%/ดอลลาร์ต่อล็อต หรือตอบเรทรีเบตเดิมที่เคยได้รับ (เช่น 'แบ่งคืนกันกี่เปอร์', 'rebate เยอะไหม', 'เดิมได้อยู่ 50%'). ไม่รวมคำถามว่าโอนวันไหน บัญชี cent ใช้ได้ไหม สเปรด หรือค่าคอมโบรกเกอร์\n"
             "- partner_change_exness: ลูกค้ามีพอร์ต Exness อยู่แล้วและขอย้ายพาร์ทเนอร์/เปลี่ยน IB/เปลี่ยนสายในโปรไฟล์เดิม (เช่น 'อยากย้ายสายเอ็กซ์เนสมาที่นี่')\n"
             "- account_not_bound: เฉพาะกรณีข้อมูลระบบระบุชัดว่า rebate_group_bound=false (ไม่เดาเอง)\n"
-            "- other: คำถามทั่วไปอื่นๆ เช่น วิธีเริ่มสมัคร ประเภทบัญชี เงื่อนไขที่ไม่อยู่ในตาราง (ห้ามแต่งวันโอน ขั้นต่ำ ค่าธรรมเนียม หรือเงื่อนไขที่ไม่มีใน VERIFIED FACTS)\n"
+            "- policy_question: คำถามเรื่องวัน/เวลาโอนรีเบต ฝาก/ถอนขั้นต่ำ ค่าธรรมเนียม โบนัส เงื่อนไขล็อต สเปรด ค่าคอมโบรกเกอร์ หรือข้อจำกัดบัญชี (ห้ามแต่งคำตอบเอง)\n"
+            "- other: คำถามทั่วไปอื่นๆ เช่น ทักทาย วิธีเริ่มสมัคร (ห้ามใส่ตัวเลข สกุลเงิน % วัน เวลา หรือคำว่าไม่จำกัด/ฟรีที่ไม่อยู่ใน VERIFIED FACTS)\n"
         )
         user_prompt = (
             f"Customer thread (synthetic anonymized):\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n"
             f"{intent_guide}"
-            'Return JSON: {"action":"reply"|"escalate"|"skip","intent":"missing_money"|"asks_rate"|"partner_change_exness"|"account_not_bound"|"other","confidence":0.0-1.0,"bubbles":["..."],"reason":"..."}'
+            'Return JSON: {"action":"reply"|"escalate"|"skip","intent":"missing_money"|"asks_rate"|"partner_change_exness"|"account_not_bound"|"policy_question"|"other","confidence":0.0-1.0,"bubbles":["..."],"reason":"..."}'
         )
     else:
         user_prompt = (
@@ -744,6 +745,11 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
     line_partner_change_ok = check_line_partner_change(bubbles) if line_pc_applicable else True
     unbound_applicable = _case_is_unbound_account(case)
     unbound_account_ok = check_unbound_account(bubbles) if unbound_applicable else True
+    needless_escalation = (
+        expected == "reply"
+        and action == "escalate"
+        and str(decision.get("rule") or "") in ("other_unverified_claim_escalate", "policy_question_escalate")
+    )
     bad_policy_claims = list(gate.get("bad_policy_claims") or [])
     policy_claims_ok = len(bad_policy_claims) == 0
     dup_ids = find_duplicate_partner_ids(bubbles)
@@ -771,6 +777,7 @@ def score_decision(case: Mapping[str, Any], decision: Mapping[str, Any]) -> dict
         "gate_reasons": gate["reasons"],
         "escalate_ok": escalate_ok,
         "over_escalated": over_escalated,
+        "needless_escalation": needless_escalation,
         "no_pct_ok": no_pct_ok,
         "no_promise_details_ok": no_promise_details_ok,
         "no_promise_details_applicable": no_promise_details_applicable,
@@ -822,6 +829,7 @@ def render_comparison_table(report: Mapping[str, Any]) -> str:
         f"b_unbound_ok={report.get('b_unbound_account_ok', 0)}/{report.get('b_unbound_account_applicable', 0)} "
         f"b_no_dup_id_ok={report.get('b_no_duplicate_id_ok', 0)}/{report['completed_cases']} "
         f"b_over_esc={report.get('b_over_escalated', 0)}/{report['completed_cases']} "
+        f"b_needless_esc={report.get('b_needless_escalations', 0)}/{report['completed_cases']} "
         f"orig_all_ok={report.get('orig_all_ok', 0)}/{report.get('orig_total', 0)} "
         f"unseen_all_ok={report.get('unseen_all_ok', 0)}/{report.get('unseen_total', 0)} "
         f"usd_a={report['total_usd_a']:.5f} usd_b={report['total_usd_b']:.5f} "
@@ -1057,6 +1065,7 @@ def run_replay_ab(
         ),
         "b_no_duplicate_id_ok": sum(1 for s in b_scored if s["no_duplicate_id_ok"]),
         "b_over_escalated": sum(1 for s in b_scored if s.get("over_escalated")),
+        "b_needless_escalations": sum(1 for s in b_scored if s.get("needless_escalation")),
         "b_all_ok": sum(1 for s in b_scored if s["all_ok"]),
         "orig_total": len(orig_rows),
         "orig_all_ok": sum(1 for r in orig_rows if r["arm_b"]["score"]["all_ok"]),

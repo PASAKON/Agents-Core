@@ -135,11 +135,11 @@ def _strip_approved_policy_lines(text: str) -> str:
 def find_unverified_policy_claims(
     bubbles: Sequence[str] | str,
     *,
-    customer_text: str = "",
+    customer_text: str = "",  # kept for signature compat; never skips confirming customer claims
 ) -> list[str]:
     """Detect outbound policy facts (payout day/SLA, minimum, fee, condition) not in approved allowlist."""
+    del customer_text
     bubble_list = [bubbles] if isinstance(bubbles, str) else [str(b or "") for b in (bubbles or ())]
-    cust = str(customer_text or "").lower()
     hits: list[str] = []
     for raw_bubble in bubble_list:
         bubble = _strip_approved_policy_lines(raw_bubble).strip()
@@ -152,8 +152,6 @@ def find_unverified_policy_claims(
                 continue
             for m in pat.finditer(bubble):
                 span = " ".join(m.group(0).split())
-                if span.lower() in cust and label == "unverified_day":
-                    continue
                 tag = f"{label}:{span}"
                 if tag not in hits:
                     hits.append(tag)
@@ -161,12 +159,8 @@ def find_unverified_policy_claims(
         if has_payout_ctx and not is_q:
             for m in _POLICY_BARE_DAY_RE.finditer(bubble):
                 span = " ".join(m.group(0).split())
-                if span.lower() in cust:
-                    continue
-                # Avoid flagging phrases like "วันจันทร์เทรด" / "ตลาดปิดวันเสาร์" without payout verb on the day.
                 if re.search(r"ตลาดปิด|วันหยุด|เปิดตลาด", bubble):
                     continue
-                # Require a payout verb adjacent to a bare day unless it's already caught by _POLICY_DAY_RE.
                 tag = f"unverified_day:{span}"
                 if tag not in hits and not any(h.startswith("unverified_day:") for h in hits):
                     hits.append(tag)

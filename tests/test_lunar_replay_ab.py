@@ -76,7 +76,7 @@ def test_ab_comparison_table_and_spend_ledger_lifecycle():
         assert "openrouter" not in url.lower()
         assert headers.get("x-goog-api-key") == "fake-key"
         calls.append(url)
-        return _fake_resp("reply", f"bubble-{len(calls)}")
+        return _fake_resp("reply", "ยินดีให้บริการครับ")
 
     cases = lr.REPLAY_CASES[:2]
     report = lr.run_replay_ab(

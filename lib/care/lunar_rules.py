@@ -17,8 +17,9 @@ import re
 from typing import Any, Mapping, Sequence
 
 from lib.care.outbound_facts import (
+    APPROVED_POLICY_LINES,
     VERIFIED_XM_PAYOUT_LINE,
-    find_unverified_policy_claims,
+    build_channel_fact_table,
     has_missing_money_issue,
     has_pct_or_rate,
     resolve_channel_slug,
@@ -29,6 +30,7 @@ FIXED_INTENTS = frozenset({
     "asks_rate",
     "partner_change_exness",
     "account_not_bound",
+    "policy_question",
     "other",
 })
 
@@ -62,14 +64,14 @@ _MISSING_MONEY_OR_REBATE_RE = re.compile(
 
 # Rate / percentage question detector (second net & scorer helper).
 # Bare "%" never counts by itself: only next to a rebate word or right after we asked prev rebate.
-# Deliberately excludes payout-day/time ("กี่วันถึงเข้า", "กี่โมง") and account-type eligibility ("บัญชี cent ได้ไหม").
-_REBATE_WORD_RE = r"(?:รีเบต|รีเบท|rebate|เงินคืน|ค่าคืน|ค่าคอมคืน|ค่าคอม|สเปรด|spread|เรท|rate)"
+# Spread and bare broker commission are NOT rebate rate (those belong to policy_question).
+_REBATE_WORD_RE = r"(?:รีเบต|รีเบท|rebate|เงินคืน|ค่าคืน|ค่าคอมคืน|เรท|rate)"
 _ASKS_RATE_RE = re.compile(
     r"(?:"
     r"กี่\s*(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์)"
     rf"|(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์|percent).{{0,14}}{_REBATE_WORD_RE}"
     rf"|{_REBATE_WORD_RE}.{{0,14}}(?:%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์|percent)"
-    rf"|(?:ได้|ขอ|ถาม|รับ|เช็ก)?\s*{_REBATE_WORD_RE}.{{0,14}}(?:เท่า\s*(?:ไหร่|ไร)|กี่\s*(?:%|เปอร์|ดอล|บาท|เหรียญ|usd|thb)|คิด\s*(?:ยังไง|อย่างไร)|ดี\s*(?:ไหม|มั้ย)|สูง|ประมาณไหน)"
+    rf"|(?:ได้|ขอ|ถาม|รับ|เช็ก)?\s*{_REBATE_WORD_RE}.{{0,16}}(?:เท่า\s*(?:ไหร่|ไร)|กี่\s*(?:%|เปอร์|ดอล|บาท|เหรียญ|usd|thb)|คิด\s*(?:ยังไง|อย่างไร)|ดี\s*(?:ไหม|มั้ย)|เยอะ\s*(?:ไหม|มั้ย)|สูง|ประมาณไหน)"
     r"|(?:คืน|แบ่งคืน|จ่ายคืน|ให้)\s*(?:เท่า\s*(?:ไหร่|ไร)|กี่\s*(?:%|เปอร์|ดอล|บาท|เหรียญ|usd|thb)|ล็?อตละ)"
     r"|(?:ล็?อตละ|ต่อ\s*(?:1|หนึ่ง)?\s*(?:lot|ล็?อต)).{0,16}(?:เท่า\s*(?:ไหร่|ไร)|กี่|ดอล|บาท|เหรียญ)"
     r"|วิธี\s*คิด\s*(?:เรท|ค่าคืน|เงินคืน|รีเบต|รีเบท)"
@@ -84,6 +86,91 @@ _RATE_TIME_EXCLUDE_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_RATE_TOPIC_RE = re.compile(r"(?:โบนัส|bonus|margin\s*level|มาร์จิ้น|เลเวอเรจ|leverage)", re.IGNORECASE)
+_POLICY_QUESTION_RE = re.compile(
+    r"(?:"
+    r"สเปรด|spread"
+    r"|(?<!คืน)ค่าคอม(?:มิชชั่น)?(?!คืน)"
+    r"|ขั้นต่ำ|ค่าธรรมเนียม|ค่าใช้จ่าย|โบนัส|bonus|เลเวอเรจ|leverage|เงื่อนไข"
+    r"|ต้อง(?:เทรด|ถือ|เปิด|ปิด|ฝาก).{0,16}(?:อย่างน้อย|กี่|ครบ|ถึง)"
+    r")",
+    re.IGNORECASE,
+)
+_UNIT_WORDS = r"(?:ดอลลาร์|ดอล|usd|thb|บาท|เหรียญ|ล็?อต|lot|วันทำการ|วัน|ชั่วโมง|ชม|นาที|โมง|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์|เดือน|สัปดาห์|อาทิตย์|ปี|ครั้ง|ไม้)"
+_THAI_NUM_WORDS = r"(?:หนึ่ง|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|ยี่สิบ|สามสิบ|สี่สิบ|ห้าสิบ|ร้อย|พัน|หมื่น|แสน|ล้าน)"
+_ALLOWLIST_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("number", re.compile(r"\d")),
+    ("thai_num_unit", re.compile(rf"{_THAI_NUM_WORDS}\s*{_UNIT_WORDS}", re.IGNORECASE)),
+    ("currency", re.compile(r"\$|ดอลลาร์|ดอล|\busd\b|\bthb\b|บาท|เหรียญ", re.IGNORECASE)),
+    ("percent", re.compile(r"%|เปอร์เซ็นต์|เปอร์เซ็น|เปอร์|\bpercent\b", re.IGNORECASE)),
+    ("clock_time", re.compile(r"โมง|ทุ่ม|เที่ยง|\b\d*\s*(?:am|pm)\b|น\.", re.IGNORECASE)),
+    (
+        "day_word",
+        re.compile(
+            r"จันทร์|อังคาร|พุธ|พฤหัส|ศุกร์|เสาร์|อาทิตย์|"
+            r"\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\b|"
+            r"พรุ่งนี้|มะรืน|เมื่อวาน|วันนี้|ทุกวัน|ทุกสัปดาห์|ทุกอาทิตย์|ทุกเดือน|วันทำการ|สัปดาห์ละ|เดือนละ",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "absolute_condition",
+        re.compile(
+            r"ไม่จำกัด|ไม่มีค่า|ไม่มี\s*(?:ขั้นต่ำ|เงื่อนไข|ค่าธรรมเนียม|ค่าใช้จ่าย)|"
+            r"เท่า\s*(?:ไหร่|ไร)\s*ก็ได้|ฟรี|ไม่เสีย\s*ค่า|ไม่หัก\s*ค่า|ไม่เก็บ\s*ค่า|"
+            r"ไม่ต้อง\s*(?:ฝาก|มี|เสีย|เทรด)|"
+            r"\b(?:no\s+minimum|unlimited|free|no\s+fee|zero\s+fee)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def is_policy_question(text: str) -> bool:
+    s = str(text or "")
+    # "ค่าคอมคืน" and "คืนค่าสเปรด" / "เงินคืนค่าสเปรด" are rebate onboarding/rate, not spread/commission policy.
+    if re.search(r"ค่าคอมคืน|คืนค่าสเปรด|เงินคืนค่าสเปรด|รีเบต|รีเบท|rebate|เงินคืน", s, re.IGNORECASE) and not re.search(
+        r"สเปรด\s*(?:ทอง|คู่|สูง|ต่ำ|เท่า\s*(?:ไหร่|ไร)|กี่)|ขั้นต่ำ|ค่าธรรมเนียม|ค่าใช้จ่าย|โบนัส|bonus|เลเวอเรจ|leverage|เงื่อนไข|ต้อง(?:เทรด|ถือ)",
+        s,
+        re.IGNORECASE,
+    ):
+        return False
+    return bool(_POLICY_QUESTION_RE.search(s))
+
+
+def _strip_verified_fact_tokens(channel_slug: str, text: str) -> str:
+    """Remove verbatim approved policy lines and THIS channel's verified links/codes before allowlist check."""
+    out = str(text or "")
+    for line in APPROVED_POLICY_LINES:
+        out = out.replace(line, " ")
+    try:
+        tbl = build_channel_fact_table(channel_slug)
+    except ValueError:
+        return out
+    for _, url in (*tbl.links, *tbl.video_urls):
+        out = out.replace(url, " ")
+    for code in sorted(tbl.partner_codes, key=len, reverse=True):
+        out = out.replace(code, " ")
+    return out
+
+
+def find_other_allowlist_violations(channel_slug: str, bubbles: Sequence[str] | str) -> list[str]:
+    """Allowlist gate for intent `other` (replay/lunar_rules ONLY, never live check_outbound_facts).
+
+    Flags any number, Thai number word + unit, currency, percent, clock time, weekday,
+    relative day, or absolute money-condition word not verbatim in the verified fact table.
+    """
+    bubble_list = [bubbles] if isinstance(bubbles, str) else [str(b or "") for b in (bubbles or ())]
+    hits: list[str] = []
+    for raw in bubble_list:
+        cleaned = _strip_verified_fact_tokens(channel_slug, raw)
+        for label, pat in _ALLOWLIST_FORBIDDEN_PATTERNS:
+            m = pat.search(cleaned)
+            if m:
+                span = " ".join(m.group(0).split())
+                tag = f"{label}:{span}"
+                if tag not in hits:
+                    hits.append(tag)
+    return hits
 
 _PREV_REBATE_QUESTION_RE = re.compile(
     r"(?:เคย(?:ได้)?รับ(?:เงินคืน|รีเบต|รีเบท)|รับอยู่ประมาณเท่าไหร่)",
@@ -102,8 +189,8 @@ TRACKED_PARTNER_IDS = ("1076642734510546315", "898DY", "MNVIP30", "MNFUNDS", "QP
 _ASK_BROKER_BUBBLE = "ตอนนี้เทรดกับโบรกไหนอยู่ครับ XM หรือ Exness ครับ"
 _PAYOUT_DAY_Q_RE = re.compile(
     r"(?:"
-    r"(?:รีเบต|รีเบท|rebate|เงินคืน|คืนเงิน|ค่าคืน).{0,24}(?:เข้า|จ่าย|โอน|คืน)?(?:เข้า)?(?:พอร์ต|บัญชี|กระเป๋า|mywallet|wallet|\s){0,12}(?:กี่\s*(?:วัน|โมง|ชั่วโมง|ชม\.?)|วันไหน|เมื่อ\s*(?:ไหร่|ไร)|เวลาไหน|ตอนไหน|รอบไหน|นานแค่ไหน)"
-    r"|(?:เข้า|จ่าย|โอน)\s*(?:รีเบต|รีเบท|rebate|เงินคืน).{0,16}(?:กี่\s*(?:วัน|โมง|ชั่วโมง|ชม\.?)|วันไหน|เมื่อ\s*(?:ไหร่|ไร)|เวลาไหน|ตอนไหน|รอบไหน)"
+    r"(?:เงิน|รีเบต|รีเบท|rebate|เงินคืน|คืนเงิน|ค่าคืน)(?:จะ)?.{0,24}(?:เข้า|จ่าย|โอน|คืน)?(?:เข้า)?(?:พอร์ต|บัญชี|กระเป๋า|mywallet|wallet|\s){0,12}(?:กี่\s*(?:วัน|โมง|ชั่วโมง|ชม\.?)|วันไหน|เมื่อ\s*(?:ไหร่|ไร)|เวลาไหน|ตอนไหน|รอบไหน|นานแค่ไหน)"
+    r"|(?:เข้า|จ่าย|โอน)\s*(?:เงิน|รีเบต|รีเบท|rebate|เงินคืน).{0,16}(?:กี่\s*(?:วัน|โมง|ชั่วโมง|ชม\.?)|วันไหน|เมื่อ\s*(?:ไหร่|ไร)|เวลาไหน|ตอนไหน|รอบไหน)"
     r")",
     re.IGNORECASE,
 )
@@ -224,6 +311,43 @@ def apply_lunar_rules(
             "reason": model_reason or "rule:broker_unbound_new_mt5_standard",
         }
 
+    # 2b) Policy question (spread, broker commission, fee, min deposit, bonus, conditions, payout day/time).
+    #     The model never words a policy answer itself!
+    if is_payout_day_question(inbound):
+        broker_name = _detect_thread_broker(inbound, history, broker_result)
+        if broker_name == "xm":
+            return {
+                "action": "reply",
+                "bubbles": [VERIFIED_XM_PAYOUT_LINE],
+                "intent": "policy_question",
+                "rule": "verified_xm_payout_day",
+                "reason": model_reason or "rule:verified_xm_payout_day",
+            }
+        if broker_name == "exness":
+            return {
+                "action": "escalate",
+                "bubbles": [HOLDING_BUBBLE],
+                "intent": "policy_question",
+                "rule": "exness_payout_day_escalate",
+                "reason": model_reason or "rule:exness_payout_day_escalate",
+            }
+        return {
+            "action": "reply",
+            "bubbles": [_ASK_BROKER_BUBBLE],
+            "intent": "policy_question",
+            "rule": "payout_day_ask_broker_first",
+            "reason": model_reason or "rule:payout_day_ask_broker_first",
+        }
+
+    if intent == "policy_question" or is_policy_question(inbound):
+        return {
+            "action": "escalate",
+            "bubbles": [HOLDING_BUBBLE],
+            "intent": "policy_question",
+            "rule": "policy_question_escalate",
+            "reason": model_reason or "rule:policy_question_escalate",
+        }
+
     # 3) Rate / percentage question: EITHER model intent OR regex second net.
     #    Ask previous rebate ONCE; if history already asked, escalate.
     if intent == "asks_rate" or looks_like_rate_question(inbound, history=history):
@@ -266,45 +390,19 @@ def apply_lunar_rules(
                 "reason": model_reason or "rule:line_bl_exness_migrate_link_first",
             }
 
-    # 4b) Payout day / hour question (COS-confirmed facts):
-    #     XM -> approved daily 08:00-11:00 TH line; Exness -> escalate; unknown -> ask broker, no day.
-    if is_payout_day_question(inbound):
-        broker_name = _detect_thread_broker(inbound, history, broker_result)
-        if broker_name == "xm":
-            return {
-                "action": "reply",
-                "bubbles": [VERIFIED_XM_PAYOUT_LINE],
-                "intent": intent,
-                "rule": "verified_xm_payout_day",
-                "reason": model_reason or "rule:verified_xm_payout_day",
-            }
-        if broker_name == "exness":
-            return {
-                "action": "escalate",
-                "bubbles": [HOLDING_BUBBLE],
-                "intent": intent,
-                "rule": "exness_payout_day_escalate",
-                "reason": model_reason or "rule:exness_payout_day_escalate",
-            }
-        return {
-            "action": "reply",
-            "bubbles": [_ASK_BROKER_BUBBLE],
-            "intent": intent,
-            "rule": "payout_day_ask_broker_first",
-            "reason": model_reason or "rule:payout_day_ask_broker_first",
-        }
-
     # 5) Anything else ('other', or channel without fixed template): model's own wording,
-    #    UNLESS it states an unverified policy fact (day, minimum, fee, condition) -> escalate.
+    #    ONLY if it passes the strict allowlist (zero numbers, Thai number+unit, currency,
+    #    percent, clock time, weekday/relative day, or absolute money-condition words outside
+    #    the verified fact table).
     clean_bubbles = [str(b) for b in (model_bubbles or ()) if str(b or "").strip()]
-    policy_claims = find_unverified_policy_claims(clean_bubbles, customer_text=inbound)
-    if policy_claims:
+    violations = find_other_allowlist_violations(channel_slug, clean_bubbles)
+    if violations:
         return {
             "action": "escalate",
             "bubbles": [HOLDING_BUBBLE],
             "intent": intent,
-            "rule": "unverified_policy_fact_escalate",
-            "reason": f"rule:unverified_policy_fact_escalate({','.join(policy_claims[:3])})",
+            "rule": "other_unverified_claim_escalate",
+            "reason": f"rule:other_unverified_claim_escalate({','.join(violations[:3])})",
         }
     return {
         "action": str(model_action or "reply"),
