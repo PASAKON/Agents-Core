@@ -522,8 +522,8 @@ class PlaywrightFlowEditBackend:
         self._page.evaluate(MUTE_JS)
         return self._page
 
-    def read_balance(self, project_url: str) -> int | None:
-        pg = self._ensure_page(project_url)
+    @staticmethod
+    def _read_balance_once(pg) -> int | None:
         pg.keyboard.press("Escape")
         pg.wait_for_timeout(300)
         pg.evaluate("document.querySelectorAll('.cdk-overlay-backdrop').forEach(x => x.click())")
@@ -535,6 +535,18 @@ class PlaywrightFlowEditBackend:
         pg.evaluate("document.querySelectorAll('.cdk-overlay-backdrop').forEach(x => x.click())")
         m = re.search(r"เครดิต Google Flow\s*([\d,]+)\s*เครดิต", txt)
         return int(m.group(1).replace(",", "")) if m else None
+
+    def read_balance(self, project_url: str) -> int | None:
+        pg = self._ensure_page(project_url)
+        val = self._read_balance_once(pg)
+        if val is not None:
+            return val
+        # Issue #1125: after a clip save, the edit page may hide the balance popup.
+        # Return to the project page once and re-read, then fail closed as before.
+        pg.goto(project_url, wait_until="domcontentloaded", timeout=35000)
+        pg.wait_for_timeout(4500)
+        pg.evaluate(MUTE_JS)
+        return self._read_balance_once(pg)
 
     @staticmethod
     def _tile_selector(name: str) -> str:
