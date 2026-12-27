@@ -28,7 +28,8 @@ def _fake_task(task_id: str = "task-89000001") -> dict:
     }
 
 
-def test_host_queue_letter_sent_once_across_three_retries_and_again_after_requeue(isolated_queue, monkeypatch):
+@pytest.mark.parametrize("hub", [False, True])
+def test_host_queue_letter_sent_once_across_drains_and_again_after_requeue(isolated_queue, monkeypatch, hub):
     task = _fake_task()
     sent: list[tuple[str, str]] = []
     logs: list[str] = []
@@ -47,10 +48,22 @@ def test_host_queue_letter_sent_once_across_three_retries_and_again_after_requeu
         return None, "host-router: all hosts >= 90%"
 
     monkeypatch.setattr(delegate, "_route_host", fake_route)
+    if hub:
+        rows: dict[str, dict] = {}
+        monkeypatch.setattr(host_queue.org_queue, "enabled", lambda: True)
+        monkeypatch.setattr(host_queue.org_queue, "load", lambda kind: list(rows.values()))
+        monkeypatch.setattr(host_queue.org_queue, "take", lambda kind, tid: rows.pop(tid, None))
+        monkeypatch.setattr(host_queue.org_queue, "enqueue",
+                            lambda kind, e: rows.__setitem__(e["task_id"], e) or 0)
+    else:
+        monkeypatch.setattr(host_queue.org_queue, "enabled", lambda: False)
+        monkeypatch.setattr(host_queue, "_hub_sync_enabled", lambda: False)
 
-    # Three drainer retries while the task stays in the queue -> 1 letter, 3 hub log lines.
-    for _ in range(3):
-        asyncio.run(delegate.delegate_task(task["id"]))
+    # The first attempt queues the task; two real drains then retry it -> 1 letter, 3 hub log lines.
+    asyncio.run(delegate.delegate_task(task["id"]))
+    for _ in range(2):
+        asyncio.run(host_queue.drain())
+        assert host_queue.is_queued(task["id"])
 
     assert len(logs) == 3
     assert len(sent) == 1

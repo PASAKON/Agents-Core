@@ -2446,7 +2446,7 @@ async def _delegate_task(task_id: str, *, wait: bool = False,
         db.set_fields(task_id, delegate_log=host_line, actor="cto")
         if resolved_host is None:
             from tools import host_queue
-            already_queued = any(e.get("task_id") == task_id for e in host_queue.load())
+            already_queued = host_queue.is_queued(task_id)
             ahead = host_queue.enqueue(task_id, task.get("owner_cto"), host=host or task.get("host"))
             warn(f"{host_line} task={task_id}")
             if not already_queued:
