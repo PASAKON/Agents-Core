@@ -19,11 +19,16 @@ import sys
 import time
 from pathlib import Path
 
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from lib.roles import c_level_roles  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 WORK = Path(os.environ.get("G2_WORK", "/opt/MoonieXHQ/Work/video-breakdown-g2"))
 CLIP_ROOTS = [Path(p) for p in os.environ.get("G2_CLIP_ROOTS", "/opt/MoonieXHQ/Work:/opt/MoonieXHQ/Assets").split(":")]
 RETENTION_DIRS = [Path("/opt/MoonieXHQ/Agents/Core/state/cgo/mpk"), Path("/opt/MoonieXHQ/Agents/Core/state/cgo/bl")]
-ROLES = ("cmo", "cgo", "cto")
+ROLES = c_level_roles()
 CHANNELS = ("external", "mypasakon", "black_liquidity", "jadetally")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,59}")
 JOB_TIMEOUT_S = 7200

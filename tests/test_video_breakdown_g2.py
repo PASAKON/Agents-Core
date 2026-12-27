@@ -94,6 +94,7 @@ def test_retention_map_21_columns_external_and_owned():
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
 def test_pipeline_resumable_and_loud_failures(tmp_path: Path):
+    pytest.importorskip("cv2", reason="contact sheets need OpenCV")
     clip = tmp_path / "c.mp4"
     _make_synth_clip(clip, dur_s=4.0)
     cuts_j = tmp_path / "cuts.json"
@@ -165,6 +166,7 @@ def test_local_guarded_command_uses_flock_and_memory_cap(monkeypatch, tmp_path: 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
 def test_stage_order_early_brief_skip_ocr_rerun_and_single_pass_sheets(monkeypatch, tmp_path: Path):
+    pytest.importorskip("cv2", reason="contact sheets need OpenCV")
     clip = tmp_path / "s.mp4"
     _make_synth_clip(clip, dur_s=4.0)
     cuts_j = tmp_path / "cuts.json"
@@ -282,6 +284,7 @@ def test_unmeasured_parts_never_fake_silence_or_zero_and_skip_speech_reruns(monk
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
 def test_skip_speech_flag_and_later_rerun(tmp_path: Path):
+    pytest.importorskip("cv2", reason="contact sheets need OpenCV")
     clip = tmp_path / "ss.mp4"
     _make_synth_clip(clip, dur_s=4.0)
     cuts_j = tmp_path / "cuts.json"
