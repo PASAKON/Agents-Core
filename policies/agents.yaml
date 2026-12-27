@@ -242,6 +242,27 @@ roles:
     workspace_only: true
     skills_profile: worker-baseline
 
+  capture_operator:
+    display: Capture Operator
+    level: w
+    # CEO approved Q-20261227-0459-1343 (Phase 1): records clean/blurred web &
+    # Android/emulator demo footage, fill-then-clear, auto-editor, blur, and
+    # contact sheets only. Hard stops: never press final Submit/KYC/money, never
+    # post, never edit code, never handle customer data. roles/capture_operator.md.
+    model: "sonnet"
+    effort: "medium"
+    can_write_wiki: false
+    can_create_task: false
+    can_merge: false
+    can_push: false
+    can_spend: false
+    can_edit_code: false
+    can_message_customers: false
+    workspace_only: true
+    skills_profile: worker-baseline
+    allowed_tools: [capture, fill_then_clear, auto_editor, blur, contact_sheet]
+    forbidden_tools: [final_submit, kyc, money, post, publish, edit_code, customer_data, ask_run, ask_ceo, merge_task]
+
   video_editor:
     display: Video Editor
     level: w
