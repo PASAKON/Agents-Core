@@ -326,7 +326,7 @@ def test_sqlite_end_to_end_top3_window_and_rounding():
     ]
 
 
-def test_portfolio_push_passes_include_hosts_only_when_enabled(monkeypatch, tmp_path):
+def test_portfolio_push_passes_include_hosts_unless_turned_off(monkeypatch, tmp_path):
     monkeypatch.setattr(portfolio_push, "VERSION_FILE", tmp_path / "missing.version")
     monkeypatch.setenv("PORTFOLIO_MONITOR_V", "2")
     calls = []
@@ -334,11 +334,11 @@ def test_portfolio_push_passes_include_hosts_only_when_enabled(monkeypatch, tmp_
 
     monkeypatch.delenv("PORTFOLIO_INCLUDE_HOSTS", raising=False)
     portfolio_push.build_payload()
-    assert calls[-1] == {"version": 2}
-
-    monkeypatch.setenv("PORTFOLIO_INCLUDE_HOSTS", "1")
-    portfolio_push.build_payload()
     assert calls[-1] == {"version": 2, "include_hosts": True}
+
+    monkeypatch.setenv("PORTFOLIO_INCLUDE_HOSTS", "0")
+    portfolio_push.build_payload()
+    assert calls[-1] == {"version": 2}
 
 
 def test_host_strip_does_not_add_tables_to_coo_monitor_functions():

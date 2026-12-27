@@ -308,7 +308,8 @@ def build_payload() -> dict:
     # (docs/design/portfolio-monitor-v3.md): only after the Console that accepts v3 is deployed, or
     # the page goes stale.
     version = monitor_version()
-    include_hosts = os.environ.get("PORTFOLIO_INCLUDE_HOSTS", "").strip() == "1"
+    # The host strip is on since Console 2272da2 accepts it (27 Dec 2026); PORTFOLIO_INCLUDE_HOSTS=0 turns it off.
+    include_hosts = os.environ.get("PORTFOLIO_INCLUDE_HOSTS", "").strip() != "0"
     kwargs = {"include_hosts": True} if include_hosts else {}
     if version == "1":
         return portfolio.monitor_payload(**kwargs)
