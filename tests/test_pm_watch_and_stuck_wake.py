@@ -1,0 +1,187 @@
+"""Offline tests for pm_watch change-based waking counters and stuck Paseo room detection."""
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from lib import mailbox, notify
+from lib.pm_registry import PMRegistry
+from tools import agent_transport, mail_wake, paseo_ph, pm_watch
+
+
+def test_pm_watch_skips_unchanged_p0_and_tracks_counters(tmp_path: Path) -> None:
+    db = tmp_path / "pm.sqlite3"
+    mpath = tmp_path / "pm.watch.json"
+    t0 = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    wakes: list[str] = []
+
+    def fake_waker(_tab: Any, msg: str) -> dict[str, Any]:
+        wakes.append(msg)
+        return {"woke": True}
+
+    with PMRegistry(db) as reg:
+        task = reg.add_task(
+            lane="cto",
+            owner_session="cto-c93d9ff5",
+            title="Urgent P0 task",
+            tags=["urgent", "p0"],
+            due_at=(t0 + timedelta(days=2)).isoformat(),
+            order_example="fix now",
+            actor="coo-11111111",
+            now=t0,
+        )
+        reg.update_task(task["pm_id"], state="in_progress", pct=10, actor="cto-c93d9ff5", now=t0)
+        # Ensure it's ranked P0
+        reg._conn.execute("UPDATE pm_tasks SET priority_rank = 'P0' WHERE pm_id = ?", (task["pm_id"],))
+        reg._conn.commit()
+
+        # Tick 1: initial wake
+        r1 = pm_watch.run_tick(reg, ensure_tab=False, waker=fake_waker, metrics_path=mpath, now=t0)
+        assert r1["action"] == "woke_pm" and r1["llm_woken"] is True
+        assert len(wakes) == 1
+
+        # Tick 2 (+30m) and Tick 3 (+7h): UNCHANGED P0 must NOT wake!
+        r2 = pm_watch.run_tick(reg, ensure_tab=False, waker=fake_waker, metrics_path=mpath, now=t0 + timedelta(minutes=30))
+        r3 = pm_watch.run_tick(reg, ensure_tab=False, waker=fake_waker, metrics_path=mpath, now=t0 + timedelta(hours=7))
+        assert r2["action"] == "skip_not_due" and r2["llm_woken"] is False
+        assert r3["action"] == "skip_not_due" and r3["llm_woken"] is False
+        assert len(wakes) == 1
+
+        # Tick 4 (+7h10m): pct changes -> digest changed -> wakes!
+        reg.update_task(task["pm_id"], pct=40, actor="project_manager-955699f1", now=t0 + timedelta(hours=7, minutes=5))
+        r4 = pm_watch.run_tick(reg, ensure_tab=False, waker=fake_waker, metrics_path=mpath, now=t0 + timedelta(hours=7, minutes=10))
+        assert r4["action"] == "woke_pm" and r4["reason"] == "digest_changed"
+        assert len(wakes) == 2
+
+        # Tick 5 (+15h20m): unchanged for >8h -> wakes for full review!
+        r5 = pm_watch.run_tick(reg, ensure_tab=False, waker=fake_waker, metrics_path=mpath, now=t0 + timedelta(hours=15, minutes=20))
+        assert r5["action"] == "woke_pm" and r5["reason"] == "review_8h"
+        assert len(wakes) == 3
+
+        # Tick 6: new mailbox event -> wakes immediately!
+        r6 = pm_watch.run_tick(
+            reg, ensure_tab=False, has_mailbox_letter=True, waker=fake_waker, metrics_path=mpath,
+            now=t0 + timedelta(hours=15, minutes=25),
+        )
+        assert r6["action"] == "woke_pm" and r6["reason"] == "new_event"
+        assert len(wakes) == 4
+
+        # Tick 7: nudge due (due within 6h, nudge_count < 2) -> wakes!
+        reg.update_task(task["pm_id"], due_at=(t0 + timedelta(hours=18)).isoformat(), actor="cto-c93d9ff5", now=t0 + timedelta(hours=15, minutes=30))
+        r7 = pm_watch.run_tick(reg, ensure_tab=False, waker=fake_waker, metrics_path=mpath, now=t0 + timedelta(hours=15, minutes=35))
+        assert r7["action"] == "woke_pm" and r7["reason"] == "nudges_due"
+        assert len(wakes) == 5
+
+        state = pm_watch.read_watch_state(reg, metrics_path=mpath)
+        assert state["ticks_total"] == 7
+        assert state["skipped_0llm"] == 2
+        assert state["wakes_llm"] == {
+            "p0_open": 1,
+            "digest_changed": 1,
+            "review_8h": 1,
+            "new_event": 1,
+            "nudges_due": 1,
+        }
+
+
+def test_pm_watch_imported_order_wakes_with_new_event(tmp_path: Path) -> None:
+    db = tmp_path / "pm.sqlite3"
+    mpath = tmp_path / "pm.watch.json"
+    hub = sqlite3.connect(":memory:")
+    hub.row_factory = sqlite3.Row
+    hub.execute("CREATE TABLE orders (id TEXT PRIMARY KEY, words TEXT, taken_by TEXT, project_id TEXT, due_at TEXT, closed_at TEXT)")
+    hub.execute("INSERT INTO orders VALUES ('O-1', 'Check queue', 'cto-c93d9ff5', NULL, NULL, NULL)")
+    t0 = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+
+    with PMRegistry(db) as reg:
+        r = pm_watch.run_tick(reg, hub_conn=hub, ensure_tab=False, waker=lambda *_: {"woke": True}, metrics_path=mpath, now=t0)
+        assert r["action"] == "woke_pm" and r["reason"] == "new_event" and r["imported"] == 1
+
+
+def test_check_room_stall_thresholds() -> None:
+    now_dt = datetime(2026, 12, 27, 15, 0, 0, tzinfo=timezone.utc)
+    now_ts = now_dt.timestamp()
+    stale_iso = "2026-12-27T14:37:00Z"  # 23 min ago
+    fresh_iso = "2026-12-27T14:55:00Z"  # 5 min ago
+
+    assert paseo_ph.check_room_stall({"status": "running", "updatedAt": stale_iso}, now=now_ts) == stale_iso
+    assert paseo_ph.check_room_stall({"Status": "running", "UpdatedAt": fresh_iso}, now=now_ts) is None
+    assert paseo_ph.check_room_stall({"status": "idle", "updatedAt": stale_iso}, now=now_ts) is None
+    assert paseo_ph.check_room_stall({"status": "running"}, now=now_ts) is None
+
+
+def test_paseo_wake_logs_stuck_and_alerts_cto_once_per_stall_without_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    inbox = tmp_path / "inbox"
+    cgo_aid = "aaaaaaaa-1111-4000-8000-000000000001"
+    (locks / "cgo-cgo11111.paseo").write_text(cgo_aid + "\n", encoding="utf-8")
+    (locks / "cto-active").write_text("c93d9ff5\n", encoding="utf-8")
+
+    monkeypatch.setattr(agent_transport, "LOCKS_DIR", locks)
+    monkeypatch.setattr(paseo_ph, "LOCKS_DIR", locks)
+    monkeypatch.setattr(mailbox, "INBOX_ROOT", inbox)
+    monkeypatch.setattr(mail_wake, "wake", lambda *a, **kw: {"woke": True})
+
+    logs: list[str] = []
+    monkeypatch.setattr(notify, "info", lambda msg: logs.append(str(msg)))
+
+    stale_iso = "2026-12-27T14:37:00Z"
+    new_stale_iso = "2026-12-27T15:10:00Z"
+    now_holder = {"ts": datetime(2026, 12, 27, 15, 0, 0, tzinfo=timezone.utc).timestamp()}
+    inspect_state = {"status": "running", "updatedAt": stale_iso}
+    calls: list[tuple[str, ...]] = []
+
+    def fake_run(*args: str, **kw: Any) -> Any:
+        calls.append(args)
+        if args[:2] == ("agent", "inspect"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(inspect_state), stderr="")
+        if args[:2] == ("agent", "send"):
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        raise AssertionError(f"Unexpected paseo command (must never reload!): {args}")
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    orig_wake_detail = paseo_ph.wake_detail
+    monkeypatch.setattr(
+        paseo_ph,
+        "wake_detail",
+        lambda sid, text, locks_dir=None, role="project_head": orig_wake_detail(
+            sid, text, locks_dir=locks_dir, role=role, now=now_holder["ts"]
+        ),
+    )
+
+    # Wake 1: stuck -> logs stuck, sends ONE blocker letter to CTO
+    assert agent_transport.paseo_wake("cgo", "cgo11111", "CTO#c93d9ff5", "send_to_cxo") is True
+    assert any(f"queued, room looks stuck since {stale_iso}" in ln for ln in logs)
+    assert not any("wake succeeded" in ln for ln in logs)
+    assert len(mailbox.peek("cto", "c93d9ff5", root=inbox)) == 1
+
+    # Wake 2: SAME stall -> logs stuck again, does NOT send duplicate letter
+    logs.clear()
+    assert agent_transport.paseo_wake("cgo", "cgo11111", "CTO#c93d9ff5", "send_to_cxo") is True
+    assert any(f"queued, room looks stuck since {stale_iso}" in ln for ln in logs)
+    assert len(mailbox.peek("cto", "c93d9ff5", root=inbox)) == 1
+
+    # Wake 3: room recovered (idle) -> logs wake succeeded, clears dedupe marker
+    logs.clear()
+    inspect_state["status"] = "idle"
+    assert agent_transport.paseo_wake("cgo", "cgo11111", "CTO#c93d9ff5", "send_to_cxo") is True
+    assert any("wake succeeded (paseo): cgo-cgo11111" in ln for ln in logs)
+
+    # Wake 4: new stall later -> alerts CTO once more
+    logs.clear()
+    inspect_state["status"] = "running"
+    inspect_state["updatedAt"] = new_stale_iso
+    now_holder["ts"] = datetime(2026, 12, 27, 15, 40, 0, tzinfo=timezone.utc).timestamp()
+    assert agent_transport.paseo_wake("cgo", "cgo11111", "CTO#c93d9ff5", "send_to_cxo") is True
+    assert any(f"queued, room looks stuck since {new_stale_iso}" in ln for ln in logs)
+    assert len(mailbox.peek("cto", "c93d9ff5", root=inbox)) == 2
+    assert not any("reload" in c or "restart" in c for c in calls)
