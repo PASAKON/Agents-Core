@@ -7,6 +7,8 @@ import signal
 import subprocess
 import sys
 import types
+
+import pytest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -396,3 +398,90 @@ def test_cto_round2_fixes_mkdir_retry_partial_exit_and_tensor_numpy(tmp_path: Pa
     assert res["partial_clips"]["S2"] == ["sfx_beats", "speech", "text"]
     assert (out_dir / "S2.json").is_file()
     assert res["runtime_deleted"] is True
+
+
+def test_missing_schema_stops_before_any_colab_call(tmp_path: Path):
+    """A Run card ships only the script: no schema means exit 2 at 0 CU (RUN-20261227-1559-b939)."""
+    def never(*_a, **_k):
+        raise AssertionError("must not call colab")
+
+    res = t4.run_t4([], tmp_path / "out", max_credits=0.6, runner=never, schema_path=tmp_path / "none.json", install_signals=False)
+    assert res["exit_code"] == t4.EXIT_BAD_ARGS and "--schema" in res["reason"]
+    assert t4.schema_problem(t4.SCHEMA_PATH) == ""
+
+
+def test_cli_passes_schema_path(tmp_path: Path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(t4, "run_t4", lambda *_a, **k: seen.update(k) or {"exit_code": 0})
+    assert t4.main(["--clips", "a.mp4", "--out", str(tmp_path), "--max-credits", "0.6", "--schema", "/x/s.json"]) == 0
+    assert str(seen["schema_path"]) == "/x/s.json"
+
+
+def test_speech_uses_decoded_audio_and_falls_back_to_cpu(tmp_path: Path, monkeypatch):
+    """Whisper gets samples, never a path (Colab's PyAV broke av.open), and a CUDA failure retries on CPU."""
+    np = pytest.importorskip("numpy")
+    monkeypatch.setitem(sys.modules, "cv2", types.SimpleNamespace(
+        CAP_PROP_FPS=5, CAP_PROP_FRAME_COUNT=7,
+        VideoCapture=lambda _p: types.SimpleNamespace(get=lambda _k: 30.0, release=lambda: None),
+    ))
+    seen: list = []
+
+    class FakeModel:
+        def __init__(self, _size, device, compute_type):
+            self.device = device
+
+        def transcribe(self, audio, **_kw):
+            seen.append((self.device, type(audio).__name__, getattr(audio, "size", None)))
+            if self.device == "cuda":
+                raise RuntimeError("libcudnn missing")
+            return iter([types.SimpleNamespace(start=0.0, end=1.0, text=" hi ", words=[])]), None
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.SimpleNamespace(WhisperModel=FakeModel))
+    ns: dict = {}
+    exec(compile(t4.REMOTE_SCRIPT, "g1_t4_remote.py", "exec"), ns)
+    ns["_has_cuda"] = lambda: True
+    clip = tmp_path / "S2.mp4"
+    clip.write_bytes(b"x")
+    out = tmp_path / "S2.json"
+    pcm = types.SimpleNamespace(stdout=np.zeros(16000, dtype=np.float32).tobytes())
+    ns["process_clip"](clip, out, demucs_runner=lambda *_a, **_k: _cp("", returncode=1), ffmpeg_runner=lambda *_a, **_k: pcm)
+    rec = json.loads(out.read_text(encoding="utf-8"))
+    assert seen == [("cuda", "ndarray", 16000), ("cpu", "ndarray", 16000)]
+    assert "speech" in rec["measured_parts"] and rec["speech"][0]["text"] == "hi"
+
+
+@pytest.mark.parametrize("fps", [30.0, 25.0])
+def test_ocr_keeps_positions_at_two_fps(tmp_path: Path, monkeypatch, fps):
+    frames = [types.SimpleNamespace(shape=(200, 100, 3))] * int(2 * fps)
+
+    class Cap:
+        def __init__(self):
+            self.left = list(frames)
+
+        def get(self, key):
+            return fps if key == 5 else int(2 * fps)
+
+        def read(self):
+            return (True, self.left.pop()) if self.left else (False, None)
+
+        def release(self):
+            pass
+
+    monkeypatch.setitem(sys.modules, "cv2", types.SimpleNamespace(CAP_PROP_FPS=5, CAP_PROP_FRAME_COUNT=7, VideoCapture=lambda _p: Cap()))
+    reader = types.SimpleNamespace(readtext=lambda _f, detail: [([[10, 100], [50, 100], [50, 120], [10, 120]], "sub", 0.9)])
+    monkeypatch.setitem(sys.modules, "easyocr", types.SimpleNamespace(Reader=lambda *_a, **_k: reader))
+    ns: dict = {}
+    exec(compile(t4.REMOTE_SCRIPT, "g1_t4_remote.py", "exec"), ns)
+    clip = tmp_path / "S2.mp4"
+    clip.write_bytes(b"x")
+    out = tmp_path / "out" / "S2.json"
+
+    def no_audio(*_a, **_k):
+        raise RuntimeError("no audio")
+
+    ns["process_clip"](clip, out, demucs_runner=lambda *_a, **_k: _cp("", returncode=1), ffmpeg_runner=no_audio)
+    rec = json.loads(out.read_text(encoding="utf-8"))
+    boxes = json.loads((tmp_path / "out" / "S2.ocr.json").read_text(encoding="utf-8"))
+    assert [e["start_s"] for e in rec["text"]] == [0.0, 1.0]
+    assert {0.0, 1.0} <= {b["t"] for b in boxes} and len(boxes) >= 4
+    assert boxes[0]["box"] == [0.1, 0.5, 0.5, 0.6]

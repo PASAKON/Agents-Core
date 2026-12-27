@@ -114,7 +114,7 @@ def _has_cuda() -> bool:
 def _err_msg(exc: BaseException) -> str:
     return f"{{type(exc).__name__}}: {{str(exc)[:300]}}"
 
-def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.run):
+def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.run, ffmpeg_runner=subprocess.run):
     t0 = time.monotonic()
     cid = clip_path.stem
     measured = []
@@ -164,11 +164,31 @@ def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.ru
 
     # 2. Thai speech with word timestamps via faster-whisper small (MIT).
     try:
+        import numpy as np
         from faster_whisper import WhisperModel
-        wm = WhisperModel("small", device=device, compute_type=compute_type)
-        segs, _info = wm.transcribe(str(clip_path), language="th", word_timestamps=True, vad_filter=True)
+        # Decode with ffmpeg ourselves: Colab's PyAV rejects faster-whisper's av.open(metadata_errors=...).
+        pcm = ffmpeg_runner(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(clip_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+            capture_output=True, check=True,
+        ).stdout
+        audio = np.frombuffer(pcm, dtype=np.float32).copy()
+        if audio.size == 0:
+            raise RuntimeError("ffmpeg decoded no audio")
+
+        def _segments(dev, ctype):
+            wm = WhisperModel("small", device=dev, compute_type=ctype)
+            segs, _info = wm.transcribe(audio, language="th", word_timestamps=True, vad_filter=True)
+            return list(segs)
+
+        try:
+            seg_list = _segments(device, compute_type)
+        except Exception as exc:
+            if not use_cuda:
+                raise
+            print(f"speech on cuda failed for {{cid}}, using cpu: {{_err_msg(exc)}}", file=sys.stderr, flush=True)
+            seg_list = _segments("cpu", "int8")
         speech = []
-        for s in segs:
+        for s in seg_list:
             words = [{{"start_s": round(w.start, 3), "end_s": round(w.end, 3), "word": w.word.strip()}} for w in (s.words or [])]
             speech.append({{"start_s": round(s.start, 3), "end_s": round(s.end, 3), "text": s.text.strip(), "lang": "th", "words": words}})
         rec["speech"] = speech
@@ -186,19 +206,30 @@ def process_clip(clip_path: Path, out_json: Path, *, demucs_runner=subprocess.ru
         import easyocr
         ocr = easyocr.Reader(["th", "en"], gpu=use_cuda)
         step = max(1, int(round(fps)))
+        half = max(1, int(round(fps / 2)))
         text_ev = []
+        boxes = []
         idx = 0
         while True:
             ok, fr = cap.read()
             if not ok:
                 break
-            if idx % step == 0:
+            if idx % half == 0 or idx % step == 0:  # 25 fps: half=12 never meets step=25
                 t = round(idx / fps, 3)
-                res = ocr.readtext(fr, detail=0)
-                txt = " ".join(x.strip() for x in res if x.strip())
-                if txt:
+                h, w = fr.shape[:2]
+                res = ocr.readtext(fr, detail=1)
+                for box, x, conf in res:
+                    if x.strip():
+                        xs = [float(q[0]) / w for q in box]
+                        ys = [float(q[1]) / h for q in box]
+                        boxes.append({{"t": t, "box": [round(v, 3) for v in (min(xs), min(ys), max(xs), max(ys))], "text": x.strip()[:200], "conf": round(float(conf), 3)}})
+                txt = " ".join(x.strip() for _b, x, _c in res if x.strip())
+                if txt and idx % step == 0:
                     text_ev.append({{"start_s": t, "end_s": round(t + 1.0, 3), "text": txt[:200]}})
             idx += 1
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        # 2 fps with positions (0..1), so subtitles can be separated from charts later without a GPU.
+        out_json.with_suffix(".ocr.json").write_text(json.dumps(boxes, ensure_ascii=False), encoding="utf-8")
         rec["text"] = text_ev
         measured.append("text")
     except Exception as exc:
@@ -269,6 +300,18 @@ def _validate_record(rec: dict[str, Any], schema_path: Path = SCHEMA_PATH) -> No
     import jsonschema
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     jsonschema.validate(instance=rec, schema=schema)
+
+
+def schema_problem(schema_path: Path) -> str:
+    """Why records could not be validated here ('' = fine). A Run card ships this one file
+    without schemas/, so this must be known before a runtime is paid for."""
+    try:
+        import jsonschema
+        schema = json.loads(Path(schema_path).read_text(encoding="utf-8"))
+        jsonschema.validators.validator_for(schema).check_schema(schema)
+    except Exception as exc:  # noqa: BLE001 -- any failure means "do not rent"
+        return f"schema unusable, pass --schema <path>: {type(exc).__name__}: {str(exc)[:200]}"
+    return ""
 
 
 def _run_colab(args: list[str], *, colab_bin: str, timeout: float = 120, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
@@ -402,6 +445,10 @@ def run_t4(
             "reason": f"--max-credits {max_credits} leaves {max_wall_s:.0f}s (< {MIN_WORK_WALL_S:.0f}s) after {TEARDOWN_MARGIN_S:.0f}s teardown margin",
         }
 
+    problem = schema_problem(schema_path)
+    if problem:
+        return {"ok": False, "exit_code": EXIT_BAD_ARGS, "reason": problem}
+
     out_dir.mkdir(parents=True, exist_ok=True)
     name = session_name or f"g1-t4-{uuid.uuid4().hex[:8]}"
     deadline = clock_fn() + max_wall_s
@@ -463,6 +510,12 @@ def run_t4(
         rec = json.loads(dst.read_text(encoding="utf-8"))
         _validate_record(rec, schema_path)
         downloaded.append(str(dst))
+        side = out_dir / f"{clip.stem}.ocr.json"
+        try:  # optional side file: never fails the clip
+            ds = runner(["download", "-s", name, f"/content/g1_out/{clip.stem}.ocr.json", str(side)], colab_bin=colab_bin, timeout=90)
+            print(f"[OCR BOXES] {clip.stem} {'saved' if ds.returncode == 0 and side.is_file() else 'missing'}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[OCR BOXES] {clip.stem} {type(exc).__name__}", flush=True)
         return rec
 
     try:
@@ -668,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--clips", nargs="+", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--max-credits", type=float, required=True)
+    ap.add_argument("--schema", type=Path, default=SCHEMA_PATH, help="record schema; a Run card must pass it")
     ap.add_argument("--print-remote-sha256", action="store_true")
     args = ap.parse_args(argv)
     if args.print_remote_sha256:
@@ -678,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
         args.out,
         max_credits=args.max_credits,
         tail_wait_s=TAIL_WAIT_S,
+        schema_path=args.schema,
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return int(res.get("exit_code", EXIT_FAIL))
