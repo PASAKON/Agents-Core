@@ -92,6 +92,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:  # run as a script, only tools/ is on the path and `lib` is not found
+    sys.path.insert(0, str(ROOT))
 CANONICAL_CALLBACK_DIR = Path("/opt/MoonieXHQ/Agents/Core/state/tiktok")
 STATE_DIR = Path(os.environ.get("TIKTOK_STATE_DIR", str(ROOT / "state" / "tiktok")))
 MEDIA_STAGE_DIR = Path(os.environ.get("TIKTOK_MEDIA_DIR", str(ROOT / "state" / "tiktok-media")))
