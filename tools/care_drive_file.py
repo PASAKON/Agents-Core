@@ -34,7 +34,7 @@ from lib import org_flags
 PROJECT_MOONIEX_ID = "1NjXdmQM2Fx0Payd-rqL5hW7B1DDQJSXY"
 CUSTOMERS_FOLDER_NAME = "CUSTOMERS"
 FILING_FLAG = "CARE_DRIVE_FILING_ENABLED"
-DEFAULT_QUEUE_PATH = Path("/opt/MoonieXHQ/Work/MoonieXCare/drive-queue.jsonl")
+DEFAULT_QUEUE_PATH = Path("/opt/MoonieXHQ/Work/MoonieXCare/state/drive-queue.jsonl")
 MAX_QUEUE_ATTEMPTS = 3
 FOLDER_MIME = "application/vnd.google-apps.folder"
 ALLOWED_KINDS = ("media", "payment")
@@ -392,11 +392,8 @@ def file_care_media(
 
 
 def _ensure_private_file(path: Path) -> None:
+    # Never chmod a folder that already exists: MoonieXCare/ holds folders the COS (`sompong`) reads.
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
     os.close(fd)
     try:
