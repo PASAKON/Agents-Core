@@ -568,12 +568,39 @@ def verb_probe() -> dict:
             probe_errors.append(f"ceo_hold: {type(e).__name__}")
     # Probe fields only. `status` is left alone on purpose: it is the join
     # state machine's (pending_identity -> online), not a measurement.
-    db.upsert_host(
-        host, probed_at=db.now_iso(), free_gb=facts["free_gb"],
+    base_fields = dict(
+        probed_at=db.now_iso(), free_gb=facts["free_gb"],
         ram_free_gb=facts["ram_free_gb"], running=facts["running"],
         version=facts["version"], cpus=facts["cpus"],
         load_per_core=facts["load_per_core"], runners=facts["runners"],
     )
+    # Write Phase 3 totals only when those columns exist on `hosts` (works both before and after DDL).
+    cpu_pct = facts.get("cpu_pct")
+    if cpu_pct is None and facts.get("load_per_core") is not None:
+        cpu_pct = round(float(facts["load_per_core"]) * 100.0, 1)
+    total_candidates = {
+        "ram_total_gb": facts.get("ram_total_gb"),
+        "disk_total_gb": facts.get("disk_total_gb"),
+        "cpu_pct": cpu_pct,
+    }
+    try:
+        present = db.host_table_columns()
+    except Exception:  # noqa: BLE001 -- never break probe if schema check fails
+        present = set()
+    extra_fields = {k: v for k, v in total_candidates.items() if k in present}
+    try:
+        db.upsert_host(host, **base_fields, **extra_fields)
+    except Exception as exc:
+        msg = str(exc).lower()
+        if extra_fields and (
+            type(exc).__name__ == "UndefinedColumn"
+            or getattr(exc, "sqlstate", None) == "42703"
+            or "no such column" in msg
+            or ("column " in msg and "does not exist" in msg)
+        ):
+            db.upsert_host(host, **base_fields)
+        else:
+            raise
     try:
         from tools import token_collect
         token_collect.maybe_tick(min_interval_s=300, host=host)

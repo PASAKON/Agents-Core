@@ -414,7 +414,7 @@ def _cap_reason(name: str, row: dict, task: dict, policy: dict,
     if name in (policy.get("never_on") or {}).get(project.casefold(), []):
         return f"{project} never runs on {name}", False
     floor = (policy.get("min_free_ram_gb") or {}).get(name)
-    capable = any(k in facts for k in _FILL_KEYS)
+    capable = any(facts.get(k) is not None for k in _FILL_KEYS)
     if floor is not None:
         free = facts.get("ram_free_gb")
         if free is None:
@@ -902,8 +902,9 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
                 why, used = _cap_reason(name, row, task, policy, pin)
                 if used:
                     cpu_exception.add(name)
-        if row and any(k in _fill_facts(row) for k in _FILL_KEYS):
-            pct, highest, _ = host_fill.fill(_fill_facts(row), rounded=False)
+        facts = _fill_facts(row) if row else {}
+        if row and any(facts.get(k) is not None for k in _FILL_KEYS):
+            pct, highest, _ = host_fill.fill(facts, rounded=False)
             if pct is not None:
                 warn_tag = " warn" if (peak_evals.get(name) or {}).get("warn") else ""
                 fills.append(f"{name} {pct:.1f}% ({highest}){warn_tag}")
