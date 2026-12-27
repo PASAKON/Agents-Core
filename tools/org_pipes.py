@@ -20,7 +20,7 @@ from lib.roles import c_level_roles  # noqa: E402
 
 DEFAULT_REGISTRY = ROOT / "config" / "org-pipes.yaml"
 VALID_LANES = frozenset(c_level_roles())
-VALID_STATUSES = frozenset({"working", "in_repair", "missing"})
+VALID_STATUSES = frozenset({"working", "building", "in_repair", "missing"})
 VALID_STATES = frozenset({"probe_ok", "probe_failed", "present_not_probed", "not_checked", "missing"})
 PROBE_TIMEOUT_S = 30
 _REDACT_RE = re.compile(r"(?:sk-|ghp_|gho_|xox[baprs]-|AKIA|Bearer\s+)[A-Za-z0-9._-]+", re.IGNORECASE)

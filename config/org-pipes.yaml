@@ -211,3 +211,13 @@ pipes:
     status: working
     probe: ["python3", "tools/credit_ledger.py", "--help"]
     known_faults: ""
+
+  - id: cfo-broker-revenue
+    name: Monthly XM and Exness partner revenue (read-only)
+    owner_lane: cfo
+    tool: tools/broker_revenue.py
+    card: readonly
+    args_note: "--month YYYY-MM (runs on Contabo, tunnels to winbox CDP; JSON only, exit 3 on login_needed)"
+    status: building
+    probe: ["python3", "tools/broker_revenue.py", "--help"]
+    known_faults: "Not yet live-verified (set to working after first live run); Exness Browser Home port not configured yet"
