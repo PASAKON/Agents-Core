@@ -18,11 +18,15 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any, Callable, Protocol
 
 from lib import org_flags
@@ -30,6 +34,8 @@ from lib import org_flags
 PROJECT_MOONIEX_ID = "1NjXdmQM2Fx0Payd-rqL5hW7B1DDQJSXY"
 CUSTOMERS_FOLDER_NAME = "CUSTOMERS"
 FILING_FLAG = "CARE_DRIVE_FILING_ENABLED"
+DEFAULT_QUEUE_PATH = Path("/opt/MoonieXHQ/Work/MoonieXCare/drive-queue.jsonl")
+MAX_QUEUE_ATTEMPTS = 3
 FOLDER_MIME = "application/vnd.google-apps.folder"
 ALLOWED_KINDS = ("media", "payment")
 KIND_SUBFOLDER = {"media": "Media", "payment": "Payments"}
@@ -385,6 +391,77 @@ def file_care_media(
     }
 
 
+def _ensure_private_file(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _atomic_write_queue(path: Path, jobs: list[dict[str, Any]]) -> None:
+    _ensure_private_file(path)
+    fd, tmp_name = tempfile.mkstemp(prefix=".drive-q-", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for job in jobs:
+                fh.write(json.dumps(job, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def enqueue_care_media(
+    *,
+    customer_id: str,
+    display_name: str | None,
+    paths: list[str | Path],
+    caller: str,
+    kind: str = "media",
+    queue_path: Path = DEFAULT_QUEUE_PATH,
+) -> dict[str, Any]:
+    """Append a filing job to the private 0600 JSONL spool queue (zero Drive network I/O)."""
+    if caller not in ALLOWED_CALLERS:
+        raise FilingError(f"caller {caller!r} denied; only {ALLOWED_CALLERS} may write customer folders")
+    if kind not in ALLOWED_KINDS:
+        raise FilingError(f"unsupported kind {kind!r}; expected one of {ALLOWED_KINDS}")
+    valid_paths = [str(Path(p)) for p in (paths or ()) if Path(p).is_file() and not Path(p).is_symlink()]
+    if not valid_paths:
+        return {"ok": True, "queued": False, "count": 0, "caller": caller}
+    record = {
+        "queued_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "customer_id": str(customer_id or ""),
+        "display_name": str(display_name or ""),
+        "caller": caller,
+        "kind": kind,
+        "paths": valid_paths,
+        "attempts": 0,
+    }
+    qpath = Path(queue_path)
+    _ensure_private_file(qpath)
+    with qpath.open("a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            fh.flush()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    return {"ok": True, "queued": True, "count": len(valid_paths), "caller": caller}
+
+
 def maybe_file_care_media(
     *,
     customer_id: str,
@@ -394,35 +471,129 @@ def maybe_file_care_media(
     kind: str = "media",
     dry_run: bool = False,
     drive: DriveOps | None = None,
+    queue_path: Path | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> dict[str, Any] | None:
-    """Best-effort hook for care ingest and send paths, gated by CARE_DRIVE_FILING_ENABLED.
+    """Best-effort detached queue hook for care ingest and send paths, gated by CARE_DRIVE_FILING_ENABLED.
 
-    Off by default. Failures are swallowed and logged with caller, count, and error class only;
+    Off by default. Enqueues locally (no Drive network call in the send or read path).
+    Failures are swallowed and logged with caller, count, and error class only;
     customer display name, customer ID, local paths, and raw exception text never reach any log line.
     """
+    del dry_run, drive  # Uploads run asynchronously via drain_care_drive_queue().
     if not org_flags.on(FILING_FLAG):
         return None
-    items: list[FilingItem] = []
-    for raw in paths or ():
-        p = Path(raw)
-        if p.is_file() and not p.is_symlink():
-            items.append(FilingItem(local_path=p, kind=kind))
-    if not items:
+    valid_paths = [p for p in (paths or ()) if Path(p).is_file() and not Path(p).is_symlink()]
+    if not valid_paths:
         return None
     emit = log_fn if log_fn is not None else (lambda msg: print(msg, file=sys.stderr))
     try:
-        return file_care_media(
+        return enqueue_care_media(
             customer_id=customer_id,
             display_name=display_name,
-            items=items,
+            paths=valid_paths,
             caller=caller,
-            dry_run=dry_run,
-            drive=drive,
+            kind=kind,
+            queue_path=queue_path if queue_path is not None else DEFAULT_QUEUE_PATH,
         )
-    except Exception as exc:  # noqa: BLE001 -- Drive failure must never stop or delay a reply
-        emit(f"care_drive_file failed caller={caller} count={len(items)} err={type(exc).__name__}")
+    except Exception as exc:  # noqa: BLE001 -- Drive queue failure must never stop or delay a reply
+        emit(f"care_drive_queue failed caller={caller} count={len(valid_paths)} err={type(exc).__name__}")
         return None
+
+
+def drain_care_drive_queue(
+    *,
+    queue_path: Path = DEFAULT_QUEUE_PATH,
+    dry_run: bool = True,
+    drive: DriveOps | None = None,
+    customers_folder_id: str | None = None,
+    max_jobs: int = 20,
+    max_attempts: int = MAX_QUEUE_ATTEMPTS,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Process queued care Drive uploads outside the send/read path.
+
+    Pops up to `max_jobs` entries under flock, releases the lock before uploading,
+    and re-queues transient failures up to `max_attempts`. Logs zero customer PII.
+    """
+    qpath = Path(queue_path)
+    if not qpath.is_file():
+        return {"ok": True, "dry_run": dry_run, "processed": 0, "succeeded": 0, "requeued": 0, "dropped": 0}
+    emit = log_fn if log_fn is not None else (lambda msg: print(msg, file=sys.stderr))
+    lock_path = qpath.with_suffix(".lock")
+    _ensure_private_file(lock_path)
+    with lock_path.open("a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+        try:
+            raw_lines = [ln for ln in qpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            jobs: list[dict[str, Any]] = []
+            for ln in raw_lines:
+                try:
+                    parsed = json.loads(ln)
+                    if isinstance(parsed, dict):
+                        jobs.append(parsed)
+                except ValueError:
+                    emit("care_drive_queue dropped malformed_json")
+            batch = jobs[: max(0, int(max_jobs))]
+            rest = jobs[len(batch) :]
+            if not dry_run:
+                _atomic_write_queue(qpath, rest)
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+    succeeded = 0
+    retry_jobs: list[dict[str, Any]] = []
+    dropped = 0
+    for job in batch:
+        caller = str(job.get("caller") or "ingest")
+        kind = str(job.get("kind") or "media")
+        paths = [Path(p) for p in (job.get("paths") or []) if Path(p).is_file() and not Path(p).is_symlink()]
+        if not paths:
+            dropped += 1
+            emit(f"care_drive_queue dropped caller={caller} count=0 err=missing_files")
+            continue
+        items = [FilingItem(local_path=p, kind=kind) for p in paths]
+        try:
+            res = file_care_media(
+                customer_id=str(job.get("customer_id") or ""),
+                display_name=str(job.get("display_name") or "") or None,
+                items=items,
+                caller=caller,
+                dry_run=dry_run,
+                drive=drive,
+                customers_folder_id=customers_folder_id,
+            )
+            if res.get("ok"):
+                succeeded += 1
+            else:
+                raise RuntimeError("filing_incomplete")
+        except Exception as exc:  # noqa: BLE001 -- drain continues cleanly
+            attempts = int(job.get("attempts") or 0) + 1
+            if not dry_run and attempts < max_attempts:
+                retry_jobs.append({**job, "attempts": attempts})
+                emit(f"care_drive_queue retry caller={caller} count={len(items)} attempt={attempts} err={type(exc).__name__}")
+            else:
+                dropped += 1
+                emit(f"care_drive_queue dropped caller={caller} count={len(items)} attempt={attempts} err={type(exc).__name__}")
+
+    if retry_jobs and not dry_run:
+        with lock_path.open("a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                cur_lines = [ln for ln in qpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                cur_jobs = [json.loads(ln) for ln in cur_lines]
+                _atomic_write_queue(qpath, retry_jobs + cur_jobs)
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+
+    return {
+        "ok": dropped == 0 and len(retry_jobs) == 0,
+        "dry_run": dry_run,
+        "processed": len(batch),
+        "succeeded": succeeded,
+        "requeued": len(retry_jobs),
+        "dropped": dropped,
+    }
 
 
 def parse_row_json(row: dict[str, Any], default_kind: str = "media") -> tuple[str, str, list[FilingItem]]:
@@ -453,9 +624,20 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--file", dest="files", action="append", default=[], help="Local media file path (repeatable)")
     ap.add_argument("--caller", choices=ALLOWED_CALLERS, default="ingest", help="Authorized writer (care_send or ingest)")
     ap.add_argument("--customers-folder-id", default=None, help="Override PROJECT/MOONIEX/CUSTOMERS Drive folder id")
+    ap.add_argument("--drain-queue", action="store_true", help="Drain detached care Drive queue outside send/read path")
+    ap.add_argument("--queue-path", type=Path, default=DEFAULT_QUEUE_PATH, help="Path to detached JSONL spool queue")
     ap.add_argument("--dry-run", action="store_true", default=True, help="Plan only; do not write to Drive (default)")
     ap.add_argument("--go", action="store_true", help="Actually create missing folders and upload (overrides --dry-run)")
     args = ap.parse_args(argv)
+
+    if args.drain_queue:
+        report = drain_care_drive_queue(
+            queue_path=args.queue_path,
+            dry_run=not args.go,
+            customers_folder_id=args.customers_folder_id,
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("ok") else 1
 
     if args.row_json:
         raw = sys.stdin.read() if args.row_json == "-" else Path(args.row_json).read_text(encoding="utf-8")
