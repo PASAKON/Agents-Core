@@ -169,3 +169,16 @@ def test_install_script_dry_run_apply_and_rollback(tmp_path: Path) -> None:
     assert not (systemd_dir / "org-care-drive-drain.timer").exists()
     assert qfile.is_file()
     assert "disable --now org-care-drive-drain.timer" in fake_log.read_text(encoding="utf-8")
+
+
+def test_queue_never_changes_the_mode_of_an_existing_folder(tmp_path):
+    """MoonieXCare/ is shared with the COS user; closing it to 0700 would lock that user out."""
+    from tools import care_drive_file as cdf
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    cdf._ensure_private_file(shared / "drive-queue.jsonl")
+    assert shared.stat().st_mode & 0o777 == 0o755
+    assert (shared / "drive-queue.jsonl").stat().st_mode & 0o777 == 0o600
+    assert cdf.DEFAULT_QUEUE_PATH.parent.name == "state"

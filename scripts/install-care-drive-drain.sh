@@ -30,7 +30,7 @@ esac
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 ORG_FLAGS_DIR="${ORG_FLAGS_DIR:-/etc/org-flags}"
-QUEUE_PATH="${QUEUE_PATH:-/opt/MoonieXHQ/Work/MoonieXCare/drive-queue.jsonl}"
+QUEUE_PATH="${QUEUE_PATH:-/opt/MoonieXHQ/Work/MoonieXCare/state/drive-queue.jsonl}"
 SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 PYTHON_BIN="${PYTHON_BIN:-$REPO_ROOT/.venv/bin/python}"
 if [ ! -x "$PYTHON_BIN" ]; then
