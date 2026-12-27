@@ -1742,6 +1742,16 @@ class BrowserSender:
                 self.outbox.mark_failed(row_id, err_reason)
                 return "failed_unconfirmed"
             self.outbox.mark_sent(row_id)
+            file_paths = [it["file_path"] for it in items if it.get("type") == "image" and it.get("file_path")]
+            if file_paths:
+                from tools.care_drive_file import maybe_file_care_media
+
+                maybe_file_care_media(
+                    customer_id=str(row.get("recipient_id") or ""),
+                    display_name=str(row.get("recipient_display_name") or row.get("display_name") or "") or None,
+                    paths=file_paths,
+                    caller="care_send",
+                )
             return "sent_browser"
 
         assert texts is not None
