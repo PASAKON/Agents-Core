@@ -751,6 +751,14 @@ class FlowBrowser:
     ) -> list[str]:
         """Ping flow.google.com page tabs before connect_over_cdp; activate frozen ones (never close)."""
         import urllib.request
+        if ping_fn is None:
+            # Outside _answers: a missing module must not look like "every tab is frozen".
+            try:
+                from tools import flow_tabs_health
+            except ImportError as exc:
+                _log(f"flow tab health pre-check skipped: {exc}")
+                self._unresponsive_tab_ids = []
+                return []
         base = str(self.cdp_url or CDP).rstrip("/")
 
         def _default_list():
@@ -758,7 +766,6 @@ class FlowBrowser:
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
 
         def _default_ping(ws_url: str, timeout: float):
-            from tools import flow_tabs_health
             return flow_tabs_health.ping(ws_url, timeout)
 
         def _default_activate(tab_id: str) -> None:
