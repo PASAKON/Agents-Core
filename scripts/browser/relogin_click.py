@@ -32,6 +32,30 @@ def where(pg):
     return f"{m.group(1) if m else '?'}{path}{'#' + frag if frag else ''} · {pg.title()[:60]}"
 
 
+def wake_page(pg) -> None:
+    """Wake a stalled/backgrounded Chrome tab before waiting or clicking.
+
+    Playwright's sync CDPSession.send() has no per-call timeout parameter; each
+    command is wrapped in try/except so a failure never aborts login detection.
+    """
+    cdp = None
+    try:
+        cdp = pg.context.new_cdp_session(pg)
+    except Exception:
+        return
+    try:
+        for method in ("Page.enable", "Runtime.runIfWaitingForDebugger", "Page.bringToFront"):
+            try:
+                cdp.send(method)
+            except Exception:
+                pass  # best-effort: never abort login check on one wake failure
+    finally:
+        try:
+            cdp.detach()
+        except Exception:
+            pass
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
@@ -57,6 +81,7 @@ def main():
         if not pages:
             print(f"NO TAB for {host} on :{port}"); return 2
         pg = pages[0]
+        wake_page(pg)
         pg.wait_for_timeout(3000)  # an SPA may flash its login route while refreshing the token
         if not login_re.search(pg.url):
             print(f"SIGNED IN already · {where(pg)}"); return 0
