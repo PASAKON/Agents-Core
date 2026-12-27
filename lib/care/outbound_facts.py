@@ -336,6 +336,42 @@ class OutboundFactsBlockedError(ValueError):
         super().__init__(f"outbound_facts_blocked:{','.join(self.reasons)}")
 
 
+def notify_enqueue_blocked(
+    site: str,
+    exc: OutboundFactsBlockedError,
+    *,
+    outbox: Any = None,
+    notify_fn: Any = None,
+    dedupe_key: str | None = None,
+    coo_box: str | None = None,
+) -> bool:
+    """Notify COS once per blocked enqueue (site, channel, sanitized reason only; zero customer text)."""
+    if outbox is not None and dedupe_key:
+        try:
+            if not outbox.set_flag_once(f"outbound_facts_enqueue_alerted:{dedupe_key}", "1"):
+                return False
+        except Exception:  # noqa: BLE001 -- minimal DBs may omit care_state
+            pass
+    reasons_str = ",".join(exc.reasons) or "unknown"
+    body = f"outbound_facts blocked at enqueue site={site} channel={exc.channel} reasons={reasons_str}"
+    try:
+        if notify_fn is not None:
+            notify_fn(body)
+        elif outbox is not None and getattr(outbox, "notify_fn", None) is not None:
+            outbox.notify_fn(body)
+        else:
+            from tools import care_outbox
+
+            if coo_box:
+                care_outbox._letter_to_cos("outbound_facts blocked", body, "blocker", coo_box)
+            else:
+                care_outbox._letter_to_cos("outbound_facts blocked", body, "blocker")
+        return True
+    except Exception as nexc:  # noqa: BLE001 -- never fail a turn due to alert delivery
+        _LOG.warning("outbound_facts enqueue notify failed site=%s err=%s", site, type(nexc).__name__)
+        return False
+
+
 def is_human_author(author: str | None) -> bool:
     """True for replies written directly by the CEO or COS (logged, never blocked)."""
     return str(author or "").strip().lower() in _HUMAN_AUTHORS
