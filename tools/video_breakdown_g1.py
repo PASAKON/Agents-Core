@@ -535,6 +535,211 @@ def render_shot_summary_tsv(
     return "\n".join(lines) + "\n"
 
 
+def _fuzzy_cluster_count(texts: list[str], sim_thresh: float = 0.8) -> int:
+    """Count distinct text clusters under SequenceMatcher >= sim_thresh (ignores 1-char OCR jitter)."""
+    reps: list[str] = []
+    for raw in texts:
+        nt = _thai_norm(raw)
+        if not nt:
+            continue
+        if not any(difflib.SequenceMatcher(None, nt, r).ratio() >= sim_thresh for r in reps):
+            reps.append(nt)
+    return len(reps)
+
+
+def detect_subtitle_band(
+    ocr_boxes: list[dict[str, Any]],
+    *,
+    n_bins: int = 20,
+    min_conf: float = 0.3,
+    repeat_ratio: float = 0.6,
+    merge_sim: float = 0.8,
+    neighbor_frac: float = 0.45,
+) -> dict[str, Any]:
+    """Automatically detect the subtitle vertical band [y_min, y_max] (0..1) from 2 fps OCR boxes.
+
+    Zero hardcoded coordinates: scores every vertical bin purely from the clip's own boxes:
+      - Drops boxes with conf < min_conf and static HUD strings repeating in > repeat_ratio of frames.
+      - Groups near-identical consecutive strings (sim >= merge_sim) so 1-char OCR jitter on a
+        watermark/disclaimer does NOT count as changing text.
+      - Rewards bins with repeated text changes across the clip, readable hold duration (~1s+),
+        letter content (alpha/Thai chars rather than pure numeric price ticks), and reasonable width.
+      - Merges contiguous neighbor bins scoring >= neighbor_frac * peak_score.
+    """
+    if not ocr_boxes:
+        return {"band": None, "peak_bin": None, "n_frames": 0, "bins": [], "text": []}
+
+    valid = [
+        b for b in ocr_boxes
+        if float(b.get("conf", 1.0)) >= min_conf
+        and str(b.get("text") or "").strip()
+        and isinstance(b.get("box"), list)
+        and len(b["box"]) == 4
+    ]
+    if not valid:
+        return {"band": None, "peak_bin": None, "n_frames": 0, "bins": [], "text": []}
+
+    all_ts = sorted({round(float(b["t"]), 3) for b in valid})
+    n_frames = len(all_ts)
+    if len(all_ts) >= 2:
+        diffs = [round(b - a, 3) for a, b in zip(all_ts, all_ts[1:]) if b > a]
+        frame_dt = sorted(diffs)[len(diffs) // 2] if diffs else 0.5
+    else:
+        frame_dt = 0.5
+
+    # Step 1: Identify static HUD/watermark strings repeating > repeat_ratio of sampled frames (fuzzy).
+    hud_clusters: list[tuple[str, set[str], set[float]]] = []
+    for b in valid:
+        raw = str(b["text"]).strip()
+        nt = _thai_norm(raw)
+        if len(nt) < 2:
+            continue
+        t = round(float(b["t"]), 3)
+        placed = False
+        for rep, members, ts_set in hud_clusters:
+            if difflib.SequenceMatcher(None, nt, rep).ratio() >= merge_sim:
+                members.add(raw)
+                ts_set.add(t)
+                placed = True
+                break
+        if not placed:
+            hud_clusters.append((nt, {raw}, {t}))
+    static_texts: set[str] = set()
+    for _rep, members, ts_set in hud_clusters:
+        if n_frames >= 3 and len(ts_set) > repeat_ratio * n_frames:
+            static_texts.update(members)
+
+    # Step 2: Populate vertical row bins (excluding static HUD boxes).
+    by_bin_frame: list[dict[float, list[dict[str, Any]]]] = [{} for _ in range(n_bins)]
+    for b in valid:
+        raw = str(b["text"]).strip()
+        if raw in static_texts:
+            continue
+        x0, y0, x1, y1 = (float(v) for v in b["box"])
+        yc = max(0.0, min(0.9999, 0.5 * (y0 + y1)))
+        bi = min(n_bins - 1, max(0, int(yc * n_bins)))
+        t = round(float(b["t"]), 3)
+        by_bin_frame[bi].setdefault(t, []).append(b)
+
+    bin_stats: list[dict[str, Any]] = []
+    for bi in range(n_bins):
+        fmap = by_bin_frame[bi]
+        y0_b = round(bi / n_bins, 3)
+        y1_b = round((bi + 1) / n_bins, 3)
+        if not fmap:
+            bin_stats.append({
+                "bin": bi, "y0": y0_b, "y1": y1_b, "presence": 0.0,
+                "unique_clusters": 0, "change_events": 0, "avg_hold_s": 0.0,
+                "mean_width": 0.0, "alpha_ratio": 0.0, "score": 0.0,
+            })
+            continue
+        frame_texts: list[tuple[float, str]] = []
+        widths: list[float] = []
+        alpha_n = total_n = 0
+        for t in sorted(fmap):
+            items = sorted(fmap[t], key=lambda q: (round(float(q["box"][1]), 2), float(q["box"][0])))
+            joined = " ".join(str(q["text"]).strip() for q in items)
+            frame_texts.append((t, joined))
+            span_w = max(float(q["box"][2]) for q in items) - min(float(q["box"][0]) for q in items)
+            widths.append(max(0.0, min(1.0, span_w)))
+            for ch in joined:
+                if not ch.isspace():
+                    total_n += 1
+                    if ch.isalpha():
+                        alpha_n += 1
+
+        # Count transitions across consecutive frames in this bin (fuzzy sim < merge_sim)
+        runs = 1
+        transitions = 0
+        prev_n = _thai_norm(frame_texts[0][1])
+        for _t, txt in frame_texts[1:]:
+            cur_n = _thai_norm(txt)
+            if cur_n and prev_n and difflib.SequenceMatcher(None, prev_n, cur_n).ratio() >= merge_sim:
+                continue
+            runs += 1
+            transitions += 1
+            prev_n = cur_n
+
+        uniq = _fuzzy_cluster_count([txt for _t, txt in frame_texts], sim_thresh=merge_sim)
+        avg_hold_s = (len(frame_texts) * frame_dt) / max(1, runs)
+        mean_w = sum(widths) / len(widths)
+        alpha_ratio = alpha_n / total_n if total_n else 0.0
+        presence = len(frame_texts) / max(1, n_frames)
+
+        if uniq < 2 or transitions < 1:
+            score = 0.0
+        else:
+            # Rewards frequent sentence/line changes with readable hold (>=0.8s), letter text, width.
+            hold_factor = min(1.0, avg_hold_s / 0.8)
+            width_factor = min(1.0, mean_w / 0.25)
+            score = round(transitions * hold_factor * width_factor * alpha_ratio, 3)
+
+        bin_stats.append({
+            "bin": bi, "y0": y0_b, "y1": y1_b,
+            "presence": round(presence, 3),
+            "unique_clusters": uniq,
+            "change_events": transitions,
+            "avg_hold_s": round(avg_hold_s, 3),
+            "mean_width": round(mean_w, 3),
+            "alpha_ratio": round(alpha_ratio, 3),
+            "score": score,
+        })
+
+    peak = max(bin_stats, key=lambda s: s["score"])
+    if peak["score"] <= 0.0:
+        return {"band": None, "peak_bin": None, "n_frames": n_frames, "bins": bin_stats, "text": []}
+
+    p_idx = peak["bin"]
+    thresh = neighbor_frac * peak["score"]
+    lo = hi = p_idx
+    while lo > 0 and bin_stats[lo - 1]["score"] >= thresh:
+        lo -= 1
+    while hi < n_bins - 1 and bin_stats[hi + 1]["score"] >= thresh:
+        hi += 1
+    band = [round(lo / n_bins, 3), round((hi + 1) / n_bins, 3)]
+
+    # Step 3: Extract merged timed subtitle segments from boxes inside [band[0], band[1]].
+    per_t: dict[float, list[dict[str, Any]]] = {}
+    for b in valid:
+        raw = str(b["text"]).strip()
+        if raw in static_texts:
+            continue
+        _x0, y0, _x1, y1 = (float(v) for v in b["box"])
+        yc = 0.5 * (y0 + y1)
+        if band[0] <= yc <= band[1]:
+            per_t.setdefault(round(float(b["t"]), 3), []).append(b)
+
+    raw_segs: list[dict[str, Any]] = []
+    for t in sorted(per_t):
+        items = sorted(per_t[t], key=lambda q: (round(float(q["box"][1]), 2), float(q["box"][0])))
+        joined = " ".join(str(q["text"]).strip() for q in items if str(q["text"]).strip())
+        if joined:
+            raw_segs.append({"start_s": t, "end_s": round(t + frame_dt, 3), "text": joined})
+
+    merged: list[dict[str, Any]] = []
+    for item in raw_segs:
+        if merged:
+            prev_n = _thai_norm(merged[-1]["text"])
+            cur_n = _thai_norm(item["text"])
+            gap = item["start_s"] - merged[-1]["end_s"]
+            if gap <= frame_dt * 1.1 and prev_n and cur_n and difflib.SequenceMatcher(None, prev_n, cur_n).ratio() >= merge_sim:
+                merged[-1]["end_s"] = item["end_s"]
+                if len(item["text"]) > len(merged[-1]["text"]):
+                    merged[-1]["text"] = item["text"]
+                continue
+        merged.append(dict(item))
+
+    return {
+        "band": band,
+        "peak_bin": p_idx,
+        "n_frames": n_frames,
+        "frame_dt_s": frame_dt,
+        "static_hud_dropped": len(static_texts),
+        "bins": bin_stats,
+        "text": merged,
+    }
+
+
 def render_per_second_tsv(record: dict[str, Any]) -> str:
     """Pure-code per-second timeline TSV for CGO retention alignment (zero AI calls).
 
@@ -935,6 +1140,12 @@ def _cli(argv: list[str] | None = None) -> int:
     p_ss.add_argument("--raw-text", action="store_true", help="Disable repeating HUD/watermark OCR cleanup")
     p_ss.add_argument("--out", type=Path)
 
+    p_sb = sub.add_parser("subtitle-band", help="Auto-detect subtitle band from 2 fps <clip>.ocr.json (zero GPU)")
+    p_sb.add_argument("--ocr", type=Path, required=True)
+    p_sb.add_argument("--out", type=Path)
+    p_sb.add_argument("--n-bins", type=int, default=20)
+    p_sb.add_argument("--min-conf", type=float, default=0.3)
+
     args = ap.parse_args(argv)
     if args.cmd in ("normalize", "reencode"):
         args.dst.parent.mkdir(parents=True, exist_ok=True)
@@ -991,6 +1202,15 @@ def _cli(argv: list[str] | None = None) -> int:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(tsv, encoding="utf-8")
         sys.stdout.write(tsv)
+        return 0
+    if args.cmd == "subtitle-band":
+        boxes = json.loads(args.ocr.read_text(encoding="utf-8"))
+        res = detect_subtitle_band(boxes, n_bins=args.n_bins, min_conf=args.min_conf)
+        out_txt = json.dumps(res, ensure_ascii=False, indent=2) + "\n"
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(out_txt, encoding="utf-8")
+        sys.stdout.write(out_txt)
         return 0
     return 2
 

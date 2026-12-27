@@ -230,3 +230,39 @@ def test_clean_ocr_text_and_shot_summary_tsv():
     assert "black" not in rows[1]
     assert "เฉลยความจริงเรื่องรีเบต" in rows[1]
     assert "พอร์ตแตกเคลมไม่ได้" in rows[2]
+
+
+@pytest.mark.parametrize("sub_y0,sub_y1", [(0.70, 0.78), (0.18, 0.26)])
+def test_detect_subtitle_band_is_data_driven_not_hardcoded(sub_y0: float, sub_y1: float):
+    """Same detector locates subtitles whether placed low (0.70-0.78) or high (0.18-0.26),
+    ignoring jittery static watermarks, disclaimers, and narrow changing numeric chart ticks."""
+    subs = [
+        "เฉลยความจริงเรื่องรีเบต",
+        "พอร์ตแตกเคลมไม่ได้",
+        "กดปุ๊บโบรกหักสเปรดทันที",
+        "ได้หรือเสียพาร์ทเนอร์ก็ได้",
+        "ทำไมมึงไม่ได้สักบาท",
+    ]
+    wm_variants = ["BLACK LI0ULBIT", "BLACK LIOULBITV", "BLACK LIOUIBIT", "BLACK LIOULBITX"]
+    boxes = []
+    # 20 frames at 2 fps (0.0 .. 9.5 s): each subtitle holds for 2.0 s (4 frames).
+    for i in range(20):
+        t = round(i * 0.5, 3)
+        # Static watermark with 1-char OCR jitter near top edge
+        boxes.append({"t": t, "box": [0.05, 0.04, 0.35, 0.08], "text": wm_variants[i % len(wm_variants)], "conf": 0.9})
+        # Static disclaimer near bottom edge
+        boxes.append({"t": t, "box": [0.05, 0.92, 0.95, 0.96], "text": "เนื้อหาเพื่อการศึกษาไม่ใช่คำแนะนำการลงทุน", "conf": 0.9})
+        # Fast-changing narrow numeric MT5 chart tick in the middle
+        boxes.append({"t": t, "box": [0.80, 0.45, 0.92, 0.49], "text": f"{2518.10 + i * 0.13:.2f}", "conf": 0.9})
+        # Real changing Thai subtitle placed at parameterized y band
+        boxes.append({"t": t, "box": [0.10, sub_y0, 0.90, sub_y1], "text": subs[i // 4], "conf": 0.95})
+
+    res = g1.detect_subtitle_band(boxes)
+    assert res["band"] is not None
+    by0, by1 = res["band"]
+    sub_mid = 0.5 * (sub_y0 + sub_y1)
+    assert by0 <= sub_mid <= by1
+    assert [s["text"] for s in res["text"]] == subs
+    assert [(s["start_s"], s["end_s"]) for s in res["text"]] == [
+        (0.0, 2.0), (2.0, 4.0), (4.0, 6.0), (6.0, 8.0), (8.0, 10.0),
+    ]
