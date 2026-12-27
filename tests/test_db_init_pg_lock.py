@@ -63,7 +63,7 @@ def _complete_catalog():
         relations |= {n.lower() for n in re.findall(r"(?i)IF NOT EXISTS\s+(\w+)", script)}
     columns = {("tasks", c) for c, _ in db_mod._MIGRATION_COLUMNS}
     columns |= {("c_level_sessions", c) for c, _ in db_mod._C_LEVEL_SESSION_MIGRATION}
-    columns |= {("hosts", c) for c, _ in db_mod._HOSTS_MIGRATION + db_mod._HOSTS_JOIN_MIGRATION}
+    columns |= {("hosts", c) for c, _ in db_mod._HOSTS_MIGRATION + db_mod._HOSTS_JOIN_MIGRATION + db_mod._HOSTS_TOTALS_MIGRATION}
     columns |= {("letters", c) for c, _ in db_mod._LETTERS_MIGRATION}
     columns |= {("live_sessions", c) for c, _ in db_mod._LIVE_SESSIONS_MIGRATION}
     columns |= {("projects", c) for c, _ in db_mod._PROJECTS_MIGRATION}

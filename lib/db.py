@@ -375,6 +375,14 @@ _HOSTS_JOIN_MIGRATION = [
     ("approved_at", "TEXT"),
 ]
 
+# Host sensor totals for Phase 3 host strip & router parity (PR #1245 follow-up).
+# Separate list so `_HOSTS_MIGRATION` keeps naming exactly its own 3 columns (test_h1_node_probe.py).
+_HOSTS_TOTALS_MIGRATION = [
+    ("ram_total_gb", "REAL"),
+    ("disk_total_gb", "REAL"),
+    ("cpu_pct", "REAL"),
+]
+
 # letters.from_host (W2.4): which host (config/hosts.yaml key) sent the letter.
 # On a shared ledger every host's watchdog sees every pending letter; retrying
 # only the ones it sent keeps two boxes from both dialling deliver_letter for
@@ -797,7 +805,7 @@ def _pg_schema_current(conn) -> bool:
         return False
     wanted = {"tasks": _MIGRATION_COLUMNS,
               "c_level_sessions": _C_LEVEL_SESSION_MIGRATION,
-              "hosts": _HOSTS_MIGRATION + _HOSTS_JOIN_MIGRATION,
+              "hosts": _HOSTS_MIGRATION + _HOSTS_JOIN_MIGRATION + _HOSTS_TOTALS_MIGRATION,
               "letters": _LETTERS_MIGRATION,
               "live_sessions": _LIVE_SESSIONS_MIGRATION,
               "projects": _PROJECTS_MIGRATION,
@@ -867,7 +875,7 @@ def _create_and_migrate(conn, *, is_pg: bool) -> None:
                 f"ALTER TABLE c_level_sessions ADD COLUMN {col} {coltype}")
     hosts_existing = {r["name"] for r in conn.execute(
         "PRAGMA table_info(hosts)").fetchall()}
-    for col, coltype in _HOSTS_MIGRATION + _HOSTS_JOIN_MIGRATION:
+    for col, coltype in _HOSTS_MIGRATION + _HOSTS_JOIN_MIGRATION + _HOSTS_TOTALS_MIGRATION:
         if col not in hosts_existing:
             conn.execute(f"ALTER TABLE hosts ADD COLUMN {col} {coltype}")
     letters_existing = {r["name"] for r in conn.execute(
@@ -1522,8 +1530,15 @@ _HOST_COLUMNS = {
     "os", "hq_root", "agents_root", "provides", "max_workers", "status",
     "probed_at", "free_gb", "ram_free_gb", "running", "version",
     "cpus", "load_per_core", "runners", "pubkey", "config_json", "deploy_pubkey",
-    "approved_at",
+    "approved_at", "ram_total_gb", "disk_total_gb", "cpu_pct",
 }
+
+
+def host_table_columns() -> set[str]:
+    """Return the column names currently present on `hosts` (SQLite and Postgres)."""
+    with get_conn() as conn:
+        rows = conn.execute("PRAGMA table_info(hosts)").fetchall()
+    return {str(r["name"]) for r in rows}
 
 
 def upsert_host(host: str, **fields) -> None:
