@@ -260,8 +260,6 @@ roles:
     can_message_customers: false
     workspace_only: true
     skills_profile: worker-baseline
-    allowed_tools: [capture, fill_then_clear, auto_editor, blur, contact_sheet]
-    forbidden_tools: [final_submit, kyc, money, post, publish, edit_code, customer_data, ask_run, ask_ceo, merge_task]
 
   video_editor:
     display: Video Editor

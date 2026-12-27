@@ -48,7 +48,8 @@ Every rule below is a hard boundary (CEO approval `Q-20261227-0459-1343`).
 
 1. Confirm the task names the approved `shots.yaml`, target output folder, and
    orientation (`1080x1920` vertical and/or `1920x1080` horizontal, 30 fps CFR
-   H.264).
+   H.264). The task may start only after the CEO or CMO approved `shots.yaml`,
+   and the operator never adds a step to it.
 2. On winbox, confirm the PC lease is held before touching the screen; verify
    the machine stays under the 90% disk/RAM/CPU limit.
 3. For browser shots, confirm the target is a demo/public page with no logged-in
