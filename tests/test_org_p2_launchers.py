@@ -465,7 +465,7 @@ def test_spawn_ph_refusals(ph_dirs, monkeypatch, tmp_path):
     assert spawn_ph.refusal("Console") is None
     for bad in ("../x", "Console\n", "", "-x", "a" * 41, "has space"):
         assert "project must be" in spawn_ph.refusal(bad), repr(bad)
-    assert "COO writes it" in spawn_ph.refusal("Console", role_doc=tmp_path / "missing.md")
+    assert "COS writes it" in spawn_ph.refusal("Console", role_doc=tmp_path / "missing.md")
     monkeypatch.setenv("CXO_ROLE", PH)  # a Project Head cannot start one
     assert "only a C-level" in spawn_ph.refusal("Console")
     monkeypatch.setenv("CXO_ROLE", "cto")
