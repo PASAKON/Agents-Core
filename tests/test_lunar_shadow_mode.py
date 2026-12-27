@@ -592,3 +592,13 @@ def test_long_thread_is_bounded_before_the_paid_call(tmp_path: Path, monkeypatch
     assert seen["history"][-1]["text"].startswith("199")
     assert max(len(m["text"]) for m in seen["history"]) == sh.HISTORY_MAX_CHARS
     assert len(seen["inbound"]) == sh.INBOUND_MAX_CHARS
+
+
+@pytest.mark.parametrize(
+    ("until", "expected"),
+    [('until: "2099-01-01"', True), ('until: "2020-01-01"', False), ("", False), ("until: soon", False)],
+)
+def test_enabled_needs_an_end_date_that_has_not_passed(tmp_path: Path, until: str, expected: bool) -> None:
+    cfg = tmp_path / "care.yaml"
+    cfg.write_text(f"lunar_shadow:\n  enabled: true\n  {until}\n", encoding="utf-8")
+    assert sh.load_shadow_config(cfg).enabled is expected

@@ -132,6 +132,10 @@ def load_shadow_config(config_path: Path | None = None) -> LunarShadowConfig:
         if not isinstance(sec, dict):
             return LunarShadowConfig(enabled=False)
         enabled = sec.get("enabled") is True
+        if enabled:
+            # The CEO approves a trial with an end date: no date, or a past one, means OFF.
+            last_day = datetime.strptime(str(sec.get("until") or ""), "%Y-%m-%d").date()
+            enabled = datetime.now(timezone.utc).astimezone(BKK).date() <= last_day
         daily_cap = max(0.0, float(sec.get("daily_cap_usd", DEFAULT_DAILY_CAP_USD)))
         max_out = max(256, int(sec.get("max_output_tokens", DEFAULT_MAX_OUTPUT_TOKENS)))
         think = max(0, int(sec.get("thinking_budget", DEFAULT_THINKING_BUDGET)))

@@ -30,6 +30,7 @@ outbound_facts_gate:
   mode: log_only # log_only | enforce (default log_only; flip to enforce after reviewing logs)
 lunar_shadow:
   enabled: false                  # default OFF; flip only after CEO approves daily cost
+  until: "2027-01-04"             # last day it may run (Asia/Bangkok); no date or a past date = OFF
   daily_cap_usd: 0.25             # hard daily USD cap for shadow mode (Asia/Bangkok day)
   max_output_tokens: 4096         # matches production stateless replay
   thinking_budget: 512            # matches Arm B replay
