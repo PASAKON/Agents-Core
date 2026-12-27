@@ -47,7 +47,7 @@ def _exempt(payload: dict) -> bool:
     env = os.environ
     if env.get("CXO_SESSION") != "1" and env.get("CTO_SESSION") != "1":
         return True
-    if env.get("CXO_ROLE") == "coo":
+    if env.get("CXO_ROLE") in ("coo", "cos"):
         return True
     if env.get("WORKER_TASK_ID") or "/worktrees/" in str(payload.get("cwd") or ""):
         return True
