@@ -20,10 +20,10 @@ audience: [cto, cxo, browser_operator, devops_engineer, developer, tester]
 
 The relay streams a machine's own automation Chrome to the CEO's phone over
 CDP and never moves a session. The CEO fills a **mirrored form** (the page's
-fields and buttons drawn as phone controls) or taps the live screen; the vault
-saves the account behind Face ID. Your job is to put the right Chrome on the
+fields and buttons drawn as phone controls) or taps the live screen. The phone page
+has had no saved accounts (vault) and no Auto login since 27 Dec 2026. Your job is to put the right Chrome on the
 right port, name the pill, and get out of the way. Console docs: `docs/relay.md`
-(§1 targets, §6 vault, §7 form mirror + patterns).
+(§1 targets, §7 form mirror + patterns).
 
 Not for a CLI login (`claude auth login`, `gh auth login`, a device code):
 the relay serves only a Chrome page, and steering a CLI's own browser-open
@@ -64,13 +64,13 @@ dismisses it on the phone. Every new request also emails him as a reminder.
 ## 0. Who does what
 
 - **Rule (CEO 2026-10-01, IRON-RULES §60 — every session, new ones too):** a login
-  goes through a relay **request** and, after the first time, the CEO's **Auto login**
-  (a recorded login recipe, Face ID, pauses at the SMS/2FA code). On the Console host
+  goes through a relay **request**, and the CEO logs in by hand on his phone (the recorded
+  Auto login and the vault were removed: CEO 2026-12-27, Q-20261226-2202-5edc). On the Console host
   that holds the Chrome (Console checkout, `node scripts/relay-request.mjs …`):
   `open --port <n> [--home <id>] --account "<label>" --why "<clause>" --by <sid>` prints
   `rq-…`; `wait <rq-id> --timeout <s>` exits 0 only when the CEO pressed Done. The
   relay menu shows only Chromes with an open request, so a Chrome without one is
-  invisible to him. Docs: `docs/relay.md` §10 (requests) and §11 (recipes, pacing).
+  invisible to him. Docs: `docs/relay.md` §10 (requests).
   Each box runs its own Console: a winbox Chrome's request opens on winbox's Console over ssh
   (`cd /d C:\Users\passg\MoonieXHQ\Projects\MoonieX\Console && node scripts\relay-request.mjs open --port <n> …`).
   `--via winbox` from Contabo's Console fails ("no tunnel to winbox:<port> (RELAY_CDP_VIA)").
