@@ -1188,7 +1188,8 @@ _MANIFEST_SEQ_KEYS: tuple[str, ...] = ("shots", "segments", "scenes")
 _DISPLAY_TEXT_KEYS: frozenset[str] = frozenset({
     "text", "label", "title", "subtitle", "subhead", "headline", "content",
     "caption", "pill", "badge", "value", "unit", "note", "footer", "footer_text",
-    "cta", "equation", "header", "wordmark_extra", "disclaimer",
+    "cta", "equation", "header", "wordmark_extra", "disclaimer", "heading",
+    "kicker", "chip", "tag", "stat", "left", "right", "line1", "line2",
 })
 _NESTED_TEXT_CONTAINERS: frozenset[str] = frozenset({
     "lines", "items", "bullets", "cards", "bars", "rows", "columns", "series",
@@ -1196,12 +1197,25 @@ _NESTED_TEXT_CONTAINERS: frozenset[str] = frozenset({
     "elements", "children", "card", "banner", "callout",
 })
 _NON_DISPLAY_KEYS: frozenset[str] = frozenset({
-    "id", "shot_id", "segment_id", "layer", "mode", "clip", "src", "path", "file",
-    "font", "color", "hex", "accent_bar_hex", "accent_bar_size", "sha256", "md5",
-    "drive_id", "linked_card", "project", "episode", "resolution", "silent_reason",
-    "removed_assets_from_v2", "clips_used", "source_drive_ids",
+    "id", "shot_id", "segment_id", "scene_id", "shot_index", "layer", "mode",
+    "type", "kind", "style", "variant", "position", "align", "anchor", "slot",
+    "role", "class", "animation", "effect", "sfx", "bgm", "icon", "asset",
+    "image", "video", "clip", "src", "path", "file", "font", "font_family",
+    "font_weight", "color", "bg_color", "stroke_color", "hex", "accent_bar_hex",
+    "accent_bar_size", "sha256", "md5", "drive_id", "linked_card", "project",
+    "episode", "resolution", "silent_reason", "removed_assets_from_v2",
+    "clips_used", "source_drive_ids", "start", "end", "start_s", "end_s",
+    "t", "time", "ts", "dur", "duration", "duration_s",
 })
-_LINK_META_KEYS: tuple[str, ...] = ("shot_id", "id", "shot_index", "layer", "mode", "start", "end", "start_s", "end_s", "t", "time", "ts")
+_MEANINGFUL_TEXT_RE = re.compile(r"[0-9A-Za-z\u0E00-\u0E7F]")
+_LINK_META_KEYS: tuple[str, ...] = (
+    "shot_id", "segment_id", "scene_id", "shot_index", "layer", "mode",
+    "start", "end", "start_s", "end_s", "t", "time", "ts",
+)
+
+
+def _has_meaningful_text(text: str) -> bool:
+    return bool(_MEANINGFUL_TEXT_RE.search(text or ""))
 
 
 def _collect_link_meta(obj: dict[str, Any], inherited: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1217,6 +1231,7 @@ def _extract_text_entries(
     *,
     field_path: str = "",
     inherited_meta: dict[str, Any] | None = None,
+    in_text_container: bool = False,
 ) -> list[dict[str, Any]]:
     """Recursively extract ALL displayed text fields + nested containers (no break after first key)."""
     out: list[dict[str, Any]] = []
@@ -1230,7 +1245,9 @@ def _extract_text_entries(
     if isinstance(val, list):
         for idx, item in enumerate(val):
             p = f"{field_path}[{idx}]" if field_path else f"[{idx}]"
-            out.extend(_extract_text_entries(item, field_path=p, inherited_meta=inherited_meta))
+            out.extend(_extract_text_entries(
+                item, field_path=p, inherited_meta=inherited_meta, in_text_container=in_text_container,
+            ))
         return out
     if isinstance(val, dict):
         meta = _collect_link_meta(val, inherited_meta)
@@ -1238,17 +1255,25 @@ def _extract_text_entries(
             if k in _NON_DISPLAY_KEYS:
                 continue
             sub_path = f"{field_path}.{k}" if field_path else str(k)
-            if k in _DISPLAY_TEXT_KEYS:
-                out.extend(_extract_text_entries(v, field_path=sub_path, inherited_meta=meta))
-            elif k in _NESTED_TEXT_CONTAINERS or isinstance(v, (dict, list)):
+            if k in _DISPLAY_TEXT_KEYS or (in_text_container and isinstance(v, str)):
+                out.extend(_extract_text_entries(
+                    v, field_path=sub_path, inherited_meta=meta, in_text_container=True,
+                ))
+            elif k in _NESTED_TEXT_CONTAINERS:
+                out.extend(_extract_text_entries(
+                    v, field_path=sub_path, inherited_meta=meta, in_text_container=True,
+                ))
+            elif isinstance(v, (dict, list)):
                 if k not in ("aspect_ratio_locks", "brand_lock", "brand_lock_hud", "aspect_ratio_lock", "fixproof_timestamps"):
-                    out.extend(_extract_text_entries(v, field_path=sub_path, inherited_meta=meta))
+                    out.extend(_extract_text_entries(
+                        v, field_path=sub_path, inherited_meta=meta, in_text_container=in_text_container,
+                    ))
     return out
 
 
 def _extract_strings_from_value(val: Any) -> list[str]:
     """Backward-compatible helper returning all extracted displayed text strings."""
-    return [e["text"] for e in _extract_text_entries(val)]
+    return [e["text"] for e in _extract_text_entries(val, in_text_container=True)]
 
 
 def _parse_float_opt(val: Any) -> float | None:
@@ -1262,7 +1287,7 @@ def _parse_float_opt(val: Any) -> float | None:
 
 
 def _entry_has_linkage(meta: dict[str, Any]) -> bool:
-    if any(meta.get(k) not in (None, "") for k in ("shot_id", "id", "shot_index", "layer", "mode")):
+    if any(meta.get(k) not in (None, "") for k in ("shot_id", "segment_id", "scene_id", "shot_index", "layer", "mode")):
         return True
     if _parse_float_opt(meta.get("start")) is not None or _parse_float_opt(meta.get("start_s")) is not None:
         return True
@@ -1272,8 +1297,30 @@ def _entry_has_linkage(meta: dict[str, Any]) -> bool:
 
 
 def _entry_links_to_shot(meta: dict[str, Any], shot_idx: int, shot: dict[str, Any]) -> bool:
-    shot_ids = {str(shot[k]) for k in ("id", "shot_id", "segment_id") if shot.get(k) not in (None, "")}
-    entry_ids = {str(meta[k]) for k in ("id", "shot_id") if meta.get(k) not in (None, "")}
+    s0 = _parse_float_opt(shot.get("start"))
+    if s0 is None:
+        s0 = _parse_float_opt(shot.get("start_s"))
+    s1 = _parse_float_opt(shot.get("end"))
+    if s1 is None:
+        s1 = _parse_float_opt(shot.get("end_s"))
+    e0 = _parse_float_opt(meta.get("start"))
+    if e0 is None:
+        e0 = _parse_float_opt(meta.get("start_s"))
+    e1 = _parse_float_opt(meta.get("end"))
+    if e1 is None:
+        e1 = _parse_float_opt(meta.get("end_s"))
+    has_shot_span = s0 is not None and s1 is not None and s1 >= s0
+    has_entry_span = e0 is not None and e1 is not None and e1 > e0
+    if has_shot_span and has_entry_span:
+        return min(e1, s1) > max(e0, s0)
+    if has_shot_span:
+        pts = [_parse_float_opt(meta.get(tk)) for tk in ("t", "time", "ts")]
+        valid_pts = [tv for tv in pts if tv is not None]
+        if valid_pts:
+            return any(s0 <= tv <= s1 for tv in valid_pts)
+
+    shot_ids = {str(shot[k]) for k in ("id", "shot_id", "segment_id", "scene_id") if shot.get(k) not in (None, "")}
+    entry_ids = {str(meta[k]) for k in ("shot_id", "segment_id", "scene_id") if meta.get(k) not in (None, "")}
     if shot_ids and entry_ids and (shot_ids & entry_ids):
         return True
     if meta.get("shot_index") is not None:
@@ -1286,26 +1333,6 @@ def _entry_links_to_shot(meta: dict[str, Any], shot_idx: int, shot: dict[str, An
         return True
     if shot.get("mode") and meta.get("mode") and str(meta["mode"]) == str(shot["mode"]):
         return True
-    s0 = _parse_float_opt(shot.get("start"))
-    if s0 is None:
-        s0 = _parse_float_opt(shot.get("start_s"))
-    s1 = _parse_float_opt(shot.get("end"))
-    if s1 is None:
-        s1 = _parse_float_opt(shot.get("end_s"))
-    if s0 is not None and s1 is not None and s1 >= s0:
-        e0 = _parse_float_opt(meta.get("start"))
-        if e0 is None:
-            e0 = _parse_float_opt(meta.get("start_s"))
-        e1 = _parse_float_opt(meta.get("end"))
-        if e1 is None:
-            e1 = _parse_float_opt(meta.get("end_s"))
-        if e0 is not None and e1 is not None and e1 > e0:
-            if min(e1, s1) > max(e0, s0):
-                return True
-        for tk in ("t", "time", "ts"):
-            tv = _parse_float_opt(meta.get(tk))
-            if tv is not None and s0 <= tv <= s1:
-                return True
     return False
 
 
@@ -1347,7 +1374,7 @@ def extract_human_voice_texts(
         for k in _ON_SCREEN_KEYS:
             if k not in src:
                 continue
-            entries = _extract_text_entries(src[k], field_path=k)
+            entries = _extract_text_entries(src[k], field_path=k, in_text_container=True)
             if k in ("subtitles", "cues"):
                 subtitle_entries.extend(entries)
             else:
@@ -1411,9 +1438,12 @@ def _check_manifest_shot_coverage(
     if not manifest_key:
         return findings
 
-    has_any_linked = any(_entry_has_linkage(e["meta"]) for e in linked_entries)
-    has_any_unlinked = any(not _entry_has_linkage(e["meta"]) for e in linked_entries)
-    has_any_inline = any(bool(inline_by_shot.get((manifest_key, i))) for i in range(len(manifest_seq)))
+    has_any_linked = any(_entry_has_linkage(e["meta"]) and _has_meaningful_text(e["text"]) for e in linked_entries)
+    has_any_unlinked = any((not _entry_has_linkage(e["meta"])) or (not _has_meaningful_text(e["text"])) for e in linked_entries)
+    has_any_inline = any(
+        any(_has_meaningful_text(e["text"]) for e in (inline_by_shot.get((manifest_key, i)) or []))
+        for i in range(len(manifest_seq))
+    )
 
     if has_any_unlinked and not has_any_linked and not has_any_inline:
         findings.append(make_finding(
@@ -1456,8 +1486,12 @@ def _check_manifest_shot_coverage(
         if shot.get("requires_text") is False and len(reason) >= 3:
             continue
 
-        inline_ok = bool(inline_by_shot.get((manifest_key, idx)))
-        linked_ok = any(_entry_links_to_shot(e["meta"], idx, shot) for e in linked_entries if _entry_has_linkage(e["meta"]))
+        inline_ok = any(_has_meaningful_text(e["text"]) for e in (inline_by_shot.get((manifest_key, idx)) or []))
+        linked_ok = any(
+            _has_meaningful_text(e["text"]) and _entry_links_to_shot(e["meta"], idx, shot)
+            for e in linked_entries
+            if _entry_has_linkage(e["meta"])
+        )
         if not inline_ok and not linked_ok:
             findings.append(make_finding(
                 result="BLOCK",
@@ -1496,6 +1530,7 @@ def check_human_voice_text_gate(
     first_comment_text: str | None = None,
     mode: str = "social",
     require_on_screen_when_timeline: bool = True,
+    require_manifest_coverage: bool = True,
     forbid_public_links_and_codes: bool = True,
     repo_root: Path | None = None,
 ) -> list[dict[str, Any]]:
@@ -1530,7 +1565,7 @@ def check_human_voice_text_gate(
                 fix_action="Export all rendered on-screen strings (UTF-8) into timeline JSON before running QC.",
                 recheck="re-run video_qc.py --timeline <populated_timeline.json>",
             ))
-        elif isinstance(timeline, dict):
+        elif isinstance(timeline, dict) and require_manifest_coverage:
             top_entries = [
                 e for e in (buckets["on_screen_entries"] + buckets["subtitle_entries"])
                 if not any(str(e["path"]).startswith(f"{sk}[") for sk in _MANIFEST_SEQ_KEYS)
@@ -1881,6 +1916,7 @@ def evaluate_qc(
             first_comment_text=first_comment_text,
             mode=str(hv_meta.get("mode") or "social"),
             require_on_screen_when_timeline=bool(hv_meta.get("require_on_screen_texts_when_timeline", True)),
+            require_manifest_coverage=bool(hv_meta.get("require_manifest_coverage", False)),
             forbid_public_links_and_codes=bool(hv_meta.get("forbid_public_links_and_codes", True)),
         ))
 

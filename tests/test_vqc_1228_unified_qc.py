@@ -589,3 +589,54 @@ def test_human_voice_120_1_codex_regressions_and_positive_controls():
                 timeline_path=tf, rules_version="1.2.1", run_media_probes=False,
             )
             assert r["overall_status"] == "BLOCK", f"expected BLOCK on real V3 timeline {tf}"
+
+    # Hardening 1: custom arbitrary keys inside text containers (2-part split chip left/right/custom_kicker)
+    fcust = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={"pills": [{"left": "Cash 10k", "custom_split_right": "Bonus → 0"}]},
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(fcust) == "BLOCK"
+    assert any("→" in f["actual"] and "custom_split_right" in f["shot_or_layer"] for f in fcust if f["result"] == "BLOCK")
+
+    # Hardening 2: cue.id == 2 at [1.0, 2.0] MUST NOT falsely cover Shot 2 [2.5, 5.0]
+    fcue = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={
+            "shots": [
+                {"id": 1, "start": 0.0, "end": 2.5},
+                {"id": 2, "start": 2.5, "end": 5.0},
+            ],
+            "subtitles": [
+                {"id": 1, "start": 0.0, "end": 1.0, "text": "สวัสดี"},
+                {"id": 2, "start": 1.0, "end": 2.0, "text": "ครับ"},
+            ],
+        },
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(fcue) == "BLOCK"
+    assert any(f["shot_or_layer"] == "2" and f["time_range"] == [2.5, 5.0] for f in fcue if f["result"] == "BLOCK")
+
+    # Hardening 3: punctuation-only dummy placeholder "---" MUST NOT count as shot coverage
+    fdummy = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={"shots": [{"id": "S1", "start": 0.0, "end": 2.5, "text": "---"}]},
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(fdummy) == "BLOCK"
+
+    # Hardening 4: evaluate_qc wires require_manifest_coverage (1.2.1 enforces, 1.2.0 rolls back)
+    tl_uncov = {"shots": [{"id": 1}, {"id": 2}], "subtitles": ["ทดสอบ"]}
+    r_121 = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline=tl_uncov, rules_version="1.2.1", run_media_probes=False,
+    )
+    assert r_121["overall_status"] == "BLOCK"
+    r_120 = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline=tl_uncov, rules_version="1.2.0", run_media_probes=False,
+    )
+    assert r_120["overall_status"] == "PASS"
