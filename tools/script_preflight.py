@@ -223,22 +223,37 @@ def validate_caption_internal_tags(
     return violations
 
 
-def _scan_script_lines(
-    script_text: str,
-    channel_cfg: dict[str, Any],
+def _scan_text_block(
+    text: str,
+    *,
+    pronouns: list[str],
+    comp_pats: list[str],
     cfg: dict[str, Any],
-    banned_hook_phrases: list[str],
+    banned_hook_phrases: list[str] | None = None,
+    label: str = "script",
 ) -> list[Violation]:
     violations: list[Violation] = []
+    glyphs = [str(g) for g in (cfg.get("social_banned_glyphs") or []) if str(g)]
     ai_phrases = [str(p) for p in (cfg.get("global_banned_ai_phrases") or []) if str(p)]
     ai_regexes = [str(r) for r in (cfg.get("global_banned_ai_regex") or []) if str(r)]
-    pronouns = [str(p) for p in (channel_cfg.get("forbidden_pronouns") or []) if str(p)]
-    comp_pats = [str(r) for r in (channel_cfg.get("compliance_banned_patterns") or []) if str(r)]
+    link_pats = [str(r) for r in (cfg.get("public_banned_link_patterns") or []) if str(r)]
+    hooks = banned_hook_phrases or []
 
-    for lineno, line in enumerate(script_text.splitlines(), 1):
+    for lineno, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
         low = line.lower()
+
+        for glyph in glyphs:
+            if glyph in line:
+                violations.append(
+                    Violation(
+                        code=E_AI_SLOP,
+                        message=f"{label} contains banned social glyph: {glyph!r}",
+                        line=lineno,
+                        match=glyph,
+                    )
+                )
 
         for phrase in ai_phrases:
             if phrase.lower() in low:
@@ -263,12 +278,24 @@ def _scan_script_lines(
                     )
                 )
 
+        for rx in link_pats:
+            m = re.search(rx, line, flags=re.IGNORECASE)
+            if m:
+                violations.append(
+                    Violation(
+                        code=E_COMPLIANCE,
+                        message=f"public link/code ban (ALL_Rules_HumanVoice Rule 7) matching /{rx}/",
+                        line=lineno,
+                        match=m.group(0),
+                    )
+                )
+
         for pron in pronouns:
             if pron in line:
                 violations.append(
                     Violation(
                         code=E_VOICE_PRONOUN,
-                        message=f"forbidden pronoun/particle for channel: {pron!r}",
+                        message=f"forbidden pronoun/particle for {label}: {pron!r}",
                         line=lineno,
                         match=pron,
                     )
@@ -286,7 +313,7 @@ def _scan_script_lines(
                     )
                 )
 
-        for hook in banned_hook_phrases:
+        for hook in hooks:
             if hook.lower() in low:
                 violations.append(
                     Violation(
@@ -297,6 +324,49 @@ def _scan_script_lines(
                     )
                 )
 
+    return violations
+
+
+def _scan_script_lines(
+    script_text: str,
+    channel_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    banned_hook_phrases: list[str],
+) -> list[Violation]:
+    pronouns = [str(p) for p in (channel_cfg.get("forbidden_pronouns") or []) if str(p)]
+    comp_pats = [str(r) for r in (channel_cfg.get("compliance_banned_patterns") or []) if str(r)]
+    return _scan_text_block(
+        script_text,
+        pronouns=pronouns,
+        comp_pats=comp_pats,
+        cfg=cfg,
+        banned_hook_phrases=banned_hook_phrases,
+        label="script",
+    )
+
+
+def validate_caption_human_voice(
+    caption: str,
+    channel_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+) -> list[Violation]:
+    """Validate public caption for internal tags, 13 social glyphs, AI-slop, Rule 7 links, and caption pronouns."""
+    violations = validate_caption_internal_tags(caption, cfg=cfg)
+    cap_pronouns = [
+        str(p)
+        for p in (channel_cfg.get("caption_forbidden_pronouns") or channel_cfg.get("forbidden_pronouns") or [])
+        if str(p)
+    ]
+    comp_pats = [str(r) for r in (channel_cfg.get("compliance_banned_patterns") or []) if str(r)]
+    violations.extend(
+        _scan_text_block(
+            caption,
+            pronouns=cap_pronouns,
+            comp_pats=comp_pats,
+            cfg=cfg,
+            label="caption",
+        )
+    )
     return violations
 
 
@@ -456,9 +526,9 @@ def check_preflight(
                         )
                     )
 
-    # Optional public caption internal-tag leak check
+    # Optional public caption internal-tag + Human Voice + Rule 7 link + caption pronoun check
     if caption is not None:
-        violations.extend(validate_caption_internal_tags(caption, cfg=cfg))
+        violations.extend(validate_caption_human_voice(caption, channel_cfg, cfg))
 
     if violations:
         return PreflightResult(ok=False, channel=ch, violations=violations, receipt=None)

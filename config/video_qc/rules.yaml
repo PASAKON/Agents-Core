@@ -1,7 +1,7 @@
 # Unified Video QC Rule Registry (VQC-1228)
 # Zero-churn owner config: separate rule versions allow deterministic replay & 1-flag rollback.
 schema_version: "video_qc_rules.v1"
-default_rules_version: "1.1.0"
+default_rules_version: "1.2.0"
 
 versions:
   "1.0.0":
@@ -40,3 +40,16 @@ versions:
       DUPLICATE_ASSET_HASH: {scope: core, severity: REVIEW, enabled: true, owner: cmo, max_hamming: 3}
       AUDIO_TAIL_CLIP: {scope: core, severity: BLOCK, enabled: true, owner: cmo, tail_rms_block_db: -28.0}
       CAPTION_VARIANT_CONSISTENCY: {scope: channel, severity: REVIEW, enabled: true, owner: cmo}
+  "1.2.0":
+    description: "Wire #120 TH/EN Human Voice, 13 social glyphs, AI-slop, pronoun isolation & Rule 7 no-link gate."
+    inherits: "1.1.0"
+    rules:
+      HUMAN_VOICE_TEXT_GATE:
+        scope: core
+        severity: BLOCK
+        enabled: true
+        owner: cmo
+        mode: social
+        strict_warn: true
+        require_on_screen_texts_when_timeline: true
+        forbid_public_links_and_codes: true

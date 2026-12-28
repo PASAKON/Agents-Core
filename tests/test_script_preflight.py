@@ -318,3 +318,42 @@ def test_cmo_daily_grant_preflight_receipt_enforcement(tmp_path: Path):
         notify=lambda *a: True,
     )
     assert out["ok"] is True
+
+
+def test_human_voice_120_glyphs_pronouns_and_rule7_links(tmp_path: Path):
+    meta_bl = _write_meta(tmp_path / "meta_bl.json")
+    meta_mpk = _write_meta(
+        tmp_path / "meta_mpk.json",
+        dba_anchors={
+            "sighting_0_3s": "mpk_golf_rich_beanie",
+            "mid_ownership": "mpk_emblem",
+            "end_memory_beat": "mpk_catchphrase",
+        },
+    )
+    intel = _write_intel(tmp_path / "latest.yaml")
+
+    # 1. All 13 banned social glyphs caught in script AND caption
+    for glyph in ("—", "–", "…", "“", "”", "‘", "’", "«", "»", "·", "→", "←", "×"):
+        s = _write_script(tmp_path / "g.txt", f"ข้อความ {glyph} ทดสอบ")
+        r_s = sp.check_preflight(channel="black_liquidity", script_path=s, meta_path=meta_bl, latest_intel_path=intel, now=NOW)
+        assert not r_s.ok and sp.E_AI_SLOP in {v.code for v in r_s.violations}, f"missed glyph {glyph!r}"
+        s_ok = _write_script(tmp_path / "ok.txt", "ข้อความทดสอบปกติ")
+        r_c = sp.check_preflight(channel="black_liquidity", script_path=s_ok, meta_path=meta_bl, latest_intel_path=intel, caption=f"แคปชัน {glyph} เทสต์", now=NOW)
+        assert not r_c.ok and sp.E_AI_SLOP in {v.code for v in r_c.violations}, f"missed caption glyph {glyph!r}"
+
+    # 2. Pronoun isolation: BL allows กู/มึง in spoken script, BLOCKS in caption; MPK BLOCKS everywhere
+    bl_spoken = _write_script(tmp_path / "bl_ok.txt", "มึงไม่ได้โดนแฮ็ก กูเปิดหลักฐานให้ดู")
+    assert sp.check_preflight(channel="black_liquidity", script_path=bl_spoken, meta_path=meta_bl, latest_intel_path=intel, caption="ดูหลักฐานก่อนตัดสินใจ", now=NOW).ok
+    r_bl_cap = sp.check_preflight(channel="black_liquidity", script_path=bl_spoken, meta_path=meta_bl, latest_intel_path=intel, caption="มึงต้องดูคลิปนี้", now=NOW)
+    assert not r_bl_cap.ok and sp.E_VOICE_PRONOUN in {v.code for v in r_bl_cap.violations}
+    r_mpk_sp = sp.check_preflight(channel="mypasakon", script_path=bl_spoken, meta_path=meta_mpk, latest_intel_path=intel, now=NOW)
+    assert not r_mpk_sp.ok and sp.E_VOICE_PRONOUN in {v.code for v in r_mpk_sp.violations}
+
+    # 3. Rule 7 public link & partner-code ban (while admin DM line passes)
+    for bad in ("ดูที่ https://linktr.ee/mypasakon", "ใส่โค้ด MNVIP30", "ทัก www.example.com", "กรอก CodeXM ได้เลย"):
+        s_bad = _write_script(tmp_path / "l.txt", bad)
+        r = sp.check_preflight(channel="mypasakon", script_path=s_bad, meta_path=meta_mpk, latest_intel_path=intel, now=NOW)
+        assert not r.ok and sp.E_COMPLIANCE in {v.code for v in r.violations}, f"missed Rule 7: {bad!r}"
+    s_clean = _write_script(tmp_path / "clean.txt", "ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท")
+    assert sp.check_preflight(channel="mypasakon", script_path=s_clean, meta_path=meta_mpk, latest_intel_path=intel, caption="ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท", now=NOW).ok
+    assert sp.is_enforced_in_cmo_grant() is False
