@@ -886,7 +886,8 @@ def test_review2_3_shadow_read_updated_at_queued_and_old_far_side_unknown(monkey
 
 
 def test_review2_4_deliver_letter_timeout_covers_reload_worst_case():
-    worst_case = mesh.CONNECT_TIMEOUT_S + 20 + 60 + 20 + mesh.LETTER_WRITE_MARGIN_S
+    # Review 3: includes 20s reload lock wait + 20s inspect + 60s reload + 20s send.
+    worst_case = mesh.CONNECT_TIMEOUT_S + 20 + 20 + 60 + 20 + mesh.LETTER_WRITE_MARGIN_S
     assert mesh.VERB_TIMEOUT_S["deliver_letter"] >= worst_case
 
 
@@ -948,3 +949,106 @@ def test_review2_small_stuck_check_uses_single_agent_ls_and_inspects_only_runnin
     assert [c for c in calls if c[:2] == ("agent", "ls")] == [("agent", "ls", "--json")]
     assert [c for c in calls if c[:2] == ("agent", "inspect")] == [("agent", "inspect", aid_run)]
     assert len(alerts) == 1 and alerts[0][2] == aid_run
+
+
+def test_review3_reload_lock_S_T_holder_timeout_and_windows_msvcrt(monkeypatch, tmp_path):
+    import fcntl
+    import json
+    import sys
+    import threading
+    import types
+    from tools import paseo_ph
+
+    aid = "99999999-8888-7777-6666-555555555555"
+    monkeypatch.setattr(paseo_ph, "_RELOAD_LOCK_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(paseo_ph, "_RELOAD_LOCK_POLL_S", 0.02)
+    log = []
+    state = {"s": "closed"}
+
+    def fake_run(*a, **k):
+        v = a[1]
+        if v == "inspect":
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"Status": state["s"], "Id": aid}), stderr="")
+        if v == "reload":
+            log.append(f"reload:{state['s']}")
+            state["s"] = "idle"
+        if v == "send":
+            log.append("send")
+        return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+
+    # S: file lock cannot be obtained -> closed room MUST NOT reload or send; returns reload lock busy
+    locks_s = tmp_path / "locks_s"
+    locks_s.mkdir()
+    (locks_s / "project_head-11223344.paseo").write_text(aid, encoding="utf-8")
+    real_flock = fcntl.flock
+
+    def busy_flock(fd, op):
+        if op == fcntl.LOCK_EX or (op & fcntl.LOCK_NB):
+            raise OSError("busy")
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", busy_flock)
+    res_s = paseo_ph.wake_detail("11223344", "x", locks_dir=locks_s)
+    assert res_s["woke"] is False and res_s["reloaded"] is False
+    assert "reload lock busy" in (res_s["error"] or "")
+    assert log == []
+    monkeypatch.setattr(fcntl, "flock", real_flock)
+
+    # T: lock file cannot be opened (directory at lock path) -> idle room never raises and STILL sends
+    locks_t = tmp_path / "locks_t"
+    locks_t.mkdir()
+    (locks_t / "project_head-11223344.paseo").write_text(aid, encoding="utf-8")
+    (locks_t / f".reload-{aid}.lock").mkdir()
+    log.clear()
+    state["s"] = "idle"
+    res_t = paseo_ph.wake_detail("11223344", "x", locks_dir=locks_t)
+    assert res_t["woke"] is True and res_t["reloaded"] is False
+    assert log == ["send"]
+
+    # Holder keeps thread lock longer than limit: closed refuses reload/send; idle still sends
+    locks_h = tmp_path / "locks_h"
+    locks_h.mkdir()
+    (locks_h / "project_head-11223344.paseo").write_text(aid, encoding="utf-8")
+    tlk = paseo_ph._room_thread_lock(aid)
+    tlk.acquire()
+    try:
+        log.clear()
+        state["s"] = "closed"
+        r_closed = paseo_ph.wake_detail("11223344", "x", locks_dir=locks_h)
+        assert r_closed["woke"] is False and r_closed["reloaded"] is False
+        assert "reload lock busy" in (r_closed["error"] or "")
+        assert log == []
+
+        log.clear()
+        state["s"] = "idle"
+        r_idle = paseo_ph.wake_detail("11223344", "x", locks_dir=locks_h)
+        assert r_idle["woke"] is True and r_idle["reloaded"] is False
+        assert log == ["send"]
+    finally:
+        tlk.release()
+
+    # Windows branch with fake msvcrt whose locking raises OSError
+    fake_msvcrt = types.SimpleNamespace(
+        LK_NBLCK=2,
+        LK_UNLCK=0,
+        locking=lambda *_a, **_k: (_ for _ in ()).throw(OSError("win lock busy")),
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    monkeypatch.setattr(paseo_ph, "_is_nt", lambda: True)
+    locks_w = tmp_path / "locks_w"
+    locks_w.mkdir()
+    (locks_w / "project_head-11223344.paseo").write_text(aid, encoding="utf-8")
+    log.clear()
+    state["s"] = "closed"
+    r_win_closed = paseo_ph.wake_detail("11223344", "x", locks_dir=locks_w)
+    assert r_win_closed["woke"] is False and r_win_closed["reloaded"] is False
+    assert "reload lock busy" in (r_win_closed["error"] or "")
+    assert log == []
+
+    log.clear()
+    state["s"] = "idle"
+    r_win_idle = paseo_ph.wake_detail("11223344", "x", locks_dir=locks_w)
+    assert r_win_idle["woke"] is True and r_win_idle["reloaded"] is False
+    assert log == ["send"]

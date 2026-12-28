@@ -63,9 +63,10 @@ MAX_ATTEMPTS = 12
 # ledger and writes the letter: that part gets this margin. A letter whose
 # wake is slow is already on disk, so the timeout must not be the thing that
 # reports the host unreachable.
-# Review 2 #4: Paseo wake on an asleep room may take inspect (20 s) + reload (60 s) + send (20 s).
+# Review 2 #4 + Review 3: Paseo wake on an asleep room may wait for the per-room
+# reload lock (20 s) + inspect (20 s) + reload (60 s) + send (20 s).
 # Size deliver_letter from the worst of Windows wake and Paseo asleep-room reload wake.
-PASEO_WAKE_WORST_CASE_S = 20 + 60 + 20
+PASEO_WAKE_WORST_CASE_S = 20 + 20 + 60 + 20
 LETTER_WRITE_MARGIN_S = 15
 
 # Wall-clock ceilings for the verbs that do real work on the far side. The

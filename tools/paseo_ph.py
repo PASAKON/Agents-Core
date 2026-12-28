@@ -298,6 +298,8 @@ def check_room_stall(
 
 _ROOM_LOCKS_GUARD = __import__("threading").Lock()
 _ROOM_LOCKS: dict[str, object] = {}
+_RELOAD_LOCK_TIMEOUT_S = 20.0
+_RELOAD_LOCK_POLL_S = 0.05
 
 
 def _room_thread_lock(aid: str):
@@ -310,49 +312,74 @@ def _room_thread_lock(aid: str):
         return lk
 
 
-def _room_reload_lock(locks_dir: Path, aid: str):
-    """Per-room thread + file lock serializing inspect -> reload -> send (Review 2 #1).
-    Prevents two concurrent wakes from both seeing `closed` and reloading a room twice
-    (the second reload would cut the turn started by the first letter)."""
+def _room_reload_lock(locks_dir: Path, aid: str, *, timeout_s: float | None = None):
+    """Per-room thread + file lock serializing inspect -> reload -> send (Review 2 #1, Review 3).
+
+    Yields `True` when both locks were acquired within `timeout_s`, or `False` on
+    timeout / mkdir / open / locking OSError (never raises). Callers MUST NOT reload
+    a `closed` room when yielded `False`.
+    """
     import contextlib
 
     @contextlib.contextmanager
     def _cm():
+        limit = _RELOAD_LOCK_TIMEOUT_S if timeout_s is None else float(timeout_s)
+        deadline = time.monotonic() + max(0.0, limit)
         tlk = _room_thread_lock(aid)
-        with tlk:
-            lock_dir = Path(locks_dir)
-            lock_dir.mkdir(parents=True, exist_ok=True)
-            safe_aid = re.sub(r"[^A-Za-z0-9_-]", "_", str(aid))[:80]
-            fpath = lock_dir / f".reload-{safe_aid}.lock"
-            fh = open(fpath, "a+b")
-            locked = False
+        t_acquired = tlk.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        if not t_acquired:
+            yield False
+            return
+        fh = None
+        f_acquired = False
+        try:
             try:
-                if _is_nt():
-                    import msvcrt
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-                    locked = True
-                else:
-                    import fcntl
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                    locked = True
+                lock_dir = Path(locks_dir)
+                lock_dir.mkdir(parents=True, exist_ok=True)
+                safe_aid = re.sub(r"[^A-Za-z0-9_-]", "_", str(aid))[:80]
+                fpath = lock_dir / f".reload-{safe_aid}.lock"
+                fh = open(fpath, "a+b")
             except OSError:
-                pass
-            try:
-                yield
-            finally:
-                if locked:
-                    try:
-                        if _is_nt():
-                            import msvcrt
-                            fh.seek(0)
-                            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                        else:
-                            import fcntl
-                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                fh.close()
+                yield False
+                return
+
+            while True:
+                try:
+                    if _is_nt():
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    f_acquired = True
+                    break
+                except OSError:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        yield False
+                        return
+                    time.sleep(min(_RELOAD_LOCK_POLL_S, rem))
+
+            yield True
+        finally:
+            if f_acquired and fh is not None:
+                try:
+                    if _is_nt():
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            tlk.release()
 
     return _cm()
 
@@ -426,7 +453,7 @@ def wake_detail(
         return {"woke": False, "stuck_since": None, "agent_id": None, "reloaded": False, "error": "missing agent_id"}
 
     ldir = Path(locks_dir or LOCKS_DIR)
-    with _room_reload_lock(ldir, aid):
+    with _room_reload_lock(ldir, aid) as lock_acquired:
         # Inspect INSIDE the lock so a second concurrent wake observes the room
         # AFTER the first wake reloaded and sent (never double-reloading a running room).
         is_alive, info = _inspect_info_and_alive(_call_run, aid)
@@ -436,6 +463,14 @@ def wake_detail(
         reloaded = False
         status = str((info or {}).get("Status") or (info or {}).get("status") or "").strip().lower()
         if isinstance(info, dict) and status == "closed":
+            if not lock_acquired:
+                return {
+                    "woke": False,
+                    "stuck_since": None,
+                    "agent_id": aid,
+                    "reloaded": False,
+                    "error": "reload lock busy",
+                }
             r_rel, rel_err = _call_run("agent", "reload", aid, timeout=_reload_timeout_s())
             if r_rel is None or r_rel.returncode != 0:
                 tail = rel_err or " ".join(str((r_rel.stderr or r_rel.stdout) if r_rel else "").split())[:160]
