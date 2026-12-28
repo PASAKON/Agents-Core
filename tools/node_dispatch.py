@@ -2173,16 +2173,8 @@ def _ph_lock_or_tmux_alive(ldir: Path, ph_sid: str) -> str | None:
             pid = int(raw.splitlines()[0].strip()) if raw else 0
         except (OSError, ValueError):
             pid = 0
-        if pid > 0:
-            try:
-                os.kill(pid, 0)
-                return f"lock_pid:{pid}"
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                return f"lock_pid:{pid}"
-            except OSError:
-                pass
+        if pid > 0 and proc.pid_alive(pid):
+            return f"lock_pid:{pid}"
     try:
         r = subprocess.run(
             ["tmux", "has-session", "-t", f"project_head-{ph_sid}"],

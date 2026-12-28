@@ -429,6 +429,41 @@ def test_review1_row4_hub_tab_and_workspace_already_archived_by_hand(
     assert not (paths["locks_dir"] / f"project_head-{HUB_SID}.closing").exists()
 
 
+def test_review2_lock_pid_uses_proc_pid_alive_never_os_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom_kill(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("os.kill must never be called by node_dispatch")
+
+    monkeypatch.setattr(nd.os, "kill", boom_kill)
+    monkeypatch.setattr(paseo_names, "_rows", lambda _k: [])
+    monkeypatch.setattr(nd.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(returncode=1 if cmd[:2] == ["tmux", "has-session"] else 0))
+
+    # Live lock pid -> refuses close and keeps owner/lock files
+    locks_live, handoff_live = _seed_remote(tmp_path / "live", monkeypatch, with_paseo=False)
+    (locks_live / f"project_head-{PH_SID}.lock").write_text("4242\n", encoding="utf-8")
+    seen_pids: list[int] = []
+    monkeypatch.setattr(nd.proc, "pid_alive", lambda pid, **_kw: seen_pids.append(pid) or True)
+    with pytest.raises(nd.Failure, match="lock_pid:4242"):
+        nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert seen_pids == [4242]
+    assert (locks_live / f"project_head-{PH_SID}.spawned_by").is_file()
+    assert (locks_live / f"project_head-{PH_SID}.lock").is_file()
+    assert handoff_live.is_file()
+
+    # Dead lock pid -> close succeeds
+    locks_dead, handoff_dead = _seed_remote(tmp_path / "dead", monkeypatch, with_paseo=False)
+    monkeypatch.setattr(nd.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(returncode=1 if cmd[:2] == ["tmux", "has-session"] else 0))
+    (locks_dead / f"project_head-{PH_SID}.lock").write_text("9999\n", encoding="utf-8")
+    seen_pids.clear()
+    monkeypatch.setattr(nd.proc, "pid_alive", lambda pid, **_kw: seen_pids.append(pid) or False)
+    res = nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert res["closed"] is True and res["verified"] is True
+    assert seen_pids == [9999]
+    assert (locks_dead / f"project_head-{PH_SID}.closed").is_file()
+    assert handoff_dead.is_file()
+
+
 def test_close_shadow_cli_exits_nonzero_when_not_closed(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(paseo_ph, "close_shadow_ph", lambda _sid: {"closed": False, "reason": "remote_unverified"})
     rc_fail = paseo_ph.main(["close-shadow", "--ph", HUB_SID])
