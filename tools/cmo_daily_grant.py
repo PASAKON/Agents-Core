@@ -45,6 +45,7 @@ if str(ROOT) not in sys.path:
 
 from tools import care_drive_file as cdf  # noqa: E402
 from tools import fal_tts  # noqa: E402
+from tools import script_preflight  # noqa: E402
 from tools import write_cmo_daily_grant as wgrant  # noqa: E402
 
 BKK = dt.timezone(dt.timedelta(hours=7))
@@ -79,6 +80,7 @@ GUARDED_FILES = (
     "tools/decide.py",
     "tools/storage_policy.py",
     "tools/fal_tts.py",
+    "tools/script_preflight.py",
     "tools/care_drive_file.py",
     "tools/spend_ledger.py",
     "tools/ask_run.py",
@@ -149,7 +151,7 @@ _JOB_ALLOWED_KEYS: dict[str, frozenset[str]] = {
         "resolution", "aspect", "only", "channel", "purpose", "task", "flow_kind", "who",
     }),
     "bl_tts": frozenset({
-        "kind", "job_id", "redo_of", "job_file", "channel", "purpose", "who",
+        "kind", "job_id", "redo_of", "job_file", "channel", "purpose", "who", "preflight_receipt",
     }),
     "drive_archive": frozenset({
         "kind", "job_id", "redo_of", "file", "folder_slot", "target_name", "who",
@@ -669,6 +671,49 @@ def _day_bucket(state: dict[str, Any], day_str: str, kind: str) -> dict[str, Any
     })
 
 
+def _check_preflight_receipt_for_bl_tts(
+    raw_job: dict[str, Any],
+    inner_raw: dict[str, Any],
+    call_hashes: list[str],
+    *,
+    receipt_override: str | Path | None = None,
+    repo_root: Path = ROOT,
+    channel: str = "black_liquidity",
+) -> None:
+    cfg_path = repo_root / "config" / "creative" / "script-preflight.yaml"
+    enforced = script_preflight.is_enforced_in_cmo_grant(cfg_path)
+    receipt_ref = receipt_override if receipt_override is not None else raw_job.get("preflight_receipt")
+    if not receipt_ref:
+        if enforced:
+            raise GrantRefused("preflight_receipt_missing", "bl_tts requires preflight_receipt when enforce_in_cmo_grant=true")
+        return
+
+    rpath = Path(str(receipt_ref))
+    expected_sha: str | None = None
+    expected_script_path: Path | None = None
+    if inner_raw.get("text_sha256"):
+        expected_sha = str(inner_raw["text_sha256"]).strip().lower()
+    elif inner_raw.get("script_path"):
+        expected_script_path = Path(str(inner_raw["script_path"]))
+    elif len(call_hashes) == 1:
+        expected_sha = call_hashes[0]
+
+    try:
+        rec = script_preflight.verify_receipt(
+            rpath,
+            expected_channel=channel,
+            expected_script_sha256=expected_sha,
+            expected_script_path=expected_script_path,
+        )
+    except Exception as exc:
+        raise GrantRefused("preflight_receipt_invalid", str(exc)) from exc
+
+    if expected_sha is None and expected_script_path is None and len(call_hashes) > 1:
+        rec_sha = str(rec.get("script_sha256") or "").strip().lower()
+        if rec_sha not in {h.lower() for h in call_hashes}:
+            raise GrantRefused("preflight_receipt_invalid", "preflight receipt script_sha256 does not match any bl_tts call text_file")
+
+
 def validate_and_build_job(
     raw_job: dict[str, Any],
     grant: Grant,
@@ -678,6 +723,7 @@ def validate_and_build_job(
     work_root: Path = WORK_ROOT,
     repo_root: Path = ROOT,
     python_bin: str = sys.executable,
+    preflight_receipt: str | Path | None = None,
 ) -> CheckedJob:
     """Validate one job strictly against the grant & allowlists, then build argv from scratch."""
     if not isinstance(raw_job, dict):
@@ -824,9 +870,18 @@ def validate_and_build_job(
         if "reference_audio" in inner_raw:
             _check_under_work(inner_raw.get("reference_audio"), "reference_audio", work_root=work_root, must_exist_file=True)
 
+        ch_name = str(raw_job.get("channel") or "black_liquidity").strip()
+        _check_preflight_receipt_for_bl_tts(
+            raw_job,
+            inner_raw,
+            call_hashes,
+            receipt_override=preflight_receipt,
+            repo_root=repo_root,
+            channel=ch_name,
+        )
         fields = {
             "job_file": str(job_file), "model": model, "call_hashes": call_hashes,
-            "channel": str(raw_job.get("channel") or "black_liquidity").strip(),
+            "channel": ch_name,
             "purpose": str(raw_job.get("purpose") or "bl_tts").strip(),
             "who": who,
         }
@@ -1022,6 +1077,7 @@ def execute_job(
     drive: Any = None,
     snapshots_path: Path = DEFAULT_SPEND_SNAPSHOTS,
     notify: Callable[[str, str, str], Any] = _default_notify,
+    preflight_receipt: str | Path | None = None,
 ) -> dict[str, Any]:
     """Check grant, hub card SHA-256, code hashes, job allowlist, caps, duplicate hash, and run (or refuse).
 
@@ -1042,7 +1098,10 @@ def execute_job(
             if code_verifier is not None:
                 code_verifier(repo_root)
             state = _load_state(state_file)
-            job = validate_and_build_job(raw_job, grant, state, now=now, work_root=work_root, repo_root=repo_root)
+            job = validate_and_build_job(
+                raw_job, grant, state, now=now, work_root=work_root, repo_root=repo_root,
+                preflight_receipt=preflight_receipt,
+            )
             if job.kind == "bl_tts":
                 check_live_fal_balance(grant, snapshots_path=snapshots_path, now=now)
             day_str = bkk_today(now).isoformat()
@@ -1381,6 +1440,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--grant", type=Path, default=DEFAULT_GRANT_PATH)
     ap.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     ap.add_argument("--queue-dir", type=Path, default=DEFAULT_QUEUE_DIR)
+    ap.add_argument("--preflight-receipt", type=Path, default=None, help="Optional signed script_preflight.py receipt for bl_tts")
     ap.add_argument("--dry-run", action="store_true")
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--job", type=Path, help="Run or dry-run one job JSON file")
@@ -1391,13 +1451,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.job:
             raw = json.loads(_open_plain_checked(args.job, missing_code="job_missing").decode("utf-8"))
-            res = execute_job(raw, grant_path=args.grant, state_dir=args.state_dir, dry_run=args.dry_run)
+            res = execute_job(
+                raw, grant_path=args.grant, state_dir=args.state_dir,
+                dry_run=args.dry_run, preflight_receipt=args.preflight_receipt,
+            )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("ok") else 1
         if args.process_queue:
             res = process_queue(
                 queue_dir=args.queue_dir, grant_path=args.grant,
                 state_dir=args.state_dir, dry_run=args.dry_run,
+                preflight_receipt=args.preflight_receipt,
             )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res.get("ok") else 1

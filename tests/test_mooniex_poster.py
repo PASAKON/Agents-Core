@@ -107,3 +107,16 @@ def test_g2_local_worker_run_cuts_uses_single_thread_ffmpeg(monkeypatch, tmp_pat
     assert seen_cmd[i_th + 1] == "1"
     i_ft = seen_cmd.index("-filter_threads")
     assert seen_cmd[i_ft + 1] == "1"
+
+
+def test_validate_caption_blocks_internal_tags():
+    import pytest
+
+    mp._validate_caption_no_internal_leaks("อย่าให้ใครกินเงียบ #blackliquidity #forex #gold #trading")
+    for bad in (
+        "เปิดโปงโบรกสายมืด (Arm A + BL Grid Cover) #blackliquidity",
+        "EP85 (Draft v2) #blackliquidity",
+        "[INTERNAL] สรุปข่าวทอง #blackliquidity",
+    ):
+        with pytest.raises(ValueError, match="E_CAPTION_INTERNAL_LEAK"):
+            mp._validate_caption_no_internal_leaks(bad)

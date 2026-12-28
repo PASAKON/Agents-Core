@@ -754,13 +754,17 @@ def _execute_shot_on_page(page: Any, shot: CaptureShot, out_dir: Path, fmt: str,
 
 
 def launch_browser(pw):
-    """Playwright's own Chromium, or the installed Chrome (a fresh empty profile) where it was never downloaded."""
-    try:
-        return pw.chromium.launch(headless=True)
-    except Exception as exc:  # noqa: BLE001 -- playwright's Error type is only importable when it is installed
-        if "Executable doesn't exist" not in str(exc):
-            raise
-    return pw.chromium.launch(headless=True, channel="chrome")
+    """Playwright headless shell, then full bundled Chromium, then installed Chrome where neither is downloaded."""
+    last_missing: Exception | None = None
+    for kwargs in ({"headless": True}, {"headless": True, "channel": "chromium"}, {"headless": True, "channel": "chrome"}):
+        try:
+            return pw.chromium.launch(**kwargs)
+        except Exception as exc:  # noqa: BLE001 -- playwright's Error type is only importable when it is installed
+            msg = str(exc)
+            if "Executable doesn't exist" not in msg and "is not found" not in msg:
+                raise
+            last_missing = exc
+    raise last_missing  # type: ignore[misc]
 
 
 def cmd_run(args: argparse.Namespace) -> int:

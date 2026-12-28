@@ -120,6 +120,19 @@ def _validate_description_hashtags(account: str, desc: str) -> None:
         raise ValueError(f"First hashtag for @{account} MUST be {expected} (found {tags[0]}).")
 
 
+def _validate_caption_no_internal_leaks(text: str, *, field_name: str = "caption") -> None:
+    """Refuse internal experiment/draft tags (e.g. '(Arm A + BL Grid Cover)') in public captions."""
+    core_root = Path(__file__).resolve().parent.parent
+    if str(core_root) not in sys.path:
+        sys.path.insert(0, str(core_root))
+    from tools import script_preflight
+
+    violations = script_preflight.validate_caption_internal_tags(text)
+    if violations:
+        details = "; ".join(f"{v.code} line {v.line}: {v.match!r}" for v in violations)
+        raise ValueError(f"Refused {field_name} with internal tag leak: {details}")
+
+
 def parse_poster_card_outcome(rec: dict[str, Any] | None, ended: bool) -> tuple[bool, str]:
     """Return `(is_revision, revision_note)` for a completed MoonieX Poster Review Card (`Q-...`).
 
@@ -238,6 +251,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
     date_parts = args.date.strip().split()
     short_date = " ".join(date_parts[:2]) if len(date_parts) >= 2 else args.date.strip()
     caption = _build_tiktok_caption(desc, args.tiktok_caption)
+    _validate_caption_no_internal_leaks(desc, field_name="description")
+    _validate_caption_no_internal_leaks(caption, field_name="tiktok_caption")
 
     core_root = Path(__file__).resolve().parent.parent
     if str(core_root) not in sys.path:

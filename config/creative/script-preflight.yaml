@@ -1,0 +1,120 @@
+# Zero-churn pre-TTS & caption gate rules (Q-20261228-1118-c6b2, Q-20261226-0206-ca69).
+# CMO/CGO edit this YAML directly; Python engine (tools/script_preflight.py) holds zero wordlists.
+version: 1
+
+# Flips to true once CGO writes the first live state/cgo/daily-intel/latest.yaml (08:40 TH).
+# `tools/script_preflight.py check` enforces 100% immediately regardless of this flag.
+enforce_in_cmo_grant: false
+
+latest_intel_path: "state/cgo/daily-intel/latest.yaml"
+latest_intel_max_age_hours: 36
+edit_templates_path: "config/creative/edit-templates.yaml"
+
+allowed_edit_templates: ["T1", "T2", "T3", "T4", "T5", "T6", "I1", "I2", "I3", "I4"]
+allowed_script_patterns: ["S1", "S2", "S3", "S4", "S5"]
+allowed_slot_types: ["experiment", "organic"]
+
+# Global AI-slop stock tells (ALL_Rules_HumanVoice / CMO_Standard_HumanVoice_BrandMatrix).
+global_banned_ai_phrases:
+  - "—"
+  - "ในยุคที่"
+  - "ปลดล็อกศักยภาพ"
+  - "ยกระดับ"
+  - "ท้ายที่สุดแล้ว"
+  - "in today's fast-paced world"
+  - "unlock your potential"
+  - "game-changer"
+
+# Case-insensitive regexes for multi-word AI tells.
+global_banned_ai_regex:
+  - 'ไม่ใช่แค่.{0,80}แต่คือ'
+  - "it'?s\\s+not\\s+just\\b.{0,80}\\bit'?s\\b"
+
+# Public caption / description internal-tag leak guard (BL EP84 leaked "(Arm A + BL Grid Cover)").
+caption_banned_internal_patterns:
+  - '\bArm\s+[A-Z]\b'
+  - '\bGrid\s+Cover\b'
+  - '\(\s*(?:Draft|Final|Review|V\d+)\b'
+  - '\[INTERNAL\]'
+  - '\bEXP-\d+\b'
+
+# Per-channel BrandMatrix voice, pronoun, compliance & 7-DBA rules (v2.1 §7).
+channels:
+  black_liquidity:
+    allowed_speaker_voice: "bl_investigator_male_th"
+    forbidden_pronouns:
+      - "ค่ะ"
+      - "นะคะ"
+      - "หนู"
+      - "ดิฉัน"
+      - "ข้าพเจ้า"
+    compliance_banned_patterns:
+      - 'การันตีกำไร'
+      - 'ได้กำไรแน่นอน'
+      - 'ไม่ขาดทุนแน่นอน'
+      - 'รวยแน่นอน'
+      - 'รวยเร็ว'
+      - 'guaranteed\s+profit'
+      - 'risk[-\s]*free\s+profit'
+    mandatory_dba_anchors:
+      - "sighting_0_3s"
+      - "mid_ownership"
+      - "end_memory_beat"
+    allowed_dba_assets:
+      - "bl_dupe_face"
+      - "bl_sonic_id"
+      - "bl_obsidian_red_gold"
+      - "bl_badge_dossier"
+      - "bl_fonts_lock"
+      - "bl_reaction_insert"
+      - "bl_catchphrase"
+
+  mypasakon:
+    allowed_speaker_voice: "mpk_spoken_pasakon_th"
+    forbidden_pronouns:
+      - "ค่ะ"
+      - "นะคะ"
+      - "หนู"
+      - "ดิฉัน"
+      - "ข้าพเจ้า"
+    compliance_banned_patterns:
+      - 'การันตีกำไร'
+      - 'ได้กำไรแน่นอน'
+      - 'ไม่ขาดทุนแน่นอน'
+      - 'รวยแน่นอน'
+      - 'รวยเร็ว'
+      - 'guaranteed\s+profit'
+      - 'risk[-\s]*free\s+profit'
+    mandatory_dba_anchors:
+      - "sighting_0_3s"
+      - "mid_ownership"
+      - "end_memory_beat"
+    allowed_dba_assets:
+      - "mpk_golf_rich_beanie"
+      - "mpk_pasakon_voice"
+      - "mpk_brown_gold"
+      - "mpk_emblem"
+      - "mpk_fonts_lock"
+      - "mpk_handheld_mic"
+      - "mpk_catchphrase"
+
+  jadetally:
+    allowed_speaker_voice: "jt_narrator_th"
+    forbidden_pronouns:
+      - "กู"
+      - "มึง"
+    compliance_banned_patterns:
+      - 'การันตีกำไร'
+      - 'guaranteed\s+profit'
+    mandatory_dba_anchors:
+      - "sighting_0_3s"
+      - "mid_ownership"
+      - "end_memory_beat"
+    allowed_dba_assets:
+      - "jt_lead_character"
+      - "jt_sonic_id"
+      - "jt_emerald_jade"
+      - "jt_brush_nameplate"
+      - "jt_fonts_lock"
+      - "jt_abacus_prop"
+      - "jt_catchphrase"
