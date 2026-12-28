@@ -401,3 +401,71 @@ def test_host_fill_output_keeps_old_keys_and_shows_capacity(monkeypatch: pytest.
         assert key in rows[0]
     assert rows[0]["capacity"]["slots_used"] == 4
     assert rows[2]["capacity"]["unknown"] is True
+
+
+def test_review2_self_overlap_skipped_and_relocate_path(monkeypatch: pytest.MonkeyPatch):
+    same = {"id": "task-1", "project": "demo", "touches": ["a/b.py"], "leases": ["db_rw"]}
+    # Same task id as candidate and active job -> skipped in both global and per-host checks
+    assert capacity.global_overlap_reason(same, [same]) is None
+    assert capacity.overlap_reason(same, [same], host="contabo") is None
+    # Empty ids must NOT skip each other
+    no_id = {"project": "demo", "touches": ["a/b.py"]}
+    assert "touches overlap" in str(capacity.global_overlap_reason(no_id, [no_id]))
+    # Different task id with same touches -> STILL blocked
+    other = {"id": "task-2", "project": "demo", "touches": ["a/b.py"]}
+    assert "touches overlap" in str(capacity.global_overlap_reason(other, [same]))
+    assert "touches overlap" in str(capacity.overlap_reason(other, [same], host="contabo"))
+
+    # Relocate path: in_progress task with touches, contabo full, winbox free -> picks winbox
+    monkeypatch.setattr(router, "role_runners", lambda _t: ["claude"])
+    monkeypatch.setattr(router.config, "hosts", lambda: {
+        "contabo": {"max_workers": 3, "runners": ["claude"], "provides": ["api"]},
+        "winbox": {"max_workers": 3, "runners": ["claude"], "provides": ["api"]},
+    })
+    monkeypatch.setattr(router.config, "project_path_for_host", lambda *_a: "/fake")
+    monkeypatch.setattr(router.config, "projects", lambda: {"demo": {}})
+    monkeypatch.setattr(router.db, "list_tasks", lambda **_kw: [
+        {"id": "task-reloc", "host": "contabo", "status": "in_progress", "project": "demo", "touches": '["a/b.py"]'},
+    ])
+    live = router.settings
+    monkeypatch.setattr(router, "settings", lambda: {**live(), "fit": "percent"})
+    pick = router.pick_host(
+        {"id": "task-reloc", "project": "demo", "role": "developer", "touches": ["a/b.py"]},
+        hosts_rows=[_row("contabo", 95, running=0), _row("winbox", 30, running=0)],
+        counts_by_host={
+            "contabo": {"slots_used": 1, "unknown": False, "errors": []},
+            "winbox": {"slots_used": 0, "unknown": False, "errors": []},
+        },
+    )
+    assert pick.host == "winbox"
+
+
+def test_review2_slots_min_at_limit_rejects_even_when_unknown(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(router, "role_runners", lambda _t: ["claude"])
+    monkeypatch.setattr(router.config, "hosts", lambda: {
+        "winbox": {"max_workers": 3, "runners": ["claude"], "provides": ["api"]},
+    })
+    monkeypatch.setattr(router.config, "project_path_for_host", lambda *_a: "/fake")
+    monkeypatch.setattr(router.config, "projects", lambda: {"demo": {}})
+    monkeypatch.setattr(router.db, "list_tasks", lambda **_kw: [])
+    live = router.settings
+    monkeypatch.setattr(router, "settings", lambda: {**live(), "fit": "percent"})
+
+    task = {"id": "task-1", "project": "demo", "role": "developer"}
+    # slots_min == 3 == max_workers with unknown=True -> MUST reject!
+    p_full = router.pick_host(
+        task,
+        hosts_rows=[_row("winbox", 40, running=0, max_workers=3)],
+        counts_by_host={"winbox": {"slots_used": None, "slots_min": 3, "unknown": True, "errors": ["paseo_timeout"]}},
+    )
+    assert p_full.host is None
+    assert p_full.rejected["winbox"] == "full, at least 3/3 (capacity)"
+
+    # slots_min == 2 < max_workers with unknown=True -> keeps fallback and its note
+    p_ok = router.pick_host(
+        task,
+        hosts_rows=[_row("winbox", 40, running=0, max_workers=3)],
+        counts_by_host={"winbox": {"slots_used": None, "slots_min": 2, "unknown": True, "errors": ["paseo_timeout"]}},
+    )
+    assert p_ok.host == "winbox"
+    assert "capacity unreadable" in p_ok.line

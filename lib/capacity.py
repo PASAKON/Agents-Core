@@ -419,11 +419,15 @@ def global_overlap_reason(
 ) -> str | None:
     """Path overlap and non-host-scoped leases block across EVERY host (task must wait)."""
     active = all_active_jobs or []
+    cand_id = str(candidate.get("id") or "").strip()
     cand_proj = str(candidate.get("project") or "").strip().casefold()
     cand_touches = _normalize_touches(candidate.get("touches"))
     cand_global_leases = {l for l in _normalize_leases(candidate.get("leases")) if not _is_host_scoped_lease(l, hosts)}
     for job in active:
-        jid = job.get("id") or job.get("kind") or "active_job"
+        job_id = str(job.get("id") or "").strip()
+        if cand_id and job_id and cand_id == job_id:
+            continue
+        jid = job_id or job.get("kind") or "active_job"
         job_proj = str(job.get("project") or "").strip().casefold()
         if cand_touches:
             for a in cand_touches:
@@ -457,11 +461,15 @@ def overlap_reason(
                 jid = job.get("id") or job.get("kind") or "render"
                 return f"render limit 1 on {h} (active: {jid})"
 
+    cand_id = str(candidate.get("id") or "").strip()
     cand_proj = str(candidate.get("project") or "").strip().casefold()
     cand_touches = _normalize_touches(candidate.get("touches"))
     cand_leases = _normalize_leases(candidate.get("leases"))
     for job in active:
-        jid = job.get("id") or job.get("kind") or "active_job"
+        job_id = str(job.get("id") or "").strip()
+        if cand_id and job_id and cand_id == job_id:
+            continue
+        jid = job_id or job.get("kind") or "active_job"
         job_proj = str(job.get("project") or "").strip().casefold()
         if cand_touches:
             for a in cand_touches:

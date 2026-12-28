@@ -913,11 +913,16 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
             cap_fallbacks.append(name)
         why = ("not in config/hosts.yaml" if name not in configured
                else _reject_reason(name, row, needs, path_project, known_project, now))
-        if not why and name in configured and isinstance(cap_info, dict) and not cap_info.get("unknown"):
-            slots = cap_info.get("slots_used")
+        if not why and name in configured and isinstance(cap_info, dict):
             cap_max = (row or {}).get("max_workers")
-            if slots is not None and cap_max is not None and slots >= cap_max:
-                why = f"full {slots}/{cap_max} (capacity)"
+            if cap_info.get("unknown") is True:
+                slots_min = cap_info.get("slots_min")
+                if slots_min is not None and cap_max is not None and slots_min >= cap_max:
+                    why = f"full, at least {slots_min}/{cap_max} (capacity)"
+            else:
+                slots = cap_info.get("slots_used")
+                if slots is not None and cap_max is not None and slots >= cap_max:
+                    why = f"full {slots}/{cap_max} (capacity)"
         if not why and name in configured:
             active_jobs = (
                 (running_jobs_by_host or {}).get(name)
