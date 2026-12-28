@@ -26,11 +26,12 @@ from lib import roles
 ROOT = Path(__file__).resolve().parent.parent
 LOCKS_DIR = ROOT / "state" / "locks"
 DEFAULT_TTL_S = 15.0
-STATES: tuple[str, ...] = ("live", "closed", "unknown")
+STATES: tuple[str, ...] = ("live", "asleep", "closed", "unknown")
 _BOX_RE = re.compile(r"^([a-z][a-z_]{1,31})-([A-Za-z0-9][A-Za-z0-9-]{0,63})$")
 _CLAIM_FILE_RE = re.compile(r"^([a-z][a-z_]{1,31})-([A-Za-z0-9][A-Za-z0-9-]{0,63})\.paseo$")
 _LIVE_STATUSES: frozenset[str] = frozenset({"running", "idle"})
-_CLOSED_STATUSES: frozenset[str] = frozenset({"closed", "archived", "exited", "stopped"})
+_CLOSED_STATUSES: frozenset[str] = frozenset({"archived", "exited", "stopped"})
+_ASLEEP_STATUSES: frozenset[str] = frozenset({"closed"})
 _CLOSED_SESSION_STATUSES: frozenset[str] = frozenset({"closed", "saved", "force_saved", "abandoned"})
 
 
@@ -375,6 +376,8 @@ def _read_paseo_and_shadow_records(
             state, reason = "closed", "archived" if archived else st
         elif st in _LIVE_STATUSES:
             state, reason = "live", ""
+        elif st in _ASLEEP_STATUSES:
+            state, reason = "asleep", "idle_unloaded"
         else:
             state, reason = "unknown", f"status:{st or 'empty'}"
         out.append(PresenceRecord(
@@ -433,6 +436,8 @@ def _read_paseo_and_shadow_records(
             state, reason = "closed", "shadow_archived"
         elif str(matched_ag.get("status") or "").lower() in _LIVE_STATUSES:
             state, reason = "live", ""
+        elif str(matched_ag.get("status") or "").lower() in _ASLEEP_STATUSES:
+            state, reason = "asleep", "shadow_idle_unloaded"
         else:
             state, reason = "unknown", f"status:{matched_ag.get('status') or 'empty'}"
         out.append(PresenceRecord(
@@ -503,7 +508,7 @@ def resolve(
     shadow_rooms_fn: Callable[[], dict[str, dict[str, Any]]] | None = None,
     session_status_fn: Callable[[], dict[str, str]] | None = None,
 ) -> PresenceRecord:
-    """Resolve one `<role>-<sid>` box to a PresenceRecord (live | closed | unknown)."""
+    """Resolve one `<role>-<sid>` box to a PresenceRecord (live | asleep | closed | unknown)."""
     now_dt = now or _utc_now()
     m = _BOX_RE.fullmatch(str(box or "").strip())
     if not m:
@@ -539,7 +544,7 @@ def resolve(
             active_sid = _active_pointer_sid(role, ldir)
             if active_sid and active_sid != sid:
                 active_live = any(
-                    r.role == role and r.sid == active_sid and r.state == "live"
+                    r.role == role and r.sid == active_sid and r.state in ("live", "asleep")
                     for r in (s.get("records") or [])
                 )
                 if active_live:
@@ -572,12 +577,28 @@ def resolve(
             expires_at=s.get("expires_at"), reason="duplicate_sid_multi_host",
         )
 
-    # Precedence: unknown from claim_label_mismatch overrides live (fail-closed!)
+    # Precedence:
+    # 1. claim_label_mismatch -> unknown (fail-closed!)
+    # 2. live -> live (reopened room beats any old closing c_level_sessions row)
+    # 3. asleep -> closed if c_level_sessions has a closing status, else asleep
+    # 4. unknown -> unknown
+    # 5. closed
     for r in matches:
         if r.reason == "claim_label_mismatch":
             return r
     for r in matches:
         if r.state == "live":
+            return r
+    sess_st = (s.get("session_statuses") or {}).get(f"{role}-{sid}", "")
+    for r in matches:
+        if r.state == "asleep":
+            if sess_st in _CLOSED_SESSION_STATUSES:
+                return PresenceRecord(
+                    role=r.role, sid=r.sid, job=r.job, project=r.project,
+                    provider=r.provider, host=r.host, state="closed", source="session_status",
+                    verified_at=r.verified_at, expires_at=r.expires_at,
+                    reason=f"session_status:{sess_st}",
+                )
             return r
     for r in matches:
         if r.state == "unknown":

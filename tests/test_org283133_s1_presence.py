@@ -311,7 +311,7 @@ def test_review1_all_six_behaviors(tmp_path, monkeypatch):
     (locks / "project_head-bbbb2222.paseo").write_text("ag2")
     monkeypatch.setattr(presence, "_paseo_agent_ls", lambda **k: (True, [
         {"id": "ag1", "status": "idle", "provider": "agy", "labels": {"org.role": "cmo", "org.sid": "e785343f"}},
-        {"id": "ag2", "status": "closed", "provider": "agy", "labels": {"org.role": "project_head", "org.sid": "bbbb2222"}},
+        {"id": "ag2", "status": "closed", "provider": "agy", "archivedAt": "2026-12-28T10:00:00Z", "labels": {"org.role": "project_head", "org.sid": "bbbb2222"}},
     ]))
     monkeypatch.setattr(pd, "watch_box", orig_watch_box)
     assert pd.watch_box("project_head-bbbb2222", "cmo") == "cmo-e785343f"
@@ -407,3 +407,168 @@ def test_review2_session_status_failure_stays_unknown_and_visible(tmp_path, monk
     rec = presence.resolve("project_head-deadcafe", snap=snap)
     assert rec.state == "unknown"
     assert "session_status_error:RuntimeError" in rec.reason
+
+
+def test_review3_cgo_asleep_active_pointer_and_preference(tmp_path, monkeypatch):
+    from tools import paseo_ph
+
+    locks = tmp_path / "state" / "locks"
+    locks.mkdir(parents=True)
+    monkeypatch.setattr(presence, "LOCKS_DIR", locks)
+    monkeypatch.setattr(pd, "ROOT", tmp_path)
+    monkeypatch.setattr(paseo_ph, "_shadow_rooms_by_ph", lambda: {})
+    monkeypatch.setattr(pd, "_inbox_dir", lambda b: True)
+    monkeypatch.setattr(pd, "_raw_hub_rows", lambda: [])
+    monkeypatch.setattr(pd, "live_boxes", lambda: set())
+    monkeypatch.setattr(presence, "_read_session_statuses", lambda fn=None: (True, {}, ""))
+
+    # CGO active pointer points to idle-unloaded room (status="closed", archivedAt=None) -> asleep
+    (locks / "cgo-active").write_text("cc65047e", encoding="utf-8")
+    (locks / "cgo-cc65047e.paseo").write_text("cgo-ag-1", encoding="utf-8")
+    (locks / "project_head-arch0001.paseo").write_text("ph-arch-1", encoding="utf-8")
+    (locks / "project_head-phsleep1.paseo").write_text("ph-sleep-1", encoding="utf-8")
+
+    agents = [
+        _agent("cgo-ag-1", "cgo", "cc65047e", status="closed", provider="agy", archived_at=None),
+        _agent("ph-arch-1", "project_head", "arch0001", status="closed", provider="agy", archived_at="2026-12-28T10:00:00Z"),
+        _agent("ph-sleep-1", "project_head", "phsleep1", status="closed", provider="agy", archived_at=None),
+    ]
+    monkeypatch.setattr(presence, "_paseo_agent_ls", lambda **k: (True, agents))
+
+    cgo_rec = presence.resolve("cgo-cc65047e", locks_dir=locks, hub_rows_fn=lambda: [], shadow_rooms_fn=lambda: {})
+    assert cgo_rec.state == "asleep" and cgo_rec.reason == "idle_unloaded"
+
+    # watch_box, lane_box, target all return asleep CGO box; archived PH in cgo redirects to it
+    assert pd.watch_box("cgo-cc65047e", "cgo") == "cgo-cc65047e"
+    assert pd.lane_box("cgo", set()) == "cgo-cc65047e"
+    assert pd.target({"lane": "cgo", "ph_session": ""}, set()) == ("cgo-cc65047e", "lead")
+    assert pd.watch_box("project_head-arch0001", "cgo") == "cgo-cc65047e"
+
+    # Asleep PH counts as reachable for watch_box and target
+    assert pd.watch_box("project_head-phsleep1", "cgo") == "project_head-phsleep1"
+    assert pd.target({"lane": "cgo", "ph_session": "phsleep1"}, set()) == ("project_head-phsleep1", "ph")
+
+    # Active pointer wins when it is asleep, even if another box in the lane is live
+    (locks / "cgo-live9999.paseo").write_text("cgo-ag-2", encoding="utf-8")
+    agents_with_live = [
+        *agents,
+        _agent("cgo-ag-2", "cgo", "live9999", status="idle", provider="agy"),
+    ]
+    presence.clear_cache()
+    monkeypatch.setattr(presence, "_paseo_agent_ls", lambda **k: (True, agents_with_live))
+    assert pd.lane_box("cgo", set()) == "cgo-cc65047e"
+
+    # Without active pointer, live is preferred over asleep
+    (locks / "cgo-active").unlink()
+    presence.clear_cache()
+    assert pd.lane_box("cgo", set()) == "cgo-live9999"
+
+
+def test_review3_asleep_vs_session_row_archived_and_shadow(tmp_path):
+    locks = tmp_path / "locks"
+    _claim(locks, "cfo", "aslpcls1", "id-aslp-cls")
+    _claim(locks, "cfo", "aslpsav1", "id-aslp-sav")
+    _claim(locks, "cfo", "runoldc1", "id-run-oldc")
+    _claim(locks, "cfo", "idlesav1", "id-idle-sav")
+    _claim(locks, "cfo", "arch0001", "id-arch-001")
+    _claim(locks, "cfo", "archrun1", "id-arch-run")
+
+    agents = [
+        _agent("id-aslp-cls", "cfo", "aslpcls1", status="closed", provider="agy", archived_at=None),
+        _agent("id-aslp-sav", "cfo", "aslpsav1", status="closed", provider="agy", archived_at=None),
+        _agent("id-run-oldc", "cfo", "runoldc1", status="running", provider="agy", archived_at=None),
+        _agent("id-idle-sav", "cfo", "idlesav1", status="idle", provider="agy", archived_at=None),
+        _agent("id-arch-001", "cfo", "arch0001", status="closed", provider="agy", archived_at="2026-12-28T09:00:00Z"),
+        _agent("id-arch-run", "cfo", "archrun1", status="running", provider="agy", archived_at="2026-12-28T09:00:00Z"),
+        _agent("id-sh-aslp", roles.PH_ROLE, "shsleep1", status="closed", provider="shadow", archived_at=None, shadow_room="rmsleep1"),
+        _agent("id-sh-arch", roles.PH_ROLE, "sharch01", status="closed", provider="shadow", archived_at="2026-12-28T09:00:00Z", shadow_room="rmarch01"),
+    ]
+    shadows = {
+        "shsleep1": {"id": "rmsleep1", "ph_sid": "shsleep1", "host": "mac", "label": "MacAsleep"},
+        "sharch01": {"id": "rmarch01", "ph_sid": "sharch01", "host": "mac", "label": "MacArchived"},
+    }
+    session_rows = {
+        "cfo-aslpcls1": "closed",
+        "cfo-aslpsav1": "saved",
+        "cfo-runoldc1": "closed",
+        "cfo-idlesav1": "saved",
+    }
+    snap = presence.snapshot(
+        now=NOW, locks_dir=locks, host="contabo",
+        hub_rows_fn=lambda: [],
+        paseo_runner=lambda: agents,
+        shadow_rooms_fn=lambda: shadows,
+        session_status_fn=lambda: session_rows,
+    )
+
+    # Closing row beats asleep
+    r_cls = presence.resolve("cfo-aslpcls1", snap=snap)
+    assert r_cls.state == "closed" and r_cls.reason == "session_status:closed"
+    r_sav = presence.resolve("cfo-aslpsav1", snap=snap)
+    assert r_sav.state == "closed" and r_sav.reason == "session_status:saved"
+
+    # Running / idle room beats old closing row (reopened)
+    assert presence.resolve("cfo-runoldc1", snap=snap).state == "live"
+    assert presence.resolve("cfo-idlesav1", snap=snap).state == "live"
+
+    # Archived room stays closed
+    r_arch1 = presence.resolve("cfo-arch0001", snap=snap)
+    assert r_arch1.state == "closed" and r_arch1.reason == "archived"
+    r_arch2 = presence.resolve("cfo-archrun1", snap=snap)
+    assert r_arch2.state == "closed" and r_arch2.reason == "archived"
+
+    # Shadow tab asleep vs archived
+    sh_a = presence.resolve("project_head-shsleep1", snap=snap)
+    assert sh_a.state == "asleep" and sh_a.reason == "shadow_idle_unloaded"
+    sh_c = presence.resolve("project_head-sharch01", snap=snap)
+    assert sh_c.state == "closed" and sh_c.reason == "shadow_archived"
+
+
+def test_review3_all_five_lanes_asleep_disk_steward_reaches_all_five(tmp_path, monkeypatch):
+    from tools import paseo_ph
+
+    all_lanes = list(roles.c_level_roles())
+    assert len(all_lanes) == 5
+
+    locks = tmp_path / "state" / "locks"
+    locks.mkdir(parents=True)
+    monkeypatch.setattr(presence, "LOCKS_DIR", locks)
+    monkeypatch.setattr(pd, "ROOT", tmp_path)
+    monkeypatch.setattr(paseo_ph, "_shadow_rooms_by_ph", lambda: {})
+    monkeypatch.setattr(pd, "_inbox_dir", lambda b: True)
+    monkeypatch.setattr(pd, "_raw_hub_rows", lambda: [])
+    monkeypatch.setattr(pd, "live_boxes", lambda: set())
+    monkeypatch.setattr(presence, "_read_session_statuses", lambda fn=None: (True, {}, ""))
+    monkeypatch.setattr(ds, "STATE", tmp_path / "steward")
+    monkeypatch.setattr(ds, "record", lambda *a, **k: None)
+    monkeypatch.setattr(pw.mail_wake, "wake", lambda *a, **k: {"woke": True})
+
+    agents = []
+    usage = {}
+    expected = set()
+    for i, lane in enumerate(all_lanes, start=1):
+        sid = f"aslp{i:04d}"
+        aid = f"asleep-agent-{i}"
+        (locks / f"{lane}-active").write_text(sid, encoding="utf-8")
+        (locks / f"{lane}-{sid}.paseo").write_text(aid, encoding="utf-8")
+        agents.append(_agent(aid, lane, sid, status="closed", provider="agy", archived_at=None))
+        box = f"{lane}-{sid}"
+        usage[box] = i * 10**9
+        expected.add((lane, sid))
+
+    monkeypatch.setattr(presence, "_paseo_agent_ls", lambda **k: (True, agents))
+    monkeypatch.setattr(ds, "lane_usage", lambda h: usage)
+
+    delivered = []
+
+    def fake_send(role, sid, body, *args, **kwargs):
+        delivered.append((role, sid, body))
+        return tmp_path / f"{role}-{sid}.json"
+
+    monkeypatch.setattr(mailbox, "send", fake_send)
+    stamps = {}
+    ds.letters("contabo", "green", "2026-12-29", stamps, False)
+
+    assert {(r, s) for r, s, _ in delivered} == expected
+    assert all(not b.startswith("redirected:") for _, _, b in delivered)
+    assert stamps.get("lane_day") == "2026-12-29"
