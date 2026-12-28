@@ -1,0 +1,20 @@
+# One-shot drain of the G2 clip breakdown / URL-to-transcript queue (0 idle RAM).
+# Secrets load at spawn time via with-org-db-env.sh (infisical run Agents-Core prod).
+[Unit]
+Description=G2 Clip Breakdown & URL-to-Transcript Queue Runner (oneshot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+UMask=0027
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+Environment=ORG_HOST=contabo
+Environment=PYTHONPATH=/opt/MoonieXHQ/Agents/Core
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/g2_queue.py run
+TimeoutStartSec=120min
+Nice=10
