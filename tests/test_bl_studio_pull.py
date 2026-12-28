@@ -305,3 +305,130 @@ def test_empty_videos_with_missing_overview_also_refuses_overwrite(tmp_path: Pat
     except sp.EmptyContentList as exc:
         assert "unknown" in str(exc)
     assert good_file.read_text(encoding="utf-8") == good_content
+
+
+def test_callbacks_never_call_cdp_send_and_keep_req_id_until_success(monkeypatch):
+    cdp_calls = []
+
+    class _FakeCDP:
+        def __init__(self):
+            self.fail_first = True
+
+        def send(self, method, params=None):
+            cdp_calls.append((method, params))
+            if self.fail_first:
+                self.fail_first = False
+                raise RuntimeError("transient error")
+            return {"body": json.dumps(CONTENT_FIXTURE), "base64Encoded": False}
+
+    b = sp.StudioCDPBrowser(pacing_s=0.0)
+    b.cdp = _FakeCDP()
+    b._on_response_received({
+        "requestId": "r1",
+        "type": "XHR",
+        "response": {"url": LIVE_CONTENT_URL + "?msToken=SECRET", "mimeType": "application/json"},
+    })
+    b._on_loading_finished({"requestId": "r1"})
+    # ZERO cdp.send calls inside callbacks, and req_id is still queued
+    assert cdp_calls == []
+    assert "r1" in b._pending_requests and "r1" in b._finished_requests
+
+    # First main-fiber drain hits transient error -> req_id MUST NOT be dropped
+    b._drain_pending_bodies(only_finished=True)
+    assert "r1" in b._pending_requests and "r1" in b._finished_requests
+    assert b.captured_blobs == []
+
+    # Second main-fiber drain succeeds -> body captured & req_id popped
+    b._drain_pending_bodies(only_finished=True)
+    assert "r1" not in b._pending_requests and "r1" not in b._finished_requests
+    assert len(b.captured_blobs) == 1
+    assert "SECRET" not in b.captured_blobs[0][0]
+
+
+def test_pw_response_backup_and_permanent_cdp_error_drop():
+    class _FakePermCDP:
+        def send(self, method, params=None):
+            raise RuntimeError("No resource with given identifier found")
+
+    class _FakeResp:
+        url = LIVE_CONTENT_URL + "?verifyFp=TOK"
+        headers = {"content-type": "application/json"}
+        request = type("_Req", (), {"resource_type": "xhr"})()
+
+        def text(self):
+            return json.dumps(CONTENT_FIXTURE)
+
+    b = sp.StudioCDPBrowser(pacing_s=0.0)
+    b.cdp = _FakePermCDP()
+    b._pending_requests["evicted"] = LIVE_CONTENT_URL
+    b._finished_requests.add("evicted")
+    b._on_pw_response(_FakeResp())
+    assert b.captured_blobs == []  # queued only, never read in callback
+    b._drain_pending_bodies(only_finished=True)
+    assert "evicted" not in b._pending_requests
+    assert len(b.captured_blobs) == 1
+    assert "TOK" not in b.captured_blobs[0][0]
+
+
+def test_connect_over_cdp_retries_once_on_timeout_with_45s(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sp.time, "sleep", lambda _s: None)
+
+    class _FakeChromium:
+        def connect_over_cdp(self, url, timeout=0):
+            calls.append((url, timeout))
+            if len(calls) == 1:
+                raise TimeoutError("Timeout 45000ms exceeded")
+            return object()
+
+    b = sp.StudioCDPBrowser(cdp_url="http://127.0.0.1:9292", pacing_s=0.0)
+    b._pw = type("_PW", (), {"chromium": _FakeChromium()})()
+    res = b._connect_cdp_with_retry()
+    assert res is not None
+    assert calls == [("http://127.0.0.1:9292", 45_000), ("http://127.0.0.1:9292", 45_000)]
+
+
+def test_ssr_embedded_fallback_and_sanitized_empty_diagnostics(tmp_path: Path):
+    # 1. Embedded SSR JSON fallback finds content_list when XHR is empty
+    class _FakeSSRPage:
+        url = "https://www.tiktok.com/tiktokstudio/content?msToken=NOPE"
+
+        def evaluate(self, _js):
+            return [{"tag": "universal", "text": json.dumps({"__DEFAULT_SCOPE__": {"creator": CONTENT_FIXTURE}})}]
+
+    b = sp.StudioCDPBrowser(pacing_s=0.0)
+    b.page = _FakeSSRPage()
+    found = b._extract_embedded_content_blobs()
+    assert len(found) == 1
+    assert "NOPE" not in found[0][0]
+    assert sp.classify_xhr_payload(found[0][0], found[0][1]) == "content_list"
+
+    # 2. EmptyContentList message includes sanitized final_url and content_xhrs (no tokens)
+    class _FakeDiagBrowser:
+        last_content_url = "https://www.tiktok.com/tiktokstudio/content"
+        last_content_blobs = [("https://www.tiktok.com/api/foo/?msToken=SECRET123", {"status_code": 0, "data": {}})]
+
+        def attach(self):
+            pass
+
+        def close(self):
+            pass
+
+        def navigate_and_collect(self, url, **kw):
+            return list(self.last_content_blobs)
+
+    try:
+        sp.run_live_pull(
+            out_dir=tmp_path,
+            raw_schema_dir=tmp_path / "raw",
+            account_handle="@black_liquidity",
+            browser_factory=lambda: _FakeDiagBrowser(),
+            reference_utc=datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc),
+        )
+        raise AssertionError("expected EmptyContentList")
+    except sp.EmptyContentList as exc:
+        msg = str(exc)
+        assert "final_url=https://www.tiktok.com/tiktokstudio/content" in msg
+        assert "content_xhrs=" in msg
+        assert "data" in msg and "status_code" in msg
+        assert "SECRET123" not in msg
