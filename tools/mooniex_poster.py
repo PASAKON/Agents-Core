@@ -59,7 +59,7 @@ def _api_call(method: str, endpoint: str, payload: dict | None = None) -> dict:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         headers = {"Content-Type": "application/json; charset=utf-8"} if data is not None else {}
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=180) as resp:
+        with urllib.request.urlopen(req, timeout=360) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     if method == "GET":
@@ -73,7 +73,7 @@ def _api_call(method: str, endpoint: str, payload: dict | None = None) -> dict:
         "body = sys.stdin.buffer.read()\n"
         f"req = urllib.request.Request({url!r}, data=body, headers={{'Content-Type':'application/json'}}, method={method!r})\n"
         "try:\n"
-        "    resp = urllib.request.urlopen(req, timeout=180)\n"
+        "    resp = urllib.request.urlopen(req, timeout=360)\n"
         "    sys.stdout.buffer.write(resp.read())\n"
         "except urllib.error.HTTPError as e:\n"
         "    sys.stdout.buffer.write(e.read())"
@@ -88,6 +88,19 @@ def _api_call(method: str, endpoint: str, payload: dict | None = None) -> dict:
             f"Remote API error: {proc.stderr.decode('utf-8', 'replace')} {proc.stdout.decode('utf-8', 'replace')}"
         )
     return json.loads(proc.stdout.decode("utf-8"))
+
+
+_HASHTAG_TOKEN = r"#[A-Za-z0-9_\u0E00-\u0E7F]+"
+
+
+def _build_tiktok_caption(desc: str, explicit_caption: str | None = None) -> str:
+    """Build caption from line 1 + unique hashtags without doubling trailing #tags on line 1."""
+    if explicit_caption:
+        return explicit_caption
+    tags_line = " ".join(re.findall(_HASHTAG_TOKEN, desc))
+    first_line = desc.splitlines()[0].strip() if desc.strip() else ""
+    clean_first = re.sub(rf"(?:\s*{_HASHTAG_TOKEN})+\s*$", "", first_line).strip()
+    return f"{clean_first} {tags_line}".strip()
 
 
 def _validate_description_hashtags(account: str, desc: str) -> None:
@@ -224,9 +237,7 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
     date_parts = args.date.strip().split()
     short_date = " ".join(date_parts[:2]) if len(date_parts) >= 2 else args.date.strip()
-    tags_line = " ".join(re.findall(r"#[A-Za-z0-9_\u0E00-\u0E7F]+", desc))
-    first_line = desc.splitlines()[0].strip()
-    caption = args.tiktok_caption or f"{first_line} {tags_line}".strip()
+    caption = _build_tiktok_caption(desc, args.tiktok_caption)
 
     core_root = Path(__file__).resolve().parent.parent
     if str(core_root) not in sys.path:

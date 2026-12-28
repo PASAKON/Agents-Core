@@ -62,8 +62,9 @@ def run_cuts(clip: Path, out: Path, threads: int) -> None:
     t0 = time.monotonic()
     tn = TransNetV2().cpu().eval()
     # predict_video() starts ffmpeg with an open stdin, which hangs in a background job.
+    # Force single-thread decode: FFmpeg 6.1 HEVC (bytevc1) frame-threading deadlocks when -threads > 1.
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-nostdin", "-threads", str(threads), "-i", str(clip),
+        ["ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-filter_threads", "1", "-i", str(clip),
          "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "48x27", "pipe:"],
         stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=600,
     ).stdout
