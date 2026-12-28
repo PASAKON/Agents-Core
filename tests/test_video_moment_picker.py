@@ -45,6 +45,7 @@ def test_allocate_moments_gives_hook_priority_quota():
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
 def test_run_picker_writes_moments_and_strips_on_synth_clip(tmp_path: Path):
+    pytest.importorskip("cv2")
     clip = tmp_path / "m.mp4"
     subprocess.run(
         [

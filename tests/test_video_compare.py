@@ -51,6 +51,7 @@ def _make_video(
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
 def test_video_compare_catches_all_three_planted_errors(tmp_path: Path):
+    pytest.importorskip("cv2")
     orig = tmp_path / "orig.mp4"
     reb = tmp_path / "rebuild.mp4"
     # Planted errors:
@@ -89,6 +90,7 @@ def test_video_compare_catches_all_three_planted_errors(tmp_path: Path):
 
 @pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
 def test_video_compare_identical_clip_scores_near_100(tmp_path: Path):
+    pytest.importorskip("cv2")
     orig = tmp_path / "same.mp4"
     _make_video(orig, cut_s=2.0, lower_box_x=20, with_audio_burst=True)
     rep = vc.compare_videos(orig, orig, tmp_path / "same_out", sample_fps=5.0, write_sheets=False)
