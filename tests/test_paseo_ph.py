@@ -997,3 +997,24 @@ for line in sys.stdin:
     r = apply()
     assert r.returncode == 2 and "REFUSED" in r.stderr
     assert json.loads((system / "hooks.json").read_text()) == {"hooks": {"Stop": []}}
+
+
+def test_home_prefers_shared_home_when_only_shared_has_org_on(tmp_path, monkeypatch):
+    fake_user_home = tmp_path / "user"
+    mine = fake_user_home / ".local" / "share" / "mooniex-paseo" / "home"
+    shared = tmp_path / "shared"
+    mine.mkdir(parents=True)
+    shared.mkdir(parents=True)
+    monkeypatch.delenv("ORG_PASEO_HOME", raising=False)
+    monkeypatch.setattr(paseo_ph, "_is_nt", lambda: False)
+    monkeypatch.setattr(paseo_ph.Path, "home", staticmethod(lambda: fake_user_home))
+    monkeypatch.setattr(paseo_ph, "SHARED_HOME", shared)
+
+    # Neither has org-on -> mine wins
+    assert paseo_ph.home() == mine
+    # Only shared has org-on -> shared wins
+    (shared / "org-on").write_text("1", encoding="utf-8")
+    assert paseo_ph.home() == shared
+    # Both have org-on -> mine wins
+    (mine / "org-on").write_text("1", encoding="utf-8")
+    assert paseo_ph.home() == mine

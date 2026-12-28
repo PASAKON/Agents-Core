@@ -38,9 +38,16 @@ from lib.care.llm_client import GEMINI_RESPONSE_SCHEMA, parse_care_decision_json
 from lib.care.lunar_rules import (
     apply_lunar_rules,
     find_other_allowlist_violations,
+    is_account_bound,
     is_account_not_bound,
+    is_bare_politeness_ack,
+    is_exness_email_delay,
     is_missing_money_or_rebate,
+    is_payout_day_question,
+    is_policy_question,
+    looks_like_rate_question,
     normalize_intent,
+    strip_platform_system_banner,
 )
 from lib.care.outbound_facts import (
     check_outbound_facts,
@@ -738,15 +745,16 @@ def run_shadow_turn(
     day_bkk = _day_bkk(now_dt)
     ch = str(channel_slug or "mooniex").strip().lower()
     agno_norm = _normalize_action(agno_action)
+    clean_inbound = strip_platform_system_banner(inbound)
     eff_broker = (
         dict(broker_result)
         if isinstance(broker_result, Mapping) and broker_result
         else extract_broker_result_from_tool_calls(tool_calls)
     )
     broker_ctx = classify_broker_context(
-        eff_broker, inbound=inbound, tool_calls=tool_calls, mt5_id_hint=mt5_id_hint
+        eff_broker, inbound=clean_inbound, tool_calls=tool_calls, mt5_id_hint=mt5_id_hint
     )
-    customer_text, extra_nums = _customer_text_and_extra_nums(history, inbound, eff_broker)
+    customer_text, extra_nums = _customer_text_and_extra_nums(history, clean_inbound, eff_broker)
     agno_facts = _facts_summary(
         ch,
         agno_bubbles,
@@ -796,24 +804,37 @@ def run_shadow_turn(
 
     try:
         canonical = _resolve_canonical_channel(ch)
-        if is_missing_money_or_rebate(inbound):
+        if is_bare_politeness_ack(clean_inbound, history=history):
+            ruled = apply_lunar_rules(ch, history=history, inbound=clean_inbound, broker_result=eff_broker)
+            raw_res = {"action": "skip", "intent": "other", "confidence": 1.0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "usd": 0.0}
+        elif is_missing_money_or_rebate(clean_inbound):
             ruled = apply_lunar_rules(
-                canonical,
+                ch,
                 history=history,
-                inbound=inbound,
+                inbound=clean_inbound,
                 broker_result=eff_broker,
                 model_intent="missing_money",
             )
             raw_res = {"action": "escalate", "intent": "missing_money", "confidence": 1.0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "usd": 0.0}
         elif is_account_not_bound(eff_broker):
             ruled = apply_lunar_rules(
-                canonical,
+                ch,
                 history=history,
-                inbound=inbound,
+                inbound=clean_inbound,
                 broker_result=eff_broker,
                 model_intent="account_not_bound",
             )
             raw_res = {"action": "reply", "intent": "account_not_bound", "confidence": 1.0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "usd": 0.0}
+        elif is_exness_email_delay(clean_inbound, history=history, broker_result=eff_broker) and not (
+            is_policy_question(clean_inbound) or is_payout_day_question(clean_inbound) or looks_like_rate_question(clean_inbound, history=history)
+        ):
+            ruled = apply_lunar_rules(ch, history=history, inbound=clean_inbound, broker_result=eff_broker, model_intent="other")
+            raw_res = {"action": "reply", "intent": "other", "confidence": 1.0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "usd": 0.0}
+        elif is_account_bound(eff_broker) and not (
+            is_policy_question(clean_inbound) or is_payout_day_question(clean_inbound) or looks_like_rate_question(clean_inbound, history=history)
+        ):
+            ruled = apply_lunar_rules(ch, history=history, inbound=clean_inbound, broker_result=eff_broker, model_intent="other")
+            raw_res = {"action": "reply", "intent": "other", "confidence": 1.0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "usd": 0.0}
         else:
             api_key = _resolve_gemini_api_key(env)
             if not api_key and http_post_fn is None:
@@ -826,7 +847,7 @@ def run_shadow_turn(
             sys_prompt, user_prompt = build_shadow_prompts(
                 ch,
                 history=history,
-                inbound=inbound,
+                inbound=clean_inbound,
                 broker_result=eff_broker,
                 skill_root=skill_root,
             )
@@ -900,9 +921,9 @@ def run_shadow_turn(
             allowlist_hits = find_other_allowlist_violations(canonical, raw_res.get("bubbles") or ())
             record["shadow_allowlist_violations"] = _category_only(allowlist_hits)
             ruled = apply_lunar_rules(
-                canonical,
+                ch,
                 history=history,
-                inbound=inbound,
+                inbound=clean_inbound,
                 broker_result=eff_broker,
                 model_intent=raw_res.get("intent"),
                 model_action=str(raw_res.get("action") or "reply"),
@@ -919,7 +940,7 @@ def run_shadow_turn(
         )
         action_match = agno_norm == shadow_norm
         sample = _maybe_build_sample(
-            inbound=inbound,
+            inbound=clean_inbound,
             agno_bubbles=agno_bubbles,
             shadow_bubbles=shadow_bubbles,
             action_match=action_match,
