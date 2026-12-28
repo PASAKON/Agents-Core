@@ -384,3 +384,27 @@ def test_d30_older_than_30d_records_explicit_analytics_window_reason(tmp_path: P
     assert d["d30_due"][0]["search_pct"] is None
     assert d["d30_due"][0]["search_reason"] == "outside_bl_studio_pull_30d_analytics_window"
     assert any(m["field"] == "d30_per_video_analytics" for m in d["missing_data"])
+
+
+def test_zero_video_count_marks_step_failed(tmp_path: Path) -> None:
+    cfg = _cfg()
+    date_str = "2026-12-28"
+    now = datetime(2026, 12, 28, 1, 0, tzinfo=timezone.utc)
+    _write_json(tmp_path / "state" / "cgo" / "bl" / f"pull-{date_str}.json", {
+        "account_window": {"follower_num": 2962},
+        "videos": [],
+    })
+    _write_json(tmp_path / "state" / "cgo" / "mpk" / f"pull-{date_str}.json", {
+        "account_window": {"follower_num": 83024},
+        "videos": [{"video_id": "v1", "post_time_utc": (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"), "views": 10}],
+    })
+    statuses = {
+        "tiktok_black_liquidity": {"status": "ok", "exit_code": 0, "reason": None},
+        "tiktok_mypasakon": {"status": "ok", "exit_code": 0, "reason": None},
+    }
+    d = cgo_daily.build_daily_digest(date_str=date_str, cfg=cfg, root=tmp_path, step_statuses=statuses, now=now)
+    assert d["accounts"]["black_liquidity"]["video_count"] == 0
+    assert d["step_statuses"]["tiktok_black_liquidity"]["status"] == "failed"
+    assert d["step_statuses"]["tiktok_black_liquidity"]["reason"] == "empty_video_list"
+    assert any(f["step"] == "tiktok_black_liquidity" and f["reason"] == "empty_video_list" for f in d["failed_steps"])
+    assert d["step_statuses"]["tiktok_mypasakon"]["status"] == "ok"
