@@ -169,6 +169,7 @@ EXPIRES_DEFAULT_H = 24.0
 EXPIRES_MIN_S, EXPIRES_MAX_S = 600, 604800   # 10 min .. 7 days (§2)
 ASKS_PATH = "/api/run/asks"
 QUESTIONS_PATH = "/api/run/questions"
+REMINDERS_PATH = "/api/run/reminders"
 GROUPS_PATH = "/api/run/question-groups"   # QUESTIONS.md §10
 MEDIA_PATH = "/api/run/question-media"     # QUESTIONS.md §11: one raw upload per file
 COMMENT_IMAGES_MAX = 5
@@ -203,6 +204,13 @@ _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _ID_RE = re.compile(r"^RUN-[A-Za-z0-9][A-Za-z0-9-]{3,63}$")
 _QID_RE = re.compile(r"^Q-[0-9]{8}-[0-9]{4}-[0-9a-f]{4}\Z")   # QUESTIONS.md §2
 _GID_RE = re.compile(r"^QG-[0-9]{8}-[0-9]{4}-[0-9a-f]{4}\Z")  # QUESTIONS.md §10
+_RID_RE = re.compile(r"^REM-[0-9]{8}-[0-9]{4}-[0-9a-f]{4}\Z") # #112 countdown reminders
+REMINDER_TITLE_MAX = 120
+REMINDER_CONTEXT_MAX = 240
+REMINDER_URL_MAX = 500
+REMINDER_URL_LABEL_MAX = 28
+REMINDER_GRACE_MAX = 240
+_REMINDER_ISO_TZ_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})\Z")
 
 
 class Refused(Exception):
@@ -2303,7 +2311,10 @@ def _hub_error(e: urllib.error.HTTPError) -> HubError:
 
 
 def _is_question_path(path: str) -> bool:
-    return any(path == base or path.startswith(base + "/") for base in (QUESTIONS_PATH, GROUPS_PATH, MEDIA_PATH))
+    return any(
+        path == base or path.startswith(base + "/")
+        for base in (QUESTIONS_PATH, GROUPS_PATH, MEDIA_PATH, REMINDERS_PATH)
+    )
 
 
 def _request(method: str, path: str, *, body: Any = None, query: dict | None = None,
@@ -2363,10 +2374,16 @@ def normalize_id(raw: str) -> str:
     s = (raw or "").strip()
     if "#" in s:  # the phone URL .../run#RUN-... or .../run#Q-...
         s = s.rsplit("#", 1)[1]
-    if not (_ID_RE.match(s) or _QID_RE.match(s) or _GID_RE.match(s)):
+    if not (_ID_RE.match(s) or _QID_RE.match(s) or _GID_RE.match(s) or _RID_RE.match(s)):
         raise Refused(f"not a Run Inbox id: {raw!r} (expected RUN-YYYYMMDD-HHMM-xxxx, "
-                      "Q-YYYYMMDD-HHMM-xxxx, QG-YYYYMMDD-HHMM-xxxx, or its /run#... URL)")
+                      "Q-YYYYMMDD-HHMM-xxxx, QG-YYYYMMDD-HHMM-xxxx, REM-YYYYMMDD-HHMM-xxxx, "
+                      "or its /run#... URL)")
     return s
+
+
+def is_reminder_id(ask_id: str) -> bool:
+    """A countdown reminder's id (REM-...), #112."""
+    return ask_id.startswith("REM-")
 
 
 def is_question_id(ask_id: str) -> bool:
@@ -2389,6 +2406,10 @@ def _ask_path(ask_id: str, suffix: str = "") -> str:
 
 def _question_path(question_id: str, suffix: str = "") -> str:
     return f"{QUESTIONS_PATH}/{urllib.parse.quote(question_id, safe='')}{suffix}"
+
+
+def _reminder_path(reminder_id: str, suffix: str = "") -> str:
+    return f"{REMINDERS_PATH}/{urllib.parse.quote(reminder_id, safe='')}{suffix}"
 
 
 def _group_path(group_id: str) -> str:
@@ -3571,7 +3592,125 @@ def cmd_list_questions(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _normalize_reminder_at(raw: str) -> str:
+    s = (raw or "").strip()
+    if not _REMINDER_ISO_TZ_RE.match(s):
+        raise Refused("invalid_target_at: --at must be ISO 8601 with timezone (e.g. 2026-12-29T05:00:00+07:00)")
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        raise Refused("invalid_target_at: could not parse --at timestamp") from None
+    if dt.tzinfo is None:
+        raise Refused("invalid_target_at: --at must include timezone offset")
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _validate_reminder_url(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s or not s.startswith("https://") or len(s) > REMINDER_URL_MAX:
+        raise Refused(f"invalid_url: strict https:// URL at most {REMINDER_URL_MAX} chars required")
+    if any(ch.isspace() for ch in s):
+        raise Refused("invalid_url: URL must not contain whitespace")
+    parts = urllib.parse.urlsplit(s)
+    if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+        raise Refused("invalid_url: strict https:// URL without credentials required")
+    return s
+
+
+def build_reminder_payload(args: argparse.Namespace) -> dict:
+    """Validate and build the POST /api/run/reminders body (C-level only, #112)."""
+    req = resolve_requester(getattr(args, "session", None), getattr(args, "role", None), None)
+    role = req["role"]
+    allowed_roles = c_level_roles()
+    if role not in allowed_roles:
+        raise Refused(
+            f"clevel_only: countdown reminders are for C-level roles ({'/'.join(allowed_roles)}); "
+            f"this requester is role {role!r}."
+        )
+    title = (args.title or "").strip()
+    if not title or "\n" in title or "\r" in title or len(title) > REMINDER_TITLE_MAX:
+        raise Refused(f"invalid_title: one line, 1..{REMINDER_TITLE_MAX} characters required")
+    target_at = _normalize_reminder_at(args.at)
+    grace = int(args.grace_minutes)
+    if grace < 0 or grace > REMINDER_GRACE_MAX:
+        raise Refused(f"invalid_grace_minutes: expected 0..{REMINDER_GRACE_MAX}")
+    sess = str(req.get("session") or "")
+    created_by = sess if (sess == role or sess.startswith(f"{role}-")) else (f"{role}-{sess}" if sess else role)
+    payload: dict[str, Any] = {
+        "title": title,
+        "target_at": target_at,
+        "grace_minutes": grace,
+        "created_by": created_by,
+    }
+    if getattr(args, "context", None):
+        ctx = args.context.strip()
+        if "\n" in ctx or "\r" in ctx or len(ctx) > REMINDER_CONTEXT_MAX:
+            raise Refused(f"invalid_context: one line, at most {REMINDER_CONTEXT_MAX} characters")
+        if ctx:
+            payload["context"] = ctx
+    if getattr(args, "url", None):
+        payload["url"] = _validate_reminder_url(args.url)
+    if getattr(args, "url_label", None):
+        lbl = args.url_label.strip()
+        if "\n" in lbl or "\r" in lbl or len(lbl) > REMINDER_URL_LABEL_MAX:
+            raise Refused(f"invalid_url_label: one line, at most {REMINDER_URL_LABEL_MAX} characters")
+        if lbl:
+            payload["url_label"] = lbl
+    leaks = find_secret_shapes(payload)
+    if leaks:
+        raise Refused(f"secret_shaped_value: refused before send ({', '.join(leaks)})")
+    return payload
+
+
+def cmd_remind(args: argparse.Namespace) -> int:
+    payload = build_reminder_payload(args)
+    if args.dry_run:
+        base = question_base_url()
+        print(json.dumps({"dry_run": True, "would_post": base + REMINDERS_PATH, "payload": payload},
+                         indent=2, ensure_ascii=False))
+        return EXIT_OK
+    resp = _unwrap(_call("POST", REMINDERS_PATH, body=payload))
+    if not isinstance(resp.get("id"), str) or not _RID_RE.match(resp["id"]):
+        raise HubError(f"hub answered without a valid REM- id: {resp!r}")
+    if args.json:
+        print(json.dumps(resp, indent=2, ensure_ascii=False))
+    else:
+        print(f"{resp['id']}  {resp.get('target_at', payload['target_at'])}  {resp.get('title', payload['title'])}")
+    return EXIT_OK
+
+
+def cmd_list_reminders(args: argparse.Namespace) -> int:
+    query = {"status": args.status or "active"}
+    if args.limit:
+        query["limit"] = str(args.limit)
+    resp = _call("GET", REMINDERS_PATH, query=query)
+    items = resp.get("reminders") if isinstance(resp, dict) else resp
+    items = [r for r in (items or []) if isinstance(r, dict)]
+    if args.json:
+        print(json.dumps(items, indent=2, ensure_ascii=False))
+        return EXIT_OK
+    if not items:
+        print("(no reminders)")
+        return EXIT_OK
+    for r in items:
+        extra = f"  {r['url']}" if r.get("url") else ""
+        print(f"{r.get('id', '?')}  {str(r.get('state') or r.get('status') or '?'):<9} "
+              f"{r.get('target_at', '?')}  {r.get('title', '?')}{extra}")
+    return EXIT_OK
+
+
+def cmd_cancel_reminder(args: argparse.Namespace) -> int:
+    rid = normalize_id(args.id)
+    if not is_reminder_id(rid):
+        raise Refused(f"expected REM-YYYYMMDD-HHMM-xxxx id, got {args.id!r}")
+    resp = _unwrap(_call("POST", _reminder_path(rid, "/cancel"), body={}))
+    print(f"{resp.get('id', rid)} {resp.get('status', 'dismissed')}")
+    return EXIT_OK
+
+
 def cmd_list(args: argparse.Namespace) -> int:
+    if args.reminders:
+        return cmd_list_reminders(args)
     if args.questions:
         return cmd_list_questions(args)
     query = {}
@@ -3602,6 +3741,10 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     if is_group_id(ask_id):
         raise Refused("a group has no cancel of its own: cancel each question by its Q- id "
                       f"(python3 tools/ask_run.py wait {ask_id} --max-wait 1 lists them)")
+    if is_reminder_id(ask_id):
+        resp = _unwrap(_call("POST", _reminder_path(ask_id, "/cancel"), body={}))
+        print(f"{resp.get('id', ask_id)} {resp.get('status', 'dismissed')}")
+        return EXIT_OK
     path = _question_path(ask_id, "/cancel") if is_question_id(ask_id) else _ask_path(ask_id, "/cancel")
     resp = _unwrap(_call("POST", path, body={}))
     print(f"{resp.get('id', ask_id)} {resp.get('status', 'cancelled')}")
@@ -3799,12 +3942,29 @@ def _parser() -> argparse.ArgumentParser:
     w.add_argument("--lines", type=int, default=TAIL_LINES, help="output tail lines to print (0 = all)")
     w.add_argument("--json", action="store_true", help="print the final record as JSON")
 
-    ls = sub.add_parser("list", help="your own asks (or, with --questions, your own questions)")
+    ls = sub.add_parser("list", help="your own asks (or, with --questions / --reminders, questions or reminders)")
     ls.add_argument("--questions", action="store_true", help="list question cards instead of command cards")
+    ls.add_argument("--reminders", action="store_true", help="list countdown reminder cards (#112)")
     ls.add_argument("--status", help="pending | running | done | all (the hub's filter); "
-                                     "with --questions: pending | answered | done | all")
+                                     "with --questions: pending | answered | done | all; "
+                                     "with --reminders: active | dismissed | all")
     ls.add_argument("--limit", type=int, default=50)
     ls.add_argument("--json", action="store_true")
+
+    rm = sub.add_parser("remind", help="create a no-submit /run live countdown reminder card (C-level only, #112)")
+    rm.add_argument("--title", required=True, help="reminder title (one line, at most 120 chars)")
+    rm.add_argument("--at", required=True, help="target timestamp ISO 8601 with timezone, e.g. 2026-12-29T05:00:00+07:00")
+    rm.add_argument("--context", help="optional 1-line context note (at most 240 chars)")
+    rm.add_argument("--url", help="optional strict https:// link (Zoom, Meet, Calendar)")
+    rm.add_argument("--url-label", help="optional link pill label (at most 28 chars)")
+    rm.add_argument("--grace-minutes", type=int, default=30, help="live grace window in minutes (0..240, default 30)")
+    rm.add_argument("--session", help="override requester session id")
+    rm.add_argument("--role", help="override requester role (must be C-level)")
+    rm.add_argument("--dry-run", action="store_true", help="validate and print JSON without calling the hub")
+    rm.add_argument("--json", action="store_true", help="print created reminder JSON")
+
+    cr = sub.add_parser("cancel-reminder", help="dismiss/cancel your own countdown reminder (REM-...)")
+    cr.add_argument("id")
 
     x = sub.add_parser("cancel", help="cancel your own pending ask or question (RUN-... / Q-...)")
     x.add_argument("id")
@@ -3892,6 +4052,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_create(args, script_args)
         if args.verb == "ask":
             return cmd_ask(args)
+        if args.verb == "remind":
+            return cmd_remind(args)
+        if args.verb == "cancel-reminder":
+            return cmd_cancel_reminder(args)
         if args.verb == "payout":
             return cmd_payout(args)
         if args.verb == "slip":
