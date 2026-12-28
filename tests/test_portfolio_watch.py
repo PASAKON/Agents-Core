@@ -99,7 +99,11 @@ def test_delivery_wakes_the_live_fallback_after_writing(box, monkeypatch):
     assert go(T)[0] == 0
     assert woken == [("cto-current", "PORTFOLIO-WATCH")]
     assert letters(PH) == []
-    assert state()["proj:late"]["sent"] == ["first"]
+    (fallback_letter,) = letters("cto-current")
+    assert fallback_letter["body"].splitlines()[0] == f"redirected: meant for {PH}"
+    assert state()["proj:late"]["redirected_to"] == "cto-current"
+    assert state()["proj:late"]["redirected"] == {"first": "cto-current"}
+    assert state()["proj:late"]["sent"] == []
 
 
 def test_no_live_watch_recipient_stays_due(box, monkeypatch):
