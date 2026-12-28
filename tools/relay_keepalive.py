@@ -42,6 +42,7 @@ HOMES = [
         "local": 29385,
         "account": "LINE OA SomPong (winbox)",
         "ok_hosts": ("manager.line.biz", "chat.line.biz"),
+        "start_url": "https://manager.line.biz/",
         "sso": True,
     },
     {
@@ -50,6 +51,7 @@ HOMES = [
         "local": 29386,
         "account": "XM Partner (winbox)",
         "ok_hosts": ("mypartners.xm.com",),
+        "start_url": "https://mypartners.xm.com/",
         "sso": False,
     },
 ]
@@ -192,17 +194,32 @@ def check_home(home: dict, state: dict, dry: bool) -> str:
         if not target:
             return alert(home, "Chrome has no page open", state, dry)
         ws = local_ws(target, home["local"], home["port"])
-        host = urlsplit(target.get("url", "")).hostname
+        raw_url = (target.get("url") or "").strip()
+        host = urlsplit(raw_url).hostname
+        navigated_from_blank = False
         if not dry:
             wake_page(ws)
-        if is_signed_in(target.get("url", ""), home["ok_hosts"]):
-            if not dry:
+            start_url = home.get("start_url", "")
+            if raw_url in ("", "about:blank") and start_url.startswith("https://"):
+                try:
+                    cdp(ws, "Page.navigate", {"url": start_url}, timeout=15.0)
+                    time.sleep(8)
+                    target = page_target(home["local"]) or target
+                    raw_url = (target.get("url") or "").strip()
+                    host = urlsplit(raw_url).hostname
+                    navigated_from_blank = True
+                except Exception:
+                    pass
+        if is_signed_in(raw_url, home["ok_hosts"]):
+            if not dry and not navigated_from_blank:
                 cdp(ws, "Page.reload", {"ignoreCache": False})
                 time.sleep(12)
                 target = page_target(home["local"]) or target
-            if is_signed_in(target.get("url", ""), home["ok_hosts"]):
+                raw_url = (target.get("url") or "").strip()
+            if is_signed_in(raw_url, home["ok_hosts"]):
                 state.pop(f"alert:{home['name']}", None)
-                return f"ok ({host}, {'checked' if dry else 'reloaded'})"
+                action = "recovered from blank" if navigated_from_blank else ("checked" if dry else "reloaded")
+                return f"ok ({host}, {action})"
         # signed out
         if home["sso"]:
             day = now_th().strftime("%Y-%m-%d")

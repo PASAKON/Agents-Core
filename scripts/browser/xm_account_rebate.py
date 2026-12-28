@@ -14,6 +14,26 @@ TH = ["ม.ค.","ก.พ.","มี.ค.","เม.ย.","พ.ค.","มิ.ย."
 ROWS = r"""()=>[...document.querySelectorAll('tbody tr')].map(r=>[...r.querySelectorAll('td')].map(c=>c.innerText.replace(/[\u202a\u202c]/g,'').trim().replace(/\s+/g,' ')))"""
 usd = lambda s: float(s.replace('$','').replace(',','') or 0)
 
+def wake_page(pg) -> None:
+    """Wake a stalled/backgrounded Chrome tab before navigating or querying."""
+    cdp = None
+    try:
+        cdp = pg.context.new_cdp_session(pg)
+    except Exception:
+        return
+    try:
+        for method in ("Page.enable", "Runtime.runIfWaitingForDebugger", "Page.bringToFront"):
+            try:
+                cdp.send(method)
+            except Exception:
+                pass
+    finally:
+        try:
+            cdp.detach()
+        except Exception:
+            pass
+
+
 def goto(pg, route, wait=3000):
     pg.goto(BASE + route, wait_until="domcontentloaded"); pg.wait_for_timeout(wait)
 
@@ -43,6 +63,7 @@ def main(acc, d1, d2):
     with sync_playwright() as p:
         b = p.chromium.connect_over_cdp(CDP); pg = b.contexts[0].new_page()
         try:
+            wake_page(pg)
             # cold load first and wait: the SPA bounces a cold hash route back to '#/'
             pg.goto(BASE + "#/reports/trader-list/real", wait_until="domcontentloaded"); pg.wait_for_timeout(8000)
             if "login" in pg.evaluate("location.hash"): sys.exit("SIGNED OUT - open a relay-login request, never type credentials")
