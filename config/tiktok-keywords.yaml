@@ -1,0 +1,79 @@
+# Single source of truth for TikTok/LINE Rebate lead keyword attribution (#107).
+# Mirror of SomPong/docs/coo/tiktok-keywords.md — COS owns volatile keyword edits.
+# Zero model tokens: consumed deterministically by tools/rebate_leads_export.py.
+schema_version: "1.0"
+owner: cos
+
+sources:
+  comments_db: state/bl-comment-reply/ledger.sqlite3
+  dm_db: /opt/MoonieXHQ/Work/bl-dm/state/bl_dm.sqlite3
+  care_db: /opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db
+  line_counts_json: /opt/MoonieXHQ/Work/MoonieXCare/coo-report/line-counts.json
+
+settings:
+  timezone: Asia/Bangkok
+  anchor_hour_th: 6
+  anchor_minute_th: 30
+  stale_after_hours: 24
+  output_filename: rebate_leads.json
+
+# Unique per-clip Sales/Rebate keywords (starting Fri 1 Jan 2027).
+# Attribution precedence: exact_unique_clip_keyword > fuzzy_unique_clip_keyword > generic_intent_keyword.
+# Example entry:
+#   - channel: black_liquidity
+#     clip_id: EP86
+#     arm: S1_utility_howto
+#     keyword: "คืนสเปรด86"
+#     intent: rebate
+#     fuzzy_aliases: ["BL86", "คืนเสปรด86"]
+unique_clip_keywords: []
+
+# Generic overlapping keywords mapped to clip_id "unattributed_generic".
+generic_intent_keywords:
+  - channel: black_liquidity
+    clip_id: unattributed_generic
+    arm: generic
+    intent: rebate
+    keywords:
+      - "คืนสเปรด"
+      - "คืนเสปรด"
+      - "คืนสเปรต"
+      - "รีเบต"
+      - "รีเบท"
+      - "rebate"
+      - "XM"
+      - "เอ็กซ์เอ็ม"
+      - "EXNESS"
+      - "เอ็กซ์เนส"
+      - "คืนค่าคอม"
+      - "เงินคืนค่าเทรด"
+  - channel: black_liquidity
+    clip_id: unattributed_generic
+    arm: generic
+    intent: other/checklist
+    keywords:
+      - "เช็กลิสต์"
+      - "เช็คลิสต์"
+      - "checklist"
+      - "ขอลิสต์"
+  - channel: black_liquidity
+    clip_id: unattributed_generic
+    arm: generic
+    intent: other/explainer
+    keywords:
+      - "ควอนตัม"
+  - channel: black_liquidity
+    clip_id: unattributed_generic
+    arm: generic
+    intent: other/bot-checklist
+    keywords:
+      - "เช็กบอท"
+      - "เช็คบอท"
+
+broker_keywords:
+  xm:
+    - "xm"
+    - "เอ็กซ์เอ็ม"
+  exness:
+    - "exness"
+    - "เอ็กซ์เนส"

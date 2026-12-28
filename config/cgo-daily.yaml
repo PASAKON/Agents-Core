@@ -1,6 +1,6 @@
 # Daily zero-model CGO viral-loop pipeline config (shared CGO + CMO pipeline).
 # Schedule: pull + digest at 06:30 Asia/Bangkok; wake CGO at 08:50 Asia/Bangkok.
-# Competitor channels and rebate_leads.json are intentionally out of scope until CEO/COS confirm.
+# Competitor channels stay out of scope until CEO/COS confirm; rebate_leads.json wired (#107).
 timezone: Asia/Bangkok
 pull_schedule: "06:30"
 wake_schedule: "08:50"
@@ -12,6 +12,11 @@ daily_dir_template: state/cgo/daily/{date}
 digest_path_template: state/cgo/daily-digest-{date}.json
 alerts_path_template: state/cgo/alerts-{date}.json
 retention_map_filename: retention_map.csv
+
+rebate_leads:
+  enabled: true
+  keywords_config: config/tiktok-keywords.yaml
+  output_filename: rebate_leads.json
 
 tiktok_accounts:
   - name: black_liquidity
