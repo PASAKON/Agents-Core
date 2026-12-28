@@ -36,10 +36,12 @@ if str(ROOT) not in sys.path:
 
 DEFAULT_KEYWORDS_CONFIG = ROOT / "config" / "tiktok-keywords.yaml"
 BKK = timezone(timedelta(hours=7))
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 UNATTRIBUTED_CLIP_ID = "unattributed_generic"
 BROKERS = ("xm", "exness", "unknown")
-WINDOWS = ("h24", "h72", "d7")
+WINDOWS = ("h24", "h72", "d7", "d30")
+_BAD_SOURCE_STATUSES = ("error", "stale", "not_wired", "manual_or_not_wired")
+_ITEM_ID_RE = re.compile(r"^\d{10,25}$")
 
 _ASCII_WORD_RE = re.compile(r"^[a-z0-9_]+$")
 _WS_RE = re.compile(r"\s+")
@@ -130,7 +132,7 @@ def _empty_bucket(*, include_handoffs: bool = False) -> dict[str, Any]:
         "dm_inquiries": 0,
         "line_inquiries": 0,
         "signup_submitted": 0,
-        "signup_verified": 0,
+        "signup_verified": None,
     }
     if include_handoffs:
         out["human_handoffs_open"] = 0
@@ -203,7 +205,7 @@ _ATTR_RANK = {
 }
 
 
-def match_keyword(text: str, cfg: Mapping[str, Any]) -> dict[str, str] | None:
+def match_keyword(text: str, cfg: Mapping[str, Any]) -> dict[str, Any] | None:
     """Match text against registered keywords with precedence:
     exact_unique_clip_keyword > fuzzy_unique_clip_keyword > generic_intent_keyword.
     """
@@ -218,9 +220,11 @@ def match_keyword(text: str, cfg: Mapping[str, Any]) -> dict[str, str] | None:
             continue
         kw = str(entry.get("keyword") or "")
         if kw and _kw_matches(norm, compact, kw):
+            vid = str(entry["video_id"]).strip() if entry.get("video_id") else None
             return {
                 "channel": str(entry.get("channel") or "black_liquidity"),
                 "clip_id": str(entry.get("clip_id") or UNATTRIBUTED_CLIP_ID),
+                "video_id": vid,
                 "arm": str(entry.get("arm") or "unknown"),
                 "keyword": kw,
                 "attribution_type": "exact_unique_clip_keyword",
@@ -232,9 +236,11 @@ def match_keyword(text: str, cfg: Mapping[str, Any]) -> dict[str, str] | None:
             continue
         for alias in entry.get("fuzzy_aliases") or ():
             if alias and _kw_matches(norm, compact, str(alias)):
+                vid = str(entry["video_id"]).strip() if entry.get("video_id") else None
                 return {
                     "channel": str(entry.get("channel") or "black_liquidity"),
                     "clip_id": str(entry.get("clip_id") or UNATTRIBUTED_CLIP_ID),
+                    "video_id": vid,
                     "arm": str(entry.get("arm") or "unknown"),
                     "keyword": str(entry.get("keyword") or alias),
                     "attribution_type": "fuzzy_unique_clip_keyword",
@@ -249,6 +255,7 @@ def match_keyword(text: str, cfg: Mapping[str, Any]) -> dict[str, str] | None:
                 return {
                     "channel": str(group.get("channel") or "black_liquidity"),
                     "clip_id": str(group.get("clip_id") or UNATTRIBUTED_CLIP_ID),
+                    "video_id": None,
                     "arm": str(group.get("arm") or "generic"),
                     "keyword": str(kw),
                     "attribution_type": "generic_intent_keyword",
@@ -256,12 +263,12 @@ def match_keyword(text: str, cfg: Mapping[str, Any]) -> dict[str, str] | None:
     return None
 
 
-def _pick_higher_match(cur: dict[str, str] | None, cand: dict[str, str] | None) -> dict[str, str] | None:
+def _pick_higher_match(cur: dict[str, Any] | None, cand: dict[str, Any] | None) -> dict[str, Any] | None:
     if cand is None:
         return cur
     if cur is None:
         return cand
-    if _ATTR_RANK.get(cand["attribution_type"], 0) > _ATTR_RANK.get(cur["attribution_type"], 0):
+    if _ATTR_RANK.get(str(cand["attribution_type"]), 0) > _ATTR_RANK.get(str(cur["attribution_type"]), 0):
         return cand
     return cur
 
@@ -285,24 +292,30 @@ def _source_status(last_ts_utc: datetime | None, *, end_utc: datetime, stale_aft
 
 def _record_clip_meta(
     clips: dict[tuple[str, str], dict[str, Any]],
-    match: Mapping[str, str],
+    match: Mapping[str, Any],
 ) -> tuple[str, str]:
-    key = (match["channel"], match["clip_id"])
+    key = (str(match["channel"]), str(match["clip_id"]))
+    vid = str(match["video_id"]).strip() if match.get("video_id") else None
     if key not in clips:
         clips[key] = {
-            "channel": match["channel"],
-            "clip_id": match["clip_id"],
-            "arm": match["arm"],
-            "keyword": match["keyword"],
-            "attribution_type": match["attribution_type"],
+            "channel": key[0],
+            "clip_id": key[1],
+            "video_id": vid,
+            "arm": str(match["arm"]),
+            "keyword": str(match["keyword"]),
+            "attribution_type": str(match["attribution_type"]),
             "h24": _empty_bucket(),
             "h72": _empty_bucket(),
             "d7": _empty_bucket(),
+            "d30": _empty_bucket(),
         }
-    elif _ATTR_RANK.get(match["attribution_type"], 0) > _ATTR_RANK.get(clips[key]["attribution_type"], 0):
-        clips[key]["attribution_type"] = match["attribution_type"]
-        clips[key]["keyword"] = match["keyword"]
-        clips[key]["arm"] = match["arm"]
+    else:
+        if _ATTR_RANK.get(str(match["attribution_type"]), 0) > _ATTR_RANK.get(clips[key]["attribution_type"], 0):
+            clips[key]["attribution_type"] = str(match["attribution_type"])
+            clips[key]["keyword"] = str(match["keyword"])
+            clips[key]["arm"] = str(match["arm"])
+        if vid and not clips[key].get("video_id"):
+            clips[key]["video_id"] = vid
     return key
 
 
@@ -324,11 +337,18 @@ def _scan_tiktok_comments(
         if "id" not in cols:
             return _source_status(None, end_utc=end_utc, stale_after_h=stale_after_h, err="missing_actions_table")
         wanted = (
-            "id", "account", "kind", "status", "reason", "author",
+            "id", "account", "subject", "kind", "status", "reason", "author",
             "context", "comment_text", "text", "text_norm", "created_at", "updated_at",
         )
         sel = [c for c in wanted if c in cols]
         rows = con.execute(f"SELECT {', '.join(sel)} FROM actions").fetchall()
+        watermark_ids: set[str] = set()
+        wm_cols = _table_columns(con, "clip_watermarks")
+        if "item_id" in wm_cols:
+            for wr in con.execute("SELECT item_id FROM clip_watermarks").fetchall():
+                item = str(wr[0] or "").strip()
+                if _ITEM_ID_RE.match(item):
+                    watermark_ids.add(item)
     except sqlite3.Error as exc:
         return _source_status(None, end_utc=end_utc, stale_after_h=stale_after_h, err=f"sqlite_error:{type(exc).__name__}")
     finally:
@@ -337,14 +357,22 @@ def _scan_tiktok_comments(
     from tools.bl_dm.offense import classify_offense_interest
 
     last_ts: datetime | None = None
+    for r in rows:
+        ts_c = _parse_ts_utc(r["created_at"] if "created_at" in r.keys() else None)
+        ts_u = _parse_ts_utc(r["updated_at"] if "updated_at" in r.keys() else None)
+        row_latest = max((t for t in (ts_c, ts_u) if t is not None), default=None)
+        if row_latest is not None and (last_ts is None or row_latest > last_ts):
+            last_ts = row_latest
+
+    status_obj = _source_status(last_ts, end_utc=end_utc, stale_after_h=stale_after_h, err=None)
+    if status_obj["status"] != "ok":
+        return status_obj
+
     seen: set[tuple[str, str, str, str]] = set()
     for r in rows:
         d = dict(r)
         ts_c = _parse_ts_utc(d.get("created_at"))
         ts_u = _parse_ts_utc(d.get("updated_at"))
-        row_latest = max((t for t in (ts_c, ts_u) if t is not None), default=None)
-        if row_latest is not None and (last_ts is None or row_latest > last_ts):
-            last_ts = row_latest
 
         # Count only real sent replies/DMs (never kind='like', dry_run, skipped, or failed rows).
         status = _norm_text(d.get("status"))
@@ -364,7 +392,7 @@ def _scan_tiktok_comments(
 
         # Production `actions` rows store the bot's public reply (no rebate/XM words) in `text`,
         # so search comment_text -> reason -> text -> context, preferring unique clip matches.
-        match: dict[str, str] | None = None
+        match: dict[str, Any] | None = None
         for candidate in (comment_text, reason_text, reply_text, context_text):
             if candidate:
                 match = _pick_higher_match(match, match_keyword(candidate, cfg))
@@ -379,6 +407,7 @@ def _scan_tiktok_comments(
                     match = {
                         "channel": "black_liquidity",
                         "clip_id": UNATTRIBUTED_CLIP_ID,
+                        "video_id": None,
                         "arm": "generic",
                         "keyword": cls.matched_term or f"{cls.intent or 'rebate'}_reply",
                         "attribution_type": "generic_intent_keyword",
@@ -387,13 +416,18 @@ def _scan_tiktok_comments(
         if match is None:
             continue
         account = str(d.get("account") or match["channel"] or "black_liquidity").strip().lstrip("@")
-        match = dict(match, channel=account or match["channel"])
+        vid = match.get("video_id")
+        if not vid and match["clip_id"] != UNATTRIBUTED_CLIP_ID:
+            subj = str(d.get("subject") or "").strip()
+            if subj in watermark_ids:
+                vid = subj
+        match = dict(match, channel=account or match["channel"], video_id=vid)
         author_key = str(d.get("author") or f"row:{d.get('id')}")
         broker = _detect_broker(" ".join((comment_text, reason_text, reply_text, context_text)), None, broker_kws)
         ck = _record_clip_meta(clips, match)
 
         for w in wins:
-            dedup_key = (w, account, author_key, match["clip_id"])
+            dedup_key = (w, account, author_key, str(match["clip_id"]))
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
@@ -402,7 +436,7 @@ def _scan_tiktok_comments(
             clips[ck][w]["comment_matches"] += 1
             clips[ck][w]["broker_split"][broker] += 1
 
-    return _source_status(last_ts, end_utc=end_utc, stale_after_h=stale_after_h, err=None)
+    return status_obj
 
 
 def _scan_tiktok_dms(
@@ -446,15 +480,21 @@ def _scan_tiktok_dms(
             t = _parse_ts_utc(c.get(k))
             if t is not None and (last_ts is None or t > last_ts):
                 last_ts = t
+    for m in msg_rows:
+        t = _parse_ts_utc(m.get("ts"))
+        if t is not None and (last_ts is None or t > last_ts):
+            last_ts = t
+
+    status_obj = _source_status(last_ts, end_utc=end_utc, stale_after_h=stale_after_h, err=None)
+    status_obj["open_handoffs"] = open_handoffs
+    if status_obj["status"] != "ok":
+        return status_obj
 
     for w in WINDOWS:
         totals[w]["human_handoffs_open"] += open_handoffs
 
     msgs_by_conv: dict[Any, list[dict[str, Any]]] = defaultdict(list)
     for m in msg_rows:
-        t = _parse_ts_utc(m.get("ts"))
-        if t is not None and (last_ts is None or t > last_ts):
-            last_ts = t
         direction = _norm_text(m.get("direction"))
         status = _norm_text(m.get("status"))
         if direction == "in" and status != "dry_run":
@@ -463,7 +503,7 @@ def _scan_tiktok_dms(
     seen: set[tuple[str, str, str]] = set()
     for cid, c in conv_by_id.items():
         in_msgs = msgs_by_conv.get(cid) or []
-        best_match: dict[str, str] | None = None
+        best_match: dict[str, Any] | None = None
         texts: list[str] = []
         msg_ts_list: list[datetime] = []
         for m in in_msgs:
@@ -486,6 +526,7 @@ def _scan_tiktok_dms(
                 best_match = {
                     "channel": "black_liquidity",
                     "clip_id": UNATTRIBUTED_CLIP_ID,
+                    "video_id": None,
                     "arm": "generic",
                     "keyword": "rebate",
                     "attribution_type": "generic_intent_keyword",
@@ -494,6 +535,7 @@ def _scan_tiktok_dms(
             best_match = {
                 "channel": "black_liquidity",
                 "clip_id": UNATTRIBUTED_CLIP_ID,
+                "video_id": None,
                 "arm": "generic",
                 "keyword": "unmatched_dm",
                 "attribution_type": "generic_intent_keyword",
@@ -505,7 +547,7 @@ def _scan_tiktok_dms(
         for w in WINDOWS:
             if not any(bounds[w][0] <= t < bounds[w][1] for t in all_ts):
                 continue
-            dedup_key = (w, str(cid), best_match["clip_id"])
+            dedup_key = (w, str(cid), str(best_match["clip_id"]))
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
@@ -514,7 +556,7 @@ def _scan_tiktok_dms(
             clips[ck][w]["dm_inquiries"] += 1
             clips[ck][w]["broker_split"][broker] += 1
 
-    return _source_status(last_ts, end_utc=end_utc, stale_after_h=stale_after_h, err=None)
+    return status_obj
 
 
 def _read_line_counts_sanity(path: Path) -> dict[str, Any] | None:
@@ -583,20 +625,29 @@ def _scan_line_care(
     finally:
         con.close()
 
-    for w in WINDOWS:
-        totals[w]["human_handoffs_open"] += open_esc
-
     last_ts: datetime | None = None
     for tr in th_rows:
         t = _parse_ts_utc(tr.get("last_received"))
         if t is not None and (last_ts is None or t > last_ts):
             last_ts = t
-
-    by_customer_window: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for qr in q_rows:
         t = _parse_ts_utc(qr.get("received_at"))
         if t is not None and (last_ts is None or t > last_ts):
             last_ts = t
+
+    st = _source_status(last_ts, end_utc=end_utc, stale_after_h=stale_after_h, err=None)
+    st["open_handoffs"] = open_esc
+    if sanity is not None:
+        st["counts_sanity"] = sanity
+    if st["status"] != "ok":
+        return st
+
+    for w in WINDOWS:
+        totals[w]["human_handoffs_open"] += open_esc
+
+    by_customer_window: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for qr in q_rows:
+        t = _parse_ts_utc(qr.get("received_at"))
         cid = str(qr.get("customer_id") or "")
         if not cid:
             continue
@@ -604,7 +655,7 @@ def _scan_line_care(
             by_customer_window[(w, cid)].append(qr)
 
     for (w, _cid), msgs in by_customer_window.items():
-        best_match: dict[str, str] | None = None
+        best_match: dict[str, Any] | None = None
         texts: list[str] = []
         for m in msgs:
             txt = str(m.get("text") or "")
@@ -615,6 +666,7 @@ def _scan_line_care(
             best_match = {
                 "channel": "line_mooniex",
                 "clip_id": UNATTRIBUTED_CLIP_ID,
+                "video_id": None,
                 "arm": "generic",
                 "keyword": "unmatched_line",
                 "attribution_type": "generic_intent_keyword",
@@ -626,9 +678,6 @@ def _scan_line_care(
         clips[ck][w]["line_inquiries"] += 1
         clips[ck][w]["broker_split"][broker] += 1
 
-    st = _source_status(last_ts, end_utc=end_utc, stale_after_h=stale_after_h, err=None)
-    if sanity is not None:
-        st["counts_sanity"] = sanity
     return st
 
 
@@ -656,6 +705,7 @@ def build_rebate_leads(
         "h24": (end_utc - timedelta(hours=24), end_utc),
         "h72": (end_utc - timedelta(hours=72), end_utc),
         "d7": (end_utc - timedelta(days=7), end_utc),
+        "d30": (end_utc - timedelta(days=30), end_utc),
     }
 
     p_comments = comments_db or _resolve_path(root, str(src_cfg.get("comments_db") or "state/bl-comment-reply/ledger.sqlite3"))
@@ -676,16 +726,60 @@ def build_rebate_leads(
         "partner_verify": {"status": "manual_or_not_wired", "note": "XM/Exness API match pending"},
     }
 
-    # Compute unattributed_generic share over d7 inquiries/comments
-    d7_total = totals["d7"]["comment_matches"] + totals["d7"]["dm_inquiries"] + totals["d7"]["line_inquiries"]
-    d7_generic = sum(
-        c["d7"]["comment_matches"] + c["d7"]["dm_inquiries"] + c["d7"]["line_inquiries"]
-        for c in clips.values()
-        if c["clip_id"] == UNATTRIBUTED_CLIP_ID
-    )
-    generic_share = round((d7_generic / d7_total) * 100.0, 1) if d7_total > 0 else 0.0
+    # Fail-loud rule (v1.1): emit `null` (NEVER fake `0`) for any metric whose upstream source is not "ok".
+    c_ok = sources["tiktok_comments"]["status"] == "ok"
+    d_ok = sources["tiktok_dm"]["status"] == "ok"
+    l_ok = sources["line_mooniex"]["status"] == "ok"
+    p_ok = sources["partner_verify"]["status"] == "ok"
 
-    flags: list[str] = [f"unattributed_generic_share_pct:{generic_share}"]
+    for w in WINDOWS:
+        if not c_ok:
+            totals[w]["comment_matches"] = None
+        if not d_ok:
+            totals[w]["dm_inquiries"] = None
+        if not l_ok:
+            totals[w]["line_inquiries"] = None
+            totals[w]["signup_submitted"] = None
+        if not p_ok:
+            totals[w]["signup_verified"] = None
+        if not (d_ok and l_ok):
+            totals[w]["human_handoffs_open"] = None
+        if not (c_ok or d_ok or l_ok):
+            totals[w]["broker_split"] = {b: None for b in BROKERS}
+        for c in clips.values():
+            if not c_ok or c["channel"] == "mypasakon":
+                c[w]["comment_matches"] = None
+            if not d_ok or c["channel"] == "mypasakon":
+                c[w]["dm_inquiries"] = None
+            if not l_ok:
+                c[w]["line_inquiries"] = None
+                c[w]["signup_submitted"] = None
+            if not p_ok:
+                c[w]["signup_verified"] = None
+            if not (c_ok or d_ok or l_ok):
+                c[w]["broker_split"] = {b: None for b in BROKERS}
+
+    # Numeric leakage metric: unattributed_generic_share_pct.{h24,h72,d7,d30} (float | null)
+    any_src_error = any(sources[k]["status"] == "error" for k in ("tiktok_comments", "tiktok_dm", "line_mooniex"))
+    generic_share_by_w: dict[str, float | None] = {}
+    for w in WINDOWS:
+        if any_src_error:
+            generic_share_by_w[w] = None
+            continue
+        denom = sum(int(totals[w][m]) for m in ("comment_matches", "dm_inquiries", "line_inquiries") if totals[w][m] is not None)
+        if denom <= 0:
+            generic_share_by_w[w] = None
+            continue
+        gen_num = sum(
+            int(c[w][m])
+            for c in clips.values()
+            if c["clip_id"] == UNATTRIBUTED_CLIP_ID
+            for m in ("comment_matches", "dm_inquiries", "line_inquiries")
+            if c[w][m] is not None
+        )
+        generic_share_by_w[w] = round((gen_num / denom) * 100.0, 1)
+
+    flags: list[str] = []
     missing_sources = [k for k, v in sources.items() if v.get("status") in ("error", "not_wired", "manual_or_not_wired")]
     if missing_sources:
         flags.append(f"missing_sources_list:{','.join(missing_sources)}")
@@ -706,8 +800,10 @@ def build_rebate_leads(
             "h24_start": _iso_th(bounds["h24"][0]),
             "h72_start": _iso_th(bounds["h72"][0]),
             "d7_start": _iso_th(bounds["d7"][0]),
+            "d30_start": _iso_th(bounds["d30"][0]),
             "end": _iso_th(end_utc),
         },
+        "unattributed_generic_share_pct": generic_share_by_w,
         "sources": sources,
         "totals": totals,
         "by_channel_clip": by_channel_clip,

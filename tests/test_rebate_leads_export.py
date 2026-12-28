@@ -51,8 +51,12 @@ def _init_comments_db(path: Path) -> None:
         (7, "black_liquidity", "s6", "reply", "sent", "", "author_inbox_invite", "", "ทักมาทาง Inbox ได้เลยครับ เดี๋ยวทีมดูแลให้", "ทักมาทาง inbox ได้เลยครับ เดี๋ยวทีมดูแลให้", "2026-12-28T19:00:00Z", "2026-12-28T19:00:00Z"),
         # Argumentative debate reply MUST NOT count
         (8, "black_liquidity", "s7", "reply", "sent", "argues:doubt", "author_debate", "", "เข้าใจในมุมมองครับ ทัก inbox ได้", "เข้าใจในมุมมองครับ ทัก inbox ได้", "2026-12-28T19:10:00Z", "2026-12-28T19:10:00Z"),
+        # Inside d30 only (not d7): generic keyword
+        (9, "black_liquidity", "s8", "reply", "sent", "", "author_d30", "", "สนใจ คืนสเปรด", "สนใจ คืนสเปรด", "2026-12-10T10:00:00Z", "2026-12-10T10:00:00Z"),
     ]
     con.executemany("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    con.execute("CREATE TABLE clip_watermarks (account TEXT, item_id TEXT, last_comment_count INTEGER, updated_at TEXT)")
+    con.execute("INSERT INTO clip_watermarks VALUES ('black_liquidity', '7721748192206834965', 10, '2026-12-28T20:00:00Z')")
     con.commit()
     con.close()
 
@@ -130,6 +134,7 @@ def _cfg_with_unique() -> dict[str, Any]:
         {
             "channel": "black_liquidity",
             "clip_id": "EP86",
+            "video_id": "7721748192206834965",
             "arm": "S1_utility_howto",
             "keyword": "คืนสเปรด86",
             "intent": "rebate",
@@ -168,25 +173,30 @@ def test_windows_dedup_precedence_and_zero_pii(tmp_path: Path) -> None:
     assert out_path.is_file()
     raw_json = out_path.read_text(encoding="utf-8")
 
-    # 1. Anchor & 06:30 TH rolling windows
+    # 1. Schema v1.1 anchor & 06:30 TH rolling windows (incl. d30)
+    assert payload["schema_version"] == "1.1"
     assert payload["generated_at_th"] == "2026-12-29T06:30:00+07:00"
     assert payload["generated_at_utc"] == "2026-12-28T23:30:00Z"
     assert payload["windows_th"]["h24_start"] == "2026-12-28T06:30:00+07:00"
     assert payload["windows_th"]["h72_start"] == "2026-12-26T06:30:00+07:00"
     assert payload["windows_th"]["d7_start"] == "2026-12-22T06:30:00+07:00"
+    assert payload["windows_th"]["d30_start"] == "2026-11-29T06:30:00+07:00"
 
-    # 2. All three wired sources ok; unwired honestly flagged
+    # 2. All three wired sources ok; unwired honestly flagged; signup_verified is null (never 0)
     assert payload["sources"]["tiktok_comments"]["status"] == "ok"
     assert payload["sources"]["tiktok_dm"]["status"] == "ok"
     assert payload["sources"]["line_mooniex"]["status"] == "ok"
     assert payload["sources"]["line_mooniex"]["counts_sanity"]["open_handoffs_count"] == 1
     assert payload["sources"]["mypasakon_dm"]["status"] == "not_wired"
     assert payload["sources"]["partner_verify"]["status"] == "manual_or_not_wired"
+    assert payload["totals"]["h24"]["signup_verified"] is None
+    assert payload["totals"]["d30"]["signup_verified"] is None
 
-    # 3. Dedup & window counts (includes legacy inbox-invite row 7 classified via classify_offense_interest; excludes kind='like' row 6 & debate row 8)
+    # 3. Dedup & window counts (includes legacy inbox-invite row 7; excludes kind='like' row 6 & debate row 8; includes d30 row 9)
     assert payload["totals"]["h24"]["comment_matches"] == 2
     assert payload["totals"]["h72"]["comment_matches"] == 3
     assert payload["totals"]["d7"]["comment_matches"] == 4
+    assert payload["totals"]["d30"]["comment_matches"] == 5
     assert payload["totals"]["h24"]["dm_inquiries"] == 1
     assert payload["totals"]["h72"]["dm_inquiries"] == 2
     assert payload["totals"]["h24"]["line_inquiries"] == 1
@@ -194,17 +204,23 @@ def test_windows_dedup_precedence_and_zero_pii(tmp_path: Path) -> None:
     assert payload["totals"]["h24"]["broker_split"] == {"xm": 3, "exness": 0, "unknown": 1}
     assert payload["totals"]["h72"]["broker_split"]["exness"] == 2
 
-    # 4. Unique clip precedence (exact > fuzzy > generic)
+    # 4. Unique clip precedence (exact > fuzzy > generic) + direct video_id join key + numeric unattributed_generic_share_pct
     ep86 = next(c for c in payload["by_channel_clip"] if c["clip_id"] == "EP86")
+    assert ep86["video_id"] == "7721748192206834965"
     assert ep86["attribution_type"] == "exact_unique_clip_keyword"
     assert ep86["h24"]["comment_matches"] == 1
     assert ep86["h24"]["dm_inquiries"] == 1
     assert ep86["h24"]["line_inquiries"] == 1
+    assert ep86["h24"]["signup_verified"] is None
     gen = next(c for c in payload["by_channel_clip"] if c["clip_id"] == "unattributed_generic")
+    assert gen["video_id"] is None
     assert gen["h24"]["comment_matches"] == 1  # legacy inbox-invite row 7
     assert gen["d7"]["comment_matches"] == 2
+    assert gen["d30"]["comment_matches"] == 3
     assert gen["d7"]["dm_inquiries"] == 1
-    assert any(f.startswith("unattributed_generic_share_pct:42.9") for f in payload["data_quality_flags"])
+    assert payload["unattributed_generic_share_pct"]["h24"] == 25.0   # 1 / 4
+    assert payload["unattributed_generic_share_pct"]["d7"] == 42.9    # 3 / 7
+    assert payload["unattributed_generic_share_pct"]["d30"] == 50.0   # 4 / 8
 
     # 5. STRICT ZERO-PII assertion
     for sentinel in PII_SENTINELS:
@@ -228,6 +244,15 @@ def test_fail_loud_missing_locked_and_stale_sources(tmp_path: Path) -> None:
     assert payload["sources"]["tiktok_comments"]["status"] == "error"
     assert payload["sources"]["tiktok_dm"]["status"] == "error"
     assert payload["sources"]["line_mooniex"]["status"] == "stale"
+    # Fail-loud v1.1: metrics from error/stale/unwired sources MUST be null (never 0)
+    assert payload["totals"]["h24"]["comment_matches"] is None
+    assert payload["totals"]["h24"]["dm_inquiries"] is None
+    assert payload["totals"]["h24"]["line_inquiries"] is None
+    assert payload["totals"]["h24"]["signup_submitted"] is None
+    assert payload["totals"]["h24"]["signup_verified"] is None
+    assert payload["totals"]["h24"]["human_handoffs_open"] is None
+    assert payload["totals"]["h24"]["broker_split"] == {"xm": None, "exness": None, "unknown": None}
+    assert payload["unattributed_generic_share_pct"] == {"h24": None, "h72": None, "d7": None, "d30": None}
     assert any(f.startswith("missing_sources_list:") and "tiktok_comments" in f and "tiktok_dm" in f for f in payload["data_quality_flags"])
     assert any(f == "stale_source_gt_24h:line_mooniex" for f in payload["data_quality_flags"])
 

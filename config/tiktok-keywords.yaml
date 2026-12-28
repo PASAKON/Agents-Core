@@ -22,6 +22,7 @@ settings:
 # Example entry:
 #   - channel: black_liquidity
 #     clip_id: EP86
+#     video_id: null # optional TikTok item_id string for direct join to pull-YYYY-MM-DD.json
 #     arm: S1_utility_howto
 #     keyword: "คืนสเปรด86"
 #     intent: rebate
