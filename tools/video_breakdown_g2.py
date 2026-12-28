@@ -433,6 +433,289 @@ def draw_left_ruler(img: Any) -> Any:
     return Image.alpha_composite(base, overlay).convert("RGB")
 
 
+def detect_outer_border_frame(
+    mid_frames: list[Any],
+    *,
+    width_1080p: int = 1080,
+    min_share: float = 0.60,
+) -> dict[str, Any]:
+    """Detect a persistent outer border / chamfer frame across >=60% of non-flash shots."""
+    import numpy as np
+
+    if not mid_frames:
+        return {"border_frame_detected": False, "border_hex": None, "border_px_est_1080p": 0}
+    candidates: list[tuple[np.ndarray, int]] = []
+    for im in mid_frames:
+        arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+        h, w, _ = arr.shape
+        if h < 20 or w < 20:
+            continue
+        band = max(2, int(round(w * 12.0 / max(1, width_1080p))))
+        top = arr[:band, :, :].reshape(-1, 3)
+        bot = arr[h - band :, :, :].reshape(-1, 3)
+        lft = arr[:, :band, :].reshape(-1, 3)
+        rgt = arr[:, w - band :, :].reshape(-1, 3)
+        edge = np.concatenate([top, bot, lft, rgt], axis=0)
+        corner_sz = max(4, band * 2)
+        corners = np.concatenate([
+            arr[:corner_sz, :corner_sz, :].reshape(-1, 3),
+            arr[:corner_sz, w - corner_sz :, :].reshape(-1, 3),
+            arr[h - corner_sz :, :corner_sz, :].reshape(-1, 3),
+            arr[h - corner_sz :, w - corner_sz :, :].reshape(-1, 3),
+        ], axis=0)
+        edge_std = float(np.std(edge))
+        edge_med = np.median(edge, axis=0)
+        corner_med = np.median(corners, axis=0)
+        inner = arr[band * 3 : h - band * 3, band * 3 : w - band * 3, :]
+        if inner.size == 0:
+            continue
+        inner_diff = float(np.mean(np.abs(inner - edge_med)))
+        corner_diff = float(np.sum(np.abs(corner_med - edge_med)))
+        if edge_std <= 28.0 and corner_diff <= 45.0 and inner_diff >= 18.0:
+            # Estimate border thickness in pixels by marching inward along left/right edges.
+            thick = 1
+            for k in range(1, min(w // 8, 12)):
+                col_l = arr[:, k, :]
+                col_r = arr[:, w - 1 - k, :]
+                row_t = arr[k, :, :]
+                row_b = arr[h - 1 - k, :, :]
+                d_l = float(np.mean(np.sum(np.abs(col_l - edge_med), axis=1)))
+                d_r = float(np.mean(np.sum(np.abs(col_r - edge_med), axis=1)))
+                d_t = float(np.mean(np.sum(np.abs(row_t - edge_med), axis=1)))
+                d_b = float(np.mean(np.sum(np.abs(row_b - edge_med), axis=1)))
+                if max(d_l, d_r, d_t, d_b) <= 45.0:
+                    thick = k + 1
+                else:
+                    break
+            candidates.append((edge_med, thick))
+    if not candidates or (len(candidates) / len(mid_frames)) < min_share:
+        return {"border_frame_detected": False, "border_hex": None, "border_px_est_1080p": 0}
+    med_rgb = np.median(np.stack([c[0] for c in candidates], axis=0), axis=0)
+    agree = [c for c in candidates if float(np.sum(np.abs(c[0] - med_rgb))) <= 45.0]
+    if (len(agree) / len(mid_frames)) < min_share:
+        return {"border_frame_detected": False, "border_hex": None, "border_px_est_1080p": 0}
+    tw_ref = float(mid_frames[0].size[0]) or 216.0
+    px_est = max(1, int(round(float(np.median([c[1] for c in agree])) * (width_1080p / tw_ref))))
+    rgb_i = [int(max(0, min(255, round(float(v))))) for v in med_rgb]
+    return {
+        "border_frame_detected": True,
+        "border_hex": f"#{rgb_i[0]:02X}{rgb_i[1]:02X}{rgb_i[2]:02X}",
+        "border_px_est_1080p": px_est,
+    }
+
+
+def classify_cut_transitions(
+    clip: Path,
+    cuts: list[float],
+    *,
+    window_frames: int = 8,
+) -> dict[int, dict[str, Any]]:
+    """Classify each cut (keyed by incoming shot number S02..SN) in ONE sequential OpenCV pass.
+
+    Returns {shot_num: {'cut_s', 'transition_kind': 'hard_cut'|'white_flash'|'dissolve',
+                        'flash_frames': int, 'transition_frames': int}}.
+    """
+    import cv2
+    import numpy as np
+
+    cv2.setNumThreads(1)
+    sorted_cuts = sorted(float(c) for c in cuts if float(c) > 0.0)
+    if not sorted_cuts:
+        return {}
+    cap = cv2.VideoCapture(str(clip))
+    if not cap.isOpened():
+        raise RuntimeError(f"cannot open video for transition classification: {clip}")
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not math.isfinite(fps) or fps <= 0.0:
+            fps = 30.0
+        n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        max_idx = (n_frames - 1) if n_frames > 0 else None
+        cut_ranges: list[tuple[int, float, int, int]] = []
+        needed: set[int] = set()
+        max_needed = 0
+        for ci, cut_s in enumerate(sorted_cuts, start=2):
+            cidx = max(0, int(round(cut_s * fps)))
+            lo = max(0, cidx - window_frames)
+            hi = cidx + window_frames
+            if max_idx is not None:
+                hi = min(hi, max_idx)
+            cut_ranges.append((ci, cut_s, lo, hi))
+            for k in range(lo, hi + 1):
+                needed.add(k)
+            if hi > max_needed:
+                max_needed = hi
+
+        grays: dict[int, np.ndarray] = {}
+        idx = 0
+        while idx <= max_needed:
+            ok = cap.grab()
+            if not ok:
+                break
+            if idx in needed:
+                rok, bgr = cap.retrieve()
+                if rok and bgr is not None:
+                    small = cv2.resize(bgr, (96, 160), interpolation=cv2.INTER_AREA)
+                    grays[idx] = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            idx += 1
+    finally:
+        cap.release()
+
+    out: dict[int, dict[str, Any]] = {}
+    for shot_num, cut_s, lo, hi in cut_ranges:
+        frames = [grays[k] for k in range(lo, hi + 1) if k in grays]
+        if len(frames) < 4:
+            out[shot_num] = {
+                "cut_s": round(cut_s, 3),
+                "transition_kind": "hard_cut",
+                "flash_frames": 0,
+                "transition_frames": 1,
+            }
+            continue
+        f_a, f_b = frames[0], frames[-1]
+        base_luma = max(float(f_a.mean()), float(f_b.mean()))
+        lumas = [float(f.mean()) for f in frames]
+        flash_count = sum(1 for lm in lumas if lm >= 205.0 and (lm - base_luma) >= 45.0)
+        if flash_count >= 1:
+            out[shot_num] = {
+                "cut_s": round(cut_s, 3),
+                "transition_kind": "white_flash",
+                "flash_frames": flash_count,
+                "transition_frames": flash_count,
+            }
+            continue
+        # Cross-dissolve alpha projection check: frame ≈ (1 - a) * f_a + a * f_b
+        diff_ab = f_b - f_a
+        denom = float(np.sum(diff_ab * diff_ab))
+        if denom > 1e-3 * diff_ab.size:
+            mid_alphas: list[float] = []
+            for f in frames[1:-1]:
+                a = float(np.sum((f - f_a) * diff_ab) / denom)
+                pred = f_a + a * diff_ab
+                err = float(np.mean(np.abs(f - pred)))
+                if 0.15 < a < 0.85 and err <= 18.0:
+                    mid_alphas.append(a)
+            if len(mid_alphas) >= 2:
+                out[shot_num] = {
+                    "cut_s": round(cut_s, 3),
+                    "transition_kind": "dissolve",
+                    "flash_frames": 0,
+                    "transition_frames": len(mid_alphas),
+                }
+                continue
+        out[shot_num] = {
+            "cut_s": round(cut_s, 3),
+            "transition_kind": "hard_cut",
+            "flash_frames": 0,
+            "transition_frames": 1,
+        }
+    return out
+
+
+def match_shots_to_raw_assets(
+    clip: Path,
+    cuts: list[float],
+    duration_s: float,
+    raw_assets_dir: Path,
+    *,
+    sample_fps: float = 2.0,
+    thresh: float = 22.0,
+    thumb_sz: int = 64,
+) -> dict[int, dict[str, Any]]:
+    """Match each shot's mid-frame to .mp4/.mov clips in raw_assets_dir via 64x64 gray L1."""
+    import cv2
+    import numpy as np
+
+    cv2.setNumThreads(1)
+    if not raw_assets_dir.is_dir():
+        return {}
+    asset_files = sorted(
+        p for p in raw_assets_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".mp4", ".mov")
+    )
+    if not asset_files:
+        return {}
+
+    # 1. Index raw-asset thumbnails at sample_fps
+    thumbs: list[np.ndarray] = []
+    meta: list[tuple[str, float]] = []
+    for ap in asset_files:
+        cap = cv2.VideoCapture(str(ap))
+        if not cap.isOpened():
+            continue
+        try:
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            if not math.isfinite(fps) or fps <= 0.0:
+                fps = 30.0
+            step = max(1, int(round(fps / max(0.5, sample_fps))))
+            idx = 0
+            while True:
+                ok = cap.grab()
+                if not ok:
+                    break
+                if idx % step == 0:
+                    rok, bgr = cap.retrieve()
+                    if rok and bgr is not None:
+                        small = cv2.resize(bgr, (thumb_sz, thumb_sz), interpolation=cv2.INTER_AREA)
+                        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                        thumbs.append(gray)
+                        meta.append((ap.name, idx / fps))
+                idx += 1
+        finally:
+            cap.release()
+    if not thumbs:
+        return {}
+    bank = np.stack(thumbs, axis=0).astype(np.float32)
+
+    # 2. Extract each shot's mid-frame from clip in ONE sequential pass
+    bounds = [0.0, *sorted(c for c in cuts if 0.0 < c < duration_s), duration_s] if duration_s > 0 else [0.0, 0.0]
+    mids = [(i + 1, 0.5 * (b0 + b1)) for i, (b0, b1) in enumerate(zip(bounds, bounds[1:]))]
+    cap = cv2.VideoCapture(str(clip))
+    if not cap.isOpened():
+        return {}
+    matches: dict[int, dict[str, Any]] = {}
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not math.isfinite(fps) or fps <= 0.0:
+            fps = 30.0
+        n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        max_idx = (n_frames - 1) if n_frames > 0 else None
+        targets: dict[int, list[int]] = {}
+        max_needed = 0
+        for sid, ts in mids:
+            fidx = max(0, int(round(max(0.0, min(max(0.0, duration_s - 0.05), ts)) * fps)))
+            if max_idx is not None:
+                fidx = min(fidx, max_idx)
+            targets.setdefault(fidx, []).append(sid)
+            if fidx > max_needed:
+                max_needed = fidx
+        idx = 0
+        while idx <= max_needed:
+            ok = cap.grab()
+            if not ok:
+                break
+            if idx in targets:
+                rok, bgr = cap.retrieve()
+                if rok and bgr is not None:
+                    small = cv2.resize(bgr, (thumb_sz, thumb_sz), interpolation=cv2.INTER_AREA)
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                    diffs = np.mean(np.abs(bank - gray), axis=(1, 2))
+                    best_i = int(np.argmin(diffs))
+                    best_d = float(diffs[best_i])
+                    if best_d < thresh:
+                        fname, in_s = meta[best_i]
+                        for sid in targets[idx]:
+                            matches[sid] = {
+                                "matched_asset": fname,
+                                "source_in_s": round(in_s, 2),
+                                "asset_match_diff": round(best_d, 2),
+                            }
+            idx += 1
+    finally:
+        cap.release()
+    return matches
+
+
 def generate_contact_sheets(
     clip: Path,
     cuts: list[float],
@@ -443,6 +726,8 @@ def generate_contact_sheets(
     shots_per_sheet: int = 12,
     tw: int = 216,
     th: int = 384,
+    transitions_by_shot: dict[int, dict[str, Any]] | None = None,
+    asset_matches_by_shot: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build numbered contact sheets (3 frames if <=4s, else 1 every ~2s max 6; 12 shots/sheet) in ONE decode pass at 216x384."""
     from collections import Counter
@@ -523,6 +808,7 @@ def generate_contact_sheets(
     pad, lbl_h = 8, 24
     cell_w = tw * cols_per_shot + pad * (cols_per_shot - 1)
     palettes: dict[str, Any] = {}
+    non_flash_mids: list[Image.Image] = []
     sheet_files: list[str] = []
 
     for si in range(0, len(shots), shots_per_sheet):
@@ -546,7 +832,9 @@ def generate_contact_sheets(
                 pal = dom_hex(mid_frame, 4)
                 accent = saturated_accent_hex(mid_frame)
                 is_flash = (s1 - s0) < 0.4
-                palettes[f"S{sid:02d}"] = {
+                if not is_flash:
+                    non_flash_mids.append(mid_frame)
+                entry: dict[str, Any] = {
                     "start_s": round(s0, 2),
                     "end_s": round(s1, 2),
                     "dur_s": round(s1 - s0, 2),
@@ -555,6 +843,11 @@ def generate_contact_sheets(
                     "sample_times_s": [round(t, 2) for t in ts_list],
                     **({"tag": "flash/fade"} if is_flash else {}),
                 }
+                if transitions_by_shot and sid in transitions_by_shot:
+                    entry["transition_in"] = transitions_by_shot[sid]
+                if asset_matches_by_shot and sid in asset_matches_by_shot:
+                    entry.update(asset_matches_by_shot[sid])
+                palettes[f"S{sid:02d}"] = entry
                 acc_lbl = f" acc:{accent}" if accent else ""
                 flash_lbl = " [flash/fade]" if is_flash else ""
                 draw.text((ox + 4, oy + 4), f"S{sid:02d} {s0:.2f}-{s1:.2f}s ({s1-s0:.2f}s){flash_lbl} {' '.join(pal[:3])}{acc_lbl}", fill=(255, 225, 110), font=fnt)
@@ -568,10 +861,17 @@ def generate_contact_sheets(
         canvas.save(sp, quality=85)
         sheet_files.append(str(sp))
 
+    border_info = detect_outer_border_frame(non_flash_mids)
     top_hex = [h for h, _n in Counter(hx for v in palettes.values() for hx in v["palette"][:2]).most_common(10)]
     pal_file = out_dir / "shot_palettes.json"
     _save_json(pal_file, palettes)
-    return {"sheets": sheet_files, "palettes_file": str(pal_file), "top_palette_hex": top_hex, "shots": len(shots)}
+    return {
+        "sheets": sheet_files,
+        "palettes_file": str(pal_file),
+        "top_palette_hex": top_hex,
+        "shots": len(shots),
+        **border_info,
+    }
 
 
 def _run_winbox_mode(clip: Path, mode: str, dst_json: Path, *, extra_arg: str = "") -> dict[str, Any]:
@@ -817,6 +1117,22 @@ def build_retention_outputs(
     return buf.getvalue(), summary, ret_map
 
 
+def _append_asset_cols_to_tsv(shot_tsv: str, asset_matches: dict[int, dict[str, Any]] | None) -> str:
+    if not asset_matches:
+        return shot_tsv
+    lines = shot_tsv.rstrip("\n").splitlines()
+    if not lines:
+        return shot_tsv
+    out = [lines[0] + "\tmatched_asset\tsource_in_s"]
+    for idx, line in enumerate(lines[1:], start=1):
+        m = asset_matches.get(idx)
+        if m:
+            out.append(f"{line}\t{m['matched_asset']}\t{m['source_in_s']:.2f}")
+        else:
+            out.append(f"{line}\t\t")
+    return "\n".join(out) + "\n"
+
+
 def render_edit_brief_md(
     *,
     breakdown: dict[str, Any],
@@ -830,6 +1146,9 @@ def render_edit_brief_md(
     speech_engine: str = "faster-whisper (unspecified model/host)",
     text_engine: str = "EasyOCR 1 fps + locked subtitle-band v2",
     camera_status: str | None = None,
+    border_info: dict[str, Any] | None = None,
+    transitions: dict[int, dict[str, Any]] | None = None,
+    asset_matches: dict[int, dict[str, Any]] | None = None,
 ) -> str:
     """Render EDIT-BRIEF.md strictly from measured facts (zero answer-key or render-script leaks)."""
     dur = float(breakdown.get("duration_s") or 0.0)
@@ -887,10 +1206,35 @@ def render_edit_brief_md(
     else:
         lines.append(f"- `{g1.NOT_MEASURED}` (subject_motion=`{g1.NOT_MEASURED}`)")
 
+    if border_info and border_info.get("border_frame_detected"):
+        lines.append(
+            f"- **Outer border / chamfer frame:** detected `border_hex={border_info.get('border_hex')}` "
+            f"`border_px_est_1080p={border_info.get('border_px_est_1080p')}px` (global canvas wrapper across >=60% of shots)"
+        )
+
     if retention_summary.get("top_3_drop_seconds"):
         lines += ["", "## Top 3 Retention Drop Seconds"]
         for d in retention_summary["top_3_drop_seconds"]:
             lines.append(f"- `t={d['t_s']}s` (`delta={d['delta_1s_pct']:+.2f}%`, edit=`{d['edit_event']}`): {d['transcript_text']}")
+
+    non_hard = {
+        sid: tr for sid, tr in sorted((transitions or {}).items())
+        if int(tr.get("transition_frames", 1)) > 1
+    }
+    if non_hard:
+        lines += ["", "## Transitions (non-hard cuts)"]
+        for sid, tr in non_hard.items():
+            lines.append(
+                f"- `S{sid:02d}` cut `t={tr['cut_s']:.2f}s`: kind=`{tr['transition_kind']}`, "
+                f"transition_frames=`{tr['transition_frames']}`, flash_frames=`{tr['flash_frames']}`"
+            )
+
+    if asset_matches:
+        lines += ["", "## Raw Asset Matches (`--raw-assets-dir`)"]
+        for sid, m in sorted(asset_matches.items()):
+            lines.append(
+                f"- `S{sid:02d}`: `{m['matched_asset']}` @ `source_in_s={m['source_in_s']:.2f}s` (mean L1={m['asset_match_diff']:.2f})"
+            )
 
     lines += [
         "",
@@ -1081,7 +1425,21 @@ def run_pipeline(args: argparse.Namespace) -> int:
     else:
         t0 = time.monotonic()
         try:
-            sheets_meta = generate_contact_sheets(clip, cuts_data.get("cuts") or [], dur, out / "sheets", clip_id=clip_id)
+            cuts_list = cuts_data.get("cuts") or []
+            transitions_map = classify_cut_transitions(clip, cuts_list)
+            raw_assets_dir = getattr(args, "raw_assets_dir", None)
+            asset_matches_map = (
+                match_shots_to_raw_assets(clip, cuts_list, dur, raw_assets_dir)
+                if raw_assets_dir
+                else {}
+            )
+            sheets_meta = generate_contact_sheets(
+                clip, cuts_list, dur, out / "sheets", clip_id=clip_id,
+                transitions_by_shot=transitions_map,
+                asset_matches_by_shot=asset_matches_map,
+            )
+            sheets_meta["transitions"] = {str(k): v for k, v in transitions_map.items()}
+            sheets_meta["asset_matches"] = {str(k): v for k, v in asset_matches_map.items()}
             _save_json(sheets_meta_file, sheets_meta)
             rmin = (time.monotonic() - t0) / 60.0
             _mark_part(state, state_path, "contact_sheets", "ok", runtime_min=rmin)
@@ -1357,12 +1715,19 @@ def run_pipeline(args: argparse.Namespace) -> int:
             retention_entry=retention_entry,
             retention_source=args.retention_source,
         )
-        shot_tsv = g1.render_shot_summary_tsv(
-            breakdown,
-            clean_text=False,
-            expected_duration_s=dur,
-            duration_tol_s=DURATION_TOL_S,
-            retention_by_sec=ret_map,
+        raw_tr = sheets_meta.get("transitions") or {}
+        transitions_map_out = {int(k): v for k, v in raw_tr.items() if str(k).isdigit()}
+        raw_am = sheets_meta.get("asset_matches") or {}
+        asset_matches_out = {int(k): v for k, v in raw_am.items() if str(k).isdigit()}
+        shot_tsv = _append_asset_cols_to_tsv(
+            g1.render_shot_summary_tsv(
+                breakdown,
+                clean_text=False,
+                expected_duration_s=dur,
+                duration_tol_s=DURATION_TOL_S,
+                retention_by_sec=ret_map,
+            ),
+            asset_matches_out if getattr(args, "raw_assets_dir", None) else None,
         )
         part_minutes = {k: float((state.get("parts") or {}).get(k, {}).get("runtime_min") or 0.0) for k in ALL_STAGES}
         edit_brief = render_edit_brief_md(
@@ -1376,6 +1741,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
             cuts_engine=cuts_engine,
             speech_engine=("—" if speech_skipped else str(speech_data.get("engine") or "faster-whisper (unspecified model/host)")),
             text_engine=("—" if text_skipped else str(sb_data.get("engine") or "EasyOCR 1 fps + locked subtitle-band v2")),
+            border_info=sheets_meta,
+            transitions=transitions_map_out,
+            asset_matches=asset_matches_out if getattr(args, "raw_assets_dir", None) else None,
         )
 
         _save_json(out / "breakdown.json", breakdown)
@@ -1433,6 +1801,7 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-speech", action="store_true", help="Explicitly mark speech as not measured (never silent)")
     ap.add_argument("--skip-ocr", action="store_true", help="Explicitly mark text as not measured (never silent)")
     ap.add_argument("--skip-sheets", action="store_true", help="Skip contact sheet generation")
+    ap.add_argument("--raw-assets-dir", type=Path, default=None, help="Optional folder of .mp4/.mov raw assets for source_in_s sub-clip matching")
     ap.add_argument("--local", action="store_true", help="Run missing speech (turbo int8) and cuts/ocr (g2_local_worker.py) on Contabo under flock + MemoryMax=2500M")
     ap.add_argument("--local-venv-py", type=Path, default=LOCAL_VENV_PY, help="Python executable inside local torch/easyocr venv")
     ap.add_argument("--winbox", action="store_true", help="Run missing cuts/speech/ocr parts on winbox CPU (BELOW_NORMAL)")

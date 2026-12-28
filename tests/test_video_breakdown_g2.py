@@ -377,3 +377,77 @@ def test_cmo_sheet_sampling_accent_ruler_and_flash_fade_tag(tmp_path: Path):
     assert "`S02` `2.00–2.25s` `flash/fade`" in brief_fl
     assert tsv_fl.strip().splitlines()[2].split("\t")[9] == "flash/fade"
     assert len(tsv_fl.strip().splitlines()) == 4  # header + 3 shots (cut kept)
+
+
+def test_outer_border_frame_detection():
+    from PIL import Image, ImageDraw
+
+    bordered = []
+    for col in ((220, 60, 40), (40, 180, 90), (50, 90, 220), (200, 180, 50)):
+        im = Image.new("RGB", (216, 384), (10, 14, 18))
+        ImageDraw.Draw(im).rectangle([10, 10, 205, 373], fill=col)
+        bordered.append(im)
+    res_yes = g2.detect_outer_border_frame(bordered)
+    assert res_yes["border_frame_detected"] is True
+    assert res_yes["border_hex"] == "#0A0E12"
+    assert res_yes["border_px_est_1080p"] > 0
+
+    plain = [Image.new("RGB", (216, 384), (120, 120, 120)) for _ in range(4)]
+    res_no = g2.detect_outer_border_frame(plain)
+    assert res_no["border_frame_detected"] is False
+    assert res_no["border_hex"] is None
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+def test_classify_cut_transitions_and_raw_assets_match(tmp_path: Path):
+    pytest.importorskip("cv2", reason="requires OpenCV")
+
+    # 1. White-flash cut: 1.5s dark -> 0.1s white (3 frames) -> 1.5s mid-gray
+    flash_clip = tmp_path / "flash.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=#101820:s=160x120:r=30:d=1.5",
+            "-f", "lavfi", "-i", "color=c=#FFFFFF:s=160x120:r=30:d=0.1",
+            "-f", "lavfi", "-i", "color=c=#305070:s=160x120:r=30:d=1.5",
+            "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-threads", "1", str(flash_clip),
+        ],
+        check=True,
+    )
+    tr = g2.classify_cut_transitions(flash_clip, [1.55])
+    assert tr[2]["transition_kind"] == "white_flash"
+    assert tr[2]["flash_frames"] >= 1
+    assert tr[2]["transition_frames"] >= 1
+
+    # 2. Raw assets sub-clip match (source_in_s)
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    raw_a = assets_dir / "broll_a.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=#101820:s=160x120:r=30:d=1.5",
+            "-f", "lavfi", "-i", "color=c=#D08020:s=160x120:r=30:d=1.5",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-threads", "1", str(raw_a),
+        ],
+        check=True,
+    )
+    edit_clip = tmp_path / "edit.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=#D08020:s=160x120:r=30:d=1.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-threads", "1", str(edit_clip),
+        ],
+        check=True,
+    )
+    matches = g2.match_shots_to_raw_assets(edit_clip, [], 1.5, assets_dir)
+    assert 1 in matches
+    assert matches[1]["matched_asset"] == "broll_a.mp4"
+    assert matches[1]["source_in_s"] >= 1.0
+    assert matches[1]["asset_match_diff"] < 22.0

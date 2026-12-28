@@ -97,3 +97,19 @@ def test_video_compare_identical_clip_scores_near_100(tmp_path: Path):
     assert rep["visual_diff"]["overall_similarity_pct"] >= 99.9
     assert rep["cut_alignment"]["median_offset_frames"] == 0.0
     assert rep["audio_diff"]["missing_bursts"] == []
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+def test_stream_pair_metrics_uses_float32_and_detects_cuts(tmp_path: Path):
+    orig = tmp_path / "s_orig.mp4"
+    reb = tmp_path / "s_reb.mp4"
+    _make_video(orig, cut_s=2.0, lower_box_x=20, with_audio_burst=False)
+    _make_video(reb, cut_s=2.1, lower_box_x=20, with_audio_burst=False)
+    samples, oc, rc = vc._stream_pair_metrics(orig, reb, stream_fps=30.0, sample_fps=10.0, chunk_frames=32)
+    assert len(samples) >= 35
+    assert len(oc) == 1 and 1.9 <= oc[0] <= 2.1
+    assert len(rc) == 1 and 2.0 <= rc[0] <= 2.2
+    assert vc._safe_pearson(
+        __import__("numpy").array([1, 2, 3], dtype=__import__("numpy").uint8),
+        __import__("numpy").array([2, 4, 6], dtype=__import__("numpy").uint8),
+    ) > 0.999

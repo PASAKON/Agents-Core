@@ -648,3 +648,54 @@ def test_r2_6_guarded_files_cover_all_direct_project_imports():
                 if (ROOT / c).is_file() and c not in guarded and c not in exceptions:
                     unaccounted.append(f"{rel} -> {c}")
     assert unaccounted == [], f"unguarded direct imports: {sorted(set(unaccounted))}"
+
+
+def test_bl_tts_reserve_rounds_up_to_4_decimals_no_false_over_reservation(tmp_path: Path):
+    """Regression for bl-ep86-tts-20261228: 1471 chars * $0.000045 = $0.066195 vs fal_tts $0.0662."""
+    gp = _write_grant(tmp_path / "g.yaml")
+    w = _make_work(tmp_path)
+    # Write a 1471-char fal-ai/gemini-3.8-flash-tts ($0.000045/char) job file.
+    tf = w["work"] / "bl-ep86-text.txt"
+    tf.write_text("ก" * 1471, encoding="utf-8")
+    tts_job_path = w["work"] / "bl-ep86-tts.json"
+    tts_job_path.write_text(
+        json.dumps({
+            "model": "fal-ai/gemini-3.8-flash-tts",
+            "out_dir": str(w["dest"]),
+            "calls": [{"id": "c1", "text_file": str(tf)}],
+        }),
+        encoding="utf-8",
+    )
+    sd = tmp_path / "sd"
+    snap = tmp_path / "snapshots.jsonl"
+    snap.write_text(
+        json.dumps({"at": NOW_W1.astimezone(dt.timezone.utc).isoformat().replace("+00:00", "Z"), "fal": {"ok": True, "balance": 10.0}}) + "\n",
+        encoding="utf-8",
+    )
+    alerts: list[tuple[str, str, str]] = []
+    seen_argv: list[str] = []
+
+    def fake_runner(argv, _env):
+        seen_argv.extend(argv)
+        return 0, "done: 1/1 calls ok · job $0.0662\n"
+
+    res = cdg.execute_job(
+        {"kind": "bl_tts", "job_id": "bl-ep86-tts-20261228", "job_file": str(tts_job_path)},
+        grant_path=gp,
+        state_dir=sd,
+        work_root=w["work"],
+        snapshots_path=snap,
+        now=NOW_W1,
+        require_root_owner=False,
+        code_verifier=lambda _r: None,
+        skip_hub_verify=True,
+        cmd_runner=fake_runner,
+        notify=lambda *a: alerts.append(a) or True,
+    )
+    assert res["ok"] is True
+    assert res["reserved"] == 0.0662
+    assert res["spent"] == 0.0662
+    assert res["stopped_today"] is False
+    assert alerts == []
+    idx = seen_argv.index("--max-usd")
+    assert seen_argv[idx + 1] == "0.0662"

@@ -27,6 +27,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -834,7 +835,7 @@ def validate_and_build_job(
         if chash in (state.get("seen_hashes") or {}):
             raise GrantRefused("duplicate_job", f"content_hash={chash[:12]} already processed")
 
-        est_usd = round(est_usd, 6)
+        est_usd = math.ceil(round(est_usd, 8) * 10000) / 10000
         if est_usd <= 0:
             raise GrantRefused("job_invalid", "bl_tts estimated cost is 0")
         if est_usd > remaining_today + 1e-9:
@@ -845,7 +846,7 @@ def validate_and_build_job(
         argv = [
             python_bin, str(repo_root / "tools" / "fal_tts.py"),
             "--job", str(job_file),
-            "--max-usd", f"{reserve_amount:.6f}",
+            "--max-usd", f"{reserve_amount:.4f}",
         ]
         unit, provider = "usd", "fal"
 
