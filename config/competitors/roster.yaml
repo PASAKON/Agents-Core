@@ -1,0 +1,81 @@
+# Dynamic Multi-Channel Competitor Roster (v2.1 — Q-20261228-1118-c6b2)
+# Cap: 8-12 ACTIVE competitors per (channel_id, platform).
+# Lifecycle: ACTIVE (daily fetch) | BENCH (1st & 15th comeback sweep) | COMEBACK (promoted).
+schema_version: "2.1"
+
+cfo_phase2_guard:
+  provider: scrapecreators
+  pool: intel_scraper_usd
+  month_cap_usd: 10.0
+  est_cost_per_call_usd: 0.003
+  auto_topup: false
+  zero_silent_fallback: true
+  kill_triggers:
+    day_30_min_ab_tests: 2
+    day_60_min_proven_lifts: 1
+
+lifecycle:
+  active_cap_per_channel_platform: 12
+  prune_inactive_days: 21
+  comeback_sweep_days_of_month: [1, 15]
+
+channels:
+  black_liquidity:
+    platforms:
+      tiktok:
+        - handle: smartrisk_official
+          status: ACTIVE
+          category: dark_finance_mechanics
+          notes: "Dark-mode faceless chart & liquidity trap animations (starter 10)"
+        - handle: primateeconomics
+          status: ACTIVE
+          category: dark_finance_mechanics
+          notes: "Faceless storytelling explaining market/crypto mechanics"
+        - handle: crayoncapital
+          status: ACTIVE
+          category: finance_case_study
+          notes: "Viral faceless finance case studies"
+        - handle: onlinepropfirm
+          status: ACTIVE
+          category: rule_cost_expose
+          notes: "Prop rule/cost/fee trap teardowns"
+      yt_shorts: []
+      yt_long: []
+
+  mypasakon:
+    platforms:
+      tiktok:
+        - handle: keanu.visuals
+          status: ACTIVE
+          category: visual_pacing
+          notes: "Existing MYPASAKON visual pacing reference"
+        - handle: luxalgo
+          status: ACTIVE
+          category: trading_tools_indicators
+          notes: "30-60s high-save TradingView/indicator tutorials"
+        - handle: cloud9.markets
+          status: ACTIVE
+          category: trading_tools_apps
+          notes: "Organic high-save tool/app comparisons"
+        - handle: chadiotrades
+          status: ACTIVE
+          category: smc_day_trading
+          notes: "SMC day-trader pacing & hook structure"
+        - handle: pjtrades
+          status: ACTIVE
+          category: price_action_funnel
+          notes: "Clean price-action + Linktree funnel"
+      yt_shorts: []
+      yt_long: []
+
+  jadetally:
+    platforms:
+      tiktok: []
+      yt_shorts: []
+      yt_long: []
+
+  ilag:
+    platforms:
+      tiktok: []
+      yt_shorts: []
+      yt_long: []

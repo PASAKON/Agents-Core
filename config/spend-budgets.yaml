@@ -22,6 +22,10 @@ pools:
   colab_cu:
     month_cap: 30.0  # 30 CU in TOTAL to 2027-01-31: clip breakdown + one render test, T4 only, 1 CU per job. CEO Q-20261227-2334-efaf; on 2027-01-01 lower it by the CU used in December; 0.0 on 2027-02-01
     note: "0 unless an approved project card opens a Colab CU budget."
+  intel_scraper_usd:
+    month_cap: 10.0
+    big_job_cap: 0.50
+    note: "Read-only TikTok competitor profile API (CEO Q-20261228-1118-c6b2, CFO 4 conditions: hard cap $10/mo, auto top-up OFF, zero silent fallback, D30/D60 kill triggers)."
 
 # 0-credit Google Flow image daily caps (reset 24h / Bangkok day; NO paid API fallback)
 flow_image_daily_caps:

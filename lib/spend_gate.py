@@ -27,7 +27,7 @@ LIVE_CHECKOUTS = (Path("/opt/MoonieXHQ/Agents/Core"), Path.home() / "MoonieXHQ" 
 ORG_FLAGS_DIR = Path("/etc/org-flags")
 BUDGET_LINE_MAX = 180
 
-_POOL_NAMES = ("usd", "flow_credits", "elevenlabs_chars", "colab_cu")
+_POOL_NAMES = ("usd", "flow_credits", "elevenlabs_chars", "colab_cu", "intel_scraper_usd")
 _FLOW_PROVIDERS = frozenset({"google-flow", "flow"})
 _COLAB_PROVIDERS = frozenset({"colab", "google-colab"})
 

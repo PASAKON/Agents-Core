@@ -229,6 +229,39 @@ def _video_retention_metrics(video: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _has_real_penalty(video: Mapping[str, Any]) -> bool:
+    """True iff video is genuinely flagged FYP-ineligible or carries a non-zero penalty.
+
+    Guards against false positives from clean dicts like
+    `{"type": 0, "source": 0, "trigger": 0, "is_adult_group": False}` (truthy in Python!).
+    """
+    if video.get("fyp_ineligible") is True:
+        return True
+    pen = video.get("penalty")
+    if not isinstance(pen, Mapping):
+        if isinstance(pen, bool):
+            return pen
+        if isinstance(pen, (int, float)):
+            return pen > 0
+        if isinstance(pen, str):
+            s = pen.strip().lower()
+            return s not in ("", "0", "false", "none", "null")
+        return False
+    if pen.get("is_adult_group") is True:
+        return True
+    for k in ("type", "source", "trigger", "penalty_type", "penalty_source", "penalty_trigger"):
+        val = pen.get(k)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            if float(val) > 0:
+                return True
+        except (TypeError, ValueError):
+            if str(val).strip().lower() not in ("", "0", "false", "none", "null"):
+                return True
+    return False
+
+
 def _check_hashtags(text: str, *, max_tags: int) -> list[str]:
     issues: list[str] = []
     if not text:
@@ -447,7 +480,7 @@ def build_daily_digest(
                         "value": caption,
                         "threshold": max_hashtags,
                     })
-                if v.get("fyp_ineligible") is True or v.get("penalty"):
+                if _has_real_penalty(v):
                     anomalies.append({
                         "source": "tiktok",
                         "account": name,
@@ -789,6 +822,23 @@ def run_pull_pipeline(
                     "exit_code": None,
                     "reason": f"{type(exc).__name__}",
                 }
+
+    # 4. Optional read-only competitor fetch (v2.1 — reports awaiting_api_key cleanly when unset).
+    if dry_run:
+        step_statuses["competitor_fetch"] = {"status": "dry_run", "exit_code": None, "reason": None}
+    else:
+        try:
+            from tools import competitor_fetch
+
+            cf_out = daily_dir / "competitors.json"
+            cf_payload = competitor_fetch.run_competitor_fetch(date_th=eff_date, out_path=cf_out)
+            cf_sources = cf_payload.get("sources") or {}
+            tt_st = str((cf_sources.get("competitor_tiktok") or {}).get("status") or "unknown")
+            yt_st = str((cf_sources.get("competitor_youtube") or {}).get("status") or "unknown")
+            step_statuses["competitor_tiktok"] = {"status": tt_st, "exit_code": 0, "reason": tt_st if tt_st != "ok" else None}
+            step_statuses["competitor_youtube"] = {"status": yt_st, "exit_code": 0, "reason": yt_st if yt_st != "ok" else None}
+        except Exception as exc:  # noqa: BLE001 -- never abort own-channel digest
+            step_statuses["competitor_fetch"] = {"status": "failed", "exit_code": None, "reason": f"{type(exc).__name__}"}
 
     if dry_run:
         return {
