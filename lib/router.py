@@ -924,8 +924,6 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
     for name in names:
         row = by_name.get(name)
         cap_info = (counts_by_host or {}).get(name) or ((row or {}).get("capacity") if isinstance(row, dict) else None)
-        if isinstance(cap_info, dict) and cap_info.get("unknown") is True:
-            cap_fallbacks.append(name)
         why = ("not in config/hosts.yaml" if name not in configured
                else _reject_reason(name, row, needs, path_project, known_project, now))
         if not why and name in configured and isinstance(cap_info, dict):
@@ -969,6 +967,8 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
         if why:
             rejected[name] = why
         else:
+            if row and not row.get("unanswered") and isinstance(cap_info, dict) and cap_info.get("unknown") is True:
+                cap_fallbacks.append(name)
             alive.append(row)
 
     survivors: list[dict] = []
@@ -986,6 +986,8 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
                     f"no usable runner (role: {','.join(usable) or 'none ok'}"
                     f" · host: {','.join(has) or 'none'})")
 
+    survivor_names = {r["host"] for r in survivors}
+    cap_fallbacks = [h for h in cap_fallbacks if h in survivor_names]
     rej = " ".join(f"{h}({rejected[h]})" for h in names if h in rejected)
     seen = f" · fill: {' · '.join(fills)}" if fills else ""
     fb_note = (
