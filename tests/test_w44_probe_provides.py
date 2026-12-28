@@ -88,6 +88,10 @@ class Box:
         # /Applications/Google Chrome.app must not leak into a faked-macOS test.
         monkeypatch.setattr(nd, "_is_file", lambda p: str(p) in self.fake_files or (
             str(p).startswith(str(tmp_path)) and Path.is_file(p)))
+        monkeypatch.setattr(nd, "_local_capacity", lambda host: {
+            "host": host, "unknown": True, "complete": False,
+            "slots_used": None, "slots_min": 0, "rooms": [], "errors": ["stubbed"],
+        })
         self.os("linux")
 
     def os(self, name: str) -> None:

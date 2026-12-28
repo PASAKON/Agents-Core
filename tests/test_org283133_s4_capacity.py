@@ -469,3 +469,130 @@ def test_review2_slots_min_at_limit_rejects_even_when_unknown(monkeypatch: pytes
     )
     assert p_ok.host == "winbox"
     assert "capacity unreadable" in p_ok.line
+
+
+def test_probe_includes_local_capacity_and_never_fails_or_pollutes_probe_errors(monkeypatch: pytest.MonkeyPatch):
+    from tools import node_dispatch as nd
+
+    monkeypatch.setattr(nd, "_self_host", lambda: "contabo")
+    monkeypatch.setattr(nd, "_os_name", lambda: "linux")
+    monkeypatch.setattr(nd, "_is_windows", lambda: False)
+    monkeypatch.setattr(nd, "_cpu_facts", lambda: (4, 0.5))
+    monkeypatch.setattr(nd, "_measure_provides", lambda: (["linux"], []))
+    monkeypatch.setattr(nd, "_running_workers", lambda _h: 0)
+    monkeypatch.setattr(nd, "_git_version", lambda: "abc123")
+    monkeypatch.setattr(nd, "_installed_runners", lambda: ["claude"])
+    monkeypatch.setattr(nd, "_fill_facts", lambda: {"ram_total_gb": 8.0, "ram_free_gb": 4.0, "cpu_pct": 50.0, "disk_total_gb": 100.0, "free_gb": 50.0})
+    monkeypatch.setattr(nd.db, "host_table_columns", lambda: {"host", "free_gb", "ram_free_gb"})
+    monkeypatch.setattr(nd.db, "upsert_host", lambda *_a, **_kw: None)
+
+    sample_cap = {
+        "host": "contabo", "task_workers": 1, "ph_rooms": 2, "ph_idle": 1,
+        "shadow_tabs": 0, "shadow_idle": 0, "clevel_rooms": 1, "pm_rooms": 0,
+        "asleep_rooms": 0, "unknown_rooms": 0, "timer_jobs": 0, "timer_other": 1,
+        "rooms": [{"role": "project_head", "sid": "aa11", "state": "live", "activity": "running", "source": "paseo_local"}],
+        "slots_min": 3, "slots_used": 3, "complete": True, "unknown": False,
+        "sources": {"tasks": "ok", "hub_presence": "ok", "paseo_presence": "ok", "timers": "ok"},
+        "errors": [],
+    }
+    monkeypatch.setattr(capacity, "local_capacity", lambda _h: sample_cap)
+    facts = nd.verb_probe()
+    assert facts["local_capacity"] == sample_cap
+    assert facts["probe_errors"] == []
+
+    # When capacity raises, verb_probe still succeeds with explicit unknown local_capacity and clean probe_errors.
+    monkeypatch.setattr(capacity, "local_capacity", lambda _h: (_ for _ in ()).throw(RuntimeError("boom")))
+    facts_err = nd.verb_probe()
+    assert facts_err["probe_errors"] == []
+    assert facts_err["local_capacity"]["unknown"] is True
+    assert facts_err["local_capacity"]["complete"] is False
+    assert facts_err["local_capacity"]["slots_used"] is None
+    assert "local_capacity_error:RuntimeError" in facts_err["local_capacity"]["errors"]
+
+
+def test_remote_local_capacity_dedupes_shadow_tabs_symmetrically(monkeypatch: pytest.MonkeyPatch):
+    # Case 1: Measure on winbox first (self_host == winbox), then view from Contabo (self_host == contabo).
+    monkeypatch.setattr(presence, "_self_host", lambda: "winbox")
+    winbox_local = capacity.local_capacity(
+        "winbox",
+        snap=_snap([
+            _rec("project_head", "ph111111", "winbox", source="paseo_local", activity="running"),
+            _rec("project_head", "ph333333", "winbox", source="paseo_local", activity="idle"),
+        ]),
+        tasks_fn=lambda: [{"id": "tw1", "host": "winbox", "status": "in_progress", "pid": 42}],
+        timers_fn=lambda: [],
+        pid_alive_fn=lambda pid: pid == 42,
+    )
+    assert winbox_local["task_workers"] == 1
+    assert len(winbox_local["rooms"]) == 2
+
+    monkeypatch.setattr(presence, "_self_host", lambda: "contabo")
+    contabo_view = capacity.count_running(
+        ("winbox",),
+        snap=_snap([
+            _rec("project_head", "ph111111", "winbox", source="paseo_shadow", provider="shadow", activity="running"),
+            _rec("project_head", "ph222222", "winbox", source="paseo_shadow", provider="shadow", activity="running"),
+        ]),
+        tasks_fn=lambda: [{"id": "tw1", "host": "winbox", "status": "in_progress", "pid": 42}],
+        remote_counts={"winbox": winbox_local},
+    )["winbox"]
+    # ph111111 deduplicated (paseo_local beats paseo_shadow -> counted once in ph_rooms, NOT shadow_tabs!)
+    # ph222222 is shadow-tab-only -> counted in shadow_tabs!
+    # ph333333 is idle -> ph_idle=1, NO slot!
+    assert contabo_view["task_workers"] == 1
+    assert contabo_view["ph_rooms"] == 1
+    assert contabo_view["ph_idle"] == 1
+    assert contabo_view["shadow_tabs"] == 1
+    assert contabo_view["timer_jobs"] == 0
+    assert contabo_view["slots_used"] == 3  # 1 worker + 1 running PH + 1 shadow-tab-only PH
+    assert contabo_view["complete"] is True and contabo_view["unknown"] is False
+
+    # Case 2: Measure on contabo first, then view from winbox (exact same symmetry).
+    monkeypatch.setattr(presence, "_self_host", lambda: "contabo")
+    contabo_local = capacity.local_capacity(
+        "contabo",
+        snap=_snap([
+            _rec("project_head", "cph00001", "contabo", source="paseo_local", activity="running"),
+        ]),
+        tasks_fn=lambda: [],
+        timers_fn=lambda: [{"id": "org-g2-queue.service", "host": "contabo", "kind": "timer"}],
+    )
+    monkeypatch.setattr(presence, "_self_host", lambda: "winbox")
+    winbox_view = capacity.count_running(
+        ("contabo",),
+        snap=_snap([
+            _rec("project_head", "cph00001", "contabo", source="paseo_shadow", provider="shadow", activity="running"),
+            _rec("project_head", "cph00002", "contabo", source="paseo_shadow", provider="shadow", activity="running"),
+        ]),
+        tasks_fn=lambda: [],
+        remote_counts={"contabo": contabo_local},
+    )["contabo"]
+    assert winbox_view["ph_rooms"] == 1
+    assert winbox_view["shadow_tabs"] == 1
+    assert winbox_view["timer_jobs"] == 1
+    assert winbox_view["slots_used"] == 3
+    assert winbox_view["complete"] is True
+
+    # Case 3: Older far side sends NO local_capacity -> unknown (never fake 0).
+    old_far = capacity.count_running(
+        ("contabo",),
+        snap=_snap([]),
+        tasks_fn=lambda: [{"id": "tw9", "host": "contabo", "status": "in_progress", "pid": 99999}],
+        remote_counts=None,
+    )["contabo"]
+    assert old_far["task_workers"] is None
+    assert old_far["timer_jobs"] is None
+    assert old_far["slots_used"] is None
+    assert old_far["unknown"] is True
+
+    # Case 4: Far side sends local_capacity with paseo_presence error -> caller stays unknown.
+    bad_paseo = dict(contabo_local, sources={"tasks": "ok", "hub_presence": "ok", "paseo_presence": "paseo_timeout", "timers": "ok"})
+    bad_view = capacity.count_running(
+        ("contabo",),
+        snap=_snap([]),
+        tasks_fn=lambda: [],
+        remote_counts={"contabo": bad_paseo},
+    )["contabo"]
+    assert bad_view["unknown"] is True
+    assert bad_view["complete"] is False
+    assert "paseo_timeout" in bad_view["errors"]

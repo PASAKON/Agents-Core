@@ -77,8 +77,10 @@ def _read_tasks_raw(
 
 def _read_timers_default(host: str) -> tuple[bool, list[dict[str, Any]], str]:
     """Read running timer-triggered systemd services on the LOCAL Linux host only (read-only, bounded)."""
-    if sys.platform != "linux" or host != presence._self_host():
+    if host != presence._self_host():
         return False, [], "remote_timers_unmeasured"
+    if sys.platform != "linux":
+        return False, [], "local_timers_unmeasured"
     try:
         t_res = subprocess.run(
             ["systemctl", "list-timers", "--all", "--no-legend", "--plain"],
@@ -151,6 +153,68 @@ def _record_priority(rec: presence.PresenceRecord) -> int:
     return 0
 
 
+def _is_int_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _dedupe_host_records(
+    records: list[presence.PresenceRecord],
+    target_hosts: list[str],
+) -> dict[str, dict[tuple[str, str], presence.PresenceRecord]]:
+    rooms_by_host: dict[str, dict[tuple[str, str], presence.PresenceRecord]] = {h: {} for h in target_hosts}
+    for rec in records:
+        h = str(rec.host or "").strip().lower()
+        if h not in rooms_by_host:
+            continue
+        key = (rec.role, rec.sid)
+        prev = rooms_by_host[h].get(key)
+        if prev is None or _record_priority(rec) > _record_priority(prev):
+            rooms_by_host[h][key] = rec
+    return rooms_by_host
+
+
+def _merge_remote_rooms(
+    dst: dict[tuple[str, str], presence.PresenceRecord],
+    host: str,
+    raw_rooms: list[Any],
+) -> None:
+    for item in raw_rooms:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        sid = str(item.get("sid") or "").strip()
+        state = str(item.get("state") or "unknown").strip()
+        if not role or not sid:
+            continue
+        rec = presence.PresenceRecord(
+            role=role,
+            sid=sid,
+            job=str(item.get("job") or ""),
+            project=str(item.get("project") or ""),
+            provider=str(item.get("provider") or ""),
+            host=host,
+            state=state,
+            source=str(item.get("source") or "paseo_local"),
+            verified_at=str(item.get("verified_at") or ""),
+            expires_at=str(item.get("expires_at") or ""),
+            activity=str(item.get("activity") or ""),
+        )
+        key = (rec.role, rec.sid)
+        prev = dst.get(key)
+        if prev is None or _record_priority(rec) > _record_priority(prev):
+            dst[key] = rec
+
+
+def _serialize_room(rec: presence.PresenceRecord) -> dict[str, str]:
+    return {
+        "role": rec.role,
+        "sid": rec.sid,
+        "state": rec.state,
+        "activity": rec.activity,
+        "source": rec.source,
+    }
+
+
 def count_running(
     hosts: list[str] | tuple[str, ...] | None = None,
     *,
@@ -190,29 +254,30 @@ def count_running(
     tasks_ok, task_rows, tasks_err = _read_tasks_raw(tasks_fn)
 
     # Group deduplicated room records by (host, role, sid) so dual hub+paseo entries count once.
-    rooms_by_host: dict[str, dict[tuple[str, str], presence.PresenceRecord]] = {h: {} for h in target_hosts}
-    for rec in (snap.get("records") or []):
-        h = str(rec.host or "").strip().lower()
-        if h not in rooms_by_host:
-            continue
-        key = (rec.role, rec.sid)
-        prev = rooms_by_host[h].get(key)
-        if prev is None or _record_priority(rec) > _record_priority(prev):
-            rooms_by_host[h][key] = rec
+    rooms_by_host = _dedupe_host_records(list(snap.get("records") or []), target_hosts)
 
     out: dict[str, dict[str, Any]] = {}
     for h in target_hosts:
         rc_host = (remote_counts or {}).get(h) if isinstance(remote_counts, dict) else None
+        rc_sources = rc_host.get("sources") if isinstance(rc_host, dict) and isinstance(rc_host.get("sources"), dict) else {}
         errors: list[str] = []
+
+        # Merge far side's local room records (deduped by (role, sid)) with caller's shadow tabs.
+        if isinstance(rc_host, dict) and isinstance(rc_host.get("rooms"), list):
+            _merge_remote_rooms(rooms_by_host[h], h, rc_host["rooms"])
 
         # Task workers: ONLY probe PIDs on the local host (never probe remote PIDs against Contabo!).
         tw_count: int | None = None
         h_tasks_ok = tasks_ok
         h_tasks_err = tasks_err
-        if isinstance(rc_host, dict) and isinstance(rc_host.get("task_workers"), int):
+        if isinstance(rc_host, dict) and _is_int_count(rc_host.get("task_workers")):
             tw_count = int(rc_host["task_workers"])
             h_tasks_ok = True
             h_tasks_err = ""
+        elif isinstance(rc_host, dict) and "task_workers" in rc_host and rc_host.get("task_workers") is None:
+            tw_count = None
+            h_tasks_ok = False
+            h_tasks_err = str(rc_sources.get("tasks") or "remote_tasks_unmeasured")
         elif tasks_ok:
             h_rows = [
                 t for t in task_rows
@@ -226,19 +291,35 @@ def count_running(
             else:
                 tw_count = sum(1 for t in h_rows if t.get("pid") is None or alive_check(t.get("pid")))
 
+        h_hub_ok = hub_ok
+        h_hub_err = hub_err
+        if "hub_presence" in rc_sources and rc_sources["hub_presence"] != "ok":
+            h_hub_ok = False
+            h_hub_err = str(rc_sources["hub_presence"])
+        h_paseo_ok = paseo_ok
+        h_paseo_err = paseo_err
+        if "paseo_presence" in rc_sources and rc_sources["paseo_presence"] != "ok":
+            h_paseo_ok = False
+            h_paseo_err = str(rc_sources["paseo_presence"])
+
         if not h_tasks_ok:
             errors.append(h_tasks_err or "tasks_unreadable")
-        if not hub_ok:
-            errors.append(hub_err or "hub_presence_unreadable")
-        if not paseo_ok:
-            errors.append(paseo_err or "paseo_presence_unreadable")
+        if not h_hub_ok:
+            errors.append(h_hub_err or "hub_presence_unreadable")
+        if not h_paseo_ok:
+            errors.append(h_paseo_err or "paseo_presence_unreadable")
 
         # Timers: use far side's probe reading when supplied; never fake 0 for unmeasured remote timers.
-        if isinstance(rc_host, dict) and isinstance(rc_host.get("timer_jobs"), int):
+        if isinstance(rc_host, dict) and _is_int_count(rc_host.get("timer_jobs")):
             t_ok = True
             tj_count: int | None = int(rc_host["timer_jobs"])
-            t_other: int = int(rc_host.get("timer_other") or 0)
+            t_other: int = int(rc_host["timer_other"]) if _is_int_count(rc_host.get("timer_other")) else 0
             t_err = ""
+        elif isinstance(rc_host, dict) and "timer_jobs" in rc_host and rc_host.get("timer_jobs") is None:
+            t_ok = False
+            tj_count = None
+            t_other = 0
+            t_err = str(rc_sources.get("timers") or "remote_timers_unmeasured")
         else:
             t_ok, timer_rows, t_err = _read_timers_for_host(h, here, timers_fn)
             if t_ok:
@@ -282,7 +363,7 @@ def count_running(
             elif rec.role == roles.PM_ROLE:
                 pm_n += 1
 
-        rooms_ok = hub_ok and paseo_ok
+        rooms_ok = h_hub_ok and h_paseo_ok
         known_slots = (tw_count or 0) + ph_running + sh_running + (tj_count or 0)
         complete = bool(h_tasks_ok and rooms_ok and t_ok and unknown_n == 0)
         slots_used: int | None = known_slots if complete else None
@@ -291,12 +372,12 @@ def count_running(
         out[h] = {
             "host": h,
             "task_workers": tw_count,
-            "ph_rooms": ph_running if rooms_ok else (ph_running if (hub_ok or paseo_ok) else None),
-            "ph_idle": ph_idle if rooms_ok else (ph_idle if (hub_ok or paseo_ok) else None),
-            "shadow_tabs": sh_running if paseo_ok else None,
-            "shadow_idle": sh_idle if paseo_ok else None,
-            "clevel_rooms": cl_n if rooms_ok else (cl_n if (hub_ok or paseo_ok) else None),
-            "pm_rooms": pm_n if rooms_ok else (pm_n if (hub_ok or paseo_ok) else None),
+            "ph_rooms": ph_running if rooms_ok else (ph_running if (h_hub_ok or h_paseo_ok) else None),
+            "ph_idle": ph_idle if rooms_ok else (ph_idle if (h_hub_ok or h_paseo_ok) else None),
+            "shadow_tabs": sh_running if h_paseo_ok else None,
+            "shadow_idle": sh_idle if h_paseo_ok else None,
+            "clevel_rooms": cl_n if rooms_ok else (cl_n if (h_hub_ok or h_paseo_ok) else None),
+            "pm_rooms": pm_n if rooms_ok else (pm_n if (h_hub_ok or h_paseo_ok) else None),
             "asleep_rooms": asleep_n,
             "unknown_rooms": unknown_n,
             "timer_jobs": tj_count,
@@ -308,13 +389,31 @@ def count_running(
             "note": note,
             "sources": {
                 "tasks": "ok" if h_tasks_ok else h_tasks_err,
-                "hub_presence": "ok" if hub_ok else hub_err,
-                "paseo_presence": "ok" if paseo_ok else paseo_err,
+                "hub_presence": "ok" if h_hub_ok else h_hub_err,
+                "paseo_presence": "ok" if h_paseo_ok else h_paseo_err,
                 "timers": "ok" if t_ok else t_err,
             },
             "errors": errors,
         }
     return out
+
+
+def local_capacity(host: str | None = None, **kwargs: Any) -> dict[str, Any]:
+    """Measure THIS host's own capacity and compact local room list for `node_dispatch` probe."""
+    h = str(host or presence._self_host()).strip().lower()
+    snap = kwargs.pop("snap", None)
+    if snap is None:
+        snap = presence.snapshot(
+            now=kwargs.get("now"),
+            hub_rows_fn=kwargs.get("hub_rows_fn"),
+            paseo_runner=kwargs.get("paseo_runner"),
+            shadow_rooms_fn=kwargs.get("shadow_rooms_fn"),
+            session_status_fn=kwargs.get("session_status_fn"),
+        )
+    res = count_running((h,), snap=snap, **kwargs)[h]
+    rooms_map = _dedupe_host_records(list(snap.get("records") or []), [h])[h]
+    res["rooms"] = [_serialize_room(r) for r in rooms_map.values()]
+    return res
 
 
 def is_cgo_pull_window(now: datetime | None = None) -> bool:

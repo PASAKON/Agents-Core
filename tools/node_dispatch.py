@@ -541,6 +541,29 @@ def _measure_provides() -> tuple[list[str], list[str]]:
     return measured, errors
 
 
+def _local_capacity(host: str) -> dict:
+    """Honest local running-work count for `verb_probe` (ORG-283133 S4).
+
+    Never fails the probe and never writes into `probe_errors` (which belongs
+    to `_measure_provides` capability detectors).
+    """
+    try:
+        from lib import capacity as _capacity
+        return _capacity.local_capacity(host)
+    except Exception as exc:  # noqa: BLE001 -- capacity read must not fail the probe
+        err = f"local_capacity_error:{type(exc).__name__}"
+        return {
+            "host": host, "task_workers": None, "ph_rooms": None, "ph_idle": None,
+            "shadow_tabs": None, "shadow_idle": None, "clevel_rooms": None,
+            "pm_rooms": None, "asleep_rooms": 0, "unknown_rooms": 0,
+            "timer_jobs": None, "timer_other": None, "rooms": [],
+            "slots_min": 0, "slots_used": None,
+            "complete": False, "unknown": True, "note": "",
+            "sources": {"tasks": err, "hub_presence": err, "paseo_presence": err, "timers": err},
+            "errors": [err],
+        }
+
+
 def verb_probe() -> dict:
     host = _self_host()
     cpus, load_per_core = _cpu_facts()
@@ -558,6 +581,7 @@ def verb_probe() -> dict:
         # written to the `hosts` row (the router's merge is a separate change).
         "provides_measured": provides_measured,
         "probe_errors": probe_errors,
+        "local_capacity": _local_capacity(host),
     }
     facts.update(_fill_facts())
     if _is_windows():

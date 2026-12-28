@@ -170,6 +170,10 @@ def _stub_machine(monkeypatch, *, ram=8 * 1024 ** 3):
     monkeypatch.setattr(nd, "_git_version", lambda: "abc1234")
     monkeypatch.setattr(nd, "_installed_runners", lambda: ["claude"])
     monkeypatch.setattr(nd, "_measure_provides", lambda: (["windows"], []))  # W4.4: no real ffmpeg/node
+    monkeypatch.setattr(nd, "_local_capacity", lambda host: {  # S4: no real systemctl/paseo
+        "host": host, "unknown": True, "complete": False,
+        "slots_used": None, "slots_min": 0, "rooms": [], "errors": ["stubbed"],
+    })
     monkeypatch.setattr(nd.os, "cpu_count", lambda: 8)
     monkeypatch.delattr(nd.os, "getloadavg", raising=False)  # absent on Windows
 
