@@ -36,31 +36,31 @@ _CLOSED_SESSION_STATUSES: frozenset[str] = frozenset({"closed", "saved", "force_
 
 def _read_session_statuses(
     session_status_fn: Callable[[], dict[str, str]] | None,
-) -> dict[str, str]:
-    """Read `{role-sid: status}` from tools.session_status when available; never raises."""
+) -> tuple[bool, dict[str, str], str]:
+    """Read `{role-sid: status}` through `tools.session_status.list_sessions()`.
+
+    Never swallows failures silently: returns `(ok, statuses, error_type)` so a
+    failed read stays visible in the snapshot and absent boxes stay `unknown`.
+    """
     if session_status_fn is not None:
         try:
             raw = session_status_fn()
-            return {str(k): str(v).strip().lower() for k, v in (raw or {}).items()}
-        except Exception:
-            return {}
+            return True, {str(k): str(v).strip().lower() for k, v in (raw or {}).items()}, ""
+        except Exception as exc:  # noqa: BLE001
+            return False, {}, f"session_status_error:{type(exc).__name__}"
     try:
-        from lib import db
-        with db.get_conn() as conn:
-            if isinstance(conn, db._SnapshotConnection):
-                return {}
-            rows = conn.execute("SELECT role, session_id, status FROM session_status").fetchall()
-            out: dict[str, str] = {}
-            for r in rows:
-                rd = dict(r)
-                role = str(rd.get("role") or "").strip().lower()
-                sid = str(rd.get("session_id") or "").strip()
-                st = str(rd.get("status") or "").strip().lower()
-                if role and sid and st:
-                    out[f"{role}-{sid}"] = st
-            return out
-    except Exception:
-        return {}
+        from tools import session_status
+        rows = session_status.list_sessions()
+        out: dict[str, str] = {}
+        for rd in rows:
+            role = str(rd.get("role") or "").strip().lower()
+            sid = str(rd.get("session_id") or "").strip()
+            st = str(rd.get("status") or "").strip().lower()
+            if role and sid and st:
+                out[f"{role}-{sid}"] = st
+        return True, out, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, {}, f"session_status_error:{type(exc).__name__}"
 
 
 def _active_pointer_sid(lane: str, locks_dir: Path) -> str:
@@ -471,7 +471,7 @@ def snapshot(
         paseo_runner=paseo_runner,
         shadow_rooms_fn=shadow_rooms_fn,
     )
-    sess_statuses = _read_session_statuses(session_status_fn)
+    ss_ok, sess_statuses, ss_err = _read_session_statuses(session_status_fn)
 
     records = [*hub_recs, *paseo_recs]
     return {
@@ -483,6 +483,8 @@ def snapshot(
         "hub_error": hub_err,
         "paseo_ok": paseo_ok,
         "paseo_error": paseo_err,
+        "session_status_ok": ss_ok,
+        "session_status_error": ss_err,
         "session_statuses": sess_statuses,
         "records": records,
     }
@@ -547,7 +549,10 @@ def resolve(
                         verified_at=str(s.get("verified_at") or _iso_utc(now_dt)),
                         expires_at=s.get("expires_at"), reason="superseded_by_active",
                     )
-        errs = [e for e in (s.get("hub_error"), s.get("paseo_error")) if e and e != "paseo_disabled"]
+        errs = [
+            e for e in (s.get("hub_error"), s.get("paseo_error"), s.get("session_status_error"))
+            if e and e != "paseo_disabled"
+        ]
         reason = ";".join(errs) if errs else "not_observed"
         return PresenceRecord(
             role=role, sid=sid, job="", project="", provider="unknown",

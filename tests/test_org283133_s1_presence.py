@@ -140,6 +140,7 @@ def test_closed_mismatch_label_only_duplicate_host_and_expired(tmp_path):
         hub_rows_fn=lambda: hub_rows,
         paseo_runner=lambda: agents,
         shadow_rooms_fn=lambda: {},
+        session_status_fn=lambda: {},
     )
     assert presence.resolve("cmo-closed01", snap=snap).state == "closed"
     mm = presence.resolve("cmo-mismat01", snap=snap)
@@ -248,7 +249,7 @@ def test_review1_all_six_behaviors(tmp_path, monkeypatch):
     assert pd.watch_box("project_head-aaaa1111", "cto") == "project_head-aaaa1111"
 
     # Row 2: unobserved remote room = unknown (not_observed); positive closed evidence via session_status
-    s_unobs = presence.snapshot(now=NOW, locks_dir=locks, host="contabo", hub_rows_fn=lambda: [], paseo_runner=lambda: [], shadow_rooms_fn=lambda: {})
+    s_unobs = presence.snapshot(now=NOW, locks_dir=locks, host="contabo", hub_rows_fn=lambda: [], paseo_runner=lambda: [], shadow_rooms_fn=lambda: {}, session_status_fn=lambda: {})
     r_unobs = presence.resolve("project_head-remote99", snap=s_unobs)
     assert r_unobs.state == "unknown" and r_unobs.reason == "not_observed"
     s_ss = presence.snapshot(
@@ -340,3 +341,69 @@ def test_review1_all_six_behaviors(tmp_path, monkeypatch):
         shadow_rooms_fn=lambda: {"778899aa": {"id": "aa22bb33", "ph_sid": "778899aa", "host": "mac"}},
     )
     assert sh_r.state == "live" and sh_r.source == "paseo_shadow"
+
+
+def test_review2_default_session_status_reads_c_level_sessions_via_record_close(tmp_path, monkeypatch):
+    import contextlib
+    import sqlite3
+    from lib import db
+    from tools import session_status
+
+    db_path = tmp_path / "sessions.sqlite3"
+    init_conn = sqlite3.connect(db_path)
+    init_conn.execute(
+        """CREATE TABLE c_level_sessions (
+            role TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            spawned_at TEXT,
+            status TEXT,
+            closed_at TEXT,
+            note TEXT,
+            resume_uuid TEXT,
+            PRIMARY KEY (role, session_id)
+        )"""
+    )
+    init_conn.commit()
+    init_conn.close()
+
+    @contextlib.contextmanager
+    def fake_get_conn():
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(session_status, "get_conn", fake_get_conn)
+    monkeypatch.setattr(db, "get_conn", fake_get_conn)
+    session_status.record_close("project_head", "deadcafe", "closed", note="done", locks_dir=tmp_path)
+
+    snap = presence.snapshot(
+        now=NOW, locks_dir=tmp_path / "locks", host="contabo",
+        hub_rows_fn=lambda: [], paseo_runner=lambda: [], shadow_rooms_fn=lambda: {},
+    )
+    assert snap["session_status_ok"] is True
+    assert snap["session_status_error"] == ""
+    rec = presence.resolve("project_head-deadcafe", snap=snap)
+    assert rec.state == "closed"
+    assert rec.reason == "session_status:closed"
+
+
+def test_review2_session_status_failure_stays_unknown_and_visible(tmp_path, monkeypatch):
+    from tools import session_status
+
+    def boom():
+        raise RuntimeError("hub_timeout")
+
+    monkeypatch.setattr(session_status, "list_sessions", boom)
+    snap = presence.snapshot(
+        now=NOW, locks_dir=tmp_path / "locks", host="contabo",
+        hub_rows_fn=lambda: [], paseo_runner=lambda: [], shadow_rooms_fn=lambda: {},
+    )
+    assert snap["session_status_ok"] is False
+    assert snap["session_status_error"] == "session_status_error:RuntimeError"
+    rec = presence.resolve("project_head-deadcafe", snap=snap)
+    assert rec.state == "unknown"
+    assert "session_status_error:RuntimeError" in rec.reason
