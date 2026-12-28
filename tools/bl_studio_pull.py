@@ -1823,36 +1823,94 @@ def classify_xhr_payload(clean_url: str, body: Any) -> str | None:
     return None
 
 
+def _find_embedded_content_lists(obj: Any, max_nodes: int = 2000) -> list[dict]:
+    """Bounded BFS for embedded SSR dicts that pass extract_content_list_from_raw."""
+    from collections import deque
+
+    hits: list[dict] = []
+    q: deque[Any] = deque([obj])
+    seen = 0
+    while q and seen < max_nodes:
+        cur = q.popleft()
+        seen += 1
+        if isinstance(cur, dict):
+            if any(k in cur for k in ("item_list", "items", "aweme_list", "content_list", "videos", "list")):
+                try:
+                    rows = extract_content_list_from_raw(cur)
+                    if rows:
+                        hits.append(cur)
+                        continue
+                except UnrecognizedResponseShape:
+                    pass
+            q.extend(cur.values())
+        elif isinstance(cur, list):
+            q.extend(cur)
+    return hits
+
+
+def _format_content_xhr_diag(blobs: list[tuple[str, Any]], limit: int = 15) -> list[str]:
+    out: list[str] = []
+    for raw_u, b in blobs[:limit]:
+        u = sanitize_url(str(raw_u))
+        if isinstance(b, dict):
+            keys = sorted(str(k) for k in b.keys())[:6]
+            out.append(f"{u}:{keys}")
+        else:
+            out.append(f"{u}:{type(b).__name__}")
+    return out
+
+
 class StudioCDPBrowser:
-    """Read-only CDP session over Browser Home `tiktok-bl` (127.0.0.1:9282).
+    """Read-only CDP session over Browser Home `tiktok-bl` / `tiktok-mpk`.
 
     Opens its own temporary tab so existing Browser Home tabs are never disturbed,
-    intercepts XHR JSON via CDP `Network.responseReceived` + `Network.getResponseBody`,
-    never clicks any UI element, enforces >= 3s pacing between navigations, and
-    closes only its own tab on exit.
+    intercepts XHR JSON via CDP `Network.responseReceived` + `Network.getResponseBody`
+    (drained strictly on the main fiber — never inside callbacks) plus Playwright's
+    `response` event backup, never clicks any UI element, enforces >= 3s pacing between
+    navigations, and closes only its own tab on exit.
     """
 
-    def __init__(self, cdp_url: str = DEFAULT_CDP_URL, pacing_s: float = DEFAULT_PACING_S):
+    def __init__(
+        self,
+        cdp_url: str = DEFAULT_CDP_URL,
+        pacing_s: float = DEFAULT_PACING_S,
+        cdp_timeout_ms: int = 45_000,
+    ):
         self.cdp_url = cdp_url
         self.pacing_s = max(MIN_PACING_S, float(pacing_s))
+        self.cdp_timeout_ms = int(cdp_timeout_ms)
         self._pw = None
         self._browser = None
         self.page = None
         self.cdp = None
         self._last_nav_ts: float | None = None
         self._pending_requests: dict[str, str] = {}
+        self._finished_requests: set[str] = set()
+        self._pw_responses: list[Any] = []
         self.captured_blobs: list[tuple[str, Any]] = []
+        self.last_content_url: str = ""
+        self.last_content_blobs: list[tuple[str, Any]] = []
+
+    def _connect_cdp_with_retry(self) -> Any:
+        try:
+            return self._pw.chromium.connect_over_cdp(self.cdp_url, timeout=self.cdp_timeout_ms)
+        except Exception as exc:
+            if not isinstance(exc, TimeoutError) and type(exc).__name__ != "TimeoutError":
+                raise
+            time.sleep(3.0)
+            return self._pw.chromium.connect_over_cdp(self.cdp_url, timeout=self.cdp_timeout_ms)
 
     def attach(self) -> None:
         from playwright.sync_api import sync_playwright
 
         self._pw = sync_playwright().start()
         try:
-            self._browser = self._pw.chromium.connect_over_cdp(self.cdp_url, timeout=15_000)
+            self._browser = self._connect_cdp_with_retry()
             if not self._browser.contexts:
                 raise RuntimeError(f"no browser context found on CDP {self.cdp_url}")
             ctx = self._browser.contexts[0]
             self.page = ctx.new_page()
+            self.page.on("response", self._on_pw_response)
             self.cdp = ctx.new_cdp_session(self.page)
             self.cdp.send("Network.enable")
             self.cdp.on("Network.responseReceived", self._on_response_received)
@@ -1883,7 +1941,23 @@ class StudioCDPBrowser:
             self._pw = None
             self._browser = None
 
+    def _on_pw_response(self, response: Any) -> None:
+        """Queue matching Playwright responses without calling .text()/.json() inside the dispatcher fiber."""
+        try:
+            raw_url = getattr(response, "url", "") or ""
+            if "tiktok.com" not in raw_url:
+                return
+            req = getattr(response, "request", None)
+            res_type = (getattr(req, "resource_type", "") or "").lower()
+            headers = getattr(response, "headers", None) or {}
+            ctype = str(headers.get("content-type") or headers.get("Content-Type") or "").lower()
+            if "json" in ctype or res_type in ("xhr", "fetch"):
+                self._pw_responses.append(response)
+        except Exception:
+            pass
+
     def _on_response_received(self, event: dict) -> None:
+        """Record request metadata only — NEVER call self.cdp.send() inside a sync_playwright callback."""
         try:
             req_id = event.get("requestId")
             resp = event.get("response") or {}
@@ -1899,32 +1973,105 @@ class StudioCDPBrowser:
             pass
 
     def _on_loading_finished(self, event: dict) -> None:
+        """Mark request finished only — NEVER call self.cdp.send() or pop req_id inside this callback."""
         req_id = event.get("requestId")
-        if not req_id or req_id not in self._pending_requests or self.cdp is None:
-            return
-        clean_url = self._pending_requests.pop(req_id, "")
-        self._fetch_body(req_id, clean_url)
+        if req_id and req_id in self._pending_requests:
+            self._finished_requests.add(req_id)
 
-    def _fetch_body(self, req_id: str, clean_url: str) -> bool:
+    def _fetch_body(self, req_id: str, clean_url: str) -> str:
+        """Fetch one CDP response body from the main fiber. Returns 'ok' | 'permanent' | 'retry'."""
         if self.cdp is None:
-            return False
+            return "retry"
         try:
             res = self.cdp.send("Network.getResponseBody", {"requestId": req_id})
             body_str = res.get("body") or ""
             if res.get("base64Encoded"):
                 body_str = base64.b64decode(body_str).decode("utf-8", errors="replace")
             if not body_str.strip().startswith(("{", "[")):
-                return True
+                return "ok"
             parsed = json.loads(body_str)
             self.captured_blobs.append((clean_url, parsed))
-            return True
-        except Exception:
-            return False
+            return "ok"
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "no resource with given identifier" in msg or "evicted" in msg:
+                return "permanent"
+            return "retry"
 
-    def _drain_pending_bodies(self) -> None:
-        for req_id, clean_url in list(self._pending_requests.items()):
-            if self._fetch_body(req_id, clean_url):
+    def _drain_pw_responses(self) -> None:
+        """Drain queued Playwright responses strictly on the main fiber."""
+        if not self._pw_responses:
+            return
+        pending = list(self._pw_responses)
+        self._pw_responses.clear()
+        for resp in pending:
+            try:
+                raw_url = getattr(resp, "url", "") or ""
+                clean_url = sanitize_url(raw_url)
+                body_str = resp.text() or ""
+                if not body_str.strip().startswith(("{", "[")):
+                    continue
+                parsed = json.loads(body_str)
+                self.captured_blobs.append((clean_url, parsed))
+            except Exception:
+                pass
+
+    def _drain_pending_bodies(self, *, only_finished: bool = False) -> None:
+        """Drain bodies strictly from the main fiber, popping req_id only on success or permanent error."""
+        self._drain_pw_responses()
+        if only_finished:
+            req_ids = [rid for rid in list(self._finished_requests) if rid in self._pending_requests]
+        else:
+            req_ids = list(self._pending_requests.keys())
+        for req_id in req_ids:
+            clean_url = self._pending_requests.get(req_id, "")
+            status = self._fetch_body(req_id, clean_url)
+            if status in ("ok", "permanent"):
                 self._pending_requests.pop(req_id, None)
+                self._finished_requests.discard(req_id)
+
+    def _extract_embedded_content_blobs(self) -> list[tuple[str, Any]]:
+        """Inspect SSR embedded JSON script blocks as fallback when XHR capture finds no content_list."""
+        if self.page is None:
+            return []
+        try:
+            scripts = self.page.evaluate(
+                """() => {
+                    const out = [];
+                    const seen = new Set();
+                    const push = (el, tag) => {
+                        if (!el || seen.has(el)) return;
+                        seen.add(el);
+                        const txt = (el.textContent || '').trim();
+                        if (txt.startsWith('{') || txt.startsWith('[')) {
+                            out.push({tag, text: txt.slice(0, 4000000)});
+                        }
+                    };
+                    push(document.querySelector('#__UNIVERSAL_DATA_FOR_REHYDRATION__'), 'universal');
+                    push(document.querySelector('#SIGI_STATE'), 'sigi');
+                    for (const el of document.querySelectorAll('script[type="application/json"]')) {
+                        if (out.length >= 20) break;
+                        push(el, el.id || 'json');
+                    }
+                    return out;
+                }"""
+            ) or []
+        except Exception:
+            return []
+        curr_url = sanitize_url(getattr(self.page, "url", "") or STUDIO_CONTENT_URL)
+        found: list[tuple[str, Any]] = []
+        for item in scripts:
+            if not isinstance(item, dict):
+                continue
+            txt = item.get("text") or ""
+            tag = str(item.get("tag") or "json")
+            try:
+                parsed = json.loads(txt)
+            except Exception:
+                continue
+            for hit in _find_embedded_content_lists(parsed):
+                found.append((f"{curr_url}/creator/manage/item_list#embedded:{tag}", hit))
+        return found
 
     def check_guards(self) -> None:
         """Raise VerificationWall (exit 3) or SignedOut (exit 4) if detected on the current page."""
@@ -1981,12 +2128,14 @@ class StudioCDPBrowser:
         self._last_nav_ts = enforce_pacing(self._last_nav_ts, self.pacing_s)
         self.captured_blobs.clear()
         self._pending_requests.clear()
+        self._finished_requests.clear()
+        self._pw_responses.clear()
 
         if not expect_content_list:
             self.page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
             self.check_guards()
             self.page.wait_for_timeout(wait_ms)
-            self._drain_pending_bodies()
+            self._drain_pending_bodies(only_finished=False)
             self.check_guards()
             return list(self.captured_blobs)
 
@@ -1999,18 +2148,29 @@ class StudioCDPBrowser:
             else:
                 self.captured_blobs.clear()
                 self._pending_requests.clear()
+                self._finished_requests.clear()
+                self._pw_responses.clear()
                 self.page.reload(wait_until="domcontentloaded", timeout=30_000)
             self.check_guards()
             for _ in range(max_polls):
                 self.page.wait_for_timeout(step_ms)
+                self._drain_pending_bodies(only_finished=True)
                 if _has_content_list_blob(self.captured_blobs):
                     self.page.wait_for_timeout(max(0, int(settle_ms)))
-                    self._drain_pending_bodies()
+                    self._drain_pending_bodies(only_finished=False)
                     self.check_guards()
+                    self.last_content_url = sanitize_url(getattr(self.page, "url", "") or target_url)
+                    self.last_content_blobs = list(self.captured_blobs)
                     return list(self.captured_blobs)
-            # Drain any late pending bodies before deciding to reload or give up.
-            self._drain_pending_bodies()
+            # Drain all late pending bodies + inspect SSR embedded JSON before deciding to reload.
+            self._drain_pending_bodies(only_finished=False)
             self.check_guards()
+            if not _has_content_list_blob(self.captured_blobs):
+                embedded = self._extract_embedded_content_blobs()
+                if embedded:
+                    self.captured_blobs.extend(embedded)
+            self.last_content_url = sanitize_url(getattr(self.page, "url", "") or target_url)
+            self.last_content_blobs = list(self.captured_blobs)
             if _has_content_list_blob(self.captured_blobs):
                 return list(self.captured_blobs)
         return list(self.captured_blobs)
@@ -2097,6 +2257,8 @@ def run_live_pull(
     saved_samples: set[str] = set()
 
     content_rows: list[dict] = []
+    content_blobs_diag: list[tuple[str, Any]] = []
+    content_final_url = ""
     analytics_by_vid: dict[str, dict] = {}
     penalties_by_vid: dict[str, dict] = {}
     account_overview: dict | None = None
@@ -2105,7 +2267,9 @@ def run_live_pull(
         browser.attach()
 
         # 1. Load Studio Content list page (wait for item_list itself up to 30s + 1 reload)
-        for clean_url, blob in browser.navigate_and_collect(STUDIO_CONTENT_URL, expect_content_list=True):
+        content_blobs_diag = browser.navigate_and_collect(STUDIO_CONTENT_URL, expect_content_list=True)
+        content_final_url = sanitize_url(getattr(browser, "last_content_url", "") or getattr(getattr(browser, "page", None), "url", "") or STUDIO_CONTENT_URL)
+        for clean_url, blob in content_blobs_diag:
             kind = classify_xhr_payload(clean_url, blob)
             if kind == "content_list":
                 rows = extract_content_list_from_raw(blob)
@@ -2255,8 +2419,10 @@ def run_live_pull(
     followers = _followers_count(account_overview)
     if not payload["videos"] and (followers is None or followers > 0):
         f_desc = "unknown (account_overview missing)" if followers is None else str(followers)
+        diag_list = _format_content_xhr_diag(getattr(browser, "last_content_blobs", None) or content_blobs_diag)
         raise EmptyContentList(
-            f"empty content_list (videos=[]) while followers={f_desc} for {account_handle}; refusing to overwrite pull output"
+            f"empty content_list (videos=[]) while followers={f_desc} for {account_handle}; "
+            f"refusing to overwrite pull output; final_url={content_final_url}; content_xhrs={diag_list}"
         )
     json_path, csv_path = write_pull_outputs(payload, out_dir=out_dir, date_str=payload["pull_date"])
     return payload, json_path, csv_path
