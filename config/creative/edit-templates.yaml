@@ -1,0 +1,62 @@
+# Canonical registry of editing templates (T1..T6, I1..I4) and script patterns (S1..S5).
+# Zero-churn owner config (Q-20261226-0206-ca69): CMO/CGO edit YAML directly.
+version: 1
+
+edit_templates:
+  T1:
+    label: "Talking-Head Kinetic Cut"
+    format_type: short_video
+    status: active
+  T2:
+    label: "Dossier / Evidence Reveal Cut"
+    format_type: short_video
+    status: active
+  T3:
+    label: "Real-Event Broadcast / News Overlay"
+    format_type: short_video
+    status: active
+  T4:
+    label: "Presenter + Live Chart Split"
+    format_type: short_video
+    status: active
+  T5:
+    label: "Fast Comparison / Versus List"
+    format_type: short_video
+    status: active
+  T6:
+    label: "Story Arc / Mini-Documentary"
+    format_type: short_video
+    status: active
+  I1:
+    label: "Single Data/Stat Graphic"
+    format_type: single_image
+    status: active
+  I2:
+    label: "Single Warning / Checklist Card"
+    format_type: single_image
+    status: active
+  I3:
+    label: "Text-Image Carousel (Story / Steps)"
+    format_type: text_image_carousel
+    status: active
+  I4:
+    label: "Text-Image Carousel (Comparison / Myth)"
+    format_type: text_image_carousel
+    status: active
+
+script_patterns:
+  S1:
+    label: "Exposed Trap / Scam Autopsy"
+    status: active
+  S2:
+    label: "Shock Number + Mechanism"
+    status: active
+  S3:
+    label: "Contrarian Truth vs Common Myth"
+    status: active
+  S4:
+    label: "Step-by-Step Playbook / Checklist"
+    status: active
+  S5:
+    label: "Real Case Story -> Takeaway -> CTA"
+    status: active

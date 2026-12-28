@@ -245,15 +245,23 @@ def test_launch_browser_uses_installed_chrome_only_when_chromium_is_missing():
 
     calls = []
 
-    def launch(error):
+    def launch(error, fail_channels=()):
         def _launch(**kw):
             calls.append(kw)
-            if "channel" not in kw:
+            ch = kw.get("channel")
+            if ch is None or ch in fail_channels:
                 raise RuntimeError(error)
-            return "chrome"
+            return ch
         return SimpleNamespace(chromium=SimpleNamespace(launch=_launch))
 
-    assert co.launch_browser(launch("Executable doesn't exist at /x")) == "chrome"
-    assert calls == [{"headless": True}, {"headless": True, "channel": "chrome"}]
+    assert co.launch_browser(launch("Executable doesn't exist at /x", fail_channels=("chromium",))) == "chrome"
+    assert calls == [
+        {"headless": True},
+        {"headless": True, "channel": "chromium"},
+        {"headless": True, "channel": "chrome"},
+    ]
+    calls.clear()
+    assert co.launch_browser(launch("Executable doesn't exist at /x")) == "chromium"
+    assert calls == [{"headless": True}, {"headless": True, "channel": "chromium"}]
     with pytest.raises(RuntimeError, match="crashed"):
         co.launch_browser(launch("crashed"))
