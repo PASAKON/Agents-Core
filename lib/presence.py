@@ -90,6 +90,7 @@ class PresenceRecord:
     verified_at: str
     expires_at: str | None
     reason: str = ""
+    activity: str = ""
 
     @property
     def box(self) -> str:
@@ -249,8 +250,12 @@ def _read_hub_records(
             state, reason = "closed", status
         elif status in _LIVE_STATUSES:
             state, reason = "live", ""
+            act = str(r.get("activity") or "").strip().lower()
         else:
             state, reason = "unknown", f"status:{status or 'empty'}"
+            act = ""
+        if status in _CLOSED_STATUSES or expired:
+            act = ""
         out.append(PresenceRecord(
             role=role,
             sid=sid,
@@ -263,6 +268,7 @@ def _read_hub_records(
             verified_at=str(r.get("verified_at") or verified),
             expires_at=str(r.get("expires_at") or expires),
             reason=reason,
+            activity=act,
         ))
     return True, out, ""
 
@@ -375,11 +381,13 @@ def _read_paseo_and_shadow_records(
         if archived or st in _CLOSED_STATUSES:
             state, reason = "closed", "archived" if archived else st
         elif st in _LIVE_STATUSES:
-            state, reason = "live", ""
+            state, reason, act = "live", "", st
         elif st in _ASLEEP_STATUSES:
-            state, reason = "asleep", "idle_unloaded"
+            state, reason, act = "asleep", "idle_unloaded", ""
         else:
-            state, reason = "unknown", f"status:{st or 'empty'}"
+            state, reason, act = "unknown", f"status:{st or 'empty'}", ""
+        if archived or st in _CLOSED_STATUSES:
+            act = ""
         out.append(PresenceRecord(
             role=role,
             sid=sid,
@@ -392,6 +400,7 @@ def _read_paseo_and_shadow_records(
             verified_at=verified,
             expires_at=expires,
             reason=reason,
+            activity=act,
         ))
 
     # 2. Shadow tabs for remote rooms (labels alone never make a room live without shadow registry!)
@@ -430,12 +439,14 @@ def _read_paseo_and_shadow_records(
             ):
                 matched_ag = ag
                 break
+        act = ""
         if matched_ag is None:
             state, reason = "unknown", "shadow_tab_unobserved"
         elif matched_ag.get("archivedAt") or str(matched_ag.get("status") or "").lower() in _CLOSED_STATUSES:
             state, reason = "closed", "shadow_archived"
         elif str(matched_ag.get("status") or "").lower() in _LIVE_STATUSES:
-            state, reason = "live", ""
+            mst = str(matched_ag.get("status") or "").lower()
+            state, reason, act = "live", "", mst
         elif str(matched_ag.get("status") or "").lower() in _ASLEEP_STATUSES:
             state, reason = "asleep", "shadow_idle_unloaded"
         else:
@@ -443,7 +454,7 @@ def _read_paseo_and_shadow_records(
         out.append(PresenceRecord(
             role=roles.PH_ROLE, sid=str(ph_sid), job="", project=str(entry.get("label") or ""),
             provider="shadow", host=r_host, state=state, source="paseo_shadow",
-            verified_at=verified, expires_at=expires, reason=reason,
+            verified_at=verified, expires_at=expires, reason=reason, activity=act,
         ))
 
     return ok, out, paseo_err

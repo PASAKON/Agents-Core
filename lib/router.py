@@ -540,8 +540,12 @@ def _running_jobs_by_host() -> dict[str, list[dict]] | None:
         if not host:
             continue
         by_host.setdefault(host, []).append({
+            "id": t.get("id"),
             "kind": task_kind(t),
             "project": t.get("project"),
+            "touches": _decode_touches(t.get("touches")),
+            "leases": t.get("leases") or [],
+            "status": t.get("status"),
             "spawned_at": t.get("spawned_at") or t.get("updated_at") or t.get("created_at"),
         })
     return by_host
@@ -827,7 +831,12 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
             or "override: spillover" in header(str(task.get("description") or "")).lower()
         )
     )
-    running_jobs_map = _running_jobs_by_host() if mode == "peak" else None
+    running_jobs_map = _running_jobs_by_host()
+    all_active_jobs = [j for js in (running_jobs_map or {}).values() for j in js]
+    if all_active_jobs:
+        gov = capacity.global_overlap_reason({**task, "kind": kind}, all_active_jobs, hosts=frozenset(configured))
+        if gov:
+            return HostPick(None, f"no_host: {gov}", {h: gov for h in scope})
     if counts_by_host is None and hosts_rows is None:
         try:
             counts_by_host = capacity.count_running(all_scope, now=now)

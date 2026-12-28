@@ -101,14 +101,20 @@ def probe(host: str, timeout: int = 10) -> dict:
 def collect() -> list[dict]:
     with ThreadPoolExecutor(max_workers=3) as pool:
         rows = list(pool.map(probe, HOSTS))
+    remote_counts: dict[str, dict] = {}
+    for row in rows:
+        facts = row.get("facts") if isinstance(row.get("facts"), dict) else {}
+        if isinstance(facts.get("local_capacity"), dict):
+            remote_counts[row["name"]] = facts["local_capacity"]
     try:
-        caps = capacity.count_running(HOSTS)
+        caps = capacity.count_running(HOSTS, remote_counts=remote_counts or None)
     except Exception as exc:  # noqa: BLE001 -- keep probe output working with explicit unknown
         caps = {
             h: {
-                "host": h, "task_workers": None, "ph_rooms": None, "shadow_tabs": None,
-                "clevel_rooms": None, "pm_rooms": None, "asleep_rooms": 0, "unknown_rooms": 0,
-                "timer_jobs": None, "slots_used": None, "complete": False, "unknown": True,
+                "host": h, "task_workers": None, "ph_rooms": None, "ph_idle": None,
+                "shadow_tabs": None, "shadow_idle": None, "clevel_rooms": None, "pm_rooms": None,
+                "asleep_rooms": 0, "unknown_rooms": 0, "timer_jobs": None, "timer_other": None,
+                "slots_min": 0, "slots_used": None, "complete": False, "unknown": True,
                 "errors": [f"capacity_error:{type(exc).__name__}"],
             }
             for h in HOSTS

@@ -1,19 +1,24 @@
 """Honest per-host running-work count, overlap checks, and fixed host guards (ORG-283133 S4).
 
 Uses S1's `lib.presence.snapshot()` for all room states (never writes a second room resolver)
-and `lib.proc.pid_alive()` for task worker PIDs (never calls `os.kill`).
+and `lib.proc.pid_alive()` for task worker PIDs on the LOCAL host only (never calls `os.kill`,
+and never checks a remote host's PID against Contabo's process table).
 
 Counting rules:
-  - Worker-slot consumers: `task_workers` + `ph_rooms` + `shadow_tabs` + `timer_jobs`.
+  - Worker-slot consumers: `task_workers` + running `ph_rooms` + running `shadow_tabs` + allow-listed `timer_jobs`.
+  - Idle PH rooms (`activity == "idle"`) are reported in `ph_idle` and take NO slot.
+  - Non-allow-listed timers (`config/hosts.yaml` `router.slot_timers`) are reported in `timer_other` and take NO slot.
   - Shadow tabs count on their REMOTE host (`record.host`), never on Contabo.
   - `clevel_rooms` and `pm_rooms` are reported for visibility and NEVER consume a worker slot.
   - `asleep_rooms` and `unknown_rooms` consume NO worker slot.
-  - An unreadable source sets `unknown=True` and `slots_used=None` (never reported as 0).
+  - Any unreadable source OR any `unknown_rooms > 0` sets `complete=False`, `unknown=True`,
+    `slots_used=None`, and reports `slots_min` (the lower bound) — never a certain 0.
 
 Overlap & fixed host rules:
-  - Disjoint jobs may run together; overlapping `touches` paths or shared `leases` block.
-  - At most 1 render at a time on `mac` and 1 on `contabo`.
-  - No heavy CPU job on `contabo` during `06:25-06:45` Asia/Bangkok (CGO daily data pull).
+  - Repo-relative `touches` paths are scoped by `project` (same path in two different repos does not overlap).
+  - Path overlap and global (non-host-scoped) lease overlap block on EVERY host (task waits).
+  - Render limit (1 on `mac`, 1 on `contabo`), CGO pull window (`06:25-06:45 TH` on `contabo`),
+    and host-scoped leases apply per host.
 """
 from __future__ import annotations
 
@@ -23,7 +28,9 @@ import subprocess
 import sys
 from typing import Any, Callable
 
-from lib import db, presence, proc, roles
+import yaml
+
+from lib import config, db, presence, proc, roles
 
 BKK = timezone(timedelta(hours=7))
 DEFAULT_HOSTS: tuple[str, ...] = ("contabo", "winbox", "mac")
@@ -32,6 +39,27 @@ CGO_PULL_END_MIN = 6 * 60 + 45     # 06:45 TH
 RENDER_HOSTS = frozenset({"mac", "contabo"})
 RENDER_KINDS = frozenset({"render", "edit"})
 HEAVY_CPU_KINDS = frozenset({"render", "edit", "heavy_cpu", "breakdown", "encode"})
+DEFAULT_SLOT_TIMERS: tuple[str, ...] = ("org-g2-queue", "org-cgo-daily")
+
+
+def slot_timer_names() -> frozenset[str]:
+    """Read allow-listed slot-consuming timer unit stems from `config/hosts.yaml`."""
+    try:
+        raw = yaml.safe_load(config.HOSTS_CONFIG.read_text(encoding="utf-8")) or {}
+        items = (raw.get("router") or {}).get("slot_timers")
+        if isinstance(items, list):
+            return frozenset(_unit_stem(str(x)) for x in items if str(x or "").strip())
+    except Exception:  # noqa: BLE001
+        pass
+    return frozenset(DEFAULT_SLOT_TIMERS)
+
+
+def _unit_stem(name: str) -> str:
+    s = str(name or "").strip().lower()
+    for suf in (".service", ".timer"):
+        if s.endswith(suf):
+            return s[: -len(suf)]
+    return s
 
 
 def _read_tasks_raw(
@@ -48,9 +76,9 @@ def _read_tasks_raw(
 
 
 def _read_timers_default(host: str) -> tuple[bool, list[dict[str, Any]], str]:
-    """Read running timer-triggered systemd services on Linux hosts only (read-only, bounded)."""
+    """Read running timer-triggered systemd services on the LOCAL Linux host only (read-only, bounded)."""
     if sys.platform != "linux" or host != presence._self_host():
-        return True, [], ""
+        return False, [], "remote_timers_unmeasured"
     try:
         t_res = subprocess.run(
             ["systemctl", "list-timers", "--all", "--no-legend", "--plain"],
@@ -83,8 +111,9 @@ def _read_timers_default(host: str) -> tuple[bool, list[dict[str, Any]], str]:
         return False, [], f"timers_error:{type(exc).__name__}"
 
 
-def _read_timers_raw(
-    hosts: list[str],
+def _read_timers_for_host(
+    host: str,
+    here: str,
     timers_fn: Callable[[], list[dict[str, Any]] | None] | None,
 ) -> tuple[bool, list[dict[str, Any]], str]:
     if timers_fn is not None:
@@ -94,12 +123,10 @@ def _read_timers_raw(
             return False, [], f"timers_error:{type(exc).__name__}"
         if raw is None:
             return False, [], "timers_unreadable"
-        return True, [r for r in raw if isinstance(r, dict)], ""
-    # Default read checks only the local Linux host; never fakes remote timer counts.
-    here = presence._self_host()
-    if here in hosts and sys.platform == "linux":
-        return _read_timers_default(here)
-    return True, [], ""
+        return True, [r for r in raw if isinstance(r, dict) and str(r.get("host") or here).strip().lower() == host], ""
+    if host == here and sys.platform == "linux":
+        return _read_timers_default(host)
+    return False, [], "remote_timers_unmeasured"
 
 
 def _pid_alive_safe(raw_pid: Any) -> bool:
@@ -115,7 +142,8 @@ def _pid_alive_safe(raw_pid: Any) -> bool:
 def _record_priority(rec: presence.PresenceRecord) -> int:
     """Highest wins when deduping the same (role, sid) on one host."""
     if rec.state == "live":
-        return 4 if rec.source != "paseo_shadow" else 3
+        base = 4 if rec.source != "paseo_shadow" else 3
+        return base + (1 if rec.activity == "running" else 0)
     if rec.state == "asleep":
         return 2
     if rec.state == "unknown":
@@ -135,11 +163,15 @@ def count_running(
     paseo_runner: Callable[[], list[dict[str, Any]] | None] | None = None,
     shadow_rooms_fn: Callable[[], dict[str, dict[str, Any]]] | None = None,
     session_status_fn: Callable[[], dict[str, str]] | None = None,
+    remote_counts: dict[str, dict[str, Any]] | None = None,
+    slot_timers: frozenset[str] | set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return honest per-host running-work counts keyed by host name."""
     target_hosts = [str(h).strip().lower() for h in (hosts or DEFAULT_HOSTS) if str(h).strip()]
+    here = presence._self_host()
     alive_check = pid_alive_fn or _pid_alive_safe
     c_levels = frozenset(roles.c_level_roles())
+    allowed_timers = frozenset(_unit_stem(x) for x in slot_timers) if slot_timers is not None else slot_timer_names()
 
     if snap is None:
         snap = presence.snapshot(
@@ -156,7 +188,6 @@ def count_running(
     paseo_err = str(snap.get("paseo_error") or "")
 
     tasks_ok, task_rows, tasks_err = _read_tasks_raw(tasks_fn)
-    timers_ok, timer_rows, timers_err = _read_timers_raw(target_hosts, timers_fn)
 
     # Group deduplicated room records by (host, role, sid) so dual hub+paseo entries count once.
     rooms_by_host: dict[str, dict[tuple[str, str], presence.PresenceRecord]] = {h: {} for h in target_hosts}
@@ -171,34 +202,58 @@ def count_running(
 
     out: dict[str, dict[str, Any]] = {}
     for h in target_hosts:
+        rc_host = (remote_counts or {}).get(h) if isinstance(remote_counts, dict) else None
         errors: list[str] = []
-        if not tasks_ok:
-            errors.append(tasks_err or "tasks_unreadable")
+
+        # Task workers: ONLY probe PIDs on the local host (never probe remote PIDs against Contabo!).
+        tw_count: int | None = None
+        h_tasks_ok = tasks_ok
+        h_tasks_err = tasks_err
+        if isinstance(rc_host, dict) and isinstance(rc_host.get("task_workers"), int):
+            tw_count = int(rc_host["task_workers"])
+            h_tasks_ok = True
+            h_tasks_err = ""
+        elif tasks_ok:
+            h_rows = [
+                t for t in task_rows
+                if str(t.get("host") or "").strip().lower() == h
+                and str(t.get("status") or "in_progress").strip().lower() == "in_progress"
+            ]
+            if h != here and any(t.get("pid") is not None for t in h_rows):
+                tw_count = None
+                h_tasks_ok = False
+                h_tasks_err = "remote_pid_unmeasured"
+            else:
+                tw_count = sum(1 for t in h_rows if t.get("pid") is None or alive_check(t.get("pid")))
+
+        if not h_tasks_ok:
+            errors.append(h_tasks_err or "tasks_unreadable")
         if not hub_ok:
             errors.append(hub_err or "hub_presence_unreadable")
         if not paseo_ok:
             errors.append(paseo_err or "paseo_presence_unreadable")
-        if not timers_ok:
-            errors.append(timers_err or "timers_unreadable")
 
-        tw_count: int | None = None
-        if tasks_ok:
-            tw_count = sum(
-                1 for t in task_rows
-                if str(t.get("host") or "").strip().lower() == h
-                and str(t.get("status") or "in_progress").strip().lower() == "in_progress"
-                and (t.get("pid") is None or alive_check(t.get("pid")))
-            )
+        # Timers: use far side's probe reading when supplied; never fake 0 for unmeasured remote timers.
+        if isinstance(rc_host, dict) and isinstance(rc_host.get("timer_jobs"), int):
+            t_ok = True
+            tj_count: int | None = int(rc_host["timer_jobs"])
+            t_other: int = int(rc_host.get("timer_other") or 0)
+            t_err = ""
+        else:
+            t_ok, timer_rows, t_err = _read_timers_for_host(h, here, timers_fn)
+            if t_ok:
+                tj_count = sum(1 for t in timer_rows if _unit_stem(str(t.get("id") or "")) in allowed_timers)
+                t_other = len(timer_rows) - tj_count
+            else:
+                tj_count = None
+                t_other = 0
+        if not t_ok:
+            errors.append(t_err or "timers_unreadable")
 
-        tj_count: int | None = None
-        if timers_ok:
-            tj_count = sum(
-                1 for t in timer_rows
-                if str(t.get("host") or presence._self_host()).strip().lower() == h
-            )
-
-        ph_n = 0
-        sh_n = 0
+        ph_running = 0
+        ph_idle = 0
+        sh_running = 0
+        sh_idle = 0
         cl_n = 0
         pm_n = 0
         asleep_n = 0
@@ -213,39 +268,49 @@ def count_running(
             if rec.state != "live":
                 continue
             if rec.source == "paseo_shadow":
-                sh_n += 1
+                if rec.activity == "idle":
+                    sh_idle += 1
+                else:
+                    sh_running += 1
             elif rec.role == roles.PH_ROLE:
-                ph_n += 1
+                if rec.activity == "idle":
+                    ph_idle += 1
+                else:
+                    ph_running += 1
             elif rec.role in c_levels:
                 cl_n += 1
             elif rec.role == roles.PM_ROLE:
                 pm_n += 1
 
         rooms_ok = hub_ok and paseo_ok
-        complete = bool(tasks_ok and rooms_ok and timers_ok)
-        slots_used: int | None = (
-            (tw_count or 0) + ph_n + sh_n + (tj_count or 0)
-            if complete else None
-        )
+        known_slots = (tw_count or 0) + ph_running + sh_running + (tj_count or 0)
+        complete = bool(h_tasks_ok and rooms_ok and t_ok and unknown_n == 0)
+        slots_used: int | None = known_slots if complete else None
+        note = f"at least {known_slots}, {unknown_n} unknown" if (unknown_n > 0 and not complete) else ""
 
         out[h] = {
             "host": h,
             "task_workers": tw_count,
-            "ph_rooms": ph_n if rooms_ok else (ph_n if (hub_ok or paseo_ok) else None),
-            "shadow_tabs": sh_n if paseo_ok else None,
+            "ph_rooms": ph_running if rooms_ok else (ph_running if (hub_ok or paseo_ok) else None),
+            "ph_idle": ph_idle if rooms_ok else (ph_idle if (hub_ok or paseo_ok) else None),
+            "shadow_tabs": sh_running if paseo_ok else None,
+            "shadow_idle": sh_idle if paseo_ok else None,
             "clevel_rooms": cl_n if rooms_ok else (cl_n if (hub_ok or paseo_ok) else None),
             "pm_rooms": pm_n if rooms_ok else (pm_n if (hub_ok or paseo_ok) else None),
             "asleep_rooms": asleep_n,
             "unknown_rooms": unknown_n,
             "timer_jobs": tj_count,
+            "timer_other": t_other if t_ok else None,
+            "slots_min": known_slots,
             "slots_used": slots_used,
             "complete": complete,
             "unknown": not complete,
+            "note": note,
             "sources": {
-                "tasks": "ok" if tasks_ok else tasks_err,
+                "tasks": "ok" if h_tasks_ok else h_tasks_err,
                 "hub_presence": "ok" if hub_ok else hub_err,
                 "paseo_presence": "ok" if paseo_ok else paseo_err,
-                "timers": "ok" if timers_ok else timers_err,
+                "timers": "ok" if t_ok else t_err,
             },
             "errors": errors,
         }
@@ -293,6 +358,14 @@ def _paths_overlap(a: str, b: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
+def _projects_can_overlap(p1: str, p2: str, a: str, b: str) -> bool:
+    if a.startswith("/") or b.startswith("/"):
+        return True
+    if p1 and p2:
+        return p1 == p2
+    return True
+
+
 def _normalize_leases(raw: Any) -> set[str]:
     if raw is None:
         return set()
@@ -310,6 +383,14 @@ def _normalize_leases(raw: Any) -> set[str]:
     else:
         return set()
     return {str(x).strip().lower() for x in items if str(x or "").strip()}
+
+
+def _is_host_scoped_lease(lease: str, hosts: frozenset[str] = frozenset(DEFAULT_HOSTS)) -> bool:
+    low = lease.lower()
+    for h in hosts:
+        if low == h or low.startswith(h + ":") or low.startswith(h + "_") or low.startswith(h + "-"):
+            return True
+    return False
 
 
 def is_render_job(job: dict[str, Any]) -> bool:
@@ -330,6 +411,33 @@ def is_heavy_cpu_job(job: dict[str, Any]) -> bool:
     return "heavy_cpu" in tags
 
 
+def global_overlap_reason(
+    candidate: dict[str, Any],
+    all_active_jobs: list[dict[str, Any]] | None,
+    *,
+    hosts: frozenset[str] = frozenset(DEFAULT_HOSTS),
+) -> str | None:
+    """Path overlap and non-host-scoped leases block across EVERY host (task must wait)."""
+    active = all_active_jobs or []
+    cand_proj = str(candidate.get("project") or "").strip().casefold()
+    cand_touches = _normalize_touches(candidate.get("touches"))
+    cand_global_leases = {l for l in _normalize_leases(candidate.get("leases")) if not _is_host_scoped_lease(l, hosts)}
+    for job in active:
+        jid = job.get("id") or job.get("kind") or "active_job"
+        job_proj = str(job.get("project") or "").strip().casefold()
+        if cand_touches:
+            for a in cand_touches:
+                for b in _normalize_touches(job.get("touches")):
+                    if _projects_can_overlap(cand_proj, job_proj, a, b) and _paths_overlap(a, b):
+                        return f"touches overlap ({a} vs {b}) with {jid}"
+        if cand_global_leases:
+            job_leases = _normalize_leases(job.get("leases"))
+            shared = sorted(cand_global_leases & job_leases)
+            if shared:
+                return f"lease overlap ({shared[0]}) with {jid}"
+    return None
+
+
 def overlap_reason(
     candidate: dict[str, Any],
     active_jobs: list[dict[str, Any]] | None,
@@ -337,7 +445,7 @@ def overlap_reason(
     host: str,
     now: datetime | None = None,
 ) -> str | None:
-    """Return why `candidate` cannot run alongside `active_jobs` on `host`, or None if disjoint."""
+    """Per-host overlap & fixed host guards (project-aware touches, host leases, render=1, CGO window)."""
     h = str(host or "").strip().lower()
     if h == "contabo" and is_heavy_cpu_job(candidate) and is_cgo_pull_window(now):
         return "CGO data pull window 06:25-06:45 TH (no heavy CPU on contabo)"
@@ -349,14 +457,16 @@ def overlap_reason(
                 jid = job.get("id") or job.get("kind") or "render"
                 return f"render limit 1 on {h} (active: {jid})"
 
+    cand_proj = str(candidate.get("project") or "").strip().casefold()
     cand_touches = _normalize_touches(candidate.get("touches"))
     cand_leases = _normalize_leases(candidate.get("leases"))
     for job in active:
         jid = job.get("id") or job.get("kind") or "active_job"
+        job_proj = str(job.get("project") or "").strip().casefold()
         if cand_touches:
             for a in cand_touches:
                 for b in _normalize_touches(job.get("touches")):
-                    if _paths_overlap(a, b):
+                    if _projects_can_overlap(cand_proj, job_proj, a, b) and _paths_overlap(a, b):
                         return f"touches overlap ({a} vs {b}) with {jid}"
         if cand_leases:
             shared = sorted(cand_leases & _normalize_leases(job.get("leases")))
@@ -370,10 +480,16 @@ def format_compact(cap: dict[str, Any] | None) -> str:
     if not isinstance(cap, dict):
         return "jobs=unknown(unreadable)"
     if cap.get("unknown"):
-        errs = ",".join(cap.get("errors") or ["unreadable"])
-        return f"jobs=unknown({errs})"
+        note = cap.get("note")
+        errs = ",".join(cap.get("errors") or [])
+        if note and not errs:
+            return f"jobs={note}"
+        if note and errs:
+            return f"jobs={note}({errs})"
+        return f"jobs=unknown({errs or 'unreadable'})"
     return (
         f"jobs=slots:{cap['slots_used']}"
-        f"(w={cap['task_workers']},ph={cap['ph_rooms']},sh={cap['shadow_tabs']},"
-        f"t={cap['timer_jobs']},cl={cap['clevel_rooms']},pm={cap['pm_rooms']},slp={cap['asleep_rooms']})"
+        f"(w={cap['task_workers']},ph={cap['ph_rooms']},idle={cap.get('ph_idle', 0)},"
+        f"sh={cap['shadow_tabs']},t={cap['timer_jobs']},t_other={cap.get('timer_other', 0)},"
+        f"cl={cap['clevel_rooms']},pm={cap['pm_rooms']},slp={cap['asleep_rooms']})"
     )

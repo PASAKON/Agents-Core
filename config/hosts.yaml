@@ -30,6 +30,8 @@ router:
   fill_limit_pct: 90    # CEO 2026-11-04: RAM, CPU and disk all stop new work at 90% (was 80)
   first_host: contabo
   probe_timeout_s: 10
+  # Timer units that consume a worker slot (ORG-283133 S4). Other timers are shown under timer_other only.
+  slot_timers: [org-g2-queue, org-cgo-daily]
   # CEO 2026-11-11 (Q-20261111-0524-640c): winbox has no fixed RAM reserve; the 90% fill limit governs.
   min_free_ram_gb: {}
   # [SUPERSEDED 2026-12-07] mooniex-expertadvisor: [winbox] — CEO chat 2026-12-07 ~00:20 TH moved EA work & backtests onto winbox

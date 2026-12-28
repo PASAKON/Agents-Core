@@ -17,10 +17,19 @@ from lib import capacity, presence, router  # noqa: E402
 from tools import host_fill  # noqa: E402
 
 
-def _rec(role: str, sid: str, host: str, state: str = "live", source: str = "paseo_local", provider: str = "agy") -> presence.PresenceRecord:
+def _rec(
+    role: str,
+    sid: str,
+    host: str,
+    state: str = "live",
+    source: str = "paseo_local",
+    provider: str = "agy",
+    activity: str = "",
+) -> presence.PresenceRecord:
     return presence.PresenceRecord(
         role=role, sid=sid, job="", project="Demo", provider=provider, host=host,
         state=state, source=source, verified_at="2026-12-28T22:00:00Z", expires_at="2026-12-28T22:01:00Z",
+        activity=activity,
     )
 
 
@@ -40,16 +49,19 @@ def _row(name: str, fill: float = 40.0, running: int = 0, max_workers: int = 3, 
     }
 
 
-def test_mixed_load_fixture_per_host_counts():
-    # 2 task workers + 3 PH rooms + 1 asleep room + 1 shadow tab (remote winbox!) + 1 timer job
-    # plus 1 C-level room + 1 PM room (shown, never consume a worker slot!)
+def test_mixed_load_fixture_per_host_counts(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(presence, "_self_host", lambda: "contabo")
+    # 2 task workers + 3 running PH rooms + 1 idle PH room + 1 asleep room
+    # + 1 shadow tab (remote winbox!) + 1 allow-listed timer + 1 other timer
+    # + 1 C-level room + 1 PM room (shown, never consume a worker slot!)
     snap = _snap([
-        _rec("project_head", "ph000001", "contabo"),
-        _rec("project_head", "ph000002", "contabo"),
-        _rec("project_head", "ph000003", "contabo"),
+        _rec("project_head", "ph000001", "contabo", activity="running"),
+        _rec("project_head", "ph000002", "contabo", activity="running"),
+        _rec("project_head", "ph000003", "contabo", activity="running"),
         _rec("project_head", "ph000003", "contabo", source="hub_live_sessions", provider="claude"),  # dup -> counted once
+        _rec("project_head", "ph000005", "contabo", activity="idle"),
         _rec("project_head", "ph000004", "contabo", state="asleep"),
-        _rec("project_head", "sh000001", "winbox", source="paseo_shadow", provider="shadow"),
+        _rec("project_head", "sh000001", "winbox", source="paseo_shadow", provider="shadow", activity="running"),
         _rec("cto", "c93d9ff5", "contabo", source="hub_live_sessions", provider="claude"),
         _rec("project_manager", "pm000001", "contabo"),
     ])
@@ -58,7 +70,10 @@ def test_mixed_load_fixture_per_host_counts():
         {"id": "t2", "host": "contabo", "status": "in_progress", "pid": 102},
         {"id": "t3", "host": "contabo", "status": "in_progress", "pid": 103},  # dead pid -> ignored
     ]
-    timers = [{"id": "org-cgo-daily.service", "host": "contabo", "kind": "timer"}]
+    timers = [
+        {"id": "org-cgo-daily.service", "host": "contabo", "kind": "timer"},
+        {"id": "org-some-monitor.service", "host": "contabo", "kind": "timer"},
+    ]
 
     counts = capacity.count_running(
         ("contabo", "winbox", "mac"),
@@ -72,12 +87,14 @@ def test_mixed_load_fixture_per_host_counts():
     assert c["unknown"] is False and c["complete"] is True
     assert c["task_workers"] == 2
     assert c["ph_rooms"] == 3
+    assert c["ph_idle"] == 1            # idle PH shown, takes NO slot
     assert c["asleep_rooms"] == 1
     assert c["shadow_tabs"] == 0        # shadow tab belongs to winbox, NOT contabo!
-    assert c["timer_jobs"] == 1
+    assert c["timer_jobs"] == 1         # only org-cgo-daily
+    assert c["timer_other"] == 1        # org-some-monitor shown, takes NO slot
     assert c["clevel_rooms"] == 1
     assert c["pm_rooms"] == 1
-    assert c["slots_used"] == 6         # 2 + 3 + 0 + 1 (C-level, PM, asleep excluded)
+    assert c["slots_used"] == 6         # 2 + 3 + 0 + 1
 
     w = counts["winbox"]
     assert w["shadow_tabs"] == 1
@@ -88,8 +105,72 @@ def test_mixed_load_fixture_per_host_counts():
     assert m["slots_used"] == 0
 
 
+def test_review1_probes_a_b_c_d(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(presence, "_self_host", lambda: "contabo")
+
+    # Probe A: remote worker pid must NOT be checked on Contabo -> unknown (None)
+    ra = capacity.count_running(
+        ("winbox",),
+        snap=_snap([]),
+        tasks_fn=lambda: [{"id": "t1", "host": "winbox", "status": "in_progress", "pid": 3999999}],
+        timers_fn=lambda: [],
+    )["winbox"]
+    assert ra["task_workers"] is None
+    assert ra["sources"]["tasks"] == "remote_pid_unmeasured"
+    assert ra["complete"] is False and ra["slots_used"] is None
+
+    # Probe A (far side supplies local_capacity): uses far side's figure
+    ra2 = capacity.count_running(
+        ("winbox",),
+        snap=_snap([]),
+        tasks_fn=lambda: [{"id": "t1", "host": "winbox", "status": "in_progress", "pid": 3999999}],
+        remote_counts={"winbox": {"task_workers": 1, "timer_jobs": 0, "timer_other": 0}},
+    )["winbox"]
+    assert ra2["task_workers"] == 1
+    assert ra2["timer_jobs"] == 0
+    assert ra2["complete"] is True and ra2["slots_used"] == 1
+
+    # Probe B: 2 unknown Mac rooms -> NOT a certain 0
+    rb = capacity.count_running(
+        ("mac",),
+        snap=_snap([
+            _rec("project_head", "aaaa1111", "mac", state="unknown", source="paseo_shadow"),
+            _rec("project_head", "bbbb2222", "mac", state="unknown", source="paseo_shadow"),
+        ]),
+        tasks_fn=lambda: [],
+        timers_fn=lambda: [],
+    )["mac"]
+    assert rb["slots_used"] is None
+    assert rb["complete"] is False
+    assert rb["unknown"] is True
+    assert rb["slots_min"] == 0
+    assert rb["unknown_rooms"] == 2
+    assert "at least 0, 2 unknown" in rb["note"]
+    assert "at least 0, 2 unknown" in capacity.format_compact(rb)
+
+    # Probe C: remote timers never measured -> unknown (None)
+    rc = capacity.count_running(
+        ("winbox",),
+        snap=_snap([]),
+        tasks_fn=lambda: [],
+    )["winbox"]
+    assert rc["timer_jobs"] is None
+    assert rc["sources"]["timers"] == "remote_timers_unmeasured"
+
+    # Probe D: same repo-relative path in two DIFFERENT projects does NOT overlap
+    assert capacity.overlap_reason(
+        {"project": "webapp", "touches": ["src/index.ts"]},
+        [{"id": "t9", "project": "console", "touches": ["src/index.ts"]}],
+        host="contabo",
+    ) is None
+    assert "touches overlap" in str(capacity.overlap_reason(
+        {"project": "webapp", "touches": ["src/index.ts"]},
+        [{"id": "t9", "project": "webapp", "touches": ["src/index.ts"]}],
+        host="contabo",
+    ))
+
+
 def test_unreadable_source_is_unknown_never_zero():
-    # Unreadable Paseo list -> unknown=True, slots_used=None (never 0!)
     c1 = capacity.count_running(
         ("contabo",),
         snap=_snap([], paseo_ok=False),
@@ -99,7 +180,6 @@ def test_unreadable_source_is_unknown_never_zero():
     assert c1["unknown"] is True and c1["slots_used"] is None
     assert "paseo_timeout" in c1["errors"]
 
-    # Unreadable tasks -> unknown=True, slots_used=None
     c2 = capacity.count_running(
         ("contabo",),
         snap=_snap([]),
@@ -109,7 +189,6 @@ def test_unreadable_source_is_unknown_never_zero():
     assert c2["unknown"] is True and c2["slots_used"] is None
     assert c2["task_workers"] is None
 
-    # Unreadable timers -> unknown=True, slots_used=None
     c3 = capacity.count_running(
         ("contabo",),
         snap=_snap([]),
@@ -121,43 +200,37 @@ def test_unreadable_source_is_unknown_never_zero():
 
 
 def test_overlap_touches_leases_render_and_cgo_pull_window():
-    # Disjoint jobs may overlap
     assert capacity.overlap_reason(
-        {"id": "j2", "kind": "code", "touches": ["tools/b.py"], "leases": ["db_ro"]},
-        [{"id": "j1", "kind": "code", "touches": ["tools/a.py"], "leases": ["browser_1"]}],
+        {"id": "j2", "kind": "code", "project": "demo", "touches": ["tools/b.py"], "leases": ["db_ro"]},
+        [{"id": "j1", "kind": "code", "project": "demo", "touches": ["tools/a.py"], "leases": ["browser_1"]}],
         host="contabo",
-        now=datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc),  # 19:00 TH
+        now=datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc),
     ) is None
 
-    # Shared path (exact or directory prefix) blocks
     assert "touches overlap" in str(capacity.overlap_reason(
-        {"id": "j2", "touches": ["tools/router.py"]},
-        [{"id": "j1", "touches": ["tools"]}],
+        {"id": "j2", "project": "demo", "touches": ["tools/router.py"]},
+        [{"id": "j1", "project": "demo", "touches": ["tools"]}],
         host="contabo",
     ))
 
-    # Shared lease blocks
     assert "lease overlap" in str(capacity.overlap_reason(
         {"id": "j2", "leases": ["winbox_desktop"]},
         [{"id": "j1", "leases": ["winbox_desktop"]}],
         host="winbox",
     ))
 
-    # 1 render at a time on mac and on contabo
     for h in ("mac", "contabo"):
         assert f"render limit 1 on {h}" in str(capacity.overlap_reason(
             {"id": "r2", "kind": "render"},
             [{"id": "r1", "kind": "edit"}],
             host=h,
         ))
-    # Render allowed on mac if active job is non-render
     assert capacity.overlap_reason(
         {"id": "r2", "kind": "render"},
         [{"id": "c1", "kind": "code"}],
         host="mac",
     ) is None
 
-    # No heavy CPU on contabo 06:25-06:45 TH (23:25-23:45 UTC)
     in_window = datetime(2026, 12, 28, 23, 30, tzinfo=timezone.utc)   # 06:30 TH
     out_window = datetime(2026, 12, 28, 23, 45, tzinfo=timezone.utc)  # 06:45 TH
     assert capacity.is_cgo_pull_window(in_window) is True
@@ -173,6 +246,101 @@ def test_overlap_touches_leases_render_and_cgo_pull_window():
     ) is None
 
 
+def test_review1_fix5_live_running_jobs_and_global_path_overlap_through_pick_host(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(router, "role_runners", lambda _t: ["claude"])
+    monkeypatch.setattr(router.config, "hosts", lambda: {
+        "contabo": {"max_workers": 3, "runners": ["claude"], "provides": ["api"]},
+        "winbox": {"max_workers": 3, "runners": ["claude"], "provides": ["api"]},
+    })
+    monkeypatch.setattr(router.config, "project_path_for_host", lambda *_a: "/fake")
+    monkeypatch.setattr(router.config, "projects", lambda: {"demo": {}, "other": {}})
+    live = router.settings
+    monkeypatch.setattr(router, "settings", lambda: {**live(), "fit": "percent"})
+
+    # Real db.list_tasks returns in_progress task on contabo touching src/app.py in project demo
+    monkeypatch.setattr(router.db, "list_tasks", lambda status="in_progress", limit=500: [
+        {"id": "task-live", "host": "contabo", "status": "in_progress", "project": "demo", "touches": '["src/app.py"]', "leases": ["db_rw"]},
+    ])
+    jobs_map = router._running_jobs_by_host()
+    assert jobs_map is not None and jobs_map["contabo"][0]["id"] == "task-live"
+    assert jobs_map["contabo"][0]["touches"] == ["src/app.py"]
+    assert jobs_map["contabo"][0]["leases"] == ["db_rw"]
+
+    rows = [_row("contabo", 40, running=0), _row("winbox", 40, running=0)]
+    counts = {
+        "contabo": {"slots_used": 1, "unknown": False, "errors": []},
+        "winbox": {"slots_used": 0, "unknown": False, "errors": []},
+    }
+
+    # Same project + same path -> must WAIT on EVERY host (never moves to winbox!)
+    p_block = router.pick_host(
+        {"id": "task-new", "project": "demo", "role": "developer", "touches": ["src/app.py"]},
+        hosts_rows=rows, counts_by_host=counts,
+    )
+    assert p_block.host is None
+    assert "touches overlap" in p_block.line
+
+    # Different project + same repo-relative path -> ALLOWED!
+    p_diff_proj = router.pick_host(
+        {"id": "task-new", "project": "other", "role": "developer", "touches": ["src/app.py"]},
+        hosts_rows=rows, counts_by_host=counts,
+    )
+    assert p_diff_proj.host == "contabo"
+
+    # Global (non-host-scoped) lease blocks on EVERY host!
+    p_global_lease = router.pick_host(
+        {"id": "task-new", "project": "other", "role": "developer", "leases": ["db_rw"]},
+        hosts_rows=rows, counts_by_host=counts,
+    )
+    assert p_global_lease.host is None
+    assert "lease overlap" in p_global_lease.line
+
+
+def test_review1_fix6_idle_ph_and_other_timers_do_not_block_pick_host(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(presence, "_self_host", lambda: "contabo")
+    monkeypatch.setattr(router, "role_runners", lambda _t: ["claude"])
+    monkeypatch.setattr(router.config, "hosts", lambda: {
+        "contabo": {"max_workers": 3, "runners": ["claude"], "provides": ["api"]},
+    })
+    monkeypatch.setattr(router.config, "project_path_for_host", lambda *_a: "/fake")
+    monkeypatch.setattr(router.config, "projects", lambda: {"demo": {}})
+    monkeypatch.setattr(router.db, "list_tasks", lambda **_kw: [])
+    live = router.settings
+    monkeypatch.setattr(router, "settings", lambda: {**live(), "fit": "percent"})
+
+    # 1 running PH + 4 idle PHs + 1 allow-listed timer + 5 monitor timers -> only 2/3 slots used!
+    snap = _snap([
+        _rec("project_head", "ph000001", "contabo", activity="running"),
+        _rec("project_head", "ph000002", "contabo", activity="idle"),
+        _rec("project_head", "ph000003", "contabo", activity="idle"),
+        _rec("project_head", "ph000004", "contabo", activity="idle"),
+        _rec("project_head", "ph000005", "contabo", activity="idle"),
+    ])
+    timers = [
+        {"id": "org-g2-queue.service", "host": "contabo", "kind": "timer"},
+        {"id": "org-watch-a.service", "host": "contabo", "kind": "timer"},
+        {"id": "org-watch-b.service", "host": "contabo", "kind": "timer"},
+        {"id": "org-watch-c.service", "host": "contabo", "kind": "timer"},
+        {"id": "org-watch-d.service", "host": "contabo", "kind": "timer"},
+        {"id": "org-watch-e.service", "host": "contabo", "kind": "timer"},
+    ]
+    counts = capacity.count_running(("contabo",), snap=snap, tasks_fn=lambda: [], timers_fn=lambda: timers)
+    assert counts["contabo"]["slots_used"] == 2
+    assert counts["contabo"]["ph_idle"] == 4
+    assert counts["contabo"]["timer_other"] == 5
+
+    pick = router.pick_host(
+        {"id": "task-1", "project": "demo", "role": "developer"},
+        hosts_rows=[_row("contabo", 40, running=0, max_workers=3)],
+        counts_by_host=counts,
+    )
+    assert pick.host == "contabo"
+
+
 def test_router_uses_honest_capacity_count_and_falls_back_when_unknown(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(router, "role_runners", lambda _t: ["claude"])
     monkeypatch.setattr(router.config, "hosts", lambda: {
@@ -181,11 +349,11 @@ def test_router_uses_honest_capacity_count_and_falls_back_when_unknown(monkeypat
     })
     monkeypatch.setattr(router.config, "project_path_for_host", lambda *_a: "/fake")
     monkeypatch.setattr(router.config, "projects", lambda: {"demo": {}})
+    monkeypatch.setattr(router.db, "list_tasks", lambda **_kw: [])
     live = router.settings
     monkeypatch.setattr(router, "settings", lambda: {**live(), "fit": "percent"})
 
     task = {"id": "task-1", "project": "demo", "role": "developer"}
-    # Contabo reports running=0 in legacy tasks table, BUT capacity sees 3 PH rooms (full 3/3) -> routes to winbox!
     counts = {
         "contabo": {"slots_used": 3, "unknown": False, "errors": []},
         "winbox": {"slots_used": 1, "unknown": False, "errors": []},
@@ -198,7 +366,6 @@ def test_router_uses_honest_capacity_count_and_falls_back_when_unknown(monkeypat
     assert pick.host == "winbox"
     assert "full 3/3" in pick.rejected["contabo"]
 
-    # When capacity is unreadable, router falls back to today's running count AND says so in reason
     counts_unk = {
         "contabo": {"slots_used": None, "unknown": True, "errors": ["paseo_timeout"]},
     }
@@ -217,14 +384,14 @@ def test_host_fill_output_keeps_old_keys_and_shows_capacity(monkeypatch: pytest.
     monkeypatch.setattr(host_fill.node_dispatch, "_running_workers", lambda _h: 0)
     monkeypatch.setattr(host_fill.mesh, "dispatch", lambda host, verb, timeout: {"ok": True, "result": {"cpu_pct": 10, "running": 0}})
     monkeypatch.setattr(host_fill.capacity, "count_running", lambda *_a, **_kw: {
-        "contabo": {"slots_used": 4, "task_workers": 1, "ph_rooms": 3, "shadow_tabs": 0, "timer_jobs": 0, "clevel_rooms": 1, "pm_rooms": 0, "asleep_rooms": 1, "unknown": False, "errors": []},
-        "winbox": {"slots_used": 1, "task_workers": 0, "ph_rooms": 0, "shadow_tabs": 1, "timer_jobs": 0, "clevel_rooms": 0, "pm_rooms": 0, "asleep_rooms": 0, "unknown": False, "errors": []},
+        "contabo": {"slots_used": 4, "task_workers": 1, "ph_rooms": 3, "ph_idle": 1, "shadow_tabs": 0, "timer_jobs": 0, "timer_other": 2, "clevel_rooms": 1, "pm_rooms": 0, "asleep_rooms": 1, "unknown": False, "errors": []},
+        "winbox": {"slots_used": 1, "task_workers": 0, "ph_rooms": 0, "ph_idle": 0, "shadow_tabs": 1, "timer_jobs": 0, "timer_other": 0, "clevel_rooms": 0, "pm_rooms": 0, "asleep_rooms": 0, "unknown": False, "errors": []},
         "mac": {"slots_used": None, "unknown": True, "errors": ["paseo_timeout"]},
     })
 
     assert host_fill.main([]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert "contabo · online" in lines[0] and "jobs=slots:4" in lines[0]
+    assert "contabo · online" in lines[0] and "jobs=slots:4" in lines[0] and "idle=1" in lines[0]
     assert "winbox · online" in lines[1] and "sh=1" in lines[1]
     assert "mac · online" in lines[2] and "jobs=unknown(paseo_timeout)" in lines[2]
 
