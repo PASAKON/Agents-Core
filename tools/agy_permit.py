@@ -552,10 +552,27 @@ def ceo_ids() -> set[str]:
         return set()
 
 
-def not_family(real: Path) -> None:
+def _cos_unified_on(environ=os.environ) -> bool:
+    return environ.get("SOMPONG_COO_SESSION") == "1" and environ.get("ORG_COS_UNIFIED_GATE") == "1"
+
+
+def _cos_family_gate():
+    import sys as _sys
+    paseo_dir = str(ROOT / "scripts" / "paseo")
+    if paseo_dir not in _sys.path:
+        _sys.path.insert(0, paseo_dir)
+    import cos_family_gate as _cfg
+    return _cfg
+
+
+def not_family(real: Path, role: str = "") -> None:
     if _in(real, (HQ / "Projects" / "MoonieX" / "ComfyRunpod" / "studio" / "data",)):
         raise No("the studio's pictures are not for a room to look at")
     state, memory, media = (Path(os.path.realpath(f)) for f in FAMILY)
+    if role == "coo" and _cos_unified_on():
+        if _in(real, (state,)):
+            raise No("SomPong/state is internal to sompong-inbox; use sompong/history")
+        return
     if _in(real, (state, memory)) or real == media:
         raise No("the chats and the memory of SomPong are for Claude only")
     if media in real.parents:
@@ -567,16 +584,17 @@ def not_family(real: Path) -> None:
             raise No("the CEO's mail is for the COS only")
 
 
-def not_above_family(path: str, cwd: str) -> None:
+def not_above_family(path: str, cwd: str, role: str = "") -> None:
     """For a program that goes through a whole folder."""
     if _is_nt():
         norm = _win_norm(path, cwd)
         sp_n = _win_root().rsplit("/", 2)[0] + "/projects/mooniex/sompong"
-        if any(norm == f or f.startswith(norm + "/") for f in (sp_n + "/state", sp_n + "/work/memory", sp_n + "/work/media")):
+        if any(norm == f or norm.startswith(f + "/") or f.startswith(norm + "/") for f in (sp_n + "/state", sp_n + "/work/memory", sp_n + "/work/media")):
             raise No("the chats of SomPong are below this folder; name a narrower one")
         return
     real = _real(path, cwd)
-    if any(real == f or real in f.parents for f in (Path(os.path.realpath(x)) for x in FAMILY)):
+    guarded = (FAMILY[0],) if (role == "coo" and _cos_unified_on()) else FAMILY
+    if any(real == f or real in f.parents for f in (Path(os.path.realpath(x)) for x in guarded)):
         raise No("the chats of SomPong are below this folder; name a narrower one")
 
 
@@ -593,10 +611,10 @@ def readable(path: str, cwd: str, role: str = "", *, session_id: str = "", host:
         raise No(f"{path} can hold a secret")
     if not _in(real, READS):
         raise No(f"{path} is outside the folders you may read")
-    not_family(real)
+    not_family(real, role)
 
 
-COO_FILES = {"", ".md", ".txt", ".json", ".csv", ".html", ".jpg", ".jpeg", ".png", ".pdf"}
+COO_FILES = {"", ".md", ".txt", ".json", ".csv", ".html", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".pdf"}
 
 
 def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host: str = "") -> None:
@@ -633,7 +651,9 @@ def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host:
     if role == PM_ROLE:
         raise No("project_manager may only write its own state/handoff/project_manager-*.md note; use tools/pm_pipe.py")
     if role == "coo" and _in(real, (SOMPONG / "docs", SOMPONG / "work")):
-        not_family(real)
+        not_family(real, role)
+        if _cos_unified_on() and _in(real, (SOMPONG / "work" / "media" / "mail",)):
+            raise No("SomPong/work/media/mail is managed by the mail channel server only")
         if real.suffix.lower() not in COO_FILES:
             raise No(f"{path} is a program; write and run it in the box")
         return
@@ -645,11 +665,11 @@ def writable(path: str, cwd: str, role: str = "", *, session_id: str = "", host:
         raise No("git's own files are changed with git only")
 
 
-def words_readable(words: list[str], cwd: str, files_only: bool = False) -> None:
+def words_readable(words: list[str], cwd: str, files_only: bool = False, role: str = "") -> None:
     """Checks each word that names a path. `files_only`: free text, only a "$(cat FILE)" in it is a path."""
     for w in words:
         for path in w.split("\0")[1::2]:
-            readable(path, cwd)
+            readable(path, cwd, role)
         if files_only or "\0" in w:
             continue
         value = w.split("=", 1)[1] if w.startswith("-") and "=" in w else w
@@ -666,17 +686,17 @@ def words_readable(words: list[str], cwd: str, files_only: bool = False) -> None
         start = re.split(r"[*?\[]", value)[0]       # a glob is judged by the folder it starts in
         win_path_like = _is_nt() and (bool(_WIN_DRIVE_PREFIX_RE.match(start.replace("\\", "/"))) or "\\" in start)
         if _is_nt() and (start.startswith(("/", "~")) or win_path_like or ".." in start.replace("\\", "/").split("/")):
-            readable(start, cwd)
+            readable(start, cwd, role)
             continue
         # A plain name, or a folder inside it, can still be a link to a place outside.
         there = any(os.path.lexists(os.path.join(cwd, x)) for x in (start, os.path.dirname(start)) if x)
         if start and (start.startswith(("/", "~")) or ".." in start.split("/") or there):
-            readable(start, cwd)
+            readable(start, cwd, role)
         if start != value:
             for k, hit in enumerate(glob.iglob(os.path.join(cwd, os.path.expanduser(value)), recursive=True)):
                 if k > 5000:
                     raise No(f"{value} names too many files")
-                not_family(Path(os.path.realpath(hit)))
+                not_family(Path(os.path.realpath(hit)), role)
 
 
 # ---------------------------------------------------------------- programs
@@ -944,7 +964,7 @@ def simple(words: list[str], cwd: str, role: str) -> str:
         starts = [re.split(r"[*?\[]", w)[0] or "." for w in (_no_pattern(rest) if prog in GREPS else rest) if w[:1] != "-"]
         there = [s for s in starts if os.path.lexists(os.path.join(cwd, os.path.expanduser(s)))]
         for start in there or ["."]:        # grep without a path takes the folder it runs in
-            not_above_family(start, cwd)
+            not_above_family(start, cwd, role)
     if role == "coo" and prog == "python3" and rest and not rest[0].startswith("-"):
         if _real(rest[0], cwd) == Path(os.path.realpath(SOMPONG / "docs" / "coo" / "lunar-check.py")) and len(rest) == 1:
             return cwd      # numbers only; the COS's room cannot change this file
@@ -962,12 +982,12 @@ def simple(words: list[str], cwd: str, role: str) -> str:
             raise No("cd goes to one folder inside HQ")
         return str(_real(rest[0], cwd))
     if prog in ("echo", "printf"):
-        words_readable(rest, cwd, files_only=True)
+        words_readable(rest, cwd, files_only=True, role=role)
     elif prog in GREPS:
-        words_readable(_no_pattern(rest), cwd)
-        words_readable(rest, cwd, files_only=True)
+        words_readable(_no_pattern(rest), cwd, role=role)
+        words_readable(rest, cwd, files_only=True, role=role)
     elif prog in READERS:
-        words_readable(rest, cwd)
+        words_readable(rest, cwd, role=role)
         if prog == "uniq" and len([w for w in rest if not w.startswith("-")]) > 1:
             raise No("uniq with an output file")
         if prog == "file":
@@ -978,16 +998,16 @@ def simple(words: list[str], cwd: str, role: str) -> str:
             raise No("date only shows the time")
     elif prog in ("sort", "tree"):
         _without(rest, ("-o", "--output", "--compress-program", "-T"), prog)
-        words_readable(rest, cwd)
+        words_readable(rest, cwd, role=role)
     elif prog == "sed":
         if len(rest) < 2 or rest[0] != "-n" or not re.fullmatch(r"[0-9,$;p ]+", rest[1]) or any(w.startswith("-") for w in rest[2:]):
             raise No("sed only prints lines here: sed -n 10,20p file")
-        words_readable(rest[2:], cwd)
+        words_readable(rest[2:], cwd, role=role)
     elif prog == "find":
         for w in rest:
             if re.match(r"-(exec|ok|delete|fprint|fls)", w):
                 raise No(f"find {w} is not only reading")
-        words_readable(rest, cwd)
+        words_readable(rest, cwd, role=role)
     elif prog in ("mkdir", "touch", "cp"):
         if role == PM_ROLE:
             raise No(f"project_manager cannot run {prog}; use tools/pm_pipe.py")
@@ -997,8 +1017,8 @@ def simple(words: list[str], cwd: str, role: str) -> str:
         if len(paths) < (2 if prog == "cp" else 1) or any(re.search(r"[*?\[]", w) for w in paths[-1:]):
             raise No(f"{prog} needs its paths")
         for w in paths[:-1] if prog == "cp" else []:
-            words_readable([w], cwd)
-            readable(re.split(r"[*?\[]", w)[0] or ".", cwd)
+            words_readable([w], cwd, role=role)
+            readable(re.split(r"[*?\[]", w)[0] or ".", cwd, role)
         for w in paths[-1:] if prog == "cp" else paths:
             writable(w, cwd, role)
     elif prog == "tee":
@@ -1093,7 +1113,34 @@ SOMPONG_CEO = {"reply": "event_id", "skip": "event_id", "drive_share": "event_id
                "history": "target", "send": "target"}
 
 
-def sompong(tool: str, args: dict) -> None:
+def _translate_for_cos_gate(name: str, args: dict) -> tuple[str, dict]:
+    if name == "run_command":
+        return "Bash", {"command": str(args.get("CommandLine") or "")}
+    if name in READ_TOOLS:
+        return "Read", {"file_path": str(args.get(READ_TOOLS[name]) or "")}
+    if name in WRITE_TOOLS:
+        return "Write", {"file_path": str(args.get(WRITE_TOOLS[name]) or "")}
+    if name == "grep_search":
+        return "Grep", {"path": str(args.get("SearchPath") or "")}
+    if name == "call_mcp_tool":
+        server = str(args.get("ServerName") or "")
+        tool = str(args.get("ToolName") or "")
+        inner = args.get("Arguments") or {}
+        if isinstance(inner, str):
+            inner = json.loads(inner)
+        return f"mcp__{server}__{tool}", (inner if isinstance(inner, dict) else {})
+    return name, dict(args)
+
+
+def sompong(tool: str, args: dict, *, unified_ok: bool = False) -> None:
+    if unified_ok:
+        if tool not in SOMPONG_TOOLS and tool not in SOMPONG_CEO:
+            raise No(f"the tool sompong/{tool} is not on the list for rooms")
+        for path in args.get("media_paths") or []:
+            readable(str(path), str(SOMPONG / "work" / "media"), "coo")
+        if tool == "drive_share":
+            readable(str(args["path"]), str(SOMPONG / "work"), "coo")
+        return
     if tool in SOMPONG_TOOLS:
         return
     if tool not in SOMPONG_CEO:
@@ -1111,6 +1158,12 @@ def refusal(name: str, args: dict, cwd: str, role: str = "", *, session_id: str 
     """Why this call is refused, or None when it runs."""
     try:
         cwd = str(args.get("Cwd") or cwd or ROOT)
+        unified_cos = (role == "coo" and _cos_unified_on())
+        if unified_cos:
+            c_tool, c_input = _translate_for_cos_gate(name, args)
+            ok, reason, _is_fam = _cos_family_gate().check_cos_tool(c_tool, c_input, cwd)
+            if not ok:
+                raise No(reason)
         if name == "run_command":
             command(str(args["CommandLine"]), cwd, role, session_id=session_id, host=host)
         elif name in READ_TOOLS:
@@ -1122,11 +1175,11 @@ def refusal(name: str, args: dict, cwd: str, role: str = "", *, session_id: str 
                 _check_ea_write_content(target, args, cwd)
         elif name == "grep_search":
             readable(str(args.get("SearchPath") or cwd), cwd, role, session_id=session_id, host=host)
-            not_above_family(str(args.get("SearchPath") or cwd), cwd)
+            not_above_family(str(args.get("SearchPath") or cwd), cwd, role)
         elif name == "call_mcp_tool":
             inner = args.get("Arguments") or {}
             if role == "coo" and args.get("ServerName") == "sompong":
-                sompong(str(args.get("ToolName")), json.loads(inner) if isinstance(inner, str) else inner)
+                sompong(str(args.get("ToolName")), json.loads(inner) if isinstance(inner, str) else inner, unified_ok=unified_cos)
             else:
                 mcp_table = MCP_PM if role == PM_ROLE else (MCP_COO if role == "coo" else MCP)
                 if args.get("ToolName") not in mcp_table.get(str(args.get("ServerName")), ()):

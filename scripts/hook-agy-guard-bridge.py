@@ -240,6 +240,13 @@ def decide(payload: dict, environ: dict) -> dict:
             if script == SECRET:
                 return {"decision": "deny",
                         "reason": f"org guard bridge: the secret guard did not answer ({verdict})"}
+    if environ.get("SOMPONG_COO_SESSION") == "1" and environ.get("ORG_COS_UNIFIED_GATE") == "1":
+        sys.path.insert(0, str(GUARD_DIR / "paseo"))
+        import cos_family_gate  # noqa: E402
+        eff_tool = tool or name
+        ok, reason, _is_fam = cos_family_gate.check_cos_tool(eff_tool, tool_input, cwd, environ=environ)
+        if not ok:
+            return {"decision": "deny", "reason": reason}
     return no_prompt(name, args, cwd, environ)
 
 

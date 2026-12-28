@@ -136,6 +136,9 @@ PY
 fi
 umask 022
 room_limit "coo-$sid"
+# Unified Family Gate across Claude, AGY, and Codex (#118): switched on by <paseo home>/org-cos-unified-gate-on.
+# shellcheck disable=SC2154  # org-other.sh sets $home
+[ ! -e "${home:-${ORG_PASEO_HOME:-/opt/mooniex-paseo/home}}/org-cos-unified-gate-on" ] || COO_ENV+=("ORG_COS_UNIFIED_GATE=1")
 if [ -n "$_COS_AGY" ]; then
   # No Allow button in the room (O-20261225-1640-a464): tools/agy_permit.py answers. `sompong` cannot see this flag.
   # shellcheck disable=SC2154  # org-other.sh sets $home, sets and checks $guards
