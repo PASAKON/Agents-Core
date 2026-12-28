@@ -31,7 +31,7 @@ from typing import Any
 BKK = dt.timezone(dt.timedelta(hours=7))
 
 LANES = frozenset({"cto", "cmo", "coo", "cfo", "cgo", "shared"})
-UNITS = frozenset({"usd", "flow_credits", "colab_cu", "elevenlabs_chars", "flow_images"})
+UNITS = frozenset({"usd", "flow_credits", "colab_cu", "elevenlabs_chars", "flow_images", "intel_scraper_usd"})
 GRANT_SCOPES = frozenset({"day", "week"})
 STATUSES = frozenset({"reserved", "settled", "released"})
 RESULTS = frozenset({"used", "rejected", "failed-charged", "failed-free", "test"})
