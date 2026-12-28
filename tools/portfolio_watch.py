@@ -222,8 +222,16 @@ def load_state(now: datetime) -> dict:
     for k, v in (d.get("episodes") or {} if isinstance(d, dict) else {}).items():
         if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("sent"), list):
             start = min(_at(v.get("start"), now), now)
-            eps[k] = {"start": _iso(start), "sent": [s for s in v["sent"] if s in ("first", "owner")],
+            ep_row = {"start": _iso(start), "sent": [s for s in v["sent"] if s in ("first", "owner")],
                       "red": v.get("red") is True}
+            if isinstance(v.get("redirected"), dict):
+                ep_row["redirected"] = {
+                    rk: rv for rk, rv in v["redirected"].items()
+                    if rk in ("first", "owner") and isinstance(rv, str)
+                }
+            if isinstance(v.get("redirected_to"), str):
+                ep_row["redirected_to"] = v["redirected_to"]
+            eps[k] = ep_row
     return {"episodes": eps}
 
 
@@ -321,8 +329,9 @@ def deliver(letters, state: dict, *, send=mailbox.send) -> tuple[list[dict], lis
     that fails to send stays unrecorded and goes out on the next run.
 
     When redirected to another box (e.g. a closed PH -> lane lead), prepend a first line naming
-    the intended box, record `redirected_to` in the episode state, and never count it as
-    telling the PH."""
+    the intended box, record `redirected_to` and `redirected[step] = box` apart from `sent`,
+    skip duplicate redirects for the same `(step, box)`, and never count it as telling the PH
+    (so if the PH comes back live later, it still gets its own `first` once)."""
     sent, errors = [], []
     for letter in letters:
         try:
@@ -332,6 +341,9 @@ def deliver(letters, state: dict, *, send=mailbox.send) -> tuple[list[dict], lis
                 errors.append("no live recipient")
                 continue
             redirected = box != orig_box
+            ep = state["episodes"][letter["key"]]
+            if redirected and (ep.get("redirected") or {}).get(letter["step"]) == box:
+                continue
             body = (
                 f"redirected: meant for {orig_box}\n{letter['body']}"
                 if redirected
@@ -347,13 +359,15 @@ def deliver(letters, state: dict, *, send=mailbox.send) -> tuple[list[dict], lis
         except Exception as e:
             errors.append(f"{letter['box']} <- {letter['subject']}: {type(e).__name__}")
             continue
-        ep = state["episodes"][letter["key"]]
         if redirected:
             ep["redirected_to"] = box
+            ep.setdefault("redirected", {})[letter["step"]] = box
             if not (orig_box.startswith("project_head-") and letter["step"] == "first"):
-                ep["sent"].append(letter["step"])
+                if letter["step"] not in ep["sent"]:
+                    ep["sent"].append(letter["step"])
         else:
-            ep["sent"].append(letter["step"])
+            if letter["step"] not in ep["sent"]:
+                ep["sent"].append(letter["step"])
         sent.append(letter)
         try:
             save_state(state)

@@ -343,7 +343,7 @@ def letters(host, band, day, stamps, dry_run):
     for box, size in totals.items():
         prev = stamps.get('lanes', {}).get(box)
         if stamps.get('lane_day') != day and (prev is None or round(prev / GB, 1) != round(size / GB, 1)):
-            pending.append((box, f'{host}: disk พื้นที่ Work + checkout ของสาย {size / GB:.2f} GB', 'report', f'lane:{day}:{box}:{size}'))
+            pending.append((box, f'{host}: disk พื้นที่ Work + checkout ของสาย {size / GB:.2f} GB', 'report', f'lane:{day}:{box}'))
     if band in ('orange', 'red') and totals:
         box = max(totals, key=totals.get)
         pending.append((box, f'{host}: disk {band}; สายนี้ใช้ Work มากที่สุด', 'blocker', f'orange:{day}:{box}'))
@@ -372,7 +372,7 @@ def letters(host, band, day, stamps, dry_run):
                             bytes_before=None, bytes_after=None), False)
                 if errors:
                     all_errors.extend(errors)
-        if totals:
+        if totals and not all_errors:
             stamps.update(lanes=totals, lane_day=day)
         if all_errors:
             raise RuntimeError('; '.join(all_errors))

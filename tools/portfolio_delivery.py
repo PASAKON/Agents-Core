@@ -26,17 +26,61 @@ def live_boxes() -> set[str]:
                 and BOX.fullmatch(f"{r['role']}-{r['sid']}")}
 
 
+def _raw_hub_rows() -> list[dict]:
+    from lib import db, portfolio
+    with db.get_conn() as conn:
+        if isinstance(conn, db._SnapshotConnection):
+            raise RuntimeError("stale hub")
+        return list(portfolio._live_by_sid(conn).values())
+
+
+def _hub_rows_for_presence(live: set[str]):
+    """Prefer raw hub rows (keeping `stale=True` flags intact!); fall back to `live` only when no hub is reachable (unit tests)."""
+    try:
+        raw = _raw_hub_rows()
+    except Exception:
+        raw = None
+    if raw is not None:
+        return lambda: raw
+    synth = []
+    for b in live:
+        r, _, s = b.partition("-")
+        if r and s:
+            synth.append({"role": r, "sid": s, "status": "idle", "stale": False})
+    return lambda: synth
+
+
+def _presence_snapshot(live: set[str]) -> dict:
+    from lib import presence
+    hub_fn = _hub_rows_for_presence(live)
+    return presence.snapshot(hub_rows_fn=hub_fn)
+
+
+def _effective_live(live: set[str], snap: dict | None = None) -> set[str]:
+    """Union hub Claude live boxes with Paseo/shadow live boxes without mutating live_boxes()."""
+    merged = set(live)
+    try:
+        s = snap if snap is not None else _presence_snapshot(live)
+    except Exception:
+        return merged
+    for r in s.get("records") or []:
+        if r.state == "live" and BOX.fullmatch(r.box):
+            merged.add(r.box)
+    return merged
+
+
 def lane_box(lane: str, live: set[str]) -> str | None:
     if lane not in _lanes():
         return None
+    eff = _effective_live(live)
     try:
         sid = safe_file.read_text(ROOT / "state" / "locks" / f"{lane}-active").strip()
     except OSError:
         sid = ""
     box = sid if sid.startswith(f"{lane}-") else f"{lane}-{sid}"
-    if box in live:
+    if box in eff:
         return box
-    lane_live = sorted(b for b in live if b.startswith(f"{lane}-"))
+    lane_live = sorted(b for b in eff if b.startswith(f"{lane}-"))
     # The hub can list the lane's session under another id than its box (live 31 Oct: CTO Main's pointer and tmux
     # session say "fresh", the hub row says f69c4825, and a letter to cto-f69c4825 is never read). The lane's own
     # pointer wins while the lane is live and that box's inbox is a real folder.
@@ -56,13 +100,14 @@ def _inbox_dir(box: str) -> bool:
 
 def target(project: dict, live: set[str]) -> tuple[str | None, str]:
     from lib import portfolio
+    eff = _effective_live(live)
     try:
         box = "project_head-" + portfolio.ph_sid(project.get("ph_session"))
     except portfolio.PortfolioError:
         box = ""
-    if box in live:
+    if box in eff:
         return box, "ph"
-    box = lane_box(project.get("lane"), live)
+    box = lane_box(project.get("lane"), eff)
     return box, "lead" if box else "none"
 
 
@@ -75,19 +120,12 @@ def watch_box(box: str, lane: str | None = None) -> str | None:
         return box
     if box in live:
         return box
-
-    def _hub_rows():
-        rows = []
-        for b in live:
-            r, _, s = b.partition("-")
-            if r and s:
-                rows.append({"role": r, "sid": s, "status": "idle", "stale": False})
-        return rows
-
     try:
-        rec = presence.resolve(box, hub_rows_fn=_hub_rows)
+        snap = _presence_snapshot(live)
+        rec = presence.resolve(box, snap=snap)
     except Exception:
         return box
     if rec.state in ("live", "unknown"):
         return box
-    return lane_box(lane or box.partition("-")[0], live)
+    eff = _effective_live(live, snap)
+    return lane_box(lane or box.partition("-")[0], eff)

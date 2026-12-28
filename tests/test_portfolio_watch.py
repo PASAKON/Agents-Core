@@ -102,6 +102,7 @@ def test_delivery_wakes_the_live_fallback_after_writing(box, monkeypatch):
     (fallback_letter,) = letters("cto-current")
     assert fallback_letter["body"].splitlines()[0] == f"redirected: meant for {PH}"
     assert state()["proj:late"]["redirected_to"] == "cto-current"
+    assert state()["proj:late"]["redirected"] == {"first": "cto-current"}
     assert state()["proj:late"]["sent"] == []
 
 

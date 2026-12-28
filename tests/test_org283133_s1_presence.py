@@ -144,7 +144,9 @@ def test_closed_mismatch_label_only_duplicate_host_and_expired(tmp_path):
     assert presence.resolve("cmo-closed01", snap=snap).state == "closed"
     mm = presence.resolve("cmo-mismat01", snap=snap)
     assert mm.state == "unknown" and mm.reason == "claim_label_mismatch"
-    assert presence.resolve("cmo-label001", snap=snap).state == "closed"  # label alone proves nothing
+    # Label alone (no claim file!) MUST NOT become live (absent/unclaimed -> unknown/not_observed under Review #2)
+    assert presence.resolve("cmo-label001", snap=snap).state == "unknown"
+    assert presence.resolve("cmo-label001", snap=snap).reason == "not_observed"
     dup = presence.resolve("project_head-dupsid01", snap=snap)
     assert dup.state == "unknown" and dup.reason == "duplicate_sid_multi_host"
     assert presence.resolve("project_head-dupsid01", host="mac", snap=snap).state == "live"
@@ -224,3 +226,117 @@ def test_disk_steward_sends_all_three_letters_even_when_first_fails(tmp_path, mo
         ds.letters("contabo", "red", "2026-12-29", {}, False)
     # All 3 queued letters were attempted (first failed, other two still went out!)
     assert len(attempts) == 3
+
+
+def test_review1_all_six_behaviors(tmp_path, monkeypatch):
+    from tools import paseo_ph
+
+    locks = tmp_path / "state" / "locks"
+    locks.mkdir(parents=True)
+    monkeypatch.setattr(presence, "LOCKS_DIR", locks)
+    monkeypatch.setattr(pd, "ROOT", tmp_path)
+    monkeypatch.setattr(paseo_ph, "_shadow_rooms_by_ph", lambda: {})
+    monkeypatch.setattr(pd, "_inbox_dir", lambda b: True)
+
+    # Row 1: stale hub row stays unknown -> watch_box keeps owner (never redirected!)
+    monkeypatch.setattr(pd, "_raw_hub_rows", lambda: [
+        {"role": "cto", "sid": "main1", "status": "running", "stale": False},
+        {"role": "project_head", "sid": "aaaa1111", "status": "idle", "stale": True},
+    ])
+    monkeypatch.setattr(pd, "live_boxes", lambda: {"cto-main1"})
+    monkeypatch.setattr(presence, "_paseo_agent_ls", lambda **k: (True, []))
+    assert pd.watch_box("project_head-aaaa1111", "cto") == "project_head-aaaa1111"
+
+    # Row 2: unobserved remote room = unknown (not_observed); positive closed evidence via session_status
+    s_unobs = presence.snapshot(now=NOW, locks_dir=locks, host="contabo", hub_rows_fn=lambda: [], paseo_runner=lambda: [], shadow_rooms_fn=lambda: {})
+    r_unobs = presence.resolve("project_head-remote99", snap=s_unobs)
+    assert r_unobs.state == "unknown" and r_unobs.reason == "not_observed"
+    s_ss = presence.snapshot(
+        now=NOW, locks_dir=locks, host="contabo",
+        hub_rows_fn=lambda: [], paseo_runner=lambda: [], shadow_rooms_fn=lambda: {},
+        session_status_fn=lambda: {"project_head-saved001": "saved"},
+    )
+    r_ss = presence.resolve("project_head-saved001", snap=s_ss)
+    assert r_ss.state == "closed" and r_ss.reason == "session_status:saved"
+
+    # Row 3: redirected first letter sends ONCE over 5 runs; when PH returns live, PH STILL gets its own first once!
+    orig_watch_box = pd.watch_box
+    monkeypatch.setattr(pw, "STATE_PATH", tmp_path / "pw_r3.json")
+    monkeypatch.setattr(pw.mail_wake, "wake", lambda *a, **k: {})
+    monkeypatch.setattr(pd, "watch_box", lambda b, lane=None: "cto-main1")
+    lead_sent = []
+    st = {"episodes": {}}
+    f = {"key": "proj:late", "kind": "late", "ph": "project_head-aaaa1111", "owner": "cto-main1", "lane": "cto", "since": NOW}
+    monkeypatch.setattr(pw, "_letter", lambda *a: {"box": "project_head-aaaa1111", "subject": "s", "body": "b"})
+    for i in range(5):
+        pw.deliver(pw.plan([f], st, NOW + timedelta(minutes=i)), st, send=lambda *a, **k: lead_sent.append(a[:2]))
+    assert len(lead_sent) == 1
+    assert st["episodes"]["proj:late"]["redirected"] == {"first": "cto-main1"}
+    assert st["episodes"]["proj:late"]["sent"] == []
+    # PH comes back live -> gets its own first once
+    ph_sent = []
+    monkeypatch.setattr(pd, "watch_box", lambda b, lane=None: b)
+    pw.deliver(pw.plan([f], st, NOW + timedelta(minutes=10)), st, send=lambda *a, **k: ph_sent.append(a[:2]))
+    pw.deliver(pw.plan([f], st, NOW + timedelta(minutes=15)), st, send=lambda *a, **k: ph_sent.append(a[:2]))
+    assert ph_sent == [("project_head", "aaaa1111")]
+
+    # Row 4: steward retries ONLY failed letter same day even if byte size changed; never re-sends delivered one!
+    monkeypatch.setattr(ds, "STATE", tmp_path / "steward")
+    monkeypatch.setattr(ds, "record", lambda *a, **k: None)
+    monkeypatch.setattr(pd, "watch_box", lambda b, lane=None: b)
+    sizes = [{"cmo-1": 5 * 10**9, "cfo-1": 6 * 10**9}, {"cmo-1": 5 * 10**9 + 123, "cfo-1": 6 * 10**9 + 456}]
+    monkeypatch.setattr(ds, "lane_usage", lambda h: sizes.pop(0))
+    tries = []
+
+    def flaky(role, sid, *a, **k):
+        tries.append(role)
+        if role == "cmo" and tries.count("cmo") == 1:
+            raise OSError("x")
+        return tmp_path / "ok.json"
+
+    monkeypatch.setattr(mailbox, "send", flaky)
+    stamps = {}
+    with pytest.raises(RuntimeError):
+        ds.letters("contabo", "green", "2026-12-29", stamps, False)
+    assert tries == ["cmo", "cfo"] and stamps.get("lane_day") is None
+    ds.letters("contabo", "green", "2026-12-29", stamps, False)
+    assert tries == ["cmo", "cfo", "cmo"] and stamps.get("lane_day") == "2026-12-29"
+
+    # Row 5: lane_box() & target() see live AGY CMO for closed CMO-lane PH
+    monkeypatch.setattr(pd, "_raw_hub_rows", lambda: [{"role": "cto", "sid": "c93d9ff5", "status": "idle", "stale": False}])
+    monkeypatch.setattr(pd, "live_boxes", lambda: {"cto-c93d9ff5"})
+    (locks / "cmo-active").write_text("e785343f")
+    (locks / "cmo-e785343f.paseo").write_text("ag1")
+    (locks / "project_head-bbbb2222.paseo").write_text("ag2")
+    monkeypatch.setattr(presence, "_paseo_agent_ls", lambda **k: (True, [
+        {"id": "ag1", "status": "idle", "provider": "agy", "labels": {"org.role": "cmo", "org.sid": "e785343f"}},
+        {"id": "ag2", "status": "closed", "provider": "agy", "labels": {"org.role": "project_head", "org.sid": "bbbb2222"}},
+    ]))
+    monkeypatch.setattr(pd, "watch_box", orig_watch_box)
+    assert pd.watch_box("project_head-bbbb2222", "cmo") == "cmo-e785343f"
+    assert pd.watch_box("cmo-e785343f", "cmo") == "cmo-e785343f"
+    assert pd.target({"lane": "cmo", "ph_session": ""}, {"cto-c93d9ff5"}) == ("cmo-e785343f", "lead")
+
+    # Row 6: real PM labels (org.session_id, no org.sid) & real shadow labels (org.shadow_room / org.ph_sid)
+    (locks / "project_manager-955699f1.paseo").write_text("c4ce0907")
+    monkeypatch.setattr(presence, "_paseo_agent_ls", lambda **k: (True, [
+        {
+            "id": "c4ce0907",
+            "status": "idle",
+            "provider": "antigravity/gemini-helium",
+            "labels": {"org.role": "project_manager", "org.owner_role": "coo", "org.shadow_worker": "1", "org.session_id": "955699f1"},
+        },
+        {
+            "id": "sh999999",
+            "status": "running",
+            "provider": "shadow",
+            "labels": {"org.shadow_room": "aa22bb33", "org.ph_sid": "778899aa"},
+        },
+    ]))
+    pm_r = presence.resolve("project_manager-955699f1", hub_rows_fn=lambda: [], locks_dir=locks, shadow_rooms_fn=lambda: {})
+    assert pm_r.state == "live" and pm_r.reason == ""
+    sh_r = presence.resolve(
+        "project_head-778899aa", hub_rows_fn=lambda: [], locks_dir=locks,
+        shadow_rooms_fn=lambda: {"778899aa": {"id": "aa22bb33", "ph_sid": "778899aa", "host": "mac"}},
+    )
+    assert sh_r.state == "live" and sh_r.source == "paseo_shadow"

@@ -270,14 +270,33 @@ def test_live_snapshot_filters_stale_and_wrong_roles(monkeypatch):
 
 
 def test_lane_pointer_and_watch_fallback(console, tmp_path):
+    from lib import presence
     locks = tmp_path / "state" / "locks"
     locks.mkdir(parents=True)
     (locks / "cmo-active").write_text("current")
     console["live"].update({"cmo-current", "cmo-another"})
-    assert delivery.lane_box("cmo", console["live"]) == "cmo-current"
-    assert delivery.watch_box("cmo-dead") == "cmo-current"
-    assert delivery.watch_box("project_head-dead", "cmo") == "cmo-current"
-    assert delivery.watch_box("coo-dead") is None
+    orig_locks = presence.LOCKS_DIR
+    presence.LOCKS_DIR = locks
+    presence.clear_cache()
+    try:
+        assert delivery.lane_box("cmo", console["live"]) == "cmo-current"
+        # C-level box superseded by live <lane>-active pointer -> closed -> redirects to cmo-current
+        assert delivery.watch_box("cmo-dead") == "cmo-current"
+        # Unobserved PH/COO without positive closed evidence -> unknown -> keeps own box (Review #2)
+        assert delivery.watch_box("project_head-dead", "cmo") == "project_head-dead"
+        assert delivery.watch_box("coo-dead") == "coo-dead"
+        # With positive closed evidence (claim gone from healthy Paseo list), PH redirects to cmo-current
+        (locks / "project_head-dead.paseo").write_text("gone-agent-id")
+        presence.clear_cache()
+        orig_ls = presence._paseo_agent_ls
+        presence._paseo_agent_ls = lambda **k: (True, [])
+        try:
+            assert delivery.watch_box("project_head-dead", "cmo") == "cmo-current"
+        finally:
+            presence._paseo_agent_ls = orig_ls
+    finally:
+        presence.LOCKS_DIR = orig_locks
+        presence.clear_cache()
 
 
 def test_main_collects_after_push_and_redacts_errors(console, monkeypatch, capsys):

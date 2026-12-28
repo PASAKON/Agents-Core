@@ -31,6 +31,46 @@ _BOX_RE = re.compile(r"^([a-z][a-z_]{1,31})-([A-Za-z0-9][A-Za-z0-9-]{0,63})$")
 _CLAIM_FILE_RE = re.compile(r"^([a-z][a-z_]{1,31})-([A-Za-z0-9][A-Za-z0-9-]{0,63})\.paseo$")
 _LIVE_STATUSES: frozenset[str] = frozenset({"running", "idle"})
 _CLOSED_STATUSES: frozenset[str] = frozenset({"closed", "archived", "exited", "stopped"})
+_CLOSED_SESSION_STATUSES: frozenset[str] = frozenset({"closed", "saved", "force_saved", "abandoned"})
+
+
+def _read_session_statuses(
+    session_status_fn: Callable[[], dict[str, str]] | None,
+) -> dict[str, str]:
+    """Read `{role-sid: status}` from tools.session_status when available; never raises."""
+    if session_status_fn is not None:
+        try:
+            raw = session_status_fn()
+            return {str(k): str(v).strip().lower() for k, v in (raw or {}).items()}
+        except Exception:
+            return {}
+    try:
+        from lib import db
+        with db.get_conn() as conn:
+            if isinstance(conn, db._SnapshotConnection):
+                return {}
+            rows = conn.execute("SELECT role, session_id, status FROM session_status").fetchall()
+            out: dict[str, str] = {}
+            for r in rows:
+                rd = dict(r)
+                role = str(rd.get("role") or "").strip().lower()
+                sid = str(rd.get("session_id") or "").strip()
+                st = str(rd.get("status") or "").strip().lower()
+                if role and sid and st:
+                    out[f"{role}-{sid}"] = st
+            return out
+    except Exception:
+        return {}
+
+
+def _active_pointer_sid(lane: str, locks_dir: Path) -> str:
+    try:
+        raw = (locks_dir / f"{lane}-active").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    if raw.startswith(f"{lane}-"):
+        return raw[len(lane) + 1:]
+    return raw
 
 # Short-TTL process-local cache: key -> (monotonic_ts, (ok, rows_or_reason))
 _PASEO_CACHE: dict[str, tuple[float, tuple[bool, list[dict[str, Any]] | str]]] = {}
@@ -297,7 +337,23 @@ def _read_paseo_and_shadow_records(
 
         labels = ag.get("labels") if isinstance(ag.get("labels"), dict) else {}
         lbl_role = str(labels.get("org.role") or "").strip().lower()
-        lbl_sid = str(labels.get("org.sid") or "").strip()
+        lbl_sid_primary = str(labels.get("org.sid") or "").strip()
+        lbl_sid_alt = str(labels.get("org.session_id") or "").strip()
+        if lbl_sid_primary and lbl_sid_alt and lbl_sid_primary != lbl_sid_alt:
+            out.append(PresenceRecord(
+                role=role, sid=sid,
+                job=str(labels.get("org.job") or ""),
+                project=str(labels.get("org.project") or ""),
+                provider=_infer_provider(ag),
+                host=here,
+                state="unknown",
+                source="paseo_local",
+                verified_at=verified,
+                expires_at=expires,
+                reason="claim_label_mismatch",
+            ))
+            continue
+        lbl_sid = lbl_sid_primary or lbl_sid_alt
         if lbl_role != role or lbl_sid != sid:
             out.append(PresenceRecord(
                 role=role, sid=sid,
@@ -361,8 +417,13 @@ def _read_paseo_and_shadow_records(
         matched_ag = None
         for ag in agents_by_id.values():
             labels = ag.get("labels") if isinstance(ag.get("labels"), dict) else {}
-            if (room_id and str(labels.get("org.shadow_room") or "") == room_id) or (
-                str(labels.get("org.sid") or "") == str(ph_sid) and str(labels.get("org.role") or "") == roles.PH_ROLE
+            if (
+                (room_id and str(labels.get("org.shadow_room") or "") == room_id)
+                or str(labels.get("org.ph_sid") or "") == str(ph_sid)
+                or (
+                    str(labels.get("org.sid") or labels.get("org.session_id") or "") == str(ph_sid)
+                    and str(labels.get("org.role") or "") == roles.PH_ROLE
+                )
             ):
                 matched_ag = ag
                 break
@@ -392,6 +453,7 @@ def snapshot(
     hub_rows_fn: Callable[[], list[dict[str, Any]]] | None = None,
     paseo_runner: Callable[[], list[dict[str, Any]] | None] | None = None,
     shadow_rooms_fn: Callable[[], dict[str, dict[str, Any]]] | None = None,
+    session_status_fn: Callable[[], dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Return a unified read-only presence snapshot across hub, local Paseo, and shadow tabs."""
     now_dt = now or _utc_now()
@@ -409,16 +471,19 @@ def snapshot(
         paseo_runner=paseo_runner,
         shadow_rooms_fn=shadow_rooms_fn,
     )
+    sess_statuses = _read_session_statuses(session_status_fn)
 
     records = [*hub_recs, *paseo_recs]
     return {
         "verified_at": _iso_utc(now_dt),
         "expires_at": _iso_utc(now_dt + timedelta(seconds=ttl_s)),
         "host": here,
+        "locks_dir": str(ldir),
         "hub_ok": hub_ok,
         "hub_error": hub_err,
         "paseo_ok": paseo_ok,
         "paseo_error": paseo_err,
+        "session_statuses": sess_statuses,
         "records": records,
     }
 
@@ -434,6 +499,7 @@ def resolve(
     hub_rows_fn: Callable[[], list[dict[str, Any]]] | None = None,
     paseo_runner: Callable[[], list[dict[str, Any]] | None] | None = None,
     shadow_rooms_fn: Callable[[], dict[str, dict[str, Any]]] | None = None,
+    session_status_fn: Callable[[], dict[str, str]] | None = None,
 ) -> PresenceRecord:
     """Resolve one `<role>-<sid>` box to a PresenceRecord (live | closed | unknown)."""
     now_dt = now or _utc_now()
@@ -449,6 +515,7 @@ def resolve(
     s = snap if snap is not None else snapshot(
         now=now_dt, ttl_s=ttl_s, locks_dir=locks_dir, host=host,
         hub_rows_fn=hub_rows_fn, paseo_runner=paseo_runner, shadow_rooms_fn=shadow_rooms_fn,
+        session_status_fn=session_status_fn,
     )
     matches = [r for r in (s.get("records") or []) if r.role == role and r.sid == sid]
     if host is not None:
@@ -456,15 +523,35 @@ def resolve(
         matches = [r for r in matches if r.host == h_key]
 
     if not matches:
-        # Both sources healthy -> absent means closed; any source degraded -> unknown (never offline!)
-        if s.get("hub_ok") and s.get("paseo_ok"):
-            state, reason = "closed", "not_present"
-        else:
-            errs = [e for e in (s.get("hub_error"), s.get("paseo_error")) if e and e != "paseo_disabled"]
-            state, reason = "unknown", ";".join(errs) or "source_unavailable"
+        # Review #2: `closed` requires POSITIVE evidence; absence alone is always `unknown` (not_observed).
+        sess_st = (s.get("session_statuses") or {}).get(f"{role}-{sid}", "")
+        if sess_st in _CLOSED_SESSION_STATUSES:
+            return PresenceRecord(
+                role=role, sid=sid, job="", project="", provider="unknown",
+                host=str(host or s.get("host") or _self_host()), state="closed", source="session_status",
+                verified_at=str(s.get("verified_at") or _iso_utc(now_dt)),
+                expires_at=s.get("expires_at"), reason=f"session_status:{sess_st}",
+            )
+        if role in roles.c_level_roles():
+            ldir = Path(locks_dir or s.get("locks_dir") or LOCKS_DIR)
+            active_sid = _active_pointer_sid(role, ldir)
+            if active_sid and active_sid != sid:
+                active_live = any(
+                    r.role == role and r.sid == active_sid and r.state == "live"
+                    for r in (s.get("records") or [])
+                )
+                if active_live:
+                    return PresenceRecord(
+                        role=role, sid=sid, job="", project="", provider="unknown",
+                        host=str(host or s.get("host") or _self_host()), state="closed", source="active_pointer",
+                        verified_at=str(s.get("verified_at") or _iso_utc(now_dt)),
+                        expires_at=s.get("expires_at"), reason="superseded_by_active",
+                    )
+        errs = [e for e in (s.get("hub_error"), s.get("paseo_error")) if e and e != "paseo_disabled"]
+        reason = ";".join(errs) if errs else "not_observed"
         return PresenceRecord(
             role=role, sid=sid, job="", project="", provider="unknown",
-            host=str(host or s.get("host") or _self_host()), state=state, source="none",
+            host=str(host or s.get("host") or _self_host()), state="unknown", source="none",
             verified_at=str(s.get("verified_at") or _iso_utc(now_dt)),
             expires_at=s.get("expires_at"), reason=reason,
         )
