@@ -433,6 +433,150 @@ def draw_left_ruler(img: Any) -> Any:
     return Image.alpha_composite(base, overlay).convert("RGB")
 
 
+def compute_band_luma(img: Any) -> dict[str, float]:
+    """Compute mean Rec.601 luma (0..255) per vertical third: upper, middle, lower."""
+    import numpy as np
+
+    rgb = np.asarray(img.convert("RGB"), dtype=np.float32)
+    h = rgb.shape[0]
+    if h <= 0:
+        return {"upper": 0.0, "middle": 0.0, "lower": 0.0}
+    luma = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
+    t1 = max(1, h // 3)
+    t2 = max(t1 + 1, (2 * h) // 3) if h >= 3 else h
+    u = float(np.mean(luma[:t1]))
+    m = float(np.mean(luma[t1:t2])) if t2 > t1 else u
+    lo = float(np.mean(luma[t2:])) if h > t2 else m
+    return {"upper": round(u, 1), "middle": round(m, 1), "lower": round(lo, 1)}
+
+
+def detect_layout_events(
+    prev_band: dict[str, float] | None,
+    cur_band: dict[str, float],
+    *,
+    delta_thresh: float = 35.0,
+    dark_exit_prev: float = 55.0,
+    dark_exit_floor: float = 28.0,
+) -> list[str]:
+    """Detect persistent upper/lower layer enter/exit and full-plate transitions across adjacent shots."""
+    if not prev_band:
+        return []
+    events: list[str] = []
+    du = cur_band["upper"] - prev_band["upper"]
+    dm = cur_band["middle"] - prev_band["middle"]
+    dl = cur_band["lower"] - prev_band["lower"]
+
+    if abs(dl) >= delta_thresh or (prev_band["lower"] >= dark_exit_prev and cur_band["lower"] < dark_exit_floor):
+        events.append("LOWER_BG_EXIT" if dl < 0 else "LOWER_BG_ENTER")
+    if abs(du) >= delta_thresh or (prev_band["upper"] >= dark_exit_prev and cur_band["upper"] < dark_exit_floor):
+        events.append("UPPER_BG_EXIT" if du < 0 else "UPPER_BG_ENTER")
+    if abs(du) >= delta_thresh and abs(dm) >= delta_thresh and abs(dl) >= delta_thresh:
+        events.append("FULL_PLATE_CHANGE")
+    return events
+
+
+def compute_hero_bbox_pct(
+    img: Any,
+    *,
+    border_margin_px: int = 0,
+    l1_thresh: float = 38.0,
+) -> dict[str, float]:
+    """Find largest salient foreground region relative to frame median background RGB.
+
+    Returns center `(x_pct, y_pct)`, oriented box `(w_pct, h_pct)` in 0..100%,
+    and `tilt_deg` normalized to [-45.0, +45.0] (0.0 if |tilt| < 2.0 or area < 4%).
+    """
+    import cv2
+    import numpy as np
+
+    rgb = np.asarray(img.convert("RGB"), dtype=np.float32)
+    h, w, _ = rgb.shape
+    zero = {"x_pct": 0.0, "y_pct": 0.0, "w_pct": 0.0, "h_pct": 0.0, "tilt_deg": 0.0}
+    if h < 12 or w < 12:
+        return zero
+
+    m = max(0, min(int(border_margin_px), min(w, h) // 6))
+    inner = rgb[m : h - m, m : w - m, :] if m > 0 else rgb
+    ih, iw, _ = inner.shape
+    if ih < 8 or iw < 8:
+        return zero
+
+    strip = max(2, int(round(0.03 * min(iw, ih))))
+    edges = np.concatenate([
+        inner[:strip, :, :].reshape(-1, 3),
+        inner[ih - strip :, :, :].reshape(-1, 3),
+        inner[:, :strip, :].reshape(-1, 3),
+        inner[:, iw - strip :, :].reshape(-1, 3),
+    ], axis=0)
+    bg_med = np.median(edges, axis=0)
+    dist = np.sum(np.abs(inner - bg_med), axis=2)
+    mask = (dist > l1_thresh).astype(np.uint8) * 255
+    kern = np.ones((3, 3), dtype=np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kern)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kern)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return zero
+    cnt = max(contours, key=cv2.contourArea)
+    area = float(cv2.contourArea(cnt))
+    frame_area = float(w * h)
+    if area < 0.005 * frame_area:
+        return zero
+
+    (cx_i, cy_i), (rw, rh), _angle = cv2.minAreaRect(cnt)
+    box = cv2.boxPoints(((cx_i, cy_i), (rw, rh), _angle))
+    # Derive tilt & horizontal/vertical extents directly from box edges (OpenCV version-independent).
+    v01 = box[1] - box[0]
+    v12 = box[2] - box[1]
+    len01 = float(math.hypot(float(v01[0]), float(v01[1])))
+    len12 = float(math.hypot(float(v12[0]), float(v12[1])))
+    if abs(float(v01[0])) >= abs(float(v12[0])):
+        horiz_v, horiz_len, vert_len = v01, len01, len12
+    else:
+        horiz_v, horiz_len, vert_len = v12, len12, len01
+    hx, hy = float(horiz_v[0]), float(horiz_v[1])
+    if hx < 0:
+        hx, hy = -hx, -hy
+    tilt = math.degrees(math.atan2(hy, hx))
+    while tilt > 45.0:
+        tilt -= 90.0
+    while tilt < -45.0:
+        tilt += 90.0
+    if abs(tilt) < 2.0 or area < 0.04 * frame_area:
+        tilt = 0.0
+
+    cx = cx_i + m
+    cy = cy_i + m
+    return {
+        "x_pct": round(100.0 * cx / w, 1),
+        "y_pct": round(100.0 * cy / h, 1),
+        "w_pct": round(100.0 * horiz_len / w, 1),
+        "h_pct": round(100.0 * vert_len / h, 1),
+        "tilt_deg": round(float(tilt), 1),
+    }
+
+
+def _format_shot_layout_tag(entry: dict[str, Any] | None) -> str:
+    """Compact EDIT-BRIEF string: bands(U/M/L)=18/42/112 · hero=56%w×28%h@(50%,41%) tilt=-6.0° · [LOWER_BG_EXIT]."""
+    if not entry:
+        return ""
+    parts: list[str] = []
+    bl = entry.get("band_luma")
+    if isinstance(bl, dict) and {"upper", "middle", "lower"} <= set(bl):
+        parts.append(f"bands(U/M/L)={bl['upper']:.0f}/{bl['middle']:.0f}/{bl['lower']:.0f}")
+    hb = entry.get("hero_bbox_pct")
+    if isinstance(hb, dict) and hb.get("w_pct", 0.0) > 0:
+        tilt_val = float(hb.get("tilt_deg") or 0.0)
+        parts.append(
+            f"hero={hb['w_pct']:.0f}%w×{hb['h_pct']:.0f}%h@({hb['x_pct']:.0f}%,{hb['y_pct']:.0f}%) tilt={tilt_val:.1f}°"
+        )
+    ev = entry.get("layout_events") or []
+    if ev:
+        parts.append(f"[{', '.join(str(x) for x in ev)}]")
+    return " · ".join(parts)
+
+
 def detect_outer_border_frame(
     mid_frames: list[Any],
     *,
@@ -809,6 +953,7 @@ def generate_contact_sheets(
     cell_w = tw * cols_per_shot + pad * (cols_per_shot - 1)
     palettes: dict[str, Any] = {}
     non_flash_mids: list[Image.Image] = []
+    shot_mids: dict[int, Image.Image] = {}
     sheet_files: list[str] = []
 
     for si in range(0, len(shots), shots_per_sheet):
@@ -829,6 +974,7 @@ def generate_contact_sheets(
                 ts_list = shot_ts[sid]
                 frames = [frame_for(sid, slot, len(ts_list)) for slot in range(len(ts_list))]
                 mid_frame = frames[len(frames) // 2]
+                shot_mids[sid] = mid_frame
                 pal = dom_hex(mid_frame, 4)
                 accent = saturated_accent_hex(mid_frame)
                 is_flash = (s1 - s0) < 0.4
@@ -862,6 +1008,24 @@ def generate_contact_sheets(
         sheet_files.append(str(sp))
 
     border_info = detect_outer_border_frame(non_flash_mids)
+    border_margin_px = 0
+    if border_info.get("border_frame_detected") and tw > 0:
+        border_margin_px = max(1, int(round(float(border_info.get("border_px_est_1080p") or 0) * (tw / 1080.0))))
+
+    prev_band: dict[str, float] | None = None
+    for sid, _s0, _s1 in shots:
+        key = f"S{sid:02d}"
+        mid_fr = shot_mids.get(sid)
+        if mid_fr is None:
+            continue
+        bl = compute_band_luma(mid_fr)
+        ev = detect_layout_events(prev_band, bl)
+        hb = compute_hero_bbox_pct(mid_fr, border_margin_px=border_margin_px)
+        palettes[key]["band_luma"] = bl
+        palettes[key]["layout_events"] = ev
+        palettes[key]["hero_bbox_pct"] = hb
+        prev_band = bl
+
     top_hex = [h for h, _n in Counter(hx for v in palettes.values() for hx in v["palette"][:2]).most_common(10)]
     pal_file = out_dir / "shot_palettes.json"
     _save_json(pal_file, palettes)
@@ -1149,6 +1313,7 @@ def render_edit_brief_md(
     border_info: dict[str, Any] | None = None,
     transitions: dict[int, dict[str, Any]] | None = None,
     asset_matches: dict[int, dict[str, Any]] | None = None,
+    shot_palettes: dict[str, Any] | None = None,
 ) -> str:
     """Render EDIT-BRIEF.md strictly from measured facts (zero answer-key or render-script leaks)."""
     dur = float(breakdown.get("duration_s") or 0.0)
@@ -1183,6 +1348,11 @@ def render_edit_brief_md(
         f"- **Source SHA-256:** `{breakdown['source_sha256']}`",
         f"- **Setting note:** {tuning_note}",
         f"- **Loudness (integrated):** `{lufs:.1f} LUFS`" if lufs is not None else "- **Loudness (integrated):** `not measured`",
+        *(
+            [f"- **Clone loudness target:** 1:1 Blind Rebuild target: match source `{lufs:.1f} LUFS` (±0.5 dB); Production channel cut: `-14.0 LUFS`"]
+            if lufs is not None
+            else []
+        ),
         freezes_line,
         f"- **Retention source:** `{retention_summary['retention_source']}` · **Views:** `{retention_summary['views']}` · **Hold 3s/5s/10s:** `{retention_summary['hold_3s']} / {retention_summary['hold_5s']} / {retention_summary['hold_10s']}`",
         "",
@@ -1202,7 +1372,9 @@ def render_edit_brief_md(
         for idx, c in enumerate(cam, start=1):
             lv = subj[idx - 1]["level"] if (subj_measured and (idx - 1) < len(subj)) else g1.NOT_MEASURED
             tag = " `flash/fade`" if (float(c["end_s"]) - float(c["start_s"])) < 0.4 else ""
-            lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`{tag}: camera=`{c['move_type']}` (speed={c.get('speed', 0.0):.2f}), subject_motion=`{lv}`")
+            layout_txt = _format_shot_layout_tag((shot_palettes or {}).get(f"S{idx:02d}"))
+            suffix = f" · {layout_txt}" if layout_txt else ""
+            lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`{tag}: camera=`{c['move_type']}` (speed={c.get('speed', 0.0):.2f}), subject_motion=`{lv}`{suffix}")
     else:
         lines.append(f"- `{g1.NOT_MEASURED}` (subject_motion=`{g1.NOT_MEASURED}`)")
 
@@ -1247,12 +1419,14 @@ def render_edit_brief_md(
     ]
     for idx, c in enumerate(cam, start=1):
         tag = " `flash/fade`" if (float(c["end_s"]) - float(c["start_s"])) < 0.4 else ""
-        lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`{tag}: ")
+        layout_txt = _format_shot_layout_tag((shot_palettes or {}).get(f"S{idx:02d}"))
+        lines.append(f"- `S{idx:02d}` `{c['start_s']:.2f}–{c['end_s']:.2f}s`{tag}: {layout_txt}")
     if not cam:
         bounds = [0.0, *sorted(float(x) for x in cuts), dur] if dur > 0 else [0.0, 0.0]
         for idx, (b0, b1) in enumerate(zip(bounds, bounds[1:]), start=1):
             tag = " `flash/fade`" if (b1 - b0) < 0.4 else ""
-            lines.append(f"- `S{idx:02d}` `{b0:.2f}–{b1:.2f}s`{tag}: ")
+            layout_txt = _format_shot_layout_tag((shot_palettes or {}).get(f"S{idx:02d}"))
+            lines.append(f"- `S{idx:02d}` `{b0:.2f}–{b1:.2f}s`{tag}: {layout_txt}")
 
     lines += [
         "",
@@ -1730,6 +1904,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             asset_matches_out if getattr(args, "raw_assets_dir", None) else None,
         )
         part_minutes = {k: float((state.get("parts") or {}).get(k, {}).get("runtime_min") or 0.0) for k in ALL_STAGES}
+        pal_path_raw = sheets_meta.get("palettes_file")
+        shot_palettes_out = _load_json(Path(pal_path_raw)) if (pal_path_raw and Path(pal_path_raw).is_file()) else None
         edit_brief = render_edit_brief_md(
             breakdown=breakdown,
             shot_summary_tsv=shot_tsv,
@@ -1744,6 +1920,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             border_info=sheets_meta,
             transitions=transitions_map_out,
             asset_matches=asset_matches_out if getattr(args, "raw_assets_dir", None) else None,
+            shot_palettes=shot_palettes_out,
         )
 
         _save_json(out / "breakdown.json", breakdown)
