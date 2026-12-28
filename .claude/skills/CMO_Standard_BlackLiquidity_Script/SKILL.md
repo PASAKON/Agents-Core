@@ -28,12 +28,11 @@ measured from BL50 — not invented.
 
 ## Step 0 — Mandatory Human Voice & Script Preflight Gate (CEO order #120, 2026-12-29)
 
-**HARD — Load the Human Voice skills BEFORE drafting and pass both preflight gates BEFORE any TTS synthesis or review card.**
+**HARD — Load the Human Voice skills BEFORE drafting and pass both preflight gates BEFORE any TTS synthesis or review card.** **Why hard:** scope, money & brand credibility — catching banned glyphs, AI phrasing, or leaked internal labels/URLs before paid TTS prevents re-voicing waste and keeps public posts indistinguishable from real human writing (CEO order `#120`, 2026-12-29).
 - Read `ALL_Rules_HumanVoice` (org-wide TH+EN rules & Rule 7 no-link/code), `CMO_Standard_HumanVoice_TH` (10 Thai AI tells & 13 banned social glyphs), `CMO_Standard_HumanVoice_BrandMatrix` (per-channel register isolation: `กู/มึง` is allowed ONLY in spoken BL avatar scripts — NEVER in public BL captions, descriptions, comments, or chatbots), and `humanizer` for any English copy (never apply `de-ai-ify` 0-10 scores to Thai text).
 - Before voicing or handing off `SCRIPT.tsv` / `desc.txt`, run BOTH:
   1. `bash scripts/check-post-text.sh --mode social <SCRIPT.tsv> <desc.txt>` (zero of the 13 non-keyboard glyphs: `—`, `–`, `…`, `“`, `”`, `‘`, `’`, `«`, `»`, `·`, `→`, `←`, `×`, including inside stage headers so none leak onto screen).
   2. `bash scripts/hub/org-python.sh tools/script_preflight.py check --channel black_liquidity --script <SCRIPT.tsv> --meta <meta.json> --caption <desc.txt>` (enforces `config/creative/script-preflight.yaml` AI-slop bans, BL caption pronoun isolation, DBA anchors, compliance, and Rule 7 no-URL/code).
-**Why hard:** scope, money & brand credibility — catching banned glyphs, AI phrasing, or leaked internal labels/URLs before paid TTS prevents re-voicing waste and keeps public posts indistinguishable from real human writing (CEO order `#120`, 2026-12-29).
 
 ## The section structure
 

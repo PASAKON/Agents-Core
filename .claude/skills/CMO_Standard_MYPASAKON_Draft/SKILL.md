@@ -18,12 +18,11 @@ Use [the Docs template](references/google-docs-template.md), the full quantitati
 
 ## Step 0 — Mandatory Human Voice & Script Preflight Gate (CEO order #120, 2026-12-29)
 
-**HARD — Load the Human Voice skills BEFORE drafting and pass both preflight gates BEFORE any ElevenLabs synthesis, Google Docs handoff, or review card.**
+**HARD — Load the Human Voice skills BEFORE drafting and pass both preflight gates BEFORE any ElevenLabs synthesis, Google Docs handoff, or review card.** **Why hard:** scope, money & CEO personal brand — MYPASAKON speaks in Golf Pasakon's own voice and face; letting banned glyphs (`·`, `→`, `—`), AI-slop openers, or BL pronouns reach TTS or on-screen graphics wastes ElevenLabs quota and breaks personal-brand trust (CEO order `#120`, 2026-12-29).
 - Read `ALL_Rules_HumanVoice` (org-wide TH+EN rules & Rule 7 no-link/code), `CMO_Standard_HumanVoice_TH` (10 Thai AI tells & 13 banned social glyphs), `CMO_Standard_HumanVoice_BrandMatrix` (strict register isolation: MYPASAKON uses polite `ผม / เรา / คุณ / นะครับ` — **NEVER `กู / มึง`** in script, subtitles, or captions), and `humanizer` for any English copy (never apply `de-ai-ify` 0-10 scores to Thai text).
 - Before voicing or handing off `SCRIPT.txt` / `desc.txt`, run BOTH:
   1. `bash scripts/check-post-text.sh --mode social <SCRIPT.txt> <desc.txt>` (zero of the 13 non-keyboard glyphs: `—`, `–`, `…`, `“`, `”`, `‘`, `’`, `«`, `»`, `·`, `→`, `←`, `×` — including inside `[HOOK ...]` stage headers so banned glyphs never copy-paste onto video overlays).
   2. `bash scripts/hub/org-python.sh tools/script_preflight.py check --channel mypasakon --script <SCRIPT.txt> --meta <meta.json> --caption <desc.txt>` (enforces `config/creative/script-preflight.yaml` AI-slop bans, `กู/มึง` and female-particle pronoun blocks, DBA anchors, compliance, and Rule 7 no-URL/code).
-**Why hard:** scope, money & CEO personal brand — MYPASAKON speaks in Golf Pasakon's own voice and face; letting banned glyphs (`·`, `→`, `—`), AI-slop openers, or BL pronouns reach TTS or on-screen graphics wastes ElevenLabs quota and breaks personal-brand trust (CEO order `#120`, 2026-12-29).
 
 ## Beginner lessons (CEO Q-20261221-1311-84de)
 
