@@ -24,7 +24,7 @@ def forbidden(*args, **kwargs):
 
 @pytest.fixture(autouse=True)
 def isolate(monkeypatch):
-    for name in ("fetch_hub", "read_events", "write_event", "_gh", "send_to_coo", "_self_host",
+    for name in ("fetch_hub", "fetch_pm_metrics", "read_events", "write_event", "_gh", "send_to_coo", "_self_host",
                  "fetch_runner_fit", "fetch_context_deltas", "_git", "fetch_agy_browse_hub",
                  "fetch_router_off"):
         monkeypatch.setattr(tv, name, forbidden)
@@ -58,6 +58,7 @@ def local(tmp_path, monkeypatch):
     monkeypatch.setattr(tv, "jules_repos", lambda: ["o/A"])
     hub = json.loads((root / "hub.json").read_text())
     monkeypatch.setattr(tv, "fetch_hub", lambda win: (hub["tasks"], hub["events"]))
+    monkeypatch.setattr(tv, "fetch_pm_metrics", lambda win: tv.pm_metrics_summary([], [], win))
     monkeypatch.setattr(tv, "_gh", fake_gh)
     monkeypatch.setattr(tv, "fetch_runner_fit", lambda until: json.loads((root / "runner_fit.json").read_text()))
     monkeypatch.setattr(tv, "fetch_context_deltas", lambda win: json.loads((root / "context_deltas.json").read_text()))
@@ -247,6 +248,49 @@ def test_missing_rows():
     cells = tv.build_rows({}, W, tv.HOSTS, {})
     assert set(cells) == {key for _, _, key in tv.ROW_ORDER}
     assert all(c["label"] == "none" and c["value"] is None for c in cells.values())
+
+
+def test_pm_metrics_summary_and_rows():
+    tasks = [
+        # Closed on time after 1 nudge (no escalation) -> resolves without CEO
+        {"pm_id": "PM-1", "state": "done", "due_at": "2026-10-10T10:00:00Z", "created_at": "2026-10-07T00:00:00Z", "updated_at": "2026-10-09T00:00:00Z"},
+        # Closed late
+        {"pm_id": "PM-2", "state": "done", "due_at": "2026-10-08T00:00:00Z", "created_at": "2026-10-07T00:00:00Z", "updated_at": "2026-10-10T00:00:00Z"},
+        # Active overdue
+        {"pm_id": "PM-3", "state": "in_progress", "due_at": "2026-10-11T00:00:00Z", "created_at": "2026-10-08T00:00:00Z", "updated_at": "2026-10-09T00:00:00Z"},
+        # Stale escalated open
+        {"pm_id": "PM-4", "state": "stale_escalated", "due_at": "2026-10-09T00:00:00Z", "created_at": "2026-10-06T01:00:00Z", "updated_at": "2026-10-10T00:00:00Z"},
+    ]
+    events = [
+        {"pm_id": "PM-1", "actor": "pm_pipe", "event_type": "nudge", "payload_json": "{}", "created_at": "2026-10-08T05:00:00Z"},
+        {"pm_id": "PM-1", "actor": "cto-abc", "event_type": "done", "payload_json": "{}", "created_at": "2026-10-09T00:00:00Z"},
+        {"pm_id": "PM-2", "actor": "pm_watch_model", "event_type": "nudge", "payload_json": '{"model_used": true}', "created_at": "2026-10-09T02:00:00Z"},
+        {"pm_id": "PM-2", "actor": "cto-abc", "event_type": "done", "payload_json": "{}", "created_at": "2026-10-10T00:00:00Z"},
+        {"pm_id": "PM-4", "actor": "pm_pipe", "event_type": "stale_escalated", "payload_json": "{}", "created_at": "2026-10-10T01:00:00Z"},
+    ]
+    pm = tv.pm_metrics_summary(tasks, events, W)
+    assert pm["orders_tracked"] == 4
+    assert pm["active_total"] == 2
+    assert pm["closed_in_window"] == 2
+    assert pm["on_time_closed"] == 1
+    assert pm["on_time_with_due"] == 2
+    assert pm["on_time_rate_pct"] == 50.0
+    assert pm["nudges_sent"] == 2
+    assert pm["resolved_without_ceo"] == 2
+    assert pm["escalated_count"] == 1
+    assert pm["overdue_count"] == 2
+    assert pm["stale_escalated_open"] == 1
+    assert pm["zero_model_events"] == 4
+    assert pm["total_events"] == 5
+    assert pm["zero_model_pct"] == 80.0
+
+    rows = {"contabo": {"org": True, "sources": {"pm_metrics": pm}, "missing": []}}
+    cells = tv.build_rows(rows, W, tv.HOSTS, {})
+    assert cells["pm_orders_tracked"]["value"] == 4
+    assert cells["pm_on_time_rate_pct"]["value"] == 50.0
+    assert cells["pm_nudges_vs_resolved"]["value"] == "2/2"
+    assert cells["pm_overdue_stale"]["value"] == "2/1"
+    assert cells["pm_zero_model_pct"]["value"] == 80.0
 
 
 @pytest.mark.parametrize("first", [True, False])

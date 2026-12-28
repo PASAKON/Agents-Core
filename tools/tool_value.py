@@ -389,6 +389,132 @@ def hub_tasks_summary(tasks: list[dict], events: list[dict], win: Window) -> dic
     return out
 
 
+def pm_metrics_summary(tasks: list[dict], events: list[dict], win: Window) -> dict:
+    """Weekly Project Monitor (pm_pipe / pm_tasks) operational value metrics (PM-20261227-112)."""
+    inactive = {"done", "parked"}
+    orders_tracked = 0
+    active_total = 0
+    overdue_count = 0
+    stale_escalated_open = 0
+    due_by_id: dict[str, datetime | None] = {}
+    state_by_id: dict[str, str] = {}
+    updated_by_id: dict[str, datetime | None] = {}
+
+    for t in tasks:
+        pid = str(t.get("pm_id") or "")
+        st = str(t.get("state") or "")
+        due = parse_ts(t.get("due_at"))
+        created = parse_ts(t.get("created_at"))
+        updated = parse_ts(t.get("updated_at"))
+        due_by_id[pid] = due
+        state_by_id[pid] = st
+        updated_by_id[pid] = updated
+        if win.contains(created):
+            orders_tracked += 1
+        if st not in inactive:
+            active_total += 1
+            if due is not None and due < win.end:
+                overdue_count += 1
+        if st == "stale_escalated":
+            stale_escalated_open += 1
+
+    nudges_sent = 0
+    escalated_count = 0
+    zero_model_events = 0
+    total_events_in_win = 0
+    nudged_ids: set[str] = set()
+    escalated_ids: set[str] = set()
+    done_in_win: dict[str, datetime] = {}
+
+    for ev in events:
+        pid = str(ev.get("pm_id") or "")
+        etype = str(ev.get("event_type") or "")
+        ts = parse_ts(ev.get("created_at"))
+        if etype == "nudge":
+            nudged_ids.add(pid)
+        elif etype == "stale_escalated":
+            escalated_ids.add(pid)
+        if not win.contains(ts):
+            continue
+        total_events_in_win += 1
+        actor = str(ev.get("actor") or "").lower()
+        payload_raw = ev.get("payload_json")
+        is_model = False
+        if isinstance(payload_raw, str) and payload_raw:
+            try:
+                p_obj = json.loads(payload_raw)
+                if isinstance(p_obj, dict) and p_obj.get("model_used"):
+                    is_model = True
+            except ValueError:
+                pass
+        elif isinstance(payload_raw, dict) and payload_raw.get("model_used"):
+            is_model = True
+        if not is_model and "model" not in actor:
+            zero_model_events += 1
+        if etype == "nudge":
+            nudges_sent += 1
+        elif etype == "stale_escalated":
+            escalated_count += 1
+        elif etype == "done" and ts is not None:
+            prev = done_in_win.get(pid)
+            if prev is None or ts < prev:
+                done_in_win[pid] = ts
+
+    for pid, st in state_by_id.items():
+        if st == "done" and pid not in done_in_win:
+            u = updated_by_id.get(pid)
+            if win.contains(u):
+                done_in_win[pid] = u
+
+    on_time_with_due = 0
+    on_time_closed = 0
+    resolved_without_ceo = 0
+    for pid, done_ts in done_in_win.items():
+        due = due_by_id.get(pid)
+        if due is not None:
+            on_time_with_due += 1
+            if done_ts <= due:
+                on_time_closed += 1
+        if pid in nudged_ids and pid not in escalated_ids and state_by_id.get(pid) != "waiting_ceo":
+            resolved_without_ceo += 1
+
+    on_time_rate_pct = round((on_time_closed / on_time_with_due) * 100.0, 1) if on_time_with_due > 0 else None
+    zero_model_pct = round((zero_model_events / total_events_in_win) * 100.0, 1) if total_events_in_win > 0 else None
+    return {
+        "orders_tracked": orders_tracked,
+        "active_total": active_total,
+        "closed_in_window": len(done_in_win),
+        "on_time_closed": on_time_closed,
+        "on_time_with_due": on_time_with_due,
+        "on_time_rate_pct": on_time_rate_pct,
+        "nudges_sent": nudges_sent,
+        "resolved_without_ceo": resolved_without_ceo,
+        "escalated_count": escalated_count,
+        "overdue_count": overdue_count,
+        "stale_escalated_open": stale_escalated_open,
+        "total_events": total_events_in_win,
+        "zero_model_events": zero_model_events,
+        "zero_model_pct": zero_model_pct,
+    }
+
+
+def fetch_pm_metrics(win: Window) -> dict:
+    """Read-only fetch of pm_tasks + pm_events from the org hub for PM-20261227-112."""
+    from lib import db
+
+    try:
+        with db.get_conn(readonly=True) as conn:
+            tasks = [dict(r) for r in conn.execute(
+                "SELECT pm_id, state, due_at, created_at, updated_at FROM pm_tasks"
+            ).fetchall()]
+            events = [dict(r) for r in conn.execute(
+                "SELECT pm_id, actor, event_type, payload_json, created_at FROM pm_events"
+            ).fetchall()]
+    except Exception as exc:
+        raise SourceMissing(f"pm_tasks/pm_events อ่านไม่ได้: {type(exc).__name__}") from exc
+    return pm_metrics_summary(tasks, events, win)
+
+
 def fetch_hub(win: Window) -> tuple[list[dict], list[dict]]:
     """Tasks created in `win` (a day of slack each side, filtered exactly in Python) and their status events."""
     from lib import db
@@ -969,6 +1095,7 @@ def collect(win: Window, host: str, *, org: bool, now: datetime | None = None,
         run("router_off", lambda: fetch_router_off(win))
         run("quota", lambda: quota_usage(QUOTA_HISTORY, win))
         run("hub_tasks", lambda: hub_tasks_summary(*fetch_hub(win), win))
+        run("pm_metrics", lambda: fetch_pm_metrics(win))
         run("jules_github", lambda: jules_github(jules_repos(), win, run=_gh))
         run("openrouter", lambda: openrouter_balance(OPENROUTER_BALANCE, win))
     run("transcripts", transcripts)
@@ -1363,6 +1490,32 @@ def build_rows(rows: dict[str, dict], win: Window, hosts: Iterable[str], plans: 
         basis = "เฉลี่ย 2 bucket" if len(buckets) > 1 else ""
         c[f"usd_per_pct_{prov}"] = _cell(round(usd_win / pct, 2) if pct > 0 else None, "estimate",
                                          f"${usd_win:.2f} ต่อช่วงนี้ ÷ {pct:.1f}% {basis}".strip())
+
+    pm = _org_src(rows, "pm_metrics")
+    if pm is not None:
+        c["pm_orders_tracked"] = _cell(pm["orders_tracked"], "measured",
+                                       f"ปิด {pm['closed_in_window']} · คงค้าง {pm['active_total']}")
+        c["pm_on_time_rate_pct"] = (
+            _cell(pm["on_time_rate_pct"], "measured", f"{pm['on_time_closed']}/{pm['on_time_with_due']} งานที่มีกำหนด")
+            if pm.get("on_time_rate_pct") is not None
+            else _none("ไม่มีงานปิดที่มี due_at ในช่วงนี้")
+        )
+        c["pm_nudges_vs_resolved"] = _cell(
+            f"{pm['nudges_sent']}/{pm['resolved_without_ceo']}", "measured",
+            f"ส่ง nudge / ปิดได้เองไม่ถึง CEO · escalate {pm['escalated_count']}",
+        )
+        c["pm_overdue_stale"] = _cell(
+            f"{pm['overdue_count']}/{pm['stale_escalated_open']}", "measured",
+            "เลยกำหนด / stale_escalated",
+        )
+        c["pm_zero_model_pct"] = (
+            _cell(pm["zero_model_pct"], "measured", f"{pm['zero_model_events']}/{pm['total_events']} events")
+            if pm.get("zero_model_pct") is not None
+            else _none("ไม่มี pm_events ในช่วงนี้")
+        )
+    else:
+        for k in ("pm_orders_tracked", "pm_on_time_rate_pct", "pm_nudges_vs_resolved", "pm_overdue_stale", "pm_zero_model_pct"):
+            c[k] = _none(_org_missing(rows, "pm_metrics"))
     return c
 
 
@@ -1407,10 +1560,15 @@ ROW_ORDER = (
     ("ความคุ้ม", "$ ต่อ 1% (OpenAI)", "usd_per_pct_openai"),
     ("ความคุ้ม", "$ ต่อ 1% (Google)", "usd_per_pct_google"),
     ("ความคุ้ม", "งานพัง/แก้ซ้ำ ต่อ runner", "redo"),
+    ("PM", "ออเดอร์ที่ติดตาม (pm_tasks)", "pm_orders_tracked"),
+    ("PM", "อัตราปิดตรงกำหนด %", "pm_on_time_rate_pct"),
+    ("PM", "nudge ที่ส่ง / ปิดได้เองไม่ถึง CEO", "pm_nudges_vs_resolved"),
+    ("PM", "งานค้างเลยกำหนด / stale_escalated", "pm_overdue_stale"),
+    ("PM", "event แบบ zero-model %", "pm_zero_model_pct"),
 )
 COUNT_ROWS = {"tasks_claude", "claude_pinned", "tasks_unrouted", "haiku_messages", "tasks_codex", "codex_sessions",
               "tasks_agy", "agy_browse_calls", "jules_prs", "jules_sessions", "jev_calls", "bl_episodes",
-              "agent_calls", "agent_calls_unrouted", "router_off"}
+              "agent_calls", "agent_calls_unrouted", "router_off", "pm_orders_tracked"}
 
 
 def _fmt(v) -> str:
