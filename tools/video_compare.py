@@ -179,21 +179,144 @@ def align_cuts(
 
 
 def _safe_pearson(a: np.ndarray, b: np.ndarray) -> float:
-    af = a.astype(np.float64).ravel()
-    bf = b.astype(np.float64).ravel()
+    """Fast float32 Pearson correlation (zero float64 promotion)."""
+    af = a.astype(np.float32, copy=False).ravel()
+    bf = b.astype(np.float32, copy=False).ravel()
     if af.size < 2:
         return 1.0
-    sa, sb = float(af.std()), float(bf.std())
-    if sa < 1e-6 and sb < 1e-6:
-        return 1.0 if float(np.mean(np.abs(af - bf))) < 1.0 else 0.0
-    if sa < 1e-6 or sb < 1e-6:
+    ma = float(af.mean())
+    mb = float(bf.mean())
+    da = af - ma
+    db = bf - mb
+    va = float(np.dot(da, da))
+    vb = float(np.dot(db, db))
+    n = float(af.size)
+    sa = math.sqrt(max(0.0, va / n))
+    sb = math.sqrt(max(0.0, vb / n))
+    if sa < 1e-5 and sb < 1e-5:
+        return 1.0 if abs(ma - mb) < 1.0 else 0.0
+    if sa < 1e-5 or sb < 1e-5:
         return 0.0
-    return float(np.corrcoef(af, bf)[0, 1])
+    denom = math.sqrt(va * vb)
+    return float(np.clip(float(np.dot(da, db)) / denom, -1.0, 1.0)) if denom > 0.0 else 0.0
+
+
+def _read_exact(stream: Any, nbytes: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < nbytes:
+        chunk = stream.read(nbytes - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _open_ffmpeg_raw_pipe(path: Path, *, fps: float, tw: int, th: int) -> subprocess.Popen:
+    return subprocess.Popen(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
+            "-protocol_whitelist", "file,pipe", "-i", str(path),
+            "-vf", f"fps={fps:.4f},scale={tw}:{th}:flags=area",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _stream_pair_metrics(
+    orig: Path,
+    rebuild: Path,
+    *,
+    stream_fps: float = 30.0,
+    sample_fps: float = 10.0,
+    tw: int = 180,
+    th: int = 320,
+    chunk_frames: int = 64,
+    detect_cuts: bool = True,
+    cut_thresh: float = 28.0,
+    min_gap_s: float = 0.25,
+) -> tuple[list[dict[str, Any]], list[float], list[float]]:
+    """Lockstep two-pipe ffmpeg streaming pass in float32 chunks (<120 MB RSS).
+
+    Detects hard cuts at native stream_fps AND computes full visual similarity / edge /
+    band metrics at sample_fps in ONE decode pass per video.
+    """
+    frame_bytes = tw * th * 3
+    stride = max(1, int(round(stream_fps / max(0.5, sample_fps))))
+    min_gap_frames = max(1, int(round(min_gap_s * stream_fps)))
+    last_o_cut = -min_gap_frames
+    last_r_cut = -min_gap_frames
+    prev_o_gray: np.ndarray | None = None
+    prev_r_gray: np.ndarray | None = None
+    o_cuts: list[float] = []
+    r_cuts: list[float] = []
+    per_sample: list[dict[str, Any]] = []
+
+    p_o = _open_ffmpeg_raw_pipe(orig, fps=stream_fps, tw=tw, th=th)
+    p_r = _open_ffmpeg_raw_pipe(rebuild, fps=stream_fps, tw=tw, th=th)
+    fidx = 0
+    try:
+        assert p_o.stdout is not None and p_r.stdout is not None
+        batch_bytes = frame_bytes * max(1, chunk_frames)
+        while True:
+            raw_o = _read_exact(p_o.stdout, batch_bytes)
+            raw_r = _read_exact(p_r.stdout, batch_bytes)
+            n_o = len(raw_o) // frame_bytes
+            n_r = len(raw_r) // frame_bytes
+            n = min(n_o, n_r)
+            if n == 0:
+                break
+            o_chunk = np.frombuffer(raw_o, dtype=np.uint8, count=n * frame_bytes).reshape(n, th, tw, 3)
+            r_chunk = np.frombuffer(raw_r, dtype=np.uint8, count=n * frame_bytes).reshape(n, th, tw, 3)
+            for i in range(n):
+                idx = fidx + i
+                t_s = idx / stream_fps
+                ofr = o_chunk[i]
+                rfr = r_chunk[i]
+                if detect_cuts:
+                    og_cut = (
+                        0.299 * ofr[::2, ::2, 0].astype(np.float32)
+                        + 0.587 * ofr[::2, ::2, 1].astype(np.float32)
+                        + 0.114 * ofr[::2, ::2, 2].astype(np.float32)
+                    )
+                    rg_cut = (
+                        0.299 * rfr[::2, ::2, 0].astype(np.float32)
+                        + 0.587 * rfr[::2, ::2, 1].astype(np.float32)
+                        + 0.114 * rfr[::2, ::2, 2].astype(np.float32)
+                    )
+                    if prev_o_gray is not None and (idx - last_o_cut) >= min_gap_frames:
+                        if float(np.mean(np.abs(og_cut - prev_o_gray))) >= cut_thresh:
+                            o_cuts.append(round(t_s, 3))
+                            last_o_cut = idx
+                    if prev_r_gray is not None and (idx - last_r_cut) >= min_gap_frames:
+                        if float(np.mean(np.abs(rg_cut - prev_r_gray))) >= cut_thresh:
+                            r_cuts.append(round(t_s, 3))
+                            last_r_cut = idx
+                    prev_o_gray = og_cut
+                    prev_r_gray = rg_cut
+                if idx % stride == 0:
+                    m = _frame_metrics(ofr, rfr)
+                    m["t_s"] = round(t_s, 3)
+                    m["frame_30fps"] = int(round(t_s * 30.0))
+                    per_sample.append(m)
+            fidx += n
+    finally:
+        for p in (p_o, p_r):
+            try:
+                if p.stdout is not None:
+                    p.stdout.close()
+                p.terminate()
+                p.wait(timeout=5)
+            except Exception:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+    return per_sample, o_cuts, r_cuts
 
 
 def _frame_metrics(orig_rgb: np.ndarray, reb_rgb: np.ndarray) -> dict[str, Any]:
-    import cv2
-
     diff = np.abs(orig_rgb.astype(np.float32) - reb_rgb.astype(np.float32))
     l1 = float(diff.mean() / 255.0)
     h = orig_rgb.shape[0]
@@ -204,12 +327,15 @@ def _frame_metrics(orig_rgb: np.ndarray, reb_rgb: np.ndarray) -> dict[str, Any]:
     bands = {"upper": up, "middle": mid, "lower": low}
     dom = max(bands, key=bands.get)
 
-    og = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2GRAY)
-    rg = cv2.cvtColor(reb_rgb, cv2.COLOR_RGB2GRAY)
+    # Pure float32 luminance & finite-difference |dx|+|dy| edge magnitude (zero cv2 dep, <5 MB RAM).
+    of = orig_rgb.astype(np.float32)
+    rf = reb_rgb.astype(np.float32)
+    og = 0.299 * of[:, :, 0] + 0.587 * of[:, :, 1] + 0.114 * of[:, :, 2]
+    rg = 0.299 * rf[:, :, 0] + 0.587 * rf[:, :, 1] + 0.114 * rf[:, :, 2]
     luma_corr = _safe_pearson(og, rg)
 
-    oe = np.hypot(cv2.Sobel(og, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(og, cv2.CV_32F, 0, 1, ksize=3))
-    re_ = np.hypot(cv2.Sobel(rg, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(rg, cv2.CV_32F, 0, 1, ksize=3))
+    oe = np.abs(og[:-1, 1:] - og[:-1, :-1]) + np.abs(og[1:, :-1] - og[:-1, :-1])
+    re_ = np.abs(rg[:-1, 1:] - rg[:-1, :-1]) + np.abs(rg[1:, :-1] - rg[:-1, :-1])
     edge_corr = _safe_pearson(oe, re_)
     return {
         "l1_diff": l1,
@@ -375,9 +501,10 @@ def _heatmap_rgb(orig_rgb: np.ndarray, reb_rgb: np.ndarray) -> np.ndarray:
 
 
 def _render_overview_sheet(
-    orig_path: Path,
-    reb_path: Path,
+    orig_frames: list[np.ndarray],
+    reb_frames: list[np.ndarray],
     per_shot: list[dict[str, Any]],
+    mids: list[float],
     out_path: Path,
     *,
     tw: int = 216,
@@ -386,9 +513,6 @@ def _render_overview_sheet(
     from PIL import Image, ImageDraw, ImageFont
 
     shots = per_shot[:40]
-    mids = [0.5 * (s["start_s"] + s["end_s"]) for s in shots]
-    o_frames = _read_sampled_frames(orig_path, mids, tw, th)
-    r_frames = _read_sampled_frames(reb_path, mids, tw, th)
     fnt = ImageFont.load_default()
     pad, lbl_h = 8, 22
     cols = 3  # ORIG | REBUILD | HEATMAP
@@ -396,7 +520,7 @@ def _render_overview_sheet(
     row_h = lbl_h + th + pad
     canvas = Image.new("RGB", (row_w + 2 * pad, len(shots) * (row_h + pad) + pad), (18, 18, 22))
     dr = ImageDraw.Draw(canvas)
-    for i, (sh, ofr, rfr) in enumerate(zip(shots, o_frames, r_frames)):
+    for i, (sh, ofr, rfr) in enumerate(zip(shots, orig_frames, reb_frames)):
         oy = pad + i * (row_h + pad)
         t_mid = mids[i]
         fr30 = int(round(t_mid * 30.0))
@@ -417,13 +541,14 @@ def _render_overview_sheet(
 
 
 def _render_worst_strips_sheet(
-    orig_path: Path,
-    reb_path: Path,
+    o_all: list[np.ndarray],
+    r_all: list[np.ndarray],
     worst_moments: list[dict[str, Any]],
-    duration_s: float,
+    all_ts: list[float],
+    slices: list[tuple[int, int]],
+    offsets: list[float],
     out_path: Path,
     *,
-    strip_fps: float = 10.0,
     tw: int = 126,
     th: int = 224,
 ) -> Path:
@@ -436,18 +561,6 @@ def _render_worst_strips_sheet(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         im.save(out_path, quality=85)
         return out_path
-
-    step = 1.0 / max(1.0, strip_fps)
-    offsets = [round(-0.5 + i * step, 4) for i in range(int(round(1.0 / step)) + 1)]
-    all_ts: list[float] = []
-    slices: list[tuple[int, int]] = []
-    for wm in moments:
-        s0 = len(all_ts)
-        for off in offsets:
-            all_ts.append(max(0.0, min(max(0.0, duration_s - 0.03), wm["t_s"] + off)))
-        slices.append((s0, len(all_ts)))
-    o_all = _read_sampled_frames(orig_path, all_ts, tw, th)
-    r_all = _read_sampled_frames(reb_path, all_ts, tw, th)
 
     fnt = ImageFont.load_default()
     pad, lbl_h = 6, 20
@@ -479,6 +592,121 @@ def _render_worst_strips_sheet(
     return out_path
 
 
+SKILL_AB_COLUMNS = (
+    "ts", "clip_id", "channel", "skill_name", "skill_version", "arm", "round",
+    "visual_similarity_pct", "visual_error_pct", "cut_match_pct", "edge_corr",
+    "worst_moment_min_sim_pct", "lufs_diff_db", "gate_passed", "compare_json_path",
+)
+
+
+def evaluate_quality_gate(
+    *,
+    visual_similarity_pct: float,
+    orig_cuts: int,
+    matched_cuts: int,
+    edge_corr: float,
+    worst_moment_min_sim_pct: float,
+    round_num: int = 1,
+    max_rounds: int = 3,
+    target_similarity: float = 95.0,
+) -> dict[str, Any]:
+    """Anti-gaming 3-round self-audit gate (CEO Q-20261228-0827-2937)."""
+    sim = round(float(visual_similarity_pct), 2)
+    err = round(100.0 - sim, 2)
+    cut_pct = round(100.0 * matched_cuts / orig_cuts, 2) if orig_cuts > 0 else 100.0
+    ec = round(float(edge_corr), 4)
+    worst_sim = round(float(worst_moment_min_sim_pct), 2)
+
+    check_sim = sim >= float(target_similarity)
+    check_cut = (orig_cuts < 3) or (cut_pct >= 80.0)
+    check_edge = ec >= 0.55
+    check_worst = worst_sim >= 75.0
+    passed = bool(check_sim and check_cut and check_edge and check_worst)
+
+    if passed:
+        next_action = "PASS_SHIP"
+    elif round_num < max_rounds:
+        next_action = "FIX_NEXT_ROUND"
+    else:
+        next_action = "STOP_MAX_3_ROUNDS_ESCALATE_SKILL"
+
+    return {
+        "round": int(round_num),
+        "max_rounds": int(max_rounds),
+        "target_similarity": round(float(target_similarity), 2),
+        "visual_similarity_pct": sim,
+        "visual_error_pct": err,
+        "orig_cuts": int(orig_cuts),
+        "matched_cuts": int(matched_cuts),
+        "cut_match_pct": cut_pct,
+        "edge_corr": ec,
+        "worst_moment_min_sim_pct": worst_sim,
+        "floors": {
+            "visual_similarity_pct": round(float(target_similarity), 2),
+            "cut_match_pct": 80.0,
+            "edge_corr": 0.55,
+            "worst_moment_min_sim_pct": 75.0,
+        },
+        "checks": {
+            "visual_similarity_pct": check_sim,
+            "cut_match_pct": check_cut,
+            "edge_corr": check_edge,
+            "worst_moment_min_sim_pct": check_worst,
+        },
+        "gate_passed": passed,
+        "next_action": next_action,
+    }
+
+
+def _append_skill_ab_csv(
+    csv_path: Path,
+    *,
+    clip_id: str,
+    channel: str,
+    skill_name: str,
+    skill_version: str,
+    arm: str,
+    gate: dict[str, Any],
+    lufs_diff_db: Any,
+    compare_json_path: Path,
+) -> Path:
+    import csv
+    import datetime as dt
+    import io
+    import os
+
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = csv_path.read_text(encoding="utf-8") if csv_path.is_file() else ""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    if not existing.strip():
+        writer.writerow(SKILL_AB_COLUMNS)
+    ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    lufs_val = "" if lufs_diff_db in (None, "not measured") else lufs_diff_db
+    writer.writerow([
+        ts,
+        clip_id,
+        channel,
+        skill_name,
+        skill_version,
+        arm,
+        gate["round"],
+        gate["visual_similarity_pct"],
+        gate["visual_error_pct"],
+        gate["cut_match_pct"],
+        gate["edge_corr"],
+        gate["worst_moment_min_sim_pct"],
+        lufs_val,
+        str(bool(gate["gate_passed"])).lower(),
+        str(compare_json_path),
+    ])
+    tmp = csv_path.with_suffix(csv_path.suffix + ".tmp")
+    prefix = existing if (not existing or existing.endswith("\n")) else (existing + "\n")
+    tmp.write_text(prefix + buf.getvalue(), encoding="utf-8")
+    os.replace(tmp, csv_path)
+    return csv_path
+
+
 def render_compare_report_md(report: dict[str, Any]) -> str:
     op = report["orig_probe"]
     rp = report["rebuild_probe"]
@@ -499,6 +727,25 @@ def render_compare_report_md(report: dict[str, Any]) -> str:
         f"| Loudness LUFS (orig / rebuild / diff) | `{ad['orig_lufs']}` / `{ad['rebuild_lufs']}` / `{ad['lufs_diff']}` |",
         f"| Audio missing / extra bursts (>=10 dB) | `{len(ad['missing_bursts'])}` missing / `{len(ad['extra_bursts'])}` extra |",
         "",
+    ]
+    qg = report.get("quality_gate")
+    if isinstance(qg, dict):
+        fl = qg["floors"]
+        ck = qg["checks"]
+        cut_floor_lbl = f"`>={fl['cut_match_pct']:.1f}%`" if qg["orig_cuts"] >= 3 else "`n/a (<3 cuts)`"
+        lines += [
+            f"## Self-Audit Gate (Round {qg['round']}/{qg['max_rounds']})",
+            "| Metric | Value | Floor | Pass |",
+            "| --- | --- | --- | --- |",
+            f"| `visual_similarity_pct` | `{qg['visual_similarity_pct']:.2f}%` (err `{qg['visual_error_pct']:.2f}%`) | `>={fl['visual_similarity_pct']:.2f}%` | `{'PASS' if ck['visual_similarity_pct'] else 'FAIL'}` |",
+            f"| `cut_match_pct` | `{qg['cut_match_pct']:.2f}%` (`{qg['matched_cuts']}/{qg['orig_cuts']}`) | {cut_floor_lbl} | `{'PASS' if ck['cut_match_pct'] else 'FAIL'}` |",
+            f"| `edge_corr` | `{qg['edge_corr']:.4f}` | `>={fl['edge_corr']:.2f}` | `{'PASS' if ck['edge_corr'] else 'FAIL'}` |",
+            f"| `worst_moment_min_sim_pct` | `{qg['worst_moment_min_sim_pct']:.2f}%` | `>={fl['worst_moment_min_sim_pct']:.2f}%` | `{'PASS' if ck['worst_moment_min_sim_pct'] else 'FAIL'}` |",
+            f"",
+            f"- **gate_passed:** `{qg['gate_passed']}` · **next_action:** `{qg['next_action']}`",
+            "",
+        ]
+    lines += [
         "## Sheets for Eye Inspection",
         "- `sheets/side_by_side_overview.jpg` — shot midpoints: `ORIG | REBUILD | ABS-DIFF HEATMAP` (with 10% left ruler)",
         "- `sheets/worst_moments_strips.jpg` — frame-by-frame (+/-0.5s) `ORIG vs REBUILD` at top worst diff moments",
@@ -544,29 +791,39 @@ def compare_videos(
     strip_fps: float = 10.0,
     max_worst: int = 8,
     write_sheets: bool = True,
+    round_num: int = 1,
+    max_rounds: int = 3,
+    target_similarity: float = 95.0,
+    clip_id: str | None = None,
+    channel: str = "external",
+    skill_name: str = "",
+    skill_version: str = "",
+    arm: str = "",
+    skill_ab_csv: Path | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     op = probe_video(orig)
     rp = probe_video(rebuild)
     dur = min(op["duration_s"], rp["duration_s"]) if (op["duration_s"] > 0 and rp["duration_s"] > 0) else max(op["duration_s"], rp["duration_s"])
-    orig_cuts = _load_cuts_json(cuts_json, clip_id=orig.stem)
-    if orig_cuts is None:
-        orig_cuts = detect_hard_cuts_fast(orig)
-    reb_cuts = detect_hard_cuts_fast(rebuild)
+    stream_fps = float(op["fps"]) if (1.0 <= float(op["fps"]) <= 30.0) else 30.0
+    preset_orig_cuts = _load_cuts_json(cuts_json, clip_id=orig.stem)
+
+    # Single lockstep two-pipe streaming pass (180x320 rgb24 float32 chunks, <120 MB RSS).
+    per_sample, det_o_cuts, det_r_cuts = _stream_pair_metrics(
+        orig,
+        rebuild,
+        stream_fps=stream_fps,
+        sample_fps=sample_fps,
+        tw=180,
+        th=320,
+        chunk_frames=64,
+        detect_cuts=True,
+    )
+    if not per_sample:
+        raise RuntimeError(f"no frames streamed from {orig} / {rebuild}")
+    orig_cuts = preset_orig_cuts if preset_orig_cuts is not None else det_o_cuts
+    reb_cuts = det_r_cuts
     cut_align = align_cuts(orig_cuts, reb_cuts, tol_s=0.5, ref_fps=30.0)
-
-    n_samples = max(1, int(math.floor(dur * sample_fps)))
-    sample_times = [min(max(0.0, dur - 0.03), i / sample_fps) for i in range(n_samples)]
-    tw, th = 216, 384
-    o_frames = _read_sampled_frames(orig, sample_times, tw, th)
-    r_frames = _read_sampled_frames(rebuild, sample_times, tw, th)
-
-    per_sample: list[dict[str, Any]] = []
-    for ts, ofr, rfr in zip(sample_times, o_frames, r_frames):
-        m = _frame_metrics(ofr, rfr)
-        m["t_s"] = round(ts, 3)
-        m["frame_30fps"] = int(round(ts * 30.0))
-        per_sample.append(m)
 
     # Per-second aggregation
     by_sec: dict[int, list[dict[str, Any]]] = {}
@@ -634,28 +891,67 @@ def compare_videos(
 
     sheets_written: dict[str, str] = {}
     if write_sheets:
+        import cv2
+
         sheets_dir = out_dir / "sheets"
-        ov = _render_overview_sheet(orig, rebuild, per_shot, sheets_dir / "side_by_side_overview.jpg")
-        ws = _render_worst_strips_sheet(orig, rebuild, worst, dur, sheets_dir / "worst_moments_strips.jpg", strip_fps=strip_fps)
+        ov_shots = per_shot[:40]
+        mids = [0.5 * (s["start_s"] + s["end_s"]) for s in ov_shots]
+        wm_list = worst[:8]
+        step = 1.0 / max(1.0, strip_fps)
+        offsets = [round(-0.5 + i * step, 4) for i in range(int(round(1.0 / step)) + 1)]
+        strip_ts: list[float] = []
+        slices: list[tuple[int, int]] = []
+        for wm in wm_list:
+            s0 = len(strip_ts)
+            for off in offsets:
+                strip_ts.append(max(0.0, min(max(0.0, dur - 0.03), wm["t_s"] + off)))
+            slices.append((s0, len(strip_ts)))
+        # ONE sequential pass per video extracts both overview midpoints and worst-moment strips.
+        combined_ts = mids + strip_ts
+        o_comb = _read_sampled_frames(orig, combined_ts, 216, 384)
+        r_comb = _read_sampled_frames(rebuild, combined_ts, 216, 384)
+        n_m = len(mids)
+        o_ov, r_ov = o_comb[:n_m], r_comb[:n_m]
+        o_st = [cv2.resize(f, (126, 224), interpolation=cv2.INTER_AREA) for f in o_comb[n_m:]]
+        r_st = [cv2.resize(f, (126, 224), interpolation=cv2.INTER_AREA) for f in r_comb[n_m:]]
+        ov = _render_overview_sheet(o_ov, r_ov, ov_shots, mids, sheets_dir / "side_by_side_overview.jpg")
+        ws = _render_worst_strips_sheet(o_st, r_st, wm_list, strip_ts, slices, offsets, sheets_dir / "worst_moments_strips.jpg")
         sheets_written = {"overview": str(ov), "worst_strips": str(ws)}
 
     up_mean = float(np.mean([x["upper_diff"] for x in per_sample]))
     md_mean = float(np.mean([x["middle_diff"] for x in per_sample]))
     lo_mean = float(np.mean([x["lower_diff"] for x in per_sample]))
+    overall_sim = round(float(np.mean([x["similarity_pct"] for x in per_sample])), 2)
+    overall_edge = round(float(np.mean([x["edge_corr"] for x in per_sample])), 4)
+    worst_sec_sim = round(min(x["similarity_pct"] for x in per_second), 2) if per_second else overall_sim
+    quality_gate = evaluate_quality_gate(
+        visual_similarity_pct=overall_sim,
+        orig_cuts=int(cut_align["orig_count"]),
+        matched_cuts=int(cut_align["matched_count"]),
+        edge_corr=overall_edge,
+        worst_moment_min_sim_pct=worst_sec_sim,
+        round_num=round_num,
+        max_rounds=max_rounds,
+        target_similarity=target_similarity,
+    )
+    eff_clip_id = (clip_id or orig.stem).strip() or orig.stem
     dur_diff_s = rp["duration_s"] - op["duration_s"]
     report: dict[str, Any] = {
         "schema_version": "r2.compare.v1",
+        "clip_id": eff_clip_id,
+        "channel": channel,
         "orig_probe": op,
         "rebuild_probe": rp,
         "duration_diff_s": round(dur_diff_s, 4),
         "duration_diff_frames_30fps": round(dur_diff_s * 30.0, 2),
         "cut_alignment": cut_align,
+        "quality_gate": quality_gate,
         "visual_diff": {
             "sample_fps": sample_fps,
             "sample_count": len(per_sample),
-            "overall_similarity_pct": round(float(np.mean([x["similarity_pct"] for x in per_sample])), 2),
+            "overall_similarity_pct": overall_sim,
             "overall_luma_corr": round(float(np.mean([x["luma_corr"] for x in per_sample])), 4),
-            "overall_edge_corr": round(float(np.mean([x["edge_corr"] for x in per_sample])), 4),
+            "overall_edge_corr": overall_edge,
             "band_similarity_pct": {
                 "upper": round(100.0 * (1.0 - up_mean), 2),
                 "middle": round(100.0 * (1.0 - md_mean), 2),
@@ -668,8 +964,21 @@ def compare_videos(
         "audio_diff": audio_diff,
         "sheets": sheets_written,
     }
-    (out_dir / "compare.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    compare_json_path = out_dir / "compare.json"
+    compare_json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (out_dir / "COMPARE-REPORT.md").write_text(render_compare_report_md(report), encoding="utf-8")
+    if skill_ab_csv is not None:
+        _append_skill_ab_csv(
+            skill_ab_csv,
+            clip_id=eff_clip_id,
+            channel=channel,
+            skill_name=skill_name,
+            skill_version=skill_version,
+            arm=arm,
+            gate=quality_gate,
+            lufs_diff_db=audio_diff.get("lufs_diff"),
+            compare_json_path=compare_json_path,
+        )
     return report
 
 
@@ -683,6 +992,15 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--strip-fps", type=float, default=10.0)
     ap.add_argument("--max-worst", type=int, default=8)
     ap.add_argument("--no-sheets", action="store_true")
+    ap.add_argument("--round", dest="round_num", type=int, choices=(1, 2, 3), default=1)
+    ap.add_argument("--max-rounds", type=int, default=3)
+    ap.add_argument("--target-similarity", type=float, default=95.0)
+    ap.add_argument("--clip-id", default=None)
+    ap.add_argument("--channel", default="external")
+    ap.add_argument("--skill-name", default="")
+    ap.add_argument("--skill-version", default="")
+    ap.add_argument("--arm", default="")
+    ap.add_argument("--skill-ab-csv", type=Path, default=None)
     args = ap.parse_args(argv)
     rep = compare_videos(
         args.orig, args.rebuild, args.out,
@@ -691,12 +1009,23 @@ def _cli(argv: list[str] | None = None) -> int:
         strip_fps=args.strip_fps,
         max_worst=args.max_worst,
         write_sheets=not args.no_sheets,
+        round_num=args.round_num,
+        max_rounds=args.max_rounds,
+        target_similarity=args.target_similarity,
+        clip_id=args.clip_id,
+        channel=args.channel,
+        skill_name=args.skill_name,
+        skill_version=args.skill_version,
+        arm=args.arm,
+        skill_ab_csv=args.skill_ab_csv,
     )
     print(json.dumps({
         "overall_similarity_pct": rep["visual_diff"]["overall_similarity_pct"],
         "band_similarity_pct": rep["visual_diff"]["band_similarity_pct"],
         "cut_median_offset_frames": rep["cut_alignment"]["median_offset_frames"],
         "missing_audio_bursts": len(rep["audio_diff"]["missing_bursts"]),
+        "gate_passed": rep["quality_gate"]["gate_passed"],
+        "next_action": rep["quality_gate"]["next_action"],
         "out": str(args.out),
     }))
     return 0
