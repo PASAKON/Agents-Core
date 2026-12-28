@@ -11,7 +11,7 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from lib import config, mesh
+from lib import capacity, config, mesh
 from tools import node_dispatch
 
 HOSTS = ("contabo", "winbox", "mac")
@@ -100,7 +100,22 @@ def probe(host: str, timeout: int = 10) -> dict:
 
 def collect() -> list[dict]:
     with ThreadPoolExecutor(max_workers=3) as pool:
-        return list(pool.map(probe, HOSTS))
+        rows = list(pool.map(probe, HOSTS))
+    try:
+        caps = capacity.count_running(HOSTS)
+    except Exception as exc:  # noqa: BLE001 -- keep probe output working with explicit unknown
+        caps = {
+            h: {
+                "host": h, "task_workers": None, "ph_rooms": None, "shadow_tabs": None,
+                "clevel_rooms": None, "pm_rooms": None, "asleep_rooms": 0, "unknown_rooms": 0,
+                "timer_jobs": None, "slots_used": None, "complete": False, "unknown": True,
+                "errors": [f"capacity_error:{type(exc).__name__}"],
+            }
+            for h in HOSTS
+        }
+    for row in rows:
+        row["capacity"] = caps.get(row["name"])
+    return rows
 
 
 def main(argv=None) -> int:
@@ -117,9 +132,10 @@ def main(argv=None) -> int:
             missing = f' · missing: {", ".join(row["missing"])}' if row["missing"] else ""
             ram = row["ram_free_gb"]
             ram = "unknown" if ram is None else f"{ram:.2f}"
+            cap_txt = f' · {capacity.format_compact(row.get("capacity"))}' if "capacity" in row else ""
             print(f'{row["name"]} · {"online" if row["online"] else "offline"} · '
                   f'{usage} · {row["running"] if row["running"] is not None else "?"}/'
-                  f'{row["max_workers"]} · ram_free_gb={ram}{missing}')
+                  f'{row["max_workers"]} · ram_free_gb={ram}{cap_txt}{missing}')
     return 0
 
 

@@ -1,0 +1,379 @@
+"""Honest per-host running-work count, overlap checks, and fixed host guards (ORG-283133 S4).
+
+Uses S1's `lib.presence.snapshot()` for all room states (never writes a second room resolver)
+and `lib.proc.pid_alive()` for task worker PIDs (never calls `os.kill`).
+
+Counting rules:
+  - Worker-slot consumers: `task_workers` + `ph_rooms` + `shadow_tabs` + `timer_jobs`.
+  - Shadow tabs count on their REMOTE host (`record.host`), never on Contabo.
+  - `clevel_rooms` and `pm_rooms` are reported for visibility and NEVER consume a worker slot.
+  - `asleep_rooms` and `unknown_rooms` consume NO worker slot.
+  - An unreadable source sets `unknown=True` and `slots_used=None` (never reported as 0).
+
+Overlap & fixed host rules:
+  - Disjoint jobs may run together; overlapping `touches` paths or shared `leases` block.
+  - At most 1 render at a time on `mac` and 1 on `contabo`.
+  - No heavy CPU job on `contabo` during `06:25-06:45` Asia/Bangkok (CGO daily data pull).
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import subprocess
+import sys
+from typing import Any, Callable
+
+from lib import db, presence, proc, roles
+
+BKK = timezone(timedelta(hours=7))
+DEFAULT_HOSTS: tuple[str, ...] = ("contabo", "winbox", "mac")
+CGO_PULL_START_MIN = 6 * 60 + 25   # 06:25 TH
+CGO_PULL_END_MIN = 6 * 60 + 45     # 06:45 TH
+RENDER_HOSTS = frozenset({"mac", "contabo"})
+RENDER_KINDS = frozenset({"render", "edit"})
+HEAVY_CPU_KINDS = frozenset({"render", "edit", "heavy_cpu", "breakdown", "encode"})
+
+
+def _read_tasks_raw(
+    tasks_fn: Callable[[], list[dict[str, Any]]] | None,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    try:
+        if tasks_fn is not None:
+            rows = tasks_fn()
+        else:
+            rows = db.list_tasks(status="in_progress", limit=500)
+        return True, [r for r in (rows or []) if isinstance(r, dict)], ""
+    except Exception as exc:  # noqa: BLE001
+        return False, [], f"tasks_error:{type(exc).__name__}"
+
+
+def _read_timers_default(host: str) -> tuple[bool, list[dict[str, Any]], str]:
+    """Read running timer-triggered systemd services on Linux hosts only (read-only, bounded)."""
+    if sys.platform != "linux" or host != presence._self_host():
+        return True, [], ""
+    try:
+        t_res = subprocess.run(
+            ["systemctl", "list-timers", "--all", "--no-legend", "--plain"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if t_res.returncode != 0:
+            return False, [], f"timers_rc_{t_res.returncode}"
+        timer_units: set[str] = set()
+        for line in (t_res.stdout or "").splitlines():
+            parts = line.split()
+            for tok in parts:
+                if tok.endswith(".timer"):
+                    timer_units.add(tok[:-6] + ".service")
+                    break
+        if not timer_units:
+            return True, [], ""
+        s_res = subprocess.run(
+            ["systemctl", "list-units", "--type=service", "--state=activating,active", "--no-legend", "--plain"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if s_res.returncode != 0:
+            return False, [], f"timers_units_rc_{s_res.returncode}"
+        running: list[dict[str, Any]] = []
+        for line in (s_res.stdout or "").splitlines():
+            parts = line.split()
+            if parts and parts[0] in timer_units:
+                running.append({"id": parts[0], "host": host, "kind": "timer"})
+        return True, running, ""
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, [], f"timers_error:{type(exc).__name__}"
+
+
+def _read_timers_raw(
+    hosts: list[str],
+    timers_fn: Callable[[], list[dict[str, Any]] | None] | None,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    if timers_fn is not None:
+        try:
+            raw = timers_fn()
+        except Exception as exc:  # noqa: BLE001
+            return False, [], f"timers_error:{type(exc).__name__}"
+        if raw is None:
+            return False, [], "timers_unreadable"
+        return True, [r for r in raw if isinstance(r, dict)], ""
+    # Default read checks only the local Linux host; never fakes remote timer counts.
+    here = presence._self_host()
+    if here in hosts and sys.platform == "linux":
+        return _read_timers_default(here)
+    return True, [], ""
+
+
+def _pid_alive_safe(raw_pid: Any) -> bool:
+    if isinstance(raw_pid, bool) or raw_pid is None:
+        return False
+    try:
+        pid = int(raw_pid)
+    except (TypeError, ValueError):
+        return False
+    return pid > 0 and proc.pid_alive(pid)
+
+
+def _record_priority(rec: presence.PresenceRecord) -> int:
+    """Highest wins when deduping the same (role, sid) on one host."""
+    if rec.state == "live":
+        return 4 if rec.source != "paseo_shadow" else 3
+    if rec.state == "asleep":
+        return 2
+    if rec.state == "unknown":
+        return 1
+    return 0
+
+
+def count_running(
+    hosts: list[str] | tuple[str, ...] | None = None,
+    *,
+    now: datetime | None = None,
+    snap: dict[str, Any] | None = None,
+    tasks_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    timers_fn: Callable[[], list[dict[str, Any]] | None] | None = None,
+    pid_alive_fn: Callable[[Any], bool] | None = None,
+    hub_rows_fn: Callable[[], list[dict[str, Any]]] | None = None,
+    paseo_runner: Callable[[], list[dict[str, Any]] | None] | None = None,
+    shadow_rooms_fn: Callable[[], dict[str, dict[str, Any]]] | None = None,
+    session_status_fn: Callable[[], dict[str, str]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return honest per-host running-work counts keyed by host name."""
+    target_hosts = [str(h).strip().lower() for h in (hosts or DEFAULT_HOSTS) if str(h).strip()]
+    alive_check = pid_alive_fn or _pid_alive_safe
+    c_levels = frozenset(roles.c_level_roles())
+
+    if snap is None:
+        snap = presence.snapshot(
+            now=now,
+            hub_rows_fn=hub_rows_fn,
+            paseo_runner=paseo_runner,
+            shadow_rooms_fn=shadow_rooms_fn,
+            session_status_fn=session_status_fn,
+        )
+
+    hub_ok = bool(snap.get("hub_ok", False))
+    paseo_ok = bool(snap.get("paseo_ok", False))
+    hub_err = str(snap.get("hub_error") or "")
+    paseo_err = str(snap.get("paseo_error") or "")
+
+    tasks_ok, task_rows, tasks_err = _read_tasks_raw(tasks_fn)
+    timers_ok, timer_rows, timers_err = _read_timers_raw(target_hosts, timers_fn)
+
+    # Group deduplicated room records by (host, role, sid) so dual hub+paseo entries count once.
+    rooms_by_host: dict[str, dict[tuple[str, str], presence.PresenceRecord]] = {h: {} for h in target_hosts}
+    for rec in (snap.get("records") or []):
+        h = str(rec.host or "").strip().lower()
+        if h not in rooms_by_host:
+            continue
+        key = (rec.role, rec.sid)
+        prev = rooms_by_host[h].get(key)
+        if prev is None or _record_priority(rec) > _record_priority(prev):
+            rooms_by_host[h][key] = rec
+
+    out: dict[str, dict[str, Any]] = {}
+    for h in target_hosts:
+        errors: list[str] = []
+        if not tasks_ok:
+            errors.append(tasks_err or "tasks_unreadable")
+        if not hub_ok:
+            errors.append(hub_err or "hub_presence_unreadable")
+        if not paseo_ok:
+            errors.append(paseo_err or "paseo_presence_unreadable")
+        if not timers_ok:
+            errors.append(timers_err or "timers_unreadable")
+
+        tw_count: int | None = None
+        if tasks_ok:
+            tw_count = sum(
+                1 for t in task_rows
+                if str(t.get("host") or "").strip().lower() == h
+                and str(t.get("status") or "in_progress").strip().lower() == "in_progress"
+                and (t.get("pid") is None or alive_check(t.get("pid")))
+            )
+
+        tj_count: int | None = None
+        if timers_ok:
+            tj_count = sum(
+                1 for t in timer_rows
+                if str(t.get("host") or presence._self_host()).strip().lower() == h
+            )
+
+        ph_n = 0
+        sh_n = 0
+        cl_n = 0
+        pm_n = 0
+        asleep_n = 0
+        unknown_n = 0
+        for rec in rooms_by_host[h].values():
+            if rec.state == "asleep":
+                asleep_n += 1
+                continue
+            if rec.state == "unknown":
+                unknown_n += 1
+                continue
+            if rec.state != "live":
+                continue
+            if rec.source == "paseo_shadow":
+                sh_n += 1
+            elif rec.role == roles.PH_ROLE:
+                ph_n += 1
+            elif rec.role in c_levels:
+                cl_n += 1
+            elif rec.role == roles.PM_ROLE:
+                pm_n += 1
+
+        rooms_ok = hub_ok and paseo_ok
+        complete = bool(tasks_ok and rooms_ok and timers_ok)
+        slots_used: int | None = (
+            (tw_count or 0) + ph_n + sh_n + (tj_count or 0)
+            if complete else None
+        )
+
+        out[h] = {
+            "host": h,
+            "task_workers": tw_count,
+            "ph_rooms": ph_n if rooms_ok else (ph_n if (hub_ok or paseo_ok) else None),
+            "shadow_tabs": sh_n if paseo_ok else None,
+            "clevel_rooms": cl_n if rooms_ok else (cl_n if (hub_ok or paseo_ok) else None),
+            "pm_rooms": pm_n if rooms_ok else (pm_n if (hub_ok or paseo_ok) else None),
+            "asleep_rooms": asleep_n,
+            "unknown_rooms": unknown_n,
+            "timer_jobs": tj_count,
+            "slots_used": slots_used,
+            "complete": complete,
+            "unknown": not complete,
+            "sources": {
+                "tasks": "ok" if tasks_ok else tasks_err,
+                "hub_presence": "ok" if hub_ok else hub_err,
+                "paseo_presence": "ok" if paseo_ok else paseo_err,
+                "timers": "ok" if timers_ok else timers_err,
+            },
+            "errors": errors,
+        }
+    return out
+
+
+def is_cgo_pull_window(now: datetime | None = None) -> bool:
+    """True during 06:25-06:45 Asia/Bangkok (CGO daily data pull)."""
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    bkk = ref.astimezone(BKK)
+    minutes = bkk.hour * 60 + bkk.minute
+    return CGO_PULL_START_MIN <= minutes < CGO_PULL_END_MIN
+
+
+def _normalize_touches(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw_s = raw.strip()
+        if not raw_s:
+            return []
+        try:
+            parsed = json.loads(raw_s)
+            items = parsed if isinstance(parsed, list) else [raw_s]
+        except ValueError:
+            items = raw_s.split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return []
+    out: list[str] = []
+    for item in items:
+        s = str(item or "").strip().replace("\\", "/")
+        while s.startswith("./"):
+            s = s[2:]
+        s = s.rstrip("/")
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _normalize_leases(raw: Any) -> set[str]:
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        raw_s = raw.strip()
+        if not raw_s:
+            return set()
+        try:
+            parsed = json.loads(raw_s)
+            items = parsed if isinstance(parsed, list) else [raw_s]
+        except ValueError:
+            items = raw_s.split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return set()
+    return {str(x).strip().lower() for x in items if str(x or "").strip()}
+
+
+def is_render_job(job: dict[str, Any]) -> bool:
+    kind = str(job.get("kind") or job.get("job_type") or "").strip().lower()
+    if kind in RENDER_KINDS:
+        return True
+    tags = _normalize_leases(job.get("tags")) | _normalize_leases(job.get("leases"))
+    return "render" in tags
+
+
+def is_heavy_cpu_job(job: dict[str, Any]) -> bool:
+    if job.get("heavy_cpu") is True:
+        return True
+    kind = str(job.get("kind") or job.get("job_type") or "").strip().lower()
+    if kind in HEAVY_CPU_KINDS:
+        return True
+    tags = _normalize_leases(job.get("tags")) | _normalize_leases(job.get("leases"))
+    return "heavy_cpu" in tags
+
+
+def overlap_reason(
+    candidate: dict[str, Any],
+    active_jobs: list[dict[str, Any]] | None,
+    *,
+    host: str,
+    now: datetime | None = None,
+) -> str | None:
+    """Return why `candidate` cannot run alongside `active_jobs` on `host`, or None if disjoint."""
+    h = str(host or "").strip().lower()
+    if h == "contabo" and is_heavy_cpu_job(candidate) and is_cgo_pull_window(now):
+        return "CGO data pull window 06:25-06:45 TH (no heavy CPU on contabo)"
+
+    active = active_jobs or []
+    if h in RENDER_HOSTS and is_render_job(candidate):
+        for job in active:
+            if is_render_job(job):
+                jid = job.get("id") or job.get("kind") or "render"
+                return f"render limit 1 on {h} (active: {jid})"
+
+    cand_touches = _normalize_touches(candidate.get("touches"))
+    cand_leases = _normalize_leases(candidate.get("leases"))
+    for job in active:
+        jid = job.get("id") or job.get("kind") or "active_job"
+        if cand_touches:
+            for a in cand_touches:
+                for b in _normalize_touches(job.get("touches")):
+                    if _paths_overlap(a, b):
+                        return f"touches overlap ({a} vs {b}) with {jid}"
+        if cand_leases:
+            shared = sorted(cand_leases & _normalize_leases(job.get("leases")))
+            if shared:
+                return f"lease overlap ({shared[0]}) with {jid}"
+    return None
+
+
+def format_compact(cap: dict[str, Any] | None) -> str:
+    """One compact summary chunk for `tools/host_fill.py` text output."""
+    if not isinstance(cap, dict):
+        return "jobs=unknown(unreadable)"
+    if cap.get("unknown"):
+        errs = ",".join(cap.get("errors") or ["unreadable"])
+        return f"jobs=unknown({errs})"
+    return (
+        f"jobs=slots:{cap['slots_used']}"
+        f"(w={cap['task_workers']},ph={cap['ph_rooms']},sh={cap['shadow_tabs']},"
+        f"t={cap['timer_jobs']},cl={cap['clevel_rooms']},pm={cap['pm_rooms']},slp={cap['asleep_rooms']})"
+    )

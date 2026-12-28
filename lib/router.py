@@ -56,7 +56,7 @@ import yaml
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from lib import config, db, footprints
+from lib import capacity, config, db, footprints
 
 ENV_FLAG = "ORG_HOST_ROUTER"
 PROBE_MAX_AGE_S = 60
@@ -772,7 +772,8 @@ def evaluate_peak(name: str, row: dict | None, task: dict, policy: dict,
 def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
               now: datetime | None = None, reserve_exception: bool = False,
               exclude_hosts: set[str] | list[str] | None = None,
-              fit: str | None = None) -> HostPick:
+              fit: str | None = None,
+              counts_by_host: dict[str, dict] | None = None) -> HostPick:
     """Choose a host for `task` (a tasks row), or say why none fits.
 
     `hosts_rows` and `now` exist for tests and mesh_check; without rows the hub
@@ -827,9 +828,17 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
         )
     )
     running_jobs_map = _running_jobs_by_host() if mode == "peak" else None
+    if counts_by_host is None and hosts_rows is None:
+        try:
+            counts_by_host = capacity.count_running(all_scope, now=now)
+        except Exception as exc:  # noqa: BLE001 -- fallback to legacy running count with explicit note
+            counts_by_host = {
+                h: {"slots_used": None, "unknown": True, "errors": [f"capacity_error:{type(exc).__name__}"]}
+                for h in all_scope
+            }
     ctx = dict(task=task, policy=policy, registry=registry, known_project=known_project,
                now=now, pin=pin, reserve=reserve_exception, place_order=allowed, fit=mode,
-               running_jobs_by_host=running_jobs_map)
+               running_jobs_by_host=running_jobs_map, counts_by_host=counts_by_host)
     if hosts_rows is not None:
         shaped = [_hub_shape(r, registry, now) for r in rows]
         pick = _decide(shaped, scope, **ctx)
@@ -874,7 +883,8 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
 def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, registry: dict,
             known_project: bool, now: datetime, pin: str | None, reserve: bool,
             place_order: list[str] | None = None, fit: str = "percent",
-            running_jobs_by_host: dict[str, list[dict]] | None = None) -> HostPick:
+            running_jobs_by_host: dict[str, list[dict]] | None = None,
+            counts_by_host: dict[str, dict] | None = None) -> HostPick:
     from tools import host_fill
     needs, project = parse_needs(task.get("description")), task.get("project")
     path_project = PH_ORG_PROJECT if task.get("role") == "project_head" else project
@@ -886,10 +896,29 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
     cpu_exception: set[str] = set()
     peak_evals: dict[str, dict] = {}
     fills: list[str] = []
+    cap_fallbacks: list[str] = []
     for name in names:
         row = by_name.get(name)
+        cap_info = (counts_by_host or {}).get(name) or ((row or {}).get("capacity") if isinstance(row, dict) else None)
+        if isinstance(cap_info, dict) and cap_info.get("unknown") is True:
+            cap_fallbacks.append(name)
         why = ("not in config/hosts.yaml" if name not in configured
                else _reject_reason(name, row, needs, path_project, known_project, now))
+        if not why and name in configured and isinstance(cap_info, dict) and not cap_info.get("unknown"):
+            slots = cap_info.get("slots_used")
+            cap_max = (row or {}).get("max_workers")
+            if slots is not None and cap_max is not None and slots >= cap_max:
+                why = f"full {slots}/{cap_max} (capacity)"
+        if not why and name in configured:
+            active_jobs = (
+                (running_jobs_by_host or {}).get(name)
+                or ((row or {}).get("active_jobs") if isinstance(row, dict) else None)
+                or (cap_info.get("active_jobs") if isinstance(cap_info, dict) else None)
+                or []
+            )
+            ov = capacity.overlap_reason({**task, "kind": kind}, active_jobs, host=name, now=now)
+            if ov:
+                why = ov
         if not why and name in configured:
             if fit == "peak":
                 rjobs = running_jobs_by_host.get(name) if running_jobs_by_host is not None else None
@@ -930,8 +959,12 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
 
     rej = " ".join(f"{h}({rejected[h]})" for h in names if h in rejected)
     seen = f" · fill: {' · '.join(fills)}" if fills else ""
+    fb_note = (
+        f" · capacity unreadable (fallback to running: {','.join(cap_fallbacks)})"
+        if cap_fallbacks else ""
+    )
     if not survivors:
-        return HostPick(None, f"no_host: {rej or 'no hosts configured'}{seen}", rejected)
+        return HostPick(None, f"no_host: {rej or 'no hosts configured'}{seen}{fb_note}", rejected)
 
     first = policy.get("first_host", "contabo")
 
@@ -973,6 +1006,7 @@ def _decide(rows: list[dict], names: list[str], *, task: dict, policy: dict, reg
             f" · running {best['running']}/{cap}"
             f" · rejected: {rej or 'none'}{seen}"
             + (" · CPU exception" if best["host"] in cpu_exception else "")
+            + fb_note
             + warn_suffix)
     return HostPick(best["host"], line, rejected)
 
