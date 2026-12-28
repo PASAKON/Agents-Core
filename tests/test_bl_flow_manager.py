@@ -523,3 +523,159 @@ def test_wait_stage1_approval_in_queue_mode_delivers_tiktok_draft_on_same_tick_a
     assert row85["slot_date_bkk"] == "2026-12-19"
     assert row85["slot_time_bkk"] == "16:00"
     assert row85["publish_id"] == "v_inbox_file~v2.7720600000000000001"
+
+
+def test_posting_guard_yaml_loads_and_matches_stdlib_parser() -> None:
+    cfg_path = bfm.POSTING_GUARD_CONFIG
+    assert cfg_path.is_file(), f"Missing {cfg_path}"
+    cfg = bfm.load_posting_guard_config(cfg_path)
+    assert cfg["error"] == ""
+    assert cfg["enabled"] is True
+    assert cfg["blocked_window_bkk"] == "22:30-07:30"
+    assert cfg["min_same_channel_gap_minutes"] == 240
+    fallback = bfm._parse_simple_yaml_kv(cfg_path.read_text(encoding="utf-8"))
+    assert fallback["enabled"] == cfg["enabled"]
+    assert fallback["blocked_window_bkk"] == cfg["blocked_window_bkk"]
+    assert fallback["min_same_channel_gap_minutes"] == cfg["min_same_channel_gap_minutes"]
+
+
+def test_posting_guard_blocks_quiet_window_without_dropping_queue_item(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    midnight_dt = datetime(2026, 12, 28, 0, 35, 0, tzinfo=BANGKOK_TZ)
+    exit_dt = datetime(2026, 12, 28, 7, 30, 0, tzinfo=BANGKOK_TZ)
+    clock = {"ts": midnight_dt.timestamp()}
+    monkeypatch.setattr(bfm.time, "time", lambda: clock["ts"])
+    monkeypatch.setattr(bfm, "now_bkk", lambda: datetime.fromtimestamp(clock["ts"], tz=BANGKOK_TZ))
+
+    vpath, cpath = _seed_episode(
+        isolated_env["queue_dir"],
+        ep="EP90",
+        state="SCHEDULED_SLOT",
+        slot_dt_bkk=midnight_dt,
+        stamped_date="2026-12-28",
+    )
+
+    # Tick at 00:35 BKK: TikTok Draft is prepared, live YT/FB publish is deferred until 07:30 BKK.
+    bfm.tick_once()
+    assert len(isolated_env["tiktok_calls"]) == 1
+    assert len(isolated_env["ytfb_calls"]) == 0
+    assert vpath.is_file() and cpath.is_file()
+    out = capsys.readouterr().out
+    assert "posting guard deferred live publish" in out
+    assert "blocked_window_bkk:22:30-07:30" in out
+
+    qcon = bfm.get_db()
+    row90 = dict(qcon.execute("SELECT * FROM bl_episodes WHERE ep='EP90'").fetchone())
+    qcon.close()
+    assert row90["state"] == "AWAITING_YTFB_ONLY"
+    assert abs(row90["ytfb_next_retry_ts"] - exit_dt.timestamp()) < 1.0
+
+    # Tick at 07:29 BKK: still blocked.
+    clock["ts"] = datetime(2026, 12, 28, 7, 29, 0, tzinfo=BANGKOK_TZ).timestamp()
+    bfm.tick_once()
+    assert len(isolated_env["ytfb_calls"]) == 0
+
+    # Tick at 07:30 BKK: allowed -> live YT/FB publishes and cleans up!
+    clock["ts"] = exit_dt.timestamp()
+    bfm.tick_once()
+    assert isolated_env["ytfb_calls"] == [("black_liquidity", "EP90")]
+    assert not vpath.exists() and not cpath.exists()
+
+
+def test_posting_guard_enforces_same_channel_gap_and_ceo_override(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    now_dt = datetime(2026, 12, 28, 18, 0, 0, tzinfo=BANGKOK_TZ)
+    last_post_dt = datetime(2026, 12, 28, 17, 58, 0, tzinfo=BANGKOK_TZ)  # 2 min ago!
+    monkeypatch.setattr(bfm.time, "time", lambda: now_dt.timestamp())
+    monkeypatch.setattr(bfm, "now_bkk", lambda: now_dt)
+
+    qcon = bfm.get_db()
+    qcon.execute(
+        "INSERT INTO bl_completed_log (account, ep, publish_id, cleaned_at, yt_url, fb_url, slot_date_bkk, slot_time_bkk, published_ts) "
+        "VALUES ('black_liquidity', 'EP88', 'pid88', ?, 'https://yt', 'https://fb', '2026-12-28', '17:58', ?)",
+        (bfm.now_iso(), last_post_dt.timestamp()),
+    )
+    qcon.commit()
+
+    # Normal item: blocked (< 240 min gap)
+    allowed, reason, next_ts = bfm.check_posting_guard(
+        qcon, {"account": "black_liquidity", "ep": "EP91", "approval_mode": "queue", "ceo_override": 0}, now_dt.timestamp()
+    )
+    assert allowed is False
+    assert "min_same_channel_gap:" in reason
+    assert abs(next_ts - (last_post_dt.timestamp() + 240 * 60)) < 1.0
+
+    # Different channel: allowed
+    allowed_other, _, _ = bfm.check_posting_guard(
+        qcon, {"account": "mypasakon", "ep": "MP01", "approval_mode": "queue", "ceo_override": 0}, now_dt.timestamp()
+    )
+    assert allowed_other is True
+
+    # If last_post + 240m lands inside quiet window (20:00 + 4h = 00:00), next_ts pushes to 07:30 BKK!
+    late_post_dt = datetime(2026, 12, 28, 20, 0, 0, tzinfo=BANGKOK_TZ)
+    at_2100 = datetime(2026, 12, 28, 21, 0, 0, tzinfo=BANGKOK_TZ)
+    qcon.execute("UPDATE bl_completed_log SET published_ts=? WHERE ep='EP88'", (late_post_dt.timestamp(),))
+    qcon.commit()
+    allowed_late, _, next_ts_late = bfm.check_posting_guard(
+        qcon, {"account": "black_liquidity", "ep": "EP91", "approval_mode": "queue", "ceo_override": 0}, at_2100.timestamp()
+    )
+    assert allowed_late is False
+    assert abs(next_ts_late - datetime(2026, 12, 29, 7, 30, 0, tzinfo=BANGKOK_TZ).timestamp()) < 1.0
+
+    # Explicit ceo_override=1 AND approval_mode='urgent' bypass both window and spacing gap!
+    midnight_dt = datetime(2026, 12, 28, 0, 45, 0, tzinfo=BANGKOK_TZ)
+    assert bfm.check_posting_guard(
+        qcon, {"account": "black_liquidity", "ep": "EP92", "ceo_override": 1, "approval_mode": "queue"}, midnight_dt.timestamp()
+    )[0] is True
+    assert bfm.check_posting_guard(
+        qcon, {"account": "black_liquidity", "ep": "EP93", "ceo_override": 0, "approval_mode": "urgent"}, midnight_dt.timestamp()
+    )[0] is True
+    qcon.close()
+
+    # End-to-end: approval_mode='urgent' at 00:45 BKK publishes immediately without deferral
+    monkeypatch.setattr(bfm.time, "time", lambda: midnight_dt.timestamp())
+    monkeypatch.setattr(bfm, "now_bkk", lambda: midnight_dt)
+    _seed_episode(isolated_env["queue_dir"], ep="EP93", state="SCHEDULED_SLOT", slot_dt_bkk=midnight_dt, stamped_date="2026-12-28")
+    qcon2 = bfm.get_db()
+    qcon2.execute("UPDATE bl_episodes SET approval_mode='urgent' WHERE ep='EP93'")
+    qcon2.commit()
+    qcon2.close()
+    bfm.tick_once()
+    assert isolated_env["ytfb_calls"] == [("black_liquidity", "EP93")]
+    assert "posting guard deferred" not in capsys.readouterr().out
+
+
+def test_stage2_upload_failure_logs_sanitized_500_char_tail(
+    isolated_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    now_dt = datetime(2026, 12, 28, 16, 0, 0, tzinfo=BANGKOK_TZ)
+    monkeypatch.setattr(bfm.time, "time", lambda: now_dt.timestamp())
+    monkeypatch.setattr(bfm, "now_bkk", lambda: now_dt)
+    _seed_episode(isolated_env["queue_dir"], ep="EP94", state="SCHEDULED_SLOT", slot_dt_bkk=now_dt, stamped_date="2026-12-28")
+
+    # 700-char stderr/stdout with a secret and a unique marker 420 chars from the end (> 300, <= 500)
+    marker = "MARKER_AT_420_CHARS"
+    detail = ("P" * 280) + marker + (" Authorization: Bearer SUPER_SECRET_99 ") + ("E" * 360)
+    monkeypatch.setattr(bfm, "upload_to_tiktok_draft", lambda *a: (False, "", detail))
+
+    qcon = bfm.get_db()
+    row94 = dict(qcon.execute("SELECT * FROM bl_episodes WHERE ep='EP94'").fetchone())
+    bfm.execute_due_scheduled_episode(qcon, row94)
+    qcon.close()
+
+    out = capsys.readouterr().out
+    assert marker in out, "Expected up to 500 chars of sanitized failure tail to be logged"
+    assert "SUPER_SECRET_99" not in out
+    assert "[REDACTED]" in out
+    fail_line = next(ln for ln in out.splitlines() if "TikTok Draft upload failed" in ln)
+    logged_tail = fail_line.split("retry_in=300s): ", 1)[1]
+    assert len(logged_tail) <= 500
+    assert len(logged_tail) > 300

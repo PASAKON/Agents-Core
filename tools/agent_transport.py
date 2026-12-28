@@ -531,21 +531,40 @@ def _notify_cto_stuck_room_once(
     locks_dir: Path | None = None,
     sender_fn=None,
 ) -> bool:
-    """Send ONE blocker letter to CTO per room per stall (never auto-reloads the room)."""
+    """Send ONE quiet fyi letter to CTO per (room, updatedAt) stall episode.
+
+    Claims the episode marker BEFORE sending and never calls mail_wake.wake()
+    so a busy/stuck recipient (including cto itself) can never self-wake in a loop.
+    """
+    target_room = f"{role}-{session_id}"
     marker = _stuck_alert_path(role, session_id, locks_dir)
-    key = {"agent_id": aid or "", "since": stuck_since}
+    key = {"room": target_room, "since": stuck_since, "agent_id": aid or ""}
     try:
         if marker.is_file():
             existing = json.loads(marker.read_text(encoding="utf-8"))
-            if existing == key:
+            if (
+                isinstance(existing, dict)
+                and existing.get("since") == stuck_since
+                and (existing.get("room") is None or existing.get("room") == target_room)
+            ):
                 return False
     except (OSError, ValueError):
         pass
 
+    wrote_marker = False
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        tmp = marker.with_name(f"{marker.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(key), encoding="utf-8")
+        os.replace(tmp, marker)
+        wrote_marker = True
+    except OSError:
+        pass
+
     sent = False
-    subj = f"Paseo room looks stuck: {role}-{session_id}"
+    subj = f"Paseo room looks stuck: {target_room}"
     body = (
-        f"Room {role}-{session_id} (agent {aid or 'unknown'}) was already 'running' "
+        f"[SYSTEM] Room {target_room} (agent {aid or 'unknown'}) was already 'running' "
         f"with updatedAt={stuck_since} (>20 min old) when a wake was queued.\n"
         "The wake message was queued only; the room was NOT reloaded automatically "
         "(a long tool call can look the same). Please inspect manually."
@@ -555,26 +574,27 @@ def _notify_cto_stuck_room_once(
     else:
         try:
             from lib import mailbox
-            from tools import mail_wake
             cto_sid = _active_session_id("cto", locks_dir)
             if cto_sid:
-                mailbox.send("cto", cto_sid, body, "system", "paseo-wake", kind="blocker", subject=subj)
-                try:
-                    mail_wake.wake(f"cto-{cto_sid}", "PASEO-STUCK")
-                except Exception:
-                    pass
+                mailbox.send(
+                    "cto",
+                    cto_sid,
+                    body,
+                    "system",
+                    "paseo-wake",
+                    kind="fyi",
+                    subject=subj,
+                    quiet=True,
+                )
                 sent = True
         except Exception as exc:  # noqa: BLE001
             try:
                 notify.info(f"[paseo_wake] stuck-room alert failed: {type(exc).__name__}")
             except Exception:
                 pass
-    if sent:
+    if not sent and wrote_marker:
         try:
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            tmp = marker.with_suffix(".tmp")
-            tmp.write_text(json.dumps(key), encoding="utf-8")
-            tmp.replace(marker)
+            marker.unlink(missing_ok=True)
         except OSError:
             pass
     return sent

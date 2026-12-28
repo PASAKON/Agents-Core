@@ -263,3 +263,67 @@ def test_paseo_wake_logs_stuck_and_alerts_cto_once_per_stall_without_reload(
     assert any(f"queued, room looks stuck since {new_stale_iso}" in ln for ln in logs)
     assert len(mailbox.peek("cto", "c93d9ff5", root=inbox)) == 2
     assert not any("reload" in c or "restart" in c for c in calls)
+
+
+def test_stuck_cto_room_emits_at_most_one_quiet_fyi_and_never_wakes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for 28 Dec 01:10-01:20Z self-amplification loop when stuck room == cto."""
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    inbox = tmp_path / "inbox"
+    cto_aid = "aaaaaaaa-9999-4000-8000-000000000001"
+    (locks / "cto-c93d9ff5.paseo").write_text(cto_aid + "\n", encoding="utf-8")
+    (locks / "cto-active").write_text("c93d9ff5\n", encoding="utf-8")
+
+    monkeypatch.setenv("ORG_MAIL_ENVELOPE", "1")
+    monkeypatch.setattr(agent_transport, "LOCKS_DIR", locks)
+    monkeypatch.setattr(paseo_ph, "LOCKS_DIR", locks)
+    monkeypatch.setattr(mailbox, "INBOX_ROOT", inbox)
+    monkeypatch.setattr(notify, "info", lambda *_: None)
+
+    mail_wake_calls: list[tuple[str, str]] = []
+
+    def recursive_wake(box: str, label: str) -> dict:
+        mail_wake_calls.append((box, label))
+        role, sid = box.split("-", 1)
+        agent_transport.paseo_wake(role, sid, label, "mail_wake")
+        return {"woke": True}
+
+    monkeypatch.setattr(mail_wake, "wake", recursive_wake)
+
+    stale_iso = "2026-12-28T00:49:18Z"
+    now_ts = datetime(2026, 12, 28, 1, 15, 0, tzinfo=timezone.utc).timestamp()
+
+    def fake_run(*args: str, **kw: Any) -> Any:
+        if args[:2] == ("agent", "inspect"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"status": "running", "updatedAt": stale_iso}), stderr="")
+        if args[:2] == ("agent", "send"):
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        raise AssertionError(f"Unexpected paseo command: {args}")
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    orig_wake_detail = paseo_ph.wake_detail
+    monkeypatch.setattr(
+        paseo_ph,
+        "wake_detail",
+        lambda sid, text, locks_dir=None, role="project_head": orig_wake_detail(
+            sid, text, locks_dir=locks_dir, role=role, now=now_ts
+        ),
+    )
+
+    for _ in range(5):
+        assert agent_transport.paseo_wake("cto", "c93d9ff5", "SYSTEM", "paseo_wake") is True
+
+    assert mail_wake_calls == [], "stuck-room notifier must NEVER call mail_wake.wake()"
+    letters = mailbox.peek("cto", "c93d9ff5", root=inbox)
+    assert len(letters) == 1
+    letter = letters[0]
+    assert letter.get("quiet") is True
+    assert letter.get("kind") == "fyi"
+    assert stale_iso in letter.get("body", "")
+    assert "cto-c93d9ff5" in letter.get("body", "")
+
+    marker = json.loads((locks / ".stuck-alert-cto-c93d9ff5.json").read_text(encoding="utf-8"))
+    assert marker["room"] == "cto-c93d9ff5"
+    assert marker["since"] == stale_iso
