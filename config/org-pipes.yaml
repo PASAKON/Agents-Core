@@ -202,6 +202,17 @@ pipes:
     probe: ["python3", "-m", "tools.bl_dm", "--help"]
     known_faults: ""
 
+  - id: cto-video-transcribe
+    name: YouTube/TikTok URL transcript queue (turbo int8 th + Drive md5 archive)
+    owner_lane: cto
+    operator: coo
+    tool: tools/g2_queue.py
+    card: readonly
+    args_note: "add --by <role> --url <https youtube|tiktok> (queue-only for non-root rooms; host runner downloads, transcribes, uploads Drive, verifies md5 before deleting mp4)"
+    status: building
+    probe: ["python3", "tools/g2_queue.py", "--help"]
+    known_faults: "Not yet live-verified on host queue (set to working after first end-to-end run)"
+
   # --- CFO pipes ---
   - id: cfo-credit-ledger
     name: Credit spend ledger

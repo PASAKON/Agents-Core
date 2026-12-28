@@ -1,6 +1,7 @@
 """Queue for the clip breakdown tool: a boxed room adds a clip, one runner on the host does the work.
 
   add:    python3 tools/g2_queue.py add --by cmo --clip /opt/MoonieXHQ/Work/x/clip.mp4 [--name ep12] [--channel mypasakon --video-id 123] [--speech] [--text]
+  add:    python3 tools/g2_queue.py add --by coo --url https://www.youtube.com/watch?v=... [--name vid12]
   status: python3 tools/g2_queue.py status
   run:    bash scripts/hub/org-python.sh tools/g2_queue.py run [--loop --max-minutes 110]     (host only)
 
@@ -22,7 +23,10 @@ from pathlib import Path
 if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from urllib.parse import parse_qs, urlsplit
+
 from lib.roles import c_level_roles  # noqa: E402
+from tools.g2_transcribe import load_config as load_transcribe_config, validate_transcribe_url  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 WORK = Path(os.environ.get("G2_WORK", "/opt/MoonieXHQ/Work/video-breakdown-g2"))
@@ -45,8 +49,33 @@ def _write(p: Path, data: dict) -> None:
     tmp.replace(p)
 
 
+def _name_from_url(url: str) -> str:
+    parsed = urlsplit(url)
+    qs = parse_qs(parsed.query)
+    raw = (qs.get("v") or [""])[0] or parsed.path.rstrip("/").rsplit("/", 1)[-1] or "video"
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-._")[:60]
+    return clean if clean and NAME.fullmatch(clean) else f"vid-{dt.datetime.now():%Y%m%d%H%M%S}"
+
+
 def check(job: dict) -> dict:
     """Validate a job. The runner calls this too: a room can write any file into the queue folder."""
+    if job.get("by") not in ROLES:
+        raise ValueError(f"by must be one of {ROLES}")
+    jtype = str(job.get("type") or ("transcribe" if job.get("url") else "breakdown"))
+    if jtype == "transcribe":
+        if job.get("clip"):
+            raise ValueError("transcribe jobs accept --url only, never a local file path (--clip)")
+        cfg = load_transcribe_config()
+        safe_url = validate_transcribe_url(str(job.get("url") or ""), cfg["allowed_domains"])
+        name = str(job.get("name") or _name_from_url(safe_url))
+        if not NAME.fullmatch(name):
+            raise ValueError(f"bad name {name!r}: use letters, digits, '-', '_' or '.'")
+        return {"type": "transcribe", "url": safe_url, "name": name, "by": job["by"]}
+    if jtype != "breakdown":
+        raise ValueError(f"unknown job type {jtype!r}")
+    if job.get("url"):
+        raise ValueError("breakdown jobs take --clip, not --url")
+
     clip = Path(str(job.get("clip", ""))).resolve()
     if not any(clip.is_relative_to(r.resolve()) for r in CLIP_ROOTS):
         raise ValueError(f"the clip must be under {' or '.join(map(str, CLIP_ROOTS))}: {clip}")
@@ -55,14 +84,12 @@ def check(job: dict) -> dict:
     name = str(job.get("name") or re.sub(r"[^A-Za-z0-9._-]+", "-", clip.stem).strip("-._")[:60])
     if not NAME.fullmatch(name):
         raise ValueError(f"bad name {name!r}: use letters, digits, '-', '_' or '.'")
-    if job.get("by") not in ROLES:
-        raise ValueError(f"by must be one of {ROLES}")
     if job.get("channel", "external") not in CHANNELS:
         raise ValueError(f"channel must be one of {CHANNELS}")
     vid = str(job.get("video_id") or "")
     if vid and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,39}", vid):
         raise ValueError(f"bad video id {vid!r}")
-    return {"clip": str(clip), "name": name, "by": job["by"], "channel": job.get("channel", "external"),
+    return {"type": "breakdown", "clip": str(clip), "name": name, "by": job["by"], "channel": job.get("channel", "external"),
             "video_id": vid, "text": bool(job.get("text")), "speech": bool(job.get("speech"))}
 
 
@@ -78,6 +105,9 @@ def find_pull(video_id: str) -> Path | None:
 
 
 def command(job: dict) -> list[str]:
+    if job.get("type") == "transcribe":
+        return [sys.executable, str(REPO / "tools" / "g2_transcribe.py"),
+                "--url", job["url"], "--out", str(WORK / "transcripts" / job["name"]), "--name", job["name"]]
     cmd = [sys.executable, str(REPO / "tools" / "video_breakdown_g2.py"), job["clip"], "--out", str(WORK / job["name"]),
            "--clip-id", job["name"], "--channel", job["channel"], "--local"]
     pull = find_pull(job["video_id"])
@@ -112,12 +142,20 @@ def run_one(path: Path, send=notify, runner=subprocess.run) -> bool:
     _write(WORK / "queue" / ("failed" if error else "done") / path.name, {**job, "minutes": mins, "error": error[:1500]})
     path.unlink()
     if job.get("by") in ROLES:
-        out = WORK / str(job.get("name") or "")
-        if error:
-            send(job["by"], f"clip breakdown failed: {job.get('name')}", f"{error[:600]}\nLog: {log}")
+        if job.get("type") == "transcribe":
+            out = WORK / "transcripts" / str(job.get("name") or "")
+            if error:
+                send(job["by"], f"transcript failed: {job.get('name')}", f"{error[:600]}\nLog: {log}")
+            else:
+                send(job["by"], f"transcript ready: {job.get('name')}",
+                     f"Folder: {out}\nFiles uploaded and md5-verified on Drive; downloaded mp4 removed. Took {mins} min.")
         else:
-            send(job["by"], f"clip breakdown ready: {job['name']}",
-                 f"Folder: {out}\nRead EDIT-BRIEF.md first, then sheets/. Took {mins} min. How to use it: {WORK}/HOWTO.md")
+            out = WORK / str(job.get("name") or "")
+            if error:
+                send(job["by"], f"clip breakdown failed: {job.get('name')}", f"{error[:600]}\nLog: {log}")
+            else:
+                send(job["by"], f"clip breakdown ready: {job['name']}",
+                     f"Folder: {out}\nRead EDIT-BRIEF.md first, then sheets/. Took {mins} min. How to use it: {WORK}/HOWTO.md")
     print(f"{path.stem}: {'FAILED ' + error[:200] if error else 'done'} ({mins} min)", flush=True)
     return not error
 
@@ -127,7 +165,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add")
     a.add_argument("--by", required=True, choices=ROLES)
-    a.add_argument("--clip", required=True)
+    a.add_argument("--clip", default="")
+    a.add_argument("--url", default="", help="HTTPS YouTube or TikTok URL (transcribe job; no local path allowed)")
     a.add_argument("--name", default="")
     a.add_argument("--channel", default="external", choices=CHANNELS)
     a.add_argument("--video-id", default="")

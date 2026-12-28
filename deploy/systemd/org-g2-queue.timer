@@ -1,0 +1,11 @@
+[Unit]
+Description=Drain G2 clip breakdown and transcribe queue every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
