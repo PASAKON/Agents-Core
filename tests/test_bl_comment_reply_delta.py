@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 
@@ -17,6 +18,21 @@ from tools.desktop_ops.ledger import Ledger, STATUS_RETRY_OK, STATUS_SENT, STATU
 
 FIX = Path(__file__).parent / "fixtures" / "bl_comment_reply"
 ACC = "black_liquidity"
+_FROZEN_UTC = datetime(2026, 12, 18, 6, 15, tzinfo=timezone.utc)  # 13:15 TH, inside 14d window for fixture IDs
+
+
+def _freeze_clock(monkeypatch: pytest.MonkeyPatch, fixed_utc: datetime = _FROZEN_UTC) -> None:
+    """Freeze wall-clock time in bl_comment_reply + ledger so TikTok snowflake fixtures stay deterministic 24/7."""
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_utc.astimezone(tz) if tz is not None else fixed_utc.replace(tzinfo=None)
+
+    from tools.desktop_ops import ledger as led_mod
+
+    monkeypatch.setattr(m, "datetime", _FrozenDateTime)
+    monkeypatch.setattr(led_mod, "utc_now", lambda: fixed_utc)
 
 
 @pytest.fixture(scope="module")
@@ -212,6 +228,7 @@ def test_read_thread_returns_nested_subcomment_from_parent_replies() -> None:
 def test_delta_mode_skips_unchanged_clips_with_zero_gemini_calls_and_processes_dirty_clip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    _freeze_clock(monkeypatch)
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     (state_dir / "LIVE_APPROVED").write_text("Q-20261216-0107-8088\n", encoding="utf-8")
@@ -396,6 +413,7 @@ def test_bug_d_zero_wai_or_emoji_in_template_writer() -> None:
 def test_bug_a_pre_browser_zero_slot_gate_and_gemini_actionable_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    _freeze_clock(monkeypatch)
     state_dir = tmp_path / "state_a"
     state_dir.mkdir()
     (state_dir / "LIVE_APPROVED").write_text("Q-20261216-0107-8088\n", encoding="utf-8")
@@ -585,6 +603,7 @@ def test_bug_a_pre_browser_zero_slot_gate_and_gemini_actionable_cap(
 def test_bug_b_max_replies_per_run_and_165s_gap_cap_no_trailing_sleep(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _freeze_clock(monkeypatch)
     svc_path = Path(__file__).resolve().parent.parent / "deploy/systemd/org-bl-comment-delta.service"
     svc_txt = svc_path.read_text(encoding="utf-8")
     assert "--max-replies-per-run 4" in svc_txt
