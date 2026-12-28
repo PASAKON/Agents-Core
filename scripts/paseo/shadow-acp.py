@@ -333,6 +333,7 @@ class ShadowACP:
         tabs_dir: Path = SHADOW_TABS_DIR,
         rooms_dir: Path = SHADOW_ROOMS_DIR,
         agent_id: str | None = None,
+        on_nonce_seen: Callable[[str, str], None] | None = None,
     ) -> None:
         if host not in HOSTS:
             raise ValueError(f"invalid host {host!r}: expected one of {HOSTS}")
@@ -357,6 +358,7 @@ class ShadowACP:
         self._tabs_dir = tabs_dir
         self._rooms_dir = rooms_dir
         self._agent_id = agent_id
+        self._on_nonce_seen = on_nonce_seen
         self._sessions: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
@@ -641,8 +643,13 @@ class ShadowACP:
             for msg in messages:
                 if not isinstance(msg, dict):
                     continue
-                if _message_has_nonce(msg, nonce):
+                if not seen_nonce and _message_has_nonce(msg, nonce):
                     seen_nonce = True
+                    if self._on_nonce_seen is not None:
+                        try:
+                            self._on_nonce_seen(room_id, nonce)
+                        except Exception:
+                            pass
                 if msg.get("role") == "assistant" and seen_nonce:
                     body = str(msg.get("text") or "").strip()
                     if body:

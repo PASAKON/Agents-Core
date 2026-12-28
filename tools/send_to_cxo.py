@@ -779,29 +779,112 @@ def _remote_target(role: str) -> tuple[str, str] | None:
     return rows[0]["host"], rows[0]["session_id"]
 
 
-def dispatch_letter(letter_id: int, reply_out: dict | None = None) -> str:
+def _probe_letter_at_target(letter: dict) -> str | None:
+    """Best-effort check whether a retried letter already landed at its target box.
+    Returns `'read'`, `'received'`, `'unread'`, or `None` when unknown."""
+    if letter.get("to_host") != self_host():
+        return None
+    role = letter.get("to_role") or ""
+    sid = letter.get("to_session") or ""
+    if not role or not sid:
+        return None
+    from lib import letter_delivery
+    key = letter.get("letter_key") or letter_delivery.stable_hub_letter_key(int(letter["id"]))
+    try:
+        return mailbox.has_letter(role, sid, key)
+    except Exception:
+        return None
+
+
+def _alert_letter_sender_owner(letter: dict, reason: str) -> bool:
+    """Send ONE blocker alert to the sender's owner (or active CTO) when retries exhaust."""
+    try:
+        lid = letter.get("id")
+        to_host = letter.get("to_host") or "?"
+        to_role = letter.get("to_role") or "?"
+        to_sid = letter.get("to_session") or "?"
+        from_role = letter.get("from_role") or ""
+        from_sid = letter.get("from_session") or None
+        owner_role, owner_sid = None, None
+        if from_role and from_sid:
+            owner = _owner_of(Identity("cxo", from_role, from_sid))
+            if owner is not None and owner.role:
+                owner_role, owner_sid = owner.role, owner.session_id
+        if not owner_role and from_role and is_c_level(from_role):
+            owner_role, owner_sid = from_role, from_sid
+        if not owner_role:
+            owner_role = "cto"
+        if not owner_sid:
+            owner_sid = _active_session_id(owner_role)
+        if not owner_sid:
+            return False
+        subj = f"Letter {lid} failed delivery to {to_role}-{to_sid} on {to_host}"
+        body = (
+            f"Letter {lid} from {from_role or 'unknown'}:{from_sid or '?'} to "
+            f"{to_role}-{to_sid} on {to_host} exhausted retries and was marked failed.\n"
+            f"Last error: {reason[:300]}"
+        )
+        mailbox.send(owner_role, owner_sid, body, "system", "letter-retry", kind="blocker", subject=subj)
+        try:
+            from tools import mail_wake
+            mail_wake.wake(f"{owner_role}-{owner_sid}", "LETTER-FAIL")
+        except Exception:
+            pass
+        return True
+    except Exception as exc:  # noqa: BLE001
+        try:
+            notify.warn(f"[send_to_cxo] letter failure alert failed: {type(exc).__name__}")
+        except Exception:
+            pass
+        return False
+
+
+def dispatch_letter(
+    letter_id: int,
+    reply_out: dict | None = None,
+    *,
+    check_target_fn=None,
+    alert_owner_fn=None,
+) -> str:
     """One `deliver_letter` attempt for a `letters` row, and its bookkeeping.
     `reply_out`, when given, receives the host's reply.
 
     The one place a cross-host letter is sent, shared by `send()` and the
     watchdog retry so both count attempts the same way. Returns:
 
-      "delivered"    the host wrote it (or already had); the row is marked delivered.
-      "unreachable"  no reply (mesh.MeshUnreachable): an attempt is recorded.
-      "refused"      the host answered ok=False, or its name is not in
-                     config/hosts.yaml: an attempt is recorded.
-      "skipped"      the row is not pending (already delivered, failed, or
-                     gone): nothing is sent, nothing is counted. This is what
-                     keeps a delivered letter from being sent twice.
+      "delivered"        the host wrote it (or already had); the row is marked delivered.
+      "already_stored"   (ORG_LETTER_OUTBOX=1) target already had the unread letter id.
+      "already_received" (ORG_LETTER_OUTBOX=1) target already showed receipt proof.
+      "already_read"     (ORG_LETTER_OUTBOX=1) target already drained/read the letter id.
+      "unreachable"      no reply (mesh.MeshUnreachable): an attempt is recorded.
+      "refused"          the host answered ok=False, or its name is not in
+                         config/hosts.yaml: an attempt is recorded.
+      "skipped"          the row is not pending (already delivered, failed, expired, or
+                         gone): nothing is sent, nothing is counted. This is what
+                         keeps a delivered letter from being sent twice.
 
     On a shared ledger the far-side verb counts its own failed delivery
     (`record_letter_attempt` inside `verb_deliver_letter`); this side then adds
     no second one, so the limit of 5 stays 5 real attempts. On per-host ledgers
     the far side cannot see the row at all and this side is the only counter."""
+    from datetime import datetime, timedelta, timezone
+    from lib import letter_delivery
+
+    outbox_on = letter_delivery.outbox_enabled()
     letter = db.get_letter(letter_id)
     if letter is None or letter["status"] != "pending":
         return "skipped"
-    before = letter["attempts"]
+    before = int(letter.get("attempts") or 0)
+
+    # Part B: before retrying a letter that may have arrived, look for its id at target first.
+    if outbox_on and before > 0:
+        found = check_target_fn(letter) if check_target_fn is not None else _probe_letter_at_target(letter)
+        if found in ("read", "received", "unread", "stored"):
+            target_state = "stored" if found == "unread" else found
+            db.advance_letter_state(letter_id, target_state)
+            db.mark_letter_delivered(letter_id)
+            return f"already_{target_state}"
+
     try:
         reply = mesh.dispatch(letter["to_host"], "deliver_letter", str(letter_id))
     except mesh.MeshUnreachable as e:
@@ -812,12 +895,32 @@ def dispatch_letter(letter_id: int, reply_out: dict | None = None) -> str:
         if reply_out is not None:
             reply_out.update(reply)
         if reply.get("ok"):
+            if outbox_on:
+                res = reply.get("result") if isinstance(reply.get("result"), dict) else {}
+                proven = letter_delivery.state_from_reply(res)
+                nonce = res.get("nonce") if isinstance(res.get("nonce"), str) else None
+                db.advance_letter_state(letter_id, proven, nonce=nonce)
             db.mark_letter_delivered(letter_id)
             return "delivered"
         outcome, reason = "refused", str(reply.get("error") or "refused")
+
     now = db.get_letter(letter_id)
-    if now is not None and now["attempts"] == before:
-        db.record_letter_attempt(letter_id, reason[:500])
+    if now is not None and int(now.get("attempts") or 0) == before:
+        if outbox_on:
+            cfg = letter_delivery.load_config()
+            max_att = letter_delivery.max_attempts(cfg)
+            delay = letter_delivery.backoff_delay_s(before + 1, cfg)
+            next_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            sched = db.schedule_letter_retry(
+                letter_id, error=reason[:500], next_retry_at=next_at, max_attempts=max_att,
+            )
+            if sched["failed"] and db.mark_letter_alerted(letter_id):
+                if alert_owner_fn is not None:
+                    alert_owner_fn(now, reason[:500])
+                else:
+                    _alert_letter_sender_owner(now, reason[:500])
+        else:
+            db.record_letter_attempt(letter_id, reason[:500])
     return outcome
 
 

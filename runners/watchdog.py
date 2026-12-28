@@ -813,13 +813,19 @@ def _retry_queued_remote() -> list[dict]:
     return retried
 
 
-def _retry_letters() -> list[dict]:
+def _retry_letters(*, retry_after: str | None = None, now: datetime | None = None) -> list[dict]:
     """W2.4: one more `deliver_letter` attempt for every pending letter THIS host
     sent to another host (a cross-host send_to_cxo whose host did not answer). At
     most one attempt per letter per pass; `send_to_cxo.dispatch_letter` counts it
     (`letters.attempts`, `failed` at 5), never re-sends a delivered letter, and
     never counts a letter that is no longer pending. Off unless ORG_MESH_DISPATCH
     is on.
+
+    ORG-283133 S2 (`ORG_LETTER_OUTBOX=1`): retries ONLY letters created strictly
+    after `config/letter-delivery.yaml` `retry.start_at` (or `retry_after`),
+    honors `next_retry_at` backoff, and expires letters older than
+    `retry.expire_after_s`. While `start_at` is null, sends nothing automatically
+    so historical pending backlogs are never replayed.
 
     Only letters with `from_host` == this host are retried. On a shared ledger
     every box's watchdog sees every pending letter; without this filter they would
@@ -833,12 +839,34 @@ def _retry_letters() -> list[dict]:
     the head of the queue is the one that spends attempts."""
     if not mesh.enabled():
         return []
+    from lib import letter_delivery
+
+    outbox_on = letter_delivery.outbox_enabled()
+    cfg = letter_delivery.load_config() if outbox_on else None
+    cutoff = (retry_after if retry_after is not None else letter_delivery.retry_start_at(cfg)) if outbox_on else None
+    if outbox_on and not cutoff:
+        return []
+    now_dt = now or datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
     here = self_host()
     tried = []
     for host_name in all_hosts():
         if host_name == here:
             continue
-        for letter in db.pending_letters(host_name, from_host=here):
+        rows = (
+            db.pending_letters(host_name, from_host=here, created_after=cutoff, due_before=now_iso)
+            if outbox_on
+            else db.pending_letters(host_name, from_host=here)
+        )
+        for letter in rows:
+            if outbox_on:
+                if not letter_delivery.is_eligible_for_retry(letter, cutoff):
+                    continue
+                if letter_delivery.is_expired(letter, now=now_dt, cfg=cfg):
+                    db.expire_letter(letter["id"], "expired_ttl")
+                    tried.append({"letter": letter["id"], "host": host_name, "outcome": "expired"})
+                    continue
             try:
                 outcome = send_to_cxo.dispatch_letter(letter["id"])
             except Exception as e:  # one bad letter must not stop the others

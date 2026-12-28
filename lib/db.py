@@ -396,6 +396,22 @@ _LETTERS_MIGRATION = [
     ("prio", "TEXT"),
 ]
 
+# ORG-283133 S2 (PM-20261229-002): optional state/retry columns on `letters`.
+# Kept OUT of `_LETTERS_MIGRATION` and NOT run automatically in `init()` so this PR
+# never migrates a live DB. SQL copy: `schemas/org283133_s2_letters.sql`.
+# Every helper below inspects `PRAGMA table_info(letters)` and degrades cleanly
+# when these columns are absent.
+_LETTERS_S2_MIGRATION = [
+    ("letter_key", "TEXT"),
+    ("delivery_state", "TEXT"),
+    ("queued_at", "TEXT"),
+    ("received_at", "TEXT"),
+    ("read_at", "TEXT"),
+    ("next_retry_at", "TEXT"),
+    ("alerted_at", "TEXT"),
+    ("last_nonce", "TEXT"),
+]
+
 # live_sessions.verified (M8, 2026-10-14): true when the session's tmux name, not
 # its display name, gave the role. Postgres only, like the table.
 # live_sessions.bridge_id (OrgMesh P8d): the registry's `bridgeSessionId`
@@ -1634,15 +1650,23 @@ def create_letter(
     from_host: str | None = None,
     kind: str | None = None,
     prio: str | None = None,
+    letter_key: str | None = None,
+    delivery_state: str | None = None,
 ) -> int:
-    """`kind` and `prio` are dropped while the hub's table has no such columns."""
+    """`kind`/`prio` and S2 columns (`letter_key`, `delivery_state`, ...) are dropped
+    cleanly while the hub's table has no such columns."""
     ts = now_iso()
     values = {"to_host": to_host, "to_role": to_role, "to_session": to_session, "from_role": from_role,
               "from_session": from_session, "from_host": from_host, "body": body, "status": "pending",
               "created_at": ts, "attempts": 0}
     with get_conn() as conn:
+        cols = _letters_columns(conn)
         if (kind or prio) and _letters_have_kind(conn):
             values.update(kind=kind, prio=prio)
+        if letter_key and "letter_key" in cols:
+            values["letter_key"] = letter_key
+        if delivery_state and "delivery_state" in cols:
+            values["delivery_state"] = delivery_state
         row = conn.execute(
             f"INSERT INTO letters ({','.join(values)}) VALUES ({','.join('?' * len(values))}) RETURNING id",
             tuple(values.values()),
@@ -1650,8 +1674,34 @@ def create_letter(
     return row["id"]
 
 
+def _letters_columns(conn) -> set[str]:
+    return {r["name"] for r in conn.execute("PRAGMA table_info(letters)").fetchall()}
+
+
 def _letters_have_kind(conn) -> bool:
-    return {"kind", "prio"} <= {r["name"] for r in conn.execute("PRAGMA table_info(letters)").fetchall()}
+    return {"kind", "prio"} <= _letters_columns(conn)
+
+
+def apply_letters_s2_migration(conn) -> list[str]:
+    """Explicitly apply ORG-283133 S2 columns on `conn` (tests / operator cutover only).
+    Never called automatically by `init()`."""
+    existing = _letters_columns(conn)
+    added: list[str] = []
+    for col, coltype in _LETTERS_S2_MIGRATION:
+        if col not in existing:
+            conn.execute(f"ALTER TABLE letters ADD COLUMN {col} {coltype}")
+            added.append(col)
+    return added
+
+
+def letters_have_s2_columns() -> bool:
+    """Whether the optional ORG-283133 S2 columns exist on `letters`. Never raises."""
+    try:
+        with get_conn() as conn:
+            cols = _letters_columns(conn)
+            return {c for c, _ in _LETTERS_S2_MIGRATION} <= cols
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def letters_carry_kind() -> bool:
@@ -1671,16 +1721,59 @@ def get_letter(letter_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def pending_letters(to_host: str, *, from_host: str | None = None) -> list[dict]:
+def letter_by_key(letter_key: str) -> dict | None:
+    """Look up a letter row by its stable `letter_key` (None when column absent or missing)."""
+    if not letter_key:
+        return None
+    with get_conn() as conn:
+        if "letter_key" not in _letters_columns(conn):
+            return None
+        row = conn.execute(
+            "SELECT * FROM letters WHERE letter_key=? ORDER BY id DESC LIMIT 1",
+            (letter_key,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def pending_letters(
+    to_host: str,
+    *,
+    from_host: str | None = None,
+    created_after: str | None = None,
+    due_before: str | None = None,
+) -> list[dict]:
     """Pending letters addressed to `to_host`. With `from_host`, only the ones
-    that host sent (a row with from_host NULL matches nobody)."""
+    that host sent (a row with from_host NULL matches nobody).
+
+    `created_after` excludes NULL and older rows (strict `>`), keeping historical
+    pending backlogs from ever being retried. `due_before` filters by `next_retry_at`
+    when that optional column exists."""
     sql = "SELECT * FROM letters WHERE to_host=? AND status='pending'"
-    args: tuple = (to_host,)
+    args: list = [to_host]
     if from_host is not None:
         sql += " AND from_host=?"
-        args = (to_host, from_host)
+        args.append(from_host)
+    if created_after is not None:
+        sql += " AND created_at IS NOT NULL AND created_at > ?"
+        args.append(created_after)
     with get_conn() as conn:
-        rows = conn.execute(sql + " ORDER BY id", args).fetchall()
+        if due_before is not None and "next_retry_at" in _letters_columns(conn):
+            sql += " AND (next_retry_at IS NULL OR next_retry_at <= ?)"
+            args.append(due_before)
+        rows = conn.execute(sql + " ORDER BY id", tuple(args)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_old_pending_letters(before: str, *, to_host: str | None = None) -> list[dict]:
+    """Read-only listing of historical pending letters with NULL or `created_at <= before`.
+    Never modifies or dispatches any row."""
+    sql = "SELECT * FROM letters WHERE status='pending' AND (created_at IS NULL OR created_at <= ?)"
+    args: list = [before]
+    if to_host is not None:
+        sql += " AND to_host=?"
+        args.append(to_host)
+    with get_conn() as conn:
+        rows = conn.execute(sql + " ORDER BY id", tuple(args)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -1698,6 +1791,140 @@ def mark_letter_delivered(letter_id: int) -> bool:
         return bool(cur.rowcount)
 
 
+def advance_letter_state(
+    letter_id: int,
+    new_state: str,
+    *,
+    nonce: str | None = None,
+    error: str | None = None,
+) -> bool:
+    """Monotonically advance `delivery_state` on an existing `letters` row.
+
+    Returns False cleanly when the S2 columns are absent, when the row is missing,
+    or when the transition would regress or overwrite a proven `received`/`read` state.
+    Never sets `status='delivered'` for `stored`/`queued` (only proof moves state up).
+    """
+    from lib import letter_delivery  # local import avoids any cycle
+
+    target = str(new_state or "").strip().lower()
+    if target not in letter_delivery.ALL_STATES:
+        raise ValueError(f"unknown letter delivery_state {new_state!r}")
+    ts = now_iso()
+    with get_conn() as conn:
+        cols = _letters_columns(conn)
+        if "delivery_state" not in cols:
+            return False
+        row = conn.execute("SELECT * FROM letters WHERE id=?", (letter_id,)).fetchone()
+        if row is None:
+            return False
+        cur_raw = row["delivery_state"]
+        cur_state = letter_delivery.derive_state(dict(row))
+        if cur_raw is None and target == "stored" and row["status"] in ("pending", "delivered"):
+            pass  # explicitly persist initial 'stored' proof when column is still NULL
+        elif not letter_delivery.may_advance(cur_state, target):
+            return False
+        updates: dict[str, object] = {"delivery_state": target}
+        ts_col = {"queued": "queued_at", "received": "received_at", "read": "read_at"}.get(target)
+        if ts_col and ts_col in cols and not row[ts_col]:
+            updates[ts_col] = ts
+        if nonce and "last_nonce" in cols:
+            updates["last_nonce"] = nonce
+        if error is not None:
+            updates["last_error"] = error
+        if target == "failed" and row["status"] == "pending":
+            updates["status"] = "failed"
+        elif target == "expired" and row["status"] == "pending":
+            updates["status"] = "expired"
+        set_clause = ", ".join(f"{k}=?" for k in updates)
+        cur = conn.execute(
+            f"UPDATE letters SET {set_clause} WHERE id=?",
+            (*updates.values(), letter_id),
+        )
+        return bool(cur.rowcount)
+
+
+def schedule_letter_retry(
+    letter_id: int,
+    *,
+    error: str,
+    next_retry_at: str | None = None,
+    max_attempts: int = 5,
+) -> dict:
+    """Atomically bump `attempts`, record `last_error`, set `next_retry_at` (when column
+    exists), and flip a still-`pending` letter to `failed` once `attempts >= max_attempts`."""
+    from lib import letter_delivery
+
+    with get_conn() as conn:
+        cols = _letters_columns(conn)
+        has_next = "next_retry_at" in cols
+        has_ds = "delivery_state" in cols
+        row = conn.execute(
+            "UPDATE letters SET attempts = attempts + 1, last_error = ? "
+            "WHERE id = ? RETURNING attempts, status" + (", delivery_state" if has_ds else ""),
+            (error, letter_id),
+        ).fetchone()
+        if row is None:
+            return {"attempts": 0, "failed": False, "next_retry_at": None}
+        attempts = int(row["attempts"])
+        failed = False
+        if attempts >= max_attempts and row["status"] == "pending":
+            cur_ds = letter_delivery.derive_state(dict(row)) if has_ds else "stored"
+            if has_ds and letter_delivery.may_advance(cur_ds, "failed"):
+                extra = ", next_retry_at=NULL" if has_next else ""
+                cur = conn.execute(
+                    f"UPDATE letters SET status='failed', delivery_state='failed'{extra} "
+                    "WHERE id=? AND status='pending'",
+                    (letter_id,),
+                )
+            else:
+                extra = ", next_retry_at=NULL" if has_next else ""
+                cur = conn.execute(
+                    f"UPDATE letters SET status='failed'{extra} WHERE id=? AND status='pending'",
+                    (letter_id,),
+                )
+            failed = bool(cur.rowcount)
+        elif has_next and row["status"] == "pending":
+            conn.execute(
+                "UPDATE letters SET next_retry_at=? WHERE id=? AND status='pending'",
+                (next_retry_at, letter_id),
+            )
+    return {"attempts": attempts, "failed": failed, "next_retry_at": None if failed else next_retry_at}
+
+
+def expire_letter(letter_id: int, reason: str = "expired") -> bool:
+    """Mark a `pending` letter as `expired` so retries stop without deleting history."""
+    with get_conn() as conn:
+        cols = _letters_columns(conn)
+        extra = ""
+        if "delivery_state" in cols:
+            extra += ", delivery_state='expired'"
+        if "next_retry_at" in cols:
+            extra += ", next_retry_at=NULL"
+        cur = conn.execute(
+            f"UPDATE letters SET status='expired', last_error=?{extra} "
+            "WHERE id=? AND status='pending'",
+            (reason, letter_id),
+        )
+        return bool(cur.rowcount)
+
+
+def mark_letter_alerted(letter_id: int) -> bool:
+    """Atomically record the one exhaustion alert for `letter_id`.
+
+    Returns True only the first time when `alerted_at` column exists. When the
+    column is absent, returns True so callers without schema migration still alert
+    once on the terminal transition (attempts == max_attempts)."""
+    ts = now_iso()
+    with get_conn() as conn:
+        if "alerted_at" not in _letters_columns(conn):
+            return True
+        cur = conn.execute(
+            "UPDATE letters SET alerted_at=? WHERE id=? AND alerted_at IS NULL",
+            (ts, letter_id),
+        )
+        return bool(cur.rowcount)
+
+
 def record_letter_attempt(letter_id: int, error: str) -> None:
     """Bump attempts, record `error` as last_error, and flip to `failed`
     once attempts reaches 5. Atomic per row (single UPDATE ... RETURNING) so
@@ -1707,17 +1934,7 @@ def record_letter_attempt(letter_id: int, error: str) -> None:
     Only a `pending` letter flips: a late count (a timeout while the far side
     delivered) must not turn a `delivered` row into `failed` (W2.7 F14,
     task-42fdcda7)."""
-    with get_conn() as conn:
-        row = conn.execute(
-            "UPDATE letters SET attempts = attempts + 1, last_error = ? "
-            "WHERE id = ? RETURNING attempts",
-            (error, letter_id),
-        ).fetchone()
-        if row is not None and row["attempts"] >= 5:
-            conn.execute(
-                "UPDATE letters SET status='failed' WHERE id=? AND status='pending'",
-                (letter_id,),
-            )
+    schedule_letter_retry(letter_id, error=error, next_retry_at=None, max_attempts=5)
 
 
 if __name__ == "__main__":

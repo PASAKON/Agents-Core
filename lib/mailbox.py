@@ -114,6 +114,7 @@ def send(
     kind: str | None = None,
     prio: str | None = None,
     quiet: bool = False,
+    letter_id: str | None = None,
 ) -> Path:
     """Write one letter into (to_role, to_session_id)'s box. Returns the
     final path. Delivery == the file exists; nothing is typed anywhere.
@@ -123,6 +124,11 @@ def send(
     scanning the box with `glob("*.json")` never observes a partial write --
     the temp file's `.tmp` suffix doesn't match that glob until the rename
     makes it a `.json` file in one filesystem operation.
+
+    When `letter_id` is supplied (ORG-283133 S2 Part C), it names the inbox
+    file (`id-<letter_id>.json`) deterministically and is stored in `"id"`:
+    if that id already exists in the box or its `read/` archive, no duplicate
+    copy is written and the existing path is returned.
 
     `subject`, `kind` and `prio` are stored only in envelope mode (see the
     module docstring); off, they are ignored and the letter is unchanged.
@@ -135,6 +141,12 @@ def send(
         )
     if not isinstance(to_session_id, str) or not to_session_id.strip():
         raise ValueError(f"invalid to_session_id {to_session_id!r}")
+    if letter_id is not None:
+        if not isinstance(letter_id, str) or not _ID_RE.fullmatch(letter_id):
+            raise ValueError(f"invalid letter_id {letter_id!r}")
+        existing = _find_letter_path(to_role, to_session_id, letter_id, root)
+        if existing is not None:
+            return existing[1]
     envelope = None
     if envelope_on():
         kind = kind or "message"
@@ -146,7 +158,7 @@ def send(
         subj = resolve_subject(subject, body)[0]
         if kind != "order" and subj.lower().startswith("order #"):
             subj = ("re: " + subj)[:SUBJECT_MAX]   # only relay_to_session names an order
-        envelope = {"id": _new_id(), "subject": subj,
+        envelope = {"id": letter_id or _new_id(), "subject": subj,
                     "kind": kind, "prio": prio, "read_at": None}
     box = _box(to_role, to_session_id, root)
     box.mkdir(parents=True, exist_ok=True)
@@ -158,10 +170,12 @@ def send(
     }
     if envelope:
         letter.update(envelope)   # before the body: the sweep reads only a letter's first HEAD_BYTES
+    elif letter_id is not None:
+        letter["id"] = letter_id
     if quiet:
         letter["quiet"] = True    # before the body: quiet for any role (sweeps and rewake ladder skip it)
     letter["body"] = body
-    final = box / f"{_ts()}-{from_role}-{from_session_id}.json"
+    final = box / (f"id-{letter_id}.json" if letter_id is not None else f"{_ts()}-{from_role}-{from_session_id}.json")
     fd, tmp = tempfile.mkstemp(dir=str(box), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -235,6 +249,65 @@ def peek(role: str, session_id: str, *, root: Path | None = None) -> list[dict]:
     return out
 
 
+def _find_letter_path(
+    role: str, session_id: str, letter_id: str, root: Path | None
+) -> tuple[str, Path] | None:
+    """Return `("unread"|"read", path)` if `letter_id` already exists in box or `read/`."""
+    if not isinstance(letter_id, str) or not _ID_RE.fullmatch(letter_id):
+        return None
+    box = _box(role, session_id, root)
+    det_name = f"id-{letter_id}.json"
+    det_unread = box / det_name
+    if det_unread.is_file() and not det_unread.is_symlink():
+        return ("unread", det_unread)
+    det_read = _read_box(box) / det_name
+    if det_read.is_file() and not det_read.is_symlink():
+        return ("read", det_read)
+    with _BoxView(box) as view:
+        for name, letter in view.letters():
+            if letter.get("id") == letter_id:
+                return ("unread", box / name)
+    for name, letter in _read_dir_letters(box):
+        if letter.get("id") == letter_id:
+            return ("read", _read_box(box) / name)
+    return None
+
+
+def has_letter(
+    role: str, session_id: str, letter_id: str, *, root: Path | None = None
+) -> str | None:
+    """Check whether `letter_id` is already present in the recipient box:
+    returns `'unread'`, `'read'`, or `None`."""
+    found = _find_letter_path(role, session_id, letter_id, root)
+    return found[0] if found is not None else None
+
+
+def _note_drained_read_proof(letters: list[dict]) -> None:
+    """Lazy best-effort read-proof update on hub `letters` rows (ORG_LETTER_OUTBOX=1 only).
+    Never raises and never imports `lib.db` when the flag is off."""
+    if not letters:
+        return
+    try:
+        from lib import letter_delivery
+        if not letter_delivery.outbox_enabled():
+            return
+        hub_ids = []
+        for item in letters:
+            hid = letter_delivery.parse_hub_letter_id(item.get("id"))
+            if hid is not None:
+                hub_ids.append(hid)
+        if not hub_ids:
+            return
+        from lib import db
+        for hid in hub_ids:
+            try:
+                db.advance_letter_state(hid, "read")
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def drain(role: str, session_id: str, *, root: Path | None = None) -> list[dict]:
     """Exactly-once: each letter is read, handed back, and only THEN
     deleted -- never delete-then-read. A letter that fails to parse is left
@@ -247,7 +320,9 @@ def drain(role: str, session_id: str, *, root: Path | None = None) -> list[dict]
     RETAIN_DAYS are pruned. Still exactly-once: an archived letter is no
     longer in the box, so no later drain returns it."""
     if envelope_on():
-        return _drain_envelope(role, session_id, root)
+        out = _drain_envelope(role, session_id, root)
+        _note_drained_read_proof(out)
+        return out
     out = []
     for p in _letters(role, session_id, root):
         try:
@@ -256,6 +331,7 @@ def drain(role: str, session_id: str, *, root: Path | None = None) -> list[dict]
             continue
         p.unlink(missing_ok=True)
         out.append(letter)
+    _note_drained_read_proof(out)
     return out
 
 
