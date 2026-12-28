@@ -184,7 +184,7 @@ MemoryMax=$MEMORY_MAX
 MemorySwapMax=$SWAP_MAX
 OOMPolicy=continue
 OOMScoreAdjust=500
-CPUWeight=50
+CPUWeight=300
 TasksMax=512
 
 [Install]
