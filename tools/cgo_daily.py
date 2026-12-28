@@ -569,6 +569,21 @@ def build_daily_digest(
     if top_drops["items"] is None:
         missing_data.append({"source": "retention_map", "field": "top_drop_seconds", "reason": str(top_drops["reason"])})
 
+    rl_cfg = cfg.get("rebate_leads") or {}
+    rl_name = str(rl_cfg.get("output_filename") or "rebate_leads.json")
+    rl_path = daily_dir / rl_name
+    rl_data = _read_json(rl_path)
+    if rl_data is not None:
+        rebate_leads_summary: dict[str, Any] = {
+            "available": True,
+            "path": str(rl_path),
+            "sources": {k: (v.get("status") if isinstance(v, Mapping) else None) for k, v in (rl_data.get("sources") or {}).items()},
+            "data_quality_flags": rl_data.get("data_quality_flags") or [],
+        }
+    else:
+        rebate_leads_summary = {"available": False, "path": str(rl_path), "reason": f"missing {rl_name}"}
+        missing_data.append({"source": "rebate_leads", "field": rl_name, "reason": f"missing {rl_name}"})
+
     digest: dict[str, Any] = {
         "schema_version": "cgo-daily-digest.v1",
         "date": date_str,
@@ -584,10 +599,10 @@ def build_daily_digest(
         "d7_due": d7_due,
         "d30_due": d30_due,
         "top_retention_drops": top_drops,
+        "rebate_leads": rebate_leads_summary,
         "missing_data": missing_data,
         "out_of_scope": {
             "competitor_channels": "pending_ceo_list_and_g1",
-            "rebate_leads": "pending_cos_source_confirmation",
         },
     }
     _write_json_atomic(digest_path, digest)
@@ -738,6 +753,42 @@ def run_pull_pipeline(
             step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": f"timeout_after_{int(yt_timeout)}s"}
         except Exception as exc:  # noqa: BLE001
             step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": f"{type(exc).__name__}"}
+
+    # 3. Zero-model read-only rebate_leads.json exporter (#107).
+    rl_cfg = eff_cfg.get("rebate_leads") or {}
+    if rl_cfg.get("enabled", True):
+        rl_name = str(rl_cfg.get("output_filename") or "rebate_leads.json")
+        rl_kw_cfg = _resolve_path(ROOT, str(rl_cfg.get("keywords_config") or "config/tiktok-keywords.yaml"))
+        if dry_run:
+            step_statuses["rebate_leads"] = {
+                "status": "dry_run",
+                "output": str(daily_dir / rl_name),
+                "exit_code": None,
+                "reason": None,
+            }
+        else:
+            try:
+                from tools import rebate_leads_export
+
+                rl_payload, _rl_path = rebate_leads_export.export_rebate_leads(
+                    date_str=eff_date,
+                    out_path=daily_dir / rl_name,
+                    keywords_config=rl_kw_cfg,
+                    root=root,
+                )
+                rl_statuses = {k: (v.get("status") if isinstance(v, Mapping) else None) for k, v in (rl_payload.get("sources") or {}).items()}
+                has_err = any(s in ("error", "stale") for s in rl_statuses.values())
+                step_statuses["rebate_leads"] = {
+                    "status": "degraded" if has_err else "ok",
+                    "exit_code": 0,
+                    "reason": ",".join(rl_payload.get("data_quality_flags") or []) if has_err else None,
+                }
+            except Exception as exc:  # noqa: BLE001 -- never abort digest write
+                step_statuses["rebate_leads"] = {
+                    "status": "failed",
+                    "exit_code": None,
+                    "reason": f"{type(exc).__name__}",
+                }
 
     if dry_run:
         return {
