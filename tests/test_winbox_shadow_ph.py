@@ -184,7 +184,7 @@ def test_a_project_head_gets_its_own_home_row_and_closing_archives_it(
     assert run[run.index("--workspace") + 1] == "ws-ea"
 
     from lib import mesh
-    monkeypatch.setattr(mesh, "dispatch", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(mesh, "dispatch", lambda *a, **k: {"ok": True, "result": {"closed": True, "verified": True}})
     paseo_ph.close_shadow_ph("7d219706", config_path=tmp_path / "none.yaml", **paths)
     assert ("workspace", "archive", "ws-ea") in calls
 
@@ -258,7 +258,7 @@ def test_open_shadow_tab_attaches_to_cxo_workspace_and_close_shadow_cleans_all(
     # Restore fake_run and test close_shadow_ph
     monkeypatch.setattr(paseo_ph, "_run", fake_run)
     dispatched: list[tuple[Any, ...]] = []
-    monkeypatch.setattr(mesh, "dispatch", lambda *a, **kw: dispatched.append(a) or {"ok": True, "result": {"closed": True}})
+    monkeypatch.setattr(mesh, "dispatch", lambda *a, **kw: dispatched.append(a) or {"ok": True, "result": {"closed": True, "verified": True}})
 
     closed = paseo_ph.close_shadow_ph(
         "11223344",
@@ -293,7 +293,7 @@ def test_verb_close_paseo_ph_verifies_owner_and_cleans_locks(
     monkeypatch.setattr(paseo_ph, "ROOT", tmp_path)
     monkeypatch.setattr(paseo_ph, "LOCKS_DIR", locks)
     archived: list[str] = []
-    monkeypatch.setattr(paseo_names, "close", lambda x: archived.append(x))
+    monkeypatch.setattr(paseo_names, "close", lambda x: archived.append(x) or SimpleNamespace(returncode=0, stdout="{}", stderr=""))
     monkeypatch.setattr(nd.subprocess, "run", lambda *_a, **_kw: SimpleNamespace(returncode=0))
 
     with pytest.raises(nd.Refusal, match="owner mismatch"):
@@ -301,10 +301,16 @@ def test_verb_close_paseo_ph_verifies_owner_and_cleans_locks(
     assert archived == []
 
     res = nd.verb_close_paseo_ph("cto", "c93d9ff5", "11223344")
-    assert res == {"closed": True, "session_id": "11223344"}
+    assert res == {
+        "closed": True,
+        "verified": True,
+        "already": False,
+        "session_id": "11223344",
+        "handoff": str(handoff_dir / "project_head-11223344.md"),
+    }
     assert archived == [aid]
-    assert list(locks.glob("project_head-11223344.*")) == []
-    assert not (handoff_dir / "project_head-11223344.md").exists()
+    assert [p.name for p in locks.glob("project_head-11223344.*")] == ["project_head-11223344.closed"]
+    assert (handoff_dir / "project_head-11223344.md").exists()
 
 
 def test_spawn_ph_allows_paseo_on_winbox_and_auto_opens_shadow_tab(monkeypatch: pytest.MonkeyPatch) -> None:
