@@ -200,6 +200,9 @@ def test_unreadable_source_is_unknown_never_zero():
 
 
 def test_overlap_touches_leases_render_and_cgo_pull_window():
+    in_window = datetime(2026, 12, 28, 23, 30, tzinfo=timezone.utc)   # 06:30 TH
+    out_window = datetime(2026, 12, 28, 23, 45, tzinfo=timezone.utc)  # 06:45 TH
+
     assert capacity.overlap_reason(
         {"id": "j2", "kind": "code", "project": "demo", "touches": ["tools/b.py"], "leases": ["db_ro"]},
         [{"id": "j1", "kind": "code", "project": "demo", "touches": ["tools/a.py"], "leases": ["browser_1"]}],
@@ -224,6 +227,7 @@ def test_overlap_touches_leases_render_and_cgo_pull_window():
             {"id": "r2", "kind": "render"},
             [{"id": "r1", "kind": "edit"}],
             host=h,
+            now=out_window,
         ))
     assert capacity.overlap_reason(
         {"id": "r2", "kind": "render"},
@@ -231,8 +235,6 @@ def test_overlap_touches_leases_render_and_cgo_pull_window():
         host="mac",
     ) is None
 
-    in_window = datetime(2026, 12, 28, 23, 30, tzinfo=timezone.utc)   # 06:30 TH
-    out_window = datetime(2026, 12, 28, 23, 45, tzinfo=timezone.utc)  # 06:45 TH
     assert capacity.is_cgo_pull_window(in_window) is True
     assert capacity.is_cgo_pull_window(out_window) is False
     assert "06:25-06:45" in str(capacity.overlap_reason(
