@@ -1,0 +1,78 @@
+# Unified Video QC Channel Profile: MYPASAKON
+channel: mypasakon
+display_name: "MYPASAKON"
+series: ["story", "tutorial"]
+anchor: left
+fixture: false
+brand_lock_path: "config/channels/mypasakon/BRAND_LOCK.json"
+templates_ref: "config/creative/edit-templates.yaml"
+engine: pillow_opencv_ffmpeg
+
+palette:
+  bg: "#191410"
+  ink: "#FFF9ED"
+  gold: "#E4C68B"
+  red: "#E85448"
+  green: "#6EC878"
+  yellow: "#FFDB56"
+
+fonts:
+  allowed_families: ["Kanit", "Sacramento", "Sarabun"]
+  forbid_fallback: ["NotoSansThai", "Arial", "DejaVuSans"]
+  signature_font_measure:
+    text: "MYPASAKON"
+    size_px: 36
+    design_box_w_px: 210
+    measured_prod_ink_w_px: 336
+    rel_paths:
+      - "assets/fonts/mypasakon/Sacramento-Regular.ttf"
+      - "/opt/MoonieXHQ/Work/_shared_mypasakon/signature_fonts/Sacramento-Regular.ttf"
+
+brand_mark:
+  signature_pos: {x: 108, y: 248}
+  rule_bar: {w: 82, h: 4.5, color: "#E4C68B"}
+  partner_logo_pos: {right: 108, top: 248, max_height_px: 71}
+  header_height_px: 71
+  min_presence_pct: 95.0
+
+caption_variants:
+  floating_7day:
+    font: "Kanit"
+    border_px: 0
+    forbid_bordered_capsule: true
+  standard_cap:
+    font: "Kanit"
+    size_px: 48
+
+module_rules:
+  pip_circle:
+    min_diam_px: 360
+    min_area_pct: 4.9
+    max_area_pct: 10.0
+    min_face_ratio: 0.42
+    max_face_ratio: 0.72
+    min_bottom_clear_pct: 12.0
+    min_top_clear_pct: 8.0
+    max_cy_offset_pct: 12.0
+  opening_circle:
+    min_area_pct: 15.0
+    max_area_pct: 25.0
+    min_bottom_clear_pct: 10.0
+    max_cy_offset_pct: 12.0
+
+audio:
+  lufs_range: [-16.5, -11.5]
+  target_lufs: -14.0
+  max_true_peak_dbtp: -1.5
+
+credit_pill_allowed_types: ["news_clip", "real_photo"]
+
+# Cross-channel isolation: any token below appearing in MPK spec/manifest/asset paths triggers BLOCK.
+forbidden_cross_channel_tokens:
+  - "black_liquidity"
+  - "blackliquidity"
+  - "bl_ep"
+  - "bl-ep"
+  - "bl_logo"
+  - "ff2d40"
+  - "f4df14"

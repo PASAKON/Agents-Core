@@ -83,10 +83,23 @@ def draw_hud_3beat(im: Any, draw: Any, header_date: str, brand: dict[str, Any], 
     f_sig = ImageFont.truetype(str(fonts["signature"]), 36, layout_engine=ImageFont.Layout.RAQM)
     f_dt = ImageFont.truetype(str(fonts["primary"]), 22, layout_engine=ImageFont.Layout.RAQM)
     draw.text((sx, sy), "MYPASAKON", font=f_sig, fill=ink)
+    sig_bb = draw.textbbox((sx, sy), "MYPASAKON", font=f_sig)
+    dt_bb = draw.textbbox((sx, sy + hdr_h - 24), header_date, font=f_dt)
+    ink_w = max(int(sig_bb[2] - sx), int(dt_bb[2] - sx), int(hud["rule_bar_px"]["w"]))
+    ink_h = max(hdr_h, int(max(sig_bb[3], dt_bb[3]) - sy))
     rb = hud["rule_bar_px"]
     draw.rectangle([sx, sy + 42, sx + int(rb["w"]), sy + 42 + max(2, int(rb["h"]))], fill=gold)
     draw.text((sx, sy + hdr_h - 24), header_date, font=f_dt, fill=gold)
-    drawn_boxes.append({"id": "hud_left", "x": sx, "y": sy, "w": 210, "h": hdr_h})
+    drawn_boxes.append({
+        "id": "hud_left",
+        "x": sx,
+        "y": sy,
+        "w": max(210, ink_w),
+        "h": ink_h,
+        "design_w": 210,
+        "ink_w": ink_w,
+        "ink_h": ink_h,
+    })
 
     if partner_logo_path and partner_logo_path.is_file():
         logo = Image.open(partner_logo_path).convert("RGBA")

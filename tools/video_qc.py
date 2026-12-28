@@ -1,0 +1,1391 @@
+#!/usr/bin/env python3
+"""Unified Config-Driven Video QC Engine (VQC-1228).
+
+Supports Channel/Series x Format (9:16 & 16:9) x Platform YAML matrices under
+config/video_qc/ with zero hardcoded channel logic, version-pinned rules & 1-flag
+rollback, fail-closed detector fault handling (UNKNOWN/BLOCK, never PASS),
+separate short_fast vs long_master queues, and capture_pack.v2 manifest binding.
+
+Reuses tools/video_check_common.py without breaking bl_checker.py,
+mypasakon_checker.py, video_preflight.py, or script_preflight.py.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any, Callable
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools import video_check_common as vcc  # noqa: E402
+
+DEFAULT_CONFIG_DIR = ROOT / "config" / "video_qc"
+DEFAULT_ENFORCE_ENV = "VIDEO_QC_ENFORCE"
+RESULT_SEVERITIES: tuple[str, ...] = ("BLOCK", "REVIEW", "UNKNOWN", "SUGGEST", "PASS", "N/A")
+CREDIT_PILL_ALLOWED_DEFAULT: tuple[str, ...] = ("news_clip", "real_photo")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"missing Video QC config file: {path}")
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid YAML mapping in {path}")
+    return data
+
+
+def load_rules_version(config_dir: Path | None = None, version: str | None = None) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Load merged rule definitions for a specific pinned version (supports inherits)."""
+    cfg_root = Path(config_dir or DEFAULT_CONFIG_DIR)
+    reg = _read_yaml(cfg_root / "rules.yaml")
+    versions = reg.get("versions") or {}
+    target = str(version or reg.get("default_rules_version") or "").strip()
+    if target not in versions:
+        raise ValueError(f"unknown rules version {target!r} (available: {sorted(versions)})")
+
+    chain: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    cur = target
+    while cur:
+        if cur in seen:
+            raise ValueError(f"circular rules inheritance at {cur!r}")
+        seen.add(cur)
+        entry = versions.get(cur)
+        if not isinstance(entry, dict):
+            raise ValueError(f"missing inherited rules version {cur!r}")
+        chain.append(entry)
+        cur = str(entry.get("inherits") or "").strip()
+
+    merged: dict[str, dict[str, Any]] = {}
+    for entry in reversed(chain):
+        for rid, rmeta in (entry.get("rules") or {}).items():
+            base = dict(merged.get(rid) or {})
+            base.update(rmeta or {})
+            merged[str(rid)] = base
+    return target, merged
+
+
+def load_qc_profile(
+    channel: str,
+    fmt: str,
+    platform: str,
+    *,
+    series: str | None = None,
+    trial: bool = False,
+    config_dir: Path | None = None,
+    rules_version: str | None = None,
+) -> dict[str, Any]:
+    """Load an isolated Channel x Series x Format x Platform profile with zero global cache."""
+    cfg_root = Path(config_dir or DEFAULT_CONFIG_DIR)
+    ch_cfg = _read_yaml(cfg_root / "channels" / f"{channel}.yaml")
+    if ch_cfg.get("fixture") and not trial:
+        raise ValueError(f"fixture cannot ship: channel {channel!r} requires trial=True")
+    allowed_series = ch_cfg.get("series") or []
+    if series is not None and allowed_series and series not in allowed_series:
+        raise ValueError(f"unsupported series {series!r} for channel {channel!r} (allowed: {allowed_series})")
+    fmt_cfg = _read_yaml(cfg_root / "formats" / f"{fmt}.yaml")
+    plat_cfg = _read_yaml(cfg_root / "platforms" / f"{platform}.yaml")
+    supported = plat_cfg.get("supported_formats") or []
+    if supported and fmt not in supported:
+        raise ValueError(f"platform {platform!r} does not support format {fmt!r} (supported: {supported})")
+    r_ver, rules = load_rules_version(cfg_root, version=rules_version)
+    return {
+        "channel_name": str(ch_cfg.get("channel") or channel),
+        "series_name": str(series) if series is not None else None,
+        "format_name": str(fmt_cfg.get("format") or fmt),
+        "platform_name": str(plat_cfg.get("platform") or platform),
+        "queue_lane": str(fmt_cfg.get("queue_lane") or "short_fast"),
+        "rules_version": r_ver,
+        "rules": rules,
+        "channel": ch_cfg,
+        "format": fmt_cfg,
+        "platform": plat_cfg,
+    }
+
+
+def resolve_layout_job(
+    channel: str,
+    series: str,
+    fmt: str,
+    platform: str,
+    episode: str,
+    revision: str,
+    *,
+    trial: bool = False,
+    config_dir: Path | None = None,
+    rules_version: str | None = None,
+) -> dict[str, Any]:
+    """Layout-Lab aligned resolver (`format_check.py`): deep-copied isolated job envelope."""
+    import copy
+
+    prof = load_qc_profile(
+        channel,
+        fmt,
+        platform,
+        series=series,
+        trial=trial,
+        config_dir=config_dir,
+        rules_version=rules_version,
+    )
+    return copy.deepcopy({
+        "job": [channel, series, fmt, platform, str(episode), str(revision), prof["rules_version"]],
+        "lane": prof["queue_lane"],
+        "brand": prof["channel"],
+        "layout": prof["format"],
+        "platform": prof["platform"],
+    })
+
+
+def place_layer(
+    src: tuple[float, float],
+    area: tuple[float, float, float, float] | list[float],
+    fit: str = "contain",
+) -> list[float]:
+    """Aspect-preserving contain (evidence) or cover (presenter) placement (`format_check.py`)."""
+    w, h = float(src[0]), float(src[1])
+    x, y, area_w, area_h = (float(v) for v in area)
+    if min(w, h, area_w, area_h) <= 0 or fit not in ("contain", "cover"):
+        raise ValueError("bad geometry")
+    scale = (min if fit == "contain" else max)(area_w / w, area_h / h)
+    return [x + (area_w - w * scale) / 2.0, y + (area_h - h * scale) / 2.0, w * scale, h * scale]
+
+
+def audit_layout_geometry(
+    job: dict[str, Any],
+    src: tuple[float, float],
+    box: tuple[float, float, float, float] | list[float],
+    chapters: list[int | float],
+    duration_ms: int | float,
+    spans: list[tuple[int | float, int | float]],
+    *,
+    rel_tol: float = 0.005,
+    fit: str = "contain",
+    head_top_pct: float | None = None,
+    chin_bottom_pct: float | None = None,
+) -> list[str]:
+    """Layout-Lab aligned geometry audit returning sorted error codes:
+    STRETCH, CHAPTERS, TIMELINE, COVERAGE, HEAD_CLIPPED, CHIN_CLIPPED.
+    """
+    errs: list[str] = []
+    w, h = float(src[0]), float(src[1])
+    bw, bh = float(box[2]), float(box[3])
+    if min(w, h, bw, bh) <= 0 or not math.isclose(bw / w, bh / h, rel_tol=rel_tol):
+        errs.append("STRETCH")
+    if fit == "cover":
+        if head_top_pct is not None and float(head_top_pct) < 0.0:
+            errs.append("HEAD_CLIPPED")
+        if chin_bottom_pct is not None and float(chin_bottom_pct) < 0.0:
+            errs.append("CHIN_CLIPPED")
+    layout = job.get("layout") or {}
+    if layout.get("check_long_form_chapters") or layout.get("chapters"):
+        if (
+            not chapters
+            or chapters[0] != 0
+            or chapters[-1] >= duration_ms
+            or any(a >= b for a, b in zip(chapters, chapters[1:]))
+        ):
+            errs.append("CHAPTERS")
+    cursor = 0
+    for a, b in spans:
+        if a != cursor or b <= a:
+            errs.append("TIMELINE")
+        cursor = b
+    if cursor != duration_ms:
+        errs.append("COVERAGE")
+    return sorted(set(errs))
+
+
+def make_finding(
+    *,
+    result: str,
+    rule_id: str,
+    version: str,
+    scope: str,
+    shot_or_layer: str,
+    time_range: tuple[float, float] | list[float] | None,
+    expected: str,
+    actual: str,
+    method: str,
+    owner: str,
+    fix_action: str = "",
+    recheck: str = "",
+    frame_range: tuple[int, int] | list[int] | None = None,
+    confidence: float = 1.0,
+    evidence: str | None = None,
+) -> dict[str, Any]:
+    if result not in RESULT_SEVERITIES:
+        raise ValueError(f"invalid finding result {result!r}")
+    return {
+        "result": result,
+        "rule_id": f"{rule_id}@{version}",
+        "scope": scope,
+        "shot_or_layer": str(shot_or_layer),
+        "time_range": [round(float(time_range[0]), 3), round(float(time_range[1]), 3)] if time_range else None,
+        "frame_range": [int(frame_range[0]), int(frame_range[1])] if frame_range else None,
+        "expected": str(expected),
+        "actual": str(actual),
+        "method": str(method),
+        "confidence": round(float(confidence), 3),
+        "evidence": evidence,
+        "fix_action": str(fix_action),
+        "owner": str(owner),
+        "recheck": str(recheck),
+    }
+
+
+def compute_overall_status(findings: list[dict[str, Any]]) -> str:
+    """Fail-closed status rollup: never PASS when BLOCK, UNKNOWN, or REVIEW exists."""
+    results = {f.get("result") for f in findings}
+    if "BLOCK" in results:
+        return "BLOCK"
+    if "UNKNOWN" in results:
+        return "UNKNOWN"
+    if "REVIEW" in results:
+        return "REVIEW"
+    if "PASS" in results:
+        return "PASS"
+    return "N/A"
+
+
+def is_enforce_enabled(env: dict[str, str] | None = None) -> bool:
+    e = os.environ if env is None else env
+    raw = str(e.get(DEFAULT_ENFORCE_ENV, "1")).strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def run_detector_safe(
+    rule_id: str,
+    version: str,
+    scope: str,
+    owner: str,
+    fn: Callable[[], list[dict[str, Any]]],
+    *,
+    shot_or_layer: str = "clip",
+) -> list[dict[str, Any]]:
+    """Fail-closed wrapper: any detector crash/missing input emits UNKNOWN (never PASS)."""
+    try:
+        out = fn()
+        return list(out)
+    except Exception as exc:  # noqa: BLE001
+        return [make_finding(
+            result="UNKNOWN",
+            rule_id=rule_id,
+            version=version,
+            scope=scope,
+            shot_or_layer=shot_or_layer,
+            time_range=None,
+            expected="detector completes cleanly",
+            actual=f"detector_fault: {type(exc).__name__}: {exc}",
+            method="fail_closed_guard",
+            confidence=0.0,
+            fix_action="Repair missing input or detector error and re-run QC",
+            owner=owner,
+            recheck=f"re-run {rule_id}",
+        )]
+
+
+def merge_contiguous_events(
+    flagged_frames: list[dict[str, Any]],
+    *,
+    fps: float = 30.0,
+) -> list[dict[str, Any]]:
+    """Merge consecutive frame indices into single [t_start, t_end) / [f_start, f_end] spans."""
+    if not flagged_frames:
+        return []
+    ordered = sorted(flagged_frames, key=lambda r: int(r["frame"]))
+    events: list[dict[str, Any]] = []
+    cur_start = int(ordered[0]["frame"])
+    cur_end = cur_start
+    cur_items = [ordered[0]]
+    for row in ordered[1:]:
+        fi = int(row["frame"])
+        if fi <= cur_end + 1:
+            cur_end = max(cur_end, fi)
+            cur_items.append(row)
+        else:
+            events.append({
+                "frame_range": [cur_start, cur_end],
+                "time_range": [round(cur_start / fps, 3), round((cur_end + 1) / fps, 3)],
+                "frame_count": len(cur_items),
+                "sample": cur_items[0],
+            })
+            cur_start = cur_end = fi
+            cur_items = [row]
+    events.append({
+        "frame_range": [cur_start, cur_end],
+        "time_range": [round(cur_start / fps, 3), round((cur_end + 1) / fps, 3)],
+        "frame_count": len(cur_items),
+        "sample": cur_items[0],
+    })
+    return events
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Core & Channel Detectors
+# ═══════════════════════════════════════════════════════════════════════════
+
+def check_aspect_stretch(
+    layers: list[dict[str, Any]],
+    version: str,
+    *,
+    max_ratio_diff_pct: float = 2.0,
+    owner: str = "cto",
+) -> list[dict[str, Any]]:
+    """Detect non-uniform scaleX != scaleY or source-vs-dest aspect ratio stretching."""
+    findings: list[dict[str, Any]] = []
+    for layer in layers:
+        lid = str(layer.get("layer_id") or layer.get("id") or "layer")
+        tr = layer.get("time_range")
+        sx = layer.get("scale_x")
+        sy = layer.get("scale_y")
+        if sx is not None and sy is not None and float(sx) > 0 and float(sy) > 0:
+            diff_pct = abs(float(sx) - float(sy)) / max(float(sx), float(sy)) * 100.0
+            if diff_pct > max_ratio_diff_pct:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="ASPECT_NON_UNIFORM_STRETCH",
+                    version=version,
+                    scope="core",
+                    shot_or_layer=lid,
+                    time_range=tr,
+                    expected=f"scale_x == scale_y (diff <= {max_ratio_diff_pct:.1f}%)",
+                    actual=f"scale_x={sx:.4f}, scale_y={sy:.4f} (diff={diff_pct:.2f}%)",
+                    method="layer_transform_check",
+                    owner=owner,
+                    fix_action="Use uniform scaling + crop/re-layout; never stretch presenter/video layers.",
+                    recheck=f"re-check {lid} transform",
+                ))
+        sw, sh = layer.get("source_w"), layer.get("source_h")
+        dw, dh = layer.get("dest_w"), layer.get("dest_h")
+        if all(v is not None and float(v) > 0 for v in (sw, sh, dw, dh)):
+            src_ar = float(sw) / float(sh)
+            dst_ar = float(dw) / float(dh)
+            ar_diff_pct = abs(src_ar - dst_ar) / max(src_ar, dst_ar) * 100.0
+            if ar_diff_pct > max_ratio_diff_pct and not layer.get("cropped_to_fit", False):
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="ASPECT_NON_UNIFORM_STRETCH",
+                    version=version,
+                    scope="core",
+                    shot_or_layer=lid,
+                    time_range=tr,
+                    expected=f"aspect ratio preserved (diff <= {max_ratio_diff_pct:.1f}%)",
+                    actual=f"src={sw}x{sh} (AR {src_ar:.3f}) -> dst={dw}x{dh} (AR {dst_ar:.3f}, diff={ar_diff_pct:.2f}%)",
+                    method="source_vs_dest_aspect",
+                    owner=owner,
+                    fix_action="Re-layout or center-crop to match target aspect ratio; never squash/stretch.",
+                    recheck=f"verify {lid} crop/re-layout bbox",
+                ))
+    if not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="ASPECT_NON_UNIFORM_STRETCH",
+            version=version,
+            scope="core",
+            shot_or_layer="all_layers",
+            time_range=None,
+            expected=f"uniform scale & AR diff <= {max_ratio_diff_pct:.1f}%",
+            actual="no stretch detected",
+            method="layer_transform_and_aspect",
+            owner=owner,
+        ))
+    return findings
+
+
+def check_cross_channel_bleed(
+    channel_cfg: dict[str, Any],
+    texts_and_paths: list[tuple[str, str]],
+    version: str,
+) -> list[dict[str, Any]]:
+    """Hard-BLOCK forbidden foreign-channel tokens (assets, logos, fonts, presets, palette hex)."""
+    ch_name = str(channel_cfg.get("channel") or "unknown")
+    tokens = [str(t).strip().lower() for t in (channel_cfg.get("forbidden_cross_channel_tokens") or []) if str(t).strip()]
+    findings: list[dict[str, Any]] = []
+    for source_label, text in texts_and_paths:
+        low = str(text or "").lower()
+        for tok in tokens:
+            if tok in low:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="CROSS_CHANNEL_BLEED",
+                    version=version,
+                    scope="channel",
+                    shot_or_layer=source_label,
+                    time_range=None,
+                    expected=f"no foreign-channel token for {ch_name}",
+                    actual=f"found forbidden token {tok!r} in {source_label}",
+                    method="token_scan",
+                    owner="cmo",
+                    fix_action=f"Remove/replace foreign asset or preset {tok!r} with {ch_name}-approved asset.",
+                    recheck=f"re-scan {source_label} for cross-channel tokens",
+                ))
+    if not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="CROSS_CHANNEL_BLEED",
+            version=version,
+            scope="channel",
+            shot_or_layer=ch_name,
+            time_range=None,
+            expected=f"0 foreign tokens for {ch_name}",
+            actual="clean",
+            method="token_scan",
+            owner="cmo",
+        ))
+    return findings
+
+
+def check_subtitle_gaps(
+    cues: list[dict[str, Any]],
+    spoken_duration_s: float,
+    version: str,
+    *,
+    max_gap_s: float = 5.0,
+    severity: str = "BLOCK",
+) -> list[dict[str, Any]]:
+    """Flag continuous spoken segments longer than max_gap_s with zero active subtitle cues."""
+    if spoken_duration_s <= 0:
+        return [make_finding(
+            result="N/A",
+            rule_id="SUBTITLE_GAP_BLACKOUT",
+            version=version,
+            scope="core",
+            shot_or_layer="subtitles",
+            time_range=None,
+            expected="spoken_duration_s > 0",
+            actual="0.0s",
+            method="cue_coverage",
+            owner="cmo",
+        )]
+    spans: list[tuple[float, float]] = []
+    for c in cues:
+        s = float(c.get("start_s", c.get("start", 0.0)))
+        e = float(c.get("end_s", c.get("end", s)))
+        if e > s:
+            spans.append((max(0.0, s), min(spoken_duration_s, e)))
+    spans.sort()
+    merged: list[list[float]] = []
+    for s, e in spans:
+        if not merged or s > merged[-1][1]:
+            merged.append([s, e])
+        else:
+            merged[-1][1] = max(merged[-1][1], e)
+
+    gaps: list[tuple[float, float]] = []
+    cursor = 0.0
+    for s, e in merged:
+        if s - cursor > max_gap_s:
+            gaps.append((cursor, s))
+        cursor = max(cursor, e)
+    if spoken_duration_s - cursor > max_gap_s:
+        gaps.append((cursor, spoken_duration_s))
+
+    if not gaps:
+        return [make_finding(
+            result="PASS",
+            rule_id="SUBTITLE_GAP_BLACKOUT",
+            version=version,
+            scope="core",
+            shot_or_layer="subtitles",
+            time_range=[0.0, round(spoken_duration_s, 3)],
+            expected=f"no gap > {max_gap_s:.1f}s",
+            actual=f"{len(merged)} active cue spans cover speech",
+            method="cue_coverage",
+            owner="cmo",
+        )]
+    return [
+        make_finding(
+            result=severity,
+            rule_id="SUBTITLE_GAP_BLACKOUT",
+            version=version,
+            scope="core",
+            shot_or_layer="subtitles",
+            time_range=[g0, g1],
+            expected=f"subtitle gap <= {max_gap_s:.1f}s",
+            actual=f"missing subtitles for {g1 - g0:.2f}s ({g0:.2f}s..{g1:.2f}s)",
+            method="cue_coverage",
+            owner="cmo",
+            fix_action="Restore missing subtitle cues aligned to speech timestamps.",
+            recheck=f"re-verify subtitle cues across [{g0:.2f}s, {g1:.2f}s)",
+        )
+        for g0, g1 in gaps
+    ]
+
+
+def check_duplicate_assets(
+    current_assets: list[dict[str, Any]],
+    version: str,
+    *,
+    cross_episode_hashes: dict[str, str] | None = None,
+    max_hamming: int = 3,
+) -> list[dict[str, Any]]:
+    """Detect duplicate chart / recycled B-roll hashes within an episode or across episodes."""
+    findings: list[dict[str, Any]] = []
+    seen_local: dict[str, str] = {}
+    for asset in current_assets:
+        aid = str(asset.get("id") or "asset")
+        h = str(asset.get("sha256") or asset.get("md5") or "").strip().lower()
+        dh = str(asset.get("dhash") or "").strip().lower()
+        tr = asset.get("time_range")
+        if h:
+            if h in seen_local:
+                findings.append(make_finding(
+                    result="REVIEW",
+                    rule_id="DUPLICATE_ASSET_HASH",
+                    version=version,
+                    scope="core",
+                    shot_or_layer=aid,
+                    time_range=tr,
+                    expected="unique asset per shot",
+                    actual=f"exact hash match with {seen_local[h]} ({h[:12]})",
+                    method="sha256_or_md5",
+                    owner="cmo",
+                    fix_action="Replace recycled clip/chart or document intentional reuse.",
+                ))
+            else:
+                seen_local[h] = aid
+            if cross_episode_hashes and h in cross_episode_hashes:
+                findings.append(make_finding(
+                    result="REVIEW",
+                    rule_id="DUPLICATE_ASSET_HASH",
+                    version=version,
+                    scope="core",
+                    shot_or_layer=aid,
+                    time_range=tr,
+                    expected="no unlabelled cross-episode recycle",
+                    actual=f"matches prior episode asset {cross_episode_hashes[h]} ({h[:12]})",
+                    method="cross_episode_hash",
+                    owner="cmo",
+                    fix_action="Confirm asset is freshly generated or explicitly approved for reuse.",
+                ))
+        if dh and cross_episode_hashes:
+            for ref_h, ref_label in cross_episode_hashes.items():
+                if len(ref_h) == 16 and len(dh) == 16:
+                    try:
+                        dist = bin(int(dh, 16) ^ int(ref_h, 16)).count("1")
+                    except ValueError:
+                        continue
+                    if dist <= max_hamming:
+                        findings.append(make_finding(
+                            result="REVIEW",
+                            rule_id="DUPLICATE_ASSET_HASH",
+                            version=version,
+                            scope="core",
+                            shot_or_layer=aid,
+                            time_range=tr,
+                            expected=f"dHash distance > {max_hamming}",
+                            actual=f"near-duplicate of {ref_label} (hamming={dist})",
+                            method="dhash_64",
+                            owner="cmo",
+                            fix_action="Replace recycled chart/B-roll or mark approved template reuse.",
+                        ))
+    if not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="DUPLICATE_ASSET_HASH",
+            version=version,
+            scope="core",
+            shot_or_layer="assets",
+            time_range=None,
+            expected="no unexpected duplicate assets",
+            actual=f"checked {len(current_assets)} asset(s)",
+            method="hash_and_dhash",
+            owner="cmo",
+        ))
+    return findings
+
+
+def check_audio_tail_clip(
+    tail_last_50ms_db: float | None,
+    tail_clipped_samples: int,
+    duration_s: float,
+    version: str,
+    *,
+    threshold_db: float = -28.0,
+    severity: str = "BLOCK",
+) -> list[dict[str, Any]]:
+    if tail_last_50ms_db is None:
+        return [make_finding(
+            result="UNKNOWN",
+            rule_id="AUDIO_TAIL_CLIP",
+            version=version,
+            scope="core",
+            shot_or_layer="audio_tail",
+            time_range=None,
+            expected="measurable last-50ms RMS",
+            actual="missing audio tail samples",
+            method="tail_rms_db",
+            owner="cmo",
+        )]
+    if tail_last_50ms_db > threshold_db or tail_clipped_samples > 0:
+        return [make_finding(
+            result=severity,
+            rule_id="AUDIO_TAIL_CLIP",
+            version=version,
+            scope="core",
+            shot_or_layer="audio_tail",
+            time_range=[max(0.0, duration_s - 0.5), duration_s],
+            expected=f"last 50ms RMS <= {threshold_db:.1f} dB and 0 clipped samples",
+            actual=f"last_50ms_rms={tail_last_50ms_db:.2f} dB, clipped={tail_clipped_samples}",
+            method="tail_rms_db",
+            owner="cmo",
+            fix_action="Add 120-250ms tail padding + smooth fade-out so ending syllable/CTA is not clipped.",
+            recheck="re-measure last 50ms RMS",
+        )]
+    return [make_finding(
+        result="PASS",
+        rule_id="AUDIO_TAIL_CLIP",
+        version=version,
+        scope="core",
+        shot_or_layer="audio_tail",
+        time_range=[max(0.0, duration_s - 0.5), duration_s],
+        expected=f"last 50ms RMS <= {threshold_db:.1f} dB",
+        actual=f"last_50ms_rms={tail_last_50ms_db:.2f} dB, clipped=0",
+        method="tail_rms_db",
+        owner="cmo",
+    )]
+
+
+def check_freezes_with_exemptions(
+    freezes: list[dict[str, float]],
+    intentional_freezes: list[dict[str, Any]],
+    version: str,
+    *,
+    min_duration_s: float = 1.5,
+) -> list[dict[str, Any]]:
+    """Honor declared intentional_freeze [start_s, end_s) exemptions; BLOCK unintentional ones."""
+    unintended: list[dict[str, float]] = []
+    exempted: list[dict[str, float]] = []
+    for fz in freezes:
+        fs, fe = float(fz["start_s"]), float(fz["end_s"])
+        is_exempt = any(
+            float(ex.get("start_s", -1)) <= fs + 0.15 and float(ex.get("end_s", -1)) >= fe - 0.15
+            for ex in (intentional_freezes or [])
+        )
+        if is_exempt:
+            exempted.append(fz)
+        else:
+            unintended.append(fz)
+    findings: list[dict[str, Any]] = []
+    for fz in unintended:
+        findings.append(make_finding(
+            result="BLOCK",
+            rule_id="FREEZE_FULLCLIP",
+            version=version,
+            scope="core",
+            shot_or_layer="video_stream",
+            time_range=[fz["start_s"], fz["end_s"]],
+            expected=f"no unintended freeze >= {min_duration_s:.1f}s",
+            actual=f"frozen {fz['duration_s']:.2f}s ({fz['start_s']:.2f}s..{fz['end_s']:.2f}s)",
+            method="ffmpeg_freezedetect",
+            owner="cto",
+            fix_action="Add motion/cutaway or declare intentional_freeze window with reason in sidecar.",
+            recheck="re-run freezedetect",
+        ))
+    for fz in exempted:
+        findings.append(make_finding(
+            result="N/A",
+            rule_id="FREEZE_FULLCLIP",
+            version=version,
+            scope="episode",
+            shot_or_layer="intentional_freeze",
+            time_range=[fz["start_s"], fz["end_s"]],
+            expected="declared intentional_freeze",
+            actual=f"exempted freeze {fz['duration_s']:.2f}s",
+            method="sidecar_exemption",
+            owner="cmo",
+        ))
+    if not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="FREEZE_FULLCLIP",
+            version=version,
+            scope="core",
+            shot_or_layer="video_stream",
+            time_range=None,
+            expected=f"no freeze >= {min_duration_s:.1f}s",
+            actual="0 freezes",
+            method="ffmpeg_freezedetect",
+            owner="cto",
+        ))
+    return findings
+
+
+def measure_text_ink_width(text: str, font_path: Path | None, size_px: int) -> int | None:
+    """Dynamically measure rasterized Pillow ink width (returns None if font file missing)."""
+    if font_path is None or not Path(font_path).is_file():
+        return None
+    from PIL import Image, ImageDraw, ImageFont
+    font = ImageFont.truetype(str(font_path), int(size_px))
+    im = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    bb = d.textbbox((0, 0), text, font=font)
+    return int(bb[2] - bb[0])
+
+
+def _boxes_overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+    ax0, ay0, ax1, ay1 = a
+    bx0, by0, bx1, by1 = b
+    return ax0 < bx1 and ax1 > bx0 and ay0 < by1 and ay1 > by0
+
+
+def check_ink_box_collisions(
+    drawn_boxes: list[dict[str, Any]],
+    channel_cfg: dict[str, Any],
+    version: str,
+    *,
+    repo_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Expand hud_left using actual signature font ink width (e.g. 336px vs 210px) and detect collisions."""
+    root = Path(repo_root or ROOT)
+    sig_cfg = ((channel_cfg.get("fonts") or {}).get("signature_font_measure") or {})
+    expanded: list[tuple[str, tuple[float, float, float, float], dict[str, Any]]] = []
+    measured_hud_w: int | None = None
+    if sig_cfg:
+        for rel in sig_cfg.get("rel_paths") or []:
+            cand = Path(rel) if Path(rel).is_absolute() else root / str(rel)
+            if cand.is_file():
+                measured_hud_w = measure_text_ink_width(
+                    str(sig_cfg.get("text") or "MYPASAKON"),
+                    cand,
+                    int(sig_cfg.get("size_px") or 36),
+                )
+                break
+        if measured_hud_w is None and sig_cfg.get("measured_prod_ink_w_px"):
+            measured_hud_w = int(sig_cfg["measured_prod_ink_w_px"])
+
+    for b in drawn_boxes:
+        bid = str(b.get("id") or "box")
+        x = float(b.get("x", 0))
+        y = float(b.get("y", 0))
+        w = float(b.get("w", 0))
+        h = float(b.get("h", 0))
+        if bid == "hud_left" and measured_hud_w is not None:
+            w = max(w, float(b.get("ink_w") or 0), float(measured_hud_w))
+        expanded.append((bid, (x, y, x + w, y + h), b))
+
+    findings: list[dict[str, Any]] = []
+    for i in range(len(expanded)):
+        for j in range(i + 1, len(expanded)):
+            id_a, ra, ba = expanded[i]
+            id_b, rb, bb = expanded[j]
+            if ba.get("time_range") and bb.get("time_range"):
+                a0, a1 = ba["time_range"]
+                b0, b1 = bb["time_range"]
+                if a1 <= b0 or b1 <= a0:
+                    continue
+            if _boxes_overlap(ra, rb):
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="INK_BOX_COLLISION",
+                    version=version,
+                    scope="channel",
+                    shot_or_layer=f"{id_a}<->{id_b}",
+                    time_range=ba.get("time_range") or bb.get("time_range"),
+                    expected="0px overlap between rasterized ink boxes",
+                    actual=f"{id_a} {tuple(round(v) for v in ra)} collides with {id_b} {tuple(round(v) for v in rb)}",
+                    method="rasterized_ink_bbox",
+                    owner="cmo",
+                    fix_action=f"Move {id_b} outside actual rasterized ink box of {id_a}.",
+                    recheck="re-render manifest ink boxes and re-run collision check",
+                ))
+    if not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="INK_BOX_COLLISION",
+            version=version,
+            scope="channel",
+            shot_or_layer="all_boxes",
+            time_range=None,
+            expected="0 ink collisions",
+            actual=f"checked {len(expanded)} boxes (hud_left_ink_w={measured_hud_w})",
+            method="rasterized_ink_bbox",
+            owner="cmo",
+        ))
+    return findings
+
+
+def check_face_circle_frames(
+    frame_rows: list[dict[str, Any]],
+    module_rule: dict[str, Any],
+    version: str,
+    *,
+    module_name: str = "pip_circle",
+    fps: float = 30.0,
+) -> list[dict[str, Any]]:
+    """Evaluate pip_circle vs opening_circle separately and merge contiguous flagged frames."""
+    min_area = float(module_rule.get("min_area_pct", 4.9))
+    max_area = float(module_rule.get("max_area_pct", 10.0))
+    min_bot = float(module_rule.get("min_bottom_clear_pct", 12.0))
+    max_cy_off = float(module_rule.get("max_cy_offset_pct", 12.0))
+    flagged: list[dict[str, Any]] = []
+    for row in frame_rows:
+        area = float(row.get("area_pct", 0.0))
+        bot = float(row.get("bottom_clear_pct", 0.0))
+        cy_off = float(row.get("cy_offset_pct", 0.0))
+        errs: list[str] = []
+        if area < min_area or area > max_area:
+            errs.append(f"area={area:.2f}% outside [{min_area},{max_area}]")
+        if bot < min_bot:
+            errs.append(f"bottom_clear={bot:.1f}% < {min_bot:.1f}%")
+        if cy_off > max_cy_off:
+            errs.append(f"cy_off={cy_off:.1f}% > {max_cy_off:.1f}%")
+        if errs:
+            flagged.append({"frame": int(row["frame"]), "errs": errs})
+    events = merge_contiguous_events(flagged, fps=fps)
+    if not events:
+        return [make_finding(
+            result="PASS",
+            rule_id="FACE_CIRCLE_PIP" if module_name == "pip_circle" else "FACE_CIRCLE_OPENING",
+            version=version,
+            scope="module",
+            shot_or_layer=module_name,
+            time_range=None,
+            expected=f"{module_name} area [{min_area},{max_area}]% bot_clear>={min_bot}% cy_off<={max_cy_off}%",
+            actual=f"0/{len(frame_rows)} frames flagged",
+            method="circle_badge_per_frame",
+            owner="cmo",
+        )]
+    return [
+        make_finding(
+            result="BLOCK",
+            rule_id="FACE_CIRCLE_PIP" if module_name == "pip_circle" else "FACE_CIRCLE_OPENING",
+            version=version,
+            scope="module",
+            shot_or_layer=module_name,
+            time_range=ev["time_range"],
+            frame_range=ev["frame_range"],
+            expected=f"{module_name} area [{min_area},{max_area}]% bot_clear>={min_bot}% cy_off<={max_cy_off}%",
+            actual=f"{ev['frame_count']} frames flagged ({'; '.join(ev['sample']['errs'])})",
+            method="circle_badge_per_frame",
+            owner="cmo",
+            fix_action="Re-frame presenter inside circle badge with tracked cy across shot cuts.",
+            recheck=f"re-audit frames {ev['frame_range'][0]}..{ev['frame_range'][1]}",
+        )
+        for ev in events
+    ]
+
+
+def check_privacy_30fps_frames(
+    risk_frames: list[dict[str, Any]],
+    version: str,
+    *,
+    fps: float = 30.0,
+) -> list[dict[str, Any]]:
+    """Flag even a SINGLE uncensored PII frame inside 30fps risk spans."""
+    leaked = [r for r in risk_frames if r.get("leaked") or r.get("pii_detected")]
+    events = merge_contiguous_events(leaked, fps=fps)
+    if not events:
+        return [make_finding(
+            result="PASS",
+            rule_id="PRIVACY_30FPS_RISK",
+            version=version,
+            scope="core",
+            shot_or_layer="screen_record",
+            time_range=None,
+            expected="0 leaked frames across all risk frames at 30fps",
+            actual=f"0/{len(risk_frames)} frames leaked",
+            method="30fps_privacy_scan",
+            owner="cto",
+        )]
+    return [
+        make_finding(
+            result="BLOCK",
+            rule_id="PRIVACY_30FPS_RISK",
+            version=version,
+            scope="core",
+            shot_or_layer="screen_record",
+            time_range=ev["time_range"],
+            frame_range=ev["frame_range"],
+            expected="0 leaked PII frames at 30fps",
+            actual=f"{ev['frame_count']} leaked frame(s): {ev['sample'].get('reason', 'pii_visible')}",
+            method="30fps_privacy_scan",
+            owner="cto",
+            fix_action="Censor exposed PII region with capture_operator.py censor across full frame span.",
+            recheck=f"re-scan frames {ev['frame_range'][0]}..{ev['frame_range'][1]} at 30fps",
+        )
+        for ev in events
+    ]
+
+
+def check_long_form_16x9(
+    spec: dict[str, Any],
+    format_cfg: dict[str, Any],
+    rules: dict[str, dict[str, Any]],
+    version: str,
+) -> list[dict[str, Any]]:
+    """Long-form 16:9 checks: monotonic chapters, continuous audio across chunks, chunk+master sync."""
+    findings: list[dict[str, Any]] = []
+    if format_cfg.get("check_long_form_chapters"):
+        chapters = spec.get("chapters") or []
+        prev_t = -1.0
+        bad = None
+        for ch in chapters:
+            t = float(ch.get("start_s", -1.0))
+            if t < 0 or t <= prev_t or not str(ch.get("title") or "").strip():
+                bad = ch
+                break
+            prev_t = t
+        if len(chapters) < 2 or bad is not None:
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="LONG_CHAPTERS_MONOTONIC",
+                version=version,
+                scope="format",
+                shot_or_layer="chapters",
+                time_range=None,
+                expected=">=2 chapters with strictly increasing start_s and non-empty titles",
+                actual=f"count={len(chapters)}, bad={bad}",
+                method="chapter_validation",
+                owner="cto",
+                fix_action="Fix YouTube chapter start_s ordering and titles.",
+            ))
+        else:
+            findings.append(make_finding(
+                result="PASS",
+                rule_id="LONG_CHAPTERS_MONOTONIC",
+                version=version,
+                scope="format",
+                shot_or_layer="chapters",
+                time_range=None,
+                expected="monotonic chapters",
+                actual=f"{len(chapters)} chapters valid",
+                method="chapter_validation",
+                owner="cto",
+            ))
+
+    if format_cfg.get("check_continuous_audio_chunks"):
+        max_gap = float((rules.get("LONG_CONTINUOUS_AUDIO") or {}).get("max_gap_s", 0.25))
+        chunks = sorted((spec.get("chunks") or []), key=lambda c: float(c.get("start_s", 0.0)))
+        if not chunks:
+            findings.append(make_finding(
+                result="UNKNOWN",
+                rule_id="LONG_CONTINUOUS_AUDIO",
+                version=version,
+                scope="format",
+                shot_or_layer="audio_chunks",
+                time_range=None,
+                expected="chunks list present for 16:9 long master",
+                actual="missing chunks metadata",
+                method="chunk_boundary_audio",
+                owner="cto",
+            ))
+        else:
+            gaps = []
+            for a, b in zip(chunks, chunks[1:]):
+                gap = float(b.get("start_s", 0.0)) - float(a.get("end_s", 0.0))
+                if gap > max_gap or gap < -max_gap:
+                    gaps.append((a.get("id"), b.get("id"), round(gap, 3)))
+            if gaps:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="LONG_CONTINUOUS_AUDIO",
+                    version=version,
+                    scope="format",
+                    shot_or_layer="audio_chunks",
+                    time_range=None,
+                    expected=f"chunk boundary gap within +-{max_gap:.2f}s",
+                    actual=f"boundary discontinuities: {gaps}",
+                    method="chunk_boundary_audio",
+                    owner="cto",
+                    fix_action="Align chunk start_s/end_s so audio is continuous across boundaries.",
+                ))
+            else:
+                findings.append(make_finding(
+                    result="PASS",
+                    rule_id="LONG_CONTINUOUS_AUDIO",
+                    version=version,
+                    scope="format",
+                    shot_or_layer="audio_chunks",
+                    time_range=None,
+                    expected="continuous chunk audio",
+                    actual=f"{len(chunks)} chunks contiguous",
+                    method="chunk_boundary_audio",
+                    owner="cto",
+                ))
+
+    if format_cfg.get("check_chunk_master_sync"):
+        chunks = spec.get("chunks") or []
+        master_dur = float(spec.get("master_duration_s") or 0.0)
+        if not chunks or master_dur <= 0:
+            findings.append(make_finding(
+                result="UNKNOWN",
+                rule_id="LONG_CHUNK_MASTER_SYNC",
+                version=version,
+                scope="format",
+                shot_or_layer="master_manifest",
+                time_range=None,
+                expected="chunk reviews + master_duration_s present",
+                actual=f"chunks={len(chunks)}, master_duration_s={master_dur}",
+                method="chunk_master_sync",
+                owner="cto",
+            ))
+        else:
+            unreviewed = [c.get("id") for c in chunks if c.get("review_status") not in ("PASS", "APPROVED")]
+            sum_dur = sum(float(c.get("end_s", 0.0)) - float(c.get("start_s", 0.0)) for c in chunks)
+            if unreviewed or abs(sum_dur - master_dur) > 0.5:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="LONG_CHUNK_MASTER_SYNC",
+                    version=version,
+                    scope="format",
+                    shot_or_layer="master_manifest",
+                    time_range=None,
+                    expected="all chunks reviewed & sum(chunks) == master_duration_s (+-0.5s)",
+                    actual=f"unreviewed={unreviewed}, sum_chunks={sum_dur:.2f}s vs master={master_dur:.2f}s",
+                    method="chunk_master_sync",
+                    owner="cto",
+                    fix_action="Complete chunk reviews and re-sync master duration.",
+                ))
+            else:
+                findings.append(make_finding(
+                    result="PASS",
+                    rule_id="LONG_CHUNK_MASTER_SYNC",
+                    version=version,
+                    scope="format",
+                    shot_or_layer="master_manifest",
+                    time_range=None,
+                    expected="chunks synced with master",
+                    actual=f"sum_chunks={sum_dur:.2f}s == master={master_dur:.2f}s",
+                    method="chunk_master_sync",
+                    owner="cto",
+                ))
+    return findings
+
+
+def check_capture_pack_v2(
+    pack_manifest: dict[str, Any],
+    channel_cfg: dict[str, Any],
+    version: str,
+) -> tuple[list[dict[str, Any]], str]:
+    """Validate capture_pack.v2 contract (PR #1310) and return (findings, pack_sha256)."""
+    raw_bytes = json.dumps(pack_manifest, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    pack_sha = hashlib.sha256(raw_bytes).hexdigest()
+    allowed = tuple(channel_cfg.get("credit_pill_allowed_types") or CREDIT_PILL_ALLOWED_DEFAULT)
+    findings: list[dict[str, Any]] = []
+    if pack_manifest.get("schema_version") != "capture_pack.v2":
+        findings.append(make_finding(
+            result="BLOCK",
+            rule_id="CAPTURE_PACK_SCHEMA",
+            version=version,
+            scope="core",
+            shot_or_layer="capture_pack",
+            time_range=None,
+            expected="schema_version == capture_pack.v2",
+            actual=str(pack_manifest.get("schema_version")),
+            method="manifest_validation",
+            owner="cto",
+        ))
+        return findings, pack_sha
+    for it in pack_manifest.get("items") or []:
+        if it.get("chosen_type") not in allowed and it.get("credit_pill"):
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="CAPTURE_PACK_CREDIT_PILL",
+                version=version,
+                scope="channel",
+                shot_or_layer=str(it.get("line_id") or "item"),
+                time_range=None,
+                expected=f"credit_pill only for {allowed}",
+                actual=f"credit_pill={it.get('credit_pill')!r} on chosen_type={it.get('chosen_type')!r}",
+                method="manifest_validation",
+                owner="cmo",
+            ))
+    return findings, pack_sha
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Separate Queue Partitioning (short_fast vs long_master)
+# ═══════════════════════════════════════════════════════════════════════════
+
+class UnifiedQCQueue:
+    """Lane-isolated QC job queue so long 16:9 jobs never block daily 9:16 shorts."""
+
+    def __init__(self) -> None:
+        self._lanes: dict[str, deque[dict[str, Any]]] = {
+            "short_fast": deque(),
+            "long_master": deque(),
+        }
+
+    def enqueue(self, job: dict[str, Any], format_cfg: dict[str, Any]) -> str:
+        lane = str(format_cfg.get("queue_lane") or "short_fast")
+        if lane not in self._lanes:
+            self._lanes[lane] = deque()
+        self._lanes[lane].append(dict(job))
+        return lane
+
+    def pop_next(self, lane: str) -> dict[str, Any] | None:
+        q = self._lanes.get(lane)
+        return q.popleft() if q else None
+
+    def size(self, lane: str) -> int:
+        return len(self._lanes.get(lane) or ())
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Top-Level Evaluation Entrypoint
+# ═══════════════════════════════════════════════════════════════════════════
+
+def evaluate_qc(
+    *,
+    channel: str,
+    fmt: str,
+    platform: str,
+    series: str | None = None,
+    trial: bool = False,
+    video_path: Path | None = None,
+    spec: dict[str, Any] | None = None,
+    capture_pack: dict[str, Any] | None = None,
+    config_dir: Path | None = None,
+    rules_version: str | None = None,
+    extra_detectors: list[tuple[str, str, str, Callable[[], list[dict[str, Any]]]]] | None = None,
+    cross_episode_hashes: dict[str, str] | None = None,
+    run_media_probes: bool = True,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run isolated config-driven QC and return a structured receipt dictionary."""
+    prof = load_qc_profile(channel, fmt, platform, series=series, trial=trial, config_dir=config_dir, rules_version=rules_version)
+    ver = prof["rules_version"]
+    rules = prof["rules"]
+    ch_cfg = prof["channel"]
+    fmt_cfg = prof["format"]
+    plat_cfg = prof["platform"]
+    sp = spec or {}
+    findings: list[dict[str, Any]] = []
+
+    video_sha = None
+    media_info: dict[str, Any] | None = None
+    if video_path is not None and run_media_probes:
+        try:
+            media_info = vcc.ffprobe_media(Path(video_path))
+            video_sha = vcc.sha256_file(Path(video_path))
+            findings.append(make_finding(
+                result="PASS" if (media_info["has_video"] and media_info["has_audio"]) else "BLOCK",
+                rule_id="MEDIA_STREAM_OK",
+                version=ver,
+                scope="core",
+                shot_or_layer="container",
+                time_range=[0.0, media_info["duration_s"]],
+                expected="video + audio streams present",
+                actual=f"has_video={media_info['has_video']}, has_audio={media_info['has_audio']}",
+                method="ffprobe",
+                owner="cto",
+            ))
+            ew, eh = int(fmt_cfg["width"]), int(fmt_cfg["height"])
+            res_ok = (media_info["width"], media_info["height"]) == (ew, eh)
+            findings.append(make_finding(
+                result="PASS" if res_ok else "BLOCK",
+                rule_id="MEDIA_RESOLUTION_OK",
+                version=ver,
+                scope="format",
+                shot_or_layer="video_stream",
+                time_range=None,
+                expected=f"{ew}x{eh}",
+                actual=f"{media_info['width']}x{media_info['height']}",
+                method="ffprobe",
+                owner="cto",
+                fix_action=f"Re-render natively at {ew}x{eh}; never stretch.",
+            ))
+            allowed_fps = fmt_cfg.get("fps_allowed") or [float(fmt_cfg.get("fps", 30.0))]
+            tol = float(fmt_cfg.get("fps_tolerance", 0.15))
+            fps_ok = any(abs(media_info["fps"] - float(f)) <= tol for f in allowed_fps)
+            findings.append(make_finding(
+                result="PASS" if fps_ok else "BLOCK",
+                rule_id="MEDIA_FPS_OK",
+                version=ver,
+                scope="core",
+                shot_or_layer="video_stream",
+                time_range=None,
+                expected=f"{allowed_fps} (+-{tol})",
+                actual=f"{media_info['fps']}",
+                method="ffprobe",
+                owner="cto",
+            ))
+        except Exception as exc:  # noqa: BLE001
+            findings.append(make_finding(
+                result="UNKNOWN",
+                rule_id="MEDIA_STREAM_OK",
+                version=ver,
+                scope="core",
+                shot_or_layer="container",
+                time_range=None,
+                expected="readable media file",
+                actual=f"probe_failed: {exc}",
+                method="ffprobe",
+                confidence=0.0,
+                owner="cto",
+            ))
+
+    # Layer / split-screen non-uniform aspect stretch check
+    if sp.get("layers"):
+        r_meta = rules.get("ASPECT_NON_UNIFORM_STRETCH") or {}
+        if r_meta.get("enabled", True):
+            findings.extend(check_aspect_stretch(
+                sp["layers"],
+                ver,
+                max_ratio_diff_pct=float(r_meta.get("max_ratio_diff_pct", 2.0)),
+            ))
+
+    # Cross-channel asset/token isolation (enabled in rules v1.1.0+)
+    bleed_meta = rules.get("CROSS_CHANNEL_BLEED") or {}
+    if bleed_meta.get("enabled", False):
+        pairs: list[tuple[str, str]] = []
+        for k in ("title", "caption", "script_text", "presenter_preset", "template"):
+            if sp.get(k):
+                pairs.append((k, str(sp[k])))
+        for asset in sp.get("assets") or []:
+            pairs.append((str(asset.get("id") or "asset"), json.dumps(asset, ensure_ascii=False)))
+        for fnt in sp.get("fonts_used") or []:
+            pairs.append(("fonts_used", str(fnt)))
+        if capture_pack:
+            pairs.append(("capture_pack", json.dumps(capture_pack.get("items") or [], ensure_ascii=False)))
+        findings.extend(check_cross_channel_bleed(ch_cfg, pairs, ver))
+
+    # Subtitle gap blackout detector
+    sub_meta = rules.get("SUBTITLE_GAP_BLACKOUT") or {}
+    if sub_meta.get("enabled", False) and ("cues" in sp or sp.get("spoken_duration_s")):
+        spoken_dur = float(sp.get("spoken_duration_s") or (media_info["duration_s"] if media_info else 0.0))
+        findings.extend(check_subtitle_gaps(
+            sp.get("cues") or [],
+            spoken_dur,
+            ver,
+            max_gap_s=float(sub_meta.get("max_gap_s", 5.0)),
+            severity=str(sub_meta.get("severity", "BLOCK")),
+        ))
+
+    # Duplicate chart / B-roll hash detector
+    dup_meta = rules.get("DUPLICATE_ASSET_HASH") or {}
+    if dup_meta.get("enabled", False) and sp.get("assets"):
+        findings.extend(check_duplicate_assets(
+            sp["assets"],
+            ver,
+            cross_episode_hashes=cross_episode_hashes,
+            max_hamming=int(dup_meta.get("max_hamming", 3)),
+        ))
+
+    # Ink-box collision check (uses dynamic Sacramento-Regular.ttf ink width when configured)
+    if sp.get("drawn_boxes") is not None:
+        findings.extend(check_ink_box_collisions(sp["drawn_boxes"], ch_cfg, ver))
+
+    # Freeze frames with declared intentional_freeze exemptions
+    if sp.get("detected_freezes") is not None:
+        findings.extend(check_freezes_with_exemptions(
+            sp["detected_freezes"],
+            sp.get("intentional_freezes") or [],
+            ver,
+            min_duration_s=float((rules.get("FREEZE_FULLCLIP") or {}).get("min_duration_s", 1.5)),
+        ))
+
+    # Face circle module rules (pip_circle vs opening_circle)
+    if sp.get("face_circle_frames") is not None:
+        mod_name = str(sp.get("face_circle_module") or "pip_circle")
+        mod_rule = ((ch_cfg.get("module_rules") or {}).get(mod_name) or {})
+        findings.extend(check_face_circle_frames(sp["face_circle_frames"], mod_rule, ver, module_name=mod_name))
+
+    # 30fps privacy leak check
+    if sp.get("privacy_risk_frames") is not None:
+        findings.extend(check_privacy_30fps_frames(sp["privacy_risk_frames"], ver))
+
+    # Audio tail clipping check
+    tail_meta = rules.get("AUDIO_TAIL_CLIP") or {}
+    if tail_meta.get("enabled", False) and sp.get("audio_tail"):
+        at = sp["audio_tail"]
+        findings.extend(check_audio_tail_clip(
+            at.get("tail_last_50ms_db"),
+            int(at.get("tail_clipped_samples", 0)),
+            float(media_info["duration_s"] if media_info else sp.get("duration_s", 0.0)),
+            ver,
+            threshold_db=float(tail_meta.get("tail_rms_block_db", -28.0)),
+            severity=str(tail_meta.get("severity", "BLOCK")),
+        ))
+
+    # Long-form 16:9 specific checks
+    if fmt_cfg.get("check_long_form_chapters") or fmt_cfg.get("check_continuous_audio_chunks"):
+        findings.extend(check_long_form_16x9(sp, fmt_cfg, rules, ver))
+
+    # capture_pack.v2 integration
+    pack_sha = None
+    if capture_pack is not None:
+        pf, pack_sha = check_capture_pack_v2(capture_pack, ch_cfg, ver)
+        findings.extend(pf)
+
+    # Extra pluggable detectors (always wrapped fail-closed)
+    for rid, scope, owner, fn in (extra_detectors or []):
+        findings.extend(run_detector_safe(rid, ver, scope, owner, fn))
+
+    overall = compute_overall_status(findings)
+    enforce = is_enforce_enabled(env)
+    return {
+        "schema_version": "video_qc_receipt.v1",
+        "generated_at_utc": _utc_now_iso(),
+        "channel": prof["channel_name"],
+        "format": prof["format_name"],
+        "platform": prof["platform_name"],
+        "queue_lane": prof["queue_lane"],
+        "rules_version": ver,
+        "mode": "enforce" if enforce else "report_only",
+        "overall_status": overall,
+        "gate_blocked": bool(enforce and overall in ("BLOCK", "UNKNOWN", "REVIEW")),
+        "video_path": str(video_path) if video_path else None,
+        "video_sha256": video_sha,
+        "capture_pack_sha256": pack_sha,
+        "script_preflight_sha256": sp.get("script_preflight_sha256"),
+        "platform_redzone": plat_cfg.get("redzone"),
+        "findings": findings,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    ap.add_argument("--channel", required=True)
+    ap.add_argument("--format", dest="fmt", required=True)
+    ap.add_argument("--platform", required=True)
+    ap.add_argument("--video", default=None)
+    ap.add_argument("--spec", default=None)
+    ap.add_argument("--capture-pack", default=None)
+    ap.add_argument("--config-dir", default=None)
+    ap.add_argument("--rules-version", default=None)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args(argv)
+
+    spec_data = json.loads(Path(args.spec).read_text(encoding="utf-8")) if args.spec else None
+    pack_data = json.loads(Path(args.capture_pack).read_text(encoding="utf-8")) if args.capture_pack else None
+    receipt = evaluate_qc(
+        channel=args.channel,
+        fmt=args.fmt,
+        platform=args.platform,
+        video_path=Path(args.video) if args.video else None,
+        spec=spec_data,
+        capture_pack=pack_data,
+        config_dir=Path(args.config_dir) if args.config_dir else None,
+        rules_version=args.rules_version,
+    )
+    rendered = json.dumps(receipt, indent=2, ensure_ascii=False) + "\n"
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(rendered, encoding="utf-8")
+    else:
+        print(rendered, end="")
+    return 1 if receipt["gate_blocked"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

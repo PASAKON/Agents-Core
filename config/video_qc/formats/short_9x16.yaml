@@ -1,0 +1,19 @@
+format: short_9x16
+display_name: "Vertical Short 9:16"
+queue_lane: short_fast
+width: 1080
+height: 1920
+aspect_ratio: 0.5625
+fps: 30.0
+fps_tolerance: 0.15
+max_duration_s: 180.0
+forbid_stretch_from_other_aspect: true
+max_aspect_stretch_pct: 0.5
+aspect_rel_tol: 0.005
+check_end_motion: true
+check_long_form_chapters: false
+check_continuous_audio_chunks: false
+check_chunk_master_sync: false
+regions:
+  evidence: [0, 0, 1080, 960]
+  host: [0, 960, 1080, 960]

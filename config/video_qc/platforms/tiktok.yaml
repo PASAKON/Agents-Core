@@ -1,0 +1,11 @@
+platform: tiktok
+display_name: "TikTok"
+supported_formats: ["short_9x16"]
+redzone:
+  safe_x: [108, 972]
+  safe_y_top: 240
+  right_rail_block:
+    x_min: 845
+    y_range: [940, 1710]
+  bottom_block_y: [1455, 1870]
+max_caption_hashtags_ai: 4
