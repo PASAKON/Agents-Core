@@ -24,7 +24,7 @@ render_plist() {
   <array>
     <string>/bin/sh</string>
     <string>-c</string>
-    <string>/usr/bin/pmset -a disablesleep 0; exec /usr/bin/python3 "${GUARD_PY}" run --config "${CONFIG_YAML}"</string>
+    <string>/usr/bin/pmset -a disablesleep 0; exec /usr/bin/python3 "${GUARD_PY}" --config "${CONFIG_YAML}" run</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

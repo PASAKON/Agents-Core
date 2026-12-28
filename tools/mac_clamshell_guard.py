@@ -250,15 +250,17 @@ def cmd_run(cfg: dict[str, Any]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", type=Path, default=argparse.SUPPRESS)
     ap = argparse.ArgumentParser(description="Mac lid-closed AC-only + thermal guard (#113)")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     ap.add_argument("--reset", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
-    sub.add_parser("run")
-    sub.add_parser("reset")
-    sub.add_parser("simulate")
+    sub.add_parser("run", parents=[common])
+    sub.add_parser("reset", parents=[common])
+    sub.add_parser("simulate", parents=[common])
     for name in ("once", "status"):
-        sub.add_parser(name).add_argument("--json", action="store_true")
+        sub.add_parser(name, parents=[common]).add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     if args.reset or args.cmd == "reset":

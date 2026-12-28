@@ -148,3 +148,6 @@ def test_simulate_cli_exits_zero_with_zero_real_pmset_calls(
     out = capsys.readouterr().out
     for name in ("ac_lid_closed", "unplug_on_battery", "reboot_reset", "thermal_serious_and_critical_trip"):
         assert name in out
+    cfg_path = str(ROOT / "config" / "mac-clamshell-guard.yaml")
+    assert mcg.main(["simulate", "--config", cfg_path]) == 0
+    assert mcg.main(["--config", cfg_path, "simulate"]) == 0
