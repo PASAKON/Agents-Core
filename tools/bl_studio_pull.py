@@ -1860,14 +1860,55 @@ def _format_content_xhr_diag(blobs: list[tuple[str, Any]], limit: int = 15) -> l
     return out
 
 
+# Hosts/paths/MIME types that can carry long-polling, SSE, livestream, or telemetry traffic.
+_SKIP_URL_SUBSTRINGS = (
+    "webcast",
+    "frontier",
+    "comet",
+    "livestream",
+    "event-stream",
+    "mon.tiktok",
+    "mon-va",
+    "mon-sg",
+    "mcs.tiktok",
+    "mcs-va",
+    "mcs-sg",
+    "log.tiktok",
+    "log-va",
+    "log-sg",
+    "slardar",
+    "mssdk",
+    "telemetry",
+    "starling",
+    "beacon",
+    "analytics.tiktok",
+    "pull-flv",
+    "pull-hls",
+    "pull-f5",
+    "push-rtmp",
+)
+_SKIP_MIME_SUBSTRINGS = ("event-stream", "octet-stream", "video/", "audio/", "image/", "font/")
+DEFAULT_MAX_LOOP_S = 600.0
+
+
+def _is_skipped_stream_url(raw_url: str) -> bool:
+    u = (raw_url or "").lower()
+    return any(tok in u for tok in _SKIP_URL_SUBSTRINGS)
+
+
+def _log_progress(msg: str) -> None:
+    print(f"[studio] {msg}", file=sys.stderr, flush=True)
+
+
 class StudioCDPBrowser:
     """Read-only CDP session over Browser Home `tiktok-bl` / `tiktok-mpk`.
 
     Opens its own temporary tab so existing Browser Home tabs are never disturbed,
-    intercepts XHR JSON via CDP `Network.responseReceived` + `Network.getResponseBody`
-    (drained strictly on the main fiber — never inside callbacks) plus Playwright's
-    `response` event backup, never clicks any UI element, enforces >= 3s pacing between
-    navigations, and closes only its own tab on exit.
+    intercepts XHR JSON strictly via CDP `Network.responseReceived` +
+    `Network.loadingFinished` + `Network.getResponseBody` (drained on the main fiber —
+    never inside callbacks and never via Playwright `page.on('response')` + `resp.text()`,
+    which hangs on streaming/long-polling fetches), never clicks any UI element, enforces
+    >= 3s pacing between navigations, and closes only its own tab on exit.
     """
 
     def __init__(
@@ -1886,7 +1927,6 @@ class StudioCDPBrowser:
         self._last_nav_ts: float | None = None
         self._pending_requests: dict[str, str] = {}
         self._finished_requests: set[str] = set()
-        self._pw_responses: list[Any] = []
         self.captured_blobs: list[tuple[str, Any]] = []
         self.last_content_url: str = ""
         self.last_content_blobs: list[tuple[str, Any]] = []
@@ -1910,7 +1950,8 @@ class StudioCDPBrowser:
                 raise RuntimeError(f"no browser context found on CDP {self.cdp_url}")
             ctx = self._browser.contexts[0]
             self.page = ctx.new_page()
-            self.page.on("response", self._on_pw_response)
+            if hasattr(self.page, "set_default_timeout"):
+                self.page.set_default_timeout(30_000)
             self.cdp = ctx.new_cdp_session(self.page)
             self.cdp.send("Network.enable")
             self.cdp.on("Network.responseReceived", self._on_response_received)
@@ -1941,21 +1982,6 @@ class StudioCDPBrowser:
             self._pw = None
             self._browser = None
 
-    def _on_pw_response(self, response: Any) -> None:
-        """Queue matching Playwright responses without calling .text()/.json() inside the dispatcher fiber."""
-        try:
-            raw_url = getattr(response, "url", "") or ""
-            if "tiktok.com" not in raw_url:
-                return
-            req = getattr(response, "request", None)
-            res_type = (getattr(req, "resource_type", "") or "").lower()
-            headers = getattr(response, "headers", None) or {}
-            ctype = str(headers.get("content-type") or headers.get("Content-Type") or "").lower()
-            if "json" in ctype or res_type in ("xhr", "fetch"):
-                self._pw_responses.append(response)
-        except Exception:
-            pass
-
     def _on_response_received(self, event: dict) -> None:
         """Record request metadata only — NEVER call self.cdp.send() inside a sync_playwright callback."""
         try:
@@ -1966,9 +1992,14 @@ class StudioCDPBrowser:
             res_type = (event.get("type") or "").lower()
             if not req_id or not raw_url:
                 return
+            if "tiktok.com" not in raw_url:
+                return
+            if _is_skipped_stream_url(raw_url):
+                return
+            if any(tok in mime for tok in _SKIP_MIME_SUBSTRINGS):
+                return
             if "json" in mime or res_type in ("xhr", "fetch"):
-                if "tiktok.com" in raw_url:
-                    self._pending_requests[req_id] = sanitize_url(raw_url)
+                self._pending_requests[req_id] = sanitize_url(raw_url)
         except Exception:
             pass
 
@@ -1998,27 +2029,8 @@ class StudioCDPBrowser:
                 return "permanent"
             return "retry"
 
-    def _drain_pw_responses(self) -> None:
-        """Drain queued Playwright responses strictly on the main fiber."""
-        if not self._pw_responses:
-            return
-        pending = list(self._pw_responses)
-        self._pw_responses.clear()
-        for resp in pending:
-            try:
-                raw_url = getattr(resp, "url", "") or ""
-                clean_url = sanitize_url(raw_url)
-                body_str = resp.text() or ""
-                if not body_str.strip().startswith(("{", "[")):
-                    continue
-                parsed = json.loads(body_str)
-                self.captured_blobs.append((clean_url, parsed))
-            except Exception:
-                pass
-
     def _drain_pending_bodies(self, *, only_finished: bool = False) -> None:
-        """Drain bodies strictly from the main fiber, popping req_id only on success or permanent error."""
-        self._drain_pw_responses()
+        """Drain CDP bodies strictly from the main fiber, popping req_id only on success or permanent error."""
         if only_finished:
             req_ids = [rid for rid in list(self._finished_requests) if rid in self._pending_requests]
         else:
@@ -2129,7 +2141,6 @@ class StudioCDPBrowser:
         self.captured_blobs.clear()
         self._pending_requests.clear()
         self._finished_requests.clear()
-        self._pw_responses.clear()
 
         if not expect_content_list:
             self.page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
@@ -2149,7 +2160,6 @@ class StudioCDPBrowser:
                 self.captured_blobs.clear()
                 self._pending_requests.clear()
                 self._finished_requests.clear()
-                self._pw_responses.clear()
                 self.page.reload(wait_until="domcontentloaded", timeout=30_000)
             self.check_guards()
             for _ in range(max_polls):
@@ -2248,6 +2258,7 @@ def run_live_pull(
     account_handle: str = "@black_liquidity",
     pacing_s: float = DEFAULT_PACING_S,
     max_videos: int = 50,
+    max_loop_s: float = DEFAULT_MAX_LOOP_S,
     browser_factory: Callable[[], StudioCDPBrowser] | None = None,
     reference_utc: datetime | None = None,
 ) -> tuple[dict, Path, Path]:
@@ -2264,6 +2275,7 @@ def run_live_pull(
     account_overview: dict | None = None
 
     try:
+        _log_progress(f"account={account_handle} attaching cdp={sanitize_url(cdp_url)}")
         browser.attach()
 
         # 1. Load Studio Content list page (wait for item_list itself up to 30s + 1 reload)
@@ -2296,8 +2308,21 @@ def run_live_pull(
 
         # 2. For each video posted in the last 30 days ONLY (up to max_videos), open its per-video analytics URL
         within_30d_rows = [r for r in content_rows if r.get("within_30d")]
-        for row in within_30d_rows[:max_videos]:
+        targets = within_30d_rows[:max_videos]
+        _log_progress(
+            f"account={account_handle} content_rows={len(content_rows)} "
+            f"within_30d={len(within_30d_rows)} querying={len(targets)} blobs={len(content_blobs_diag)}"
+        )
+        loop_start = time.monotonic()
+        for idx, row in enumerate(targets, start=1):
+            elapsed = time.monotonic() - loop_start
+            if max_loop_s > 0 and elapsed >= max_loop_s:
+                _log_progress(
+                    f"account={account_handle} loop cap reached after {idx - 1}/{len(targets)} ({elapsed:.1f}s)"
+                )
+                break
             vid = str(row["video_id"])
+            _log_progress(f"video {idx}/{len(targets)} id={vid}")
             target = STUDIO_VIDEO_ANALYTICS_URL_TMPL.format(video_id=vid)
 
             page_insight_blobs: list[dict] = []
@@ -2424,6 +2449,11 @@ def run_live_pull(
             f"empty content_list (videos=[]) while followers={f_desc} for {account_handle}; "
             f"refusing to overwrite pull output; final_url={content_final_url}; content_xhrs={diag_list}"
         )
+    _log_progress(
+        f"account={account_handle} done videos={len(payload['videos'])} "
+        f"analytics={len(analytics_by_vid)} penalties={len(penalties_by_vid)} "
+        f"overview={'yes' if account_overview is not None else 'no'}"
+    )
     json_path, csv_path = write_pull_outputs(payload, out_dir=out_dir, date_str=payload["pull_date"])
     return payload, json_path, csv_path
 
