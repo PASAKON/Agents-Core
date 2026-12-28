@@ -414,7 +414,7 @@ def test_contabo_round_trip(box):
     assert "/root/.local/bin" in next(x for x in unit.splitlines() if x.startswith("Environment=PATH="))
     assert not dropin.parent.exists()     # it would hide the unit's own PATH
     for line in ("MemoryMax=2560M", "MemorySwapMax=256M", "OOMPolicy=continue", "OOMScoreAdjust=500",
-                 "TasksMax=512", "CPUWeight=50", "StartLimitIntervalSec=0", "RestartSec=60", "ExecStartPre=/usr/bin/tmux list-sessions"):
+                 "TasksMax=512", "CPUWeight=300", "StartLimitIntervalSec=0", "RestartSec=60", "ExecStartPre=/usr/bin/tmux list-sessions"):
         assert line in unit
     pre = [line.split("=", 1)[1] for line in unit.splitlines() if line.startswith("ExecStartPre=")]
     assert pre[0] == f"{box.bin}/nft -f {lock_file}", "the lock is first and has no '-' prefix"
