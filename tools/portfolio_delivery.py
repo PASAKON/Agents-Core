@@ -67,11 +67,27 @@ def target(project: dict, live: set[str]) -> tuple[str | None, str]:
 
 
 def watch_box(box: str, lane: str | None = None) -> str | None:
-    """Retain a live owner; otherwise follow its lane's current live pointer."""
+    """Keep a live or unknown owner box; redirect only a confirmed closed owner to its lane's live box."""
+    from lib import presence
     try:
         live = live_boxes()
     except Exception:  # no hub (tests, an outage): keep the owner box, as before the fallback existed
         return box
     if box in live:
+        return box
+
+    def _hub_rows():
+        rows = []
+        for b in live:
+            r, _, s = b.partition("-")
+            if r and s:
+                rows.append({"role": r, "sid": s, "status": "idle", "stale": False})
+        return rows
+
+    try:
+        rec = presence.resolve(box, hub_rows_fn=_hub_rows)
+    except Exception:
+        return box
+    if rec.state in ("live", "unknown"):
         return box
     return lane_box(lane or box.partition("-")[0], live)

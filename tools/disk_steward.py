@@ -354,6 +354,7 @@ def letters(host, band, day, stamps, dry_run):
     watch.STATE_PATH = STATE / f'letters-{host}.json'
     try:
         state = watch.load_state(datetime.now(timezone.utc))
+        all_errors = []
         for box, body, kind, key in pending:
             episode = state['episodes'].setdefault(key, {'sent': [], 'start': watch._iso(datetime.now(timezone.utc)), 'red': False})
             if 'first' in episode['sent']:
@@ -363,16 +364,18 @@ def letters(host, band, day, stamps, dry_run):
                         bytes_before=None, bytes_after=None), dry_run)
             if not dry_run:
                 watch.save_state(state)
-                def send(role, sid, body, *_args, **kwargs):
-                    kwargs['kind'] = kind
+                def send(role, sid, body, *_args, _kind=kind, **kwargs):
+                    kwargs['kind'] = _kind
                     return mailbox.send(role, sid, body, 'system', 'disk-steward', **kwargs)
                 _, errors = watch.deliver([letter], state, send=send)
                 record(dict(name='letter', box=box, kind=kind, status='run', rc=1 if errors else 0,
                             bytes_before=None, bytes_after=None), False)
                 if errors:
-                    raise RuntimeError('; '.join(errors))
+                    all_errors.extend(errors)
         if totals:
             stamps.update(lanes=totals, lane_day=day)
+        if all_errors:
+            raise RuntimeError('; '.join(all_errors))
     finally:
         watch.STATE_PATH = old_path
 

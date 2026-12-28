@@ -318,22 +318,42 @@ def plan(found, state: dict, now: datetime) -> list[dict]:
 def deliver(letters, state: dict, *, send=mailbox.send) -> tuple[list[dict], list[str]]:
     """Send each letter and record it in `state`, saving after every one: a process killed
     between a send and its save would otherwise repeat it. Returns (sent, errors). A letter
-    that fails to send stays unrecorded and goes out on the next run."""
+    that fails to send stays unrecorded and goes out on the next run.
+
+    When redirected to another box (e.g. a closed PH -> lane lead), prepend a first line naming
+    the intended box, record `redirected_to` in the episode state, and never count it as
+    telling the PH."""
     sent, errors = [], []
     for letter in letters:
         try:
-            box = portfolio_delivery.watch_box(letter["box"], letter.get("lane"))
+            orig_box = letter["box"]
+            box = portfolio_delivery.watch_box(orig_box, letter.get("lane"))
             if not box:
                 errors.append("no live recipient")
                 continue
-            letter = {**letter, "box": box}
+            redirected = box != orig_box
+            body = (
+                f"redirected: meant for {orig_box}\n{letter['body']}"
+                if redirected
+                else letter["body"]
+            )
+            letter = {**letter, "box": box, "body": body}
+            if redirected:
+                letter["redirected_from"] = orig_box
+                letter["redirected_to"] = box
             role, sid = box.split("-", 1)
             send(role, sid, letter["body"], *FROM, kind="blocker", subject=letter["subject"])
             mail_wake.wake(box, "PORTFOLIO-WATCH")
         except Exception as e:
             errors.append(f"{letter['box']} <- {letter['subject']}: {type(e).__name__}")
             continue
-        state["episodes"][letter["key"]]["sent"].append(letter["step"])
+        ep = state["episodes"][letter["key"]]
+        if redirected:
+            ep["redirected_to"] = box
+            if not (orig_box.startswith("project_head-") and letter["step"] == "first"):
+                ep["sent"].append(letter["step"])
+        else:
+            ep["sent"].append(letter["step"])
         sent.append(letter)
         try:
             save_state(state)
