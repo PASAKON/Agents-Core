@@ -363,6 +363,14 @@ def count_running(
             elif rec.role == roles.PM_ROLE:
                 pm_n += 1
 
+        # Unclaimed running local Paseo rooms (ORG-283133 S4 review 3) never vanish as complete=True.
+        unclaimed_n = 0
+        if isinstance(rc_host, dict) and _is_int_count(rc_host.get("unclaimed_running_count")):
+            unclaimed_n = max(0, int(rc_host["unclaimed_running_count"]))
+        elif h == str(snap.get("host") or here).strip().lower() and _is_int_count(snap.get("unclaimed_running_count")):
+            unclaimed_n = max(0, int(snap["unclaimed_running_count"]))
+        unknown_n += unclaimed_n
+
         rooms_ok = h_hub_ok and h_paseo_ok
         known_slots = (tw_count or 0) + ph_running + sh_running + (tj_count or 0)
         complete = bool(h_tasks_ok and rooms_ok and t_ok and unknown_n == 0)
@@ -380,6 +388,7 @@ def count_running(
             "pm_rooms": pm_n if rooms_ok else (pm_n if (h_hub_ok or h_paseo_ok) else None),
             "asleep_rooms": asleep_n,
             "unknown_rooms": unknown_n,
+            "unclaimed_running_count": unclaimed_n,
             "timer_jobs": tj_count,
             "timer_other": t_other if t_ok else None,
             "slots_min": known_slots,

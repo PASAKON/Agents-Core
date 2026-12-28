@@ -290,9 +290,10 @@ def _read_paseo_and_shadow_records(
     here: str,
     paseo_runner: Callable[[], list[dict[str, Any]] | None] | None,
     shadow_rooms_fn: Callable[[], dict[str, dict[str, Any]]] | None,
-) -> tuple[bool, list[PresenceRecord], str]:
+    known_boxes: frozenset[tuple[str, str]] = frozenset(),
+) -> tuple[bool, list[PresenceRecord], str, list[dict[str, str]]]:
     if not _paseo_active_here(locks_dir, paseo_runner):
-        return True, [], "paseo_disabled"
+        return True, [], "paseo_disabled", []
 
     ok, res = _paseo_agent_ls(cache_key=f"{here}:{locks_dir}", ttl_s=ttl_s, runner=paseo_runner)
     verified = _iso_utc(now_dt)
@@ -308,6 +309,7 @@ def _read_paseo_and_shadow_records(
         paseo_err = str(res)
 
     out: list[PresenceRecord] = []
+    matched_agent_ids: set[str] = set()
 
     # 1. Local Paseo claims matched against agent labels (claim + labels MUST agree!)
     claim_files = sorted(locks_dir.glob("*.paseo")) if locks_dir.is_dir() else []
@@ -341,6 +343,7 @@ def _read_paseo_and_shadow_records(
                 reason="agent_missing",
             ))
             continue
+        matched_agent_ids.add(claim_val)
 
         labels = ag.get("labels") if isinstance(ag.get("labels"), dict) else {}
         lbl_role = str(labels.get("org.role") or "").strip().lower()
@@ -442,22 +445,51 @@ def _read_paseo_and_shadow_records(
         act = ""
         if matched_ag is None:
             state, reason = "unknown", "shadow_tab_unobserved"
-        elif matched_ag.get("archivedAt") or str(matched_ag.get("status") or "").lower() in _CLOSED_STATUSES:
-            state, reason = "closed", "shadow_archived"
-        elif str(matched_ag.get("status") or "").lower() in _LIVE_STATUSES:
-            mst = str(matched_ag.get("status") or "").lower()
-            state, reason, act = "live", "", mst
-        elif str(matched_ag.get("status") or "").lower() in _ASLEEP_STATUSES:
-            state, reason = "asleep", "shadow_idle_unloaded"
         else:
-            state, reason = "unknown", f"status:{matched_ag.get('status') or 'empty'}"
+            maid = str(matched_ag.get("id") or "").strip()
+            if maid:
+                matched_agent_ids.add(maid)
+            if matched_ag.get("archivedAt") or str(matched_ag.get("status") or "").lower() in _CLOSED_STATUSES:
+                state, reason = "closed", "shadow_archived"
+            elif str(matched_ag.get("status") or "").lower() in _LIVE_STATUSES:
+                mst = str(matched_ag.get("status") or "").lower()
+                state, reason, act = "live", "", mst
+            elif str(matched_ag.get("status") or "").lower() in _ASLEEP_STATUSES:
+                state, reason = "asleep", "shadow_idle_unloaded"
+            else:
+                state, reason = "unknown", f"status:{matched_ag.get('status') or 'empty'}"
         out.append(PresenceRecord(
             role=roles.PH_ROLE, sid=str(ph_sid), job="", project=str(entry.get("label") or ""),
             provider="shadow", host=r_host, state=state, source="paseo_shadow",
             verified_at=verified, expires_at=expires, reason=reason, activity=act,
         ))
 
-    return ok, out, paseo_err
+    # 3. Unclaimed local `running` rooms (not archived, not shadow, no matching claim or hub record).
+    # Kept separate from `records` so labels alone still cannot forge identity in `resolve()`.
+    unclaimed_running: list[dict[str, str]] = []
+    if ok:
+        for aid, ag in agents_by_id.items():
+            if aid in matched_agent_ids:
+                continue
+            if ag.get("archivedAt"):
+                continue
+            st = str(ag.get("status") or "").strip().lower()
+            if st != "running":
+                continue
+            labels = ag.get("labels") if isinstance(ag.get("labels"), dict) else {}
+            if labels.get("org.shadow_room") or labels.get("org.ph_sid"):
+                continue
+            lbl_role = str(labels.get("org.role") or "").strip().lower()
+            lbl_sid = str(labels.get("org.sid") or labels.get("org.session_id") or "").strip()
+            if lbl_role and lbl_sid and (lbl_role, lbl_sid) in known_boxes:
+                continue
+            unclaimed_running.append({
+                "id": aid,
+                "provider": _infer_provider(ag),
+                "status": st,
+            })
+
+    return ok, out, paseo_err, unclaimed_running
 
 
 def snapshot(
@@ -478,7 +510,8 @@ def snapshot(
     allowed = _allowed_roles()
 
     hub_ok, hub_recs, hub_err = _read_hub_records(now_dt, ttl_s, allowed, hub_rows_fn)
-    paseo_ok, paseo_recs, paseo_err = _read_paseo_and_shadow_records(
+    known_boxes = frozenset((r.role, r.sid) for r in hub_recs if r.host == here and r.state == "live")
+    paseo_ok, paseo_recs, paseo_err, unclaimed_running = _read_paseo_and_shadow_records(
         now_dt=now_dt,
         ttl_s=ttl_s,
         locks_dir=ldir,
@@ -486,6 +519,7 @@ def snapshot(
         here=here,
         paseo_runner=paseo_runner,
         shadow_rooms_fn=shadow_rooms_fn,
+        known_boxes=known_boxes,
     )
     ss_ok, sess_statuses, ss_err = _read_session_statuses(session_status_fn)
 
@@ -502,6 +536,8 @@ def snapshot(
         "session_status_ok": ss_ok,
         "session_status_error": ss_err,
         "session_statuses": sess_statuses,
+        "unclaimed_running": unclaimed_running,
+        "unclaimed_running_count": len(unclaimed_running),
         "records": records,
     }
 

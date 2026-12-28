@@ -837,14 +837,7 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
         gov = capacity.global_overlap_reason({**task, "kind": kind}, all_active_jobs, hosts=frozenset(configured))
         if gov:
             return HostPick(None, f"no_host: {gov}", {h: gov for h in scope})
-    if counts_by_host is None and hosts_rows is None:
-        try:
-            counts_by_host = capacity.count_running(all_scope, now=now)
-        except Exception as exc:  # noqa: BLE001 -- fallback to legacy running count with explicit note
-            counts_by_host = {
-                h: {"slots_used": None, "unknown": True, "errors": [f"capacity_error:{type(exc).__name__}"]}
-                for h in all_scope
-            }
+    caller_provided_counts = counts_by_host is not None
     ctx = dict(task=task, policy=policy, registry=registry, known_project=known_project,
                now=now, pin=pin, reserve=reserve_exception, place_order=allowed, fit=mode,
                running_jobs_by_host=running_jobs_map, counts_by_host=counts_by_host)
@@ -867,15 +860,35 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
     live: dict[str, dict] = {}
     probed: list[str] = []
     pick = None
+
+    def _stage_counts(names: list[str]) -> dict[str, dict]:
+        rc: dict[str, dict] = {}
+        for h_name, h_row in live.items():
+            facts = h_row.get("facts") if isinstance(h_row, dict) else None
+            lc = facts.get("local_capacity") if isinstance(facts, dict) else None
+            if isinstance(lc, dict):
+                rc[h_name] = lc
+        try:
+            return capacity.count_running(names, now=now, remote_counts=rc or None)
+        except Exception as exc:  # noqa: BLE001 -- fallback to legacy running count with explicit note
+            return {
+                h: {"slots_used": None, "unknown": True, "errors": [f"capacity_error:{type(exc).__name__}"]}
+                for h in names
+            }
+
     for stage in ([n for n in probeable if n == first], [n for n in probeable if n != first]):
         if not stage:
             continue
         live.update(_live_rows(stage, timeout))
         probed += stage
-        pick = _decide(_merge_live(rows, live, registry, now),
-                       [n for n in scope if n in probed or n not in configured], **ctx)
+        stage_names = [n for n in scope if n in probed or n not in configured]
+        if not caller_provided_counts:
+            ctx["counts_by_host"] = _stage_counts(stage_names)
+        pick = _decide(_merge_live(rows, live, registry, now), stage_names, **ctx)
         if pick.host:
             return pick
+    if not caller_provided_counts and ctx["counts_by_host"] is None:
+        ctx["counts_by_host"] = _stage_counts(scope)
     pick = pick or _decide(_merge_live(rows, live, registry, now), scope, **ctx)
     if not pick.host and can_spillover and _is_spillover_reason(pick.rejected.get(pin)):
         no_move = move_excluded()
@@ -885,6 +898,8 @@ def pick_host(task: dict, *, hosts_rows: list[dict] | None = None,
         if extra_stage:
             live.update(_live_rows(extra_stage, timeout))
             probed += extra_stage
+        if not caller_provided_counts:
+            ctx["counts_by_host"] = _stage_counts(spill_scope)
         pick = _decide(_merge_live(rows, live, registry, now), spill_scope, **ctx)
     return pick
 

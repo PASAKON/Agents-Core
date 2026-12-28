@@ -596,3 +596,185 @@ def test_remote_local_capacity_dedupes_shadow_tabs_symmetrically(monkeypatch: py
     assert bad_view["unknown"] is True
     assert bad_view["complete"] is False
     assert "paseo_timeout" in bad_view["errors"]
+
+
+def test_review3_probe_local_capacity_4s_budget_does_not_block(monkeypatch: pytest.MonkeyPatch):
+    import threading
+    import time
+    from tools import node_dispatch as nd
+
+    monkeypatch.setattr(nd, "_self_host", lambda: "contabo")
+    monkeypatch.setattr(nd, "_os_name", lambda: "linux")
+    monkeypatch.setattr(nd, "_is_windows", lambda: False)
+    monkeypatch.setattr(nd, "_cpu_facts", lambda: (4, 0.5))
+    monkeypatch.setattr(nd, "_measure_provides", lambda: (["linux"], []))
+    monkeypatch.setattr(nd, "_running_workers", lambda _h: 1)
+    monkeypatch.setattr(nd, "_git_version", lambda: "abc123")
+    monkeypatch.setattr(nd, "_installed_runners", lambda: ["claude"])
+    monkeypatch.setattr(nd, "_fill_facts", lambda: {
+        "ram_total_gb": 8.0, "ram_free_gb": 4.0, "cpu_pct": 50.0, "disk_total_gb": 100.0, "free_gb": 50.0,
+    })
+    monkeypatch.setattr(nd.db, "host_table_columns", lambda: {"host", "free_gb", "ram_free_gb"})
+    monkeypatch.setattr(nd.db, "upsert_host", lambda *_a, **_kw: None)
+
+    release = threading.Event()
+
+    def slow_local_capacity(_host: str) -> dict[str, Any]:
+        # Simulate a paseo call that sleeps 30 s unless released at test cleanup.
+        release.wait(30.0)
+        return {"host": "contabo", "unknown": False, "complete": True, "slots_used": 0}
+
+    monkeypatch.setattr(capacity, "local_capacity", slow_local_capacity)
+    t0 = time.monotonic()
+    try:
+        facts = nd.verb_probe()
+    finally:
+        release.set()
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 6.0, f"verb_probe took {elapsed:.2f}s (expected < 6s)"
+    assert facts["host"] == "contabo"
+    assert facts["os"] == "linux"
+    assert facts["running"] == 1
+    assert facts["ram_free_gb"] == 4.0
+    assert facts["cpus"] == 4
+    assert facts["runners"] == ["claude"]
+    assert facts["probe_errors"] == []
+    assert facts["local_capacity"]["unknown"] is True
+    assert facts["local_capacity"]["complete"] is False
+    assert facts["local_capacity"]["slots_used"] is None
+    assert "local_capacity_timeout" in facts["local_capacity"]["errors"]
+
+
+def test_review3_pick_host_uses_probed_remote_local_capacity(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(presence, "_self_host", lambda: "contabo")
+    monkeypatch.setattr(router, "role_runners", lambda _t: ["claude"])
+    monkeypatch.setattr(router.config, "hosts", lambda: {
+        "winbox": {"max_workers": 3, "runners": ["claude"], "provides": ["api"]},
+    })
+    monkeypatch.setattr(router.config, "project_path_for_host", lambda *_a: "/fake")
+    monkeypatch.setattr(router.config, "projects", lambda: {"demo": {}})
+    monkeypatch.setattr(router.db, "list_tasks", lambda **_kw: [])
+    monkeypatch.setattr(router.db, "list_hosts", lambda: [{"host": "winbox", "max_workers": 3, "status": "online", "provides": '["api"]'}])
+    live_settings = router.settings
+    monkeypatch.setattr(router, "settings", lambda: {**live_settings(), "fit": "percent", "first_host": "contabo"})
+
+    # Keep caller's local presence snapshot clean so winbox's probed local_capacity decides!
+    monkeypatch.setattr(presence, "snapshot", lambda **_kw: {
+        "host": "contabo", "hub_ok": True, "hub_error": "", "paseo_ok": True, "paseo_error": "",
+        "unclaimed_running_count": 0, "records": [],
+    })
+
+    def _winbox_probe(local_cap: dict[str, Any] | None) -> dict[str, Any]:
+        facts: dict[str, Any] = {
+            "ram_free_gb": 8.0, "ram_total_gb": 10.0, "free_gb": 70.0, "disk_total_gb": 100.0,
+            "cpu_pct": 25.0, "running": 0, "runners": ["claude"],
+        }
+        if local_cap is not None:
+            facts["local_capacity"] = local_cap
+        return {
+            "name": "winbox", "online": True, "running": 0, "max_workers": 3,
+            "facts": facts,
+        }
+
+    # 1. winbox reports 3/3 -> NOT picked!
+    probe_calls: list[list[str]] = []
+
+    def live_full(names: list[str], _timeout: Any) -> dict[str, dict[str, Any]]:
+        probe_calls.append(list(names))
+        return {
+            "winbox": _winbox_probe({
+                "host": "winbox", "task_workers": 3, "timer_jobs": 0, "timer_other": 0,
+                "rooms": [], "unclaimed_running_count": 0,
+                "sources": {"tasks": "ok", "hub_presence": "ok", "paseo_presence": "ok", "timers": "ok"},
+                "errors": [],
+            }),
+        }
+
+    monkeypatch.setattr(router, "_live_rows", live_full)
+    p_full = router.pick_host({"id": "t1", "project": "demo", "role": "developer", "host": "winbox"})
+    assert p_full.host is None
+    assert "full 3/3 (capacity)" in p_full.rejected["winbox"]
+    assert probe_calls == [["winbox"]]  # probed once, never twice
+
+    # 2. winbox reports 1/3 -> PICKED, and line does NOT say "capacity unreadable"!
+    monkeypatch.setattr(router, "_live_rows", lambda _names, _t: {
+        "winbox": _winbox_probe({
+            "host": "winbox", "task_workers": 1, "timer_jobs": 0, "timer_other": 0,
+            "rooms": [], "unclaimed_running_count": 0,
+            "sources": {"tasks": "ok", "hub_presence": "ok", "paseo_presence": "ok", "timers": "ok"},
+            "errors": [],
+        }),
+    })
+    p_ok = router.pick_host({"id": "t1", "project": "demo", "role": "developer", "host": "winbox"})
+    assert p_ok.host == "winbox"
+    assert "capacity unreadable" not in p_ok.line
+
+    # 3. Older far side WITHOUT local_capacity -> today's fallback ("capacity unreadable").
+    monkeypatch.setattr(router, "_live_rows", lambda _names, _t: {"winbox": _winbox_probe(None)})
+    p_old = router.pick_host({"id": "t1", "project": "demo", "role": "developer", "host": "winbox"})
+    assert p_old.host == "winbox"
+    assert "capacity unreadable" in p_old.line
+
+
+def test_review3_unclaimed_running_rooms_make_capacity_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(presence, "_self_host", lambda: "contabo")
+    presence.clear_cache()
+    empty_locks = tmp_path / "locks"
+    empty_locks.mkdir()
+
+    # Empty locks folder, 2 running non-shadow non-archived rooms -> unknown_rooms == 2, complete=False!
+    snap_two = presence.snapshot(
+        locks_dir=empty_locks,
+        host="contabo",
+        hub_rows_fn=lambda: [],
+        paseo_runner=lambda: [
+            {"id": "ag-run-1", "status": "running", "provider": "agy", "labels": {}},
+            {"id": "ag-run-2", "status": "running", "provider": "agy", "labels": {"org.role": "project_head", "org.sid": "unclaim2"}},
+            {"id": "ag-arch-1", "status": "running", "provider": "agy", "archivedAt": "2026-12-28T10:00:00Z", "labels": {}},
+            {"id": "ag-sh-1", "status": "running", "provider": "shadow", "labels": {"org.shadow_room": "rm1"}},
+        ],
+        shadow_rooms_fn=lambda: {},
+        session_status_fn=lambda: {},
+    )
+    assert snap_two["unclaimed_running_count"] == 2
+    # Labels alone still must NOT forge a resolve() record.
+    assert presence.resolve("project_head-unclaim2", snap=snap_two).state == "unknown"
+    assert presence.resolve("project_head-unclaim2", snap=snap_two).reason == "not_observed"
+
+    c_two = capacity.count_running(("contabo",), snap=snap_two, tasks_fn=lambda: [], timers_fn=lambda: [])["contabo"]
+    assert c_two["unknown_rooms"] == 2
+    assert c_two["slots_used"] is None
+    assert c_two["complete"] is False
+    assert c_two["unknown"] is True
+    assert "at least 0, 2 unknown" in c_two["note"]
+
+    # Remote propagation keeps unclaimed_running_count without double-counting.
+    local_two = capacity.local_capacity("contabo", snap=snap_two, tasks_fn=lambda: [], timers_fn=lambda: [])
+    monkeypatch.setattr(presence, "_self_host", lambda: "winbox")
+    remote_two = capacity.count_running(
+        ("contabo",),
+        snap=_snap([]),
+        tasks_fn=lambda: [],
+        remote_counts={"contabo": local_two},
+    )["contabo"]
+    assert remote_two["unknown_rooms"] == 2
+    assert remote_two["slots_used"] is None
+    assert remote_two["complete"] is False
+
+    # Idle unclaimed room needs no slot and may be left out (complete=True, slots_used=0).
+    presence.clear_cache()
+    monkeypatch.setattr(presence, "_self_host", lambda: "contabo")
+    snap_idle = presence.snapshot(
+        locks_dir=empty_locks,
+        host="contabo",
+        hub_rows_fn=lambda: [],
+        paseo_runner=lambda: [{"id": "ag-idle-1", "status": "idle", "provider": "agy", "labels": {}}],
+        shadow_rooms_fn=lambda: {},
+        session_status_fn=lambda: {},
+    )
+    assert snap_idle["unclaimed_running_count"] == 0
+    c_idle = capacity.count_running(("contabo",), snap=snap_idle, tasks_fn=lambda: [], timers_fn=lambda: [])["contabo"]
+    assert c_idle["unknown_rooms"] == 0
+    assert c_idle["complete"] is True
+    assert c_idle["slots_used"] == 0
