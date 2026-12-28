@@ -185,3 +185,123 @@ def test_wait_lock_queues_and_mypasakon_uses_its_own_browser_home(monkeypatch, c
     assert seen["key"] == "home:contabo:9292" and seen["wait_s"] == 900
     pull.main(["--account", "black_liquidity", "--owner", "cgo-test"])
     assert seen["key"] == "home:contabo:9282" and seen["wait_s"] == 0
+
+
+def test_navigate_and_collect_waits_for_late_item_list_and_reloads_once():
+    # 1. Late response arrives at 12 s (>4 s old wait): must NOT reload, must capture body
+    class _FakePageLate:
+        def __init__(self, browser, arrive_at_ms: int):
+            self.browser = browser
+            self.url = "https://www.tiktok.com/tiktokstudio/content"
+            self.elapsed_ms = 0
+            self.arrive_at_ms = arrive_at_ms
+            self.gotos = 0
+            self.reloads = 0
+
+        def goto(self, url, **kw):
+            self.gotos += 1
+            self.url = url
+
+        def reload(self, **kw):
+            self.reloads += 1
+            self.elapsed_ms = 0
+
+        def evaluate(self, _js):
+            return "Content"
+
+        def locator(self, _sel):
+            class _L:
+                def count(self):
+                    return 0
+            return _L()
+
+        def wait_for_timeout(self, ms):
+            self.elapsed_ms += ms
+            if self.elapsed_ms >= self.arrive_at_ms and not self.browser.captured_blobs:
+                self.browser.captured_blobs.append((LIVE_CONTENT_URL, CONTENT_FIXTURE))
+
+    b = sp.StudioCDPBrowser(pacing_s=0.0)
+    b._last_nav_ts = 0.0
+    b.page = _FakePageLate(b, arrive_at_ms=12_000)
+    blobs = b.navigate_and_collect(sp.STUDIO_CONTENT_URL, expect_content_list=True, content_timeout_s=30.0, poll_ms=500, settle_ms=0)
+    assert b.page.gotos == 1 and b.page.reloads == 0
+    assert any(sp.classify_xhr_payload(u, body) == "content_list" for u, body in blobs)
+
+    # 2. Never arrives on attempt 0 -> triggers exactly 1 reload, arrives after reload
+    class _FakePageReload(_FakePageLate):
+        def wait_for_timeout(self, ms):
+            self.elapsed_ms += ms
+            if self.reloads == 1 and self.elapsed_ms >= 2000 and not self.browser.captured_blobs:
+                self.browser.captured_blobs.append((LIVE_CONTENT_URL, CONTENT_FIXTURE))
+
+    b2 = sp.StudioCDPBrowser(pacing_s=0.0)
+    b2._last_nav_ts = 0.0
+    b2.page = _FakePageReload(b2, arrive_at_ms=999_999)
+    blobs2 = b2.navigate_and_collect(sp.STUDIO_CONTENT_URL, expect_content_list=True, content_timeout_s=5.0, poll_ms=500, settle_ms=0, max_reloads=1)
+    assert b2.page.gotos == 1 and b2.page.reloads == 1
+    assert any(sp.classify_xhr_payload(u, body) == "content_list" for u, body in blobs2)
+
+
+def test_empty_videos_with_followers_exits_nonzero_and_never_overwrites(monkeypatch, tmp_path: Path):
+    good_file = tmp_path / "pull-2026-12-27.json"
+    good_content = json.dumps({"schema_version": 2, "account": "@black_liquidity", "videos": [{"video_id": "keep_me"}]}, indent=2) + "\n"
+    good_file.write_text(good_content, encoding="utf-8")
+
+    class _FakeBrowser:
+        def attach(self):
+            pass
+
+        def close(self):
+            pass
+
+        def navigate_and_collect(self, url, **kw):
+            return [("https://www.tiktok.com/aweme/v2/data/insight/", {"follower_num": {"value": 2962}, "unique_viewer_num": {"value": 70839}})]
+
+    try:
+        sp.run_live_pull(
+            out_dir=tmp_path,
+            raw_schema_dir=tmp_path / "raw",
+            account_handle="@black_liquidity",
+            browser_factory=lambda: _FakeBrowser(),
+            reference_utc=datetime(2026, 12, 27, 23, 30, tzinfo=timezone.utc),
+        )
+        raise AssertionError("expected EmptyContentList")
+    except sp.EmptyContentList as exc:
+        assert "followers=2962" in str(exc)
+    assert good_file.read_text(encoding="utf-8") == good_content
+
+    monkeypatch.setattr(sp.home_lock, "acquire", lambda *a, **kw: None)
+    monkeypatch.setattr(sp.home_lock, "release", lambda *a, **kw: None)
+    monkeypatch.setattr(sp, "run_live_pull", lambda **kw: (_ for _ in ()).throw(sp.EmptyContentList("empty")))
+    rc = sp.main(["--account", "black_liquidity", "--out-dir", str(tmp_path), "--owner", "t"])
+    assert rc == sp.EXIT_ERROR
+    assert good_file.read_text(encoding="utf-8") == good_content
+
+
+def test_empty_videos_with_missing_overview_also_refuses_overwrite(tmp_path: Path):
+    good_file = tmp_path / "pull-2026-12-28.json"
+    good_content = json.dumps({"schema_version": 2, "account": "@mypasakon", "videos": [{"video_id": "keep_mpk"}]}, indent=2) + "\n"
+    good_file.write_text(good_content, encoding="utf-8")
+
+    class _FakeEmptyBrowser:
+        def attach(self):
+            pass
+
+        def close(self):
+            pass
+
+        def navigate_and_collect(self, url, **kw):
+            return []
+
+    try:
+        sp.run_live_pull(
+            out_dir=tmp_path,
+            raw_schema_dir=tmp_path / "raw",
+            account_handle="@mypasakon",
+            browser_factory=lambda: _FakeEmptyBrowser(),
+            reference_utc=datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc),
+        )
+        raise AssertionError("expected EmptyContentList when account_overview is missing")
+    except sp.EmptyContentList as exc:
+        assert "unknown" in str(exc)
+    assert good_file.read_text(encoding="utf-8") == good_content

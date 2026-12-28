@@ -403,6 +403,23 @@ def build_daily_digest(
             continue
         videos = [v for v in (pull_data.get("videos") or ()) if isinstance(v, Mapping)]
         accounts_summary[name] = {"available": True, "pull_path": str(pull_path), "video_count": len(videos)}
+        if len(videos) == 0:
+            step_key = f"tiktok_{name}"
+            prev_st = statuses.get(step_key) or {}
+            if prev_st.get("status") != "failed":
+                statuses[step_key] = {
+                    "status": "failed",
+                    "exit_code": prev_st.get("exit_code"),
+                    "reason": "empty_video_list",
+                }
+            if not any(f.get("step") == step_key for f in failed_steps):
+                failed_steps.append({
+                    "step": step_key,
+                    "status": "failed",
+                    "reason": statuses[step_key].get("reason"),
+                    "exit_code": statuses[step_key].get("exit_code"),
+                })
+            missing_data.append({"source": step_key, "field": "videos", "reason": "empty_video_list"})
 
         for v in videos:
             vid = str(v.get("video_id") or "")

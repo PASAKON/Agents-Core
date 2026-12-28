@@ -275,6 +275,25 @@ class SignedOut(RuntimeError):
     """Browser Home landed on /login or is not authenticated. Exit 4 immediately."""
 
 
+class EmptyContentList(RuntimeError):
+    """TikTok Studio returned videos=[] while account followers > 0 or unknown. Exit 1, never overwrite."""
+
+
+def _has_content_list_blob(blobs: list[tuple[str, Any]]) -> bool:
+    return any(classify_xhr_payload(url, body) == "content_list" for url, body in blobs)
+
+
+def _followers_count(account_overview: dict | None) -> int | None:
+    if not isinstance(account_overview, dict):
+        return None
+    vals = [
+        int(account_overview[k])
+        for k in ("follower_num", "followers_end", "followers_start")
+        if isinstance(account_overview.get(k), (int, float))
+    ]
+    return max(vals) if vals else None
+
+
 class UnrecognizedResponseShape(RuntimeError):
     """Raw JSON response did not match any known TikTok Studio field shape."""
 
@@ -1886,25 +1905,26 @@ class StudioCDPBrowser:
         clean_url = self._pending_requests.pop(req_id, "")
         self._fetch_body(req_id, clean_url)
 
-    def _fetch_body(self, req_id: str, clean_url: str) -> None:
+    def _fetch_body(self, req_id: str, clean_url: str) -> bool:
         if self.cdp is None:
-            return
+            return False
         try:
             res = self.cdp.send("Network.getResponseBody", {"requestId": req_id})
             body_str = res.get("body") or ""
             if res.get("base64Encoded"):
                 body_str = base64.b64decode(body_str).decode("utf-8", errors="replace")
             if not body_str.strip().startswith(("{", "[")):
-                return
+                return True
             parsed = json.loads(body_str)
             self.captured_blobs.append((clean_url, parsed))
+            return True
         except Exception:
-            pass
+            return False
 
     def _drain_pending_bodies(self) -> None:
         for req_id, clean_url in list(self._pending_requests.items()):
-            self._pending_requests.pop(req_id, None)
-            self._fetch_body(req_id, clean_url)
+            if self._fetch_body(req_id, clean_url):
+                self._pending_requests.pop(req_id, None)
 
     def check_guards(self) -> None:
         """Raise VerificationWall (exit 3) or SignedOut (exit 4) if detected on the current page."""
@@ -1940,19 +1960,59 @@ class StudioCDPBrowser:
         except Exception:
             pass
 
-    def navigate_and_collect(self, target_url: str, wait_ms: int = 4000) -> list[tuple[str, Any]]:
-        """Navigate to `target_url` with >= 3 s pacing, verify guards, and return captured (clean_url, json_body) pairs."""
+    def navigate_and_collect(
+        self,
+        target_url: str,
+        wait_ms: int = 4000,
+        *,
+        expect_content_list: bool = False,
+        content_timeout_s: float = 30.0,
+        poll_ms: int = 500,
+        settle_ms: int = 1000,
+        max_reloads: int = 1,
+    ) -> list[tuple[str, Any]]:
+        """Navigate to `target_url` with >= 3 s pacing, verify guards, and return captured (clean_url, json_body) pairs.
+
+        When `expect_content_list=True`, polls for an `item_list` response up to `content_timeout_s`
+        and performs up to `max_reloads` reload(s) if missing, preserving late-body draining.
+        """
         if self.page is None:
             raise RuntimeError("StudioCDPBrowser is not attached")
         self._last_nav_ts = enforce_pacing(self._last_nav_ts, self.pacing_s)
         self.captured_blobs.clear()
         self._pending_requests.clear()
 
-        self.page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
-        self.check_guards()
-        self.page.wait_for_timeout(wait_ms)
-        self._drain_pending_bodies()
-        self.check_guards()
+        if not expect_content_list:
+            self.page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
+            self.check_guards()
+            self.page.wait_for_timeout(wait_ms)
+            self._drain_pending_bodies()
+            self.check_guards()
+            return list(self.captured_blobs)
+
+        attempts = max(1, int(max_reloads) + 1)
+        step_ms = max(50, int(poll_ms))
+        max_polls = max(1, int(round((content_timeout_s * 1000.0) / step_ms)))
+        for attempt in range(attempts):
+            if attempt == 0:
+                self.page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
+            else:
+                self.captured_blobs.clear()
+                self._pending_requests.clear()
+                self.page.reload(wait_until="domcontentloaded", timeout=30_000)
+            self.check_guards()
+            for _ in range(max_polls):
+                self.page.wait_for_timeout(step_ms)
+                if _has_content_list_blob(self.captured_blobs):
+                    self.page.wait_for_timeout(max(0, int(settle_ms)))
+                    self._drain_pending_bodies()
+                    self.check_guards()
+                    return list(self.captured_blobs)
+            # Drain any late pending bodies before deciding to reload or give up.
+            self._drain_pending_bodies()
+            self.check_guards()
+            if _has_content_list_blob(self.captured_blobs):
+                return list(self.captured_blobs)
         return list(self.captured_blobs)
 
 
@@ -2044,8 +2104,8 @@ def run_live_pull(
     try:
         browser.attach()
 
-        # 1. Load Studio Content list page
-        for clean_url, blob in browser.navigate_and_collect(STUDIO_CONTENT_URL):
+        # 1. Load Studio Content list page (wait for item_list itself up to 30s + 1 reload)
+        for clean_url, blob in browser.navigate_and_collect(STUDIO_CONTENT_URL, expect_content_list=True):
             kind = classify_xhr_payload(clean_url, blob)
             if kind == "content_list":
                 rows = extract_content_list_from_raw(blob)
@@ -2192,6 +2252,12 @@ def run_live_pull(
         account_handle=account_handle,
         source_mode="live_cdp",
     )
+    followers = _followers_count(account_overview)
+    if not payload["videos"] and (followers is None or followers > 0):
+        f_desc = "unknown (account_overview missing)" if followers is None else str(followers)
+        raise EmptyContentList(
+            f"empty content_list (videos=[]) while followers={f_desc} for {account_handle}; refusing to overwrite pull output"
+        )
     json_path, csv_path = write_pull_outputs(payload, out_dir=out_dir, date_str=payload["pull_date"])
     return payload, json_path, csv_path
 
@@ -2287,6 +2353,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.print_table:
             print(format_30d_markdown_table(payload))
         return EXIT_OK
+    except EmptyContentList as e:
+        print(f"EMPTY_CONTENT_LIST: {e}", file=sys.stderr)
+        return EXIT_ERROR
     except SignedOut:
         print("SIGNED_OUT")
         return EXIT_SIGNED_OUT
