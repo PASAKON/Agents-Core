@@ -9,11 +9,21 @@ author: {role: cmo, date: "2026-12-13"}
 improved_by:
   - {role: project_head, date: "2026-12-19", what: "Decoded real Spoken PASAKON Voice DNA, millisecond pauses, dynamic volume envelope & 6-Band Studio Mic EQ across 16 viral clips with ElevenLabs scribe_v2 (CEO ruling 2026-12-19)"}
   - {role: cmo, date: "2026-12-19", what: "Added Selective Smart Audio Overlap J-Cut (--pace-mode smart-overlap --overlap-ms 135) + 6 Protected No-J-Cut Thinking/Countdown/Reveal/UI-Tap/CTA Hold Zones (CEO Q-20261219-1234-5a11)"}
+  - {role: cmo, date: "2026-12-29", what: "#120 CEO order: added mandatory Step 0 Human Voice & Script Preflight Gate before drafting/TTS (ALL_Rules_HumanVoice, CMO_Standard_HumanVoice_TH, CMO_Standard_HumanVoice_BrandMatrix, humanizer, tools/script_preflight.py, scripts/check-post-text.sh; explicit กู/มึง ban)"}
 ---
 
 # MYPASAKON Google Docs Draft & Real Spoken PASAKON Voice Standard
 
 Use [the Docs template](references/google-docs-template.md), the full quantitative [Spoken PASAKON Voice DNA & 6-Band EQ Spec](references/spoken-pasakon-voice-dna.md), and the [16 Viral Clips Verbatim `scribe_v2` Corpus & Green-Highlighted Docs Ledger](references/verbatim-16-viral-corpus.md). Use `CMO_Workflow_MYPASAKON` for approvals and `CMO_Procedure_ClientScript_Handoff` for sponsored delivery and filing.
+
+## Step 0 — Mandatory Human Voice & Script Preflight Gate (CEO order #120, 2026-12-29)
+
+**HARD — Load the Human Voice skills BEFORE drafting and pass both preflight gates BEFORE any ElevenLabs synthesis, Google Docs handoff, or review card.**
+- Read `ALL_Rules_HumanVoice` (org-wide TH+EN rules & Rule 7 no-link/code), `CMO_Standard_HumanVoice_TH` (10 Thai AI tells & 13 banned social glyphs), `CMO_Standard_HumanVoice_BrandMatrix` (strict register isolation: MYPASAKON uses polite `ผม / เรา / คุณ / นะครับ` — **NEVER `กู / มึง`** in script, subtitles, or captions), and `humanizer` for any English copy (never apply `de-ai-ify` 0-10 scores to Thai text).
+- Before voicing or handing off `SCRIPT.txt` / `desc.txt`, run BOTH:
+  1. `bash scripts/check-post-text.sh --mode social <SCRIPT.txt> <desc.txt>` (zero of the 13 non-keyboard glyphs: `—`, `–`, `…`, `“`, `”`, `‘`, `’`, `«`, `»`, `·`, `→`, `←`, `×` — including inside `[HOOK ...]` stage headers so banned glyphs never copy-paste onto video overlays).
+  2. `bash scripts/hub/org-python.sh tools/script_preflight.py check --channel mypasakon --script <SCRIPT.txt> --meta <meta.json> --caption <desc.txt>` (enforces `config/creative/script-preflight.yaml` AI-slop bans, `กู/มึง` and female-particle pronoun blocks, DBA anchors, compliance, and Rule 7 no-URL/code).
+**Why hard:** scope, money & CEO personal brand — MYPASAKON speaks in Golf Pasakon's own voice and face; letting banned glyphs (`·`, `→`, `—`), AI-slop openers, or BL pronouns reach TTS or on-screen graphics wastes ElevenLabs quota and breaks personal-brand trust (CEO order `#120`, 2026-12-29).
 
 ## Beginner lessons (CEO Q-20261221-1311-84de)
 
@@ -60,3 +70,6 @@ Write for a first-time viewer who has never opened the app. Start with one every
 7. **Check the delivered draft.** Confirm the opening promises what the body teaches, `"นะครับ"` is used mid-phrase rather than glued to every line ending, `"เนี่ย / ก็คือ / เรา / คุณ"` match real spoken cadence, visual instructions line up with narration, required disclosures and CTA are verbatim if supplied, and tags follow `CMO_Rules_TikTok_Hashtags` (4 AI hashtags max on TikTok).
 
 Source examples: [16 Viral Verbatim Green-Highlighted Docs](references/verbatim-16-viral-corpus.md), plus sponsored client format references Bitunix EP1 (private Drive), EP2 (private Drive), EP3 (private Drive), EP3 v2 (private Drive), EP4 (private Drive).
+
+## Field notes
+- 2026-12-29 [MISSING] §Step 0 — CEO order #120 wired existing TH/EN Human Voice skills (`ALL_Rules_HumanVoice`, `CMO_Standard_HumanVoice_TH`, `CMO_Standard_HumanVoice_BrandMatrix`, `humanizer`), `scripts/check-post-text.sh --mode social`, and `tools/script_preflight.py check` (including explicit `กู/มึง` ban and zero `·` even in `[HOOK ...]` stage headers, after `12STOCKS` & `RISK1PCT` `SCRIPT.txt` leaked `·` in stage headers) directly into script-writing start · evidence: CEO order #120 (2026-12-29), `/opt/MoonieXHQ/Work/vqc-1228/CMO-120-HUMAN-VOICE-WIRING-AUDIT.md` → §Step 0 · status: promoted

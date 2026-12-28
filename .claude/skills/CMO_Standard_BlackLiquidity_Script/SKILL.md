@@ -17,6 +17,7 @@ audience: [cmo, cto, script_writer, developer]
 created_by: agent
 improved_by:
   - {role: project_head, date: "2026-12-18", what: "CEO Iron Rule 2026-12-18 00:24 TH + Tutorial 01–03 gold-standard opening formula ('วิธี...สำหรับคนที่...อยู่แล้วนะครับ เดี๋ยวผมจะมาสอน step by step เลย'), pre-script 1fps screen probe, and single-call Charon TTS batching"}
+  - {role: cmo, date: "2026-12-29", what: "#120 CEO order: added mandatory Step 0 Human Voice & Script Preflight Gate before drafting/TTS (ALL_Rules_HumanVoice, CMO_Standard_HumanVoice_TH, CMO_Standard_HumanVoice_BrandMatrix, humanizer, tools/script_preflight.py, scripts/check-post-text.sh)"}
 ---
 
 # Writing a BLACK LIQUIDITY script
@@ -24,6 +25,15 @@ improved_by:
 The channel's voice is a blunt insider warning people about financial scams. The
 episodes that worked are structured, not freeform, and the structure below is
 measured from BL50 — not invented.
+
+## Step 0 — Mandatory Human Voice & Script Preflight Gate (CEO order #120, 2026-12-29)
+
+**HARD — Load the Human Voice skills BEFORE drafting and pass both preflight gates BEFORE any TTS synthesis or review card.**
+- Read `ALL_Rules_HumanVoice` (org-wide TH+EN rules & Rule 7 no-link/code), `CMO_Standard_HumanVoice_TH` (10 Thai AI tells & 13 banned social glyphs), `CMO_Standard_HumanVoice_BrandMatrix` (per-channel register isolation: `กู/มึง` is allowed ONLY in spoken BL avatar scripts — NEVER in public BL captions, descriptions, comments, or chatbots), and `humanizer` for any English copy (never apply `de-ai-ify` 0-10 scores to Thai text).
+- Before voicing or handing off `SCRIPT.tsv` / `desc.txt`, run BOTH:
+  1. `bash scripts/check-post-text.sh --mode social <SCRIPT.tsv> <desc.txt>` (zero of the 13 non-keyboard glyphs: `—`, `–`, `…`, `“`, `”`, `‘`, `’`, `«`, `»`, `·`, `→`, `←`, `×`, including inside stage headers so none leak onto screen).
+  2. `bash scripts/hub/org-python.sh tools/script_preflight.py check --channel black_liquidity --script <SCRIPT.tsv> --meta <meta.json> --caption <desc.txt>` (enforces `config/creative/script-preflight.yaml` AI-slop bans, BL caption pronoun isolation, DBA anchors, compliance, and Rule 7 no-URL/code).
+**Why hard:** scope, money & brand credibility — catching banned glyphs, AI phrasing, or leaked internal labels/URLs before paid TTS prevents re-voicing waste and keeps public posts indistinguishable from real human writing (CEO order `#120`, 2026-12-29).
 
 ## The section structure
 
@@ -236,3 +246,4 @@ When the CEO or Care team commissions a **how-to app tutorial** on `@black_liqui
 - 2026-12-18 [MISSING] §Partner Link & Code Iron Rule — banned speaking or displaying any partner link/code in video (`"เดี๋ยวแอดมินส่งให้"` only; 100% mosaic if typed in footage), banned all links in public captions/descriptions/comments (Linktree on Bio is the sole public exception), and restricted link/code delivery strictly to 1-on-1 private Inbox when the user messages first · evidence: CEO ruling 2026-12-18 00:24 TH → §Customer-Care Step-by-Step Tutorial Mode item 3 · status: promoted
 - 2026-12-18 [MISSING] §Tutorial Mode item 1 — codified the CEO's direct opening hook formula (`"วิธี<สิ่งที่ทำ>สำหรับคนที่มี<เงื่อนไข>อยู่แล้วนะครับ เดี๋ยวผมจะมาสอน step by step เลย"`, `Q-20261217-1623-d850`), mandatory pre-script `1fps` raw screen probe to verify exact hidden UI toggles/validation rules, and single-call `Charon` TTS batching across the CEO-approved Tutorial 01–03 gold-standard set · evidence: Q-20261217-1623-d850, Q-20261217-1721-a78f, CEO 2026-12-18 01:34 TH → §Customer-Care Step-by-Step Tutorial Mode item 1 · status: promoted
 - 2026-12-18 [WRONG] §Tutorial Mode item 1 — one combined TTS call for a long script lost clarity late in the clip; calls now follow the per-call limit in `CMO_Procedure_BlackLiquidity_Cut` §5a.4 item 8, which this skill points to · evidence: Q-20261218-0954-f8b9 → §Writing Thai that a TTS can read · status: promoted
+- 2026-12-29 [MISSING] §Step 0 — CEO order #120 wired existing TH/EN Human Voice skills (`ALL_Rules_HumanVoice`, `CMO_Standard_HumanVoice_TH`, `CMO_Standard_HumanVoice_BrandMatrix`, `humanizer`), `scripts/check-post-text.sh --mode social`, and `tools/script_preflight.py check` directly into script-writing start before TTS · evidence: CEO order #120 (2026-12-29), `/opt/MoonieXHQ/Work/vqc-1228/CMO-120-HUMAN-VOICE-WIRING-AUDIT.md` → §Step 0 · status: promoted
