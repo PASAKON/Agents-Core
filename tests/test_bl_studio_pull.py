@@ -345,29 +345,169 @@ def test_callbacks_never_call_cdp_send_and_keep_req_id_until_success(monkeypatch
     assert "SECRET" not in b.captured_blobs[0][0]
 
 
-def test_pw_response_backup_and_permanent_cdp_error_drop():
+def test_no_pw_response_hook_and_skips_streaming_hosts_and_drops_evicted():
     class _FakePermCDP:
         def send(self, method, params=None):
             raise RuntimeError("No resource with given identifier found")
 
-    class _FakeResp:
-        url = LIVE_CONTENT_URL + "?verifyFp=TOK"
-        headers = {"content-type": "application/json"}
-        request = type("_Req", (), {"resource_type": "xhr"})()
-
-        def text(self):
-            return json.dumps(CONTENT_FIXTURE)
-
     b = sp.StudioCDPBrowser(pacing_s=0.0)
     b.cdp = _FakePermCDP()
-    b._pending_requests["evicted"] = LIVE_CONTENT_URL
-    b._finished_requests.add("evicted")
-    b._on_pw_response(_FakeResp())
-    assert b.captured_blobs == []  # queued only, never read in callback
+    assert not hasattr(b, "_pw_responses")
+    assert not hasattr(b, "_on_pw_response")
+    assert not hasattr(b, "_drain_pw_responses")
+
+    # Streaming / comet / telemetry / SSE responses must be ignored completely
+    for bad_id, bad_url, bad_mime in (
+        ("s1", "https://webcast.tiktok.com/webcast/im/fetch/", "application/json"),
+        ("s2", "https://frontier.tiktok.com/ws/v2/", "application/json"),
+        ("s3", "https://www.tiktok.com/comet/stream/", "application/json"),
+        ("s4", "https://mon-va.tiktok.com/monitor_browser/collect/batch/", "application/json"),
+        ("s5", "https://www.tiktok.com/api/live/events/", "text/event-stream"),
+    ):
+        b._on_response_received({
+            "requestId": bad_id,
+            "type": "Fetch",
+            "response": {"url": bad_url, "mimeType": bad_mime},
+        })
+    assert b._pending_requests == {}
+
+    # Normal target JSON API is queued, and evicted CDP error drops it cleanly
+    b._on_response_received({
+        "requestId": "evicted",
+        "type": "XHR",
+        "response": {"url": LIVE_CONTENT_URL + "?verifyFp=TOK", "mimeType": "application/json"},
+    })
+    b._on_loading_finished({"requestId": "evicted"})
     b._drain_pending_bodies(only_finished=True)
     assert "evicted" not in b._pending_requests
-    assert len(b.captured_blobs) == 1
-    assert "TOK" not in b.captured_blobs[0][0]
+    assert "evicted" not in b._finished_requests
+
+
+def test_attach_does_not_hook_pw_response_event(monkeypatch):
+    events_hooked = []
+
+    class _FakePage:
+        def set_default_timeout(self, ms):
+            events_hooked.append(("timeout", ms))
+
+        def on(self, evt, _cb):
+            events_hooked.append(("page.on", evt))
+
+        def close(self):
+            pass
+
+    class _FakeCDP:
+        def send(self, method, params=None):
+            return {}
+
+        def on(self, evt, _cb):
+            events_hooked.append(("cdp.on", evt))
+
+        def detach(self):
+            pass
+
+    class _FakeCtx:
+        def new_page(self):
+            return _FakePage()
+
+        def new_cdp_session(self, _page):
+            return _FakeCDP()
+
+    class _FakeBrowser:
+        contexts = [_FakeCtx()]
+
+    class _FakePW:
+        class chromium:
+            @staticmethod
+            def connect_over_cdp(_url, timeout=0):
+                return _FakeBrowser()
+
+        def stop(self):
+            pass
+
+    class _FakeCM:
+        def start(self):
+            return _FakePW()
+
+    import sys
+    import types
+
+    fake_pw = types.ModuleType("playwright")
+    fake_sync = types.ModuleType("playwright.sync_api")
+    fake_sync.sync_playwright = lambda: _FakeCM()
+    fake_pw.sync_api = fake_sync
+    monkeypatch.setitem(sys.modules, "playwright", fake_pw)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
+
+    b = sp.StudioCDPBrowser(pacing_s=0.0)
+    b.attach()
+    try:
+        assert ("page.on", "response") not in events_hooked
+        assert ("cdp.on", "Network.responseReceived") in events_hooked
+        assert ("cdp.on", "Network.loadingFinished") in events_hooked
+        assert ("timeout", 30_000) in events_hooked
+    finally:
+        b.close()
+
+
+def test_run_live_pull_logs_progress_to_stderr_and_respects_loop_cap(tmp_path: Path, capsys):
+    content_two = {
+        "status_code": 0,
+        "item_list": [
+            {"item_id": "111", "create_time": "1797859607", "desc": "a", "duration": 10000, "play_count": "1"},
+            {"item_id": "222", "create_time": "1797859607", "desc": "b", "duration": 10000, "play_count": "2"},
+        ],
+    }
+
+    class _FakeBrowser:
+        def __init__(self):
+            self.navs = []
+
+        def attach(self):
+            pass
+
+        def close(self):
+            pass
+
+        def navigate_and_collect(self, url, **kw):
+            self.navs.append(url)
+            if url == sp.STUDIO_CONTENT_URL:
+                return [(LIVE_CONTENT_URL, content_two)]
+            return []
+
+    fb = _FakeBrowser()
+    sp.run_live_pull(
+        out_dir=tmp_path,
+        raw_schema_dir=tmp_path / "raw",
+        account_handle="@black_liquidity",
+        browser_factory=lambda: fb,
+        reference_utc=datetime(2026, 12, 25, tzinfo=timezone.utc),
+    )
+    err = capsys.readouterr().err
+    assert "[studio] account=@black_liquidity content_rows=2 within_30d=2" in err
+    assert "[studio] video 1/2 id=111" in err
+    assert "[studio] video 2/2 id=222" in err
+
+    # Verify loop cap stops per-video queries cleanly
+    fb2 = _FakeBrowser()
+    orig_monotonic = sp.time.monotonic
+    ticks = iter([100.0, 100.0, 120.0])
+    sp.time.monotonic = lambda: next(ticks)
+    try:
+        sp.run_live_pull(
+            out_dir=tmp_path,
+            raw_schema_dir=tmp_path / "raw2",
+            account_handle="@black_liquidity",
+            max_loop_s=10.0,
+            browser_factory=lambda: fb2,
+            reference_utc=datetime(2026, 12, 25, tzinfo=timezone.utc),
+        )
+    finally:
+        sp.time.monotonic = orig_monotonic
+    err2 = capsys.readouterr().err
+    assert "[studio] video 1/2 id=111" in err2
+    assert "[studio] video 2/2" not in err2
+    assert "loop cap reached after 1/2" in err2
 
 
 def test_connect_over_cdp_retries_once_on_timeout_with_45s(monkeypatch):
