@@ -2151,22 +2151,87 @@ def _check_shadow_room(verb: str, room_id: str) -> None:
         raise Refusal(f"{verb}: room {room_id} is not allowed")
 
 
+def _find_ph_room_by_labels(rows: list[dict], ph_sid: str, paseo_ph_mod) -> str | None:
+    for row in rows:
+        labels = row.get("labels")
+        if (
+            isinstance(labels, dict)
+            and labels.get("org.role") == "project_head"
+            and labels.get("org.sid") == ph_sid
+        ):
+            cand = str(row.get("id") or "").strip()
+            if paseo_ph_mod._ID_RE.fullmatch(cand):
+                return cand
+    return None
+
+
+def _ph_lock_or_tmux_alive(ldir: Path, ph_sid: str) -> str | None:
+    lock_file = ldir / f"project_head-{ph_sid}.lock"
+    if lock_file.is_file():
+        try:
+            raw = lock_file.read_text(encoding="utf-8").strip()
+            pid = int(raw.splitlines()[0].strip()) if raw else 0
+        except (OSError, ValueError):
+            pid = 0
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+                return f"lock_pid:{pid}"
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                return f"lock_pid:{pid}"
+            except OSError:
+                pass
+    try:
+        r = subprocess.run(
+            ["tmux", "has-session", "-t", f"project_head-{ph_sid}"],
+            capture_output=True,
+            timeout=5,
+        )
+        if r is not None and r.returncode == 0:
+            return "tmux"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
     """Close a spawned Paseo PH owned by `cxo:<lane>:<owner_sid>` only after proving the room is archived.
 
-    Never deletes the handoff file. Keeps a `.closed` record (owner + timestamp) so a retry after
-    a lost reply returns `closed: true, verified: true, already: true` for the same owner only.
+    Never deletes the handoff file or `.uuid` resume id. Keeps a `.closed` record (owner + timestamp)
+    so a retry after a lost reply returns `closed: true, verified: true, already: true` for the same
+    owner only when neither `.paseo` nor `.spawned_by` exists beside `.closed`.
     """
     from datetime import datetime, timezone
     from tools import paseo_names, paseo_ph
 
     ldir = Path(paseo_ph.LOCKS_DIR)
     spawned_path = ldir / f"project_head-{ph_sid}.spawned_by"
+    paseo_file = ldir / f"project_head-{ph_sid}.paseo"
     closed_path = ldir / f"project_head-{ph_sid}.closed"
+    uuid_path = ldir / f"project_head-{ph_sid}.uuid"
     handoff = paseo_ph.ROOT / "state" / "handoff" / f"project_head-{ph_sid}.md"
     expected = f"cxo:{lane}:{owner_sid}"
 
-    if closed_path.is_file():
+    def _handoff_or_none(cand: object = None) -> str | None:
+        if cand and Path(str(cand)).is_file():
+            return str(cand)
+        return str(handoff) if handoff.is_file() else None
+
+    def _archive_and_prove(target_aid: str) -> None:
+        r = paseo_names.close(target_aid)
+        if r is None or r.returncode != 0:
+            rows = paseo_names._rows("agent")
+            if rows is None:
+                rc_txt = "timeout" if r is None else str(r.returncode)
+                raise Failure(f"close_paseo_ph: archive failed (rc={rc_txt}) and agent list unreadable for project_head-{ph_sid}")
+            if any(row.get("id") == target_aid for row in rows):
+                rc_txt = "timeout" if r is None else str(r.returncode)
+                raise Failure(f"close_paseo_ph: archive failed (rc={rc_txt}) and room still active for project_head-{ph_sid}")
+
+    reopened = spawned_path.exists() or paseo_file.exists()
+    if closed_path.is_file() and not reopened:
         try:
             closed_rec = json.loads(closed_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -2178,7 +2243,7 @@ def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
             "verified": True,
             "already": True,
             "session_id": ph_sid,
-            "handoff": str(closed_rec.get("handoff") or handoff),
+            "handoff": _handoff_or_none(closed_rec.get("handoff")),
         }
 
     try:
@@ -2188,34 +2253,40 @@ def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
     if recorded != expected:
         raise Refusal(f"close_paseo_ph: owner mismatch for project_head-{ph_sid}")
 
-    paseo_file = ldir / f"project_head-{ph_sid}.paseo"
     aid = paseo_ph.read_claim(ph_sid, locks_dir=ldir)
+    resolved_aid: str | None = None
     if aid and paseo_ph._ID_RE.fullmatch(aid):
-        r = paseo_names.close(aid)
-        if r is None or r.returncode != 0:
-            rows = paseo_names._rows("agent")
-            if rows is None:
-                rc_txt = "timeout" if r is None else str(r.returncode)
-                raise Failure(f"close_paseo_ph: archive failed (rc={rc_txt}) and agent list unreadable for project_head-{ph_sid}")
-            if any(row.get("id") == aid for row in rows):
-                rc_txt = "timeout" if r is None else str(r.returncode)
-                raise Failure(f"close_paseo_ph: archive failed (rc={rc_txt}) and room still active for project_head-{ph_sid}")
-    elif paseo_file.exists():
-        raise Failure(f"close_paseo_ph: unreadable paseo claim for project_head-{ph_sid}")
+        resolved_aid = aid
+        _archive_and_prove(resolved_aid)
+    else:
+        rows = paseo_names._rows("agent")
+        if rows is None:
+            raise Failure(f"close_paseo_ph: no usable claim and agent list unreadable for project_head-{ph_sid}")
+        found_aid = _find_ph_room_by_labels(rows, ph_sid, paseo_ph)
+        if found_aid:
+            resolved_aid = found_aid
+            _archive_and_prove(resolved_aid)
+        else:
+            alive = _ph_lock_or_tmux_alive(ldir, ph_sid)
+            if alive:
+                raise Failure(f"close_paseo_ph: room absent from list but {alive} still alive for project_head-{ph_sid}")
+            if paseo_file.exists():
+                raise Failure(f"close_paseo_ph: unreadable paseo claim for project_head-{ph_sid}")
 
+    handoff_out = _handoff_or_none()
     rec = {
         "owner": expected,
         "closed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "session_id": ph_sid,
-        "agent_id": aid if (aid and paseo_ph._ID_RE.fullmatch(aid)) else None,
-        "handoff": str(handoff),
+        "agent_id": resolved_aid,
+        "handoff": handoff_out,
     }
     tmp_closed = ldir / f".project_head-{ph_sid}.closed.tmp"
     tmp_closed.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp_closed, closed_path)
 
     for p in ldir.glob(f"project_head-{ph_sid}.*"):
-        if p != closed_path:
+        if p not in (closed_path, uuid_path):
             p.unlink(missing_ok=True)
     try:
         subprocess.run(["git", "worktree", "prune"], cwd=str(paseo_ph.ROOT), capture_output=True, timeout=15)
@@ -2226,7 +2297,7 @@ def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
         "verified": True,
         "already": False,
         "session_id": ph_sid,
-        "handoff": str(handoff),
+        "handoff": handoff_out,
     }
 
 

@@ -793,6 +793,13 @@ def open_shadow_tab(
     }
 
 
+def _ls_rows(kind: str) -> list[dict] | None:
+    """Return Paseo's unarchived rows for `agent` or `workspace`, or None if unreadable."""
+    r = _run(kind, "ls", "--json")
+    rows = _json(r.stdout) if r is not None and r.returncode == 0 else None
+    return [x for x in rows if isinstance(x, dict)] if isinstance(rows, list) else None
+
+
 def _write_closing_marker(
     closing_file: Path,
     error: str,
@@ -800,9 +807,8 @@ def _write_closing_marker(
     prev: dict | None = None,
     remote_verified: bool = False,
     tab_archived: bool = False,
-    remote_result: dict | None = None,
 ) -> dict:
-    """Atomically write/update `.closing` marker so retries preserve remote-verified state and attempts."""
+    """Atomically write/update `.closing` marker (attempts, last_error, tab_archived)."""
     from datetime import datetime, timezone
 
     prev_attempts = int((prev or {}).get("attempts") or 0)
@@ -810,9 +816,8 @@ def _write_closing_marker(
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "attempts": prev_attempts + 1,
         "last_error": error,
-        "remote_verified": bool(remote_verified or (prev or {}).get("remote_verified")),
+        "remote_verified": bool(remote_verified),
         "tab_archived": bool(tab_archived or (prev or {}).get("tab_archived")),
-        "remote_result": remote_result if remote_result is not None else (prev or {}).get("remote_result"),
     }
     closing_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = closing_file.parent / f".{closing_file.name}.tmp"
@@ -911,25 +916,24 @@ def close_shadow_ph(
         except (OSError, ValueError):
             prev_closing = {}
 
-    if prev_closing.get("remote_verified") is True and isinstance(prev_closing.get("remote_result"), dict):
-        remote_res = prev_closing["remote_result"]
-    else:
-        from lib import mesh
-        try:
-            remote_res = mesh.dispatch(host, "close_paseo_ph", lane, owner_sid, ph_sid, timeout=60)
-        except Exception as exc:  # noqa: BLE001 -- preserve route & tab on unreachable/failed dispatch
-            reason = f"remote_error: {type(exc).__name__}: {exc}"
-            _write_closing_marker(closing_file, reason, prev=prev_closing, remote_verified=False)
-            return {
-                "closed": False,
-                "verified": False,
-                "reason": reason,
-                "ph_sid": ph_sid,
-                "room_id": room_id or None,
-                "tab_agent_id": tab_aid,
-                "host": host,
-                "remote": None,
-            }
+    # Always ask the remote again on each retry (cheap & idempotent when genuinely closed,
+    # and catches a PH reopened under the same sid instead of trusting a stale cached flag).
+    from lib import mesh
+    try:
+        remote_res = mesh.dispatch(host, "close_paseo_ph", lane, owner_sid, ph_sid, timeout=60)
+    except Exception as exc:  # noqa: BLE001 -- preserve route & tab on unreachable/failed dispatch
+        reason = f"remote_error: {type(exc).__name__}: {exc}"
+        _write_closing_marker(closing_file, reason, prev=prev_closing, remote_verified=False)
+        return {
+            "closed": False,
+            "verified": False,
+            "reason": reason,
+            "ph_sid": ph_sid,
+            "room_id": room_id or None,
+            "tab_agent_id": tab_aid,
+            "host": host,
+            "remote": None,
+        }
 
     res_inner = remote_res.get("result") if isinstance(remote_res, dict) else None
     is_proven = (
@@ -965,42 +969,50 @@ def close_shadow_ph(
         if not tab_archived:
             ar = _run("agent", "archive", tab_aid, timeout=60)
             if ar is None or ar.returncode != 0:
-                reason = f"local_tab_archive_failed: rc={'timeout' if ar is None else ar.returncode}"
-                _write_closing_marker(
-                    closing_file, reason, prev=prev_closing,
-                    remote_verified=True, tab_archived=False, remote_result=remote_res,
-                )
-                return {
-                    "closed": False,
-                    "verified": False,
-                    "remote_verified": True,
-                    "reason": reason,
-                    "ph_sid": ph_sid,
-                    "room_id": room_id or None,
-                    "tab_agent_id": tab_aid,
-                    "host": host,
-                    "remote": remote_res,
-                }
-            tab_archived = True
+                rows = _ls_rows("agent")
+                if rows is not None and not any(row.get("id") == tab_aid for row in rows):
+                    tab_archived = True
+                else:
+                    reason = f"local_tab_archive_failed: rc={'timeout' if ar is None else ar.returncode}"
+                    _write_closing_marker(
+                        closing_file, reason, prev=prev_closing,
+                        remote_verified=True, tab_archived=False,
+                    )
+                    return {
+                        "closed": False,
+                        "verified": False,
+                        "remote_verified": True,
+                        "reason": reason,
+                        "ph_sid": ph_sid,
+                        "room_id": room_id or None,
+                        "tab_agent_id": tab_aid,
+                        "host": host,
+                        "remote": remote_res,
+                    }
+            else:
+                tab_archived = True
         if isinstance(tab, dict) and tab.get("home_row") is True and tab.get("workspace_id"):
-            wr = _run("workspace", "archive", str(tab["workspace_id"]), timeout=60)
+            ws_id = str(tab["workspace_id"])
+            wr = _run("workspace", "archive", ws_id, timeout=60)
             if wr is None or wr.returncode != 0:
-                reason = f"local_workspace_archive_failed: rc={'timeout' if wr is None else wr.returncode}"
-                _write_closing_marker(
-                    closing_file, reason, prev=prev_closing,
-                    remote_verified=True, tab_archived=True, remote_result=remote_res,
-                )
-                return {
-                    "closed": False,
-                    "verified": False,
-                    "remote_verified": True,
-                    "reason": reason,
-                    "ph_sid": ph_sid,
-                    "room_id": room_id or None,
-                    "tab_agent_id": tab_aid,
-                    "host": host,
-                    "remote": remote_res,
-                }
+                ws_rows = _ls_rows("workspace")
+                if ws_rows is None or any(row.get("workspaceId") == ws_id or row.get("id") == ws_id for row in ws_rows):
+                    reason = f"local_workspace_archive_failed: rc={'timeout' if wr is None else wr.returncode}"
+                    _write_closing_marker(
+                        closing_file, reason, prev=prev_closing,
+                        remote_verified=True, tab_archived=True,
+                    )
+                    return {
+                        "closed": False,
+                        "verified": False,
+                        "remote_verified": True,
+                        "reason": reason,
+                        "ph_sid": ph_sid,
+                        "room_id": room_id or None,
+                        "tab_agent_id": tab_aid,
+                        "host": host,
+                        "remote": remote_res,
+                    }
         (tdir / f"{tab_aid}.json").unlink(missing_ok=True)
 
     if room_id:

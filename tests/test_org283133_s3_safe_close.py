@@ -260,7 +260,7 @@ def test_hub_close_refuses_missing_owner_missing_host_and_local_only_tab(
     assert not (p_local["locks_dir"] / f"project_head-{HUB_SID}.closing").exists()
 
 
-def test_hub_close_local_tab_archive_fails_then_retries_without_reclosing_remote(
+def test_hub_close_local_tab_archive_fails_then_retries_reasks_remote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = _seed_hub(tmp_path, home_row=True)
@@ -272,8 +272,13 @@ def test_hub_close_local_tab_archive_fails_then_retries_without_reclosing_remote
 
     monkeypatch.setattr(mesh, "dispatch", fake_dispatch)
 
-    # First try: remote verified, local agent archive fails
-    monkeypatch.setattr(paseo_ph, "_run", lambda *_a, **_kw: SimpleNamespace(returncode=1, stdout="", stderr="busy"))
+    # First try: remote verified, local agent archive fails AND agent is still listed active
+    def tab_still_active(*args: str, **_kw: Any) -> Any:
+        if args[:2] == ("agent", "ls"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"id": TAB_AID}]), stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="busy")
+
+    monkeypatch.setattr(paseo_ph, "_run", tab_still_active)
     r1 = paseo_ph.close_shadow_ph(HUB_SID, **paths)
     assert r1["closed"] is False and r1["remote_verified"] is True
     assert len(dispatch_calls) == 1
@@ -281,16 +286,18 @@ def test_hub_close_local_tab_archive_fails_then_retries_without_reclosing_remote
     assert (paths["locks_dir"] / f"project_head-{HUB_SID}.remote").is_file()
     assert (paths["locks_dir"] / f"project_head-{HUB_SID}.closing").is_file()
 
-    # Second try: agent archive succeeds, workspace archive fails
+    # Second try: hub re-asks remote (idempotent), agent archive succeeds, workspace archive fails (ws still listed)
     def ws_fail(*args: str, **_kw: Any) -> Any:
         if args[:2] == ("workspace", "archive"):
             return SimpleNamespace(returncode=1, stdout="", stderr="ws busy")
+        if args[:2] == ("workspace", "ls"):
+            return SimpleNamespace(returncode=0, stdout=json.dumps([{"workspaceId": "ws-ph-row"}]), stderr="")
         return SimpleNamespace(returncode=0, stdout="{}", stderr="")
 
     monkeypatch.setattr(paseo_ph, "_run", ws_fail)
     r2 = paseo_ph.close_shadow_ph(HUB_SID, **paths)
     assert r2["closed"] is False and r2["remote_verified"] is True
-    assert len(dispatch_calls) == 1  # did not re-call remote after verified close
+    assert len(dispatch_calls) == 2  # always re-asks remote instead of trusting cached remote_verified
 
     # Third try: workspace archive succeeds -> full local cleanup, skips agent archive since already done
     archive_ops: list[tuple[str, ...]] = []
@@ -302,11 +309,123 @@ def test_hub_close_local_tab_archive_fails_then_retries_without_reclosing_remote
     monkeypatch.setattr(paseo_ph, "_run", all_ok)
     r3 = paseo_ph.close_shadow_ph(HUB_SID, **paths)
     assert r3["closed"] is True and r3["verified"] is True and r3["handoff"] == "/h/ph.md"
+    assert len(dispatch_calls) == 3
     assert ("workspace", "archive") in archive_ops
     assert ("agent", "archive") not in archive_ops
     assert not (paths["tabs_dir"] / f"{TAB_AID}.json").exists()
     assert not (paths["locks_dir"] / f"project_head-{HUB_SID}.remote").exists()
     assert not (paths["locks_dir"] / f"project_head-{HUB_SID}.spawned_by").exists()
+    assert not (paths["locks_dir"] / f"project_head-{HUB_SID}.closing").exists()
+
+
+def test_review1_row1_missing_claim_finds_room_or_fails_if_unreadable_or_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1a: missing .paseo claim, room running in list matched by org.role + org.sid -> archives & proves
+    locks, handoff = _seed_remote(tmp_path / "r1a", monkeypatch, with_paseo=False)
+    room = {"id": AID, "status": "running", "labels": {"org.role": "project_head", "org.sid": PH_SID}}
+    calls: list[str] = []
+    monkeypatch.setattr(paseo_names, "_rows", lambda _k: [room])
+    monkeypatch.setattr(paseo_names, "close", lambda aid: calls.append(aid) or SimpleNamespace(returncode=0, stdout="{}", stderr=""))
+    r = nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert r["closed"] is True and r["verified"] is True and r["already"] is False
+    assert calls == [AID]
+    assert handoff.is_file()
+
+    # 1b: missing .paseo claim, list unreadable -> raises Failure, keeps owner record
+    locks_b, _ = _seed_remote(tmp_path / "r1b", monkeypatch, with_paseo=False)
+    monkeypatch.setattr(paseo_names, "_rows", lambda _k: None)
+    with pytest.raises(nd.Failure):
+        nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert (locks_b / f"project_head-{PH_SID}.spawned_by").is_file()
+
+    # 1c: missing .paseo claim, list empty, tmux alive -> raises Failure
+    locks_c, _ = _seed_remote(tmp_path / "r1c", monkeypatch, with_paseo=False)
+    monkeypatch.setattr(paseo_names, "_rows", lambda _k: [])
+    monkeypatch.setattr(nd.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(returncode=0 if cmd[:2] == ["tmux", "has-session"] else 0))
+    with pytest.raises(nd.Failure, match="tmux"):
+        nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert (locks_c / f"project_head-{PH_SID}.spawned_by").is_file()
+
+    # 1d: missing .paseo claim, list empty, tmux dead -> proven closed
+    locks_d, _ = _seed_remote(tmp_path / "r1d", monkeypatch, with_paseo=False)
+    monkeypatch.setattr(paseo_names, "_rows", lambda _k: [])
+    monkeypatch.setattr(nd.subprocess, "run", lambda cmd, **_kw: SimpleNamespace(returncode=1 if cmd[:2] == ["tmux", "has-session"] else 0))
+    r_d = nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert r_d["closed"] is True and r_d["verified"] is True
+    assert (locks_d / f"project_head-{PH_SID}.closed").is_file()
+
+
+def test_review1_row2_full_cycle_close_reopen_close_same_sid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locks, handoff = _seed_remote(tmp_path, monkeypatch)
+    new_aid = "22222222-2222-2222-2222-222222222222"
+    archived: list[str] = []
+    monkeypatch.setattr(paseo_names, "close", lambda aid: archived.append(aid) or SimpleNamespace(returncode=0, stdout="{}", stderr=""))
+
+    # First close
+    r1 = nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert r1["closed"] is True and r1["verified"] is True and r1["already"] is False
+    assert archived == [AID]
+    assert (locks / f"project_head-{PH_SID}.closed").is_file()
+
+    # Reopen under same sid: new .paseo + .spawned_by beside old .closed
+    (locks / f"project_head-{PH_SID}.paseo").write_text(new_aid + "\n", encoding="utf-8")
+    (locks / f"project_head-{PH_SID}.spawned_by").write_text("cxo:cto:c93d9ff5\n", encoding="utf-8")
+
+    # Wrong owner still refused on reopened room
+    with pytest.raises(nd.Refusal, match="owner mismatch"):
+        nd.verb_close_paseo_ph("cmo", "e785343f", PH_SID)
+    assert archived == [AID]
+
+    # Same owner closes reopened room -> FULL close (already=False, archives new_aid!)
+    r2 = nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert r2["closed"] is True and r2["verified"] is True and r2["already"] is False
+    assert archived == [AID, new_aid]
+    assert handoff.is_file()
+
+    # Repeat with neither .paseo nor .spawned_by -> already=True
+    r3 = nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert r3["closed"] is True and r3["verified"] is True and r3["already"] is True
+    assert archived == [AID, new_aid]
+
+
+def test_review1_row3_uuid_preserved_and_missing_handoff_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locks, handoff = _seed_remote(tmp_path, monkeypatch)
+    handoff.unlink()
+    uuid_file = locks / f"project_head-{PH_SID}.uuid"
+    uuid_file.write_text("resume-uuid-123\n", encoding="utf-8")
+    monkeypatch.setattr(paseo_names, "close", lambda _aid: SimpleNamespace(returncode=0, stdout="{}", stderr=""))
+
+    res = nd.verb_close_paseo_ph("cto", "c93d9ff5", PH_SID)
+    assert res["closed"] is True and res["verified"] is True
+    assert res["handoff"] is None
+    assert sorted(p.name for p in locks.iterdir()) == [
+        f"project_head-{PH_SID}.closed",
+        f"project_head-{PH_SID}.uuid",
+    ]
+    assert uuid_file.read_text(encoding="utf-8").strip() == "resume-uuid-123"
+
+
+def test_review1_row4_hub_tab_and_workspace_already_archived_by_hand(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _seed_hub(tmp_path, home_row=True)
+    monkeypatch.setattr(mesh, "dispatch", lambda *_a, **_kw: {"ok": True, "result": {"closed": True, "verified": True, "already": True}})
+
+    def gone_already(*args: str, **_kw: Any) -> Any:
+        if "archive" in args:
+            return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+        return SimpleNamespace(returncode=0, stdout="[]", stderr="")  # readable empty list -> proven gone
+
+    monkeypatch.setattr(paseo_ph, "_run", gone_already)
+    res = paseo_ph.close_shadow_ph(HUB_SID, **paths)
+    assert res["closed"] is True and res["verified"] is True
+    assert not (paths["tabs_dir"] / f"{TAB_AID}.json").exists()
+    assert not (paths["locks_dir"] / f"project_head-{HUB_SID}.remote").exists()
     assert not (paths["locks_dir"] / f"project_head-{HUB_SID}.closing").exists()
 
 
