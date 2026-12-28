@@ -1849,40 +1849,56 @@ def schedule_letter_retry(
     error: str,
     next_retry_at: str | None = None,
     max_attempts: int = 5,
+    count_attempt: bool = True,
 ) -> dict:
-    """Atomically bump `attempts`, record `last_error`, set `next_retry_at` (when column
-    exists), and flip a still-`pending` letter to `failed` once `attempts >= max_attempts`."""
+    """Atomically record a retry failure, set `next_retry_at` (when column exists),
+    and flip a still-`pending` letter to `failed` once `attempts >= max_attempts`.
+
+    ORG-283133 S2 Review 1:
+      - P2: NEVER flip a letter whose `delivery_state` is already `received` or `read`.
+      - P7: `count_attempt=False` (used for unreachable/sleeping hosts) records
+        `last_error` and schedules `next_retry_at` without spending `max_attempts`.
+    """
     from lib import letter_delivery
 
     with get_conn() as conn:
         cols = _letters_columns(conn)
         has_next = "next_retry_at" in cols
         has_ds = "delivery_state" in cols
-        row = conn.execute(
-            "UPDATE letters SET attempts = attempts + 1, last_error = ? "
-            "WHERE id = ? RETURNING attempts, status" + (", delivery_state" if has_ds else ""),
-            (error, letter_id),
-        ).fetchone()
+        if count_attempt:
+            row = conn.execute(
+                "UPDATE letters SET attempts = attempts + 1, last_error = ? "
+                "WHERE id = ? RETURNING attempts, status" + (", delivery_state" if has_ds else ""),
+                (error, letter_id),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "UPDATE letters SET last_error = ? "
+                "WHERE id = ? RETURNING attempts, status" + (", delivery_state" if has_ds else ""),
+                (error, letter_id),
+            ).fetchone()
         if row is None:
             return {"attempts": 0, "failed": False, "next_retry_at": None}
         attempts = int(row["attempts"])
         failed = False
-        if attempts >= max_attempts and row["status"] == "pending":
-            cur_ds = letter_delivery.derive_state(dict(row)) if has_ds else "stored"
-            if has_ds and letter_delivery.may_advance(cur_ds, "failed"):
-                extra = ", next_retry_at=NULL" if has_next else ""
-                cur = conn.execute(
-                    f"UPDATE letters SET status='failed', delivery_state='failed'{extra} "
-                    "WHERE id=? AND status='pending'",
-                    (letter_id,),
-                )
+        cur_ds = letter_delivery.derive_state(dict(row)) if has_ds else "stored"
+        if count_attempt and attempts >= max_attempts and row["status"] == "pending":
+            if has_ds:
+                if letter_delivery.may_advance(cur_ds, "failed"):
+                    extra = ", next_retry_at=NULL" if has_next else ""
+                    cur = conn.execute(
+                        f"UPDATE letters SET status='failed', delivery_state='failed'{extra} "
+                        "WHERE id=? AND status='pending'",
+                        (letter_id,),
+                    )
+                    failed = bool(cur.rowcount)
             else:
                 extra = ", next_retry_at=NULL" if has_next else ""
                 cur = conn.execute(
                     f"UPDATE letters SET status='failed'{extra} WHERE id=? AND status='pending'",
                     (letter_id,),
                 )
-            failed = bool(cur.rowcount)
+                failed = bool(cur.rowcount)
         elif has_next and row["status"] == "pending":
             conn.execute(
                 "UPDATE letters SET next_retry_at=? WHERE id=? AND status='pending'",
@@ -1892,11 +1908,27 @@ def schedule_letter_retry(
 
 
 def expire_letter(letter_id: int, reason: str = "expired") -> bool:
-    """Mark a `pending` letter as `expired` so retries stop without deleting history."""
+    """Mark a `pending` letter as `expired` so retries stop without deleting history.
+
+    P3: Never overwrite a row whose `delivery_state` is already `received` or `read`.
+    """
+    from lib import letter_delivery
+
     with get_conn() as conn:
         cols = _letters_columns(conn)
+        has_ds = "delivery_state" in cols
+        row = conn.execute(
+            "SELECT status" + (", delivery_state" if has_ds else "") + " FROM letters WHERE id=?",
+            (letter_id,),
+        ).fetchone()
+        if row is None or row["status"] != "pending":
+            return False
+        if has_ds:
+            cur_ds = letter_delivery.derive_state(dict(row))
+            if not letter_delivery.may_advance(cur_ds, "expired"):
+                return False
         extra = ""
-        if "delivery_state" in cols:
+        if has_ds:
             extra += ", delivery_state='expired'"
         if "next_retry_at" in cols:
             extra += ", next_retry_at=NULL"
@@ -1906,6 +1938,28 @@ def expire_letter(letter_id: int, reason: str = "expired") -> bool:
             (reason, letter_id),
         )
         return bool(cur.rowcount)
+
+
+def unalerted_terminal_letters(
+    to_host: str,
+    *,
+    from_host: str | None = None,
+    created_after: str | None = None,
+) -> list[dict]:
+    """Failed/expired letters whose one exhaustion/expiry alert has not yet been recorded."""
+    with get_conn() as conn:
+        if "alerted_at" not in _letters_columns(conn):
+            return []
+        sql = "SELECT * FROM letters WHERE to_host=? AND status IN ('failed','expired') AND alerted_at IS NULL"
+        args: list = [to_host]
+        if from_host is not None:
+            sql += " AND from_host=?"
+            args.append(from_host)
+        if created_after is not None:
+            sql += " AND created_at IS NOT NULL AND created_at > ?"
+            args.append(created_after)
+        rows = conn.execute(sql + " ORDER BY id", tuple(args)).fetchall()
+    return [dict(r) for r in rows]
 
 
 def mark_letter_alerted(letter_id: int) -> bool:

@@ -230,11 +230,43 @@ def _log_meta(sent_at: str, from_box: str, to_box: str, kind: str | None,
         pass
 
 
+_HUB_ID_FILE_RE = re.compile(r"^id-hub-([0-9]{1,12})\.json$")
+
+
+def _natural_file_key(name: str) -> tuple[int, int | str]:
+    m = _HUB_ID_FILE_RE.fullmatch(name)
+    if m:
+        return (0, int(m.group(1)))
+    return (1, name)
+
+
+def _letter_sort_key(name: str, sent_at: str | None, mtime_ns: int) -> tuple[str, int, tuple[int, int | str]]:
+    """Chronological sort key keeping deterministic `id-hub-<N>.json` in send order (P4)."""
+    return (str(sent_at or ""), mtime_ns, _natural_file_key(name))
+
+
 def _letters(role: str, session_id: str, root: Path | None) -> list[Path]:
     box = _box(role, session_id, root)
     if not box.is_dir():
         return []
-    return sorted(box.glob("*.json"))
+    entries: list[tuple[tuple[str, int, tuple[int, int | str]], Path]] = []
+    for p in box.glob("*.json"):
+        sent_at = ""
+        mtime_ns = 0
+        try:
+            st = p.lstat()
+            mtime_ns = st.st_mtime_ns
+        except OSError:
+            pass
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                sent_at = str(data.get("sent_at") or "")
+        except Exception:
+            pass
+        entries.append((_letter_sort_key(p.name, sent_at, mtime_ns), p))
+    entries.sort(key=lambda item: item[0])
+    return [p for _, p in entries]
 
 
 def peek(role: str, session_id: str, *, root: Path | None = None) -> list[dict]:
@@ -466,28 +498,46 @@ def _iter_dir(dfd: int, where: Path):
     """(filename, letter) for each `*.json` letter of an open directory, oldest
     first, each read no-follow relative to it; anything else is skipped."""
     try:
-        names = sorted(n for n in os.listdir(dfd) if n.endswith(".json"))
+        names = [n for n in os.listdir(dfd) if n.endswith(".json")]
     except OSError:
         return
+    rows: list[tuple[tuple[str, int, tuple[int, int | str]], str, dict]] = []
     for name in names:
         try:
             letter = json.loads(_read_at(dfd, name) or "")
         except Exception:
             continue
         if isinstance(letter, dict):
-            yield name, _fill(letter, where / name)
+            try:
+                mtime_ns = os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            filled = _fill(letter, where / name)
+            rows.append((_letter_sort_key(name, filled.get("sent_at"), mtime_ns), name, filled))
+    rows.sort(key=lambda item: item[0])
+    for _, name, filled in rows:
+        yield name, filled
 
 
 def _iter_paths(paths):
     """`_iter_dir` by path, for an OS without dir_fd (Windows: no unprivileged
     user shares a box there)."""
+    rows: list[tuple[tuple[str, int, tuple[int, int | str]], str, dict]] = []
     for f in paths:
         try:
             letter = json.loads(_read_regular(f) or "")
         except Exception:
             continue
         if isinstance(letter, dict):
-            yield f.name, _fill(letter, f)
+            try:
+                mtime_ns = f.lstat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            filled = _fill(letter, f)
+            rows.append((_letter_sort_key(f.name, filled.get("sent_at"), mtime_ns), f.name, filled))
+    rows.sort(key=lambda item: item[0])
+    for _, name, filled in rows:
+        yield name, filled
 
 
 class _BoxView:

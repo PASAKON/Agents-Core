@@ -876,8 +876,18 @@ def dispatch_letter(
         return "skipped"
     before = int(letter.get("attempts") or 0)
 
-    # Part B: before retrying a letter that may have arrived, look for its id at target first.
-    if outbox_on and before > 0:
+    # Review 1 P1: if the hub row itself already has proof of receipt or read,
+    # mark delivered and NEVER dial/send again!
+    if outbox_on:
+        row_state = str(letter.get("delivery_state") or "").strip().lower()
+        if row_state in ("received", "read"):
+            db.mark_letter_delivered(letter_id)
+            return f"already_{row_state}"
+
+    # Part B: before retrying a letter that may have arrived (including after an
+    # unreachable/lost reply where P7 kept attempts==0), look for its id at target first.
+    is_retry = before > 0 or bool(letter.get("last_error")) or bool(letter.get("next_retry_at"))
+    if outbox_on and is_retry:
         found = check_target_fn(letter) if check_target_fn is not None else _probe_letter_at_target(letter)
         if found in ("read", "received", "unread", "stored"):
             target_state = "stored" if found == "unread" else found
@@ -909,16 +919,31 @@ def dispatch_letter(
         if outbox_on:
             cfg = letter_delivery.load_config()
             max_att = letter_delivery.max_attempts(cfg)
-            delay = letter_delivery.backoff_delay_s(before + 1, cfg)
+            # Review 1 P7: unreachable/sleeping hosts do NOT consume max_attempts;
+            # retry at the longest interval until expire_after_s, then expire with one alert.
+            is_unreachable = outcome == "unreachable"
+            if is_unreachable:
+                schedule = (cfg.get("retry") or {}).get("backoff_s") or letter_delivery.DEFAULT_BACKOFF_S
+                delay = max(0, int(schedule[-1]))
+            else:
+                delay = letter_delivery.backoff_delay_s(before + 1, cfg)
             next_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).strftime("%Y-%m-%dT%H:%M:%SZ")
             sched = db.schedule_letter_retry(
-                letter_id, error=reason[:500], next_retry_at=next_at, max_attempts=max_att,
+                letter_id,
+                error=reason[:500],
+                next_retry_at=next_at,
+                max_attempts=max_att,
+                count_attempt=not is_unreachable,
             )
-            if sched["failed"] and db.mark_letter_alerted(letter_id):
-                if alert_owner_fn is not None:
+            # Review 1 P8: mark alerted_at ONLY after the alert actually succeeded!
+            if sched["failed"] and not now.get("alerted_at"):
+                sent_ok = bool(
                     alert_owner_fn(now, reason[:500])
-                else:
-                    _alert_letter_sender_owner(now, reason[:500])
+                    if alert_owner_fn is not None
+                    else _alert_letter_sender_owner(now, reason[:500])
+                )
+                if sent_ok:
+                    db.mark_letter_alerted(letter_id)
         else:
             db.record_letter_attempt(letter_id, reason[:500])
     return outcome

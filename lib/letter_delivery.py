@@ -25,7 +25,7 @@ STATE_RANK: dict[str, int] = {
 }
 TERMINAL_STATES: frozenset[str] = frozenset({"failed", "expired"})
 ALL_STATES: frozenset[str] = frozenset({*STATE_RANK, *TERMINAL_STATES})
-DEFAULT_BACKOFF_S: tuple[int, ...] = (30, 90, 270, 600, 1200)
+DEFAULT_BACKOFF_S: tuple[int, ...] = (30, 120, 600, 1800, 3600, 7200, 7200, 7200)
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_EXPIRE_AFTER_S = 86400
 DEFAULT_STALL_MINUTES = 20
