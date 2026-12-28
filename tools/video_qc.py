@@ -20,6 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from typing import Any, Callable
@@ -36,6 +37,14 @@ DEFAULT_CONFIG_DIR = ROOT / "config" / "video_qc"
 DEFAULT_ENFORCE_ENV = "VIDEO_QC_ENFORCE"
 RESULT_SEVERITIES: tuple[str, ...] = ("BLOCK", "REVIEW", "UNKNOWN", "SUGGEST", "PASS", "N/A")
 CREDIT_PILL_ALLOWED_DEFAULT: tuple[str, ...] = ("news_clip", "real_photo")
+FORMAT_ALIASES: dict[str, str] = {
+    "9x16": "short_9x16",
+    "9:16": "short_9x16",
+    "short": "short_9x16",
+    "16x9": "long_16x9",
+    "16:9": "long_16x9",
+    "long": "long_16x9",
+}
 
 
 def _utc_now_iso() -> str:
@@ -100,10 +109,13 @@ def load_qc_profile(
     allowed_series = ch_cfg.get("series") or []
     if series is not None and allowed_series and series not in allowed_series:
         raise ValueError(f"unsupported series {series!r} for channel {channel!r} (allowed: {allowed_series})")
-    fmt_cfg = _read_yaml(cfg_root / "formats" / f"{fmt}.yaml")
+    fmt_key = str(fmt).strip()
+    if not (cfg_root / "formats" / f"{fmt_key}.yaml").is_file():
+        fmt_key = FORMAT_ALIASES.get(fmt_key.lower(), fmt_key)
+    fmt_cfg = _read_yaml(cfg_root / "formats" / f"{fmt_key}.yaml")
     plat_cfg = _read_yaml(cfg_root / "platforms" / f"{platform}.yaml")
     supported = plat_cfg.get("supported_formats") or []
-    if supported and fmt not in supported:
+    if supported and fmt_key not in supported:
         raise ValueError(f"platform {platform!r} does not support format {fmt!r} (supported: {supported})")
     r_ver, rules = load_rules_version(cfg_root, version=rules_version)
     return {
@@ -1143,6 +1155,298 @@ class UnifiedQCQueue:
 # Top-Level Evaluation Entrypoint
 # ═══════════════════════════════════════════════════════════════════════════
 
+# ═══════════════════════════════════════════════════════════════════════════
+# #120 Human Voice Text Gate (parity with scripts/check-post-text.sh + script-preflight.yaml)
+# ═══════════════════════════════════════════════════════════════════════════
+
+SOCIAL_GLYPH_HINTS: dict[str, str] = {
+    "—": "เว้นวรรค หรือขึ้นบรรทัดใหม่ (EN: comma/period)",
+    "–": "-",
+    "…": "... (จุดสามจุดพิมพ์เอง)",
+    "“": '"',
+    "”": '"',
+    "‘": "'",
+    "’": "'",
+    "«": '" หรือไม่ต้องใส่',
+    "»": '" หรือไม่ต้องใส่',
+    "·": "- หรือ / หรือขึ้นบรรทัดใหม่",
+    "→": "-> หรือเขียนเป็นคำ",
+    "←": "<- หรือเขียนเป็นคำ",
+    "×": "x",
+}
+_FORMAL_ALLOWED_GLYPHS: frozenset[str] = frozenset({"“", "”", "‘", "’"})
+_ON_SCREEN_KEYS: tuple[str, ...] = (
+    "on_screen_texts",
+    "subtitles",
+    "overlays",
+    "pills",
+    "chart_labels",
+    "footer_text",
+    "cues",
+)
+_DICT_TEXT_KEYS: tuple[str, ...] = ("text", "label", "title", "content", "caption")
+
+
+def _extract_strings_from_value(val: Any) -> list[str]:
+    out: list[str] = []
+    if val is None:
+        return out
+    if isinstance(val, str):
+        s = val.strip()
+        if s:
+            out.append(s)
+    elif isinstance(val, list):
+        for item in val:
+            out.extend(_extract_strings_from_value(item))
+    elif isinstance(val, dict):
+        for k in _DICT_TEXT_KEYS:
+            if k in val and isinstance(val[k], str) and val[k].strip():
+                out.append(val[k].strip())
+                break
+    return out
+
+
+def extract_human_voice_texts(
+    timeline: dict[str, Any] | None = None,
+    spec: dict[str, Any] | None = None,
+    *,
+    script_text: str | None = None,
+    caption_text: str | None = None,
+    first_comment_text: str | None = None,
+) -> dict[str, list[str]]:
+    """Extract UTF-8 decoded text buckets from timeline/spec/overrides."""
+    on_screen: list[str] = []
+    subtitles: list[str] = []
+    spoken: list[str] = []
+    public_written: list[tuple[str, str]] = []
+    bio: list[str] = []
+
+    for src in (timeline, spec):
+        if not isinstance(src, dict):
+            continue
+        for k in _ON_SCREEN_KEYS:
+            if k not in src:
+                continue
+            vals = _extract_strings_from_value(src[k])
+            if k in ("subtitles", "cues"):
+                subtitles.extend(vals)
+            else:
+                on_screen.extend(vals)
+        if src.get("script_text"):
+            spoken.extend(_extract_strings_from_value(src["script_text"]))
+        if src.get("caption"):
+            for s in _extract_strings_from_value(src["caption"]):
+                public_written.append(("caption", s))
+        if src.get("first_comment"):
+            for s in _extract_strings_from_value(src["first_comment"]):
+                public_written.append(("first_comment", s))
+        if src.get("bio_text"):
+            bio.extend(_extract_strings_from_value(src["bio_text"]))
+
+    if script_text and script_text.strip():
+        spoken.append(script_text.strip())
+    if caption_text and caption_text.strip():
+        public_written.append(("caption", caption_text.strip()))
+    if first_comment_text and first_comment_text.strip():
+        public_written.append(("first_comment", first_comment_text.strip()))
+
+    return {
+        "on_screen": on_screen,
+        "subtitles": subtitles,
+        "spoken": spoken,
+        "public_written": public_written,
+        "bio": bio,
+    }
+
+
+def _load_preflight_yaml(repo_root: Path | None = None) -> dict[str, Any]:
+    cand = Path(repo_root or ROOT) / "config" / "creative" / "script-preflight.yaml"
+    if not cand.is_file():
+        return {}
+    data = yaml.safe_load(cand.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def check_human_voice_text_gate(
+    *,
+    channel: str,
+    version: str,
+    timeline: dict[str, Any] | None = None,
+    spec: dict[str, Any] | None = None,
+    timeline_provided: bool = False,
+    script_text: str | None = None,
+    caption_text: str | None = None,
+    first_comment_text: str | None = None,
+    mode: str = "social",
+    require_on_screen_when_timeline: bool = True,
+    forbid_public_links_and_codes: bool = True,
+    repo_root: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Fail-closed TH/EN Human Voice, 13-glyph, pronoun isolation, and Rule 7 link gate."""
+    sp_cfg = _load_preflight_yaml(repo_root)
+    ch_cfg = ((sp_cfg.get("channels") or {}).get(channel.strip().lower()) or {})
+    buckets = extract_human_voice_texts(
+        timeline,
+        spec,
+        script_text=script_text,
+        caption_text=caption_text,
+        first_comment_text=first_comment_text,
+    )
+    all_on_screen = buckets["on_screen"] + buckets["subtitles"]
+    findings: list[dict[str, Any]] = []
+
+    # Hollow-timeline fail-closed guard (#120: V3 *_timeline.json caused 5/5 false passes!)
+    sp_require = bool((spec or {}).get("require_on_screen_texts", False))
+    if (timeline_provided and require_on_screen_when_timeline) or sp_require:
+        if not all_on_screen:
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="HUMAN_VOICE_TEXT_GATE",
+                version=version,
+                scope="core",
+                shot_or_layer="timeline",
+                time_range=None,
+                expected="timeline exports non-empty on_screen_texts[] / subtitles[] / pills[]",
+                actual="timeline provided with 0 extracted on-screen strings (hollow timeline)",
+                method="human_voice_text_gate",
+                owner="cmo",
+                fix_action="Export all rendered on-screen strings (UTF-8) into timeline JSON before running QC.",
+                recheck="re-run video_qc.py --timeline <populated_timeline.json>",
+            ))
+
+    glyphs = [str(g) for g in (sp_cfg.get("social_banned_glyphs") or list(SOCIAL_GLYPH_HINTS.keys()))]
+    ai_phrases = [str(p) for p in (sp_cfg.get("global_banned_ai_phrases") or []) if str(p)]
+    ai_regexes = [str(r) for r in (sp_cfg.get("global_banned_ai_regex") or []) if str(r)]
+    link_pats = [str(r) for r in (sp_cfg.get("public_banned_link_patterns") or []) if str(r)]
+    spoken_pronouns = [str(p) for p in (ch_cfg.get("forbidden_pronouns") or []) if str(p)]
+    cap_pronouns = [str(p) for p in (ch_cfg.get("caption_forbidden_pronouns") or spoken_pronouns) if str(p)]
+
+    targets: list[tuple[str, str, list[str], bool]] = []
+    for txt in buckets["on_screen"]:
+        targets.append(("on_screen", txt, spoken_pronouns, forbid_public_links_and_codes))
+    for txt in buckets["subtitles"]:
+        targets.append(("subtitles", txt, spoken_pronouns, forbid_public_links_and_codes))
+    for txt in buckets["spoken"]:
+        targets.append(("script", txt, spoken_pronouns, forbid_public_links_and_codes))
+    for label, txt in buckets["public_written"]:
+        targets.append((label, txt, cap_pronouns, forbid_public_links_and_codes))
+    # bio_text allows https://linktr.ee/... ONLY (Rule 7.2); non-Linktree links & partner codes still BLOCK!
+    for txt in buckets["bio"]:
+        targets.append(("bio_text", txt, cap_pronouns, forbid_public_links_and_codes))
+
+    if not targets:
+        return findings
+
+    for bucket_label, text, pronouns, check_links in targets:
+        low = text.lower()
+        for glyph in glyphs:
+            if glyph not in text:
+                continue
+            if mode == "formal" and glyph in _FORMAL_ALLOWED_GLYPHS:
+                continue
+            if mode == "formal" and glyph == "–":
+                cleaned = re.sub(r"[0-9A-Za-z\u0e00-\u0e7f]\u2013[0-9A-Za-z\u0e00-\u0e7f]", "", text)
+                if "–" not in cleaned:
+                    continue
+            hint = SOCIAL_GLYPH_HINTS.get(glyph, "replace with plain keyboard punctuation")
+            findings.append(make_finding(
+                result="BLOCK",
+                rule_id="HUMAN_VOICE_TEXT_GATE",
+                version=version,
+                scope="core",
+                shot_or_layer=bucket_label,
+                time_range=None,
+                expected=f"no banned {mode} glyph ({glyph!r})",
+                actual=f"found {glyph!r} in {text[:120]!r}",
+                method="human_voice_glyph_scan",
+                owner="cmo",
+                fix_action=f"Replace {glyph!r} with: {hint}",
+            ))
+        for phrase in ai_phrases:
+            if phrase.lower() in low:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="HUMAN_VOICE_TEXT_GATE",
+                    version=version,
+                    scope="core",
+                    shot_or_layer=bucket_label,
+                    time_range=None,
+                    expected="no TH/EN AI-slop phrase",
+                    actual=f"found {phrase!r} in {text[:120]!r}",
+                    method="human_voice_slop_scan",
+                    owner="cmo",
+                    fix_action=f"Rewrite to remove AI tell {phrase!r}.",
+                ))
+        for rx in ai_regexes:
+            m = re.search(rx, text, flags=re.IGNORECASE)
+            if m:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="HUMAN_VOICE_TEXT_GATE",
+                    version=version,
+                    scope="core",
+                    shot_or_layer=bucket_label,
+                    time_range=None,
+                    expected="no TH/EN AI-slop pattern",
+                    actual=f"matched {m.group(0)!r} in {text[:120]!r}",
+                    method="human_voice_slop_regex",
+                    owner="cmo",
+                    fix_action="Rewrite directly without AI phrasing.",
+                ))
+        for pron in pronouns:
+            if pron in text:
+                findings.append(make_finding(
+                    result="BLOCK",
+                    rule_id="HUMAN_VOICE_TEXT_GATE",
+                    version=version,
+                    scope="channel",
+                    shot_or_layer=bucket_label,
+                    time_range=None,
+                    expected=f"channel {channel} pronoun rule ({bucket_label})",
+                    actual=f"found forbidden pronoun {pron!r} in {text[:120]!r}",
+                    method="human_voice_pronoun_scan",
+                    owner="cmo",
+                    fix_action=f"Remove/replace forbidden pronoun {pron!r} for {channel} ({bucket_label}).",
+                ))
+        if check_links:
+            link_scan_text = (
+                re.sub(r"(?:https?://)?(?:www\.)?linktr\.ee/[A-Za-z0-9_./-]*", "", text, flags=re.IGNORECASE)
+                if bucket_label == "bio_text"
+                else text
+            )
+            for rx in link_pats:
+                m = re.search(rx, link_scan_text, flags=re.IGNORECASE)
+                if m:
+                    findings.append(make_finding(
+                        result="BLOCK",
+                        rule_id="HUMAN_VOICE_TEXT_GATE",
+                        version=version,
+                        scope="core",
+                        shot_or_layer=bucket_label,
+                        time_range=None,
+                        expected="no public URL or partner code outside bio (ALL_Rules_HumanVoice Rule 7)",
+                        actual=f"found {m.group(0)!r} in {text[:120]!r}",
+                        method="human_voice_rule7_link_scan",
+                        owner="cmo",
+                        fix_action="Move link to bio or say 'ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท'.",
+                    ))
+
+    if not findings:
+        findings.append(make_finding(
+            result="PASS",
+            rule_id="HUMAN_VOICE_TEXT_GATE",
+            version=version,
+            scope="core",
+            shot_or_layer="text_gate",
+            time_range=None,
+            expected="clean TH/EN human voice, 0 banned glyphs, 0 Rule 7 leaks",
+            actual=f"checked {len(targets)} text item(s)",
+            method="human_voice_text_gate",
+            owner="cmo",
+        ))
+    return findings
+
+
 def evaluate_qc(
     *,
     channel: str,
@@ -1152,6 +1456,11 @@ def evaluate_qc(
     trial: bool = False,
     video_path: Path | None = None,
     spec: dict[str, Any] | None = None,
+    timeline: dict[str, Any] | None = None,
+    timeline_path: Path | None = None,
+    script_text: str | None = None,
+    caption_text: str | None = None,
+    first_comment_text: str | None = None,
     capture_pack: dict[str, Any] | None = None,
     config_dir: Path | None = None,
     rules_version: str | None = None,
@@ -1168,6 +1477,10 @@ def evaluate_qc(
     fmt_cfg = prof["format"]
     plat_cfg = prof["platform"]
     sp = spec or {}
+    tl_data = timeline
+    tl_provided = timeline is not None or timeline_path is not None
+    if timeline_path is not None and tl_data is None:
+        tl_data = json.loads(Path(timeline_path).read_text(encoding="utf-8"))
     findings: list[dict[str, Any]] = []
 
     video_sha = None
@@ -1326,6 +1639,23 @@ def evaluate_qc(
         pf, pack_sha = check_capture_pack_v2(capture_pack, ch_cfg, ver)
         findings.extend(pf)
 
+    # #120 TH/EN Human Voice, 13 social glyphs, pronoun isolation & Rule 7 no-link gate (v1.2.0+)
+    hv_meta = rules.get("HUMAN_VOICE_TEXT_GATE") or {}
+    if hv_meta.get("enabled", False):
+        findings.extend(check_human_voice_text_gate(
+            channel=prof["channel_name"],
+            version=ver,
+            timeline=tl_data,
+            spec=sp,
+            timeline_provided=tl_provided,
+            script_text=script_text,
+            caption_text=caption_text,
+            first_comment_text=first_comment_text,
+            mode=str(hv_meta.get("mode") or "social"),
+            require_on_screen_when_timeline=bool(hv_meta.get("require_on_screen_texts_when_timeline", True)),
+            forbid_public_links_and_codes=bool(hv_meta.get("forbid_public_links_and_codes", True)),
+        ))
+
     # Extra pluggable detectors (always wrapped fail-closed)
     for rid, scope, owner, fn in (extra_detectors or []):
         findings.extend(run_detector_safe(rid, ver, scope, owner, fn))
@@ -1352,6 +1682,15 @@ def evaluate_qc(
     }
 
 
+def _read_text_or_path(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    p = Path(raw)
+    if p.is_file():
+        return p.read_text(encoding="utf-8")
+    return raw
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--channel", required=True)
@@ -1359,6 +1698,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--platform", required=True)
     ap.add_argument("--video", default=None)
     ap.add_argument("--spec", default=None)
+    ap.add_argument("--timeline", default=None)
+    ap.add_argument("--script", default=None)
+    ap.add_argument("--caption", default=None)
+    ap.add_argument("--first-comment", dest="first_comment", default=None)
     ap.add_argument("--capture-pack", default=None)
     ap.add_argument("--config-dir", default=None)
     ap.add_argument("--rules-version", default=None)
@@ -1373,6 +1716,10 @@ def main(argv: list[str] | None = None) -> int:
         platform=args.platform,
         video_path=Path(args.video) if args.video else None,
         spec=spec_data,
+        timeline_path=Path(args.timeline) if args.timeline else None,
+        script_text=_read_text_or_path(args.script),
+        caption_text=_read_text_or_path(args.caption),
+        first_comment_text=_read_text_or_path(args.first_comment),
         capture_pack=pack_data,
         config_dir=Path(args.config_dir) if args.config_dir else None,
         rules_version=args.rules_version,

@@ -6,6 +6,12 @@ version: 1
 # `tools/script_preflight.py check` enforces 100% immediately regardless of this flag.
 enforce_in_cmo_grant: false
 
+human_voice_skills:
+  - "ALL_Rules_HumanVoice"
+  - "CMO_Standard_HumanVoice_TH"
+  - "CMO_Standard_HumanVoice_BrandMatrix"
+  - "humanizer"
+
 latest_intel_path: "state/cgo/daily-intel/latest.yaml"
 latest_intel_max_age_hours: 36
 edit_templates_path: "config/creative/edit-templates.yaml"
@@ -14,21 +20,71 @@ allowed_edit_templates: ["T1", "T2", "T3", "T4", "T5", "T6", "I1", "I2", "I3", "
 allowed_script_patterns: ["S1", "S2", "S3", "S4", "S5"]
 allowed_slot_types: ["experiment", "organic"]
 
-# Global AI-slop stock tells (ALL_Rules_HumanVoice / CMO_Standard_HumanVoice_BrandMatrix).
+# All 13 banned social non-keyboard glyphs (exact parity with scripts/check-post-text.sh --mode social).
+social_banned_glyphs:
+  - "—"
+  - "–"
+  - "…"
+  - "“"
+  - "”"
+  - "‘"
+  - "’"
+  - "«"
+  - "»"
+  - "·"
+  - "→"
+  - "←"
+  - "×"
+
+# Global AI-slop stock tells (ALL_Rules_HumanVoice / CMO_Standard_HumanVoice_BrandMatrix / check-post-text.sh).
 global_banned_ai_phrases:
   - "—"
   - "ในยุคที่"
+  - "ในยุคปัจจุบัน"
+  - "ปฏิเสธไม่ได้ว่า"
+  - "มาดูกันเลยว่า"
+  - "สรุปง่ายๆ คือ"
   - "ปลดล็อกศักยภาพ"
+  - "ไร้รอยต่อ"
+  - "เป็นกุญแจสำคัญ"
+  - "ก้าวข้ามขีดจำกัด"
+  - "ทำการดำเนินการ"
   - "ยกระดับ"
   - "ท้ายที่สุดแล้ว"
-  - "in today's fast-paced world"
+  - "หวังว่าจะเป็นประโยชน์"
+  - "นอกจากนี้"
+  - "ยิ่งไปกว่านั้น"
+  - "อย่างไรก็ตาม"
+  - "in today's fast-paced"
+  - "let's dive in"
+  - "let's dive into"
+  - "let's dive deep"
+  - "here's what you need to know"
+  - "it's no secret that"
   - "unlock your potential"
+  - "harness the power of"
   - "game-changer"
+  - "i hope this helps"
+  - "let that sink in"
+  - "read that again"
 
 # Case-insensitive regexes for multi-word AI tells.
 global_banned_ai_regex:
-  - 'ไม่ใช่แค่.{0,80}แต่คือ'
+  - 'ไม่ใช่แค่[^\n]{1,80}แต่'
+  - 'ไม่เพียงแต่[^\n]{1,80}(?:แต่ยัง|ยัง)'
+  - '\bnot\s+(?:just|only|merely)\b[^\n]{1,80}\bbut\b'
   - "it'?s\\s+not\\s+just\\b.{0,80}\\bit'?s\\b"
+  - '\b(?:delve|delving|tapestry|underscores?|pivotal|seamless|utilize|synergy|empower)\b'
+
+# ALL_Rules_HumanVoice HARD Rule 7: no public URLs or partner codes in spoken scripts, captions, or comments.
+# (linktr.ee is strictly bio-only.)
+public_banned_link_patterns:
+  - 'https?://\S+'
+  - '\bwww\.\S+'
+  - '\b(?:linktr\.ee|lin\.ee|line\.me|t\.me|bit\.ly|tinyurl\.com)/\S*'
+  - '\bMNVIP30\b'
+  - '\bCodeXM\b'
+  - '(?:รหัสพาร์ทเนอร์|partner\s*code)\s*[:=]?\s*[A-Za-z0-9_-]{3,}'
 
 # Public caption / description internal-tag leak guard (BL EP84 leaked "(Arm A + BL Grid Cover)").
 caption_banned_internal_patterns:
@@ -43,6 +99,14 @@ channels:
   black_liquidity:
     allowed_speaker_voice: "bl_investigator_male_th"
     forbidden_pronouns:
+      - "ค่ะ"
+      - "นะคะ"
+      - "หนู"
+      - "ดิฉัน"
+      - "ข้าพเจ้า"
+    caption_forbidden_pronouns:
+      - "กู"
+      - "มึง"
       - "ค่ะ"
       - "นะคะ"
       - "หนู"
@@ -77,6 +141,8 @@ channels:
       - "หนู"
       - "ดิฉัน"
       - "ข้าพเจ้า"
+      - "กู"
+      - "มึง"
     compliance_banned_patterns:
       - 'การันตีกำไร'
       - 'ได้กำไรแน่นอน'

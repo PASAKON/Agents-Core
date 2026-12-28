@@ -391,3 +391,99 @@ def test_layout_lab_fixture_guard_contain_cover_and_audit_codes():
         63067,
         [(0, 63067)],
     )
+
+
+def test_human_voice_120_hollow_timeline_glyphs_pronouns_links_and_rollback(tmp_path):
+    # 1. Hollow timeline.json (shots only, zero on-screen strings) -> BLOCK
+    hollow = tmp_path / "hollow_timeline.json"
+    hollow.write_text(json.dumps({"shots": [{"id": "S01", "clip": "s01.mp4", "start": 0, "end": 3}]}), encoding="utf-8")
+    r_hollow = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline_path=hollow, run_media_probes=False,
+    )
+    assert r_hollow["rules_version"] == "1.2.0"
+    assert r_hollow["overall_status"] == "BLOCK"
+    assert any(f["rule_id"] == "HUMAN_VOICE_TEXT_GATE@1.2.0" and "hollow timeline" in f["actual"] for f in r_hollow["findings"])
+
+    # 2. Real V3 FixProof strings including JSON-escaped \u00b7, \u2192, \u2013 -> decoded & BLOCKED
+    bad_tl = tmp_path / "v3_bad.json"
+    bad_tl.write_text(
+        '{"on_screen_texts": ["XAU/USD \\u00b7 ปี 2026 ร่วงหนัก!", "$5,598 \\u2192 $3,620", "1\\u20132%"]}',
+        encoding="utf-8",
+    )
+    r_bad = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline_path=bad_tl, run_media_probes=False,
+    )
+    assert r_bad["overall_status"] == "BLOCK"
+    hv_msgs = " ".join(f["actual"] for f in r_bad["findings"] if f["rule_id"] == "HUMAN_VOICE_TEXT_GATE@1.2.0")
+    assert "·" in hv_msgs and "→" in hv_msgs and "–" in hv_msgs
+
+    # Clean replacements pass!
+    clean_tl = tmp_path / "v3_clean.json"
+    clean_tl.write_text(
+        json.dumps({"on_screen_texts": ["XAU/USD - ปี 2026 ร่วงหนัก!", "$5,598 -> $3,620", "1-2%", "ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท"]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    r_clean = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline_path=clean_tl, run_media_probes=False,
+    )
+    assert r_clean["overall_status"] == "PASS"
+
+    # 3. Pronoun isolation + Rule 7 link ban (bio_text allows linktr.ee strictly)
+    r_mpk_pron = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline={"on_screen_texts": ["มึงดูกราฟนี้"]}, run_media_probes=False,
+    )
+    assert r_mpk_pron["overall_status"] == "BLOCK"
+
+    r_bl_sub_ok = vqc.evaluate_qc(
+        channel="black_liquidity", fmt="short_9x16", platform="tiktok",
+        timeline={"subtitles": [{"text": "มึงไม่ได้โดนแฮ็ก"}]},
+        caption_text="ดูหลักฐานก่อนตัดสินใจ", run_media_probes=False,
+    )
+    assert r_bl_sub_ok["overall_status"] == "PASS"
+
+    r_bl_cap_bad = vqc.evaluate_qc(
+        channel="black_liquidity", fmt="short_9x16", platform="tiktok",
+        timeline={"subtitles": [{"text": "มึงไม่ได้โดนแฮ็ก"}]},
+        caption_text="มึงต้องดูคลิปนี้", run_media_probes=False,
+    )
+    assert r_bl_cap_bad["overall_status"] == "BLOCK"
+
+    r_link_bad = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline={"on_screen_texts": ["สมัครที่ https://linktr.ee/mypasakon"]}, run_media_probes=False,
+    )
+    assert r_link_bad["overall_status"] == "BLOCK"
+
+    r_code_bad = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline={"on_screen_texts": ["กราฟทองคำ"]},
+        caption_text="ใส่โค้ด MNVIP30", run_media_probes=False,
+    )
+    assert r_code_bad["overall_status"] == "BLOCK"
+
+    r_bio_ok = vqc.evaluate_qc(
+        channel="mypasakon", fmt="9x16", platform="tiktok",
+        timeline={"on_screen_texts": ["ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท"]},
+        spec={"bio_text": "https://linktr.ee/mypasakon"}, run_media_probes=False,
+    )
+    assert r_bio_ok["overall_status"] == "PASS"
+    assert r_bio_ok["format"] == "short_9x16"
+
+    # Non-Linktree URL or partner code in bio_text still BLOCKs under Rule 7.2
+    r_bio_bad = vqc.evaluate_qc(
+        channel="mypasakon", fmt="9:16", platform="tiktok",
+        timeline={"on_screen_texts": ["ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท"]},
+        spec={"bio_text": "https://linktr.ee/mypasakon https://bit.ly/secret"}, run_media_probes=False,
+    )
+    assert r_bio_bad["overall_status"] == "BLOCK"
+
+    # 4. Rollback to 1.1.0 disables HUMAN_VOICE_TEXT_GATE
+    r_110 = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline_path=hollow, rules_version="1.1.0", run_media_probes=False,
+    )
+    assert not any(f["rule_id"].startswith("HUMAN_VOICE_TEXT_GATE") for f in r_110["findings"])
