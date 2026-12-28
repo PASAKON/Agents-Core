@@ -580,28 +580,42 @@ def render_shot_summary_tsv(
         k0 = int(math.floor(s0))
         k1 = int(math.floor(max(s0, s1 - 1e-6)))
         if k0 in ret_map and k1 in ret_map:
-            return f"{ret_map[k0] - ret_map[k1]:.1f}"
+            return f"{ret_map[k1] - ret_map[k0]:.1f}"
         # Fall back to nearest covered boundary inside the shot only if both endpoints are absent
         avail = sorted(k for k in ret_map if k0 <= k <= k1)
         if len(avail) >= 2:
-            return f"{ret_map[avail[0]] - ret_map[avail[-1]]:.1f}"
+            return f"{ret_map[avail[-1]] - ret_map[avail[0]]:.1f}"
         return NOT_MEASURED
 
-    lines = ["shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample"]
-    for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
+    FLASH_FADE_MAX_S = 0.4
+    shots_bounds = list(zip(bounds, bounds[1:]))
+    speech_by_shot: dict[int, list[str]] = {i: [] for i in range(1, len(shots_bounds) + 1)}
+    if speech is not None and shots_bounds:
+        for seg in speech:
+            mid = 0.5 * (float(seg["start_s"]) + float(seg["end_s"]))
+            target_idx = len(shots_bounds)
+            for idx, (b0, b1) in enumerate(shots_bounds, start=1):
+                if mid < b1 or idx == len(shots_bounds):
+                    target_idx = idx
+                    break
+            speech_by_shot[target_idx].append(str(seg.get("text", "")))
+
+    lines = ["shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample\ttag"]
+    for idx, (s0, s1) in enumerate(shots_bounds, start=1):
         drop_col = _drop_pts(s0, s1)
-        if sb is None:
+        if sb is None or "sfx_s" not in sb:
             sfx_col = NOT_MEASURED
-            beat_col = NOT_MEASURED
         else:
             sfx_col = str(sum(1 for t in (sb.get("sfx_s") or []) if s0 <= float(t) < s1))
+        if sb is None or "beats_s" not in sb:
+            beat_col = NOT_MEASURED
+        else:
             beat_col = str(sum(1 for t in (sb.get("beats_s") or []) if s0 <= float(t) < s1))
 
         if speech is None:
             sp_col = NOT_MEASURED
         else:
-            sp_hits = [str(x.get("text", "")) for x in speech if float(x["end_s"]) > s0 and float(x["start_s"]) < s1]
-            sp_col = _one_line(" ".join(sp_hits), max_ocr_chars)
+            sp_col = _one_line(" ".join(speech_by_shot.get(idx, ())), max_ocr_chars)
 
         if text_segs is None:
             tx_col = NOT_MEASURED
@@ -612,7 +626,8 @@ def render_shot_summary_tsv(
                 mid_hits = [str(x.get("text", "")) for x in text_segs if float(x["end_s"]) > s0 and float(x["start_s"]) < s1]
             tx_col = _one_line(" | ".join(mid_hits), max_ocr_chars)
 
-        lines.append(f"{idx}\t{s0:.2f}\t{s1:.2f}\t{s1 - s0:.2f}\t{drop_col}\t{sfx_col}\t{beat_col}\t{sp_col}\t{tx_col}")
+        tag_col = "flash/fade" if (s1 - s0) < FLASH_FADE_MAX_S else ""
+        lines.append(f"{idx}\t{s0:.2f}\t{s1:.2f}\t{s1 - s0:.2f}\t{drop_col}\t{sfx_col}\t{beat_col}\t{sp_col}\t{tx_col}\t{tag_col}")
     return "\n".join(lines) + "\n"
 
 
@@ -1100,7 +1115,7 @@ def _audio_onsets_and_lufs(video: Path) -> dict[str, Any]:
         [
             "ffmpeg", "-nostdin", "-hide_banner", "-threads", "1", "-filter_threads", "1",
             "-protocol_whitelist", "file,pipe", "-i", str(video),
-            "-af", "ebur128=framelog=quiet", "-f", "null", "-",
+            "-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-",
         ],
         capture_output=True, text=True, check=False,
     )

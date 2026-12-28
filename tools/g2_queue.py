@@ -1,0 +1,182 @@
+"""Queue for the clip breakdown tool: a boxed room adds a clip, one runner on the host does the work.
+
+  add:    python3 tools/g2_queue.py add --by cmo --clip /opt/MoonieXHQ/Work/x/clip.mp4 [--name ep12] [--channel mypasakon --video-id 123] [--speech] [--text]
+  status: python3 tools/g2_queue.py status
+  run:    bash scripts/hub/org-python.sh tools/g2_queue.py run [--loop --max-minutes 110]     (host only)
+
+Results go to <work>/<name>/; the room that asked gets a letter when its clip is done or has failed.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from lib.roles import c_level_roles  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+WORK = Path(os.environ.get("G2_WORK", "/opt/MoonieXHQ/Work/video-breakdown-g2"))
+CLIP_ROOTS = [Path(p) for p in os.environ.get("G2_CLIP_ROOTS", "/opt/MoonieXHQ/Work:/opt/MoonieXHQ/Assets").split(":")]
+RETENTION_DIRS = [Path("/opt/MoonieXHQ/Agents/Core/state/cgo/mpk"), Path("/opt/MoonieXHQ/Agents/Core/state/cgo/bl")]
+ROLES = c_level_roles()
+CHANNELS = ("external", "mypasakon", "black_liquidity", "jadetally")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,59}")
+JOB_TIMEOUT_S = 7200
+
+
+def _read(p: Path) -> dict:
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _write(p: Path, data: dict) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(p)
+
+
+def check(job: dict) -> dict:
+    """Validate a job. The runner calls this too: a room can write any file into the queue folder."""
+    clip = Path(str(job.get("clip", ""))).resolve()
+    if not any(clip.is_relative_to(r.resolve()) for r in CLIP_ROOTS):
+        raise ValueError(f"the clip must be under {' or '.join(map(str, CLIP_ROOTS))}: {clip}")
+    if clip.suffix.lower() not in (".mp4", ".mov", ".webm", ".mkv") or not clip.is_file():
+        raise ValueError(f"no such video file: {clip}")
+    name = str(job.get("name") or re.sub(r"[^A-Za-z0-9._-]+", "-", clip.stem).strip("-._")[:60])
+    if not NAME.fullmatch(name):
+        raise ValueError(f"bad name {name!r}: use letters, digits, '-', '_' or '.'")
+    if job.get("by") not in ROLES:
+        raise ValueError(f"by must be one of {ROLES}")
+    if job.get("channel", "external") not in CHANNELS:
+        raise ValueError(f"channel must be one of {CHANNELS}")
+    vid = str(job.get("video_id") or "")
+    if vid and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,39}", vid):
+        raise ValueError(f"bad video id {vid!r}")
+    return {"clip": str(clip), "name": name, "by": job["by"], "channel": job.get("channel", "external"),
+            "video_id": vid, "text": bool(job.get("text")), "speech": bool(job.get("speech"))}
+
+
+def find_pull(video_id: str) -> Path | None:
+    """Newest pull file that holds a curve for this video."""
+    if not video_id:
+        return None
+    for p in sorted((p for d in RETENTION_DIRS for p in d.glob("pull-*.json")), key=lambda p: p.name, reverse=True):
+        vids = _read(p).get("videos") or []
+        if any(str(v.get("video_id") or v.get("id") or "") == video_id for v in vids):
+            return p
+    return None
+
+
+def command(job: dict) -> list[str]:
+    cmd = [sys.executable, str(REPO / "tools" / "video_breakdown_g2.py"), job["clip"], "--out", str(WORK / job["name"]),
+           "--clip-id", job["name"], "--channel", job["channel"], "--local"]
+    pull = find_pull(job["video_id"])
+    if pull:
+        cmd += ["--video-id", job["video_id"], "--retention-pull", str(pull)]
+    else:
+        cmd += ["--retention-source", "none_external"]
+    return cmd + ([] if job["speech"] else ["--skip-speech"]) + ([] if job["text"] else ["--skip-ocr"])
+
+
+def notify(by: str, subject: str, text: str) -> None:
+    r = subprocess.run([sys.executable, "-m", "tools.send_to_cxo", "--from", "cto", "--prio", "normal",
+                        "--subject", subject, by, text], cwd=REPO, capture_output=True, text=True, timeout=90)
+    if r.returncode:
+        print(f"letter to {by} failed: {(r.stderr or r.stdout)[-300:]}", flush=True)
+
+
+def run_one(path: Path, send=notify, runner=subprocess.run) -> bool:
+    raw: dict = {}
+    t0 = time.monotonic()
+    log = WORK / "queue" / "logs" / f"{path.stem}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        raw = _read(path)
+        job = check(raw)
+        with log.open("w", encoding="utf-8") as f:
+            r = runner(command(job), cwd=REPO, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, timeout=JOB_TIMEOUT_S)
+        error = "" if r.returncode == 0 else f"exit {r.returncode}: " + " | ".join(log.read_text(encoding="utf-8").splitlines()[-3:])
+    except (ValueError, OSError, AttributeError, subprocess.TimeoutExpired) as e:
+        job, error = raw if isinstance(raw, dict) else {}, str(e)
+    mins = round((time.monotonic() - t0) / 60, 1)
+    _write(WORK / "queue" / ("failed" if error else "done") / path.name, {**job, "minutes": mins, "error": error[:1500]})
+    path.unlink()
+    if job.get("by") in ROLES:
+        out = WORK / str(job.get("name") or "")
+        if error:
+            send(job["by"], f"clip breakdown failed: {job.get('name')}", f"{error[:600]}\nLog: {log}")
+        else:
+            send(job["by"], f"clip breakdown ready: {job['name']}",
+                 f"Folder: {out}\nRead EDIT-BRIEF.md first, then sheets/. Took {mins} min. How to use it: {WORK}/HOWTO.md")
+    print(f"{path.stem}: {'FAILED ' + error[:200] if error else 'done'} ({mins} min)", flush=True)
+    return not error
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add")
+    a.add_argument("--by", required=True, choices=ROLES)
+    a.add_argument("--clip", required=True)
+    a.add_argument("--name", default="")
+    a.add_argument("--channel", default="external", choices=CHANNELS)
+    a.add_argument("--video-id", default="")
+    a.add_argument("--speech", action="store_true", help="also write down the speech (very slow on Contabo)")
+    a.add_argument("--text", action="store_true", help="also read on-screen text (slow, about half right; the sheets are better)")
+    sub.add_parser("status")
+    r = sub.add_parser("run")
+    r.add_argument("--loop", action="store_true")
+    r.add_argument("--max-minutes", type=float, default=110)
+    args = ap.parse_args(argv)
+    inbox = WORK / "queue" / "inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+
+    if args.cmd == "add":
+        try:
+            job = check(vars(args))
+        except ValueError as e:
+            print(f"REFUSED: {e}", file=sys.stderr)
+            return 2
+        if args.video_id and not find_pull(args.video_id):
+            print(f"note: no retention data for video {args.video_id}; the breakdown runs without it")
+        _write(inbox / f"{dt.datetime.now():%Y%m%d-%H%M%S}-{job['name']}.json", job)
+        print(f"queued {job['name']}; {len(list(inbox.glob('*.json')))} waiting. Result: {WORK / job['name']}")
+        return 0
+    if args.cmd == "status":
+        for state in ("inbox", "done", "failed"):
+            for p in sorted((WORK / "queue" / state).glob("*.json"))[-10:]:
+                d = _read(p)
+                print(f"{state:7} {p.stem}  by={d.get('by')} min={d.get('minutes', '-')} {d.get('error', '')[:160]}")
+        return 0
+
+    with (WORK / "queue" / "runner.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("another runner is active")
+            return 0
+        end = time.monotonic() + args.max_minutes * 60
+        while True:
+            jobs = sorted(inbox.glob("*.json"))
+            if jobs:
+                run_one(jobs[0])
+            elif not args.loop:
+                return 0
+            else:
+                time.sleep(10)
+            if time.monotonic() > end:
+                return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
