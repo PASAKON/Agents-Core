@@ -401,9 +401,9 @@ def test_human_voice_120_hollow_timeline_glyphs_pronouns_links_and_rollback(tmp_
         channel="mypasakon", fmt="short_9x16", platform="tiktok",
         timeline_path=hollow, run_media_probes=False,
     )
-    assert r_hollow["rules_version"] == "1.2.0"
+    assert r_hollow["rules_version"] == "1.2.1"
     assert r_hollow["overall_status"] == "BLOCK"
-    assert any(f["rule_id"] == "HUMAN_VOICE_TEXT_GATE@1.2.0" and "hollow timeline" in f["actual"] for f in r_hollow["findings"])
+    assert any(f["rule_id"] == "HUMAN_VOICE_TEXT_GATE@1.2.1" and "hollow timeline" in f["actual"] for f in r_hollow["findings"])
 
     # 2. Real V3 FixProof strings including JSON-escaped \u00b7, \u2192, \u2013 -> decoded & BLOCKED
     bad_tl = tmp_path / "v3_bad.json"
@@ -416,7 +416,7 @@ def test_human_voice_120_hollow_timeline_glyphs_pronouns_links_and_rollback(tmp_
         timeline_path=bad_tl, run_media_probes=False,
     )
     assert r_bad["overall_status"] == "BLOCK"
-    hv_msgs = " ".join(f["actual"] for f in r_bad["findings"] if f["rule_id"] == "HUMAN_VOICE_TEXT_GATE@1.2.0")
+    hv_msgs = " ".join(f["actual"] for f in r_bad["findings"] if f["rule_id"] == "HUMAN_VOICE_TEXT_GATE@1.2.1")
     assert "·" in hv_msgs and "→" in hv_msgs and "–" in hv_msgs
 
     # Clean replacements pass!
@@ -487,3 +487,156 @@ def test_human_voice_120_hollow_timeline_glyphs_pronouns_links_and_rollback(tmp_
         timeline_path=hollow, rules_version="1.1.0", run_media_probes=False,
     )
     assert not any(f["rule_id"].startswith("HUMAN_VOICE_TEXT_GATE") for f in r_110["findings"])
+
+
+def test_human_voice_120_1_codex_regressions_and_positive_controls():
+    # Exact Codex Regression Test 1: dummy unlinked subtitle MUST NOT cover shots[]
+    f1 = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={"shots": [{"id": 1}, {"id": 2}], "subtitles": ["ทดสอบ"]},
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(f1) == "BLOCK"
+    assert any("unlinked" in f["actual"] or "uncovered" in f["actual"] for f in f1 if f["result"] == "BLOCK")
+
+    # Exact Codex Regression Test 2: sibling dict key 'label' MUST be scanned (no first-key break!)
+    f2 = vqc.check_human_voice_text_gate(
+        channel="black_liquidity",
+        version="1.2.1",
+        timeline={"on_screen_texts": [{"text": "กราฟ", "label": "ก·ข"}]},
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(f2) == "BLOCK"
+    assert any("·" in f["actual"] and "label" in f["shot_or_layer"] for f in f2 if f["result"] == "BLOCK")
+
+    # Nested Field Test: arrow inside shots[0].card.pills[0].badge MUST be caught
+    f3 = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={
+            "shots": [{
+                "id": 1,
+                "start": 0.0,
+                "end": 2.5,
+                "layer": "hook",
+                "card": {"title": "ทองร่วง", "pills": [{"text": "เป้า", "badge": "5,000 → 3,620"}]},
+            }]
+        },
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(f3) == "BLOCK"
+    assert any("→" in f["actual"] and "badge" in f["shot_or_layer"] for f in f3 if f["result"] == "BLOCK")
+
+    # Partial manifest coverage & silent=True without silent_reason -> BLOCK
+    f4 = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={
+            "shots": [
+                {"id": "S1", "start": 0.0, "end": 2.5, "layer": "hook"},
+                {"id": "S2", "start": 2.5, "end": 5.0, "layer": "broll"},
+            ],
+            "subtitles": [{"start": 0.0, "end": 2.5, "text": "เปิดเรื่อง"}],
+        },
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(f4) == "BLOCK"
+    assert any(f["shot_or_layer"] == "S2" and f["time_range"] == [2.5, 5.0] for f in f4 if f["result"] == "BLOCK")
+
+    f5 = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={
+            "shots": [
+                {"id": "S1", "start": 0.0, "end": 2.5, "layer": "hook"},
+                {"id": "S2", "start": 2.5, "end": 4.5, "layer": "broll_vault", "silent": True, "silent_reason": ""},
+            ],
+            "subtitles": [{"start": 0.0, "end": 2.5, "text": "เปิดเรื่อง"}],
+        },
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(f5) == "BLOCK"
+    assert any("silent_reason" in f["actual"] for f in f5 if f["result"] == "BLOCK")
+
+    # Positive Control 1: 3-shot manifest with full timed coverage + valid silent shot + clean sibling fields -> PASS
+    fp = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={
+            "shots": [
+                {"id": "S1", "start": 0.0, "end": 2.5, "layer": "hook"},
+                {"id": "S2", "start": 2.5, "end": 4.5, "layer": "broll_vault", "silent": True, "silent_reason": "SFX vault door slam beat"},
+                {"id": "S3", "start": 4.5, "end": 7.0, "layer": "cta"},
+            ],
+            "on_screen_texts": [
+                {"start": 0.0, "end": 2.5, "text": "ทองร่วงแรง", "label": "XAU/USD - 2026"},
+                {"start": 4.5, "end": 7.0, "text": "ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท", "label": "สรุป"},
+            ],
+        },
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(fp) == "PASS"
+
+    # Positive Control 2: all 5 real V3 hollow timelines still BLOCK under 1.2.1
+    v3_files = sorted(Path("/opt/MoonieXHQ/Work/vqc-1228/out").glob("*-v3/*_timeline.json"))
+    if v3_files:
+        assert len(v3_files) == 5
+        for tf in v3_files:
+            ch = "black_liquidity" if "bl-" in str(tf) else "mypasakon"
+            r = vqc.evaluate_qc(
+                channel=ch, fmt="short_9x16", platform="tiktok",
+                timeline_path=tf, rules_version="1.2.1", run_media_probes=False,
+            )
+            assert r["overall_status"] == "BLOCK", f"expected BLOCK on real V3 timeline {tf}"
+
+    # Hardening 1: custom arbitrary keys inside text containers (2-part split chip left/right/custom_kicker)
+    fcust = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={"pills": [{"left": "Cash 10k", "custom_split_right": "Bonus → 0"}]},
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(fcust) == "BLOCK"
+    assert any("→" in f["actual"] and "custom_split_right" in f["shot_or_layer"] for f in fcust if f["result"] == "BLOCK")
+
+    # Hardening 2: cue.id == 2 at [1.0, 2.0] MUST NOT falsely cover Shot 2 [2.5, 5.0]
+    fcue = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={
+            "shots": [
+                {"id": 1, "start": 0.0, "end": 2.5},
+                {"id": 2, "start": 2.5, "end": 5.0},
+            ],
+            "subtitles": [
+                {"id": 1, "start": 0.0, "end": 1.0, "text": "สวัสดี"},
+                {"id": 2, "start": 1.0, "end": 2.0, "text": "ครับ"},
+            ],
+        },
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(fcue) == "BLOCK"
+    assert any(f["shot_or_layer"] == "2" and f["time_range"] == [2.5, 5.0] for f in fcue if f["result"] == "BLOCK")
+
+    # Hardening 3: punctuation-only dummy placeholder "---" MUST NOT count as shot coverage
+    fdummy = vqc.check_human_voice_text_gate(
+        channel="mypasakon",
+        version="1.2.1",
+        timeline={"shots": [{"id": "S1", "start": 0.0, "end": 2.5, "text": "---"}]},
+        timeline_provided=True,
+    )
+    assert vqc.compute_overall_status(fdummy) == "BLOCK"
+
+    # Hardening 4: evaluate_qc wires require_manifest_coverage (1.2.1 enforces, 1.2.0 rolls back)
+    tl_uncov = {"shots": [{"id": 1}, {"id": 2}], "subtitles": ["ทดสอบ"]}
+    r_121 = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline=tl_uncov, rules_version="1.2.1", run_media_probes=False,
+    )
+    assert r_121["overall_status"] == "BLOCK"
+    r_120 = vqc.evaluate_qc(
+        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        timeline=tl_uncov, rules_version="1.2.0", run_media_probes=False,
+    )
+    assert r_120["overall_status"] == "PASS"

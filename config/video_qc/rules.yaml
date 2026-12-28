@@ -1,7 +1,7 @@
 # Unified Video QC Rule Registry (VQC-1228)
 # Zero-churn owner config: separate rule versions allow deterministic replay & 1-flag rollback.
 schema_version: "video_qc_rules.v1"
-default_rules_version: "1.2.0"
+default_rules_version: "1.2.1"
 
 versions:
   "1.0.0":
@@ -53,3 +53,10 @@ versions:
         strict_warn: true
         require_on_screen_texts_when_timeline: true
         forbid_public_links_and_codes: true
+  "1.2.1":
+    description: "Fix #120.1 Codex live audit: extract all displayed/nested fields and enforce per-shot manifest coverage."
+    inherits: "1.2.0"
+    rules:
+      HUMAN_VOICE_TEXT_GATE:
+        require_manifest_coverage: true
+        extract_all_fields: true
