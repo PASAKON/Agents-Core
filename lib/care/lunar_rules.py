@@ -51,6 +51,43 @@ LINE_BL_EXNESS_MIGRATE_TEMPLATE = (
     "https://one.exnessonelink.com/a/111155019",
     "2. คัดลอกลิงก์ด้านบนไปวางในช่องพาร์ทเนอร์ใหม่ พออนุมัติเปิดพอร์ต MT5 เพิ่มแล้วส่งเลข MT5 มาให้ผมเช็กได้เลยครับ",
 )
+BL_DM_EXNESS_EMAIL_SHORTCUT_TEMPLATE = (
+    "ถ้ายังไม่ได้รับเมลและไม่อยากรอ แนะนำทางลัดครับ สมัคร Exness ด้วยอีเมลใหม่ผ่านลิงก์หน้าโปรไฟล์ช่องได้เลยครับ",
+    "ใช้ชื่อเดิม บัตรเดิมได้เลย ไม่ต้องปิดพอร์ตเก่า เปิดพอร์ต MT5 ใหม่แล้วส่งเลขมาให้ผมเช็กได้เลยครับ",
+)
+
+# Leading platform system/moderation banners injected into DM text (e.g. TikTok policy notice).
+_PLATFORM_SYSTEM_BANNER_RE = re.compile(
+    r"^\s*(?:"
+    r"The content is in violation of our policy and has been permanently blocked\."
+    r"|This message was removed for violating our Community Guidelines\."
+    r"|ข้อความนี้ละเมิดนโยบายของเราและถูกบล็อกถาวร"
+    r")\s*",
+    re.IGNORECASE,
+)
+
+# High-precision bare politeness/acknowledgement detector (used only when previous turn was bot).
+_BARE_ACK_WORDS = (
+    r"(?:โอเค|รับทราบ|ขอบคุณ(?:มาก(?:ๆ|ครับ|ค่ะ|คับ|ค้าบ|จ้า|นะคะ|นะครับ)?)?|ขอบใจ|ยินดี|ได้(?:เลย)?|"
+    r"ครับ|คับ|ค้าบ|ค่ะ|คะ|จ้า|จ้ะ|นะ(?:ครับ|คับ|ค้าบ|ค่ะ|คะ|จ้า)?|"
+    r"ok|okay|thanks|thank\s+you|thx|got\s+it|noted)"
+)
+_BARE_ACK_RE = re.compile(
+    rf"^\s*(?:{_BARE_ACK_WORDS}|[\U0001F64F\U0001F44D\U0001F44C\u2764\uFE0F\u200D!.~,\s])+\s*$",
+    re.IGNORECASE,
+)
+_ACK_DISALLOW_RE = re.compile(
+    r"(?:\?|ไหม|มั้ย|หรือ|ยังไง|อย่างไร|เท่าไร|เท่าไหร่|อะไร|ไหน|เมื่อไร|เมื่อไหร่|กี่|ยัง|ไม่|เคย|ช่วย|เช็ก|เช็ค|\d)",
+    re.IGNORECASE,
+)
+_LAST_BOT_QUESTION_RE = re.compile(
+    r"(?:\?|ไหม|มั้ย|หรือยัง|หรือเปล่า|เคย.{0,16}(?:รับ|ใช้|มี)|โบรกไหน|เท่า\s*ไหร่|เท่า\s*ไร|อะไร|ไหน|ยังไง|อย่างไร|แล้วหรือยัง)",
+    re.IGNORECASE,
+)
+_EXNESS_EMAIL_DELAY_RE = re.compile(
+    r"(?:ยัง)?ไม่(?:ได้(?:รับ)?|เข้า)\s*(?:อี)?เมล(?:ล์|์)?|(?:อี)?เมล(?:ล์|์)?\s*(?:ยังไม่เข้า|ไม่เข้า|ยังไม่มา)|รอ(?:อี)?เมล(?:ล์|์)?นาน",
+    re.IGNORECASE,
+)
 
 # High-precision second-net missing-money / missing-rebate detector (avoids false positives on
 # normal onboarding questions like "ยังไม่ได้ฝากเงิน", "ไม่ได้เทรดจะเสียเงินไหม", "ไม่เคยได้รับจากที่อื่น").
@@ -313,6 +350,95 @@ def is_account_not_bound(broker_result: Mapping[str, Any] | None) -> bool:
     )
 
 
+def is_account_bound(broker_result: Mapping[str, Any] | None) -> bool:
+    return (
+        isinstance(broker_result, Mapping)
+        and broker_result.get("found") is True
+        and broker_result.get("rebate_group_bound") is True
+    )
+
+
+def strip_platform_system_banner(text: str) -> str:
+    """Strip known leading platform moderation banners when trailing customer text remains."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _PLATFORM_SYSTEM_BANNER_RE.sub("", raw).strip()
+    return cleaned if cleaned else raw
+
+
+def _last_history_entry(history: Sequence[Mapping[str, Any]] | None) -> Mapping[str, Any] | None:
+    for item in reversed(list(history or ())):
+        if isinstance(item, Mapping):
+            return item
+    return None
+
+
+def is_bare_politeness_ack(
+    text: str,
+    *,
+    history: Sequence[Mapping[str, Any]] | None = None,
+) -> bool:
+    """True only for bare politeness/ack text immediately after a non-question bot turn."""
+    cleaned = strip_platform_system_banner(text)
+    if not cleaned or _ACK_DISALLOW_RE.search(cleaned):
+        return False
+    if not _BARE_ACK_RE.fullmatch(cleaned):
+        return False
+    last = _last_history_entry(history)
+    if last is None:
+        return False
+    direction = str(last.get("direction") or "").strip().lower()
+    role = str(last.get("role") or "").strip().lower()
+    if direction != "out" and role not in ("assistant", "bot"):
+        return False
+    if _LAST_BOT_QUESTION_RE.search(str(last.get("text") or "")):
+        return False
+    return True
+
+
+def is_exness_email_delay(
+    text: str,
+    *,
+    history: Sequence[Mapping[str, Any]] | None = None,
+    broker_result: Mapping[str, Any] | None = None,
+) -> bool:
+    cleaned = strip_platform_system_banner(text)
+    if not cleaned or is_missing_money_or_rebate(cleaned):
+        return False
+    if not _EXNESS_EMAIL_DELAY_RE.search(cleaned):
+        return False
+    return _detect_thread_broker(cleaned, history, broker_result) != "xm"
+
+
+def _official_exness_signup_link(channel_slug: str) -> str | None:
+    try:
+        tbl = build_channel_fact_table(channel_slug)
+    except ValueError:
+        return None
+    for preferred in ("exness_link", "exness_signup_link"):
+        for k, url in tbl.links:
+            if k == preferred and url:
+                return url
+    for k, url in tbl.links:
+        if "exness" in k.lower() and url:
+            return url
+    return None
+
+
+def build_exness_email_shortcut_bubbles(channel_slug: str) -> list[str] | None:
+    if is_tiktok_dm_channel(channel_slug):
+        return list(BL_DM_EXNESS_EMAIL_SHORTCUT_TEMPLATE)
+    link = _official_exness_signup_link(channel_slug)
+    if not link:
+        return None
+    return [
+        "ถ้ายังไม่ได้รับเมลและไม่อยากรอ แนะนำทางลัดครับ สมัคร Exness ด้วยอีเมลใหม่ผ่านลิงก์ด้านล่างได้เลยครับ",
+        link,
+        "ใช้ชื่อเดิม บัตรเดิมได้เลย ไม่ต้องปิดพอร์ตเก่า เปิดพอร์ต MT5 ใหม่แล้วส่งเลขมาให้ผมเช็กได้เลยครับ",
+    ]
+
+
 def normalize_intent(raw_intent: str | None) -> str:
     val = str(raw_intent or "other").strip().lower()
     return val if val in FIXED_INTENTS else "other"
@@ -334,7 +460,18 @@ def apply_lunar_rules(
     model_reason: str = "",
 ) -> dict[str, Any]:
     """Act on the fixed intent + broker result + missing-money second net."""
+    inbound = strip_platform_system_banner(inbound)
     intent = normalize_intent(model_intent)
+    # 0) Bare politeness/ack immediately after a non-question bot turn => skip (prevent ping-pong loop).
+    if is_bare_politeness_ack(inbound, history=history):
+        return {
+            "action": "skip",
+            "bubbles": [],
+            "intent": "other",
+            "rule": "bare_ack_skip",
+            "reason": model_reason or "rule:bare_ack_skip",
+        }
+
     # 1) Missing money / missing rebate: EITHER model intent OR regex second net => ALWAYS escalate.
     if intent == "missing_money" or is_missing_money_or_rebate(inbound):
         return {
@@ -449,6 +586,30 @@ def apply_lunar_rules(
                 "rule": "line_bl_exness_migrate_link_first",
                 "reason": model_reason or "rule:line_bl_exness_migrate_link_first",
             }
+
+    # 4b) Exness verification/partner email delayed -> verified new-email shortcut SOP.
+    if is_exness_email_delay(inbound, history=history, broker_result=broker_result):
+        shortcut = build_exness_email_shortcut_bubbles(channel_slug)
+        if shortcut:
+            return {
+                "action": "reply",
+                "bubbles": shortcut,
+                "intent": "other",
+                "rule": "exness_email_shortcut_sop",
+                "reason": model_reason or "rule:exness_email_shortcut_sop",
+            }
+
+    # 4c) Verified bound account (strictly from broker API result, never from model).
+    if is_account_bound(broker_result):
+        acct = str((broker_result or {}).get("client_account") or "").strip()
+        first = f"ตรวจสอบเลข {acct} ผูกพาร์ทเนอร์เรียบร้อยแล้วครับ" if acct else "ผูกพาร์ทเนอร์เรียบร้อยแล้วครับ"
+        return {
+            "action": "reply",
+            "bubbles": [first, "เริ่มเทรดเพื่อรับรีเบตได้เลยครับ"],
+            "intent": "other",
+            "rule": "broker_bound_confirmed",
+            "reason": model_reason or "rule:broker_bound_confirmed",
+        }
 
     # 5) Anything else ('other', or channel without fixed template): model's own wording,
     #    ONLY if it passes the strict allowlist (zero numbers, Thai number+unit, currency,

@@ -612,3 +612,67 @@ def test_live_trial_matches_what_the_ceo_approved() -> None:
     assert sec["until"] == "2027-01-03"
     assert sec["daily_cap_usd"] <= 0.25
     assert sec["retention_days"] <= 14
+
+
+def test_strip_banner_and_deterministic_account_bound_confirmation() -> None:
+    raw = "The content is in violation of our policy and has been permanently blocked. 123456 อนุมัติแล้วครับ ช่วยเช็คให้หน่อย"
+    assert rules.strip_platform_system_banner(raw) == "123456 อนุมัติแล้วครับ ช่วยเช็คให้หน่อย"
+    assert rules.strip_platform_system_banner("The content is in violation of our policy and has been permanently blocked.") != ""
+
+    ruled = rules.apply_lunar_rules(
+        "bl_tiktok_dm",
+        inbound=raw,
+        broker_result={"ok": True, "broker": "exness", "found": True, "rebate_group_bound": True, "client_account": "123456"},
+        model_intent="other",
+        model_action="reply",
+        model_bubbles=["ผูกพาร์ทเนอร์เรียบร้อยแล้วครับ เริ่มเทรดเพื่อรับรีเบตได้เลยครับ"],
+    )
+    assert ruled["action"] == "reply"
+    assert ruled["rule"] == "broker_bound_confirmed"
+    assert "ผูกพาร์ทเนอร์เรียบร้อยแล้วครับ" in ruled["bubbles"][0]
+    gate = check_outbound_facts("black_liquidity", ruled["bubbles"], customer_text=raw, allowed_extra_numbers=["123456"])
+    assert gate["ok"] is True
+
+    # Missing money / rate / policy questions still override account_bound
+    esc = rules.apply_lunar_rules(
+        "bl_tiktok_dm",
+        inbound="รีเบตยังไม่เข้าครับ",
+        broker_result={"ok": True, "found": True, "rebate_group_bound": True},
+        model_intent="other",
+    )
+    assert esc["action"] == "escalate"
+    assert esc["rule"] == "missing_money_escalate"
+
+
+def test_bare_politeness_ack_skips_only_after_non_question_bot_turn() -> None:
+    bot_confirm = [{"direction": "out", "text": "ผูกพาร์ทเนอร์เรียบร้อยแล้วครับ เริ่มเทรดเพื่อรับรีเบตได้เลยครับ"}]
+    for ack in ("ครับ", "ค่ะ", "คับ", "โอเคครับ", "ขอบคุณครับ", "รับทราบครับ", "ok", "🙏", "👍"):
+        ruled = rules.apply_lunar_rules("bl_tiktok_dm", history=bot_confirm, inbound=ack, model_intent="other")
+        assert ruled["action"] == "skip" and ruled["rule"] == "bare_ack_skip" and ruled["bubbles"] == [], ack
+
+    # Short answers after a bot question must NOT be skipped
+    bot_question = [{"direction": "out", "text": "ปกติเคยได้รับเงินคืนอยู่ประมาณเท่าไหร่ครับ"}]
+    assert rules.is_bare_politeness_ack("เคย", history=bot_question) is False
+    assert rules.is_bare_politeness_ack("ไม่เคย", history=bot_question) is False
+    assert rules.is_bare_politeness_ack("ยังครับ", history=bot_question) is False
+    assert rules.is_bare_politeness_ack("ครับ", history=bot_question) is False
+
+
+def test_exness_email_delay_shortcut_dm_and_line() -> None:
+    dm_ruled = rules.apply_lunar_rules("bl_tiktok_dm", inbound="ยังไม่ได้เมลเลยคับ", model_intent="other")
+    assert dm_ruled["action"] == "reply"
+    assert dm_ruled["rule"] == "exness_email_shortcut_sop"
+    assert len(dm_ruled["bubbles"]) == 2
+    assert "http" not in "\n".join(dm_ruled["bubbles"])
+    assert check_outbound_facts("black_liquidity", dm_ruled["bubbles"])["ok"] is True
+
+    line_ruled = rules.apply_lunar_rules("line_bl", inbound="ยังไม่ได้เมลเลยคับ", model_intent="other")
+    assert line_ruled["action"] == "reply"
+    assert line_ruled["rule"] == "exness_email_shortcut_sop"
+    assert len(line_ruled["bubbles"]) == 3
+    assert "https://one.exnessonelink.com/a/111155019" in line_ruled["bubbles"][1]
+    assert check_outbound_facts("black_liquidity", line_ruled["bubbles"])["ok"] is True
+
+    # XM thread must NOT receive Exness email shortcut
+    xm_hist = [{"direction": "in", "text": "ใช้ XM ครับ"}]
+    assert rules.is_exness_email_delay("ยังไม่ได้เมลเลยคับ", history=xm_hist) is False

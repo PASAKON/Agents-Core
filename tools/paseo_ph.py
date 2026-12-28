@@ -61,7 +61,9 @@ def home() -> Path:
         local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(local_app) / "mooniex-paseo" / "home"
     mine = Path.home() / ".local/share/mooniex-paseo/home"
-    return SHARED_HOME if not mine.is_dir() and SHARED_HOME.is_dir() else mine
+    if SHARED_HOME.is_dir() and (not mine.is_dir() or ((SHARED_HOME / "org-on").exists() and not (mine / "org-on").exists())):
+        return SHARED_HOME
+    return mine
 
 
 def _cli() -> str:
