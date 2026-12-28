@@ -153,6 +153,15 @@ CEO: "หน้าจอ มือถือ ไม่ตรงใส่กรอ
 - Privacy masks still apply before the crop or zoom.
 - This supersedes, for real material only: the §5a.1 "36 px inner padding" evidence plate, the framed iPhone screen in §6h and any padding-inside-a-frame rule in §6i. Those stay valid for BL's own graphic cards.
 - **Why hard:** a CEO ruling on what viewers like; a boxed screen shrinks the proof to a thumbnail on a phone.
+- **HARD: Balanced visual mix + 10–15s retention resets (CEO 2026-12-25, `Q-20261225-1428-38f6`):** *"ทุกส่วนที่มาจาก footage จริง หรือ Screenshort ควรเต็มจอเท่านั้น และสัดส่วนการใส่ B roll + screen + footage จริง ควรเท่าๆ กัน และห้ามใส่ติดๆ กันจนดูน่าเบื่อเกินไป จัดสรรการวางในแต่ละช่วงให้เหมาะสม มีจุดดึงคนดูตลอดทุกๆ 10–15 วินาที"*.
+  - Keep roughly **equal proportions** across the episode of: **B-roll**, **real screenshots/UI**, **real footage**, and **character/motion-card beats** — never let one category dominate.
+  - **No back-to-back monotony:** do not stack 3+ shots of the same visual kind (e.g. 4 consecutive Dupe cards, 2 consecutive plain charts, or 2 consecutive motion cards) — interleave categories so the viewer gets a fresh **attention hook / pattern interrupt every 10–15 seconds**.
+  - **Re-crop, never letterbox:** for real phone/MT5 captures that contain empty black top/bottom margins inside the raw file, crop tightly to the active content band before scaling to `1080×1920` edge to edge.
+  - **Verify before rendering:** confirm every real clip/screenshot is full-bleed (`0` visible borders/frames/black bands) and run a visual-type check on the sequence table so adjacent cues alternate cleanly.
+- **Why hard:** a CEO ruling: the same kind of shot back to back gets boring, and viewers need a new hook every 10–15 seconds.
+- **HARD: Mandatory real trading footage & screen recording in EVERY trading episode (CEO 2026-12-27, EP84 revision):** *"ขาด Footage จริง + screen record อันนี้เน้นย้ำว่าต้องมีเพราะเราพูดเกี่ยวกับการเทรด ทุกรอบ มีน้อยทีมากไม่ว่ากันแต่ต้องมี ทุกคลิป"*. Every BL episode discussing trading MUST contain genuine full-screen trading footage and/or real screen recordings (e.g. cropped edge-to-edge MT5 chart/order history with zero black borders and zero account-ID leaks, real phone trading screen, real web/news capture) — never zero.
+- **Why hard:** a CEO ruling: the clip talks about trading, so every episode has to show real trading.
+- **Experimental Hook Option — Duanju Cinema Hook (CEO 2026-12-27, EP84 V2 A/B):** Open with 5-role Dupe character cinema acting cut tightly to spoken beats; show Hook Cover/text banner **only for the first 3 seconds**, then drop text overlay so the acting holds attention; immediately follow the cinema hook with real trading/news footage before alternating `Motion Card ⇄ B-roll ⇄ Real Footage/Screen Record ⇄ Dupe Cinema` through the end.
 
 ### 5a.1. Module M11 · #content source hook
 
