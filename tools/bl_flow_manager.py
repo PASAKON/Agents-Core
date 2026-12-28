@@ -108,10 +108,13 @@ MAX_PENDING_SHARES = 5
 STATUS_CHECK_INTERVAL_S = 1200.0
 FALLBACK_BACKOFF_S = 1800.0
 TIKTOK_ERROR_TAIL_CHARS = 300
+TIKTOK_ERROR_LOG_TAIL_CHARS = 500
 TIKTOK_RETRY_BASE_S = 300.0
 TIKTOK_RETRY_MAX_S = 1800.0
 TIKTOK_BLOCKER_THRESHOLD = 3
 TIKTOK_BLOCKER_ROLES = ('cmo', 'cto')
+POSTING_GUARD_CONFIG = AGENTS_CORE / 'config' / 'tiktok-posting-guard.yaml'
+_HHMM_WINDOW_RE = re.compile(r'^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$')
 
 _SECRET_PATTERNS = (
     (re.compile(r'(?i)(authorization\s*:\s*bearer\s+)\S+'), r'\1[REDACTED]'),
@@ -150,6 +153,180 @@ def compute_tiktok_retry_delay(fail_count: int) -> float:
         return TIKTOK_RETRY_BASE_S
     delay = TIKTOK_RETRY_BASE_S * (2 ** (fail_count - TIKTOK_BLOCKER_THRESHOLD + 1))
     return min(TIKTOK_RETRY_MAX_S, delay)
+
+
+def _parse_simple_yaml_kv(text: str) -> dict:
+    """Minimal stdlib YAML mapping reader for clean systemd envs without PyYAML."""
+    out: dict = {}
+    for raw in text.splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line or ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        key = k.strip()
+        val = v.strip().strip('"').strip("'")
+        low = val.lower()
+        if low == 'true':
+            out[key] = True
+        elif low == 'false':
+            out[key] = False
+        elif re.fullmatch(r'-?\d+', val):
+            out[key] = int(val)
+        else:
+            out[key] = val
+    return out
+
+
+def load_posting_guard_config(path: Path | None = None) -> dict:
+    """Load config/tiktok-posting-guard.yaml (zero hardcoded policy thresholds in Python)."""
+    cfg_path = POSTING_GUARD_CONFIG if path is None else path
+    try:
+        text = cfg_path.read_text(encoding='utf-8')
+    except OSError as exc:
+        return {'enabled': False, 'blocked_window_bkk': '', 'min_same_channel_gap_minutes': 0, 'error': f'unreadable: {exc}'}
+    try:
+        import yaml  # noqa: PLC0415
+        raw = yaml.safe_load(text) or {}
+    except ImportError:
+        raw = _parse_simple_yaml_kv(text)
+    except Exception as exc:  # noqa: BLE001
+        return {'enabled': False, 'blocked_window_bkk': '', 'min_same_channel_gap_minutes': 0, 'error': f'invalid_yaml: {exc}'}
+    if not isinstance(raw, dict):
+        return {'enabled': False, 'blocked_window_bkk': '', 'min_same_channel_gap_minutes': 0, 'error': 'yaml_root_not_mapping'}
+    enabled = bool(raw.get('enabled', False))
+    window_str = str(raw.get('blocked_window_bkk') or '').strip()
+    try:
+        gap_min = int(raw.get('min_same_channel_gap_minutes') or 0)
+    except (TypeError, ValueError):
+        return {'enabled': False, 'blocked_window_bkk': '', 'min_same_channel_gap_minutes': 0, 'error': 'invalid_gap_minutes'}
+    if gap_min < 0:
+        return {'enabled': False, 'blocked_window_bkk': '', 'min_same_channel_gap_minutes': 0, 'error': 'negative_gap_minutes'}
+    if enabled and window_str and _parse_hhmm_window(window_str) is None:
+        return {'enabled': False, 'blocked_window_bkk': '', 'min_same_channel_gap_minutes': 0, 'error': f'invalid_window:{window_str}'}
+    return {
+        'enabled': enabled,
+        'blocked_window_bkk': window_str,
+        'min_same_channel_gap_minutes': gap_min,
+        'error': '',
+    }
+
+
+def _parse_hhmm_window(spec: str) -> tuple[int, int] | None:
+    m = _HHMM_WINDOW_RE.fullmatch(str(spec or '').strip())
+    if not m:
+        return None
+    sh, sm, eh, em = (int(x) for x in m.groups())
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        return None
+    return sh * 60 + sm, eh * 60 + em
+
+
+def _blocked_window_exit_ts(dt_bkk: datetime, window_spec: str) -> float | None:
+    """Return BKK exit timestamp if dt_bkk falls inside window_spec, else None."""
+    parsed = _parse_hhmm_window(window_spec)
+    if parsed is None:
+        return None
+    start_m, end_m = parsed
+    if start_m == end_m:
+        return None
+    cur_m = dt_bkk.hour * 60 + dt_bkk.minute
+    end_h, end_min = divmod(end_m, 60)
+    if start_m > end_m:
+        if cur_m >= start_m:
+            end_dt = (dt_bkk + timedelta(days=1)).replace(hour=end_h, minute=end_min, second=0, microsecond=0)
+            return end_dt.timestamp()
+        if cur_m < end_m:
+            end_dt = dt_bkk.replace(hour=end_h, minute=end_min, second=0, microsecond=0)
+            return end_dt.timestamp()
+    else:
+        if start_m <= cur_m < end_m:
+            end_dt = dt_bkk.replace(hour=end_h, minute=end_min, second=0, microsecond=0)
+            return end_dt.timestamp()
+    return None
+
+
+def _last_live_publish_ts(
+    qcon: sqlite3.Connection,
+    account: str,
+    *,
+    exclude_ep: str = '',
+    now_f: float,
+) -> float:
+    """Most recent live auto-post timestamp for `account` at or before `now_f`."""
+    last_ts = 0.0
+    row = qcon.execute(
+        'SELECT MAX(published_ts) FROM bl_completed_log WHERE account = ? AND published_ts > 0 AND published_ts <= ?',
+        (account, now_f),
+    ).fetchone()
+    if row and row[0]:
+        last_ts = max(last_ts, float(row[0]))
+    for erow in qcon.execute(
+        '''
+        SELECT ep, scheduled_slot_ts, updated_at FROM bl_episodes
+        WHERE account = ? AND (yt_status = 'published' OR fb_status = 'published')
+        ''',
+        (account,),
+    ).fetchall():
+        if exclude_ep and str(erow['ep']) == exclude_ep:
+            continue
+        sts = float(erow['scheduled_slot_ts'] or 0.0)
+        if 0.0 < sts <= now_f:
+            last_ts = max(last_ts, sts)
+        upd = str(erow['updated_at'] or '').strip()
+        if upd:
+            try:
+                uts = datetime.fromisoformat(upd.replace('Z', '+00:00')).timestamp()
+                if uts <= now_f:
+                    last_ts = max(last_ts, uts)
+            except ValueError:
+                pass
+    return last_ts
+
+
+def check_posting_guard(
+    qcon: sqlite3.Connection,
+    row: dict,
+    now_f: float | None = None,
+    *,
+    config_path: Path | None = None,
+) -> tuple[bool, str, float]:
+    """Return (allowed, reason, next_allowed_ts) for live publish/auto-post of `row`."""
+    cur = time.time() if now_f is None else float(now_f)
+    if bool(int(row.get('ceo_override') or 0)):
+        return True, 'ceo_override', cur
+    if str(row.get('approval_mode') or '').strip().lower() == 'urgent':
+        return True, 'ceo_override_urgent', cur
+
+    cfg = load_posting_guard_config(config_path)
+    if cfg['error']:
+        return False, f"posting_guard_config_error:{cfg['error']}", cur + 300.0
+    if not cfg['enabled']:
+        return True, 'guard_disabled', cur
+
+    dt_bkk = datetime.fromtimestamp(cur, tz=BANGKOK_TZ)
+    window_spec = cfg['blocked_window_bkk']
+    if window_spec:
+        exit_ts = _blocked_window_exit_ts(dt_bkk, window_spec)
+        if exit_ts is not None:
+            return False, f'blocked_window_bkk:{window_spec}', exit_ts
+
+    gap_min = int(cfg['min_same_channel_gap_minutes'])
+    if gap_min > 0:
+        account = (row.get('account') or 'black_liquidity').strip().lower()
+        ep = str(row.get('ep') or '')
+        last_ts = _last_live_publish_ts(qcon, account, exclude_ep=ep, now_f=cur)
+        gap_s = gap_min * 60.0
+        if last_ts > 0.0 and (cur - last_ts) < gap_s:
+            next_ts = last_ts + gap_s
+            if window_spec:
+                next_dt_bkk = datetime.fromtimestamp(next_ts, tz=BANGKOK_TZ)
+                exit_ts = _blocked_window_exit_ts(next_dt_bkk, window_spec)
+                if exit_ts is not None:
+                    next_ts = exit_ts
+            elapsed_min = int(max(0.0, cur - last_ts) // 60)
+            return False, f'min_same_channel_gap:{elapsed_min}m<{gap_min}m', next_ts
+
+    return True, 'allowed', cur
 
 
 def _send_blocker_via_mailbox(role: str, subject: str, body: str) -> bool:
@@ -382,6 +559,7 @@ def get_db() -> sqlite3.Connection:
         ('tiktok_fail_count', 'INTEGER DEFAULT 0'),
         ('tiktok_blocker_cmo_sent', 'INTEGER DEFAULT 0'),
         ('tiktok_blocker_cto_sent', 'INTEGER DEFAULT 0'),
+        ('ceo_override', 'INTEGER DEFAULT 0'),
     ]
     for col_name, col_spec in migrations:
         if col_name not in cols:
@@ -1272,10 +1450,28 @@ def complete_delivery_and_clean(qcon: sqlite3.Connection, row: dict, pub_id: str
     row['tiktok_blocker_cmo_sent'] = 0
     row['tiktok_blocker_cto_sent'] = 0
 
-    # 2. Run YT/FB cross-publish immediately ONLY if tiktok_only/non-cross-publish OR scheduled_slot_ts has arrived!
-    #    When scheduled_slot_ts > now, hold staged files and defer YT/FB until scheduled_slot_ts!
-    if (not should_cross_publish_ytfb(row)) or (not is_future_slot):
+    # 2. Run YT/FB cross-publish immediately ONLY if tiktok_only/non-cross-publish OR
+    #    scheduled_slot_ts has arrived AND the posting-window/spacing guard allows it!
+    #    When scheduled_slot_ts > now or deferred by guard, hold staged files in AWAITING_YTFB_ONLY!
+    if not should_cross_publish_ytfb(row):
         ensure_ytfb_cross_publish(qcon, row)
+    elif not is_future_slot:
+        allowed, guard_reason, next_allowed_ts = check_posting_guard(qcon, row, now_f)
+        if allowed:
+            ensure_ytfb_cross_publish(qcon, row)
+        else:
+            next_bkk = ts_to_thai_bkk(next_allowed_ts)
+            print(
+                f'[poster] {account}/{ep}: posting guard deferred live publish '
+                f'({guard_reason}, next_allowed={next_bkk})',
+                flush=True,
+            )
+            qcon.execute(
+                'UPDATE bl_episodes SET ytfb_next_retry_ts=?, updated_at=? WHERE account=? AND ep=?',
+                (next_allowed_ts, now_iso(), account, ep),
+            )
+            qcon.commit()
+            row['ytfb_next_retry_ts'] = next_allowed_ts
 
     # 3. Create Stage 3 /run copy_post (--quiet) card BEFORE file cleanup, send Gmail, and wake CMO ONCE (idempotent)
     already_notified = bool(int(row.get('tiktok_notified') or 0))
@@ -1692,6 +1888,11 @@ def execute_due_scheduled_episode(qcon: sqlite3.Connection, row: dict) -> None:
     if ok:
         complete_delivery_and_clean(qcon, row, pub_id)
     elif 'spam_risk_too_many_pending_share' in detail:
+        log_tail = redact_tiktok_error(detail, TIKTOK_ERROR_LOG_TAIL_CHARS)
+        print(
+            f'[poster] {account}/{ep}: TikTok Draft upload deferred (pending share quota): {log_tail}',
+            flush=True,
+        )
         next_ts = time.time() + FALLBACK_BACKOFF_S
         qcon.execute(
             'UPDATE bl_episodes SET state=?, next_retry_ts=?, updated_at=? WHERE account=? AND ep=?',
@@ -1705,11 +1906,12 @@ def execute_due_scheduled_episode(qcon: sqlite3.Connection, row: dict) -> None:
         cto_sent = int(row.get('tiktok_blocker_cto_sent') or 0)
         retry_delay_s = compute_tiktok_retry_delay(fail_count)
         next_ts = time.time() + retry_delay_s
+        log_tail = redact_tiktok_error(detail, TIKTOK_ERROR_LOG_TAIL_CHARS)
         tail = redact_tiktok_error(detail, TIKTOK_ERROR_TAIL_CHARS)
 
         print(
             f'[poster] {account}/{ep}: TikTok Draft upload failed '
-            f'(count={fail_count}, retry_in={int(retry_delay_s)}s): {tail}',
+            f'(count={fail_count}, retry_in={int(retry_delay_s)}s): {log_tail}',
             flush=True,
         )
         qcon.execute(
@@ -1786,6 +1988,7 @@ def enqueue_episode_dict(spec: dict) -> dict:
     stamped_iso = parsed_stamp.isoformat() if parsed_stamp else ''
     is_evergreen = 0 if spec.get('is_evergreen') is False else 1
     hist_backlog = 1 if bool(spec.get('historical_backlog')) else 0
+    ceo_override = 1 if bool(spec.get('ceo_override')) else 0
 
     row = {
         'account': account,
@@ -1809,6 +2012,7 @@ def enqueue_episode_dict(spec: dict) -> dict:
         'edit_kit_dir': str(spec.get('edit_kit_dir') or '').strip(),
         'is_evergreen': is_evergreen,
         'historical_backlog': hist_backlog,
+        'ceo_override': ceo_override,
     }
     with _STAGE1_LOCK:
         qcon = get_db()
@@ -1857,9 +2061,9 @@ def enqueue_episode_dict(spec: dict) -> dict:
                     date_label, short_date, title, video_file, cover_file, tiktok_caption, description,
                     tiktok_only, yt_status, yt_video_id, yt_url, fb_status, fb_video_id, fb_url, ytfb_next_retry_ts,
                     approval_mode, scheduled_slot_ts, slot_date_bkk, slot_time_bkk, slot_index_in_day, slot_total_in_day,
-                    stamped_date, rerender_cmd, edit_kit_dir, is_evergreen, historical_backlog, date_confirm_card_id, rerender_woken_for_date,
+                    stamped_date, rerender_cmd, edit_kit_dir, is_evergreen, historical_backlog, ceo_override, date_confirm_card_id, rerender_woken_for_date,
                     state, stage1_card_id, stage2_card_id, publish_id, revision_note, updated_at, next_retry_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '', '', 0, '', 0, '', '', 1, 1, ?, ?, ?, ?, ?, '', '', ?, ?, NULL, NULL, NULL, ?, 0)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', '', '', '', 0, '', 0, '', '', 1, 1, ?, ?, ?, ?, ?, ?, '', '', ?, ?, NULL, NULL, NULL, ?, 0)
                 ON CONFLICT(account, ep) DO UPDATE SET
                     project=excluded.project,
                     channel_label=excluded.channel_label,
@@ -1893,6 +2097,7 @@ def enqueue_episode_dict(spec: dict) -> dict:
                     edit_kit_dir=excluded.edit_kit_dir,
                     is_evergreen=excluded.is_evergreen,
                     historical_backlog=excluded.historical_backlog,
+                    ceo_override=excluded.ceo_override,
                     date_confirm_card_id='',
                     rerender_woken_for_date='',
                     tiktok_notified=0,
@@ -1908,7 +2113,7 @@ def enqueue_episode_dict(spec: dict) -> dict:
                 row['wake_box'], row['content_hash'], row['date_label'], row['short_date'],
                 row['title'], row['video_file'], row['cover_file'], row['tiktok_caption'],
                 row['description'], row['tiktok_only'], row['stamped_date'], row['rerender_cmd'],
-                row['edit_kit_dir'], row['is_evergreen'], row['historical_backlog'],
+                row['edit_kit_dir'], row['is_evergreen'], row['historical_backlog'], row['ceo_override'],
                 'WAIT_STAGE1', q1_id, now_iso()
             ))
             qcon.commit()
@@ -2127,6 +2332,20 @@ def tick_once() -> None:
             yt_done = str(rrow.get('yt_status') or '') in ('published', 'skipped')
             fb_done = str(rrow.get('fb_status') or '') in ('published', 'skipped')
             if not (yt_done and fb_done) and now_ytfb >= float(rrow.get('ytfb_next_retry_ts') or 0.0):
+                allowed, guard_reason, next_allowed_ts = check_posting_guard(qcon, rrow, now_ytfb)
+                if not allowed:
+                    next_bkk = ts_to_thai_bkk(next_allowed_ts)
+                    print(
+                        f'[poster] {rrow["account"]}/{rrow["ep"]}: posting guard deferred live publish '
+                        f'({guard_reason}, next_allowed={next_bkk})',
+                        flush=True,
+                    )
+                    qcon.execute(
+                        'UPDATE bl_episodes SET ytfb_next_retry_ts=?, updated_at=? WHERE account=? AND ep=?',
+                        (next_allowed_ts, now_iso(), rrow['account'], rrow['ep']),
+                    )
+                    qcon.commit()
+                    continue
                 if not ensure_episode_header_date_ready(qcon, rrow, resolve_target_publish_dt_bkk(rrow, now_ytfb)):
                     continue
                 res_retry = ensure_ytfb_cross_publish(qcon, rrow)
@@ -2179,6 +2398,11 @@ def tick_once() -> None:
                     now_f = time.time()
                     _, acc_sched = compute_account_schedule(qcon, acc, now_f)
                 else:
+                    log_tail = redact_tiktok_error(detail, TIKTOK_ERROR_LOG_TAIL_CHARS)
+                    print(
+                        f'[poster] {acc}/{ep}: TikTok Draft queued-slot upload failed: {log_tail}',
+                        flush=True,
+                    )
                     next_ts = time.time() + FALLBACK_BACKOFF_S
                     if 'spam_risk_too_many_pending_share' not in detail:
                         err_sig = redact_tiktok_error(detail, 240)

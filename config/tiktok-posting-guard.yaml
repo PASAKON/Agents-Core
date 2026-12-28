@@ -1,0 +1,6 @@
+# Posting-window and same-channel spacing guard (Zero-Churn Q-20261226-0206-ca69).
+# Edit these values without touching tools/bl_flow_manager.py.
+# CMO/CGO may adjust blocked_window_bkk once Q-20261228-0133-c3ba settles.
+enabled: true
+blocked_window_bkk: "22:30-07:30"
+min_same_channel_gap_minutes: 240
