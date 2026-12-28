@@ -429,8 +429,15 @@ def test_attach_does_not_hook_pw_response_event(monkeypatch):
         def start(self):
             return _FakePW()
 
-    import playwright.sync_api as sync_api
-    monkeypatch.setattr(sync_api, "sync_playwright", lambda: _FakeCM())
+    import sys
+    import types
+
+    fake_pw = types.ModuleType("playwright")
+    fake_sync = types.ModuleType("playwright.sync_api")
+    fake_sync.sync_playwright = lambda: _FakeCM()
+    fake_pw.sync_api = fake_sync
+    monkeypatch.setitem(sys.modules, "playwright", fake_pw)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", fake_sync)
 
     b = sp.StudioCDPBrowser(pacing_s=0.0)
     b.attach()
