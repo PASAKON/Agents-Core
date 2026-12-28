@@ -1,1 +1,0 @@
-sompong-cos-session.md

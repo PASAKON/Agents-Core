@@ -215,6 +215,8 @@ def _ytdlp_download(url: str, dest_dir: Path, *, attempts: int, deadline: float)
     marker = dest_dir / f".video-grab-marker-{uuid.uuid4().hex}"
     marker.touch()
     pathfile = dest_dir / f".ytdlp-path-{uuid.uuid4().hex}"
+    metafile = dest_dir / f".ytdlp-meta-{uuid.uuid4().hex}"
+    meta_tmpl = 'before_dl:{"uploader":%(uploader)j,"channel":%(channel)j,"title":%(title)j,"caption":%(description)j,"upload_date":%(upload_date)j,"duration":%(duration)j,"id":%(id)j}'
 
     def cleanup_parts() -> None:
         marker_mtime = marker.stat().st_mtime if marker.exists() else 0
@@ -226,10 +228,12 @@ def _ytdlp_download(url: str, dest_dir: Path, *, attempts: int, deadline: float)
                 pass
         marker.unlink(missing_ok=True)
         pathfile.unlink(missing_ok=True)
+        metafile.unlink(missing_ok=True)
 
     err = ""
     for attempt in range(1, attempts + 1):
         pathfile.unlink(missing_ok=True)
+        metafile.unlink(missing_ok=True)
         remaining = _remaining(deadline)
         if remaining <= 0:
             cleanup_parts()
@@ -239,7 +243,8 @@ def _ytdlp_download(url: str, dest_dir: Path, *, attempts: int, deadline: float)
             proc = subprocess.run(
                 [YTDLP_BIN, "-f", "bv*+ba/best", "--no-playlist", "--restrict-filenames",
                  "--no-progress", "-P", str(dest_dir), "-o", "%(uploader)s-%(id)s.%(ext)s",
-                 "--print-to-file", "after_move:filepath", str(pathfile), url],
+                 "--print-to-file", "after_move:filepath", str(pathfile),
+                 "--print-to-file", meta_tmpl, str(metafile), url],
                 capture_output=True, text=True, timeout=per_attempt_timeout,
             )
         except subprocess.TimeoutExpired:
@@ -247,13 +252,23 @@ def _ytdlp_download(url: str, dest_dir: Path, *, attempts: int, deadline: float)
             return {"outcome": "fail", "reason": f"yt-dlp timed out after {per_attempt_timeout:.0f}s"}
         if proc.returncode == 0:
             path_text = pathfile.read_text().strip() if pathfile.exists() else ""
+            meta: dict = {}
+            if metafile.exists():
+                raw_meta = metafile.read_text(encoding="utf-8", errors="replace").strip()
+                if raw_meta:
+                    try:
+                        parsed_meta = json.loads(raw_meta.splitlines()[-1])
+                        if isinstance(parsed_meta, dict):
+                            meta = parsed_meta
+                    except (json.JSONDecodeError, ValueError):
+                        meta = {}
             cleanup_parts()
             if not path_text:
                 return {"outcome": "fail", "reason": "yt-dlp exited 0 but wrote no output path"}
             file_path = Path(path_text.splitlines()[-1])
             if not file_path.is_file():
                 return {"outcome": "fail", "reason": f"yt-dlp reported {file_path} but it is missing"}
-            return {"outcome": "ok", "path": file_path}
+            return {"outcome": "ok", "path": file_path, "meta": meta}
 
         err = ((proc.stdout or "") + (proc.stderr or "")).strip()
         if YTDLP_UNSUPPORTED_MARKER in err:
@@ -574,8 +589,16 @@ def _grab_video_impl(url: str, dest_dir: Path, *, ytdlp_attempts: int, max_bytes
     yt = _ytdlp_download(url, dest_dir, attempts=ytdlp_attempts, deadline=deadline)
 
     if yt["outcome"] == "ok":
-        return _verify_or_delete({"status": "ok", "url": url, "via": "yt-dlp",
-                                   "path": yt["path"], "caption": None, "uploader": None})
+        yt_meta = yt.get("meta") if isinstance(yt.get("meta"), dict) else {}
+        return _verify_or_delete({
+            "status": "ok",
+            "url": url,
+            "via": "yt-dlp",
+            "path": yt["path"],
+            "caption": yt_meta.get("caption") or yt_meta.get("title") or None,
+            "uploader": yt_meta.get("uploader") or yt_meta.get("channel") or None,
+            "meta": yt_meta,
+        })
 
     if yt["outcome"] == "fail":
         if "threads.com" not in url and "threads.net" not in url:

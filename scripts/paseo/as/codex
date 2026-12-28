@@ -1,3 +1,0 @@
-#!/usr/bin/env bash
-# The `codex` command of Paseo's config; see `claude` beside it for why it has this name.
-exec bash "$(dirname "${BASH_SOURCE[0]}")/../org-other.sh" codex "$@"
