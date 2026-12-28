@@ -842,11 +842,12 @@ TOOLS: dict[str, set[str] | None] = {
     "portfolio": {"show", "beat", "milestone", "block", "unblock", "report", "monitor", "order", "stage",
                   "decided", "plan", "replan", "eta-stats", "edit"},
     # A command card runs nothing by itself: the CEO reads it and taps.
-    "ask_run": {"create", "ask", "wait", "list", "tail", "cancel", "comment-images"},
+    "ask_run": {"create", "ask", "wait", "list", "tail", "cancel", "comment-images", "remind", "cancel-reminder"},
     "client_copy_card": None,
     "mooniex_poster": {"submit", "update-media", "status", "watch-card"},
     "org_pipes": {"list", "check"},
     "pm_pipe": None,
+    "g2_queue": {"add", "status"},
 }
 PM_ROLE = "project_manager"
 PM_TOOLS: dict[str, set[str] | None] = {
