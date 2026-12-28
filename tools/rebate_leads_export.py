@@ -143,13 +143,31 @@ def _open_sqlite_ro(path: Path) -> tuple[sqlite3.Connection | None, str | None]:
         return None, "missing_db"
     if not path.is_file():
         return None, "not_a_file"
-    try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3.0)
-        con.execute("PRAGMA query_only = ON")
-        con.row_factory = sqlite3.Row
-        return con, None
-    except sqlite3.Error as exc:
-        return None, f"sqlite_error:{type(exc).__name__}"
+    last_exc: sqlite3.Error | None = None
+    for uri in (f"file:{path}?mode=ro", f"file:{path}?mode=ro&immutable=1"):
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(uri, uri=True, timeout=3.0)
+            con.execute("PRAGMA query_only = ON")
+            con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            con.row_factory = sqlite3.Row
+            return con, None
+        except sqlite3.OperationalError as exc:
+            last_exc = exc
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+            continue
+        except sqlite3.Error as exc:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+            return None, f"sqlite_error:{type(exc).__name__}"
+    return None, f"sqlite_error:{type(last_exc).__name__ if last_exc else 'OperationalError'}"
 
 
 def _table_columns(con: sqlite3.Connection, table: str) -> set[str]:
@@ -305,12 +323,18 @@ def _scan_tiktok_comments(
         cols = _table_columns(con, "actions")
         if "id" not in cols:
             return _source_status(None, end_utc=end_utc, stale_after_h=stale_after_h, err="missing_actions_table")
-        sel = [c for c in ("id", "account", "kind", "status", "author", "text", "text_norm", "created_at", "updated_at") if c in cols]
+        wanted = (
+            "id", "account", "kind", "status", "reason", "author",
+            "context", "comment_text", "text", "text_norm", "created_at", "updated_at",
+        )
+        sel = [c for c in wanted if c in cols]
         rows = con.execute(f"SELECT {', '.join(sel)} FROM actions").fetchall()
     except sqlite3.Error as exc:
         return _source_status(None, end_utc=end_utc, stale_after_h=stale_after_h, err=f"sqlite_error:{type(exc).__name__}")
     finally:
         con.close()
+
+    from tools.bl_dm.offense import classify_offense_interest
 
     last_ts: datetime | None = None
     seen: set[tuple[str, str, str, str]] = set()
@@ -322,19 +346,50 @@ def _scan_tiktok_comments(
         if row_latest is not None and (last_ts is None or row_latest > last_ts):
             last_ts = row_latest
 
+        # Count only real sent replies/DMs (never kind='like', dry_run, skipped, or failed rows).
+        status = _norm_text(d.get("status"))
+        kind = _norm_text(d.get("kind"))
+        if status != "sent" or kind not in ("reply", "dm"):
+            continue
+
         ts_ev = ts_c or ts_u
         wins = _windows_for_ts(ts_ev, bounds)
         if not wins:
             continue
 
-        raw_text = str(d.get("text_norm") or d.get("text") or "")
-        match = match_keyword(raw_text, cfg)
+        comment_text = str(d.get("comment_text") or "")
+        reason_text = str(d.get("reason") or "")
+        reply_text = str(d.get("text") or d.get("text_norm") or "")
+        context_text = str(d.get("context") or "")
+
+        # Production `actions` rows store the bot's public reply (no rebate/XM words) in `text`,
+        # so search comment_text -> reason -> text -> context, preferring unique clip matches.
+        match: dict[str, str] | None = None
+        for candidate in (comment_text, reason_text, reply_text, context_text):
+            if candidate:
+                match = _pick_higher_match(match, match_keyword(candidate, cfg))
+
+        if match is None and kind == "reply":
+            cls = classify_offense_interest(comment_text, reply_text=reply_text, reason=reason_text)
+            if cls.eligible:
+                ctx_match = match_keyword(context_text, cfg) if context_text else None
+                if ctx_match is not None:
+                    match = ctx_match
+                else:
+                    match = {
+                        "channel": "black_liquidity",
+                        "clip_id": UNATTRIBUTED_CLIP_ID,
+                        "arm": "generic",
+                        "keyword": cls.matched_term or f"{cls.intent or 'rebate'}_reply",
+                        "attribution_type": "generic_intent_keyword",
+                    }
+
         if match is None:
             continue
         account = str(d.get("account") or match["channel"] or "black_liquidity").strip().lstrip("@")
         match = dict(match, channel=account or match["channel"])
         author_key = str(d.get("author") or f"row:{d.get('id')}")
-        broker = _detect_broker(raw_text, None, broker_kws)
+        broker = _detect_broker(" ".join((comment_text, reason_text, reply_text, context_text)), None, broker_kws)
         ck = _record_clip_meta(clips, match)
 
         for w in wins:

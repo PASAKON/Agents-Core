@@ -45,6 +45,12 @@ def _init_comments_db(path: Path) -> None:
         (4, "black_liquidity", "s3", "reply", "sent", "", "author_gen", "", "สนใจ รีเบต", "สนใจ รีเบต", "2026-12-24T10:00:00Z", "2026-12-24T10:00:00Z"),
         # At exact anchor T (exclusive bound [T-W, T)) -> MUST NOT count
         (5, "black_liquidity", "s4", "reply", "sent", "", "author_edge", "", "คืนสเปรด86", "คืนสเปรด86", "2026-12-28T23:30:00Z", "2026-12-28T23:30:00Z"),
+        # kind='like' MUST be ignored even with matching keyword
+        (6, "black_liquidity", "s5", "like", "sent", "", "author_like", "", "คืนสเปรด86", "คืนสเปรด86", "2026-12-28T20:30:00Z", "2026-12-28T20:30:00Z"),
+        # Real production legacy row: kind='reply', bot public reply only invites to Inbox (NO keyword in text/reason/context)
+        (7, "black_liquidity", "s6", "reply", "sent", "", "author_inbox_invite", "", "ทักมาทาง Inbox ได้เลยครับ เดี๋ยวทีมดูแลให้", "ทักมาทาง inbox ได้เลยครับ เดี๋ยวทีมดูแลให้", "2026-12-28T19:00:00Z", "2026-12-28T19:00:00Z"),
+        # Argumentative debate reply MUST NOT count
+        (8, "black_liquidity", "s7", "reply", "sent", "argues:doubt", "author_debate", "", "เข้าใจในมุมมองครับ ทัก inbox ได้", "เข้าใจในมุมมองครับ ทัก inbox ได้", "2026-12-28T19:10:00Z", "2026-12-28T19:10:00Z"),
     ]
     con.executemany("INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     con.commit()
@@ -177,15 +183,15 @@ def test_windows_dedup_precedence_and_zero_pii(tmp_path: Path) -> None:
     assert payload["sources"]["mypasakon_dm"]["status"] == "not_wired"
     assert payload["sources"]["partner_verify"]["status"] == "manual_or_not_wired"
 
-    # 3. Dedup & window counts
-    assert payload["totals"]["h24"]["comment_matches"] == 1
-    assert payload["totals"]["h72"]["comment_matches"] == 2
-    assert payload["totals"]["d7"]["comment_matches"] == 3
+    # 3. Dedup & window counts (includes legacy inbox-invite row 7 classified via classify_offense_interest; excludes kind='like' row 6 & debate row 8)
+    assert payload["totals"]["h24"]["comment_matches"] == 2
+    assert payload["totals"]["h72"]["comment_matches"] == 3
+    assert payload["totals"]["d7"]["comment_matches"] == 4
     assert payload["totals"]["h24"]["dm_inquiries"] == 1
     assert payload["totals"]["h72"]["dm_inquiries"] == 2
     assert payload["totals"]["h24"]["line_inquiries"] == 1
     assert payload["totals"]["h24"]["human_handoffs_open"] == 2  # 1 TikTok DM + 1 LINE pending
-    assert payload["totals"]["h24"]["broker_split"] == {"xm": 3, "exness": 0, "unknown": 0}
+    assert payload["totals"]["h24"]["broker_split"] == {"xm": 3, "exness": 0, "unknown": 1}
     assert payload["totals"]["h72"]["broker_split"]["exness"] == 2
 
     # 4. Unique clip precedence (exact > fuzzy > generic)
@@ -195,9 +201,10 @@ def test_windows_dedup_precedence_and_zero_pii(tmp_path: Path) -> None:
     assert ep86["h24"]["dm_inquiries"] == 1
     assert ep86["h24"]["line_inquiries"] == 1
     gen = next(c for c in payload["by_channel_clip"] if c["clip_id"] == "unattributed_generic")
-    assert gen["d7"]["comment_matches"] == 1
+    assert gen["h24"]["comment_matches"] == 1  # legacy inbox-invite row 7
+    assert gen["d7"]["comment_matches"] == 2
     assert gen["d7"]["dm_inquiries"] == 1
-    assert any(f.startswith("unattributed_generic_share_pct:33.3") for f in payload["data_quality_flags"])
+    assert any(f.startswith("unattributed_generic_share_pct:42.9") for f in payload["data_quality_flags"])
 
     # 5. STRICT ZERO-PII assertion
     for sentinel in PII_SENTINELS:
@@ -230,6 +237,33 @@ def test_word_boundary_prevents_xm_false_positive() -> None:
     assert rle.match_keyword("this is maximum example", cfg) is None
     hit = rle.match_keyword("สนใจ XM ครับ", cfg)
     assert hit is not None and hit["clip_id"] == "unattributed_generic"
+
+
+def test_open_sqlite_ro_falls_back_to_immutable(monkeypatch, tmp_path: Path) -> None:
+    db = tmp_path / "ro_fallback.sqlite3"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE t (x INTEGER)")
+    con.execute("INSERT INTO t VALUES (42)")
+    con.commit()
+    con.close()
+
+    real_connect = sqlite3.connect
+    seen_uris: list[str] = []
+
+    def fake_connect(database, *a, **kw):
+        seen_uris.append(str(database))
+        if "immutable=1" not in str(database):
+            raise sqlite3.OperationalError("unable to open database file")
+        return real_connect(database, *a, **kw)
+
+    monkeypatch.setattr(rle.sqlite3, "connect", fake_connect)
+    opened, err = rle._open_sqlite_ro(db)
+    assert err is None and opened is not None
+    try:
+        assert opened.execute("SELECT x FROM t").fetchone()[0] == 42
+    finally:
+        opened.close()
+    assert len(seen_uris) == 2 and "immutable=1" in seen_uris[1]
 
 
 def test_cgo_daily_wiring_exports_rebate_leads(tmp_path: Path) -> None:
