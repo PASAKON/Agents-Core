@@ -3254,25 +3254,23 @@ def extract_comment_image_items(rec: dict[str, Any] | None) -> list[dict[str, An
     return items[:COMMENT_IMAGES_MAX]
 
 
-def download_card_comment_images(
-    card_id: str,
-    items: list[dict[str, Any]] | None = None,
-    *,
-    out_dir: str | Path | None = None,
-) -> list[dict[str, Any]]:
-    """Download all (`1..5`) attached comment images of `card_id` into `<Agents-Core>/state/card-attachments/<card_id>/img_1.<ext>...` (mode 0600)."""
-    cid = normalize_id(card_id)
-    if is_group_id(cid):
-        raise Refused(f"invalid_id: comment-images requires a Q-... or RUN-... card id, got {cid!r}")
-    if items is None:
-        rec = _unwrap(_call("GET", _record_path(cid)))
-        items = extract_comment_image_items(rec)
-    else:
-        items = extract_comment_image_items({"comment_images": items})
-    if not items:
-        return []
+def _fallback_attachments_dir(cid: str) -> Path:
+    """Per-UID `/tmp` fallback directory (`0700`) used when `CARD_ATTACHMENTS_DIR/<cid>` raises PermissionError."""
+    base = Path(f"/tmp/mooniex-card-attachments-{os.getuid()}")
+    if base.is_symlink():
+        raise Refused(f"invalid_out: refusing symlinked attachment directory {base}")
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(base, 0o700)
+    return base / cid
 
-    target_dir = Path(out_dir) if out_dir is not None else (CARD_ATTACHMENTS_DIR / cid)
+
+def _download_card_comment_images_into(
+    cid: str,
+    items: list[dict[str, Any]],
+    target_dir: Path,
+    *,
+    raise_on_perm: bool = False,
+) -> list[dict[str, Any]]:
     if target_dir.exists() and target_dir.is_symlink():
         raise Refused(f"invalid_out: refusing symlinked attachment directory {target_dir}")
     target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3307,6 +3305,9 @@ def download_card_comment_images(
                         "display_name": item.get("display_name"),
                     })
                     continue
+            except PermissionError:
+                if raise_on_perm:
+                    raise
             except OSError:
                 pass
 
@@ -3322,6 +3323,37 @@ def download_card_comment_images(
         info["display_name"] = item.get("display_name")
         results.append(info)
     return results
+
+
+def download_card_comment_images(
+    card_id: str,
+    items: list[dict[str, Any]] | None = None,
+    *,
+    out_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Download all (`1..5`) attached comment images of `card_id` into `<Agents-Core>/state/card-attachments/<card_id>/img_1.<ext>...` (mode 0600).
+    When `out_dir is None` and the default directory cannot be created, read, or written due to `PermissionError`,
+    fall back to `/tmp/mooniex-card-attachments-<uid>/<card_id>/` (dirs `0700`, files `0600`)."""
+    cid = normalize_id(card_id)
+    if is_group_id(cid):
+        raise Refused(f"invalid_id: comment-images requires a Q-... or RUN-... card id, got {cid!r}")
+    if items is None:
+        rec = _unwrap(_call("GET", _record_path(cid)))
+        items = extract_comment_image_items(rec)
+    else:
+        items = extract_comment_image_items({"comment_images": items})
+    if not items:
+        return []
+
+    if out_dir is not None:
+        return _download_card_comment_images_into(cid, items, Path(out_dir))
+
+    default_dir = CARD_ATTACHMENTS_DIR / cid
+    try:
+        return _download_card_comment_images_into(cid, items, default_dir, raise_on_perm=True)
+    except PermissionError:
+        fallback_dir = _fallback_attachments_dir(cid)
+        return _download_card_comment_images_into(cid, items, fallback_dir, raise_on_perm=False)
 
 
 def format_attached_images_line(paths: Iterable[str]) -> str:

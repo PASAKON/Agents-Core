@@ -864,3 +864,77 @@ def test_org_ask_run_wait_returns_the_terminal_record(srv, hub):
     text = _org(srv, "ask_run_wait", {"id": ASK_ID})
     assert text.startswith("ERROR: hub refused (404")
     assert _org(srv, "ask_run_wait", {"id": "../etc"}).startswith("ERROR: refused: not a Run Inbox id")
+
+
+# -------------------------------------------- comment-images fallback tests
+def test_comment_images_falls_back_to_uid_tmp_on_mkdir_permission_error(hub, monkeypatch, tmp_path):
+    import hashlib
+
+    qid = "Q-20261228-0827-2937"
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    sha = hashlib.sha256(png_bytes).hexdigest()
+    hub.on("GET", f"/api/run/questions/{qid}/comment-images/0", (200, png_bytes, "image/png"))
+
+    blocked_root = tmp_path / "blocked-attachments"
+    monkeypatch.setattr(ask_run, "CARD_ATTACHMENTS_DIR", blocked_root)
+    real_mkdir = Path.mkdir
+
+    def _deny_default_mkdir(self, *args, **kwargs):
+        if self == blocked_root / qid:
+            raise PermissionError("Permission denied: default card-attachments")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", _deny_default_mkdir)
+    monkeypatch.setattr(ask_run.os, "getuid", lambda: 99991)
+    fallback_base = Path(f"/tmp/mooniex-card-attachments-99991")
+    try:
+        items = [{"index": 0, "mime": "image/png", "sha256": sha, "display_name": "img_1.png"}]
+        res = ask_run.download_card_comment_images(qid, items)
+        assert len(res) == 1
+        out_path = Path(res[0]["path"])
+        assert out_path == (fallback_base / qid / "img_1.png").resolve()
+        assert out_path.read_bytes() == png_bytes
+        if os.name == "posix":
+            assert (fallback_base.stat().st_mode & 0o777) == 0o700
+            assert (out_path.parent.stat().st_mode & 0o777) == 0o700
+            assert (out_path.stat().st_mode & 0o777) == 0o600
+    finally:
+        import shutil
+        shutil.rmtree(fallback_base, ignore_errors=True)
+
+
+def test_comment_images_falls_back_to_uid_tmp_on_unreadable_existing_candidate(hub, monkeypatch, tmp_path):
+    import hashlib
+
+    qid = "Q-20261228-0827-2938"
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"1" * 64
+    sha = hashlib.sha256(png_bytes).hexdigest()
+    hub.on("GET", f"/api/run/questions/{qid}/comment-images/0", (200, png_bytes, "image/png"))
+
+    default_root = tmp_path / "card-attachments"
+    card_dir = default_root / qid
+    card_dir.mkdir(parents=True)
+    candidate = card_dir / "img_1.png"
+    candidate.write_bytes(b"root-owned-bytes")
+    monkeypatch.setattr(ask_run, "CARD_ATTACHMENTS_DIR", default_root)
+
+    real_read_bytes = Path.read_bytes
+
+    def _deny_candidate_read(self):
+        if self == candidate:
+            raise PermissionError("Permission denied: unreadable root-owned candidate")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _deny_candidate_read)
+    monkeypatch.setattr(ask_run.os, "getuid", lambda: 99992)
+    fallback_base = Path("/tmp/mooniex-card-attachments-99992")
+    try:
+        items = [{"index": 0, "mime": "image/png", "sha256": sha, "display_name": "img_1.png"}]
+        res = ask_run.download_card_comment_images(qid, items)
+        assert len(res) == 1
+        out_path = Path(res[0]["path"])
+        assert out_path == (fallback_base / qid / "img_1.png").resolve()
+        assert out_path.read_bytes() == png_bytes
+    finally:
+        import shutil
+        shutil.rmtree(fallback_base, ignore_errors=True)
