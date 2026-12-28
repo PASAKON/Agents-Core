@@ -1448,7 +1448,7 @@ def _write_clevel_letter(letter: dict, role: str) -> dict:
     sent_prio = letter.get("prio") if letter.get("prio") in mailbox.PRIOS else None
     kind = mailbox.letter_kind(sent_kind, letter["body"])
     if not mailbox.envelope_on():
-        path = mailbox.send(role, sid, letter["body"], from_role, from_sid)
+        path = mailbox.send(role, sid, letter["body"], from_role, from_sid, **_letter_id_kw(letter))
         if not path.is_file():
             raise ValueError(f"letter not on disk after write: {path}")
         if not mailbox.wake_due(role, sid, kind=kind):   # flag off: held only for fyi/report
@@ -1470,7 +1470,7 @@ def _write_clevel_letter(letter: dict, role: str) -> dict:
     ceo = from_role == "secretary" and str(body).startswith("[CEO via SomPong]")
     prio = "urgent" if ceo else sent_prio or ("urgent" if kind in mailbox.URGENT_KINDS else "normal")
     path = mailbox.send(role, sid, body, from_role, from_sid, subject=subject,
-                        kind=sent_kind or "message", prio=prio)
+                        kind=sent_kind or "message", prio=prio, **_letter_id_kw(letter))
     if not path.is_file():
         raise ValueError(f"letter not on disk after write: {path}")
     out: dict = {"to": f"{role}-{sid}"}
@@ -1683,10 +1683,66 @@ def _write_paseo_ph_letter(letter: dict) -> dict:
     return out
 
 
+def _letter_id_kw(letter: dict) -> dict:
+    """Stable `letter_id` kwarg for `mailbox.send` (ORG-283133 S2 Part C).
+
+    Passed whenever the letter carries a numeric hub `id`, so a crash between
+    inbox write and hub `mark_letter_delivered` leaves strictly one copy.
+    Omitted for id-less legacy test dicts so older fakes keep passing.
+    """
+    lid = letter.get("id")
+    if lid is None or lid == "":
+        return {}
+    try:
+        from lib import letter_delivery
+        return {"letter_id": letter_delivery.stable_hub_letter_key(int(lid))}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _codex_session_registered(role: str, sid: str) -> bool:
+    """True only when Codex session `(role, sid)` is registered on THIS host.
+
+    Accepts either an open `c_level_sessions` row hosted here, a live `.lock`
+    file (via `lib.proc.pid_alive`), or a `.paseo` claim in `paseo_ph.LOCKS_DIR`.
+    """
+    here = _self_host()
+    try:
+        from tools import paseo_ph
+        ldir = Path(paseo_ph.LOCKS_DIR)
+        paseo_claim = ldir / f"{role}-{sid}.paseo"
+        if paseo_claim.is_file():
+            return True
+        lock_file = ldir / f"{role}-{sid}.lock"
+        if lock_file.is_file():
+            raw = lock_file.read_text(encoding="utf-8").strip()
+            pid = int(raw.splitlines()[0].strip()) if raw else 0
+            if pid > 0 and proc.pid_alive(pid):
+                return True
+    except (OSError, ValueError):
+        pass
+    try:
+        with db.get_conn(readonly=True) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM c_level_sessions WHERE role=? AND session_id=? AND status='open' AND host=?",
+                (role, sid, here),
+            ).fetchone()
+            return row is not None
+    except Exception:
+        return False
+
+
 def _write_codex_letter(letter: dict, role: str, sid: str) -> dict:
-    """Deliver a letter directly to a Codex session mailbox (`state/inbox/<role>-codex-<uuid>/`)."""
+    """Deliver a letter directly to a Codex session mailbox (`state/inbox/<role>-codex-<uuid>/`).
+
+    ORG-283133 S2 Part F (behind `ORG_LETTER_OUTBOX`, default off): refuse if the
+    Codex session is not registered on this host.
+    """
+    from lib import letter_delivery
+    if letter_delivery.outbox_enabled() and not _codex_session_registered(role, sid):
+        raise ValueError(f"Codex session {role}-{sid} is not registered on host {_self_host()}")
     from_role, from_sid = _letter_sender(letter)
-    path = mailbox.send(role, sid, letter["body"], from_role, from_sid, kind="message")
+    path = mailbox.send(role, sid, letter["body"], from_role, from_sid, kind="message", **_letter_id_kw(letter))
     if not path.is_file():
         raise ValueError(f"letter not on disk after write: {path}")
     return {"to": f"{role}-{sid}", "woke": False}
@@ -2223,13 +2279,19 @@ def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
                 raise Failure(f"close_paseo_ph: archive failed (rc={rc_txt}) and room still active for project_head-{ph_sid}")
 
     reopened = spawned_path.exists() or paseo_file.exists()
-    if closed_path.is_file() and not reopened:
+    if closed_path.is_file() and not spawned_path.exists():
         try:
             closed_rec = json.loads(closed_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise Refusal(f"close_paseo_ph: unreadable closed record for project_head-{ph_sid}") from exc
         if not isinstance(closed_rec, dict) or closed_rec.get("owner") != expected:
             raise Refusal(f"close_paseo_ph: owner mismatch for project_head-{ph_sid}")
+        # ORG-283133 S2 Part G: if a prior close crashed mid-cleanup after `.closed` was written
+        # and `.spawned_by` removed, finish deleting leftover sidecars (never handoff or `.uuid`).
+        if reopened:
+            for p in ldir.glob(f"project_head-{ph_sid}.*"):
+                if p not in (closed_path, uuid_path):
+                    p.unlink(missing_ok=True)
         return {
             "closed": True,
             "verified": True,
@@ -2277,9 +2339,12 @@ def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
     tmp_closed.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp_closed, closed_path)
 
+    # Delete every other sidecar first, then `.spawned_by` strictly LAST so a crash
+    # mid-cleanup never leaves an active claim without its owner record.
     for p in ldir.glob(f"project_head-{ph_sid}.*"):
-        if p not in (closed_path, uuid_path):
+        if p not in (closed_path, uuid_path, spawned_path):
             p.unlink(missing_ok=True)
+    spawned_path.unlink(missing_ok=True)
     try:
         subprocess.run(["git", "worktree", "prune"], cwd=str(paseo_ph.ROOT), capture_output=True, timeout=15)
     except (OSError, subprocess.SubprocessError):

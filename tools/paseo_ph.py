@@ -296,6 +296,17 @@ def check_room_stall(
     return None
 
 
+def _reload_timeout_s() -> float:
+    """Timeout in seconds for reloading an asleep Paseo room (config/letter-delivery.yaml)."""
+    try:
+        import yaml  # type: ignore
+        raw = yaml.safe_load((ROOT / "config" / "letter-delivery.yaml").read_text(encoding="utf-8"))
+        val = ((raw or {}).get("reload") or {}).get("timeout_s", 60)
+        return max(10.0, float(val))
+    except Exception:
+        return 60.0
+
+
 def wake_detail(
     sid: str,
     text: str,
@@ -306,7 +317,11 @@ def wake_detail(
 ) -> dict | None:
     """Queue `text` in the session's Paseo chat and report whether the room looks stuck.
 
-    Returns None when not a Paseo session. Never reloads or restarts the room.
+    Returns None when not a Paseo session.
+
+    ORG-283133 S2 Part D: if (and only if) the room is `asleep` (not archived,
+    status `closed`), reload it once with a longer timeout before sending once.
+    NEVER reloads a `running` or `idle` room.
     """
     def _call_run(*args: str, timeout: float = 20) -> tuple[subprocess.CompletedProcess | None, str | None]:
         if _run is _DEFAULT_RUN:
@@ -330,7 +345,11 @@ def wake_detail(
         elif r_insp.returncode == 0:
             parsed = _json(r_insp.stdout)
             info = parsed if isinstance(parsed, dict) else None
-            is_alive = not (isinstance(info, dict) and info.get("Archived") is True)
+            archived = bool(
+                isinstance(info, dict)
+                and (info.get("Archived") is True or info.get("archived") is True or info.get("archivedAt"))
+            )
+            is_alive = not archived
         else:
             is_alive = True
             for body in (r_insp.stderr, r_insp.stdout):
@@ -342,7 +361,24 @@ def wake_detail(
         return None
     aid = agent_id(sid, locks_dir, role)
     if aid is None:
-        return {"woke": False, "stuck_since": None, "agent_id": None, "error": "missing agent_id"}
+        return {"woke": False, "stuck_since": None, "agent_id": None, "reloaded": False, "error": "missing agent_id"}
+
+    # Part D: reload ONLY an asleep room (status == "closed", not archived).
+    reloaded = False
+    status = str((info or {}).get("Status") or (info or {}).get("status") or "").strip().lower()
+    if isinstance(info, dict) and status == "closed":
+        r_rel, rel_err = _call_run("agent", "reload", aid, timeout=_reload_timeout_s())
+        if r_rel is None or r_rel.returncode != 0:
+            tail = rel_err or " ".join(str((r_rel.stderr or r_rel.stdout) if r_rel else "").split())[:160]
+            return {
+                "woke": False,
+                "stuck_since": None,
+                "agent_id": aid,
+                "reloaded": False,
+                "error": f"reload failed: {tail or 'unknown'}",
+            }
+        reloaded = True
+
     stuck_since = check_room_stall(info, now=now)
     r, run_err = _call_run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
     woke = r is not None and r.returncode == 0
@@ -357,6 +393,7 @@ def wake_detail(
         "woke": woke,
         "stuck_since": stuck_since,
         "agent_id": aid,
+        "reloaded": reloaded,
         "error": error,
     }
 

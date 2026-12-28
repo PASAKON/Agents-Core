@@ -211,7 +211,7 @@ def test_part_b_lost_reply_checks_target_before_resending(monkeypatch):
     assert sc.dispatch_letter(lid) == "unreachable"
     assert len(calls) == 1
     row = db_mod.get_letter(lid)
-    assert row["attempts"] == 1 and row["next_retry_at"]
+    assert row["attempts"] == 0 and row["next_retry_at"] and row["last_error"]
 
     # On retry, target already has it ('received') -> MUST NOT call mesh.dispatch again!
     def boom(*a, **k):
@@ -288,7 +288,7 @@ def test_part_b_backoff_expiry_and_one_owner_alert_on_exhaustion(monkeypatch):
         out = sc.dispatch_letter(
             lid,
             check_target_fn=lambda _l: None,
-            alert_owner_fn=lambda letter, reason: alerts.append((letter["id"], reason)),
+            alert_owner_fn=lambda letter, reason: alerts.append((letter["id"], reason)) or True,
         )
         assert out == "refused"
     assert db_mod.get_letter(lid)["status"] == "failed"
@@ -300,7 +300,10 @@ def test_part_b_backoff_expiry_and_one_owner_alert_on_exhaustion(monkeypatch):
     # Default owner alert helper routes to sender's recorded owner (cto-c93d9ff5).
     assert sc._alert_letter_sender_owner(db_mod.get_letter(lid), "refused by mac") is True
     cto_inbox = mailbox.peek("cto", "c93d9ff5")
-    assert len(cto_inbox) == 1 and f"Letter {lid}" in cto_inbox[0]["body"]
+    # 1 alert from exp_id expiry (P6) + 1 alert from lid exhaustion (both to cto-c93d9ff5).
+    assert len(cto_inbox) == 2
+    assert any(f"Letter {exp_id}" in m["body"] for m in cto_inbox)
+    assert any(f"Letter {lid}" in m["body"] for m in cto_inbox)
 
 
 def test_part_h_flag_off_keeps_todays_behaviour_and_old_far_side(monkeypatch):
@@ -335,3 +338,418 @@ def test_part_h_flag_off_keeps_todays_behaviour_and_old_far_side(monkeypatch):
     monkeypatch.setattr(mesh, "dispatch", lambda *a, **k: {"ok": True, "result": {"delivered": True, "woke": True}})
     assert sc.dispatch_letter(lid3) == "delivered"
     assert db_mod.get_letter(lid3)["delivery_state"] == "queued"
+
+
+def test_part_f_probe2_codex_registration_check(monkeypatch, tmp_path):
+    from tools import node_dispatch as nd, paseo_ph
+
+    monkeypatch.setattr(paseo_ph, "LOCKS_DIR", tmp_path / "locks")
+    (tmp_path / "locks").mkdir(exist_ok=True)
+    monkeypatch.setattr(nd, "_letter_sender", lambda _l: ("cto", "c93d9ff5"))
+    codex_sid = "codex-00000000-0000-0000-0000-000000000000"
+    letter = {
+        "id": 201,
+        "to_host": "contabo",
+        "to_role": "project_head",
+        "to_session": codex_sid,
+        "from_role": "cto",
+        "from_session": "c93d9ff5",
+        "body": "hello codex",
+        "status": "pending",
+    }
+
+    # Flag on + unregistered -> refused with clear reason, nothing written!
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    with pytest.raises(ValueError, match="not registered on host contabo"):
+        nd._write_letter(letter)
+    assert not (mailbox.INBOX_ROOT / f"project_head-{codex_sid}").exists()
+
+    # Registered in c_level_sessions on this host -> accepted and written once with hub id!
+    db_mod.register_cxo_session("project_head", codex_sid, host="contabo")
+    out = nd._write_letter(letter)
+    assert out["to"] == f"project_head-{codex_sid}"
+    files = list((mailbox.INBOX_ROOT / f"project_head-{codex_sid}").glob("*.json"))
+    assert [f.name for f in files] == ["id-hub-201.json"]
+
+    # Wrong host registration -> still refused!
+    codex_mac = "codex-11111111-1111-1111-1111-111111111111"
+    db_mod.register_cxo_session("project_head", codex_mac, host="mac")
+    with pytest.raises(ValueError, match="not registered on host contabo"):
+        nd._write_letter({**letter, "id": 202, "to_session": codex_mac})
+
+
+def test_part_c_probes_3_and_3b_crash_after_write_leaves_one_copy(monkeypatch, tmp_path):
+    from tools import node_dispatch as nd, paseo_ph
+
+    monkeypatch.setattr(paseo_ph, "LOCKS_DIR", tmp_path / "locks")
+    (tmp_path / "locks").mkdir(exist_ok=True)
+    monkeypatch.setattr(nd, "_letter_sender", lambda _l: ("cto", "c93d9ff5"))
+    codex_sid = "codex-22222222-2222-2222-2222-222222222222"
+    db_mod.register_cxo_session("project_head", codex_sid, host="contabo")
+
+    store = {
+        1: {
+            "id": 1,
+            "to_host": "contabo",
+            "to_role": "project_head",
+            "to_session": codex_sid,
+            "from_role": "cto",
+            "from_session": "c93d9ff5",
+            "body": "crash-test",
+            "status": "pending",
+        }
+    }
+    monkeypatch.setattr(db_mod, "get_letter", lambda i: dict(store[i]))
+    monkeypatch.setattr(nd, "_claim_letter", lambda i: "tok")
+    monkeypatch.setattr(nd, "_release_letter", lambda *a: None)
+    monkeypatch.setattr(db_mod, "record_letter_attempt", lambda *a: None)
+    monkeypatch.setattr(nd, "_self_host", lambda: "contabo")
+
+    # Probe 3: crash between inbox write and hub mark_letter_delivered, then retry!
+    def crash(_i):
+        raise RuntimeError("hub gone after write")
+
+    monkeypatch.setattr(db_mod, "mark_letter_delivered", crash)
+    with pytest.raises(nd.Failure):
+        nd.verb_deliver_letter("1")
+
+    monkeypatch.setattr(db_mod, "mark_letter_delivered", lambda i: store[i].update(status="delivered") or True)
+    r_retry = nd.verb_deliver_letter("1")
+    assert r_retry["delivered"] is True
+    box = mailbox.INBOX_ROOT / f"project_head-{codex_sid}"
+    assert [p.name for p in box.glob("*.json")] == ["id-hub-1.json"]
+
+    # Probe 3b: repeat of an already-delivered letter returns already_delivered=True
+    r_dup = nd.verb_deliver_letter("1")
+    assert r_dup == {"letter_id": 1, "already_delivered": True}
+
+
+def test_part_d_asleep_room_reloaded_once_running_and_idle_never_reloaded(monkeypatch, tmp_path):
+    import json
+    import types
+    from tools import paseo_ph
+
+    locks = tmp_path / "locks"
+    locks.mkdir(exist_ok=True)
+    aid = "3e19c142-7e4a-436b-b5e3-896e0ad7ed70"
+    (locks / "cgo-cc65047e.paseo").write_text(aid, encoding="utf-8")
+
+    # 1. Asleep room (status="closed", archivedAt=None) -> reload ONCE with longer timeout, then send ONCE.
+    calls = []
+
+    def fake_asleep(*args, timeout=20):
+        calls.append((args, timeout))
+        if args[:2] == ("agent", "inspect"):
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"id": aid, "Status": "closed", "Archived": False}), stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_asleep)
+    res_asleep = paseo_ph.wake_detail("cc65047e", "wake up", locks_dir=locks, role="cgo")
+    assert res_asleep["woke"] is True and res_asleep["reloaded"] is True
+    verbs = [c[0][:2] for c in calls]
+    assert verbs == [("agent", "inspect"), ("agent", "reload"), ("agent", "send")]
+    reload_timeout = calls[1][1]
+    assert reload_timeout >= 60
+
+    # 2. Running room -> NEVER reload!
+    for st in ("running", "idle"):
+        calls.clear()
+
+        def fake_live(*args, timeout=20, _st=st):
+            calls.append((args, timeout))
+            if args[:2] == ("agent", "inspect"):
+                return types.SimpleNamespace(returncode=0, stdout=json.dumps({"id": aid, "Status": _st, "Archived": False}), stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+        monkeypatch.setattr(paseo_ph, "_run", fake_live)
+        res = paseo_ph.wake_detail("cc65047e", "ping", locks_dir=locks, role="cgo")
+        assert res["woke"] is True and res["reloaded"] is False
+        assert ("agent", "reload") not in [c[0][:2] for c in calls]
+
+    # 3. Reload failure on asleep room -> does NOT send, returns woke=False
+    calls.clear()
+
+    def fake_reload_fail(*args, timeout=20):
+        calls.append((args, timeout))
+        if args[:2] == ("agent", "inspect"):
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"id": aid, "Status": "closed", "Archived": False}), stderr="")
+        return types.SimpleNamespace(returncode=1, stdout="", stderr="ACP init failed")
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_reload_fail)
+    res_fail = paseo_ph.wake_detail("cc65047e", "ping", locks_dir=locks, role="cgo")
+    assert res_fail["woke"] is False and res_fail["reloaded"] is False
+    assert "reload failed" in (res_fail["error"] or "")
+    assert ("agent", "send") not in [c[0][:2] for c in calls]
+
+
+def test_part_e_periodic_stuck_room_check_local_and_remote_never_reloads(monkeypatch, tmp_path):
+    from tools import paseo_ph
+
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    locks = tmp_path / "locks"
+    locks.mkdir(exist_ok=True)
+    local_aid = "11111111-2222-3333-4444-555555555555"
+    (locks / "project_head-aaaa1111.paseo").write_text(local_aid, encoding="utf-8")
+    (locks / "project_head-bbbb2222.paseo").write_text("remote-tab-id", encoding="utf-8")
+    (locks / "project_head-bbbb2222.remote").write_text("mac", encoding="utf-8")
+
+    now_ts = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc).timestamp()
+    stale_iso = "2026-12-29T11:10:00Z"  # 50 min ago > 20 min threshold
+
+    monkeypatch.setattr(
+        paseo_ph,
+        "_shadow_rooms_by_ph",
+        lambda: {"9981093b": {"id": "578274eb", "ph_sid": "9981093b", "host": "mac"}},
+    )
+    inspected = []
+    remote_checked = []
+    alerts = []
+
+    def fake_inspect(aid):
+        inspected.append(aid)
+        return {"id": aid, "Status": "running", "UpdatedAt": stale_iso, "QueuedCount": 1}
+
+    def fake_remote_read(host, room_id):
+        remote_checked.append((host, room_id))
+        return {"ok": True, "result": {"running": True, "updated_at": stale_iso, "queued": True}}
+
+    # Never allow reload on running rooms!
+    monkeypatch.setattr(paseo_ph, "_run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not reload running room")))
+
+    out = watchdog._check_stuck_paseo_rooms(
+        now=now_ts,
+        locks_dir=locks,
+        inspect_fn=fake_inspect,
+        remote_read_fn=fake_remote_read,
+        unread_fn=lambda _r, _s: False,
+        alert_fn=lambda role, sid, aid, since: alerts.append((role, sid, aid, since)),
+        clear_alert_fn=lambda _r, _s: None,
+    )
+    assert inspected == [local_aid]  # remote tab skipped locally!
+    assert remote_checked == [("mac", "578274eb")]  # real Mac room inspected!
+    assert len(alerts) == 2 and len(out) == 2
+
+    # Without queue OR unread letter -> NO alert!
+    alerts.clear()
+    out_quiet = watchdog._check_stuck_paseo_rooms(
+        now=now_ts,
+        locks_dir=locks,
+        inspect_fn=lambda aid: {"id": aid, "Status": "running", "UpdatedAt": stale_iso, "QueuedCount": 0},
+        remote_read_fn=lambda _h, _r: {"ok": True, "result": {"running": True, "updated_at": stale_iso, "queued": False}},
+        unread_fn=lambda _r, _s: False,
+        alert_fn=lambda *a: alerts.append(a),
+        clear_alert_fn=lambda _r, _s: None,
+    )
+    assert out_quiet == [] and alerts == []
+
+
+def test_part_g_close_paseo_ph_deletes_spawned_by_last_and_accepts_closed_owner_after_crash(monkeypatch, tmp_path):
+    import json
+    import types
+    from tools import node_dispatch as nd, paseo_names, paseo_ph
+
+    locks = tmp_path / "state" / "locks"
+    locks.mkdir(parents=True)
+    handoff_dir = tmp_path / "state" / "handoff"
+    handoff_dir.mkdir(parents=True)
+    monkeypatch.setattr(paseo_ph, "ROOT", tmp_path)
+    monkeypatch.setattr(paseo_ph, "LOCKS_DIR", locks)
+    monkeypatch.setattr(paseo_names, "close", lambda _aid: types.SimpleNamespace(returncode=0, stdout="", stderr=""))
+
+    ph_sid = "aaaaaaaa"
+    aid = "3e19c142-7e4a-436b-b5e3-896e0ad7ed70"
+    (locks / f"project_head-{ph_sid}.paseo").write_text(aid, encoding="utf-8")
+    (locks / f"project_head-{ph_sid}.spawned_by").write_text("cxo:cto:c93d9ff5", encoding="utf-8")
+    (locks / f"project_head-{ph_sid}.extra").write_text("x", encoding="utf-8")
+    (handoff_dir / f"project_head-{ph_sid}.md").write_text("keep me", encoding="utf-8")
+
+    unlinked = []
+    orig_unlink = Path.unlink
+
+    def track_unlink(self, missing_ok=False):
+        if self.parent == locks:
+            unlinked.append(self.name)
+        return orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", track_unlink)
+    res = nd.verb_close_paseo_ph("cto", "c93d9ff5", ph_sid)
+    assert res["closed"] is True and res["verified"] is True
+    assert unlinked[-1] == f"project_head-{ph_sid}.spawned_by"
+    assert (handoff_dir / f"project_head-{ph_sid}.md").is_file()
+
+    # Simulate crash after `.closed` written and `.spawned_by` removed while `.paseo` stayed behind!
+    (locks / f"project_head-{ph_sid}.paseo").write_text(aid, encoding="utf-8")
+    closed_data = json.loads((locks / f"project_head-{ph_sid}.closed").read_text(encoding="utf-8"))
+    assert closed_data["owner"] == "cxo:cto:c93d9ff5"
+
+    # Wrong owner still refused!
+    with pytest.raises(nd.Refusal):
+        nd.verb_close_paseo_ph("cmo", "e785343f", ph_sid)
+    assert (locks / f"project_head-{ph_sid}.paseo").is_file()
+
+    # Same owner recovers cleanly and deletes leftover `.paseo`.
+    res2 = nd.verb_close_paseo_ph("cto", "c93d9ff5", ph_sid)
+    assert res2["closed"] is True and res2["verified"] is True and res2["already"] is True
+    assert not (locks / f"project_head-{ph_sid}.paseo").exists()
+    assert (handoff_dir / f"project_head-{ph_sid}.md").is_file()
+
+
+def test_review1_P1_read_letter_not_resent(monkeypatch):
+    _migrate_s2()
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    monkeypatch.setenv(mesh.ENV_FLAG, "1")
+    sends = []
+    monkeypatch.setattr(mesh, "dispatch", lambda *a, **k: (sends.append(a), {"ok": True, "result": {"delivered": True}})[1])
+    lid = db_mod.create_letter("mac", "cmo", "x", to_session="e785343f", from_role="cto", from_session="c93d9ff5", from_host="contabo")
+    db_mod.schedule_letter_retry(lid, error="timeout")
+    db_mod.advance_letter_state(lid, "read")
+    out = sc.dispatch_letter(lid)
+    assert out == "already_read" and not sends
+    assert db_mod.get_letter(lid)["status"] == "delivered"
+
+
+def test_review1_P2_exhaust_after_received(monkeypatch):
+    _migrate_s2()
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    lid = db_mod.create_letter("mac", "cmo", "x", to_session="e785343f", from_role="cto", from_session="c93d9ff5", from_host="contabo")
+    db_mod.advance_letter_state(lid, "received")
+    r = db_mod.schedule_letter_retry(lid, error="t", max_attempts=1)
+    g = db_mod.get_letter(lid)
+    assert r["failed"] is False and g["status"] != "failed" and g["delivery_state"] == "received"
+
+
+def test_review1_P3_expire_after_read(monkeypatch):
+    _migrate_s2()
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    lid = db_mod.create_letter("mac", "cmo", "x", to_session="e785343f", from_role="cto", from_session="c93d9ff5", from_host="contabo")
+    db_mod.advance_letter_state(lid, "read")
+    assert db_mod.expire_letter(lid) is False
+    g = db_mod.get_letter(lid)
+    assert g["delivery_state"] == "read"
+
+
+def test_review1_P4_mailbox_order_preserved():
+    for i in (9, 10):
+        mailbox.send("cmo", "e785343f", f"b{i}", "cto", "c93d9ff5", letter_id=f"hub-{i}")
+    mailbox.send("cmo", "e785343f", "later", "cto", "c93d9ff5")
+    order = [l["body"] for l in mailbox.drain("cmo", "e785343f")]
+    assert order == ["b9", "b10", "later"], order
+
+
+def test_review1_P6_expiry_alerts_sender_owner_once(monkeypatch):
+    _migrate_s2()
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    monkeypatch.setenv(mesh.ENV_FLAG, "1")
+    alerts = []
+    monkeypatch.setattr(sc, "_alert_letter_sender_owner", lambda *x: alerts.append(x) or True)
+    lid = db_mod.create_letter("mac", "cmo", "x", to_session="e785343f", from_role="cto", from_session="c93d9ff5", from_host="contabo")
+    _set_created_at(lid, "2026-12-01T00:00:00+00:00")
+    watchdog._retry_letters(retry_after="2026-11-30T00:00:00Z")
+    g = db_mod.get_letter(lid)
+    assert g["status"] == "expired" and g["alerted_at"] is not None
+    assert len(alerts) == 1
+    # Next watchdog pass does NOT alert twice.
+    watchdog._retry_letters(retry_after="2026-11-30T00:00:00Z")
+    assert len(alerts) == 1
+
+
+def test_review1_P7_offline_host_does_not_burn_max_attempts(monkeypatch):
+    _migrate_s2()
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    monkeypatch.setenv(mesh.ENV_FLAG, "1")
+    monkeypatch.setattr(sc, "_alert_letter_sender_owner", lambda *x: True)
+
+    def boom(*a, **k):
+        raise mesh.MeshUnreachable("off")
+
+    monkeypatch.setattr(mesh, "dispatch", boom)
+    lid = db_mod.create_letter("mac", "cmo", "x", to_session="e785343f", from_role="cto", from_session="c93d9ff5", from_host="contabo")
+    tot = 0
+    for i in range(1, 9):
+        assert sc.dispatch_letter(lid) == "unreachable"
+        g = db_mod.get_letter(lid)
+        if g["status"] != "pending":
+            break
+        tot += letter_delivery.backoff_delay_s(i)
+    assert db_mod.get_letter(lid)["status"] == "pending"
+    assert db_mod.get_letter(lid)["attempts"] == 0
+    assert tot >= 6 * 3600
+
+
+def test_review1_P8_lost_alert_not_marked_alerted_and_retries(monkeypatch):
+    _migrate_s2()
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    monkeypatch.setenv(mesh.ENV_FLAG, "1")
+    lid = db_mod.create_letter("mac", "cmo", "x", to_session="e785343f", from_role="cto", from_session="c93d9ff5", from_host="contabo")
+    monkeypatch.setattr(sc, "_alert_letter_sender_owner", lambda *x: False)
+    monkeypatch.setattr(mesh, "dispatch", lambda *a, **k: {"ok": False, "error": "no"})
+    for _ in range(5):
+        sc.dispatch_letter(lid)
+    g = db_mod.get_letter(lid)
+    assert g["status"] == "failed" and g["alerted_at"] is None
+
+    # Next watchdog pass retries the lost alert and marks alerted_at ONLY on success.
+    delivered_alerts = []
+    monkeypatch.setattr(sc, "_alert_letter_sender_owner", lambda *x: delivered_alerts.append(x) or True)
+    watchdog._retry_letters(retry_after="2026-11-30T00:00:00Z")
+    assert len(delivered_alerts) == 1
+    assert db_mod.get_letter(lid)["alerted_at"] is not None
+    # Subsequent pass does NOT re-alert.
+    watchdog._retry_letters(retry_after="2026-11-30T00:00:00Z")
+    assert len(delivered_alerts) == 1
+
+
+def test_review1_collect_letters_runs_with_null_start_at_and_respects_next_retry_at(monkeypatch):
+    _migrate_s2()
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    monkeypatch.setenv("ORG_LETTER_COLLECT", "1")
+    # Default config has retry.start_at=null; _collect_letters MUST still collect new letters!
+    lid_due = db_mod.create_letter("contabo", "cto", "new-from-mac", to_session="c93d9ff5", from_role="cmo", from_session="e785343f", from_host="mac")
+    lid_wait = db_mod.create_letter("contabo", "cto", "backoff-from-mac", to_session="c93d9ff5", from_role="cmo", from_session="e785343f", from_host="mac")
+    with db_mod.get_conn() as conn:
+        conn.execute("UPDATE letters SET next_retry_at=? WHERE id=?", ("2099-01-01T00:00:00Z", lid_wait))
+
+    sent = []
+    monkeypatch.setattr(sc, "dispatch_letter", lambda lid: sent.append(lid) or "delivered")
+    res = watchdog._collect_letters(now=datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc))
+    assert sent == [lid_due]
+    assert [r["letter"] for r in res] == [lid_due]
+
+
+def test_review1_two_host_lost_reply_after_write_leaves_one_copy(monkeypatch, tmp_path):
+    """Sender (contabo) dispatches to receiver (mac); mac writes id-hub-<id>.json,
+    reply is lost (MeshUnreachable), sender retries, receiver still has strictly 1 copy."""
+    from tools import node_dispatch as nd, paseo_ph
+
+    _migrate_s2()
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    monkeypatch.setenv(mesh.ENV_FLAG, "1")
+    monkeypatch.setattr(paseo_ph, "LOCKS_DIR", tmp_path / "locks")
+    (tmp_path / "locks").mkdir(exist_ok=True)
+    monkeypatch.setattr(nd, "_letter_sender", lambda _l: ("cto", "c93d9ff5"))
+    codex_sid = "codex-33333333-3333-3333-3333-333333333333"
+    db_mod.register_cxo_session("project_head", codex_sid, host="mac")
+
+    lid = db_mod.create_letter("mac", "project_head", "two-host-msg", to_session=codex_sid, from_role="cto", from_session="c93d9ff5", from_host="contabo")
+    attempt_n = [0]
+
+    def fake_remote_dispatch(host, verb, arg, timeout=None):
+        attempt_n[0] += 1
+        # Simulate mac executing _write_letter cleanly on BOTH calls,
+        # but the reply is lost on call #1!
+        monkeypatch.setattr(nd, "_self_host", lambda: host)
+        row = db_mod.get_letter(int(arg))
+        where = nd._write_letter(row)
+        if attempt_n[0] == 1:
+            raise mesh.MeshUnreachable("reply lost after remote write")
+        return {"ok": True, "verb": verb, "result": {"delivered": True, **where}}
+
+    monkeypatch.setattr(mesh, "dispatch", fake_remote_dispatch)
+    assert sc.dispatch_letter(lid) == "unreachable"
+    box = mailbox.INBOX_ROOT / f"project_head-{codex_sid}"
+    assert [p.name for p in box.glob("*.json")] == [f"id-hub-{lid}.json"]
+
+    # Retry succeeds and leaves strictly ONE copy on mac!
+    assert sc.dispatch_letter(lid, check_target_fn=lambda _l: None) == "delivered"
+    assert [p.name for p in box.glob("*.json")] == [f"id-hub-{lid}.json"]
+    assert db_mod.get_letter(lid)["status"] == "delivered"
