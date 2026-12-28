@@ -824,7 +824,15 @@ def _alert_letter_sender_owner(letter: dict, reason: str) -> bool:
             f"{to_role}-{to_sid} on {to_host} exhausted retries and was marked failed.\n"
             f"Last error: {reason[:300]}"
         )
-        mailbox.send(owner_role, owner_sid, body, "system", "letter-retry", kind="blocker", subject=subj)
+        # Review 2 #6: stable id so a crash between writing the alert and setting
+        # `alerted_at` leaves strictly one alert copy in the owner's inbox.
+        alert_id = None
+        if lid is not None and str(lid).isdigit():
+            alert_id = f"alert-hub-{int(lid)}"
+        mailbox.send(
+            owner_role, owner_sid, body, "system", "letter-retry",
+            kind="blocker", subject=subj, letter_id=alert_id,
+        )
         try:
             from tools import mail_wake
             mail_wake.wake(f"{owner_role}-{owner_sid}", "LETTER-FAIL")
@@ -919,12 +927,11 @@ def dispatch_letter(
         if outbox_on:
             cfg = letter_delivery.load_config()
             max_att = letter_delivery.max_attempts(cfg)
-            # Review 1 P7: unreachable/sleeping hosts do NOT consume max_attempts;
-            # retry at the longest interval until expire_after_s, then expire with one alert.
+            # Review 2 #5: unreachable/sleeping hosts do NOT consume max_attempts;
+            # delay = age / 2, clamped to [30s, 30m]. Expire with one alert at TTL.
             is_unreachable = outcome == "unreachable"
             if is_unreachable:
-                schedule = (cfg.get("retry") or {}).get("backoff_s") or letter_delivery.DEFAULT_BACKOFF_S
-                delay = max(0, int(schedule[-1]))
+                delay = letter_delivery.unreachable_backoff_s(letter, cfg=cfg)
             else:
                 delay = letter_delivery.backoff_delay_s(before + 1, cfg)
             next_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).strftime("%Y-%m-%dT%H:%M:%SZ")

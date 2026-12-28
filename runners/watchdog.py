@@ -950,7 +950,21 @@ def _check_stuck_paseo_rooms(
             agent_transport._clear_stuck_room_alert(role, sid, locks_dir=ldir)
 
     # 1. Local Paseo claims (excluding remote shadow markers).
+    # Review 2 small: run ONE `agent ls --json` and inspect only `running` rooms.
     if ldir.is_dir():
+        ls_by_id: dict[str, dict] | None = None
+        if inspect_fn is None:
+            try:
+                lr = paseo_ph._run("agent", "ls", "--json", timeout=10)
+                parsed_ls = paseo_ph._json(lr.stdout) if lr is not None and lr.returncode == 0 else None
+                if isinstance(parsed_ls, list):
+                    ls_by_id = {
+                        str(row["id"]): row
+                        for row in parsed_ls
+                        if isinstance(row, dict) and row.get("id")
+                    }
+            except Exception:
+                ls_by_id = None
         claim_re = re.compile(r"^([a-z][a-z_]{1,31})-([A-Za-z0-9][A-Za-z0-9-]{0,63})\.paseo$")
         for p in sorted(ldir.glob("*.paseo")):
             m = claim_re.fullmatch(p.name)
@@ -965,6 +979,13 @@ def _check_stuck_paseo_rooms(
                 continue
             if not aid:
                 continue
+            if ls_by_id is not None:
+                row = ls_by_id.get(aid)
+                if row is not None:
+                    row_status = str(row.get("status") or row.get("Status") or "").strip().lower()
+                    if row_status != "running":
+                        _clear_alert(role, sid)
+                        continue
             try:
                 if inspect_fn is not None:
                     info = inspect_fn(aid)
@@ -1022,7 +1043,10 @@ def _check_stuck_paseo_rooms(
             msgs = data.get("messages") or []
             if msgs and isinstance(msgs[-1], dict):
                 last_ts = paseo_ph._parse_iso_or_epoch(msgs[-1].get("ts") or msgs[-1].get("timestamp"))
-        if last_ts is None or (now_ts - last_ts) <= threshold_s:
+        # Review 2 #3: an older far side without `updated_at` is UNKNOWN — neither alert nor clear!
+        if last_ts is None:
+            continue
+        if (now_ts - last_ts) <= threshold_s:
             _clear_alert("project_head", ph_sid)
             continue
         has_queue = bool(

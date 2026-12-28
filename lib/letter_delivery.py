@@ -25,7 +25,9 @@ STATE_RANK: dict[str, int] = {
 }
 TERMINAL_STATES: frozenset[str] = frozenset({"failed", "expired"})
 ALL_STATES: frozenset[str] = frozenset({*STATE_RANK, *TERMINAL_STATES})
-DEFAULT_BACKOFF_S: tuple[int, ...] = (30, 120, 600, 1800, 3600, 7200, 7200, 7200)
+DEFAULT_BACKOFF_S: tuple[int, ...] = (30, 90, 270, 600, 1200)
+DEFAULT_UNREACHABLE_MIN_S = 30
+DEFAULT_UNREACHABLE_MAX_S = 1800
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_EXPIRE_AFTER_S = 86400
 DEFAULT_STALL_MINUTES = 20
@@ -89,6 +91,16 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
         backoff = list(DEFAULT_BACKOFF_S)
 
     try:
+        unreachable_min_s = max(0, int(retry_raw.get("unreachable_min_s", DEFAULT_UNREACHABLE_MIN_S)))
+    except (TypeError, ValueError):
+        unreachable_min_s = DEFAULT_UNREACHABLE_MIN_S
+
+    try:
+        unreachable_max_s = max(unreachable_min_s, int(retry_raw.get("unreachable_max_s", DEFAULT_UNREACHABLE_MAX_S)))
+    except (TypeError, ValueError):
+        unreachable_max_s = DEFAULT_UNREACHABLE_MAX_S
+
+    try:
         expire_after_s = max(0, int(retry_raw.get("expire_after_s", DEFAULT_EXPIRE_AFTER_S)))
     except (TypeError, ValueError):
         expire_after_s = DEFAULT_EXPIRE_AFTER_S
@@ -103,6 +115,8 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
             "start_at": start_at,
             "max_attempts": max_attempts,
             "backoff_s": backoff,
+            "unreachable_min_s": unreachable_min_s,
+            "unreachable_max_s": unreachable_max_s,
             "expire_after_s": expire_after_s,
         },
         "stall": {
@@ -154,6 +168,28 @@ def backoff_delay_s(attempt_number: int, cfg: dict[str, Any] | None = None) -> i
     schedule = (data.get("retry") or {}).get("backoff_s") or DEFAULT_BACKOFF_S
     idx = max(0, min(int(attempt_number) - 1, len(schedule) - 1))
     return max(0, int(schedule[idx]))
+
+
+def unreachable_backoff_s(
+    letter: dict[str, Any],
+    *,
+    now: datetime | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> int:
+    """Review 2 #5: backoff for an unreachable/sleeping host is `age / 2`,
+    clamped between `unreachable_min_s` (30 s) and `unreachable_max_s` (30 min)."""
+    data = load_config() if cfg is None else cfg
+    retry_cfg = data.get("retry") or {}
+    min_s = max(0, int(retry_cfg.get("unreachable_min_s", DEFAULT_UNREACHABLE_MIN_S)))
+    max_s = max(min_s, int(retry_cfg.get("unreachable_max_s", DEFAULT_UNREACHABLE_MAX_S)))
+    created = parse_ts(letter.get("created_at"))
+    if created is None:
+        return min_s
+    cur = now or datetime.now(timezone.utc)
+    if cur.tzinfo is None:
+        cur = cur.replace(tzinfo=timezone.utc)
+    age_s = max(0.0, (cur.astimezone(timezone.utc) - created).total_seconds())
+    return int(max(min_s, min(max_s, age_s / 2.0)))
 
 
 def is_eligible_for_retry(letter: dict[str, Any], start_at: str | None) -> bool:

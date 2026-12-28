@@ -2191,13 +2191,24 @@ def _shadow_read_room(room_id: str, after_key: str) -> dict:
             # Cursor fell out of the tail window: return only the last SHADOW_TAIL_MESSAGES, never the whole log.
             selected = entries[-SHADOW_TAIL_MESSAGES:]
     cursor = selected[-1]["id"] if selected else (entries[-1]["id"] if entries else after_key)
-    return {
+    raw_upd = (
+        info.get("UpdatedAt")
+        or info.get("updatedAt")
+        or info.get("statusUpdatedAt")
+        or info.get("StatusUpdatedAt")
+    )
+    out = {
         "room_id": room_id,
         "cursor": cursor,
         "running": running,
         "waiting_permission": waiting_perm,
         "messages": selected,
     }
+    if isinstance(raw_upd, (str, int, float)) and raw_upd:
+        out["updated_at"] = raw_upd
+    if any(k in info for k in ("QueuedCount", "queuedCount", "queued")):
+        out["queued"] = bool(info.get("QueuedCount") or info.get("queuedCount") or info.get("queued"))
+    return out
 
 
 def _check_shadow_room(verb: str, room_id: str) -> None:
@@ -2278,7 +2289,11 @@ def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
                 rc_txt = "timeout" if r is None else str(r.returncode)
                 raise Failure(f"close_paseo_ph: archive failed (rc={rc_txt}) and room still active for project_head-{ph_sid}")
 
-    reopened = spawned_path.exists() or paseo_file.exists()
+    # Review 2 #2: only take the `already: True` shortcut when BOTH `.spawned_by`
+    # AND `.paseo` are gone. If `.paseo` still exists beside `.closed` (no `.spawned_by`),
+    # take the owner from `.closed` and run the FULL archive + prove path first!
+    closed_owner: str | None = None
+    closed_rec: dict | None = None
     if closed_path.is_file() and not spawned_path.exists():
         try:
             closed_rec = json.loads(closed_path.read_text(encoding="utf-8"))
@@ -2286,26 +2301,31 @@ def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
             raise Refusal(f"close_paseo_ph: unreadable closed record for project_head-{ph_sid}") from exc
         if not isinstance(closed_rec, dict) or closed_rec.get("owner") != expected:
             raise Refusal(f"close_paseo_ph: owner mismatch for project_head-{ph_sid}")
-        # ORG-283133 S2 Part G: if a prior close crashed mid-cleanup after `.closed` was written
-        # and `.spawned_by` removed, finish deleting leftover sidecars (never handoff or `.uuid`).
-        if reopened:
+        closed_owner = closed_rec.get("owner")
+        if not paseo_file.exists():
+            # No live claim left: finish cleaning any stray non-closed/non-uuid sidecars.
             for p in ldir.glob(f"project_head-{ph_sid}.*"):
                 if p not in (closed_path, uuid_path):
                     p.unlink(missing_ok=True)
-        return {
-            "closed": True,
-            "verified": True,
-            "already": True,
-            "session_id": ph_sid,
-            "handoff": _handoff_or_none(closed_rec.get("handoff")),
-        }
+            return {
+                "closed": True,
+                "verified": True,
+                "already": True,
+                "session_id": ph_sid,
+                "handoff": _handoff_or_none(closed_rec.get("handoff")),
+            }
 
-    try:
-        recorded = spawned_path.read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        raise Refusal(f"close_paseo_ph: no owner record for project_head-{ph_sid}") from exc
-    if recorded != expected:
-        raise Refusal(f"close_paseo_ph: owner mismatch for project_head-{ph_sid}")
+    if spawned_path.exists():
+        try:
+            recorded = spawned_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise Refusal(f"close_paseo_ph: no owner record for project_head-{ph_sid}") from exc
+        if recorded != expected:
+            raise Refusal(f"close_paseo_ph: owner mismatch for project_head-{ph_sid}")
+    elif closed_owner is not None:
+        recorded = closed_owner
+    else:
+        raise Refusal(f"close_paseo_ph: no owner record for project_head-{ph_sid}")
 
     aid = paseo_ph.read_claim(ph_sid, locks_dir=ldir)
     resolved_aid: str | None = None

@@ -7,7 +7,10 @@ retry:
   # Keep null until explicit cutover; while null, automatic retries send nothing unless overridden.
   start_at: null
   max_attempts: 5
-  backoff_s: [30, 120, 600, 1800, 3600, 7200, 7200, 7200]
+  backoff_s: [30, 90, 270, 600, 1200]
+  # Review 2 #5: unreachable/sleeping hosts wait age/2 clamped to [30s, 30m].
+  unreachable_min_s: 30
+  unreachable_max_s: 1800
   expire_after_s: 86400
 
 stall:

@@ -587,11 +587,20 @@ def test_part_g_close_paseo_ph_deletes_spawned_by_last_and_accepts_closed_owner_
         nd.verb_close_paseo_ph("cmo", "e785343f", ph_sid)
     assert (locks / f"project_head-{ph_sid}.paseo").is_file()
 
-    # Same owner recovers cleanly and deletes leftover `.paseo`.
+    # Same owner recovers cleanly, ARCHIVES the leftover room (Review 2 #2), and deletes `.paseo`.
+    archive_calls = []
+    monkeypatch.setattr(paseo_names, "close", lambda _aid: archive_calls.append(_aid) or types.SimpleNamespace(returncode=0, stdout="", stderr=""))
     res2 = nd.verb_close_paseo_ph("cto", "c93d9ff5", ph_sid)
-    assert res2["closed"] is True and res2["verified"] is True and res2["already"] is True
+    assert res2["closed"] is True and res2["verified"] is True and res2["already"] is False
+    assert archive_calls == [aid]
     assert not (locks / f"project_head-{ph_sid}.paseo").exists()
     assert (handoff_dir / f"project_head-{ph_sid}.md").is_file()
+
+    # Once BOTH `.spawned_by` and `.paseo` are gone, repeat close returns already=True without re-archiving.
+    archive_calls.clear()
+    res3 = nd.verb_close_paseo_ph("cto", "c93d9ff5", ph_sid)
+    assert res3["closed"] is True and res3["verified"] is True and res3["already"] is True
+    assert archive_calls == []
 
 
 def test_review1_P1_read_letter_not_resent(monkeypatch):
@@ -664,16 +673,17 @@ def test_review1_P7_offline_host_does_not_burn_max_attempts(monkeypatch):
 
     monkeypatch.setattr(mesh, "dispatch", boom)
     lid = db_mod.create_letter("mac", "cmo", "x", to_session="e785343f", from_role="cto", from_session="c93d9ff5", from_host="contabo")
-    tot = 0
-    for i in range(1, 9):
+    for _ in range(8):
         assert sc.dispatch_letter(lid) == "unreachable"
-        g = db_mod.get_letter(lid)
-        if g["status"] != "pending":
-            break
-        tot += letter_delivery.backoff_delay_s(i)
     assert db_mod.get_letter(lid)["status"] == "pending"
     assert db_mod.get_letter(lid)["attempts"] == 0
-    assert tot >= 6 * 3600
+
+    # Review 2 #5: unreachable delay = age/2 clamped to [30s, 30m].
+    base = datetime(2026, 12, 29, 10, 0, tzinfo=timezone.utc)
+    row = {"created_at": "2026-12-29T10:00:00Z"}
+    assert letter_delivery.unreachable_backoff_s(row, now=base + timedelta(seconds=10)) == 30
+    assert letter_delivery.unreachable_backoff_s(row, now=base + timedelta(minutes=10)) == 300
+    assert letter_delivery.unreachable_backoff_s(row, now=base + timedelta(hours=4)) == 1800
 
 
 def test_review1_P8_lost_alert_not_marked_alerted_and_retries(monkeypatch):
@@ -753,3 +763,188 @@ def test_review1_two_host_lost_reply_after_write_leaves_one_copy(monkeypatch, tm
     assert sc.dispatch_letter(lid, check_target_fn=lambda _l: None) == "delivered"
     assert [p.name for p in box.glob("*.json")] == [f"id-hub-{lid}.json"]
     assert db_mod.get_letter(lid)["status"] == "delivered"
+
+
+def test_review2_1_concurrent_wakes_reload_asleep_room_once(monkeypatch, tmp_path):
+    import json
+    import threading
+    import time
+    import types
+    from tools import paseo_ph
+
+    locks = tmp_path / "locks"
+    locks.mkdir(exist_ok=True)
+    aid = "11111111-1111-1111-1111-111111111111"
+    (locks / "project_head-11223344.paseo").write_text(aid, encoding="utf-8")
+    st = {"s": "closed"}
+    log = []
+    lk = threading.Lock()
+
+    def run(*a, **k):
+        v = a[1]
+        if v == "inspect":
+            s = st["s"]
+            time.sleep(0.05)
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"Status": s, "Id": aid}), stderr="")
+        if v == "reload":
+            with lk:
+                log.append(("reload", st["s"]))
+            time.sleep(0.15)
+            st["s"] = "idle"
+            return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        if v == "send":
+            with lk:
+                log.append(("send", st["s"]))
+                st["s"] = "running"
+            return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(paseo_ph, "_run", run)
+    results = []
+
+    def worker(i, d):
+        time.sleep(d)
+        results.append(paseo_ph.wake_detail("11223344", f"letter {i}", locks_dir=locks))
+
+    threads = [threading.Thread(target=worker, args=(i, i * 0.02)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sum(1 for k, _ in log if k == "reload") == 1
+    assert sum(1 for k, _ in log if k == "send") == 2
+    assert all(r and r["woke"] is True for r in results)
+    assert sum(1 for r in results if r and r["reloaded"] is True) == 1
+
+
+def test_review2_3_shadow_read_updated_at_queued_and_old_far_side_unknown(monkeypatch, tmp_path):
+    import json
+    import types
+    from tools import node_dispatch as nd, paseo_ph
+
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    stale_iso = "2026-12-29T11:10:00Z"
+    now_ts = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc).timestamp()
+
+    def fake_run(*args, timeout=8):
+        if args[:2] == ("agent", "inspect"):
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "Id": "578274eb",
+                    "Status": "running",
+                    "UpdatedAt": stale_iso,
+                    "QueuedCount": 1,
+                    "PendingPermissions": [],
+                }),
+                stderr="",
+            )
+        return types.SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"items": [{"type": "user_message", "text": "brief"}]}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    monkeypatch.setattr(nd, "_shadow_check_inspect", lambda _rid, info: info)
+    # Build fake directly from the REAL _shadow_read_room()!
+    real_reply = nd._shadow_read_room("578274eb", "0")
+    assert real_reply["updated_at"] == stale_iso
+    assert real_reply["queued"] is True
+
+    monkeypatch.setattr(
+        paseo_ph,
+        "_shadow_rooms_by_ph",
+        lambda: {"9981093b": {"id": "578274eb", "ph_sid": "9981093b", "host": "mac"}},
+    )
+    alerts = []
+    clears = []
+    out = watchdog._check_stuck_paseo_rooms(
+        now=now_ts,
+        locks_dir=tmp_path / "empty",
+        remote_read_fn=lambda _h, _r: {"ok": True, "result": real_reply},
+        unread_fn=lambda _r, _s: False,
+        alert_fn=lambda role, sid, aid, since: alerts.append((role, sid, aid, since)),
+        clear_alert_fn=lambda role, sid: clears.append((role, sid)),
+    )
+    assert len(alerts) == 1 and len(out) == 1 and clears == []
+
+    # Older far side WITHOUT updated_at -> UNKNOWN: neither alert nor clear!
+    alerts.clear()
+    clears.clear()
+    old_reply = {"room_id": "578274eb", "cursor": "x", "running": True, "waiting_permission": False, "messages": []}
+    out_old = watchdog._check_stuck_paseo_rooms(
+        now=now_ts,
+        locks_dir=tmp_path / "empty",
+        remote_read_fn=lambda _h, _r: {"ok": True, "result": old_reply},
+        unread_fn=lambda _r, _s: True,
+        alert_fn=lambda *a: alerts.append(a),
+        clear_alert_fn=lambda *a: clears.append(a),
+    )
+    assert out_old == [] and alerts == [] and clears == []
+
+
+def test_review2_4_deliver_letter_timeout_covers_reload_worst_case():
+    worst_case = mesh.CONNECT_TIMEOUT_S + 20 + 60 + 20 + mesh.LETTER_WRITE_MARGIN_S
+    assert mesh.VERB_TIMEOUT_S["deliver_letter"] >= worst_case
+
+
+def test_review2_6_alert_uses_stable_id_no_duplicate_on_retry():
+    lid = db_mod.create_letter(
+        "mac", "cmo", "body",
+        to_session="e785343f", from_role="cto", from_session="c93d9ff5", from_host="contabo",
+    )
+    row = db_mod.get_letter(lid)
+    assert sc._alert_letter_sender_owner(row, "expired_ttl") is True
+    assert sc._alert_letter_sender_owner(row, "expired_ttl") is True
+    inbox_files = list((mailbox.INBOX_ROOT / "cto-c93d9ff5").glob("*.json"))
+    assert [f.name for f in inbox_files] == [f"id-alert-hub-{lid}.json"]
+
+
+def test_review2_small_stuck_check_uses_single_agent_ls_and_inspects_only_running(monkeypatch, tmp_path):
+    import json
+    import types
+    from tools import paseo_ph
+
+    monkeypatch.setenv(letter_delivery.OUTBOX_FLAG, "1")
+    locks = tmp_path / "locks"
+    locks.mkdir(exist_ok=True)
+    aid_run = "aaaaaaaa-1111-1111-1111-111111111111"
+    aid_idle = "bbbbbbbb-2222-2222-2222-222222222222"
+    (locks / "project_head-aaaa1111.paseo").write_text(aid_run, encoding="utf-8")
+    (locks / "project_head-bbbb2222.paseo").write_text(aid_idle, encoding="utf-8")
+    calls = []
+    stale_iso = "2026-12-29T11:10:00Z"
+    now_ts = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc).timestamp()
+
+    def fake_run(*args, timeout=10):
+        calls.append(args[:3])
+        if args[:2] == ("agent", "ls"):
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps([
+                    {"id": aid_run, "status": "running"},
+                    {"id": aid_idle, "status": "idle"},
+                ]),
+                stderr="",
+            )
+        return types.SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"id": args[2], "Status": "running", "UpdatedAt": stale_iso, "QueuedCount": 1}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    monkeypatch.setattr(paseo_ph, "_shadow_rooms_by_ph", lambda: {})
+    alerts = []
+    watchdog._check_stuck_paseo_rooms(
+        now=now_ts,
+        locks_dir=locks,
+        unread_fn=lambda _r, _s: False,
+        alert_fn=lambda role, sid, aid, since: alerts.append((role, sid, aid)),
+        clear_alert_fn=lambda _r, _s: None,
+    )
+    assert [c for c in calls if c[:2] == ("agent", "ls")] == [("agent", "ls", "--json")]
+    assert [c for c in calls if c[:2] == ("agent", "inspect")] == [("agent", "inspect", aid_run)]
+    assert len(alerts) == 1 and alerts[0][2] == aid_run
