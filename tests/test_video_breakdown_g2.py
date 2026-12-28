@@ -451,3 +451,95 @@ def test_classify_cut_transitions_and_raw_assets_match(tmp_path: Path):
     assert matches[1]["matched_asset"] == "broll_a.mp4"
     assert matches[1]["source_in_s"] >= 1.0
     assert matches[1]["asset_match_diff"] < 22.0
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+def test_g21_band_luma_lower_bg_exit_and_clone_loudness_target(tmp_path: Path):
+    pytest.importorskip("cv2", reason="requires OpenCV")
+    from PIL import Image, ImageDraw
+
+    # Build a synthetic 2-shot clip: Shot 1 has a bright lower-third graphic; Shot 2 is pure dark.
+    s1_png = tmp_path / "s1.png"
+    s2_png = tmp_path / "s2.png"
+    im1 = Image.new("RGB", (216, 384), (10, 12, 16))
+    ImageDraw.Draw(im1).ellipse([-20, 240, 236, 440], fill=(200, 190, 160))
+    im1.save(s1_png)
+    im2 = Image.new("RGB", (216, 384), (10, 12, 16))
+    im2.save(s2_png)
+
+    clip = tmp_path / "g21.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-y",
+            "-loop", "1", "-t", "1.5", "-i", str(s1_png),
+            "-loop", "1", "-t", "1.5", "-i", str(s2_png),
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3.0",
+            "-filter_complex", "[0:v]fps=30[v0];[1:v]fps=30[v1];[v0][v1]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-map", "2:a",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-threads", "1", str(clip),
+        ],
+        check=True,
+    )
+    meta = g2.generate_contact_sheets(clip, [1.5], 3.0, tmp_path / "sheets", clip_id="G21")
+    pal = json.loads(Path(meta["palettes_file"]).read_text(encoding="utf-8"))
+    assert pal["S01"]["band_luma"]["lower"] > 90.0
+    assert pal["S02"]["band_luma"]["lower"] < 20.0
+    assert "LOWER_BG_EXIT" in pal["S02"]["layout_events"]
+
+    bd = {
+        "schema_version": "g1.v1",
+        "clip_id": "G21",
+        "tool": "g2.s1",
+        "result": "test",
+        "clock_fps": 30,
+        "duration_s": 3.0,
+        "source_duration_s": 3.0,
+        "source_sha256": "c" * 64,
+        "runtime_min": 0.1,
+        "measured_parts": ["cuts", "sfx_beats"],
+        "cuts": [1.5],
+        "sfx_beats": {"loudness_lufs": -20.4},
+    }
+    brief = g2.render_edit_brief_md(
+        breakdown=bd,
+        shot_summary_tsv="shot\tstart\tend\tdur\tdrop_pts\tsfx_n\tbeat_n\tspeech_sample\tocr_sample\n",
+        retention_summary={"retention_source": "none_external", "views": "not measured", "hold_3s": "not measured", "hold_5s": "not measured", "hold_10s": "not measured", "top_3_drop_seconds": []},
+        text_status="not measured (skipped)",
+        tuning_note="test",
+        part_minutes={},
+        speech_status="not measured (skipped)",
+        shot_palettes=pal,
+    )
+    assert "LOWER_BG_EXIT" in brief
+    assert "bands(U/M/L)=" in brief
+    assert "Clone loudness target" in brief
+    assert "-20.4 LUFS" in brief
+    assert "-14.0 LUFS" in brief
+
+
+def test_g21_hero_bbox_pct_tilted_card():
+    pytest.importorskip("cv2", reason="requires OpenCV")
+    import math
+    from PIL import Image, ImageDraw
+
+    w, h = 400, 700
+    card_w, card_h = 0.55 * w, 0.40 * h
+    angle_deg = -6.0
+    rad = math.radians(angle_deg)
+    cx, cy = w * 0.5, h * 0.45
+    corners = []
+    for sx, sy in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)):
+        dx, dy = sx * card_w, sy * card_h
+        rx = dx * math.cos(rad) - dy * math.sin(rad)
+        ry = dx * math.sin(rad) + dy * math.cos(rad)
+        corners.append((cx + rx, cy + ry))
+
+    im = Image.new("RGB", (w, h), (12, 14, 18))
+    ImageDraw.Draw(im).polygon(corners, fill=(240, 240, 242))
+    hb = g2.compute_hero_bbox_pct(im)
+    assert 52.0 <= hb["w_pct"] <= 58.0, hb
+    assert 37.0 <= hb["h_pct"] <= 43.0, hb
+    assert 47.0 <= hb["x_pct"] <= 53.0, hb
+    assert 42.0 <= hb["y_pct"] <= 48.0, hb
+    assert -8.0 <= hb["tilt_deg"] <= -4.0, hb
