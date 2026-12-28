@@ -367,13 +367,9 @@ def _xm_lookup_tier1_api(
     return None
 
 
-def _xm_lookup_tier2_winbox_cdp(account_id: str) -> dict[str, Any]:
-    """Tier-2 Deep Read-Only XM Partner lookup on `winbox:9286` (`#/reports/trader-list/real`).
-
-    Preserved for deep inspection (`rebate_plan` such as MNVIP30/Event/Default 0%, `campaign`, `valid_status`)
-    and as fallback when Tier-1 API is unconfigured. Never navigates to `/payouts/` or `/move-traders/`.
-    """
-    node_cdp = f"""
+def _build_xm_tier2_cdp_js(account_id: str) -> str:
+    """Build the Node CDP read-only script for Tier-2 XM Partner lookup on `winbox:9286`."""
+    return f"""
 (async () => {{
   const acct = {json.dumps(account_id)};
   const targetUrl = "https://mypartners.xm.com/#/reports/trader-list/real";
@@ -382,17 +378,36 @@ def _xm_lookup_tier2_winbox_cdp(account_id: str) -> dict[str, Any]:
     const ws = new WebSocket(tab.webSocketDebuggerUrl);
     await new Promise((res, rej) => {{ ws.onopen = res; ws.onerror = rej; }});
     let seq = 1;
-    const call = (method, params={{}}) => new Promise((resolve) => {{
+    const call = (method, params={{}}, timeoutMs=5000) => new Promise((resolve, reject) => {{
       const id = seq++;
+      const timer = setTimeout(() => {{
+        ws.removeEventListener("message", h);
+        reject(new Error("CDP timeout: " + method));
+      }}, timeoutMs);
       const h = (ev) => {{
         const msg = JSON.parse(ev.data);
-        if (msg.id === id) {{ ws.removeEventListener("message", h); resolve(msg.result); }}
+        if (msg.id === id) {{
+          clearTimeout(timer);
+          ws.removeEventListener("message", h);
+          if (msg.error) reject(new Error(msg.error.message || method));
+          else resolve(msg.result);
+        }}
       }};
       ws.addEventListener("message", h);
       ws.send(JSON.stringify({{id, method, params}}));
     }});
     await call("Page.enable");
     await call("Runtime.enable");
+    for (const m of ["Runtime.runIfWaitingForDebugger", "Page.bringToFront"]) {{
+      try {{ await call(m, {{}}, 4000); }} catch (_) {{}}
+    }}
+    try {{
+      const cur = await call("Runtime.evaluate", {{ expression: "location.href", returnByValue: true }}, 4000);
+      const href = (cur && cur.result && cur.result.value) || "";
+      if (!href || href === "about:blank") {{
+        await call("Page.navigate", {{ url: targetUrl }}, 5000);
+      }}
+    }} catch (_) {{}}
     await new Promise(r => setTimeout(r, 7000));
     const expr = `(() => {{
       if (location.href.includes('login')) return {{ error: 'xm_not_signed_in' }};
@@ -422,6 +437,15 @@ def _xm_lookup_tier2_winbox_cdp(account_id: str) -> dict[str, Any]:
   }}
 }})().catch(e => process.stdout.write(JSON.stringify({{ error: String(e.message || e) }})));
 """
+
+
+def _xm_lookup_tier2_winbox_cdp(account_id: str) -> dict[str, Any]:
+    """Tier-2 Deep Read-Only XM Partner lookup on `winbox:9286` (`#/reports/trader-list/real`).
+
+    Preserved for deep inspection (`rebate_plan` such as MNVIP30/Event/Default 0%, `campaign`, `valid_status`)
+    and as fallback when Tier-1 API is unconfigured. Never navigates to `/payouts/` or `/move-traders/`.
+    """
+    node_cdp = _build_xm_tier2_cdp_js(account_id)
     b64_js = base64.b64encode(node_cdp.encode("utf-8")).decode("ascii")
     proc = subprocess.run(
         [
