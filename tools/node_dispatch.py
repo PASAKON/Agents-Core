@@ -2152,11 +2152,35 @@ def _check_shadow_room(verb: str, room_id: str) -> None:
 
 
 def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
-    """Close a spawned Paseo PH owned by `cxo:<lane>:<owner_sid>`, remove its locks/handoff, and prune git worktrees."""
+    """Close a spawned Paseo PH owned by `cxo:<lane>:<owner_sid>` only after proving the room is archived.
+
+    Never deletes the handoff file. Keeps a `.closed` record (owner + timestamp) so a retry after
+    a lost reply returns `closed: true, verified: true, already: true` for the same owner only.
+    """
+    from datetime import datetime, timezone
     from tools import paseo_names, paseo_ph
+
     ldir = Path(paseo_ph.LOCKS_DIR)
     spawned_path = ldir / f"project_head-{ph_sid}.spawned_by"
+    closed_path = ldir / f"project_head-{ph_sid}.closed"
+    handoff = paseo_ph.ROOT / "state" / "handoff" / f"project_head-{ph_sid}.md"
     expected = f"cxo:{lane}:{owner_sid}"
+
+    if closed_path.is_file():
+        try:
+            closed_rec = json.loads(closed_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise Refusal(f"close_paseo_ph: unreadable closed record for project_head-{ph_sid}") from exc
+        if not isinstance(closed_rec, dict) or closed_rec.get("owner") != expected:
+            raise Refusal(f"close_paseo_ph: owner mismatch for project_head-{ph_sid}")
+        return {
+            "closed": True,
+            "verified": True,
+            "already": True,
+            "session_id": ph_sid,
+            "handoff": str(closed_rec.get("handoff") or handoff),
+        }
+
     try:
         recorded = spawned_path.read_text(encoding="utf-8").strip()
     except OSError as exc:
@@ -2164,19 +2188,46 @@ def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
     if recorded != expected:
         raise Refusal(f"close_paseo_ph: owner mismatch for project_head-{ph_sid}")
 
+    paseo_file = ldir / f"project_head-{ph_sid}.paseo"
     aid = paseo_ph.read_claim(ph_sid, locks_dir=ldir)
     if aid and paseo_ph._ID_RE.fullmatch(aid):
-        paseo_names.close(aid)
+        r = paseo_names.close(aid)
+        if r is None or r.returncode != 0:
+            rows = paseo_names._rows("agent")
+            if rows is None:
+                rc_txt = "timeout" if r is None else str(r.returncode)
+                raise Failure(f"close_paseo_ph: archive failed (rc={rc_txt}) and agent list unreadable for project_head-{ph_sid}")
+            if any(row.get("id") == aid for row in rows):
+                rc_txt = "timeout" if r is None else str(r.returncode)
+                raise Failure(f"close_paseo_ph: archive failed (rc={rc_txt}) and room still active for project_head-{ph_sid}")
+    elif paseo_file.exists():
+        raise Failure(f"close_paseo_ph: unreadable paseo claim for project_head-{ph_sid}")
+
+    rec = {
+        "owner": expected,
+        "closed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "session_id": ph_sid,
+        "agent_id": aid if (aid and paseo_ph._ID_RE.fullmatch(aid)) else None,
+        "handoff": str(handoff),
+    }
+    tmp_closed = ldir / f".project_head-{ph_sid}.closed.tmp"
+    tmp_closed.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp_closed, closed_path)
 
     for p in ldir.glob(f"project_head-{ph_sid}.*"):
-        p.unlink(missing_ok=True)
-    handoff = paseo_ph.ROOT / "state" / "handoff" / f"project_head-{ph_sid}.md"
-    handoff.unlink(missing_ok=True)
+        if p != closed_path:
+            p.unlink(missing_ok=True)
     try:
         subprocess.run(["git", "worktree", "prune"], cwd=str(paseo_ph.ROOT), capture_output=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         pass
-    return {"closed": True, "session_id": ph_sid}
+    return {
+        "closed": True,
+        "verified": True,
+        "already": False,
+        "session_id": ph_sid,
+        "handoff": str(handoff),
+    }
 
 
 def verb_shadow_send(room_id: str, payload_hex: str) -> dict:

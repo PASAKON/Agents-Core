@@ -793,6 +793,34 @@ def open_shadow_tab(
     }
 
 
+def _write_closing_marker(
+    closing_file: Path,
+    error: str,
+    *,
+    prev: dict | None = None,
+    remote_verified: bool = False,
+    tab_archived: bool = False,
+    remote_result: dict | None = None,
+) -> dict:
+    """Atomically write/update `.closing` marker so retries preserve remote-verified state and attempts."""
+    from datetime import datetime, timezone
+
+    prev_attempts = int((prev or {}).get("attempts") or 0)
+    rec = {
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "attempts": prev_attempts + 1,
+        "last_error": error,
+        "remote_verified": bool(remote_verified or (prev or {}).get("remote_verified")),
+        "tab_archived": bool(tab_archived or (prev or {}).get("tab_archived")),
+        "remote_result": remote_result if remote_result is not None else (prev or {}).get("remote_result"),
+    }
+    closing_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = closing_file.parent / f".{closing_file.name}.tmp"
+    tmp.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, closing_file)
+    return rec
+
+
 def close_shadow_ph(
     ph_sid: str,
     *,
@@ -802,7 +830,7 @@ def close_shadow_ph(
     locks_dir: Path | None = None,
     config_path: Path | None = None,
 ) -> dict:
-    """Close a remote Paseo PH via mesh, archive its Contabo shadow tab, and reclaim all local state."""
+    """Close a remote Paseo PH via mesh only when verified, archive its Contabo shadow tab, and reclaim local state."""
     if not re.fullmatch(r"[0-9a-f]{8}", ph_sid or ""):
         raise ValueError(f"invalid ph_sid {ph_sid!r}")
     ldir = Path(locks_dir or LOCKS_DIR)
@@ -817,6 +845,7 @@ def close_shadow_ph(
 
     remote_file = ldir / f"{PH}-{ph_sid}.remote"
     spawned_file = ldir / f"{PH}-{ph_sid}.spawned_by"
+    closing_file = ldir / f"{PH}-{ph_sid}.closing"
     if not host and remote_file.is_file():
         host = remote_file.read_text(encoding="utf-8").strip()
     if (not lane or not owner_sid) and spawned_file.is_file():
@@ -824,11 +853,6 @@ def close_shadow_ph(
         parts = sp.split(":")
         if len(parts) == 3 and parts[0] == "cxo":
             lane, owner_sid = lane or parts[1], owner_sid or parts[2]
-
-    remote_res = None
-    if host and lane and owner_sid:
-        from lib import mesh
-        remote_res = mesh.dispatch(host, "close_paseo_ph", lane, owner_sid, ph_sid, timeout=60)
 
     tab_aid = _find_shadow_tab_agent(room_id, tabs_dir=tdir) if room_id else None
     if not tab_aid and tdir.is_dir():
@@ -842,30 +866,162 @@ def close_shadow_ph(
                 room_id = room_id or str(data.get("room_id") or "")
                 break
 
+    if not host:
+        if tab_aid:
+            return {
+                "closed": False,
+                "verified": False,
+                "local_only": True,
+                "reason": "local_only_tab",
+                "ph_sid": ph_sid,
+                "room_id": room_id or None,
+                "tab_agent_id": tab_aid,
+                "host": None,
+                "remote": None,
+            }
+        return {
+            "closed": False,
+            "verified": False,
+            "reason": "missing_host",
+            "ph_sid": ph_sid,
+            "room_id": room_id or None,
+            "tab_agent_id": None,
+            "host": None,
+            "remote": None,
+        }
+
+    if not lane or not owner_sid:
+        return {
+            "closed": False,
+            "verified": False,
+            "reason": "missing_owner",
+            "ph_sid": ph_sid,
+            "room_id": room_id or None,
+            "tab_agent_id": tab_aid,
+            "host": host,
+            "remote": None,
+        }
+
+    prev_closing: dict = {}
+    if closing_file.is_file():
+        try:
+            loaded = json.loads(closing_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev_closing = loaded
+        except (OSError, ValueError):
+            prev_closing = {}
+
+    if prev_closing.get("remote_verified") is True and isinstance(prev_closing.get("remote_result"), dict):
+        remote_res = prev_closing["remote_result"]
+    else:
+        from lib import mesh
+        try:
+            remote_res = mesh.dispatch(host, "close_paseo_ph", lane, owner_sid, ph_sid, timeout=60)
+        except Exception as exc:  # noqa: BLE001 -- preserve route & tab on unreachable/failed dispatch
+            reason = f"remote_error: {type(exc).__name__}: {exc}"
+            _write_closing_marker(closing_file, reason, prev=prev_closing, remote_verified=False)
+            return {
+                "closed": False,
+                "verified": False,
+                "reason": reason,
+                "ph_sid": ph_sid,
+                "room_id": room_id or None,
+                "tab_agent_id": tab_aid,
+                "host": host,
+                "remote": None,
+            }
+
+    res_inner = remote_res.get("result") if isinstance(remote_res, dict) else None
+    is_proven = (
+        isinstance(remote_res, dict)
+        and remote_res.get("ok") is True
+        and isinstance(res_inner, dict)
+        and res_inner.get("closed") is True
+        and res_inner.get("verified") is True
+    )
+    if not is_proven:
+        if isinstance(remote_res, dict) and remote_res.get("ok") is False:
+            reason = f"remote_refused: {remote_res.get('error') or 'ok=false'}"
+        else:
+            reason = "remote_unverified: missing verified=true"
+        _write_closing_marker(closing_file, reason, prev=prev_closing, remote_verified=False)
+        return {
+            "closed": False,
+            "verified": False,
+            "reason": reason,
+            "ph_sid": ph_sid,
+            "room_id": room_id or None,
+            "tab_agent_id": tab_aid,
+            "host": host,
+            "remote": remote_res,
+        }
+
+    tab_archived = bool(prev_closing.get("tab_archived"))
     if tab_aid:
         try:
             tab = json.loads((tdir / f"{tab_aid}.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             tab = {}
-        _run("agent", "archive", tab_aid, timeout=60)
+        if not tab_archived:
+            ar = _run("agent", "archive", tab_aid, timeout=60)
+            if ar is None or ar.returncode != 0:
+                reason = f"local_tab_archive_failed: rc={'timeout' if ar is None else ar.returncode}"
+                _write_closing_marker(
+                    closing_file, reason, prev=prev_closing,
+                    remote_verified=True, tab_archived=False, remote_result=remote_res,
+                )
+                return {
+                    "closed": False,
+                    "verified": False,
+                    "remote_verified": True,
+                    "reason": reason,
+                    "ph_sid": ph_sid,
+                    "room_id": room_id or None,
+                    "tab_agent_id": tab_aid,
+                    "host": host,
+                    "remote": remote_res,
+                }
+            tab_archived = True
         if isinstance(tab, dict) and tab.get("home_row") is True and tab.get("workspace_id"):
-            _run("workspace", "archive", str(tab["workspace_id"]), timeout=60)   # its own row, never a C-level's
+            wr = _run("workspace", "archive", str(tab["workspace_id"]), timeout=60)
+            if wr is None or wr.returncode != 0:
+                reason = f"local_workspace_archive_failed: rc={'timeout' if wr is None else wr.returncode}"
+                _write_closing_marker(
+                    closing_file, reason, prev=prev_closing,
+                    remote_verified=True, tab_archived=True, remote_result=remote_res,
+                )
+                return {
+                    "closed": False,
+                    "verified": False,
+                    "remote_verified": True,
+                    "reason": reason,
+                    "ph_sid": ph_sid,
+                    "room_id": room_id or None,
+                    "tab_agent_id": tab_aid,
+                    "host": host,
+                    "remote": remote_res,
+                }
         (tdir / f"{tab_aid}.json").unlink(missing_ok=True)
+
     if room_id:
         shutil.rmtree(rroot / room_id, ignore_errors=True)
     remote_file.unlink(missing_ok=True)
     spawned_file.unlink(missing_ok=True)
+    closing_file.unlink(missing_ok=True)
 
     dyn_rooms = [r for r in _load_dynamic_shadow_rooms(dynamic_path) if r.get("ph_sid") != ph_sid and (not room_id or r.get("id") != room_id)]
     _save_dynamic_shadow_rooms(dyn_rooms, dynamic_path)
 
     return {
         "closed": True,
+        "verified": True,
         "ph_sid": ph_sid,
         "room_id": room_id or None,
         "tab_agent_id": tab_aid,
         "host": host or None,
         "remote": remote_res,
+        "handoff": res_inner.get("handoff") if isinstance(res_inner, dict) else None,
+        "already": bool(res_inner.get("already")) if isinstance(res_inner, dict) else False,
     }
 
 
@@ -1049,7 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
     if len(argv) == 3 and argv[0] == "close-shadow" and argv[1] == "--ph":
         res = close_shadow_ph(argv[2])
         print(json.dumps(res, ensure_ascii=False))
-        return 0
+        return 0 if res.get("closed") is True else 1
     if argv and argv[0] == "open-shadow":
         import argparse
         ap = argparse.ArgumentParser(prog="paseo_ph open-shadow")
