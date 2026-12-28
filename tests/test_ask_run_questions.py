@@ -719,7 +719,11 @@ def test_tail_has_nothing_to_stream_for_a_question(hub, capsys):
 # ------------------------------------------------- no answer verb, no answer path
 def test_the_cli_has_no_answer_verb(hub):
     verbs = set(ask_run._parser()._subparsers._group_actions[0].choices)
-    assert verbs == {"create", "ask", "payout", "slip", "comment-images", "wait", "list", "cancel", "tail"}
+    assert verbs == {
+        "create", "ask", "payout", "slip", "comment-images",
+        "remind", "cancel-reminder",
+        "wait", "list", "cancel", "tail",
+    }
     with pytest.raises(SystemExit) as exc:
         ask_run.main(["answer", QID, "--choice", "0"])
     assert exc.value.code == 2
