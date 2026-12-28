@@ -466,11 +466,20 @@ def test_human_voice_120_hollow_timeline_glyphs_pronouns_links_and_rollback(tmp_
     assert r_code_bad["overall_status"] == "BLOCK"
 
     r_bio_ok = vqc.evaluate_qc(
-        channel="mypasakon", fmt="short_9x16", platform="tiktok",
+        channel="mypasakon", fmt="9x16", platform="tiktok",
         timeline={"on_screen_texts": ["ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท"]},
         spec={"bio_text": "https://linktr.ee/mypasakon"}, run_media_probes=False,
     )
     assert r_bio_ok["overall_status"] == "PASS"
+    assert r_bio_ok["format"] == "short_9x16"
+
+    # Non-Linktree URL or partner code in bio_text still BLOCKs under Rule 7.2
+    r_bio_bad = vqc.evaluate_qc(
+        channel="mypasakon", fmt="9:16", platform="tiktok",
+        timeline={"on_screen_texts": ["ส่วนลิงก์ เดี๋ยวแอดมินส่งให้ในแชท"]},
+        spec={"bio_text": "https://linktr.ee/mypasakon https://bit.ly/secret"}, run_media_probes=False,
+    )
+    assert r_bio_bad["overall_status"] == "BLOCK"
 
     # 4. Rollback to 1.1.0 disables HUMAN_VOICE_TEXT_GATE
     r_110 = vqc.evaluate_qc(

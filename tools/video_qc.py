@@ -37,6 +37,14 @@ DEFAULT_CONFIG_DIR = ROOT / "config" / "video_qc"
 DEFAULT_ENFORCE_ENV = "VIDEO_QC_ENFORCE"
 RESULT_SEVERITIES: tuple[str, ...] = ("BLOCK", "REVIEW", "UNKNOWN", "SUGGEST", "PASS", "N/A")
 CREDIT_PILL_ALLOWED_DEFAULT: tuple[str, ...] = ("news_clip", "real_photo")
+FORMAT_ALIASES: dict[str, str] = {
+    "9x16": "short_9x16",
+    "9:16": "short_9x16",
+    "short": "short_9x16",
+    "16x9": "long_16x9",
+    "16:9": "long_16x9",
+    "long": "long_16x9",
+}
 
 
 def _utc_now_iso() -> str:
@@ -101,10 +109,13 @@ def load_qc_profile(
     allowed_series = ch_cfg.get("series") or []
     if series is not None and allowed_series and series not in allowed_series:
         raise ValueError(f"unsupported series {series!r} for channel {channel!r} (allowed: {allowed_series})")
-    fmt_cfg = _read_yaml(cfg_root / "formats" / f"{fmt}.yaml")
+    fmt_key = str(fmt).strip()
+    if not (cfg_root / "formats" / f"{fmt_key}.yaml").is_file():
+        fmt_key = FORMAT_ALIASES.get(fmt_key.lower(), fmt_key)
+    fmt_cfg = _read_yaml(cfg_root / "formats" / f"{fmt_key}.yaml")
     plat_cfg = _read_yaml(cfg_root / "platforms" / f"{platform}.yaml")
     supported = plat_cfg.get("supported_formats") or []
-    if supported and fmt not in supported:
+    if supported and fmt_key not in supported:
         raise ValueError(f"platform {platform!r} does not support format {fmt!r} (supported: {supported})")
     r_ver, rules = load_rules_version(cfg_root, version=rules_version)
     return {
@@ -1319,9 +1330,9 @@ def check_human_voice_text_gate(
         targets.append(("script", txt, spoken_pronouns, forbid_public_links_and_codes))
     for label, txt in buckets["public_written"]:
         targets.append((label, txt, cap_pronouns, forbid_public_links_and_codes))
-    # bio_text allows https://linktr.ee/... strictly; still scans glyphs/AI-slop/caption pronouns!
+    # bio_text allows https://linktr.ee/... ONLY (Rule 7.2); non-Linktree links & partner codes still BLOCK!
     for txt in buckets["bio"]:
-        targets.append(("bio_text", txt, cap_pronouns, False))
+        targets.append(("bio_text", txt, cap_pronouns, forbid_public_links_and_codes))
 
     if not targets:
         return findings
@@ -1398,8 +1409,13 @@ def check_human_voice_text_gate(
                     fix_action=f"Remove/replace forbidden pronoun {pron!r} for {channel} ({bucket_label}).",
                 ))
         if check_links:
+            link_scan_text = (
+                re.sub(r"(?:https?://)?(?:www\.)?linktr\.ee/[A-Za-z0-9_./-]*", "", text, flags=re.IGNORECASE)
+                if bucket_label == "bio_text"
+                else text
+            )
             for rx in link_pats:
-                m = re.search(rx, text, flags=re.IGNORECASE)
+                m = re.search(rx, link_scan_text, flags=re.IGNORECASE)
                 if m:
                     findings.append(make_finding(
                         result="BLOCK",
