@@ -5,6 +5,8 @@ kind: standard
 owner: CMO
 author: CMO
 audience: [cxo, worker]
+improved_by:
+  - {role: cmo, date: "2026-12-29", what: "#120 CEO order: added mandatory Step 0 Human Voice & Script Preflight Gate across all channels before TTS/render"}
 ---
 
 # Viral formula — one versioned core, adapted per channel
@@ -21,6 +23,7 @@ CEO 2026-12-15: "สูตรทำคลิป Viral อยากให้ใ�
 - Every EP records the version it used in its channel ledger:
   `knowledge/brand-knowledge/brands/<brand>/formulas/viral-ledger.md` (one row per EP, §5).
 - The script header names it: `# Formula: viral-V1.1 (<channel>)`. A script without that line is returned.
+- **HARD — Human Voice Gate at Script Start (CEO order #120, 2026-12-29):** Before any TTS synthesis or cut on ANY channel, apply `ALL_Rules_HumanVoice`, `CMO_Standard_HumanVoice_TH`, `CMO_Standard_HumanVoice_BrandMatrix`, and `humanizer` (for EN copy; never `de-ai-ify` 0-10 score on Thai), then pass BOTH `bash scripts/check-post-text.sh --mode social <script> <caption>` and `bash scripts/hub/org-python.sh tools/script_preflight.py check --channel <ch> --script <script> --meta <meta.json> --caption <caption>`. **Why hard:** scope & public credibility — every viral clip shares one anti-AI-slop floor (zero of the 13 banned social glyphs, zero cross-channel pronoun bleed, and Rule 7 no-URL/code) regardless of formula version.
 
 ## 1a. Version numbers (CEO 2026-12-15: "อาจจะใช้ V1.1 V1.2 ไปเรื่อยๆ ได้นะ V2.0 สำหรับการ Ship ครั้งใหญ่")
 
@@ -105,3 +108,4 @@ Numbers come from the platform's own analytics screen, never estimated. A row wi
 is fine; leave the cells empty.
 
 ## Field notes
+- 2026-12-29 [MISSING] §1 — CEO order #120 wired existing TH/EN Human Voice skills (`ALL_Rules_HumanVoice`, `CMO_Standard_HumanVoice_TH`, `CMO_Standard_HumanVoice_BrandMatrix`, `humanizer`), `scripts/check-post-text.sh --mode social`, and `tools/script_preflight.py check` as a binding Step 0 gate across all channels before TTS or cutting · evidence: CEO order #120 (2026-12-29), `/opt/MoonieXHQ/Work/vqc-1228/CMO-120-HUMAN-VOICE-WIRING-AUDIT.md` → §1 · status: promoted

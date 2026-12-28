@@ -25,6 +25,7 @@ improved_by:
   - {role: project_head, date: "2026-12-18", what: "§5a.4 item 8: HARD <=45s / <=750-char chunked fal_tts.py synthesis (3-4 calls per 2-min episode + per-chunk RMS match) eliminating -8.6..-13.2 dB single-call late-clip HF muffling (CEO Q-20261218-0954-f8b9)"}
   - {role: cmo, date: "2026-12-19", what: "§5a.4 item 8 & §5a.6 item 1: HARD Selective Smart Audio Overlap J-Cut (--pace-mode smart-overlap --overlap-ms 135 on Viral Exposé episodes; --pace-mode dead-air / --hold-ranges on Module M15 App Tutorials & 6 Protected Thinking/Countdown/Shock-Number/UI-Tap/CTA Hold Zones, CEO Q-20261219-1234-5a11)"}
   - {role: cmo, date: "2026-12-23", what: "§5a.0 HARD full-screen no-frame for real photos/screenshots/footage; §6a brand bug rewritten as exact geometry + date format table (CEO chat 2026-12-23); template .dt2 backing box removed"}
+  - {role: cmo, date: "2026-12-29", what: "#120 CEO order: locked HUMAN_VOICE_TEXT_GATE timeline.json on_screen_texts[] export contract & tools/video_qc.py check before Drive upload; removed legacy middle dot from .bl-legal footer strings"}
 ---
 
 # BLACK LIQUIDITY — cutting an episode
@@ -303,7 +304,7 @@ Regular `BLACK LIQUIDITY` episodes chase viral discovery via dramatic scam/broke
    - **Error / `$0` states:** Explicitly show and explain what to do if the user hits an error or empty state (e.g. `XM` MyWallet `$0.00` = account not yet linked → comment `"XM"` / message admin; `Exness` `"Rejected - Client not eligible"` = existing account restricted → open a new account via admin's chat link, whereas eligible transfers take `~3 วันทำการ` + open `+1` new `MT5` account after confirmation email).
    - **Daily Rebate Schedule & Cash Withdrawal:** State clearly that rebates credit **every next day between `08:00–12:00 น.`** (e.g. trade Monday → enters Tuesday morning; trade Friday → enters Saturday morning), clarify manual MyWallet→MT5 transfer (`XM`) vs automatic USD deposit straight into the newly opened MT5 account (`Exness` — no manual claim needed, show real `MT5` `XAUUSDm` / USD deposit & withdrawal evidence when available), and confirm funds can be traded or withdrawn to bank/cash daily.
 6. **Visual & Compliance Finish (`Tier A น้อย` + `CMO_Standard_IOSAppIcons` + Partner Link/Code Iron Rule 2026-12-18 00:24 TH):**
-   - Open with a clear task Hook Cover (`[Broker iOS Squircle] → [MT5 iOS Squircle]` + task title), keep all non-footage explanation beats strictly Tier A `น้อย` (`<= 6` words, zero outer card boxes, `100%` unmodified official iOS squircles), mix `-24dB` channel BGM + sparse `curated-48k/` studio SFX to `-14.0 LUFS`, and keep `.footer-legal` (`เนื้อหาเพื่อการศึกษา · การเทรดมีความเสี่ยงสูง ไม่ใช่คำแนะนำการลงทุน`).
+   - Open with a clear task Hook Cover (`[Broker iOS Squircle] -> [MT5 iOS Squircle]` + task title), keep all non-footage explanation beats strictly Tier A `น้อย` (`<= 6` words, zero outer card boxes, `100%` unmodified official iOS squircles), mix `-24dB` channel BGM + sparse `curated-48k/` studio SFX to `-14.0 LUFS`, and keep `.footer-legal` (`เนื้อหาเพื่อการศึกษา - การเทรดมีความเสี่ยงสูง ไม่ใช่คำแนะนำการลงทุน`).
    - **HARD — Zero Partner Links/Codes in Video, Audio, Caption, or Public Comments:** Never display any partner link/code on graphics or edits (mosaic 100% if typed in footage), never speak a link/code name in audio (say **only** `"เดี๋ยวแอดมินส่งให้"` so the clip stays evergreen when links change), and never place any link in captions, descriptions, or public comments (**Linktree** on Bio is the sole allowed public link); partner links/codes go **strictly in 1-on-1 private Inbox (DM / LINE OA) only after the user messages to ask**, with zero `%`/`$` per-lot promises. **Why hard:** evergreen clip shelf life & platform compliance — public partner links/codes expire on link rotation and expose the channel to broker/platform policy strikes (CEO Iron Rule `2026-12-18 00:24 TH`).
 
 ### 5b. Pull B-roll from the channel's catalogue — grep, do not browse
@@ -422,10 +423,10 @@ Source file and its uncropped original are on Drive in `ALL DRAFT/BLACK LIQUIDIT
 The kit carries `.bl-legal`, a one-line label at y=1430 that is present on every
 frame and is never animated, never moved, never faded and never covered:
 
-> เนื้อหาเพื่อการศึกษา ไม่ใช่คำแนะนำหรือการชักชวนลงทุน · การลงทุนมีความเสี่ยง
+> เนื้อหาเพื่อการศึกษา ไม่ใช่คำแนะนำหรือการชักชวนลงทุน - การลงทุนมีความเสี่ยง
 
 It is already in the template. Do not remove it to make room, do not shorten it,
-do not schedule it. A cut that ships without it is not finished.
+do not schedule it. A cut that ships without it is not finished. (Use keyboard hyphen `-`, never middle dot `·`, per `ALL_Rules_HumanVoice` & CEO order `#120`.)
 
 **Why it is not decoration.** The CEO made it a requirement on every Forex
 surface on 2026-09-17, and the statute it answers to aims at the marketing layer
@@ -590,6 +591,12 @@ empty list skips only the beat-geometry checks. Exit 1 is a failed cut.
 echo '[]' > no-beats.json
 python3 tools/bl_checker.py --video <render.mp4> --beats no-beats.json --composition cut/index.html
 ```
+
+**HARD — Export ALL Rendered On-Screen Text in `*_timeline.json` & Pass `HUMAN_VOICE_TEXT_GATE` Before Drive Upload (CEO order #120, 2026-12-29):**
+- Every render script MUST export every visible on-screen string rendered into the MP4 inside `*_timeline.json` using UTF-8 (`ensure_ascii=False`) under the exact contract fields read by `tools/video_qc.py` (`config/video_qc/rules.yaml` v1.2.0 `HUMAN_VOICE_TEXT_GATE`): `on_screen_texts[]` (mandatory non-empty list of all visible strings), `subtitles[]`, `overlays[]`, `pills[]`, `chart_labels[]`, `footer_text`, and optional `caption`, `first_comment`, `bio_text`.
+- Zero banned social glyphs (`—`, `–`, `…`, `“`, `”`, `‘`, `’`, `«`, `»`, `·`, `→`, `←`, `×`) may appear anywhere on screen — use `-`, `/`, `->`, spaces, or line breaks instead. Keep `กู/มึง` strictly inside spoken/subtitle avatar dialogue (NEVER in `caption` or `first_comment`), and enforce `ALL_Rules_HumanVoice` Rule 7 (zero URLs/affiliate codes anywhere except `linktr.ee` in `bio_text`).
+- Before uploading to Drive or handing off for review, run BOTH `bash scripts/check-post-text.sh --mode social <timeline.json> <caption.txt>` AND `bash scripts/hub/org-python.sh tools/video_qc.py --channel black_liquidity --format 9x16 --platform tiktok --video <render.mp4> --timeline <timeline.json> --caption <caption.txt>` — `HUMAN_VOICE_TEXT_GATE` fails closed (`BLOCK`) if `timeline.json` has 0 on-screen strings.
+**Why hard:** hollow-pass prevention & public brand credibility — on `VQC-1228 V3`, `*_timeline.json` without `on_screen_texts[]` produced 5/5 false passes while `·` and `→` were visibly rendered on screen in all 5 clips (CEO order `#120`, 2026-12-29).
 
 **Render in windows of ≤ 9 s, not in one pass.** A long render stalls ("no
 frame progress for 60000ms") near the same frame on every retry: 353/466 on
@@ -1131,6 +1138,7 @@ CEO on EP65 v1: "กรอบมันชิดกับภาพและตั
 - 2026-12-18 [WRONG] §5a.4 item 8 — single-call `fal-ai/gemini-3.1-flash-tts` (`Achird`) over `183–208s` (`EP.77` & `EP.78` V1) lost `-8.6` to `-13.2 dB` of `3–10 kHz` high-frequency clarity and `+35 Hz` bass weight in the second half (`"เสียงช่วงท้ายๆ Performance มันครอบลงเรื่อยๆ"`), whereas chunked synthesis (`<= 45s` / `<= 750` spoken chars per call, `3–4` calls + per-chunk active-speech RMS matching) keeps `HF/LF` clarity flat from hook to CTA · evidence: CEO audit 2026-12-18 16:51 TH, Q-20261218-0954-f8b9 → §5a.4 item 8 · status: promoted
 - 2026-12-23 [MISSING] skill reference images that are not in git had no second copy; Drive home BACKUP/MoonieX HQ/skill-reference-images/<skill>/ added (CEO ruling) · evidence: Q-20261222-2118-53c8 · status: promoted
 - 2026-12-23 [MISSING] §6a brand bug on white footage — the transparent mark over a white web page reads muddy with contour shadows only; a full-width top gradient (rgba(6,8,12,.95) to 0 over 560px) keeps it readable without a box · evidence: EP81 ESMA still v2 vs v3, session d9ebb45a — rejected: CEO 2026-12-23 wants real footage with no shadow or gradient at all (§5a.0) · status: rejected
+- 2026-12-29 [MISSING] §6b / §9 — `VQC-1228 V3` `BL EP85/EP86` `*_timeline.json` files passed `check-post-text.sh` with 0 hits only because they omitted rendered text strings, while eye-audit of `FixProof.jpg` caught banned `·` and `→` rendered on screen (and §6b/§5a.6 itself still showed `·` inside `.bl-legal`); locked the mandatory `on_screen_texts[]` export contract in `*_timeline.json` for `tools/video_qc.py` `HUMAN_VOICE_TEXT_GATE` (fail-closed `BLOCK` on 0 strings) and replaced `·` with `-` in `.bl-legal` · evidence: CEO order #120 (2026-12-29), `/opt/MoonieXHQ/Work/vqc-1228/CMO-120-HUMAN-VOICE-WIRING-AUDIT.md` → §5a.6, §6b, §9 · status: promoted
 - 2026-12-23 [MISSING] §5a.3 M12 — `tools/bl_evidence_v5.py`, named as the pre-render validator, is not on main (only on branch kit/mac/1ec08f78-bl-ep69-v5-evidence) · evidence: EP81 build, session d9ebb45a · status: pending
 - 2026-12-23 [COSTLY] renderer playback of screen recordings — holding raw frames froze the session and decoding 60/120 fps recordings in Python timed out at 550 s; pre-cut each window to 1080x1920@30 with ffmpeg (`cut_footage.py`) and keep frames JPEG-compressed in memory · evidence: prototypes/bl81-script, session d9ebb45a · status: pending
 - 2026-12-23 [MISSING] caption timing — automatic pause-fit alignment drifted up to 3.5 s on the Achird voice; anchor every line with per-piece ASR times before rendering · evidence: prototypes/bl81-script/cues.json, session d9ebb45a · status: pending
