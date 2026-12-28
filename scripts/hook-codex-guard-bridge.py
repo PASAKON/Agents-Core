@@ -309,6 +309,12 @@ def _check_single_event(
             log(conversation, name, f"{script} {verdict}")
             if script == SECRET:
                 return _deny(f"org codex guard bridge: secret guard did not answer ({verdict})")
+    if environ.get("SOMPONG_COO_SESSION") == "1" and environ.get("ORG_COS_UNIFIED_GATE") == "1":
+        sys.path.insert(0, str(GUARD_DIR / "paseo"))
+        import cos_family_gate  # noqa: E402
+        ok, reason, _is_fam = cos_family_gate.check_cos_tool(tool, tool_input, cwd, environ=environ)
+        if not ok:
+            return _deny(reason)
     return None
 
 
