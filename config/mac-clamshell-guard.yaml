@@ -1,0 +1,10 @@
+# Mac lid-closed AC-only watcher + Apple Silicon thermal guard (#113 Option C).
+# Volatile thresholds live here (Zero-Churn Q-20261226-0206-ca69).
+poll_interval_s: 10
+min_battery_pct: 20
+serious_sustained_ticks: 3
+critical_sustained_ticks: 1
+serious_cooldown_s: 900
+critical_cooldown_s: 1800
+recovery_nominal_ticks: 3
+log_path: /var/log/org-mac-clamshell.log
