@@ -1,0 +1,63 @@
+# Unified Video QC Channel Profile: BLACK LIQUIDITY
+channel: black_liquidity
+display_name: "BLACK LIQUIDITY"
+series: ["news", "tutorial"]
+anchor: right
+fixture: false
+brand_lock_path: "config/channels/black_liquidity/BRAND_LOCK.json"
+templates_ref: "config/creative/edit-templates.yaml"
+engine: hyperframes
+
+palette:
+  ink: "#07080A"
+  red: "#E0202F"
+  neon: "#FF2D40"
+  white: "#F4F6F7"
+  yellow: "#F4DF14"
+
+fonts:
+  allowed_families: ["Kanit", "Archivo"]
+  forbid_fallback: ["NotoSansThai", "Arial", "DejaVuSans"]
+  signature_font_measure: null
+
+brand_mark:
+  right_px: 125
+  top_px: 310
+  height_px: 60
+  rule_bar: {w: 74, h: 5, radius: 3, color: "#FF2D40"}
+  min_presence_pct: 95.0
+
+caption_variants:
+  dense_app:
+    font: "Kanit"
+    weight: 800
+    border_px: 1.5
+    radius_px: 18
+    min_gap_to_focus_px: 28
+  standard_cap:
+    font: "Kanit"
+    weight: 600
+    size_px: 48
+    padding_px: [20, 30]
+    radius_px: 18
+
+audio:
+  lufs_range: [-16.5, -11.5]
+  target_lufs: -15.4
+  max_true_peak_dbtp: -1.0
+
+credit_pill_allowed_types: ["news_clip", "real_photo"]
+
+# Cross-channel isolation: any token below appearing in BL spec/manifest/asset paths triggers BLOCK.
+forbidden_cross_channel_tokens:
+  - "mypasakon"
+  - "mpk_"
+  - "rich_beanie"
+  - "rich beanie"
+  - "sacramento-regular"
+  - "fxtm"
+  - "quantumsatoshi"
+  - "gold2027"
+  - "12stocks"
+  - "risk1pct"
+  - "e4c68b"

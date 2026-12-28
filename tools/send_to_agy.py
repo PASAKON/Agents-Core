@@ -1972,7 +1972,8 @@ def reply_to_claude(
 
     route = route_for(target_host, here=here, env=env_map)
     if route == "local":
-        if not _claude_box_live_locally(to_role, to_sid, locks_dir=locks_dir):
+        explicit_ext = bool(re.fullmatch(r"(?:codex-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|agy-[0-9a-f]{8})", to_sid, re.IGNORECASE))
+        if not explicit_ext and not _claude_box_live_locally(to_role, to_sid, locks_dir=locks_dir):
             ldir = Path(locks_dir or send_to_cxo.LOCKS_DIR)
             active_sid = agent_transport._active_session_id(to_role, ldir)
             if active_sid and active_sid != to_sid and _claude_box_live_locally(to_role, active_sid, locks_dir=ldir):

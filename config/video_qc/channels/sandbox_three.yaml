@@ -1,0 +1,22 @@
+# Fixture-only sandbox channel (VQC-1228 Layout Lab).
+# HARD GUARD: resolve_layout_job / load_qc_profile refuses fixture channels unless trial=True.
+channel: sandbox_three
+display_name: "Sandbox Three (Fixture Only)"
+series: ["demo"]
+anchor: right
+fixture: true
+brand_lock_path: "fixture-only"
+palette:
+  primary: "#68D7CD"
+fonts:
+  allowed_families: ["Inter"]
+  forbid_fallback: ["Arial"]
+audio:
+  lufs_range: [-16.5, -11.5]
+  target_lufs: -14.0
+  max_true_peak_dbtp: -1.0
+credit_pill_allowed_types: ["news_clip", "real_photo"]
+forbidden_cross_channel_tokens:
+  - "black_liquidity"
+  - "mypasakon"
+  - "rich_beanie"

@@ -1566,6 +1566,7 @@ def _write_worker_letter(letter: dict, role: object) -> dict:
 # uuid>` (agy_card_run.resolve_identity, mail_wake's "standalone box"). It has
 # no Claude pane, so the pane checks of `_write_clevel_letter` do not apply.
 AGY_SID_RE = re.compile(r"agy-[0-9a-f]{8}")
+CODEX_SID_RE = re.compile(r"codex-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 AGY_LIST_LIMIT = 50
 AGY_TITLE_CHARS = 90
 
@@ -1682,14 +1683,26 @@ def _write_paseo_ph_letter(letter: dict) -> dict:
     return out
 
 
+def _write_codex_letter(letter: dict, role: str, sid: str) -> dict:
+    """Deliver a letter directly to a Codex session mailbox (`state/inbox/<role>-codex-<uuid>/`)."""
+    from_role, from_sid = _letter_sender(letter)
+    path = mailbox.send(role, sid, letter["body"], from_role, from_sid, kind="message")
+    if not path.is_file():
+        raise ValueError(f"letter not on disk after write: {path}")
+    return {"to": f"{role}-{sid}", "woke": False}
+
+
 def _write_letter(letter: dict) -> dict:
     role = letter.get("to_role")
-    if _is_ph_agy_box(role, letter.get("to_session")):
-        return _write_agy_letter(letter, role, letter["to_session"])
-    if role == roles.PH_ROLE and _is_paseo_ph(letter.get("to_session")):
+    sid = letter.get("to_session")
+    if (isinstance(role, str) and _SAFE_TOKEN_RE.fullmatch(role)
+            and isinstance(sid, str) and CODEX_SID_RE.fullmatch(sid)):
+        return _write_codex_letter(letter, role, sid)
+    if _is_ph_agy_box(role, sid):
+        return _write_agy_letter(letter, role, sid)
+    if role == roles.PH_ROLE and _is_paseo_ph(sid):
         return _write_paseo_ph_letter(letter)
     if role in config.live_c_level_roles():
-        sid = letter.get("to_session")
         if isinstance(sid, str) and AGY_SID_RE.fullmatch(sid):
             return _write_agy_letter(letter, role, sid)
         return _write_clevel_letter(letter, role)

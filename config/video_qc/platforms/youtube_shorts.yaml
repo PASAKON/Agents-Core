@@ -1,0 +1,11 @@
+platform: youtube_shorts
+display_name: "YouTube Shorts"
+supported_formats: ["short_9x16"]
+redzone:
+  safe_x: [90, 990]
+  safe_y_top: 200
+  right_rail_block:
+    x_min: 870
+    y_range: [960, 1750]
+  bottom_block_y: [1520, 1920]
+max_caption_hashtags_ai: 5

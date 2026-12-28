@@ -1,0 +1,42 @@
+# Unified Video QC Rule Registry (VQC-1228)
+# Zero-churn owner config: separate rule versions allow deterministic replay & 1-flag rollback.
+schema_version: "video_qc_rules.v1"
+default_rules_version: "1.1.0"
+
+versions:
+  "1.0.0":
+    description: "Baseline VQC-1228 mechanical checks (media, audio, freeze, redzone, privacy, font, circle)."
+    rules:
+      MEDIA_STREAM_OK: {scope: core, severity: BLOCK, enabled: true, owner: cto}
+      MEDIA_FPS_OK: {scope: core, severity: BLOCK, enabled: true, owner: cto}
+      MEDIA_RESOLUTION_OK: {scope: format, severity: BLOCK, enabled: true, owner: cto}
+      ASPECT_NON_UNIFORM_STRETCH: {scope: core, severity: BLOCK, enabled: true, owner: cto, max_ratio_diff_pct: 2.0}
+      AUDIO_LOUDNESS_RANGE: {scope: channel, severity: BLOCK, enabled: true, owner: cmo}
+      AUDIO_TRUE_PEAK: {scope: channel, severity: BLOCK, enabled: true, owner: cmo}
+      AUDIO_DURATION_DRIFT: {scope: core, severity: BLOCK, enabled: true, owner: cto, max_drift_s: 0.15}
+      FREEZE_FULLCLIP: {scope: core, severity: BLOCK, enabled: true, owner: cto, min_duration_s: 1.5, noise_db: "-50dB"}
+      FREEZE_END_MOTION: {scope: format, severity: BLOCK, enabled: true, owner: cto, min_frozen_frames: 5}
+      EMPTY_OR_DIP_FRAME: {scope: core, severity: BLOCK, enabled: true, owner: cto}
+      REDZONE_SAFE_AREA: {scope: platform, severity: BLOCK, enabled: true, owner: cto}
+      FONT_FORBIDDEN_FALLBACK: {scope: channel, severity: BLOCK, enabled: true, owner: cmo}
+      INK_BOX_COLLISION: {scope: channel, severity: BLOCK, enabled: true, owner: cmo}
+      FACE_CIRCLE_PIP: {scope: module, severity: BLOCK, enabled: true, owner: cmo, min_diam_px: 360, min_area_pct: 4.9, max_area_pct: 10.0, min_bottom_clear_pct: 12.0, min_top_clear_pct: 8.0, max_cy_offset_pct: 12.0}
+      FACE_CIRCLE_OPENING: {scope: module, severity: BLOCK, enabled: true, owner: cmo, min_area_pct: 15.0, max_area_pct: 25.0, min_bottom_clear_pct: 10.0, max_cy_offset_pct: 12.0}
+      PRIVACY_30FPS_RISK: {scope: core, severity: BLOCK, enabled: true, owner: cto}
+      SUBTITLE_GAP_BLACKOUT: {scope: core, severity: REVIEW, enabled: false, owner: cmo, max_gap_s: 5.0}
+      CROSS_CHANNEL_BLEED: {scope: channel, severity: BLOCK, enabled: false, owner: cmo}
+      DUPLICATE_ASSET_HASH: {scope: core, severity: REVIEW, enabled: false, owner: cmo}
+      AUDIO_TAIL_CLIP: {scope: core, severity: REVIEW, enabled: false, owner: cmo, tail_rms_block_db: -28.0}
+      LONG_CHAPTERS_MONOTONIC: {scope: format, severity: BLOCK, enabled: true, owner: cto}
+      LONG_CONTINUOUS_AUDIO: {scope: format, severity: BLOCK, enabled: true, owner: cto, max_gap_s: 0.25}
+      LONG_CHUNK_MASTER_SYNC: {scope: format, severity: BLOCK, enabled: true, owner: cto}
+      DETECTOR_FAIL_CLOSED: {scope: core, severity: UNKNOWN, enabled: true, owner: cto}
+  "1.1.0":
+    description: "VQC-1228 hardened ruleset adding RISK1PCT/EP85/EP86/GOLD2027/12STOCKS real defects."
+    inherits: "1.0.0"
+    rules:
+      SUBTITLE_GAP_BLACKOUT: {scope: core, severity: BLOCK, enabled: true, owner: cmo, max_gap_s: 5.0}
+      CROSS_CHANNEL_BLEED: {scope: channel, severity: BLOCK, enabled: true, owner: cmo}
+      DUPLICATE_ASSET_HASH: {scope: core, severity: REVIEW, enabled: true, owner: cmo, max_hamming: 3}
+      AUDIO_TAIL_CLIP: {scope: core, severity: BLOCK, enabled: true, owner: cmo, tail_rms_block_db: -28.0}
+      CAPTION_VARIANT_CONSISTENCY: {scope: channel, severity: REVIEW, enabled: true, owner: cmo}

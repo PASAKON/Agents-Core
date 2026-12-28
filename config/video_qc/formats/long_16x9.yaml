@@ -1,0 +1,26 @@
+format: long_16x9
+display_name: "Landscape Long-Form 16:9"
+queue_lane: long_master
+width: 1920
+height: 1080
+aspect_ratio: 1.7778
+fps: 30.0
+fps_tolerance: 0.5
+fps_allowed: [24.0, 25.0, 30.0, 60.0]
+forbid_stretch_from_other_aspect: true
+max_aspect_stretch_pct: 0.5
+aspect_rel_tol: 0.005
+check_end_motion: false
+check_long_form_chapters: true
+check_continuous_audio_chunks: true
+check_chunk_master_sync: true
+regions:
+  evidence: [0, 0, 1200, 1080]
+  host: [1200, 0, 720, 1080]
+safe_zone:
+  safe_x: [96, 1824]
+  safe_y_top: 54
+  bottom_block_y: [972, 1080]
+  right_rail_block:
+    x_min: 1920
+    y_range: [0, 0]

@@ -1,0 +1,12 @@
+platform: youtube_long
+display_name: "YouTube Long-Form"
+supported_formats: ["long_16x9"]
+redzone:
+  safe_x: [96, 1824]
+  safe_y_top: 54
+  right_rail_block:
+    x_min: 1920
+    y_range: [0, 0]
+  bottom_block_y: [972, 1080]
+require_chapters: true
+min_chapters: 2
