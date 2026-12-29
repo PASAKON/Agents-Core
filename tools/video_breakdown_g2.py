@@ -1419,6 +1419,7 @@ def render_edit_brief_md(
     transitions: dict[int, dict[str, Any]] | None = None,
     asset_matches: dict[int, dict[str, Any]] | None = None,
     shot_palettes: dict[str, Any] | None = None,
+    missing_shots: list[str] | None = None,
 ) -> str:
     """Render EDIT-BRIEF.md strictly from measured facts (zero answer-key or render-script leaks)."""
     dur = float(breakdown.get("duration_s") or 0.0)
@@ -1453,6 +1454,11 @@ def render_edit_brief_md(
         *(
             ["> **REBUILD STATUS: not ready for rebuild** — on-screen text was not measured (`--skip-ocr`). Re-run with OCR before packing for an editor.", ""]
             if text_not_ready
+            else []
+        ),
+        *(
+            [f"> **MISSING SOURCES ({len(missing_shots)} shot(s)):** `{', '.join(missing_shots)}` — no matched picture or video source found.", ""]
+            if missing_shots
             else []
         ),
         f"- **Duration:** `{dur:.3f} s` · **Clock:** `30 fps` · **Shots:** `{n_shots}` (`{len(cuts)}` cuts, avg `{avg_shot:.2f} s/shot`)",
@@ -2020,6 +2026,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         raw_am = sheets_meta.get("asset_matches") or {}
         asset_matches_out = {int(k): v for k, v in raw_am.items() if str(k).isdigit()}
         # V2 PR 1: run recursive video/image/audio source matching when --raw-assets-dir is given.
+        missing_shots_out: list[str] | None = None
         if getattr(args, "raw_assets_dir", None):
             from tools import video_source_match as vsm
             sm_data = vsm.match_sources_for_clip(
@@ -2029,9 +2036,13 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 args.raw_assets_dir,
             )
             _save_json(out / "source_matches.json", sm_data)
+            missing_shots_out = vsm.missing_shot_ids(sm_data)
             for shot in sm_data.get("shots") or []:
                 sid = int(shot["shot_index"])
-                matched = [ly for ly in (shot.get("layers") or []) if ly.get("status") == "matched"]
+                matched = [
+                    ly for ly in (shot.get("layers") or [])
+                    if ly.get("status") == "matched" and ly.get("layer") in ("image", "video")
+                ]
                 if matched and sid not in asset_matches_out:
                     top = sorted(matched, key=lambda x: float(x.get("score") or 0.0), reverse=True)[0]
                     asset_matches_out[sid] = {
@@ -2069,6 +2080,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             transitions=transitions_map_out,
             asset_matches=asset_matches_out if getattr(args, "raw_assets_dir", None) else None,
             shot_palettes=shot_palettes_out,
+            missing_shots=missing_shots_out,
         )
 
         _save_json(out / "breakdown.json", breakdown)

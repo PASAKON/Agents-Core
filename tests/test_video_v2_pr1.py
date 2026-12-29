@@ -231,3 +231,172 @@ def test_skip_ocr_blocks_pack_and_valid_pack_copies_matched_sources(tmp_path: Pa
     assert (pack_ok / "sources" / "voice" / "sub" / "REV3.wav").is_file()
     assert (pack_ok / "source_matches.json").is_file()
     assert (pack_ok / "EDIT-BRIEF.md").is_file()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_review1_p1_keeps_all_matching_pictures_and_late_entry(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    raw = tmp_path / "raw"
+    a = _make_textured_card(raw / "a" / "map.png", w=240, h=200, seed=3)
+    b = _make_textured_card(raw / "b" / "person.png", w=240, h=200, seed=4)
+    c = _make_textured_card(raw / "c" / "late.png", w=220, h=140, seed=5)
+
+    # 3s shot: map & person present all shot; late.png enters at 2.1s (misses 50% mid-frame, caught by 80%!).
+    fdir = tmp_path / "f"
+    fdir.mkdir()
+    for i in range(30):
+        t = i / 10.0
+        fr = np.full((640, 360, 3), 24, dtype=np.uint8)
+        fr[40:240, 60:300] = a
+        fr[380:580, 60:300] = b
+        if t >= 2.0:
+            fr[240:380, 70:290] = c
+        cv2.imwrite(str(fdir / f"f_{i:04d}.png"), fr)
+    clip = tmp_path / "collage.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-y",
+            "-framerate", "10", "-i", str(fdir / "f_%04d.png"),
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-threads", "1", str(clip),
+        ],
+        check=True,
+    )
+    res = vsm.match_sources_for_clip(clip, [], 3.0, raw, include_audio=False)
+    matched_imgs = [
+        ly for ly in res["shots"][0]["layers"]
+        if ly["layer"] == "image" and ly["status"] == "matched"
+    ]
+    rels = {ly["rel_path"] for ly in matched_imgs}
+    assert rels == {"a/map.png", "b/person.png", "c/late.png"}
+    for ly in matched_imgs:
+        assert ly["bbox_norm"] is not None and len(ly["bbox_norm"]) == 4
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_review1_p2_unrelated_dark_clip_never_matched(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    # Dark text card vs unrelated dark circle clip (must NEVER be status='matched'!).
+    f1 = np.full((640, 360, 3), 22, dtype=np.uint8)
+    cv2.putText(f1, "TOO HEAVY", (30, 300), 0, 1.6, (60, 60, 220), 4)
+    p1 = tmp_path / "dark1.png"
+    cv2.imwrite(str(p1), f1)
+    c1 = tmp_path / "dark1.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-loop", "1", "-i", str(p1), "-t", "2",
+         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1", str(c1)],
+        check=True,
+    )
+
+    f2 = np.full((640, 360, 3), 26, dtype=np.uint8)
+    cv2.circle(f2, (180, 150), 60, (200, 160, 40), -1)
+    raw = tmp_path / "rawv"
+    raw.mkdir()
+    p2 = tmp_path / "dark2.png"
+    cv2.imwrite(str(p2), f2)
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-loop", "1", "-i", str(p2), "-t", "2",
+         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1", str(raw / "other.mp4")],
+        check=True,
+    )
+
+    res = vsm.match_sources_for_clip(c1, [], 2.0, raw, include_audio=False)
+    layers = res["shots"][0]["layers"]
+    assert not any(ly["status"] == "matched" for ly in layers)
+    assert vsm.missing_shot_ids(res) == ["S01"]
+    for ly in layers:
+        if ly.get("method") == "gray_l1":
+            assert ly["status"] == "candidate" and ly["score"] is None
+
+
+def test_review1_ten_unrelated_picture_pairs_zero_matches(tmp_path: Path):
+    hits = 0
+    for i in range(10):
+        a = _make_textured_card(tmp_path / f"u{i}_a.png", w=260, h=200, seed=100 + i * 2)
+        b = _make_textured_card(tmp_path / f"u{i}_b.png", w=260, h=200, seed=101 + i * 2)
+        if vsm.match_image_to_frame(a, b)["matched"]:
+            hits += 1
+    assert hits == 0
+
+
+def test_review1_sane_homography_rejects_degenerate_quads():
+    # Non-convex bow-tie quad -> rejected
+    bad_bowtie = np.array([[10, 10], [200, 200], [200, 10], [10, 200]], dtype=np.float32)
+    assert vsm._is_sane_homography_box(bad_bowtie, 200, 200, 360, 640)[0] is False
+    # Off-frame quad -> rejected
+    off = np.array([[500, 500], [700, 500], [700, 700], [500, 700]], dtype=np.float32)
+    assert vsm._is_sane_homography_box(off, 200, 200, 360, 640)[0] is False
+    # Valid centered quad -> accepted
+    good = np.array([[60, 100], [300, 100], [300, 300], [60, 300]], dtype=np.float32)
+    ok, bbox = vsm._is_sane_homography_box(good, 240, 200, 360, 640)
+    assert ok is True and bbox is not None
+
+
+def test_review1_pack_refuses_when_all_shots_missing(tmp_path: Path):
+    bd_dir = tmp_path / "bd"
+    bd_dir.mkdir()
+    (bd_dir / "breakdown.json").write_text(json.dumps({
+        "clip_id": "X",
+        "source_sha256": "0" * 64,
+        "measured_parts": ["cuts", "text"],
+    }), encoding="utf-8")
+    (bd_dir / "onscreen_text.json").write_text(json.dumps({
+        "ready_for_rebuild": True,
+        "rebuild_blockers": [],
+        "items": [],
+    }), encoding="utf-8")
+    (bd_dir / "EDIT-BRIEF.md").write_text("# EDIT-BRIEF\n", encoding="utf-8")
+    (bd_dir / "source_matches.json").write_text(json.dumps({
+        "shots": [{"shot_id": "S01", "layers": [{"layer": "visual", "status": "missing", "file": None, "score": 0.0}]}],
+        "audio_match": {"status": "missing"},
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="no picture or video source matched"):
+        vsm.build_rebuild_pack(bd_dir, tmp_path / "pack")
+
+
+def test_review1_missing_shots_listed_at_top_of_edit_brief():
+    brief = g2.render_edit_brief_md(
+        breakdown={"clip_id": "M1", "duration_s": 4.0, "cuts": [2.0], "source_sha256": "a" * 64, "measured_parts": ["cuts", "text"]},
+        shot_summary_tsv="shot\tstart\n",
+        retention_summary={"retention_source": "none_external", "views": "not measured", "hold_3s": "not measured", "hold_5s": "not measured", "hold_10s": "not measured"},
+        text_status="unverified (EasyOCR)",
+        tuning_note="test",
+        part_minutes={},
+        missing_shots=["S02", "S05"],
+    )
+    top = "\n".join(brief.splitlines()[:10])
+    assert "MISSING SOURCES" in top and "S02, S05" in top
+
+
+@pytest.mark.skipif(
+    not Path("/opt/MoonieXHQ/Assets/MoonieX/video-114-sources").is_dir() or not shutil.which("ffmpeg"),
+    reason="real #114 licensed sources or ffmpeg missing",
+)
+def test_review1_real_114_three_picture_collage(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    src_dir = Path("/opt/MoonieXHQ/Assets/MoonieX/video-114-sources")
+    names = ["elon_musk_2015.jpg", "apollo17_as17-140-21497.jpg", "starship_launch_ift5.jpg"]
+    if not all((src_dir / n).is_file() for n in names):
+        pytest.skip("expected #114 pictures missing")
+
+    raw = tmp_path / "raw_114"
+    raw.mkdir()
+    canvas = np.full((960, 540, 3), 18, dtype=np.uint8)
+    placements = [(20, 20, 240, 240), (280, 20, 240, 240), (90, 320, 360, 520)]
+    for n, (x, y, w, h) in zip(names, placements):
+        p = src_dir / n
+        shutil.copy2(p, raw / n)
+        im = cv2.imread(str(p))
+        canvas[y:y + h, x:x + w] = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA)
+
+    col_png = tmp_path / "collage114.png"
+    cv2.imwrite(str(col_png), canvas)
+    clip = tmp_path / "collage114.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-loop", "1", "-i", str(col_png), "-t", "2",
+         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1", str(clip)],
+        check=True,
+    )
+    res = vsm.match_sources_for_clip(clip, [], 2.0, raw, include_audio=False)
+    matched = {ly["rel_path"] for ly in res["shots"][0]["layers"] if ly["status"] == "matched" and ly["layer"] == "image"}
+    assert matched == set(names)
