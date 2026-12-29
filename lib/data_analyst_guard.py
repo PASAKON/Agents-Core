@@ -20,6 +20,16 @@ FORBIDDEN_SQL_VERBS_RE = re.compile(
     r"\b(CREATE|ALTER|DROP|TRUNCATE|INSERT|UPDATE|DELETE|REPLACE|MERGE|GRANT|REVOKE)\b",
     re.IGNORECASE,
 )
+SQL_CONTEXT_RE = re.compile(
+    r"\b(psql|sqlite3|duckdb|mysql|mariadb|psycopg|sqlalchemy|supabase|sqlcmd|bq|execute(?:many|script)?|cursor\.|read_sql)\b"
+    r"|\.sql\b"
+    r"|^\s*(?:SELECT|WITH|CREATE|ALTER|DROP|TRUNCATE|INSERT|UPDATE|DELETE|REPLACE|MERGE|GRANT|REVOKE)\b"
+    r"|\b(?:INSERT\s+INTO|DELETE\s+FROM|ALTER\s+TABLE|DROP\s+(?:TABLE|INDEX|VIEW|SCHEMA)|"
+    r"CREATE\s+(?:TABLE|INDEX|VIEW|SCHEMA|TRIGGER|FUNCTION)|TRUNCATE(?:\s+TABLE)?|"
+    r"MERGE\s+INTO|REPLACE\s+INTO|UPDATE\s+[\w.\"'`]+\s+SET|GRANT\s+\w+\s+ON|REVOKE\s+\w+\s+ON)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+SHELL_TOOL_NAMES: frozenset[str] = frozenset({"Bash", "run_command"})
 FORBIDDEN_MIGRATION_CMD_RE = re.compile(
     r"\b(prisma\s+migrate|drizzle-kit\s+(?:push|generate|migrate)|supabase\s+(?:db\s+push|migration)|alembic\s+upgrade)\b",
     re.IGNORECASE,
@@ -73,6 +83,10 @@ def enforce_data_analyst_readonly(
 
     tname = (tool_name or "").strip()
     raw_path = (target_path or "").replace("\\", "/").strip()
+    if command_or_sql is not None and not isinstance(command_or_sql, str):
+        raise DataAnalystReadOnlyViolation(
+            f"data_analyst guard failed closed: unreadable command_or_sql ({type(command_or_sql).__name__})"
+        )
     text = (command_or_sql or "").strip()
 
     if raw_path and ".." in raw_path.split("/"):
@@ -114,7 +128,8 @@ def enforce_data_analyst_readonly(
             raise DataAnalystReadOnlyViolation(
                 "data_analyst refused: mutation against CFO finance/ledger table is forbidden"
             )
-        if FORBIDDEN_SQL_VERBS_RE.search(text):
+        is_sql_context = (tname not in SHELL_TOOL_NAMES) or bool(SQL_CONTEXT_RE.search(text))
+        if is_sql_context and FORBIDDEN_SQL_VERBS_RE.search(text):
             raise DataAnalystReadOnlyViolation(
                 "data_analyst refused: SQL DDL/DML statement is forbidden (read-only SELECT only)"
             )
@@ -154,9 +169,14 @@ def check_tool_call(role: str, tool_name: str, tool_input: Mapping[str, Any] | N
     """Return refusal message if blocked, else None."""
     if (role or "").strip().lower() != "data_analyst":
         return None
-    args = tool_input if isinstance(tool_input, Mapping) else {}
+    if not isinstance(tool_input, Mapping):
+        return "data_analyst guard failed closed: unreadable tool_input (must be a mapping)"
+    args = tool_input
+    tname = (tool_name or "").strip()
     target_path = _extract_first(args, _PATH_ARG_KEYS)
     command_or_sql = _extract_first(args, _SQL_ARG_KEYS)
+    if tname in SHELL_TOOL_NAMES and command_or_sql is None:
+        return f"data_analyst guard failed closed: unreadable or missing command for {tname}"
     try:
         enforce_data_analyst_readonly(
             role=role,

@@ -295,10 +295,11 @@ roles:
     level: w
     type: worker
     # [SUPERSEDED 2026-12-29] AUDIT-283133-IMPL: was model: "opus", effort: "xhigh"
-    # (rollback: restore model: "opus" and effort: "xhigh"). Consolidating into
-    # developer + CTO rollout pipe (4-step gate step (i) — keep registered until
-    # steps (i)-(iv) pass; no prod deploy rights).
-    model: "sonnet"
+    # (PR #1352 briefly used model: "sonnet", effort: "high"). Moved to AGY tier
+    # per IRON §59 (Claude runs out last); rollback: restore prior model/effort.
+    # Consolidating into developer + CTO rollout pipe (4-step gate step (i) — keep
+    # registered until steps (i)-(iv) pass; no prod deploy rights).
+    model: "gemini-helium"
     effort: "high"
     can_write_wiki: false
     can_create_task: false
