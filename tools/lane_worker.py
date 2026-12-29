@@ -183,6 +183,7 @@ def _check_origin_branch(task: dict, host_note: str) -> str | None:
     branch = (task.get("branch") or "").strip()
     if not branch:
         return f"{host_note} and no branch recorded to verify on origin"
+    # Ask the task's own project repo: this process stands in Agents-Core, another project's branch is not there.
     cwd = None
     if task.get("project"):
         try:
@@ -412,6 +413,7 @@ def cmd_close(
     if why:
         raise Refused(f"refused: cannot close {task_id}: {why}")
 
+    # Stop the running worker surface FIRST, then update status if unfinished.
     stopper = stop_fn or _stop_worker
     stopper(task, lane)
 

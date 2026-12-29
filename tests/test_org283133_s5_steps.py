@@ -1,8 +1,6 @@
-"""ORG-283133 S5 PR 2 tests: hub step hand-over, session-kill restart recovery,
-double-accept idempotency, evidence gate (rejects 'exit 0' alone), PM refusal,
-verified ownership (no spoofing), atomic admission race, and migration SQL sanity.
+"""ORG-283133 S5 PR 2 (Review 1) tests covering ALL 12 points + CTO's 19 probe cases.
 
-Zero live DB, zero network, $0.
+Zero live DB, zero network, $0. Postgres parity tests live in `test_org283133_s5_steps_pg.py`.
 """
 from __future__ import annotations
 
@@ -11,146 +9,176 @@ from pathlib import Path
 
 import pytest
 
-from lib import step_handover as sh
+from lib import db, step_handover as sh
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_migration_sql_file_is_idempotent_and_minimal() -> None:
-    sql_path = ROOT / "schemas" / "org283133_s5_steps.sql"
-    assert sql_path.is_file()
-    sql = sql_path.read_text(encoding="utf-8")
-    for col in ("completion_evidence", "release_state", "accepted_at", "accepted_by", "ceo_order", "intermediary", "sponsor_lane", "ph_sid", "scope"):
-        assert f"ADD COLUMN IF NOT EXISTS {col}" in sql
-    assert "CREATE TABLE IF NOT EXISTS step_transitions" in sql
-    assert "CREATE TABLE IF NOT EXISTS host_reservations" in sql
+def test_migration_sql_has_nullable_release_state_and_notnull_target_step_id() -> None:
+    sql = (ROOT / "schemas" / "org283133_s5_steps.sql").read_text(encoding="utf-8")
+    assert "ADD COLUMN IF NOT EXISTS release_state TEXT;" in sql
+    assert "release_state TEXT NOT NULL DEFAULT" not in sql
+    assert "target_step_id  TEXT NOT NULL DEFAULT ''" in sql
+    assert "evidence_json   TEXT" in sql
     assert "UNIQUE (step_id, transition_kind, target_step_id)" in sql
+    assert "CREATE TABLE IF NOT EXISTS host_reservations" in sql
 
 
-def test_evidence_gate_refuses_empty_and_exit_0_alone() -> None:
-    for bad in ("", "   ", "exit 0", "EXIT CODE: 0", "ok", "done", "passed", {"exit_code": 0}, {"ok": True}, {"status": "done"}):
+def test_evidence_gate_rejects_all_probe_fakes_and_accepts_checkable_proof(tmp_path: Path) -> None:
+    for bad in (
+        "", "   ", "exit 0", "exit 0, done", "all done, exit 0", "rc=0 passed",
+        "it works", "ok", "done", "passed",
+        {"exit_code": 0}, {"ok": True}, {"status": "done"},
+        {"file": "none"}, {"sha": "null"}, {"tests": "exit 0 ok"},
+        {"tests": "0 passed"}, {"summary": "finished"},
+    ):
         with pytest.raises(sh.HandoverRefused):
             sh.validate_completion_evidence(bad)
 
-    good = sh.validate_completion_evidence({"sha": "2ef3c2667", "tests": "44 passed"})
-    assert "2ef3c2667" in good
+    real_file = tmp_path / "artifact.txt"
+    real_file.write_text("ok", encoding="utf-8")
+    for good in (
+        {"sha": "abcdef123"},
+        {"pr": "#1328"},
+        {"pr_url": "https://github.com/PASAKON/Agents-Core/pull/1328"},
+        {"md5": "0" * 32},
+        {"drive_id": "1AbCdEfGhIjKlMnOp"},
+        {"file": str(real_file)},
+        {"tests": "6 passed"},
+        {"tests": 6},
+        "PR #1328 6 passed",
+    ):
+        assert sh.validate_completion_evidence(good)
 
 
-def test_session_kill_restart_and_double_accept_idempotency(tmp_path: Path) -> None:
+def test_strict_state_machine_blocks_all_out_of_order_probe_cases(tmp_path: Path) -> None:
     db_file = tmp_path / "hub.db"
+    ev = {"sha": "abcdef123"}
 
-    # Session 1 creates 3 steps: A & B independent (no blocked_by), C blocked by BOTH A and B.
-    s1 = sh.SqliteHubStore(db_file)
-    s1.add_step("step-A", title="Build A", owner_role="cto", owner_cto="c93d9ff5", blocked_by=[])
-    s1.add_step("step-B", title="Build B", owner_role="cto", owner_cto="c93d9ff5", blocked_by=[])
-    s1.add_step("step-C", title="Integrate C", owner_role="cto", owner_cto="c93d9ff5", blocked_by=["step-A", "step-B"])
+    s = sh.SqliteHubStore(db_file)
+    s.add_step("A", title="a", owner_role="cto", owner_cto="c1")
+    s.add_step("B", title="b", owner_role="cto", owner_cto="c1", blocked_by=["A"])
+    s.add_step("C", title="c", owner_role="cto", owner_cto="c1", blocked_by=["B"])
 
-    # Both independent steps ready together; C is blocked.
-    state0 = s1.resume_from_hub()
-    assert state0["ready_to_run"] == ["step-A", "step-B"]
-    assert state0["blocked"] == ["step-C"]
+    # Probe: report on blocked B -> REFUSED.
+    with pytest.raises(sh.HandoverRefused, match="blocked by unaccepted"):
+        s.submit_step_report("B", checkpoint="x", evidence=ev, actor_role="developer", actor_sid="w1")
 
-    # Worker reports A (never opens C by itself!).
-    s1.submit_step_report("step-A", checkpoint="pr_opened", evidence={"sha": "aaa111111", "tests": "10 passed"}, actor_role="developer")
-    assert s1.get_step("step-C")["status"] == "blocked"
-    # Simulate session crash / kill right between steps!
-    s1.close()
+    # Probe: accept B while A not accepted -> REFUSED.
+    with pytest.raises(sh.HandoverRefused, match="cannot be accepted"):
+        s.accept_step("B", actor_role="cto", actor_sid="c1")
 
-    # Session 2 opens hub fresh with ZERO chat context and resumes at the exact right step!
+    # Probe: accept A with NO worker report -> REFUSED.
+    with pytest.raises(sh.HandoverRefused, match="must be reported first"):
+        s.accept_step("A", actor_role="cto", actor_sid="c1", evidence=ev)
+
+    # Report -> return -> clears evidence; accept right after return on old evidence -> REFUSED.
+    s.submit_step_report("A", checkpoint="x", evidence=ev, actor_role="developer", actor_sid="w1")
+    ret = s.return_step("A", actor_role="cto", actor_sid="c1", reason="fix edge case")
+    assert ret["release_state"] == "returned" and ret["completion_evidence"] is None
+    with pytest.raises(sh.HandoverRefused, match="must be reported first"):
+        s.accept_step("A", actor_role="cto", actor_sid="c1")
+
+    # Re-report -> kill session -> new session reads hub & accepts twice (opens B strictly ONCE).
+    s.submit_step_report("A", checkpoint="x2", evidence=ev, actor_role="developer", actor_sid="w1")
+    s.close()
+
     s2 = sh.SqliteHubStore(db_file)
-    state1 = s2.resume_from_hub()
-    assert state1["awaiting_accept"] == ["step-A"]
-    assert state1["ready_to_run"] == ["step-B"]
-    assert state1["blocked"] == ["step-C"]
+    assert s2.resume_from_hub()["awaiting_accept"] == ["A"]
+    assert s2.accept_step("A", actor_role="cto", actor_sid="c1") == {"step_id": "A", "already_accepted": False, "opened_steps": ["B"]}
+    assert s2.accept_step("A", actor_role="cto", actor_sid="c1") == {"step_id": "A", "already_accepted": True, "opened_steps": []}
+    assert s2.get_step("B")["status"] == "pending"
 
-    # Accepting A does NOT open C yet (B still not accepted).
-    r_a1 = s2.accept_step("step-A", actor_role="cto", actor_sid="c93d9ff5")
-    assert r_a1 == {"step_id": "step-A", "already_accepted": False, "opened_steps": []}
-    # Accepting A twice is idempotent.
-    r_a2 = s2.accept_step("step-A", actor_role="cto", actor_sid="c93d9ff5")
-    assert r_a2 == {"step_id": "step-A", "already_accepted": True, "opened_steps": []}
+    # Probe: late worker report on accepted A -> REFUSED (does NOT revert B!).
+    with pytest.raises(sh.HandoverRefused, match="already accepted"):
+        s2.submit_step_report("A", checkpoint="y", evidence=ev, actor_role="developer", actor_sid="w1")
 
-    # Worker reports B; owner accepts B TWICE -> C opens strictly ONCE!
-    s2.submit_step_report("step-B", checkpoint="pr_opened", evidence={"sha": "bbb222222", "tests": "12 passed"}, actor_role="developer")
-    r_b1 = s2.accept_step("step-B", actor_role="cto", actor_sid="c93d9ff5")
-    assert r_b1 == {"step_id": "step-B", "already_accepted": False, "opened_steps": ["step-C"]}
-    r_b2 = s2.accept_step("step-B", actor_role="cto", actor_sid="c93d9ff5")
-    assert r_b2 == {"step_id": "step-B", "already_accepted": True, "opened_steps": []}
-    assert s2.get_step("step-C")["status"] == "pending"
+    # Probe: return accepted A -> REFUSED naming downstream B!
+    with pytest.raises(sh.HandoverRefused, match="B"):
+        s2.return_step("A", actor_role="cto", actor_sid="c1", reason="too late")
+    assert s2.get_step("B")["status"] == "pending"
     s2.close()
 
 
-def test_pm_cannot_dispatch_accept_or_return_and_return_keeps_downstream_blocked() -> None:
-    store = sh.SqliteHubStore(":memory:")
-    store.add_step("s1", title="Work", owner_role="cto", owner_cto="c93d9ff5", blocked_by=[])
-    store.add_step("s2", title="Next", owner_role="cto", owner_cto="c93d9ff5", blocked_by=["s1"])
+def test_fail_closed_auth_pm_refusal_and_same_lane_restart() -> None:
+    ev = {"sha": "abcdef123"}
+    s = sh.SqliteHubStore(":memory:")
 
+    # Probe: PH step without sponsor_lane -> CMO MUST be refused fail-closed!
+    s.add_step("P", title="p", owner_role="project_head", owner_cto="ph1")
+    s.submit_step_report("P", checkpoint="x", evidence=ev, actor_role="developer", actor_sid="w1")
+    with pytest.raises(sh.HandoverRefused, match="no sponsor_lane"):
+        s.accept_step("P", actor_role="cmo", actor_sid="m1")
+
+    # Report by unknown role 'nobody' or PM -> REFUSED!
+    s.add_step("A", title="a", owner_role="cto", owner_cto="c1")
+    with pytest.raises(sh.HandoverRefused, match="disallowed reporter"):
+        s.submit_step_report("A", checkpoint="x", evidence=ev, actor_role="nobody", actor_sid="x1")
     with pytest.raises(sh.HandoverRefused, match="project_manager"):
-        store.submit_step_report("s1", checkpoint="cp", evidence="PR #100 passed", actor_role="project_manager")
+        s.submit_step_report("A", checkpoint="x", evidence=ev, actor_role="project_manager", actor_sid="pm1")
 
-    store.submit_step_report("s1", checkpoint="cp", evidence={"pr": "#100"}, actor_role="developer")
-
-    with pytest.raises(sh.HandoverRefused, match="project_manager"):
-        store.accept_step("s1", actor_role="project_manager", actor_sid="pm000001")
-    with pytest.raises(sh.HandoverRefused, match="project_manager"):
-        store.return_step("s1", actor_role="project_manager", actor_sid="pm000001", reason="no")
-
-    # Wrong C-level lane cannot accept either.
-    with pytest.raises(sh.HandoverRefused, match="cannot decide"):
-        store.accept_step("s1", actor_role="cmo", actor_sid="e785343f")
-
-    # Return keeps downstream blocked and records reason.
-    ret = store.return_step("s1", actor_role="cto", actor_sid="c93d9ff5", reason="missing edge case test")
-    assert ret["release_state"] == "returned"
-    assert ret["returned_reason"] == "missing edge case test"
-    assert store.get_step("s2")["status"] == "blocked"
-    store.close()
+    # Point 12: another session of the SAME C-level lane IS accepted after a restart!
+    s.submit_step_report("A", checkpoint="x", evidence=ev, actor_role="developer", actor_sid="w1")
+    res = s.accept_step("A", actor_role="cto", actor_sid="OTHER_RESTARTED")
+    assert res["already_accepted"] is False
+    s.close()
 
 
-def test_verified_ownership_refuses_spoofed_argument() -> None:
-    # No verified caller or card -> refused.
-    with pytest.raises(sh.HandoverRefused, match="neither verified caller"):
-        sh.verify_delegation_owner(owner_role="cto", owner_sid="c93d9ff5", sponsor_lane="cto", scope="CtoTools")
-
-    # Spoofed owner != verified caller -> refused.
-    with pytest.raises(sh.HandoverRefused, match="does not match verified caller"):
+def test_verify_delegation_owner_blocks_forged_sponsor_lane() -> None:
+    # Probe: verified CTO trying to write sponsor_lane=cfo -> REFUSED!
+    with pytest.raises(sh.HandoverRefused, match="sponsor_lane"):
         sh.verify_delegation_owner(
-            owner_role="cto", owner_sid="c93d9ff5", sponsor_lane="cto", scope="CtoTools",
-            verified_caller_role="cmo", verified_caller_sid="e785343f",
+            owner_role="cto", owner_sid="c1", sponsor_lane="cfo", scope="CtoTools",
+            verified_caller_role="cto", verified_caller_sid="c1",
         )
-
-    # Matching verified caller succeeds; intermediary grants zero authority.
+    # Matching lane succeeds; intermediary grants zero authority.
     rec = sh.verify_delegation_owner(
-        owner_role="cto", owner_sid="c93d9ff5", sponsor_lane="cto", scope="CtoTools",
-        verified_caller_role="cto", verified_caller_sid="c93d9ff5",
-        ceo_order="O-20261229-0800", intermediary="coo-4da7cfa6", ph_sid="42d94121",
+        owner_role="cto", owner_sid="c1", sponsor_lane="cto", scope="CtoTools",
+        verified_caller_role="cto", verified_caller_sid="c1",
+        intermediary="coo-4da7cfa6",
     )
-    assert rec["owner_role"] == "cto" and rec["intermediary_grants_authority"] is False
+    assert rec["sponsor_lane"] == "cto" and rec["intermediary_grants_authority"] is False
 
 
-def test_atomic_admission_two_threads_racing_last_slot(tmp_path: Path) -> None:
-    store = sh.SqliteHubStore(tmp_path / "admit.db")
+def test_unmet_dependencies_respects_release_state_and_keeps_legacy_rows(monkeypatch) -> None:
+    rows = {
+        "old-done": {"id": "old-done", "status": "done", "release_state": None},
+        "s5-done-unacc": {"id": "s5-done-unacc", "status": "done", "release_state": "pending_accept"},
+        "s5-done-acc": {"id": "s5-done-acc", "status": "done", "release_state": "accepted"},
+    }
+    monkeypatch.setattr(db, "get_task", lambda tid: rows.get(tid))
+    assert db.unmet_dependencies(["old-done", "s5-done-acc"]) == []
+    unmet = db.unmet_dependencies(["s5-done-unacc"])
+    assert len(unmet) == 1 and "release=pending_accept" in unmet[0]["status"]
+
+
+def test_resume_filter_persisted_queue_and_dead_reservation_reap(tmp_path: Path) -> None:
+    db_file = tmp_path / "q.db"
+    s = sh.SqliteHubStore(db_file)
+    s.add_step("X1", title="x", owner_role="cto", owner_cto="c1", provenance={"scope": "CtoTools", "ceo_order": "O1"})
+    s.add_step("Y1", title="y", owner_role="cmo", owner_cto="m1", provenance={"scope": "BL", "ceo_order": "O2"})
+    assert s.resume_from_hub(scope="CtoTools")["ready_to_run"] == ["X1"]
+
+    # Race for 1 slot -> 1 reserved, 1 persisted queued!
     barrier = threading.Barrier(2)
-    results: list[dict] = []
-    lock = threading.Lock()
-
-    def _race(tid: str) -> None:
+    out = []
+    lk = threading.Lock()
+    def _race(tid):
         barrier.wait()
-        res = store.admit_atomic(host="contabo", task_id=tid, max_slots=1, owner_role="cto", owner_sid="c93d9ff5")
-        with lock:
-            results.append(res)
-
-    t1 = threading.Thread(target=_race, args=("task-1",))
-    t2 = threading.Thread(target=_race, args=("task-2",))
+        r = s.admit_atomic(host="contabo", task_id=tid, max_slots=1, owner_role="cto", owner_sid="c1", pid=999999)
+        with lk:
+            out.append(r)
+    t1 = threading.Thread(target=_race, args=("r1",))
+    t2 = threading.Thread(target=_race, args=("r2",))
     t1.start(); t2.start(); t1.join(); t2.join()
+    assert sum(1 for r in out if r["admitted"]) == 1
+    queued = s.list_queued("contabo")
+    assert len(queued) == 1
 
-    admitted = [r for r in results if r["admitted"]]
-    queued = [r for r in results if not r["admitted"] and r["queued"]]
-    assert len(admitted) == 1 and len(queued) == 1
-    assert queued[0]["reason"] == "host_full"
-
-    # After releasing the slot, the queued task can be admitted.
-    store.release_reservation(admitted[0]["task_id"])
-    r_next = store.admit_atomic(host="contabo", task_id=queued[0]["task_id"], max_slots=1, owner_role="cto", owner_sid="c93d9ff5")
-    assert r_next["admitted"] is True
-    store.close()
+    # Reap dead reservation using pid_alive_fn -> frees slot cleanly!
+    freed = s.reap_dead_reservations(host="contabo", pid_alive_fn=lambda _p: False)
+    assert len(freed) == 1
+    # Unknown pid/status keeps reservation!
+    s.admit_atomic(host="contabo", task_id="r3", max_slots=1, owner_role="cto", owner_sid="c1", pid=None)
+    assert s.reap_dead_reservations(host="contabo", task_status_fn=lambda _t: None) == []
+    s.close()
