@@ -148,7 +148,7 @@ shots:
   # containing that phrase, which is the Wiki Q&A prose ("...อยู่ที่ 1.69
   # คะแนน ซึ่งสะท้อนถึง...") -- a real still further down the page, not the
   # badge -- so the shot showed the news/Q&A/complaint column instead of the
-  # score, and its complaint card leaked FX3090996564 uncensored. Worse: the
+  # score, and its complaint card leaked a third-party reviewer ID uncensored. Worse: the
   # badge's own "1.69" is NOT plain flowed text at all -- it's an
   # odometer-style digit-reel widget (confirmed live 2026-09-23: the DOM
   # holds every digit 0-9 for each position, CSS-scrolled to reveal the
