@@ -394,7 +394,7 @@ def test_every_worker_short_role_round_trips_and_examples_match_ruling():
         else:
             assert f"{full}#a1b (COS) - Test Work" in built
         if short_word not in (full,):
-            assert f"{short_word}#" not in built
+            assert f"{sn.host_prefix('contabo')}{short_word}#" not in built  # "Customer Care#" ends in "Care#"
         parsed = sn.parse_worker_name(built)
         assert parsed is not None, built
         assert parsed["shape"] == "title"
