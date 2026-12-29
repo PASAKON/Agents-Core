@@ -627,13 +627,31 @@ def build_daily_digest(
         "active_video_arms": [],
     }
     if (store_dir / "experiments.jsonl").is_file():
-        from tools import cgo_experiments
+        try:
+            from tools import cgo_experiments
 
-        exp_result = cgo_experiments.reconcile_experiments(
-            store_dir,
-            date_th=date_str,
-            persist=True,
-        )
+            exp_result = cgo_experiments.reconcile_experiments(
+                store_dir,
+                date_th=date_str,
+                persist=True,
+            )
+            bad_lines = list(exp_result.get("bad_lines") or ())
+            if bad_lines:
+                first = bad_lines[0]
+                missing_data.append({
+                    "source": "experiments",
+                    "field": "experiments.jsonl",
+                    "reason": (
+                        f"malformed_lines:{len(bad_lines)} "
+                        f"(first line {first.get('line_no')}: {first.get('reason')}); persist skipped"
+                    ),
+                })
+        except Exception as exc:  # noqa: BLE001 -- never abort 06:30 digest on bad experiments store
+            missing_data.append({
+                "source": "experiments",
+                "field": "experiments.jsonl",
+                "reason": f"{type(exc).__name__}: {exc}",
+            })
 
     digest: dict[str, Any] = {
         "schema_version": "cgo-daily-digest.v1",
@@ -842,14 +860,29 @@ def _refresh_daily_intel(
         doc = cgo_intel_store.export_latest_yaml(store_dir, out_path=latest_path, date_str=date_str)
         # Inject active video experiment arms into latest.yaml when experiments.jsonl exists (#124 PR 3).
         if (store_dir / "experiments.jsonl").is_file():
-            from tools import cgo_experiments
+            try:
+                from tools import cgo_experiments
 
-            arms = cgo_experiments.reconcile_experiments(store_dir, date_th=date_str, persist=False)["active_video_arms"]
-            if arms:
-                doc["active_experiments"] = arms
-                tmp_yaml = latest_path.with_suffix(latest_path.suffix + ".tmp")
-                tmp_yaml.write_text(yaml.safe_dump(dict(doc), allow_unicode=True, sort_keys=False), encoding="utf-8")
-                os.replace(tmp_yaml, latest_path)
+                exp_rec = cgo_experiments.reconcile_experiments(store_dir, date_th=date_str, persist=False)
+                arms = exp_rec["active_video_arms"]
+                if arms:
+                    doc["active_experiments"] = arms
+                    tmp_yaml = latest_path.with_suffix(latest_path.suffix + ".tmp")
+                    tmp_yaml.write_text(yaml.safe_dump(dict(doc), allow_unicode=True, sort_keys=False), encoding="utf-8")
+                    os.replace(tmp_yaml, latest_path)
+                bad_lines = list(exp_rec.get("bad_lines") or ())
+                if bad_lines:
+                    step_statuses["intel_experiments_inject"] = {
+                        "status": "degraded",
+                        "exit_code": 0,
+                        "reason": f"malformed_lines:{len(bad_lines)}",
+                    }
+            except Exception as exc:  # noqa: BLE001 -- never abort latest.yaml export on bad experiments store
+                step_statuses["intel_experiments_inject"] = {
+                    "status": "failed",
+                    "exit_code": None,
+                    "reason": f"{type(exc).__name__}: {exc}",
+                }
         step_statuses["intel_export_latest"] = {
             "status": "ok",
             "exit_code": 0,

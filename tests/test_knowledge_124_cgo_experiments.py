@@ -301,3 +301,154 @@ def test_script_preflight_blocks_k_exp_id_in_caption(tmp_path: Path):
     )
     assert not res.ok
     assert sp.E_CAPTION_INTERNAL_LEAK in {v.code for v in res.violations}
+
+
+def test_bad_line_in_experiments_jsonl_skips_does_not_persist_and_digest_succeeds(tmp_path: Path, monkeypatch: Any):
+    cfg = cgo_daily.load_config(ROOT / "config" / "cgo-daily.yaml")
+    date_str = "2026-12-29"
+    store = tmp_path / "state" / "cgo" / "store"
+    store.mkdir(parents=True)
+    exp_path = store / "experiments.jsonl"
+
+    good_old_unstarted = json.dumps({
+        "exp_id": "K-20261201-001",
+        "lane": "cos",
+        "channel_or_scope": "line_oa",
+        "owner_role": "cos",
+        "status": "draft",
+    }, ensure_ascii=False)
+    bad_json_line = "{not-valid-json"
+    good_due_active = json.dumps({
+        "exp_id": "K-20261222-050",
+        "lane": "cmo",
+        "channel_or_scope": "black_liquidity",
+        "owner_role": "cgo",
+        "pass_bar_expr": "views_d3 >= 1000",
+        "start_date_th": "2026-12-22",
+        "eval_date_th": "2026-12-29",
+        "status": "active",
+    }, ensure_ascii=False)
+    raw_content = "\n".join([good_old_unstarted, bad_json_line, good_due_active]) + "\n"
+    exp_path.write_text(raw_content, encoding="utf-8")
+    before_bytes = exp_path.read_bytes()
+
+    # 1. load_experiments skips bad line and returns the 2 valid rows
+    rows, bad = ce.load_experiments_with_errors(store)
+    assert [r["exp_id"] for r in rows] == ["K-20261201-001", "K-20261222-050"]
+    assert len(bad) == 1 and bad[0]["line_no"] == 2
+    assert len(ce.load_experiments(store)) == 2
+
+    # 2. reconcile must report bad line and NOT persist (even though K-20261201-001 hits 14d TTL!)
+    rec = ce.reconcile_experiments(store, date_th=date_str, persist=True)
+    assert rec["bad_line_count"] == 1
+    assert rec["persist_skipped"] is True
+    assert [x["exp_id"] for x in rec["exp_due"]] == ["K-20261222-050"]
+    assert exp_path.read_bytes() == before_bytes
+
+    # 3. upsert refuses to drop malformed lines silently
+    with pytest.raises(ValueError, match="malformed line"):
+        ce.upsert_experiment(store, {"exp_id": "K-20261229-099", "status": "draft"})
+    assert exp_path.read_bytes() == before_bytes
+
+    # 4. build_daily_digest still completes, reports missing_data row, and leaves file bytes unchanged
+    digest = cgo_daily.build_daily_digest(date_str=date_str, cfg=cfg, root=tmp_path)
+    assert [x["exp_id"] for x in digest["exp_due"]] == ["K-20261222-050"]
+    exp_missing = [m for m in digest["missing_data"] if m["source"] == "experiments" and m["field"] == "experiments.jsonl"]
+    assert len(exp_missing) == 1
+    assert "malformed_lines:1" in exp_missing[0]["reason"]
+    assert exp_path.read_bytes() == before_bytes
+
+    # 5. Even if reconcile_experiments raises unexpectedly, both call sites in cgo_daily keep going
+    _write_json(tmp_path / "state" / "cgo" / "bl" / f"pull-{date_str}.json", {
+        "pull_date": date_str,
+        "videos": [{"video_id": "v_ok", "post_time_utc": "2026-12-26T10:00:00Z", "views": 900}],
+    })
+
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("boom_corrupt_store")
+
+    monkeypatch.setattr(ce, "reconcile_experiments", _boom)
+
+    def fake_run(cmd: list[str], *, timeout: float) -> Any:
+        return SimpleNamespace(returncode=0 if "black_liquidity" in cmd else 1, stdout="", stderr="")
+
+    digest_boom = cgo_daily.run_pull_pipeline(
+        date_str=date_str,
+        cfg=cfg,
+        root=tmp_path,
+        run_cmd=fake_run,
+        now=datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc),
+    )
+    assert digest_boom["step_statuses"]["intel_export_latest"]["status"] == "ok"
+    assert digest_boom["step_statuses"]["intel_experiments_inject"]["status"] == "failed"
+    assert any(
+        m["source"] == "experiments" and m["field"] == "experiments.jsonl" and "boom_corrupt_store" in m["reason"]
+        for m in digest_boom["missing_data"]
+    )
+    assert (tmp_path / "state" / "cgo" / "daily-intel" / "latest.yaml").is_file()
+
+
+def test_sync_postgres_issues_no_create_and_reports_missing_table():
+    executed: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _FakeConn:
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            executed.append((sql, params))
+
+    sample = ce.normalize_experiment({
+        "exp_id": "K-20261229-001",
+        "lane": "cmo",
+        "channel_or_scope": "black_liquidity",
+        "owner_role": "cgo",
+        "pass_bar_expr": "views_d3 >= 1000",
+        "status": "active",
+    })
+    res = ce.sync_postgres([sample], conn=_FakeConn())
+    assert res == {"experiments_synced": 1}
+    assert len(executed) == 1
+    sql_text = executed[0][0]
+    assert sql_text.lstrip().upper().startswith("INSERT INTO CGO_EXPERIMENTS")
+    assert "CREATE" not in sql_text.upper()
+    assert "ALTER" not in sql_text.upper()
+    assert "DROP" not in sql_text.upper()
+
+    class UndefinedTable(Exception):
+        pass
+
+    class _MissingTableConn:
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+            raise UndefinedTable('relation "cgo_experiments" does not exist')
+
+    with pytest.raises(RuntimeError, match=r"schemas/cgo_experiments_124\.sql"):
+        ce.sync_postgres([sample], conn=_MissingTableConn())
+
+
+def test_sync_db_without_org_db_url_fails_loudly(tmp_path: Path, monkeypatch: Any, capsys: Any):
+    monkeypatch.delenv("ORG_DB_URL", raising=False)
+    store = tmp_path / "store"
+    exp_json = tmp_path / "exp.json"
+    _write_json(exp_json, {"exp_id": "K-20261229-002", "lane": "cmo", "status": "draft"})
+
+    # Direct call fails loudly
+    with pytest.raises(RuntimeError, match="ORG_DB_URL"):
+        ce.upsert_experiment(store, {"exp_id": "K-20261229-002"}, sync_db=True)
+
+    # CLI upsert --sync-db returns non-zero with ORG_DB_URL error
+    rc_upsert = ce.main(["upsert", "--file", str(exp_json), "--store-dir", str(store), "--sync-db"])
+    assert rc_upsert != 0
+    assert "ORG_DB_URL" in capsys.readouterr().err
+
+    # Seed offline first, then verify activate/status --sync-db also fail loudly without ORG_DB_URL
+    assert ce.main(["upsert", "--file", str(exp_json), "--store-dir", str(store)]) == 0
+    rc_act = ce.main([
+        "activate", "K-20261229-002",
+        "--pass-bar", "views >= 100",
+        "--store-dir", str(store),
+        "--sync-db",
+    ])
+    assert rc_act != 0
+    assert "ORG_DB_URL" in capsys.readouterr().err
+
+    rc_st = ce.main(["status", "K-20261229-002", "archived", "--store-dir", str(store), "--sync-db"])
+    assert rc_st != 0
+    assert "ORG_DB_URL" in capsys.readouterr().err

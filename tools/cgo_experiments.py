@@ -202,20 +202,31 @@ def experiments_path(store_dir: Path = DEFAULT_STORE_DIR) -> Path:
     return Path(store_dir) / EXPERIMENTS_FILENAME
 
 
-def load_experiments(store_dir: Path = DEFAULT_STORE_DIR) -> list[dict[str, Any]]:
+def load_experiments_with_errors(store_dir: Path = DEFAULT_STORE_DIR) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load valid experiment rows and report any malformed JSON/schema lines without raising."""
     path = experiments_path(store_dir)
     if not path.is_file():
-        return []
+        return [], []
     out: list[dict[str, Any]] = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    bad_lines: list[dict[str, Any]] = []
+    for line_no, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw.strip()
         if not line:
             continue
-        obj = json.loads(line)
-        if isinstance(obj, dict):
+        try:
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                raise ValueError("expected JSON object")
             out.append(normalize_experiment(obj))
+        except (ValueError, TypeError) as exc:
+            bad_lines.append({"line_no": line_no, "reason": f"{type(exc).__name__}: {exc}"})
     out.sort(key=lambda r: r["exp_id"])
-    return out
+    return out, bad_lines
+
+
+def load_experiments(store_dir: Path = DEFAULT_STORE_DIR) -> list[dict[str, Any]]:
+    rows, _bad = load_experiments_with_errors(store_dir)
+    return rows
 
 
 def save_experiments(store_dir: Path, rows: Iterable[Mapping[str, Any]]) -> Path:
@@ -233,15 +244,35 @@ def save_experiments(store_dir: Path, rows: Iterable[Mapping[str, Any]]) -> Path
     return path
 
 
+def _require_db_url() -> str:
+    url = os.environ.get("ORG_DB_URL", "").strip()
+    if not url:
+        raise RuntimeError("ORG_DB_URL is required when --sync-db is specified")
+    return url
+
+
+def _guard_no_bad_lines(store_dir: Path, bad_lines: list[dict[str, Any]]) -> None:
+    if bad_lines:
+        first = bad_lines[0]
+        raise ValueError(
+            f"refusing to overwrite {experiments_path(store_dir)}: "
+            f"{len(bad_lines)} malformed line(s) (first at line {first['line_no']}: {first['reason']})"
+        )
+
+
 def upsert_experiment(store_dir: Path, data: Mapping[str, Any], *, sync_db: bool = False) -> dict[str, Any]:
-    rows = {r["exp_id"]: r for r in load_experiments(store_dir)}
+    if sync_db:
+        _require_db_url()
+    loaded, bad_lines = load_experiments_with_errors(store_dir)
+    _guard_no_bad_lines(store_dir, bad_lines)
+    rows = {r["exp_id"]: r for r in loaded}
     exp_id = validate_exp_id(str(data.get("exp_id") or ""))
     merged = dict(rows.get(exp_id) or {})
     merged.update(data)
     norm = normalize_experiment(merged)
     rows[exp_id] = norm
     save_experiments(store_dir, rows.values())
-    if sync_db and os.environ.get("ORG_DB_URL"):
+    if sync_db:
         sync_postgres([norm])
     return norm
 
@@ -258,7 +289,11 @@ def set_experiment_status(
     evidence_path: str | None = None,
     sync_db: bool = False,
 ) -> dict[str, Any]:
-    rows = {r["exp_id"]: r for r in load_experiments(store_dir)}
+    if sync_db:
+        _require_db_url()
+    loaded, bad_lines = load_experiments_with_errors(store_dir)
+    _guard_no_bad_lines(store_dir, bad_lines)
+    rows = {r["exp_id"]: r for r in loaded}
     eid = validate_exp_id(exp_id)
     if eid not in rows:
         raise KeyError(f"unknown exp_id: {eid}")
@@ -276,7 +311,7 @@ def set_experiment_status(
     norm = normalize_experiment(rec)
     rows[eid] = norm
     save_experiments(store_dir, rows.values())
-    if sync_db and os.environ.get("ORG_DB_URL"):
+    if sync_db:
         sync_postgres([norm])
     return norm
 
@@ -375,7 +410,7 @@ def reconcile_experiments(
     if today is None:
         raise ValueError(f"invalid date_th: {eff_date_str!r}")
 
-    rows = load_experiments(store_dir)
+    rows, bad_lines = load_experiments_with_errors(store_dir)
     if not rows:
         return {
             "date_th": eff_date_str,
@@ -384,6 +419,9 @@ def reconcile_experiments(
             "auto_archived": [],
             "evergreen_shielded": [],
             "active_video_arms": [],
+            "bad_lines": bad_lines,
+            "bad_line_count": len(bad_lines),
+            "persist_skipped": bool(bad_lines),
         }
 
     metrics_map = content_metrics_by_exp if content_metrics_by_exp is not None else collect_exp_content_metrics(store_dir)
@@ -505,8 +543,15 @@ def reconcile_experiments(
                 "status": rec["status"],
             })
 
+    persist_skipped = False
     if mutated and persist:
-        save_experiments(store_dir, rows)
+        if bad_lines:
+            # Never overwrite experiments.jsonl while malformed lines are present.
+            persist_skipped = True
+        else:
+            save_experiments(store_dir, rows)
+    elif bad_lines:
+        persist_skipped = True
 
     return {
         "date_th": eff_date_str,
@@ -515,29 +560,52 @@ def reconcile_experiments(
         "auto_archived": auto_archived,
         "evergreen_shielded": evergreen_shielded,
         "active_video_arms": active_video_arms,
+        "bad_lines": bad_lines,
+        "bad_line_count": len(bad_lines),
+        "persist_skipped": persist_skipped,
     }
 
 
-def sync_postgres(rows: Iterable[Mapping[str, Any]]) -> dict[str, int]:
-    """Idempotently sync rows into Postgres Hub (`ORG_DB_URL`). Never called in offline mode."""
-    from lib import db
+def _is_missing_table_error(exc: Exception) -> bool:
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    if "undefinedtable" in name:
+        return True
+    if "cgo_experiments" in msg and ("does not exist" in msg or "no such table" in msg or "undefined table" in msg):
+        return True
+    return False
 
-    ddl = SCHEMA_PATH.read_text(encoding="utf-8")
+
+def sync_postgres(rows: Iterable[Mapping[str, Any]], *, conn: Any | None = None) -> dict[str, int]:
+    """Idempotently upsert rows into Postgres Hub (`ORG_DB_URL`). Never runs DDL / CREATE TABLE."""
     items = [normalize_experiment(r) for r in rows]
     cols_sql = ", ".join(COLUMNS)
     placeholders = ", ".join("?" for _ in COLUMNS)
     updates = ", ".join(f"{c}=EXCLUDED.{c}" for c in COLUMNS if c != "exp_id")
-    with db.get_conn() as conn:
-        for stmt in ddl.split(";"):
-            s = stmt.strip()
-            if s:
-                conn.execute(s)
-        for item in items:
-            conn.execute(
-                f"INSERT INTO cgo_experiments ({cols_sql}) VALUES ({placeholders}) "
-                f"ON CONFLICT (exp_id) DO UPDATE SET {updates}",
-                tuple(item[c] for c in COLUMNS),
-            )
+    sql = (
+        f"INSERT INTO cgo_experiments ({cols_sql}) VALUES ({placeholders}) "
+        f"ON CONFLICT (exp_id) DO UPDATE SET {updates}"
+    )
+
+    def _run_with(active_conn: Any) -> None:
+        try:
+            for item in items:
+                active_conn.execute(sql, tuple(item[c] for c in COLUMNS))
+        except Exception as exc:
+            if _is_missing_table_error(exc):
+                raise RuntimeError(
+                    "table cgo_experiments is missing; apply schemas/cgo_experiments_124.sql via a CEO card first"
+                ) from exc
+            raise
+
+    if conn is not None:
+        _run_with(conn)
+    else:
+        _require_db_url()
+        from lib import db
+
+        with db.get_conn() as db_conn:
+            _run_with(db_conn)
     return {"experiments_synced": len(items)}
 
 
@@ -581,37 +649,41 @@ def main(argv: list[str] | None = None) -> int:
     pe.add_argument("--store-dir", type=Path, default=DEFAULT_STORE_DIR)
 
     args = ap.parse_args(argv)
-    if args.command == "upsert":
-        data = json.loads(args.file.read_text(encoding="utf-8"))
-        out: Any = upsert_experiment(args.store_dir, data, sync_db=args.sync_db)
-    elif args.command == "activate":
-        out = set_experiment_status(
-            args.store_dir,
-            args.exp_id,
-            "active",
-            date_th=args.date,
-            pass_bar_expr=args.pass_bar,
-            start_date_th=args.start_date or args.date,
-            eval_date_th=args.eval_date,
-            sync_db=args.sync_db,
-        )
-    elif args.command == "status":
-        out = set_experiment_status(
-            args.store_dir,
-            args.exp_id,
-            args.new_status,
-            date_th=args.date,
-            evidence_path=args.evidence,
-            sync_db=args.sync_db,
-        )
-    elif args.command == "list":
-        rows = load_experiments(args.store_dir)
-        out = [r for r in rows if args.status is None or r["status"] == args.status]
-    elif args.command == "due":
-        out = reconcile_experiments(args.store_dir, date_th=args.date, persist=not args.no_persist)
-    else:
-        res = reconcile_experiments(args.store_dir, date_th=args.date, persist=False)
-        out = res["active_video_arms"]
+    try:
+        if args.command == "upsert":
+            data = json.loads(args.file.read_text(encoding="utf-8"))
+            out: Any = upsert_experiment(args.store_dir, data, sync_db=args.sync_db)
+        elif args.command == "activate":
+            out = set_experiment_status(
+                args.store_dir,
+                args.exp_id,
+                "active",
+                date_th=args.date,
+                pass_bar_expr=args.pass_bar,
+                start_date_th=args.start_date or args.date,
+                eval_date_th=args.eval_date,
+                sync_db=args.sync_db,
+            )
+        elif args.command == "status":
+            out = set_experiment_status(
+                args.store_dir,
+                args.exp_id,
+                args.new_status,
+                date_th=args.date,
+                evidence_path=args.evidence,
+                sync_db=args.sync_db,
+            )
+        elif args.command == "list":
+            rows = load_experiments(args.store_dir)
+            out = [r for r in rows if args.status is None or r["status"] == args.status]
+        elif args.command == "due":
+            out = reconcile_experiments(args.store_dir, date_th=args.date, persist=not args.no_persist)
+        else:
+            res = reconcile_experiments(args.store_dir, date_th=args.date, persist=False)
+            out = res["active_video_arms"]
+    except (RuntimeError, ValueError, KeyError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
