@@ -88,6 +88,7 @@ def test_status_handoff_atomic_live_only(monkeypatch, tmp_path, host, dry_run):
     monkeypatch.setattr(ds, 'STATE', tmp_path / 'state')
     monkeypatch.setattr(ds, 'plan', lambda _: [dict(name='fake', argv=['fake'])])
     monkeypatch.setattr(ds, 'run_action', lambda *args: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(ds, 'm4_report', lambda **kw: 0)  # it writes a letter; test_disk_steward_m4 covers it
     monkeypatch.setattr(ds, 'push_tick', Mock())
     target = ds.STATE / f'steward-{host}.json'
     replacements = []
