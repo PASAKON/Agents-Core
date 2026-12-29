@@ -457,6 +457,15 @@ def cmd_archive(args: argparse.Namespace) -> int:
 
     append_archive_log(uploaded_rows)
     print(f"[episode_kit] SUCCESS: {len(uploaded_rows)} objects uploaded & MD5-verified by Drive ID (Edit Kit={sub_ids['Edit Kit']}).")
+    core_root = str(Path(__file__).resolve().parents[1])
+    if core_root not in sys.path:       # run as a script, sys.path holds tools/ and not the repo
+        sys.path.insert(0, core_root)
+    from tools import drive_privacy
+    seen = [drive_privacy.check(d, row["drive_id"])["audience"] for row in uploaded_rows]
+    counts = {word: seen.count(word) for word in sorted(set(seen))}
+    print(f"[episode_kit] WHO CAN OPEN THESE FILES: {counts}")
+    if set(seen) - {drive_privacy.OWNER}:
+        print("[episode_kit] NOT PRIVATE: do not report these files as private (tools/drive_privacy.py).")
 
     # Check every target before removing any.
     verified = packed_md5 | {row["md5"] for row in uploaded_rows}

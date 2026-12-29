@@ -168,3 +168,19 @@ def test_split_spec_keeps_a_windows_drive_letter() -> None:
     assert ek.split_spec(r"C:\ep\a.mp4:b.mp4") == (r"C:\ep\a.mp4", "b.mp4")
     assert ek.split_spec("/x/a.mp4:b.mp4") == ("/x/a.mp4", "b.mp4")
     assert ek.split_spec("/x/a.mp4") == ("/x/a.mp4", "a.mp4")
+
+
+@pytest.mark.parametrize("kinds, warned", [(["user"], False), (["user", "anyone"], True), (None, True)])
+def test_archive_says_when_the_files_are_not_private(tmp_path, drive, monkeypatch, capsys, kinds, warned):
+    plain = drive.api
+
+    def api(url, params=None):
+        got = plain(url, params)
+        if "permissions" in (params or {}).get("fields", "") and kinds is not None:
+            got["shared"] = len(kinds) > 1
+            got["permissions"] = [{"type": k, "role": "owner" if k == "user" else "writer"} for k in kinds]
+        return got
+
+    monkeypatch.setattr(drive, "api", api)
+    assert archive(work_folder(tmp_path)) == 0
+    assert ("NOT PRIVATE" in capsys.readouterr().out) is warned
