@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch COS advisor-outbox for files to push to MoonieX-Advisor-Bridge
+
+[Path]
+DirectoryNotEmpty=/opt/MoonieXHQ/Projects/MoonieX/SomPong/work/advisor-outbox
+MakeDirectory=no
+Unit=org-advisor-bridge-outbox.service
+
+[Install]
+WantedBy=multi-user.target
