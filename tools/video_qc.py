@@ -1419,6 +1419,46 @@ def extract_human_voice_texts(
     }
 
 
+def _layer_text_entries(timeline: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Every string the renderer draws from ``layers[]`` (text, label, title ...)."""
+    layers = timeline.get("layers") if isinstance(timeline, dict) else None
+    return _extract_text_entries(layers, field_path="layers") if isinstance(layers, list) else []
+
+
+def _span(obj: dict[str, Any]) -> tuple[float, float] | None:
+    for a, b in (("t_start", "t_end"), ("start", "end"), ("start_s", "end_s")):
+        s0, s1 = _parse_float_opt(obj.get(a)), _parse_float_opt(obj.get(b))
+        if s0 is not None and s1 is not None:
+            return s0, s1
+    return None
+
+
+def _layer_texts_not_listed(timeline: dict[str, Any]) -> list[str]:
+    """Layer texts that ``on_screen_texts[]`` does not list with the same words at the same time."""
+    listed = timeline.get("on_screen_texts")
+    if not isinstance(listed, list):
+        return []
+    have: dict[str, list[tuple[float, float] | None]] = {}
+    for item in listed:
+        span = _span(item) if isinstance(item, dict) else None
+        for e in _extract_text_entries(item, in_text_container=True):
+            have.setdefault(e["text"], []).append(span)
+    missing: list[str] = []
+    for idx, layer in enumerate(timeline.get("layers") or []):
+        if not isinstance(layer, dict) or not isinstance(layer.get("text"), str):
+            continue
+        text, span = layer["text"].strip(), _span(layer)
+        if not _has_meaningful_text(text):
+            continue
+        ok = any(
+            span is None or got is None or min(span[1], got[1]) > max(span[0], got[0])
+            for got in have.get(text, [])
+        )
+        if not ok:
+            missing.append(f"layers[{idx}] {text[:60]!r}")
+    return missing
+
+
 def _check_manifest_shot_coverage(
     timeline: dict[str, Any],
     linked_entries: list[dict[str, Any]],
@@ -1577,6 +1617,23 @@ def check_human_voice_text_gate(
                 version,
             ))
 
+    # The list the checks read must name every text the renderer draws (VQC-1228: a removed entry passed).
+    unlisted = _layer_texts_not_listed(timeline) if isinstance(timeline, dict) else []
+    if unlisted:
+        findings.append(make_finding(
+            result="BLOCK",
+            rule_id="HUMAN_VOICE_TEXT_GATE",
+            version=version,
+            scope="core",
+            shot_or_layer="on_screen_texts",
+            time_range=None,
+            expected="every layers[].text is in on_screen_texts[] with the same words at the same time",
+            actual=f"{len(unlisted)} drawn text(s) not listed: " + "; ".join(unlisted[:3]),
+            method="layer_text_parity",
+            owner="cmo",
+            fix_action="Export on_screen_texts[] from the same layers the renderer draws.",
+        ))
+
     glyphs = [str(g) for g in (sp_cfg.get("social_banned_glyphs") or list(SOCIAL_GLYPH_HINTS.keys()))]
     ai_phrases = [str(p) for p in (sp_cfg.get("global_banned_ai_phrases") or []) if str(p)]
     ai_regexes = [str(r) for r in (sp_cfg.get("global_banned_ai_regex") or []) if str(r)]
@@ -1588,6 +1645,8 @@ def check_human_voice_text_gate(
     for entry in buckets["on_screen_entries"]:
         targets.append((entry["path"], entry["text"], spoken_pronouns, forbid_public_links_and_codes))
     for entry in buckets["subtitle_entries"]:
+        targets.append((entry["path"], entry["text"], spoken_pronouns, forbid_public_links_and_codes))
+    for entry in _layer_text_entries(timeline):
         targets.append((entry["path"], entry["text"], spoken_pronouns, forbid_public_links_and_codes))
     for txt in buckets["spoken"]:
         targets.append(("script", txt, spoken_pronouns, forbid_public_links_and_codes))
