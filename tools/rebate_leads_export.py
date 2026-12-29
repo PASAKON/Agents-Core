@@ -635,7 +635,19 @@ def _scan_line_care(
         if t is not None and (last_ts is None or t > last_ts):
             last_ts = t
 
-    st = _source_status(last_ts, end_utc=end_utc, stale_after_h=stale_after_h, err=None)
+    gen_ts = _parse_ts_utc(sanity.get("generated")) if sanity is not None else None
+    if gen_ts is not None:
+        gen_age_h = (end_utc - gen_ts).total_seconds() / 3600.0
+        if gen_age_h <= stale_after_h:
+            st = {"status": "ok", "last_ts_utc": _iso_utc(last_ts)}
+        else:
+            st = {
+                "status": "stale",
+                "last_ts_utc": _iso_utc(last_ts),
+                "note": f"collector_older_than_{int(stale_after_h)}h",
+            }
+    else:
+        st = _source_status(last_ts, end_utc=end_utc, stale_after_h=stale_after_h, err=None)
     st["open_handoffs"] = open_esc
     if sanity is not None:
         st["counts_sanity"] = sanity

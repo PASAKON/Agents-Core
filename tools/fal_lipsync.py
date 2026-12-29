@@ -36,6 +36,7 @@ import datetime as dt
 import fcntl
 import http.client
 import json
+import math
 import os
 import re
 import struct
@@ -260,13 +261,14 @@ def load_job(job_path: Path) -> dict:
         seen.add(name)
         audio_path = _media_file(c.get("audio_file"), f"call {i} audio_file", AUDIO_TYPES, MAX_AUDIO)
         seconds = audio_seconds(audio_path)
+        billed_seconds = math.ceil(seconds)
         body: dict = {} if model in (V2_PRO, V3) else {"model": model}  # these two endpoints take no model field
         if "sync_mode" in c:
             sm = c["sync_mode"]
             if not isinstance(sm, str) or sm not in SYNC_MODES:
                 raise JobError(f"call {i}: sync_mode must be one of {sorted(SYNC_MODES)}")
             body["sync_mode"] = sm
-        out.append({"name": name, "audio": audio_path, "seconds": seconds, "body": body})
+        out.append({"name": name, "audio": audio_path, "seconds": seconds, "billed_seconds": billed_seconds, "body": body})
     return {"model": model, "price": PRICES[model], "video": video_path, "out_dir": out_dir, "calls": out}
 
 
@@ -481,13 +483,14 @@ def main(argv: list[str] | None = None) -> int:
                 skipped += 1
                 print(f"skip {name}: {have[0].name} exists", flush=True)
                 continue
-            cost = c["seconds"] * price
+            billed_sec = int(c.get("billed_seconds", math.ceil(c["seconds"])))
+            cost = billed_sec * price
             if spent + cost > a.max_usd + 1e-12:
                 print(f"STOP before {name}: ${spent + cost:.4f} would pass the cap ${a.max_usd:g}", flush=True)
                 return EXIT_CAP
             spent += cost
             if a.dry_run:
-                print(f"dry run: {name} {c['seconds']:.2f} s ${cost:.4f}, total ${spent:.4f}", flush=True)
+                print(f"dry run: {name} {c['seconds']:.2f} s ({billed_sec} s billed) ${cost:.4f}, total ${spent:.4f}", flush=True)
                 continue
             try:
                 spend_res = _open_spend_reservation(cost, episode_id=job_path.stem)
@@ -495,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"spend gate refused {name}: {exc}", flush=True)
                 return EXIT_CAP
             write_row(lf, {"what": "attempt", "name": name, "model": model, "seconds": round(c["seconds"], 3),
-                           "usd": round(cost, 6)})
+                           "billed_seconds": billed_sec, "usd": round(cost, 6)})
             called_api = False
             try:
                 if video_path not in uploaded:
@@ -539,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
             write_row(lf, {"what": "result", "name": name, "ok": True, "request_id": rid})
             saved += 1
             server_errors = 0
-            print(f"saved {video_out.name}: {c['seconds']:.2f} s ${cost:.4f}, request {rid}", flush=True)
+            print(f"saved {video_out.name}: {c['seconds']:.2f} s ({billed_sec} s billed) ${cost:.4f}, request {rid}", flush=True)
     finally:
         print(f"done: {saved} saved, {skipped} skipped, {fails} failed; job ${spent:.4f} of cap "
               f"${a.max_usd:g}{' (dry run)' if a.dry_run else ''}; ledger {led}", flush=True)

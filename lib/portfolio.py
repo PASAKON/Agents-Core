@@ -1370,10 +1370,21 @@ def order_take(words, channel, *, actor, project_id=None, due_at=None, due_set_b
     if not re.fullmatch(r"(?:sompong:\d+|coo:[0-9]{1,6}|chat:[a-z_]+-[A-Za-z0-9-]+)", channel):
         raise PortfolioError("channel must be sompong:<n>, coo:<n> or chat:<role>-<session>")
     _schedule("finite", due_at, due_set_by, None)
-    oid = order_id or "O-" + now.astimezone(BKK).strftime("%Y%m%d-%H%M-") + secrets.token_hex(2)
     with _tx(conn) as c:
         if project_id:
             _project(c, project_id, lock=True)
+        if order_id:
+            oid = order_id
+        else:
+            prefix = "O-" + now.astimezone(BKK).strftime("%Y%m%d-%H%M-")
+            oid = None
+            for _ in range(20):
+                cand = prefix + secrets.token_hex(2)
+                if c.execute("SELECT 1 FROM orders WHERE id = ?", (cand,)).fetchone() is None:
+                    oid = cand
+                    break
+            if oid is None:
+                raise PortfolioError("could not allocate unique order id after 20 tries")
         c.execute("INSERT INTO orders (id, words, channel, taken_by, taken_at, project_id, due_at, due_set_by)"
                   " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                   (oid, words, channel, actor, now, project_id, due_at, due_set_by))

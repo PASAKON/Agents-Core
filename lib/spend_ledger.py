@@ -498,6 +498,73 @@ class _BaseSpendLedger:
                     f"cannot settle spend_id {spend_id!r} in status {row['status']!r} (must be 'reserved')"
                 )
 
+    def settle_orphan(
+        self,
+        spend_id: str,
+        settled_amount: float,
+        *,
+        reason: str,
+        set_by: str = "cli:settle-orphan",
+        result: str | None = None,
+        cause: str | None = None,
+        now: dt.datetime | None = None,
+    ) -> dict[str, Any]:
+        """Settle a stuck 'reserved' row from a killed run with an audit reason (never deletes)."""
+        if settled_amount < 0:
+            raise SpendRuleError("settled_amount must be >= 0")
+        clean_reason = " ".join(str(reason or "").split()).strip()
+        if not clean_reason:
+            raise SpendRuleError("reason is required for settle_orphan")
+        if result is not None and result not in RESULTS:
+            raise SpendRuleError(f"invalid result {result!r}")
+        if cause is not None and cause not in CAUSES:
+            raise SpendRuleError(f"invalid cause {cause!r}")
+        if result == "rejected" and not cause:
+            raise SpendRuleError(f"rejected requires a valid cause from {sorted(CAUSES)}")
+        eff_set_by = " ".join(str(set_by or "cli:settle-orphan").split()).strip() or "cli:settle-orphan"
+        audit_actor = f"{eff_set_by} | orphan_reason={clean_reason[:200]}"
+        ts = now or dt.datetime.now(dt.timezone.utc)
+        ts_iso = _iso_utc(ts)
+        with self._write_conn() as conn:
+            row = conn.execute(
+                "SELECT status, reserved_amount, reserved_by FROM spend_entries WHERE spend_id=?",
+                (spend_id,),
+            ).fetchone()
+            if row is None:
+                raise SpendRuleError(f"unknown spend_id {spend_id!r}")
+            if row["status"] != "reserved":
+                raise SpendRuleError(
+                    f"cannot settle orphan spend_id {spend_id!r} in status {row['status']!r} (must be 'reserved')"
+                )
+            if result in ("used", "rejected") and eff_set_by == str(row["reserved_by"]).strip():
+                raise SpendRuleError("maker cannot grade its own spend item as used or rejected")
+            sets = ["status='settled'", "settled_amount=?", "settled_at=?", "set_by=?"]
+            params: list[Any] = [float(settled_amount), ts_iso, audit_actor]
+            if result is not None:
+                sets.extend(["result=?", "graded_at=?"])
+                params.extend([result, ts_iso])
+            if cause is not None:
+                sets.append("cause=?")
+                params.append(cause)
+            params.append(spend_id)
+            cur = conn.execute(
+                f"UPDATE spend_entries SET {', '.join(sets)} WHERE spend_id=? AND status='reserved'",
+                tuple(params),
+            )
+            if cur.rowcount != 1:
+                raise SpendRuleError(f"cannot settle orphan spend_id {spend_id!r}: concurrent update")
+        return {
+            "settled_orphan": spend_id,
+            "prior_status": "reserved",
+            "reserved_amount": float(row["reserved_amount"]),
+            "actual": float(settled_amount),
+            "reason": clean_reason,
+            "set_by": audit_actor,
+            "settled_at": ts_iso,
+            "result": result,
+            "cause": cause,
+        }
+
     def release(self, spend_id: str, *, now: dt.datetime | None = None) -> None:
         ts = now or dt.datetime.now(dt.timezone.utc)
         with self._write_conn() as conn:

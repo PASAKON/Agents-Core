@@ -22,8 +22,8 @@ Job file (JSON). Every path is absolute and under /opt/MoonieXHQ/Work/:
    "calls": [{"name": "t1_Brian_s0.5", "text_file": "/opt/MoonieXHQ/Work/<job>/narration.txt",
               "voice": "Brian", "stability": 0.5, "language_code": "th", "seed": 7, "timestamps": true}]}
 Gemini 3.1 Flash TTS takes one of its 30 preset voices and a voice block in style_instructions (age, timbre,
-pace, accent; the same presets as Google Flow's voices). Its calls are priced on the text plus the
-style_instructions, so the cap holds even if fal bills both:
+pace, accent; the same presets as Google Flow's voices). Its calls are priced on prompt (len(text)) only;
+style_instructions is kept as non-billed metadata:
   {"model": "fal-ai/gemini-3.1-flash-tts", "out_dir": "/opt/MoonieXHQ/Work/<job>/takes",
    "calls": [{"name": "v1_Charon", "text_file": "/opt/MoonieXHQ/Work/<job>/narration.txt", "voice": "Charon",
               "style_instructions": "A Thai storyteller in his fifties ...", "language_code": "th",
@@ -283,7 +283,10 @@ def _gemini_call(model: str, c: dict, i: int, name: str, text: str, voice: str) 
         if isinstance(t, bool) or not isinstance(t, (int, float)) or not 0 <= t <= 2:
             raise JobError(f"call {i}: temperature must be a number from 0 to 2")
         body["temperature"] = float(t)
-    return {"name": name, "body": body, "chars": len(text) + len(body.get("style_instructions", ""))}
+    out: dict = {"name": name, "body": body, "chars": len(text)}
+    if body.get("style_instructions"):
+        out["style_chars"] = len(body["style_instructions"])
+    return out
 
 
 def ledger_path(job_path: Path) -> Path:
@@ -502,9 +505,12 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as exc:
                     print(f"spend gate refused {name}: {exc}", flush=True)
                     return EXIT_CAP
-                write_row(lf, {"what": "attempt", "name": name, "model": model, "chars": c["chars"],
+                attempt_row = {"what": "attempt", "name": name, "model": model, "chars": c["chars"],
                                "usd": round(cost, 6), "voice": voice_label,
-                               "timestamps": bool(body.get("timestamps"))})
+                               "timestamps": bool(body.get("timestamps"))}
+                if c.get("style_chars"):
+                    attempt_row["style_chars"] = c["style_chars"]
+                write_row(lf, attempt_row)
                 called_api = False
                 try:
                     call_body = body
