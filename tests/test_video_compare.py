@@ -909,3 +909,53 @@ def test_v1b_review1_missing_shot_key_and_tin_bounds(tmp_path: Path):
             orig, reb, tmp_path / "o_oob",
             profile="licensed_remake", text_boxes_json=tb_oob, text_layers_dir=tl_empty, sample_fps=5.0, write_sheets=False,
         )
+
+
+def test_licensed_remake_loudness_checks_posting_standard() -> None:
+    base = dict(
+        visual_similarity_pct=99.0, orig_cuts=0, reb_cuts=0, matched_cuts=0,
+        edge_corr=0.95, worst_moment_min_sim_pct=98.0,
+        tile_ssim_mean=0.95, tile_ssim_p10=0.90, tile_edge_corr=0.95,
+        frozen_shots=0, wrong_motion_shots=0, unmeasured_motion_shots=0,
+        missing_text_shots=0, unmeasured_text_shots=0,
+        audio_status="measured", waveform_corr=0.99,
+        speech_timing={"status": "ok", "start_diff_s": 0.0, "end_diff_s": 0.0, "overlap": 1.0},
+        missing_bursts=0, extra_bursts=0, duration_diff_s=0.0,
+    )
+
+    # -14.4 rebuild vs -20.4 orig (lufs_diff = +6.0): passes licensed_remake, fails same_source.
+    lr_ok = vc.vcc.evaluate_honest_gate(profile="licensed_remake", lufs_diff=6.0, rebuild_lufs=-14.4, **base)
+    assert lr_ok["checks"]["audio_loudness"] is True
+    assert lr_ok["gate_passed"] is True
+    assert lr_ok["next_action"] == "MACHINE_OK_NEEDS_EYE_REVIEW"
+
+    ss_fail = vc.vcc.evaluate_honest_gate(profile="same_source", lufs_diff=6.0, rebuild_lufs=-14.4, **base)
+    assert ss_fail["checks"]["audio_loudness"] is False
+    assert ss_fail["gate_passed"] is False
+
+    # -20.4 rebuild vs -20.4 orig (lufs_diff = 0.0): fails licensed_remake, passes same_source.
+    lr_quiet = vc.vcc.evaluate_honest_gate(profile="licensed_remake", lufs_diff=0.0, rebuild_lufs=-20.4, **base)
+    assert lr_quiet["checks"]["audio_loudness"] is False
+    assert lr_quiet["gate_passed"] is False
+
+    ss_ok = vc.vcc.evaluate_honest_gate(profile="same_source", lufs_diff=0.0, rebuild_lufs=-20.4, **base)
+    assert ss_ok["checks"]["audio_loudness"] is True
+
+    # Posting standard boundaries (-14 LUFS +/- 2) and non-numeric / bool guards.
+    for val, want in ((-16.0, True), (-12.0, True), (-16.1, False), (-11.9, False), ("not measured", False), (None, False), (True, False)):
+        g = vc.vcc.evaluate_honest_gate(profile="licensed_remake", lufs_diff=0.0, rebuild_lufs=val, **base)
+        assert g["checks"]["audio_loudness"] is want, (val, g["checks"])
+
+    # Report still displays orig LUFS, rebuild LUFS, and diff.
+    md = vc.render_compare_report_md({
+        "profile": "licensed_remake",
+        "orig_probe": {"duration_s": 10.0, "fps": 30.0, "frame_count": 300},
+        "rebuild_probe": {"duration_s": 10.0, "fps": 30.0, "frame_count": 300},
+        "duration_diff_s": 0.0,
+        "duration_diff_frames_30fps": 0.0,
+        "cut_alignment": {"matched_count": 0, "orig_count": 0, "extra_rebuild_cuts": [], "median_offset_frames": None, "max_abs_offset_frames": None, "matched": []},
+        "visual_diff": {"overall_similarity_pct": 50.0, "overall_luma_corr": 0.0, "overall_edge_corr": 0.0, "band_similarity_pct": {"upper": 50.0, "middle": 50.0, "lower": 50.0}, "worst_moments": [], "per_shot": []},
+        "audio_diff": {"orig_lufs": -20.4, "rebuild_lufs": -14.4, "lufs_diff": 6.0, "missing_bursts": [], "extra_bursts": []},
+        "quality_gate": lr_ok,
+    })
+    assert "`-20.4` / `-14.4` / `6.0`" in md

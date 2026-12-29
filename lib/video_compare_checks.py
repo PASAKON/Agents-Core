@@ -44,6 +44,8 @@ FROZEN_FLOORS: dict[str, float] = {
     "text_layer_frame_edge_min_corr": 0.35,
     "waveform_corr": 0.50,
     "lufs_diff_max_abs": 3.0,
+    "licensed_target_lufs": -14.0,
+    "licensed_target_lufs_tol": 2.0,
     "speech_timing_tol_s": 0.50,
     "speech_overlap_min": 0.80,
     "duration_diff_max_s": 0.25,
@@ -1270,6 +1272,7 @@ def evaluate_honest_gate(
     audio_status: str,
     waveform_corr: float | None,
     lufs_diff: Any,
+    rebuild_lufs: Any = None,
     missing_bursts: int,
     extra_bursts: int,
     speech_timing: dict[str, Any] | None = None,
@@ -1337,7 +1340,20 @@ def evaluate_honest_gate(
         check_audio_present = True
         check_waveform = (waveform_corr is not None and float(waveform_corr) >= fl["waveform_corr"])
         # LUFS missing/not-a-number while both have sound MUST fail.
-        check_lufs = isinstance(lufs_diff, (int, float)) and abs(float(lufs_diff)) <= fl["lufs_diff_max_abs"]
+        # licensed_remake checks rebuild loudness against the -14 +/- 2 LUFS posting standard;
+        # other modes keep the relative |rebuild - orig| <= lufs_diff_max_abs rule.
+        if profile == "licensed_remake":
+            check_lufs = (
+                isinstance(rebuild_lufs, (int, float))
+                and not isinstance(rebuild_lufs, bool)
+                and abs(float(rebuild_lufs) - fl["licensed_target_lufs"]) <= fl["licensed_target_lufs_tol"]
+            )
+        else:
+            check_lufs = (
+                isinstance(lufs_diff, (int, float))
+                and not isinstance(lufs_diff, bool)
+                and abs(float(lufs_diff)) <= fl["lufs_diff_max_abs"]
+            )
         check_bursts = (missing_bursts == 0 and extra_bursts == 0)
         if isinstance(speech_timing, dict) and speech_timing.get("status") == "ok":
             check_speech = (
