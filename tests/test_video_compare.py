@@ -768,3 +768,144 @@ def test_v1b_compare_videos_licensed_remake_requires_boxes_and_draws_sheet(tmp_p
     assert r_ok["quality_gate"]["gate_passed"] is True, r_ok["quality_gate"]
     assert r_ok["quality_gate"]["next_action"] == "MACHINE_OK_NEEDS_EYE_REVIEW"
     assert (out_ok / "sheets" / "orig_text_boxes.jpg").is_file()
+
+
+def test_v1b_review1_grouping_tin_validation_and_sheet_all_shots(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    # 1. Strict JSON validation: bad row, bad shot value, bad t_in all raise naming the shot
+    bad_row = tmp_path / "bad_row.json"
+    bad_row.write_text(json.dumps({
+        "S01": [
+            {"text": "OK", "box": [0.1, 0.1, 0.5, 0.1]},
+            {"text": "BAD", "box": ["x"]},
+        ],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="S01"):
+        vc.vcc.load_text_boxes_json(bad_row)
+
+    bad_shot = tmp_path / "bad_shot.json"
+    bad_shot.write_text(json.dumps({"S03": "oops"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="S03"):
+        vc.vcc.load_text_boxes_json(bad_shot)
+
+    bad_tin = tmp_path / "bad_tin.json"
+    bad_tin.write_text(json.dumps({"S02": [{"text": "A", "box": [0.1, 0.1, 0.5, 0.1], "t_in": "soon"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="S02"):
+        vc.vcc.load_text_boxes_json(bad_tin)
+
+    bad_layer = tmp_path / "bad_layer.json"
+    bad_layer.write_text(json.dumps({"S04": [{"text": "A", "box": [0.1, 0.1, 0.5, 0.1], "layer": "../x.png"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="S04"):
+        vc.vcc.load_text_boxes_json(bad_layer)
+
+    good_layer = tmp_path / "good_layer.json"
+    good_layer.write_text(json.dumps({"S25": [{"text": "FILE", "box": [0.1, 0.1, 0.5, 0.1], "layer": "obj_dossier_sheet.png"}]}), encoding="utf-8")
+    assert vc.vcc.load_text_boxes_json(good_layer)["S25"][0]["layer"] == "obj_dossier_sheet.png"
+
+    # 2. Tight multi-line boxes (like S41: 0.01 gap) + wide word gap (like S36) + undeclared_text
+    w, h = 360, 640
+    bg = np.full((h, w, 3), 30, dtype=np.uint8)
+
+    def _draw_box_glyphs(rgba: np.ndarray, text: str, box: tuple[float, float, float, float]):
+        x, y, bw, bh = box
+        x0, y0 = round(x * w), round(y * h)
+        pw, ph = max(2, round(bw * w)), max(2, round(bh * h))
+        # Draw solid left/right blocks inside the declared box to simulate wide word gap cleanly
+        rgba[y0 : y0 + ph, x0 : x0 + max(2, pw // 3)] = (255, 255, 255, 255)
+        rgba[y0 : y0 + ph, x0 + pw - max(2, pw // 3) : x0 + pw] = (255, 255, 255, 255)
+
+    def _comp_gray(layer: np.ndarray) -> np.ndarray:
+        k = layer[:, :, 3:4].astype(np.float32) / 255.0
+        out = bg.astype(np.float32) * (1.0 - k) + layer[:, :, :3].astype(np.float32) * k
+        return cv2.cvtColor(out.clip(0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    tight_exp = [
+        {"text": "LIKE", "box": (0.28, 0.43, 0.44, 0.10), "is_credit": False},
+        {"text": "SHARE", "box": (0.19, 0.54, 0.62, 0.10), "is_credit": False},
+        {"text": "FOLLOW", "box": (0.14, 0.65, 0.72, 0.11), "is_credit": False},
+        {"text": "SEE YOU NEXT TIME", "box": (0.26, 0.77, 0.48, 0.055), "is_credit": False},
+    ]
+    L_tight = np.zeros((h, w, 4), dtype=np.uint8)
+    for e in tight_exp:
+        _draw_box_glyphs(L_tight, e["text"], e["box"])
+    r_tight = vc.vcc.check_licensed_text_shot(_comp_gray(L_tight), L_tight, tight_exp)
+    assert r_tight["status"] == "ok", r_tight
+
+    # Wide word gap (like S36 NO   SUN): left & right blocks separated by 33% of box width
+    wide_exp = [{"text": "NO SUN", "box": (0.13, 0.12, 0.74, 0.11), "is_credit": False}]
+    L_wide = np.zeros((h, w, 4), dtype=np.uint8)
+    _draw_box_glyphs(L_wide, "NO SUN", wide_exp[0]["box"])
+    r_wide = vc.vcc.check_licensed_text_shot(_comp_gray(L_wide), L_wide, wide_exp)
+    assert r_wide["status"] == "ok", r_wide
+
+    # Extra undeclared text far (> 0.08) from every declared box -> FAIL with undeclared_text
+    L_extra = L_wide.copy()
+    L_extra[500:540, 100:260] = (255, 255, 255, 255)
+    r_extra = vc.vcc.check_licensed_text_shot(_comp_gray(L_extra), L_extra, wide_exp)
+    assert r_extra["status"] == "missing_text"
+    assert any("undeclared_text" in iss["reason"] for iss in r_extra["issues"]), r_extra
+
+    # 3. entry_frames for staggered t_in: line 1 visible on frame 0, line 2 visible on frame 1 only
+    stagger_exp = [
+        {"text": "TOP", "box": (0.20, 0.15, 0.60, 0.08), "is_credit": False},
+        {"text": "BOT", "box": (0.20, 0.70, 0.60, 0.08), "is_credit": False},
+    ]
+    L_both = np.zeros((h, w, 4), dtype=np.uint8)
+    L_top = np.zeros((h, w, 4), dtype=np.uint8)
+    L_bot = np.zeros((h, w, 4), dtype=np.uint8)
+    _draw_box_glyphs(L_top, "TOP", stagger_exp[0]["box"])
+    _draw_box_glyphs(L_bot, "BOT", stagger_exp[1]["box"])
+    L_both = np.maximum(L_top, L_bot)
+    r_stag_ok = vc.vcc.check_licensed_text_shot(
+        _comp_gray(L_top), L_both, stagger_exp, entry_frames=[_comp_gray(L_top), _comp_gray(L_bot)],
+    )
+    assert r_stag_ok["status"] == "ok", r_stag_ok
+    r_stag_fail = vc.vcc.check_licensed_text_shot(
+        _comp_gray(L_top), L_both, stagger_exp, entry_frames=[_comp_gray(L_top), _comp_gray(L_top)],
+    )
+    assert r_stag_fail["status"] == "missing_text", r_stag_fail
+
+    # 4. --draw-boxes sheet draws ALL shots (> 40: 42 shots -> 11 rows of 4)
+    per_shot_42 = [{"shot": i, "start_s": float(i - 1), "end_s": float(i)} for i in range(1, 43)]
+    frames_42 = [np.zeros((384, 216, 3), dtype=np.uint8) for _ in range(42)]
+    sheet_out = tmp_path / "orig_text_boxes.jpg"
+    vc._render_orig_text_boxes_sheet(frames_42, per_shot_42, {f"S{i:02d}": [] for i in range(1, 43)}, sheet_out)
+    im = Image.open(sheet_out)
+    expected_h = 11 * (22 + 384 + 8) + 8
+    assert im.size[1] == expected_h, f"expected 11 rows ({expected_h}px), got {im.size}"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+def test_v1b_review1_missing_shot_key_and_tin_bounds(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    orig = tmp_path / "orig.mp4"
+    reb = tmp_path / "reb.mp4"
+    _make_zoom_clip(orig, seed=1, z0=1.00, z1=1.06, duration_s=2.0, text_rect=None, audio_freq=440.0)
+    _make_zoom_clip(reb, seed=2, z0=1.00, z1=1.06, duration_s=2.0, text_rect=None, audio_freq=650.0)
+
+    # Missing shot key S01 with NO layer file -> not_measured (must NOT pass as no_text!)
+    tb_miss = tmp_path / "miss.json"
+    tb_miss.write_text(json.dumps({"S99": []}), encoding="utf-8")
+    tl_empty = tmp_path / "layers_empty"
+    tl_empty.mkdir()
+    r_miss = vc.compare_videos(
+        orig, reb, tmp_path / "o_miss",
+        profile="licensed_remake", text_boxes_json=tb_miss, text_layers_dir=tl_empty, sample_fps=5.0, write_sheets=False,
+    )
+    assert r_miss["quality_gate"]["gate_passed"] is False
+    assert r_miss["quality_gate"]["unmeasured_text_shots"] >= 1
+    assert r_miss["visual_diff"]["per_shot"][0]["text_status"] == "not_measured"
+
+    # t_in outside shot bounds -> ValueError naming shot
+    tb_oob = tmp_path / "oob.json"
+    tb_oob.write_text(json.dumps({"S01": [{"text": "LATE", "box": [0.1, 0.1, 0.5, 0.1], "t_in": 9.5}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="S01"):
+        vc.compare_videos(
+            orig, reb, tmp_path / "o_oob",
+            profile="licensed_remake", text_boxes_json=tb_oob, text_layers_dir=tl_empty, sample_fps=5.0, write_sheets=False,
+        )

@@ -36,6 +36,11 @@ FROZEN_FLOORS: dict[str, float] = {
     "text_box_center_shift_max": 0.08,
     "text_box_size_min_ratio": 0.90,
     "text_box_size_max_ratio": 1.10,
+    # Height is wider than width on purpose: the same word in the same width can only
+    # differ in height through font or tag padding, and declared heights are read from
+    # a 720p still. A 25% smaller text is still caught by its width (0.90-1.10).
+    "text_box_height_min_ratio": 0.75,
+    "text_box_height_max_ratio": 1.25,
     "text_layer_frame_edge_min_corr": 0.35,
     "waveform_corr": 0.50,
     "lufs_diff_max_abs": 3.0,
@@ -251,41 +256,74 @@ def _norm_box(item: Any) -> tuple[float, float, float, float] | None:
     return (x, y, w, h)
 
 
+def _parse_optional_time(raw: Any, *, field: str, sk: str, row_idx: int) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{sk} row {row_idx}: {field} must be a number, got {raw!r}")
+    val = float(raw)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{sk} row {row_idx}: {field} must be finite and >= 0, got {raw!r}")
+    return val
+
+
 def load_text_boxes_json(path: Path) -> dict[str, list[dict[str, Any]]]:
-    """Load declared per-shot text boxes JSON for licensed_remake (V1b)."""
+    """Load declared per-shot text boxes JSON for licensed_remake (V1b).
+
+    Strict: any malformed shot value, bad row, invalid box, or invalid t_in/hold_s
+    raises ValueError naming the shot (never silently drops bad entries).
+    """
     import json
 
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"text boxes JSON must be an object: {path}")
-    src = raw.get("shots") if isinstance(raw.get("shots"), dict) else raw
+    if "shots" in raw:
+        if not isinstance(raw["shots"], dict):
+            raise ValueError(f"text boxes JSON 'shots' must be an object: {path}")
+        src = raw["shots"]
+    else:
+        src = raw
     out: dict[str, list[dict[str, Any]]] = {}
     for k, val in src.items():
         sk = _norm_shot_key(k)
         if not sk:
-            continue
-        items_raw = val.get("texts") if isinstance(val, dict) else val
-        if not isinstance(items_raw, list):
-            continue
+            raise ValueError(f"invalid shot key {k!r} in {path}")
+        if isinstance(val, dict):
+            if "texts" not in val or not isinstance(val["texts"], list):
+                raise ValueError(f"{sk}: shot object must contain a 'texts' list")
+            items_raw = val["texts"]
+        elif isinstance(val, list):
+            items_raw = val
+        else:
+            raise ValueError(f"{sk}: shot value must be a list or {{'texts': [...]}}, got {type(val).__name__}")
         parsed: list[dict[str, Any]] = []
-        for entry in items_raw:
+        for row_idx, entry in enumerate(items_raw):
             if not isinstance(entry, dict):
-                continue
+                raise ValueError(f"{sk} row {row_idx}: entry must be an object, got {type(entry).__name__}")
             box = _norm_box(entry)
             if box is None:
-                continue
+                raise ValueError(f"{sk} row {row_idx}: invalid box {entry.get('box')!r}")
             kind = str(entry.get("kind") or entry.get("role") or "text").strip().lower()
             is_credit = bool(entry.get("is_credit") is True or kind == "credit")
-            hold_raw = entry.get("hold_s")
-            try:
-                hold_s = float(hold_raw) if hold_raw is not None else None
-            except (TypeError, ValueError):
-                hold_s = None
+            hold_s = _parse_optional_time(entry.get("hold_s"), field="hold_s", sk=sk, row_idx=row_idx)
+            t_in = _parse_optional_time(entry.get("t_in"), field="t_in", sk=sk, row_idx=row_idx)
+            layer_raw = entry.get("layer")
+            if layer_raw is None or layer_raw == "":
+                layer_name = "text.png"
+            elif isinstance(layer_raw, str):
+                layer_name = layer_raw.strip()
+                if not layer_name or "/" in layer_name or "\\" in layer_name or ".." in layer_name:
+                    raise ValueError(f"{sk} row {row_idx}: invalid layer filename {layer_raw!r}")
+            else:
+                raise ValueError(f"{sk} row {row_idx}: layer must be a filename string, got {layer_raw!r}")
             parsed.append({
                 "text": str(entry.get("text") or ""),
                 "box": box,
                 "hold_s": hold_s,
+                "t_in": t_in,
                 "is_credit": is_credit,
+                "layer": layer_name,
             })
         out[sk] = parsed
     return out
@@ -388,20 +426,98 @@ def _masked_layer_frame_edge_corr(
     return safe_pearson(le, fe)
 
 
+def _box_union(boxes: list[tuple[float, float, float, float]]) -> tuple[float, float, float, float]:
+    x0 = min(b[0] for b in boxes)
+    y0 = min(b[1] for b in boxes)
+    x1 = max(b[0] + b[2] for b in boxes)
+    y1 = max(b[1] + b[3] for b in boxes)
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def _overlap_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix = max(0.0, min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]))
+    return ix * iy
+
+
+def _center_dist(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    return math.hypot((a[0] + 0.5 * a[2]) - (b[0] + 0.5 * b[2]), (a[1] + 0.5 * a[3]) - (b[1] + 0.5 * b[3]))
+
+
+def _box_window_px(
+    exp: list[dict[str, Any]],
+    idx: int,
+    h: int,
+    w: int,
+) -> tuple[int, int, int, int]:
+    """Declared box grown 15% sideways and 30% vertically, cut at the midline to neighbours."""
+    X, Y, bw, bh = exp[idx]["box"]
+    x0, x1 = X - 0.15 * bw, X + 1.15 * bw
+    y0, y1 = Y - 0.30 * bh, Y + 1.30 * bh
+    for j, other in enumerate(exp):
+        if j == idx:
+            continue
+        OX, OY, ow, oh = other["box"]
+        if min(X + bw, OX + ow) - max(X, OX) > 0.0:
+            if OY + 0.5 * oh < Y + 0.5 * bh:
+                y0 = max(y0, 0.5 * (OY + oh + Y))
+            else:
+                y1 = min(y1, 0.5 * (Y + bh + OY))
+        elif min(Y + bh, OY + oh) - max(Y, OY) > 0.0:
+            if OX + 0.5 * ow < X + 0.5 * bw:
+                x0 = max(x0, 0.5 * (OX + ow + X))
+            else:
+                x1 = min(x1, 0.5 * (X + bw + OX))
+    ax0 = max(0, min(w - 1, int(x0 * w)))
+    ay0 = max(0, min(h - 1, int(y0 * h)))
+    ax1 = max(ax0 + 1, min(w, int(x1 * w) + 1))
+    ay1 = max(ay0 + 1, min(h, int(y1 * h) + 1))
+    return (ax0, ay0, ax1, ay1)
+
+
+def _measure_window_bbox_norm(
+    alpha_u8: np.ndarray,
+    exp: list[dict[str, Any]],
+    idx: int,
+    *,
+    win_alpha_thresh: int = 128,
+) -> tuple[tuple[float, float, float, float] | None, tuple[int, int, int, int]]:
+    """Measure alpha > 128 bbox inside the midline-clipped window for declared box ``idx``."""
+    h, w = alpha_u8.shape[:2]
+    ax0, ay0, ax1, ay1 = _box_window_px(exp, idx, h, w)
+    crop = alpha_u8[ay0:ay1, ax0:ax1]
+    ys, xs = np.where(crop > win_alpha_thresh)
+    if xs.size == 0:
+        return None, (ax0, ay0, ax1, ay1)
+    bx0 = (int(xs.min()) + ax0) / float(w)
+    bx1 = (int(xs.max()) + 1 + ax0) / float(w)
+    by0 = (int(ys.min()) + ay0) / float(h)
+    by1 = (int(ys.max()) + 1 + ay0) / float(h)
+    return (bx0, by0, bx1 - bx0, by1 - by0), (ax0, ay0, ax1, ay1)
+
+
 def check_licensed_text_shot(
     frame_gray_or_bgr: np.ndarray,
     layer_rgba: np.ndarray | None,
     expected_boxes: list[dict[str, Any]] | None,
     *,
     alpha_thresh: int = 16,
+    window_alpha_thresh: int = 128,
+    entry_frames: list[np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """V1b honest text check for licensed_remake (ZERO auto text detection on frame!).
 
     Checks:
-      1. Declared box vs rebuild text.png alpha bbox: center <= 0.08, size ratio in [0.90, 1.10]
-         (credit lines are excluded from the size check).
+      1. Window method (CTO addendum 2026-12-29): per declared box take alpha > 128 inside
+         the box grown 15% sideways and 30% up/down, clipped at the midline to neighbouring
+         declared boxes; check centre shift <= 0.08, width ratio in [0.90, 1.10], height
+         ratio in [0.75, 1.25] (credit lines excluded from size check).
+         Meaningful alpha > 128 pixels outside every declared box's window fail as
+         ``undeclared_text`` (or ``shifted(...)`` when near an empty declared box).
       2. Rendered frame really shows the layer: masked RGB luminance edge correlation between
          layer and frame inside the box (and per word blob from alpha) >= 0.35.
+         When ``entry_frames`` is given (one per entry, e.g. staggered ``t_in``), each entry
+         is checked against its own sampled frame.
     Missing cv2, missing json/boxes when layer has text -> status='not_measured'.
     """
     cv2 = _import_cv2()
@@ -428,11 +544,16 @@ def check_licensed_text_shot(
             "issues": [{"reason": "text_layer_missing_or_empty", "text": e.get("text", "")} for e in exp],
         }
 
-    if frame_gray_or_bgr.ndim == 3:
-        f_gray = cv2.cvtColor(np.clip(frame_gray_or_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
-    else:
-        f_gray = frame_gray_or_bgr.astype(np.float32)
-    fh, fw = f_gray.shape[:2]
+    def _to_gray(fr: np.ndarray) -> np.ndarray:
+        if fr.ndim == 3:
+            return cv2.cvtColor(np.clip(fr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
+        return fr.astype(np.float32)
+
+    default_f_gray = _to_gray(frame_gray_or_bgr)
+    fh, fw = default_f_gray.shape[:2]
+
+    lh, lw = layer_rgba.shape[:2]
+    layer_alpha_u8 = np.clip(layer_rgba[:, :, 3], 0, 255).astype(np.uint8)
 
     # Align layer RGBA cleanly to rendered frame dimensions for masked RGB edge comparison.
     layer_rs = (
@@ -444,32 +565,74 @@ def check_licensed_text_shot(
     alpha_u8 = np.clip(alpha_rs, 0, 255).astype(np.uint8)
     layer_luma = _layer_rgb_gray(layer_rs, cv2_mod=cv2)
 
-    cand_boxes = _extract_layer_text_bboxes_norm(layer_rgba, expected_count=len(exp), alpha_thresh=alpha_thresh)
     shift_max = FROZEN_FLOORS["text_box_center_shift_max"]
-    size_min = FROZEN_FLOORS["text_box_size_min_ratio"]
-    size_max = FROZEN_FLOORS["text_box_size_max_ratio"]
+    w_min = FROZEN_FLOORS["text_box_size_min_ratio"]
+    w_max = FROZEN_FLOORS["text_box_size_max_ratio"]
+    h_min = FROZEN_FLOORS["text_box_height_min_ratio"]
+    h_max = FROZEN_FLOORS["text_box_height_max_ratio"]
     edge_min = FROZEN_FLOORS["text_layer_frame_edge_min_corr"]
 
+    covered = np.zeros((lh, lw), dtype=bool)
+    measured: list[tuple[float, float, float, float] | None] = []
+    for ei in range(len(exp)):
+        bb, (ax0, ay0, ax1, ay1) = _measure_window_bbox_norm(
+            layer_alpha_u8, exp, ei, win_alpha_thresh=window_alpha_thresh,
+        )
+        covered[ay0:ay1, ax0:ax1] = True
+        measured.append(bb)
+
+    # Detect meaningful alpha > 128 components completely outside all declared windows.
+    outside_mask = ((layer_alpha_u8 > window_alpha_thresh) & (~covered)).astype(np.uint8) * 255
+    unassigned: list[tuple[float, float, float, float, float]] = []
+    if outside_mask.max() > 0:
+        n_lbl, _lbl, stats, _ = cv2.connectedComponentsWithStats(outside_mask, connectivity=8)
+        for ci in range(1, n_lbl):
+            bx, by, bw_px, bh_px, area = (int(stats[ci, j]) for j in range(5))
+            if not ((bw_px >= 3 and bh_px >= 3) or area >= 12):
+                continue
+            ub = (bx / float(lw), by / float(lh), bw_px / float(lw), bh_px / float(lh))
+            min_d = min(_center_dist(ub, e["box"]) for e in exp)
+            unassigned.append((*ub, min_d))
+
+    empty_idxs = [j for j in range(len(exp)) if measured[j] is None]
+    shifted_for_empty: dict[int, list[tuple[float, float, float, float]]] = {}
+    truly_undeclared: list[tuple[float, float, float, float, float]] = []
+    for u in unassigned:
+        ub = u[:4]
+        best_e = -1
+        best_ed = 999.0
+        for ej in empty_idxs:
+            ed = _center_dist(ub, exp[ej]["box"])
+            if ed < best_ed:
+                best_ed = ed
+                best_e = ej
+        if best_e >= 0 and best_ed <= 0.25:
+            shifted_for_empty.setdefault(best_e, []).append(ub)
+        else:
+            truly_undeclared.append(u)
+
     issues: list[dict[str, Any]] = []
-    used: set[int] = set()
-    for entry in exp:
+    for ei, entry in enumerate(exp):
         ox, oy, ow, oh = entry["box"]
         is_credit = bool(entry.get("is_credit", False))
         ocx, ocy = ox + 0.5 * ow, oy + 0.5 * oh
-        best_j = -1
-        best_dist = 999.0
-        for j, (rx, ry, rw, rh) in enumerate(cand_boxes):
-            if j in used:
-                continue
-            d = math.hypot((rx + 0.5 * rw) - ocx, (ry + 0.5 * rh) - ocy)
-            if d < best_dist:
-                best_dist = d
-                best_j = j
-        if best_j < 0:
-            issues.append({"text": entry.get("text", ""), "reason": "no_matching_alpha_box"})
+        mb = measured[ei]
+        if mb is None:
+            if ei in shifted_for_empty:
+                rx, ry, rw, rh = _box_union(shifted_for_empty[ei])
+                dx = abs((rx + 0.5 * rw) - ocx)
+                dy = abs((ry + 0.5 * rh) - ocy)
+                issues.append({
+                    "text": entry.get("text", ""),
+                    "reason": f"shifted(dx={dx:.3f},dy={dy:.3f})",
+                    "orig_box": [round(v, 4) for v in (ox, oy, ow, oh)],
+                    "layer_box": [round(v, 4) for v in (rx, ry, rw, rh)],
+                })
+            else:
+                issues.append({"text": entry.get("text", ""), "reason": "no_matching_alpha_box"})
             continue
-        used.add(best_j)
-        rx, ry, rw, rh = cand_boxes[best_j]
+
+        rx, ry, rw, rh = mb
         dx = abs((rx + 0.5 * rw) - ocx)
         dy = abs((ry + 0.5 * rh) - ocy)
         wr = rw / max(1e-5, ow)
@@ -478,10 +641,17 @@ def check_licensed_text_shot(
         box_reasons: list[str] = []
         if dx > shift_max or dy > shift_max:
             box_reasons.append(f"shifted(dx={dx:.3f},dy={dy:.3f})")
-        if not is_credit and (wr < size_min or wr > size_max or hr < size_min or hr > size_max):
+        if not is_credit and (wr < w_min or wr > w_max or hr < h_min or hr > h_max):
             box_reasons.append(f"size(wr={wr:.3f},hr={hr:.3f})")
 
-        # Rendered-frame presence check inside the layer's bbox (masked RGB luminance edge + per word!).
+        # Rendered-frame presence check inside this entry's measured window box.
+        if entry_frames is not None and ei < len(entry_frames):
+            f_gray = _to_gray(entry_frames[ei])
+            if f_gray.shape[:2] != (fh, fw):
+                f_gray = cv2.resize(f_gray, (fw, fh), interpolation=cv2.INTER_AREA)
+        else:
+            f_gray = default_f_gray
+
         px0 = max(0, int(math.floor(rx * fw)) - 2)
         py0 = max(0, int(math.floor(ry * fh)) - 2)
         px1 = min(fw, int(math.ceil((rx + rw) * fw)) + 2)
@@ -518,6 +688,15 @@ def check_licensed_text_shot(
                 "orig_box": [round(v, 4) for v in (ox, oy, ow, oh)],
                 "layer_box": [round(v, 4) for v in (rx, ry, rw, rh)],
             })
+
+    if truly_undeclared:
+        u_box = _box_union([u[:4] for u in truly_undeclared])
+        min_d = min(u[4] for u in truly_undeclared)
+        issues.append({
+            "text": "",
+            "reason": f"undeclared_text(dist={min_d:.3f})",
+            "layer_box": [round(v, 4) for v in u_box],
+        })
 
     return {
         "status": "missing_text" if issues else "ok",

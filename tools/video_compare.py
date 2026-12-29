@@ -976,7 +976,7 @@ def _render_orig_text_boxes_sheet(
     """Write one eye-inspection sheet showing the original frame with declared text boxes drawn."""
     from PIL import Image, ImageDraw, ImageFont
 
-    shots = per_shot[:40]
+    shots = per_shot
     fnt = ImageFont.load_default()
     pad, lbl_h, cols = 8, 22, 4
     n_rows = max(1, (len(shots) + cols - 1) // cols)
@@ -1107,18 +1107,40 @@ def compare_videos(
     if profile == "licensed_remake" and text_boxes_json is not None and text_boxes_json.is_file():
         text_boxes_map = vcc.load_text_boxes_json(text_boxes_json)
     shot_hold_ts: list[float] = []
+    entry_check_ts_by_shot: dict[str, list[float]] = {}
+    unique_check_ts: list[float] = []
+    ts_to_frame_idx: dict[float, int] = {}
     for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
         sk = f"S{idx:02d}"
         entries = (text_boxes_map or {}).get(sk) or []
-        hold_vals = [e["hold_s"] for e in entries if e.get("hold_s") is not None]
-        default_mid = 0.5 * (s0 + s1)
-        shot_hold_ts.append(max(0.0, min(max(0.0, dur - 0.03), float(hold_vals[0]) if hold_vals else default_mid)))
-    licensed_reb_hold_frames: list[np.ndarray] | None = None
+        per_entry_ts: list[float] = []
+        for ei, e in enumerate(entries):
+            hold_s = e.get("hold_s")
+            t_in = e.get("t_in")
+            if hold_s is not None:
+                ts_val = max(0.0, min(max(0.0, dur - 0.03), float(hold_s)))
+            elif t_in is not None:
+                if float(t_in) < s0 - 1e-3 or float(t_in) > s1 + 1e-3:
+                    raise ValueError(f"{sk} row {ei}: t_in={t_in} is outside shot bounds [{s0:.3f}, {s1:.3f}]")
+                ts_val = max(s0, min(max(s0, s1 - 0.10), float(t_in) + 0.40))
+                ts_val = max(0.0, min(max(0.0, dur - 0.03), ts_val))
+            else:
+                ts_val = max(0.0, min(max(0.0, dur - 0.03), 0.5 * (s0 + s1)))
+            ts_q = round(ts_val, 3)
+            per_entry_ts.append(ts_q)
+            if ts_q not in ts_to_frame_idx:
+                ts_to_frame_idx[ts_q] = len(unique_check_ts)
+                unique_check_ts.append(ts_q)
+        entry_check_ts_by_shot[sk] = per_entry_ts
+        default_mid = max(0.0, min(max(0.0, dur - 0.03), 0.5 * (s0 + s1)))
+        shot_hold_ts.append(max(per_entry_ts) if per_entry_ts else default_mid)
+    licensed_reb_frames: list[np.ndarray] | None = None
     if profile == "licensed_remake" and text_boxes_map is not None and text_layers_dir is not None and text_layers_dir.is_dir():
         try:
-            licensed_reb_hold_frames = _read_sampled_frames(rebuild, shot_hold_ts, 360, 640)
+            read_ts = unique_check_ts if unique_check_ts else shot_hold_ts
+            licensed_reb_frames = _read_sampled_frames(rebuild, read_ts, 360, 640)
         except Exception:
-            licensed_reb_hold_frames = None
+            licensed_reb_frames = None
 
     for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
         idxs = [k for k, x in enumerate(per_sample) if s0 <= x["t_s"] < s1]
@@ -1154,18 +1176,55 @@ def compare_videos(
         text_issues: list[dict[str, Any]] = []
         if profile == "licensed_remake":
             sk = f"S{idx:02d}"
-            if text_boxes_map is None or text_layers_dir is None or not text_layers_dir.is_dir() or licensed_reb_hold_frames is None:
+            if text_boxes_map is None or text_layers_dir is None or not text_layers_dir.is_dir() or licensed_reb_frames is None:
                 text_status = "not_measured"
                 text_orig_frames = 0
                 text_miss_frames = 0
+            elif sk not in text_boxes_map:
+                text_status = "not_measured"
+                text_orig_frames = 0
+                text_miss_frames = 0
+                text_issues = [{"reason": "shot_missing_from_text_boxes", "shot": sk}]
             else:
-                layer_rgba = _load_layer_rgba(text_layers_dir / sk / "text.png")
-                exp_boxes = text_boxes_map.get(sk) or []
-                tr = vcc.check_licensed_text_shot(licensed_reb_hold_frames[idx - 1], layer_rgba, exp_boxes)
-                text_status = str(tr["status"])
-                text_orig_frames = len(exp_boxes)
-                text_miss_frames = int(tr.get("missing_count") or 0)
-                text_issues = list(tr.get("issues") or [])
+                exp_boxes = text_boxes_map[sk]
+                per_ts = entry_check_ts_by_shot.get(sk) or []
+                if not exp_boxes:
+                    layer_rgba = _load_layer_rgba(text_layers_dir / sk / "text.png")
+                    shot_frame = licensed_reb_frames[min(idx - 1, len(licensed_reb_frames) - 1)]
+                    tr = vcc.check_licensed_text_shot(shot_frame, layer_rgba, [])
+                    text_status = str(tr["status"])
+                    text_orig_frames = 0
+                    text_miss_frames = int(tr.get("missing_count") or 0)
+                    text_issues = list(tr.get("issues") or [])
+                else:
+                    # Group entries by declared layer filename (default "text.png").
+                    by_layer: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+                    for ei, e in enumerate(exp_boxes):
+                        ln = str(e.get("layer") or "text.png")
+                        by_layer.setdefault(ln, []).append((ei, e))
+                    statuses: list[str] = []
+                    text_issues = []
+                    text_miss_frames = 0
+                    for ln, grp_entries in by_layer.items():
+                        layer_rgba = _load_layer_rgba(text_layers_dir / sk / ln)
+                        sub_boxes = [e for _, e in grp_entries]
+                        if unique_check_ts and per_ts:
+                            entry_frames = [licensed_reb_frames[ts_to_frame_idx[per_ts[ei]]] for ei, _ in grp_entries]
+                            shot_frame = entry_frames[0]
+                        else:
+                            entry_frames = None
+                            shot_frame = licensed_reb_frames[min(idx - 1, len(licensed_reb_frames) - 1)]
+                        tr = vcc.check_licensed_text_shot(shot_frame, layer_rgba, sub_boxes, entry_frames=entry_frames)
+                        statuses.append(str(tr["status"]))
+                        text_miss_frames += int(tr.get("missing_count") or 0)
+                        text_issues.extend(list(tr.get("issues") or []))
+                    if "not_measured" in statuses:
+                        text_status = "not_measured"
+                    elif "missing_text" in statuses:
+                        text_status = "missing_text"
+                    else:
+                        text_status = "ok"
+                    text_orig_frames = len(exp_boxes)
         else:
             # Persistent text region check (same_source only; ignore 1-frame transition flashes).
             text_checked = [x for x in grp if x.get("text_status") is not None]
@@ -1315,10 +1374,8 @@ def compare_videos(
 
     if draw_boxes and text_boxes_map is not None:
         sheets_dir = out_dir / "sheets"
-        ov_shots = per_shot[:40]
-        box_ts = shot_hold_ts[: len(ov_shots)]
-        o_bx = _read_sampled_frames(orig, box_ts, 216, 384)
-        bx_path = _render_orig_text_boxes_sheet(o_bx, ov_shots, text_boxes_map, sheets_dir / "orig_text_boxes.jpg")
+        o_bx = _read_sampled_frames(orig, shot_hold_ts, 216, 384)
+        bx_path = _render_orig_text_boxes_sheet(o_bx, per_shot, text_boxes_map, sheets_dir / "orig_text_boxes.jpg")
         sheets_written["orig_text_boxes"] = str(bx_path)
 
     up_mean = float(np.mean([x["upper_diff"] for x in per_sample]))
