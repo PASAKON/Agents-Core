@@ -541,6 +541,54 @@ def _measure_provides() -> tuple[list[str], list[str]]:
     return measured, errors
 
 
+LOCAL_CAPACITY_TIMEOUT_S = 4.0
+
+
+def _unknown_local_capacity(host: str, err: str) -> dict:
+    return {
+        "host": host, "task_workers": None, "ph_rooms": None, "ph_idle": None,
+        "shadow_tabs": None, "shadow_idle": None, "clevel_rooms": None,
+        "pm_rooms": None, "asleep_rooms": 0, "unknown_rooms": 0,
+        "unclaimed_running_count": 0,
+        "timer_jobs": None, "timer_other": None, "rooms": [],
+        "slots_min": 0, "slots_used": None,
+        "complete": False, "unknown": True, "note": "",
+        "sources": {"tasks": err, "hub_presence": err, "paseo_presence": err, "timers": err},
+        "errors": [err],
+    }
+
+
+def _local_capacity(host: str, timeout_s: float = LOCAL_CAPACITY_TIMEOUT_S) -> dict:
+    """Honest local running-work count for `verb_probe` (ORG-283133 S4).
+
+    Bounded by `timeout_s` (4 s by default) in a daemon thread so a slow Paseo
+    or systemctl call never pushes the probe over `router.probe_timeout_s` (10 s)
+    and never blocks process exit. Never writes into `probe_errors` (which
+    belongs to `_measure_provides` capability detectors).
+    """
+    import threading
+
+    done = threading.Event()
+    box: dict = {}
+
+    def _run() -> None:
+        try:
+            from lib import capacity as _capacity
+            box["result"] = _capacity.local_capacity(host)
+        except Exception as exc:  # noqa: BLE001 -- capacity read must not fail the probe
+            box["error"] = f"local_capacity_error:{type(exc).__name__}"
+        finally:
+            done.set()
+
+    t = threading.Thread(target=_run, name=f"local-capacity-{host}", daemon=True)
+    t.start()
+    if not done.wait(max(0.0, float(timeout_s))):
+        return _unknown_local_capacity(host, "local_capacity_timeout")
+    if "error" in box:
+        return _unknown_local_capacity(host, box["error"])
+    return box.get("result") or _unknown_local_capacity(host, "local_capacity_empty")
+
+
 def verb_probe() -> dict:
     host = _self_host()
     cpus, load_per_core = _cpu_facts()
@@ -558,6 +606,7 @@ def verb_probe() -> dict:
         # written to the `hosts` row (the router's merge is a separate change).
         "provides_measured": provides_measured,
         "probe_errors": probe_errors,
+        "local_capacity": _local_capacity(host),
     }
     facts.update(_fill_facts())
     if _is_windows():

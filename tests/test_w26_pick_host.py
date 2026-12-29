@@ -540,6 +540,22 @@ def test_flag_on_explicit_host_and_tasks_host_are_kept_and_checked(
 
     assert flow.route_hosts == [want]
     assert row_["delegate_log"].startswith(f"host: {want} · load 0.50/core")
+    assert "rejected: none" in row_["delegate_log"]
+    assert f"capacity unreadable (fallback to running: {want})" in row_["delegate_log"]
+
+
+def test_flag_on_explicit_host_with_readable_capacity_ends_with_rejected_none(flow, monkeypatch):
+    monkeypatch.setenv("ORG_HOST_ROUTER", "1")
+    tid = new_task(host="winbox")
+    probe("winbox")
+    monkeypatch.setattr(router.capacity, "count_running", lambda names, **_kw: {
+        h: {"slots_used": 1, "slots_min": 1, "unknown": False, "errors": []} for h in names
+    })
+
+    row_ = run(tid)
+
+    assert flow.route_hosts == ["winbox"]
+    assert row_["delegate_log"].startswith("host: winbox · load 0.50/core")
     assert row_["delegate_log"].endswith("rejected: none")
 
 
