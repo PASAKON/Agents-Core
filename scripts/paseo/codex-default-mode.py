@@ -16,6 +16,7 @@ Usage:
 """
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
@@ -33,6 +34,23 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import agy_permit  # noqa: E402
+
+_AGY_PERMIT_MTIME_NS: int | None = None
+
+
+def _permit():
+    global _AGY_PERMIT_MTIME_NS
+    try:
+        cur = os.stat(agy_permit.__file__).st_mtime_ns
+        if _AGY_PERMIT_MTIME_NS is not None and cur != _AGY_PERMIT_MTIME_NS:
+            importlib.reload(agy_permit)
+        _AGY_PERMIT_MTIME_NS = cur
+    except (OSError, TypeError, AttributeError):
+        pass
+    return agy_permit
+
+
+_permit()
 
 ALLOWED_MODES = frozenset({"default", "auto"})
 BYPASS_APPROVAL_KEYS = frozenset({"approvalPolicy", "approval_policy"})
@@ -152,7 +170,8 @@ def answered_by_rule(line: bytes, *, force_on: bool = False) -> tuple[bytes | No
     method = msg.get("method")
     if method != "session/request_permission" and method not in CMD_APPROVAL_METHODS and method not in FILE_APPROVAL_METHODS:
         return line, None
-    if not force_on and not agy_permit.switched_on():
+    permit = _permit()
+    if not force_on and not permit.switched_on():
         return line, None
 
     params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
@@ -164,7 +183,7 @@ def answered_by_rule(line: bytes, *, force_on: bool = False) -> tuple[bytes | No
         want = "reject_once"
         try:
             call = params["toolCall"]
-            why = agy_permit.refusal(str(call.get("name") or ""), call["rawInput"], cwd, role)
+            why = permit.refusal(str(call.get("name") or ""), call["rawInput"], cwd, role)
             want = "reject_once" if why else "allow_once"
         except (KeyError, TypeError, AttributeError):
             want = "reject_once"
@@ -175,7 +194,7 @@ def answered_by_rule(line: bytes, *, force_on: bool = False) -> tuple[bytes | No
 
     if method in CMD_APPROVAL_METHODS:
         cmd_text = _extract_cmd_text(params)
-        allow = bool(cmd_text) and agy_permit.refusal("run_command", {"CommandLine": cmd_text}, cwd, role) is None
+        allow = bool(cmd_text) and permit.refusal("run_command", {"CommandLine": cmd_text}, cwd, role) is None
         if method == "execCommandApproval":
             decision = "approved" if allow else "denied"
         else:
@@ -185,7 +204,7 @@ def answered_by_rule(line: bytes, *, force_on: bool = False) -> tuple[bytes | No
     # File change / applyPatch approval
     paths = _extract_file_paths(params)
     allow = bool(paths) and all(
-        agy_permit.refusal("write_file", {"Path": p}, cwd, role) is None for p in paths
+        permit.refusal("write_file", {"Path": p}, cwd, role) is None for p in paths
     )
     if method == "applyPatchApproval":
         decision = "approved" if allow else "denied"

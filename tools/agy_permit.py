@@ -897,6 +897,8 @@ TOOLS: dict[str, set[str] | None] = {
     "org_pipes": {"list", "check"},
     "pm_pipe": None,
     "g2_queue": {"add", "status"},
+    "cgo_experiments": {"list", "due", "export-arms", "upsert", "activate", "status"},
+    "take1_prediction": {"prior"},
 }
 PM_ROLE = "project_manager"
 PM_TOOLS: dict[str, set[str] | None] = {
@@ -958,6 +960,16 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
         raise No(f"{name} {rest[0] if rest else ''} is not on the list for rooms")
     if name == "drive_look" and rest[0] == "get" and len(rest) > 2:
         writable(rest[2], cwd, role)
+    if name == "cgo_experiments":
+        sub_writes = rest[0] in {"upsert", "activate", "status"}
+        for k, w in enumerate(rest):
+            opt, eq, value = w.partition("=")
+            if opt.startswith("--") and len(opt) > 3 and "--store-dir".startswith(opt):
+                target = value if eq else (rest[k + 1] if k + 1 < len(rest) else "/")
+                if sub_writes:
+                    writable(target, cwd, role)
+                else:
+                    readable(target, cwd, role)
     if name == "episode_kit":
         for k, w in enumerate(rest):
             opt, eq, value = w.partition("=")

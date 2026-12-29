@@ -646,3 +646,77 @@ def test_xm_tier1_preserved_when_tier2_browser_needs_login_and_api_only_flag(mon
     out = json.loads(capsys.readouterr().out)
     assert out["exness"]["gross_commission_usd"] == 88.0
     assert out["exness"]["source"] == "exness_partner_api"
+
+
+def test_exness_api_tier1a_summary_and_fallback_to_direct():
+    def t1a_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=15.0):
+        assert "/internal/sompong/partner/summary?" in url
+        assert "broker=exness" in url
+        assert headers == {"Authorization": "Bearer test-internal"}
+        return 200, {"broker": "exness", "commission": 321.5}
+
+    r1 = br.collect_exness_api(
+        "2026-12",
+        env={
+            "SOMPONG_INTERNAL_KEY": "test-internal",
+            "LUNAR_PARTNER_API_URL": "http://127.0.0.1:3011",
+            "EXNESS_PARTNER_EMAIL": "p@example.invalid",
+            "EXNESS_PARTNER_PASSWORD": "pw",
+        },
+        http_json=t1a_http,
+    )
+    assert r1["gross_commission_usd"] == 321.5
+    assert r1["rebate_paid_usd"] is None
+    assert r1["source"] == "exness_partner_api"
+    assert r1["reasons"]["rebate_paid_usd"] == "rebate_not_in_exness_api"
+
+    # Unreachable Tier-1a -> falls through to direct /api/auth/
+    def fallback_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=25.0):
+        if "127.0.0.1:3011" in url:
+            raise OSError("partner_http_error")
+        if url.endswith("/api/auth/"):
+            return 200, {"token": "jwt-ok"}
+        if "/api/reports/rewards/" in url:
+            return 200, {"data": [{"reward_date": "2026-12-10", "reward_usd": 55.25}]}
+        if "/api/v2/autorebates/approvals/history/" in url:
+            return 404, {}
+        raise AssertionError(url)
+
+    r2 = br.collect_exness_api(
+        "2026-12",
+        env={
+            "SOMPONG_INTERNAL_KEY": "test-internal",
+            "EXNESS_PARTNER_EMAIL": "p@example.invalid",
+            "EXNESS_PARTNER_PASSWORD": "pw",
+        },
+        http_json=fallback_http,
+    )
+    assert r2["gross_commission_usd"] == 55.25
+    assert r2["source"] == "exness_partner_api"
+
+
+def test_collect_month_api_only_partial_login_needed_and_all_login_needed():
+    def partial_fetcher(broker: str, month: str):
+        if broker == "xm":
+            raise br.LoginNeeded("login_needed")
+        return {
+            "gross_commission_usd": 77.0,
+            "rebate_paid_usd": None,
+            "net_after_rebate_usd": None,
+            "data_as_of": "2026-12-28",
+            "period_from": "2026-12-01",
+            "period_to": "2026-12-31",
+            "source": "exness_partner_api",
+            "reasons": {"rebate_paid_usd": "rebate_not_in_exness_api", "net_after_rebate_usd": "missing_component"},
+        }
+
+    partial = br.collect_month("2026-12", brokers=("xm", "exness"), api_fetcher=partial_fetcher, api_only=True)
+    assert partial["exness"]["gross_commission_usd"] == 77.0
+    assert partial["xm"]["gross_commission_usd"] is None
+    assert partial["xm"]["reasons"]["gross_commission_usd"] == "login_needed"
+
+    def all_fail(broker: str, month: str):
+        raise br.LoginNeeded("login_needed")
+
+    with pytest.raises(br.LoginNeeded):
+        br.collect_month("2026-12", brokers=("xm", "exness"), api_fetcher=all_fail, api_only=True)

@@ -220,9 +220,9 @@ pipes:
     tool: tools/advisor_bridge.py
     card: readonly
     args_note: "verify | poll | push-outbox | sync-brief (owner_only + O_NOFOLLOW + data-only advisor guardrail)"
-    status: building
+    status: working
     probe: ["python3", "tools/advisor_bridge.py", "--help"]
-    known_faults: "Systemd units not installed yet (set to working after deploy card + handshake verify)"
+    known_faults: ""
 
   # --- CFO pipes ---
   - id: cfo-credit-ledger

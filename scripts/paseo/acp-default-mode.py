@@ -12,6 +12,7 @@ last time, kept per binary and request, goes back at once; agy still gets the re
 replaces the kept one instead of reaching Paseo twice.
 """
 import hashlib
+import importlib
 import json
 import os
 import shutil
@@ -24,6 +25,23 @@ import ph_pointer
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import agy_permit  # noqa: E402
+
+_AGY_PERMIT_MTIME_NS: int | None = None
+
+
+def _permit():
+    global _AGY_PERMIT_MTIME_NS
+    try:
+        cur = os.stat(agy_permit.__file__).st_mtime_ns
+        if _AGY_PERMIT_MTIME_NS is not None and cur != _AGY_PERMIT_MTIME_NS:
+            importlib.reload(agy_permit)
+        _AGY_PERMIT_MTIME_NS = cur
+    except (OSError, TypeError, AttributeError):
+        pass
+    return agy_permit
+
+
+_permit()
 
 OPENS_SESSION = {"session/new", "session/load", "session/resume", "session/fork"}
 OTHER_MODES = {"accept-edits", "plan", "auto"}
@@ -199,14 +217,15 @@ def answered_by_rule(line: bytes):
             return line, None
     except ValueError:
         return line, None
-    if not agy_permit.switched_on():
+    permit = _permit()
+    if not permit.switched_on():
         return line, None
     want, params = "reject_once", msg.get("params") if isinstance(msg.get("params"), dict) else {}
     try:
         call = params["toolCall"]
-        why = agy_permit.refusal(
+        why = permit.refusal(
             str(call.get("name") or ""), call["rawInput"], os.getcwd(), os.environ.get("CXO_ROLE", ""),
-            session_id=agy_permit.session_id_from_env(os.environ),
+            session_id=permit.session_id_from_env(os.environ),
             host=os.environ.get("ORG_HOST", ""),
         )
         want = "reject_once" if why else "allow_once"
