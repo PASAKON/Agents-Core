@@ -46,7 +46,10 @@ def test_winbox_only_never_uses_line_api_and_defers_on_logout():
         api_calls.append((method, url))
         return 200, {}
 
-    logout_driver = FixtureBrowserDriver((FIXTURE_DIR / "logout.html").read_text(encoding="utf-8"))
+    logout_driver = FixtureBrowserDriver(
+        (FIXTURE_DIR / "logout.html").read_text(encoding="utf-8"),
+        url="https://account.line.biz/login",
+    )
     bs_logout = BrowserSender(
         ob,
         logout_driver,
