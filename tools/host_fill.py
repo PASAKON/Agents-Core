@@ -52,7 +52,13 @@ def fill(facts: dict, *, rounded: bool = True) -> tuple[float | None, str | None
     return (round(values[highest], 1) if rounded else values[highest]), highest, missing
 
 
-def probe(host: str, timeout: int = 10, retry_timeout: int = 15) -> dict:
+def _is_timeout(exc: BaseException) -> bool:
+    """lib.mesh words an ssh timeout as "no reply in <n>s", never as "timeout"."""
+    msg = str(exc).lower()
+    return isinstance(exc, TimeoutError) or any(w in msg for w in ("no reply in", "timed out", "timeout"))
+
+
+def probe(host: str, timeout: int = 10, retry_timeout: int = 30) -> dict:
     row = {"name": host, "online": False, "fill_pct": None, "highest": None,
            "running": None, "max_workers": config.host(host)["max_workers"],
            "ram_free_gb": None, "ram_total_gb": None,
@@ -83,7 +89,8 @@ def probe(host: str, timeout: int = 10, retry_timeout: int = 15) -> dict:
             row["probe_status"] = "ok"
             row["reason"] = "ok"
         else:
-            # First attempt at `timeout` (10s); one retry at `retry_timeout` (15s, ~25s total).
+            # First attempt at `timeout` (10s); one retry at `retry_timeout` (30s:
+            # winbox answers in 11-14s, longer when two callers probe it together).
             reply = None
             was_slow = False
             last_exc: Exception | None = None
@@ -95,8 +102,7 @@ def probe(host: str, timeout: int = 10, retry_timeout: int = 15) -> dict:
                     break
                 except (mesh.MeshUnreachable, OSError, TimeoutError) as exc:
                     last_exc = exc
-                    msg = str(exc).lower()
-                    if "timed out" in msg or "timeout" in msg or isinstance(exc, TimeoutError):
+                    if _is_timeout(exc):
                         was_slow = True
                         if attempt == 0:
                             continue
@@ -123,8 +129,7 @@ def probe(host: str, timeout: int = 10, retry_timeout: int = 15) -> dict:
                    disk_free_gb=disk_free_gb, disk_total_gb=facts.get("disk_total_gb"),
                    cores=cores, load_per_core=facts.get("load_per_core"))
     except (mesh.MeshUnreachable, OSError, ValueError) as exc:
-        msg = str(exc).lower()
-        status_label = "slow" if ("timed out" in msg or "timeout" in msg) else "no answer"
+        status_label = "slow" if _is_timeout(exc) else "no answer"
         row["probe_status"] = status_label
         row["reason"] = status_label
     return row
