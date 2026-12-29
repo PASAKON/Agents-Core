@@ -100,9 +100,10 @@ when sent. `done` = `answered` + `expired` + `cancelled`.
 6. `command_shaped {field}`: §5 matched the question, an option label or a line of `why` (`field` is `why`, no line index).
 7. `money_needs_command_card {field}`: §6 matched the question or an option label.
 8. `429 too_many_open_questions`: 50 pending questions already (all sessions), or 5 pending from this
-   `requester.session`. `429 too_many_questions`: 10 created by this `requester.session`, or 30 in all, in the
-   last 60 minutes, counting every status (a cancelled question still counts). Security review 2026-10-13: a
-   create → cancel loop kept the open count at 0, and every create queued a `new` mail that buzzes the CEO.
+   `requester.session`. `429 too_many_questions`: 10 unanswered (pending, cancelled, or expired) created by this
+   `requester.session` or 30 unanswered in all, OR 50 total created by this `requester.session` or 120 total in all
+   (counting operator-answered cards), in the last 60 minutes. Security review 2026-10-13 + 2026-12-30: a
+   create → cancel loop still hits the 10 / 30 unanswered cap (only the operator passkey route can mark `'answered'`).
 
 `field` names the place: `question`, `options[1].label`, never the value.
 

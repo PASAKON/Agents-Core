@@ -586,3 +586,78 @@ def test_error_messages_never_leak_secrets_to_stdout_or_stderr(
     _assert_no_secrets(captured.out)
     _assert_no_secrets(captured.err)
     assert "[REDACTED]" in captured.err
+
+
+def test_resolve_requester_session_precedence_and_lockfile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    locks_dir = tmp_path / "locks"
+    locks_dir.mkdir()
+    (locks_dir / "cmo-active").write_text("e785343f\n", encoding="utf-8")
+
+    # 4. Fallback when env unset and no lockfile
+    monkeypatch.delenv("CXO_SESSION_ID", raising=False)
+    empty_dir = tmp_path / "empty_locks"
+    empty_dir.mkdir()
+    monkeypatch.setattr(tp, "ROOT", tmp_path / "no_root")
+    monkeypatch.setattr(tp, "CANONICAL_CALLBACK_DIR", tmp_path / "no_state" / "tiktok")
+    assert tp.resolve_requester_session("cmo") == "cmo-tiktok-post"
+
+    # 3a. Active lockfile with bare hex sid
+    assert tp.resolve_requester_session("cmo", locks_dir=locks_dir) == "cmo-e785343f"
+
+    # 3b. Active lockfile already role-prefixed
+    (locks_dir / "cmo-active").write_text("cmo-e785343f extra\n", encoding="utf-8")
+    assert tp.resolve_requester_session("cmo", locks_dir=locks_dir) == "cmo-e785343f"
+
+    # 3c. Worktree fallback via CANONICAL_CALLBACK_DIR.parent / "locks"
+    canon_locks = tmp_path / "canon_state" / "locks"
+    canon_locks.mkdir(parents=True)
+    (canon_locks / "cmo-active").write_text("a1b2c3d4\n", encoding="utf-8")
+    monkeypatch.setattr(tp, "CANONICAL_CALLBACK_DIR", tmp_path / "canon_state" / "tiktok")
+    assert tp.resolve_requester_session("cmo") == "cmo-a1b2c3d4"
+
+    # 2. CXO_SESSION_ID beats active lockfile
+    monkeypatch.setenv("CXO_SESSION_ID", "11223344")
+    assert tp.resolve_requester_session("cmo", locks_dir=locks_dir) == "cmo-11223344"
+    monkeypatch.setenv("CXO_SESSION_ID", "cmo-55667788")
+    assert tp.resolve_requester_session("cmo", locks_dir=locks_dir) == "cmo-55667788"
+
+    # 1. Explicit --requester-session beats CXO_SESSION_ID and lockfile
+    assert tp.resolve_requester_session("cmo", "e785343f", locks_dir=locks_dir) == "cmo-e785343f"
+    assert tp.resolve_requester_session("cmo", "cmo-99887766", locks_dir=locks_dir) == "cmo-99887766"
+    assert tp.resolve_requester_session("cmo", "project_head-19240a71", locks_dir=locks_dir) == "project_head-19240a71"
+
+    with pytest.raises(ValueError, match="Invalid requester_session"):
+        tp.resolve_requester_session("cmo", "bad session; id")
+
+
+def test_emit_copy_post_card_forwards_requester_session_and_parser_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cover = tmp_path / "cover.png"
+    cover.write_bytes(b"png")
+    monkeypatch.delenv("CXO_SESSION_ID", raising=False)
+    monkeypatch.setenv("CXO_ROLE", "cmo")
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, cwd, env, text, capture_output):
+        seen_cmds.append(cmd)
+        return type("Proc", (), {"returncode": 0, "stdout": "Q-20261230-0101-abcd\n", "stderr": ""})()
+
+    card_id = tp.emit_copy_post_card(
+        account="black_liquidity",
+        cover_path=cover,
+        title="EP.99",
+        description="desc #BlackLiquidity #Forex",
+        publish_id="v_pub_99",
+        requester_session="e785343f",
+        run_cmd_fn=fake_run,
+    )
+    assert card_id == "Q-20261230-0101-abcd"
+    idx = seen_cmds[0].index("--session")
+    assert seen_cmds[0][idx + 1] == "cmo-e785343f"
+
+    parser = tp.build_parser()
+    post_args = parser.parse_args(["post", "--file", "a.mp4", "--requester-session", "e785343f"])
+    assert post_args.requester_session == "e785343f"
+    photo_args = parser.parse_args(["post-photo", "--images", "a.png", "--requester-session", "cmo-e785343f"])
+    assert photo_args.requester_session == "cmo-e785343f"
