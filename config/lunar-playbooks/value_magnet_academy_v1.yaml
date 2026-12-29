@@ -1,0 +1,17 @@
+id: value_magnet_academy_v1
+version: "1.0"
+description: "Free /dashboard/academy E-book/Mini-Course + 0.01 lot MoonRush V2 & MoonFlow SMC unlock funnel."
+pattern: channel_extension
+tool_pack:
+  - partner_lookup_ro
+  - academy_grant_ro
+triggers:
+  - mypasakoncta
+  - ชีททอง1
+  - อินดิเคเตอร์
+  - อีบุ๊ก
+  - คอร์สฟรี
+steps:
+  - deliver_academy_entry
+  - verify_mt5_unlock
+default_escalate_lane: cos

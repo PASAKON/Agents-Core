@@ -1,0 +1,29 @@
+plug_id: bl_line_oa
+channel_slug: black_liquidity
+active: true
+platform: line_oa
+connector:
+  prefer_free_reply_token: true
+  fallback_driver: chat_line_biz
+  typing_settle_s: 75
+storage:
+  state_dir: /opt/MoonieXHQ/Work/bl-line-oa/state
+  ledger_db: bl_line_oa.sqlite3
+  private_vars: private.yaml
+firewall:
+  fact_channel: black_liquidity
+  line_oa_buffer: "@484hmkqs"
+  forbid_handles:
+    - "@mooniex"
+  forbid_pct_promises: true
+routes:
+  - id: safety_missing_money
+    priority: 0
+    match_any_regex:
+      - "เงินหาย"
+      - "ถอนเงิน.*ไม่เข้า"
+      - "ฝากเงิน.*ไม่เข้า"
+    playbook: care_backpay_support_v1
+  - id: default_ib_closing
+    default: true
+    playbook: lunar_ib_closing_v1

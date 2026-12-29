@@ -1,0 +1,31 @@
+plug_id: bl_tiktok
+channel_slug: black_liquidity
+active: true
+platform: tiktok_dm
+connector:
+  cdp_port: 9282
+  home_lock_key: "home:contabo:9282"
+  self_handle: black_liquidity
+  typing_settle_s: 75
+storage:
+  state_dir: /opt/MoonieXHQ/Work/bl-dm/state
+  ledger_db: bl_dm.sqlite3
+  private_vars: private.yaml
+firewall:
+  fact_channel: black_liquidity
+  line_oa_buffer: "@484hmkqs"
+  forbid_handles:
+    - "@mooniex"
+  forbid_pct_promises: true
+routes:
+  - id: safety_missing_money
+    priority: 0
+    match_any_regex:
+      - "เงินหาย"
+      - "ถอนเงิน.*ไม่เข้า"
+      - "ฝากเงิน.*ไม่เข้า"
+      - "back[- ]?pay"
+    playbook: care_backpay_support_v1
+  - id: default_ib_closing
+    default: true
+    playbook: lunar_ib_closing_v1

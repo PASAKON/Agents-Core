@@ -1,0 +1,39 @@
+plug_id: mypasakon_tiktok
+channel_slug: mypasakon
+active: true
+platform: tiktok_dm
+connector:
+  cdp_port: 9292
+  home_lock_key: "home:contabo:9292"
+  self_handle: mypasakon
+  typing_settle_s: 75
+storage:
+  state_dir: /opt/MoonieXHQ/Work/mpk-dm/state
+  ledger_db: mpk_dm.sqlite3
+  private_vars: private.yaml
+firewall:
+  fact_channel: mypasakon
+  line_oa_buffer: "@mooniex"
+  forbid_handles:
+    - "@484hmkqs"
+  forbid_pct_promises: true
+routes:
+  - id: safety_missing_money
+    priority: 0
+    match_any_regex:
+      - "เงินหาย"
+      - "ถอนเงิน.*ไม่เข้า"
+      - "ฝากเงิน.*ไม่เข้า"
+    playbook: care_backpay_support_v1
+  - id: mpk_value_magnet
+    priority: 1
+    match_keywords:
+      - mypasakoncta
+      - ชีททอง1
+      - อินดิเคเตอร์
+      - อีบุ๊ก
+      - คอร์สฟรี
+    playbook: value_magnet_academy_v1
+  - id: default_ib_closing
+    default: true
+    playbook: lunar_ib_closing_v1

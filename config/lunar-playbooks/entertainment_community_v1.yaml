@@ -1,0 +1,11 @@
+id: entertainment_community_v1
+version: "1.0"
+description: "Non-IB story/community reply playbook with strictly zero broker or rebate tools."
+pattern: non_ib_community
+tool_pack: []
+forbidden_terms:
+  - rebate
+  - รีเบต
+  - exness
+  - codexm
+default_escalate_lane: cmo
