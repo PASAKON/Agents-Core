@@ -65,3 +65,129 @@ def test_a_real_login_is_left_for_a_person(kw):
     p = Page(**kw)
     care_inbox._goto_signed_in(p, CHAT)
     assert "/login" in p.url and p.clicks == 1 and p.gotos == 1
+
+
+@pytest.mark.parametrize(
+    "url,expected_err,expected_log,forbidden",
+    [
+        (
+            "https://account.line.biz/login?redirect=/secret&token=abc123",
+            "oa_not_signed_in",
+            "account.line.biz/login",
+            "token=abc123",
+        ),
+        (
+            "https://access.line.me/oauth2/v2.1/login?state=xyz999",
+            "oa_not_signed_in",
+            "access.line.me/oauth2/v2.1/login",
+            "state=xyz999",
+        ),
+        (
+            "https://chat.line.biz/Uotheraccount?msg=private",
+            "oa_wrong_channel",
+            "chat.line.biz/Uotheraccount",
+            "msg=private",
+        ),
+        (
+            "https://chat.line.biz/error?detail=page_text_here",
+            "oa_wrong_channel",
+            "chat.line.biz/error",
+            "detail=page_text_here",
+        ),
+        (
+            "about:blank",
+            "oa_wrong_channel",
+            "about:blank",
+            "customer",
+        ),
+    ],
+)
+def test_classify_oa_page_error_splits_login_vs_wrong_and_logs_host_path_only(
+    capsys, url, expected_err, expected_log, forbidden
+):
+    class _Page:
+        def __init__(self, u):
+            self.url = u
+
+    err = care_inbox._classify_oa_page_error(_Page(url))
+    captured = capsys.readouterr().err
+    assert err == expected_err
+    assert expected_log in captured
+    assert forbidden not in captured
+    assert "?" not in captured
+
+
+def test_oa_rows_only_opens_relay_for_oa_not_signed_in(monkeypatch):
+    from datetime import datetime, timezone
+    from tools import care_runner
+
+    calls = []
+    monkeypatch.setattr(care_runner, "_auto_open_winbox_oa_relay_request", lambda: calls.append(1))
+    now_th = datetime(2026, 12, 29, 10, 0, tzinfo=timezone.utc)
+
+    # oa_not_signed_in -> opens relay and returns []
+    rows = care_runner._oa_rows(
+        None,
+        now_th,
+        lambda **_: {"ok": False, "error": "oa_not_signed_in", "threads": []},
+        lambda *a, **k: {"ok": False},
+    )
+    assert rows == []
+    assert calls == [1]
+
+    # oa_wrong_channel -> raises RuntimeError, never opens relay
+    with pytest.raises(RuntimeError, match="oa_fallback_list_failed:oa_wrong_channel"):
+        care_runner._oa_rows(
+            None,
+            now_th,
+            lambda **_: {"ok": False, "error": "oa_wrong_channel", "threads": []},
+            lambda *a, **k: {"ok": False},
+        )
+    assert calls == [1]
+
+
+def test_auto_open_relay_checks_open_state_and_handles_exit_5(tmp_path):
+    from types import SimpleNamespace
+    from tools import care_runner
+
+    state_file = tmp_path / "relay_9285_request.txt"
+
+    # 1. Request already open in list -> returns existing id, never calls open
+    cmds_1 = []
+
+    def runner_already_open(cmd, **kw):
+        cmds_1.append(" ".join(cmd))
+        assert "list" in cmds_1[-1]
+        return SimpleNamespace(
+            returncode=0,
+            stdout="rq-abcdef12  line-oa-win  port=9285  open\n",
+            stderr="",
+        )
+
+    assert care_runner._auto_open_winbox_oa_relay_request(state_file=state_file, run_fn=runner_already_open) == "rq-abcdef12"
+    assert len(cmds_1) == 1
+
+    # 2. No open request + open exits 5 (no login showing) -> treated as not_needed, not error
+    cmds_2 = []
+
+    def runner_exit_5(cmd, **kw):
+        line = " ".join(cmd)
+        cmds_2.append(line)
+        if "relay-request.mjs list" in line:
+            return SimpleNamespace(returncode=0, stdout="(no open requests)\n", stderr="")
+        return SimpleNamespace(returncode=5, stdout="no login page showing\n", stderr="")
+
+    assert care_runner._auto_open_winbox_oa_relay_request(state_file=state_file, run_fn=runner_exit_5) == "not_needed"
+    assert len(cmds_2) == 2
+    assert not state_file.exists()
+
+    # 3. No open request + open exits 0 -> records rq id
+    def runner_open_ok(cmd, **kw):
+        line = " ".join(cmd)
+        if "relay-request.mjs list" in line:
+            return SimpleNamespace(returncode=0, stdout="(no open requests)\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="opened rq-11223344\n", stderr="")
+
+    assert care_runner._auto_open_winbox_oa_relay_request(state_file=state_file, run_fn=runner_open_ok) == "rq-11223344"
+    assert state_file.read_text(encoding="utf-8").strip() == "rq-11223344"
+

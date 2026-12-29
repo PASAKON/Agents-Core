@@ -718,46 +718,95 @@ def _stage_customer_media(
     return mdir, saved_files
 
 
-def _auto_open_winbox_oa_relay_request() -> str | None:
-    """Auto-open a `relay-login` request on `winbox:9285` (2h cooldown) whenever `chat.line.biz` is logged out."""
-    cooldown_file = WORK_CARE_ROOT / "state" / "relay_9285_cooldown.txt"
-    now_ts = time.time()
-    try:
-        if cooldown_file.is_file():
-            last_ts = float(cooldown_file.read_text(encoding="utf-8").strip().split()[0])
-            if (now_ts - last_ts) < 7200:
-                return None
-    except Exception:  # noqa: BLE001
-        pass
+RELAY_EXIT_NOT_NEEDED = 5
+_RELAY_RQ_RE = re.compile(r"\b(rq-[0-9a-f]{6,12})\b")
 
+
+def _find_open_oa_relay_request(output: str, *, remembered_rq: str = "") -> str | None:
+    """Return an open `rq-...` id for `line-oa-win`/port `9285` from `relay-request.mjs list` output."""
+    text = str(output or "")
+    if not text.strip() or "no open requests" in text.lower():
+        return None
+    for line in text.splitlines():
+        m = _RELAY_RQ_RE.search(line)
+        if not m:
+            continue
+        rq = m.group(1)
+        low = line.lower()
+        if (remembered_rq and rq == remembered_rq) or "line-oa-win" in low or "9285" in low or "chat.line.biz" in low:
+            return rq
+    return None
+
+
+def _auto_open_winbox_oa_relay_request(
+    *,
+    state_file: Path | None = None,
+    run_fn: Callable[..., Any] | None = None,
+) -> str | None:
+    """Open at most one `relay-login` request on `winbox:9285` when `chat.line.biz` is signed out.
+
+    Checks `relay-request.mjs list` instead of a 2-hour cooldown timer so an already-open
+    request never triggers a second one. Treats exit code 5 from `open` ("no login showing")
+    as `"not_needed"`, not an error.
+    """
     import subprocess
 
-    cmd = [
-        "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=8",
-        "winbox",
-        'cd /d C:\\Users\\passg\\MoonieXHQ\\Projects\\MoonieX\\Console && '
-        'node scripts\\relay-request.mjs open --port 9285 --home line-oa-win '
-        '--site https://chat.line.biz/U99c5594629de944663aedf8a57396c14 '
-        '--account "LINE OA (@mooniex & @484hmkqs)" '
-        '--why "chat.line.biz session expired - tap Log in with LINE account then Continue as G." '
-        '--by org-care-runner',
-    ]
+    eff_state_file = state_file if state_file is not None else (WORK_CARE_ROOT / "state" / "relay_9285_request.txt")
+    runner = run_fn or subprocess.run
+    remembered_rq = ""
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
-        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        m = re.search(r"\b(rq-[0-9a-f]{6,12})\b", out)
-        rq_id = m.group(1) if m else ("already_open" if proc.returncode == 0 else None)
-        if rq_id:
-            cooldown_file.parent.mkdir(parents=True, exist_ok=True)
-            cooldown_file.write_text(f"{now_ts} {rq_id}\n", encoding="utf-8")
-            return rq_id
+        if eff_state_file.is_file():
+            m_rem = _RELAY_RQ_RE.search(eff_state_file.read_text(encoding="utf-8"))
+            if m_rem:
+                remembered_rq = m_rem.group(1)
+    except OSError:
+        remembered_rq = ""
+
+    ssh_prefix = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "winbox"]
+    console_cd = "cd /d C:\\Users\\passg\\MoonieXHQ\\Projects\\MoonieX\\Console && "
+
+    list_cmd = ssh_prefix + [console_cd + "node scripts\\relay-request.mjs list"]
+    try:
+        list_proc = runner(list_cmd, capture_output=True, text=True, timeout=20, check=False)
     except Exception:  # noqa: BLE001
         return None
-    return None
+    if int(getattr(list_proc, "returncode", 1)) != 0:
+        return None
+    list_out = (getattr(list_proc, "stdout", "") or "") + "\n" + (getattr(list_proc, "stderr", "") or "")
+    existing_rq = _find_open_oa_relay_request(list_out, remembered_rq=remembered_rq)
+    if existing_rq:
+        return existing_rq
+    if remembered_rq:
+        try:
+            eff_state_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    open_cmd = ssh_prefix + [
+        console_cd
+        + "node scripts\\relay-request.mjs open --port 9285 --home line-oa-win "
+        "--site https://chat.line.biz/U99c5594629de944663aedf8a57396c14 "
+        '--account "LINE OA (@mooniex & @484hmkqs)" '
+        '--why "chat.line.biz session expired - tap Log in with LINE account then Continue as G." '
+        "--by org-care-runner",
+    ]
+    try:
+        proc = runner(open_cmd, capture_output=True, text=True, timeout=20, check=False)
+        rc = int(getattr(proc, "returncode", 1))
+        if rc == RELAY_EXIT_NOT_NEEDED:
+            return "not_needed"
+        out = (getattr(proc, "stdout", "") or "") + "\n" + (getattr(proc, "stderr", "") or "")
+        m = _RELAY_RQ_RE.search(out)
+        rq_id = m.group(1) if m else ("already_open" if rc == 0 else None)
+        if rq_id and m:
+            try:
+                eff_state_file.parent.mkdir(parents=True, exist_ok=True)
+                eff_state_file.write_text(f"{rq_id}\n", encoding="utf-8")
+            except OSError:
+                pass
+        return rq_id
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _is_fresh_oa_timestamp(stamp: str, now_th: datetime) -> bool:
@@ -793,7 +842,7 @@ def _oa_rows(conn: sqlite3.Connection, now_th: datetime, fetch_fn: Callable[...,
     result = fetch_fn(limit=100)
     if not result.get("ok"):
         err_code = str(result.get("error") or "")
-        if "oa_not_signed_in" in err_code:
+        if err_code == "oa_not_signed_in":
             _auto_open_winbox_oa_relay_request()
             return []
         raise RuntimeError(f"oa_fallback_list_failed:{err_code}")

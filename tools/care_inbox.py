@@ -881,6 +881,56 @@ def _open_or_reuse_oa_page(
         lock_cm.__exit__(None, None, None)
 
 
+def _url_host_path(raw_url: str | None) -> str:
+    """Return only `host/path` (no query string, fragment, userinfo, or page text) for safe logging."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    if s.lower().startswith("about:"):
+        return "about:blank"
+    try:
+        parts = urllib.parse.urlsplit(s)
+    except ValueError:
+        return ""
+    host = (parts.hostname or "").lower()
+    path = parts.path or ""
+    if not host:
+        return path
+    return f"{host}{path}"
+
+
+def _is_line_login_url(raw_url: str | None) -> bool:
+    """True only for LINE login pages (`account.line.biz/login`, `access.line.me`)."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(s)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    path = (parts.path or "").lower()
+    if host == "account.line.biz" and (path == "/login" or path.startswith("/login/")):
+        return True
+    if host == "access.line.me" or host.endswith(".access.line.me"):
+        return True
+    return False
+
+
+def _classify_oa_page_error(page: Any) -> str:
+    """Split missing-channel state after `_goto_signed_in()` into `oa_not_signed_in` vs `oa_wrong_channel`.
+
+    Logs only host and path (never query string, page text, customer name, or message).
+    """
+    raw_url = getattr(page, "url", "")
+    loc = _url_host_path(raw_url) or "unknown"
+    if _is_line_login_url(raw_url):
+        sys.stderr.write(f"[care] oa_not_signed_in at {loc}\n")
+        return "oa_not_signed_in"
+    sys.stderr.write(f"[care] oa_wrong_channel at {loc}\n")
+    return "oa_wrong_channel"
+
+
 def _goto_signed_in(page: Any, url: str) -> None:
     """Open the channel; when LINE signed us out, resume the login the browser remembers (never a password)."""
     from lib.care.browser_sender import resume_line_sso
@@ -924,7 +974,7 @@ def fetch_oa_list_local(
             _goto_signed_in(page, profile.oa_chat_url)
             body_txt = page.locator("body").inner_text()
             if profile.channel_display_name not in body_txt:
-                return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel", "threads": []}
+                return {"ok": False, "error": _classify_oa_page_error(page), "threads": []}
 
         threads = page.evaluate(
             """(maxItems) => {
@@ -1021,7 +1071,7 @@ def _read_oa_chat(
             _goto_signed_in(page, profile.oa_chat_url)
             body_txt = page.locator("body").inner_text()
             if profile.channel_display_name not in body_txt:
-                return {"ok": False, "error": "oa_not_signed_in_or_wrong_channel"}
+                return {"ok": False, "error": _classify_oa_page_error(page)}
 
         from lib.care.browser_sender import open_chat
 
