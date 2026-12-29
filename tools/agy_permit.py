@@ -909,7 +909,11 @@ PM_TOOLS: dict[str, set[str] | None] = {
     "portfolio": {"show", "report", "monitor", "eta-stats"},
     "org_pipes": {"list", "check"},
 }
-CLEVEL_TOOLS: dict[str, set[str] | None] = {"spawn_ph": None}
+CLEVEL_TOOLS: dict[str, set[str] | None] = {
+    "spawn_ph": None,
+    "ph_fresh": None,
+    "ph_cortex_guard": {"scan", "heal"},
+}
 COO_TOOLS: dict[str, set[str] | None] = {"care_approved_reply": {"card", "raise", "posts"},
                                          "ask_run": TOOLS["ask_run"] | {"payout", "slip"}}
 CLEVELS = ("cto", "cmo", "coo", "cfo", "cgo")

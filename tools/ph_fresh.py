@@ -185,6 +185,7 @@ def fresh(
     status_file: Path | None = None,
     locks_dir: Path | None = None,
     root: Path = ROOT,
+    allow_error_stop: bool = False,
 ) -> dict:
     if not SID_RE.fullmatch(sid):
         raise Refused(f"invalid session id {sid!r} (expected 8 lowercase hex chars)")
@@ -221,7 +222,7 @@ def fresh(
     status = str(info.get("Status") or info.get("status") or "").strip().lower()
     if status == "permission":
         raise Refused(f"old agent {old} has a pending permission request")
-    if status not in IDLE_STATUSES:
+    if status not in IDLE_STATUSES and not allow_error_stop:
         raise Refused(f"old agent {old} is not idle (status={status or '?'})")
 
     perm = _pending_permissions(old, info)
@@ -326,9 +327,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("sid", help="8-hex Project Head session id")
     ap.add_argument("--prompt-file", required=True, type=Path, help="file containing the opening prompt")
     ap.add_argument("--status-file", type=Path, help="explicit STATUS file to verify freshness against")
+    ap.add_argument(
+        "--allow-error-stop",
+        action="store_true",
+        help="stop and rotate a crashed agent even if Paseo status has not yet transitioned to idle",
+    )
     args = ap.parse_args(argv)
     try:
-        out = fresh(args.sid, args.prompt_file, status_file=args.status_file)
+        out = fresh(
+            args.sid,
+            args.prompt_file,
+            status_file=args.status_file,
+            allow_error_stop=bool(args.allow_error_stop),
+        )
     except Refused as e:
         print(f"ph_fresh: refused: {e}", file=sys.stderr)
         return 1

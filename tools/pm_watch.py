@@ -745,6 +745,12 @@ def run_tick(
     """Run one zero-model watcher tick (wakes LLM only on change, due nudge, event, or 8h review)."""
     now_dt = _to_utc(now) or utc_now()
     mpath = metrics_path if metrics_path is not None else default_metrics_path(reg)
+    if locks_dir is None and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from tools import ph_cortex_guard
+            ph_cortex_guard.auto_heal_or_rotate_all(dry_run=dry_run)
+        except Exception:
+            pass
     sync_res = sync_hub_orders(reg, conn=hub_conn, now=now_dt) if not dry_run else {"imported": 0, "skipped": 0, "source_missing": False, "pm_ids": []}
     imported = int(sync_res.get("imported") or 0)
     tasks = reg.list_tasks()
