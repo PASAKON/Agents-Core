@@ -1,0 +1,17 @@
+# Universal 9-System Channel Manifest (#140B) — zero real partner links/codes in git.
+slug: black_liquidity
+archetype: trader_ib
+active: true
+platforms:
+  - tiktok
+self_handle: black_liquidity
+cdp_port: 9282
+home_lock_key: "home:contabo:9282"
+dm_config: config/bl-dm.yaml
+dm_state_dir: /opt/MoonieXHQ/Work/bl-dm/state
+dm_ledger_filename: bl_dm.sqlite3
+comment_inbox_replies: config/bl-comment-inbox-replies.md
+comment_state_dir: state/bl-comment-reply
+line_oa_buffer: "@484hmkqs"
+brand_hashtag: "#blackliquidity"
+custom_overrides: {}

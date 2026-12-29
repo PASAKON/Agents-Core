@@ -27,6 +27,8 @@ _EXTRA_CHANNEL_ALIASES: dict[str, str] = {
     "bl_line_oa": "black_liquidity",
     "line_bl": "black_liquidity",
     "line_mooniex": "mooniex",
+    "mpk_tiktok_dm": "mypasakon",
+    "mpk_dm": "mypasakon",
 }
 
 _URL_RE = re.compile(r"https?://[^\s<>()\"'\]]+", re.IGNORECASE)

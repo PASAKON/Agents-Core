@@ -32,7 +32,20 @@ from tools.care_counts import when, write_private  # noqa: E402
 AGENT = Path("/opt/MoonieXHQ/Work/LunarAgent/state")
 CARE = Path("/opt/MoonieXHQ/Work/MoonieXCare/state")
 DM = Path("/opt/MoonieXHQ/Work/bl-dm/state/bl_dm.sqlite3")
+MPK_DM = Path("/opt/MoonieXHQ/Work/mpk-dm/state/mpk_dm.sqlite3")
 OUT = Path("/opt/MoonieXHQ/Work/MoonieXCare/coo-report/lunar-health.json")
+CHANNEL_DM_CONFIGS: dict[str, dict[str, Any]] = {
+    "black_liquidity": {
+        "feature": "tiktok_dm",
+        "dm": DM,
+        "lock_key": "home:contabo:9282",
+    },
+    "mypasakon": {
+        "feature": "tiktok_dm_mypasakon",
+        "dm": MPK_DM,
+        "lock_key": "home:contabo:9292",
+    },
+}
 
 # Minutes without one finished run before a job counts as silent. Each is above the longest gap measured
 # 21-24 Dec 2026, when jobs that share a browser wait for each other.
@@ -117,21 +130,25 @@ def check_jobs(log: sqlite3.Connection, cron: Path, now: datetime) -> list[Probl
                     found.append((f"failing:{job}", job, f"ล้มเหลว {FAILS_IN_A_ROW} รอบติดกัน: {kind}"))
         if busy_jobs:
             # Review 1 #6: ONE hold = ONE alarm per lock, listing the holder and all waiting jobs!
-            lock_key = "home:contabo:9282"
-            holder_note = ""
-            try:
-                from tools import home_lock
-                q = home_lock.queue_status(lock_key)
-                holder = (q.get("holder") or {}).get("owner")
-                if holder:
-                    holder_note = f" (ผู้ถือ lock: {holder})"
-            except Exception:
+            by_lock: dict[str, list[str]] = {}
+            for j in busy_jobs:
+                lk = "home:contabo:9292" if j.startswith("mpk_") else "home:contabo:9282"
+                by_lock.setdefault(lk, []).append(j)
+            for lock_key, jobs_for_lock in sorted(by_lock.items()):
                 holder_note = ""
-            found.append((
-                f"browser_busy:{lock_key}",
-                lock_key,
-                f"งานรอเบราว์เซอร์นานติดกัน (browser_busy: {', '.join(sorted(busy_jobs))}){holder_note}",
-            ))
+                try:
+                    from tools import home_lock
+                    q = home_lock.queue_status(lock_key)
+                    holder = (q.get("holder") or {}).get("owner")
+                    if holder:
+                        holder_note = f" (ผู้ถือ lock: {holder})"
+                except Exception:
+                    holder_note = ""
+                found.append((
+                    f"browser_busy:{lock_key}",
+                    lock_key,
+                    f"งานรอเบราว์เซอร์นานติดกัน (browser_busy: {', '.join(sorted(jobs_for_lock))}){holder_note}",
+                ))
     log.execute("INSERT OR REPLACE INTO cursors VALUES ('cron', ?)", (newest,))
     return found
 
@@ -163,13 +180,14 @@ def _start(text: Any) -> str:
     return re.sub(r"\s+", "", re.sub(r"^(You|คุณ):", "", str(text or "").strip()))[:30]
 
 
-def check_dm(db: Path, now: datetime) -> list[Problem]:
+def check_dm(db: Path, now: datetime, *, feature: str = "tiktok_dm") -> list[Problem]:
     """A customer wrote last and LuNar never finished looking at it.
 
     Every finished look (answered by a person, needs no reply, handed over) saves the newest line of the chat in
     `last_handled_preview`. So the chat is unhandled only while that line is empty or older than the customer's.
     """
     found: list[Problem] = []
+    key_prefix = "dm" if feature == "tiktok_dm" else f"dm:{feature}"
     with closing(_read(db)) as conn:
         for cid, handle, at, preview in conn.execute(
                 "SELECT id, user_handle, last_user_msg_at, last_handled_preview FROM conversations "
@@ -178,7 +196,7 @@ def check_dm(db: Path, now: datetime) -> list[Problem]:
                 "SELECT text FROM messages WHERE conversation_id=? AND ts < ?", (cid, at))
                 for t in [text, *str(text or "").splitlines()]}
             if _minutes(at, now) > UNANSWERED_MIN and (not _start(preview) or _start(preview) in older):
-                found.append((f"dm:{cid}:{at}", "tiktok_dm",
+                found.append((f"{key_prefix}:{cid}:{at}", feature,
                               f"@{handle} ทักล่าสุด {when(at):%d/%m %H:%M} น. ยังไม่ได้ตอบ"))
     return found
 
@@ -232,15 +250,19 @@ def _guard(name: str, fn: Callable[[], list[Problem]]) -> list[Problem]:
         return [(f"unreadable:{name}", name, f"อ่านบัญชีงานไม่ได้ ({type(exc).__name__})")]
 
 
-def run(log_path: Path, *, agent: Path, care: Path, dm: Path, now: datetime,
-        tell: Callable[[str], bool]) -> dict[str, Any]:
+def run(log_path: Path, *, agent: Path, care: Path, dm: Path | None, now: datetime,
+        tell: Callable[[str], bool], extra_dms: dict[str, Path] | None = None,
+        dm_feature: str = "tiktok_dm") -> dict[str, Any]:
     with closing(sqlite3.connect(log_path, timeout=10)) as log, log:
         log.executescript(SCHEMA)
         found = _guard("jobs", lambda: check_jobs(log, agent / "lunar_cron.sqlite3", now))
         found += _guard("ai_turn", lambda: record_turns(log, agent / "lunar_agno.db"))
         for feature, name in LINE_ACCOUNTS.items():
             found += _guard(feature, lambda f=feature, n=name: check_line(care / n, f, now))
-        found += _guard("tiktok_dm", lambda: check_dm(dm, now))
+        if dm is not None:
+            found += _guard(dm_feature, lambda d=dm, f=dm_feature: check_dm(d, now, feature=f))
+        for feat, extra_path in (extra_dms or {}).items():
+            found += _guard(feat, lambda d=extra_path, f=feat: check_dm(d, now, feature=f))
 
         stamp = now.astimezone(timezone.utc).isoformat(timespec="seconds")
         keys = {k for k, _, _ in found}
@@ -300,7 +322,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--log", type=Path, default=AGENT / "lunar_watch.sqlite3")
     p.add_argument("--agent-state", type=Path, default=AGENT)
     p.add_argument("--care-state", type=Path, default=CARE)
-    p.add_argument("--dm-ledger", type=Path, default=DM)
+    p.add_argument("--channel", choices=("black_liquidity", "mypasakon", "all"), default="black_liquidity",
+                   help="channel DM ledger(s) to monitor (default: black_liquidity; 'all' adds mypasakon when present)")
+    p.add_argument("--dm-ledger", type=Path, default=None)
+    p.add_argument("--mpk-dm-ledger", type=Path, default=MPK_DM)
     p.add_argument("--out", type=Path, default=OUT)
     p.add_argument("--group", default="sompong", help="group that may read the report; '' leaves it alone")
     p.add_argument("--dry-run", action="store_true", help="print the letter and the report; send and write nothing "
@@ -311,8 +336,18 @@ def main(argv: list[str] | None = None) -> int:
         print(body)
         return False
 
-    report = run(a.log, agent=a.agent_state, care=a.care_state, dm=a.dm_ledger, now=datetime.now(timezone.utc),
-                 tell=show if a.dry_run else tell_coo)
+    extra_dms: dict[str, Path] = {}
+    if a.channel == "mypasakon":
+        dm_path: Path | None = a.dm_ledger or a.mpk_dm_ledger
+        dm_feature = "tiktok_dm_mypasakon"
+    else:
+        dm_path = a.dm_ledger or DM
+        dm_feature = "tiktok_dm"
+        if a.channel == "all" and a.mpk_dm_ledger.is_file():
+            extra_dms["tiktok_dm_mypasakon"] = a.mpk_dm_ledger
+
+    report = run(a.log, agent=a.agent_state, care=a.care_state, dm=dm_path, now=datetime.now(timezone.utc),
+                 tell=show if a.dry_run else tell_coo, extra_dms=extra_dms, dm_feature=dm_feature)
     text = json.dumps(report, ensure_ascii=False, indent=1) + "\n"
     if a.dry_run:
         print(text)

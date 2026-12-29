@@ -1,0 +1,10 @@
+# Channel manifest for Jade Tally (#140B).
+# Proves entertainment_ip archetype strictly skips all IB/broker systems (1, 2, 3, 6, 7).
+slug: jadetally
+archetype: entertainment_ip
+active: false
+platforms:
+  - youtube
+brand_hashtag: "#jadetally"
+custom_overrides:
+  youtube_multilang_ab: true

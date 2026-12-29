@@ -502,6 +502,11 @@ def _parse_json_opener(raw_content: str) -> str:
     return first_line
 
 
+def _opener_system_prompt(channel_slug: str = "black_liquidity") -> str:
+    brand = "MYPASAKON" if str(channel_slug or "").strip().lower() == "mypasakon" else "BLACK LIQUIDITY"
+    return _OPENER_SYSTEM_PROMPT.replace("BLACK LIQUIDITY", brand)
+
+
 def _call_gemini_opener(
     api_key: str,
     *,
@@ -510,6 +515,7 @@ def _call_gemini_opener(
     avoid_texts: Sequence[str],
     model: str = GEMINI_MODEL,
     timeout_s: float = 15.0,
+    channel_slug: str = "black_liquidity",
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]] | None = None,
 ) -> str:
     user_payload = {
@@ -518,7 +524,7 @@ def _call_gemini_opener(
         "avoid_recent_openers": list(avoid_texts)[:12],
     }
     body: dict[str, Any] = {
-        "systemInstruction": {"parts": [{"text": _OPENER_SYSTEM_PROMPT}]},
+        "systemInstruction": {"parts": [{"text": _opener_system_prompt(channel_slug)}]},
         "contents": [{"role": "user", "parts": [{"text": json.dumps(user_payload, ensure_ascii=False)}]}],
         "generationConfig": {
             "temperature": 0.85,
@@ -544,6 +550,7 @@ def _call_openrouter_opener(
     avoid_texts: Sequence[str],
     model: str = OPENROUTER_DEFAULT_MODEL,
     timeout_s: float = 15.0,
+    channel_slug: str = "black_liquidity",
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]] | None = None,
 ) -> str:
     user_payload = {
@@ -556,7 +563,7 @@ def _call_openrouter_opener(
         "temperature": 0.85,
         "max_tokens": 180,
         "messages": [
-            {"role": "system", "content": _OPENER_SYSTEM_PROMPT},
+            {"role": "system", "content": _opener_system_prompt(channel_slug)},
             {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
         ],
     }
@@ -597,6 +604,7 @@ def generate_offense_opener(
     rng: random.Random | None = None,
     http_post: Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]] | None = None,
     similarity_threshold: float = OFFENSE_SIMILARITY_MAX,
+    channel_slug: str = "black_liquidity",
 ) -> tuple[str, str]:
     """Generate 1 validated LuNar Phase 1 opener bubble `< similarity_threshold` vs `avoid_texts`.
 
@@ -609,6 +617,7 @@ def generate_offense_opener(
     eff_env = os.environ if env is None else env
     r = rng or random.Random()
     avoid_list = [str(x).strip() for x in avoid_texts if str(x or "").strip()]
+    brand_label = "MYPASAKON" if str(channel_slug or "").strip().lower() == "mypasakon" else "Black Liquidity"
 
     if use_llm:
         gemini_key = (eff_env.get("GEMINI_API_KEY") or "").strip()
@@ -621,6 +630,7 @@ def generate_offense_opener(
                         intent=intent,
                         comment_text=comment_text,
                         avoid_texts=local_avoid,
+                        channel_slug=channel_slug,
                         http_post=http_post,
                     )
                 except Exception:
@@ -640,6 +650,7 @@ def generate_offense_opener(
                         intent=intent,
                         comment_text=comment_text,
                         avoid_texts=local_avoid,
+                        channel_slug=channel_slug,
                         http_post=http_post,
                     )
                 except Exception:
@@ -650,9 +661,14 @@ def generate_offense_opener(
                     local_avoid.append(cand)
 
     # Curated template pool fallback: shuffle intent pool + general rebate pool
-    primary_pool = list(OFFENSE_OPENER_POOL_BY_INTENT.get(intent, OFFENSE_OPENER_POOL_BY_INTENT["rebate"]))
+    primary_pool = [
+        x.replace("Black Liquidity", brand_label)
+        for x in OFFENSE_OPENER_POOL_BY_INTENT.get(intent, OFFENSE_OPENER_POOL_BY_INTENT["rebate"])
+    ]
     backup_pool = [
-        x for x in OFFENSE_OPENER_POOL_BY_INTENT["rebate"] if x not in primary_pool
+        x.replace("Black Liquidity", brand_label)
+        for x in OFFENSE_OPENER_POOL_BY_INTENT["rebate"]
+        if x.replace("Black Liquidity", brand_label) not in primary_pool
     ]
     r.shuffle(primary_pool)
     r.shuffle(backup_pool)

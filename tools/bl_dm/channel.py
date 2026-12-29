@@ -150,8 +150,24 @@ BLACK_LIQUIDITY_CHANNEL = ChannelSettings(
 
 DEFAULT_CHANNEL = BLACK_LIQUIDITY_CHANNEL
 
+# MYPASAKON (#140A): isolated port/lock/config/ledger; NEVER inherits BL tutorial links or codes.
+# Optional channel tutorial links or partner vars load from /opt/MoonieXHQ/Work/mpk-dm/state/private.yaml (0600).
+MYPASAKON_CHANNEL = ChannelSettings(
+    slug="mypasakon",
+    self_handle="mypasakon",
+    cdp_url="http://127.0.0.1:9292",
+    cdp_port=9292,
+    home_lock_key="home:contabo:9292",
+    config_path=REPO_ROOT / "config" / "mpk-dm.yaml",
+    state_dir=Path("/opt/MoonieXHQ/Work/mpk-dm/state"),
+    ledger_filename="mpk_dm.sqlite3",
+    account_slug="mpk-dm",
+    tutorial_links={},
+)
+
 CHANNELS: dict[str, ChannelSettings] = {
     DEFAULT_CHANNEL_SLUG: BLACK_LIQUIDITY_CHANNEL,
+    "mypasakon": MYPASAKON_CHANNEL,
 }
 
 
