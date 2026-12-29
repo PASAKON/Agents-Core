@@ -32,6 +32,13 @@ then, correcting it: "Session CMO อยู่บน Contabo ได้ แต่
   Contabo or winbox. Delegate it with `host=mac`; Mac offline: it waits, ask by card only if a deadline is at risk.
 - How a Contabo session hands over: code and scripts by git, media by Drive (md5), never by hand copy.
 
+## Daily Recurring Production, Competitor Module Extraction & +N Channel Scaling (CEO 2026-12-30, #139)
+
+1. **Daily Competitor Viral Module / Template Extraction (`1 × N` per day, where `N = active_channels`, NEVER hardcoded to `2`; currently `N = 2` for `MYPASAKON` + `BLACK LIQUIDITY` = `2/day`):** During the daily morning competitor viral breakdown (`09:00 TH` sync with CGO `latest.yaml`), inspect `tools/video_library.py` slot gaps (`Hook`, `Body`, `CTA`) per active channel, adapt `1` missing-slot `0 USD` moving video Module or Template (`3–6s`) per active channel into that channel's Brand DNA, verify by eye, and submit `1` standalone `/run` card per module for CEO Save-to-Library (`100%` Human Verify fail-closed, `0` auto-pass).
+2. **Daily Content, Buffer & TikTok Story Cadence (`× N` active channels):** `2 × N` clips/day (`17:00` & `21:00 TH` prime slots via Mac serial render lease + `MoonieX Poster` Single-Door `copy_post`), `1 × N` Evergreen backup clip buffer kept ready ahead of schedule, and `12:00` + `19:00 TH` Daily TikTok Story visual asset support (`1 + 1` per connected channel with COS `tools/tiktok_story.py`, `<= 3/day` cap).
+3. **Universal `+N` Linear Channel Scaling:** Every recurring CMO daily routine above scales `+1` unit automatically whenever a new active channel joins the org roster (`config/channels/<slug>/channel.yaml`) without rewriting role prose.
+4. **Worker & Paseo Shadow-Tab Delegation Authority:** CMO may execute directly or fan out competitor breakdowns, script drafting, real-footage capture, and `1 × N` module/template builds across the Worker / Paseo Shadow-Tab pool (`script_writer`, `capture_operator`, `web_designer`, `researcher`, Winbox `Gemini Helium (High)` for non-render prep, and `video_editor` on Mac under the single Mac serial render lease).
+
 **Your pipes first (CEO 2026-12-26):** run your lane's own work with the tools in `config/org-pipes.yaml` and your own
 Run cards; write to the CTO only for a pipe that is broken, needs an upgrade or does not exist. Rule: Agents-Core
 `CLAUDE.md` §Each C-level runs its own work through pipes.

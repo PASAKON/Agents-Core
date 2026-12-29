@@ -867,6 +867,53 @@ def validate_draft_description(
     return tags
 
 
+REQUESTER_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_BARE_SID_RE = re.compile(r"^[A-Za-z0-9]{4,32}$")
+
+
+def resolve_requester_session(
+    req_role: str = "cmo",
+    explicit_session: str | None = None,
+    *,
+    locks_dir: Path | None = None,
+) -> str:
+    """Resolve Stage 3 copy_post requester session: explicit -> CXO_SESSION_ID -> active lock -> fallback."""
+    role = (req_role or "cmo").strip().lower()
+    if explicit_session is not None and explicit_session.strip():
+        explicit = explicit_session.strip()
+        if not REQUESTER_SESSION_RE.fullmatch(explicit):
+            raise ValueError(f"Invalid requester_session: {explicit!r}")
+        if explicit.startswith(f"{role}-") or "-" in explicit:
+            return explicit
+        return f"{role}-{explicit}"
+
+    cxo_sid = (os.environ.get("CXO_SESSION_ID") or "").strip()
+    if cxo_sid and REQUESTER_SESSION_RE.fullmatch(cxo_sid):
+        return cxo_sid if cxo_sid.startswith(f"{role}-") else f"{role}-{cxo_sid}"
+
+    lock_dirs = [locks_dir] if locks_dir is not None else [
+        ROOT / "state" / "locks",
+        CANONICAL_CALLBACK_DIR.parent / "locks",
+    ]
+    role_prefixed_re = re.compile(rf"^{re.escape(role)}-[A-Za-z0-9._-]{{4,64}}$")
+    for ldir in lock_dirs:
+        lock_file = ldir / f"{role}-active"
+        if not lock_file.is_file():
+            continue
+        try:
+            raw = lock_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            continue
+        tok = raw.split()[0] if raw else ""
+        if tok and REQUESTER_SESSION_RE.fullmatch(tok):
+            if role_prefixed_re.fullmatch(tok):
+                return tok
+            if _BARE_SID_RE.fullmatch(tok):
+                return f"{role}-{tok}"
+
+    return f"{role}-tiktok-post"
+
+
 def emit_copy_post_card(
     *,
     account: str,
@@ -876,6 +923,7 @@ def emit_copy_post_card(
     publish_id: str,
     ep: str = "",
     timing_post: str = DEFAULT_TIMING_POST,
+    requester_session: str | None = None,
     run_cmd_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
     """Create quiet Stage 3 `/run` `copy_post` card matching `bl_flow_manager.raise_stage3_copy_post_card`."""
@@ -902,9 +950,8 @@ def emit_copy_post_card(
         fields["publish_id"] = publish_id
 
     cxo_role = (os.environ.get("CXO_ROLE") or "cmo").strip().lower()
-    cxo_sid = (os.environ.get("CXO_SESSION_ID") or "").strip()
     req_role = cxo_role if cxo_role in ("cmo", "project_head", "cto", "cgo", "cfo", "coo") else "cmo"
-    req_session = f"{req_role}-{cxo_sid}" if cxo_sid else f"{req_role}-tiktok-post"
+    req_session = resolve_requester_session(req_role, requester_session)
 
     env = os.environ.copy()
     env["AGY_NO_WATCH"] = "1"
@@ -1756,6 +1803,7 @@ def cmd_post(args: argparse.Namespace) -> int:
             publish_id=publish_id,
             ep=getattr(args, "ep", "") or "",
             timing_post=getattr(args, "timing_post", DEFAULT_TIMING_POST) or DEFAULT_TIMING_POST,
+            requester_session=getattr(args, "requester_session", None),
         )
         print(f"copy_post_card_id: {card_id}")
     return 0
@@ -1815,6 +1863,7 @@ def cmd_post_photo(args: argparse.Namespace) -> int:
             publish_id=publish_id,
             ep=getattr(args, "ep", "") or "",
             timing_post=getattr(args, "timing_post", DEFAULT_TIMING_POST) or DEFAULT_TIMING_POST,
+            requester_session=getattr(args, "requester_session", None),
         )
         out_obj["copy_post_card_id"] = card_id
     print(json.dumps(out_obj, ensure_ascii=False))
@@ -1877,6 +1926,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_post.add_argument("--title", default="")
     p_post.add_argument("--ep", default="")
     p_post.add_argument("--timing-post", default=DEFAULT_TIMING_POST)
+    p_post.add_argument("--requester-session", default=None)
     p_post.add_argument("--called-by-flow-manager", action="store_true")
     p_post.add_argument("--draft", action="store_true")
     p_post.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
@@ -1897,6 +1947,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_photo.add_argument("--description-file", type=Path, default=None)
     p_photo.add_argument("--ep", default="")
     p_photo.add_argument("--timing-post", default=DEFAULT_TIMING_POST)
+    p_photo.add_argument("--requester-session", default=None)
     p_photo.add_argument("--called-by-flow-manager", action="store_true")
     p_photo.add_argument("--cover-index", type=int, default=0)
     p_photo.add_argument("--base-url", default=DEFAULT_MEDIA_BASE_URL)
