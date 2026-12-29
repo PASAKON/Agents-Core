@@ -91,7 +91,7 @@ that this is BingX's site, or WikiFX's complaint list.
 
 | profile | what gets pixelated | what stays sharp |
 |---|---|---|
-| `personal_data` | users' names, IDs (e.g. `FX3090996564`), avatars, account numbers, contact details | the complaint text, amounts, dates |
+| `personal_data` | users' names, IDs (e.g. `FX0000000000`), avatars, account numbers, contact details | the complaint text, amounts, dates |
 | `faces` | faces of minors, and of anyone not involved: stock models, promo people, bystanders | the subject of the story, if it is a public figure acting publicly |
 | `ads` | Google AdSense, unrelated banners, "related brokers" / sponsored grids, extension promos | the page's own content |
 | `promo` | signup / register / สมัคร / Download-app buttons, bonus and prize amounts (e.g. `$5,000,000!`), promo codes, QR codes | headline words, menus, layout |
@@ -148,7 +148,7 @@ recorded. On WikiFX the related-brokers grid is `class="advertisement-list"`.
    pass anchored the avatar rule to each shot's crop target and missed the "featured reviews"
    carousel above the fold. A page-wide sweep for every avatar-and-name row caught the rows, but
    first pixelated only the avatar image and left the name/ID line beside it sharp
-   (`FX3090996564`): `personal_data` covers the whole identity line, and the sweep now stops at
+   (a sharp reviewer ID): `personal_data` covers the whole identity line, and the sweep now stops at
    it (f4fb6d1c). [SUPERSEDED 2026-09-23] "caught all of them".
 
 ## Output format
@@ -206,9 +206,10 @@ The editor looks footage up by `covers`. A script tag with no entry falls back t
 
 ## Field notes
 - 2026-09-23 [MISSING] §Censor rules — the whole skill is a CEO ruling after reviewing EP55's draft stills: approach approved, censor personal data / minors' and uninvolved faces / ads and unrelated banners, partially and by position. Written as rules directly because it is a CEO ruling · evidence: CEO message 2026-09-23, task-67f82679, commit fb85d135 · status: promoted
-- 2026-09-23 [WRONG] §Steps 4 — a 270 px contact sheet is not enough to verify. Two defects passed the worker's final sheet and were visible only at full resolution: a reviewer ID in sharp text (`FX3090996564`; the avatar next to it was pixelated), and a CONTEXT-3 still that showed the news column instead of the 1.69 score badge. Use the sheet to scan, then open every still at full size and check both its claim and its PII · evidence: task-67f82679, CTO review 13:40 → §Steps 4, §Rules 3 (old line kept [SUPERSEDED 2026-09-23]) · status: promoted
+- 2026-09-23 [WRONG] §Steps 4 — a 270 px contact sheet is not enough to verify. Two defects passed the worker's final sheet and were visible only at full resolution: a reviewer ID in sharp text (a third-party reviewer ID; the avatar next to it was pixelated), and a CONTEXT-3 still that showed the news column instead of the 1.69 score badge. Use the sheet to scan, then open every still at full size and check both its claim and its PII · evidence: task-67f82679, CTO review 13:40 → §Steps 4, §Rules 3 (old line kept [SUPERSEDED 2026-09-23]) · status: promoted
 - 2026-09-23 [MISSING] §Censor rules — `personal_data` must cover the reviewer's name/ID TEXT line, not only the avatar image. The page-wide avatar sweep pixelated the image and left the ID beside it sharp · evidence: task-67f82679 wikifx-profile-score.png → §Rules 7 (fix f4fb6d1c) · status: promoted
 - 2026-09-23 [MISSING] §Output format — never put an uncensored reference copy in `real/` or in REAL_MANIFEST.json. The CTO's brief asked for a "clean copy for reference"; it landed in `real/` with `covers: HOOK-2, PATTERN-1`, showing the full logo and a $5,000,000 promo, one step from the cut · evidence: task-67f82679 bingx-logo-still-clean.png → §Output format (fix f4fb6d1c: also_clean gets no manifest entry) · status: promoted
 - 2026-09-23 [MISSING] §Steps 2 — a zoom-on-text anchor can match the same text elsewhere first: "1.69" hit the Wiki Q&A body text before the score badge, so the shot framed the wrong region. Anchor on the element (a badge or container selector), not on a bare number · evidence: task-67f82679 → §Steps 2 (fix f4fb6d1c: selector .head-l-score) · status: promoted
 - 2026-09-23 [MISSING] §capture — a dead site's browser error page ("ไม่สามารถเข้าถึงเว็บไซต์นี้ได้ … ERR_NAME_NOT_RESOLVED") IS capturable, and it is often the episode's key evidence. Playwright `page.goto()` throws on NXDOMAIN and the Claude-in-Chrome screenshot errors on chrome-error pages. Headless Chrome's own `--screenshot` renders it: `Google Chrome --headless=new --user-data-dir=<fresh tmp> --lang=th --window-size=540,960 --force-device-scale-factor=2 --screenshot=out.png https://<site>/`. The process does not exit: wait for the file, then pkill that profile · evidence: task-f80f98ff reported it "un-capturable"; the CTO captured both attempts at 22:50/22:52 (72 KB each, 1080x1920) → §Steps 3 · status: promoted
 - 2026-09-23 [MISSING] §manifest — `tools/bl_realfootage.py` does not write `evidence_box` (the §6d P1 gate refuses composites without it) or `captured_at`. Both were added by hand for EP57; the tool should export the DOM box it already computes for its crop anchor · evidence: task-80d18826, task-f80f98ff → §Output format (evidence_box; the runner does write captured_at, tools/bl_realfootage.py — only stills made outside it lacked it) · status: promoted
+- 2026-12-29 [WRONG] §Censor rules — never write a real third-party reviewer or complainant ID into a public-repo skill example or code comment; use a synthetic placeholder (`FX0000000000`) or generic prose · evidence: PR #1337 c12906afe, scrubbed across CMO_Procedure_RealFootageCapture, prototypes/bl55-realfootage/shots.yaml, tools/bl_realfootage.py → §Censor rules, §Rules 7 · status: promoted

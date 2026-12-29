@@ -451,7 +451,7 @@ _FIND_HELPERS_JS = r"""
       // next ancestor is the WHOLE 272px-wide card (avatar+name+full
       // complaint paragraph), so a width-only check happily keeps climbing
       // past the identity row into the card. That is exactly how
-      // FX3090996564 shipped uncensored while its 44x44 avatar image
+      // a sharp reviewer ID shipped uncensored while its 44x44 avatar image
       // (censored via a separate, tighter box) looked fine on its own
       // (CTO-FEEDBACK.md 13:40, task-67f82679, EP55). A text-length cap
       // catches this generically, on any template: the identity row's own
