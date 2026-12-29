@@ -40,8 +40,11 @@ def _write_meta(path: Path, **overrides: Any) -> Path:
     return path
 
 
-def _write_intel(path: Path, *, age_h: float = 2.0, avoid_rules: Any = None) -> Path:
-    gen = (NOW - dt.timedelta(hours=age_h)).isoformat().replace("+00:00", "Z")
+def _write_intel(
+    path: Path, *, age_h: float = 2.0, avoid_rules: Any = None, base_now: dt.datetime | None = None
+) -> Path:
+    ref = base_now or NOW
+    gen = (ref - dt.timedelta(hours=age_h)).isoformat().replace("+00:00", "Z")
     lines = [f'generated_at: "{gen}"']
     if avoid_rules is not None:
         import yaml
@@ -58,7 +61,7 @@ def _write_script(path: Path, text: str = "เปิดโปงโบรกส�
 def test_pass_and_signed_receipt_roundtrip(tmp_path: Path):
     script = _write_script(tmp_path / "SCRIPT.tsv")
     meta = _write_meta(tmp_path / "meta.json")
-    intel = _write_intel(tmp_path / "latest.yaml", age_h=4.0)
+    intel = _write_intel(tmp_path / "latest.yaml", age_h=4.0, base_now=dt.datetime.now(dt.timezone.utc))
     receipt_file = tmp_path / "receipt.json"
 
     rc = sp.main([

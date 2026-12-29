@@ -19,6 +19,8 @@ Hard guarantees:
 from __future__ import annotations
 
 import argparse
+import base64
+from email.message import EmailMessage
 import grp
 import importlib.util
 import json
@@ -28,6 +30,7 @@ import re
 import stat
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,6 +38,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -69,12 +74,21 @@ TEXT_MIMES = frozenset({"text/markdown", "text/plain"})
 ORG_BRIEF_NAMES = frozenset({"moonie_org_brief.md", "moonie-org-brief.md"})
 MAX_FILE_BYTES = 2 * 1024 * 1024
 WAKE_PREVIEW_CHARS = 3000
+MAX_AUTO_ROUNDS = 2
+AUTO_ROUND_WINDOW_S = 6 * 3600
 FILE_META_FIELDS = "id,name,mimeType,size,md5Checksum,modifiedTime,shared,owners(me),permissions(type,role)"
 FOLDER_META_FIELDS = "id,name,mimeType,shared,owners(me),permissions(type,role)"
 
 _CLOSE_TAG_RE = re.compile(r"</\s*external-advisor-data", re.IGNORECASE)
+_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", re.DOTALL)
+_TOPIC_ID_RE = re.compile(r"(?<![A-Za-z0-9])(T\d{3,4})(?![A-Za-z0-9])", re.IGNORECASE)
+_ROUND_INT_RE = re.compile(r"\A\d+\Z")
 _SLUG_BAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SOMPONG_USER = "sompong"
+_GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_GMAIL_INSERT_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+_ADVISOR_MAIL_FROM = "MoonieX COS Bridge <run@terminal.mooniex.com>"
+_ADVISOR_MAIL_TO = "pass.gob1@gmail.com"
 
 
 class BridgeError(RuntimeError):
@@ -160,6 +174,121 @@ def escape_advisor_text(text: str) -> str:
 def escape_xml_attr(val: str) -> str:
     s = re.sub(r"[\r\n]+", " ", str(val or ""))
     return s.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def parse_frontmatter(text: str) -> dict[str, Any]:
+    """Parse safe leading YAML frontmatter (`---\\n...\\n---`), returning {} on absence/error."""
+    if not text:
+        return {}
+    cleaned = text[1:] if text.startswith("\ufeff") else text
+    match = _FRONTMATTER_RE.match(cleaned)
+    if not match:
+        return {}
+    try:
+        parsed = yaml.safe_load(match.group(1))
+    except yaml.YAMLError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _extract_topic_code(frontmatter: dict[str, Any], filename: str) -> str | None:
+    for candidate in (str(frontmatter.get("topic") or ""), filename or ""):
+        m = _TOPIC_ID_RE.search(candidate)
+        if m:
+            return m.group(1).upper()
+    return None
+
+
+def extract_topic_key(frontmatter: dict[str, Any], filename: str) -> str | None:
+    code = _extract_topic_code(frontmatter, filename)
+    if code:
+        return code
+    raw_topic = frontmatter.get("topic")
+    if isinstance(raw_topic, str):
+        slug = _SLUG_BAD_RE.sub("-", raw_topic.strip()).strip("-._")[:64]
+        if slug:
+            return slug
+    return None
+
+
+def extract_round_num(frontmatter: dict[str, Any]) -> int | None:
+    raw = frontmatter.get("round")
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and _ROUND_INT_RE.match(raw.strip()):
+        return int(raw.strip())
+    return None
+
+
+def _is_truthy_bool(val: Any) -> bool:
+    return val is True or (isinstance(val, str) and val.strip().lower() == "true")
+
+
+def _default_advisor_gmail_insert(
+    *,
+    topic_code: str,
+    filename: str,
+    doc_id: str,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Insert an auto-archived (labelIds=[]) pointer email into Gmail All Mail for Gemini @Gmail."""
+    environ = os.environ if env is None else env
+    client_id = environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    client_secret = environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip()
+    refresh_token = environ.get("GMAIL_INSERT_REFRESH_TOKEN", "").strip()
+    if not (client_id and client_secret and refresh_token):
+        return {"sent": False, "reason": "gmail_insert_token_not_configured"}
+
+    token_body = urllib.parse.urlencode(
+        {
+            "grant_type": "refresh_token",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+        }
+    ).encode("utf-8")
+    token_req = urllib.request.Request(
+        _GMAIL_TOKEN_URL,
+        data=token_body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(token_req, timeout=20) as resp:
+        token_data = json.loads(resp.read().decode("utf-8"))
+    access_token = str(token_data.get("access_token") or "").strip()
+    if not access_token:
+        return {"sent": False, "reason": "token_exchange_missing_access_token"}
+
+    clean_topic = re.sub(r"[\r\n]+", " ", topic_code).strip() or "UPDATE"
+    clean_file = re.sub(r"[\r\n]+", " ", filename).strip()
+    clean_doc = re.sub(r"[\r\n]+", " ", doc_id).strip()
+
+    msg = EmailMessage()
+    msg["From"] = _ADVISOR_MAIL_FROM
+    msg["To"] = _ADVISOR_MAIL_TO
+    msg["Subject"] = f"[COS-TO-JORJOR] {clean_topic} — {clean_file}"
+    msg.set_content(
+        f"MoonieX-Advisor-Bridge/to_advisor/{clean_file}\n"
+        f"Drive Doc ID: {clean_doc}\n"
+        f"Topic: {clean_topic}\n",
+        charset="utf-8",
+    )
+    raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).rstrip(b"=").decode("ascii")
+    payload = json.dumps({"raw": raw_b64, "labelIds": []}).encode("utf-8")
+    insert_req = urllib.request.Request(
+        _GMAIL_INSERT_URL,
+        data=payload,
+        headers={
+            "Authorization": "Bearer " + access_token,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(insert_req, timeout=20) as resp:
+        insert_data = json.loads(resp.read().decode("utf-8"))
+    return {"sent": True, "message_id": insert_data.get("id"), "labelIds": []}
 
 
 def route_mode(name: str) -> tuple[str, str]:
@@ -252,16 +381,17 @@ def _atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o640, sompong_o
 
 def load_state(state_path: Path = STATE_PATH) -> dict[str, Any]:
     if not state_path.is_file():
-        return {"processed_ids": {}, "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID}
+        return {"processed_ids": {}, "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID, "topic_wake_history": {}}
     try:
         raw = json.loads(state_path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             raw.setdefault("processed_ids", {})
             raw.setdefault("org_brief_doc_id", DEFAULT_ORG_BRIEF_DOC_ID)
+            raw.setdefault("topic_wake_history", {})
             return raw
     except (OSError, ValueError):
         pass
-    return {"processed_ids": {}, "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID}
+    return {"processed_ids": {}, "org_brief_doc_id": DEFAULT_ORG_BRIEF_DOC_ID, "topic_wake_history": {}}
 
 
 def save_state(state: dict[str, Any], state_path: Path = STATE_PATH) -> None:
@@ -391,10 +521,12 @@ def cmd_poll(
     inbox_dir: Path = INBOX_DIR,
     state_path: Path = STATE_PATH,
     sender=None,
+    now_ts: float | None = None,
     dry_run: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     drv = drive or DriveTransport()
     wake_sender = sender or default_coo_sender
+    ts_now = time.time() if now_ts is None else float(now_ts)
     _assert_not_symlink(inbox_dir, "INBOX_DIR")
     _assert_not_symlink(inbox_dir / "wake", "INBOX_DIR/wake")
     _assert_not_symlink(inbox_dir / "silent", "INBOX_DIR/silent")
@@ -409,6 +541,21 @@ def cmd_poll(
 
     state = load_state(state_path)
     processed: dict[str, str] = state.setdefault("processed_ids", {})
+    raw_history = state.setdefault("topic_wake_history", {})
+    cutoff = ts_now - AUTO_ROUND_WINDOW_S
+    topic_wakes: dict[str, list[float]] = {}
+    if isinstance(raw_history, dict):
+        for tkey, stamps in raw_history.items():
+            if not isinstance(stamps, list):
+                continue
+            kept = [
+                float(t)
+                for t in stamps
+                if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) >= cutoff
+            ]
+            if kept:
+                topic_wakes[str(tkey)] = kept
+    state["topic_wake_history"] = topic_wakes
     if not dry_run:
         _ensure_dir_safe(inbox_dir, "INBOX_DIR")
         _ensure_dir_safe(inbox_dir / "wake", "INBOX_DIR/wake")
@@ -462,7 +609,19 @@ def cmd_poll(
             summary["errors"].append({"id": fid, "stage": "export", "reason": type(exc).__name__})
             continue
 
+        fm = parse_frontmatter(text)
+        topic_key = extract_topic_key(fm, name)
+        round_num = extract_round_num(fm)
         mode, subdir = route_mode(name)
+        circuit_breaker: str | None = None
+        if mode == "WAKE":
+            over_round = round_num is not None and round_num > MAX_AUTO_ROUNDS
+            over_window = topic_key is not None and len(topic_wakes.get(topic_key, [])) >= MAX_AUTO_ROUNDS
+            if over_round or over_window:
+                mode = "SILENT"
+                subdir = "silent"
+                circuit_breaker = "downgraded_max_auto_rounds_2"
+
         local_name = safe_local_filename(name, fid)
         local_path = inbox_dir / subdir / local_name
 
@@ -472,6 +631,8 @@ def cmd_poll(
                 clean_title = re.sub(r"[\r\n]+", " ", name).strip()
                 body = build_wake_body(fid, name, local_path, text)
                 wake_sender(f"[Advisor WAKE] {clean_title[:72]}", body, f"advisor-{fid[:20]}")
+                if topic_key is not None:
+                    topic_wakes.setdefault(topic_key, []).append(ts_now)
             processed[fid] = modified
             save_state(state, state_path)
             drv.api(
@@ -481,7 +642,14 @@ def cmd_poll(
                 timeout=30,
             )
 
-        summary["ingested"].append({"id": fid, "name": name, "mode": mode, "local_path": str(local_path)})
+        rec: dict[str, Any] = {"id": fid, "name": name, "mode": mode, "local_path": str(local_path)}
+        if topic_key is not None:
+            rec["topic_key"] = topic_key
+        if round_num is not None:
+            rec["round"] = round_num
+        if circuit_breaker is not None:
+            rec["circuit_breaker"] = circuit_breaker
+        summary["ingested"].append(rec)
 
     return bool(summary["ok"]), summary
 
@@ -515,9 +683,11 @@ def cmd_push_outbox(
     outbox_dir: Path = OUTBOX_DIR,
     outbox_sent_dir: Path = OUTBOX_SENT_DIR,
     state_path: Path = STATE_PATH,
+    advisor_mailer=None,
     dry_run: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     drv = drive or DriveTransport()
+    mailer = advisor_mailer or _default_advisor_gmail_insert
     summary: dict[str, Any] = {"ok": True, "uploaded": [], "brief_updated": [], "errors": []}
     for label, fid in (("root", root_id), ("to_advisor", to_advisor_id), ("org_knowledge", org_knowledge_id)):
         ok, reason, _ = _check_owner_only(drv, fid, require_owner_me=False)
@@ -557,7 +727,24 @@ def cmd_push_outbox(
                     aud = drive_privacy.audience(created)
                     if aud != drive_privacy.OWNER:
                         raise BridgeError(f"uploaded doc {created.get('id')} is not owner_only (audience={aud})")
-                    summary["uploaded"].append({"name": entry.name, "id": created.get("id"), "audience": aud})
+                    uploaded_rec: dict[str, Any] = {
+                        "name": entry.name,
+                        "id": created.get("id"),
+                        "audience": aud,
+                    }
+                    fm = parse_frontmatter(raw.decode("utf-8", errors="replace").lstrip("\ufeff"))
+                    if _is_truthy_bool(fm.get("wake_advisor")):
+                        topic_code = _extract_topic_code(fm, entry.name) or "UPDATE"
+                        try:
+                            mail_res = mailer(
+                                topic_code=topic_code,
+                                filename=entry.name,
+                                doc_id=str(created.get("id") or ""),
+                            )
+                        except Exception as mail_exc:  # noqa: BLE001 -- never block outbox upload
+                            mail_res = {"sent": False, "reason": type(mail_exc).__name__}
+                        uploaded_rec["advisor_wake_mail"] = mail_res
+                    summary["uploaded"].append(uploaded_rec)
                 else:
                     summary["uploaded"].append({"name": entry.name, "dry_run": True, "bytes": len(raw)})
             if not dry_run:

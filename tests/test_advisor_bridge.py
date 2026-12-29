@@ -1,9 +1,13 @@
 """Offline unit tests for #135 two-way MoonieX-Advisor-Bridge (tools/advisor_bridge.py)."""
 from __future__ import annotations
 
+import base64
+import email
+from email import policy as email_policy
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -230,3 +234,141 @@ def test_sync_brief_refuses_symlink_and_preserves_local_file(tmp_path: Path) -> 
     ok_good, res_good = ab.cmd_sync_brief(drive=drv, src_path=real, state_path=tmp_path / "state.json")
     assert ok_good is True and res_good["doc_id"] == ab.DEFAULT_ORG_BRIEF_DOC_ID
     assert real.exists() and drv.patches == [(ab.DEFAULT_ORG_BRIEF_DOC_ID, b"# org brief\n")]
+
+
+def test_circuit_breaker_max_auto_rounds_and_window_reset(tmp_path: Path) -> None:
+    t0 = 1_800_000_000.0
+    inbox = tmp_path / "advisor-inbox"
+    state = tmp_path / "state.json"
+
+    def _run_batch(doc_items: list[tuple[str, str, bytes]], now_ts: float) -> tuple[bool, dict, list]:
+        metas = _base_metas()
+        listings_list = []
+        blobs = {}
+        for fid, name, blob in doc_items:
+            m = _owner_meta(fid, name=name, mime=ab.GDOC_MIME, modified="2026-12-30T01:00:00Z")
+            metas[fid] = m
+            listings_list.append(m)
+            blobs[fid] = blob
+        drv = FakeDrive(metas, listings={ab.TO_COS_FOLDER_ID: listings_list}, blobs=blobs)
+        wakes: list[tuple[str, str, str]] = []
+        ok, summary = ab.cmd_poll(
+            drive=drv, inbox_dir=inbox, state_path=state, now_ts=now_ts,
+            sender=lambda subj, body, lid: wakes.append((subj, body, lid)) or True,
+        )
+        return ok, summary, wakes
+
+    # Round 1 & Round 2 for T001 wake normally; 3rd WAKE for T001 within 6h downgrades to SILENT.
+    ok1, s1, w1 = _run_batch([
+        ("d1", "WAKE_20261230_T001-ask-org.md", b"---\ntopic: T001\nround: 1\n---\nround 1"),
+        ("d2", "WAKE_20261230_T001-final-plan.md", b"---\ntopic: T001\nround: 2\n---\nround 2"),
+        ("d3", "WAKE_20261230_T001-loop-extra.md", b"---\ntopic: T001\nround: 2\n---\nround 2 dup"),
+    ], t0)
+    assert ok1 is True
+    assert len(w1) == 2
+    by_id = {rec["id"]: rec for rec in s1["ingested"]}
+    assert by_id["d1"]["mode"] == "WAKE" and by_id["d1"]["topic_key"] == "T001"
+    assert by_id["d2"]["mode"] == "WAKE" and by_id["d2"]["round"] == 2
+    assert by_id["d3"]["mode"] == "SILENT"
+    assert by_id["d3"]["circuit_breaker"] == "downgraded_max_auto_rounds_2"
+    assert "/silent/" in by_id["d3"]["local_path"]
+
+    # Explicit round: 3 downgrades to SILENT even for a brand-new topic T002.
+    ok2, s2, w2 = _run_batch([
+        ("d4", "WAKE_20261230_T002-over.md", b"---\ntopic: T002\nround: 3\n---\nloop"),
+    ], t0 + 60.0)
+    assert ok2 is True and w2 == []
+    assert s2["ingested"][0]["mode"] == "SILENT"
+    assert s2["ingested"][0]["circuit_breaker"] == "downgraded_max_auto_rounds_2"
+    assert "/silent/" in s2["ingested"][0]["local_path"]
+
+    # After > 6h, T001 window resets and wakes again.
+    ok3, s3, w3 = _run_batch([
+        ("d5", "WAKE_20261230_T001-fresh.md", b"---\ntopic: T001\nround: 1\n---\nfresh"),
+    ], t0 + ab.AUTO_ROUND_WINDOW_S + 10.0)
+    assert ok3 is True and len(w3) == 1
+    assert s3["ingested"][0]["mode"] == "WAKE"
+
+
+def test_push_outbox_wake_advisor_hook_and_gmail_insert_payload(tmp_path: Path) -> None:
+    outbox = tmp_path / "advisor-outbox"
+    sent = tmp_path / "advisor-outbox-sent"
+    outbox.mkdir()
+    (outbox / "FACTS_20261230_T001-wake.md").write_text(
+        "---\ntopic: T001\nwake_advisor: true\n---\nready\n", encoding="utf-8"
+    )
+    (outbox / "FACTS_20261230_T002-quiet.md").write_text(
+        "---\ntopic: T002\nwake_advisor: false\n---\nquiet\n", encoding="utf-8"
+    )
+    (outbox / "FACTS_20261230_T003-default.md").write_text("# plain\n", encoding="utf-8")
+
+    mail_calls: list[dict] = []
+    drv = FakeDrive(_base_metas())
+    ok, summary = ab.cmd_push_outbox(
+        drive=drv,
+        outbox_dir=outbox,
+        outbox_sent_dir=sent,
+        state_path=tmp_path / "state.json",
+        advisor_mailer=lambda **kw: mail_calls.append(kw) or {"sent": True, "labelIds": []},
+    )
+    assert ok is True
+    assert len(mail_calls) == 1
+    assert mail_calls[0]["topic_code"] == "T001"
+    assert mail_calls[0]["filename"] == "FACTS_20261230_T001-wake.md"
+    by_name = {rec["name"]: rec for rec in summary["uploaded"]}
+    assert by_name["FACTS_20261230_T001-wake.md"]["advisor_wake_mail"]["sent"] is True
+    assert "advisor_wake_mail" not in by_name["FACTS_20261230_T002-quiet.md"]
+    assert "advisor_wake_mail" not in by_name["FACTS_20261230_T003-default.md"]
+
+    # Missing env fails safely without throwing.
+    missing_res = ab._default_advisor_gmail_insert(
+        topic_code="T001", filename="FACTS_20261230_T001-wake.md", doc_id="doc1", env={}
+    )
+    assert missing_res == {"sent": False, "reason": "gmail_insert_token_not_configured"}
+
+    # Mocked urlopen verifies users.messages.insert URL, labelIds==[], and Subject header.
+    seen_reqs: list[tuple[str, bytes]] = []
+
+    class _Resp:
+        def __init__(self, body: dict) -> None:
+            self._b = json.dumps(body).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=20):
+        seen_reqs.append((req.full_url, req.data or b""))
+        if req.full_url == ab._GMAIL_TOKEN_URL:
+            return _Resp({"access_token": "dummy-access"})
+        return _Resp({"id": "msg-abc"})
+
+    with patch.object(ab.urllib.request, "urlopen", side_effect=_fake_urlopen):
+        res = ab._default_advisor_gmail_insert(
+            topic_code="T001",
+            filename="FACTS_20261230_T001-wake.md",
+            doc_id="new-doc-123",
+            env={
+                "GOOGLE_OAUTH_CLIENT_ID": "test-cid",
+                "GOOGLE_OAUTH_CLIENT_SECRET": "test-sec",
+                "GMAIL_INSERT_REFRESH_TOKEN": "test-rt",
+            },
+        )
+    assert res == {"sent": True, "message_id": "msg-abc", "labelIds": []}
+    assert seen_reqs[1][0] == ab._GMAIL_INSERT_URL
+    body_json = json.loads(seen_reqs[1][1].decode("utf-8"))
+    assert body_json["labelIds"] == []
+    padded = body_json["raw"] + "=" * (-len(body_json["raw"]) % 4)
+    parsed_msg = email.message_from_bytes(
+        base64.urlsafe_b64decode(padded.encode("ascii")), policy=email_policy.default
+    )
+    assert "[COS-TO-JORJOR] T001" in str(parsed_msg["Subject"])
+    assert "FACTS_20261230_T001-wake.md" in str(parsed_msg["Subject"])
+    body_text = parsed_msg.get_content()
+    assert "FACTS_20261230_T001-wake.md" in body_text
+    assert "new-doc-123" in body_text
