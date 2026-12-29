@@ -664,6 +664,176 @@ def _default_run_cmd(cmd: Sequence[str], *, timeout: float, grace_s: float = 30.
         raise
 
 
+def _existing_intel_date_th(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        obj = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(obj, Mapping):
+        return None
+    raw = str(obj.get("date_th") or "").strip()
+    return raw if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw) else None
+
+
+def _refresh_daily_intel(
+    *,
+    date_str: str,
+    cfg: Mapping[str, Any],
+    step_statuses: dict[str, dict[str, Any]],
+    daily_dir: Path,
+    root: Path,
+    dry_run: bool,
+) -> None:
+    """Refresh the unified CGO intel store and atomically replace `latest.yaml`.
+
+    Reuses `tools/cgo_intel_store.py` directly (no second store, no copied logic).
+    Failed or missing pulls never abort later steps and never overwrite a good
+    `latest.yaml` with an empty or older file.
+    """
+    store_dir = _resolve_path(root, str(cfg.get("intel_store_dir") or "state/cgo/store"))
+    latest_path = _resolve_path(root, str(cfg.get("intel_latest_yaml") or "state/cgo/daily-intel/latest.yaml"))
+    if dry_run:
+        step_statuses["intel_ingest_own"] = {"status": "dry_run", "store_dir": str(store_dir), "exit_code": None, "reason": None}
+        step_statuses["intel_ingest_competitors"] = {"status": "dry_run", "store_dir": str(store_dir), "exit_code": None, "reason": None}
+        step_statuses["intel_score"] = {"status": "dry_run", "store_dir": str(store_dir), "exit_code": None, "reason": None}
+        step_statuses["intel_export_latest"] = {"status": "dry_run", "out_path": str(latest_path), "exit_code": None, "reason": None}
+        return
+
+    from tools import cgo_intel_store
+
+    rl_cfg = cfg.get("rebate_leads") or {}
+    rl_name = str(rl_cfg.get("output_filename") or "rebate_leads.json")
+    rl_path = daily_dir / rl_name
+    rl_data = _read_json(rl_path) if rl_path.is_file() else None
+
+    ingested_sources = 0
+    ingest_errors: list[str] = []
+
+    # 5a. ingest-own for each own channel whose pull of that day succeeded.
+    for acct in cfg.get("tiktok_accounts") or ():
+        name = str(acct["name"])
+        platform = str(acct.get("platform") or "tiktok")
+        src_key = f"tiktok_{name}"
+        step_key = f"intel_ingest_own_{name}"
+        if (step_statuses.get(src_key) or {}).get("status") != "ok":
+            step_statuses[step_key] = {"status": "skipped", "exit_code": None, "reason": f"{src_key}_not_ok"}
+            continue
+        pull_path = _resolve_path(root, str(acct["out_dir"])) / f"pull-{date_str}.json"
+        pull_data = _read_json(pull_path)
+        if not isinstance(pull_data, dict):
+            step_statuses[step_key] = {"status": "skipped", "exit_code": None, "reason": f"missing_pull_{date_str}"}
+            continue
+        videos = [v for v in (pull_data.get("videos") or ()) if isinstance(v, Mapping)]
+        if not videos:
+            step_statuses[step_key] = {"status": "skipped", "exit_code": None, "reason": "empty_video_list"}
+            continue
+        try:
+            res = cgo_intel_store.ingest_own_pull(
+                pull_data,
+                channel_id=name,
+                platform=platform,
+                store_dir=store_dir,
+                rebate_leads=rl_data,
+                snapshot_date_th=date_str,
+            )
+            step_statuses[step_key] = {
+                "status": "ok",
+                "exit_code": 0,
+                "reason": None,
+                "registry_upserted": res.get("registry_upserted"),
+                "snapshots_added": res.get("snapshots_added"),
+            }
+            ingested_sources += 1
+        except Exception as exc:  # noqa: BLE001 -- never abort subsequent steps
+            reason = f"{type(exc).__name__}"
+            ingest_errors.append(f"{step_key}:{reason}")
+            step_statuses[step_key] = {"status": "failed", "exit_code": None, "reason": reason}
+
+    # 5b. ingest-competitors when a competitor pull of that day exists with items.
+    cf_out = daily_dir / "competitors.json"
+    cf_data = _read_json(cf_out) if cf_out.is_file() else None
+    cf_items = [x for x in (cf_data.get("items") or ()) if isinstance(x, Mapping)] if isinstance(cf_data, dict) else []
+    if not cf_items:
+        step_statuses["intel_ingest_competitors"] = {
+            "status": "skipped",
+            "exit_code": None,
+            "reason": "no_competitor_items" if cf_out.is_file() else "missing_competitors_json",
+        }
+    else:
+        try:
+            res = cgo_intel_store.ingest_competitor_fetch(
+                cf_data,
+                store_dir=store_dir,
+                snapshot_date_th=date_str,
+            )
+            step_statuses["intel_ingest_competitors"] = {
+                "status": "ok",
+                "exit_code": 0,
+                "reason": None,
+                "registry_upserted": res.get("registry_upserted"),
+                "snapshots_added": res.get("snapshots_added"),
+            }
+            ingested_sources += 1
+        except Exception as exc:  # noqa: BLE001 -- never abort score/export
+            reason = f"{type(exc).__name__}"
+            ingest_errors.append(f"intel_ingest_competitors:{reason}")
+            step_statuses["intel_ingest_competitors"] = {"status": "failed", "exit_code": None, "reason": reason}
+
+    # 5c. score + 5d. export-latest (atomic temp+replace; never overwrite good file with empty/older).
+    if ingested_sources == 0:
+        detail = ",".join(ingest_errors) if ingest_errors else "no_successful_pull_ingested"
+        step_statuses["intel_score"] = {"status": "skipped", "exit_code": None, "reason": detail}
+        step_statuses["intel_export_latest"] = {"status": "failed", "exit_code": None, "reason": detail}
+        return
+
+    try:
+        score_res = cgo_intel_store.score_store(store_dir)
+        scored_items = int(score_res.get("scored_items") or 0)
+        step_statuses["intel_score"] = {
+            "status": "ok",
+            "exit_code": 0,
+            "reason": None,
+            "scored_items": scored_items,
+        }
+    except Exception as exc:  # noqa: BLE001
+        reason = f"score_failed:{type(exc).__name__}"
+        step_statuses["intel_score"] = {"status": "failed", "exit_code": None, "reason": f"{type(exc).__name__}"}
+        step_statuses["intel_export_latest"] = {"status": "failed", "exit_code": None, "reason": reason}
+        return
+
+    if scored_items <= 0:
+        step_statuses["intel_export_latest"] = {"status": "failed", "exit_code": None, "reason": "empty_store"}
+        return
+
+    existing_date = _existing_intel_date_th(latest_path)
+    if existing_date is not None and existing_date > date_str:
+        step_statuses["intel_export_latest"] = {
+            "status": "failed",
+            "exit_code": None,
+            "reason": f"existing_latest_newer:{existing_date}>{date_str}",
+        }
+        return
+
+    try:
+        doc = cgo_intel_store.export_latest_yaml(store_dir, out_path=latest_path, date_str=date_str)
+        step_statuses["intel_export_latest"] = {
+            "status": "ok",
+            "exit_code": 0,
+            "reason": None,
+            "out_path": str(latest_path),
+            "registry_count": doc.get("registry_count"),
+            "snapshot_count": doc.get("snapshot_count"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        step_statuses["intel_export_latest"] = {
+            "status": "failed",
+            "exit_code": None,
+            "reason": f"export_failed:{type(exc).__name__}",
+        }
+
+
 def run_pull_pipeline(
     *,
     date_str: str | None = None,
@@ -840,6 +1010,16 @@ def run_pull_pipeline(
         except Exception as exc:  # noqa: BLE001 -- never abort own-channel digest
             step_statuses["competitor_fetch"] = {"status": "failed", "exit_code": None, "reason": f"{type(exc).__name__}"}
 
+    # 5. Refresh unified CGO intel store + latest.yaml (reuses tools/cgo_intel_store.py).
+    _refresh_daily_intel(
+        date_str=eff_date,
+        cfg=eff_cfg,
+        step_statuses=step_statuses,
+        daily_dir=daily_dir,
+        root=root,
+        dry_run=dry_run,
+    )
+
     if dry_run:
         return {
             "dry_run": True,
@@ -923,6 +1103,18 @@ def run_wake(
     ]
     if failed_summary:
         body_lines.append(f"Pull failures (do NOT treat as no change): {failed_summary}")
+    intel_fail: str | None = None
+    if isinstance(digest, Mapping):
+        st_intel = (digest.get("step_statuses") or {}).get("intel_export_latest")
+        if isinstance(st_intel, Mapping) and st_intel.get("status") == "failed":
+            intel_fail = str(st_intel.get("reason") or "unknown")
+        elif isinstance(digest.get("failed_steps"), list):
+            for fs in digest["failed_steps"]:
+                if isinstance(fs, Mapping) and fs.get("step") == "intel_export_latest":
+                    intel_fail = str(fs.get("reason") or "unknown")
+                    break
+    if intel_fail:
+        body_lines.append(f"Daily intel (latest.yaml) NOT renewed: {intel_fail}")
     if isinstance(digest, Mapping) and digest.get("missing_data"):
         body_lines.append(f"Missing data items: {len(digest['missing_data'])} (all marked null + reason)")
     sent = _send_alert_once(

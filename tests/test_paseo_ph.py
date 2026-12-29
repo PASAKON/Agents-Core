@@ -889,6 +889,47 @@ def test_only_the_exact_shadow_tab_passes_the_config_check(tmp_path, monkeypatch
     assert (paseo_ph.config_problem() is None) is ok
 
 
+def test_shadow_providers_unified_labels_and_order(tmp_path, monkeypatch):
+    provs = paseo_ph.shadow_providers()
+    assert list(provs.keys()) == [
+        "mac-claude", "mac-codex", "mac-agy",
+        "win-claude", "win-codex", "win-agy",
+    ]
+    assert [provs[k]["label"] for k in provs] == [
+        "Claude \u00b7 Mac", "Codex \u00b7 Mac", "Antigravity \u00b7 Mac",
+        "Claude \u00b7 Windows", "Codex \u00b7 Windows", "Antigravity \u00b7 Windows",
+    ]
+    for spec in provs.values():
+        assert "AGY" not in spec["label"]
+        assert "Win " not in spec["label"]
+        assert "\U0001f4bb" not in spec["label"]
+        assert "\U0001f5a5" not in spec["label"]
+
+    # ensure_shadow_providers reorders old shadow keys after built-in entries without removing legacy rooms.
+    py = str(paseo_ph.ROOT / ".venv/bin/python")
+    script = str(paseo_ph.ROOT / "scripts/paseo/shadow-acp.py")
+    cfg = {
+        "agents": {
+            "providers": {
+                **paseo_ph.providers(),
+                "shadow-bl": {"extends": "acp", "label": "BL", "command": [py, script, "--room", "578274eb"]},
+                "mac-agy": {"extends": "acp", "label": "old mac agy", "command": [py, script, "--host", "mac", "--family", "agy"]},
+                "mac-claude": {"extends": "acp", "label": "old mac claude", "command": [py, script, "--host", "mac", "--family", "claude"]},
+            }
+        }
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setattr(paseo_ph, "home", lambda: tmp_path)
+    paseo_ph.ensure_shadow_providers(reload=False)
+    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))["agents"]["providers"]
+    assert "shadow-bl" in saved
+    assert list(saved.keys())[-6:] == [
+        "mac-claude", "mac-codex", "mac-agy",
+        "win-claude", "win-codex", "win-agy",
+    ]
+    assert saved["mac-agy"]["label"] == "Antigravity \u00b7 Mac"
+
+
 # --- a room that is open can be switched to every AI (CEO 2026-12-26) --------
 
 def test_the_agy_brain_flag_does_not_stop_a_switch_to_claude(ph_repo, tmp_path):

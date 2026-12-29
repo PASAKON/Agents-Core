@@ -130,7 +130,7 @@ def check_jobs(log: sqlite3.Connection, cron: Path, now: datetime) -> list[Probl
             found.append((
                 f"browser_busy:{lock_key}",
                 lock_key,
-                f"งานรอเบราว์เซอร์นานติดกัน ({', '.join(sorted(busy_jobs))}){holder_note}",
+                f"งานรอเบราว์เซอร์นานติดกัน (browser_busy: {', '.join(sorted(busy_jobs))}){holder_note}",
             ))
     log.execute("INSERT OR REPLACE INTO cursors VALUES ('cron', ?)", (newest,))
     return found

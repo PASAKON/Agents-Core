@@ -2097,7 +2097,7 @@ def _shadow_send_to_room(room_id: str, wrapped_text: str) -> dict:
 
 
 def _shadow_provider_models(provider: str) -> list[dict]:
-    """Read live model list + thinkingOptionIds from Paseo CLI for one provider."""
+    """Read live model list, display names, descriptions, and thinking options from Paseo CLI."""
     from tools import paseo_ph
     r = paseo_ph._run("provider", "models", provider, "--thinking", "--json", timeout=10)
     rows = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
@@ -2110,10 +2110,32 @@ def _shadow_provider_models(provider: str) -> list[dict]:
         mid = m.get("id")
         if not isinstance(mid, str) or not SHADOW_MODEL_RE.fullmatch(mid):
             continue
-        name = m.get("name") if isinstance(m.get("name"), str) and m.get("name") else mid
+        # Paseo CLI puts the display name in `model`; keep `name` fallback for older stubs/tests.
+        raw_name = m.get("model") if isinstance(m.get("model"), str) and m.get("model").strip() else m.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else mid
+        raw_desc = m.get("description")
+        desc = raw_desc.strip() if isinstance(raw_desc, str) and raw_desc.strip() else ""
         raw_opts = m.get("thinkingOptionIds")
         opts = [str(o) for o in raw_opts if isinstance(o, str) and SHADOW_EFFORT_RE.fullmatch(o)] if isinstance(raw_opts, list) else []
-        out.append({"id": mid, "name": name, "thinking_options": opts})
+        raw_think = m.get("thinkingOptions")
+        thinking_labels: dict[str, str] = {}
+        if isinstance(raw_think, list):
+            for t in raw_think:
+                if not isinstance(t, dict):
+                    continue
+                tid = t.get("id")
+                tlabel = t.get("label") if isinstance(t.get("label"), str) and t.get("label").strip() else t.get("name")
+                if isinstance(tid, str) and SHADOW_EFFORT_RE.fullmatch(tid):
+                    if tid not in opts:
+                        opts.append(tid)
+                    if isinstance(tlabel, str) and tlabel.strip():
+                        thinking_labels[tid] = tlabel.strip()
+        entry: dict = {"id": mid, "name": name, "thinking_options": opts}
+        if desc:
+            entry["description"] = desc
+        if thinking_labels:
+            entry["thinking_labels"] = thinking_labels
+        out.append(entry)
     return out
 
 
@@ -2133,8 +2155,10 @@ def _shadow_room_models(room_id: str) -> dict:
         info.get("Thinking") if isinstance(info.get("Thinking"), str) else None
     )
     models: dict[str, list[dict]] = {}
-    for family, prov in SHADOW_FAMILY_TO_PROVIDER.items():
-        models[family] = _shadow_provider_models(prov)
+    with ThreadPoolExecutor(max_workers=len(SHADOW_FAMILY_TO_PROVIDER)) as pool:
+        futs = {family: pool.submit(_shadow_provider_models, prov) for family, prov in SHADOW_FAMILY_TO_PROVIDER.items()}
+        for family, fut in futs.items():
+            models[family] = fut.result()
     return {
         "room_id": room_id,
         "running": running,

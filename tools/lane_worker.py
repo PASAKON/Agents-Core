@@ -183,6 +183,7 @@ def _check_origin_branch(task: dict, host_note: str) -> str | None:
     branch = (task.get("branch") or "").strip()
     if not branch:
         return f"{host_note} and no branch recorded to verify on origin"
+    # Ask the task's own project repo: this process stands in Agents-Core, another project's branch is not there.
     cwd = None
     if task.get("project"):
         try:

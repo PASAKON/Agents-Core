@@ -12,6 +12,8 @@ daily_dir_template: state/cgo/daily/{date}
 digest_path_template: state/cgo/daily-digest-{date}.json
 alerts_path_template: state/cgo/alerts-{date}.json
 retention_map_filename: retention_map.csv
+intel_store_dir: state/cgo/store
+intel_latest_yaml: state/cgo/daily-intel/latest.yaml
 
 rebate_leads:
   enabled: true

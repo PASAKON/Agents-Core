@@ -113,13 +113,24 @@ def reap(env, **kw):
 
 # -- the third pass: finished DEV, local row ----------------------------------
 
-@pytest.mark.parametrize("status", ["review", "done"])
-def test_idle_prompt_after_the_floor_is_closed(env, status):
-    env["rows"] = [row(status=status, minutes=61)]
+@pytest.mark.parametrize("status,release_state,should_reap", [
+    ("review", None, False),
+    ("review", "accepted", True),
+    ("done", None, True),
+])
+def test_idle_prompt_after_the_floor_is_closed(env, monkeypatch, status, release_state, should_reap):
+    nudge = Mock(return_value=True)
+    monkeypatch.setattr(w, "_nudge_review_owner_once", nudge)
+    env["rows"] = [row(status=status, release_state=release_state, minutes=61)]
     out, tmux = reap(env)
-    w.close_dev.assert_called_once_with(TID, reason="watchdog: no C-level decision in 60 min")
-    assert [r["task"] for r in out] == [TID] and out[0]["tmux_killed"] is True
     assert [c[-1] for c in tmux.captures] == [WD]
+    if should_reap:
+        w.close_dev.assert_called_once_with(TID, reason="watchdog: accepted/terminal worker idle past floor")
+        assert [r["task"] for r in out] == [TID] and out[0]["tmux_killed"] is True
+        assert not nudge.called
+    else:
+        assert out == [] and not w.close_dev.called
+        assert nudge.call_count == 1
 
 
 @pytest.mark.parametrize("screen", [
@@ -137,7 +148,7 @@ def test_a_pane_not_proven_idle_is_left_alone(env, screen):
 
 def test_a_draft_in_the_input_box_does_not_hold_the_close(env):
     """Spec: only busy / waiting block (lib.pane_screen.prompt_ready would also block a draft)."""
-    env["rows"] = [row(minutes=61)]
+    env["rows"] = [row(status="done", minutes=61)]
     out, _ = reap(env, panes={WD: DRAFT})
     assert len(out) == 1 and w.close_dev.call_count == 1
 
@@ -172,13 +183,13 @@ def test_another_boxs_row_is_never_touched(env):
 
 def test_the_recorded_session_name_is_read_when_it_is_not_wd(env):
     """A row spawned by the remote launcher records `mooniex-task-<id>`, not `wd-<id>`."""
-    env["rows"] = [row(minutes=61, tmux_session="mooniex-task-f7c291b6")]
+    env["rows"] = [row(status="done", minutes=61, tmux_session="mooniex-task-f7c291b6")]
     out, tmux = reap(env, panes={"mooniex-task-f7c291b6": EMPTY})
     assert len(out) == 1 and [c[-1] for c in tmux.captures] == ["mooniex-task-f7c291b6"]
 
 
 def test_the_wd_session_is_read_when_the_recorded_one_is_gone(env):
-    env["rows"] = [row(minutes=61, tmux_session="mooniex-task-f7c291b6")]
+    env["rows"] = [row(status="done", minutes=61, tmux_session="mooniex-task-f7c291b6")]
     out, tmux = reap(env, panes={WD: EMPTY})
     assert len(out) == 1
     assert [c[-1] for c in tmux.captures] == ["mooniex-task-f7c291b6", WD]
@@ -186,7 +197,7 @@ def test_the_wd_session_is_read_when_the_recorded_one_is_gone(env):
 
 def test_scan_once_runs_the_pass_on_linux(env, monkeypatch):
     """The regression itself: reaped was always [] off a Mac."""
-    env["rows"] = [row(minutes=61)]
+    env["rows"] = [row(status="done", minutes=61)]
     env["install"]({WD: EMPTY})
     monkeypatch.setattr(w, "gc_stale_tasks", Mock(return_value=[]))
     monkeypatch.setattr(w, "sweep_terminal_surfaces", Mock(return_value=[]))
@@ -202,7 +213,7 @@ def test_scan_once_runs_the_pass_on_linux(env, monkeypatch):
 
 
 def test_on_a_mac_the_pass_is_as_before_with_no_pane_read(env, monkeypatch):
-    env["rows"] = [row(minutes=61)]
+    env["rows"] = [row(status="done", minutes=61)]
     tmux = env["install"]({})
     monkeypatch.setattr(sys, "platform", "darwin")
     out = w._reap_finished_workers()

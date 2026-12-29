@@ -408,3 +408,117 @@ def test_zero_video_count_marks_step_failed(tmp_path: Path) -> None:
     assert d["step_statuses"]["tiktok_black_liquidity"]["reason"] == "empty_video_list"
     assert any(f["step"] == "tiktok_black_liquidity" and f["reason"] == "empty_video_list" for f in d["failed_steps"])
     assert d["step_statuses"]["tiktok_mypasakon"]["status"] == "ok"
+
+
+def test_pull_refreshes_intel_store_and_latest_yaml_idempotently(tmp_path: Path, monkeypatch: Any) -> None:
+    cfg = _cfg()
+    date_str = "2026-12-28"
+    now = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    _write_json(tmp_path / "state" / "cgo" / "bl" / f"pull-{date_str}.json", {
+        "pull_date": date_str,
+        "videos": [{
+            "video_id": "v_own_1",
+            "post_time_utc": "2026-12-25T10:00:00Z",
+            "views": 1800,
+            "likes": 90,
+            "comments": 5,
+            "shares": 3,
+            "saves": 12,
+        }],
+    })
+    comp_payload = {
+        "schema_version": "competitor-fetch.v2.1",
+        "snapshot_date_th": date_str,
+        "sources": {
+            "competitor_youtube": {"status": "ok"},
+            "competitor_tiktok": {"status": "awaiting_api_key"},
+        },
+        "items": [{
+            "channel_id": "comp_a",
+            "platform": "yt_shorts",
+            "content_id": "yt_comp_1",
+            "post_time_utc": "2026-12-25T08:00:00Z",
+            "views": 2400,
+            "likes": 120,
+        }],
+    }
+
+    def fake_comp_fetch(*, date_th: str | None = None, out_path: Path | None = None, **_: Any) -> dict[str, Any]:
+        if out_path is not None:
+            _write_json(out_path, comp_payload)
+        return comp_payload
+
+    monkeypatch.setattr("tools.competitor_fetch.run_competitor_fetch", fake_comp_fetch)
+
+    def fake_run(cmd: list[str], *, timeout: float) -> Any:
+        if "--account" in cmd and "black_liquidity" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "--account" in cmd and "mypasakon" in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="failed")
+        return SimpleNamespace(returncode=2, stdout="", stderr="skip")
+
+    d1 = cgo_daily.run_pull_pipeline(date_str=date_str, cfg=cfg, root=tmp_path, run_cmd=fake_run, now=now)
+    latest_path = tmp_path / "state" / "cgo" / "daily-intel" / "latest.yaml"
+    assert d1["step_statuses"]["intel_ingest_own_black_liquidity"]["status"] == "ok"
+    assert d1["step_statuses"]["intel_ingest_own_mypasakon"]["status"] == "skipped"
+    assert d1["step_statuses"]["intel_ingest_competitors"]["status"] == "ok"
+    assert d1["step_statuses"]["intel_score"]["status"] == "ok"
+    assert d1["step_statuses"]["intel_export_latest"]["status"] == "ok"
+    assert latest_path.is_file()
+    first_bytes = latest_path.read_bytes()
+    assert not latest_path.with_suffix(".yaml.tmp").exists()
+
+    reg_path = tmp_path / "state" / "cgo" / "store" / "content_registry.jsonl"
+    snap_path = tmp_path / "state" / "cgo" / "store" / "content_snapshots-2026-12.jsonl"
+    reg_count_1 = len([ln for ln in reg_path.read_text(encoding="utf-8").splitlines() if ln.strip()])
+    snap_count_1 = len([ln for ln in snap_path.read_text(encoding="utf-8").splitlines() if ln.strip()])
+    assert reg_count_1 == 2
+    assert snap_count_1 == 2
+
+    # Run a second time on the same day: identical file bytes and zero duplicate rows.
+    cgo_daily.run_pull_pipeline(date_str=date_str, cfg=cfg, root=tmp_path, run_cmd=fake_run, now=now)
+    assert latest_path.read_bytes() == first_bytes
+    assert len([ln for ln in reg_path.read_text(encoding="utf-8").splitlines() if ln.strip()]) == reg_count_1
+    assert len([ln for ln in snap_path.read_text(encoding="utf-8").splitlines() if ln.strip()]) == snap_count_1
+
+
+def test_intel_never_overwrites_good_latest_on_failure_or_older_date_and_wake_reports_reason(tmp_path: Path) -> None:
+    cfg = _cfg()
+    date_str = "2026-12-28"
+    now = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+    latest_path = tmp_path / "state" / "cgo" / "daily-intel" / "latest.yaml"
+    latest_path.parent.mkdir(parents=True, exist_ok=True)
+    good_yaml = "schema_version: cgo-daily-intel.v2.1\ndate_th: '2026-12-29'\nregistry_count: 5\nsnapshot_count: 5\n"
+    latest_path.write_text(good_yaml, encoding="utf-8")
+
+    # 1. All pulls fail -> existing latest.yaml untouched + failed step recorded.
+    def fail_run(cmd: list[str], *, timeout: float) -> Any:
+        return SimpleNamespace(returncode=1, stdout="", stderr="err")
+
+    d_fail = cgo_daily.run_pull_pipeline(date_str=date_str, cfg=cfg, root=tmp_path, run_cmd=fail_run, now=now)
+    assert latest_path.read_text(encoding="utf-8") == good_yaml
+    assert d_fail["step_statuses"]["intel_export_latest"]["status"] == "failed"
+    assert d_fail["step_statuses"]["intel_export_latest"]["reason"] == "no_successful_pull_ingested"
+
+    # Existing wake alert letter includes the reason, once a day.
+    sent: list[tuple[str, str]] = []
+    r1 = cgo_daily.run_wake(date_str=date_str, cfg=cfg, root=tmp_path, sender_fn=lambda s, b: sent.append((s, b)) or True)
+    r2 = cgo_daily.run_wake(date_str=date_str, cfg=cfg, root=tmp_path, sender_fn=lambda s, b: sent.append((s, b)) or True)
+    assert r1["woken"] is True and r2["action"] == "skipped_already_sent"
+    assert len(sent) == 1
+    assert "Daily intel (latest.yaml) NOT renewed: no_successful_pull_ingested" in sent[0][1]
+
+    # 2. Successful pull for an older date (2026-12-28) must NOT overwrite newer latest.yaml (2026-12-29).
+    _write_json(tmp_path / "state" / "cgo" / "bl" / f"pull-{date_str}.json", {
+        "pull_date": date_str,
+        "videos": [{"video_id": "v_old_1", "post_time_utc": "2026-12-25T10:00:00Z", "views": 900}],
+    })
+
+    def ok_bl(cmd: list[str], *, timeout: float) -> Any:
+        return SimpleNamespace(returncode=0 if "black_liquidity" in cmd else 1, stdout="", stderr="")
+
+    d_older = cgo_daily.run_pull_pipeline(date_str=date_str, cfg=cfg, root=tmp_path, run_cmd=ok_bl, now=now)
+    assert latest_path.read_text(encoding="utf-8") == good_yaml
+    assert d_older["step_statuses"]["intel_export_latest"]["status"] == "failed"
+    assert "existing_latest_newer:2026-12-29>2026-12-28" == d_older["step_statuses"]["intel_export_latest"]["reason"]
+
