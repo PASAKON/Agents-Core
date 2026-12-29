@@ -813,9 +813,12 @@ def collect_broker(
     browser_fetcher: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Acquire Browser Home lock, fetch report HTML via GET allowlist, verify period, parse totals."""
+    home = broker_cfg.get("home")
     port = broker_cfg.get("port")
-    if port is None:
-        return _empty_result(f"{broker}_home_not_configured")
+    if not home or port is None:
+        res = _empty_result(f"{broker}_home_not_configured")
+        res["status"] = "unconfigured"
+        return res
 
     lock_key = f"home:{host_name}:{int(port)}"
     locker = lock_factory or _default_lock_ctx
@@ -859,31 +862,42 @@ def collect_broker(
 def collect_month(
     month: str,
     *,
+    brokers: tuple[str, ...] | list[str] | None = None,
     config_path: Path | None = None,
     lock_factory: Callable[[str, str], Any] | None = None,
     browser_fetcher: Callable[..., Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Collect monthly totals for XM and Exness; raises LoginNeeded on sign-in page."""
+    """Collect monthly totals for selected brokers (default: XM and Exness); raises LoginNeeded on sign-in page."""
     parse_month(month)
     cfg = load_config(config_path)
     host_name = str(cfg.get("host") or "winbox").strip().lower()
-    brokers = cfg["brokers"]
+    broker_cfgs = cfg["brokers"]
+    selected = tuple(brokers) if brokers is not None else ("xm", "exness")
+    for broker in selected:
+        if broker not in broker_cfgs:
+            raise ValueError("invalid_broker")
     return {
         broker: collect_broker(
             broker,
-            brokers.get(broker) or {},
+            broker_cfgs.get(broker) or {},
             month,
             host_name=host_name,
             lock_factory=lock_factory,
             browser_fetcher=browser_fetcher,
         )
-        for broker in ("xm", "exness")
+        for broker in selected
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--month", required=True, help="Target month in YYYY-MM format")
+    parser.add_argument(
+        "--broker",
+        default="all",
+        choices=("xm", "exness", "all"),
+        help="Target broker (xm, exness, or all; default: all)",
+    )
     parser.add_argument("--config", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -893,8 +907,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": "invalid_month"}), file=sys.stderr)
         return EXIT_ARGS
 
+    selected = ("xm", "exness") if args.broker == "all" else (args.broker,)
     try:
-        result = collect_month(args.month, config_path=args.config)
+        result = collect_month(args.month, brokers=selected, config_path=args.config)
     except LoginNeeded:
         print("login_needed")
         return EXIT_LOGIN

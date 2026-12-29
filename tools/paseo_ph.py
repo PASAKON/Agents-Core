@@ -719,6 +719,8 @@ def shadow_tab_send(
       False - a live shadow tab was found, but `paseo agent send` failed.
       None  - `ph_sid` is not mapped, Paseo is disabled, or no live shadow tab exists.
     """
+    if len(text) > 8000:
+        raise ValueError(f"shadow_tab_send text too long ({len(text)} > 8000 chars)")
     if not enabled():
         return None
     entry = _shadow_rooms_by_ph(config_path).get(ph_sid)
@@ -727,6 +729,18 @@ def shadow_tab_send(
     aid = _find_shadow_tab_agent(entry["id"], tabs_dir=tabs_dir)
     if not aid:
         return None
+    tdir = SHADOW_TABS_DIR if tabs_dir is None else tabs_dir
+    if not (tdir / f"{aid}.json").exists():
+        try:
+            _write_shadow_tab_binding(tdir, aid, {
+                "tab_agent_id": aid,
+                "room_id": entry["id"],
+                "ph_sid": entry.get("ph_sid", ph_sid),
+                "host": entry.get("host"),
+                "label": entry.get("label"),
+            })
+        except OSError:
+            pass
     r = _run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
     return r is not None and r.returncode == 0
 

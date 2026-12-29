@@ -271,18 +271,21 @@ def make_gemini_job(work, n=1, chars=100, **call):
     return p
 
 
-def test_gemini_sends_its_own_fields_and_prices_the_voice_block_too(work, fal):
+def test_gemini_sends_its_own_fields_and_prices_prompt_only(work, fal):
     job = make_gemini_job(work, n=1, chars=100)
     assert fal_tts.main(["--job", str(job), "--max-usd", "1"]) == 0
     assert fal.submits == [{"prompt": "1" + "ก" * 99, "voice": "Charon", "output_format": "mp3",
                             "style_instructions": STYLE, "language_code": "Thai (Thailand)", "temperature": 1.0}]
-    assert attempts(work)[0]["usd"] == round((100 + len(STYLE)) * GEMINI_PRICE, 6)
+    row = attempts(work)[0]
+    assert row["chars"] == 100
+    assert row["style_chars"] == len(STYLE)
+    assert row["usd"] == round(100 * GEMINI_PRICE, 6)
     assert (work / "takes" / "g1.mp3").exists()
 
 
-def test_gemini_cap_counts_the_voice_block(work, fal):
-    job = make_gemini_job(work, n=2, chars=100)  # (100 + 61) chars a call, $0.00805 each
-    assert fal_tts.main(["--job", str(job), "--max-usd", "0.01"]) == fal_tts.EXIT_CAP
+def test_gemini_cap_prices_prompt_only(work, fal):
+    job = make_gemini_job(work, n=2, chars=100)  # 100 billed chars a call, $0.005 each
+    assert fal_tts.main(["--job", str(job), "--max-usd", "0.009"]) == fal_tts.EXIT_CAP
     assert len(fal.submits) == 1
 
 
@@ -318,7 +321,10 @@ def test_gemini38_sends_only_its_own_fields_to_its_queue_path(work, fal):
     assert fal_tts.main(["--job", str(job), "--max-usd", "1"]) == 0
     assert fal.submits == [{"prompt": "1" + "ก" * 99, "voice": "Charon", "style_instructions": STYLE}]
     assert fal.keyed_urls[0] == fal_tts.QUEUE + "fal-ai/gemini-3.8-flash-tts"
-    assert attempts(work)[0]["usd"] == round((100 + len(STYLE)) * GEMINI38_PRICE, 6)
+    row = attempts(work)[0]
+    assert row["chars"] == 100
+    assert row["style_chars"] == len(STYLE)
+    assert row["usd"] == round(100 * GEMINI38_PRICE, 6)
     assert (work / "takes" / "h1.mp3").exists()
 
 

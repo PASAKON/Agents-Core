@@ -241,6 +241,14 @@ def main(
     p_set.add_argument("--spend-id", required=True)
     p_set.add_argument("--actual", required=True, type=float)
 
+    p_so = sub.add_parser("settle-orphan", help="Settle a stuck reserved row from a killed run with an audit reason")
+    p_so.add_argument("--entry-id", "--spend-id", dest="entry_id", required=True)
+    p_so.add_argument("--actual", required=True, type=float)
+    p_so.add_argument("--reason", required=True)
+    p_so.add_argument("--set-by", default="cli:settle-orphan")
+    p_so.add_argument("--result", default=None, choices=sorted(RESULTS))
+    p_so.add_argument("--cause", default=None, choices=sorted(CAUSES))
+
     p_rel = sub.add_parser("release", help="Release an unsettled reservation")
     p_rel.add_argument("--spend-id", required=True)
 
@@ -296,6 +304,16 @@ def main(
             elif args.cmd == "settle":
                 ledger.settle(args.spend_id, args.actual)
                 print(json.dumps({"settled": args.spend_id, "actual": args.actual}))
+            elif args.cmd == "settle-orphan":
+                audit = ledger.settle_orphan(
+                    args.entry_id,
+                    args.actual,
+                    reason=args.reason,
+                    set_by=args.set_by,
+                    result=args.result,
+                    cause=args.cause,
+                )
+                print(json.dumps(audit, ensure_ascii=False))
             elif args.cmd == "release":
                 ledger.release(args.spend_id)
                 print(json.dumps({"released": args.spend_id}))
