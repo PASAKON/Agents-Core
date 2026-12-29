@@ -572,3 +572,93 @@ def test_ssr_embedded_fallback_and_sanitized_empty_diagnostics(tmp_path: Path):
         assert "content_xhrs=" in msg
         assert "data" in msg and "status_code" in msg
         assert "SECRET123" not in msg
+
+
+def test_account_window_total_views_not_poisoned_by_top_clip_views(tmp_path: Path):
+    # Regression for AUDIT-283133-IMPL:
+    # Real pulls on 2026-12-29 stored the first/top clip's `realtime_total_video_views`
+    # (BL: 122, MPK: 278) in `account_window.total_views` instead of the 30d sums
+    # (BL: 156428, MPK: 90321).
+    cases = [
+        ("@black_liquidity", 122, 156_428),
+        ("@mypasakon", 278, 90_321),
+    ]
+    ref = datetime(2026, 12, 29, 2, 0, tzinfo=timezone.utc)
+    ts_recent = str(int(datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc).timestamp()))
+
+    for idx, (handle, top_clip_views, total_30d) in enumerate(cases):
+        case_raw = tmp_path / f"raw_{idx}"
+        case_raw.mkdir()
+        content = {
+            "status_code": 0,
+            "item_list": [
+                {
+                    "item_id": "1001",
+                    "create_time": ts_recent,
+                    "desc": "top clip",
+                    "duration": 60000,
+                    "play_count": str(top_clip_views),
+                },
+                {
+                    "item_id": "1002",
+                    "create_time": ts_recent,
+                    "desc": "other 30d clips",
+                    "duration": 60000,
+                    "play_count": str(total_30d - top_clip_views),
+                },
+            ],
+        }
+        va = dict(
+            ANALYTICS_FIXTURE,
+            video_info={"aweme_id": "1001", "video": {"duration": 60000}},
+            realtime_total_video_views={"value": top_clip_views},
+        )
+        (case_raw / "content_list.json").write_text(json.dumps(content), encoding="utf-8")
+        (case_raw / "video_analytics.json").write_text(json.dumps(va), encoding="utf-8")
+
+        # Direct call on a per-video blob must ignore per-video view keys.
+        parsed_ov = sp.extract_account_overview_from_raw(va)
+        assert parsed_ov["total_views"] is None
+        assert parsed_ov["follower_num"] == 2818
+        assert parsed_ov["unique_viewer_num"] == 67800
+
+        # Replay path must compute account_window.total_views == 30d sum, not top clip.
+        payload = sp.pull_from_raw_schema_dir(case_raw, reference_utc=ref, account_handle=handle)
+        assert payload["account_window"]["total_views"] == total_30d
+        assert payload["account_window"]["total_views_from_30d_videos"] == total_30d
+        assert payload["account_window"]["follower_num"] == 2818
+        assert payload["account_window"]["unique_viewer_num"] == 67800
+
+        # Genuine account-only overview (no per-video keys) still keeps total_views.
+        real_ov = sp.extract_account_overview_from_raw(
+            {"follower_num": {"value": 2977}, "total_views": {"value": total_30d}}
+        )
+        assert real_ov["total_views"] == total_30d
+
+        # Live pull path with per-video insight blob must also keep total_views == 30d sum.
+        class _FakeLiveBrowser:
+            last_content_url = LIVE_CONTENT_URL
+
+            def attach(self):
+                pass
+
+            def close(self):
+                pass
+
+            def navigate_and_collect(self, url, **kw):
+                if "content" in url:
+                    return [(LIVE_CONTENT_URL, content)]
+                if "/1001" in url:
+                    return [("https://www.tiktok.com/aweme/v2/data/insight/", va)]
+                return []
+
+        live_payload, _jp, _cp = sp.run_live_pull(
+            out_dir=tmp_path / f"out_{idx}",
+            raw_schema_dir=tmp_path / f"live_raw_{idx}",
+            account_handle=handle,
+            browser_factory=lambda: _FakeLiveBrowser(),
+            reference_utc=ref,
+        )
+        assert live_payload["account_window"]["total_views"] == total_30d
+        assert live_payload["account_window"]["total_views_from_30d_videos"] == total_30d
+
