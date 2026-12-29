@@ -1337,6 +1337,9 @@ def _provision_identities() -> list[dict]:
     return results
 
 
+_review_nudged: set[str] = set()
+
+
 def _reap_finished_workers() -> list[dict]:
     """Third watchdog pass — layer 2 floor (task-78ab64ba): a DEV whose task
     reached review/done but whose process is still alive with no C-level
@@ -1367,22 +1370,38 @@ def _reap_finished_workers() -> list[dict]:
         silent = _silent_seconds(t["updated_at"])
         if silent < FINISHED_REAP_AFTER_S:
             continue
+        proc_busy: bool | None = None
         if not _mac_surfaces():
             why = _why_not_idle(t)
             if why:
                 info(f"watchdog: not reaping {t['id']} status={t['status']} "
                      f"silent={int(silent/60)}min: {why}")
                 continue
+            proc_busy = False  # _why_not_idle() proved pane is idle
         # ORG-283133 S5 PR 3: shared guard — timeout is NEVER approval!
         from lib import job_guard
         allowed_end, guard_reason = job_guard.may_end_worker(
             t,
             owner_accepted=(t.get("release_state") == "accepted"),
-            remote_pid_alive=False,
+            process_busy=proc_busy,
         )
         if not allowed_end:
             info(f"watchdog: not reaping {t['id']} status={t['status']} "
                  f"silent={int(silent/60)}min: {guard_reason}")
+            # Review 1 #7: notify the owner ONCE per stuck review worker at the 60 min floor.
+            if guard_reason in ("awaiting_owner_acceptance", "release_state_not_accepted:pending_accept") and t["id"] not in _review_nudged:
+                _review_nudged.add(t["id"])
+                owner_role = (t.get("owner_role") or "cto").strip().lower()
+                try:
+                    from tools import send_to_cxo
+                    send_to_cxo.send(
+                        owner_role,
+                        f"{t['id']} ({t.get('title') or ''}) is waiting for your accept or return (idle >= 60 min; not reaped).",
+                        kind="report",
+                        subject=f"review waiting: {t['id']}",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    warn(f"watchdog: could not notify {owner_role} about {t['id']}: {type(exc).__name__}")
             continue
         reap = close_dev(t["id"], reason="watchdog: accepted/terminal worker idle past floor")
         reaped.append({"task": t["id"], "status": t["status"],

@@ -390,10 +390,12 @@ def cmd_close(
     caller_role: str | None = None,
     caller_sid: str | None = None,
     force_cancel: bool = False,
+    cancel_reason: str | None = None,
     get_fn=None,
     update_fn=None,
     unpushed_fn=None,
     stop_fn=None,
+    event_fn=None,
 ) -> dict:
     lane, sid = _caller_identity(caller_role, caller_sid)
     getter = get_fn or db.get_task
@@ -413,30 +415,49 @@ def cmd_close(
     if why:
         raise Refused(f"refused: cannot close {task_id}: {why}")
 
+    clean_cancel = (cancel_reason or "").strip()
+    do_cancel = bool(force_cancel or clean_cancel)
+    if cancel_reason is not None and not clean_cancel:
+        raise Refused('refused: --cancel requires a non-empty reason (e.g. --cancel "<why>")')
+
     # ORG-283133 S5 PR 3: shared guard — never cancel an unfinished/unaccepted job by accident.
-    if not force_cancel:
+    # Review 1 #4: pass process_busy=None (nobody inspected the pane here).
+    if not do_cancel:
         from lib import job_guard
         allowed_end, guard_reason = job_guard.may_end_worker(
             task,
             owner_accepted=(task.get("release_state") == "accepted"),
-            remote_pid_alive=False,
+            process_busy=None,
         )
         if not allowed_end:
-            raise Refused(f"refused: cannot close {task_id}: {guard_reason}")
+            raise Refused(
+                f'refused: cannot close {task_id}: {guard_reason} '
+                f'(to explicitly cancel, pass --cancel "<why>")'
+            )
 
     # Stop the running worker surface FIRST, then update status if unfinished.
     stopper = stop_fn or _stop_worker
     stopper(task, lane)
 
     current_status = (task.get("status") or "").strip().lower()
+    actor = f"{lane}-{sid}" if sid else lane
     if current_status in KEEP_STATUSES:
         final_status = current_status
-    elif current_status == "cancelled":
-        final_status = "cancelled"
+    elif current_status in ("cancelled", "failed"):
+        final_status = current_status
     else:
         final_status = "cancelled"
         updater = update_fn or db.update_status
-        updater(task_id, final_status, actor=f"{lane}-{sid}" if sid else lane)
+        updater(task_id, final_status, actor=actor)
+    if clean_cancel:
+        try:
+            if event_fn is not None:
+                event_fn(task_id, actor, "cancel_reason", {"reason": clean_cancel})
+            else:
+                with db.get_conn() as conn:
+                    db.log_event(conn, task_id, actor, "cancel_reason", {"reason": clean_cancel})
+        except Exception:
+            pass
     return {"task_id": task_id, "lane": lane, "status": final_status}
 
 
@@ -480,6 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pc = sub.add_parser("close", help="Close an open worker task belonging to your lane")
     pc.add_argument("task_id")
+    pc.add_argument("--cancel", dest="cancel_reason", default=None, help="Explicitly cancel an unfinished task with a required reason")
 
     sub.add_parser("list", help="List open workers belonging to your lane")
     return p
@@ -503,7 +525,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"kind {out['kind']} · role {out['role']} · project {out['project']}"
             )
         elif args.cmd == "close":
-            out = cmd_close(args.task_id)
+            out = cmd_close(args.task_id, cancel_reason=args.cancel_reason)
             print(f"closed {out['task_id']} · lane {out['lane'].upper()} · status {out['status']}")
         elif args.cmd == "list":
             rows = cmd_list()

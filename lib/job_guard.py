@@ -1,5 +1,6 @@
-"""ORG-283133 S5 PR 3: shared worker-end guard, retry rules, per-phase timeouts,
-hung-turn state-first recovery, boot_id/lease_epoch fencing, and null!=0 helpers.
+"""ORG-283133 S5 PR 3 (Review 1): shared worker-end guard, plus library-only helpers
+(not enforced yet; PR 3b callers listed in PR text): `should_retry`, `phase_timeout_s`,
+`hung_turn_action`, `validate_checkpoint_epoch`, `missing_as_null`.
 
 Volatile thresholds live in `config/job-lifecycle.yaml`. Zero paid APIs, $0.
 """
@@ -82,6 +83,7 @@ def may_end_worker(
     *,
     owner_accepted: bool = False,
     open_tasks: int | None = None,
+    process_busy: bool | None = None,
     remote_pid_alive: bool | None = None,
     host_reachable: bool = True,
     waiting_permission: bool = False,
@@ -95,13 +97,16 @@ def may_end_worker(
     Used by BOTH `runners/watchdog.py` (`_reap_finished_workers`) AND
     `tools/lane_worker.py` (`cmd_close`).
 
-    Invariants:
+    Invariants (Review 1):
+      - `release_state` ALWAYS wins over `status`: when `release_state` is set and
+        is not `'accepted'`, the answer is `(False, ...)` regardless of `status`.
+        Only an empty/NULL `release_state` (pre-S5 rows) falls back to `status`.
+      - `process_busy=True` refuses; `process_busy=None` means "not inspected" (honest).
       - Idle / rate-limited C-level, wait for permission, or network fault NEVER closes a room.
       - Timeout alone is NEVER approval!
       - Unreachable host = unknown = keep the room and alert.
       - `on_demand` is read from the session/task record field (NEVER matched by project name
         like `CtoTools`/`CtoDesk`!).
-      - "Forgotten" on-demand = accepted + 0 open tasks + process stopped.
     """
     if not host_reachable:
         return False, "host_unreachable_unknown"
@@ -115,15 +120,23 @@ def may_end_worker(
         return False, "owner_idle_keep_room"
 
     status = str((task or {}).get("status") or "").strip().lower()
-    release_state = str((task or {}).get("release_state") or "").strip().lower()
-    accepted = bool(owner_accepted or release_state == "accepted" or status == "merged")
+    raw_rs = (task or {}).get("release_state")
+    release_state = str(raw_rs).strip().lower() if raw_rs is not None else ""
     role = str((task or {}).get("role") or (task or {}).get("owner_role") or "").strip().lower()
     eff_on_demand = bool((task or {}).get("on_demand")) if on_demand is None else bool(on_demand)
 
     if open_tasks is not None and open_tasks > 0:
         return False, f"open_tasks_remaining:{open_tasks}"
+    if process_busy is True:
+        return False, "process_busy"
     if remote_pid_alive is True:
         return False, "process_still_alive"
+
+    # Rule 2 (Review 1): release_state wins over status whenever set!
+    if release_state and release_state != "accepted" and not owner_accepted:
+        return False, f"release_state_not_accepted:{release_state}"
+
+    accepted = bool(owner_accepted or release_state == "accepted" or (not release_state and status == "merged"))
 
     # A review/pending_accept job has NO owner decision yet — timeout is NEVER approval!
     if status == "review" and not accepted:
@@ -144,7 +157,7 @@ def may_end_worker(
 
     if accepted:
         return True, "accepted_and_idle"
-    if status in ("done", "closed", "cancelled"):
+    if status in ("done", "closed", "cancelled", "failed"):
         return True, f"terminal:{status}"
     return False, f"not_closable:{status or 'unknown'}"
 

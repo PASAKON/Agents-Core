@@ -452,11 +452,19 @@ def _live_cgo_pull_state(
             unit_state = None
     else:
         try:
+            # Review 1 #3: org-cgo-daily is Type=oneshot — `is-active` returns 3 while
+            # `activating`. Use `systemctl show -p ActiveState --value` instead.
             r = subprocess.run(
-                ["systemctl", "is-active", "--quiet", "org-cgo-daily.service"],
-                timeout=3,
+                ["systemctl", "show", "-p", "ActiveState", "--value", "org-cgo-daily.service"],
+                capture_output=True, text=True, timeout=3,
             )
-            unit_state = r.returncode == 0
+            state = (r.stdout or "").strip().lower() if r.returncode == 0 else ""
+            if state in ("active", "activating", "reloading"):
+                unit_state = True
+            elif state in ("inactive", "failed", "deactivating"):
+                unit_state = False
+            else:
+                unit_state = None
         except Exception:
             unit_state = None
     if lock_state is None and unit_state is None:

@@ -60,7 +60,21 @@ def test_job_guard_retry_phase_timeouts_hung_turn_epoch_and_null() -> None:
 def test_shared_may_end_worker_guard_and_lane_worker_close_refusal() -> None:
     # Review task without acceptance -> NEVER ended (timeout is never approval!).
     assert job_guard.may_end_worker({"status": "review", "release_state": "pending_accept"})[0] is False
-    # Owner limited / idle / waiting permission / network fault / unreachable -> NEVER closed!
+
+    # Review 1 #2: release_state ALWAYS wins over status!
+    for st, rs in (
+        ("done", "pending_accept"),
+        ("done", "returned"),
+        ("merged", "returned"),
+        ("cancelled", "pending_accept"),
+    ):
+        ok, why = job_guard.may_end_worker({"status": st, "release_state": rs})
+        assert ok is False and f"release_state_not_accepted:{rs}" == why
+
+    # Pre-S5 rows (release_state=None) fall back to status, incl. failed!
+    assert job_guard.may_end_worker({"status": "failed", "release_state": None})[0] is True
+
+    # Owner limited / idle / waiting permission / network fault / unreachable / busy -> NEVER closed!
     done = {"status": "done", "release_state": "accepted"}
     assert job_guard.may_end_worker(done, owner_rate_limited=True)[0] is False
     assert job_guard.may_end_worker(done, owner_idle=True)[0] is False
@@ -68,10 +82,11 @@ def test_shared_may_end_worker_guard_and_lane_worker_close_refusal() -> None:
     assert job_guard.may_end_worker(done, network_fault=True)[0] is False
     assert job_guard.may_end_worker(done, host_reachable=False)[0] is False
     assert job_guard.may_end_worker(done, open_tasks=1)[0] is False
+    assert job_guard.may_end_worker(done, process_busy=True)[0] is False
     assert job_guard.may_end_worker(done, remote_pid_alive=True)[0] is False
 
-    # Accepted + no open tasks + stopped -> allowed.
-    assert job_guard.may_end_worker(done, open_tasks=0, remote_pid_alive=False)[0] is True
+    # Accepted + no open tasks + idle -> allowed.
+    assert job_guard.may_end_worker(done, open_tasks=0, process_busy=False)[0] is True
 
     # On-demand PH is carried as a field, never by name!
     ph_not_od = {"role": "project_head", "project": "CtoTools", "status": "done", "release_state": "accepted"}
@@ -79,14 +94,33 @@ def test_shared_may_end_worker_guard_and_lane_worker_close_refusal() -> None:
     ph_od = {**ph_not_od, "on_demand": True}
     assert job_guard.may_end_worker(ph_od, open_tasks=0, remote_pid_alive=False) == (True, "on_demand_forgotten")
 
-    # lane_worker.cmd_close refuses unfinished/unaccepted job unless force_cancel=True!
-    with pytest.raises(lane_worker.Refused, match="unfinished_status"):
+    # Review 1 #1: CLI supports --cancel "<why>", refuses without it naming --cancel, records event, allows failed!
+    parsed = lane_worker.build_parser().parse_args(["close", "t-1", "--cancel", "superseded"])
+    assert parsed.task_id == "t-1" and parsed.cancel_reason == "superseded"
+    with pytest.raises(lane_worker.Refused, match="--cancel"):
         lane_worker.cmd_close(
             "t-unfin", caller_role="cto", caller_sid="c93d9ff5",
             get_fn=lambda _id: {"id": "t-unfin", "owner_role": "cto", "owner_cto": "c93d9ff5", "status": "in_progress"},
             unpushed_fn=lambda _t: None,
             stop_fn=lambda _t, _l: {"ok": True},
         )
+    logged = []
+    res_c = lane_worker.cmd_close(
+        "t-unfin", caller_role="cto", caller_sid="c93d9ff5", cancel_reason="wrong branch",
+        get_fn=lambda _id: {"id": "t-unfin", "owner_role": "cto", "owner_cto": "c93d9ff5", "status": "in_progress"},
+        unpushed_fn=lambda _t: None,
+        stop_fn=lambda _t, _l: {"ok": True},
+        update_fn=lambda *a, **k: None,
+        event_fn=lambda tid, actor, kind, payload: logged.append((tid, actor, kind, payload)),
+    )
+    assert res_c["status"] == "cancelled" and logged == [("t-unfin", "cto-c93d9ff5", "cancel_reason", {"reason": "wrong branch"})]
+    res_f = lane_worker.cmd_close(
+        "t-fail", caller_role="cto", caller_sid="c93d9ff5",
+        get_fn=lambda _id: {"id": "t-fail", "owner_role": "cto", "owner_cto": "c93d9ff5", "status": "failed"},
+        unpushed_fn=lambda _t: None,
+        stop_fn=lambda _t, _l: {"ok": True},
+    )
+    assert res_f["status"] == "failed"
 
 
 def test_host_fill_probe_retry_slow_vs_no_answer(monkeypatch) -> None:
@@ -190,16 +224,62 @@ def test_bl_studio_pull_yields_on_waiter_and_keeps_pulled_videos(tmp_path: Path,
     assert payload.get("missing_video_ids") == ["222"]
 
 
+def test_bl_studio_pull_wait_time_excluded_from_max_loop_s(tmp_path: Path, monkeypatch) -> None:
+    """Review 1 #5: a lock wait longer than max_loop_s MUST NOT cut the remaining videos."""
+    import time as _t
+
+    class _FakePage:
+        url = "https://www.tiktok.com/tiktokstudio/content"
+
+    class _FakeBrowser:
+        page = _FakePage()
+        def attach(self): pass
+        def close(self): pass
+        def navigate_and_collect(self, url, expect_content_list=False):
+            if expect_content_list:
+                return [("https://www.tiktok.com/tiktokstudio/api/item_list", {
+                    "item_list": [
+                        {"id": "101", "desc": "v1", "create_time": int(datetime.now(timezone.utc).timestamp())},
+                        {"id": "102", "desc": "v2", "create_time": int(datetime.now(timezone.utc).timestamp())},
+                        {"id": "103", "desc": "v3", "create_time": int(datetime.now(timezone.utc).timestamp())},
+                    ],
+                    "account": {"follower_num": 10},
+                })]
+            return []
+
+    monkeypatch.setattr(bl_studio_pull.home_lock, "queue_status", lambda _k: {"waiters": [{"owner": "lunar"}]})
+    monkeypatch.setattr(bl_studio_pull.home_lock, "release", lambda _k, owner=None: None)
+    def _slow_reacquire(_k, owner=None, purpose="", wait_s=0):
+        _t.sleep(0.25)  # longer than max_loop_s=0.15!
+    monkeypatch.setattr(bl_studio_pull.home_lock, "acquire", _slow_reacquire)
+
+    payload, _jp, _cp = bl_studio_pull.run_live_pull(
+        out_dir=tmp_path / "out",
+        raw_schema_dir=tmp_path / "raw",
+        browser_factory=_FakeBrowser,
+        lock_key="home:contabo:9282",
+        lock_owner="cgo-pull",
+        max_loop_s=0.15,
+        yield_sleep_s=0.0,
+    )
+    assert not payload.get("missing_video_ids")
+    assert len(payload["videos"]) == 3
+
+
 def test_lunar_watch_dedupes_browser_busy_with_holder_name(tmp_path: Path, monkeypatch) -> None:
+    """Review 1 #6: 3 jobs behind 1 lock holder produce ONE browser_busy:home:contabo:9282 row."""
     cron = tmp_path / "lunar_cron.sqlite3"
     conn = sqlite3.connect(cron)
     conn.execute("CREATE TABLE lunar_cron_runs (id INTEGER PRIMARY KEY, job_id TEXT, ok INTEGER, finished_at TEXT, summary TEXT)")
     now = datetime(2026, 12, 29, 0, 0, tzinfo=timezone.utc)
-    for i in range(1, 5):
-        conn.execute(
-            "INSERT INTO lunar_cron_runs VALUES (?, 'bl_tiktok_dm_defense', 0, ?, 'HomeLockHeld: lock busy')",
-            (i, now.isoformat()),
-        )
+    rid = 1
+    for job in ("bl_tiktok_dm_defense", "bl_comments_sweep", "bl_tiktok_dm_offense"):
+        for _ in range(4):
+            conn.execute(
+                "INSERT INTO lunar_cron_runs VALUES (?, ?, 0, ?, 'HomeLockHeld: lock busy')",
+                (rid, job, now.isoformat()),
+            )
+            rid += 1
     conn.commit()
     conn.close()
 
@@ -209,8 +289,36 @@ def test_lunar_watch_dedupes_browser_busy_with_holder_name(tmp_path: Path, monke
     log = sqlite3.connect(":memory:")
     log.executescript(lunar_watch.SCHEMA)
     found = lunar_watch.check_jobs(log, cron, now)
-    busy = [f for f in found if f[0] == "browser_busy:bl_tiktok_dm_defense"]
-    assert len(busy) == 1 and "cgo-studio-pull" in busy[0][2]
+    busy = [f for f in found if f[0].startswith("browser_busy:")]
+    assert len(busy) == 1
+    assert busy[0][0] == "browser_busy:home:contabo:9282"
+    for tok in ("cgo-studio-pull", "bl_tiktok_dm_defense", "bl_comments_sweep", "bl_tiktok_dm_offense"):
+        assert tok in busy[0][2]
+
+
+def test_capacity_systemctl_show_activating_and_unreadable(monkeypatch) -> None:
+    """Review 1 #3: Type=oneshot `activating` counts as live; non-zero/empty/unknown -> None."""
+    import subprocess as _sp
+    midday = datetime(2026, 12, 29, 5, 0, tzinfo=timezone.utc)  # 12:00 TH
+
+    def _fake_show(out: str, rc: int = 0):
+        return lambda cmd, **kw: _sp.CompletedProcess(cmd, rc, out, "")
+
+    # activating -> True (even when lock is free!)
+    monkeypatch.setattr(capacity.subprocess, "run", _fake_show("activating\n", 0))
+    assert capacity.is_cgo_pull_window(midday, lock_status_fn=lambda _k: {"holder": None}) is True
+    # reloading -> True
+    monkeypatch.setattr(capacity.subprocess, "run", _fake_show("reloading\n", 0))
+    assert capacity.is_cgo_pull_window(midday, lock_status_fn=lambda _k: {"holder": None}) is True
+    # inactive -> False
+    monkeypatch.setattr(capacity.subprocess, "run", _fake_show("inactive\n", 0))
+    assert capacity.is_cgo_pull_window(midday, lock_status_fn=lambda _k: {"holder": None}) is False
+    # non-zero exit with lock unreadable -> None -> falls back to fixed 06:25-06:45 window
+    def _boom(_k): raise RuntimeError("no lock")
+    monkeypatch.setattr(capacity.subprocess, "run", _fake_show("", 1))
+    assert capacity.is_cgo_pull_window(midday, lock_status_fn=_boom) is False
+    in_win = datetime(2026, 12, 28, 23, 30, tzinfo=timezone.utc)  # 06:30 TH
+    assert capacity.is_cgo_pull_window(in_win, lock_status_fn=_boom) is True
 
 
 def test_capacity_is_cgo_pull_window_prefers_live_lock_and_falls_back() -> None:
