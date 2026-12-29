@@ -813,13 +813,19 @@ def _retry_queued_remote() -> list[dict]:
     return retried
 
 
-def _retry_letters() -> list[dict]:
+def _retry_letters(*, retry_after: str | None = None, now: datetime | None = None) -> list[dict]:
     """W2.4: one more `deliver_letter` attempt for every pending letter THIS host
     sent to another host (a cross-host send_to_cxo whose host did not answer). At
     most one attempt per letter per pass; `send_to_cxo.dispatch_letter` counts it
     (`letters.attempts`, `failed` at 5), never re-sends a delivered letter, and
     never counts a letter that is no longer pending. Off unless ORG_MESH_DISPATCH
     is on.
+
+    ORG-283133 S2 (`ORG_LETTER_OUTBOX=1`): retries ONLY letters created strictly
+    after `config/letter-delivery.yaml` `retry.start_at` (or `retry_after`),
+    honors `next_retry_at` backoff, and expires letters older than
+    `retry.expire_after_s`. While `start_at` is null, sends nothing automatically
+    so historical pending backlogs are never replayed.
 
     Only letters with `from_host` == this host are retried. On a shared ledger
     every box's watchdog sees every pending letter; without this filter they would
@@ -833,12 +839,41 @@ def _retry_letters() -> list[dict]:
     the head of the queue is the one that spends attempts."""
     if not mesh.enabled():
         return []
+    from lib import letter_delivery
+
+    outbox_on = letter_delivery.outbox_enabled()
+    cfg = letter_delivery.load_config() if outbox_on else None
+    cutoff = (retry_after if retry_after is not None else letter_delivery.retry_start_at(cfg)) if outbox_on else None
+    if outbox_on and not cutoff:
+        return []
+    now_dt = now or datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
     here = self_host()
     tried = []
     for host_name in all_hosts():
         if host_name == here:
             continue
-        for letter in db.pending_letters(host_name, from_host=here):
+        rows = (
+            db.pending_letters(host_name, from_host=here, created_after=cutoff, due_before=now_iso)
+            if outbox_on
+            else db.pending_letters(host_name, from_host=here)
+        )
+        for letter in rows:
+            if outbox_on:
+                if not letter_delivery.is_eligible_for_retry(letter, cutoff):
+                    continue
+                if letter_delivery.is_expired(letter, now=now_dt, cfg=cfg):
+                    if db.expire_letter(letter["id"], "expired_ttl"):
+                        # Review 1 P6 & P8: every non-delivery end alerts sender's owner once,
+                        # and alerted_at is set ONLY if the alert succeeded.
+                        try:
+                            if not letter.get("alerted_at") and send_to_cxo._alert_letter_sender_owner(letter, "expired_ttl"):
+                                db.mark_letter_alerted(letter["id"])
+                        except Exception:
+                            pass
+                        tried.append({"letter": letter["id"], "host": host_name, "outcome": "expired"})
+                    continue
             try:
                 outcome = send_to_cxo.dispatch_letter(letter["id"])
             except Exception as e:  # one bad letter must not stop the others
@@ -848,22 +883,208 @@ def _retry_letters() -> list[dict]:
             info(f"watchdog: letter {letter['id']} -> {host_name}: {outcome}")
             if outcome == "unreachable":
                 break
+        # Review 1 P8: retry any unalerted failed/expired terminal letter alerts once.
+        if outbox_on:
+            for t_letter in db.unalerted_terminal_letters(host_name, from_host=here, created_after=cutoff):
+                try:
+                    reason = str(t_letter.get("last_error") or t_letter.get("status") or "failed")
+                    if send_to_cxo._alert_letter_sender_owner(t_letter, reason):
+                        db.mark_letter_alerted(t_letter["id"])
+                except Exception:
+                    pass
     return tried
 
 
-def _collect_letters() -> list[dict]:
+def _check_stuck_paseo_rooms(
+    *,
+    now: float | None = None,
+    locks_dir: Path | None = None,
+    inspect_fn=None,
+    remote_read_fn=None,
+    unread_fn=None,
+    alert_fn=None,
+    clear_alert_fn=None,
+) -> list[dict]:
+    """ORG-283133 S2 Part E: periodic check on existing watchdog timer for stuck Paseo rooms.
+
+    Alerts CTO ONCE per room per stall when ALL hold:
+      1. `running` status
+      2. no new step for more than `config/letter-delivery.yaml` `stall.minutes`
+      3. has a queued item OR an unread letter waiting
+
+    For remote shadow rooms (e.g. Mac BL room), inspects the REAL remote room via
+    `shadow_read` — never the Contabo shadow tab. NEVER reloads a running room.
+    Gated behind `ORG_LETTER_OUTBOX` (default off).
+    """
+    from lib import letter_delivery, mailbox
+    from tools import agent_transport, paseo_ph
+
+    if not letter_delivery.outbox_enabled():
+        return []
+    cfg = letter_delivery.load_config()
+    stall_minutes = int((cfg.get("stall") or {}).get("minutes", letter_delivery.DEFAULT_STALL_MINUTES))
+    threshold_s = float(max(1, stall_minutes) * 60)
+    now_ts = time.time() if now is None else float(now)
+    ldir = Path(locks_dir or paseo_ph.LOCKS_DIR)
+    alerts: list[dict] = []
+
+    def _has_unread(role: str, sid: str) -> bool:
+        if unread_fn is not None:
+            return bool(unread_fn(role, sid))
+        try:
+            return bool(mailbox.peek(role, sid))
+        except Exception:
+            return False
+
+    def _alert_once(role: str, sid: str, aid: str | None, since: str) -> None:
+        if alert_fn is not None:
+            alert_fn(role, sid, aid, since)
+        else:
+            agent_transport._notify_cto_stuck_room_once(role, sid, aid, since, locks_dir=ldir)
+        alerts.append({"target": f"{role}-{sid}", "agent_id": aid, "stuck_since": since})
+
+    def _clear_alert(role: str, sid: str) -> None:
+        if clear_alert_fn is not None:
+            clear_alert_fn(role, sid)
+        else:
+            agent_transport._clear_stuck_room_alert(role, sid, locks_dir=ldir)
+
+    # 1. Local Paseo claims (excluding remote shadow markers).
+    # Review 2 small: run ONE `agent ls --json` and inspect only `running` rooms.
+    if ldir.is_dir():
+        ls_by_id: dict[str, dict] | None = None
+        if inspect_fn is None:
+            try:
+                lr = paseo_ph._run("agent", "ls", "--json", timeout=10)
+                parsed_ls = paseo_ph._json(lr.stdout) if lr is not None and lr.returncode == 0 else None
+                if isinstance(parsed_ls, list):
+                    ls_by_id = {
+                        str(row["id"]): row
+                        for row in parsed_ls
+                        if isinstance(row, dict) and row.get("id")
+                    }
+            except Exception:
+                ls_by_id = None
+        claim_re = re.compile(r"^([a-z][a-z_]{1,31})-([A-Za-z0-9][A-Za-z0-9-]{0,63})\.paseo$")
+        for p in sorted(ldir.glob("*.paseo")):
+            m = claim_re.fullmatch(p.name)
+            if not m:
+                continue
+            role, sid = m.group(1), m.group(2)
+            if (ldir / f"{role}-{sid}.remote").is_file():
+                continue
+            try:
+                aid = p.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if not aid:
+                continue
+            if ls_by_id is not None:
+                row = ls_by_id.get(aid)
+                if row is not None:
+                    row_status = str(row.get("status") or row.get("Status") or "").strip().lower()
+                    if row_status != "running":
+                        _clear_alert(role, sid)
+                        continue
+            try:
+                if inspect_fn is not None:
+                    info = inspect_fn(aid)
+                else:
+                    r = paseo_ph._run("agent", "inspect", aid, "--json", timeout=10)
+                    info = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
+            except Exception:
+                continue
+            if not isinstance(info, dict):
+                continue
+            stuck_since = paseo_ph.check_room_stall(info, now=now_ts, threshold_s=threshold_s)
+            has_queue = bool(
+                info.get("QueuedCount")
+                or info.get("queuedCount")
+                or info.get("queued")
+                or _has_unread(role, sid)
+            )
+            if stuck_since and has_queue:
+                _alert_once(role, sid, aid, stuck_since)
+            elif not stuck_since:
+                _clear_alert(role, sid)
+
+    # 2. Remote shadow rooms: inspect the REAL room on the remote host, never the Contabo tab!
+    try:
+        shadow_entries = list((paseo_ph._shadow_rooms_by_ph() or {}).values())
+    except Exception:
+        shadow_entries = []
+    for entry in shadow_entries:
+        if not isinstance(entry, dict):
+            continue
+        r_host = str(entry.get("host") or "").strip().lower()
+        room_id = str(entry.get("id") or "").strip()
+        ph_sid = str(entry.get("ph_sid") or room_id).strip()
+        if not r_host or r_host == self_host() or not room_id:
+            continue
+        try:
+            if remote_read_fn is not None:
+                res = remote_read_fn(r_host, room_id)
+            elif mesh.enabled():
+                res = mesh.dispatch(r_host, "shadow_read", room_id, "0", timeout=20)
+            else:
+                res = None
+        except Exception:
+            continue
+        if not isinstance(res, dict) or not res.get("ok"):
+            continue
+        data = res.get("result") if isinstance(res.get("result"), dict) else {}
+        if not data.get("running"):
+            _clear_alert("project_head", ph_sid)
+            continue
+        last_ts = paseo_ph._parse_iso_or_epoch(
+            data.get("updated_at") or data.get("last_step_at") or data.get("last_message_at")
+        )
+        if last_ts is None:
+            msgs = data.get("messages") or []
+            if msgs and isinstance(msgs[-1], dict):
+                last_ts = paseo_ph._parse_iso_or_epoch(msgs[-1].get("ts") or msgs[-1].get("timestamp"))
+        # Review 2 #3: an older far side without `updated_at` is UNKNOWN — neither alert nor clear!
+        if last_ts is None:
+            continue
+        if (now_ts - last_ts) <= threshold_s:
+            _clear_alert("project_head", ph_sid)
+            continue
+        has_queue = bool(
+            data.get("queued")
+            or data.get("queued_count")
+            or _has_unread("project_head", ph_sid)
+        )
+        if has_queue:
+            since = datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            _alert_once("project_head", ph_sid, room_id, since)
+
+    return alerts
+
+
+def _collect_letters(*, now: datetime | None = None) -> list[dict]:
     """Deliver the pending letters other hosts left for THIS host. A host that may not
     dial here (the Mac has no mesh key for Contabo) can only leave the row, as a
     Project Head's reply to its owner does. Local: nothing is dialled. The verb's own
     slot and status check keep a letter from being written twice when the sender dials
     at the same moment. Its own switch, `/etc/org-flags/ORG_LETTER_COLLECT` on the host
     that collects, default off: ORG_MESH_DISPATCH would also start `_retry_letters`,
-    which dials for every old pending letter."""
+    which dials for every old pending letter.
+
+    Review 1: NEVER put `start_at` on `_collect_letters`; only honor `next_retry_at`
+    (`due_before`) when `ORG_LETTER_OUTBOX` is on so new Mac/winbox letters are still
+    collected while `retry.start_at` is null."""
     if not org_flags.on("ORG_LETTER_COLLECT"):
         return []
+    from lib import letter_delivery
+
     here = self_host()
     done = []
-    for letter in db.pending_letters(here):
+    if letter_delivery.outbox_enabled():
+        now_dt = now or datetime.now(timezone.utc)
+        rows = db.pending_letters(here, due_before=now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    else:
+        rows = db.pending_letters(here)
+    for letter in rows:
         if not letter["from_host"] or letter["from_host"] == here:
             continue
         try:
@@ -1482,6 +1703,10 @@ def scan_once() -> dict:
         _collect_letters()
     except Exception as e:
         warn(f"watchdog letter collection error: {e}")
+    try:
+        _check_stuck_paseo_rooms()
+    except Exception as e:
+        warn(f"watchdog stuck Paseo room check error: {e}")
 
     # Sixth-d pass — org sessions in Paseo that stopped on Claude's usage limit
     # go on after the reset. Reads nothing on a host without a Paseo claim.

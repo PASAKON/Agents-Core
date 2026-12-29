@@ -114,6 +114,7 @@ def send(
     kind: str | None = None,
     prio: str | None = None,
     quiet: bool = False,
+    letter_id: str | None = None,
 ) -> Path:
     """Write one letter into (to_role, to_session_id)'s box. Returns the
     final path. Delivery == the file exists; nothing is typed anywhere.
@@ -123,6 +124,11 @@ def send(
     scanning the box with `glob("*.json")` never observes a partial write --
     the temp file's `.tmp` suffix doesn't match that glob until the rename
     makes it a `.json` file in one filesystem operation.
+
+    When `letter_id` is supplied (ORG-283133 S2 Part C), it names the inbox
+    file (`id-<letter_id>.json`) deterministically and is stored in `"id"`:
+    if that id already exists in the box or its `read/` archive, no duplicate
+    copy is written and the existing path is returned.
 
     `subject`, `kind` and `prio` are stored only in envelope mode (see the
     module docstring); off, they are ignored and the letter is unchanged.
@@ -135,6 +141,12 @@ def send(
         )
     if not isinstance(to_session_id, str) or not to_session_id.strip():
         raise ValueError(f"invalid to_session_id {to_session_id!r}")
+    if letter_id is not None:
+        if not isinstance(letter_id, str) or not _ID_RE.fullmatch(letter_id):
+            raise ValueError(f"invalid letter_id {letter_id!r}")
+        existing = _find_letter_path(to_role, to_session_id, letter_id, root)
+        if existing is not None:
+            return existing[1]
     envelope = None
     if envelope_on():
         kind = kind or "message"
@@ -146,7 +158,7 @@ def send(
         subj = resolve_subject(subject, body)[0]
         if kind != "order" and subj.lower().startswith("order #"):
             subj = ("re: " + subj)[:SUBJECT_MAX]   # only relay_to_session names an order
-        envelope = {"id": _new_id(), "subject": subj,
+        envelope = {"id": letter_id or _new_id(), "subject": subj,
                     "kind": kind, "prio": prio, "read_at": None}
     box = _box(to_role, to_session_id, root)
     box.mkdir(parents=True, exist_ok=True)
@@ -158,10 +170,12 @@ def send(
     }
     if envelope:
         letter.update(envelope)   # before the body: the sweep reads only a letter's first HEAD_BYTES
+    elif letter_id is not None:
+        letter["id"] = letter_id
     if quiet:
         letter["quiet"] = True    # before the body: quiet for any role (sweeps and rewake ladder skip it)
     letter["body"] = body
-    final = box / f"{_ts()}-{from_role}-{from_session_id}.json"
+    final = box / (f"id-{letter_id}.json" if letter_id is not None else f"{_ts()}-{from_role}-{from_session_id}.json")
     fd, tmp = tempfile.mkstemp(dir=str(box), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -216,23 +230,114 @@ def _log_meta(sent_at: str, from_box: str, to_box: str, kind: str | None,
         pass
 
 
+_HUB_ID_FILE_RE = re.compile(r"^id-hub-([0-9]{1,12})\.json$")
+
+
+def _natural_file_key(name: str) -> tuple[int, int | str]:
+    m = _HUB_ID_FILE_RE.fullmatch(name)
+    if m:
+        return (0, int(m.group(1)))
+    return (1, name)
+
+
+def _letter_sort_key(name: str, sent_at: str | None, mtime_ns: int) -> tuple[str, int, tuple[int, int | str]]:
+    """Chronological sort key keeping deterministic `id-hub-<N>.json` in send order (P4)."""
+    return (str(sent_at or ""), mtime_ns, _natural_file_key(name))
+
+
 def _letters(role: str, session_id: str, root: Path | None) -> list[Path]:
+    """Letter paths by file name, unread and unparsed (time checks only)."""
     box = _box(role, session_id, root)
     if not box.is_dir():
         return []
     return sorted(box.glob("*.json"))
 
 
+def _load_letters(role: str, session_id: str, root: Path | None) -> list[tuple[Path, Any]]:
+    """`(path, parsed letter)` in send order, each file read once. A file that
+    does not parse is left where it is and skipped."""
+    box = _box(role, session_id, root)
+    if not box.is_dir():
+        return []
+    entries: list[tuple[tuple[str, int, tuple[int, int | str]], Path, Any]] = []
+    for p in box.glob("*.json"):
+        try:
+            letter = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        try:
+            mtime_ns = p.lstat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        sent_at = str(letter.get("sent_at") or "") if isinstance(letter, dict) else ""
+        entries.append((_letter_sort_key(p.name, sent_at, mtime_ns), p, letter))
+    entries.sort(key=lambda item: item[0])
+    return [(p, letter) for _, p, letter in entries]
+
+
 def peek(role: str, session_id: str, *, root: Path | None = None) -> list[dict]:
     """Non-destructive: every readable letter currently waiting, oldest
     first. Never deletes anything."""
-    out = []
-    for p in _letters(role, session_id, root):
-        try:
-            out.append(json.loads(p.read_text(encoding="utf-8")))
-        except Exception:
-            continue
-    return out
+    return [letter for _, letter in _load_letters(role, session_id, root)]
+
+
+def _find_letter_path(
+    role: str, session_id: str, letter_id: str, root: Path | None
+) -> tuple[str, Path] | None:
+    """Return `("unread"|"read", path)` if `letter_id` already exists in box or `read/`."""
+    if not isinstance(letter_id, str) or not _ID_RE.fullmatch(letter_id):
+        return None
+    box = _box(role, session_id, root)
+    det_name = f"id-{letter_id}.json"
+    det_unread = box / det_name
+    if det_unread.is_file() and not det_unread.is_symlink():
+        return ("unread", det_unread)
+    det_read = _read_box(box) / det_name
+    if det_read.is_file() and not det_read.is_symlink():
+        return ("read", det_read)
+    with _BoxView(box) as view:
+        for name, letter in view.letters():
+            if letter.get("id") == letter_id:
+                return ("unread", box / name)
+    for name, letter in _read_dir_letters(box):
+        if letter.get("id") == letter_id:
+            return ("read", _read_box(box) / name)
+    return None
+
+
+def has_letter(
+    role: str, session_id: str, letter_id: str, *, root: Path | None = None
+) -> str | None:
+    """Check whether `letter_id` is already present in the recipient box:
+    returns `'unread'`, `'read'`, or `None`."""
+    found = _find_letter_path(role, session_id, letter_id, root)
+    return found[0] if found is not None else None
+
+
+def _note_drained_read_proof(letters: list[dict]) -> None:
+    """Lazy best-effort read-proof update on hub `letters` rows (ORG_LETTER_OUTBOX=1 only).
+    Never raises and never imports `lib.db` when the flag is off."""
+    if not letters:
+        return
+    try:
+        from lib import letter_delivery
+        if not letter_delivery.outbox_enabled():
+            return
+        hub_ids = []
+        for item in letters:
+            hid = letter_delivery.parse_hub_letter_id(item.get("id"))
+            if hid is not None:
+                hub_ids.append(hid)
+        if not hub_ids:
+            return
+        from lib import db
+        for hid in hub_ids:
+            try:
+                db.advance_letter_state(hid, "read")
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def drain(role: str, session_id: str, *, root: Path | None = None) -> list[dict]:
@@ -247,15 +352,14 @@ def drain(role: str, session_id: str, *, root: Path | None = None) -> list[dict]
     RETAIN_DAYS are pruned. Still exactly-once: an archived letter is no
     longer in the box, so no later drain returns it."""
     if envelope_on():
-        return _drain_envelope(role, session_id, root)
+        out = _drain_envelope(role, session_id, root)
+        _note_drained_read_proof(out)
+        return out
     out = []
-    for p in _letters(role, session_id, root):
-        try:
-            letter = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
+    for p, letter in _load_letters(role, session_id, root):
         p.unlink(missing_ok=True)
         out.append(letter)
+    _note_drained_read_proof(out)
     return out
 
 
@@ -390,28 +494,46 @@ def _iter_dir(dfd: int, where: Path):
     """(filename, letter) for each `*.json` letter of an open directory, oldest
     first, each read no-follow relative to it; anything else is skipped."""
     try:
-        names = sorted(n for n in os.listdir(dfd) if n.endswith(".json"))
+        names = [n for n in os.listdir(dfd) if n.endswith(".json")]
     except OSError:
         return
+    rows: list[tuple[tuple[str, int, tuple[int, int | str]], str, dict]] = []
     for name in names:
         try:
             letter = json.loads(_read_at(dfd, name) or "")
         except Exception:
             continue
         if isinstance(letter, dict):
-            yield name, _fill(letter, where / name)
+            try:
+                mtime_ns = os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            filled = _fill(letter, where / name)
+            rows.append((_letter_sort_key(name, filled.get("sent_at"), mtime_ns), name, filled))
+    rows.sort(key=lambda item: item[0])
+    for _, name, filled in rows:
+        yield name, filled
 
 
 def _iter_paths(paths):
     """`_iter_dir` by path, for an OS without dir_fd (Windows: no unprivileged
     user shares a box there)."""
+    rows: list[tuple[tuple[str, int, tuple[int, int | str]], str, dict]] = []
     for f in paths:
         try:
             letter = json.loads(_read_regular(f) or "")
         except Exception:
             continue
         if isinstance(letter, dict):
-            yield f.name, _fill(letter, f)
+            try:
+                mtime_ns = f.lstat().st_mtime_ns
+            except OSError:
+                mtime_ns = 0
+            filled = _fill(letter, f)
+            rows.append((_letter_sort_key(f.name, filled.get("sent_at"), mtime_ns), f.name, filled))
+    rows.sort(key=lambda item: item[0])
+    for _, name, filled in rows:
+        yield name, filled
 
 
 class _BoxView:
@@ -875,7 +997,7 @@ def waiting_since_wake(role: str, session_id: str, *, root: Path | None = None) 
         if head_quiet_for(role, _read_regular(p, HEAD_BYTES) or ""):
             continue
         out.append(m)
-    return out
+    return sorted(out)      # oldest first, whatever the file is called
 
 
 def wake_due(role: str, session_id: str, prio: str = "normal", *,

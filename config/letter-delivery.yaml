@@ -1,0 +1,23 @@
+# ORG-283133 S2: letter delivery retry, backoff, expiry and state-tracking knobs.
+# Nothing here changes live behavior unless host flag ORG_LETTER_OUTBOX is on
+# (env ORG_LETTER_OUTBOX=1 or /etc/org-flags/ORG_LETTER_OUTBOX).
+retry:
+  # Only pending letters created strictly AFTER this ISO-8601 UTC timestamp may be retried.
+  # Older pending rows (e.g. the 327 historical rows: 325 Mac, 2 Contabo) are listed only, never sent.
+  # Keep null until explicit cutover; while null, automatic retries send nothing unless overridden.
+  start_at: null
+  max_attempts: 5
+  backoff_s: [30, 90, 270, 600, 1200]
+  # Review 2 #5: unreachable/sleeping hosts wait age/2 clamped to [30s, 30m].
+  unreachable_min_s: 30
+  unreachable_max_s: 1800
+  expire_after_s: 86400
+
+stall:
+  # Threshold for periodic stuck-room detection (running + no step + unread/queued letter).
+  minutes: 20
+
+reload:
+  # Longer timeout for `paseo agent reload` on an asleep room (live case 28 Dec: 17s).
+  # Never reloads a running or idle room.
+  timeout_s: 60

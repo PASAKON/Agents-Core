@@ -296,6 +296,124 @@ def check_room_stall(
     return None
 
 
+_ROOM_LOCKS_GUARD = __import__("threading").Lock()
+_ROOM_LOCKS: dict[str, object] = {}
+_RELOAD_LOCK_TIMEOUT_S = 20.0
+_RELOAD_LOCK_POLL_S = 0.05
+
+
+def _room_thread_lock(aid: str):
+    import threading
+    with _ROOM_LOCKS_GUARD:
+        lk = _ROOM_LOCKS.get(aid)
+        if lk is None:
+            lk = threading.Lock()
+            _ROOM_LOCKS[aid] = lk
+        return lk
+
+
+def _room_reload_lock(locks_dir: Path, aid: str, *, timeout_s: float | None = None):
+    """Per-room thread + file lock serializing inspect -> reload -> send (Review 2 #1, Review 3).
+
+    Yields `True` when both locks were acquired within `timeout_s`, or `False` on
+    timeout / mkdir / open / locking OSError (never raises). Callers MUST NOT reload
+    a `closed` room when yielded `False`.
+    """
+    import contextlib
+
+    @contextlib.contextmanager
+    def _cm():
+        limit = _RELOAD_LOCK_TIMEOUT_S if timeout_s is None else float(timeout_s)
+        deadline = time.monotonic() + max(0.0, limit)
+        tlk = _room_thread_lock(aid)
+        t_acquired = tlk.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        if not t_acquired:
+            yield False
+            return
+        fh = None
+        f_acquired = False
+        try:
+            try:
+                lock_dir = Path(locks_dir)
+                lock_dir.mkdir(parents=True, exist_ok=True)
+                safe_aid = re.sub(r"[^A-Za-z0-9_-]", "_", str(aid))[:80]
+                fpath = lock_dir / f".reload-{safe_aid}.lock"
+                fh = open(fpath, "a+b")
+            except OSError:
+                yield False
+                return
+
+            while True:
+                try:
+                    if _is_nt():
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    f_acquired = True
+                    break
+                except OSError:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        yield False
+                        return
+                    time.sleep(min(_RELOAD_LOCK_POLL_S, rem))
+
+            yield True
+        finally:
+            if f_acquired and fh is not None:
+                try:
+                    if _is_nt():
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            tlk.release()
+
+    return _cm()
+
+
+def _reload_timeout_s() -> float:
+    """Timeout in seconds for reloading an asleep Paseo room (config/letter-delivery.yaml)."""
+    try:
+        import yaml  # type: ignore
+        raw = yaml.safe_load((ROOT / "config" / "letter-delivery.yaml").read_text(encoding="utf-8"))
+        val = ((raw or {}).get("reload") or {}).get("timeout_s", 60)
+        return max(10.0, float(val))
+    except Exception:
+        return 60.0
+
+
+def _inspect_info_and_alive(call_run, target_id: str) -> tuple[bool, dict | None]:
+    r_insp, _ = call_run("agent", "inspect", target_id, "--json")
+    if r_insp is None:
+        return True, None
+    if r_insp.returncode == 0:
+        parsed = _json(r_insp.stdout)
+        info = parsed if isinstance(parsed, dict) else None
+        archived = bool(
+            isinstance(info, dict)
+            and (info.get("Archived") is True or info.get("archived") is True or info.get("archivedAt"))
+        )
+        return (not archived), info
+    for body in (r_insp.stderr, r_insp.stdout):
+        err = _json(body)
+        if isinstance(err, dict) and (err.get("error") or {}).get("code") == "AGENT_NOT_FOUND":
+            return False, None
+    return True, None
+
+
 def wake_detail(
     sid: str,
     text: str,
@@ -306,7 +424,11 @@ def wake_detail(
 ) -> dict | None:
     """Queue `text` in the session's Paseo chat and report whether the room looks stuck.
 
-    Returns None when not a Paseo session. Never reloads or restarts the room.
+    Returns None when not a Paseo session.
+
+    ORG-283133 S2 Part D + Review 2 #1: take a per-room lock around inspect ->
+    (if still `closed` and not archived: reload once with a longer timeout) -> send.
+    NEVER reloads a `running` or `idle` room, and never reloads twice concurrently.
     """
     def _call_run(*args: str, timeout: float = 20) -> tuple[subprocess.CompletedProcess | None, str | None]:
         if _run is _DEFAULT_RUN:
@@ -317,34 +439,53 @@ def wake_detail(
     claim = read_claim(sid, locks_dir, role)
     if claim is None:
         return None
-    info: dict | None = None
     if claim == UNREADABLE:
         is_alive = True
     elif not _ID_RE.fullmatch(claim):
         found = _find_by_label(sid)
         is_alive = found is None or bool(found)
     else:
-        r_insp, _ = _call_run("agent", "inspect", claim, "--json")
-        if r_insp is None:
-            is_alive = True
-        elif r_insp.returncode == 0:
-            parsed = _json(r_insp.stdout)
-            info = parsed if isinstance(parsed, dict) else None
-            is_alive = not (isinstance(info, dict) and info.get("Archived") is True)
-        else:
-            is_alive = True
-            for body in (r_insp.stderr, r_insp.stdout):
-                err = _json(body)
-                if isinstance(err, dict) and (err.get("error") or {}).get("code") == "AGENT_NOT_FOUND":
-                    is_alive = False
-                    break
+        is_alive = True
     if not is_alive:
         return None
     aid = agent_id(sid, locks_dir, role)
     if aid is None:
-        return {"woke": False, "stuck_since": None, "agent_id": None, "error": "missing agent_id"}
-    stuck_since = check_room_stall(info, now=now)
-    r, run_err = _call_run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
+        return {"woke": False, "stuck_since": None, "agent_id": None, "reloaded": False, "error": "missing agent_id"}
+
+    ldir = Path(locks_dir or LOCKS_DIR)
+    with _room_reload_lock(ldir, aid) as lock_acquired:
+        # Inspect INSIDE the lock so a second concurrent wake observes the room
+        # AFTER the first wake reloaded and sent (never double-reloading a running room).
+        is_alive, info = _inspect_info_and_alive(_call_run, aid)
+        if not is_alive:
+            return None
+
+        reloaded = False
+        status = str((info or {}).get("Status") or (info or {}).get("status") or "").strip().lower()
+        if isinstance(info, dict) and status == "closed":
+            if not lock_acquired:
+                return {
+                    "woke": False,
+                    "stuck_since": None,
+                    "agent_id": aid,
+                    "reloaded": False,
+                    "error": "reload lock busy",
+                }
+            r_rel, rel_err = _call_run("agent", "reload", aid, timeout=_reload_timeout_s())
+            if r_rel is None or r_rel.returncode != 0:
+                tail = rel_err or " ".join(str((r_rel.stderr or r_rel.stdout) if r_rel else "").split())[:160]
+                return {
+                    "woke": False,
+                    "stuck_since": None,
+                    "agent_id": aid,
+                    "reloaded": False,
+                    "error": f"reload failed: {tail or 'unknown'}",
+                }
+            reloaded = True
+
+        stuck_since = check_room_stall(info, now=now)
+        r, run_err = _call_run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
+
     woke = r is not None and r.returncode == 0
     error: str | None = None
     if not woke:
@@ -357,6 +498,7 @@ def wake_detail(
         "woke": woke,
         "stuck_since": stuck_since,
         "agent_id": aid,
+        "reloaded": reloaded,
         "error": error,
     }
 

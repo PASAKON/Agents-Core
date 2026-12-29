@@ -100,6 +100,7 @@ GUARDED_FILES = (
     "lib/db_pg.py",
     "lib/cos_policy.py",
     "lib/mailbox.py",
+    "lib/letter_delivery.py",
     "lib/mesh.py",
     "lib/roles.py",
     "config/spend-budgets.yaml",
