@@ -18,6 +18,7 @@ improved_by:
   - {role: cto, date: "2026-12-25", what: "CEO ruling 2026-12-25 (via COO): the answer for a rebate asked for on an old account opened before the partner move"}
   - {role: cto, date: "2026-12-25", what: "CEO Card Q-20261225-0505-f48d: sponsor/agency intake rule (ask company/source + review type if missing, then thank, tell คุณกอล์ฟ, hand over to COO for personal LINE contact)"}
   - {role: cto, date: "2026-12-26", what: "CEO Card Q-20261226-1644-9e5a: API outage holding ack must say our partner check is down (never blame broker); step-by-step usage/MT5 screenshot help (mask password); deposit/withdrawal broker support + copy-paste draft + follow-up"}
+  - {role: cto, date: "2026-12-29", what: "COS OPEN.md #98 (verified 845493, AUDIT-283133-IMPL Row 5): XM daily ~08:00-11:00 TH MyWallet payout, Exness daily auto payout (no invented clock hour), and never guess unconfirmed minimum deposit — escalate to human"}
 aka: [CARE_Playbook_MoonieX, CARE_Protocol_Playbook, COO_Rules_MoonieXCare]
 ---
 
@@ -68,6 +69,13 @@ the history first.
   they gave (or the first unpaid trade) to the day before the plan fix; a friend asking = one case paid to the
   account owner; each line carries the customer's own chat line as proof. Accounts nobody asked about are not paid. **Why hard:** paying unverified windows or third parties without chat proof risks double-payouts and unauthorized cash outflow.
 - Plan or campaign changes in XM are never `care`'s job: escalate.
+
+### Verified Broker Payout Schedules & Minimum Deposit (`OPEN.md #98`, verified `845493`)
+
+- **XM rebate payout schedule:** paid **daily ~08:00–11:00 TH** into MyWallet for the prior trading day's closed lots.
+- **Exness rebate payout schedule:** paid **daily automatically (`daily auto`)** — do **not** invent or promise an exact clock hour.
+- **HARD — Minimum deposit (`ฝากขั้นต่ำ`):** when a dollar amount is not explicitly confirmed from an up-to-date official primary table in this skill, **never guess a minimum-deposit amount** — escalate / hand over to a human (`ask_ceo` / Care card).
+  **Why hard:** broker deposit minimums vary by account type and payment rail and change without notice; quoting a guessed figure creates wrong expectations before a customer deposits real money.
 
 ### The rebate resolution flow (CEO 28 Nov SOP)
 
@@ -255,3 +263,4 @@ outside git), typos fixed:
 - 2026-12-02 [WRONG] the 2 Dec 12:28 follow-up was built from 27 Nov case notes and re-asked 4 paid customers for a QR and one customer for screenshots · evidence: Work/MoonieXCare/history-2026-12-02, followup-2026-12-02/send_plan_rest.json.log → §0, CEO ruling 2 Dec · status: promoted
 - 2026-12-19 [SUPERSEDED] Replaced `08:00–22:00 TH` operating window with **24/7 Always-On** (`00:00–23:59 TH`) across `@mooniex` and cloned `@484hmkqs` 2-Gear + `20-min Active Standby` loops so late-night US-session gold traders get answered around the clock · evidence: CEO ruling `2026-12-19 01:26 TH` → §2, §7 · status: promoted
 - 2026-12-26 [MISSING] Codified CEO Card `Q-20261226-1644-9e5a`: our-side partner API outage wording (`ระบบเช็กพาร์ทเนอร์ของเราขัดข้องชั่วคราว`), step-by-step usage/MT5 screenshot help (mask password), and deposit/withdrawal support with XM `@xmsupport` / Exness `ติดต่อแอดมิน`, copy-paste draft (strictly necessary info only), and outcome follow-up · evidence: CEO ruling `Q-20261226-1644-9e5a` (2026-12-26) → §3 · status: promoted
+- 2026-12-29 [MISSING] Folded verified `#98` broker facts: XM daily ~08:00-11:00 TH MyWallet payout, Exness daily auto payout (never promise an exact clock hour), and never guess unconfirmed minimum deposit (`ฝากขั้นต่ำ`) — escalate to human · evidence: COS `OPEN.md #98` / `845493` (AUDIT-283133-IMPL Row 5) → §1 · status: promoted
