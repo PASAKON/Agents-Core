@@ -51,9 +51,10 @@ EFFORT_LABELS = {
 }
 FAMILY_TO_PROVIDER = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
 UNAVAILABLE_MODEL_VALUE = "__unavailable__"
-_OLD_RELEASE_RE = re.compile(r"\b(?:previous\s+release|legacy)\b", re.IGNORECASE)
+_OLD_RELEASE_RE = re.compile(r"\b(?:previous\s+(?:release|generation)|legacy)\b", re.IGNORECASE)
 _CTX_SUFFIX_RE = re.compile(r"\[([0-9]+[kmKM])\]$")
 _LOCAL_CATALOG_TTL_S = 300.0
+_LOCAL_CATALOG_FAIL_TTL_S = 30.0
 _LOCAL_CATALOG_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 SHADOW_TABS_DIR = Path(ROOT) / "state" / "shadow-tab" / "tabs"
@@ -295,7 +296,7 @@ def _load_local_catalog(family: str) -> list[dict[str, Any]]:
         return []
     now = time.monotonic()
     cached = _LOCAL_CATALOG_CACHE.get(prov)
-    if cached and now - cached[0] < _LOCAL_CATALOG_TTL_S:
+    if cached and now < cached[0]:
         return cached[1]
     try:
         from tools import paseo_ph
@@ -331,7 +332,9 @@ def _load_local_catalog(family: str) -> list[dict[str, Any]]:
             if labels:
                 entry["thinking_labels"] = labels
             out.append(entry)
-        _LOCAL_CATALOG_CACHE[prov] = (now, out)
+        _LOCAL_CATALOG_CACHE[prov] = (now + _LOCAL_CATALOG_TTL_S, out)
+    else:
+        _LOCAL_CATALOG_CACHE[prov] = (now + _LOCAL_CATALOG_FAIL_TTL_S, out)
     return out
 
 

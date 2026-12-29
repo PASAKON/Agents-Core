@@ -1203,3 +1203,44 @@ def test_humanize_model_id_and_picker_names_order_and_efforts(tmp_path):
         "params": {"sessionId": sid, "configId": "model", "value": shadow_acp.UNAVAILABLE_MODEL_VALUE},
     })
     assert refused["error"]["code"] == -32602
+
+
+def test_previous_generation_sorted_last_and_local_catalog_caches_failure(monkeypatch):
+    codex_models = [
+        {"id": "gpt-6-astra", "name": "GPT-6-Astra", "description": "Previous generation model for complex coding tasks"},
+        {"id": "gpt-6-luna", "name": "GPT-6-Luna", "description": "Fast daily model"},
+        {"id": "gpt-6.1-terra", "name": "GPT-6.1-Terra", "description": "Balanced model"},
+        {"id": "gpt-6.1-sol", "name": "GPT-6.1-Sol", "description": "Frontier reasoning model"},
+    ]
+    opts = shadow_acp._build_config_options(codex_models, "gpt-6-astra", "default", family="codex", local_catalog=[])
+    assert [o["name"] for o in opts[0]["options"]] == [
+        "GPT-6-Luna",
+        "GPT-6.1-Terra",
+        "GPT-6.1-Sol",
+        "GPT-6-Astra",
+    ]
+    assert opts[0]["currentValue"] == "gpt-6-astra"
+
+    # Failed local catalog lookup is cached for 30s so a slow Paseo does not cost 5s on every open.
+    from tools import paseo_ph
+    shadow_acp._LOCAL_CATALOG_CACHE.clear()
+    now = [100.0]
+    calls = [0]
+
+    def fake_run(*_a, **_kw):
+        calls[0] += 1
+        return None
+
+    monkeypatch.setattr(shadow_acp.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    try:
+        assert shadow_acp._load_local_catalog("codex") == []
+        assert calls[0] == 1
+        now[0] = 129.9
+        assert shadow_acp._load_local_catalog("codex") == []
+        assert calls[0] == 1
+        now[0] = 130.1
+        assert shadow_acp._load_local_catalog("codex") == []
+        assert calls[0] == 2
+    finally:
+        shadow_acp._LOCAL_CATALOG_CACHE.clear()
