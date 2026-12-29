@@ -49,6 +49,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -273,6 +274,77 @@ def _render_letters(letters: list[dict]) -> str:
     return buf.getvalue()
 
 
+_SUBAGENT_PAYLOAD_KEYS = (
+    "parentConversationId",
+    "parent_conversation_id",
+    "isSubagent",
+    "is_subagent",
+    "agent_id",
+    "subagent_type",
+)
+_SAFE_LOCK_PART_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
+
+
+def _is_subagent_invocation(
+    payload: dict,
+    box: tuple[str, str],
+    *,
+    is_agy: bool,
+    box_from_env: bool,
+) -> bool:
+    """True when this hook call runs inside an invoked subagent rather than the owning session.
+
+    Layer 1: explicit subagent fields in the hook payload or env.
+    Layer 2 (AGY): bind `(role, session_id)` to the owning `conversationId` in
+    `state/locks/<role>-<sid>.agy_conv`; any different `conversationId` inheriting
+    parent `CXO_ROLE`/`CXO_SESSION_ID` env is treated as a subagent and must NOT
+    drain the parent mailbox.
+    """
+    for key in _SUBAGENT_PAYLOAD_KEYS:
+        if payload.get(key):
+            return True
+    for var in ("AGY_SUBAGENT", "CLAUDE_SUBAGENT"):
+        if os.environ.get(var, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    if not (is_agy and box_from_env):
+        return False
+    conv_id = str(payload.get("conversationId") or "").strip()
+    role, session_id = box
+    if not conv_id or not _SAFE_LOCK_PART_RE.fullmatch(role) or not _SAFE_LOCK_PART_RE.fullmatch(session_id):
+        return True
+    hub_root = Path(os.environ["ORG_ROOT"]) if os.environ.get("ORG_ROOT") else ROOT
+    locks_dir = hub_root / "state" / "locks"
+    paseo_file = locks_dir / f"{role}-{session_id}.paseo"
+    owner_file = locks_dir / f"{role}-{session_id}.agy_conv"
+    try:
+        paseo_id = paseo_file.read_text(encoding="utf-8").strip() if paseo_file.is_file() else ""
+        if owner_file.is_file():
+            rec = json.loads(owner_file.read_text(encoding="utf-8"))
+            if not isinstance(rec, dict):
+                return True
+            if rec.get("paseo_id", "") == paseo_id:
+                return str(rec.get("conversation_id") or "") != conv_id
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        record = json.dumps({"conversation_id": conv_id, "paseo_id": paseo_id}) + "\n"
+        if not owner_file.exists():
+            try:
+                fd = os.open(str(owner_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                try:
+                    os.write(fd, record.encode("utf-8"))
+                finally:
+                    os.close(fd)
+                return False
+            except FileExistsError:
+                rec = json.loads(owner_file.read_text(encoding="utf-8"))
+                return not isinstance(rec, dict) or str(rec.get("conversation_id") or "") != conv_id
+        tmp_path = owner_file.with_suffix(".agy_conv.tmp")
+        tmp_path.write_text(record, encoding="utf-8")
+        os.replace(tmp_path, owner_file)
+        return False
+    except Exception:
+        return True
+
+
 def main() -> int:
     payload: dict = {}
     try:
@@ -287,6 +359,7 @@ def main() -> int:
     notice_text: str | None = None
     agy_conv_id = ""
     box = _current_box()
+    box_from_env = box is not None and not os.environ.get("WORKER_TASK_ID")
     if box is None and is_agy:
         agy_res = _agy_box(payload)
         if agy_res is not None:
@@ -294,6 +367,10 @@ def main() -> int:
             notice_text = agy_res[2]
             agy_conv_id = agy_res[3]
     if box is None:
+        if is_agy:
+            print("{}")
+        return 0
+    if _is_subagent_invocation(payload, box, is_agy=is_agy, box_from_env=box_from_env):
         if is_agy:
             print("{}")
         return 0
