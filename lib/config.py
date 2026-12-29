@@ -149,31 +149,61 @@ def head_short(project: str) -> str:
     return _session_names.head_short(project)
 
 
+def worker_lane(task: dict, locks_dir: Path | None = None) -> str:
+    """The sponsoring CXO lane display name ('CTO', 'CMO', 'COS', ...) for a worker task.
+
+    When a Project Head delegated the worker (`owner_role == 'project_head'`), reads
+    `state/locks/project_head-<owner_cto>.spawned_by` (`cxo:<lane>:<sid>`) so the worker
+    carries the sponsoring CXO lane instead of the project name.
+    """
+    role_ = str(task.get("owner_role") or "").strip().lower()
+    disp = _session_names.cxo_display(role_)
+    if disp:
+        return disp
+    owner = str(task.get("owner_cto") or "").strip()
+    if role_ == "project_head" and re.fullmatch(r"[0-9a-f]{8}", owner):
+        f = (locks_dir or ROOT / "state" / "locks") / f"project_head-{owner}.spawned_by"
+        try:
+            parts = f.read_text(encoding="utf-8").strip().split(":", 2)
+        except (OSError, UnicodeDecodeError):
+            parts = []
+        if len(parts) == 3 and parts[1]:
+            disp = _session_names.cxo_display(parts[1])
+            if disp:
+                return disp
+    for key in ("lane", "owner_lane"):
+        disp = _session_names.cxo_display(task.get(key))
+        if disp:
+            return disp
+    return ""
+
+
 def worker_session_name(host_name: str, role_name: str, task_id: str,
-                        title: str, head: str = "", model: str | None = None) -> str:
-    """`<emoji> <Short>·<M>#<id3> <Head>: <title>` (CEO 2026-10-15), at most 32 characters
-    after the emoji, e.g. `🌐 Dev·S#49b Org: sparse worktrees`; no head gives
-    `Dev·S#49b <title>`, no title `Dev·S#49b <Head>`. `model` is the model id the worker runs
-    (default: its role's model in policies/agents.yaml); Opus, Sonnet and Haiku give O, S, H.
-    The emoji is host_name's (session_names.HOST_EMOJI); a Windows host or a host not in
-    hosts.yaml gets none and writes "." for "·", because that name crosses cmd.exe and an
-    ASCII-only pattern.
+                        title: str, head: str = "", model: str | None = None,
+                        lane: str = "", max_body: int | None = None) -> str:
+    """`<emoji> {Full Role}#{id3} ({CXO}) - {Work Name}` (CEO 2026-12-29, ORG-283133 §4f).
+
+    `lane` is the sponsoring CXO lane (`coo` -> `COS`). If omitted, falls back to `head`
+    when `head` itself is a CXO role key/display. `model` is kept for caller compatibility
+    and is never rendered in the title. A Windows host (or unknown host) gets no emoji and
+    ASCII-only work text, bounded by WINDOWS_NAME_MAX.
 
     Single source of truth for this shape: the Windows launcher
     (spawn-worker.ps1) receives the fully-rendered string from tools/delegate.py
     and tools/node_dispatch.py rather than recomputing it.
     """
+    del model  # CEO 2026-12-29: never render model letters in worker tab titles
     try:
         windows = host(host_name).get("os") == "windows"
     except ValueError:
         windows = True      # unknown host: no emoji
-    if model is None:
-        try:
-            model = role(role_name).get("model") or ""
-        except ValueError:
-            model = ""
-    name = worker_name(worker_short(role_name), task_id, head_short(head), title, model, windows=windows)
-    return name if windows else host_prefix(host_name) + name
+    eff_lane = _session_names.cxo_display(lane) or _session_names.cxo_display(head)
+    return worker_name(
+        role_name, task_id, eff_lane, title,
+        host=(None if windows else host_name),
+        windows=windows,
+        max_body=max_body,
+    )
 
 
 def display_for(role_name: str) -> str:

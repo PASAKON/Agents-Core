@@ -99,8 +99,8 @@ def test_contabo_dry_run_renders_ssh_command_with_every_flag(temp_db):
     assert "--branch agent/developer-" in log
     assert "--repo-url" in log and "--repo-path" in log
     assert "--claude-args" in log and "--allowed-tools" in log
-    # 15 Oct worker shape: "<host emoji> Dev·<model>#<id3> <head>: <title>"
-    assert "--session-name" in log and "Dev·" in log
+    # CEO 2026-12-29 worker shape: "<host emoji> {Full Role}#{id3} ({CXO}) - {Work Name}"
+    assert "--session-name" in log and "Developer#" in log
     # never the windows shape
     assert "powershell" not in log
     assert "spawn-worker.ps1" not in log

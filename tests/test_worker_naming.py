@@ -42,37 +42,38 @@ def _clear_self_host_cache():
 # 1. worker_session_name shape per host/role + truncation
 # ---------------------------------------------------------------------------
 
-# CEO 2026-10-15 (plan N): "<H> <Short>·<M>#<id3> <Head>: <job>", at most 32 characters after
-# the emoji, no machine; the shapes live in lib/session_names.py.
+# CEO 2026-12-29 (ORG-283133 §4f): "<H> {Full Role}#{id3} ({CXO}) - {Work Name}"
 def test_session_name_shape_mac_developer():
     name = config.worker_session_name("mac", "developer", "task-af5268b3", "SHOOT the teaser",
-                                      head="OrgRestructure")
-    assert name == "\U0001F4BB Dev\u00b7S#af5 Org: SHOOT the teaser"   # M9: host emoji; S = Sonnet
+                                      lane="cto")
+    assert name == "\U0001F4BB Developer#af5 (CTO) - SHOOT the teaser"
 
 
 def test_session_name_shape_winbox_browser_operator():
     name = config.worker_session_name(
-        "winbox", "browser_operator", "task-4a59a1a4", "SHOOT the teaser")
-    assert name == "Browser.S#4a5 SHOOT the teaser"      # Windows: no emoji, "." for the middle dot
+        "winbox", "browser_operator", "task-4a59a1a4", "SHOOT the teaser", lane="cmo")
+    assert name == "Browser Operator#4a5 (CMO) - SHOOT the teaser"      # Windows: no emoji
 
 
 def test_session_name_shape_contabo_unknown_role_falls_back_to_raw_key():
     # display_for() falls back to the raw role key for a role with no
     # policies/agents.yaml entry -- worker_session_name must not raise.
     name = config.worker_session_name("contabo", "some_new_role", "task-00000000", "x")
-    assert name == "\U0001F310 Somenewrol#000 x"           # no model on file: no letter
+    assert name == "\U0001F310 Some New#000 - x"
 
 
 def test_session_name_no_title_omits_parens():
-    assert config.worker_session_name("mac", "developer", "task-af5268b3", "") == "\U0001F4BB Dev\u00b7S#af5"
+    assert config.worker_session_name("mac", "developer", "task-af5268b3", "") == "\U0001F4BB Developer#af5"
     assert config.worker_session_name("mac", "developer", "task-af5268b3", "",
-                                      head="CTO") == "\U0001F4BB Dev\u00b7S#af5 CTO"
+                                      head="CTO") == "\U0001F4BB Developer#af5 (CTO)"
 
 
 def test_session_name_cuts_the_whole_body_to_32_chars_the_mark_included():
     long_title = "x" * 80
-    name = config.worker_session_name("mac", "developer", "task-abcd1234", long_title)
+    name = config.worker_session_name("mac", "developer", "task-abcd1234", long_title,
+                                      lane="cto", max_body=32)
     body = name.split(" ", 1)[1]                      # after the host emoji
+    assert body.startswith("Developer#abc (CTO) - ")
     assert body.endswith("…") and len(body) == 32
 
 

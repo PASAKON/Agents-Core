@@ -913,8 +913,13 @@ def open_shadow_tab(
     if pos == "PH" and not home_row:
         pos = "Dev"
     short_proj = project[3:] if project.startswith("Cto") and len(project) > 3 else project
-    # CEO ruling Q-20261226-1513-4b56: short worker position format per host, e.g. "🖥️ Dev#a1b - Win1"
-    title = f"{host_emoji} {pos}#{ph_sid[:3]} - {short_proj}"
+    if home_row:
+        # Home-page Project Head names do not change (CEO 2026-12-29, ORG-283133 §4f).
+        title = f"{host_emoji} {pos}#{ph_sid[:3]} - {short_proj}"
+    else:
+        # Drawer-tab worker uses the single builder in lib/session_names.py.
+        worker_role = session_names.worker_role_for_position(pos)
+        title = session_names.worker_name(worker_role, ph_sid, lane, project, host=host)
     ws_id = cxo_ws_id
     if home_row:
         from tools import paseo_clevel
@@ -930,6 +935,7 @@ def open_shadow_tab(
         "owner_role": lane,
         "owner_sid": owner_sid,
         "project": project,
+        "work_name": project,
         "label": title,
     })
     _save_dynamic_shadow_rooms(dyn_rooms, dynamic_path)
@@ -945,6 +951,7 @@ def open_shadow_tab(
         "owner_role": lane,
         "owner_sid": owner_sid,
         "project": project,
+        "work_name": project,
         "family": family,
     }
     bpath = rdir / "binding.json"

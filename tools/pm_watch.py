@@ -48,8 +48,11 @@ CADENCE_IDLE_MIN = 480
 REVIEW_EVERY_S = CADENCE_IDLE_MIN * 60
 NUDGE_INTERVAL_MIN = 240  # 4h between reminders per task (>= CADENCE_URGENT_MIN)
 
+from lib import session_names
+
 PM_ROLE = "project_manager"
-PM_TITLE = "🌐 PM (📋: Project Manager)"
+PM_WORK_NAME = "Project Monitor"
+LEGACY_PM_TITLE = "🌐 PM (📋: Project Manager)"
 PM_MODEL = "gemini-helium"
 PM_EFFORT = "medium"
 PM_PROVIDER = "antigravity"
@@ -65,6 +68,14 @@ _BOOT_PROMPT = (
 
 def _pm_sid(seed: str = "contabo-cos-pm-worker") -> str:
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
+
+
+def pm_title(sid: str | None = None, *, host: str | None = "contabo",
+             work_name: str = PM_WORK_NAME) -> str:
+    return session_names.worker_name(PM_ROLE, sid or _pm_sid(), "coo", work_name, host=host)
+
+
+PM_TITLE = pm_title()
 
 
 def _default_locks_dir() -> Path:
@@ -552,7 +563,8 @@ def _write_pm_claim(
                 "agent_id": agent_id,
                 "workspace_id": workspace_id,
                 "owner_role": "coo",
-                "title": PM_TITLE,
+                "title": pm_title(sid),
+                "work_name": PM_WORK_NAME,
                 "model": PM_MODEL,
                 "effort": PM_EFFORT,
                 "provider": PM_PROVIDER,
@@ -600,7 +612,7 @@ def _find_live_pm_agent(rows: list[dict[str, Any]], coo_ws_id: str) -> dict[str,
         if str(a.get("workspaceId") or "") != coo_ws_id:
             continue
         labels = a.get("labels") if isinstance(a.get("labels"), dict) else {}
-        if labels.get("org.role") == PM_ROLE or str(a.get("title") or "") == PM_TITLE:
+        if labels.get("org.role") == PM_ROLE or str(a.get("title") or "") in (PM_TITLE, LEGACY_PM_TITLE):
             return a
     return None
 
@@ -634,6 +646,7 @@ def ensure_pm_shadow_tab(
     if not coo_ws_id:
         return {"action": "error", "error": "cannot locate live COS (coo) Paseo workspaceId", "session_id": eff_sid}
 
+    title = pm_title(eff_sid)
     existing = _find_live_pm_agent(rows, coo_ws_id)
     if existing is not None:
         aid = str(existing.get("id") or "")
@@ -644,7 +657,7 @@ def ensure_pm_shadow_tab(
             "session_id": eff_sid,
             "agent_id": aid,
             "workspace_id": coo_ws_id,
-            "title": PM_TITLE,
+            "title": str(existing.get("title") or title),
             "model": PM_MODEL,
         }
 
@@ -653,7 +666,7 @@ def ensure_pm_shadow_tab(
             "action": "would_respawn",
             "session_id": eff_sid,
             "workspace_id": coo_ws_id,
-            "title": PM_TITLE,
+            "title": title,
             "model": PM_MODEL,
         }
 
@@ -665,7 +678,7 @@ def ensure_pm_shadow_tab(
         "--model", PM_MODEL,
         "--mode", "default",
         "--thinking", PM_EFFORT,
-        "--title", PM_TITLE,
+        "--title", title,
         "--env", f"ORG_PASEO_PH={eff_sid}",
         "--env", f"CXO_ROLE={PM_ROLE}",
         "--env", "CXO_SESSION=1",
@@ -696,7 +709,7 @@ def ensure_pm_shadow_tab(
         "session_id": eff_sid,
         "agent_id": new_aid,
         "workspace_id": coo_ws_id,
-        "title": PM_TITLE,
+        "title": title,
         "model": PM_MODEL,
     }
 

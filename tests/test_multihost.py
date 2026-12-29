@@ -274,15 +274,17 @@ def test_project_path_for_host_webapp_winbox_not_routable():
 
 def test_worker_session_name_shape():
     name = config.worker_session_name(
-        "winbox", "browser_operator", "task-4a59a1a4", "SHOOT the teaser")
-    assert name == "Browser.S#4a5 SHOOT the teaser"   # CEO 2026-10-15 names; Windows: no emoji, "." for "·"
+        "winbox", "browser_operator", "task-4a59a1a4", "SHOOT the teaser", lane="cmo")
+    assert name == "Browser Operator#4a5 (CMO) - SHOOT the teaser"
 
 
 def test_worker_session_name_truncates_long_title():
     long_title = "x" * 80
-    name = config.worker_session_name("mac", "developer", "task-abcd1234", long_title)
+    name = config.worker_session_name("mac", "developer", "task-abcd1234", long_title,
+                                      lane="cto", max_body=40)
     body = name.split(" ", 1)[1]                      # after the host emoji
-    assert body.endswith("…") and len(body) == 32      # the cut body, the mark included
+    assert body.startswith("Developer#abc (CTO) - ")
+    assert body.endswith("…") and len(body) == 40     # only work name cut; role/id/lane intact
 
 
 # ---------------------------------------------------------------------------

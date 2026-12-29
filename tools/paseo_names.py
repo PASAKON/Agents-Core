@@ -37,6 +37,14 @@ def project_head(sid: str, lane: str, project: str) -> str:
     return ph_session_name(sid, lane, project, _host())
 
 
+def worker(role: str, sid: str, lane: str, work_name: str,
+           host: str | None = None, *, max_body: int | None = None) -> str:
+    from lib import session_names
+    return session_names.worker_name(role, sid, lane, work_name,
+                                     host=(host if host is not None else _host()),
+                                     max_body=max_body)
+
+
 def _rows(kind: str) -> list[dict] | None:
     """Paseo's unarchived chats ("agent") or workspaces; None = it did not answer."""
     r = paseo_ph._run(kind, "ls", "--json")
@@ -113,8 +121,11 @@ def tick(locks_dir=None) -> list[str]:
             continue
         name = str(chat.get("name") or "").strip()
         if name in {"", "-", "main"} or _OLD.fullmatch(name):
+            from lib import session_names
             if claims[aid] == paseo_ph.PH:
                 continue            # its lane and project are in the name it was started with
+            if claims[aid] in session_names.WORKER_FULL_ROLE:
+                continue            # its lane and work name come from its startup record/metadata
             give(aid, name := clevel(claims[aid]))
         else:
             paseo_ph._run("workspace", "rename", ws, name)

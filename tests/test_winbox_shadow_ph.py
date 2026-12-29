@@ -254,9 +254,12 @@ def test_open_shadow_tab_attaches_to_cxo_workspace_and_close_shadow_cleans_all(
     assert opened["tab_agent_id"] == tab_aid
     assert opened["workspace_id"] == "ws-cto-main"
     assert opened["provider"] == "win-agy"
+    assert opened["title"] == "🖥️ Developer#112 (CTO) - CtoWin1"
     # Never rename the shared CXO workspace!
     assert not any(c[:2] == ("workspace", "rename") for c in calls)
-    assert json.loads((tabs_dir / f"{tab_aid}.json").read_text())["home_row"] is False
+    binding = json.loads((tabs_dir / f"{tab_aid}.json").read_text())
+    assert binding["home_row"] is False
+    assert binding["work_name"] == "CtoWin1"
     assert (tabs_dir / f"{tab_aid}.json").is_file()
 
     # Refuses when CXO workspace cannot be found
@@ -355,3 +358,28 @@ def test_shell_scripts_syntax_and_windows_checks() -> None:
     assert 'cli_base="${cli_base%.exe}"' in other_sh
     assert "python3 - " not in other_sh
     assert 'python3 "$ROOT/scripts/paseo/' not in other_sh
+
+
+def test_paseo_names_worker_helper_and_tick_skips_worker_claims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert paseo_names.worker("video_editor", "998abc12", "cmo", "BlackLiquidity", host="mac") == (
+        "💻 Video Editor#998 (CMO) - BlackLiquidity"
+    )
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    aid = "aaaaaaaa-1111-4000-8000-000000000099"
+    (locks / "project_manager-95501234.paseo").write_text(aid + "\n", encoding="utf-8")
+    monkeypatch.setattr(paseo_names, "_next", 0.0)
+    monkeypatch.setattr(
+        paseo_names, "_rows",
+        lambda kind: (
+            [{"id": aid, "workspaceId": "ws-cos", "name": ""}]
+            if kind == "agent"
+            else [{"workspaceId": "ws-cos", "name": "main", "cwd": "/opt/org", "project": "org"}]
+        ),
+    )
+    given: list[tuple[str, str]] = []
+    monkeypatch.setattr(paseo_names, "give", lambda a, n: given.append((a, n)))
+    assert paseo_names.tick(locks_dir=locks) == []
+    assert given == []

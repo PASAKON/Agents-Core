@@ -1076,7 +1076,8 @@ def _spawn_worker_values(task: dict) -> dict:
         "SessionName": config.worker_session_name(
             host, role, task["id"], title,
             head=session_names.windows_safe(config.worker_head(task)),
-            model=role_cfg.get("model") or "sonnet"),
+            model=role_cfg.get("model") or "sonnet",
+            lane=config.worker_lane(task)),
         "Runner": runner,
         "RunnerModel": str(task.get("runner_model") or ""),
         "AgentsRoot": str(ROOT),
