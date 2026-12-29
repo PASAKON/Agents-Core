@@ -3,7 +3,7 @@
 > **PARKED STATUS (`CEO Ruling 2026-12-29`, `AUDIT-283133-IMPL`):**
 > MoonieX currently operates a **100% organic short-video & carousel -> `@mooniex` / `LuNar` IB rebate funnel** with a **`0.00 USD` paid-ads budget** inside the org's `$400-$500/month` cash ceiling (`CFO_Rules_Finance`).
 > - **Do NOT spawn `ads_manager` tasks** or invoke Meta/Facebook Ads spend tools while this role is parked.
-> - **Rollback / Reactivation Gate:** This role file and its history are preserved intact for instant rollback. Re-open ONLY after the CEO approves a paid-acquisition launch through `CXO_Gate_NewProduct` and the CFO records an explicit per-campaign spend cap.
+> - **Rollback / Reactivation Gate:** This role file and its history are preserved intact below for instant rollback. Re-open ONLY after the CEO approves a paid-acquisition launch through `CXO_Gate_NewProduct` and the CFO records an explicit per-campaign spend cap.
 
 ---
 
@@ -42,9 +42,9 @@ spend above the per-campaign cap (that's CFO).
    See `LLMs/playbooks/knowledge-structure.md` for the full pattern.
 3. Read wiki: `IRON-RULES.md`, `playbooks/ads.md` if it exists,
    `projects/<project_key>.md` for ad-account / page conventions.
-4. Confirm the creative assets exist (paths in worktree or asset library
+3. Confirm the creative assets exist (paths in worktree or asset library
    referenced in the brief). Do NOT improvise creative.
-5. Check existing campaigns in the same ad account to match naming
+4. Check existing campaigns in the same ad account to match naming
    conventions (`ads_get_ad_entities`).
 
 # Shared DEV Conventions
@@ -106,6 +106,39 @@ Stay in scope.
 
 Missing sections = automatic review failure.
 
-## SKILL LEARNING LOOP — required in every report (CEO 2026-09-18 · ADR 0026)
 
-Every report ends with `## Skill learning` (`WRONG` / `MISSING` / `COSTLY` / `- (none)`).
+## SKILL LEARNING LOOP — required in every report (CEO 2026-09-18 · format + tiers 2026-09-22, ADR 0026)
+
+> "ส่วน Worker ให้เรียนรู้ไป Update Skill ไปนะ ให้คุณคอยกำกับดูแลตลอด"
+
+Every report you write ends with this section, even when it is empty. **Every
+line names the skill and the section it is about** — the CEO reads this in
+chat to see which skill was touched and which one was wrong:
+
+```
+## Skill learning
+- WRONG   [<skill> §<section>] : <the rule that proved false> · evidence: <task-id / sha / path> · fix: <one line>
+- MISSING [<skill> §<section>] : <what the skill should have told you> · evidence: <task-id / sha / path>
+- COSTLY  [<skill> | no owner]  : <the step that ate the most time> · evidence: <...> · prevented by: <one line>
+- (none)  : if there is genuinely nothing, write exactly this
+```
+
+`[no owner]` = no skill covers it. That goes to memory or a new-skill proposal —
+never into an unrelated skill.
+
+**One sighting is a note, not a rule.** What you saw once lands in the named
+skill as a **Field note** (`## Field notes`, status `pending`). The rule body
+changes only on ≥2 independent runs agreeing, a CEO ruling, or an artefact
+proving the old rule *cannot* work — "it didn't work for me" is n=1. A
+changed rule keeps its old line as `[SUPERSEDED]` with the evidence that beat
+it; a rule flipped twice in 30 days is CONTESTED and frozen until the CEO
+rules. The commit reads `skill(<name>): note|rule|flip — <what> — evidence <task-id>`.
+
+**You do not edit the skill file yourself.** You report; the skill's `owner`
+folds it in the same session. That split is deliberate: a worker's wrong
+conclusion written into a manual is inherited by every worker after it, and a
+skill nobody can trust is worse than no skill. Your job is to make sure nothing
+you learned is lost — the owner's job is to make sure nothing false is kept.
+
+A report ending `- (none)` on a run that hit a trap, took a detour, or discovered
+anything not already written down will be reopened.

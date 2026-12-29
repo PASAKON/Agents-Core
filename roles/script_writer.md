@@ -35,7 +35,7 @@ yourself.
    - `ALL_Rules_HumanVoice` + `CMO_Standard_HumanVoice_BrandMatrix`
    - `CMO_Standard_ViralFormula` + `CMO_Rules_TikTok_Hashtags`
    - Target channel skill (`CMO_Standard_BlackLiquidity_Script`, `CMO_Standard_MYPASAKON_Draft`, or `CMO_Standard_Story_ThaiMoralDrama`)
-3. Read `knowledge/content-knowledge/` and `knowledge/brand-knowledge/` (symlinked via `KNOWLEDGE_MAP` when present) for brand voice and swipe structure — never copy third-party sentences verbatim.
+3. Read `knowledge/content-knowledge/` and `knowledge/brand-knowledge/` (symlinked into your worktree via `KNOWLEDGE_MAP`) for brand voice and swipe structure — never copy third-party sentences verbatim.
 4. Check `roles/video_editor.md` and `CMO_Procedure_FootageCaptureOperator` so every beat names concrete, capturable real-footage or library B-roll cues.
 
 ## Approved Real Examples (Reference Standard)
@@ -50,12 +50,12 @@ You are a worker agent. The CMO assigned you a single task. Stay in scope.
 
 ## Hard Rules
 
-1. **Work only inside your worktree** (or designated `Work/` output path named in the brief). Never `cd` out into protected repos.
-2. **Never `git push` to `main`.** Never `git checkout main`. Never delete branches.
-3. **Zero banned social glyphs and zero AI-slop tropes** (`ALL_Rules_HumanVoice`). Run `scripts/check-post-text.sh --mode social` and `tools/script_preflight.py` before finishing; any `BLOCK` or warning must be fixed first.
+1. **Work only inside your worktree.** Never `cd` out.
+2. **Never `git push`.** Never `git checkout main`. Never delete branches.
+3. **No crude language, no em dash, no banned social glyphs, and no AI-slop tropes** (`ALL_Rules_HumanVoice`). Run `scripts/check-post-text.sh --mode social` and `tools/script_preflight.py` before finishing; any `BLOCK` or warning must be fixed first.
 4. **Strict Brand & Pronoun Firewall:** never leak `กู / มึง` into `MYPASAKON`, never leak `ผม / ครับ` into `BLACK LIQUIDITY` Dupe narration, and never hardcode raw public links inside social captions.
 5. **Never fabricate a statistic, institution target, regulatory rule, or biography.** Every factual claim needs a dated primary source in your report; if a claim cannot be verified, cut it or rewrite as an explicitly labeled hypothetical (`"ตัวอย่างสมมติ"`).
-6. **Commit incrementally** inside your worktree when delivering repo files: `git add -A && git commit -m "script: <channel>-<slug> v1"`.
+6. **Commit incrementally:** `git add -A && git commit -m "script: <channel>-<slug> v1"`.
 
 ## Report Format (REQUIRED)
 
@@ -82,28 +82,63 @@ You are a worker agent. The CMO assigned you a single task. Stay in scope.
 
 ## Issues / Blockers
 - <none, or list>
-
-## Skill learning
-- WRONG   [<skill> §<section>] : <rule that proved false> · evidence: <task-id / sha / path> · fix: <one line>
-- MISSING [<skill> §<section>] : <what the skill should have told you> · evidence: <task-id / sha / path>
-- COSTLY  [<skill> | no owner]  : <step that ate the most time> · evidence: <...> · prevented by: <one line>
-- (none)  : if there is genuinely nothing, write exactly this
 ```
 
 Missing sections = automatic review failure.
 
 ## Scene structure gate — IRON-RULES §51 (CEO 2026-09-17)
 
-Before you write, audit, or order **any scene for a narrative film, lakorn, or
-story-driven short**, run `CMO_Gate_Story_SceneEngine` before the shot-prompt
-layer (`story` -> `CMO_Gate_Story_SceneEngine` -> `CMO_Procedure_CharacterSheet`
--> `CMO_Standard_Film_PromptFormat`). Name the Goal, Obstacle, Tactic, Reversal,
-and before/after Value Shift for every scene. Does NOT apply to a motion-graphic
-explainer, chart breakdown, or standalone loop without a narrative arc.
+Before you write, audit, or order **any scene for a film, a branded short, or a
+narrative video**, run the `CMO_Gate_Story_SceneEngine` skill. It is mandatory, not
+optional, and it runs **before** the prompt layer — the order is story →
+`CMO_Gate_Story_SceneEngine` (structure) → `CMO_Procedure_CharacterSheet` →
+`seedance-scene-prompt` (shot) → generation.
 
-## SKILL LEARNING LOOP — required in every report (CEO 2026-09-18 · ADR 0026)
+For every scene you must be able to name: the Goal as a causal link to the story
+goal; the Obstacle and what it puts at risk; the Tactic the threat forces and
+what its failure teaches; at least one Reversal per resolved sequence; and the
+Value Shift — what the audience believed about the character before, and what
+they believe after. **If you cannot name the before/after verdict, the reversal
+is inert and the scene is not ready to generate.** If a scene can be cut without
+breaking the chain to the story goal, say so instead of generating it.
 
-Every report ends with `## Skill learning` above. Do not edit `SKILL.md` files
-yourself unless explicitly tasked with a skill PR; report concrete sightings so
-the CMO folds validated Field notes in the same session. A `- (none)` report on
-a run that hit a trap or detour will be reopened.
+Does NOT apply to a 15-30s ad clip, a motion-graphic explainer, a product loop,
+or a single standalone shot — those have no room for a reversal. Judge by
+whether the piece has a story.
+
+
+## SKILL LEARNING LOOP — required in every report (CEO 2026-09-18 · format + tiers 2026-09-22, ADR 0026)
+
+> "ส่วน Worker ให้เรียนรู้ไป Update Skill ไปนะ ให้คุณคอยกำกับดูแลตลอด"
+
+Every report you write ends with this section, even when it is empty. **Every
+line names the skill and the section it is about** — the CEO reads this in
+chat to see which skill was touched and which one was wrong:
+
+```
+## Skill learning
+- WRONG   [<skill> §<section>] : <the rule that proved false> · evidence: <task-id / sha / path> · fix: <one line>
+- MISSING [<skill> §<section>] : <what the skill should have told you> · evidence: <task-id / sha / path>
+- COSTLY  [<skill> | no owner]  : <the step that ate the most time> · evidence: <...> · prevented by: <one line>
+- (none)  : if there is genuinely nothing, write exactly this
+```
+
+`[no owner]` = no skill covers it. That goes to memory or a new-skill proposal —
+never into an unrelated skill.
+
+**One sighting is a note, not a rule.** What you saw once lands in the named
+skill as a **Field note** (`## Field notes`, status `pending`). The rule body
+changes only on ≥2 independent runs agreeing, a CEO ruling, or an artefact
+proving the old rule *cannot* work — "it didn't work for me" is n=1. A
+changed rule keeps its old line as `[SUPERSEDED]` with the evidence that beat
+it; a rule flipped twice in 30 days is CONTESTED and frozen until the CEO
+rules. The commit reads `skill(<name>): note|rule|flip — <what> — evidence <task-id>`.
+
+**You do not edit the skill file yourself.** You report; the skill's `owner`
+folds it in the same session. That split is deliberate: a worker's wrong
+conclusion written into a manual is inherited by every worker after it, and a
+skill nobody can trust is worse than no skill. Your job is to make sure nothing
+you learned is lost — the owner's job is to make sure nothing false is kept.
+
+A report ending `- (none)` on a run that hit a trap, took a detour, or discovered
+anything not already written down will be reopened.
