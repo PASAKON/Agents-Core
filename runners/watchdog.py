@@ -1337,7 +1337,118 @@ def _provision_identities() -> list[dict]:
     return results
 
 
-_review_nudged: set[str] = set()
+def _review_fallback_lane(t: dict, owner_role: str, owner_sid: str,
+                          *, locks_dir: Path | None = None) -> str:
+    """Resolve the C-level lane to fall back to when a review owner cannot be addressed."""
+    from lib import roles
+    c_levels = set(roles.c_level_roles())
+    sponsor = (t.get("sponsor_lane") or "").strip().lower()
+    if sponsor in c_levels:
+        return sponsor
+    if owner_role == "project_head" and owner_sid:
+        try:
+            from tools import paseo_ph
+            ldir = Path(locks_dir or paseo_ph.LOCKS_DIR)
+            rec = ldir / f"project_head-{owner_sid}.spawned_by"
+            if rec.is_file():
+                parsed = roles.parse_spawned_by(rec.read_text(encoding="utf-8"))
+                if parsed and parsed[0] in c_levels:
+                    return parsed[0]
+        except Exception:  # noqa: BLE001
+            pass
+    if owner_role in c_levels:
+        return owner_role
+    return "cto"
+
+
+def _nudge_review_owner_once(
+    t: dict,
+    *,
+    events_fn=None,
+    log_event_fn=None,
+    send_fn=None,
+    locks_dir: Path | None = None,
+) -> bool:
+    """Notify the owner ONCE per stuck review worker, persisted in the ledger.
+
+    - Fail closed: if reading existing `review_nudged` events fails, OR if
+      writing the `review_nudged` event fails, send NO letter.
+    - Addresses `(project_head, owner_cto)` as `project_head-<sid>` when set;
+      falls back to the lane C-level when `owner_cto` is empty or the PH send fails.
+    """
+    from lib import roles
+    tid = t["id"]
+    owner_role = (t.get("owner_role") or "cto").strip().lower()
+    owner_sid = (t.get("owner_cto") or "").strip().lower()
+    fallback_lane = _review_fallback_lane(t, owner_role, owner_sid, locks_dir=locks_dir)
+    c_levels = set(roles.c_level_roles())
+    if owner_role == "project_head":
+        ph_candidate = f"project_head-{owner_sid}"
+        primary_target = (
+            ph_candidate if owner_sid and send_to_cxo.PH_TARGET_RE.fullmatch(ph_candidate)
+            else fallback_lane
+        )
+    else:
+        primary_target = owner_role if owner_role in c_levels else fallback_lane
+
+    payload = {"target": primary_target, "fallback": fallback_lane}
+    if events_fn is None and log_event_fn is None:
+        try:
+            with db.get_conn() as conn:
+                already = conn.execute(
+                    "SELECT 1 FROM events WHERE task_id=? AND kind='review_nudged' LIMIT 1",
+                    (tid,),
+                ).fetchone()
+                if already:
+                    return False
+                db.log_event(conn, tid, "watchdog", "review_nudged", payload)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"watchdog: could not persist review_nudged for {tid}: {type(exc).__name__}")
+            return False
+    else:
+        try:
+            if events_fn is None:
+                with db.get_conn() as conn:
+                    already = conn.execute(
+                        "SELECT 1 FROM events WHERE task_id=? AND kind='review_nudged' LIMIT 1",
+                        (tid,),
+                    ).fetchone()
+            else:
+                already = any(ev.get("kind") == "review_nudged" for ev in (events_fn(tid) or ()))
+            if already:
+                return False
+        except Exception as exc:  # noqa: BLE001
+            warn(f"watchdog: could not check review_nudged for {tid}: {type(exc).__name__}")
+            return False
+        try:
+            if log_event_fn is None:
+                with db.get_conn() as conn:
+                    db.log_event(conn, tid, "watchdog", "review_nudged", payload)
+            else:
+                log_event_fn(tid, "watchdog", "review_nudged", payload)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"watchdog: could not persist review_nudged for {tid}: {type(exc).__name__}")
+            return False
+
+    sender = send_fn or send_to_cxo.send
+    msg = (
+        f"{tid} ({t.get('title') or ''}) is waiting for your accept or return "
+        "(idle >= 60 min; not reaped)."
+    )
+    subj = f"review waiting: {tid}"
+    try:
+        sender(primary_target, msg, kind="report", subject=subj)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        warn(f"watchdog: could not notify {primary_target} about {tid}: {type(exc).__name__}")
+        if primary_target == fallback_lane:
+            return False
+    try:
+        sender(fallback_lane, msg, kind="report", subject=subj)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        warn(f"watchdog: could not notify fallback {fallback_lane} about {tid}: {type(exc).__name__}")
+        return False
 
 
 def _reap_finished_workers() -> list[dict]:
@@ -1388,20 +1499,10 @@ def _reap_finished_workers() -> list[dict]:
         if not allowed_end:
             info(f"watchdog: not reaping {t['id']} status={t['status']} "
                  f"silent={int(silent/60)}min: {guard_reason}")
-            # Review 1 #7: notify the owner ONCE per stuck review worker at the 60 min floor.
-            if guard_reason in ("awaiting_owner_acceptance", "release_state_not_accepted:pending_accept") and t["id"] not in _review_nudged:
-                _review_nudged.add(t["id"])
-                owner_role = (t.get("owner_role") or "cto").strip().lower()
-                try:
-                    from tools import send_to_cxo
-                    send_to_cxo.send(
-                        owner_role,
-                        f"{t['id']} ({t.get('title') or ''}) is waiting for your accept or return (idle >= 60 min; not reaped).",
-                        kind="report",
-                        subject=f"review waiting: {t['id']}",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    warn(f"watchdog: could not notify {owner_role} about {t['id']}: {type(exc).__name__}")
+            # Review 1 #7: notify the owner ONCE per stuck review worker at the 60 min floor
+            # (persisted in ledger `review_nudged`, addressing PH owner with lane C-level fallback).
+            if guard_reason in ("awaiting_owner_acceptance", "release_state_not_accepted:pending_accept"):
+                _nudge_review_owner_once(t)
             continue
         reap = close_dev(t["id"], reason="watchdog: accepted/terminal worker idle past floor")
         reaped.append({"task": t["id"], "status": t["status"],

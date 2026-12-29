@@ -343,3 +343,109 @@ def test_capacity_is_cgo_pull_window_prefers_live_lock_and_falls_back() -> None:
     def _boom(_x): raise RuntimeError("unreadable")
     assert capacity.is_cgo_pull_window(in_win, lock_status_fn=_boom, unit_active_fn=_boom) is True
     assert capacity.is_cgo_pull_window(midday, lock_status_fn=_boom, unit_active_fn=_boom) is False
+
+
+def test_watchdog_review_nudge_persisted_and_ph_owner_fallback(tmp_path: Path, monkeypatch) -> None:
+    """Review 2 #7: no in-memory _review_nudged; ledger event persisted before send;
+    write failure sends 0 letters; PH owner addressed by sid with lane C-level fallback."""
+    from runners import watchdog
+
+    assert not hasattr(watchdog, "_review_nudged")
+
+    # Real SQLite ledger test: restart (no in-memory state) -> second tick sends 0 letters.
+    db_path = tmp_path / "tasks.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE events ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, actor TEXT, "
+        "kind TEXT, payload TEXT, ts TEXT)"
+    )
+    conn.commit()
+    conn.close()
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _fake_conn():
+        c = sqlite3.connect(db_path)
+        try:
+            yield c
+            c.commit()
+        finally:
+            c.close()
+
+    monkeypatch.setattr(watchdog.db, "get_conn", _fake_conn)
+
+    sent: list[tuple[str, str, str | None, str | None]] = []
+
+    def _send_ok(target, message, *, kind=None, subject=None):
+        sent.append((target, message, kind, subject))
+        return "queued"
+
+    ph_task = {
+        "id": "task-rev1",
+        "title": "stuck review",
+        "owner_role": "project_head",
+        "owner_cto": "42d94121",
+        "sponsor_lane": "cto",
+    }
+    # Tick 1: writes review_nudged and sends to exact PH session.
+    assert watchdog._nudge_review_owner_once(ph_task, send_fn=_send_ok) is True
+    assert [s[0] for s in sent] == ["project_head-42d94121"]
+    assert sent[0][2] == "report" and sent[0][3] == "review waiting: task-rev1"
+
+    # Tick 2 (fresh call, zero in-memory cache): sees ledger event -> 0 letters!
+    sent.clear()
+    assert watchdog._nudge_review_owner_once(ph_task, send_fn=_send_ok) is False
+    assert sent == []
+
+    # Event write failure -> 0 letters!
+    def _write_boom(*_args):
+        raise RuntimeError("db read-only")
+
+    sent.clear()
+    assert watchdog._nudge_review_owner_once(
+        {**ph_task, "id": "task-rev-boom"},
+        events_fn=lambda _tid: [],
+        log_event_fn=_write_boom,
+        send_fn=_send_ok,
+    ) is False
+    assert sent == []
+
+    # Event read failure -> fail closed, 0 letters!
+    def _read_boom(_tid):
+        raise RuntimeError("db offline")
+
+    logged: list[tuple] = []
+    assert watchdog._nudge_review_owner_once(
+        {**ph_task, "id": "task-rev-rboom"},
+        events_fn=_read_boom,
+        log_event_fn=lambda *a: logged.append(a),
+        send_fn=_send_ok,
+    ) is False
+    assert sent == [] and logged == []
+
+    # PH owner with empty sid -> falls back directly to lane C-level (sponsor_lane='cmo').
+    sent.clear()
+    assert watchdog._nudge_review_owner_once(
+        {"id": "task-rev2", "title": "no sid", "owner_role": "project_head", "owner_cto": "", "sponsor_lane": "cmo"},
+        send_fn=_send_ok,
+    ) is True
+    assert [s[0] for s in sent] == ["cmo"]
+
+    # PH owner whose send fails (gone) -> falls back to lane C-level from .spawned_by!
+    (tmp_path / "project_head-deadbeef.spawned_by").write_text("cxo:cmo:12345678\n", encoding="utf-8")
+    attempts: list[str] = []
+
+    def _ph_gone(target, message, *, kind=None, subject=None):
+        attempts.append(target)
+        if target.startswith("project_head-"):
+            raise ValueError("no live Project Head #deadbeef")
+        return "queued"
+
+    assert watchdog._nudge_review_owner_once(
+        {"id": "task-rev3", "title": "gone ph", "owner_role": "project_head", "owner_cto": "deadbeef"},
+        send_fn=_ph_gone,
+        locks_dir=tmp_path,
+    ) is True
+    assert attempts == ["project_head-deadbeef", "cmo"]
