@@ -60,7 +60,7 @@ def load_plans(path: Path | str | None = None) -> dict:
     p = Path(path) if path else PLANS_PATH
     if not p.exists():
         raise FileNotFoundError(f"Plans config not found at {p}")
-    return yaml.safe_load(p.read_text()) or {}
+    return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 
 
 def bucket_for(candidate: str, cfg: dict) -> str | None:
@@ -553,7 +553,7 @@ def fetch_claude(cfg: dict | None = None) -> Quota:
                 raise RuntimeError(f"ssh exit {res.returncode}: {res.stderr.strip()[:200]}")
             raw = res.stdout
         else:
-            raw = Path(path).read_text()
+            raw = Path(path).read_text(encoding="utf-8")
         return parse_claude(raw, source=src_label)
     except Exception as e:
         return Quota(
@@ -606,7 +606,7 @@ def fetch_codex(cfg: dict | None = None) -> Quota:
             res.check_returncode()
             raw = res.stdout
         else:
-            raw = Path(feed_path).read_text()
+            raw = Path(feed_path).read_text(encoding="utf-8")
         data = json.loads(raw)
         observed = _parse_bonus_time(data.get("observed_at"))
         if observed and 0 <= (datetime.now(timezone.utc) - observed).total_seconds() < 1800:
@@ -641,7 +641,7 @@ def fetch_codex(cfg: dict | None = None) -> Quota:
             matches = sorted(glob.glob(glob_pat), key=os.path.getmtime, reverse=True)
             if not matches:
                 raise RuntimeError("no codex session files found matching glob")
-            files = ((str(m), Path(m).read_text().splitlines()) for m in matches[:CODEX_LOOKBACK])
+            files = ((str(m), Path(m).read_text(encoding="utf-8").splitlines()) for m in matches[:CODEX_LOOKBACK])
             return _first_codex_quota(files)
     except Exception as e:
         return Quota(

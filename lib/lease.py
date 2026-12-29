@@ -77,14 +77,14 @@ class Registry:
     def __init__(self, path=None, *, references=None):
         import yaml
         root = Path(__file__).resolve().parents[1] / "config"
-        self.doc = yaml.safe_load(Path(path or root / "resources.yaml").read_text())
+        self.doc = yaml.safe_load(Path(path or root / "resources.yaml").read_text(encoding="utf-8"))
         if not isinstance(self.doc, dict) or type(self.doc.get("version")) is not int:
             raise ValueError("invalid registry")
         self.references = references
         if references is None:
             self.references = {}
             for filename in ("hosts.yaml", "plans.yaml"):
-                self.references.update(yaml.safe_load((root / filename).read_text()))
+                self.references.update(yaml.safe_load((root / filename).read_text(encoding="utf-8")))
         self.rows = self.doc["resources"]
         self.patterns = []
         seen = set()
