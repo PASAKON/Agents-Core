@@ -472,12 +472,12 @@ def main() -> int:
 
     try:
         from lib import mailbox
-        letters = mailbox.drain(role, session_id)
+        letters = mailbox.drain(role, session_id, archive=is_agy)
         if is_agy and agy_conv_id:
             short = agy_conv_id[:8]
             for leg_role in ("cto", "cmo"):
                 if (leg_role, f"agy-{short}") != (role, session_id):
-                    letters.extend(mailbox.drain(leg_role, f"agy-{short}"))
+                    letters.extend(mailbox.drain(leg_role, f"agy-{short}", archive=is_agy))
     except Exception:
         letters = []
     if not letters and not notice_text:
