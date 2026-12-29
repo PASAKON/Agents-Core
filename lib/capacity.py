@@ -425,8 +425,69 @@ def local_capacity(host: str | None = None, **kwargs: Any) -> dict[str, Any]:
     return res
 
 
-def is_cgo_pull_window(now: datetime | None = None) -> bool:
-    """True during 06:25-06:45 Asia/Bangkok (CGO daily data pull)."""
+def _live_cgo_pull_state(
+    *,
+    lock_status_fn: Callable[[str], dict[str, Any]] | None = None,
+    unit_active_fn: Callable[[str], bool | None] | None = None,
+) -> bool | None:
+    """Return True if CGO pull is live right now, False if idle, None if unreadable."""
+    lock_state: bool | None = None
+    unit_state: bool | None = None
+    try:
+        fn = lock_status_fn
+        if fn is None:
+            from tools import home_lock
+            fn = home_lock.queue_status
+        q = fn("home:contabo:9282") or {}
+        holder = (q.get("holder") or {}).get("owner") or ""
+        purpose = (q.get("holder") or {}).get("purpose") or ""
+        blob = f"{holder} {purpose}".lower()
+        lock_state = ("cgo" in blob or "studio" in blob) if holder else False
+    except Exception:
+        lock_state = None
+    if unit_active_fn is not None:
+        try:
+            unit_state = unit_active_fn("org-cgo-daily")
+        except Exception:
+            unit_state = None
+    else:
+        try:
+            # Review 1 #3: org-cgo-daily is Type=oneshot — `is-active` returns 3 while
+            # `activating`. Use `systemctl show -p ActiveState --value` instead.
+            r = subprocess.run(
+                ["systemctl", "show", "-p", "ActiveState", "--value", "org-cgo-daily.service"],
+                capture_output=True, text=True, timeout=3,
+            )
+            state = (r.stdout or "").strip().lower() if r.returncode == 0 else ""
+            if state in ("active", "activating", "reloading"):
+                unit_state = True
+            elif state in ("inactive", "failed", "deactivating"):
+                unit_state = False
+            else:
+                unit_state = None
+        except Exception:
+            unit_state = None
+    if lock_state is None and unit_state is None:
+        return None
+    return bool(lock_state or unit_state)
+
+
+def is_cgo_pull_window(
+    now: datetime | None = None,
+    *,
+    lock_status_fn: Callable[[str], dict[str, Any]] | None = None,
+    unit_active_fn: Callable[[str], bool | None] | None = None,
+) -> bool:
+    """True when CGO daily pull is active.
+
+    For live checks (`now is None`, or when live probe callbacks are provided), checks the
+    live `home:contabo:9282` lock and `org-cgo-daily.service` state first; falls back to
+    the fixed `06:25-06:45 TH` window when neither can be read.
+    """
+    if now is None or lock_status_fn is not None or unit_active_fn is not None:
+        live = _live_cgo_pull_state(lock_status_fn=lock_status_fn, unit_active_fn=unit_active_fn)
+        if live is not None:
+            return live
     ref = now or datetime.now(timezone.utc)
     if ref.tzinfo is None:
         ref = ref.replace(tzinfo=timezone.utc)

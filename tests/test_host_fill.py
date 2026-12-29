@@ -47,23 +47,32 @@ def test_legacy_and_invalid_sensors():
 
 def test_parallel_offline_and_output(monkeypatch, capsys):
     barrier = threading.Barrier(2)
+    seen: dict[str, list[int]] = {}
+    lock = threading.Lock()
     monkeypatch.setattr(hf.config, "self_host", lambda: "contabo")
     monkeypatch.setattr(nd, "_fill_facts", lambda: {"cpu_pct": 25})
     monkeypatch.setattr(nd, "_running_workers", lambda host: 2)
     def remote(host, verb, timeout):
-        assert verb == "probe" and timeout == 10
-        barrier.wait(timeout=2)
+        assert verb == "probe" and timeout in (10, 15)
+        with lock:
+            seen.setdefault(host, []).append(timeout)
+        if timeout == 10:
+            barrier.wait(timeout=2)
         if host == "mac":
             raise hf.mesh.MeshUnreachable("timeout")
         return {"ok": True, "result": {"load_per_core": .5, "running": 1}}
     monkeypatch.setattr(hf.mesh, "dispatch", remote)
     assert hf.main([]) == 0
+    assert seen["winbox"] == [10] and seen["mac"] == [10, 15]
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 3
     assert "contabo · online" in lines[0]
     assert "winbox · online" in lines[1]
     assert "mac · offline" in lines[2]
+    barrier = threading.Barrier(2)
+    seen.clear()
     assert hf.main(["--json"]) == 0
+    assert seen["winbox"] == [10] and seen["mac"] == [10, 15]
     rows = json.loads(capsys.readouterr().out)
     assert rows[2]["online"] is False
     assert rows[1]["missing"] == ["ram", "disk"]

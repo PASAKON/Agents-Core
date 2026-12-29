@@ -2261,6 +2261,11 @@ def run_live_pull(
     max_loop_s: float = DEFAULT_MAX_LOOP_S,
     browser_factory: Callable[[], StudioCDPBrowser] | None = None,
     reference_utc: datetime | None = None,
+    lock_key: str | None = None,
+    lock_owner: str | None = None,
+    lock_purpose: str = "cgo-studio-pull",
+    wait_lock_s: float = 0,
+    yield_sleep_s: float = 1.0,
 ) -> tuple[dict, Path, Path]:
     """Execute the live CDP TikTok Studio pull (caller must hold the home lock)."""
     ref = reference_utc or datetime.now(timezone.utc)
@@ -2314,13 +2319,50 @@ def run_live_pull(
             f"within_30d={len(within_30d_rows)} querying={len(targets)} blobs={len(content_blobs_diag)}"
         )
         loop_start = time.monotonic()
+        wait_total_s = 0.0
+        missing_video_ids: list[str] = []
         for idx, row in enumerate(targets, start=1):
-            elapsed = time.monotonic() - loop_start
+            elapsed = (time.monotonic() - loop_start) - wait_total_s
             if max_loop_s > 0 and elapsed >= max_loop_s:
                 _log_progress(
                     f"account={account_handle} loop cap reached after {idx - 1}/{len(targets)} ({elapsed:.1f}s)"
                 )
+                missing_video_ids.extend(str(r["video_id"]) for r in targets[idx - 1:])
                 break
+            # ORG-283133 S5 PR 3: yield lock between two videos when a waiter is queued!
+            if idx > 1 and lock_key and lock_owner:
+                try:
+                    qstat = home_lock.queue_status(lock_key)
+                    waiters = qstat.get("waiters") or []
+                except Exception:
+                    waiters = []
+                if waiters:
+                    _log_progress(
+                        f"account={account_handle} yielding {lock_key} to {len(waiters)} waiter(s) before video {idx}/{len(targets)}"
+                    )
+                    wait_started = time.monotonic()
+                    try:
+                        home_lock.release(lock_key, owner=lock_owner)
+                    except Exception:
+                        pass
+                    if yield_sleep_s > 0:
+                        time.sleep(yield_sleep_s)
+                    try:
+                        home_lock.acquire(lock_key, owner=lock_owner, purpose=lock_purpose, wait_s=max(0, wait_lock_s))
+                    except Exception as exc:
+                        wait_total_s += time.monotonic() - wait_started
+                        missing_video_ids.extend(str(r["video_id"]) for r in targets[idx - 1:])
+                        _log_progress(
+                            f"account={account_handle} could not regain {lock_key} ({type(exc).__name__}); "
+                            f"keeping {idx - 1} video(s), missing {len(missing_video_ids)}"
+                        )
+                        break
+                    wait_total_s += time.monotonic() - wait_started
+                    # Check that the page is still on TikTok Studio on resume.
+                    cur_url = str(getattr(getattr(browser, "page", None), "url", "") or "")
+                    if "tiktok.com/tiktokstudio" not in cur_url.lower():
+                        _log_progress(f"account={account_handle} page drifted on resume ({sanitize_url(cur_url)}); returning to Studio")
+                        browser.navigate_and_collect(STUDIO_CONTENT_URL, expect_content_list=False)
             vid = str(row["video_id"])
             _log_progress(f"video {idx}/{len(targets)} id={vid}")
             target = STUDIO_VIDEO_ANALYTICS_URL_TMPL.format(video_id=vid)
@@ -2441,6 +2483,8 @@ def run_live_pull(
         account_handle=account_handle,
         source_mode="live_cdp",
     )
+    if missing_video_ids:
+        payload["missing_video_ids"] = missing_video_ids
     followers = _followers_count(account_overview)
     if not payload["videos"] and (followers is None or followers > 0):
         f_desc = "unknown (account_overview missing)" if followers is None else str(followers)
@@ -2542,6 +2586,10 @@ def main(argv: list[str] | None = None) -> int:
             account_handle=handle,
             pacing_s=max(MIN_PACING_S, args.pacing),
             max_videos=args.max_videos,
+            lock_key=lock_key,
+            lock_owner=owner,
+            lock_purpose=args.purpose,
+            wait_lock_s=max(0, args.wait_lock),
         )
         if args.date:
             json_path, csv_path = write_pull_outputs(payload, out_dir=out_dir, date_str=args.date)

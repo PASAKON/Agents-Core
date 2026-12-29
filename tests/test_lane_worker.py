@@ -106,9 +106,17 @@ def test_close_stops_first_and_uses_valid_status():
         assert status in db.VALID_STATUS, f"{status!r} not in VALID_STATUS"
         events.append(("update", tid, status, actor))
 
-    # Active/unfinished task -> stops first, then marks cancelled (in VALID_STATUS)
+    # Active/unfinished task -> refused without force_cancel; explicit force_cancel stops first then cancels
+    with pytest.raises(lane_worker.Refused, match="unfinished_status"):
+        lane_worker.cmd_close(
+            "task-3", caller_role="cto", caller_sid="c93d9ff5",
+            get_fn=lambda _id: {"id": "task-3", "owner_role": "cto", "owner_cto": "c93d9ff5", "status": "in_progress"},
+            unpushed_fn=lambda _t: None,
+            stop_fn=stop_ok,
+            update_fn=update_checked,
+        )
     res = lane_worker.cmd_close(
-        "task-3", caller_role="cto", caller_sid="c93d9ff5",
+        "task-3", caller_role="cto", caller_sid="c93d9ff5", force_cancel=True,
         get_fn=lambda _id: {"id": "task-3", "owner_role": "cto", "owner_cto": "c93d9ff5", "status": "in_progress"},
         unpushed_fn=lambda _t: None,
         stop_fn=stop_ok,
@@ -120,11 +128,11 @@ def test_close_stops_first_and_uses_valid_status():
         ("update", "task-3", "cancelled", "cto-c93d9ff5"),
     ]
 
-    # Already done/merged/review -> leaves status untouched
+    # Already done/merged (and review with explicit force_cancel) -> leaves status untouched
     for st in ("done", "merged", "review"):
         events.clear()
         res2 = lane_worker.cmd_close(
-            "task-4", caller_role="cto", caller_sid="c93d9ff5",
+            "task-4", caller_role="cto", caller_sid="c93d9ff5", force_cancel=(st == "review"),
             get_fn=lambda _id, s=st: {"id": "task-4", "owner_role": "cto", "owner_cto": "c93d9ff5", "status": s},
             unpushed_fn=lambda _t: None,
             stop_fn=stop_ok,

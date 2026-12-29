@@ -127,7 +127,7 @@ def _scan_duties(mp):
     by_status = {
         "in_progress": _ledger("s", "in_progress", updated_at=_iso(40), pid=4242, review=None),
         "blocked_human": _ledger("b", "blocked_human", updated_at=_iso(60 * 24 * 3), review=None),
-        "review": _ledger("f", "review", updated_at=_iso(120), pid=77),
+        "done": _ledger("f", "done", updated_at=_iso(120), pid=77),
     }
     remote_stall, stalled, escalated, reaped = [], [], [], []
 

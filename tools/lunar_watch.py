@@ -100,6 +100,7 @@ def check_jobs(log: sqlite3.Connection, cron: Path, now: datetime) -> list[Probl
                 (last, newest)):
             log.execute("INSERT OR IGNORE INTO events(key, at, feature, kind, detail) VALUES (?,?,?,?,?)",
                         (f"cron:{rid}", at, job, _error_kind(summary), f"run {rid}"))
+        busy_jobs: list[str] = []
         for job, limit in SILENT_AFTER_MIN.items():
             runs = conn.execute("SELECT ok, finished_at, summary FROM lunar_cron_runs WHERE job_id=? "
                                 "ORDER BY id DESC LIMIT ?", (job, FAILS_IN_A_ROW)).fetchall()
@@ -109,7 +110,28 @@ def check_jobs(log: sqlite3.Connection, cron: Path, now: datetime) -> list[Probl
             if quiet > limit:
                 found.append((f"silent:{job}", job, f"ไม่ได้ทำงานมา {quiet:.0f} นาที (ปกติไม่เกิน {limit})"))
             if len(runs) == FAILS_IN_A_ROW and not any(r[0] for r in runs):
-                found.append((f"failing:{job}", job, f"ล้มเหลว {FAILS_IN_A_ROW} รอบติดกัน: {_error_kind(runs[0][2])}"))
+                kind = _error_kind(runs[0][2])
+                if kind == "browser_busy":
+                    busy_jobs.append(job)
+                else:
+                    found.append((f"failing:{job}", job, f"ล้มเหลว {FAILS_IN_A_ROW} รอบติดกัน: {kind}"))
+        if busy_jobs:
+            # Review 1 #6: ONE hold = ONE alarm per lock, listing the holder and all waiting jobs!
+            lock_key = "home:contabo:9282"
+            holder_note = ""
+            try:
+                from tools import home_lock
+                q = home_lock.queue_status(lock_key)
+                holder = (q.get("holder") or {}).get("owner")
+                if holder:
+                    holder_note = f" (ผู้ถือ lock: {holder})"
+            except Exception:
+                holder_note = ""
+            found.append((
+                f"browser_busy:{lock_key}",
+                lock_key,
+                f"งานรอเบราว์เซอร์นานติดกัน (browser_busy: {', '.join(sorted(busy_jobs))}){holder_note}",
+            ))
     log.execute("INSERT OR REPLACE INTO cursors VALUES ('cron', ?)", (newest,))
     return found
 

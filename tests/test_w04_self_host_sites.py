@@ -161,9 +161,9 @@ def test_finished_dev_reap_pass_runs_on_every_platform(darwin, host_is, monkeypa
     """Was darwin-only until 2026-10-14 (Contabo reaped nothing). Off a Mac the close also
     needs an idle pane; tests/test_watchdog_linux_reap.py covers that proof."""
     host_is("contabo")
-    row = {"id": "task-fin00001", "host": None, "status": "review",
+    row = {"id": "task-fin00001", "host": None, "status": "done",
            "updated_at": _iso(120), "pid": 77}
-    _stub_scan(monkeypatch, {"review": [row]})
+    _stub_scan(monkeypatch, {"done": [row]})
     closes = []
     monkeypatch.setattr(watchdog, "_mac_surfaces", lambda: darwin)
     monkeypatch.setattr(watchdog, "_pid_alive", lambda pid: True)
