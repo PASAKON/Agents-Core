@@ -16,13 +16,41 @@ which layer on top of this fixture within the same test's monkeypatch stack.
 """
 from __future__ import annotations
 
+import os
 import subprocess
+import zlib
 from pathlib import Path
 
 import pytest
 
 from tools import tmux_session
 from tools import workdir as _workdir
+
+
+def shard_of(path: str, total: int) -> int:
+    """The one CI shard (0-based) that runs this test file."""
+    return zlib.crc32(path.encode()) % total
+
+
+def pytest_collection_modifyitems(config, items):
+    """CI runs the suite on several machines at once (.github/workflows/ci.yml).
+
+    PYTEST_SHARD="<index>/<total>" keeps only this machine's test files. Every machine
+    collects the whole suite and a file maps to exactly one index, so no test can fall
+    between two machines. Unset (every local run) = the whole suite."""
+    spec = os.environ.get("PYTEST_SHARD", "")
+    if not spec:
+        return
+    index, total = (int(n) for n in spec.split("/"))
+    if not 0 <= index < total:
+        raise pytest.UsageError(f"PYTEST_SHARD {spec!r}: the index must be 0..{total - 1}")
+    mine, other = [], []
+    for item in items:
+        name = item.nodeid.split("::", 1)[0]
+        (mine if shard_of(name, total) == index else other).append(item)
+    print(f"shard {spec}: {len(mine)} of {len(items)} tests")
+    config.hook.pytest_deselected(items=other)
+    items[:] = mine
 
 
 @pytest.fixture(autouse=True)

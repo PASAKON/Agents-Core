@@ -127,7 +127,7 @@ def test_host_fill_probe_retry_slow_vs_no_answer(monkeypatch) -> None:
     monkeypatch.setattr(host_fill.config, "self_host", lambda: "contabo")
     monkeypatch.setattr(host_fill.config, "host", lambda _h: {"max_workers": 2})
 
-    # Case 1: timeout on 1st (10s), answers on 2nd (15s) -> online=True, probe_status='slow'!
+    # Case 1: timeout on 1st (10s), answers on 2nd (30s) -> online=True, probe_status='slow'!
     seen_timeouts: list[int] = []
     def _slow_then_ok(_host, _verb, timeout=10):
         seen_timeouts.append(timeout)
@@ -137,7 +137,7 @@ def test_host_fill_probe_retry_slow_vs_no_answer(monkeypatch) -> None:
 
     monkeypatch.setattr(host_fill.mesh, "dispatch", _slow_then_ok)
     r_slow = host_fill.probe("winbox")
-    assert seen_timeouts == [10, 15]
+    assert seen_timeouts == [10, 30]
     assert r_slow["online"] is True and r_slow["probe_status"] == "slow" and "slow" in r_slow["reason"]
 
     # Case 2: hard connection refused -> no retry, probe_status='no answer'!

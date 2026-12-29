@@ -8,7 +8,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 (`scripts/skill-lint.py check` code 16 reports a stale copy). How a skill is made:
 `ALL_Protocol_SkillAuthor`; the kinds: `docs/org/SKILL-KINDS-2026-09-27.md`.
 
-104 org skills by kind — Rules 13 · Knowledge 20 · Workflow 8 · Procedure 24 · Standard 20 · Gate 7 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 5
+105 org skills by kind — Rules 13 · Knowledge 20 · Workflow 8 · Procedure 25 · Standard 20 · Gate 7 · Protocol 12 · commands the CEO types 11 · imported 9 · redirect stubs 5
 
 ## Rules
 
@@ -80,6 +80,7 @@ Do not edit by hand: when a skill's name, kind, owner, audience or description c
 | `CMO_Procedure_ChatGPTImage_LakornCover` | CMO | cmo, cto, browser_operator | Make the cover of a ละครสั้นคุณธรรม / ILAG drama episode the way the CEO approved on 'จุดจบของเจ้าหนี้นอกระบบ' (2026-09-24): people from… |
 | `CMO_Procedure_ClientScript_Handoff` | CMO | cmo, content_strategist, script_writer, developer | Write and revise client/broker scripts as Google Docs, and deliver finished clips via /run client-copy-card (1 EP = 1 quiet card). |
 | `CMO_Procedure_Colab_DirectRender` | CMO | cmo, cto | Render AI video clips (not 18+) on Google Colab straight from Contabo, with no studio and no Mac: write one take spec (JSON: scenes, refs… |
+| `CMO_Procedure_FootageCaptureOperator` | CMO | cmo, project_head, capture_operator, browser_operator, video_editor | Build, censor and archive a per-sentence real-footage pack (capture_pack.v2) from a locked script via tools/capture_operator.py. |
 | `CMO_Procedure_JadeTally_ViralShorts` | CMO | cmo, project_head, video_editor | Re-edit raw uncut 16:9 1080p24 Jade Tally All Scene clips and original 1.0x Thai audio into 0-CU / $0 standalone 9:16 viral YouTube Shorts… |
 | `CMO_Procedure_MYPASAKON_AudioTrim` | CMO | cmo, project_head, video_editor | Identify, select, trim, pace with Selective Smart Audio Overlap J-Cut, and master Golf Pasakon's recorded narration from a MYPASAKON… |
 | `CMO_Procedure_MYPASAKON_Cut` | CMO | cmo, cto, project_head, video_editor, developer | Cut a MYPASAKON (@mypasakon) 9:16 TikTok episode combining the channel's measured viral visual grammar (2-layer RVM cutout Hook, headroom… |
