@@ -1,0 +1,7 @@
+id: b2b_sponsor_concierge_v1
+version: "1.0"
+description: "Sponsor and client brief intake routed to COS/CMO via /run card escalation."
+pattern: b2b_intake
+tool_pack:
+  - run_card_escalate
+default_escalate_lane: cos

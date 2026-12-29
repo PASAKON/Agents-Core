@@ -1,0 +1,11 @@
+id: care_backpay_support_v1
+version: "1.0"
+description: "History-first @mooniex Care support: XM 08:00-11:00 TH MyWallet rule and missing-money/back-pay escalation."
+pattern: independent_care
+tool_pack:
+  - partner_lookup_ro
+  - rebate_audit_ro
+  - run_card_escalate
+approved_facts:
+  xm_mywallet_window_th: "08:00-11:00"
+default_escalate_lane: cos

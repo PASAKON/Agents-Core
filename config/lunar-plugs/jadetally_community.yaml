@@ -1,0 +1,20 @@
+plug_id: jadetally_community
+channel_slug: jadetally
+active: false
+platform: youtube_comments
+connector:
+  typing_settle_s: 75
+storage:
+  state_dir: /opt/MoonieXHQ/Work/jadetally-community/state
+  ledger_db: jadetally_community.sqlite3
+  private_vars: private.yaml
+firewall:
+  fact_channel: jadetally
+  forbid_handles:
+    - "@484hmkqs"
+    - "@mooniex"
+  forbid_pct_promises: true
+routes:
+  - id: default_entertainment_community
+    default: true
+    playbook: entertainment_community_v1

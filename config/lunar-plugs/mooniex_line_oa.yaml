@@ -1,0 +1,62 @@
+plug_id: mooniex_line_oa
+channel_slug: mooniex
+active: true
+platform: line_oa
+connector:
+  prefer_free_reply_token: true
+  fallback_driver: chat_line_biz
+  typing_settle_s: 75
+storage:
+  state_dir: /opt/MoonieXHQ/Work/mooniex-line-oa/state
+  ledger_db: mooniex_line_oa.sqlite3
+  private_vars: private.yaml
+firewall:
+  fact_channel: mooniex
+  line_oa_buffer: "@mooniex"
+  forbid_handles:
+    - "@484hmkqs"
+  forbid_pct_promises: true
+routes:
+  - id: safety_missing_money
+    priority: 0
+    match_any_regex:
+      - "เงินหาย"
+      - "ถอนเงิน.*ไม่เข้า"
+      - "ฝากเงิน.*ไม่เข้า"
+      - "รีเบ[ตท].*(ไม่เข้า|เข้ากี่โมง|เข้าวันไหน)"
+      - "เข้ากี่โมง"
+      - "เช็ค(ยอด)?รีเบ[ตท]"
+      - "back[- ]?pay"
+      - "ย้อนหลัง"
+    playbook: care_backpay_support_v1
+  - id: mpk_value_magnet
+    priority: 1
+    match_keywords:
+      - mypasakoncta
+      - ชีททอง1
+      - อินดิเคเตอร์
+      - อีบุ๊ก
+      - คอร์สฟรี
+    playbook: value_magnet_academy_v1
+  - id: b2b_sponsor
+    priority: 1
+    match_keywords:
+      - sponsor
+      - สปอนเซอร์
+      - ลงโฆษณา
+      - จ้างรีวิว
+      - collab
+    playbook: b2b_sponsor_concierge_v1
+  - id: signup_rebate
+    priority: 1
+    match_keywords:
+      - สมัคร
+      - เปิดพอร์ต
+      - รีเบต
+      - รีเบท
+      - rebate
+      - vip
+    playbook: lunar_ib_closing_v1
+  - id: default_care_support
+    default: true
+    playbook: care_backpay_support_v1

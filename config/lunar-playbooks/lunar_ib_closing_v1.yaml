@@ -1,0 +1,17 @@
+id: lunar_ib_closing_v1
+version: "1.0"
+description: "Shared 3-5 turn friend-first IB closing flow parameterized by plug private_vars (xm_code, exness_link, line_oa_id)."
+pattern: shared_parameterized
+tool_pack:
+  - partner_lookup_ro
+  - tutorial_video_picker
+requires_private_vars:
+  - xm_code
+  - line_oa_id
+stages:
+  - qualify_broker
+  - qualify_account
+  - deliver_step
+  - verify_mt5
+  - post_verify
+default_escalate_lane: cos
