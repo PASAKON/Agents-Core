@@ -29,6 +29,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from lib import video_compare_checks as vcc  # noqa: E402
+
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -236,11 +238,13 @@ def _stream_pair_metrics(
     detect_cuts: bool = True,
     cut_thresh: float = 28.0,
     min_gap_s: float = 0.25,
-) -> tuple[list[dict[str, Any]], list[float], list[float]]:
-    """Lockstep two-pipe ffmpeg streaming pass in float32 chunks (<120 MB RSS).
+    profile: str = "same_source",
+) -> tuple[list[dict[str, Any]], list[float], list[float], list[np.ndarray], list[np.ndarray]]:
+    """Lockstep two-pipe ffmpeg streaming pass in float32 chunks (<150 MB RSS).
 
-    Detects hard cuts at native stream_fps AND computes full visual similarity / edge /
-    band metrics at sample_fps in ONE decode pass per video.
+    Detects hard cuts with ONE detector & settings on both sides at stream_fps,
+    computes visual/band/edge/tile-SSIM/text-region metrics at sample_fps, and
+    keeps compact 90x160 uint8 grayscale frames for per-shot fast/slow motion checks.
     """
     frame_bytes = tw * th * 3
     stride = max(1, int(round(stream_fps / max(0.5, sample_fps))))
@@ -252,6 +256,8 @@ def _stream_pair_metrics(
     o_cuts: list[float] = []
     r_cuts: list[float] = []
     per_sample: list[dict[str, Any]] = []
+    o_motion_grays: list[np.ndarray] = []
+    r_motion_grays: list[np.ndarray] = []
 
     p_o = _open_ffmpeg_raw_pipe(orig, fps=stream_fps, tw=tw, th=th)
     p_r = _open_ffmpeg_raw_pipe(rebuild, fps=stream_fps, tw=tw, th=th)
@@ -296,10 +302,14 @@ def _stream_pair_metrics(
                     prev_o_gray = og_cut
                     prev_r_gray = rg_cut
                 if idx % stride == 0:
-                    m = _frame_metrics(ofr, rfr)
+                    m, og_full, rg_full = _frame_metrics_full(
+                        ofr, rfr, check_text=(len(per_sample) % 2 == 0), profile=profile,
+                    )
                     m["t_s"] = round(t_s, 3)
                     m["frame_30fps"] = int(round(t_s * 30.0))
                     per_sample.append(m)
+                    o_motion_grays.append(og_full[::2, ::2].clip(0, 255).astype(np.uint8))
+                    r_motion_grays.append(rg_full[::2, ::2].clip(0, 255).astype(np.uint8))
             fidx += n
     finally:
         for p in (p_o, p_r):
@@ -313,10 +323,16 @@ def _stream_pair_metrics(
                     p.kill()
                 except Exception:
                     pass
-    return per_sample, o_cuts, r_cuts
+    return per_sample, o_cuts, r_cuts, o_motion_grays, r_motion_grays
 
 
-def _frame_metrics(orig_rgb: np.ndarray, reb_rgb: np.ndarray) -> dict[str, Any]:
+def _frame_metrics_full(
+    orig_rgb: np.ndarray,
+    reb_rgb: np.ndarray,
+    *,
+    check_text: bool = False,
+    profile: str = "same_source",
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     diff = np.abs(orig_rgb.astype(np.float32) - reb_rgb.astype(np.float32))
     l1 = float(diff.mean() / 255.0)
     h = orig_rgb.shape[0]
@@ -327,7 +343,6 @@ def _frame_metrics(orig_rgb: np.ndarray, reb_rgb: np.ndarray) -> dict[str, Any]:
     bands = {"upper": up, "middle": mid, "lower": low}
     dom = max(bands, key=bands.get)
 
-    # Pure float32 luminance & finite-difference |dx|+|dy| edge magnitude (zero cv2 dep, <5 MB RAM).
     of = orig_rgb.astype(np.float32)
     rf = reb_rgb.astype(np.float32)
     og = 0.299 * of[:, :, 0] + 0.587 * of[:, :, 1] + 0.114 * of[:, :, 2]
@@ -337,7 +352,9 @@ def _frame_metrics(orig_rgb: np.ndarray, reb_rgb: np.ndarray) -> dict[str, Any]:
     oe = np.abs(og[:-1, 1:] - og[:-1, :-1]) + np.abs(og[1:, :-1] - og[:-1, :-1])
     re_ = np.abs(rg[:-1, 1:] - rg[:-1, :-1]) + np.abs(rg[1:, :-1] - rg[:-1, :-1])
     edge_corr = _safe_pearson(oe, re_)
-    return {
+    tile = vcc.content_tile_structure(og, rg)
+    text = vcc.check_text_regions_frame(og, rg, profile=profile) if check_text else None
+    metrics = {
         "l1_diff": l1,
         "similarity_pct": 100.0 * (1.0 - l1),
         "upper_diff": up,
@@ -346,7 +363,59 @@ def _frame_metrics(orig_rgb: np.ndarray, reb_rgb: np.ndarray) -> dict[str, Any]:
         "dominant_band": dom,
         "luma_corr": luma_corr,
         "edge_corr": edge_corr,
+        "content_tile_count": tile["content_tile_count"],
+        "tile_ssim_mean": tile["tile_ssim_mean"],
+        "tile_ssim_p10": tile["tile_ssim_p10"],
+        "tile_edge_corr": tile["tile_edge_corr"],
+        "text_status": text["status"] if text is not None else None,
+        "text_orig_boxes": text["orig_boxes"] if text is not None else None,
+        "text_missing_boxes": text["missing_boxes"] if text is not None else None,
     }
+    return metrics, og, rg
+
+
+def _read_shot_window_grays(
+    orig: Path,
+    rebuild: Path,
+    s0: float,
+    s1: float,
+    *,
+    stream_fps: float = 30.0,
+    tw: int = 90,
+    th: int = 160,
+    max_frames: int = 30,
+) -> tuple[list[float], list[np.ndarray], list[np.ndarray]]:
+    """Re-sample a short shot window at stream_fps when sample_fps yielded < 2 frames."""
+    dur = max(0.05, min(1.0, float(s1) - float(s0)))
+    frame_bytes = tw * th
+    def _grab(path: Path) -> list[np.ndarray]:
+        res = subprocess.run(
+            [
+                "ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
+                "-protocol_whitelist", "file,pipe", "-ss", f"{max(0.0, s0):.4f}", "-t", f"{dur:.4f}",
+                "-i", str(path), "-vf", f"fps={stream_fps:.4f},scale={tw}:{th}:flags=area",
+                "-frames:v", str(max_frames), "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+            ],
+            capture_output=True, check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return []
+        n = len(res.stdout) // frame_bytes
+        if n <= 0:
+            return []
+        arr = np.frombuffer(res.stdout, dtype=np.uint8, count=n * frame_bytes).reshape(n, th, tw)
+        return [arr[i].copy() for i in range(n)]
+
+    og = _grab(orig)
+    rg = _grab(rebuild)
+    n = min(len(og), len(rg))
+    ts = [round(s0 + i / max(1.0, stream_fps), 4) for i in range(n)]
+    return ts, og[:n], rg[:n]
+
+
+def _frame_metrics(orig_rgb: np.ndarray, reb_rgb: np.ndarray) -> dict[str, Any]:
+    m, _, _ = _frame_metrics_full(orig_rgb, reb_rgb, check_text=False)
+    return m
 
 
 def _read_sampled_frames(video: Path, sample_times: list[float], tw: int, th: int) -> list[np.ndarray]:
@@ -435,18 +504,67 @@ def _audio_lufs_and_rms(video: Path) -> tuple[float | None, list[float]]:
 
 
 def _compare_audio(orig: Path, rebuild: Path, orig_has_audio: bool, reb_has_audio: bool, *, burst_db_thresh: float = 10.0) -> dict[str, Any]:
-    if not orig_has_audio or not reb_has_audio:
+    if not orig_has_audio and not reb_has_audio:
         return {
-            "status": "not measured",
+            "status": "not_present_both",
             "orig_lufs": "not measured",
             "rebuild_lufs": "not measured",
             "lufs_diff": "not measured",
+            "waveform_corr": None,
+            "best_lag_s": None,
+            "best_lag_frames_30fps": None,
+            "missing_bursts": [],
+            "extra_bursts": [],
+            "per_second": [],
+        }
+    if orig_has_audio and not reb_has_audio:
+        return {
+            "status": "missing_rebuild_audio",
+            "orig_lufs": "not measured",
+            "rebuild_lufs": "not measured",
+            "lufs_diff": "not measured",
+            "waveform_corr": 0.0,
+            "best_lag_s": None,
+            "best_lag_frames_30fps": None,
+            "missing_bursts": [],
+            "extra_bursts": [],
+            "per_second": [],
+        }
+    if not orig_has_audio and reb_has_audio:
+        return {
+            "status": "extra_rebuild_audio",
+            "orig_lufs": "not measured",
+            "rebuild_lufs": "not measured",
+            "lufs_diff": "not measured",
+            "waveform_corr": 0.0,
+            "best_lag_s": None,
+            "best_lag_frames_30fps": None,
             "missing_bursts": [],
             "extra_bursts": [],
             "per_second": [],
         }
     ol, o_db = _audio_lufs_and_rms(orig)
     rl, r_db = _audio_lufs_and_rms(rebuild)
+    o_pcm, o_ok, o_err = vcc.extract_pcm_mono_checked(orig, sample_rate=8000)
+    r_pcm, r_ok, r_err = vcc.extract_pcm_mono_checked(rebuild, sample_rate=8000)
+    if not o_ok or not r_ok:
+        return {
+            "status": "not_measured",
+            "error": f"orig={o_err or 'ok'};rebuild={r_err or 'ok'}",
+            "orig_lufs": round(ol, 2) if ol is not None else "not measured",
+            "rebuild_lufs": round(rl, 2) if rl is not None else "not measured",
+            "lufs_diff": "not measured",
+            "waveform_corr": None,
+            "best_lag_s": None,
+            "best_lag_frames_30fps": None,
+            "speech_timing": {"status": "not_measured", "start_diff_s": None, "end_diff_s": None, "overlap": None},
+            "missing_bursts": [],
+            "extra_bursts": [],
+            "per_second": [],
+        }
+    wf = vcc.waveform_best_corr(o_pcm, r_pcm, sample_rate=8000, max_lag_s=2.0)
+    speech = vcc.speech_timing_comparison(o_pcm, r_pcm, sample_rate=8000)
+
     n = max(len(o_db), len(r_db))
     per_sec = []
     missing_bursts = []
@@ -462,11 +580,27 @@ def _compare_audio(orig: Path, rebuild: Path, orig_has_audio: bool, reb_has_audi
             missing_bursts.append({"t_s": t, "orig_db": ov, "rebuild_db": rv, "diff_db": df})
         elif rv > -35.0 and df >= burst_db_thresh:
             extra_bursts.append({"t_s": t, "orig_db": ov, "rebuild_db": rv, "diff_db": df})
+
+    if wf["status"] == "not_measured":
+        status = "not_measured"
+    elif wf["orig_rms"] >= 1e-3 and wf["reb_rms"] < 1e-4:
+        status = "silent_rebuild_audio"
+    elif wf["orig_rms"] < 1e-4 and wf["reb_rms"] < 1e-4:
+        status = "silent_both"
+    else:
+        status = "measured"
+
     return {
-        "status": "measured",
+        "status": status,
         "orig_lufs": round(ol, 2) if ol is not None else "not measured",
         "rebuild_lufs": round(rl, 2) if rl is not None else "not measured",
         "lufs_diff": round(rl - ol, 2) if (ol is not None and rl is not None) else "not measured",
+        "waveform_corr": wf["waveform_corr"] if status != "silent_both" else 1.0,
+        "best_lag_s": wf["best_lag_s"],
+        "best_lag_frames_30fps": round(wf["best_lag_s"] * 30.0, 2) if wf["best_lag_s"] is not None else None,
+        "speech_timing": speech,
+        "orig_rms": wf["orig_rms"],
+        "reb_rms": wf["reb_rms"],
         "mean_abs_db_diff": round(float(np.mean(abs_diffs)), 2) if abs_diffs else 0.0,
         "max_abs_db_diff": round(float(max(abs_diffs)), 2) if abs_diffs else 0.0,
         "missing_bursts": missing_bursts,
@@ -572,9 +706,10 @@ def _render_worst_strips_sheet(
     peak_col = n_cols // 2
     for mi, (wm, (s0, s1)) in enumerate(zip(moments, slices)):
         oy = pad + mi * (strip_h + pad)
+        reason_tag = f" fail={','.join(wm['failed_checks'])}" if wm.get("failed_checks") else ""
         dr.text(
             (pad, oy + 2),
-            f"#{mi + 1} WORST t={wm['t_s']:.2f}s (F{wm['frame_30fps']}) sim={wm['similarity_pct']:.1f}% band={wm['dominant_band']} (top=ORIG, bottom=REBUILD)",
+            f"#{mi + 1} WORST t={wm['t_s']:.2f}s (F{wm['frame_30fps']}) sim={wm['similarity_pct']:.1f}% band={wm['dominant_band']}{reason_tag} (top=ORIG, bottom=REBUILD)",
             fill=(255, 190, 90), font=fnt,
         )
         for col, (idx, off) in enumerate(zip(range(s0, s1), offsets)):
@@ -713,8 +848,13 @@ def render_compare_report_md(report: dict[str, Any]) -> str:
     ca = report["cut_alignment"]
     vd = report["visual_diff"]
     ad = report["audio_diff"]
-    lines = [
-        "# COMPARE-REPORT — ORIG vs REBUILD",
+    profile = str(report.get("profile") or "same_source")
+    lines: list[str] = []
+    if profile == "licensed_remake":
+        lines.append("> **NOTE (`licensed_remake`):** Pictures were NOT judged by the machine; manual eye review is required.")
+        lines.append("")
+    lines += [
+        f"# COMPARE-REPORT — ORIG vs REBUILD (`{profile}`)",
         "",
         "| Metric | Value |",
         "| --- | --- |",
@@ -734,17 +874,58 @@ def render_compare_report_md(report: dict[str, Any]) -> str:
         ck = qg["checks"]
         cut_floor_lbl = f"`>={fl['cut_match_pct']:.1f}%`" if qg["orig_cuts"] >= 3 else "`n/a (<3 cuts)`"
         lines += [
-            f"## Self-Audit Gate (Round {qg['round']}/{qg['max_rounds']})",
+            f"## Self-Audit Gate (Round {qg['round']}/{qg['max_rounds']}, `{qg.get('gate_version', 'legacy')}`, `{profile}`)",
             "| Metric | Value | Floor | Pass |",
             "| --- | --- | --- | --- |",
-            f"| `visual_similarity_pct` | `{qg['visual_similarity_pct']:.2f}%` (err `{qg['visual_error_pct']:.2f}%`) | `>={fl['visual_similarity_pct']:.2f}%` | `{'PASS' if ck['visual_similarity_pct'] else 'FAIL'}` |",
-            f"| `cut_match_pct` | `{qg['cut_match_pct']:.2f}%` (`{qg['matched_cuts']}/{qg['orig_cuts']}`) | {cut_floor_lbl} | `{'PASS' if ck['cut_match_pct'] else 'FAIL'}` |",
-            f"| `edge_corr` | `{qg['edge_corr']:.4f}` | `>={fl['edge_corr']:.2f}` | `{'PASS' if ck['edge_corr'] else 'FAIL'}` |",
-            f"| `worst_moment_min_sim_pct` | `{qg['worst_moment_min_sim_pct']:.2f}%` | `>={fl['worst_moment_min_sim_pct']:.2f}%` | `{'PASS' if ck['worst_moment_min_sim_pct'] else 'FAIL'}` |",
+            f"| `visual_similarity_pct` | `{qg['visual_similarity_pct']:.2f}%` (err `{qg['visual_error_pct']:.2f}%`) | `>={fl['visual_similarity_pct']:.2f}%` | `{'PASS' if ck['visual_similarity_pct'] else 'FAIL'}` |"
+            if "visual_similarity_pct" in ck
+            else f"| `visual_similarity_pct` *(info)* | `{qg['visual_similarity_pct']:.2f}%` | `info only` | `INFO` |",
+            f"| `cut_match_pct` (recall / prec) | `{qg['cut_match_pct']:.2f}%` / `{qg.get('cut_precision_pct', 100.0):.2f}%` (`{qg['matched_cuts']}/{qg['orig_cuts']}`, extra `{qg.get('extra_cuts', 0)}`) | {cut_floor_lbl} | `{'PASS' if ck['cut_match_pct'] else 'FAIL'}` |",
+        ]
+        if "edge_corr" in ck:
+            lines += [
+                f"| `edge_corr` | `{qg['edge_corr']:.4f}` | `>={fl['edge_corr']:.2f}` | `{'PASS' if ck['edge_corr'] else 'FAIL'}` |",
+                f"| `worst_moment_min_sim_pct` | `{qg['worst_moment_min_sim_pct']:.2f}%` | `>={fl['worst_moment_min_sim_pct']:.2f}%` | `{'PASS' if ck['worst_moment_min_sim_pct'] else 'FAIL'}` |",
+            ]
+        else:
+            lines += [
+                f"| `edge_corr` *(info)* | `{qg['edge_corr']:.4f}` | `info only` | `INFO` |",
+                f"| `worst_moment_min_sim_pct` *(info)* | `{qg['worst_moment_min_sim_pct']:.2f}%` | `info only` | `INFO` |",
+            ]
+        if "tile_ssim_mean" in qg:
+            tile_lbl = (
+                f"`{'PASS' if (ck['tile_ssim_mean'] and ck['tile_ssim_p10']) else 'FAIL'}`"
+                if "tile_ssim_mean" in ck else "`INFO`"
+            )
+            te_lbl = f"`{'PASS' if ck['tile_edge_corr'] else 'FAIL'}`" if "tile_edge_corr" in ck else "`INFO`"
+            audio_ok = all(ck.get(k, True) for k in ("audio_present", "audio_waveform", "audio_loudness", "audio_bursts", "speech_timing"))
+            lines += [
+                f"| `tile_ssim_mean` / `p10` | `{qg['tile_ssim_mean']:.4f}` / `{qg['tile_ssim_p10']:.4f}` | `>={fl['tile_ssim_mean']:.2f}` / `>={fl['tile_ssim_p10']:.2f}` | {tile_lbl} |",
+                f"| `tile_edge_corr` | `{qg['tile_edge_corr']:.4f}` | `>={fl['tile_edge_corr']:.2f}` | {te_lbl} |",
+                f"| `motion` (frozen / wrong / unmeasured) | `{qg['frozen_shots']}` / `{qg['wrong_motion_shots']}` / `{qg.get('unmeasured_motion_shots', 0)}` | `0 / 0 / 0` | `{'PASS' if (ck['motion_not_frozen'] and ck['motion_window'] and ck.get('motion_measured', True)) else 'FAIL'}` |",
+                f"| `text_regions` (missing / unmeasured) | `{qg['missing_text_shots']}` / `{qg.get('unmeasured_text_shots', 0)}` | `0 / 0` | `{'PASS' if ck['text_regions'] else 'FAIL'}` |",
+                f"| `audio` (`{qg['audio_status']}`, wf corr) | `{qg['waveform_corr']}` | `{'info only' if 'audio_waveform' not in ck else '>=' + format(fl['waveform_corr'], '.2f')}` | `{'PASS' if audio_ok else 'FAIL'}` |",
+                f"| `duration_diff_abs_s` | `{qg['duration_diff_abs_s']:.3f}s` | `<={fl['duration_diff_max_s']:.2f}s` | `{'PASS' if ck['duration_match'] else 'FAIL'}` |",
+            ]
+        lines += [
             f"",
-            f"- **gate_passed:** `{qg['gate_passed']}` · **next_action:** `{qg['next_action']}`",
+            f"- **gate_passed:** `{qg['gate_passed']}` · **failed_checks:** `{', '.join(qg.get('failed_checks') or []) or 'none'}` · **next_action:** `{qg['next_action']}`",
             "",
         ]
+    failed_shots = [sh for sh in vd["per_shot"] if sh.get("failed_checks")]
+    if failed_shots:
+        lines += [
+            "## Failed Shots & Checks",
+            "| Shot | Range | Sim % | Tile SSIM | Motion | Text | Failed Checks |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for sh in failed_shots:
+            lines.append(
+                f"| S{sh['shot']:02d} | `{sh['start_s']:.2f}-{sh['end_s']:.2f}s` | `{sh['similarity_pct']:.1f}%` | "
+                f"`{sh.get('tile_ssim_mean', 0):.3f}` | `{sh.get('motion_status', '-')}` | "
+                f"`{sh.get('text_status', '-')}` | `{','.join(sh['failed_checks'])}` |"
+            )
+        lines.append("")
     lines += [
         "## Sheets for Eye Inspection",
         "- `sheets/side_by_side_overview.jpg` — shot midpoints: `ORIG | REBUILD | ABS-DIFF HEATMAP` (with 10% left ruler)",
@@ -800,7 +981,10 @@ def compare_videos(
     skill_version: str = "",
     arm: str = "",
     skill_ab_csv: Path | None = None,
+    profile: str = "same_source",
 ) -> dict[str, Any]:
+    if profile not in vcc.VALID_PROFILES:
+        raise ValueError(f"unknown profile {profile!r}; expected one of {vcc.VALID_PROFILES}")
     out_dir.mkdir(parents=True, exist_ok=True)
     op = probe_video(orig)
     rp = probe_video(rebuild)
@@ -808,8 +992,9 @@ def compare_videos(
     stream_fps = float(op["fps"]) if (1.0 <= float(op["fps"]) <= 30.0) else 30.0
     preset_orig_cuts = _load_cuts_json(cuts_json, clip_id=orig.stem)
 
-    # Single lockstep two-pipe streaming pass (180x320 rgb24 float32 chunks, <120 MB RSS).
-    per_sample, det_o_cuts, det_r_cuts = _stream_pair_metrics(
+    # Single lockstep two-pipe streaming pass (180x320 rgb24 float32 chunks, <150 MB RSS).
+    # Same cut detector and settings run on BOTH orig and rebuild (preset cuts JSON only bounds shots).
+    per_sample, det_o_cuts, det_r_cuts, o_motion_grays, r_motion_grays = _stream_pair_metrics(
         orig,
         rebuild,
         stream_fps=stream_fps,
@@ -818,12 +1003,15 @@ def compare_videos(
         th=320,
         chunk_frames=64,
         detect_cuts=True,
+        profile=profile,
     )
     if not per_sample:
         raise RuntimeError(f"no frames streamed from {orig} / {rebuild}")
-    orig_cuts = preset_orig_cuts if preset_orig_cuts is not None else det_o_cuts
-    reb_cuts = det_r_cuts
-    cut_align = align_cuts(orig_cuts, reb_cuts, tol_s=0.5, ref_fps=30.0)
+    shot_bounds_cuts = preset_orig_cuts if preset_orig_cuts is not None else det_o_cuts
+    shot_bounds_source = "preset_cuts_json" if preset_orig_cuts is not None else "detected_orig_cuts"
+    cut_align = align_cuts(det_o_cuts, det_r_cuts, tol_s=0.5, ref_fps=30.0)
+    cut_align["detector"] = "stream_luma_diff_v1"
+    cut_align["shot_bounds_source"] = shot_bounds_source
 
     # Per-second aggregation
     by_sec: dict[int, list[dict[str, Any]]] = {}
@@ -846,46 +1034,158 @@ def compare_videos(
             "dominant_band": dom,
         })
 
-    # Per-shot aggregation using orig_cuts
-    bounds = [0.0, *sorted(c for c in orig_cuts if 0.0 < c < op["duration_s"]), op["duration_s"]] if op["duration_s"] > 0 else [0.0, 0.0]
+    # Per-shot aggregation using shot_bounds_cuts (preset cuts JSON only names/bounds shots)
+    bounds = [0.0, *sorted(c for c in shot_bounds_cuts if 0.0 < c < op["duration_s"]), op["duration_s"]] if op["duration_s"] > 0 else [0.0, 0.0]
     per_shot = []
+    frozen_shots = 0
+    wrong_motion_shots = 0
+    unmeasured_motion_shots = 0
+    missing_text_shots = 0
+    unmeasured_text_shots = 0
     for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
-        grp = [x for x in per_sample if s0 <= x["t_s"] < s1] or per_sample[:1]
-        up = float(np.mean([x["upper_diff"] for x in grp]))
-        md = float(np.mean([x["middle_diff"] for x in grp]))
-        lo = float(np.mean([x["lower_diff"] for x in grp]))
-        dom = max({"upper": up, "middle": md, "lower": lo}, key=lambda k: {"upper": up, "middle": md, "lower": lo}[k])
+        idxs = [k for k, x in enumerate(per_sample) if s0 <= x["t_s"] < s1]
+        grp = [per_sample[k] for k in idxs]
+        if grp:
+            up = float(np.mean([x["upper_diff"] for x in grp]))
+            md = float(np.mean([x["middle_diff"] for x in grp]))
+            lo = float(np.mean([x["lower_diff"] for x in grp]))
+            dom = max({"upper": up, "middle": md, "lower": lo}, key=lambda k: {"upper": up, "middle": md, "lower": lo}[k])
+            t_ssim_mean = float(np.mean([x["tile_ssim_mean"] for x in grp]))
+            t_ssim_p10 = float(np.percentile([x["tile_ssim_p10"] for x in grp], 10))
+            t_edge_mean = float(np.mean([x["tile_edge_corr"] for x in grp]))
+            c_tiles_mean = round(float(np.mean([x["content_tile_count"] for x in grp])), 1)
+            sim_pct = round(float(np.mean([x["similarity_pct"] for x in grp])), 2)
+            l1_m = round(float(np.mean([x["l1_diff"] for x in grp])), 4)
+        else:
+            up = md = lo = 0.0
+            dom = "not_measured"
+            t_ssim_mean = t_ssim_p10 = t_edge_mean = 0.0
+            c_tiles_mean = 0.0
+            sim_pct = 0.0
+            l1_m = 0.0
+
+        # Motion: if < 2 samples in shot, re-sample the shot window at stream_fps (never borrow frame 0).
+        if len(idxs) >= 2:
+            mot_ts = [per_sample[k]["t_s"] for k in idxs]
+            mot_o = [o_motion_grays[k] for k in idxs]
+            mot_r = [r_motion_grays[k] for k in idxs]
+        else:
+            mot_ts, mot_o, mot_r = _read_shot_window_grays(orig, rebuild, s0, s1, stream_fps=stream_fps)
+        mot = vcc.evaluate_shot_motion(mot_ts, mot_o, mot_r)
+
+        # Persistent text region check (ignore 1-frame transition flashes; not_measured fails).
+        text_checked = [x for x in grp if x.get("text_status") is not None]
+        if not text_checked or any(x.get("text_status") == "not_measured" for x in text_checked):
+            text_status = "not_measured"
+            text_orig_frames = 0
+            text_miss_frames = 0
+        else:
+            text_orig_frames = sum(1 for x in text_checked if (x["text_orig_boxes"] or 0) > 0)
+            text_miss_frames = sum(1 for x in text_checked if (x["text_missing_boxes"] or 0) > 0)
+            if text_orig_frames == 0:
+                text_status = "no_text"
+            elif text_miss_frames >= 2 or (len(text_checked) <= 2 and text_orig_frames == len(text_checked) and text_miss_frames >= 1):
+                text_status = "missing_text"
+            else:
+                text_status = "ok"
+
+        failed_checks: list[str] = []
+        if profile == "same_source" and c_tiles_mean > 0 and (
+            t_ssim_mean < vcc.FROZEN_FLOORS["tile_ssim_mean"]
+            or t_edge_mean < vcc.FROZEN_FLOORS["tile_edge_corr"]
+        ):
+            failed_checks.append("structure_tiles")
+        if mot.get("not_measured"):
+            failed_checks.append("motion_not_measured")
+            unmeasured_motion_shots += 1
+        elif mot["frozen"]:
+            failed_checks.append("motion_frozen")
+            frozen_shots += 1
+        elif mot.get("wrong_direction"):
+            failed_checks.append("motion_direction")
+            wrong_motion_shots += 1
+        elif mot.get("wrong_amount"):
+            failed_checks.append("motion_amount")
+            wrong_motion_shots += 1
+        elif mot["wrong_window"]:
+            failed_checks.append("motion_window")
+            wrong_motion_shots += 1
+        if text_status == "not_measured":
+            failed_checks.append("text_not_measured")
+            unmeasured_text_shots += 1
+        elif text_status == "missing_text":
+            failed_checks.append("text_missing")
+            missing_text_shots += 1
+
         per_shot.append({
             "shot": idx,
             "start_s": round(s0, 2),
             "end_s": round(s1, 2),
             "dur_s": round(s1 - s0, 2),
-            "l1_diff": round(float(np.mean([x["l1_diff"] for x in grp])), 4),
-            "similarity_pct": round(float(np.mean([x["similarity_pct"] for x in grp])), 2),
+            "l1_diff": l1_m,
+            "similarity_pct": sim_pct,
             "upper_diff": round(up, 4),
             "middle_diff": round(md, 4),
             "lower_diff": round(lo, 4),
             "dominant_band": dom,
+            "content_tile_count": c_tiles_mean,
+            "tile_ssim_mean": round(t_ssim_mean, 4),
+            "tile_ssim_p10": round(t_ssim_p10, 4),
+            "tile_edge_corr": round(t_edge_mean, 4),
+            "motion_status": mot["motion_status"],
+            "motion_fast_corr": mot["motion_fast_corr"],
+            "motion_slow_corr": mot["motion_slow_corr"],
+            "motion_best_lag_samples": mot.get("best_lag_samples", 0),
+            "orig_scale": mot.get("orig_scale"),
+            "reb_scale": mot.get("reb_scale"),
+            "orig_motion_peak": mot["orig_motion_peak"],
+            "reb_motion_peak": mot["reb_motion_peak"],
+            "text_status": text_status,
+            "text_frames_with_orig": text_orig_frames,
+            "text_frames_missing": text_miss_frames,
+            "failed_checks": failed_checks,
+            "shot_passed": not failed_checks,
         })
 
-    # Worst moments separated by >= 1.0 s
+    # Worst moments: failed structural/motion/text shots first (even at high colour sim), then pixel diff.
     worst: list[dict[str, Any]] = []
-    for cand in sorted(per_sample, key=lambda x: -x["l1_diff"]):
-        if cand["l1_diff"] <= 0.0:
-            break
-        if all(abs(cand["t_s"] - w["t_s"]) >= 1.0 for w in worst):
+    for sh in per_shot:
+        if not sh["failed_checks"]:
+            continue
+        t_mid = round(0.5 * (sh["start_s"] + sh["end_s"]), 3)
+        near = min(per_sample, key=lambda x: abs(x["t_s"] - t_mid))
+        if all(abs(near["t_s"] - w["t_s"]) >= 1.0 for w in worst):
             worst.append({
-                "t_s": cand["t_s"],
-                "frame_30fps": cand["frame_30fps"],
-                "l1_diff": round(cand["l1_diff"], 4),
-                "similarity_pct": round(cand["similarity_pct"], 2),
-                "upper_diff": round(cand["upper_diff"], 4),
-                "middle_diff": round(cand["middle_diff"], 4),
-                "lower_diff": round(cand["lower_diff"], 4),
-                "dominant_band": cand["dominant_band"],
+                "t_s": near["t_s"],
+                "frame_30fps": near["frame_30fps"],
+                "l1_diff": round(near["l1_diff"], 4),
+                "similarity_pct": round(near["similarity_pct"], 2),
+                "upper_diff": round(near["upper_diff"], 4),
+                "middle_diff": round(near["middle_diff"], 4),
+                "lower_diff": round(near["lower_diff"], 4),
+                "dominant_band": near["dominant_band"],
+                "failed_checks": list(sh["failed_checks"]),
             })
         if len(worst) >= max_worst:
             break
+    if len(worst) < max_worst:
+        for cand in sorted(per_sample, key=lambda x: -x["l1_diff"]):
+            if cand["l1_diff"] <= 0.0:
+                break
+            if all(abs(cand["t_s"] - w["t_s"]) >= 1.0 for w in worst):
+                worst.append({
+                    "t_s": cand["t_s"],
+                    "frame_30fps": cand["frame_30fps"],
+                    "l1_diff": round(cand["l1_diff"], 4),
+                    "similarity_pct": round(cand["similarity_pct"], 2),
+                    "upper_diff": round(cand["upper_diff"], 4),
+                    "middle_diff": round(cand["middle_diff"], 4),
+                    "lower_diff": round(cand["lower_diff"], 4),
+                    "dominant_band": cand["dominant_band"],
+                    "failed_checks": [],
+                })
+            if len(worst) >= max_worst:
+                break
 
     audio_diff = _compare_audio(orig, rebuild, op["has_audio"], rp["has_audio"])
 
@@ -923,21 +1223,43 @@ def compare_videos(
     lo_mean = float(np.mean([x["lower_diff"] for x in per_sample]))
     overall_sim = round(float(np.mean([x["similarity_pct"] for x in per_sample])), 2)
     overall_edge = round(float(np.mean([x["edge_corr"] for x in per_sample])), 4)
+    overall_tile_ssim = round(float(np.mean([x["tile_ssim_mean"] for x in per_sample])), 4)
+    overall_tile_p10 = round(float(np.percentile([x["tile_ssim_p10"] for x in per_sample], 10)), 4)
+    overall_tile_edge = round(float(np.mean([x["tile_edge_corr"] for x in per_sample])), 4)
     worst_sec_sim = round(min(x["similarity_pct"] for x in per_second), 2) if per_second else overall_sim
-    quality_gate = evaluate_quality_gate(
+    eff_clip_id = (clip_id or orig.stem).strip() or orig.stem
+    dur_diff_s = rp["duration_s"] - op["duration_s"]
+    quality_gate = vcc.evaluate_honest_gate(
+        profile=profile,
         visual_similarity_pct=overall_sim,
         orig_cuts=int(cut_align["orig_count"]),
+        reb_cuts=int(cut_align["rebuild_count"]),
         matched_cuts=int(cut_align["matched_count"]),
         edge_corr=overall_edge,
         worst_moment_min_sim_pct=worst_sec_sim,
+        tile_ssim_mean=overall_tile_ssim,
+        tile_ssim_p10=overall_tile_p10,
+        tile_edge_corr=overall_tile_edge,
+        frozen_shots=frozen_shots,
+        wrong_motion_shots=wrong_motion_shots,
+        unmeasured_motion_shots=unmeasured_motion_shots,
+        missing_text_shots=missing_text_shots,
+        unmeasured_text_shots=unmeasured_text_shots,
+        audio_status=str(audio_diff.get("status") or "not_present_both"),
+        waveform_corr=audio_diff.get("waveform_corr"),
+        lufs_diff=audio_diff.get("lufs_diff"),
+        missing_bursts=len(audio_diff.get("missing_bursts") or []),
+        extra_bursts=len(audio_diff.get("extra_bursts") or []),
+        speech_timing=audio_diff.get("speech_timing"),
+        duration_diff_s=dur_diff_s,
         round_num=round_num,
         max_rounds=max_rounds,
         target_similarity=target_similarity,
     )
-    eff_clip_id = (clip_id or orig.stem).strip() or orig.stem
-    dur_diff_s = rp["duration_s"] - op["duration_s"]
     report: dict[str, Any] = {
         "schema_version": "r2.compare.v1",
+        "gate_version": vcc.GATE_VERSION,
+        "profile": profile,
         "clip_id": eff_clip_id,
         "channel": channel,
         "orig_probe": op,
@@ -952,6 +1274,9 @@ def compare_videos(
             "overall_similarity_pct": overall_sim,
             "overall_luma_corr": round(float(np.mean([x["luma_corr"] for x in per_sample])), 4),
             "overall_edge_corr": overall_edge,
+            "tile_ssim_mean": overall_tile_ssim,
+            "tile_ssim_p10": overall_tile_p10,
+            "tile_edge_corr": overall_tile_edge,
             "band_similarity_pct": {
                 "upper": round(100.0 * (1.0 - up_mean), 2),
                 "middle": round(100.0 * (1.0 - md_mean), 2),
@@ -1001,6 +1326,8 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--skill-version", default="")
     ap.add_argument("--arm", default="")
     ap.add_argument("--skill-ab-csv", type=Path, default=None)
+    ap.add_argument("--profile", choices=vcc.VALID_PROFILES, default="same_source",
+                    help="Comparison profile: same_source (default) or licensed_remake")
     args = ap.parse_args(argv)
     rep = compare_videos(
         args.orig, args.rebuild, args.out,
@@ -1018,13 +1345,21 @@ def _cli(argv: list[str] | None = None) -> int:
         skill_version=args.skill_version,
         arm=args.arm,
         skill_ab_csv=args.skill_ab_csv,
+        profile=args.profile,
     )
     print(json.dumps({
+        "gate_version": rep["gate_version"],
+        "profile": rep["profile"],
         "overall_similarity_pct": rep["visual_diff"]["overall_similarity_pct"],
         "band_similarity_pct": rep["visual_diff"]["band_similarity_pct"],
+        "tile_ssim_mean": rep["visual_diff"]["tile_ssim_mean"],
+        "tile_ssim_p10": rep["visual_diff"]["tile_ssim_p10"],
+        "tile_edge_corr": rep["visual_diff"]["tile_edge_corr"],
         "cut_median_offset_frames": rep["cut_alignment"]["median_offset_frames"],
         "missing_audio_bursts": len(rep["audio_diff"]["missing_bursts"]),
+        "waveform_corr": rep["audio_diff"]["waveform_corr"],
         "gate_passed": rep["quality_gate"]["gate_passed"],
+        "failed_checks": rep["quality_gate"]["failed_checks"],
         "next_action": rep["quality_gate"]["next_action"],
         "out": str(args.out),
     }))

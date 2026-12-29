@@ -1,0 +1,952 @@
+"""Independent honest video-comparison checks (VIDEO-283133 V1, v2.honest.2).
+
+All checks are pure numpy (+ optional cv2 for text boxes & scale tracking),
+float32, single-threaded, offline CPU ($0). Zero averaging across checks can
+hide a single failing check, and any check that could not be measured fails.
+"""
+from __future__ import annotations
+
+import math
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+GATE_VERSION = "v2.honest.2"
+VALID_PROFILES: tuple[str, ...] = ("same_source", "licensed_remake")
+
+# Frozen floors (v2.honest.2, frozen BEFORE running on real clips V14 and #114 R1).
+FROZEN_FLOORS: dict[str, float] = {
+    "visual_similarity_pct": 95.0,
+    "cut_match_pct": 80.0,
+    "cut_precision_pct": 80.0,
+    "edge_corr": 0.55,
+    "worst_moment_min_sim_pct": 75.0,
+    "tile_ssim_mean": 0.72,
+    "tile_ssim_p10": 0.45,
+    "tile_edge_corr": 0.55,
+    "motion_corr": 0.40,
+    "motion_energy_min_ratio": 0.50,
+    "motion_energy_max_ratio": 1.80,
+    "motion_lag_tol_samples": 1.0,
+    "motion_direction_min_scale_delta": 0.015,
+    "motion_scale_min_ratio": 0.50,
+    "motion_scale_max_ratio": 1.80,
+    "text_box_center_shift_max": 0.08,
+    "text_box_size_min_ratio": 0.75,
+    "text_box_size_max_ratio": 1.33,
+    "waveform_corr": 0.50,
+    "lufs_diff_max_abs": 3.0,
+    "speech_timing_tol_s": 0.50,
+    "speech_overlap_min": 0.80,
+    "duration_diff_max_s": 0.25,
+}
+
+# Tile grid & thresholds
+TILE_ROWS = 10
+TILE_COLS = 6
+CONTENT_EDGE_THRESH = 4.0
+CONTENT_STD_THRESH = 8.0
+
+# Motion thresholds (0-255 uint8 gray scale)
+FAST_MOTION_TILE_THRESH = 1.5
+FAST_MOTION_PEAK_MIN = 3.0
+SLOW_MOTION_TILE_THRESH = 2.0
+SLOW_MOTION_PEAK_MIN = 3.5
+EXTRA_MOTION_PEAK_MIN = 8.0
+
+# Text region detection & missing thresholds
+TEXT_GX_THRESH = 24.0
+TEXT_STROKE_MIN_RATIO = 0.45
+TEXT_EDGE_MIN_CORR = 0.35
+
+# Speech activity threshold for licensed_remake
+SPEECH_RMS_DB_THRESH = -40.0
+
+
+def safe_pearson(a: np.ndarray, b: np.ndarray) -> float:
+    """Fast float32 Pearson correlation (zero float64 promotion)."""
+    af = a.astype(np.float32, copy=False).ravel()
+    bf = b.astype(np.float32, copy=False).ravel()
+    if af.size < 2:
+        return 1.0
+    ma = float(af.mean())
+    mb = float(bf.mean())
+    da = af - ma
+    db = bf - mb
+    va = float(np.dot(da, da))
+    vb = float(np.dot(db, db))
+    n = float(af.size)
+    sa = math.sqrt(max(0.0, va / n))
+    sb = math.sqrt(max(0.0, vb / n))
+    if sa < 1e-5 and sb < 1e-5:
+        return 1.0 if abs(ma - mb) < 1.0 else 0.0
+    if sa < 1e-5 or sb < 1e-5:
+        return 0.0
+    denom = math.sqrt(va * vb)
+    return float(np.clip(float(np.dot(da, db)) / denom, -1.0, 1.0)) if denom > 0.0 else 0.0
+
+
+def tile_ssim(a: np.ndarray, b: np.ndarray) -> float:
+    """Global-window SSIM for one tile (0-255 float32 arrays, range [-1, 1])."""
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    af = a.astype(np.float32, copy=False)
+    bf = b.astype(np.float32, copy=False)
+    ma = float(af.mean())
+    mb = float(bf.mean())
+    da = af - ma
+    db = bf - mb
+    va = float(np.mean(da * da))
+    vb = float(np.mean(db * db))
+    cov = float(np.mean(da * db))
+    num = (2.0 * ma * mb + c1) * (2.0 * cov + c2)
+    den = (ma * ma + mb * mb + c1) * (va + vb + c2)
+    if den <= 0.0:
+        return 1.0
+    return float(np.clip(num / den, -1.0, 1.0))
+
+
+def _edge_mag(gray: np.ndarray) -> np.ndarray:
+    gx = np.abs(gray[:, 1:] - gray[:, :-1])[:-1, :]
+    gy = np.abs(gray[1:, :] - gray[:-1, :])[:, :-1]
+    return gx + gy
+
+
+def content_tile_structure(
+    orig_gray: np.ndarray,
+    reb_gray: np.ndarray,
+    *,
+    rows: int = TILE_ROWS,
+    cols: int = TILE_COLS,
+) -> dict[str, Any]:
+    """Compare SSIM and edge magnitude correlation on tiles that hold content in ORIG."""
+    h, w = orig_gray.shape[:2]
+    ys = np.linspace(0, h, rows + 1, dtype=int)
+    xs = np.linspace(0, w, cols + 1, dtype=int)
+    ssims: list[float] = []
+    edges: list[float] = []
+    for r in range(rows):
+        y0, y1 = int(ys[r]), int(ys[r + 1])
+        if y1 - y0 < 4:
+            continue
+        for c in range(cols):
+            x0, x1 = int(xs[c]), int(xs[c + 1])
+            if x1 - x0 < 4:
+                continue
+            ot = orig_gray[y0:y1, x0:x1]
+            rt = reb_gray[y0:y1, x0:x1]
+            oe = _edge_mag(ot)
+            o_std = float(ot.std())
+            o_edge_mean = float(oe.mean())
+            if o_std < CONTENT_STD_THRESH and o_edge_mean < CONTENT_EDGE_THRESH:
+                continue
+            re_ = _edge_mag(rt)
+            ssims.append(tile_ssim(ot, rt))
+            edges.append(safe_pearson(oe, re_))
+    if not ssims:
+        flat_ok = float(np.mean(np.abs(orig_gray - reb_gray))) < 8.0
+        val = 1.0 if flat_ok else 0.0
+        return {
+            "content_tile_count": 0,
+            "tile_ssim_mean": val,
+            "tile_ssim_p10": val,
+            "tile_edge_corr": val,
+        }
+    return {
+        "content_tile_count": len(ssims),
+        "tile_ssim_mean": float(np.mean(ssims)),
+        "tile_ssim_p10": float(np.percentile(ssims, 10)),
+        "tile_edge_corr": float(np.mean(edges)),
+    }
+
+
+def _import_cv2() -> Any | None:
+    try:
+        import cv2
+
+        if cv2 is None:
+            return None
+        cv2.setNumThreads(1)
+        return cv2
+    except Exception:
+        return None
+
+
+def detect_text_boxes(
+    orig_gray: np.ndarray,
+    *,
+    gx_thresh: float = TEXT_GX_THRESH,
+) -> tuple[list[tuple[int, int, int, int]] | None, str]:
+    """Detect horizontal high-contrast stroke bands (text-like boxes).
+
+    Returns (boxes, status) where status is 'ok' or 'not_measured' (when cv2 is missing).
+    """
+    h, w = orig_gray.shape[:2]
+    if h < 20 or w < 20:
+        return [], "ok"
+    cv2 = _import_cv2()
+    if cv2 is None:
+        return None, "not_measured"
+
+    gx = np.abs(orig_gray[:, 1:] - orig_gray[:, :-1])
+    gx_pad = np.zeros_like(orig_gray, dtype=np.uint8)
+    gx_pad[:, :-1] = (gx >= gx_thresh).astype(np.uint8) * 255
+
+    kernel_h = max(7, w // 20)
+    kernel_v = 3
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (kernel_h, kernel_v))
+    closed = cv2.morphologyEx(gx_pad, cv2.MORPH_CLOSE, k)
+    n_lbl, _labels, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+    boxes: list[tuple[int, int, int, int]] = []
+    for i in range(1, n_lbl):
+        bx, by, bw, bh, area = (int(stats[i, j]) for j in range(5))
+        if bw < max(16, int(w * 0.12)) or bh < 5 or bh > int(h * 0.16):
+            continue
+        if bw / max(1, bh) < 1.5:
+            continue
+        fill = area / max(1, bw * bh)
+        if fill < 0.30:
+            continue
+        patch_gx = gx[by : by + bh, bx : min(bx + bw, gx.shape[1])]
+        if patch_gx.size == 0 or float(patch_gx.mean()) < 10.0:
+            continue
+        patch_luma = orig_gray[by : by + bh, bx : bx + bw]
+        if float(patch_luma.std()) < 18.0:
+            continue
+        boxes.append((bx, by, bw, bh))
+    return boxes, "ok"
+
+
+def check_text_regions_frame(
+    orig_gray: np.ndarray,
+    reb_gray: np.ndarray,
+    *,
+    profile: str = "same_source",
+) -> dict[str, Any]:
+    """Check text regions on one frame.
+
+    - same_source: checks stroke & edge preservation inside every ORIG text box.
+    - licensed_remake: checks place and size of detected REBUILD boxes against ORIG boxes
+      (never compares stroke identity).
+    - Missing cv2 returns status='not_measured' (never silently passes).
+    """
+    o_boxes, status = detect_text_boxes(orig_gray)
+    if status != "ok" or o_boxes is None:
+        return {
+            "status": "not_measured",
+            "reason": "cv2_unavailable",
+            "orig_boxes": None,
+            "missing_boxes": None,
+            "missing_regions": [],
+        }
+    if not o_boxes:
+        return {"status": "ok", "orig_boxes": 0, "missing_boxes": 0, "missing_regions": []}
+
+    if profile == "licensed_remake":
+        r_boxes, r_status = detect_text_boxes(reb_gray)
+        if r_status != "ok" or r_boxes is None:
+            return {
+                "status": "not_measured",
+                "reason": "cv2_unavailable",
+                "orig_boxes": None,
+                "missing_boxes": None,
+                "missing_regions": [],
+            }
+        fh, fw = orig_gray.shape[:2]
+        shift_max = FROZEN_FLOORS["text_box_center_shift_max"]
+        size_min = FROZEN_FLOORS["text_box_size_min_ratio"]
+        size_max = FROZEN_FLOORS["text_box_size_max_ratio"]
+        missing: list[dict[str, Any]] = []
+        used: set[int] = set()
+        for (ox, oy, ow, oh) in o_boxes:
+            ocx = (ox + 0.5 * ow) / max(1, fw)
+            ocy = (oy + 0.5 * oh) / max(1, fh)
+            best_j = -1
+            best_dist = 999.0
+            for j, (rx, ry, rw, rh) in enumerate(r_boxes):
+                if j in used:
+                    continue
+                rcx = (rx + 0.5 * rw) / max(1, fw)
+                rcy = (ry + 0.5 * rh) / max(1, fh)
+                dx = abs(rcx - ocx)
+                dy = abs(rcy - ocy)
+                wr = rw / max(1.0, float(ow))
+                hr = rh / max(1.0, float(oh))
+                if dx <= shift_max and dy <= shift_max and size_min <= wr <= size_max and size_min <= hr <= size_max:
+                    dist = math.hypot(dx, dy)
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_j = j
+            if best_j >= 0:
+                used.add(best_j)
+            else:
+                missing.append({"box": [ox, oy, ow, oh], "reason": "box_missing_or_layout_mismatch"})
+        return {
+            "status": "ok",
+            "orig_boxes": len(o_boxes),
+            "missing_boxes": len(missing),
+            "missing_regions": missing,
+        }
+
+    missing = []
+    for (bx, by, bw, bh) in o_boxes:
+        og = orig_gray[by : by + bh, bx : bx + bw]
+        rg = reb_gray[by : by + bh, bx : bx + bw]
+        if og.shape[0] < 3 or og.shape[1] < 3:
+            continue
+        ogx = np.abs(og[:, 1:] - og[:, :-1])
+        rgx = np.abs(rg[:, 1:] - rg[:, :-1])
+        o_stroke = float(ogx.mean())
+        r_stroke = float(rgx.mean())
+        stroke_ratio = r_stroke / max(o_stroke, 1.0)
+        oe = _edge_mag(og)
+        re_ = _edge_mag(rg)
+        ec = safe_pearson(oe, re_)
+        if stroke_ratio < TEXT_STROKE_MIN_RATIO or ec < TEXT_EDGE_MIN_CORR:
+            missing.append({
+                "box": [bx, by, bw, bh],
+                "stroke_ratio": round(stroke_ratio, 3),
+                "edge_corr": round(ec, 3),
+            })
+    return {
+        "status": "ok",
+        "orig_boxes": len(o_boxes),
+        "missing_boxes": len(missing),
+        "missing_regions": missing,
+    }
+
+
+def _tile_diff_map(a: np.ndarray, b: np.ndarray, rows: int = TILE_ROWS, cols: int = TILE_COLS) -> np.ndarray:
+    """Mean abs difference per tile, shape (rows, cols)."""
+    diff = np.abs(a.astype(np.float32) - b.astype(np.float32))
+    h, w = diff.shape
+    rh = max(1, h // rows)
+    cw = max(1, w // cols)
+    cropped = diff[: rh * rows, : cw * cols]
+    return cropped.reshape(rows, rh, cols, cw).mean(axis=(1, 3))
+
+
+def estimate_scale_change(gray_start: np.ndarray, gray_end: np.ndarray) -> float | None:
+    """Estimate isotropic zoom scale from gray_start -> gray_end (1.06 = 6% push-in).
+
+    Masks out static overlays / detected text boxes so fixed captions or logos
+    cannot anchor the estimated scale to 1.000. Works independently on each video
+    so licensed_remake with a different photo still measures true zoom amount
+    and direction. Returns None when untrackable.
+    """
+    cv2 = _import_cv2()
+    if cv2 is None:
+        return None
+    a = gray_start.astype(np.float32)
+    b = gray_end.astype(np.float32)
+    if float(a.std()) < 6.0 or float(b.std()) < 6.0:
+        return None
+    h, w = a.shape[:2]
+    cy, cx = h * 0.5, w * 0.5
+    y0, y1 = int(h * 0.19), int(h * 0.81)
+    x0, x1 = int(w * 0.19), int(w * 0.81)
+    if y1 - y0 < 16 or x1 - x0 < 16:
+        return None
+
+    # Build a mask excluding static overlays (text banners, logos, watermarks).
+    mask = np.ones((h, w), dtype=bool)
+    t_boxes, t_st = detect_text_boxes(a)
+    if t_st == "ok" and t_boxes:
+        for (bx, by, bw, bh) in t_boxes:
+            mask[max(0, by - 4) : min(h, by + bh + 4), max(0, bx - 4) : min(w, bx + bw + 4)] = False
+    t_boxes_end, t_st_end = detect_text_boxes(b)
+    if t_st_end == "ok" and t_boxes_end:
+        for (bx, by, bw, bh) in t_boxes_end:
+            mask[max(0, by - 4) : min(h, by + bh + 4), max(0, bx - 4) : min(w, bx + bw + 4)] = False
+    crop_mask = mask[y0:y1, x0:x1]
+    moving_mask = (np.abs(b[y0:y1, x0:x1] - a[y0:y1, x0:x1]) >= 1.5) & crop_mask
+    if int(moving_mask.sum()) >= int(0.20 * crop_mask.size):
+        use_mask = moving_mask
+    elif int(crop_mask.sum()) >= int(0.25 * crop_mask.size):
+        use_mask = crop_mask
+    else:
+        use_mask = np.ones_like(crop_mask, dtype=bool)
+
+    ref = b[y0:y1, x0:x1][use_mask]
+    if ref.size < 32 or float(ref.std()) < 4.0:
+        return None
+    best_s = 1.0
+    best_score = -2.0
+    for s in np.linspace(0.86, 1.16, 16):
+        M = cv2.getRotationMatrix2D((cx, cy), 0.0, float(s))
+        warped = cv2.warpAffine(a, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        sc = safe_pearson(warped[y0:y1, x0:x1][use_mask], ref)
+        if sc > best_score:
+            best_score = sc
+            best_s = float(s)
+    lo, hi = max(0.84, best_s - 0.02), min(1.18, best_s + 0.02)
+    for s in np.linspace(lo, hi, 9):
+        M = cv2.getRotationMatrix2D((cx, cy), 0.0, float(s))
+        warped = cv2.warpAffine(a, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        sc = safe_pearson(warped[y0:y1, x0:x1][use_mask], ref)
+        if sc > best_score:
+            best_score = sc
+            best_s = float(s)
+    if best_score < 0.65:
+        return None
+    return round(best_s, 4)
+
+
+def _eval_motion_pairs(
+    orig_pairs: list[np.ndarray],
+    reb_pairs: list[np.ndarray],
+    *,
+    tile_thresh: float,
+    peak_min: float,
+    lag_tol: int = 1,
+) -> dict[str, Any]:
+    if not orig_pairs:
+        return {
+            "active": False,
+            "orig_peak": 0.0,
+            "reb_peak": 0.0,
+            "energy_ratio": 1.0,
+            "motion_corr": 1.0,
+            "best_lag_samples": 0,
+            "frozen": False,
+            "wrong_amount": False,
+            "wrong_window": False,
+        }
+    o_arr = np.stack(orig_pairs, axis=0)
+    r_arr = np.stack(reb_pairs, axis=0)
+    orig_peak = float(o_arr.max())
+    reb_peak = float(r_arr.max())
+    orig_active_mask = o_arr >= tile_thresh
+    reb_active_mask = r_arr >= tile_thresh
+
+    orig_active = bool(orig_peak >= peak_min and orig_active_mask.any())
+    if not orig_active:
+        extra = bool(reb_peak >= EXTRA_MOTION_PEAK_MIN and reb_active_mask.any())
+        return {
+            "active": False,
+            "orig_peak": round(orig_peak, 3),
+            "reb_peak": round(reb_peak, 3),
+            "energy_ratio": 1.0 if not extra else 0.0,
+            "motion_corr": 0.0 if extra else 1.0,
+            "best_lag_samples": 0,
+            "frozen": False,
+            "wrong_amount": False,
+            "wrong_window": extra,
+        }
+
+    o_energy = float(o_arr[orig_active_mask].sum())
+    r_total_energy = float(r_arr[reb_active_mask].sum()) if reb_active_mask.any() else 0.0
+    total_energy_ratio = r_total_energy / max(o_energy, 1e-5)
+
+    # Frozen: original moves clearly, rebuild shows almost no motion anywhere.
+    if total_energy_ratio < 0.25:
+        return {
+            "active": True,
+            "orig_peak": round(orig_peak, 3),
+            "reb_peak": round(reb_peak, 3),
+            "energy_ratio": round(total_energy_ratio, 3),
+            "motion_corr": 0.0,
+            "best_lag_samples": 0,
+            "frozen": True,
+            "wrong_amount": False,
+            "wrong_window": False,
+        }
+
+    # Best spatial+temporal correlation within +/-lag_tol samples (1-frame jitter must not fail).
+    k = o_arr.shape[0]
+    max_lag = min(int(lag_tol), max(0, k - 1))
+    best_corr = -2.0
+    best_lag = 0
+    for lag in range(-max_lag, max_lag + 1):
+        if lag == 0:
+            os_, rs_ = o_arr, r_arr
+        elif lag > 0:
+            os_, rs_ = o_arr[:-lag], r_arr[lag:]
+        else:
+            os_, rs_ = o_arr[-lag:], r_arr[: k + lag]
+        mask = (os_ >= tile_thresh) | (rs_ >= tile_thresh)
+        ov = os_[mask]
+        rv = rs_[mask]
+        c = (1.0 if total_energy_ratio >= FROZEN_FLOORS["motion_energy_min_ratio"] else 0.0) if ov.size < 2 else safe_pearson(ov, rv)
+        if c > best_corr:
+            best_corr = c
+            best_lag = lag
+
+    wrong_amount = bool(
+        total_energy_ratio < FROZEN_FLOORS["motion_energy_min_ratio"]
+        or total_energy_ratio > FROZEN_FLOORS["motion_energy_max_ratio"]
+    )
+    wrong_window = bool(best_corr < FROZEN_FLOORS["motion_corr"])
+    return {
+        "active": True,
+        "orig_peak": round(orig_peak, 3),
+        "reb_peak": round(reb_peak, 3),
+        "energy_ratio": round(total_energy_ratio, 3),
+        "motion_corr": round(best_corr, 3),
+        "best_lag_samples": best_lag,
+        "frozen": False,
+        "wrong_amount": wrong_amount,
+        "wrong_window": wrong_window,
+    }
+
+
+def evaluate_shot_motion(
+    ts_list: list[float],
+    o_grays: list[np.ndarray],
+    r_grays: list[np.ndarray],
+) -> dict[str, Any]:
+    """Evaluate fast (step ~0.1-0.2s), slow/drift (lag ~1.0s + start-vs-end), amount, and zoom direction."""
+    n = len(ts_list)
+    if n < 2:
+        return {
+            "motion_status": "not_measured",
+            "motion_fast_corr": None,
+            "motion_slow_corr": None,
+            "orig_motion_peak": 0.0,
+            "reb_motion_peak": 0.0,
+            "orig_scale": None,
+            "reb_scale": None,
+            "best_lag_samples": 0,
+            "frozen": False,
+            "wrong_amount": False,
+            "wrong_direction": False,
+            "wrong_window": False,
+            "not_measured": True,
+            "fast_active": False,
+            "slow_active": False,
+        }
+
+    o_fast: list[np.ndarray] = []
+    r_fast: list[np.ndarray] = []
+    for i in range(n - 1):
+        dt = ts_list[i + 1] - ts_list[i]
+        if 0.02 <= dt <= 0.35:
+            o_fast.append(_tile_diff_map(o_grays[i], o_grays[i + 1]))
+            r_fast.append(_tile_diff_map(r_grays[i], r_grays[i + 1]))
+
+    o_slow: list[np.ndarray] = []
+    r_slow: list[np.ndarray] = []
+    for i in range(n - 1):
+        target = ts_list[i] + 1.0
+        best_j = -1
+        best_err = 0.45
+        for j in range(i + 1, n):
+            dt = ts_list[j] - ts_list[i]
+            if dt < 0.6:
+                continue
+            if dt > 1.6:
+                break
+            err = abs(ts_list[j] - target)
+            if err < best_err:
+                best_err = err
+                best_j = j
+        if best_j > i:
+            o_slow.append(_tile_diff_map(o_grays[i], o_grays[best_j]))
+            r_slow.append(_tile_diff_map(r_grays[i], r_grays[best_j]))
+    if (ts_list[-1] - ts_list[0]) >= 1.5:
+        o_slow.append(_tile_diff_map(o_grays[0], o_grays[-1]))
+        r_slow.append(_tile_diff_map(r_grays[0], r_grays[-1]))
+
+    lag_tol = int(FROZEN_FLOORS["motion_lag_tol_samples"])
+    fast = _eval_motion_pairs(o_fast, r_fast, tile_thresh=FAST_MOTION_TILE_THRESH, peak_min=FAST_MOTION_PEAK_MIN, lag_tol=lag_tol)
+    slow = _eval_motion_pairs(o_slow, r_slow, tile_thresh=SLOW_MOTION_TILE_THRESH, peak_min=SLOW_MOTION_PEAK_MIN, lag_tol=lag_tol)
+
+    # Zoom amount & direction via independent scale estimation (start -> end).
+    orig_scale = estimate_scale_change(o_grays[0], o_grays[-1]) if (ts_list[-1] - ts_list[0]) >= 0.8 else None
+    reb_scale = estimate_scale_change(r_grays[0], r_grays[-1]) if (ts_list[-1] - ts_list[0]) >= 0.8 else None
+    wrong_direction = False
+    wrong_amount_scale = False
+    min_delta = FROZEN_FLOORS["motion_direction_min_scale_delta"]
+    if orig_scale is not None and reb_scale is not None:
+        od = orig_scale - 1.0
+        rd = reb_scale - 1.0
+        if abs(od) >= min_delta:
+            # Opposite sign or collapsed to static
+            if od * rd <= 0.0 and abs(rd) >= min_delta * 0.5:
+                wrong_direction = True
+            else:
+                ratio = rd / od
+                if ratio < FROZEN_FLOORS["motion_scale_min_ratio"] or ratio > FROZEN_FLOORS["motion_scale_max_ratio"]:
+                    wrong_amount_scale = True
+
+    reb_moved_scale = bool(reb_scale is not None and abs(reb_scale - 1.0) >= min_delta)
+    frozen = bool((fast["frozen"] or slow["frozen"]) and not (wrong_amount_scale and reb_moved_scale))
+    wrong_amount = bool(fast["wrong_amount"] or slow["wrong_amount"] or wrong_amount_scale)
+    wrong_window = bool(fast["wrong_window"] or slow["wrong_window"])
+    if frozen:
+        status = "frozen"
+    elif wrong_direction:
+        status = "wrong_direction"
+    elif wrong_amount:
+        status = "wrong_amount"
+    elif wrong_window:
+        status = "wrong_window"
+    elif fast["active"] or slow["active"]:
+        status = "ok"
+    else:
+        status = "static_both"
+
+    best_lag = fast["best_lag_samples"] if fast["active"] else slow["best_lag_samples"]
+    return {
+        "motion_status": status,
+        "motion_fast_corr": fast["motion_corr"],
+        "motion_slow_corr": slow["motion_corr"],
+        "orig_motion_peak": round(max(fast["orig_peak"], slow["orig_peak"]), 3),
+        "reb_motion_peak": round(max(fast["reb_peak"], slow["reb_peak"]), 3),
+        "orig_scale": orig_scale,
+        "reb_scale": reb_scale,
+        "best_lag_samples": best_lag,
+        "frozen": frozen,
+        "wrong_amount": wrong_amount,
+        "wrong_direction": wrong_direction,
+        "wrong_window": wrong_window,
+        "not_measured": False,
+        "fast_active": fast["active"],
+        "slow_active": slow["active"],
+        "fast": fast,
+        "slow": slow,
+    }
+
+
+def extract_pcm_mono_checked(video: Path, *, sample_rate: int = 8000) -> tuple[np.ndarray, bool, str]:
+    """Decode mono float32 PCM using ffmpeg -threads 1, reporting decode success explicitly."""
+    res = subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-filter_threads", "1",
+            "-protocol_whitelist", "file,pipe", "-i", str(video),
+            "-vn", "-ac", "1", "-ar", str(sample_rate), "-f", "s16le", "-",
+        ],
+        capture_output=True, check=False,
+    )
+    if res.returncode != 0:
+        return np.zeros(0, dtype=np.float32), False, f"ffmpeg_rc_{res.returncode}"
+    raw = res.stdout or b""
+    if len(raw) < 2:
+        return np.zeros(0, dtype=np.float32), False, "ffmpeg_empty_pcm"
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0, True, ""
+
+
+def extract_pcm_mono(video: Path, *, sample_rate: int = 8000) -> np.ndarray:
+    pcm, ok, _ = extract_pcm_mono_checked(video, sample_rate=sample_rate)
+    return pcm if ok else np.zeros(0, dtype=np.float32)
+
+
+def waveform_best_corr(
+    orig_pcm: np.ndarray,
+    reb_pcm: np.ndarray,
+    *,
+    sample_rate: int = 8000,
+    max_lag_s: float = 2.0,
+) -> dict[str, Any]:
+    """FFT normalized waveform cross-correlation within +/-max_lag_s.
+
+    Empty inputs return status='not_measured' and waveform_corr=None (never 1.0).
+    """
+    no = int(orig_pcm.size)
+    nr = int(reb_pcm.size)
+    if no < 16 or nr < 16:
+        return {
+            "status": "not_measured",
+            "waveform_corr": None,
+            "best_lag_s": None,
+            "orig_rms": None,
+            "reb_rms": None,
+        }
+    orig_rms = float(np.sqrt(np.mean(orig_pcm * orig_pcm)))
+    reb_rms = float(np.sqrt(np.mean(reb_pcm * reb_pcm)))
+    if orig_rms < 1e-4 or reb_rms < 1e-4:
+        return {
+            "status": "silent",
+            "waveform_corr": 0.0,
+            "best_lag_s": 0.0,
+            "orig_rms": round(orig_rms, 6),
+            "reb_rms": round(reb_rms, 6),
+        }
+
+    a = orig_pcm - float(orig_pcm.mean())
+    b = reb_pcm - float(reb_pcm.mean())
+    norm_denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if norm_denom <= 1e-9:
+        return {
+            "status": "silent",
+            "waveform_corr": 0.0,
+            "best_lag_s": 0.0,
+            "orig_rms": round(orig_rms, 6),
+            "reb_rms": round(reb_rms, 6),
+        }
+
+    n_fft = 1 << int(math.ceil(math.log2(no + nr - 1)))
+    fa = np.fft.rfft(a, n=n_fft)
+    fb = np.fft.rfft(b, n=n_fft)
+    cc = np.fft.irfft(fb * np.conj(fa), n=n_fft)
+
+    max_lag = min(int(round(max_lag_s * sample_rate)), max(no, nr) - 1)
+    pos = cc[: max_lag + 1]
+    neg = cc[n_fft - max_lag :] if max_lag > 0 else np.zeros(0, dtype=cc.dtype)
+    best_pos_i = int(np.argmax(pos))
+    best_pos_v = float(pos[best_pos_i])
+    if neg.size > 0:
+        best_neg_i = int(np.argmax(neg))
+        best_neg_v = float(neg[best_neg_i])
+        if best_neg_v > best_pos_v:
+            best_v = best_neg_v
+            best_lag = best_neg_i - max_lag
+        else:
+            best_v = best_pos_v
+            best_lag = best_pos_i
+    else:
+        best_v = best_pos_v
+        best_lag = best_pos_i
+
+    corr = float(np.clip(best_v / norm_denom, -1.0, 1.0))
+    return {
+        "status": "measured",
+        "waveform_corr": round(corr, 4),
+        "best_lag_s": round(best_lag / float(sample_rate), 4),
+        "orig_rms": round(orig_rms, 6),
+        "reb_rms": round(reb_rms, 6),
+    }
+
+
+def speech_timing_comparison(
+    orig_pcm: np.ndarray,
+    reb_pcm: np.ndarray,
+    *,
+    sample_rate: int = 8000,
+    bin_s: float = 0.1,
+    db_thresh: float = SPEECH_RMS_DB_THRESH,
+) -> dict[str, Any]:
+    """Compare when speech starts, stops, and overlaps (for licensed_remake)."""
+    hop = max(1, int(round(bin_s * sample_rate)))
+    if orig_pcm.size < hop or reb_pcm.size < hop:
+        return {
+            "status": "not_measured",
+            "start_diff_s": None,
+            "end_diff_s": None,
+            "overlap": None,
+        }
+
+    def _active_bins(pcm: np.ndarray) -> np.ndarray:
+        n_bins = pcm.size // hop
+        seg = pcm[: n_bins * hop].reshape(n_bins, hop)
+        rms = np.sqrt(np.mean(seg * seg, axis=1))
+        db = 20.0 * np.log10(np.maximum(rms, 1e-5))
+        return db >= db_thresh
+
+    oa = _active_bins(orig_pcm)
+    ra = _active_bins(reb_pcm)
+    n = min(oa.size, ra.size)
+    if n == 0:
+        return {"status": "not_measured", "start_diff_s": None, "end_diff_s": None, "overlap": None}
+    oa_n, ra_n = oa[:n], ra[:n]
+    overlap = float(np.mean(oa_n == ra_n))
+    oi = np.flatnonzero(oa_n)
+    ri = np.flatnonzero(ra_n)
+    if oi.size == 0 and ri.size == 0:
+        return {"status": "ok", "start_diff_s": 0.0, "end_diff_s": 0.0, "overlap": 1.0}
+    if oi.size == 0 or ri.size == 0:
+        return {"status": "mismatch", "start_diff_s": 99.0, "end_diff_s": 99.0, "overlap": round(overlap, 3)}
+    start_diff = abs(int(ri[0]) - int(oi[0])) * bin_s
+    end_diff = abs(int(ri[-1]) - int(oi[-1])) * bin_s
+    return {
+        "status": "ok",
+        "orig_start_s": round(int(oi[0]) * bin_s, 2),
+        "orig_end_s": round((int(oi[-1]) + 1) * bin_s, 2),
+        "reb_start_s": round(int(ri[0]) * bin_s, 2),
+        "reb_end_s": round((int(ri[-1]) + 1) * bin_s, 2),
+        "start_diff_s": round(start_diff, 3),
+        "end_diff_s": round(end_diff, 3),
+        "overlap": round(overlap, 3),
+    }
+
+
+def evaluate_honest_gate(
+    *,
+    profile: str = "same_source",
+    visual_similarity_pct: float,
+    orig_cuts: int,
+    reb_cuts: int,
+    matched_cuts: int,
+    edge_corr: float,
+    worst_moment_min_sim_pct: float,
+    tile_ssim_mean: float,
+    tile_ssim_p10: float,
+    tile_edge_corr: float,
+    frozen_shots: int,
+    wrong_motion_shots: int,
+    unmeasured_motion_shots: int = 0,
+    missing_text_shots: int,
+    unmeasured_text_shots: int = 0,
+    audio_status: str,
+    waveform_corr: float | None,
+    lufs_diff: Any,
+    missing_bursts: int,
+    extra_bursts: int,
+    speech_timing: dict[str, Any] | None = None,
+    duration_diff_s: float,
+    round_num: int = 1,
+    max_rounds: int = 3,
+    target_similarity: float = 95.0,
+) -> dict[str, Any]:
+    """Independent-floor verdict for same_source or licensed_remake profile."""
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"unknown profile {profile!r}; expected one of {VALID_PROFILES}")
+
+    fl = dict(FROZEN_FLOORS)
+    fl["visual_similarity_pct"] = round(float(target_similarity), 2)
+
+    sim = round(float(visual_similarity_pct), 2)
+    err = round(100.0 - sim, 2)
+    cut_pct = round(100.0 * matched_cuts / orig_cuts, 2) if orig_cuts > 0 else 100.0
+    extra_cuts = max(0, int(reb_cuts) - int(matched_cuts))
+    cut_prec = round(100.0 * matched_cuts / reb_cuts, 2) if reb_cuts > 0 else (100.0 if orig_cuts == 0 else 0.0)
+    ec = round(float(edge_corr), 4)
+    worst_sim = round(float(worst_moment_min_sim_pct), 2)
+    t_ssim = round(float(tile_ssim_mean), 4)
+    t_p10 = round(float(tile_ssim_p10), 4)
+    t_edge = round(float(tile_edge_corr), 4)
+    dur_abs = round(abs(float(duration_diff_s)), 4)
+
+    if orig_cuts == 0:
+        check_cut_recall = True
+        check_cut_prec = (extra_cuts == 0)
+    elif orig_cuts < 3:
+        check_cut_recall = (matched_cuts == orig_cuts)
+        check_cut_prec = (extra_cuts == 0)
+    else:
+        check_cut_recall = (cut_pct >= fl["cut_match_pct"])
+        check_cut_prec = (cut_prec >= fl["cut_precision_pct"])
+    check_cut = bool(check_cut_recall and check_cut_prec)
+
+    # Audio checks (any unmeasured or missing decode FAILS).
+    if audio_status == "not_present_both":
+        check_audio_present = True
+        check_waveform = True
+        check_lufs = True
+        check_bursts = True
+        check_speech = True
+    elif audio_status == "not_measured":
+        check_audio_present = False
+        check_waveform = False
+        check_lufs = False
+        check_bursts = False
+        check_speech = False
+    elif audio_status in ("missing_rebuild_audio", "silent_rebuild_audio", "extra_rebuild_audio"):
+        check_audio_present = False
+        check_waveform = False
+        check_lufs = False
+        check_bursts = (missing_bursts == 0 and extra_bursts == 0)
+        check_speech = False
+    elif audio_status == "silent_both":
+        check_audio_present = True
+        check_waveform = True
+        check_lufs = True
+        check_bursts = True
+        check_speech = True
+    else:
+        check_audio_present = True
+        check_waveform = (waveform_corr is not None and float(waveform_corr) >= fl["waveform_corr"])
+        # LUFS missing/not-a-number while both have sound MUST fail.
+        check_lufs = isinstance(lufs_diff, (int, float)) and abs(float(lufs_diff)) <= fl["lufs_diff_max_abs"]
+        check_bursts = (missing_bursts == 0 and extra_bursts == 0)
+        if isinstance(speech_timing, dict) and speech_timing.get("status") == "ok":
+            check_speech = (
+                speech_timing.get("start_diff_s") is not None
+                and speech_timing.get("end_diff_s") is not None
+                and speech_timing.get("overlap") is not None
+                and float(speech_timing["start_diff_s"]) <= fl["speech_timing_tol_s"]
+                and float(speech_timing["end_diff_s"]) <= fl["speech_timing_tol_s"]
+                and float(speech_timing["overlap"]) >= fl["speech_overlap_min"]
+            )
+        else:
+            check_speech = False
+
+    if profile == "same_source":
+        checks = {
+            "visual_similarity_pct": sim >= fl["visual_similarity_pct"],
+            "cut_match_pct": check_cut,
+            "cut_recall_pct": check_cut_recall,
+            "cut_precision_pct": check_cut_prec,
+            "edge_corr": ec >= fl["edge_corr"],
+            "worst_moment_min_sim_pct": worst_sim >= fl["worst_moment_min_sim_pct"],
+            "tile_ssim_mean": t_ssim >= fl["tile_ssim_mean"],
+            "tile_ssim_p10": t_p10 >= fl["tile_ssim_p10"],
+            "tile_edge_corr": t_edge >= fl["tile_edge_corr"],
+            "motion_not_frozen": frozen_shots == 0,
+            "motion_window": wrong_motion_shots == 0,
+            "motion_measured": unmeasured_motion_shots == 0,
+            "text_regions": (missing_text_shots == 0 and unmeasured_text_shots == 0),
+            "audio_present": check_audio_present,
+            "audio_waveform": check_waveform,
+            "audio_loudness": check_lufs,
+            "audio_bursts": check_bursts,
+            "duration_match": dur_abs <= fl["duration_diff_max_s"],
+        }
+        info_only: dict[str, Any] = {}
+        passed = all(checks.values())
+        next_action = "PASS_SHIP" if passed else ("FIX_NEXT_ROUND" if round_num < max_rounds else "STOP_MAX_3_ROUNDS_ESCALATE_SKILL")
+    else:
+        # licensed_remake: picture identity & waveform are info-only (never judged, never PASS_SHIP).
+        checks = {
+            "cut_match_pct": check_cut,
+            "cut_recall_pct": check_cut_recall,
+            "cut_precision_pct": check_cut_prec,
+            "motion_not_frozen": frozen_shots == 0,
+            "motion_window": wrong_motion_shots == 0,
+            "motion_measured": unmeasured_motion_shots == 0,
+            "text_regions": (missing_text_shots == 0 and unmeasured_text_shots == 0),
+            "audio_present": check_audio_present,
+            "audio_loudness": check_lufs,
+            "speech_timing": check_speech,
+            "duration_match": dur_abs <= fl["duration_diff_max_s"],
+        }
+        info_only = {
+            "visual_similarity_pct": sim,
+            "worst_moment_min_sim_pct": worst_sim,
+            "edge_corr": ec,
+            "tile_ssim_mean": t_ssim,
+            "tile_ssim_p10": t_p10,
+            "tile_edge_corr": t_edge,
+            "waveform_corr": waveform_corr,
+        }
+        passed = all(checks.values())
+        next_action = "MACHINE_OK_NEEDS_EYE_REVIEW" if passed else ("FIX_NEXT_ROUND" if round_num < max_rounds else "STOP_MAX_3_ROUNDS_ESCALATE_SKILL")
+
+    failed_checks = [k for k, ok in checks.items() if not ok]
+    return {
+        "gate_version": GATE_VERSION,
+        "profile": profile,
+        "round": int(round_num),
+        "max_rounds": int(max_rounds),
+        "target_similarity": round(float(target_similarity), 2),
+        "visual_similarity_pct": sim,
+        "visual_error_pct": err,
+        "orig_cuts": int(orig_cuts),
+        "rebuild_cuts": int(reb_cuts),
+        "matched_cuts": int(matched_cuts),
+        "extra_cuts": extra_cuts,
+        "cut_match_pct": cut_pct,
+        "cut_precision_pct": cut_prec,
+        "edge_corr": ec,
+        "worst_moment_min_sim_pct": worst_sim,
+        "tile_ssim_mean": t_ssim,
+        "tile_ssim_p10": t_p10,
+        "tile_edge_corr": t_edge,
+        "frozen_shots": int(frozen_shots),
+        "wrong_motion_shots": int(wrong_motion_shots),
+        "unmeasured_motion_shots": int(unmeasured_motion_shots),
+        "missing_text_shots": int(missing_text_shots),
+        "unmeasured_text_shots": int(unmeasured_text_shots),
+        "audio_status": audio_status,
+        "waveform_corr": waveform_corr,
+        "speech_timing": speech_timing,
+        "duration_diff_abs_s": dur_abs,
+        "floors": fl,
+        "checks": checks,
+        "info_only": info_only,
+        "failed_checks": failed_checks,
+        "gate_passed": passed,
+        "next_action": next_action,
+    }

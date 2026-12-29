@@ -9,6 +9,7 @@ roles:
   ceo:
     display: CEO
     level: c
+    type: human            # the user — a person, not an AI room; never spawned or closed
     model: null            # the user — no LLM
     can_write_wiki: true
     can_merge: true
@@ -20,6 +21,7 @@ roles:
     persona: Kavin   # session name <HOST> CTO (Kavin) #<id> (CEO 2026-10-14)
     persona_emoji: 👨‍💻
     level: c
+    type: executive
     # Claude only: the GLM/Z.ai/9Router offload was removed 2026-09-23 (CEO,
     # 2026-09-20). A non-Claude id here would go straight to the Anthropic API.
     # ALWAYS THE LATEST MODEL (CEO 2026-12-24: "เมื่อก่อนกฏคือต้องโมเดลนี้เท่านั้น
@@ -53,6 +55,7 @@ roles:
     persona: Luca   # roles/cfo.md (named with the CEO in chat, 2026-12-26)
     persona_emoji: 🧮
     level: c
+    type: executive
     model: "opus[1m]"
     fallback_model: "fable"
     effort: "medium"
@@ -68,6 +71,7 @@ roles:
     persona: Hoo Lee Sheet   # roles/cgo.md (CEO 2026-11-26)
     persona_emoji: 👴
     level: c
+    type: executive
     model: "opus[1m]"
     fallback_model: "fable"
     effort: "medium"
@@ -83,6 +87,7 @@ roles:
     persona: Ging   # session name <HOST> CMO (Ging) #<id> (CEO 2026-10-14)
     persona_emoji: 👩🏻‍🎨
     level: c
+    type: executive
     # CEO 2026-10-14 Q-20261014-0227-c918 (choice 0, "Opus 5.5 xhigh เท่า
     # C-level อื่น"): CMO back on the org standard. Supersedes the 2026-09-30
     # ruling that moved it to Sonnet 5.5 (1M) @ xhigh. A running CMO picks it
@@ -110,6 +115,7 @@ roles:
     persona: SomPong   # session name <HOST> COS (SomPong) (CEO 2026-12-26)
     persona_emoji: 👨🏽‍💼
     level: c
+    type: executive
     model: "opus[1m]"
     fallback_model: "fable"
     effort: "medium"
@@ -130,6 +136,7 @@ roles:
   project_head:
     display: Project Head
     level: m
+    type: manager
     # Opus 5.5 at medium: the one who directs the workers must be a strong
     # model (CEO 2026-10-14 ~04:20 TH via SomPong, relayed by CTO #e106b78b;
     # replaces plan §3.2's Sonnet 5.5 at xhigh). C-levels spawn at medium too
@@ -151,6 +158,7 @@ roles:
     display: Customer Care
     persona: น้องมูน
     level: w
+    type: worker   # reason: LLM customer-care worker handling one reply/skip/escalate job under a dedicated Unix user and gate; not an executive or manager
     model: "sonnet"
     effort: "medium"
     can_write_wiki: false
@@ -171,6 +179,7 @@ roles:
     persona: Project Manager
     persona_emoji: 📋
     level: w
+    type: manager
     model: "gemini-helium"
     effort: "medium"
     can_write_wiki: false
@@ -191,6 +200,7 @@ roles:
   developer:
     display: Developer
     level: w
+    type: worker
     model: "sonnet"
     effort: "xhigh"
     can_write_wiki: false
@@ -203,6 +213,7 @@ roles:
   tester:
     display: Tester
     level: w
+    type: worker
     model: "sonnet"
     effort: "high"
     can_write_wiki: false
@@ -215,6 +226,7 @@ roles:
   web_designer:
     display: Web Designer
     level: w
+    type: worker
     model: "sonnet"
     effort: "high"
     can_write_wiki: false
@@ -227,6 +239,7 @@ roles:
   browser_operator:
     display: Browser Operator
     level: w
+    type: worker
     # Drives a real browser for work that has no API. Sonnet (CEO
     # 2026-08-10; Sonnet 5.5 since 2026-09-29) -- vision-capable and
     # cheaper than C-level Opus, which is where every browser task used to run. Deliberately absent from
@@ -245,6 +258,7 @@ roles:
   capture_operator:
     display: Capture Operator
     level: w
+    type: worker
     # CEO approved Q-20261227-0459-1343 (Phase 1): records clean/blurred web &
     # Android/emulator demo footage, fill-then-clear, auto-editor, blur, and
     # contact sheets only. Hard stops: never press final Submit/KYC/money, never
@@ -264,6 +278,7 @@ roles:
   video_editor:
     display: Video Editor
     level: w
+    type: worker
     # Owned by CMO (content production execution) -- CTO keeps maintaining
     # the underlying CMO_Procedure_ReelEditor_TH tool itself (decided 2026-08-03).
     model: "sonnet"
@@ -278,6 +293,7 @@ roles:
   devops_engineer:
     display: DevOps Engineer
     level: w
+    type: worker
     model: "opus"
     effort: "xhigh"
     can_write_wiki: false
@@ -290,6 +306,7 @@ roles:
   security_engineer:
     display: Security Engineer
     level: w
+    type: worker
     model: "opus"
     effort: "xhigh"
     can_write_wiki: false
@@ -302,6 +319,7 @@ roles:
   data_analyst:
     display: Data Analytics
     level: w
+    type: worker
     model: "sonnet"
     effort: "medium"
     can_write_wiki: false
@@ -314,6 +332,7 @@ roles:
   researcher:
     display: Researcher
     level: w
+    type: worker
     # SomPong's research worker (CEO card Q-20261013-1948-4a33, 2026-10-14): web search, our
     # research notes first, repos read-only, ONE markdown report. Never edits, PRs, pushes or paid
     # APIs. Runs in runners/coo_worker.py's read-only box, outside runners first (config/plans.yaml
@@ -330,6 +349,7 @@ roles:
   prompt_engineer:
     display: Prompt Engineer
     level: w
+    type: worker
     model: "sonnet"
     effort: "high"
     can_write_wiki: false
@@ -342,6 +362,7 @@ roles:
   ads_manager:
     display: Ads Manager
     level: w
+    type: worker
     model: "sonnet"
     effort: "medium"
     can_write_wiki: false
@@ -354,6 +375,7 @@ roles:
   content_strategist:
     display: Content Strategist
     level: w
+    type: worker
     model: "sonnet"
     effort: "medium"
     can_write_wiki: false
@@ -366,6 +388,7 @@ roles:
   script_writer:
     display: Script Writer
     level: w
+    type: worker
     # Owned by CMO (content production, same pipeline as content_strategist
     # + video_editor: script_writer -> voice actor -> video_editor) --
     # decided 2026-08-03.
@@ -381,6 +404,7 @@ roles:
   probe:
     display: Probe
     level: w
+    type: worker   # reason: ephemeral L3 mesh acceptance-test job (docs/ops/mesh-probe/ only); opens for one check and closes when accepted
     # Org Mesh L3 acceptance-test worker (tools/mesh_check.py, docs/ops/
     # mesh-check.md, CEO decision 2026-09-28). Proves create -> delegate ->
     # worker -> merge across hosts -- must stay cheap: smallest model, lowest
