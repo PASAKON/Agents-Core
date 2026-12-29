@@ -395,3 +395,203 @@ def test_v1_wrong_take_no_sound_cutoff_tail_flat_drawing_and_extra_cut_fail(rich
     assert r_ec["quality_gate"]["gate_passed"] is False
     assert r_ec["quality_gate"]["checks"]["cut_precision_pct"] is False
     assert r_ec["quality_gate"]["extra_cuts"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# VIDEO-283133 V1 review 1 fixes (v2.honest.2)
+# ---------------------------------------------------------------------------
+
+def test_v1_review1_cli_starts_from_tmp_and_rejects_bad_profile(rich_orig: Path, tmp_path: Path):
+    script = ROOT / "tools" / "video_compare.py"
+    # 1. --help with cwd=tmp_path (proves lib import sits below sys.path insert)
+    r_help = subprocess.run([sys.executable, str(script), "--help"], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert r_help.returncode == 0, r_help.stderr
+    assert "--profile" in r_help.stdout
+
+    # 2. Unknown profile stops the command
+    r_bad = subprocess.run(
+        [sys.executable, str(script), "--orig", str(rich_orig), "--rebuild", str(rich_orig),
+         "--out", str(tmp_path / "bad"), "--profile", "bogus_mode"],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+    )
+    assert r_bad.returncode != 0
+
+    # 3. Short synthetic pair via real CLI subprocess with cwd=tmp_path
+    out_dir = tmp_path / "cli_out"
+    r_run = subprocess.run(
+        [sys.executable, str(script), "--orig", str(rich_orig), "--rebuild", str(rich_orig),
+         "--out", str(out_dir), "--sample-fps", "5", "--no-sheets"],
+        cwd=tmp_path, capture_output=True, text=True, check=False,
+    )
+    assert r_run.returncode == 0, r_run.stderr
+    summary = json.loads(r_run.stdout.strip().splitlines()[-1])
+    assert summary["gate_version"] == vc.vcc.GATE_VERSION
+    assert summary["profile"] == "same_source"
+    assert summary["gate_passed"] is True
+    assert (out_dir / "compare.json").is_file()
+    assert (out_dir / "COMPARE-REPORT.md").is_file()
+
+
+def test_v1_review1_not_measured_checks_never_pass(monkeypatch: pytest.MonkeyPatch):
+    import numpy as np
+
+    # 1. Empty PCM (failed decode) -> not_measured, waveform_corr None
+    wf = vc.vcc.waveform_best_corr(np.zeros(0, np.float32), np.zeros(0, np.float32))
+    assert wf["status"] == "not_measured" and wf["waveform_corr"] is None
+
+    # 2. Missing cv2 -> text check returns not_measured
+    monkeypatch.setattr(vc.vcc, "_import_cv2", lambda: None)
+    g = np.full((320, 180), 20, np.float32)
+    for x in range(30, 150, 6):
+        g[150:170, x : x + 2] = 240
+    tr = vc.vcc.check_text_regions_frame(g, np.full((320, 180), 20, np.float32))
+    assert tr["status"] == "not_measured"
+
+    # 3. One sample only -> motion not_measured
+    mot = vc.vcc.evaluate_shot_motion([0.0], [np.zeros((160, 90), np.uint8)], [np.zeros((160, 90), np.uint8)])
+    assert mot["motion_status"] == "not_measured" and mot["not_measured"] is True
+
+    # 4. Gate rejects unmeasured audio, unmeasured LUFS (when both have sound), unmeasured text, unmeasured motion
+    gate = vc.vcc.evaluate_honest_gate(
+        profile="same_source",
+        visual_similarity_pct=99.0, orig_cuts=0, reb_cuts=0, matched_cuts=0,
+        edge_corr=0.95, worst_moment_min_sim_pct=98.0,
+        tile_ssim_mean=0.95, tile_ssim_p10=0.90, tile_edge_corr=0.95,
+        frozen_shots=0, wrong_motion_shots=0, unmeasured_motion_shots=1,
+        missing_text_shots=0, unmeasured_text_shots=1,
+        audio_status="measured", waveform_corr=0.99, lufs_diff="not measured",
+        missing_bursts=0, extra_bursts=0, duration_diff_s=0.0,
+    )
+    assert gate["gate_passed"] is False
+    assert gate["checks"]["motion_measured"] is False
+    assert gate["checks"]["text_regions"] is False
+    assert gate["checks"]["audio_loudness"] is False
+
+    gate_a = vc.vcc.evaluate_honest_gate(
+        profile="same_source",
+        visual_similarity_pct=99.0, orig_cuts=0, reb_cuts=0, matched_cuts=0,
+        edge_corr=0.95, worst_moment_min_sim_pct=98.0,
+        tile_ssim_mean=0.95, tile_ssim_p10=0.90, tile_edge_corr=0.95,
+        frozen_shots=0, wrong_motion_shots=0, missing_text_shots=0,
+        audio_status="not_measured", waveform_corr=None, lufs_diff="not measured",
+        missing_bursts=0, extra_bursts=0, duration_diff_s=0.0,
+    )
+    assert gate_a["gate_passed"] is False
+    assert gate_a["checks"]["audio_present"] is False
+
+
+def _make_zoom_clip(
+    path: Path,
+    *,
+    seed: int = 1,
+    z0: float = 1.00,
+    z1: float = 1.06,
+    duration_s: float = 3.0,
+    text_rect: tuple[int, int, int, int] | None = None,
+    audio_freq: float = 440.0,
+    freeze: bool = False,
+) -> None:
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+    import wave
+
+    w, h, fps = 180, 320, 30
+    n_frames = int(round(duration_s * fps))
+    raw = cv2.GaussianBlur((np.random.default_rng(seed).random((h, w)) * 255).astype(np.float32), (0, 0), 4)
+    norm = ((raw - raw.min()) / max(1e-5, raw.max() - raw.min()) * 170 + 25).astype(np.uint8)
+    base = np.stack([norm, norm, norm], axis=2)
+
+    frames = bytearray()
+    for i in range(n_frames):
+        frac = 0.0 if freeze else (i / max(1, n_frames - 1))
+        z = z0 + (z1 - z0) * frac
+        M = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, float(z))
+        fr = cv2.warpAffine(base, M, (w, h), borderMode=cv2.BORDER_REFLECT)
+        if text_rect is not None:
+            x, y, rw, rh = text_rect
+            cv2.rectangle(fr, (x, y), (x + rw, y + rh), (18, 18, 22), thickness=-1)
+            step = max(5, rw // 14)
+            for lx in range(x + 4, x + rw - 4, step):
+                cv2.rectangle(fr, (lx, y + 4), (min(x + rw - 2, lx + max(2, step // 2)), y + rh - 4), (245, 245, 245), thickness=-1)
+        frames.extend(fr.tobytes())
+
+    sr = 16000
+    n_samp = int(round(duration_s * sr))
+    ts = np.arange(n_samp, dtype=np.float32) / sr
+    # Speech-like window active 0.3s..2.7s
+    env = ((ts >= 0.3) & (ts <= duration_s - 0.3)).astype(np.float32)
+    sig = 0.35 * np.sin(2.0 * np.pi * audio_freq * ts) * env
+    pcm = np.clip(sig * 32767.0, -32767, 32767).astype(np.int16)
+    wav_path = path.with_suffix(".wav")
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-nostdin", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0",
+            "-i", str(wav_path), "-map", "0:v", "-map", "1:a",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "64k", "-threads", "1", str(path),
+        ],
+        input=bytes(frames),
+        check=True,
+    )
+    wav_path.unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+def test_v1_review1_zoom_direction_amount_and_licensed_remake_profile(tmp_path: Path):
+    pytest.importorskip("cv2")
+    orig_z = tmp_path / "zoom_orig.mp4"
+    rev_z = tmp_path / "zoom_rev.mp4"
+    weak_z = tmp_path / "zoom_weak.mp4"
+    swap_ok = tmp_path / "swap_ok.mp4"
+    swap_small_txt = tmp_path / "swap_small_txt.mp4"
+    swap_shift_txt = tmp_path / "swap_shift_txt.mp4"
+    swap_frozen = tmp_path / "swap_frozen.mp4"
+
+    box_ok = (20, 235, 140, 28)
+    _make_zoom_clip(orig_z, seed=1, z0=1.00, z1=1.06, text_rect=box_ok, audio_freq=440.0)
+    _make_zoom_clip(rev_z, seed=1, z0=1.06, z1=1.00, text_rect=box_ok, audio_freq=440.0)
+    _make_zoom_clip(weak_z, seed=1, z0=1.00, z1=1.02, text_rect=box_ok, audio_freq=440.0)
+    # Different picture (seed=2) and different voice freq (650 Hz), same layout/move/speech timing!
+    _make_zoom_clip(swap_ok, seed=2, z0=1.00, z1=1.06, text_rect=box_ok, audio_freq=650.0)
+    _make_zoom_clip(swap_small_txt, seed=2, z0=1.00, z1=1.06, text_rect=(48, 241, 84, 17), audio_freq=650.0)
+    _make_zoom_clip(swap_shift_txt, seed=2, z0=1.00, z1=1.06, text_rect=(20, 185, 140, 28), audio_freq=650.0)
+    _make_zoom_clip(swap_frozen, seed=2, z0=1.00, z1=1.06, text_rect=box_ok, audio_freq=650.0, freeze=True)
+
+    # 1. Wrong direction (1.06->1.00) fails with shot named
+    r_dir = vc.compare_videos(orig_z, rev_z, tmp_path / "o_dir", sample_fps=5.0, write_sheets=False)
+    assert r_dir["quality_gate"]["gate_passed"] is False
+    assert any("motion_direction" in s["failed_checks"] for s in r_dir["visual_diff"]["per_shot"])
+
+    # 2. Wrong amount (1.00->1.02) fails with shot named
+    r_amt = vc.compare_videos(orig_z, weak_z, tmp_path / "o_amt", sample_fps=5.0, write_sheets=False)
+    assert r_amt["quality_gate"]["gate_passed"] is False
+    assert any("motion_amount" in s["failed_checks"] for s in r_amt["visual_diff"]["per_shot"])
+
+    # 3. licensed_remake with different photo & voice passes as MACHINE_OK_NEEDS_EYE_REVIEW (never PASS_SHIP)
+    out_ok = tmp_path / "o_lr_ok"
+    r_ok = vc.compare_videos(orig_z, swap_ok, out_ok, profile="licensed_remake", sample_fps=5.0, write_sheets=False)
+    assert r_ok["quality_gate"]["gate_passed"] is True, r_ok["quality_gate"]
+    assert r_ok["quality_gate"]["next_action"] == "MACHINE_OK_NEEDS_EYE_REVIEW"
+    first_line = (out_ok / "COMPARE-REPORT.md").read_text(encoding="utf-8").splitlines()[0]
+    assert "NOT judged by the machine" in first_line
+
+    # 4. licensed_remake with 60% size text -> FAIL
+    r_sm = vc.compare_videos(orig_z, swap_small_txt, tmp_path / "o_lr_sm", profile="licensed_remake", sample_fps=5.0, write_sheets=False)
+    assert r_sm["quality_gate"]["gate_passed"] is False
+    assert r_sm["quality_gate"]["checks"]["text_regions"] is False
+
+    # 5. licensed_remake with 15% shifted text -> FAIL
+    r_sh = vc.compare_videos(orig_z, swap_shift_txt, tmp_path / "o_lr_sh", profile="licensed_remake", sample_fps=5.0, write_sheets=False)
+    assert r_sh["quality_gate"]["gate_passed"] is False
+    assert r_sh["quality_gate"]["checks"]["text_regions"] is False
+
+    # 6. licensed_remake with frozen shot -> FAIL
+    r_fr = vc.compare_videos(orig_z, swap_frozen, tmp_path / "o_lr_fr", profile="licensed_remake", sample_fps=5.0, write_sheets=False)
+    assert r_fr["quality_gate"]["gate_passed"] is False
+    assert r_fr["quality_gate"]["checks"]["motion_not_frozen"] is False
