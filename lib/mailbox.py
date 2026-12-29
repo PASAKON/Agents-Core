@@ -246,39 +246,39 @@ def _letter_sort_key(name: str, sent_at: str | None, mtime_ns: int) -> tuple[str
 
 
 def _letters(role: str, session_id: str, root: Path | None) -> list[Path]:
+    """Letter paths by file name, unread and unparsed (time checks only)."""
     box = _box(role, session_id, root)
     if not box.is_dir():
         return []
-    entries: list[tuple[tuple[str, int, tuple[int, int | str]], Path]] = []
+    return sorted(box.glob("*.json"))
+
+
+def _load_letters(role: str, session_id: str, root: Path | None) -> list[tuple[Path, Any]]:
+    """`(path, parsed letter)` in send order, each file read once. A file that
+    does not parse is left where it is and skipped."""
+    box = _box(role, session_id, root)
+    if not box.is_dir():
+        return []
+    entries: list[tuple[tuple[str, int, tuple[int, int | str]], Path, Any]] = []
     for p in box.glob("*.json"):
-        sent_at = ""
-        mtime_ns = 0
         try:
-            st = p.lstat()
-            mtime_ns = st.st_mtime_ns
-        except OSError:
-            pass
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                sent_at = str(data.get("sent_at") or "")
+            letter = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
-            pass
-        entries.append((_letter_sort_key(p.name, sent_at, mtime_ns), p))
+            continue
+        try:
+            mtime_ns = p.lstat().st_mtime_ns
+        except OSError:
+            mtime_ns = 0
+        sent_at = str(letter.get("sent_at") or "") if isinstance(letter, dict) else ""
+        entries.append((_letter_sort_key(p.name, sent_at, mtime_ns), p, letter))
     entries.sort(key=lambda item: item[0])
-    return [p for _, p in entries]
+    return [(p, letter) for _, p, letter in entries]
 
 
 def peek(role: str, session_id: str, *, root: Path | None = None) -> list[dict]:
     """Non-destructive: every readable letter currently waiting, oldest
     first. Never deletes anything."""
-    out = []
-    for p in _letters(role, session_id, root):
-        try:
-            out.append(json.loads(p.read_text(encoding="utf-8")))
-        except Exception:
-            continue
-    return out
+    return [letter for _, letter in _load_letters(role, session_id, root)]
 
 
 def _find_letter_path(
@@ -356,11 +356,7 @@ def drain(role: str, session_id: str, *, root: Path | None = None) -> list[dict]
         _note_drained_read_proof(out)
         return out
     out = []
-    for p in _letters(role, session_id, root):
-        try:
-            letter = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
+    for p, letter in _load_letters(role, session_id, root):
         p.unlink(missing_ok=True)
         out.append(letter)
     _note_drained_read_proof(out)
@@ -1001,7 +997,7 @@ def waiting_since_wake(role: str, session_id: str, *, root: Path | None = None) 
         if head_quiet_for(role, _read_regular(p, HEAD_BYTES) or ""):
             continue
         out.append(m)
-    return out
+    return sorted(out)      # oldest first, whatever the file is called
 
 
 def wake_due(role: str, session_id: str, prio: str = "normal", *,
