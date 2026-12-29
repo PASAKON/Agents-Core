@@ -453,6 +453,28 @@ def wake_detail(
         return {"woke": False, "stuck_since": None, "agent_id": None, "reloaded": False, "error": "missing agent_id"}
 
     ldir = Path(locks_dir or LOCKS_DIR)
+    is_wake_nudge = text.startswith("[New message from ")
+    marker_path = ldir / f".paseo-wake-queued-{aid}.json"
+    if is_wake_nudge:
+        inbox_root = ldir.parent / "inbox"
+        box_dir = inbox_root / f"{role}-{sid}"
+        if box_dir.is_dir():
+            from lib import mailbox
+            if not mailbox.peek(role, sid, root=inbox_root):
+                try:
+                    marker_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return {
+                    "woke": True,
+                    "deduped": True,
+                    "reason": "inbox_empty",
+                    "stuck_since": None,
+                    "agent_id": aid,
+                    "reloaded": False,
+                    "error": None,
+                }
+
     with _room_reload_lock(ldir, aid) as lock_acquired:
         # Inspect INSIDE the lock so a second concurrent wake observes the room
         # AFTER the first wake reloaded and sent (never double-reloading a running room).
@@ -462,6 +484,7 @@ def wake_detail(
 
         reloaded = False
         status = str((info or {}).get("Status") or (info or {}).get("status") or "").strip().lower()
+        updated_at = str((info or {}).get("updatedAt") or (info or {}).get("UpdatedAt") or "")
         if isinstance(info, dict) and status == "closed":
             if not lock_acquired:
                 return {
@@ -484,9 +507,38 @@ def wake_detail(
             reloaded = True
 
         stuck_since = check_room_stall(info, now=now)
-        r, run_err = _call_run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
+        if is_wake_nudge:
+            if status == "running":
+                prev_updated = None
+                if updated_at and marker_path.is_file():
+                    try:
+                        prev_updated = json.loads(marker_path.read_text(encoding="utf-8")).get("updated_at")
+                    except (OSError, ValueError):
+                        prev_updated = None
+                if updated_at and prev_updated == updated_at:
+                    return {
+                        "woke": True,
+                        "deduped": True,
+                        "stuck_since": stuck_since,
+                        "agent_id": aid,
+                        "reloaded": False,
+                        "error": None,
+                    }
+            else:
+                try:
+                    marker_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-    woke = r is not None and r.returncode == 0
+        r, run_err = _call_run("agent", "send", "--no-wait", "--behavior", "queue", aid, "--", text)
+        woke = r is not None and r.returncode == 0
+        if is_wake_nudge and status == "running" and woke:
+            try:
+                marker_path.parent.mkdir(parents=True, exist_ok=True)
+                marker_path.write_text(json.dumps({"updated_at": updated_at}) + "\n", encoding="utf-8")
+            except OSError:
+                pass
+
     error: str | None = None
     if not woke:
         if r is None:
