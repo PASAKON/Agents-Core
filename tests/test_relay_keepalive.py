@@ -3,6 +3,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools import relay_keepalive as rk  # noqa: E402
@@ -26,14 +28,138 @@ def test_signed_out_pages():
     assert not rk.is_signed_in("", XM)
 
 
-def test_alert_is_rate_limited(monkeypatch):
-    calls = []
-    monkeypatch.setattr(rk.subprocess, "run", lambda *a, **kw: calls.append(a) or rk.subprocess.CompletedProcess(a, 0, "rq-1234abcd\n", ""))
-    state: dict = {}
-    home = rk.HOMES[0]
-    assert rk.alert(home, "signed out", state, dry=False).startswith("alert sent")
-    assert rk.alert(home, "signed out", state, dry=False).startswith("alert suppressed")
-    assert len(calls) == 2  # relay request + letter, once
+def _home(name):
+    return next(h for h in rk.HOMES if h["name"] == name)
+
+
+def test_page_state_counts_only_a_login_page_as_signed_out():
+    xm, line = _home("xm-partners"), _home("line-oa-win")
+    for url in ("", "about:blank", "chrome://newtab/", "chrome-error://chromewebdata/", "https://example.com/login"):
+        assert rk.page_state(url, xm) == "not_ready", url
+    assert rk.page_state("https://chat.line.biz/error", line) == "not_ready"
+    assert rk.page_state("https://mypartners.xm.com/#/login?back=x", xm) == "login"
+    assert rk.page_state("https://account.line.biz/login?redirectUri=x", line) == "login"
+    assert rk.page_state("https://mypartners.xm.com/#/?from=login", xm) == "signed_in"
+
+
+class Winbox:
+    """A made-up winbox: `pages` is what the tab shows, one entry per look (the last one stays)."""
+
+    def __init__(self, monkeypatch, pages, *, click_to=None, chrome=True, open_requests=()):
+        self.pages, self.click_to, self.calls, self.letters, self.clicks = list(pages), click_to, [], [], 0
+        self.open_requests = set(open_requests)
+        self.relay = []
+
+        class Tunnel:
+            def __init__(self, *_a): ...
+            def __enter__(self): return self
+            def __exit__(self, *_a): ...
+
+        def page_target(_port, _home=None):
+            if not chrome:
+                raise ConnectionRefusedError
+            url = self.pages.pop(0) if len(self.pages) > 1 else self.pages[0]
+            return None if url is None else {"url": url, "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/page/1"}
+
+        def cdp(_ws, method, params=None, timeout=20.0):
+            self.calls.append(method)
+            if method == "Runtime.evaluate":
+                self._click()
+            return {"id": 1}
+
+        def run(cmd, **_kw):
+            line, out, rc = cmd[-1], "", 0
+            if "relogin_click.py" in line:
+                self._click()
+            elif "relay-request.mjs open" in line:
+                self.relay.append("open")
+                self.open_requests.add("rq-0000000a")
+                out = "rq-0000000a\n"
+            elif "relay-request.mjs list" in line:
+                out = "\n".join(f"{r}  open" for r in self.open_requests)
+            elif "relay-request.mjs close" in line:
+                self.relay.append("close")
+                self.open_requests.discard(line.split("close ")[1].split()[0])
+            else:
+                self.letters.append(cmd[-2])
+            return rk.subprocess.CompletedProcess(cmd, rc, out, "")
+
+        monkeypatch.setattr(rk, "Tunnel", Tunnel)
+        monkeypatch.setattr(rk, "page_target", page_target)
+        monkeypatch.setattr(rk, "open_tab", lambda _p, url: self.calls.append(f"new {url}"))
+        monkeypatch.setattr(rk, "cdp", cdp)
+        monkeypatch.setattr(rk.subprocess, "run", run)
+        monkeypatch.setattr(rk.time, "sleep", lambda _s: None)
+
+    def _click(self):
+        self.clicks += 1
+        if self.click_to:
+            self.pages = [self.click_to]
+
+
+XM_OK, XM_LOGIN = "https://mypartners.xm.com/#/", "https://mypartners.xm.com/#/login"
+
+
+@pytest.mark.parametrize("start", ["about:blank", "chrome://newtab/", "chrome-error://chromewebdata/", None])
+def test_empty_tab_opens_the_site_and_never_asks_the_ceo(monkeypatch, start):
+    box, state = Winbox(monkeypatch, [start, XM_OK]), {}
+    assert rk.check_home(_home("xm-partners"), state, dry=False).startswith("ok (mypartners.xm.com, recovered")
+    assert ("Page.navigate" in box.calls) or ("new https://mypartners.xm.com/" in box.calls)
+    assert not box.relay and not box.letters and not box.clicks and not state
+
+
+def test_xm_after_a_restart_is_one_click_and_no_request(monkeypatch):
+    # 29 Dec 2026 07:07 TH: New Tab, then the login page, then one click signs in.
+    box = Winbox(monkeypatch, ["chrome://newtab/", XM_LOGIN], click_to=XM_OK)
+    assert "one click" in rk.check_home(_home("xm-partners"), {}, dry=False)
+    assert box.clicks == 1 and not box.relay and not box.letters
+
+
+def test_a_login_flash_while_loading_is_not_a_logout(monkeypatch):
+    box = Winbox(monkeypatch, [XM_OK, XM_LOGIN, XM_OK])
+    assert rk.check_home(_home("xm-partners"), {}, dry=False).startswith("ok")
+    assert not box.clicks and not box.relay
+
+
+@pytest.mark.parametrize("name,login", [("xm-partners", XM_LOGIN), ("line-oa-win", "https://account.line.biz/login")])
+def test_a_login_that_survives_the_click_asks_once(monkeypatch, name, login):
+    box, state = Winbox(monkeypatch, [login]), {}
+    assert rk.check_home(_home(name), state, dry=False) == "alert sent: rq-0000000a"
+    assert box.relay == ["open"] and box.letters == ["coo"] and box.clicks == 1
+    assert "suppressed" in rk.check_home(_home(name), state, dry=False)
+    state[f"alert:{name}"] = 0  # 6 h later, still open on his phone: nothing new, no second click today
+    assert "still waiting on rq-0000000a" in rk.check_home(_home(name), dict(state, **{f"click:{name}": state[f"click:{name}"]}), dry=False)
+    assert box.relay == ["open"] and box.letters == ["coo"] and box.clicks == 1
+
+
+def test_recovery_takes_the_request_off_the_phone(monkeypatch):
+    box = Winbox(monkeypatch, [XM_OK], open_requests=["rq-0000000a"])
+    state = {"rq:xm-partners": "rq-0000000a", "alert:xm-partners": 1.0}
+    assert rk.check_home(_home("xm-partners"), state, dry=False).startswith("ok")
+    assert box.relay == ["close"] and not box.open_requests and not state
+
+
+@pytest.mark.parametrize("pages,chrome", [([XM_OK], False), (["chrome-error://chromewebdata/"], True)])
+def test_a_fault_of_ours_goes_to_the_cto_only(monkeypatch, pages, chrome):
+    box, state = Winbox(monkeypatch, pages, chrome=chrome), {}
+    assert "CTO told" in rk.check_home(_home("xm-partners"), state, dry=False)
+    assert "CTO told < 6 h ago" in rk.check_home(_home("xm-partners"), state, dry=False)
+    assert box.letters == ["cto"] and not box.relay and not box.clicks
+
+
+def test_a_request_the_console_refused_is_not_announced(monkeypatch):
+    box = Winbox(monkeypatch, [XM_LOGIN])
+    run = rk.subprocess.run
+    monkeypatch.setattr(rk.subprocess, "run", lambda cmd, **kw: rk.subprocess.CompletedProcess(cmd, 3, "", "NOT opened")
+                        if "relay-request.mjs open" in cmd[-1] else run(cmd, **kw))
+    assert "could not be opened (exit 3)" in rk.check_home(_home("xm-partners"), {}, dry=False)
+    assert box.letters == ["cto"]
+
+
+def test_dry_run_touches_nothing(monkeypatch):
+    box = Winbox(monkeypatch, [XM_LOGIN])
+    assert rk.check_home(_home("xm-partners"), {}, dry=True) == "login (checked)"
+    assert not box.calls and not box.relay and not box.letters and not box.clicks
 
 
 def test_outside_hours_does_nothing(monkeypatch, capsys):
@@ -96,47 +222,6 @@ def test_relogin_click_wake_page_order_and_nonfatal(monkeypatch):
 
     mod.wake_page(FakePage())
     assert events == ["Page.enable", "Runtime.runIfWaitingForDebugger", "Page.bringToFront", "detach"]
-
-
-def test_keepalive_recovers_about_blank_before_signed_out_check(monkeypatch):
-    calls = []
-    targets = iter([
-        {"url": "about:blank", "webSocketDebuggerUrl": "ws://127.0.0.1:9286/devtools/page/1"},
-        {"url": "https://mypartners.xm.com/#/reports", "webSocketDebuggerUrl": "ws://127.0.0.1:9286/devtools/page/1"},
-    ])
-
-    class _NoopTunnel:
-        def __init__(self, *_a):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_a):
-            pass
-
-    monkeypatch.setattr(rk, "Tunnel", _NoopTunnel)
-    monkeypatch.setattr(rk, "page_target", lambda _port: next(targets))
-    monkeypatch.setattr(rk.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(
-        rk,
-        "cdp",
-        lambda _ws, method, params=None, timeout=20.0: calls.append((method, params)) or {"id": 1},
-    )
-    monkeypatch.setattr(rk, "alert", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not alert")))
-
-    xm_home = next(h for h in rk.HOMES if h["name"] == "xm-partners")
-    state = {"alert:xm-partners": 123.0}
-    res = rk.check_home(xm_home, state, dry=False)
-    assert res == "ok (mypartners.xm.com, recovered from blank)"
-    assert "alert:xm-partners" not in state
-    assert [m for m, _ in calls] == [
-        "Page.enable",
-        "Runtime.runIfWaitingForDebugger",
-        "Page.bringToFront",
-        "Page.navigate",
-    ]
-    assert calls[3][1] == {"url": "https://mypartners.xm.com/"}
 
 
 def test_xm_account_rebate_wake_page_order_and_nonfatal(monkeypatch):
