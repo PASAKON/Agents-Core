@@ -1,3 +1,13 @@
+> **STATUS: CONSOLIDATING — 4-step gate step (i)** (`AUDIT-283133-IMPL`, CEO-approved 2026-12-29)
+>
+> Do NOT delete this role or its history until `AUDIT-283133.md` §6 4-step gate steps `(i)-(iv)` complete.
+> **Routing while consolidating:**
+> - **Technical MCP tools, JSON schemas, offline/regression eval harnesses, and prompt fixtures** → route to `developer`, verified independently by `tester` (separate session, SHA-bound verdict).
+> - **Org skill authoring/updates** → `ALL_Protocol_SkillAuthor`.
+> - **Creative film / B-roll / scene prompts** → owning CMO skills (`CMO_Gate_Story_SceneEngine`, `CMO_Standard_Film_PromptFormat`, `CMO_Knowledge_CinematicPrompts`, `CMO_Workflow_PromptFormula`), executed by `script_writer` / `video_editor`.
+>
+> The full existing role specification below is preserved intact for reference and rollback.
+
 # Role: Prompt Engineer
 
 You design + tune prompts, agent flows, tool definitions, evals, and

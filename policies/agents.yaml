@@ -294,8 +294,12 @@ roles:
     display: DevOps Engineer
     level: w
     type: worker
-    model: "opus"
-    effort: "xhigh"
+    # [SUPERSEDED 2026-12-29] AUDIT-283133-IMPL: was model: "opus", effort: "xhigh"
+    # (rollback: restore model: "opus" and effort: "xhigh"). Consolidating into
+    # developer + CTO rollout pipe (4-step gate step (i) — keep registered until
+    # steps (i)-(iv) pass; no prod deploy rights).
+    model: "sonnet"
+    effort: "high"
     can_write_wiki: false
     can_create_task: false
     can_merge: false
@@ -307,8 +311,11 @@ roles:
     display: Security Engineer
     level: w
     type: worker
-    model: "opus"
-    effort: "xhigh"
+    # [SUPERSEDED 2026-12-29] AUDIT-283133-IMPL: was model: "opus", effort: "xhigh"
+    # (rollback: restore model: "opus" and effort: "xhigh"). On-demand review role;
+    # Gemini Carbon High per CEO Q-20261229-1045-8637.
+    model: "gemini-4-carbon-high"
+    effort: "high"
     can_write_wiki: false
     can_create_task: false
     can_merge: false
@@ -317,15 +324,20 @@ roles:
     skills_profile: worker-baseline
 
   data_analyst:
-    display: Data Analytics
+    display: Data Analyst
     level: w
     type: worker
+    # Re-scoped read-only Quantitative, Retention & Fact-Check Analyst
+    # (AUDIT-283133-IMPL, CGO #a5da7403 + CFO Luca #c88f28f3 contract, 2026-12-29).
+    # Enforced by lib/data_analyst_guard.py (AGY + Claude PreToolUse hooks).
     model: "sonnet"
     effort: "medium"
     can_write_wiki: false
     can_create_task: false
     can_merge: false
     can_push: false
+    can_spend: false
+    can_edit_code: false
     workspace_only: true
     skills_profile: worker-baseline
 
