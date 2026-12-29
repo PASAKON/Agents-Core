@@ -354,6 +354,8 @@ def test_lock_acquired_and_released_on_success_and_login_needed(monkeypatch, cap
     assert out["exness"]["reasons"]["gross_commission_usd"] == "exness_home_not_configured"
 
     events.clear()
+    monkeypatch.setattr(br, "collect_xm_api", lambda month: None)
+    monkeypatch.setattr(br, "collect_exness_api", lambda month: None)
     monkeypatch.setattr(br, "_default_lock_ctx", fake_lock)
     monkeypatch.setattr(
         br,
@@ -401,3 +403,246 @@ def test_org_pipes_has_cfo_broker_revenue_building():
     assert row["owner_lane"] == "cfo"
     assert row["tool"] == "tools/broker_revenue.py"
     assert row["status"] == "building"
+
+
+# --- Partner REST API tests (Q-20261229-1735-c246) ---
+
+
+def test_load_partner_env_explicit_and_dotenv_fallback(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("EXNESS_PARTNER_EMAIL", raising=False)
+    monkeypatch.delenv("EXNESS_PARTNER_PASSWORD", raising=False)
+    monkeypatch.delenv("XM_API_TOKEN", raising=False)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "# comment\n"
+        "EXNESS_PARTNER_EMAIL='partner@example.invalid'\n"
+        "EXNESS_PARTNER_PASSWORD=test-pass-val\n"
+        "XM_API_TOKEN=\"test-xm-val\"\n"
+        "UNRELATED_KEY=ignored\n",
+        encoding="utf-8",
+    )
+    loaded = br._load_partner_env(env=None, env_files=[dotenv])
+    assert loaded == {
+        "EXNESS_PARTNER_EMAIL": "partner@example.invalid",
+        "EXNESS_PARTNER_PASSWORD": "test-pass-val",
+        "XM_API_TOKEN": "test-xm-val",
+    }
+    # Explicit env does NOT fall back to files on disk.
+    explicit = br._load_partner_env(env={"XM_API_TOKEN": "only-this"}, env_files=[dotenv])
+    assert explicit == {"XM_API_TOKEN": "only-this"}
+
+
+def test_exness_api_pagination_date_filter_no_pii_and_rebate_null():
+    calls: list[str] = []
+
+    def fake_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=25.0):
+        calls.append(f"{method} {url}")
+        if url.endswith("/api/auth/"):
+            assert json_body == {"login": "p@example.invalid", "password": "pw"}
+            return 200, {"token": "jwt-test-val"}
+        if "/api/reports/rewards/" in url:
+            assert headers == {"Authorization": "JWT jwt-test-val"}
+            if "offset=0" in url:
+                page1 = [
+                    {
+                        "reward_date": "2026-12-05",
+                        "reward_usd": 10.50,
+                        "client_account": "99887766",
+                        "client_uid": "deadbeef",
+                        "partner_code": "secret_code",
+                    }
+                ] * 500
+                # Out-of-month row must be filtered out defensively
+                page1[0] = {
+                    "reward_date": "2026-11-30",
+                    "reward_usd": 999.00,
+                    "client_account": "11112222",
+                }
+                return 200, {"data": page1, "totals": {"count": 501}}
+            return 200, {
+                "data": [
+                    {"reward_date": "2026-12-28", "reward_usd": 20.25, "client_account": "55443322"}
+                ],
+                "totals": {"count": 501},
+            }
+        if "/api/v2/autorebates/approvals/history/" in url:
+            return 404, {"detail": "not found"}
+        raise AssertionError(url)
+
+    res = br.collect_exness_api(
+        "2026-12",
+        env={"EXNESS_PARTNER_EMAIL": "p@example.invalid", "EXNESS_PARTNER_PASSWORD": "pw"},
+        http_json=fake_http,
+    )
+    assert res is not None
+    # 499 * 10.50 + 20.25 = 5239.50 + 20.25 = 5259.75
+    assert res["gross_commission_usd"] == 5259.75
+    assert res["rebate_paid_usd"] is None
+    assert res["net_after_rebate_usd"] is None
+    assert res["data_as_of"] == "2026-12-28"
+    assert res["source"] == "exness_partner_api"
+    assert res["reasons"] == {
+        "rebate_paid_usd": "rebate_not_in_exness_api",
+        "net_after_rebate_usd": "missing_component",
+    }
+    blob = json.dumps(res)
+    for leaked in ("99887766", "11112222", "55443322", "deadbeef", "secret_code", "p@example.invalid"):
+        assert leaked not in blob
+
+
+def test_exness_api_computes_net_from_dated_approvals_and_raises_on_401():
+    def fake_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=25.0):
+        if url.endswith("/api/auth/"):
+            return 200, {"token": "jwt-ok"}
+        if "/api/reports/rewards/" in url:
+            return 200, {"data": [{"reward_date": "2026-12-10", "reward_usd": 300.0}]}
+        if "/api/v2/autorebates/approvals/history/" in url:
+            return 200, {
+                "data": [
+                    {"approved_at": "2026-12-12T10:00:00Z", "processed_rebate_usd": 45.5},
+                    {"approved_at": "2026-11-30T23:59:59Z", "processed_rebate_usd": 99.0},
+                    {"approved_at": "2026-12-15T10:00:00Z"},  # no USD field
+                ]
+            }
+        raise AssertionError(url)
+
+    res = br.collect_exness_api(
+        "2026-12",
+        env={"EXNESS_PARTNER_EMAIL": "p@example.invalid", "EXNESS_PARTNER_PASSWORD": "pw"},
+        http_json=fake_http,
+    )
+    assert res["gross_commission_usd"] == 300.0
+    assert res["rebate_paid_usd"] == 45.5
+    assert res["net_after_rebate_usd"] == 254.5
+    assert "reasons" not in res
+
+    # Auth 401 -> LoginNeeded
+    with pytest.raises(br.LoginNeeded):
+        br.collect_exness_api(
+            "2026-12",
+            env={"EXNESS_PARTNER_EMAIL": "p@example.invalid", "EXNESS_PARTNER_PASSWORD": "bad"},
+            http_json=lambda m, u, **kw: (401, {"detail": "unauthorized"}),
+        )
+
+
+def test_exness_api_zero_rows_and_missing_creds():
+    assert br.collect_exness_api("2026-12", env={}) is None
+    res = br.collect_exness_api(
+        "2026-12",
+        env={"EXNESS_PARTNER_EMAIL": "p@example.invalid", "EXNESS_PARTNER_PASSWORD": "pw"},
+        http_json=lambda m, u, **kw: (
+            (200, {"token": "jwt-0"}) if u.endswith("/api/auth/")
+            else (200, {"data": []})
+        ),
+    )
+    assert res["gross_commission_usd"] == 0.0
+    assert res["rebate_paid_usd"] is None
+    assert res["source"] == "exness_partner_api"
+
+
+def test_xm_api_tier1a_summary_and_tier1b_direct_fallback():
+    # Tier-1a localhost summary with unavailable paid_rebate object -> rebate None
+    def t1a_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=15.0):
+        assert "/internal/sompong/partner/summary?" in url
+        assert headers == {"Authorization": "Bearer test-internal"}
+        return 200, {"broker": "xm", "commission": 412.75, "paid_rebate": {"value": None, "note": "not in the API"}}
+
+    r1 = br.collect_xm_api(
+        "2026-12",
+        env={"SOMPONG_INTERNAL_KEY": "test-internal", "LUNAR_PARTNER_API_URL": "http://127.0.0.1:3011"},
+        http_json=t1a_http,
+    )
+    assert r1["gross_commission_usd"] == 412.75
+    assert r1["rebate_paid_usd"] is None
+    assert r1["net_after_rebate_usd"] is None
+    assert r1["source"] == "xm_partner_api"
+    assert r1["reasons"]["rebate_paid_usd"] == "rebate_not_in_xm_api"
+
+    # Tier-1a unreachable -> falls back to Tier-1b direct XM_API_TOKEN
+    def t1b_http(method: str, url: str, *, headers=None, json_body=None, timeout_s=15.0):
+        if "127.0.0.1:3011" in url:
+            raise OSError("partner_http_error")
+        assert "/trader-statistics/trades?" in url
+        assert headers == {"Authorization": "Bearer test-xm"}
+        return 200, [
+            {"commission": 15.25, "closeTime": "2026-12-03T12:00:00"},
+            {"commission": 24.75, "closeTime": "2026-12-20T18:00:00"},
+        ]
+
+    r2 = br.collect_xm_api(
+        "2026-12",
+        env={"SOMPONG_INTERNAL_KEY": "test-internal", "XM_API_TOKEN": "test-xm"},
+        http_json=t1b_http,
+    )
+    assert r2["gross_commission_usd"] == 40.0
+    assert r2["rebate_paid_usd"] is None
+    assert r2["data_as_of"] == "2026-12-20"
+    assert r2["source"] == "xm_partner_api"
+
+
+def test_xm_tier1_preserved_when_tier2_browser_needs_login_and_api_only_flag(monkeypatch, capsys):
+    cfg = br.load_config()["brokers"]["xm"]
+    api_xm = {
+        "gross_commission_usd": 200.0,
+        "rebate_paid_usd": None,
+        "net_after_rebate_usd": None,
+        "data_as_of": "2026-12-28",
+        "period_from": "2026-12-01",
+        "period_to": "2026-12-31",
+        "source": "xm_partner_api",
+        "reasons": {"rebate_paid_usd": "rebate_not_in_xm_api", "net_after_rebate_usd": "missing_component"},
+    }
+
+    @contextmanager
+    def ok_lock(key, purpose):
+        yield
+
+    # Tier-2 LoginNeeded must NOT abort Tier-1 REST output!
+    def login_browser(broker, broker_cfg, month):
+        raise br.LoginNeeded("login_needed")
+
+    merged_fail = br.collect_broker(
+        "xm",
+        cfg,
+        "2026-12",
+        lock_factory=ok_lock,
+        browser_fetcher=login_browser,
+        api_fetcher=lambda b, m: dict(api_xm),
+        api_only=False,
+    )
+    assert merged_fail["gross_commission_usd"] == 200.0
+    assert merged_fail["rebate_paid_usd"] is None
+    assert merged_fail["reasons"]["rebate_paid_usd"] == "rebate_not_in_xm_api_and_portal_unavailable"
+
+    # Tier-2 succeeds -> merges rebate_paid_usd and computes net_after_rebate_usd!
+    merged_ok = br.collect_broker(
+        "xm",
+        cfg,
+        "2026-12",
+        lock_factory=ok_lock,
+        browser_fetcher=lambda b, c, m: ("https://mypartners.xm.com/#/reports/traders-trades", XM_OK_HTML),
+        api_fetcher=lambda b, m: dict(api_xm),
+        api_only=False,
+    )
+    assert merged_ok["gross_commission_usd"] == 200.0
+    assert merged_ok["rebate_paid_usd"] == 234.56  # from XM_OK_HTML
+    assert merged_ok["net_after_rebate_usd"] == -34.56
+    assert "reasons" not in merged_ok
+
+    # CLI --api-only never touches browser and returns API result
+    monkeypatch.setattr(br, "collect_exness_api", lambda month: {
+        "gross_commission_usd": 88.0,
+        "rebate_paid_usd": None,
+        "net_after_rebate_usd": None,
+        "data_as_of": "2026-12-28",
+        "period_from": "2026-12-01",
+        "period_to": "2026-12-31",
+        "source": "exness_partner_api",
+        "reasons": {"rebate_paid_usd": "rebate_not_in_exness_api", "net_after_rebate_usd": "missing_component"},
+    })
+    monkeypatch.setattr(br, "_default_browser_fetcher", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("browser called")))
+    rc = br.main(["--month", "2026-12", "--broker", "exness", "--api-only"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["exness"]["gross_commission_usd"] == 88.0
+    assert out["exness"]["source"] == "exness_partner_api"

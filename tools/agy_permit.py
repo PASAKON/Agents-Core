@@ -82,6 +82,35 @@ _EA_SECRET_NAME_RE = re.compile(r"\.env($|\.)|\.(key|pem|p12)\b", re.IGNORECASE)
 # CFO read-only spend_ledger status (exact form only).
 _SPEND_LEDGER_UNITS = frozenset({"usd", "flow_credits", "colab_cu", "elevenlabs_chars", "flow_images"})
 _SPEND_LEDGER_CAP_RE = re.compile(r"\d+(?:\.\d+)?")
+_BROKER_REVENUE_MONTH_RE = re.compile(r"\d{4}-\d{2}")
+_BROKER_REVENUE_BROKERS = frozenset({"xm", "exness", "all"})
+
+
+def _valid_cfo_broker_revenue_args(rest: list[str]) -> bool:
+    """Allow strictly `--month YYYY-MM [--broker xm|exness|all] [--api-only]` (no `--config`/paths)."""
+    month_val: str | None = None
+    saw_broker = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--month":
+            if month_val is not None or i + 1 >= len(rest):
+                return False
+            cand = rest[i + 1]
+            if not _BROKER_REVENUE_MONTH_RE.fullmatch(cand):
+                return False
+            month_val = cand
+            i += 2
+        elif tok == "--broker":
+            if saw_broker or i + 1 >= len(rest) or rest[i + 1] not in _BROKER_REVENUE_BROKERS:
+                return False
+            saw_broker = True
+            i += 2
+        elif tok == "--api-only":
+            i += 1
+        else:
+            return False
+    return month_val is not None
 
 BOX = "bash scripts/paseo/box.sh <<'BOX'\n<your commands>\nBOX"
 CARD = ("If it is really important and no allowed way exists, raise a Run card: bash scripts/hub/org-python.sh "
@@ -915,6 +944,10 @@ def org_python(words: list[str], cwd: str, role: str) -> None:
         ):
             return
         raise No("spend_ledger runs only as cfo: bash scripts/hub/org-python.sh -m tools.spend_ledger status --unit <unit> --month-cap <n>")
+    if name == "broker_revenue":
+        if role == "cfo" and _valid_cfo_broker_revenue_args(rest):
+            return
+        raise No("broker_revenue runs only as cfo: bash scripts/hub/org-python.sh tools/broker_revenue.py --month YYYY-MM [--broker xm|exness|all] [--api-only]")
     if role == PM_ROLE:
         allowed = PM_TOOLS
     else:
