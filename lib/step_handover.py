@@ -64,7 +64,7 @@ def _now_iso() -> str:
 
 def _is_pg_conn(conn: Any) -> bool:
     mod = type(conn).__module__ or ""
-    raw = getattr(conn, "_conn", None)
+    raw = getattr(conn, "_raw", None) or getattr(conn, "_conn", None)
     raw_mod = type(raw).__module__ if raw is not None else ""
     return "db_pg" in mod or "psycopg" in mod or "psycopg" in raw_mod
 

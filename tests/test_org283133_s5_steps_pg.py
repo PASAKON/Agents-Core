@@ -2,15 +2,17 @@
 
 Proves on real Postgres 16:
   1. `schemas/org283133_s5_steps.sql` runs cleanly TWICE (idempotent).
-  2. `step_transitions` UNIQUE blocks duplicate accepts (no NULL uniqueness bypass).
+  2. `step_transitions` partial UNIQUE index blocks duplicate accepts (no NULL uniqueness bypass).
   3. Two SEPARATE Postgres connections racing `admit_atomic` for 1 slot -> strictly 1 admitted, 1 queued.
-  4. Strict state machine + `db.unmet_dependencies()` honoring `release_state` (NULL stays legacy).
+  4. Two SEPARATE Postgres connections accepting upstream A and B simultaneously -> C opens strictly ONCE.
+  5. `db.unmet_dependencies()` honors `release_state` (NULL stays legacy).
 """
 from __future__ import annotations
 
 import os
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -30,6 +32,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@contextmanager
+def _pg_cm():
+    conn = db_pg.connect(ORG_TEST_DB_URL, timeout=10)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def _reset_pg(monkeypatch) -> None:
     monkeypatch.setenv("ORG_DB_URL", ORG_TEST_DB_URL)
     conn = db_pg.connect(ORG_TEST_DB_URL, timeout=10)
@@ -41,11 +52,12 @@ def _reset_pg(monkeypatch) -> None:
         conn.close()
     db_mod.init()
     mig_sql = (ROOT / "schemas" / "org283133_s5_steps.sql").read_text(encoding="utf-8")
-    # Apply migration TWICE to prove idempotency on real Postgres!
+    # Apply the real Postgres migration script TWICE to prove idempotency!
     raw = db_pg.connect(ORG_TEST_DB_URL, timeout=10)
     try:
-        raw._conn.execute(mig_sql)
-        raw._conn.execute(mig_sql)
+        raw._raw.execute(mig_sql)
+        raw.commit()
+        raw._raw.execute(mig_sql)
         raw.commit()
     finally:
         raw.close()
@@ -53,8 +65,8 @@ def _reset_pg(monkeypatch) -> None:
 
 def test_pg_two_connections_admit_race_and_double_accept(monkeypatch) -> None:
     _reset_pg(monkeypatch)
-    s1 = sh.HubStore(lambda: db_pg.connect(ORG_TEST_DB_URL, timeout=10))
-    s2 = sh.HubStore(lambda: db_pg.connect(ORG_TEST_DB_URL, timeout=10))
+    s1 = sh.HubStore(_pg_cm)
+    s2 = sh.HubStore(_pg_cm)
 
     barrier = threading.Barrier(2)
     results: list[dict] = []
@@ -74,7 +86,7 @@ def test_pg_two_connections_admit_race_and_double_accept(monkeypatch) -> None:
     assert sum(1 for r in results if r["queued"]) == 1
     assert len(s1.list_queued("contabo")) == 1
 
-    # Hand-over + UNIQUE guard on Postgres (target_step_id NOT NULL DEFAULT '').
+    # Hand-over + partial UNIQUE guard on Postgres (target_step_id NOT NULL DEFAULT '').
     s1.add_step("PG-A", title="A", owner_role="cto", owner_cto="c1")
     s1.add_step("PG-B", title="B", owner_role="cto", owner_cto="c1", blocked_by=["PG-A"])
     s1.submit_step_report("PG-A", checkpoint="pr", evidence={"sha": "abcdef123"}, actor_role="developer", actor_sid="w1")
@@ -86,8 +98,8 @@ def test_pg_two_connections_admit_race_and_double_accept(monkeypatch) -> None:
 def test_pg_concurrent_upstream_accepts_open_downstream_once(monkeypatch) -> None:
     """Review 2 #2: two connections accepting A and B at the same moment MUST open C strictly once."""
     _reset_pg(monkeypatch)
-    s1 = sh.HubStore(lambda: db_pg.connect(ORG_TEST_DB_URL, timeout=10))
-    s2 = sh.HubStore(lambda: db_pg.connect(ORG_TEST_DB_URL, timeout=10))
+    s1 = sh.HubStore(_pg_cm)
+    s2 = sh.HubStore(_pg_cm)
 
     s1.add_step("UP-A", title="A", owner_role="cto", owner_cto="c1")
     s1.add_step("UP-B", title="B", owner_role="cto", owner_cto="c1")
