@@ -90,7 +90,7 @@ One pre-edit operator (`roles/capture_operator.md`, CEO ruling 2026-12-28 `#101`
    **Why hard:** safety and scope of authorization — acts on third-party systems or live money/identity outside read-only demo capture; `tools/capture_operator.py` enforces `ActionRefused` both statically and on live DOM elements (`LIVE_ELEMENT_JS`).
 
 4. **HARD — Eye-audit every captured still and video keyframe at full `1080x1920` resolution; `pack_contact_sheet.jpg` or exit code `0` alone is not verification (`CEO/CTO 2026-09-23`).**
-   **Why hard:** safety — `320px` contact-sheet thumbnails hide `14px` sharp reviewer IDs (`FX3090996564`) and small promo badges that only appear at full resolution.
+   **Why hard:** safety — `320px` contact-sheet thumbnails hide `14px` sharp reviewer IDs and small promo badges that only appear at full resolution.
 
 5. **HARD — Credit pills (`credit_pill`, e.g. `ขอบคุณภาพจาก @BloombergTV + @Reuters`, using `+` never `·`) are allowed ONLY on `news_clip` and third-party `real_photo`; `coerce_credit_pill()` strips them on `screen_video`, `chart_capture`, `logo_icon`, and `none` (`CEO 2026-11-19 & 2026-12-28`).**
    **Why hard:** brand/compliance rule enforced in code — public web tools anyone can open (`TradingView`, `ForexFactory`, `Investing.com`) carry no photo credit, whereas third-party news broadcasts/photos require attribution without banned social glyphs (`·`).
@@ -145,7 +145,7 @@ items:
 
 ## Failure modes seen
 
-- **2026-09-23 (270px contact sheet missed sharp reviewer ID):** `pack_contact_sheet.jpg` alone hid `FX3090996564` next to a blurred avatar. Always open full-size `1080x1920` assets before `archive`.
+- **2026-09-23 (270px contact sheet missed sharp reviewer ID):** `pack_contact_sheet.jpg` alone hid a sharp reviewer ID next to a blurred avatar. Always open full-size `1080x1920` assets before `archive`.
 - **2026-09-23 (Uncensored copy left in delivery folder):** Leaving a `*-clean.png` reference file inside the pack risks the Editor cutting uncensored promos/PII onto screen. Keep only censored assets inside `<pack_dir>/items/`.
 - **2026-11-19 (Outdated search clip & eye-guessed boxes):** Generic search queries returned 2018/2023 clips; always check `ffprobe` creation date + broadcast chyron, and compute highlight boxes from pixel ink bounds (`tools/bl_real_event_refs.py measure`) rather than guessing coordinates.
 - **2026-12-28 (`credit_pill` glyph & type drift):** Using middle dot `·` in credit pills trips `check-post-text.sh --mode social`, and putting `ขอบคุณภาพจาก` on public web captures clutters UI screens. Use `+` separator and restrict `credit_pill` strictly to `news_clip` and `real_photo`.
