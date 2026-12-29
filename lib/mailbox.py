@@ -367,18 +367,26 @@ def _touch_drained_marker(role: str, session_id: str, root: Path | None = None) 
         pass
 
 
-def drain(role: str, session_id: str, *, root: Path | None = None) -> list[dict]:
+def drain(
+    role: str,
+    session_id: str,
+    *,
+    root: Path | None = None,
+    archive: bool = False,
+) -> list[dict]:
     """Exactly-once: each letter is read, handed back, and only THEN
     deleted -- never delete-then-read. A letter that fails to parse is left
     in place rather than silently discarded, and is simply skipped (no
     output) -- this runs from a UserPromptSubmit hook on every prompt of
     every session, so it must never raise or print noise of its own.
 
-    Envelope mode: the letter is moved to `<box>/read/` with `read_at` set
-    instead of being deleted (see `_archive`), and read letters past
-    RETAIN_DAYS are pruned. Still exactly-once: an archived letter is no
-    longer in the box, so no later drain returns it."""
-    if envelope_on():
+    Envelope mode (or `archive=True`, used by AGY PreInvocation so `tools.letters`
+    remains readable in Paseo AGY rooms even when `ORG_MAIL_ENVELOPE` is unset):
+    the letter is moved to `<box>/read/` with `read_at` set instead of being
+    deleted (see `_archive`), and read letters past RETAIN_DAYS are pruned.
+    Still exactly-once: an archived letter is no longer in the box, so no later
+    drain returns it."""
+    if envelope_on() or archive:
         out = _drain_envelope(role, session_id, root)
         _touch_drained_marker(role, session_id, root)
         _note_drained_read_proof(out)

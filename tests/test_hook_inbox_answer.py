@@ -237,3 +237,37 @@ def test_silent_cancel_letter_prints_full_cancel_reason_on_next_user_wake(box, m
     assert f"    > CEO cancel reason in full ({QID}):" in lines
     assert f"    > {long_reason}" in lines
 
+
+def test_agy_preinvocation_archives_to_read_dir_without_envelope_env(box, monkeypatch, tmp_path):
+    """In Paseo AGY rooms (conversationId set, ORG_MAIL_ENVELOPE unset), drained
+    letters must still move into `<box>/read/` so `tools.letters list|read` can
+    retrieve them even if ACP drops ephemeralMessage steps."""
+    monkeypatch.setenv("ORG_ROOT", str(tmp_path))
+    msg = {
+        "from": {"role": "coo", "session_id": "4da7cfa6"},
+        "to": {"role": "project_head", "session_id": PH},
+        "chain": ["coo:4da7cfa6"],
+        "sent_at": "2026-12-29T21:37:01Z",
+        "body": "COS follow-up note for CTO room",
+    }
+    (box / "20261229T213701000000Z-coo-4da7cfa6.json").write_text(
+        json.dumps(msg, indent=2), encoding="utf-8"
+    )
+    payload = {"conversationId": "dd143fc0-2ddc-4472-8414-9d0494878d76"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="utf-8", write_through=True)
+    with redirect_stdout(out):
+        assert hook.main() == 0
+    out.flush()
+    parsed = json.loads(raw.getvalue().decode("utf-8"))
+    assert "COS follow-up note for CTO room" in parsed["injectSteps"][0]["ephemeralMessage"]
+    assert list(box.glob("*.json")) == []
+    archived = list((box / "read").glob("*.json"))
+    assert len(archived) == 1
+    items = mailbox.list_letters("project_head", PH)
+    assert len(items) == 1
+    full = mailbox.read_letter("project_head", PH, items[0]["id"])
+    assert full is not None and "COS follow-up note for CTO room" in full["body"]
+
+
