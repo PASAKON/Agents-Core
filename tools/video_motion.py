@@ -1,17 +1,19 @@
-"""VIDEO-283133 V2 (PR 2, Review 1): per-layer motion over time, entrance/exit windows,
-text timing refinement, and mixed audio onsets.
+"""VIDEO-283133 V2 (PR 2, Review 2): per-layer motion over time, camera-compensated
+entrance/exit windows, fast seeking + cached SIFT, text timing refinement, and mixed audio onsets.
 
 Pure OpenCV + NumPy + ffmpeg (-threads 1). Zero scipy dependency, zero paid APIs, $0.
-  - Slow zoom AND zoom-out-and-back pulses NEVER read as `static` (uses full-shot
-    excursion across >=8 samples/shot, never just first-vs-last).
-  - Fewer than 2 matched samples => `move_type: "not_measured"`, `is_static: None`.
-  - Layer entrance/exit compares against the pre-change start frame (so a layer that
-    enters and stays to the cut reports the real `enter_s` and `exit: "at cut"`).
-  - `analyze_clip_motion()` tracks EVERY matched layer per shot (not just one).
-  - `text_entrance_exit()` refines times to `precision_s: 0.05` on frames when a clip
-    is provided, or explicitly reports `precision_s: 1.0` otherwise.
-  - `audio_onsets` clearly notes "mixed with voice" and flags onsets within 0.1 s of
-    a cut or entrance as `likely_effect: True`.
+  - Review 2 #1: 10 fps small-gray pre-scan + SIFT on grid & change peaks (catches 0.3 s punches).
+    Reports `sample_gap_s`; never reports `static` when `sample_gap_s > 0.15` (reports `not_measured`).
+  - Review 2 #2: Whole-frame `detect_layer_window` compensates camera similarity motion
+    (zoom/pan/rotate) before diffing, so slow zoom with no new layer reports `no_change`,
+    while a layer entering during a zoom is caught. Uncompensatable motion -> `not_measured`.
+  - Review 2 #3: Seeks directly to just before `start_s` (verifies `CAP_PROP_POS_FRAMES`),
+    caches reference SIFT features once per call, and shares one `cv2.VideoCapture` in
+    `analyze_clip_motion()`.
+  - Review 2 #4: Uses `present_from_start` when a matched layer is present from frame 0
+    without changing, and `no_change` for a whole frame with no entrance (`not_found` only
+    when a searched source image never matches).
+  - CLI fails honestly (`status: "not_measured"`, exit 2) when `cv2` is unavailable.
 """
 from __future__ import annotations
 
@@ -25,26 +27,67 @@ from typing import Any
 
 SCHEMA_VERSION = "video_motion_layers.v2"
 MIN_SHOT_SAMPLES = 8
+DEFAULT_SCAN_FPS = 10.0
+MAX_STATIC_GAP_S = 0.15
 ONSET_EFFECT_TOL_S = 0.10
 
+_DETECTOR_CACHE: dict[str, Any] = {}
 
-def _create_detector():
+
+def _get_detector():
+    """Return a cached `(detector, norm)` pair (SIFT preferred, ORB fallback)."""
     import cv2
 
-    if hasattr(cv2, "SIFT_create"):
-        return cv2.SIFT_create(nfeatures=800), cv2.NORM_L2
-    return cv2.ORB_create(nfeatures=1000), cv2.NORM_HAMMING
+    if "pair" not in _DETECTOR_CACHE:
+        if hasattr(cv2, "SIFT_create"):
+            _DETECTOR_CACHE["pair"] = (cv2.SIFT_create(nfeatures=600), cv2.NORM_L2)
+        else:
+            _DETECTOR_CACHE["pair"] = (cv2.ORB_create(nfeatures=900), cv2.NORM_HAMMING)
+    return _DETECTOR_CACHE["pair"]
 
 
-def _estimate_similarity(ref_gray, frm_gray, *, ratio: float = 0.75, min_inliers: int = 8) -> dict[str, Any] | None:
-    """Estimate isotropic scale, center (x, y), and rotation from `ref_gray` -> `frm_gray`."""
+def _fit_max_side(gray, max_side: int):
+    import cv2
+
+    h, w = gray.shape[:2]
+    m = max(h, w)
+    if m <= max_side or m <= 0:
+        return gray, 1.0
+    sc = float(max_side) / float(m)
+    nh = max(2, int(round(h * sc)))
+    nw = max(2, int(round(w * sc)))
+    return cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_AREA), sc
+
+
+def _extract_features(gray, *, max_side: int = 480) -> dict[str, Any]:
+    """Extract and cache SIFT/ORB keypoints + descriptors ONCE for a reference image."""
+    import cv2
+
+    g, sc = _fit_max_side(gray, max_side) if max_side else (gray, 1.0)
+    det, norm = _get_detector()
+    kp, des = det.detectAndCompute(g, None)
+    return {"gray": g, "scale": sc, "kp": kp or (), "des": des, "norm": norm, "h": g.shape[0], "w": g.shape[1]}
+
+
+def _estimate_similarity_cached(
+    ref: dict[str, Any],
+    frm_gray,
+    *,
+    frm_max_side: int = 480,
+    ratio: float = 0.75,
+    min_inliers: int = 8,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Estimate similarity transform `ref` -> `frm_gray` using cached reference features."""
     import cv2
     import numpy as np
 
-    det, norm = _create_detector()
-    kp1, des1 = det.detectAndCompute(ref_gray, None)
-    kp2, des2 = det.detectAndCompute(frm_gray, None)
-    if des1 is None or des2 is None or len(kp1) < 4 or len(kp2) < 4:
+    kp1, des1 = ref["kp"], ref["des"]
+    if des1 is None or len(kp1) < 4:
+        return None
+    fg, s_frm = _fit_max_side(frm_gray, frm_max_side) if frm_max_side else (frm_gray, 1.0)
+    det, norm = _get_detector()
+    kp2, des2 = det.detectAndCompute(fg, None)
+    if des2 is None or len(kp2) < 4:
         return None
     matcher = cv2.BFMatcher(norm)
     raw = matcher.knnMatch(des1, des2, k=2)
@@ -54,7 +97,7 @@ def _estimate_similarity(ref_gray, frm_gray, *, ratio: float = 0.75, min_inliers
     pts1 = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
     pts2 = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
     M, inliers_mask = cv2.estimateAffinePartial2D(
-        pts1, pts2, method=cv2.RANSAC, ransacReprojThreshold=4.0, maxIters=2000, confidence=0.99,
+        pts1, pts2, method=cv2.RANSAC, ransacReprojThreshold=4.0, maxIters=1500, confidence=0.99,
     )
     if M is None or inliers_mask is None:
         return None
@@ -64,13 +107,18 @@ def _estimate_similarity(ref_gray, frm_gray, *, ratio: float = 0.75, min_inliers
 
     a, b, tx = float(M[0, 0]), float(M[0, 1]), float(M[0, 2])
     c, d, ty = float(M[1, 0]), float(M[1, 1]), float(M[1, 2])
-    scale = math.sqrt(max(1e-12, a * a + c * c))
+    raw_scale = math.sqrt(max(1e-12, a * a + c * c))
+    if raw_scale < 0.05 or raw_scale > 20.0:
+        return None
+    # Adjust scale when ref and frame were downsized by different factors.
+    s_ref = float(ref["scale"])
+    scale = raw_scale * (s_ref / max(1e-6, float(s_frm)))
     rot_deg = math.degrees(math.atan2(c, a))
-    rh, rw = ref_gray.shape[:2]
-    fh, fw = frm_gray.shape[:2]
+    rh, rw = float(ref["h"]), float(ref["w"])
+    fh, fw = fg.shape[:2]
     cx = (a * (rw * 0.5) + b * (rh * 0.5) + tx) / max(1.0, float(fw))
     cy = (c * (rw * 0.5) + d * (rh * 0.5) + ty) / max(1.0, float(fh))
-    return {
+    info = {
         "scale": round(scale, 5),
         "scale_pct": round(scale * 100.0, 2),
         "x": round(cx, 4),
@@ -78,6 +126,31 @@ def _estimate_similarity(ref_gray, frm_gray, *, ratio: float = 0.75, min_inliers
         "rotation_deg": round(rot_deg, 3),
         "inliers": inliers,
     }
+    return M, info
+
+
+def _estimate_similarity(ref_gray, frm_gray, *, ratio: float = 0.75, min_inliers: int = 8) -> dict[str, Any] | None:
+    """Convenience wrapper matching `ref_gray` -> `frm_gray`."""
+    ref = _extract_features(ref_gray)
+    res = _estimate_similarity_cached(ref, frm_gray, ratio=ratio, min_inliers=min_inliers)
+    return res[1] if res is not None else None
+
+
+def _seek_to_frame(cap, target_idx: int) -> int:
+    """Seek just before `target_idx`, verify `CAP_PROP_POS_FRAMES`, and retry earlier if overshot."""
+    import cv2
+
+    if target_idx <= 2:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        return 0
+    for back in (2, 45, target_idx):
+        seek_to = max(0, target_idx - back)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, seek_to)
+        cur = int(round(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0))
+        if cur <= target_idx:
+            return cur
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    return 0
 
 
 def _sample_shot_frames(
@@ -85,15 +158,21 @@ def _sample_shot_frames(
     start_s: float,
     end_s: float,
     *,
-    sample_fps: float = 1.0,
+    sample_fps: float = DEFAULT_SCAN_FPS,
     min_samples: int = 1,
+    cap=None,
+    max_side: int | None = None,
 ) -> list[tuple[float, Any]]:
-    """Return `[(t_s, bgr_frame), ...]` covering `[start_s, end_s]` including both edges."""
+    """Return `[(t_s, bgr_frame), ...]` covering `[start_s, end_s]` with fast start-seeking."""
     import cv2
 
     cv2.setNumThreads(1)
-    cap = cv2.VideoCapture(str(clip))
+    owns_cap = cap is None
+    if owns_cap:
+        cap = cv2.VideoCapture(str(clip))
     if not cap.isOpened():
+        if owns_cap:
+            cap.release()
         return []
     out: list[tuple[float, Any]] = []
     try:
@@ -110,12 +189,12 @@ def _sample_shot_frames(
             span = s1 - s0
             n_by_fps = int(math.ceil(span * max(0.2, float(sample_fps)))) + 1
             n_target = max(int(min_samples), n_by_fps)
-            eff_end = max(s0 + 0.01, s1 - 0.05)
+            eff_end = max(s0 + 0.01, s1 - 0.02)
             if n_target <= 1:
-                ts_list = [round(s0 + 0.01, 3)]
+                ts_list = [round(s0, 3)]
             else:
                 ts_list = [
-                    round(s0 + 0.01 + (eff_end - (s0 + 0.01)) * (i / (n_target - 1)), 3)
+                    round(s0 + (eff_end - s0) * (i / (n_target - 1)), 3)
                     for i in range(n_target)
                 ]
         target_map: dict[int, float] = {}
@@ -127,19 +206,79 @@ def _sample_shot_frames(
                 target_map[fidx] = round(fidx / fps, 3)
         if not target_map:
             return []
+        min_needed = min(target_map)
         max_needed = max(target_map)
-        cur = 0
+        cur = _seek_to_frame(cap, min_needed)
         while cur <= max_needed:
             if not cap.grab():
                 break
             if cur in target_map:
                 ok, bgr = cap.retrieve()
                 if ok and bgr is not None:
+                    if max_side is not None:
+                        h, w = bgr.shape[:2]
+                        m = max(h, w)
+                        if m > max_side:
+                            sc = float(max_side) / float(m)
+                            bgr = cv2.resize(bgr, (max(2, int(round(w * sc))), max(2, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
                     out.append((target_map[cur], bgr))
             cur += 1
     finally:
-        cap.release()
+        if owns_cap:
+            cap.release()
     return out
+
+
+def _max_time_gap(ts_list: list[float]) -> float:
+    if len(ts_list) < 2:
+        return float("inf")
+    return round(max(b - a for a, b in zip(ts_list, ts_list[1:])), 3)
+
+
+def _select_motion_indices(thumbs: list[Any], *, min_samples: int = MIN_SHOT_SAMPLES) -> list[int]:
+    """Select evenly-spaced baseline indices PLUS every frame-diff change peak & its neighbors."""
+    import numpy as np
+
+    n = len(thumbs)
+    if n <= max(min_samples, 12):
+        return list(range(n))
+
+    keep: set[int] = set()
+    # Even baseline grid covering start..end.
+    n_grid = max(min_samples, min(n, 10))
+    for i in range(n_grid):
+        keep.add(int(round((n - 1) * (i / max(1, n_grid - 1)))))
+
+    # Cheap frame-to-frame diff pass on tiny 160px grayscale thumbnails.
+    diffs = np.array(
+        [0.0] + [float(np.mean(np.abs(thumbs[i].astype(np.float32) - thumbs[i - 1].astype(np.float32)))) for i in range(1, n)],
+        dtype=np.float32,
+    )
+    med = float(np.median(diffs[1:])) if n > 1 else 0.0
+    mad = float(np.median(np.abs(diffs[1:] - med))) if n > 1 else 0.0
+    thresh = max(1.0, med + 2.0 * 1.4826 * mad)
+
+    # Mark every local peak above threshold AND any sharp burst neighborhood so a 0.3 s punch is hit!
+    for i in range(1, n):
+        if diffs[i] >= thresh:
+            for j in (i - 1, i, i + 1):
+                if 0 <= j < n:
+                    keep.add(j)
+
+    # Also ensure we sample the single largest cumulative excursion from frame 0.
+    start_diffs = [float(np.mean(np.abs(thumbs[i].astype(np.float32) - thumbs[0].astype(np.float32)))) for i in range(n)]
+    peak_cum = int(np.argmax(start_diffs))
+    if start_diffs[peak_cum] >= 1.0:
+        for j in (peak_cum - 1, peak_cum, peak_cum + 1):
+            if 0 <= j < n:
+                keep.add(j)
+
+    # Also sample local peaks in cumulative diff from frame 0 (catches slow-to-fast pulses cleanly).
+    for i in range(1, n - 1):
+        if start_diffs[i] >= 1.5 and start_diffs[i] >= start_diffs[i - 1] and start_diffs[i] >= start_diffs[i + 1]:
+            keep.add(i)
+
+    return sorted(keep)
 
 
 def measure_layer_motion(
@@ -148,45 +287,69 @@ def measure_layer_motion(
     end_s: float,
     *,
     source_img_bgr=None,
-    sample_fps: float = 1.0,
+    sample_fps: float = DEFAULT_SCAN_FPS,
     min_samples: int = MIN_SHOT_SAMPLES,
     scale_thresh_pct: float = 1.0,
     pan_thresh_norm: float = 0.01,
     rot_thresh_deg: float = 0.5,
+    cap=None,
 ) -> dict[str, Any]:
     """Track layer/shot `scale`, `x`, `y`, `rotation_deg` over `[start_s, end_s]`.
 
-    Review 1 #8 & #9:
-      - Samples at least `min_samples` (default 8) frames per shot.
-      - Uses full-shot excursion (so zoom-to-112%-and-back reads as `zoom_pulse`, never `static`).
-      - Fewer than 2 matched samples returns `move_type: "not_measured"`, `is_static: None`.
+    Review 2 #1 & #3:
+      - Fast start-seek decode at `sample_fps` (default 10 fps = 0.1 s gap).
+      - Cheap 160px grayscale pre-scan selects baseline grid + every change peak (catches 0.3 s punches).
+      - Reference SIFT features are extracted ONCE per call.
+      - Never reports `static` when `sample_gap_s > 0.15` (returns `not_measured`).
+      - Fewer than 2 matched samples returns `not_measured`, `is_static: None`.
     """
     import cv2
 
     cv2.setNumThreads(1)
-    frames = _sample_shot_frames(clip, start_s, end_s, sample_fps=sample_fps, min_samples=min_samples)
-    if not frames:
-        return {"move_type": "not_measured", "is_static": None, "window": None, "samples": []}
-
-    ref_gray = (
-        cv2.cvtColor(source_img_bgr, cv2.COLOR_BGR2GRAY)
-        if (source_img_bgr is not None and source_img_bgr.ndim == 3)
-        else (source_img_bgr if source_img_bgr is not None else cv2.cvtColor(frames[0][1], cv2.COLOR_BGR2GRAY))
+    eff_fps = float(sample_fps)
+    frames = _sample_shot_frames(
+        clip, start_s, end_s,
+        sample_fps=eff_fps, min_samples=min_samples, cap=cap, max_side=480,
     )
+    if not frames:
+        return {"move_type": "not_measured", "is_static": None, "window": None, "sample_gap_s": None, "samples": []}
 
+    scan_ts = [t_s for t_s, _ in frames]
+    sample_gap_s = _max_time_gap(scan_ts)
+
+    # Small grayscale thumbs for cheap change-peak selection.
+    thumbs = []
+    grays = []
+    for _, bgr in frames:
+        g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        grays.append(g)
+        tg, _ = _fit_max_side(g, 160)
+        thumbs.append(tg)
+
+    sel_idx = _select_motion_indices(thumbs, min_samples=min_samples)
+
+    if source_img_bgr is not None:
+        ref_gray = cv2.cvtColor(source_img_bgr, cv2.COLOR_BGR2GRAY) if source_img_bgr.ndim == 3 else source_img_bgr
+        # For P5 (single matched frame when source image is supplied), check all scanned frames if <= 20, else selected.
+        if len(frames) <= 20:
+            sel_idx = list(range(len(frames)))
+    else:
+        ref_gray = grays[0]
+
+    ref_feats = _extract_features(ref_gray, max_side=480)
     samples: list[dict[str, Any]] = []
-    for t_s, bgr in frames:
-        fg = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        est = _estimate_similarity(ref_gray, fg)
-        if est is not None:
-            samples.append({"t_s": t_s, **est})
+    for idx in sel_idx:
+        t_s = frames[idx][0]
+        res = _estimate_similarity_cached(ref_feats, grays[idx], frm_max_side=480)
+        if res is not None:
+            samples.append({"t_s": t_s, **res[1]})
 
-    # Review 1 #9 (P5): fewer than 2 matched samples is NOT `static` — it is `not_measured`!
     if len(samples) < 2:
         return {
             "move_type": "not_measured",
             "is_static": None,
             "window": None,
+            "sample_gap_s": None if not math.isfinite(sample_gap_s) else sample_gap_s,
             "samples": samples,
         }
 
@@ -223,6 +386,21 @@ def measure_layer_motion(
         kinds.append("rotate")
 
     if not kinds:
+        # Review 2 #1: NEVER claim `static` if the scan gap exceeds 0.15 s!
+        if (not math.isfinite(sample_gap_s)) or sample_gap_s > MAX_STATIC_GAP_S:
+            return {
+                "move_type": "not_measured",
+                "reason": "sample_gap_too_wide",
+                "is_static": None,
+                "window": None,
+                "sample_gap_s": None if not math.isfinite(sample_gap_s) else sample_gap_s,
+                "scale_start_pct": first["scale_pct"],
+                "scale_end_pct": last["scale_pct"],
+                "scale_min_pct": round(scale_min, 2),
+                "scale_max_pct": round(scale_max, 2),
+                "scale_excursion_pct": scale_excursion_pct,
+                "samples": samples,
+            }
         move_type = "static"
         window = None
     else:
@@ -247,6 +425,8 @@ def measure_layer_motion(
         "kinds": kinds,
         "is_static": move_type == "static",
         "window": window,
+        "sample_gap_s": None if not math.isfinite(sample_gap_s) else sample_gap_s,
+        "sift_samples": len(samples),
         "scale_start_pct": first["scale_pct"],
         "scale_end_pct": last["scale_pct"],
         "scale_min_pct": round(scale_min, 2),
@@ -269,120 +449,200 @@ def detect_layer_window(
     *,
     region_norm: tuple[float, float, float, float] | None = None,
     source_img_bgr=None,
-    sample_fps: float = 10.0,
+    sample_fps: float = DEFAULT_SCAN_FPS,
     diff_thresh: float = 18.0,
     min_inliers: int = 8,
+    layer_matched: bool = False,
+    cap=None,
 ) -> dict[str, Any]:
     """Detect a layer's entrance and exit times inside `[start_s, end_s]`.
 
-    Review 1 #7 (P3): compares each frame against the PRE-CHANGE start frame (`crops[0]`),
-    NEVER the mean of first+last (which hid layers that enter and stay until the cut!).
-    Reports `exit: "at cut"` when still present at the end of the shot.
+    Review 2 #2 & #4:
+      - Whole-frame mode (no `region_norm`, no `source_img_bgr`) compensates camera
+        similarity motion (zoom/pan/rotate) before diffing, so a slow zoom with no
+        new layer returns `status: "no_change"`, while a layer entering during a zoom
+        is caught. Uncompensatable textured motion returns `status: "not_measured"`.
+      - When a matched layer is present from frame 0 and never changes, returns
+        `status: "present_from_start"` (never misleading `not_found`).
+      - Returns `status: "not_found"` ONLY when a searched `source_img_bgr` never matches.
     """
     import cv2
     import numpy as np
 
     cv2.setNumThreads(1)
-    frames = _sample_shot_frames(clip, start_s, end_s, sample_fps=sample_fps, min_samples=max(8, int((end_s - start_s) * 4)))
+    frames = _sample_shot_frames(
+        clip, start_s, end_s,
+        sample_fps=sample_fps, min_samples=max(8, int((end_s - start_s) * 4)), cap=cap,
+    )
     if not frames:
         return {"status": "not_measured", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "none", "peak_diff": 0.0}
 
     if source_img_bgr is not None:
         ref_gray = cv2.cvtColor(source_img_bgr, cv2.COLOR_BGR2GRAY) if source_img_bgr.ndim == 3 else source_img_bgr
-        active_ts = []
-        last_present = False
-        for idx, (t_s, bgr) in enumerate(frames):
+        ref_feats = _extract_features(ref_gray, max_side=480)
+        active_idx = []
+        for idx, (_, bgr) in enumerate(frames):
             fg = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            est = _estimate_similarity(ref_gray, fg, min_inliers=min_inliers)
-            if est is not None:
-                active_ts.append(t_s)
-                if idx == len(frames) - 1:
-                    last_present = True
-        if not active_ts:
+            if _estimate_similarity_cached(ref_feats, fg, frm_max_side=480, min_inliers=min_inliers) is not None:
+                active_idx.append(idx)
+        if not active_idx:
             return {"status": "not_found", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "sift_presence", "peak_diff": 0.0}
-        enter_s = active_ts[0]
-        exit_s = end_s if last_present else active_ts[-1]
+        present_start = active_idx[0] == 0
+        stays_to_cut = active_idx[-1] >= len(frames) - 1
+        enter_s = frames[active_idx[0]][0]
+        exit_s = end_s if stays_to_cut else frames[active_idx[-1]][0]
+        status = "present_from_start" if (present_start and stays_to_cut) else "measured"
         return {
-            "status": "measured",
-            "enter_s": round(enter_s, 3),
+            "status": status,
+            "enter_s": round(start_s if present_start else enter_s, 3),
             "exit_s": round(exit_s, 3),
-            "exit": "at cut" if last_present else "before cut",
-            "duration_s": round(max(0.0, exit_s - enter_s), 3),
+            "exit": "at cut" if stays_to_cut else "before cut",
+            "duration_s": round(max(0.0, exit_s - (start_s if present_start else enter_s)), 3),
             "method": "sift_presence",
             "peak_diff": 0.0,
         }
 
-    crops: list[tuple[float, np.ndarray]] = []
-    for t_s, bgr in frames:
-        h, w = bgr.shape[:2]
-        if region_norm is not None:
+    if region_norm is not None:
+        crops: list[tuple[float, np.ndarray]] = []
+        for t_s, bgr in frames:
+            h, w = bgr.shape[:2]
             x0, y0, x1, y1 = region_norm
             px0, py0 = max(0, int(x0 * w)), max(0, int(y0 * h))
             px1, py1 = min(w, int(math.ceil(x1 * w))), min(h, int(math.ceil(y1 * h)))
             crop = bgr[py0:py1, px0:px1]
-        else:
-            m = max(h, w)
-            if m > 320:
-                sc = 320.0 / float(m)
-                crop = cv2.resize(bgr, (max(2, int(round(w * sc))), max(2, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
-            else:
-                crop = bgr
-        if crop.size > 0:
-            crops.append((t_s, crop.astype(np.float32)))
-    if len(crops) < 3:
-        return {"status": "not_measured", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "region_diff", "peak_diff": 0.0}
-
-    # Pre-change baseline = start frame ONLY (so a layer entering and staying to the cut is caught!).
-    baseline = crops[0][1]
-    if region_norm is not None:
+            if crop.size > 0:
+                crops.append((t_s, crop.astype(np.float32)))
+        if len(crops) < 3:
+            return {"status": "not_measured", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "region_diff", "peak_diff": 0.0}
+        baseline = crops[0][1]
         diffs = [(t_s, float(np.mean(np.abs(c - baseline)))) for t_s, c in crops]
         active_idx = [i for i, (_, d) in enumerate(diffs) if i > 0 and d >= diff_thresh]
         peak_diff = max(d for _, d in diffs)
-        peak_frac = None
         if peak_diff < diff_thresh or not active_idx:
-            return {"status": "not_found", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "start_ref_diff", "peak_diff": round(peak_diff, 2)}
-    else:
-        # Whole frame: a layer covering 10-25% of the frame dilutes the mean diff, so also
-        # trigger when >=3% of pixels change strongly (>=20 grey levels in any channel).
-        metrics = []
-        for t_s, c in crops:
-            ad = np.abs(c - baseline)
-            mean_d = float(np.mean(ad))
-            frac_c = float(np.mean(np.max(ad, axis=2) >= 20.0)) if ad.ndim == 3 else float(np.mean(ad >= 20.0))
-            metrics.append((t_s, mean_d, frac_c))
-        diffs = [(t_s, mean_d) for t_s, mean_d, _ in metrics]
-        peak_diff = max(mean_d for _, mean_d, _ in metrics)
-        peak_frac = max(frac_c for _, _, frac_c in metrics)
-        active_idx = [
-            i for i, (_, mean_d, frac_c) in enumerate(metrics)
-            if i > 0 and (mean_d >= diff_thresh or frac_c >= 0.03)
-        ]
-        if not active_idx:
-            return {"status": "not_found", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "start_ref_diff", "peak_diff": round(peak_diff, 2), "peak_frac_changed": round(peak_frac, 4)}
+            return {
+                "status": "present_from_start" if layer_matched else "no_change",
+                "enter_s": round(start_s, 3) if layer_matched else None,
+                "exit_s": round(end_s, 3) if layer_matched else None,
+                "exit": "at cut" if layer_matched else None,
+                "duration_s": round(max(0.0, end_s - start_s), 3) if layer_matched else 0.0,
+                "method": "start_ref_diff",
+                "peak_diff": round(peak_diff, 2),
+            }
+        runs: list[list[int]] = [[active_idx[0]]]
+        for i in active_idx[1:]:
+            if i - runs[-1][-1] <= 2:
+                runs[-1].append(i)
+            else:
+                runs.append([i])
+        best_run = max(runs, key=len)
+        enter_s = diffs[best_run[0]][0]
+        stays_to_cut = best_run[-1] >= len(diffs) - 2
+        exit_s = end_s if stays_to_cut else diffs[best_run[-1]][0]
+        return {
+            "status": "measured",
+            "enter_s": round(enter_s, 3),
+            "exit_s": round(exit_s, 3),
+            "exit": "at cut" if stays_to_cut else "before cut",
+            "duration_s": round(max(0.0, exit_s - enter_s), 3),
+            "method": "start_ref_diff",
+            "peak_diff": round(peak_diff, 2),
+        }
 
-    # Group contiguous runs and take the longest run.
-    runs: list[list[int]] = [[active_idx[0]]]
+    # Whole-frame mode: compensate camera similarity motion before diffing!
+    small_grays: list[tuple[float, np.ndarray]] = []
+    for t_s, bgr in frames:
+        g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+        gs, _ = _fit_max_side(g, 320)
+        small_grays.append((t_s, gs))
+    if len(small_grays) < 3:
+        return {"status": "not_measured", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "compensated_diff", "peak_diff": 0.0}
+
+    base_g = small_grays[0][1]
+    base_feats = _extract_features(base_g, max_side=320)
+    textured = base_feats["des"] is not None and len(base_feats["kp"]) >= 8
+
+    metrics: list[tuple[float, float, float]] = [(small_grays[0][0], 0.0, 0.0)]
+    uncompensated = 0
+    fh, fw = base_g.shape[:2]
+    full_mask_src = np.full((fh, fw), 255, dtype=np.uint8)
+    erode_k = cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+    base_blur = cv2.GaussianBlur(base_g, (3, 3), 0)
+    pix_thresh = 28.0 if textured else 20.0
+
+    for t_s, fg in small_grays[1:]:
+        if textured:
+            est = _estimate_similarity_cached(base_feats, fg, frm_max_side=320, min_inliers=min_inliers)
+            if est is None:
+                uncompensated += 1
+                continue
+            M, _ = est
+            warped_base = cv2.warpAffine(base_blur, M, (fw, fh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            valid = cv2.warpAffine(full_mask_src, M, (fw, fh), flags=cv2.INTER_NEAREST, borderValue=0)
+            valid = cv2.erode(valid, erode_k) > 0
+            if int(valid.sum()) < max(64, int(0.15 * fw * fh)):
+                uncompensated += 1
+                continue
+            fg_blur = cv2.GaussianBlur(fg, (3, 3), 0)
+            ad = np.abs(fg_blur.astype(np.float32) - warped_base.astype(np.float32))[valid]
+            mean_d = float(np.mean(ad))
+            frac_c = float(np.mean(ad >= pix_thresh))
+        else:
+            ad = np.abs(fg.astype(np.float32) - base_g.astype(np.float32))
+            mean_d = float(np.mean(ad))
+            frac_c = float(np.mean(ad >= pix_thresh))
+        metrics.append((t_s, mean_d, frac_c))
+
+    if textured and uncompensated > (len(small_grays) - 1) * 0.5:
+        return {
+            "status": "not_measured",
+            "reason": "camera_motion_uncompensated",
+            "enter_s": None,
+            "exit_s": None,
+            "exit": None,
+            "duration_s": 0.0,
+            "method": "compensated_diff",
+            "peak_diff": 0.0,
+        }
+
+    peak_diff = max(m[1] for m in metrics)
+    peak_frac = max(m[2] for m in metrics)
+    active_idx = [
+        i for i, (_, mean_d, frac_c) in enumerate(metrics)
+        if i > 0 and (mean_d >= diff_thresh or frac_c >= 0.03)
+    ]
+    method = "compensated_diff" if textured else "start_ref_diff"
+    if not active_idx:
+        return {
+            "status": "present_from_start" if layer_matched else "no_change",
+            "enter_s": round(start_s, 3) if layer_matched else None,
+            "exit_s": round(end_s, 3) if layer_matched else None,
+            "exit": "at cut" if layer_matched else None,
+            "duration_s": round(max(0.0, end_s - start_s), 3) if layer_matched else 0.0,
+            "method": method,
+            "peak_diff": round(peak_diff, 2),
+            "peak_frac_changed": round(peak_frac, 4),
+        }
+
+    runs = [[active_idx[0]]]
     for i in active_idx[1:]:
         if i - runs[-1][-1] <= 2:
             runs[-1].append(i)
         else:
             runs.append([i])
     best_run = max(runs, key=len)
-    enter_s = diffs[best_run[0]][0]
-    stays_to_cut = best_run[-1] >= len(diffs) - 2
-    exit_s = end_s if stays_to_cut else diffs[best_run[-1]][0]
-    out_win = {
+    enter_s = metrics[best_run[0]][0]
+    stays_to_cut = best_run[-1] >= len(metrics) - 2
+    exit_s = end_s if stays_to_cut else metrics[best_run[-1]][0]
+    return {
         "status": "measured",
         "enter_s": round(enter_s, 3),
         "exit_s": round(exit_s, 3),
         "exit": "at cut" if stays_to_cut else "before cut",
         "duration_s": round(max(0.0, exit_s - enter_s), 3),
-        "method": "start_ref_diff",
+        "method": method,
         "peak_diff": round(peak_diff, 2),
+        "peak_frac_changed": round(peak_frac, 4),
     }
-    if peak_frac is not None:
-        out_win["peak_frac_changed"] = round(peak_frac, 4)
-    return out_win
 
 
 def _refine_box_time(
@@ -394,15 +654,15 @@ def _refine_box_time(
     window_s: float = 0.8,
     step_s: float = 0.05,
     diff_thresh: float = 12.0,
+    cap=None,
 ) -> float | None:
     """Refine a text box's entrance or exit time to ~0.05 s using frame region diffs."""
-    import cv2
     import numpy as np
 
     s0 = max(0.0, t_center - window_s) if is_enter else max(0.0, t_center - 0.1)
     s1 = (t_center + 0.15) if is_enter else (t_center + window_s)
     fps_sample = max(5.0, 1.0 / max(0.02, step_s))
-    frames = _sample_shot_frames(clip_path, s0, s1, sample_fps=fps_sample, min_samples=6)
+    frames = _sample_shot_frames(clip_path, s0, s1, sample_fps=fps_sample, min_samples=6, cap=cap)
     if len(frames) < 3:
         return None
     x0, y0, x1, y1 = box_norm
@@ -416,7 +676,6 @@ def _refine_box_time(
             crops.append((t_s, crop.astype(np.float32)))
     if len(crops) < 3:
         return None
-    # Reference frame: earliest frame when refining entrance, latest frame when refining exit.
     ref = crops[0][1] if is_enter else crops[-1][1]
     diffs = [(t_s, float(np.mean(np.abs(c - ref)))) for t_s, c in crops]
     if max(d for _, d in diffs) < diff_thresh:
@@ -438,12 +697,9 @@ def text_entrance_exit(
     duration_s: float,
     *,
     clip_path: Path | None = None,
+    cap=None,
 ) -> list[dict[str, Any]]:
-    """Assign `shot_id`, `enter_s`, `exit_s`, `hold_s`, and `precision_s` to text items.
-
-    When `clip_path` is provided and an item has a box, refines enter/exit to ~0.05 s;
-    otherwise reports `precision_s: 1.0` explicitly (Review 1 #11).
-    """
+    """Assign `shot_id`, `enter_s`, `exit_s`, `hold_s`, and `precision_s` to text items."""
     bounds = [0.0, *sorted(c for c in cuts if 0.0 < c < duration_s), duration_s] if duration_s > 0 else [0.0, 0.0]
     out: list[dict[str, Any]] = []
     for item in text_items or []:
@@ -452,8 +708,8 @@ def text_entrance_exit(
         precision_s = 1.0
         box = item.get("box")
         if clip_path is not None and Path(clip_path).is_file() and isinstance(box, list) and len(box) == 4:
-            ref_in = _refine_box_time(clip_path, box, t0, is_enter=True)
-            ref_out = _refine_box_time(clip_path, box, t1, is_enter=False)
+            ref_in = _refine_box_time(clip_path, box, t0, is_enter=True, cap=cap)
+            ref_out = _refine_box_time(clip_path, box, t1, is_enter=False, cap=cap)
             if ref_in is not None:
                 t0 = ref_in
                 precision_s = 0.05
@@ -489,11 +745,7 @@ def detect_audio_onsets(
     min_gap_s: float = 0.12,
     min_rms_floor: float = 0.01,
 ) -> dict[str, Any]:
-    """Detect audio onset timestamps (mixed with voice!) via pure-NumPy log-energy flux.
-
-    Review 1 #12: explicitly labeled `mixed with voice`; onsets within `effect_tol_s` (0.1 s)
-    of a cut or entrance are tagged `likely_effect: True`.
-    """
+    """Detect audio onset timestamps (mixed with voice!) via pure-NumPy log-energy flux."""
     import numpy as np
 
     cmd = [
@@ -569,9 +821,9 @@ def analyze_clip_motion(
     *,
     source_matches: dict[str, Any] | None = None,
     text_items: list[dict[str, Any]] | None = None,
-    sample_fps: float = 1.0,
+    sample_fps: float = DEFAULT_SCAN_FPS,
 ) -> dict[str, Any]:
-    """Full V2 PR 2 analysis: tracks EVERY matched layer per shot (Review 1 #10)."""
+    """Full V2 PR 2 analysis: tracks EVERY matched layer per shot using ONE shared VideoCapture."""
     import cv2
 
     cv2.setNumThreads(1)
@@ -582,62 +834,70 @@ def analyze_clip_motion(
         if sh.get("shot_id")
     }
 
-    text_events = text_entrance_exit(text_items or [], cuts, duration_s, clip_path=clip)
-    entrances: list[float] = [float(te["enter_s"]) for te in text_events if te.get("enter_s") is not None]
+    cap = cv2.VideoCapture(str(clip))
+    try:
+        text_events = text_entrance_exit(text_items or [], cuts, duration_s, clip_path=clip, cap=cap)
+        entrances: list[float] = [float(te["enter_s"]) for te in text_events if te.get("enter_s") is not None]
 
-    shots_out: list[dict[str, Any]] = []
-    for idx, (b0, b1) in enumerate(zip(bounds, bounds[1:]), start=1):
-        sid = f"S{idx:02d}"
-        sm_shot = matched_by_shot.get(sid) or {}
-        matched_layers = [
-            ly for ly in (sm_shot.get("layers") or [])
-            if ly.get("status") == "matched" and ly.get("layer") in ("image", "video")
-        ]
-        layers_out: list[dict[str, Any]] = []
-        if matched_layers:
-            # Review 1 #10: measure EVERY matched layer in the shot!
-            for ly in matched_layers:
-                src_path = Path(ly["file"]) if ly.get("file") else None
-                src_bgr = (
-                    cv2.imread(str(src_path))
-                    if (ly.get("layer") == "image" and src_path is not None and src_path.is_file())
-                    else None
-                )
-                reg = tuple(ly["bbox_norm"]) if (isinstance(ly.get("bbox_norm"), list) and len(ly["bbox_norm"]) == 4) else None
-                motion = measure_layer_motion(clip, b0, b1, source_img_bgr=src_bgr, sample_fps=sample_fps)
-                vis = detect_layer_window(clip, b0, b1, region_norm=reg, source_img_bgr=src_bgr, sample_fps=max(4.0, sample_fps))
-                if vis.get("enter_s") is not None:
+        shots_out: list[dict[str, Any]] = []
+        for idx, (b0, b1) in enumerate(zip(bounds, bounds[1:]), start=1):
+            sid = f"S{idx:02d}"
+            sm_shot = matched_by_shot.get(sid) or {}
+            matched_layers = [
+                ly for ly in (sm_shot.get("layers") or [])
+                if ly.get("status") == "matched" and ly.get("layer") in ("image", "video")
+            ]
+            layers_out: list[dict[str, Any]] = []
+            if matched_layers:
+                for ly in matched_layers:
+                    src_path = Path(ly["file"]) if ly.get("file") else None
+                    src_bgr = (
+                        cv2.imread(str(src_path))
+                        if (ly.get("layer") == "image" and src_path is not None and src_path.is_file())
+                        else None
+                    )
+                    reg = tuple(ly["bbox_norm"]) if (isinstance(ly.get("bbox_norm"), list) and len(ly["bbox_norm"]) == 4) else None
+                    motion = measure_layer_motion(clip, b0, b1, source_img_bgr=src_bgr, sample_fps=sample_fps, cap=cap)
+                    vis = detect_layer_window(
+                        clip, b0, b1,
+                        region_norm=reg, source_img_bgr=src_bgr,
+                        sample_fps=sample_fps, layer_matched=True, cap=cap,
+                    )
+                    if vis.get("status") == "measured" and vis.get("enter_s") is not None:
+                        entrances.append(float(vis["enter_s"]))
+                    layers_out.append({
+                        "layer": ly.get("layer"),
+                        "source_file": ly.get("file"),
+                        "rel_path": ly.get("rel_path"),
+                        "sha256": ly.get("sha256"),
+                        "bbox_norm": ly.get("bbox_norm"),
+                        "motion": motion,
+                        "visibility": vis,
+                    })
+            else:
+                motion = measure_layer_motion(clip, b0, b1, source_img_bgr=None, sample_fps=sample_fps, cap=cap)
+                vis = detect_layer_window(clip, b0, b1, sample_fps=sample_fps, cap=cap)
+                if vis.get("status") == "measured" and vis.get("enter_s") is not None:
                     entrances.append(float(vis["enter_s"]))
                 layers_out.append({
-                    "layer": ly.get("layer"),
-                    "source_file": ly.get("file"),
-                    "rel_path": ly.get("rel_path"),
-                    "sha256": ly.get("sha256"),
-                    "bbox_norm": ly.get("bbox_norm"),
+                    "layer": "frame",
+                    "source_file": None,
                     "motion": motion,
                     "visibility": vis,
                 })
-        else:
-            motion = measure_layer_motion(clip, b0, b1, source_img_bgr=None, sample_fps=sample_fps)
-            vis = detect_layer_window(clip, b0, b1, sample_fps=max(4.0, sample_fps))
-            if vis.get("enter_s") is not None:
-                entrances.append(float(vis["enter_s"]))
-            layers_out.append({
-                "layer": "frame",
-                "source_file": None,
-                "motion": motion,
-                "visibility": vis,
-            })
 
-        primary = layers_out[0]["motion"]
-        shots_out.append({
-            "shot_id": sid,
-            "start_s": round(float(b0), 3),
-            "end_s": round(float(b1), 3),
-            "move_type": primary["move_type"],
-            "is_static": primary["is_static"],
-            "layers": layers_out,
-        })
+            primary = layers_out[0]["motion"]
+            shots_out.append({
+                "shot_id": sid,
+                "start_s": round(float(b0), 3),
+                "end_s": round(float(b1), 3),
+                "move_type": primary["move_type"],
+                "is_static": primary["is_static"],
+                "sample_gap_s": primary.get("sample_gap_s"),
+                "layers": layers_out,
+            })
+    finally:
+        cap.release()
 
     return {
         "schema": SCHEMA_VERSION,
@@ -656,7 +916,7 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--cuts-json", type=Path, default=None)
     ap.add_argument("--source-matches", type=Path, default=None)
     ap.add_argument("--onscreen-text", type=Path, default=None)
-    ap.add_argument("--sample-fps", type=float, default=1.0)
+    ap.add_argument("--sample-fps", type=float, default=DEFAULT_SCAN_FPS)
     args = ap.parse_args(argv)
 
     cuts: list[float] = []

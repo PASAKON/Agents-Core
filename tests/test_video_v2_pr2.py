@@ -93,10 +93,10 @@ def test_slow_zoom_not_static_and_matches_v14_s08_range(tmp_path: Path):
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
 def test_static_pan_and_rotate_detection(tmp_path: Path):
     card = _make_textured_card(seed=23)
-    # Static
+    # Static (must use <=0.15s gap, i.e. default 10 fps, to report static)
     s_clip = tmp_path / "static.mp4"
     _encode_frames([_render_transformed(card, scale=1.0) for _ in range(20)], s_clip, fps=10)
-    assert vm.measure_layer_motion(s_clip, 0.0, 2.0, source_img_bgr=card, sample_fps=2.0)["move_type"] == "static"
+    assert vm.measure_layer_motion(s_clip, 0.0, 2.0, source_img_bgr=card, sample_fps=10.0)["move_type"] == "static"
 
     # Pan
     p_clip = tmp_path / "pan.mp4"
@@ -215,6 +215,144 @@ def test_p3_layer_enters_and_stays_to_cut(tmp_path: Path):
     assert win_full["status"] == "measured"
     assert abs(win_full["enter_s"] - 1.5) <= 0.25
     assert win_full["exit"] == "at cut"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_review2_short_03s_punches_at_five_centres_and_wide_gap_refuses_static(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(3)
+    W, H = 360, 640
+    base = np.full((H, W, 3), 40, dtype=np.uint8)
+    for _ in range(120):
+        x, y = int(rng.integers(0, W)), int(rng.integers(0, H))
+        cv2.rectangle(base, (x, y), (x + int(rng.integers(10, 55)), y + int(rng.integers(10, 55))), tuple(int(v) for v in rng.integers(0, 255, 3)), -1)
+
+    # 5 different 0.3s zoom punches inside 6s shots.
+    for center_s in (0.8, 1.7, 2.15, 3.9, 5.2):
+        p = tmp_path / f"punch_{center_s}.mp4"
+        q = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-y", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "bgr24",
+             "-s", f"{W}x{H}", "-r", "30", "-i", "-", "-pix_fmt", "yuv420p", "-preset", "ultrafast", str(p)],
+            stdin=subprocess.PIPE,
+        )
+        for i in range(6 * 30):
+            t = i / 30.0
+            s = 1.0 + 0.12 * max(0.0, 1.0 - abs(t - center_s) / 0.15)
+            M = cv2.getRotationMatrix2D((W / 2, H / 2), 0, s)
+            q.stdin.write(cv2.warpAffine(base, M, (W, H), borderMode=cv2.BORDER_REFLECT).tobytes())
+        q.stdin.close()
+        q.wait()
+
+        res = vm.measure_layer_motion(p, 0.0, 6.0)
+        assert res["sample_gap_s"] is not None and res["sample_gap_s"] <= 0.15
+        assert res["is_static"] is False, (center_s, res)
+        assert res["move_type"] == "zoom_pulse", (center_s, res)
+        assert res["scale_excursion_pct"] >= 4.0, (center_s, res)
+
+    # Wide gap (>0.15s) on a static clip MUST report `not_measured`, NEVER `static`.
+    st = tmp_path / "static.mp4"
+    q = subprocess.Popen(
+        ["ffmpeg", "-v", "error", "-y", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "bgr24",
+         "-s", f"{W}x{H}", "-r", "30", "-i", "-", "-pix_fmt", "yuv420p", "-preset", "ultrafast", str(st)],
+        stdin=subprocess.PIPE,
+    )
+    for _ in range(6 * 30):
+        q.stdin.write(base.tobytes())
+    q.stdin.close()
+    q.wait()
+    wide = vm.measure_layer_motion(st, 0.0, 6.0, sample_fps=1.0, min_samples=8)
+    assert wide["sample_gap_s"] > 0.15
+    assert wide["move_type"] == "not_measured"
+    assert wide["is_static"] is None
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_review2_camera_motion_not_entrance_but_layer_during_zoom_found(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    rng = np.random.default_rng(12)
+    W, H = 360, 640
+    base = np.full((H, W, 3), 40, dtype=np.uint8)
+    for _ in range(120):
+        x, y = int(rng.integers(0, W)), int(rng.integers(0, H))
+        cv2.rectangle(base, (x, y), (x + int(rng.integers(10, 55)), y + int(rng.integers(10, 55))), tuple(int(v) for v in rng.integers(0, 255, 3)), -1)
+
+    def _mk(name: str, fn, sec: int = 4) -> Path:
+        p = tmp_path / f"{name}.mp4"
+        q = subprocess.Popen(
+            ["ffmpeg", "-v", "error", "-y", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "bgr24",
+             "-s", f"{W}x{H}", "-r", "15", "-i", "-", "-pix_fmt", "yuv420p", "-preset", "ultrafast", str(p)],
+            stdin=subprocess.PIPE,
+        )
+        for i in range(sec * 15):
+            q.stdin.write(fn(i / 15.0).tobytes())
+        q.stdin.close()
+        q.wait()
+        return p
+
+    # Slow zoom (no layer) -> no_change!
+    z_clip = _mk("zoom", lambda t: cv2.warpAffine(base, cv2.getRotationMatrix2D((W/2, H/2), 0, 1.0 + 0.06 * t / 4.0), (W, H), borderMode=cv2.BORDER_REFLECT))
+    assert vm.detect_layer_window(z_clip, 0.0, 4.0, sample_fps=4.0)["status"] == "no_change"
+
+    # Pan (no layer) -> no_change!
+    p_clip = _mk("pan", lambda t: cv2.warpAffine(base, np.float32([[1, 0, 20 * t / 4.0], [0, 1, 0]]), (W, H), borderMode=cv2.BORDER_REFLECT))
+    assert vm.detect_layer_window(p_clip, 0.0, 4.0, sample_fps=4.0)["status"] == "no_change"
+
+    # Rotate (no layer) -> no_change!
+    r_clip = _mk("rot", lambda t: cv2.warpAffine(base, cv2.getRotationMatrix2D((W/2, H/2), 4.0 * t / 4.0, 1.0), (W, H), borderMode=cv2.BORDER_REFLECT))
+    assert vm.detect_layer_window(r_clip, 0.0, 4.0, sample_fps=4.0)["status"] == "no_change"
+
+    # Layer entering at 1.5s DURING a slow zoom -> measured around 1.5s!
+    card = _make_textured_card(w=180, h=160, seed=55)
+    def _zoom_plus_layer(t: float) -> np.ndarray:
+        fr = cv2.warpAffine(base, cv2.getRotationMatrix2D((W/2, H/2), 0, 1.0 + 0.06 * t / 4.0), (W, H), borderMode=cv2.BORDER_REFLECT)
+        if t >= 1.5:
+            fr[220:380, 90:270] = card
+        return fr
+    zl_clip = _mk("zoom_layer", _zoom_plus_layer)
+    wl = vm.detect_layer_window(zl_clip, 0.0, 4.0, sample_fps=4.0)
+    assert wl["status"] == "measured"
+    assert abs(wl["enter_s"] - 1.5) <= 0.45
+    assert wl["exit"] == "at cut"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_review2_status_present_from_start_and_no_change_and_not_found(tmp_path: Path):
+    card = _make_textured_card(w=240, h=200, seed=71)
+    other = _make_textured_card(w=240, h=200, seed=72)
+    fr = np.full((640, 360, 3), 25, dtype=np.uint8)
+    fr[60:260, 60:300] = card
+    clip = tmp_path / "always.mp4"
+    _encode_frames([fr for _ in range(20)], clip, fps=10)
+    reg = (60 / 360, 60 / 640, 300 / 360, 260 / 640)
+
+    # Matched layer present from start (source + region) -> present_from_start
+    assert vm.detect_layer_window(clip, 0.0, 2.0, source_img_bgr=card)["status"] == "present_from_start"
+    assert vm.detect_layer_window(clip, 0.0, 2.0, region_norm=reg, layer_matched=True)["status"] == "present_from_start"
+    # Whole frame with no change -> no_change
+    assert vm.detect_layer_window(clip, 0.0, 2.0)["status"] == "no_change"
+    # Searched source never matches -> not_found
+    assert vm.detect_layer_window(clip, 0.0, 2.0, source_img_bgr=other)["status"] == "not_found"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_review2_ref_sift_extracted_once_and_seeks_near_start(tmp_path: Path, monkeypatch):
+    card = _make_textured_card(w=240, h=180, seed=81)
+    fr = np.full((360, 480, 3), 20, dtype=np.uint8)
+    fr[90:270, 120:360] = card
+    clip = tmp_path / "long.mp4"
+    _encode_frames([fr for _ in range(60)], clip, fps=10)
+
+    calls = 0
+    orig = vm._extract_features
+    def _counting(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+    monkeypatch.setattr(vm, "_extract_features", _counting)
+
+    res = vm.measure_layer_motion(clip, 4.0, 6.0, source_img_bgr=card, sample_fps=10.0)
+    assert calls == 1, f"expected ref SIFT extracted once, got {calls}"
+    assert res["move_type"] == "static" and res["sample_gap_s"] <= 0.15
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
