@@ -320,6 +320,7 @@ def test_review1_ten_unrelated_picture_pairs_zero_matches(tmp_path: Path):
 
 
 def test_review1_sane_homography_rejects_degenerate_quads():
+    pytest.importorskip("cv2")
     # Non-convex bow-tie quad -> rejected
     bad_bowtie = np.array([[10, 10], [200, 200], [200, 10], [10, 200]], dtype=np.float32)
     assert vsm._is_sane_homography_box(bad_bowtie, 200, 200, 360, 640)[0] is False
