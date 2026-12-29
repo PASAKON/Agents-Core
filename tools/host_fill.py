@@ -52,12 +52,13 @@ def fill(facts: dict, *, rounded: bool = True) -> tuple[float | None, str | None
     return (round(values[highest], 1) if rounded else values[highest]), highest, missing
 
 
-def probe(host: str, timeout: int = 10) -> dict:
+def probe(host: str, timeout: int = 10, retry_timeout: int = 15) -> dict:
     row = {"name": host, "online": False, "fill_pct": None, "highest": None,
            "running": None, "max_workers": config.host(host)["max_workers"],
            "ram_free_gb": None, "ram_total_gb": None,
            "disk_free_gb": None, "disk_total_gb": None,
            "cores": None, "load_per_core": None,
+           "probe_status": "no answer", "reason": "no answer",
            "missing": ["ram", "cpu", "disk"]}
     try:
         if host == config.self_host():
@@ -79,11 +80,39 @@ def probe(host: str, timeout: int = 10) -> dict:
                 facts["running"] = node_dispatch._running_workers(host)
             except Exception:
                 facts["running"] = None
+            row["probe_status"] = "ok"
+            row["reason"] = "ok"
         else:
-            reply = mesh.dispatch(host, "probe", timeout=timeout)
+            # First attempt at `timeout` (10s); one retry at `retry_timeout` (15s, ~25s total).
+            reply = None
+            was_slow = False
+            last_exc: Exception | None = None
+            for attempt, t_limit in enumerate((timeout, retry_timeout)):
+                try:
+                    reply = mesh.dispatch(host, "probe", timeout=t_limit)
+                    if attempt == 1:
+                        was_slow = True
+                    break
+                except (mesh.MeshUnreachable, OSError, TimeoutError) as exc:
+                    last_exc = exc
+                    msg = str(exc).lower()
+                    if "timed out" in msg or "timeout" in msg or isinstance(exc, TimeoutError):
+                        was_slow = True
+                        if attempt == 0:
+                            continue
+                    break
+            if reply is None:
+                status_label = "slow" if was_slow else "no answer"
+                row["probe_status"] = status_label
+                row["reason"] = status_label if last_exc is None else f"{status_label}: {str(last_exc)[:80]}"
+                return row
             if not reply.get("ok") or not isinstance(reply.get("result"), dict):
+                row["probe_status"] = "no answer"
+                row["reason"] = "no answer"
                 return row
             facts = reply["result"]
+            row["probe_status"] = "slow" if was_slow else "ok"
+            row["reason"] = "slow (answered on retry)" if was_slow else "ok"
         pct, highest, missing = fill(facts)
         cores = facts.get("cores") if facts.get("cores") is not None else facts.get("cpus")
         disk_free_gb = (facts.get("disk_free_gb") if facts.get("disk_free_gb") is not None
@@ -93,8 +122,11 @@ def probe(host: str, timeout: int = 10) -> dict:
                    ram_total_gb=facts.get("ram_total_gb"),
                    disk_free_gb=disk_free_gb, disk_total_gb=facts.get("disk_total_gb"),
                    cores=cores, load_per_core=facts.get("load_per_core"))
-    except (mesh.MeshUnreachable, OSError, ValueError):
-        pass
+    except (mesh.MeshUnreachable, OSError, ValueError) as exc:
+        msg = str(exc).lower()
+        status_label = "slow" if ("timed out" in msg or "timeout" in msg) else "no answer"
+        row["probe_status"] = status_label
+        row["reason"] = status_label
     return row
 
 

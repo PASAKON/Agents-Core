@@ -1373,7 +1373,18 @@ def _reap_finished_workers() -> list[dict]:
                 info(f"watchdog: not reaping {t['id']} status={t['status']} "
                      f"silent={int(silent/60)}min: {why}")
                 continue
-        reap = close_dev(t["id"], reason="watchdog: no C-level decision in 60 min")
+        # ORG-283133 S5 PR 3: shared guard — timeout is NEVER approval!
+        from lib import job_guard
+        allowed_end, guard_reason = job_guard.may_end_worker(
+            t,
+            owner_accepted=(t.get("release_state") == "accepted"),
+            remote_pid_alive=False,
+        )
+        if not allowed_end:
+            info(f"watchdog: not reaping {t['id']} status={t['status']} "
+                 f"silent={int(silent/60)}min: {guard_reason}")
+            continue
+        reap = close_dev(t["id"], reason="watchdog: accepted/terminal worker idle past floor")
         reaped.append({"task": t["id"], "status": t["status"],
                        "silent_s": int(silent), **reap})
         error(

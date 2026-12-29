@@ -389,6 +389,7 @@ def cmd_close(
     *,
     caller_role: str | None = None,
     caller_sid: str | None = None,
+    force_cancel: bool = False,
     get_fn=None,
     update_fn=None,
     unpushed_fn=None,
@@ -412,6 +413,18 @@ def cmd_close(
     if why:
         raise Refused(f"refused: cannot close {task_id}: {why}")
 
+    # ORG-283133 S5 PR 3: shared guard — never cancel an unfinished/unaccepted job by accident.
+    if not force_cancel:
+        from lib import job_guard
+        allowed_end, guard_reason = job_guard.may_end_worker(
+            task,
+            owner_accepted=(task.get("release_state") == "accepted"),
+            remote_pid_alive=False,
+        )
+        if not allowed_end:
+            raise Refused(f"refused: cannot close {task_id}: {guard_reason}")
+
+    # Stop the running worker surface FIRST, then update status if unfinished.
     stopper = stop_fn or _stop_worker
     stopper(task, lane)
 

@@ -2374,7 +2374,26 @@ def verb_close_paseo_ph(lane: str, owner_sid: str, ph_sid: str) -> dict:
     elif closed_owner is not None:
         recorded = closed_owner
     else:
-        raise Refusal(f"close_paseo_ph: no owner record for project_head-{ph_sid}")
+        # Old remote close may have archived the room and dropped sidecars without writing `.closed`.
+        # Return proven `already_absent` ONLY when list is readable, room label absent, no claim, and no live process.
+        rows = paseo_names._rows("agent")
+        if rows is None:
+            raise Refusal(f"close_paseo_ph: no owner record and agent list unreadable for project_head-{ph_sid}")
+        if _find_ph_room_by_labels(rows, ph_sid, paseo_ph):
+            raise Refusal(f"close_paseo_ph: no owner record and room still present for project_head-{ph_sid}")
+        alive = _ph_lock_or_tmux_alive(ldir, ph_sid)
+        if alive:
+            raise Refusal(f"close_paseo_ph: no owner record and {alive} still alive for project_head-{ph_sid}")
+        if paseo_file.exists():
+            raise Refusal(f"close_paseo_ph: no owner record and paseo claim still present for project_head-{ph_sid}")
+        return {
+            "closed": True,
+            "verified": True,
+            "already": True,
+            "already_absent": True,
+            "session_id": ph_sid,
+            "handoff": _handoff_or_none(),
+        }
 
     aid = paseo_ph.read_claim(ph_sid, locks_dir=ldir)
     resolved_aid: str | None = None

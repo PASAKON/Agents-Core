@@ -109,7 +109,21 @@ def check_jobs(log: sqlite3.Connection, cron: Path, now: datetime) -> list[Probl
             if quiet > limit:
                 found.append((f"silent:{job}", job, f"ไม่ได้ทำงานมา {quiet:.0f} นาที (ปกติไม่เกิน {limit})"))
             if len(runs) == FAILS_IN_A_ROW and not any(r[0] for r in runs):
-                found.append((f"failing:{job}", job, f"ล้มเหลว {FAILS_IN_A_ROW} รอบติดกัน: {_error_kind(runs[0][2])}"))
+                kind = _error_kind(runs[0][2])
+                if kind == "browser_busy":
+                    # One long hold = one alarm with holder's name (not one per retry!).
+                    holder_note = ""
+                    try:
+                        from tools import home_lock
+                        q = home_lock.queue_status("home:contabo:9282")
+                        holder = (q.get("holder") or {}).get("owner")
+                        if holder:
+                            holder_note = f" (ผู้ถือ lock: {holder})"
+                    except Exception:
+                        holder_note = ""
+                    found.append((f"browser_busy:{job}", job, f"รอเบราว์เซอร์นานติดกัน {FAILS_IN_A_ROW} รอบ{holder_note}"))
+                else:
+                    found.append((f"failing:{job}", job, f"ล้มเหลว {FAILS_IN_A_ROW} รอบติดกัน: {kind}"))
     log.execute("INSERT OR REPLACE INTO cursors VALUES ('cron', ?)", (newest,))
     return found
 
