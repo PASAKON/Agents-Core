@@ -756,6 +756,111 @@ def classify_cut_transitions(
     return out
 
 
+def extract_onscreen_text_items(
+    boxes: list[dict[str, Any]],
+    *,
+    clip_path: Path | None = None,
+    min_conf: float = 0.3,
+) -> list[dict[str, Any]]:
+    """Aggregate OCR boxes into per-text entries with words, box, first_s, last_s,
+    color (hex sampled from video frame when available), and size_pct_height."""
+    valid = [
+        b for b in (boxes or [])
+        if isinstance(b, dict)
+        and str(b.get("text") or "").strip()
+        and isinstance(b.get("box"), list)
+        and len(b["box"]) == 4
+        and float(b.get("conf", 1.0)) >= min_conf
+    ]
+    if not valid:
+        return []
+
+    # Group contiguous/same-line text observations (exact normalized text + overlapping box).
+    clusters: list[dict[str, Any]] = []
+    for b in sorted(valid, key=lambda x: float(x.get("t", 0.0))):
+        txt = " ".join(str(b["text"]).split())
+        t = round(float(b.get("t", 0.0)), 3)
+        x0, y0, x1, y1 = (round(float(v), 4) for v in b["box"])
+        yc = 0.5 * (y0 + y1)
+        matched = None
+        for cl in clusters:
+            if cl["words"] == txt and abs(cl["yc"] - yc) <= 0.08 and (t - cl["last_s"]) <= 1.5:
+                matched = cl
+                break
+        if matched is None:
+            clusters.append({
+                "words": txt,
+                "box": [x0, y0, x1, y1],
+                "yc": yc,
+                "first_s": t,
+                "last_s": t,
+                "sample_t": t,
+            })
+        else:
+            matched["last_s"] = max(matched["last_s"], t)
+            bx = matched["box"]
+            matched["box"] = [min(bx[0], x0), min(bx[1], y0), max(bx[2], x1), max(bx[3], y1)]
+
+    # Measure foreground text hex color from the clip frame when OpenCV and clip are available.
+    colors: dict[int, str] = {}
+    if clip_path is not None and Path(clip_path).is_file():
+        try:
+            import cv2
+            import numpy as np
+
+            cv2.setNumThreads(1)
+            cap = cv2.VideoCapture(str(clip_path))
+            if cap.isOpened():
+                try:
+                    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+                    if not math.isfinite(fps) or fps <= 0.0:
+                        fps = 30.0
+                    for idx, cl in enumerate(clusters):
+                        fidx = max(0, int(round(cl["sample_t"] * fps)))
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
+                        ok, bgr = cap.read()
+                        if not ok or bgr is None:
+                            continue
+                        h, w = bgr.shape[:2]
+                        x0, y0, x1, y1 = cl["box"]
+                        px0, py0 = max(0, int(x0 * w)), max(0, int(y0 * h))
+                        px1, py1 = min(w, int(math.ceil(x1 * w))), min(h, int(math.ceil(y1 * h)))
+                        crop = bgr[py0:py1, px0:px1]
+                        if crop.size == 0:
+                            continue
+                        # Border pixels estimate background; foreground = pixels farthest from bg mean.
+                        border = np.concatenate([crop[0, :], crop[-1, :], crop[:, 0], crop[:, -1]], axis=0).astype(np.float32)
+                        bg_mean = np.median(border, axis=0)
+                        dists = np.linalg.norm(crop.astype(np.float32) - bg_mean, axis=2)
+                        thresh = float(np.percentile(dists, 80))
+                        fg = crop[dists >= max(15.0, thresh)]
+                        if fg.size == 0:
+                            fg = crop.reshape(-1, 3)
+                        med_bgr = np.median(fg.reshape(-1, 3), axis=0)
+                        b_v, g_v, r_v = (max(0, min(255, int(round(float(v))))) for v in med_bgr)
+                        colors[idx] = f"#{r_v:02x}{g_v:02x}{b_v:02x}"
+                finally:
+                    cap.release()
+        except Exception:
+            pass
+
+    out: list[dict[str, Any]] = []
+    for idx, cl in enumerate(clusters):
+        x0, y0, x1, y1 = cl["box"]
+        out.append({
+            "words": cl["words"],
+            "text": cl["words"],
+            "box": [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)],
+            "first_s": round(cl["first_s"], 3),
+            "last_s": round(cl["last_s"], 3),
+            "start_s": round(cl["first_s"], 3),
+            "end_s": round(cl["last_s"], 3),
+            "color": colors.get(idx, "not measured"),
+            "size_pct_height": round(max(0.0, (y1 - y0) * 100.0), 2),
+        })
+    return out
+
+
 def match_shots_to_raw_assets(
     clip: Path,
     cuts: list[float],
@@ -1341,9 +1446,15 @@ def render_edit_brief_md(
         else f"- **Freezes (>=1.5 s detected):** `{g1.NOT_MEASURED}`"
     )
 
+    text_not_ready = "not measured" in text_status.lower() or "skip" in text_status.lower()
     lines = [
         f"# EDIT-BRIEF — `{breakdown['clip_id']}` (Measured Facts Only)",
         "",
+        *(
+            ["> **REBUILD STATUS: not ready for rebuild** — on-screen text was not measured (`--skip-ocr`). Re-run with OCR before packing for an editor.", ""]
+            if text_not_ready
+            else []
+        ),
         f"- **Duration:** `{dur:.3f} s` · **Clock:** `30 fps` · **Shots:** `{n_shots}` (`{len(cuts)}` cuts, avg `{avg_shot:.2f} s/shot`)",
         f"- **Source SHA-256:** `{breakdown['source_sha256']}`",
         f"- **Setting note:** {tuning_note}",
@@ -1768,17 +1879,19 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 raw_o = _load_json(args.ocr_json)
                 boxes = raw_o["boxes"] if isinstance(raw_o, dict) and "boxes" in raw_o else raw_o
                 sb_data = g1.detect_subtitle_band(boxes)
+                sb_data["text_items"] = extract_onscreen_text_items(boxes, clip_path=clip)
                 sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
                 sb_data["engine"] = "EasyOCR 1 fps + locked subtitle-band v2 (ocr-json)"
                 sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0) if isinstance(raw_o, dict) else 0.0
                 was_skipped = False
             elif args.skip_ocr:
-                sb_data = {"band": None, "text": [], "status": "not measured (skipped by --skip-ocr)", "engine": "—", "skipped": True, "runtime_min": 0.0}
+                sb_data = {"band": None, "text": [], "text_items": [], "status": "not measured (skipped by --skip-ocr)", "engine": "—", "skipped": True, "runtime_min": 0.0}
                 was_skipped = True
             elif args.local:
                 raw_o = _run_local_worker("ocr", clip, part_dir / "ocr_raw.json", venv_py=args.local_venv_py)
                 boxes = raw_o["boxes"] if isinstance(raw_o, dict) and "boxes" in raw_o else raw_o
                 sb_data = g1.detect_subtitle_band(boxes)
+                sb_data["text_items"] = extract_onscreen_text_items(boxes, clip_path=clip)
                 sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
                 sb_data["engine"] = "EasyOCR 1 fps + locked subtitle-band v2 (local CPU)"
                 sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0) if isinstance(raw_o, dict) else 0.0
@@ -1786,6 +1899,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             elif args.winbox:
                 raw_o = _run_winbox_mode(clip, "ocr", part_dir / "ocr_raw.json", extra_arg="1.0")
                 sb_data = g1.detect_subtitle_band(raw_o["boxes"])
+                sb_data["text_items"] = extract_onscreen_text_items(raw_o["boxes"], clip_path=clip)
                 sb_data["status"] = "unverified (EasyOCR 1 fps, locked subtitle-band v2)"
                 sb_data["engine"] = "EasyOCR 1 fps + locked subtitle-band v2 (winbox CPU)"
                 sb_data["runtime_min"] = float(raw_o.get("runtime_min") or 0.0)
@@ -1843,9 +1957,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
         measured = ["cuts", "camera_move", "subject_motion", "color_framing"]
         if cam_data.get("loudness_lufs") is not None:
             measured.append("sfx_beats")
-        if not text_skipped and sb_data.get("text"):
+        if not text_skipped:
             measured.append("text")
 
+        rebuild_blockers = ["text_not_measured"] if text_skipped else []
         breakdown: dict[str, Any] = {
             "schema_version": "g1.v1",
             "clip_id": clip_id,
@@ -1868,6 +1983,17 @@ def run_pipeline(args: argparse.Namespace) -> int:
             breakdown["sfx_beats"] = {"loudness_lufs": cam_data["loudness_lufs"]}
         if not text_skipped and sb_data.get("text"):
             breakdown["text"] = [{"start_s": float(x["start_s"]), "end_s": float(x["end_s"]), "text": str(x["text"])} for x in sb_data["text"]]
+        # Keep breakdown.json strictly valid against g1.v1 (additionalProperties: false);
+        # store enriched per-text fields and rebuild readiness in onscreen_text.json.
+        onscreen_text_payload = {
+            "schema": "onscreen_text.v1",
+            "clip_id": clip_id,
+            "source_sha256": probe["source_sha256"],
+            "ready_for_rebuild": not rebuild_blockers,
+            "rebuild_blockers": rebuild_blockers,
+            "status": sb_data["status"],
+            "items": [] if text_skipped else list(sb_data.get("text_items") or []),
+        }
 
         if not speech_skipped:
             breakdown = g1.merge_whisper_transcript(
@@ -1893,6 +2019,28 @@ def run_pipeline(args: argparse.Namespace) -> int:
         transitions_map_out = {int(k): v for k, v in raw_tr.items() if str(k).isdigit()}
         raw_am = sheets_meta.get("asset_matches") or {}
         asset_matches_out = {int(k): v for k, v in raw_am.items() if str(k).isdigit()}
+        # V2 PR 1: run recursive video/image/audio source matching when --raw-assets-dir is given.
+        if getattr(args, "raw_assets_dir", None):
+            from tools import video_source_match as vsm
+            sm_data = vsm.match_sources_for_clip(
+                clip,
+                [float(c) for c in (cuts_data.get("cuts") or [])],
+                dur,
+                args.raw_assets_dir,
+            )
+            _save_json(out / "source_matches.json", sm_data)
+            for shot in sm_data.get("shots") or []:
+                sid = int(shot["shot_index"])
+                matched = [ly for ly in (shot.get("layers") or []) if ly.get("status") == "matched"]
+                if matched and sid not in asset_matches_out:
+                    top = sorted(matched, key=lambda x: float(x.get("score") or 0.0), reverse=True)[0]
+                    asset_matches_out[sid] = {
+                        "matched_asset": top.get("rel_path") or Path(top["file"]).name,
+                        "source_in_s": float(top.get("source_in_s") or 0.0),
+                        "asset_match_diff": float(top.get("asset_match_diff") or 0.0),
+                        "sha256": top.get("sha256"),
+                        "score": top.get("score"),
+                    }
         shot_tsv = _append_asset_cols_to_tsv(
             g1.render_shot_summary_tsv(
                 breakdown,
@@ -1924,10 +2072,14 @@ def run_pipeline(args: argparse.Namespace) -> int:
         )
 
         _save_json(out / "breakdown.json", breakdown)
+        _save_json(out / "onscreen_text.json", onscreen_text_payload)
         (out / "shot_summary.tsv").write_text(shot_tsv, encoding="utf-8")
         (out / "retention_map.csv").write_text(ret_csv, encoding="utf-8")
         _save_json(out / "retention_summary.json", ret_summary)
         (out / "EDIT-BRIEF.md").write_text(edit_brief, encoding="utf-8")
+        if getattr(args, "pack_out", None):
+            from tools import video_source_match as vsm
+            vsm.build_rebuild_pack(out, args.pack_out)
         _mark_part(state, state_path, "outputs", "ok", runtime_min=(time.monotonic() - t_total) / 60.0)
         print(f"PART outputs: OK -> {out}", flush=True)
     except Exception as exc:
@@ -1978,7 +2130,8 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-speech", action="store_true", help="Explicitly mark speech as not measured (never silent)")
     ap.add_argument("--skip-ocr", action="store_true", help="Explicitly mark text as not measured (never silent)")
     ap.add_argument("--skip-sheets", action="store_true", help="Skip contact sheet generation")
-    ap.add_argument("--raw-assets-dir", type=Path, default=None, help="Optional folder of .mp4/.mov raw assets for source_in_s sub-clip matching")
+    ap.add_argument("--raw-assets-dir", type=Path, default=None, help="Optional folder of raw assets (searched recursively: video, image, audio)")
+    ap.add_argument("--pack-out", type=Path, default=None, help="Optional editor rebuild pack output directory (refuses missing OCR or source_matches.json)")
     ap.add_argument("--local", action="store_true", help="Run missing speech (turbo int8) and cuts/ocr (g2_local_worker.py) on Contabo under flock + MemoryMax=2500M")
     ap.add_argument("--local-venv-py", type=Path, default=LOCAL_VENV_PY, help="Python executable inside local torch/easyocr venv")
     ap.add_argument("--winbox", action="store_true", help="Run missing cuts/speech/ocr parts on winbox CPU (BELOW_NORMAL)")
