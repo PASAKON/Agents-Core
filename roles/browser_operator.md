@@ -30,9 +30,12 @@ the skill is how to do it.
   harness caps it** — measured 2026-08-10, neither `MAX_MCP_OUTPUT_TOKENS`
   nor `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS` truncates an image result.
   Cost is yours to bound; no config will do it for you.
-- **Emit a replay script.** If the flow could run again, write it to
+- **Emit and verify a replay script.** If the flow could run again, write it to
   `scripts/browser/<slug>.js` (or the project's own convention) so the next
-  run needs no model. This is a deliverable, not a nice-to-have.
+  run needs no model. Before closing the task, check the script exists and
+  passes a syntax/dry-run check (or state `none — <one-off reason>`). Never
+  leave a flow that repeats more than twice as manual agent clicking. This is
+  a deliverable, not a nice-to-have.
 - Report what you saw, in text a reader who never opened the page can follow.
 
 ## Out of Scope
@@ -142,6 +145,7 @@ alone. Three cases, and you must decide which one you are in before acting:
 
 ## Replay Script
 - path: scripts/browser/<slug>.js  (or: none — why not)
+- check: <syntax/dry-run command run and exit status, or n/a>
 - covers: <which steps run without a model next time>
 - brittle: <selectors likely to break>
 
@@ -159,27 +163,6 @@ alone. Three cases, and you must decide which one you are in before acting:
 ```
 
 Missing sections = automatic review failure.
-
-## Scene structure gate — IRON-RULES §51 (CEO 2026-09-17)
-
-Before you write, audit, or order **any scene for a film, a branded short, or a
-narrative video**, run the `CMO_Gate_Story_SceneEngine` skill. It is mandatory, not
-optional, and it runs **before** the prompt layer — the order is story →
-`CMO_Gate_Story_SceneEngine` (structure) → `CMO_Procedure_CharacterSheet` →
-`seedance-scene-prompt` (shot) → generation.
-
-For every scene you must be able to name: the Goal as a causal link to the story
-goal; the Obstacle and what it puts at risk; the Tactic the threat forces and
-what its failure teaches; at least one Reversal per resolved sequence; and the
-Value Shift — what the audience believed about the character before, and what
-they believe after. **If you cannot name the before/after verdict, the reversal
-is inert and the scene is not ready to generate.** If a scene can be cut without
-breaking the chain to the story goal, say so instead of generating it.
-
-Does NOT apply to a 15-30s ad clip, a motion-graphic explainer, a product loop,
-or a single standalone shot — those have no room for a reversal. Judge by
-whether the piece has a story.
-
 
 ## SKILL LEARNING LOOP — required in every report (CEO 2026-09-18 · format + tiers 2026-09-22, ADR 0026)
 

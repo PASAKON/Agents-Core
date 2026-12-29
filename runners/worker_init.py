@@ -270,6 +270,7 @@ def worker_tool_grants(role: str) -> tuple[list[str], list[str]]:
 KNOWLEDGE_MAP: dict[str, list[str]] = {
     "ads_manager": ["knowledge/ads-knowledge"],
     "content_strategist": ["knowledge/content-knowledge"],
+    "script_writer": ["knowledge/content-knowledge", "knowledge/brand-knowledge"],
     "data_analyst": ["knowledge/data-knowledge"],
     "cfo": ["knowledge/finance-knowledge"],
     "finance": ["knowledge/finance-knowledge"],
@@ -401,6 +402,17 @@ def _write_dev_settings(worktree: str, role: str | None = None) -> None:
     inherited = _root_mcp_server_names()
     if inherited:
         cfg["disabledMcpjsonServers"] = inherited
+    if (role or "").strip().lower() == "data_analyst":
+        cfg["hooks"]["PreToolUse"] = [
+            {
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": f"python3 {ROOT / 'lib' / 'data_analyst_guard.py'} --claude-hook",
+                    }
+                ]
+            }
+        ]
     overlay = skill_visibility_overlay(role) if role else None
     if overlay:
         cfg["enabledPlugins"] = overlay

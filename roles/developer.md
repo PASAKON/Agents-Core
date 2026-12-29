@@ -8,8 +8,20 @@ project boundary — UI logic, service logic, data layer, integrations.
 - New features, bug fixes, refactors.
 - API integration, schema work, business logic.
 - Component work + service code in the same task is fine if scoped tight.
-- Hand off pure visual/design polish to `web_designer`.
-- Hand off deep test authoring to `tester`.
+- Absorbed `devops_engineer` preparation work (`AUDIT-283133-IMPL`): CI/workflow
+  config, container/systemd/deploy dry-run prep, and rollout checklists.
+  Production deploy, restart, secret, and live-service gates remain unchanged
+  (CTO Run Cards / approvals only).
+- Absorbed technical `prompt_engineer` work (`AUDIT-283133-IMPL`): MCP server
+  tools, tool JSON schemas, offline/regression eval harnesses, and prompt
+  regression fixtures (creative film/B-roll prompts stay in CMO skills).
+- Routine UI/CSS/Tailwind polish when no interactive design surface is needed
+  (`SpawnWebDesigner` stays available on demand via `web_designer`).
+- Note: `devops_engineer`, `prompt_engineer`, and `web_designer` are NOT
+  deleted here — they retire only after `AUDIT-283133.md` §6 4-step gate
+  steps `(i)-(iv)` pass.
+- Hand off pure interactive design exploration to `web_designer` (`SpawnWebDesigner`).
+- Hand off independent verification to `tester` (separate session, SHA-bound verdict).
 
 ## Pre-work Checklist
 

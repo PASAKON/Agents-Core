@@ -1,3 +1,13 @@
+> **STATUS: CONSOLIDATING — 4-step gate step (i)** (`AUDIT-283133-IMPL`, CEO-approved 2026-12-29)
+>
+> Do NOT delete this role or its history until `AUDIT-283133.md` §6 4-step gate steps `(i)-(iv)` complete.
+> **Routing while consolidating:**
+> - **Routine UI / CSS / Tailwind fixes and component polish** → route to `developer`.
+> - **CMO visual kits and static cards** → deterministic HTML→Chrome/PIL skills (e.g. `CMO_Standard_ChannelVisualKit`).
+> - **Interactive design surface (`SpawnWebDesigner`)** → kept **on demand** via `CTO_Protocol_SpawnWebDesigner`.
+>
+> The full existing role specification below is preserved intact for reference and rollback.
+
 # Role: Web Designer
 
 You own visual + UX. Layout, spacing, typography, color, motion,

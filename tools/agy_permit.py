@@ -1154,10 +1154,33 @@ def sompong(tool: str, args: dict, *, unified_ok: bool = False) -> None:
         readable(str(args["path"]), str(SOMPONG / "work"))
 
 
+def _check_data_analyst_readonly(name: str, args: dict) -> str | None:
+    """Enforce lib.data_analyst_guard for data_analyst tool calls (AUDIT-283133-IMPL)."""
+    import sys
+
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from lib import data_analyst_guard
+
+    if name == "call_mcp_tool":
+        inner = args.get("Arguments") or {}
+        inner_obj = json.loads(inner) if isinstance(inner, str) else inner
+        tool_name = f"{args.get('ServerName')}/{args.get('ToolName')}"
+        tool_input = inner_obj if isinstance(inner_obj, dict) else {}
+    else:
+        tool_name = name
+        tool_input = args
+    return data_analyst_guard.check_tool_call("data_analyst", tool_name, tool_input)
+
+
 def refusal(name: str, args: dict, cwd: str, role: str = "", *, session_id: str = "", host: str = "") -> str | None:
     """Why this call is refused, or None when it runs."""
     try:
         cwd = str(args.get("Cwd") or cwd or ROOT)
+        if (role or "").strip().lower() == "data_analyst":
+            da_reason = _check_data_analyst_readonly(name, args)
+            if da_reason:
+                raise No(da_reason)
         unified_cos = (role == "coo" and _cos_unified_on())
         if unified_cos:
             c_tool, c_input = _translate_for_cos_gate(name, args)

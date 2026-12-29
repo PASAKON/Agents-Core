@@ -247,6 +247,16 @@ def decide(payload: dict, environ: dict) -> dict:
         ok, reason, _is_fam = cos_family_gate.check_cos_tool(eff_tool, tool_input, cwd, environ=environ)
         if not ok:
             return {"decision": "deny", "reason": reason}
+    if "data_analyst" in {
+        environ.get("WORKER_ROLE", "").strip().lower(),
+        environ.get("CXO_ROLE", "").strip().lower(),
+    }:
+        try:
+            da_reason = agy_permit._check_data_analyst_readonly(name, args)
+        except Exception as exc:  # noqa: BLE001 -- fail closed
+            da_reason = f"data_analyst guard failed closed ({type(exc).__name__})"
+        if da_reason:
+            return {"decision": "deny", "reason": f"Refused by rule: {da_reason}."}
     return no_prompt(name, args, cwd, environ)
 
 
