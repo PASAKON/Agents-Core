@@ -1408,6 +1408,7 @@ def compare_videos(
         audio_status=str(audio_diff.get("status") or "not_present_both"),
         waveform_corr=audio_diff.get("waveform_corr"),
         lufs_diff=audio_diff.get("lufs_diff"),
+        rebuild_lufs=audio_diff.get("rebuild_lufs"),
         missing_bursts=len(audio_diff.get("missing_bursts") or []),
         extra_bursts=len(audio_diff.get("extra_bursts") or []),
         speech_timing=audio_diff.get("speech_timing"),
