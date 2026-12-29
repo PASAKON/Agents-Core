@@ -41,6 +41,20 @@ HISTORY_OPEN_RE = re.compile(r"<\s*chat-history-summary\b[^>]*>", re.IGNORECASE)
 HISTORY_CLOSE_RE = re.compile(r"<\s*/\s*chat-history-summary\s*>", re.IGNORECASE)
 MODELS_AFTER = "__models__"
 EFFORT_ORDER = ("default", "low", "medium", "high", "xhigh", "max")
+EFFORT_LABELS = {
+    "default": "Default",
+    "low": "Low",
+    "medium": "Medium",
+    "high": "High",
+    "xhigh": "XHigh",
+    "max": "Max",
+}
+FAMILY_TO_PROVIDER = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
+UNAVAILABLE_MODEL_VALUE = "__unavailable__"
+_OLD_RELEASE_RE = re.compile(r"\b(?:previous\s+release|legacy)\b", re.IGNORECASE)
+_CTX_SUFFIX_RE = re.compile(r"\[([0-9]+[kmKM])\]$")
+_LOCAL_CATALOG_TTL_S = 300.0
+_LOCAL_CATALOG_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 SHADOW_TABS_DIR = Path(ROOT) / "state" / "shadow-tab" / "tabs"
 SHADOW_ROOMS_DIR = Path(ROOT) / "state" / "shadow-tab" / "rooms"
@@ -206,27 +220,228 @@ def _default_transport_for(host: str) -> Callable[..., dict[str, Any]]:
     return _send
 
 
+def _unavailable_label(host: str) -> str:
+    return "Windows \u0e44\u0e21\u0e48\u0e15\u0e2d\u0e1a" if host == "winbox" else "Mac \u0e44\u0e21\u0e48\u0e15\u0e2d\u0e1a"
+
+
+def _unavailable_options(host: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "model",
+            "category": "model",
+            "name": "Model",
+            "type": "select",
+            "currentValue": UNAVAILABLE_MODEL_VALUE,
+            "options": [{"value": UNAVAILABLE_MODEL_VALUE, "name": _unavailable_label(host)}],
+        }
+    ]
+
+
+def _is_raw_name(name: str | None, model_id: str) -> bool:
+    if not isinstance(name, str) or not name.strip():
+        return True
+    return name.strip().lower() == model_id.strip().lower()
+
+
+def humanize_model_id(model_id: str, family: str | None = None) -> str:
+    """Turn a raw model id into a readable label, e.g. claude-opus-4-8[1m] -> Opus 4.8 1M."""
+    raw = model_id.strip()
+    if not raw:
+        return model_id
+    ctx = ""
+    m_ctx = _CTX_SUFFIX_RE.search(raw)
+    if m_ctx:
+        ctx = m_ctx.group(1).upper()
+        raw = raw[:m_ctx.start()].strip()
+    if family != "agy" and raw.lower().startswith("claude-"):
+        raw = raw[len("claude-"):]
+    raw = re.sub(r"(?<=\d)-(?=\d)", ".", raw)
+    if raw.lower().startswith("gpt-"):
+        parts: list[str] = []
+        for tok in raw.split("-"):
+            if not tok:
+                continue
+            if tok.lower() == "gpt":
+                parts.append("GPT")
+            elif tok[0].isdigit():
+                parts.append(tok)
+            else:
+                parts.append(tok.capitalize())
+        label = "-".join(parts)
+    else:
+        parts = []
+        for tok in re.split(r"[-_/]+", raw):
+            if not tok:
+                continue
+            tl = tok.lower()
+            if tl == "gpt":
+                parts.append("GPT")
+            elif tl == "ai":
+                parts.append("AI")
+            elif re.fullmatch(r"[0-9]+[km]", tl):
+                parts.append(tok.upper())
+            elif tok[0].isdigit():
+                parts.append(tok)
+            else:
+                parts.append(tok.capitalize())
+        label = " ".join(parts)
+    return f"{label} {ctx}".strip() if ctx else label
+
+
+def _load_local_catalog(family: str) -> list[dict[str, Any]]:
+    """Read this box's Paseo model catalog for fallback names, descriptions, ordering, and effort labels."""
+    prov = FAMILY_TO_PROVIDER.get(family)
+    if not prov:
+        return []
+    now = time.monotonic()
+    cached = _LOCAL_CATALOG_CACHE.get(prov)
+    if cached and now - cached[0] < _LOCAL_CATALOG_TTL_S:
+        return cached[1]
+    try:
+        from tools import paseo_ph
+        r = paseo_ph._run("provider", "models", prov, "--thinking", "--json", timeout=5)
+        rows = paseo_ph._json(r.stdout) if r is not None and r.returncode == 0 else None
+    except Exception:
+        rows = None
+    out: list[dict[str, Any]] = []
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            mid = row.get("id")
+            if not isinstance(mid, str) or not mid:
+                continue
+            raw_name = row.get("model") if isinstance(row.get("model"), str) and row.get("model").strip() else row.get("name")
+            name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else ""
+            raw_desc = row.get("description")
+            desc = raw_desc.strip() if isinstance(raw_desc, str) and raw_desc.strip() else ""
+            labels: dict[str, str] = {}
+            raw_think = row.get("thinkingOptions")
+            if isinstance(raw_think, list):
+                for t in raw_think:
+                    if not isinstance(t, dict):
+                        continue
+                    tid = t.get("id")
+                    tlabel = t.get("label") if isinstance(t.get("label"), str) and t.get("label").strip() else t.get("name")
+                    if isinstance(tid, str) and tid in EFFORT_ORDER and isinstance(tlabel, str) and tlabel.strip():
+                        labels[tid] = tlabel.strip()
+            entry: dict[str, Any] = {"id": mid, "name": name}
+            if desc:
+                entry["description"] = desc
+            if labels:
+                entry["thinking_labels"] = labels
+            out.append(entry)
+        _LOCAL_CATALOG_CACHE[prov] = (now, out)
+    return out
+
+
+def _normalize_models(
+    models: list[dict[str, Any]],
+    *,
+    family: str | None = None,
+    local_catalog: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Fill missing display names/descriptions/effort labels and order current releases before old ones."""
+    local_by_id: dict[str, dict[str, Any]] = {}
+    local_order: dict[str, int] = {}
+    for idx, item in enumerate(local_catalog or []):
+        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+            lid = item["id"]
+            local_by_id[lid] = item
+            local_order[lid] = idx
+
+    decorated: list[tuple[bool, float, int, dict[str, Any]]] = []
+    for ridx, m in enumerate(models):
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"]:
+            continue
+        mid = m["id"]
+        m_ctx = _CTX_SUFFIX_RE.search(mid)
+        base_id = mid[:m_ctx.start()] if m_ctx else mid
+        ctx_suffix = m_ctx.group(1).upper() if m_ctx else ""
+
+        loc = local_by_id.get(mid)
+        used_base = False
+        if loc is None and base_id != mid:
+            loc = local_by_id.get(base_id)
+            used_base = loc is not None
+
+        raw_remote_name = m.get("name") if isinstance(m.get("name"), str) else (
+            m.get("model") if isinstance(m.get("model"), str) else None
+        )
+        if not _is_raw_name(raw_remote_name, mid):
+            name = str(raw_remote_name).strip()
+        elif loc is not None and not _is_raw_name(loc.get("name"), base_id if used_base else mid):
+            loc_name = str(loc["name"]).strip()
+            if used_base and ctx_suffix and not loc_name.upper().endswith(ctx_suffix):
+                name = f"{loc_name} {ctx_suffix}"
+            else:
+                name = loc_name
+        else:
+            name = humanize_model_id(mid, family)
+
+        remote_desc = m.get("description").strip() if isinstance(m.get("description"), str) else ""
+        local_desc = str(loc.get("description") or "").strip() if loc is not None else ""
+        desc = remote_desc or local_desc
+
+        merged_labels: dict[str, str] = {}
+        if loc is not None and isinstance(loc.get("thinking_labels"), dict):
+            merged_labels.update({str(k): str(v) for k, v in loc["thinking_labels"].items() if isinstance(v, str) and v.strip()})
+        if isinstance(m.get("thinking_labels"), dict):
+            merged_labels.update({str(k): str(v) for k, v in m["thinking_labels"].items() if isinstance(v, str) and v.strip()})
+
+        is_old = bool(_OLD_RELEASE_RE.search(desc) or _OLD_RELEASE_RE.search(local_desc))
+        if mid in local_order:
+            sort_pos = float(local_order[mid])
+        elif base_id in local_order:
+            sort_pos = float(local_order[base_id]) + 0.5
+        else:
+            sort_pos = float(len(local_order) + ridx)
+
+        out_entry = dict(m)
+        out_entry["id"] = mid
+        out_entry["name"] = name
+        if desc:
+            out_entry["description"] = desc
+        else:
+            out_entry.pop("description", None)
+        if merged_labels:
+            out_entry["thinking_labels"] = merged_labels
+        decorated.append((is_old, sort_pos, ridx, out_entry))
+
+    decorated.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in decorated]
+
+
 def _build_config_options(
     models: list[dict[str, Any]],
     current_model: str | None,
     current_effort: str | None,
+    *,
+    family: str | None = None,
+    local_catalog: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Build ACP configOptions selects (category 'model' and 'thought_level')."""
-    model_opts = [
-        {"value": str(m["id"]), "name": str(m.get("name") or m["id"])}
-        for m in models
-        if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"]
-    ]
+    normalized = _normalize_models(models, family=family, local_catalog=local_catalog)
+    model_opts: list[dict[str, Any]] = []
+    for m in normalized:
+        opt: dict[str, Any] = {"value": str(m["id"]), "name": str(m["name"])}
+        if m.get("description"):
+            opt["description"] = str(m["description"])
+        model_opts.append(opt)
     selected_model = current_model if any(o["value"] == current_model for o in model_opts) else (
         model_opts[0]["value"] if model_opts else ""
     )
-    selected_entry = next((m for m in models if isinstance(m, dict) and m.get("id") == selected_model), None)
+    selected_entry = next((m for m in normalized if m.get("id") == selected_model), None)
     raw_efforts = selected_entry.get("thinking_options") if isinstance(selected_entry, dict) else []
     efforts = [str(e) for e in raw_efforts if isinstance(e, str) and e in EFFORT_ORDER]
     if "default" not in efforts:
         efforts = ["default", *efforts]
     selected_effort = current_effort if current_effort in efforts else "default"
-    thought_opts = [{"value": e, "name": e} for e in efforts]
+    effort_labels = selected_entry.get("thinking_labels") if isinstance(selected_entry, dict) and isinstance(selected_entry.get("thinking_labels"), dict) else {}
+    thought_opts = [
+        {"value": e, "name": str(effort_labels.get(e) or EFFORT_LABELS.get(e) or e.capitalize())}
+        for e in efforts
+    ]
     options: list[dict[str, Any]] = []
     if model_opts:
         options.append({
@@ -334,6 +549,7 @@ class ShadowACP:
         rooms_dir: Path = SHADOW_ROOMS_DIR,
         agent_id: str | None = None,
         on_nonce_seen: Callable[[str, str], None] | None = None,
+        local_catalog_fn: Callable[[str], list[dict[str, Any]]] | None = None,
     ) -> None:
         if host not in HOSTS:
             raise ValueError(f"invalid host {host!r}: expected one of {HOSTS}")
@@ -359,6 +575,7 @@ class ShadowACP:
         self._rooms_dir = rooms_dir
         self._agent_id = agent_id
         self._on_nonce_seen = on_nonce_seen
+        self._local_catalog_fn = local_catalog_fn if local_catalog_fn is not None else _load_local_catalog
         self._sessions: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
 
@@ -425,7 +642,7 @@ class ShadowACP:
         try:
             files = sorted(self._tabs_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
         except OSError:
-            return []
+            files = []
         for p in files:
             try:
                 rec = json.loads(p.read_text(encoding="utf-8"))
@@ -454,9 +671,11 @@ class ShadowACP:
             return None, {"code": -32001, "message": _short_error(err, OFFLINE_CATALOG_MSG, self.host)}
         data = res.get("result") or {}
         all_models = data.get("models") if isinstance(data.get("models"), dict) else {}
-        family_models = all_models.get(self.family)
-        if not isinstance(family_models, list):
-            family_models = []
+        raw_family_models = all_models.get(self.family)
+        if not isinstance(raw_family_models, list):
+            raw_family_models = []
+        local_catalog = self._local_catalog_fn(self.family) if self._local_catalog_fn else []
+        family_models = _normalize_models(raw_family_models, family=self.family, local_catalog=local_catalog)
         current = data.get("current") if isinstance(data.get("current"), dict) else {}
         sess["models"] = family_models
         if current.get("family") == self.family and isinstance(current.get("model"), str):
@@ -468,7 +687,7 @@ class ShadowACP:
         else:
             sess["current_model"] = None
             sess["current_effort"] = "default"
-        options = _build_config_options(family_models, sess["current_model"], sess["current_effort"])
+        options = _build_config_options(family_models, sess["current_model"], sess["current_effort"], family=self.family)
         return options, None
 
     def _sync_history(self, session_id: str, room_id: str, *, emit_messages: bool) -> None:
@@ -553,7 +772,7 @@ class ShadowACP:
 
         sess["current_model"] = target_model
         sess["current_effort"] = target_effort
-        return {"configOptions": _build_config_options(models, target_model, target_effort)}, None
+        return {"configOptions": _build_config_options(models, target_model, target_effort, family=self.family)}, None
 
     def handle_prompt(self, session_id: str, params: dict[str, Any]) -> dict[str, Any]:
         sess = self._get_session(session_id)
@@ -721,18 +940,17 @@ class ShadowACP:
                     options, err = self._fetch_catalog(sess, room_id)
                     if err is not None:
                         return {"jsonrpc": "2.0", "id": mid, "error": err}
-                    result["configOptions"] = options
+                    result["configOptions"] = options or _unavailable_options(self.host)
                 else:
                     # Unbound session/new: Paseo asks which models this group has (fetchCatalog, a cwd that is
-                    # no room). An empty answer marks the group as broken and nobody can pick it, so the list
-                    # comes from a room on that host. The session stays unbound: session/prompt,
-                    # session/set_config_option and session/load still refuse it.
+                    # no room). Return a readable unavailable label when the host does not answer or gives an
+                    # empty list, never an empty configOptions that Paseo renders as "Default".
                     options = None
                     for rid in self._catalog_rooms():
                         options, _ = self._fetch_catalog(sess, rid)
                         if options:
                             break
-                    result["configOptions"] = options or []
+                    result["configOptions"] = options or _unavailable_options(self.host)
             # Reply with sessionId FIRST so the client can match the history updates that follow.
             self._emit({"jsonrpc": "2.0", "id": mid, "result": result})
             if room_id:
@@ -749,7 +967,7 @@ class ShadowACP:
                 options, err = self._fetch_catalog(sess, room_id)
                 if err is not None:
                     return {"jsonrpc": "2.0", "id": mid, "error": err}
-                result["configOptions"] = options
+                result["configOptions"] = options or _unavailable_options(self.host)
             # Paseo already keeps the tab's own history on load; sync cursor silently without duplicating.
             if room_id:
                 self._sync_history(sid, room_id, emit_messages=False)

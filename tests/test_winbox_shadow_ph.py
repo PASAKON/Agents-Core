@@ -115,7 +115,13 @@ def test_node_dispatch_winbox_shadow_verbs_and_dynamic_paseo_allowlist(
         if args[:2] == ("provider", "models"):
             return SimpleNamespace(
                 returncode=0,
-                stdout=json.dumps([{"id": "gemini-helium", "name": "Gemini Helium", "thinkingOptionIds": ["medium", "high"]}]),
+                stdout=json.dumps([{
+                    "id": "gemini-helium",
+                    "model": "Gemini Helium",
+                    "description": "Fast reasoning",
+                    "thinkingOptionIds": ["medium", "high"],
+                    "thinkingOptions": [{"id": "medium", "label": "Medium"}, {"id": "high", "label": "High"}],
+                }]),
                 stderr="",
             )
         return SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
@@ -127,6 +133,13 @@ def test_node_dispatch_winbox_shadow_verbs_and_dynamic_paseo_allowlist(
     assert read_res["room_id"] == "a1b2c3d4"
     models_res = nd.verb_shadow_read("a1b2c3d4", "__models__")
     assert models_res["current"]["model"] == "gemini-helium"
+    assert models_res["models"]["agy"][0] == {
+        "id": "gemini-helium",
+        "name": "Gemini Helium",
+        "description": "Fast reasoning",
+        "thinking_options": ["medium", "high"],
+        "thinking_labels": {"medium": "Medium", "high": "High"},
+    }
 
     monkeypatch.setattr(nd, "_shadow_apply_model", lambda *_a: {"ok": True, "switched_provider": False})
     set_res = nd.verb_shadow_set_model("a1b2c3d4", "agy", "gemini-helium", "high")
