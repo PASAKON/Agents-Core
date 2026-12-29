@@ -83,6 +83,46 @@ def test_positive_readonly_queries_and_cgo_work_report_allowed() -> None:
     )
 
 
+def test_positive_pandas_python_git_false_positives_allowed() -> None:
+    # Benign Python/pandas/git commands containing merge/replace/update must NOT trip SQL guard.
+    benign_commands = [
+        "python -c 'import pandas as pd; out = df1.merge(df2, on=\"video_id\")'",
+        "python -c 'clean = raw.replace(\",\", \"\")'",
+        "git log --grep update -n 10 --oneline",
+    ]
+    for cmd in benign_commands:
+        enforce_data_analyst_readonly(role="data_analyst", tool_name="Bash", command_or_sql=cmd)
+
+
+def test_negative_sql_contexts_and_unreadable_inputs_fail_closed() -> None:
+    sql_commands = [
+        "psql -c 'DROP TABLE foo;'",
+        "sqlite3 data.db 'UPDATE metrics SET views = 0;'",
+        "duckdb :memory: -c 'CREATE TABLE tmp AS SELECT 1;'",
+        "python -c 'conn.execute(\"DELETE FROM tasks\")'",
+        "psql -f migrate.sql -c 'REPLACE INTO a VALUES (1)'",
+    ]
+    for cmd in sql_commands:
+        with pytest.raises(DataAnalystReadOnlyViolation, match="data_analyst"):
+            enforce_data_analyst_readonly(role="data_analyst", tool_name="Bash", command_or_sql=cmd)
+
+    # Unreadable non-string command fails closed.
+    with pytest.raises(DataAnalystReadOnlyViolation, match="unreadable"):
+        enforce_data_analyst_readonly(role="data_analyst", tool_name="Bash", command_or_sql=["DROP"])  # type: ignore[arg-type]
+
+    # Claude hook missing command for Bash fails closed.
+    script = str(ROOT / "lib" / "data_analyst_guard.py")
+    missing_cmd = subprocess.run(
+        [sys.executable, script, "--claude-hook"],
+        input=json.dumps({"tool_name": "Bash", "tool_input": {}}),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert missing_cmd.returncode == 2
+    assert "failed closed" in missing_cmd.stderr
+
+
 def test_rewritten_role_doc_contract() -> None:
     doc = (ROOT / "roles" / "data_analyst.md").read_text(encoding="utf-8")
     assert "can_spend: false" in doc
@@ -133,7 +173,8 @@ def test_real_agents_yaml_data_analyst_and_no_opus_xhigh_traps() -> None:
     ]
     assert opus_xhigh == [], f"Unexpected opus @ xhigh defaults left in agents.yaml: {opus_xhigh}"
     assert roles["security_engineer"]["model"] == "gemini-4-carbon-high"
-    assert roles["devops_engineer"]["model"] == "sonnet"
+    assert roles["devops_engineer"]["model"] == "gemini-helium"
+    assert roles["devops_engineer"]["effort"] == "high"
     assert roles["tester"]["type"] == "worker"
 
 
