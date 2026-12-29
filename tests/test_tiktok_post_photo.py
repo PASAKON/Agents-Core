@@ -171,6 +171,7 @@ def test_post_photo_stages_during_request_and_cleans_up_on_success(
         "post-photo",
         "--account", "mypasakon",
         "--draft",
+        "--called-by-flow-manager",
         "--images", *[str(p) for p in pngs],
         "--poll-interval", "0.01",
     ])
@@ -210,6 +211,7 @@ def test_post_photo_cleans_up_staged_dir_on_http_error(
         "post-photo",
         "--account", "mypasakon",
         "--draft",
+        "--called-by-flow-manager",
         "--images", *[str(p) for p in pngs],
     ])
     assert rc == 1
@@ -249,6 +251,7 @@ def test_post_photo_keep_flag_preserves_staged_dir(
         "post-photo",
         "--account", "mypasakon",
         "--draft",
+        "--called-by-flow-manager",
         "--keep",
         "--images", *[str(p) for p in pngs],
     ])
@@ -304,6 +307,7 @@ def test_post_photo_draft_request_body_shape_polling_and_json_output(
         "post-photo",
         "--account", "mypasakon",
         "--draft",
+        "--called-by-flow-manager",
         "--images", *[str(p) for p in pngs],
         "--title", "QML Setup 9 Slides",
         "--description-file", str(desc_file),
@@ -436,6 +440,7 @@ def test_post_photo_allows_exact_cap_of_35_images(
         "post-photo",
         "--account", "mypasakon",
         "--draft",
+        "--called-by-flow-manager",
         "--images", *[str(p) for p in pngs],
     ])
     assert rc == 0
@@ -460,6 +465,7 @@ def test_post_photo_refuses_over_35_images(
         "post-photo",
         "--account", "mypasakon",
         "--draft",
+        "--called-by-flow-manager",
         "--images", *[str(p) for p in pngs],
     ])
     assert rc == 1
@@ -508,19 +514,19 @@ def test_post_photo_refuses_bad_paths_and_invalid_options(
         ["post-photo", "--account", "mypasakon", "--draft", "--images", str(good_pngs[0]), "--cover-index", "-1"],
         # Non-HTTPS base URL
         [
-            "post-photo", "--account", "mypasakon", "--draft",
+            "post-photo", "--account", "mypasakon", "--draft", "--called-by-flow-manager",
             "--images", str(good_pngs[0]),
             "--base-url", "http://terminal.mooniex.com/tiktok-media",
         ],
         # Missing description file
         [
-            "post-photo", "--account", "mypasakon", "--draft",
+            "post-photo", "--account", "mypasakon", "--draft", "--called-by-flow-manager",
             "--images", str(good_pngs[0]),
             "--description-file", str(missing_desc),
         ],
         # Directory as description file
         [
-            "post-photo", "--account", "mypasakon", "--draft",
+            "post-photo", "--account", "mypasakon", "--draft", "--called-by-flow-manager",
             "--images", str(good_pngs[0]),
             "--description-file", str(dir_desc),
         ],
@@ -564,6 +570,7 @@ def test_post_photo_url_ownership_unverified_exits_3_without_retry(
         "post-photo",
         "--account", "mypasakon",
         "--draft",
+        "--called-by-flow-manager",
         "--images", *[str(p) for p in pngs],
     ])
     assert rc == 3
@@ -609,6 +616,7 @@ def test_post_photo_similar_unverified_prefix_errors_exit_3(
         "post-photo",
         "--account", "mypasakon",
         "--draft",
+        "--called-by-flow-manager",
         "--images", *[str(p) for p in pngs],
     ])
     assert rc == 3
@@ -644,6 +652,7 @@ def test_post_photo_status_fetch_unverified_fail_reason_exits_3(
         "post-photo",
         "--account", "mypasakon",
         "--draft",
+        "--called-by-flow-manager",
         "--images", *[str(p) for p in pngs],
     ])
     assert rc == 3
