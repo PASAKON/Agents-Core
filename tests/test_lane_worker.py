@@ -221,3 +221,83 @@ def test_check_origin_branch_asks_the_tasks_own_project_repo(monkeypatch):
     monkeypatch.setattr(lane_worker.config, "project_path_for_host", no_path)
     why = lane_worker._check_origin_branch({"branch": "ph/x", "project": "zzz"}, "n")
     assert why and "no path configured" in why
+
+
+def test_project_head_can_delegate_workers_inside_its_own_scope(tmp_path: Path, monkeypatch):
+    brief = tmp_path / "b.md"
+    brief.write_text("# Build helper\nDetails.\n", encoding="utf-8")
+    monkeypatch.setenv("ORG_PH_LANE", "cto")
+    monkeypatch.setenv("ORG_PH_PROJECT", "AlphaProj")
+    created = {}
+
+    def fake_create(**kw):
+        created.update(kw)
+        return "task-ph000001"
+
+    # In-scope worker delegation succeeds; report target = delegating PH!
+    out = lane_worker.cmd_open(
+        role="developer",
+        project="AlphaProj",
+        kind="code",
+        brief_file=str(brief),
+        touches='["tools/a.py"]',
+        caller_role="project_head",
+        caller_sid="42d94121",
+        ceo_order="O-1",
+        intermediary="coo-4da7cfa6",
+        list_fn=lambda: [],
+        pick_fn=lambda _t: HostPick("contabo", "contabo"),
+        create_fn=fake_create,
+        delegate_fn=lambda *a, **k: {"ok": True},
+    )
+    assert out["task_id"] == "task-ph000001"
+    assert created["owner_role"] == "project_head"
+    assert created["owner_cto"] == "42d94121"
+    assert out["delegation"] == {
+        "ceo_order": "O-1",
+        "intermediary": "coo-4da7cfa6",
+        "sponsor_lane": "cto",
+        "ph": "42d94121",
+        "scope": "AlphaProj",
+        "delegator_role": "project_head",
+        "delegator_sid": "42d94121",
+        "intermediary_grants_authority": False,
+    }
+
+    # Cross-scope project -> refused!
+    with pytest.raises(lane_worker.Refused, match="outside its scope"):
+        lane_worker.cmd_open(
+            role="developer", project="OtherProj", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_head", caller_sid="42d94121",
+            list_fn=lambda: [], pick_fn=lambda _t: HostPick("contabo", "contabo"),
+            create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+
+    # Delegating a non-worker (e.g. another PH or executive) -> refused!
+    with pytest.raises(lane_worker.Refused, match="only worker roles"):
+        lane_worker.cmd_open(
+            role="project_head", project="AlphaProj", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_head", caller_sid="42d94121",
+            list_fn=lambda: [], pick_fn=lambda _t: HostPick("contabo", "contabo"),
+            create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+
+    # Worker cap (max_workers=4) enforced!
+    full_rows = [
+        {"id": f"t-{i}", "owner_role": "project_head", "owner_cto": "42d94121", "status": "in_progress"}
+        for i in range(4)
+    ]
+    with pytest.raises(lane_worker.Refused, match="max_workers cap"):
+        lane_worker.cmd_open(
+            role="developer", project="AlphaProj", kind="code", brief_file=str(brief),
+            touches='["tools/a.py"]', caller_role="project_head", caller_sid="42d94121",
+            list_fn=lambda: full_rows, pick_fn=lambda _t: HostPick("contabo", "contabo"),
+            create_fn=fake_create, delegate_fn=lambda *a, **k: {"ok": True},
+        )
+
+    # PH cmd_list sees only its own delegated workers (not another PH's).
+    mixed = [
+        {"id": "mine", "owner_role": "project_head", "owner_cto": "42d94121", "status": "in_progress"},
+        {"id": "other", "owner_role": "project_head", "owner_cto": "99999999", "status": "in_progress"},
+    ]
+    assert [r["id"] for r in lane_worker.cmd_list(caller_role="project_head", caller_sid="42d94121", list_fn=lambda: mixed)] == ["mine"]

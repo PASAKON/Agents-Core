@@ -34,17 +34,65 @@ class Refused(RuntimeError):
     """Expected policy/validation refusal; exits non-zero with a clean message."""
 
 
-def _caller_identity(caller_role: str | None = None, caller_sid: str | None = None) -> tuple[str, str | None]:
+def _caller_identity(
+    caller_role: str | None = None,
+    caller_sid: str | None = None,
+) -> tuple[str, str | None]:
     role = (caller_role if caller_role is not None else os.environ.get("CXO_ROLE", "")).strip().lower()
-    allowed = roles.c_level_roles()
-    if role not in allowed:
-        raise Refused(
-            f"lane_worker requires a C-level caller role ({', '.join(allowed)}; got {role or 'none'!r})"
-        )
     sid_raw = caller_sid if caller_sid is not None else (
         os.environ.get("CXO_SESSION_ID") or os.environ.get("CTO_SESSION_ID") or ""
     )
-    return role, sid_raw.strip() or None
+    sid = sid_raw.strip() or None
+    allowed = roles.c_level_roles()
+    if role in allowed:
+        return role, sid
+    try:
+        rtype = roles.role_type(role) if role else ""
+    except ValueError:
+        rtype = ""
+    if rtype == "manager":
+        if not sid:
+            raise Refused(
+                f"lane_worker requires a C-level or scoped manager caller role (manager {role!r} missing session id)"
+            )
+        sponsor = (os.environ.get("ORG_PH_LANE") or "").strip().lower()
+        scope = (os.environ.get("ORG_PH_PROJECT") or "").strip()
+        if not sponsor or not scope:
+            raise Refused(
+                f"lane_worker requires a C-level or scoped manager caller role (manager {role!r} missing ORG_PH_LANE/ORG_PH_PROJECT)"
+            )
+        if sponsor not in allowed:
+            raise Refused(f"manager {role!r} has invalid ORG_PH_LANE {sponsor!r} (expected {', '.join(allowed)})")
+        bad_proj = roles.ph_project_refusal(scope)
+        if bad_proj:
+            raise Refused(f"manager {role!r} has invalid ORG_PH_PROJECT: {bad_proj}")
+        return role, sid
+    raise Refused(
+        f"lane_worker requires a C-level or scoped manager caller role ({', '.join(allowed)}, project_head; got {role or 'none'!r})"
+    )
+
+
+def _caller_scope(
+    caller_role: str,
+    *,
+    sponsor_lane: str | None = None,
+    scope: str | None = None,
+) -> tuple[str, str | None]:
+    """Return `(sponsor_lane, scope_project)` for a C-level or manager caller."""
+    if caller_role in roles.c_level_roles():
+        return (sponsor_lane or caller_role).strip().lower(), (scope.strip() if scope else None)
+    eff_lane = (sponsor_lane if sponsor_lane is not None else os.environ.get("ORG_PH_LANE", "")).strip().lower()
+    eff_scope = (scope if scope is not None else os.environ.get("ORG_PH_PROJECT", "")).strip()
+    if eff_lane not in roles.c_level_roles() or not eff_scope:
+        raise Refused(f"manager {caller_role!r} requires valid sponsor_lane and scope")
+    return eff_lane, eff_scope
+
+
+def _is_manager(caller_role: str) -> bool:
+    try:
+        return roles.role_type(caller_role) == "manager"
+    except ValueError:
+        return False
 
 
 def _derive_title(brief: str, explicit: str | None) -> str:
@@ -200,11 +248,40 @@ def cmd_open(
     dry_run: bool = False,
     caller_role: str | None = None,
     caller_sid: str | None = None,
+    sponsor_lane: str | None = None,
+    scope: str | None = None,
+    ceo_order: str | None = None,
+    intermediary: str | None = None,
+    list_fn=None,
     pick_fn=None,
     create_fn=None,
     delegate_fn=None,
 ) -> dict:
     lane, sid = _caller_identity(caller_role, caller_sid)
+    eff_sponsor, eff_scope = _caller_scope(lane, sponsor_lane=sponsor_lane, scope=scope)
+    if _is_manager(lane):
+        if project.strip().lower() != (eff_scope or "").lower():
+            raise Refused(
+                f"manager {lane!r} scoped to {eff_scope!r} cannot delegate outside its scope ({project!r})"
+            )
+        try:
+            target_type = roles.role_type(role)
+        except ValueError as e:
+            raise Refused(str(e)) from e
+        if target_type != "worker":
+            raise Refused(
+                f"manager {lane!r} may delegate only worker roles (got {role!r} of type {target_type!r})"
+            )
+        if list_fn is not None:
+            cap = int((config.role(lane) or {}).get("max_workers") or 4)
+            active = [
+                t for t in (list_fn() or [])
+                if (t.get("owner_role") or "").strip().lower() == lane
+                and (t.get("owner_cto") or "").strip() == (sid or "")
+                and (t.get("status") or "").strip().lower() not in CLOSED_STATUSES
+            ]
+            if len(active) >= cap:
+                raise Refused(f"manager {lane!r} #{sid} is at max_workers cap ({len(active)}/{cap})")
     norm_kind = (kind or "").strip().lower()
     allowed_kinds = _valid_kinds()
     if norm_kind not in allowed_kinds:
@@ -258,6 +335,16 @@ def cmd_open(
         "role": role,
         "project": project,
         "touches": touches_list,
+        "delegation": {
+            "ceo_order": ceo_order,
+            "intermediary": intermediary,
+            "sponsor_lane": eff_sponsor,
+            "ph": sid if _is_manager(lane) else None,
+            "scope": eff_scope or project,
+            "delegator_role": lane,
+            "delegator_sid": sid,
+            "intermediary_grants_authority": False,
+        },
         "delegate": res,
     }
 
@@ -278,8 +365,9 @@ def cmd_close(
     if not task:
         raise Refused(f"task not found: {task_id}")
     owner_lane = (task.get("owner_role") or "").strip().lower()
-    if owner_lane != lane:
-        owner_name = task.get("owner_cto") or "unknown"
+    owner_sid = (task.get("owner_cto") or "").strip()
+    if owner_lane != lane or (_is_manager(lane) and owner_sid != (sid or "")):
+        owner_name = owner_sid or "unknown"
         owner_label = owner_lane.upper() if owner_lane else "UNKNOWN"
         raise Refused(
             f"refused: {task_id} belongs to lane {owner_label} (owner {owner_name}), not {lane.upper()}"
@@ -311,12 +399,14 @@ def cmd_list(
     caller_sid: str | None = None,
     list_fn=None,
 ) -> list[dict]:
-    lane, _sid = _caller_identity(caller_role, caller_sid)
+    lane, sid = _caller_identity(caller_role, caller_sid)
     lister = list_fn or db.list_tasks
     rows = lister() or []
+    is_mgr = _is_manager(lane)
     return [
         t for t in rows
         if (t.get("owner_role") or "").strip().lower() == lane
+        and (not is_mgr or (t.get("owner_cto") or "").strip() == (sid or ""))
         and (t.get("status") or "").strip().lower() not in CLOSED_STATUSES
     ]
 

@@ -50,7 +50,11 @@ def projects() -> dict[str, dict]:
 
 @lru_cache(maxsize=1)
 def agents() -> dict:
-    return yaml.safe_load(AGENTS_CONFIG.read_text(encoding="utf-8"))
+    data = yaml.safe_load(AGENTS_CONFIG.read_text(encoding="utf-8"))
+    from lib.roles import validate_role_types
+
+    validate_role_types(data.get("roles") if isinstance(data, dict) else None)
+    return data
 
 
 def role(name: str) -> dict:
