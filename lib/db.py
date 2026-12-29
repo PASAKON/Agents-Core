@@ -1363,6 +1363,11 @@ def unmet_dependencies(depends_on: list[str]) -> list[dict]:
     terminal-state check in this module (update_status's guard, revert_task,
     reflect.py), not just "done" alone.
 
+    For rows opted into ORG-283133 S5 hand-over (`release_state IS NOT NULL`),
+    the upstream row MUST also have `release_state == "accepted"` — a row left
+    at `open`, `pending_accept`, or `returned` is still unmet. Rows where
+    `release_state` is absent/NULL (all pre-S5 live rows) keep the old rule.
+
     A dependency id that no longer resolves to a row is reported as unmet
     ("missing") rather than silently treated as satisfied — a typo'd or
     deleted dependency id must not silently unblock the dependent task.
@@ -1373,6 +1378,10 @@ def unmet_dependencies(depends_on: list[str]) -> list[dict]:
         status = t["status"] if t else "missing"
         if status not in _TERMINAL_MERGED:
             unmet.append({"id": dep_id, "status": status})
+            continue
+        release_state = t.get("release_state") if t else None
+        if release_state is not None and release_state != "accepted":
+            unmet.append({"id": dep_id, "status": f"{status}:release={release_state}"})
     return unmet
 
 
