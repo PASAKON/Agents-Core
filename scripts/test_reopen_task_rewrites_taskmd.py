@@ -12,7 +12,7 @@ from tools.inject_prompt import _build_task_md, _write_task_md
 def _task(tmp_path, monkeypatch, worktree):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "tasks.db")
     db.init()
-    tid = db.create_task(project="testproj", role="dev", title="T", description="initial brief", owner_cto=None)
+    tid = db.create_task(project="testproj", role="developer", title="T", description="initial brief", owner_cto=None)
     db.update_status(tid, "done", worktree=str(worktree), iteration=1, force=True)
     return tid
 
