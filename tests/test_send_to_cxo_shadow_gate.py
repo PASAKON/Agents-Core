@@ -51,10 +51,11 @@ def test_remote_ph_refuses_background_fallback_when_paseo_enabled(
     monkeypatch, tmp_path: Path, host: str, tab_result
 ):
     created, dispatched = _setup_remote_ph(monkeypatch, tmp_path, host)
-    ls_calls: list[int] = []
+    ls_kwargs: list[dict] = []
+    send_calls: list[tuple[str, str]] = []
     monkeypatch.setattr(paseo_ph, "enabled", lambda: True)
-    monkeypatch.setattr(paseo_ph, "shadow_tab_send", lambda _sid, _text: tab_result)
-    monkeypatch.setattr(paseo_ph, "_retry_agent_ls", lambda **_kw: (ls_calls.append(1), [])[1])
+    monkeypatch.setattr(paseo_ph, "shadow_tab_send", lambda sid, text: (send_calls.append((sid, text)), tab_result)[1])
+    monkeypatch.setattr(paseo_ph, "_retry_agent_ls", lambda **kw: (ls_kwargs.append(kw), [])[1])
 
     with pytest.raises(PermissionError, match="O-20261226-2129-e042") as exc_info:
         send_to_cxo._send_to_ph("9981093b", "Invisible fallback should fail")
@@ -62,9 +63,38 @@ def test_remote_ph_refuses_background_fallback_when_paseo_enabled(
     assert "Paseo did not answer" not in msg
     assert "must go through a Shadow Tab" in msg
     if tab_result is False:
-        assert ls_calls == []
+        assert ls_kwargs == []
+        assert len(send_calls) == 1
     else:
-        assert ls_calls == [1]
+        assert ls_kwargs == [{"attempts": 1, "timeout": 15}]
+        assert len(send_calls) == 2
+    assert created == []
+    assert dispatched == []
+
+
+@pytest.mark.parametrize("host", ["winbox", "mac"])
+def test_remote_ph_retries_once_when_reread_list_succeeds(
+    monkeypatch, tmp_path: Path, host: str
+):
+    created, dispatched = _setup_remote_ph(monkeypatch, tmp_path, host)
+    ls_kwargs: list[dict] = []
+    results = iter([None, True])
+    sent: list[tuple[str, str]] = []
+
+    def fake_send(sid, text):
+        res = next(results)
+        if res is True:
+            sent.append((sid, text))
+        return res
+
+    monkeypatch.setattr(paseo_ph, "enabled", lambda: True)
+    monkeypatch.setattr(paseo_ph, "shadow_tab_send", fake_send)
+    monkeypatch.setattr(paseo_ph, "_retry_agent_ls", lambda **kw: (ls_kwargs.append(kw), [{"id": "tab-1"}])[1])
+
+    out = send_to_cxo._send_to_ph("9981093b", "Retry after transient list timeout", subject="Wave 2")
+    assert f"delivered via shadow tab to Project Head #9981093b on {host}" in out
+    assert ls_kwargs == [{"attempts": 1, "timeout": 15}]
+    assert sent == [("9981093b", "[CTO] (Wave 2): Retry after transient list timeout")]
     assert created == []
     assert dispatched == []
 
@@ -74,13 +104,15 @@ def test_remote_ph_reports_paseo_timeout_when_agent_ls_unreadable(
     monkeypatch, tmp_path: Path, host: str
 ):
     created, dispatched = _setup_remote_ph(monkeypatch, tmp_path, host)
+    ls_kwargs: list[dict] = []
     monkeypatch.setattr(paseo_ph, "enabled", lambda: True)
     monkeypatch.setattr(paseo_ph, "shadow_tab_send", lambda _sid, _text: None)
-    monkeypatch.setattr(paseo_ph, "_retry_agent_ls", lambda **_kw: None)
+    monkeypatch.setattr(paseo_ph, "_retry_agent_ls", lambda **kw: (ls_kwargs.append(kw), None)[1])
 
     with pytest.raises(PermissionError, match="Paseo did not answer, try again in a minute") as exc_info:
         send_to_cxo._send_to_ph("9981093b", "Should report timeout instead of missing tab")
     assert "O-20261226-2129-e042" in str(exc_info.value)
+    assert ls_kwargs == [{"attempts": 1, "timeout": 15}]
     assert created == []
     assert dispatched == []
 
