@@ -263,3 +263,19 @@ def test_agy_different_conversation_id_never_drains_parent_mailbox(tmp_path: Pat
     assert r_parent.returncode == 0
     assert "CTO order for parent only" in json.loads(r_parent.stdout)["injectSteps"][0]["ephemeralMessage"]
     assert not letter.exists()
+
+    # Model switch / restart: same .paseo id, old owner_pid gone (or changed starttime) -> re-binds & drains.
+    owner_file = hub / "state" / "locks" / "project_head-19240a71.agy_conv"
+    owner_file.write_text(
+        json.dumps({"conversation_id": "old-conv-before-switch", "owner_pid": 999999, "owner_start": "1"}),
+        encoding="utf-8",
+    )
+    letter2 = box / "20261229T171000000000Z-cto-c93d9ff5.json"
+    letter2.write_text(_letter("after model switch"), encoding="utf-8")
+    r_rebind = _run_hook(wt, env, payload=json.dumps({"conversationId": "new-conv-after-switch"}))
+    assert r_rebind.returncode == 0
+    assert "after model switch" in json.loads(r_rebind.stdout)["injectSteps"][0]["ephemeralMessage"]
+    assert not letter2.exists()
+    rebound = json.loads(owner_file.read_text(encoding="utf-8"))
+    assert rebound["conversation_id"] == "new-conv-after-switch"
+    assert rebound["owner_pid"] != 999999

@@ -285,6 +285,62 @@ _SUBAGENT_PAYLOAD_KEYS = (
 _SAFE_LOCK_PART_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 
 
+def _proc_stat(pid: int) -> tuple[int, str, str] | None:
+    """Return `(ppid, comm, starttime)` from `/proc/<pid>/stat` on Linux, else None."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        lpar = raw.index("(")
+        rpar = raw.rindex(")")
+        comm = raw[lpar + 1:rpar]
+        fields = raw[rpar + 2:].split()
+        # fields[0] = state (field 3), fields[1] = ppid (field 4), fields[19] = starttime (field 22)
+        return int(fields[1]), comm, fields[19]
+    except Exception:
+        return None
+
+
+def _owner_proc_identity() -> tuple[int, str]:
+    """Identify the owning parent AGY/CLI server process `(pid, starttime)`.
+
+    Skips short-lived shell wrappers (`sh`/`bash`/`dash`/`cmd.exe`) spawned by the
+    hook runner so both a parent turn and its invoked subagent resolve to the same
+    living `antigravity-cli` server PID while a restart or model switch yields a new one.
+    """
+    shells = {"sh", "bash", "dash", "ash", "zsh"}
+    pid = os.getppid()
+    seen: set[int] = set()
+    for _ in range(8):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        info = _proc_stat(pid)
+        if info is None:
+            return pid, ""
+        ppid, comm, starttime = info
+        if comm.lower() not in shells:
+            return pid, starttime
+        pid = ppid
+    fallback = _proc_stat(os.getppid())
+    return (os.getppid(), fallback[2]) if fallback else (os.getppid(), "")
+
+
+def _pid_alive(pid: int, expected_start: str = "") -> bool:
+    if pid <= 1:
+        return False
+    info = _proc_stat(pid)
+    if info is not None:
+        return (not expected_start) or (info[2] == expected_start)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _is_subagent_invocation(
     payload: dict,
     box: tuple[str, str],
@@ -295,10 +351,11 @@ def _is_subagent_invocation(
     """True when this hook call runs inside an invoked subagent rather than the owning session.
 
     Layer 1: explicit subagent fields in the hook payload or env.
-    Layer 2 (AGY): bind `(role, session_id)` to the owning `conversationId` in
-    `state/locks/<role>-<sid>.agy_conv`; any different `conversationId` inheriting
-    parent `CXO_ROLE`/`CXO_SESSION_ID` env is treated as a subagent and must NOT
-    drain the parent mailbox.
+    Layer 2 (AGY): bind `(role, session_id)` to `(conversation_id, owner_pid, owner_start)`
+    in `state/locks/<role>-<sid>.agy_conv`. A different `conversationId` under the SAME
+    living parent AGY server PID is an invoked subagent and must NOT drain the parent
+    mailbox. When the previous `owner_pid` exits or changes (restart / Claude<->AGY
+    model switch under the same `.paseo` id), `.agy_conv` re-binds safely.
     """
     for key in _SUBAGENT_PAYLOAD_KEYS:
         if payload.get(key):
@@ -314,18 +371,30 @@ def _is_subagent_invocation(
         return True
     hub_root = Path(os.environ["ORG_ROOT"]) if os.environ.get("ORG_ROOT") else ROOT
     locks_dir = hub_root / "state" / "locks"
-    paseo_file = locks_dir / f"{role}-{session_id}.paseo"
     owner_file = locks_dir / f"{role}-{session_id}.agy_conv"
+    cur_pid, cur_start = _owner_proc_identity()
     try:
-        paseo_id = paseo_file.read_text(encoding="utf-8").strip() if paseo_file.is_file() else ""
         if owner_file.is_file():
             rec = json.loads(owner_file.read_text(encoding="utf-8"))
             if not isinstance(rec, dict):
                 return True
-            if rec.get("paseo_id", "") == paseo_id:
-                return str(rec.get("conversation_id") or "") != conv_id
+            rec_conv = str(rec.get("conversation_id") or "")
+            rec_pid = int(rec.get("owner_pid") or 0)
+            rec_start = str(rec.get("owner_start") or "")
+            if rec_conv == conv_id and rec_pid == cur_pid and rec_start == cur_start:
+                return False
+            if rec_pid == cur_pid and _pid_alive(rec_pid, rec_start):
+                return True
+            if _pid_alive(rec_pid, rec_start) and rec_pid > 1 and cur_pid != rec_pid:
+                # Previous AGY server exited? No, it is alive under a DIFFERENT PID
+                # (e.g. model switch/restart overlapping briefly) — re-bind to cur_pid.
+                pass
         locks_dir.mkdir(parents=True, exist_ok=True)
-        record = json.dumps({"conversation_id": conv_id, "paseo_id": paseo_id}) + "\n"
+        record = json.dumps({
+            "conversation_id": conv_id,
+            "owner_pid": cur_pid,
+            "owner_start": cur_start,
+        }) + "\n"
         if not owner_file.exists():
             try:
                 fd = os.open(str(owner_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
@@ -336,7 +405,15 @@ def _is_subagent_invocation(
                 return False
             except FileExistsError:
                 rec = json.loads(owner_file.read_text(encoding="utf-8"))
-                return not isinstance(rec, dict) or str(rec.get("conversation_id") or "") != conv_id
+                if not isinstance(rec, dict):
+                    return True
+                rec_pid = int(rec.get("owner_pid") or 0)
+                rec_start = str(rec.get("owner_start") or "")
+                return (
+                    rec_pid == cur_pid
+                    and _pid_alive(rec_pid, rec_start)
+                    and str(rec.get("conversation_id") or "") != conv_id
+                )
         tmp_path = owner_file.with_suffix(".agy_conv.tmp")
         tmp_path.write_text(record, encoding="utf-8")
         os.replace(tmp_path, owner_file)
