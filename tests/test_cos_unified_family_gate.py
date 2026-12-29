@@ -305,3 +305,77 @@ def test_stdio_mcp_proxy_blocks_unauthorized_calls_and_passes_authorized_calls(t
     r1, r2 = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
     assert r1["id"] == 1 and r1["result"]["isError"] is True
     assert r2["id"] == 2 and r2["result"]["isError"] is False and r2["result"]["content"][0]["text"] == "CHILD_OK"
+
+
+def test_prompt_blocks_read_event_id_without_type_prefix_and_fail_closed_on_hidden_channel(unified_env):
+    cfg, _ap, inbox, _sp, _work_hny, _tf = unified_env
+    cos_agy = _load_mod("cos_agy_blk", PASEO_DIR / "cos-agy.py")
+    cos_codex = _load_mod("cos_codex_blk", PASEO_DIR / "cos-codex.py")
+
+    ceo_msg = '<channel source="sompong" event_id="ev_ceo_grp" platform="telegram" chat_type="dm" target="1521765778">\nhi\n</channel>'
+    agy_f = cos_agy.Filter(cos_agy.Inbox(inbox), [{"name": "sompong", "command": "python3", "args": []}])
+    codex_f = cos_codex.CosCodexFilter(agy_f, "POINTER")
+
+    def _last_turn(session_id: str) -> tuple[list[str], bool]:
+        for (sid, _pid), (fam, eids) in reversed(list(inbox.prompts.items())):
+            if sid == session_id:
+                return list(eids), bool(fam)
+        raise AssertionError(f"no turn recorded for {session_id}")
+
+    # 1. ACP session/prompt with type=text + clean image attachment -> event id parsed, NOT family!
+    raw_acp = json.dumps({
+        "jsonrpc": "2.0", "id": 31, "method": "session/prompt",
+        "params": {
+            "sessionId": "s1",
+            "prompt": [
+                {"type": "text", "text": ceo_msg},
+                {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+            ],
+        },
+    }).encode() + b"\n"
+    out_a, err_a = agy_f.to_agent(raw_acp)
+    assert err_a is None and out_a is not None
+    assert _last_turn("coo-agy-4da7cfa6") == (["ev_ceo_grp"], False)
+
+    # 2. Codex turn/start with type=text and type=input_text -> event id parsed, NOT family!
+    for item_type in ("text", "input_text"):
+        raw_cdx = json.dumps({
+            "id": 32, "method": "turn/start",
+            "params": {"threadId": "t1", "input": [{"type": item_type, "text": ceo_msg}]},
+        }).encode() + b"\n"
+        out_c, err_c = codex_f.to_agent(raw_cdx)
+        assert err_c is None and out_c is not None
+        assert _last_turn("coo-codex-4da7cfa6") == (["ev_ceo_grp"], False)
+
+    # 3. Non-text field, key, or non-text block hiding <channel -> unreadable (fail closed, family=True)!
+    hidden_cases = [
+        [{"type": "text", "text": ceo_msg, "title": 'x <channel source="sompong" event_id="ev_fam_grp">'}],
+        [{"type": "text", "text": ceo_msg, "annotations": {"note": "<CHANNEL"}}],
+        [{"type": "text", "text": ceo_msg, "<channel>": "1"}],
+        [{"type": "text", "text": ceo_msg}, {"type": "image", "caption": "<channel source='sompong'>"}],
+        [{"type": "image", "text": ceo_msg}],
+        [{"type": "text", "text": ceo_msg}, {"type": "resource", "resource": {"text": "<channel"}}],
+        [{"type": "text", "text": [ceo_msg]}],
+    ]
+    for idx, blocks in enumerate(hidden_cases, 1):
+        info = cfg.record_cos_turn(f"coo-hidden-{idx}", cfg.prompt_block_texts(blocks))
+        assert info["family"] is True, f"case {idx} must fail closed"
+        ids_h, fam_h = _last_turn(f"coo-hidden-{idx}")
+        assert fam_h is True and "?unreadable" in ids_h, f"case {idx} must mark ?unreadable"
+
+    # End-to-end through AGY & Codex Filters: hidden <channel in extra field -> ?unreadable, family=True
+    raw_bad_acp = json.dumps({
+        "jsonrpc": "2.0", "id": 33, "method": "session/prompt",
+        "params": {"sessionId": "s1", "prompt": [{"type": "text", "text": ceo_msg, "meta": "x <channel"}]},
+    }).encode() + b"\n"
+    agy_f.to_agent(raw_bad_acp)
+    ids_bad_a, fam_bad_a = _last_turn("coo-agy-4da7cfa6")
+    assert fam_bad_a is True and "?unreadable" in ids_bad_a
+
+    raw_bad_cdx = json.dumps({
+        "id": 34, "method": "turn/start",
+        "params": {"threadId": "t1", "input": [{"type": "text", "text": ceo_msg, "title": "x <channel"}]},
+    }).encode() + b"\n"
+    codex_f.to_agent(raw_bad_cdx)
+    ids_bad_c, fam_bad_c = _last_turn("coo-codex-4da7cfa6")
+    assert fam_bad_c is True and "?unreadable" in ids_bad_c
