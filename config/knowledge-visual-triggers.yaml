@@ -1,0 +1,27 @@
+# Zero-LLM Word-Match Visual Trigger config for tools/g2_transcribe.py (#124).
+# Zero-Churn rule: phrases and caps live here, never hardcoded in Python.
+version: 1
+
+# Strong phrases: extract frames around each merged hit using frame_offsets_s.
+strong_phrases:
+  - "ดูภาพนี้"
+  - "ขึ้นภาพ"
+  - "ดูกราฟ"
+  - "ในรูป"
+
+# Weak words: record timestamp marker only (0 frames cut).
+weak_words:
+  - "อันนี้"
+  - "คนนี้"
+  - "ตรงนี้"
+
+# Seconds after each merged strong hit to extract a frame (clamped to video duration).
+frame_offsets_s:
+  - 0.5
+  - 2.0
+
+# Merge consecutive strong hits whose timestamps are within this many seconds.
+merge_window_s: 10.0
+
+# Hard cap on total extracted frames per video.
+max_frames_per_video: 6

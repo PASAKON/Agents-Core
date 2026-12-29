@@ -26,7 +26,11 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
 from urllib.parse import parse_qs, urlsplit
 
 from lib.roles import c_level_roles  # noqa: E402
-from tools.g2_transcribe import load_config as load_transcribe_config, validate_transcribe_url  # noqa: E402
+from tools.g2_transcribe import (  # noqa: E402
+    load_config as load_transcribe_config,
+    validate_transcribe_clip,
+    validate_transcribe_url,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 WORK = Path(os.environ.get("G2_WORK", "/opt/MoonieXHQ/Work/video-breakdown-g2"))
@@ -63,8 +67,18 @@ def check(job: dict) -> dict:
         raise ValueError(f"by must be one of {ROLES}")
     jtype = str(job.get("type") or ("transcribe" if job.get("url") else "breakdown"))
     if jtype == "transcribe":
-        if job.get("clip"):
-            raise ValueError("transcribe jobs accept --url only, never a local file path (--clip)")
+        has_url = bool(str(job.get("url") or "").strip())
+        has_clip = bool(str(job.get("clip") or "").strip())
+        if has_url and has_clip:
+            raise ValueError("transcribe jobs accept either --url or --clip, not both")
+        if not has_url and not has_clip:
+            raise ValueError("transcribe jobs require --url or --clip")
+        if has_clip:
+            safe_clip = validate_transcribe_clip(str(job.get("clip") or ""))
+            name = str(job.get("name") or re.sub(r"[^A-Za-z0-9._-]+", "-", safe_clip.stem).strip("-._")[:60])
+            if not NAME.fullmatch(name):
+                raise ValueError(f"bad name {name!r}: use letters, digits, '-', '_' or '.'")
+            return {"type": "transcribe", "clip": str(safe_clip), "name": name, "by": job["by"]}
         cfg = load_transcribe_config()
         safe_url = validate_transcribe_url(str(job.get("url") or ""), cfg["allowed_domains"])
         name = str(job.get("name") or _name_from_url(safe_url))
@@ -106,8 +120,12 @@ def find_pull(video_id: str) -> Path | None:
 
 def command(job: dict) -> list[str]:
     if job.get("type") == "transcribe":
+        out = str(WORK / "transcripts" / job["name"])
+        if job.get("clip"):
+            return [sys.executable, str(REPO / "tools" / "g2_transcribe.py"),
+                    "--clip", job["clip"], "--out", out, "--name", job["name"]]
         return [sys.executable, str(REPO / "tools" / "g2_transcribe.py"),
-                "--url", job["url"], "--out", str(WORK / "transcripts" / job["name"]), "--name", job["name"]]
+                "--url", job["url"], "--out", out, "--name", job["name"]]
     cmd = [sys.executable, str(REPO / "tools" / "video_breakdown_g2.py"), job["clip"], "--out", str(WORK / job["name"]),
            "--clip-id", job["name"], "--channel", job["channel"], "--local"]
     pull = find_pull(job["video_id"])
@@ -147,8 +165,13 @@ def run_one(path: Path, send=notify, runner=subprocess.run) -> bool:
             if error:
                 send(job["by"], f"transcript failed: {job.get('name')}", f"{error[:600]}\nLog: {log}")
             else:
+                tail_note = (
+                    "Files uploaded and md5-verified on Drive; source clip left untouched."
+                    if job.get("clip")
+                    else "Files uploaded and md5-verified on Drive; downloaded mp4 removed."
+                )
                 send(job["by"], f"transcript ready: {job.get('name')}",
-                     f"Folder: {out}\nFiles uploaded and md5-verified on Drive; downloaded mp4 removed. Took {mins} min.")
+                     f"Folder: {out}\n{tail_note} Took {mins} min.")
         else:
             out = WORK / str(job.get("name") or "")
             if error:
