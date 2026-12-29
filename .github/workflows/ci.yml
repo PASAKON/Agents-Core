@@ -19,6 +19,8 @@ jobs:
   #    result that merge checks read.
   pytest-shard:
     runs-on: ubuntu-latest
+    # A checkout hung for 52 min on 29 Dec (#1343). A normal shard takes 4-6 min.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -56,12 +58,30 @@ jobs:
       # On 26 Oct the Azure apt mirror crawled: one package took 6 min, and three runs sat on this step for
       # 27-85 min (#461, #445 twice). Skip the recommended GPU drivers (the tests only probe clips), retry a
       # stalled download, and cap the step so a slow mirror fails in minutes instead of holding the queue.
+      # 29 Dec: the mirror crawled again (10 min of a 14 min shard, #1344), and 8 shards are 8 chances to hit it.
+      # Keep the .deb files of one good download; apt runs only when they are absent or no longer fit the runner image.
+      - name: Cached ffmpeg packages
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg-debs
+          key: ffmpeg-debs-v1-${{ runner.os }}-${{ hashFiles('.github/workflows/ci.yml') }}
       - name: Install ffmpeg
         timeout-minutes: 15
         run: |
+          mkdir -p ~/ffmpeg-debs
+          if ls ~/ffmpeg-debs/*.deb >/dev/null 2>&1 && sudo dpkg -i ~/ffmpeg-debs/*.deb >/dev/null && ffprobe -version >/dev/null; then
+            echo "ffmpeg from the cache"; exit 0
+          fi
+          rm -f ~/ffmpeg-debs/*.deb
           APT="-o Acquire::Retries=5 -o Acquire::http::Timeout=30"
           sudo apt-get update -q $APT
+          # -f repairs a half-applied cached set; with nothing broken it does nothing
+          sudo apt-get install -y -q -f $APT
+          sudo apt-get clean
+          sudo apt-get install -y -q --no-install-recommends --download-only $APT ffmpeg
+          cp /var/cache/apt/archives/*.deb ~/ffmpeg-debs/
           sudo apt-get install -y -q --no-install-recommends $APT ffmpeg
+          ffprobe -version >/dev/null
       - name: Run pytest
         # Tests build throwaway git repos and commit into them; the runner has
         # no git identity ("Author identity unknown" in 5+ tests).
