@@ -1,0 +1,6 @@
+# Canonical intake tags and typo aliases for #124 / #133.
+# Zero-churn rule: add future typo aliases here without changing Python code.
+version: 1
+tags:
+  "#knowledge":
+    - "#knowlegde"
