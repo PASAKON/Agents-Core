@@ -53,7 +53,7 @@ def test_parallel_offline_and_output(monkeypatch, capsys):
     monkeypatch.setattr(nd, "_fill_facts", lambda: {"cpu_pct": 25})
     monkeypatch.setattr(nd, "_running_workers", lambda host: 2)
     def remote(host, verb, timeout):
-        assert verb == "probe" and timeout in (10, 15)
+        assert verb == "probe" and timeout in (10, 30)
         with lock:
             seen.setdefault(host, []).append(timeout)
         if timeout == 10:
@@ -63,7 +63,7 @@ def test_parallel_offline_and_output(monkeypatch, capsys):
         return {"ok": True, "result": {"load_per_core": .5, "running": 1}}
     monkeypatch.setattr(hf.mesh, "dispatch", remote)
     assert hf.main([]) == 0
-    assert seen["winbox"] == [10] and seen["mac"] == [10, 15]
+    assert seen["winbox"] == [10] and seen["mac"] == [10, 30]
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 3
     assert "contabo · online" in lines[0]
@@ -72,7 +72,7 @@ def test_parallel_offline_and_output(monkeypatch, capsys):
     barrier = threading.Barrier(2)
     seen.clear()
     assert hf.main(["--json"]) == 0
-    assert seen["winbox"] == [10] and seen["mac"] == [10, 15]
+    assert seen["winbox"] == [10] and seen["mac"] == [10, 30]
     rows = json.loads(capsys.readouterr().out)
     assert rows[2]["online"] is False
     assert rows[1]["missing"] == ["ram", "disk"]
@@ -80,6 +80,24 @@ def test_parallel_offline_and_output(monkeypatch, capsys):
         assert key in rows[0]
         assert key in rows[1]
         assert key in rows[2]
+
+
+def test_retries_on_the_real_mesh_timeout_wording(monkeypatch):
+    """The words come from lib.mesh itself, so a reworded timeout fails here."""
+    monkeypatch.setattr(hf.config, "self_host", lambda: "contabo")
+    limits = []
+
+    def slow_ssh(argv, **kwargs):
+        limits.append(kwargs["timeout"])
+        if len(limits) == 1:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        reply = {"ok": True, "verb": "probe", "result": {"load_per_core": .1, "running": 0}}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(reply), "")
+
+    monkeypatch.setattr(hf.mesh.subprocess, "run", slow_ssh)
+    row = hf.probe("winbox")
+    assert len(limits) == 2 and limits[0] == 10 and limits[1] == 30
+    assert row["online"] is True and row["probe_status"] == "slow"
 
 
 def test_json_includes_peak_fit_fields(monkeypatch, capsys):
