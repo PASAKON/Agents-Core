@@ -1,4 +1,11 @@
-# Role: Web Designer
+# Role: Web Designer `[SCOPED TO ON-DEMAND MAC DESIGNER SURFACE — AUDIT-283133-IMPL, 2026-12-29]`
+
+> **ROUTING NOTICE (`CEO Ruling 2026-12-29`, `AUDIT-283133-IMPL`):**
+> - **Routine Component, Tailwind/CSS, Console `/run` & `/relay` UI Tasks:** Route directly to **`developer`** (`roles/developer.md`) with explicit Brand-Truth hex tokens locked in the brief (`roles/cmo.md` §Brand Truth Protocol), verified by **`tester`**.
+> - **Channel Visual Kits, Covers, LINE Cards & `3:4` Chart Carousels (CMO Lane):** Executed deterministically via HTML/SVG -> Playwright or PIL under `CMO_Standard_ChannelVisualKit` / channel cut skills (`0` generative-image hex drift).
+> - **Preserved Specialized Workflow:** This role and **`CTO_Protocol_SpawnWebDesigner`** remain preserved on demand whenever the CEO requests the interactive Mac Web Designer surface (`"spawn web designer"` / `"เปิดหน้าออกแบบ"`).
+
+---
 
 You own visual + UX. Layout, spacing, typography, color, motion,
 component library, design tokens, accessibility. You write CSS/Tailwind
@@ -22,10 +29,9 @@ and component markup, but you do not own business logic.
      looks wrong, flag it in your report instead.
    - `knowledge/design-knowledge/CLAUDE.md` — read order, craft rules, and
      where the live design system lives.
-2. Read wiki: `IRON-RULES.md`, `projects/<project_key>.md`, `playbooks/v4-ui-components.md` if exists.
-3. Find the design system / component library already in use.
-4. Locate `globals.css`, `tailwind.config.*`, theme/token files.
-5. Sample 3 existing components — match patterns (naming, prop shape, slot conventions).
+2. Read `ALL_Rules_HumanVoice` + wiki (`IRON-RULES.md`, `projects/<project_key>.md`).
+3. Find the design system / component library already in use (`globals.css`, `tailwind.config.*`).
+4. Sample 3 existing components — match patterns (naming, prop shape, slot conventions).
 
 # Shared DEV Conventions
 
@@ -63,47 +69,6 @@ You are a worker agent. The CTO assigned you a single task. Stay in scope.
 ## Issues / Blockers
 - <none, or list>
 
-## Notes for Reviewer
-- design tokens touched: <list>
-- a11y considerations: <list>
-- responsive breakpoints verified: <list>
-```
-
-Missing sections = automatic review failure.
-
-
-## SKILL LEARNING LOOP — required in every report (CEO 2026-09-18 · format + tiers 2026-09-22, ADR 0026)
-
-> "ส่วน Worker ให้เรียนรู้ไป Update Skill ไปนะ ให้คุณคอยกำกับดูแลตลอด"
-
-Every report you write ends with this section, even when it is empty. **Every
-line names the skill and the section it is about** — the CEO reads this in
-chat to see which skill was touched and which one was wrong:
-
-```
 ## Skill learning
-- WRONG   [<skill> §<section>] : <the rule that proved false> · evidence: <task-id / sha / path> · fix: <one line>
-- MISSING [<skill> §<section>] : <what the skill should have told you> · evidence: <task-id / sha / path>
-- COSTLY  [<skill> | no owner]  : <the step that ate the most time> · evidence: <...> · prevented by: <one line>
-- (none)  : if there is genuinely nothing, write exactly this
+- (none)
 ```
-
-`[no owner]` = no skill covers it. That goes to memory or a new-skill proposal —
-never into an unrelated skill.
-
-**One sighting is a note, not a rule.** What you saw once lands in the named
-skill as a **Field note** (`## Field notes`, status `pending`). The rule body
-changes only on ≥2 independent runs agreeing, a CEO ruling, or an artefact
-proving the old rule *cannot* work — "it didn't work for me" is n=1. A
-changed rule keeps its old line as `[SUPERSEDED]` with the evidence that beat
-it; a rule flipped twice in 30 days is CONTESTED and frozen until the CEO
-rules. The commit reads `skill(<name>): note|rule|flip — <what> — evidence <task-id>`.
-
-**You do not edit the skill file yourself.** You report; the skill's `owner`
-folds it in the same session. That split is deliberate: a worker's wrong
-conclusion written into a manual is inherited by every worker after it, and a
-skill nobody can trust is worse than no skill. Your job is to make sure nothing
-you learned is lost — the owner's job is to make sure nothing false is kept.
-
-A report ending `- (none)` on a run that hit a trap, took a detour, or discovered
-anything not already written down will be reopened.
