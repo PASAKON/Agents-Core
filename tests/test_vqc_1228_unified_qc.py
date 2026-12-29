@@ -640,3 +640,44 @@ def test_human_voice_120_1_codex_regressions_and_positive_controls():
         timeline=tl_uncov, rules_version="1.2.0", run_media_probes=False,
     )
     assert r_120["overall_status"] == "PASS"
+
+
+def _v5_timeline() -> dict:
+    texts = [("ราคาทอง 3,620", 0.0, 5.0), ("ขาขึ้นจบจริงไหม?", 5.0, 9.0), ("ราคาทอง 3,620", 9.0, 12.0)]
+    return {
+        "subtitles": [{"text": t, "start": a, "end": b} for t, a, b in texts],
+        "on_screen_texts": [{"text": t, "start": a, "end": b} for t, a, b in texts],
+        "layers": [{"id": "bg", "role": "bg", "t_start": 0.0, "t_end": 12.0}]
+        + [{"id": f"s{i}", "role": "subtitle", "text": t, "t_start": a, "t_end": b} for i, (t, a, b) in enumerate(texts)],
+    }
+
+
+def _text_gate_blocks(timeline: dict) -> list[str]:
+    from tools import video_qc
+
+    found = video_qc.check_human_voice_text_gate(
+        channel="mypasakon", version="V5", timeline=timeline, timeline_provided=True, require_manifest_coverage=False,
+    )
+    return [f["method"] for f in found if f["result"] == "BLOCK"]
+
+
+def test_text_gate_reads_the_layers_the_renderer_draws():
+    assert _text_gate_blocks(_v5_timeline()) == []
+
+    # One entry removed: its words are still listed later, but not at that time.
+    cut = _v5_timeline()
+    cut["on_screen_texts"].pop(0)
+    assert _text_gate_blocks(cut) == ["layer_text_parity"]
+
+    empty = _v5_timeline()
+    empty["on_screen_texts"] = []
+    assert _text_gate_blocks(empty) == ["layer_text_parity"]
+
+    label = _v5_timeline()
+    label["layers"][1]["label"] = "test·"
+    assert _text_gate_blocks(label) == ["human_voice_glyph_scan"]
+
+    # A timeline that has no on_screen_texts key uses another export format: no parity claim.
+    other = _v5_timeline()
+    del other["on_screen_texts"]
+    assert _text_gate_blocks(other) == []
