@@ -213,6 +213,17 @@ pipes:
     probe: ["python3", "tools/g2_queue.py", "--help"]
     known_faults: "Not yet live-verified on host queue (set to working after first end-to-end run)"
 
+  - id: cto-advisor-bridge
+    name: Two-way MoonieX-Advisor-Bridge (gemini.google.com <-> COS)
+    owner_lane: cto
+    operator: coo
+    tool: tools/advisor_bridge.py
+    card: readonly
+    args_note: "verify | poll | push-outbox | sync-brief (owner_only + O_NOFOLLOW + data-only advisor guardrail)"
+    status: building
+    probe: ["python3", "tools/advisor_bridge.py", "--help"]
+    known_faults: "Systemd units not installed yet (set to working after deploy card + handshake verify)"
+
   # --- CFO pipes ---
   - id: cfo-credit-ledger
     name: Credit spend ledger

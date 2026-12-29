@@ -1,0 +1,9 @@
+[Unit]
+Description=MoonieX-Advisor-Bridge push-outbox (COS outbox -> gemini.google.com to_advisor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/MoonieXHQ/Agents/Core
+ExecStart=/usr/bin/flock -n /run/org-advisor-bridge.lock /bin/bash /opt/MoonieXHQ/Agents/Core/scripts/hub/with-org-db-env.sh /opt/MoonieXHQ/Agents/Core/.venv/bin/python /opt/MoonieXHQ/Agents/Core/tools/advisor_bridge.py push-outbox
