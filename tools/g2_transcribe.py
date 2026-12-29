@@ -24,8 +24,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -36,9 +38,294 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_CONFIG_PATH = Path(os.environ.get("VIDEO_TRANSCRIPTS_CONFIG", str(REPO_ROOT / "config" / "video-transcripts.yaml")))
+DEFAULT_TRIGGERS_CONFIG_PATH = Path(
+    os.environ.get("KNOWLEDGE_VISUAL_TRIGGERS_CONFIG", str(REPO_ROOT / "config" / "knowledge-visual-triggers.yaml"))
+)
 DEFAULT_ALLOWED_DOMAINS = ("youtube.com", "youtu.be", "tiktok.com")
+ALLOWED_VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm", ".mkv")
+DEFAULT_CLIP_ROOTS = (
+    Path("/opt/MoonieXHQ/Work"),
+    Path("/opt/MoonieXHQ/Projects/MoonieX/SomPong/work/media"),
+    Path(tempfile.gettempdir()),
+)
+_SECRET_PATH_PARTS = frozenset({".ssh", ".gnupg", ".aws", ".config", ".infisical", "secrets", "credentials"})
+_SECRET_NAME_PREFIXES = (".env", "id_rsa", "id_ed25519", "credentials", "secret")
 LOCAL_LOCK = "/opt/MoonieXHQ/Work/video-breakdown-g2/heavy.lock"
 LOCAL_MAX_MEM = "2500M"
+
+
+def default_clip_roots() -> list[Path]:
+    """Return allowed local clip roots for transcribe --clip (honours G2_TRANSCRIBE_CLIP_ROOTS)."""
+    env_raw = os.environ.get("G2_TRANSCRIBE_CLIP_ROOTS", "").strip()
+    if env_raw:
+        return [Path(p) for p in env_raw.split(os.pathsep) if p.strip()]
+    return list(DEFAULT_CLIP_ROOTS)
+
+
+def load_visual_triggers_config(path: Path | None = None) -> dict[str, Any]:
+    """Load config/knowledge-visual-triggers.yaml (phrases and caps live in YAML only)."""
+    cfg_path = path or DEFAULT_TRIGGERS_CONFIG_PATH
+    if not cfg_path.is_file():
+        return {
+            "version": 1,
+            "strong_phrases": [],
+            "weak_words": [],
+            "frame_offsets_s": [0.5, 2.0],
+            "merge_window_s": 10.0,
+            "max_frames_per_video": 6,
+        }
+    import yaml
+
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"visual triggers config must be a YAML mapping: {cfg_path}")
+    strong = [str(p).strip() for p in (raw.get("strong_phrases") or []) if str(p).strip()]
+    weak = [str(w).strip() for w in (raw.get("weak_words") or []) if str(w).strip()]
+    offsets = [float(x) for x in (raw.get("frame_offsets_s") or [0.5, 2.0])]
+    merge_window = max(0.0, float(raw.get("merge_window_s") if raw.get("merge_window_s") is not None else 10.0))
+    max_frames = max(0, int(raw.get("max_frames_per_video") if raw.get("max_frames_per_video") is not None else 6))
+    return {
+        "version": int(raw.get("version") or 1),
+        "strong_phrases": strong,
+        "weak_words": weak,
+        "frame_offsets_s": offsets,
+        "merge_window_s": merge_window,
+        "max_frames_per_video": max_frames,
+    }
+
+
+def _has_secret_path_component(path: Path) -> bool:
+    for part in path.parts:
+        low = part.lower()
+        if low in _SECRET_PATH_PARTS:
+            return True
+    name_low = path.name.lower()
+    if any(name_low == p or name_low.startswith(p + ".") or name_low.startswith(p + "_") for p in _SECRET_NAME_PREFIXES):
+        return True
+    return False
+
+
+def validate_transcribe_clip(raw_path: str | Path, allowed_roots: tuple[Path, ...] | list[Path] | None = None) -> Path:
+    """Strictly validate a local --clip path inside CLIP_ROOTS; reject symlinks, secrets, and escapes."""
+    text = str(raw_path or "").strip()
+    if not text:
+        raise ValueError("empty clip path")
+    if "\x00" in text or any(ord(ch) < 32 for ch in text):
+        raise ValueError("clip path contains control characters")
+
+    p = Path(text)
+    if p.is_symlink():
+        raise ValueError(f"symlinks are refused for --clip: {p}")
+
+    roots = list(allowed_roots) if allowed_roots is not None else default_clip_roots()
+    if not roots:
+        raise ValueError("no allowed CLIP_ROOTS configured")
+    resolved_roots = [r.resolve() for r in roots]
+
+    # Reject if any component inside the caller-supplied path below an allowed root is a symlink.
+    for root, root_res in zip(roots, resolved_roots):
+        for cand_root in (root, root_res):
+            try:
+                rel = p.relative_to(cand_root)
+            except ValueError:
+                continue
+            cur = cand_root
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError(f"symlink component refused for --clip: {cur}")
+
+    try:
+        resolved = p.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"clip file does not exist or is unreadable: {p}") from exc
+
+    matched_root: Path | None = None
+    for root_res in resolved_roots:
+        if resolved.is_relative_to(root_res):
+            matched_root = root_res
+            break
+    if matched_root is None:
+        raise ValueError(f"clip must be under {' or '.join(str(r) for r in resolved_roots)}: {resolved}")
+
+    rel_final = resolved.relative_to(matched_root)
+    if _has_secret_path_component(rel_final):
+        raise ValueError(f"secret-like path refused for --clip: {rel_final}")
+
+    if resolved.suffix.lower() not in ALLOWED_VIDEO_EXTENSIONS:
+        raise ValueError(f"unsupported video extension {resolved.suffix!r}; allowed: {', '.join(ALLOWED_VIDEO_EXTENSIONS)}")
+
+    st = os.lstat(resolved)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"clip must be a regular non-symlink file: {resolved}")
+    return resolved
+
+
+def plan_visual_triggers(
+    segs: list[dict[str, Any]],
+    *,
+    duration_s: float | None = None,
+    triggers_cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Zero-LLM word-match visual trigger planner (strong phrases -> frames, weak words -> markers only)."""
+    cfg = triggers_cfg if triggers_cfg is not None else load_visual_triggers_config()
+    strong_phrases = list(cfg.get("strong_phrases") or [])
+    weak_words = list(cfg.get("weak_words") or [])
+    offsets = [float(x) for x in (cfg.get("frame_offsets_s") or [0.5, 2.0])]
+    merge_window = float(cfg.get("merge_window_s") if cfg.get("merge_window_s") is not None else 10.0)
+    max_frames = int(cfg.get("max_frames_per_video") if cfg.get("max_frames_per_video") is not None else 6)
+
+    raw_strong: list[dict[str, Any]] = []
+    weak_markers: list[dict[str, Any]] = []
+    ordered_segs = sorted(segs or [], key=lambda s: float(s.get("start_s") or 0.0))
+
+    for seg in ordered_segs:
+        txt = str(seg.get("text") or "")
+        if not txt:
+            continue
+        t0 = max(0.0, float(seg.get("start_s") or 0.0))
+        t1 = max(t0, float(seg.get("end_s") if seg.get("end_s") is not None else t0))
+        matched_strong = [p for p in strong_phrases if p and p in txt]
+        if matched_strong:
+            raw_strong.append({
+                "timestamp_s": round(t0, 3),
+                "end_s": round(t1, 3),
+                "matched_phrases": matched_strong,
+                "text": txt.strip(),
+            })
+        for w in weak_words:
+            if w and w in txt:
+                weak_markers.append({
+                    "timestamp_s": round(t0, 3),
+                    "word": w,
+                    "text": txt.strip(),
+                    "frames_cut": 0,
+                })
+
+    # Merge strong hits within merge_window_s of the cluster start.
+    merged_hits: list[dict[str, Any]] = []
+    for hit in raw_strong:
+        if merged_hits and (hit["timestamp_s"] - merged_hits[-1]["timestamp_s"]) <= merge_window:
+            cur = merged_hits[-1]
+            for ph in hit["matched_phrases"]:
+                if ph not in cur["matched_phrases"]:
+                    cur["matched_phrases"].append(ph)
+            cur["merged_timestamps_s"].append(hit["timestamp_s"])
+            cur["end_s"] = max(cur["end_s"], hit["end_s"])
+        else:
+            merged_hits.append({
+                "timestamp_s": hit["timestamp_s"],
+                "end_s": hit["end_s"],
+                "matched_phrases": list(hit["matched_phrases"]),
+                "merged_timestamps_s": [hit["timestamp_s"]],
+                "text": hit["text"],
+            })
+
+    dur_limit: float | None = None
+    if duration_s is not None and float(duration_s) >= 0.0:
+        d = float(duration_s)
+        dur_limit = round(max(0.0, d - 0.05), 3) if d > 0.1 else round(d, 3)
+
+    planned_frames: list[dict[str, Any]] = []
+    capped = False
+    for hit_idx, hit in enumerate(merged_hits, start=1):
+        for off in offsets:
+            if len(planned_frames) >= max_frames:
+                capped = True
+                break
+            ts = max(0.0, hit["timestamp_s"] + off)
+            if dur_limit is not None:
+                ts = min(ts, dur_limit)
+            ts = round(ts, 3)
+            frame_idx = len(planned_frames) + 1
+            ms = int(round(ts * 1000))
+            planned_frames.append({
+                "index": frame_idx,
+                "hit_index": hit_idx,
+                "offset_s": off,
+                "timestamp_s": ts,
+                "phrases": list(hit["matched_phrases"]),
+                "filename": f"frame_{frame_idx:02d}_{ms:06d}ms.jpg",
+            })
+        if len(planned_frames) >= max_frames and hit_idx < len(merged_hits):
+            capped = True
+            break
+
+    return {
+        "config_version": int(cfg.get("version") or 1),
+        "merge_window_s": merge_window,
+        "max_frames_per_video": max_frames,
+        "frame_offsets_s": offsets,
+        "raw_strong_count": len(raw_strong),
+        "strong_hits": merged_hits,
+        "weak_markers": weak_markers,
+        "weak_marker_count": len(weak_markers),
+        "planned_frames": planned_frames,
+        "capped": capped,
+        "duration_s": round(float(duration_s), 3) if duration_s is not None else None,
+    }
+
+
+def extract_trigger_frames(
+    video_path: Path,
+    frames_dir: Path,
+    plan: dict[str, Any],
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    timeout_s: int = 60,
+) -> tuple[list[Path], dict[str, Any]]:
+    """Cut HEVC-safe single frames (`ffmpeg -threads 1`) for planned strong hits."""
+    planned = list(plan.get("planned_frames") or [])
+    if not planned:
+        return [], {**plan, "frames": [], "frame_count": 0}
+
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    extracted_paths: list[Path] = []
+    frame_records: list[dict[str, Any]] = []
+    for item in planned:
+        out_path = frames_dir / str(item["filename"])
+        cmd = [
+            "ffmpeg", "-v", "error", "-nostdin", "-threads", "1",
+            "-ss", f"{float(item['timestamp_s']):.3f}",
+            "-i", str(video_path),
+            "-frames:v", "1", "-q:v", "3", "-y", str(out_path),
+        ]
+        try:
+            proc = runner(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+            ok = proc.returncode == 0 and out_path.is_file()
+            err = "" if ok else (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:200]
+        except (OSError, subprocess.SubprocessError) as exc:
+            ok = False
+            err = f"{type(exc).__name__}: {exc}"[:200]
+        rec = {**item, "path": str(out_path), "ok": ok, "error": err}
+        frame_records.append(rec)
+        if ok:
+            extracted_paths.append(out_path)
+
+    return extracted_paths, {**plan, "frames": frame_records, "frame_count": len(extracted_paths)}
+
+
+def probe_video_duration_s(video_path: Path, *, runner: Callable[..., Any] = subprocess.run) -> float | None:
+    """Return video duration in seconds via ffprobe, or None on failure."""
+    try:
+        proc = runner(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        val = float((proc.stdout or "").strip())
+        return val if val >= 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def load_config(path: Path | None = None) -> dict[str, Any]:
@@ -251,6 +538,15 @@ def render_transcript_md(meta: dict[str, Any], segs: list[dict[str, Any]]) -> st
             t1 = _fmt_ts(seg.get("end_s", 0.0))
             txt = str(seg.get("text") or "").strip()
             lines.append(f"- `[{t0} - {t1}]` {txt}")
+    visual = meta.get("visual_triggers") if isinstance(meta.get("visual_triggers"), dict) else None
+    if visual and (visual.get("frames") or visual.get("weak_markers")):
+        lines += ["", "## Visual Triggers", ""]
+        for fr in visual.get("frames") or []:
+            if fr.get("ok"):
+                ph = ", ".join(fr.get("phrases") or [])
+                lines.append(f"- frame `[{_fmt_ts(fr.get('timestamp_s', 0.0))}]` `{fr.get('filename')}` ({ph})")
+        for wm in visual.get("weak_markers") or []:
+            lines.append(f"- marker `[{_fmt_ts(wm.get('timestamp_s', 0.0))}]` `{wm.get('word')}` (0 frames)")
     return "\n".join(lines) + "\n"
 
 
@@ -380,47 +676,68 @@ def upload_and_verify_drive(
 
 def run_transcribe_job(
     *,
-    url: str,
+    url: str = "",
+    clip: str | Path | None = None,
     out_dir: Path,
     name: str,
     config_path: Path | None = None,
+    triggers_config_path: Path | None = None,
+    allowed_clip_roots: tuple[Path, ...] | list[Path] | None = None,
     grab_fn: Callable[..., dict[str, Any]] | None = None,
     subs_fn: Callable[..., dict[str, Any] | None] | None = None,
     transcribe_fn: Callable[..., dict[str, Any]] | None = None,
+    frame_runner: Callable[..., Any] = subprocess.run,
+    probe_fn: Callable[[Path], float | None] | None = None,
     rest_mod: Any | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Run the complete host-side transcribe pipeline safely (platform_subs first, Whisper fallback)."""
+    """Run the complete host-side transcribe pipeline safely (URL or safe local --clip)."""
+    has_url = bool((url or "").strip())
+    has_clip = bool(clip is not None and str(clip).strip())
+    if has_url == has_clip:
+        raise ValueError("specify exactly one of --url or --clip")
+
     cfg = load_config(config_path)
-    safe_url = validate_transcribe_url(url, cfg["allowed_domains"])
+    triggers_cfg = load_visual_triggers_config(triggers_config_path)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dl_dir = out_dir / "dl"
     sub_dir = out_dir / "subs"
+    frames_dir = out_dir / "frames"
 
-    # 1. Free-disk guard BEFORE downloading anything.
+    # 1. Free-disk guard BEFORE downloading/processing anything.
     free_gb = check_free_disk_gb(out_dir, min_free_gb=float(cfg["min_free_gb"]))
 
-    # 2. Download via lib/video_grab.py into this job's dedicated dl/ folder.
-    dl_dir.mkdir(parents=True, exist_ok=True)
-    if grab_fn is None:
-        from lib.video_grab import grab_video
+    safe_url = ""
+    input_mode = "clip" if has_clip else "url"
+    dl_res: dict[str, Any] = {}
+    if has_url:
+        safe_url = validate_transcribe_url(url, cfg["allowed_domains"])
+        # 2. Download via lib/video_grab.py into this job's dedicated dl/ folder.
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        if grab_fn is None:
+            from lib.video_grab import grab_video
 
-        grab_fn = grab_video
-    dl_res = grab_fn(safe_url, dl_dir)
-    if dl_res.get("status") != "ok":
-        raise RuntimeError(f"video_grab failed ({dl_res.get('reason_kind')}): {dl_res.get('reason')}")
-    downloaded_mp4 = Path(dl_res["path"]).resolve()
-    if not downloaded_mp4.is_file() or not downloaded_mp4.is_relative_to(dl_dir.resolve()):
-        raise RuntimeError(f"downloaded file path outside job dl dir: {downloaded_mp4}")
+            grab_fn = grab_video
+        dl_res = grab_fn(safe_url, dl_dir)
+        if dl_res.get("status") != "ok":
+            raise RuntimeError(f"video_grab failed ({dl_res.get('reason_kind')}): {dl_res.get('reason')}")
+        video_path = Path(dl_res["path"]).resolve()
+        if not video_path.is_file() or not video_path.is_relative_to(dl_dir.resolve()):
+            raise RuntimeError(f"downloaded file path outside job dl dir: {video_path}")
+    else:
+        video_path = validate_transcribe_clip(clip or "", allowed_roots=allowed_clip_roots)
 
-    # 3. Try creator/platform subtitles FIRST (instant & more accurate); Whisper ONLY as fallback.
+    # 3. Try creator/platform subtitles FIRST for URLs; Whisper for local --clip or URL fallback.
     transcript_json = out_dir / "transcript.json"
     transcript_md = out_dir / "transcript.md"
     meta_json = out_dir / "meta.json"
-    if subs_fn is None:
-        subs_fn = fetch_platform_subs
-    subs_res = subs_fn(safe_url, sub_dir, preferred_lang=str(cfg["whisper_language"]))
+    frames_manifest_json = out_dir / "frames_manifest.json"
+    subs_res = None
+    if has_url:
+        if subs_fn is None:
+            subs_fn = fetch_platform_subs
+        subs_res = subs_fn(safe_url, sub_dir, preferred_lang=str(cfg["whisper_language"]))
     upload_files = [transcript_md, transcript_json, meta_json]
     sub_kind: str | None = None
     sub_lang: str | None = None
@@ -445,7 +762,7 @@ def run_transcribe_job(
         if transcribe_fn is None:
             transcribe_fn = transcribe_video_turbo
         tx_res = transcribe_fn(
-            downloaded_mp4,
+            video_path,
             transcript_json,
             model=str(cfg["whisper_model"]),
             compute_type=str(cfg["whisper_compute_type"]),
@@ -458,70 +775,111 @@ def run_transcribe_job(
         segs = list(tx_res.get("segs") or [])
         transcript_json.write_text(json.dumps(tx_res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-    # 4. Write meta.json + transcript.md.
+    # 4. Zero-LLM word-match visual trigger frame extraction BEFORE Drive MD5 upload & local mp4 delete!
     dl_meta = dl_res.get("meta") if isinstance(dl_res.get("meta"), dict) else {}
+    duration_s = (
+        dl_res.get("duration_s")
+        if dl_res.get("duration_s") is not None
+        else (dl_meta.get("duration") if dl_meta.get("duration") is not None else tx_res.get("duration_s"))
+    )
+    if duration_s is None and probe_fn is not None:
+        duration_s = probe_fn(video_path)
+    elif duration_s is None and has_clip:
+        duration_s = probe_video_duration_s(video_path, runner=frame_runner)
+
+    trigger_plan = plan_visual_triggers(segs, duration_s=duration_s, triggers_cfg=triggers_cfg)
+    extracted_frames, frames_manifest = extract_trigger_frames(
+        video_path, frames_dir, trigger_plan, runner=frame_runner
+    )
+    if frames_manifest.get("frames") or frames_manifest.get("weak_markers"):
+        frames_manifest_json.write_text(json.dumps(frames_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        upload_files.append(frames_manifest_json)
+    upload_files.extend(extracted_frames)
+
+    # 5. Write meta.json + transcript.md.
     ref_now = now_utc or dt.datetime.now(dt.timezone.utc)
     meta = {
         "name": name,
+        "input_mode": input_mode,
         "url": safe_url,
+        "clip": str(video_path) if has_clip else None,
         "source": source,
         "sub_kind": sub_kind,
         "sub_lang": sub_lang,
-        "via": dl_res.get("via"),
+        "via": dl_res.get("via") or ("local_clip" if has_clip else None),
         "uploader": dl_res.get("uploader") or dl_meta.get("uploader") or dl_meta.get("channel"),
         "caption": dl_res.get("caption") or dl_meta.get("caption") or dl_meta.get("title"),
         "upload_date": dl_meta.get("upload_date"),
-        "duration_s": dl_res.get("duration_s") if dl_res.get("duration_s") is not None else (dl_meta.get("duration") if dl_meta.get("duration") is not None else tx_res.get("duration_s")),
+        "duration_s": duration_s,
         "model": str(cfg["whisper_model"]) if source == "whisper" else None,
         "compute_type": str(cfg["whisper_compute_type"]) if source == "whisper" else None,
         "language": str(cfg["whisper_language"]) if source == "whisper" else sub_lang,
         "vad_filter": False if source == "whisper" else None,
         "seg_count": len(segs),
+        "visual_frame_count": int(frames_manifest.get("frame_count") or 0),
+        "weak_marker_count": int(frames_manifest.get("weak_marker_count") or 0),
+        "visual_triggers": frames_manifest,
         "free_disk_gb_before": round(free_gb, 2),
         "created_at_utc": ref_now.isoformat(timespec="seconds").replace("+00:00", "Z"),
     }
     meta_json.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     transcript_md.write_text(render_transcript_md(meta, segs), encoding="utf-8")
 
-    # 5. Upload downloaded_mp4 + transcript files to Drive (<YYYY-MM>/<YYYY-MM-DD>_<name>/).
+    # 6. Upload video + transcript + frames manifest + extracted frames to Drive (<YYYY-MM>/<YYYY-MM-DD>_<name>/).
     # Stops cleanly if drive_folder_id is empty (never creates root folder, never deletes mp4).
     month_str = ref_now.strftime("%Y-%m")
     job_folder_name = f"{ref_now.strftime('%Y-%m-%d')}_{name}"
     upload_res = upload_and_verify_drive(
-        [downloaded_mp4, *upload_files],
+        [video_path, *upload_files],
         root_folder_id=str(cfg["drive_folder_id"]),
         month_str=month_str,
         job_folder_name=job_folder_name,
         rest_mod=rest_mod,
     )
 
-    # 6. Delete ONLY this job's downloaded mp4 AFTER all MD5 + parent read-backs matched.
-    downloaded_mp4.unlink()
-    try:
-        dl_dir.rmdir()
-    except OSError:
-        pass
+    # 7. Delete ONLY this job's downloaded mp4 inside dl/ AFTER all MD5 + parent read-backs matched.
+    # Never delete a caller's local --clip source file outside dl/.
+    deleted_mp4: str | None = None
+    if input_mode == "url" and video_path.is_relative_to(dl_dir.resolve()):
+        video_path.unlink()
+        deleted_mp4 = str(video_path)
+        try:
+            dl_dir.rmdir()
+        except OSError:
+            pass
 
     return {
         "status": "ok",
+        "input_mode": input_mode,
         "source": source,
         "name": name,
         "out_dir": str(out_dir),
-        "deleted_mp4": str(downloaded_mp4),
+        "deleted_mp4": deleted_mp4,
         "drive": upload_res,
         "seg_count": len(segs),
+        "visual_frame_count": int(frames_manifest.get("frame_count") or 0),
+        "weak_marker_count": int(frames_manifest.get("weak_marker_count") or 0),
     }
 
 
 def _cli(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--url", required=True, help="HTTPS YouTube or TikTok URL")
+    ap.add_argument("--url", default="", help="HTTPS YouTube or TikTok URL")
+    ap.add_argument("--clip", default="", help="Local video path strictly inside allowed CLIP_ROOTS")
     ap.add_argument("--out", type=Path, required=True, help="Output directory")
     ap.add_argument("--name", required=True, help="Safe job name prefix")
     ap.add_argument("--config", type=Path, default=None, help="Override config/video-transcripts.yaml")
+    ap.add_argument("--triggers-config", type=Path, default=None, help="Override config/knowledge-visual-triggers.yaml")
     args = ap.parse_args(argv)
     try:
-        res = run_transcribe_job(url=args.url, out_dir=args.out, name=args.name, config_path=args.config)
+        res = run_transcribe_job(
+            url=args.url,
+            clip=args.clip or None,
+            out_dir=args.out,
+            name=args.name,
+            config_path=args.config,
+            triggers_config_path=args.triggers_config,
+        )
     except Exception as exc:
         print(f"FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
