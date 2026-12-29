@@ -1179,6 +1179,20 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
                 + _subject_note(subject, message)
             )
         if paseo_ph.enabled():
+            if tab_sent is None:
+                if paseo_ph._retry_agent_ls(attempts=1, timeout=15) is None:
+                    raise PermissionError(
+                        f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): "
+                        f"Paseo did not answer, try again in a minute "
+                        f"(could not verify Shadow Tab for Project Head #{sid} on {host}; "
+                        f"invisible background letters are forbidden)."
+                    )
+                tab_sent = paseo_ph.shadow_tab_send(sid, tab_prompt)
+                if tab_sent is True:
+                    return (
+                        f"delivered via shadow tab to Project Head #{sid} on {host}: [{label}] : {message}"
+                        + _subject_note(subject, message)
+                    )
             raise PermissionError(
                 f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): cross-host delegation to "
                 f"Project Head #{sid} on {host} must go through a Shadow Tab hidden under your CXO "
