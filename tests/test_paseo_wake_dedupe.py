@@ -64,8 +64,18 @@ def test_wake_detail_dedupes_while_running_and_resends_after_turn_advances(tmp_p
     assert all(r["woke"] is True and r.get("deduped") is True for r in results[1:])
     assert (ldir / f".paseo-wake-queued-{aid}.json").is_file()
 
-    # Once updatedAt advances, next wake sends again (1 new queued wake for the new turn).
+    # updatedAt advancing mid-turn WITHOUT mailbox.drain() must stay deduped.
     state["updatedAt"] = "2026-12-29T08:05:00Z"
+    r_mid = paseo_ph.wake_detail("4da7cfa6", "[New message from CTO]", locks_dir=ldir, role="coo")
+    assert r_mid["woke"] is True and r_mid.get("deduped") is True
+    assert len(sent) == 1
+
+    # Once mailbox.drain() runs (turn boundary), next wake sends again even while still running.
+    from lib import mailbox
+    mailbox.drain("coo", "4da7cfa6", root=tmp_path / "state" / "inbox")
+    (inbox / "20261229T080500Z-cto-c93d9ff5.json").write_text(
+        json.dumps({"body": "second unread letter"}), encoding="utf-8"
+    )
     r_adv = paseo_ph.wake_detail("4da7cfa6", "[New message from CTO]", locks_dir=ldir, role="coo")
     assert r_adv["woke"] is True and r_adv.get("deduped") is None
     assert len(sent) == 2
