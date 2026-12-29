@@ -1,0 +1,24 @@
+# Channel manifest for MYPASAKON (#140A + #140B).
+# Partner links, codes, and IDs live ONLY in /opt/MoonieXHQ/Work/mpk-dm/state/private.yaml (0600).
+slug: mypasakon
+archetype: trader_ib
+active: true
+self_handle: mypasakon
+platforms:
+  - tiktok
+cdp_port: 9292
+home_lock_key: home:contabo:9292
+dm_config: config/mpk-dm.yaml
+dm_state_dir: /opt/MoonieXHQ/Work/mpk-dm/state
+dm_ledger_filename: mpk_dm.sqlite3
+comment_inbox_replies: config/mpk-comment-inbox-replies.md
+comment_state_dir: state/mpk-comment-reply
+line_oa_buffer: "@mooniex"
+brand_hashtag: "#mypasakon"
+custom_overrides:
+  extra_keywords:
+    - "mypasakoncta"
+    - "ชีททอง1"
+    - "อินดิเคเตอร์"
+    - "อีบุ๊ก"
+    - "คอร์สฟรี"

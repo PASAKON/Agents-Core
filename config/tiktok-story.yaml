@@ -3,4 +3,5 @@
 # Example:
 # verified_url_prefixes:
 #   - https://terminal.mooniex.com/tiktok-media
-verified_url_prefixes: []
+verified_url_prefixes:
+  - https://terminal.mooniex.com/tiktok-media

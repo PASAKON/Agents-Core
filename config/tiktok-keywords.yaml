@@ -10,6 +10,16 @@ sources:
   care_db: /opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db
   line_counts_json: /opt/MoonieXHQ/Work/MoonieXCare/coo-report/line-counts.json
 
+channels:
+  black_liquidity:
+    comments_db: state/bl-comment-reply/ledger.sqlite3
+    dm_db: /opt/MoonieXHQ/Work/bl-dm/state/bl_dm.sqlite3
+    care_db: /opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db
+  mypasakon:
+    comments_db: state/mpk-comment-reply/ledger.sqlite3
+    dm_db: /opt/MoonieXHQ/Work/mpk-dm/state/mpk_dm.sqlite3
+    care_db: /opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db
+
 settings:
   timezone: Asia/Bangkok
   anchor_hour_th: 6
@@ -70,6 +80,20 @@ generic_intent_keywords:
     keywords:
       - "เช็กบอท"
       - "เช็คบอท"
+  - channel: mypasakon
+    clip_id: unattributed_generic
+    arm: generic
+    intent: value_magnet
+    keywords:
+      - "mypasakoncta"
+      - "ชีททอง1"
+      - "อินดิเคเตอร์"
+      - "อีบุ๊ก"
+      - "คอร์สฟรี"
+      - "คืนสเปรด"
+      - "รีเบต"
+      - "XM"
+      - "EXNESS"
 
 broker_keywords:
   xm:

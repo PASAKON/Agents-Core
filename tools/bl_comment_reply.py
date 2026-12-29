@@ -79,6 +79,66 @@ DEFAULT_CDP = "http://127.0.0.1:9282"
 DEFAULT_LOCK_KEY = "home:contabo:9282"
 STUDIO_COMMENT_URL = "https://www.tiktok.com/tiktokstudio/comment"
 PARKED_TAB_URL = "about:blank#bl-comments"   # where a finished run leaves its tab; the next run finds it by this
+
+# Per-channel presets for multi-channel comment reply (#140A).
+# Default (`None` or `"black_liquidity"`) keeps every historical constant 100% unchanged.
+CHANNEL_PRESETS: dict[str, dict[str, Any]] = {
+    "black_liquidity": {
+        "account": ACCOUNT,
+        "our_handles": OUR_HANDLES,
+        "inbox_path": DEFAULT_INBOX,
+        "state_dir": DEFAULT_STATE_DIR,
+        "cdp_url": DEFAULT_CDP,
+        "lock_key": DEFAULT_LOCK_KEY,
+        "parked_tab_url": PARKED_TAB_URL,
+        "bl_dm_state_dir": Path("/opt/MoonieXHQ/Work/bl-dm/state"),
+        "extra_keywords": (),
+    },
+    "mypasakon": {
+        "account": "mypasakon",
+        "our_handles": frozenset({"mypasakon", "golf pasakon", "pasakon"}),
+        "inbox_path": ROOT / "config" / "mpk-comment-inbox-replies.md",
+        "state_dir": ROOT / "state" / "mpk-comment-reply",
+        "cdp_url": "http://127.0.0.1:9292",
+        "lock_key": "home:contabo:9292",
+        "parked_tab_url": "about:blank#mpk-comments",
+        "bl_dm_state_dir": Path("/opt/MoonieXHQ/Work/mpk-dm/state"),
+        "extra_keywords": (
+            "คืนสเปรด",
+            "รีเบต",
+            "XM",
+            "EXNESS",
+            "mypasakoncta",
+            "ชีททอง1",
+            "อินดิเคเตอร์",
+            "อีบุ๊ก",
+            "คอร์สฟรี",
+        ),
+    },
+}
+
+
+def resolve_comment_channel(slug: str | None = None) -> dict[str, Any]:
+    """Resolve `--channel` preset for `tools/bl_comment_reply.py`."""
+    key = str(slug or "").strip().lower() or ACCOUNT
+    if key not in CHANNEL_PRESETS:
+        known = ", ".join(sorted(CHANNEL_PRESETS))
+        raise ValueError(f"Unknown channel {key!r}. Known channels: {known}")
+    return dict(CHANNEL_PRESETS[key])
+
+
+def apply_channel_extra_keywords(reg: Registry, preset: dict[str, Any]) -> Registry:
+    """Ensure channel-specific registered keywords (e.g. MYPASAKON value-magnet terms) are live-matchable."""
+    extras = tuple(str(t).strip() for t in (preset.get("extra_keywords") or ()) if str(t).strip())
+    if not extras:
+        return reg
+    existing_norm = {normalize_th(t) for it in reg.intents for t in it.terms}
+    missing = tuple(t for t in extras if normalize_th(t) not in existing_norm)
+    if not missing:
+        return reg
+    name = f"channel/{preset['account']}_extra"
+    reg.intents.append(Intent(name=name, terms=missing, status="live rule"))
+    return reg
 MODEL = "deepseek/deepseek-v4.1-flash-1017"
 GEMINI_MODEL = "gemini-3-flash-preview"
 GEMINI_URL_TMPL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -3513,14 +3573,14 @@ class StudioDriver:
     @handle + text (the DOM has no comment id), and an ambiguous or missing row is a refusal, not a guess."""
 
     @staticmethod
-    def _pick_page(ctx: Any) -> Any:
+    def _pick_page(ctx: Any, *, parked_tab_url: str = PARKED_TAB_URL) -> Any:
         """The tab the driver drives: the Studio comment page when the browser has it open, else the tab the
         last run parked, else any tiktok.com tab, else the first tab, else a new one. NEVER blind `ctx.pages[0]`: a stray tab (another session's, or
         one a probe left behind) would be driven instead, and every reply would then fail on a page with no
         comment list. Measured 2026-12-16: two stray profile tabs put the Studio page at index 1, and closing
         the first of them moved the Studio page to index 0."""
         pages = list(getattr(ctx, "pages", None) or [])
-        for want in (STUDIO_COMMENT_URL, PARKED_TAB_URL, "tiktok.com"):
+        for want in (STUDIO_COMMENT_URL, parked_tab_url, "tiktok.com"):
             for p in pages:
                 try:
                     if want in (p.url or ""):
@@ -3530,9 +3590,11 @@ class StudioDriver:
         return pages[0] if pages else ctx.new_page()
 
     def __init__(self, cdp_url: str = DEFAULT_CDP, *, our_handles: frozenset[str] = OUR_HANDLES,
-                 rng: random.Random | None = None, page: Any = None, pace: float = 1.0, reply_surface: str = "auto"):
+                 rng: random.Random | None = None, page: Any = None, pace: float = 1.0, reply_surface: str = "auto",
+                 parked_tab_url: str = PARKED_TAB_URL):
         if reply_surface not in REPLY_SURFACES:
             raise ValueError(f"reply_surface must be one of {REPLY_SURFACES}, not {reply_surface!r}")
+        self.parked_tab_url = parked_tab_url
         self._pw = None
         if page is None:
             from lib.care.browser_sender import close_chrome_browser_ui_targets
@@ -3542,7 +3604,7 @@ class StudioDriver:
             self._pw = sync_playwright().start()
             self._browser = self._pw.chromium.connect_over_cdp(cdp_url)
             ctx = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
-            page = self._pick_page(ctx)
+            page = self._pick_page(ctx, parked_tab_url=self.parked_tab_url)
         self.page = page
         self.pace = pace                      # 1.0 = human waits; tests pass a small number
         self.our_handles = our_handles
@@ -3580,7 +3642,7 @@ class StudioDriver:
         try:
             url = self.page.url or ""
             if "/video/" in url or STUDIO_COMMENT_URL in url:
-                self.page.goto(PARKED_TAB_URL, timeout=10_000)
+                self.page.goto(getattr(self, "parked_tab_url", PARKED_TAB_URL), timeout=10_000)
         except Exception:
             pass
 
@@ -5021,6 +5083,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--offense-dm-first", action="store_true",
                    help="with --live: attempt Step 1 LuNar Phase 1 proactive DM first for genuine keyword comments, "
                         "then post Step 2A ('แอดมินติดต่อไปแล้วนะครับ') or Step 2B ('แอดมินส่งข้อความไม่ได้...')")
+    p.add_argument("--channel", default=None,
+                   help="channel slug preset (default black_liquidity; supports mypasakon)")
     p.add_argument("--bl-dm-state-dir", type=Path, default=Path("/opt/MoonieXHQ/Work/bl-dm/state"),
                    help="DMLedger state dir for --offense-dm-first (default /opt/MoonieXHQ/Work/bl-dm/state)")
     p.add_argument("--clip-title", default="", help="the clip's title on @black_liquidity: matched to the registry, and "
@@ -5147,10 +5211,32 @@ def dm_probe_for(driver: "StudioDriver | None", *, live: bool, live_dm: bool, co
     return None
 
 
+def _flag_given(argv: list[str], flag: str) -> bool:
+    return any(tok == flag or tok.startswith(flag + "=") for tok in argv)
+
+
 def main(argv: list[str] | None = None) -> int:
     spent_s = _process_age_s() if argv is None else 0.0      # the real CLI: startup counts against the budget
     argv = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
+    try:
+        ch_preset = resolve_comment_channel(args.channel)
+    except ValueError as exc:
+        print(f"CHANNEL REFUSED: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if args.channel:
+        if not _flag_given(argv, "--account"):
+            args.account = ch_preset["account"]
+        if not _flag_given(argv, "--inbox-replies"):
+            args.inbox_replies = ch_preset["inbox_path"]
+        if not _flag_given(argv, "--state-dir"):
+            args.state_dir = ch_preset["state_dir"]
+        if not _flag_given(argv, "--cdp"):
+            args.cdp = ch_preset["cdp_url"]
+        if not _flag_given(argv, "--lock-key"):
+            args.lock_key = ch_preset["lock_key"]
+        if not _flag_given(argv, "--bl-dm-state-dir"):
+            args.bl_dm_state_dir = ch_preset["bl_dm_state_dir"]
     live = bool(args.live)
     if args.live_dm and not live:
         print("LIVE REFUSED: --live-dm only works together with --live", file=sys.stderr)
@@ -5161,7 +5247,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"LIVE REFUSED: {refusal}", file=sys.stderr)
             return EXIT_LIVE_REFUSED
 
-    reg = load_registry(args.keywords)
+    reg = apply_channel_extra_keywords(load_registry(args.keywords), ch_preset)
     blocks = parse_inbox_blocks(Path(args.inbox_replies).read_text(encoding="utf-8"))
     clip = match_clip(args.clip_title, reg)
 
@@ -5326,16 +5412,29 @@ def main(argv: list[str] | None = None) -> int:
             picker_clips: list[StudioClip] = []
             picker_groups: list[tuple[str, str, list[Comment]]] = []
             if args.from_json:
-                comments = extract_comments(json.loads(Path(args.from_json).read_text(encoding="utf-8")))
+                raw_json_data = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+                if ch_preset["account"] != ACCOUNT:
+                    comments = extract_comments(raw_json_data, our_handles=ch_preset["our_handles"])
+                else:
+                    comments = extract_comments(raw_json_data)
                 source = f"file {args.from_json.name}"
             else:
                 if not args.no_home_lock:
                     from tools import home_lock
+                    tag = "BL" if ch_preset["account"] == ACCOUNT else ch_preset["account"].upper()
                     stack.enter_context(home_lock.home_lock(
                         args.lock_key, wait_s=0,
-                        purpose=("BL comment reply probe" if probe else
-                                 "BL comment reply" if live else "BL comment read (dry-run)")))
-                driver = StudioDriver(args.cdp, reply_surface=args.reply_surface)
+                        purpose=(f"{tag} comment reply probe" if probe else
+                                 f"{tag} comment reply" if live else f"{tag} comment read (dry-run)")))
+                if ch_preset["account"] != ACCOUNT:
+                    driver = StudioDriver(
+                        args.cdp,
+                        our_handles=ch_preset["our_handles"],
+                        reply_surface=args.reply_surface,
+                        parked_tab_url=ch_preset["parked_tab_url"],
+                    )
+                else:
+                    driver = StudioDriver(args.cdp, reply_surface=args.reply_surface)
                 stack.callback(driver.close)
                 driver.can_retry = lambda: budget.fits(budget.action_reserve_s + 30)
                 driver.open_comments(args.clip_title)
@@ -5710,18 +5809,26 @@ def main(argv: list[str] | None = None) -> int:
                 offense_dm_handler: Callable[[Comment, str, str], dict[str, Any]] | None = None
                 if getattr(args, "offense_dm_first", False) and driver is not None:
                     from tools.bl_dm.browser import BlDmBrowser, check_live_gate as check_bl_dm_live_gate
+                    from tools.bl_dm.channel import resolve_channel as resolve_dm_channel
                     from tools.bl_dm.cli import execute_single_offense_dm
                     from tools.bl_dm.intent import load_config as load_bl_dm_config
                     from tools.bl_dm.ledger import DMLedger
 
+                    dm_channel = resolve_dm_channel(args.channel)
                     dm_env = {**os.environ, "BL_DM_LIVE": os.environ.get("BL_DM_LIVE", "1")}
                     dm_ok, dm_refusal = check_bl_dm_live_gate(args.bl_dm_state_dir, dm_env)
                     if not dm_ok:
                         print(f"offense-dm-first: DM gate closed ({dm_refusal}); Step 2B invite replies only",
                               file=sys.stderr)
                     else:
-                        dm_ledger = stack.enter_context(DMLedger(args.bl_dm_state_dir))
-                        bl_dm_cfg = load_bl_dm_config()
+                        if dm_channel.slug != "black_liquidity":
+                            dm_ledger = stack.enter_context(
+                                DMLedger(args.bl_dm_state_dir, ledger_filename=dm_channel.ledger_filename)
+                            )
+                            bl_dm_cfg = load_bl_dm_config(dm_channel.config_path)
+                        else:
+                            dm_ledger = stack.enter_context(DMLedger(args.bl_dm_state_dir))
+                            bl_dm_cfg = load_bl_dm_config()
                         seen_dm_openers: list[str] = []
 
                         def _handle_step1_offense_dm(c_obj: Comment, intent_name: str, ctx_id: str) -> dict[str, Any]:
@@ -5729,7 +5836,7 @@ def main(argv: list[str] | None = None) -> int:
                             if ctx_pw is None or getattr(ctx_pw, "new_page", None) is None:
                                 return {"outcome": "dm_privacy_blocked", "detail": "no_browser_context", "sent": False}
                             temp_page = ctx_pw.new_page()
-                            dm_browser = BlDmBrowser(
+                            dm_browser_kw: dict[str, Any] = dict(
                                 cdp_url=args.cdp,
                                 state_dir=args.bl_dm_state_dir,
                                 dry_run=False,
@@ -5737,6 +5844,9 @@ def main(argv: list[str] | None = None) -> int:
                                 config=bl_dm_cfg,
                                 env=dm_env,
                             )
+                            if dm_channel.slug != "black_liquidity":
+                                dm_browser_kw["channel"] = dm_channel
+                            dm_browser = BlDmBrowser(**dm_browser_kw)
                             dm_browser._pw = getattr(driver, "_pw", True)
                             dm_browser._ctx = ctx_pw
                             try:

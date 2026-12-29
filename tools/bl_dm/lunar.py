@@ -203,6 +203,44 @@ DEFAULT_BL_XM_CODE = "898DY"
 DEFAULT_BL_EXNESS_PARTNER_ID = "1076642734510546315"
 DEFAULT_BL_LINE_OA_ID = "@484hmkqs"
 
+_CHANNEL_DEFAULTS: dict[str, dict[str, str]] = {
+    "black_liquidity": {
+        "xm_code": DEFAULT_BL_XM_CODE,
+        "exness_partner_id": DEFAULT_BL_EXNESS_PARTNER_ID,
+        "line_oa_basic_id": DEFAULT_BL_LINE_OA_ID,
+        "self_handle": "black_liquidity",
+        "brand_name": "Black Liquidity",
+        "agno_channel": "bl_tiktok_dm",
+    },
+    "mypasakon": {
+        "xm_code": "",
+        "exness_partner_id": "",
+        "line_oa_basic_id": "@mooniex",
+        "self_handle": "mypasakon",
+        "brand_name": "MYPASAKON",
+        "agno_channel": "mpk_tiktok_dm",
+    },
+}
+
+
+def _channel_defaults(channel_slug: str | None = None) -> dict[str, str]:
+    slug = str(channel_slug or "black_liquidity").strip().lower() or "black_liquidity"
+    if slug in ("bl_tiktok_dm", "bl_dm", "bl"):
+        slug = "black_liquidity"
+    elif slug in ("mpk_tiktok_dm", "mpk_dm", "mpk"):
+        slug = "mypasakon"
+    found = _CHANNEL_DEFAULTS.get(slug)
+    if found is not None:
+        return dict(found)
+    return {
+        "xm_code": "",
+        "exness_partner_id": "",
+        "line_oa_basic_id": "",
+        "self_handle": slug,
+        "brand_name": slug,
+        "agno_channel": f"{slug}_tiktok_dm",
+    }
+
 BARE_ACK_RE = re.compile(
     r"^(?:ครับ|คับ|ครับผม|ค่ะ|คะ|ค่า|จ้า|โอเค|โอเคร|ok|okay|เค|รับทราบ|เข้าใจแล้ว|ได้ครับ|ได้เลย)(?:ครับ|ค่ะ|นะ|นะครับ)?$",
     re.IGNORECASE,
@@ -1224,7 +1262,12 @@ def validate_lunar_reply(text: str) -> list[str]:
     return violations
 
 
-def _resolve_vars(private_vars: Mapping[str, str] | None) -> dict[str, str]:
+def _resolve_vars(
+    private_vars: Mapping[str, str] | None,
+    *,
+    channel_slug: str = "black_liquidity",
+) -> dict[str, str]:
+    defaults = _channel_defaults(channel_slug)
     raw = dict(private_vars or {})
     xm_rebate = (raw.get("xm_rebate_code") or raw.get("xm_code") or "{xm_rebate_code}").strip()
     xm_vip_new = (raw.get("xm_vip_new_code") or xm_rebate).strip()
@@ -1239,7 +1282,7 @@ def _resolve_vars(private_vars: Mapping[str, str] | None) -> dict[str, str]:
         or exness_partner_id
     ).strip()
     link_delivery_mode = (raw.get("link_delivery_mode") or "direct_link").strip().lower()
-    raw_line_id = (raw.get("line_oa_basic_id") or DEFAULT_BL_LINE_OA_ID).strip()
+    raw_line_id = (raw.get("line_oa_basic_id") or raw.get("line_oa_id") or defaults["line_oa_basic_id"]).strip()
     if raw_line_id and not raw_line_id.startswith("@"):
         raw_line_id = f"@{raw_line_id}"
     vip_link = (raw.get("vip_link") or "").strip()
@@ -1260,7 +1303,7 @@ def _resolve_vars(private_vars: Mapping[str, str] | None) -> dict[str, str]:
         "exness_partner_id": exness_partner_id,
         "exness_partner_code": exness_partner_code,
         "link_delivery_mode": link_delivery_mode,
-        "line_oa_basic_id": raw_line_id or DEFAULT_BL_LINE_OA_ID,
+        "line_oa_basic_id": raw_line_id or defaults["line_oa_basic_id"],
         "vip_link": vip_link,
         "line_oa_link": line_oa_link,
         "xm_existing_video_url": xm_existing_video_url,
@@ -1587,6 +1630,7 @@ def plan_lunar_turn(
         private_vars=private_vars,
         mt5_verifier=mt5_verifier,
         shared_video_match=shared_video_match,
+        channel_slug=channel_slug,
     )
     return _apply_outbound_facts_gate(
         dec,
@@ -1603,8 +1647,10 @@ def _plan_lunar_turn_inner(
     private_vars: Mapping[str, str] | None = None,
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     shared_video_match: Mapping[str, Any] | None = None,
+    channel_slug: str = "black_liquidity",
 ) -> LunarDecision:
     """Deterministic MoonieX LuNar Agent planner (gated by plan_lunar_turn)."""
+    ch_defaults = _channel_defaults(channel_slug)
     norm = normalize_messages(messages)
     turns = group_turns(norm)
     if not turns:
@@ -1830,7 +1876,7 @@ def _plan_lunar_turn_inner(
             if facts.intent == "vip":
                 reply = (
                     f"ยืนยันบัญชี {latest_mt5} ภายใต้พาร์ทเนอร์เรียบร้อยครับ\n"
-                    f"แอดไลน์ไอดี {v['line_oa_basic_id']} แจ้งเลข MT5 นี้เพื่อรับทางเข้าห้องวงในของช่อง Black Liquidity ได้เลยครับ"
+                    f"แอดไลน์ไอดี {v['line_oa_basic_id']} แจ้งเลข MT5 นี้เพื่อรับทางเข้าห้องวงในของช่อง {ch_defaults['brand_name']} ได้เลยครับ"
                 )
             else:
                 reply = f"ยืนยันบัญชี {latest_mt5} เรียบร้อยครับ บัญชีนี้อยู่ในระบบรับรีเบตแล้ว ใช้เทรดได้เลยครับ"
@@ -1952,7 +1998,7 @@ def _plan_lunar_turn_inner(
     ):
         req_b = _detect_broker_in_text(peer_text) or facts.broker
         if req_b == "xm":
-            xm_code = _configured_or_default(v["xm_rebate_code"], DEFAULT_BL_XM_CODE)
+            xm_code = _configured_or_default(v["xm_rebate_code"], ch_defaults["xm_code"])
             reply = (
                 "ของ XM ล็อกอินหน้าสมาชิกกดเปิดบัญชีจริงเพิ่ม MT5 Standard ช่องรหัสพันธมิตรคัดลอกโค้ดด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาเช็กได้เลยครับ\n"
                 f"{xm_code}"
@@ -1965,7 +2011,7 @@ def _plan_lunar_turn_inner(
                 intent=facts.intent or "rebate",
                 facts=facts_summary,
             )
-        partner_id = _configured_or_default(v["exness_partner_id"], DEFAULT_BL_EXNESS_PARTNER_ID)
+        partner_id = _configured_or_default(v["exness_partner_id"], ch_defaults["exness_partner_id"])
         facts.broker = "exness"
         facts.has_existing_account = True
         facts.exness_route_preference = "migrate"
@@ -2009,7 +2055,7 @@ def _plan_lunar_turn_inner(
         and not MIGRATION_FAILED_RE.search(peer_text)
         and ((_detect_broker_in_text(peer_text) or facts.broker) == "exness")
     ):
-        partner_id = _configured_or_default(v["exness_partner_id"], DEFAULT_BL_EXNESS_PARTNER_ID)
+        partner_id = _configured_or_default(v["exness_partner_id"], ch_defaults["exness_partner_id"])
         facts.broker = "exness"
         facts.has_existing_account = True
         facts.exness_route_preference = "migrate"
@@ -2124,14 +2170,14 @@ def _plan_lunar_turn_inner(
                 if (facts.intent == "vip" and facts.has_existing_account)
                 else (v["xm_vip_new_code"] if facts.intent == "vip" else v["xm_rebate_code"])
             )
-            xm_code = _configured_or_default(raw_code, DEFAULT_BL_XM_CODE)
+            xm_code = _configured_or_default(raw_code, ch_defaults["xm_code"])
             reply = (
                 f"พับหน้าแชทกดลิงก์หน้าโปรไฟล์ช่อง หรือนำโค้ดพาร์ทเนอร์ด้านล่างไปกรอกตอนเปิดพอร์ต XM ได้เลยครับ "
                 f"(ถ้าติดปัญหาแอดไลน์ไอดี {line_id} ทักรับลิงก์ตรงได้ครับ)\n"
                 f"{xm_code}"
             )
         elif req_broker == "exness" and wants_migrate:
-            partner_id = _configured_or_default(v["exness_partner_id"], DEFAULT_BL_EXNESS_PARTNER_ID)
+            partner_id = _configured_or_default(v["exness_partner_id"], ch_defaults["exness_partner_id"])
             reply = (
                 f"แจ้งเลขด้านล่างในแชทซัพพอร์ต Exness เพื่อย้ายพาร์ทเนอร์ครับ "
                 f"หรือแอดไลน์ {line_id} รับลิงก์ตรงได้ครับ\n"
@@ -2316,7 +2362,7 @@ def _plan_lunar_turn_inner(
             # Beginner with no broker yet -> LuNar rule #5: recommend XM first (zero domains in TikTok DM)
             xm_code = _configured_or_default(
                 v["xm_vip_new_code"] if facts.intent == "vip" else v["xm_rebate_code"],
-                DEFAULT_BL_XM_CODE,
+                ch_defaults["xm_code"],
             )
             if facts.consecutive_admin_questions >= 3:
                 step_line = "สำหรับมือใหม่แนะนำเริ่มกับ XM เปิดบัญชี MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง แล้วส่งเลข MT5 มาเช็กครับ"
@@ -2380,7 +2426,7 @@ def _plan_lunar_turn_inner(
 
     # 11. Stage 3A — Exness + Existing Account (MIGRATION-V2 CASE A — 4-bubble zero-domain format w/ standalone Partner ID)
     if facts.broker == "exness" and facts.has_existing_account is True:
-        partner_id = _configured_or_default(v["exness_partner_id"], DEFAULT_BL_EXNESS_PARTNER_ID)
+        partner_id = _configured_or_default(v["exness_partner_id"], ch_defaults["exness_partner_id"])
         migrate_4_bubbles = _format_exness_migrate_4_bubbles(partner_id)
         if facts.exness_route_preference is None:
             if facts.consecutive_admin_questions >= 4:
@@ -2432,7 +2478,7 @@ def _plan_lunar_turn_inner(
     if facts.broker == "xm" and facts.has_existing_account is True:
         xm_code = _configured_or_default(
             v["xm_vip_existing_code"] if facts.intent == "vip" else v["xm_rebate_code"],
-            DEFAULT_BL_XM_CODE,
+            ch_defaults["xm_code"],
         )
         if v["link_delivery_mode"] == "bio_link":
             step_line = (
@@ -2453,7 +2499,7 @@ def _plan_lunar_turn_inner(
 
     # 13. Stage 3C — New User Registration (has_existing_account is False — zero domains in TikTok DM)
     if facts.broker == "exness":
-        reply = "ลิงก์หน้าโปรไฟล์ช่อง @black_liquidity เปิด Exness MT5 Standard แล้วส่งเลข MT5 มาครับ"
+        reply = f"ลิงก์หน้าโปรไฟล์ช่อง @{ch_defaults['self_handle']} เปิด Exness MT5 Standard แล้วส่งเลข MT5 มาครับ"
         return LunarDecision(
             action="reply",
             stage="stage3c_exness_new_registration",
@@ -2465,7 +2511,7 @@ def _plan_lunar_turn_inner(
 
     xm_code = _configured_or_default(
         v["xm_vip_new_code"] if facts.intent == "vip" else v["xm_rebate_code"],
-        DEFAULT_BL_XM_CODE,
+        ch_defaults["xm_code"],
     )
     step_line = "เข้าแอป XM เปิดบัญชีจริง MT5 Standard ช่องรหัสพันธมิตรคัดลอกรหัสด้านล่างไปวาง เปิดเสร็จส่งเลข MT5 มาให้ผมเช็กครับ"
     reply = "\n".join([step_line, xm_code])
@@ -2631,6 +2677,7 @@ def plan_lunar_turn_or_agno(
         mt5_verifier=mt5_verifier,
         agno_url=agno_url,
         agno_transport=agno_transport,
+        channel_slug=channel_slug,
     )
     gated = _apply_outbound_facts_gate(
         dec,
@@ -2662,7 +2709,7 @@ def plan_lunar_turn_or_agno(
                 }
 
             try_schedule_shadow_turn(
-                channel_slug="bl_tiktok_dm",
+                channel_slug=_channel_defaults(channel_slug)["agno_channel"],
                 agno_action=str(dec.action or "escalate"),
                 agno_bubbles=list(dec.bubbles or ()),
                 agno_model=str(dec.model_used or ""),
@@ -2685,9 +2732,11 @@ def _plan_lunar_turn_or_agno_inner(
     mt5_verifier: Callable[[str, str], bool | None] | None = None,
     agno_url: str | None = None,
     agno_transport: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    channel_slug: str = "black_liquidity",
 ) -> LunarDecision:
-    """Primary LuNar Agno (`POST /v1/chat/turn`, `channel='bl_tiktok_dm'`) planner with seamless fallback
+    """Primary LuNar Agno (`POST /v1/chat/turn`, channel-isolated) planner with seamless fallback
     to deterministic `plan_lunar_turn` when `127.0.0.1:18791` is offline or disabled in offline unit tests."""
+    ch_defaults = _channel_defaults(channel_slug)
     clean_vision = (vision_summary or "").strip()
     eff_messages: list[Any] = list(messages)
     if clean_vision:
@@ -2768,6 +2817,7 @@ def _plan_lunar_turn_or_agno_inner(
             private_vars=private_vars,
             mt5_verifier=mt5_verifier,
             shared_video_match=shared_video_match,
+            channel_slug=channel_slug,
         )
 
     facts = extract_conversation_facts(turns)
@@ -2826,7 +2876,7 @@ def _plan_lunar_turn_or_agno_inner(
         meta_payload["shared_video_match"] = dict(shared_video_match)
 
     payload: dict[str, Any] = {
-        "channel": "bl_tiktok_dm",
+        "channel": ch_defaults["agno_channel"],
         "customer_id": (customer_id or display_name or "tiktok_dm_peer")[:120],
         "display_name": (display_name or customer_id or "Trader")[:120],
         "message": full_message_for_agno,
@@ -2844,6 +2894,7 @@ def _plan_lunar_turn_or_agno_inner(
             private_vars=private_vars,
             mt5_verifier=mt5_verifier,
             shared_video_match=shared_video_match,
+            channel_slug=channel_slug,
         )
 
     if not isinstance(resp, dict) or not resp.get("ok"):
@@ -2852,6 +2903,7 @@ def _plan_lunar_turn_or_agno_inner(
             private_vars=private_vars,
             mt5_verifier=mt5_verifier,
             shared_video_match=shared_video_match,
+            channel_slug=channel_slug,
         )
 
     raw_action = str(resp.get("action") or "escalate").lower()

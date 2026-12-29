@@ -1,0 +1,11 @@
+[Unit]
+Description=Run MYPASAKON TikTok comment delta sweep every 30m at :20/:50 (24/7 Always-On Asia/Bangkok)
+
+[Timer]
+OnCalendar=*-*-* *:20,50:00 Asia/Bangkok
+RandomizedDelaySec=90s
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

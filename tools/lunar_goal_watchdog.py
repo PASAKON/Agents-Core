@@ -358,16 +358,21 @@ def _log_failure(what: str, exc: BaseException) -> None:
 def _deliver_tiktok_dm(*, handle: str, channel_slug: str, text: str, state_dir: Path) -> dict[str, Any]:
     """One live proactive TikTok DM, under the same holds as the DM follow-up sweep."""
     from tools.bl_dm.browser import BlDmBrowser, DmRefused
+    from tools.bl_dm.channel import DEFAULT_CHANNEL, UnknownChannelError, resolve_channel
     from tools.bl_dm.intent import load_config
     from tools.home_lock import HomeLockHeld
 
     def refuse(code: str) -> dict[str, Any]:
         return {"ok": False, "error": code, "code": code}
 
+    try:
+        ch = resolve_channel(channel_slug)
+    except UnknownChannelError:
+        ch = DEFAULT_CHANNEL
     # Without a record none of the holds below can be checked, so nothing is sent.
-    if not (state_dir / "bl_dm.sqlite3").is_file():
+    if not (state_dir / ch.ledger_filename).is_file():
         return refuse("no_dm_record")
-    with DMLedger(state_dir) as ledger:
+    with DMLedger(state_dir, ledger_filename=ch.ledger_filename) as ledger:
         conv = ledger.get_conversation(user_handle=handle)
         if conv is None:
             return refuse("no_dm_record")
@@ -391,10 +396,11 @@ def _deliver_tiktok_dm(*, handle: str, channel_slug: str, text: str, state_dir: 
     dm = None
     try:
         with BlDmBrowser(
-            config=load_config(ROOT / "config" / "bl-dm.yaml"),
+            channel=ch,
+            config=load_config(ch.config_path),
             state_dir=state_dir,
             dry_run=False,
-            lock_purpose="lunar-goal-watchdog",
+            lock_purpose=f"lunar-goal-watchdog:{ch.slug}",
             lock_wait_s=20,
         ) as browser:
             browser._ensure_page()
@@ -415,7 +421,7 @@ def _deliver_tiktok_dm(*, handle: str, channel_slug: str, text: str, state_dir: 
         return refuse("send_unconfirmed")
 
     try:
-        with DMLedger(state_dir) as ledger:
+        with DMLedger(state_dir, ledger_filename=ch.ledger_filename) as ledger:
             conv = ledger.upsert_conversation(handle, stage="replied")
             ledger.record_message(
                 conversation_id=int(conv["id"]),
@@ -529,8 +535,13 @@ def _default_deliver_message(
         handle = platform_user_id.lstrip("@").strip()
         if not handle:
             return {"ok": False, "error": "empty_tiktok_handle"}
+        eff_dm_dir = bl_dm_state_dir
+        if bl_dm_state_dir == BL_DM_STATE_DIR_CONTABO and channel_slug == "mypasakon":
+            from tools.bl_dm.channel import resolve_channel
+
+            eff_dm_dir = resolve_channel("mypasakon").state_dir
         return _deliver_tiktok_dm(
-            handle=handle, channel_slug=channel_slug, text=text, state_dir=bl_dm_state_dir
+            handle=handle, channel_slug=channel_slug, text=text, state_dir=eff_dm_dir
         )
 
     return {"ok": False, "error": f"unsupported_platform:{platform}"}
@@ -616,6 +627,7 @@ def run_goal_watchdog(
     checks_only: bool = False,
     live_send: bool = False,
     hold_mooniex_rebate_cases: bool = True,
+    channel: str | None = None,
     broker_signal_fn: Callable[..., dict[str, Any]] = default_broker_trade_rebate_signal,
     deliver_fn: Callable[..., dict[str, Any]] = _default_deliver_message,
     notify_coo_fn: Callable[[str], bool] | None = None,
@@ -628,6 +640,7 @@ def run_goal_watchdog(
     if not live_send:
         crm_store = _ReadOnlyCrm(crm_store)  # type: ignore[assignment]
         notify_coo_fn = None
+    want_channel = str(channel or "").strip().lower()
     ref_iso = str(now_iso or _utc_now_iso()).strip()
     ref_dt = _parse_iso_utc(ref_iso) or datetime.now(timezone.utc)
     _action_priority = {
@@ -637,11 +650,14 @@ def run_goal_watchdog(
         "dm_followup": 3,
     }
     due_cases = sorted(
-        crm_store.list_due_goal_cases(now_iso=ref_iso, limit=max(limit, 500) if checks_only else limit),
+        crm_store.list_due_goal_cases(now_iso=ref_iso, limit=max(limit, 500) if (checks_only or want_channel) else limit),
         key=lambda r: (_action_priority.get(str(r.get("next_action_type") or ""), 9), str(r.get("next_action_at") or "")),
     )
+    if want_channel and want_channel != "all":
+        due_cases = [r for r in due_cases if str(r.get("channel_slug") or "").strip().lower() == want_channel]
     if checks_only:
-        due_cases = [r for r in due_cases if str(r.get("next_action_type") or "").startswith("silent_api_")][:limit]
+        due_cases = [r for r in due_cases if str(r.get("next_action_type") or "").startswith("silent_api_")]
+    due_cases = due_cases[:limit]
     messaged_customers: set[str] = set()
 
     stats: dict[str, Any] = {
@@ -1106,6 +1122,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int, default=25)
     p.add_argument("--checks-only", action="store_true", help="broker checks, no follow-up messages (the sweeps send them)")
     p.add_argument("--live-send", action="store_true")
+    p.add_argument("--channel", choices=("black_liquidity", "mypasakon", "all"), default="all",
+                   help="filter due goal cases by channel slug (default: all)")
     p.add_argument("--cos-box", "--coo-box", dest="cos_box", default=os.environ.get("LUNAR_COS_BOX") or os.environ.get("LUNAR_COO_BOX", DEFAULT_COS_AGY_BOX))
     args = p.parse_args(argv)
 
@@ -1122,6 +1140,7 @@ def main(argv: list[str] | None = None) -> int:
         checks_only=bool(args.checks_only),
         live_send=bool(args.live_send),
         hold_mooniex_rebate_cases=hold_rebate,
+        channel=args.channel,
         notify_coo_fn=lambda body: _default_notify_cos(body, coo_box=args.cos_box),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))

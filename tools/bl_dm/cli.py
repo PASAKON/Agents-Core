@@ -644,10 +644,12 @@ def format_offense_circuit_breaker_alert(
     kind: str,
     detail: str,
     breaker: Mapping[str, Any],
+    channel_slug: str = DEFAULT_CHANNEL_SLUG,
 ) -> str:
     host_tag = (os.environ.get("ORG_HOST") or "contabo").strip()
+    tag = "MPK-DM" if str(channel_slug or "").strip().lower() == "mypasakon" else "BL-DM"
     return (
-        "[BL-DM OFFENSE CIRCUIT BREAKER -> COS] 24-Hour Offense DM Pause Tripped!\n"
+        f"[{tag} OFFENSE CIRCUIT BREAKER -> COS] 24-Hour Offense DM Pause Tripped!\n"
         f"- Host: {host_tag}\n"
         f"- Target Handle: @{user_handle.lstrip('@')}\n"
         f"- Trigger: {kind} ({detail})\n"
@@ -715,6 +717,7 @@ def execute_single_offense_dm(
             "sent": False,
         }
 
+    ch = getattr(browser, "channel", None) or DEFAULT_CHANNEL
     avoid_openers = list(extra_avoid_openers) + ledger.recent_offense_openers(limit=30)
     opener_text, writer_src = generate_offense_opener(
         intent=intent,
@@ -722,6 +725,7 @@ def execute_single_offense_dm(
         avoid_texts=avoid_openers,
         use_llm=use_llm,
         rng=rng,
+        channel_slug=ch.slug,
     )
 
     try:
@@ -739,6 +743,7 @@ def execute_single_offense_dm(
             kind=trig_kind,
             detail=trig_detail,
             breaker=breaker,
+            channel_slug=ch.slug,
         )
         if coo_notifier is not None:
             alert_delivery = coo_notifier(alert_msg)
@@ -885,9 +890,11 @@ def run_offense_backfill(
     now_fn: Callable[[], datetime] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     rng: random.Random | None = None,
+    channel: ChannelSettings | None = None,
 ) -> dict[str, Any]:
     """Backfill Offense DMs ONLY (ZERO 2nd comment replies!) for existing keyword-replied users
-    in `state/bl-comment-reply/ledger.sqlite3` (`kind='reply', status='sent'`)."""
+    in the comment ledger (`kind='reply', status='sent'`)."""
+    ch = channel or getattr(browser, "channel", None) or DEFAULT_CHANNEL
     clock = now_fn or (lambda: datetime.now(timezone.utc))
     sleeper = sleep_fn or time.sleep
     r = rng or random.Random()
@@ -923,6 +930,7 @@ def run_offense_backfill(
                 avoid_texts=drafted_openers,
                 use_llm=False,
                 rng=r,
+                channel_slug=ch.slug,
             )
             drafted_openers.append(opener)
             planned_preview.append(
@@ -2423,8 +2431,9 @@ def _handle_opened_defense_thread(
             base["shared_video_match"] = shared_video_match_dict
 
         if turn_has_image and not vision_summary and not incoming and shared_video_match_dict is None:
-            # Image remained blurred / unreadable and user typed no text -> clean 2-bubble invite to LINE OA @484hmkqs!
-            fb_line_id = str(private_vars.get("line_oa_basic_id") or "@484hmkqs").strip() or "@484hmkqs"
+            # Image remained blurred / unreadable and user typed no text -> clean 2-bubble invite to channel LINE OA!
+            default_line_id = "@484hmkqs" if ch.slug == "black_liquidity" else ("@mooniex" if ch.slug == "mypasakon" else "")
+            fb_line_id = str(private_vars.get("line_oa_basic_id") or private_vars.get("line_oa_id") or default_line_id).strip() or default_line_id
             fb_parts = [
                 "ในแชท TikTok ระบบเบลอรูปภาพทำให้แอดมินเปิดดูไม่ได้ครับ รบกวนส่งรูปนี้มาที่ไลน์ไอดีด้านล่าง เดี๋ยวแอดมินเช็กหน้าจอให้ทันทีครับ",
                 fb_line_id,
@@ -2446,6 +2455,7 @@ def _handle_opened_defense_thread(
                 vision_summary=vision_summary,
                 shared_video_match=shared_video_match_dict,
                 private_vars=private_vars,
+                channel_slug=ch.slug,
             )
             if lunar_decision.model_used:
                 base["model_used"] = lunar_decision.model_used
@@ -2883,7 +2893,11 @@ def run_defense(
             # Dry-run without --allow-unread: classify from preview without marking the thread read.
             pseudo_handle = row_handle or f"conv:{conv_id}"
             if engine == "lunar":
-                lunar_dec = plan_lunar_turn([{"direction": "in", "text": preview}], private_vars=private_vars)
+                lunar_dec = plan_lunar_turn(
+                    [{"direction": "in", "text": preview}],
+                    private_vars=private_vars,
+                    channel_slug=ch.slug,
+                )
                 if lunar_dec.action != "reply":
                     handled.append({
                         "user_handle": pseudo_handle,
@@ -3501,7 +3515,7 @@ def run_video_share_backfill(
     group_a: list[dict[str, Any]] = []
     for c in all_convs:
         h = str(c.get("user_handle") or "").strip()
-        if not h or h.casefold() == "mypasakon":
+        if not h or h.casefold() == ch.self_handle.casefold() or (ch.slug == "black_liquidity" and h.casefold() == "mypasakon"):
             continue
         if want_set and h.casefold() not in want_set:
             continue
@@ -3521,8 +3535,8 @@ def run_video_share_backfill(
     ordered = group_b + group_a
     results: list[dict[str, Any]] = []
     sent_count = 0
-    exness_pid = str(private_vars.get("exness_partner_id") or "1076642734510546315").strip()
-    xm_code = str(private_vars.get("xm_rebate_code") or "898DY").strip()
+    exness_pid = str(private_vars.get("exness_partner_id") or ("1076642734510546315" if ch.slug == "black_liquidity" else "")).strip()
+    xm_code = str(private_vars.get("xm_rebate_code") or private_vars.get("xm_code") or ("898DY" if ch.slug == "black_liquidity" else "")).strip()
 
     for idx, conv in enumerate(ordered[: max(1, int(max_per_run))]):
         handle = str(conv["user_handle"]).strip()
@@ -3793,6 +3807,7 @@ def _row_report_from_thread(
     unread: bool = False,
     engine: str = "template",
     private_vars: Mapping[str, str] | None = None,
+    channel_slug: str = DEFAULT_CHANNEL_SLUG,
 ) -> dict[str, Any]:
     """Build one report row from an opened conversation, classifying from the newest/last peer turn."""
     last_peer = state.last_peer_message
@@ -3815,6 +3830,7 @@ def _row_report_from_thread(
             customer_id=state.conv_id or state.handle,
             display_name=state.display_name or state.handle,
             private_vars=private_vars,
+            channel_slug=channel_slug,
         )
         parts = (
             [p for b in decision.bubbles for p in split_message(b)]
@@ -3917,7 +3933,10 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any], *, cha
                 _print({"error": f"{type(exc).__name__}: {exc}", "sent": 0, "typed": 0})
                 return EXIT_ERROR
 
-            row_entry = _row_report_from_thread(state, config, index=0, unread=False, engine=engine)
+            row_entry = _row_report_from_thread(
+                state, config, index=0, unread=False, engine=engine,
+                channel_slug=(channel or DEFAULT_CHANNEL).slug,
+            )
             payload: dict[str, Any] = {
                 "generated_at": utc_now_iso(),
                 "source": "live_inbox_conversation",
@@ -4000,6 +4019,7 @@ def _defense_test_inbox(args: argparse.Namespace, config: dict[str, Any], *, cha
                         opened_count += 1
                         items.append(_row_report_from_thread(
                             state, config, index=int(row.get("index") or 0), unread=False, engine=engine,
+                            channel_slug=(channel or DEFAULT_CHANNEL).slug,
                         ))
                         continue
                     except (SignedOut, VerificationWall, NeverClick):
@@ -4323,6 +4343,7 @@ def main(argv: list[str] | None = None) -> int:
                 customer_id="cli_defense_test",
                 display_name="Trader",
                 private_vars=private_vars,
+                channel_slug=channel.slug,
             )
             parts = (
                 [p for b in dec.bubbles for p in split_message(b)]
@@ -4570,6 +4591,7 @@ def main(argv: list[str] | None = None) -> int:
                         max_gap_s=float(getattr(args, "max_gap_s", DEFAULT_OFFENSE_GAP_MAX_S) or DEFAULT_OFFENSE_GAP_MAX_S),
                         use_llm=not bool(getattr(args, "no_model", False)),
                         coo_recipient=getattr(args, "coo_recipient", None),
+                        channel=channel,
                     )
                     _print(out)
                     if args.live and out.get("stopped_reason") and not out.get("sent_count"):

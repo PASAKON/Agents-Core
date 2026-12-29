@@ -103,6 +103,11 @@ MYPASAKON_PROFILE = CareChannelProfile(
     brand_isolated=True,
     partner_config={
         "xm_code": "QPHQ7",
+        "xm_link": "https://clicks.pipaffiliates.com/c?c=1371559&l=th&p=1",
+        "exness_code": "111153708",
+        "exness_link": "https://one.exnessonelink.com/a/111153708/?campaign=45775",
+        "exness_partner_link": "https://one.exnessonelink.com/a/111153708",
+        "bio_link": "https://mooniex.com/c/@mypasakon",
     },
 )
 

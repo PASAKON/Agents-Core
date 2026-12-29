@@ -327,6 +327,8 @@ def _scan_tiktok_comments(
     stale_after_h: float,
     clips: dict[tuple[str, str], dict[str, Any]],
     totals: dict[str, dict[str, Any]],
+    *,
+    default_channel: str = "black_liquidity",
 ) -> dict[str, Any]:
     broker_kws = cfg.get("broker_keywords") or {}
     con, err = _open_sqlite_ro(db_path)
@@ -405,7 +407,7 @@ def _scan_tiktok_comments(
                     match = ctx_match
                 else:
                     match = {
-                        "channel": "black_liquidity",
+                        "channel": default_channel,
                         "clip_id": UNATTRIBUTED_CLIP_ID,
                         "video_id": None,
                         "arm": "generic",
@@ -415,13 +417,13 @@ def _scan_tiktok_comments(
 
         if match is None:
             continue
-        account = str(d.get("account") or match["channel"] or "black_liquidity").strip().lstrip("@")
+        account = str(d.get("account") or default_channel or match["channel"]).strip().lstrip("@")
         vid = match.get("video_id")
         if not vid and match["clip_id"] != UNATTRIBUTED_CLIP_ID:
             subj = str(d.get("subject") or "").strip()
             if subj in watermark_ids:
                 vid = subj
-        match = dict(match, channel=account or match["channel"], video_id=vid)
+        match = dict(match, channel=account or default_channel, video_id=vid)
         author_key = str(d.get("author") or f"row:{d.get('id')}")
         broker = _detect_broker(" ".join((comment_text, reason_text, reply_text, context_text)), None, broker_kws)
         ck = _record_clip_meta(clips, match)
@@ -447,6 +449,8 @@ def _scan_tiktok_dms(
     stale_after_h: float,
     clips: dict[tuple[str, str], dict[str, Any]],
     totals: dict[str, dict[str, Any]],
+    *,
+    default_channel: str = "black_liquidity",
 ) -> dict[str, Any]:
     broker_kws = cfg.get("broker_keywords") or {}
     con, err = _open_sqlite_ro(db_path)
@@ -524,7 +528,7 @@ def _scan_tiktok_dms(
             intent = _norm_text(c.get("intent"))
             if intent == "rebate" or any(_norm_text(m.get("intent")) == "rebate" for m in in_msgs):
                 best_match = {
-                    "channel": "black_liquidity",
+                    "channel": default_channel,
                     "clip_id": UNATTRIBUTED_CLIP_ID,
                     "video_id": None,
                     "arm": "generic",
@@ -533,13 +537,15 @@ def _scan_tiktok_dms(
                 }
         if best_match is None:
             best_match = {
-                "channel": "black_liquidity",
+                "channel": default_channel,
                 "clip_id": UNATTRIBUTED_CLIP_ID,
                 "video_id": None,
                 "arm": "generic",
                 "keyword": "unmatched_dm",
                 "attribution_type": "generic_intent_keyword",
             }
+        else:
+            best_match = dict(best_match, channel=default_channel)
 
         broker = _detect_broker(" ".join(texts), c.get("broker"), broker_kws)
         ck = _record_clip_meta(clips, best_match)
@@ -703,10 +709,15 @@ def build_rebate_leads(
     dm_db: Path | None = None,
     care_db: Path | None = None,
     line_counts_json: Path | None = None,
+    channel: str | None = None,
+    mpk_comments_db: Path | None = None,
+    mpk_dm_db: Path | None = None,
 ) -> dict[str, Any]:
     eff_cfg = dict(cfg) if cfg is not None else load_keywords_config(keywords_config)
     settings = eff_cfg.get("settings") or {}
     src_cfg = eff_cfg.get("sources") or {}
+    channels_cfg = eff_cfg.get("channels") or {}
+    sel_channel = str(channel or "").strip().lower() or None
 
     anchor_h = int(settings.get("anchor_hour_th", 6))
     anchor_m = int(settings.get("anchor_minute_th", 30))
@@ -720,29 +731,97 @@ def build_rebate_leads(
         "d30": (end_utc - timedelta(days=30), end_utc),
     }
 
-    p_comments = comments_db or _resolve_path(root, str(src_cfg.get("comments_db") or "state/bl-comment-reply/ledger.sqlite3"))
-    p_dm = dm_db or _resolve_path(root, str(src_cfg.get("dm_db") or "/opt/MoonieXHQ/Work/bl-dm/state/bl_dm.sqlite3"))
-    p_care = care_db or _resolve_path(root, str(src_cfg.get("care_db") or "/opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db"))
+    bl_cfg = channels_cfg.get("black_liquidity") if isinstance(channels_cfg, Mapping) else {}
+    bl_cfg = bl_cfg if isinstance(bl_cfg, Mapping) else {}
+    mpk_cfg = channels_cfg.get("mypasakon") if isinstance(channels_cfg, Mapping) else {}
+    mpk_cfg = mpk_cfg if isinstance(mpk_cfg, Mapping) else {}
+
+    p_comments = comments_db or _resolve_path(
+        root, str(bl_cfg.get("comments_db") or src_cfg.get("comments_db") or "state/bl-comment-reply/ledger.sqlite3")
+    )
+    p_dm = dm_db or _resolve_path(
+        root, str(bl_cfg.get("dm_db") or src_cfg.get("dm_db") or "/opt/MoonieXHQ/Work/bl-dm/state/bl_dm.sqlite3")
+    )
+    p_care = care_db or _resolve_path(
+        root, str(bl_cfg.get("care_db") or src_cfg.get("care_db") or "/opt/MoonieXHQ/Work/MoonieXCare/state/care_runtime.db")
+    )
     p_line_counts = line_counts_json or _resolve_path(
         root, str(src_cfg.get("line_counts_json") or "/opt/MoonieXHQ/Work/MoonieXCare/coo-report/line-counts.json")
     )
 
+    p_mpk_comments = mpk_comments_db or (
+        _resolve_path(root, str(mpk_cfg["comments_db"])) if mpk_cfg.get("comments_db") else None
+    )
+    p_mpk_dm = mpk_dm_db or (
+        _resolve_path(root, str(mpk_cfg["dm_db"])) if mpk_cfg.get("dm_db") else None
+    )
+
     totals = {w: _empty_bucket(include_handoffs=True) for w in WINDOWS}
     clips: dict[tuple[str, str], dict[str, Any]] = {}
+    by_channel: dict[str, dict[str, Any]] = {}
 
-    sources = {
-        "tiktok_comments": _scan_tiktok_comments(p_comments, eff_cfg, bounds, end_utc, stale_h, clips, totals),
-        "tiktok_dm": _scan_tiktok_dms(p_dm, eff_cfg, bounds, end_utc, stale_h, clips, totals),
-        "line_mooniex": _scan_line_care(p_care, p_line_counts, eff_cfg, bounds, end_utc, stale_h, clips, totals),
-        "mypasakon_dm": {"status": "not_wired", "note": "no ledger yet"},
-        "partner_verify": {"status": "manual_or_not_wired", "note": "XM/Exness API match pending"},
-    }
+    if sel_channel == "mypasakon":
+        mpk_c_path = comments_db or p_mpk_comments or _resolve_path(root, "state/mpk-comment-reply/ledger.sqlite3")
+        mpk_d_path = dm_db or p_mpk_dm or _resolve_path(root, "/opt/MoonieXHQ/Work/mpk-dm/state/mpk_dm.sqlite3")
+        mpk_c_st = _scan_tiktok_comments(
+            mpk_c_path, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="mypasakon"
+        )
+        mpk_d_st = _scan_tiktok_dms(
+            mpk_d_path, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="mypasakon"
+        )
+        line_st = _scan_line_care(p_care, p_line_counts, eff_cfg, bounds, end_utc, stale_h, clips, totals)
+        sources: dict[str, Any] = {
+            "tiktok_comments": mpk_c_st,
+            "tiktok_dm": mpk_d_st,
+            "line_mooniex": line_st,
+            "mypasakon_dm": mpk_d_st,
+            "partner_verify": {"status": "manual_or_not_wired", "note": "XM/Exness API match pending"},
+        }
+        by_channel["mypasakon"] = {
+            "sources": {"tiktok_comments": mpk_c_st, "tiktok_dm": mpk_d_st},
+        }
+    else:
+        bl_c_st = _scan_tiktok_comments(
+            p_comments, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="black_liquidity"
+        )
+        bl_d_st = _scan_tiktok_dms(
+            p_dm, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="black_liquidity"
+        )
+        line_st = _scan_line_care(p_care, p_line_counts, eff_cfg, bounds, end_utc, stale_h, clips, totals)
+        by_channel["black_liquidity"] = {
+            "sources": {"tiktok_comments": bl_c_st, "tiktok_dm": bl_d_st},
+        }
+        mpk_dm_st: dict[str, Any] = {"status": "not_wired", "note": "no ledger yet"}
+        mpk_should_scan = sel_channel == "all" or mpk_comments_db is not None or mpk_dm_db is not None
+        if mpk_should_scan:
+            mpk_c_path = p_mpk_comments or _resolve_path(root, "state/mpk-comment-reply/ledger.sqlite3")
+            mpk_d_path = p_mpk_dm or _resolve_path(root, "/opt/MoonieXHQ/Work/mpk-dm/state/mpk_dm.sqlite3")
+            mpk_c_st = _scan_tiktok_comments(
+                mpk_c_path, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="mypasakon"
+            )
+            mpk_dm_st = _scan_tiktok_dms(
+                mpk_d_path, eff_cfg, bounds, end_utc, stale_h, clips, totals, default_channel="mypasakon"
+            )
+            by_channel["mypasakon"] = {
+                "sources": {"tiktok_comments": mpk_c_st, "tiktok_dm": mpk_dm_st},
+            }
+        sources = {
+            "tiktok_comments": bl_c_st,
+            "tiktok_dm": bl_d_st,
+            "line_mooniex": line_st,
+            "mypasakon_dm": mpk_dm_st,
+            "partner_verify": {"status": "manual_or_not_wired", "note": "XM/Exness API match pending"},
+        }
 
     # Fail-loud rule (v1.1): emit `null` (NEVER fake `0`) for any metric whose upstream source is not "ok".
     c_ok = sources["tiktok_comments"]["status"] == "ok"
     d_ok = sources["tiktok_dm"]["status"] == "ok"
     l_ok = sources["line_mooniex"]["status"] == "ok"
     p_ok = sources["partner_verify"]["status"] == "ok"
+    mpk_c_ok = (
+        by_channel.get("mypasakon", {}).get("sources", {}).get("tiktok_comments", {}).get("status") == "ok"
+    )
+    mpk_d_ok = sources["mypasakon_dm"]["status"] == "ok"
 
     for w in WINDOWS:
         if not c_ok:
@@ -759,10 +838,16 @@ def build_rebate_leads(
         if not (c_ok or d_ok or l_ok):
             totals[w]["broker_split"] = {b: None for b in BROKERS}
         for c in clips.values():
-            if not c_ok or c["channel"] == "mypasakon":
-                c[w]["comment_matches"] = None
-            if not d_ok or c["channel"] == "mypasakon":
-                c[w]["dm_inquiries"] = None
+            if c["channel"] == "mypasakon":
+                if not mpk_c_ok:
+                    c[w]["comment_matches"] = None
+                if not mpk_d_ok:
+                    c[w]["dm_inquiries"] = None
+            else:
+                if not c_ok:
+                    c[w]["comment_matches"] = None
+                if not d_ok:
+                    c[w]["dm_inquiries"] = None
             if not l_ok:
                 c[w]["line_inquiries"] = None
                 c[w]["signup_submitted"] = None
@@ -817,6 +902,7 @@ def build_rebate_leads(
         },
         "unattributed_generic_share_pct": generic_share_by_w,
         "sources": sources,
+        "by_channel": by_channel,
         "totals": totals,
         "by_channel_clip": by_channel_clip,
         "data_quality_flags": flags,
@@ -841,6 +927,9 @@ def export_rebate_leads(
     dm_db: Path | None = None,
     care_db: Path | None = None,
     line_counts_json: Path | None = None,
+    channel: str | None = None,
+    mpk_comments_db: Path | None = None,
+    mpk_dm_db: Path | None = None,
 ) -> tuple[dict[str, Any], Path]:
     payload = build_rebate_leads(
         date_str=date_str,
@@ -851,6 +940,9 @@ def export_rebate_leads(
         dm_db=dm_db,
         care_db=care_db,
         line_counts_json=line_counts_json,
+        channel=channel,
+        mpk_comments_db=mpk_comments_db,
+        mpk_dm_db=mpk_dm_db,
     )
     target = out_path or (root / "state" / "cgo" / "daily" / date_str / "rebate_leads.json")
     _write_json_atomic(target, payload)
@@ -860,16 +952,19 @@ def export_rebate_leads(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Zero-model read-only rebate_leads.json exporter (#107)")
     ap.add_argument("--date", default=None, help="Bangkok date YYYY-MM-DD (default: today BKK)")
+    ap.add_argument("--channel", default=None, help="channel slug (black_liquidity, mypasakon, or all)")
     ap.add_argument("--config", type=Path, default=DEFAULT_KEYWORDS_CONFIG, help="path to config/tiktok-keywords.yaml")
     ap.add_argument("--out", type=Path, default=None, help="output JSON path (default: state/cgo/daily/<date>/rebate_leads.json)")
     ap.add_argument("--dry-run", action="store_true", help="print JSON without writing")
     args = ap.parse_args(argv)
     eff_date = args.date or datetime.now(BKK).strftime("%Y-%m-%d")
     if args.dry_run:
-        payload = build_rebate_leads(date_str=eff_date, keywords_config=args.config)
+        payload = build_rebate_leads(date_str=eff_date, keywords_config=args.config, channel=args.channel)
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
-    payload, target = export_rebate_leads(date_str=eff_date, out_path=args.out, keywords_config=args.config)
+    payload, target = export_rebate_leads(
+        date_str=eff_date, out_path=args.out, keywords_config=args.config, channel=args.channel
+    )
     print(f"Wrote {target} (flags={payload['data_quality_flags']})")
     return 0
 
