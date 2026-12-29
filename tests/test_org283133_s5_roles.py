@@ -167,35 +167,3 @@ def test_count_sessions_by_type_separates_workers_and_project_heads() -> None:
     assert counts["managers"] == 2
     assert counts["executives"] == 1
     assert counts["unknown"] == 1
-
-
-def test_spawn_ph_parse_explicit_owner_refuses_to_guess(monkeypatch) -> None:
-    from tools import spawn_ph
-
-    monkeypatch.setenv("CXO_ROLE", "cto")
-    monkeypatch.setenv("CXO_SESSION_ID", "c93d9ff5")
-
-    # Missing explicit owner MUST refuse even though CXO_ROLE/CXO_SESSION_ID are in env!
-    with pytest.raises(spawn_ph.Refused, match="refusing to guess"):
-        spawn_ph.parse_explicit_owner(owner_role=None, owner_sid=None, sponsor_lane="cto", scope="AlphaProj")
-
-    # Explicit record stores all five provenance fields separately and intermediary grants no authority.
-    rec = spawn_ph.parse_explicit_owner(
-        owner_role="cto",
-        owner_sid="c93d9ff5",
-        sponsor_lane="cto",
-        scope="AlphaProj",
-        ph="42d94121",
-        ceo_order="O-20261229-0800",
-        intermediary="coo-4da7cfa6",
-    )
-    assert rec == {
-        "ceo_order": "O-20261229-0800",
-        "intermediary": "coo-4da7cfa6",
-        "sponsor_lane": "cto",
-        "ph": "42d94121",
-        "scope": "AlphaProj",
-        "owner_role": "cto",
-        "owner_sid": "c93d9ff5",
-        "intermediary_grants_authority": False,
-    }

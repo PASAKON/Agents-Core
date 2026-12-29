@@ -138,52 +138,6 @@ class Refused(Exception):
     """The Project Head was not started; the message says why."""
 
 
-def parse_explicit_owner(
-    *,
-    owner_role: str | None,
-    owner_sid: str | None,
-    sponsor_lane: str | None,
-    scope: str | None,
-    ph: str | None = None,
-    ceo_order: str | None = None,
-    intermediary: str | None = None,
-) -> dict:
-    """Build a separated ownership record (ORG-283133 S5 PR 1).
-
-    Refuses to guess owner identity from the caller's environment.
-    Forwarding an order via `intermediary` grants NO extra authority.
-    """
-    o_role = (owner_role or "").strip().lower()
-    o_sid = (owner_sid or "").strip()
-    s_lane = (sponsor_lane or "").strip().lower()
-    s_scope = (scope or "").strip()
-    if not o_role or not o_sid:
-        raise Refused("explicit owner_role and owner_sid are required (refusing to guess from caller)")
-    if o_role not in roles.c_level_roles():
-        raise Refused(
-            f"owner_role must be a C-level role ({', '.join(roles.c_level_roles())}; got {o_role!r})"
-        )
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", o_sid):
-        raise Refused(f"invalid owner_sid {o_sid!r}")
-    if s_lane not in roles.c_level_roles():
-        raise Refused(
-            f"explicit sponsor_lane must be a C-level role ({', '.join(roles.c_level_roles())}; got {s_lane!r})"
-        )
-    bad_scope = roles.ph_project_refusal(s_scope)
-    if bad_scope:
-        raise Refused(f"invalid scope: {bad_scope}")
-    return {
-        "ceo_order": (ceo_order or "").strip() or None,
-        "intermediary": (intermediary or "").strip() or None,
-        "sponsor_lane": s_lane,
-        "ph": (ph or "").strip() or None,
-        "scope": s_scope,
-        "owner_role": o_role,
-        "owner_sid": o_sid,
-        "intermediary_grants_authority": False,
-    }
-
-
 def hub_sid(lane: str, lock_id: str, locks_dir: Path | None = None) -> str:
     """The session id the hub knows C-level `lane`-`lock_id` by. A launcher id of 8 hex is that
     id. A launcher id like `fresh` (CTO Main's lock is cto-fresh) is not: the hub names that
