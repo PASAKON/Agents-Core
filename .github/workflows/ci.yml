@@ -14,8 +14,15 @@ permissions:
 jobs:
   # 1. The test suite from pytest.ini (evals are --ignored there, so this is
   #    side-effect-free by construction).
-  pytest:
+  #    It runs on 8 machines at once, split by test file (conftest.py,
+  #    PYTEST_SHARD): one machine took 19 min. The job `pytest` below is the one
+  #    result that merge checks read.
+  pytest-shard:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     # tests/test_db_backend_pg.py (15 tests) self-skips without
     # ORG_TEST_DB_URL -- this service + the env var on the pytest step below
     # give it a real Postgres 16 so those tests actually run in CI instead of
@@ -64,7 +71,20 @@ jobs:
           GIT_COMMITTER_NAME: ci
           GIT_COMMITTER_EMAIL: ci@agents.local
           ORG_TEST_DB_URL: postgresql://postgres:postgres@localhost:5432/org_test
+          PYTEST_SHARD: ${{ matrix.shard }}/8
         run: pytest
+
+  pytest:
+    needs: pytest-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard passed
+        env:
+          RESULT: ${{ needs.pytest-shard.result }}
+        run: |
+          echo "shards: $RESULT"
+          test "$RESULT" = success
 
   # 2. gitleaks — mirrors the repo's pre-commit guard
   #    (.git/hooks/pre-commit: `gitleaks protect --staged --redact --no-banner`,
