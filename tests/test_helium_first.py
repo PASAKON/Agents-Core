@@ -17,10 +17,11 @@ def test_plans_yaml_helium_first_order():
     for cls in ("dev_general", "dev_shell", "doc_text", "tests_edit", "analysis", "content_text", "prompt_shell"):
         assert roles[cls][0] == "agy:gemini-helium-medium", cls
         assert data["large_first"][cls] == "agy:gemini-helium-high", cls
-    assert roles["complex"][:2] == ["agy:gemini-helium-xhigh", "agy:gemini-helium-high"]
+    # CEO 2026-12-29 (Q-20261229-1045-8637): Carbon High leads hard work and research.
+    assert roles["complex"][:2] == ["agy:gemini-4-carbon-high", "agy:gemini-helium-xhigh"]
     assert data["small_first"]["dev_general"] == "agy:gemini-helium-medium"
+    assert roles["research"][:2] == ["agy:gemini-4-carbon-high", "agy:claude-sonnet-5-5-high"]
     # Unchanged classes
-    assert roles["research"][0] == "agy:claude-sonnet-5-5-high"
     assert roles["browser_agy"][0] == "agy:gemini-4-hydrogen-medium"
     assert roles["c_level"] == ["claude:opus:xhigh"]
 
