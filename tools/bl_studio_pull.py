@@ -1267,11 +1267,28 @@ def extract_video_analytics_from_raw(raw: dict | list[dict], default_video_id: s
     }
 
 
-def extract_account_overview_from_raw(raw: dict | list[dict]) -> dict:
+def _looks_like_per_video_payload(container: dict, raw: dict) -> bool:
+    per_video_keys = (
+        "video_info",
+        "video_finish_rate_realtime",
+        "video_per_duration_realtime",
+        "video_retention_rate_realtime",
+        "video_traffic_source_percent_realtime",
+    )
+    return any(k in container or k in raw for k in per_video_keys)
+
+
+def extract_account_overview_from_raw(
+    raw: dict | list[dict],
+    *,
+    include_total_views: bool = True,
+) -> dict:
     """Parse an account-level TikTok Studio `aweme/v2/data/insight/` response for the 30d window.
 
     Maps `unique_viewer_num` and `follower_num` (plus `follower_num_history` / `follower_history`
-    and `total_views`) into the account summary dict.
+    and `total_views`) into the account summary dict. Set `include_total_views=False` when calling
+    on a per-video analytics blob so a single clip's `realtime_total_video_views` / `video_views` /
+    `views` never masks the account's 30-day total.
     """
     if isinstance(raw, list):
         if not raw or not all(isinstance(x, dict) for x in raw):
@@ -1337,12 +1354,15 @@ def extract_account_overview_from_raw(raw: dict | list[dict]) -> dict:
     if follower_num is None and followers_end is not None:
         follower_num = followers_end
 
-    total_views = _to_int(
-        _first_present(
-            container,
-            ("total_views", "video_views", "views_total", "play_count_total", "views", "realtime_total_video_views"),
+    if not include_total_views:
+        total_views = None
+    else:
+        view_keys = (
+            ("total_views", "views_total", "play_count_total")
+            if _looks_like_per_video_payload(container, raw)
+            else ("total_views", "video_views", "views_total", "play_count_total", "views", "realtime_total_video_views")
         )
-    )
+        total_views = _to_int(_first_present(container, view_keys))
 
     if (
         followers_start is None
@@ -2216,7 +2236,7 @@ def pull_from_raw_schema_dir(
         if vid:
             analytics_by_vid[vid] = va_parsed
         try:
-            acc_from_va = extract_account_overview_from_raw(va_raw)
+            acc_from_va = extract_account_overview_from_raw(va_raw, include_total_views=False)
             account_overview = merge_account_overview(account_overview, acc_from_va)
         except UnrecognizedResponseShape:
             pass
@@ -2405,7 +2425,7 @@ def run_live_pull(
 
                 # Extract account-level unique_viewer_num & follower_num from insight calls
                 try:
-                    acc_part = extract_account_overview_from_raw(merged_insight)
+                    acc_part = extract_account_overview_from_raw(merged_insight, include_total_views=False)
                     account_overview = merge_account_overview(account_overview, acc_part)
                     if "account_overview" not in saved_samples and (
                         acc_part.get("follower_num") is not None or acc_part.get("unique_viewer_num") is not None
