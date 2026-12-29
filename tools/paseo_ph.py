@@ -707,25 +707,24 @@ def providers() -> dict:
 
 def shadow_providers(
     hosts: tuple[str, ...] = ("mac", "winbox"),
-    families: tuple[str, ...] = ("agy", "codex", "claude"),
+    families: tuple[str, ...] = ("claude", "codex", "agy"),
 ) -> dict[str, dict]:
     """Shared zero-model shadow connector providers for config.json."""
     venv_py = str(ROOT / ".venv/bin/python")
     acp = str(ROOT / "scripts/paseo/shadow-acp.py")
-    fam_labels = {"agy": "AGY", "codex": "Codex", "claude": "Claude"}
+    fam_labels = {"claude": "Claude", "codex": "Codex", "agy": "Antigravity"}
+    host_labels = {"mac": "Mac", "winbox": "Windows"}
     out: dict[str, dict] = {}
     for h in hosts:
-        if h not in ("mac", "winbox"):
+        if h not in host_labels:
             continue
         short = "win" if h == "winbox" else h
-        prefix_label = "Win" if h == "winbox" else "Mac"
-        emoji = "🖥️" if h == "winbox" else "💻"
         for f in families:
             if f not in fam_labels:
                 continue
             out[f"{short}-{f}"] = {
                 "extends": "acp",
-                "label": f"{emoji} {prefix_label} {fam_labels[f]}",
+                "label": f"{fam_labels[f]} \u00b7 {host_labels[h]}",
                 "command": [venv_py, acp, "--host", h, "--family", f],
             }
     return out
@@ -733,7 +732,7 @@ def shadow_providers(
 
 def ensure_shadow_providers(
     hosts: tuple[str, ...] = ("mac", "winbox"),
-    families: tuple[str, ...] = ("agy", "codex", "claude"),
+    families: tuple[str, ...] = ("claude", "codex", "agy"),
     *,
     reload: bool = True,
 ) -> dict[str, dict]:
@@ -741,7 +740,10 @@ def ensure_shadow_providers(
     path = home() / "config.json"
     cfg = json.loads(path.read_text(encoding="utf-8"))
     added = shadow_providers(hosts=hosts, families=families)
-    cfg.setdefault("agents", {}).setdefault("providers", {}).update(added)
+    provs = cfg.setdefault("agents", {}).setdefault("providers", {})
+    for key in added:
+        provs.pop(key, None)
+    provs.update(added)
     tmp = path.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:

@@ -813,11 +813,18 @@ def test_shared_mode_mac_off_returns_jsonrpc_error_and_unbound_never_calls_mac(t
         host="mac", family="agy", transport=offline_transport, emit=emitted.append,
         tabs_dir=tmp_path / "tabs", rooms_dir=tmp_path / "rooms", agent_id="nope",
     )
-    # Unbound session/new succeeds for catalog discovery ONLY (empty configOptions, zero remote calls)
+    # Unbound session/new succeeds for catalog discovery and reports "Mac ไม่ตอบ" instead of empty/Default
     ret_new = srv_unbound.handle_message({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
     assert ret_new is None
     assert emitted[-1]["id"] == 1
-    assert emitted[-1]["result"]["configOptions"] == []
+    assert emitted[-1]["result"]["configOptions"] == [{
+        "id": "model",
+        "category": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": shadow_acp.UNAVAILABLE_MODEL_VALUE,
+        "options": [{"value": shadow_acp.UNAVAILABLE_MODEL_VALUE, "name": "Mac \u0e44\u0e21\u0e48\u0e15\u0e2d\u0e1a"}],
+    }]
     unbound_sid = emitted[-1]["result"]["sessionId"]
     assert calls == []
 
@@ -851,7 +858,14 @@ def test_shared_mode_mac_off_returns_jsonrpc_error_and_unbound_never_calls_mac(t
         "jsonrpc": "2.0", "id": 99, "method": "session/new", "params": {"cwd": str(unlisted_cwd)},
     }) is None
     assert emitted[-1]["id"] == 99
-    assert emitted[-1]["result"]["configOptions"] == []
+    assert emitted[-1]["result"]["configOptions"] == [{
+        "id": "model",
+        "category": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": shadow_acp.UNAVAILABLE_MODEL_VALUE,
+        "options": [{"value": shadow_acp.UNAVAILABLE_MODEL_VALUE, "name": "Mac \u0e44\u0e21\u0e48\u0e15\u0e2d\u0e1a"}],
+    }]
     unlisted_sid = emitted[-1]["result"]["sessionId"]
     assert srv_unlisted.handle_message({
         "jsonrpc": "2.0", "id": 100, "method": "session/load",
@@ -1054,9 +1068,179 @@ def test_unbound_catalog_falls_back_to_the_fixed_rooms_of_that_host(tmp_path, mo
     srv = shadow_acp.ShadowACP(host="mac", family="claude", transport=off, emit=out.append,
                                tabs_dir=tmp_path / "none", rooms_dir=tmp_path / "rooms")
     srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": str(tmp_path)}})
-    assert out[-1]["result"]["configOptions"] == []
+    assert out[-1]["result"]["configOptions"] == [{
+        "id": "model",
+        "category": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": shadow_acp.UNAVAILABLE_MODEL_VALUE,
+        "options": [{"value": shadow_acp.UNAVAILABLE_MODEL_VALUE, "name": "Mac \u0e44\u0e21\u0e48\u0e15\u0e2d\u0e1a"}],
+    }]
     # The list is read only: a prompt from the unbound tab is still not sent anywhere.
     sid = out[-1]["result"]["sessionId"]
     refused = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
                                   "params": {"sessionId": sid, "configId": "model", "value": "x"}})
     assert refused["error"]["code"] == -32602
+
+
+def test_node_dispatch_passes_model_display_name_description_and_effort_labels(monkeypatch):
+    monkeypatch.setattr(nd, "_self_host", lambda: "mac")
+    from tools import paseo_ph
+
+    def fake_run(*args, timeout=10):
+        assert args[:3] == ("provider", "models", "claude")
+        return FakeProc(json.dumps([
+            {
+                "id": "claude-opus-5-5",
+                "model": "Opus 5.5",
+                "description": "Opus 5.5 \u00b7 Previous release",
+                "thinkingOptionIds": ["low", "medium", "high", "xhigh"],
+                "thinkingOptions": [
+                    {"id": "low", "label": "Low"},
+                    {"id": "medium", "label": "Medium"},
+                    {"id": "high", "label": "High"},
+                    {"id": "xhigh", "label": "Extra high"},
+                ],
+            },
+            {
+                "id": "claude-opus-5-6",
+                "name": "Opus 5.6",
+                "thinkingOptionIds": ["high"],
+            },
+        ]))
+
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    models = nd._shadow_provider_models("claude")
+    assert models == [
+        {
+            "id": "claude-opus-5-5",
+            "name": "Opus 5.5",
+            "description": "Opus 5.5 \u00b7 Previous release",
+            "thinking_options": ["low", "medium", "high", "xhigh"],
+            "thinking_labels": {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high"},
+        },
+        {
+            "id": "claude-opus-5-6",
+            "name": "Opus 5.6",
+            "thinking_options": ["high"],
+        },
+    ]
+
+
+def test_humanize_model_id_and_picker_names_order_and_efforts(tmp_path):
+    assert shadow_acp.humanize_model_id("claude-opus-4-8[1m]", "claude") == "Opus 4.8 1M"
+    assert shadow_acp.humanize_model_id("claude-opus-5-5", "claude") == "Opus 5.5"
+    assert shadow_acp.humanize_model_id("claude-opus-5-5", "agy") == "Claude Opus 5.5"
+    assert shadow_acp.humanize_model_id("gpt-6-astra", "codex") == "GPT-6-Astra"
+    assert shadow_acp.humanize_model_id("gemini-neon", "agy") == "Gemini Neon"
+
+    local_claude = [
+        {"id": "claude-sonnet-5-6", "name": "Sonnet 5.6", "description": "Latest Sonnet", "thinking_labels": {"high": "High"}},
+        {"id": "claude-opus-5-6", "name": "Opus 5.6", "description": "Latest Opus", "thinking_labels": {"high": "High", "xhigh": "Extra high"}},
+        {"id": "claude-opus-5-5", "name": "Opus 5.5", "description": "Opus 5.5 \u00b7 Previous release"},
+    ]
+    remote_claude = [
+        # Raw id name=id from remote host, old release placed first, plus unknown legacy and open-room model.
+        {"id": "claude-opus-5-5", "name": "claude-opus-5-5", "thinking_options": ["low", "high"]},
+        {"id": "claude-opus-4-8[1m]", "name": "claude-opus-4-8[1m]", "description": "Legacy model", "thinking_options": ["medium"]},
+        {"id": "claude-opus-5-6", "name": "claude-opus-5-6", "thinking_options": ["high", "xhigh"]},
+        {"id": "claude-sonnet-5-6", "name": "claude-sonnet-5-6", "thinking_options": ["high"]},
+    ]
+    opts = shadow_acp._build_config_options(
+        remote_claude,
+        "claude-opus-4-8[1m]",
+        "medium",
+        family="claude",
+        local_catalog=local_claude,
+    )
+    model_select = opts[0]
+    # Current models follow local main order; Previous release / Legacy move after current ones; open room model stays selected.
+    assert model_select["currentValue"] == "claude-opus-4-8[1m]"
+    assert model_select["options"] == [
+        {"value": "claude-sonnet-5-6", "name": "Sonnet 5.6", "description": "Latest Sonnet"},
+        {"value": "claude-opus-5-6", "name": "Opus 5.6", "description": "Latest Opus"},
+        {"value": "claude-opus-5-5", "name": "Opus 5.5", "description": "Opus 5.5 \u00b7 Previous release"},
+        {"value": "claude-opus-4-8[1m]", "name": "Opus 4.8 1M", "description": "Legacy model"},
+    ]
+    assert opts[1]["options"] == [
+        {"value": "default", "name": "Default"},
+        {"value": "medium", "name": "Medium"},
+    ]
+
+    # Empty remote list on a bound winbox room shows "Windows ไม่ตอบ", not "Default", and rejects selecting it.
+    tabs = tmp_path / "tabs"
+    tabs.mkdir()
+    (tabs / "t_win.json").write_text(json.dumps({"host": "winbox", "room_id": "a1b2c3d4"}), encoding="utf-8")
+    emitted: list[dict] = []
+
+    def empty_win(verb, *args, timeout):
+        if verb == "shadow_read" and args[1] == "__models__":
+            return {"ok": True, "result": {"models": {"agy": []}, "current": {"family": "agy"}}}
+        return {"ok": True, "result": {"messages": [], "cursor": "0", "running": False}}
+
+    srv_win = shadow_acp.ShadowACP(
+        host="winbox",
+        family="agy",
+        room_id="a1b2c3d4",
+        transport=empty_win,
+        emit=emitted.append,
+        tabs_dir=tabs,
+        rooms_dir=tmp_path / "rooms",
+        local_catalog_fn=lambda _f: [],
+    )
+    srv_win.handle_message({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
+    assert emitted[0]["result"]["configOptions"] == [{
+        "id": "model",
+        "category": "model",
+        "name": "Model",
+        "type": "select",
+        "currentValue": shadow_acp.UNAVAILABLE_MODEL_VALUE,
+        "options": [{"value": shadow_acp.UNAVAILABLE_MODEL_VALUE, "name": "Windows \u0e44\u0e21\u0e48\u0e15\u0e2d\u0e1a"}],
+    }]
+    sid = emitted[0]["result"]["sessionId"]
+    refused = srv_win.handle_message({
+        "jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+        "params": {"sessionId": sid, "configId": "model", "value": shadow_acp.UNAVAILABLE_MODEL_VALUE},
+    })
+    assert refused["error"]["code"] == -32602
+
+
+def test_previous_generation_sorted_last_and_local_catalog_caches_failure(monkeypatch):
+    codex_models = [
+        {"id": "gpt-6-astra", "name": "GPT-6-Astra", "description": "Previous generation model for complex coding tasks"},
+        {"id": "gpt-6-luna", "name": "GPT-6-Luna", "description": "Fast daily model"},
+        {"id": "gpt-6.1-terra", "name": "GPT-6.1-Terra", "description": "Balanced model"},
+        {"id": "gpt-6.1-sol", "name": "GPT-6.1-Sol", "description": "Frontier reasoning model"},
+    ]
+    opts = shadow_acp._build_config_options(codex_models, "gpt-6-astra", "default", family="codex", local_catalog=[])
+    assert [o["name"] for o in opts[0]["options"]] == [
+        "GPT-6-Luna",
+        "GPT-6.1-Terra",
+        "GPT-6.1-Sol",
+        "GPT-6-Astra",
+    ]
+    assert opts[0]["currentValue"] == "gpt-6-astra"
+
+    # Failed local catalog lookup is cached for 30s so a slow Paseo does not cost 5s on every open.
+    from tools import paseo_ph
+    shadow_acp._LOCAL_CATALOG_CACHE.clear()
+    now = [100.0]
+    calls = [0]
+
+    def fake_run(*_a, **_kw):
+        calls[0] += 1
+        return None
+
+    monkeypatch.setattr(shadow_acp.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(paseo_ph, "_run", fake_run)
+    try:
+        assert shadow_acp._load_local_catalog("codex") == []
+        assert calls[0] == 1
+        now[0] = 129.9
+        assert shadow_acp._load_local_catalog("codex") == []
+        assert calls[0] == 1
+        now[0] = 130.1
+        assert shadow_acp._load_local_catalog("codex") == []
+        assert calls[0] == 2
+    finally:
+        shadow_acp._LOCAL_CATALOG_CACHE.clear()
