@@ -573,25 +573,198 @@ def test_v1_review1_zoom_direction_amount_and_licensed_remake_profile(tmp_path: 
     assert r_amt["quality_gate"]["gate_passed"] is False
     assert any("motion_amount" in s["failed_checks"] for s in r_amt["visual_diff"]["per_shot"])
 
-    # 3. licensed_remake with different photo & voice passes as MACHINE_OK_NEEDS_EYE_REVIEW (never PASS_SHIP)
+    # 3. licensed_remake with declared text box + matching layer + different photo & voice
+    #    passes as MACHINE_OK_NEEDS_EYE_REVIEW (never PASS_SHIP).
+    import numpy as np
+
+    def _write_rect_layer(layer_dir: Path, rect: tuple[int, int, int, int]) -> Path:
+        sd = layer_dir / "S01"
+        sd.mkdir(parents=True, exist_ok=True)
+        rgba = np.zeros((320, 180, 4), dtype=np.uint8)
+        x, y, rw, rh = rect
+        cv2 = pytest.importorskip("cv2")
+        cv2.rectangle(rgba, (x, y), (x + rw, y + rh), (18, 18, 22, 255), thickness=-1)
+        step = max(5, rw // 14)
+        for lx in range(x + 4, x + rw - 4, step):
+            cv2.rectangle(rgba, (lx, y + 4), (min(x + rw - 2, lx + max(2, step // 2)), y + rh - 4), (245, 245, 245, 255), thickness=-1)
+        cv2.imwrite(str(sd / "text.png"), rgba)
+        return layer_dir
+
+    tb = tmp_path / "lr_boxes.json"
+    bx, by, bw, bh = box_ok
+    tb.write_text(json.dumps({
+        "shots": {"S01": [{"text": "DEMO", "box": [bx / 180.0, by / 320.0, bw / 180.0, bh / 320.0], "hold_s": 1.0}]},
+    }), encoding="utf-8")
+    tl_ok = _write_rect_layer(tmp_path / "tl_ok", box_ok)
+    tl_sm = _write_rect_layer(tmp_path / "tl_sm", (48, 241, 84, 17))
+    tl_sh = _write_rect_layer(tmp_path / "tl_sh", (20, 185, 140, 28))
+
     out_ok = tmp_path / "o_lr_ok"
-    r_ok = vc.compare_videos(orig_z, swap_ok, out_ok, profile="licensed_remake", sample_fps=5.0, write_sheets=False)
+    r_ok = vc.compare_videos(
+        orig_z, swap_ok, out_ok,
+        profile="licensed_remake", text_boxes_json=tb, text_layers_dir=tl_ok, sample_fps=5.0, write_sheets=False,
+    )
     assert r_ok["quality_gate"]["gate_passed"] is True, r_ok["quality_gate"]
     assert r_ok["quality_gate"]["next_action"] == "MACHINE_OK_NEEDS_EYE_REVIEW"
     first_line = (out_ok / "COMPARE-REPORT.md").read_text(encoding="utf-8").splitlines()[0]
     assert "NOT judged by the machine" in first_line
 
     # 4. licensed_remake with 60% size text -> FAIL
-    r_sm = vc.compare_videos(orig_z, swap_small_txt, tmp_path / "o_lr_sm", profile="licensed_remake", sample_fps=5.0, write_sheets=False)
+    r_sm = vc.compare_videos(
+        orig_z, swap_small_txt, tmp_path / "o_lr_sm",
+        profile="licensed_remake", text_boxes_json=tb, text_layers_dir=tl_sm, sample_fps=5.0, write_sheets=False,
+    )
     assert r_sm["quality_gate"]["gate_passed"] is False
     assert r_sm["quality_gate"]["checks"]["text_regions"] is False
 
     # 5. licensed_remake with 15% shifted text -> FAIL
-    r_sh = vc.compare_videos(orig_z, swap_shift_txt, tmp_path / "o_lr_sh", profile="licensed_remake", sample_fps=5.0, write_sheets=False)
+    r_sh = vc.compare_videos(
+        orig_z, swap_shift_txt, tmp_path / "o_lr_sh",
+        profile="licensed_remake", text_boxes_json=tb, text_layers_dir=tl_sh, sample_fps=5.0, write_sheets=False,
+    )
     assert r_sh["quality_gate"]["gate_passed"] is False
     assert r_sh["quality_gate"]["checks"]["text_regions"] is False
 
     # 6. licensed_remake with frozen shot -> FAIL
-    r_fr = vc.compare_videos(orig_z, swap_frozen, tmp_path / "o_lr_fr", profile="licensed_remake", sample_fps=5.0, write_sheets=False)
+    r_fr = vc.compare_videos(
+        orig_z, swap_frozen, tmp_path / "o_lr_fr",
+        profile="licensed_remake", text_boxes_json=tb, text_layers_dir=tl_ok, sample_fps=5.0, write_sheets=False,
+    )
     assert r_fr["quality_gate"]["gate_passed"] is False
     assert r_fr["quality_gate"]["checks"]["motion_not_frozen"] is False
+
+
+# ---------------------------------------------------------------------------
+# VIDEO-283133 V1b: declared text boxes + transparent layer checks (v2.honest.3)
+# ---------------------------------------------------------------------------
+
+def test_v1b_load_text_boxes_json_and_not_measured_without_cv2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import numpy as np
+
+    tb = tmp_path / "boxes.json"
+    tb.write_text(json.dumps({
+        "shots": {
+            "S1": [
+                {"text": "FLY AGAIN", "box": {"x": 0.1, "y": 0.4, "w": 0.8, "h": 0.12}, "hold_s": 1.0},
+                {"text": "Source: Demo", "box": [0.05, 0.9, 0.5, 0.04], "kind": "credit"},
+            ],
+        },
+    }), encoding="utf-8")
+    loaded = vc.vcc.load_text_boxes_json(tb)
+    assert "S01" in loaded and len(loaded["S01"]) == 2
+    assert loaded["S01"][0]["is_credit"] is False and loaded["S01"][0]["hold_s"] == 1.0
+    assert loaded["S01"][1]["is_credit"] is True
+
+    monkeypatch.setattr(vc.vcc, "_import_cv2", lambda: None)
+    res = vc.vcc.check_licensed_text_shot(
+        np.zeros((320, 180), dtype=np.uint8),
+        np.zeros((320, 180, 4), dtype=np.uint8),
+        loaded["S01"],
+    )
+    assert res["status"] == "not_measured" and res["reason"] == "cv2_unavailable"
+
+
+def test_v1b_licensed_text_layer_and_frame_checks():
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    w, h = 360, 640
+    # Two totally different textured backgrounds
+    bg_a = cv2.GaussianBlur((np.random.default_rng(11).random((h, w, 3)) * 255).astype(np.float32), (0, 0), 3)
+    bg_b = cv2.GaussianBlur((np.random.default_rng(22).random((h, w, 3)) * 255).astype(np.float32), (0, 0), 2)
+
+    def _make_layer(text: str, *, pos: tuple[int, int] = (40, 290), scale: float = 1.6, hide_second: bool = False):
+        rgba = np.zeros((h, w, 4), dtype=np.uint8)
+        words = text.split()
+        x = pos[0]
+        for idx, word in enumerate(words):
+            if hide_second and idx == 1:
+                x += int(cv2.getTextSize(word + " ", cv2.FONT_HERSHEY_SIMPLEX, scale, 4)[0][0])
+                continue
+            cv2.putText(rgba, word, (x, pos[1]), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255, 255), 4, cv2.LINE_AA)
+            x += int(cv2.getTextSize(word + " ", cv2.FONT_HERSHEY_SIMPLEX, scale, 4)[0][0])
+        return rgba
+
+    def _comp(bg: np.ndarray, layer: np.ndarray) -> np.ndarray:
+        k = layer[:, :, 3:4].astype(np.float32) / 255.0
+        out = bg * (1.0 - k) + layer[:, :, :3].astype(np.float32) * k
+        return cv2.cvtColor(out.clip(0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    layer_ok = _make_layer("FLY AGAIN")
+    bb = vc.vcc.alpha_bbox_norm(layer_ok)
+    assert bb is not None
+    exp = [{"text": "FLY AGAIN", "box": bb, "is_credit": False}]
+
+    # 1. Same text layer on a different picture -> PASS (0 false alarm)
+    assert vc.vcc.check_licensed_text_shot(_comp(bg_b, layer_ok), layer_ok, exp)["status"] == "ok"
+
+    # 2. Text 25% smaller (scaled around its own box center) -> FAIL
+    cx = (bb[0] + 0.5 * bb[2]) * w
+    cy = (bb[1] + 0.5 * bb[3]) * h
+    layer_sm = cv2.warpAffine(layer_ok, cv2.getRotationMatrix2D((cx, cy), 0.0, 0.75), (w, h))
+    q_sm = vc.vcc.check_licensed_text_shot(_comp(bg_b, layer_sm), layer_sm, exp)
+    assert q_sm["status"] == "missing_text" and "size(" in q_sm["reason"]
+
+    # 3. Credit line 25% smaller (centered) -> size excluded -> PASS
+    exp_cred = [{"text": "Source: SpaceX", "box": bb, "is_credit": True}]
+    assert vc.vcc.check_licensed_text_shot(_comp(bg_b, layer_sm), layer_sm, exp_cred)["status"] == "ok"
+
+    # 4. Text moved 10% (64 px on 640 px) -> FAIL
+    M = np.float32([[1, 0, 0], [0, 1, 64]])
+    layer_sh = cv2.warpAffine(layer_ok, M, (w, h))
+    q_sh = vc.vcc.check_licensed_text_shot(_comp(bg_b, layer_sh), layer_sh, exp)
+    assert q_sh["status"] == "missing_text" and "shifted(" in q_sh["reason"]
+
+    # 5. One word missing from rendered frame while layer_ok has both words -> FAIL
+    layer_missing_word = _make_layer("FLY AGAIN", hide_second=True)
+    q_mw = vc.vcc.check_licensed_text_shot(_comp(bg_b, layer_missing_word), layer_ok, exp)
+    assert q_mw["status"] == "missing_text"
+
+    # 6. Layer has text but no declared box -> not_measured
+    q_nb = vc.vcc.check_licensed_text_shot(_comp(bg_a, layer_ok), layer_ok, [])
+    assert q_nb["status"] == "not_measured" and q_nb["reason"] == "layer_has_text_without_box"
+
+    # 7. Missing layer when box is declared -> missing_text
+    q_ml = vc.vcc.check_licensed_text_shot(_comp(bg_b, np.zeros_like(layer_ok)), None, exp)
+    assert q_ml["status"] == "missing_text"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="ffmpeg required")
+def test_v1b_compare_videos_licensed_remake_requires_boxes_and_draws_sheet(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    orig = tmp_path / "orig.mp4"
+    reb = tmp_path / "reb.mp4"
+    _make_zoom_clip(orig, seed=1, z0=1.00, z1=1.06, duration_s=2.0, text_rect=None, audio_freq=440.0)
+    _make_zoom_clip(reb, seed=2, z0=1.00, z1=1.06, duration_s=2.0, text_rect=None, audio_freq=650.0)
+
+    # Without --text-boxes json -> MUST be not_measured and FAIL!
+    r_no_json = vc.compare_videos(
+        orig, reb, tmp_path / "o_no_json", profile="licensed_remake", sample_fps=5.0, write_sheets=False,
+    )
+    assert r_no_json["gate_version"] == "v2.honest.3"
+    assert r_no_json["quality_gate"]["gate_passed"] is False
+    assert r_no_json["quality_gate"]["checks"]["text_regions"] is False
+    assert r_no_json["quality_gate"]["unmeasured_text_shots"] >= 1
+
+    # With --text-boxes (no text shot) + --text-layers + --draw-boxes -> PASSES & writes sheet!
+    tb = tmp_path / "boxes.json"
+    tb.write_text(json.dumps({"shots": {"S01": []}}), encoding="utf-8")
+    tl = tmp_path / "layers"
+    (tl / "S01").mkdir(parents=True)
+    cv2.imwrite(str(tl / "S01" / "text.png"), np.zeros((320, 180, 4), dtype=np.uint8))
+
+    out_ok = tmp_path / "o_ok"
+    r_ok = vc.compare_videos(
+        orig, reb, out_ok,
+        profile="licensed_remake",
+        text_boxes_json=tb,
+        text_layers_dir=tl,
+        draw_boxes=True,
+        sample_fps=5.0,
+        write_sheets=False,
+    )
+    assert r_ok["quality_gate"]["gate_passed"] is True, r_ok["quality_gate"]
+    assert r_ok["quality_gate"]["next_action"] == "MACHINE_OK_NEEDS_EYE_REVIEW"
+    assert (out_ok / "sheets" / "orig_text_boxes.jpg").is_file()

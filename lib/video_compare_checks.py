@@ -13,10 +13,10 @@ from typing import Any
 
 import numpy as np
 
-GATE_VERSION = "v2.honest.2"
+GATE_VERSION = "v2.honest.3"
 VALID_PROFILES: tuple[str, ...] = ("same_source", "licensed_remake")
 
-# Frozen floors (v2.honest.2, frozen BEFORE running on real clips V14 and #114 R1).
+# Frozen floors (v2.honest.3, tightened licensed_remake text box size to 0.90-1.10 + layer-frame edge >= 0.35).
 FROZEN_FLOORS: dict[str, float] = {
     "visual_similarity_pct": 95.0,
     "cut_match_pct": 80.0,
@@ -34,8 +34,9 @@ FROZEN_FLOORS: dict[str, float] = {
     "motion_scale_min_ratio": 0.50,
     "motion_scale_max_ratio": 1.80,
     "text_box_center_shift_max": 0.08,
-    "text_box_size_min_ratio": 0.75,
-    "text_box_size_max_ratio": 1.33,
+    "text_box_size_min_ratio": 0.90,
+    "text_box_size_max_ratio": 1.10,
+    "text_layer_frame_edge_min_corr": 0.35,
     "waveform_corr": 0.50,
     "lufs_diff_max_abs": 3.0,
     "speech_timing_tol_s": 0.50,
@@ -217,6 +218,314 @@ def detect_text_boxes(
             continue
         boxes.append((bx, by, bw, bh))
     return boxes, "ok"
+
+
+def _norm_shot_key(raw: Any) -> str:
+    s = str(raw or "").strip().upper()
+    if s.startswith("S") and s[1:].isdigit():
+        return f"S{int(s[1:]):02d}"
+    if s.isdigit():
+        return f"S{int(s):02d}"
+    return s
+
+
+def _norm_box(item: Any) -> tuple[float, float, float, float] | None:
+    if isinstance(item, dict):
+        b = item.get("box", item)
+    else:
+        b = item
+    if isinstance(b, dict):
+        try:
+            x, y, w, h = float(b["x"]), float(b["y"]), float(b["w"]), float(b["h"])
+        except (KeyError, TypeError, ValueError):
+            return None
+    elif isinstance(b, (list, tuple)) and len(b) == 4:
+        try:
+            x, y, w, h = (float(v) for v in b)
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+    if not all(math.isfinite(v) for v in (x, y, w, h)) or w <= 0.0 or h <= 0.0:
+        return None
+    return (x, y, w, h)
+
+
+def load_text_boxes_json(path: Path) -> dict[str, list[dict[str, Any]]]:
+    """Load declared per-shot text boxes JSON for licensed_remake (V1b)."""
+    import json
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"text boxes JSON must be an object: {path}")
+    src = raw.get("shots") if isinstance(raw.get("shots"), dict) else raw
+    out: dict[str, list[dict[str, Any]]] = {}
+    for k, val in src.items():
+        sk = _norm_shot_key(k)
+        if not sk:
+            continue
+        items_raw = val.get("texts") if isinstance(val, dict) else val
+        if not isinstance(items_raw, list):
+            continue
+        parsed: list[dict[str, Any]] = []
+        for entry in items_raw:
+            if not isinstance(entry, dict):
+                continue
+            box = _norm_box(entry)
+            if box is None:
+                continue
+            kind = str(entry.get("kind") or entry.get("role") or "text").strip().lower()
+            is_credit = bool(entry.get("is_credit") is True or kind == "credit")
+            hold_raw = entry.get("hold_s")
+            try:
+                hold_s = float(hold_raw) if hold_raw is not None else None
+            except (TypeError, ValueError):
+                hold_s = None
+            parsed.append({
+                "text": str(entry.get("text") or ""),
+                "box": box,
+                "hold_s": hold_s,
+                "is_credit": is_credit,
+            })
+        out[sk] = parsed
+    return out
+
+
+def alpha_bbox_norm(layer_rgba: np.ndarray | None, *, alpha_thresh: int = 16) -> tuple[float, float, float, float] | None:
+    """Return normalized (x, y, w, h) bounding box of visible alpha pixels."""
+    if layer_rgba is None or layer_rgba.ndim != 3 or layer_rgba.shape[2] < 4:
+        return None
+    h, w = layer_rgba.shape[:2]
+    if h == 0 or w == 0:
+        return None
+    ys, xs = np.where(layer_rgba[:, :, 3] > alpha_thresh)
+    if xs.size == 0:
+        return None
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    return (x0 / float(w), y0 / float(h), (x1 - x0) / float(w), (y1 - y0) / float(h))
+
+
+def _layer_word_boxes_px(alpha_u8: np.ndarray, *, alpha_thresh: int = 16) -> list[tuple[int, int, int, int]]:
+    """Find word/token bounding boxes strictly from the transparent layer's alpha channel."""
+    cv2 = _import_cv2()
+    h, w = alpha_u8.shape[:2]
+    mask = (alpha_u8 > alpha_thresh).astype(np.uint8) * 255
+    if cv2 is None or mask.max() == 0:
+        return []
+    kw = max(2, int(round(w * 0.012)))
+    kh = max(2, int(round(h * 0.008)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, kh))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    n_lbl, _lbl, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+    out: list[tuple[int, int, int, int]] = []
+    for i in range(1, n_lbl):
+        bx, by, bw, bh, _area = (int(stats[i, j]) for j in range(5))
+        if bw < 3 or bh < 3:
+            continue
+        out.append((bx, by, bw, bh))
+    return out
+
+
+def _extract_layer_text_bboxes_norm(
+    layer_rgba: np.ndarray,
+    *,
+    expected_count: int,
+    alpha_thresh: int = 16,
+) -> list[tuple[float, float, float, float]]:
+    if expected_count <= 1:
+        bb = alpha_bbox_norm(layer_rgba, alpha_thresh=alpha_thresh)
+        return [bb] if bb is not None else []
+    cv2 = _import_cv2()
+    h, w = layer_rgba.shape[:2]
+    if cv2 is None:
+        bb = alpha_bbox_norm(layer_rgba, alpha_thresh=alpha_thresh)
+        return [bb] if bb is not None else []
+    mask = (layer_rgba[:, :, 3] > alpha_thresh).astype(np.uint8) * 255
+    if mask.max() == 0:
+        return []
+    kw = max(9, int(round(w * 0.07)))
+    kh = max(3, int(round(h * 0.012)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kw, kh))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    n_lbl, _lbl, stats, _ = cv2.connectedComponentsWithStats(closed, connectivity=8)
+    boxes: list[tuple[float, float, float, float]] = []
+    for i in range(1, n_lbl):
+        bx, by, bw, bh, _area = (int(stats[i, j]) for j in range(5))
+        if bw < 4 or bh < 4:
+            continue
+        boxes.append((bx / float(w), by / float(h), bw / float(w), bh / float(h)))
+    if not boxes:
+        bb = alpha_bbox_norm(layer_rgba, alpha_thresh=alpha_thresh)
+        return [bb] if bb is not None else []
+    return boxes
+
+
+def _layer_rgb_gray(layer_rgba: np.ndarray, *, cv2_mod: Any) -> np.ndarray:
+    """Return alpha-weighted grayscale luminance of an RGBA layer (matches composited text strokes)."""
+    rgb_u8 = np.clip(layer_rgba[:, :, :3], 0, 255).astype(np.uint8)
+    gray = cv2_mod.cvtColor(rgb_u8, cv2_mod.COLOR_BGR2GRAY).astype(np.float32)
+    alpha = layer_rgba[:, :, 3].astype(np.float32) / 255.0
+    return gray * alpha
+
+
+def _masked_layer_frame_edge_corr(
+    layer_luma_crop: np.ndarray,
+    alpha_crop: np.ndarray,
+    frame_gray_crop: np.ndarray,
+    *,
+    cv2_mod: Any,
+) -> float:
+    """Edge correlation between layer RGB luminance and rendered frame, masked to visible strokes."""
+    if layer_luma_crop.shape[0] < 3 or layer_luma_crop.shape[1] < 3:
+        return 0.0
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    stroke_mask = cv2_mod.dilate((alpha_crop >= 96.0).astype(np.uint8), k3)[:-1, :-1] > 0
+    le = _edge_mag(layer_luma_crop)
+    fe = _edge_mag(frame_gray_crop)
+    if int(stroke_mask.sum()) >= 16:
+        return safe_pearson(le[stroke_mask], fe[stroke_mask])
+    return safe_pearson(le, fe)
+
+
+def check_licensed_text_shot(
+    frame_gray_or_bgr: np.ndarray,
+    layer_rgba: np.ndarray | None,
+    expected_boxes: list[dict[str, Any]] | None,
+    *,
+    alpha_thresh: int = 16,
+) -> dict[str, Any]:
+    """V1b honest text check for licensed_remake (ZERO auto text detection on frame!).
+
+    Checks:
+      1. Declared box vs rebuild text.png alpha bbox: center <= 0.08, size ratio in [0.90, 1.10]
+         (credit lines are excluded from the size check).
+      2. Rendered frame really shows the layer: masked RGB luminance edge correlation between
+         layer and frame inside the box (and per word blob from alpha) >= 0.35.
+    Missing cv2, missing json/boxes when layer has text -> status='not_measured'.
+    """
+    cv2 = _import_cv2()
+    if cv2 is None:
+        return {"status": "not_measured", "reason": "cv2_unavailable", "missing_count": 0, "issues": []}
+
+    exp = [e for e in (expected_boxes or []) if isinstance(e, dict) and e.get("box") is not None]
+    layer_bb = alpha_bbox_norm(layer_rgba, alpha_thresh=alpha_thresh)
+
+    if layer_bb is not None and not exp:
+        return {
+            "status": "not_measured",
+            "reason": "layer_has_text_without_box",
+            "missing_count": 0,
+            "issues": [],
+        }
+    if not exp:
+        return {"status": "no_text", "reason": None, "missing_count": 0, "issues": []}
+    if layer_rgba is None or layer_bb is None:
+        return {
+            "status": "missing_text",
+            "reason": "text_layer_missing_or_empty",
+            "missing_count": len(exp),
+            "issues": [{"reason": "text_layer_missing_or_empty", "text": e.get("text", "")} for e in exp],
+        }
+
+    if frame_gray_or_bgr.ndim == 3:
+        f_gray = cv2.cvtColor(np.clip(frame_gray_or_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    else:
+        f_gray = frame_gray_or_bgr.astype(np.float32)
+    fh, fw = f_gray.shape[:2]
+
+    # Align layer RGBA cleanly to rendered frame dimensions for masked RGB edge comparison.
+    layer_rs = (
+        cv2.resize(layer_rgba.astype(np.float32), (fw, fh), interpolation=cv2.INTER_AREA)
+        if layer_rgba.shape[:2] != (fh, fw)
+        else layer_rgba.astype(np.float32)
+    )
+    alpha_rs = layer_rs[:, :, 3]
+    alpha_u8 = np.clip(alpha_rs, 0, 255).astype(np.uint8)
+    layer_luma = _layer_rgb_gray(layer_rs, cv2_mod=cv2)
+
+    cand_boxes = _extract_layer_text_bboxes_norm(layer_rgba, expected_count=len(exp), alpha_thresh=alpha_thresh)
+    shift_max = FROZEN_FLOORS["text_box_center_shift_max"]
+    size_min = FROZEN_FLOORS["text_box_size_min_ratio"]
+    size_max = FROZEN_FLOORS["text_box_size_max_ratio"]
+    edge_min = FROZEN_FLOORS["text_layer_frame_edge_min_corr"]
+
+    issues: list[dict[str, Any]] = []
+    used: set[int] = set()
+    for entry in exp:
+        ox, oy, ow, oh = entry["box"]
+        is_credit = bool(entry.get("is_credit", False))
+        ocx, ocy = ox + 0.5 * ow, oy + 0.5 * oh
+        best_j = -1
+        best_dist = 999.0
+        for j, (rx, ry, rw, rh) in enumerate(cand_boxes):
+            if j in used:
+                continue
+            d = math.hypot((rx + 0.5 * rw) - ocx, (ry + 0.5 * rh) - ocy)
+            if d < best_dist:
+                best_dist = d
+                best_j = j
+        if best_j < 0:
+            issues.append({"text": entry.get("text", ""), "reason": "no_matching_alpha_box"})
+            continue
+        used.add(best_j)
+        rx, ry, rw, rh = cand_boxes[best_j]
+        dx = abs((rx + 0.5 * rw) - ocx)
+        dy = abs((ry + 0.5 * rh) - ocy)
+        wr = rw / max(1e-5, ow)
+        hr = rh / max(1e-5, oh)
+
+        box_reasons: list[str] = []
+        if dx > shift_max or dy > shift_max:
+            box_reasons.append(f"shifted(dx={dx:.3f},dy={dy:.3f})")
+        if not is_credit and (wr < size_min or wr > size_max or hr < size_min or hr > size_max):
+            box_reasons.append(f"size(wr={wr:.3f},hr={hr:.3f})")
+
+        # Rendered-frame presence check inside the layer's bbox (masked RGB luminance edge + per word!).
+        px0 = max(0, int(math.floor(rx * fw)) - 2)
+        py0 = max(0, int(math.floor(ry * fh)) - 2)
+        px1 = min(fw, int(math.ceil((rx + rw) * fw)) + 2)
+        py1 = min(fh, int(math.ceil((ry + rh) * fh)) + 2)
+        if (px1 - px0) >= 4 and (py1 - py0) >= 4:
+            a_crop = alpha_rs[py0:py1, px0:px1]
+            l_crop = layer_luma[py0:py1, px0:px1]
+            f_crop = f_gray[py0:py1, px0:px1]
+            whole_ec = _masked_layer_frame_edge_corr(l_crop, a_crop, f_crop, cv2_mod=cv2)
+            if whole_ec < edge_min:
+                box_reasons.append(f"frame_edge_corr={whole_ec:.3f}<{edge_min:.2f}")
+            else:
+                word_boxes = _layer_word_boxes_px(alpha_u8[py0:py1, px0:px1], alpha_thresh=alpha_thresh)
+                meaningful = [wb for wb in word_boxes if wb[2] >= 6 and wb[3] >= 5]
+                if len(meaningful) >= 2:
+                    for (wx, wy, ww, wh) in meaningful:
+                        wx0, wy0 = max(0, wx - 1), max(0, wy - 1)
+                        wx1, wy1 = min(a_crop.shape[1], wx + ww + 1), min(a_crop.shape[0], wy + wh + 1)
+                        if (wx1 - wx0) < 6 or (wy1 - wy0) < 5:
+                            continue
+                        wa = a_crop[wy0:wy1, wx0:wx1]
+                        if int((wa >= 96.0).sum()) < 12:
+                            continue
+                        wec = _masked_layer_frame_edge_corr(
+                            l_crop[wy0:wy1, wx0:wx1], wa, f_crop[wy0:wy1, wx0:wx1], cv2_mod=cv2,
+                        )
+                        if wec < edge_min:
+                            box_reasons.append(f"word_missing(ec={wec:.3f}<{edge_min:.2f})")
+                            break
+        if box_reasons:
+            issues.append({
+                "text": entry.get("text", ""),
+                "reason": ",".join(box_reasons),
+                "orig_box": [round(v, 4) for v in (ox, oy, ow, oh)],
+                "layer_box": [round(v, 4) for v in (rx, ry, rw, rh)],
+            })
+
+    return {
+        "status": "missing_text" if issues else "ok",
+        "reason": issues[0]["reason"] if issues else None,
+        "missing_count": len(issues),
+        "orig_count": len(exp),
+        "issues": issues,
+    }
 
 
 def check_text_regions_frame(

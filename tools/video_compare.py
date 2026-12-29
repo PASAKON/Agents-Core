@@ -303,7 +303,9 @@ def _stream_pair_metrics(
                     prev_r_gray = rg_cut
                 if idx % stride == 0:
                     m, og_full, rg_full = _frame_metrics_full(
-                        ofr, rfr, check_text=(len(per_sample) % 2 == 0), profile=profile,
+                        ofr, rfr,
+                        check_text=(profile == "same_source" and len(per_sample) % 2 == 0),
+                        profile=profile,
                     )
                     m["t_s"] = round(t_s, 3)
                     m["frame_30fps"] = int(round(t_s * 30.0))
@@ -962,6 +964,61 @@ def render_compare_report_md(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _render_orig_text_boxes_sheet(
+    orig_frames: list[np.ndarray],
+    per_shot: list[dict[str, Any]],
+    text_boxes_map: dict[str, list[dict[str, Any]]],
+    out_path: Path,
+    *,
+    tw: int = 216,
+    th: int = 384,
+) -> Path:
+    """Write one eye-inspection sheet showing the original frame with declared text boxes drawn."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    shots = per_shot[:40]
+    fnt = ImageFont.load_default()
+    pad, lbl_h, cols = 8, 22, 4
+    n_rows = max(1, (len(shots) + cols - 1) // cols)
+    canvas = Image.new("RGB", (cols * (tw + pad) + pad, n_rows * (lbl_h + th + pad) + pad), (18, 18, 22))
+    dr = ImageDraw.Draw(canvas)
+    for i, (sh, ofr) in enumerate(zip(shots, orig_frames)):
+        r, c = divmod(i, cols)
+        ox = pad + c * (tw + pad)
+        oy = pad + r * (lbl_h + th + pad)
+        sk = f"S{sh['shot']:02d}"
+        entries = text_boxes_map.get(sk) or []
+        dr.text((ox + 2, oy + 4), f"{sk} ({len(entries)} box)", fill=(255, 225, 110), font=fnt)
+        im = Image.fromarray(ofr)
+        idr = ImageDraw.Draw(im)
+        for e in entries:
+            bx, by, bw, bh = e["box"]
+            col = (80, 220, 255) if e.get("is_credit") else (255, 80, 80)
+            idr.rectangle([int(bx * tw), int(by * th), int((bx + bw) * tw), int((by + bh) * th)], outline=col, width=2)
+            lbl = (e.get("text") or "")[:18]
+            if lbl:
+                idr.text((int(bx * tw) + 2, max(0, int(by * th) - 11)), lbl, fill=col, font=fnt)
+        canvas.paste(im, (ox, oy + lbl_h))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(out_path, quality=85)
+    return out_path
+
+
+def _load_layer_rgba(path: Path) -> np.ndarray | None:
+    if not path.is_file():
+        return None
+    try:
+        import cv2
+
+        cv2.setNumThreads(1)
+        im = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        if im is None or im.ndim != 3 or im.shape[2] < 4:
+            return None
+        return im
+    except Exception:
+        return None
+
+
 def compare_videos(
     orig: Path,
     rebuild: Path,
@@ -982,6 +1039,9 @@ def compare_videos(
     arm: str = "",
     skill_ab_csv: Path | None = None,
     profile: str = "same_source",
+    text_boxes_json: Path | None = None,
+    text_layers_dir: Path | None = None,
+    draw_boxes: bool = False,
 ) -> dict[str, Any]:
     if profile not in vcc.VALID_PROFILES:
         raise ValueError(f"unknown profile {profile!r}; expected one of {vcc.VALID_PROFILES}")
@@ -1042,6 +1102,24 @@ def compare_videos(
     unmeasured_motion_shots = 0
     missing_text_shots = 0
     unmeasured_text_shots = 0
+    # V1b: for licensed_remake, never auto-detect text; read declared --text-boxes and --text-layers.
+    text_boxes_map: dict[str, list[dict[str, Any]]] | None = None
+    if profile == "licensed_remake" and text_boxes_json is not None and text_boxes_json.is_file():
+        text_boxes_map = vcc.load_text_boxes_json(text_boxes_json)
+    shot_hold_ts: list[float] = []
+    for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
+        sk = f"S{idx:02d}"
+        entries = (text_boxes_map or {}).get(sk) or []
+        hold_vals = [e["hold_s"] for e in entries if e.get("hold_s") is not None]
+        default_mid = 0.5 * (s0 + s1)
+        shot_hold_ts.append(max(0.0, min(max(0.0, dur - 0.03), float(hold_vals[0]) if hold_vals else default_mid)))
+    licensed_reb_hold_frames: list[np.ndarray] | None = None
+    if profile == "licensed_remake" and text_boxes_map is not None and text_layers_dir is not None and text_layers_dir.is_dir():
+        try:
+            licensed_reb_hold_frames = _read_sampled_frames(rebuild, shot_hold_ts, 360, 640)
+        except Exception:
+            licensed_reb_hold_frames = None
+
     for idx, (s0, s1) in enumerate(zip(bounds, bounds[1:]), start=1):
         idxs = [k for k, x in enumerate(per_sample) if s0 <= x["t_s"] < s1]
         grp = [per_sample[k] for k in idxs]
@@ -1073,21 +1151,37 @@ def compare_videos(
             mot_ts, mot_o, mot_r = _read_shot_window_grays(orig, rebuild, s0, s1, stream_fps=stream_fps)
         mot = vcc.evaluate_shot_motion(mot_ts, mot_o, mot_r)
 
-        # Persistent text region check (ignore 1-frame transition flashes; not_measured fails).
-        text_checked = [x for x in grp if x.get("text_status") is not None]
-        if not text_checked or any(x.get("text_status") == "not_measured" for x in text_checked):
-            text_status = "not_measured"
-            text_orig_frames = 0
-            text_miss_frames = 0
-        else:
-            text_orig_frames = sum(1 for x in text_checked if (x["text_orig_boxes"] or 0) > 0)
-            text_miss_frames = sum(1 for x in text_checked if (x["text_missing_boxes"] or 0) > 0)
-            if text_orig_frames == 0:
-                text_status = "no_text"
-            elif text_miss_frames >= 2 or (len(text_checked) <= 2 and text_orig_frames == len(text_checked) and text_miss_frames >= 1):
-                text_status = "missing_text"
+        text_issues: list[dict[str, Any]] = []
+        if profile == "licensed_remake":
+            sk = f"S{idx:02d}"
+            if text_boxes_map is None or text_layers_dir is None or not text_layers_dir.is_dir() or licensed_reb_hold_frames is None:
+                text_status = "not_measured"
+                text_orig_frames = 0
+                text_miss_frames = 0
             else:
-                text_status = "ok"
+                layer_rgba = _load_layer_rgba(text_layers_dir / sk / "text.png")
+                exp_boxes = text_boxes_map.get(sk) or []
+                tr = vcc.check_licensed_text_shot(licensed_reb_hold_frames[idx - 1], layer_rgba, exp_boxes)
+                text_status = str(tr["status"])
+                text_orig_frames = len(exp_boxes)
+                text_miss_frames = int(tr.get("missing_count") or 0)
+                text_issues = list(tr.get("issues") or [])
+        else:
+            # Persistent text region check (same_source only; ignore 1-frame transition flashes).
+            text_checked = [x for x in grp if x.get("text_status") is not None]
+            if not text_checked or any(x.get("text_status") == "not_measured" for x in text_checked):
+                text_status = "not_measured"
+                text_orig_frames = 0
+                text_miss_frames = 0
+            else:
+                text_orig_frames = sum(1 for x in text_checked if (x["text_orig_boxes"] or 0) > 0)
+                text_miss_frames = sum(1 for x in text_checked if (x["text_missing_boxes"] or 0) > 0)
+                if text_orig_frames == 0:
+                    text_status = "no_text"
+                elif text_miss_frames >= 2 or (len(text_checked) <= 2 and text_orig_frames == len(text_checked) and text_miss_frames >= 1):
+                    text_status = "missing_text"
+                else:
+                    text_status = "ok"
 
         failed_checks: list[str] = []
         if profile == "same_source" and c_tiles_mean > 0 and (
@@ -1143,6 +1237,7 @@ def compare_videos(
             "text_status": text_status,
             "text_frames_with_orig": text_orig_frames,
             "text_frames_missing": text_miss_frames,
+            "text_issues": text_issues,
             "failed_checks": failed_checks,
             "shot_passed": not failed_checks,
         })
@@ -1217,6 +1312,14 @@ def compare_videos(
         ov = _render_overview_sheet(o_ov, r_ov, ov_shots, mids, sheets_dir / "side_by_side_overview.jpg")
         ws = _render_worst_strips_sheet(o_st, r_st, wm_list, strip_ts, slices, offsets, sheets_dir / "worst_moments_strips.jpg")
         sheets_written = {"overview": str(ov), "worst_strips": str(ws)}
+
+    if draw_boxes and text_boxes_map is not None:
+        sheets_dir = out_dir / "sheets"
+        ov_shots = per_shot[:40]
+        box_ts = shot_hold_ts[: len(ov_shots)]
+        o_bx = _read_sampled_frames(orig, box_ts, 216, 384)
+        bx_path = _render_orig_text_boxes_sheet(o_bx, ov_shots, text_boxes_map, sheets_dir / "orig_text_boxes.jpg")
+        sheets_written["orig_text_boxes"] = str(bx_path)
 
     up_mean = float(np.mean([x["upper_diff"] for x in per_sample]))
     md_mean = float(np.mean([x["middle_diff"] for x in per_sample]))
@@ -1328,6 +1431,12 @@ def _cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--skill-ab-csv", type=Path, default=None)
     ap.add_argument("--profile", choices=vcc.VALID_PROFILES, default="same_source",
                     help="Comparison profile: same_source (default) or licensed_remake")
+    ap.add_argument("--text-boxes", type=Path, default=None,
+                    help="Declared per-shot original text boxes JSON (required for licensed_remake)")
+    ap.add_argument("--text-layers", type=Path, default=None,
+                    help="Rebuild text layers folder containing S##/text.png (required for licensed_remake)")
+    ap.add_argument("--draw-boxes", action="store_true",
+                    help="Write sheets/orig_text_boxes.jpg with declared boxes drawn on original frames")
     args = ap.parse_args(argv)
     rep = compare_videos(
         args.orig, args.rebuild, args.out,
@@ -1346,6 +1455,9 @@ def _cli(argv: list[str] | None = None) -> int:
         arm=args.arm,
         skill_ab_csv=args.skill_ab_csv,
         profile=args.profile,
+        text_boxes_json=args.text_boxes,
+        text_layers_dir=args.text_layers,
+        draw_boxes=bool(args.draw_boxes),
     )
     print(json.dumps({
         "gate_version": rep["gate_version"],
