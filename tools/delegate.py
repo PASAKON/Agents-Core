@@ -29,7 +29,7 @@ from lib import router as host_router
 from lib.config import (
     display_for, get_project, host as get_host,
     project_path_for_host, role as get_role,
-    self_host, terminal_window, worker_head,
+    self_host, terminal_window, worker_head, worker_lane,
     worker_session_name as get_worker_session_name,
 )
 from lib.notify import info, success, error, warn
@@ -1511,7 +1511,8 @@ async def _spawn_remote(task: dict, host_name: str, *,
     # than recomputed in PowerShell.
     session_name = get_worker_session_name(host_name, role_name, task_id,
                                            task.get("title") or "",
-                                           head=worker_head(task), model=model)
+                                           head=worker_head(task), model=model,
+                                           lane=worker_lane(task))
 
     if os_name == "windows":
         # The command below crosses winbox's cmd.exe, which ignores _ps_quote's
@@ -1520,7 +1521,8 @@ async def _spawn_remote(task: dict, host_name: str, *,
         session_name = get_worker_session_name(
             host_name, role_name, task_id,
             session_names.windows_safe(task.get("title") or "", session_names.WORKER_JOB_MAX),
-            head=session_names.windows_safe(worker_head(task)), model=model)
+            head=session_names.windows_safe(worker_head(task)), model=model,
+            lane=worker_lane(task))
         remote_task_file = f"{host_cfg['agents_root']}\\.task-{task_id}.md"
         remote_ps1 = f"{host_cfg['agents_root']}\\spawn-worker.ps1"
         _check_windows_spawn_values({

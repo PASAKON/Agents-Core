@@ -43,8 +43,38 @@ WORKER_SHORT = {
     "project_manager": "PM", "capture_operator": "Capture",
 }
 SHORT_TO_ROLE = {v: k for k, v in WORKER_SHORT.items()}
+# CEO ruling 2026-12-29 (ORG-283133 §4f): full English 1-2 word capitalized role names
+# for worker tabs ("DevOps" kept; never Dev/Edit/Ops/PM or a model letter).
+WORKER_FULL_ROLE = {
+    "developer": "Developer",
+    "tester": "Tester",
+    "web_designer": "Web Designer",
+    "browser_operator": "Browser Operator",
+    "video_editor": "Video Editor",
+    "devops_engineer": "DevOps Engineer",
+    "security_engineer": "Security Engineer",
+    "data_analyst": "Data Analyst",
+    "researcher": "Researcher",
+    "prompt_engineer": "Prompt Engineer",
+    "ads_manager": "Ads Manager",
+    "content_strategist": "Content Strategist",
+    "script_writer": "Script Writer",
+    "probe": "Probe",
+    "care": "Customer Care",
+    "project_manager": "Project Manager",
+    "capture_operator": "Capture Operator",
+}
+FULL_ROLE_TO_ROLE = {v: k for k, v in WORKER_FULL_ROLE.items()}
+POSITION_TO_WORKER_ROLE = {
+    "Dev": "developer",
+    "Editor": "video_editor",
+    "Researcher": "researcher",
+    "Support": "developer",
+    "Ops": "devops_engineer",
+}
 WORKER_JOB_MAX = 40       # callers cut a free-text title this far before windows_safe(); fit() does the rest
-NAME_BODY_MAX = 32        # a NEW worker or Watch name, after the host emoji; the "…" of a cut counts
+NAME_BODY_MAX = 32        # legacy compact worker / Watch cap, after the host emoji; the "…" of a cut counts
+WINDOWS_NAME_MAX = 120    # matches node_dispatch._PS_SESSION_NAME_RE {1,120}
 HEAD_MAX = 10
 # The "<Head>" of a worker's name: a Project Head's project, shortened (CEO 2026-10-15).
 # lib.config.head_short() reads `short:` in config/projects.yaml first.
@@ -110,8 +140,20 @@ def ph_position(projects) -> str:
         if pos:
             return pos
     return "PH"
-# worker: compact "Dev·S#49b Org: job" / "Dev.S#49b …" on Windows / "Dev#49b Org: job" when the model is
-# not Opus, Sonnet or Haiku; old "Dev#49b - Org: job" (no model letter, the rest starts "- ").
+# New CEO 2026-12-29 worker title shape (ORG-283133 §4f):
+#   "{Full Role}#{id3} ({CXO}) - {Work Name}"
+#   "Project Manager #{id3} ({CXO}) - {Work Name}"   (space before '#' for PM only)
+_NON_PM_ROLES_ALT = "|".join(
+    re.escape(v) for k, v in sorted(WORKER_FULL_ROLE.items(), key=lambda kv: len(kv[1]), reverse=True)
+    if k != "project_manager"
+)
+WORKER_TITLE_RE = re.compile(
+    rf"^[\W_]*(?:(?P<pm_role>Project Manager) #|(?P<full_role>{_NON_PM_ROLES_ALT})#)"
+    r"(?P<id3>[0-9a-f]{3})(?: \((?P<lane>C[A-Z]O|COS)\))?(?: - (?P<work>.*))?$"
+)
+PM_LEGACY_RE = re.compile(r"^[\W_]*PM \((?:[^\w\s():]+: )?Project Manager\)$")
+# Legacy worker shapes: compact "Dev·S#49b Org: job" / "Dev.S#49b …" / "Dev#49b Org: job";
+# old "Dev#49b - Org: job" (no model letter, the rest starts "- ").
 WORKER_NAME_RE = re.compile(
     r"^[\W_]*(?P<short>[A-Z][A-Za-z]{1,9})(?:(?P<sep>[·.])(?P<model>[OSH]))?"
     r"#(?P<id3>[0-9a-f]{3})(?: (?P<rest>.*))?$")
@@ -228,17 +270,89 @@ def ph_session_name(sid: str, lane: str, projects, host: str | None = None,
     return host_prefix(host) + f"{pos}#{short_id(sid)} ({lane.upper()}){' - ' + names if names else ''}"
 
 
-def worker_name(short: str, task_id: str, head: str, job: str, model: str = "",
-                windows: bool = False) -> str:
-    """"<Short>·<M>#<id3> <Head>: <job>"; no head gives "<Short>·<M>#<id3> <job>", no job
-    "<Short>·<M>#<id3> <Head>". `model` is a model id or its letter; one that is not Opus,
-    Sonnet or Haiku leaves the letter out. `windows` writes "." for "·" and "..." for "…".
-    At most NAME_BODY_MAX characters."""
-    letter = model_letter(model)
-    head, job = head_short(head), (job or "").strip()
-    tail = f"{head}: {job}" if head and job else (head or job)
-    base = f"{short}{('.' if windows else _DOT) + letter if letter else ''}#{short_id(task_id)}"
-    return fit(f"{base} {tail}" if tail else base, ascii_only=windows)
+def cxo_display(lane: str | None) -> str:
+    """Display label for a sponsoring CXO lane ('coo'/'cos' -> 'COS', any c[a-z]o -> upper, else '')."""
+    raw = str(lane or "").strip().lower()
+    if raw in ("coo", "cos"):
+        return "COS"
+    if re.fullmatch(r"c[a-z]o", raw):
+        return raw.upper()
+    return ""
+
+
+def _resolve_role_key(role_or_short: str) -> str:
+    raw = str(role_or_short or "").strip()
+    if raw in WORKER_FULL_ROLE:
+        return raw
+    if raw in SHORT_TO_ROLE:
+        return SHORT_TO_ROLE[raw]
+    if raw in FULL_ROLE_TO_ROLE:
+        return FULL_ROLE_TO_ROLE[raw]
+    return raw.lower().replace(" ", "_")
+
+
+def full_role_name(role_or_short: str) -> str:
+    """Canonical 1-2 word capitalized full English role name (keeps 'DevOps')."""
+    key = _resolve_role_key(role_or_short)
+    if key in WORKER_FULL_ROLE:
+        return WORKER_FULL_ROLE[key]
+    words = re.sub(r"[_-]+", " ", str(role_or_short or "")).split()
+    out = ["DevOps" if w.lower() == "devops" else w.capitalize() for w in words[:2]]
+    return " ".join(out) or "Worker"
+
+
+def worker_role_for_position(position: str | None) -> str:
+    """Map a drawer-tab position word (PH_POSITIONS value) to a worker role key."""
+    return POSITION_TO_WORKER_ROLE.get((position or "").strip(), "developer")
+
+
+def worker_name(
+    role: str,
+    task_id: str,
+    lane: str = "",
+    work_name: str = "",
+    *,
+    host: str | None = None,
+    windows: bool = False,
+    max_body: int | None = None,
+) -> str:
+    """Build the CEO 2026-12-29 worker display name (ORG-283133 §4f):
+
+      "{Full Role}#{id3} ({CXO}) - {Work Name}"
+      "Project Manager #{id3} ({CXO}) - {Work Name}"   (space before '#' for project_manager)
+
+    - Never emits short role words (Dev, Edit, Ops, PM) or model letters.
+    - Stored lane key 'coo' renders as 'COS'.
+    - When `max_body` (or WINDOWS_NAME_MAX when `windows=True`) is hit, only the visible
+      work name is cut; role, id3, and lane are never cut.
+    - `windows=True` omits host emoji, applies windows_safe() to work_name, and cuts with "...".
+    """
+    role_key = _resolve_role_key(role)
+    full_role = full_role_name(role_key)
+    sep = " #" if role_key == "project_manager" else "#"
+    id3 = short_id(task_id).lower()
+    cxo = cxo_display(lane)
+    head = f"{full_role}{sep}{id3}" + (f" ({cxo})" if cxo else "")
+
+    clean_work = " ".join(str(work_name or "").split())
+    if windows:
+        clean_work = windows_safe(clean_work)
+    mark = "..." if windows else "…"
+    limit = WINDOWS_NAME_MAX if (windows and max_body is None) else max_body
+
+    if clean_work:
+        sep_work = " - "
+        if limit is not None and len(head) + len(sep_work) + len(clean_work) > limit:
+            budget = limit - len(head) - len(sep_work)
+            if budget > len(mark):
+                clean_work = clean_work[:budget - len(mark)].rstrip() + mark
+            else:
+                clean_work = ""
+        body = f"{head}{sep_work}{clean_work}" if clean_work else head
+    else:
+        body = head
+
+    return body if windows else host_prefix(host) + body
 
 
 def watch_name(n: int, light: str, host: str | None = None) -> str:
@@ -263,19 +377,79 @@ def split_name(name: str) -> tuple[str, str, str]:
     return lead, (m.group(1) if m else ""), (rest[m.end():] if m else rest)
 
 
-def parse_short(name: str) -> tuple[str, str] | None:
-    """(role, id3) from a PH, worker, C-level or Watch name in any shape, else None. A
-    worker's short word must be one of WORKER_SHORT's, so "PH#…" and look-alikes never read
-    as one. A name with no id (the COO's, the C-level "CTO (Kavin)") gives an empty id3:
-    tools/live_sessions takes those ids from the record instead. The long machine form
-    ("MAC CTO #671f688f (topic)") gives the first 3 hex of its id."""
-    body = split_name(name)[2]
-    m = match_ph_name(body)
+def parse_worker_name(name: str) -> dict | None:
+    """Parse a worker display name in the 2026-12-29 title shape or any legacy shape.
+
+    Returns a dict with keys: shape ('title'|'compact'|'legacy'), role, full_role, id3,
+    lane (canonical lowercase, 'coo' for 'COS', else ''), lane_display, work_name,
+    host_emoji (and model/sep for compact/legacy matches); or None if not a worker name.
+    """
+    _lead, host_emoji, body = split_name(name)
+    m = WORKER_TITLE_RE.match(body)
     if m:
-        return "project_head", m.group("id3")
+        full_role = m.group("pm_role") or m.group("full_role")
+        role_key = FULL_ROLE_TO_ROLE[full_role]
+        lane_disp = m.group("lane") or ""
+        lane_norm = "coo" if lane_disp == "COS" else lane_disp.lower()
+        return {
+            "shape": "title",
+            "role": role_key,
+            "full_role": full_role,
+            "id3": m.group("id3"),
+            "lane": lane_norm,
+            "lane_display": lane_disp,
+            "work_name": (m.group("work") or "").strip(),
+            "host_emoji": host_emoji,
+        }
+    if PM_LEGACY_RE.match(body):
+        return {
+            "shape": "legacy",
+            "role": "project_manager",
+            "full_role": WORKER_FULL_ROLE["project_manager"],
+            "id3": "",
+            "lane": "coo",
+            "lane_display": "COS",
+            "work_name": "Project Monitor",
+            "host_emoji": host_emoji,
+        }
     m = WORKER_NAME_RE.match(body)
     if m and m.group("short") in SHORT_TO_ROLE:
-        return SHORT_TO_ROLE[m.group("short")], m.group("id3")
+        role_key = SHORT_TO_ROLE[m.group("short")]
+        rest = m.group("rest") or ""
+        is_old = rest.startswith("- ")
+        return {
+            "shape": "legacy" if is_old else "compact",
+            "role": role_key,
+            "full_role": WORKER_FULL_ROLE[role_key],
+            "id3": m.group("id3"),
+            "lane": "",
+            "lane_display": "",
+            "work_name": rest[2:].strip() if is_old else rest.strip(),
+            "model": m.group("model") or "",
+            "sep": m.group("sep") or "",
+            "host_emoji": host_emoji,
+        }
+    return None
+
+
+def parse_short(name: str) -> tuple[str, str] | None:
+    """(role, id3) from a PH, worker, C-level or Watch name in any shape, else None. A
+    worker's role word must be one of WORKER_FULL_ROLE's or WORKER_SHORT's, so look-alikes
+    never read as one. A name with no id (the COO's, the C-level "CTO (Kavin)", legacy PM)
+    gives an empty id3: tools/live_sessions takes those ids from the record instead. The long
+    machine form ("MAC CTO #671f688f (topic)") gives the first 3 hex of its id."""
+    body = split_name(name)[2]
+    m = PH_NAME_RE.match(body)
+    if m:
+        return "project_head", m.group("id3")
+    w = parse_worker_name(name)
+    if w and w["shape"] == "title":
+        return w["role"], w["id3"]
+    m = PH_POS_NAME_RE.match(body)
+    if m:
+        return "project_head", m.group("id3")
+    if w:
+        return w["role"], w["id3"]
     m = _WATCH_RE.match(body)
     if m:
         return "watch", m.group("id3") or ""
@@ -323,13 +497,27 @@ def rule_problem(name: str, role: str, sid: str, host: str | None,
             return f"{pos}#{pm.group('id3')} is not this session (#{sid[:3]})"
         return None
     if is_worker:
+        pw = parse_worker_name(name)
+        id_want = short_id(sid).lower() if sid else ""
+        if pw and pw["shape"] == "title":
+            if pw["role"] != role:
+                sep_hint = " #" if role == "project_manager" else "#"
+                return f'not "{WORKER_FULL_ROLE[role]}{sep_hint}<id3> (<CXO>) - <Work Name>"'
+            if id_want and pw["id3"] != id_want:
+                return f"{pw['full_role']}#{pw['id3']} is not this session (#{id_want})"
+            if windows and len(body) > WINDOWS_NAME_MAX:
+                return f"body is {len(body)} characters (max {WINDOWS_NAME_MAX})"
+            return None
+        if pw and pw["shape"] == "legacy" and role == "project_manager" and not pw["id3"]:
+            return None
         wm = WORKER_NAME_RE.match(body)
         sep = "." if windows else _DOT
         if (not wm or wm.group("short") != WORKER_SHORT[role]
                 or (wm.group("sep") and wm.group("sep") != sep)):
-            return f'not "{WORKER_SHORT[role]}{sep}<O|S|H>#<id3> <Head>: <job>"'
-        if sid and wm.group("id3") != sid[:3]:
-            return f"{wm.group('short')}#{wm.group('id3')} is not this session (#{sid[:3]})"
+            sep_hint = " #" if role == "project_manager" else "#"
+            return f'not "{WORKER_FULL_ROLE[role]}{sep_hint}<id3> (<CXO>) - <Work Name>"'
+        if id_want and wm.group("id3") != id_want:
+            return f"{wm.group('short')}#{wm.group('id3')} is not this session (#{id_want})"
         old = (wm.group("rest") or "").startswith("- ")
         if not old and len(body) > NAME_BODY_MAX:
             return f"body is {len(body)} characters (max {NAME_BODY_MAX})"

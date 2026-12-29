@@ -384,3 +384,11 @@ def test_pm_own_updates_do_not_trigger_30m_loop_and_failed_wake_keeps_last_wake_
         assert res_wake_fail["action"] == "wake_failed"
         assert res_wake_fail["llm_woken"] is False
         assert pm_watch.read_watch_state(reg)["last_wake_at"] == prev_wake
+
+
+def test_pm_title_matches_ruling_and_finds_legacy_tab() -> None:
+    sid = "95501234"
+    assert pm_watch.pm_title(sid) == "🌐 Project Manager #955 (COS) - Project Monitor"
+    assert pm_watch.PM_TITLE == pm_watch.pm_title(pm_watch._pm_sid())
+    legacy = {"id": "old-pm", "workspaceId": "ws-cos", "title": pm_watch.LEGACY_PM_TITLE}
+    assert pm_watch._find_live_pm_agent([legacy], "ws-cos") is legacy

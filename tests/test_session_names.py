@@ -114,6 +114,8 @@ def test_parse_short(name, expect):
 
 def test_worker_head_reads_the_ph_project_else_the_c_level(tmp_path):
     (tmp_path / "project_head-7cf528f0.project").write_text("OrgRestructure\n", encoding="utf-8")
+    (tmp_path / "project_head-7cf528f0.spawned_by").write_text("cxo:cto:c93d9ff5\n", encoding="utf-8")
+    (tmp_path / "project_head-36c49776.spawned_by").write_text("cxo:coo:fde4c4ca\n", encoding="utf-8")
     (tmp_path / "project_head-0000000b.project").write_text("bad; rm -rf\n", encoding="utf-8")
     head = config.worker_head
     assert head({"owner_role": "project_head", "owner_cto": "7cf528f0"}, tmp_path) == "OrgRestructure"
@@ -122,6 +124,12 @@ def test_worker_head_reads_the_ph_project_else_the_c_level(tmp_path):
     assert head({"owner_role": "project_head", "owner_cto": "../../x"}, tmp_path) == ""
     assert head({"owner_role": "cmo", "owner_cto": "ef04792e"}, tmp_path) == "CMO"
     assert head({}, tmp_path) == ""
+    # Sponsoring CXO lane resolves through PH's .spawned_by, mapping coo -> COS.
+    assert config.worker_lane({"owner_role": "project_head", "owner_cto": "7cf528f0"}, tmp_path) == "CTO"
+    assert config.worker_lane({"owner_role": "project_head", "owner_cto": "36c49776"}, tmp_path) == "COS"
+    assert config.worker_lane({"owner_role": "coo", "owner_cto": "fde4c4ca"}, tmp_path) == "COS"
+    assert config.worker_lane({"owner_role": "cmo", "owner_cto": "ef04792e"}, tmp_path) == "CMO"
+    assert config.worker_lane({"owner_role": "project_head", "owner_cto": "0000000a"}, tmp_path) == ""
 
 
 def test_a_worker_name_passes_the_windows_launcher_pattern():
@@ -173,17 +181,17 @@ def test_writers_put_the_right_emoji_and_none_for_an_unknown_host():
         "PH#f35 (CTO) - CookieRun"
     assert sn.with_host("winbox", CONTABO + " CTO (\U0001F468\u200d\U0001F4BB: Kavin)") == WINBOX + " CTO (\U0001F468\u200d\U0001F4BB: Kavin)"
     assert config.worker_session_name("contabo", "developer", "task-afe57b21", "x",
-                                      head="OrgRestructure") == CONTABO + " Dev·S#afe Org: x"
-    assert config.worker_session_name("nowhere", "developer", "task-afe57b21", "x") == "Dev.S#afe x"   # unknown: ASCII, no emoji
+                                      lane="cto") == CONTABO + " Developer#afe (CTO) - x"
+    assert config.worker_session_name("nowhere", "developer", "task-afe57b21", "x") == "Developer#afe - x"   # unknown: ASCII, no emoji
 
 
 def test_a_windows_worker_name_has_no_emoji_and_still_passes_the_ascii_pattern():
     # winbox spawns cross cmd.exe (tools/delegate.py) and node_dispatch's ASCII-only
     # pattern; neither is widened for the emoji (M8's fullmatch stays as it was).
     name = config.worker_session_name("winbox", "browser_operator", "task-4a59a1a4",
-                                      "SHOOT the teaser", head="MimiPage")
-    assert name == "Browser.S#4a5 Mimi: SHOOT the..."      # "." for "·", "..." for "…": ASCII only, 32 characters
-    assert name.isascii() and len(name) == 32
+                                      "SHOOT the teaser", lane="cmo")
+    assert name == "Browser Operator#4a5 (CMO) - SHOOT the teaser"
+    assert name.isascii() and len(name) <= sn.WINDOWS_NAME_MAX
     assert node_dispatch._PS_SESSION_NAME_RE.fullmatch(name)
     assert not node_dispatch._PS_SESSION_NAME_RE.fullmatch(WINBOX + " " + name)
 
@@ -239,7 +247,7 @@ def test_the_cli_prints_only_a_known_hosts_emoji():
     (WINBOX + " Browser.S#4a5 M: x", "browser_operator", "4a59a1a4", "winbox", None,
      "a host emoji where none belongs"),
     (CONTABO + " Test#afe - x", "developer", "afe57b21", "contabo", None,
-     'not "Dev·<O|S|H>#<id3> <Head>: <job>"'),
+     'not "Developer#<id3> (<CXO>) - <Work Name>"'),
     (CONTABO + " Dev·S#afe Org: " + "x" * 30, "developer", "afe57b21", "contabo", None,
      "body is 45 characters (max 32)"),                                  # a new worker name is cut ...
     (CONTABO + " Dev#afe - OrgRestructure: " + "x" * 60, "developer", "afe57b21", "contabo", None, None),  # ... an old one is not
@@ -284,17 +292,24 @@ def body(name: str) -> str:
     (lambda: sn.clevel_name("cfo", "", "contabo"), f"{CONTABO} CFO"),
     (lambda: sn.clevel_name("cto", "Kavin"), "CTO (\U0001F468\u200d\U0001F4BB: Kavin)"),
     (lambda: sn.ph_session_name("7cf528f0", "cto", "OrgRestructure", "contabo"), f"{CONTABO} PH#7cf (CTO) - OrgRestructure"),
-    (lambda: sn.worker_name("Dev", "task-49b1d2e3", "OrgRestructure", "sparse worktrees", "claude-sonnet-5-5"),
-     f"Dev{DOT}S#49b Org: sparse worktrees"),
-    (lambda: sn.worker_name("Sec", "task-afe57b21", "SpendGuard", "audit", "claude-opus-5-5[1m]"),
-     f"Sec{DOT}O#afe Spend: audit"),
-    (lambda: sn.worker_name("Res", "afe57b21", "CTO", "x", "claude-haiku-4-5-20251001"), f"Res{DOT}H#afe CTO: x"),
-    (lambda: sn.worker_name("Dev", "afe57b21", "CTO", "x", "glm-5.2"), "Dev#afe CTO: x"),   # no letter for another model
-    (lambda: sn.worker_name("Dev", "afe57b21", "", "just a job", "S"), f"Dev{DOT}S#afe just a job"),
-    (lambda: sn.worker_name("Dev", "afe57b21", "BlackLiquidity", "", "S"), f"Dev{DOT}S#afe BlackLiq"),
-    (lambda: sn.worker_name("Dev", "afe57b21", "MimiPage", "x", "claude-sonnet-5-5", windows=True), "Dev.S#afe Mimi: x"),
-    (lambda: sn.worker_name("Dev", "task-49b1d2e3", "OrgRestructure", "sparse worktrees", "S", windows=True),
-     "Dev.S#49b Org: sparse worktrees"),
+    (lambda: sn.worker_name("developer", "42d94121", "cto", "ORG Watchdog"),
+     "Developer#42d (CTO) - ORG Watchdog"),
+    (lambda: sn.worker_name("video_editor", "998abc12", "cmo", "BlackLiquidity"),
+     "Video Editor#998 (CMO) - BlackLiquidity"),
+    (lambda: sn.worker_name("capture_operator", "a1234567", "cmo", "Screen Capture"),
+     "Capture Operator#a12 (CMO) - Screen Capture"),
+    (lambda: sn.worker_name("project_manager", "95501234", "coo", "Project Monitor"),
+     "Project Manager #955 (COS) - Project Monitor"),
+    (lambda: sn.worker_name("devops_engineer", "task-afe57b21", "cto", "Deploy"),
+     "DevOps Engineer#afe (CTO) - Deploy"),
+    (lambda: sn.worker_name("developer", "afe57b21", "cto", "x", host="contabo"),
+     f"{CONTABO} Developer#afe (CTO) - x"),
+    (lambda: sn.worker_name("developer", "afe57b21", "coo", "x", windows=True),
+     "Developer#afe (COS) - x"),
+    (lambda: sn.worker_name("developer", "afe57b21", "", "just a job"),
+     "Developer#afe - just a job"),
+    (lambda: sn.worker_name("developer", "afe57b21", "cmo", ""),
+     "Developer#afe (CMO)"),
     (lambda: sn.watch_name(2, "\U0001F7E2", "contabo"), f"{CONTABO} Watch Runs: 2\U0001F7E2"),
     (lambda: sn.watch_name(0, "\U0001F534", "contabo"), f"{CONTABO} Watch Runs: 0\U0001F534"),
     (lambda: sn.watch_name(0, "⚪"), "Watch Runs: 0⚪"),
@@ -304,12 +319,14 @@ def test_N1_the_writers_make_exactly_these_strings(made, expect):
 
 
 @pytest.mark.parametrize("total,cut", [(31, False), (32, False), (33, True), (80, True)])
-def test_N1_a_new_worker_name_is_at_most_32_characters_and_a_cut_marks_itself(total, cut):
-    name = sn.worker_name("Dev", "afe57b21", "", "x" * (total - 10), "S")      # "Dev·S#afe " is 10 characters
-    assert len(body(name)) == min(total, sn.NAME_BODY_MAX)
-    assert body(name).endswith("…") == cut
+def test_N1_a_worker_name_cuts_only_work_name_when_max_body_is_set(total, cut):
+    prefix = "Developer#afe (CTO) - "  # 22 characters, never cut
+    name = sn.worker_name("developer", "afe57b21", "cto", "x" * (total - len(prefix)), max_body=32)
+    assert name.startswith(prefix)
+    assert len(name) == min(total, 32)
+    assert name.endswith("…") == cut
     if cut:
-        assert body(name) == "Dev·S#afe " + "x" * 21 + "…"
+        assert name == prefix + "x" * 9 + "…"
 
 
 @pytest.mark.parametrize("n,cut", [(5, False), (12345678901234567890, True)])
@@ -320,13 +337,15 @@ def test_N1_a_watch_name_is_cut_the_same_way(n, cut):
 
 def test_N1_a_windows_worker_name_is_ascii_only_with_no_emoji_and_cuts_with_dots():
     name = config.worker_session_name("winbox", "browser_operator", "task-4a59a1a4",
-                                      "SHOOT the teaser", head="MimiPage")
-    assert name == "Browser.S#4a5 Mimi: SHOOT the..." and name.isascii() and len(name) == 32
+                                      "SHOOT the teaser " + ("long " * 30), lane="cmo")
+    assert name.startswith("Browser Operator#4a5 (CMO) - ")
+    assert name.isascii() and len(name) <= sn.WINDOWS_NAME_MAX and name.endswith("...")
     assert node_dispatch._PS_SESSION_NAME_RE.fullmatch(name)
     assert not node_dispatch._PS_SESSION_NAME_RE.fullmatch(WINBOX + " " + name)
     short = config.worker_session_name("winbox", "developer", "task-49b1d2e3", "sparse worktrees",
-                                       head="OrgRestructure")
-    assert short == "Dev.S#49b Org: sparse worktrees" and node_dispatch._PS_SESSION_NAME_RE.fullmatch(short)
+                                       lane="cto")
+    assert short == "Developer#49b (CTO) - sparse worktrees"
+    assert node_dispatch._PS_SESSION_NAME_RE.fullmatch(short)
 
 
 def test_N1_a_c_level_or_ph_name_is_never_cut():
@@ -351,11 +370,54 @@ def test_the_model_letter():
 
 
 def test_a_worker_name_takes_its_model_from_the_role_when_not_told():
-    assert config.worker_session_name("contabo", "developer", "task-afe57b21", "x", head="OrgRestructure") == \
-        f"{CONTABO} Dev{DOT}S#afe Org: x"
+    # CEO 2026-12-29: model letters are never rendered; lane comes from `lane` or CXO `head`.
+    assert config.worker_session_name("contabo", "developer", "task-afe57b21", "x", lane="cto") == \
+        f"{CONTABO} Developer#afe (CTO) - x"
     assert config.worker_session_name("contabo", "developer", "task-afe57b21", "x", head="CTO",
-                                      model="claude-opus-5-5") == f"{CONTABO} Dev{DOT}O#afe CTO: x"
-    assert config.worker_session_name("nowhere", "developer", "task-afe57b21", "x") == "Dev.S#afe x"
+                                      model="claude-opus-5-5") == f"{CONTABO} Developer#afe (CTO) - x"
+    assert config.worker_session_name("nowhere", "developer", "task-afe57b21", "x") == "Developer#afe - x"
+
+
+def test_every_worker_short_role_round_trips_and_examples_match_ruling():
+    # Every role in WORKER_SHORT must have a full 1-2 word role, never short word / model letter,
+    # and round-trip through parse_worker_name() and parse_short().
+    assert sorted(sn.WORKER_FULL_ROLE) == sorted(sn.WORKER_SHORT)
+    for role_key, short_word in sn.WORKER_SHORT.items():
+        full = sn.WORKER_FULL_ROLE[role_key]
+        assert 1 <= len(full.split()) <= 2, (role_key, full)
+        if role_key == "devops_engineer":
+            assert full.startswith("DevOps")
+        built = sn.worker_name(role_key, "task-a1b2c3d4", "coo", "Test Work", host="contabo")
+        assert sn.host_prefix("contabo") + full in built
+        if role_key == "project_manager":
+            assert f"{full} #a1b (COS) - Test Work" in built
+        else:
+            assert f"{full}#a1b (COS) - Test Work" in built
+        if short_word not in (full,):
+            assert f"{short_word}#" not in built
+        parsed = sn.parse_worker_name(built)
+        assert parsed is not None, built
+        assert parsed["shape"] == "title"
+        assert parsed["role"] == role_key
+        assert parsed["full_role"] == full
+        assert parsed["id3"] == "a1b"
+        assert parsed["lane"] == "coo"
+        assert parsed["lane_display"] == "COS"
+        assert parsed["work_name"] == "Test Work"
+        assert sn.parse_short(built) == (role_key, "a1b")
+        assert sn.rule_problem(built, role_key, "a1b2c3d4", "contabo") is None
+
+    # Old legacy PM tab parses cleanly too.
+    assert sn.parse_short(f"{CONTABO} PM (\U0001F4CB: Project Manager)") == ("project_manager", "")
+    # Parallel workers with identical role, lane and work name stay distinguishable by id3.
+    w1 = sn.worker_name("developer", "111aaaaa", "cto", "Parallel Job", host="winbox")
+    w2 = sn.worker_name("developer", "222bbbbb", "cto", "Parallel Job", host="winbox")
+    assert w1 != w2
+    assert sn.parse_short(w1) == ("developer", "111")
+    assert sn.parse_short(w2) == ("developer", "222")
+    # Tiny max_body never cuts role, id3 or lane.
+    tiny = sn.worker_name("capture_operator", "a1234567", "cmo", "Very Long Work Name Here", max_body=10)
+    assert tiny == "Capture Operator#a12 (CMO)"
 
 
 # --- N2: the 11 live names of 15 Oct 04:42 TH, as the CEO keeps them ----------------------------------------

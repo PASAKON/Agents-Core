@@ -48,6 +48,7 @@ from lib.config import (
     role as get_role,
     self_host,
     worker_head,
+    worker_lane,
     worker_session_name,
 )
 from lib.worker_mcp_config import env_without_org_db, reexec_with_org_db_url, write_for_worktree
@@ -608,7 +609,8 @@ def main() -> None:
 
     host_name = current_host()
     session_name = worker_session_name(host_name, role, task_id, clean_title(task.get("title")),
-                                       head=worker_head(task), model=model)
+                                       head=worker_head(task), model=model,
+                                       lane=worker_lane(task))
 
     os.chdir(worktree)
     os.execvpe(
