@@ -1,11 +1,17 @@
-"""VIDEO-283133 V2 (PR 2): per-layer motion over time, entrance/exit windows, and SFX onsets.
+"""VIDEO-283133 V2 (PR 2, Review 1): per-layer motion over time, entrance/exit windows,
+text timing refinement, and mixed audio onsets.
 
 Pure OpenCV + NumPy + ffmpeg (-threads 1). Zero scipy dependency, zero paid APIs, $0.
-  - Slow zoom (e.g. V14 S08: 100.5% -> 104.0%) MUST NOT read as `static`.
-  - Reports per-layer `scale`, `x`, `y`, `rotation_deg`, and active `window`.
-  - Detects layer entrance/exit times inside a shot (source SIFT presence or region diff).
-  - Enriches on-screen text items with `shot_id`, `enter_s`, `exit_s`, `hold_s`.
-  - Detects SFX onsets via NumPy log-energy flux, explicitly marking `measured` or `not measured`.
+  - Slow zoom AND zoom-out-and-back pulses NEVER read as `static` (uses full-shot
+    excursion across >=8 samples/shot, never just first-vs-last).
+  - Fewer than 2 matched samples => `move_type: "not_measured"`, `is_static: None`.
+  - Layer entrance/exit compares against the pre-change start frame (so a layer that
+    enters and stays to the cut reports the real `enter_s` and `exit: "at cut"`).
+  - `analyze_clip_motion()` tracks EVERY matched layer per shot (not just one).
+  - `text_entrance_exit()` refines times to `precision_s: 0.05` on frames when a clip
+    is provided, or explicitly reports `precision_s: 1.0` otherwise.
+  - `audio_onsets` clearly notes "mixed with voice" and flags onsets within 0.1 s of
+    a cut or entrance as `likely_effect: True`.
 """
 from __future__ import annotations
 
@@ -13,10 +19,13 @@ import argparse
 import json
 import math
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = "video_motion_layers.v1"
+SCHEMA_VERSION = "video_motion_layers.v2"
+MIN_SHOT_SAMPLES = 8
+ONSET_EFFECT_TOL_S = 0.10
 
 
 def _create_detector():
@@ -72,7 +81,12 @@ def _estimate_similarity(ref_gray, frm_gray, *, ratio: float = 0.75, min_inliers
 
 
 def _sample_shot_frames(
-    clip: Path, start_s: float, end_s: float, *, sample_fps: float = 1.0
+    clip: Path,
+    start_s: float,
+    end_s: float,
+    *,
+    sample_fps: float = 1.0,
+    min_samples: int = 1,
 ) -> list[tuple[float, Any]]:
     """Return `[(t_s, bgr_frame), ...]` covering `[start_s, end_s]` including both edges."""
     import cv2
@@ -93,27 +107,36 @@ def _sample_shot_frames(
         if s1 <= s0:
             ts_list = [s0]
         else:
-            step = 1.0 / max(0.2, float(sample_fps))
-            ts_list = [round(s0 + 0.02, 3)]
-            cur = s0 + step
-            while cur < s1 - 0.05:
-                ts_list.append(round(cur, 3))
-                cur += step
-            end_t = round(max(s0 + 0.02, s1 - 0.05), 3)
-            if end_t > ts_list[-1] + 0.02:
-                ts_list.append(end_t)
-        seen_idx: set[int] = set()
+            span = s1 - s0
+            n_by_fps = int(math.ceil(span * max(0.2, float(sample_fps)))) + 1
+            n_target = max(int(min_samples), n_by_fps)
+            eff_end = max(s0 + 0.01, s1 - 0.05)
+            if n_target <= 1:
+                ts_list = [round(s0 + 0.01, 3)]
+            else:
+                ts_list = [
+                    round(s0 + 0.01 + (eff_end - (s0 + 0.01)) * (i / (n_target - 1)), 3)
+                    for i in range(n_target)
+                ]
+        target_map: dict[int, float] = {}
         for ts in ts_list:
             fidx = max(0, int(round(ts * fps)))
             if max_idx is not None:
                 fidx = min(fidx, max_idx)
-            if fidx in seen_idx:
-                continue
-            seen_idx.add(fidx)
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fidx)
-            ok, bgr = cap.read()
-            if ok and bgr is not None:
-                out.append((round(fidx / fps, 3), bgr))
+            if fidx not in target_map:
+                target_map[fidx] = round(fidx / fps, 3)
+        if not target_map:
+            return []
+        max_needed = max(target_map)
+        cur = 0
+        while cur <= max_needed:
+            if not cap.grab():
+                break
+            if cur in target_map:
+                ok, bgr = cap.retrieve()
+                if ok and bgr is not None:
+                    out.append((target_map[cur], bgr))
+            cur += 1
     finally:
         cap.release()
     return out
@@ -126,19 +149,22 @@ def measure_layer_motion(
     *,
     source_img_bgr=None,
     sample_fps: float = 1.0,
+    min_samples: int = MIN_SHOT_SAMPLES,
     scale_thresh_pct: float = 1.0,
     pan_thresh_norm: float = 0.01,
     rot_thresh_deg: float = 0.5,
 ) -> dict[str, Any]:
     """Track layer/shot `scale`, `x`, `y`, `rotation_deg` over `[start_s, end_s]`.
 
-    A slow zoom (>= `scale_thresh_pct`, default 1.0%) is classified as `zoom_in` or
-    `zoom_out`, never `static`.
+    Review 1 #8 & #9:
+      - Samples at least `min_samples` (default 8) frames per shot.
+      - Uses full-shot excursion (so zoom-to-112%-and-back reads as `zoom_pulse`, never `static`).
+      - Fewer than 2 matched samples returns `move_type: "not_measured"`, `is_static: None`.
     """
     import cv2
 
     cv2.setNumThreads(1)
-    frames = _sample_shot_frames(clip, start_s, end_s, sample_fps=sample_fps)
+    frames = _sample_shot_frames(clip, start_s, end_s, sample_fps=sample_fps, min_samples=min_samples)
     if not frames:
         return {"move_type": "not_measured", "is_static": None, "window": None, "samples": []}
 
@@ -155,26 +181,45 @@ def measure_layer_motion(
         if est is not None:
             samples.append({"t_s": t_s, **est})
 
+    # Review 1 #9 (P5): fewer than 2 matched samples is NOT `static` — it is `not_measured`!
     if len(samples) < 2:
         return {
-            "move_type": "not_measured" if not samples else "static",
-            "is_static": bool(samples),
+            "move_type": "not_measured",
+            "is_static": None,
             "window": None,
             "samples": samples,
         }
 
     first, last = samples[0], samples[-1]
+    scales = [s["scale_pct"] for s in samples]
+    scale_min, scale_max = min(scales), max(scales)
+    scale_excursion_pct = round(scale_max - scale_min, 2)
     scale_delta_pct = round(last["scale_pct"] - first["scale_pct"], 2)
-    dx = round(last["x"] - first["x"], 4)
-    dy = round(last["y"] - first["y"], 4)
-    drot = round(last["rotation_deg"] - first["rotation_deg"], 3)
+    peak_up = scale_max - first["scale_pct"]
+    peak_down = first["scale_pct"] - scale_min
+
+    dx_end = round(last["x"] - first["x"], 4)
+    dy_end = round(last["y"] - first["y"], 4)
+    max_pan = max(math.hypot(s["x"] - first["x"], s["y"] - first["y"]) for s in samples)
+    drot_end = round(last["rotation_deg"] - first["rotation_deg"], 3)
+    max_rot = max(abs(s["rotation_deg"] - first["rotation_deg"]) for s in samples)
 
     kinds: list[str] = []
-    if abs(scale_delta_pct) >= scale_thresh_pct:
-        kinds.append("zoom_in" if scale_delta_pct > 0 else "zoom_out")
-    if math.hypot(dx, dy) >= pan_thresh_norm:
+    if scale_excursion_pct >= scale_thresh_pct:
+        return_up = scale_max - last["scale_pct"]
+        return_down = last["scale_pct"] - scale_min
+        net_small = abs(scale_delta_pct) <= max(scale_thresh_pct * 0.5, scale_excursion_pct * 0.25)
+        if peak_up >= scale_thresh_pct and return_up >= scale_thresh_pct and net_small:
+            kinds.append("zoom_pulse")
+        elif peak_down >= scale_thresh_pct and return_down >= scale_thresh_pct and net_small:
+            kinds.append("zoom_pulse")
+        elif scale_delta_pct >= 0:
+            kinds.append("zoom_in")
+        else:
+            kinds.append("zoom_out")
+    if max_pan >= pan_thresh_norm:
         kinds.append("pan")
-    if abs(drot) >= rot_thresh_deg:
+    if max_rot >= rot_thresh_deg:
         kinds.append("rotate")
 
     if not kinds:
@@ -182,8 +227,6 @@ def measure_layer_motion(
         window = None
     else:
         move_type = kinds[0] if len(kinds) == 1 else "compound"
-        # Find active motion window (first sample differing from start -> last sample changing).
-        active_ts = [samples[0]["t_s"], samples[-1]["t_s"]]
         changed = [
             s["t_s"]
             for a, s in zip(samples, samples[1:])
@@ -192,10 +235,11 @@ def measure_layer_motion(
             or abs(s["rotation_deg"] - a["rotation_deg"]) >= 0.15
         ]
         if changed:
-            # First moving step starts at previous sample; keep within [start_s, end_s].
             first_moving = changed[0]
             prev_t = max([s["t_s"] for s in samples if s["t_s"] < first_moving], default=samples[0]["t_s"])
             active_ts = [prev_t, changed[-1]]
+        else:
+            active_ts = [samples[0]["t_s"], samples[-1]["t_s"]]
         window = {"start_s": round(active_ts[0], 3), "end_s": round(active_ts[1], 3)}
 
     return {
@@ -205,10 +249,15 @@ def measure_layer_motion(
         "window": window,
         "scale_start_pct": first["scale_pct"],
         "scale_end_pct": last["scale_pct"],
+        "scale_min_pct": round(scale_min, 2),
+        "scale_max_pct": round(scale_max, 2),
         "scale_delta_pct": scale_delta_pct,
-        "dx_norm": dx,
-        "dy_norm": dy,
-        "drot_deg": drot,
+        "scale_excursion_pct": scale_excursion_pct,
+        "dx_norm": dx_end,
+        "dy_norm": dy_end,
+        "max_pan_norm": round(max_pan, 4),
+        "drot_deg": drot_end,
+        "max_rot_deg": round(max_rot, 3),
         "samples": samples,
     }
 
@@ -220,45 +269,49 @@ def detect_layer_window(
     *,
     region_norm: tuple[float, float, float, float] | None = None,
     source_img_bgr=None,
-    sample_fps: float = 4.0,
+    sample_fps: float = 10.0,
     diff_thresh: float = 18.0,
     min_inliers: int = 8,
 ) -> dict[str, Any]:
     """Detect a layer's entrance and exit times inside `[start_s, end_s]`.
 
-    - With `source_img_bgr`: SIFT+RANSAC presence per sampled frame.
-    - Without `source_img_bgr`: pixel diff against shot edge baseline inside
-      `region_norm` (e.g. glow circle overlay box `[x0, y0, x1, y1]`).
+    Review 1 #7 (P3): compares each frame against the PRE-CHANGE start frame (`crops[0]`),
+    NEVER the mean of first+last (which hid layers that enter and stay until the cut!).
+    Reports `exit: "at cut"` when still present at the end of the shot.
     """
     import cv2
     import numpy as np
 
     cv2.setNumThreads(1)
-    frames = _sample_shot_frames(clip, start_s, end_s, sample_fps=sample_fps)
+    frames = _sample_shot_frames(clip, start_s, end_s, sample_fps=sample_fps, min_samples=max(8, int((end_s - start_s) * 4)))
     if not frames:
-        return {"status": "not_measured", "enter_s": None, "exit_s": None, "duration_s": 0.0, "method": "none", "peak_diff": 0.0}
+        return {"status": "not_measured", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "none", "peak_diff": 0.0}
 
     if source_img_bgr is not None:
         ref_gray = cv2.cvtColor(source_img_bgr, cv2.COLOR_BGR2GRAY) if source_img_bgr.ndim == 3 else source_img_bgr
         active_ts = []
-        for t_s, bgr in frames:
+        last_present = False
+        for idx, (t_s, bgr) in enumerate(frames):
             fg = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
             est = _estimate_similarity(ref_gray, fg, min_inliers=min_inliers)
             if est is not None:
                 active_ts.append(t_s)
+                if idx == len(frames) - 1:
+                    last_present = True
         if not active_ts:
-            return {"status": "not_found", "enter_s": None, "exit_s": None, "duration_s": 0.0, "method": "sift_presence", "peak_diff": 0.0}
-        enter_s, exit_s = active_ts[0], active_ts[-1]
+            return {"status": "not_found", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "sift_presence", "peak_diff": 0.0}
+        enter_s = active_ts[0]
+        exit_s = end_s if last_present else active_ts[-1]
         return {
             "status": "measured",
             "enter_s": round(enter_s, 3),
             "exit_s": round(exit_s, 3),
+            "exit": "at cut" if last_present else "before cut",
             "duration_s": round(max(0.0, exit_s - enter_s), 3),
             "method": "sift_presence",
             "peak_diff": 0.0,
         }
 
-    # Region / full-frame diff against shot edge baseline (first + last frame median).
     crops: list[tuple[float, np.ndarray]] = []
     for t_s, bgr in frames:
         h, w = bgr.shape[:2]
@@ -268,50 +321,145 @@ def detect_layer_window(
             px1, py1 = min(w, int(math.ceil(x1 * w))), min(h, int(math.ceil(y1 * h)))
             crop = bgr[py0:py1, px0:px1]
         else:
-            crop = bgr
+            m = max(h, w)
+            if m > 320:
+                sc = 320.0 / float(m)
+                crop = cv2.resize(bgr, (max(2, int(round(w * sc))), max(2, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
+            else:
+                crop = bgr
         if crop.size > 0:
             crops.append((t_s, crop.astype(np.float32)))
     if len(crops) < 3:
-        return {"status": "not_measured", "enter_s": None, "exit_s": None, "duration_s": 0.0, "method": "region_diff", "peak_diff": 0.0}
+        return {"status": "not_measured", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "region_diff", "peak_diff": 0.0}
 
-    baseline = 0.5 * (crops[0][1] + crops[-1][1])
-    diffs = [(t_s, float(np.mean(np.abs(c - baseline)))) for t_s, c in crops]
-    peak_diff = max(d for _, d in diffs)
-    active = [t_s for t_s, d in diffs if d >= diff_thresh]
-    if not active:
-        return {"status": "not_found", "enter_s": None, "exit_s": None, "duration_s": 0.0, "method": "region_diff", "peak_diff": round(peak_diff, 2)}
+    # Pre-change baseline = start frame ONLY (so a layer entering and staying to the cut is caught!).
+    baseline = crops[0][1]
+    if region_norm is not None:
+        diffs = [(t_s, float(np.mean(np.abs(c - baseline)))) for t_s, c in crops]
+        active_idx = [i for i, (_, d) in enumerate(diffs) if i > 0 and d >= diff_thresh]
+        peak_diff = max(d for _, d in diffs)
+        peak_frac = None
+        if peak_diff < diff_thresh or not active_idx:
+            return {"status": "not_found", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "start_ref_diff", "peak_diff": round(peak_diff, 2)}
+    else:
+        # Whole frame: a layer covering 10-25% of the frame dilutes the mean diff, so also
+        # trigger when >=3% of pixels change strongly (>=20 grey levels in any channel).
+        metrics = []
+        for t_s, c in crops:
+            ad = np.abs(c - baseline)
+            mean_d = float(np.mean(ad))
+            frac_c = float(np.mean(np.max(ad, axis=2) >= 20.0)) if ad.ndim == 3 else float(np.mean(ad >= 20.0))
+            metrics.append((t_s, mean_d, frac_c))
+        diffs = [(t_s, mean_d) for t_s, mean_d, _ in metrics]
+        peak_diff = max(mean_d for _, mean_d, _ in metrics)
+        peak_frac = max(frac_c for _, _, frac_c in metrics)
+        active_idx = [
+            i for i, (_, mean_d, frac_c) in enumerate(metrics)
+            if i > 0 and (mean_d >= diff_thresh or frac_c >= 0.03)
+        ]
+        if not active_idx:
+            return {"status": "not_found", "enter_s": None, "exit_s": None, "exit": None, "duration_s": 0.0, "method": "start_ref_diff", "peak_diff": round(peak_diff, 2), "peak_frac_changed": round(peak_frac, 4)}
 
-    # Keep the longest contiguous active run (tolerant to 1 missed sample).
-    dt = 1.0 / max(0.2, float(sample_fps))
-    runs: list[list[float]] = [[active[0]]]
-    for t_s in active[1:]:
-        if (t_s - runs[-1][-1]) <= dt * 1.6:
-            runs[-1].append(t_s)
+    # Group contiguous runs and take the longest run.
+    runs: list[list[int]] = [[active_idx[0]]]
+    for i in active_idx[1:]:
+        if i - runs[-1][-1] <= 2:
+            runs[-1].append(i)
         else:
-            runs.append([t_s])
+            runs.append([i])
     best_run = max(runs, key=len)
-    enter_s, exit_s = best_run[0], best_run[-1]
-    return {
+    enter_s = diffs[best_run[0]][0]
+    stays_to_cut = best_run[-1] >= len(diffs) - 2
+    exit_s = end_s if stays_to_cut else diffs[best_run[-1]][0]
+    out_win = {
         "status": "measured",
         "enter_s": round(enter_s, 3),
         "exit_s": round(exit_s, 3),
+        "exit": "at cut" if stays_to_cut else "before cut",
         "duration_s": round(max(0.0, exit_s - enter_s), 3),
-        "method": "region_diff",
+        "method": "start_ref_diff",
         "peak_diff": round(peak_diff, 2),
     }
+    if peak_frac is not None:
+        out_win["peak_frac_changed"] = round(peak_frac, 4)
+    return out_win
+
+
+def _refine_box_time(
+    clip_path: Path,
+    box_norm: list[float],
+    t_center: float,
+    *,
+    is_enter: bool,
+    window_s: float = 0.8,
+    step_s: float = 0.05,
+    diff_thresh: float = 12.0,
+) -> float | None:
+    """Refine a text box's entrance or exit time to ~0.05 s using frame region diffs."""
+    import cv2
+    import numpy as np
+
+    s0 = max(0.0, t_center - window_s) if is_enter else max(0.0, t_center - 0.1)
+    s1 = (t_center + 0.15) if is_enter else (t_center + window_s)
+    fps_sample = max(5.0, 1.0 / max(0.02, step_s))
+    frames = _sample_shot_frames(clip_path, s0, s1, sample_fps=fps_sample, min_samples=6)
+    if len(frames) < 3:
+        return None
+    x0, y0, x1, y1 = box_norm
+    crops = []
+    for t_s, bgr in frames:
+        h, w = bgr.shape[:2]
+        px0, py0 = max(0, int(x0 * w)), max(0, int(y0 * h))
+        px1, py1 = min(w, int(math.ceil(x1 * w))), min(h, int(math.ceil(y1 * h)))
+        crop = bgr[py0:py1, px0:px1]
+        if crop.size > 0:
+            crops.append((t_s, crop.astype(np.float32)))
+    if len(crops) < 3:
+        return None
+    # Reference frame: earliest frame when refining entrance, latest frame when refining exit.
+    ref = crops[0][1] if is_enter else crops[-1][1]
+    diffs = [(t_s, float(np.mean(np.abs(c - ref)))) for t_s, c in crops]
+    if max(d for _, d in diffs) < diff_thresh:
+        return None
+    if is_enter:
+        for t_s, d in diffs[1:]:
+            if d >= diff_thresh:
+                return round(t_s, 3)
+    else:
+        for t_s, d in reversed(diffs[:-1]):
+            if d >= diff_thresh:
+                return round(t_s, 3)
+    return None
 
 
 def text_entrance_exit(
     text_items: list[dict[str, Any]],
     cuts: list[float],
     duration_s: float,
+    *,
+    clip_path: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Assign `shot_id`, `enter_s`, `exit_s`, and `hold_s` to each on-screen text item."""
+    """Assign `shot_id`, `enter_s`, `exit_s`, `hold_s`, and `precision_s` to text items.
+
+    When `clip_path` is provided and an item has a box, refines enter/exit to ~0.05 s;
+    otherwise reports `precision_s: 1.0` explicitly (Review 1 #11).
+    """
     bounds = [0.0, *sorted(c for c in cuts if 0.0 < c < duration_s), duration_s] if duration_s > 0 else [0.0, 0.0]
     out: list[dict[str, Any]] = []
     for item in text_items or []:
         t0 = float(item.get("first_s", item.get("start_s", 0.0)))
         t1 = float(item.get("last_s", item.get("end_s", t0)))
+        precision_s = 1.0
+        box = item.get("box")
+        if clip_path is not None and Path(clip_path).is_file() and isinstance(box, list) and len(box) == 4:
+            ref_in = _refine_box_time(clip_path, box, t0, is_enter=True)
+            ref_out = _refine_box_time(clip_path, box, t1, is_enter=False)
+            if ref_in is not None:
+                t0 = ref_in
+                precision_s = 0.05
+            if ref_out is not None and ref_out >= t0:
+                t1 = ref_out
+                precision_s = 0.05
         mid = 0.5 * (t0 + t1)
         sid = 1
         for i, (b0, b1) in enumerate(zip(bounds, bounds[1:]), start=1):
@@ -324,23 +472,27 @@ def text_entrance_exit(
             "enter_s": round(t0, 3),
             "exit_s": round(t1, 3),
             "hold_s": round(max(0.0, t1 - t0), 3),
+            "precision_s": precision_s,
         })
     return out
 
 
-def detect_sfx_onsets(
+def detect_audio_onsets(
     clip_path: Path,
     *,
+    cuts: list[float] | None = None,
+    entrances: list[float] | None = None,
+    effect_tol_s: float = ONSET_EFFECT_TOL_S,
     sample_rate: int = 16000,
     hop_s: float = 0.01,
     z_thresh: float = 4.0,
     min_gap_s: float = 0.12,
     min_rms_floor: float = 0.01,
 ) -> dict[str, Any]:
-    """Detect percussive/SFX onset timestamps via pure-NumPy log-energy flux.
+    """Detect audio onset timestamps (mixed with voice!) via pure-NumPy log-energy flux.
 
-    Returns `status='measured'` with `onsets_s` when the clip has an audio track,
-    or `status='not measured'` when audio is absent/unreadable.
+    Review 1 #12: explicitly labeled `mixed with voice`; onsets within `effect_tol_s` (0.1 s)
+    of a cut or entrance are tagged `likely_effect: True`.
     """
     import numpy as np
 
@@ -349,24 +501,25 @@ def detect_sfx_onsets(
         "-i", str(clip_path), "-vn", "-ac", "1", "-ar", str(sample_rate),
         "-f", "f32le", "pipe:1",
     ]
+    note = "mixed with voice; likely_effect=true marks onsets within 0.1 s of a cut or entrance"
     try:
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
     except Exception as exc:
-        return {"status": "not measured", "method": "numpy_energy_flux_v1", "reason": type(exc).__name__, "onsets_s": [], "count": 0}
+        return {"status": "not measured", "method": "numpy_energy_flux_v1", "note": note, "reason": type(exc).__name__, "onsets_s": [], "events": [], "count": 0}
     if r.returncode != 0 or not r.stdout:
-        return {"status": "not measured", "method": "numpy_energy_flux_v1", "reason": "no_audio_stream", "onsets_s": [], "count": 0}
+        return {"status": "not measured", "method": "numpy_energy_flux_v1", "note": note, "reason": "no_audio_stream", "onsets_s": [], "events": [], "count": 0}
 
     n = (len(r.stdout) // 4) * 4
     sig = np.frombuffer(r.stdout[:n], dtype=np.float32)
     hop = max(16, int(round(sample_rate * hop_s)))
     n_hops = sig.size // hop
     if n_hops < 4:
-        return {"status": "not measured", "method": "numpy_energy_flux_v1", "reason": "audio_too_short", "onsets_s": [], "count": 0}
+        return {"status": "not measured", "method": "numpy_energy_flux_v1", "note": note, "reason": "audio_too_short", "onsets_s": [], "events": [], "count": 0}
 
     frames = sig[:n_hops * hop].reshape(n_hops, hop)
     rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
     if float(np.max(rms)) < 1e-6:
-        return {"status": "not measured", "method": "numpy_energy_flux_v1", "reason": "silent_audio", "onsets_s": [], "count": 0}
+        return {"status": "not measured", "method": "numpy_energy_flux_v1", "note": note, "reason": "silent_audio", "onsets_s": [], "events": [], "count": 0}
 
     log_e = np.log(rms + 1e-6)
     flux = np.maximum(0.0, np.diff(log_e, prepend=log_e[0]))
@@ -375,7 +528,10 @@ def detect_sfx_onsets(
     sigma = max(0.05, 1.4826 * mad)
     thresh = med + z_thresh * sigma
 
+    cut_ts = [float(c) for c in (cuts or [])]
+    ent_ts = [float(e) for e in (entrances or [])]
     onsets: list[float] = []
+    events: list[dict[str, Any]] = []
     last_t = -min_gap_s
     for idx in range(1, n_hops):
         if rms[idx] < min_rms_floor:
@@ -384,15 +540,26 @@ def detect_sfx_onsets(
             if idx + 1 >= n_hops or flux[idx] >= flux[idx + 1]:
                 t_s = round(idx * hop / float(sample_rate), 3)
                 if (t_s - last_t) >= min_gap_s:
+                    near_cut = any(abs(t_s - c) <= effect_tol_s for c in cut_ts)
+                    near_ent = any(abs(t_s - e) <= effect_tol_s for e in ent_ts)
+                    near = "cut" if near_cut else ("entrance" if near_ent else None)
                     onsets.append(t_s)
+                    events.append({"t_s": t_s, "likely_effect": bool(near), "near": near})
                     last_t = t_s
 
     return {
         "status": "measured",
         "method": "numpy_energy_flux_v1",
+        "note": note,
         "onsets_s": onsets,
+        "events": events,
         "count": len(onsets),
     }
+
+
+def detect_sfx_onsets(clip_path: Path, **kwargs: Any) -> dict[str, Any]:
+    """Back-compat alias for `detect_audio_onsets` (mixed with voice)."""
+    return detect_audio_onsets(clip_path, **kwargs)
 
 
 def analyze_clip_motion(
@@ -404,42 +571,71 @@ def analyze_clip_motion(
     text_items: list[dict[str, Any]] | None = None,
     sample_fps: float = 1.0,
 ) -> dict[str, Any]:
-    """Full V2 PR 2 motion/entrance/exit/SFX analysis for a clip."""
+    """Full V2 PR 2 analysis: tracks EVERY matched layer per shot (Review 1 #10)."""
     import cv2
 
     cv2.setNumThreads(1)
     bounds = [0.0, *sorted(c for c in cuts if 0.0 < c < duration_s), duration_s] if duration_s > 0 else [0.0, 0.0]
-    matched_by_shot: dict[str, dict[str, Any]] = {}
-    for sh in (source_matches or {}).get("shots") or []:
-        sid = sh.get("shot_id")
-        if sid:
-            matched_by_shot[str(sid)] = sh
+    matched_by_shot: dict[str, dict[str, Any]] = {
+        str(sh["shot_id"]): sh
+        for sh in ((source_matches or {}).get("shots") or [])
+        if sh.get("shot_id")
+    }
+
+    text_events = text_entrance_exit(text_items or [], cuts, duration_s, clip_path=clip)
+    entrances: list[float] = [float(te["enter_s"]) for te in text_events if te.get("enter_s") is not None]
 
     shots_out: list[dict[str, Any]] = []
     for idx, (b0, b1) in enumerate(zip(bounds, bounds[1:]), start=1):
         sid = f"S{idx:02d}"
         sm_shot = matched_by_shot.get(sid) or {}
+        matched_layers = [
+            ly for ly in (sm_shot.get("layers") or [])
+            if ly.get("status") == "matched" and ly.get("layer") in ("image", "video")
+        ]
         layers_out: list[dict[str, Any]] = []
-        matched_img_path = None
-        for ly in sm_shot.get("layers") or []:
-            if ly.get("layer") == "image" and ly.get("status") == "matched" and ly.get("file"):
-                matched_img_path = Path(ly["file"])
-                break
-        src_bgr = cv2.imread(str(matched_img_path)) if (matched_img_path and matched_img_path.is_file()) else None
-        motion = measure_layer_motion(clip, b0, b1, source_img_bgr=src_bgr, sample_fps=sample_fps)
-        layer_win = detect_layer_window(clip, b0, b1, source_img_bgr=src_bgr, sample_fps=max(2.0, sample_fps))
-        layers_out.append({
-            "layer": "image" if src_bgr is not None else "frame",
-            "source_file": str(matched_img_path) if matched_img_path else None,
-            "motion": motion,
-            "visibility": layer_win,
-        })
+        if matched_layers:
+            # Review 1 #10: measure EVERY matched layer in the shot!
+            for ly in matched_layers:
+                src_path = Path(ly["file"]) if ly.get("file") else None
+                src_bgr = (
+                    cv2.imread(str(src_path))
+                    if (ly.get("layer") == "image" and src_path is not None and src_path.is_file())
+                    else None
+                )
+                reg = tuple(ly["bbox_norm"]) if (isinstance(ly.get("bbox_norm"), list) and len(ly["bbox_norm"]) == 4) else None
+                motion = measure_layer_motion(clip, b0, b1, source_img_bgr=src_bgr, sample_fps=sample_fps)
+                vis = detect_layer_window(clip, b0, b1, region_norm=reg, source_img_bgr=src_bgr, sample_fps=max(4.0, sample_fps))
+                if vis.get("enter_s") is not None:
+                    entrances.append(float(vis["enter_s"]))
+                layers_out.append({
+                    "layer": ly.get("layer"),
+                    "source_file": ly.get("file"),
+                    "rel_path": ly.get("rel_path"),
+                    "sha256": ly.get("sha256"),
+                    "bbox_norm": ly.get("bbox_norm"),
+                    "motion": motion,
+                    "visibility": vis,
+                })
+        else:
+            motion = measure_layer_motion(clip, b0, b1, source_img_bgr=None, sample_fps=sample_fps)
+            vis = detect_layer_window(clip, b0, b1, sample_fps=max(4.0, sample_fps))
+            if vis.get("enter_s") is not None:
+                entrances.append(float(vis["enter_s"]))
+            layers_out.append({
+                "layer": "frame",
+                "source_file": None,
+                "motion": motion,
+                "visibility": vis,
+            })
+
+        primary = layers_out[0]["motion"]
         shots_out.append({
             "shot_id": sid,
             "start_s": round(float(b0), 3),
             "end_s": round(float(b1), 3),
-            "move_type": motion["move_type"],
-            "is_static": motion["is_static"],
+            "move_type": primary["move_type"],
+            "is_static": primary["is_static"],
             "layers": layers_out,
         })
 
@@ -448,8 +644,8 @@ def analyze_clip_motion(
         "clip": str(clip),
         "duration_s": round(float(duration_s), 3),
         "shots": shots_out,
-        "text_events": text_entrance_exit(text_items or [], cuts, duration_s),
-        "sfx_onsets": detect_sfx_onsets(clip),
+        "text_events": text_events,
+        "audio_onsets": detect_audio_onsets(clip, cuts=cuts, entrances=entrances),
     }
 
 
@@ -478,6 +674,14 @@ def _cli(argv: list[str] | None = None) -> int:
     sm = json.loads(args.source_matches.read_text(encoding="utf-8")) if (args.source_matches and args.source_matches.is_file()) else None
     ot = json.loads(args.onscreen_text.read_text(encoding="utf-8")) if (args.onscreen_text and args.onscreen_text.is_file()) else None
     text_items = (ot.get("items") if isinstance(ot, dict) else ot) if ot else []
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        payload = {"schema": SCHEMA_VERSION, "clip": str(args.clip), "status": "not_measured", "reason": "cv2_not_installed"}
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"ERROR: video_motion not measured (cv2 not installed): {args.clip}", file=sys.stderr)
+        return 2
     res = analyze_clip_motion(args.clip, cuts, dur_s, source_matches=sm, text_items=text_items, sample_fps=args.sample_fps)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

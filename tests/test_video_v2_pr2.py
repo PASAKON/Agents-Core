@@ -1,5 +1,11 @@
-"""VIDEO-283133 V2 PR 2 synthetic tests: slow zoom (must not read static), pan/rotate,
-layer entrance/exit window, text entrance/exit, and NumPy SFX onset detection.
+"""VIDEO-283133 V2 PR 2 (Review 1) synthetic tests:
+  - slow zoom + zoom pulse (P4: 112% and back must NOT read static)
+  - pan / rotate / static
+  - single matched sample -> `not_measured`, `is_static: None` (P5)
+  - layer entering and staying to cut -> real `enter_s`, `exit: "at cut"` (P3)
+  - multiple matched layers in `analyze_clip_motion`
+  - text entrance/exit refinement (`precision_s: 0.05` with clip, `1.0` without)
+  - `audio_onsets` ("mixed with voice", `likely_effect` within 0.1s of cut/entrance)
 
 Zero media files in git; all fixtures generated inside `tmp_path` (ffmpeg -threads 1, 0 USD).
 """
@@ -153,10 +159,17 @@ def test_detect_sfx_onsets_measured_and_not_measured(tmp_path: Path):
         wf.setframerate(sr)
         wf.writeframes(np.clip(sig * 32767.0, -32768, 32767).astype(np.int16).tobytes())
 
-    res = vm.detect_sfx_onsets(wav_path, sample_rate=sr)
+    res = vm.detect_audio_onsets(wav_path, cuts=[0.5], entrances=[1.42], sample_rate=sr)
     assert res["status"] == "measured" and res["count"] >= 3
+    assert "mixed with voice" in res["note"].lower()
     for ts in planted:
         assert any(abs(o - ts) <= 0.08 for o in res["onsets_s"]), (ts, res["onsets_s"])
+    ev_cut = [e for e in res["events"] if abs(e["t_s"] - 0.5) <= 0.08]
+    ev_ent = [e for e in res["events"] if abs(e["t_s"] - 1.4) <= 0.08]
+    ev_far = [e for e in res["events"] if abs(e["t_s"] - 2.4) <= 0.08]
+    assert ev_cut and ev_cut[0]["likely_effect"] is True and ev_cut[0]["near"] == "cut"
+    assert ev_ent and ev_ent[0]["likely_effect"] is True and ev_ent[0]["near"] == "entrance"
+    assert ev_far and ev_far[0]["likely_effect"] is False and ev_far[0]["near"] is None
 
     # Video with NO audio stream -> explicitly marked "not measured"!
     silent_mp4 = tmp_path / "no_audio.mp4"
@@ -169,5 +182,134 @@ def test_detect_sfx_onsets_measured_and_not_measured(tmp_path: Path):
         ],
         check=True,
     )
-    res_no_audio = vm.detect_sfx_onsets(silent_mp4)
+    res_no_audio = vm.detect_audio_onsets(silent_mp4)
     assert res_no_audio["status"] == "not measured" and res_no_audio["count"] == 0
+    assert "mixed with voice" in res_no_audio["note"].lower()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_p3_layer_enters_and_stays_to_cut(tmp_path: Path):
+    card = _make_textured_card(w=240, h=200, seed=31)
+    # 3s shot at 10 fps: blank until 1.5s (frame 15), then card enters and stays to cut.
+    frames = []
+    for i in range(30):
+        fr = np.full((640, 360, 3), 30, dtype=np.uint8)
+        if i >= 15:
+            fr[60:260, 60:300] = card
+        frames.append(fr)
+    clip = tmp_path / "stay.mp4"
+    _encode_frames(frames, clip, fps=10)
+    reg = (60 / 360, 60 / 640, 300 / 360, 260 / 640)
+
+    win_reg = vm.detect_layer_window(clip, 0.0, 3.0, region_norm=reg)
+    assert win_reg["status"] == "measured"
+    assert abs(win_reg["enter_s"] - 1.5) <= 0.25
+    assert win_reg["exit"] == "at cut"
+
+    win_src = vm.detect_layer_window(clip, 0.0, 3.0, source_img_bgr=card)
+    assert win_src["status"] == "measured"
+    assert abs(win_src["enter_s"] - 1.5) <= 0.25
+    assert win_src["exit"] == "at cut"
+
+    win_full = vm.detect_layer_window(clip, 0.0, 3.0)
+    assert win_full["status"] == "measured"
+    assert abs(win_full["enter_s"] - 1.5) <= 0.25
+    assert win_full["exit"] == "at cut"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_p4_zoom_pulse_not_static(tmp_path: Path):
+    card = _make_textured_card(seed=37)
+    n = 30
+    frames = [
+        _render_transformed(card, scale=1.0 + 0.12 * np.sin(np.pi * i / (n - 1)))
+        for i in range(n)
+    ]
+    clip = tmp_path / "pulse.mp4"
+    _encode_frames(frames, clip, fps=10)
+
+    res = vm.measure_layer_motion(clip, 0.0, 3.0, source_img_bgr=None)
+    assert len(res["samples"]) >= 8
+    assert res["move_type"] == "zoom_pulse"
+    assert res["is_static"] is False
+    assert res["scale_excursion_pct"] >= 8.0
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_p5_single_matched_sample_is_not_measured(tmp_path: Path):
+    card = _make_textured_card(w=240, h=200, seed=41)
+    # 1.7s clip at 10 fps: card appears only on the very last frame (index 16).
+    frames = []
+    for i in range(17):
+        fr = np.full((640, 360, 3), 30, dtype=np.uint8)
+        if i == 16:
+            fr[60:260, 60:300] = card
+        frames.append(fr)
+    clip = tmp_path / "one_sample.mp4"
+    _encode_frames(frames, clip, fps=10)
+
+    res = vm.measure_layer_motion(clip, 0.0, 1.7, source_img_bgr=card)
+    assert len(res["samples"]) == 1
+    assert res["move_type"] == "not_measured"
+    assert res["is_static"] is None
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_analyze_clip_motion_tracks_all_matched_layers_and_audio_onsets(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    card_a = _make_textured_card(w=240, h=180, seed=43)
+    card_b = _make_textured_card(w=240, h=180, seed=47)
+    p_a = tmp_path / "card_a.png"
+    p_b = tmp_path / "card_b.png"
+    cv2.imwrite(str(p_a), card_a)
+    cv2.imwrite(str(p_b), card_b)
+
+    frames = []
+    for _ in range(20):
+        fr = np.full((640, 360, 3), 24, dtype=np.uint8)
+        fr[40:220, 60:300] = card_a
+        fr[360:540, 60:300] = card_b
+        frames.append(fr)
+    clip = tmp_path / "two_layers.mp4"
+    _encode_frames(frames, clip, fps=10)
+
+    sm = {
+        "shots": [
+            {
+                "shot_id": "S01",
+                "layers": [
+                    {"layer": "image", "status": "matched", "file": str(p_a), "rel_path": "card_a.png", "sha256": "aaa", "bbox_norm": [60/360, 40/640, 300/360, 220/640]},
+                    {"layer": "image", "status": "matched", "file": str(p_b), "rel_path": "card_b.png", "sha256": "bbb", "bbox_norm": [60/360, 360/640, 300/360, 540/640]},
+                ],
+            }
+        ]
+    }
+    res = vm.analyze_clip_motion(clip, [], 2.0, source_matches=sm)
+    assert "audio_onsets" in res and "sfx_onsets" not in res
+    assert "mixed with voice" in res["audio_onsets"]["note"].lower()
+    layers = res["shots"][0]["layers"]
+    assert len(layers) == 2
+    assert {ly["rel_path"] for ly in layers} == {"card_a.png", "card_b.png"}
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_text_timing_refinement_precision(tmp_path: Path):
+    cv2 = pytest.importorskip("cv2")
+    # 3s clip at 20 fps (60 frames): white text box visible from 0.65s (f13) to 2.15s (f43).
+    frames = []
+    for i in range(60):
+        fr = np.full((240, 320, 3), 15, dtype=np.uint8)
+        if 13 <= i <= 43:
+            cv2.rectangle(fr, (40, 80), (280, 140), (255, 255, 255), -1)
+        frames.append(fr)
+    clip = tmp_path / "txt.mp4"
+    _encode_frames(frames, clip, fps=20)
+
+    items = [{"words": "FLASH", "box": [40/320, 80/240, 280/320, 140/240], "first_s": 1.0, "last_s": 2.0}]
+    coarse = vm.text_entrance_exit(items, cuts=[], duration_s=3.0)
+    assert coarse[0]["precision_s"] == 1.0
+
+    refined = vm.text_entrance_exit(items, cuts=[], duration_s=3.0, clip_path=clip)
+    assert refined[0]["precision_s"] == 0.05
+    assert abs(refined[0]["enter_s"] - 0.65) <= 0.12
+    assert abs(refined[0]["exit_s"] - 2.15) <= 0.12
