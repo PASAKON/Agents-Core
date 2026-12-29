@@ -1176,6 +1176,11 @@ def refusal(name: str, args: dict, cwd: str, role: str = "", *, session_id: str 
         elif name == "grep_search":
             readable(str(args.get("SearchPath") or cwd), cwd, role, session_id=session_id, host=host)
             not_above_family(str(args.get("SearchPath") or cwd), cwd, role)
+        elif name == "schedule":
+            raise No(
+                "the schedule tool holds a Paseo room 'running' across turns and piles up queued wakes; "
+                "end your turn and rely on event wakes or host systemd timers"
+            )
         elif name == "call_mcp_tool":
             inner = args.get("Arguments") or {}
             if role == "coo" and args.get("ServerName") == "sompong":
@@ -1206,8 +1211,8 @@ def switched_on(environ=os.environ) -> bool:
 
 
 def covers(name: str) -> bool:
-    """The tools AGY asks about, and its search in files. Its other tools (steps, sub-agents) never ask."""
-    return name in ("run_command", "call_mcp_tool", "grep_search") or name in READ_TOOLS or name in WRITE_TOOLS
+    """The tools AGY asks about, its search in files, and schedule (refused in Paseo rooms)."""
+    return name in ("run_command", "call_mcp_tool", "grep_search", "schedule") or name in READ_TOOLS or name in WRITE_TOOLS
 
 
 if __name__ == "__main__":
