@@ -61,11 +61,14 @@ def test_remote_ph_refuses_background_fallback_when_paseo_enabled(
         send_to_cxo._send_to_ph("9981093b", "Invisible fallback should fail")
     msg = str(exc_info.value)
     assert "Paseo did not answer" not in msg
-    assert "must go through a Shadow Tab" in msg
     if tab_result is False:
+        assert "Paseo send failed (daemon busy?), retry" in msg
+        assert "must go through a Shadow Tab" not in msg
         assert ls_kwargs == []
         assert len(send_calls) == 1
     else:
+        assert "must go through a Shadow Tab" in msg
+        assert "Paseo send failed" not in msg
         assert ls_kwargs == [{"attempts": 1, "timeout": 15}]
         assert len(send_calls) == 2
     assert created == []

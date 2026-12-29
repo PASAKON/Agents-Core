@@ -1193,6 +1193,13 @@ def _send_to_ph(sid: str, message: str, sender: str | None = None, *,
                         f"delivered via shadow tab to Project Head #{sid} on {host}: [{label}] : {message}"
                         + _subject_note(subject, message)
                     )
+            if tab_sent is False:
+                raise PermissionError(
+                    f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): "
+                    f"Paseo send failed (daemon busy?), retry "
+                    f"(Shadow Tab found for Project Head #{sid} on {host}; "
+                    f"invisible background letters are forbidden)."
+                )
             raise PermissionError(
                 f"refused (CEO hard rule 2026-12-26, O-20261226-2129-e042): cross-host delegation to "
                 f"Project Head #{sid} on {host} must go through a Shadow Tab hidden under your CXO "
