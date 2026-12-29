@@ -67,8 +67,9 @@ roles:
   c_level:        ["claude:opus:xhigh"]
   # PH brain's Codex step (CEO 12 Nov: Sonnet 5.5 High -> Argon High -> Codex Luna high -> Claude Code Sonnet 5.5 high).
   c_level_openai: ["codex:luna:high"]
-  # CEO 2026-12-25 14:57 (O-20261225-1457-c13f): heavy work uses Helium xhigh then high.
-  complex:        ["agy:gemini-helium-xhigh", "agy:gemini-helium-high", "agy:gemini-4-carbon-high", "agy:claude-opus-5-5-high", "codex:astra:xhigh", "claude:fable"]
+  # CEO 2026-12-29 (Q-20261229-1045-8637): hard work, planning and research go to Carbon High first.
+  # [SUPERSEDED 2026-12-29] CEO 2026-12-25 14:57 (O-20261225-1457-c13f): heavy work uses Helium xhigh then high.
+  complex:        ["agy:gemini-4-carbon-high", "agy:gemini-helium-xhigh", "agy:gemini-helium-high", "agy:claude-opus-5-5-high", "codex:astra:xhigh", "claude:fable"]
   # GH #188: browser_operator tasks whose brief uses tools/agy_browse.py and names a
   # Browser Home CDP URL (tools/route.class_for). Not a role_classes entry on purpose.
   browser_agy:    ["agy:gemini-4-hydrogen-medium", "agy:gemini-3.8-flash-high"]
@@ -78,7 +79,8 @@ roles:
   # runners/coo_worker.py's box, report only. codex first (`--search`). ArgonEval 15 Oct (R1, R2): Argon
   # invented quotes and a "verbatim" code block on 2 of 2 jobs; agy Sonnet passed both with every quote
   # checked, at $0 Claude. Argon is dropped here; agy Sonnet second, Claude Code Sonnet last.
-  research:       ["agy:claude-sonnet-5-5-high", "agy:gemini-4-carbon-high", "agy:claude-opus-5-5-medium", "codex:", "claude:sonnet"]
+  # CEO 2026-12-29 (Q-20261229-1045-8637): Carbon High first; the reviewer still checks every quote.
+  research:       ["agy:gemini-4-carbon-high", "agy:claude-sonnet-5-5-high", "agy:claude-opus-5-5-medium", "codex:", "claude:sonnet"]
   # Tests written edits-only, then run by the reviewer (ArgonEval T1, T2: 2/2 first pass, every seeded
   # revert red). The reviewer MUST run them: Argon cannot (B2 shipped a test with a bad import).
   tests_edit:     ["agy:gemini-helium-medium", "agy:gemini-4-neon-medium", "agy:claude-sonnet-5-5-high", "codex:", "claude:sonnet"]

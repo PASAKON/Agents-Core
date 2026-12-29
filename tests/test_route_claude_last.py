@@ -141,7 +141,8 @@ def test_live_plans_yaml():
     assert cfg["small_first"]["dev_general"] == "agy:gemini-helium-medium"
     assert cfg["role_classes"]["content_strategist"] == "content_text"
     assert cfg["role_classes"]["script_writer"] == "doc_text"
-    assert cfg["roles"]["complex"][:3] == ["agy:gemini-helium-xhigh", "agy:gemini-helium-high", "agy:gemini-4-carbon-high"]
+    # CEO 2026-12-29 (Q-20261229-1045-8637): Carbon High leads hard work.
+    assert cfg["roles"]["complex"][:3] == ["agy:gemini-4-carbon-high", "agy:gemini-helium-xhigh", "agy:gemini-helium-high"]
     # CEO 11 Nov (CMO chat): CMO-lane shell roles route AGY -> codex -> Claude.
     assert cfg["role_classes"]["prompt_engineer"] == "prompt_shell"
     assert cfg["role_classes"]["video_editor"] == "dev_shell"
